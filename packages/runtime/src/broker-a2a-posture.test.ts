@@ -1,50 +1,84 @@
 import { describe, expect, test } from "bun:test";
 
-import { resolveA2APostureExecution } from "./broker-a2a-posture.js";
+import type { AgentEndpoint, InvocationRequest } from "@openscout/protocol";
 
-describe("broker-a2a-posture enforcement", () => {
-  test("read-only requires native read-only enforcement (codex or explicit capability)", () => {
-    const codex = resolveA2APostureExecution("read-only", {
+import { assertEnforcedA2APostureOnEndpoint, resolveA2APostureExecution } from "./broker-a2a-posture.js";
+
+function makeInvocation(posture: "read-only" | "approve-on-effect" | "sandboxed" | "auto"): InvocationRequest {
+  return {
+    origin: { source: "unknown" },
+    id: "inv-1",
+    requesterId: "wag:caller",
+    requesterNodeId: "node-1",
+    targetAgentId: "reviewer",
+    action: "consult",
+    task: "Check diff",
+    ensureAwake: true,
+    stream: false,
+    createdAt: Date.now(),
+    metadata: {
+      a2aInboundScope: "team",
+      a2aExecutionPosture: posture,
+    },
+  };
+}
+
+function makeEndpoint(overrides: Partial<AgentEndpoint> = {}): AgentEndpoint {
+  return {
+    id: "ep-1",
+    agentId: "reviewer",
+    nodeId: "node-1",
+    harness: "codex",
+    transport: "codex_app_server",
+    state: "idle",
+    metadata: {
+      sandbox: "read-only",
+      approvalPolicy: "on-request",
+    },
+    ...overrides,
+  };
+}
+
+describe("broker-a2a-posture enforcement (C1)", () => {
+  test("read-only and approve-on-effect require native Codex enforcement in isolated sessions", () => {
+    const codexRo = resolveA2APostureExecution("read-only", {
       targetHarness: "codex",
       hasEnforcedSandbox: false,
       hasGitWorkspace: false,
-      hasManagedPermissionHandler: false,
     }, { inboundScope: "team", workloadId: "wl_1111111111111111" });
-    expect(codex.enforceable).toBe(true);
-    if (codex.enforceable) {
-      expect(codex.execution.permissionProfile).toBe("observe");
-      expect(codex.execution.session).toBe("new");
-      expect(codex.execution.executionMode).toBe("workload");
+    expect(codexRo.enforceable).toBe(true);
+    if (codexRo.enforceable) {
+      expect(codexRo.execution.harness).toBe("codex");
+      expect(codexRo.execution.permissionProfile).toBe("observe");
+      expect(codexRo.execution.session).toBe("new");
+      expect(codexRo.execution.executionMode).toBe("workload");
     }
 
-    const claudeWithoutReadOnly = resolveA2APostureExecution("read-only", {
+    const claudeRo = resolveA2APostureExecution("read-only", {
       targetHarness: "claude",
       hasEnforcedSandbox: false,
       hasGitWorkspace: true,
-      hasManagedPermissionHandler: true,
     }, { inboundScope: "team" });
-    expect(claudeWithoutReadOnly.enforceable).toBe(false);
-  });
+    expect(claudeRo.enforceable).toBe(false);
 
-  test("approve-on-effect enforces managed permission handler or codex on-request approval", () => {
-    const allowed = resolveA2APostureExecution("approve-on-effect", {
-      targetHarness: "claude",
+    const codexApprove = resolveA2APostureExecution("approve-on-effect", {
+      targetHarness: "codex",
       hasEnforcedSandbox: false,
       hasGitWorkspace: true,
-      hasManagedPermissionHandler: true,
     }, { inboundScope: "owner" });
-    expect(allowed.enforceable).toBe(true);
-    if (allowed.enforceable) {
-      expect(allowed.execution.permissionProfile).toBe("workspace_write");
+    expect(codexApprove.enforceable).toBe(true);
+    if (codexApprove.enforceable) {
+      expect(codexApprove.execution.harness).toBe("codex");
+      expect(codexApprove.execution.permissionProfile).toBe("workspace_write");
+      expect(codexApprove.execution.session).toBe("new");
     }
 
-    const denied = resolveA2APostureExecution("approve-on-effect", {
+    const claudeApprove = resolveA2APostureExecution("approve-on-effect", {
       targetHarness: "claude",
       hasEnforcedSandbox: false,
       hasGitWorkspace: true,
-      hasManagedPermissionHandler: false,
     }, { inboundScope: "owner" });
-    expect(denied.enforceable).toBe(false);
+    expect(claudeApprove.enforceable).toBe(false);
   });
 
   test("sandboxed requires enforced container/VM provider and git workspace", () => {
@@ -52,7 +86,6 @@ describe("broker-a2a-posture enforcement", () => {
       targetHarness: "claude",
       hasEnforcedSandbox: true,
       hasGitWorkspace: true,
-      hasManagedPermissionHandler: false,
     }, { inboundScope: "global", workloadId: "wl_2222222222222222" });
     expect(ok.enforceable).toBe(true);
     if (ok.enforceable) {
@@ -66,7 +99,6 @@ describe("broker-a2a-posture enforcement", () => {
       targetHarness: "claude",
       hasEnforcedSandbox: false,
       hasGitWorkspace: true,
-      hasManagedPermissionHandler: true,
     }, { inboundScope: "global" });
     expect(noSandbox.enforceable).toBe(false);
 
@@ -74,8 +106,45 @@ describe("broker-a2a-posture enforcement", () => {
       targetHarness: "codex",
       hasEnforcedSandbox: true,
       hasGitWorkspace: false,
-      hasManagedPermissionHandler: true,
     }, { inboundScope: "global" });
     expect(noGit.enforceable).toBe(false);
+  });
+
+  test("assertEnforcedA2APostureOnEndpoint refuses mismatched harness, missing approvalPolicy, or danger-full-access", () => {
+    expect(() =>
+      assertEnforcedA2APostureOnEndpoint(makeInvocation("read-only"), makeEndpoint()),
+    ).not.toThrow();
+
+    expect(() =>
+      assertEnforcedA2APostureOnEndpoint(
+        makeInvocation("read-only"),
+        makeEndpoint({ metadata: { sandbox: "workspace-write", approvalPolicy: "on-request" } }),
+      ),
+    ).toThrow(/not enforced/);
+
+    expect(() =>
+      assertEnforcedA2APostureOnEndpoint(
+        makeInvocation("approve-on-effect"),
+        makeEndpoint({ metadata: { sandbox: "workspace-write", approvalPolicy: "on-request" } }),
+      ),
+    ).not.toThrow();
+
+    expect(() =>
+      assertEnforcedA2APostureOnEndpoint(
+        makeInvocation("approve-on-effect"),
+        makeEndpoint({ metadata: { sandbox: "danger-full-access", approvalPolicy: "never" } }),
+      ),
+    ).toThrow(/not enforced/);
+
+    expect(() =>
+      assertEnforcedA2APostureOnEndpoint(
+        makeInvocation("approve-on-effect"),
+        makeEndpoint({ harness: "claude", metadata: { sandbox: "workspace-write", approvalPolicy: "on-request" } }),
+      ),
+    ).toThrow(/not enforced/);
+
+    expect(() =>
+      assertEnforcedA2APostureOnEndpoint(makeInvocation("sandboxed"), makeEndpoint()),
+    ).toThrow(/cannot fall back/);
   });
 });

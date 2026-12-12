@@ -85,7 +85,6 @@ function makeDeliveryFixture(options: {
           targetHarness: options.targetHarness ?? "codex",
           hasEnforcedSandbox: false,
           hasGitWorkspace: true,
-          hasManagedPermissionHandler: false,
         },
         { inboundScope: ctx.inboundScope, workloadId: ctx.verifiedWorkloadId },
       ),
@@ -192,11 +191,15 @@ describe("BrokerA2ADeliveryWorker", () => {
     const outcome = await worker.pollOnce();
     expect(outcome).toEqual({ leased: 1, completed: 1, rejected: 0 });
 
-    // Verified execution constraints + untrusted boundary fencing applied locally
+    // Verified execution constraints + untrusted boundary fencing + C2 external ID isolation
     expect(recordedInvocations).toHaveLength(1);
     expect(recordedInvocations[0]?.execution?.permissionProfile).toBe("observe");
     expect(recordedInvocations[0]?.execution?.session).toBe("new");
     expect(recordedInvocations[0]?.execution?.executionMode).toBe("workload");
+    expect(recordedInvocations[0]?.conversationId).toBeUndefined();
+    expect(recordedInvocations[0]?.messageId).toBeUndefined();
+    expect(recordedInvocations[0]?.metadata?.a2aContextId).toBe("ctx_1");
+    expect(recordedInvocations[0]?.metadata?.a2aMessageId).toBe("msg_1");
     expect(recordedInvocations[0]?.metadata?.untrustedExternalContent).toBe(true);
     expect(recordedInvocations[0]?.metadata?.a2aEdgeTaskId).toBe("flt_edge_1");
     expect(recordedInvocations[0]?.task).toContain("<<<OPENSCOUT_UNTRUSTED_A2A_INPUT>>>");
@@ -304,5 +307,104 @@ describe("BrokerA2ADeliveryWorker", () => {
     const outcome = await worker.pollOnce();
     expect(outcome).toEqual({ leased: 0, completed: 0, rejected: 0 });
     expect(fetched).toBe(false);
+  });
+
+  test("H5 & H6: deduplicates re-leased edge tasks via durable flights without re-dispatching and rejects disallowed issuers", async () => {
+    const policy: AgentExposurePolicy = {
+      workloadId: WORKLOAD_ID,
+      scope: "team",
+      teamId: "acme",
+      slug: "reviewer",
+      cardVisibility: "members",
+      posture: "read-only",
+      offlineQueue: "hub",
+      allowedIssuers: ["https://id.openscout.app/m/acme"],
+    };
+    const { runtime, a2aService, recordedInvocations } = makeDeliveryFixture({
+      policy,
+      targetHarness: "codex",
+    });
+
+    // Pre-existing durable flight for flt_dedup_1 (already settled before a previous writeback failed)
+    runtime.upsertFlight({
+      id: "flight-existing-1",
+      invocationId: "inv-existing-1",
+      requesterId: "wag:https://id.openscout.app/m/acme:alice",
+      targetAgentId: "reviewer",
+      state: "completed",
+      summary: "Done already",
+      output: "Cached LGTM",
+      startedAt: Date.now() - 5000,
+      completedAt: Date.now() - 1000,
+      metadata: {
+        a2aEdgeTaskId: "flt_dedup_1",
+        a2aInboundScope: "team",
+        a2aCallerPrincipalId: "wag:https://id.openscout.app/m/acme:alice",
+        a2aWorkloadId: WORKLOAD_ID,
+      },
+    });
+
+    const dedupTask: A2ABrokerLeasedTask = {
+      taskId: "flt_dedup_1",
+      workloadId: WORKLOAD_ID,
+      contextId: "ctx_d",
+      callerPrincipalId: "wag:https://id.openscout.app/m/acme:alice",
+      issuer: "https://id.openscout.app/m/acme",
+      subject: "alice",
+      scope: "team",
+      teamId: "acme",
+      posture: "read-only",
+      messageId: "msg_d",
+      text: "Do not run twice",
+      untrustedExternalContent: true,
+      leaseToken: "lease_retry_1",
+      leaseExpiresAt: new Date(Date.now() + 60_000).toISOString(),
+      attemptCount: 2,
+      state: "TASK_STATE_WORKING",
+      createdAt: new Date().toISOString(),
+      expiresAt: new Date(Date.now() + 3600_000).toISOString(),
+    };
+    const wrongIssuerTask: A2ABrokerLeasedTask = {
+      ...dedupTask,
+      taskId: "flt_bad_iss",
+      issuer: "https://evil.example.com",
+      leaseToken: "lease_bad_iss",
+    };
+
+    const submitted: Array<{ taskId: string; body: Record<string, unknown> }> = [];
+    const worker = createBrokerA2ADeliveryWorker({
+      nodeId: "node-1",
+      brokerUrl: "http://127.0.0.1:43110",
+      hostCredential: async () => ({ token: "osbr_host_token", relayOrigin: "https://mcp.openscout.app" }),
+      listEdgeExposures: () => [{ agentId: "reviewer", policy, updatedAt: new Date().toISOString() }],
+      a2aService,
+      getFlight: (id) => runtime.snapshot().flights[id],
+      findFlightByEdgeTaskId: (edgeTaskId) =>
+        Object.values(runtime.snapshot().flights).find((f) => f.metadata?.a2aEdgeTaskId === edgeTaskId),
+      fetch: (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url.endsWith(A2A_BROKER_LEASE_PATH)) {
+          return Response.json({ tasks: [dedupTask, wrongIssuerTask], serverTime: new Date().toISOString() });
+        }
+        if (url.includes("/result")) {
+          const match = /\/tasks\/([^/]+)\/result$/.exec(url);
+          submitted.push({ taskId: match?.[1] ?? "", body: JSON.parse(String(init?.body)) as Record<string, unknown> });
+          return Response.json({ ok: true });
+        }
+        return new Response("not found", { status: 404 });
+      }) as unknown as typeof fetch,
+    });
+
+    const outcome = await worker.pollOnce();
+    expect(outcome).toEqual({ leased: 2, completed: 1, rejected: 1 });
+    // ZERO new invocations dispatched — existing flight reused, bad issuer rejected!
+    expect(recordedInvocations).toHaveLength(0);
+    const dedupSub = submitted.find((s) => s.taskId === "flt_dedup_1");
+    expect(dedupSub?.body.state).toBe("TASK_STATE_COMPLETED");
+    expect(dedupSub?.body.outputText).toBe("Cached LGTM");
+    expect(dedupSub?.body.leaseToken).toBe("lease_retry_1");
+
+    const badIssSub = submitted.find((s) => s.taskId === "flt_bad_iss");
+    expect(badIssSub?.body.state).toBe("TASK_STATE_REJECTED");
   });
 });

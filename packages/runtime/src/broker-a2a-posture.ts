@@ -9,6 +9,7 @@ import {
   type AgentExposureScope,
   type AgentHarness,
   type InvocationExecutionPreference,
+  type InvocationRequest,
 } from "@openscout/protocol";
 
 import type { SandboxManager } from "./sandbox/manager.js";
@@ -17,9 +18,6 @@ export interface A2APostureCapabilities {
   targetHarness?: AgentHarness | string;
   hasEnforcedSandbox: boolean;
   hasGitWorkspace: boolean;
-  hasManagedPermissionHandler: boolean;
-  /** True when the target endpoint explicitly enforces read-only execution natively. */
-  supportsReadOnly?: boolean;
 }
 
 export type A2APostureExecutionDecision =
@@ -35,11 +33,11 @@ export type A2APostureExecutionDecision =
 
 /**
  * Compile an A2A `AgentExecutionPosture` into concrete `InvocationExecutionPreference`
- * constraints enforced by `BrokerLocalInvocationService`.
+ * constraints enforced by `BrokerLocalInvocationService` and `BrokerLocalEndpointResolver`.
  *
- * Fail-closed: if the local host/harness cannot genuinely enforce the requested
- * posture, returns `{ enforceable: false, reason }` so remote dispatch refuses
- * with JSON-RPC `-32005` instead of silently running unrestricted.
+ * Fail-closed: if the target harness or host cannot natively enforce the requested
+ * posture in an isolated session, returns `{ enforceable: false, reason }` so remote
+ * dispatch refuses with JSON-RPC `-32005` instead of silently running unrestricted.
  */
 export function resolveA2APostureExecution(
   posture: AgentExecutionPosture,
@@ -49,7 +47,11 @@ export function resolveA2APostureExecution(
   const harness = typeof capabilities.targetHarness === "string"
     ? capabilities.targetHarness.trim().toLowerCase()
     : "";
-  const isolateSession = options.inboundScope === "team" || options.inboundScope === "global" || posture === "sandboxed";
+  // Remote non-auto or external (team/global) A2A work always runs in a fresh isolated session.
+  const isolateSession =
+    posture !== "auto"
+    || options.inboundScope === "team"
+    || options.inboundScope === "global";
   const baseExecution: InvocationExecutionPreference = {
     ...(isolateSession ? { session: "new" as const } : {}),
     ...(options.inboundScope ? { executionMode: "workload" as const } : {}),
@@ -65,41 +67,40 @@ export function resolveA2APostureExecution(
       };
 
     case "read-only": {
-      const nativeReadOnly = harness === "codex" || capabilities.supportsReadOnly === true;
-      if (!nativeReadOnly) {
+      if (harness !== "codex") {
         return {
           enforceable: false,
-          reason: `Posture 'read-only' requires a harness with native read-only sandbox enforcement (e.g. codex); target harness '${harness || "unknown"}' cannot enforce read-only.`,
+          reason: `Posture 'read-only' requires native Codex read-only sandbox enforcement; target harness '${harness || "unknown"}' cannot enforce read-only.`,
         };
       }
       return {
         enforceable: true,
         execution: {
           ...baseExecution,
+          session: "new",
+          harness: "codex",
           permissionProfile: "observe",
-          ...(harness === "codex" ? { harness: "codex" as const } : {}),
         },
-        enforcementSummary: "Enforced via native read-only sandbox + on-request approval (permissionProfile='observe').",
+        enforcementSummary: "Enforced via isolated Codex read-only sandbox + on-request approval (permissionProfile='observe').",
       };
     }
 
     case "approve-on-effect": {
-      const nativeCodexApproval = harness === "codex";
-      if (!capabilities.hasManagedPermissionHandler && !nativeCodexApproval) {
+      if (harness !== "codex") {
         return {
           enforceable: false,
-          reason: `Posture 'approve-on-effect' requires either an active broker managed-permission handler or Codex on-request approval; neither is active for harness '${harness || "unknown"}'.`,
+          reason: `Posture 'approve-on-effect' requires native Codex on-request approval + workspace-write sandbox; target harness '${harness || "unknown"}' cannot guarantee approval before side effects.`,
         };
       }
       return {
         enforceable: true,
         execution: {
           ...baseExecution,
+          session: "new",
+          harness: "codex",
           permissionProfile: "workspace_write",
         },
-        enforcementSummary: nativeCodexApproval
-          ? "Enforced via workspace-write sandbox + on-request approval (permissionProfile='workspace_write')."
-          : "Enforced via broker managed-permission handler + workspace_write profile.",
+        enforcementSummary: "Enforced via isolated Codex workspace-write sandbox + on-request approval (permissionProfile='workspace_write').",
       };
     }
 
@@ -141,6 +142,60 @@ export function resolveA2APostureExecution(
   }
 }
 
+/**
+ * Executor-level enforcement check run on the ACTUAL selected local endpoint
+ * right before `executeOnEndpoint` launches. Prevents posture downgrade if
+ * endpoint resolution yields an incompatible harness, sandbox, or approval policy.
+ */
+export function assertEnforcedA2APostureOnEndpoint(
+  invocation: InvocationRequest,
+  endpoint: AgentEndpoint | undefined,
+): void {
+  const inboundScope = typeof invocation.metadata?.a2aInboundScope === "string"
+    ? invocation.metadata.a2aInboundScope
+    : undefined;
+  if (!inboundScope || inboundScope === "machine") return;
+
+  const posture = typeof invocation.metadata?.a2aExecutionPosture === "string"
+    ? (invocation.metadata.a2aExecutionPosture as AgentExecutionPosture)
+    : undefined;
+  if (!posture || posture === "auto") return;
+
+  if (posture === "sandboxed") {
+    throw new Error("A2A posture 'sandboxed' cannot fall back to a local host endpoint.");
+  }
+
+  if (!endpoint) {
+    throw new Error(`A2A posture '${posture}' requires an isolated enforced endpoint; none could be provisioned.`);
+  }
+
+  const sandbox = typeof endpoint.metadata?.sandbox === "string" ? endpoint.metadata.sandbox : undefined;
+  const approvalPolicy = typeof endpoint.metadata?.approvalPolicy === "string" ? endpoint.metadata.approvalPolicy : undefined;
+  const approvalRequired = approvalPolicy === "on-request" || approvalPolicy === "untrusted";
+
+  if (posture === "read-only") {
+    if (endpoint.harness !== "codex" || sandbox !== "read-only" || !approvalRequired) {
+      throw new Error(
+        `A2A posture 'read-only' was not enforced on selected endpoint '${endpoint.id}' (harness=${endpoint.harness}, sandbox=${sandbox ?? "none"}, approvalPolicy=${approvalPolicy ?? "none"}). Execution refused.`,
+      );
+    }
+    return;
+  }
+
+  if (posture === "approve-on-effect") {
+    if (
+      endpoint.harness !== "codex"
+      || !approvalRequired
+      || !sandbox
+      || sandbox === "danger-full-access"
+    ) {
+      throw new Error(
+        `A2A posture 'approve-on-effect' was not enforced on selected endpoint '${endpoint.id}' (harness=${endpoint.harness}, sandbox=${sandbox ?? "none"}, approvalPolicy=${approvalPolicy ?? "none"}). Execution refused.`,
+      );
+    }
+  }
+}
+
 export function sandboxManagerHasEnforcedProvider(sandboxManager: SandboxManager | null | undefined): boolean {
   if (!sandboxManager) return false;
   try {
@@ -161,7 +216,6 @@ export function inspectAgentA2APostureCapabilities(input: {
   agent?: AgentDefinition;
   endpoints: AgentEndpoint[];
   sandboxManager?: SandboxManager | null;
-  hasManagedPermissionHandler: boolean;
 }): A2APostureCapabilities {
   const endpoint = input.endpoints.find((candidate) => candidate.state !== "offline") ?? input.endpoints[0];
   const metaHarness = typeof input.agent?.metadata?.harness === "string"
@@ -171,14 +225,10 @@ export function inspectAgentA2APostureCapabilities(input: {
   const projectRoot = endpoint?.projectRoot
     ?? (typeof input.agent?.metadata?.projectRoot === "string" ? input.agent.metadata.projectRoot : undefined);
   const hasGitWorkspace = Boolean(projectRoot && existsSync(join(projectRoot, ".git")));
-  const supportsReadOnly = endpoint?.metadata?.supportsReadOnly === true
-    || input.agent?.metadata?.supportsReadOnly === true;
 
   return {
     targetHarness,
     hasEnforcedSandbox: sandboxManagerHasEnforcedProvider(input.sandboxManager),
     hasGitWorkspace,
-    hasManagedPermissionHandler: input.hasManagedPermissionHandler,
-    supportsReadOnly,
   };
 }

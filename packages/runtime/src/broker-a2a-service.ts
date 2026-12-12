@@ -628,8 +628,10 @@ export class BrokerA2AService {
       action: "consult",
       task,
       ...(enforcedExecution ? { execution: enforcedExecution } : {}),
-      ...(contextId ? { conversationId: contextId } : {}),
-      messageId: input.message.messageId,
+      // C2: Remote external contextId/messageId must NEVER become local conversationId/messageId
+      // (which local executors use to resolve attachments and route durable replies).
+      ...(!remote && contextId ? { conversationId: contextId } : {}),
+      ...(!remote && input.message.messageId ? { messageId: input.message.messageId } : {}),
       ensureAwake: true,
       stream: false,
       timeoutMs: a2aBlockingTimeoutMs(input),

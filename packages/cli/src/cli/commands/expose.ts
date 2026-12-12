@@ -135,23 +135,28 @@ async function resolveControlPlane(
       "No approved host bridge credential found. Run `scout mesh bridge connect` first (or pass `--local-only` / `--dry-run`).",
     );
   }
-  const origin = (
+  const rawOrigin =
     explicitOrigin?.trim()
     || ctx.env.OPENSCOUT_A2A_CONTROL_URL?.trim()
-    || credential.relayOrigin
-  ).replace(/\/+$/, "");
-  let allowed = false;
+    || credential.relayOrigin;
+  let parsedOrigin: URL;
+  let parsedRelay: URL;
   try {
-    allowed = isMeshBridgeCredentialAudience(new URL(credential.relayOrigin), new URL(origin));
-  } catch {
-    allowed = false;
+    parsedOrigin = new URL(rawOrigin);
+    parsedRelay = new URL(credential.relayOrigin);
+    if (parsedOrigin.pathname !== "/" && parsedOrigin.pathname !== "") {
+      throw new ScoutCliError(`Control origin '${rawOrigin}' must be a canonical origin without a path.`);
+    }
+    if (!isMeshBridgeCredentialAudience(parsedRelay, parsedOrigin)) {
+      throw new ScoutCliError(
+        `Control origin '${parsedOrigin.origin}' is outside your host bridge credential's approved audience ('${parsedRelay.origin}').`,
+      );
+    }
+  } catch (error) {
+    if (error instanceof ScoutCliError) throw error;
+    throw new ScoutCliError(`Invalid control origin '${rawOrigin}'.`);
   }
-  if (!allowed) {
-    throw new ScoutCliError(
-      `Control origin '${origin}' is outside your host bridge credential's approved audience ('${credential.relayOrigin}').`,
-    );
-  }
-  return { origin, token: credential.token };
+  return { origin: parsedOrigin.origin, token: credential.token };
 }
 
 async function callControlApi<T = Record<string, unknown>>(
@@ -163,6 +168,8 @@ async function callControlApi<T = Record<string, unknown>>(
 ): Promise<T> {
   const response = await fetchImpl(`${endpoint.origin}${path}`, {
     method,
+    redirect: "error",
+    signal: AbortSignal.timeout(15_000),
     headers: {
       authorization: `Bearer ${endpoint.token}`,
       ...(body !== undefined ? { "content-type": "application/json" } : {}),
@@ -376,11 +383,7 @@ export async function runExposeCommand(
       return;
     }
 
-    const saved = upsertA2AExposurePolicy(agentId, policy, {
-      ...deps.storeOptions,
-      now: deps.now,
-    });
-
+    // Sync remote control plane BEFORE persisting locally so failed edge writes never leave local/remote state diverged.
     let edgeResult: Record<string, unknown> | null = null;
     if (!values["local-only"]) {
       const endpoint = await resolveControlPlane(ctx, deps, values["control-url"]);
@@ -410,6 +413,11 @@ export async function runExposeCommand(
         );
       }
     }
+
+    const saved = upsertA2AExposurePolicy(agentId, policy, {
+      ...deps.storeOptions,
+      now: deps.now,
+    });
 
     const output = {
       agentId: saved.agentId,

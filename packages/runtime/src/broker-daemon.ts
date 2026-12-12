@@ -1555,7 +1555,6 @@ const a2aService = new BrokerA2AService({
       agent,
       endpoints,
       sandboxManager,
-      hasManagedPermissionHandler: true,
     });
     return resolveA2APostureExecution(posture, capabilities, {
       inboundScope: context.inboundScope,
@@ -1570,7 +1569,6 @@ const a2aService = new BrokerA2AService({
       agent,
       endpoints,
       sandboxManager,
-      hasManagedPermissionHandler: true,
     });
     return resolveA2APostureExecution(posture, capabilities).enforceable;
   },
@@ -5928,6 +5926,10 @@ try {
       listEdgeExposures: () => a2aExposureReader.listEdgeRoutable(),
       a2aService,
       getFlight: (flightId) => runtime.snapshot().flights[flightId],
+      findFlightByEdgeTaskId: (edgeTaskId) =>
+        Object.values(runtime.snapshot().flights).find(
+          (flight) => flight.metadata?.a2aEdgeTaskId === edgeTaskId,
+        ),
       log: (message) => console.log(message),
       warn: (message) => console.warn(message),
     });

@@ -1,4 +1,5 @@
 import { assertLocalPlacement } from "./permission-policy.js";
+import { assertEnforcedA2APostureOnEndpoint } from "./broker-a2a-posture.js";
 import { sandboxRequestSchema } from "./broker-command-boundary-schemas.js";
 import { SandboxManager, SandboxPolicyError, type HostWorkloadPolicy } from "./sandbox/manager.js";
 import { admitAgentWorkspaceDispatch } from "./agent-workspace.js";
@@ -645,6 +646,7 @@ export class BrokerLocalInvocationService {
       }
       assertLocalPlacement(invocation.execution?.permissionProfile, actor?.metadata?.permissionProfile, previousEndpoint?.metadata?.permissionProfile);
       endpoint = await this.options.endpointResolver.resolveLocalEndpointForInvocation(invocation, admit);
+      assertEnforcedA2APostureOnEndpoint(invocation, endpoint);
     } catch (error) {
       await this.handlePreparationError(invocation, target, error);
       return;

@@ -1,4 +1,4 @@
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, constants, existsSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 
 import {
@@ -121,6 +121,53 @@ export function listEdgeRoutableA2AExposures(
   return Object.values(store).filter((record) => isEdgeRoutableScope(record.policy.scope));
 }
 
+const LOCK_STALE_MS = 30_000;
+const LOCK_MAX_ATTEMPTS = 200;
+
+function withExposureStoreLock<T>(filePath: string, run: () => T): T {
+  mkdirSync(dirname(filePath), { recursive: true });
+  const lockPath = `${filePath}.lock`;
+  let fd: number | null = null;
+  for (let attempt = 0; attempt < LOCK_MAX_ATTEMPTS; attempt += 1) {
+    try {
+      fd = openSync(lockPath, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY, 0o600);
+      writeFileSync(fd, `${process.pid}\n`);
+      break;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException)?.code;
+      if (code !== "EEXIST") throw error;
+      try {
+        const stats = statSync(lockPath);
+        if (Date.now() - stats.mtimeMs > LOCK_STALE_MS) {
+          unlinkSync(lockPath);
+          continue;
+        }
+      } catch {
+        continue;
+      }
+      // Brief synchronous spin yield (2-5ms) while another local process finishes writing.
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5);
+    }
+  }
+  if (fd === null) {
+    throw new Error(`Timed out acquiring A2A exposure store lock (${lockPath}).`);
+  }
+  try {
+    return run();
+  } finally {
+    try {
+      closeSync(fd);
+    } catch {
+      // Ignore close error.
+    }
+    try {
+      unlinkSync(lockPath);
+    } catch {
+      // Already removed.
+    }
+  }
+}
+
 export function upsertA2AExposurePolicy(
   agentId: string,
   policy: AgentExposurePolicy,
@@ -134,35 +181,41 @@ export function upsertA2AExposurePolicy(
   if (!validation.valid) {
     throw new Error(`Invalid A2A exposure policy: ${validation.errors.join("; ")}`);
   }
-  const store = readA2AExposureStore(options);
-  // Enforce one agent per immutable workloadId locally.
-  for (const existing of Object.values(store)) {
-    if (existing.policy.workloadId === policy.workloadId && existing.agentId !== trimmedAgentId) {
-      throw new Error(
-        `Workload ID '${policy.workloadId}' is already bound to local agent '${existing.agentId}'.`,
-      );
+  const filePath = resolveA2AExposuresPath(options);
+  return withExposureStoreLock(filePath, () => {
+    const store = readA2AExposureStore(options);
+    // Enforce one agent per immutable workloadId locally.
+    for (const existing of Object.values(store)) {
+      if (existing.policy.workloadId === policy.workloadId && existing.agentId !== trimmedAgentId) {
+        throw new Error(
+          `Workload ID '${policy.workloadId}' is already bound to local agent '${existing.agentId}'.`,
+        );
+      }
     }
-  }
-  const record: LocalA2AExposureRecord = {
-    agentId: trimmedAgentId,
-    policy,
-    updatedAt: new Date((options.now ?? Date.now)()).toISOString(),
-  };
-  store[trimmedAgentId] = record;
-  writeA2AExposureStore(store, options);
-  return record;
+    const record: LocalA2AExposureRecord = {
+      agentId: trimmedAgentId,
+      policy,
+      updatedAt: new Date((options.now ?? Date.now)()).toISOString(),
+    };
+    store[trimmedAgentId] = record;
+    writeA2AExposureStore(store, options);
+    return record;
+  });
 }
 
 export function removeA2AExposurePolicy(
   agentId: string,
   options: A2AExposureStoreOptions = {},
 ): LocalA2AExposureRecord | null {
-  const store = readA2AExposureStore(options);
-  const existing = store[agentId] ?? null;
-  if (!existing) return null;
-  delete store[agentId];
-  writeA2AExposureStore(store, options);
-  return existing;
+  const filePath = resolveA2AExposuresPath(options);
+  return withExposureStoreLock(filePath, () => {
+    const store = readA2AExposureStore(options);
+    const existing = store[agentId] ?? null;
+    if (!existing) return null;
+    delete store[agentId];
+    writeA2AExposureStore(store, options);
+    return existing;
+  });
 }
 
 /**

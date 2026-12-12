@@ -31,6 +31,9 @@ const DEFAULT_POLL_INTERVAL_MS = 5_000;
 const DEFAULT_HEARTBEAT_INTERVAL_MS = 20_000;
 const DEFAULT_FLIGHT_POLL_MS = 250;
 const DEFAULT_MAX_TASK_WAIT_MS = 10 * 60_000;
+const DEFAULT_HTTP_TIMEOUT_MS = 15_000;
+const MAX_WORKLOADS_PER_LEASE_REQUEST = 50;
+const RESULT_WRITE_MAX_ATTEMPTS = 3;
 
 const SCOPE_RANK: Record<AgentExposureScope, number> = {
   machine: 0,
@@ -48,10 +51,13 @@ export interface BrokerA2ADeliveryWorkerOptions {
   listEdgeExposures: () => LocalA2AExposureRecord[];
   a2aService: Pick<BrokerA2AService, "handleJsonRpc">;
   getFlight: (flightId: string) => FlightRecord | undefined;
+  /** Durable lookup of a prior local flight stamped with `metadata.a2aEdgeTaskId === edgeTaskId` (prevents duplicate execution on lease reclaim). */
+  findFlightByEdgeTaskId?: (edgeTaskId: string) => FlightRecord | undefined;
   pollIntervalMs?: number;
   heartbeatIntervalMs?: number;
   flightPollMs?: number;
   maxTaskWaitMs?: number;
+  httpTimeoutMs?: number;
   leaseSeconds?: number;
   fetch?: typeof fetch;
   sleep?: (ms: number) => Promise<void>;
@@ -89,8 +95,6 @@ function toBrokerResultState(state: string): A2ABrokerResultState {
       return "TASK_STATE_CANCELED";
     case "TASK_STATE_REJECTED":
       return "TASK_STATE_REJECTED";
-    case "TASK_STATE_INPUT_REQUIRED":
-      return "TASK_STATE_INPUT_REQUIRED";
     default:
       return "TASK_STATE_FAILED";
   }
@@ -133,13 +137,23 @@ function buildVerifiedRemoteContext(task: A2ABrokerLeasedTask): BrokerA2ARemoteC
   };
 }
 
+function chunkArray<T>(items: readonly T[], size: number): T[][] {
+  const chunks: T[][] = [];
+  for (let i = 0; i < items.length; i += size) {
+    chunks.push(items.slice(i, i + size));
+  }
+  return chunks;
+}
+
 /**
  * Authenticated outbound edge-to-broker delivery worker.
  *
  * Pulls queued A2A tasks for locally exposed `workloadId`s over HTTPS using
- * the host's approved `osbr_` bridge credential, re-validates local exposure
- * and execution posture fail-closed, executes via `BrokerA2AService`, syncs
- * cancellation on heartbeats, and writes terminal results back to the edge.
+ * the host's approved `osbr_` bridge credential (no redirects, bounded
+ * timeouts, <= 50 workloads per batch), re-validates local exposure, issuer,
+ * subject, and posture policies fail-closed, deduplicates via durable flights,
+ * aborts cleanly on lost leases, syncs confirmed cancellations, and retries
+ * terminal result writeback.
  */
 export function createBrokerA2ADeliveryWorker(
   options: BrokerA2ADeliveryWorkerOptions,
@@ -151,6 +165,7 @@ export function createBrokerA2ADeliveryWorker(
   const heartbeatIntervalMs = Math.max(5_000, options.heartbeatIntervalMs ?? DEFAULT_HEARTBEAT_INTERVAL_MS);
   const flightPollMs = Math.max(25, options.flightPollMs ?? DEFAULT_FLIGHT_POLL_MS);
   const maxTaskWaitMs = Math.max(5_000, options.maxTaskWaitMs ?? DEFAULT_MAX_TASK_WAIT_MS);
+  const httpTimeoutMs = Math.max(1_000, options.httpTimeoutMs ?? DEFAULT_HTTP_TIMEOUT_MS);
   const leaseSeconds = Math.max(15, Math.min(300, options.leaseSeconds ?? A2A_BROKER_DEFAULT_LEASE_SECONDS));
 
   let timer: ReturnType<typeof setInterval> | null = null;
@@ -161,19 +176,25 @@ export function createBrokerA2ADeliveryWorker(
   async function resolveControlEndpoint(): Promise<{ origin: string; token: string } | null> {
     const credential = await options.hostCredential();
     if (!credential?.token?.trim()) return null;
-    const origin = (options.controlOrigin?.trim() || credential.relayOrigin).replace(/\/+$/, "");
+    const rawOrigin = options.controlOrigin?.trim() || credential.relayOrigin;
+    let parsedOrigin: URL;
+    let parsedRelay: URL;
     try {
-      const allowed = isMeshBridgeCredentialAudience(new URL(credential.relayOrigin), new URL(origin));
-      if (!allowed) {
+      parsedOrigin = new URL(rawOrigin);
+      parsedRelay = new URL(credential.relayOrigin);
+      if (parsedOrigin.pathname !== "/" && parsedOrigin.pathname !== "") {
+        return null;
+      }
+      if (!isMeshBridgeCredentialAudience(parsedRelay, parsedOrigin)) {
         options.warn?.(
-          `[openscout-runtime] A2A delivery skipped: control origin '${origin}' is outside host bridge credential audience.`,
+          `[openscout-runtime] A2A delivery skipped: control origin '${parsedOrigin.origin}' is outside host bridge credential audience.`,
         );
         return null;
       }
     } catch {
       return null;
     }
-    return { origin, token: credential.token };
+    return { origin: parsedOrigin.origin, token: credential.token };
   }
 
   async function postControlJson<TResponse>(
@@ -183,6 +204,8 @@ export function createBrokerA2ADeliveryWorker(
   ): Promise<{ status: number; body: TResponse | null }> {
     const response = await fetchImpl(`${endpoint.origin}${path}`, {
       method: "POST",
+      redirect: "error",
+      signal: AbortSignal.timeout(httpTimeoutMs),
       headers: {
         authorization: `Bearer ${endpoint.token}`,
         "content-type": "application/json",
@@ -202,13 +225,33 @@ export function createBrokerA2ADeliveryWorker(
     endpoint: { origin: string; token: string },
     taskId: string,
     payload: A2ABrokerTaskResultRequest,
-  ): Promise<void> {
-    const res = await postControlJson(endpoint, a2aBrokerTaskResultPath(taskId), payload);
-    if (res.status < 200 || res.status >= 300) {
-      options.warn?.(
-        `[openscout-runtime] A2A result writeback for ${taskId} returned HTTP ${res.status}`,
-      );
+  ): Promise<boolean> {
+    for (let attempt = 1; attempt <= RESULT_WRITE_MAX_ATTEMPTS; attempt += 1) {
+      try {
+        const res = await postControlJson(endpoint, a2aBrokerTaskResultPath(taskId), payload);
+        if (res.status >= 200 && res.status < 300) {
+          return true;
+        }
+        // 404/409/400 are terminal lease/validation failures; do not retry.
+        if (res.status >= 400 && res.status < 500) {
+          options.warn?.(
+            `[openscout-runtime] A2A result writeback for ${taskId} rejected with HTTP ${res.status}`,
+          );
+          return false;
+        }
+        options.warn?.(
+          `[openscout-runtime] A2A result writeback for ${taskId} returned HTTP ${res.status} (attempt ${attempt}/${RESULT_WRITE_MAX_ATTEMPTS})`,
+        );
+      } catch (error) {
+        options.warn?.(
+          `[openscout-runtime] A2A result writeback error for ${taskId} (attempt ${attempt}/${RESULT_WRITE_MAX_ATTEMPTS}): ${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
+      if (attempt < RESULT_WRITE_MAX_ATTEMPTS) {
+        await sleep(250 * attempt);
+      }
     }
+    return false;
   }
 
   async function processLeasedTask(
@@ -257,58 +300,91 @@ export function createBrokerA2ADeliveryWorker(
       });
       return "rejected";
     }
-
-    const remoteContext = buildVerifiedRemoteContext(task);
-    const sendResponse = await options.a2aService.handleJsonRpc(
-      {
-        jsonrpc: "2.0",
-        id: task.taskId,
-        method: "SendMessage",
-        params: {
-          message: {
-            role: "ROLE_USER",
-            messageId: task.messageId,
-            contextId: task.contextId,
-            parts: [{ text: task.text }],
-          },
-          configuration: { blocking: false },
-        },
-      },
-      options.brokerUrl,
-      localRecord.agentId,
-      remoteContext,
-    );
-
-    if (sendResponse.error) {
-      const rejected = sendResponse.error.code === -32005 || sendResponse.error.code === -32001;
-      await writeResult(endpoint, task.taskId, {
-        leaseToken: task.leaseToken,
-        state: rejected ? "TASK_STATE_REJECTED" : "TASK_STATE_FAILED",
-        errorMessage: sendResponse.error.message,
-      });
-      return "rejected";
+    // H6: Re-check local allowedIssuers & allowedSubjects restrictions fail-closed.
+    if (localRecord.policy.allowedIssuers && localRecord.policy.allowedIssuers.length > 0) {
+      if (!task.issuer || !localRecord.policy.allowedIssuers.includes(task.issuer)) {
+        await writeResult(endpoint, task.taskId, {
+          leaseToken: task.leaseToken,
+          state: "TASK_STATE_REJECTED",
+          errorMessage: "Caller issuer is not permitted by local exposure policy.",
+        });
+        return "rejected";
+      }
+    }
+    if (localRecord.policy.allowedSubjects && localRecord.policy.allowedSubjects.length > 0) {
+      if (!task.subject || !localRecord.policy.allowedSubjects.includes(task.subject)) {
+        await writeResult(endpoint, task.taskId, {
+          leaseToken: task.leaseToken,
+          state: "TASK_STATE_REJECTED",
+          errorMessage: "Caller subject is not permitted by local exposure policy.",
+        });
+        return "rejected";
+      }
     }
 
-    const acceptedTask = (sendResponse.result as { task?: A2ATask } | undefined)?.task;
-    const flightId = acceptedTask?.id;
-    if (!flightId) {
-      await writeResult(endpoint, task.taskId, {
-        leaseToken: task.leaseToken,
-        state: "TASK_STATE_FAILED",
-        errorMessage: "Local broker did not return a flight identifier.",
-      });
-      return "rejected";
+    const remoteContext = buildVerifiedRemoteContext(task);
+
+    // H5: Deduplicate against durable broker flights so lease reclaims NEVER re-execute completed or active work.
+    let flightId: string | undefined;
+    let latestTask: A2ATask | undefined;
+    const existingFlight = options.findFlightByEdgeTaskId?.(task.taskId);
+    if (existingFlight) {
+      flightId = existingFlight.id;
+    } else {
+      const sendResponse = await options.a2aService.handleJsonRpc(
+        {
+          jsonrpc: "2.0",
+          id: task.taskId,
+          method: "SendMessage",
+          params: {
+            message: {
+              role: "ROLE_USER",
+              messageId: task.messageId,
+              contextId: task.contextId,
+              parts: [{ text: task.text }],
+            },
+            configuration: { blocking: false },
+          },
+        },
+        options.brokerUrl,
+        localRecord.agentId,
+        remoteContext,
+      );
+
+      if (sendResponse.error) {
+        const rejected = sendResponse.error.code === -32005 || sendResponse.error.code === -32001;
+        await writeResult(endpoint, task.taskId, {
+          leaseToken: task.leaseToken,
+          state: rejected ? "TASK_STATE_REJECTED" : "TASK_STATE_FAILED",
+          errorMessage: sendResponse.error.message,
+        });
+        return "rejected";
+      }
+
+      const acceptedTask = (sendResponse.result as { task?: A2ATask } | undefined)?.task;
+      flightId = acceptedTask?.id;
+      latestTask = acceptedTask;
+      if (!flightId) {
+        await writeResult(endpoint, task.taskId, {
+          leaseToken: task.leaseToken,
+          state: "TASK_STATE_FAILED",
+          errorMessage: "Local broker did not return a flight identifier.",
+        });
+        return "rejected";
+      }
     }
 
     const deadline = now() + maxTaskWaitMs;
     let lastHeartbeatAt = now();
-    let latestTask: A2ATask = acceptedTask;
 
     while (!stopped && now() < deadline) {
       const flight = options.getFlight(flightId);
-      const flightState = flight ? a2aTaskStateFromFlightState(flight.state) : latestTask.status.state;
-      if (isA2ATerminalTaskState(flightState) || flightState === "TASK_STATE_INPUT_REQUIRED") {
-        // Fetch canonical A2A projection for the settled flight.
+      const flightState = flight
+        ? a2aTaskStateFromFlightState(flight.state)
+        : (latestTask?.status.state ?? "TASK_STATE_WORKING");
+
+      // H7: Settle ONLY on terminal states; keep heartbeating during waiting/approval (INPUT_REQUIRED).
+      if (isA2ATerminalTaskState(flightState)) {
         const getResponse = await options.a2aService.handleJsonRpc(
           { jsonrpc: "2.0", id: `${task.taskId}:get`, method: "GetTask", params: { id: flightId } },
           options.brokerUrl,
@@ -318,8 +394,11 @@ export function createBrokerA2ADeliveryWorker(
         if ("result" in getResponse && getResponse.result) {
           latestTask = getResponse.result as A2ATask;
         }
-        const outputText = extractTaskText(latestTask) ?? flight?.summary ?? undefined;
-        await writeResult(endpoint, task.taskId, {
+        const outputText = (latestTask ? extractTaskText(latestTask) : undefined)
+          ?? flight?.output
+          ?? flight?.summary
+          ?? undefined;
+        const ok = await writeResult(endpoint, task.taskId, {
           leaseToken: task.leaseToken,
           state: toBrokerResultState(flightState),
           ...(outputText ? { outputText } : {}),
@@ -327,16 +406,41 @@ export function createBrokerA2ADeliveryWorker(
           ...(flight?.error ? { errorMessage: flight.error } : {}),
           brokerFlightId: flightId,
         });
-        return "completed";
+        return ok ? "completed" : "rejected";
       }
 
       if (now() - lastHeartbeatAt >= heartbeatIntervalMs) {
         lastHeartbeatAt = now();
-        const hb = await postControlJson<A2ABrokerHeartbeatResponse>(
-          endpoint,
-          a2aBrokerTaskHeartbeatPath(task.taskId),
-          { leaseToken: task.leaseToken, leaseSeconds },
-        );
+        let hb: { status: number; body: A2ABrokerHeartbeatResponse | null };
+        try {
+          hb = await postControlJson<A2ABrokerHeartbeatResponse>(
+            endpoint,
+            a2aBrokerTaskHeartbeatPath(task.taskId),
+            { leaseToken: task.leaseToken, leaseSeconds },
+          );
+        } catch (error) {
+          options.warn?.(
+            `[openscout-runtime] A2A heartbeat network error for ${task.taskId}: ${error instanceof Error ? error.message : String(error)}`,
+          );
+          await sleep(flightPollMs);
+          continue;
+        }
+
+        // H4: If edge rejects the lease (404/409 or !ok), stop acting as authoritative lease holder.
+        if (hb.status === 404 || hb.status === 409 || (hb.status >= 400 && hb.status < 500) || (hb.status === 200 && !hb.body?.ok)) {
+          options.warn?.(
+            `[openscout-runtime] A2A lease lost for ${task.taskId} (HTTP ${hb.status}); detaching without stale writeback.`,
+          );
+          await options.a2aService.handleJsonRpc(
+            { jsonrpc: "2.0", id: `${task.taskId}:abort`, method: "CancelTask", params: { id: flightId } },
+            options.brokerUrl,
+            localRecord.agentId,
+            remoteContext,
+          ).catch(() => undefined);
+          return "rejected";
+        }
+
+        // H7: Confirm local cancellation actually reached TASK_STATE_CANCELED before reporting canceled.
         if (hb.body?.cancelRequested) {
           const cancelRes = await options.a2aService.handleJsonRpc(
             { jsonrpc: "2.0", id: `${task.taskId}:cancel`, method: "CancelTask", params: { id: flightId } },
@@ -344,14 +448,15 @@ export function createBrokerA2ADeliveryWorker(
             localRecord.agentId,
             remoteContext,
           );
-          if ("result" in cancelRes) {
-            await writeResult(endpoint, task.taskId, {
+          const canceledTask = "result" in cancelRes ? (cancelRes.result as A2ATask | undefined) : undefined;
+          if (canceledTask?.status.state === "TASK_STATE_CANCELED") {
+            const ok = await writeResult(endpoint, task.taskId, {
               leaseToken: task.leaseToken,
               state: "TASK_STATE_CANCELED",
               summary: "Task canceled at caller request.",
               brokerFlightId: flightId,
             });
-            return "completed";
+            return ok ? "completed" : "rejected";
           }
         }
       }
@@ -383,42 +488,44 @@ export function createBrokerA2ADeliveryWorker(
       exposuresByWorkload.set(record.policy.workloadId, record);
     }
 
-    const leasePayload: A2ABrokerLeaseRequest = {
-      workloadIds: [...exposuresByWorkload.keys()],
-      brokerNodeId: options.nodeId,
-      limit: 10,
-      leaseSeconds,
-    };
-
-    const response = await postControlJson<A2ABrokerLeaseResponse>(endpoint, A2A_BROKER_LEASE_PATH, leasePayload);
-    if (response.status !== 200 || !response.body || !Array.isArray(response.body.tasks)) {
-      return { leased: 0, completed: 0, rejected: 0 };
-    }
-
     let leased = 0;
     let completed = 0;
     let rejected = 0;
     const tasksToRun: Promise<void>[] = [];
 
-    for (const task of response.body.tasks) {
-      if (activeTasks.has(task.taskId)) continue;
-      leased += 1;
-      const run = processLeasedTask(endpoint, task, exposuresByWorkload)
-        .then((outcome) => {
-          if (outcome === "completed") completed += 1;
-          else rejected += 1;
-        })
-        .catch((error) => {
-          rejected += 1;
-          options.warn?.(
-            `[openscout-runtime] A2A delivery failed for task ${task.taskId}: ${error instanceof Error ? error.message : String(error)}`,
-          );
-        })
-        .finally(() => {
-          activeTasks.delete(task.taskId);
-        });
-      activeTasks.set(task.taskId, run);
-      tasksToRun.push(run);
+    // Medium: Chunk workloads into batches of <= 50 to respect edge batch ceilings.
+    for (const workloadBatch of chunkArray([...exposuresByWorkload.keys()], MAX_WORKLOADS_PER_LEASE_REQUEST)) {
+      const leasePayload: A2ABrokerLeaseRequest = {
+        workloadIds: workloadBatch,
+        brokerNodeId: options.nodeId,
+        limit: 10,
+        leaseSeconds,
+      };
+      const response = await postControlJson<A2ABrokerLeaseResponse>(endpoint, A2A_BROKER_LEASE_PATH, leasePayload);
+      if (response.status !== 200 || !response.body || !Array.isArray(response.body.tasks)) {
+        continue;
+      }
+
+      for (const task of response.body.tasks) {
+        if (activeTasks.has(task.taskId)) continue;
+        leased += 1;
+        const run = processLeasedTask(endpoint, task, exposuresByWorkload)
+          .then((outcome) => {
+            if (outcome === "completed") completed += 1;
+            else rejected += 1;
+          })
+          .catch((error) => {
+            rejected += 1;
+            options.warn?.(
+              `[openscout-runtime] A2A delivery failed for task ${task.taskId}: ${error instanceof Error ? error.message : String(error)}`,
+            );
+          })
+          .finally(() => {
+            activeTasks.delete(task.taskId);
+          });
+        activeTasks.set(task.taskId, run);
+        tasksToRun.push(run);
+      }
     }
 
     await Promise.all(tasksToRun);
