@@ -1214,6 +1214,7 @@ const meshDiscoveryService = new BrokerMeshDiscoveryService({
   trustedPeerNodeIds: () => new Set(
     trustedPeerStore?.listTrustedPeers().flatMap((peer) => peer.nodeId ? [peer.nodeId] : []) ?? [],
   ),
+  directDiscoveryEnabled: () => directNetworkingEnabled(),
   fetchPeerAgents: (peerBrokerUrl) => fetchPeerAgents(peerBrokerUrl, daemonMeshPeerFetch),
   log: (message) => console.log(message),
 });
@@ -6169,7 +6170,7 @@ function startBrokerCoordination(): void {
   worktreeRetirement.start();
   setTimeout(recoverStartupWork, 0).unref();
 
-  if (!meshInstanceRefusal && directNetworkingEnabled()) {
+  if (!meshInstanceRefusal) {
     meshDiscoveryService.discoverPeers().catch((error) => {
       console.error("[openscout-runtime] initial mesh discovery failed:", error);
     });
@@ -6177,7 +6178,6 @@ function startBrokerCoordination(): void {
 
   if (!meshInstanceRefusal && Number.isFinite(discoveryIntervalMs) && discoveryIntervalMs > 0) {
     setInterval(() => {
-      if (!directNetworkingEnabled()) return;
       meshDiscoveryService.discoverPeers().catch((error) => {
         console.error("[openscout-runtime] periodic mesh discovery failed:", error);
       });

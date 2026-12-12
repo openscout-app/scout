@@ -35,6 +35,12 @@ export type BrokerMeshDiscoveryServiceDeps = {
   notifyPeerOnline: (nodeId: string) => void;
   /** Unenrolled nodes remain discoverable for pairing, but expose no agent snapshot. */
   trustedPeerNodeIds?: () => ReadonlySet<string>;
+  /**
+   * Whether unmanaged candidate discovery (Tailscale / seed probing) is enabled.
+   * When false, approved trusted peers still synchronize agent rosters without
+   * triggering new candidate discovery.
+   */
+  directDiscoveryEnabled?: () => boolean;
   discoverNodes?: (options: MeshDiscoveryOptions) => Promise<MeshDiscoveryResult>;
   fetchPeerAgents?: (brokerUrl: string) => Promise<PeerAgentRoster>;
   log?: (message: string) => void;
@@ -170,26 +176,36 @@ export class BrokerMeshDiscoveryService {
   }
 
   private async runDiscovery(seeds: string[]): Promise<MeshDiscoveryResult> {
-    const result = await this.discoverNodes({
-      localNodeId: this.deps.nodeId,
-      localBrokerUrl: this.deps.brokerUrl,
-      defaultPort: this.deps.defaultPort,
-      meshId: this.deps.meshId,
-      seeds: [...this.deps.seedUrls, ...seeds],
-    });
+    const directDiscoveryActive = this.deps.directDiscoveryEnabled ? this.deps.directDiscoveryEnabled() : true;
+    const effectiveSeeds = [...this.deps.seedUrls, ...seeds];
+    let discovered: NodeDefinition[] = [];
+    let probes: string[] = [];
 
-    for (const node of result.discovered) {
-      await this.deps.upsertNode(node);
-      // A previously-unreachable peer may have come back; flush deferred outbox
-      // entries targeting it without waiting for the next backoff window.
-      this.deps.notifyPeerOnline(node.id);
+    if (directDiscoveryActive) {
+      const result = await this.discoverNodes({
+        localNodeId: this.deps.nodeId,
+        localBrokerUrl: this.deps.brokerUrl,
+        defaultPort: this.deps.defaultPort,
+        meshId: this.deps.meshId,
+        seeds: effectiveSeeds,
+      });
+      discovered = result.discovered;
+      probes = result.probes;
+
+      for (const node of discovered) {
+        await this.deps.upsertNode(node);
+        // A previously-unreachable peer may have come back; flush deferred outbox
+        // entries targeting it without waiting for the next backoff window.
+        this.deps.notifyPeerOnline(node.id);
+      }
     }
 
-    await this.syncPeerAgents(result.discovered);
+    // Approved trusted peers stay synchronized even when unmanaged candidate discovery is off.
+    await this.syncPeerAgents(discovered);
 
     return {
-      discovered: result.discovered,
-      probes: result.probes,
+      discovered,
+      probes,
     };
   }
 

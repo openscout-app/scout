@@ -159,7 +159,7 @@ function untrustedChain(root: string, dir: string, command: string): string | un
 }
 
 /** Bounded regular-file reads also refuse FIFOs and final symlinks. */
-function readExtensionFile(path: string, limit: number): string {
+function readExtensionFileBytes(path: string, limit: number): Buffer {
   const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
     if (!fstatSync(fd).isFile()) throw new Error("not a regular file");
@@ -171,8 +171,12 @@ function readExtensionFile(path: string, limit: number): string {
       size += n;
     }
     if (size > limit) throw new Error("file exceeds size limit");
-    return buffer.subarray(0, size).toString("utf8");
+    return buffer.subarray(0, size);
   } finally { closeSync(fd); }
+}
+
+function readExtensionFile(path: string, limit: number): string {
+  return readExtensionFileBytes(path, limit).toString("utf8");
 }
 
 export const SCOUT_EXTENSION_DOCS_MAX_BYTES = 64 * 1024;
@@ -464,9 +468,11 @@ export function scoutExtensionDigest(extension: ScoutExtension): string {
   if (statSync(manifest).size > 16 * 1024 || statSync(extension.command).size > 32 * 1024 * 1024) throw new Error("extension exceeds digest size bound");
   const hash = createHash("sha256").update(readFileSync(manifest)).update("\0").update(readFileSync(extension.command));
   if (extension.app) {
-    const sortedSurfaces = [...extension.app.surfaces].sort((a, b) => a.entryRelative.localeCompare(b.entryRelative));
+    const sortedSurfaces = [...extension.app.surfaces].sort((a, b) =>
+      a.entryRelative < b.entryRelative ? -1 : a.entryRelative > b.entryRelative ? 1 : 0,
+    );
     for (const surface of sortedSurfaces) {
-      const content = readExtensionFile(surface.entry, SCOUT_EXTENSION_SURFACE_MAX_BYTES);
+      const content = readExtensionFileBytes(surface.entry, SCOUT_EXTENSION_SURFACE_MAX_BYTES);
       hash.update("\0surface:").update(surface.entryRelative).update("\0").update(content);
     }
   }

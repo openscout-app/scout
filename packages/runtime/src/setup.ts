@@ -38,8 +38,8 @@ import { readStableNodeQualifier } from "./node-identity.js";
 import {
   defaultDirectNetworkingSettings,
   defaultOpenScoutNetworkSettings,
-  normalizeDirectNetworkingSettings,
   normalizeOpenScoutNetworkSettings,
+  resolveDirectNetworkingSettingsFromNetwork,
   type DirectNetworkingRuntimeSettings,
   type OpenScoutNetworkRuntimeSettings,
 } from "./open-scout-network.js";
@@ -1858,7 +1858,7 @@ async function normalizeSettingsRecord(
     },
     network: {
       openScoutNetwork: normalizeOpenScoutNetworkSettings(network.openScoutNetwork),
-      directNetworking: normalizeDirectNetworkingSettings(network.directNetworking),
+      directNetworking: resolveDirectNetworkingSettingsFromNetwork(network),
     },
     phone: {
       favorites: normalizeStringList(phone.favorites),

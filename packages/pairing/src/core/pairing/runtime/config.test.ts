@@ -74,6 +74,8 @@ test("pairing config resolves the hosted relay even when direct discovery is dis
   process.env.OPENSCOUT_SUPPORT_DIRECTORY = supportDir;
   try {
     expect(resolvedPairingConfig({}).relay).toBe("wss://mesh.oscout.net/v1/relay");
+    // Non-production instances stay isolated from the default hosted relay.
+    expect(resolvedPairingConfig({ OPENSCOUT_INSTANCE: "dev" }).relay).toBeNull();
 
     writeFileSync(join(supportDir, "settings.json"), JSON.stringify({
       network: {

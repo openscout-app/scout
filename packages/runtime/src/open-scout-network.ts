@@ -30,14 +30,24 @@ export function defaultDirectNetworkingSettings(): DirectNetworkingRuntimeSettin
   };
 }
 
-export function normalizeDirectNetworkingSettings(input: unknown): DirectNetworkingRuntimeSettings {
+export function normalizeDirectNetworkingSettings(
+  input: unknown,
+  legacyOpenScoutNetwork?: unknown,
+): DirectNetworkingRuntimeSettings {
   const base = defaultDirectNetworkingSettings();
   const record = isRecord(input) ? input : {};
-  return {
-    enabled: typeof record.enabled === "boolean"
-      ? record.enabled
-      : base.enabled,
-  };
+  if (typeof record.enabled === "boolean") {
+    return { enabled: record.enabled };
+  }
+  if (isRecord(legacyOpenScoutNetwork) && legacyOpenScoutNetwork.discoveryEnabled === true) {
+    return { enabled: true };
+  }
+  return base;
+}
+
+export function resolveDirectNetworkingSettingsFromNetwork(network: unknown): DirectNetworkingRuntimeSettings {
+  const record = isRecord(network) ? network : {};
+  return normalizeDirectNetworkingSettings(record.directNetworking, record.openScoutNetwork);
 }
 
 export function readDirectNetworkingSettingsSync(): DirectNetworkingRuntimeSettings {
@@ -45,14 +55,7 @@ export function readDirectNetworkingSettingsSync(): DirectNetworkingRuntimeSetti
     const raw = readFileSync(resolveOpenScoutSupportPaths().settingsPath, "utf8");
     const parsed = JSON.parse(raw) as unknown;
     const network = isRecord(parsed) && isRecord(parsed.network) ? parsed.network : {};
-    if (isRecord(network.directNetworking) && typeof network.directNetworking.enabled === "boolean") {
-      return { enabled: network.directNetworking.enabled };
-    }
-    // Preserve direct networking for hosts that explicitly opted into legacy network discovery.
-    if (isRecord(network.openScoutNetwork) && network.openScoutNetwork.discoveryEnabled === true) {
-      return { enabled: true };
-    }
-    return defaultDirectNetworkingSettings();
+    return resolveDirectNetworkingSettingsFromNetwork(network);
   } catch {
     return defaultDirectNetworkingSettings();
   }
@@ -112,16 +115,13 @@ export function openScoutNetworkDiscoveryEnabled(env: RuntimeEnv = process.env):
 
 export function openScoutNetworkServiceEnvironment(env: RuntimeEnv = process.env): RuntimeEnv {
   const settings = readOpenScoutNetworkSettingsSync();
-  if (!settings.discoveryEnabled) {
-    return {};
-  }
-
   const next: RuntimeEnv = {};
-  if (!hasEnv(env, "OPENSCOUT_MESH_RENDEZVOUS_URL")) {
+  if (settings.discoveryEnabled && !hasEnv(env, "OPENSCOUT_MESH_RENDEZVOUS_URL")) {
     next.OPENSCOUT_MESH_RENDEZVOUS_URL = settings.rendezvousUrl;
   }
   if (
-    !hasEnv(env, "OPENSCOUT_PAIRING_RELAY_URL")
+    settings.keepPairingRelayRunning
+    && !hasEnv(env, "OPENSCOUT_PAIRING_RELAY_URL")
     && !hasEnv(env, "OPENSCOUT_MOBILE_PAIRING_RELAY_URL")
   ) {
     next.OPENSCOUT_PAIRING_RELAY_URL = settings.pairingRelayUrl;

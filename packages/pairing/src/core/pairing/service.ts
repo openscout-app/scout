@@ -144,7 +144,7 @@ export async function startScoutPairingSession(input: {
   const resolvedRelayUrl = input.forceManagedRelay
     ? null
     : input.relayUrl?.trim() || config.relay;
-  const startLocalRelay = input.forceManagedRelay || !resolvedRelayUrl || directNetworkingEnabled();
+  const startLocalRelay = Boolean(input.forceManagedRelay || directNetworkingEnabled());
 
   try {
     let managedRelay: Awaited<ReturnType<typeof startManagedRelay>> | null = null;
@@ -158,6 +158,8 @@ export async function startScoutPairingSession(input: {
         const detail = error instanceof Error ? error.message : String(error);
         console.warn(`[pairing] managed relay unavailable; continuing with configured relay: ${detail}`);
       }
+    } else if (!resolvedRelayUrl) {
+      throw new Error("Hosted pairing relay is not configured and direct networking is disabled.");
     }
     relay = managedRelay;
 

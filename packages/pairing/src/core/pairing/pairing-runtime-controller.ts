@@ -146,7 +146,7 @@ async function startControlledPairingRuntime(state: PairingRuntimeControllerStat
 
   try {
     let managedRelay: StartedManagedRelay | null = null;
-    if (directNetworking || !resolvedRelayUrl) {
+    if (directNetworking) {
       try {
         managedRelay = await startManagedRelay(relayPort);
       } catch (error) {
@@ -156,6 +156,8 @@ async function startControlledPairingRuntime(state: PairingRuntimeControllerStat
         const detail = error instanceof Error ? error.message : String(error);
         console.warn(`[pairing] managed relay unavailable; continuing with configured relay: ${detail}`);
       }
+    } else if (!resolvedRelayUrl) {
+      throw new Error("Hosted pairing relay is not configured and direct networking is disabled.");
     }
     state.relay = managedRelay;
 

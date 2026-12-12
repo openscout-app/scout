@@ -6,8 +6,9 @@ import { join } from "node:path";
 import type { MachineRecord, NodeDefinition } from "@openscout/protocol";
 
 import { BrokerMachineService, type MachineStore } from "./broker-machine-service.ts";
+import { BrokerMeshDiscoveryService } from "./broker-mesh-discovery-service.ts";
 import { resolveMeshBridgeExtension } from "./mesh-bridge-extension.ts";
-import { directNetworkingEnabled } from "./open-scout-network.ts";
+import { directNetworkingEnabled, openScoutNetworkServiceEnvironment } from "./open-scout-network.ts";
 import {
   findScoutExtension,
   readScoutExtensionSurface,
@@ -105,13 +106,19 @@ describe("direct networking boundary", () => {
     expect(defaults.network.directNetworking.enabled).toBe(false);
     expect(directNetworkingEnabled()).toBe(false);
 
-    // Raw legacy settings.json with discoveryEnabled=true and no directNetworking field stays opted in.
+    // Raw legacy settings.json with discoveryEnabled=true and no directNetworking field stays opted in,
+    // even across unrelated writeOpenScoutSettings() calls.
     mkdirSync(join(root, "support"), { recursive: true });
     writeFileSync(
       join(root, "support", "settings.json"),
       JSON.stringify({ network: { openScoutNetwork: { discoveryEnabled: true } } }),
       "utf8",
     );
+    expect(directNetworkingEnabled()).toBe(true);
+    const afterUnrelatedWrite = await writeOpenScoutSettings({
+      voice: { realtimeEnabled: true },
+    });
+    expect(afterUnrelatedWrite.network.directNetworking.enabled).toBe(true);
     expect(directNetworkingEnabled()).toBe(true);
 
     // Explicit directNetworking.enabled=false stored by writeOpenScoutSettings takes precedence over legacy discoveryEnabled.
@@ -122,6 +129,15 @@ describe("direct networking boundary", () => {
       },
     });
     expect(directNetworkingEnabled()).toBe(false);
+
+    // Hosted pairing relay env injection is decoupled from legacy discoveryEnabled.
+    await writeOpenScoutSettings({
+      network: {
+        openScoutNetwork: { discoveryEnabled: false, keepPairingRelayRunning: true },
+      },
+    });
+    expect(openScoutNetworkServiceEnvironment({}).OPENSCOUT_PAIRING_RELAY_URL).toBe("wss://mesh.oscout.net/v1/relay");
+    expect(openScoutNetworkServiceEnvironment({}).OPENSCOUT_MESH_RENDEZVOUS_URL).toBeUndefined();
 
     await writeOpenScoutSettings({
       network: {
@@ -164,6 +180,80 @@ describe("direct networking boundary", () => {
       neighborCount: 0,
     });
     expect(report.machines.some((m) => m.isSelf)).toBe(true);
+  });
+
+  test("BrokerMeshDiscoveryService skips candidate probing when direct discovery is off while still syncing trusted peers", async () => {
+    let discoverCalls = 0;
+    const fetchedPeerUrls: string[] = [];
+    const upsertedAgents: string[] = [];
+    const trustedPeerNode: NodeDefinition = {
+      id: "trusted-peer-1",
+      meshId: "openscout",
+      name: "peer-host",
+      advertiseScope: "mesh",
+      brokerUrl: "https://peer.example.test:43110",
+      registeredAt: Date.now(),
+    };
+
+    const service = new BrokerMeshDiscoveryService({
+      nodeId: "local-node",
+      brokerUrl: "http://127.0.0.1:43110",
+      defaultPort: 43110,
+      meshId: "openscout",
+      seedUrls: [],
+      nodeLocalProductAgentIds: new Set(),
+      runtime: {
+        snapshot: () => ({
+          nodes: { [trustedPeerNode.id]: trustedPeerNode },
+          actors: {},
+          agents: {},
+          endpoints: {},
+          conversations: {},
+          messages: {},
+          flights: {},
+          bindings: {},
+          collaboration: {},
+        }),
+        agent: () => undefined,
+      },
+      upsertNode: async () => {},
+      upsertAgent: async (agent) => { upsertedAgents.push(agent.id); },
+      notifyPeerOnline: () => {},
+      trustedPeerNodeIds: () => new Set([trustedPeerNode.id]),
+      directDiscoveryEnabled: () => false,
+      discoverNodes: async () => {
+        discoverCalls += 1;
+        return { discovered: [], probes: ["https://probe.example.test"] };
+      },
+      fetchPeerAgents: async (url) => {
+        fetchedPeerUrls.push(url);
+        return {
+          complete: true,
+          agents: [
+            {
+              id: "remote-agent-1",
+              kind: "agent",
+              displayName: "Remote Agent",
+              handle: "remote-agent",
+              labels: [],
+              metadata: {},
+              agentClass: "general",
+              capabilities: [],
+              wakePolicy: "on_demand",
+              homeNodeId: trustedPeerNode.id,
+              authorityNodeId: trustedPeerNode.id,
+              advertiseScope: "mesh",
+            },
+          ],
+        };
+      },
+    });
+
+    const result = await service.discoverPeers();
+    expect(discoverCalls).toBe(0);
+    expect(result).toEqual({ discovered: [], probes: [] });
+    expect(fetchedPeerUrls).toEqual(["https://peer.example.test:43110"]);
+    expect(upsertedAgents).toEqual(["remote-agent-1"]);
   });
 
   test("disabling direct networking does not refuse the mesh-bridge extension", () => {
