@@ -44,6 +44,7 @@ import { extractTraceContextFromHeaders, withTraceSpan } from "./trace-context.j
 import { handleAttachmentRoute, executeHostAttachmentRead, ATTACHMENT_READ_PATH, type AttachmentHttpDeps } from "./broker-attachments-http.js";
 import { createSessionMaterialsRead } from "./broker-session-materials-read.js";
 import { createSessionBriefRead, createSessionRadarRead, type SessionBriefReadDeps } from "./broker-session-brief-read.js";
+import { createBrokerBriefRead, queryExactOwnedFlights } from "./broker-brief-read.js";
 import { createBrokerRoleStageRoutes } from "./broker-role-stage-routes.js";
 import { readObservedSessions, type ObservedSessionReadDeps } from "./broker-observed-sessions-read.js";
 import { productionHandoffReadiness } from "./supervision-handoff/contracts.js";
@@ -770,6 +771,22 @@ export function createBrokerHttpRouter(
   };
   const readSessionBrief = createSessionBriefRead(sessionBriefDeps);
   const readSessionRadar = createSessionRadarRead(sessionBriefDeps);
+  const readBrokerBrief = createBrokerBriefRead({
+    nodeId,
+    readNode: () => brokerService.readNode(),
+    readAgentsSnapshot: async () => {
+      const snap = await brokerService.readSnapshot({ scope: "agents" });
+      return {
+        agents: snap.agents,
+        endpoints: snap.endpoints,
+      };
+    },
+    readEndpoints: runtime.peek ? () => runtime.peek!().endpoints : undefined,
+    readFlights: runtime.peek ? () => runtime.peek!().flights : undefined,
+    knownInvocations,
+    flightForInvocation: (invocationId) => runtime.flightForInvocation(invocationId),
+    readSessionRadar,
+  });
   const resolveAgentRepoSlug = (snap: RuntimeSnapshot, agentId: string | null | undefined): string | null => {
     if (!agentId) return null;
     for (const ep of Object.values(snap.endpoints ?? {})) {
@@ -4348,6 +4365,27 @@ export function createBrokerHttpRouter(
     const result = await readSessionBrief(url); json(response, result.status, result.body); return;
   }
 
+  if (method === "GET" && url.pathname === "/v1/brief") {
+    const tc = request.transportContext;
+    if (
+      !tc
+      || tc.transport === "remote"
+      || tc.guest
+      || tc.scoped
+      || tc.peer
+      || request.headers["x-openscout-forwarded-node-id"] !== undefined
+      || request.headers["forwarded"] !== undefined
+      || request.headers["x-forwarded-for"] !== undefined
+      || request.headers["origin"] !== undefined
+    ) {
+      json(response, 403, { error: "forbidden" });
+      return;
+    }
+    const result = await readBrokerBrief(url);
+    json(response, result.status, result.body);
+    return;
+  }
+
   if (method === "GET" && url.pathname === "/v1/observed-sessions/radar") {
     if (request.transportContext?.transport === "remote" || request.transportContext?.guest) { json(response, 403, { error: "forbidden" }); return; }
     const result = await readSessionRadar(url); json(response, result.status, result.body); return;
@@ -5400,6 +5438,30 @@ export function createBrokerHttpRouter(
         return;
       }
       stateFilter = rawState as FlightState;
+    }
+    const rawOwnershipValues = url.searchParams.getAll("ownership");
+    if (rawOwnershipValues.length > 1) {
+      json(response, 400, { error: "invalid_flight_ownership", detail: "Duplicate 'ownership' query parameter." });
+      return;
+    }
+    const ownershipParam = rawOwnershipValues[0];
+    if (ownershipParam !== undefined && ownershipParam !== "exact" && ownershipParam !== "causal") {
+      json(response, 400, { error: "invalid_flight_ownership", detail: `Unknown ownership mode '${ownershipParam}'.` });
+      return;
+    }
+    if (ownershipParam === "exact") {
+      const limit = Math.max(1, Math.min(200, parseLimit(url) ?? 50));
+      const owned = queryExactOwnedFlights(
+        { flights, knownInvocations },
+        { requesterSessionId, requesterId, state: stateFilter, limit },
+      );
+      json(response, 200, {
+        flights: owned.flights.map((flight) => projectFlightRecord(flight)),
+        totalMatched: owned.totalMatched,
+        stateFiltered: Boolean(stateFilter),
+        ownership: "exact",
+      });
+      return;
     }
     if (requesterSessionId || traceId || originFlightId) {
       const limit = parseLimit(url);

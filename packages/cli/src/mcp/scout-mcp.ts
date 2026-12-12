@@ -1,6 +1,18 @@
 import { registerOperatorHubTools } from "./operator-hub.ts";
 import { boardInstructions, registerBoardApp } from "./apps/board-app.ts";
-import { resolveLocalMcpProfile, type LocalMcpProfile } from "./local-tool-profile.ts";
+import {
+  buildScoutQueryDescription,
+  deriveScoutQueryGrantsFromToolFilter,
+  resolveLocalMcpProfile,
+  type LocalMcpProfile,
+  type ScoutQueryGrant,
+} from "./local-tool-profile.ts";
+import {
+  appendContextSpliceToBody,
+  buildCallerContextSplice,
+  ContextSpliceError,
+} from "../lib/core/broker/context-splice.ts";
+import { isRemoteA2AUrl } from "../lib/core/a2a/outbound.ts";
 import { claimedSessionHarness, claimedSessionId, directoryAgentSenderId, isOperatorSenderId } from "../lib/core/broker/sender.js";
 import { createHash, randomUUID } from "node:crypto";
 import { parseRosterAddress, REPLY_POINTS_CAPABILITY, REPLY_POINT_LIMITS, REPLY_POINT_STANCES, resolveRuntimeProfileFromTo, validateTaskAsk, validateTaskReply, WORK_PLAN_MODES, type AgentRosterTag, type ScoutTaskReply, type WorkPlanSpec, type WorkRunSummary, type WorkStartResponse } from "@openscout/protocol";
@@ -816,8 +828,8 @@ type ScoutMcpDependencies = {
   ) => Promise<WorkStartResponse>;
   listFlights?: (
     baseUrl: string,
-    filter?: { requesterSessionId?: string; requesterId?: string; state?: string; limit?: number },
-  ) => Promise<{ flights: ScoutFlightRecord[]; totalMatched?: number; stateFiltered?: boolean }>;
+    filter?: { requesterSessionId?: string; requesterId?: string; state?: string; limit?: number; ownership?: "exact" | "causal" },
+  ) => Promise<{ flights: ScoutFlightRecord[]; totalMatched?: number; stateFiltered?: boolean; ownership?: "exact" | "causal" }>;
   readProviderUsage?: (options: { refresh?: boolean }) => Promise<ProviderUsageReport>;
   providerQuotaWatchStorePath?: string;
   providerExecutionIdentity?: ProviderExecutionIdentity;
@@ -1620,6 +1632,33 @@ const askReceiptSchema = z.object({
       status: z.enum(["scheduled", "not_scheduled"]),
     })
     .optional(),
+  candidates: z
+    .array(
+      z.object({
+        selector: z.string(),
+        agentId: z.string(),
+        label: z.string().optional(),
+      }),
+    )
+    .max(3)
+    .optional(),
+  contextSplice: z
+    .object({
+      bundleSha256: z.string(),
+      totalBytes: z.number().int().nonnegative(),
+      truncated: z.boolean(),
+      items: z.array(
+        z.object({
+          kind: z.enum(["diff", "file"]),
+          label: z.string(),
+          sha256: z.string(),
+          bytes: z.number().int().nonnegative(),
+          originalBytes: z.number().int().nonnegative(),
+          truncated: z.boolean(),
+        }),
+      ),
+    })
+    .optional(),
   next: z
     .object({
       tool: z.enum(["agents_resolve", "agents_search", "agents_start"]),
@@ -1987,6 +2026,10 @@ function renderMcpAskPrimitiveSummary(receipt: ScoutAskReceipt): string {
           : " MCP notification was not scheduled.";
     }
     return `Ask ${receipt.state}${target}${flight}${work}.${workPage}${delivery}`;
+  }
+  if (receipt.state === "ambiguous" && receipt.candidates && receipt.candidates.length > 0) {
+    const selectors = receipt.candidates.slice(0, 3).map((candidate) => candidate.selector);
+    return `Ask was not sent: target is ambiguous. Retry with one of: ${selectors.join(", ")}.`;
   }
   if (receipt.next) {
     return `Ask was not sent: ${receipt.next.reason}`;
@@ -3868,7 +3911,7 @@ export function buildScoutMcpInstructions(
   }
   if (hasQuery) {
     lines.push(
-      "- Multi-source read-only queries: `scout_query` (`describe: \"all\"` for its QuickJS TypeScript API, or `code: \"...\"` to join local metadata in one call).",
+      "- Local read brief & multi-source queries: `scout_query` (call with `{}` for a fast budgeted local brief without writing JS, `code` to join local metadata in one call, or `describe: \"all\"` for TypeScript declarations).",
     );
   }
   if (hasBoard) {
@@ -3893,7 +3936,9 @@ export function createScoutMcpServer(options: {
   defaultCurrentDirectory: string;
   env?: NodeJS.ProcessEnv;
   dependencies?: Partial<ScoutMcpDependencies>;
+  profile?: LocalMcpProfile;
   toolFilter?: (toolName: string) => boolean;
+  queryGrantFilter?: (grant: ScoutQueryGrant) => boolean;
   /** For a server whose tools serve many connections: the connection of the current call. */
   sessionScope?: () => ScoutMcpSessionScope | undefined;
 }): McpServer {
@@ -3903,9 +3948,19 @@ export function createScoutMcpServer(options: {
     ...options.dependencies,
   };
 
-  // Tool exposure policy must gate registration itself, not a later
-  // tools/list projection: an unregistered tool rejects tools/call too.
-  const toolFilter = options.toolFilter ?? resolveLocalMcpProfile(env.OPENSCOUT_MCP_PROFILE).includes;
+  // Tool exposure policy and scout_query read grants derive from one profile
+  // table. Never allow a profile's grants to silently widen a narrower custom
+  // toolFilter: reject conflicting policy inputs up front.
+  if (options.profile && options.toolFilter && options.toolFilter !== options.profile.includes) {
+    throw new Error("Conflicting MCP policy: pass either `profile` or a custom `toolFilter`, not both.");
+  }
+  const resolvedProfile = options.profile
+    ?? (!options.toolFilter ? resolveLocalMcpProfile(env.OPENSCOUT_MCP_PROFILE) : undefined);
+  const toolFilter = options.toolFilter ?? resolvedProfile!.includes;
+  const baseQueryGrantFilter = resolvedProfile?.queryGrants ?? deriveScoutQueryGrantsFromToolFilter(toolFilter);
+  const queryGrantFilter = options.queryGrantFilter
+    ? (grant: ScoutQueryGrant) => baseQueryGrantFilter(grant) && options.queryGrantFilter!(grant)
+    : baseQueryGrantFilter;
 
   const server = new McpServer({
     name: "openscout",
@@ -6074,6 +6129,15 @@ export function createScoutMcpServer(options: {
         aliasProject: z.string().optional().describe("Project root for `to=alias:<name>`."),
         aliasHost: z.string().optional().describe("Authority node for `to=alias:<name>`."),
         body: z.string().min(1),
+        attachDiff: z
+          .union([z.boolean(), z.string().min(1).max(200)])
+          .optional()
+          .describe("Splice caller-side git diff (true for HEAD, or a git rev range) sealed with SHA-256."),
+        attachFiles: z
+          .array(z.string().min(1).max(512))
+          .max(16)
+          .optional()
+          .describe("Splice caller-side repo-contained text files sealed with SHA-256 (secret files and escapes rejected)."),
         currentDirectory: z.string().optional(),
         senderId: z.string().optional(),
         traceparent: z.string().optional().describe("W3C traceparent for correlation."),
@@ -6175,7 +6239,9 @@ export function createScoutMcpServer(options: {
       on: onHost,
       aliasProject,
       aliasHost,
-      body,
+      body: rawBody,
+      attachDiff,
+      attachFiles,
       currentDirectory,
       senderId,
       replyToSessionId,
@@ -6288,6 +6354,35 @@ export function createScoutMcpServer(options: {
         : !operator && !ref && !predecessor && !channel && !targetTo && !effectiveProfile && (effectiveRuntime || resolvedHarness || resolvedModel || resolvedReasoningEffort || shouldResolveRole)
           ? resolvedCurrentDirectory
         : undefined;
+      const hasContextSplice = (attachDiff !== undefined && attachDiff !== false)
+        || (attachFiles?.length ?? 0) > 0;
+      if (hasContextSplice) {
+        let earlySpliceError: string | null = null;
+        if ((rawTargetTo && isRemoteA2AUrl(rawTargetTo)) || (targetTo && isRemoteA2AUrl(targetTo))) {
+          earlySpliceError = "Remote A2A URL asks cannot be combined with attachDiff or attachFiles.";
+        } else if (!options.defaultCurrentDirectory?.trim() || options.defaultCurrentDirectory.trim() === "/") {
+          earlySpliceError = "Context splicing requires a configured workspace root.";
+        }
+        if (earlySpliceError) {
+          return presentAskReceipt(
+            {
+              ok: false,
+              state: "failed" as const,
+              ids: {},
+              error: { code: "invalid_request" as const, message: earlySpliceError },
+            },
+            {
+              resolvedReplyMode,
+              timeoutSeconds,
+              resolvedCurrentDirectory,
+              resolvedSenderId,
+              targetLabel: targetTo ?? targetProjectPath,
+              targetSession,
+              swarmId: resolveAskSwarmId({ workItem, labels, relation }),
+            },
+          );
+        }
+      }
       // The callback file is read on this side: the task may run on another host.
       const taskCallback = callback ? await readTaskCallbackFile(resolve(resolvedCurrentDirectory, callback)) : undefined;
       // Decision pictures are read on this side, like the callback, and sent as images.
@@ -6303,7 +6398,33 @@ export function createScoutMcpServer(options: {
         execution: Boolean(effectiveRuntime || harness || model || reasoningEffort || placement || resolvedSandbox || effectiveOnHost || projectPath || effectiveProfile || shouldResolveRole || workspace === "new_worktree" || session === "new"), relation: Boolean(relation),
         decisionImages: taskDecision?.images.length ?? 0 });
       const taskImage = image ? await readTaskImage(resolve(resolvedCurrentDirectory, image)) : undefined;
-      let structuredContent: ScoutAskReceipt = crewResolution && !crewResolution.ok
+      let contextSplice: Awaited<ReturnType<typeof buildCallerContextSplice>> = null;
+      let contextSpliceError: string | null = null;
+      if (hasContextSplice) {
+        // Pin caller-side context splicing strictly to the trusted session workspace
+        // (`options.defaultCurrentDirectory`), never letting the tool argument
+        // `currentDirectory` override the containment root.
+        try {
+          contextSplice = await buildCallerContextSplice({
+            currentDirectory: options.defaultCurrentDirectory,
+            attachDiff,
+            attachFiles,
+          });
+        } catch (error) {
+          contextSpliceError = error instanceof ContextSpliceError
+            ? error.message
+            : (error instanceof Error ? error.message : String(error));
+        }
+      }
+      const body = appendContextSpliceToBody(rawBody, contextSplice);
+      let structuredContent: ScoutAskReceipt = contextSpliceError
+        ? {
+            ok: false,
+            state: "failed" as const,
+            ids: {},
+            error: { code: "invalid_request" as const, message: contextSpliceError },
+          }
+        : crewResolution && !crewResolution.ok
         ? {
             ok: false,
             state: "failed" as const,
@@ -6391,6 +6512,7 @@ export function createScoutMcpServer(options: {
             ...(workItem ? { workItem } : {}),
             ...(labels ? { labels } : {}),
             ...(channel ? { channel } : {}),
+            ...(resolveExplicitSessionId(env) ? { requesterSessionId: resolveExplicitSessionId(env)! } : {}),
             ...(resolvedReplyToSessionId ? { replyToSessionId: resolvedReplyToSessionId } : {}),
             ...(claimedSessionHarness(resolvedReplyToSessionId, env) ? { replyToSessionHarness: claimedSessionHarness(resolvedReplyToSessionId, env) } : {}),
             ...((traceparent ?? env.TRACEPARENT) ? { traceparent: traceparent ?? env.TRACEPARENT } : {}),
@@ -6403,6 +6525,12 @@ export function createScoutMcpServer(options: {
               ...(aliasHost ? { nodeId: aliasHost } : {}),
             } : undefined,
           });
+      if (contextSplice) {
+        structuredContent = {
+          ...structuredContent,
+          contextSplice: contextSplice.summary,
+        };
+      }
 
       return presentAskReceipt(structuredContent, { resolvedReplyMode, timeoutSeconds, resolvedCurrentDirectory, resolvedSenderId,
         targetLabel: targetTo ?? targetProjectPath, targetSession, swarmId: resolveAskSwarmId({ workItem, labels, relation }) });
@@ -8178,7 +8306,7 @@ export function createScoutMcpServer(options: {
     );
     const addressService = createAddressQueryService(deps.addressServiceDeps);
 
-    if (toolFilter("whoami")) {
+    if (queryGrantFilter("whoami")) {
       ops.push({
         id: "whoami",
         section: "core",
@@ -8205,7 +8333,7 @@ export function createScoutMcpServer(options: {
       });
     }
 
-    if (toolFilter("agents_search")) {
+    if (queryGrantFilter("agents")) {
       ops.push({
         id: "agents",
         section: "core",
@@ -8244,7 +8372,7 @@ export function createScoutMcpServer(options: {
       });
     }
 
-    if (toolFilter("sessions_radar")) {
+    if (queryGrantFilter("sessions")) {
       ops.push({
         id: "sessions",
         section: "core",
@@ -8268,6 +8396,9 @@ export function createScoutMcpServer(options: {
           const radar = deps.readSessionRadar
             ? await deps.readSessionRadar(radarInput, requestEnv)
             : await readObservedSessionRadar({ env: requestEnv }, radarInput);
+          if (radar.availability === "unavailable") {
+            throw new ScoutQueryOperationError("Observed session radar is unavailable.", { retryable: true });
+          }
           const rawSessions = Array.isArray(radar.sessions) ? radar.sessions : [];
           return {
             nodeId: radar.nodeId ?? null,
@@ -8294,7 +8425,7 @@ export function createScoutMcpServer(options: {
       });
     }
 
-    if (toolFilter("invocations_get")) {
+    if (queryGrantFilter("flights")) {
       const QUERY_FLIGHT_STATES = [
         "queued",
         "waking",
@@ -8310,15 +8441,20 @@ export function createScoutMcpServer(options: {
         requesterId?: string;
         state?: string;
         limit?: number;
-      }): Promise<{ flights: ScoutFlightRecord[]; totalMatched?: number; stateFiltered?: boolean }> => {
+        ownership?: "exact" | "causal";
+      }): Promise<{ flights: ScoutFlightRecord[]; totalMatched?: number; stateFiltered?: boolean; ownership?: "exact" | "causal" }> => {
         if (deps.listFlights) {
           return deps.listFlights(brokerUrl, filter);
         }
         const params = new URLSearchParams();
         if (filter.requesterSessionId) {
           params.set("requesterSessionId", filter.requesterSessionId);
-        } else if (filter.requesterId) {
+        }
+        if (filter.requesterId) {
           params.set("requesterId", filter.requesterId);
+        }
+        if (filter.ownership) {
+          params.set("ownership", filter.ownership);
         }
         if (filter.state) {
           params.set("state", filter.state);
@@ -8332,6 +8468,7 @@ export function createScoutMcpServer(options: {
           flights?: ScoutFlightRecord[];
           totalMatched?: number;
           stateFiltered?: boolean;
+          ownership?: "exact" | "causal";
         }>(
           brokerUrl,
           path,
@@ -8345,6 +8482,7 @@ export function createScoutMcpServer(options: {
           flights,
           ...(typeof payload?.totalMatched === "number" ? { totalMatched: payload.totalMatched } : {}),
           ...(typeof payload?.stateFiltered === "boolean" ? { stateFiltered: payload.stateFiltered } : {}),
+          ...(payload?.ownership ? { ownership: payload.ownership } : {}),
         };
       };
 
@@ -8394,10 +8532,12 @@ export function createScoutMcpServer(options: {
 
           if (opts?.flightId) {
             if (ownerScope === "session" && explicitSessionId) {
-              let sessionResult: { flights: ScoutFlightRecord[]; totalMatched?: number };
+              let sessionResult: { flights: ScoutFlightRecord[]; totalMatched?: number; ownership?: "exact" | "causal" };
               try {
                 sessionResult = await fetchScopedBrokerFlights({
                   requesterSessionId: explicitSessionId,
+                  ...(explicitAgentId ? { requesterId: explicitAgentId } : {}),
+                  ownership: "exact",
                   limit: 200,
                 });
               } catch (error) {
@@ -8406,7 +8546,16 @@ export function createScoutMcpServer(options: {
                   { retryable: true },
                 );
               }
-              const bySession = sessionResult.flights.find((f) => f.id === opts.flightId);
+              if (sessionResult.ownership !== "exact") {
+                throw new ScoutQueryOperationError(
+                  "Broker does not support exact session-owned flight queries.",
+                  { retryable: false },
+                );
+              }
+              const bySession = sessionResult.flights.find((f) => (
+                f.id === opts.flightId
+                && (!explicitAgentId || f.requesterId === explicitAgentId)
+              ));
               if (bySession) {
                 if (opts.state && bySession.state !== opts.state) {
                   return { ownerId, ownerScope, totalMatched: 0, truncated: false, flights: [] };
@@ -8450,17 +8599,20 @@ export function createScoutMcpServer(options: {
 
           const limit = opts?.limit ?? 20;
           const pageLimit = 200;
-          let scopedResult: { flights: ScoutFlightRecord[]; totalMatched?: number; stateFiltered?: boolean };
+          let scopedResult: { flights: ScoutFlightRecord[]; totalMatched?: number; stateFiltered?: boolean; ownership?: "exact" | "causal" };
           try {
             if (ownerScope === "session" && explicitSessionId) {
               scopedResult = await fetchScopedBrokerFlights({
                 requesterSessionId: explicitSessionId,
+                ...(explicitAgentId ? { requesterId: explicitAgentId } : {}),
+                ownership: "exact",
                 ...(opts?.state ? { state: opts.state } : {}),
                 limit: pageLimit,
               });
             } else {
               scopedResult = await fetchScopedBrokerFlights({
                 requesterId: explicitAgentId!,
+                ownership: "exact",
                 ...(opts?.state ? { state: opts.state } : {}),
                 limit: pageLimit,
               });
@@ -8472,6 +8624,13 @@ export function createScoutMcpServer(options: {
             );
           }
 
+          if (ownerScope === "session" && explicitSessionId && scopedResult.ownership !== "exact") {
+            throw new ScoutQueryOperationError(
+              "Broker does not support exact session-owned flight queries.",
+              { retryable: false },
+            );
+          }
+
           const hasBackendTotal = typeof scopedResult.totalMatched === "number";
           const backendTotal = hasBackendTotal
             ? scopedResult.totalMatched!
@@ -8479,16 +8638,21 @@ export function createScoutMcpServer(options: {
           const backendTruncated = hasBackendTotal
             ? backendTotal > scopedResult.flights.length
             : scopedResult.flights.length >= pageLimit;
-          const sorted = scopedResult.flights
-            .filter((flight) => !opts?.state || flight.state === opts.state)
+          const ownedFlights = scopedResult.flights.filter((flight) => (
+            (!explicitAgentId || flight.requesterId === explicitAgentId)
+            && (!opts?.state || flight.state === opts.state)
+          ));
+          const sorted = ownedFlights
             .sort((a, b) => (b.startedAt ?? 0) - (a.startedAt ?? 0));
           const sliced = sorted.slice(0, limit);
           const stateRequested = Boolean(opts?.state);
+          const backendConfirmedExact = scopedResult.ownership === "exact"
+            && (!stateRequested || scopedResult.stateFiltered === true);
+          const filteredOutClientSide = ownedFlights.length < scopedResult.flights.length;
           const backendConfirmedStateFilter = !stateRequested || scopedResult.stateFiltered === true;
-          const legacyUnfilteredTruncated = stateRequested
-            && !backendConfirmedStateFilter
+          const legacyUnfilteredTruncated = ((stateRequested && !backendConfirmedStateFilter) || filteredOutClientSide)
             && backendTruncated;
-          const totalMatched = backendConfirmedStateFilter
+          const totalMatched = backendConfirmedExact || (backendConfirmedStateFilter && !filteredOutClientSide)
             ? Math.max(backendTotal, sorted.length)
             : sorted.length;
           return {
@@ -8502,7 +8666,7 @@ export function createScoutMcpServer(options: {
       });
     }
 
-    if (toolFilter("providers")) {
+    if (queryGrantFilter("providers")) {
       const snapshotDeps = () => ({
         env: requestEnv,
         readUsage: readProviderUsageSnapshot,
@@ -8549,58 +8713,60 @@ export function createScoutMcpServer(options: {
       });
     }
 
-    ops.push(
-      {
-        id: "address.list",
-        section: "address",
-        namespace: "address",
-        methodName: "list",
-        methodDts:
-          "/** List local scoped A2A addresses from this host's store (local-only; never uses remote host credentials). */\n  list(): Promise<{ local: Array<{ agentId: string; workloadId: string; scope: AddressScope; posture: AddressPosture; cardVisibility: \"private\" | \"members\" | \"public\"; offlineQueue: \"hub\" | \"reject\"; canonicalUrl: string | null; workloadUrl: string | null; updatedAt: string }> }>;",
-        inputSchema: addressListQueryInputSchema,
-        execute: async () => addressService.list(),
-      },
-      {
-        id: "address.previewSet",
-        section: "address",
-        namespace: "address",
-        methodName: "previewSet",
-        methodDts:
-          "/** Dry-run structured diff for listing or updating an agent's scoped A2A address. Never mutates state. */\n  previewSet(opts: { agent: string; scope?: AddressScope; team?: string; owner?: string; node?: string; slug?: string; posture?: AddressPosture; card?: \"private\" | \"members\" | \"public\"; offlineQueue?: \"hub\" | \"reject\"; issuers?: string[]; subjects?: string[]; maxTtlSeconds?: number; localOnly?: boolean }): Promise<{ dryRun: true; requiresApproval: true; action: \"set\"; agentId: string; workloadId: string; before: Record<string, unknown> | null; after: Record<string, unknown>; changes: AddressDiffChange[]; canonicalUrl: string | null; workloadUrl: string | null; edgeSync: \"upsert\" | \"revoke\" | \"skipped\" }>;",
-        inputSchema: addressPreviewSetQueryInputSchema,
-        execute: async (opts) => addressService.previewSet(opts),
-      },
-      {
-        id: "address.previewUnlist",
-        section: "address",
-        namespace: "address",
-        methodName: "previewUnlist",
-        methodDts:
-          "/** Dry-run structured diff for unlisting an agent from a2a.openscout.app. Never mutates state. */\n  previewUnlist(opts: { target: string; localOnly?: boolean }): Promise<{ dryRun: true; requiresApproval: true; action: \"unlist\"; workloadId: string; agentId?: string; before: Record<string, unknown> | null; after: null; changes: AddressDiffChange[]; edgeSync: \"revoke\" | \"skipped\" }>;",
-        inputSchema: addressPreviewUnlistQueryInputSchema,
-        execute: async (opts) => addressService.previewUnlist(opts),
-      },
-      {
-        id: "address.previewGrant",
-        section: "address",
-        namespace: "address",
-        methodName: "previewGrant",
-        methodDts:
-          "/** Dry-run structured diff for granting explicit A2A actions to a principal. Requires explicit actions; never mutates state. */\n  previewGrant(opts: { target: string; principal: string; actions: AddressGrantAction[]; expiresAt?: string }): Promise<{ dryRun: true; requiresApproval: true; action: \"grant\"; workloadId: string; agentId?: string; before: null; after: { principalId: string; allowedActions: AddressGrantAction[]; expiresAt?: string }; changes: AddressDiffChange[] }>;",
-        inputSchema: addressPreviewGrantQueryInputSchema,
-        execute: async (opts) => addressService.previewGrant(opts),
-      },
-      {
-        id: "address.previewUngrant",
-        section: "address",
-        namespace: "address",
-        methodName: "previewUngrant",
-        methodDts:
-          "/** Dry-run preview of an intended principal grant revocation (remote grant presence is not queried locally). Never mutates state. */\n  previewUngrant(opts: { target: string; principal: string }): Promise<{ dryRun: true; requiresApproval: true; action: \"ungrant\"; workloadId: string; agentId?: string; before: null; after: null; intendedRevoke: { principalId: string }; changes: AddressDiffChange[]; note: string }>;",
-        inputSchema: addressPreviewUngrantQueryInputSchema,
-        execute: async (opts) => addressService.previewUngrant(opts),
-      },
-    );
+    if (queryGrantFilter("address")) {
+      ops.push(
+        {
+          id: "address.list",
+          section: "address",
+          namespace: "address",
+          methodName: "list",
+          methodDts:
+            "/** List local scoped A2A addresses from this host's store (local-only; never uses remote host credentials). */\n  list(): Promise<{ local: Array<{ agentId: string; workloadId: string; scope: AddressScope; posture: AddressPosture; cardVisibility: \"private\" | \"members\" | \"public\"; offlineQueue: \"hub\" | \"reject\"; canonicalUrl: string | null; workloadUrl: string | null; updatedAt: string }> }>;",
+          inputSchema: addressListQueryInputSchema,
+          execute: async () => addressService.list(),
+        },
+        {
+          id: "address.previewSet",
+          section: "address",
+          namespace: "address",
+          methodName: "previewSet",
+          methodDts:
+            "/** Dry-run structured diff for listing or updating an agent's scoped A2A address. Never mutates state. */\n  previewSet(opts: { agent: string; scope?: AddressScope; team?: string; owner?: string; node?: string; slug?: string; posture?: AddressPosture; card?: \"private\" | \"members\" | \"public\"; offlineQueue?: \"hub\" | \"reject\"; issuers?: string[]; subjects?: string[]; maxTtlSeconds?: number; localOnly?: boolean }): Promise<{ dryRun: true; requiresApproval: true; action: \"set\"; agentId: string; workloadId: string; before: Record<string, unknown> | null; after: Record<string, unknown>; changes: AddressDiffChange[]; canonicalUrl: string | null; workloadUrl: string | null; edgeSync: \"upsert\" | \"revoke\" | \"skipped\" }>;",
+          inputSchema: addressPreviewSetQueryInputSchema,
+          execute: async (opts) => addressService.previewSet(opts),
+        },
+        {
+          id: "address.previewUnlist",
+          section: "address",
+          namespace: "address",
+          methodName: "previewUnlist",
+          methodDts:
+            "/** Dry-run structured diff for unlisting an agent from a2a.openscout.app. Never mutates state. */\n  previewUnlist(opts: { target: string; localOnly?: boolean }): Promise<{ dryRun: true; requiresApproval: true; action: \"unlist\"; workloadId: string; agentId?: string; before: Record<string, unknown> | null; after: null; changes: AddressDiffChange[]; edgeSync: \"revoke\" | \"skipped\" }>;",
+          inputSchema: addressPreviewUnlistQueryInputSchema,
+          execute: async (opts) => addressService.previewUnlist(opts),
+        },
+        {
+          id: "address.previewGrant",
+          section: "address",
+          namespace: "address",
+          methodName: "previewGrant",
+          methodDts:
+            "/** Dry-run structured diff for granting explicit A2A actions to a principal. Requires explicit actions; never mutates state. */\n  previewGrant(opts: { target: string; principal: string; actions: AddressGrantAction[]; expiresAt?: string }): Promise<{ dryRun: true; requiresApproval: true; action: \"grant\"; workloadId: string; agentId?: string; before: null; after: { principalId: string; allowedActions: AddressGrantAction[]; expiresAt?: string }; changes: AddressDiffChange[] }>;",
+          inputSchema: addressPreviewGrantQueryInputSchema,
+          execute: async (opts) => addressService.previewGrant(opts),
+        },
+        {
+          id: "address.previewUngrant",
+          section: "address",
+          namespace: "address",
+          methodName: "previewUngrant",
+          methodDts:
+            "/** Dry-run preview of an intended principal grant revocation (remote grant presence is not queried locally). Never mutates state. */\n  previewUngrant(opts: { target: string; principal: string }): Promise<{ dryRun: true; requiresApproval: true; action: \"ungrant\"; workloadId: string; agentId?: string; before: null; after: null; intendedRevoke: { principalId: string }; changes: AddressDiffChange[]; note: string }>;",
+          inputSchema: addressPreviewUngrantQueryInputSchema,
+          execute: async (opts) => addressService.previewUngrant(opts),
+        },
+      );
+    }
 
     return ops;
   }
@@ -8608,14 +8774,13 @@ export function createScoutMcpServer(options: {
   server.registerTool(
     "scout_query",
     {
-      title: "Query Scout with JavaScript · read-only",
-      description:
-        "Run a strictly read-only async JavaScript snippet in QuickJS WASM to join and shape local Scout metadata (whoami, agents, local sessions, caller-owned flights, pure provider headroom snapshots, local A2A addresses, and dry-run policy diffs). Pass exactly one of `code` or `describe`. Example: `return (await scout.agents({ limit: 5 })).candidates;`",
+      title: "Query Scout · read-only brief & QuickJS sandbox",
+      description: buildScoutQueryDescription(queryGrantFilter),
       inputSchema: z.object({
         code: z
           .string()
           .optional()
-          .describe("Async JS snippet body (auto-wrapped) or ES module (`export default async ({ scout }) => ...`). Mutually exclusive with `describe`."),
+          .describe("Async JS snippet body (auto-wrapped) or ES module (`export default async ({ scout }) => ...`). Omit both `code` and `describe` for a fast zero-arg local brief."),
         describe: z
           .enum(SCOUT_QUERY_DESCRIBE_SECTIONS)
           .optional()
@@ -8623,10 +8788,10 @@ export function createScoutMcpServer(options: {
         timeoutMs: z
           .number()
           .int()
-          .min(1_000)
+          .min(50)
           .max(60_000)
           .optional()
-          .describe("Wall-clock budget in milliseconds (default 15000, max 60000)."),
+          .describe("Wall-clock budget in milliseconds (zero-arg brief: 50..5000ms, default 1500; code mode: clamped to 1000..60000ms, default 15000)."),
       }).strict(),
       annotations: {
         readOnlyHint: true,
@@ -8636,17 +8801,16 @@ export function createScoutMcpServer(options: {
       },
     },
     async ({ code, describe, timeoutMs }) => {
+      const startedMono = performance.now();
       const hasCodeParam = code !== undefined;
       const hasDescribeParam = describe !== undefined;
 
-      if (hasCodeParam === hasDescribeParam) {
-        const message = hasCodeParam
-          ? "Pass exactly one of `code` or `describe`, not both."
-          : "Pass exactly one of `code` or `describe` (for example `describe: \"all\"` or `code: \"return (await scout.agents({ limit: 5 })).candidates;\"`).";
+      if (hasCodeParam && hasDescribeParam) {
+        const message = "Pass at most one of `code` or `describe`, not both.";
         const structuredContent = {
           ok: false,
           error: message,
-          field: hasCodeParam ? "describe" : "code",
+          field: "describe",
           retryable: false,
           truncated: false,
           logs: [] as string[],
@@ -8681,9 +8845,43 @@ export function createScoutMcpServer(options: {
       const brokerUrl = deps.resolveBrokerUrl();
       const explicitAgentId = resolveExplicitQueryAgentId(requestEnv);
       const explicitSessionId = resolveExplicitSessionId(requestEnv);
-      const resolvedSenderId = hasDescribeParam
-        ? (explicitAgentId ?? "")
-        : await resolveMcpSenderId(deps, undefined, sessionCwd, requestEnv);
+
+      const isBriefMode = !hasCodeParam && !hasDescribeParam;
+      const briefBudgetMs = Math.max(50, Math.min(5_000, timeoutMs ?? 1_500));
+      const briefDeadlineMono = startedMono + briefBudgetMs;
+
+      let resolvedSenderId: string;
+      let senderTimedOut = false;
+      if (hasDescribeParam) {
+        resolvedSenderId = explicitAgentId ?? "";
+      } else if (isBriefMode) {
+        const senderRemaining = Math.max(0, Math.floor(briefDeadlineMono - performance.now()));
+        if (senderRemaining <= 0) {
+          resolvedSenderId = explicitAgentId ?? "";
+          senderTimedOut = true;
+        } else {
+          const senderOutcome = await new Promise<{ timedOut: boolean; senderId: string }>((resolveSender) => {
+            let settled = false;
+            const done = (result: { timedOut: boolean; senderId: string }) => {
+              if (settled) return;
+              settled = true;
+              clearTimeout(timer);
+              resolveSender(result);
+            };
+            const timer = setTimeout(() => done({ timedOut: true, senderId: explicitAgentId ?? "" }), senderRemaining);
+            Promise.resolve()
+              .then(() => resolveMcpSenderId(deps, undefined, sessionCwd, requestEnv))
+              .then(
+                (id) => done({ timedOut: performance.now() > briefDeadlineMono, senderId: id }),
+                () => done({ timedOut: performance.now() > briefDeadlineMono, senderId: explicitAgentId ?? "" }),
+              );
+          });
+          resolvedSenderId = senderOutcome.senderId;
+          senderTimedOut = senderOutcome.timedOut;
+        }
+      } else {
+        resolvedSenderId = await resolveMcpSenderId(deps, undefined, sessionCwd, requestEnv);
+      }
 
       const operations = buildScoutQueryOperations({
         sessionCwd,
@@ -8706,6 +8904,110 @@ export function createScoutMcpServer(options: {
               .filter((op) => describe === "all" || op.section === describe)
               .map((op) => op.id),
           },
+        };
+      }
+
+      // Zero-arg `scout_query({})`: cooperatively budgeted, local-only brief strictly scoped
+      // to the active profile's read grants (zero JS output tokens, zero `next` field).
+      if (isBriefMode) {
+        const opById = new Map(operations.map((op) => [op.id, op]));
+
+        type BriefOutcome =
+          | { status: "ok"; value: unknown }
+          | { status: "timed_out" }
+          | { status: "unavailable" };
+
+        const runSection = (opId: string, arg?: unknown): Promise<BriefOutcome> => {
+          const op = opById.get(opId);
+          if (!op) {
+            return Promise.resolve({ status: "unavailable" });
+          }
+          const remaining = Math.floor(briefDeadlineMono - performance.now());
+          if (remaining <= 0) {
+            return Promise.resolve({ status: "timed_out" });
+          }
+          return new Promise<BriefOutcome>((resolveSection) => {
+            let settled = false;
+            const done = (outcome: BriefOutcome) => {
+              if (settled) return;
+              settled = true;
+              clearTimeout(timer);
+              resolveSection(outcome);
+            };
+            const timer = setTimeout(() => done({ status: "timed_out" }), remaining);
+            Promise.resolve()
+              .then(() => op.execute(arg))
+              .then(
+                (value) => {
+                  if (performance.now() > briefDeadlineMono) {
+                    done({ status: "timed_out" });
+                    return;
+                  }
+                  done({ status: "ok", value });
+                },
+                () => {
+                  if (performance.now() > briefDeadlineMono) {
+                    done({ status: "timed_out" });
+                    return;
+                  }
+                  done({ status: "unavailable" });
+                },
+              );
+          });
+        };
+
+        const sectionDefs: Array<{ key: "whoami" | "agents" | "sessions" | "flights" | "providers" | "address"; opId: string; arg?: unknown }> = [];
+        if (opById.has("whoami")) sectionDefs.push({ key: "whoami", opId: "whoami" });
+        if (opById.has("agents")) sectionDefs.push({ key: "agents", opId: "agents", arg: { limit: 12 } });
+        if (opById.has("sessions")) sectionDefs.push({ key: "sessions", opId: "sessions", arg: { limit: 8 } });
+        if (opById.has("flights")) sectionDefs.push({ key: "flights", opId: "flights", arg: { limit: 10 } });
+        if (opById.has("providers.snapshot")) sectionDefs.push({ key: "providers", opId: "providers.snapshot" });
+        if (sectionDefs.length === 0 && opById.has("address.list")) {
+          sectionDefs.push({ key: "address", opId: "address.list" });
+        }
+
+        const outcomes = await Promise.all(
+          sectionDefs.map(async (def) => ({
+            key: def.key,
+            outcome: def.key === "whoami" && senderTimedOut
+              ? ({ status: "timed_out" } as BriefOutcome)
+              : await runSection(def.opId, def.arg),
+          })),
+        );
+
+        const sectionsStatus: Record<string, "ok" | "timed_out" | "unavailable"> = {};
+        const timedOut: string[] = [];
+        const briefBody: Record<string, unknown> = {
+          ok: true,
+          mode: "brief",
+          schema: "scout.query-brief/v1",
+          generatedAt: deps.providerNow?.() ?? Date.now(),
+        };
+
+        for (const { key, outcome } of outcomes) {
+          sectionsStatus[key] = outcome.status;
+          if (outcome.status === "timed_out") {
+            timedOut.push(key);
+          } else if (outcome.status === "ok") {
+            briefBody[key] = outcome.value;
+          }
+        }
+
+        const elapsedMs = Math.max(0, Math.round(performance.now() - startedMono));
+        const allOk = !senderTimedOut
+          && Object.values(sectionsStatus).every((status) => status === "ok")
+          && elapsedMs <= briefBudgetMs;
+        briefBody.coverage = {
+          status: allOk ? "complete" : "partial",
+          budgetMs: briefBudgetMs,
+          elapsedMs,
+          sections: sectionsStatus,
+          timedOut,
+        };
+
+        return {
+          content: createPlainTextContent(JSON.stringify(briefBody)),
+          structuredContent: briefBody,
         };
       }
 
@@ -8744,7 +9046,7 @@ export function createScoutMcpServer(options: {
       };
       const textParts: string[] = [];
       if (run.value !== undefined) {
-        textParts.push(typeof run.value === "string" ? run.value : JSON.stringify(run.value, null, 2));
+        textParts.push(typeof run.value === "string" ? run.value : JSON.stringify(run.value));
       }
       if (run.logs.length > 0) {
         textParts.push(`Logs:\n${run.logs.map((line) => `  ${line}`).join("\n")}`);
@@ -8767,7 +9069,7 @@ export async function runScoutMcpServer(options: {
   const server = createScoutMcpServer({
     defaultCurrentDirectory: options.defaultCurrentDirectory,
     env: options.env,
-    toolFilter: options.profile?.includes,
+    profile: options.profile,
   });
   const transport = new StdioServerTransport();
   await server.connect(transport);

@@ -4,10 +4,13 @@ import {
   SCOUT_MCP_LOCAL_COMPUTER_TOOLS,
   SCOUT_MCP_LOCAL_COORDINATION_TOOLS,
   SCOUT_MCP_LOCAL_DEFAULT_TOOLS,
+  SCOUT_MCP_LOCAL_LEAN_TOOLS,
 } from "@openscout/protocol";
 import {
+  buildScoutQueryDescription,
   COMPUTER_PROFILE_TOOLS,
   COORDINATION_PROFILE_TOOLS,
+  LEAN_PROFILE_TOOLS,
   resolveLocalMcpProfile,
 } from "./local-tool-profile.ts";
 
@@ -76,5 +79,61 @@ describe("local MCP profiles", () => {
     expect(resolveLocalMcpProfile("default").includes("ask")).toBe(true);
     expect(resolveLocalMcpProfile("default").includes("scua_act")).toBe(true);
     expect(resolveLocalMcpProfile("full").includes("anything")).toBe(true);
+    // Bare `query` keeps default,query canonical semantics intact.
+    const bareQuery = resolveLocalMcpProfile("query");
+    expect(bareQuery.name).toBe("query");
+    expect(bareQuery.includes("ask")).toBe(true);
+    expect(bareQuery.includes("scout_query")).toBe(true);
+    expect(bareQuery.includes("scua_act")).toBe(true);
+  });
+
+  test("lean profile exposes 5 tools, derives full read-only queryGrants, composes cleanly, and generates byte-stable grant-accurate descriptions", () => {
+    const lean = resolveLocalMcpProfile("lean");
+    expect(lean.name).toBe("lean");
+    expect(LEAN_PROFILE_TOOLS).toEqual([...SCOUT_MCP_LOCAL_LEAN_TOOLS]);
+    expect(LEAN_PROFILE_TOOLS).toEqual(["ask", "reply", "invocations_wait", "show", "scout_query"]);
+    for (const tool of LEAN_PROFILE_TOOLS) expect(lean.includes(tool)).toBe(true);
+    for (const hidden of ["whoami", "agents_search", "sessions_radar", "invocations_get", "providers", "scua_act"]) {
+      expect(lean.includes(hidden)).toBe(false);
+    }
+    for (const grant of ["whoami", "agents", "sessions", "flights", "providers", "address"] as const) {
+      expect(lean.queryGrants(grant)).toBe(true);
+    }
+
+    const leanGit = resolveLocalMcpProfile("lean,git");
+    expect(leanGit.name).toBe("lean,git");
+    expect(leanGit.includes("ask")).toBe(true);
+    expect(leanGit.includes("diff_read")).toBe(true);
+    expect(leanGit.includes("scua_act")).toBe(false);
+
+    const leanComp = resolveLocalMcpProfile("computer,lean");
+    expect(leanComp.name).toBe("lean,computer");
+    expect(leanComp.includes("ask")).toBe(true);
+    expect(leanComp.includes("scua_act")).toBe(true);
+    expect(leanComp.includes("agents_search")).toBe(false);
+
+    expect(() => resolveLocalMcpProfile("lean,default")).toThrow(/Cannot combine lean/);
+    expect(() => resolveLocalMcpProfile("lean,coordination")).toThrow(/Cannot combine lean/);
+
+    // Byte-stable description with grant-accurate Promise.all example.
+    const leanDesc1 = buildScoutQueryDescription(lean.queryGrants);
+    const leanDesc2 = buildScoutQueryDescription(lean.queryGrants);
+    expect(leanDesc1).toBe(leanDesc2);
+    expect(leanDesc1).toContain("Promise.all([scout.agents(");
+    expect(leanDesc1).toContain("`{}`");
+
+    // computer,query lacks agents/sessions grants -> description example must NOT cite scout.agents().
+    const compQuery = resolveLocalMcpProfile("computer,query");
+    expect(compQuery.queryGrants("agents")).toBe(false);
+    expect(compQuery.queryGrants("address")).toBe(true);
+    const compDesc = buildScoutQueryDescription(compQuery.queryGrants);
+    expect(compDesc).not.toContain("scout.agents(");
+    expect(compDesc).toContain("scout.address.list()");
+
+    // whoami-only grant must NOT emit ungranted scout.address.list() in example.
+    const whoamiOnlyDesc = buildScoutQueryDescription((grant) => grant === "whoami");
+    expect(whoamiOnlyDesc).toContain("grants: whoami");
+    expect(whoamiOnlyDesc).toContain("scout.whoami()");
+    expect(whoamiOnlyDesc).not.toContain("scout.address.list()");
   });
 });

@@ -816,6 +816,29 @@
           "type": "string",
           "minLength": 1
         },
+        "attachDiff": {
+          "description": "Splice caller-side git diff (true for HEAD, or a git rev range) sealed with SHA-256 (local clients only).",
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200
+            }
+          ]
+        },
+        "attachFiles": {
+          "description": "Splice caller-side repo-contained text files sealed with SHA-256 (local clients only; secret files and escapes rejected).",
+          "type": "array",
+          "maxItems": 16,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 512
+          }
+        },
         "currentDirectory": {
           "type": "string"
         },

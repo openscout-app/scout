@@ -7,6 +7,7 @@ export type ScoutCommandName =
     | "permission-hook"
   | "desktop"
   | "app"
+  | "brief"
   | "status"
   | "quarantine"
   | "lifecycle"
@@ -316,6 +317,8 @@ export async function loadScoutCommandHandler(name: ScoutCommandName): Promise<S
       return (await import("./connections.ts")).runConnectionsCommand;
     case "whoami":
       return (await import("./whoami.ts")).runWhoAmICommand;
+    case "brief":
+      return (await import("./brief.ts")).runBriefCommand;
     case "here":
       return (await import("./here.ts")).runHereCommand;
   }

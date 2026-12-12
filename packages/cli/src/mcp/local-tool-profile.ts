@@ -4,8 +4,88 @@ import {
   SCOUT_MCP_LOCAL_COMPUTER_TOOLS,
   SCOUT_MCP_LOCAL_COORDINATION_TOOLS,
   SCOUT_MCP_LOCAL_DEFAULT_TOOLS,
+  SCOUT_MCP_LOCAL_LEAN_TOOLS,
 } from "@openscout/protocol";
 import { ScoutCliError } from "../cli/errors.ts";
+
+/**
+ * Canonical read-only metadata grant keys for `scout_query` (and zero-arg brief).
+ * Order is fixed so generated tool descriptions and API surfaces stay byte-stable.
+ */
+export const SCOUT_QUERY_GRANTS = [
+  "whoami",
+  "agents",
+  "sessions",
+  "flights",
+  "providers",
+  "address",
+] as const;
+
+export type ScoutQueryGrant = (typeof SCOUT_QUERY_GRANTS)[number];
+
+const SCOUT_QUERY_GRANT_TOOL_MAP: Record<Exclude<ScoutQueryGrant, "address">, string> = {
+  whoami: "whoami",
+  agents: "agents_search",
+  sessions: "sessions_radar",
+  flights: "invocations_get",
+  providers: "providers",
+};
+
+export function deriveScoutQueryGrantsFromToolFilter(
+  toolFilter: (tool: string) => boolean,
+): (grant: ScoutQueryGrant) => boolean {
+  return (grant) => {
+    if (grant === "address") return true;
+    return toolFilter(SCOUT_QUERY_GRANT_TOOL_MAP[grant]);
+  };
+}
+
+/**
+ * Deterministic, byte-stable description for `scout_query` derived strictly from
+ * the active profile's read-only grant set, with a grant-accurate `Promise.all`
+ * example and zero-arg brief guidance.
+ */
+export function buildScoutQueryDescription(
+  queryGrants: (grant: ScoutQueryGrant) => boolean,
+): string {
+  const enabled = SCOUT_QUERY_GRANTS.filter((grant) => queryGrants(grant));
+  const capabilities: string[] = [];
+  if (queryGrants("whoami")) capabilities.push("whoami");
+  if (queryGrants("agents")) capabilities.push("agents");
+  if (queryGrants("sessions")) capabilities.push("local sessions");
+  if (queryGrants("flights")) capabilities.push("caller-owned flights");
+  if (queryGrants("providers")) capabilities.push("pure provider headroom");
+  if (queryGrants("address")) capabilities.push("local A2A addresses & dry-run diffs");
+
+  const scopeText = capabilities.length > 0 ? capabilities.join(", ") : "local Scout metadata";
+  let example: string;
+  if (queryGrants("agents") && queryGrants("sessions")) {
+    example = "const [a, s] = await Promise.all([scout.agents({ limit: 5 }), scout.sessions({ activeOnly: true, limit: 5 })]); return { a: a.candidates, s: s.sessions };";
+  } else if (queryGrants("agents") && queryGrants("whoami")) {
+    example = "const [me, a] = await Promise.all([scout.whoami(), scout.agents({ limit: 5 })]); return { me, agents: a.candidates };";
+  } else if (queryGrants("agents")) {
+    example = "return (await scout.agents({ limit: 5 })).candidates;";
+  } else if (queryGrants("sessions")) {
+    example = "return (await scout.sessions({ activeOnly: true, limit: 5 })).sessions;";
+  } else if (queryGrants("flights")) {
+    example = "return (await scout.flights({ limit: 5 })).flights;";
+  } else if (queryGrants("providers")) {
+    example = "return await scout.providers.snapshot();";
+  } else if (queryGrants("whoami")) {
+    example = "return await scout.whoami();";
+  } else if (queryGrants("address")) {
+    example = "return await scout.address.list();";
+  } else {
+    example = "return null;";
+  }
+
+  return [
+    `Read-only local Scout brief & QuickJS query sandbox (${scopeText}; grants: ${enabled.join(",")}).`,
+    "Call with `{}` (zero args) for a fast budgeted local brief without writing JS.",
+    "Pass `code` to join/shape in one call, or `describe` for TypeScript declarations (never both).",
+    `Example: \`${example}\``,
+  ].join(" ");
+}
 
 // Every generally available non-default tool belongs to exactly one group.
 // invocations_ask is a deprecated compatibility exception, not a domain tool.
@@ -36,7 +116,19 @@ export const LOCAL_MCP_TOOL_GROUPS = {
   ],
 } as const;
 
-export type LocalMcpProfile = { name: string; includes: (tool: string) => boolean };
+export type LocalMcpProfile = {
+  name: string;
+  includes: (tool: string) => boolean;
+  queryGrants: (grant: ScoutQueryGrant) => boolean;
+};
+
+/**
+ * Minimal 5-tool coordination profile (`ask`, `reply`, `invocations_wait`, `show`,
+ * `scout_query`). Collapses local read-only metadata into `scout_query` (zero-arg
+ * brief + JS joins) while composing cleanly with `computer` or optional groups.
+ */
+export const LEAN_PROFILE_TOOLS: readonly string[] = [...SCOUT_MCP_LOCAL_LEAN_TOOLS];
+export const LEAN_PROFILE_QUERY_GRANTS: readonly ScoutQueryGrant[] = [...SCOUT_QUERY_GRANTS];
 
 /**
  * Coordination tools plus inline MCP App backing tools, without the `scua_*`
@@ -64,32 +156,49 @@ export function resolveLocalMcpProfile(value = "default"): LocalMcpProfile {
 
   if (tokens.has("full")) {
     if (tokens.size !== 1) throw new ScoutCliError(`Invalid MCP profile "${value}". Use full on its own.`);
-    return { name: "full", includes: () => true };
+    return {
+      name: "full",
+      includes: () => true,
+      queryGrants: () => true,
+    };
   }
 
   const hasDefault = tokens.has("default");
   const hasCoordination = tokens.has("coordination");
+  const hasLean = tokens.has("lean");
   const hasComputer = tokens.has("computer");
   if (hasDefault && hasCoordination) {
     throw new ScoutCliError(`Invalid MCP profile "${value}". Cannot combine default and coordination.`);
   }
+  if (hasLean && (hasDefault || hasCoordination)) {
+    throw new ScoutCliError(`Invalid MCP profile "${value}". Cannot combine lean with default or coordination.`);
+  }
 
   tokens.delete("default");
   tokens.delete("coordination");
+  tokens.delete("lean");
   tokens.delete("computer");
 
   const optionalGroups = [...tokens].sort();
   for (const name of optionalGroups) {
     if (!Object.hasOwn(LOCAL_MCP_TOOL_GROUPS, name)) {
       throw new ScoutCliError(
-        `Invalid MCP profile "${value}". Use default, coordination, computer, full on its own, or comma-separated groups: ${Object.keys(LOCAL_MCP_TOOL_GROUPS).join(", ")}.`,
+        `Invalid MCP profile "${value}". Use default, coordination, lean, computer, full on its own, or comma-separated groups: ${Object.keys(LOCAL_MCP_TOOL_GROUPS).join(", ")}.`,
       );
     }
   }
 
   const tools = new Set<string>();
   let canonicalPrefix: string[];
-  if (hasCoordination) {
+  if (hasLean) {
+    for (const tool of LEAN_PROFILE_TOOLS) tools.add(tool);
+    if (hasComputer) {
+      for (const tool of COMPUTER_PROFILE_TOOLS) tools.add(tool);
+      canonicalPrefix = ["lean", "computer"];
+    } else {
+      canonicalPrefix = ["lean"];
+    }
+  } else if (hasCoordination) {
     for (const tool of COORDINATION_PROFILE_TOOLS) tools.add(tool);
     if (hasComputer) {
       for (const tool of COMPUTER_PROFILE_TOOLS) tools.add(tool);
@@ -109,8 +218,13 @@ export function resolveLocalMcpProfile(value = "default"): LocalMcpProfile {
     for (const tool of LOCAL_MCP_TOOL_GROUPS[name as keyof typeof LOCAL_MCP_TOOL_GROUPS]) tools.add(tool);
   }
 
+  const includes = (tool: string) => tools.has(tool);
+  const leanGrantSet = hasLean ? new Set<ScoutQueryGrant>(LEAN_PROFILE_QUERY_GRANTS) : null;
+  const fallbackGrants = deriveScoutQueryGrantsFromToolFilter(includes);
+  const queryGrants = (grant: ScoutQueryGrant) => (leanGrantSet ? leanGrantSet.has(grant) : fallbackGrants(grant));
+
   const name = [...canonicalPrefix, ...optionalGroups].join(",") || "default";
-  return { name, includes: tool => tools.has(tool) };
+  return { name, includes, queryGrants };
 }
 
 /** Leave an implicit stdio install unpinned so it can inherit its host's env. */
@@ -146,7 +260,7 @@ export interface LocalMcpProfileDescription {
   toolCount: number;
   tools: string[];
   baseProfiles: Array<{
-    name: "default" | "coordination" | "computer" | "full";
+    name: "default" | "coordination" | "lean" | "computer" | "full";
     summary: string;
     toolCount: number;
   }>;
@@ -170,6 +284,7 @@ export function listAllLocalMcpProfileTools(
   const all = new Set<string>([
     ...SCOUT_MCP_LOCAL_DEFAULT_TOOLS,
     ...COORDINATION_PROFILE_TOOLS,
+    ...LEAN_PROFILE_TOOLS,
     ...COMPUTER_PROFILE_TOOLS,
   ]);
   for (const tools of Object.values(LOCAL_MCP_TOOL_GROUPS)) {
@@ -210,7 +325,7 @@ export function describeLocalMcpProfile(
     };
   });
 
-  const countFor = (baseName: "default" | "coordination" | "computer" | "full") => {
+  const countFor = (baseName: "default" | "coordination" | "lean" | "computer" | "full") => {
     const profile = resolveLocalMcpProfile(baseName);
     return allTools.filter((tool) => profile.includes(tool)).length;
   };
@@ -231,6 +346,11 @@ export function describeLocalMcpProfile(
         name: "coordination",
         summary: "Coordination + inline app tools without scua_*",
         toolCount: countFor("coordination"),
+      },
+      {
+        name: "lean",
+        summary: "Minimal 5-tool coordination profile (ask, reply, invocations_wait, show, scout_query)",
+        toolCount: countFor("lean"),
       },
       {
         name: "computer",

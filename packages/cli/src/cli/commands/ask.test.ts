@@ -19,6 +19,7 @@ import {
   resolveCrewRoleForAskOptions,
   runAskWithOptions,
 } from "./ask.ts";
+import { buildScoutAskReceipt } from "../../lib/core/broker/ask.ts";
 
 describe("formatScoutAskReceiptError", () => {
   const sessionId = "0199aaaa-bbbb-7ccc-8ddd-eeeeffff0000";
@@ -754,5 +755,95 @@ describe("runAskWithOptions inline wait parity", () => {
     } finally {
       process.exitCode = previousExitCode ?? 0;
     }
+  });
+
+  test("buildScoutAskReceipt emits up to 3 directly copyable selectors on ambiguity and formatScoutAskReceiptError renders them", () => {
+    const receipt = buildScoutAskReceipt({
+      target: { target: { kind: "agent_label", label: "reviewer" }, display: "@reviewer" },
+      currentDirectory: "/tmp",
+      result: {
+        usedBroker: true,
+        targetDiagnostic: {
+          state: "ambiguous",
+          candidates: [
+            { agentId: "rev-a", label: "@opus" },
+            { agentId: "rev-b", label: "@reviewer" },
+            { agentId: "rev-c", label: "@reviewer" },
+            { agentId: "rev-d", label: "@reviewer.delta" },
+          ],
+        },
+      },
+    });
+    expect(receipt.ok).toBe(false);
+    expect(receipt.state).toBe("ambiguous");
+    // `@opus` would promote to a runtime profile, so it MUST emit exact `id:rev-a`.
+    expect(receipt.candidates).toEqual([
+      { selector: "id:rev-a", agentId: "rev-a", label: "@opus" },
+      { selector: "id:rev-b", agentId: "rev-b", label: "@reviewer" },
+      { selector: "id:rev-c", agentId: "rev-c", label: "@reviewer" },
+    ]);
+    const formatted = formatScoutAskReceiptError(receipt, "reviewer");
+    expect(formatted).toContain("id:rev-a");
+    expect(formatted).toContain("id:rev-b");
+    expect(formatted).toContain("id:rev-c");
+    expect(formatted).not.toContain("reviewer.delta");
+
+    // Protocol-recognized prefixes like `@agent-id:else`, `@sid:different`, `@binding:else`
+    // must also fall back to exact `id:<agentId>` so retries never change destination.
+    const prefixReceipt = buildScoutAskReceipt({
+      target: { target: { kind: "agent_label", label: "x" }, display: "@x" },
+      currentDirectory: "/tmp",
+      result: {
+        usedBroker: true,
+        targetDiagnostic: {
+          state: "ambiguous",
+          candidates: [
+            { agentId: "ag-1", label: "@agent-id:else" },
+            { agentId: "ag-2", label: "@sid:different" },
+            { agentId: "ag-3", label: "@binding:else" },
+            { agentId: "ag-4", label: "@https://example.org" },
+          ],
+        },
+      },
+    });
+    expect(prefixReceipt.candidates?.map((c) => c.selector)).toEqual(["id:ag-1", "id:ag-2", "id:ag-3"]);
+
+    const urlReceipt = buildScoutAskReceipt({
+      target: { target: { kind: "agent_label", label: "remote" }, display: "@remote" },
+      currentDirectory: "/tmp",
+      result: {
+        usedBroker: true,
+        targetDiagnostic: {
+          state: "ambiguous",
+          candidates: [
+            { agentId: "ag-url", label: "@https://example.org" },
+          ],
+        },
+      },
+    });
+    expect(urlReceipt.candidates?.map((c) => c.selector)).toEqual(["id:ag-url"]);
+  });
+
+  test("parseAskCommandOptions handles --attach-diff, --attach-file, and rejects them on remote A2A URLs", () => {
+    const local = parseAskCommandOptions(
+      ["--to", "reviewer", "--attach-diff", "--attach-file", "README.md", "Review this"],
+      "/tmp/repo",
+    );
+    expect(local.attachDiff).toBe(true);
+    expect(local.attachFiles).toEqual(["README.md"]);
+    expect(local.message).toBe("Review this");
+
+    const ranged = parseAskCommandOptions(
+      ["--to", "reviewer", "--attach-diff=main...HEAD", "Review branch"],
+      "/tmp/repo",
+    );
+    expect(ranged.attachDiff).toBe("main...HEAD");
+
+    expect(() =>
+      parseAskCommandOptions(
+        ["--to", "https://a2a.openscout.app/@alice/reviewer", "--attach-file", "README.md", "Hi"],
+        "/tmp/repo",
+      ),
+    ).toThrow(/Remote A2A URL asks cannot be combined/u);
   });
 });

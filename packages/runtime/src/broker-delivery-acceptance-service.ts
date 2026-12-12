@@ -724,6 +724,10 @@ export class BrokerDeliveryAcceptanceService {
     });
     const deliveryChannel = routeChannelForTarget(payload) ?? payload.channel?.trim();
     const attachments = normalizeDeliveryAttachments(payload.attachments, this.options.createId);
+    const requesterSessionId =
+      this.options.metadataStringValue(payload.invocationMetadata, "requesterSessionId")
+      || this.options.metadataStringValue(payload.messageMetadata, "requesterSessionId")
+      || undefined;
     const replyToSessionId =
       payload.replyToSessionId?.trim()
       || this.options.metadataStringValue(payload.invocationMetadata, "replyToSessionId")
@@ -1594,6 +1598,7 @@ export class BrokerDeliveryAcceptanceService {
           ? { [TASK_READY_NOTIFY_KEY]: { on: true, byId: requesterId, at: createdAt } } : {}),
         ...(payload.task?.because ? { because: payload.task.because } : {}),
         ...(payload.task?.callback ? { callback: payload.task.callback } : {}),
+        ...(requesterSessionId ? { requesterSessionId } : {}),
         ...(replyToSessionId ? { replyToSessionId } : {}),
         completion,
         completionRelation: payload.relation,

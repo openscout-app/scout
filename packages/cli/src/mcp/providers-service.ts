@@ -172,8 +172,12 @@ export async function resolveExecutionIdentity(
 export function resolveExplicitSessionId(env: NodeJS.ProcessEnv): string | null {
   return (
     env.OPENSCOUT_SESSION_ID?.trim()
-    || env.CLAUDE_SESSION_ID?.trim()
     || env.CODEX_THREAD_ID?.trim()
+    || env.OPENSCOUT_CODEX_THREAD_ID?.trim()
+    || env.CLAUDE_CODE_SESSION_ID?.trim()
+    || env.CLAUDE_SESSION_ID?.trim()
+    || env.CLAUDE_CODE_REMOTE_SESSION_ID?.trim()
+    || env.ANTIGRAVITY_CONVERSATION_ID?.trim()
     || null
   );
 }

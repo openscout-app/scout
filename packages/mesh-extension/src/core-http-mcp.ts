@@ -222,6 +222,8 @@ export class CoreHttpAdapter {
       const isAsk = !a.fyi, operator = a.operator === true;
       if (a.callback) throw new Error('callback paths are host-local; send the ask through a local Scout client');
       if (a.decision) throw new Error('decision cards read local pictures; send the ask through a local Scout client');
+      if (a.attachDiff !== undefined && a.attachDiff !== false) throw new Error('attachDiff is host-local; send the ask through a local Scout client');
+      if (Array.isArray(a.attachFiles) && a.attachFiles.length > 0) throw new Error('attachFiles paths are host-local; send the ask through a local Scout client');
       if (a.role && !a.to && !a.targetSessionId && !a.targetAgentId && !a.targetLabel && !a.runtime && !a.harness && !a.profile && !operator && !a.ref && !a.continue && !a.channel) {
         throw new Error('crew.json role bindings are host-local; pass an explicit runtime or target, or send the ask through a local Scout client');
       }

@@ -46,6 +46,16 @@ export const SCOUT_MCP_LOCAL_COMPUTER_TOOLS = [
   "scua_wm_windows", "scua_wm_place", "scua_wm_stage", "scua_wm_distribute", "scua_wm_undo",
 ] as const;
 
+// Minimal 5-tool coordination profile: 4 action verbs + 1 read-only query/brief
+// surface (`scout_query`). Composes with `computer` or optional domain groups.
+export const SCOUT_MCP_LOCAL_LEAN_TOOLS = [
+  "ask",
+  "reply",
+  "invocations_wait",
+  "show",
+  "scout_query",
+] as const;
+
 // The tools in every local coding session. The CLI registers these names and
 // the runtime uses them for Claude's launch allowlist. Not the hosted mcp:core tier.
 export const SCOUT_MCP_LOCAL_DEFAULT_TOOLS = [

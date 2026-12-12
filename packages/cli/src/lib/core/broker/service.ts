@@ -4210,6 +4210,7 @@ export async function askScoutAgentById(input: {
   workspace?: ScoutAskWorkspace;
   senderContext?: ScoutAskSenderContext;
   labels?: string[];
+  requesterSessionId?: string;
   replyToSessionId?: string;
   replyToSessionHarness?: AgentHarness;
   traceparent?: string;
@@ -4241,6 +4242,7 @@ export async function askScoutAgentById(input: {
     workspace: input.workspace,
     senderContext: input.senderContext,
     labels: input.labels,
+    requesterSessionId: input.requesterSessionId,
     replyToSessionId: input.replyToSessionId,
     replyToSessionHarness: input.replyToSessionHarness,
     traceparent: input.traceparent,
@@ -4271,6 +4273,7 @@ export async function askScoutSessionById(input: {
   workspace?: ScoutAskWorkspace;
   senderContext?: ScoutAskSenderContext;
   labels?: string[];
+  requesterSessionId?: string;
   replyToSessionId?: string;
   replyToSessionHarness?: AgentHarness;
   traceparent?: string;
@@ -4297,6 +4300,7 @@ export async function askScoutSessionById(input: {
     workspace: input.workspace,
     senderContext: input.senderContext,
     labels: input.labels,
+    requesterSessionId: input.requesterSessionId,
     replyToSessionId: input.replyToSessionId,
     replyToSessionHarness: input.replyToSessionHarness,
     traceparent: input.traceparent,
@@ -4390,6 +4394,7 @@ export async function deliverScoutAsk(input: {
   labels?: string[];
   projectAgent?: ScoutProjectAgentSpec;
   targetSessionId?: string;
+  requesterSessionId?: string;
   replyToSessionId?: string;
   replyToSessionHarness?: AgentHarness;
   traceparent?: string;
@@ -4458,10 +4463,12 @@ export async function deliverScoutAsk(input: {
     workspace: input.workspace,
     labels,
   });
+  const requesterSessionId = input.requesterSessionId?.trim();
   const replyToSessionId = input.replyToSessionId?.trim();
   const deliveryMetadata = {
     ...askMetadata,
     ...(targetSessionId ? { targetSessionId } : {}),
+    ...(requesterSessionId ? { requesterSessionId } : {}),
     ...(replyToSessionId ? { replyToSessionId } : {}),
     ...(input.replyToSessionHarness ? { replyToSessionHarness: input.replyToSessionHarness } : {}),
     ...(input.replyMode ? { replyMode: input.replyMode } : {}),
@@ -4573,6 +4580,7 @@ export async function askScoutQuestion(input: {
   labels?: string[];
   projectAgent?: ScoutProjectAgentSpec;
   targetSessionId?: string;
+  requesterSessionId?: string;
   replyToSessionId?: string;
   replyToSessionHarness?: AgentHarness;
   traceparent?: string;
@@ -4601,6 +4609,7 @@ export async function askScoutQuestion(input: {
     labels: input.labels,
     projectAgent: input.projectAgent,
     targetSessionId: input.targetSessionId,
+    requesterSessionId: input.requesterSessionId,
     replyToSessionId: input.replyToSessionId,
     replyToSessionHarness: input.replyToSessionHarness,
     traceparent: input.traceparent,
