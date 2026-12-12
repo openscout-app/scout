@@ -29,9 +29,11 @@ import type {
   ActorIdentity,
   AgentDefinition,
   AgentEndpoint,
+  BudgetBillingMode,
   BudgetQuotaWindowSnapshot,
   BudgetUsageRecord,
   BudgetUsageSummary,
+  BudgetUsageTotals,
   CollaborationEvent,
   CollaborationRecord,
   CollaborationRelation,
@@ -721,7 +723,13 @@ interface BudgetQuotaWindowListOptions {
   limit?: number;
 }
 
+function budgetMode(value: unknown): BudgetBillingMode {
+  return value === "api" || value === "subscription" ? value : "unknown";
+}
+
 function budgetUsageFromRow(row: BudgetUsageRow): BudgetUsageRecord {
+  const metadata = parseJson<Record<string, unknown> | undefined>(row.metadata_json, undefined);
+  const billingMode = budgetMode(metadata?.billingMode);
   return {
     id: row.id,
     scope: row.scope,
@@ -740,17 +748,18 @@ function budgetUsageFromRow(row: BudgetUsageRow): BudgetUsageRecord {
     flightId: row.flight_id ?? undefined,
     workId: row.work_id ?? undefined,
     occurredAt: row.occurred_at,
-    inputTokens: row.input_tokens ?? undefined,
-    outputTokens: row.output_tokens ?? undefined,
-    reasoningOutputTokens: row.reasoning_output_tokens ?? undefined,
-    cacheCreationInputTokens: row.cache_creation_input_tokens ?? undefined,
-    cacheReadInputTokens: row.cache_read_input_tokens ?? undefined,
-    totalTokens: row.total_tokens ?? undefined,
-    estimatedUsd: row.estimated_usd ?? undefined,
-    billedUsd: row.billed_usd ?? undefined,
+    inputTokens: row.input_tokens ?? 0,
+    outputTokens: row.output_tokens ?? 0,
+    reasoningOutputTokens: row.reasoning_output_tokens ?? 0,
+    cacheCreationInputTokens: row.cache_creation_input_tokens ?? 0,
+    cacheReadInputTokens: row.cache_read_input_tokens ?? 0,
+    totalTokens: row.total_tokens ?? (row.input_tokens ?? 0) + (row.output_tokens ?? 0),
+    billingMode,
+    estimatedUsd: row.estimated_usd,
+    billedUsd: billingMode === "subscription" ? 0 : row.billed_usd,
     currency: row.currency ?? undefined,
     dedupKey: row.dedup_key ?? undefined,
-    metadata: parseJson<Record<string, unknown> | undefined>(row.metadata_json, undefined),
+    metadata,
     createdAt: row.created_at,
   };
 }
@@ -3223,19 +3232,24 @@ export class SQLiteControlPlaneStore {
     if (!record.sessionId) return this.recordBudgetUsageEvent(record);
     (this.db as SQLiteTransactionalDatabase).transaction(() => {
       const turn = record.source === "provider_reported";
-      if (turn) this.recordBudgetUsageEvent(record);
       const previous = this.db.query(
         `SELECT * FROM budget_usage_events WHERE session_id = ?1 AND harness IS ?2
          AND id LIKE 'budget:usage:%' AND source IN ('provider_session_snapshot','observed_transcript')
          ORDER BY occurred_at DESC LIMIT 1`,
       ).get(record.sessionId!, record.harness ?? null) as BudgetUsageRow | null;
-      if (turn && (!previous || previous.occurred_at < record.occurredAt)) return;
       const prior = previous && budgetUsageFromRow(previous);
+      if (turn) {
+        const covered = prior && prior.occurredAt >= record.occurredAt;
+        this.recordBudgetUsageEvent(covered && record.billingMode === "unknown" && !record.billedUsd
+          ? { ...record, billingMode: prior.billingMode } : record);
+        if (!covered) return;
+      }
       const original = prior?.metadata?.snapshot as Partial<BudgetUsageRecord> | undefined;
       const snapshot = turn ? { ...prior!, ...original } : { ...record };
       if (!turn && prior) {
         if ((snapshot.totalTokens ?? 0) < (original?.totalTokens ?? prior.totalTokens ?? 0)) return;
         if (snapshot.occurredAt < prior.occurredAt) return;
+        if (snapshot.billingMode === "unknown" && !snapshot.billedUsd) snapshot.billingMode = prior.billingMode;
         snapshot.agentId ??= prior.agentId;
         snapshot.endpointId ??= prior.endpointId;
         snapshot.createdAt = prior.createdAt;
@@ -3243,6 +3257,17 @@ export class SQLiteControlPlaneStore {
         snapshot.id = prior.id;
         snapshot.dedupKey = prior.dedupKey;
         snapshot.source = prior.source;
+      }
+      // A quota/plan snapshot can arrive after its turn receipts. Attribute
+      // only otherwise unclassified turns within its coverage, never invoices.
+      if (!turn && snapshot.billingMode && snapshot.billingMode !== "unknown") {
+        this.db.query(
+          `UPDATE budget_usage_events SET metadata_json = json_set(COALESCE(metadata_json, '{}'), '$.billingMode', ?1),
+            billed_usd = CASE WHEN ?1 = 'subscription' THEN 0 ELSE billed_usd END
+           WHERE session_id = ?2 AND harness IS ?3 AND id LIKE 'budget:usage:%'
+             AND source = 'provider_reported' AND occurred_at <= ?4 AND COALESCE(billed_usd, 0) = 0
+             AND COALESCE(json_extract(metadata_json, '$.billingMode'), 'unknown') = 'unknown'`,
+        ).run(snapshot.billingMode, record.sessionId!, record.harness ?? null, snapshot.occurredAt);
       }
       const allocated = this.db.query(
         `SELECT sum(input_tokens) AS inputTokens, sum(output_tokens) AS outputTokens,
@@ -3272,6 +3297,13 @@ export class SQLiteControlPlaneStore {
   }
 
   recordBudgetUsageEvent(record: BudgetUsageRecord): void {
+    const mode = budgetMode(record.billingMode ?? record.metadata?.billingMode);
+    const input = record.inputTokens ?? (record.cacheReadInputTokens ?? 0) + (record.cacheCreationInputTokens ?? 0);
+    const output = record.outputTokens ?? record.reasoningOutputTokens ?? 0;
+    // A later cost-only receipt can enrich a token-bearing record without
+    // resetting its counters. On first write, absent buckets start at zero.
+    const total = record.totalTokens ?? (record.inputTokens != null || record.outputTokens != null || input || output
+      ? input + output : null);
     const createdAt = record.createdAt ?? currentTimestampMs();
     this.db.query(
       `INSERT INTO budget_usage_events (
@@ -3282,7 +3314,7 @@ export class SQLiteControlPlaneStore {
         billed_usd, currency, dedup_key, metadata_json, created_at
       ) VALUES (
         ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15,
-        ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29
+        ?16, ?17, ?18, ?19, ?20, ?21, ?22, COALESCE(?23, 0), ?24, ?25, ?26, ?27, ?28, ?29
       )
       ON CONFLICT DO UPDATE SET
         provider = COALESCE(excluded.provider, provider),
@@ -3307,13 +3339,21 @@ export class SQLiteControlPlaneStore {
         cache_read_input_tokens = CASE WHEN cache_read_input_tokens IS NULL OR excluded.cache_read_input_tokens > cache_read_input_tokens THEN excluded.cache_read_input_tokens ELSE cache_read_input_tokens END,
         total_tokens = CASE WHEN total_tokens IS NULL OR excluded.total_tokens > total_tokens THEN excluded.total_tokens ELSE total_tokens END,
         estimated_usd = CASE WHEN estimated_usd IS NULL OR excluded.estimated_usd > estimated_usd THEN excluded.estimated_usd ELSE estimated_usd END,
-        billed_usd = CASE WHEN billed_usd IS NULL OR excluded.billed_usd > billed_usd THEN excluded.billed_usd ELSE billed_usd END,
-        metadata_json = COALESCE(excluded.metadata_json, metadata_json)
+        billed_usd = CASE
+          WHEN json_extract(excluded.metadata_json, '$.billingMode') = 'subscription' THEN 0
+          WHEN json_extract(excluded.metadata_json, '$.billingMode') = 'unknown'
+            AND json_extract(metadata_json, '$.billingMode') = 'subscription' THEN 0
+          WHEN json_extract(metadata_json, '$.billingMode') = 'subscription' THEN excluded.billed_usd
+          WHEN billed_usd IS NULL OR excluded.billed_usd > billed_usd THEN excluded.billed_usd ELSE billed_usd END,
+        metadata_json = CASE WHEN json_extract(excluded.metadata_json, '$.billingMode') = 'unknown'
+          AND json_extract(metadata_json, '$.billingMode') IN ('api','subscription')
+          THEN json_set(excluded.metadata_json, '$.billingMode', json_extract(metadata_json, '$.billingMode'))
+          ELSE excluded.metadata_json END
       WHERE scope = excluded.scope AND source = excluded.source
         AND dedup_key IS excluded.dedup_key
         AND occurred_at <= excluded.occurred_at
         AND (session_id IS NULL OR excluded.session_id IS NULL OR session_id = excluded.session_id)
-        AND (total_tokens IS NULL OR excluded.total_tokens IS NULL OR excluded.total_tokens >= total_tokens)`,
+        AND (total_tokens IS NULL OR ?23 IS NULL OR excluded.total_tokens >= total_tokens)`,
     ).run(
       record.id,
       record.scope,
@@ -3332,17 +3372,17 @@ export class SQLiteControlPlaneStore {
       record.flightId ?? null,
       record.workId ?? null,
       record.occurredAt,
-      record.inputTokens ?? null,
-      record.outputTokens ?? null,
-      record.reasoningOutputTokens ?? null,
-      record.cacheCreationInputTokens ?? null,
-      record.cacheReadInputTokens ?? null,
-      record.totalTokens ?? null,
+      input,
+      output,
+      record.reasoningOutputTokens ?? 0,
+      record.cacheCreationInputTokens ?? 0,
+      record.cacheReadInputTokens ?? 0,
+      total,
       record.estimatedUsd ?? null,
-      record.billedUsd ?? null,
-      record.currency ?? null,
+      mode === "subscription" ? 0 : record.billedUsd ?? null,
+      record.currency ?? "USD",
       record.dedupKey ?? null,
-      stringify(record.metadata),
+      stringify({ ...record.metadata, billingMode: mode }),
       createdAt,
     );
   }
@@ -3386,21 +3426,45 @@ export class SQLiteControlPlaneStore {
 
   summarizeBudgetUsage(options: BudgetUsageListOptions = {}): BudgetUsageSummary {
     const { where, params } = this.budgetWhere(options);
-    type SummaryRow = Omit<BudgetUsageSummary, "models" | "sources" | "billingModes">
-      & { models: string; sources: string; billingModes: string };
-    const [row] = queryAllDynamic<SummaryRow>(this.readDb, `SELECT count(*) AS eventCount,
+    type SummaryRow = BudgetUsageTotals & {
+      mode: BudgetBillingMode; models: string; sources: string; firstOccurredAt: number; lastOccurredAt: number;
+    };
+    // One indexed scan; at most three groups cross the SQLite boundary.
+    const rows = queryAllDynamic<SummaryRow>(this.readDb, `SELECT
+        CASE json_extract(metadata_json, '$.billingMode')
+          WHEN 'subscription' THEN 'subscription' WHEN 'api' THEN 'api' ELSE 'unknown' END AS mode,
+        count(*) AS eventCount, count(*) - count(estimated_usd) AS unpricedEventCount,
         min(occurred_at) AS firstOccurredAt, max(occurred_at) AS lastOccurredAt,
         total(input_tokens) AS inputTokens, total(output_tokens) AS outputTokens,
         total(reasoning_output_tokens) AS reasoningOutputTokens,
         total(cache_read_input_tokens) AS cacheRead, total(cache_creation_input_tokens) AS cacheWrite,
-        total(total_tokens) AS totalTokens, sum(estimated_usd) AS estimatedUsd, sum(billed_usd) AS billedUsd,
+        total(COALESCE(total_tokens, COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0))) AS totalTokens,
+        sum(estimated_usd) AS estimatedUsd, sum(billed_usd) AS billedUsd,
         json_group_array(DISTINCT model) FILTER (WHERE model IS NOT NULL) AS models,
-        json_group_array(DISTINCT json_extract(metadata_json, '$.billingMode'))
-          FILTER (WHERE json_extract(metadata_json, '$.billingMode') IS NOT NULL) AS billingModes,
         json_group_array(DISTINCT source) AS sources
-      FROM budget_usage_events ${where}`, params);
-    const sorted = <T extends string>(json: string) => (JSON.parse(json) as T[]).sort();
-    return { ...row!, models: sorted(row!.models), billingModes: sorted(row!.billingModes), sources: sorted(row!.sources) };
+      FROM budget_usage_events ${where} GROUP BY mode ORDER BY mode`, params);
+    const empty = (): BudgetUsageTotals => ({
+      eventCount: 0, unpricedEventCount: 0, inputTokens: 0, outputTokens: 0, reasoningOutputTokens: 0,
+      cacheRead: 0, cacheWrite: 0, totalTokens: 0, estimatedUsd: null, billedUsd: null,
+    });
+    const byBillingMode = { api: empty(), subscription: empty(), unknown: empty() };
+    const all = empty();
+    for (const { mode, models, sources, firstOccurredAt, lastOccurredAt, ...totals } of rows) {
+      if (mode === "subscription") totals.billedUsd = 0; // Includes legacy unpriced snapshots.
+      byBillingMode[mode] = totals;
+      for (const key of Object.keys(all) as (keyof BudgetUsageTotals)[]) {
+        const value = totals[key];
+        if (value != null) all[key] = (all[key] ?? 0) + value;
+      }
+    }
+    const distinct = <T extends string>(key: "models" | "sources") =>
+      [...new Set(rows.flatMap(row => JSON.parse(row[key]) as T[]))].sort();
+    return {
+      ...all, byBillingMode, billingModes: rows.map(row => row.mode),
+      firstOccurredAt: rows.length ? Math.min(...rows.map(row => row.firstOccurredAt)) : null,
+      lastOccurredAt: rows.length ? Math.max(...rows.map(row => row.lastOccurredAt)) : null,
+      models: distinct("models"), sources: distinct("sources"),
+    };
   }
 
   listBudgetUsageEvents(options: BudgetUsageListOptions = {}): BudgetUsageRecord[] {

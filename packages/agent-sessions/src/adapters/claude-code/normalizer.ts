@@ -247,6 +247,9 @@ export class ClaudeCodeEventNormalizer implements HarnessEventNormalizer {
     if (typeof event.model === "string" && event.model.trim()) {
       this.session.model = event.model;
     }
+    if (typeof event.apiKeySource === "string") {
+      this.session.providerMeta = { ...this.session.providerMeta, apiKeySource: event.apiKeySource };
+    }
     // Topology refresh is a filesystem side effect owned by the live shell.
     // Fixtures pass topology_observed separately when needed.
     return [this.sessionUpdateEvent()];

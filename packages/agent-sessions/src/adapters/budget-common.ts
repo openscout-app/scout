@@ -1,4 +1,4 @@
-import { estimateAdapterCost, type AdapterCostUsage } from "../protocol/cost.js";
+import { adapterEquivalentUsd, estimateAdapterCost, type AdapterCostUsage } from "../protocol/cost.js";
 import { epochMs } from "../protocol/time.js";
 import type {
   AdapterBudgetObservationInput,
@@ -54,7 +54,7 @@ function hasUsage(usage: AdapterCostUsage): boolean {
     usage.totalTokens,
     usage.webSearchRequests,
     usage.webFetchRequests,
-  ].some((value) => typeof value === "number" && Number.isFinite(value) && value > 0);
+  ].some((value) => typeof value === "number" && Number.isFinite(value) && value >= 0);
 }
 
 function observedProvider(
@@ -128,7 +128,8 @@ function buildUsageObservation(
     || raw.cache_creation_input_tokens !== undefined || (raw === observed &&
       (options.provider === "anthropic" || input.harness === "pi" || input.transport === "pi_rpc" || input.adapterType === "pi"));
   const usage: AdapterCostUsage = {
-    inputTokens: splitInput ? (inputCount ?? 0) + (read ?? 0) + (write ?? 0) : inputCount,
+    inputTokens: splitInput && (inputCount != null || read != null || write != null)
+      ? (inputCount ?? 0) + (read ?? 0) + (write ?? 0) : inputCount,
     outputTokens: cache && raw.reasoning !== undefined ? (outputCount ?? 0) + (reasoning ?? 0) : outputCount,
     reasoningOutputTokens: reasoning,
     cacheReadInputTokens: read,
@@ -136,33 +137,39 @@ function buildUsageObservation(
     totalTokens: count(raw.totalTokens, raw.total_tokens),
     webSearchRequests: count(raw.webSearchRequests),
     webFetchRequests: count(raw.webFetchRequests),
-    planType: stringValue(raw.planType) ?? stringValue(metadataRecord(providerMeta?.observeQuota)?.planType),
+    planType: stringValue(raw.planType) ?? stringValue(raw.plan_type) ?? stringValue(providerMeta?.planType)
+      ?? stringValue(acp?.planType) ?? stringValue(observed?.planType)
+      ?? stringValue(metadataRecord(providerMeta?.observeQuota)?.planType),
   };
   const cost = metadataRecord(raw.cost);
   const usd = (...values: unknown[]) => values.map(numberValue).find((n): n is number => n !== undefined && n >= 0);
-  const billed = usd(raw.billedUsd);
+  const billed = usd(raw.billedUsd, raw.billed_usd);
   // Pi cost.total and Claude total_cost_usd are list-price estimates.
-  const equivalent = usd(raw.estimatedUsd, raw.total_cost_usd, cost?.total || undefined);
-  const reportedUsd = usd(raw.costUsd, raw.cost_usd, cost?.currency === "USD" ? cost.amount : undefined);
+  const claude = options.provider === "anthropic";
+  const equivalent = usd(raw.estimatedUsd, raw.total_cost_usd, cost?.total || undefined, claude ? raw.costUsd : undefined);
+  const reportedUsd = usd(claude ? undefined : raw.costUsd, raw.cost_usd, cost?.currency === "USD" ? cost.amount : undefined);
   if (!hasUsage(usage) && billed === undefined && equivalent === undefined && reportedUsd === undefined) return null;
 
   const provider = stringValue(raw.provider) ?? observedProvider(input, providerMeta, options.provider);
   const model = stringValue(raw.model) ?? observedModel(input, providerMeta);
   const occurredAt = timestampValue(raw.occurredAt) ?? observedAt(input, providerMeta, now);
-  const mode = raw.billingMode ?? providerMeta?.billingMode ?? acp?.billingMode;
+  const mode = raw.billingMode ?? raw.billing_mode ?? providerMeta?.billingMode ?? acp?.billingMode;
+  const authMethod = stringValue(raw.authMethodId) ?? stringValue(raw.apiKeySource) ?? stringValue(raw.authMode)
+    ?? stringValue(providerMeta?.authMethodId) ?? stringValue(providerMeta?.apiKeySource)
+    ?? stringValue(providerMeta?.authMode) ?? stringValue(acp?.authMethodId);
   const estimate = estimateAdapterCost({
-    provider, adapterType: input.adapterType ?? input.transport ?? input.harness,
+    provider, adapterType: input.adapterType ?? input.harness ?? input.transport,
     model, usage, capturedAt: occurredAt,
-    billingMode: mode === "subscription" || mode === "api" ? mode : undefined,
+    authMethod, billedUsd: billed, reportedUsd,
+    billingMode: mode === "subscription" || mode === "api" || mode === "unknown" ? mode : undefined,
   });
   const subscription = estimate.billingMode === "subscription";
   const turnId = stringValue(raw.turnId) ?? stringValue(providerMeta?.usageTurnId) ?? stringValue(acp?.usageTurnId);
-  const priced = estimate.lineItems.length ? estimate.totalUsd ?? undefined : undefined;
   return {
     source: turnId ? "provider_reported" : "provider_session_snapshot",
     turnId,
     billedUsd: subscription ? 0 : billed ?? reportedUsd,
-    estimatedUsd: equivalent ?? (subscription ? reportedUsd : undefined) ?? priced,
+    estimatedUsd: adapterEquivalentUsd(estimate, equivalent),
     provider: estimate.provider === "unknown" ? provider : estimate.provider,
     model,
     sessionId: observedSessionId(input, providerMeta),

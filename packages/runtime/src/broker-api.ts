@@ -945,8 +945,9 @@ export async function maybeReadJsonFromActiveScoutBrokerService<T>(
 
   const url = new URL(path, normalizeBaseUrl(baseUrl));
 
-  if (service.budget && (url.pathname === "/v1/budget/usage" || url.pathname === "/v1/budget/summary")) {
-    return handled(await service.budget(budgetRead(url)) as T);
+  const budgetSession = url.pathname.match(/^\/v1\/budget\/sessions\/([^/]+)$/);
+  if (service.budget && (budgetSession || url.pathname === "/v1/budget/usage" || url.pathname === "/v1/budget/summary")) {
+    return handled(await service.budget(budgetRead(url, budgetSession?.[1])) as T);
   }
 
   if (url.pathname === "/health") {

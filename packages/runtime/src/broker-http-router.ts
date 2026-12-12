@@ -3146,11 +3146,12 @@ export function createBrokerHttpRouter(
     return;
   }
 
-  if ((method === "GET" && (url.pathname === "/v1/budget/usage" || url.pathname === "/v1/budget/summary"))
+  const budgetSession = method === "GET" ? url.pathname.match(/^\/v1\/budget\/sessions\/([^/]+)$/) : null;
+  if (budgetSession || (method === "GET" && (url.pathname === "/v1/budget/usage" || url.pathname === "/v1/budget/summary"))
     || (method === "POST" && url.pathname === "/v1/budget/usage")) {
     let query: BudgetQuery;
     try {
-      query = method === "GET" ? budgetRead(url)
+      query = method === "GET" ? budgetRead(url, budgetSession?.[1])
         : budgetWrite(await readRequestBody(request, { maxBytes: 1024 * 1024 }));
     } catch (error) {
       badRequest(response, error);

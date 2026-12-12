@@ -197,7 +197,8 @@ describe("adapter budget observations", () => {
         } } },
       });
       expect(result.usage[0]).toMatchObject({
-        provider, source: "provider_reported", turnId: "t", billedUsd: 0.01,
+        provider, source: "provider_reported", turnId: "t", billedUsd: harness === "antigravity" ? 0 : 0.01,
+        metadata: { billingMode: harness === "antigravity" ? "subscription" : "api" },
         usage: { totalTokens: 140, cacheReadInputTokens: 20, reasoningOutputTokens: 30 },
       });
       expect(result.usage[0]?.estimatedUsd).toBeGreaterThan(0);
@@ -212,6 +213,29 @@ describe("adapter budget observations", () => {
     expect(pi.usage.totalTokens).toBe(150);
     expect(pi.estimatedUsd).toBeCloseTo(0.000035, 9);
     expect(pi.billedUsd).toBeUndefined();
+  });
+
+  test("separates account coverage, API credentials and missing signals across shared adapters", () => {
+    for (const [harness, providerMeta, billingMode] of [
+      ["codex", { observeQuota: { planType: "pro" } }, "subscription"],
+      ["claude", { apiKeySource: "ANTHROPIC_API_KEY" }, "api"],
+      ["claude", { planType: "Max" }, "subscription"],
+      ["antigravity", { acp: { authMethodId: "oauth-personal" } }, "subscription"],
+      ["antigravity", { acp: { authMethodId: "api-key" } }, "api"],
+      ["pi", { observeRuntime: { modelProvider: "openai-codex" } }, "subscription"],
+      ["pi", { provider: "openai" }, "unknown"],
+      ["opencode", { planType: "plus", billingMode: "api" }, "api"],
+      ["opencode", { billingMode: "unknown" }, "unknown"],
+    ] as const) {
+      const [event] = readAdapterBudgetObservations({
+        id: harness, harness, model: "unlisted",
+        providerMeta: { ...providerMeta, usage: { inputTokens: 100, outputTokens: 75, costUsd: 0 } },
+      }).usage;
+      expect(event, harness).toMatchObject({
+        metadata: { billingMode }, estimatedUsd: null, usage: { totalTokens: 175 },
+      });
+      if (billingMode === "subscription") expect(event?.billedUsd).toBe(0);
+    }
   });
 
   test("does not interpret unknown adapter metadata", () => {

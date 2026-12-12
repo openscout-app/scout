@@ -945,11 +945,20 @@ describe("SQLiteControlPlaneStore", () => {
       turn("a", at - 10);
       scan();
       expect(store.summarizeBudgetUsage({ sessionId: "native" })).toMatchObject({ totalTokens: 240, cacheRead: 50 });
+      snapshot.billingMode = "subscription"; // A later quota read identifies the plan.
+      snapshot.billedUsd = 0;
+      scan();
       turn("b", at - 1);
       scan();
       turn("c", at + 1);
       scan();
-      expect(store.summarizeBudgetUsage()).toMatchObject({ eventCount: 3, totalTokens: 360, cacheRead: 75, billedUsd: null });
+      expect(store.summarizeBudgetUsage()).toMatchObject({
+        eventCount: 3, totalTokens: 360, cacheRead: 75, billedUsd: 0,
+        byBillingMode: {
+          subscription: { eventCount: 2, totalTokens: 240, billedUsd: 0 },
+          unknown: { eventCount: 1, totalTokens: 120, billedUsd: null },
+        },
+      });
       expect(store.summarizeBudgetUsage({ workId: "w", flightId: "a", invocationId: "i-a" }))
         .toMatchObject({ eventCount: 1, totalTokens: 120 });
     } finally { store.close(); }

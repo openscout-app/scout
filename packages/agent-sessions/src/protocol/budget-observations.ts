@@ -17,7 +17,7 @@ export type AdapterBudgetUsageObservation = {
   source: "provider_session_snapshot" | "provider_reported" | "observed_transcript";
   turnId?: string;
   billedUsd?: number;
-  estimatedUsd?: number;
+  estimatedUsd?: number | null;
   provider?: string;
   model?: string;
   sessionId?: string;

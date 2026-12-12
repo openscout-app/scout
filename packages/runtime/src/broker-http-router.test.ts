@@ -314,6 +314,7 @@ describe("createBrokerHttpRouter", () => {
       expect((await post([voice, { ...bot, totalTokens: -1 }])).response.status).toBe(400);
       expect((await get("summary")).body).toMatchObject({ eventCount: 0, estimatedUsd: null, billedUsd: null });
       expect((await post([voice, bot])).body).toEqual({ ok: true, accepted: 2 });
+      expect((await post({ ...bot, totalTokens: undefined })).response.status).toBe(200);
       expect((await post(bot)).response.status).toBe(200);
       expect((await post({ ...voice, occurredAt: 500, inputTokens: 2000000 })).response.status).toBe(200);
       expect((await post({ ...voice, inputTokens: 500, occurredAt: 3000 })).response.status).toBe(200);
@@ -321,13 +322,42 @@ describe("createBrokerHttpRouter", () => {
       expect((await get("usage?workId=w&agentId=a&flightId=f&invocationId=i&scope=harness_execution&since=1000&until=1000")).body)
         .toMatchObject({ usage: [{ inputTokens: 1000000, provider: "openai", billedUsd: 0 }] });
       const summary = (await get("summary?sessionId=s1")).body;
+      expect((await get("sessions/s1")).body).toEqual(summary);
+      expect((await get("sessions/s1?sessionId=s2")).response.status).toBe(400);
       expect(summary).toEqual({
+        unpricedEventCount: 1,
+        byBillingMode: {
+          subscription: {
+            eventCount: 1, unpricedEventCount: 0, inputTokens: 1000000, outputTokens: 200000,
+            totalTokens: 1200000, reasoningOutputTokens: 300, cacheRead: 200, cacheWrite: 10,
+            estimatedUsd: expect.closeTo(0.2, 8), billedUsd: 0,
+          },
+          api: expect.objectContaining({ eventCount: 1, totalTokens: 20, billedUsd: 0.03, estimatedUsd: null }),
+          unknown: expect.objectContaining({ eventCount: 0, totalTokens: 0, billedUsd: null, estimatedUsd: null }),
+        },
         inputTokens: 1000000, outputTokens: 200000, totalTokens: 1200020, reasoningOutputTokens: 300,
         cacheRead: 200, cacheWrite: 10, estimatedUsd: expect.closeTo(0.2, 8), billedUsd: 0.03, eventCount: 2,
         models: ["gpt-6-luna", "gpt-6.3-astra"], billingModes: ["api", "subscription"],
         sources: ["provider_exact", "provider_session_snapshot"], firstOccurredAt: 1000, lastOccurredAt: 2000,
       });
       expect((await get("summary?since=2000")).body).toMatchObject({ estimatedUsd: null, billedUsd: 0.03 });
+      const unpriced = {
+        ...voice, dedupKey: "no-card", sessionId: "s/2", model: "gpt-6.3-astra", estimatedUsd: null,
+      };
+      expect((await post({ ...unpriced, billedUsd: 0 })).response.status).toBe(200);
+      await post({ ...unpriced, billingMode: undefined });
+      expect((await get("usage?sessionId=s%2F2")).body).toMatchObject({
+        usage: [{ ...unpriced, billedUsd: 0, totalTokens: 1200000 }],
+      });
+      expect((await get("sessions/s%2F2")).body).toMatchObject({
+        eventCount: 1, estimatedUsd: null, billedUsd: 0,
+        byBillingMode: { subscription: { unpricedEventCount: 1, totalTokens: 1200000, billedUsd: 0, estimatedUsd: null } },
+      });
+      await post({ ...bot, dedupKey: "uncertain", billingMode: "unknown", billedUsd: null });
+      expect((await get("summary?sessionId=s1")).body).toMatchObject({
+        eventCount: 3, totalTokens: 1200040, billedUsd: 0.03, billingModes: ["api", "subscription", "unknown"],
+        byBillingMode: { unknown: { eventCount: 1, totalTokens: 20, billedUsd: null } },
+      });
       expect((await get("usage?limit=0")).response.status).toBe(400);
       expect((await post({ ...voice, billedUsd: 1 })).response.status).toBe(400);
     } finally {

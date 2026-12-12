@@ -113,6 +113,9 @@ export function budgetObservationsFromEndpoint(
       ...providerMeta,
       provider: providerMeta?.provider ?? runtime?.modelProvider ?? metadata?.provider,
       billingMode: providerMeta?.billingMode ?? metadata?.billingMode,
+      planType: providerMeta?.planType ?? metadata?.planType,
+      authMethodId: providerMeta?.authMethodId ?? metadata?.authMethodId,
+      observeQuota: providerMeta?.observeQuota ?? metadata?.observeQuota,
       usage: metadata?.usage ?? providerMeta?.usage,
       observeUsage: metadata?.observeUsage ?? providerMeta?.observeUsage,
     },
@@ -160,7 +163,8 @@ export function budgetUsageFromFlight(flight: FlightRecord): BudgetUsageRecord |
   const [observation] = readAdapterBudgetObservations({
     id: endpointId ?? flight.id, harness, transport,
     sessionId: stringValue(ack?.sessionId) ?? stringValue(metadata?.sessionId),
-    model: stringValue(metadata?.model), providerMeta: metadata,
+    model: stringValue(metadata?.model),
+    providerMeta: { ...metadataRecord(metadata?.providerMeta), ...metadata },
   }, flight.completedAt ?? flight.startedAt ?? Date.now()).usage;
   if (!observation) return;
   return usageRecord(observation, harness, transport, {
@@ -179,7 +183,7 @@ export function transcriptBudgetUsage(
   const [observation] = readAdapterBudgetObservations({
     id: sessionId, sessionId, harness, model: session.model ?? undefined,
     providerMeta: {
-      billingMode: harness === "claude" ? "subscription" : undefined,
+      billingMode: session.billingMode,
       usage: {
         inputTokens: tokens.input + tokens.cacheRead + tokens.cacheWrite,
         outputTokens: tokens.output, cacheReadInputTokens: tokens.cacheRead,
@@ -226,7 +230,8 @@ function usageRecord(
     cacheCreationInputTokens: observation.usage.cacheCreationInputTokens ?? undefined,
     cacheReadInputTokens: observation.usage.cacheReadInputTokens ?? undefined,
     totalTokens: observation.usage.totalTokens ?? undefined,
-    estimatedUsd: observation.estimatedUsd,
+    billingMode: observation.estimate.billingMode,
+    estimatedUsd: observation.estimatedUsd ?? null,
     billedUsd: observation.billedUsd,
     currency: "USD",
     dedupKey,

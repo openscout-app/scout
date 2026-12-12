@@ -1106,7 +1106,7 @@ export class OpenCodeV2Adapter extends BaseAdapter {
           cacheWriteTokens: tokens.cache.write,
           totalTokens: tokens.input + tokens.cache.read + tokens.cache.write + tokens.output + tokens.reasoning,
         } : {}),
-        ...(typeof cost === "number" ? { costUsd: cost } : {}),
+        ...(typeof cost === "number" ? { estimatedUsd: cost } : {}),
       },
     };
     this.emitSessionSnapshot();

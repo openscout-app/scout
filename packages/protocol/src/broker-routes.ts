@@ -131,6 +131,10 @@ export function scoutBrokerBoardPath(
   return `${scoutBrokerPaths.v1.boards}/${encodeURIComponent(boardId)}${q ? `?${q}` : ""}`;
 }
 
+export function scoutBrokerBudgetSessionPath(sessionId: string): string {
+  return `/v1/budget/sessions/${encodeURIComponent(sessionId)}`;
+}
+
 export function scoutBrokerInvocationPath(invocationId: string): string {
   return `${scoutBrokerPaths.v1.invocations}/${encodeURIComponent(invocationId)}`;
 }

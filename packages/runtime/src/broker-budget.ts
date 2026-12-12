@@ -1,12 +1,12 @@
 import { createHash } from "node:crypto";
 import * as z from "zod/v4";
-import { estimateAdapterCost } from "@openscout/agent-sessions/protocol/cost";
-import { BUDGET_USAGE_SCOPES, BUDGET_USAGE_SOURCES, type BudgetUsageRecord } from "@openscout/protocol";
+import { adapterEquivalentUsd, estimateAdapterCost } from "@openscout/agent-sessions/protocol/cost";
+import { BUDGET_BILLING_MODES, BUDGET_USAGE_SCOPES, BUDGET_USAGE_SOURCES, type BudgetUsageRecord } from "@openscout/protocol";
 
 const id = z.string().trim().min(1).max(1024);
 const count = z.int().nonnegative();
 const usd = z.number().nonnegative().max(Number.MAX_SAFE_INTEGER);
-const mode = z.enum(["api", "subscription"]);
+const mode = z.enum(BUDGET_BILLING_MODES);
 const selectors = {
   sessionId: id, flightId: id, invocationId: id, workId: id, agentId: id, endpointId: id,
   scope: z.enum(BUDGET_USAGE_SCOPES), provider: id,
@@ -20,7 +20,7 @@ const event = z.strictObject({
   ...selectors, harness: id, model: id, transport: id, projectRoot: id, conversationId: id, messageId: id,
   billingMode: mode, currency: z.literal("USD"), metadata: z.object({ billingMode: mode.optional() }).catchall(z.unknown()),
   inputTokens: count, outputTokens: count, reasoningOutputTokens: count, cacheReadInputTokens: count,
-  cacheCreationInputTokens: count, totalTokens: count, estimatedUsd: usd, billedUsd: usd,
+  cacheCreationInputTokens: count, totalTokens: count, estimatedUsd: usd.nullable(), billedUsd: usd.nullable(),
 }).partial().extend({
   scope: selectors.scope, source: z.enum(BUDGET_USAGE_SOURCES), dedupKey: id, occurredAt: count,
 }).refine(e => e.sessionId || e.flightId || e.invocationId || e.workId, "usage needs a session, flight, invocation or work id")
@@ -39,14 +39,16 @@ function enrich(input: z.infer<typeof event>): BudgetUsageRecord {
   const { billingMode, ...record } = input;
   const estimate = estimateAdapterCost({
     provider: input.provider, adapterType: input.harness, model: input.model,
-    billingMode: billingMode ?? input.metadata?.billingMode, usage: input,
+    billingMode: billingMode ?? input.metadata?.billingMode, billedUsd: input.billedUsd,
+    usage: { ...input, planType: typeof input.metadata?.planType === "string" ? input.metadata.planType : undefined },
   });
   const hash = createHash("sha256").update(JSON.stringify([input.scope, input.source, input.dedupKey])).digest("hex");
   return {
     ...record, id: `budget:api:${hash}`, currency: "USD",
     provider: estimate.provider === "unknown" ? input.provider : estimate.provider,
     totalTokens: estimate.usage.total ?? undefined,
-    estimatedUsd: input.estimatedUsd ?? (estimate.lineItems.length ? estimate.totalUsd ?? undefined : undefined),
+    billingMode: estimate.billingMode,
+    estimatedUsd: adapterEquivalentUsd(estimate, input.estimatedUsd),
     billedUsd: estimate.billingMode === "subscription" ? 0 : input.billedUsd,
     metadata: { ...input.metadata, billingMode: estimate.billingMode },
   };
@@ -57,9 +59,14 @@ export type BudgetQuery =
   | { kind: "observations"; records: BudgetUsageRecord[] }
   | { kind: "usage" | "summary"; filters: z.infer<typeof filters> };
 
-export function budgetRead(url: URL): BudgetQuery {
+export function budgetRead(url: URL, encodedSessionId?: string): BudgetQuery {
   const options = filters.parse(Object.fromEntries(url.searchParams));
-  const kind = url.pathname === "/v1/budget/summary" ? "summary" : "usage";
+  if (encodedSessionId !== undefined) {
+    const sessionId = id.parse(decodeURIComponent(encodedSessionId));
+    if (options.sessionId && options.sessionId !== sessionId) throw new Error("conflicting session ids");
+    options.sessionId = sessionId;
+  }
+  const kind = encodedSessionId !== undefined || url.pathname === "/v1/budget/summary" ? "summary" : "usage";
   if (kind === "summary" && options.limit !== undefined) throw new Error("limit applies only to usage");
   return { kind, filters: options };
 }

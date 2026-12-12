@@ -1,3 +1,5 @@
+import type { BudgetBillingMode } from "@openscout/protocol";
+
 export type AdapterCostProvider = "openai" | "anthropic" | "google" | "xai" | "moonshot" | "unknown";
 
 export type AdapterCostUsage = {
@@ -27,7 +29,11 @@ export type AdapterCostInput = {
   adapterType?: string | null;
   model?: string | null;
   usage?: AdapterCostUsage | null;
-  billingMode?: "api" | "subscription" | null;
+  billingMode?: BudgetBillingMode | null;
+  authMethod?: string | null;
+  billedUsd?: number | null;
+  /** A generic cost signal is weaker than an explicit plan or invoice. */
+  reportedUsd?: number | null;
   capturedAt?: number | null;
   subscriptionWindows?: AdapterSubscriptionWindowSnapshot[] | null;
 };
@@ -75,14 +81,14 @@ export type AdapterCostEstimate = {
   lineItems: AdapterCostLineItem[];
   totalUsd: number | null;
   billedTotalUsd: number | null;
-  billingMode: "api" | "subscription";
+  billingMode: BudgetBillingMode;
   subscriptionWindows: AdapterSubscriptionWindowSnapshot[];
 };
 
 const PROVIDER_HINTS = new Map<string, AdapterCostProvider>([
   ...["openai", "openai-codex", "codex", "codex_app_server"].map(id => [id, "openai"] as const),
   ...["anthropic", "claude", "claude-code", "claude_stream_json"].map(id => [id, "anthropic"] as const),
-  ...["google", "gemini", "antigravity", "antigravity-acp", "antigravity_acp"].map(id => [id, "google"] as const),
+  ...["google", "google-antigravity", "gemini", "antigravity", "antigravity-acp", "antigravity_acp"].map(id => [id, "google"] as const),
   ...["xai", "x-ai", "grok", "grok-acp", "grok_acp"].map(id => [id, "xai"] as const),
   ...["moonshot", "moonshotai", "kimi", "kimi-acp", "kimi_acp"].map(id => [id, "moonshot"] as const),
 ]);
@@ -266,13 +272,14 @@ export function normalizeAdapterCostModel(model: string | null | undefined): str
 }
 
 export function adapterTokenBreakdown(usage: AdapterCostUsage | null | undefined): AdapterTokenBreakdown {
-  const input = numberOrNull(usage?.inputTokens);
   const cachedInput = numberOrNull(usage?.cacheReadInputTokens);
   const cacheWrite = numberOrNull(usage?.cacheCreationInputTokens);
-  const output = numberOrNull(usage?.outputTokens);
   const reasoningOutput = numberOrNull(usage?.reasoningOutputTokens);
-  const observedTotal = [input, output].reduce<number>((sum, value) => sum + (value ?? 0), 0);
-  const total = numberOrNull(usage?.totalTokens) ?? (observedTotal || null);
+  const input = numberOrNull(usage?.inputTokens)
+    ?? (cachedInput == null && cacheWrite == null ? null : (cachedInput ?? 0) + (cacheWrite ?? 0));
+  const output = numberOrNull(usage?.outputTokens) ?? reasoningOutput;
+  const reported = numberOrNull(usage?.totalTokens);
+  const total = input == null && output == null ? reported : Math.max(reported ?? 0, (input ?? 0) + (output ?? 0));
   return {
     input,
     uncachedInput: input == null ? null : Math.max(0, input - (cachedInput ?? 0) - (cacheWrite ?? 0)),
@@ -302,7 +309,7 @@ export function estimateAdapterCost(input: AdapterCostInput): AdapterCostEstimat
       usage,
       lineItems: [],
       totalUsd: null,
-      billedTotalUsd: null,
+      billedTotalUsd: billingMode === "subscription" ? 0 : input.billedUsd ?? null,
       billingMode,
       subscriptionWindows: input.subscriptionWindows ?? [],
     };
@@ -331,6 +338,9 @@ export function estimateAdapterCost(input: AdapterCostInput): AdapterCostEstimat
     },
   ].filter((item) => item.quantity > 0);
 
+  // A total alone cannot be split across differently priced input/output.
+  const totalUsd = lineItems.length || usage.total === 0
+    ? lineItems.reduce((sum, item) => sum + item.costUsd, 0) : null;
   return {
     provider,
     model,
@@ -339,11 +349,18 @@ export function estimateAdapterCost(input: AdapterCostInput): AdapterCostEstimat
     capturedAt: input.capturedAt ?? Date.now(),
     usage,
     lineItems,
-    totalUsd: lineItems.reduce((sum, item) => sum + item.costUsd, 0),
-    billedTotalUsd: lineItems.reduce((sum, item) => sum + item.billedCostUsd, 0),
+    totalUsd,
+    billedTotalUsd: billingMode === "subscription" ? 0 : input.billedUsd ?? (billingMode === "api" ? totalUsd : null),
     billingMode,
     subscriptionWindows: input.subscriptionWindows ?? [],
   };
+}
+
+/** A zero charge is not a zero list price. An unpriced model may
+ * still have a provider-supplied API-equivalent estimate. */
+export function adapterEquivalentUsd(estimate: AdapterCostEstimate, reported?: number | null): number | null {
+  if (estimate.billingMode === "subscription") return estimate.totalUsd ?? (reported || null);
+  return reported || estimate.totalUsd;
 }
 
 function resolveRateCard(
@@ -381,14 +398,36 @@ function numberOrNull(value: number | null | undefined): number | null {
   return typeof value === "number" && Number.isFinite(value) ? value : null;
 }
 
-function resolveBillingMode(input: AdapterCostInput): AdapterCostEstimate["billingMode"] {
+// A model, zero charge or arbitrary plan name is not proof of a subscription.
+// Match known account/credential labels, never credential values.
+const API_LABELS = new Set([
+  "api", "api-key", "apikey", "api-usage", "pay-as-you-go", "payg", "anthropic-api-key", "openai-api-key",
+  "gemini-api-key", "google-api-key", "api-key-helper", "apikeyhelper", "vertex-ai", "bedrock",
+]);
+const SUBSCRIPTION_LABELS = new Set([
+  "subscription", "chatgptauthtokens", "plus", "pro", "pro-lite", "max", "max-5x", "max-20x", "team", "business",
+  "enterprise", "edu", "ultra", "chatgpt", "chatgpt-plus", "chatgpt-pro", "claude-pro", "claude-max",
+  "claudeai", "claude.ai", "claude-code-oauth-token", "google-ai-pro", "google-ai-ultra", "oauth-personal",
+]);
+
+export function resolveBillingMode(input: AdapterCostInput): BudgetBillingMode {
   if (input.billingMode) return input.billingMode;
-  const adapterType = input.adapterType?.trim().toLowerCase();
-  if (!input.usage?.planType && (adapterType === "claude-code" || adapterType === "claude_stream_json" || adapterType === "claude")) {
+  if (input.billedUsd != null && input.billedUsd > 0) return "api";
+  const label = (value?: string | null) => value?.trim().toLowerCase().replace(/[ _]+/g, "-") ?? "";
+  const auth = label(input.authMethod);
+  const plan = label(input.usage?.planType);
+  if (API_LABELS.has(auth) || API_LABELS.has(plan)) return "api";
+  if (SUBSCRIPTION_LABELS.has(plan) || SUBSCRIPTION_LABELS.has(auth)) return "subscription";
+  // These Pi provider ids identify account-backed routes, unlike openai/google.
+  const provider = label(input.provider);
+  const route = input.model?.includes("/") ? label(input.model.split("/")[0]) : "";
+  if ([provider, route].some(id => id === "openai-codex" || id === "google-antigravity")) return "subscription";
+  // Claude Code uses stored sign-in by default; agy ACP uses the interactive
+  // Google sign-in. Do not apply this to generic Anthropic or Gemini clients.
+  const adapter = label(input.adapterType);
+  if (!plan && (!auth || auth === "none") &&
+    ["claude-code", "claude-stream-json", "claude", "antigravity", "antigravity-acp"].includes(adapter)) {
     return "subscription";
   }
-  const planType = input.usage?.planType?.trim().toLowerCase();
-  if (!planType) return "api";
-  if (planType === "api" || planType.includes("api")) return "api";
-  return "subscription";
+  return (input.reportedUsd ?? 0) > 0 ? "api" : "unknown";
 }

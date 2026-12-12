@@ -429,7 +429,7 @@ export function readCodexRolloutUsageObservation(
       ),
     contextWindowTokens: observedNumber(info?.model_context_window)
       ?? observedNumber(record.model_context_window),
-    planType: observedString(rateLimits?.plan_type),
+    planType: observedString(rateLimits?.plan_type) ?? observedString(rateLimits?.planType),
     limitId: observedString(rateLimits?.limit_id),
     quotaWindows: readCodexQuotaWindowsFromRateLimits(rateLimits, timestamp),
   };

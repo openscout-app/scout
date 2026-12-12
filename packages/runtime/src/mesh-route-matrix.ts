@@ -327,6 +327,7 @@ const MESH_ROUTE_MATRIX: Record<string, MeshRouteTier> = {
   "GET /v1/tail/recent": "local",
   "GET /v1/tail/stream": "local",
   "GET /v1/budget/usage": "local",
+  "GET /v1/budget/sessions/:id": "local",
   "GET /v1/budget/summary": "local",
   "POST /v1/budget/usage": "local",
   "GET /v1/tail/usage": "local",

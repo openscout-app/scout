@@ -51,7 +51,7 @@ type ActiveTurn = {
 };
 
 type ClaudeEvent =
-  | { type: "system"; subtype?: string; session_id?: string; sessionId?: string }
+  | { type: "system"; apiKeySource?: string; subtype?: string; session_id?: string; sessionId?: string }
   | { type: "assistant"; message?: { content?: Array<{ type?: string; text?: string }> }; content?: Array<{ type?: string; text?: string }> }
   | { type: "result"; usage?: Record<string, unknown>; total_cost_usd?: number; subtype?: string; result?: string; is_error?: boolean; errors?: string[]; error?: { message?: string }; message?: string }
   | { type: "error"; error?: { message?: string }; message?: string };
@@ -834,6 +834,7 @@ class ClaudeStreamJsonSession {
   private startGeneration = 0;
 
   private claudeSessionId: string | null = null;
+  private apiKeySource?: string;
 
   private resumedSessionId: string | null = null;
 
@@ -1171,6 +1172,7 @@ class ClaudeStreamJsonSession {
 
   private handleEvent(event: ClaudeEvent): void {
     if (event.type === "system" && event.subtype === "init") {
+      this.apiKeySource = event.apiKeySource;
       const nextSessionId = event.session_id ?? event.sessionId ?? null;
       if (nextSessionId && nextSessionId !== this.claudeSessionId) {
         this.claudeSessionId = nextSessionId;
@@ -1208,7 +1210,7 @@ class ClaudeStreamJsonSession {
     if (event.type === "result") {
       this.attentionUnsafe = false;
       if (event.usage || event.total_cost_usd !== undefined) {
-        turn.telemetry.usage = { ...event.usage, estimatedUsd: event.total_cost_usd };
+        turn.telemetry.usage = { ...event.usage, estimatedUsd: event.total_cost_usd, apiKeySource: this.apiKeySource };
       }
       const resultError = claudeResultErrorMessage(event);
       this.activeTurn = null;

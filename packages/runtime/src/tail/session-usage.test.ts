@@ -50,6 +50,7 @@ describe("session usage", () => {
     const path = join(root, "claude.jsonl");
     const usage1 = { input_tokens: 10, output_tokens: 5, cache_read_input_tokens: 100, cache_creation_input_tokens: 50 };
     writeFileSync(path, lines(
+      { type: "system", subtype: "init", apiKeySource: "ANTHROPIC_API_KEY" },
       { type: "user", sessionId: "claude-session", timestamp: "2026-11-13T10:00:00Z", message: { role: "user", content: "fix the flaky test" } },
       claudeAssistant("msg_1", usage1, [{ type: "thinking", thinking: "..." }], "2026-11-13T10:00:01Z"),
       claudeAssistant("msg_1", { ...usage1, output_tokens: 7 }, [{ type: "text", text: "Looking at it now." }], "2026-11-13T10:00:02Z"),
@@ -59,6 +60,7 @@ describe("session usage", () => {
 
     const first = await readLineTranscriptUsage(ClaudeSource, transcriptFor("claude", path));
     expect(first.model).toBe("claude-opus-5-5");
+    expect(first.billingMode).toBe("api");
     expect(first.tokens).toEqual({ input: 11, output: 10, cacheRead: 300, cacheWrite: 50 });
     expect(first.lastTurn).toMatchObject({ kind: "assistant", text: "Looking at it now." });
     expect(first.complete).toBe(true);
@@ -80,7 +82,7 @@ describe("session usage", () => {
     const tokenCount = (input: number, cached: number, output: number) => ({
       type: "event_msg",
       timestamp: "2026-11-13T10:00:02Z",
-      payload: { type: "token_count", info: { total_token_usage: {
+      payload: { type: "token_count", rate_limits: { plan_type: "plus" }, info: { total_token_usage: {
         input_tokens: input, cached_input_tokens: cached, cache_write_input_tokens: 0,
         output_tokens: output, reasoning_output_tokens: 4, total_tokens: input + output,
       } } },
@@ -92,6 +94,7 @@ describe("session usage", () => {
     ));
     const usage = await readLineTranscriptUsage(CodexSource, transcriptFor("codex", path));
     expect(usage.model).toBe("gpt-6.1-sol");
+    expect(usage.billingMode).toBe("subscription");
     expect(usage.tokens).toEqual({ input: 1_000, output: 90, cacheRead: 2_000, cacheWrite: 0, reasoningOutput: 4 });
   });
 
@@ -100,12 +103,13 @@ describe("session usage", () => {
     const message = (input: number, output: number) => ({
       type: "message",
       timestamp: "2026-11-13T10:00:00Z",
-      message: { role: "assistant", model: "gpt-5.6-sol", content: [{ type: "text", text: "OK." }],
+      message: { role: "assistant", provider: "openai-codex", model: "gpt-5.6-sol", content: [{ type: "text", text: "OK." }],
         usage: { input, output, cacheRead: 10, cacheWrite: 0, totalTokens: input + output } },
     });
     writeFileSync(path, lines(message(100, 5), message(200, 6)));
     const usage = await readLineTranscriptUsage(PiSource, transcriptFor("pi", path));
     expect(usage.model).toBe("gpt-5.6-sol");
+    expect(usage.billingMode).toBe("subscription");
     expect(usage.tokens).toEqual({ input: 300, output: 11, cacheRead: 20, cacheWrite: 0 });
   });
 

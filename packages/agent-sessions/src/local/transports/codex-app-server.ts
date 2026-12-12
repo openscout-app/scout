@@ -248,6 +248,9 @@ export type CodexAppServerShutdownOptions = {
 };
 
 export type CodexAppServerTurnUsage = {
+  planType?: string;
+  authMode?: string;
+  cacheCreationInputTokens?: number;
   inputTokens?: number;
   cachedInputTokens?: number;
   outputTokens?: number;
@@ -1956,6 +1959,7 @@ function turnTokenUsage(record: Record<string, unknown> | undefined): CodexAppSe
   const usage: CodexAppServerTurnUsage = {
     inputTokens: pick("inputTokens"),
     cachedInputTokens: pick("cachedInputTokens"),
+    cacheCreationInputTokens: pick("cacheCreationInputTokens") ?? pick("cacheWriteTokens"),
     outputTokens: pick("outputTokens"),
     reasoningOutputTokens: pick("reasoningOutputTokens"),
     totalTokens: pick("totalTokens"),
@@ -1989,6 +1993,8 @@ export class CodexAppServerClient {
   private liveRevision = 0;
   private attentionUnsafe = false;
   private activeTurn: ActiveTurn | null = null;
+  private accountPlan?: string;
+  private accountAuthMode?: string;
   private removeNotificationListener: (() => void) | null = null;
   private removeErrorListener: (() => void) | null = null;
   private idleTimer: ReturnType<typeof setTimeout> | null = null;
@@ -2453,6 +2459,15 @@ export class CodexAppServerClient {
     const method = message.method;
     const params = message.params ?? {};
 
+    if (method === "account/updated") {
+      this.accountAuthMode = metadataString(params, "authMode");
+      this.accountPlan = metadataString(params, "planType");
+      return;
+    }
+    if (method === "account/rateLimits/updated") {
+      this.accountPlan = metadataString(metadataRecord(params, "rateLimits"), "planType") ?? this.accountPlan;
+      return;
+    }
     if (method === "item/started" && (params.item as any)?.type === "contextCompaction") this.attentionUnsafe = true;
     if (method === "item/completed" && (params.item as any)?.type === "contextCompaction") { this.attentionUnsafe = false; this.liveRevision++; }
     if (method === "turn/started") {
@@ -2463,16 +2478,16 @@ export class CodexAppServerClient {
     // The RPC response identifies our turn. A thread may emit another
     // turn's output, or even our own completion, before the response arrives.
     const owner = this.activeTurn;
-    if (owner && (method === "item/agentMessage/delta" || method === "item/completed"
+    if (owner && (method === "thread/tokenUsage/updated" || method === "item/agentMessage/delta" || method === "item/completed"
       || method === "turn/completed" || method === "error")) {
       if (params.threadId && params.threadId !== owner.threadId) return;
       const turnId = metadataString(params, "turnId") ?? metadataString(metadataRecord(params, "turn"), "id");
-      if (!turnId) return;
+      if (!turnId && method !== "thread/tokenUsage/updated") return;
       if (!owner.turnId) {
         owner.beforeAcknowledgement?.push(message);
         return;
       }
-      if (turnId !== owner.turnId) return;
+      if (turnId && turnId !== owner.turnId) return;
     }
 
     if (method === "item/agentMessage/delta") {
@@ -2506,11 +2521,8 @@ export class CodexAppServerClient {
 
     if (method === "thread/tokenUsage/updated") {
       const turn = this.activeTurn;
-      const turnId = metadataString(params, "turnId");
-      if (turn && (!turnId || turnId === turn.turnId)) {
-        const usage = turnTokenUsage(metadataRecord(metadataRecord(params, "tokenUsage"), "last"));
-        if (usage) turn.usage = usage;
-      }
+      const usage = turnTokenUsage(metadataRecord(metadataRecord(params, "tokenUsage"), "last"));
+      if (turn && usage) turn.usage = { ...usage, planType: this.accountPlan, authMode: this.accountAuthMode };
       return;
     }
 

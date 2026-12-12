@@ -5,6 +5,7 @@ describe("adapter cost estimates", () => {
   test("prices OpenAI tokens with cached input and output split", () => {
     const estimate = estimateAdapterCost({
       provider: "openai",
+      billingMode: "api",
       model: "gpt-5.4",
       usage: {
         inputTokens: 1_000_000,
@@ -112,6 +113,19 @@ describe("adapter cost estimates", () => {
     expect(estimate.billedTotalUsd).toBe(0);
     expect(estimate.lineItems[0]?.rate).toBe(2.5);
     expect(estimate.lineItems[0]?.billedRate).toBe(0);
+  });
+
+  test("keeps subscription coverage without a card and does not classify arbitrary plans", () => {
+    const quote = (planType?: string) => estimateAdapterCost({
+      adapterType: "codex_app_server", model: "gpt-6.3-astra", usage: { planType, inputTokens: 42 },
+    });
+    expect(quote("ChatGPT Pro")).toMatchObject({
+      billingMode: "subscription", billedTotalUsd: 0, totalUsd: null, usage: { total: 42 },
+    });
+    expect(quote("api_key")).toMatchObject({ billingMode: "api", billedTotalUsd: null });
+    for (const plan of [undefined, "unknown", "rapid"]) {
+      expect(quote(plan)).toMatchObject({ billingMode: "unknown", billedTotalUsd: null });
+    }
   });
 
   test("treats local Claude Code sessions as subscription-covered by default", () => {

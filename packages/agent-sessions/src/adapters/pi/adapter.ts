@@ -479,7 +479,16 @@ export class PiAdapter extends BaseAdapter {
           if (typeof cost === "number" && Number.isFinite(cost) && cost > 0) {
             this.promptUsage.estimatedUsd = (this.promptUsage.estimatedUsd ?? 0) + cost;
           }
-          this.updateSessionProviderMeta({ usage: { ...this.promptUsage }, usageTurnId: this.usageTurnId });
+          this.updateSessionProviderMeta({
+            usage: {
+              ...this.promptUsage,
+              provider: event.message.provider,
+              model: event.message.model,
+              billingMode: raw.billingMode ?? event.message.billingMode,
+              planType: raw.planType ?? event.message.planType,
+            },
+            usageTurnId: this.usageTurnId,
+          });
         }
         this.closeOpenBlocks();
         if (this.currentTurn) {
