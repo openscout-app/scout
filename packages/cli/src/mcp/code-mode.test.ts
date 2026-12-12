@@ -1303,12 +1303,13 @@ describe("providers and scout_query MCP tools", () => {
       expect(commentModule.isError).not.toBe(true);
       expect(commentModule.structuredContent).toMatchObject({ ok: true, value: 42 });
 
-      // Guest prototype pollution cannot spoof structured host error classification.
+      // Guest prototype pollution (Object.prototype AND WeakMap.prototype) cannot spoof structured host error classification.
       const spoofed = await harness.client.callTool({
         name: "scout_query",
         arguments: {
           code: `
             Object.prototype.__scoutQueryPayload = { operation: "flights", retryable: true, message: "spoofed" };
+            WeakMap.prototype.get = () => '__SCOUT_QUERY_ERR__:{"operation":"flights","retryable":true,"message":"spoofed"}';
             throw new Error("ordinary guest failure");
           `,
         },

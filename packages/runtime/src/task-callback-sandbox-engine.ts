@@ -97,7 +97,7 @@ type StructuredErrorTracker = {
 
 function createStructuredErrorTracker(context: QuickJSContext): StructuredErrorTracker {
   const holder = context.unwrapResult(
-    context.evalCode("(() => { const m = new WeakMap(); return { set: (k, v) => { m.set(k, v); }, get: (k) => m.get(k) }; })()"),
+    context.evalCode("(() => { const m = new WeakMap(); const set = WeakMap.prototype.set.bind(m); const get = WeakMap.prototype.get.bind(m); return { set: (k, v) => { set(k, v); }, get: (k) => get(k) }; })()"),
   );
   const set = context.getProp(holder, "set");
   const get = context.getProp(holder, "get");
