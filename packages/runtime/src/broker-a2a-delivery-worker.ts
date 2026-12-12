@@ -23,7 +23,7 @@ import {
 } from "@openscout/protocol";
 
 import type { LocalA2AExposureRecord } from "./a2a-exposure-store.js";
-import type { BrokerA2AApprovalStore } from "./broker-a2a-approvals.js";
+import { A2AApprovalMismatchError, type BrokerA2AApprovalStore } from "./broker-a2a-approvals.js";
 import type { BrokerA2ARemoteCallContext, BrokerA2AService } from "./broker-a2a-service.js";
 import { isMeshBridgeCredentialAudience } from "./mesh-bridge-config.js";
 import type { MeshBridgeCredential } from "./mesh-bridge-credential.js";
@@ -34,6 +34,7 @@ const DEFAULT_FLIGHT_POLL_MS = 250;
 const DEFAULT_MAX_TASK_WAIT_MS = 10 * 60_000;
 const DEFAULT_HTTP_TIMEOUT_MS = 15_000;
 const MAX_WORKLOADS_PER_LEASE_REQUEST = 50;
+const DEFAULT_MAX_CONCURRENT_TASKS = 16;
 const RESULT_WRITE_MAX_ATTEMPTS = 3;
 
 const SCOPE_RANK: Record<AgentExposureScope, number> = {
@@ -66,6 +67,7 @@ export interface BrokerA2ADeliveryWorkerOptions {
   maxTaskWaitMs?: number;
   httpTimeoutMs?: number;
   leaseSeconds?: number;
+  maxConcurrentTasks?: number;
   fetch?: typeof fetch;
   sleep?: (ms: number) => Promise<void>;
   now?: () => number;
@@ -74,7 +76,7 @@ export interface BrokerA2ADeliveryWorkerOptions {
 }
 
 export interface BrokerA2ADeliveryWorker {
-  pollOnce(): Promise<{ leased: number; completed: number; rejected: number }>;
+  pollOnce(options?: { waitForTasks?: boolean }): Promise<{ leased: number; completed: number; rejected: number }>;
   start(): void;
   stop(): void;
   activeTaskCount(): number;
@@ -382,21 +384,49 @@ export function createBrokerA2ADeliveryWorker(
           });
           return "rejected";
         }
-        let approval = options.approvalStore.enqueueOrGet({
-          edgeTaskId: task.taskId,
-          workloadId: task.workloadId,
-          agentId: localRecord.agentId,
-          callerPrincipalId: task.callerPrincipalId.trim(),
-          issuer: task.issuer,
-          subject: task.subject,
-          scope: task.scope,
-          ...(task.teamId ? { teamId: task.teamId } : {}),
-          text: task.text,
-          expiresAt: task.expiresAt,
-        });
-        const approvalDeadline = now() + maxTaskWaitMs;
+        let approval;
+        try {
+          approval = options.approvalStore.enqueueOrGet({
+            edgeTaskId: task.taskId,
+            workloadId: task.workloadId,
+            agentId: localRecord.agentId,
+            callerPrincipalId: task.callerPrincipalId.trim(),
+            issuer: task.issuer,
+            subject: task.subject,
+            scope: task.scope,
+            ...(task.teamId ? { teamId: task.teamId } : {}),
+            text: task.text,
+            expiresAt: task.expiresAt,
+          });
+        } catch (error) {
+          await writeResult(endpoint, task.taskId, {
+            leaseToken: task.leaseToken,
+            state: "TASK_STATE_REJECTED",
+            errorMessage: error instanceof A2AApprovalMismatchError
+              ? error.message
+              : "Approval record validation failed.",
+          });
+          return "rejected";
+        }
+        if (approval.brokerFlightId) {
+          await writeResult(endpoint, task.taskId, {
+            leaseToken: task.leaseToken,
+            state: "TASK_STATE_FAILED",
+            errorMessage: "Approval was already consumed by a prior local flight that is no longer available.",
+            brokerFlightId: approval.brokerFlightId,
+          });
+          return "rejected";
+        }
+        const taskExpiryMs = Date.parse(task.expiresAt);
+        const approvalDeadline = Number.isFinite(taskExpiryMs)
+          ? Math.min(now() + maxTaskWaitMs, taskExpiryMs)
+          : now() + maxTaskWaitMs;
         let lastApprovalHeartbeatAt = now();
+        let leaseValidUntilMs = now() + leaseSeconds * 1000;
         while (!stopped && approval.status === "pending" && now() < approvalDeadline) {
+          if (now() >= leaseValidUntilMs) {
+            return "rejected";
+          }
           if (now() - lastApprovalHeartbeatAt >= heartbeatIntervalMs) {
             lastApprovalHeartbeatAt = now();
             try {
@@ -407,6 +437,9 @@ export function createBrokerA2ADeliveryWorker(
               );
               if (hb.status === 404 || hb.status === 409) {
                 return "rejected";
+              }
+              if (hb.status === 200) {
+                leaseValidUntilMs = now() + leaseSeconds * 1000;
               }
               if (hb.body?.cancelRequested) {
                 options.approvalStore.decide(approval.approvalId, "deny", {
@@ -421,11 +454,14 @@ export function createBrokerA2ADeliveryWorker(
                 return ok ? "completed" : "rejected";
               }
             } catch {
-              // Transient heartbeat failure; retry on next interval.
+              // Transient heartbeat failure; if lease expires before recovery, loop aborts above.
             }
           }
           await sleep(flightPollMs);
           approval = options.approvalStore.get(approval.approvalId) ?? approval;
+        }
+        if (stopped) {
+          return "rejected";
         }
         if (approval.status !== "approved") {
           const reason = approval.status === "denied"
@@ -440,9 +476,50 @@ export function createBrokerA2ADeliveryWorker(
           });
           return "rejected";
         }
-        operatorApprovalId = approval.approvalId;
+        if (Number.isFinite(taskExpiryMs) && now() >= taskExpiryMs) {
+          await writeResult(endpoint, task.taskId, {
+            leaseToken: task.leaseToken,
+            state: "TASK_STATE_REJECTED",
+            errorMessage: "Task expired before approved dispatch could begin.",
+          });
+          return "rejected";
+        }
+        if (now() >= leaseValidUntilMs) {
+          return "rejected";
+        }
+        // Revalidate lease ownership and caller cancellation immediately before consuming approval.
+        try {
+          const preDispatchHb = await postControlJson<A2ABrokerHeartbeatResponse>(
+            endpoint,
+            a2aBrokerTaskHeartbeatPath(task.taskId),
+            { leaseToken: task.leaseToken, leaseSeconds },
+          );
+          if (preDispatchHb.status !== 200) {
+            return "rejected";
+          }
+          if (preDispatchHb.body?.cancelRequested) {
+            const ok = await writeResult(endpoint, task.taskId, {
+              leaseToken: task.leaseToken,
+              state: "TASK_STATE_CANCELED",
+              summary: "Task canceled before approved local dispatch.",
+            });
+            return ok ? "completed" : "rejected";
+          }
+        } catch {
+          return "rejected";
+        }
+        const claimed = options.approvalStore.claimForDispatch(approval.approvalId);
+        if (!claimed) {
+          await writeResult(endpoint, task.taskId, {
+            leaseToken: task.leaseToken,
+            state: "TASK_STATE_REJECTED",
+            errorMessage: "Operator approval is expired or already consumed.",
+          });
+          return "rejected";
+        }
+        operatorApprovalId = claimed.approvalId;
         remoteContext.operatorApproved = true;
-        remoteContext.approvalId = approval.approvalId;
+        remoteContext.approvalId = claimed.approvalId;
       }
 
       const sendResponse = await options.a2aService.handleJsonRpc(
@@ -609,7 +686,14 @@ export function createBrokerA2ADeliveryWorker(
     return "rejected";
   }
 
-  async function pollOnce(): Promise<{ leased: number; completed: number; rejected: number }> {
+  async function pollOnce(
+    pollOpts: { waitForTasks?: boolean } = {},
+  ): Promise<{ leased: number; completed: number; rejected: number }> {
+    const waitForTasks = pollOpts.waitForTasks ?? true;
+    const maxConcurrentTasks = Math.max(1, options.maxConcurrentTasks ?? DEFAULT_MAX_CONCURRENT_TASKS);
+    if (activeTasks.size >= maxConcurrentTasks) {
+      return { leased: 0, completed: 0, rejected: 0 };
+    }
     const exposures = options.listEdgeExposures().filter((record) => isEdgeRoutableScope(record.policy.scope));
     if (exposures.length === 0) {
       return { leased: 0, completed: 0, rejected: 0 };
@@ -631,10 +715,12 @@ export function createBrokerA2ADeliveryWorker(
 
     // Medium: Chunk workloads into batches of <= 50 to respect edge batch ceilings.
     for (const workloadBatch of chunkArray([...exposuresByWorkload.keys()], MAX_WORKLOADS_PER_LEASE_REQUEST)) {
+      const remainingSlots = maxConcurrentTasks - activeTasks.size;
+      if (remainingSlots <= 0) break;
       const leasePayload: A2ABrokerLeaseRequest = {
         workloadIds: workloadBatch,
         brokerNodeId: options.nodeId,
-        limit: 10,
+        limit: Math.min(10, remainingSlots),
         leaseSeconds,
       };
       const response = await postControlJson<A2ABrokerLeaseResponse>(endpoint, A2A_BROKER_LEASE_PATH, leasePayload);
@@ -664,7 +750,9 @@ export function createBrokerA2ADeliveryWorker(
       }
     }
 
-    await Promise.all(tasksToRun);
+    if (waitForTasks) {
+      await Promise.all(tasksToRun);
+    }
     return { leased, completed, rejected };
   }
 
@@ -676,7 +764,9 @@ export function createBrokerA2ADeliveryWorker(
       const tick = () => {
         if (polling || stopped) return;
         polling = true;
-        void pollOnce()
+        // Detached execution prevents a pending approval wait on one workload
+        // from starving lease polls for all other exposed workloads.
+        void pollOnce({ waitForTasks: false })
           .catch((error) => {
             options.warn?.(
               `[openscout-runtime] A2A delivery poll error: ${error instanceof Error ? error.message : String(error)}`,

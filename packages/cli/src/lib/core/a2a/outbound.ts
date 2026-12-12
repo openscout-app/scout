@@ -114,15 +114,45 @@ function extractTaskOutputText(task: A2ATask | undefined): string | null {
   return null;
 }
 
-function accessHeaders(env: NodeJS.ProcessEnv | undefined): Record<string, string> {
+function originMatchesConfigured(targetUrl: URL, configuredOrigin: string | undefined): boolean {
+  if (!configuredOrigin?.trim()) return false;
+  try {
+    return new URL(configuredOrigin.trim()).origin === targetUrl.origin;
+  } catch {
+    return false;
+  }
+}
+
+function isOpenScoutHttpsOrigin(targetUrl: URL): boolean {
+  return targetUrl.protocol === "https:"
+    && (targetUrl.hostname === "openscout.app" || targetUrl.hostname.endsWith(".openscout.app"));
+}
+
+function accessHeaders(targetUrl: URL, env: NodeJS.ProcessEnv | undefined): Record<string, string> {
   const headers: Record<string, string> = {};
   const cfId = env?.OPENSCOUT_A2A_CF_ACCESS_CLIENT_ID?.trim() || env?.CF_ACCESS_CLIENT_ID?.trim();
   const cfSecret = env?.OPENSCOUT_A2A_CF_ACCESS_CLIENT_SECRET?.trim() || env?.CF_ACCESS_CLIENT_SECRET?.trim();
-  if (cfId && cfSecret) {
+  if (!cfId || !cfSecret) return headers;
+
+  const allowedOrigin = env?.OPENSCOUT_A2A_CF_ACCESS_ORIGIN?.trim() || env?.OPENSCOUT_CF_ACCESS_ORIGIN?.trim();
+  const bound = allowedOrigin
+    ? originMatchesConfigured(targetUrl, allowedOrigin)
+    : isOpenScoutHttpsOrigin(targetUrl);
+  if (bound) {
     headers["cf-access-client-id"] = cfId;
     headers["cf-access-client-secret"] = cfSecret;
   }
   return headers;
+}
+
+function resolveOriginBoundAmbientToken(targetUrl: URL, env: NodeJS.ProcessEnv | undefined): string | undefined {
+  const ambient = env?.OPENSCOUT_A2A_TOKEN?.trim();
+  if (!ambient) return undefined;
+  const configuredOrigin = env?.OPENSCOUT_A2A_TOKEN_ORIGIN?.trim();
+  const allowed = configuredOrigin
+    ? originMatchesConfigured(targetUrl, configuredOrigin)
+    : targetUrl.origin === CANONICAL_A2A_AUDIENCE;
+  return allowed ? ambient : undefined;
 }
 
 export async function exchangeA2AWagBearerToken(input: {
@@ -168,7 +198,7 @@ export async function exchangeA2AWagBearerToken(input: {
     headers: {
       "content-type": "application/x-www-form-urlencoded",
       accept: "application/json",
-      ...accessHeaders(input.env),
+      ...accessHeaders(input.targetUrl, input.env),
     },
     body: form.toString(),
   });
@@ -204,7 +234,7 @@ async function postA2AJsonRpc<TResult>(input: {
   const headers: Record<string, string> = {
     "content-type": "application/json",
     accept: "application/json",
-    ...accessHeaders(input.env),
+    ...accessHeaders(input.targetUrl, input.env),
   };
   if (input.bearerToken?.trim()) {
     headers.authorization = `Bearer ${input.bearerToken.trim()}`;
@@ -273,7 +303,7 @@ export async function runOutboundA2AAsk(
   );
 
   let bearerToken = options.bearerToken?.trim()
-    || options.env?.OPENSCOUT_A2A_TOKEN?.trim()
+    || resolveOriginBoundAmbientToken(targetUrl, options.env)
     || undefined;
 
   if (!bearerToken) {

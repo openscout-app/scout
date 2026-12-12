@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { createBrokerA2AApprovalStore } from "./broker-a2a-approvals.js";
+import { A2AApprovalMismatchError, createBrokerA2AApprovalStore } from "./broker-a2a-approvals.js";
 
 describe("BrokerA2AApprovalStore", () => {
   test("persists pending approvals, enforces single-shot decisions, and expires stale entries", () => {
@@ -77,6 +77,39 @@ describe("BrokerA2AApprovalStore", () => {
       nowMs += 10_000;
       const expired = reloaded.decide(second.approvalId, "approve");
       expect(expired?.status).toBe("expired");
+
+      // Payload mismatch on same edgeTaskId fails closed (prevents approval replay).
+      expect(() =>
+        reloaded.enqueueOrGet({
+          edgeTaskId: "task-1",
+          workloadId: "wl_1111111111111111",
+          agentId: "builder",
+          callerPrincipalId: "wag:https://issuer.example/peer-1",
+          issuer: "https://issuer.example",
+          subject: "peer-1",
+          scope: "team",
+          teamId: "core",
+          text: "DIFFERENT PAYLOAD",
+          expiresAt: new Date(nowMs + 60_000).toISOString(),
+        }),
+      ).toThrow(A2AApprovalMismatchError);
+
+      // Single-use claimForDispatch succeeds once and blocks replay.
+      const third = reloaded.enqueueOrGet({
+        edgeTaskId: "task-3",
+        workloadId: "wl_1111111111111111",
+        agentId: "builder",
+        callerPrincipalId: "wag:https://issuer.example/peer-3",
+        issuer: "https://issuer.example",
+        subject: "peer-3",
+        scope: "owner",
+        text: "Run once",
+        expiresAt: new Date(nowMs + 60_000).toISOString(),
+      });
+      expect(reloaded.claimForDispatch(third.approvalId)).toBeNull(); // still pending
+      reloaded.decide(third.approvalId, "approve", { decidedBy: "operator" });
+      expect(reloaded.claimForDispatch(third.approvalId)?.approvalId).toBe(third.approvalId);
+      expect(reloaded.claimForDispatch(third.approvalId)).toBeNull(); // already consumed
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

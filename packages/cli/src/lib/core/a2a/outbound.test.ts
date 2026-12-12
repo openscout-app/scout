@@ -129,6 +129,18 @@ describe("outbound A2A 1.0 client", () => {
       parseAskCommandOptions(["--to", "https://a2a.openscout.app/@alice/reviewer", "--operator", "hi"], process.cwd()),
     ).toThrow(/Remote A2A URL asks cannot be combined/);
 
+    expect(() =>
+      parseAskCommandOptions(["--to", "https://a2a.openscout.app/@alice/reviewer", "--harness", "codex", "hi"], process.cwd()),
+    ).toThrow(/Remote A2A URL asks cannot be combined/);
+
+    const localHarnessWithUrlBody = parseAskCommandOptions(
+      ["--harness", "codex", "https://example.org", "explain"],
+      process.cwd(),
+    );
+    expect(localHarnessWithUrlBody.harness).toBe("codex");
+    expect(localHarnessWithUrlBody.targetLabel).toBeUndefined();
+    expect(localHarnessWithUrlBody.message).toBe("https://example.org explain");
+
     const operatorWithUrlBody = parseAskCommandOptions(
       ["--operator", "https://example.com check this link"],
       process.cwd(),
@@ -136,5 +148,60 @@ describe("outbound A2A 1.0 client", () => {
     expect(operatorWithUrlBody.task?.operator).toBe(true);
     expect(operatorWithUrlBody.targetLabel).toBeUndefined();
     expect(operatorWithUrlBody.message).toBe("https://example.com check this link");
+  });
+
+  test("binds ambient OPENSCOUT_A2A_TOKEN and CF-Access headers to their configured origin", async () => {
+    const seenHeaders: Array<{ url: string; auth: string | null; cfId: string | null }> = [];
+    const fetchImpl = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const headers = new Headers(init?.headers);
+      seenHeaders.push({
+        url: String(input),
+        auth: headers.get("authorization"),
+        cfId: headers.get("cf-access-client-id"),
+      });
+      return Response.json({
+        jsonrpc: "2.0",
+        id: "req-1",
+        result: {
+          task: {
+            id: "t-origin",
+            contextId: "ctx-1",
+            status: { state: "TASK_STATE_COMPLETED", message: { role: "ROLE_AGENT", messageId: "m1", parts: [{ text: "ok" }] } },
+          },
+        },
+      });
+    }) as unknown as typeof fetch;
+
+    const env: NodeJS.ProcessEnv = {
+      OPENSCOUT_A2A_TOKEN: "osa2a_secret_should_not_leak",
+      CF_ACCESS_CLIENT_ID: "cf-id-secret",
+      CF_ACCESS_CLIENT_SECRET: "cf-secret",
+    };
+
+    // Third-party HTTPS origin must NOT receive ambient A2A token or CF-Access headers.
+    await runOutboundA2AAsk({
+      targetUrl: "https://untrusted.example.com/a2a",
+      body: "hello",
+      env,
+      fetchImpl,
+    });
+    expect(seenHeaders[0]).toEqual({
+      url: "https://untrusted.example.com/a2a",
+      auth: null,
+      cfId: null,
+    });
+
+    // Canonical a2a.openscout.app origin DOES receive origin-bound credentials.
+    await runOutboundA2AAsk({
+      targetUrl: "https://a2a.openscout.app/@alice/reviewer",
+      body: "hello",
+      env,
+      fetchImpl,
+    });
+    expect(seenHeaders[1]).toEqual({
+      url: "https://a2a.openscout.app/@alice/reviewer",
+      auth: "Bearer osa2a_secret_should_not_leak",
+      cfId: "cf-id-secret",
+    });
   });
 });

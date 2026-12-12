@@ -768,6 +768,20 @@ export async function runAddressCommand(
       if (!isValidA2APeerInviteToken(token)) {
         throw new ScoutCliError("A valid ai_... peer invite token is required (pass positional token, --token-file, or OPENSCOUT_A2A_INVITE_TOKEN).");
       }
+      if (values["dry-run"]) {
+        ctx.output.writeValue(
+          {
+            dryRun: true,
+            action: "redeem",
+            tokenValid: true,
+            ...(values.principal?.trim() ? { principalId: values.principal.trim() } : {}),
+            ...(values.issuer?.trim() ? { issuer: values.issuer.trim() } : {}),
+            ...(values.subject?.trim() ? { subject: values.subject.trim() } : {}),
+          },
+          () => "[dry-run] Invite token format is valid; would redeem peer invite against the A2A control plane.",
+        );
+        return;
+      }
       const body: A2APeerInviteRedeemRequest = {
         token,
         ...(values.principal?.trim() ? { principalId: values.principal.trim() } : {}),

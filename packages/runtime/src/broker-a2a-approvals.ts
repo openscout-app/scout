@@ -1,4 +1,4 @@
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 
@@ -33,6 +33,18 @@ export interface EnqueueA2AApprovalInput {
   expiresAt: string;
 }
 
+export class A2AApprovalMismatchError extends Error {
+  constructor(edgeTaskId: string) {
+    super(`Approval record for edge task '${edgeTaskId}' does not match caller, target, or payload.`);
+    this.name = "A2AApprovalMismatchError";
+  }
+}
+
+interface StoredA2AApprovalRecord extends A2APendingApprovalRecord {
+  payloadHash: string;
+  dispatchedAt?: string;
+}
+
 export interface BrokerA2AApprovalStore {
   enqueueOrGet(input: EnqueueA2AApprovalInput): A2APendingApprovalRecord;
   get(approvalId: string): A2APendingApprovalRecord | null;
@@ -43,8 +55,40 @@ export interface BrokerA2AApprovalStore {
     decision: A2AApprovalDecision,
     options?: { note?: string; decidedBy?: string },
   ): A2APendingApprovalRecord | null;
+  claimForDispatch(approvalId: string): A2APendingApprovalRecord | null;
   markDispatched(approvalId: string, brokerFlightId: string): A2APendingApprovalRecord | null;
   expireStale(): number;
+}
+
+function computeApprovalPayloadHash(input: {
+  edgeTaskId: string;
+  workloadId: string;
+  agentId: string;
+  callerPrincipalId: string;
+  issuer: string;
+  subject: string;
+  scope: Exclude<AgentExposureScope, "machine">;
+  teamId?: string;
+  text: string;
+}): string {
+  return createHash("sha256")
+    .update(JSON.stringify([
+      input.edgeTaskId,
+      input.workloadId,
+      input.agentId,
+      input.callerPrincipalId,
+      input.issuer,
+      input.subject,
+      input.scope,
+      input.teamId ?? "",
+      input.text,
+    ]))
+    .digest("hex");
+}
+
+function toPublicRecord(stored: StoredA2AApprovalRecord): A2APendingApprovalRecord {
+  const { payloadHash: _ignoredHash, dispatchedAt: _ignoredDispatched, ...pub } = stored;
+  return { ...pub };
 }
 
 function generateApprovalId(): string {
@@ -80,7 +124,7 @@ export function createBrokerA2AApprovalStore(
     ? join(options.supportDirectory, A2A_APPROVALS_FILENAME)
     : null;
 
-  const records = new Map<string, A2APendingApprovalRecord>();
+  const records = new Map<string, StoredA2AApprovalRecord>();
   const byEdgeTask = new Map<string, string>();
 
   function loadFromDisk(): void {
@@ -91,15 +135,36 @@ export function createBrokerA2AApprovalStore(
       if (!Array.isArray(parsed.approvals)) return;
       for (const item of parsed.approvals) {
         if (!item || typeof item !== "object") continue;
-        const rec = item as Partial<A2APendingApprovalRecord>;
+        const rec = item as Partial<StoredA2AApprovalRecord>;
         if (
           typeof rec.approvalId === "string"
           && typeof rec.edgeTaskId === "string"
           && typeof rec.workloadId === "string"
           && typeof rec.agentId === "string"
           && typeof rec.callerPrincipalId === "string"
+          && typeof rec.issuer === "string"
+          && typeof rec.subject === "string"
+          && typeof rec.scope === "string"
+          && typeof rec.text === "string"
         ) {
-          const full = rec as A2APendingApprovalRecord;
+          const payloadHash = typeof rec.payloadHash === "string" && rec.payloadHash.length > 0
+            ? rec.payloadHash
+            : computeApprovalPayloadHash({
+                edgeTaskId: rec.edgeTaskId,
+                workloadId: rec.workloadId,
+                agentId: rec.agentId,
+                callerPrincipalId: rec.callerPrincipalId,
+                issuer: rec.issuer,
+                subject: rec.subject,
+                scope: rec.scope as Exclude<AgentExposureScope, "machine">,
+                ...(rec.teamId ? { teamId: rec.teamId } : {}),
+                text: rec.text,
+              });
+          const full: StoredA2AApprovalRecord = {
+            ...(rec as A2APendingApprovalRecord),
+            payloadHash,
+            ...(typeof rec.dispatchedAt === "string" ? { dispatchedAt: rec.dispatchedAt } : {}),
+          };
           records.set(full.approvalId, full);
           byEdgeTask.set(full.edgeTaskId, full.approvalId);
         }
@@ -146,14 +211,20 @@ export function createBrokerA2AApprovalStore(
   return {
     enqueueOrGet(input) {
       expireStale();
+      const payloadHash = computeApprovalPayloadHash(input);
       const existingId = byEdgeTask.get(input.edgeTaskId);
       if (existingId) {
         const existing = records.get(existingId);
-        if (existing) return { ...existing };
+        if (existing) {
+          if (existing.payloadHash !== payloadHash) {
+            throw new A2AApprovalMismatchError(input.edgeTaskId);
+          }
+          return toPublicRecord(existing);
+        }
       }
       const approvalId = generateApprovalId();
       const nowIso = new Date(now()).toISOString();
-      const record: A2APendingApprovalRecord = {
+      const record: StoredA2AApprovalRecord = {
         approvalId,
         edgeTaskId: input.edgeTaskId,
         workloadId: input.workloadId,
@@ -170,17 +241,18 @@ export function createBrokerA2AApprovalStore(
           : "pending",
         createdAt: nowIso,
         expiresAt: input.expiresAt,
+        payloadHash,
       };
       records.set(approvalId, record);
       byEdgeTask.set(input.edgeTaskId, approvalId);
       persistToDisk();
-      return { ...record };
+      return toPublicRecord(record);
     },
 
     get(approvalId) {
       expireStale();
       const found = records.get(approvalId);
-      return found ? { ...found } : null;
+      return found ? toPublicRecord(found) : null;
     },
 
     getByEdgeTaskId(edgeTaskId) {
@@ -188,7 +260,7 @@ export function createBrokerA2AApprovalStore(
       const id = byEdgeTask.get(edgeTaskId);
       if (!id) return null;
       const found = records.get(id);
-      return found ? { ...found } : null;
+      return found ? toPublicRecord(found) : null;
     },
 
     list(opts = {}) {
@@ -199,7 +271,7 @@ export function createBrokerA2AApprovalStore(
         .filter((record) => status === "all" || record.status === status)
         .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt))
         .slice(0, limit)
-        .map((record) => ({ ...record }));
+        .map((record) => toPublicRecord(record));
     },
 
     decide(approvalId, decision, opts = {}) {
@@ -211,22 +283,37 @@ export function createBrokerA2AApprovalStore(
       if (!record) return null;
       if (record.status !== "pending") {
         // Single-shot transition: never flip a decided or expired approval.
-        return { ...record };
+        return toPublicRecord(record);
       }
       record.status = decision === "approve" ? "approved" : "denied";
       record.decidedAt = new Date(now()).toISOString();
       if (opts.decidedBy?.trim()) record.decidedBy = opts.decidedBy.trim();
       if (opts.note?.trim()) record.decisionNote = opts.note.trim().slice(0, 500);
       persistToDisk();
-      return { ...record };
+      return toPublicRecord(record);
+    },
+
+    claimForDispatch(approvalId) {
+      expireStale();
+      const record = records.get(approvalId);
+      if (!record) return null;
+      if (record.status !== "approved") return null;
+      if (isExpiredRecord(record, now())) return null;
+      if (record.dispatchedAt || record.brokerFlightId) return null;
+      record.dispatchedAt = new Date(now()).toISOString();
+      persistToDisk();
+      return toPublicRecord(record);
     },
 
     markDispatched(approvalId, brokerFlightId) {
       const record = records.get(approvalId);
       if (!record) return null;
       record.brokerFlightId = brokerFlightId;
+      if (!record.dispatchedAt) {
+        record.dispatchedAt = new Date(now()).toISOString();
+      }
       persistToDisk();
-      return { ...record };
+      return toPublicRecord(record);
     },
 
     expireStale,

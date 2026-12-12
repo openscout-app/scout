@@ -1265,16 +1265,30 @@ export function parseAskCommandOptions(
     messageParts.push(current);
   }
 
-  // Support positional remote A2A URLs: `scout ask https://a2a.openscout.app/@owner/agent "message"`.
+  const hasLocalExecutionFlag = Boolean(
+    harness
+    || model
+    || reasoningEffort
+    || runtimeLiteral
+    || runtimeProfile
+    || role
+    || session
+    || placement
+    || sandbox
+    || workload
+    || onHost
+    || executionMode,
+  );
+  // Support positional remote A2A URLs only when no local route/runtime flag is set:
+  // `scout ask https://a2a.openscout.app/@owner/agent "message"`.
   if (
     !targetLabel
     && !task.operator
     && !task.ref
     && !task.continue
     && !projectPath
-    && !runtimeProfile
-    && !role
     && !channel
+    && !hasLocalExecutionFlag
     && messageParts.length > 0
     && /^(?:https:\/\/|http:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?\/)/i.test(messageParts[0]!)
   ) {
@@ -1286,8 +1300,18 @@ export function parseAskCommandOptions(
     targetLabel && /^(?:https:\/\/|http:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?\/)/i.test(targetLabel),
   );
   if (isRemoteUrlTarget) {
-    if (task.operator || task.fyi || callbackFile || decisionFile || channel || projectPath || onHost) {
-      throw new ScoutCliError("Remote A2A URL asks cannot be combined with --operator, --fyi, --channel, --project, --on, --callback, or --decision.");
+    if (
+      task.operator
+      || task.fyi
+      || callbackFile
+      || decisionFile
+      || channel
+      || projectPath
+      || hasLocalExecutionFlag
+    ) {
+      throw new ScoutCliError(
+        "Remote A2A URL asks cannot be combined with local execution or routing flags (--harness, --model, --effort, --runtime, --profile, --role, --session, --placement, --sandbox, --workload, --operator, --fyi, --channel, --project, --on, --callback, or --decision).",
+      );
     }
   }
   harness = mergeRuntimeDimension("harness", harness, runtimeLiteralHarness);

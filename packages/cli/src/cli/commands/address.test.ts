@@ -200,6 +200,17 @@ describe("scout address CLI", () => {
     expect(created.invite.inviteId).toBe("a2ainv_123");
     expect(created.token).toMatch(/^ai_/);
 
+    const dryRedeemCallsBefore = calls.length;
+    const dryRedeemCap = captureContext("json");
+    await runAddressCommand(
+      dryRedeemCap.ctx,
+      ["invite", "redeem", created.token, "--principal", "wag:https://id.openscout.app/peer-2", "--dry-run"],
+      deps,
+    );
+    expect(calls.length).toBe(dryRedeemCallsBefore);
+    expect(dryRedeemCap.output()).not.toContain(created.token);
+    expect(JSON.parse(dryRedeemCap.output()).dryRun).toBe(true);
+
     const redeemCap = captureContext("json");
     await runAddressCommand(
       redeemCap.ctx,
