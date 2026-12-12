@@ -46,7 +46,16 @@ function parseRepoDiffQueryParams(url: URL): {
   if (paths.length > 200) throw new RepoDiffQueryError("At most 200 file filters are allowed.");
   const normalizedBase = resolve(rawPath);
   for (const filePath of paths) {
-    if (!filePath || filePath.length > 4096 || isAbsolute(filePath) || /[\0\\*?\[\]:]/u.test(filePath)) throw new RepoDiffQueryError("file must be a literal relative path.");
+    if (
+      !filePath
+      || filePath.length > 4096
+      || isAbsolute(filePath)
+      || /[\0\\*?\[\]:]/u.test(filePath)
+      || filePath === "."
+      || filePath.split("/").some((segment) => segment === "..")
+    ) {
+      throw new RepoDiffQueryError("file must be a literal relative path within the worktree.");
+    }
     const child = relative(normalizedBase, resolve(normalizedBase, filePath));
     if (!child || child === ".." || child.startsWith(`..${sep}`) || isAbsolute(child)) throw new RepoDiffQueryError("file must stay within the worktree.");
   }
@@ -132,6 +141,13 @@ export function createRepoDiffReadHandler(read: RepoDiffRead = readCoreRepoDiff)
       // resolve cleanly while symlink escapes outside policy are denied.
       if (permits && !permits(options.worktreePath)) {
         return { status: 403, body: { error: "principal_policy_denied" } };
+      }
+      // Belt-and-suspenders canonical file-filter containment after authorization, before backend dispatch.
+      for (const filePath of options.paths ?? []) {
+        const child = relative(options.worktreePath, resolve(options.worktreePath, filePath));
+        if (!child || child === ".." || child.startsWith(`..${sep}`) || isAbsolute(child)) {
+          throw new RepoDiffQueryError("file must stay within the worktree.");
+        }
       }
       const snapshot = await read(options);
       return { status: 200, body: { ...snapshot, scope: { kind: "worktree", label: "Worktree diff", worktreePath: options.worktreePath, filteredPaths: options.paths ?? [] } } };

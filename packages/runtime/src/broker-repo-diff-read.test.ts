@@ -62,8 +62,17 @@ test("restricted principals receive indistinguishable 403 denials across out-of-
   const permits = (repo: string) => repo === allowedDir;
 
   // Noncanonical alias to the authorized repo (like macOS /var -> /private/var) succeeds.
-  const aliasRes = await read(new URL(`http://local/?path=${encodeURIComponent(allowedAlias)}`), permits);
+  const aliasRes = await read(new URL(`http://local/?path=${encodeURIComponent(allowedAlias)}`), permits, { restricted: true });
   expect(aliasRes.status).toBe(200);
+  expect(backendCalls).toBe(1);
+
+  // Parent-directory file filter through a differently named alias is rejected before reaching the backend.
+  const aliasTraversal = await read(
+    new URL(`http://local/?path=${encodeURIComponent(allowedAlias)}&file=${encodeURIComponent("../allowed-alias/secret.txt")}`),
+    permits,
+    { restricted: true },
+  );
+  expect(aliasTraversal).toEqual({ status: 400, body: { error: "invalid_repo_diff_query" } });
   expect(backendCalls).toBe(1);
 
   for (const candidate of [
