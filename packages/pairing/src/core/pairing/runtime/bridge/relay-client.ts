@@ -1,4 +1,5 @@
 import { createCredentialBinding } from "./credential-binding.ts";
+import { loadManagedRelayCredential } from "./relay-credential.ts";
 import { pairingTrustOwner, isTrustedPeer } from "@openscout/runtime/pairing-security";
 import type { AdmitAccountDevice } from "../account-admission.ts";
 import { watchSharedScoutMessages } from "./broker-message-fanout.ts";
@@ -60,6 +61,8 @@ export interface RelayClientOptions {
   /** Trusted local workflow, never a wire field. Absent means reconnect only. */
   onPeerAdmitted?: () => void;
   admitNewPeer?: (publicKey: string, room: string, isLive: () => boolean) => boolean;
+  /** Optional credential loader override for managed Scout relay tests. */
+  loadRelayCredential?: () => Promise<string | null>;
 }
 
 export interface RelayConnection {
@@ -104,6 +107,17 @@ interface RelayPeerState {
 // ---------------------------------------------------------------------------
 // Constants
 // ---------------------------------------------------------------------------
+
+// Heartbeat (mobile-relay.ts mirrors these literals byte for byte). The relay
+// answers a ping without waking, so a host is up while its pongs come back.
+const RELAY_PING_FRAME = "{\"v\":1,\"kind\":\"relay_ping\"}";
+const RELAY_PONG_FRAME = "{\"v\":1,\"kind\":\"relay_pong\"}";
+const RELAY_PING_INTERVAL_MS = 20_000;
+/** A relay that has answered pings and then goes this long without a frame holds a dead line. */
+const RELAY_STALE_MS = 75_000;
+/** Every few pings, a reconnect room asks the relay over HTTPS whether it still routes to this socket. */
+const RELAY_HEALTH_CHECK_EVERY = 3;
+const RELAY_HEALTH_CHECK_AFTER_MS = 45_000;
 
 const INITIAL_BACKOFF_MS = 1_000;
 const MAX_BACKOFF_MS = 30_000;
@@ -161,6 +175,7 @@ export function connectToRelay(
 
   const roomLabel = options.privateRoom ? "request-bound" : qrPayload.room;
   let ws: WebSocket | null = null;
+  let heartbeat: ReturnType<typeof setInterval> | null = null;
   let eventUnsub: (() => void) | null = null;
   let brokerWatchAbort: AbortController | null = null;
   let stopped = false;
@@ -176,32 +191,125 @@ export function connectToRelay(
   const securePeers = new Map<string, RelayPeerState>();
   const plaintextClients = new Set<string>();
 
+  function stopHeartbeat(): void {
+    if (heartbeat) {
+      clearInterval(heartbeat);
+      heartbeat = null;
+    }
+  }
+
+  function reconnectNow(reason: string): void {
+    if (stopped) return;
+    console.log(`[relay-client] reconnecting (${reason})`);
+    const stale = ws;
+    stopHeartbeat();
+    cleanup();
+    try {
+      stale?.close(4000, reason);
+    } catch {
+      // already closed
+    }
+    if (reconnectTimer) {
+      clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+    }
+    backoff = INITIAL_BACKOFF_MS;
+    connect();
+  }
+
   function connect(): void {
     if (stopped) return;
+    if (!isScoutRelay(relayUrl)) {
+      openSocket();
+      return;
+    }
+    const loader = options.loadRelayCredential ?? loadManagedRelayCredential;
+    void loader().then((token) => {
+      if (stopped || retired) return;
+      if (token) {
+        openSocket(token);
+      } else {
+        const error = new Error("Enroll this computer to use Scout relay.");
+        console.error("[relay-client] missing managed relay credential");
+        events?.onError?.({ relayUrl: eventRelayUrl, room: qrPayload.room, error });
+        scheduleReconnect();
+      }
+    }).catch(() => {
+      if (stopped || retired) return;
+      const error = new Error("Scout relay credential unavailable.");
+      console.error("[relay-client] failed loading managed relay credential");
+      events?.onError?.({ relayUrl: eventRelayUrl, room: qrPayload.room, error });
+      scheduleReconnect();
+    });
+  }
 
-    const bridgeKeyHex = bytesToHex(identity.publicKey);
-    const url = buildRelayUrl(relayUrl, qrPayload.room, kind === "reconnect" ? bridgeKeyHex : undefined);
+  function openSocket(credential?: string): void {
+    if (stopped) return;
+
+    const bridgeKeyHex = kind === "reconnect" ? bytesToHex(identity.publicKey) : undefined;
+    const url = buildRelayUrl(relayUrl, qrPayload.room, bridgeKeyHex);
     console.log(`[relay-client] connecting to relay (room: ${roomLabel})`);
     events?.onConnecting?.({ relayUrl: eventRelayUrl, room: qrPayload.room });
 
-    const socket = new WebSocket(url, relayWebSocketOptions(relayUrl) as never);
+    const socketOptions = credential
+      ? { headers: { Authorization: `Bearer ${credential}` }, tls: { rejectUnauthorized: true } }
+      : relayWebSocketOptions(relayUrl);
+    const socket = new WebSocket(url, socketOptions as never);
     ws = socket;
+
+    let heardAt = Date.now();
+    let openedAt = 0;
+    let relayAnswersPings = false;
+    let pings = 0;
+
+    const startHeartbeat = () => {
+      stopHeartbeat();
+      heartbeat = setInterval(() => {
+        if (stopped || ws !== socket) {
+          stopHeartbeat();
+          return;
+        }
+        if (relayAnswersPings && Date.now() - heardAt > RELAY_STALE_MS) {
+          reconnectNow(`relay silent for ${Math.round(RELAY_STALE_MS / 1000)}s`);
+          return;
+        }
+        if (socket.readyState !== WebSocket.OPEN) return;
+        socket.send(RELAY_PING_FRAME);
+        pings += 1;
+        if (bridgeKeyHex && pings % RELAY_HEALTH_CHECK_EVERY === 0 && Date.now() - openedAt > RELAY_HEALTH_CHECK_AFTER_MS) {
+          void relayStillRoutesTo(relayUrl, bridgeKeyHex).then((routes) => {
+            if (routes === false && ws === socket && !stopped) {
+              reconnectNow("relay no longer routes to this socket");
+            }
+          });
+        }
+      }, RELAY_PING_INTERVAL_MS);
+      heartbeat.unref?.();
+    };
 
     socket.addEventListener("open", () => {
       if (stopped || ws !== socket) return;
       console.log(`[relay-client] connected to relay (room: ${roomLabel})`);
       backoff = INITIAL_BACKOFF_MS;
+      heardAt = openedAt = Date.now();
+      startHeartbeat();
       events?.onConnected?.({ relayUrl: eventRelayUrl, room: qrPayload.room });
     });
 
     socket.addEventListener("message", (event) => {
       if (stopped || ws !== socket) return;
+      heardAt = Date.now();
+      if (event.data === RELAY_PONG_FRAME) {
+        relayAnswersPings = true;
+        return;
+      }
       handleRelaySocketMessage(event.data);
     });
 
     socket.addEventListener("close", (event) => {
       if (stopped || ws !== socket) return;
       console.log(`[relay-client] disconnected (code: ${event.code}, reason: ${event.reason})`);
+      stopHeartbeat();
       events?.onClosed?.({
         relayUrl: eventRelayUrl,
         room: qrPayload.room,
@@ -804,6 +912,7 @@ export function connectToRelay(
       clearTimeout(reconnectTimer);
       reconnectTimer = null;
     }
+    stopHeartbeat();
 
     const activeWs = ws;
     cleanup();
@@ -830,6 +939,35 @@ export function connectToRelay(
   connect();
 
   return { qrPayload, disconnect, retire };
+}
+
+async function relayStillRoutesTo(relayUrl: string, bridgeKeyHex: string): Promise<boolean | null> {
+  try {
+    const url = new URL(relayUrl);
+    url.protocol = url.protocol === "wss:" ? "https:" : "http:";
+    url.pathname = `${url.pathname.replace(/\/$/, "")}/healthz`;
+    url.search = "";
+    url.searchParams.set("bridgePublicKey", bridgeKeyHex);
+    const response = await fetch(url, {
+      signal: AbortSignal.timeout(10_000),
+      ...(url.protocol === "https:" ? { tls: { rejectUnauthorized: isScoutRelay(relayUrl) } } : {}),
+    } as RequestInit);
+    if (!response.ok) return null;
+    const health = await response.json() as { bridgePublicKey?: unknown; bridgeConnected?: unknown };
+    if (health.bridgePublicKey !== bridgeKeyHex || typeof health.bridgeConnected !== "boolean") return null;
+    return health.bridgeConnected;
+  } catch {
+    return null;
+  }
+}
+
+export function isScoutRelay(raw: string): boolean {
+  try {
+    const url = new URL(raw);
+    return url.origin === "wss://mesh.oscout.net" && url.pathname === "/v1/relay" && !url.username && !url.password;
+  } catch {
+    return false;
+  }
 }
 
 function relayWebSocketOptions(
