@@ -270,3 +270,66 @@ test("local A2A approval requests refuse HTTP 307 redirects to another origin", 
     secondServer.stop(true);
   }
 });
+
+test("bare scout wait fails closed on non-404 /v1/work/runs errors without falling back to remote", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "scout-wait-503-"));
+  const token = "osa2a_wait_503_secret";
+  const remoteCalls: string[] = [];
+  const remoteServer = Bun.serve({
+    hostname: "127.0.0.1", port: 0,
+    async fetch(request) {
+      if (request.headers.get("authorization") !== "Bearer " + token) return new Response(null, { status: 401 });
+      const rpc = await request.json() as { method: string };
+      remoteCalls.push(rpc.method);
+      const task = { id: "work-42", contextId: "ctx", status: { state: rpc.method === "GetTask" ? "TASK_STATE_COMPLETED" : "TASK_STATE_WORKING" } };
+      return Response.json({ result: rpc.method === "SendMessage" ? { task } : task });
+    },
+  });
+  const degradedBroker = Bun.serve({
+    hostname: "127.0.0.1", port: 0,
+    fetch(request) {
+      const url = new URL(request.url);
+      if (url.pathname === "/v1/snapshot") {
+        return Response.json({
+          actors: {}, agents: {}, endpoints: {}, conversations: {}, messages: {},
+          flights: {}, invocations: {}, bindings: {},
+        });
+      }
+      if (url.pathname === "/v1/work/runs/work-42") {
+        return new Response("service unavailable", { status: 503 });
+      }
+      return new Response("not found", { status: 404 });
+    },
+  });
+  const previousBrokerUrl = process.env.OPENSCOUT_BROKER_URL;
+  process.env.OPENSCOUT_BROKER_URL = degradedBroker.url.origin;
+  try {
+    const env: NodeJS.ProcessEnv = {
+      OPENSCOUT_STATE_DIR: dir,
+      OPENSCOUT_AGENT: "test-peer",
+      OPENSCOUT_A2A_TOKEN: token,
+      OPENSCOUT_A2A_TOKEN_ORIGIN: remoteServer.url.origin,
+      OPENSCOUT_BROKER_URL: degradedBroker.url.origin,
+    };
+    const lines: string[] = [];
+    const ctx = createScoutCommandContext({ env, outputMode: "json", stdout: line => lines.push(line) });
+    await runAskCommand(ctx, [remoteServer.url.href, "--a2a-token", token, "work-run 503 test"]);
+    lines.pop();
+    expect(remoteCalls).toEqual(["SendMessage"]);
+
+    // Bare wait must propagate 503 and NOT fall back to remote.
+    await expect(runWaitCommand(ctx, ["work-42"])).rejects.toThrow(/503/);
+    expect(remoteCalls).toEqual(["SendMessage"]);
+
+    // Explicit a2a: still routes directly to remote.
+    await runWaitCommand(ctx, ["a2a:work-42"]);
+    expect(JSON.parse(lines.pop()!)).toMatchObject({ transport: "a2a", taskId: "work-42", state: "TASK_STATE_COMPLETED" });
+    expect(remoteCalls).toEqual(["SendMessage", "GetTask"]);
+  } finally {
+    if (previousBrokerUrl === undefined) delete process.env.OPENSCOUT_BROKER_URL;
+    else process.env.OPENSCOUT_BROKER_URL = previousBrokerUrl;
+    degradedBroker.stop(true);
+    remoteServer.stop(true);
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

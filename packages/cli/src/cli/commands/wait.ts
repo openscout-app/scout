@@ -2,7 +2,7 @@ import { tryRemoteTask } from "../../lib/core/a2a/receipts.ts";
 import type { ScoutCommandContext } from "../context.ts";
 import { ScoutCliError } from "../errors.ts";
 import type { WorkRunSummary } from "@openscout/protocol";
-import { requestScoutBrokerJson } from "@openscout/runtime/client";
+import { requestScoutBrokerJson, ScoutBrokerHttpError } from "@openscout/runtime/client";
 import {
   resolveScoutBrokerUrl,
   loadScoutInvocationSnapshot,
@@ -108,11 +108,19 @@ export async function runWaitCommand(
   const resolution = await resolveScoutWaitReference(brokerUrl, options.ref);
   if (!resolution.found) {
     // Check if the ref is an orchestrated multi-agent work run (workId or runId).
-    const existingRun = await requestScoutBrokerJson<WorkRunSummary>(
-      brokerUrl,
-      `/v1/work/runs/${encodeURIComponent(options.ref)}`,
-      { signal: AbortSignal.timeout(5_000) },
-    ).catch(() => null);
+    // Only treat an explicit 404 as a confirmed local miss; propagate broker errors fail-closed.
+    let existingRun: WorkRunSummary | null = null;
+    try {
+      existingRun = await requestScoutBrokerJson<WorkRunSummary>(
+        brokerUrl,
+        `/v1/work/runs/${encodeURIComponent(options.ref)}`,
+        { signal: AbortSignal.timeout(5_000) },
+      );
+    } catch (error) {
+      if (!(error instanceof ScoutBrokerHttpError && error.status === 404)) {
+        throw error;
+      }
+    }
     if (existingRun) {
       const { run, timedOut: runTimedOut } = await waitForWorkRun(brokerUrl, options.ref, {
         timeoutSeconds,
