@@ -360,6 +360,7 @@ import { BrokerA2AService } from "./broker-a2a-service.js";
 import { createCachedA2AExposureReader } from "./a2a-exposure-store.js";
 import { inspectAgentA2APostureCapabilities, resolveA2APostureExecution } from "./broker-a2a-posture.js";
 import { createBrokerA2ADeliveryWorker, type BrokerA2ADeliveryWorker } from "./broker-a2a-delivery-worker.js";
+import { createBrokerA2AApprovalStore } from "./broker-a2a-approvals.js";
 import { meshBridgeCredentialSource } from "./mesh-bridge-credential.js";
 import { BrokerCapabilityMatrixService } from "./broker-capability-matrix-service.js";
 import {
@@ -1539,6 +1540,7 @@ const scoutbotService = new BrokerScoutbotService({
 const scoutbotProcessEnabled = scoutbotService.enabled();
 if (scoutbotProcessEnabled) process.env[SCOUTBOT_PROCESS_ENV] = "managed";
 const a2aExposureReader = createCachedA2AExposureReader({ supportDirectory });
+const a2aApprovalStore = createBrokerA2AApprovalStore({ supportDirectory });
 const a2aService = new BrokerA2AService({
   nodeId,
   brokerUrl,
@@ -1562,6 +1564,8 @@ const a2aService = new BrokerA2AService({
     return resolveA2APostureExecution(posture, capabilities, {
       inboundScope: context.inboundScope,
       workloadId: context.verifiedWorkloadId,
+      operatorApproved: context.operatorApproved,
+      approvalId: context.approvalId,
     });
   },
   canEnforcePosture: (posture, agentId) => {
@@ -5461,6 +5465,7 @@ const routeRequest = createBrokerHttpRouter({
   webControl,
   readHostInfo: currentHostInfo,
   a2aService,
+  a2aApprovalStore,
   brokerRepoTailService,
   getHarnessTopologySnapshot,
   getTailDiscovery,
@@ -5949,6 +5954,7 @@ try {
       hostCredential: meshBridgeCredentialSource({ supportDirectory }),
       listEdgeExposures: () => a2aExposureReader.listEdgeRoutable(),
       a2aService,
+      approvalStore: a2aApprovalStore,
       getFlight: (flightId) => runtime.snapshot().flights[flightId],
       findFlightByEdgeTaskId: (edgeTaskId, workloadId, callerPrincipalId) =>
         Object.values(runtime.snapshot().flights).find(

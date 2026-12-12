@@ -19,9 +19,27 @@ import type {
 import type { HostAction } from "./access-evaluator.js";
 
 export const A2A_BROKER_LEASE_PATH = "/v1/a2a/broker/lease" as const;
+export const A2A_BROKER_APPROVALS_PATH = "/v1/a2a/approvals" as const;
 export const A2A_ADMIN_TARGETS_PATH = "/v1/a2a/admin/targets" as const;
 export const A2A_ADMIN_TEAMS_PATH = "/v1/a2a/admin/teams" as const;
 export const A2A_ADMIN_REVOCATIONS_PATH = "/v1/a2a/admin/revocations" as const;
+export const A2A_ADMIN_INVITES_PATH = "/v1/a2a/admin/invites" as const;
+export const A2A_INVITE_REDEEM_PATH = "/v1/a2a/invites/redeem" as const;
+export const A2A_PEER_INVITE_PREFIX = "ai_" as const;
+
+const A2A_PEER_INVITE_PATTERN = /^ai_[A-Za-z0-9_-]{24,128}$/;
+
+export function isValidA2APeerInviteToken(value: unknown): value is string {
+  return typeof value === "string" && A2A_PEER_INVITE_PATTERN.test(value.trim());
+}
+
+export function a2aBrokerApprovalDecidePath(approvalId: string): string {
+  return `${A2A_BROKER_APPROVALS_PATH}/${encodeURIComponent(approvalId)}/decide`;
+}
+
+export function a2aAdminInvitePath(inviteId: string): string {
+  return `${A2A_ADMIN_INVITES_PATH}/${encodeURIComponent(inviteId)}`;
+}
 
 export function a2aBrokerTaskHeartbeatPath(taskId: string): string {
   return `/v1/a2a/broker/tasks/${encodeURIComponent(taskId)}/heartbeat`;
@@ -200,6 +218,97 @@ export interface A2AAdminRevocationRequest {
   issuer: string;
   subject: string;
   reason?: string;
+}
+
+export interface A2APeerInviteCreateRequest {
+  workloadId: string;
+  allowedActions: A2AGrantAction[];
+  maxUses?: number;
+  expiresAt?: string | null;
+  grantExpiresAt?: string | null;
+  note?: string;
+}
+
+export interface A2APeerInviteRecord {
+  inviteId: string;
+  workloadId: string;
+  agentId: string;
+  canonicalUrl: string;
+  workloadUrl: string;
+  allowedActions: A2AGrantAction[];
+  maxUses: number;
+  useCount: number;
+  note: string | null;
+  expiresAt: string | null;
+  grantExpiresAt: string | null;
+  revokedAt: string | null;
+  createdAt: string;
+}
+
+export interface A2APeerInviteCreateResponse {
+  invite: A2APeerInviteRecord;
+  /** Plaintext `ai_...` peer invite secret, returned once at creation time. */
+  token: string;
+  redeemPath: string;
+}
+
+export interface A2APeerInviteRedeemRequest {
+  token: string;
+  principalId?: string;
+  issuer?: string;
+  subject?: string;
+}
+
+export interface A2APeerInviteRedeemResponse {
+  ok: boolean;
+  inviteId: string;
+  workloadId: string;
+  agentId: string;
+  canonicalUrl: string;
+  workloadUrl: string;
+  principalId: string;
+  allowedActions: A2AGrantAction[];
+  expiresAt: string | null;
+}
+
+export const A2A_APPROVAL_DECISIONS = ["approve", "deny"] as const;
+export type A2AApprovalDecision = (typeof A2A_APPROVAL_DECISIONS)[number];
+export type A2AApprovalStatus = "pending" | "approved" | "denied" | "expired";
+
+export function isValidA2AApprovalDecision(value: unknown): value is A2AApprovalDecision {
+  return typeof value === "string" && (A2A_APPROVAL_DECISIONS as readonly string[]).includes(value);
+}
+
+export interface A2APendingApprovalRecord {
+  approvalId: string;
+  edgeTaskId: string;
+  workloadId: string;
+  agentId: string;
+  callerPrincipalId: string;
+  issuer: string;
+  subject: string;
+  scope: Exclude<AgentExposureScope, "machine">;
+  teamId?: string;
+  posture: "approve-on-effect";
+  text: string;
+  status: A2AApprovalStatus;
+  createdAt: string;
+  expiresAt: string;
+  decidedAt?: string;
+  decidedBy?: string;
+  decisionNote?: string;
+  brokerFlightId?: string;
+}
+
+export interface A2AApprovalDecideRequest {
+  decision: A2AApprovalDecision;
+  note?: string;
+  decidedBy?: string;
+}
+
+export interface A2AApprovalDecideResponse {
+  ok: boolean;
+  approval: A2APendingApprovalRecord;
 }
 
 const UNTRUSTED_FENCE_OPEN = "<<<OPENSCOUT_UNTRUSTED_A2A_INPUT>>>";

@@ -1,16 +1,23 @@
 import { describe, expect, test } from "bun:test";
 
 import {
+  A2A_ADMIN_INVITES_PATH,
   A2A_ADMIN_TARGETS_PATH,
+  A2A_BROKER_APPROVALS_PATH,
   A2A_BROKER_LEASE_PATH,
+  A2A_INVITE_REDEEM_PATH,
+  a2aAdminInvitePath,
   a2aAdminTargetGrantPrincipalPath,
   a2aAdminTargetPath,
   a2aAdminTeamMemberPrincipalPath,
+  a2aBrokerApprovalDecidePath,
   a2aBrokerTaskHeartbeatPath,
   a2aBrokerTaskResultPath,
   buildUntrustedA2ATaskPrompt,
+  isValidA2AApprovalDecision,
   isValidA2ABrokerResultState,
   isValidA2AGrantAction,
+  isValidA2APeerInviteToken,
 } from "./a2a-delivery.js";
 
 describe("a2a-delivery protocol contracts", () => {
@@ -60,5 +67,20 @@ describe("a2a-delivery protocol contracts", () => {
     // Exactly one real opening and one real closing fence
     expect(wrapped.split("<<<OPENSCOUT_UNTRUSTED_A2A_INPUT>>>").length).toBe(2);
     expect(wrapped.split("<<<END_OPENSCOUT_UNTRUSTED_A2A_INPUT>>>").length).toBe(2);
+  });
+
+  test("validates peer invite tokens, invite paths, and approval decisions", () => {
+    expect(A2A_ADMIN_INVITES_PATH).toBe("/v1/a2a/admin/invites");
+    expect(A2A_INVITE_REDEEM_PATH).toBe("/v1/a2a/invites/redeem");
+    expect(A2A_BROKER_APPROVALS_PATH).toBe("/v1/a2a/approvals");
+    expect(a2aAdminInvitePath("inv_123")).toBe("/v1/a2a/admin/invites/inv_123");
+    expect(a2aBrokerApprovalDecidePath("a2a_apr_123")).toBe("/v1/a2a/approvals/a2a_apr_123/decide");
+
+    expect(isValidA2APeerInviteToken("ai_abcdefghijklmnopqrstuvwxyz012345")).toBe(true);
+    expect(isValidA2APeerInviteToken("ai_short")).toBe(false);
+    expect(isValidA2APeerInviteToken("hi_abcdefghijklmnopqrstuvwxyz012345")).toBe(false);
+    expect(isValidA2AApprovalDecision("approve")).toBe(true);
+    expect(isValidA2AApprovalDecision("deny")).toBe(true);
+    expect(isValidA2AApprovalDecision("allow")).toBe(false);
   });
 });

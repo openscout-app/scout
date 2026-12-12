@@ -566,10 +566,13 @@ export class BrokerLocalInvocationService {
             const a2aPosture = typeof invocation.metadata?.a2aExecutionPosture === "string"
               ? invocation.metadata.a2aExecutionPosture
               : undefined;
-            if (a2aPosture === "approve-on-effect") {
+            if (
+              a2aPosture === "approve-on-effect"
+              && !(invocation.metadata?.a2aOperatorApproved === true && typeof invocation.metadata?.a2aApprovalId === "string" && invocation.metadata.a2aApprovalId.trim().length > 0)
+            ) {
               throw new SandboxPolicyError(
                 "sandbox_requirement_unmet",
-                "A2A posture 'approve-on-effect' is not enforced inside sandboxed CLI execution.",
+                "A2A posture 'approve-on-effect' requires explicit local operator approval before execution.",
               );
             }
             const requiresReadOnly =

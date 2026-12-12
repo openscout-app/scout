@@ -68,6 +68,10 @@ export type BrokerA2ARemoteCallContext = {
   turn?: AccessTurn | null;
   /** Optional edge task ID when dispatched by the authenticated edge delivery worker. */
   edgeTaskId?: string;
+  /** True only when the local operator explicitly approved an `approve-on-effect` task. */
+  operatorApproved?: boolean;
+  /** Durable local operator approval record ID (`a2a_apr_...`). */
+  approvalId?: string;
 };
 
 export type BrokerA2ACallContext =
@@ -649,6 +653,10 @@ export class BrokerA2AService {
         ...(exposurePolicy ? {
           a2aWorkloadId: exposurePolicy.workloadId,
           a2aExecutionPosture: exposurePolicy.posture,
+        } : {}),
+        ...(remote && context.operatorApproved === true && context.approvalId?.trim() ? {
+          a2aOperatorApproved: true,
+          a2aApprovalId: context.approvalId.trim(),
         } : {}),
         ...(untrustedExternal ? { untrustedExternalContent: true } : {}),
       },

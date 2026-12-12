@@ -27,6 +27,7 @@ import {
 import { ScoutCliError } from "./errors.ts";
 import { unknownScoutFlagMessage } from "./registry.ts";
 import { MAX_INLINE_ASK_TIMEOUT_SECONDS } from "../lib/core/broker/ask-types.ts";
+import { isRemoteA2AUrl } from "../lib/core/a2a/outbound.ts";
 
 type ContextRootOptions = {
   currentDirectory: string;
@@ -102,6 +103,10 @@ export type ScoutAskCommandOptions = ContextRootOptions & {
   aliasHost?: string;
   /** `--on <host>`: start the session on that mesh machine; --project is a path there. */
   onHost?: string;
+  /** Explicit bearer token for outbound `https://...` A2A asks. */
+  a2aToken?: string;
+  /** Explicit WAG issuer URL for outbound `https://...` A2A asks. */
+  a2aIssuer?: string;
 };
 
 export type ScoutImplicitAskCommandOptions = ScoutAskCommandOptions;
@@ -958,6 +963,8 @@ export function parseAskCommandOptions(
   let decisionFile: string | undefined;
   let aliasProject: string | undefined;
   let aliasHost: string | undefined;
+  let a2aToken: string | undefined;
+  let a2aIssuer: string | undefined;
   const labels: string[] = [];
   const messageParts: string[] = [];
   let firstMessageIndex: number | undefined;
@@ -1240,12 +1247,88 @@ export function parseAskCommandOptions(
       index = value.nextIndex;
       continue;
     }
+    if (current === "--a2a-token" || current.startsWith("--a2a-token=")) {
+      const value = parseAskFlagValue(parsed.args, index, "--a2a-token");
+      if (!value.value.trim()) missingFlagValue("--a2a-token");
+      a2aToken = value.value.trim();
+      index = value.nextIndex;
+      continue;
+    }
+    if (current === "--a2a-issuer" || current.startsWith("--a2a-issuer=")) {
+      const value = parseAskFlagValue(parsed.args, index, "--a2a-issuer");
+      if (!value.value.trim()) missingFlagValue("--a2a-issuer");
+      a2aIssuer = value.value.trim();
+      index = value.nextIndex;
+      continue;
+    }
     if (current.startsWith("-")) throw new ScoutCliError(unknownScoutFlagMessage("ask", current));
     firstMessageIndex ??= index;
     messageParts.push(current);
   }
 
+  const hasLocalExecutionFlag = Boolean(
+    harness
+    || model
+    || reasoningEffort
+    || runtimeLiteral
+    || runtimeProfile
+    || role
+    || session
+    || placement
+    || sandbox
+    || workload
+    || onHost
+    || executionMode,
+  );
+  // Support positional remote A2A URLs only when no local route/runtime flag is set:
+  // `scout ask https://a2a.openscout.app/@owner/agent "message"`.
+  if (
+    !targetLabel
+    && !task.operator
+    && !task.ref
+    && !task.continue
+    && !projectPath
+    && !channel
+    && !hasLocalExecutionFlag
+    && messageParts.length > 0
+    && isRemoteA2AUrl(messageParts[0]!)
+  ) {
+    targetLabel = messageParts.shift()!.trim();
+    targets.push(targetLabel);
+  }
   let message = messageParts.join(" ").trim();
+  const allTargets = targets.length > 0 ? targets : (targetLabel ? [targetLabel] : []);
+  const remoteUrlTargets = allTargets.filter((candidate) => isRemoteA2AUrl(candidate));
+  if (remoteUrlTargets.length > 0) {
+    if (
+      task.operator
+      || task.fyi
+      || callbackFile
+      || decisionFile
+      || channel
+      || projectPath
+      || hasLocalExecutionFlag
+    ) {
+      throw new ScoutCliError(
+        "Remote A2A URL asks cannot be combined with local execution or routing flags (--harness, --model, --effort, --runtime, --profile, --role, --session, --placement, --sandbox, --workload, --operator, --fyi, --channel, --project, --on, --callback, or --decision).",
+      );
+    }
+    const remoteOrigins = new Set<string>();
+    for (const rawUrl of remoteUrlTargets) {
+      let parsedUrl: URL;
+      try {
+        parsedUrl = new URL(rawUrl);
+      } catch {
+        throw new ScoutCliError(`Invalid remote A2A URL: '${rawUrl}'.`);
+      }
+      remoteOrigins.add(parsedUrl.origin);
+    }
+    if (a2aToken && remoteOrigins.size > 1) {
+      throw new ScoutCliError(
+        "Explicit --a2a-token cannot be reused across multiple distinct remote A2A origins.",
+      );
+    }
+  }
   harness = mergeRuntimeDimension("harness", harness, runtimeLiteralHarness);
   model = mergeRuntimeDimension("model", model, runtimeLiteralModel);
   reasoningEffort = mergeRuntimeDimension("reasoning effort", reasoningEffort, runtimeLiteralEffort);
@@ -1388,6 +1471,8 @@ export function parseAskCommandOptions(
     aliasProject,
     aliasHost,
     ...(onHost ? { onHost } : {}),
+    ...(a2aToken ? { a2aToken } : {}),
+    ...(a2aIssuer ? { a2aIssuer } : {}),
   };
 }
 

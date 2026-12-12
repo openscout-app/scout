@@ -124,7 +124,32 @@ describe("broker-a2a-posture enforcement (C1)", () => {
         makeInvocation("approve-on-effect"),
         makeEndpoint({ metadata: { sandbox: "workspace-write", approvalPolicy: "on-request" } }),
       ),
-    ).toThrow(/mandatory pre-effect approval gate/);
+    ).toThrow(/explicit local operator approval/);
+
+    const approvedDecision = resolveA2APostureExecution(
+      "approve-on-effect",
+      { targetHarness: "claude", hasEnforcedSandbox: false, hasGitWorkspace: true },
+      { inboundScope: "team", workloadId: "wl_1111111111111111", operatorApproved: true, approvalId: "a2a_apr_123456" },
+    );
+    expect(approvedDecision.enforceable).toBe(true);
+    if (approvedDecision.enforceable) {
+      expect(approvedDecision.execution.session).toBe("new");
+    }
+
+    const approvedInvocation: InvocationRequest = {
+      ...makeInvocation("approve-on-effect"),
+      metadata: {
+        ...makeInvocation("approve-on-effect").metadata,
+        a2aOperatorApproved: true,
+        a2aApprovalId: "a2a_apr_123456",
+      },
+    };
+    expect(() =>
+      assertEnforcedA2APostureOnEndpoint(
+        approvedInvocation,
+        makeEndpoint({ harness: "claude", metadata: {} }),
+      ),
+    ).not.toThrow();
 
     expect(() =>
       assertEnforcedA2APostureOnEndpoint(makeInvocation("sandboxed"), makeEndpoint()),
