@@ -111,7 +111,7 @@ export class BoardPreferences {
     // Never overwrite their specs or impersonate a different profile.
     if (this.now() < this.retryAfter) return;
     const hostId = vercelBoardScopedId("scout-host", this.config.principal, this.nodeId);
-    if (host && (host.id !== hostId || host.labels.publisher !== "scout-runtime" || host.by?.profile !== this.config.profile
+    if (host && (host.labels.publisher !== "scout-runtime" || host.by?.profile !== this.config.profile
       || !extractControlBlock(host, "scout-host"))) return;
     const following = (this.config.mirror ?? this.config.channels).filter(path => this.rule(path)?.follow !== false);
     const appliedRevision = shared?.revision ?? shared?.version ?? 0;
