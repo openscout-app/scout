@@ -560,7 +560,14 @@ describe("BrokerA2ADeliveryWorker", () => {
           return Response.json({ tasks: batch, serverTime: new Date().toISOString() });
         }
         if (url.includes("/heartbeat")) {
-          return Response.json({ ok: true, leaseExpiresAt: new Date(Date.now() + 60_000).toISOString(), cancelRequested: false });
+          const taskId = url.split("/tasks/")[1]?.split("/")[0] ?? "";
+          return Response.json({
+            ok: true,
+            taskId,
+            state: "TASK_STATE_WORKING",
+            leaseExpiresAt: new Date(Date.now() + 60_000).toISOString(),
+            cancelRequested: false,
+          });
         }
         if (url.includes("/result")) {
           const taskId = url.split("/tasks/")[1]?.split("/")[0] ?? "";
@@ -677,10 +684,13 @@ describe("BrokerA2ADeliveryWorker", () => {
         }
         if (url.includes("/heartbeat")) {
           // Simulate caller canceling the slow task right before approved dispatch!
+          const taskId = url.split("/tasks/")[1]?.split("/")[0] ?? "";
           return Response.json({
             ok: true,
+            taskId,
+            state: "TASK_STATE_WORKING",
             leaseExpiresAt: new Date(Date.now() + 60_000).toISOString(),
-            cancelRequested: url.includes("task-slow-approval"),
+            cancelRequested: taskId === "task-slow-approval",
           });
         }
         if (url.includes("/result")) {
@@ -725,8 +735,10 @@ describe("BrokerA2ADeliveryWorker", () => {
     };
     const badHeartbeats = [
       () => new Response("not-json", { status: 200 }),
-      () => Response.json({ ok: false, leaseExpiresAt: new Date(Date.now() + 60_000).toISOString() }),
-      () => Response.json({ ok: true, leaseExpiresAt: new Date(Date.now() - 1_000).toISOString(), cancelRequested: false }),
+      (taskId: string) => Response.json({ ok: false, taskId, leaseExpiresAt: new Date(Date.now() + 60_000).toISOString(), cancelRequested: false }),
+      (taskId: string) => Response.json({ ok: true, taskId, leaseExpiresAt: new Date(Date.now() - 1_000).toISOString(), cancelRequested: false }),
+      () => Response.json({ ok: true, taskId: "task-WRONG-id", leaseExpiresAt: new Date(Date.now() + 60_000).toISOString(), cancelRequested: false }),
+      (taskId: string) => Response.json({ ok: true, taskId, leaseExpiresAt: new Date(Date.now() + 60_000).toISOString() }),
     ];
 
     for (let idx = 0; idx < badHeartbeats.length; idx += 1) {
@@ -770,7 +782,7 @@ describe("BrokerA2ADeliveryWorker", () => {
             served = true;
             return Response.json({ tasks: [task], serverTime: new Date().toISOString() });
           }
-          if (url.includes("/heartbeat")) return badHeartbeats[idx]!();
+          if (url.includes("/heartbeat")) return badHeartbeats[idx]!(taskId);
           if (url.includes("/result")) return Response.json({ ok: true });
           return new Response("not found", { status: 404 });
         }) as unknown as typeof fetch,

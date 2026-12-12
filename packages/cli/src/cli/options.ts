@@ -27,6 +27,7 @@ import {
 import { ScoutCliError } from "./errors.ts";
 import { unknownScoutFlagMessage } from "./registry.ts";
 import { MAX_INLINE_ASK_TIMEOUT_SECONDS } from "../lib/core/broker/ask-types.ts";
+import { isRemoteA2AUrl } from "../lib/core/a2a/outbound.ts";
 
 type ContextRootOptions = {
   currentDirectory: string;
@@ -1290,15 +1291,14 @@ export function parseAskCommandOptions(
     && !channel
     && !hasLocalExecutionFlag
     && messageParts.length > 0
-    && /^(?:https:\/\/|http:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?\/)/i.test(messageParts[0]!)
+    && isRemoteA2AUrl(messageParts[0]!)
   ) {
     targetLabel = messageParts.shift()!.trim();
     targets.push(targetLabel);
   }
   let message = messageParts.join(" ").trim();
-  const remoteUrlPattern = /^(?:https:\/\/|http:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?\/)/i;
   const allTargets = targets.length > 0 ? targets : (targetLabel ? [targetLabel] : []);
-  const remoteUrlTargets = allTargets.filter((candidate) => remoteUrlPattern.test(candidate));
+  const remoteUrlTargets = allTargets.filter((candidate) => isRemoteA2AUrl(candidate));
   if (remoteUrlTargets.length > 0) {
     if (
       task.operator

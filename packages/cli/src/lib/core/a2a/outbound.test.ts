@@ -134,6 +134,14 @@ describe("outbound A2A 1.0 client", () => {
     ).toThrow(/Remote A2A URL asks cannot be combined/);
 
     expect(() =>
+      parseAskCommandOptions(["--to", "http://localhost:8123", "--harness", "codex", "hi"], process.cwd()),
+    ).toThrow(/Remote A2A URL asks cannot be combined/);
+
+    expect(() =>
+      parseAskCommandOptions(["--to", " https://example.org", "--harness", "codex", "hi"], process.cwd()),
+    ).toThrow(/Remote A2A URL asks cannot be combined/);
+
+    expect(() =>
       parseAskCommandOptions(
         ["--to", "local-agent", "--to", "https://a2a.openscout.app/@alice/reviewer", "--harness", "codex", "hi"],
         process.cwd(),

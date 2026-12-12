@@ -422,7 +422,8 @@ export function createBrokerA2ADeliveryWorker(
           nowMs: number,
         ): number | null => {
           if (hb.status !== 200 || !hb.body || hb.body.ok !== true) return null;
-          if (hb.body.cancelRequested === true) return null;
+          if (hb.body.taskId !== task.taskId) return null;
+          if (hb.body.cancelRequested !== false) return null;
           if (typeof hb.body.leaseExpiresAt !== "string") return null;
           const exp = Date.parse(hb.body.leaseExpiresAt);
           if (!Number.isFinite(exp) || exp <= nowMs) return null;
@@ -449,7 +450,12 @@ export function createBrokerA2ADeliveryWorker(
               if (hb.status === 404 || hb.status === 409) {
                 return "rejected";
               }
-              if (hb.status === 200 && hb.body?.ok === true && hb.body.cancelRequested === true) {
+              if (
+                hb.status === 200
+                && hb.body?.ok === true
+                && hb.body.taskId === task.taskId
+                && hb.body.cancelRequested === true
+              ) {
                 options.approvalStore.decide(approval.approvalId, "deny", {
                   decidedBy: "caller",
                   note: "Canceled by caller while awaiting operator approval.",
@@ -506,7 +512,12 @@ export function createBrokerA2ADeliveryWorker(
             a2aBrokerTaskHeartbeatPath(task.taskId),
             { leaseToken: task.leaseToken, leaseSeconds },
           );
-          if (preDispatchHb.status === 200 && preDispatchHb.body?.ok === true && preDispatchHb.body.cancelRequested === true) {
+          if (
+            preDispatchHb.status === 200
+            && preDispatchHb.body?.ok === true
+            && preDispatchHb.body.taskId === task.taskId
+            && preDispatchHb.body.cancelRequested === true
+          ) {
             const ok = await writeResult(endpoint, task.taskId, {
               leaseToken: task.leaseToken,
               state: "TASK_STATE_CANCELED",
