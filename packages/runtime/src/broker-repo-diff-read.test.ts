@@ -38,46 +38,66 @@ test("missing worktree and unavailable backend remain distinct failures, never e
   expect((await createRepoDiffReadHandler(async () => snapshot)(url())).status).toBe(200);
 });
 
-test("out-of-policy paths return indistinguishable 403 denials before filesystem inspection and after symlink resolution", async () => {
+test("restricted principals receive indistinguishable 403 denials across out-of-policy paths and dangling symlinks while canonical aliases work", async () => {
   const allowedDir = join(root, "allowed");
+  const allowedAlias = join(root, "allowed-alias");
   const secretDir = join(root, "secret");
   const secretFile = join(secretDir, "file.txt");
   const escapeLink = join(allowedDir, "escape");
+  const danglingLink = join(allowedDir, "dangling");
   mkdirSync(allowedDir, { recursive: true });
   mkdirSync(secretDir, { recursive: true });
   writeFileSync(secretFile, "classified");
+  symlinkSync(allowedDir, allowedAlias);
   symlinkSync(secretDir, escapeLink);
+  symlinkSync(join(secretDir, "nonexistent"), danglingLink);
 
   let backendCalls = 0;
-  const read = createRepoDiffReadHandler(async () => { backendCalls += 1; return snapshot; });
-  const permits = (repo: string) => repo === allowedDir || repo.startsWith(`${allowedDir}/`);
+  const read = createRepoDiffReadHandler(async (opts) => { backendCalls += 1; return { ...snapshot, worktreePath: opts.worktreePath }; });
+  // Match production's exact canonical-path evaluator.
+  const permits = (repo: string) => repo === allowedDir;
+
+  // Noncanonical alias to the authorized repo (like macOS /var -> /private/var) succeeds.
+  const aliasRes = await read(new URL(`http://local/?path=${encodeURIComponent(allowedAlias)}`), permits);
+  expect(aliasRes.status).toBe(200);
+  expect(backendCalls).toBe(1);
 
   for (const candidate of [
     secretDir,
     join(secretDir, "missing"),
     secretFile,
     escapeLink,
+    danglingLink,
   ]) {
     expect(await read(new URL(`http://local/?path=${encodeURIComponent(candidate)}`), permits)).toEqual({
       status: 403,
       body: { error: "principal_policy_denied" },
     });
   }
-  expect(backendCalls).toBe(0);
-  // Authorized caller still receives distinct 404 for missing path inside its allowed root.
-  expect(await read(new URL(`http://local/?path=${encodeURIComponent(join(allowedDir, "missing"))}`), permits)).toEqual({
+  expect(backendCalls).toBe(1);
+
+  // Unrestricted local caller receives distinct filesystem diagnostics.
+  expect(await read(new URL(`http://local/?path=${encodeURIComponent(join(allowedDir, "missing"))}`))).toEqual({
     status: 404,
     body: { error: "repo_diff_path_not_found" },
   });
-  // Unreadable directory under authorized root returns 403 repo_diff_path_unreadable (when non-root).
+  expect(await read(new URL(`http://local/?path=${encodeURIComponent(secretFile)}`))).toEqual({
+    status: 400,
+    body: { error: "invalid_repo_diff_query" },
+  });
   if (typeof process.getuid === "function" && process.getuid() !== 0) {
     const lockedDir = join(allowedDir, "locked");
     mkdirSync(lockedDir, { recursive: true });
     chmodSync(lockedDir, 0o000);
     try {
-      expect(await read(new URL(`http://local/?path=${encodeURIComponent(join(lockedDir, "sub"))}`), permits)).toEqual({
+      expect(await read(new URL(`http://local/?path=${encodeURIComponent(join(lockedDir, "sub"))}`))).toEqual({
         status: 403,
         body: { error: "repo_diff_path_unreadable" },
+      });
+      // Restricted caller probing inside an unreadable path still gets indistinguishable 403 denial.
+      expect(await read(new URL(`http://local/?path=${encodeURIComponent(join(lockedDir, "sub"))}`), permits)).toEqual({
+        status: 403,
+        body: { error: "principal_policy_denied" },
       });
     } finally {
       chmodSync(lockedDir, 0o700);

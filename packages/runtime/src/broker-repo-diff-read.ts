@@ -7,9 +7,13 @@ import { runRepoServiceJson } from "./repo-service/process.js";
 export type RepoDiffRead = (options: RepoDiffSnapshotOptions) => Promise<ScoutRepoDiffSnapshot>;
 export class RepoDiffQueryError extends Error {}
 export class RepoDiffPathError extends Error {
-  readonly status: 403 | 404;
-  readonly code: "repo_diff_path_not_found" | "repo_diff_path_unreadable";
-  constructor(status: 403 | 404, code: "repo_diff_path_not_found" | "repo_diff_path_unreadable", message: string) {
+  readonly status: 400 | 403 | 404;
+  readonly code: "invalid_repo_diff_query" | "repo_diff_path_not_found" | "repo_diff_path_unreadable";
+  constructor(
+    status: 400 | 403 | 404,
+    code: "invalid_repo_diff_query" | "repo_diff_path_not_found" | "repo_diff_path_unreadable",
+    message: string,
+  ) {
     super(message);
     this.status = status;
     this.code = code;
@@ -63,13 +67,15 @@ function parseRepoDiffQueryParams(url: URL): {
 /** Absolute worktree identity and literal repository-relative filters only. */
 export async function parseRepoDiffRead(url: URL): Promise<RepoDiffSnapshotOptions> {
   const parsed = parseRepoDiffQueryParams(url);
-  // A missing/unreadable worktree is a failure, never a successful empty diff.
+  // A missing/unreadable/non-directory worktree is a failure, never a successful empty diff.
   let worktreePath: string;
   try {
     worktreePath = await realpath(parsed.rawPath);
-    if (!(await stat(worktreePath)).isDirectory()) throw new RepoDiffQueryError("path must be a directory.");
+    if (!(await stat(worktreePath)).isDirectory()) {
+      throw new RepoDiffPathError(400, "invalid_repo_diff_query", "path must be a directory.");
+    }
   } catch (error) {
-    if (error instanceof RepoDiffQueryError) throw error;
+    if (error instanceof RepoDiffPathError) throw error;
     const code = (error as NodeJS.ErrnoException | null)?.code;
     if (code === "ENOENT" || code === "ENOTDIR") {
       throw new RepoDiffPathError(404, "repo_diff_path_not_found", "worktree path does not exist or is not a directory.");
@@ -113,14 +119,11 @@ export function createRepoDiffReadHandler(read: RepoDiffRead = readCoreRepoDiff)
     if (active >= 2) return { status: 503, body: { error: "repo_diff_busy", retryable: true } };
     active++;
     try {
-      const lexical = parseRepoDiffQueryParams(url);
-      // Gate restricted callers BEFORE any filesystem probing (realpath/stat) so out-of-policy
-      // missing paths, files, and unreadable dirs are indistinguishable from existing dirs.
-      if (permits && !permits(resolve(lexical.rawPath))) {
-        return { status: 403, body: { error: "principal_policy_denied" } };
-      }
+      // Pure syntactic validation runs before any filesystem I/O (zero filesystem disclosure).
+      parseRepoDiffQueryParams(url);
       const options = await parseRepoDiffRead(url);
-      // Retain canonical-path authorization after realpath() to stop symlink escapes.
+      // Canonical-path authorization runs after realpath() so macOS system symlinks (/var -> /private/var)
+      // resolve cleanly while symlink escapes outside policy are denied.
       if (permits && !permits(options.worktreePath)) {
         return { status: 403, body: { error: "principal_policy_denied" } };
       }
@@ -131,6 +134,11 @@ export function createRepoDiffReadHandler(read: RepoDiffRead = readCoreRepoDiff)
         return { status: 400, body: { error: "invalid_repo_diff_query" } };
       }
       if (error instanceof RepoDiffPathError) {
+        // For policy-restricted callers, any unresolved/non-directory filesystem failure before
+        // canonical policy proof returns an indistinguishable 403 denial (no existence/type oracle).
+        if (permits) {
+          return { status: 403, body: { error: "principal_policy_denied" } };
+        }
         return { status: error.status, body: { error: error.code } };
       }
       return { status: 503, body: { error: "repo_diff_unavailable" } };

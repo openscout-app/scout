@@ -1353,8 +1353,14 @@ describe("providers and scout_query MCP tools", () => {
 
     const browserOnly = buildScoutMcpInstructions((name) => name === "scua_browser_open", { env: {} });
     expect(browserOnly).toContain("scua_browser_open");
+    expect(browserOnly).not.toContain("scua_browser_snapshot");
     expect(browserOnly).not.toContain("scua_drive_");
     expect(browserOnly).not.toContain("scua_wm_");
+
+    const getOnly = buildScoutMcpInstructions((name) => name === "invocations_get", { env: {} });
+    expect(getOnly).toContain("`invocations_get`");
+    expect(getOnly).not.toContain("`invocations_wait`");
+    expect(getOnly).not.toContain("`ask`");
 
     const replyOnly = buildScoutMcpInstructions((name) => name === "reply", { env: {} });
     expect(replyOnly).toContain("`reply`");

@@ -3740,24 +3740,42 @@ export const SCOUT_QUERY_MCP_INSTRUCTIONS = [
   "- When Scout cannot do what you need, say which call failed and how, instead of working around it silently.",
 ].join("\n");
 
-/** Build server instructions by independently composing only the capability groups enabled by `toolFilter`. */
+/** Build server instructions by independently composing only the tools enabled by `toolFilter`. */
 export function buildScoutMcpInstructions(
   toolFilter: (toolName: string) => boolean,
   options: { env: NodeJS.ProcessEnv; shared?: boolean },
 ): string {
   const hasAsk = toolFilter("ask");
   const hasReply = toolFilter("reply");
-  const hasWait = toolFilter("invocations_wait") || toolFilter("invocations_get");
-  const hasLookup = toolFilter("agents_search") || toolFilter("hosts_list");
+  const waitTools = ["invocations_wait", "invocations_get"].filter(toolFilter);
+  const lookupTools = ["agents_search", "hosts_list"].filter(toolFilter);
   const hasShow = toolFilter("show");
   const hasBrowser = toolFilter("scua_browser_open");
+  const browserFollow = [
+    "scua_browser_snapshot",
+    "scua_browser_click",
+    "scua_browser_fill",
+    "scua_browser_screenshot",
+  ].filter(toolFilter);
   const hasDrive = toolFilter("scua_drive_begin");
-  const hasWm = toolFilter("scua_wm_windows");
-  const hasComputer = hasBrowser || hasDrive || hasWm || toolFilter("scua_act");
+  const driveFollow = [
+    "scua_layer_open",
+    "scua_layer_snapshot",
+    "scua_act",
+    "scua_drive_release",
+  ].filter(toolFilter);
+  const wmTools = [
+    "scua_wm_windows",
+    "scua_wm_place",
+    "scua_wm_stage",
+    "scua_wm_distribute",
+    "scua_wm_undo",
+  ].filter(toolFilter);
+  const hasComputer = hasBrowser || hasDrive || wmTools.length > 0 || toolFilter("scua_act");
   const hasQuery = toolFilter("scout_query");
   const hasBoard = toolFilter("scout_board_read");
   const hasBoardInline = !options.shared && toolFilter("show_board_inline");
-  const hasCoord = hasAsk || hasReply || hasWait || hasLookup || hasShow;
+  const hasCoord = hasAsk || hasReply || waitTools.length > 0 || lookupTools.length > 0 || hasShow;
 
   if (!hasCoord && !hasComputer && !hasQuery && !hasBoard && !hasBoardInline) {
     return "";
@@ -3781,35 +3799,43 @@ export function buildScoutMcpInstructions(
     lines.push(
       "- Ask another agent: `ask` (owned work, returns a receipt). Target a launch profile directly (`to: \"fable\"`, `\"opus\"`, `\"kimi\"`, `\"grok\"`, or `profile`), a `projectPath` + `harness`, or an existing agent/session. Use fyi=true for news only.",
     );
-    if (hasLookup) {
+    if (lookupTools.length > 0) {
       lines.push(
-        "- Only look up recipients (`agents_search`, `hosts_list`) when the target is ambiguous or you are continuing prior work; if you already know the target or launch profile, call `ask` directly.",
+        `- Only look up recipients (${lookupTools.map((t) => `\`${t}\``).join(", ")}) when the target is ambiguous or you are continuing prior work; if you already know the target or launch profile, call \`ask\` directly.`,
       );
     }
     lines.push(
       "- Work on another machine: `ask` with `on` (e.g. build-host), `projectPath` (folder on that machine), and `runtime` or `harness`. Do not ssh in to launch agents.",
     );
   }
-  if (hasWait || hasAsk || hasReply) {
+  if (waitTools.length > 0 || hasAsk || hasReply) {
     const followParts: string[] = [];
-    if (hasWait) followParts.push("Follow up on an ask with `invocations_wait` / `invocations_get`.");
+    if (waitTools.length > 0) {
+      followParts.push(`Follow up on an ask with ${waitTools.map((t) => `\`${t}\``).join(" / ")}.`);
+    }
     if (hasAsk) followParts.push("Reach the operator with `ask` (operator=true).");
     if (hasReply) followParts.push("Answer an assigned task with `reply` by task ref (the harness final turn is already an answer).");
     if (followParts.length > 0) lines.push(`- ${followParts.join(" ")}`);
   }
   if (hasBrowser) {
+    const followSuffix = browserFollow.length > 0
+      ? ` then ${browserFollow.map((t) => `\`${t}\``).join(" / ")}`
+      : "";
     lines.push(
-      `- Web pages (real browsers first, never headless Playwright/Puppeteer): \`scua_browser_open\` (\`mode: "managed"\` for screenshots/resize/clean profiles, or Companion/Safari) then \`scua_browser_snapshot\` / \`scua_browser_click\` / \`scua_browser_fill\` / \`scua_browser_screenshot\`.${hasDrive ? " No `scua_drive_begin` needed." : ""}`,
+      `- Web pages (real browsers first, never headless Playwright/Puppeteer): \`scua_browser_open\` (\`mode: "managed"\` for screenshots/resize/clean profiles, or Companion/Safari)${followSuffix}.${hasDrive ? " No `scua_drive_begin` needed." : ""}`,
     );
   }
   if (hasDrive) {
+    const followSuffix = driveFollow.length > 0
+      ? ` then ${driveFollow.map((t) => `\`${t}\``).join(" / ")}`
+      : "";
     lines.push(
-      "- Native macOS apps on the off-screen Agent Screen: `scua_drive_begin` (`targets: [\"agent-screen\", \"<bundleId>\"]`, `tiers: [\"read\", \"act\"]`) then `scua_layer_open` / `scua_layer_snapshot` / `scua_act` / `scua_drive_release`. Scout Computer starts automatically on demand; errors return `retryable` and `next`.",
+      `- Native macOS apps on the off-screen Agent Screen: \`scua_drive_begin\` (\`targets: ["agent-screen", "<bundleId>"]\`, \`tiers: ["read", "act"]\`)${followSuffix}. Scout Computer starts automatically on demand; errors return \`retryable\` and \`next\`.`,
     );
   }
-  if (hasWm) {
+  if (wmTools.length > 0) {
     lines.push(
-      "- Window layout: `scua_wm_*` (`scua_wm_windows`, `scua_wm_place`, `scua_wm_stage`, `scua_wm_distribute`, `scua_wm_undo`) needs no lease.",
+      `- Window layout: \`scua_wm_*\` (${wmTools.map((t) => `\`${t}\``).join(", ")}) needs no lease.`,
     );
   }
   if (hasDrive && !hasCoord && toolFilter("scua_drive_release")) {
