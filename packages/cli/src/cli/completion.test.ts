@@ -35,7 +35,7 @@ test("every registered verb has declarative grammar and round-trips flags", () =
     expect(command.grammar, command.name).toBeDefined();
     const flags = scoutGrammarFlags(command.grammar!.flags);
     expect(new Set(flags.map(f => f.name)).size).toBe(flags.length);
-    for (const flag of flags) expect(flag.name).toMatch(/^--?[a-z][a-z-]*$/);
+    for (const flag of flags) expect(flag.name).toMatch(/^--?[a-z][a-z0-9-]*$/);
     const help = scoutCommandHelp([command.name], "test", { OPENSCOUT_EXTENSIONS_HOME: "/nonexistent" });
     expect(help.provider).toBe("builtin");
     for (const flag of flags) expect(help.markdown).toContain(flag.name);

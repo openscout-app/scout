@@ -1,12 +1,67 @@
 import { expect, test } from "bun:test";
 import { SCOUT_MCP_LOCAL_DEFAULT_TOOLS } from "@openscout/protocol";
+import { createScoutCommandContext } from "../context.ts";
 import { parseMcpInstallCommandOptions } from "./mcp-install.ts";
-import { parseMcpCommandOptions, parseMcpServeCommandOptions, renderMcpCommandHelp } from "./mcp.ts";
+import {
+  parseMcpCommandOptions,
+  parseMcpDescribeCommandOptions,
+  parseMcpServeCommandOptions,
+  renderMcpCommandHelp,
+  runMcpCommand,
+} from "./mcp.ts";
 
 test("help distinguishes the default coordination tools from opt-in groups", () => {
   const help = renderMcpCommandHelp();
   for (const name of SCOUT_MCP_LOCAL_DEFAULT_TOOLS) expect(help).toContain(name);
-  for (const flag of ["--profile full", "--profile git,work", "OPENSCOUT_MCP_PROFILE", "--notifications"]) expect(help).toContain(flag);
+  for (const flag of ["--profile full", "--profile git,work", "OPENSCOUT_MCP_PROFILE", "--notifications", "scout mcp describe"]) expect(help).toContain(flag);
+});
+
+test("scout mcp describe resolves flag/env/default profiles without starting a server", async () => {
+  const defaultOut: string[] = [];
+  await runMcpCommand(
+    createScoutCommandContext({ env: {}, outputMode: "json", stdout: line => defaultOut.push(line) }),
+    ["describe"],
+  );
+  const defaultParsed = JSON.parse(defaultOut.join("\n"));
+  expect(defaultParsed).toMatchObject({ profile: "default", source: "default" });
+  expect(defaultParsed.toolCount).toBe(defaultParsed.tools.length);
+  expect(defaultParsed.baseProfiles.map((p: { name: string }) => p.name)).toEqual(["default", "coordination", "computer", "full"]);
+
+  const composedOut: string[] = [];
+  await runMcpCommand(
+    createScoutCommandContext({
+      env: { OPENSCOUT_MCP_PROFILE: "full" },
+      outputMode: "json",
+      stdout: line => composedOut.push(line),
+    }),
+    ["describe", "--profile=coordination,query"],
+  );
+  const composed = JSON.parse(composedOut.join("\n"));
+  expect(composed).toMatchObject({ profile: "coordination,query", source: "flag" });
+  expect(composed.tools).toContain("scout_query");
+  expect(composed.tools).toContain("ask");
+  expect(composed.tools).not.toContain("scua_screenshot");
+  expect(composed.groups.find((g: { name: string }) => g.name === "query")?.included).toBe(true);
+  expect(composed.groups.find((g: { name: string }) => g.name === "git")?.included).toBe(false);
+
+  const plainOut: string[] = [];
+  await runMcpCommand(
+    createScoutCommandContext({ env: { OPENSCOUT_MCP_PROFILE: "computer" }, outputMode: "plain", stdout: line => plainOut.push(line) }),
+    ["describe"],
+  );
+  expect(plainOut.join("\n")).toContain("MCP profile: computer (source: env;");
+  expect(plainOut.join("\n")).toContain("Base profiles:");
+  expect(plainOut.join("\n")).toContain("Optional groups");
+
+  const helpOut: string[] = [];
+  await runMcpCommand(
+    createScoutCommandContext({ env: {}, outputMode: "plain", stdout: line => helpOut.push(line) }),
+    ["describe", "--help"],
+  );
+  expect(helpOut.join("\n")).toContain("Usage: scout mcp describe");
+
+  expect(() => parseMcpDescribeCommandOptions(["extra"], {})).toThrow(/Unexpected argument/);
+  expect(() => parseMcpDescribeCommandOptions(["--profile=bogus"], {})).toThrow(/Invalid MCP profile/);
 });
 
 test("stdio and serve preserve transport options alongside a profile", () => {

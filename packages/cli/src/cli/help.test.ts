@@ -42,6 +42,13 @@ test("default help leads with core verbs and keeps internal tools in --detail", 
   expect(help.indexOf("  ask")).toBeLessThan(help.indexOf("  status"));
   expect(help.indexOf("  status")).toBeLessThan(help.indexOf("  doctor"));
   expect(help).toContain("  search");
+  expect(help).toContain("  radar");
+  expect(help).toContain("peek");
+  expect(help).toContain("hosts");
+  expect(help).toContain("  show");
+  expect(help).toContain("  mcp");
+  expect(help).toContain("Domains (scout <domain> --help):");
+  expect(help).toContain("agent · address");
   expect(help).toContain("  update");
   expect(help).toContain("  desktop");
   expect(help).not.toContain("quarantine");

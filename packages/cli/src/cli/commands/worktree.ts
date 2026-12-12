@@ -13,20 +13,31 @@ import {
 
 import { defaultScoutContextDirectory, type ScoutCommandContext } from "../context.ts";
 import { ScoutCliError } from "../errors.ts";
+import { hasHelpFlagBeforeSeparator } from "../help-flag.ts";
+import type { ScoutCommandHandler } from "./index.ts";
+import { runWorktreesCommand } from "./worktrees.ts";
 
 export function renderWorktreeCommandHelp(): string {
   return [
     "Usage:",
     "  scout worktree list [--project <path>] [--base <ref>] [--json]",
     "  scout worktree gc [--project <path>] [--base <ref>] [--dry-run] [--json]",
+    "  scout worktree status [--json]",
+    "  scout worktree retire [--dry-run] [--project <path>]... [--json]",
     "",
-    "Inspect or remove Git worktrees directly under <project>/.scout-worktrees/.",
-    "The project defaults to the current directory. The base defaults to origin/main, then main, then HEAD.",
-    "GC keeps dirty, unmerged and locked worktrees. It also checks the local runtime for active sessions.",
-    "If the runtime is unavailable, verify that no agents are using the worktrees before running GC.",
-    "GC never forces removal or branch deletion. Ignored files do not count as changes.",
-    "Use gc --dry-run to preview removal without changing files or Git metadata.",
-    "Use scout worktrees for the runtime's idle retirement policy.",
+    "Inspect, clean up, or retire Git worktrees under <project>/.scout-worktrees/.",
+    "",
+    "Project commands (direct Git inspection):",
+    "  list    Inspect worktrees in a project (defaults to current directory; base: origin/main, main, HEAD).",
+    "  gc      Remove clean, merged, unlocked worktrees with no active local session (--dry-run previews).",
+    "          Never forces removal or branch deletion; ignored files do not count as changes.",
+    "",
+    "Runtime retirement commands (broker-managed idle policy):",
+    "  status  Show the runtime retirement policy and what the last sweep retired or kept.",
+    "  retire  Run one idle-retirement sweep now (--dry-run previews; --project limits to folders).",
+    "",
+    "Settings: scout settings set worktree-retire on|off",
+    "          scout settings set worktree-retire-idle-hours <hours>",
   ].join("\n");
 }
 
@@ -39,10 +50,10 @@ type WorktreeOptions = {
 };
 
 export function parseWorktreeCommandOptions(args: string[], cwd: string): WorktreeOptions | null {
-  if (args[0] === "help" || args.some(arg => arg === "--help" || arg === "-h")) return null;
+  if (args[0] === "help" || hasHelpFlagBeforeSeparator(args)) return null;
   const [command, ...flags] = args;
   if (command !== "list" && command !== "gc") {
-    throw new ScoutCliError("Use scout worktree list or scout worktree gc. See scout worktree --help.");
+    throw new ScoutCliError("Use scout worktree list or scout worktree gc (or status / retire). See scout worktree --help.");
   }
   const options: WorktreeOptions = { command, projectRoot: cwd, dryRun: false, json: false };
   let projectSpecified = false;
@@ -116,7 +127,29 @@ function renderReport(report: ScoutWorktreeList | ScoutWorktreeGcReport): string
   return lines.join("\n");
 }
 
-export async function runWorktreeCommand(context: ScoutCommandContext, args: string[]): Promise<void> {
+export type WorktreeCommandDeps = {
+  worktrees?: ScoutCommandHandler;
+};
+
+export async function runWorktreeCommand(
+  context: ScoutCommandContext,
+  args: string[],
+  deps: WorktreeCommandDeps = {},
+): Promise<void> {
+  if (args[0] === "help" || hasHelpFlagBeforeSeparator(args)) {
+    context.output.writeText(renderWorktreeCommandHelp());
+    return;
+  }
+  const sub = args[0];
+  if (
+    sub === "status"
+    || sub === "retire"
+    || sub === undefined
+    || (sub === "--json" && args.length === 1)
+  ) {
+    await (deps.worktrees ?? runWorktreesCommand)(context, args);
+    return;
+  }
   const options = parseWorktreeCommandOptions(args, defaultScoutContextDirectory(context));
   if (!options) { context.output.writeText(renderWorktreeCommandHelp()); return; }
   const activePaths = await readActivePaths(context);

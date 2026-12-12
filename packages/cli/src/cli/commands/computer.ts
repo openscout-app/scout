@@ -2,10 +2,13 @@ import type { ComputerActKind } from "@openscout/protocol";
 import { createScoutComputerClient, type ScoutComputerClient } from "@openscout/runtime";
 import type { ScoutCommandContext } from "../context.ts";
 import { ScoutCliError } from "../errors.ts";
+import { runBrowserCommand } from "./browser.ts";
 import { runComputerDoctorCommand } from "./computer-doctor.ts";
 import { runComputerPolicyCommand } from "./computer-policy.ts";
 import { COMPUTER_START_HINT, runComputerRestartCommand, runComputerStartCommand } from "./computer-start.ts";
 import { runComputerVerifyCommand } from "./computer-verify.ts";
+import type { ScoutCommandHandler } from "./index.ts";
+import { runWmCommand } from "./wm.ts";
 
 const COMPUTER_HELP = `scout computer — Scout Computer: computer use on this host, under a lease
 
@@ -41,6 +44,8 @@ Usage:
   scout computer ocr --bundle-id <id> | --pid <n> --lease-id <id> [--drive-token <token>] [--json]
   scout computer verify --url <url> [--expect <text>]... [--forbid <text>]... [--scroll <n>] [--bundle-id <id>] [--pip] [--out <dir>] [--show] [--json]
   scout computer verify --plan <verify.json> [--out <dir>] [--pip] [--show] [--json]
+  scout computer browser <status|profiles|open|tabs|snapshot|click|fill|resize|screenshot|run|close> [options]
+  scout computer wm <list|search|map|place|tile|stage|distribute|undo|run> [options]
 
 Every command that reads or acts on an app goes through the Scout runtime under
 a lease. Without one it is refused (scoped_lease_required). On a host whose
@@ -150,6 +155,11 @@ function strFlag(flags: Record<string, string | boolean>, key: string): string |
   return typeof raw === "string" ? raw : undefined;
 }
 
+export type ComputerCommandDeps = {
+  browser?: ScoutCommandHandler;
+  wm?: ScoutCommandHandler;
+};
+
 // Each `scout computer` command is one process. A client made here is closed
 // when the command ends, whether it answered or failed; a client the caller
 // passed in stays the caller's.
@@ -158,7 +168,14 @@ export async function runComputerCommand(
   args: string[],
   client?: ScoutComputerClient,
   createClient: () => ScoutComputerClient = createScoutComputerClient,
+  deps: ComputerCommandDeps = {},
 ): Promise<void> {
+  if (args[0] === "browser") {
+    return (deps.browser ?? runBrowserCommand)(context, args.slice(1));
+  }
+  if (args[0] === "wm") {
+    return (deps.wm ?? runWmCommand)(context, args.slice(1));
+  }
   if (client) return runComputerCommandWith(context, args, client);
   const owned = createClient();
   try {
@@ -413,7 +430,7 @@ async function runComputerCommandWith(
     }
     receipt = await client.act(payload);
   } else {
-    throw new ScoutCliError(`unknown computer subcommand: ${subcommand} (try: scout computer status|start|doctor|drive|layer|windows|screenshot|focus|inspect|click|type|key|scroll|drag|ocr)`);
+    throw new ScoutCliError(`unknown computer subcommand: ${subcommand} (try: scout computer status|start|doctor|drive|layer|windows|screenshot|focus|inspect|click|type|key|scroll|drag|ocr|browser|wm)`);
   }
 
   if (context.output.mode === "json") {
