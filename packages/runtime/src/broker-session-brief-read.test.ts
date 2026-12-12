@@ -972,4 +972,121 @@ describe("createSessionRadarRead and HTTP router mounts", () => {
     expect(childRow.subagentId).toBe("agent-sub1");
     expect(childRow.agentNickname).toBe("type-auditor");
   });
+
+  test("radar with limit=1 over 220 distinct cwds probes workspace only for the returned page and coalesces identical concurrent scans", async () => {
+    const dir = join(root, "radar-220-probe");
+    mkdirSync(dir, { recursive: true });
+    const nowMs = Date.parse("2026-11-29T12:00:00.000Z");
+
+    const transcripts: DiscoveredTranscript[] = [];
+    for (let i = 0; i < 220; i += 1) {
+      const cwd = join(dir, `repo-${String(i).padStart(3, "0")}`);
+      const file = join(dir, `sess-${String(i).padStart(3, "0")}.jsonl`);
+      const ts = new Date(nowMs - (220 - i) * 1000).toISOString();
+      writeFileSync(
+        file,
+        [
+          JSON.stringify({ type: "user", timestamp: ts, cwd, session_id: `sess-${i}`, message: { role: "user", content: `Task ${i}` } }),
+          JSON.stringify({
+            type: "assistant",
+            timestamp: ts,
+            session_id: `sess-${i}`,
+            message: { role: "assistant", content: [{ type: "tool_use", id: `t-${i}`, name: "Bash", input: { command: "bun test" } }] },
+          }),
+        ].join("\n") + "\n",
+      );
+      transcripts.push(
+        transcriptEntry({
+          source: "claude",
+          sessionId: `sess-${i}`,
+          transcriptPath: file,
+          cwd,
+          mtimeMs: Date.parse(ts),
+        }),
+      );
+    }
+
+    const cached = makeCache(transcripts);
+    const probedCwds: string[] = [];
+    const radarRead = createSessionRadarRead({
+      nodeId: "node-1",
+      now: () => nowMs,
+      readCache: () => cached,
+      readWorkspaceFootprint: async (cwd) => {
+        probedCwds.push(cwd ?? "<null>");
+        await new Promise((resolve) => setTimeout(resolve, 15));
+        return {
+          ...STUB_WORKSPACE,
+          repoRoot: cwd,
+          repoName: cwd ? cwd.split("/").at(-1) ?? null : null,
+          branch: "main",
+        };
+      },
+    });
+
+    // 6 simultaneous identical requests coalesce onto 1 scan (zero 503s) and probe only 1 workspace for limit=1.
+    const results = await Promise.all(
+      Array.from({ length: 6 }, () => radarRead(new URL("http://local/v1/observed-sessions/radar?limit=1"))),
+    );
+
+    expect(results.every((res) => res.status === 200)).toBe(true);
+    const radar = results[0]!.body as ObservedSessionRadar;
+    expect(radar.sessions).toHaveLength(1);
+    expect(radar.sessions[0]!.identity.nativeSessionId).toBe("sess-219");
+    expect(radar.sessions[0]!.repoName).toBe("repo-219");
+    expect(radar.totalMatched).toBe(200);
+    expect(radar.truncated).toBe(true);
+    expect(probedCwds).toHaveLength(1);
+    expect(probedCwds[0]).toBe(join(dir, "repo-219"));
+  });
+
+  test("radar applies activeOnly and maxAge filters before probing workspaces even when project filter is set", async () => {
+    const dir = join(root, "radar-filter-before-git");
+    mkdirSync(dir, { recursive: true });
+    const nowMs = Date.parse("2026-11-29T12:00:00.000Z");
+
+    const transcripts: DiscoveredTranscript[] = [];
+    for (let i = 0; i < 15; i += 1) {
+      const cwd = join(dir, `idle-repo-${i}`);
+      const file = join(dir, `idle-${i}.jsonl`);
+      const ts = "2026-11-29T11:50:00.000Z";
+      writeFileSync(
+        file,
+        [
+          JSON.stringify({ type: "user", timestamp: ts, cwd, session_id: `idle-${i}`, message: { role: "user", content: `Idle ${i}` } }),
+          JSON.stringify({ type: "assistant", timestamp: ts, session_id: `idle-${i}`, message: { role: "assistant", stop_reason: "end_turn", content: [{ type: "text", text: "Done" }] } }),
+        ].join("\n") + "\n",
+      );
+      transcripts.push(transcriptEntry({ source: "claude", sessionId: `idle-${i}`, transcriptPath: file, cwd, mtimeMs: Date.parse(ts) }));
+    }
+
+    const activeCwd = join(dir, "active-target");
+    const activeFile = join(dir, "active-0.jsonl");
+    const activeTs = "2026-11-29T11:59:55.000Z";
+    writeFileSync(
+      activeFile,
+      [
+        JSON.stringify({ type: "user", timestamp: activeTs, cwd: activeCwd, session_id: "active-0", message: { role: "user", content: "Active work" } }),
+        JSON.stringify({ type: "assistant", timestamp: activeTs, session_id: "active-0", message: { role: "assistant", content: [{ type: "tool_use", id: "t-a", name: "Bash", input: { command: "bun test" } }] } }),
+      ].join("\n") + "\n",
+    );
+    transcripts.push(transcriptEntry({ source: "claude", sessionId: "active-0", transcriptPath: activeFile, cwd: activeCwd, mtimeMs: Date.parse(activeTs) }));
+
+    const probedCwds: string[] = [];
+    const radarRead = createSessionRadarRead({
+      nodeId: "node-1",
+      now: () => nowMs,
+      readCache: () => makeCache(transcripts),
+      readWorkspaceFootprint: async (cwd) => {
+        probedCwds.push(cwd ?? "<null>");
+        return { ...STUB_WORKSPACE, repoRoot: cwd, repoName: cwd?.split("/").at(-1) ?? null };
+      },
+    });
+
+    const res = await radarRead(new URL("http://local/v1/observed-sessions/radar?activeOnly=1&project=active-target"));
+    expect(res.status).toBe(200);
+    const radar = res.body as ObservedSessionRadar;
+    expect(radar.sessions.map((s) => s.identity.nativeSessionId)).toEqual(["active-0"]);
+    expect(probedCwds).toEqual([activeCwd]);
+  });
 });

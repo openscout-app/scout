@@ -1650,14 +1650,15 @@ function collectRadarFiles(
 /** Deterministic, read-only Fleet Session Radar (`GET /v1/observed-sessions/radar`). */
 export function createSessionRadarRead(deps: SessionBriefReadDeps) {
   let active = 0;
+  const inFlight = new Map<string, Promise<{ status: number; body: unknown }>>();
   const readWorkspace = deps.readWorkspaceFootprint ?? readWorkspaceFootprint;
   const clock = deps.now ?? Date.now;
 
   return async (url: URL): Promise<{ status: number; body: unknown }> => {
-    if (active >= MAX_CONCURRENT_RADAR_READS) {
-      return { status: 503, body: { error: "session_radar_busy", retryable: true } };
-    }
-    active += 1;
+    let limit: number;
+    let rawProject: string | null;
+    let activeOnly: boolean;
+    let effectiveMaxAgeSeconds: number | null;
     try {
       for (const key of url.searchParams.keys()) {
         if (
@@ -1669,12 +1670,12 @@ export function createSessionRadarRead(deps: SessionBriefReadDeps) {
       }
 
       const rawLimit = url.searchParams.get("limit");
-      const limit = rawLimit === null ? RADAR_DEFAULT_LIMIT : Number(rawLimit);
+      limit = rawLimit === null ? RADAR_DEFAULT_LIMIT : Number(rawLimit);
       if (!Number.isInteger(limit) || limit < 1 || limit > RADAR_MAX_LIMIT) {
         throw new ObservedSessionReadError(400, "invalid_session_limit");
       }
 
-      const rawProject = url.searchParams.get("project");
+      rawProject = url.searchParams.get("project");
       if (rawProject !== null && !validParam(rawProject, 4096)) {
         throw new ObservedSessionReadError(400, "invalid_session_query");
       }
@@ -1683,7 +1684,7 @@ export function createSessionRadarRead(deps: SessionBriefReadDeps) {
       if (rawActiveOnly !== null && !["1", "true", "0", "false"].includes(rawActiveOnly)) {
         throw new ObservedSessionReadError(400, "invalid_session_query");
       }
-      const activeOnly = rawActiveOnly === "1" || rawActiveOnly === "true";
+      activeOnly = rawActiveOnly === "1" || rawActiveOnly === "true";
 
       const rawAll = url.searchParams.get("all");
       if (rawAll !== null && !["1", "true", "0", "false"].includes(rawAll)) {
@@ -1703,176 +1704,234 @@ export function createSessionRadarRead(deps: SessionBriefReadDeps) {
       if (includeAll && explicitMaxAgeSeconds !== null) {
         throw new ObservedSessionReadError(400, "invalid_session_query");
       }
-      const effectiveMaxAgeSeconds = includeAll
+      effectiveMaxAgeSeconds = includeAll
         ? null
         : (explicitMaxAgeSeconds ?? RADAR_DEFAULT_MAX_AGE_SECONDS);
-
-      const cached = (deps.readCache ?? getCachedTailDiscovery)();
-      const built = buildObservedSessionInventory({ ...deps, readCache: () => cached }, 2_000);
-      const inventory = deps.nameSessions ? deps.nameSessions(built) : built;
-
-      const liveProcessKeys = new Set<string>();
-      for (const proc of cached.processes ?? []) {
-        if (!proc.nativeSessionId || !proc.source) continue;
-        liveProcessKeys.add(
-          observedSessionKey({
-            nodeId: deps.nodeId,
-            harness: observedHarness(proc.source),
-            nativeSessionId: proc.nativeSessionId,
-          }),
-        );
-      }
-
-      const transcriptByKey = new Map<string, DiscoveredTranscript>();
-      for (const transcript of cached.transcripts.slice(0, 2_000)) {
-        if (!transcript.sessionId || !transcript.source) continue;
-        const key = observedSessionKey({
-          nodeId: deps.nodeId,
-          harness: observedHarness(transcript.source),
-          nativeSessionId: transcript.sessionId,
-        });
-        if (!transcriptByKey.has(key)) {
-          transcriptByKey.set(key, transcript);
-        }
-      }
-
-      const candidatesOrdered = [...inventory.sessions].sort((a, b) => {
-        const ta = transcriptByKey.get(observedSessionKey(a.identity))?.mtimeMs ?? 0;
-        const tb = transcriptByKey.get(observedSessionKey(b.identity))?.mtimeMs ?? 0;
-        if (tb !== ta) return tb - ta;
-        return observedSessionKey(a.identity).localeCompare(observedSessionKey(b.identity));
-      });
-      const candidateTruncated = candidatesOrdered.length > RADAR_MAX_CANDIDATE_SCANS;
-      const candidates = candidatesOrdered.slice(0, RADAR_MAX_CANDIDATE_SCANS);
-
-      const nowMs = clock();
-      const workspaceMemo = new Map<string, Promise<ObservedSessionWorkspaceFootprint>>();
-      const memoizedWorkspace = (cwd: string | null): Promise<ObservedSessionWorkspaceFootprint> => {
-        if (!cwd || !isAbsolute(cwd)) return readWorkspace(cwd);
-        const key = resolve(cwd);
-        let promise = workspaceMemo.get(key);
-        if (!promise) {
-          promise = readWorkspace(key);
-          workspaceMemo.set(key, promise);
-        }
-        return promise;
-      };
-
-      const enriched = await mapWithConcurrency(candidates, RADAR_SCAN_CONCURRENCY, async (row) => {
-        const transcript = transcriptByKey.get(observedSessionKey(row.identity));
-        let cwd = row.cwd;
-        let activity: ObservedSessionActivity = {
-          state: "unknown",
-          lastActivityAt: null,
-          ageSeconds: null,
-          activeTool: null,
-        };
-        let goal: string | null = null;
-        let latestIntent: string | null = null;
-        let blockers: string[] = [];
-        let touchedFiles: ObservedSessionMaterialFile[] = [];
-        let hasBlocker = false;
-
-        if (transcript && !row.identityConflict && row.availability === "available") {
-          try {
-            const window = await readBoundedTranscriptWindow(transcript.transcriptPath);
-            const projected = projectTranscriptBrief({
-              identity: row.identity,
-              transcript,
-              window,
-              fallbackCwd: row.cwd,
-              nowMs,
-            });
-            cwd = projected.cwd;
-            activity = projected.activity;
-            goal = projected.goal;
-            latestIntent = projected.latestIntent;
-            blockers = projected.blockers;
-            touchedFiles = projected.touchedFiles;
-            hasBlocker = projected.blockers.length > 0 || projected.activity.state === "waiting_for_approval";
-          } catch {
-            // Unreadable or replaced transcript degrades to unknown activity without failing the fleet radar.
-          }
-        }
-
-        const workspace = await memoizedWorkspace(cwd);
-        if (rawProject !== null && !matchesProjectFilter(rawProject, cwd, workspace, transcript?.project)) {
-          return null;
-        }
-        if (activeOnly && !isRadarActiveState(activity.state)) {
-          return null;
-        }
-        if (
-          effectiveMaxAgeSeconds !== null
-          && !isRadarActiveState(activity.state)
-          && !liveProcessKeys.has(observedSessionKey(row.identity))
-          && (activity.ageSeconds === null || activity.ageSeconds > effectiveMaxAgeSeconds)
-        ) {
-          return null;
-        }
-
-        const redactedTitle = redactAndClip(row.title, OBSERVED_SESSION_BRIEF_LIMITS.headlineChars);
-        const headline = redactAndClip(
-          latestIntent ?? goal ?? redactedTitle,
-          OBSERVED_SESSION_BRIEF_LIMITS.headlineChars,
-        );
-        const files = collectRadarFiles(touchedFiles, workspace.dirtyFiles);
-        const rawParent = transcript?.parentSessionId?.trim() || null;
-        const parentSessionId = rawParent && rawParent !== row.identity.nativeSessionId ? rawParent : null;
-        const subagentId = transcript?.subagentId?.trim() || null;
-        const agentNickname = redactAndClip(transcript?.agentNickname, 64);
-
-        const radarRow: ObservedSessionRadarRow = {
-          identity: row.identity,
-          links: row.links,
-          title: redactedTitle,
-          cwd,
-          repoName: workspace.repoName,
-          branch: workspace.branch,
-          activity,
-          headline,
-          changedFileCount: workspace.changedCount,
-          hasBlocker,
-          goal,
-          blockers,
-          files,
-          ...(parentSessionId ? { parentSessionId } : {}),
-          ...(subagentId ? { subagentId } : {}),
-          ...(agentNickname ? { agentNickname } : {}),
-        };
-        return radarRow;
-      });
-
-      const matched = enriched
-        .filter((entry): entry is ObservedSessionRadarRow => entry !== null)
-        .sort((a, b) => {
-          const activeA = isRadarActiveState(a.activity.state) ? 0 : 1;
-          const activeB = isRadarActiveState(b.activity.state) ? 0 : 1;
-          if (activeA !== activeB) return activeA - activeB;
-          const timeA = a.activity.lastActivityAt ?? -1;
-          const timeB = b.activity.lastActivityAt ?? -1;
-          if (timeB !== timeA) return timeB - timeA;
-          return observedSessionKey(a.identity).localeCompare(observedSessionKey(b.identity));
-        });
-
-      const body: ObservedSessionRadar = {
-        schema: OBSERVED_SESSION_RADAR_SCHEMA,
-        nodeId: deps.nodeId,
-        scannedAt: inventory.scannedAt,
-        availability: inventory.availability,
-        sources: inventory.sources,
-        totalMatched: matched.length,
-        truncated: inventory.coverage.truncated || candidateTruncated || matched.length > limit,
-        sessions: matched.slice(0, limit),
-      };
-      return { status: 200, body };
     } catch (error) {
       if (error instanceof ObservedSessionReadError) {
         return { status: error.status, body: { error: error.code } };
       }
-      return { status: 503, body: { error: "session_inventory_unavailable" } };
-    } finally {
-      active -= 1;
+      return { status: 400, body: { error: "invalid_session_query" } };
     }
+
+    const queryKey = JSON.stringify([limit, rawProject, activeOnly, effectiveMaxAgeSeconds]);
+    const existing = inFlight.get(queryKey);
+    if (existing) {
+      return existing;
+    }
+    if (active >= MAX_CONCURRENT_RADAR_READS) {
+      return { status: 503, body: { error: "session_radar_busy", retryable: true } };
+    }
+
+    active += 1;
+    const work = (async (): Promise<{ status: number; body: unknown }> => {
+      try {
+        const cached = (deps.readCache ?? getCachedTailDiscovery)();
+        const built = buildObservedSessionInventory({ ...deps, readCache: () => cached }, 2_000);
+        const inventory = deps.nameSessions ? deps.nameSessions(built) : built;
+
+        const liveProcessKeys = new Set<string>();
+        for (const proc of cached.processes ?? []) {
+          if (!proc.nativeSessionId || !proc.source) continue;
+          liveProcessKeys.add(
+            observedSessionKey({
+              nodeId: deps.nodeId,
+              harness: observedHarness(proc.source),
+              nativeSessionId: proc.nativeSessionId,
+            }),
+          );
+        }
+
+        const transcriptByKey = new Map<string, DiscoveredTranscript>();
+        for (const transcript of cached.transcripts.slice(0, 2_000)) {
+          if (!transcript.sessionId || !transcript.source) continue;
+          const key = observedSessionKey({
+            nodeId: deps.nodeId,
+            harness: observedHarness(transcript.source),
+            nativeSessionId: transcript.sessionId,
+          });
+          if (!transcriptByKey.has(key)) {
+            transcriptByKey.set(key, transcript);
+          }
+        }
+
+        const candidatesOrdered = [...inventory.sessions].sort((a, b) => {
+          const ta = transcriptByKey.get(observedSessionKey(a.identity))?.mtimeMs ?? 0;
+          const tb = transcriptByKey.get(observedSessionKey(b.identity))?.mtimeMs ?? 0;
+          if (tb !== ta) return tb - ta;
+          return observedSessionKey(a.identity).localeCompare(observedSessionKey(b.identity));
+        });
+        const candidateTruncated = candidatesOrdered.length > RADAR_MAX_CANDIDATE_SCANS;
+        const candidates = candidatesOrdered.slice(0, RADAR_MAX_CANDIDATE_SCANS);
+
+        const nowMs = clock();
+        const workspaceMemo = new Map<string, Promise<ObservedSessionWorkspaceFootprint>>();
+        const memoizedWorkspace = (cwd: string | null): Promise<ObservedSessionWorkspaceFootprint> => {
+          if (!cwd || !isAbsolute(cwd)) return readWorkspace(cwd);
+          const key = resolve(cwd);
+          let promise = workspaceMemo.get(key);
+          if (!promise) {
+            promise = readWorkspace(key);
+            workspaceMemo.set(key, promise);
+          }
+          return promise;
+        };
+
+        type PendingRadarCandidate = {
+          row: (typeof candidates)[number];
+          transcript: DiscoveredTranscript | undefined;
+          cwd: string | null;
+          activity: ObservedSessionActivity;
+          goal: string | null;
+          latestIntent: string | null;
+          blockers: string[];
+          touchedFiles: ObservedSessionMaterialFile[];
+          hasBlocker: boolean;
+          workspace?: ObservedSessionWorkspaceFootprint;
+        };
+
+        const filteredCandidates = await mapWithConcurrency(candidates, RADAR_SCAN_CONCURRENCY, async (row): Promise<PendingRadarCandidate | null> => {
+          const transcript = transcriptByKey.get(observedSessionKey(row.identity));
+          let cwd = row.cwd;
+          let activity: ObservedSessionActivity = {
+            state: "unknown",
+            lastActivityAt: null,
+            ageSeconds: null,
+            activeTool: null,
+          };
+          let goal: string | null = null;
+          let latestIntent: string | null = null;
+          let blockers: string[] = [];
+          let touchedFiles: ObservedSessionMaterialFile[] = [];
+          let hasBlocker = false;
+
+          if (transcript && !row.identityConflict && row.availability === "available") {
+            try {
+              const window = await readBoundedTranscriptWindow(transcript.transcriptPath);
+              const projected = projectTranscriptBrief({
+                identity: row.identity,
+                transcript,
+                window,
+                fallbackCwd: row.cwd,
+                nowMs,
+              });
+              cwd = projected.cwd;
+              activity = projected.activity;
+              goal = projected.goal;
+              latestIntent = projected.latestIntent;
+              blockers = projected.blockers;
+              touchedFiles = projected.touchedFiles;
+              hasBlocker = projected.blockers.length > 0 || projected.activity.state === "waiting_for_approval";
+            } catch {
+              // Unreadable or replaced transcript degrades to unknown activity without failing the fleet radar.
+            }
+          }
+
+          // Filter inactive/stale sessions before probing Git/workspace footprints.
+          if (activeOnly && !isRadarActiveState(activity.state)) {
+            return null;
+          }
+          if (
+            effectiveMaxAgeSeconds !== null
+            && !isRadarActiveState(activity.state)
+            && !liveProcessKeys.has(observedSessionKey(row.identity))
+            && (activity.ageSeconds === null || activity.ageSeconds > effectiveMaxAgeSeconds)
+          ) {
+            return null;
+          }
+
+          // Only resolve workspace footprints before ranking when project filtering requires it.
+          let workspace: ObservedSessionWorkspaceFootprint | undefined;
+          if (rawProject !== null) {
+            workspace = await memoizedWorkspace(cwd);
+            if (!matchesProjectFilter(rawProject, cwd, workspace, transcript?.project)) {
+              return null;
+            }
+          }
+
+          return {
+            row,
+            transcript,
+            cwd,
+            activity,
+            goal,
+            latestIntent,
+            blockers,
+            touchedFiles,
+            hasBlocker,
+            workspace,
+          };
+        });
+
+        const matched = filteredCandidates
+          .filter((entry): entry is PendingRadarCandidate => entry !== null)
+          .sort((a, b) => {
+            const activeA = isRadarActiveState(a.activity.state) ? 0 : 1;
+            const activeB = isRadarActiveState(b.activity.state) ? 0 : 1;
+            if (activeA !== activeB) return activeA - activeB;
+            const timeA = a.activity.lastActivityAt ?? -1;
+            const timeB = b.activity.lastActivityAt ?? -1;
+            if (timeB !== timeA) return timeB - timeA;
+            return observedSessionKey(a.row.identity).localeCompare(observedSessionKey(b.row.identity));
+          });
+
+        const page = matched.slice(0, limit);
+        const sessions = await mapWithConcurrency(page, RADAR_SCAN_CONCURRENCY, async (candidate): Promise<ObservedSessionRadarRow> => {
+          const workspace = candidate.workspace ?? await memoizedWorkspace(candidate.cwd);
+          const redactedTitle = redactAndClip(candidate.row.title, OBSERVED_SESSION_BRIEF_LIMITS.headlineChars);
+          const headline = redactAndClip(
+            candidate.latestIntent ?? candidate.goal ?? redactedTitle,
+            OBSERVED_SESSION_BRIEF_LIMITS.headlineChars,
+          );
+          const files = collectRadarFiles(candidate.touchedFiles, workspace.dirtyFiles);
+          const rawParent = candidate.transcript?.parentSessionId?.trim() || null;
+          const parentSessionId = rawParent && rawParent !== candidate.row.identity.nativeSessionId ? rawParent : null;
+          const subagentId = candidate.transcript?.subagentId?.trim() || null;
+          const agentNickname = redactAndClip(candidate.transcript?.agentNickname, 64);
+
+          return {
+            identity: candidate.row.identity,
+            links: candidate.row.links,
+            title: redactedTitle,
+            cwd: candidate.cwd,
+            repoName: workspace.repoName,
+            branch: workspace.branch,
+            activity: candidate.activity,
+            headline,
+            changedFileCount: workspace.changedCount,
+            hasBlocker: candidate.hasBlocker,
+            goal: candidate.goal,
+            blockers: candidate.blockers,
+            files,
+            ...(parentSessionId ? { parentSessionId } : {}),
+            ...(subagentId ? { subagentId } : {}),
+            ...(agentNickname ? { agentNickname } : {}),
+          };
+        });
+
+        const body: ObservedSessionRadar = {
+          schema: OBSERVED_SESSION_RADAR_SCHEMA,
+          nodeId: deps.nodeId,
+          scannedAt: inventory.scannedAt,
+          availability: inventory.availability,
+          sources: inventory.sources,
+          totalMatched: matched.length,
+          truncated: inventory.coverage.truncated || candidateTruncated || matched.length > limit,
+          sessions,
+        };
+        return { status: 200, body };
+      } catch (error) {
+        if (error instanceof ObservedSessionReadError) {
+          return { status: error.status, body: { error: error.code } };
+        }
+        return { status: 503, body: { error: "session_inventory_unavailable" } };
+      } finally {
+        inFlight.delete(queryKey);
+        active -= 1;
+      }
+    })();
+
+    inFlight.set(queryKey, work);
+    return work;
   };
 }

@@ -36,6 +36,7 @@ export * from "./tailscale.js";
 export * from "./system-probes/index.js";
 export * from "./broker-process-manager.js";
 export * from "./broker-api.js";
+export * from "./broker-flight-wait.js";
 export * from "./broker-core-service.js";
 export * from "./broker-runtime-catalog-service.js";
 export * from "./broker-rendezvous-service.js";

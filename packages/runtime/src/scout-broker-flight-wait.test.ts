@@ -32,7 +32,7 @@ test("a flight rotated out of the snapshot hot set is still found in durable sto
   const flight = await waitForScoutFlight("http://broker.test", "flt-rotated", { timeoutSeconds: 2 });
 
   expect(flight.state).toBe("completed");
-  expect(paths).toEqual(["/v1/snapshot", "/v1/flights/flt-rotated"]);
+  expect(paths).toEqual(["/v1/flights/flt-rotated"]);
 });
 
 test("a flight missing from both the hot set and storage is still reported as gone", async () => {

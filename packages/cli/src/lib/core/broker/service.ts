@@ -98,15 +98,21 @@ import {
 } from "@openscout/runtime/setup";
 import {
   formatScoutBrokerUnreachableMessage,
+  isScoutFlightWaitTimeoutError,
   maybePostJsonToActiveScoutBrokerService,
   maybeReadJsonFromActiveScoutBrokerService,
+  openScoutBrokerEventStream,
   requestScoutBrokerJson,
   ScoutBrokerHttpError,
+  ScoutFlightWaitError,
   requestScoutBrokerJsonWithTrace,
+  waitForBrokerFlight,
   type ScoutBrokerBuildIdentity,
   type ScoutBrokerChildServiceSnapshots,
   type ScoutBrokerHealthPayload,
   type ScoutBrokerJsonRequestTrace,
+  type ScoutFlightHandoffEvent,
+  type ScoutFlightWaitErrorKind,
 } from "@openscout/runtime/client";
 import {
   resolveScoutBrokerControlUrl,
@@ -4885,73 +4891,12 @@ export async function waitForScoutInvocation(
   }
 }
 
-export type ScoutFlightWaitErrorKind =
-  | "timeout"
-  | "terminal_failure"
-  | "unavailable";
-
-export type ScoutFlightHandoffEvent = {
-  invocationId: string;
-  fromFlightId: string;
-  toFlightId: string;
-  flight: ScoutFlightRecord;
+export {
+  isScoutFlightWaitTimeoutError,
+  ScoutFlightWaitError,
+  type ScoutFlightHandoffEvent,
+  type ScoutFlightWaitErrorKind,
 };
-
-export class ScoutFlightWaitError extends Error {
-  readonly kind: ScoutFlightWaitErrorKind;
-  readonly flightId: string;
-  readonly originalFlightId: string;
-  readonly invocationId?: string;
-  readonly flight: ScoutFlightRecord | null;
-  readonly handedOffFromFlightId?: string;
-
-  constructor(input: {
-    kind: ScoutFlightWaitErrorKind;
-    message: string;
-    flightId: string;
-    originalFlightId: string;
-    invocationId?: string;
-    flight?: ScoutFlightRecord | null;
-    handedOffFromFlightId?: string;
-  }) {
-    super(input.message);
-    this.name = "ScoutFlightWaitError";
-    this.kind = input.kind;
-    this.flightId = input.flightId;
-    this.originalFlightId = input.originalFlightId;
-    this.invocationId = input.invocationId;
-    this.flight = input.flight ?? null;
-    this.handedOffFromFlightId = input.handedOffFromFlightId;
-  }
-}
-
-export function isScoutFlightWaitTimeoutError(error: unknown): boolean {
-  if (error instanceof ScoutFlightWaitError) {
-    return error.kind === "timeout";
-  }
-  return error instanceof Error && error.message.includes("Timed out waiting for flight");
-}
-
-async function loadInvocationFlight(
-  baseUrl: string,
-  invocationId: string,
-  signal?: AbortSignal,
-): Promise<ScoutFlightRecord | null> {
-  try {
-    const snapshot = await loadScoutInvocationSnapshot(baseUrl, invocationId, signal);
-    return snapshot?.flight ?? null;
-  } catch (error) {
-    if (error instanceof ScoutBrokerHttpError && error.status === 404) return null;
-    throw error;
-  }
-}
-
-function supersededReplacementFlightId(flight: ScoutFlightRecord): string | null {
-  const replacement = flight.metadata?.supersededByFlightId;
-  return typeof replacement === "string" && replacement.length > 0 && replacement !== flight.id
-    ? replacement
-    : null;
-}
 
 export async function waitForScoutFlight(
   baseUrl: string,
@@ -4968,151 +4913,12 @@ export async function waitForScoutFlight(
      */
     exactFlight?: boolean;
     waitUntil?: "acknowledged" | "completed";
-    onHandoff?: (event: ScoutFlightHandoffEvent) => void;
+    useStream?: boolean;
+    onHandoff?: (event: ScoutFlightHandoffEvent<ScoutFlightRecord>) => void;
     onUpdate?: (flight: ScoutFlightRecord, detail: string) => void;
   } = {},
 ): Promise<ScoutFlightRecord> {
-  const exactFlight = options.exactFlight === true;
-  const pollIntervalMs =
-    typeof options.pollIntervalMs === "number" && Number.isFinite(options.pollIntervalMs) && options.pollIntervalMs > 0
-      ? options.pollIntervalMs
-      : 1000;
-  const deadline =
-    typeof options.timeoutSeconds === "number" && Number.isFinite(options.timeoutSeconds) && options.timeoutSeconds > 0
-      ? Date.now() + options.timeoutSeconds * 1000
-      : null;
-  const startedWithInvocationId = !exactFlight && flightId.startsWith("inv-");
-  let invocationId = exactFlight
-    ? undefined
-    : (options.invocationId || (startedWithInvocationId ? flightId : undefined));
-  let currentFlightId = startedWithInvocationId ? "" : flightId;
-  let handedOffFromFlightId: string | undefined;
-  let lastFlightId = "";
-  let lastState = "";
-  let lastSummary = "";
-
-  while (true) {
-    options.signal?.throwIfAborted();
-    let flight: ScoutFlightRecord | null;
-    if (exactFlight) {
-      flight = await loadBrokerFlight(baseUrl, flightId, options.signal);
-      if (!flight || flight.id !== flightId) {
-        throw new ScoutFlightWaitError({
-          kind: "unavailable",
-          message: `Flight ${flightId} is no longer available.`,
-          flightId,
-          originalFlightId: flightId,
-          flight: null,
-        });
-      }
-    } else if (invocationId) {
-      flight = await loadInvocationFlight(baseUrl, invocationId, options.signal);
-      if (!flight || (flight.invocationId && flight.invocationId !== invocationId)) {
-        const missingId = currentFlightId || flightId;
-        throw new ScoutFlightWaitError({
-          kind: "unavailable",
-          message: `Flight ${missingId} is no longer available.`,
-          flightId: missingId,
-          originalFlightId: flightId,
-          invocationId,
-          flight: null,
-          handedOffFromFlightId,
-        });
-      }
-    } else {
-      // Resolve the invocation once; subsequent polls follow `/v1/invocations/:id`
-      // so we neither pull the full registry nor reject peer handoffs.
-      flight = await loadBrokerFlight(baseUrl, flightId, options.signal);
-      if (!flight || flight.id !== flightId) {
-        throw new ScoutFlightWaitError({
-          kind: "unavailable",
-          message: `Flight ${flightId} is no longer available.`,
-          flightId,
-          originalFlightId: flightId,
-          flight: null,
-        });
-      }
-      if (flight.invocationId) {
-        invocationId = flight.invocationId;
-        if (supersededReplacementFlightId(flight)) {
-          const current = await loadInvocationFlight(baseUrl, invocationId, options.signal);
-          if (current && (!current.invocationId || current.invocationId === invocationId)) {
-            flight = current;
-          }
-        }
-      }
-    }
-
-    if (!exactFlight && flight.invocationId) {
-      invocationId = flight.invocationId;
-    }
-
-    let handoffFrom: string | null = null;
-    if (!exactFlight) {
-      if (!currentFlightId) {
-        currentFlightId = flight.id;
-      } else if (flight.id !== currentFlightId) {
-        handoffFrom = currentFlightId;
-        currentFlightId = flight.id;
-        handedOffFromFlightId ??= handoffFrom;
-        if (invocationId) {
-          options.onHandoff?.({
-            invocationId,
-            fromFlightId: handoffFrom,
-            toFlightId: flight.id,
-            flight,
-          });
-        }
-      }
-    }
-
-    if (flight.id !== lastFlightId || flight.state !== lastState || (flight.summary ?? "") !== lastSummary) {
-      const baseDetail = [flight.state, flight.summary].filter(Boolean).join(" - ");
-      const detail = handoffFrom
-        ? `handoff ${handoffFrom} -> ${flight.id}${baseDetail ? ` (${baseDetail})` : ""}`
-        : baseDetail;
-      if (detail) {
-        options.onUpdate?.(flight, detail);
-      }
-      lastFlightId = flight.id;
-      lastState = flight.state;
-      lastSummary = flight.summary ?? "";
-    }
-
-    if (
-      options.waitUntil === "acknowledged"
-      && ["running", "waiting", "completed"].includes(flight.state)
-    ) {
-      return flight;
-    }
-    if (flight.state === "completed") return flight;
-    if (flight.state === "failed" || flight.state === "cancelled") {
-      throw new ScoutFlightWaitError({
-        kind: "terminal_failure",
-        message: flight.error || flight.summary || `Flight ${flight.id} failed.`,
-        flightId: flight.id,
-        originalFlightId: flightId,
-        invocationId: flight.invocationId || invocationId,
-        flight,
-        handedOffFromFlightId,
-      });
-    }
-    if (deadline !== null && Date.now() >= deadline) {
-      throw new ScoutFlightWaitError({
-        kind: "timeout",
-        message: `Timed out waiting for flight ${flight.id}.`,
-        flightId: flight.id,
-        originalFlightId: flightId,
-        invocationId: flight.invocationId || invocationId,
-        flight,
-        handedOffFromFlightId,
-      });
-    }
-    const remainingMs = deadline === null
-      ? pollIntervalMs
-      : Math.min(pollIntervalMs, Math.max(deadline - Date.now(), 1));
-    await delay(remainingMs, undefined, { signal: options.signal });
-  }
+  return waitForBrokerFlight<ScoutFlightRecord>(baseUrl, flightId, options);
 }
 
 async function readScoutInvocationStream(
@@ -5129,26 +4935,25 @@ async function readScoutInvocationStream(
     ? null
     : setTimeout(() => controller.abort(), Math.max(options.deadline - Date.now(), 1));
   let latest = initial;
+  let streamResponse: Awaited<ReturnType<typeof openScoutBrokerEventStream>> | null = null;
 
   try {
-    const response = await fetch(
-      new URL(scoutBrokerInvocationStreamPath(invocationId), baseUrl),
-      {
-        headers: { accept: "text/event-stream" },
-        signal: controller.signal,
-      },
-    );
-    if (!response.ok || !response.body) {
-      throw new Error(`${scoutBrokerInvocationStreamPath(invocationId)} returned ${response.status}`);
+    const streamPath = scoutBrokerInvocationStreamPath(invocationId);
+    streamResponse = await openScoutBrokerEventStream(baseUrl, streamPath, {
+      signal: controller.signal,
+      socketPath: resolveBrokerSocketPathForBaseUrl(baseUrl),
+    });
+    if (!streamResponse.ok || !streamResponse.body) {
+      throw new Error(`${streamPath} returned ${streamResponse.status}`);
     }
 
-    const reader = response.body.getReader();
+    const reader = streamResponse.body.getReader();
     const decoder = new TextDecoder();
     let buffer = "";
     while (true) {
       const { done, value } = await reader.read();
       if (done) return latest;
-      buffer += decoder.decode(value, { stream: true });
+      buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, "\n");
       while (true) {
         const delimiterIndex = buffer.indexOf("\n\n");
         if (delimiterIndex === -1) break;
@@ -5163,6 +4968,7 @@ async function readScoutInvocationStream(
       }
     }
   } finally {
+    streamResponse?.close();
     if (timeout) clearTimeout(timeout);
   }
 }
@@ -5750,22 +5556,33 @@ export async function loadScoutRosterTags(baseUrl: string): Promise<Map<string, 
 }
 
 export async function listScoutAgents(
-  options: { currentDirectory?: string; machine?: string } = {},
+  options: {
+    currentDirectory?: string;
+    machine?: string;
+    brokerUrl?: string;
+    broker?: ScoutBrokerContext;
+    setup?: { discoveredAgents: ResolvedRelayAgentConfig[] };
+    rosterTags?: Map<string, AgentRosterTag>;
+  } = {},
 ): Promise<ScoutWhoEntry[]> {
-  const broker = await requireScoutBrokerContext();
+  const broker = options.broker ?? await requireScoutBrokerContext(options.brokerUrl);
   const nodes = { ...broker.snapshot.nodes, [broker.node.id]: broker.node };
   const selectedNodeIds = options.machine
     ? new Set(resolveScoutMachines(Object.values(nodes), options.machine).map((node) => node.id))
     : null;
   const currentDirectory = options.currentDirectory ?? process.cwd();
   const aliasParams = new URLSearchParams({ currentDirectory });
-  const [configuredAgents, discoveredAgents, aliasResult] = await Promise.all([
+  const [configuredAgents, discoveredAgents, aliasResult, rosterByAgent] = await Promise.all([
     loadConfiguredAgentMap(),
-    loadDiscoveredAgentMap(currentDirectory),
+    options.setup
+      ? Promise.resolve(new Map(options.setup.discoveredAgents.map((agent) => [agent.agentId, agent])))
+      : loadDiscoveredAgentMap(currentDirectory),
     brokerReadJson<{ bindings: RouteAliasBinding[] }>(broker.baseUrl, `/v1/aliases?${aliasParams}`)
       .catch(() => ({ bindings: [] })),
+    options.rosterTags
+      ? Promise.resolve(options.rosterTags)
+      : loadScoutRosterTags(broker.baseUrl),
   ]);
-  const rosterByAgent = await loadScoutRosterTags(broker.baseUrl);
   const taskLinks = scoutWhoTaskLinks(broker.snapshot);
   const aliasesByAgent = new Map<string, RouteAliasBinding[]>();
   for (const binding of aliasResult.bindings) {

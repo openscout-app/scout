@@ -192,7 +192,7 @@ async function connectTestServer(options: {
   watchStorePath?: string;
   senderId?: string;
   flights?: ScoutFlightRecord[];
-  listFlightsImpl?: (filter?: { requesterSessionId?: string; requesterId?: string; limit?: number }) => Promise<{ flights: ScoutFlightRecord[]; totalMatched?: number }>;
+  listFlightsImpl?: (filter?: { requesterSessionId?: string; requesterId?: string; state?: string; limit?: number }) => Promise<{ flights: ScoutFlightRecord[]; totalMatched?: number }>;
   getFlightImpl?: (flightId: string) => Promise<ScoutFlightRecord | null>;
   searchAgentsDelayMs?: number;
   onSearchAgentsBrokerUrl?: (brokerUrl: string | undefined) => void;
@@ -1379,5 +1379,171 @@ describe("providers and scout_query MCP tools", () => {
     expect(computer).toBe(SCOUT_COMPUTER_MCP_INSTRUCTIONS);
 
     expect(buildScoutMcpInstructions(() => false, { env: {} })).toBe("");
+  });
+
+  test("searchScoutAgentsForMcp with explicit brokerUrl sends zero traffic to the process-default broker and avoids duplicate snapshot/roster loads", async () => {
+    const seenA: string[] = [];
+    const seenB: string[] = [];
+    const makeBrokerServer = (nodeId: string, agentId: string, seen: string[]) => Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch(req) {
+        const url = new URL(req.url);
+        seen.push(`${url.pathname}${url.search}`);
+        if (url.pathname === "/health") {
+          return Response.json({ ok: true, nodeId, counts: { nodes: 1, actors: 1, agents: 1, conversations: 0, messages: 0, flights: 0, collaborationRecords: 0 } });
+        }
+        if (url.pathname === "/v1/node") {
+          return Response.json({ id: nodeId, name: nodeId, hostName: nodeId });
+        }
+        if (url.pathname === "/v1/snapshot") {
+          return Response.json({
+            nodes: { [nodeId]: { id: nodeId, name: nodeId, hostName: nodeId } },
+            actors: {},
+            agents: {
+              [agentId]: {
+                id: agentId,
+                definitionId: agentId,
+                displayName: `Agent ${agentId}`,
+                handle: agentId,
+                selector: `@${agentId}`,
+                defaultSelector: `@${agentId}`,
+              },
+            },
+            endpoints: {
+              [`ep-${agentId}`]: {
+                id: `ep-${agentId}`,
+                agentId,
+                nodeId,
+                harness: "codex",
+                state: "idle",
+              },
+            },
+            conversations: {},
+            messages: {},
+            flights: {},
+            invocations: {},
+            collaborationRecords: {},
+          });
+        }
+        if (url.pathname === "/v1/roster") {
+          return Response.json({ agents: [] });
+        }
+        if (url.pathname === "/v1/aliases") {
+          return Response.json({ bindings: [] });
+        }
+        return Response.json({ error: "not_found" }, { status: 404 });
+      },
+    });
+
+    const brokerA = makeBrokerServer("node-a", "agent-a", seenA);
+    const brokerB = makeBrokerServer("node-b", "agent-b", seenB);
+    const prevBrokerUrl = process.env.OPENSCOUT_BROKER_URL;
+    const prevSocketPath = process.env.OPENSCOUT_BROKER_SOCKET_PATH;
+    const prevSupportDir = process.env.OPENSCOUT_SUPPORT_DIRECTORY;
+    const prevControlHome = process.env.OPENSCOUT_CONTROL_HOME;
+    const isolatedDir = makeTempDir();
+    process.env.OPENSCOUT_BROKER_URL = brokerA.url.toString().replace(/\/$/, "");
+    process.env.OPENSCOUT_BROKER_SOCKET_PATH = "/nonexistent/scout-test-a.sock";
+    process.env.OPENSCOUT_SUPPORT_DIRECTORY = join(isolatedDir, "support");
+    process.env.OPENSCOUT_CONTROL_HOME = join(isolatedDir, "control");
+
+    try {
+      const { searchScoutAgentsForMcp } = await import("./scout-mcp.ts");
+      const results = await searchScoutAgentsForMcp({
+        currentDirectory: isolatedDir,
+        brokerUrl: brokerB.url.toString().replace(/\/$/, ""),
+      });
+
+      expect(results.some((entry) => entry.agentId === "agent-b")).toBe(true);
+      expect(results.some((entry) => entry.agentId === "agent-a")).toBe(false);
+      // Zero requests leaked to process-default broker A.
+      expect(seenA).toEqual([]);
+      // Explicit broker B saw at most 1 snapshot and 1 roster read.
+      expect(seenB.filter((path) => path.startsWith("/v1/snapshot")).length).toBeLessThanOrEqual(1);
+      expect(seenB.filter((path) => path.startsWith("/v1/roster")).length).toBeLessThanOrEqual(1);
+    } finally {
+      if (prevBrokerUrl === undefined) delete process.env.OPENSCOUT_BROKER_URL;
+      else process.env.OPENSCOUT_BROKER_URL = prevBrokerUrl;
+      if (prevSocketPath === undefined) delete process.env.OPENSCOUT_BROKER_SOCKET_PATH;
+      else process.env.OPENSCOUT_BROKER_SOCKET_PATH = prevSocketPath;
+      if (prevSupportDir === undefined) delete process.env.OPENSCOUT_SUPPORT_DIRECTORY;
+      else process.env.OPENSCOUT_SUPPORT_DIRECTORY = prevSupportDir;
+      if (prevControlHome === undefined) delete process.env.OPENSCOUT_CONTROL_HOME;
+      else process.env.OPENSCOUT_CONTROL_HOME = prevControlHome;
+      brokerA.stop(true);
+      brokerB.stop(true);
+    }
+  });
+
+  test("scout_query flights forwards state filter, reports truncated when older backend truncates, and reports agent provenance on fallback", async () => {
+    const seenFilters: Array<{ requesterSessionId?: string; requesterId?: string; state?: string; limit?: number }> = [];
+    const harness = await connectTestServer({
+      profile: "query",
+      sessionId: "sess-caller-1",
+      agentEnv: "agent-caller-1",
+      listFlightsImpl: async (filter) => {
+        seenFilters.push(filter ?? {});
+        if (filter?.state === "failed") {
+          // Simulate an older broker that ignores `state` and returns 1 completed flight out of 250 total.
+          return {
+            totalMatched: 250,
+            flights: [
+              {
+                id: "flt-old-1",
+                invocationId: "inv-old-1",
+                requesterId: "agent-caller-1",
+                targetAgentId: "worker-1",
+                state: "completed",
+                startedAt: 100,
+              },
+            ],
+          };
+        }
+        // Session-scoped list misses `flt-agent-only` so exact flightId lookup falls back to agent scope.
+        return { totalMatched: 0, flights: [] };
+      },
+      getFlightImpl: async (flightId) => {
+        if (flightId === "flt-agent-only") {
+          return {
+            id: "flt-agent-only",
+            invocationId: "inv-agent-only",
+            requesterId: "agent-caller-1",
+            targetAgentId: "worker-1",
+            state: "completed",
+            startedAt: 200,
+          };
+        }
+        return null;
+      },
+    });
+
+    try {
+      const res = await harness.client.callTool({
+        name: "scout_query",
+        arguments: {
+          code: `
+            const filtered = await scout.flights({ state: "failed", limit: 10 });
+            const exact = await scout.flights({ flightId: "flt-agent-only" });
+            return { filtered, exact };
+          `,
+        },
+      });
+      expect(res.isError).not.toBe(true);
+      const val = (res.structuredContent as { value: any }).value;
+
+      // Backend received the state filter.
+      expect(seenFilters.some((f) => f.state === "failed")).toBe(true);
+      // Older backend ignored `state` on a truncated page -> truncated MUST stay true.
+      expect(val.filtered.flights).toEqual([]);
+      expect(val.filtered.truncated).toBe(true);
+
+      // Exact flightId fallback resolved via agent ownership -> must report agent provenance, not session.
+      expect(val.exact.ownerScope).toBe("agent");
+      expect(val.exact.ownerId).toBe("agent-caller-1");
+      expect(val.exact.flights.map((f: any) => f.id)).toEqual(["flt-agent-only"]);
+    } finally {
+      await harness.close();
+    }
   });
 });

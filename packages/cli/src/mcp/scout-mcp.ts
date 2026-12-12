@@ -5,6 +5,7 @@ import { claimedSessionHarness, claimedSessionId, directoryAgentSenderId, isOper
 import { createHash, randomUUID } from "node:crypto";
 import { parseRosterAddress, REPLY_POINTS_CAPABILITY, REPLY_POINT_LIMITS, REPLY_POINT_STANCES, resolveRuntimeProfileFromTo, validateTaskAsk, validateTaskReply, WORK_PLAN_MODES, type AgentRosterTag, type ScoutTaskReply, type WorkPlanSpec, type WorkRunSummary, type WorkStartResponse } from "@openscout/protocol";
 import { formatScoutBrokerUnreachableMessage, requestScoutBrokerJson } from "@openscout/runtime/client";
+import { resolveBrokerSocketPathForBaseUrl } from "@openscout/runtime/daemon";
 import { readTaskImage } from "../cli/task-image.ts";
 import { prepareDecision, readDecisionFile } from "../cli/decision-file.ts";
 import { readBrokerDecisions, renderDecisionView } from "../cli/commands/decision.ts";
@@ -815,7 +816,7 @@ type ScoutMcpDependencies = {
   ) => Promise<WorkStartResponse>;
   listFlights?: (
     baseUrl: string,
-    filter?: { requesterSessionId?: string; requesterId?: string; limit?: number },
+    filter?: { requesterSessionId?: string; requesterId?: string; state?: string; limit?: number },
   ) => Promise<{ flights: ScoutFlightRecord[]; totalMatched?: number }>;
   readProviderUsage?: (options: { refresh?: boolean }) => Promise<ProviderUsageReport>;
   providerQuotaWatchStorePath?: string;
@@ -3078,23 +3079,42 @@ function exactCandidateMatches(
   ].some((value) => normalizeSearchValue(value) === normalizedQuery);
 }
 
-async function loadScoutAgentDirectory(
+async function loadScoutAgentDirectoryWithRoster(
   currentDirectory: string,
   brokerUrl?: string,
-): Promise<InternalAgentDirectoryEntry[]> {
-  const broker = await loadScoutBrokerContext(brokerUrl);
+  options: { includeRoster?: boolean } = {},
+): Promise<{ entries: InternalAgentDirectoryEntry[]; rosterTags: Map<string, AgentRosterTag> }> {
+  const effectiveBrokerUrl = brokerUrl ?? resolveScoutBrokerUrl();
+  const includeRoster = options.includeRoster !== false;
+  const [broker, setup, rosterTags] = await Promise.all([
+    loadScoutBrokerContext(effectiveBrokerUrl),
+    loadResolvedRelayAgents({ currentDirectory }),
+    includeRoster
+      ? loadRosterTagsForMcp(effectiveBrokerUrl)
+      : Promise.resolve(new Map<string, AgentRosterTag>()),
+  ]);
   if (!broker) {
-    throw new Error(formatScoutBrokerUnreachableMessage(brokerUrl ?? resolveScoutBrokerUrl()));
+    throw new Error(formatScoutBrokerUnreachableMessage(effectiveBrokerUrl));
   }
 
-  const [setup, whoEntries] = await Promise.all([
-    loadResolvedRelayAgents({ currentDirectory }),
-    listScoutAgents({ currentDirectory }),
-  ]);
+  const whoEntries = await listScoutAgents({
+    currentDirectory,
+    brokerUrl: effectiveBrokerUrl,
+    broker,
+    setup,
+    rosterTags: includeRoster ? rosterTags : undefined,
+  });
 
   const whoByAgentId = new Map(
     whoEntries.map((entry) => [entry.agentId, entry]),
   );
+  const endpointsByAgent = new Map<string, Array<(typeof broker.snapshot.endpoints)[string]>>();
+  for (const endpoint of Object.values(broker.snapshot.endpoints ?? {})) {
+    if (!endpoint.agentId) continue;
+    const list = endpointsByAgent.get(endpoint.agentId);
+    if (list) list.push(endpoint);
+    else endpointsByAgent.set(endpoint.agentId, [endpoint]);
+  }
   const directory = new Map<string, InternalAgentDirectoryEntry>();
 
   const upsert = (entry: InternalAgentDirectoryEntry) => {
@@ -3163,9 +3183,7 @@ async function loadScoutAgentDirectory(
     if (agent.id === "operator") continue;
     if (isBuiltInDirectoryAgent(agent)) continue;
 
-    const endpoints = Object.values(broker.snapshot.endpoints ?? {}).filter(
-      (endpoint) => endpoint.agentId === agent.id,
-    );
+    const endpoints = endpointsByAgent.get(agent.id) ?? [];
     const preferredEndpoint = choosePreferredEndpoint(endpoints);
     const whoEntry = whoByAgentId.get(agent.id);
     const state = normalizeSearchableAgentState(
@@ -3201,16 +3219,17 @@ async function loadScoutAgentDirectory(
     });
   }
 
-  return [...directory.values()].sort((left, right) => {
+  const entries = [...directory.values()].sort((left, right) => {
     const stateDelta = rankState(right.state) - rankState(left.state);
     if (stateDelta !== 0) return stateDelta;
     return left.displayName.localeCompare(right.displayName);
   });
+  return { entries, rosterTags };
 }
 
 /** Roster tags by agent id; empty when the broker has no roster. */
-async function loadRosterTagsForMcp(): Promise<Map<string, AgentRosterTag>> {
-  return loadScoutRosterTags(resolveScoutBrokerUrl()).catch(() => new Map<string, AgentRosterTag>());
+async function loadRosterTagsForMcp(brokerUrl?: string): Promise<Map<string, AgentRosterTag>> {
+  return loadScoutRosterTags(brokerUrl ?? resolveScoutBrokerUrl()).catch(() => new Map<string, AgentRosterTag>());
 }
 
 /** The agent a roster code (`OS-003`, `os003`, `003`) names, or null. Never a guess. */
@@ -3242,10 +3261,11 @@ export async function searchScoutAgentsForMcp(input: {
     console.error(`searchScoutAgentsForMcp ${label} ${Math.round(performance.now() - mark)}ms`);
     mark = performance.now();
   };
-  const [entries, rosterTags] = await Promise.all([
-    loadScoutAgentDirectory(input.currentDirectory, input.brokerUrl),
-    loadRosterTagsForMcp(),
-  ]);
+  const { entries, rosterTags } = await loadScoutAgentDirectoryWithRoster(
+    input.currentDirectory,
+    input.brokerUrl,
+    { includeRoster: true },
+  );
   lap("load");
   const directory = buildAgentCandidateDirectory(entries);
   const candidates = directory.candidates;
@@ -3291,16 +3311,18 @@ export async function searchScoutAgentsForMcp(input: {
 export async function resolveScoutAgentForMcp(input: {
   label: string;
   currentDirectory: string;
+  brokerUrl?: string;
 }): Promise<ScoutMcpResolveResult> {
   const rawLabel = input.label.trim();
   if (!rawLabel) {
     return { kind: "unresolved", candidate: null, candidates: [] };
   }
 
-  const [entries, rosterTags] = await Promise.all([
-    loadScoutAgentDirectory(input.currentDirectory),
-    parseRosterAddress(rawLabel) ? loadRosterTagsForMcp() : Promise.resolve(new Map<string, AgentRosterTag>()),
-  ]);
+  const { entries, rosterTags } = await loadScoutAgentDirectoryWithRoster(
+    input.currentDirectory,
+    input.brokerUrl,
+    { includeRoster: Boolean(parseRosterAddress(rawLabel)) },
+  );
   const directory = buildAgentCandidateDirectory(entries);
   const candidates = directory.candidates;
   const rosterAgentId = rosterAgentIdFor(rawLabel, rosterTags);
@@ -8286,32 +8308,39 @@ export function createScoutMcpServer(options: {
       const fetchScopedBrokerFlights = async (filter: {
         requesterSessionId?: string;
         requesterId?: string;
+        state?: string;
         limit?: number;
       }): Promise<{ flights: ScoutFlightRecord[]; totalMatched?: number }> => {
         if (deps.listFlights) {
           return deps.listFlights(brokerUrl, filter);
         }
-        const endpoint = new URL("/v1/flights", brokerUrl);
+        const params = new URLSearchParams();
         if (filter.requesterSessionId) {
-          endpoint.searchParams.set("requesterSessionId", filter.requesterSessionId);
+          params.set("requesterSessionId", filter.requesterSessionId);
         } else if (filter.requesterId) {
-          endpoint.searchParams.set("requesterId", filter.requesterId);
+          params.set("requesterId", filter.requesterId);
+        }
+        if (filter.state) {
+          params.set("state", filter.state);
         }
         if (filter.limit !== undefined) {
-          endpoint.searchParams.set("limit", String(filter.limit));
+          params.set("limit", String(filter.limit));
         }
-        const response = await fetch(endpoint, {
-          headers: { accept: "application/json" },
-          signal: AbortSignal.timeout(10_000),
-        });
-        if (!response.ok) {
-          throw new Error(`HTTP ${response.status} from ${endpoint.pathname}`);
-        }
-        const payload = await response.json() as { flights?: ScoutFlightRecord[]; totalMatched?: number };
-        const flights = Array.isArray(payload.flights) ? payload.flights : [];
+        const query = params.toString();
+        const path = query ? `/v1/flights?${query}` : "/v1/flights";
+        const payload = await requestScoutBrokerJson<{ flights?: ScoutFlightRecord[]; totalMatched?: number }>(
+          brokerUrl,
+          path,
+          {
+            signal: AbortSignal.timeout(10_000),
+            socketPath: requestEnv.OPENSCOUT_BROKER_SOCKET_PATH?.trim()
+              || resolveBrokerSocketPathForBaseUrl(brokerUrl),
+          },
+        );
+        const flights = Array.isArray(payload?.flights) ? payload.flights : [];
         return {
           flights,
-          ...(typeof payload.totalMatched === "number" ? { totalMatched: payload.totalMatched } : {}),
+          ...(typeof payload?.totalMatched === "number" ? { totalMatched: payload.totalMatched } : {}),
         };
       };
 
@@ -8404,11 +8433,11 @@ export function createScoutMcpServer(options: {
               return { ownerId, ownerScope, totalMatched: 0, truncated: false, flights: [] };
             }
             if (opts.state && flight.state !== opts.state) {
-              return { ownerId, ownerScope, totalMatched: 0, truncated: false, flights: [] };
+              return { ownerId: explicitAgentId, ownerScope: "agent" as const, totalMatched: 0, truncated: false, flights: [] };
             }
             return {
-              ownerId,
-              ownerScope,
+              ownerId: explicitAgentId,
+              ownerScope: "agent" as const,
               totalMatched: 1,
               truncated: false,
               flights: [projectFlight(flight)],
@@ -8421,11 +8450,13 @@ export function createScoutMcpServer(options: {
             if (ownerScope === "session" && explicitSessionId) {
               scopedResult = await fetchScopedBrokerFlights({
                 requesterSessionId: explicitSessionId,
+                ...(opts?.state ? { state: opts.state } : {}),
                 limit: 200,
               });
             } else {
               scopedResult = await fetchScopedBrokerFlights({
                 requesterId: explicitAgentId!,
+                ...(opts?.state ? { state: opts.state } : {}),
                 limit: 200,
               });
             }
@@ -8436,18 +8467,24 @@ export function createScoutMcpServer(options: {
             );
           }
 
+          const backendTotal = typeof scopedResult.totalMatched === "number"
+            ? scopedResult.totalMatched
+            : scopedResult.flights.length;
+          const backendTruncated = backendTotal > scopedResult.flights.length;
           const sorted = scopedResult.flights
             .filter((flight) => !opts?.state || flight.state === opts.state)
             .sort((a, b) => (b.startedAt ?? 0) - (a.startedAt ?? 0));
           const sliced = sorted.slice(0, limit);
-          const totalMatched = !opts?.state && typeof scopedResult.totalMatched === "number"
-            ? Math.max(scopedResult.totalMatched, sorted.length)
-            : sorted.length;
+          const backendIgnoredState = Boolean(opts?.state)
+            && scopedResult.flights.some((flight) => flight.state !== opts.state);
+          const totalMatched = backendIgnoredState
+            ? sorted.length
+            : Math.max(backendTotal, sorted.length);
           return {
             ownerId,
             ownerScope,
             totalMatched,
-            truncated: totalMatched > sliced.length,
+            truncated: totalMatched > sliced.length || (backendIgnoredState && backendTruncated),
             flights: sliced.map(projectFlight),
           };
         },
