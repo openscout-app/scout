@@ -1838,18 +1838,83 @@ test("the flight list returns unfinished flights from peek and never scans a sna
   h.deps.runtime.peek = () => ({ endpoints: {}, flights });
   const listed = await requestRouter(h, "GET", "/v1/flights?active=1");
   expect(listed.response.status).toBe(200);
+  expect((listed.body as { flights: Array<{ id: string }>; stateFiltered: boolean }).stateFiltered).toBe(false);
   expect((listed.body as { flights: Array<{ id: string }> }).flights.map(item => item.id).sort()).toEqual(["queued", "running", "waiting"]);
+  const activeRunning = await requestRouter(h, "GET", "/v1/flights?active=1&state=running");
+  expect(activeRunning.response.status).toBe(200);
+  expect(activeRunning.body).toMatchObject({ stateFiltered: true, flights: [{ id: "running", state: "running" }] });
   const byRequester = await requestRouter(h, "GET", "/v1/flights?requesterId=operator&limit=3");
   expect(byRequester.response.status).toBe(200);
   expect((byRequester.body as { flights: Array<{ id: string }>; totalMatched: number }).totalMatched).toBe(5);
   expect((byRequester.body as { flights: Array<{ id: string }> }).flights).toHaveLength(3);
   const byOther = await requestRouter(h, "GET", "/v1/flights?requesterId=nobody");
   expect(byOther.response.status).toBe(200);
-  expect(byOther.body).toEqual({ flights: [], totalMatched: 0 });
+  expect(byOther.body).toEqual({ flights: [], totalMatched: 0, stateFiltered: false });
+  const byState = await requestRouter(h, "GET", "/v1/flights?requesterId=operator&state=failed&limit=2");
+  expect(byState.response.status).toBe(200);
+  expect(byState.body).toMatchObject({ totalMatched: 1, stateFiltered: true, flights: [{ id: "failed", state: "failed" }] });
+  const badState = await requestRouter(h, "GET", "/v1/flights?requesterId=operator&state=bogus");
+  expect(badState.response.status).toBe(400);
+  expect((badState.body as { error: string }).error).toBe("invalid_flight_state");
   // Only the bounded list is served; history is read one flight at a time.
   expect((await requestRouter(h, "GET", "/v1/flights")).response.status).toBe(400);
   h.deps.runtime.peek = () => ({ endpoints: {} });
   expect((await requestRouter(h, "GET", "/v1/flights?active=1")).response.status).toBe(503);
+});
+
+test("GET /v1/flights filters by state before slicing limit across >200 origin-scoped flights", async () => {
+  const flights: Record<string, any> = {};
+  const knownInvocations = new Map<string, any>();
+  for (let i = 0; i < 215; i += 1) {
+    const invId = `inv-many-${i}`;
+    const fltId = `flt-many-${i}`;
+    // First 210 newest flights are completed; oldest 5 are failed.
+    const state = i < 5 ? "failed" : "completed";
+    knownInvocations.set(invId, {
+      id: invId,
+      requesterId: "caller-1",
+      requesterNodeId: "node-1",
+      targetAgentId: "worker-1",
+      action: "consult",
+      task: `task ${i}`,
+      createdAt: 1_700_000_000_000 + i * 1000,
+      origin: { sessionAddress: "session:codex:sess-origin-215" },
+    });
+    flights[fltId] = {
+      id: fltId,
+      invocationId: invId,
+      requesterId: "caller-1",
+      targetAgentId: "worker-1",
+      state,
+      startedAt: 1_700_000_000_000 + i * 1000,
+    };
+  }
+  const h = createHarness({ knownInvocations });
+  h.deps.runtime.peek = () => ({ endpoints: {}, flights });
+  h.deps.runtime.flightForInvocation = (invId: string) =>
+    Object.values(flights).find((f) => f.invocationId === invId);
+
+  const failedBySession = await requestRouter(
+    h,
+    "GET",
+    "/v1/flights?requesterSessionId=sess-origin-215&state=failed&limit=3",
+  );
+  expect(failedBySession.response.status).toBe(200);
+  const failedBody = failedBySession.body as { flights: Array<{ id: string; state: string }>; totalMatched: number };
+  expect(failedBody.totalMatched).toBe(5);
+  expect(failedBody.flights).toHaveLength(3);
+  expect(failedBody.flights.every((f) => f.state === "failed")).toBe(true);
+
+  const failedByRequester = await requestRouter(
+    h,
+    "GET",
+    "/v1/flights?requesterId=caller-1&state=failed&limit=3",
+  );
+  expect(failedByRequester.response.status).toBe(200);
+  const reqBody = failedByRequester.body as { flights: Array<{ id: string; state: string }>; totalMatched: number };
+  expect(reqBody.totalMatched).toBe(5);
+  expect(reqBody.flights).toHaveLength(3);
+  expect(reqBody.flights.every((f) => f.state === "failed")).toBe(true);
 });
 
 test("native owner control is local-only, refuses invalid input and never invokes or discovers a replacement", async () => {

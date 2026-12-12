@@ -821,6 +821,273 @@ export async function requestScoutBrokerJson<T>(
   return value;
 }
 
+export type ScoutBrokerEventStreamOptions = {
+  headers?: Record<string, string>;
+  signal?: AbortSignal;
+  socketPath?: string | null;
+  redirect?: RequestRedirect;
+};
+
+export type ScoutBrokerEventStreamResponse = {
+  ok: boolean;
+  status: number;
+  contentType: string;
+  body: ReadableStream<Uint8Array> | null;
+  close: () => void;
+  trace: ScoutBrokerJsonRequestTrace;
+};
+
+function openBrokerEventStreamOverUnixSocket(
+  socketPath: string,
+  baseUrl: string,
+  path: string,
+  headers: Record<string, string>,
+  signal?: AbortSignal,
+): Promise<ScoutBrokerEventStreamResponse> {
+  return new Promise((resolve, reject) => {
+    if (!existsSync(socketPath)) {
+      reject(Object.assign(new Error(`Scout broker socket does not exist: ${socketPath}`), { code: "ENOENT" }));
+      return;
+    }
+
+    const normalizedBaseUrl = normalizeBaseUrl(baseUrl);
+    const url = new URL(path, normalizedBaseUrl);
+    let settled = false;
+    let closed = false;
+    let incoming: import("node:http").IncomingMessage | null = null;
+
+    const cleanupAbort = () => {
+      signal?.removeEventListener("abort", handleAbort);
+    };
+    const closeStream = () => {
+      if (closed) return;
+      closed = true;
+      cleanupAbort();
+      incoming?.destroy();
+      request.destroy();
+    };
+    const rejectOnce = (error: unknown) => {
+      if (settled) return;
+      settled = true;
+      cleanupAbort();
+      reject(error);
+    };
+
+    const request = httpRequest(
+      {
+        socketPath,
+        path: `${url.pathname}${url.search}`,
+        method: "GET",
+        headers,
+      },
+      (response) => {
+        if (settled) {
+          response.destroy();
+          return;
+        }
+        settled = true;
+        incoming = response;
+        const status = response.statusCode ?? 0;
+        const ok = status >= 200 && status < 300;
+        const rawContentType = response.headers["content-type"];
+        const contentType = Array.isArray(rawContentType)
+          ? rawContentType.join(", ")
+          : (rawContentType ?? "");
+
+        response.pause();
+        const body = new ReadableStream<Uint8Array>({
+          start(controller) {
+            let ended = false;
+            const finish = () => {
+              if (ended) return;
+              ended = true;
+              cleanupAbort();
+              try {
+                controller.close();
+              } catch {
+                // Controller already closed or errored.
+              }
+            };
+            const fail = (error: unknown) => {
+              if (ended) return;
+              ended = true;
+              cleanupAbort();
+              try {
+                controller.error(error);
+              } catch {
+                // Controller already closed or errored.
+              }
+            };
+            response.on("data", (chunk) => {
+              if (ended) return;
+              try {
+                const bytes = chunk instanceof Uint8Array
+                  ? chunk
+                  : new Uint8Array(Buffer.from(chunk));
+                controller.enqueue(bytes);
+                if ((controller.desiredSize ?? 0) <= 0) {
+                  response.pause();
+                }
+              } catch {
+                closeStream();
+              }
+            });
+            response.on("end", finish);
+            response.on("close", finish);
+            response.on("error", fail);
+          },
+          pull() {
+            if (!closed && !response.destroyed && !response.readableEnded) {
+              response.resume();
+            }
+          },
+          cancel() {
+            closeStream();
+          },
+        }, new ByteLengthQueuingStrategy({ highWaterMark: 64 * 1024 }));
+
+        resolve({
+          ok,
+          status,
+          contentType,
+          body,
+          close: closeStream,
+          trace: {
+            transport: "unix_socket",
+            socketPath,
+          },
+        });
+      },
+    );
+
+    const handleAbort = () => {
+      const error = signal?.reason instanceof Error
+        ? signal.reason
+        : Object.assign(new Error("Scout broker stream aborted"), { name: "AbortError" });
+      if (!settled) {
+        rejectOnce(error);
+        request.destroy(error);
+        return;
+      }
+      closed = true;
+      cleanupAbort();
+      incoming?.destroy(error);
+      request.destroy(error);
+    };
+
+    request.on("error", rejectOnce);
+    if (signal) {
+      if (signal.aborted) {
+        handleAbort();
+        return;
+      }
+      signal.addEventListener("abort", handleAbort, { once: true });
+    }
+    request.end();
+  });
+}
+
+async function openBrokerEventStreamOverHttp(
+  baseUrl: string,
+  path: string,
+  headers: Record<string, string>,
+  options: ScoutBrokerEventStreamOptions,
+  trace: ScoutBrokerJsonRequestTrace,
+): Promise<ScoutBrokerEventStreamResponse> {
+  const normalizedBase = normalizeBaseUrl(baseUrl);
+  const transportController = new AbortController();
+  const forwardAbort = () => {
+    if (!transportController.signal.aborted) {
+      transportController.abort(options.signal?.reason);
+    }
+  };
+  const cleanupSignal = () => {
+    options.signal?.removeEventListener("abort", forwardAbort);
+  };
+  if (options.signal) {
+    if (options.signal.aborted) {
+      transportController.abort(options.signal.reason);
+    } else {
+      options.signal.addEventListener("abort", forwardAbort, { once: true });
+    }
+  }
+  let response: Response;
+  try {
+    response = await fetch(new URL(path, normalizedBase), {
+      method: "GET",
+      headers,
+      signal: transportController.signal,
+      redirect: options.redirect ?? "error",
+    });
+  } catch (error) {
+    cleanupSignal();
+    if (isBrokerConnectionRefusedError(error)) {
+      const enriched = new Error(`${formatScoutBrokerUnreachableMessage(normalizedBase)} (ECONNREFUSED)`, { cause: error }) as Error & { code?: string };
+      enriched.code = "ECONNREFUSED";
+      throw enriched;
+    }
+    throw error;
+  }
+  return {
+    ok: response.ok,
+    status: response.status,
+    contentType: response.headers.get("content-type") ?? "",
+    body: response.body,
+    close: () => {
+      cleanupSignal();
+      if (!transportController.signal.aborted) {
+        transportController.abort();
+      }
+      void response.body?.cancel().catch(() => {});
+    },
+    trace,
+  };
+}
+
+export async function openScoutBrokerEventStream(
+  baseUrl: string,
+  path: string,
+  options: ScoutBrokerEventStreamOptions = {},
+): Promise<ScoutBrokerEventStreamResponse> {
+  const signedOptions = await withBrokerAttribution(baseUrl, path, {
+    method: "GET",
+    headers: {
+      accept: "text/event-stream",
+      ...options.headers,
+    },
+    signal: options.signal,
+    socketPath: options.socketPath,
+    redirect: options.redirect,
+  });
+  const headers: Record<string, string> = {
+    accept: "text/event-stream",
+    ...signedOptions.headers,
+  };
+
+  const socketOnly = process.env.OPENSCOUT_BROKER_SOCKET_ONLY === "1";
+  const socketPath = options.socketPath?.trim();
+  if (socketOnly && !socketPath) {
+    throw new Error("Scout broker socket-only request has no socket path");
+  }
+  if (socketPath) {
+    try {
+      return await openBrokerEventStreamOverUnixSocket(socketPath, baseUrl, path, headers, options.signal);
+    } catch (error) {
+      if (socketOnly || !shouldFallbackFromUnixSocket(error)) {
+        throw error;
+      }
+      return openBrokerEventStreamOverHttp(baseUrl, path, headers, options, {
+        transport: "http",
+        socketPath,
+        socketFallbackError: `${socketPath}: ${errorMessage(error)}`,
+      });
+    }
+  }
+  return openBrokerEventStreamOverHttp(baseUrl, path, headers, options, {
+    transport: "http",
+  });
+}
+
 function parsePositiveInt(
   value: string | null | undefined,
   fallback?: number,

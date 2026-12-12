@@ -32,7 +32,7 @@ test("a flight rotated out of the snapshot hot set is still found in durable sto
   const flight = await waitForScoutFlight("http://broker.test", "flt-rotated", { timeoutSeconds: 2 });
 
   expect(flight.state).toBe("completed");
-  expect(paths).toEqual(["/v1/snapshot", "/v1/flights/flt-rotated"]);
+  expect(paths).toEqual(["/v1/flights/flt-rotated"]);
 });
 
 test("a flight missing from both the hot set and storage is still reported as gone", async () => {
@@ -40,4 +40,40 @@ test("a flight missing from both the hot set and storage is still reported as go
 
   await expect(waitForScoutFlight("http://broker.test", "flt-gone", { timeoutSeconds: 2 }))
     .rejects.toThrow("Flight flt-gone is no longer available.");
+});
+
+test("runtime waitForScoutFlight preserves exact-flight semantics by default", async () => {
+  let polls = 0;
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const path = new URL(input instanceof Request ? input.url : String(input)).pathname;
+    if (path === "/v1/flights/flt-orig") {
+      polls += 1;
+      return jsonResponse({
+        flight: {
+          id: "flt-orig",
+          invocationId: "inv-shared",
+          state: polls >= 2 ? "completed" : "running",
+          summary: polls >= 2 ? "original done" : "original running",
+        },
+      });
+    }
+    if (path === "/v1/invocations/inv-shared" || path === "/v1/invocations/inv-shared/stream") {
+      return jsonResponse({
+        flight: {
+          id: "flt-peer",
+          invocationId: "inv-shared",
+          state: "completed",
+          summary: "peer done",
+        },
+      });
+    }
+    return jsonResponse({ error: "unexpected" }, 500);
+  }) as typeof fetch;
+
+  const flight = await waitForScoutFlight("http://broker.test", "flt-orig", {
+    timeoutSeconds: 2,
+    pollIntervalMs: 10,
+  });
+  expect(flight.id).toBe("flt-orig");
+  expect(flight.summary).toBe("original done");
 });

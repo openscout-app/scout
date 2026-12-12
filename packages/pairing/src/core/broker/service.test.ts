@@ -2429,7 +2429,7 @@ describe("waitForScoutFlight", () => {
     globalThis.fetch = (async (input: RequestInfo | URL) => {
       const url = new URL(input instanceof Request ? input.url : String(input));
       requestedPaths.push(`${url.pathname}${url.search}`);
-      return jsonResponse({ flights: {} });
+      return jsonResponse({ error: "flight_not_found" }, 404);
     }) as typeof fetch;
 
     try {
@@ -2438,40 +2438,59 @@ describe("waitForScoutFlight", () => {
       });
       expect(flight.state).toBe("completed");
       expect(flight.summary).toBe("finished long ago");
-      expect(requestedPaths).toEqual(["/v1/snapshot?scope=conversations"]);
+      expect(requestedPaths).toEqual(["/v1/flights/flt-rotated"]);
     } finally {
       closeDb();
     }
   });
 
-  test("keeps polling the broker while the flight is non-terminal", async () => {
+  test("keeps following the broker while the flight is non-terminal and preserves exact-flight defaults", async () => {
     useIsolatedOpenScoutHome();
     const requestedPaths: string[] = [];
-    let polls = 0;
+    let flightPolls = 0;
     globalThis.fetch = (async (input: RequestInfo | URL) => {
       const url = new URL(input instanceof Request ? input.url : String(input));
       requestedPaths.push(`${url.pathname}${url.search}`);
-      polls += 1;
-      return jsonResponse({
-        flights: {
-          "flt-live": {
+      if (url.pathname === "/v1/flights/flt-live") {
+        flightPolls += 1;
+        return jsonResponse({
+          flight: {
             id: "flt-live",
             invocationId: "inv-live",
             requesterId: "operator",
             targetAgentId: "worker-1",
-            state: polls === 1 ? "running" : "completed",
+            state: flightPolls >= 2 ? "completed" : "running",
             startedAt: 1_700_000_000_000,
           },
-        },
-      });
+        });
+      }
+      if (url.pathname === "/v1/invocations/inv-live" || url.pathname === "/v1/invocations/inv-live/stream") {
+        return jsonResponse({
+          invocationId: "inv-live",
+          flight: {
+            id: "flt-peer-should-not-hijack",
+            invocationId: "inv-live",
+            requesterId: "operator",
+            targetAgentId: "worker-2",
+            state: "completed",
+            startedAt: 1_700_000_000_001,
+          },
+        });
+      }
+      return jsonResponse({ error: "unexpected" }, 500);
     }) as typeof fetch;
 
     const flight = await waitForScoutFlight("http://broker.test", "flt-live", {
       timeoutSeconds: 5,
+      pollIntervalMs: 5,
     });
+    expect(flight.id).toBe("flt-live");
     expect(flight.state).toBe("completed");
-    expect(polls).toBe(2);
-    expect(requestedPaths.every((path) => path === "/v1/snapshot?scope=conversations")).toBe(true);
+    expect(flightPolls).toBe(2);
+    expect(requestedPaths).toEqual([
+      "/v1/flights/flt-live",
+      "/v1/flights/flt-live",
+    ]);
   });
 });
 

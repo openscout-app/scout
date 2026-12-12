@@ -91,6 +91,7 @@ export type FlightOriginFilter = {
   requesterSessionId?: string;
   traceId?: string;
   originFlightId?: string;
+  state?: FlightState;
   limit?: number;
 };
 
@@ -230,6 +231,7 @@ export function queryFlightsByOrigin(
   const requesterSessionId = trimmed(filter.requesterSessionId);
   const traceIdFilter = trimmed(filter.traceId);
   const originFlightIdFilter = trimmed(filter.originFlightId);
+  const stateFilter = filter.state;
   const limit = Math.max(1, Math.min(MAX_FLIGHT_QUERY_LIMIT, filter.limit ?? DEFAULT_FLIGHT_QUERY_LIMIT));
 
   const { byInvocationId, allFlights } = allFlightsByInvocation(deps.flights, deps.flightForInvocation);
@@ -260,12 +262,13 @@ export function queryFlightsByOrigin(
   for (const invocation of deps.knownInvocations.values()) {
     if (traceIdFilter && trimmed(invocation.trace?.traceId) !== traceIdFilter) continue;
     if (originFlightIdFilter && trimmed(invocation.origin?.runningFlightId) !== originFlightIdFilter) continue;
+    const flight = byInvocationId.get(invocation.id) ?? deps.flightForInvocation(invocation.id);
     if (requesterSessionId) {
-      const flight = byInvocationId.get(invocation.id) ?? deps.flightForInvocation(invocation.id);
       // Do not include the session's own inbound flight as an outbound flight.
       if (flight && matchingFlightIds.has(flight.id)) continue;
       if (!invocationMatchesOrigin(invocation, requesterSessionId, matchingFlightIds, matchingTraceSpans)) continue;
     }
+    if (stateFilter && (!flight || flight.state !== stateFilter)) continue;
     matchedInvocations.push(invocation);
   }
 

@@ -192,7 +192,10 @@ async function connectTestServer(options: {
   watchStorePath?: string;
   senderId?: string;
   flights?: ScoutFlightRecord[];
-  listFlightsImpl?: (filter?: { requesterSessionId?: string; requesterId?: string; limit?: number }) => Promise<{ flights: ScoutFlightRecord[]; totalMatched?: number }>;
+  listFlightsImpl?: (filter?: { requesterSessionId?: string; requesterId?: string; state?: string; limit?: number }) => Promise<{ flights: ScoutFlightRecord[]; totalMatched?: number; stateFiltered?: boolean }>;
+  useRealListFlights?: boolean;
+  brokerUrl?: string;
+  brokerSocketPath?: string;
   getFlightImpl?: (flightId: string) => Promise<ScoutFlightRecord | null>;
   searchAgentsDelayMs?: number;
   onSearchAgentsBrokerUrl?: (brokerUrl: string | undefined) => void;
@@ -219,12 +222,13 @@ async function connectTestServer(options: {
       ...(sessionId ? { OPENSCOUT_SESSION_ID: sessionId } : {}),
       ...(agentEnv ? { OPENSCOUT_AGENT: agentEnv } : {}),
       ...(options.managedAgentFlag ? { OPENSCOUT_MANAGED_AGENT: options.managedAgentFlag } : {}),
+      ...(options.brokerSocketPath ? { OPENSCOUT_BROKER_SOCKET_PATH: options.brokerSocketPath } : {}),
       OPENSCOUT_HARNESS: "claude",
       OPENSCOUT_PROVIDER: "claude",
       OPENSCOUT_MCP_ENABLE_NOTIFICATIONS: "1",
     },
     dependencies: {
-      resolveBrokerUrl: () => "http://127.0.0.1:43110",
+      resolveBrokerUrl: () => options.brokerUrl ?? "http://127.0.0.1:43110",
       resolveSenderId: async () => senderId,
       getLocalNode: async () => ({ id: "node-local", name: "local", hostName: "local" }),
       loadMeshOverview: async () => {
@@ -267,20 +271,24 @@ async function connectTestServer(options: {
         options.getFlightImpl
           ? options.getFlightImpl(flightId)
           : flights.find((f) => f.id === flightId) ?? null,
-      listFlights: async (_brokerUrl, filter) => {
-        if (options.listFlightsImpl) return options.listFlightsImpl(filter);
-        const filtered = flights.filter((f) => {
-          if (filter?.requesterSessionId) {
-            const reqSession = typeof f.metadata?.requesterSessionId === "string" ? f.metadata.requesterSessionId : "";
-            return reqSession === filter.requesterSessionId;
-          }
-          if (filter?.requesterId) {
-            return f.requesterId === filter.requesterId;
-          }
-          return false;
-        });
-        return { flights: filtered, totalMatched: filtered.length };
-      },
+      ...(options.useRealListFlights
+        ? {}
+        : {
+            listFlights: async (_brokerUrl: string, filter?: { requesterSessionId?: string; requesterId?: string; state?: string; limit?: number }) => {
+              if (options.listFlightsImpl) return options.listFlightsImpl(filter);
+              const filtered = flights.filter((f) => {
+                if (filter?.requesterSessionId) {
+                  const reqSession = typeof f.metadata?.requesterSessionId === "string" ? f.metadata.requesterSessionId : "";
+                  return reqSession === filter.requesterSessionId;
+                }
+                if (filter?.requesterId) {
+                  return f.requesterId === filter.requesterId;
+                }
+                return false;
+              });
+              return { flights: filtered, totalMatched: filtered.length };
+            },
+          }),
       readProviderUsage: async (readOpts) => {
         if (readOpts.refresh) options.onRefreshRequested?.();
         return makeUsageReport(claudeRem, codexRem);
@@ -1379,5 +1387,323 @@ describe("providers and scout_query MCP tools", () => {
     expect(computer).toBe(SCOUT_COMPUTER_MCP_INSTRUCTIONS);
 
     expect(buildScoutMcpInstructions(() => false, { env: {} })).toBe("");
+  });
+
+  test("searchScoutAgentsForMcp with explicit brokerUrl sends zero traffic to the process-default broker and avoids duplicate snapshot/roster loads", async () => {
+    const seenA: string[] = [];
+    const seenB: string[] = [];
+    const makeBrokerServer = (nodeId: string, agentId: string, seen: string[]) => Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch(req) {
+        const url = new URL(req.url);
+        seen.push(`${url.pathname}${url.search}`);
+        if (url.pathname === "/health") {
+          return Response.json({ ok: true, nodeId, counts: { nodes: 1, actors: 1, agents: 1, conversations: 0, messages: 0, flights: 0, collaborationRecords: 0 } });
+        }
+        if (url.pathname === "/v1/node") {
+          return Response.json({ id: nodeId, name: nodeId, hostName: nodeId });
+        }
+        if (url.pathname === "/v1/snapshot") {
+          return Response.json({
+            nodes: { [nodeId]: { id: nodeId, name: nodeId, hostName: nodeId } },
+            actors: {},
+            agents: {
+              [agentId]: {
+                id: agentId,
+                definitionId: agentId,
+                displayName: `Agent ${agentId}`,
+                handle: agentId,
+                selector: `@${agentId}`,
+                defaultSelector: `@${agentId}`,
+              },
+            },
+            endpoints: {
+              [`ep-${agentId}`]: {
+                id: `ep-${agentId}`,
+                agentId,
+                nodeId,
+                harness: "codex",
+                state: "idle",
+              },
+            },
+            conversations: {},
+            messages: {},
+            flights: {},
+            invocations: {},
+            collaborationRecords: {},
+          });
+        }
+        if (url.pathname === "/v1/roster") {
+          return Response.json({ agents: [] });
+        }
+        if (url.pathname === "/v1/aliases") {
+          return Response.json({ bindings: [] });
+        }
+        return Response.json({ error: "not_found" }, { status: 404 });
+      },
+    });
+
+    const brokerA = makeBrokerServer("node-a", "agent-a", seenA);
+    const brokerB = makeBrokerServer("node-b", "agent-b", seenB);
+    const prevBrokerUrl = process.env.OPENSCOUT_BROKER_URL;
+    const prevSocketPath = process.env.OPENSCOUT_BROKER_SOCKET_PATH;
+    const prevSupportDir = process.env.OPENSCOUT_SUPPORT_DIRECTORY;
+    const prevControlHome = process.env.OPENSCOUT_CONTROL_HOME;
+    const isolatedDir = makeTempDir();
+    process.env.OPENSCOUT_BROKER_URL = brokerA.url.toString().replace(/\/$/, "");
+    process.env.OPENSCOUT_BROKER_SOCKET_PATH = "/nonexistent/scout-test-a.sock";
+    process.env.OPENSCOUT_SUPPORT_DIRECTORY = join(isolatedDir, "support");
+    process.env.OPENSCOUT_CONTROL_HOME = join(isolatedDir, "control");
+
+    try {
+      const { searchScoutAgentsForMcp } = await import("./scout-mcp.ts");
+      const results = await searchScoutAgentsForMcp({
+        currentDirectory: isolatedDir,
+        brokerUrl: brokerB.url.toString().replace(/\/$/, ""),
+      });
+
+      expect(results.some((entry) => entry.agentId === "agent-b")).toBe(true);
+      expect(results.some((entry) => entry.agentId === "agent-a")).toBe(false);
+      // Zero requests leaked to process-default broker A.
+      expect(seenA).toEqual([]);
+      // Explicit broker B saw at most 1 snapshot and 1 roster read.
+      expect(seenB.filter((path) => path.startsWith("/v1/snapshot")).length).toBeLessThanOrEqual(1);
+      expect(seenB.filter((path) => path.startsWith("/v1/roster")).length).toBeLessThanOrEqual(1);
+    } finally {
+      if (prevBrokerUrl === undefined) delete process.env.OPENSCOUT_BROKER_URL;
+      else process.env.OPENSCOUT_BROKER_URL = prevBrokerUrl;
+      if (prevSocketPath === undefined) delete process.env.OPENSCOUT_BROKER_SOCKET_PATH;
+      else process.env.OPENSCOUT_BROKER_SOCKET_PATH = prevSocketPath;
+      if (prevSupportDir === undefined) delete process.env.OPENSCOUT_SUPPORT_DIRECTORY;
+      else process.env.OPENSCOUT_SUPPORT_DIRECTORY = prevSupportDir;
+      if (prevControlHome === undefined) delete process.env.OPENSCOUT_CONTROL_HOME;
+      else process.env.OPENSCOUT_CONTROL_HOME = prevControlHome;
+      brokerA.stop(true);
+      brokerB.stop(true);
+    }
+  });
+
+  test("scout_query flights forwards state filter, reports truncated when older backend truncates, and reports agent provenance on fallback", async () => {
+    const seenFilters: Array<{ requesterSessionId?: string; requesterId?: string; state?: string; limit?: number }> = [];
+    const harness = await connectTestServer({
+      profile: "query",
+      sessionId: "sess-caller-1",
+      agentEnv: "agent-caller-1",
+      listFlightsImpl: async (filter) => {
+        seenFilters.push(filter ?? {});
+        if (filter?.state === "failed") {
+          // Simulate an older broker that ignores `state` and returns 1 completed flight out of 250 total.
+          return {
+            totalMatched: 250,
+            flights: [
+              {
+                id: "flt-old-1",
+                invocationId: "inv-old-1",
+                requesterId: "agent-caller-1",
+                targetAgentId: "worker-1",
+                state: "completed",
+                startedAt: 100,
+              },
+            ],
+          };
+        }
+        // Session-scoped list misses `flt-agent-only` so exact flightId lookup falls back to agent scope.
+        return { totalMatched: 0, flights: [] };
+      },
+      getFlightImpl: async (flightId) => {
+        if (flightId === "flt-agent-only") {
+          return {
+            id: "flt-agent-only",
+            invocationId: "inv-agent-only",
+            requesterId: "agent-caller-1",
+            targetAgentId: "worker-1",
+            state: "completed",
+            startedAt: 200,
+          };
+        }
+        return null;
+      },
+    });
+
+    try {
+      const res = await harness.client.callTool({
+        name: "scout_query",
+        arguments: {
+          code: `
+            const filtered = await scout.flights({ state: "failed", limit: 10 });
+            const exact = await scout.flights({ flightId: "flt-agent-only" });
+            return { filtered, exact };
+          `,
+        },
+      });
+      expect(res.isError).not.toBe(true);
+      const val = (res.structuredContent as { value: any }).value;
+
+      // Backend received the state filter.
+      expect(seenFilters.some((f) => f.state === "failed")).toBe(true);
+      // Older backend ignored `state` on a truncated page -> truncated MUST stay true.
+      expect(val.filtered.flights).toEqual([]);
+      expect(val.filtered.truncated).toBe(true);
+
+      // Exact flightId fallback resolved via agent ownership -> must report agent provenance, not session.
+      expect(val.exact.ownerScope).toBe("agent");
+      expect(val.exact.ownerId).toBe("agent-caller-1");
+      expect(val.exact.flights.map((f: any) => f.id)).toEqual(["flt-agent-only"]);
+    } finally {
+      await harness.close();
+    }
+  });
+
+  test("scout_query flights never inflates legacy unfiltered totalMatched and never routes an explicit HTTP broker over a stale UDS socket", async () => {
+    // 1. Legacy broker without stateFiltered: true returns 200 failed flights out of 250 unfiltered total.
+    const legacyFlights: ScoutFlightRecord[] = Array.from({ length: 200 }, (_, i) => ({
+      id: `flt-failed-${i}`,
+      invocationId: `inv-failed-${i}`,
+      requesterId: "agent-caller-legacy",
+      targetAgentId: "worker-1",
+      state: "failed",
+      startedAt: 1_000 + i,
+    }));
+    const legacyHarness = await connectTestServer({
+      profile: "query",
+      agentEnv: "agent-caller-legacy",
+      listFlightsImpl: async () => ({
+        flights: legacyFlights,
+        totalMatched: 250,
+      }),
+    });
+    try {
+      const res = await legacyHarness.client.callTool({
+        name: "scout_query",
+        arguments: { code: `return await scout.flights({ state: "failed", limit: 10 });` },
+      });
+      expect(res.isError).not.toBe(true);
+      const val = (res.structuredContent as { value: any }).value;
+      // Must NOT report 250 (unfiltered total); must report observed 200 + truncated: true.
+      expect(val.totalMatched).toBe(200);
+      expect(val.truncated).toBe(true);
+    } finally {
+      await legacyHarness.close();
+    }
+
+    // 1b. Legacy broker with exact 200 records (totalMatched === 200) and 1 match is NOT truncated.
+    const exactPageFlights: ScoutFlightRecord[] = Array.from({ length: 200 }, (_, i) => ({
+      id: `flt-exact-${i}`,
+      invocationId: `inv-exact-${i}`,
+      requesterId: "agent-caller-legacy",
+      targetAgentId: "worker-1",
+      state: i === 0 ? "failed" : "completed",
+      startedAt: 2_000 + i,
+    }));
+    const exactLegacyHarness = await connectTestServer({
+      profile: "query",
+      agentEnv: "agent-caller-legacy",
+      listFlightsImpl: async () => ({
+        flights: exactPageFlights,
+        totalMatched: 200,
+      }),
+    });
+    try {
+      const res = await exactLegacyHarness.client.callTool({
+        name: "scout_query",
+        arguments: { code: `return await scout.flights({ state: "failed", limit: 10 });` },
+      });
+      expect(res.isError).not.toBe(true);
+      const val = (res.structuredContent as { value: any }).value;
+      expect(val.totalMatched).toBe(1);
+      expect(val.truncated).toBe(false);
+    } finally {
+      await exactLegacyHarness.close();
+    }
+
+    // 2. Live UDS broker A in env MUST NOT hijack requests destined for explicit HTTP broker B
+    // (both when B is not process-default AND when B IS process-default while requestEnv carries A's socket).
+    const { createServer } = await import("node:http");
+    const udsDir = makeTempDir();
+    const socketPathA = join(udsDir, "broker-a.sock");
+    let brokerAHits = 0;
+    let brokerBHits = 0;
+    const brokerA = createServer((_req, res) => {
+      brokerAHits += 1;
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({
+        flights: [{ id: "flt-from-a", invocationId: "inv-a", requesterId: "agent-uds-test", targetAgentId: "worker", state: "running", startedAt: 10 }],
+        totalMatched: 1,
+        stateFiltered: false,
+      }));
+    });
+    await new Promise<void>((resolve) => brokerA.listen(socketPathA, resolve));
+    const brokerB = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch() {
+        brokerBHits += 1;
+        return Response.json({
+          flights: [{ id: "flt-from-b", invocationId: "inv-b", requesterId: "agent-uds-test", targetAgentId: "worker", state: "running", startedAt: 20 }],
+          totalMatched: 1,
+          stateFiltered: false,
+        });
+      },
+    });
+
+    const prevSocket = process.env.OPENSCOUT_BROKER_SOCKET_PATH;
+    const prevUrl = process.env.OPENSCOUT_BROKER_URL;
+    const brokerBUrl = brokerB.url.toString().replace(/\/$/, "");
+    process.env.OPENSCOUT_BROKER_SOCKET_PATH = socketPathA;
+    process.env.OPENSCOUT_BROKER_URL = "http://127.0.0.1:43110";
+    try {
+      const explicitBrokerHarness = await connectTestServer({
+        profile: "query",
+        agentEnv: "agent-uds-test",
+        brokerUrl: brokerBUrl,
+        brokerSocketPath: socketPathA,
+        useRealListFlights: true,
+      });
+      try {
+        const res = await explicitBrokerHarness.client.callTool({
+          name: "scout_query",
+          arguments: { code: `return await scout.flights();` },
+        });
+        expect(res.isError).not.toBe(true);
+        const val = (res.structuredContent as { value: any }).value;
+        expect(brokerAHits).toBe(0);
+        expect(brokerBHits).toBe(1);
+        expect(val.flights.map((f: any) => f.id)).toEqual(["flt-from-b"]);
+      } finally {
+        await explicitBrokerHarness.close();
+      }
+
+      // Inverse config: broker B is process-default (no socket for B), while requestEnv carries broker A's live UDS.
+      process.env.OPENSCOUT_BROKER_URL = brokerBUrl;
+      process.env.OPENSCOUT_BROKER_SOCKET_PATH = join(udsDir, "missing-b.sock");
+      const inverseBrokerHarness = await connectTestServer({
+        profile: "query",
+        agentEnv: "agent-uds-test",
+        brokerUrl: brokerBUrl,
+        brokerSocketPath: socketPathA,
+        useRealListFlights: true,
+      });
+      try {
+        const res = await inverseBrokerHarness.client.callTool({
+          name: "scout_query",
+          arguments: { code: `return await scout.flights();` },
+        });
+        expect(res.isError).not.toBe(true);
+        const val = (res.structuredContent as { value: any }).value;
+        expect(brokerAHits).toBe(0);
+        expect(brokerBHits).toBe(2);
+        expect(val.flights.map((f: any) => f.id)).toEqual(["flt-from-b"]);
+      } finally {
+        await inverseBrokerHarness.close();
+      }
+    } finally {
+      if (prevSocket === undefined) delete process.env.OPENSCOUT_BROKER_SOCKET_PATH;
+      else process.env.OPENSCOUT_BROKER_SOCKET_PATH = prevSocket;
+      if (prevUrl === undefined) delete process.env.OPENSCOUT_BROKER_URL;
+      else process.env.OPENSCOUT_BROKER_URL = prevUrl;
+      brokerB.stop(true);
+      await new Promise<void>((resolve) => brokerA.close(() => resolve()));
+    }
   });
 });

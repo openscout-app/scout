@@ -1,4 +1,5 @@
 export * from "../broker-api.js";
+export * from "../broker-flight-wait.js";
 export * from "../delivery-client.js";
 export * from "../web-full-client.js";
 export * from "../broker-trpc-router.js";

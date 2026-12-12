@@ -57,6 +57,7 @@ import {
   requestScoutBrokerJson,
   ScoutBrokerHttpError,
 } from "./broker-api.js";
+import { waitForBrokerFlight } from "./broker-flight-wait.js";
 import { resolveOpenScoutSupportPaths } from "./support-paths.js";
 import {
   resolveScoutBrokerControlUrl,
@@ -1597,78 +1598,23 @@ export async function askScoutQuestion(input: {
   };
 }
 
-async function loadBrokerFlight(baseUrl: string, flightId: string): Promise<ScoutFlightRecord | null> {
-  const snapshot = await brokerReadJson<{
-    flights?: Record<string, ScoutFlightRecord>;
-  }>(baseUrl, "/v1/snapshot");
-  const hot = snapshot.flights?.[flightId];
-  if (hot) return hot;
-  // History rotation evicts terminal flights from the snapshot hot set, often
-  // within the hour. The exact flight read is served from durable storage, so
-  // a finished flight is still found instead of "no longer available".
-  try {
-    const stored = await brokerReadJson<{ flight?: ScoutFlightRecord }>(
-      baseUrl,
-      `/v1/flights/${encodeURIComponent(flightId)}`,
-    );
-    return stored.flight?.id === flightId ? stored.flight : null;
-  } catch (error) {
-    if (error instanceof ScoutBrokerHttpError && error.status === 404) return null;
-    throw error;
-  }
-}
-
 export async function waitForScoutFlight(
   baseUrl: string,
   flightId: string,
   options: {
     timeoutSeconds?: number;
+    pollIntervalMs?: number;
+    signal?: AbortSignal;
+    invocationId?: string;
+    exactFlight?: boolean;
     waitUntil?: "acknowledged" | "completed";
     onUpdate?: (flight: ScoutFlightRecord, detail: string) => void;
   } = {},
 ): Promise<ScoutFlightRecord> {
-  const deadline = typeof options.timeoutSeconds === "number" && options.timeoutSeconds > 0
-    ? Date.now() + options.timeoutSeconds * 1000
-    : null;
-  let lastState = "";
-  let lastSummary = "";
-
-  while (true) {
-    const flight = await loadBrokerFlight(baseUrl, flightId);
-    if (!flight) {
-      throw new Error(`Flight ${flightId} is no longer available.`);
-    }
-
-    if (flight.state !== lastState || (flight.summary ?? "") !== lastSummary) {
-      const detail = [flight.state, flight.summary].filter(Boolean).join(" - ");
-      if (detail) {
-        options.onUpdate?.(flight, detail);
-      }
-      lastState = flight.state;
-      lastSummary = flight.summary ?? "";
-    }
-
-    if (
-      options.waitUntil === "acknowledged"
-      && ["running", "waiting", "completed"].includes(flight.state)
-    ) {
-      return flight;
-    }
-
-    if (flight.state === "completed") {
-      return flight;
-    }
-
-    if (flight.state === "failed" || flight.state === "cancelled") {
-      throw new Error(flight.error || flight.summary || `Flight ${flight.id} failed.`);
-    }
-
-    if (deadline !== null && Date.now() > deadline) {
-      throw new Error(`Timed out waiting for flight ${flight.id}.`);
-    }
-
-    await new Promise((resolve) => setTimeout(resolve, 1000));
-  }
+  return waitForBrokerFlight<ScoutFlightRecord>(baseUrl, flightId, {
+    exactFlight: true,
+    ...options,
+  });
 }
 
 export async function loadScoutMessages(options: {

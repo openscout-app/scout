@@ -2315,7 +2315,7 @@ describe("askScoutQuestion", () => {
 });
 
 describe("waitForScoutFlight", () => {
-  test("resolves the flight once, then polls only its invocation", async () => {
+  test("resolves the flight once, tries invocation SSE, and falls back to polling only its invocation", async () => {
     useIsolatedOpenScoutHome();
     const paths: string[] = [];
     const flight = { id: "flight-1", invocationId: "inv-1", requesterId: "operator", targetAgentId: "worker", state: "running" };
@@ -2323,11 +2323,12 @@ describe("waitForScoutFlight", () => {
       const path = new URL(input instanceof Request ? input.url : String(input)).pathname;
       paths.push(path);
       if (path === "/v1/flights/flight-1") return jsonResponse({ flight });
+      if (path === "/v1/invocations/inv-1/stream") return jsonResponse({ error: "not_found" }, 404);
       expect(path).toBe("/v1/invocations/inv-1");
       return jsonResponse({ flight: { ...flight, state: "completed" } });
     }) as typeof fetch;
     expect((await waitForScoutFlight("http://broker.test", "flight-1")).state).toBe("completed");
-    expect(paths).toEqual(["/v1/flights/flight-1", "/v1/invocations/inv-1"]);
+    expect(paths).toEqual(["/v1/flights/flight-1", "/v1/invocations/inv-1/stream", "/v1/invocations/inv-1"]);
   });
 
   test("exact flight reads encode IDs and distinguish absent flights from storage failures", async () => {
@@ -2436,6 +2437,9 @@ describe("waitForScoutFlight", () => {
           },
         });
       }
+      if (path === "/v1/invocations/inv-task/stream") {
+        return jsonResponse({ error: "not_found" }, 404);
+      }
       expect(path).toBe("/v1/invocations/inv-task");
       invocationPolls += 1;
       return jsonResponse({
@@ -2472,6 +2476,7 @@ describe("waitForScoutFlight", () => {
     expect(flight.output).toBe("peer finished");
     expect(paths).toEqual([
       "/v1/flights/flight-local",
+      "/v1/invocations/inv-task/stream",
       "/v1/invocations/inv-task",
       "/v1/invocations/inv-task",
     ]);

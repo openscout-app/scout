@@ -5,6 +5,7 @@ import {
   type OutgoingAttachmentInput,
   requestScoutBrokerJson,
   ScoutBrokerHttpError,
+  waitForBrokerFlight,
   type ScoutBrokerBuildIdentity,
   type ScoutBrokerChildServiceSnapshots,
   type ScoutBrokerHealthPayload,
@@ -3528,64 +3529,24 @@ function durableBrokerInvocation(invocationId: string): InvocationRequest | null
   }
 }
 
-// There is no per-flight broker route (only /v1/invocations/:id, keyed by
-// invocation id), so a single-flight read uses the conversations-scoped
-// snapshot — never the unscoped full-registry read. SQLite retains terminal
-// flights the broker hot set rotated out, so a snapshot miss falls back to
-// the durable record.
-async function loadBrokerFlight(baseUrl: string, flightId: string): Promise<ScoutFlightRecord | null> {
-  const snapshot = await brokerReadJson<{ flights?: Record<string, ScoutFlightRecord> }>(
-    baseUrl,
-    `${scoutBrokerPaths.v1.snapshot}?scope=conversations`,
-  );
-  return snapshot.flights?.[flightId] ?? durableBrokerFlight(flightId);
-}
-
 export async function waitForScoutFlight(
   baseUrl: string,
   flightId: string,
   options: {
     timeoutSeconds?: number;
+    pollIntervalMs?: number;
+    signal?: AbortSignal;
+    invocationId?: string;
+    exactFlight?: boolean;
     waitUntil?: "acknowledged" | "completed";
     onUpdate?: (flight: ScoutFlightRecord, detail: string) => void;
   } = {},
 ): Promise<ScoutFlightRecord> {
-  const deadline = typeof options.timeoutSeconds === "number" && options.timeoutSeconds > 0
-    ? Date.now() + options.timeoutSeconds * 1000
-    : null;
-  let lastState = "";
-  let lastSummary = "";
-
-  while (true) {
-    const flight = await loadBrokerFlight(baseUrl, flightId);
-    if (!flight) {
-      throw new Error(`Flight ${flightId} is no longer available.`);
-    }
-
-    if (flight.state !== lastState || (flight.summary ?? "") !== lastSummary) {
-      const detail = [flight.state, flight.summary].filter(Boolean).join(" - ");
-      if (detail) {
-        options.onUpdate?.(flight, detail);
-      }
-      lastState = flight.state;
-      lastSummary = flight.summary ?? "";
-    }
-
-    if (
-      options.waitUntil === "acknowledged"
-      && ["running", "waiting", "completed"].includes(flight.state)
-    ) {
-      return flight;
-    }
-    if (flight.state === "completed") return flight;
-    if (flight.state === "failed" || flight.state === "cancelled") {
-      throw new Error(flight.error || flight.summary || `Flight ${flight.id} failed.`);
-    }
-    if (deadline !== null && Date.now() > deadline) {
-      throw new Error(`Timed out waiting for flight ${flight.id}.`);
-    }
-    await new Promise((resolve) => setTimeout(resolve, 1000));
-  }
+  return waitForBrokerFlight<ScoutFlightRecord>(baseUrl, flightId, {
+    exactFlight: true,
+    ...options,
+    fallbackLoadFlight: (id) => durableBrokerFlight(id),
+  });
 }
 
 export async function loadScoutMessages(options: {

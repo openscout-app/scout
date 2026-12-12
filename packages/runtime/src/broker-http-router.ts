@@ -3,7 +3,7 @@ import { projectConnectionsSnapshot } from "./connections-projection.js";
 import { guestGrantStatus } from "./guest-access.js";
 import type { MeshBindState } from "./mesh-bind-controller.js";
 import { applyPrincipalPolicy, computerPolicyPreview, principalPolicyChange, principalPolicyPreview, hubChange, hubObject, notificationPatch, OperatorHubStore } from "./operator-hub.js";
-import { applyComputerPolicyChange, evaluateComputerPolicy, evaluatePrincipalAccess, normalizeComputerPolicyAgent, parseComputerPolicyCapability, parseComputerPolicyChange, parsePrincipalAccessTarget, parsePolicyPrincipal, projectFlightRecord, type HubChange, type HubProposal } from "@openscout/protocol";
+import { applyComputerPolicyChange, evaluateComputerPolicy, evaluatePrincipalAccess, normalizeComputerPolicyAgent, parseComputerPolicyCapability, parseComputerPolicyChange, parsePrincipalAccessTarget, parsePolicyPrincipal, projectFlightRecord, type FlightState, type HubChange, type HubProposal } from "@openscout/protocol";
 import { TRUSTED_PEER_PQ_KEY_METADATA, trustedPeerPqSigningKey } from "./mesh-peer-auth.js";
 import { postQuantumStatusWithPairing } from "./post-quantum-refusal-log.js";
 import { onLifecycle, lifecycleTail, lifecycleErrors } from "./lifecycle/index.js";
@@ -5383,26 +5383,48 @@ export function createBrokerHttpRouter(
     const requesterId = url.searchParams.get("requesterId")?.trim() || undefined;
     const traceId = url.searchParams.get("traceId")?.trim() || undefined;
     const originFlightId = url.searchParams.get("originFlightId")?.trim() || undefined;
+    const rawState = url.searchParams.get("state")?.trim() || undefined;
+    const validFlightStates = new Set<FlightState>([
+      "queued",
+      "waking",
+      "running",
+      "waiting",
+      "completed",
+      "failed",
+      "cancelled",
+    ]);
+    let stateFilter: FlightState | undefined;
+    if (rawState !== undefined) {
+      if (!validFlightStates.has(rawState as FlightState)) {
+        json(response, 400, { error: "invalid_flight_state", detail: `Unknown flight state '${rawState}'.` });
+        return;
+      }
+      stateFilter = rawState as FlightState;
+    }
     if (requesterSessionId || traceId || originFlightId) {
       const limit = parseLimit(url);
-      json(response, 200, queryFlightsByOrigin(
-        {
-          knownInvocations,
-          flights,
-          flightForInvocation: (invocationId) => runtime.flightForInvocation(invocationId),
-        },
-        { requesterSessionId, traceId, originFlightId, limit },
-      ));
+      json(response, 200, {
+        ...queryFlightsByOrigin(
+          {
+            knownInvocations,
+            flights,
+            flightForInvocation: (invocationId) => runtime.flightForInvocation(invocationId),
+          },
+          { requesterSessionId, traceId, originFlightId, state: stateFilter, limit },
+        ),
+        stateFiltered: Boolean(stateFilter),
+      });
       return;
     }
     if (requesterId) {
       const limit = Math.max(1, Math.min(200, parseLimit(url) ?? 50));
       const matched = Object.values(flights)
-        .filter((flight) => flight.requesterId === requesterId)
+        .filter((flight) => flight.requesterId === requesterId && (!stateFilter || flight.state === stateFilter))
         .sort((a, b) => (b.startedAt ?? 0) - (a.startedAt ?? 0));
       json(response, 200, {
         flights: matched.slice(0, limit).map((flight) => projectFlightRecord(flight)),
         totalMatched: matched.length,
+        stateFiltered: Boolean(stateFilter),
       });
       return;
     }
@@ -5410,7 +5432,12 @@ export function createBrokerHttpRouter(
       json(response, 400, { error: "flight_list_requires_active", detail: "Use /v1/flights?active=1, /v1/flights?requesterSessionId=<ref>, /v1/flights?requesterId=<id>, or /v1/flights/<id> for one flight." });
       return;
     }
-    json(response, 200, { flights: Object.values(flights).filter(flight => ACTIVE_FLIGHT_LIST_STATES.has(flight.state)) });
+    json(response, 200, {
+      flights: Object.values(flights).filter(
+        (flight) => ACTIVE_FLIGHT_LIST_STATES.has(flight.state) && (!stateFilter || flight.state === stateFilter),
+      ),
+      stateFiltered: Boolean(stateFilter),
+    });
     return;
   }
 
