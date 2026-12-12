@@ -1,4 +1,7 @@
 import { expect, test } from "bun:test";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 import { HeldComputerAgentConnection, type AgentSocketLike } from "./agent-connection.ts";
 
@@ -141,5 +144,101 @@ test("a real WebSocket: a lease-holding socket stays open across calls and a ser
   } finally {
     connection.close();
     server.stop(true);
+  }
+});
+
+test("an unconfirmed silent Unix socket falls back to TCP and backs off Unix until cooldown expires", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "sc-unix-fallback-"));
+  const socketPath = join(dir, "computer.sock");
+  writeFileSync(socketPath, "");
+  let clock = 10_000;
+  const unixSockets: FakeSocket[] = [];
+  const tcpSockets: FakeSocket[] = [];
+  let unixShouldAnswer = false;
+  try {
+    const connection = new HeldComputerAgentConnection({
+      url: "ws://127.0.0.1:4319",
+      socketPath,
+      connectUnix: () => {
+        const socket = new FakeSocket((frame, s) => {
+          if (unixShouldAnswer) s.reply(frame.id, { ok: true, result: { via: "unix" } });
+        });
+        unixSockets.push(socket);
+        queueMicrotask(() => socket.emit("open"));
+        return socket;
+      },
+      connect: () => {
+        const socket = new FakeSocket((frame, s) => s.reply(frame.id, { ok: true, result: { via: "tcp" } }));
+        tcpSockets.push(socket);
+        queueMicrotask(() => socket.emit("open"));
+        return socket;
+      },
+      readToken: async () => "tok",
+      unixProbeTimeoutMs: 15,
+      unixFallbackCooldownMs: 30_000,
+      defaultTimeoutMs: 50,
+      now: () => clock,
+    });
+
+    // First call hits silent Unix socket, fails over to TCP immediately, and succeeds.
+    expect(await connection.call("wm.list")).toEqual({ ok: true, result: { via: "tcp" } });
+    expect(unixSockets).toHaveLength(1);
+    expect(unixSockets[0]!.closed).toBe(true);
+    expect(tcpSockets).toHaveLength(1);
+
+    // Subsequent call stays on TCP without re-opening Unix during cooldown.
+    expect(await connection.call("wm.list")).toEqual({ ok: true, result: { via: "tcp" } });
+    expect(unixSockets).toHaveLength(1);
+    expect(tcpSockets).toHaveLength(1);
+
+    // Once TCP closes and cooldown expires, Unix is retried and used when healthy.
+    tcpSockets[0]!.close();
+    unixShouldAnswer = true;
+    clock += 31_000;
+    expect(await connection.call("wm.list")).toEqual({ ok: true, result: { via: "unix" } });
+    expect(unixSockets).toHaveLength(2);
+    connection.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a confirmed Unix socket stays open on timeout and does not fall back mid-lease", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "sc-unix-confirmed-"));
+  const socketPath = join(dir, "computer.sock");
+  writeFileSync(socketPath, "");
+  const unixSockets: FakeSocket[] = [];
+  const tcpSockets: FakeSocket[] = [];
+  try {
+    const connection = new HeldComputerAgentConnection({
+      url: "ws://127.0.0.1:4319",
+      socketPath,
+      connectUnix: () => {
+        const socket = new FakeSocket((frame, s) => {
+          if (frame.method === "ping") s.reply(frame.id, { ok: true, result: { via: "unix" } });
+        });
+        unixSockets.push(socket);
+        queueMicrotask(() => socket.emit("open"));
+        return socket;
+      },
+      connect: () => {
+        const socket = new FakeSocket();
+        tcpSockets.push(socket);
+        queueMicrotask(() => socket.emit("open"));
+        return socket;
+      },
+      readToken: async () => "tok",
+      unixProbeTimeoutMs: 15,
+      defaultTimeoutMs: 20,
+    });
+
+    expect(await connection.call("ping")).toEqual({ ok: true, result: { via: "unix" } });
+    expect(await connection.call("slow.op", {}, { timeoutMs: 15 })).toMatchObject({ ok: false, failure: "timeout" });
+    expect(unixSockets).toHaveLength(1);
+    expect(unixSockets[0]!.closed).toBe(false);
+    expect(tcpSockets).toHaveLength(0);
+    connection.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });
