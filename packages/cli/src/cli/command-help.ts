@@ -13,6 +13,25 @@ function grammarView(grammar: ScoutCommandGrammar): { flags: ScoutHelpFlag[]; su
     Object.entries(grammar.subcommands ?? {}).map(([name, child]) => [name, grammarView(child)])) };
 }
 
+/** Return flag names that take a following argument for a builtin command path (never runs extensions). */
+export function scoutBuiltinValueFlags(path: readonly string[]): ReadonlySet<string> {
+  const name = path[0];
+  if (!name) return new Set();
+  const registration = findScoutCommandRegistration(name);
+  if (!registration || registration.provider === "extension") return new Set();
+  let grammar = registration.grammar ?? { flags: "" };
+  let flags = [...scoutGrammarFlags(SCOUT_COMMAND_GLOBAL_FLAGS), ...scoutGrammarFlags(grammar.flags)];
+  for (const part of path.slice(1)) {
+    const child = grammar.subcommands?.[part];
+    if (!child) break;
+    grammar = child;
+    flags = child.inheritFlags === false
+      ? [...scoutGrammarFlags(SCOUT_COMMAND_GLOBAL_FLAGS), ...scoutGrammarFlags(grammar.flags)]
+      : [...flags, ...scoutGrammarFlags(grammar.flags)];
+  }
+  return new Set(flags.filter((flag) => flag.takesValue).map((flag) => flag.name));
+}
+
 /** Data-only help. In particular, neither extension commands nor completion hooks run here. */
 export function scoutCommandHelp(path: string[], version: string, env: NodeJS.ProcessEnv = process.env) {
   const name = path[0];
