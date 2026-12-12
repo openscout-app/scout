@@ -103,6 +103,7 @@ export interface A2ABrokerLeasedTask {
   leaseToken: string;
   leaseExpiresAt: string;
   attemptCount: number;
+  cancelRequested?: boolean;
   state: A2ATaskState;
   createdAt: string;
   expiresAt: string;

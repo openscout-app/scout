@@ -329,7 +329,9 @@ export function createBrokerA2ADeliveryWorker(
 
     const remoteContext = buildVerifiedRemoteContext(task);
 
-    // H5: Deduplicate against durable broker flights scoped by edgeTaskId + workloadId + callerPrincipalId.
+    // H5 + H7: Deduplicate against durable broker flights scoped by edgeTaskId + workloadId + callerPrincipalId.
+    // If a reclaimed task already has cancelRequested=true, never dispatch fresh work — only attempt
+    // to cancel an existing local flight or report canceled if nothing was ever dispatched locally.
     let flightId: string | undefined;
     let latestTask: A2ATask | undefined;
     const existingFlight = options.findFlightByEdgeTaskId?.(
@@ -339,6 +341,32 @@ export function createBrokerA2ADeliveryWorker(
     );
     if (existingFlight) {
       flightId = existingFlight.id;
+      if (task.cancelRequested) {
+        const cancelRes = await options.a2aService.handleJsonRpc(
+          { jsonrpc: "2.0", id: `${task.taskId}:reclaim-cancel`, method: "CancelTask", params: { id: flightId } },
+          options.brokerUrl,
+          localRecord.agentId,
+          remoteContext,
+        );
+        const canceledTask = "result" in cancelRes ? (cancelRes.result as A2ATask | undefined) : undefined;
+        if (canceledTask?.status.state === "TASK_STATE_CANCELED") {
+          const ok = await writeResult(endpoint, task.taskId, {
+            leaseToken: task.leaseToken,
+            state: "TASK_STATE_CANCELED",
+            summary: "Task canceled at caller request.",
+            brokerFlightId: flightId,
+          });
+          return ok ? "completed" : "rejected";
+        }
+      }
+    } else if (task.cancelRequested) {
+      // Same-node reclaim found no local flight ever created for this edge task: safe to confirm canceled.
+      const ok = await writeResult(endpoint, task.taskId, {
+        leaseToken: task.leaseToken,
+        state: "TASK_STATE_CANCELED",
+        summary: "Task canceled before local dispatch.",
+      });
+      return ok ? "completed" : "rejected";
     } else {
       const sendResponse = await options.a2aService.handleJsonRpc(
         {

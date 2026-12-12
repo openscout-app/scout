@@ -336,7 +336,7 @@ export async function runExposeCommand(
         ?? defaultCardVisibilityForScope(scope),
       posture: (values.posture?.trim() as AgentExecutionPosture | undefined)
         ?? existing?.policy.posture
-        ?? "approve-on-effect",
+        ?? "read-only",
       offlineQueue: (values["offline-queue"]?.trim() as AgentOfflineQueueMode | undefined)
         ?? (values.scope ? defaultOfflineQueueForScope(scope) : existing?.policy.offlineQueue)
         ?? defaultOfflineQueueForScope(scope),
@@ -352,6 +352,11 @@ export async function runExposeCommand(
     const validation = validateAgentExposurePolicy(policy);
     if (!validation.valid) {
       throw new ScoutCliError(`Invalid exposure policy: ${validation.errors.join("; ")}`);
+    }
+    if (isEdgeRoutableScope(policy.scope) && policy.posture === "approve-on-effect" && !values["dry-run"]) {
+      throw new ScoutCliError(
+        "Posture 'approve-on-effect' is not yet enforced by local brokers; choose --posture read-only, sandboxed, or explicit auto.",
+      );
     }
 
     const canonicalUrl = buildScopedA2AUrl(policy);
