@@ -211,6 +211,7 @@ export const SCOUT_COMMAND_GRAMMAR: Record<string, ScoutCommandGrammar> = {
   "check": node("--machine= --since="),
   "recent": node("--machine= --since="),
   "hosts": node("--all"),
+  "connections": node("--dry-run --json --propose --rationale= --request-id=", { "status": node("--json"), "revoke": node("--dry-run --json --propose --rationale= --request-id=") }),
   "latest": node("--actor= --agent= --channel= --context-root= --conversation= --limit= --messages"),
   "mcp": node("--context-root= --enable-notifications --notifications --profile=", {
     "install": node("--dry-run --force --host= --profile= --shared"),

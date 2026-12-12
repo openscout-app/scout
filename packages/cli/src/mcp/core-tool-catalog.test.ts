@@ -222,7 +222,7 @@ test("default, additive groups and full partition the actual local registrations
   const defaults = await names({});
   expect(defaults).toEqual([
     "agents_resolve", "agents_search", "ask", "attachments_read", "broker_feed",
-    "current_reply_context", "feedback_send",
+    "connections_status", "current_reply_context", "feedback_send",
     "hosts_list", "hub_hooks_preview", "hub_propose_change", "hub_status", "invocations_get", "invocations_wait", "messages_channel", "messages_inbox", "providers", "reply",
     "rooms_convene", "rooms_convene_status", "rooms_read", "rooms_say",
     "scout_artifact_preview", "scout_board_snapshot", "scout_decisions_snapshot", "scout_flight_cancel", "scout_flight_tail",

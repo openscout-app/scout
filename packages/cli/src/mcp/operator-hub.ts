@@ -29,6 +29,14 @@ const change = z.discriminatedUnion("kind", [
   }).strict(),
   z.object({ kind: z.literal("host-enroll"), enrollmentId: z.string().min(1).max(128), tier: z.enum(["observe", "control"]) }).strict(),
   z.object({ kind: z.literal("host-revoke"), keyId: z.string().regex(/^[0-9a-f]{64}$/) }).strict(),
+  z.object({
+    kind: z.literal("guest-revoke"),
+    grantId: z.string().regex(/^[A-Za-z0-9._:-]{1,128}$/).optional(),
+    requestId: z.string().regex(/^[A-Za-z0-9._:-]{1,128}$/).optional(),
+  }).strict().refine(
+    (value) => Boolean(value.grantId) !== Boolean(value.requestId),
+    { message: "Provide exactly one of grantId or requestId" },
+  ),
 ]);
 
 export function registerOperatorHubTools(server: McpServer, request: (path: string, init?: RequestInit) => Promise<unknown>): void {
@@ -40,6 +48,12 @@ export function registerOperatorHubTools(server: McpServer, request: (path: stri
     return { content: [{ type: "text" as const, text: JSON.stringify(payload) }] };
   };
   const annotations = { readOnlyHint: true, idempotentHint: true, destructiveHint: false, openWorldHint: false };
+  server.registerTool("connections_status", {
+    title: "Read Scout Connections status",
+    description: "Inspect this machine's identity and transport readiness, known machines, connected assistants with targets/expiry/last contact, pending access proposals, and optional advanced networking status.",
+    inputSchema: z.object({}).strict(),
+    annotations,
+  }, () => result("/v1/connections"));
   server.registerTool("hub_status", {
     title: "Read Scout Hub status",
     description: "Inspect local notification preferences, hook health, mesh hosts, access rules and pending proposals.",

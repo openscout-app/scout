@@ -340,6 +340,26 @@ export class GuestGrantStore {
     return rows.map(fromRow);
   }
 
+  /** Every active grant, unbounded by historical list() pagination. */
+  listActive(now: number = Date.now()): GuestGrantRecord[] {
+    this.ensure();
+    const rows = this.db.query<GuestGrantRow>(
+      "SELECT * FROM guest_grants WHERE revoked_at IS NULL AND expires_at > ?1 ORDER BY created_at DESC",
+    ).all(now) as GuestGrantRow[];
+    return rows.map(fromRow);
+  }
+
+  /**
+   * Authoritative Connections inventory: every active grant (unbounded) followed
+   * by recent historical records, deduplicated by grant ID.
+   */
+  listForConnections(now: number = Date.now()): GuestGrantRecord[] {
+    const active = this.listActive(now);
+    const seen = new Set(active.map((grant) => grant.id));
+    const history = this.list().filter((grant) => !seen.has(grant.id));
+    return [...active, ...history];
+  }
+
   /** Existence check unbounded by list() pagination. */
   hasActiveGrant(now: number = Date.now()): boolean {
     this.ensure();

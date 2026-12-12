@@ -56,7 +56,7 @@ export function notificationPatch(input: unknown): Partial<HubNotificationPrefs>
 }
 
 export function hubChange(value: unknown): HubChange {
-  const { kind, harness, patch, list, rule, replace, keyId, enrollmentId, tier } = hubObject(value);
+  const { kind, harness, patch, list, rule, replace, keyId, enrollmentId, tier, grantId, requestId } = hubObject(value);
   if (kind === "principal-policy") {
     const { kind: _, ...policy } = hubObject(value);
     return principalPolicyChange(policy);
@@ -74,6 +74,13 @@ export function hubChange(value: unknown): HubChange {
   if (kind === "host-enroll" && typeof enrollmentId === "string" && /^[a-zA-Z0-9_-]{1,128}$/.test(enrollmentId)
     && (tier === "observe" || tier === "control")) return { kind, enrollmentId, tier };
   if (kind === "host-revoke" && typeof keyId === "string" && /^[0-9a-f]{64}$/.test(keyId)) return { kind, keyId };
+  if (kind === "guest-revoke") {
+    const hasGrantId = typeof grantId === "string" && /^[A-Za-z0-9._:-]{1,128}$/.test(grantId);
+    const hasRequestId = typeof requestId === "string" && /^[A-Za-z0-9._:-]{1,128}$/.test(requestId);
+    if ((hasGrantId && !hasRequestId && requestId === undefined) || (hasRequestId && !hasGrantId && grantId === undefined)) {
+      return hasGrantId ? { kind, grantId } : { kind, requestId };
+    }
+  }
   throw new Error("Invalid Hub change");
 }
 
@@ -175,7 +182,7 @@ export class OperatorHubStore {
 
   proposalId(change: HubChange, rationale: string, requestId: string, proposedBy?: ScoutPrincipal): string {
     return createHash("sha256").update(canonicalRequest(
-      change.kind === "principal-policy" || change.kind === "computer-policy"
+      change.kind === "principal-policy" || change.kind === "computer-policy" || change.kind === "guest-revoke"
         ? [change, rationale, requestId, proposedBy ?? null]
         : [change, rationale, requestId],
     )).digest("hex");

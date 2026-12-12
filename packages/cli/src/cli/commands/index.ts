@@ -33,6 +33,7 @@ export type ScoutCommandName =
   | "chat"
   | "room"
   | "config"
+  | "connections"
   | "crew"
   | "settings"
   | "decision"
@@ -308,6 +309,8 @@ export async function loadScoutCommandHandler(name: ScoutCommandName): Promise<S
       return (await import("./recent.ts")).runRecentCommand;
     case "hosts":
       return (await import("./hosts.ts")).runHostsCommand;
+    case "connections":
+      return (await import("./connections.ts")).runConnectionsCommand;
     case "whoami":
       return (await import("./whoami.ts")).runWhoAmICommand;
     case "here":

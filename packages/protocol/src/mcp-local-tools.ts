@@ -26,6 +26,7 @@ export const SCOUT_MCP_LOCAL_DEFAULT_TOOLS = [
   "rooms_convene", "rooms_convene_status", "rooms_read", "rooms_say",
   "session_attach_current", "sessions_radar", "session_peek",
   "providers",
+  "connections_status",
   "hub_status", "hub_hooks_preview", "hub_propose_change",
 
   "scua_browser_status", "scua_browser_profiles", "scua_browser_open", "scua_browser_snapshot",

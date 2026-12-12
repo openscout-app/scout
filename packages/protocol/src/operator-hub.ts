@@ -15,7 +15,8 @@ export type HubChange =
   | { kind: "hook-repair"; harness: "claude" | "antigravity" }
   | { kind: "access-rule"; list: "allow" | "ask" | "deny"; rule: string; replace?: string | null }
   | { kind: "host-enroll"; enrollmentId: string; tier: "observe" | "control" }
-  | { kind: "host-revoke"; keyId: string };
+  | { kind: "host-revoke"; keyId: string }
+  | { kind: "guest-revoke"; grantId?: string; requestId?: string };
 
 export type HubProposal = {
   id: string;
