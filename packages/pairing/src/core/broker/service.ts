@@ -3543,6 +3543,7 @@ export async function waitForScoutFlight(
   } = {},
 ): Promise<ScoutFlightRecord> {
   return waitForBrokerFlight<ScoutFlightRecord>(baseUrl, flightId, {
+    exactFlight: true,
     ...options,
     fallbackLoadFlight: (id) => durableBrokerFlight(id),
   });

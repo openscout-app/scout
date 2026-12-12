@@ -5403,14 +5403,17 @@ export function createBrokerHttpRouter(
     }
     if (requesterSessionId || traceId || originFlightId) {
       const limit = parseLimit(url);
-      json(response, 200, queryFlightsByOrigin(
-        {
-          knownInvocations,
-          flights,
-          flightForInvocation: (invocationId) => runtime.flightForInvocation(invocationId),
-        },
-        { requesterSessionId, traceId, originFlightId, state: stateFilter, limit },
-      ));
+      json(response, 200, {
+        ...queryFlightsByOrigin(
+          {
+            knownInvocations,
+            flights,
+            flightForInvocation: (invocationId) => runtime.flightForInvocation(invocationId),
+          },
+          { requesterSessionId, traceId, originFlightId, state: stateFilter, limit },
+        ),
+        stateFiltered: Boolean(stateFilter),
+      });
       return;
     }
     if (requesterId) {
@@ -5421,6 +5424,7 @@ export function createBrokerHttpRouter(
       json(response, 200, {
         flights: matched.slice(0, limit).map((flight) => projectFlightRecord(flight)),
         totalMatched: matched.length,
+        stateFiltered: Boolean(stateFilter),
       });
       return;
     }
@@ -5428,7 +5432,12 @@ export function createBrokerHttpRouter(
       json(response, 400, { error: "flight_list_requires_active", detail: "Use /v1/flights?active=1, /v1/flights?requesterSessionId=<ref>, /v1/flights?requesterId=<id>, or /v1/flights/<id> for one flight." });
       return;
     }
-    json(response, 200, { flights: Object.values(flights).filter(flight => ACTIVE_FLIGHT_LIST_STATES.has(flight.state)) });
+    json(response, 200, {
+      flights: Object.values(flights).filter(
+        (flight) => ACTIVE_FLIGHT_LIST_STATES.has(flight.state) && (!stateFilter || flight.state === stateFilter),
+      ),
+      stateFiltered: Boolean(stateFilter),
+    });
     return;
   }
 

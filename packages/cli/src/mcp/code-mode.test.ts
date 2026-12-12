@@ -192,7 +192,10 @@ async function connectTestServer(options: {
   watchStorePath?: string;
   senderId?: string;
   flights?: ScoutFlightRecord[];
-  listFlightsImpl?: (filter?: { requesterSessionId?: string; requesterId?: string; state?: string; limit?: number }) => Promise<{ flights: ScoutFlightRecord[]; totalMatched?: number }>;
+  listFlightsImpl?: (filter?: { requesterSessionId?: string; requesterId?: string; state?: string; limit?: number }) => Promise<{ flights: ScoutFlightRecord[]; totalMatched?: number; stateFiltered?: boolean }>;
+  useRealListFlights?: boolean;
+  brokerUrl?: string;
+  brokerSocketPath?: string;
   getFlightImpl?: (flightId: string) => Promise<ScoutFlightRecord | null>;
   searchAgentsDelayMs?: number;
   onSearchAgentsBrokerUrl?: (brokerUrl: string | undefined) => void;
@@ -219,12 +222,13 @@ async function connectTestServer(options: {
       ...(sessionId ? { OPENSCOUT_SESSION_ID: sessionId } : {}),
       ...(agentEnv ? { OPENSCOUT_AGENT: agentEnv } : {}),
       ...(options.managedAgentFlag ? { OPENSCOUT_MANAGED_AGENT: options.managedAgentFlag } : {}),
+      ...(options.brokerSocketPath ? { OPENSCOUT_BROKER_SOCKET_PATH: options.brokerSocketPath } : {}),
       OPENSCOUT_HARNESS: "claude",
       OPENSCOUT_PROVIDER: "claude",
       OPENSCOUT_MCP_ENABLE_NOTIFICATIONS: "1",
     },
     dependencies: {
-      resolveBrokerUrl: () => "http://127.0.0.1:43110",
+      resolveBrokerUrl: () => options.brokerUrl ?? "http://127.0.0.1:43110",
       resolveSenderId: async () => senderId,
       getLocalNode: async () => ({ id: "node-local", name: "local", hostName: "local" }),
       loadMeshOverview: async () => {
@@ -267,20 +271,24 @@ async function connectTestServer(options: {
         options.getFlightImpl
           ? options.getFlightImpl(flightId)
           : flights.find((f) => f.id === flightId) ?? null,
-      listFlights: async (_brokerUrl, filter) => {
-        if (options.listFlightsImpl) return options.listFlightsImpl(filter);
-        const filtered = flights.filter((f) => {
-          if (filter?.requesterSessionId) {
-            const reqSession = typeof f.metadata?.requesterSessionId === "string" ? f.metadata.requesterSessionId : "";
-            return reqSession === filter.requesterSessionId;
-          }
-          if (filter?.requesterId) {
-            return f.requesterId === filter.requesterId;
-          }
-          return false;
-        });
-        return { flights: filtered, totalMatched: filtered.length };
-      },
+      ...(options.useRealListFlights
+        ? {}
+        : {
+            listFlights: async (_brokerUrl: string, filter?: { requesterSessionId?: string; requesterId?: string; state?: string; limit?: number }) => {
+              if (options.listFlightsImpl) return options.listFlightsImpl(filter);
+              const filtered = flights.filter((f) => {
+                if (filter?.requesterSessionId) {
+                  const reqSession = typeof f.metadata?.requesterSessionId === "string" ? f.metadata.requesterSessionId : "";
+                  return reqSession === filter.requesterSessionId;
+                }
+                if (filter?.requesterId) {
+                  return f.requesterId === filter.requesterId;
+                }
+                return false;
+              });
+              return { flights: filtered, totalMatched: filtered.length };
+            },
+          }),
       readProviderUsage: async (readOpts) => {
         if (readOpts.refresh) options.onRefreshRequested?.();
         return makeUsageReport(claudeRem, codexRem);
@@ -1544,6 +1552,102 @@ describe("providers and scout_query MCP tools", () => {
       expect(val.exact.flights.map((f: any) => f.id)).toEqual(["flt-agent-only"]);
     } finally {
       await harness.close();
+    }
+  });
+
+  test("scout_query flights never inflates legacy unfiltered totalMatched and never routes an explicit HTTP broker over a stale UDS socket", async () => {
+    // 1. Legacy broker without stateFiltered: true returns 200 failed flights out of 250 unfiltered total.
+    const legacyFlights: ScoutFlightRecord[] = Array.from({ length: 200 }, (_, i) => ({
+      id: `flt-failed-${i}`,
+      invocationId: `inv-failed-${i}`,
+      requesterId: "agent-caller-legacy",
+      targetAgentId: "worker-1",
+      state: "failed",
+      startedAt: 1_000 + i,
+    }));
+    const legacyHarness = await connectTestServer({
+      profile: "query",
+      agentEnv: "agent-caller-legacy",
+      listFlightsImpl: async () => ({
+        flights: legacyFlights,
+        totalMatched: 250,
+      }),
+    });
+    try {
+      const res = await legacyHarness.client.callTool({
+        name: "scout_query",
+        arguments: { code: `return await scout.flights({ state: "failed", limit: 10 });` },
+      });
+      expect(res.isError).not.toBe(true);
+      const val = (res.structuredContent as { value: any }).value;
+      // Must NOT report 250 (unfiltered total); must report observed 200 + truncated: true.
+      expect(val.totalMatched).toBe(200);
+      expect(val.truncated).toBe(true);
+    } finally {
+      await legacyHarness.close();
+    }
+
+    // 2. Live UDS broker A in env MUST NOT hijack requests destined for explicit HTTP broker B.
+    const { createServer } = await import("node:http");
+    const udsDir = makeTempDir();
+    const socketPathA = join(udsDir, "broker-a.sock");
+    let brokerAHits = 0;
+    let brokerBHits = 0;
+    const brokerA = createServer((_req, res) => {
+      brokerAHits += 1;
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({
+        flights: [{ id: "flt-from-a", invocationId: "inv-a", requesterId: "agent-uds-test", targetAgentId: "worker", state: "running", startedAt: 10 }],
+        totalMatched: 1,
+        stateFiltered: false,
+      }));
+    });
+    await new Promise<void>((resolve) => brokerA.listen(socketPathA, resolve));
+    const brokerB = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch() {
+        brokerBHits += 1;
+        return Response.json({
+          flights: [{ id: "flt-from-b", invocationId: "inv-b", requesterId: "agent-uds-test", targetAgentId: "worker", state: "running", startedAt: 20 }],
+          totalMatched: 1,
+          stateFiltered: false,
+        });
+      },
+    });
+
+    const prevSocket = process.env.OPENSCOUT_BROKER_SOCKET_PATH;
+    const prevUrl = process.env.OPENSCOUT_BROKER_URL;
+    process.env.OPENSCOUT_BROKER_SOCKET_PATH = socketPathA;
+    process.env.OPENSCOUT_BROKER_URL = "http://127.0.0.1:43110";
+    try {
+      const explicitBrokerHarness = await connectTestServer({
+        profile: "query",
+        agentEnv: "agent-uds-test",
+        brokerUrl: brokerB.url.toString().replace(/\/$/, ""),
+        brokerSocketPath: socketPathA,
+        useRealListFlights: true,
+      });
+      try {
+        const res = await explicitBrokerHarness.client.callTool({
+          name: "scout_query",
+          arguments: { code: `return await scout.flights();` },
+        });
+        expect(res.isError).not.toBe(true);
+        const val = (res.structuredContent as { value: any }).value;
+        expect(brokerAHits).toBe(0);
+        expect(brokerBHits).toBe(1);
+        expect(val.flights.map((f: any) => f.id)).toEqual(["flt-from-b"]);
+      } finally {
+        await explicitBrokerHarness.close();
+      }
+    } finally {
+      if (prevSocket === undefined) delete process.env.OPENSCOUT_BROKER_SOCKET_PATH;
+      else process.env.OPENSCOUT_BROKER_SOCKET_PATH = prevSocket;
+      if (prevUrl === undefined) delete process.env.OPENSCOUT_BROKER_URL;
+      else process.env.OPENSCOUT_BROKER_URL = prevUrl;
+      brokerB.stop(true);
+      await new Promise<void>((resolve) => brokerA.close(() => resolve()));
     }
   });
 });

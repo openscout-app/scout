@@ -894,6 +894,7 @@ function openBrokerEventStreamOverUnixSocket(
           ? rawContentType.join(", ")
           : (rawContentType ?? "");
 
+        response.pause();
         const body = new ReadableStream<Uint8Array>({
           start(controller) {
             let ended = false;
@@ -924,6 +925,9 @@ function openBrokerEventStreamOverUnixSocket(
                   ? chunk
                   : new Uint8Array(Buffer.from(chunk));
                 controller.enqueue(bytes);
+                if ((controller.desiredSize ?? 0) <= 0) {
+                  response.pause();
+                }
               } catch {
                 closeStream();
               }
@@ -932,10 +936,15 @@ function openBrokerEventStreamOverUnixSocket(
             response.on("close", finish);
             response.on("error", fail);
           },
+          pull() {
+            if (!closed && !response.destroyed && !response.readableEnded) {
+              response.resume();
+            }
+          },
           cancel() {
             closeStream();
           },
-        });
+        }, new ByteLengthQueuingStrategy({ highWaterMark: 64 * 1024 }));
 
         resolve({
           ok,
@@ -986,15 +995,32 @@ async function openBrokerEventStreamOverHttp(
   trace: ScoutBrokerJsonRequestTrace,
 ): Promise<ScoutBrokerEventStreamResponse> {
   const normalizedBase = normalizeBaseUrl(baseUrl);
+  const transportController = new AbortController();
+  const forwardAbort = () => {
+    if (!transportController.signal.aborted) {
+      transportController.abort(options.signal?.reason);
+    }
+  };
+  const cleanupSignal = () => {
+    options.signal?.removeEventListener("abort", forwardAbort);
+  };
+  if (options.signal) {
+    if (options.signal.aborted) {
+      transportController.abort(options.signal.reason);
+    } else {
+      options.signal.addEventListener("abort", forwardAbort, { once: true });
+    }
+  }
   let response: Response;
   try {
     response = await fetch(new URL(path, normalizedBase), {
       method: "GET",
       headers,
-      signal: options.signal,
+      signal: transportController.signal,
       redirect: options.redirect ?? "error",
     });
   } catch (error) {
+    cleanupSignal();
     if (isBrokerConnectionRefusedError(error)) {
       const enriched = new Error(`${formatScoutBrokerUnreachableMessage(normalizedBase)} (ECONNREFUSED)`, { cause: error }) as Error & { code?: string };
       enriched.code = "ECONNREFUSED";
@@ -1008,6 +1034,10 @@ async function openBrokerEventStreamOverHttp(
     contentType: response.headers.get("content-type") ?? "",
     body: response.body,
     close: () => {
+      cleanupSignal();
+      if (!transportController.signal.aborted) {
+        transportController.abort();
+      }
       void response.body?.cancel().catch(() => {});
     },
     trace,

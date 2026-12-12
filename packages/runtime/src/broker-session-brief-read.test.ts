@@ -1089,4 +1089,26 @@ describe("createSessionRadarRead and HTTP router mounts", () => {
     expect(radar.sessions.map((s) => s.identity.nativeSessionId)).toEqual(["active-0"]);
     expect(probedCwds).toEqual([activeCwd]);
   });
+
+  test("radar does not permanently cache a synchronous readCache failure", async () => {
+    let calls = 0;
+    const radarRead = createSessionRadarRead({
+      nodeId: "node-1",
+      now: () => Date.parse("2026-11-29T12:00:00.000Z"),
+      readCache: () => {
+        calls += 1;
+        if (calls === 1) {
+          throw new Error("transient_cache_failure");
+        }
+        return makeCache([]);
+      },
+      readWorkspaceFootprint: async () => STUB_WORKSPACE,
+    });
+
+    const first = await radarRead(new URL("http://local/v1/observed-sessions/radar"));
+    expect(first.status).toBe(503);
+    const second = await radarRead(new URL("http://local/v1/observed-sessions/radar"));
+    expect(second.status).toBe(200);
+    expect(calls).toBe(2);
+  });
 });

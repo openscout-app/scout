@@ -131,6 +131,39 @@ async function readBrokerJson<T>(
   });
 }
 
+function raceWithSignal<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) {
+    return promise;
+  }
+  if (signal.aborted) {
+    return Promise.reject(
+      signal.reason instanceof Error
+        ? signal.reason
+        : Object.assign(new Error("Operation aborted"), { name: "AbortError" }),
+    );
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => {
+      reject(
+        signal.reason instanceof Error
+          ? signal.reason
+          : Object.assign(new Error("Operation aborted"), { name: "AbortError" }),
+      );
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      (error) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(error);
+      },
+    );
+  });
+}
+
 export async function loadBrokerFlightRecord<
   TFlight extends BrokerFlightWaitRecord = BrokerFlightWaitRecord,
 >(
@@ -156,7 +189,12 @@ export async function loadBrokerFlightRecord<
     }
   }
   if (options.fallbackLoadFlight) {
-    const fallback = await options.fallbackLoadFlight(flightId);
+    options.signal?.throwIfAborted();
+    const fallback = await raceWithSignal(
+      Promise.resolve(options.fallbackLoadFlight(flightId)),
+      options.signal,
+    );
+    options.signal?.throwIfAborted();
     if (fallback && fallback.id === flightId) {
       return fallback;
     }
@@ -460,6 +498,36 @@ export async function waitForBrokerFlight<
     return null;
   };
 
+  const reconcileSupersededFlight = async (
+    candidate: TFlight,
+    targetInvocationId: string | undefined,
+    signal: AbortSignal,
+  ): Promise<TFlight | null> => {
+    if (exactFlight || !supersededReplacementFlightId(candidate)) {
+      return candidate;
+    }
+    const resolvedInvocationId = targetInvocationId || candidate.invocationId;
+    if (!resolvedInvocationId) {
+      return null;
+    }
+    const authoritative = await loadBrokerInvocationFlight<TFlight>(
+      baseUrl,
+      resolvedInvocationId,
+      signal,
+    );
+    if (
+      authoritative
+      && (!authoritative.invocationId || authoritative.invocationId === resolvedInvocationId)
+      && authoritative.id !== candidate.id
+      && !supersededReplacementFlightId(authoritative)
+    ) {
+      return authoritative;
+    }
+    // Never terminate or hand back to a cancelled superseded placeholder;
+    // keep waiting for the replacement flight to become authoritative.
+    return null;
+  };
+
   const watchInvocationStream = async (
     targetInvocationId: string,
   ): Promise<{ result: TFlight | null; supported: boolean; sawSnapshotWithoutFlight: boolean }> => {
@@ -472,6 +540,7 @@ export async function waitForBrokerFlight<
     const streamPath = scoutBrokerInvocationStreamPath(targetInvocationId);
     const linked = createLinkedSignal(options.signal, budget);
     let streamResponse: Awaited<ReturnType<typeof openScoutBrokerEventStream>> | null = null;
+    let reader: ReadableStreamDefaultReader<Uint8Array> | null = null;
     let sawSnapshotWithoutFlight = false;
 
     try {
@@ -485,13 +554,11 @@ export async function waitForBrokerFlight<
         || streamResponse.status === 405
         || streamResponse.status === 501
       ) {
-        streamResponse.close();
         return { result: null, supported: false, sawSnapshotWithoutFlight: false };
       }
 
       if (!streamResponse.ok) {
         const bodyText = await readShortBody(streamResponse.body);
-        streamResponse.close();
         let code: string | undefined;
         try {
           const parsed = JSON.parse(bodyText) as { error?: unknown };
@@ -508,11 +575,10 @@ export async function waitForBrokerFlight<
         !streamResponse.body
         || !streamResponse.contentType.toLowerCase().includes("text/event-stream")
       ) {
-        streamResponse.close();
         return { result: null, supported: false, sawSnapshotWithoutFlight: false };
       }
 
-      const reader = streamResponse.body.getReader();
+      reader = streamResponse.body.getReader();
       const decoder = new TextDecoder();
       let buffer = "";
 
@@ -521,7 +587,7 @@ export async function waitForBrokerFlight<
         if (done) {
           return { result: null, supported: true, sawSnapshotWithoutFlight };
         }
-        buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, "\n");
+        buffer = (buffer + decoder.decode(value, { stream: true })).replace(/\r\n/g, "\n");
         while (true) {
           const delimiterIndex = buffer.indexOf("\n\n");
           if (delimiterIndex === -1) break;
@@ -531,25 +597,32 @@ export async function waitForBrokerFlight<
           if (parsed.kind === "none") continue;
           if (parsed.kind === "snapshot" && !parsed.flight) {
             if (!parsed.invocationPresent) {
-              void reader.cancel().catch(() => {});
-              streamResponse.close();
               throw makeUnavailableError();
             }
             sawSnapshotWithoutFlight = true;
             continue;
           }
           sawSnapshotWithoutFlight = false;
-          const settled = evaluateFlight(parsed.flight!);
+          const authoritative = await reconcileSupersededFlight(
+            parsed.flight!,
+            targetInvocationId,
+            linked.signal,
+          );
+          if (!authoritative) {
+            continue;
+          }
+          options.signal?.throwIfAborted();
+          if (deadlineReached()) {
+            throw makeTimeoutError();
+          }
+          const settled = evaluateFlight(authoritative);
           options.signal?.throwIfAborted();
           if (settled) {
-            void reader.cancel().catch(() => {});
-            streamResponse.close();
             return { result: settled, supported: true, sawSnapshotWithoutFlight: false };
           }
         }
       }
     } catch (error) {
-      streamResponse?.close();
       if (error instanceof ScoutFlightWaitError) {
         throw error;
       }
@@ -571,6 +644,15 @@ export async function waitForBrokerFlight<
       // a pre-handshake failure falls back to polling for the remainder of the wait.
       return { result: null, supported: streamResponse !== null, sawSnapshotWithoutFlight: false };
     } finally {
+      if (reader) {
+        void reader.cancel().catch(() => {});
+        try {
+          reader.releaseLock();
+        } catch {
+          // Reader already released.
+        }
+      }
+      streamResponse?.close();
       linked.cleanup();
     }
   };
@@ -620,10 +702,19 @@ export async function waitForBrokerFlight<
         if (!reconciled || (reconciled.invocationId && reconciled.invocationId !== invocationId)) {
           throw makeUnavailableError();
         }
-        const settled = evaluateFlight(reconciled);
         options.signal?.throwIfAborted();
-        if (settled) {
-          return settled;
+        if (deadlineReached()) {
+          throw makeTimeoutError();
+        }
+        const authoritative = await withBudgetSignal((signal) =>
+          reconcileSupersededFlight(reconciled, invocationId, signal),
+        );
+        if (authoritative) {
+          const settled = evaluateFlight(authoritative);
+          options.signal?.throwIfAborted();
+          if (settled) {
+            return settled;
+          }
         }
         if (deadlineReached()) {
           throw makeTimeoutError();
@@ -680,10 +771,19 @@ export async function waitForBrokerFlight<
       }
     }
 
-    const settled = evaluateFlight(flight);
     options.signal?.throwIfAborted();
-    if (settled) {
-      return settled;
+    if (deadlineReached()) {
+      throw makeTimeoutError();
+    }
+    const authoritativeFlight = !exactFlight && supersededReplacementFlightId(flight)
+      ? await withBudgetSignal((signal) => reconcileSupersededFlight(flight!, invocationId, signal))
+      : flight;
+    if (authoritativeFlight) {
+      const settled = evaluateFlight(authoritativeFlight);
+      options.signal?.throwIfAborted();
+      if (settled) {
+        return settled;
+      }
     }
     if (deadlineReached()) {
       throw makeTimeoutError();

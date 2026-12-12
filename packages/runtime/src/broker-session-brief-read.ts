@@ -1724,7 +1724,8 @@ export function createSessionRadarRead(deps: SessionBriefReadDeps) {
     }
 
     active += 1;
-    const work = (async (): Promise<{ status: number; body: unknown }> => {
+    let work!: Promise<{ status: number; body: unknown }>;
+    work = Promise.resolve().then(async (): Promise<{ status: number; body: unknown }> => {
       try {
         const cached = (deps.readCache ?? getCachedTailDiscovery)();
         const built = buildObservedSessionInventory({ ...deps, readCache: () => cached }, 2_000);
@@ -1926,10 +1927,12 @@ export function createSessionRadarRead(deps: SessionBriefReadDeps) {
         }
         return { status: 503, body: { error: "session_inventory_unavailable" } };
       } finally {
-        inFlight.delete(queryKey);
+        if (inFlight.get(queryKey) === work) {
+          inFlight.delete(queryKey);
+        }
         active -= 1;
       }
-    })();
+    });
 
     inFlight.set(queryKey, work);
     return work;

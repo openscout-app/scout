@@ -1611,7 +1611,10 @@ export async function waitForScoutFlight(
     onUpdate?: (flight: ScoutFlightRecord, detail: string) => void;
   } = {},
 ): Promise<ScoutFlightRecord> {
-  return waitForBrokerFlight<ScoutFlightRecord>(baseUrl, flightId, options);
+  return waitForBrokerFlight<ScoutFlightRecord>(baseUrl, flightId, {
+    exactFlight: true,
+    ...options,
+  });
 }
 
 export async function loadScoutMessages(options: {

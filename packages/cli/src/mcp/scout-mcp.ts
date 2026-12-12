@@ -817,7 +817,7 @@ type ScoutMcpDependencies = {
   listFlights?: (
     baseUrl: string,
     filter?: { requesterSessionId?: string; requesterId?: string; state?: string; limit?: number },
-  ) => Promise<{ flights: ScoutFlightRecord[]; totalMatched?: number }>;
+  ) => Promise<{ flights: ScoutFlightRecord[]; totalMatched?: number; stateFiltered?: boolean }>;
   readProviderUsage?: (options: { refresh?: boolean }) => Promise<ProviderUsageReport>;
   providerQuotaWatchStorePath?: string;
   providerExecutionIdentity?: ProviderExecutionIdentity;
@@ -8310,7 +8310,7 @@ export function createScoutMcpServer(options: {
         requesterId?: string;
         state?: string;
         limit?: number;
-      }): Promise<{ flights: ScoutFlightRecord[]; totalMatched?: number }> => {
+      }): Promise<{ flights: ScoutFlightRecord[]; totalMatched?: number; stateFiltered?: boolean }> => {
         if (deps.listFlights) {
           return deps.listFlights(brokerUrl, filter);
         }
@@ -8328,19 +8328,43 @@ export function createScoutMcpServer(options: {
         }
         const query = params.toString();
         const path = query ? `/v1/flights?${query}` : "/v1/flights";
-        const payload = await requestScoutBrokerJson<{ flights?: ScoutFlightRecord[]; totalMatched?: number }>(
+        const resolvedSocketPath = (() => {
+          const matchedDefaultSocket = resolveBrokerSocketPathForBaseUrl(brokerUrl);
+          if (matchedDefaultSocket) {
+            return requestEnv.OPENSCOUT_BROKER_SOCKET_PATH?.trim() || matchedDefaultSocket;
+          }
+          const envSocket = requestEnv.OPENSCOUT_BROKER_SOCKET_PATH?.trim();
+          const envBrokerUrl = requestEnv.OPENSCOUT_BROKER_URL?.trim();
+          if (envSocket && envBrokerUrl) {
+            try {
+              if (new URL(brokerUrl).toString() === new URL(envBrokerUrl).toString()) {
+                return envSocket;
+              }
+            } catch {
+              if (brokerUrl.trim() === envBrokerUrl) {
+                return envSocket;
+              }
+            }
+          }
+          return null;
+        })();
+        const payload = await requestScoutBrokerJson<{
+          flights?: ScoutFlightRecord[];
+          totalMatched?: number;
+          stateFiltered?: boolean;
+        }>(
           brokerUrl,
           path,
           {
             signal: AbortSignal.timeout(10_000),
-            socketPath: requestEnv.OPENSCOUT_BROKER_SOCKET_PATH?.trim()
-              || resolveBrokerSocketPathForBaseUrl(brokerUrl),
+            socketPath: resolvedSocketPath,
           },
         );
         const flights = Array.isArray(payload?.flights) ? payload.flights : [];
         return {
           flights,
           ...(typeof payload?.totalMatched === "number" ? { totalMatched: payload.totalMatched } : {}),
+          ...(typeof payload?.stateFiltered === "boolean" ? { stateFiltered: payload.stateFiltered } : {}),
         };
       };
 
@@ -8445,19 +8469,20 @@ export function createScoutMcpServer(options: {
           }
 
           const limit = opts?.limit ?? 20;
-          let scopedResult: { flights: ScoutFlightRecord[]; totalMatched?: number };
+          const pageLimit = 200;
+          let scopedResult: { flights: ScoutFlightRecord[]; totalMatched?: number; stateFiltered?: boolean };
           try {
             if (ownerScope === "session" && explicitSessionId) {
               scopedResult = await fetchScopedBrokerFlights({
                 requesterSessionId: explicitSessionId,
                 ...(opts?.state ? { state: opts.state } : {}),
-                limit: 200,
+                limit: pageLimit,
               });
             } else {
               scopedResult = await fetchScopedBrokerFlights({
                 requesterId: explicitAgentId!,
                 ...(opts?.state ? { state: opts.state } : {}),
-                limit: 200,
+                limit: pageLimit,
               });
             }
           } catch (error) {
@@ -8475,16 +8500,19 @@ export function createScoutMcpServer(options: {
             .filter((flight) => !opts?.state || flight.state === opts.state)
             .sort((a, b) => (b.startedAt ?? 0) - (a.startedAt ?? 0));
           const sliced = sorted.slice(0, limit);
-          const backendIgnoredState = Boolean(opts?.state)
-            && scopedResult.flights.some((flight) => flight.state !== opts.state);
-          const totalMatched = backendIgnoredState
-            ? sorted.length
-            : Math.max(backendTotal, sorted.length);
+          const stateRequested = Boolean(opts?.state);
+          const backendConfirmedStateFilter = !stateRequested || scopedResult.stateFiltered === true;
+          const legacyUnfilteredTruncated = stateRequested
+            && !backendConfirmedStateFilter
+            && (backendTruncated || scopedResult.flights.length >= pageLimit);
+          const totalMatched = backendConfirmedStateFilter
+            ? Math.max(backendTotal, sorted.length)
+            : sorted.length;
           return {
             ownerId,
             ownerScope,
             totalMatched,
-            truncated: totalMatched > sliced.length || (backendIgnoredState && backendTruncated),
+            truncated: totalMatched > sliced.length || legacyUnfilteredTruncated,
             flights: sliced.map(projectFlight),
           };
         },

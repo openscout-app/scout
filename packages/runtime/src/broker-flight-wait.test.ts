@@ -346,4 +346,210 @@ describe("waitForBrokerFlight", () => {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   });
+
+  test("reconciles superseded placeholder cancellation on SSE without failing an active peer handoff", async () => {
+    const handoffs: Array<{ from: string; to: string }> = [];
+    const peerRunning = {
+      id: "flt-peer-1",
+      invocationId: "inv-superseded",
+      requesterId: "operator",
+      targetAgentId: "worker-b",
+      state: "running",
+      summary: "Peer running",
+    };
+    const origCancelled = {
+      id: "flt-orig-1",
+      invocationId: "inv-superseded",
+      requesterId: "operator",
+      targetAgentId: "worker-a",
+      state: "cancelled",
+      summary: "Superseded by peer",
+      metadata: { supersededByFlightId: "flt-peer-1" },
+    };
+    const peerCompleted = {
+      ...peerRunning,
+      state: "completed",
+      summary: "Peer finished",
+    };
+
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = new URL(input instanceof Request ? input.url : String(input));
+      if (url.pathname === "/v1/invocations/inv-superseded/stream") {
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            const enc = new TextEncoder();
+            controller.enqueue(enc.encode(
+              `event: snapshot\ndata: ${JSON.stringify({ invocationId: "inv-superseded", invocation: { id: "inv-superseded" }, flight: peerRunning })}\n\n`,
+            ));
+            setTimeout(() => {
+              controller.enqueue(enc.encode(
+                `event: event\ndata: ${JSON.stringify({ kind: "flight.updated", payload: { flight: origCancelled } })}\n\n`,
+              ));
+            }, 10);
+            setTimeout(() => {
+              controller.enqueue(enc.encode(
+                `event: event\ndata: ${JSON.stringify({ kind: "flight.updated", payload: { flight: peerCompleted } })}\n\n`,
+              ));
+              controller.close();
+            }, 25);
+          },
+        });
+        return new Response(stream, {
+          status: 200,
+          headers: { "content-type": "text/event-stream" },
+        });
+      }
+      if (url.pathname === "/v1/invocations/inv-superseded") {
+        return jsonResponse({ invocationId: "inv-superseded", flight: peerRunning });
+      }
+      return jsonResponse({ error: "unexpected" }, 500);
+    }) as typeof fetch;
+
+    const result = await waitForBrokerFlight("http://broker.test", "flt-orig-1", {
+      invocationId: "inv-superseded",
+      timeoutSeconds: 2,
+      onHandoff: (event) => {
+        handoffs.push({ from: event.fromFlightId, to: event.toFlightId });
+      },
+    });
+
+    expect(result.id).toBe("flt-peer-1");
+    expect(result.state).toBe("completed");
+    expect(handoffs).toEqual([{ from: "flt-orig-1", to: "flt-peer-1" }]);
+  });
+
+  test("cancels HTTP SSE subscription promptly on terminal failure and handles split CRLF boundaries", async () => {
+    let streamCancelled = false;
+    let fetchAborted = false;
+
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(input instanceof Request ? input.url : String(input));
+      if (url.pathname === "/v1/invocations/inv-fail-sse/stream") {
+        init?.signal?.addEventListener("abort", () => {
+          fetchAborted = true;
+        }, { once: true });
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            const enc = new TextEncoder();
+            const failedBlock = `event: event\r\ndata: ${JSON.stringify({
+              kind: "flight.updated",
+              payload: {
+                flight: {
+                  id: "flt-fail-sse",
+                  invocationId: "inv-fail-sse",
+                  requesterId: "operator",
+                  targetAgentId: "worker",
+                  state: "failed",
+                  error: "Boom on SSE",
+                },
+              },
+            })}\r\n\r\n`;
+            // Split right inside the terminating CRLF pair.
+            controller.enqueue(enc.encode(failedBlock.slice(0, failedBlock.length - 1)));
+            setTimeout(() => {
+              controller.enqueue(enc.encode(failedBlock.slice(failedBlock.length - 1)));
+            }, 5);
+          },
+          cancel() {
+            streamCancelled = true;
+          },
+        });
+        return new Response(stream, {
+          status: 200,
+          headers: { "content-type": "text/event-stream" },
+        });
+      }
+      return jsonResponse({ error: "unexpected" }, 500);
+    }) as typeof fetch;
+
+    await expect(
+      waitForBrokerFlight("http://broker.test", "flt-fail-sse", {
+        invocationId: "inv-fail-sse",
+        timeoutSeconds: 2,
+      }),
+    ).rejects.toThrow("Boom on SSE");
+
+    // Allow microtasks from reader.cancel() / transportController.abort() to settle.
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(streamCancelled || fetchAborted).toBe(true);
+    expect(fetchAborted).toBe(true);
+  });
+
+  test("deadline and external abort preempt slow fallbackLoadFlight", async () => {
+    globalThis.fetch = (async () => jsonResponse({ error: "not_found" }, 404)) as typeof fetch;
+
+    const slowFallback = async () => {
+      await new Promise((resolve) => setTimeout(resolve, 250));
+      return {
+        id: "flt-slow-fb",
+        invocationId: "inv-slow-fb",
+        requesterId: "operator",
+        targetAgentId: "worker",
+        state: "completed",
+      };
+    };
+
+    const timeoutStart = performance.now();
+    await expect(
+      waitForBrokerFlight("http://broker.test", "flt-slow-fb", {
+        exactFlight: true,
+        timeoutSeconds: 0.05,
+        fallbackLoadFlight: slowFallback,
+      }),
+    ).rejects.toMatchObject({ kind: "timeout" });
+    expect(performance.now() - timeoutStart).toBeLessThan(200);
+
+    const abortController = new AbortController();
+    setTimeout(() => abortController.abort(new Error("caller_cancelled")), 25);
+    const abortStart = performance.now();
+    await expect(
+      waitForBrokerFlight("http://broker.test", "flt-slow-fb", {
+        exactFlight: true,
+        timeoutSeconds: 2,
+        signal: abortController.signal,
+        fallbackLoadFlight: slowFallback,
+      }),
+    ).rejects.toThrow("caller_cancelled");
+    expect(performance.now() - abortStart).toBeLessThan(200);
+  });
+
+  test("openScoutBrokerEventStream applies backpressure over UDS when consumer does not pull", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "scout-uds-bp-"));
+    tempDirs.push(dir);
+    const socketPath = join(dir, "broker.sock");
+    const chunk = Buffer.alloc(64 * 1024, 0x61);
+    let chunksWritten = 0;
+
+    const server = createServer((_req, res) => {
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      const pump = () => {
+        while (chunksWritten < 256) {
+          chunksWritten += 1;
+          if (!res.write(chunk)) {
+            res.once("drain", pump);
+            return;
+          }
+        }
+        res.end();
+      };
+      pump();
+    });
+
+    await new Promise<void>((resolve) => server.listen(socketPath, resolve));
+    try {
+      const response = await openScoutBrokerEventStream(
+        "http://127.0.0.1:43110",
+        "/v1/invocations/inv-bp/stream",
+        { socketPath },
+      );
+      // Wait without reading from response.body: backpressure must stop the server
+      // well before writing all 256 * 64 KiB (16 MiB).
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      const writtenWithoutReader = chunksWritten;
+      response.close();
+      expect(writtenWithoutReader).toBeLessThan(256);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
 });
