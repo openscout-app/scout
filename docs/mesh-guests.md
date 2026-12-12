@@ -30,10 +30,21 @@ a task; the grant is not a sandbox for those tools.
      --request-id 'guest-approval-1' --json > grant.json
    ```
 
-   Scout 0.7.2+ requires `--pq-public-key` (ML-DSA-65) for hybrid guest signing;
-   guests previously paired with `0.3.x` must upgrade to `scout-tailscale 0.4.0`
-   and be granted again. Approving a guest grant automatically opens
-   guard-protected Tailscale TLS without joining an unmanaged peer mesh.
+   Scout `0.7.2+` requires `--pq-public-key` (ML-DSA-65) for hybrid guest signing.
+   To migrate a guest previously paired with `0.3.x`, preserve the guest's
+   identity, revoke the obsolete classical grant by exact grant ID first
+   (`scout mesh guests revoke <old-grant-id>`), and create a new grant with a
+   fresh `--request-id` carrying both `--public-key` and `--pq-public-key`
+   (keeping the old grant active hits `key_in_use`, and reusing its request ID
+   hits `request_conflict`).
+
+   Automatic guard-protected Tailscale TLS binding without joining a peer mesh
+   ships in runtimes carrying `#611` (post-`0.8.4`; published npm `0.8.4` does
+   not include it). Check that `grant.json` reports `transportReady: true` and
+   that `bootstrap.card` contains an `https://` Tailscale endpoint and 64-hex
+   `tls.spkiFingerprint` before sending it to the guest. If `transportReady` is
+   missing or `false`, confirm Tailscale is up and update the destination
+   runtime rather than silently joining an unmanaged mesh.
    Repeat `--agent` to allow more agents. A positional public key is also
    accepted. `--expires-at` accepts an ISO timestamp or epoch milliseconds.
    The runtime caps expiry at 30 days. Read the effective expiry in the output.
@@ -54,10 +65,13 @@ a task; the grant is not a sandbox for those tools.
    scout-tailscale ask --to '<agent-id>' --wait 20 'Describe what you can help with.'
    ```
 
-   Approving a guest grant binds guard-protected Tailscale TLS automatically
-   when Tailscale is up (`transportReady: true` in the response) and includes
-   the HTTPS endpoint and TLS SPKI pin in the signed node card. The guest must
-   already have network access.
+   On runtimes carrying `#611` (post-`0.8.4`), approving a guest grant binds
+   guard-protected Tailscale TLS automatically when Tailscale is up
+   (`transportReady: true` in `grant.json`) and includes the `https://` endpoint
+   and TLS SPKI pin in `bootstrap.card`. On older runtimes without
+   `transportReady`, update to a release carrying `#611` before handing off
+   `grant.json` rather than silently joining a peer mesh. The guest must already
+   have network access.
    Use `--endpoint '<advertised-https-endpoint>'` if the card lists multiple
    endpoints and automatic selection does not choose the reachable one.
    `connect` verifies the signed, pinned connection before reporting success.

@@ -32,8 +32,20 @@ such as `uv tool install --python 3.14`). The only runtime dependency is
 Before upgrading, check `command -v scout-tailscale` and
 `scout-tailscale --version`. Keep the existing environment, `SCOUT_TAILSCALE_HOME`,
 identity, pins and proxy settings. Installing the client does not pair or grant
-access. Guests previously paired with `0.3.x` must pair again so the owner's
-grant records the ML-DSA-65 public key.
+access.
+
+**Upgrading from `0.3.x` (classical grants):** Scout `0.7.2+` refuses
+Ed25519-only guest signatures, and keeping an active classical grant for the
+same Ed25519 key triggers `key_in_use` (reusing the old `--request-id` with a
+new `pqPublicKey` triggers `request_conflict`). Use this exact replacement
+sequence:
+
+1. Upgrade `scout-tailscale` to `0.4.0` while preserving `SCOUT_TAILSCALE_HOME`
+   (keeps `key.pem` and adds `pq.key`).
+2. On each approved machine, revoke the obsolete classical grant by its exact
+   grant ID (`scout mesh guests list`, then `scout mesh guests revoke <grant-id>`).
+3. Create a fresh approval with a **new** `--request-id` (or a new hosted
+   matching-code request) carrying both `publicKey` and `pqPublicKey`.
 
 For a fresh installation:
 
@@ -77,8 +89,14 @@ scout mesh guests grant \
   --json > grant.json
 ```
 
-Approving a guest grant automatically binds guard-protected Tailscale TLS on
-the runtime without joining an unmanaged peer mesh. Verify `bootstrap.nodeKeyId`
+Scout `0.7.2+` requires `--pq-public-key` for hybrid guest signing. Automatic
+guard-protected Tailscale TLS binding without joining a peer mesh ships in
+runtimes carrying `#611` (post-`0.8.4`; not present in npm `0.8.4`). Inspect
+`grant.json` before sharing it: verify `transportReady: true` and that
+`bootstrap.card` lists an `https://` Tailscale endpoint plus a 64-hex
+`tls.spkiFingerprint`. If `transportReady` is missing or `false`, bring
+Tailscale up or update the destination runtime to a build carrying `#611`
+rather than silently joining an unmanaged peer mesh. Verify `bootstrap.nodeKeyId`
 through a separate trusted channel, then import the owner's file on the guest:
 
 ```sh
