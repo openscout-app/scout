@@ -41,7 +41,7 @@ const CREDENTIAL_ROUTES: RegExp[] = [
   /^\/api\/pairing(\/|-state|$)/,
   /^\/api\/invites(\/|$)/,
   /^\/api\/scoutbot\/credentials(\/|$)/,
-  /^\/api\/solo-pro\/(login|access)(\/|$)/,
+  /^\/api\/(account|solo-pro)(\/|$)/,
   /^\/api\/chat\/bootstrap$/,
 ];
 
