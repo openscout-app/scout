@@ -244,7 +244,7 @@ function verifySymlinkFreeDirChain(
   assertPinnedDirectoryUnchanged(cursor, expectedTargetDev, expectedTargetIno, "Workspace root");
 }
 
-async function resolveCanonicalContainmentRoot(currentDirectory: string): Promise<{
+export async function resolveCanonicalContainmentRoot(currentDirectory: string): Promise<{
   root: string;
   rootDev: number;
   rootIno: number;
@@ -461,14 +461,26 @@ function captureAndVerifyNoSymlinkPath(
   return verified;
 }
 
-function readContainedRegularFile(
+export function readContainedRegularFile(
   inputPath: string,
-  currentDirectory: string,
-  canonicalRoot: string,
-  rootDev: number,
-  rootIno: number,
+  containment: {
+    root: string;
+    rootDev: number;
+    rootIno: number;
+    canonicalCwd: string;
+    cwdDev: number;
+    cwdIno: number;
+  },
   maxBytes: number,
 ): ContextSpliceItem {
+  const {
+    root: canonicalRoot,
+    rootDev,
+    rootIno,
+    canonicalCwd: currentDirectory,
+    cwdDev,
+    cwdIno,
+  } = containment;
   const trimmed = inputPath.trim();
   if (!trimmed || trimmed.includes("\0")) {
     throw new ContextSpliceError("path_outside_root", `Invalid attach file path "${inputPath}".`);
@@ -479,6 +491,10 @@ function readContainedRegularFile(
       `Refused to splice secret or credential file "${trimmed}".`,
     );
   }
+
+  // Re-verify the pinned repository root AND original configured workspace identity
+  // (including symlink-free directory chain from Git root to nested workspace) before resolving/opening.
+  verifySymlinkFreeDirChain(canonicalRoot, rootDev, rootIno, currentDirectory, cwdDev, cwdIno);
 
   const resolvedPath = resolve(currentDirectory, trimmed);
   if (!isWithinRoot(canonicalRoot, resolvedPath)) {
@@ -531,6 +547,7 @@ function readContainedRegularFile(
       );
     }
     const postVerified = captureAndVerifyNoSymlinkPath(canonicalRoot, rootDev, rootIno, relFromRoot);
+    verifySymlinkFreeDirChain(canonicalRoot, rootDev, rootIno, currentDirectory, cwdDev, cwdIno);
     if (postVerified.length !== preVerified.length) {
       throw new ContextSpliceError(
         "path_outside_root",
@@ -721,7 +738,7 @@ async function runContainedGitDiffRange(
   return diffRes.stdout;
 }
 
-async function readContainedGitDiff(
+export async function readContainedGitDiff(
   attachDiff: boolean | string,
   containment: {
     gitTopLevel: string | null;
@@ -852,7 +869,6 @@ export async function buildCallerContextSplice(
   const maxTotalBytes = input.maxTotalBytes ?? DEFAULT_MAX_TOTAL_SPLICE_BYTES;
 
   const containment = await resolveCanonicalContainmentRoot(input.currentDirectory);
-  const { root, rootDev, rootIno, canonicalCwd } = containment;
   const rawItems: ContextSpliceItem[] = [];
 
   if (hasDiff) {
@@ -861,7 +877,7 @@ export async function buildCallerContextSplice(
 
   const seenCanonicalLabels = new Set<string>();
   for (const filePath of rawFiles) {
-    const item = readContainedRegularFile(filePath, canonicalCwd, root, rootDev, rootIno, maxFileBytes);
+    const item = readContainedRegularFile(filePath, containment, maxFileBytes);
     if (seenCanonicalLabels.has(item.label)) {
       continue;
     }

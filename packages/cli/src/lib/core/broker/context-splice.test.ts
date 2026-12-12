@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { execSystemFile } from "@openscout/runtime/setup";
@@ -9,6 +9,9 @@ import {
   buildCallerContextSplice,
   ContextSpliceError,
   isSecretPathBlocked,
+  readContainedGitDiff,
+  readContainedRegularFile,
+  resolveCanonicalContainmentRoot,
 } from "./context-splice.ts";
 
 const tempDirs: string[] = [];
@@ -260,5 +263,45 @@ describe("buildCallerContextSplice", () => {
       currentDirectory: sshRepo,
       attachDiff: true,
     })).rejects.toThrow(/secret or credential directory/u);
+  });
+
+  test("preserves and verifies pinned nested workspace identity across both direct file and git diff attachments", async () => {
+    const repo = await initTempGitRepo();
+    const nested = join(repo, "packages", "sub");
+    const replacement = join(repo, "packages", "sub-replacement");
+    const movedAway = join(repo, "packages", "sub-moved");
+    mkdirSync(nested, { recursive: true });
+    writeFileSync(join(nested, "fixture.txt"), "ORIGINAL_WORKSPACE_MARKER\n", "utf8");
+    await runGit(repo, ["add", "packages/sub/fixture.txt"]);
+    await runGit(repo, ["commit", "-m", "add nested workspace fixture"]);
+    writeFileSync(join(nested, "fixture.txt"), "ORIGINAL_WORKSPACE_UPDATED\n", "utf8");
+
+    // Unchanged nested workspace succeeds for both diff and file attachments.
+    const unchanged = await buildCallerContextSplice({
+      currentDirectory: nested,
+      attachDiff: true,
+      attachFiles: ["fixture.txt"],
+    });
+    expect(unchanged).not.toBeNull();
+    expect(unchanged!.items).toHaveLength(2);
+    expect(unchanged!.items[1]!.content).toContain("ORIGINAL_WORKSPACE_UPDATED");
+
+    // Pin containment for the original nested workspace, then replace the nested directory
+    // while keeping the parent Git repository root untouched.
+    const containment = await resolveCanonicalContainmentRoot(nested);
+    mkdirSync(replacement, { recursive: true });
+    writeFileSync(join(replacement, "fixture.txt"), "REPLACEMENT_WORKSPACE_MARKER\n", "utf8");
+    renameSync(nested, movedAway);
+    renameSync(replacement, nested);
+
+    // Direct file attachment MUST reject the replaced nested workspace.
+    expect(() =>
+      readContainedRegularFile("fixture.txt", containment, 1024),
+    ).toThrow(/Workspace root changed during splice verification/u);
+
+    // Git diff attachment MUST also reject the replaced nested workspace.
+    await expect(
+      readContainedGitDiff(true, containment, 4096),
+    ).rejects.toThrow(/Workspace root changed during splice verification/u);
   });
 });
