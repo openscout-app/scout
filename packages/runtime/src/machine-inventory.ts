@@ -336,6 +336,11 @@ export type CollectMachineEvidenceOptions = {
   localHostName?: string | null;
   /** Force a fresh scan rather than accepting whatever the probes have cached. */
   refresh?: boolean;
+  /**
+   * Include active direct-network discovery (Tailscale peer status and LAN
+   * mDNS/ARP scans). When false, only passive local/durable evidence runs.
+   */
+  includeDirectDiscovery?: boolean;
   includeTerminalHosts?: boolean;
   /** Read ~/.ssh/config into the fleet. On by default. */
   includeSshConfig?: boolean;
@@ -349,18 +354,23 @@ export async function collectMachineEvidence(
   options: CollectMachineEvidenceOptions = {},
 ): Promise<MachineEvidence[]> {
   const observedAt = Date.now();
-  if (options.refresh) lanScanProbe.invalidate("machines.scan");
+  const includeDirectDiscovery = options.includeDirectDiscovery !== false;
+  if (includeDirectDiscovery && options.refresh) lanScanProbe.invalidate("machines.scan");
 
   const [tailscale, lan, terminalHosts, ssh] = await Promise.all([
     // `fresh` without options honours the probe's own TTL, so a non-refresh
     // pass is still cheap. `read` would have returned null on a cold cache and
     // silently dropped the entire tailnet from the first pass after boot.
-    tailscaleStatusProbe.fresh(options.refresh ? { maxAgeMs: 0 } : undefined)
-      .then((snapshot) => snapshot.value)
-      .catch(() => null),
-    lanScanProbe.fresh(options.refresh ? { maxAgeMs: 0 } : undefined)
-      .then((snapshot) => snapshot.value)
-      .catch(() => null),
+    includeDirectDiscovery
+      ? tailscaleStatusProbe.fresh(options.refresh ? { maxAgeMs: 0 } : undefined)
+          .then((snapshot) => snapshot.value)
+          .catch(() => null)
+      : Promise.resolve(null),
+    includeDirectDiscovery
+      ? lanScanProbe.fresh(options.refresh ? { maxAgeMs: 0 } : undefined)
+          .then((snapshot) => snapshot.value)
+          .catch(() => null)
+      : Promise.resolve(null),
     options.includeTerminalHosts === false
       ? Promise.resolve([] as HostMachineEvidence[])
       : collectLocalTerminalHostEvidence({

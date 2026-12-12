@@ -14,6 +14,61 @@ export type OpenScoutNetworkRuntimeSettings = {
   keepPairingRelayRunning: boolean;
 };
 
+export type DirectNetworkingRuntimeSettings = {
+  /**
+   * Whether direct peer-to-peer networking (Tailscale/LAN discovery, Bonjour
+   * beacons, managed local pairing relay, and direct peer probing) is active.
+   * Local execution, hosted account pairing, and hosted MCP connectors operate
+   * independently when this is disabled.
+   */
+  enabled: boolean;
+};
+
+export function defaultDirectNetworkingSettings(): DirectNetworkingRuntimeSettings {
+  return {
+    enabled: false,
+  };
+}
+
+export function normalizeDirectNetworkingSettings(
+  input: unknown,
+  legacyOpenScoutNetwork?: unknown,
+): DirectNetworkingRuntimeSettings {
+  const base = defaultDirectNetworkingSettings();
+  const record = isRecord(input) ? input : {};
+  if (typeof record.enabled === "boolean") {
+    return { enabled: record.enabled };
+  }
+  if (isRecord(legacyOpenScoutNetwork) && legacyOpenScoutNetwork.discoveryEnabled === true) {
+    return { enabled: true };
+  }
+  return base;
+}
+
+export function resolveDirectNetworkingSettingsFromNetwork(network: unknown): DirectNetworkingRuntimeSettings {
+  const record = isRecord(network) ? network : {};
+  return normalizeDirectNetworkingSettings(record.directNetworking, record.openScoutNetwork);
+}
+
+export function readDirectNetworkingSettingsSync(): DirectNetworkingRuntimeSettings {
+  try {
+    const raw = readFileSync(resolveOpenScoutSupportPaths().settingsPath, "utf8");
+    const parsed = JSON.parse(raw) as unknown;
+    const network = isRecord(parsed) && isRecord(parsed.network) ? parsed.network : {};
+    return resolveDirectNetworkingSettingsFromNetwork(network);
+  } catch {
+    return defaultDirectNetworkingSettings();
+  }
+}
+
+export function directNetworkingEnabled(env: RuntimeEnv = process.env): boolean {
+  const explicit = readBooleanEnv(env.OPENSCOUT_DIRECT_NETWORKING);
+  if (explicit !== undefined) {
+    return explicit;
+  }
+  return readDirectNetworkingSettingsSync().enabled;
+}
+
 export function defaultOpenScoutNetworkSettings(): OpenScoutNetworkRuntimeSettings {
   return {
     discoveryEnabled: false,
@@ -67,12 +122,6 @@ export function openScoutNetworkServiceEnvironment(env: RuntimeEnv = process.env
   const next: RuntimeEnv = {};
   if (!hasEnv(env, "OPENSCOUT_MESH_RENDEZVOUS_URL")) {
     next.OPENSCOUT_MESH_RENDEZVOUS_URL = settings.rendezvousUrl;
-  }
-  if (
-    !hasEnv(env, "OPENSCOUT_PAIRING_RELAY_URL")
-    && !hasEnv(env, "OPENSCOUT_MOBILE_PAIRING_RELAY_URL")
-  ) {
-    next.OPENSCOUT_PAIRING_RELAY_URL = settings.pairingRelayUrl;
   }
   return next;
 }

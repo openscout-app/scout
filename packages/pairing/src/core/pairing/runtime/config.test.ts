@@ -53,3 +53,42 @@ test("pairing config uses the local Scout pairing port before the legacy file", 
 
   expect(resolvedPairingConfig({}).port).toBe(45631);
 });
+
+test("pairing config resolves the hosted relay even when direct discovery is disabled", () => {
+  const home = join(tmpdir(), `openscout-pairing-relay-decoupled-${Date.now()}-${Math.random().toString(16).slice(2)}`);
+  const supportDir = join(home, "support");
+  testDirectories.add(home);
+  mkdirSync(supportDir, { recursive: true });
+  writeFileSync(join(supportDir, "settings.json"), JSON.stringify({
+    network: {
+      openScoutNetwork: {
+        discoveryEnabled: false,
+        pairingRelayUrl: "wss://mesh.oscout.net/v1/relay",
+        keepPairingRelayRunning: true,
+      },
+    },
+  }), "utf8");
+  const prevSupport = process.env.OPENSCOUT_SUPPORT_DIRECTORY;
+  process.env.HOME = home;
+  process.env.OPENSCOUT_HOME = join(home, ".openscout");
+  process.env.OPENSCOUT_SUPPORT_DIRECTORY = supportDir;
+  try {
+    expect(resolvedPairingConfig({}).relay).toBe("wss://mesh.oscout.net/v1/relay");
+    // Non-production instances stay isolated from the default hosted relay.
+    expect(resolvedPairingConfig({ OPENSCOUT_INSTANCE: "dev" }).relay).toBeNull();
+
+    writeFileSync(join(supportDir, "settings.json"), JSON.stringify({
+      network: {
+        openScoutNetwork: {
+          discoveryEnabled: false,
+          pairingRelayUrl: "wss://mesh.oscout.net/v1/relay",
+          keepPairingRelayRunning: false,
+        },
+      },
+    }), "utf8");
+    expect(resolvedPairingConfig({}).relay).toBeNull();
+  } finally {
+    if (prevSupport === undefined) delete process.env.OPENSCOUT_SUPPORT_DIRECTORY;
+    else process.env.OPENSCOUT_SUPPORT_DIRECTORY = prevSupport;
+  }
+});

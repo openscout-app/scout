@@ -1,3 +1,4 @@
+import { directNetworkingEnabled } from "@openscout/runtime/mesh";
 import {
   pairingPaths,
   requestLocalPairingOpportunity,
@@ -143,17 +144,22 @@ export async function startScoutPairingSession(input: {
   const resolvedRelayUrl = input.forceManagedRelay
     ? null
     : input.relayUrl?.trim() || config.relay;
+  const startLocalRelay = Boolean(input.forceManagedRelay || directNetworkingEnabled());
 
   try {
     let managedRelay: Awaited<ReturnType<typeof startManagedRelay>> | null = null;
-    try {
-      managedRelay = await startManagedRelay(config.port + 1);
-    } catch (error) {
-      if (!resolvedRelayUrl) {
-        throw error;
+    if (startLocalRelay) {
+      try {
+        managedRelay = await startManagedRelay(config.port + 1);
+      } catch (error) {
+        if (!resolvedRelayUrl) {
+          throw error;
+        }
+        const detail = error instanceof Error ? error.message : String(error);
+        console.warn(`[pairing] managed relay unavailable; continuing with configured relay: ${detail}`);
       }
-      const detail = error instanceof Error ? error.message : String(error);
-      console.warn(`[pairing] managed relay unavailable; continuing with configured relay: ${detail}`);
+    } else if (!resolvedRelayUrl) {
+      throw new Error("Hosted pairing relay is not configured and direct networking is disabled.");
     }
     relay = managedRelay;
 

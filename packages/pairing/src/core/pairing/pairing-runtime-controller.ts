@@ -4,6 +4,7 @@ import { bonjourNameRecord, pairingComputerName, startScoutPairLanBeacon, type S
 import {
   resolvedPairingConfig,
 } from "./runtime/config.ts";
+import { directNetworkingEnabled } from "@openscout/runtime/mesh";
 import { spawn, type ChildProcess } from "node:child_process";
 import { renderQRCode } from "./runtime/bridge/qr.ts";
 import { startPairingRendezvousPublisher } from "./runtime/rendezvous.ts";
@@ -120,6 +121,13 @@ export async function runPairingRuntimeController(): Promise<void> {
   await startControlledPairingRuntime(state);
 }
 
+class PairingTransportUnconfiguredError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "PairingTransportUnconfiguredError";
+  }
+}
+
 async function startControlledPairingRuntime(state: PairingRuntimeControllerState): Promise<void> {
   clearRuntimeControllerTimers(state);
   await stopControlledPairingRuntime(state);
@@ -127,6 +135,7 @@ async function startControlledPairingRuntime(state: PairingRuntimeControllerStat
   const config = resolvedPairingConfig();
   const relayPort = config.port + 1;
   const resolvedRelayUrl = config.relay?.trim() || null;
+  const directNetworking = directNetworkingEnabled();
   const identity = loadOrCreateIdentity();
   const publicKeyHex = bytesToHex(identity.publicKey);
 
@@ -144,14 +153,18 @@ async function startControlledPairingRuntime(state: PairingRuntimeControllerStat
 
   try {
     let managedRelay: StartedManagedRelay | null = null;
-    try {
-      managedRelay = await startManagedRelay(relayPort);
-    } catch (error) {
-      if (!resolvedRelayUrl) {
-        throw error;
+    if (directNetworking) {
+      try {
+        managedRelay = await startManagedRelay(relayPort);
+      } catch (error) {
+        if (!resolvedRelayUrl) {
+          throw error;
+        }
+        const detail = error instanceof Error ? error.message : String(error);
+        console.warn(`[pairing] managed relay unavailable; continuing with configured relay: ${detail}`);
       }
-      const detail = error instanceof Error ? error.message : String(error);
-      console.warn(`[pairing] managed relay unavailable; continuing with configured relay: ${detail}`);
+    } else if (!resolvedRelayUrl) {
+      throw new PairingTransportUnconfiguredError("Hosted pairing relay is not configured and direct networking is disabled.");
     }
     state.relay = managedRelay;
 
@@ -180,7 +193,7 @@ async function startControlledPairingRuntime(state: PairingRuntimeControllerStat
     }
 
     let bonjour: BonjourAdvertisement | null = null;
-    bonjour = managedRelay
+    bonjour = directNetworking && managedRelay
       ? startBonjourRelayAdvertisement({
           port: relayPort,
           name: await pairingComputerName(),
@@ -253,20 +266,23 @@ async function startControlledPairingRuntime(state: PairingRuntimeControllerStat
       catch (error) { console.warn("[pairing] account discovery lease not renewed", error); }
     }, 30_000);
     state.accountHeartbeatTimer.unref?.();
-    // Remote-relay hosts still advertise the core's real /pair listener.
-    state.lanBeacon = startScoutPairLanBeacon(() => Boolean(state.bonjour), { webPort: state.runtime.config.port });
+    // Remote-relay hosts still advertise the core's real /pair listener only when direct networking is enabled.
+    state.lanBeacon = directNetworking
+      ? startScoutPairLanBeacon(() => Boolean(state.bonjour), { webPort: state.runtime.config.port })
+      : null;
   } catch (error) {
     const detail = error instanceof Error ? error.message : String(error);
+    const unconfigured = error instanceof PairingTransportUnconfiguredError;
     writeCurrent(state, {
-      status: "error",
-      statusLabel: "Error",
+      status: unconfigured ? "stopped" : "error",
+      statusLabel: unconfigured ? "Unconfigured" : "Error",
       statusDetail: detail,
       connectedPeerFingerprint: null,
       relay: null,
       pairing: null,
       childPid: null,
     });
-    if (!state.intentionalStop) {
+    if (!state.intentionalStop && !unconfigured) {
       scheduleRestart(state);
     }
   }

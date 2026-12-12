@@ -2,7 +2,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
 
-import { loadLocalConfig, resolvePairingPort, resolveOpenScoutPairingHome } from "@openscout/runtime/config";
+import { loadLocalConfig, resolveOpenScoutInstanceName, resolvePairingPort, resolveOpenScoutPairingHome } from "@openscout/runtime/config";
 import { readOpenScoutNetworkSettingsSync } from "@openscout/runtime/mesh";
 
 export type PairingSessionConfig = {
@@ -89,10 +89,11 @@ function parseEnvPort(env: NodeJS.ProcessEnv): number | undefined {
 export function resolvedPairingConfig(env: NodeJS.ProcessEnv = process.env) {
   const config = loadPairingConfig();
   const osn = readOpenScoutNetworkSettingsSync();
+  const isProdInstance = resolveOpenScoutInstanceName(env) === "prod";
   const relay = env.OPENSCOUT_PAIRING_RELAY_URL?.trim()
     || env.OPENSCOUT_MOBILE_PAIRING_RELAY_URL?.trim()
     || config.relay
-    || (osn.discoveryEnabled ? osn.pairingRelayUrl : undefined);
+    || (isProdInstance && osn.keepPairingRelayRunning ? osn.pairingRelayUrl : undefined);
   const filePort = isValidPort(config.port) ? config.port : undefined;
   const localConfigPort = loadLocalConfig().ports?.pairing;
   return {

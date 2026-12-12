@@ -107,6 +107,7 @@ import { BrokerT3Service } from "./t3/broker-service.js";
 import { externalSessionConnections, devinSessionTransport } from "./external-session-transport.js";
 import { BrokerMessageHistory } from "./broker-message-history.js";
 import { startBrokerOtlpReceiver } from "./otlp/broker-lifecycle.js";
+import { directNetworkingEnabled } from "./open-scout-network.js";
 import { configureOtlpTracingFromEnv } from "./trace-context.js";
 import { memoryMaintenanceFromEnv } from "./broker-memory-maintenance.js";
 import { scoutbotIsolationMetadata } from "./scoutbot-isolation.js";
@@ -1213,6 +1214,7 @@ const meshDiscoveryService = new BrokerMeshDiscoveryService({
   trustedPeerNodeIds: () => new Set(
     trustedPeerStore?.listTrustedPeers().flatMap((peer) => peer.nodeId ? [peer.nodeId] : []) ?? [],
   ),
+  directDiscoveryEnabled: () => directNetworkingEnabled(),
   fetchPeerAgents: (peerBrokerUrl) => fetchPeerAgents(peerBrokerUrl, daemonMeshPeerFetch),
   log: (message) => console.log(message),
 });
@@ -4765,6 +4767,7 @@ const machineService = new BrokerMachineService({
   nodes: () => runtime.snapshot().nodes,
   localNodeId: nodeId,
   localHostName: hostname(),
+  directDiscoveryEnabled: () => directNetworkingEnabled(),
 });
 
 const meshApprovalsConfigFile = meshApprovalsConfigPath(supportDirectory);
