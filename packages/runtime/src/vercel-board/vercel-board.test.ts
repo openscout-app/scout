@@ -1,3 +1,4 @@
+import { formatControlBlock } from "./control.js";
 import { afterEach, expect, test } from "bun:test";
 import type { CollaborationEvent, CollaborationRecord, ConversationDefinition, FlightRecord, ScoutDeliverRequest, ScoutDeliverResponse, VercelBoardAgentRoute, VercelBoardHandoffEvent, WorkItemRecord } from "@openscout/protocol";
 import { agentOwnerId, vercelBoardAgentProfile, vercelBoardCanHeader, validateVercelBoardConnectionConfig } from "@openscout/protocol";
@@ -1977,4 +1978,57 @@ test("reconnecting the same connection ID to another board with the same message
   expect(texts).not.toContain("old task");
   expect(texts).toEqual(["new 0", "new 1", "new 2", "new 3", "new 4", "new 5"]);
   expect((await h.service.status("c1"))[0]!.boardReset).toMatchObject({ reason: expect.stringContaining(`message ${old} on the board was created at`) });
+});
+
+test("machine rules narrow live room delivery and automatic role claims without changing the connection", async () => {
+  const h = serviceHarness(undefined, {
+    localAgents: () => [{ id: "dev" }, { id: "critic" }], roomRouterDebounceMs: 0,
+  });
+  const channels = ["work", "scout/control"];
+  await h.connect({ channels, selfServe: ["work"], probe: false });
+  const operator = new VercelBoardHttpTransport({ ...connection, channels }, async () => h.board.token, h.board.fetch).as(null);
+  const pump = async () => { await h.service.pump("c1"); await h.service.roomRouterIdle("c1"); };
+  const manifest = (rules: object) => formatControlBlock("Preferences", "scout-channels", 1, { channels: rules });
+  await operator.post({ channel: "scout/control", id: "shared", labels: { kind: "channels" },
+    text: manifest({ work: { follow: true, delivery: "mention", role: "builder" } }) });
+  await pump();
+  const host = (await operator.channelMessages({ channel: "scout/control" })).messages.find(m => m.labels.kind === "host")!;
+  expect(host.text).toContain("node-a");
+  for (const [agentId, role] of [["dev", "builder"], ["critic", "reviewer"]] as const) {
+    await h.service.declareRole({ connectionId: "c1", actorId: "operator", agentId, role });
+  }
+  const preferences = await operator.post({ channel: "scout/control", id: "override",
+    labels: { kind: "machine-channels", hostcard: host.id },
+    text: manifest({ work: { follow: true, delivery: "broadcast", role: "reviewer" } }) });
+  await operator.post({ channel: "work", id: "notice", text: "Release is ready" });
+  await pump();
+  expect(h.deliveries.map(d => d.target)).toEqual([{ kind: "agent_id", agentId: "critic" }]);
+  expect(h.deliveries[0]!.messageMetadata?.vercelBoardWakeReason).toBe("broadcast");
+  const task = h.board.createTask({ channel: "work", text: "Build", for: h.board.principal + "+builder", as: null });
+  await pump();
+  expect(h.board.task(task)?.state).toBe("ready");
+
+  h.board.editReply(preferences.id, manifest({ work: { follow: true, delivery: "direct-reply", role: "reviewer" } }));
+  const root = await operator.as("critic").post({ channel: "work", text: "Review?", id: "root" });
+  h.board.replyAs(root.id, "Looks good");
+  await operator.post({ channel: "work", text: "@critic unrelated mention", id: "ignored" });
+  await pump();
+  expect(h.deliveries.map(d => d.messageMetadata?.vercelBoardWakeReason)).toEqual(["broadcast", "direct-reply"]);
+
+  h.board.editReply(preferences.id, manifest({ work: { follow: true, delivery: "muted" } }));
+  h.board.replyAs(root.id, "@critic muted");
+  await pump();
+  expect(h.deliveries.filter(d => d.messageMetadata?.vercelBoardWakeReason)).toHaveLength(2);
+  expect(h.board.task(task)?.state).toBe("ready");
+  h.board.editReply(preferences.id, manifest({ work: { follow: false } }));
+  h.board.replyAs(root.id, "@critic unfollowed");
+  await pump();
+  expect(h.deliveries).toHaveLength(2);
+  expect(h.board.task(task)?.state).toBe("ready");
+  h.board.editReply(preferences.id, manifest({}));
+  await operator.post({ channel: "work", text: "@dev @critic shared", id: "shared-again" });
+  await pump();
+  expect(h.deliveries.at(-1)?.target).toEqual({ kind: "agent_id", agentId: "dev" });
+  expect(h.board.task(task)?.state).toBe("claimed");
+  expect((await h.service.status("c1"))[0]?.channels).toEqual(channels);
 });

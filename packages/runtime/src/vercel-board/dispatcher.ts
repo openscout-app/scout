@@ -23,6 +23,7 @@ export interface VercelBoardDispatcherDeps {
   mirror: VercelBoardMirror;
   /** The channels with a local copy. Demand comes from the copy only. */
   channels(): string[];
+  role?(channel: string): string | undefined;
   /** Read the task from the board again before a claim. */
   read(taskId: string): Promise<VercelBoardWireMessage | null>;
   /** Whether the connection can claim now: it holds the host lock and is not in an error state. */
@@ -128,7 +129,7 @@ export class VercelBoardDispatcher {
     if ("error" in settings) return { taskId, channel: view.channel, policy: settings.policy, outcome: "skip", reason: settings.error, trail: [], at };
     if (config.dispatch?.enabled === false) return { taskId, channel: view.channel, policy: settings.policy, outcome: "skip", reason: "the dispatcher is paused for this connection", trail: [], at };
     if (!config.channels.includes(view.channel)) return { taskId, channel: view.channel, policy: settings.policy, outcome: "skip", reason: "the channel is not followed", trail: [], at };
-    if (!this.deps.channels().includes(view.channel)) return { taskId, channel: view.channel, policy: settings.policy, outcome: "skip", reason: "the channel is not mirrored; the dispatcher reads demand from the copy only", trail: [], at };
+    if (!this.deps.channels().includes(view.channel)) return { taskId, channel: view.channel, policy: settings.policy, outcome: "skip", reason: "the channel is not mirrored or automatic delivery is disabled", trail: [], at };
     if (message.deleted || message.task.state !== "ready") return { taskId, channel: view.channel, policy: settings.policy, outcome: "skip", reason: `the task is ${message.deleted ? "deleted" : message.task.state}, not ready`, trail: [], at };
     const busy = new Set(this.deps.store.activeCustody(config.id).map(row => row.agentId));
     const routes = this.routes();
@@ -154,6 +155,10 @@ export class VercelBoardDispatcher {
    * that points at a gone or busy agent is never silent.
    */
   private async decideRoutable(view: TaskView, agents: VercelBoardDispatchAgent[], routes: Map<string, VercelBoardAgentRoute>, settings: Exclude<ReturnType<typeof vercelBoardDispatchSettings>, { error: string }>, at: number): Promise<VercelBoardDispatchDecision> {
+    const role = this.deps.role?.(view.channel);
+    if (role) {
+      agents = agents.filter(agent => agent.roles.includes(role)).map(agent => ({ ...agent, roles: [role] }));
+    }
     const unroutable = (agentId: string) => { const route = routes.get(agentId); return route && route.state !== "routable" ? route : undefined; };
     const reachable = agents.filter(agent => !unroutable(agent.agentId));
     const decision = await vercelBoardDecide(this.candidate(view, reachable), settings, this.registry, at);
@@ -225,6 +230,7 @@ export class VercelBoardDispatcher {
           this.record(confirmed ?? { ...decision, outcome: "skip", reason: "the board's copy no longer passes the policy" });
           continue;
         }
+        if (!this.deps.channels().includes(channel)) continue;
         busy.add(confirmed.agentId!);
         try {
           await this.deps.claim(root, { agentId: confirmed.agentId!, profile: confirmed.profile!, policy: confirmed.policy });

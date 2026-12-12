@@ -1,3 +1,5 @@
+import { BoardPreferences } from "./preferences.js";
+import { SCOUT_CONTROL_CHANNEL } from "./control.js";
 import type { CollaborationProjection } from "../broker-durable-record-store.js";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
@@ -111,6 +113,7 @@ interface LiveConnection {
   mirror: VercelBoardMirror;
   /** A channel in a backfill or a re-read. Absent means its stored state. */
   phases: Map<string, VercelBoardMirrorState>;
+  preferences: BoardPreferences;
   follower: VercelBoardFollower;
   custody: VercelBoardCustody;
   outbox: VercelBoardOutbox;
@@ -251,11 +254,14 @@ export class BrokerVercelBoardService {
       }));
     const live: LiveConnection = {
       config, credential, transport, worker, store, mirror, phases: new Map(), state: "connecting", readsBlockedUntil: 0, abort: new AbortController(), timers: [],
+      preferences: new BoardPreferences(config, transport, this.options.nodeId, this.now, this.options.warn),
       follower: undefined as never, custody: undefined as never, dispatcher: undefined as never, lead: undefined as never, roomRouter: undefined as never,
       outbox: new VercelBoardOutbox({ connection: config, transport, store }),
     };
     live.roomRouter = new VercelBoardRoomRouter({
       connection: config,
+      rule: channel => live.preferences.rule(channel),
+      parent: id => mirror.message(config.id, id),
       nodeId: this.options.nodeId,
       operatorId: this.options.operatorId,
       operatorHandle: this.options.operatorHandle,
@@ -269,6 +275,7 @@ export class BrokerVercelBoardService {
     });
     live.follower = new VercelBoardFollower({
       connection: config, transport, store, mirror, now: this.now,
+      beforeDelta: () => live.preferences.refresh(),
       apply: roots => this.applyRoots(live, roots),
       missing: ids => this.applyMissing(live, ids),
       published: rows => {
@@ -292,7 +299,11 @@ export class BrokerVercelBoardService {
     });
     live.dispatcher = new VercelBoardDispatcher({
       config: () => live.config, store, mirror, now: this.now,
-      channels: () => vercelBoardMirroredChannels(live.config),
+      channels: () => vercelBoardMirroredChannels(live.config).filter(channel => {
+        const rule = live.preferences.rule(channel);
+        return !rule || (rule.follow && !rule.muted && rule.delivery !== "muted");
+      }),
+      role: channel => live.preferences.rule(channel)?.role,
       read: id => live.transport.message(id),
       // "connecting" lasts until the first long poll returns, up to FOLLOW_WAIT_SECONDS on a quiet
       // board. The task is read from the board again before any claim, so only an error state stops it.
@@ -326,6 +337,7 @@ export class BrokerVercelBoardService {
   }
 
   private close(live: LiveConnection, state: VercelBoardConnectionState): void {
+    live.preferences.reset();
     live.abort.abort();
     live.roomRouter.stop();
     live.worker?.stop();
@@ -347,6 +359,11 @@ export class BrokerVercelBoardService {
 
   private run(live: LiveConnection): void {
     this.every(live, LEASE_RENEW_MS, async () => this.renewLease(live));
+    this.every(live, 15_000, async () => {
+      if (!live.preferences.enabled || !live.grant || live.readsBlockedUntil > this.now()) return;
+      await this.checkBoard(live);
+      await live.preferences.refresh();
+    });
     // The sweep: renew and settle held claims, then a dispatcher pass for agents that came free.
     this.every(live, TICK_MS, async () => { await live.custody.tick(); await live.dispatcher.pass(); await live.lead.pass(); });
     this.every(live, OUTBOX_MS, () => live.outbox.drainAll());
@@ -423,6 +440,7 @@ export class BrokerVercelBoardService {
 
   /** Another board is behind the connection: drop the copy of the old one and read the new one from the start. */
   private resetBoardCopy(live: LiveConnection, reason: string): void {
+    live.preferences.reset();
     live.store.resetBoardCopy(live.config.id);
     live.phases.clear();
     live.boardList = undefined;
@@ -546,6 +564,7 @@ export class BrokerVercelBoardService {
     try {
       this.renewLease(live);
       await this.checkBoard(live);
+      await live.preferences.refresh();
       const read = async () => {
         if (live.config.followMode === "board") {
           await live.follower.stepBoard(vercelBoardMirroredChannels(live.config), { wait: 0 });
@@ -1734,6 +1753,7 @@ export class BrokerVercelBoardService {
         const refreshed = await this.open(nextConfig);
         return { connectionId: refreshed.config.id, channel, followed: false, conversationId: null, changed: true, status: this.statusOf(refreshed) };
       }
+      if (channel === SCOUT_CONTROL_CHANNEL) live.preferences.reset();
       live.config.channels = nextChannels;
       if (nextMirror !== undefined) live.config.mirror = nextMirror;
       if (nextSelfServe !== undefined) live.config.selfServe = nextSelfServe;
@@ -1762,6 +1782,7 @@ export class BrokerVercelBoardService {
       return { connectionId: refreshed.config.id, channel, followed: true, conversationId, changed: true, status: this.statusOf(refreshed) };
     }
     live.config.channels = nextChannels;
+    if (channel === SCOUT_CONTROL_CHANNEL) await live.preferences.refresh();
     if (nextMirror !== undefined) live.config.mirror = nextMirror;
     live.boardList = undefined;
     const conversationId = await this.room(live, channel);
