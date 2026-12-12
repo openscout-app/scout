@@ -5,7 +5,7 @@ import { join } from "node:path";
 
 import { readA2AExposureStore } from "@openscout/runtime";
 import { createScoutCommandContext } from "../context.ts";
-import { runExposeCommand } from "./expose.ts";
+import { runAddressCommand } from "./address.ts";
 
 const tempDirs: string[] = [];
 
@@ -30,13 +30,13 @@ function captureContext(outputMode: "plain" | "json" = "json") {
   return { ctx, output: () => chunks.join("") };
 }
 
-describe("scout expose CLI", () => {
+describe("scout address CLI", () => {
   test("dry-run validates policy and previews canonical URL without writing or calling the network", async () => {
     const dir = makeTempDir();
     let networkCalled = false;
     const { ctx, output } = captureContext("json");
 
-    await runExposeCommand(
+    await runAddressCommand(
       ctx,
       ["reviewer", "--scope", "team", "--team", "acme", "--posture", "read-only", "--dry-run"],
       {
@@ -62,7 +62,7 @@ describe("scout expose CLI", () => {
     const calls: Array<{ method: string; url: string; auth: string | null; body: unknown }> = [];
     const { ctx, output } = captureContext("json");
 
-    await runExposeCommand(
+    await runAddressCommand(
       ctx,
       ["reviewer", "--scope", "team", "--team", "acme", "--posture", "read-only", "--card", "members"],
       {
@@ -90,9 +90,9 @@ describe("scout expose CLI", () => {
     expect(calls[0]?.url).toBe(`https://mcp.openscout.app/v1/a2a/admin/targets/${parsed.policy.workloadId}`);
     expect(calls[0]?.auth).toBe("Bearer osbr_host_123");
 
-    // Revoke cleans up local store and calls DELETE on control plane
+    // Unlist cleans up local store and calls DELETE on control plane
     const { ctx: revokeCtx } = captureContext("json");
-    await runExposeCommand(revokeCtx, ["revoke", "reviewer"], {
+    await runAddressCommand(revokeCtx, ["unlist", "reviewer"], {
       storeOptions: { supportDirectory: dir },
       workloadOptions: { supportDirectory: dir },
       hostCredential: async () => ({ token: "osbr_host_123", relayOrigin: "https://mcp.openscout.app" }),
@@ -116,7 +116,7 @@ describe("scout expose CLI", () => {
     const dir = makeTempDir();
     const { ctx } = captureContext("json");
     await expect(
-      runExposeCommand(
+      runAddressCommand(
         ctx,
         ["helper", "--scope", "owner", "--owner", "alice", "--card", "public", "--dry-run"],
         { storeOptions: { supportDirectory: dir }, workloadOptions: { supportDirectory: dir } },

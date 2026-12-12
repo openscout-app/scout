@@ -79,9 +79,10 @@ export const SCOUT_COMMAND_GRAMMAR: Record<string, ScoutCommandGrammar> = {
     "mint": node("--sub= --aud= --scope= --ttl= --issuer= --nickname= --hosted"),
     "verify": node("--aud= --iss= --jwks-file="),
   }),
-  "expose": node("--actions= --card= --control-url= --description= --dry-run --expires-at= --issuer= --local-only --max-ttl= --name= --node= --offline-queue= --owner= --posture= --principal= --reason= --remote --role= --scope= --slug= --subject= --team=", {
+  "address": node("--actions= --card= --control-url= --description= --dry-run --expires-at= --issuer= --local-only --max-ttl= --name= --node= --offline-queue= --owner= --posture= --principal= --reason= --remote --role= --scope= --slug= --subject= --team=", {
     "list": node("--control-url= --remote"),
     "set": node("--card= --control-url= --description= --dry-run --issuer= --local-only --max-ttl= --name= --node= --offline-queue= --owner= --posture= --scope= --slug= --subject= --team="),
+    "unlist": node("--control-url= --dry-run --local-only"),
     "revoke": node("--control-url= --dry-run --local-only"),
     "grant": node("--actions= --control-url= --dry-run --expires-at= --principal="),
     "ungrant": node("--control-url= --dry-run --principal="),
