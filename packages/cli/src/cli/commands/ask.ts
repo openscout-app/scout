@@ -6,6 +6,7 @@ import { buildFlightLinks } from "./flight.ts";
 import type { ScoutCommandContext } from "../context.ts";
 import { defaultScoutContextDirectory } from "../context.ts";
 import { ScoutCliError } from "../errors.ts";
+import { hasHelpFlagBeforeSeparator } from "../help-flag.ts";
 import {
   parseAskCommandOptions,
   type ScoutAskCommandOptions,
@@ -370,7 +371,7 @@ export async function runAskCommand(
   context: ScoutCommandContext,
   args: string[],
 ): Promise<void> {
-  if (args.some((arg) => HELP_FLAGS.has(arg))) {
+  if (hasHelpFlagBeforeSeparator(args)) {
     context.output.writeText(renderAskCommandHelp());
     return;
   }
