@@ -6,6 +6,9 @@ import { renderScoutCompletion, scoutCompletionCandidates } from "./completion.t
 import { hasFlagBeforeSeparator, hasHelpFlagBeforeSeparator } from "./help-flag.ts";
 
 function hasUnconsumedHelpFlag(headArgv: readonly string[], start: number): boolean {
+  if (!headArgv.some((arg) => arg === "--help" || arg === "-h")) {
+    return false;
+  }
   if (headArgv.slice(0, start).some((arg) => arg === "--help" || arg === "-h")) {
     return true;
   }

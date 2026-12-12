@@ -123,6 +123,10 @@ describe("runtime read consumers without web", () => {
     // Unrelated flags alongside a real --help --json must remain in discovery (rejecting invalid help path) rather than falling through to execution.
     await expect(runScoutDiscovery(["diff", "worktree", "--help", "--json", "--verbose"], "test", {}, () => {})).rejects.toThrow("unknown subcommand");
     await expect(runScoutDiscovery(["unknown-ext", "--help", "--json", "--verbose"], "test", {}, () => {})).rejects.toThrow();
+    // Object.prototype property names as positional args must never crash discovery or grammar lookup.
+    expect(await runScoutDiscovery(["search", "constructor", "--json"], "test", {}, () => {})).toBe(false);
+    expect(await runScoutDiscovery(["search", "toString", "--json"], "test", {}, () => {})).toBe(false);
+    await expect(runScoutDiscovery(["search", "constructor", "--help", "--json"], "test", {}, () => {})).rejects.toThrow("unknown subcommand");
     expect(parseObservedSessionSelector(["--node", "node-a", "--harness", "codex", "--", "--help"])).toEqual({
       nodeId: "node-a",
       harness: "codex",

@@ -22,7 +22,9 @@ export function scoutBuiltinValueFlags(path: readonly string[]): ReadonlySet<str
   let grammar = registration.grammar ?? { flags: "" };
   let flags = [...scoutGrammarFlags(SCOUT_COMMAND_GLOBAL_FLAGS), ...scoutGrammarFlags(grammar.flags)];
   for (const part of path.slice(1)) {
-    const child = grammar.subcommands?.[part];
+    const child = grammar.subcommands && Object.hasOwn(grammar.subcommands, part)
+      ? grammar.subcommands[part]
+      : undefined;
     if (!child) break;
     grammar = child;
     flags = child.inheritFlags === false
@@ -55,7 +57,9 @@ export function scoutCommandHelp(path: string[], version: string, env: NodeJS.Pr
   let grammar = registration!.grammar ?? { flags: "" };
   let flags = [...scoutGrammarFlags(SCOUT_COMMAND_GLOBAL_FLAGS), ...scoutGrammarFlags(grammar.flags)];
   for (const part of path.slice(1)) {
-    const child = grammar.subcommands?.[part];
+    const child = grammar.subcommands && Object.hasOwn(grammar.subcommands, part)
+      ? grammar.subcommands[part]
+      : undefined;
     if (!child) throw new Error(`unknown subcommand: scout ${path.join(" ")}`);
     grammar = child;
     flags = child.inheritFlags === false
