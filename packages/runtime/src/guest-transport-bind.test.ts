@@ -318,9 +318,12 @@ describe("automatic guard-protected guest TLS binding", () => {
       expect(readPersistedAdvertiseScope(dir)).toBe("local");
 
       // Activating ephemeral guest transport opens non-loopback TLS WITHOUT mDNS
-      // (even if mdnsAllowed were true) and WITHOUT changing persisted operator scope.
+      // (even if mdnsAllowed were true) and keeps operator scope at "local".
       allowMdns = true;
       const guestState = await controller.setGuestTransportActive(true);
+      expect(guestState.scope).toBe("local");
+      expect(guestState.transportMode).toBe("guest");
+      expect(guestState.guestTransportActive).toBe(true);
       expect(guestState.tlsAddresses).toEqual(["0.0.0.0"]);
       expect(guestState.hasNonLoopbackListener).toBe(true);
       expect(guestState.tlsSpkiFingerprint).toMatch(/^[a-f0-9]{64}$/);
@@ -332,6 +335,8 @@ describe("automatic guard-protected guest TLS binding", () => {
       activeGuest = false;
       const afterExpiry = await controller.refreshAddresses();
       expect(afterExpiry.scope).toBe("local");
+      expect(afterExpiry.transportMode).toBe("local");
+      expect(afterExpiry.guestTransportActive).toBe(false);
       expect(afterExpiry.tlsAddresses).toEqual([]);
       expect(existsSync(meshBindConfigPath(dir))).toBe(true);
       expect(readPersistedAdvertiseScope(dir)).toBe("local");
@@ -340,6 +345,8 @@ describe("automatic guard-protected guest TLS binding", () => {
       // and starts mDNS once mdnsAllowed flips true and refreshAddresses() runs.
       allowMdns = false;
       const meshState = await controller.applyScope("mesh");
+      expect(meshState.scope).toBe("mesh");
+      expect(meshState.transportMode).toBe("mesh");
       expect(readPersistedAdvertiseScope(dir)).toBe("mesh");
       expect(meshState.mdnsAdvertising).toBe(false);
       expect(mdnsCreated).toBe(0);
@@ -349,9 +356,77 @@ describe("automatic guard-protected guest TLS binding", () => {
       expect(afterMdnsEnabled.mdnsAdvertising).toBe(true);
       expect(mdnsCreated).toBe(1);
 
+      // Operator leaving mesh while a guest grant is active reports scope="local",
+      // stops mDNS, and keeps guest-only TLS alive.
+      activeGuest = true;
+      await controller.setGuestTransportActive(true);
+      const afterLeaveWithGuest = await controller.applyScope("local");
+      expect(afterLeaveWithGuest.scope).toBe("local");
+      expect(afterLeaveWithGuest.transportMode).toBe("guest");
+      expect(afterLeaveWithGuest.mdnsAdvertising).toBe(false);
+      expect(afterLeaveWithGuest.tlsAddresses).toEqual(["0.0.0.0"]);
+      expect(readPersistedAdvertiseScope(dir)).toBe("local");
+
+      // Re-joining mesh and turning guest transport off preserves operator mesh.
+      await controller.applyScope("mesh");
       const afterGuestOff = await controller.setGuestTransportActive(false);
       expect(afterGuestOff.scope).toBe("mesh");
+      expect(afterGuestOff.transportMode).toBe("mesh");
       expect(afterGuestOff.tlsAddresses).toEqual(["0.0.0.0"]);
+    } finally {
+      await controller.stop();
+    }
+  });
+
+  test("transient guest TLS initialization failure preserves demand and recovers automatically on refreshAddresses()", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "scout-guest-tls-retry-"));
+    tempDirs.push(dir);
+    const port = await freePort();
+    let activeGuest = true;
+    let tlsAttempts = 0;
+
+    const controller = createMeshBindController({
+      port,
+      keyId: "c".repeat(64),
+      handleHttp: (_req, res) => { res.end("ok"); },
+      loopbackBrokerUrl: `http://127.0.0.1:${port}`,
+      supportDirectory: dir,
+      addressPollMs: 0,
+      resolveTlsAddresses: () => ["127.0.0.1"],
+      resolveGuestTlsAddresses: () => ["127.0.0.1"],
+      hasActiveGuestGrant: () => activeGuest,
+      loadTlsIdentity: async () => {
+        tlsAttempts += 1;
+        if (tlsAttempts === 1) {
+          throw new Error("transient tls init failure");
+        }
+        const { loadOrCreateTlsIdentity } = await import("./node-tls-identity.ts");
+        return loadOrCreateTlsIdentity(dir, { nodeKeyId: "c".repeat(64), algorithm: "ec-p256" });
+      },
+    });
+
+    try {
+      await controller.start("local");
+      await expect(controller.setGuestTransportActive(true)).rejects.toThrow("transient tls init failure");
+      expect(tlsAttempts).toBe(1);
+      expect(controller.getState().scope).toBe("local");
+      expect(controller.getState().guestTransportActive).toBe(true);
+      expect(controller.getState().tlsAddresses).toEqual([]);
+
+      // Next poll retries automatically and brings up guest-only TLS.
+      const recovered = await controller.refreshAddresses();
+      expect(tlsAttempts).toBe(2);
+      expect(recovered.scope).toBe("local");
+      expect(recovered.transportMode).toBe("guest");
+      expect(recovered.tlsAddresses).toEqual(["127.0.0.1"]);
+      expect(recovered.tlsSpkiFingerprint).toMatch(/^[a-f0-9]{64}$/);
+      expect(readPersistedAdvertiseScope(dir)).toBe("local");
+
+      // Once grants expire, refreshAddresses stands down cleanly.
+      activeGuest = false;
+      const stoodDown = await controller.refreshAddresses();
+      expect(stoodDown.transportMode).toBe("local");
+      expect(stoodDown.tlsAddresses).toEqual([]);
     } finally {
       await controller.stop();
     }

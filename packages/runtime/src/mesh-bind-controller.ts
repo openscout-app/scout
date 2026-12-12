@@ -44,8 +44,15 @@ export {
   type MeshBindPersistedConfig,
 } from "./broker-process-manager.js";
 
+export type MeshBindTransportMode = "local" | "guest" | "mesh";
+
 export type MeshBindState = {
+  /** Operator's desired/persisted advertise scope (`local` or `mesh`). */
   scope: BrokerAdvertiseScope;
+  /** Effective transport posture (`local`, `guest` tailnet-only TLS, or full `mesh`). */
+  transportMode: MeshBindTransportMode;
+  /** True when active guest grants currently demand ephemeral guard-protected TLS. */
+  guestTransportActive: boolean;
   port: number;
   /** Addresses with live non-loopback TLS listeners */
   tlsAddresses: string[];
@@ -201,8 +208,15 @@ export function createMeshBindController(deps: MeshBindControllerDeps): MeshBind
     const httpsEndpoints = orderMeshDialUrls(
       tlsAddresses.map((address) => `https://${address}:${deps.port}`),
     );
+    const transportMode: MeshBindTransportMode = operatorScope === "mesh"
+      ? "mesh"
+      : tlsAddresses.length > 0
+        ? "guest"
+        : "local";
     return {
-      scope,
+      scope: operatorScope,
+      transportMode,
+      guestTransportActive,
       port: deps.port,
       tlsAddresses,
       endpoints: httpsEndpoints.length > 0 ? httpsEndpoints : [deps.loopbackBrokerUrl],
@@ -326,7 +340,7 @@ export function createMeshBindController(deps: MeshBindControllerDeps): MeshBind
       await closeAllTls();
       stopMdns();
       tlsIdentity = null;
-      scope = "mesh";
+      scope = operatorScope;
       const state = snapshot();
       logger?.warn(
         "[openscout-runtime] mesh bind: no non-loopback IPv4 (LAN/Tailscale) available; TLS/mDNS stood down",
@@ -401,7 +415,7 @@ export function createMeshBindController(deps: MeshBindControllerDeps): MeshBind
       stopMdns();
     }
 
-    scope = "mesh";
+    scope = operatorScope;
     return snapshot();
   }
 
@@ -409,7 +423,7 @@ export function createMeshBindController(deps: MeshBindControllerDeps): MeshBind
     await closeAllTls();
     stopMdns();
     tlsIdentity = null;
-    scope = "local";
+    scope = operatorScope;
     return snapshot();
   }
 
@@ -459,17 +473,22 @@ export function createMeshBindController(deps: MeshBindControllerDeps): MeshBind
       }
     }
     const previousGuest = guestTransportActive;
+    // Preserve guest demand across transient TLS initialization/bind errors
+    // when activating, so the existing address poll automatically retries while
+    // active grants remain. Only fail-closed instance refusal avoids setting demand.
     guestTransportActive = active;
     try {
       const state = await reconcileEffectiveMode();
       await deps.onStateChange?.(state);
       return state;
     } catch (error) {
-      guestTransportActive = previousGuest;
-      try {
-        await reconcileEffectiveMode();
-      } catch {
-        // leave whatever state we have
+      if (!active) {
+        guestTransportActive = previousGuest;
+        try {
+          await reconcileEffectiveMode();
+        } catch {
+          // leave whatever state we have
+        }
       }
       throw error;
     }
@@ -489,20 +508,30 @@ export function createMeshBindController(deps: MeshBindControllerDeps): MeshBind
    * opened. Operator scope and persistence are untouched.
    */
   async function refreshAddressesInternal(): Promise<MeshBindState> {
-    if (guestTransportActive && deps.hasActiveGuestGrant && !deps.hasActiveGuestGrant()) {
-      guestTransportActive = false;
-      const state = await reconcileEffectiveMode();
-      await deps.onStateChange?.(state);
-      return state;
+    if (deps.hasActiveGuestGrant) {
+      const grantActive = deps.hasActiveGuestGrant();
+      if (guestTransportActive && !grantActive) {
+        guestTransportActive = false;
+        const state = await reconcileEffectiveMode();
+        await deps.onStateChange?.(state);
+        return state;
+      }
+      if (!guestTransportActive && grantActive && !openScoutInstanceMeshRefusal()) {
+        guestTransportActive = true;
+      }
     }
     const mode = activeBindMode();
     if (mode === "local") return snapshot();
+    if (openScoutInstanceMeshRefusal()) {
+      return snapshot();
+    }
     const addresses = addressesForMode(mode);
     const addressesUnchanged = sameAddressSet(addresses, tlsListeners.map((entry) => entry.address));
+    const tlsReady = addresses.length === 0 || (tlsListeners.length > 0 && tlsIdentity !== null);
     const hasNonLoopback = tlsListeners.some((entry) => !isLoopbackHost(entry.address));
     const wantMdns = hasNonLoopback && shouldAdvertiseMdns(mode);
     const mdnsMatches = Boolean(mdns?.isAdvertising) === wantMdns;
-    if (addressesUnchanged && mdnsMatches) return snapshot();
+    if (addressesUnchanged && tlsReady && mdnsMatches) return snapshot();
     if (!addressesUnchanged) {
       logger?.log(
         `[openscout-runtime] mesh bind: interface addresses changed to [${addresses.join(", ")}]; rebinding`,
@@ -562,6 +591,8 @@ export function createMeshBindController(deps: MeshBindControllerDeps): MeshBind
         stopMdns();
         tlsIdentity = null;
         started = false;
+        operatorScope = "local";
+        guestTransportActive = false;
         scope = "local";
         return snapshot();
       }).then(() => undefined);

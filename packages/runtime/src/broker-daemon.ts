@@ -5898,7 +5898,6 @@ try {
     loopbackBrokerUrl: brokerControlUrl,
     supportDirectory,
     logger: console,
-    mdnsAllowed: () => directNetworkingEnabled(),
     hasActiveGuestGrant: () => Boolean(guestGrantStore?.hasActiveGrant(Date.now())),
     resolveGuestTlsAddresses: () => findMeshTlsBindAddresses(undefined, true),
     onStateChange: async (state) => {
