@@ -84,7 +84,11 @@ export async function scoutCompletionCandidates(words: string[], cursor: number,
     }
     const child: ScoutCommandGrammar | undefined = grammar?.subcommands?.[word];
     grammar = child;
-    if (child) flags = [...flags, ...scoutGrammarFlags(child.flags)];
+    if (child) {
+      flags = child.inheritFlags === false
+        ? [...scoutGrammarFlags(SCOUT_COMMAND_GLOBAL_FLAGS), ...scoutGrammarFlags(child.flags)]
+        : [...flags, ...scoutGrammarFlags(child.flags)];
+    }
   }
   if (positional) return [];
   if (expectValue || prefix.includes("=")) return []; // No dynamic identities, paths, credentials or network lookups.

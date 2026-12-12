@@ -10,6 +10,7 @@ describe("scout worktrees", () => {
     expect(() => parseWorktreesCommandOptions(["status", "--dry-run"], "/work")).toThrow("go with scout worktrees retire");
     expect(() => parseWorktreesCommandOptions(["prune"], "/work")).toThrow("Unknown worktrees command");
     expect(() => parseWorktreesCommandOptions(["retire", "--force"], "/work")).toThrow("Unknown worktrees option");
+    expect(() => parseWorktreesCommandOptions(["retire", "--project", "foo", "--project", "--dry-run"], "/work")).toThrow("--project needs a folder");
   });
 
   test("labels the reclaimed size as approximate and gives each kept reason", () => {

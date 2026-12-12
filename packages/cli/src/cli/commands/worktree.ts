@@ -30,6 +30,7 @@ export function renderWorktreeCommandHelp(): string {
     "Project commands (direct Git inspection):",
     "  list    Inspect worktrees in a project (defaults to current directory; base: origin/main, main, HEAD).",
     "  gc      Remove clean, merged, unlocked worktrees with no active local session (--dry-run previews).",
+    "          If the runtime is unavailable, verify that no agents are using the worktrees before running GC.",
     "          Never forces removal or branch deletion; ignored files do not count as changes.",
     "",
     "Runtime retirement commands (broker-managed idle policy):",

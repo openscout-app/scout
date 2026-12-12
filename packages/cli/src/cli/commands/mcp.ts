@@ -53,6 +53,7 @@ export function parseMcpDescribeCommandOptions(args: string[], env: NodeJS.Proce
     allowPositionals: true,
     options: {
       profile: { type: "string" },
+      shared: { type: "boolean" },
       json: { type: "boolean" },
       help: { type: "boolean", short: "h" },
     },
@@ -65,26 +66,36 @@ export function parseMcpDescribeCommandOptions(args: string[], env: NodeJS.Proce
   }
   return {
     help: false as const,
-    description: describeLocalMcpProfile(values.profile, env),
+    description: describeLocalMcpProfile(values.profile, env, {
+      transport: values.shared ? "shared" : "stdio",
+    }),
   };
 }
 
 export function renderMcpDescribeOutput(description: LocalMcpProfileDescription): string {
   const groupLines = description.groups.map((group) => {
-    const marker = group.included ? "[active]" : "[opt-in]";
+    const marker = !group.availableOnTransport
+      ? "[stdio ]"
+      : group.included
+        ? "[active]"
+        : "[opt-in]";
     const countLabel = `${group.toolCount} tool${group.toolCount === 1 ? "" : "s"}`;
-    return `  ${marker} ${group.name.padEnd(13, " ")} (${countLabel.padStart(8, " ")})  ${group.description}`;
+    const suffix = group.availableOnTransport ? "" : " (stdio only; omitted on shared HTTP)";
+    return `  ${marker} ${group.name.padEnd(13, " ")} (${countLabel.padStart(8, " ")})  ${group.description}${suffix}`;
   });
   const baseLines = description.baseProfiles.map(
     (base) => `  ${base.name.padEnd(13, " ")} (${String(base.toolCount).padStart(2, " ")} tools)  ${base.summary}`,
   );
   return [
-    `MCP profile: ${description.profile} (source: ${description.source}; ${description.toolCount} tools)`,
+    `MCP profile: ${description.profile} (source: ${description.source}; transport: ${description.transport}; ${description.toolCount} tools)`,
+    ...(description.transport === "stdio"
+      ? ["Note: pass --shared to inspect the shared HTTP transport (omits stdio-only board viewer tools)."]
+      : ["Note: shared HTTP transport omits stdio-only board viewer tools."]),
     "",
     `Tools (${description.toolCount}):`,
     `  ${description.tools.join(", ")}`,
     "",
-    "Base profiles:",
+    `Base profiles (${description.transport}):`,
     ...baseLines,
     "",
     "Optional groups (compose with comma-separated --profile, e.g. --profile git,work or --profile coordination,query):",
@@ -101,7 +112,7 @@ export function renderMcpCommandHelp(): string {
     "Usage:",
     "  scout mcp [--profile <selection>] [--context-root <path>] [--notifications]",
     "  scout mcp serve [--profile <selection>] [--port <n>] [--host 127.0.0.1] [--idle-timeout <seconds>] [--notifications]",
-    "  scout mcp describe [--profile <selection>] [--json]",
+    "  scout mcp describe [--profile <selection>] [--shared] [--json]",
     "  scout mcp install [--profile <selection>] [--host <codex|claude|claude-desktop|t3|cursor|opencode|hermes|zed|antigravity>] [--shared] [--force] [--dry-run]",
     "",
     "Run a local MCP server over stdio, use serve for one shared HTTP server, or",
@@ -138,7 +149,7 @@ export async function runMcpCommand(
     const parsed = parseMcpDescribeCommandOptions(args.slice(1), context.env);
     if (parsed.help) {
       context.output.writeText(
-        "Usage: scout mcp describe [--profile <selection>] [--json]\n\nShow the resolved MCP profile, exact tool count, included tools, base profiles, and optional groups without starting a server.",
+        "Usage: scout mcp describe [--profile <selection>] [--shared] [--json]\n\nShow the resolved MCP profile, exact tool count, included tools, base profiles, and optional groups without starting a server.",
       );
       return;
     }

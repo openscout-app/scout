@@ -49,9 +49,43 @@ test("scout mcp describe resolves flag/env/default profiles without starting a s
     createScoutCommandContext({ env: { OPENSCOUT_MCP_PROFILE: "computer" }, outputMode: "plain", stdout: line => plainOut.push(line) }),
     ["describe"],
   );
-  expect(plainOut.join("\n")).toContain("MCP profile: computer (source: env;");
-  expect(plainOut.join("\n")).toContain("Base profiles:");
+  expect(plainOut.join("\n")).toContain("MCP profile: computer (source: env; transport: stdio;");
+  expect(plainOut.join("\n")).toContain("Base profiles (stdio):");
   expect(plainOut.join("\n")).toContain("Optional groups");
+
+  // Shared HTTP transport omits stdio-only board viewer tools; deprecated invocations_ask reflects env flag.
+  const fullStdioOut: string[] = [];
+  await runMcpCommand(
+    createScoutCommandContext({ env: {}, outputMode: "json", stdout: line => fullStdioOut.push(line) }),
+    ["describe", "--profile=full"],
+  );
+  const fullStdio = JSON.parse(fullStdioOut.join("\n"));
+
+  const fullSharedOut: string[] = [];
+  await runMcpCommand(
+    createScoutCommandContext({ env: {}, outputMode: "json", stdout: line => fullSharedOut.push(line) }),
+    ["describe", "--profile=full", "--shared"],
+  );
+  const fullShared = JSON.parse(fullSharedOut.join("\n"));
+  expect(fullShared.transport).toBe("shared");
+  expect(fullShared.toolCount).toBe(fullStdio.toolCount - 20);
+  expect(fullShared.groups.find((g: { name: string }) => g.name === "board")).toMatchObject({
+    included: false,
+    availableOnTransport: false,
+  });
+
+  const legacyOut: string[] = [];
+  await runMcpCommand(
+    createScoutCommandContext({
+      env: { OPENSCOUT_EXPOSE_DEPRECATED_INVOCATIONS_ASK: "1" },
+      outputMode: "json",
+      stdout: line => legacyOut.push(line),
+    }),
+    ["describe", "--profile=full"],
+  );
+  const legacy = JSON.parse(legacyOut.join("\n"));
+  expect(legacy.tools).toContain("invocations_ask");
+  expect(legacy.toolCount).toBe(fullStdio.toolCount + 1);
 
   const helpOut: string[] = [];
   await runMcpCommand(

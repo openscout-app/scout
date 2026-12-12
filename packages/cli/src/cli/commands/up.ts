@@ -7,6 +7,7 @@ import { resolveLocalAgentByName } from "@openscout/runtime/harnesses";
 import type { ScoutCommandContext } from "../context.ts";
 import { defaultScoutContextDirectory } from "../context.ts";
 import { ScoutCliError } from "../errors.ts";
+import { hasHelpFlagBeforeSeparator } from "../help-flag.ts";
 import { parseScoutLocalHarness } from "../../lib/core/broker/service.ts";
 import { upScoutAgent } from "../../lib/core/agents/service.ts";
 import { renderScoutUpResult } from "../../lib/ui/terminal/agents.ts";
@@ -16,7 +17,7 @@ function looksLikePath(value: string): boolean {
 }
 
 export async function runUpCommand(context: ScoutCommandContext, args: string[]): Promise<void> {
-  if (args.includes("--help") || args.includes("-h")) {
+  if (hasHelpFlagBeforeSeparator(args)) {
     context.output.writeText(UP_HELP);
     return;
   }

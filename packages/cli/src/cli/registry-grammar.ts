@@ -1,8 +1,12 @@
 /** Declarative command grammar consumed by registry help and all shell generators.
  * A trailing `=` marks a flag value. Keep grammar with command/parser changes.
  * This module must never import handlers or initialize services. */
-export type ScoutCommandGrammar = { flags: string; subcommands?: Record<string, ScoutCommandGrammar> };
-const node = (flags = "", subcommands?: Record<string, ScoutCommandGrammar>): ScoutCommandGrammar => ({ flags, ...(subcommands ? { subcommands } : {}) });
+export type ScoutCommandGrammar = { flags: string; inheritFlags?: boolean; subcommands?: Record<string, ScoutCommandGrammar> };
+const node = (flags = "", subcommands?: Record<string, ScoutCommandGrammar>, options?: { inheritFlags?: boolean }): ScoutCommandGrammar => ({
+  flags,
+  ...(options?.inheritFlags === false ? { inheritFlags: false } : {}),
+  ...(subcommands ? { subcommands } : {}),
+});
 export const SCOUT_COMMAND_GRAMMAR: Record<string, ScoutCommandGrammar> = {
   "help": node("--detail"),
   "version": node(""),
@@ -38,27 +42,47 @@ export const SCOUT_COMMAND_GRAMMAR: Record<string, ScoutCommandGrammar> = {
     "protect": node(),
     "fetch": node("--out= --raw"),
   }),
-  "browser": node("--adapter= --allow-origin= --height= --label= --mobile --mode= --output= --profile= --reset --scope= --tab= --url= --width=", {
+  "browser": node("--adapter= --allow-origin= --background --direct --height= --label= --mobile --mode= --new-tab --no-pip --output= --pip --profile= --reset --scope= --screen= --tab= --url= --width=", {
     "status": node(),
     "profiles": node(),
-    "open": node(),
-    "tabs": node(),
-    "snapshot": node(),
-    "click": node(),
-    "fill": node(),
-    "resize": node(),
-    "screenshot": node(),
-    "run": node(),
-    "close": node(),
+    "open": node("--adapter= --allow-origin= --background --direct --mode= --new-tab --no-pip --pip --profile= --screen="),
+    "tabs": node("--adapter= --profile="),
+    "snapshot": node("--adapter= --profile= --tab= --url="),
+    "click": node("--adapter= --label= --profile="),
+    "fill": node("--adapter= --label= --profile="),
+    "resize": node("--adapter= --height= --mobile --profile= --reset --width="),
+    "screenshot": node("--adapter= --output= --profile= --tab= --url="),
+    "run": node("--adapter= --allow-origin="),
+    "close": node("--adapter= --profile= --scope= --tab="),
   }),
-  "computer": node("--bundle-id= --delta-x= --delta-y= --from-x= --from-y= --key= --launch --modifiers= --output= --pid= --text= --to-x= --to-y= --window-id= --x= --y=", {
+  "computer": node("--bundle-id= --delta-x= --delta-y= --drive-token= --from-x= --from-y= --key= --launch --lease-id= --modifiers= --output= --pid= --screen-id= --text= --to-x= --to-y= --window-id= --x= --y=", {
     "status": node(),
-    "start": node(),
-    "restart": node(),
-    "doctor": node(),
-    "policy": node(),
-    "drive": node(),
-    "layer": node(),
+    "start": node("--no-wait --timeout="),
+    "restart": node("--timeout="),
+    "doctor": node("--strict"),
+    "policy": node("", {
+      "show": node(),
+      "check": node(),
+      "allow": node(),
+      "deny": node(),
+      "remove": node(),
+      "reset": node(),
+    }),
+    "drive": node("--drive-token= --lease-id=", {
+      "status": node(),
+      "begin": node("--agent= --join-role= --join-screen= --mode= --screen= --targets= --task= --tiers="),
+      "note": node("--drive-token= --lease-id="),
+      "release": node("--drive-token= --lease-id= --outcome= --summary="),
+    }),
+    "layer": node("--drive-token= --lease-id= --screen-id=", {
+      "open": node("--apps= --bundle-id= --drive-token= --height= --lease-id= --no-pip --sharing= --width="),
+      "share": node("--drive-token= --lease-id= --screen-id= --sharing="),
+      "place": node("--apps= --drive-token= --lease-id= --screen-id="),
+      "status": node("--drive-token= --lease-id= --screen-id="),
+      "snapshot": node("--drive-token= --full --lease-id= --output= --screen-id= --window-id="),
+      "pip": node("--drive-token= --lease-id= --screen-id="),
+      "close": node("--drive-token= --lease-id= --screen-id="),
+    }),
     "verify": node("--bundle-id= --expect= --forbid= --out= --pip --plan= --scroll= --show --url="),
     "windows": node(),
     "screenshot": node(),
@@ -70,19 +94,19 @@ export const SCOUT_COMMAND_GRAMMAR: Record<string, ScoutCommandGrammar> = {
     "scroll": node(),
     "drag": node(),
     "ocr": node(),
-    "browser": node("--adapter= --allow-origin= --height= --label= --mobile --mode= --output= --profile= --reset --scope= --tab= --url= --width=", {
+    "browser": node("--adapter= --allow-origin= --background --direct --height= --label= --mobile --mode= --new-tab --no-pip --output= --pip --profile= --reset --scope= --screen= --tab= --url= --width=", {
       "status": node(),
       "profiles": node(),
-      "open": node(),
-      "tabs": node(),
-      "snapshot": node(),
-      "click": node(),
-      "fill": node(),
-      "resize": node(),
-      "screenshot": node(),
-      "run": node(),
-      "close": node(),
-    }),
+      "open": node("--adapter= --allow-origin= --background --direct --mode= --new-tab --no-pip --pip --profile= --screen="),
+      "tabs": node("--adapter= --profile="),
+      "snapshot": node("--adapter= --profile= --tab= --url="),
+      "click": node("--adapter= --label= --profile="),
+      "fill": node("--adapter= --label= --profile="),
+      "resize": node("--adapter= --height= --mobile --profile= --reset --width="),
+      "screenshot": node("--adapter= --output= --profile= --tab= --url="),
+      "run": node("--adapter= --allow-origin="),
+      "close": node("--adapter= --profile= --scope= --tab="),
+    }, { inheritFlags: false }),
     "wm": node("--display= --eval= --no-raise --region=", {
       "stage": node(),
       "run": node(),
@@ -93,7 +117,7 @@ export const SCOUT_COMMAND_GRAMMAR: Record<string, ScoutCommandGrammar> = {
       "tile": node(),
       "distribute": node(),
       "undo": node(),
-    }),
+    }, { inheritFlags: false }),
   }),
   "sandbox": node("--all --dry-run", {
     "doctor": node(),
@@ -274,9 +298,9 @@ export const SCOUT_COMMAND_GRAMMAR: Record<string, ScoutCommandGrammar> = {
   "connections": node("--dry-run --json --propose --rationale= --request-id=", { "status": node("--json"), "revoke": node("--dry-run --json --propose --rationale= --request-id=") }),
   "latest": node("--actor= --agent= --channel= --context-root= --conversation= --limit= --messages"),
   "mcp": node("--context-root= --enable-notifications --notifications --profile=", {
-    "describe": node("--profile="),
-    "install": node("--dry-run --force --host= --profile= --shared"),
-    "serve": node("--enable-notifications --host= --idle-timeout= --notifications --port= --profile="),
+    "describe": node("--profile= --shared", undefined, { inheritFlags: false }),
+    "install": node("--dry-run --force --host= --profile= --shared", undefined, { inheritFlags: false }),
+    "serve": node("--enable-notifications --host= --idle-timeout= --notifications --port= --profile=", undefined, { inheritFlags: false }),
   }),
   "chat": node("--agent= --binding= --channel= --channels= --compact --cookie-file= --count-only --credential= --csrf= --endpoint= --facing= --follow-mode= --for= --harness= --herdr-session= --id= --limit= --mention= --mentions --name= --no-probe --once --origin= --pane= --poll --request-id= --reset-cursor --session= --space= --token-file= --url=", { "connect": node(), "info": node(), "join": node(), "read": node(), "say": node(), "reply": node(), "react": node(), "unreact": node(), "wait": node(), "watch": node(), "status": node(), "enroll": node(), "catch-up": node(), "ack": node(), "unenroll": node() }),
   "channel": node("--channel= --clear --context-root= --latest= --mark-read --read"),

@@ -137,9 +137,12 @@ export const LOCAL_MCP_TOOL_GROUP_DESCRIPTIONS: Record<keyof typeof LOCAL_MCP_TO
   apps: "Interactive Scout artifact viewer backing tools",
 };
 
+export type LocalMcpTransport = "stdio" | "shared";
+
 export interface LocalMcpProfileDescription {
   profile: string;
   source: "flag" | "env" | "default";
+  transport: LocalMcpTransport;
   toolCount: number;
   tools: string[];
   baseProfiles: Array<{
@@ -151,12 +154,19 @@ export interface LocalMcpProfileDescription {
     name: keyof typeof LOCAL_MCP_TOOL_GROUPS;
     description: string;
     included: boolean;
+    availableOnTransport: boolean;
     toolCount: number;
     tools: readonly string[];
   }>;
 }
 
-export function listAllLocalMcpProfileTools(): string[] {
+const DEPRECATED_INVOCATIONS_ASK_TOOL = "invocations_ask";
+const SHARED_TRANSPORT_EXCLUDED_TOOLS = new Set<string>(LOCAL_MCP_TOOL_GROUPS.board);
+
+export function listAllLocalMcpProfileTools(
+  env: NodeJS.ProcessEnv = {},
+  transport: LocalMcpTransport = "stdio",
+): string[] {
   const all = new Set<string>([
     ...SCOUT_MCP_LOCAL_DEFAULT_TOOLS,
     ...COORDINATION_PROFILE_TOOLS,
@@ -165,56 +175,72 @@ export function listAllLocalMcpProfileTools(): string[] {
   for (const tools of Object.values(LOCAL_MCP_TOOL_GROUPS)) {
     for (const tool of tools) all.add(tool);
   }
+  if (env.OPENSCOUT_EXPOSE_DEPRECATED_INVOCATIONS_ASK === "1") {
+    all.add(DEPRECATED_INVOCATIONS_ASK_TOOL);
+  }
+  if (transport === "shared") {
+    for (const tool of SHARED_TRANSPORT_EXCLUDED_TOOLS) all.delete(tool);
+  }
   return [...all].sort();
 }
 
 export function describeLocalMcpProfile(
   flag: string | undefined,
   env: NodeJS.ProcessEnv = process.env,
+  options: { transport?: LocalMcpTransport } = {},
 ): LocalMcpProfileDescription {
+  const transport: LocalMcpTransport = options.transport ?? "stdio";
   const source: "flag" | "env" | "default" =
     flag !== undefined ? "flag" : env.OPENSCOUT_MCP_PROFILE !== undefined ? "env" : "default";
   const resolved = resolveLocalMcpProfile(flag ?? env.OPENSCOUT_MCP_PROFILE ?? "default");
-  const allTools = listAllLocalMcpProfileTools();
+  const allTools = listAllLocalMcpProfileTools(env, transport);
   const includedTools = allTools.filter((tool) => resolved.includes(tool));
   const includedSet = new Set(includedTools);
 
   const groups = (Object.keys(LOCAL_MCP_TOOL_GROUPS) as Array<keyof typeof LOCAL_MCP_TOOL_GROUPS>).map((name) => {
     const tools = LOCAL_MCP_TOOL_GROUPS[name];
+    const availableOnTransport = !(transport === "shared" && name === "board");
     return {
       name,
       description: LOCAL_MCP_TOOL_GROUP_DESCRIPTIONS[name],
-      included: tools.every((tool) => includedSet.has(tool)),
+      included: availableOnTransport && tools.every((tool) => includedSet.has(tool)),
+      availableOnTransport,
       toolCount: tools.length,
       tools,
     };
   });
 
+  const countFor = (baseName: "default" | "coordination" | "computer" | "full") => {
+    const profile = resolveLocalMcpProfile(baseName);
+    return allTools.filter((tool) => profile.includes(tool)).length;
+  };
+
   return {
     profile: resolved.name,
     source,
+    transport,
     toolCount: includedTools.length,
     tools: includedTools,
     baseProfiles: [
       {
         name: "default",
         summary: "Core coordination + computer-use defaults",
-        toolCount: new Set(SCOUT_MCP_LOCAL_DEFAULT_TOOLS).size,
+        toolCount: countFor("default"),
       },
       {
         name: "coordination",
         summary: "Coordination + inline app tools without scua_*",
-        toolCount: new Set(COORDINATION_PROFILE_TOOLS).size,
+        toolCount: countFor("coordination"),
       },
       {
         name: "computer",
         summary: "Computer-use (scua_*) tools only",
-        toolCount: new Set(COMPUTER_PROFILE_TOOLS).size,
+        toolCount: countFor("computer"),
       },
       {
         name: "full",
         summary: "Every coordination, computer-use, and optional domain group tool",
-        toolCount: allTools.length,
+        toolCount: countFor("full"),
       },
     ],
     groups,

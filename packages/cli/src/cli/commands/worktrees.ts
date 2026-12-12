@@ -56,7 +56,9 @@ export function parseWorktreesCommandOptions(args: string[], cwd: string): Workt
     if (arg === "--dry-run") { result.dryRun = true; continue; }
     if (arg === "--project" || arg.startsWith("--project=")) {
       const value = arg === "--project" ? args[++index] : arg.slice("--project=".length);
-      if (!value?.trim()) throw new ScoutCliError("--project needs a folder");
+      if (!value?.trim() || (arg === "--project" && value.startsWith("-"))) {
+        throw new ScoutCliError("--project needs a folder");
+      }
       result.projects.push(resolve(cwd, value.replace(/^~(?=$|\/)/, homedir())));
       continue;
     }

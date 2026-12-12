@@ -1,11 +1,15 @@
 import { describe, expect, test } from "bun:test";
+import { fileURLToPath } from "node:url";
 import { createScoutCommandContext } from "../context.ts";
 import { scoutCommandHelp } from "../command-help.ts";
+import { scoutCompletionCandidates } from "../completion.ts";
 import { findScoutCommandRegistration } from "../registry.ts";
 import { loadScoutCommandHandler } from "./index.ts";
 import { runAgentCommand } from "./agent.ts";
 import { runComputerCommand } from "./computer.ts";
 import { runWorktreeCommand } from "./worktree.ts";
+
+const MAIN_ENTRY = fileURLToPath(new URL("../../main.ts", import.meta.url));
 
 function captureContext(outputMode: "plain" | "json" = "plain") {
   const chunks: string[] = [];
@@ -107,32 +111,58 @@ describe("Tier-2 noun consolidation (agent, worktree, computer)", () => {
     ]);
   });
 
-  test("superseded top-level verbs remain callable hidden aliases with intact grammars", async () => {
-    const hiddenMap: Record<string, string> = {
-      up: "agent",
-      down: "agent",
-      ps: "agent",
-      restart: "agent",
-      card: "agent",
-      worktrees: "worktree",
-      browser: "computer",
-      wm: "computer",
-    };
-    for (const [alias, canonical] of Object.entries(hiddenMap)) {
-      const reg = findScoutCommandRegistration(alias);
-      expect(reg?.hidden, alias).toBe(true);
-      expect(reg?.canonicalName, alias).toBe(canonical);
-      expect(typeof await loadScoutCommandHandler(alias as never)).toBe("function");
-      const help = scoutCommandHelp([alias], "test");
+  test("superseded top-level verbs remain callable hidden aliases dispatched to their own handlers", async () => {
+    const aliases = [
+      { name: "up", helpMatch: /scout up/i },
+      { name: "down", helpMatch: /scout down/i },
+      { name: "ps", helpMatch: /scout ps/i },
+      { name: "restart", helpMatch: /scout restart/i },
+      { name: "card", helpMatch: /scout card/i },
+      { name: "worktrees", helpMatch: /scout worktrees/i },
+      { name: "browser", helpMatch: /scout browser/i },
+      { name: "wm", helpMatch: /scout wm/i },
+    ];
+    await Promise.all(aliases.map(async ({ name, helpMatch }) => {
+      const reg = findScoutCommandRegistration(name);
+      expect(reg?.hidden, name).toBe(true);
+      expect(reg?.canonicalName, name).toBeUndefined();
+      expect(typeof await loadScoutCommandHandler(name as never)).toBe("function");
+      const help = scoutCommandHelp([name], "test");
       expect(help.provider).toBe("builtin");
-    }
 
-    // Declarative grammar includes A2A ask flags, address approvals/invite, and mcp describe.
+      // Real end-to-end CLI dispatch (`src/main.ts`) must invoke the alias's own handler, NOT the parent Tier-2 noun.
+      const child = Bun.spawn([process.execPath, MAIN_ENTRY, name, "--help"], {
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [stdout, stderr, code] = await Promise.all([
+        new Response(child.stdout).text(),
+        new Response(child.stderr).text(),
+        child.exited,
+      ]);
+      expect({ name, code, stderr }).toEqual({ name, code: 0, stderr: "" });
+      expect(stdout, name).toMatch(helpMatch);
+    }));
+
+    // Real agent restart handler must respect `--` separator and NOT render help for `-- --help`.
+    const sepCap = captureContext();
+    await expect(runAgentCommand(sepCap.ctx, ["restart", "--all", "--", "--help"])).rejects.toThrow();
+    expect(sepCap.output()).toBe("");
+
+    // Declarative grammar includes A2A ask flags, address approvals/invite, computer drive actions, and isolated mcp describe flags.
     const askHelp = scoutCommandHelp(["ask"], "test");
     expect((askHelp.flags ?? []).map(f => f.name)).toEqual(expect.arrayContaining(["--a2a-token", "--a2a-issuer"]));
     const addrHelp = scoutCommandHelp(["address"], "test");
     expect(Object.keys(addrHelp.subcommands ?? {})).toEqual(expect.arrayContaining(["approvals", "approve", "deny", "invite"]));
     const mcpHelp = scoutCommandHelp(["mcp"], "test");
     expect(Object.keys(mcpHelp.subcommands ?? {})).toEqual(expect.arrayContaining(["describe", "install", "serve"]));
+
+    const driveCompletions = await scoutCompletionCandidates(["computer", "drive", ""], 2, {});
+    expect(driveCompletions).toEqual(expect.arrayContaining(["begin", "note", "release", "status"]));
+    const mcpDescribeFlags = await scoutCompletionCandidates(["mcp", "describe", "--"], 2, {});
+    expect(mcpDescribeFlags).toContain("--profile");
+    expect(mcpDescribeFlags).toContain("--shared");
+    expect(mcpDescribeFlags).not.toContain("--notifications");
+    expect(mcpDescribeFlags).not.toContain("--context-root");
   });
 });
