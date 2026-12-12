@@ -91,7 +91,12 @@ describe("runtime read consumers without web", () => {
       await expect(runSessionCommand(context, ["touched", ...tuple])).rejects.toThrow(`HTTP ${status} session_materials_identity_unverified`); expect(lines).toEqual([]); expect(paths).toHaveLength(1);
     }, () => Response.json({ error: "session_materials_identity_unverified" }, { status }));
   });
-  test("unknown worktree, unavailable diff, and busy diff remain failures with actionable hints", async () => {
+  test("missing worktree path, unavailable diff, and busy diff remain distinct failures with actionable hints", async () => {
+    await fixture(async ({ context, lines }) => {
+      await expect(runDiffCommand(context, ["worktree"])).rejects.toThrow("HTTP 404 repo_diff_path_not_found");
+      await expect(runDiffCommand(context, ["worktree"])).rejects.toThrow("does not exist");
+      expect(lines).toEqual([]);
+    }, () => Response.json({ error: "repo_diff_path_not_found" }, { status: 404 }));
     await fixture(async ({ context, lines }) => {
       await expect(runDiffCommand(context, ["worktree"])).rejects.toThrow("HTTP 503 repo_diff_unavailable");
       await expect(runDiffCommand(context, ["worktree"])).rejects.toThrow("git status");

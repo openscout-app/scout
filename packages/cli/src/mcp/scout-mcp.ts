@@ -3733,6 +3733,57 @@ export const SCOUT_COMPUTER_MCP_INSTRUCTIONS = [
   "- When Scout cannot do what you need, say which call failed and how, instead of working around it silently.",
 ].join("\n");
 
+/** Instructions for query-only profiles that expose `scout_query` without `ask` or computer tools. */
+export const SCOUT_QUERY_MCP_INSTRUCTIONS = [
+  "Scout Query: run strictly read-only async JavaScript in QuickJS WASM (`scout_query`) to join local Scout metadata.",
+  "- Call `scout_query` with `{ describe: \"all\" }` (or `core` | `providers` | `address`) for the TypeScript API, then `{ code: \"...\" }` to fetch and shape everything in one round trip.",
+  "- When Scout cannot do what you need, say which call failed and how, instead of working around it silently.",
+].join("\n");
+
+/** Build server instructions filtered to tools actually registered by `toolFilter`. */
+export function buildScoutMcpInstructions(
+  toolFilter: (toolName: string) => boolean,
+  options: { env: NodeJS.ProcessEnv; shared?: boolean },
+): string {
+  const hasAsk = toolFilter("ask");
+  const hasComputer = toolFilter("scua_act") || toolFilter("scua_browser_open") || toolFilter("scua_wm_windows");
+  const hasQuery = toolFilter("scout_query");
+
+  if (!hasAsk && hasComputer) {
+    return SCOUT_COMPUTER_MCP_INSTRUCTIONS;
+  }
+  if (!hasAsk && !hasComputer && hasQuery) {
+    return SCOUT_QUERY_MCP_INSTRUCTIONS;
+  }
+
+  const lines = SCOUT_MCP_INSTRUCTIONS.split("\n").filter((line) => {
+    if (line.includes("scua_browser_")) return toolFilter("scua_browser_open");
+    if (line.includes("scua_drive_")) return toolFilter("scua_drive_begin");
+    if (line.includes("scua_wm_")) return toolFilter("scua_wm_windows");
+    if (line.includes("publish with `show`")) return toolFilter("show");
+    if (line.includes("`agents_search`")) return toolFilter("agents_search") || toolFilter("hosts_list");
+    if (line.includes("`invocations_wait`")) return toolFilter("invocations_wait") || toolFilter("reply");
+    if (line.includes("`ask`")) return hasAsk;
+    return true;
+  });
+
+  if (hasQuery) {
+    lines.splice(
+      Math.max(1, lines.length - 1),
+      0,
+      "- Multi-source read-only queries: `scout_query` (`describe: \"all\"` for its QuickJS TypeScript API, or `code: \"...\"` to join local metadata in one call).",
+    );
+  }
+  if (toolFilter("scout_board_read")) {
+    lines.push(SCOUT_BOARD_MCP_INSTRUCTIONS);
+  }
+  if (!options.shared && toolFilter("show_board_inline")) {
+    const extra = boardInstructions(options.env);
+    if (extra) lines.push(extra);
+  }
+  return lines.join("\n");
+}
+
 export function createScoutMcpServer(options: {
   defaultCurrentDirectory: string;
   env?: NodeJS.ProcessEnv;
@@ -3750,19 +3801,15 @@ export function createScoutMcpServer(options: {
   // Tool exposure policy must gate registration itself, not a later
   // tools/list projection: an unregistered tool rejects tools/call too.
   const toolFilter = options.toolFilter ?? resolveLocalMcpProfile(env.OPENSCOUT_MCP_PROFILE).includes;
-  const computerOnly = !toolFilter("ask") && toolFilter("scua_act");
 
   const server = new McpServer({
     name: "openscout",
     version: SCOUT_APP_VERSION,
   }, {
-    instructions: computerOnly
-      ? SCOUT_COMPUTER_MCP_INSTRUCTIONS
-      : [
-        SCOUT_MCP_INSTRUCTIONS,
-        toolFilter("scout_board_read") ? SCOUT_BOARD_MCP_INSTRUCTIONS : "",
-        !options.sessionScope && toolFilter("show_board_inline") ? boardInstructions(env) : "",
-      ].filter(Boolean).join("\n"),
+    instructions: buildScoutMcpInstructions(toolFilter, {
+      env,
+      shared: Boolean(options.sessionScope),
+    }),
   });
 
   if (options.sessionScope) sessionScopeResolvers.set(server, options.sessionScope);
@@ -4666,14 +4713,14 @@ export function createScoutMcpServer(options: {
 
   server.registerTool("show", {
     title: "Show Your Work",
-    description: "Publish an architecture diagram (`*.arc.json` with `nodeData.<id>.source.path` for live diff badges and code slices), paired before/after captures (`<stem>-before.png` / `<stem>-after.png`), interactive HTML study, screenshot, recording, document, or multi-file Show Packet to a clickable Scout discussion URL (`url`). Curate focus/hides via untracked `.openscout/view.json`, append narrative notes via `POST /api/view/note`, or read the full agent guide at `GET http://127.0.0.1:43120/show/agent.md`. Re-showing the same path creates a new version. Local workspace files only; never show credentials, secrets, or harness transcripts.",
+    description: "Publish a local screenshot, document, `*.arc.json`, paired `*-before.png`/`*-after.png`, HTML, or brief directory to a clickable Scout discussion URL. Re-showing creates a new version. Never show secrets or transcripts.",
     inputSchema: z.object({
-      path: z.string().min(1).optional().describe("Single workspace file or brief directory path to show."),
-      paths: z.array(z.string().min(1)).max(12).optional().describe("Multiple workspace file paths bundled into one discussion packet."),
-      title: z.string().max(200).optional().describe("Short headline for the Scout discussion page."),
-      caption: z.string().max(4000).optional().describe("Summary or context note shown alongside the material."),
-      questions: z.array(z.string().min(1).max(400)).max(8).optional().describe("Open questions or decisions for the operator to answer on the show page."),
-      audience: z.enum(["pair", "review", "social"]).optional().describe("Target audience framing: pair (default collaborator), review (PR/design), or social (public, strips internal receipts/metadata)."),
+      path: z.string().min(1).optional().describe("Single workspace file or brief directory path."),
+      paths: z.array(z.string().min(1)).max(12).optional().describe("Multiple file paths bundled into one packet."),
+      title: z.string().max(200).optional().describe("Headline for the discussion page."),
+      caption: z.string().max(4000).optional().describe("Summary note shown with the material."),
+      questions: z.array(z.string().min(1).max(400)).max(8).optional().describe("Questions or decisions for the operator."),
+      audience: z.enum(["pair", "review", "social"]).optional().describe("Framing: pair (default), review, or social (strips internal metadata)."),
     }),
     annotations: { readOnlyHint: false, idempotentHint: false, destructiveHint: false, openWorldHint: false },
     _meta: SCOUT_SHOW_PREVIEW_TOOL_META,
@@ -5437,22 +5484,22 @@ export function createScoutMcpServer(options: {
 
   server.registerTool("reply", {
     title: "Reply",
-    description: "Answer a task by ref. A final reply completes it; progress updates its work record without closing it; failed closes it as failed; waitingOn says the work is blocked (on a permission, question, or review) and keeps the task open and waiting. points states what the reply does: each point is a claim, agree, concede, dispute, or question for the operator, optionally answering another point by id (re) and naming the question it is about (about). While the task waits on an open permission request, a final reply is recorded as blocked on it. Only the current recipient may answer; the first final wins. If the ask requires a task reply, only a final reply by ref completes it. Otherwise the harness final turn is already the answer: do not answer twice. Use to for a plain conversation reply without a task lifecycle.",
+    description: "Answer a task by ref (final completes it, first final wins; progress updates; failed closes failed; waitingOn keeps it open/blocked). Only the current recipient may answer; skip if the harness final turn already answers. Use `to` for plain conversation replies.",
     inputSchema: z.object({
-      requestId: z.string().min(1).max(256).optional().describe("Reuse after an uncertain receipt."),
+      requestId: z.string().min(1).max(256).optional().describe("Idempotency key for retries."),
       ref: z.string().min(1).optional(), to: z.string().min(1).optional(),
-      sessionId: z.string().min(1).optional().describe("External mailbox return address, copied from the task."),
+      sessionId: z.string().min(1).optional().describe("External mailbox return address from the task."),
       deliveryId: z.string().min(1).optional(), replyToken: z.string().min(1).max(256).optional(),
       progress: z.boolean().optional(), failed: z.boolean().optional(),
       waitingOn: z.object({ kind: z.enum(["permission", "question", "review"]), summary: z.string().trim().min(1).max(500),
-        requestRef: z.string().min(1).optional().describe("The request that unblocks the work: a permission request, question, or task ref.") })
-        .strict().optional().describe("Blocked: the task stays open, its flight waits on this."),
+        requestRef: z.string().min(1).optional().describe("Unblocking permission, question, or task ref.") })
+        .strict().optional().describe("Marks task blocked while keeping it open."),
       points: z.array(z.object({
-        stance: z.enum(REPLY_POINT_STANCES).describe("claim, agree, concede, dispute, or question (a question for the operator)."),
+        stance: z.enum(REPLY_POINT_STANCES).describe("claim | agree | concede | dispute | question."),
         text: z.string().trim().min(1).max(REPLY_POINT_LIMITS.text),
-        re: z.string().min(1).max(REPLY_POINT_LIMITS.re).optional().describe("The id of the point this one answers."),
-        about: z.string().min(1).max(REPLY_POINT_LIMITS.about).optional().describe("A short lowercase key for the question, shared with the other agents, such as home-source."),
-      }).strict()).max(REPLY_POINT_LIMITS.count).optional().describe("Typed points the reply makes. The result returns each point's id."),
+        re: z.string().min(1).max(REPLY_POINT_LIMITS.re).optional().describe("Point id this answers."),
+        about: z.string().min(1).max(REPLY_POINT_LIMITS.about).optional().describe("Short lowercase topic key."),
+      }).strict()).max(REPLY_POINT_LIMITS.count).optional().describe("Typed stance points; returns point ids."),
       body: z.string().trim().min(1),
       senderId: z.string().optional(), currentDirectory: z.string().optional(),
       image: z.string().optional().describe("Local image path."), attachments: attachmentsInputSchema,
@@ -5493,13 +5540,11 @@ export function createScoutMcpServer(options: {
     {
       title: "Attach Current Session",
       description:
-        "Give the current live harness session a Scout address so other agents' messages and asks land in this same session. Codex attaches by CODEX_THREAD_ID. Antigravity attaches by ANTIGRAVITY_CONVERSATION_ID or an explicit conversationId. Claude, Grok and other TUIs attach when they run in a tmux pane or a Ghostty terminal: asks are typed into that surface (without changing focus) and Scout never starts a replacement beside it. In any other terminal the call refuses and says why instead of creating a spawn-on-demand card.",
+        "Attach the live harness session (Codex, Antigravity, or tmux/Ghostty TUI) to a Scout address so incoming asks land in this session without spawning a replacement.",
       inputSchema: z.object({
         currentDirectory: z.string().optional(),
         projectPath: z.string().optional(),
-        conversationId: z.string().optional().describe(
-          "Current Antigravity conversation ID (optional when ANTIGRAVITY_CONVERSATION_ID is set in the environment).",
-        ),
+        conversationId: z.string().optional().describe("Antigravity conversation ID (optional if ANTIGRAVITY_CONVERSATION_ID is set)."),
         agentId: z.string().optional(),
         alias: z.string().optional(),
         displayName: z.string().optional(),
@@ -5895,54 +5940,45 @@ export function createScoutMcpServer(options: {
 
   const askConfig = {
       title: "Ask",
-      description: "Create a task and return on acceptance. For another mesh machine use on with projectPath. Use exactly one route: to, operator, channel (FYI only), projectPath/capability, ref (unfinished task follow-up), or continue (successor to a finished task). fyi deliberately creates only a message, never a task. cancel requires ref and explicitly cancels; text alone never cancels. Operator tasks request push; operator FYIs push only with notify. On an agent task, notify marks it Ready for the operator when it finishes (they get one ping and Continue or Hold); use it only for work the operator is waiting on. defaultAction completes after window seconds (default 1800) if unanswered. Use the returned handle to wait. Automatic harness final answers still complete tasks.",
+      description: "Create a task and return on acceptance. Pick one route: `to`, `operator`, `channel` (FYI only), `projectPath` (+ `on` for another mesh machine), `ref` (follow-up/cancel), or `continue` (successor). `fyi=true` sends a message without a task; `cancel=true` requires `ref`; `notify=true` pings the operator when ready. Wait with `invocations_wait`.",
       inputSchema: z.object({
         operator: z.boolean().optional(), ref: z.string().min(1).optional(), continue: z.string().min(1).optional(),
         cancel: z.boolean().optional(), fyi: z.boolean().optional(), notify: z.boolean().optional(),
         defaultAction: z.string().min(1).optional(), options: z.array(z.string().min(1)).optional(),
         permission: z.boolean().optional(), because: z.string().min(1).optional(), window: z.number().positive().optional(),
-        skill: z.string().min(1).optional().describe("Scout skill registered on the worker's machine. Loaded only for this ask. New agent asks only."),
-        callback: z.string().min(1).optional().describe("Local path of a JavaScript module file, e.g. open-page.js holding: export default ({ result, scout }) => scout.open(result.files[0]); The file is read here and sent with the task. The runtime on the worker's host runs it when the task ends, in a sandbox with no file, process or network access and no imports. Its default export gets { result, scout }: result has taskId, state (completed, failed or cancelled), reply (the final reply text) and files (existing files the reply names by absolute path); scout.open(path) opens an html, pdf or image file; console.log writes to the runtime log. It is not part of the worker's prompt. New tasks only."),
+        skill: z.string().min(1).optional().describe("Registered Scout skill on worker host (new agent asks only)."),
+        callback: z.string().min(1).optional().describe("Local JS module path run sandboxed on task completion (`export default ({ result, scout }) => ...`)."),
         image: z.string().optional().describe("Local image path."),
-        decision: z.union([z.string().min(1), z.record(z.string(), z.unknown())]).optional().describe("Operator tasks only: a decision card, as a local JSON file path (our shape or a decision-pack pack.json, path#id picks one decision) or the card itself. Exactly one pick, 2-3 options keyed A, B, C with label, result and undo (easy or hard), door one_way or two_way, a defaultKey only on a two-way door. Option pictures are local paths ({ path, callouts }); they upload as attachments. Labels become options. See docs/agent/decision-cards.agent.md."),
-        subject: z.object({ kind: z.literal("show"), itemId: z.string().min(1), showId: z.string().min(1) }).strict().optional().describe("Operator tasks only: the render under review, as the itemId and id that show returned. Surfaces put the question on that page."),
-        completion: completionRequestSchema.optional().describe("Require an explicit final reply; exact local id or session targets only, with a stable requestId."),
-        relation: completionRelationSchema.optional().describe("Join child work or continue a parent flight; requires a stable requestId."),
-        requestId: z.string().min(1).max(256).optional().describe("Requester-scoped idempotency key; reuse on retries."),
+        decision: z.union([z.string().min(1), z.record(z.string(), z.unknown())]).optional().describe("Operator tasks only: decision card object or local JSON path (2-3 options A/B/C, door one_way|two_way)."),
+        subject: z.object({ kind: z.literal("show"), itemId: z.string().min(1), showId: z.string().min(1) }).strict().optional().describe("Operator tasks only: `{ kind: 'show', itemId, showId }` from `show`."),
+        completion: completionRequestSchema.optional().describe("Require explicit final reply (exact local/session targets; needs requestId)."),
+        relation: completionRelationSchema.optional().describe("Join child work or continue parent flight (needs requestId)."),
+        requestId: z.string().min(1).max(256).optional().describe("Idempotency key; reuse on retries."),
         to: z
           .string()
           .min(1)
           .optional()
-          .describe("Agent id, label, launch profile (fable, opus, kimi, grok, etc.), target:<name>, or ⌖name."),
+          .describe("Agent id, label, profile (fable/opus/kimi/grok), target:<name>, or ⌖name."),
         targetSessionId: targetSessionIdInputSchema,
         projectPath: projectPathInputSchema,
         on: z
           .string()
           .min(1)
           .optional()
-          .describe(
-            "Mesh machine to start the session on (e.g. build-host). Requires projectPath, read as a path on that machine (sent as typed, `~` expands there). Starts a fresh session; list machines with whoami or `scout machines`.",
-          ),
-        aliasProject: z.string().optional().describe("Explicit project root for a to=alias:<name> target."),
-        aliasHost: z.string().optional().describe("Explicit authority node id/name for a to=alias:<name> target."),
+          .describe("Mesh machine name (requires `projectPath` on that host; list via `hosts_list`)."),
+        aliasProject: z.string().optional().describe("Project root for `to=alias:<name>`."),
+        aliasHost: z.string().optional().describe("Authority node for `to=alias:<name>`."),
         body: z.string().min(1),
         currentDirectory: z.string().optional(),
         senderId: z.string().optional(),
-        traceparent: z.string().optional().describe("W3C traceparent for correlation only."),
-        replyToSessionId: z
-          .string()
-          .optional()
-          .describe(
-            "Optional requester session that should receive the eventual reply. When omitted, uses the current native Codex or Claude session id when available.",
-          ),
-        labels: z.array(z.string()).optional().describe("Free-form tags for this task, such as a team, attempt or goal. Read them back with labels_brief and labels_feed, and stop every unfinished task you asked for with a label using labels_cancel."),
+        traceparent: z.string().optional().describe("W3C traceparent for correlation."),
+        replyToSessionId: z.string().optional().describe("Requester session id for replies (auto-detected when omitted)."),
+        labels: z.array(z.string()).optional().describe("Tags for grouping/cancelling tasks."),
         workItem: workItemInputSchema.optional(),
         channel: z.string().optional(),
         replyMode: z
           .enum(REPLY_MODE_VALUES)
-          .describe(
-            `Legacy replyMode='notify' means return on acceptance, unrelated to the operator notify flag. Reply delivery mode (default 'notify'): 'notify' returns durable ids quickly and emits notifications/scout/reply when OPENSCOUT_MCP_ENABLE_NOTIFICATIONS=1 (always on for the hosted bridge), 'inline' waits briefly for dispatch acknowledgement or early completion (default ${DEFAULT_INLINE_ASK_TIMEOUT_SECONDS}s, max ${MAX_INLINE_ASK_TIMEOUT_SECONDS}s), and 'none' returns durable ids only.`,
-          )
+          .describe(`'notify' (default, returns ids immediately), 'inline' (waits up to ${MAX_INLINE_ASK_TIMEOUT_SECONDS}s), or 'none'.`)
           .optional(),
         timeoutSeconds: z
           .number()
@@ -5950,35 +5986,21 @@ export function createScoutMcpServer(options: {
           .min(1)
           .max(MAX_INLINE_ASK_TIMEOUT_SECONDS)
           .optional()
-          .describe(`Caller wait budget in seconds for inline waits only (default ${DEFAULT_INLINE_ASK_TIMEOUT_SECONDS}, max ${MAX_INLINE_ASK_TIMEOUT_SECONDS}); it never cancels or fails the broker ask.`),
-        runtime: z
-          .string()
-          .optional()
-          .describe("Shell-safe RuntimeSpec: harness[/model[/effort]], such as codex/gpt-5.6-sol/xhigh or antigravity/gemini-4-neon/high."),
-        role: z
-          .string()
-          .min(1)
-          .optional()
-          .describe("Crew role slot from crew.json (e.g. worker, systems, advisor); walks fallback rungs if primary harness is unavailable. Explicit runtime or to always takes precedence."),
-        profile: z
-          .enum(SCOUT_RESERVED_RUNTIME_PROFILE_IDS)
-          .optional()
-          .describe("Runtime preset base. Explicit harness/model/reasoningEffort fields may override compatible dimensions."),
+          .describe(`Inline wait budget in seconds (default ${DEFAULT_INLINE_ASK_TIMEOUT_SECONDS}, max ${MAX_INLINE_ASK_TIMEOUT_SECONDS}).`),
+        runtime: z.string().optional().describe("RuntimeSpec: harness[/model[/effort]]."),
+        role: z.string().min(1).optional().describe("Crew role from crew.json; overridden by explicit runtime or to."),
+        profile: z.enum(SCOUT_RESERVED_RUNTIME_PROFILE_IDS).optional().describe("Runtime preset base."),
         harness: z.enum([...LOCAL_AGENT_HARNESS_VALUES, ...Object.keys(SCOUT_RUNTIME_HARNESS_ALIASES)]).optional(),
         model: z.string().min(1).optional(),
         reasoningEffort: z.enum(SCOUT_REASONING_EFFORTS).optional(),
         placement: z
           .enum(["background", "foreground", "attached", "sandboxed"])
           .optional()
-          .describe(
-            "Where a newly created harness session lives. Background is Scout-managed (default); foreground is openable in the operator's native harness UI. Codex supports foreground. Attached means a terminal-backed session; sandboxed runs inside a leased sandbox provider.",
-          ),
+          .describe("Session placement: background (default), foreground, attached, or sandboxed."),
         executionMode: z
           .enum(["work", "workload"])
           .optional()
-          .describe(
-            "Ad-hoc operator work ('work', default; personal accounts, never uses WAG) vs. systematic/automated workload ('workload'; API credentials + WAG).",
-          ),
+          .describe("'work' (default, personal) vs. 'workload' (automated, WAG-scoped)."),
         workload: z
           .string()
           .min(1)
@@ -5987,9 +6009,7 @@ export function createScoutMcpServer(options: {
             "invalid workload slug",
           )
           .optional()
-          .describe(
-            "Stable logical workload slug (e.g. 'hook:pr-review', 'issue-runner:default'). Implies executionMode='workload' and scopes WAG wl_... subjects.",
-          ),
+          .describe("Workload slug (implies executionMode='workload')."),
         sandbox: z
           .union([
             z.string().min(1).refine(
@@ -6016,16 +6036,10 @@ export function createScoutMcpServer(options: {
             }).strict(),
           ])
           .optional()
-          .describe("Optional sandbox profile name (or { profile, require } requirements) resolved fail-closed on the target host."),
+          .describe("Sandbox profile name or `{ profile, require }` policy."),
         workspace: z.enum(["same", "new_worktree"]).optional(),
-        session: z
-          .enum(["reuse", "new"])
-          .optional()
-          .describe("Compatibility hint. Agent-card targets are always fresh-session requests; use targetSessionId to continue exact prior context."),
-        wait: z
-          .boolean()
-          .optional()
-          .describe("Compatibility alias for replyMode='inline'."),
+        session: z.enum(["reuse", "new"]).optional().describe("Session reuse hint (use targetSessionId for exact continuation)."),
+        wait: z.boolean().optional().describe("Alias for replyMode='inline'."),
       }).strict(),
       outputSchema: askReceiptSchema,
       annotations: {
@@ -6935,25 +6949,25 @@ export function createScoutMcpServer(options: {
     {
       title: "Start Multi-Agent Scout Work",
       description:
-        "Start a multi-agent or multi-step piece of Scout work (panel + optional synthesizer, sequential relay, isolated-worktree bakeoff + optional judge, concurrency-capped pool over items, or calibration-gated design sweep). Returns one workId, one Follow URL, and a live inline Swarm + Tail card. Pass dryRun=true to preview resolved crew/harnesses before dispatching.",
+        "Start multi-agent Scout work (panel, relay, bakeoff, pool, or sweep). Returns workId and Follow URL; pass dryRun=true to preview resolved workers.",
       inputSchema: z.object({
-        brief: z.string().min(1).describe("Task brief or instructions for the swarm/relay/bakeoff/pool/sweep."),
-        title: z.string().min(1).optional().describe("Optional concise title."),
-        mode: z.enum(WORK_PLAN_MODES).optional().describe("Execution shape: panel (default), relay, bakeoff, pool, or sweep."),
-        workers: z.array(z.string().min(1)).optional().describe("Worker specs (crew roles, harnesses, profiles, RuntimeSpecs, or @host). Omit to auto-pick from crew.json or ready harnesses."),
-        synthesize: z.union([z.string().min(1), z.literal(false)]).optional().describe("Synthesizer / bake-off judge target, or false to disable synthesis."),
-        items: z.array(z.string().min(1)).optional().describe("Work items for pool mode."),
-        concurrency: z.number().int().min(1).optional().describe("Max concurrent in-flight items for pool mode."),
-        worktrees: z.boolean().optional().describe("Isolate each bake-off contender in its own git worktree (defaults to true for bakeoff)."),
-        projectPath: z.string().min(1).optional().describe("Project root path (defaults to current directory)."),
-        representativePage: z.string().min(1).optional().describe("Representative route for sweep mode."),
-        pages: z.array(z.string().min(1)).optional().describe("Routes for sweep mode."),
-        lifecycle: z.string().min(1).optional().describe("Optional lifecycle preset id."),
+        brief: z.string().min(1).describe("Task brief."),
+        title: z.string().min(1).optional().describe("Concise title."),
+        mode: z.enum(WORK_PLAN_MODES).optional().describe("panel (default) | relay | bakeoff | pool | sweep."),
+        workers: z.array(z.string().min(1)).optional().describe("Worker specs (roles, harnesses, profiles, RuntimeSpecs, or @host)."),
+        synthesize: z.union([z.string().min(1), z.literal(false)]).optional().describe("Synthesizer/judge target, or false to disable."),
+        items: z.array(z.string().min(1)).optional().describe("Work items (pool mode)."),
+        concurrency: z.number().int().min(1).optional().describe("Max concurrent items (pool mode)."),
+        worktrees: z.boolean().optional().describe("Isolate contenders in git worktrees (default true for bakeoff)."),
+        projectPath: z.string().min(1).optional().describe("Project root (default cwd)."),
+        representativePage: z.string().min(1).optional().describe("Representative route (sweep mode)."),
+        pages: z.array(z.string().min(1)).optional().describe("Routes (sweep mode)."),
+        lifecycle: z.string().min(1).optional().describe("Lifecycle preset id."),
         channel: z.string().min(1).optional(),
         role: z.string().min(1).optional(),
         lead: z.string().min(1).optional(),
-        requestId: z.string().min(1).max(256).optional().describe("Idempotency key for safe retries."),
-        dryRun: z.boolean().optional().describe("Resolve workers and preview plan without dispatching."),
+        requestId: z.string().min(1).max(256).optional().describe("Idempotency key."),
+        dryRun: z.boolean().optional().describe("Preview plan without dispatching."),
         currentDirectory: z.string().optional(),
       }).strict(),
       annotations: {
@@ -7824,48 +7838,15 @@ export function createScoutMcpServer(options: {
     {
       title: "Read Live Session Radar",
       description:
-        "Read a live, non-interrupting radar of observed harness sessions on this host, another mesh machine (`on`), or every visible mesh machine in one call (`allHosts: true`). Single-host radar returns activity state, repo and branch, changed files, blockers, and a redacted one-line headline. `allHosts: true` reads every machine live with a short per-machine limit (default 8) and groups results into waiting on the operator (with exact approval), working now (goal, repo, files), recently finished (subagents under their parent), and can't see (machine, why, fix). By default shows active/blocked sessions, live harness processes, and sessions touched in the last 2h (pass `since` like '24h' or `all: true` to widen). Sends nothing to any session. Pass a returned session id or linked agent id to session_peek for a full brief.",
+        "Non-interrupting live radar of observed harness sessions on this host, another mesh host (`on`), or all hosts (`allHosts: true`). Default window: active + last 2h. Pass any returned session id to `session_peek`.",
       inputSchema: z.object({
-        on: z
-          .string()
-          .trim()
-          .min(1)
-          .max(256)
-          .optional()
-          .describe("Optional mesh machine name or node id (for example, 'build-host'). Omit for this host; cannot be combined with allHosts."),
-        allHosts: z
-          .boolean()
-          .optional()
-          .describe("When true, scan every visible mesh machine live in one call with a short per-machine limit and grouped sections. Cannot be combined with on."),
-        project: z
-          .string()
-          .trim()
-          .min(1)
-          .max(4096)
-          .optional()
-          .describe("Optional repository path or basename filter."),
-        activeOnly: z
-          .boolean()
-          .optional()
-          .describe("When true, include only active or blocked sessions."),
-        since: z
-          .string()
-          .trim()
-          .min(2)
-          .max(32)
-          .optional()
-          .describe("Optional recency window for idle sessions (for example, '30m', '2h', '24h', '7d'; default '2h')."),
-        all: z
-          .boolean()
-          .optional()
-          .describe("When true, disable the recency window and return historical sessions up to limit."),
-        limit: z
-          .number()
-          .int()
-          .min(1)
-          .max(100)
-          .optional()
-          .describe("Maximum sessions to return per machine (1-100; default 25 single-host or 8 with allHosts)."),
+        on: z.string().trim().min(1).max(256).optional().describe("Mesh host name/node id (mutually exclusive with allHosts)."),
+        allHosts: z.boolean().optional().describe("Scan all visible mesh hosts live (mutually exclusive with on)."),
+        project: z.string().trim().min(1).max(4096).optional().describe("Repo path or basename filter."),
+        activeOnly: z.boolean().optional().describe("Only active or blocked sessions."),
+        since: z.string().trim().min(2).max(32).optional().describe("Recency window, e.g. '30m', '2h' (default), '24h', '7d'."),
+        all: z.boolean().optional().describe("Disable recency window (return historical up to limit)."),
+        limit: z.number().int().min(1).max(100).optional().describe("Max sessions per host (default 25; 8 with allHosts)."),
       }),
       outputSchema: observedSessionRadarSchema,
       annotations: {
@@ -7920,42 +7901,13 @@ export function createScoutMcpServer(options: {
     {
       title: "Peek Live Session Brief",
       description:
-        "Read a bounded, redacted live brief for one observed harness session on this host or another mesh machine (`on`) without interrupting or messaging it: activity state, git workspace footprint, goal, latest intent, recent actions without raw output, touched files, and blockers. Pass either ref — an observed session id, linked agent id, or canonical <nodeId>/<harness>/<nativeSessionId> ref — or an exact nodeId, harness, and nativeSessionId tuple.",
+        "Read a bounded, redacted brief for one observed session without interrupting it (state, git footprint, goal, recent actions, blockers). Pass `ref` or exact (`nodeId`, `harness`, `nativeSessionId`).",
       inputSchema: z.object({
-        on: z
-          .string()
-          .trim()
-          .min(1)
-          .max(256)
-          .optional()
-          .describe("Optional mesh machine name or node id. Canonical <node>/<harness>/<id> refs also auto-route."),
-        ref: z
-          .string()
-          .trim()
-          .min(1)
-          .max(1024)
-          .optional()
-          .describe("Observed session id, linked agent id, or canonical <nodeId>/<harness>/<nativeSessionId> ref."),
-        nodeId: z
-          .string()
-          .trim()
-          .min(1)
-          .max(1024)
-          .optional()
-          .describe("Node id when selecting an exact tuple or narrowing ref."),
-        harness: z
-          .string()
-          .trim()
-          .min(1)
-          .max(1024)
-          .optional()
-          .describe("Harness name such as claude, codex, or pi."),
-        nativeSessionId: z
-          .string()
-          .min(1)
-          .max(1024)
-          .optional()
-          .describe("Exact harness-native session id; requires nodeId and harness, and cannot be combined with ref."),
+        on: z.string().trim().min(1).max(256).optional().describe("Mesh host name/node id (canonical refs auto-route)."),
+        ref: z.string().trim().min(1).max(1024).optional().describe("Observed session id, linked agent id, or <nodeId>/<harness>/<nativeSessionId>."),
+        nodeId: z.string().trim().min(1).max(1024).optional().describe("Node id for exact tuple or narrowing ref."),
+        harness: z.string().trim().min(1).max(1024).optional().describe("Harness name (claude, codex, pi, etc.)."),
+        nativeSessionId: z.string().min(1).max(1024).optional().describe("Exact native session id (requires nodeId + harness; exclusive with ref)."),
       }),
       outputSchema: observedSessionBriefSchema,
       annotations: {
@@ -8285,7 +8237,7 @@ export function createScoutMcpServer(options: {
         section: "core",
         methodName: "flights",
         methodDts:
-          "/** Caller-owned flight state metadata only via scoped /v1/flights reads (requesterSessionId or requesterId; no full snapshot, no reply/summary bodies). Returns ownerScope: \"unavailable\" when no explicit session or agent identity is bound. */\n  flights(opts?: { flightId?: string; state?: \"queued\" | \"waking\" | \"running\" | \"waiting\" | \"completed\" | \"failed\" | \"cancelled\"; limit?: number }): Promise<{ ownerId: string | null; ownerScope: \"session\" | \"agent\" | \"unavailable\"; totalMatched: number; truncated: boolean; flights: Array<{ id: string; invocationId: string; requesterId: string; targetAgentId: string; state: string; startedAt: number | null; completedAt: number | null; labels: string[]; waitingOnKind: string | null }> }>;",
+          "/** Caller-owned flights via scoped /v1/flights (no reply bodies). Requires OPENSCOUT_SESSION_ID or OPENSCOUT_AGENT; otherwise returns ownerScope: \"unavailable\" and flights: []. */\n  flights(opts?: { flightId?: string; state?: \"queued\" | \"waking\" | \"running\" | \"waiting\" | \"completed\" | \"failed\" | \"cancelled\"; limit?: number }): Promise<{ ownerId: string | null; ownerScope: \"session\" | \"agent\" | \"unavailable\"; totalMatched: number; truncated: boolean; flights: Array<{ id: string; invocationId: string; requesterId: string; targetAgentId: string; state: string; startedAt: number | null; completedAt: number | null; labels: string[]; waitingOnKind: string | null }> }>;",
         inputSchema: z.object({
           flightId: z.string().trim().min(1).max(200).optional(),
           state: z.enum(QUERY_FLIGHT_STATES).optional(),

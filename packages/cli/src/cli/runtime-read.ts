@@ -70,7 +70,9 @@ const RUNTIME_ERROR_HINTS: Record<string, string> = {
   session_not_observed: "use the native session identity from `scout radar --all --json` on the target host",
   session_lookup_incomplete: "a harness scan is incomplete, so this ref can't be proven unique; pass --node and --harness with the session id",
   session_inventory_unavailable: "inspect source coverage with `scout radar --all --json` on the target host",
-  repo_diff_unavailable: "the runtime could not compute a repo diff for this path (path may not be a readable Git worktree, or the native repo-diff service is unavailable on this host); try `git status` or `git diff` directly",
+  repo_diff_path_not_found: "the target path does not exist or is not a directory",
+  repo_diff_path_unreadable: "the target path could not be read by the runtime; check filesystem permissions",
+  repo_diff_unavailable: "the native repo-diff service is unavailable on this host or the path is not a Git repository; try `git status` or `git diff` directly",
   repo_diff_busy: "the runtime repo-diff service is busy; retry in a moment or run `git diff` directly",
 };
 

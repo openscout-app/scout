@@ -65,6 +65,26 @@ test("linux mesh-bridge defaults use a mode-0600 token file and do not call laun
   });
 });
 
+test("linux mesh-bridge subcommand --help prints Linux help cleanly without exiting non-zero", async () => {
+  const previousExit = process.exitCode;
+  const stdout: string[] = [];
+  const stderr: string[] = [];
+  process.exitCode = 0;
+  try {
+    await withPlatform("linux", async () => {
+      await runMeshBridgeCommand(
+        { stdout: (v: string) => stdout.push(v), stderr: (v: string) => stderr.push(v) } as unknown as ScoutCommandContext,
+        ["connect", "--help"],
+      );
+    });
+    expect(process.exitCode).toBe(0);
+    expect(stderr).toEqual([]);
+    expect(stdout[0]).toContain("mode-0600 file");
+  } finally {
+    process.exitCode = previousExit ?? 0;
+  }
+});
+
 test("darwin mesh-bridge defaults stay on the keychain service", () => {
   withPlatform("darwin", () => {
     expect(meshBridgeSecretDefaults({

@@ -31,10 +31,10 @@ test("invalid queries never reach a backend", async () => {
   await expect(parseRepoDiffRead(new URL("http://local/?path=relative"))).rejects.toThrow();
 });
 
-test("missing worktree/backend is unavailable, not a successful empty diff", async () => {
+test("missing worktree and unavailable backend remain distinct failures, never empty diffs", async () => {
   const read = createRepoDiffReadHandler(async () => { throw new Error("missing scoutd capability"); });
   expect(await read(url())).toEqual({ status: 503, body: { error: "repo_diff_unavailable" } });
-  expect((await read(new URL(`http://local/?path=${root}/missing`))).status).toBe(503);
+  expect(await read(new URL(`http://local/?path=${root}/missing`))).toEqual({ status: 404, body: { error: "repo_diff_path_not_found" } });
   expect((await createRepoDiffReadHandler(async () => snapshot)(url())).status).toBe(200);
 });
 

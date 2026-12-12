@@ -20,7 +20,7 @@ import type { ProviderUsageReport } from "../cli/commands/providers.ts";
 import type { ScoutFlightRecord } from "../lib/core/broker/service.ts";
 import type { AddressQueryServiceDeps } from "./address-service.ts";
 import { resolveLocalMcpProfile } from "./local-tool-profile.ts";
-import { createScoutMcpServer } from "./scout-mcp.ts";
+import { buildScoutMcpInstructions, createScoutMcpServer, SCOUT_COMPUTER_MCP_INSTRUCTIONS, SCOUT_QUERY_MCP_INSTRUCTIONS } from "./scout-mcp.ts";
 import { createSharedScoutTools } from "./shared-tools.ts";
 
 const NOW = Date.UTC(2026, 11, 12, 6, 0, 0);
@@ -1325,5 +1325,25 @@ describe("providers and scout_query MCP tools", () => {
     } finally {
       await harness.close();
     }
+  });
+
+  test("buildScoutMcpInstructions scopes server instructions strictly to enabled tool groups", () => {
+    const coord = buildScoutMcpInstructions(resolveLocalMcpProfile("coordination").includes, { env: {} });
+    expect(coord).toContain("`ask`");
+    expect(coord).not.toContain("scua_browser_");
+    expect(coord).not.toContain("scua_drive_");
+    expect(coord).not.toContain("scua_wm_");
+    expect(coord).not.toContain("`scout_query`");
+
+    const coordQuery = buildScoutMcpInstructions(resolveLocalMcpProfile("coordination,query").includes, { env: {} });
+    expect(coordQuery).toContain("`ask`");
+    expect(coordQuery).toContain("`scout_query`");
+    expect(coordQuery).not.toContain("scua_");
+
+    const queryOnly = buildScoutMcpInstructions((name) => name === "scout_query", { env: {} });
+    expect(queryOnly).toBe(SCOUT_QUERY_MCP_INSTRUCTIONS);
+
+    const computer = buildScoutMcpInstructions(resolveLocalMcpProfile("computer").includes, { env: {} });
+    expect(computer).toBe(SCOUT_COMPUTER_MCP_INSTRUCTIONS);
   });
 });

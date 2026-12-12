@@ -6,6 +6,15 @@ import { runRepoServiceJson } from "./repo-service/process.js";
 /** Local-only read contract. No source-tree binary discovery, cargo or web fallback. */
 export type RepoDiffRead = (options: RepoDiffSnapshotOptions) => Promise<ScoutRepoDiffSnapshot>;
 export class RepoDiffQueryError extends Error {}
+export class RepoDiffPathError extends Error {
+  readonly status: 403 | 404;
+  readonly code: "repo_diff_path_not_found" | "repo_diff_path_unreadable";
+  constructor(status: 403 | 404, code: "repo_diff_path_not_found" | "repo_diff_path_unreadable", message: string) {
+    super(message);
+    this.status = status;
+    this.code = code;
+  }
+}
 const layers = new Set(["branch", "staged", "unstaged"]);
 export const REPO_DIFF_READ_LIMITS = Object.freeze({
   maxPatchBytes: 512 * 1024, maxFiles: 200, maxHunksPerFile: 100,
@@ -20,9 +29,22 @@ export async function parseRepoDiffRead(url: URL): Promise<RepoDiffSnapshotOptio
   }
   const path = url.searchParams.get("path");
   if (!path || path.length > 4096 || path.includes("\0") || !isAbsolute(path)) throw new RepoDiffQueryError("path must be an absolute worktree directory.");
-  // A missing/unreadable worktree is unavailable, never a successful empty diff.
-  const worktreePath = await realpath(path);
-  if (!(await stat(worktreePath)).isDirectory()) throw new RepoDiffQueryError("path must be a directory.");
+  // A missing/unreadable worktree is a failure, never a successful empty diff.
+  let worktreePath: string;
+  try {
+    worktreePath = await realpath(path);
+    if (!(await stat(worktreePath)).isDirectory()) throw new RepoDiffQueryError("path must be a directory.");
+  } catch (error) {
+    if (error instanceof RepoDiffQueryError) throw error;
+    const code = (error as NodeJS.ErrnoException | null)?.code;
+    if (code === "ENOENT" || code === "ENOTDIR") {
+      throw new RepoDiffPathError(404, "repo_diff_path_not_found", "worktree path does not exist or is not a directory.");
+    }
+    if (code === "EACCES" || code === "EPERM") {
+      throw new RepoDiffPathError(403, "repo_diff_path_unreadable", "worktree path is not readable.");
+    }
+    throw error;
+  }
   const selected = (url.searchParams.get("layers") ?? "branch,unstaged,staged").split(",");
   if (!selected.length || selected.length > 3 || new Set(selected).size !== selected.length || selected.some(value => !layers.has(value))) throw new RepoDiffQueryError("Invalid diff layers.");
   const paths = url.searchParams.getAll("file");
@@ -73,8 +95,13 @@ export function createRepoDiffReadHandler(read: RepoDiffRead = readCoreRepoDiff)
       const snapshot = await read(options);
       return { status: 200, body: { ...snapshot, scope: { kind: "worktree", label: "Worktree diff", worktreePath: options.worktreePath, filteredPaths: options.paths ?? [] } } };
     } catch (error) {
-      return { status: error instanceof RepoDiffQueryError ? 400 : 503,
-        body: { error: error instanceof RepoDiffQueryError ? "invalid_repo_diff_query" : "repo_diff_unavailable" } };
+      if (error instanceof RepoDiffQueryError) {
+        return { status: 400, body: { error: "invalid_repo_diff_query" } };
+      }
+      if (error instanceof RepoDiffPathError) {
+        return { status: error.status, body: { error: error.code } };
+      }
+      return { status: 503, body: { error: "repo_diff_unavailable" } };
     } finally { active--; }
   };
 }
