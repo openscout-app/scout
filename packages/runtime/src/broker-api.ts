@@ -528,36 +528,58 @@ export function formatScoutBrokerUnreachableMessage(
   baseUrl: string,
   env: NodeJS.ProcessEnv = process.env,
 ): string {
+  let sanitizedUrl = baseUrl;
+  let isLoopback = false;
+  try {
+    const parsed = new URL(baseUrl);
+    sanitizedUrl = parsed.origin;
+    const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+    isLoopback = host === "127.0.0.1" || host === "localhost" || host === "::1";
+  } catch {
+    sanitizedUrl = "configured broker URL";
+  }
+  if (!isLoopback) {
+    return `Broker is not reachable at ${sanitizedUrl}.`;
+  }
   const activeInstance = resolveOpenScoutInstanceName(env);
   let siblingHint = "";
   try {
-    const parsed = new URL(baseUrl);
-    const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "");
-    const isLoopback = host === "127.0.0.1" || host === "localhost" || host === "::1";
-    if (isLoopback) {
-      const ledger = readOpenScoutInstanceLedger(env);
-      const otherEntries = Object.entries(ledger.instances)
-        .filter(([name]) => name !== activeInstance)
-        .sort(([a], [b]) => a.localeCompare(b));
-      if (otherEntries.length > 0) {
-        const listed = otherEntries
-          .slice(0, 4)
-          .map(([name, entry]) => `${name} (port ${entry.portBase})`)
-          .join(", ");
-        const first = otherEntries[0]![0];
-        siblingHint = ` Other configured instances: ${listed} — retry with --instance ${first} or OPENSCOUT_INSTANCE=${first}.`;
-      }
+    const ledger = readOpenScoutInstanceLedger(env);
+    const otherEntries = Object.entries(ledger.instances)
+      .filter(([name]) => name !== activeInstance)
+      .sort(([a], [b]) => a.localeCompare(b));
+    if (otherEntries.length > 0) {
+      const listed = otherEntries
+        .slice(0, 4)
+        .map(([name, entry]) => `${name} (port ${entry.portBase})`)
+        .join(", ");
+      const first = otherEntries[0]![0];
+      siblingHint = ` Other configured instances: ${listed} — retry with --instance ${first} or OPENSCOUT_INSTANCE=${first}.`;
     }
   } catch {
-    // Ignore invalid URLs or unreadable instance ledgers.
+    // Ignore unreadable instance ledgers.
   }
-  return `Broker is not reachable at ${baseUrl} (instance: ${activeInstance}).${siblingHint} Run scout setup first (or scout doctor to inspect).`;
+  return `Broker is not reachable at ${sanitizedUrl} (instance: ${activeInstance}).${siblingHint} Run scout setup first (or scout doctor to inspect).`;
 }
 
-function isConnectionRefusedError(error: unknown): boolean {
+function extractErrorCodes(error: unknown): string[] {
+  const codes: string[] = [];
+  let current: unknown = error;
+  for (let depth = 0; depth < 4 && current && typeof current === "object"; depth += 1) {
+    if ("code" in current && typeof (current as { code?: unknown }).code === "string") {
+      codes.push((current as { code: string }).code);
+    }
+    current = "cause" in current ? (current as { cause?: unknown }).cause : undefined;
+  }
+  return codes;
+}
+
+export function isBrokerConnectionRefusedError(error: unknown): boolean {
   if (!error || typeof error !== "object") return false;
-  const code = "code" in error ? (error as { code?: unknown }).code : undefined;
-  if (code === "ECONNREFUSED" || code === "ConnectionRefused") return true;
+  const codes = extractErrorCodes(error);
+  if (codes.length > 0) {
+    return codes.some((code) => code === "ECONNREFUSED" || code === "ConnectionRefused");
+  }
   const message = error instanceof Error ? error.message : String(error);
   return /\bECONNREFUSED\b|Unable to connect|ConnectionRefused/i.test(message);
 }
@@ -578,7 +600,7 @@ async function requestBrokerOverHttp<T>(
       redirect: options.redirect ?? "error",
     });
   } catch (error) {
-    if (isConnectionRefusedError(error)) {
+    if (isBrokerConnectionRefusedError(error)) {
       const enriched = new Error(`${formatScoutBrokerUnreachableMessage(normalizedBase)} (ECONNREFUSED)`, { cause: error }) as Error & { code?: string };
       enriched.code = "ECONNREFUSED";
       throw enriched;

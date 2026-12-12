@@ -16,6 +16,7 @@ import type {
 
 import {
   formatScoutBrokerUnreachableMessage,
+  isBrokerConnectionRefusedError,
   maybePostJsonToActiveScoutBrokerService,
   maybeReadJsonFromActiveScoutBrokerService,
   registerActiveScoutBrokerService,
@@ -699,6 +700,22 @@ test("formatScoutBrokerUnreachableMessage names active instance and sibling inst
     expect(msg).toContain("instance: prod");
     expect(msg).toContain("dev (port 24400)");
     expect(msg).toContain("--instance dev");
+
+    // Non-loopback URLs must strip credentials/query and omit local instance details.
+    const remoteMsg = formatScoutBrokerUnreachableMessage("https://user:secret@remote.example/v1?token=abc", {
+      OPENSCOUT_INSTANCE: "dev",
+      OPENSCOUT_INSTANCE_REGISTRY: dir,
+    });
+    expect(remoteMsg).toBe("Broker is not reachable at https://remote.example.");
+    expect(remoteMsg).not.toContain("secret");
+    expect(remoteMsg).not.toContain("token=abc");
+    expect(remoteMsg).not.toContain("instance:");
+
+    // Explicit non-ECONNREFUSED codes take precedence over message text; nested cause ECONNREFUSED is detected.
+    const timedOut = Object.assign(new Error("Unable to connect"), { code: "ETIMEDOUT" });
+    expect(isBrokerConnectionRefusedError(timedOut)).toBe(false);
+    const nestedRefused = new Error("fetch failed", { cause: Object.assign(new Error("connect failed"), { code: "ECONNREFUSED" }) });
+    expect(isBrokerConnectionRefusedError(nestedRefused)).toBe(true);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

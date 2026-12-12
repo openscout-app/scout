@@ -87,7 +87,88 @@ export const sliceError = (limits: Pick<SandboxLimits, "sliceMs">) =>
 export const timeoutError = (limits: Pick<SandboxLimits, "timeoutMs">) =>
   `the callback did not finish within ${limits.timeoutMs / 1000}s`;
 
-function describeGuestError(context: QuickJSContext, handle: QuickJSHandle): string {
+const STRUCTURED_QUERY_ERROR_PREFIX = "__SCOUT_QUERY_ERR__:";
+
+type StructuredErrorTracker = {
+  set: QuickJSHandle;
+  get: QuickJSHandle;
+  dispose: () => void;
+};
+
+function createStructuredErrorTracker(context: QuickJSContext): StructuredErrorTracker {
+  const holder = context.unwrapResult(
+    context.evalCode("(() => { const m = new WeakMap(); return { set: (k, v) => { m.set(k, v); }, get: (k) => m.get(k) }; })()"),
+  );
+  const set = context.getProp(holder, "set");
+  const get = context.getProp(holder, "get");
+  holder.dispose();
+  return {
+    set,
+    get,
+    dispose: () => {
+      set.dispose();
+      get.dispose();
+    },
+  };
+}
+
+function createGuestHostError(
+  context: QuickJSContext,
+  tracker: StructuredErrorTracker,
+  error: unknown,
+): QuickJSHandle {
+  const raw = error instanceof Error ? error.message : String(error);
+  const idx = raw.indexOf(STRUCTURED_QUERY_ERROR_PREFIX);
+  if (idx >= 0) {
+    try {
+      const payload = JSON.parse(raw.slice(idx + STRUCTURED_QUERY_ERROR_PREFIX.length)) as {
+        message?: unknown;
+        operation?: unknown;
+        field?: unknown;
+        retryable?: unknown;
+      };
+      const guestError = context.newError(typeof payload.message === "string" ? payload.message : raw);
+      if (typeof payload.operation === "string") {
+        const opHandle = context.newString(payload.operation);
+        context.setProp(guestError, "operation", opHandle);
+        opHandle.dispose();
+      }
+      if (typeof payload.field === "string") {
+        const fieldHandle = context.newString(payload.field);
+        context.setProp(guestError, "field", fieldHandle);
+        fieldHandle.dispose();
+      }
+      if (typeof payload.retryable === "boolean") {
+        context.setProp(guestError, "retryable", payload.retryable ? context.true : context.false);
+      }
+      const rawHandle = context.newString(raw);
+      const tracked = context.callFunction(tracker.set, context.undefined, guestError, rawHandle);
+      rawHandle.dispose();
+      if (tracked.error) tracked.error.dispose();
+      else tracked.value.dispose();
+      return guestError;
+    } catch {
+      // Fall through to plain Error construction if payload is malformed.
+    }
+  }
+  return context.newError(raw);
+}
+
+function describeGuestError(
+  context: QuickJSContext,
+  handle: QuickJSHandle,
+  tracker?: StructuredErrorTracker,
+): string {
+  if (tracker) {
+    const lookedUp = context.callFunction(tracker.get, context.undefined, handle);
+    if (lookedUp.error) {
+      lookedUp.error.dispose();
+    } else {
+      const tracked = context.dump(lookedUp.value);
+      lookedUp.value.dispose();
+      if (typeof tracked === "string") return tracked;
+    }
+  }
   const value = context.dump(handle);
   if (value && typeof value === "object") {
     const name = typeof value.name === "string" ? value.name : "Error";
@@ -189,7 +270,9 @@ export async function runInQuickJS(input: {
   const inFlight = new Set<Promise<void>>();
   let timer: ReturnType<typeof setTimeout> | undefined;
   let jsonStringify: QuickJSHandle | null = null;
+  let structuredErrorTracker: StructuredErrorTracker | null = null;
   try {
+    structuredErrorTracker = createStructuredErrorTracker(context);
     const consoleObject = context.newObject();
     const log = context.newFunction("log", (...args) => {
       if (logs.length >= limits.logLines) return;
@@ -242,7 +325,9 @@ export async function runInQuickJS(input: {
             (error: unknown) => {
               if (halted || !context.alive) return;
               enter();
-              const guestError = context.newError(error instanceof Error ? error.message : String(error));
+              const guestError = structuredErrorTracker
+                ? createGuestHostError(context, structuredErrorTracker, error)
+                : context.newError(error instanceof Error ? error.message : String(error));
               deferred.reject(guestError);
               guestError.dispose();
             },
@@ -281,7 +366,7 @@ export async function runInQuickJS(input: {
       timer = setTimeout(() => { halt("timeout"); resolve("timeout"); }, Math.max(0, deadline - Date.now()));
     });
     const ended = stopped.then((reason) => reason === "slice" ? "slice" as const : "timeout" as const);
-    const guestError = (handle: QuickJSHandle) => slicedOut ? slice : describeGuestError(context, handle);
+    const guestError = (handle: QuickJSHandle) => slicedOut ? slice : describeGuestError(context, handle, structuredErrorTracker ?? undefined);
     const stoppedError = (reason: "slice" | "timeout") => reason === "slice" ? slice : tooLong;
 
     // The callback file is an ES module whose default export is the function.
@@ -387,6 +472,7 @@ export async function runInQuickJS(input: {
     // A run that timed out may still hold promise handles; the wasm instance
     // is discarded with this run, so a failed teardown is not an error.
     try {
+      structuredErrorTracker?.dispose();
       jsonStringify?.dispose();
       context.dispose();
       runtime.dispose();

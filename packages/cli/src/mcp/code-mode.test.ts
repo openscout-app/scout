@@ -1294,6 +1294,28 @@ describe("providers and scout_query MCP tools", () => {
         retryable: true,
       });
       expect(String((uncaught.structuredContent as { error: string }).error)).not.toContain("__SCOUT_QUERY_ERR__");
+
+      // ES modules with `export default` in comments or named self-referencing default functions work without rewriting.
+      const commentModule = await harness.client.callTool({
+        name: "scout_query",
+        arguments: { code: `/*\nexport default async () => 0;\n*/\nexport default async function solve({ scout }) { return solve.name === "solve" ? 42 : 0; }` },
+      });
+      expect(commentModule.isError).not.toBe(true);
+      expect(commentModule.structuredContent).toMatchObject({ ok: true, value: 42 });
+
+      // Guest prototype pollution cannot spoof structured host error classification.
+      const spoofed = await harness.client.callTool({
+        name: "scout_query",
+        arguments: {
+          code: `
+            Object.prototype.__scoutQueryPayload = { operation: "flights", retryable: true, message: "spoofed" };
+            throw new Error("ordinary guest failure");
+          `,
+        },
+      });
+      expect(spoofed.isError).toBe(true);
+      expect(spoofed.structuredContent).toMatchObject({ ok: false, retryable: false });
+      expect((spoofed.structuredContent as { operation?: string }).operation).toBeUndefined();
     } finally {
       await harness.close();
     }

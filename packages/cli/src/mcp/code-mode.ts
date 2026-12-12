@@ -246,80 +246,15 @@ export function describeScoutQueryApi(
 
 const HAS_EXPORT_DEFAULT = /(?:^|[\r\n;])\s*export\s+default\b/u;
 
-const GUEST_SCOUT_UNWRAP_HELPER = [
-  `const __ERR_PREFIX = ${JSON.stringify(QUERY_ERROR_PREFIX)};`,
-  "function __unwrapScoutError(err) {",
-  "  const raw = err && typeof err.message === 'string' ? err.message : String(err);",
-  "  const idx = raw.indexOf(__ERR_PREFIX);",
-  "  if (idx < 0) return err;",
-  "  try {",
-  "    const payload = JSON.parse(raw.slice(idx + __ERR_PREFIX.length));",
-  "    const clean = new Error(typeof payload.message === 'string' ? payload.message : raw);",
-  "    if (typeof payload.operation === 'string') clean.operation = payload.operation;",
-  "    if (typeof payload.field === 'string') clean.field = payload.field;",
-  "    if (typeof payload.retryable === 'boolean') clean.retryable = payload.retryable;",
-  "    clean.__scoutQueryPayload = payload;",
-  "    return clean;",
-  "  } catch { return err; }",
-  "}",
-  "function __wrapScoutApi(target) {",
-  "  if (!target || typeof target !== 'object') return target;",
-  "  const wrapped = {};",
-  "  for (const key of Object.keys(target)) {",
-  "    const value = target[key];",
-  "    if (typeof value === 'function') {",
-  "      wrapped[key] = async (...args) => {",
-  "        try { return await value(...args); } catch (err) { throw __unwrapScoutError(err); }",
-  "      };",
-  "    } else if (value && typeof value === 'object') {",
-  "      wrapped[key] = __wrapScoutApi(value);",
-  "    } else {",
-  "      wrapped[key] = value;",
-  "    }",
-  "  }",
-  "  return wrapped;",
-  "}",
-  "function __rethrowIfStructured(err) {",
-  "  if (err && err.__scoutQueryPayload) {",
-  "    throw new Error(__ERR_PREFIX + JSON.stringify(err.__scoutQueryPayload));",
-  "  }",
-  "  throw err;",
-  "}",
-].join("\n");
-
 export function wrapQuerySnippet(code: string): string {
   const trimmed = code.trim();
   if (!trimmed) {
     throw new Error("code must be a non-empty JavaScript snippet or ES module");
   }
   if (HAS_EXPORT_DEFAULT.test(trimmed)) {
-    const rewritten = trimmed.replace(/(^|[\r\n;])\s*export\s+default\b/u, "$1const __userDefault = ");
-    return [
-      rewritten,
-      "export default async function ({ scout: __rawScout, data }) {",
-      GUEST_SCOUT_UNWRAP_HELPER,
-      "  const scout = __wrapScoutApi(__rawScout);",
-      "  try {",
-      "    return await __userDefault({ scout, data });",
-      "  } catch (__err) {",
-      "    __rethrowIfStructured(__err);",
-      "  }",
-      "}",
-    ].join("\n");
+    return trimmed;
   }
-  return [
-    "export default async function ({ scout: __rawScout, data }) {",
-    GUEST_SCOUT_UNWRAP_HELPER,
-    "  const scout = __wrapScoutApi(__rawScout);",
-    "  try {",
-    "    return await (async () => {",
-    trimmed,
-    "    })();",
-    "  } catch (__err) {",
-    "    __rethrowIfStructured(__err);",
-    "  }",
-    "}",
-  ].join("\n");
+  return `export default async function ({ scout, data }) {\n${trimmed}\n}`;
 }
 
 export async function runScoutQuery(input: {
