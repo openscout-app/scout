@@ -32,7 +32,6 @@ import {
   distKeyStores,
   distRequest,
   explainFailure,
-  isInteractive,
   readFlagValue,
   runAuthLogin,
   runAuthLogout,
@@ -56,20 +55,18 @@ export function renderWebCommandHelp(): string {
   return [
     "scout web — the full Scout web app",
     "",
-    "The Scout core contains no web app. The Scout apps supply the web server; signed-in",
-    "accounts download the full app for this Scout version from openscout.app.",
+    "The Scout core contains no web app. The Scout apps supply the web server.",
+    "Download the matching client without signing in.",
     "",
     "Usage:",
     "  scout web install [--version <x.y.z>] [--no-restart] [--no-browser]",
-    "                                  Download, verify and install the full web app;",
-    "                                  signs in first when there is no saved key",
+    "                                  Download, verify and install the full web app",
     "  scout web status                Show installed versions, client selection, and next step",
     "  scout web uninstall             Remove installed web clients",
     "  scout web login                 Same as scout auth login (a piped key is saved as is)",
     "  scout web logout                Same as scout auth logout",
     "",
-    "Sign in with scout auth login. SCOUT_DIST_KEY overrides the saved key (handy for",
-    "VMs and CI). OPENSCOUT_DIST_URL points at another download host.",
+    "OPENSCOUT_DIST_URL points at another download host.",
   ].join("\n");
 }
 
@@ -89,23 +86,12 @@ async function runInstall(context: ScoutCommandContext, args: string[], deps: Sc
     return;
   }
 
-  const stores = await distKeyStores(deps, context.env);
-  let resolved = await resolveDistKey(context.env, stores);
-  if (!resolved) {
-    // Someone at a terminal signs in here and the install carries on; scripts get the command to run.
-    if (!isInteractive(context, deps)) throw new ScoutCliError("No download key. Sign in first: scout auth login");
-    context.stderr("Signing in first…");
-    await runAuthLogin(context, args.includes("--no-browser") ? ["--no-browser"] : [], deps, { next: null });
-    resolved = await resolveDistKey(context.env, stores);
-    if (!resolved) throw new ScoutCliError("Signed in, but the saved key couldn't be read back. Run: scout auth status");
-  }
-
   const timeoutMs = Number.isFinite(deps.downloadTimeoutMs)
     ? Math.max(1, Math.min(DOWNLOAD_TIMEOUT_MS, deps.downloadTimeoutMs!)) : DOWNLOAD_TIMEOUT_MS;
   // One budget covers headers, body consumption AND the file writer. Passing
   // a signal only to fetch leaves a stalled stream/pipeline without a deadline.
   const downloadSignal = AbortSignal.timeout(timeoutMs);
-  const response = await distRequest(context, deps, resolved.key, `/v1/dist/web-full/${encodeURIComponent(version)}`, timeoutMs, downloadSignal);
+  const response = await distRequest(context, deps, null, `/v1/dist/web-full/${encodeURIComponent(version)}`, timeoutMs, downloadSignal);
   if (!response.ok) {
     const body = await response.json().catch(() => null) as { error?: string } | null;
     const reason = explainFailure(response.status, body);
@@ -214,9 +200,7 @@ async function runStatus(context: ScoutCommandContext, deps: ScoutWebCommandDeps
   const reason = basicForced ? "basic-forced"
     : installed ? "full-installed"
     : installedVersions.length ? "version-mismatch" : "not-installed";
-  const nextSteps = installed ? []
-    : key ? ["scout web install"]
-    : ["scout auth login", "scout web install"];
+  const nextSteps = installed ? [] : ["scout web install"];
   if (basicForced) {
     nextSteps.push("To use Full, remove OPENSCOUT_WEB_CLIENT_PROFILE=basic from the web server's environment and restart it.");
   }
@@ -232,7 +216,7 @@ async function runStatus(context: ScoutCommandContext, deps: ScoutWebCommandDeps
   };
   context.output.writeValue(status, (value) => [
     `Scout ${value.version}`,
-    `key        ${value.key ?? "none (scout auth login)"}`,
+    `key        ${value.key ?? "none"}`,
     `installed  ${value.installed ?? "no"}`,
     ...(value.installedVersions.length ? [`versions   ${value.installedVersions.join(", ")}`] : []),
     `serves     ${value.serves === "full" ? "the full web app" : "no bundled web app (install the Scout apps)"}`,

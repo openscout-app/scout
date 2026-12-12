@@ -13,7 +13,7 @@ import { distKeyPath, fileDistKeyStore } from "@openscout/runtime/routing";
 import { resolveInstalledWebFullClient } from "@openscout/runtime/client";
 
 import { createScoutCommandContext } from "../context.ts";
-import { defaultHostNodeName, fileHostCredentialStore, runAuthCommand } from "./auth.ts";
+import { fileHostCredentialStore, runAuthCommand } from "./auth.ts";
 import { runWebCommand, type ScoutWebCommandDeps } from "./web.ts";
 
 const HOST = "https://openscout.app";
@@ -130,7 +130,7 @@ describe("scout auth login", () => {
     expect(run.requests[0]).toEqual({
       url: `${HOST}/v1/cli/device/code`,
       method: "POST",
-      body: { label: "Scout CLI on mini", node: "mini" },
+      body: { label: "Scout CLI on mini" },
     });
     expect(run.requests.slice(1).map((request) => request.body)).toEqual(Array(3).fill({ device_code: DEVICE_CODE }));
     expect(run.sleeps).toEqual([5000, 5000, 5000]);
@@ -282,22 +282,12 @@ describe("scout auth status and logout", () => {
 });
 
 describe("scout web through scout auth", () => {
-  test("install with no key at a terminal signs in first, then installs", async () => {
-    const run = harness({ tarball: await packClient(VERSION) });
+  test.each([true, false])("install skips login and enrollment (tty=%s)", async (tty) => {
+    const run = harness({ tty, tarball: await packClient(VERSION) });
     await runWebCommand(run.context, ["install", "--no-restart"], run.deps);
-    expect(run.prompts[0]).toBe("Signing in first…");
-    expect(savedKey()).toBe(KEY);
+    expect(run.requests.map(({ url }) => url)).toEqual([`${HOST}/v1/dist/web-full/${VERSION}`]);
+    expect(savedKey()).toBeNull();
     expect(resolveInstalledWebFullClient(VERSION, { env: {}, supportDirectory: support })).not.toBeNull();
-    const text = run.lines.join("\n");
-    expect(text).toContain("Signed in as arach.");
-    expect(text).not.toContain("Next: scout web install");
-    expect(run.requests.at(-1)!.url).toBe(`${HOST}/v1/dist/web-full/${VERSION}`);
-  });
-
-  test("install with no key and no terminal names scout auth login and asks the host nothing", async () => {
-    const run = harness({ tty: false });
-    await expect(runWebCommand(run.context, ["install"], run.deps)).rejects.toThrow("scout auth login");
-    expect(run.requests).toHaveLength(0);
   });
 
   test("scout web login at a terminal is the browser sign-in", async () => {
@@ -309,12 +299,6 @@ describe("scout web through scout auth", () => {
 });
 
 describe("scout auth host fleet identity", () => {
-  test("normalizes hostnames into valid node slugs", () => {
-    expect(defaultHostNodeName("Arts-Mini.local")).toBe("arts-mini");
-    expect(defaultHostNodeName("My Studio Mac")).toBe("my-studio-mac");
-    expect(defaultHostNodeName("!!!")).toBe("default");
-  });
-
   test("saves osbr_ host credential and valid mcp-bridge.json when server returns host, then reports in status and revokes via openscout.app on logout --all", async () => {
     const hostToken = `osbr_${"f".repeat(64)}`;
     const approvedWithHost = {

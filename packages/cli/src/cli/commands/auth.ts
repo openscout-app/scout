@@ -86,17 +86,6 @@ export type SignedIn = {
   host?: SignedInHost | null;
 };
 
-export function defaultHostNodeName(rawHostname: string): string {
-  const cleaned = rawHostname
-    .trim()
-    .replace(/\.local$/i, "")
-    .toLowerCase()
-    .replace(/[^a-z0-9._-]+/g, "-")
-    .replace(/^[._-]+|[._-]+$/g, "")
-    .slice(0, 64);
-  return HOST_NODE_PATTERN.test(cleaned) ? cleaned : "default";
-}
-
 export function fileHostCredentialStore(supportDirectory: string): HostCredentialStore {
   const path = meshBridgeTokenFilePath(supportDirectory);
   return {
@@ -226,12 +215,12 @@ async function saveHostIdentity(
 
 export function renderAuthCommandHelp(): string {
   return [
-    "scout auth — sign in to your Scout account and register this host",
+    "scout auth — sign in to your Scout account",
     "",
     "Usage:",
-    "  scout auth login                     Sign in through the browser and register this host in your fleet",
-    "  scout auth login --node <name>       Override the node name registered for this host",
-    "  scout auth login --no-host           Sign in for downloads only without registering this host",
+    "  scout auth login                     Sign in without connecting a computer",
+    "  scout auth login --node <name>       Also request enrollment for this computer under this name",
+    "  scout auth login --no-host           Account only (the default)",
     "  scout auth login --no-browser        Print the sign-in page instead of opening it",
     "  scout auth login --key <key|->       Save a download key you already have (- reads stdin)",
     "  scout auth status                    Show account sign-in and host fleet identity",
@@ -299,7 +288,7 @@ async function promptHiddenKey(): Promise<string> {
 export async function distRequest(
   context: ScoutCommandContext,
   deps: ScoutAuthDeps,
-  key: string,
+  key: string | null,
   path: string,
   timeoutMs = REQUEST_TIMEOUT_MS,
   signal = AbortSignal.timeout(timeoutMs),
@@ -308,7 +297,7 @@ export async function distRequest(
   const url = `${distBaseUrl(context.env)}${path}`;
   try {
     return await fetchImpl(url, {
-      headers: { authorization: `Bearer ${key}`, accept: "application/json, application/gzip" },
+      headers: { ...(key ? { authorization: `Bearer ${key}` } : {}), accept: "application/json, application/gzip" },
       signal,
     });
   } catch (error) {
@@ -496,17 +485,10 @@ async function deviceSignIn(context: ScoutCommandContext, args: string[], deps: 
   const label = `Scout CLI on ${rawHost}`.replace(/[^\x20-\x7e]/g, "").slice(0, 80);
   const noHost = args.includes("--no-host");
   const explicitNode = readFlagValue(args, "--node");
-  let hostNode: string | undefined;
-  if (!noHost) {
-    if (explicitNode !== undefined) {
-      const normalized = explicitNode.trim().toLowerCase();
-      if (!HOST_NODE_PATTERN.test(normalized)) {
-        throw new ScoutCliError(`--node must match ${HOST_NODE_PATTERN.source}`);
-      }
-      hostNode = normalized;
-    } else {
-      hostNode = defaultHostNodeName(rawHost);
-    }
+  if (noHost && explicitNode !== undefined) throw new ScoutCliError("Choose either --node or --no-host.");
+  const hostNode = explicitNode?.trim().toLowerCase();
+  if (hostNode !== undefined && !HOST_NODE_PATTERN.test(hostNode)) {
+    throw new ScoutCliError(`--node must match ${HOST_NODE_PATTERN.source}`);
   }
   const { signal, release } = cancellation(deps);
   try {

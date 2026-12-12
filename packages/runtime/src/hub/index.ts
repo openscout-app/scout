@@ -5,3 +5,4 @@ export * from "./collector.js";
 export * from "./connect.js";
 export { REPORTER_SOURCE, REPORTER_VERSION } from "./reporter-source.js";
 export * from "./managed-agents.js";
+export * from "./mailbox.js";
