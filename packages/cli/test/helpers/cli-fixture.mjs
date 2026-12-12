@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -68,6 +68,10 @@ export function createCliFixture() {
       stdio: "pipe",
       timeout: 60_000,
     });
+  }
+  const mcpAppsHtmlSrc = join(packageDirectory, "src", "mcp", "apps", "html");
+  if (existsSync(mcpAppsHtmlSrc)) {
+    cpSync(mcpAppsHtmlSrc, join(directory, "dist", "mcp-apps"), { recursive: true });
   }
   return directory;
 }

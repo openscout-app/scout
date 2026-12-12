@@ -72,7 +72,7 @@ function renderGroupedDetailCommands(): string {
   return sections.join("\n\n");
 }
 
-export function renderScoutHelp(version = "0.2.19", detail = false, extensions: ScoutExtension[] = listScoutExtensions()): string {
+export function renderScoutHelp(version = "0.2.19", detail = false, extensions?: ScoutExtension[]): string {
   if (!detail) return [
     `scout ${version} — coordinate local AI agents`,
     "",
@@ -107,7 +107,7 @@ export function renderScoutHelp(version = "0.2.19", detail = false, extensions: 
     QUICK_LINKS,
   ].join("\n");
   const commandLines = renderGroupedDetailCommands();
-  const extensionLines = renderScoutExtensionLines(extensions);
+  const extensionLines = renderScoutExtensionLines(extensions ?? listScoutExtensions());
   const deprecatedLines = listScoutDeprecatedCommands()
     .map((command) => `  ${command.name.padEnd(12, " ")} ${command.summary}`)
     .join("\n");

@@ -1,4 +1,6 @@
+import { createHash } from "node:crypto";
 import { closeSync, constants, fstatSync, openSync, readSync, realpathSync } from "node:fs";
+import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, extname, relative, sep } from "node:path";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
@@ -9,16 +11,80 @@ import {
   type WorkTopologyMember,
 } from "@openscout/protocol";
 import * as z from "zod/v4";
-import {
-  SCOUT_ARTIFACTS_APP_HTML,
-  SCOUT_BOARD_APP_HTML,
-  SCOUT_DECISION_APP_HTML,
-  SCOUT_FLIGHT_TAIL_APP_HTML,
-  SCOUT_RADAR_APP_HTML,
-  SCOUT_ROOMS_APP_HTML,
-  SCOUT_SHOW_PREVIEW_APP_HTML,
-  SCOUT_VIEWPORT_APP_HTML,
-} from "./apps/generated-apps.ts";
+import { SCOUT_MCP_APP_HTML_SHA256 } from "./apps/app-manifest.generated.ts";
+
+export const SCOUT_MCP_APP_HTML_FILES = [
+  "flight-tail.html",
+  "artifacts.html",
+  "show-preview.html",
+  "radar.html",
+  "rooms.html",
+  "viewport.html",
+  "decision.html",
+  "board.html",
+] as const;
+
+export type ScoutMcpAppHtmlFile = (typeof SCOUT_MCP_APP_HTML_FILES)[number];
+
+const SCOUT_MCP_APP_HTML_ALLOWLIST = new Set<string>(SCOUT_MCP_APP_HTML_FILES);
+const SCOUT_MCP_APP_HTML_CACHE = new Map<string, Promise<string>>();
+
+function resolveScoutMcpAppHtmlUrl(fileName: ScoutMcpAppHtmlFile, baseUrl: string): URL {
+  if (baseUrl.endsWith("/mcp-apps.ts")) {
+    return new URL(`./apps/html/${fileName}`, baseUrl);
+  }
+  if (baseUrl.includes("/dist/node/")) {
+    return new URL(`../mcp-apps/${fileName}`, baseUrl);
+  }
+  return new URL(`./mcp-apps/${fileName}`, baseUrl);
+}
+
+/**
+ * Lazily load one bundled MCP App HTML document from disk, verify its SHA-256
+ * digest against the build manifest, and cache verified content in memory.
+ * Missing, empty, or corrupted files reject and evict from cache so restoring
+ * the asset recovers within the same process.
+ */
+export function readScoutMcpAppHtml(
+  fileName: ScoutMcpAppHtmlFile,
+  options: { baseUrl?: string } = {},
+): Promise<string> {
+  if (!SCOUT_MCP_APP_HTML_ALLOWLIST.has(fileName)) {
+    return Promise.reject(new Error(`Unknown Scout MCP App HTML asset "${fileName}".`));
+  }
+  const expectedSha256 = SCOUT_MCP_APP_HTML_SHA256[fileName];
+  const assetUrl = resolveScoutMcpAppHtmlUrl(fileName, options.baseUrl ?? import.meta.url);
+  const cacheKey = assetUrl.href;
+  const cached = SCOUT_MCP_APP_HTML_CACHE.get(cacheKey);
+  if (cached) return cached;
+
+  const pending = (async (): Promise<string> => {
+    let html: string;
+    try {
+      html = await readFile(assetUrl, "utf8");
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code === "ENOENT") {
+        throw new Error(
+          `Scout MCP App HTML "${fileName}" is missing. In a source checkout, run: bun packages/cli/src/mcp/apps/build-apps.ts`,
+        );
+      }
+      throw error;
+    }
+    const actualSha256 = createHash("sha256").update(html, "utf8").digest("hex");
+    if (actualSha256 !== expectedSha256) {
+      throw new Error(
+        `Scout MCP App HTML "${fileName}" failed integrity verification (expected sha256 ${expectedSha256.slice(0, 12)}, got ${actualSha256.slice(0, 12)}).`,
+      );
+    }
+    return html;
+  })().catch((error) => {
+    SCOUT_MCP_APP_HTML_CACHE.delete(cacheKey);
+    throw error;
+  });
+
+  SCOUT_MCP_APP_HTML_CACHE.set(cacheKey, pending);
+  return pending;
+}
 
 export const SCOUT_MCP_APP_MIME_TYPE = "text/html;profile=mcp-app";
 export const SCOUT_FLIGHT_TAIL_APP_URI = "ui://scout/flight-tail.html";
@@ -831,7 +897,7 @@ export function registerScoutMcpApps(
         {
           uri: SCOUT_FLIGHT_TAIL_APP_URI,
           mimeType: SCOUT_MCP_APP_MIME_TYPE,
-          text: SCOUT_FLIGHT_TAIL_APP_HTML,
+          text: await readScoutMcpAppHtml("flight-tail.html"),
         },
       ],
     }),
@@ -851,7 +917,7 @@ export function registerScoutMcpApps(
         {
           uri: SCOUT_ARTIFACTS_APP_URI,
           mimeType: SCOUT_MCP_APP_MIME_TYPE,
-          text: SCOUT_ARTIFACTS_APP_HTML,
+          text: await readScoutMcpAppHtml("artifacts.html"),
         },
       ],
     }),
@@ -871,7 +937,7 @@ export function registerScoutMcpApps(
         {
           uri: SCOUT_SHOW_PREVIEW_APP_URI,
           mimeType: SCOUT_MCP_APP_MIME_TYPE,
-          text: SCOUT_SHOW_PREVIEW_APP_HTML,
+          text: await readScoutMcpAppHtml("show-preview.html"),
         },
       ],
     }),
@@ -891,7 +957,7 @@ export function registerScoutMcpApps(
         {
           uri: SCOUT_RADAR_APP_URI,
           mimeType: SCOUT_MCP_APP_MIME_TYPE,
-          text: SCOUT_RADAR_APP_HTML,
+          text: await readScoutMcpAppHtml("radar.html"),
         },
       ],
     }),
@@ -911,7 +977,7 @@ export function registerScoutMcpApps(
         {
           uri: SCOUT_ROOMS_APP_URI,
           mimeType: SCOUT_MCP_APP_MIME_TYPE,
-          text: SCOUT_ROOMS_APP_HTML,
+          text: await readScoutMcpAppHtml("rooms.html"),
         },
       ],
     }),
@@ -931,7 +997,7 @@ export function registerScoutMcpApps(
         {
           uri: SCOUT_VIEWPORT_APP_URI,
           mimeType: SCOUT_MCP_APP_MIME_TYPE,
-          text: SCOUT_VIEWPORT_APP_HTML,
+          text: await readScoutMcpAppHtml("viewport.html"),
         },
       ],
     }),
@@ -951,7 +1017,7 @@ export function registerScoutMcpApps(
         {
           uri: SCOUT_DECISION_APP_URI,
           mimeType: SCOUT_MCP_APP_MIME_TYPE,
-          text: SCOUT_DECISION_APP_HTML,
+          text: await readScoutMcpAppHtml("decision.html"),
         },
       ],
     }),
@@ -971,7 +1037,7 @@ export function registerScoutMcpApps(
         {
           uri: SCOUT_BOARD_APP_URI,
           mimeType: SCOUT_MCP_APP_MIME_TYPE,
-          text: SCOUT_BOARD_APP_HTML,
+          text: await readScoutMcpAppHtml("board.html"),
         },
       ],
     }),
