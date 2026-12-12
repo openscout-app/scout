@@ -274,5 +274,42 @@ class Cli(TempStore):
         self.assertEqual((code, json.loads(out)["error"]), (4, "not_paired"))
 
 
+class HostedResponseLimit(unittest.TestCase):
+    def test_post_hosted_accepts_multi_machine_hybrid_directory_above_64k_and_rejects_oversized(self):
+        from scout_tailscale.core import MAX_HOSTED_RESPONSE_BYTES, _post_hosted
+
+        class FakeResponse:
+            def __init__(self, payload: bytes, status: int = 200):
+                self._buf = io.BytesIO(payload)
+                self.status = status
+
+            def read(self, n: int = -1) -> bytes:
+                return self._buf.read(n)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        # 10 active hybrid-card machines (~80 KiB) previously truncated at 64 KiB.
+        large_directory = json.dumps({
+            "protocol": "scout-directory/1",
+            "machines": [{"node_id": f"node-{i}", "blob": "a" * 8000} for i in range(10)],
+        }).encode("utf-8")
+        self.assertGreater(len(large_directory), 65_536)
+        with mock.patch("urllib.request.urlopen", return_value=FakeResponse(large_directory)):
+            status, parsed = _post_hosted("https://oscout.net/arach/directory", {"public_key": "k"})
+        self.assertEqual(status, 200)
+        self.assertEqual(len(parsed["machines"]), 10)
+
+        # Responses above MAX_HOSTED_RESPONSE_BYTES fail explicitly instead of truncating.
+        oversized = b'{"x":"' + (b"a" * MAX_HOSTED_RESPONSE_BYTES) + b'"}'
+        with mock.patch("urllib.request.urlopen", return_value=FakeResponse(oversized)):
+            with self.assertRaises(ScoutError) as caught:
+                _post_hosted("https://oscout.net/arach/directory", {"public_key": "k"})
+        self.assertEqual(caught.exception.code, "hosted_response_too_large")
+
+
 if __name__ == "__main__":
     unittest.main()
