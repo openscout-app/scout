@@ -238,6 +238,31 @@ function resolveWorkloadIdForTargetArg(
   return { workloadId: local.policy.workloadId, agentId: local.agentId };
 }
 
+function assertLoopbackBrokerUrl(rawUrl: string): string {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl.trim());
+  } catch {
+    throw new ScoutCliError("Refusing local A2A approval request: invalid local broker URL.");
+  }
+  const hostname = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  const isLoopback = hostname === "127.0.0.1" || hostname === "localhost" || hostname === "::1";
+  if (
+    parsed.protocol !== "http:"
+    || !isLoopback
+    || parsed.username
+    || parsed.password
+    || parsed.search
+    || parsed.hash
+    || (parsed.pathname && parsed.pathname !== "/")
+  ) {
+    throw new ScoutCliError(
+      `Refusing local A2A approval request to non-loopback broker URL (${parsed.origin}). A2A approvals are machine-local only.`,
+    );
+  }
+  return parsed.origin;
+}
+
 export async function runAddressCommand(
   ctx: ScoutCommandContext,
   args: string[],
@@ -257,7 +282,7 @@ export async function runAddressCommand(
     });
     if (values.help) { ctx.output.writeText(ADDRESS_USAGE); return; }
     const request = deps.brokerRequest ?? requestScoutBrokerJson;
-    const base = resolveScoutBrokerUrl();
+    const base = assertLoopbackBrokerUrl(ctx.env.OPENSCOUT_BROKER_URL?.trim() || resolveScoutBrokerUrl());
     const path = "/v1/a2a/approvals";
     if (first === "approvals") {
       const status = values.status ?? "pending";

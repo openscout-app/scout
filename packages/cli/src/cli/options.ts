@@ -464,6 +464,10 @@ function parseContextRootPrefix(
 
   for (let index = 0; index < args.length; index += 1) {
     const current = args[index] ?? "";
+    if (current === "--") {
+      rest.push(...args.slice(index));
+      break;
+    }
     if (current === "--context-root" || current.startsWith("--context-root=")) {
       const parsed = parseFlagValue(args, index, "--context-root");
       currentDirectory = resolve(parsed.value);

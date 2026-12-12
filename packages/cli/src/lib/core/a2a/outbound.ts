@@ -45,6 +45,7 @@ export interface OutboundA2AAskOptions {
   sleep?: (ms: number) => Promise<void>;
   now?: () => number;
   onTask?: (result: OutboundA2AAskResult) => void;
+  onEffectiveToken?: (token: string) => void;
 }
 
 export interface OutboundA2AAskResult {
@@ -380,6 +381,9 @@ async function remoteClient(targetUrl: URL, options: ClientOptions) {
     }
   }
 
+  if (bearerToken) {
+    options.onEffectiveToken?.(bearerToken);
+  }
   return { targetUrl, bearerToken, env: options.env, fetchImpl, httpTimeoutMs };
 }
 
@@ -424,9 +428,15 @@ async function pollTask(client: Client, taskId: string, options: ClientOptions,
   const now = options.now ?? Date.now;
   const interval = Math.max(50, options.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS);
   const deadline = timeoutSeconds === undefined ? Infinity : now() + timeoutSeconds * 1000;
+  let polled = false;
   while (true) {
     if (latest) {
-      await sleep(Math.min(interval, Math.max(0, deadline - now())));
+      const remaining = deadline - now();
+      if (remaining <= 0) return { ...latest, timedOut: true };
+      const delayMs = polled
+        ? Math.min(interval, remaining)
+        : Math.min(interval, Math.max(1, Math.floor(remaining / 2)));
+      await sleep(delayMs);
       if (now() >= deadline) return { ...latest, timedOut: true };
     }
     try {
@@ -438,6 +448,7 @@ async function pollTask(client: Client, taskId: string, options: ClientOptions,
       const task = response && "task" in response ? response.task : response;
       if (task?.id !== taskId || !task.status) throw new Error("Invalid or mismatched A2A GetTask receipt.");
       latest = taskResult(client, task);
+      polled = true;
       if (!timeoutSeconds || !canPoll(latest.state)) return latest;
     } catch (error) {
       if (latest && now() >= deadline) return { ...latest, timedOut: true };

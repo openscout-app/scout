@@ -496,15 +496,17 @@ export async function runAskWithOptions(
   const requestId = options.requestId ?? `ask-${randomUUID()}`;
   if (to && isRemoteA2AUrl(to)) {
     const outbound = deps.outboundA2AAsk ?? runOutboundA2AAsk;
+    let effectiveToken: string | undefined;
     const persist = (result: Awaited<ReturnType<typeof outbound>>) => {
       try {
-        saveRemoteTask(context.env, result, senderId, options.a2aToken);
+        saveRemoteTask(context.env, result, senderId, [options.a2aToken, effectiveToken]);
       } catch (error) {
         throw new ScoutCliError(`A2A state=${result.state}: receipt not saved; do not resubmit. ${String(error)}`);
       }
     };
     const remoteResult = await outbound({
       onTask: replyMode === "inline" ? persist : undefined,
+      onEffectiveToken: token => { effectiveToken = token; },
       targetUrl: to,
       body,
       senderId,

@@ -1,11 +1,12 @@
 import { expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createScoutCommandContext } from "../../../cli/context.ts";
 import { runAskCommand } from "../../../cli/commands/ask.ts";
 import { runStatusCommand } from "../../../cli/commands/status.ts";
 import { runWaitCommand } from "../../../cli/commands/wait.ts";
+import { saveRemoteTask } from "./receipts.ts";
 
 test("remote ask → status → wait uses one send and an instance-local credential-free receipt", async () => {
   const dir = mkdtempSync(join(tmpdir(), "scout-remote-receipts-"));
@@ -31,20 +32,179 @@ test("remote ask → status → wait uses one send and an instance-local credent
     const context = (outputMode: "plain" | "json") => createScoutCommandContext({ env, outputMode, stdout: line => lines.push(line) });
     await runAskCommand(context("json"), [server.url.href, "--a2a-token", token, "private question"]);
     expect(JSON.parse(lines.pop()!)).toMatchObject({ transport: "a2a", taskId: "task-42", timedOut: false,
-      outputText: "private output", nextAction: "scout wait task-42" });
+      outputText: "private output", nextAction: "scout wait a2a:task-42" });
     expect(statSync(path).mode & 0o777).toBe(0o600);
     expect(readFileSync(path, "utf8")).not.toMatch(/private|osa2a_/);
     env.OPENSCOUT_A2A_TOKEN = token;
-    await expect(runWaitCommand(context("json"), ["task-42"])).rejects.toThrow(/OPENSCOUT_A2A_TOKEN_ORIGIN/);
+    await expect(runWaitCommand(context("json"), ["a2a:task-42"])).rejects.toThrow(/OPENSCOUT_A2A_TOKEN_ORIGIN/);
     env.OPENSCOUT_A2A_TOKEN_ORIGIN = server.url.origin;
     await runStatusCommand(context("plain"), ["a2a:task-42"]);
-    expect(lines.pop()).toMatch(/task-42.*state=TASK_STATE_WORKING\nprivate output\nNext: scout wait task-42/);
+    expect(lines.pop()).toMatch(/task-42.*state=TASK_STATE_WORKING\nprivate output\nNext: scout wait a2a:task-42/);
     await runWaitCommand(context("json"), ["task-42"]);
     expect(JSON.parse(lines.pop()!)).toMatchObject({ state: "TASK_STATE_COMPLETED", nextAction: null });
     expect(JSON.parse(readFileSync(path, "utf8"))).toMatchObject([{ state: "TASK_STATE_COMPLETED" }]);
     expect(calls).toEqual(["SendMessage", "GetTask", "GetTask"]);
   } finally {
     server.stop(true);
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("saveRemoteTask rejects whitespace-padded or effective bearer tokens and recovers stale pending locks", () => {
+  const dir = mkdtempSync(join(tmpdir(), "scout-remote-receipt-guard-"));
+  const ledgerPath = join(dir, "a2a-remote-tasks.json");
+  const pendingPath = `${ledgerPath}.pending`;
+  try {
+    const baseResult = {
+      ok: true,
+      targetUrl: "https://a2a.openscout.app/@alice/reviewer",
+      taskId: "opaque_secret_reflected",
+      contextId: null,
+      state: "TASK_STATE_WORKING" as const,
+      outputText: null,
+      timedOut: false,
+    };
+
+    // Whitespace-padded env token reflected in taskId must fail closed.
+    expect(() => saveRemoteTask(
+      { OPENSCOUT_STATE_DIR: dir, OPENSCOUT_A2A_TOKEN: "  opaque_secret_reflected  " },
+      baseResult,
+      "peer",
+    )).toThrow(/Unsafe remote receipt identifiers/);
+    expect(existsSync(ledgerPath)).toBe(false);
+
+    // Effective exchanged bearer token passed via secretTokens must fail closed.
+    expect(() => saveRemoteTask(
+      { OPENSCOUT_STATE_DIR: dir },
+      { ...baseResult, taskId: "task-safe", contextId: "wag_exchanged_opaque_123456" },
+      "peer",
+      ["wag_exchanged_opaque_123456"],
+    )).toThrow(/Unsafe remote receipt identifiers/);
+    expect(existsSync(ledgerPath)).toBe(false);
+
+    // Stale .pending lock from a crashed writer is automatically recovered.
+    writeFileSync(pendingPath, "", { mode: 0o600 });
+    const oldTime = new Date(Date.now() - 60_000);
+    utimesSync(pendingPath, oldTime, oldTime);
+    saveRemoteTask(
+      { OPENSCOUT_STATE_DIR: dir },
+      { ...baseResult, taskId: "task-recovered" },
+      "peer",
+    );
+    expect(JSON.parse(readFileSync(ledgerPath, "utf8"))).toMatchObject([{ taskId: "task-recovered" }]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("local broker handles take priority over bare remote task IDs while a2a: routes explicitly and sets exitCode on failure", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "scout-remote-precedence-"));
+  const token = "osa2a_precedence_secret";
+  const remoteCalls: string[] = [];
+  const brokerCalls: string[] = [];
+  const remoteServer = Bun.serve({
+    hostname: "127.0.0.1", port: 0,
+    async fetch(request) {
+      if (request.headers.get("authorization") !== "Bearer " + token) return new Response(null, { status: 401 });
+      const rpc = await request.json() as { method: string; params: { id?: string } };
+      remoteCalls.push(rpc.method);
+      const task = {
+        id: "shared-42",
+        contextId: "ctx-remote",
+        status: { state: rpc.method === "GetTask" ? "TASK_STATE_FAILED" : "TASK_STATE_WORKING" },
+        artifacts: [{ parts: [{ text: "remote failed reason" }] }],
+      };
+      return Response.json({ result: rpc.method === "SendMessage" ? { task } : task });
+    },
+  });
+  const fakeBroker = Bun.serve({
+    hostname: "127.0.0.1", port: 0,
+    async fetch(request) {
+      const url = new URL(request.url);
+      brokerCalls.push(url.pathname);
+      if (url.pathname === "/v1/snapshot") {
+        return Response.json({
+          actors: {},
+          agents: {},
+          endpoints: {},
+          conversations: {},
+          messages: {},
+          flights: {
+            "shared-42": {
+              id: "shared-42",
+              invocationId: "inv-local-42",
+              requesterId: "operator",
+              targetAgentId: "local-agent",
+              state: "completed",
+              summary: "local flight wins",
+              startedAt: 1000,
+              completedAt: 2000,
+            },
+          },
+          invocations: {},
+          bindings: {},
+        });
+      }
+      if (url.pathname === "/v1/invocations/inv-local-42") {
+        return Response.json({
+          invocation: { id: "inv-local-42", requesterId: "operator", targetAgentId: "local-agent", action: "consult", task: "local task" },
+          flight: { id: "shared-42", invocationId: "inv-local-42", requesterId: "operator", targetAgentId: "local-agent", state: "completed", summary: "local wait wins", startedAt: 1000, completedAt: 2000 },
+        });
+      }
+      return new Response("not found", { status: 404 });
+    },
+  });
+
+  const previousBrokerUrl = process.env.OPENSCOUT_BROKER_URL;
+  const previousExitCode = process.exitCode;
+  process.env.OPENSCOUT_BROKER_URL = fakeBroker.url.origin;
+  try {
+    const env: NodeJS.ProcessEnv = {
+      OPENSCOUT_STATE_DIR: dir,
+      OPENSCOUT_AGENT: "test-peer",
+      OPENSCOUT_A2A_TOKEN: token,
+      OPENSCOUT_A2A_TOKEN_ORIGIN: remoteServer.url.origin,
+      OPENSCOUT_BROKER_URL: fakeBroker.url.origin,
+    };
+    const lines: string[] = [];
+    const context = (outputMode: "plain" | "json") => createScoutCommandContext({ env, outputMode, stdout: line => lines.push(line) });
+
+    // Record a remote receipt whose taskId collides with the local flight ID "shared-42".
+    await runAskCommand(context("json"), [remoteServer.url.href, "--a2a-token", token, "collision test"]);
+    lines.pop();
+    expect(remoteCalls).toEqual(["SendMessage"]);
+
+    // Bare `scout status shared-42` MUST resolve the local broker handle, never shadowed by remote.
+    await runStatusCommand(context("json"), ["shared-42"]);
+    const localStatus = JSON.parse(lines.pop()!);
+    expect(localStatus.scope).toBe("broker_snapshot");
+    expect(localStatus.work[0]?.id).toBe("shared-42");
+    expect(remoteCalls).toEqual(["SendMessage"]);
+
+    // Local filter flags on a2a: handle must fail closed.
+    await expect(runStatusCommand(context("json"), ["a2a:shared-42", "--failed"])).rejects.toThrow(/do not support local snapshot filters/);
+
+    // Explicit `scout status a2a:shared-42` routes to remote and sets process.exitCode = 1 on TASK_STATE_FAILED.
+    process.exitCode = 0;
+    await runStatusCommand(context("json"), ["a2a:shared-42"]);
+    const remoteStatus = JSON.parse(lines.pop()!);
+    expect(remoteStatus).toMatchObject({ transport: "a2a", taskId: "shared-42", state: "TASK_STATE_FAILED", ok: false });
+    expect(process.exitCode).toBe(1);
+    expect(remoteCalls).toEqual(["SendMessage", "GetTask"]);
+
+    // Bare `scout wait shared-42` MUST resolve the local broker handle first.
+    await runWaitCommand(context("json"), ["shared-42"]);
+    const localWait = JSON.parse(lines.pop()!);
+    expect(localWait.found).toBe(true);
+    expect(localWait.invocationId).toBe("inv-local-42");
+    expect(remoteCalls).toEqual(["SendMessage", "GetTask"]);
+    expect(brokerCalls).toContain("/v1/snapshot");
+  } finally {
+    process.exitCode = previousExitCode ?? 0;
+    if (previousBrokerUrl === undefined) delete process.env.OPENSCOUT_BROKER_URL;
+    else process.env.OPENSCOUT_BROKER_URL = previousBrokerUrl;
+    remoteServer.stop(true);
+    fakeBroker.stop(true);
     rmSync(dir, { recursive: true, force: true });
   }
 });

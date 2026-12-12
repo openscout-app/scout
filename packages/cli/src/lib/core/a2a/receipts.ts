@@ -1,4 +1,4 @@
-import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { isA2ATerminalTaskState } from "@openscout/protocol";
 import { resolveOpenScoutStateDirectory } from "@openscout/runtime";
@@ -25,15 +25,36 @@ function read(env: NodeJS.ProcessEnv): Receipt[] {
   }
 }
 
+const STALE_PENDING_LOCK_MS = 10_000;
+
 // Project only identifiers, not task bodies, credentials, output, or RPC metadata.
-export function saveRemoteTask(env: NodeJS.ProcessEnv, result: OutboundA2AAskResult, senderId: string, token?: string) {
+export function saveRemoteTask(
+  env: NodeJS.ProcessEnv,
+  result: OutboundA2AAskResult,
+  senderId: string,
+  secretTokens?: string | readonly (string | undefined)[],
+) {
   const { taskId, contextId, state } = result;
   if (!taskId) return;
   const targetUrl = parseRemoteA2AUrl(result.targetUrl).toString();
   const fields = [taskId, contextId, senderId, state, decodeURIComponent(targetUrl)].join("\n");
-  const secrets = [token, env.OPENSCOUT_A2A_TOKEN, env.OPENSCOUT_A2A_INVITE_TOKEN];
-  if (!/^[\w.:~-]{1,512}$/.test(taskId) || fields.length > 8192 ||
-      /(?:osa2a_|ai_)[\w-]{16,}/.test(fields) || secrets.some(s => s && fields.includes(s))) {
+  const extraSecrets = Array.isArray(secretTokens) ? secretTokens : [secretTokens];
+  const secrets = [
+    ...extraSecrets,
+    env.OPENSCOUT_A2A_TOKEN,
+    env.OPENSCOUT_A2A_INVITE_TOKEN,
+    env.CF_ACCESS_CLIENT_SECRET,
+    env.OPENSCOUT_A2A_CF_ACCESS_CLIENT_SECRET,
+  ]
+    .map(value => (typeof value === "string" ? value.trim() : ""))
+    .filter(Boolean);
+  if (
+    !/^[\w.:~-]{1,512}$/.test(taskId)
+    || fields.length > 8192
+    || /(?:osa2a_|ai_|osbr_)[\w-]{16,}/.test(fields)
+    || /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/.test(fields)
+    || secrets.some(secret => fields.includes(secret))
+  ) {
     throw new Error("Unsafe remote receipt identifiers; not saved. Do not resubmit.");
   }
   mkdirSync(resolveOpenScoutStateDirectory(env), { recursive: true, mode: 0o700 });
@@ -45,7 +66,16 @@ export function saveRemoteTask(env: NodeJS.ProcessEnv, result: OutboundA2AAskRes
       writeFileSync(staging, "", { flag: "wx", mode: 0o600 });
       break;
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "EEXIST" || attempt >= 100) throw error;
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+      try {
+        if (Date.now() - statSync(staging).mtimeMs > STALE_PENDING_LOCK_MS) {
+          rmSync(staging, { force: true });
+          if (attempt < 100) continue;
+        }
+      } catch (statError) {
+        if ((statError as NodeJS.ErrnoException).code === "ENOENT" && attempt < 100) continue;
+      }
+      if (attempt >= 100) throw error;
       Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
     }
   }
@@ -65,7 +95,7 @@ export function saveRemoteTask(env: NodeJS.ProcessEnv, result: OutboundA2AAskRes
 
 export function remoteReceipt(result: OutboundA2AAskResult) {
   const { task, ...summary } = result;
-  const ref = result.taskId?.replace(/^(?=-|a2a:)/, "a2a:");
+  const ref = result.taskId ? `a2a:${result.taskId}` : null;
   return {
     ...summary, transport: "a2a" as const,
     nextAction: ref && !isA2ATerminalTaskState(result.state)
@@ -82,16 +112,24 @@ export function renderRemoteReceipt(value: ReturnType<typeof remoteReceipt>) {
 }
 
 export async function tryRemoteTask(ctx: ScoutCommandContext, ref: string, timeoutSeconds?: number) {
-  const id = ref.replace(/^a2a:/, "");
+  const explicit = ref.startsWith("a2a:");
+  const id = explicit ? ref.slice(4) : ref;
   const matches = read(ctx.env).filter(row => row.taskId === id);
   if (!matches.length) {
-    if (ref.startsWith("a2a:")) throw new Error("No matching remote A2A receipt in this instance. Check the task ID and instance.");
+    if (explicit) throw new Error("No matching remote A2A receipt in this instance. Check the task ID and instance.");
     return false;
   }
   if (matches.length > 1) throw new Error("Ambiguous remote task ID across A2A targets; refusing to poll.");
   const row = matches[0]!;
-  const result = await resumeRemoteTask(row.targetUrl, id, { env: ctx.env, senderId: row.senderId, timeoutSeconds });
-  saveRemoteTask(ctx.env, result, row.senderId);
+  let effectiveToken: string | undefined;
+  const result = await resumeRemoteTask(row.targetUrl, id, {
+    env: ctx.env,
+    senderId: row.senderId,
+    timeoutSeconds,
+    onEffectiveToken: token => { effectiveToken = token; },
+  });
+  saveRemoteTask(ctx.env, result, row.senderId, [effectiveToken]);
   ctx.output.writeValue(remoteReceipt(result), renderRemoteReceipt);
+  if (!result.ok && !result.timedOut) process.exitCode = 1;
   return true;
 }

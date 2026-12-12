@@ -254,4 +254,22 @@ test("local approval controls validate before requesting and send only the selec
     ["/v1/a2a/approvals/x%2Fy/decide", "POST", { decision: "approve", note: "reviewed" }],
     ["/v1/a2a/approvals/x%2Fy/decide", "POST", { decision: "deny", note: "reviewed" }],
   ]);
+
+  // Non-loopback OPENSCOUT_BROKER_URL must fail closed before contacting brokerRequest.
+  let remoteCalled = false;
+  const remoteCtx = createScoutCommandContext({
+    env: { OPENSCOUT_BROKER_URL: "https://remote-broker.example" },
+    outputMode: "json",
+    stdout: () => {},
+  });
+  const remoteDeps = {
+    brokerRequest: async <T,>() => {
+      remoteCalled = true;
+      return {} as T;
+    },
+  };
+  await expect(runAddressCommand(remoteCtx, ["approvals"], remoteDeps)).rejects.toThrow(/non-loopback/);
+  await expect(runAddressCommand(remoteCtx, ["approve", "apr_1"], remoteDeps)).rejects.toThrow(/non-loopback/);
+  await expect(runAddressCommand(remoteCtx, ["deny", "apr_1"], remoteDeps)).rejects.toThrow(/non-loopback/);
+  expect(remoteCalled).toBe(false);
 });

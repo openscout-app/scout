@@ -221,11 +221,27 @@ export async function runStatusCommand(context: ScoutCommandContext, args: strin
     ].join("\n"));
     return;
   }
-  if (options.ref && await tryRemoteTask(context, options.ref)) return;
+  const hasLocalFilters = Boolean(options.state || options.nextActor);
+  if (options.ref?.startsWith("a2a:")) {
+    if (hasLocalFilters) {
+      throw new ScoutCliError("Remote A2A status handles (a2a:...) do not support local snapshot filters (--failed, --blocked, --next-actor).");
+    }
+    await tryRemoteTask(context, options.ref);
+    return;
+  }
   if (options.nextActor === "self") {
     options.nextActor = await resolveScoutSenderId(undefined, defaultScoutContextDirectory(context), context.env);
   }
-  const work = await readWorkStatuses(options);
+  let work: WorkStatus[];
+  try {
+    work = await readWorkStatuses(options);
+  } catch (error) {
+    const canFallbackToRemote = Boolean(options.ref) && !hasLocalFilters
+      && error instanceof ScoutCliError
+      && (error.message.startsWith("no work found for ") || error.message.startsWith("broker snapshot unavailable"));
+    if (canFallbackToRemote && await tryRemoteTask(context, options.ref!)) return;
+    throw error;
+  }
   const result = {
     scope: "broker_snapshot", instance: currentInstanceSummary(), liveRemotePoll: false,
     coverage: "Broker-owned work only; native prompts must be captured. Remote machines are not polled.",

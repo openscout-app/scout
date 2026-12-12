@@ -99,9 +99,19 @@ export async function runWaitCommand(
     return;
   }
 
-  if (await tryRemoteTask(context, options.ref, options.timeoutSeconds ?? DEFAULT_WAIT_TIMEOUT_SECONDS)) return;
+  const timeoutSeconds = options.timeoutSeconds ?? DEFAULT_WAIT_TIMEOUT_SECONDS;
+  if (options.ref.startsWith("a2a:")) {
+    await tryRemoteTask(context, options.ref, timeoutSeconds);
+    return;
+  }
   const brokerUrl = resolveScoutBrokerUrl();
-  const resolution = await resolveScoutWaitReference(brokerUrl, options.ref);
+  let resolution: Awaited<ReturnType<typeof resolveScoutWaitReference>>;
+  try {
+    resolution = await resolveScoutWaitReference(brokerUrl, options.ref);
+  } catch (error) {
+    if (await tryRemoteTask(context, options.ref, timeoutSeconds)) return;
+    throw error;
+  }
   if (!resolution.found) {
     // Check if the ref is an orchestrated multi-agent work run (workId or runId).
     const existingRun = await requestScoutBrokerJson<WorkRunSummary>(
@@ -111,7 +121,7 @@ export async function runWaitCommand(
     ).catch(() => null);
     if (existingRun) {
       const { run, timedOut: runTimedOut } = await waitForWorkRun(brokerUrl, options.ref, {
-        timeoutSeconds: options.timeoutSeconds ?? DEFAULT_WAIT_TIMEOUT_SECONDS,
+        timeoutSeconds,
         onUpdate: (snap) => {
           context.stderr(`[work ${snap.workId}] ${snap.state} (${snap.topology.completedCount}/${snap.topology.memberCount} done)`);
         },
@@ -138,6 +148,8 @@ export async function runWaitCommand(
       );
       return;
     }
+
+    if (await tryRemoteTask(context, options.ref, timeoutSeconds)) return;
 
     const candidates = resolution.candidates.length > 0
       ? ` Candidates: ${resolution.candidates.join(", ")}.`

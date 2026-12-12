@@ -31,11 +31,11 @@ describe("outbound A2A 1.0 client", () => {
       fetchImpl: (async (_url: unknown, init?: RequestInit) => {
         const rpc = JSON.parse(String(init?.body));
         events.push(rpc.method);
-        expect(rpc.params.configuration.blocking).toBe(false);
+        if (rpc.method === "SendMessage") expect(rpc.params.configuration.blocking).toBe(false);
         return Response.json({ result: { id: "task-1", status: { state: "TASK_STATE_SUBMITTED" } } });
       }) as typeof fetch,
     });
-    expect(events).toEqual(["SendMessage", "task-1", "sleep"]);
+    expect(events).toEqual(["SendMessage", "task-1", "sleep", "GetTask", "sleep"]);
     expect(result).toMatchObject({ taskId: "task-1", state: "TASK_STATE_SUBMITTED", timedOut: true });
   });
 
@@ -249,5 +249,15 @@ describe("outbound A2A 1.0 client", () => {
       auth: "Bearer osa2a_secret_should_not_leak",
       cfId: "cf-id-secret",
     });
+  });
+
+  test("preserves --context-root after -- as literal remote message body", () => {
+    const parsed = parseAskCommandOptions(
+      ["https://a2a.openscout.app/@alice/reviewer", "--", "--context-root", "/tmp/not-a-root", "--harness", "codex"],
+      "/tmp/original-cwd",
+    );
+    expect(parsed.currentDirectory).toBe("/tmp/original-cwd");
+    expect(parsed.targetLabel).toBe("https://a2a.openscout.app/@alice/reviewer");
+    expect(parsed.message).toBe("--context-root /tmp/not-a-root --harness codex");
   });
 });
