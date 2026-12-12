@@ -265,6 +265,10 @@ export function buildPiProcessEnv(
 // ---------------------------------------------------------------------------
 
 export class PiAdapter extends BaseAdapter {
+  // A prompt can run several tool steps. Only turn_end counts each assistant
+  // message once (message_end and streaming updates repeat the same usage).
+  private promptUsage: Record<string, number> = {};
+  private usageTurnId = crypto.randomUUID();
   readonly type = "pi";
 
   private process: HarnessProcess | null = null;
@@ -462,6 +466,21 @@ export class PiAdapter extends BaseAdapter {
 
       case "turn_end": {
         this.handleTurnEndPayload(event);
+        const raw = event.message?.role === "assistant" && event.message.usage;
+        if (raw) {
+          for (const key of ["input", "output", "cacheRead", "cacheWrite", "reasoningOutputTokens"]) {
+            if (Number.isSafeInteger(raw[key]) && raw[key] >= 0) {
+              this.promptUsage[key] = (this.promptUsage[key] ?? 0) + raw[key];
+            }
+          }
+          const total = raw.totalTokens ?? ((raw.input ?? 0) + (raw.output ?? 0) + (raw.cacheRead ?? 0) + (raw.cacheWrite ?? 0));
+          if (Number.isSafeInteger(total) && total >= 0) this.promptUsage.totalTokens = (this.promptUsage.totalTokens ?? 0) + total;
+          const cost = raw.cost?.total;
+          if (typeof cost === "number" && Number.isFinite(cost) && cost > 0) {
+            this.promptUsage.estimatedUsd = (this.promptUsage.estimatedUsd ?? 0) + cost;
+          }
+          this.updateSessionProviderMeta({ usage: { ...this.promptUsage }, usageTurnId: this.usageTurnId });
+        }
         this.closeOpenBlocks();
         if (this.currentTurn) {
           this.endTurn(this.currentTurn, event.message?.stopReason === "error" ? "failed"
@@ -518,7 +537,9 @@ export class PiAdapter extends BaseAdapter {
       }
 
       case "agent_start": {
-        this.updateSessionProviderMeta({ turnPhase: "agent_start" });
+        this.promptUsage = {};
+        this.usageTurnId = crypto.randomUUID();
+        this.updateSessionProviderMeta({ turnPhase: "agent_start", usage: undefined, observeUsage: undefined, usageTurnId: undefined });
         this.setStatus("active");
         break;
       }

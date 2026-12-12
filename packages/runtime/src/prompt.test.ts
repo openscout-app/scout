@@ -21,7 +21,7 @@ describe("prompt planning", () => {
   });
 
   test("codex shorthand resolves to the full model id; defaults fill in", () => {
-    expect(resolvePromptModel("codex", "astra")).toBe("gpt-6-astra");
+    expect(resolvePromptModel("codex", "astra")).toBe("gpt-6.3-astra");
     expect(resolvePromptModel("codex", "5.5")).toBe("gpt-5.5");
     expect(resolvePromptModel("claude", "opus")).toBe("opus");
     expect(resolvePromptModel("claude", null)).toBe("sonnet");
@@ -64,7 +64,7 @@ describe("runPrompt", () => {
   test("read access reads the given folder", async () => {
     const fake = fakeRun({ codex: "ok" });
     await runPrompt({ prompt: "hello", harness: "codex", model: "astra", access: "read", cwd: "/work" }, { run: fake.run });
-    expect(fake.calls[0]).toMatchObject({ harness: "codex", model: "gpt-6-astra", tools: "read", cwd: "/work" });
+    expect(fake.calls[0]).toMatchObject({ harness: "codex", model: "gpt-6.3-astra", tools: "read", cwd: "/work" });
   });
 
   test("falls back to the other harness and reports why", async () => {

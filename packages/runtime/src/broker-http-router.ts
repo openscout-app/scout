@@ -25,6 +25,7 @@ import { handleDeskRoute, type DeskHttpDeps } from "./broker-desk-http.js";
 import { handleWorkspaceSuggestionRoute, type WorkspaceSuggestionsHttpDeps } from "./workspace-suggestions/http.js";
 import { handleWorktreeRetirementRoute, type WorktreeRetirementHttpDeps } from "./broker-worktree-retirement-http.js";
 import { handleFeedWorkRoute, type FeedWorkHttpDeps } from "./broker-feed-work-http.js";
+import { budgetRead, budgetWrite, type BudgetQuery } from "./broker-budget.js";
 import { RoleSlotError } from "./role-slots-store.js";
 import { RolePassError } from "./role-pass-scheduler.js";
 import { roleSlotBoardCards } from "./broker-roles-http.js";
@@ -3142,6 +3143,28 @@ export function createBrokerHttpRouter(
         ...(timingDesc ? { desc: timingDesc } : {}),
       }]),
     });
+    return;
+  }
+
+  if ((method === "GET" && (url.pathname === "/v1/budget/usage" || url.pathname === "/v1/budget/summary"))
+    || (method === "POST" && url.pathname === "/v1/budget/usage")) {
+    let query: BudgetQuery;
+    try {
+      query = method === "GET" ? budgetRead(url)
+        : budgetWrite(await readRequestBody(request, { maxBytes: 1024 * 1024 }));
+    } catch (error) {
+      badRequest(response, error);
+      return;
+    }
+    if (!brokerService.budget) {
+      json(response, 503, { error: "budget_storage_unavailable" });
+      return;
+    }
+    try {
+      json(response, 200, await brokerService.budget(query));
+    } catch {
+      json(response, 503, { error: "budget_storage_unavailable" });
+    }
     return;
   }
 

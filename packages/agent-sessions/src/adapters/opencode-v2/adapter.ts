@@ -1050,7 +1050,7 @@ export class OpenCodeV2Adapter extends BaseAdapter {
       (this.session as { model?: string }).model = modelName(event.data.model);
       this.emitSessionSnapshot();
     } else if (event.type === "session.step.ended" || event.type === "session.step.failed") {
-      this.patchUsage(event.data.tokens, event.data.cost);
+      this.patchUsage(event.data.tokens, event.data.cost, event.data.assistantMessageID);
     } else if (event.type === "session.usage.updated") {
       this.patchUsage(event.data.tokens, event.data.cost);
     }
@@ -1090,17 +1090,22 @@ export class OpenCodeV2Adapter extends BaseAdapter {
   private patchUsage(
     tokens: { input: number; output: number; reasoning: number; cache: { read: number; write: number } } | undefined,
     cost: number | undefined,
+    usageTurnId?: string,
   ): void {
-    if (!tokens) return;
+    if (!tokens && cost === undefined) return;
     const providerMeta = this.session.providerMeta ?? {};
     (this.session as { providerMeta?: Record<string, unknown> }).providerMeta = {
       ...providerMeta,
+      usageTurnId,
       usage: {
-        inputTokens: tokens.input,
-        outputTokens: tokens.output,
-        reasoningTokens: tokens.reasoning,
-        cachedInputTokens: tokens.cache.read,
-        totalTokens: tokens.input + tokens.output + tokens.reasoning,
+        ...(tokens ? {
+          inputTokens: tokens.input + tokens.cache.read + tokens.cache.write,
+          outputTokens: tokens.output + tokens.reasoning,
+          reasoningTokens: tokens.reasoning,
+          cachedInputTokens: tokens.cache.read,
+          cacheWriteTokens: tokens.cache.write,
+          totalTokens: tokens.input + tokens.cache.read + tokens.cache.write + tokens.output + tokens.reasoning,
+        } : {}),
         ...(typeof cost === "number" ? { costUsd: cost } : {}),
       },
     };

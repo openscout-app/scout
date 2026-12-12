@@ -350,6 +350,13 @@ export class OpenCodeAdapter extends BaseAdapter {
         if (info?.role === "assistant" && info?.modelID) {
           (this.session as any).model = info.modelID;
         }
+        if (info?.role === "assistant" && info.id && (info.tokens || typeof info.cost === "number")) {
+          this.session.providerMeta = {
+            ...this.session.providerMeta, provider: info.providerID, usageTurnId: info.id,
+            usage: { ...info.tokens, costUsd: info.cost },
+          };
+          this.emit("event", { event: "session:update", session: { ...this.session } });
+        }
         break;
       }
 

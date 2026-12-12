@@ -21,6 +21,8 @@ export const scoutBrokerPaths = {
     tailDiscover: "/v1/tail/discover",
     tailRecent: "/v1/tail/recent",
     tailUsage: "/v1/tail/usage",
+    budgetUsage: "/v1/budget/usage",
+    budgetSummary: "/v1/budget/summary",
     repoWatchSnapshot: "/v1/repo-watch/snapshot",
     machines: "/v1/machines",
     machinesScan: "/v1/machines/scan",

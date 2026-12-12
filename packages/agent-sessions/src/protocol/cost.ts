@@ -1,4 +1,4 @@
-export type AdapterCostProvider = "openai" | "anthropic" | "unknown";
+export type AdapterCostProvider = "openai" | "anthropic" | "google" | "xai" | "moonshot" | "unknown";
 
 export type AdapterCostUsage = {
   inputTokens?: number | null;
@@ -79,10 +79,53 @@ export type AdapterCostEstimate = {
   subscriptionWindows: AdapterSubscriptionWindowSnapshot[];
 };
 
-const OPENAI_PROVIDER_HINTS = ["openai", "codex", "codex_app_server"];
-const ANTHROPIC_PROVIDER_HINTS = ["anthropic", "claude", "claude-code", "claude_stream_json"];
+const PROVIDER_HINTS = new Map<string, AdapterCostProvider>([
+  ...["openai", "openai-codex", "codex", "codex_app_server"].map(id => [id, "openai"] as const),
+  ...["anthropic", "claude", "claude-code", "claude_stream_json"].map(id => [id, "anthropic"] as const),
+  ...["google", "gemini", "antigravity", "antigravity-acp", "antigravity_acp"].map(id => [id, "google"] as const),
+  ...["xai", "x-ai", "grok", "grok-acp", "grok_acp"].map(id => [id, "xai"] as const),
+  ...["moonshot", "moonshotai", "kimi", "kimi-acp", "kimi_acp"].map(id => [id, "moonshot"] as const),
+]);
+
+// The runtime catalog knows the provider for these ids, but the pinned
+// economics snapshot has no corresponding rates.
+const UNPRICED_OPENAI_IDS = new Set(["gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.3-astra"]);
 
 const RATE_CARDS: Record<string, AdapterCostRateCard> = {
+  // Community estimates from model-economics.generated.ts (2026-11-10),
+  // not verified invoices. No cache discounts published in that snapshot;
+  // cache tokens use the base input rate. GPT-6.2 and gpt-6.3-astra lack
+  // entries and intentionally have no card.
+  "openai:gpt-5.6": { provider: "openai", model: "gpt-5.6", inputPerM: 4, cachedInputPerM: null, cacheWritePerM: null, outputPerM: 20 },
+  "openai:gpt-5.6-luna": { provider: "openai", model: "gpt-5.6-luna", inputPerM: 0.2, cachedInputPerM: null, cacheWritePerM: null, outputPerM: 1.2 },
+  "openai:gpt-5.6-sol": { provider: "openai", model: "gpt-5.6-sol", inputPerM: 4, cachedInputPerM: null, cacheWritePerM: null, outputPerM: 20 },
+  "openai:gpt-5.6-terra": { provider: "openai", model: "gpt-5.6-terra", inputPerM: 2, cachedInputPerM: null, cacheWritePerM: null, outputPerM: 12 },
+  "openai:gpt-6-astra": { provider: "openai", model: "gpt-6-astra", inputPerM: 10, cachedInputPerM: null, cacheWritePerM: null, outputPerM: 50 },
+  "openai:gpt-6-luna": { provider: "openai", model: "gpt-6-luna", inputPerM: 0.1, cachedInputPerM: null, cacheWritePerM: null, outputPerM: 0.5 },
+  "openai:gpt-6-sol": { provider: "openai", model: "gpt-6-sol", inputPerM: 2, cachedInputPerM: null, cacheWritePerM: null, outputPerM: 10 },
+  "openai:gpt-6.1-sol": { provider: "openai", model: "gpt-6.1-sol", inputPerM: 2, cachedInputPerM: null, cacheWritePerM: null, outputPerM: 10 },
+  "openai:gpt-6.1-terra": { provider: "openai", model: "gpt-6.1-terra", inputPerM: 1, cachedInputPerM: null, cacheWritePerM: null, outputPerM: 5 },
+  "google:gemini-2.5-flash": { provider: "google", model: "gemini-2.5-flash", inputPerM: 0.3, cachedInputPerM: null, cacheWritePerM: null, outputPerM: 2.5 },
+  "google:gemini-2.5-pro": { provider: "google", model: "gemini-2.5-pro", inputPerM: 1.25, cachedInputPerM: null, cacheWritePerM: null, outputPerM: 10 },
+  "google:gemini-3-flash-preview": { provider: "google", model: "gemini-3-flash-preview", inputPerM: 0.5, cachedInputPerM: null, cacheWritePerM: null, outputPerM: 3 },
+  "google:gemini-3.1-pro-preview": { provider: "google", model: "gemini-3.1-pro-preview", inputPerM: 2, cachedInputPerM: null, cacheWritePerM: null, outputPerM: 12 },
+  "google:gemini-3.5-flash": { provider: "google", model: "gemini-3.5-flash", inputPerM: 1.5, cachedInputPerM: null, cacheWritePerM: null, outputPerM: 9 },
+  "google:gemini-3.6-flash": { provider: "google", model: "gemini-3.6-flash", inputPerM: 0.75, cachedInputPerM: null, cacheWritePerM: null, outputPerM: 3.75 },
+  "google:gemini-3.7-flash": { provider: "google", model: "gemini-3.7-flash", inputPerM: 0.75, cachedInputPerM: null, cacheWritePerM: null, outputPerM: 3.75 },
+  "google:gemini-3.8-flash": { provider: "google", model: "gemini-3.8-flash", inputPerM: 0.75, cachedInputPerM: null, cacheWritePerM: null, outputPerM: 3.75 },
+  "google:gemini-4-argon": { provider: "google", model: "gemini-4-argon", inputPerM: 2, cachedInputPerM: null, cacheWritePerM: null, outputPerM: 10 },
+  "google:gemini-4-carbon": { provider: "google", model: "gemini-4-carbon", inputPerM: 2, cachedInputPerM: null, cacheWritePerM: null, outputPerM: 10 },
+  "xai:grok-4.3": { provider: "xai", model: "grok-4.3", inputPerM: 1.25, cachedInputPerM: null, cacheWritePerM: null, outputPerM: 2.5 },
+  "xai:grok-4.5": { provider: "xai", model: "grok-4.5", inputPerM: 2, cachedInputPerM: null, cacheWritePerM: null, outputPerM: 6 },
+  "xai:grok-4.6": { provider: "xai", model: "grok-4.6", inputPerM: 2, cachedInputPerM: null, cacheWritePerM: null, outputPerM: 6 },
+  "xai:grok-4.7": { provider: "xai", model: "grok-4.7", inputPerM: 2, cachedInputPerM: null, cacheWritePerM: null, outputPerM: 6 },
+  "xai:grok-build-0.1": { provider: "xai", model: "grok-build-0.1", inputPerM: 1, cachedInputPerM: null, cacheWritePerM: null, outputPerM: 2 },
+  "moonshot:kimi-k2.6": { provider: "moonshot", model: "kimi-k2.6", inputPerM: 0.95, cachedInputPerM: null, cacheWritePerM: null, outputPerM: 4 },
+  "moonshot:kimi-k2.7-code": { provider: "moonshot", model: "kimi-k2.7-code", inputPerM: 0.95, cachedInputPerM: null, cacheWritePerM: null, outputPerM: 4 },
+  "moonshot:kimi-k2.7-code-highspeed": { provider: "moonshot", model: "kimi-k2.7-code-highspeed", inputPerM: 1.9, cachedInputPerM: null, cacheWritePerM: null, outputPerM: 8 },
+  "moonshot:kimi-k3": { provider: "moonshot", model: "kimi-k3", inputPerM: 3, cachedInputPerM: null, cacheWritePerM: null, outputPerM: 15 },
+  "moonshot:kimi-k3.1-pro": { provider: "moonshot", model: "kimi-k3.1-pro", inputPerM: 2, cachedInputPerM: null, cacheWritePerM: null, outputPerM: 10 },
+  "moonshot:kimi-k3.1-pro-highspeed": { provider: "moonshot", model: "kimi-k3.1-pro-highspeed", inputPerM: 4, cachedInputPerM: null, cacheWritePerM: null, outputPerM: 20 },
   "openai:gpt-5.5": { provider: "openai", model: "gpt-5.5", inputPerM: 5, cachedInputPerM: 0.5, cacheWritePerM: null, outputPerM: 30, webSearchPer1K: 10 },
   "openai:gpt-5.5-pro": { provider: "openai", model: "gpt-5.5-pro", inputPerM: 30, cachedInputPerM: null, cacheWritePerM: null, outputPerM: 180, webSearchPer1K: 10 },
   "openai:gpt-5.4": { provider: "openai", model: "gpt-5.4", inputPerM: 2.5, cachedInputPerM: 0.25, cacheWritePerM: null, outputPerM: 15, webSearchPer1K: 10 },
@@ -140,6 +183,29 @@ const RATE_CARDS: Record<string, AdapterCostRateCard> = {
  * and snapshots here rather than matching names by pattern.
  */
 const CARD_MODEL_IDS: Record<string, readonly string[]> = {
+  "openai:gpt-5.6": ["gpt-5-6"],
+  "openai:gpt-5.6-luna": ["gpt-5-6-luna"],
+  "openai:gpt-5.6-sol": ["gpt-5-6-sol"],
+  "openai:gpt-5.6-terra": ["gpt-5-6-terra"],
+  "openai:gpt-6.1-sol": ["gpt-6-1-sol"],
+  "openai:gpt-6.1-terra": ["gpt-6-1-terra"],
+  "google:gemini-2.5-flash": ["gemini-2-5-flash"],
+  "google:gemini-2.5-pro": ["gemini-2-5-pro"],
+  "google:gemini-3.1-pro-preview": ["gemini-3-1-pro-preview"],
+  "google:gemini-3.5-flash": ["gemini-3-5-flash"],
+  "google:gemini-3.6-flash": ["gemini-3-6-flash"],
+  "google:gemini-3.7-flash": ["gemini-3-7-flash"],
+  "google:gemini-3.8-flash": ["gemini-3-8-flash"],
+  "xai:grok-4.3": ["grok-4-3"],
+  "xai:grok-4.5": ["grok-4-5"],
+  "xai:grok-4.6": ["grok-4-6"],
+  "xai:grok-4.7": ["grok-4-7"],
+  "xai:grok-build-0.1": ["grok-build-0-1"],
+  "moonshot:kimi-k2.6": ["kimi-k2-6"],
+  "moonshot:kimi-k2.7-code": ["kimi-k2-7-code"],
+  "moonshot:kimi-k2.7-code-highspeed": ["kimi-k2-7-code-highspeed"],
+  "moonshot:kimi-k3.1-pro": ["kimi-k3-1-pro"],
+  "moonshot:kimi-k3.1-pro-highspeed": ["kimi-k3-1-pro-highspeed"],
   "anthropic:claude-fable-5.2": ["claude-fable-5-2"],
   "anthropic:claude-fable-5.1": ["claude-fable-5-1"],
   "anthropic:claude-fable-5": ["claude-fable-5"],
@@ -180,23 +246,23 @@ export function normalizeAdapterCostProvider(input: {
 }): AdapterCostProvider {
   const provider = input.provider?.trim().toLowerCase() ?? "";
   const adapterType = input.adapterType?.trim().toLowerCase() ?? "";
-  const model = normalizeAdapterCostModel(input.model) ?? "";
-  const haystack = [provider, adapterType].filter(Boolean);
-  if (haystack.some((value) => OPENAI_PROVIDER_HINTS.some((hint) => value.includes(hint)))) {
-    return "openai";
-  }
-  if (haystack.some((value) => ANTHROPIC_PROVIDER_HINTS.some((hint) => value.includes(hint)))) {
-    return "anthropic";
-  }
-  // Otherwise the provider is the one on the model's card.
-  return cardForModel(model)?.provider ?? "unknown";
+  const model = input.model?.trim().toLowerCase() ?? "";
+  // Pi and OpenCode are transports, not providers. OpenCode may carry
+  // provider/model#variant; strip only that explicit transport envelope.
+  const [prefix] = model.split("/");
+  return PROVIDER_HINTS.get(provider)
+    ?? (model.includes("/") ? PROVIDER_HINTS.get(prefix!) : undefined)
+    ?? PROVIDER_HINTS.get(adapterType)
+    ?? cardForModel(model)?.provider
+    ?? (UNPRICED_OPENAI_IDS.has(model) ? "openai" : "unknown");
 }
 
 export function normalizeAdapterCostModel(model: string | null | undefined): string | null {
   if (!model) return null;
-  // The id as the provider reports it. Other spellings are listed in
-  // CARD_MODEL_IDS, never rewritten here.
-  return model.trim().toLowerCase();
+  // Only remove a recognized transport envelope, not a model suffix.
+  const id = model.trim().toLowerCase();
+  const [prefix, name, extra] = id.split("/");
+  return name && extra === undefined && PROVIDER_HINTS.has(prefix!) ? name.split("#")[0]! : id;
 }
 
 export function adapterTokenBreakdown(usage: AdapterCostUsage | null | undefined): AdapterTokenBreakdown {
@@ -318,7 +384,7 @@ function numberOrNull(value: number | null | undefined): number | null {
 function resolveBillingMode(input: AdapterCostInput): AdapterCostEstimate["billingMode"] {
   if (input.billingMode) return input.billingMode;
   const adapterType = input.adapterType?.trim().toLowerCase();
-  if (adapterType === "claude-code" || adapterType === "claude_stream_json") {
+  if (!input.usage?.planType && (adapterType === "claude-code" || adapterType === "claude_stream_json" || adapterType === "claude")) {
     return "subscription";
   }
   const planType = input.usage?.planType?.trim().toLowerCase();

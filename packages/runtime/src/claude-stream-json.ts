@@ -41,7 +41,9 @@ type InvocationOptions = SessionRequestOptions & {
 
 type InterruptOptions = SessionRequestOptions;
 
+type ClaudeResult = { output: string; sessionId: string | null; usage?: Record<string, unknown> };
 type ActiveTurn = {
+  telemetry: Pick<ClaudeResult, "usage">;
   id: string;
   output: string[];
   resolve: (output: string) => void;
@@ -51,7 +53,7 @@ type ActiveTurn = {
 type ClaudeEvent =
   | { type: "system"; subtype?: string; session_id?: string; sessionId?: string }
   | { type: "assistant"; message?: { content?: Array<{ type?: string; text?: string }> }; content?: Array<{ type?: string; text?: string }> }
-  | { type: "result"; subtype?: string; result?: string; is_error?: boolean; errors?: string[]; error?: { message?: string }; message?: string }
+  | { type: "result"; usage?: Record<string, unknown>; total_cost_usd?: number; subtype?: string; result?: string; is_error?: boolean; errors?: string[]; error?: { message?: string }; message?: string }
   | { type: "error"; error?: { message?: string }; message?: string };
 
 export type ClaudeSessionSnapshotOptions = Pick<
@@ -896,7 +898,7 @@ class ClaudeStreamJsonSession {
     };
   }
 
-  async invoke(prompt: string, timeoutMs?: number): Promise<{ output: string; sessionId: string | null }> {
+  async invoke(prompt: string, timeoutMs?: number): Promise<ClaudeResult> {
     return this.invokeWithRetry(prompt, timeoutMs, true);
   }
 
@@ -904,7 +906,7 @@ class ClaudeStreamJsonSession {
     prompt: string,
     timeoutMs: number | undefined,
     allowStaleResumeRetry: boolean,
-  ): Promise<{ output: string; sessionId: string | null }> {
+  ): Promise<ClaudeResult> {
     this.queuedOperations++;
     const queuedTurn = this.turnQueue
       .catch(() => undefined)
@@ -936,10 +938,11 @@ class ClaudeStreamJsonSession {
     return {
       output,
       sessionId: this.claudeSessionId,
+      ...turn.telemetry,
     };
   }
 
-  private startTurn(prompt: string): { outputPromise: Promise<string> } {
+  private startTurn(prompt: string): { outputPromise: Promise<string>; telemetry: Pick<ClaudeResult, "usage"> } {
     if (!this.isAlive() || !this.process?.stdin) {
       throw new Error(`Claude stream-json session for ${this.options.agentName} is not running.`);
     }
@@ -947,8 +950,10 @@ class ClaudeStreamJsonSession {
       throw new Error(`Claude stream-json session for ${this.options.agentName} still has an active turn after queueing.`);
     }
 
+    const telemetry: Pick<ClaudeResult, "usage"> = {};
     const outputPromise = new Promise<string>((resolve, reject) => {
       const turn: ActiveTurn = {
+        telemetry,
         id: randomUUID(),
         output: [],
         resolve,
@@ -970,7 +975,7 @@ class ClaudeStreamJsonSession {
     this.process.stdin.write(payload);
 
     return {
-      outputPromise,
+      outputPromise, telemetry,
     };
   }
 
@@ -1202,6 +1207,9 @@ class ClaudeStreamJsonSession {
 
     if (event.type === "result") {
       this.attentionUnsafe = false;
+      if (event.usage || event.total_cost_usd !== undefined) {
+        turn.telemetry.usage = { ...event.usage, estimatedUsd: event.total_cost_usd };
+      }
       const resultError = claudeResultErrorMessage(event);
       this.activeTurn = null;
       if (resultError) {
@@ -1260,7 +1268,7 @@ export async function ensureClaudeStreamJsonAgentOnline(options: SessionRequestO
   return session.ensureOnline();
 }
 
-export async function invokeClaudeStreamJsonAgent(options: InvocationOptions): Promise<{ output: string; sessionId: string | null }> {
+export async function invokeClaudeStreamJsonAgent(options: InvocationOptions): Promise<ClaudeResult> {
   const session = getOrCreateSession(options);
   session.update(options);
   return session.invoke(options.prompt, options.timeoutMs);

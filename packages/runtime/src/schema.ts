@@ -1161,6 +1161,10 @@ CREATE INDEX IF NOT EXISTS idx_budget_usage_events_invocation
   ON budget_usage_events (invocation_id, occurred_at DESC);
 CREATE INDEX IF NOT EXISTS idx_budget_usage_events_flight
   ON budget_usage_events (flight_id, occurred_at DESC);
+CREATE INDEX IF NOT EXISTS idx_budget_usage_events_agent
+  ON budget_usage_events (agent_id, occurred_at DESC);
+CREATE INDEX IF NOT EXISTS idx_budget_usage_events_work
+  ON budget_usage_events (work_id, occurred_at DESC);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_budget_usage_events_dedup
   ON budget_usage_events (scope, source, dedup_key)
   WHERE dedup_key IS NOT NULL AND dedup_key != '';

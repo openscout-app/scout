@@ -32,11 +32,6 @@ function numberValue(value: unknown): number | undefined {
     : undefined;
 }
 
-function numberOrNullish(value: unknown): number | null | undefined {
-  const n = numberValue(value);
-  return n === undefined ? undefined : n;
-}
-
 function timestampValue(value: unknown): number | undefined {
   const parsedEpoch = epochMs(value);
   if (parsedEpoch !== undefined) {
@@ -110,47 +105,70 @@ function buildUsageObservation(
   now: number,
 ): AdapterBudgetUsageObservation | null {
   const providerMeta = metadataRecord(input.providerMeta);
-  const observeUsage = metadataRecord(providerMeta?.observeUsage);
-  if (!observeUsage) {
-    return null;
-  }
+  const observed = metadataRecord(providerMeta?.observeUsage);
+  const acp = metadataRecord(providerMeta?.acp);
+  const reported = metadataRecord(providerMeta?.usage) ?? metadataRecord(acp?.usage);
+  const raw = reported ?? observed;
+  if (!raw) return null;
 
+  // Canonical input includes both cache buckets. Claude history and Pi
+  // report those separately; OpenAI and the Claude result normalizer do not.
+  const cache = metadataRecord(raw.cache);
+  const count = (...values: unknown[]) => values.map(numberValue)
+    .find((n): n is number => n !== undefined && n >= 0 && Number.isSafeInteger(n));
+  const read = count(raw.cacheReadInputTokens, raw.cachedInputTokens, raw.cached_input_tokens,
+    raw.cache_read_input_tokens, raw.cacheRead, cache?.read, metadataRecord(raw.prompt_tokens_details)?.cached_tokens);
+  const write = count(raw.cacheCreationInputTokens, raw.cacheWriteTokens, raw.cache_creation_input_tokens,
+    raw.cacheWrite, cache?.write);
+  const inputCount = count(raw.inputTokens, raw.input_tokens, raw.promptTokens, raw.prompt_tokens, raw.input);
+  const outputCount = count(raw.outputTokens, raw.output_tokens, raw.completionTokens, raw.completion_tokens, raw.output);
+  const reasoning = count(raw.reasoningOutputTokens, raw.reasoningTokens, raw.reasoning_output_tokens,
+    raw.reasoning, metadataRecord(raw.completion_tokens_details)?.reasoning_tokens);
+  const splitInput = raw.input !== undefined || raw.cache_read_input_tokens !== undefined
+    || raw.cache_creation_input_tokens !== undefined || (raw === observed &&
+      (options.provider === "anthropic" || input.harness === "pi" || input.transport === "pi_rpc" || input.adapterType === "pi"));
   const usage: AdapterCostUsage = {
-    inputTokens: numberOrNullish(observeUsage.inputTokens),
-    outputTokens: numberOrNullish(observeUsage.outputTokens),
-    reasoningOutputTokens: numberOrNullish(observeUsage.reasoningOutputTokens),
-    cacheReadInputTokens: numberOrNullish(observeUsage.cacheReadInputTokens),
-    cacheCreationInputTokens: numberOrNullish(observeUsage.cacheCreationInputTokens),
-    totalTokens: numberOrNullish(observeUsage.totalTokens),
-    webSearchRequests: numberOrNullish(observeUsage.webSearchRequests),
-    webFetchRequests: numberOrNullish(observeUsage.webFetchRequests),
-    planType: stringValue(observeUsage.planType),
+    inputTokens: splitInput ? (inputCount ?? 0) + (read ?? 0) + (write ?? 0) : inputCount,
+    outputTokens: cache && raw.reasoning !== undefined ? (outputCount ?? 0) + (reasoning ?? 0) : outputCount,
+    reasoningOutputTokens: reasoning,
+    cacheReadInputTokens: read,
+    cacheCreationInputTokens: write,
+    totalTokens: count(raw.totalTokens, raw.total_tokens),
+    webSearchRequests: count(raw.webSearchRequests),
+    webFetchRequests: count(raw.webFetchRequests),
+    planType: stringValue(raw.planType) ?? stringValue(metadataRecord(providerMeta?.observeQuota)?.planType),
   };
+  const cost = metadataRecord(raw.cost);
+  const usd = (...values: unknown[]) => values.map(numberValue).find((n): n is number => n !== undefined && n >= 0);
+  const billed = usd(raw.billedUsd);
+  // Pi cost.total and Claude total_cost_usd are list-price estimates.
+  const equivalent = usd(raw.estimatedUsd, raw.total_cost_usd, cost?.total || undefined);
+  const reportedUsd = usd(raw.costUsd, raw.cost_usd, cost?.currency === "USD" ? cost.amount : undefined);
+  if (!hasUsage(usage) && billed === undefined && equivalent === undefined && reportedUsd === undefined) return null;
 
-  if (!hasUsage(usage)) {
-    return null;
-  }
-
-  const provider = observedProvider(input, providerMeta, options.provider);
-  const model = observedModel(input, providerMeta);
-  const sessionId = observedSessionId(input, providerMeta);
-  const occurredAt = observedAt(input, providerMeta, now);
+  const provider = stringValue(raw.provider) ?? observedProvider(input, providerMeta, options.provider);
+  const model = stringValue(raw.model) ?? observedModel(input, providerMeta);
+  const occurredAt = timestampValue(raw.occurredAt) ?? observedAt(input, providerMeta, now);
+  const mode = raw.billingMode ?? providerMeta?.billingMode ?? acp?.billingMode;
   const estimate = estimateAdapterCost({
-    provider,
-    adapterType: input.transport ?? input.adapterType,
-    model,
-    usage,
-    capturedAt: occurredAt,
+    provider, adapterType: input.adapterType ?? input.transport ?? input.harness,
+    model, usage, capturedAt: occurredAt,
+    billingMode: mode === "subscription" || mode === "api" ? mode : undefined,
   });
-
+  const subscription = estimate.billingMode === "subscription";
+  const turnId = stringValue(raw.turnId) ?? stringValue(providerMeta?.usageTurnId) ?? stringValue(acp?.usageTurnId);
+  const priced = estimate.lineItems.length ? estimate.totalUsd ?? undefined : undefined;
   return {
-    source: "provider_session_snapshot",
-    provider,
+    source: turnId ? "provider_reported" : "provider_session_snapshot",
+    turnId,
+    billedUsd: subscription ? 0 : billed ?? reportedUsd,
+    estimatedUsd: equivalent ?? (subscription ? reportedUsd : undefined) ?? priced,
+    provider: estimate.provider === "unknown" ? provider : estimate.provider,
     model,
-    sessionId,
+    sessionId: observedSessionId(input, providerMeta),
     projectRoot: input.projectRoot ?? input.cwd,
     occurredAt,
-    usage,
+    usage: { ...usage, totalTokens: estimate.usage.total },
     estimate,
     metadata: {
       billingMode: estimate.billingMode,

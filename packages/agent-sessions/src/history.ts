@@ -1616,14 +1616,20 @@ class PiHistoryParser {
     }
     if (isRecord(message.usage)) {
       const usage = this.ensureObserveMetaRecord("observeUsage");
-      const inputTokens = maybeNumber(message.usage.input);
-      const outputTokens = maybeNumber(message.usage.output);
-      const cacheReadInputTokens = maybeNumber(message.usage.cacheRead);
-      const totalTokens = maybeNumber(message.usage.totalTokens);
-      if (inputTokens !== undefined) usage.inputTokens = inputTokens;
-      if (outputTokens !== undefined) usage.outputTokens = outputTokens;
-      if (cacheReadInputTokens !== undefined) usage.cacheReadInputTokens = cacheReadInputTokens;
-      if (totalTokens !== undefined) usage.totalTokens = totalTokens;
+      // Pi message usage is per response, not a lifetime counter.
+      const raw = message.usage;
+      const add = (key: string, value: unknown) => {
+        const n = maybeNumber(value);
+        if (n !== undefined && n >= 0) usage[key] = (maybeNumber(usage[key]) ?? 0) + n;
+      };
+      add("inputTokens", raw.input);
+      add("outputTokens", raw.output);
+      add("cacheReadInputTokens", raw.cacheRead);
+      add("cacheCreationInputTokens", raw.cacheWrite);
+      if (isRecord(raw.cost)) add("estimatedUsd", raw.cost.total);
+      const prompt = (maybeNumber(raw.input) ?? 0) + (maybeNumber(raw.cacheRead) ?? 0) + (maybeNumber(raw.cacheWrite) ?? 0);
+      usage.contextInputTokens = prompt;
+      add("totalTokens", maybeNumber(raw.totalTokens) ?? prompt + (maybeNumber(raw.output) ?? 0));
       changed = true;
     }
     if (changed) {

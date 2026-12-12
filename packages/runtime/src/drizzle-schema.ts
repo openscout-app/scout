@@ -1043,6 +1043,8 @@ export const budgetUsageEventsTable = sqliteTable("budget_usage_events", {
   index("idx_budget_usage_events_session_occurred").on(table.sessionId, desc(table.occurredAt)),
   index("idx_budget_usage_events_invocation").on(table.invocationId, desc(table.occurredAt)),
   index("idx_budget_usage_events_flight").on(table.flightId, desc(table.occurredAt)),
+  index("idx_budget_usage_events_agent").on(table.agentId, desc(table.occurredAt)),
+  index("idx_budget_usage_events_work").on(table.workId, desc(table.occurredAt)),
   uniqueIndex("idx_budget_usage_events_dedup")
     .on(table.scope, table.source, table.dedupKey)
     .where(sql`dedup_key IS NOT NULL AND dedup_key != ''`),

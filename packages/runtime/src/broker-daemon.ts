@@ -308,6 +308,7 @@ import {
   registerActiveScoutBrokerService,
   unregisterActiveScoutBrokerService,
 } from "./broker-api.js";
+import { transcriptBudgetUsage } from "./budget-observations.js";
 import { createBrokerCoreService } from "./broker-core-service.js";
 import {
   buildLocalBrokerControlUrl,
@@ -4714,6 +4715,7 @@ const brokerService = createBrokerCoreService({
   readMemoryStatus: () => ({ storage: storageMonitor.status(), stateBudget: stateStorageBudget.status(), admission: commandAdmission.status(), requestReceipts: requestReceipts.status(), quarantine: projection.statusSnapshot().quarantine ?? null, journalCompaction: journal.liveCompactionStatus(), historyRotation: historyRotationPressure, storageMaintenance: storageMaintenance.status(), maintenance: memoryMaintenance?.status() ?? { enabled: false }, messageBodies: journal.messageBodyCacheStatus(), messageHistory: messageHistory?.status() ?? {enabled:false} }),
   readStartupStatus: () => ({ ...startupTrafficGate.snapshot(), journal: journal.startupStatus() }),
   readStorageStatus: () => ({ journal: journal.writeStatus() }),
+  budget: query => projection.budget(query),
   readHome: () => homeService.read(),
   // Observe-tier twin of the home feed: bounded, scoped to agents homed here,
   // and readable by a signed peer where /v1/home never is (mesh trust cone §4).
@@ -5800,7 +5802,27 @@ async function restoreStartupProjection(): Promise<void> {
       if (shuttingDown) return;
       const status = projection.statusSnapshot();
       if (status.state !== "ready") throw new Error(status.detail ?? "SQLite projection is unavailable.");
-      observedSessionReducer = new ObservedSessionReducer(projection);
+      observedSessionReducer = new ObservedSessionReducer({
+        async applyObservedSessionBatch(updates) {
+          await projection.applyObservedSessionBatch(updates);
+          // Reuse bounded incremental scans. Never couple a transcript read
+          // failure to delivery or replay of the observed-session feed.
+          const active = updates.filter(update =>
+            ["codex", "claude", "antigravity", "pi"].includes(update.source) && update.lastEventKind !== "user");
+          if (!active.length) return;
+          try {
+            const usage = await readTailSessionUsage(active.map(update => update.sourceSessionId));
+            const records = usage.sessions.flatMap(session => {
+              const update = active.find(item => item.sourceSessionId === session.sessionId && item.source === session.source);
+              const record = update && transcriptBudgetUsage(session, update.sourceFreshAt);
+              return record ? [{ ...record, projectRoot: update?.projectRoot ?? undefined }] : [];
+            });
+            if (records.length) await projection.budget({ kind: "observations", records });
+          } catch (error) {
+            console.warn("[openscout-runtime] transcript metering unavailable", error);
+          }
+        },
+      });
       if (persistedObservedSessions !== null) {
         const hydration = observedSessionReducer.hydratePersistedActiveSessions(
           persistedObservedSessions,

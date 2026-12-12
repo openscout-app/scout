@@ -183,6 +183,37 @@ describe("adapter budget observations", () => {
     ]);
   });
 
+  test("meters ACP results and Pi steps without counting context capacity as tokens or estimates as spend", () => {
+    for (const [harness, model, provider] of [
+      ["opencode", "openai/gpt-5.6-sol#high", "openai"],
+      ["antigravity", "gemini-3.1-pro-preview", "google"],
+      ["kimi", "kimi-k3", "moonshot"], ["grok", "grok-4.7", "xai"],
+      ["cursor", "claude-sonnet-4-6", "anthropic"], ["devin", "gpt-6-luna", "openai"],
+    ]) {
+      const input = { id: "endpoint", harness, model, transport: harness + "_acp" };
+      const result = readAdapterBudgetObservations({
+        ...input, providerMeta: { acp: { usageTurnId: "t", usage: {
+          inputTokens: 100, outputTokens: 40, cachedInputTokens: 20, reasoningTokens: 30, costUsd: 0.01,
+        } } },
+      });
+      expect(result.usage[0]).toMatchObject({
+        provider, source: "provider_reported", turnId: "t", billedUsd: 0.01,
+        usage: { totalTokens: 140, cacheReadInputTokens: 20, reasoningOutputTokens: 30 },
+      });
+      expect(result.usage[0]?.estimatedUsd).toBeGreaterThan(0);
+      expect(readAdapterBudgetObservations({ ...input, providerMeta: { usage: { used: 100, size: 1000 } } }).usage).toEqual([]);
+    }
+    const pi = readAdapterBudgetObservations({
+      id: "pi", harness: "pi", model: "gpt-6-luna", providerMeta: {
+        usage: { input: 90, cacheRead: 9, cacheWrite: 1, output: 50 },
+      },
+    }).usage[0]!;
+    expect(pi.usage.inputTokens).toBe(100);
+    expect(pi.usage.totalTokens).toBe(150);
+    expect(pi.estimatedUsd).toBeCloseTo(0.000035, 9);
+    expect(pi.billedUsd).toBeUndefined();
+  });
+
   test("does not interpret unknown adapter metadata", () => {
     const observations = readAdapterBudgetObservations({
       id: "endpoint-unknown",

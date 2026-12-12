@@ -734,6 +734,7 @@ export class ClaudeCodeEventNormalizer implements HarnessEventNormalizer {
     const cost = event.total_cost_usd;
     this.session.providerMeta = {
       ...(this.session.providerMeta ?? {}),
+      usageTurnId: this.currentTurn?.id,
       usage: {
         inputTokens: count(usage.input_tokens) + cacheRead + cacheWrite,
         outputTokens: count(usage.output_tokens),
