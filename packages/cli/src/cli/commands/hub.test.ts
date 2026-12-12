@@ -42,6 +42,12 @@ function captureContext(options: { cwd: string; env: Record<string, string | und
 }
 
 describe("scout hub & hook CLI commands", () => {
+  test("mailbox requires an explicit credential and event ID, with no ambient login", async () => {
+    const { context } = captureContext({ cwd: ".", env: {} });
+    await expect(runHubCommand(context, ["mailbox", "pending"])).rejects.toThrow("OPENSCOUT_HUB_SUBSCRIPTION");
+    await expect(runHubCommand(context, ["mailbox", "ack"])).rejects.toThrow("event-id");
+  });
+
   test("parses session hub join, status, leave, and hooks install options", () => {
     expect(parseHubCommandOptions(["join", "https://hub.example.test", "--space", "team-1", "--label", "dev-box", "--shadow-refs", "--accept"])).toMatchObject({
       command: "join",

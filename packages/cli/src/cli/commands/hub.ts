@@ -6,6 +6,7 @@ import {
   connectManagedAgents,
   disconnectClaudeCode,
   HubCollectorService,
+  HubRecipient,
   HubInboxClient,
   isValidManagedAgentsLabel,
   loadManagedAgentsConfig,
@@ -73,6 +74,7 @@ type HubOptions = {
 export function renderHubCommandHelp(): string {
   return [
     "Usage:",
+    "  scout hub mailbox pending | ack <event-id>  (set OPENSCOUT_HUB_SUBSCRIPTION, JSON output)",
     "  scout hub join <url> [--space <id>] [--label <name>] [--shadow-refs] [--accept]",
     "  scout hub status [--json]",
     "  scout hub leave",
@@ -675,7 +677,19 @@ function managedAgentsPullText(summary: Awaited<ReturnType<ManagedAgentsPuller["
 }
 
 export async function runHubCommand(context: ScoutCommandContext, args: string[]): Promise<void> {
-  const options = parseHubCommandOptions(args);
+  if (args[0] === "mailbox" && !args.includes("--help")) {
+    const [, action, id] = args;
+    if (!(action === "pending" && args.length === 2 || action === "ack" && args.length === 3 && id?.trim())) {
+      throw new ScoutCliError("Use scout hub mailbox pending or scout hub mailbox ack <event-id>.");
+    }
+    const secret = context.env.OPENSCOUT_HUB_SUBSCRIPTION;
+    if (!secret) throw new ScoutCliError("Set OPENSCOUT_HUB_SUBSCRIPTION to your Hub subscription credential.");
+    const inbox = new HubRecipient(secret);
+    const value = action === "pending" ? await inbox.pending() : await inbox.acknowledge(id!);
+    context.output.writeValue(value, () => JSON.stringify(value));
+    return;
+  }
+  const options = parseHubCommandOptions(args[0] === "mailbox" ? ["--help"] : args);
   if (options.help) { context.output.writeText(renderHubCommandHelp()); return; }
   let result: { value: Record<string, unknown>; text: string };
   switch (options.command) {
