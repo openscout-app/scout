@@ -1,6 +1,10 @@
 import { describe, expect, test } from "bun:test";
 
-import { parseWorktreesCommandOptions, renderWorktreeRetirementReport } from "./worktrees.ts";
+import {
+  parseWorktreesCommandOptions,
+  renderWorktreeRetirementReport,
+  renderWorktreeRetirementStatus,
+} from "./worktrees.ts";
 
 describe("scout worktrees", () => {
   test("parses status and retire with a dry run and project folders", () => {
@@ -34,5 +38,14 @@ describe("scout worktrees", () => {
     expect(text).toContain("Dry run: would retire 1 of 2 agent worktrees, ~3 MB by du, approximate");
     expect(text).toContain("scout/b has commits not in main");
     expect(text).toContain("Nothing was changed.");
+
+    const statusText = renderWorktreeRetirementStatus({
+      settings: { enabled: true, idleHours: 24 },
+      intervalMs: 15 * 60_000,
+      running: false,
+      lastSweep: null,
+    });
+    expect(statusText).toContain("scout worktree retire --dry-run");
+    expect(statusText).not.toContain("scout worktrees retire");
   });
 });

@@ -4,7 +4,7 @@ import { resolveLocalMcpProfile, type LocalMcpProfile } from "./local-tool-profi
 import { claimedSessionHarness, claimedSessionId, directoryAgentSenderId, isOperatorSenderId } from "../lib/core/broker/sender.js";
 import { createHash, randomUUID } from "node:crypto";
 import { parseRosterAddress, REPLY_POINTS_CAPABILITY, REPLY_POINT_LIMITS, REPLY_POINT_STANCES, resolveRuntimeProfileFromTo, validateTaskAsk, validateTaskReply, WORK_PLAN_MODES, type AgentRosterTag, type ScoutTaskReply, type WorkPlanSpec, type WorkRunSummary, type WorkStartResponse } from "@openscout/protocol";
-import { requestScoutBrokerJson } from "@openscout/runtime/client";
+import { formatScoutBrokerUnreachableMessage, requestScoutBrokerJson } from "@openscout/runtime/client";
 import { readTaskImage } from "../cli/task-image.ts";
 import { prepareDecision, readDecisionFile } from "../cli/decision-file.ts";
 import { readBrokerDecisions, renderDecisionView } from "../cli/commands/decision.ts";
@@ -3084,9 +3084,7 @@ async function loadScoutAgentDirectory(
 ): Promise<InternalAgentDirectoryEntry[]> {
   const broker = await loadScoutBrokerContext(brokerUrl);
   if (!broker) {
-    throw new Error(
-      `Broker is not reachable at ${brokerUrl ?? resolveScoutBrokerUrl()}. Run scout setup first.`,
-    );
+    throw new Error(formatScoutBrokerUnreachableMessage(brokerUrl ?? resolveScoutBrokerUrl()));
   }
 
   const [setup, whoEntries] = await Promise.all([

@@ -1,5 +1,6 @@
 import { existsSync } from "node:fs";
 import { request as httpRequest } from "node:http";
+import { readOpenScoutInstanceLedger, resolveOpenScoutInstanceName } from "./instance.js";
 import { OPERATOR_ATTRIBUTION_HANDOFF_ENV, readLocalAdminKey, signLocalAdminRequest } from "./mesh-access-local-auth.js";
 
 import type {
@@ -523,18 +524,67 @@ async function withBrokerAttribution<T>(baseUrl: string, path: string, options: 
   return { ...options, headers: { ...options.headers, ...signLocalAdminRequest(key, { method, path, body, destinationKeyId }) } };
 }
 
+export function formatScoutBrokerUnreachableMessage(
+  baseUrl: string,
+  env: NodeJS.ProcessEnv = process.env,
+): string {
+  const activeInstance = resolveOpenScoutInstanceName(env);
+  let siblingHint = "";
+  try {
+    const parsed = new URL(baseUrl);
+    const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+    const isLoopback = host === "127.0.0.1" || host === "localhost" || host === "::1";
+    if (isLoopback) {
+      const ledger = readOpenScoutInstanceLedger(env);
+      const otherEntries = Object.entries(ledger.instances)
+        .filter(([name]) => name !== activeInstance)
+        .sort(([a], [b]) => a.localeCompare(b));
+      if (otherEntries.length > 0) {
+        const listed = otherEntries
+          .slice(0, 4)
+          .map(([name, entry]) => `${name} (port ${entry.portBase})`)
+          .join(", ");
+        const first = otherEntries[0]![0];
+        siblingHint = ` Other configured instances: ${listed} — retry with --instance ${first} or OPENSCOUT_INSTANCE=${first}.`;
+      }
+    }
+  } catch {
+    // Ignore invalid URLs or unreadable instance ledgers.
+  }
+  return `Broker is not reachable at ${baseUrl} (instance: ${activeInstance}).${siblingHint} Run scout setup first (or scout doctor to inspect).`;
+}
+
+function isConnectionRefusedError(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  const code = "code" in error ? (error as { code?: unknown }).code : undefined;
+  if (code === "ECONNREFUSED" || code === "ConnectionRefused") return true;
+  const message = error instanceof Error ? error.message : String(error);
+  return /\bECONNREFUSED\b|Unable to connect|ConnectionRefused/i.test(message);
+}
+
 async function requestBrokerOverHttp<T>(
   baseUrl: string,
   path: string,
   options: ScoutBrokerJsonRequestOptions<T>,
 ): Promise<ScoutBrokerWireResponse> {
-  const response = await fetch(new URL(path, normalizeBaseUrl(baseUrl)), {
-    method: options.method ?? (options.body === undefined ? "GET" : "POST"),
-    headers: requestHeaders(options),
-    body: requestBody(options),
-    signal: options.signal,
-    redirect: options.redirect ?? "error",
-  });
+  const normalizedBase = normalizeBaseUrl(baseUrl);
+  let response: Response;
+  try {
+    response = await fetch(new URL(path, normalizedBase), {
+      method: options.method ?? (options.body === undefined ? "GET" : "POST"),
+      headers: requestHeaders(options),
+      body: requestBody(options),
+      signal: options.signal,
+      redirect: options.redirect ?? "error",
+    });
+  } catch (error) {
+    if (isConnectionRefusedError(error)) {
+      const enriched = new Error(`${formatScoutBrokerUnreachableMessage(normalizedBase)} (ECONNREFUSED)`, { cause: error }) as Error & { code?: string };
+      enriched.code = "ECONNREFUSED";
+      throw enriched;
+    }
+    throw error;
+  }
   return {
     ok: response.ok,
     status: response.status,
