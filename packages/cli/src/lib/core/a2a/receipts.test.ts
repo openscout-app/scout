@@ -285,6 +285,7 @@ test("bare scout wait fails closed on non-404 /v1/work/runs errors without falli
       return Response.json({ result: rpc.method === "SendMessage" ? { task } : task });
     },
   });
+  let workRunResponseMode: "503" | "malformed-200" = "503";
   const degradedBroker = Bun.serve({
     hostname: "127.0.0.1", port: 0,
     fetch(request) {
@@ -296,7 +297,9 @@ test("bare scout wait fails closed on non-404 /v1/work/runs errors without falli
         });
       }
       if (url.pathname === "/v1/work/runs/work-42") {
-        return new Response("service unavailable", { status: 503 });
+        return workRunResponseMode === "503"
+          ? new Response("service unavailable", { status: 503 })
+          : new Response("not-json", { status: 200 });
       }
       return new Response("not found", { status: 404 });
     },
@@ -319,6 +322,11 @@ test("bare scout wait fails closed on non-404 /v1/work/runs errors without falli
 
     // Bare wait must propagate 503 and NOT fall back to remote.
     await expect(runWaitCommand(ctx, ["work-42"])).rejects.toThrow(/503/);
+    expect(remoteCalls).toEqual(["SendMessage"]);
+
+    // Malformed HTTP 200 from /v1/work/runs must also fail closed without falling back to remote.
+    workRunResponseMode = "malformed-200";
+    await expect(runWaitCommand(ctx, ["work-42"])).rejects.toThrow(/malformed work-run response/);
     expect(remoteCalls).toEqual(["SendMessage"]);
 
     // Explicit a2a: still routes directly to remote.

@@ -108,16 +108,23 @@ export async function runWaitCommand(
   const resolution = await resolveScoutWaitReference(brokerUrl, options.ref);
   if (!resolution.found) {
     // Check if the ref is an orchestrated multi-agent work run (workId or runId).
-    // Only treat an explicit 404 as a confirmed local miss; propagate broker errors fail-closed.
+    // Only treat an explicit 404 as a confirmed local miss; propagate broker errors and malformed 200s fail-closed.
     let existingRun: WorkRunSummary | null = null;
+    let confirmedWorkRunMiss = false;
     try {
-      existingRun = await requestScoutBrokerJson<WorkRunSummary>(
+      const candidate = await requestScoutBrokerJson<WorkRunSummary | undefined>(
         brokerUrl,
         `/v1/work/runs/${encodeURIComponent(options.ref)}`,
         { signal: AbortSignal.timeout(5_000) },
       );
+      if (!candidate || typeof candidate !== "object" || typeof candidate.workId !== "string") {
+        throw new ScoutCliError(`malformed work-run response from local broker for ${options.ref}`);
+      }
+      existingRun = candidate;
     } catch (error) {
-      if (!(error instanceof ScoutBrokerHttpError && error.status === 404)) {
+      if (error instanceof ScoutBrokerHttpError && error.status === 404) {
+        confirmedWorkRunMiss = true;
+      } else {
         throw error;
       }
     }
@@ -151,7 +158,7 @@ export async function runWaitCommand(
       return;
     }
 
-    if (resolution.candidates.length === 0 && await tryRemoteTask(context, options.ref, timeoutSeconds)) return;
+    if (confirmedWorkRunMiss && resolution.candidates.length === 0 && await tryRemoteTask(context, options.ref, timeoutSeconds)) return;
 
     const candidates = resolution.candidates.length > 0
       ? ` Candidates: ${resolution.candidates.join(", ")}.`
