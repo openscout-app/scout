@@ -117,7 +117,7 @@ function round1(value: number): number {
 
 function pctReduction(baseline: number, candidate: number): number {
   if (baseline <= 0) return 0;
-  return round1(((baseline - candidate) / baseline) * 100);
+  return ((baseline - candidate) / baseline) * 100;
 }
 
 function median(values: number[]): number {
@@ -125,8 +125,8 @@ function median(values: number[]): number {
   const sorted = [...values].sort((a, b) => a - b);
   const mid = Math.floor(sorted.length / 2);
   return sorted.length % 2 === 0
-    ? round1(((sorted[mid - 1]! + sorted[mid]!) / 2))
-    : round1(sorted[mid]!);
+    ? (sorted[mid - 1]! + sorted[mid]!) / 2
+    : sorted[mid]!;
 }
 
 function makeFixtureUsageReport(): ProviderUsageReport {
@@ -413,14 +413,18 @@ async function connectBenchmarkClient(options: {
 
   const client = new Client({ name: "scout-query-benchmark", version: "1.0.0" });
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
-  await server.connect(serverTransport);
-  await client.connect(clientTransport);
+  try {
+    await server.connect(serverTransport);
+    await client.connect(clientTransport);
+  } catch (error) {
+    await Promise.allSettled([client.close(), server.close()]);
+    throw error;
+  }
 
   return {
     client,
     close: async () => {
-      await client.close();
-      await server.close();
+      await Promise.allSettled([client.close(), server.close()]);
     },
   };
 }
@@ -470,9 +474,12 @@ async function callToolTimed(
   const text = content
     .map((part) => (part && typeof part === "object" && "text" in part ? String((part as { text: unknown }).text) : JSON.stringify(part)))
     .join("\n");
-  const bytes = utf8Bytes(JSON.stringify(result.content ?? []));
-  let parsed: unknown = (result as { structuredContent?: unknown }).structuredContent ?? null;
-  if (parsed === null || parsed === undefined) {
+  const structured = (result as { structuredContent?: unknown }).structuredContent;
+  const hasStructured = structured !== null && structured !== undefined;
+  // Measure the exact representation used to derive the answer (apples-to-apples across arms).
+  const bytes = utf8Bytes(JSON.stringify(hasStructured ? structured : content));
+  let parsed: unknown = hasStructured ? structured : null;
+  if (!hasStructured) {
     try {
       parsed = JSON.parse(text);
     } catch {
@@ -520,7 +527,7 @@ interface ScenarioSpec {
     responseBytes: number;
     latencyMs: number;
   }>;
-  validateQueryAnswer?: (answer: unknown) => boolean;
+  validateQueryAnswer?: (answer: unknown, mode: "fixture" | "live") => boolean;
 }
 
 const BENCHMARK_SCENARIOS: ScenarioSpec[] = [
@@ -570,11 +577,13 @@ const BENCHMARK_SCENARIOS: ScenarioSpec[] = [
       };
     `,
     runTyped: async (client) => {
+      const started = performance.now();
       const [advise, agents, radar] = await Promise.all([
         callToolTimed(client, "providers", { role: "code_review", bias: "quota" }),
         callToolTimed(client, "agents_search", { limit: 20 }),
         callToolTimed(client, "sessions_radar", { mode: "sessions", activeOnly: true, limit: 20 }),
       ]);
+      const latencyMs = performance.now() - started;
       assertTypedOk("providers", advise);
       assertTypedOk("agents_search", agents);
       assertTypedOk("sessions_radar", radar);
@@ -603,7 +612,7 @@ const BENCHMARK_SCENARIOS: ScenarioSpec[] = [
         },
         toolCalls: 3,
         responseBytes: advise.bytes + agents.bytes + radar.bytes,
-        latencyMs: advise.latencyMs + agents.latencyMs + radar.latencyMs,
+        latencyMs,
       };
     },
   },
@@ -636,11 +645,13 @@ const BENCHMARK_SCENARIOS: ScenarioSpec[] = [
       };
     `,
     runTyped: async (client) => {
+      const started = performance.now();
       const [me, radar, quota] = await Promise.all([
         callToolTimed(client, "whoami", {}),
         callToolTimed(client, "sessions_radar", { mode: "sessions", activeOnly: true, limit: 20 }),
         callToolTimed(client, "providers", {}),
       ]);
+      const latencyMs = performance.now() - started;
       assertTypedOk("whoami", me);
       assertTypedOk("sessions_radar", radar);
       assertTypedOk("providers", quota);
@@ -666,7 +677,7 @@ const BENCHMARK_SCENARIOS: ScenarioSpec[] = [
         },
         toolCalls: 3,
         responseBytes: me.bytes + radar.bytes + quota.bytes,
-        latencyMs: me.latencyMs + radar.latencyMs + quota.latencyMs,
+        latencyMs,
       };
     },
   },
@@ -696,12 +707,14 @@ const BENCHMARK_SCENARIOS: ScenarioSpec[] = [
       };
     `,
     runTyped: async (client) => {
+      const started = performance.now();
       const [me, agents, radar, quota] = await Promise.all([
         callToolTimed(client, "whoami", {}),
         callToolTimed(client, "agents_search", { limit: 25 }),
         callToolTimed(client, "sessions_radar", { mode: "sessions", limit: 25 }),
         callToolTimed(client, "providers", {}),
       ]);
+      const latencyMs = performance.now() - started;
       assertTypedOk("whoami", me);
       assertTypedOk("agents_search", agents);
       assertTypedOk("sessions_radar", radar);
@@ -726,7 +739,7 @@ const BENCHMARK_SCENARIOS: ScenarioSpec[] = [
         },
         toolCalls: 4,
         responseBytes: me.bytes + agents.bytes + radar.bytes + quota.bytes,
-        latencyMs: me.latencyMs + agents.latencyMs + radar.latencyMs + quota.latencyMs,
+        latencyMs,
       };
     },
   },
@@ -749,13 +762,24 @@ const BENCHMARK_SCENARIOS: ScenarioSpec[] = [
         grantActions: grantDiff.after.allowedActions,
       };
     `,
-    validateQueryAnswer: (answer) => {
+    validateQueryAnswer: (answer, mode) => {
       if (!answer || typeof answer !== "object") return false;
-      const obj = answer as Record<string, unknown>;
-      return typeof obj.listedCount === "number"
-        && Array.isArray(obj.setChangeFields)
-        && Array.isArray(obj.grantActions)
-        && obj.grantActions.length === 2;
+      const obj = answer as {
+        listedCount?: unknown;
+        setChangeFields?: unknown;
+        grantActions?: unknown;
+      };
+      if (stableNormalize(obj.grantActions) !== stableNormalize(["discover", "request"])) {
+        return false;
+      }
+      if (!Array.isArray(obj.setChangeFields) || obj.setChangeFields.length === 0) {
+        return false;
+      }
+      if (mode === "fixture") {
+        return obj.listedCount === 2
+          && stableNormalize(obj.setChangeFields) === stableNormalize(["cardVisibility", "posture", "scope", "teamId"]);
+      }
+      return typeof obj.listedCount === "number" && obj.listedCount >= 0;
     },
   },
 ];
@@ -780,14 +804,14 @@ export function evaluateScoutQueryKillCriterion(input: {
         aggregates.comparableJoinCount > 0
         && aggregates.warmJoinCallReductionPct >= 50
         && aggregates.queryColdJoinCalls <= aggregates.typedJoinCalls,
-      observed: `${aggregates.warmJoinCallReductionPct}% warm call reduction (${aggregates.typedJoinCalls} typed -> ${aggregates.queryWarmJoinCalls} warm / ${aggregates.queryColdJoinCalls} cold)`,
+      observed: `${round1(aggregates.warmJoinCallReductionPct)}% warm call reduction (${aggregates.typedJoinCalls} typed -> ${aggregates.queryWarmJoinCalls} warm / ${aggregates.queryColdJoinCalls} cold)`,
       threshold: ">= 50% warm reduction and cold <= typed",
     },
     {
       id: "join_payload_reduction",
       description: "Warm scout_query reduces returned model-context payload bytes by at least 35% on multi-source joins.",
       passed: aggregates.comparableJoinCount > 0 && aggregates.warmJoinPayloadReductionPct >= 35,
-      observed: `${aggregates.warmJoinPayloadReductionPct}% warm payload reduction (${aggregates.typedJoinPayloadBytes} B -> ${aggregates.queryWarmJoinPayloadBytes} B)`,
+      observed: `${round1(aggregates.warmJoinPayloadReductionPct)}% warm payload reduction (${aggregates.typedJoinPayloadBytes} B -> ${aggregates.queryWarmJoinPayloadBytes} B)`,
       threshold: ">= 35% warm payload reduction",
     },
     {
@@ -801,7 +825,7 @@ export function evaluateScoutQueryKillCriterion(input: {
       id: "warm_latency_acceptable",
       description: "Median warm scout_query latency overhead vs typed tool calls stays within 150 ms.",
       passed: aggregates.medianWarmLatencyDeltaMs <= 150,
-      observed: `${aggregates.medianWarmLatencyDeltaMs >= 0 ? "+" : ""}${aggregates.medianWarmLatencyDeltaMs} ms`,
+      observed: `${aggregates.medianWarmLatencyDeltaMs >= 0 ? "+" : ""}${round1(aggregates.medianWarmLatencyDeltaMs)} ms`,
       threshold: "<= +150 ms",
     },
   ];
@@ -841,35 +865,40 @@ export async function runScoutQueryBenchmark(
       }
     | undefined;
 
-  if (mode === "fixture") {
-    tempDir = mkdtempSync(join(tmpdir(), "scout-query-bench-"));
-    fixture = {
-      watchStorePath: join(tempDir, "watches.json"),
-      flights: makeFixtureFlights(),
-      addressDeps: makeFixtureAddressDeps(tempDir),
-    };
-  }
-
   try {
+    if (mode === "fixture") {
+      tempDir = mkdtempSync(join(tmpdir(), "scout-query-bench-"));
+      fixture = {
+        watchStorePath: join(tempDir, "watches.json"),
+        flights: makeFixtureFlights(),
+        addressDeps: makeFixtureAddressDeps(tempDir),
+      };
+    }
+
     const [defaultSchema, coordinationSchema, coordinationQuerySchema] = await Promise.all([
       measureProfileSchema("default", mode, env, fixture),
       measureProfileSchema("coordination", mode, env, fixture),
       measureProfileSchema("coordination,query", mode, env, fixture),
     ]);
 
-    const typedConn = await connectBenchmarkClient({ profile: "coordination", mode, env, fixture });
-    const queryConn = await connectBenchmarkClient({ profile: "coordination,query", mode, env, fixture });
+    let typedConn: Awaited<ReturnType<typeof connectBenchmarkClient>> | null = null;
+    let queryConn: Awaited<ReturnType<typeof connectBenchmarkClient>> | null = null;
 
     try {
+      typedConn = await connectBenchmarkClient({ profile: "coordination", mode, env, fixture });
+      queryConn = await connectBenchmarkClient({ profile: "coordination,query", mode, env, fixture });
+
       const scenarios: BenchmarkScenarioResult[] = [];
       const warmLatencyDeltas: number[] = [];
 
       for (const spec of BENCHMARK_SCENARIOS) {
         let typedMeasure: ArmMeasurement | undefined;
         let typedAnswer: unknown;
+        let typedElapsedMs = 0;
         if (spec.runTyped) {
           const typed = await spec.runTyped(typedConn.client);
           typedAnswer = typed.answer;
+          typedElapsedMs = typed.latencyMs;
           typedMeasure = {
             toolCalls: typed.toolCalls,
             responseBytes: typed.responseBytes,
@@ -893,7 +922,7 @@ export async function runScoutQueryBenchmark(
           && coldStruct.ok !== false
           && (spec.runTyped
             ? stableNormalize(coldValue) === stableNormalize(typedAnswer)
-            : (spec.validateQueryAnswer ? spec.validateQueryAnswer(coldValue) : true));
+            : (spec.validateQueryAnswer ? spec.validateQueryAnswer(coldValue, mode) : true));
 
         // Warm query arm: single code execution (schema already known)
         const warmExec = await callToolTimed(queryConn.client, "scout_query", {
@@ -905,14 +934,14 @@ export async function runScoutQueryBenchmark(
           && warmStruct.ok !== false
           && (spec.runTyped
             ? stableNormalize(warmValue) === stableNormalize(typedAnswer)
-            : (spec.validateQueryAnswer ? spec.validateQueryAnswer(warmValue) : true));
+            : (spec.validateQueryAnswer ? spec.validateQueryAnswer(warmValue, mode) : true));
 
         const coldBytes = describeCall.bytes + coldExec.bytes;
         const coldLatencyMs = round1(describeCall.latencyMs + coldExec.latencyMs);
         const warmLatencyMs = round1(warmExec.latencyMs);
 
         if (typedMeasure && spec.isJoin) {
-          warmLatencyDeltas.push(warmLatencyMs - typedMeasure.latencyMs);
+          warmLatencyDeltas.push(warmExec.latencyMs - typedElapsedMs);
         }
 
         scenarios.push({
@@ -940,9 +969,9 @@ export async function runScoutQueryBenchmark(
               ? {}
               : { error: warmExec.isError ? warmExec.text.slice(0, 240) : `mismatch: typed=${stableNormalize(typedAnswer)} query=${stableNormalize(warmValue)}` }),
           },
-          warmCallReductionPct: typedMeasure ? pctReduction(typedMeasure.toolCalls, 1) : null,
-          warmPayloadReductionPct: typedMeasure ? pctReduction(typedMeasure.responseBytes, warmExec.bytes) : null,
-          coldPayloadReductionPct: typedMeasure ? pctReduction(typedMeasure.responseBytes, coldBytes) : null,
+          warmCallReductionPct: typedMeasure ? round1(pctReduction(typedMeasure.toolCalls, 1)) : null,
+          warmPayloadReductionPct: typedMeasure ? round1(pctReduction(typedMeasure.responseBytes, warmExec.bytes)) : null,
+          coldPayloadReductionPct: typedMeasure ? round1(pctReduction(typedMeasure.responseBytes, coldBytes)) : null,
         });
       }
 
@@ -960,10 +989,10 @@ export async function runScoutQueryBenchmark(
         coordination: coordinationSchema,
         coordinationQuery: coordinationQuerySchema,
         querySchemaDeltaBytes: coordinationQuerySchema.visibleSchemaBytes - coordinationSchema.visibleSchemaBytes,
-        coordinationSavingsPct: pctReduction(defaultSchema.visibleSchemaBytes, coordinationSchema.visibleSchemaBytes),
+        coordinationSavingsPct: round1(pctReduction(defaultSchema.visibleSchemaBytes, coordinationSchema.visibleSchemaBytes)),
       };
 
-      const aggregates = {
+      const rawAggregates = {
         comparableJoinCount: comparableJoins.length,
         correctCount,
         totalCount: scenarios.length,
@@ -979,18 +1008,25 @@ export async function runScoutQueryBenchmark(
         medianWarmLatencyDeltaMs: median(warmLatencyDeltas),
       };
 
+      const killCriterion = evaluateScoutQueryKillCriterion({ profiles, aggregates: rawAggregates });
+
       return {
         schema: "scout.query-benchmark/v1",
         mode,
         generatedAt: new Date().toISOString(),
         profiles,
         scenarios,
-        aggregates,
-        killCriterion: evaluateScoutQueryKillCriterion({ profiles, aggregates }),
+        aggregates: {
+          ...rawAggregates,
+          warmJoinCallReductionPct: round1(rawAggregates.warmJoinCallReductionPct),
+          warmJoinPayloadReductionPct: round1(rawAggregates.warmJoinPayloadReductionPct),
+          coldJoinPayloadReductionPct: round1(rawAggregates.coldJoinPayloadReductionPct),
+          medianWarmLatencyDeltaMs: round1(rawAggregates.medianWarmLatencyDeltaMs),
+        },
+        killCriterion,
       };
     } finally {
-      await typedConn.close();
-      await queryConn.close();
+      await Promise.allSettled([typedConn?.close(), queryConn?.close()]);
     }
   } finally {
     if (tempDir) rmSync(tempDir, { recursive: true, force: true });
