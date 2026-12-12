@@ -412,4 +412,91 @@ describe("BrokerA2ADeliveryWorker", () => {
     const badIssSub = submitted.find((s) => s.taskId === "flt_bad_iss");
     expect(badIssSub?.body.state).toBe("TASK_STATE_REJECTED");
   });
+
+  test("H7 regression: reclaimed cancelRequested task cancels queued durable flight without re-dispatching", async () => {
+    const policy: AgentExposurePolicy = {
+      workloadId: WORKLOAD_ID,
+      scope: "team",
+      teamId: "acme",
+      slug: "reviewer",
+      cardVisibility: "members",
+      posture: "read-only",
+      offlineQueue: "hub",
+    };
+    const { runtime, a2aService, recordedInvocations } = makeDeliveryFixture({
+      policy,
+      targetHarness: "codex",
+    });
+
+    runtime.upsertFlight({
+      id: "flight-queued-cancel",
+      invocationId: "inv-queued-cancel",
+      requesterId: "wag:https://id.openscout.app/m/acme:alice",
+      targetAgentId: "reviewer",
+      state: "queued",
+      summary: "Queued",
+      startedAt: Date.now() - 2000,
+      metadata: {
+        a2aEdgeTaskId: "flt_cancel_recover",
+        a2aInboundScope: "team",
+        a2aCallerPrincipalId: "wag:https://id.openscout.app/m/acme:alice",
+        a2aWorkloadId: WORKLOAD_ID,
+      },
+    });
+
+    const reclaimedCancel: A2ABrokerLeasedTask = {
+      taskId: "flt_cancel_recover",
+      workloadId: WORKLOAD_ID,
+      contextId: "ctx_c",
+      callerPrincipalId: "wag:https://id.openscout.app/m/acme:alice",
+      issuer: "https://id.openscout.app/m/acme",
+      subject: "alice",
+      scope: "team",
+      teamId: "acme",
+      posture: "read-only",
+      messageId: "msg_c",
+      text: "Cancel me",
+      untrustedExternalContent: true,
+      leaseToken: "lease_cancel_rec",
+      leaseExpiresAt: new Date(Date.now() + 60_000).toISOString(),
+      attemptCount: 2,
+      cancelRequested: true,
+      state: "TASK_STATE_WORKING",
+      createdAt: new Date().toISOString(),
+      expiresAt: new Date(Date.now() + 3600_000).toISOString(),
+    };
+
+    const submitted: Array<Record<string, unknown>> = [];
+    const worker = createBrokerA2ADeliveryWorker({
+      nodeId: "node-1",
+      brokerUrl: "http://127.0.0.1:43110",
+      hostCredential: async () => ({ token: "osbr_host_token", relayOrigin: "https://mcp.openscout.app" }),
+      listEdgeExposures: () => [{ agentId: "reviewer", policy, updatedAt: new Date().toISOString() }],
+      a2aService,
+      getFlight: (id) => runtime.snapshot().flights[id],
+      findFlightByEdgeTaskId: (edgeTaskId, workloadId, callerPrincipalId) =>
+        Object.values(runtime.snapshot().flights).find(
+          (f) =>
+            f.metadata?.a2aEdgeTaskId === edgeTaskId
+            && f.metadata?.a2aWorkloadId === workloadId
+            && f.metadata?.a2aCallerPrincipalId === callerPrincipalId,
+        ),
+      fetch: (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url.endsWith(A2A_BROKER_LEASE_PATH)) {
+          return Response.json({ tasks: [reclaimedCancel], serverTime: new Date().toISOString() });
+        }
+        if (url.includes("/result")) {
+          submitted.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
+          return Response.json({ ok: true });
+        }
+        return new Response("not found", { status: 404 });
+      }) as unknown as typeof fetch,
+    });
+
+    const outcome = await worker.pollOnce();
+    expect(outcome).toEqual({ leased: 1, completed: 1, rejected: 0 });
+    expect(recordedInvocations).toHaveLength(0);
+    expect(submitted[0]?.state).toBe("TASK_STATE_CANCELED");
+  });
 });
