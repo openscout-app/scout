@@ -49,7 +49,41 @@ async function main() {
   const parsed = parseScoutArgv(process.argv.slice(2));
   if (parsed.versionRequested) {
     if (parsed.helpRequested) {
-      console.log(VERSION_HELP);
+      if (parsed.outputMode === "json") {
+        const version = buildVersionInfo().version;
+        const flags = [
+          { name: "--help", takesValue: false },
+          { name: "-h", takesValue: false },
+          { name: "--json", takesValue: false },
+          { name: "--instance", takesValue: true },
+        ];
+        const summary = "Print the Scout CLI version";
+        const usage = "scout version [options]";
+        const markdown = [
+          `Usage: ${usage}`,
+          "",
+          summary,
+          "",
+          "Flags:",
+          ...flags.map((flag) => `  ${flag.name}${flag.takesValue ? " <value>" : ""}`),
+          "",
+          "Detailed usage and examples: scout version --help",
+        ].join("\n");
+        process.stdout.write(`${JSON.stringify({
+          schemaVersion: 1,
+          version,
+          name: "version",
+          path: ["version"],
+          provider: "builtin",
+          summary,
+          usage,
+          flags,
+          subcommands: {},
+          markdown,
+        })}\n`);
+      } else {
+        console.log(VERSION_HELP);
+      }
       return;
     }
     try {
