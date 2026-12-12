@@ -164,6 +164,72 @@ export async function resolveExecutionIdentity(
   };
 }
 
+export type PureProvidersSnapshotDeps = {
+  env: NodeJS.ProcessEnv;
+  readUsage: (options: { refresh?: boolean }) => Promise<ProviderUsageReport>;
+  now?: number;
+  watchStorePath?: string;
+  identity?: ProviderExecutionIdentity;
+};
+
+/**
+ * Pure read-only snapshot of provider quota balance, peer headroom, and active
+ * session-scoped watches. Never refreshes provider telemetry, never evaluates
+ * or mutates watches, never fires notifications, and never falls back to other
+ * sessions' watches when the caller has no sessionId.
+ */
+export async function readProvidersSnapshot(
+  deps: PureProvidersSnapshotDeps,
+): Promise<ProvidersStatusSnapshot> {
+  const now = deps.now ?? Date.now();
+  const identity = deps.identity ?? await resolveExecutionIdentity(deps.env);
+  const report = await deps.readUsage({ refresh: false });
+  const pools = providerPoolsFromUsageReport(report);
+  const sessionId = identity.sessionId?.trim() || null;
+  const activeWatches = sessionId
+    ? listQuotaWatches({
+      filePath: deps.watchStorePath,
+      ownerSessionId: sessionId,
+      activeOnly: true,
+      now,
+    })
+    : [];
+
+  return buildProvidersStatus({
+    pools,
+    identity,
+    watches: activeWatches,
+    now,
+  });
+}
+
+/**
+ * Pure read-only routing advice for a dispatch role based on current cached
+ * observations. Never refreshes telemetry, evaluates watches, or notifies.
+ */
+export async function readProvidersAdvice(
+  input: {
+    role: OrchestrationRoleId;
+    bias?: OrchestrationRoutingBias;
+  },
+  deps: PureProvidersSnapshotDeps,
+): Promise<ProviderRouteAdvice> {
+  if (!isOrchestrationRoleId(input.role)) {
+    throw new Error(`Invalid role "${input.role}". Valid roles: ${ORCHESTRATION_ROLE_IDS.join(", ")}`);
+  }
+  const now = deps.now ?? Date.now();
+  const identity = deps.identity ?? await resolveExecutionIdentity(deps.env);
+  const report = await deps.readUsage({ refresh: false });
+  const pools = providerPoolsFromUsageReport(report);
+  return adviseProviderRoute({
+    pools,
+    identity,
+    role: input.role,
+    bias: input.bias ?? "balanced",
+    now,
+  });
+}
+
 export async function executeProvidersAction(
   input: ProvidersActionInput,
   deps: ProvidersServiceDependencies,

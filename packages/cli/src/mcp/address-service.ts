@@ -1,7 +1,5 @@
 import { z } from "zod";
 import {
-  A2A_ADMIN_TARGETS_PATH,
-  A2A_ADMIN_TEAMS_PATH,
   A2A_GRANT_ACTIONS,
   buildCanonicalWorkloadA2AUrl,
   buildScopedA2AUrl,
@@ -20,34 +18,25 @@ import {
 import {
   getA2AExposureByWorkloadId,
   getA2AExposureRecord,
-  isMeshBridgeCredentialAudience,
-  meshBridgeCredentialSource,
   readA2AExposureStore,
-  resolveOpenScoutSupportPaths,
   type A2AExposureStoreOptions,
-  type MeshBridgeCredential,
-  type SandboxFunction,
 } from "@openscout/runtime";
 
-export interface AddressCodeServiceDeps {
-  env: NodeJS.ProcessEnv;
+export interface AddressQueryServiceDeps {
   storeOptions?: A2AExposureStoreOptions;
-  hostCredential?: () => Promise<MeshBridgeCredential | null>;
-  fetchImpl?: typeof fetch;
+}
+
+export interface AddressDiffChange {
+  field: string;
+  before: unknown;
+  after: unknown;
 }
 
 const DRY_RUN_PLACEHOLDER_WORKLOAD_ID = "wl_00000000000000000000000000000000";
 
-const addressListInputSchema = z.object({
-  remote: z.boolean().optional(),
-  controlUrl: z.string().trim().min(1).optional(),
-}).strict().optional();
+export const addressListQueryInputSchema = z.object({}).strict().optional();
 
-const addressTeamsInputSchema = z.object({
-  controlUrl: z.string().trim().min(1).optional(),
-}).strict().optional();
-
-const addressPreviewSetInputSchema = z.object({
+export const addressPreviewSetQueryInputSchema = z.object({
   agent: z.string().trim().min(1),
   scope: z.enum(["machine", "owner", "team", "global"]).optional(),
   team: z.string().trim().min(1).optional(),
@@ -63,31 +52,22 @@ const addressPreviewSetInputSchema = z.object({
   localOnly: z.boolean().optional(),
 }).strict();
 
-const addressPreviewUnlistInputSchema = z.object({
+export const addressPreviewUnlistQueryInputSchema = z.object({
   target: z.string().trim().min(1),
   localOnly: z.boolean().optional(),
 }).strict();
 
-const addressPreviewGrantInputSchema = z.object({
+export const addressPreviewGrantQueryInputSchema = z.object({
   target: z.string().trim().min(1),
   principal: z.string().trim().min(1),
-  actions: z.array(z.enum(A2A_GRANT_ACTIONS)).min(1).optional(),
+  actions: z.array(z.enum(A2A_GRANT_ACTIONS)).min(1),
   expiresAt: z.string().trim().min(1).optional(),
 }).strict();
 
-const addressPreviewUngrantInputSchema = z.object({
+export const addressPreviewUngrantQueryInputSchema = z.object({
   target: z.string().trim().min(1),
   principal: z.string().trim().min(1),
 }).strict();
-
-function shellQuote(arg: string): string {
-  if (/^[A-Za-z0-9_./:@=,-]+$/u.test(arg)) return arg;
-  return `'${arg.replace(/'/gu, "'\\''")}'`;
-}
-
-function buildCliCommand(parts: string[]): string {
-  return parts.map(shellQuote).join(" ");
-}
 
 function defaultCardVisibilityForScope(scope: AgentExposureScope): AgentCardVisibility {
   return scope === "team" ? "members" : "private";
@@ -97,93 +77,57 @@ function defaultOfflineQueueForScope(scope: AgentExposureScope): AgentOfflineQue
   return scope === "machine" ? "reject" : "hub";
 }
 
-async function resolveControlPlane(
-  deps: AddressCodeServiceDeps,
-  explicitOrigin?: string,
-): Promise<{ origin: string; token: string }> {
-  const credential = deps.hostCredential
-    ? await deps.hostCredential()
-    : await meshBridgeCredentialSource({
-      supportDirectory: deps.storeOptions?.supportDirectory
-        ?? resolveOpenScoutSupportPaths().supportDirectory,
-    })();
-  if (!credential?.token?.trim()) {
-    throw new Error("No approved host bridge credential found. Run `scout mesh bridge connect` first.");
+function diffPolicyFields(
+  before: AgentExposurePolicy | null,
+  after: AgentExposurePolicy | null,
+): AddressDiffChange[] {
+  const keys = new Set<string>([
+    ...Object.keys(before ?? {}),
+    ...Object.keys(after ?? {}),
+  ]);
+  const changes: AddressDiffChange[] = [];
+  for (const field of [...keys].sort()) {
+    const prev = before ? (before as unknown as Record<string, unknown>)[field] : undefined;
+    const next = after ? (after as unknown as Record<string, unknown>)[field] : undefined;
+    if (JSON.stringify(prev) !== JSON.stringify(next)) {
+      changes.push({
+        field,
+        before: prev ?? null,
+        after: next ?? null,
+      });
+    }
   }
-  const rawOrigin =
-    explicitOrigin?.trim()
-    || deps.env.OPENSCOUT_A2A_CONTROL_URL?.trim()
-    || credential.relayOrigin;
-  let parsedOrigin: URL;
-  let parsedRelay: URL;
-  try {
-    parsedOrigin = new URL(rawOrigin);
-    parsedRelay = new URL(credential.relayOrigin);
-  } catch {
-    throw new Error(`Invalid control origin '${rawOrigin}'.`);
-  }
-  if (parsedOrigin.pathname !== "/" && parsedOrigin.pathname !== "") {
-    throw new Error(`Control origin '${rawOrigin}' must be a canonical origin without a path.`);
-  }
-  if (!isMeshBridgeCredentialAudience(parsedRelay, parsedOrigin)) {
-    throw new Error(
-      `Control origin '${parsedOrigin.origin}' is outside your host bridge credential's approved audience ('${parsedRelay.origin}').`,
-    );
-  }
-  return { origin: parsedOrigin.origin, token: credential.token };
-}
-
-async function callControlGet<T = Record<string, unknown>>(
-  endpoint: { origin: string; token: string },
-  path: string,
-  fetchImpl: typeof fetch = fetch,
-): Promise<T> {
-  const response = await fetchImpl(`${endpoint.origin}${path}`, {
-    method: "GET",
-    redirect: "error",
-    signal: AbortSignal.timeout(15_000),
-    headers: { authorization: `Bearer ${endpoint.token}` },
-  });
-  let parsed: Record<string, unknown> = {};
-  try {
-    parsed = (await response.json()) as Record<string, unknown>;
-  } catch {
-    parsed = {};
-  }
-  if (!response.ok) {
-    const detail = typeof parsed.error === "string"
-      ? `${parsed.error}${typeof parsed.detail === "string" ? `: ${parsed.detail}` : ""}`
-      : `HTTP ${response.status}`;
-    throw new Error(`Edge control API rejected GET ${path}: ${detail}`);
-  }
-  return parsed as T;
+  return changes;
 }
 
 function resolveWorkloadTarget(
   target: string,
   storeOptions?: A2AExposureStoreOptions,
-): { workloadId: string; agentId?: string } {
+): { workloadId: string; agentId?: string; existingPolicy: AgentExposurePolicy | null } {
   const trimmed = target.trim();
   if (!trimmed) throw new Error("An agent id or wl_... workload id is required.");
   if (isValidWorkloadId(trimmed)) {
     const local = getA2AExposureByWorkloadId(trimmed, storeOptions);
-    return { workloadId: trimmed, ...(local ? { agentId: local.agentId } : {}) };
+    return {
+      workloadId: trimmed,
+      ...(local ? { agentId: local.agentId } : {}),
+      existingPolicy: local?.policy ?? null,
+    };
   }
   const local = getA2AExposureRecord(trimmed, storeOptions);
   if (!local) {
     throw new Error(`No local A2A address found for agent '${trimmed}'. Pass a wl_... workload id or list the agent first.`);
   }
-  return { workloadId: local.policy.workloadId, agentId: local.agentId };
+  return {
+    workloadId: local.policy.workloadId,
+    agentId: local.agentId,
+    existingPolicy: local.policy,
+  };
 }
 
-export function createAddressCodeBindings(
-  deps: AddressCodeServiceDeps,
-): Record<string, SandboxFunction> {
-  const fetchImpl = deps.fetchImpl ?? fetch;
-
+export function createAddressQueryService(deps: AddressQueryServiceDeps = {}) {
   return {
-    list: async (rawOpts?: unknown) => {
-      const opts = addressListInputSchema.parse(rawOpts);
+    list: async () => {
       const local = Object.values(readA2AExposureStore(deps.storeOptions)).map((record) => ({
         agentId: record.agentId,
         workloadId: record.policy.workloadId,
@@ -197,20 +141,10 @@ export function createAddressCodeBindings(
           : null,
         updatedAt: record.updatedAt,
       }));
-      if (!opts?.remote) return { local };
-      const endpoint = await resolveControlPlane(deps, opts.controlUrl);
-      const remote = await callControlGet(endpoint, A2A_ADMIN_TARGETS_PATH, fetchImpl);
-      return { local, remote };
+      return { local };
     },
 
-    teams: async (rawOpts?: unknown) => {
-      const opts = addressTeamsInputSchema.parse(rawOpts);
-      const endpoint = await resolveControlPlane(deps, opts?.controlUrl);
-      return callControlGet(endpoint, A2A_ADMIN_TEAMS_PATH, fetchImpl);
-    },
-
-    previewSet: async (rawOpts?: unknown) => {
-      const opts = addressPreviewSetInputSchema.parse(rawOpts ?? {});
+    previewSet: async (opts: z.infer<typeof addressPreviewSetQueryInputSchema>) => {
       const existing = getA2AExposureRecord(opts.agent, deps.storeOptions);
       const scope = (opts.scope ?? existing?.policy.scope) as AgentExposureScope | undefined;
       if (!scope) {
@@ -254,96 +188,78 @@ export function createAddressCodeBindings(
         );
       }
 
-      const cliParts = ["scout", "address", "set", opts.agent, "--scope", policy.scope];
-      if (policy.teamId) cliParts.push("--team", policy.teamId);
-      if (policy.ownerHandle) cliParts.push("--owner", policy.ownerHandle);
-      if (policy.node) cliParts.push("--node", policy.node);
-      if (opts.slug) cliParts.push("--slug", opts.slug);
-      cliParts.push("--posture", policy.posture);
-      if (opts.card) cliParts.push("--card", opts.card);
-      if (opts.offlineQueue) cliParts.push("--offline-queue", opts.offlineQueue);
-      for (const issuer of opts.issuers ?? []) cliParts.push("--issuer", issuer);
-      for (const subject of opts.subjects ?? []) cliParts.push("--subject", subject);
-      if (opts.maxTtlSeconds !== undefined) cliParts.push("--max-ttl", String(opts.maxTtlSeconds));
-      if (opts.localOnly) cliParts.push("--local-only");
-
+      const before = existing?.policy ?? null;
       return {
-        dryRun: true,
+        dryRun: true as const,
+        requiresApproval: true as const,
+        action: "set" as const,
         agentId: opts.agent,
-        policy,
+        workloadId: policy.workloadId,
+        before,
+        after: policy,
+        changes: diffPolicyFields(before, policy),
         canonicalUrl: buildScopedA2AUrl(policy),
         workloadUrl: isEdgeRoutableScope(policy.scope)
           ? buildCanonicalWorkloadA2AUrl(policy.workloadId)
           : null,
         edgeSync: opts.localOnly
-          ? "skipped"
-          : isEdgeRoutableScope(policy.scope) ? "upsert" : "revoke",
-        cliCommand: buildCliCommand(cliParts),
+          ? ("skipped" as const)
+          : isEdgeRoutableScope(policy.scope) ? ("upsert" as const) : ("revoke" as const),
       };
     },
 
-    previewUnlist: async (rawOpts?: unknown) => {
-      const opts = typeof rawOpts === "string"
-        ? { target: rawOpts.trim(), localOnly: false }
-        : addressPreviewUnlistInputSchema.parse(rawOpts ?? {});
+    previewUnlist: async (opts: z.infer<typeof addressPreviewUnlistQueryInputSchema>) => {
       const target = resolveWorkloadTarget(opts.target, deps.storeOptions);
-      const cliParts = ["scout", "address", "unlist", target.agentId ?? target.workloadId];
-      if (opts.localOnly) cliParts.push("--local-only");
       return {
-        dryRun: true,
-        action: "unlist",
-        ...target,
-        cliCommand: buildCliCommand(cliParts),
+        dryRun: true as const,
+        requiresApproval: true as const,
+        action: "unlist" as const,
+        workloadId: target.workloadId,
+        ...(target.agentId ? { agentId: target.agentId } : {}),
+        before: target.existingPolicy,
+        after: null,
+        changes: diffPolicyFields(target.existingPolicy, null),
+        edgeSync: opts.localOnly ? ("skipped" as const) : ("revoke" as const),
       };
     },
 
-    previewGrant: async (rawOpts?: unknown) => {
-      const opts = addressPreviewGrantInputSchema.parse(rawOpts ?? {});
+    previewGrant: async (opts: z.infer<typeof addressPreviewGrantQueryInputSchema>) => {
       const target = resolveWorkloadTarget(opts.target, deps.storeOptions);
-      const actions: A2AGrantAction[] = opts.actions
-        ? opts.actions.filter((action, index, all) => isValidA2AGrantAction(action) && all.indexOf(action) === index)
-        : [...A2A_GRANT_ACTIONS];
+      const actions: A2AGrantAction[] = opts.actions.filter(
+        (action, index, all) => isValidA2AGrantAction(action) && all.indexOf(action) === index,
+      );
       const grant: A2AAdminGrantUpsertRequest = {
         principalId: opts.principal,
         allowedActions: actions,
         ...(opts.expiresAt ? { expiresAt: opts.expiresAt } : {}),
       };
-      const cliParts = [
-        "scout",
-        "address",
-        "grant",
-        target.agentId ?? target.workloadId,
-        "--principal",
-        grant.principalId,
-        "--actions",
-        grant.allowedActions.join(","),
-      ];
-      if (grant.expiresAt) cliParts.push("--expires-at", grant.expiresAt);
       return {
-        dryRun: true,
-        action: "grant",
-        ...target,
-        grant,
-        cliCommand: buildCliCommand(cliParts),
+        dryRun: true as const,
+        requiresApproval: true as const,
+        action: "grant" as const,
+        workloadId: target.workloadId,
+        ...(target.agentId ? { agentId: target.agentId } : {}),
+        before: null,
+        after: grant,
+        changes: [
+          { field: "principalId", before: null, after: grant.principalId },
+          { field: "allowedActions", before: null, after: grant.allowedActions },
+          ...(grant.expiresAt ? [{ field: "expiresAt", before: null, after: grant.expiresAt }] : []),
+        ],
       };
     },
 
-    previewUngrant: async (rawOpts?: unknown) => {
-      const opts = addressPreviewUngrantInputSchema.parse(rawOpts ?? {});
+    previewUngrant: async (opts: z.infer<typeof addressPreviewUngrantQueryInputSchema>) => {
       const target = resolveWorkloadTarget(opts.target, deps.storeOptions);
       return {
-        dryRun: true,
-        action: "ungrant",
-        ...target,
-        principalId: opts.principal,
-        cliCommand: buildCliCommand([
-          "scout",
-          "address",
-          "ungrant",
-          target.agentId ?? target.workloadId,
-          "--principal",
-          opts.principal,
-        ]),
+        dryRun: true as const,
+        requiresApproval: true as const,
+        action: "ungrant" as const,
+        workloadId: target.workloadId,
+        ...(target.agentId ? { agentId: target.agentId } : {}),
+        before: { principalId: opts.principal },
+        after: null,
+        changes: [{ field: "principalId", before: opts.principal, after: null }],
       };
     },
   };

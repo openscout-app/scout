@@ -1,233 +1,226 @@
+import { z, ZodError } from "zod";
 import {
   DEFAULT_SANDBOX_RETURN_BYTES,
   runSandboxedFunction,
   type SandboxFunction,
-  type SandboxRun,
 } from "@openscout/runtime";
 import { A2A_GRANT_ACTIONS, ORCHESTRATION_ROLE_IDS } from "@openscout/protocol";
 
-export const SCOUT_CODE_DESCRIBE_SECTIONS = ["all", "providers", "ask", "address"] as const;
-export type ScoutCodeDescribeSection = (typeof SCOUT_CODE_DESCRIBE_SECTIONS)[number];
-type ScoutCodeModuleSection = Exclude<ScoutCodeDescribeSection, "all">;
+export const SCOUT_QUERY_DESCRIBE_SECTIONS = ["all", "core", "providers", "address"] as const;
+export type ScoutQueryDescribeSection = (typeof SCOUT_QUERY_DESCRIBE_SECTIONS)[number];
+export type ScoutQueryOperationSection = Exclude<ScoutQueryDescribeSection, "all">;
 
-interface ScoutCodeModuleSpec {
-  readonly section: ScoutCodeModuleSection;
-  readonly rootType: string;
-  readonly dts: string;
+export interface ScoutQueryOperation<TInput = unknown, TOutput = unknown> {
+  readonly id: string;
+  readonly section: ScoutQueryOperationSection;
+  readonly namespace?: string;
+  readonly methodName: string;
+  readonly methodDts: string;
+  readonly inputSchema: z.ZodType<TInput>;
+  readonly execute: (input: TInput) => Promise<TOutput>;
 }
 
-const DEFAULT_CODE_MODE_TIMEOUT_MS = 30_000;
-const MIN_CODE_MODE_TIMEOUT_MS = 1_000;
-const MAX_CODE_MODE_TIMEOUT_MS = 120_000;
-const DEFAULT_CODE_MODE_SLICE_MS = 150;
-const DEFAULT_CODE_MODE_HOST_CALLS = 25;
-
-const PROVIDERS_DTS = `
-type OrchestrationRoleId = ${ORCHESTRATION_ROLE_IDS.map((role) => JSON.stringify(role)).join(" | ")};
-type RoutingBias = "capability" | "balanced" | "quota";
-
-interface ScoutProvidersApi {
-  /** Self quota balance, quiet posture (expansive | steady | surgical | conserve | null), peer headroom, and active watches. */
-  status(opts?: { refresh?: boolean }): Promise<{
-    schema: "scout.providers-status/v1";
-    self: {
-      resolution: "resolved" | "unresolved" | "ambiguous";
-      providerId: string | null;
-      poolId: string | null;
-      availability: string;
-      pacing: string;
-      confidence: "fresh" | "stale" | "unknown";
-      posture: "expansive" | "steady" | "surgical" | "conserve" | null;
-      postureSummary: string;
-      minimumRemainingPercent: number | null;
-      bindingWindow: string | null;
-      nextResetIn: string;
-      reason: string;
-    };
-    peers: Array<{ providerId: string; label: string; posture: string | null; minimumRemainingPercent: number | null; bindingWindow: string | null; nextResetIn: string; independentCapacityProven: boolean }>;
-    watches: Array<{ id: string; providerId: string; when: { remainingBelow: number }; note: string; status: string }>;
-  }>;
-
-  /** Compare self vs peer models for a dispatch role using model taste + live pacing. */
-  advise(opts: { role: OrchestrationRoleId; bias?: RoutingBias; refresh?: boolean }): Promise<{
-    schema: "scout.provider-advice/v1";
-    role: OrchestrationRoleId;
-    bias: RoutingBias;
-    recommendation: "stay" | "delegate" | "insufficient_evidence";
-    rationale: string;
-    selfScore: number | null;
-    scoreDelta: number | null;
-    posture: "expansive" | "steady" | "surgical" | "conserve" | null;
-    bestAlternative: { label: string; route: { providerId: string; harness: string; model: string; effort?: string; profile?: string }; score: number; posture: string | null; rationale: string } | null;
-  }>;
-
-  /** Register a durable one-shot self-scoped guardrail watch. Fires immediately if already below threshold. */
-  watch(opts: { remainingBelow: number; note: string; ttlMinutes?: number }): Promise<{
-    registered: boolean;
-    watch?: { id: string; status: string; providerId: string; when: { remainingBelow: number }; note: string };
-    immediateBreach?: { watchId: string; observedRemainingPercent: number; bindingWindow: string; quotedNote: string; origin: "agent_quota_watch" } | null;
-    error?: string;
-  }>;
-
-  /** Cancel an active quota watch by id. */
-  unwatch(id: string): Promise<{ cancelled: boolean; reason?: string }>;
+export interface ScoutQueryRunResult {
+  ok: boolean;
+  value?: unknown;
+  error?: string;
+  operation?: string;
+  field?: string;
+  retryable: boolean;
+  truncated: boolean;
+  logs: string[];
 }
-`.trim();
 
-const ASK_DTS = `
-interface ScoutAskApi {
-  /** Delegate a task to another agent, harness/model, launch profile, crew role, or remote mesh host. */
-  ask(input: {
-    body: string;
-    to?: string;
-    projectPath?: string;
-    harness?: string;
-    model?: string;
-    reasoningEffort?: string;
-    profile?: string;
-    role?: string;
-    on?: string;
-    replyMode?: "inline" | "notify" | "none";
-    timeoutSeconds?: number;
-  }): Promise<Record<string, unknown>>;
+const QUERY_ERROR_PREFIX = "__SCOUT_QUERY_ERR__:";
+const DEFAULT_QUERY_TIMEOUT_MS = 15_000;
+const MIN_QUERY_TIMEOUT_MS = 1_000;
+const MAX_QUERY_TIMEOUT_MS = 60_000;
+const DEFAULT_QUERY_SLICE_MS = 150;
+const DEFAULT_QUERY_HOST_CALLS = 25;
 
-  /** Bounded wait for a previously-dispatched Scout flight or invocation id. */
-  wait(input: { flightId: string; timeoutSeconds?: number }): Promise<Record<string, unknown>>;
+const SECTION_TYPE_DEFS: Record<ScoutQueryOperationSection, string> = {
+  core: "",
+  providers: [
+    `type OrchestrationRoleId = ${ORCHESTRATION_ROLE_IDS.map((role) => JSON.stringify(role)).join(" | ")};`,
+    `type RoutingBias = "capability" | "balanced" | "quota";`,
+  ].join("\n"),
+  address: [
+    `type AddressScope = "machine" | "owner" | "team" | "global";`,
+    `type AddressPosture = "read-only" | "sandboxed" | "approve-on-effect" | "auto";`,
+    `type AddressGrantAction = ${A2A_GRANT_ACTIONS.map((action) => JSON.stringify(action)).join(" | ")};`,
+    `interface AddressDiffChange { field: string; before: unknown; after: unknown; }`,
+  ].join("\n"),
+};
 
-  /** Search live Scout agents and mesh machines. */
-  agents(input?: { query?: string; limit?: number }): Promise<Record<string, unknown>>;
-
-  /** Inspect current Scout sender identity, detected harness, and broker URL. */
-  whoami(): Promise<Record<string, unknown>>;
+function encodeOperationError(payload: {
+  operation: string;
+  field?: string;
+  retryable: boolean;
+  message: string;
+}): Error {
+  return new Error(`${QUERY_ERROR_PREFIX}${JSON.stringify(payload)}`);
 }
-`.trim();
 
-const ADDRESS_DTS = `
-type AddressScope = "machine" | "owner" | "team" | "global";
-type AddressPosture = "read-only" | "sandboxed" | "approve-on-effect" | "auto";
-type AddressGrantAction = ${A2A_GRANT_ACTIONS.map((action) => JSON.stringify(action)).join(" | ")};
-
-interface ScoutAddressApi {
-  /** List local scoped A2A addresses (and optionally remote targets listed on a2a.openscout.app). */
-  list(opts?: { remote?: boolean; controlUrl?: string }): Promise<{
-    local: Array<{
-      agentId: string;
-      workloadId: string;
-      scope: AddressScope;
-      posture: AddressPosture;
-      cardVisibility: "private" | "members" | "public";
-      offlineQueue: "hub" | "reject";
-      canonicalUrl: string | null;
-      workloadUrl: string | null;
-      updatedAt: number;
-    }>;
-    remote?: Record<string, unknown>;
-  }>;
-
-  /** List remote A2A teams configured on the edge control plane. */
-  teams(opts?: { controlUrl?: string }): Promise<Record<string, unknown>>;
-
-  /** Dry-run preview for listing or updating an agent's scoped A2A address. Never mutates state; returns a validated policy and exact \`scout address\` CLI command. */
-  previewSet(opts: {
-    agent: string;
-    scope?: AddressScope;
-    team?: string;
-    owner?: string;
-    node?: string;
-    slug?: string;
-    posture?: AddressPosture;
-    card?: "private" | "members" | "public";
-    offlineQueue?: "hub" | "reject";
-    issuers?: string[];
-    subjects?: string[];
-    maxTtlSeconds?: number;
-    localOnly?: boolean;
-  }): Promise<{
-    dryRun: true;
-    agentId: string;
-    policy: Record<string, unknown>;
-    canonicalUrl: string | null;
-    workloadUrl: string | null;
-    edgeSync: "upsert" | "revoke" | "skipped";
-    cliCommand: string;
-  }>;
-
-  /** Dry-run preview for unlisting an agent from a2a.openscout.app. Never mutates state. */
-  previewUnlist(target: string | { target: string; localOnly?: boolean }): Promise<{
-    dryRun: true;
-    action: "unlist";
-    workloadId: string;
-    agentId?: string;
-    cliCommand: string;
-  }>;
-
-  /** Dry-run preview for granting a principal access to a listed A2A address. Never mutates state. */
-  previewGrant(opts: {
-    target: string;
-    principal: string;
-    actions?: AddressGrantAction[];
-    expiresAt?: string;
-  }): Promise<{
-    dryRun: true;
-    action: "grant";
-    workloadId: string;
-    agentId?: string;
-    grant: { principalId: string; allowedActions: AddressGrantAction[]; expiresAt?: string };
-    cliCommand: string;
-  }>;
-
-  /** Dry-run preview for revoking a principal's grant on a listed A2A address. Never mutates state. */
-  previewUngrant(opts: { target: string; principal: string }): Promise<{
-    dryRun: true;
-    action: "ungrant";
-    workloadId: string;
-    agentId?: string;
-    principalId: string;
-    cliCommand: string;
-  }>;
-}
-`.trim();
-
-const SCOUT_CODE_MODULES: readonly ScoutCodeModuleSpec[] = [
-  { section: "providers", rootType: "{ providers: ScoutProvidersApi }", dts: PROVIDERS_DTS },
-  { section: "ask", rootType: "ScoutAskApi", dts: ASK_DTS },
-  { section: "address", rootType: "{ address: ScoutAddressApi }", dts: ADDRESS_DTS },
-];
-
-export function namespaceCodeBindings(
-  namespace: string,
-  handlers: Record<string, SandboxFunction>,
-): Record<string, SandboxFunction> {
-  const out: Record<string, SandboxFunction> = {};
-  for (const [key, fn] of Object.entries(handlers)) {
-    out[`${namespace}.${key}`] = fn;
+function decodeOperationError(raw: string): {
+  error: string;
+  operation?: string;
+  field?: string;
+  retryable: boolean;
+  truncated: boolean;
+} {
+  const markerIndex = raw.indexOf(QUERY_ERROR_PREFIX);
+  if (markerIndex !== -1) {
+    const jsonSlice = raw.slice(markerIndex + QUERY_ERROR_PREFIX.length).trim();
+    const firstLine = jsonSlice.split(/\r?\n/u, 1)[0] ?? jsonSlice;
+    try {
+      const parsed = JSON.parse(firstLine) as {
+        operation?: string;
+        field?: string;
+        retryable?: boolean;
+        message?: string;
+      };
+      return {
+        error: parsed.message || raw,
+        ...(parsed.operation ? { operation: parsed.operation } : {}),
+        ...(parsed.field ? { field: parsed.field } : {}),
+        retryable: Boolean(parsed.retryable),
+        truncated: false,
+      };
+    } catch {
+      // Fall through to raw message classification.
+    }
   }
-  return out;
+
+  const lower = raw.toLowerCase();
+  const truncated = lower.includes("return value exceeds") || lower.includes("maxreturnbytes") || lower.includes("65536");
+  const timedOut = lower.includes("timed out") || lower.includes("timeout");
+  return {
+    error: raw,
+    retryable: timedOut,
+    truncated,
+  };
 }
 
-export function describeScoutCodeApi(section: ScoutCodeDescribeSection = "all"): string {
+function extractZodField(err: ZodError): { field?: string; message: string } {
+  const issue = err.issues[0];
+  if (!issue) return { message: err.message };
+  if (issue.code === "unrecognized_keys" && issue.keys.length > 0) {
+    return {
+      field: issue.keys[0],
+      message: `Unrecognized option "${issue.keys[0]}".`,
+    };
+  }
+  const path = issue.path.length > 0 ? issue.path.join(".") : undefined;
+  return {
+    ...(path ? { field: path } : {}),
+    message: path ? `${path}: ${issue.message}` : issue.message,
+  };
+}
+
+/**
+ * Compile one operation registry into QuickJS sandbox bindings. Every call is
+ * validated against its strict Zod schema before executing.
+ */
+export function buildScoutQueryBindings(
+  operations: readonly ScoutQueryOperation<any, any>[],
+): Record<string, SandboxFunction> {
+  const bindings: Record<string, SandboxFunction> = {};
+  for (const op of operations) {
+    const bindingKey = op.namespace ? `${op.namespace}.${op.methodName}` : op.methodName;
+    bindings[bindingKey] = async (...args: unknown[]) => {
+      if (args.length > 1) {
+        throw encodeOperationError({
+          operation: op.id,
+          retryable: false,
+          message: `${op.id} accepts at most one argument object.`,
+        });
+      }
+      const parsed = op.inputSchema.safeParse(args[0]);
+      if (!parsed.success) {
+        const detail = extractZodField(parsed.error);
+        throw encodeOperationError({
+          operation: op.id,
+          ...(detail.field ? { field: detail.field } : {}),
+          retryable: false,
+          message: `${op.id} invalid input: ${detail.message}`,
+        });
+      }
+      try {
+        return await op.execute(parsed.data);
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        throw encodeOperationError({
+          operation: op.id,
+          retryable: false,
+          message,
+        });
+      }
+    };
+  }
+  return bindings;
+}
+
+/**
+ * Generate the TypeScript declaration strictly from the operations actually
+ * registered for this server — guaranteeing 1:1 parity between describe and
+ * runtime bindings.
+ */
+export function describeScoutQueryApi(
+  section: ScoutQueryDescribeSection,
+  operations: readonly ScoutQueryOperation<any, any>[],
+): string {
+  const selected = section === "all"
+    ? operations
+    : operations.filter((op) => op.section === section);
+
   const header = [
-    "// Scout Code Mode (QuickJS WASM sandbox — no filesystem, network, process, or imports).",
+    "// Scout Query (QuickJS WASM — strictly read-only, local metadata + dry-run previews only).",
+    "// Session-pinned identity; no filesystem, network, process, imports, or write verbs.",
     "// Write an async snippet body (auto-wrapped) OR `export default async ({ scout }) => ...`.",
     "// Return any JSON value (<= 64 KB) or use console.log(...).",
   ].join("\n");
 
-  const selected = section === "all"
-    ? SCOUT_CODE_MODULES
-    : SCOUT_CODE_MODULES.filter((mod) => mod.section === section);
-  const rootDecl = `declare const scout: ${selected.map((mod) => mod.rootType).join(" & ")};`;
+  const activeSections = new Set<ScoutQueryOperationSection>(selected.map((op) => op.section));
+  const typeBlocks = [...activeSections]
+    .map((sec) => SECTION_TYPE_DEFS[sec])
+    .filter(Boolean);
 
-  return [header, ...selected.map((mod) => mod.dts), rootDecl].join("\n\n");
+  const rootMethods: string[] = [];
+  const namespaced = new Map<string, string[]>();
+  for (const op of selected) {
+    if (op.namespace) {
+      const list = namespaced.get(op.namespace) ?? [];
+      list.push(`  ${op.methodDts}`);
+      namespaced.set(op.namespace, list);
+    } else {
+      rootMethods.push(`  ${op.methodDts}`);
+    }
+  }
+
+  const ifaceBlocks: string[] = [];
+  const rootParts: string[] = [];
+
+  if (rootMethods.length > 0) {
+    ifaceBlocks.push(`interface ScoutQueryCoreApi {\n${rootMethods.join("\n\n")}\n}`);
+    rootParts.push("ScoutQueryCoreApi");
+  }
+
+  for (const [ns, methods] of namespaced.entries()) {
+    const ifaceName = `ScoutQuery${ns[0]!.toUpperCase()}${ns.slice(1)}Api`;
+    ifaceBlocks.push(`interface ${ifaceName} {\n${methods.join("\n\n")}\n}`);
+    rootParts.push(`{ ${ns}: ${ifaceName} }`);
+  }
+
+  const rootDecl = rootParts.length > 0
+    ? `declare const scout: ${rootParts.join(" & ")};`
+    : "declare const scout: Record<string, never>;";
+
+  return [header, ...typeBlocks, ...ifaceBlocks, rootDecl].join("\n\n");
 }
 
 const HAS_EXPORT_DEFAULT = /(?:^|[\r\n;])\s*export\s+default\b/u;
 
-/**
- * Wrap a bare async snippet in an ES module default export so agents can write
- * either concise bodies (`const s = await scout.providers.status(); return s;`)
- * or full modules (`export default async ({ scout }) => ...`).
- */
-export function wrapCodeModeSnippet(code: string): string {
+export function wrapQuerySnippet(code: string): string {
   const trimmed = code.trim();
   if (!trimmed) {
     throw new Error("code must be a non-empty JavaScript snippet or ES module");
@@ -238,32 +231,54 @@ export function wrapCodeModeSnippet(code: string): string {
   return `export default async function ({ scout, data }) {\n${trimmed}\n}`;
 }
 
-export async function runScoutCodeMode(input: {
+export async function runScoutQuery(input: {
   code: string;
-  scout: Record<string, SandboxFunction>;
+  operations: readonly ScoutQueryOperation<any, any>[];
   data?: Record<string, unknown>;
   timeoutMs?: number;
   maxReturnBytes?: number;
   hostCalls?: number;
   workerUrl?: URL;
-}): Promise<SandboxRun> {
-  const wrapped = wrapCodeModeSnippet(input.code);
-  const requestedTimeout = input.timeoutMs ?? DEFAULT_CODE_MODE_TIMEOUT_MS;
+}): Promise<ScoutQueryRunResult> {
+  const wrapped = wrapQuerySnippet(input.code);
+  const requestedTimeout = input.timeoutMs ?? DEFAULT_QUERY_TIMEOUT_MS;
   const timeoutMs = Math.min(
-    MAX_CODE_MODE_TIMEOUT_MS,
-    Math.max(MIN_CODE_MODE_TIMEOUT_MS, Math.round(requestedTimeout)),
+    MAX_QUERY_TIMEOUT_MS,
+    Math.max(MIN_QUERY_TIMEOUT_MS, Math.round(requestedTimeout)),
   );
-  return runSandboxedFunction({
+  const bindings = buildScoutQueryBindings(input.operations);
+  const run = await runSandboxedFunction({
     code: wrapped,
     data: input.data ?? {},
-    scout: input.scout,
+    scout: bindings,
     captureReturnValue: true,
     maxReturnBytes: input.maxReturnBytes ?? DEFAULT_SANDBOX_RETURN_BYTES,
+    workerUrl: input.workerUrl,
     limits: {
       timeoutMs,
-      sliceMs: DEFAULT_CODE_MODE_SLICE_MS,
-      hostCalls: input.hostCalls ?? DEFAULT_CODE_MODE_HOST_CALLS,
+      sliceMs: DEFAULT_QUERY_SLICE_MS,
+      hostCalls: input.hostCalls ?? DEFAULT_QUERY_HOST_CALLS,
     },
-    workerUrl: input.workerUrl,
   });
+
+  if (!run.ok) {
+    const decoded = decodeOperationError(run.error ?? "scout_query failed");
+    return {
+      ok: false,
+      error: decoded.error,
+      ...(decoded.operation ? { operation: decoded.operation } : {}),
+      ...(decoded.field ? { field: decoded.field } : {}),
+      retryable: decoded.retryable,
+      truncated: decoded.truncated,
+      logs: run.logs,
+    };
+  }
+
+  return {
+    ok: true,
+    value: run.value,
+    retryable: false,
+    truncated: false,
+    logs: run.logs,
+  };
 }

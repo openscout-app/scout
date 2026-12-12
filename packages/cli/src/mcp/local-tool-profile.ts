@@ -24,6 +24,8 @@ export const LOCAL_MCP_TOOL_GROUPS = {
   operator: ["decision_read", "post"],
   // The Vercel Board integration's viewer (`packages/board-app`). Not Scout's board.
   board: buildBoardTools().map(tool => tool.name),
+  // Opt-in read-only JavaScript metadata query sandbox (`scout_query`).
+  query: ["scout_query"],
   apps: [
     "scout_artifacts",
   ],
