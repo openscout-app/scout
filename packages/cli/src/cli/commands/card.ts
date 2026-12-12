@@ -6,6 +6,7 @@ import { resolveLocalAgentByName, resolveLocalAgentIdentity, SUPPORTED_LOCAL_AGE
 import type { ScoutCommandContext } from "../context.ts";
 import { defaultScoutContextDirectory } from "../context.ts";
 import { ScoutCliError } from "../errors.ts";
+import { hasHelpFlagBeforeSeparator } from "../help-flag.ts";
 import { parseCardCreateCommandOptions } from "../options.ts";
 import { cleanupScoutAgentCards, createScoutAgentCard, retireScoutAgentCard, updateScoutAgentCard } from "../../lib/core/agents/service.ts";
 import { parseScoutLocalHarness, resolveScoutAgentName } from "../../lib/core/broker/service.ts";
@@ -176,7 +177,7 @@ export async function runCardCommand(context: ScoutCommandContext, args: string[
     return;
   }
   if (subcommand === "update") {
-    if (args.slice(1).some((arg) => HELP_FLAGS.has(arg))) {
+    if (hasHelpFlagBeforeSeparator(args.slice(1)) || args[1] === "help") {
       context.output.writeText(renderCardCommandHelp());
       return;
     }
@@ -199,7 +200,7 @@ export async function runCardCommand(context: ScoutCommandContext, args: string[
     return;
   }
   if (subcommand === "retire" || subcommand === "delete" || subcommand === "remove") {
-    if (args.slice(1).some((arg) => HELP_FLAGS.has(arg))) {
+    if (hasHelpFlagBeforeSeparator(args.slice(1)) || args[1] === "help") {
       context.output.writeText(renderCardCommandHelp());
       return;
     }
@@ -213,7 +214,7 @@ export async function runCardCommand(context: ScoutCommandContext, args: string[
     return;
   }
   if (subcommand === "cleanup" || subcommand === "prune") {
-    if (args.slice(1).some((arg) => HELP_FLAGS.has(arg))) {
+    if (hasHelpFlagBeforeSeparator(args.slice(1)) || args[1] === "help") {
       context.output.writeText(renderCardCommandHelp());
       return;
     }
@@ -235,7 +236,7 @@ export async function runCardCommand(context: ScoutCommandContext, args: string[
   if (subcommand !== "create") {
     throw new ScoutCliError(renderCardCommandHelp());
   }
-  if (args.slice(1).some((arg) => HELP_FLAGS.has(arg))) {
+  if (hasHelpFlagBeforeSeparator(args.slice(1)) || args[1] === "help") {
     context.output.writeText(renderCardCommandHelp());
     return;
   }

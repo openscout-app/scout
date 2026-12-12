@@ -1,5 +1,6 @@
 import type { ScoutCommandContext } from "../context.ts";
 import { defaultScoutContextDirectory } from "../context.ts";
+import { hasFlagBeforeSeparator, hasHelpFlagBeforeSeparator } from "../help-flag.ts";
 import { parseContextRootCommandOptions } from "../options.ts";
 import { loadScoutAgentStatuses, restartScoutAgents } from "../../lib/core/agents/service.ts";
 import { renderScoutRestartPlan, renderScoutRestartResult } from "../../lib/ui/terminal/agents.ts";
@@ -18,14 +19,15 @@ export const RESTART_HELP = [
 ].join("\n");
 
 export async function runRestartCommand(context: ScoutCommandContext, args: string[]): Promise<void> {
-  if (args.some((arg) => arg === "--help" || arg === "-h")) {
+  if (hasHelpFlagBeforeSeparator(args)) {
     context.output.writeText(RESTART_HELP);
     return;
   }
-  const dryRun = args.includes("--dry-run");
+  const dryRun = hasFlagBeforeSeparator(args, "--dry-run");
+  const sepIndex = args.indexOf("--");
   const options = parseContextRootCommandOptions(
     "restart",
-    args.filter((arg) => arg !== "--dry-run"),
+    args.filter((arg, index) => !(arg === "--dry-run" && (sepIndex < 0 || index < sepIndex))),
     defaultScoutContextDirectory(context),
   );
   if (dryRun) {

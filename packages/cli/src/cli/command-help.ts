@@ -39,7 +39,9 @@ export function scoutCommandHelp(path: string[], version: string, env: NodeJS.Pr
     const child = grammar.subcommands?.[part];
     if (!child) throw new Error(`unknown subcommand: scout ${path.join(" ")}`);
     grammar = child;
-    flags.push(...scoutGrammarFlags(grammar.flags));
+    flags = child.inheritFlags === false
+      ? [...scoutGrammarFlags(SCOUT_COMMAND_GLOBAL_FLAGS), ...scoutGrammarFlags(grammar.flags)]
+      : [...flags, ...scoutGrammarFlags(grammar.flags)];
   }
   const tree = grammarView(grammar);
   flags = [...new Map(flags.map(flag => [flag.name, flag])).values()];

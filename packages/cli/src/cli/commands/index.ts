@@ -24,6 +24,7 @@ export type ScoutCommandName =
   | "track"
   | "desk"
   | "workspace"
+  | "agent"
   | "alias"
   | "memory"
   | "roster"
@@ -154,6 +155,8 @@ export async function loadScoutCommandHandler(name: ScoutCommandName): Promise<S
       return (await import("./desk.ts")).runDeskCommand;
     case "workspace":
       return (await import("./workspace.ts")).runWorkspaceCommand;
+    case "agent":
+      return (await import("./agent.ts")).runAgentCommand;
     case "alias":
       return (await import("./alias.ts")).runAliasCommand;
     case "memory":

@@ -3,10 +3,16 @@ import { parseArgs } from "node:util";
 import { SCOUT_MCP_LOCAL_DEFAULT_TOOLS } from "@openscout/protocol";
 import type { ScoutCommandContext } from "../context.ts";
 import { defaultScoutContextDirectory } from "../context.ts";
-import { LOCAL_MCP_TOOL_GROUPS, selectedLocalMcpProfile } from "../../mcp/local-tool-profile.ts";
+import {
+  describeLocalMcpProfile,
+  LOCAL_MCP_TOOL_GROUPS,
+  selectedLocalMcpProfile,
+  type LocalMcpProfileDescription,
+} from "../../mcp/local-tool-profile.ts";
 import { runScoutMcpServer } from "../../mcp/scout-mcp.ts";
 import { renderMcpInstallHelp, runMcpInstallCommand } from "./mcp-install.ts";
 import { ScoutCliError } from "../errors.ts";
+import { hasHelpFlagBeforeSeparator } from "../help-flag.ts";
 
 const serverFlags = {
   profile: { type: "string" },
@@ -41,15 +47,81 @@ export function parseMcpServeCommandOptions(args: string[], env: NodeJS.ProcessE
   };
 }
 
+export function parseMcpDescribeCommandOptions(args: string[], env: NodeJS.ProcessEnv) {
+  const { values, positionals } = parseArgs({
+    args,
+    allowPositionals: true,
+    options: {
+      profile: { type: "string" },
+      shared: { type: "boolean" },
+      json: { type: "boolean" },
+      help: { type: "boolean", short: "h" },
+    },
+  });
+  if (values.help) {
+    return { help: true as const };
+  }
+  if (positionals.length > 0) {
+    throw new ScoutCliError(`Unexpected argument for scout mcp describe: ${positionals[0]}`);
+  }
+  return {
+    help: false as const,
+    description: describeLocalMcpProfile(values.profile, env, {
+      transport: values.shared ? "shared" : "stdio",
+    }),
+  };
+}
+
+export function renderMcpDescribeOutput(description: LocalMcpProfileDescription): string {
+  const groupLines = description.groups.map((group) => {
+    const marker = !group.availableOnTransport
+      ? "[stdio ]"
+      : group.included
+        ? "[active]"
+        : "[opt-in]";
+    const countLabel = `${group.toolCount} tool${group.toolCount === 1 ? "" : "s"}`;
+    const suffix = group.availableOnTransport ? "" : " (stdio only; omitted on shared HTTP)";
+    return `  ${marker} ${group.name.padEnd(13, " ")} (${countLabel.padStart(8, " ")})  ${group.description}${suffix}`;
+  });
+  const baseLines = description.baseProfiles.map(
+    (base) => `  ${base.name.padEnd(13, " ")} (${String(base.toolCount).padStart(2, " ")} tools)  ${base.summary}`,
+  );
+  return [
+    `MCP profile: ${description.profile} (source: ${description.source}; transport: ${description.transport}; ${description.toolCount} tools)`,
+    ...(description.transport === "stdio"
+      ? ["Note: pass --shared to inspect the shared HTTP transport (omits stdio-only board viewer tools)."]
+      : ["Note: shared HTTP transport omits stdio-only board viewer tools."]),
+    "",
+    `Tools (${description.toolCount}):`,
+    `  ${description.tools.join(", ")}`,
+    "",
+    `Base profiles (${description.transport}):`,
+    ...baseLines,
+    "",
+    "Optional groups (compose with comma-separated --profile, e.g. --profile git,work or --profile coordination,query):",
+    ...groupLines,
+  ].join("\n");
+}
+
 export function renderMcpCommandHelp(): string {
+  const summary = describeLocalMcpProfile(undefined, {});
+  const baseLines = summary.baseProfiles.map(
+    (base) => `  ${base.name.padEnd(13, " ")} (${String(base.toolCount).padStart(2, " ")} tools)  ${base.summary}`,
+  );
   return [
     "Usage:",
     "  scout mcp [--profile <selection>] [--context-root <path>] [--notifications]",
     "  scout mcp serve [--profile <selection>] [--port <n>] [--host 127.0.0.1] [--idle-timeout <seconds>] [--notifications]",
+    "  scout mcp describe [--profile <selection>] [--shared] [--json]",
     "  scout mcp install [--profile <selection>] [--host <codex|claude|claude-desktop|t3|cursor|opencode|hermes|zed|antigravity>] [--shared] [--force] [--dry-run]",
     "",
-    "Run a local MCP server over stdio, or use serve for one shared HTTP server.",
-    "Both register the default coordination tools:",
+    "Run a local MCP server over stdio, use serve for one shared HTTP server, or",
+    "inspect the exact tool list before startup with `scout mcp describe`.",
+    "",
+    "Base profiles:",
+    ...baseLines,
+    "",
+    `Default tools (${SCOUT_MCP_LOCAL_DEFAULT_TOOLS.length}):`,
     `  ${SCOUT_MCP_LOCAL_DEFAULT_TOOLS.join(", ")}`,
     "",
     "--profile full restores all tools. To add only selected groups to the default,",
@@ -73,7 +145,19 @@ export async function runMcpCommand(
 ): Promise<void> {
   const subcommand = args[0]?.trim() || "";
 
-  if (args.includes("--help") || args.includes("-h")) {
+  if (subcommand === "describe") {
+    const parsed = parseMcpDescribeCommandOptions(args.slice(1), context.env);
+    if (parsed.help) {
+      context.output.writeText(
+        "Usage: scout mcp describe [--profile <selection>] [--shared] [--json]\n\nShow the resolved MCP profile, exact tool count, included tools, base profiles, and optional groups without starting a server.",
+      );
+      return;
+    }
+    context.output.writeValue(parsed.description, renderMcpDescribeOutput);
+    return;
+  }
+
+  if (hasHelpFlagBeforeSeparator(args)) {
     context.output.writeText(renderMcpCommandHelp());
     return;
   }
