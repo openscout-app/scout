@@ -26,6 +26,7 @@
     "build:plugins": "bun scripts/build-plugins.ts",
     "deploy:plugins": "bun scripts/deploy-plugins.ts",
     "check": "bun run sync-exec:fence && bun run check:core && bun run check:types",
+    "bench:scout-query": "bun ./scripts/scout-query-benchmark.ts",
     "check:types": "bun run --cwd packages/protocol check && bun run --cwd packages/agent-sessions check && bun run --cwd packages/runtime check && bun run --cwd packages/session-trace check && bun run --cwd packages/pairing check && bun run --cwd packages/cli check && bun run --cwd packages/mesh-extension check",
     "check:presentation": "node scripts/check-public-repo-presentation.mjs",
     "diagram:readme": "node scripts/render-readme-diagram.mjs",
