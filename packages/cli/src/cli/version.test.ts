@@ -94,6 +94,24 @@ describe("scout version contract", () => {
       expect(result.status, result.stderr).toBe(0);
       expect(result.stdout).toContain("Usage: scout version [--json]");
     });
+
+    test(`${label}: structured JSON help works for help version --json and version --help --json`, async () => {
+      for (const args of [
+        ["help", "version", "--json"],
+        ["version", "--help", "--json"],
+        ["--version", "--help", "--json"],
+      ]) {
+        const result = await runEntry(entry, args);
+        expect(result.status, `${label} ${args.join(" ")}: ${result.stderr}`).toBe(0);
+        expect(result.stderr).toBe("");
+        const payload = JSON.parse(result.stdout) as Record<string, unknown>;
+        expect(payload).toMatchObject({
+          schemaVersion: 1,
+          name: "version",
+          provider: "builtin",
+        });
+      }
+    });
   }
 });
 

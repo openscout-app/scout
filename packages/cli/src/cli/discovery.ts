@@ -40,6 +40,7 @@ export async function runScoutDiscovery(argv: string[], version: string, env = p
   if (command === "help" || (json && hasHelpFlagBeforeSeparator(argv))) {
     env = scoutDiscoveryEnv(env, extracted.instance);
     const path = headArgv.slice(command === "help" ? start + 1 : start).filter(arg => !["--json", "--help", "-h", "--detail"].includes(arg));
+    if (path[0] === "--version" || path[0] === "-v" || path[0] === "-V") path[0] = "version";
     if (!path.length && !json) write(renderScoutHelp(version, headArgv.includes("--detail")));
     else {
       const help = scoutCommandHelp(path, version, env);
