@@ -133,6 +133,25 @@ describe("outbound A2A 1.0 client", () => {
       parseAskCommandOptions(["--to", "https://a2a.openscout.app/@alice/reviewer", "--harness", "codex", "hi"], process.cwd()),
     ).toThrow(/Remote A2A URL asks cannot be combined/);
 
+    expect(() =>
+      parseAskCommandOptions(
+        ["--to", "local-agent", "--to", "https://a2a.openscout.app/@alice/reviewer", "--harness", "codex", "hi"],
+        process.cwd(),
+      ),
+    ).toThrow(/Remote A2A URL asks cannot be combined/);
+
+    expect(() =>
+      parseAskCommandOptions(
+        [
+          "--to", "https://a2a.openscout.app/@alice/reviewer",
+          "--to", "https://other.example/@bob/reviewer",
+          "--a2a-token", "osa2a_single_origin",
+          "hi",
+        ],
+        process.cwd(),
+      ),
+    ).toThrow(/cannot be reused across multiple distinct remote A2A origins/);
+
     const localHarnessWithUrlBody = parseAskCommandOptions(
       ["--harness", "codex", "https://example.org", "explain"],
       process.cwd(),

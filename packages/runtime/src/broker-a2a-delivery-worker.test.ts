@@ -712,4 +712,78 @@ describe("BrokerA2ADeliveryWorker", () => {
     expect(recordedInvocations).toHaveLength(1);
     worker.stop();
   });
+
+  test("pre-dispatch heartbeat fails closed on malformed JSON, ok=false, or expired lease", async () => {
+    const policy: AgentExposurePolicy = {
+      workloadId: WORKLOAD_ID,
+      scope: "team",
+      teamId: "core",
+      slug: "builder",
+      cardVisibility: "members",
+      posture: "approve-on-effect",
+      offlineQueue: "hub",
+    };
+    const badHeartbeats = [
+      () => new Response("not-json", { status: 200 }),
+      () => Response.json({ ok: false, leaseExpiresAt: new Date(Date.now() + 60_000).toISOString() }),
+      () => Response.json({ ok: true, leaseExpiresAt: new Date(Date.now() - 1_000).toISOString(), cancelRequested: false }),
+    ];
+
+    for (let idx = 0; idx < badHeartbeats.length; idx += 1) {
+      const approvalStore = createBrokerA2AApprovalStore();
+      const { runtime, a2aService, recordedInvocations } = makeDeliveryFixture({ policy, targetHarness: "claude" });
+      const taskId = `task-bad-hb-${idx}`;
+      const task: A2ABrokerLeasedTask = {
+        taskId,
+        workloadId: WORKLOAD_ID,
+        contextId: `ctx-${idx}`,
+        callerPrincipalId: "wag:https://issuer.example/peer-1",
+        issuer: "https://issuer.example",
+        subject: "peer-1",
+        scope: "team",
+        teamId: "core",
+        posture: "approve-on-effect",
+        messageId: `msg-${idx}`,
+        text: "Run risky step",
+        untrustedExternalContent: true,
+        leaseToken: `lease-${idx}`,
+        leaseExpiresAt: new Date(Date.now() + 60_000).toISOString(),
+        attemptCount: 1,
+        state: "TASK_STATE_SUBMITTED",
+        createdAt: new Date().toISOString(),
+        expiresAt: new Date(Date.now() + 60_000).toISOString(),
+      };
+      let served = false;
+      const worker = createBrokerA2ADeliveryWorker({
+        nodeId: "node-1",
+        brokerUrl: "http://127.0.0.1:43110",
+        hostCredential: async () => ({ token: "osbr_host_token", relayOrigin: "https://mcp.openscout.app" }),
+        listEdgeExposures: () => [{ agentId: "builder", policy, updatedAt: new Date().toISOString() }],
+        a2aService,
+        approvalStore,
+        flightPollMs: 15,
+        getFlight: (id) => runtime.snapshot().flights[id],
+        fetch: (async (input: RequestInfo | URL) => {
+          const url = String(input);
+          if (url.endsWith(A2A_BROKER_LEASE_PATH)) {
+            if (served) return Response.json({ tasks: [], serverTime: new Date().toISOString() });
+            served = true;
+            return Response.json({ tasks: [task], serverTime: new Date().toISOString() });
+          }
+          if (url.includes("/heartbeat")) return badHeartbeats[idx]!();
+          if (url.includes("/result")) return Response.json({ ok: true });
+          return new Response("not found", { status: 404 });
+        }) as unknown as typeof fetch,
+      });
+
+      const poll = worker.pollOnce();
+      await new Promise((r) => setTimeout(r, 30));
+      const pending = approvalStore.list({ status: "pending" });
+      expect(pending).toHaveLength(1);
+      approvalStore.decide(pending[0]!.approvalId, "approve", { decidedBy: "operator" });
+      const outcome = await poll;
+      expect(outcome).toEqual({ leased: 1, completed: 0, rejected: 1 });
+      expect(recordedInvocations).toHaveLength(0);
+    }
+  });
 });

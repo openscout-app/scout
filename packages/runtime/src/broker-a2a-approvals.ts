@@ -174,8 +174,8 @@ export function createBrokerA2AApprovalStore(
     }
   }
 
-  function persistToDisk(): void {
-    if (!filePath) return;
+  function persistToDisk(): boolean {
+    if (!filePath) return true;
     try {
       mkdirSync(dirname(filePath), { recursive: true });
       const ordered = [...records.values()]
@@ -187,8 +187,9 @@ export function createBrokerA2AApprovalStore(
         mode: 0o600,
       });
       renameSync(tmp, filePath);
+      return true;
     } catch {
-      // Non-fatal persistence error; in-memory state stays authoritative for the process.
+      return false;
     }
   }
 
@@ -300,8 +301,13 @@ export function createBrokerA2AApprovalStore(
       if (record.status !== "approved") return null;
       if (isExpiredRecord(record, now())) return null;
       if (record.dispatchedAt || record.brokerFlightId) return null;
-      record.dispatchedAt = new Date(now()).toISOString();
-      persistToDisk();
+      const stampedAt = new Date(now()).toISOString();
+      record.dispatchedAt = stampedAt;
+      if (!persistToDisk()) {
+        // Fail closed: never authorize execution if the single-use claim cannot be durably persisted.
+        record.dispatchedAt = undefined;
+        return null;
+      }
       return toPublicRecord(record);
     },
 

@@ -1296,10 +1296,10 @@ export function parseAskCommandOptions(
     targets.push(targetLabel);
   }
   let message = messageParts.join(" ").trim();
-  const isRemoteUrlTarget = Boolean(
-    targetLabel && /^(?:https:\/\/|http:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?\/)/i.test(targetLabel),
-  );
-  if (isRemoteUrlTarget) {
+  const remoteUrlPattern = /^(?:https:\/\/|http:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?\/)/i;
+  const allTargets = targets.length > 0 ? targets : (targetLabel ? [targetLabel] : []);
+  const remoteUrlTargets = allTargets.filter((candidate) => remoteUrlPattern.test(candidate));
+  if (remoteUrlTargets.length > 0) {
     if (
       task.operator
       || task.fyi
@@ -1311,6 +1311,21 @@ export function parseAskCommandOptions(
     ) {
       throw new ScoutCliError(
         "Remote A2A URL asks cannot be combined with local execution or routing flags (--harness, --model, --effort, --runtime, --profile, --role, --session, --placement, --sandbox, --workload, --operator, --fyi, --channel, --project, --on, --callback, or --decision).",
+      );
+    }
+    const remoteOrigins = new Set<string>();
+    for (const rawUrl of remoteUrlTargets) {
+      let parsedUrl: URL;
+      try {
+        parsedUrl = new URL(rawUrl);
+      } catch {
+        throw new ScoutCliError(`Invalid remote A2A URL: '${rawUrl}'.`);
+      }
+      remoteOrigins.add(parsedUrl.origin);
+    }
+    if (a2aToken && remoteOrigins.size > 1) {
+      throw new ScoutCliError(
+        "Explicit --a2a-token cannot be reused across multiple distinct remote A2A origins.",
       );
     }
   }

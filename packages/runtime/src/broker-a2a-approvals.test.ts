@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { chmodSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -110,6 +110,29 @@ describe("BrokerA2AApprovalStore", () => {
       reloaded.decide(third.approvalId, "approve", { decidedBy: "operator" });
       expect(reloaded.claimForDispatch(third.approvalId)?.approvalId).toBe(third.approvalId);
       expect(reloaded.claimForDispatch(third.approvalId)).toBeNull(); // already consumed
+
+      // Fail closed if persisting claimForDispatch fails (prevents replay after restart).
+      const fourth = reloaded.enqueueOrGet({
+        edgeTaskId: "task-4",
+        workloadId: "wl_1111111111111111",
+        agentId: "builder",
+        callerPrincipalId: "wag:https://issuer.example/peer-4",
+        issuer: "https://issuer.example",
+        subject: "peer-4",
+        scope: "owner",
+        text: "Durable claim required",
+        expiresAt: new Date(nowMs + 60_000).toISOString(),
+      });
+      reloaded.decide(fourth.approvalId, "approve", { decidedBy: "operator" });
+      chmodSync(dir, 0o500);
+      try {
+        expect(reloaded.claimForDispatch(fourth.approvalId)).toBeNull();
+      } finally {
+        chmodSync(dir, 0o700);
+      }
+      // Once writable again, claim succeeds cleanly once and persists.
+      expect(reloaded.claimForDispatch(fourth.approvalId)?.approvalId).toBe(fourth.approvalId);
+      expect(reloaded.claimForDispatch(fourth.approvalId)).toBeNull();
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

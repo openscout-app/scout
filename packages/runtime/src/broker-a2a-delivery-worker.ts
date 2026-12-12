@@ -417,6 +417,17 @@ export function createBrokerA2ADeliveryWorker(
           });
           return "rejected";
         }
+        const parseValidLeaseExpiryMs = (
+          hb: { status: number; body: A2ABrokerHeartbeatResponse | null },
+          nowMs: number,
+        ): number | null => {
+          if (hb.status !== 200 || !hb.body || hb.body.ok !== true) return null;
+          if (hb.body.cancelRequested === true) return null;
+          if (typeof hb.body.leaseExpiresAt !== "string") return null;
+          const exp = Date.parse(hb.body.leaseExpiresAt);
+          if (!Number.isFinite(exp) || exp <= nowMs) return null;
+          return exp;
+        };
         const taskExpiryMs = Date.parse(task.expiresAt);
         const approvalDeadline = Number.isFinite(taskExpiryMs)
           ? Math.min(now() + maxTaskWaitMs, taskExpiryMs)
@@ -438,10 +449,7 @@ export function createBrokerA2ADeliveryWorker(
               if (hb.status === 404 || hb.status === 409) {
                 return "rejected";
               }
-              if (hb.status === 200) {
-                leaseValidUntilMs = now() + leaseSeconds * 1000;
-              }
-              if (hb.body?.cancelRequested) {
+              if (hb.status === 200 && hb.body?.ok === true && hb.body.cancelRequested === true) {
                 options.approvalStore.decide(approval.approvalId, "deny", {
                   decidedBy: "caller",
                   note: "Canceled by caller while awaiting operator approval.",
@@ -452,6 +460,10 @@ export function createBrokerA2ADeliveryWorker(
                   summary: "Task canceled while awaiting operator approval.",
                 });
                 return ok ? "completed" : "rejected";
+              }
+              const nextLeaseExp = parseValidLeaseExpiryMs(hb, now());
+              if (nextLeaseExp !== null) {
+                leaseValidUntilMs = Math.min(now() + leaseSeconds * 1000, nextLeaseExp);
               }
             } catch {
               // Transient heartbeat failure; if lease expires before recovery, loop aborts above.
@@ -487,23 +499,23 @@ export function createBrokerA2ADeliveryWorker(
         if (now() >= leaseValidUntilMs) {
           return "rejected";
         }
-        // Revalidate lease ownership and caller cancellation immediately before consuming approval.
+        // Revalidate lease ownership, live expiry, and caller cancellation immediately before consuming approval.
         try {
           const preDispatchHb = await postControlJson<A2ABrokerHeartbeatResponse>(
             endpoint,
             a2aBrokerTaskHeartbeatPath(task.taskId),
             { leaseToken: task.leaseToken, leaseSeconds },
           );
-          if (preDispatchHb.status !== 200) {
-            return "rejected";
-          }
-          if (preDispatchHb.body?.cancelRequested) {
+          if (preDispatchHb.status === 200 && preDispatchHb.body?.ok === true && preDispatchHb.body.cancelRequested === true) {
             const ok = await writeResult(endpoint, task.taskId, {
               leaseToken: task.leaseToken,
               state: "TASK_STATE_CANCELED",
               summary: "Task canceled before approved local dispatch.",
             });
             return ok ? "completed" : "rejected";
+          }
+          if (parseValidLeaseExpiryMs(preDispatchHb, now()) === null) {
+            return "rejected";
           }
         } catch {
           return "rejected";

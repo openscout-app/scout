@@ -439,9 +439,17 @@ export async function runAskWithOptions(
   );
   const askHandler = deps.askHandler ?? scoutAskHandler;
   if ((options.targets?.length ?? 0) > 1) {
+    const uniqueTargets = [...new Set(options.targets)];
+    const remoteTargets = uniqueTargets.filter((target) => isRemoteA2AUrl(target));
+    if (options.a2aToken && remoteTargets.length > 1) {
+      const origins = new Set(remoteTargets.map((target) => new URL(target).origin));
+      if (origins.size > 1) {
+        throw new ScoutCliError("Explicit --a2a-token cannot be reused across multiple distinct remote A2A origins.");
+      }
+    }
     const requestId = options.requestId ?? `ask-${randomUUID()}`;
     const results: Array<{ target: string; accepted: boolean; receipt?: unknown; error?: string }> = [];
-    for (const target of [...new Set(options.targets)]) {
+    for (const target of uniqueTargets) {
       let receipt: unknown;
       try {
         await runAskWithOptions({ ...context, output: { ...context.output,
