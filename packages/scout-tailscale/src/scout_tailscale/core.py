@@ -326,6 +326,13 @@ def parse_owner(owner: str) -> str:
     return handle
 
 
+# Hosted directory responses can include up to 200 active machines carrying
+# ~8-16 KiB hybrid PQ signed node cards, so allow up to 4 MiB while still
+# strictly bounding memory and rejecting oversized responses explicitly.
+MAX_HOSTED_RESPONSE_BYTES = 4 * 1024 * 1024
+MAX_HOSTED_ERROR_BYTES = 65_536
+
+
 def _post_hosted(url: str, body: dict, timeout: float = 30.0) -> tuple[int, dict]:
     """Hosted pairing calls use ordinary CA-verified HTTPS (and the environment's proxy)."""
     data = json.dumps(body).encode("utf-8")
@@ -334,10 +341,16 @@ def _post_hosted(url: str, body: dict, timeout: float = 30.0) -> tuple[int, dict
     })
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:
-            return response.status, json.loads(response.read(65536) or b"{}")
+            raw = response.read(MAX_HOSTED_RESPONSE_BYTES + 1)
+            if len(raw) > MAX_HOSTED_RESPONSE_BYTES:
+                raise ScoutError(
+                    "hosted_response_too_large",
+                    f"response from {urllib.parse.urlsplit(url).netloc} exceeded {MAX_HOSTED_RESPONSE_BYTES} bytes",
+                )
+            return response.status, json.loads(raw or b"{}")
     except urllib.error.HTTPError as error:
         try:
-            return error.code, json.loads(error.read(65536) or b"{}")
+            return error.code, json.loads(error.read(MAX_HOSTED_ERROR_BYTES) or b"{}")
         except json.JSONDecodeError:
             return error.code, {}
     except (urllib.error.URLError, OSError, json.JSONDecodeError) as error:
