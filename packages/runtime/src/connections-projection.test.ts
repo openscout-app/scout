@@ -1,10 +1,12 @@
 import { describe, expect, test } from "bun:test";
+import { Database } from "bun:sqlite";
 import type { HubProposal, NodeDefinition } from "@openscout/protocol";
 
 import { projectAssistantReadiness, projectConnectionsSnapshot } from "./connections-projection.js";
-import type { GuestGrantRecord } from "./guest-access.js";
+import { GUEST_GRANTS_SQLITE_SCHEMA, GuestGrantStore, type GuestGrantRecord } from "./guest-access.js";
 import { signPeerRequestHybrid } from "./mesh-peer-auth.js";
 import { buildSignedNodeCard, nodeFingerprint, nodeKeyId } from "./node-identity.js";
+import { OperatorHubStore } from "./operator-hub.js";
 import { testNodeIdentity } from "./test-helpers/pq-node-identity.js";
 import { createBrokerDaemonTestHarness } from "./test-helpers/broker-daemon-harness.test";
 
@@ -30,14 +32,69 @@ function sampleGrant(overrides: Partial<GuestGrantRecord> = {}): GuestGrantRecor
 }
 
 describe("Connections projection (pure)", () => {
-  test("distinguishes waiting_for_transport, ready, connected, expired, and revoked", () => {
+  test("distinguishes requires_reapproval, waiting_for_transport, ready, connected, expired, and revoked", () => {
     const now = 5_000;
-    expect(projectAssistantReadiness(sampleGrant({ lastUsedAt: null }), false, now)).toBe("waiting_for_transport");
-    expect(projectAssistantReadiness(sampleGrant({ lastUsedAt: 4_000 }), false, now)).toBe("waiting_for_transport");
-    expect(projectAssistantReadiness(sampleGrant({ lastUsedAt: null }), true, now)).toBe("ready");
-    expect(projectAssistantReadiness(sampleGrant({ lastUsedAt: 4_000 }), true, now)).toBe("connected");
-    expect(projectAssistantReadiness(sampleGrant({ expiresAt: 4_000 }), true, now)).toBe("expired");
-    expect(projectAssistantReadiness(sampleGrant({ revokedAt: 3_000 }), true, now)).toBe("revoked");
+    expect(projectAssistantReadiness(sampleGrant({ pqPublicKey: null, lastUsedAt: null }), true, now, true)).toBe("requires_reapproval");
+    expect(projectAssistantReadiness(sampleGrant({ pqPublicKey: null, lastUsedAt: 4_000 }), true, now, true)).toBe("requires_reapproval");
+    expect(projectAssistantReadiness(sampleGrant({ pqPublicKey: null, lastUsedAt: null }), true, now, false)).toBe("ready");
+    expect(projectAssistantReadiness(sampleGrant({ lastUsedAt: null }), false, now, true)).toBe("waiting_for_transport");
+    expect(projectAssistantReadiness(sampleGrant({ lastUsedAt: 4_000 }), false, now, true)).toBe("waiting_for_transport");
+    expect(projectAssistantReadiness(sampleGrant({ lastUsedAt: null }), true, now, true)).toBe("ready");
+    expect(projectAssistantReadiness(sampleGrant({ lastUsedAt: 4_000 }), true, now, true)).toBe("connected");
+    expect(projectAssistantReadiness(sampleGrant({ expiresAt: 4_000 }), true, now, true)).toBe("expired");
+    expect(projectAssistantReadiness(sampleGrant({ revokedAt: 3_000 }), true, now, true)).toBe("revoked");
+  });
+
+  test("preserves older active grants behind more than 500 historical revoked records", () => {
+    const db = new Database(":memory:");
+    db.exec(GUEST_GRANTS_SQLITE_SCHEMA);
+    const store = new GuestGrantStore(db as never, () => false);
+    const baseNow = 1_700_000_000_000;
+    const oldIdentity = testNodeIdentity();
+
+    const oldActive = store.install({
+      requestId: "req-old-active",
+      clientPublicKey: oldIdentity.publicKey,
+      clientPqPublicKey: oldIdentity.pqSigning!.publicKey,
+      label: "Long-lived Muse",
+      allowedTargets: ["scoutbot"],
+      expiresAt: baseNow + 7 * 86_400_000,
+    }, baseNow).grant;
+
+    // Insert 505 newer revoked grants so list() (LIMIT 500) cannot see oldActive.
+    const insert = db.query(`
+      INSERT INTO guest_grants (
+        id, request_id, key_id, public_key, pq_public_key, label, actor_id,
+        allowed_targets_json, owner_handle, created_at, expires_at, revoked_at, last_used_at
+      ) VALUES (?1, ?2, ?3, ?4, NULL, ?5, ?6, '["scoutbot"]', NULL, ?7, ?8, ?9, NULL)
+    `);
+    for (let i = 0; i < 505; i += 1) {
+      const ts = baseNow + 1_000 + i;
+      insert.run(`rev-${i}`, `req-rev-${i}`, `${i.toString(16).padStart(64, "0")}`, "pub", `Old ${i}`, `guest.rev-${i}`, ts, ts + 60_000, ts + 1);
+    }
+
+    expect(store.list().some((g) => g.id === oldActive.id)).toBe(false);
+    expect(store.hasActiveGrant(baseNow + 2_000)).toBe(true);
+    expect(store.byId(oldActive.id)?.id).toBe(oldActive.id);
+
+    const grants = store.listForConnections(baseNow + 2_000);
+    expect(grants.some((g) => g.id === oldActive.id)).toBe(true);
+    const snapshot = projectConnectionsSnapshot({
+      now: baseNow + 2_000,
+      localNode: { id: "node-1", meshId: "openscout", name: "MacBook", registeredAt: baseNow },
+      nodes: [],
+      guestGrants: grants,
+    });
+    expect(snapshot.access.activeAssistantCount).toBe(1);
+    expect(snapshot.assistants[0]?.id).toBe(oldActive.id);
+  });
+
+  test("guest-revoke proposalId incorporates proposing principal so separate callers do not collide", () => {
+    const store = new OperatorHubStore("/tmp/unused-operator-hub.json");
+    const change = { kind: "guest-revoke" as const, grantId: "grant-1" };
+    const idFromOperator = store.proposalId(change, "Revoke Muse", "req-1", { kind: "local_operator" });
+    const idFromAgent = store.proposalId(change, "Revoke Muse", "req-1", { kind: "local_process", agentId: "codex" } as never);
+    expect(idFromOperator).not.toBe(idFromAgent);
   });
 
   test("projects thisMachine, machines, assistants, access summary, and advancedNetworking without extra state", () => {
@@ -159,6 +216,7 @@ describe("Connections projection (pure)", () => {
 
     expect(snapshot.access).toEqual({
       activeAssistantCount: 2,
+      requiresReapprovalCount: 0,
       waitingForTransportCount: 0,
       readyAssistantCount: 1,
       connectedAssistantCount: 1,
@@ -272,9 +330,10 @@ describe("GET /v1/connections and guest-revoke proposal lifecycle on live broker
       state: "pending",
     });
 
-    // 6. Operator approves the proposal -> grant is revoked and subsequent guest requests return 401.
-    const approved = await broker.postJson<{ state: string }>(h.baseUrl, `/v1/hub/proposals/${queued.id}/approve`, {});
+    // 6. Operator approves the proposal -> grant is revoked, decidedBy is recorded, and subsequent guest requests return 401.
+    const approved = await broker.postJson<{ state: string; decidedBy?: { kind: string } }>(h.baseUrl, `/v1/hub/proposals/${queued.id}/approve`, {});
     expect(approved.state).toBe("approved");
+    expect(approved.decidedBy).toEqual({ kind: "local_operator" });
 
     const whoAfterRevoke = await fetch(h.baseUrl + "/v1/guest/whoami", {
       headers: signPeerRequestHybrid(muse, {

@@ -13,6 +13,7 @@ import {
 import { guestGrantStatus, type GuestGrantRecord } from "./guest-access.js";
 import type { MeshBindState } from "./mesh-bind-controller.js";
 import { nodeFingerprint, type SignedNodeCard } from "./node-identity.js";
+import { classicalCryptoAllowed } from "./post-quantum-policy.js";
 
 export type ConnectionPeerRecord = {
   keyId: string;
@@ -39,16 +40,19 @@ export function projectAssistantReadiness(
   grant: GuestGrantRecord,
   transportReady: boolean,
   now: number,
+  requirePostQuantum = !classicalCryptoAllowed(process.env, now),
 ): ConnectionAssistantReadiness {
   const status = guestGrantStatus(grant, now);
   if (status === "revoked") return "revoked";
   if (status === "expired") return "expired";
+  if (requirePostQuantum && !grant.pqPublicKey) return "requires_reapproval";
   if (!transportReady) return "waiting_for_transport";
   return grant.lastUsedAt !== null ? "connected" : "ready";
 }
 
 export type ConnectionsProjectionInput = {
   now?: number;
+  requirePostQuantum?: boolean;
   localNode: NodeDefinition;
   nodes: readonly NodeDefinition[];
   bindState?: Partial<MeshBindState> | null;
@@ -167,9 +171,10 @@ export function projectConnectionsSnapshot(input: ConnectionsProjectionInput): C
   remoteMachines.sort((left, right) => left.label.localeCompare(right.label) || left.id.localeCompare(right.id));
   machines.push(...remoteMachines);
 
+  const requirePostQuantum = input.requirePostQuantum ?? !classicalCryptoAllowed(process.env, now);
   const assistants: ConnectionAssistantAccess[] = (input.guestGrants ?? []).map((grant) => {
     const status = guestGrantStatus(grant, now);
-    const readiness = projectAssistantReadiness(grant, transportReady, now);
+    const readiness = projectAssistantReadiness(grant, transportReady, now, requirePostQuantum);
     return {
       id: grant.id,
       requestId: grant.requestId,
@@ -208,6 +213,7 @@ export function projectConnectionsSnapshot(input: ConnectionsProjectionInput): C
     assistants,
     access: {
       activeAssistantCount: activeAssistants.length,
+      requiresReapprovalCount: activeAssistants.filter((a) => a.readiness === "requires_reapproval").length,
       waitingForTransportCount: activeAssistants.filter((a) => a.readiness === "waiting_for_transport").length,
       readyAssistantCount: activeAssistants.filter((a) => a.readiness === "ready").length,
       connectedAssistantCount: activeAssistants.filter((a) => a.readiness === "connected").length,

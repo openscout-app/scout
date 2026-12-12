@@ -51,6 +51,7 @@ const SAMPLE_SNAPSHOT: ConnectionsSnapshot = {
   ],
   access: {
     activeAssistantCount: 1,
+    requiresReapprovalCount: 0,
     waitingForTransportCount: 0,
     readyAssistantCount: 0,
     connectedAssistantCount: 1,

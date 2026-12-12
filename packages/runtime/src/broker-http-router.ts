@@ -1086,7 +1086,7 @@ export function createBrokerHttpRouter(
     const gateMode = meshTrust?.gateMode() ?? null;
     const trustedPeers = meshTrust?.peers?.listTrustedPeers() ?? [];
     const pendingEnrollments = meshTrust?.enrollment.list().filter((entry) => entry.state === "ready").length ?? 0;
-    const guestGrants = deps.guest?.grants?.list() ?? [];
+    const guestGrants = deps.guest?.grants?.listForConnections(Date.now()) ?? [];
     const proposals = deps.operatorHub ? deps.operatorHub.read().proposals : [];
     const snapshot = projectConnectionsSnapshot({
       localNode,
@@ -1151,10 +1151,13 @@ export function createBrokerHttpRouter(
           const grants = deps.guest?.grants;
           if (!grants) throw new Error("Guest grants are unavailable");
           const now = Date.now();
-          const match = grants.list().find((entry) =>
-            (change.grantId ? entry.id === change.grantId : entry.requestId === change.requestId)
-            && guestGrantStatus(entry, now) === "active",
-          );
+          // Direct indexed lookup avoids the 500-row historical cap of list().
+          const candidate = change.grantId
+            ? grants.byId(change.grantId)
+            : change.requestId
+              ? grants.byRequestId(change.requestId)
+              : undefined;
+          const match = candidate && guestGrantStatus(candidate, now) === "active" ? candidate : undefined;
           if (!match) throw new Error("No active guest grant matching that ID");
           // Exclude volatile lastUsedAt so guest traffic between proposal creation and
           // operator approval never causes a spurious proposal_changed conflict.
@@ -1340,7 +1343,10 @@ export function createBrokerHttpRouter(
                   Date.now(),
                 );
                 if (!revoked) throw new Error("Guest grant unavailable");
-                await deps.guest?.onGuestGrantRevoked?.();
+                // Transport stand-down is best-effort after durable revocation, matching
+                // POST /v1/guest-grants/revoke so a reconciliation error never reports a
+                // completed revocation as failed.
+                await deps.guest?.onGuestGrantRevoked?.().catch(() => undefined);
                 break;
               }
             }
@@ -1350,8 +1356,10 @@ export function createBrokerHttpRouter(
           state = store.read();
           proposal = state.proposals.find(entry => entry.id === decision[1])!;
           proposal.state = failed ? "failed" : "approved";
+          proposal.decidedBy = { kind: "local_operator" };
         } else {
           proposal.state = "declined";
+          proposal.decidedBy = { kind: "local_operator" };
         }
         store.write(state);
         json(response, proposal.state === "failed" ? 409 : 200, proposal);

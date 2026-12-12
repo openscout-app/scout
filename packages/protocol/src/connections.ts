@@ -13,7 +13,9 @@ export type ConnectionTransportMode = "local" | "guest" | "mesh";
 export type ConnectionOperatorScope = "local" | "mesh";
 
 /**
- * Distinguishes operator approval from transport readiness and verified traffic:
+ * Distinguishes operator approval from cryptographic compatibility, transport
+ * readiness, and verified traffic:
+ * - `requires_reapproval`: approved with a classical-only key refused by strict PQ policy
  * - `waiting_for_transport`: approved locally, waiting for Tailscale TLS to bind
  * - `ready`: approved and reachable over TLS, no authenticated request seen yet
  * - `connected`: approved, reachable, and verified by an authenticated request
@@ -21,6 +23,7 @@ export type ConnectionOperatorScope = "local" | "mesh";
  * - `revoked`: explicitly revoked by the owner
  */
 export type ConnectionAssistantReadiness =
+  | "requires_reapproval"
   | "waiting_for_transport"
   | "ready"
   | "connected"
@@ -81,6 +84,7 @@ export type ConnectionPendingProposalSummary = {
 
 export type ConnectionAccessSummary = {
   activeAssistantCount: number;
+  requiresReapprovalCount: number;
   waitingForTransportCount: number;
   readyAssistantCount: number;
   connectedAssistantCount: number;

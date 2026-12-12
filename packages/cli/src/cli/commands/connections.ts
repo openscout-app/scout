@@ -78,6 +78,7 @@ export function parseConnectionsArgs(args: string[]): ConnectionsCommand {
 
 function formatReadiness(readiness: string): string {
   switch (readiness) {
+    case "requires_reapproval": return "needs re-approval (classical key)";
     case "waiting_for_transport": return "approved · waiting for Tailscale";
     case "ready": return "ready to connect";
     case "connected": return "connected";

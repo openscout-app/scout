@@ -182,7 +182,7 @@ export class OperatorHubStore {
 
   proposalId(change: HubChange, rationale: string, requestId: string, proposedBy?: ScoutPrincipal): string {
     return createHash("sha256").update(canonicalRequest(
-      change.kind === "principal-policy" || change.kind === "computer-policy"
+      change.kind === "principal-policy" || change.kind === "computer-policy" || change.kind === "guest-revoke"
         ? [change, rationale, requestId, proposedBy ?? null]
         : [change, rationale, requestId],
     )).digest("hex");
