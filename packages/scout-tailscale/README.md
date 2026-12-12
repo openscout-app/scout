@@ -19,36 +19,50 @@ request and message. Queued retries recheck grant validity before proceeding.
 
 ## Install
 
-Source release candidate: **0.4.0, not published by this change**. See
-[CHANGELOG.md](CHANGELOG.md) and the maintainer [release checklist](RELEASE.md).
-A version bump or local build is not evidence that a public release exists.
-No candidate download URL is asserted here. Obtain the reviewed wheel and
-checksums through a trusted channel until maintainers publish a release.
-This client uses its own version, not the main Scout version. Do not
-install a similarly named PyPI/npm package or replace the full `scout` CLI.
+Published release: **[`scout-tailscale-v0.4.0`](https://github.com/openscout-app/scout/releases/tag/scout-tailscale-v0.4.0)**
+(see [CHANGELOG.md](CHANGELOG.md)). This client uses its own version, not the
+main Scout version. Do not install a similarly named PyPI/npm package or
+replace the full `scout` CLI.
 
 Requires macOS or Linux and Python 3.11+ (for Scout 0.7.2+ mesh TLS with
 hybrid post-quantum `X25519MLKEM768`, use Python linked against OpenSSL 3.5+
 such as `uv tool install --python 3.14`). The only runtime dependency is
 `cryptography>=48,<51`. Never use sudo pip or `--break-system-packages`.
-Check the release's exact requirements and artifact identity before installing.
-Checksums verify bytes, not the identity of an untrusted checksum publisher.
 
 Before upgrading, check `command -v scout-tailscale` and
 `scout-tailscale --version`. Keep the existing environment, `SCOUT_TAILSCALE_HOME`,
 identity, pins and proxy settings. Installing the client does not pair or grant
-access. For a fresh installation from reviewed local files:
+access.
+
+**Upgrading from `0.3.x` (classical grants):** Scout `0.7.2+` refuses
+Ed25519-only guest signatures, and keeping an active classical grant for the
+same Ed25519 key triggers `key_in_use` (reusing the old `--request-id` with a
+new `pqPublicKey` triggers `request_conflict`). Use this exact replacement
+sequence:
+
+1. Upgrade `scout-tailscale` to `0.4.0` while preserving `SCOUT_TAILSCALE_HOME`
+   (keeps `key.pem` and adds `pq.key`).
+2. On each approved machine, revoke the obsolete classical grant by its exact
+   grant ID (`scout mesh guests list`, then `scout mesh guests revoke <grant-id>`).
+3. Create a fresh approval with a **new** `--request-id` (or a new hosted
+   matching-code request) carrying both `publicKey` and `pqPublicKey`.
+
+For a fresh installation:
 
 ```sh
-shasum -a 256 -c SHA256SUMS &&
+curl -fL -o scout_tailscale-0.4.0-py3-none-any.whl \
+  https://github.com/openscout-app/scout/releases/download/scout-tailscale-v0.4.0/scout_tailscale-0.4.0-py3-none-any.whl &&
+printf '%s  %s\n' '757fb87093015872dd6cbd0e45fe8446e26d6be36aaf1d13e2b2f1200437422f' 'scout_tailscale-0.4.0-py3-none-any.whl' | shasum -a 256 -c - &&
 uv tool install --python 3.14 ./scout_tailscale-0.4.0-py3-none-any.whl &&
 scout-tailscale --version
 ```
 
-If uv is unavailable, use a dedicated virtualenv:
+If `uv` is unavailable, use a dedicated virtualenv (Python 3.11+ with OpenSSL 3.5+):
 
 ```sh
-shasum -a 256 -c SHA256SUMS &&
+curl -fL -o scout_tailscale-0.4.0-py3-none-any.whl \
+  https://github.com/openscout-app/scout/releases/download/scout-tailscale-v0.4.0/scout_tailscale-0.4.0-py3-none-any.whl &&
+printf '%s  %s\n' '757fb87093015872dd6cbd0e45fe8446e26d6be36aaf1d13e2b2f1200437422f' 'scout_tailscale-0.4.0-py3-none-any.whl' | shasum -a 256 -c - &&
 python3 -m venv "$HOME/.local/share/scout-tailscale" &&
 "$HOME/.local/share/scout-tailscale/bin/python" -m pip install --only-binary=:all: ./scout_tailscale-0.4.0-py3-none-any.whl &&
 "$HOME/.local/share/scout-tailscale/bin/scout-tailscale" --version
@@ -56,16 +70,34 @@ python3 -m venv "$HOME/.local/share/scout-tailscale" &&
 
 Use the executable's full path if its directory is not on PATH. The Linux
 admission and no-hosted-service guide is
-[here](https://github.com/openscout-app/scout/blob/main/docs/linux-tailnet-guest.md);
-ship those instructions only after their CLI prerequisites are merged.
+[here](https://github.com/openscout-app/scout/blob/main/docs/linux-tailnet-guest.md).
 
 ## Without hosted pairing
 
-On the guest, run `scout-tailscale --json key` and share only `publicKey`.
-The owner installs a grant using a runtime-local admin client, for example
-`scout mesh guests grant`, and exports its bootstrap as JSON. Scout 0.4.0 is
-the first release with this command. Verify the node key through a separate
-trusted channel, then import the owner's file:
+On the guest, run `scout-tailscale --json key` and share `publicKey` and
+`pqPublicKey` (never the private key files). The owner installs a grant using
+a runtime-local admin client, for example:
+
+```sh
+scout mesh guests grant \
+  --public-key '<guest-publicKey>' \
+  --pq-public-key '<guest-pqPublicKey>' \
+  --label '<guest-name>' \
+  --agent '<exact-agent-id>' \
+  --expires-at '<ISO-8601-with-timezone>' \
+  --request-id '<stable-decision-id>' \
+  --json > grant.json
+```
+
+Scout `0.7.2+` requires `--pq-public-key` for hybrid guest signing. Automatic
+guard-protected Tailscale TLS binding without joining a peer mesh ships in
+runtimes carrying `#611` (post-`0.8.4`; not present in npm `0.8.4`). Inspect
+`grant.json` before sharing it: verify `transportReady: true` and that
+`bootstrap.card` lists an `https://` Tailscale endpoint plus a 64-hex
+`tls.spkiFingerprint`. If `transportReady` is missing or `false`, bring
+Tailscale up or update the destination runtime to a build carrying `#611`
+rather than silently joining an unmanaged peer mesh. Verify `bootstrap.nodeKeyId`
+through a separate trusted channel, then import the owner's file on the guest:
 
 ```sh
 scout-tailscale connect --bootstrap grant.json --node-key '<verified-node-key-id>' --endpoint '<advertised-https-endpoint>' --proxy direct

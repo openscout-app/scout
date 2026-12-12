@@ -22,11 +22,16 @@ class ReleaseMetadata(unittest.TestCase):
         self.assertEqual(project["license-files"], ["LICENSE"])
         self.assertEqual(project["scripts"], {"scout-tailscale": "scout_tailscale.cli:main"})
 
-    def test_docs_do_not_claim_candidate_is_published(self):
+    def test_docs_match_published_release_metadata(self):
         readme = (ROOT / "README.md").read_text()
-        self.assertIn("0.4.0, not published", readme)
-        self.assertNotIn("releases/download/", readme)
-        self.assertIn("0.4.0 (unreleased candidate)", (ROOT / "CHANGELOG.md").read_text())
+        changelog = (ROOT / "CHANGELOG.md").read_text()
+        self.assertIn("releases/download/scout-tailscale-v0.4.0/scout_tailscale-0.4.0-py3-none-any.whl", readme)
+        self.assertIn("757fb87093015872dd6cbd0e45fe8446e26d6be36aaf1d13e2b2f1200437422f", readme)
+        self.assertIn("--pq-public-key", readme)
+        self.assertIn("pqPublicKey", readme)
+        self.assertNotIn("0.4.0, not published", readme)
+        self.assertIn("## 0.4.0\n", changelog)
+        self.assertNotIn("0.4.0 (unreleased candidate)", changelog)
         self.assertIn("it does not tag, upload, publish", (ROOT / "RELEASE.md").read_text())
 
     def test_bootstrap_help_describes_manual_enrollment(self):
