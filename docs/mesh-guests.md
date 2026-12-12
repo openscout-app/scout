@@ -17,17 +17,23 @@ a task; the grant is not a sandbox for those tools.
    scout-tailscale --json key
    ```
 
-   Give the owner the `publicKey` value. Keep the private key on the guest.
+   Give the owner both the `publicKey` (Ed25519) and `pqPublicKey` (ML-DSA-65)
+   values. Keep the private key files on the guest.
 
 2. On the runtime's machine, choose the label, exact agent IDs, and expiry:
 
    ```sh
    scout mesh guests grant --public-key '<base64-Ed25519-SPKI>' \
+     --pq-public-key '<base64-ML-DSA-65>' \
      --label 'guest-assistant' --agent '<agent-id>' \
      --expires-at '<ISO-8601-timestamp-with-timezone>' \
      --request-id 'guest-approval-1' --json > grant.json
    ```
 
+   Scout 0.7.2+ requires `--pq-public-key` (ML-DSA-65) for hybrid guest signing;
+   guests previously paired with `0.3.x` must upgrade to `scout-tailscale 0.4.0`
+   and be granted again. Approving a guest grant automatically opens
+   guard-protected Tailscale TLS without joining an unmanaged peer mesh.
    Repeat `--agent` to allow more agents. A positional public key is also
    accepted. `--expires-at` accepts an ISO timestamp or epoch milliseconds.
    The runtime caps expiry at 30 days. Read the effective expiry in the output.
@@ -48,8 +54,10 @@ a task; the grant is not a sandbox for those tools.
    scout-tailscale ask --to '<agent-id>' --wait 20 'Describe what you can help with.'
    ```
 
-   The runtime must already advertise a reachable HTTPS mesh endpoint and TLS
-   pin in its signed node card. The guest must already have network access.
+   Approving a guest grant binds guard-protected Tailscale TLS automatically
+   when Tailscale is up (`transportReady: true` in the response) and includes
+   the HTTPS endpoint and TLS SPKI pin in the signed node card. The guest must
+   already have network access.
    Use `--endpoint '<advertised-https-endpoint>'` if the card lists multiple
    endpoints and automatic selection does not choose the reachable one.
    `connect` verifies the signed, pinned connection before reporting success.

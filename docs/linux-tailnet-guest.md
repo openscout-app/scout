@@ -5,10 +5,10 @@ Scout service. It needs two separate permissions: restricted network access
 and a key-bound Scout guest grant. Do not install a Scout runtime on the guest.
 This guide uses out-of-band bootstrap import, not hosted profile pairing.
 
-The owner-side `scout mesh guests` commands ship in Scout 0.4.0 and later.
-Run Scout 0.4.0 or newer on the owner's runtime host.
-Use an operator-provided, checksum-verified client wheel until a public client
-release is explicitly available. A source version is not a publication receipt.
+The owner-side `scout mesh guests` commands ship in Scout 0.7.2+ with hybrid
+post-quantum (`Ed25519 + ML-DSA-65`) signing. Use the published
+[`scout-tailscale-v0.4.0`](https://github.com/openscout-app/scout/releases/tag/scout-tailscale-v0.4.0)
+wheel (`sha256: 757fb87093015872dd6cbd0e45fe8446e26d6be36aaf1d13e2b2f1200437422f`).
 
 ## Prerequisites
 
@@ -100,16 +100,17 @@ SCOUT_CLIENT="$HOME/.local/share/scout-tailscale/bin/scout-tailscale" &&
 
 Stop if verification or installation fails. Do not use sudo pip, disable TLS
 verification, overwrite the full `scout` CLI, or start a runtime on the guest.
-Share only the `publicKey` value with the owner. Keep client state and its
-Ed25519 private key persistent and owner-only. `SCOUT_TAILSCALE_HOME` selects
-a separate state directory when needed; changing it also changes the identity.
+Share both the `publicKey` (Ed25519) and `pqPublicKey` (ML-DSA-65) values with
+the owner. Keep client state and its private key files (`key.pem`, `pq.key`)
+persistent and owner-only. `SCOUT_TAILSCALE_HOME` selects a separate state
+directory when needed; changing it also changes the identity.
 
 ## 4. Owner: grant exact agent access
 
 On the runtime's own machine, choose a future expiry and exact allowed agent:
 
 ```sh
-scout mesh guests grant --public-key '<guest-public-key>' --label 'linux-guest' --agent '<agent-id>' --expires-at '<future-ISO-timestamp-with-timezone>' --request-id 'linux-guest-approval-1' --json > grant.json
+scout mesh guests grant --public-key '<guest-public-key>' --pq-public-key '<guest-pq-public-key>' --label 'linux-guest' --agent '<agent-id>' --expires-at '<future-ISO-timestamp-with-timezone>' --request-id 'linux-guest-approval-1' --json > grant.json
 ```
 
 Repeat `--agent` for more exact IDs. The runtime caps expiry at 30 days; read
