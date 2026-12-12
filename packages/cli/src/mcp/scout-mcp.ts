@@ -8328,26 +8328,6 @@ export function createScoutMcpServer(options: {
         }
         const query = params.toString();
         const path = query ? `/v1/flights?${query}` : "/v1/flights";
-        const resolvedSocketPath = (() => {
-          const matchedDefaultSocket = resolveBrokerSocketPathForBaseUrl(brokerUrl);
-          if (matchedDefaultSocket) {
-            return requestEnv.OPENSCOUT_BROKER_SOCKET_PATH?.trim() || matchedDefaultSocket;
-          }
-          const envSocket = requestEnv.OPENSCOUT_BROKER_SOCKET_PATH?.trim();
-          const envBrokerUrl = requestEnv.OPENSCOUT_BROKER_URL?.trim();
-          if (envSocket && envBrokerUrl) {
-            try {
-              if (new URL(brokerUrl).toString() === new URL(envBrokerUrl).toString()) {
-                return envSocket;
-              }
-            } catch {
-              if (brokerUrl.trim() === envBrokerUrl) {
-                return envSocket;
-              }
-            }
-          }
-          return null;
-        })();
         const payload = await requestScoutBrokerJson<{
           flights?: ScoutFlightRecord[];
           totalMatched?: number;
@@ -8357,7 +8337,7 @@ export function createScoutMcpServer(options: {
           path,
           {
             signal: AbortSignal.timeout(10_000),
-            socketPath: resolvedSocketPath,
+            socketPath: resolveBrokerSocketPathForBaseUrl(brokerUrl),
           },
         );
         const flights = Array.isArray(payload?.flights) ? payload.flights : [];
@@ -8492,10 +8472,13 @@ export function createScoutMcpServer(options: {
             );
           }
 
-          const backendTotal = typeof scopedResult.totalMatched === "number"
-            ? scopedResult.totalMatched
+          const hasBackendTotal = typeof scopedResult.totalMatched === "number";
+          const backendTotal = hasBackendTotal
+            ? scopedResult.totalMatched!
             : scopedResult.flights.length;
-          const backendTruncated = backendTotal > scopedResult.flights.length;
+          const backendTruncated = hasBackendTotal
+            ? backendTotal > scopedResult.flights.length
+            : scopedResult.flights.length >= pageLimit;
           const sorted = scopedResult.flights
             .filter((flight) => !opts?.state || flight.state === opts.state)
             .sort((a, b) => (b.startedAt ?? 0) - (a.startedAt ?? 0));
@@ -8504,7 +8487,7 @@ export function createScoutMcpServer(options: {
           const backendConfirmedStateFilter = !stateRequested || scopedResult.stateFiltered === true;
           const legacyUnfilteredTruncated = stateRequested
             && !backendConfirmedStateFilter
-            && (backendTruncated || scopedResult.flights.length >= pageLimit);
+            && backendTruncated;
           const totalMatched = backendConfirmedStateFilter
             ? Math.max(backendTotal, sorted.length)
             : sorted.length;

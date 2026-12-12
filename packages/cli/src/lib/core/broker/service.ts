@@ -4950,21 +4950,30 @@ async function readScoutInvocationStream(
     const reader = streamResponse.body.getReader();
     const decoder = new TextDecoder();
     let buffer = "";
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) return latest;
-      buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, "\n");
+    try {
       while (true) {
-        const delimiterIndex = buffer.indexOf("\n\n");
-        if (delimiterIndex === -1) break;
-        const block = buffer.slice(0, delimiterIndex);
-        buffer = buffer.slice(delimiterIndex + 2);
-        latest = applyInvocationStreamBlock(block, latest);
-        options.onSnapshot(latest);
-        if (isTerminalFlightStateValue(latest.flight?.state)) {
-          controller.abort();
-          return latest;
+        const { done, value } = await reader.read();
+        if (done) return latest;
+        buffer = (buffer + decoder.decode(value, { stream: true })).replace(/\r\n/g, "\n");
+        while (true) {
+          const delimiterIndex = buffer.indexOf("\n\n");
+          if (delimiterIndex === -1) break;
+          const block = buffer.slice(0, delimiterIndex);
+          buffer = buffer.slice(delimiterIndex + 2);
+          latest = applyInvocationStreamBlock(block, latest);
+          options.onSnapshot(latest);
+          if (isTerminalFlightStateValue(latest.flight?.state)) {
+            controller.abort();
+            return latest;
+          }
         }
+      }
+    } finally {
+      void reader.cancel().catch(() => {});
+      try {
+        reader.releaseLock();
+      } catch {
+        // Reader already released.
       }
     }
   } finally {
@@ -4981,7 +4990,8 @@ function applyInvocationStreamBlock(
   if (!trimmed || trimmed.startsWith(":")) return current;
   let eventName = "";
   const dataLines: string[] = [];
-  for (const line of trimmed.split("\n")) {
+  for (const rawLine of trimmed.split("\n")) {
+    const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
     if (line.startsWith("event:")) eventName = line.slice("event:".length).trim();
     if (line.startsWith("data:")) dataLines.push(line.slice("data:".length).trim());
   }

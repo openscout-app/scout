@@ -1587,7 +1587,38 @@ describe("providers and scout_query MCP tools", () => {
       await legacyHarness.close();
     }
 
-    // 2. Live UDS broker A in env MUST NOT hijack requests destined for explicit HTTP broker B.
+    // 1b. Legacy broker with exact 200 records (totalMatched === 200) and 1 match is NOT truncated.
+    const exactPageFlights: ScoutFlightRecord[] = Array.from({ length: 200 }, (_, i) => ({
+      id: `flt-exact-${i}`,
+      invocationId: `inv-exact-${i}`,
+      requesterId: "agent-caller-legacy",
+      targetAgentId: "worker-1",
+      state: i === 0 ? "failed" : "completed",
+      startedAt: 2_000 + i,
+    }));
+    const exactLegacyHarness = await connectTestServer({
+      profile: "query",
+      agentEnv: "agent-caller-legacy",
+      listFlightsImpl: async () => ({
+        flights: exactPageFlights,
+        totalMatched: 200,
+      }),
+    });
+    try {
+      const res = await exactLegacyHarness.client.callTool({
+        name: "scout_query",
+        arguments: { code: `return await scout.flights({ state: "failed", limit: 10 });` },
+      });
+      expect(res.isError).not.toBe(true);
+      const val = (res.structuredContent as { value: any }).value;
+      expect(val.totalMatched).toBe(1);
+      expect(val.truncated).toBe(false);
+    } finally {
+      await exactLegacyHarness.close();
+    }
+
+    // 2. Live UDS broker A in env MUST NOT hijack requests destined for explicit HTTP broker B
+    // (both when B is not process-default AND when B IS process-default while requestEnv carries A's socket).
     const { createServer } = await import("node:http");
     const udsDir = makeTempDir();
     const socketPathA = join(udsDir, "broker-a.sock");
@@ -1618,13 +1649,14 @@ describe("providers and scout_query MCP tools", () => {
 
     const prevSocket = process.env.OPENSCOUT_BROKER_SOCKET_PATH;
     const prevUrl = process.env.OPENSCOUT_BROKER_URL;
+    const brokerBUrl = brokerB.url.toString().replace(/\/$/, "");
     process.env.OPENSCOUT_BROKER_SOCKET_PATH = socketPathA;
     process.env.OPENSCOUT_BROKER_URL = "http://127.0.0.1:43110";
     try {
       const explicitBrokerHarness = await connectTestServer({
         profile: "query",
         agentEnv: "agent-uds-test",
-        brokerUrl: brokerB.url.toString().replace(/\/$/, ""),
+        brokerUrl: brokerBUrl,
         brokerSocketPath: socketPathA,
         useRealListFlights: true,
       });
@@ -1640,6 +1672,30 @@ describe("providers and scout_query MCP tools", () => {
         expect(val.flights.map((f: any) => f.id)).toEqual(["flt-from-b"]);
       } finally {
         await explicitBrokerHarness.close();
+      }
+
+      // Inverse config: broker B is process-default (no socket for B), while requestEnv carries broker A's live UDS.
+      process.env.OPENSCOUT_BROKER_URL = brokerBUrl;
+      process.env.OPENSCOUT_BROKER_SOCKET_PATH = join(udsDir, "missing-b.sock");
+      const inverseBrokerHarness = await connectTestServer({
+        profile: "query",
+        agentEnv: "agent-uds-test",
+        brokerUrl: brokerBUrl,
+        brokerSocketPath: socketPathA,
+        useRealListFlights: true,
+      });
+      try {
+        const res = await inverseBrokerHarness.client.callTool({
+          name: "scout_query",
+          arguments: { code: `return await scout.flights();` },
+        });
+        expect(res.isError).not.toBe(true);
+        const val = (res.structuredContent as { value: any }).value;
+        expect(brokerAHits).toBe(0);
+        expect(brokerBHits).toBe(2);
+        expect(val.flights.map((f: any) => f.id)).toEqual(["flt-from-b"]);
+      } finally {
+        await inverseBrokerHarness.close();
       }
     } finally {
       if (prevSocket === undefined) delete process.env.OPENSCOUT_BROKER_SOCKET_PATH;
