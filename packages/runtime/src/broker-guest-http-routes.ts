@@ -42,10 +42,13 @@ export type BrokerGuestHttpDeps = {
   nodeCard?: () => SignedNodeCard;
   /**
    * Ensures the runtime's authenticated direct TLS listener is bound when an
-   * owner approves a guest grant so `bootstrap.card` immediately carries live
-   * HTTPS endpoints and the TLS SPKI pin without requiring manual mesh setup.
+   * owner approves an active guest grant so `bootstrap.card` immediately
+   * carries live HTTPS endpoints and the TLS SPKI pin without requiring manual
+   * mesh setup or persisting operator mesh scope.
    */
   ensureGuestTransport?: () => Promise<void>;
+  /** Called after a guest grant is revoked so guest-only TLS can stand down when no active grants remain. */
+  onGuestGrantRevoked?: () => Promise<void>;
   listAgents: () => BrokerGuestAgentSummary[];
   ensureGuestActor: (actor: ActorIdentity) => Promise<void>;
   /** The guest's direct thread with the target, through the canonical conversation writer. */
@@ -261,7 +264,7 @@ async function handleGrantAdmin(
         ownerHandle: body.ownerHandle,
         expiresAt: body.expiresAt,
       }, now);
-      if (deps.ensureGuestTransport) {
+      if (deps.ensureGuestTransport && guestGrantStatus(grant, now) === "active") {
         try {
           await deps.ensureGuestTransport();
         } catch (bindError) {
@@ -271,18 +274,26 @@ async function handleGrantAdmin(
           );
         }
       }
+      const card = deps.nodeCard?.() ?? null;
+      const transportReady = Boolean(
+        card
+        && card.endpoints.some((endpoint) => endpoint.startsWith("https://"))
+        && typeof card.tls?.spkiFingerprint === "string"
+        && /^[0-9a-f]{64}$/.test(card.tls.spkiFingerprint),
+      );
       // The bootstrap is what the owner's app projects to the hosted service
       // for the client's claim: this node's signed card (identity, endpoints,
       // TLS SPKI pin) plus the grant reference. It carries no secret.
       json(response, 200, {
         created,
+        transportReady,
         grant: guestGrantView(grant, now),
         bootstrap: {
           protocol: GUEST_PROTOCOL_VERSION,
           grantId: grant.id,
           nodeId: deps.nodeId,
           nodeKeyId: deps.nodeKeyId,
-          card: deps.nodeCard?.() ?? null,
+          card,
         },
       });
     } catch (error) {
@@ -300,6 +311,16 @@ async function handleGrantAdmin(
       if (!revoked) {
         json(response, 404, { error: "not_found" });
         return;
+      }
+      if (deps.onGuestGrantRevoked) {
+        try {
+          await deps.onGuestGrantRevoked();
+        } catch (reconcileError) {
+          console.warn(
+            "[openscout-runtime] guest transport reconciliation failed:",
+            reconcileError instanceof Error ? reconcileError.message : String(reconcileError),
+          );
+        }
       }
       json(response, 200, { ok: true, grant: guestGrantView(revoked, now) });
     } catch (error) {

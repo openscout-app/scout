@@ -101,7 +101,7 @@ import { IntegrationSlackDeliveryService } from "./integration-slack-delivery.js
 import { SlackWorkerSupervisor } from "./slack-worker-supervisor.js";
 import { verifySlackWorkerCredentials } from "./slack-worker-process.js";
 import { BrokerIntegrationSetupService } from "./broker-integration-setup.js";
-import { GuestGrantStore, guestGrantStatus } from "./guest-access.js";
+import { GuestGrantStore } from "./guest-access.js";
 import { BrokerExternalSessionService } from "./broker-external-session-service.js";
 import { BrokerT3Service } from "./t3/broker-service.js";
 import { externalSessionConnections, devinSessionTransport } from "./external-session-transport.js";
@@ -5547,10 +5547,13 @@ const routeRequest = createBrokerHttpRouter({
     nodeCard: currentSignedNodeCard,
     ensureGuestTransport: async () => {
       if (!meshBindController || meshInstanceRefusal) return;
-      if (meshBindController.getState().scope === "mesh" && meshBindController.hasNonLoopbackListener()) {
-        return;
+      await meshBindController.setGuestTransportActive(true);
+    },
+    onGuestGrantRevoked: async () => {
+      if (!meshBindController || meshInstanceRefusal) return;
+      if (!guestGrantStore?.hasActiveGrant(Date.now())) {
+        await meshBindController.setGuestTransportActive(false);
       }
-      await meshBindController.applyScope("mesh");
     },
     // Milestone one: only agents whose authority is this node. A guest ask is
     // never forwarded to, or recreated on, another node.
@@ -5896,13 +5899,8 @@ try {
     supportDirectory,
     logger: console,
     mdnsAllowed: () => directNetworkingEnabled(),
-    resolveTlsAddresses: () => {
-      const explicitTailscaleOnly = process.env.OPENSCOUT_MESH_TLS_TAILSCALE_ONLY?.trim();
-      const tailscaleOnly = explicitTailscaleOnly
-        ? explicitTailscaleOnly === "1"
-        : !directNetworkingEnabled();
-      return findMeshTlsBindAddresses(undefined, tailscaleOnly);
-    },
+    hasActiveGuestGrant: () => Boolean(guestGrantStore?.hasActiveGrant(Date.now())),
+    resolveGuestTlsAddresses: () => findMeshTlsBindAddresses(undefined, true),
     onStateChange: async (state) => {
       advertiseScope = state.scope;
       brokerUrl = state.brokerUrl;
@@ -5916,12 +5914,15 @@ try {
       });
     },
   });
-  const hasActiveGuestGrant = Boolean(
-    !meshInstanceRefusal
-    && guestGrantStore?.list().some((grant) => guestGrantStatus(grant, Date.now()) === "active"),
-  );
-  const initialBindScope = bootAdvertiseScope === "mesh" || hasActiveGuestGrant ? "mesh" : "local";
-  await meshBindController.start(initialBindScope);
+  await meshBindController.start(bootAdvertiseScope);
+  if (!meshInstanceRefusal && guestGrantStore?.hasActiveGrant(Date.now())) {
+    await meshBindController.setGuestTransportActive(true).catch((error) => {
+      console.warn(
+        "[openscout-runtime] guest-only TLS startup bind deferred:",
+        error instanceof Error ? error.message : String(error),
+      );
+    });
+  }
   // Refresh mutable advertise/url from the controller's actual state.
   {
     const state = meshBindController.getState();
