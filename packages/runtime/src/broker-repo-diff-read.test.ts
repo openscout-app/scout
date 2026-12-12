@@ -1,5 +1,5 @@
 import { afterAll, expect, test } from "bun:test";
-import { mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { EventEmitter } from "node:events";
@@ -36,6 +36,53 @@ test("missing worktree and unavailable backend remain distinct failures, never e
   expect(await read(url())).toEqual({ status: 503, body: { error: "repo_diff_unavailable" } });
   expect(await read(new URL(`http://local/?path=${root}/missing`))).toEqual({ status: 404, body: { error: "repo_diff_path_not_found" } });
   expect((await createRepoDiffReadHandler(async () => snapshot)(url())).status).toBe(200);
+});
+
+test("out-of-policy paths return indistinguishable 403 denials before filesystem inspection and after symlink resolution", async () => {
+  const allowedDir = join(root, "allowed");
+  const secretDir = join(root, "secret");
+  const secretFile = join(secretDir, "file.txt");
+  const escapeLink = join(allowedDir, "escape");
+  mkdirSync(allowedDir, { recursive: true });
+  mkdirSync(secretDir, { recursive: true });
+  writeFileSync(secretFile, "classified");
+  symlinkSync(secretDir, escapeLink);
+
+  let backendCalls = 0;
+  const read = createRepoDiffReadHandler(async () => { backendCalls += 1; return snapshot; });
+  const permits = (repo: string) => repo === allowedDir || repo.startsWith(`${allowedDir}/`);
+
+  for (const candidate of [
+    secretDir,
+    join(secretDir, "missing"),
+    secretFile,
+    escapeLink,
+  ]) {
+    expect(await read(new URL(`http://local/?path=${encodeURIComponent(candidate)}`), permits)).toEqual({
+      status: 403,
+      body: { error: "principal_policy_denied" },
+    });
+  }
+  expect(backendCalls).toBe(0);
+  // Authorized caller still receives distinct 404 for missing path inside its allowed root.
+  expect(await read(new URL(`http://local/?path=${encodeURIComponent(join(allowedDir, "missing"))}`), permits)).toEqual({
+    status: 404,
+    body: { error: "repo_diff_path_not_found" },
+  });
+  // Unreadable directory under authorized root returns 403 repo_diff_path_unreadable (when non-root).
+  if (typeof process.getuid === "function" && process.getuid() !== 0) {
+    const lockedDir = join(allowedDir, "locked");
+    mkdirSync(lockedDir, { recursive: true });
+    chmodSync(lockedDir, 0o000);
+    try {
+      expect(await read(new URL(`http://local/?path=${encodeURIComponent(join(lockedDir, "sub"))}`), permits)).toEqual({
+        status: 403,
+        body: { error: "repo_diff_path_unreadable" },
+      });
+    } finally {
+      chmodSync(lockedDir, 0o700);
+    }
+  }
 });
 
 test("overload is bounded and releases its slot on failure", async () => {

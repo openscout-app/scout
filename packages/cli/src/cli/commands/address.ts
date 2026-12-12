@@ -170,7 +170,9 @@ async function resolveControlPlane(
     const platform = deps.platform ?? process.platform;
     const setupStep = platform === "darwin"
       ? "Run `scout mesh bridge connect` first"
-      : "On Linux, configure a mode-0600 bridge token file (see `scout mesh bridge --help`) first";
+      : platform === "linux"
+        ? "On Linux, configure a mode-0600 bridge token file (see `scout mesh bridge --help`) first"
+        : "Configure a mode-0600 bridge token file (see `scout mesh bridge --help`) first";
     throw new ScoutCliError(
       `No approved host bridge credential found. ${setupStep}${suffix}.`,
     );

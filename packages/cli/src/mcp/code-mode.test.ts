@@ -1340,10 +1340,33 @@ describe("providers and scout_query MCP tools", () => {
     expect(coordQuery).toContain("`scout_query`");
     expect(coordQuery).not.toContain("scua_");
 
+    const compQuery = buildScoutMcpInstructions(resolveLocalMcpProfile("computer,query").includes, { env: {} });
+    expect(compQuery).toContain("scua_browser_open");
+    expect(compQuery).toContain("scua_drive_begin");
+    expect(compQuery).toContain("`scout_query`");
+    expect(compQuery).not.toContain("`ask`");
+
+    const compTasks = buildScoutMcpInstructions(resolveLocalMcpProfile("computer,tasks").includes, { env: {} });
+    expect(compTasks).toContain("scua_drive_begin");
+    expect(compTasks).toContain("`scout_board_read`");
+    expect(compTasks).not.toContain("`ask`");
+
+    const browserOnly = buildScoutMcpInstructions((name) => name === "scua_browser_open", { env: {} });
+    expect(browserOnly).toContain("scua_browser_open");
+    expect(browserOnly).not.toContain("scua_drive_");
+    expect(browserOnly).not.toContain("scua_wm_");
+
+    const replyOnly = buildScoutMcpInstructions((name) => name === "reply", { env: {} });
+    expect(replyOnly).toContain("`reply`");
+    expect(replyOnly).not.toContain("`ask`");
+    expect(replyOnly).not.toContain("`invocations_wait`");
+
     const queryOnly = buildScoutMcpInstructions((name) => name === "scout_query", { env: {} });
     expect(queryOnly).toBe(SCOUT_QUERY_MCP_INSTRUCTIONS);
 
     const computer = buildScoutMcpInstructions(resolveLocalMcpProfile("computer").includes, { env: {} });
     expect(computer).toBe(SCOUT_COMPUTER_MCP_INSTRUCTIONS);
+
+    expect(buildScoutMcpInstructions(() => false, { env: {} })).toBe("");
   });
 });

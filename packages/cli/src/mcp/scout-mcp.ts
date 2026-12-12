@@ -3740,47 +3740,97 @@ export const SCOUT_QUERY_MCP_INSTRUCTIONS = [
   "- When Scout cannot do what you need, say which call failed and how, instead of working around it silently.",
 ].join("\n");
 
-/** Build server instructions filtered to tools actually registered by `toolFilter`. */
+/** Build server instructions by independently composing only the capability groups enabled by `toolFilter`. */
 export function buildScoutMcpInstructions(
   toolFilter: (toolName: string) => boolean,
   options: { env: NodeJS.ProcessEnv; shared?: boolean },
 ): string {
   const hasAsk = toolFilter("ask");
-  const hasComputer = toolFilter("scua_act") || toolFilter("scua_browser_open") || toolFilter("scua_wm_windows");
+  const hasReply = toolFilter("reply");
+  const hasWait = toolFilter("invocations_wait") || toolFilter("invocations_get");
+  const hasLookup = toolFilter("agents_search") || toolFilter("hosts_list");
+  const hasShow = toolFilter("show");
+  const hasBrowser = toolFilter("scua_browser_open");
+  const hasDrive = toolFilter("scua_drive_begin");
+  const hasWm = toolFilter("scua_wm_windows");
+  const hasComputer = hasBrowser || hasDrive || hasWm || toolFilter("scua_act");
   const hasQuery = toolFilter("scout_query");
+  const hasBoard = toolFilter("scout_board_read");
+  const hasBoardInline = !options.shared && toolFilter("show_board_inline");
+  const hasCoord = hasAsk || hasReply || hasWait || hasLookup || hasShow;
 
-  if (!hasAsk && hasComputer) {
-    return SCOUT_COMPUTER_MCP_INSTRUCTIONS;
+  if (!hasCoord && !hasComputer && !hasQuery && !hasBoard && !hasBoardInline) {
+    return "";
   }
-  if (!hasAsk && !hasComputer && hasQuery) {
+  if (!hasCoord && !hasComputer && !hasBoard && !hasBoardInline && hasQuery) {
     return SCOUT_QUERY_MCP_INSTRUCTIONS;
   }
 
-  const lines = SCOUT_MCP_INSTRUCTIONS.split("\n").filter((line) => {
-    if (line.includes("scua_browser_")) return toolFilter("scua_browser_open");
-    if (line.includes("scua_drive_")) return toolFilter("scua_drive_begin");
-    if (line.includes("scua_wm_")) return toolFilter("scua_wm_windows");
-    if (line.includes("publish with `show`")) return toolFilter("show");
-    if (line.includes("`agents_search`")) return toolFilter("agents_search") || toolFilter("hosts_list");
-    if (line.includes("`invocations_wait`")) return toolFilter("invocations_wait") || toolFilter("reply");
-    if (line.includes("`ask`")) return hasAsk;
-    return true;
-  });
+  const lines: string[] = [];
+  if (hasCoord) {
+    lines.push("Scout carries work between agents on this machine and on the operator's other mesh machines.");
+  } else if (hasComputer) {
+    lines.push("Scout computer use: see and drive apps, browsers and windows on the operator's Mac.");
+  } else if (hasQuery) {
+    lines.push("Scout Query: run strictly read-only async JavaScript in QuickJS WASM (`scout_query`) to join local Scout metadata.");
+  } else {
+    lines.push("Scout workspace tools.");
+  }
 
+  if (hasAsk) {
+    lines.push(
+      "- Ask another agent: `ask` (owned work, returns a receipt). Target a launch profile directly (`to: \"fable\"`, `\"opus\"`, `\"kimi\"`, `\"grok\"`, or `profile`), a `projectPath` + `harness`, or an existing agent/session. Use fyi=true for news only.",
+    );
+    if (hasLookup) {
+      lines.push(
+        "- Only look up recipients (`agents_search`, `hosts_list`) when the target is ambiguous or you are continuing prior work; if you already know the target or launch profile, call `ask` directly.",
+      );
+    }
+    lines.push(
+      "- Work on another machine: `ask` with `on` (e.g. build-host), `projectPath` (folder on that machine), and `runtime` or `harness`. Do not ssh in to launch agents.",
+    );
+  }
+  if (hasWait || hasAsk || hasReply) {
+    const followParts: string[] = [];
+    if (hasWait) followParts.push("Follow up on an ask with `invocations_wait` / `invocations_get`.");
+    if (hasAsk) followParts.push("Reach the operator with `ask` (operator=true).");
+    if (hasReply) followParts.push("Answer an assigned task with `reply` by task ref (the harness final turn is already an answer).");
+    if (followParts.length > 0) lines.push(`- ${followParts.join(" ")}`);
+  }
+  if (hasBrowser) {
+    lines.push(
+      `- Web pages (real browsers first, never headless Playwright/Puppeteer): \`scua_browser_open\` (\`mode: "managed"\` for screenshots/resize/clean profiles, or Companion/Safari) then \`scua_browser_snapshot\` / \`scua_browser_click\` / \`scua_browser_fill\` / \`scua_browser_screenshot\`.${hasDrive ? " No `scua_drive_begin` needed." : ""}`,
+    );
+  }
+  if (hasDrive) {
+    lines.push(
+      "- Native macOS apps on the off-screen Agent Screen: `scua_drive_begin` (`targets: [\"agent-screen\", \"<bundleId>\"]`, `tiers: [\"read\", \"act\"]`) then `scua_layer_open` / `scua_layer_snapshot` / `scua_act` / `scua_drive_release`. Scout Computer starts automatically on demand; errors return `retryable` and `next`.",
+    );
+  }
+  if (hasWm) {
+    lines.push(
+      "- Window layout: `scua_wm_*` (`scua_wm_windows`, `scua_wm_place`, `scua_wm_stage`, `scua_wm_distribute`, `scua_wm_undo`) needs no lease.",
+    );
+  }
+  if (hasDrive && !hasCoord && toolFilter("scua_drive_release")) {
+    lines.push("- Release every lease with `scua_drive_release` when you are done, with a one-line summary of what you did.");
+  }
+  if (hasShow) {
+    lines.push("- Visual progress, before/after captures, or diagrams: publish with `show`.");
+  }
   if (hasQuery) {
-    lines.splice(
-      Math.max(1, lines.length - 1),
-      0,
+    lines.push(
       "- Multi-source read-only queries: `scout_query` (`describe: \"all\"` for its QuickJS TypeScript API, or `code: \"...\"` to join local metadata in one call).",
     );
   }
-  if (toolFilter("scout_board_read")) {
+  if (hasBoard) {
     lines.push(SCOUT_BOARD_MCP_INSTRUCTIONS);
   }
-  if (!options.shared && toolFilter("show_board_inline")) {
+  if (hasBoardInline) {
     const extra = boardInstructions(options.env);
     if (extra) lines.push(extra);
   }
+  lines.push("- When Scout cannot do what you need, say which call failed and how, instead of working around it silently.");
   return lines.join("\n");
 }
 
@@ -8237,7 +8287,7 @@ export function createScoutMcpServer(options: {
         section: "core",
         methodName: "flights",
         methodDts:
-          "/** Caller-owned flights via scoped /v1/flights (no reply bodies). Requires OPENSCOUT_SESSION_ID or OPENSCOUT_AGENT; otherwise returns ownerScope: \"unavailable\" and flights: []. */\n  flights(opts?: { flightId?: string; state?: \"queued\" | \"waking\" | \"running\" | \"waiting\" | \"completed\" | \"failed\" | \"cancelled\"; limit?: number }): Promise<{ ownerId: string | null; ownerScope: \"session\" | \"agent\" | \"unavailable\"; totalMatched: number; truncated: boolean; flights: Array<{ id: string; invocationId: string; requesterId: string; targetAgentId: string; state: string; startedAt: number | null; completedAt: number | null; labels: string[]; waitingOnKind: string | null }> }>;",
+          "/** Caller-owned flights via scoped /v1/flights (no reply bodies). Requires an explicit session or agent identity binding (e.g. session id, agent env, or active reply context); otherwise returns ownerScope: \"unavailable\" and flights: []. */\n  flights(opts?: { flightId?: string; state?: \"queued\" | \"waking\" | \"running\" | \"waiting\" | \"completed\" | \"failed\" | \"cancelled\"; limit?: number }): Promise<{ ownerId: string | null; ownerScope: \"session\" | \"agent\" | \"unavailable\"; totalMatched: number; truncated: boolean; flights: Array<{ id: string; invocationId: string; requesterId: string; targetAgentId: string; state: string; startedAt: number | null; completedAt: number | null; labels: string[]; waitingOnKind: string | null }> }>;",
         inputSchema: z.object({
           flightId: z.string().trim().min(1).max(200).optional(),
           state: z.enum(QUERY_FLIGHT_STATES).optional(),

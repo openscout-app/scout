@@ -21,18 +21,52 @@ export const REPO_DIFF_READ_LIMITS = Object.freeze({
   maxLinesPerHunk: 200, timeoutMs: 5_000, includeBinaryPatch: false,
 });
 
-/** Absolute worktree identity and literal repository-relative filters only. */
-export async function parseRepoDiffRead(url: URL): Promise<RepoDiffSnapshotOptions> {
+/** Pure lexical validation of query parameters (never touches the filesystem). */
+function parseRepoDiffQueryParams(url: URL): {
+  rawPath: string;
+  layers: RepoDiffSnapshotOptions["layers"];
+  paths: string[];
+  baseRef?: string;
+  compareRef?: string;
+  tier: "patch" | "summary";
+} {
   const allowed = new Set(["path", "file", "layers", "baseRef", "compareRef", "tier"]);
   for (const key of url.searchParams.keys()) {
     if (!allowed.has(key) || (key !== "file" && url.searchParams.getAll(key).length !== 1)) throw new RepoDiffQueryError("Unknown or repeated diff parameter.");
   }
-  const path = url.searchParams.get("path");
-  if (!path || path.length > 4096 || path.includes("\0") || !isAbsolute(path)) throw new RepoDiffQueryError("path must be an absolute worktree directory.");
+  const rawPath = url.searchParams.get("path");
+  if (!rawPath || rawPath.length > 4096 || rawPath.includes("\0") || !isAbsolute(rawPath)) throw new RepoDiffQueryError("path must be an absolute worktree directory.");
+  const selected = (url.searchParams.get("layers") ?? "branch,unstaged,staged").split(",");
+  if (!selected.length || selected.length > 3 || new Set(selected).size !== selected.length || selected.some(value => !layers.has(value))) throw new RepoDiffQueryError("Invalid diff layers.");
+  const paths = url.searchParams.getAll("file");
+  if (paths.length > 200) throw new RepoDiffQueryError("At most 200 file filters are allowed.");
+  for (const filePath of paths) {
+    if (!filePath || filePath.length > 4096 || isAbsolute(filePath) || /[\0\\*?\[\]:]/u.test(filePath)) throw new RepoDiffQueryError("file must be a literal relative path.");
+  }
+  const refs = ["baseRef", "compareRef"] as const;
+  for (const ref of refs) {
+    const value = url.searchParams.get(ref);
+    if (value !== null && (!value || value.length > 256 || value.startsWith("-") || /[\0\r\n]/u.test(value))) throw new RepoDiffQueryError("Invalid Git ref.");
+  }
+  const tier = url.searchParams.get("tier") ?? "patch";
+  if (tier !== "patch" && tier !== "summary") throw new RepoDiffQueryError("tier must be patch or summary.");
+  return {
+    rawPath,
+    layers: selected as RepoDiffSnapshotOptions["layers"],
+    paths,
+    ...(url.searchParams.has("baseRef") ? { baseRef: url.searchParams.get("baseRef")! } : {}),
+    ...(url.searchParams.has("compareRef") ? { compareRef: url.searchParams.get("compareRef")! } : {}),
+    tier,
+  };
+}
+
+/** Absolute worktree identity and literal repository-relative filters only. */
+export async function parseRepoDiffRead(url: URL): Promise<RepoDiffSnapshotOptions> {
+  const parsed = parseRepoDiffQueryParams(url);
   // A missing/unreadable worktree is a failure, never a successful empty diff.
   let worktreePath: string;
   try {
-    worktreePath = await realpath(path);
+    worktreePath = await realpath(parsed.rawPath);
     if (!(await stat(worktreePath)).isDirectory()) throw new RepoDiffQueryError("path must be a directory.");
   } catch (error) {
     if (error instanceof RepoDiffQueryError) throw error;
@@ -45,28 +79,17 @@ export async function parseRepoDiffRead(url: URL): Promise<RepoDiffSnapshotOptio
     }
     throw error;
   }
-  const selected = (url.searchParams.get("layers") ?? "branch,unstaged,staged").split(",");
-  if (!selected.length || selected.length > 3 || new Set(selected).size !== selected.length || selected.some(value => !layers.has(value))) throw new RepoDiffQueryError("Invalid diff layers.");
-  const paths = url.searchParams.getAll("file");
-  if (paths.length > 200) throw new RepoDiffQueryError("At most 200 file filters are allowed.");
-  for (const path of paths) {
-    if (!path || path.length > 4096 || isAbsolute(path) || /[\0\\*?\[\]:]/u.test(path)) throw new RepoDiffQueryError("file must be a literal relative path.");
-    const child = relative(worktreePath, resolve(worktreePath, path));
+  for (const filePath of parsed.paths) {
+    const child = relative(worktreePath, resolve(worktreePath, filePath));
     if (!child || child === ".." || child.startsWith(`..${sep}`) || isAbsolute(child)) throw new RepoDiffQueryError("file must stay within the worktree.");
   }
-  const refs = ["baseRef", "compareRef"] as const;
-  for (const ref of refs) {
-    const value = url.searchParams.get(ref);
-    if (value !== null && (!value || value.length > 256 || value.startsWith("-") || /[\0\r\n]/u.test(value))) throw new RepoDiffQueryError("Invalid Git ref.");
-  }
-  const tier = url.searchParams.get("tier") ?? "patch";
-  if (tier !== "patch" && tier !== "summary") throw new RepoDiffQueryError("tier must be patch or summary.");
   return {
-    worktreePath, layers: selected as RepoDiffSnapshotOptions["layers"],
-    ...(paths.length ? { paths: [...new Set(paths)] } : {}),
-    ...(url.searchParams.has("baseRef") ? { baseRef: url.searchParams.get("baseRef") } : {}),
-    ...(url.searchParams.has("compareRef") ? { compareRef: url.searchParams.get("compareRef") } : {}),
-    limits: { ...REPO_DIFF_READ_LIMITS, includeRawPatch: tier === "patch", includeParsedHunks: tier === "patch" },
+    worktreePath,
+    layers: parsed.layers,
+    ...(parsed.paths.length ? { paths: [...new Set(parsed.paths)] } : {}),
+    ...(parsed.baseRef !== undefined ? { baseRef: parsed.baseRef } : {}),
+    ...(parsed.compareRef !== undefined ? { compareRef: parsed.compareRef } : {}),
+    limits: { ...REPO_DIFF_READ_LIMITS, includeRawPatch: parsed.tier === "patch", includeParsedHunks: parsed.tier === "patch" },
   };
 }
 
@@ -90,8 +113,17 @@ export function createRepoDiffReadHandler(read: RepoDiffRead = readCoreRepoDiff)
     if (active >= 2) return { status: 503, body: { error: "repo_diff_busy", retryable: true } };
     active++;
     try {
+      const lexical = parseRepoDiffQueryParams(url);
+      // Gate restricted callers BEFORE any filesystem probing (realpath/stat) so out-of-policy
+      // missing paths, files, and unreadable dirs are indistinguishable from existing dirs.
+      if (permits && !permits(resolve(lexical.rawPath))) {
+        return { status: 403, body: { error: "principal_policy_denied" } };
+      }
       const options = await parseRepoDiffRead(url);
-      if (permits && !permits(options.worktreePath)) return { status: 403, body: { error: "principal_policy_denied" } };
+      // Retain canonical-path authorization after realpath() to stop symlink escapes.
+      if (permits && !permits(options.worktreePath)) {
+        return { status: 403, body: { error: "principal_policy_denied" } };
+      }
       const snapshot = await read(options);
       return { status: 200, body: { ...snapshot, scope: { kind: "worktree", label: "Worktree diff", worktreePath: options.worktreePath, filteredPaths: options.paths ?? [] } } };
     } catch (error) {
