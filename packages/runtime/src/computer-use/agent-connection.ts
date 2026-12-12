@@ -111,6 +111,12 @@ export type HeldComputerAgentConnectionOptions = {
   readToken?: () => Promise<string | undefined>;
   connectTimeoutMs?: number;
   defaultTimeoutMs?: number;
+  /** Cooldown before retrying an unresponsive Unix socket after falling back to TCP (default 30s). */
+  unixFallbackCooldownMs?: number;
+  /** Cap on the first unconfirmed RPC over Unix before failing over to TCP (default 1500ms). */
+  unixProbeTimeoutMs?: number;
+  /** Clock override for tests. */
+  now?: () => number;
   /** Calls waiting for a connection or an answer; one more is refused as busy. */
   maxPending?: number;
 };
@@ -119,6 +125,9 @@ type Waiter = { resolve: (reply: HeldAgentReply) => void; timer: ReturnType<type
 
 export class HeldComputerAgentConnection {
   private socket?: AgentSocketLike;
+  private socketTransport: "unix" | "tcp" | null = null;
+  private socketConfirmed = false;
+  private unixBackoffUntil = 0;
   private connecting?: Promise<AgentSocketLike | null>;
   private readonly waiters = new Map<string, Waiter>();
   private readonly closeListeners = new Set<() => void>();
@@ -131,6 +140,9 @@ export class HeldComputerAgentConnection {
   private readonly readToken: () => Promise<string | undefined>;
   private readonly connectTimeoutMs: number;
   private readonly defaultTimeoutMs: number;
+  private readonly unixFallbackCooldownMs: number;
+  private readonly unixProbeTimeoutMs: number;
+  private readonly now: () => number;
   private readonly maxPending: number;
   private lastEndpointDescription: string;
 
@@ -144,6 +156,9 @@ export class HeldComputerAgentConnection {
     this.readToken = options.readToken ?? (() => readAgentCapabilityToken(defaultAgentCapabilityTokenPath()));
     this.connectTimeoutMs = options.connectTimeoutMs ?? 1_500;
     this.defaultTimeoutMs = options.defaultTimeoutMs ?? 10_000;
+    this.unixFallbackCooldownMs = options.unixFallbackCooldownMs ?? 30_000;
+    this.unixProbeTimeoutMs = options.unixProbeTimeoutMs ?? 1_500;
+    this.now = options.now ?? Date.now;
     this.maxPending = options.maxPending ?? 32;
     this.lastEndpointDescription = this.preferUnixOnly && this.socketPath ? this.socketPath : this.url;
   }
@@ -168,28 +183,57 @@ export class HeldComputerAgentConnection {
     try {
       const socket = await this.ensureConnected();
       if (!socket) return { ok: false, failure: "unreachable", error: `Scout Computer agent is not reachable at ${this.lastEndpointDescription}.` };
-      const token = await this.readToken().catch(() => undefined);
-      if (this.socket !== socket) return { ok: false, failure: "closed", error: "Scout Computer agent connection closed." };
-      const id = `scout-runtime-${randomUUID()}`;
       const timeoutMs = options.timeoutMs ?? this.defaultTimeoutMs;
-      return await new Promise<HeldAgentReply>((resolve) => {
-        const timer = setTimeout(() => {
-          this.waiters.delete(id);
-          resolve({ ok: false, failure: "timeout", error: `Scout Computer agent did not answer ${method} in time.` });
-        }, timeoutMs);
-        this.waiters.set(id, { resolve, timer });
-        try {
-          socket.send(JSON.stringify({ id, method, params: withAgentCapabilityToken(params, token) }));
-        } catch {
-          clearTimeout(timer);
-          this.waiters.delete(id);
-          resolve({ ok: false, failure: "closed", error: "Scout Computer agent connection closed." });
-        }
-      });
+      const isUnconfirmedUnix = this.socketTransport === "unix" && !this.socketConfirmed && !this.preferUnixOnly;
+      const attemptTimeoutMs = isUnconfirmedUnix ? Math.min(timeoutMs, this.unixProbeTimeoutMs) : timeoutMs;
+      const reply = await this.sendOnSocket(socket, method, params, attemptTimeoutMs);
+      if (
+        reply.failure === "timeout"
+        && isUnconfirmedUnix
+        && this.socket === socket
+        && !this.socketConfirmed
+      ) {
+        // A launchd-owned Unix socket can accept connect() even when no agent
+        // thread is reading it. Because no frame has ever arrived on this
+        // socket (so no lease can exist on it), back off Unix briefly and fail
+        // over cleanly to the loopback WebSocket endpoint.
+        this.unixBackoffUntil = this.now() + this.unixFallbackCooldownMs;
+        this.dropSocket(socket);
+        try { socket.close(1000, "unix unresponsive"); } catch { /* already closed */ }
+        const fallback = await this.ensureConnected();
+        if (!fallback) return reply;
+        return await this.sendOnSocket(fallback, method, params, timeoutMs);
+      }
+      return reply;
     } finally {
       this.outstanding -= 1;
     }
   };
+
+  private async sendOnSocket(
+    socket: AgentSocketLike,
+    method: string,
+    params: Record<string, string>,
+    timeoutMs: number,
+  ): Promise<HeldAgentReply> {
+    const token = await this.readToken().catch(() => undefined);
+    if (this.socket !== socket) return { ok: false, failure: "closed", error: "Scout Computer agent connection closed." };
+    const id = `scout-runtime-${randomUUID()}`;
+    return await new Promise<HeldAgentReply>((resolve) => {
+      const timer = setTimeout(() => {
+        this.waiters.delete(id);
+        resolve({ ok: false, failure: "timeout", error: `Scout Computer agent did not answer ${method} in time.` });
+      }, timeoutMs);
+      this.waiters.set(id, { resolve, timer });
+      try {
+        socket.send(JSON.stringify({ id, method, params: withAgentCapabilityToken(params, token) }));
+      } catch {
+        clearTimeout(timer);
+        this.waiters.delete(id);
+        resolve({ ok: false, failure: "closed", error: "Scout Computer agent connection closed." });
+      }
+    });
+  }
 
   /** Closes the socket. The agent then cancels every lease begun on it. */
   close(): void {
@@ -206,19 +250,27 @@ export class HeldComputerAgentConnection {
   }
 
   private async open(): Promise<AgentSocketLike | null> {
-    if (this.socketPath && (this.preferUnixOnly || existsSync(this.socketPath))) {
+    const canTryUnix = Boolean(
+      this.socketPath
+      && (this.preferUnixOnly || (existsSync(this.socketPath) && this.now() >= this.unixBackoffUntil)),
+    );
+    if (canTryUnix) {
       const unixTimeoutMs = this.preferUnixOnly ? this.connectTimeoutMs : Math.min(this.connectTimeoutMs, 400);
-      this.lastEndpointDescription = this.socketPath;
-      const unixSocket = await this.openWith(() => this.connectUnix(this.socketPath!), unixTimeoutMs);
+      this.lastEndpointDescription = this.socketPath!;
+      const unixSocket = await this.openWith(() => this.connectUnix(this.socketPath!), "unix", unixTimeoutMs);
       if (unixSocket || this.preferUnixOnly) return unixSocket;
       this.lastEndpointDescription = `${this.socketPath} or ${this.url}`;
-      return this.openWith(() => this.connect(this.url), this.connectTimeoutMs);
+      return this.openWith(() => this.connect(this.url), "tcp", this.connectTimeoutMs);
     }
     this.lastEndpointDescription = this.url;
-    return this.openWith(() => this.connect(this.url), this.connectTimeoutMs);
+    return this.openWith(() => this.connect(this.url), "tcp", this.connectTimeoutMs);
   }
 
-  private openWith(factory: () => AgentSocketLike, timeoutMs = this.connectTimeoutMs): Promise<AgentSocketLike | null> {
+  private openWith(
+    factory: () => AgentSocketLike,
+    transport: "unix" | "tcp",
+    timeoutMs = this.connectTimeoutMs,
+  ): Promise<AgentSocketLike | null> {
     return new Promise((resolve) => {
       let settled = false;
       let socket: AgentSocketLike | undefined;
@@ -242,18 +294,23 @@ export class HeldComputerAgentConnection {
         settled = true;
         clearTimeout(timer);
         this.socket = opened;
+        this.socketTransport = transport;
+        this.socketConfirmed = false;
         resolve(opened);
       });
-      opened.addEventListener("message", (event) => this.onMessage(event.data));
+      opened.addEventListener("message", (event) => this.onMessage(opened, event.data));
       opened.addEventListener("error", () => { if (settled) this.dropSocket(opened); else fail(); });
       opened.addEventListener("close", () => { if (settled) this.dropSocket(opened); else fail(); });
     });
   }
 
-  private onMessage(data: unknown): void {
+  private onMessage(socket: AgentSocketLike, data: unknown): void {
     let frame: { id?: unknown; ok?: unknown; result?: unknown; error?: unknown };
     try { frame = JSON.parse(String(data)); } catch { return; }
     if (!frame || typeof frame.id !== "string") return;
+    if (this.socket === socket) {
+      this.socketConfirmed = true;
+    }
     const waiter = this.waiters.get(frame.id);
     if (!waiter) return;
     clearTimeout(waiter.timer);
@@ -267,6 +324,8 @@ export class HeldComputerAgentConnection {
   private dropSocket(socket: AgentSocketLike): void {
     if (this.socket !== socket) return;
     this.socket = undefined;
+    this.socketTransport = null;
+    this.socketConfirmed = false;
     for (const waiter of this.waiters.values()) {
       clearTimeout(waiter.timer);
       waiter.resolve({ ok: false, failure: "closed", error: "Scout Computer agent connection closed." });
