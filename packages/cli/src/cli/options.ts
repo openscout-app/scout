@@ -102,6 +102,10 @@ export type ScoutAskCommandOptions = ContextRootOptions & {
   aliasHost?: string;
   /** `--on <host>`: start the session on that mesh machine; --project is a path there. */
   onHost?: string;
+  /** Explicit bearer token for outbound `https://...` A2A asks. */
+  a2aToken?: string;
+  /** Explicit WAG issuer URL for outbound `https://...` A2A asks. */
+  a2aIssuer?: string;
 };
 
 export type ScoutImplicitAskCommandOptions = ScoutAskCommandOptions;
@@ -958,6 +962,8 @@ export function parseAskCommandOptions(
   let decisionFile: string | undefined;
   let aliasProject: string | undefined;
   let aliasHost: string | undefined;
+  let a2aToken: string | undefined;
+  let a2aIssuer: string | undefined;
   const labels: string[] = [];
   const messageParts: string[] = [];
   let firstMessageIndex: number | undefined;
@@ -1240,12 +1246,50 @@ export function parseAskCommandOptions(
       index = value.nextIndex;
       continue;
     }
+    if (current === "--a2a-token" || current.startsWith("--a2a-token=")) {
+      const value = parseAskFlagValue(parsed.args, index, "--a2a-token");
+      if (!value.value.trim()) missingFlagValue("--a2a-token");
+      a2aToken = value.value.trim();
+      index = value.nextIndex;
+      continue;
+    }
+    if (current === "--a2a-issuer" || current.startsWith("--a2a-issuer=")) {
+      const value = parseAskFlagValue(parsed.args, index, "--a2a-issuer");
+      if (!value.value.trim()) missingFlagValue("--a2a-issuer");
+      a2aIssuer = value.value.trim();
+      index = value.nextIndex;
+      continue;
+    }
     if (current.startsWith("-")) throw new ScoutCliError(unknownScoutFlagMessage("ask", current));
     firstMessageIndex ??= index;
     messageParts.push(current);
   }
 
+  // Support positional remote A2A URLs: `scout ask https://a2a.openscout.app/@owner/agent "message"`.
+  if (
+    !targetLabel
+    && !task.operator
+    && !task.ref
+    && !task.continue
+    && !projectPath
+    && !runtimeProfile
+    && !role
+    && !channel
+    && messageParts.length > 0
+    && /^(?:https:\/\/|http:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?\/)/i.test(messageParts[0]!)
+  ) {
+    targetLabel = messageParts.shift()!.trim();
+    targets.push(targetLabel);
+  }
   let message = messageParts.join(" ").trim();
+  const isRemoteUrlTarget = Boolean(
+    targetLabel && /^(?:https:\/\/|http:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?\/)/i.test(targetLabel),
+  );
+  if (isRemoteUrlTarget) {
+    if (task.operator || task.fyi || callbackFile || decisionFile || channel || projectPath || onHost) {
+      throw new ScoutCliError("Remote A2A URL asks cannot be combined with --operator, --fyi, --channel, --project, --on, --callback, or --decision.");
+    }
+  }
   harness = mergeRuntimeDimension("harness", harness, runtimeLiteralHarness);
   model = mergeRuntimeDimension("model", model, runtimeLiteralModel);
   reasoningEffort = mergeRuntimeDimension("reasoning effort", reasoningEffort, runtimeLiteralEffort);
@@ -1388,6 +1432,8 @@ export function parseAskCommandOptions(
     aliasProject,
     aliasHost,
     ...(onHost ? { onHost } : {}),
+    ...(a2aToken ? { a2aToken } : {}),
+    ...(a2aIssuer ? { a2aIssuer } : {}),
   };
 }
 

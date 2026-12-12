@@ -182,11 +182,6 @@ export function createAddressQueryService(deps: AddressQueryServiceDeps = {}) {
       if (!validation.valid) {
         throw new Error(`Invalid exposure policy: ${validation.errors.join("; ")}`);
       }
-      if (isEdgeRoutableScope(policy.scope) && policy.posture === "approve-on-effect") {
-        throw new Error(
-          "Posture 'approve-on-effect' is not yet enforced by local brokers; choose 'read-only', 'sandboxed', or explicit 'auto'.",
-        );
-      }
 
       const before = existing?.policy ?? null;
       return {

@@ -123,4 +123,93 @@ describe("scout address CLI", () => {
       ),
     ).rejects.toThrow(/public cardVisibility/);
   });
+
+  test("supports approve-on-effect posture and peer invite create/list/redeem/revoke lifecycle", async () => {
+    const dir = makeTempDir();
+    const calls: Array<{ method: string; url: string; body?: unknown }> = [];
+    const fetchImpl = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+      const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+      calls.push({ method, url, body });
+      if (method === "PUT" && url.includes("/v1/a2a/admin/targets/")) {
+        return Response.json({ ok: true });
+      }
+      if (method === "POST" && url.endsWith("/v1/a2a/admin/invites")) {
+        return Response.json({
+          invite: {
+            inviteId: "a2ainv_123",
+            workloadId: body.workloadId,
+            agentId: "reviewer",
+            canonicalUrl: "https://a2a.openscout.app/@alice/reviewer",
+            workloadUrl: `https://a2a.openscout.app/w/${body.workloadId}`,
+            allowedActions: body.allowedActions,
+            maxUses: body.maxUses ?? 1,
+            useCount: 0,
+            note: body.note ?? null,
+            expiresAt: null,
+            grantExpiresAt: null,
+            revokedAt: null,
+            createdAt: "2026-12-12T10:00:00.000Z",
+          },
+          token: "ai_abcdefghijklmnopqrstuvwxyz0123456789",
+          redeemPath: "/v1/a2a/invites/redeem",
+        });
+      }
+      if (method === "POST" && url.endsWith("/v1/a2a/invites/redeem")) {
+        return Response.json({
+          ok: true,
+          inviteId: "a2ainv_123",
+          workloadId: "wl_11111111111111111111111111111111",
+          agentId: "reviewer",
+          canonicalUrl: "https://a2a.openscout.app/@alice/reviewer",
+          workloadUrl: "https://a2a.openscout.app/w/wl_11111111111111111111111111111111",
+          principalId: "wag:https://id.openscout.app/peer-2",
+          allowedActions: ["discover", "request"],
+          expiresAt: null,
+        });
+      }
+      if (method === "DELETE" && url.endsWith("/v1/a2a/admin/invites/a2ainv_123")) {
+        return Response.json({ ok: true, revoked: true });
+      }
+      return new Response("not found", { status: 404 });
+    }) as unknown as typeof fetch;
+
+    const deps = {
+      storeOptions: { supportDirectory: dir },
+      workloadOptions: { supportDirectory: dir },
+      hostCredential: async () => ({ token: "osbr_host_123", relayOrigin: "https://mcp.openscout.app" }),
+      fetchImpl,
+    };
+
+    const setCap = captureContext("json");
+    await runAddressCommand(
+      setCap.ctx,
+      ["set", "reviewer", "--scope", "owner", "--owner", "alice", "--posture", "approve-on-effect"],
+      deps,
+    );
+    expect(JSON.parse(setCap.output()).policy.posture).toBe("approve-on-effect");
+
+    const createCap = captureContext("json");
+    await runAddressCommand(
+      createCap.ctx,
+      ["invite", "create", "reviewer", "--actions", "discover,request", "--max-uses", "3", "--note", "Design partner"],
+      deps,
+    );
+    const created = JSON.parse(createCap.output());
+    expect(created.invite.inviteId).toBe("a2ainv_123");
+    expect(created.token).toMatch(/^ai_/);
+
+    const redeemCap = captureContext("json");
+    await runAddressCommand(
+      redeemCap.ctx,
+      ["invite", "redeem", created.token, "--principal", "wag:https://id.openscout.app/peer-2"],
+      deps,
+    );
+    expect(JSON.parse(redeemCap.output()).ok).toBe(true);
+
+    const revokeCap = captureContext("json");
+    await runAddressCommand(revokeCap.ctx, ["invite", "revoke", "a2ainv_123"], deps);
+    expect(JSON.parse(revokeCap.output()).revoked).toBe(true);
+  });
 });

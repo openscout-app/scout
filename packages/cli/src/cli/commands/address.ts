@@ -1,9 +1,13 @@
+import { readFileSync } from "node:fs";
 import { parseArgs } from "node:util";
 import {
+  A2A_ADMIN_INVITES_PATH,
   A2A_ADMIN_REVOCATIONS_PATH,
   A2A_ADMIN_TARGETS_PATH,
   A2A_ADMIN_TEAMS_PATH,
   A2A_GRANT_ACTIONS,
+  A2A_INVITE_REDEEM_PATH,
+  a2aAdminInvitePath,
   a2aAdminTargetGrantPrincipalPath,
   a2aAdminTargetGrantsPath,
   a2aAdminTargetPath,
@@ -14,6 +18,7 @@ import {
   buildScopedA2AUrl,
   isEdgeRoutableScope,
   isValidA2AGrantAction,
+  isValidA2APeerInviteToken,
   isValidWorkloadId,
   validateAgentExposurePolicy,
   type A2AAdminGrantUpsertRequest,
@@ -21,6 +26,11 @@ import {
   type A2AAdminTargetUpsertRequest,
   type A2AAdminTeamMemberUpsertRequest,
   type A2AGrantAction,
+  type A2APeerInviteCreateRequest,
+  type A2APeerInviteCreateResponse,
+  type A2APeerInviteRecord,
+  type A2APeerInviteRedeemRequest,
+  type A2APeerInviteRedeemResponse,
   type AgentCardVisibility,
   type AgentExecutionPosture,
   type AgentExposurePolicy,
@@ -54,7 +64,7 @@ const ADDRESS_USAGE = [
   "  list [--remote] [--json]                        List local (and optionally remote) A2A addresses",
   "  set <agent> --scope <machine|owner|team|global> Set an agent's scoped address and sync to the edge",
   "      [--team <slug>] [--owner <handle>] [--node <slug>] [--slug <slug>]",
-  "      [--posture <read-only|sandboxed|auto>]",
+  "      [--posture <read-only|approve-on-effect|sandboxed|auto>]",
   "      [--card <private|members|public>] [--offline-queue <hub|reject>]",
   "      [--issuer <url>]... [--subject <sub>]... [--max-ttl <seconds>]",
   "      [--name <display>] [--description <text>] [--local-only] [--dry-run] [--json]",
@@ -67,6 +77,10 @@ const ADDRESS_USAGE = [
   "  team disable <team-slug> [--dry-run] [--json]",
   "  team add-member <team-slug> --principal <id> [--role owner|admin|member] [--actions ...] [--dry-run] [--json]",
   "  team remove-member <team-slug> --principal <id> [--dry-run] [--json]",
+  "  invite create <agent|wl_...> [--actions discover,request,read-own] [--max-uses <n>] [--expires-at <iso>] [--note <text>] [--dry-run] [--json]",
+  "  invite list [--workload <agent|wl_...>] [--json]",
+  "  invite revoke <invite-id> [--dry-run] [--json]",
+  "  invite redeem [<ai_...>] [--token-file <path>] [--principal <id>] [--issuer <url>] [--subject <sub>] [--json]",
   "  revoke-subject --issuer <url> --subject <sub> [--reason <text>] [--dry-run] [--json]",
   "",
   "Shorthand: `scout address <agent> --scope ...` is equivalent to `scout address set <agent> --scope ...`.",
@@ -80,6 +94,7 @@ const RESERVED_SUBCOMMANDS = new Set([
   "grant",
   "ungrant",
   "team",
+  "invite",
   "revoke-subject",
   "help",
 ]);
@@ -353,11 +368,6 @@ export async function runAddressCommand(
     const validation = validateAgentExposurePolicy(policy);
     if (!validation.valid) {
       throw new ScoutCliError(`Invalid exposure policy: ${validation.errors.join("; ")}`);
-    }
-    if (isEdgeRoutableScope(policy.scope) && policy.posture === "approve-on-effect" && !values["dry-run"]) {
-      throw new ScoutCliError(
-        "Posture 'approve-on-effect' is not yet enforced by local brokers; choose --posture read-only, sandboxed, or explicit auto.",
-      );
     }
 
     const canonicalUrl = buildScopedA2AUrl(policy);
@@ -642,6 +652,143 @@ export async function runAddressCommand(
       return;
     }
     throw new ScoutCliError(`Unknown team subcommand '${teamSub}'.`);
+  }
+
+  if (sub === "invite") {
+    const inviteSub = subArgs[0];
+    const inviteArgs = subArgs.slice(1);
+    if (!inviteSub || inviteSub === "--help" || inviteSub === "-h") {
+      ctx.output.writeText(ADDRESS_USAGE);
+      return;
+    }
+    const { values, positionals } = parseArgs({
+      args: inviteArgs,
+      allowPositionals: true,
+      options: {
+        actions: { type: "string" },
+        "max-uses": { type: "string" },
+        "expires-at": { type: "string" },
+        "grant-expires-at": { type: "string" },
+        note: { type: "string" },
+        workload: { type: "string" },
+        "token-file": { type: "string" },
+        principal: { type: "string" },
+        issuer: { type: "string" },
+        subject: { type: "string" },
+        "control-url": { type: "string" },
+        "dry-run": { type: "boolean" },
+      },
+    });
+
+    if (inviteSub === "list") {
+      const endpoint = await resolveControlPlane(ctx, deps, values["control-url"]);
+      const workloadRef = values.workload?.trim();
+      const workloadId = workloadRef ? resolveWorkloadIdForTargetArg(workloadRef, deps.storeOptions).workloadId : undefined;
+      const query = workloadId ? `?workloadId=${encodeURIComponent(workloadId)}` : "";
+      const res = await callControlApi<{ invites: A2APeerInviteRecord[] }>(
+        endpoint,
+        "GET",
+        `${A2A_ADMIN_INVITES_PATH}${query}`,
+        undefined,
+        fetchImpl,
+      );
+      ctx.output.writeValue(res, () => {
+        if (!res.invites?.length) return "No A2A peer invites found.";
+        return res.invites
+          .map((inv) =>
+            `${inv.inviteId}  ${inv.agentId} (${inv.workloadId})  uses=${inv.useCount}/${inv.maxUses}  actions=${inv.allowedActions.join(",")}${inv.revokedAt ? "  [revoked]" : ""}`,
+          )
+          .join("\n");
+      });
+      return;
+    }
+
+    if (inviteSub === "create") {
+      const targetArg = positionals[0]?.trim();
+      if (!targetArg) throw new ScoutCliError("Usage: scout address invite create <agent|wl_...> [options]");
+      const { workloadId, agentId } = resolveWorkloadIdForTargetArg(targetArg, deps.storeOptions);
+      const maxUses = values["max-uses"] !== undefined ? Number(values["max-uses"]) : 1;
+      if (!Number.isInteger(maxUses) || maxUses < 1 || maxUses > 100) {
+        throw new ScoutCliError("--max-uses must be an integer between 1 and 100.");
+      }
+      const body: A2APeerInviteCreateRequest = {
+        workloadId,
+        allowedActions: parseActionsCsv(values.actions),
+        maxUses,
+        ...(values["expires-at"]?.trim() ? { expiresAt: values["expires-at"].trim() } : {}),
+        ...(values["grant-expires-at"]?.trim() ? { grantExpiresAt: values["grant-expires-at"].trim() } : {}),
+        ...(values.note?.trim() ? { note: values.note.trim() } : {}),
+      };
+      if (values["dry-run"]) {
+        ctx.output.writeValue({ dryRun: true, agentId, invite: body }, () =>
+          `[dry-run] Would create peer invite for ${agentId ?? workloadId} (maxUses=${maxUses}, actions=${body.allowedActions.join(",")}).`,
+        );
+        return;
+      }
+      const endpoint = await resolveControlPlane(ctx, deps, values["control-url"]);
+      const res = await callControlApi<A2APeerInviteCreateResponse>(
+        endpoint,
+        "POST",
+        A2A_ADMIN_INVITES_PATH,
+        body,
+        fetchImpl,
+      );
+      ctx.output.writeValue(res, () => [
+        `Created A2A peer invite ${res.invite.inviteId} for ${res.invite.agentId} (${res.invite.canonicalUrl}).`,
+        `Token (shown once — share out-of-band): ${res.token}`,
+        `Redeem with: scout address invite redeem --token-file <file> (or OPENSCOUT_A2A_INVITE_TOKEN)`,
+      ].join("\n"));
+      return;
+    }
+
+    if (inviteSub === "revoke") {
+      const inviteId = positionals[0]?.trim();
+      if (!inviteId) throw new ScoutCliError("Usage: scout address invite revoke <invite-id>");
+      if (values["dry-run"]) {
+        ctx.output.writeValue({ dryRun: true, inviteId, action: "revoke" }, () =>
+          `[dry-run] Would revoke A2A peer invite '${inviteId}'.`,
+        );
+        return;
+      }
+      const endpoint = await resolveControlPlane(ctx, deps, values["control-url"]);
+      const res = await callControlApi(endpoint, "DELETE", a2aAdminInvitePath(inviteId), undefined, fetchImpl);
+      ctx.output.writeValue(res, () => `Revoked A2A peer invite '${inviteId}'.`);
+      return;
+    }
+
+    if (inviteSub === "redeem") {
+      let token = positionals[0]?.trim() || ctx.env.OPENSCOUT_A2A_INVITE_TOKEN?.trim() || "";
+      if (values["token-file"]?.trim()) {
+        try {
+          token = readFileSync(values["token-file"].trim(), "utf8").trim();
+        } catch (error) {
+          throw new ScoutCliError(`Could not read --token-file: ${error instanceof Error ? error.message : String(error)}`);
+        }
+      }
+      if (!isValidA2APeerInviteToken(token)) {
+        throw new ScoutCliError("A valid ai_... peer invite token is required (pass positional token, --token-file, or OPENSCOUT_A2A_INVITE_TOKEN).");
+      }
+      const body: A2APeerInviteRedeemRequest = {
+        token,
+        ...(values.principal?.trim() ? { principalId: values.principal.trim() } : {}),
+        ...(values.issuer?.trim() ? { issuer: values.issuer.trim() } : {}),
+        ...(values.subject?.trim() ? { subject: values.subject.trim() } : {}),
+      };
+      const endpoint = await resolveControlPlane(ctx, deps, values["control-url"]);
+      const res = await callControlApi<A2APeerInviteRedeemResponse>(
+        endpoint,
+        "POST",
+        A2A_INVITE_REDEEM_PATH,
+        body,
+        fetchImpl,
+      );
+      ctx.output.writeValue(res, () =>
+        `Redeemed peer invite for ${res.agentId} (${res.canonicalUrl}) as ${res.principalId} [${res.allowedActions.join(", ")}].`,
+      );
+      return;
+    }
+
+    throw new ScoutCliError(`Unknown invite subcommand '${inviteSub}'.`);
   }
 
   if (sub === "revoke-subject") {

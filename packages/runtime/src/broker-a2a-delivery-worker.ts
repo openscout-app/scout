@@ -23,6 +23,7 @@ import {
 } from "@openscout/protocol";
 
 import type { LocalA2AExposureRecord } from "./a2a-exposure-store.js";
+import type { BrokerA2AApprovalStore } from "./broker-a2a-approvals.js";
 import type { BrokerA2ARemoteCallContext, BrokerA2AService } from "./broker-a2a-service.js";
 import { isMeshBridgeCredentialAudience } from "./mesh-bridge-config.js";
 import type { MeshBridgeCredential } from "./mesh-bridge-credential.js";
@@ -57,6 +58,8 @@ export interface BrokerA2ADeliveryWorkerOptions {
     workloadId: string,
     callerPrincipalId: string,
   ) => FlightRecord | undefined;
+  /** Optional durable operator approval store for `approve-on-effect` remote A2A tasks. */
+  approvalStore?: BrokerA2AApprovalStore;
   pollIntervalMs?: number;
   heartbeatIntervalMs?: number;
   flightPollMs?: number;
@@ -328,6 +331,7 @@ export function createBrokerA2ADeliveryWorker(
     }
 
     const remoteContext = buildVerifiedRemoteContext(task);
+    let operatorApprovalId: string | undefined;
 
     // H5 + H7: Deduplicate against durable broker flights scoped by edgeTaskId + workloadId + callerPrincipalId.
     // If a reclaimed task already has cancelRequested=true, never dispatch fresh work — only attempt
@@ -368,6 +372,79 @@ export function createBrokerA2ADeliveryWorker(
       });
       return ok ? "completed" : "rejected";
     } else {
+      // Mandatory fail-closed pre-execution operator approval gate for `approve-on-effect`.
+      if (localRecord.policy.posture === "approve-on-effect") {
+        if (!options.approvalStore) {
+          await writeResult(endpoint, task.taskId, {
+            leaseToken: task.leaseToken,
+            state: "TASK_STATE_REJECTED",
+            errorMessage: "Posture 'approve-on-effect' requires a local operator approval store.",
+          });
+          return "rejected";
+        }
+        let approval = options.approvalStore.enqueueOrGet({
+          edgeTaskId: task.taskId,
+          workloadId: task.workloadId,
+          agentId: localRecord.agentId,
+          callerPrincipalId: task.callerPrincipalId.trim(),
+          issuer: task.issuer,
+          subject: task.subject,
+          scope: task.scope,
+          ...(task.teamId ? { teamId: task.teamId } : {}),
+          text: task.text,
+          expiresAt: task.expiresAt,
+        });
+        const approvalDeadline = now() + maxTaskWaitMs;
+        let lastApprovalHeartbeatAt = now();
+        while (!stopped && approval.status === "pending" && now() < approvalDeadline) {
+          if (now() - lastApprovalHeartbeatAt >= heartbeatIntervalMs) {
+            lastApprovalHeartbeatAt = now();
+            try {
+              const hb = await postControlJson<A2ABrokerHeartbeatResponse>(
+                endpoint,
+                a2aBrokerTaskHeartbeatPath(task.taskId),
+                { leaseToken: task.leaseToken, leaseSeconds },
+              );
+              if (hb.status === 404 || hb.status === 409) {
+                return "rejected";
+              }
+              if (hb.body?.cancelRequested) {
+                options.approvalStore.decide(approval.approvalId, "deny", {
+                  decidedBy: "caller",
+                  note: "Canceled by caller while awaiting operator approval.",
+                });
+                const ok = await writeResult(endpoint, task.taskId, {
+                  leaseToken: task.leaseToken,
+                  state: "TASK_STATE_CANCELED",
+                  summary: "Task canceled while awaiting operator approval.",
+                });
+                return ok ? "completed" : "rejected";
+              }
+            } catch {
+              // Transient heartbeat failure; retry on next interval.
+            }
+          }
+          await sleep(flightPollMs);
+          approval = options.approvalStore.get(approval.approvalId) ?? approval;
+        }
+        if (approval.status !== "approved") {
+          const reason = approval.status === "denied"
+            ? (approval.decisionNote ? `Denied by operator: ${approval.decisionNote}` : "Denied by local operator.")
+            : approval.status === "expired"
+            ? "Approval request expired before operator decision."
+            : "Timed out waiting for local operator approval.";
+          await writeResult(endpoint, task.taskId, {
+            leaseToken: task.leaseToken,
+            state: "TASK_STATE_REJECTED",
+            errorMessage: reason,
+          });
+          return "rejected";
+        }
+        operatorApprovalId = approval.approvalId;
+        remoteContext.operatorApproved = true;
+        remoteContext.approvalId = approval.approvalId;
+      }
+
       const sendResponse = await options.a2aService.handleJsonRpc(
         {
           jsonrpc: "2.0",
@@ -401,6 +478,9 @@ export function createBrokerA2ADeliveryWorker(
       const acceptedTask = (sendResponse.result as { task?: A2ATask } | undefined)?.task;
       flightId = acceptedTask?.id;
       latestTask = acceptedTask;
+      if (flightId && operatorApprovalId) {
+        options.approvalStore?.markDispatched(operatorApprovalId, flightId);
+      }
       if (!flightId) {
         await writeResult(endpoint, task.taskId, {
           leaseToken: task.leaseToken,

@@ -208,6 +208,7 @@ export * from "./broker-work-orchestrator.js";
 export * from "./workload-grant.js";
 export * from "./workload-grant-client.js";
 export * from "./a2a-exposure-store.js";
+export * from "./broker-a2a-approvals.js";
 export * from "./broker-a2a-posture.js";
 export * from "./broker-a2a-delivery-worker.js";
 export { meshBridgeCredentialSource, readMeshBridgeCredential, type MeshBridgeCredential } from "./mesh-bridge-credential.js";

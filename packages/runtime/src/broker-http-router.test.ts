@@ -3387,3 +3387,57 @@ test("st1 broker mutations verify signatures, scope, direct transport and the ex
   expect((await post(token)).response.status).toBe(401);
   expect(writes.length).toBe(1);
 });
+
+test("A2A approval endpoints enforce machine-local operator fences and single-shot decisions", async () => {
+  const { createBrokerA2AApprovalStore } = await import("./broker-a2a-approvals.js");
+  const dir = mkdtempSync(join(tmpdir(), "scout-router-a2a-approvals-"));
+  try {
+    const store = createBrokerA2AApprovalStore({ supportDirectory: dir });
+    const pending = store.enqueueOrGet({
+      edgeTaskId: "task-router-1",
+      workloadId: "wl_1111111111111111",
+      agentId: "builder",
+      callerPrincipalId: "wag:https://issuer.example/peer-1",
+      issuer: "https://issuer.example",
+      subject: "peer-1",
+      scope: "owner",
+      text: "Check status",
+      expiresAt: new Date(Date.now() + 60_000).toISOString(),
+    });
+    const h = createHarness({ a2aApprovalStore: store });
+    const operatorCtx = { transport: "loopback" as const, operator: true };
+
+    expect((await requestRouter(h, "GET", "/v1/a2a/approvals", { transportContext: { transport: "remote" } })).response.status).toBe(403);
+    expect((await requestRouter(h, "GET", "/v1/a2a/approvals", { headers: { origin: "https://evil.example" }, transportContext: operatorCtx })).response.status).toBe(403);
+    expect((await requestRouter(h, "GET", "/v1/a2a/approvals", { transportContext: { transport: "loopback", scoped: true } })).response.status).toBe(403);
+
+    const listed = await requestRouter(h, "GET", "/v1/a2a/approvals?status=pending", { transportContext: operatorCtx });
+    expect(listed.response.status).toBe(200);
+    expect((listed.body as { approvals: Array<{ approvalId: string }> }).approvals.map((a) => a.approvalId)).toEqual([pending.approvalId]);
+
+    const decidePath = `/v1/a2a/approvals/${encodeURIComponent(pending.approvalId)}/decide`;
+    const nonOperator = await requestRouter(h, "POST", decidePath, {
+      body: { decision: "approve" },
+      transportContext: { transport: "loopback", attribution: { source: "agent", actorId: "builder" } },
+    });
+    expect(nonOperator.response.status).toBe(403);
+
+    const approved = await requestRouter(h, "POST", decidePath, {
+      body: { decision: "approve", note: "looks safe" },
+      transportContext: operatorCtx,
+    });
+    expect(approved.response.status).toBe(200);
+    expect((approved.body as { approval: { status: string; decisionNote?: string } }).approval).toMatchObject({
+      status: "approved",
+      decisionNote: "looks safe",
+    });
+
+    const duplicate = await requestRouter(h, "POST", decidePath, {
+      body: { decision: "deny" },
+      transportContext: operatorCtx,
+    });
+    expect(duplicate.response.status).toBe(409);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

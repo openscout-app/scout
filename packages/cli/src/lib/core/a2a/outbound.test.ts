@@ -1,0 +1,140 @@
+import { describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+import {
+  isRemoteA2AUrl,
+  parseRemoteA2AUrl,
+  runOutboundA2AAsk,
+} from "./outbound.ts";
+import { parseAskCommandOptions } from "../../../cli/options.ts";
+
+describe("outbound A2A 1.0 client", () => {
+  test("detects and validates remote HTTPS and loopback HTTP URLs fail-closed", () => {
+    expect(isRemoteA2AUrl("https://a2a.openscout.app/@alice/reviewer")).toBe(true);
+    expect(isRemoteA2AUrl("http://127.0.0.1:43110/a2a")).toBe(true);
+    expect(isRemoteA2AUrl("http://example.com/a2a")).toBe(false);
+    expect(isRemoteA2AUrl("@reviewer")).toBe(false);
+    expect(() => parseRemoteA2AUrl("https://user:pass@a2a.openscout.app/@alice/reviewer")).toThrow(/embedded credentials/);
+    expect(() => parseRemoteA2AUrl("http://example.com/@alice/reviewer")).toThrow(/must use https/);
+  });
+
+  test("exchanges WAG assertion at /oauth/token, sends SendMessage, and polls GetTask in inline mode", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "scout-a2a-outbound-"));
+    try {
+      const seen: Array<{ url: string; method: string; auth: string | null; body: string }> = [];
+      let getCount = 0;
+
+      const fetchImpl = (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const headers = new Headers(init?.headers);
+        const body = String(init?.body ?? "");
+        seen.push({ url, method: init?.method ?? "GET", auth: headers.get("authorization"), body });
+
+        if (url === "https://a2a.openscout.app/oauth/token") {
+          expect(body).toContain("resource=https%3A%2F%2Fa2a.openscout.app%2F%40alice%2Freviewer");
+          return Response.json({ access_token: "osa2a_secret_token_never_logged", token_type: "Bearer", expires_in: 900 });
+        }
+
+        const rpc = JSON.parse(body) as { id: string; method: string };
+        expect(headers.get("authorization")).toBe("Bearer osa2a_secret_token_never_logged");
+        if (rpc.method === "SendMessage") {
+          return Response.json({
+            jsonrpc: "2.0",
+            id: rpc.id,
+            result: {
+              task: {
+                id: "task-remote-1",
+                contextId: "ctx-1",
+                status: { state: "TASK_STATE_SUBMITTED" },
+              },
+            },
+          });
+        }
+        if (rpc.method === "GetTask") {
+          getCount += 1;
+          return Response.json({
+            jsonrpc: "2.0",
+            id: rpc.id,
+            result: {
+              id: "task-remote-1",
+              contextId: "ctx-1",
+              status: {
+                state: getCount >= 2 ? "TASK_STATE_COMPLETED" : "TASK_STATE_WORKING",
+              },
+              ...(getCount >= 2
+                ? {
+                    artifacts: [
+                      {
+                        artifactId: "art-1",
+                        parts: [{ text: "Remote review complete: LGTM." }],
+                      },
+                    ],
+                  }
+                : {}),
+            },
+          });
+        }
+        return new Response("not found", { status: 404 });
+      }) as unknown as typeof fetch;
+
+      const result = await runOutboundA2AAsk({
+        targetUrl: "https://a2a.openscout.app/@alice/reviewer",
+        body: "Please review PR #12",
+        replyMode: "inline",
+        timeoutSeconds: 10,
+        pollIntervalMs: 1,
+        issuerUrl: "https://id.openscout.app/m/m_0123456789abcdef01234567",
+        workloadOptions: { supportDirectory: dir },
+        fetchImpl,
+        sleep: async () => {},
+      });
+
+      expect(result.ok).toBe(true);
+      expect(result.taskId).toBe("task-remote-1");
+      expect(result.state).toBe("TASK_STATE_COMPLETED");
+      expect(result.outputText).toBe("Remote review complete: LGTM.");
+      expect(result.timedOut).toBe(false);
+      expect(JSON.stringify(result)).not.toContain("osa2a_secret_token_never_logged");
+      expect(seen.map((s) => s.url)).toEqual([
+        "https://a2a.openscout.app/oauth/token",
+        "https://a2a.openscout.app/@alice/reviewer",
+        "https://a2a.openscout.app/@alice/reviewer",
+        "https://a2a.openscout.app/@alice/reviewer",
+      ]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("parseAskCommandOptions parses positional and --to remote A2A URLs and rejects incompatible local flags", () => {
+    const positional = parseAskCommandOptions(
+      ["https://a2a.openscout.app/@alice/reviewer", "review", "PR #12", "--reply-mode", "inline"],
+      process.cwd(),
+    );
+    expect(positional.targetLabel).toBe("https://a2a.openscout.app/@alice/reviewer");
+    expect(positional.message).toBe("review PR #12");
+    expect(positional.replyMode).toBe("inline");
+
+    const explicitTo = parseAskCommandOptions(
+      ["--to", "https://a2a.openscout.app/t/core/builder", "--a2a-token", "osa2a_abc", "run checks"],
+      process.cwd(),
+    );
+    expect(explicitTo.targetLabel).toBe("https://a2a.openscout.app/t/core/builder");
+    expect(explicitTo.a2aToken).toBe("osa2a_abc");
+    expect(explicitTo.message).toBe("run checks");
+
+    expect(() =>
+      parseAskCommandOptions(["--to", "https://a2a.openscout.app/@alice/reviewer", "--operator", "hi"], process.cwd()),
+    ).toThrow(/Remote A2A URL asks cannot be combined/);
+
+    const operatorWithUrlBody = parseAskCommandOptions(
+      ["--operator", "https://example.com check this link"],
+      process.cwd(),
+    );
+    expect(operatorWithUrlBody.task?.operator).toBe(true);
+    expect(operatorWithUrlBody.targetLabel).toBeUndefined();
+    expect(operatorWithUrlBody.message).toBe("https://example.com check this link");
+  });
+});

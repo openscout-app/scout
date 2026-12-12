@@ -120,6 +120,8 @@ import type {
 
 import type { ActiveScoutBrokerService } from "./broker-api.js";
 import { a2aJsonRpcError, type BrokerA2AService } from "./broker-a2a-service.js";
+import type { BrokerA2AApprovalStore } from "./broker-a2a-approvals.js";
+import { isValidA2AApprovalDecision, type A2AApprovalDecideRequest, type A2AApprovalStatus } from "@openscout/protocol";
 import {
   brokerDeliverRequestSchema,
   brokerInvocationRequestSchemaFor,
@@ -407,6 +409,7 @@ export type BrokerHttpRouterDeps = {
   webControl: BrokerWebControlService;
   readHostInfo?: () => unknown | Promise<unknown>;
   a2aService: BrokerA2AService;
+  a2aApprovalStore?: BrokerA2AApprovalStore;
   brokerRepoTailService: BrokerRepoTailService<RuntimeRegistrySnapshot>;
   getHarnessTopologySnapshot: (force: boolean) => unknown | Promise<unknown>;
   getTailDiscovery: (options?: boolean | TailDiscoveryOptions) => DiscoverySnapshot | Promise<DiscoverySnapshot>;
@@ -705,6 +708,7 @@ export function createBrokerHttpRouter(
     webControl,
     readHostInfo,
     a2aService,
+    a2aApprovalStore,
     brokerRepoTailService,
     getHarnessTopologySnapshot,
     getTailDiscovery,
@@ -2402,6 +2406,80 @@ export function createBrokerHttpRouter(
   const durableActionHeartbeatMatch = method === "POST"
     ? url.pathname.match(/^\/v1\/durable-actions\/([^/]+)\/heartbeat$/)
     : null;
+  const a2aApprovalDecideMatch = method === "POST"
+    ? url.pathname.match(/^\/v1\/a2a\/approvals\/([^/]+)\/decide$/)
+    : null;
+  if (url.pathname === "/v1/a2a/approvals" || a2aApprovalDecideMatch) {
+    if (
+      request.transportContext?.transport === "remote"
+      || request.transportContext?.guest
+      || request.transportContext?.scoped
+      || request.transportContext?.peer
+      || request.headers.origin !== undefined
+      || request.headers["x-openscout-forwarded-node-id"] !== undefined
+    ) {
+      json(response, 403, { error: "local_only", detail: "A2A approval controls are machine-local." });
+      return;
+    }
+    if (!a2aApprovalStore) {
+      json(response, 503, { error: "a2a_approvals_unavailable" });
+      return;
+    }
+    if (method === "GET" && url.pathname === "/v1/a2a/approvals") {
+      const rawStatus = url.searchParams.get("status")?.trim();
+      const status: A2AApprovalStatus | "all" =
+        rawStatus === "pending" || rawStatus === "approved" || rawStatus === "denied" || rawStatus === "expired"
+          ? rawStatus
+          : "all";
+      const rawLimit = Number(url.searchParams.get("limit"));
+      const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(200, Math.floor(rawLimit)) : 50;
+      const approvals = a2aApprovalStore.list({ status, limit });
+      json(response, 200, { approvals });
+      return;
+    }
+    if (a2aApprovalDecideMatch) {
+      if (!brokerAttributionRequiresOperator(request.transportContext)) {
+        json(response, 403, { error: "operator_attribution_required" });
+        return;
+      }
+      try {
+        const approvalId = decodeURIComponent(a2aApprovalDecideMatch[1] ?? "");
+        const body = await readRequestBody<A2AApprovalDecideRequest>(request, { maxBytes: 16 * 1024, requireJsonContentType: true });
+        if (!isValidA2AApprovalDecision(body.decision)) {
+          json(response, 400, { error: "invalid_decision", detail: "Expected decision 'approve' or 'deny'." });
+          return;
+        }
+        const existing = a2aApprovalStore.get(approvalId);
+        if (!existing) {
+          json(response, 404, { error: "not_found", detail: `A2A approval not found: ${approvalId}` });
+          return;
+        }
+        if (existing.status !== "pending") {
+          json(response, 409, { error: existing.status === "expired" ? "approval_expired" : "already_decided", approval: existing });
+          return;
+        }
+        const updated = a2aApprovalStore.decide(approvalId, body.decision, {
+          note: typeof body.note === "string" ? body.note : undefined,
+          decidedBy: typeof body.decidedBy === "string" && body.decidedBy.trim() ? body.decidedBy.trim() : "operator",
+        });
+        if (!updated) {
+          json(response, 404, { error: "not_found" });
+          return;
+        }
+        if (updated.status === "expired") {
+          json(response, 409, { error: "approval_expired", approval: updated });
+          return;
+        }
+        json(response, 200, { ok: true, approval: updated });
+      } catch (error) {
+        json(response, 400, { error: "invalid_request", detail: error instanceof Error ? error.message : String(error) });
+      }
+      return;
+    }
+    json(response, 405, { error: "method_not_allowed" });
+    return;
+  }
+
   const a2aAgentCardMatch = method === "GET"
     ? url.pathname.match(/^\/v1\/a2a\/agents\/([^/]+)\/agent-card\.json$/)
     : null;

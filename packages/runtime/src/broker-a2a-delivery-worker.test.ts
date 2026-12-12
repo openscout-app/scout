@@ -12,6 +12,7 @@ import {
 import { createInMemoryControlRuntime } from "./broker.js";
 import { BrokerA2AService } from "./broker-a2a-service.js";
 import { resolveA2APostureExecution } from "./broker-a2a-posture.js";
+import { createBrokerA2AApprovalStore } from "./broker-a2a-approvals.js";
 import { createBrokerA2ADeliveryWorker } from "./broker-a2a-delivery-worker.js";
 
 const WORKLOAD_ID = "wl_aaaaaaaaaaaaaaaa";
@@ -86,7 +87,12 @@ function makeDeliveryFixture(options: {
           hasEnforcedSandbox: false,
           hasGitWorkspace: true,
         },
-        { inboundScope: ctx.inboundScope, workloadId: ctx.verifiedWorkloadId },
+        {
+          inboundScope: ctx.inboundScope,
+          workloadId: ctx.verifiedWorkloadId,
+          operatorApproved: ctx.operatorApproved,
+          approvalId: ctx.approvalId,
+        },
       ),
     loadRegisteredLocalAgentBindings: async () => [],
   });
@@ -498,5 +504,94 @@ describe("BrokerA2ADeliveryWorker", () => {
     expect(outcome).toEqual({ leased: 1, completed: 1, rejected: 0 });
     expect(recordedInvocations).toHaveLength(0);
     expect(submitted[0]?.state).toBe("TASK_STATE_CANCELED");
+  });
+
+  test("gates approve-on-effect tasks behind BrokerA2AApprovalStore (approve executes, deny rejects without dispatch)", async () => {
+    const policy: AgentExposurePolicy = {
+      workloadId: WORKLOAD_ID,
+      scope: "team",
+      teamId: "core",
+      slug: "reviewer",
+      cardVisibility: "members",
+      posture: "approve-on-effect",
+      offlineQueue: "hub",
+    };
+    const approvalStore = createBrokerA2AApprovalStore();
+    const { runtime, a2aService, recordedInvocations } = makeDeliveryFixture({ policy, targetHarness: "claude" });
+
+    const makeTask = (taskId: string, text: string): A2ABrokerLeasedTask => ({
+      taskId,
+      workloadId: policy.workloadId,
+      contextId: `ctx-${taskId}`,
+      callerPrincipalId: "wag:https://issuer.example/peer-1",
+      issuer: "https://issuer.example",
+      subject: "peer-1",
+      scope: "team",
+      teamId: "core",
+      posture: "approve-on-effect",
+      messageId: `msg-${taskId}`,
+      text,
+      untrustedExternalContent: true,
+      leaseToken: `lease-${taskId}`,
+      leaseExpiresAt: new Date(Date.now() + 60_000).toISOString(),
+      attemptCount: 1,
+      state: "TASK_STATE_SUBMITTED",
+      createdAt: new Date().toISOString(),
+      expiresAt: new Date(Date.now() + 60_000).toISOString(),
+    });
+
+    const submitted: Array<{ taskId: string; body: Record<string, unknown> }> = [];
+    let leasedBatch: A2ABrokerLeasedTask[] = [makeTask("task-deny", "rm -rf /tmp/demo")];
+
+    const worker = createBrokerA2ADeliveryWorker({
+      nodeId: "node-1",
+      brokerUrl: "http://127.0.0.1:43110",
+      hostCredential: async () => ({ token: "osbr_host_token", relayOrigin: "https://mcp.openscout.app" }),
+      listEdgeExposures: () => [{ agentId: "reviewer", policy, updatedAt: new Date().toISOString() }],
+      a2aService,
+      approvalStore,
+      flightPollMs: 25,
+      getFlight: (id) => runtime.snapshot().flights[id],
+      fetch: (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url.endsWith(A2A_BROKER_LEASE_PATH)) {
+          const batch = leasedBatch;
+          leasedBatch = [];
+          return Response.json({ tasks: batch, serverTime: new Date().toISOString() });
+        }
+        if (url.includes("/result")) {
+          const taskId = url.split("/tasks/")[1]?.split("/")[0] ?? "";
+          submitted.push({ taskId, body: JSON.parse(String(init?.body)) as Record<string, unknown> });
+          return Response.json({ ok: true });
+        }
+        return new Response("not found", { status: 404 });
+      }) as unknown as typeof fetch,
+    });
+
+    // 1) Deny path: operator denies pending approval -> rejected, 0 invocations dispatched.
+    const denyPoll = worker.pollOnce();
+    await new Promise((r) => setTimeout(r, 40));
+    const pendingDeny = approvalStore.list({ status: "pending" });
+    expect(pendingDeny).toHaveLength(1);
+    approvalStore.decide(pendingDeny[0]!.approvalId, "deny", { note: "Unsafe command" });
+    const denyOutcome = await denyPoll;
+    expect(denyOutcome).toEqual({ leased: 1, completed: 0, rejected: 1 });
+    expect(recordedInvocations).toHaveLength(0);
+    expect(submitted[0]?.body.state).toBe("TASK_STATE_REJECTED");
+    expect(String(submitted[0]?.body.errorMessage)).toContain("Unsafe command");
+
+    // 2) Approve path: operator approves -> dispatches with a2aOperatorApproved=true & a2aApprovalId.
+    leasedBatch = [makeTask("task-approve", "Review PR #623")];
+    const approvePoll = worker.pollOnce();
+    await new Promise((r) => setTimeout(r, 40));
+    const pendingApprove = approvalStore.list({ status: "pending" });
+    expect(pendingApprove).toHaveLength(1);
+    approvalStore.decide(pendingApprove[0]!.approvalId, "approve", { decidedBy: "operator" });
+    const approveOutcome = await approvePoll;
+    expect(approveOutcome).toEqual({ leased: 1, completed: 1, rejected: 0 });
+    expect(recordedInvocations).toHaveLength(1);
+    expect(recordedInvocations[0]?.metadata?.a2aOperatorApproved).toBe(true);
+    expect(recordedInvocations[0]?.metadata?.a2aApprovalId).toBe(pendingApprove[0]!.approvalId);
+    expect(submitted[1]?.body.state).toBe("TASK_STATE_COMPLETED");
   });
 });

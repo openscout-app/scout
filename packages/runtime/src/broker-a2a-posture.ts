@@ -42,7 +42,12 @@ export type A2APostureExecutionDecision =
 export function resolveA2APostureExecution(
   posture: AgentExecutionPosture,
   capabilities: A2APostureCapabilities,
-  options: { inboundScope?: Exclude<AgentExposureScope, "machine">; workloadId?: string } = {},
+  options: {
+    inboundScope?: Exclude<AgentExposureScope, "machine">;
+    workloadId?: string;
+    operatorApproved?: boolean;
+    approvalId?: string;
+  } = {},
 ): A2APostureExecutionDecision {
   const harness = typeof capabilities.targetHarness === "string"
     ? capabilities.targetHarness.trim().toLowerCase()
@@ -86,12 +91,19 @@ export function resolveA2APostureExecution(
     }
 
     case "approve-on-effect": {
-      // C1: Local harnesses (including Codex workspace-write + on-request) permit
-      // in-workspace writes without prompting for approval on every effect. Fail
-      // closed honestly until a mandatory pre-effect approval gate is wired.
+      if (options.operatorApproved === true && typeof options.approvalId === "string" && options.approvalId.trim().length > 0) {
+        return {
+          enforceable: true,
+          execution: {
+            ...baseExecution,
+            session: "new",
+          },
+          enforcementSummary: `Operator-approved 'approve-on-effect' execution in an isolated fresh session (approval ${options.approvalId.trim()}).`,
+        };
+      }
       return {
         enforceable: false,
-        reason: "Posture 'approve-on-effect' requires a mandatory pre-effect approval gate that is not yet enforced by local harnesses; use 'read-only', 'sandboxed', or explicit 'auto'.",
+        reason: "Posture 'approve-on-effect' requires explicit local operator approval before execution.",
       };
     }
 
@@ -174,9 +186,16 @@ export function assertEnforcedA2APostureOnEndpoint(
   }
 
   if (posture === "approve-on-effect") {
-    throw new Error(
-      "A2A posture 'approve-on-effect' requires a mandatory pre-effect approval gate not yet enforced on local endpoints. Execution refused.",
-    );
+    const approved = invocation.metadata?.a2aOperatorApproved === true;
+    const approvalId = typeof invocation.metadata?.a2aApprovalId === "string"
+      ? invocation.metadata.a2aApprovalId.trim()
+      : "";
+    if (!approved || !approvalId) {
+      throw new Error(
+        "A2A posture 'approve-on-effect' requires explicit local operator approval before execution. Execution refused.",
+      );
+    }
+    return;
   }
 }
 

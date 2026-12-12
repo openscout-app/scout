@@ -11,6 +11,7 @@ import {
 } from "../options.ts";
 import { readTaskCallbackFile, resolvePromptBody } from "../input-file.ts";
 import { scoutAskHandler, type ScoutAskHandler } from "../../lib/core/broker/ask.ts";
+import { isRemoteA2AUrl, runOutboundA2AAsk } from "../../lib/core/a2a/outbound.ts";
 import { resolveCliCrewRoleForAsk } from "../../lib/core/crew/service.ts";
 import type {
   ScoutAskReceipt,
@@ -37,7 +38,7 @@ const DEFAULT_ASK_DISPATCH_SETTLE_MS = 4_000;
 
 export function renderAskCommandHelp(): string {
   return [
-    'Usage: scout ask (--to <agent> | --operator | --channel <name> --fyi | --project <path> | --ref <task> | --continue <task>) [flags] "message"',
+    'Usage: scout ask (<https://a2a-url> | --to <agent|https://...> | --operator | --channel <name> --fyi | --project <path> | --ref <task> | --continue <task>) [flags] "message"',
     "", "Ask creates a task and returns on acceptance, not completion. Use scout wait <handle> to wait.",
     "  --to <agent>          recipient; repeat for one independent task/receipt per target",
     "  --project <path>      capability route; add --harness, --model, --effort, or --on <host>",
@@ -83,6 +84,7 @@ export function renderAskCommandHelp(): string {
     "An automatic final turn still answers the task; do not also call reply.",
     "", "Examples:",
     '  scout ask --to reviewer "review the parser"',
+    '  scout ask https://a2a.openscout.app/@alice/reviewer "review PR #42"',
     '  scout ask --project ../app --harness codex "run the suite"',
     '  scout ask --runtime antigravity/gemini-4-neon/high "review the diff"',
     '  scout ask --to researcher --callback ./open-page.js "write the study as an html page"',
@@ -423,6 +425,7 @@ export async function runAskWithOptions(
   rawOptions: ScoutAskCommandOptions,
   deps: {
     askHandler?: ScoutAskHandler;
+    outboundA2AAsk?: typeof runOutboundA2AAsk;
     resolveCrewRole?: typeof resolveCliCrewRoleForAsk;
     brokerUrl?: string;
     waitForFlight?: typeof waitForScoutFlight;
@@ -464,6 +467,43 @@ export async function runAskWithOptions(
   const callback = options.callbackFile ? await readTaskCallbackFile(options.callbackFile) : undefined;
   const decision = options.decisionFile ? await (await import("../decision-file.ts")).readDecisionFile(options.decisionFile) : undefined;
   const to = options.targetLabel;
+  const replyMode = options.replyMode ?? "notify";
+  const requestId = options.requestId ?? `ask-${randomUUID()}`;
+  if (to && isRemoteA2AUrl(to)) {
+    const outbound = deps.outboundA2AAsk ?? runOutboundA2AAsk;
+    const remoteResult = await outbound({
+      targetUrl: to,
+      body,
+      senderId,
+      requestId,
+      replyMode,
+      timeoutSeconds: options.timeoutSeconds,
+      bearerToken: options.a2aToken,
+      issuerUrl: options.a2aIssuer,
+      env: context.env,
+    });
+    if (!remoteResult.ok) {
+      throw new ScoutCliError(remoteResult.error ?? `Remote A2A ask to ${to} ended in ${remoteResult.state}.`);
+    }
+    context.output.writeValue(
+      {
+        requestId,
+        senderId,
+        transport: "a2a",
+        ...remoteResult,
+      },
+      (value) => {
+        if (value.outputText) return value.outputText;
+        const pieces = [
+          `A2A task ${value.taskId ?? "(synchronous)"} -> ${value.targetUrl}`,
+          `state=${value.state}`,
+          value.timedOut ? "(timed out waiting inline)" : null,
+        ].filter(Boolean);
+        return pieces.join(" · ");
+      },
+    );
+    return;
+  }
   const target:
     | { to: string; projectPath?: never; runtimeProfile?: never; existingHandle?: never }
     | { to?: never; projectPath: string; runtimeProfile?: never; existingHandle?: never }
@@ -479,8 +519,6 @@ export async function runAskWithOptions(
       : options.projectPath
       ? { projectPath: options.projectPath }
       : { to: to ?? "" };
-  const replyMode = options.replyMode ?? "notify";
-  const requestId = options.requestId ?? `ask-${randomUUID()}`;
   context.stderr(`request ${requestId} (reuse with --request-id after an uncertain receipt)`);
   const callerSessionId = claimedSessionId(context.env);
   const receipt = await askHandler({
