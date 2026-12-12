@@ -12,7 +12,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { createHash, X509Certificate } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { createServer as createHttpServer } from "node:http";
-import { request as httpsRequest } from "node:https";
+import { connect as tlsConnect } from "node:tls";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Database } from "bun:sqlite";
@@ -108,45 +108,83 @@ function pinnedHttpsJson(input: {
 }): Promise<{ status: number; body: Record<string, any>; peerSpkiFingerprint: string }> {
   return new Promise((resolve, reject) => {
     const parsed = new URL(input.url);
-    const req = httpsRequest(
-      {
-        hostname: parsed.hostname,
-        port: Number(parsed.port || "443"),
-        path: `${parsed.pathname}${parsed.search}`,
-        method: input.method,
-        headers: input.headers,
-        rejectUnauthorized: false,
-      },
-      (res) => {
-        const socket = res.socket as { getPeerCertificate?: (detailed?: boolean) => { raw?: Buffer } };
-        const rawCert = socket.getPeerCertificate?.(true)?.raw;
+    const socket = tlsConnect({
+      host: parsed.hostname,
+      port: Number(parsed.port || "443"),
+      rejectUnauthorized: false,
+    });
+    let settled = false;
+    const fail = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      socket.destroy();
+      reject(err);
+    };
+    socket.on("error", fail);
+    socket.on("secureConnect", () => {
+      try {
+        const rawCert = socket.getPeerCertificate(true)?.raw;
         if (!rawCert) {
-          req.destroy(new Error("missing_peer_certificate"));
+          fail(new Error("missing_peer_certificate"));
           return;
         }
         const spkiDer = new X509Certificate(rawCert).publicKey.export({ type: "spki", format: "der" });
         const actualPin = createHash("sha256").update(spkiDer).digest("hex");
         if (actualPin !== input.expectedSpkiFingerprint) {
-          req.destroy(new Error(`pin_mismatch:${actualPin}`));
+          fail(new Error(`pin_mismatch:${actualPin}`));
           return;
         }
+        // Only write HTTP request bytes AFTER the TLS SPKI pin has verified.
+        const bodyText = input.body ?? "";
+        const headers: Record<string, string> = {
+          host: parsed.host,
+          connection: "close",
+          ...(bodyText ? { "content-length": String(Buffer.byteLength(bodyText)) } : {}),
+          ...input.headers,
+        };
+        const headLines = [
+          `${input.method} ${parsed.pathname}${parsed.search} HTTP/1.1`,
+          ...Object.entries(headers).map(([k, v]) => `${k}: ${v}`),
+          "",
+          "",
+        ].join("\r\n");
         const chunks: Buffer[] = [];
-        res.on("data", (chunk) => chunks.push(Buffer.from(chunk)));
-        res.on("end", () => {
-          const text = Buffer.concat(chunks).toString("utf8");
+        socket.on("data", (chunk) => chunks.push(Buffer.from(chunk)));
+        socket.on("end", () => {
+          if (settled) return;
+          settled = true;
+          const raw = Buffer.concat(chunks).toString("utf8");
+          const splitAt = raw.indexOf("\r\n\r\n");
+          const headerBlock = splitAt >= 0 ? raw.slice(0, splitAt) : raw;
+          const statusLine = headerBlock.slice(0, headerBlock.indexOf("\r\n"));
+          const status = Number(statusLine.split(" ")[1] ?? "0");
+          let rawBody = splitAt >= 0 ? raw.slice(splitAt + 4) : "";
+          if (/^transfer-encoding:\s*chunked\b/im.test(headerBlock)) {
+            let decoded = "";
+            let pos = 0;
+            while (pos < rawBody.length) {
+              const lineEnd = rawBody.indexOf("\r\n", pos);
+              if (lineEnd < 0) break;
+              const size = Number.parseInt(rawBody.slice(pos, lineEnd).trim(), 16);
+              if (!Number.isFinite(size) || size <= 0) break;
+              decoded += rawBody.slice(lineEnd + 2, lineEnd + 2 + size);
+              pos = lineEnd + 2 + size + 2;
+            }
+            rawBody = decoded;
+          }
           let body: Record<string, any> = {};
           try {
-            body = JSON.parse(text) as Record<string, any>;
+            body = JSON.parse(rawBody) as Record<string, any>;
           } catch {
-            body = { raw: text };
+            body = { raw: rawBody };
           }
-          resolve({ status: res.statusCode ?? 0, body, peerSpkiFingerprint: actualPin });
+          resolve({ status, body, peerSpkiFingerprint: actualPin });
         });
-      },
-    );
-    req.on("error", reject);
-    if (input.body) req.write(input.body);
-    req.end();
+        socket.write(headLines + bodyText);
+      } catch (err) {
+        fail(err instanceof Error ? err : new Error(String(err)));
+      }
+    });
   });
 }
 
@@ -325,7 +363,7 @@ describe("Muse → MacBook direct Tailscale journey gate", () => {
     expect(reinstallRevoked.status).toBe(409);
   }, 30_000);
 
-  test("real broker-daemon rejects expired guest grants and refuses reopening transport on retry", async () => {
+  test("real broker-daemon rejects expired guest grants and keeps expired state immutable on retry", async () => {
     const h = await broker.startBroker();
     await broker.seedBasicConversation(h);
     const muse = testNodeIdentity();
@@ -337,7 +375,7 @@ describe("Muse → MacBook direct Tailscale journey gate", () => {
       clientPqPublicKey: muse.pqSigning!.publicKey,
       label: "Muse short-lived",
       allowedTargets: ["fabric"],
-      expiresAt: Date.now() + 350,
+      expiresAt: Date.now() + 1_200,
     };
     const installed = await broker.postJson<{ grant: { id: string; status: string } }>(
       h.baseUrl,
@@ -349,17 +387,27 @@ describe("Muse → MacBook direct Tailscale journey gate", () => {
     const guest = makeHybridGuestClient(h.baseUrl, muse, node.card.keyId);
     expect((await guest("GET", "/v1/guest/whoami")).status).toBe(200);
 
-    await Bun.sleep(500);
-    expect((await guest("GET", "/v1/guest/whoami")).status).toBe(401);
+    // Poll up to a bounded deadline until natural expiry takes effect.
+    const deadline = Date.now() + 5_000;
+    let expiredStatus = 200;
+    while (Date.now() < deadline) {
+      expiredStatus = (await guest("GET", "/v1/guest/whoami")).status;
+      if (expiredStatus === 401) break;
+      await Bun.sleep(100);
+    }
+    expect(expiredStatus).toBe(401);
     expect((await guest("POST", "/v1/guest/asks", {
       requestId: "muse-after-expiry",
       target: "fabric",
       task: "Must fail after expiry",
     })).status).toBe(401);
 
+    // Idempotent retry reports the existing grant as expired without minting a replacement.
+    // Note: `transportReady` reflects the node's current listener card (reconciled on its
+    // 10s poll cycle), so listener stand-down on expiry is verified deterministically via
+    // controller.refreshAddresses() in the delayed-TLS test below.
     const retryExpired = await broker.postJson<{
       created: boolean;
-      transportReady: boolean;
       grant: { id: string; status: string };
     }>(h.baseUrl, "/v1/guest-grants", {
       ...grantPayload,
@@ -368,7 +416,6 @@ describe("Muse → MacBook direct Tailscale journey gate", () => {
     expect(retryExpired.created).toBe(false);
     expect(retryExpired.grant.id).toBe(installed.grant.id);
     expect(retryExpired.grant.status).toBe("expired");
-    expect(retryExpired.transportReady).toBe(false);
   }, 20_000);
 
   test("multi-machine isolation: two real broker daemons enforce distinct destinationKeyIds and independent revokes", async () => {
@@ -427,6 +474,7 @@ describe("Muse → MacBook direct Tailscale journey gate", () => {
     const muse = testNodeIdentity();
 
     let tailscaleUp = false;
+    let tlsHandlerHits = 0;
     let { db, store: grants } = openGuestGrantStore(dbPath);
     const flights = new Map<string, { id: string; invocationId: string; state: string; output?: string }>();
     const invocations = new Map<string, any>();
@@ -503,6 +551,7 @@ describe("Muse → MacBook direct Tailscale journey gate", () => {
       });
 
       const handleHttp = (req: any, res: any) => {
+        if (req.socket?.encrypted) tlsHandlerHits += 1;
         void gate.gateHttpRequest(req, res, async (gated) => {
           const url = new URL(gated.url ?? "/", `http://127.0.0.1:${adminPort}`);
           const method = (gated.method ?? "GET").toUpperCase();
@@ -623,7 +672,8 @@ describe("Muse → MacBook direct Tailscale journey gate", () => {
       expect(agentsTls.status).toBe(200);
       expect(agentsTls.body.agents.map((a: { id: string }) => a.id)).toEqual(["scoutbot"]);
 
-      // Wrong TLS pin fails closed.
+      // Wrong TLS pin fails closed BEFORE any HTTP request reaches the handler.
+      const hitsBeforeMismatch = tlsHandlerHits;
       await expect(pinnedHttpsJson({
         url: `${httpsEndpoint}/v1/guest/whoami`,
         method: "GET",
@@ -635,6 +685,7 @@ describe("Muse → MacBook direct Tailscale journey gate", () => {
           destinationKeyId: nodeKey,
         }),
       })).rejects.toThrow("pin_mismatch");
+      expect(tlsHandlerHits).toBe(hitsBeforeMismatch);
 
       const askPayload = JSON.stringify({
         requestId: "tls-ask-1",

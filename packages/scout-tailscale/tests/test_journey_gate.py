@@ -4,6 +4,7 @@ Covers the full scout-tailscale 0.4.0 lifecycle across delayed approval/transpor
 readiness, node restart persistence, natural grant expiry, and explicit revocation.
 """
 
+import base64
 import contextlib
 import io
 import json
@@ -19,6 +20,7 @@ from unittest import mock
 
 from scout_tailscale import cli
 from scout_tailscale.core import GuestClient, GuestError, Store, pair
+from scout_tailscale.signing import CLAIM_CONTEXT, load_public_key_b64
 
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURE = ROOT / "fixture" / "guest-fixture.ts"
@@ -100,9 +102,15 @@ class ManagedFixture:
         )
 
 
-@unittest.skipUnless(shutil.which("bun") and RUNTIME.exists(), "needs bun and the repo runtime")
+GATE_REQUIRED = os.environ.get("SCOUT_CONNECTIONS_GATE_REQUIRED") == "1"
+
+
+@unittest.skipUnless(GATE_REQUIRED or (shutil.which("bun") and RUNTIME.exists()), "needs bun and the repo runtime")
 class MuseJourneyGate(unittest.TestCase):
     def setUp(self):
+        if GATE_REQUIRED:
+            self.assertIsNotNone(shutil.which("bun"), "bun is required for the connections compatibility gate")
+            self.assertTrue(RUNTIME.exists(), f"runtime guest routes missing at {RUNTIME}")
         self.dir = Path(tempfile.mkdtemp())
         self.fixture = ManagedFixture(self.dir / "macbook", free_port(), free_port())
         self.fixture.start()
@@ -137,6 +145,10 @@ class MuseJourneyGate(unittest.TestCase):
                     "interval": 1,
                     "expires_in": 600,
                 }
+            # Verify the Ed25519 claim proof on every poll, matching the hosted service.
+            self.assertEqual(body["device_code"], "cd" * 32)
+            pub = load_public_key_b64(key["publicKey"])
+            pub.verify(base64.b64decode(body["proof"]), f"{CLAIM_CONTEXT}\n{body['device_code']}".encode())
             polls["count"] += 1
             if polls["count"] < 3:
                 # Owner approved locally, still waiting for Tailscale TLS / hosted activation.
@@ -182,7 +194,7 @@ class MuseJourneyGate(unittest.TestCase):
     def test_expired_grant_fails_closed_in_connector(self):
         home = self.dir / "muse-expiring"
         _, key = self.run_cli(home, "key")
-        claim = self.fixture.grant(key["publicKey"], key["pqPublicKey"], "req-expiring-1", expires_ms=800)
+        claim = self.fixture.grant(key["publicKey"], key["pqPublicKey"], "req-expiring-1", expires_ms=1800)
         bootstrap_path = self.dir / "expiring.json"
         bootstrap_path.write_text(json.dumps(claim))
 
@@ -196,8 +208,14 @@ class MuseJourneyGate(unittest.TestCase):
         code, who = self.run_cli(home, "who")
         self.assertEqual(code, 0, who)
 
-        time.sleep(1.0)
-        code, expired_who = self.run_cli(home, "who")
+        # Poll up to a bounded deadline until the grant naturally expires.
+        deadline = time.time() + 6.0
+        expired_who = {}
+        while time.time() < deadline:
+            code, expired_who = self.run_cli(home, "who")
+            if code == 4:
+                break
+            time.sleep(0.15)
         self.assertEqual(code, 4, expired_who)
         with mock.patch.dict(os.environ, {"SCOUT_TAILSCALE_HOME": str(home), "SCOUT_TAILSCALE_PROXY": "direct"}):
             with self.assertRaises(GuestError) as caught:
