@@ -7,6 +7,8 @@ import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 
 import type { ProviderUsageReport } from "../cli/commands/providers.ts";
 import type { ScoutAskReceipt } from "../lib/core/broker/ask-types.ts";
+import { readA2AExposureStore, upsertA2AExposurePolicy } from "@openscout/runtime";
+import type { AddressCodeServiceDeps } from "./address-service.ts";
 import { createScoutMcpServer } from "./scout-mcp.ts";
 
 const NOW = Date.UTC(2026, 11, 11, 18, 0, 0);
@@ -129,6 +131,7 @@ async function connectTestServer(options: {
   claudeRemaining?: number;
   codexRemaining?: number;
   onAsk?: (body: string, harness?: string, model?: string) => void;
+  addressServiceDeps?: Omit<AddressCodeServiceDeps, "env">;
 } = {}) {
   const watchStorePath = makeWatchStorePath();
   let claudeRem = options.claudeRemaining ?? 64;
@@ -154,6 +157,7 @@ async function connectTestServer(options: {
         providerId: "claude",
       },
       providerNow: () => NOW,
+      addressServiceDeps: options.addressServiceDeps,
       scoutAskHandler: async (input) => {
         options.onAsk?.(input.body, input.harness, input.model);
         return {
@@ -257,7 +261,129 @@ describe("providers and scout_code MCP tools", () => {
       expect(data.mode).toBe("describe");
       expect(data.api).toContain("ScoutProvidersApi");
       expect(data.api).toContain("ScoutAskApi");
+      expect(data.api).toContain("ScoutAddressApi");
       expect(data.api).toContain("providers: ScoutProvidersApi");
+      expect(data.api).toContain("address: ScoutAddressApi");
+
+      const addressOnly = await harness.client.callTool({
+        name: "scout_code",
+        arguments: { describe: "address" },
+      });
+      const addressData = addressOnly.structuredContent as { mode: string; section: string; api: string };
+      expect(addressData.section).toBe("address");
+      expect(addressData.api).toContain("ScoutAddressApi");
+      expect(addressData.api).not.toContain("ScoutProvidersApi");
+    } finally {
+      await harness.close();
+    }
+  });
+
+  test("scout_code exposes scout.address read and dry-run preview helpers without adding discrete tools or mutating state", async () => {
+    const storeDir = mkdtempSync(join(tmpdir(), "scout-mcp-address-code-"));
+    tempDirs.push(storeDir);
+    const storeOptions = { supportDirectory: storeDir };
+    upsertA2AExposurePolicy(
+      "vox",
+      {
+        workloadId: "wl_11111111111111111111111111111111",
+        scope: "team",
+        teamId: "core",
+        slug: "vox",
+        cardVisibility: "members",
+        posture: "read-only",
+        offlineQueue: "hub",
+      },
+      { ...storeOptions, now: () => NOW },
+    );
+
+    const requestedUrls: string[] = [];
+    const harness = await connectTestServer({
+      addressServiceDeps: {
+        storeOptions,
+        hostCredential: async () => ({
+          token: "osbr_test_secret_token",
+          relayOrigin: "https://mcp.openscout.app",
+          hostId: "host-1",
+        }),
+        fetchImpl: (async (input: string | URL) => {
+          const url = String(input);
+          requestedUrls.push(url);
+          if (url.endsWith("/v1/a2a/admin/targets")) {
+            return new Response(JSON.stringify({ targets: [{ workloadId: "wl_11111111111111111111111111111111", scope: "team" }] }), {
+              status: 200,
+              headers: { "content-type": "application/json" },
+            });
+          }
+          if (url.endsWith("/v1/a2a/admin/teams")) {
+            return new Response(JSON.stringify({ teams: [{ teamId: "core", displayName: "Core" }] }), {
+              status: 200,
+              headers: { "content-type": "application/json" },
+            });
+          }
+          return new Response(JSON.stringify({ error: "not_found" }), { status: 404 });
+        }) as typeof fetch,
+      },
+    });
+
+    try {
+      const { tools } = await harness.client.listTools();
+      expect(tools.some((t) => t.name.startsWith("address"))).toBe(false);
+
+      const result = await harness.client.callTool({
+        name: "scout_code",
+        arguments: {
+          code: `
+            const listed = await scout.address.list({ remote: true });
+            const teams = await scout.address.teams();
+            const setPreview = await scout.address.previewSet({
+              agent: "scout-review",
+              scope: "team",
+              team: "core",
+              posture: "read-only",
+            });
+            const grantPreview = await scout.address.previewGrant({
+              target: "vox",
+              principal: "usr_alice",
+              actions: ["discover", "request"],
+            });
+            const unlistPreview = await scout.address.previewUnlist("vox");
+            return { listed, teams, setPreview, grantPreview, unlistPreview };
+          `,
+        },
+      });
+
+      expect(result.isError).toBeFalsy();
+      const data = result.structuredContent as {
+        ok: boolean;
+        value: {
+          listed: { local: Array<{ agentId: string; canonicalUrl: string }>; remote: { targets: unknown[] } };
+          teams: { teams: Array<{ teamId: string }> };
+          setPreview: { dryRun: boolean; canonicalUrl: string; cliCommand: string };
+          grantPreview: { dryRun: boolean; cliCommand: string };
+          unlistPreview: { dryRun: boolean; workloadId: string; cliCommand: string };
+        };
+      };
+      expect(data.ok).toBe(true);
+      expect(data.value.listed.local).toHaveLength(1);
+      expect(data.value.listed.local[0]?.canonicalUrl).toBe("https://a2a.openscout.app/t/core/vox");
+      expect(data.value.listed.remote.targets).toHaveLength(1);
+      expect(data.value.teams.teams[0]?.teamId).toBe("core");
+      expect(data.value.setPreview.dryRun).toBe(true);
+      expect(data.value.setPreview.canonicalUrl).toBe("https://a2a.openscout.app/t/core/scout-review");
+      expect(data.value.setPreview.cliCommand).toBe("scout address set scout-review --scope team --team core --posture read-only");
+      expect(data.value.grantPreview.dryRun).toBe(true);
+      expect(data.value.grantPreview.cliCommand).toBe("scout address grant vox --principal usr_alice --actions discover,request");
+      expect(data.value.unlistPreview.dryRun).toBe(true);
+      expect(data.value.unlistPreview.workloadId).toBe("wl_11111111111111111111111111111111");
+      expect(data.value.unlistPreview.cliCommand).toBe("scout address unlist vox");
+      expect(requestedUrls).toEqual([
+        "https://mcp.openscout.app/v1/a2a/admin/targets",
+        "https://mcp.openscout.app/v1/a2a/admin/teams",
+      ]);
+
+      // Confirm preview calls never mutated local exposure storage.
+      const storedAfter = Object.keys(readA2AExposureStore(storeOptions));
+      expect(storedAfter).toEqual(["vox"]);
     } finally {
       await harness.close();
     }
