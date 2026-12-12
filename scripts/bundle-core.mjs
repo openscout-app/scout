@@ -29,6 +29,24 @@ export function bundleScoutKnowledgeIndexChildBun(repoRoot, outfile) {
   return (result.status ?? 1) === 0 && verifyBundleStaticChecks(outfile);
 }
 
+function hasBareCallsite(bundle, symbol) {
+  const callsiteRegex = new RegExp(String.raw`\b${symbol}\s*\(`, "g");
+  for (const match of bundle.matchAll(callsiteRegex)) {
+    let idx = match.index - 1;
+    while (idx >= 0 && /\s/.test(bundle[idx])) idx -= 1;
+    if (idx >= 0 && bundle[idx] === ".") {
+      // Property access (`deps.existsSync(`, `deps?.existsSync(`, `deps. existsSync(`) is not
+      // a bare callsite, whereas spread (`...existsSync(`) IS a bare callsite.
+      const isSpread = idx >= 2 && bundle[idx - 1] === "." && bundle[idx - 2] === ".";
+      if (!isSpread) {
+        continue;
+      }
+    }
+    return true;
+  }
+  return false;
+}
+
 export function verifyBundleStaticChecks(outfile) {
   const bundle = readFileSync(outfile, "utf8");
 
@@ -58,10 +76,7 @@ export function verifyBundleStaticChecks(outfile) {
   ];
 
   for (const symbol of fragileSymbols) {
-    // Exclude property accesses (`deps.existsSync(...)`, `fs?.existsSync(...)`) so
-    // only genuinely bare `existsSync(...)` callsites require an unaliased import.
-    const callsiteRegex = new RegExp(String.raw`(?:^|[^A-Za-z0-9_$.])${symbol}\s*\(`, "m");
-    if (!callsiteRegex.test(bundle)) {
+    if (!hasBareCallsite(bundle, symbol)) {
       continue;
     }
     // A safe callsite needs an unaliased import of the same symbol somewhere

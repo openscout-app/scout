@@ -11,10 +11,6 @@ const temporaryDirectories = new Set();
 export function temporaryDirectory(prefix = "scout-cli-test-") {
   const directory = realpathSync(mkdtempSync(join(tmpdir(), prefix)));
   temporaryDirectories.add(directory);
-  const mcpAppsHtmlSrc = join(packageDirectory, "src", "mcp", "apps", "html");
-  if (existsSync(mcpAppsHtmlSrc)) {
-    cpSync(mcpAppsHtmlSrc, join(directory, "dist", "mcp-apps"), { recursive: true });
-  }
   return directory;
 }
 

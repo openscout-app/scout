@@ -1,7 +1,8 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { copyFileSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { createScoutMcpServer } from "./scout-mcp.ts";
@@ -610,7 +611,7 @@ describe("Scout MCP Apps (previews, task lifecycle, persistent panel)", () => {
     }
   });
 
-  test("readScoutMcpAppHtml lazily loads and caches all 8 externalized HTML assets and rejects unknown names", async () => {
+  test("readScoutMcpAppHtml lazily loads and caches all 8 externalized HTML assets, rejects corrupt/empty files without cache poisoning, and never falls back to parent directories", async () => {
     for (const fileName of SCOUT_MCP_APP_HTML_FILES) {
       const firstPromise = readScoutMcpAppHtml(fileName);
       const secondPromise = readScoutMcpAppHtml(fileName);
@@ -621,5 +622,41 @@ describe("Scout MCP Apps (previews, task lifecycle, persistent panel)", () => {
     }
     await expect(readScoutMcpAppHtml("../package.json" as never)).rejects.toThrow(/Unknown Scout MCP App HTML asset/u);
     await expect(readScoutMcpAppHtml("missing.html" as never)).rejects.toThrow(/Unknown Scout MCP App HTML asset/u);
+
+    // Same-process recovery for missing, empty, and corrupt HTML + strict no-parent fallback.
+    const pkgRoot = mkdtempSync(join(tmpdir(), "scout-mcp-app-recovery-"));
+    try {
+      const distDir = join(pkgRoot, "dist");
+      const distApps = join(distDir, "mcp-apps");
+      const parentApps = join(pkgRoot, "mcp-apps");
+      mkdirSync(distApps, { recursive: true });
+      mkdirSync(parentApps, { recursive: true });
+      const bundledBaseUrl = pathToFileURL(join(distDir, "main.mjs")).href;
+      const validRadarPath = resolve(import.meta.dir, "apps", "html", "radar.html");
+      const targetRadarPath = join(distApps, "radar.html");
+
+      // Place a valid copy in parent ../mcp-apps/ — dist/main.mjs MUST NOT fall back to it when dist/mcp-apps/radar.html is missing.
+      copyFileSync(validRadarPath, join(parentApps, "radar.html"));
+      await expect(readScoutMcpAppHtml("radar.html", { baseUrl: bundledBaseUrl })).rejects.toThrow(/is missing/u);
+
+      // Corrupt contents fail integrity check and do NOT poison the cache.
+      writeFileSync(targetRadarPath, "corrupt", "utf8");
+      await expect(readScoutMcpAppHtml("radar.html", { baseUrl: bundledBaseUrl })).rejects.toThrow(/integrity verification/u);
+
+      // Empty file fails integrity check and does NOT poison the cache.
+      writeFileSync(targetRadarPath, "", "utf8");
+      await expect(readScoutMcpAppHtml("radar.html", { baseUrl: bundledBaseUrl })).rejects.toThrow(/integrity verification/u);
+
+      // Restoring the valid HTML recovers immediately in the same process and caches the verified promise.
+      copyFileSync(validRadarPath, targetRadarPath);
+      const p1 = readScoutMcpAppHtml("radar.html", { baseUrl: bundledBaseUrl });
+      const p2 = readScoutMcpAppHtml("radar.html", { baseUrl: bundledBaseUrl });
+      expect(p2).toBe(p1);
+      const recovered = await p1;
+      expect(recovered.startsWith("<!doctype html>")).toBe(true);
+      expect(recovered.length).toBeGreaterThan(50_000);
+    } finally {
+      rmSync(pkgRoot, { recursive: true, force: true });
+    }
   });
 });

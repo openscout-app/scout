@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { closeSync, constants, fstatSync, openSync, readSync, realpathSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
@@ -10,6 +11,7 @@ import {
   type WorkTopologyMember,
 } from "@openscout/protocol";
 import * as z from "zod/v4";
+import { SCOUT_MCP_APP_HTML_SHA256 } from "./apps/app-manifest.generated.ts";
 
 export const SCOUT_MCP_APP_HTML_FILES = [
   "flight-tail.html",
@@ -25,39 +27,62 @@ export const SCOUT_MCP_APP_HTML_FILES = [
 export type ScoutMcpAppHtmlFile = (typeof SCOUT_MCP_APP_HTML_FILES)[number];
 
 const SCOUT_MCP_APP_HTML_ALLOWLIST = new Set<string>(SCOUT_MCP_APP_HTML_FILES);
-const SCOUT_MCP_APP_HTML_CACHE = new Map<ScoutMcpAppHtmlFile, Promise<string>>();
+const SCOUT_MCP_APP_HTML_CACHE = new Map<string, Promise<string>>();
+
+function resolveScoutMcpAppHtmlUrl(fileName: ScoutMcpAppHtmlFile, baseUrl: string): URL {
+  if (baseUrl.endsWith("/mcp-apps.ts")) {
+    return new URL(`./apps/html/${fileName}`, baseUrl);
+  }
+  if (baseUrl.includes("/dist/node/")) {
+    return new URL(`../mcp-apps/${fileName}`, baseUrl);
+  }
+  return new URL(`./mcp-apps/${fileName}`, baseUrl);
+}
 
 /**
- * Lazily load one bundled MCP App HTML document from disk and cache it in memory.
- * Probing order supports bundled `dist/main.mjs` (and sibling split chunks),
- * `dist/node/main.mjs`, and direct source execution under `src/mcp/mcp-apps.ts`.
+ * Lazily load one bundled MCP App HTML document from disk, verify its SHA-256
+ * digest against the build manifest, and cache verified content in memory.
+ * Missing, empty, or corrupted files reject and evict from cache so restoring
+ * the asset recovers within the same process.
  */
-export function readScoutMcpAppHtml(fileName: ScoutMcpAppHtmlFile): Promise<string> {
+export function readScoutMcpAppHtml(
+  fileName: ScoutMcpAppHtmlFile,
+  options: { baseUrl?: string } = {},
+): Promise<string> {
   if (!SCOUT_MCP_APP_HTML_ALLOWLIST.has(fileName)) {
     return Promise.reject(new Error(`Unknown Scout MCP App HTML asset "${fileName}".`));
   }
-  const cached = SCOUT_MCP_APP_HTML_CACHE.get(fileName);
+  const expectedSha256 = SCOUT_MCP_APP_HTML_SHA256[fileName];
+  const assetUrl = resolveScoutMcpAppHtmlUrl(fileName, options.baseUrl ?? import.meta.url);
+  const cacheKey = assetUrl.href;
+  const cached = SCOUT_MCP_APP_HTML_CACHE.get(cacheKey);
   if (cached) return cached;
 
   const pending = (async (): Promise<string> => {
-    for (const prefix of ["./mcp-apps/", "../mcp-apps/", "./apps/html/"]) {
-      try {
-        return await readFile(new URL(`${prefix}${fileName}`, import.meta.url), "utf8");
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") {
-          throw error;
-        }
+    let html: string;
+    try {
+      html = await readFile(assetUrl, "utf8");
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code === "ENOENT") {
+        throw new Error(
+          `Scout MCP App HTML "${fileName}" is missing. In a source checkout, run: bun packages/cli/src/mcp/apps/build-apps.ts`,
+        );
       }
+      throw error;
     }
-    throw new Error(
-      `Scout MCP App HTML "${fileName}" is missing. In a source checkout, run: bun packages/cli/src/mcp/apps/build-apps.ts`,
-    );
+    const actualSha256 = createHash("sha256").update(html, "utf8").digest("hex");
+    if (actualSha256 !== expectedSha256) {
+      throw new Error(
+        `Scout MCP App HTML "${fileName}" failed integrity verification (expected sha256 ${expectedSha256.slice(0, 12)}, got ${actualSha256.slice(0, 12)}).`,
+      );
+    }
+    return html;
   })().catch((error) => {
-    SCOUT_MCP_APP_HTML_CACHE.delete(fileName);
+    SCOUT_MCP_APP_HTML_CACHE.delete(cacheKey);
     throw error;
   });
 
-  SCOUT_MCP_APP_HTML_CACHE.set(fileName, pending);
+  SCOUT_MCP_APP_HTML_CACHE.set(cacheKey, pending);
   return pending;
 }
 
