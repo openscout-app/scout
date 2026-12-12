@@ -226,18 +226,27 @@ import {
 } from "../cli/commands/providers.ts";
 import {
   executeProvidersAction,
+  readProvidersAdvice,
+  readProvidersSnapshot,
   renderProvidersActionText,
+  resolveExplicitSessionId,
   type ProvidersActionInput,
 } from "./providers-service.ts";
 import {
-  createAddressCodeBindings,
-  type AddressCodeServiceDeps,
+  addressListQueryInputSchema,
+  addressPreviewGrantQueryInputSchema,
+  addressPreviewSetQueryInputSchema,
+  addressPreviewUngrantQueryInputSchema,
+  addressPreviewUnlistQueryInputSchema,
+  createAddressQueryService,
+  type AddressQueryServiceDeps,
 } from "./address-service.ts";
 import {
-  describeScoutCodeApi,
-  namespaceCodeBindings,
-  runScoutCodeMode,
-  SCOUT_CODE_DESCRIBE_SECTIONS,
+  describeScoutQueryApi,
+  runScoutQuery,
+  SCOUT_QUERY_DESCRIBE_SECTIONS,
+  ScoutQueryOperationError,
+  type ScoutQueryOperation,
 } from "./code-mode.ts";
 import { renderObservedSessionFleetRadar, renderObservedSessionRadar } from "../cli/commands/radar.ts";
 import { renderObservedSessionBrief } from "../cli/commands/peek.ts";
@@ -600,6 +609,7 @@ type ScoutMcpDependencies = {
     query?: string;
     currentDirectory: string;
     limit?: number;
+    brokerUrl?: string;
   }) => Promise<ScoutMcpAgentCandidate[]>;
   resolveAgent: (input: {
     label: string;
@@ -791,6 +801,7 @@ type ScoutMcpDependencies = {
   }) => Promise<CrewWhoAmISummary | null>;
   readSessionRadar?: (
     input: ReadObservedSessionRadarOptions,
+    envOverride?: NodeJS.ProcessEnv,
   ) => Promise<ObservedSessionRadar>;
   readSessionFleetRadar?: (
     input: ReadObservedSessionFleetRadarOptions,
@@ -802,11 +813,15 @@ type ScoutMcpDependencies = {
     brokerUrl: string,
     spec: WorkPlanSpec,
   ) => Promise<WorkStartResponse>;
+  listFlights?: (
+    baseUrl: string,
+    filter?: { requesterSessionId?: string; requesterId?: string; limit?: number },
+  ) => Promise<{ flights: ScoutFlightRecord[]; totalMatched?: number }>;
   readProviderUsage?: (options: { refresh?: boolean }) => Promise<ProviderUsageReport>;
   providerQuotaWatchStorePath?: string;
   providerExecutionIdentity?: ProviderExecutionIdentity;
   providerNow?: () => number;
-  addressServiceDeps?: Omit<AddressCodeServiceDeps, "env">;
+  addressServiceDeps?: AddressQueryServiceDeps;
 };
 
 const flightSchema = z.object({
@@ -3065,11 +3080,12 @@ function exactCandidateMatches(
 
 async function loadScoutAgentDirectory(
   currentDirectory: string,
+  brokerUrl?: string,
 ): Promise<InternalAgentDirectoryEntry[]> {
-  const broker = await loadScoutBrokerContext();
+  const broker = await loadScoutBrokerContext(brokerUrl);
   if (!broker) {
     throw new Error(
-      `Broker is not reachable at ${resolveScoutBrokerUrl()}. Run scout setup first.`,
+      `Broker is not reachable at ${brokerUrl ?? resolveScoutBrokerUrl()}. Run scout setup first.`,
     );
   }
 
@@ -3219,6 +3235,7 @@ export async function searchScoutAgentsForMcp(input: {
   query?: string;
   currentDirectory: string;
   limit?: number;
+  brokerUrl?: string;
 }): Promise<ScoutMcpAgentCandidate[]> {
   const debugTiming = process.env.OPENSCOUT_MCP_DEBUG_TIMING === "1";
   let mark = performance.now();
@@ -3228,7 +3245,7 @@ export async function searchScoutAgentsForMcp(input: {
     mark = performance.now();
   };
   const [entries, rosterTags] = await Promise.all([
-    loadScoutAgentDirectory(input.currentDirectory),
+    loadScoutAgentDirectory(input.currentDirectory, input.brokerUrl),
     loadRosterTagsForMcp(),
   ]);
   lap("load");
@@ -3412,8 +3429,8 @@ function defaultScoutMcpDependencies(
     loadMessages: (input) => loadScoutMessages(input),
     readBrokerFeed: (input) => readScoutBrokerFeed(input),
     readTailEvents: (input) => readScoutTailEvents(input),
-    searchAgents: ({ query, currentDirectory, limit }) =>
-      searchScoutAgentsForMcp({ query, currentDirectory, limit }),
+    searchAgents: ({ query, currentDirectory, limit, brokerUrl }) =>
+      searchScoutAgentsForMcp({ query, currentDirectory, limit, brokerUrl }),
     resolveAgent: ({ label, currentDirectory }) =>
       resolveScoutAgentForMcp({ label, currentDirectory }),
     createAgentCard: ({
@@ -3674,7 +3691,7 @@ function defaultScoutMcpDependencies(
     readLabelFeed: (label, baseUrl, options) =>
       readScoutLabelFeed(label, options, baseUrl),
     loadMeshOverview: (machine) => loadScoutMeshOverview(machine ? { machine } : {}),
-    readSessionRadar: (input) => readObservedSessionRadar({ env }, input),
+    readSessionRadar: (input, envOverride) => readObservedSessionRadar({ env: envOverride ?? env }, input),
     readSessionFleetRadar: (input) => readObservedSessionFleetRadar({ env }, input),
     readSessionBrief: (input) => readObservedSessionBrief({ env }, input),
   };
@@ -8067,118 +8084,569 @@ export function createScoutMcpServer(options: {
     },
   );
 
+  type ScoutQueryRequestContext = {
+    sessionCwd: string;
+    requestEnv: NodeJS.ProcessEnv;
+    brokerUrl: string;
+    explicitAgentId: string | null;
+    explicitSessionId: string | null;
+    resolvedSenderId: string;
+  };
+
+  function resolveExplicitQueryAgentId(sourceEnv: NodeJS.ProcessEnv): string | null {
+    const replyContext = parseScoutReplyContextFromEnv(sourceEnv);
+    return (
+      replyContext?.toAgentId?.trim()
+      || sourceEnv.OPENSCOUT_AGENT?.trim()
+      || null
+    );
+  }
+
+  function buildScoutQueryOperations(ctx: ScoutQueryRequestContext): ScoutQueryOperation<any, any>[] {
+    const ops: ScoutQueryOperation<any, any>[] = [];
+    const {
+      sessionCwd,
+      requestEnv,
+      brokerUrl,
+      explicitAgentId,
+      explicitSessionId,
+      resolvedSenderId,
+    } = ctx;
+    const readProviderUsageSnapshot = deps.readProviderUsage ?? ((readOpts: { refresh?: boolean }) =>
+      readProviderUsage(
+        {
+          cwd: sessionCwd,
+          env: requestEnv,
+        } as Parameters<typeof readProviderUsage>[0],
+        { refresh: readOpts.refresh ?? false },
+      )
+    );
+    const addressService = createAddressQueryService(deps.addressServiceDeps);
+
+    if (toolFilter("whoami")) {
+      ops.push({
+        id: "whoami",
+        section: "core",
+        methodName: "whoami",
+        methodDts:
+          "/** Session-pinned local Scout identity, detected harness, workspace, and broker URL (local-only; never probes remote hosts). */\n  whoami(): Promise<{ brokerUrl: string; defaultSenderId: string; currentDirectory: string; explicitAgentId: string | null; explicitSessionId: string | null; harness?: string; harnessSignal?: string }>;",
+        inputSchema: z.object({}).strict().optional(),
+        execute: async () => {
+          const { OPENSCOUT_AGENT: _agent, OPENSCOUT_MANAGED_AGENT: _managed, ...harnessEnv } = requestEnv;
+          let detectedHost = detectCodingAgentHost(harnessEnv) ?? detectCodingAgentHost(requestEnv);
+          if ((!detectedHost || detectedHost.harness === "scout") && requestEnv.REX_BLOCK?.trim()) {
+            const rexHost = await detectRexBlockHarness(requestEnv).catch(() => null);
+            if (rexHost) detectedHost = rexHost;
+          }
+          return {
+            brokerUrl,
+            defaultSenderId: resolvedSenderId,
+            currentDirectory: sessionCwd,
+            explicitAgentId,
+            explicitSessionId,
+            ...(detectedHost ? { harness: detectedHost.harness, harnessSignal: detectedHost.signal } : {}),
+          };
+        },
+      });
+    }
+
+    if (toolFilter("agents_search")) {
+      ops.push({
+        id: "agents",
+        section: "core",
+        methodName: "agents",
+        methodDts:
+          "/** Search local broker/discovered Scout agent metadata candidates (local-only; never performs remote mesh lookups). */\n  agents(opts?: { query?: string; limit?: number }): Promise<{ candidates: Array<{ agentId: string; label: string; displayName: string; handle: string | null; selector: string | null; state: string; registrationKind: string; routable: boolean; harness: string | null; model: string | null; workspace: string | null; node: string | null }>; total: number }>;",
+        inputSchema: z.object({
+          query: z.string().trim().min(1).max(200).optional(),
+          limit: z.number().int().min(1).max(50).optional(),
+        }).strict().optional(),
+        execute: async (opts) => {
+          const candidates = await deps.searchAgents({
+            ...(opts?.query ? { query: opts.query } : {}),
+            currentDirectory: sessionCwd,
+            ...(opts?.limit !== undefined ? { limit: opts.limit } : {}),
+            brokerUrl,
+          });
+          const list = Array.isArray(candidates)
+            ? candidates.map((c) => ({
+              agentId: c.agentId,
+              label: c.label,
+              displayName: c.displayName,
+              handle: c.handle ?? null,
+              selector: c.selector ?? null,
+              state: c.state,
+              registrationKind: c.registrationKind,
+              routable: Boolean(c.routable),
+              harness: c.harness ?? null,
+              model: c.model ?? null,
+              workspace: c.workspace ?? null,
+              node: c.node ?? null,
+            }))
+            : [];
+          return { candidates: list, total: list.length };
+        },
+      });
+    }
+
+    if (toolFilter("sessions_radar")) {
+      ops.push({
+        id: "sessions",
+        section: "core",
+        methodName: "sessions",
+        methodDts:
+          "/** Local observed harness session metadata only (no remote hosts, no transcript/headline bodies). */\n  sessions(opts?: { activeOnly?: boolean; project?: string; limit?: number }): Promise<{ nodeId: string | null; scannedAt: number | null; totalMatched: number; truncated: boolean; sessions: Array<{ nodeId: string; harness: string; nativeSessionId: string; state: string; lastActivityAt: number | null; ageSeconds: number | null; repoName: string | null; branch: string | null; changedFileCount: number; hasBlocker: boolean; linkedAgentIds: string[] }> }>;",
+        inputSchema: z.object({
+          activeOnly: z.boolean().optional(),
+          project: z.string().trim().min(1).max(256).optional(),
+          limit: z.number().int().min(1).max(50).optional(),
+        }).strict().optional(),
+        execute: async (opts) => {
+          const resolvedProject = opts?.project
+            ? resolveRadarProjectFilter(opts.project, sessionCwd)
+            : undefined;
+          const radarInput: ReadObservedSessionRadarOptions = {
+            ...(resolvedProject !== undefined ? { project: resolvedProject } : {}),
+            ...(opts?.activeOnly !== undefined ? { activeOnly: opts.activeOnly } : {}),
+            ...(opts?.limit !== undefined ? { limit: opts.limit } : {}),
+          };
+          const radar = deps.readSessionRadar
+            ? await deps.readSessionRadar(radarInput, requestEnv)
+            : await readObservedSessionRadar({ env: requestEnv }, radarInput);
+          const rawSessions = Array.isArray(radar.sessions) ? radar.sessions : [];
+          return {
+            nodeId: radar.nodeId ?? null,
+            scannedAt: radar.scannedAt ?? null,
+            totalMatched: radar.totalMatched ?? rawSessions.length,
+            truncated: Boolean(radar.truncated),
+            sessions: rawSessions.map((entry) => ({
+              nodeId: entry.identity.nodeId,
+              harness: entry.identity.harness,
+              nativeSessionId: entry.identity.nativeSessionId,
+              state: entry.activity.state,
+              lastActivityAt: entry.activity.lastActivityAt ?? null,
+              ageSeconds: entry.activity.ageSeconds ?? null,
+              repoName: entry.repoName ?? null,
+              branch: entry.branch ?? null,
+              changedFileCount: entry.changedFileCount,
+              hasBlocker: entry.hasBlocker,
+              linkedAgentIds: entry.links
+                .filter((link) => link.kind === "agent")
+                .map((link) => link.id),
+            })),
+          };
+        },
+      });
+    }
+
+    if (toolFilter("invocations_get")) {
+      const QUERY_FLIGHT_STATES = [
+        "queued",
+        "waking",
+        "running",
+        "waiting",
+        "completed",
+        "failed",
+        "cancelled",
+      ] as const;
+
+      const fetchScopedBrokerFlights = async (filter: {
+        requesterSessionId?: string;
+        requesterId?: string;
+        limit?: number;
+      }): Promise<{ flights: ScoutFlightRecord[]; totalMatched?: number }> => {
+        if (deps.listFlights) {
+          return deps.listFlights(brokerUrl, filter);
+        }
+        const endpoint = new URL("/v1/flights", brokerUrl);
+        if (filter.requesterSessionId) {
+          endpoint.searchParams.set("requesterSessionId", filter.requesterSessionId);
+        } else if (filter.requesterId) {
+          endpoint.searchParams.set("requesterId", filter.requesterId);
+        }
+        if (filter.limit !== undefined) {
+          endpoint.searchParams.set("limit", String(filter.limit));
+        }
+        const response = await fetch(endpoint, {
+          headers: { accept: "application/json" },
+          signal: AbortSignal.timeout(10_000),
+        });
+        if (!response.ok) {
+          throw new Error(`HTTP ${response.status} from ${endpoint.pathname}`);
+        }
+        const payload = await response.json() as { flights?: ScoutFlightRecord[]; totalMatched?: number };
+        const flights = Array.isArray(payload.flights) ? payload.flights : [];
+        return {
+          flights,
+          ...(typeof payload.totalMatched === "number" ? { totalMatched: payload.totalMatched } : {}),
+        };
+      };
+
+      ops.push({
+        id: "flights",
+        section: "core",
+        methodName: "flights",
+        methodDts:
+          "/** Caller-owned flight state metadata only via scoped /v1/flights reads (requesterSessionId or requesterId; no full snapshot, no reply/summary bodies). Returns ownerScope: \"unavailable\" when no explicit session or agent identity is bound. */\n  flights(opts?: { flightId?: string; state?: \"queued\" | \"waking\" | \"running\" | \"waiting\" | \"completed\" | \"failed\" | \"cancelled\"; limit?: number }): Promise<{ ownerId: string | null; ownerScope: \"session\" | \"agent\" | \"unavailable\"; totalMatched: number; truncated: boolean; flights: Array<{ id: string; invocationId: string; requesterId: string; targetAgentId: string; state: string; startedAt: number | null; completedAt: number | null; labels: string[]; waitingOnKind: string | null }> }>;",
+        inputSchema: z.object({
+          flightId: z.string().trim().min(1).max(200).optional(),
+          state: z.enum(QUERY_FLIGHT_STATES).optional(),
+          limit: z.number().int().min(1).max(50).optional(),
+        }).strict().optional(),
+        execute: async (opts) => {
+          const ownerScope: "session" | "agent" | "unavailable" = explicitSessionId
+            ? "session"
+            : explicitAgentId ? "agent" : "unavailable";
+          const ownerId = explicitSessionId ?? explicitAgentId;
+
+          const projectFlight = (flight: ScoutFlightRecord) => {
+            const waitingOnRaw = isPlainObject(flight.metadata?.waitingOn)
+              ? (flight.metadata.waitingOn as Record<string, unknown>)
+              : null;
+            return {
+              id: flight.id,
+              invocationId: flight.invocationId,
+              requesterId: flight.requesterId,
+              targetAgentId: flight.targetAgentId,
+              state: flight.state,
+              startedAt: flight.startedAt ?? null,
+              completedAt: flight.completedAt ?? null,
+              labels: Array.isArray(flight.labels) ? [...flight.labels] : [],
+              waitingOnKind: typeof waitingOnRaw?.kind === "string" ? waitingOnRaw.kind : null,
+            };
+          };
+
+          if (ownerScope === "unavailable" || !ownerId) {
+            return {
+              ownerId: null,
+              ownerScope: "unavailable" as const,
+              totalMatched: 0,
+              truncated: false,
+              flights: [],
+            };
+          }
+
+          if (opts?.flightId) {
+            if (ownerScope === "session" && explicitSessionId) {
+              let sessionResult: { flights: ScoutFlightRecord[]; totalMatched?: number };
+              try {
+                sessionResult = await fetchScopedBrokerFlights({
+                  requesterSessionId: explicitSessionId,
+                  limit: 200,
+                });
+              } catch (error) {
+                throw new ScoutQueryOperationError(
+                  `Broker unavailable while reading flight '${opts.flightId}': ${error instanceof Error ? error.message : String(error)}`,
+                  { retryable: true },
+                );
+              }
+              const bySession = sessionResult.flights.find((f) => f.id === opts.flightId);
+              if (bySession) {
+                if (opts.state && bySession.state !== opts.state) {
+                  return { ownerId, ownerScope, totalMatched: 0, truncated: false, flights: [] };
+                }
+                return {
+                  ownerId,
+                  ownerScope,
+                  totalMatched: 1,
+                  truncated: false,
+                  flights: [projectFlight(bySession)],
+                };
+              }
+              if (!explicitAgentId) {
+                return { ownerId, ownerScope, totalMatched: 0, truncated: false, flights: [] };
+              }
+            }
+
+            let flight: ScoutFlightRecord | null;
+            try {
+              flight = await deps.getFlight(brokerUrl, opts.flightId);
+            } catch (error) {
+              throw new ScoutQueryOperationError(
+                `Broker unavailable while reading flight '${opts.flightId}': ${error instanceof Error ? error.message : String(error)}`,
+                { retryable: true },
+              );
+            }
+            if (!flight || !explicitAgentId || flight.requesterId !== explicitAgentId) {
+              return { ownerId, ownerScope, totalMatched: 0, truncated: false, flights: [] };
+            }
+            if (opts.state && flight.state !== opts.state) {
+              return { ownerId, ownerScope, totalMatched: 0, truncated: false, flights: [] };
+            }
+            return {
+              ownerId,
+              ownerScope,
+              totalMatched: 1,
+              truncated: false,
+              flights: [projectFlight(flight)],
+            };
+          }
+
+          const limit = opts?.limit ?? 20;
+          let scopedResult: { flights: ScoutFlightRecord[]; totalMatched?: number };
+          try {
+            if (ownerScope === "session" && explicitSessionId) {
+              scopedResult = await fetchScopedBrokerFlights({
+                requesterSessionId: explicitSessionId,
+                limit: 200,
+              });
+            } else {
+              scopedResult = await fetchScopedBrokerFlights({
+                requesterId: explicitAgentId!,
+                limit: 200,
+              });
+            }
+          } catch (error) {
+            throw new ScoutQueryOperationError(
+              `Broker unavailable while listing flights: ${error instanceof Error ? error.message : String(error)}`,
+              { retryable: true },
+            );
+          }
+
+          const sorted = scopedResult.flights
+            .filter((flight) => !opts?.state || flight.state === opts.state)
+            .sort((a, b) => (b.startedAt ?? 0) - (a.startedAt ?? 0));
+          const sliced = sorted.slice(0, limit);
+          const totalMatched = !opts?.state && typeof scopedResult.totalMatched === "number"
+            ? Math.max(scopedResult.totalMatched, sorted.length)
+            : sorted.length;
+          return {
+            ownerId,
+            ownerScope,
+            totalMatched,
+            truncated: totalMatched > sliced.length,
+            flights: sliced.map(projectFlight),
+          };
+        },
+      });
+    }
+
+    if (toolFilter("providers")) {
+      const snapshotDeps = () => ({
+        env: requestEnv,
+        readUsage: readProviderUsageSnapshot,
+        watchStorePath: deps.providerQuotaWatchStorePath,
+        identity: deps.providerExecutionIdentity,
+        now: deps.providerNow?.(),
+      });
+
+      ops.push({
+        id: "providers.snapshot",
+        section: "providers",
+        namespace: "providers",
+        methodName: "snapshot",
+        methodDts:
+          "/** Pure read-only quota snapshot (no refresh, no watch evaluation, no notifications). When no explicit session id is bound, watchScope is \"unavailable\" and watches is null. */\n  snapshot(): Promise<{ schema: \"scout.providers-status/v1\"; generatedAt: number; watchScope: \"session\" | \"unavailable\"; self: Record<string, unknown>; peers: Array<Record<string, unknown>>; watches: Array<Record<string, unknown>> | null }>;",
+        inputSchema: z.object({}).strict().optional(),
+        execute: async () => {
+          const snapshot = await readProvidersSnapshot(snapshotDeps());
+          const hasExplicitSession = Boolean(
+            deps.providerExecutionIdentity !== undefined
+              ? deps.providerExecutionIdentity.sessionId?.trim()
+              : explicitSessionId,
+          );
+          return {
+            ...snapshot,
+            watchScope: hasExplicitSession ? ("session" as const) : ("unavailable" as const),
+            watches: hasExplicitSession ? snapshot.watches : null,
+          };
+        },
+      });
+
+      ops.push({
+        id: "providers.advise",
+        section: "providers",
+        namespace: "providers",
+        methodName: "advise",
+        methodDts:
+          "/** Pure read-only routing advice from cached observations (no refresh, no watch evaluation). */\n  advise(opts: { role: OrchestrationRoleId; bias?: RoutingBias }): Promise<{ schema: \"scout.provider-advice/v1\"; role: OrchestrationRoleId; bias: RoutingBias; recommendation: \"stay\" | \"delegate\" | \"insufficient_evidence\"; rationale: string; selfScore: number | null; scoreDelta: number | null; posture: string | null; confidence: \"fresh\" | \"stale\" | \"unknown\"; bestAlternative: Record<string, unknown> | null }>;",
+        inputSchema: z.object({
+          role: z.enum(ORCHESTRATION_ROLE_IDS),
+          bias: z.enum(["capability", "balanced", "quota"]).optional(),
+        }).strict(),
+        execute: async (opts) => readProvidersAdvice(opts, snapshotDeps()),
+      });
+    }
+
+    ops.push(
+      {
+        id: "address.list",
+        section: "address",
+        namespace: "address",
+        methodName: "list",
+        methodDts:
+          "/** List local scoped A2A addresses from this host's store (local-only; never uses remote host credentials). */\n  list(): Promise<{ local: Array<{ agentId: string; workloadId: string; scope: AddressScope; posture: AddressPosture; cardVisibility: \"private\" | \"members\" | \"public\"; offlineQueue: \"hub\" | \"reject\"; canonicalUrl: string | null; workloadUrl: string | null; updatedAt: string }> }>;",
+        inputSchema: addressListQueryInputSchema,
+        execute: async () => addressService.list(),
+      },
+      {
+        id: "address.previewSet",
+        section: "address",
+        namespace: "address",
+        methodName: "previewSet",
+        methodDts:
+          "/** Dry-run structured diff for listing or updating an agent's scoped A2A address. Never mutates state. */\n  previewSet(opts: { agent: string; scope?: AddressScope; team?: string; owner?: string; node?: string; slug?: string; posture?: AddressPosture; card?: \"private\" | \"members\" | \"public\"; offlineQueue?: \"hub\" | \"reject\"; issuers?: string[]; subjects?: string[]; maxTtlSeconds?: number; localOnly?: boolean }): Promise<{ dryRun: true; requiresApproval: true; action: \"set\"; agentId: string; workloadId: string; before: Record<string, unknown> | null; after: Record<string, unknown>; changes: AddressDiffChange[]; canonicalUrl: string | null; workloadUrl: string | null; edgeSync: \"upsert\" | \"revoke\" | \"skipped\" }>;",
+        inputSchema: addressPreviewSetQueryInputSchema,
+        execute: async (opts) => addressService.previewSet(opts),
+      },
+      {
+        id: "address.previewUnlist",
+        section: "address",
+        namespace: "address",
+        methodName: "previewUnlist",
+        methodDts:
+          "/** Dry-run structured diff for unlisting an agent from a2a.openscout.app. Never mutates state. */\n  previewUnlist(opts: { target: string; localOnly?: boolean }): Promise<{ dryRun: true; requiresApproval: true; action: \"unlist\"; workloadId: string; agentId?: string; before: Record<string, unknown> | null; after: null; changes: AddressDiffChange[]; edgeSync: \"revoke\" | \"skipped\" }>;",
+        inputSchema: addressPreviewUnlistQueryInputSchema,
+        execute: async (opts) => addressService.previewUnlist(opts),
+      },
+      {
+        id: "address.previewGrant",
+        section: "address",
+        namespace: "address",
+        methodName: "previewGrant",
+        methodDts:
+          "/** Dry-run structured diff for granting explicit A2A actions to a principal. Requires explicit actions; never mutates state. */\n  previewGrant(opts: { target: string; principal: string; actions: AddressGrantAction[]; expiresAt?: string }): Promise<{ dryRun: true; requiresApproval: true; action: \"grant\"; workloadId: string; agentId?: string; before: null; after: { principalId: string; allowedActions: AddressGrantAction[]; expiresAt?: string }; changes: AddressDiffChange[] }>;",
+        inputSchema: addressPreviewGrantQueryInputSchema,
+        execute: async (opts) => addressService.previewGrant(opts),
+      },
+      {
+        id: "address.previewUngrant",
+        section: "address",
+        namespace: "address",
+        methodName: "previewUngrant",
+        methodDts:
+          "/** Dry-run preview of an intended principal grant revocation (remote grant presence is not queried locally). Never mutates state. */\n  previewUngrant(opts: { target: string; principal: string }): Promise<{ dryRun: true; requiresApproval: true; action: \"ungrant\"; workloadId: string; agentId?: string; before: null; after: null; intendedRevoke: { principalId: string }; changes: AddressDiffChange[]; note: string }>;",
+        inputSchema: addressPreviewUngrantQueryInputSchema,
+        execute: async (opts) => addressService.previewUngrant(opts),
+      },
+    );
+
+    return ops;
+  }
+
   server.registerTool(
-    "scout_code",
+    "scout_query",
     {
-      title: "Scout Code Mode (QuickJS Sandbox)",
+      title: "Query Scout with JavaScript · read-only",
       description:
-        "Run a small async JavaScript snippet in an isolated QuickJS WASM sandbox with typed `scout.providers.*`, `scout.address.*`, `scout.ask`, `scout.wait`, `scout.agents`, and `scout.whoami` bindings. Omit `code` or pass `describe` to inspect the TypeScript API surface.",
+        "Run a strictly read-only async JavaScript snippet in QuickJS WASM to join and shape local Scout metadata (whoami, agents, local sessions, caller-owned flights, pure provider headroom snapshots, local A2A addresses, and dry-run policy diffs). Pass exactly one of `code` or `describe`. Example: `return (await scout.agents({ limit: 5 })).candidates;`",
       inputSchema: z.object({
         code: z
           .string()
           .optional()
-          .describe("Async JS snippet body (auto-wrapped) or ES module (`export default async ({ scout }) => ...`). Omit to inspect the API types."),
+          .describe("Async JS snippet body (auto-wrapped) or ES module (`export default async ({ scout }) => ...`). Mutually exclusive with `describe`."),
         describe: z
-          .enum(SCOUT_CODE_DESCRIBE_SECTIONS)
+          .enum(SCOUT_QUERY_DESCRIBE_SECTIONS)
           .optional()
-          .describe("Return the TypeScript API declaration for Code Mode without executing code."),
+          .describe("Return the TypeScript API declaration for available read-only operations without executing code. Mutually exclusive with `code`."),
         timeoutMs: z
           .number()
           .int()
           .min(1_000)
-          .max(120_000)
+          .max(60_000)
           .optional()
-          .describe("Wall-clock budget in milliseconds (default 30000, max 120000)."),
+          .describe("Wall-clock budget in milliseconds (default 15000, max 60000)."),
       }).strict(),
       annotations: {
-        readOnlyHint: false,
-        idempotentHint: false,
+        readOnlyHint: true,
+        idempotentHint: true,
         destructiveHint: false,
         openWorldHint: false,
       },
     },
     async ({ code, describe, timeoutMs }) => {
-      if (!code?.trim() || describe) {
-        const section = describe ?? "all";
-        const api = describeScoutCodeApi(section);
+      const hasCodeParam = code !== undefined;
+      const hasDescribeParam = describe !== undefined;
+
+      if (hasCodeParam === hasDescribeParam) {
+        const message = hasCodeParam
+          ? "Pass exactly one of `code` or `describe`, not both."
+          : "Pass exactly one of `code` or `describe` (for example `describe: \"all\"` or `code: \"return (await scout.agents({ limit: 5 })).candidates;\"`).";
+        const structuredContent = {
+          ok: false,
+          error: message,
+          field: hasCodeParam ? "describe" : "code",
+          retryable: false,
+          truncated: false,
+          logs: [] as string[],
+        };
+        return {
+          isError: true,
+          content: createPlainTextContent(`scout_query error: ${message}`),
+          structuredContent,
+        };
+      }
+
+      if (hasCodeParam && !code.trim()) {
+        const message = "`code` must be a non-empty JavaScript snippet.";
+        const structuredContent = {
+          ok: false,
+          error: message,
+          field: "code",
+          retryable: false,
+          truncated: false,
+          logs: [] as string[],
+        };
+        return {
+          isError: true,
+          content: createPlainTextContent(`scout_query error: ${message}`),
+          structuredContent,
+        };
+      }
+
+      // Snapshot request-scoped ALS state synchronously before any worker callbacks run.
+      const sessionCwd = options.defaultCurrentDirectory;
+      const requestEnv: NodeJS.ProcessEnv = { ...env };
+      const brokerUrl = deps.resolveBrokerUrl();
+      const explicitAgentId = resolveExplicitQueryAgentId(requestEnv);
+      const explicitSessionId = resolveExplicitSessionId(requestEnv);
+      const resolvedSenderId = hasDescribeParam
+        ? (explicitAgentId ?? "")
+        : await resolveMcpSenderId(deps, undefined, sessionCwd, requestEnv);
+
+      const operations = buildScoutQueryOperations({
+        sessionCwd,
+        requestEnv,
+        brokerUrl,
+        explicitAgentId,
+        explicitSessionId,
+        resolvedSenderId,
+      });
+
+      if (hasDescribeParam) {
+        const api = describeScoutQueryApi(describe, operations);
         return {
           content: createPlainTextContent(api),
-          structuredContent: { mode: "describe", section, api },
+          structuredContent: {
+            ok: true,
+            mode: "describe",
+            section: describe,
+            operations: operations
+              .filter((op) => describe === "all" || op.section === describe)
+              .map((op) => op.id),
+            api,
+          },
         };
       }
 
-      const sandboxBindings: Record<string, (...args: unknown[]) => Promise<unknown>> = {
-        ...namespaceCodeBindings("providers", {
-          status: async (rawOpts?: unknown) => {
-            const parsed = z.object({ refresh: z.boolean().optional() }).optional().parse(rawOpts);
-            const result = await runProvidersMcpAction({ refresh: parsed?.refresh ?? false });
-            return result.status;
-          },
-          advise: async (rawOpts?: unknown) => {
-            const parsed = z.object({
-              role: z.enum(ORCHESTRATION_ROLE_IDS),
-              bias: z.enum(["capability", "balanced", "quota"]).optional(),
-              refresh: z.boolean().optional(),
-            }).parse(rawOpts ?? {});
-            const result = await runProvidersMcpAction({
-              role: parsed.role,
-              bias: parsed.bias,
-              refresh: parsed.refresh ?? false,
-            });
-            return result.advice;
-          },
-          watch: async (rawOpts?: unknown) => {
-            const parsed = providersWatchInputSchema.parse(rawOpts ?? {});
-            const result = await runProvidersMcpAction({ watch: parsed });
-            return result.watch;
-          },
-          unwatch: async (rawId?: unknown) => {
-            const id = z.string().trim().min(1).parse(rawId);
-            const result = await runProvidersMcpAction({ unwatch: id });
-            return result.unwatch;
-          },
-        }),
-        ...namespaceCodeBindings("address", createAddressCodeBindings({
-          env,
-          ...deps.addressServiceDeps,
-        })),
-        whoami: async (rawOpts?: unknown) => {
-          const parsed = whoamiInputSchema.parse(rawOpts ?? {});
-          const result = await handleWhoami(parsed);
-          return result.structuredContent;
-        },
-        agents: async (rawOpts?: unknown) => {
-          const parsed = agentsSearchInputSchema.parse(rawOpts ?? {});
-          const result = await handleAgentsSearch(parsed);
-          return result.structuredContent;
-        },
-      };
-
-      if (toolFilter("ask")) {
-        sandboxBindings["ask"] = async (rawOpts?: unknown) => {
-          const parsed = askConfig.inputSchema.parse(rawOpts ?? {});
-          const result = await handleAsk(parsed);
-          return result.structuredContent;
-        };
-      }
-      if (toolFilter("invocations_wait")) {
-        sandboxBindings["wait"] = async (rawOpts?: unknown) => {
-          const parsed = invocationsWaitInputSchema.parse(rawOpts ?? {});
-          const result = await handleInvocationsWait(parsed);
-          return result.structuredContent;
-        };
-      }
-
-      const run = await runScoutCodeMode({
-        code,
-        scout: sandboxBindings,
+      const run = await runScoutQuery({
+        code: code!,
+        operations,
         timeoutMs,
       });
 
       if (!run.ok) {
-        const structuredContent = { ok: false, error: run.error, logs: run.logs };
+        const structuredContent = {
+          ok: false,
+          error: run.error,
+          ...(run.operation ? { operation: run.operation } : {}),
+          ...(run.field ? { field: run.field } : {}),
+          retryable: run.retryable,
+          truncated: run.truncated,
+          logs: run.logs,
+        };
         const text = [
-          `scout_code error: ${run.error}`,
+          `scout_query error: ${run.error}`,
           ...(run.logs.length > 0 ? ["Logs:", ...run.logs.map((line) => `  ${line}`)] : []),
         ].join("\n");
         return {
@@ -8191,6 +8659,7 @@ export function createScoutMcpServer(options: {
       const structuredContent = {
         ok: true,
         ...(run.value !== undefined ? { value: run.value } : {}),
+        truncated: run.truncated,
         logs: run.logs,
       };
       const textParts: string[] = [];

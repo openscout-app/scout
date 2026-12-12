@@ -1,6 +1,6 @@
 import { brokerPrincipalAccess, PrincipalAccessError } from "./broker-principal-access.js";
 import { applyPrincipalPolicy, computerPolicyPreview, principalPolicyChange, principalPolicyPreview, hubChange, hubObject, notificationPatch, OperatorHubStore } from "./operator-hub.js";
-import { applyComputerPolicyChange, evaluateComputerPolicy, evaluatePrincipalAccess, normalizeComputerPolicyAgent, parseComputerPolicyCapability, parseComputerPolicyChange, parsePrincipalAccessTarget, parsePolicyPrincipal, type HubChange, type HubProposal } from "@openscout/protocol";
+import { applyComputerPolicyChange, evaluateComputerPolicy, evaluatePrincipalAccess, normalizeComputerPolicyAgent, parseComputerPolicyCapability, parseComputerPolicyChange, parsePrincipalAccessTarget, parsePolicyPrincipal, projectFlightRecord, type HubChange, type HubProposal } from "@openscout/protocol";
 import { TRUSTED_PEER_PQ_KEY_METADATA, trustedPeerPqSigningKey } from "./mesh-peer-auth.js";
 import { postQuantumStatusWithPairing } from "./post-quantum-refusal-log.js";
 import { onLifecycle, lifecycleTail, lifecycleErrors } from "./lifecycle/index.js";
@@ -5225,6 +5225,7 @@ export function createBrokerHttpRouter(
     const flights = runtime.peek?.().flights;
     if (!flights) { json(response, 503, { error: "flight_inventory_unavailable" }); return; }
     const requesterSessionId = url.searchParams.get("requesterSessionId")?.trim() || undefined;
+    const requesterId = url.searchParams.get("requesterId")?.trim() || undefined;
     const traceId = url.searchParams.get("traceId")?.trim() || undefined;
     const originFlightId = url.searchParams.get("originFlightId")?.trim() || undefined;
     if (requesterSessionId || traceId || originFlightId) {
@@ -5239,8 +5240,19 @@ export function createBrokerHttpRouter(
       ));
       return;
     }
+    if (requesterId) {
+      const limit = Math.max(1, Math.min(200, parseLimit(url) ?? 50));
+      const matched = Object.values(flights)
+        .filter((flight) => flight.requesterId === requesterId)
+        .sort((a, b) => (b.startedAt ?? 0) - (a.startedAt ?? 0));
+      json(response, 200, {
+        flights: matched.slice(0, limit).map((flight) => projectFlightRecord(flight)),
+        totalMatched: matched.length,
+      });
+      return;
+    }
     if (url.searchParams.get("active") !== "1") {
-      json(response, 400, { error: "flight_list_requires_active", detail: "Use /v1/flights?active=1, /v1/flights?requesterSessionId=<ref>, or /v1/flights/<id> for one flight." });
+      json(response, 400, { error: "flight_list_requires_active", detail: "Use /v1/flights?active=1, /v1/flights?requesterSessionId=<ref>, /v1/flights?requesterId=<id>, or /v1/flights/<id> for one flight." });
       return;
     }
     json(response, 200, { flights: Object.values(flights).filter(flight => ACTIVE_FLIGHT_LIST_STATES.has(flight.state)) });

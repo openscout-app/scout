@@ -6,6 +6,7 @@ import {
   DEFAULT_SANDBOX_RETURN_BYTES,
   sliceError,
   timeoutError,
+  type SandboxFailureReason,
   type SandboxFunction,
   type SandboxHostMessage,
   type SandboxLimits,
@@ -16,6 +17,7 @@ import {
 export {
   DEFAULT_SANDBOX_LIMITS,
   DEFAULT_SANDBOX_RETURN_BYTES,
+  type SandboxFailureReason,
   type SandboxFunction,
   type SandboxLimits,
   type SandboxRun,
@@ -85,8 +87,9 @@ export function runSandboxedFunction(input: {
       void worker.terminate().catch(() => {});
       resolve(run);
     };
-    const fail = (error: string) => finish({ ok: false, error, logs: [...logs] });
-    const timer = setTimeout(() => fail(timeoutError(limits)), limits.timeoutMs + REPORT_GRACE_MS);
+    const fail = (error: string, failureReason?: SandboxFailureReason) =>
+      finish({ ok: false, error, ...(failureReason ? { failureReason } : {}), logs: [...logs] });
+    const timer = setTimeout(() => fail(timeoutError(limits), "timeout"), limits.timeoutMs + REPORT_GRACE_MS);
     // Throws when the message cannot be cloned to the worker.
     const send = (message: SandboxHostMessage) => {
       if (!finished) worker.postMessage(message);
@@ -107,7 +110,7 @@ export function runSandboxedFunction(input: {
           if (logs.length < limits.logLines) logs.push(message.line);
           return;
         case "halted":
-          fail(message.reason === "slice" ? sliceError(limits) : timeoutError(limits));
+          fail(message.reason === "slice" ? sliceError(limits) : timeoutError(limits), message.reason);
           return;
         case "done":
           finish(message.run);
@@ -129,8 +132,8 @@ export function runSandboxedFunction(input: {
         }
       }
     });
-    worker.on("error", (error) => fail(`the callback sandbox failed: ${error instanceof Error ? error.message : String(error)}`));
-    worker.on("exit", () => fail("the callback sandbox exited before the run finished"));
+    worker.on("error", (error) => fail(`the callback sandbox failed: ${error instanceof Error ? error.message : String(error)}`, "sandbox_error"));
+    worker.on("exit", () => fail("the callback sandbox exited before the run finished", "sandbox_error"));
     try {
       send({
         type: "run",

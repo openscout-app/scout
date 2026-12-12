@@ -164,6 +164,92 @@ export async function resolveExecutionIdentity(
   };
 }
 
+/**
+ * Resolve an explicit session/thread identifier only — never falls back to
+ * OPENSCOUT_AGENT, so an agent without an active session never reads watches
+ * keyed by agent name.
+ */
+export function resolveExplicitSessionId(env: NodeJS.ProcessEnv): string | null {
+  return (
+    env.OPENSCOUT_SESSION_ID?.trim()
+    || env.CLAUDE_SESSION_ID?.trim()
+    || env.CODEX_THREAD_ID?.trim()
+    || null
+  );
+}
+
+export type PureProvidersSnapshotDeps = {
+  env: NodeJS.ProcessEnv;
+  readUsage: (options: { refresh?: boolean }) => Promise<ProviderUsageReport>;
+  now?: number;
+  watchStorePath?: string;
+  identity?: ProviderExecutionIdentity;
+};
+
+/**
+ * Pure read-only snapshot of provider quota balance, peer headroom, and active
+ * session-scoped watches. Never refreshes provider telemetry, never evaluates
+ * or mutates watches, never fires notifications, and never falls back to agent
+ * name or other sessions' watches when the caller has no explicit sessionId.
+ */
+export async function readProvidersSnapshot(
+  deps: PureProvidersSnapshotDeps,
+): Promise<ProvidersStatusSnapshot> {
+  const now = deps.now ?? Date.now();
+  const baseIdentity = deps.identity ?? await resolveExecutionIdentity(deps.env);
+  const explicitSessionId = deps.identity !== undefined
+    ? (deps.identity.sessionId?.trim() || null)
+    : resolveExplicitSessionId(deps.env);
+  const identity: ProviderExecutionIdentity = {
+    ...baseIdentity,
+    sessionId: explicitSessionId,
+  };
+  const report = await deps.readUsage({ refresh: false });
+  const pools = providerPoolsFromUsageReport(report);
+  const activeWatches = explicitSessionId
+    ? listQuotaWatches({
+      filePath: deps.watchStorePath,
+      ownerSessionId: explicitSessionId,
+      activeOnly: true,
+      now,
+    })
+    : [];
+
+  return buildProvidersStatus({
+    pools,
+    identity,
+    watches: activeWatches,
+    now,
+  });
+}
+
+/**
+ * Pure read-only routing advice for a dispatch role based on current cached
+ * observations. Never refreshes telemetry, evaluates watches, or notifies.
+ */
+export async function readProvidersAdvice(
+  input: {
+    role: OrchestrationRoleId;
+    bias?: OrchestrationRoutingBias;
+  },
+  deps: PureProvidersSnapshotDeps,
+): Promise<ProviderRouteAdvice> {
+  if (!isOrchestrationRoleId(input.role)) {
+    throw new Error(`Invalid role "${input.role}". Valid roles: ${ORCHESTRATION_ROLE_IDS.join(", ")}`);
+  }
+  const now = deps.now ?? Date.now();
+  const identity = deps.identity ?? await resolveExecutionIdentity(deps.env);
+  const report = await deps.readUsage({ refresh: false });
+  const pools = providerPoolsFromUsageReport(report);
+  return adviseProviderRoute({
+    pools,
+    identity,
+    role: input.role,
+    bias: input.bias ?? "balanced",
+    now,
+  });
+}
+
 export async function executeProvidersAction(
   input: ProvidersActionInput,
   deps: ProvidersServiceDependencies,

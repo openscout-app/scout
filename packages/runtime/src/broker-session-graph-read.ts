@@ -209,6 +209,7 @@ function invocationMatchesOrigin(
     if (tailEventMatchesSessionRef(invocation.execution?.lineage?.parentSessionId, sessionRef)) return true;
     if (tailEventMatchesSessionRef(invocation.execution?.lineage?.parentHarnessThreadId, sessionRef)) return true;
     if (tailEventMatchesSessionRef(invocation.execution?.forkFromSessionId, sessionRef)) return true;
+    if (tailEventMatchesSessionRef(trimmed(invocation.metadata?.replyToSessionId), sessionRef)) return true;
   }
   const originFlightId = trimmed(invocation.origin?.runningFlightId);
   if (originFlightId && matchingFlightIds.has(originFlightId)) return true;
@@ -225,7 +226,7 @@ function invocationMatchesOrigin(
 export function queryFlightsByOrigin(
   deps: Pick<SessionGraphReadDeps, "knownInvocations" | "flights" | "flightForInvocation">,
   filter: FlightOriginFilter,
-): { flights: FlightRecord[]; invocations: InvocationRequest[] } {
+): { flights: FlightRecord[]; invocations: InvocationRequest[]; totalMatched: number } {
   const requesterSessionId = trimmed(filter.requesterSessionId);
   const traceIdFilter = trimmed(filter.traceId);
   const originFlightIdFilter = trimmed(filter.originFlightId);
@@ -279,6 +280,7 @@ export function queryFlightsByOrigin(
   return {
     flights: matchedFlights,
     invocations: boundedInvocations,
+    totalMatched: matchedInvocations.length,
   };
 }
 

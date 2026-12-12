@@ -48,9 +48,16 @@ export const DEFAULT_SANDBOX_LIMITS: SandboxLimits = {
 
 export const DEFAULT_SANDBOX_RETURN_BYTES = 64 * 1024;
 
+export type SandboxFailureReason =
+  | "timeout"
+  | "slice"
+  | "return_too_large"
+  | "non_serializable"
+  | "sandbox_error";
+
 export type SandboxRun =
   | { ok: true; logs: string[]; value?: unknown }
-  | { ok: false; error: string; logs: string[] };
+  | { ok: false; error: string; failureReason?: SandboxFailureReason; logs: string[] };
 
 export type SandboxStopReason = "slice" | "timeout";
 
@@ -294,7 +301,7 @@ export async function runInQuickJS(input: {
     const loaded = await Promise.race([loading, timedOut, ended]);
     if (loaded === "timeout" || loaded === "slice") {
       argument.dispose();
-      return { ok: false, error: stoppedError(loaded), logs };
+      return { ok: false, error: stoppedError(loaded), failureReason: loaded, logs };
     }
     if (loaded.error) {
       const error = guestError(loaded.error);
@@ -323,20 +330,20 @@ export async function runInQuickJS(input: {
     returned.dispose();
     drainJobs();
     const outcome = await Promise.race([settled, timedOut, ended]);
-    if (outcome === "timeout" || outcome === "slice") return { ok: false, error: stoppedError(outcome), logs };
+    if (outcome === "timeout" || outcome === "slice") return { ok: false, error: stoppedError(outcome), failureReason: outcome, logs };
     // Calls the code started but did not await still count toward the run.
     while (inFlight.size > 0) {
       const waited = await Promise.race([Promise.allSettled([...inFlight]), timedOut, ended]);
       if (waited === "timeout" || waited === "slice") {
         if (!outcome.error) outcome.value.dispose();
         else outcome.error.dispose();
-        return { ok: false, error: stoppedError(waited), logs };
+        return { ok: false, error: stoppedError(waited), failureReason: waited, logs };
       }
     }
     if (halted) {
       if (!outcome.error) outcome.value.dispose();
       else outcome.error.dispose();
-      return { ok: false, error: slicedOut ? slice : tooLong, logs };
+      return { ok: false, error: slicedOut ? slice : tooLong, failureReason: slicedOut ? "slice" : "timeout", logs };
     }
     if (outcome.error) {
       const error = guestError(outcome.error);
@@ -357,7 +364,7 @@ export async function runInQuickJS(input: {
     outcome.value.dispose();
     if (stringified.error) {
       stringified.error.dispose();
-      return { ok: false, error: "the script returned a value that could not be serialized as JSON", logs };
+      return { ok: false, error: "the script returned a value that could not be serialized as JSON", failureReason: "non_serializable", logs };
     }
     if (context.typeof(stringified.value) === "undefined") {
       stringified.value.dispose();
@@ -366,14 +373,14 @@ export async function runInQuickJS(input: {
     const serialized = context.getString(stringified.value);
     stringified.value.dispose();
     if (Buffer.byteLength(serialized, "utf8") > maxReturnBytes) {
-      return { ok: false, error: `the script return value exceeded ${maxReturnBytes} bytes`, logs };
+      return { ok: false, error: `the script return value exceeded ${maxReturnBytes} bytes`, failureReason: "return_too_large", logs };
     }
     return { ok: true, logs, value: JSON.parse(serialized) };
   } catch (error) {
     // Guest code can break the host's promise handling, for example by
     // replacing Promise.prototype.then. That fails the run, not the host.
-    if (halted) return { ok: false, error: slicedOut ? slice : tooLong, logs };
-    return { ok: false, error: `the callback broke the sandbox: ${error instanceof Error ? error.message : String(error)}`, logs };
+    if (halted) return { ok: false, error: slicedOut ? slice : tooLong, failureReason: slicedOut ? "slice" : "timeout", logs };
+    return { ok: false, error: `the callback broke the sandbox: ${error instanceof Error ? error.message : String(error)}`, failureReason: "sandbox_error", logs };
   } finally {
     halted = true;
     if (timer) clearTimeout(timer);

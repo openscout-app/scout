@@ -111,7 +111,7 @@ describe("callback sandbox", () => {
 
   test("logs written before a hang are kept", async () => {
     expect(await runModule(`console.log("before");\nfor (;;) { (async () => { for (;;) {} })(); }\nexport default () => 1;`, {}, 3_000))
-      .toEqual({ ok: false, error: "the callback computed for more than 100 ms without awaiting", logs: ["before"] });
+      .toEqual({ ok: false, error: "the callback computed for more than 100 ms without awaiting", failureReason: "slice", logs: ["before"] });
   });
 
   test("a host call that fails after a long wait still settles the run", async () => {
