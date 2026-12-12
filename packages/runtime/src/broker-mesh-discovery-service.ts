@@ -236,9 +236,10 @@ export class BrokerMeshDiscoveryService {
       try {
         const roster = await this.fetchPeerAgents(normalizedBrokerUrl);
         this.oversizedPeerSnapshotBackoffUntil.delete(normalizedBrokerUrl);
-        // Refresh trusted-peer liveness on successful authenticated sync when
-        // unmanaged discovery is off so approved peers never silently age out.
-        if (refreshTrustedPeerLiveness) {
+        // Refresh trusted-peer liveness only on authoritative authenticated sync
+        // when unmanaged discovery is off so healthy peers never age out while
+        // failed/non-authoritative responses never keep dead peers artificially fresh.
+        if (refreshTrustedPeerLiveness && roster.authoritative) {
           await this.deps.upsertNode({ ...node, lastSeenAt: now });
           this.deps.notifyPeerOnline(node.id);
         }

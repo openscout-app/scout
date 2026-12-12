@@ -182,11 +182,13 @@ describe("direct networking boundary", () => {
     expect(report.machines.some((m) => m.isSelf)).toBe(true);
   });
 
-  test("BrokerMeshDiscoveryService skips candidate probing when direct discovery is off while refreshing trusted peer liveness past 24h", async () => {
+  test("BrokerMeshDiscoveryService skips candidate probing when direct discovery is off while refreshing liveness only on authoritative syncs", async () => {
     let discoverCalls = 0;
     let clock = 1_000_000;
+    let authoritative = true;
     const fetchedPeerUrls: string[] = [];
     const upsertedAgents: string[] = [];
+    const onlineNotifications: string[] = [];
     const nodes: Record<string, NodeDefinition> = {
       "trusted-peer-1": {
         id: "trusted-peer-1",
@@ -222,7 +224,7 @@ describe("direct networking boundary", () => {
       },
       upsertNode: async (node) => { nodes[node.id] = node; },
       upsertAgent: async (agent) => { upsertedAgents.push(agent.id); },
-      notifyPeerOnline: () => {},
+      notifyPeerOnline: (id) => { onlineNotifications.push(id); },
       trustedPeerNodeIds: () => new Set(["trusted-peer-1"]),
       directDiscoveryEnabled: () => false,
       now: () => clock,
@@ -232,8 +234,11 @@ describe("direct networking boundary", () => {
       },
       fetchPeerAgents: async (url) => {
         fetchedPeerUrls.push(url);
+        if (!authoritative) {
+          return { authoritative: false, agents: [] };
+        }
         return {
-          complete: true,
+          authoritative: true,
           agents: [
             {
               id: "remote-agent-1",
@@ -260,7 +265,7 @@ describe("direct networking boundary", () => {
     expect(fetchedPeerUrls).toEqual(["https://peer.example.test:43110"]);
     expect(upsertedAgents).toEqual(["remote-agent-1"]);
 
-    // Advance past 24 hours with a sync at 23h and another at 25h: peer liveness stays fresh.
+    // Advance past 24 hours with authoritative syncs at 23h and 25h: peer liveness stays fresh.
     clock += 23 * 60 * 60 * 1000;
     await service.discoverPeers();
     expect(nodes["trusted-peer-1"]!.lastSeenAt).toBe(clock);
@@ -269,6 +274,15 @@ describe("direct networking boundary", () => {
     await service.discoverPeers();
     expect(fetchedPeerUrls).toHaveLength(3);
     expect(nodes["trusted-peer-1"]!.lastSeenAt).toBe(clock);
+    const lastHealthySeenAt = clock;
+    const healthyNotifications = onlineNotifications.length;
+
+    // Non-authoritative failure (e.g. HTTP 403/503/malformed JSON) must NOT renew liveness or notify online.
+    authoritative = false;
+    clock += 60 * 60 * 1000;
+    await service.discoverPeers();
+    expect(nodes["trusted-peer-1"]!.lastSeenAt).toBe(lastHealthySeenAt);
+    expect(onlineNotifications).toHaveLength(healthyNotifications);
   });
 
   test("disabling direct networking does not refuse the mesh-bridge extension", () => {
