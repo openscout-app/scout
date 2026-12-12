@@ -138,7 +138,9 @@ async function grant(args: string[]) {
   const publicKey = flag(args, "public-key");
   if (!publicKey) throw new Error("--public-key <base64 SPKI> is required");
   const admin = `http://127.0.0.1:${flag(args, "admin", "43192")}`;
+  const expiresMs = flag(args, "expires-ms");
   const hours = Number(flag(args, "hours", "24"));
+  const expiresAt = expiresMs ? Date.now() + Number(expiresMs) : Date.now() + hours * 3_600_000;
   const response = await fetch(`${admin}/v1/guest-grants`, {
     method: "POST",
     headers: { "content-type": "application/json" },
@@ -148,7 +150,7 @@ async function grant(args: string[]) {
       clientPqPublicKey: flag(args, "pq-public-key"),
       label: flag(args, "label", "muse-fixture-test"),
       allowedTargets: (flag(args, "targets") ?? ECHO_AGENT).split(",").filter(Boolean),
-      expiresAt: Date.now() + hours * 3_600_000,
+      expiresAt,
     }),
   });
   const body = await response.json() as Record<string, any>;
