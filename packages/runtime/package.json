@@ -649,6 +649,18 @@
       "types": "./dist/pairing-security/trust-owner.d.ts",
       "import": "./dist/pairing-security/trust-owner.js",
       "default": "./dist/pairing-security/trust-owner.js"
+    },
+    "./provider-quota-watches": {
+      "bun": "./src/provider-quota-watches.ts",
+      "types": "./dist/provider-quota-watches.d.ts",
+      "import": "./dist/provider-quota-watches.js",
+      "default": "./dist/provider-quota-watches.js"
+    },
+    "./task-callback-sandbox": {
+      "bun": "./src/task-callback-sandbox.ts",
+      "types": "./dist/task-callback-sandbox.d.ts",
+      "import": "./dist/task-callback-sandbox.js",
+      "default": "./dist/task-callback-sandbox.js"
     }
   },
   "types": "./dist/index.d.ts",

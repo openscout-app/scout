@@ -91,9 +91,11 @@ import {
   OBSERVED_SESSION_BRIEF_SCHEMA,
   OBSERVED_SESSION_FLEET_RADAR_SCHEMA,
   OBSERVED_SESSION_RADAR_SCHEMA,
+  ORCHESTRATION_ROLE_IDS,
   type ObservedSessionBrief,
   type ObservedSessionFleetRadar,
   type ObservedSessionRadar,
+  type ProviderExecutionIdentity,
 } from "@openscout/protocol";
 import {
   buildRelayAgentInstance,
@@ -218,6 +220,19 @@ import {
   type ReadObservedSessionFleetRadarOptions,
   type ReadObservedSessionRadarOptions,
 } from "../cli/runtime-read.ts";
+import {
+  readProviderUsage,
+  type ProviderUsageReport,
+} from "../cli/commands/providers.ts";
+import {
+  executeProvidersAction,
+  renderProvidersActionText,
+  type ProvidersActionInput,
+} from "./providers-service.ts";
+import {
+  describeScoutCodeApi,
+  runScoutCodeMode,
+} from "./code-mode.ts";
 import { renderObservedSessionFleetRadar, renderObservedSessionRadar } from "../cli/commands/radar.ts";
 import { renderObservedSessionBrief } from "../cli/commands/peek.ts";
 import { parseRadarSinceSeconds, resolveRadarProjectFilter } from "../cli/options.ts";
@@ -781,6 +796,10 @@ type ScoutMcpDependencies = {
     brokerUrl: string,
     spec: WorkPlanSpec,
   ) => Promise<WorkStartResponse>;
+  readProviderUsage?: (options: { refresh?: boolean }) => Promise<ProviderUsageReport>;
+  providerQuotaWatchStorePath?: string;
+  providerExecutionIdentity?: ProviderExecutionIdentity;
+  providerNow?: () => number;
 };
 
 const flightSchema = z.object({
@@ -4888,16 +4907,56 @@ export function createScoutMcpServer(options: {
   registerAliasMutationTool("aliases_repoint", "Atomically move an existing alias binding to another canonical agent/session target and increment its revision.");
   registerAliasMutationTool("aliases_unset", "Soft-revoke an alias for future dispatch while retaining authorized revision history.");
 
+  const whoamiInputSchema = z.object({
+    currentDirectory: z.string().optional(),
+    senderId: z.string().optional(),
+  });
+  async function handleWhoami({ currentDirectory, senderId }: z.infer<typeof whoamiInputSchema>) {
+    const resolvedCurrentDirectory = resolveToolCurrentDirectory(
+      currentDirectory,
+      options.defaultCurrentDirectory,
+    );
+    const defaultSenderId = await resolveMcpSenderId(
+      deps,
+      senderId,
+      resolvedCurrentDirectory,
+      env,
+    );
+    const crewSummary = await (deps.loadCrewSummary ?? ((input) => loadCliCrewWhoAmISummary({
+      currentDirectory: input.currentDirectory,
+      env: input.env,
+      loadMeshOverview: deps.loadMeshOverview,
+    })))({
+      currentDirectory: resolvedCurrentDirectory,
+      env,
+    });
+    const { OPENSCOUT_AGENT: _agent, OPENSCOUT_MANAGED_AGENT: _managed, ...harnessEnv } = env;
+    let detectedHost = detectCodingAgentHost(harnessEnv) ?? detectCodingAgentHost(env);
+    if ((!detectedHost || detectedHost.harness === "scout") && env.REX_BLOCK?.trim()) {
+      const rexHost = await detectRexBlockHarness(env);
+      if (rexHost) detectedHost = rexHost;
+    }
+    const structuredContent = {
+      currentDirectory: resolvedCurrentDirectory,
+      brokerUrl: deps.resolveBrokerUrl(),
+      defaultSenderId,
+      ...(detectedHost ? { harness: detectedHost.harness, harnessSignal: detectedHost.signal } : {}),
+      ...(!detectedHost || detectedHost.harness === "scout" ? { harnessHints: [...CODING_AGENT_DETECTION_HINTS] } : {}),
+      ...(crewSummary ? { crew: crewSummary } : {}),
+    };
+    return {
+      content: createTextContent(structuredContent),
+      structuredContent,
+    };
+  }
+
   server.registerTool(
     "whoami",
     {
       title: "Scout Whoami",
       description:
         "Inspect the default Scout sender identity and broker URL for a working directory. Use this when host or workspace context is unclear; direct ask calls can route without a whoami preflight.",
-      inputSchema: z.object({
-        currentDirectory: z.string().optional(),
-        senderId: z.string().optional(),
-      }),
+      inputSchema: whoamiInputSchema,
       outputSchema: whoAmISchema,
       annotations: {
         readOnlyHint: true,
@@ -4906,44 +4965,7 @@ export function createScoutMcpServer(options: {
         openWorldHint: false,
       },
     },
-    async ({ currentDirectory, senderId }) => {
-      const resolvedCurrentDirectory = resolveToolCurrentDirectory(
-        currentDirectory,
-        options.defaultCurrentDirectory,
-      );
-      const defaultSenderId = await resolveMcpSenderId(
-        deps,
-        senderId,
-        resolvedCurrentDirectory,
-        env,
-      );
-      const crewSummary = await (deps.loadCrewSummary ?? ((input) => loadCliCrewWhoAmISummary({
-        currentDirectory: input.currentDirectory,
-        env: input.env,
-        loadMeshOverview: deps.loadMeshOverview,
-      })))({
-        currentDirectory: resolvedCurrentDirectory,
-        env,
-      });
-      const { OPENSCOUT_AGENT: _agent, OPENSCOUT_MANAGED_AGENT: _managed, ...harnessEnv } = env;
-      let detectedHost = detectCodingAgentHost(harnessEnv) ?? detectCodingAgentHost(env);
-      if ((!detectedHost || detectedHost.harness === "scout") && env.REX_BLOCK?.trim()) {
-        const rexHost = await detectRexBlockHarness(env);
-        if (rexHost) detectedHost = rexHost;
-      }
-      const structuredContent = {
-        currentDirectory: resolvedCurrentDirectory,
-        brokerUrl: deps.resolveBrokerUrl(),
-        defaultSenderId,
-        ...(detectedHost ? { harness: detectedHost.harness, harnessSignal: detectedHost.signal } : {}),
-        ...(!detectedHost || detectedHost.harness === "scout" ? { harnessHints: [...CODING_AGENT_DETECTION_HINTS] } : {}),
-        ...(crewSummary ? { crew: crewSummary } : {}),
-      };
-      return {
-        content: createTextContent(structuredContent),
-        structuredContent,
-      };
-    },
+    handleWhoami,
   );
 
   server.registerTool(
@@ -5751,20 +5773,47 @@ export function createScoutMcpServer(options: {
     }
   }
 
+  const agentsSearchInputSchema = z.object({
+    query: z
+      .string()
+      .describe("Partial handle, label, or display name to search for")
+      .optional(),
+    currentDirectory: z.string().optional(),
+    limit: z.number().int().min(1).max(50).optional(),
+  });
+  async function handleAgentsSearch({ query, currentDirectory, limit }: z.infer<typeof agentsSearchInputSchema>) {
+    const resolvedCurrentDirectory = resolveToolCurrentDirectory(
+      currentDirectory,
+      options.defaultCurrentDirectory,
+    );
+    const trimmedQuery = query?.trim() ?? "";
+    const [candidates, machine] = await Promise.all([
+      deps.searchAgents({
+        query,
+        currentDirectory: resolvedCurrentDirectory,
+        limit,
+      }),
+      machineForQuery(trimmedQuery),
+    ]);
+    const structuredContent = {
+      currentDirectory: resolvedCurrentDirectory,
+      query: trimmedQuery,
+      candidates,
+      ...(machine ? { machine: machine as unknown as Record<string, unknown> } : {}),
+    };
+    return {
+      content: createTextContent(structuredContent),
+      structuredContent,
+    };
+  }
+
   server.registerTool(
     "agents_search",
     {
       title: "Search Scout Agents",
       description:
         "Search the live Scout broker and discovered agent inventory for routing candidates. Use this when the target is unknown or ambiguous, not as a required preflight for every send. When the query names a machine (e.g. build-host), the result also says whether that machine answers, its projects, and the `ask` with `on` that starts fresh work there; offline agent cards do not mean the machine is down.",
-      inputSchema: z.object({
-        query: z
-          .string()
-          .describe("Partial handle, label, or display name to search for")
-          .optional(),
-        currentDirectory: z.string().optional(),
-        limit: z.number().int().min(1).max(50).optional(),
-      }),
+      inputSchema: agentsSearchInputSchema,
       outputSchema: searchResultSchema,
       annotations: {
         readOnlyHint: true,
@@ -5774,31 +5823,7 @@ export function createScoutMcpServer(options: {
       },
       _meta: createToolUiMeta(),
     },
-    async ({ query, currentDirectory, limit }) => {
-      const resolvedCurrentDirectory = resolveToolCurrentDirectory(
-        currentDirectory,
-        options.defaultCurrentDirectory,
-      );
-      const trimmedQuery = query?.trim() ?? "";
-      const [candidates, machine] = await Promise.all([
-        deps.searchAgents({
-          query,
-          currentDirectory: resolvedCurrentDirectory,
-          limit,
-        }),
-        machineForQuery(trimmedQuery),
-      ]);
-      const structuredContent = {
-        currentDirectory: resolvedCurrentDirectory,
-        query: trimmedQuery,
-        candidates,
-        ...(machine ? { machine: machine as unknown as Record<string, unknown> } : {}),
-      };
-      return {
-        content: createTextContent(structuredContent),
-        structuredContent,
-      };
-    },
+    handleAgentsSearch,
   );
 
   server.registerTool(
@@ -7023,23 +7048,86 @@ export function createScoutMcpServer(options: {
     },
   );
 
+  const invocationsWaitInputSchema = z.object({
+    currentDirectory: z.string().optional(),
+    flightId: z.string().min(1),
+    timeoutSeconds: z
+      .number()
+      .int()
+      .min(1)
+      .max(300)
+      .default(30)
+      .describe("Caller wait budget in seconds; elapsed time returns the latest state and does not cancel or fail the ask."),
+  });
+  async function handleInvocationsWait({ currentDirectory, flightId, timeoutSeconds }: z.infer<typeof invocationsWaitInputSchema>) {
+    const resolvedCurrentDirectory = resolveToolCurrentDirectory(
+      currentDirectory,
+      options.defaultCurrentDirectory,
+    );
+    const requestedId = flightId.trim();
+    const brokerUrl = deps.resolveBrokerUrl();
+    // Accept an invocation id too: getFlight resolves it to its flight.
+    const requestedInvocationId = requestedId.startsWith("inv-") ? requestedId : undefined;
+    const trimmedFlightId = requestedInvocationId
+      ? (await deps.getFlight(brokerUrl, requestedInvocationId))?.id ?? requestedId
+      : requestedId;
+    let flight: ScoutFlightRecord | null = null;
+    let waitStatus: "completed" | "terminal" | "pending" = "pending";
+
+    try {
+      flight = await deps.waitForFlight(
+        brokerUrl,
+        trimmedFlightId,
+        {
+          timeoutSeconds,
+          ...(requestedInvocationId ? { invocationId: requestedInvocationId } : {}),
+        },
+      );
+      waitStatus = "completed";
+    } catch (error) {
+      if (error instanceof ScoutFlightWaitError && error.flight) {
+        flight = error.flight;
+      } else {
+        const lookupId = error instanceof ScoutFlightWaitError
+          ? (error.invocationId ?? error.flightId ?? trimmedFlightId)
+          : trimmedFlightId;
+        flight = await deps.getFlight(brokerUrl, lookupId);
+      }
+      if (isTerminalFlightState(flight?.state)) {
+        waitStatus = "terminal";
+      } else if (!isScoutFlightWaitTimeoutError(error)) {
+        throw error;
+      }
+    }
+    const lifecycle = await loadInvocationLifecycleForFlight({
+      deps,
+      brokerUrl,
+      flight,
+    });
+
+    const structuredContent = buildInvocationLookupContent({
+      currentDirectory: resolvedCurrentDirectory,
+      flightId: flight?.id ?? trimmedFlightId,
+      flight,
+      lifecycle,
+      waitStatus,
+      env,
+    });
+    return {
+      content: createPlainTextContent(
+        renderInvocationLookupSummary(structuredContent),
+      ),
+      structuredContent,
+    };
+  }
+
   server.registerTool(
     "invocations_wait",
     {
       title: "Wait For Scout Task",
       description:
         "Wait briefly for a previously-created Scout task to finish, then return the latest flight state. This is a bounded follow-up wait, not the long-running ask submission path.",
-      inputSchema: z.object({
-        currentDirectory: z.string().optional(),
-        flightId: z.string().min(1),
-        timeoutSeconds: z
-          .number()
-          .int()
-          .min(1)
-          .max(300)
-          .default(30)
-          .describe("Caller wait budget in seconds; elapsed time returns the latest state and does not cancel or fail the ask."),
-      }),
+      inputSchema: invocationsWaitInputSchema,
       outputSchema: invocationLookupResultSchema,
       annotations: {
         readOnlyHint: true,
@@ -7049,67 +7137,7 @@ export function createScoutMcpServer(options: {
       },
       _meta: SCOUT_FLIGHT_TAIL_TOOL_META,
     },
-    async ({ currentDirectory, flightId, timeoutSeconds }) => {
-      const resolvedCurrentDirectory = resolveToolCurrentDirectory(
-        currentDirectory,
-        options.defaultCurrentDirectory,
-      );
-      const requestedId = flightId.trim();
-      const brokerUrl = deps.resolveBrokerUrl();
-      // Accept an invocation id too: getFlight resolves it to its flight.
-      const requestedInvocationId = requestedId.startsWith("inv-") ? requestedId : undefined;
-      const trimmedFlightId = requestedInvocationId
-        ? (await deps.getFlight(brokerUrl, requestedInvocationId))?.id ?? requestedId
-        : requestedId;
-      let flight: ScoutFlightRecord | null = null;
-      let waitStatus: "completed" | "terminal" | "pending" = "pending";
-
-      try {
-        flight = await deps.waitForFlight(
-          brokerUrl,
-          trimmedFlightId,
-          {
-            timeoutSeconds,
-            ...(requestedInvocationId ? { invocationId: requestedInvocationId } : {}),
-          },
-        );
-        waitStatus = "completed";
-      } catch (error) {
-        if (error instanceof ScoutFlightWaitError && error.flight) {
-          flight = error.flight;
-        } else {
-          const lookupId = error instanceof ScoutFlightWaitError
-            ? (error.invocationId ?? error.flightId ?? trimmedFlightId)
-            : trimmedFlightId;
-          flight = await deps.getFlight(brokerUrl, lookupId);
-        }
-        if (isTerminalFlightState(flight?.state)) {
-          waitStatus = "terminal";
-        } else if (!isScoutFlightWaitTimeoutError(error)) {
-          throw error;
-        }
-      }
-      const lifecycle = await loadInvocationLifecycleForFlight({
-        deps,
-        brokerUrl,
-        flight,
-      });
-
-      const structuredContent = buildInvocationLookupContent({
-        currentDirectory: resolvedCurrentDirectory,
-        flightId: flight?.id ?? trimmedFlightId,
-        flight,
-        lifecycle,
-        waitStatus,
-        env,
-      });
-      return {
-        content: createPlainTextContent(
-          renderInvocationLookupSummary(structuredContent),
-        ),
-        structuredContent,
-      };
-    },
+    handleInvocationsWait,
   );
 
   server.registerTool(
@@ -7927,6 +7955,241 @@ export function createScoutMcpServer(options: {
       return {
         content: createPlainTextContent(renderObservedSessionBrief(brief)),
         structuredContent: brief,
+      };
+    },
+  );
+
+  const providersWatchInputSchema = z.object({
+    remainingBelow: z
+      .number()
+      .min(1)
+      .max(100)
+      .describe("Fire a one-shot guardrail when any fresh quota window on self drops to or below this percent."),
+    note: z
+      .string()
+      .trim()
+      .min(1)
+      .max(400)
+      .describe("Agent-authored strategy reminder delivered when the threshold crosses."),
+    ttlMinutes: z
+      .number()
+      .int()
+      .min(5)
+      .max(10_080)
+      .optional()
+      .describe("Watch lifetime in minutes (default 360)."),
+  });
+
+  const providersInputSchema = z.object({
+    role: z
+      .enum(ORCHESTRATION_ROLE_IDS)
+      .optional()
+      .describe("Dispatch role to evaluate for stay | delegate | insufficient_evidence advice."),
+    bias: z
+      .enum(["capability", "balanced", "quota"])
+      .optional()
+      .describe("Routing bias when role is set (default balanced)."),
+    watch: providersWatchInputSchema
+      .optional()
+      .describe("Register a durable one-shot self-scoped quota guardrail watch."),
+    unwatch: z
+      .string()
+      .trim()
+      .min(1)
+      .optional()
+      .describe("Cancel an active quota watch by id."),
+    refresh: z
+      .boolean()
+      .optional()
+      .describe("Request a fresh provider quota read before evaluating (default false)."),
+  }).strict();
+
+  async function runProvidersMcpAction(input: ProvidersActionInput) {
+    const readUsage = deps.readProviderUsage ?? ((readOpts: { refresh?: boolean }) =>
+      readProviderUsage(
+        {
+          cwd: options.defaultCurrentDirectory,
+          env,
+        } as Parameters<typeof readProviderUsage>[0],
+        { refresh: readOpts.refresh ?? false },
+      )
+    );
+    const onWatchFired = env.OPENSCOUT_MCP_ENABLE_NOTIFICATIONS === "1"
+      ? async (payload: import("@openscout/protocol").ProviderQuotaWatchCallbackPayload) => {
+        try {
+          await server.server.notification({
+            method: "notifications/scout/quota_watch",
+            params: payload as unknown as Record<string, unknown>,
+          });
+        } catch {
+          // Best-effort notification: triggered watches are also returned directly in tool output.
+        }
+      }
+      : undefined;
+
+    return executeProvidersAction(input, {
+      env,
+      readUsage,
+      watchStorePath: deps.providerQuotaWatchStorePath,
+      identity: deps.providerExecutionIdentity,
+      now: deps.providerNow?.(),
+      onWatchFired,
+    });
+  }
+
+  server.registerTool(
+    "providers",
+    {
+      title: "Scout Provider Quotas & Guardrails",
+      description:
+        "Inspect your own provider quota posture and peer headroom, ask for role-based routing advice (`stay | delegate | insufficient_evidence`), or register/cancel a one-shot self-scoped quota guardrail watch.",
+      inputSchema: providersInputSchema,
+      annotations: {
+        readOnlyHint: false,
+        idempotentHint: false,
+        destructiveHint: false,
+        openWorldHint: false,
+      },
+    },
+    async (args) => {
+      const result = await runProvidersMcpAction(args);
+      return {
+        content: createPlainTextContent(renderProvidersActionText(result)),
+        structuredContent: result as unknown as Record<string, unknown>,
+      };
+    },
+  );
+
+  server.registerTool(
+    "scout_code",
+    {
+      title: "Scout Code Mode (QuickJS Sandbox)",
+      description:
+        "Run a small async JavaScript snippet in an isolated QuickJS WASM sandbox with typed `scout.providers.*`, `scout.ask`, `scout.wait`, `scout.agents`, and `scout.whoami` bindings. Omit `code` or pass `describe` to inspect the TypeScript API surface.",
+      inputSchema: z.object({
+        code: z
+          .string()
+          .optional()
+          .describe("Async JS snippet body (auto-wrapped) or ES module (`export default async ({ scout }) => ...`). Omit to inspect the API types."),
+        describe: z
+          .enum(["all", "providers", "ask"])
+          .optional()
+          .describe("Return the TypeScript API declaration for Code Mode without executing code."),
+        timeoutMs: z
+          .number()
+          .int()
+          .min(1_000)
+          .max(120_000)
+          .optional()
+          .describe("Wall-clock budget in milliseconds (default 30000, max 120000)."),
+      }).strict(),
+      annotations: {
+        readOnlyHint: false,
+        idempotentHint: false,
+        destructiveHint: false,
+        openWorldHint: false,
+      },
+    },
+    async ({ code, describe, timeoutMs }) => {
+      if (!code?.trim() || describe) {
+        const section = describe ?? "all";
+        const api = describeScoutCodeApi(section);
+        return {
+          content: createPlainTextContent(api),
+          structuredContent: { mode: "describe", section, api },
+        };
+      }
+
+      const sandboxBindings: Record<string, (...args: unknown[]) => Promise<unknown>> = {
+        "providers.status": async (rawOpts?: unknown) => {
+          const parsed = z.object({ refresh: z.boolean().optional() }).optional().parse(rawOpts);
+          const result = await runProvidersMcpAction({ refresh: parsed?.refresh ?? false });
+          return result.status;
+        },
+        "providers.advise": async (rawOpts?: unknown) => {
+          const parsed = z.object({
+            role: z.enum(ORCHESTRATION_ROLE_IDS),
+            bias: z.enum(["capability", "balanced", "quota"]).optional(),
+            refresh: z.boolean().optional(),
+          }).parse(rawOpts ?? {});
+          const result = await runProvidersMcpAction({
+            role: parsed.role,
+            bias: parsed.bias,
+            refresh: parsed.refresh ?? false,
+          });
+          return result.advice;
+        },
+        "providers.watch": async (rawOpts?: unknown) => {
+          const parsed = providersWatchInputSchema.parse(rawOpts ?? {});
+          const result = await runProvidersMcpAction({ watch: parsed });
+          return result.watch;
+        },
+        "providers.unwatch": async (rawId?: unknown) => {
+          const id = z.string().trim().min(1).parse(rawId);
+          const result = await runProvidersMcpAction({ unwatch: id });
+          return result.unwatch;
+        },
+        "whoami": async (rawOpts?: unknown) => {
+          const parsed = whoamiInputSchema.parse(rawOpts ?? {});
+          const result = await handleWhoami(parsed);
+          return result.structuredContent;
+        },
+        "agents": async (rawOpts?: unknown) => {
+          const parsed = agentsSearchInputSchema.parse(rawOpts ?? {});
+          const result = await handleAgentsSearch(parsed);
+          return result.structuredContent;
+        },
+      };
+
+      if (toolFilter("ask")) {
+        sandboxBindings["ask"] = async (rawOpts?: unknown) => {
+          const parsed = askConfig.inputSchema.parse(rawOpts ?? {});
+          const result = await handleAsk(parsed);
+          return result.structuredContent;
+        };
+      }
+      if (toolFilter("invocations_wait")) {
+        sandboxBindings["wait"] = async (rawOpts?: unknown) => {
+          const parsed = invocationsWaitInputSchema.parse(rawOpts ?? {});
+          const result = await handleInvocationsWait(parsed);
+          return result.structuredContent;
+        };
+      }
+
+      const run = await runScoutCodeMode({
+        code,
+        scout: sandboxBindings,
+        timeoutMs,
+      });
+
+      if (!run.ok) {
+        const structuredContent = { ok: false, error: run.error, logs: run.logs };
+        const text = [
+          `scout_code error: ${run.error}`,
+          ...(run.logs.length > 0 ? ["Logs:", ...run.logs.map((line) => `  ${line}`)] : []),
+        ].join("\n");
+        return {
+          isError: true,
+          content: createPlainTextContent(text),
+          structuredContent,
+        };
+      }
+
+      const structuredContent = {
+        ok: true,
+        ...(run.value !== undefined ? { value: run.value } : {}),
+        logs: run.logs,
+      };
+      const textParts: string[] = [];
+      if (run.value !== undefined) {
+        textParts.push(typeof run.value === "string" ? run.value : JSON.stringify(run.value, null, 2));
+      }
+      if (run.logs.length > 0) {
+        textParts.push(`Logs:\n${run.logs.map((line) => `  ${line}`).join("\n")}`);
+      }
+      return {
+        content: createPlainTextContent(textParts.join("\n\n") || "ok"),
+        structuredContent,
       };
     },
   );

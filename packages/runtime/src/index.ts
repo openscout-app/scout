@@ -54,6 +54,8 @@ export * from "./claude-statusline.js";
 export * from "./claude-session-records.js";
 export * from "./session-observation.js";
 export * from "./provider-telemetry-bootstrap.js";
+export * from "./provider-quota-watches.js";
+export * from "./task-callback-sandbox.js";
 export * from "./onboarding.js";
 export * from "./runtime-adapters.js";
 export * from "./support-paths.js";

@@ -40,6 +40,8 @@ port.on("message", (message: SandboxHostMessage) => {
     data: message.data,
     scout,
     limits: message.limits,
+    captureReturnValue: message.captureReturnValue,
+    maxReturnBytes: message.maxReturnBytes,
     onLog: (line) => post({ type: "log", line }),
     // Sent from inside the interrupt handler: the guest may never give the
     // thread back, so the host must not wait for `done`.

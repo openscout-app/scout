@@ -25,6 +25,7 @@ export const SCOUT_MCP_LOCAL_DEFAULT_TOOLS = [
   "messages_inbox", "messages_channel", "broker_feed", "attachments_read", "show",
   "rooms_convene", "rooms_convene_status", "rooms_read", "rooms_say",
   "session_attach_current", "sessions_radar", "session_peek",
+  "providers", "scout_code",
   "hub_status", "hub_hooks_preview", "hub_propose_change",
 
   "scua_browser_status", "scua_browser_profiles", "scua_browser_open", "scua_browser_snapshot",

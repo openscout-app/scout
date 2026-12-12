@@ -28,6 +28,7 @@ export * from "./work-update.js";
 export * from "./assigned-roles.js";
 export * from "./orchestrator-prompt.js";
 export * from "./orchestration-provider-map.js";
+export * from "./provider-advice.js";
 export * from "./model-taste.js";
 export * from "./messages.js";
 export * from "./message-reactions.js";

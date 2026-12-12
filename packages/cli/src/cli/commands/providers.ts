@@ -9,7 +9,18 @@ import {
   ORCHESTRATION_ROLE_IDS,
   renderOrchestrationProviderMap,
 } from "@openscout/protocol";
-import type { OrchestrationRoleId, ProviderQuotaRead, ProviderQuotaReadWindow } from "@openscout/protocol";
+import type {
+  OrchestrationRoleId,
+  OrchestrationRoutingBias,
+  ProviderExecutionIdentity,
+  ProviderQuotaRead,
+  ProviderQuotaReadWindow,
+} from "@openscout/protocol";
+import { listQuotaWatches } from "@openscout/runtime";
+import {
+  executeProvidersAction,
+  renderProvidersActionText,
+} from "../../mcp/providers-service.ts";
 
 const HELP_FLAGS = new Set(["--help", "-h", "help"]);
 const PROVIDER_LABELS: Record<string, string> = {
@@ -88,7 +99,17 @@ export type ProviderUsageReport = {
 export type ProvidersCommandOptions =
   | { command: "help" }
   | { command: "usage"; forceRefresh: boolean }
-  | { command: "map"; forceRefresh: boolean; role: OrchestrationRoleId | null };
+  | { command: "map"; forceRefresh: boolean; role: OrchestrationRoleId | null }
+  | { command: "advise"; forceRefresh: boolean; role: OrchestrationRoleId | null; bias: OrchestrationRoutingBias }
+  | {
+    command: "watch";
+    forceRefresh: boolean;
+    mode: "register" | "list" | "cancel";
+    remainingBelow?: number;
+    note?: string;
+    ttlMinutes?: number;
+    cancelId?: string;
+  };
 
 export type ProviderUsageFormatOptions = {
   now?: number;
@@ -102,6 +123,8 @@ export type ProvidersCommandDependencies = ProviderUsageFormatOptions & {
   /** Reads the Scout app's quota (`/api/service-budgets`). Null when the app is not answering. */
   readApp?: (context: ScoutCommandContext, refresh: boolean) => Promise<unknown | null>;
   readJson?: typeof readProviderQuotaJson;
+  watchStorePath?: string;
+  executionIdentity?: ProviderExecutionIdentity;
 };
 
 export function renderProvidersCommandHelp(): string {
@@ -109,22 +132,32 @@ export function renderProvidersCommandHelp(): string {
     "Usage:",
     "  scout providers usage [--refresh | --cached] [--json]",
     "  scout providers map [--refresh | --cached] [--role <role>] [--json]",
+    "  scout providers advise [--role <role>] [--bias <capability|balanced|quota>] [--refresh | --cached] [--json]",
+    "  scout providers watch --below <pct> --note <text> [--ttl-minutes <n>] [--refresh | --cached] [--json]",
+    "  scout providers watch --list [--json]",
+    "  scout providers watch --cancel <id> [--json]",
     "",
-    "Read passive runtime observations or build a quota-aware orchestration map.",
+    "Read passive runtime observations, get quota-aware advice, or manage quota guardrail watches.",
     "",
     "The usage view prints percent used, percent remaining, local reset time,",
     "source, and freshness for every provider quota window. The map combines",
     "those windows with a small role/model/provider policy; it recommends dispatches",
     "but does not create durable `scout role` assignments.",
     "",
-    `Map roles: ${ORCHESTRATION_ROLE_IDS.join(", ")}`,
+    `Map/advise roles: ${ORCHESTRATION_ROLE_IDS.join(", ")}`,
     "",
     "Options:",
-    "  --refresh       Request refresh (default); runtime reports unsupported.",
-    "                  Reads remain passive; no polling, app or dashboard refresh.",
-    "  --cached        Read passive observations without requesting refresh.",
-    "  --role <role>   Limit the orchestration map to one role.",
-    "  --json          Emit structured JSON (global Scout flag).",
+    "  --refresh           Request refresh (default for usage/map); runtime reports unsupported.",
+    "                      Reads remain passive; no polling, app or dashboard refresh.",
+    "  --cached            Read passive observations without requesting refresh.",
+    "  --role <role>       Limit map to one role, or request stay/delegate advice for a role.",
+    "  --bias <mode>       Routing bias for advise: capability, balanced (default), or quota.",
+    "  --below <pct>       Threshold remaining percentage (1-100) for watch registration.",
+    "  --note <text>       Agent-authored strategy reminder for watch callback.",
+    "  --ttl-minutes <n>   Watch lifetime in minutes (default 360).",
+    "  --list              List stored quota watches.",
+    "  --cancel <id>       Cancel an active quota watch by id.",
+    "  --json              Emit structured JSON (global Scout flag).",
     "",
     "Usage keeps account/endpoint/session pools separate, with capture provenance.",
     "Unknown is not zero. Facts older than 1h or past reset are labeled stale.",
@@ -136,20 +169,31 @@ export function renderProvidersCommandHelp(): string {
     "  scout providers usage",
     "  scout providers map",
     "  scout providers map --role implementation --cached",
+    "  scout providers advise --role code_review",
+    "  scout providers watch --below 20 --note \"Switch to concise wrap-up\"",
   ].join("\n");
 }
+
+const ROUTING_BIASES = new Set<OrchestrationRoutingBias>(["capability", "balanced", "quota"]);
 
 export function parseProvidersCommandOptions(args: string[]): ProvidersCommandOptions {
   const action = args[0];
   if (!action || HELP_FLAGS.has(action)) return { command: "help" };
-  if (action !== "usage" && action !== "map") {
-    throw new ScoutCliError(`unknown providers action: ${action} (try: scout providers usage or scout providers map)`);
+  if (action !== "usage" && action !== "map" && action !== "advise" && action !== "watch") {
+    throw new ScoutCliError(`unknown providers action: ${action} (try: scout providers usage, map, advise, or watch)`);
   }
   if (args.slice(1).some((arg) => HELP_FLAGS.has(arg))) return { command: "help" };
 
-  let forceRefresh = true;
+  let forceRefresh = action === "usage" || action === "map";
   let refreshMode: "refresh" | "cached" | null = null;
   let role: OrchestrationRoleId | null = null;
+  let bias: OrchestrationRoutingBias = "balanced";
+  let remainingBelow: number | undefined;
+  let note: string | undefined;
+  let ttlMinutes: number | undefined;
+  let listWatches = false;
+  let cancelId: string | undefined;
+
   for (let index = 1; index < args.length; index += 1) {
     const arg = args[index]!;
     if (arg === "--refresh" || arg === "--cached") {
@@ -162,14 +206,81 @@ export function parseProvidersCommandOptions(args: string[]): ProvidersCommandOp
       continue;
     }
     if (arg === "--role") {
-      if (action !== "map") {
-        throw new ScoutCliError("providers usage does not accept --role");
+      if (action !== "map" && action !== "advise") {
+        throw new ScoutCliError(`providers ${action} does not accept --role`);
       }
       const nextRole = args[index + 1];
       if (!nextRole || !isOrchestrationRoleId(nextRole)) {
-        throw new ScoutCliError(`providers map --role must be one of: ${ORCHESTRATION_ROLE_IDS.join(", ")}`);
+        throw new ScoutCliError(`providers ${action} --role must be one of: ${ORCHESTRATION_ROLE_IDS.join(", ")}`);
       }
       role = nextRole;
+      index += 1;
+      continue;
+    }
+    if (arg === "--bias") {
+      if (action !== "advise") {
+        throw new ScoutCliError(`providers ${action} does not accept --bias`);
+      }
+      const nextBias = args[index + 1] as OrchestrationRoutingBias | undefined;
+      if (!nextBias || !ROUTING_BIASES.has(nextBias)) {
+        throw new ScoutCliError("providers advise --bias must be one of: capability, balanced, quota");
+      }
+      bias = nextBias;
+      index += 1;
+      continue;
+    }
+    if (arg === "--below") {
+      if (action !== "watch") {
+        throw new ScoutCliError(`providers ${action} does not accept --below`);
+      }
+      const raw = Number(args[index + 1]);
+      if (!Number.isFinite(raw) || raw <= 0 || raw > 100) {
+        throw new ScoutCliError("providers watch --below must be a percentage between 1 and 100");
+      }
+      remainingBelow = raw;
+      index += 1;
+      continue;
+    }
+    if (arg === "--note") {
+      if (action !== "watch") {
+        throw new ScoutCliError(`providers ${action} does not accept --note`);
+      }
+      const nextNote = args[index + 1]?.trim();
+      if (!nextNote) {
+        throw new ScoutCliError("providers watch --note requires a non-empty reminder string");
+      }
+      note = nextNote;
+      index += 1;
+      continue;
+    }
+    if (arg === "--ttl-minutes") {
+      if (action !== "watch") {
+        throw new ScoutCliError(`providers ${action} does not accept --ttl-minutes`);
+      }
+      const raw = Number(args[index + 1]);
+      if (!Number.isFinite(raw) || raw < 5 || raw > 10_080) {
+        throw new ScoutCliError("providers watch --ttl-minutes must be between 5 and 10080");
+      }
+      ttlMinutes = Math.round(raw);
+      index += 1;
+      continue;
+    }
+    if (arg === "--list") {
+      if (action !== "watch") {
+        throw new ScoutCliError(`providers ${action} does not accept --list`);
+      }
+      listWatches = true;
+      continue;
+    }
+    if (arg === "--cancel") {
+      if (action !== "watch") {
+        throw new ScoutCliError(`providers ${action} does not accept --cancel`);
+      }
+      const nextId = args[index + 1]?.trim();
+      if (!nextId) {
+        throw new ScoutCliError("providers watch --cancel requires a watch id");
+      }
+      cancelId = nextId;
       index += 1;
       continue;
     }
@@ -178,9 +289,21 @@ export function parseProvidersCommandOptions(args: string[]): ProvidersCommandOp
     }
     throw new ScoutCliError(`unexpected providers ${action} argument: ${arg}`);
   }
-  return action === "usage"
-    ? { command: "usage", forceRefresh }
-    : { command: "map", forceRefresh, role };
+  if (action === "usage") return { command: "usage", forceRefresh };
+  if (action === "map") return { command: "map", forceRefresh, role };
+  if (action === "advise") return { command: "advise", forceRefresh, role, bias };
+  if (listWatches && (cancelId || remainingBelow !== undefined || note !== undefined)) {
+    throw new ScoutCliError("providers watch --list cannot be combined with --cancel, --below, or --note");
+  }
+  if (cancelId && (remainingBelow !== undefined || note !== undefined)) {
+    throw new ScoutCliError("providers watch --cancel cannot be combined with --below or --note");
+  }
+  if (listWatches) return { command: "watch", forceRefresh, mode: "list" };
+  if (cancelId) return { command: "watch", forceRefresh, mode: "cancel", cancelId };
+  if (remainingBelow === undefined || !note) {
+    throw new ScoutCliError("providers watch requires --below <pct> and --note <text> (or use --list / --cancel <id>)");
+  }
+  return { command: "watch", forceRefresh, mode: "register", remainingBelow, note, ttlMinutes };
 }
 
 export async function runProvidersCommand(
@@ -191,6 +314,62 @@ export async function runProvidersCommand(
   const options = parseProvidersCommandOptions(args);
   if (options.command === "help") {
     context.output.writeText(renderProvidersCommandHelp());
+    return;
+  }
+
+  if (options.command === "advise") {
+    const result = await executeProvidersAction(
+      {
+        ...(options.role ? { role: options.role } : {}),
+        bias: options.bias,
+        refresh: options.forceRefresh,
+      },
+      {
+        env: context.env,
+        readUsage: (readOpts) => readProviderUsage(context, { refresh: readOpts.refresh, ...dependencies }),
+        now: dependencies.now,
+        watchStorePath: dependencies.watchStorePath,
+        identity: dependencies.executionIdentity,
+      },
+    );
+    context.output.writeValue(result, renderProvidersActionText);
+    return;
+  }
+
+  if (options.command === "watch") {
+    if (options.mode === "list") {
+      const watches = listQuotaWatches({
+        filePath: dependencies.watchStorePath,
+        now: dependencies.now,
+      });
+      context.output.writeValue({ schema: "scout.provider-watches/v1", watches }, (value) => {
+        if (value.watches.length === 0) return "No provider quota watches stored.";
+        return value.watches
+          .map((watch) => `${watch.id} · ${watch.status} · ${watch.providerId} <= ${watch.when.remainingBelow}% · "${watch.note}"`)
+          .join("\n");
+      });
+      return;
+    }
+    const result = await executeProvidersAction(
+      options.mode === "cancel"
+        ? { unwatch: options.cancelId, refresh: options.forceRefresh }
+        : {
+            watch: {
+              remainingBelow: options.remainingBelow!,
+              note: options.note!,
+              ...(options.ttlMinutes !== undefined ? { ttlMinutes: options.ttlMinutes } : {}),
+            },
+            refresh: options.forceRefresh,
+          },
+      {
+        env: context.env,
+        readUsage: (readOpts) => readProviderUsage(context, { refresh: readOpts.refresh, ...dependencies }),
+        now: dependencies.now,
+        watchStorePath: dependencies.watchStorePath,
+        identity: dependencies.executionIdentity,
+      },
+    );
+    context.output.writeValue(result, renderProvidersActionText);
     return;
   }
 
