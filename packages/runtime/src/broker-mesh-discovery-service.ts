@@ -201,7 +201,7 @@ export class BrokerMeshDiscoveryService {
     }
 
     // Approved trusted peers stay synchronized even when unmanaged candidate discovery is off.
-    await this.syncPeerAgents(discovered);
+    await this.syncPeerAgents(discovered, !directDiscoveryActive);
 
     return {
       discovered,
@@ -209,20 +209,21 @@ export class BrokerMeshDiscoveryService {
     };
   }
 
-  private async syncPeerAgents(discovered: NodeDefinition[]): Promise<void> {
+  private async syncPeerAgents(discovered: NodeDefinition[], refreshTrustedPeerLiveness = false): Promise<void> {
+    const now = this.deps.now?.() ?? Date.now();
     const peersToSync = new Map<string, NodeDefinition>();
     for (const node of discovered) peersToSync.set(node.id, node);
     for (const node of collectCurrentMeshPeerNodes({
       nodes: captureRegistries(this.deps.runtime, ["nodes"]).nodes,
       localNodeId: this.deps.nodeId,
       meshId: this.deps.meshId,
+      now,
     })) {
       peersToSync.set(node.id, node);
     }
 
     const trustedPeerNodeIds = this.deps.trustedPeerNodeIds?.();
     const syncedBrokerUrls = new Set<string>();
-    const now = this.deps.now?.() ?? Date.now();
     for (const [brokerUrl, retryAt] of this.oversizedPeerSnapshotBackoffUntil) {
       if (retryAt <= now) this.oversizedPeerSnapshotBackoffUntil.delete(brokerUrl);
     }
@@ -235,6 +236,12 @@ export class BrokerMeshDiscoveryService {
       try {
         const roster = await this.fetchPeerAgents(normalizedBrokerUrl);
         this.oversizedPeerSnapshotBackoffUntil.delete(normalizedBrokerUrl);
+        // Refresh trusted-peer liveness on successful authenticated sync when
+        // unmanaged discovery is off so approved peers never silently age out.
+        if (refreshTrustedPeerLiveness) {
+          await this.deps.upsertNode({ ...node, lastSeenAt: now });
+          this.deps.notifyPeerOnline(node.id);
+        }
         const presentIds = new Set<string>();
         let syncedCount = 0;
         for (const agent of roster.agents) {

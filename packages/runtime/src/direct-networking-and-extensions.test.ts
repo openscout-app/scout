@@ -130,13 +130,13 @@ describe("direct networking boundary", () => {
     });
     expect(directNetworkingEnabled()).toBe(false);
 
-    // Hosted pairing relay env injection is decoupled from legacy discoveryEnabled.
+    // Service environment does not inject OPENSCOUT_PAIRING_RELAY_URL so it never overrides explicit pairing config.json.
     await writeOpenScoutSettings({
       network: {
         openScoutNetwork: { discoveryEnabled: false, keepPairingRelayRunning: true },
       },
     });
-    expect(openScoutNetworkServiceEnvironment({}).OPENSCOUT_PAIRING_RELAY_URL).toBe("wss://mesh.oscout.net/v1/relay");
+    expect(openScoutNetworkServiceEnvironment({}).OPENSCOUT_PAIRING_RELAY_URL).toBeUndefined();
     expect(openScoutNetworkServiceEnvironment({}).OPENSCOUT_MESH_RENDEZVOUS_URL).toBeUndefined();
 
     await writeOpenScoutSettings({
@@ -182,17 +182,21 @@ describe("direct networking boundary", () => {
     expect(report.machines.some((m) => m.isSelf)).toBe(true);
   });
 
-  test("BrokerMeshDiscoveryService skips candidate probing when direct discovery is off while still syncing trusted peers", async () => {
+  test("BrokerMeshDiscoveryService skips candidate probing when direct discovery is off while refreshing trusted peer liveness past 24h", async () => {
     let discoverCalls = 0;
+    let clock = 1_000_000;
     const fetchedPeerUrls: string[] = [];
     const upsertedAgents: string[] = [];
-    const trustedPeerNode: NodeDefinition = {
-      id: "trusted-peer-1",
-      meshId: "openscout",
-      name: "peer-host",
-      advertiseScope: "mesh",
-      brokerUrl: "https://peer.example.test:43110",
-      registeredAt: Date.now(),
+    const nodes: Record<string, NodeDefinition> = {
+      "trusted-peer-1": {
+        id: "trusted-peer-1",
+        meshId: "openscout",
+        name: "peer-host",
+        advertiseScope: "mesh",
+        brokerUrl: "https://peer.example.test:43110",
+        registeredAt: clock,
+        lastSeenAt: clock,
+      },
     };
 
     const service = new BrokerMeshDiscoveryService({
@@ -204,7 +208,7 @@ describe("direct networking boundary", () => {
       nodeLocalProductAgentIds: new Set(),
       runtime: {
         snapshot: () => ({
-          nodes: { [trustedPeerNode.id]: trustedPeerNode },
+          nodes: { ...nodes },
           actors: {},
           agents: {},
           endpoints: {},
@@ -216,11 +220,12 @@ describe("direct networking boundary", () => {
         }),
         agent: () => undefined,
       },
-      upsertNode: async () => {},
+      upsertNode: async (node) => { nodes[node.id] = node; },
       upsertAgent: async (agent) => { upsertedAgents.push(agent.id); },
       notifyPeerOnline: () => {},
-      trustedPeerNodeIds: () => new Set([trustedPeerNode.id]),
+      trustedPeerNodeIds: () => new Set(["trusted-peer-1"]),
       directDiscoveryEnabled: () => false,
+      now: () => clock,
       discoverNodes: async () => {
         discoverCalls += 1;
         return { discovered: [], probes: ["https://probe.example.test"] };
@@ -240,8 +245,8 @@ describe("direct networking boundary", () => {
               agentClass: "general",
               capabilities: [],
               wakePolicy: "on_demand",
-              homeNodeId: trustedPeerNode.id,
-              authorityNodeId: trustedPeerNode.id,
+              homeNodeId: "trusted-peer-1",
+              authorityNodeId: "trusted-peer-1",
               advertiseScope: "mesh",
             },
           ],
@@ -249,11 +254,21 @@ describe("direct networking boundary", () => {
       },
     });
 
-    const result = await service.discoverPeers();
+    const r1 = await service.discoverPeers();
     expect(discoverCalls).toBe(0);
-    expect(result).toEqual({ discovered: [], probes: [] });
+    expect(r1).toEqual({ discovered: [], probes: [] });
     expect(fetchedPeerUrls).toEqual(["https://peer.example.test:43110"]);
     expect(upsertedAgents).toEqual(["remote-agent-1"]);
+
+    // Advance past 24 hours with a sync at 23h and another at 25h: peer liveness stays fresh.
+    clock += 23 * 60 * 60 * 1000;
+    await service.discoverPeers();
+    expect(nodes["trusted-peer-1"]!.lastSeenAt).toBe(clock);
+
+    clock += 2 * 60 * 60 * 1000;
+    await service.discoverPeers();
+    expect(fetchedPeerUrls).toHaveLength(3);
+    expect(nodes["trusted-peer-1"]!.lastSeenAt).toBe(clock);
   });
 
   test("disabling direct networking does not refuse the mesh-bridge extension", () => {

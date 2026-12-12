@@ -115,16 +115,13 @@ export function openScoutNetworkDiscoveryEnabled(env: RuntimeEnv = process.env):
 
 export function openScoutNetworkServiceEnvironment(env: RuntimeEnv = process.env): RuntimeEnv {
   const settings = readOpenScoutNetworkSettingsSync();
-  const next: RuntimeEnv = {};
-  if (settings.discoveryEnabled && !hasEnv(env, "OPENSCOUT_MESH_RENDEZVOUS_URL")) {
-    next.OPENSCOUT_MESH_RENDEZVOUS_URL = settings.rendezvousUrl;
+  if (!settings.discoveryEnabled) {
+    return {};
   }
-  if (
-    settings.keepPairingRelayRunning
-    && !hasEnv(env, "OPENSCOUT_PAIRING_RELAY_URL")
-    && !hasEnv(env, "OPENSCOUT_MOBILE_PAIRING_RELAY_URL")
-  ) {
-    next.OPENSCOUT_PAIRING_RELAY_URL = settings.pairingRelayUrl;
+
+  const next: RuntimeEnv = {};
+  if (!hasEnv(env, "OPENSCOUT_MESH_RENDEZVOUS_URL")) {
+    next.OPENSCOUT_MESH_RENDEZVOUS_URL = settings.rendezvousUrl;
   }
   return next;
 }

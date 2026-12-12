@@ -72,6 +72,7 @@ describe("pairing service", () => {
     const { startScoutPairingSession } = await import("./service.ts");
     const events: any[] = [];
     const session = await startScoutPairingSession({
+      forceManagedRelay: true,
       onEvent: (event) => {
         events.push(event);
       },
@@ -255,6 +256,7 @@ describe("pairing service", () => {
     const { startScoutPairingSession } = await import("./service.ts");
     const events: any[] = [];
     const session = await startScoutPairingSession({
+      forceManagedRelay: true,
       onEvent: (event) => {
         events.push(event);
       },
@@ -341,6 +343,7 @@ describe("pairing service", () => {
     const events: any[] = [];
 
     await expect(startScoutPairingSession({
+      forceManagedRelay: true,
       onEvent: (event) => {
         events.push(event);
       },
@@ -355,5 +358,59 @@ describe("pairing service", () => {
     ]);
     expect(runtimeStop.mock.calls).toHaveLength(1);
     expect(relayStop.mock.calls).toHaveLength(1);
+  });
+
+  test("refuses cleanly instead of starting a managed local relay when direct networking is disabled and no hosted relay is set", async () => {
+    const prevDirect = process.env.OPENSCOUT_DIRECT_NETWORKING;
+    process.env.OPENSCOUT_DIRECT_NETWORKING = "0";
+    const startManagedRelay = mock(() => ({
+      relayUrl: "ws://managed",
+      stop: () => undefined,
+    }));
+
+    try {
+      mock.module("./runtime/index.ts", () => ({
+        requestLocalPairingOpportunity: async () => null,
+        pairingPaths: () => ({
+          rootDir: "/tmp/pairing",
+          configPath: "/tmp/pairing/config.json",
+          identityPath: "/tmp/pairing/identity.json",
+          trustedPeersPath: "/tmp/pairing/trusted-peers.json",
+          logPath: "/tmp/pairing/bridge.log",
+          runtimeStatePath: "/tmp/pairing/runtime.json",
+          runtimePidPath: "/tmp/pairing/runtime.pid",
+        }),
+        isProcessRunning: () => false,
+        readPairingRuntimeSnapshot: () => null,
+        renderQRCode: () => "unused",
+        resolvedPairingConfig: () => ({
+          relay: null,
+          secure: true,
+          port: 43130,
+          workspaceRoot: null,
+          sessions: [],
+        }),
+        startPairingRuntime: async () => ({
+          qrPayload: null,
+          stop: async () => undefined,
+        }),
+        startManagedRelay,
+        trustedPeerCount: () => 0,
+        loadOrCreateIdentity: () => ({
+          publicKey: new Uint8Array([1, 2, 3]),
+        }),
+        bytesToHex: () => "0102030405060708",
+        PAIRING_QR_TTL_MS: 300_000,
+      }));
+
+      const { startScoutPairingSession } = await import("./service.ts");
+      await expect(startScoutPairingSession({
+        onEvent: () => undefined,
+      })).rejects.toThrow("Hosted pairing relay is not configured and direct networking is disabled.");
+      expect(startManagedRelay.mock.calls).toHaveLength(0);
+    } finally {
+      if (prevDirect === undefined) delete process.env.OPENSCOUT_DIRECT_NETWORKING;
+      else process.env.OPENSCOUT_DIRECT_NETWORKING = prevDirect;
+    }
   });
 });

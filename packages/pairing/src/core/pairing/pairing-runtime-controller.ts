@@ -121,6 +121,13 @@ export async function runPairingRuntimeController(): Promise<void> {
   await startControlledPairingRuntime(state);
 }
 
+class PairingTransportUnconfiguredError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "PairingTransportUnconfiguredError";
+  }
+}
+
 async function startControlledPairingRuntime(state: PairingRuntimeControllerState): Promise<void> {
   clearRuntimeControllerTimers(state);
   await stopControlledPairingRuntime(state);
@@ -157,7 +164,7 @@ async function startControlledPairingRuntime(state: PairingRuntimeControllerStat
         console.warn(`[pairing] managed relay unavailable; continuing with configured relay: ${detail}`);
       }
     } else if (!resolvedRelayUrl) {
-      throw new Error("Hosted pairing relay is not configured and direct networking is disabled.");
+      throw new PairingTransportUnconfiguredError("Hosted pairing relay is not configured and direct networking is disabled.");
     }
     state.relay = managedRelay;
 
@@ -265,16 +272,17 @@ async function startControlledPairingRuntime(state: PairingRuntimeControllerStat
       : null;
   } catch (error) {
     const detail = error instanceof Error ? error.message : String(error);
+    const unconfigured = error instanceof PairingTransportUnconfiguredError;
     writeCurrent(state, {
-      status: "error",
-      statusLabel: "Error",
+      status: unconfigured ? "stopped" : "error",
+      statusLabel: unconfigured ? "Unconfigured" : "Error",
       statusDetail: detail,
       connectedPeerFingerprint: null,
       relay: null,
       pairing: null,
       childPid: null,
     });
-    if (!state.intentionalStop) {
+    if (!state.intentionalStop && !unconfigured) {
       scheduleRestart(state);
     }
   }
