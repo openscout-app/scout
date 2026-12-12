@@ -45,12 +45,16 @@ test("restricted principals receive indistinguishable 403 denials across out-of-
   const secretFile = join(secretDir, "file.txt");
   const escapeLink = join(allowedDir, "escape");
   const danglingLink = join(allowedDir, "dangling");
+  const loopA = join(allowedDir, "loop-a");
+  const loopB = join(allowedDir, "loop-b");
   mkdirSync(allowedDir, { recursive: true });
   mkdirSync(secretDir, { recursive: true });
   writeFileSync(secretFile, "classified");
   symlinkSync(allowedDir, allowedAlias);
   symlinkSync(secretDir, escapeLink);
   symlinkSync(join(secretDir, "nonexistent"), danglingLink);
+  symlinkSync(loopB, loopA);
+  symlinkSync(loopA, loopB);
 
   let backendCalls = 0;
   const read = createRepoDiffReadHandler(async (opts) => { backendCalls += 1; return { ...snapshot, worktreePath: opts.worktreePath }; });
@@ -68,8 +72,9 @@ test("restricted principals receive indistinguishable 403 denials across out-of-
     secretFile,
     escapeLink,
     danglingLink,
+    loopA,
   ]) {
-    expect(await read(new URL(`http://local/?path=${encodeURIComponent(candidate)}`), permits)).toEqual({
+    expect(await read(new URL(`http://local/?path=${encodeURIComponent(candidate)}`), permits, { restricted: true })).toEqual({
       status: 403,
       body: { error: "principal_policy_denied" },
     });
@@ -132,6 +137,19 @@ test("router mounts a local-only read and never invokes web control", async () =
     expect(response.status).toBe(context ? 403 : 200);
   }
   expect(calls).toBe(1);
+  // Unrestricted loopback callers receive differentiated 404/400 filesystem diagnostics through the HTTP router.
+  const missingRes = new Response();
+  await route({ method: "GET", url: `/v1/repo-diff/worktree?path=${encodeURIComponent(join(root, "no-such-dir"))}`, headers: {} } as any, missingRes as any);
+  expect(missingRes.status).toBe(404);
+  expect(JSON.parse(missingRes.body)).toEqual({ error: "repo_diff_path_not_found" });
+
+  const filePath = join(root, "plain-file.txt");
+  writeFileSync(filePath, "hello");
+  const fileRes = new Response();
+  await route({ method: "GET", url: `/v1/repo-diff/worktree?path=${encodeURIComponent(filePath)}`, headers: {} } as any, fileRes as any);
+  expect(fileRes.status).toBe(400);
+  expect(JSON.parse(fileRes.body)).toEqual({ error: "invalid_repo_diff_query" });
+
   const tier = meshRouteTierFor("GET", "/v1/repo-diff/worktree");
   expect(tier).toBe("local");
   expect(grantSatisfiesRouteTier("observe", tier)).toBe(false);

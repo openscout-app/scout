@@ -1362,6 +1362,11 @@ describe("providers and scout_query MCP tools", () => {
     expect(getOnly).not.toContain("`invocations_wait`");
     expect(getOnly).not.toContain("`ask`");
 
+    const boardReadOnly = buildScoutMcpInstructions((name) => name === "scout_board_read", { env: {} });
+    expect(boardReadOnly).toContain("`scout_board_read`");
+    expect(boardReadOnly).not.toContain("`scout_task_claim`");
+    expect(boardReadOnly).not.toContain("`scout_task_release`");
+
     const replyOnly = buildScoutMcpInstructions((name) => name === "reply", { env: {} });
     expect(replyOnly).toContain("`reply`");
     expect(replyOnly).not.toContain("`ask`");

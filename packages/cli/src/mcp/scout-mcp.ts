@@ -3850,7 +3850,14 @@ export function buildScoutMcpInstructions(
     );
   }
   if (hasBoard) {
-    lines.push(SCOUT_BOARD_MCP_INSTRUCTIONS);
+    const taskTools = ["scout_task_claim", "scout_task_renew", "scout_task_release"].filter(toolFilter);
+    lines.push(
+      taskTools.length === 3
+        ? SCOUT_BOARD_MCP_INSTRUCTIONS
+        : taskTools.length > 0
+          ? `- Scout's board (what \`/board\` means): \`scout_board_read\` reads it and shows it inline on MCP Apps hosts; manage cards with ${taskTools.map((t) => `\`${t}\``).join(" / ")}.`
+          : "- Scout's board (what `/board` means): `scout_board_read` reads it and shows it inline on MCP Apps hosts.",
+    );
   }
   if (hasBoardInline) {
     const extra = boardInstructions(options.env);

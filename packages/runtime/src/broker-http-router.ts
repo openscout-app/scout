@@ -4319,7 +4319,11 @@ export function createBrokerHttpRouter(
     if (request.transportContext?.transport === "remote" || request.transportContext?.guest) {
       json(response, 403, { error: "forbidden" }); return;
     }
-    const result = await readRepoDiff(url, repo => access.permits({ action: "read", host: nodeId, repo, resourceId: repo }));
+    const result = await readRepoDiff(
+      url,
+      repo => access.permits({ action: "read", host: nodeId, repo, resourceId: repo }),
+      { restricted: access.restricted() },
+    );
     json(response, result.status, result.body); return;
   }
 

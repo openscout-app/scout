@@ -7,11 +7,11 @@ import { runRepoServiceJson } from "./repo-service/process.js";
 export type RepoDiffRead = (options: RepoDiffSnapshotOptions) => Promise<ScoutRepoDiffSnapshot>;
 export class RepoDiffQueryError extends Error {}
 export class RepoDiffPathError extends Error {
-  readonly status: 400 | 403 | 404;
-  readonly code: "invalid_repo_diff_query" | "repo_diff_path_not_found" | "repo_diff_path_unreadable";
+  readonly status: 400 | 403 | 404 | 503;
+  readonly code: "invalid_repo_diff_query" | "repo_diff_path_not_found" | "repo_diff_path_unreadable" | "repo_diff_unavailable";
   constructor(
-    status: 400 | 403 | 404,
-    code: "invalid_repo_diff_query" | "repo_diff_path_not_found" | "repo_diff_path_unreadable",
+    status: 400 | 403 | 404 | 503,
+    code: "invalid_repo_diff_query" | "repo_diff_path_not_found" | "repo_diff_path_unreadable" | "repo_diff_unavailable",
     message: string,
   ) {
     super(message);
@@ -44,8 +44,11 @@ function parseRepoDiffQueryParams(url: URL): {
   if (!selected.length || selected.length > 3 || new Set(selected).size !== selected.length || selected.some(value => !layers.has(value))) throw new RepoDiffQueryError("Invalid diff layers.");
   const paths = url.searchParams.getAll("file");
   if (paths.length > 200) throw new RepoDiffQueryError("At most 200 file filters are allowed.");
+  const normalizedBase = resolve(rawPath);
   for (const filePath of paths) {
     if (!filePath || filePath.length > 4096 || isAbsolute(filePath) || /[\0\\*?\[\]:]/u.test(filePath)) throw new RepoDiffQueryError("file must be a literal relative path.");
+    const child = relative(normalizedBase, resolve(normalizedBase, filePath));
+    if (!child || child === ".." || child.startsWith(`..${sep}`) || isAbsolute(child)) throw new RepoDiffQueryError("file must stay within the worktree.");
   }
   const refs = ["baseRef", "compareRef"] as const;
   for (const ref of refs) {
@@ -83,11 +86,9 @@ export async function parseRepoDiffRead(url: URL): Promise<RepoDiffSnapshotOptio
     if (code === "EACCES" || code === "EPERM") {
       throw new RepoDiffPathError(403, "repo_diff_path_unreadable", "worktree path is not readable.");
     }
-    throw error;
-  }
-  for (const filePath of parsed.paths) {
-    const child = relative(worktreePath, resolve(worktreePath, filePath));
-    if (!child || child === ".." || child.startsWith(`..${sep}`) || isAbsolute(child)) throw new RepoDiffQueryError("file must stay within the worktree.");
+    // Any other filesystem resolution failure (such as ELOOP symlink loops) is classified as a
+    // path-resolution failure so restricted callers still receive a uniform denial.
+    throw new RepoDiffPathError(503, "repo_diff_unavailable", "worktree path could not be resolved.");
   }
   return {
     worktreePath,
@@ -115,9 +116,14 @@ export const readCoreRepoDiff = createCoreRepoDiffRead();
 /** Coalesce nothing across identities; refuse overload rather than queue patches. */
 export function createRepoDiffReadHandler(read: RepoDiffRead = readCoreRepoDiff) {
   let active = 0;
-  return async (url: URL, permits?: (repo: string) => boolean): Promise<{ status: number; body: unknown }> => {
+  return async (
+    url: URL,
+    permits?: (repo: string) => boolean,
+    policy?: { restricted?: boolean },
+  ): Promise<{ status: number; body: unknown }> => {
     if (active >= 2) return { status: 503, body: { error: "repo_diff_busy", retryable: true } };
     active++;
+    const maskFilesystemErrors = policy?.restricted ?? Boolean(permits);
     try {
       // Pure syntactic validation runs before any filesystem I/O (zero filesystem disclosure).
       parseRepoDiffQueryParams(url);
@@ -136,7 +142,7 @@ export function createRepoDiffReadHandler(read: RepoDiffRead = readCoreRepoDiff)
       if (error instanceof RepoDiffPathError) {
         // For policy-restricted callers, any unresolved/non-directory filesystem failure before
         // canonical policy proof returns an indistinguishable 403 denial (no existence/type oracle).
-        if (permits) {
+        if (maskFilesystemErrors) {
           return { status: 403, body: { error: "principal_policy_denied" } };
         }
         return { status: error.status, body: { error: error.code } };
