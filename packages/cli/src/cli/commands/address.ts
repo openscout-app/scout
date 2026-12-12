@@ -289,7 +289,9 @@ export async function runAddressCommand(
       if (positionals.length || values.note !== undefined || !["pending", "approved", "denied", "expired", "all"].includes(status)) {
         throw new ScoutCliError("Usage: scout address approvals [--status pending|approved|denied|expired|all]");
       }
-      const result = await request<{ approvals: A2APendingApprovalRecord[] }>(base, path + "?status=" + status);
+      const result = await request<{ approvals: A2APendingApprovalRecord[] }>(base, path + "?status=" + status, {
+        redirect: "error",
+      });
       ctx.output.writeValue(result, ({ approvals }) => approvals.map(row =>
         `${row.approvalId} [${row.status}] ${row.callerPrincipalId} -> ${row.agentId} (expires ${row.expiresAt})
   Untrusted request: ${JSON.stringify(row.text)}`,
@@ -301,7 +303,7 @@ export async function runAddressCommand(
       throw new ScoutCliError(`Usage: scout address ${first} <approval-id> [--note <text>]`);
     }
     const result = await request<A2AApprovalDecideResponse>(base, path + "/" + encodeURIComponent(id) + "/decide", {
-      method: "POST", body: { decision: first, note: values.note },
+      method: "POST", body: { decision: first, note: values.note }, redirect: "error",
     });
     ctx.output.writeValue(result, ({ approval }) => `${approval.approvalId} [${approval.status}]`);
     return;

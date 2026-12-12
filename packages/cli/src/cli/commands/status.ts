@@ -238,7 +238,7 @@ export async function runStatusCommand(context: ScoutCommandContext, args: strin
   } catch (error) {
     const canFallbackToRemote = Boolean(options.ref) && !hasLocalFilters
       && error instanceof ScoutCliError
-      && (error.message.startsWith("no work found for ") || error.message.startsWith("broker snapshot unavailable"));
+      && error.message.startsWith("no work found for ");
     if (canFallbackToRemote && await tryRemoteTask(context, options.ref!)) return;
     throw error;
   }

@@ -285,6 +285,7 @@ export type ScoutBrokerJsonRequestOptions<T> = {
   headers?: Record<string, string>;
   socketPath?: string | null;
   signal?: AbortSignal;
+  redirect?: RequestRedirect;
   acceptErrorJson?: (value: unknown) => value is T;
 };
 
@@ -508,7 +509,12 @@ async function withBrokerAttribution<T>(baseUrl: string, path: string, options: 
   const body = requestBody(options);
   let destinationKeyId = brokerAttributionAudiences.get(baseUrl);
   if (!destinationKeyId) {
-    const { response } = await requestBrokerWire(baseUrl, "/v1/node", { method: "GET", signal: options.signal, socketPath: options.socketPath });
+    const { response } = await requestBrokerWire(baseUrl, "/v1/node", {
+      method: "GET",
+      signal: options.signal,
+      socketPath: options.socketPath,
+      redirect: options.redirect ?? "error",
+    });
     const node = JSON.parse(response.text) as { card?: { keyId?: unknown } };
     if (!response.ok || typeof node.card?.keyId !== "string") throw new Error("Operator attribution is unavailable: broker identity could not be verified");
     destinationKeyId = node.card.keyId;
@@ -527,6 +533,7 @@ async function requestBrokerOverHttp<T>(
     headers: requestHeaders(options),
     body: requestBody(options),
     signal: options.signal,
+    redirect: options.redirect ?? "error",
   });
   return {
     ok: response.ok,

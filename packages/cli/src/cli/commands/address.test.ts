@@ -235,12 +235,17 @@ describe("scout address CLI", () => {
 test("local approval controls validate before requesting and send only the selected decision", async () => {
   const calls: unknown[] = [];
   const deps = {
-    brokerRequest: async <T,>(_base: string, path: string, options?: { body?: unknown; method?: string }) => {
+    brokerRequest: async <T,>(_base: string, path: string, options?: { body?: unknown; method?: string; redirect?: RequestRedirect }) => {
+      expect(options?.redirect).toBe("error");
       calls.push([path, options?.method ?? "GET", options?.body]);
       return { approvals: [], approval: { status: "approved" } } as T;
     },
   };
-  const { ctx } = captureContext();
+  const ctx = createScoutCommandContext({
+    env: { OPENSCOUT_BROKER_URL: "http://127.0.0.1:43110" },
+    outputMode: "json",
+    stdout: () => {},
+  });
   await expect(runAddressCommand(ctx, ["approvals", "--status", "typo"], deps)).rejects.toThrow(/Usage/);
   await expect(runAddressCommand(ctx, ["deny", "x", "y"], deps)).rejects.toThrow(/Usage/);
   await runAddressCommand(ctx, ["approvals"], deps);

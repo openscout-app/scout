@@ -3,6 +3,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, wr
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createScoutCommandContext } from "../../../cli/context.ts";
+import { runAddressCommand } from "../../../cli/commands/address.ts";
 import { runAskCommand } from "../../../cli/commands/ask.ts";
 import { runStatusCommand } from "../../../cli/commands/status.ts";
 import { runWaitCommand } from "../../../cli/commands/wait.ts";
@@ -26,8 +27,23 @@ test("remote ask → status → wait uses one send and an instance-local credent
       return Response.json({ result: rpc.method === "SendMessage" ? { task } : task });
     },
   });
+  const emptyBroker = Bun.serve({
+    hostname: "127.0.0.1", port: 0,
+    fetch(request) {
+      const url = new URL(request.url);
+      if (url.pathname === "/v1/snapshot") {
+        return Response.json({
+          actors: {}, agents: {}, endpoints: {}, conversations: {}, messages: {},
+          flights: {}, invocations: {}, bindings: {},
+        });
+      }
+      return new Response("not found", { status: 404 });
+    },
+  });
+  const previousBrokerUrl = process.env.OPENSCOUT_BROKER_URL;
+  process.env.OPENSCOUT_BROKER_URL = emptyBroker.url.origin;
   try {
-    const env: NodeJS.ProcessEnv = { OPENSCOUT_STATE_DIR: dir, OPENSCOUT_AGENT: "test-peer" };
+    const env: NodeJS.ProcessEnv = { OPENSCOUT_STATE_DIR: dir, OPENSCOUT_AGENT: "test-peer", OPENSCOUT_BROKER_URL: emptyBroker.url.origin };
     const lines: string[] = [];
     const context = (outputMode: "plain" | "json") => createScoutCommandContext({ env, outputMode, stdout: line => lines.push(line) });
     await runAskCommand(context("json"), [server.url.href, "--a2a-token", token, "private question"]);
@@ -45,6 +61,9 @@ test("remote ask → status → wait uses one send and an instance-local credent
     expect(JSON.parse(readFileSync(path, "utf8"))).toMatchObject([{ state: "TASK_STATE_COMPLETED" }]);
     expect(calls).toEqual(["SendMessage", "GetTask", "GetTask"]);
   } finally {
+    if (previousBrokerUrl === undefined) delete process.env.OPENSCOUT_BROKER_URL;
+    else process.env.OPENSCOUT_BROKER_URL = previousBrokerUrl;
+    emptyBroker.stop(true);
     server.stop(true);
     rmSync(dir, { recursive: true, force: true });
   }
@@ -199,6 +218,18 @@ test("local broker handles take priority over bare remote task IDs while a2a: ro
     expect(localWait.invocationId).toBe("inv-local-42");
     expect(remoteCalls).toEqual(["SendMessage", "GetTask"]);
     expect(brokerCalls).toContain("/v1/snapshot");
+
+    // When the local broker is unavailable, bare refs MUST fail closed rather than falling back to remote.
+    fakeBroker.stop(true);
+    await expect(runStatusCommand(context("json"), ["shared-42"])).rejects.toThrow(/broker snapshot unavailable/);
+    await expect(runWaitCommand(context("json"), ["shared-42"])).rejects.toThrow();
+    expect(remoteCalls).toEqual(["SendMessage", "GetTask"]);
+
+    // Explicit `a2a:` still resolves directly without requiring the local broker.
+    process.exitCode = 0;
+    await runStatusCommand(context("json"), ["a2a:shared-42"]);
+    expect(JSON.parse(lines.pop()!)).toMatchObject({ transport: "a2a", taskId: "shared-42" });
+    expect(remoteCalls).toEqual(["SendMessage", "GetTask", "GetTask"]);
   } finally {
     process.exitCode = previousExitCode ?? 0;
     if (previousBrokerUrl === undefined) delete process.env.OPENSCOUT_BROKER_URL;
@@ -206,5 +237,36 @@ test("local broker handles take priority over bare remote task IDs while a2a: ro
     remoteServer.stop(true);
     fakeBroker.stop(true);
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("local A2A approval requests refuse HTTP 307 redirects to another origin", async () => {
+  let secondServerHits = 0;
+  const secondServer = Bun.serve({
+    hostname: "127.0.0.1", port: 0,
+    fetch() {
+      secondServerHits += 1;
+      return Response.json({ approval: { approvalId: "apr_1", status: "approved" } });
+    },
+  });
+  const redirectServer = Bun.serve({
+    hostname: "127.0.0.1", port: 0,
+    fetch(request) {
+      const target = new URL(new URL(request.url).pathname, secondServer.url.origin);
+      return new Response(null, { status: 307, headers: { location: target.toString() } });
+    },
+  });
+  try {
+    const ctx = createScoutCommandContext({
+      env: { OPENSCOUT_BROKER_URL: redirectServer.url.origin },
+      outputMode: "json",
+      stdout: () => {},
+    });
+    await expect(runAddressCommand(ctx, ["approvals"])).rejects.toThrow();
+    await expect(runAddressCommand(ctx, ["approve", "apr_1", "--note", "secret-note"])).rejects.toThrow();
+    expect(secondServerHits).toBe(0);
+  } finally {
+    redirectServer.stop(true);
+    secondServer.stop(true);
   }
 });

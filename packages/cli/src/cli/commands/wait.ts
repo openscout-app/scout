@@ -105,13 +105,7 @@ export async function runWaitCommand(
     return;
   }
   const brokerUrl = resolveScoutBrokerUrl();
-  let resolution: Awaited<ReturnType<typeof resolveScoutWaitReference>>;
-  try {
-    resolution = await resolveScoutWaitReference(brokerUrl, options.ref);
-  } catch (error) {
-    if (await tryRemoteTask(context, options.ref, timeoutSeconds)) return;
-    throw error;
-  }
+  const resolution = await resolveScoutWaitReference(brokerUrl, options.ref);
   if (!resolution.found) {
     // Check if the ref is an orchestrated multi-agent work run (workId or runId).
     const existingRun = await requestScoutBrokerJson<WorkRunSummary>(
@@ -149,7 +143,7 @@ export async function runWaitCommand(
       return;
     }
 
-    if (await tryRemoteTask(context, options.ref, timeoutSeconds)) return;
+    if (resolution.candidates.length === 0 && await tryRemoteTask(context, options.ref, timeoutSeconds)) return;
 
     const candidates = resolution.candidates.length > 0
       ? ` Candidates: ${resolution.candidates.join(", ")}.`
