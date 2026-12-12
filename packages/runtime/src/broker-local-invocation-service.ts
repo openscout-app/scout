@@ -1,4 +1,5 @@
 import { assertLocalPlacement } from "./permission-policy.js";
+import { assertEnforcedA2APostureOnEndpoint } from "./broker-a2a-posture.js";
 import { sandboxRequestSchema } from "./broker-command-boundary-schemas.js";
 import { SandboxManager, SandboxPolicyError, type HostWorkloadPolicy } from "./sandbox/manager.js";
 import { admitAgentWorkspaceDispatch } from "./agent-workspace.js";
@@ -562,8 +563,18 @@ export class BrokerLocalInvocationService {
                 );
               }
             }
+            const a2aPosture = typeof invocation.metadata?.a2aExecutionPosture === "string"
+              ? invocation.metadata.a2aExecutionPosture
+              : undefined;
+            if (a2aPosture === "approve-on-effect") {
+              throw new SandboxPolicyError(
+                "sandbox_requirement_unmet",
+                "A2A posture 'approve-on-effect' is not enforced inside sandboxed CLI execution.",
+              );
+            }
             const requiresReadOnly =
-              invocation.execution?.permissionProfile === "observe"
+              a2aPosture === "read-only"
+              || invocation.execution?.permissionProfile === "observe"
               || invocation.execution?.permissionProfile === "review"
               || actor?.metadata?.permissionProfile === "observe"
               || actor?.metadata?.permissionProfile === "review"
@@ -645,6 +656,7 @@ export class BrokerLocalInvocationService {
       }
       assertLocalPlacement(invocation.execution?.permissionProfile, actor?.metadata?.permissionProfile, previousEndpoint?.metadata?.permissionProfile);
       endpoint = await this.options.endpointResolver.resolveLocalEndpointForInvocation(invocation, admit);
+      assertEnforcedA2APostureOnEndpoint(invocation, endpoint);
     } catch (error) {
       await this.handlePreparationError(invocation, target, error);
       return;

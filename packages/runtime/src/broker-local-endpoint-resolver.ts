@@ -200,18 +200,28 @@ export class BrokerLocalEndpointResolver {
       existing = { ...existing, state: "idle", metadata: clearEndpointFailureMetadata(existing.metadata) };
       await this.options.persistEndpoint(existing);
     }
+    const remoteA2AIsolationRequired =
+      sessionPreference === "new"
+      && typeof invocation.metadata?.a2aInboundScope === "string"
+      && invocation.metadata.a2aInboundScope !== "machine";
     if (
-      hasExplicitRuntime
+      (hasExplicitRuntime || remoteA2AIsolationRequired)
       && !shouldUseExistingSession
       && sessionPreference !== "existing"
       && invocation.ensureAwake
-      && this.options.createIsolatedAgentEndpoint
     ) {
-      if (admitLaunch && !await admitLaunch()) return undefined;
-      const isolatedEndpoint = await this.options.createIsolatedAgentEndpoint(invocation);
-      if (isolatedEndpoint) {
-        await this.options.persistEndpoint(isolatedEndpoint);
-        return isolatedEndpoint;
+      if (this.options.createIsolatedAgentEndpoint) {
+        if (admitLaunch && !await admitLaunch()) return undefined;
+        const isolatedEndpoint = await this.options.createIsolatedAgentEndpoint(invocation);
+        if (isolatedEndpoint) {
+          await this.options.persistEndpoint(isolatedEndpoint);
+          return isolatedEndpoint;
+        }
+      }
+      if (remoteA2AIsolationRequired) {
+        throw new Error(
+          `Remote A2A invocation ${invocation.id} requires a fresh isolated session endpoint, but none could be created. Reuse of warm host sessions is refused.`,
+        );
       }
     }
     if (
