@@ -356,6 +356,10 @@ import { BrokerWebControlService } from "./broker-web-control-service.js";
 import { BrokerScoutbotService, SCOUTBOT_PROCESS_ENV } from "./broker-scoutbot-service.js";
 import { BrokerJetStreamService, resolveJetStreamConfig } from "./jetstream/index.js";
 import { BrokerA2AService } from "./broker-a2a-service.js";
+import { createCachedA2AExposureReader } from "./a2a-exposure-store.js";
+import { inspectAgentA2APostureCapabilities, resolveA2APostureExecution } from "./broker-a2a-posture.js";
+import { createBrokerA2ADeliveryWorker, type BrokerA2ADeliveryWorker } from "./broker-a2a-delivery-worker.js";
+import { meshBridgeCredentialSource } from "./mesh-bridge-credential.js";
 import { BrokerCapabilityMatrixService } from "./broker-capability-matrix-service.js";
 import {
   BrokerRuntimeCatalogService,
@@ -1531,6 +1535,7 @@ const scoutbotService = new BrokerScoutbotService({
 });
 const scoutbotProcessEnabled = scoutbotService.enabled();
 if (scoutbotProcessEnabled) process.env[SCOUTBOT_PROCESS_ENV] = "managed";
+const a2aExposureReader = createCachedA2AExposureReader({ supportDirectory });
 const a2aService = new BrokerA2AService({
   nodeId,
   brokerUrl,
@@ -1541,6 +1546,34 @@ const a2aService = new BrokerA2AService({
   acceptInvocation: acceptInvocationDurably,
   dispatchInvocation: dispatchAcceptedInvocation,
   recordFlight: recordFlightDurably,
+  exposurePolicyForAgent: (agentId) => a2aExposureReader.forAgent(agentId),
+  resolvePostureExecution: (posture, agentId, context) => {
+    const snapshot = runtime.snapshot();
+    const agent = snapshot.agents[agentId];
+    const endpoints = Object.values(snapshot.endpoints).filter((endpoint) => endpoint.agentId === agentId);
+    const capabilities = inspectAgentA2APostureCapabilities({
+      agent,
+      endpoints,
+      sandboxManager,
+      hasManagedPermissionHandler: true,
+    });
+    return resolveA2APostureExecution(posture, capabilities, {
+      inboundScope: context.inboundScope,
+      workloadId: context.verifiedWorkloadId,
+    });
+  },
+  canEnforcePosture: (posture, agentId) => {
+    const snapshot = runtime.snapshot();
+    const agent = snapshot.agents[agentId];
+    const endpoints = Object.values(snapshot.endpoints).filter((endpoint) => endpoint.agentId === agentId);
+    const capabilities = inspectAgentA2APostureCapabilities({
+      agent,
+      endpoints,
+      sandboxManager,
+      hasManagedPermissionHandler: true,
+    });
+    return resolveA2APostureExecution(posture, capabilities).enforceable;
+  },
   currentFlightForInvocation: (invocationId) => runtime.flightForInvocation(invocationId),
   isInvocationActive: id => isInvocationDispatchActive(id, false),
   cancelSupersededFlight: (flight, summary) => cancelSupersededFlight(flight.id, summary),
@@ -1577,6 +1610,7 @@ const presenceStaleAfterMs = Number.isFinite(presenceSampleIntervalMs) && presen
   ? Math.max(90_000, presenceSampleIntervalMs * 3)
   : 90_000;
 let meshRendezvousPublisher: MeshRendezvousPublisher | null = null;
+let a2aDeliveryWorker: BrokerA2ADeliveryWorker | null = null;
 let parentWatcher: ReturnType<typeof setInterval> | null = null;
 let routeAliasSweepTimer: ReturnType<typeof setInterval> | null = null;
 let agentRosterTimer: ReturnType<typeof setInterval> | null = null;
@@ -5885,6 +5919,20 @@ try {
       logger: console,
     });
   }
+  if (!meshInstanceRefusal && process.env.OPENSCOUT_A2A_DELIVERY_ENABLED !== "0") {
+    a2aDeliveryWorker = createBrokerA2ADeliveryWorker({
+      nodeId,
+      brokerUrl,
+      controlOrigin: process.env.OPENSCOUT_A2A_CONTROL_URL?.trim() || undefined,
+      hostCredential: meshBridgeCredentialSource({ supportDirectory }),
+      listEdgeExposures: () => a2aExposureReader.listEdgeRoutable(),
+      a2aService,
+      getFlight: (flightId) => runtime.snapshot().flights[flightId],
+      log: (message) => console.log(message),
+      warn: (message) => console.warn(message),
+    });
+    a2aDeliveryWorker.start();
+  }
   // Expensive maintenance and initial message coverage run with listeners and
   // safe registry commands available. Compaction completes before projection
   // captures a byte boundary, so rename can never invalidate its replay cursor.
@@ -6274,6 +6322,7 @@ async function shutdownBroker(exitCode = 0): Promise<void> {
   peerDelivery.stop();
   await healthResponder.stop();
   meshRendezvousPublisher?.stop();
+  a2aDeliveryWorker?.stop();
   await meshBindController?.stop().catch(() => undefined);
   irohBridgeService?.stop();
   controlStreams.closeAll();

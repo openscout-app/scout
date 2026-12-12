@@ -6,6 +6,7 @@ import {
   a2aTaskFromFlight,
   a2aTextFromMessage,
   a2aTaskStateFromFlightState,
+  buildUntrustedA2ATaskPrompt,
   evaluateScopedA2AAccess,
   isA2ATerminalTaskState,
   isEdgeRoutableScope,
@@ -28,12 +29,14 @@ import {
   type AgentExposureScope,
   type FlightRecord,
   type HostResource,
+  type InvocationExecutionPreference,
   type InvocationRequest,
   type Principal,
   type ScoutAgentCard,
 } from "@openscout/protocol";
 
 import type { LocalAgentBinding } from "./local-agents.js";
+import type { A2APostureExecutionDecision } from "./broker-a2a-posture.js";
 import { isSafelyDeferredDispatchFlight, supersedingFlight } from "./broker-dispatch-recovery-service.js";
 import { buildScoutAgentCard } from "./scout-agent-cards.js";
 import type { RuntimeSnapshot } from "./scout-dispatcher.js";
@@ -63,6 +66,8 @@ export type BrokerA2ARemoteCallContext = {
   hostResource?: HostResource;
   /** Optional verified turn credential. */
   turn?: AccessTurn | null;
+  /** Optional edge task ID when dispatched by the authenticated edge delivery worker. */
+  edgeTaskId?: string;
 };
 
 export type BrokerA2ACallContext =
@@ -132,6 +137,15 @@ export type BrokerA2AServiceOptions = {
    * rather than executing an unenforced posture.
    */
   canEnforcePosture?: (posture: AgentExecutionPosture, agentId: string) => boolean;
+  /**
+   * Optional posture compiler that both verifies enforceability and returns the
+   * concrete `InvocationExecutionPreference` constraints to attach to the invocation.
+   */
+  resolvePostureExecution?: (
+    posture: AgentExecutionPosture,
+    agentId: string,
+    context: BrokerA2ARemoteCallContext,
+  ) => A2APostureExecutionDecision;
   /** The invocation's current flight; another non-terminal flight is a superseded placeholder. */
   currentFlightForInvocation?: (invocationId: string) => FlightRecord | undefined;
   /** Every local executor, not only direct launches: external sessions, T3, reply recovery. */
@@ -546,6 +560,7 @@ export class BrokerA2AService {
     const remote = isRemoteCallContext(context);
     const inboundScope: AgentExposureScope = remote ? context.inboundScope : "machine";
     const exposurePolicy = this.exposurePolicyForAgent(agent.id);
+    let enforcedExecution: InvocationExecutionPreference | undefined;
     if (remote) {
       if (!authorizeRemotePolicy(exposurePolicy, context, "request")) {
         // Zero-enumeration defense-in-depth: refuse unexposed/out-of-scope/unauthorized targets as not found.
@@ -554,7 +569,18 @@ export class BrokerA2AService {
           data: { targetAgentId },
         });
       }
-      if (
+      if (this.options.resolvePostureExecution) {
+        const postureDecision = this.options.resolvePostureExecution(exposurePolicy.posture, agent.id, context);
+        if (!postureDecision.enforceable) {
+          throw Object.assign(
+            new Error(postureDecision.reason || `A2A execution posture '${exposurePolicy.posture}' cannot be enforced by this broker.`),
+            { code: -32005 },
+          );
+        }
+        if (Object.keys(postureDecision.execution).length > 0) {
+          enforcedExecution = postureDecision.execution;
+        }
+      } else if (
         exposurePolicy.posture !== "auto"
         && (!this.options.canEnforcePosture || !this.options.canEnforcePosture(exposurePolicy.posture, agent.id))
       ) {
@@ -565,8 +591,8 @@ export class BrokerA2AService {
       }
     }
 
-    const task = a2aTextFromMessage(input.message);
-    if (!task) {
+    const rawTask = a2aTextFromMessage(input.message);
+    if (!rawTask) {
       throw Object.assign(new Error("A2A SendMessage requires at least one text part."), {
         code: -32602,
       });
@@ -581,6 +607,16 @@ export class BrokerA2AService {
       ?? (!remote ? recordString(messageMetadata, "scoutRequesterId") : null)
       ?? "a2a-client";
     const untrustedExternal = inboundScope === "team" || inboundScope === "global";
+    const task = remote && untrustedExternal && exposurePolicy && verifiedCaller
+      ? buildUntrustedA2ATaskPrompt({
+        text: rawTask,
+        scope: context.inboundScope,
+        workloadId: exposurePolicy.workloadId,
+        callerPrincipalId: verifiedCaller,
+        posture: exposurePolicy.posture,
+        teamId: context.verifiedTeamId,
+      })
+      : rawTask;
     // Remote calls never spread untrusted inbound metadata directly into invocation metadata.
     const baseMetadata = remote ? {} : (asMetadataRecord(input.metadata) ?? {});
     const invocation: InvocationRequest = {
@@ -591,6 +627,7 @@ export class BrokerA2AService {
       targetAgentId: agent.id,
       action: "consult",
       task,
+      ...(enforcedExecution ? { execution: enforcedExecution } : {}),
       ...(contextId ? { conversationId: contextId } : {}),
       messageId: input.message.messageId,
       ensureAwake: true,
@@ -606,6 +643,7 @@ export class BrokerA2AService {
         a2aProtocolVersion: "1.0",
         a2aInboundScope: inboundScope,
         ...(verifiedCaller ? { a2aCallerPrincipalId: verifiedCaller } : {}),
+        ...(remote && context.edgeTaskId ? { a2aEdgeTaskId: context.edgeTaskId } : {}),
         ...(exposurePolicy ? {
           a2aWorkloadId: exposurePolicy.workloadId,
           a2aExecutionPosture: exposurePolicy.posture,

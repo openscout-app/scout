@@ -1,0 +1,672 @@
+import { parseArgs } from "node:util";
+import {
+  A2A_ADMIN_REVOCATIONS_PATH,
+  A2A_ADMIN_TARGETS_PATH,
+  A2A_ADMIN_TEAMS_PATH,
+  A2A_GRANT_ACTIONS,
+  a2aAdminTargetGrantPrincipalPath,
+  a2aAdminTargetGrantsPath,
+  a2aAdminTargetPath,
+  a2aAdminTeamMemberPrincipalPath,
+  a2aAdminTeamMembersPath,
+  a2aAdminTeamPath,
+  buildCanonicalWorkloadA2AUrl,
+  buildScopedA2AUrl,
+  isEdgeRoutableScope,
+  isValidA2AGrantAction,
+  isValidWorkloadId,
+  validateAgentExposurePolicy,
+  type A2AAdminGrantUpsertRequest,
+  type A2AAdminRevocationRequest,
+  type A2AAdminTargetUpsertRequest,
+  type A2AAdminTeamMemberUpsertRequest,
+  type A2AGrantAction,
+  type AgentCardVisibility,
+  type AgentExecutionPosture,
+  type AgentExposurePolicy,
+  type AgentExposureScope,
+  type AgentOfflineQueueMode,
+} from "@openscout/protocol";
+import {
+  getA2AExposureByWorkloadId,
+  getA2AExposureRecord,
+  isMeshBridgeCredentialAudience,
+  meshBridgeCredentialSource,
+  readA2AExposureStore,
+  removeA2AExposurePolicy,
+  resolveOpenScoutSupportPaths,
+  resolveOrCreateAgentWorkloadId,
+  upsertA2AExposurePolicy,
+  type A2AExposureStoreOptions,
+  type MeshBridgeCredential,
+  type WorkloadSigningKeyStoreOptions,
+} from "@openscout/runtime";
+
+import type { ScoutCommandContext } from "../context.ts";
+import { ScoutCliError } from "../errors.ts";
+
+const EXPOSE_USAGE = [
+  "Usage: scout expose <subcommand> [options]",
+  "",
+  "Manage scoped A2A 1.0 URLs (https://a2a.openscout.app) and access policies.",
+  "",
+  "Subcommands:",
+  "  list [--remote] [--json]                        List local (and optionally remote) A2A exposures",
+  "  set <agent> --scope <machine|owner|team|global> Set an agent's exposure policy and sync to the edge",
+  "      [--team <slug>] [--owner <handle>] [--node <slug>] [--slug <slug>]",
+  "      [--posture <read-only|approve-on-effect|sandboxed|auto>]",
+  "      [--card <private|members|public>] [--offline-queue <hub|reject>]",
+  "      [--issuer <url>]... [--subject <sub>]... [--max-ttl <seconds>]",
+  "      [--name <display>] [--description <text>] [--local-only] [--dry-run] [--json]",
+  "  revoke <agent|wl_...> [--local-only] [--dry-run] [--json]",
+  "                                                  Revoke edge exposure and return agent to machine scope",
+  "  grant <agent|wl_...> --principal <id> [--actions discover,request,read-own] [--expires-at <iso>] [--dry-run] [--json]",
+  "  ungrant <agent|wl_...> --principal <id> [--dry-run] [--json]",
+  "  team list [--json]",
+  "  team create <team-slug> --name <display-name> [--dry-run] [--json]",
+  "  team disable <team-slug> [--dry-run] [--json]",
+  "  team add-member <team-slug> --principal <id> [--role owner|admin|member] [--actions ...] [--dry-run] [--json]",
+  "  team remove-member <team-slug> --principal <id> [--dry-run] [--json]",
+  "  revoke-subject --issuer <url> --subject <sub> [--reason <text>] [--dry-run] [--json]",
+  "",
+  "Shorthand: `scout expose <agent> --scope ...` is equivalent to `scout expose set <agent> --scope ...`.",
+].join("\n");
+
+const RESERVED_SUBCOMMANDS = new Set([
+  "list",
+  "set",
+  "revoke",
+  "grant",
+  "ungrant",
+  "team",
+  "revoke-subject",
+  "help",
+]);
+
+export interface ExposeCommandDeps {
+  storeOptions?: A2AExposureStoreOptions;
+  workloadOptions?: WorkloadSigningKeyStoreOptions;
+  hostCredential?: () => Promise<MeshBridgeCredential | null>;
+  fetchImpl?: typeof fetch;
+  now?: () => number;
+}
+
+function defaultCardVisibilityForScope(scope: AgentExposureScope): AgentCardVisibility {
+  if (scope === "team") return "members";
+  return "private";
+}
+
+function defaultOfflineQueueForScope(scope: AgentExposureScope): AgentOfflineQueueMode {
+  return scope === "machine" ? "reject" : "hub";
+}
+
+function parseActionsCsv(raw: string | undefined): A2AGrantAction[] {
+  if (!raw?.trim()) return [...A2A_GRANT_ACTIONS];
+  const parts = raw
+    .split(",")
+    .map((item) => item.trim())
+    .filter(Boolean);
+  if (parts.length === 0) {
+    throw new ScoutCliError(`--actions must list one or more of: ${A2A_GRANT_ACTIONS.join(", ")}`);
+  }
+  const unique: A2AGrantAction[] = [];
+  for (const part of parts) {
+    if (!isValidA2AGrantAction(part)) {
+      throw new ScoutCliError(`Invalid action '${part}'. Expected one of: ${A2A_GRANT_ACTIONS.join(", ")}`);
+    }
+    if (!unique.includes(part)) unique.push(part);
+  }
+  return unique;
+}
+
+async function resolveControlPlane(
+  ctx: ScoutCommandContext,
+  deps: ExposeCommandDeps,
+  explicitOrigin?: string,
+): Promise<{ origin: string; token: string }> {
+  const credential = deps.hostCredential
+    ? await deps.hostCredential()
+    : await meshBridgeCredentialSource({
+      supportDirectory: deps.storeOptions?.supportDirectory
+        ?? resolveOpenScoutSupportPaths().supportDirectory,
+    })();
+  if (!credential?.token?.trim()) {
+    throw new ScoutCliError(
+      "No approved host bridge credential found. Run `scout mesh bridge connect` first (or pass `--local-only` / `--dry-run`).",
+    );
+  }
+  const origin = (
+    explicitOrigin?.trim()
+    || ctx.env.OPENSCOUT_A2A_CONTROL_URL?.trim()
+    || credential.relayOrigin
+  ).replace(/\/+$/, "");
+  let allowed = false;
+  try {
+    allowed = isMeshBridgeCredentialAudience(new URL(credential.relayOrigin), new URL(origin));
+  } catch {
+    allowed = false;
+  }
+  if (!allowed) {
+    throw new ScoutCliError(
+      `Control origin '${origin}' is outside your host bridge credential's approved audience ('${credential.relayOrigin}').`,
+    );
+  }
+  return { origin, token: credential.token };
+}
+
+async function callControlApi<T = Record<string, unknown>>(
+  endpoint: { origin: string; token: string },
+  method: "GET" | "PUT" | "POST" | "DELETE",
+  path: string,
+  body?: unknown,
+  fetchImpl: typeof fetch = fetch,
+): Promise<T> {
+  const response = await fetchImpl(`${endpoint.origin}${path}`, {
+    method,
+    headers: {
+      authorization: `Bearer ${endpoint.token}`,
+      ...(body !== undefined ? { "content-type": "application/json" } : {}),
+    },
+    ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+  });
+  let parsed: Record<string, unknown> = {};
+  try {
+    parsed = (await response.json()) as Record<string, unknown>;
+  } catch {
+    parsed = {};
+  }
+  if (!response.ok) {
+    const detail = typeof parsed.error === "string"
+      ? `${parsed.error}${typeof parsed.detail === "string" ? `: ${parsed.detail}` : ""}`
+      : `HTTP ${response.status}`;
+    throw new ScoutCliError(`Edge control API rejected ${method} ${path}: ${detail}`);
+  }
+  return parsed as T;
+}
+
+function resolveWorkloadIdForTargetArg(
+  target: string,
+  storeOptions?: A2AExposureStoreOptions,
+): { workloadId: string; agentId?: string } {
+  const trimmed = target.trim();
+  if (!trimmed) throw new ScoutCliError("An agent id or wl_... workload id is required.");
+  if (isValidWorkloadId(trimmed)) {
+    const local = getA2AExposureByWorkloadId(trimmed, storeOptions);
+    return { workloadId: trimmed, ...(local ? { agentId: local.agentId } : {}) };
+  }
+  const local = getA2AExposureRecord(trimmed, storeOptions);
+  if (!local) {
+    throw new ScoutCliError(`No local A2A exposure found for agent '${trimmed}'. Pass a wl_... workload id or expose the agent first.`);
+  }
+  return { workloadId: local.policy.workloadId, agentId: local.agentId };
+}
+
+export async function runExposeCommand(
+  ctx: ScoutCommandContext,
+  args: string[],
+  deps: ExposeCommandDeps = {},
+): Promise<void> {
+  const first = args[0];
+  if (!first || first === "--help" || first === "-h" || first === "help") {
+    ctx.output.writeText(EXPOSE_USAGE);
+    return;
+  }
+
+  // Shorthand: `scout expose <agent> --scope ...` -> `scout expose set <agent> --scope ...`
+  const sub = RESERVED_SUBCOMMANDS.has(first) ? first : "set";
+  const subArgs = RESERVED_SUBCOMMANDS.has(first) ? args.slice(1) : args;
+  const fetchImpl = deps.fetchImpl ?? fetch;
+
+  if (sub === "list") {
+    const { values } = parseArgs({
+      args: subArgs,
+      options: {
+        remote: { type: "boolean" },
+        "control-url": { type: "string" },
+        help: { type: "boolean", short: "h" },
+      },
+    });
+    if (values.help) {
+      ctx.output.writeText("Usage: scout expose list [--remote] [--control-url <url>] [--json]");
+      return;
+    }
+    const local = Object.values(readA2AExposureStore(deps.storeOptions)).map((record) => ({
+      agentId: record.agentId,
+      workloadId: record.policy.workloadId,
+      scope: record.policy.scope,
+      posture: record.policy.posture,
+      cardVisibility: record.policy.cardVisibility,
+      offlineQueue: record.policy.offlineQueue,
+      canonicalUrl: buildScopedA2AUrl(record.policy),
+      workloadUrl: isEdgeRoutableScope(record.policy.scope)
+        ? buildCanonicalWorkloadA2AUrl(record.policy.workloadId)
+        : null,
+      updatedAt: record.updatedAt,
+    }));
+
+    let remote: unknown = undefined;
+    if (values.remote) {
+      const endpoint = await resolveControlPlane(ctx, deps, values["control-url"]);
+      remote = await callControlApi(endpoint, "GET", A2A_ADMIN_TARGETS_PATH, undefined, fetchImpl);
+    }
+
+    const payload = values.remote ? { local, remote } : { local };
+    ctx.output.writeValue(payload, () => {
+      if (local.length === 0 && !values.remote) {
+        return "No local A2A exposures configured. Every agent defaults to machine scope.";
+      }
+      const lines = local.map((item) =>
+        `${item.agentId}  [${item.scope} · ${item.posture}]  ${item.canonicalUrl ?? "(machine-only)"}  (${item.workloadId})`,
+      );
+      if (values.remote && remote && typeof remote === "object" && "targets" in remote) {
+        const targets = (remote as { targets?: Array<Record<string, unknown>> }).targets ?? [];
+        lines.push("", `Remote edge targets (${targets.length}):`);
+        for (const t of targets) {
+          lines.push(`  ${String(t.agentId ?? t.workloadId)}  [${String(t.scope)} · ${String(t.posture)}]  ${String(t.canonicalUrl ?? t.workloadUrl)}  grants=${String(t.activeGrantCount ?? 0)} queued=${String(t.queuedTaskCount ?? 0)}`);
+        }
+      }
+      return lines.join("\n");
+    });
+    return;
+  }
+
+  if (sub === "set") {
+    const { values, positionals } = parseArgs({
+      args: subArgs,
+      allowPositionals: true,
+      options: {
+        scope: { type: "string" },
+        team: { type: "string" },
+        owner: { type: "string" },
+        node: { type: "string" },
+        slug: { type: "string" },
+        posture: { type: "string" },
+        card: { type: "string" },
+        "offline-queue": { type: "string" },
+        issuer: { type: "string", multiple: true },
+        subject: { type: "string", multiple: true },
+        "max-ttl": { type: "string" },
+        name: { type: "string" },
+        description: { type: "string" },
+        "control-url": { type: "string" },
+        "local-only": { type: "boolean" },
+        "dry-run": { type: "boolean" },
+        help: { type: "boolean", short: "h" },
+      },
+    });
+    if (values.help) {
+      ctx.output.writeText(EXPOSE_USAGE);
+      return;
+    }
+    const agentId = positionals[0]?.trim();
+    if (!agentId) {
+      throw new ScoutCliError("Usage: scout expose set <agent> --scope <machine|owner|team|global> [options]");
+    }
+    const existing = getA2AExposureRecord(agentId, deps.storeOptions);
+    const scope = (values.scope?.trim() ?? existing?.policy.scope) as AgentExposureScope | undefined;
+    if (!scope) {
+      throw new ScoutCliError("--scope is required (machine | owner | team | global).");
+    }
+
+    const workloadId = existing?.policy.workloadId
+      ?? (values["dry-run"]
+        ? "wl_00000000000000000000000000000000"
+        : resolveOrCreateAgentWorkloadId(agentId, deps.workloadOptions).workloadId);
+
+    const maxTaskTtlSeconds = values["max-ttl"] !== undefined
+      ? Number.parseInt(values["max-ttl"], 10)
+      : existing?.policy.maxTaskTtlSeconds;
+
+    const policy: AgentExposurePolicy = {
+      workloadId,
+      scope,
+      ...(values.team !== undefined ? { teamId: values.team.trim() } : existing?.policy.teamId && scope === "team" ? { teamId: existing.policy.teamId } : {}),
+      ...(values.owner !== undefined ? { ownerHandle: values.owner.trim() } : existing?.policy.ownerHandle ? { ownerHandle: existing.policy.ownerHandle } : {}),
+      ...(values.node !== undefined ? { node: values.node.trim() } : existing?.policy.node ? { node: existing.policy.node } : {}),
+      slug: (values.slug?.trim() || existing?.policy.slug || agentId.toLowerCase().replace(/[^a-z0-9._-]+/g, "-")),
+      cardVisibility: (values.card?.trim() as AgentCardVisibility | undefined)
+        ?? (values.scope ? defaultCardVisibilityForScope(scope) : existing?.policy.cardVisibility)
+        ?? defaultCardVisibilityForScope(scope),
+      posture: (values.posture?.trim() as AgentExecutionPosture | undefined)
+        ?? existing?.policy.posture
+        ?? "approve-on-effect",
+      offlineQueue: (values["offline-queue"]?.trim() as AgentOfflineQueueMode | undefined)
+        ?? (values.scope ? defaultOfflineQueueForScope(scope) : existing?.policy.offlineQueue)
+        ?? defaultOfflineQueueForScope(scope),
+      ...(values.issuer && values.issuer.length > 0
+        ? { allowedIssuers: values.issuer }
+        : existing?.policy.allowedIssuers ? { allowedIssuers: existing.policy.allowedIssuers } : {}),
+      ...(values.subject && values.subject.length > 0
+        ? { allowedSubjects: values.subject }
+        : existing?.policy.allowedSubjects ? { allowedSubjects: existing.policy.allowedSubjects } : {}),
+      ...(maxTaskTtlSeconds !== undefined ? { maxTaskTtlSeconds } : {}),
+    };
+
+    const validation = validateAgentExposurePolicy(policy);
+    if (!validation.valid) {
+      throw new ScoutCliError(`Invalid exposure policy: ${validation.errors.join("; ")}`);
+    }
+
+    const canonicalUrl = buildScopedA2AUrl(policy);
+    const workloadUrl = isEdgeRoutableScope(policy.scope)
+      ? buildCanonicalWorkloadA2AUrl(policy.workloadId)
+      : null;
+
+    if (values["dry-run"]) {
+      const preview = {
+        dryRun: true,
+        agentId,
+        policy,
+        canonicalUrl,
+        workloadUrl,
+        edgeSync: values["local-only"]
+          ? "skipped (--local-only)"
+          : isEdgeRoutableScope(policy.scope) ? "upsert" : "revoke",
+      };
+      ctx.output.writeValue(preview, () => [
+        `[dry-run] ${agentId} (${policy.workloadId})`,
+        `  scope:       ${policy.scope}`,
+        `  posture:     ${policy.posture}`,
+        `  card:        ${policy.cardVisibility}`,
+        `  queue:       ${policy.offlineQueue}`,
+        `  url:         ${canonicalUrl ?? "(machine-only)"}`,
+        ...(workloadUrl ? [`  workloadUrl: ${workloadUrl}`] : []),
+        `  edgeSync:    ${preview.edgeSync}`,
+      ].join("\n"));
+      return;
+    }
+
+    const saved = upsertA2AExposurePolicy(agentId, policy, {
+      ...deps.storeOptions,
+      now: deps.now,
+    });
+
+    let edgeResult: Record<string, unknown> | null = null;
+    if (!values["local-only"]) {
+      const endpoint = await resolveControlPlane(ctx, deps, values["control-url"]);
+      if (isEdgeRoutableScope(policy.scope)) {
+        const body: A2AAdminTargetUpsertRequest = {
+          agentId,
+          policy,
+          card: {
+            name: values.name?.trim() || agentId,
+            ...(values.description?.trim() ? { description: values.description.trim() } : {}),
+          },
+        };
+        edgeResult = await callControlApi(
+          endpoint,
+          "PUT",
+          a2aAdminTargetPath(policy.workloadId),
+          body,
+          fetchImpl,
+        );
+      } else {
+        edgeResult = await callControlApi(
+          endpoint,
+          "DELETE",
+          a2aAdminTargetPath(policy.workloadId),
+          undefined,
+          fetchImpl,
+        );
+      }
+    }
+
+    const output = {
+      agentId: saved.agentId,
+      policy: saved.policy,
+      canonicalUrl,
+      workloadUrl,
+      synced: !values["local-only"],
+      edge: edgeResult,
+    };
+    ctx.output.writeValue(output, () => [
+      `Exposed ${saved.agentId} (${saved.policy.workloadId})`,
+      `  scope:   ${saved.policy.scope} · posture: ${saved.policy.posture} · card: ${saved.policy.cardVisibility}`,
+      `  url:     ${canonicalUrl ?? "(machine-only)"}`,
+      ...(workloadUrl ? [`  opaque:  ${workloadUrl}`] : []),
+      `  edge:    ${values["local-only"] ? "local-only (not synced)" : "synced"}`,
+    ].join("\n"));
+    return;
+  }
+
+  if (sub === "revoke") {
+    const { values, positionals } = parseArgs({
+      args: subArgs,
+      allowPositionals: true,
+      options: {
+        "control-url": { type: "string" },
+        "local-only": { type: "boolean" },
+        "dry-run": { type: "boolean" },
+        help: { type: "boolean", short: "h" },
+      },
+    });
+    if (values.help || !positionals[0]) {
+      ctx.output.writeText("Usage: scout expose revoke <agent|wl_...> [--local-only] [--dry-run] [--json]");
+      return;
+    }
+    const target = resolveWorkloadIdForTargetArg(positionals[0], deps.storeOptions);
+    if (values["dry-run"]) {
+      ctx.output.writeValue({ dryRun: true, action: "revoke", ...target }, () =>
+        `[dry-run] Would revoke edge exposure for ${target.agentId ?? target.workloadId} (${target.workloadId}).`,
+      );
+      return;
+    }
+    let edge: Record<string, unknown> | null = null;
+    if (!values["local-only"]) {
+      const endpoint = await resolveControlPlane(ctx, deps, values["control-url"]);
+      edge = await callControlApi(endpoint, "DELETE", a2aAdminTargetPath(target.workloadId), undefined, fetchImpl);
+    }
+    if (target.agentId) {
+      removeA2AExposurePolicy(target.agentId, deps.storeOptions);
+    }
+    ctx.output.writeValue({ revoked: true, ...target, edge }, () =>
+      `Revoked A2A exposure for ${target.agentId ?? target.workloadId} (${target.workloadId}).`,
+    );
+    return;
+  }
+
+  if (sub === "grant" || sub === "ungrant") {
+    const { values, positionals } = parseArgs({
+      args: subArgs,
+      allowPositionals: true,
+      options: {
+        principal: { type: "string" },
+        actions: { type: "string" },
+        "expires-at": { type: "string" },
+        "control-url": { type: "string" },
+        "dry-run": { type: "boolean" },
+        help: { type: "boolean", short: "h" },
+      },
+    });
+    if (values.help || !positionals[0]) {
+      ctx.output.writeText(`Usage: scout expose ${sub} <agent|wl_...> --principal <id> ${sub === "grant" ? "[--actions discover,request,read-own] [--expires-at <iso>] " : ""}[--dry-run] [--json]`);
+      return;
+    }
+    const principalId = values.principal?.trim();
+    if (!principalId) throw new ScoutCliError("--principal <id> is required.");
+    const target = resolveWorkloadIdForTargetArg(positionals[0], deps.storeOptions);
+
+    if (sub === "grant") {
+      const payload: A2AAdminGrantUpsertRequest = {
+        principalId,
+        allowedActions: parseActionsCsv(values.actions),
+        ...(values["expires-at"] ? { expiresAt: values["expires-at"].trim() } : {}),
+      };
+      if (values["dry-run"]) {
+        ctx.output.writeValue({ dryRun: true, workloadId: target.workloadId, grant: payload }, () =>
+          `[dry-run] Would grant ${payload.allowedActions.join(",")} on ${target.workloadId} to ${principalId}.`,
+        );
+        return;
+      }
+      const endpoint = await resolveControlPlane(ctx, deps, values["control-url"]);
+      const res = await callControlApi(endpoint, "PUT", a2aAdminTargetGrantsPath(target.workloadId), payload, fetchImpl);
+      ctx.output.writeValue(res, () => `Granted ${payload.allowedActions.join(",")} on ${target.workloadId} to ${principalId}.`);
+      return;
+    }
+
+    if (values["dry-run"]) {
+      ctx.output.writeValue({ dryRun: true, workloadId: target.workloadId, revokePrincipal: principalId }, () =>
+        `[dry-run] Would revoke grant for ${principalId} on ${target.workloadId}.`,
+      );
+      return;
+    }
+    const endpoint = await resolveControlPlane(ctx, deps, values["control-url"]);
+    const res = await callControlApi(
+      endpoint,
+      "DELETE",
+      a2aAdminTargetGrantPrincipalPath(target.workloadId, principalId),
+      undefined,
+      fetchImpl,
+    );
+    ctx.output.writeValue(res, () => `Revoked grant for ${principalId} on ${target.workloadId}.`);
+    return;
+  }
+
+  if (sub === "team") {
+    const teamSub = subArgs[0];
+    const teamArgs = subArgs.slice(1);
+    if (!teamSub || teamSub === "--help" || teamSub === "-h") {
+      ctx.output.writeText(EXPOSE_USAGE);
+      return;
+    }
+    const { values, positionals } = parseArgs({
+      args: teamArgs,
+      allowPositionals: true,
+      options: {
+        name: { type: "string" },
+        principal: { type: "string" },
+        role: { type: "string" },
+        actions: { type: "string" },
+        "control-url": { type: "string" },
+        "dry-run": { type: "boolean" },
+      },
+    });
+    if (teamSub === "list") {
+      const endpoint = await resolveControlPlane(ctx, deps, values["control-url"]);
+      const res = await callControlApi<{ teams: Array<Record<string, unknown>> }>(
+        endpoint,
+        "GET",
+        A2A_ADMIN_TEAMS_PATH,
+        undefined,
+        fetchImpl,
+      );
+      ctx.output.writeValue(res, () => {
+        if (!res.teams?.length) return "No A2A teams configured.";
+        return res.teams.map((t) => `${String(t.teamId)}  (${String(t.displayName)})  members=${String(t.memberCount ?? 0)}`).join("\n");
+      });
+      return;
+    }
+    const teamId = positionals[0]?.trim();
+    if (!teamId) throw new ScoutCliError(`Usage: scout expose team ${teamSub} <team-slug> ...`);
+
+    if (teamSub === "create") {
+      const displayName = values.name?.trim() || teamId;
+      if (values["dry-run"]) {
+        ctx.output.writeValue({ dryRun: true, teamId, displayName }, () =>
+          `[dry-run] Would create/update A2A team '${teamId}' (${displayName}).`,
+        );
+        return;
+      }
+      const endpoint = await resolveControlPlane(ctx, deps, values["control-url"]);
+      const res = await callControlApi(endpoint, "PUT", a2aAdminTeamPath(teamId), { displayName }, fetchImpl);
+      ctx.output.writeValue(res, () => `Saved A2A team '${teamId}' (${displayName}).`);
+      return;
+    }
+    if (teamSub === "disable") {
+      if (values["dry-run"]) {
+        ctx.output.writeValue({ dryRun: true, teamId, action: "disable" }, () =>
+          `[dry-run] Would disable A2A team '${teamId}'.`,
+        );
+        return;
+      }
+      const endpoint = await resolveControlPlane(ctx, deps, values["control-url"]);
+      const res = await callControlApi(endpoint, "DELETE", a2aAdminTeamPath(teamId), undefined, fetchImpl);
+      ctx.output.writeValue(res, () => `Disabled A2A team '${teamId}'.`);
+      return;
+    }
+    if (teamSub === "add-member") {
+      const principalId = values.principal?.trim();
+      if (!principalId) throw new ScoutCliError("--principal <id> is required.");
+      const role = (values.role?.trim() || "member") as "owner" | "admin" | "member";
+      if (role !== "owner" && role !== "admin" && role !== "member") {
+        throw new ScoutCliError("--role must be one of: owner, admin, member");
+      }
+      const body: A2AAdminTeamMemberUpsertRequest = {
+        principalId,
+        role,
+        allowedActions: parseActionsCsv(values.actions),
+      };
+      if (values["dry-run"]) {
+        ctx.output.writeValue({ dryRun: true, teamId, member: body }, () =>
+          `[dry-run] Would add ${principalId} (${role}) to team '${teamId}'.`,
+        );
+        return;
+      }
+      const endpoint = await resolveControlPlane(ctx, deps, values["control-url"]);
+      const res = await callControlApi(endpoint, "PUT", a2aAdminTeamMembersPath(teamId), body, fetchImpl);
+      ctx.output.writeValue(res, () => `Added ${principalId} (${role}) to A2A team '${teamId}'.`);
+      return;
+    }
+    if (teamSub === "remove-member") {
+      const principalId = values.principal?.trim();
+      if (!principalId) throw new ScoutCliError("--principal <id> is required.");
+      if (values["dry-run"]) {
+        ctx.output.writeValue({ dryRun: true, teamId, removePrincipal: principalId }, () =>
+          `[dry-run] Would remove ${principalId} from A2A team '${teamId}'.`,
+        );
+        return;
+      }
+      const endpoint = await resolveControlPlane(ctx, deps, values["control-url"]);
+      const res = await callControlApi(
+        endpoint,
+        "DELETE",
+        a2aAdminTeamMemberPrincipalPath(teamId, principalId),
+        undefined,
+        fetchImpl,
+      );
+      ctx.output.writeValue(res, () => `Removed ${principalId} from A2A team '${teamId}'.`);
+      return;
+    }
+    throw new ScoutCliError(`Unknown team subcommand '${teamSub}'.`);
+  }
+
+  if (sub === "revoke-subject") {
+    const { values } = parseArgs({
+      args: subArgs,
+      options: {
+        issuer: { type: "string" },
+        subject: { type: "string" },
+        reason: { type: "string" },
+        "control-url": { type: "string" },
+        "dry-run": { type: "boolean" },
+        help: { type: "boolean", short: "h" },
+      },
+    });
+    if (values.help) {
+      ctx.output.writeText("Usage: scout expose revoke-subject --issuer <url> --subject <sub> [--reason <text>] [--dry-run] [--json]");
+      return;
+    }
+    const issuer = values.issuer?.trim();
+    const subject = values.subject?.trim();
+    if (!issuer || !subject) {
+      throw new ScoutCliError("--issuer <url> and --subject <sub> are required.");
+    }
+    const body: A2AAdminRevocationRequest = {
+      issuer,
+      subject,
+      ...(values.reason?.trim() ? { reason: values.reason.trim() } : {}),
+    };
+    if (values["dry-run"]) {
+      ctx.output.writeValue({ dryRun: true, revocation: body }, () =>
+        `[dry-run] Would revoke subject '${subject}' from issuer '${issuer}'.`,
+      );
+      return;
+    }
+    const endpoint = await resolveControlPlane(ctx, deps, values["control-url"]);
+    const res = await callControlApi(endpoint, "POST", A2A_ADMIN_REVOCATIONS_PATH, body, fetchImpl);
+    ctx.output.writeValue(res, () => `Revoked subject '${subject}' from issuer '${issuer}'.`);
+    return;
+  }
+
+  throw new ScoutCliError(`Unknown expose subcommand '${sub}'. Run 'scout expose --help' for usage.`);
+}

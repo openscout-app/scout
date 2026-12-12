@@ -7,6 +7,7 @@ export * from "./agent-roster.js";
 export * from "./provisional-agent-names.js";
 export * from "./a2a.js";
 export * from "./a2a-exposure.js";
+export * from "./a2a-delivery.js";
 export * from "./scout-agent-card.js";
 export * from "./relay-agent-card.js";
 export * from "./mesh.js";

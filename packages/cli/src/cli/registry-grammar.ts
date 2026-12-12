@@ -79,6 +79,21 @@ export const SCOUT_COMMAND_GRAMMAR: Record<string, ScoutCommandGrammar> = {
     "mint": node("--sub= --aud= --scope= --ttl= --issuer= --nickname= --hosted"),
     "verify": node("--aud= --iss= --jwks-file="),
   }),
+  "expose": node("--actions= --card= --control-url= --description= --dry-run --expires-at= --issuer= --local-only --max-ttl= --name= --node= --offline-queue= --owner= --posture= --principal= --reason= --remote --role= --scope= --slug= --subject= --team=", {
+    "list": node("--control-url= --remote"),
+    "set": node("--card= --control-url= --description= --dry-run --issuer= --local-only --max-ttl= --name= --node= --offline-queue= --owner= --posture= --scope= --slug= --subject= --team="),
+    "revoke": node("--control-url= --dry-run --local-only"),
+    "grant": node("--actions= --control-url= --dry-run --expires-at= --principal="),
+    "ungrant": node("--control-url= --dry-run --principal="),
+    "team": node("--actions= --control-url= --dry-run --name= --principal= --role=", {
+      "list": node("--control-url="),
+      "create": node("--control-url= --dry-run --name="),
+      "disable": node("--control-url= --dry-run"),
+      "add-member": node("--actions= --control-url= --dry-run --principal= --role="),
+      "remove-member": node("--control-url= --dry-run --principal="),
+    }),
+    "revoke-subject": node("--control-url= --dry-run --issuer= --reason= --subject="),
+  }),
   "wm": node("--display= --eval= --no-raise --region=", {
     "stage": node(),
     "run": node(),

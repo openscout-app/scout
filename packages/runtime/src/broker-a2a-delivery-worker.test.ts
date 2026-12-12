@@ -1,0 +1,308 @@
+import { describe, expect, test } from "bun:test";
+
+import {
+  A2A_BROKER_LEASE_PATH,
+  a2aBrokerTaskResultPath,
+  type A2ABrokerLeasedTask,
+  type AgentExposurePolicy,
+  type FlightRecord,
+  type InvocationRequest,
+} from "@openscout/protocol";
+
+import { createInMemoryControlRuntime } from "./broker.js";
+import { BrokerA2AService } from "./broker-a2a-service.js";
+import { resolveA2APostureExecution } from "./broker-a2a-posture.js";
+import { createBrokerA2ADeliveryWorker } from "./broker-a2a-delivery-worker.js";
+
+const WORKLOAD_ID = "wl_aaaaaaaaaaaaaaaa";
+
+function makeDeliveryFixture(options: {
+  policy: AgentExposurePolicy;
+  targetHarness?: "codex" | "claude";
+  completeWith?: { state: FlightRecord["state"]; summary: string; output?: string; error?: string };
+}) {
+  const runtime = createInMemoryControlRuntime();
+  runtime.upsertAgent({
+    id: "reviewer",
+    kind: "agent",
+    agentClass: "general",
+    displayName: "Reviewer",
+    handle: "reviewer",
+    capabilities: ["consult"],
+    wakePolicy: "on_demand",
+    authorityNodeId: "node-1",
+    metadata: { exposure: options.policy, harness: options.targetHarness ?? "codex" },
+  });
+
+  const knownInvocations = new Map<string, InvocationRequest>();
+  const recordedInvocations: InvocationRequest[] = [];
+  let seq = 0;
+
+  const a2aService = new BrokerA2AService({
+    nodeId: "node-1",
+    brokerUrl: "http://127.0.0.1:43110",
+    runtime,
+    knownInvocations,
+    activeInvocationTasks: { has: () => false },
+    createId: (prefix) => `${prefix}-${++seq}`,
+    acceptInvocation: async (invocation) => {
+      recordedInvocations.push(invocation);
+      knownInvocations.set(invocation.id, invocation);
+      const flight: FlightRecord = {
+        id: `flight-${seq}`,
+        invocationId: invocation.id,
+        requesterId: invocation.requesterId,
+        targetAgentId: invocation.targetAgentId,
+        state: "queued",
+        summary: "Queued",
+        startedAt: Date.now(),
+        metadata: { ...invocation.metadata },
+      };
+      runtime.upsertFlight(flight);
+      return flight;
+    },
+    dispatchInvocation: async (invocation) => {
+      const current = runtime.flightForInvocation(invocation.id);
+      if (!current) return;
+      const done = options.completeWith ?? { state: "completed", summary: "All checks look solid.", output: "LGTM!" };
+      runtime.upsertFlight({
+        ...current,
+        state: done.state,
+        summary: done.summary,
+        output: done.output,
+        error: done.error,
+        completedAt: Date.now(),
+      });
+    },
+    recordFlight: async (flight) => {
+      runtime.upsertFlight(flight);
+    },
+    exposurePolicyForAgent: (agentId) => (agentId === "reviewer" ? options.policy : null),
+    resolvePostureExecution: (posture, _agentId, ctx) =>
+      resolveA2APostureExecution(
+        posture,
+        {
+          targetHarness: options.targetHarness ?? "codex",
+          hasEnforcedSandbox: false,
+          hasGitWorkspace: true,
+          hasManagedPermissionHandler: false,
+        },
+        { inboundScope: ctx.inboundScope, workloadId: ctx.verifiedWorkloadId },
+      ),
+    loadRegisteredLocalAgentBindings: async () => [],
+  });
+
+  return { runtime, a2aService, recordedInvocations };
+}
+
+describe("BrokerA2ADeliveryWorker", () => {
+  test("does nothing and makes zero network requests when no agents are exposed", async () => {
+    const fetchCalls: string[] = [];
+    const { runtime, a2aService } = makeDeliveryFixture({
+      policy: {
+        workloadId: WORKLOAD_ID,
+        scope: "machine",
+        cardVisibility: "private",
+        posture: "read-only",
+        offlineQueue: "reject",
+      },
+    });
+    const worker = createBrokerA2ADeliveryWorker({
+      nodeId: "node-1",
+      brokerUrl: "http://127.0.0.1:43110",
+      hostCredential: async () => ({ token: "osbr_test", relayOrigin: "https://mcp.openscout.app" }),
+      listEdgeExposures: () => [],
+      a2aService,
+      getFlight: (id) => runtime.snapshot().flights[id],
+      fetch: (async (input: RequestInfo | URL) => {
+        fetchCalls.push(String(input));
+        return new Response("{}", { status: 200 });
+      }) as typeof fetch,
+    });
+
+    const outcome = await worker.pollOnce();
+    expect(outcome).toEqual({ leased: 0, completed: 0, rejected: 0 });
+    expect(fetchCalls).toEqual([]);
+  });
+
+  test("leases a team-scoped task, enforces read-only posture + untrusted fencing, and writes back output", async () => {
+    const policy: AgentExposurePolicy = {
+      workloadId: WORKLOAD_ID,
+      scope: "team",
+      teamId: "acme",
+      slug: "reviewer",
+      cardVisibility: "members",
+      posture: "read-only",
+      offlineQueue: "hub",
+    };
+    const { runtime, a2aService, recordedInvocations } = makeDeliveryFixture({
+      policy,
+      targetHarness: "codex",
+    });
+
+    const leasedTask: A2ABrokerLeasedTask = {
+      taskId: "flt_edge_1",
+      workloadId: WORKLOAD_ID,
+      contextId: "ctx_1",
+      callerPrincipalId: "wag:https://id.openscout.app/m/acme:alice",
+      issuer: "https://id.openscout.app/m/acme",
+      subject: "alice",
+      scope: "team",
+      teamId: "acme",
+      posture: "read-only",
+      messageId: "msg_1",
+      text: "Review PR #42",
+      untrustedExternalContent: true,
+      leaseToken: "lease_secret_1",
+      leaseExpiresAt: new Date(Date.now() + 60_000).toISOString(),
+      attemptCount: 1,
+      state: "TASK_STATE_WORKING",
+      createdAt: new Date().toISOString(),
+      expiresAt: new Date(Date.now() + 3600_000).toISOString(),
+    };
+
+    const resultSubmissions: Array<{ url: string; auth: string | null; body: Record<string, unknown> }> = [];
+    const worker = createBrokerA2ADeliveryWorker({
+      nodeId: "node-1",
+      brokerUrl: "http://127.0.0.1:43110",
+      hostCredential: async () => ({ token: "osbr_host_token", relayOrigin: "https://mcp.openscout.app" }),
+      listEdgeExposures: () => [{ agentId: "reviewer", policy, updatedAt: new Date().toISOString() }],
+      a2aService,
+      getFlight: (id) => runtime.snapshot().flights[id],
+      flightPollMs: 25,
+      fetch: (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const headers = new Headers(init?.headers);
+        if (url.endsWith(A2A_BROKER_LEASE_PATH)) {
+          expect(headers.get("authorization")).toBe("Bearer osbr_host_token");
+          return Response.json({ tasks: [leasedTask], serverTime: new Date().toISOString() });
+        }
+        if (url.endsWith(a2aBrokerTaskResultPath("flt_edge_1"))) {
+          resultSubmissions.push({
+            url,
+            auth: headers.get("authorization"),
+            body: JSON.parse(String(init?.body)) as Record<string, unknown>,
+          });
+          return Response.json({ ok: true, taskId: "flt_edge_1", state: "TASK_STATE_COMPLETED", updatedAt: new Date().toISOString() });
+        }
+        return new Response("not found", { status: 404 });
+      }) as typeof fetch,
+    });
+
+    const outcome = await worker.pollOnce();
+    expect(outcome).toEqual({ leased: 1, completed: 1, rejected: 0 });
+
+    // Verified execution constraints + untrusted boundary fencing applied locally
+    expect(recordedInvocations).toHaveLength(1);
+    expect(recordedInvocations[0]?.execution?.permissionProfile).toBe("observe");
+    expect(recordedInvocations[0]?.execution?.session).toBe("new");
+    expect(recordedInvocations[0]?.execution?.executionMode).toBe("workload");
+    expect(recordedInvocations[0]?.metadata?.untrustedExternalContent).toBe(true);
+    expect(recordedInvocations[0]?.metadata?.a2aEdgeTaskId).toBe("flt_edge_1");
+    expect(recordedInvocations[0]?.task).toContain("<<<OPENSCOUT_UNTRUSTED_A2A_INPUT>>>");
+    expect(recordedInvocations[0]?.task).toContain("Review PR #42");
+
+    // Verified result writeback to edge
+    expect(resultSubmissions).toHaveLength(1);
+    expect(resultSubmissions[0]?.auth).toBe("Bearer osbr_host_token");
+    expect(resultSubmissions[0]?.body.leaseToken).toBe("lease_secret_1");
+    expect(resultSubmissions[0]?.body.state).toBe("TASK_STATE_COMPLETED");
+    expect(resultSubmissions[0]?.body.outputText).toBe("LGTM!");
+  });
+
+  test("rejects task fail-closed when posture cannot be enforced or local policy drifted", async () => {
+    const policy: AgentExposurePolicy = {
+      workloadId: WORKLOAD_ID,
+      scope: "team",
+      teamId: "acme",
+      slug: "reviewer",
+      cardVisibility: "members",
+      posture: "read-only",
+      offlineQueue: "hub",
+    };
+    // Claude without native read-only enforcement -> must fail closed!
+    const { runtime, a2aService, recordedInvocations } = makeDeliveryFixture({
+      policy,
+      targetHarness: "claude",
+    });
+
+    const leasedTask: A2ABrokerLeasedTask = {
+      taskId: "flt_edge_reject",
+      workloadId: WORKLOAD_ID,
+      contextId: "ctx_2",
+      callerPrincipalId: "wag:https://id.openscout.app/m/acme:bob",
+      issuer: "https://id.openscout.app/m/acme",
+      subject: "bob",
+      scope: "team",
+      teamId: "acme",
+      posture: "read-only",
+      messageId: "msg_2",
+      text: "Check files",
+      untrustedExternalContent: true,
+      leaseToken: "lease_secret_2",
+      leaseExpiresAt: new Date(Date.now() + 60_000).toISOString(),
+      attemptCount: 1,
+      state: "TASK_STATE_WORKING",
+      createdAt: new Date().toISOString(),
+      expiresAt: new Date(Date.now() + 3600_000).toISOString(),
+    };
+
+    const resultSubmissions: Array<Record<string, unknown>> = [];
+    const worker = createBrokerA2ADeliveryWorker({
+      nodeId: "node-1",
+      brokerUrl: "http://127.0.0.1:43110",
+      hostCredential: async () => ({ token: "osbr_host_token", relayOrigin: "https://mcp.openscout.app" }),
+      listEdgeExposures: () => [{ agentId: "reviewer", policy, updatedAt: new Date().toISOString() }],
+      a2aService,
+      getFlight: (id) => runtime.snapshot().flights[id],
+      fetch: (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url.endsWith(A2A_BROKER_LEASE_PATH)) {
+          return Response.json({ tasks: [leasedTask], serverTime: new Date().toISOString() });
+        }
+        if (url.endsWith(a2aBrokerTaskResultPath("flt_edge_reject"))) {
+          resultSubmissions.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
+          return Response.json({ ok: true, taskId: "flt_edge_reject", state: "TASK_STATE_REJECTED", updatedAt: new Date().toISOString() });
+        }
+        return new Response("not found", { status: 404 });
+      }) as typeof fetch,
+    });
+
+    const outcome = await worker.pollOnce();
+    expect(outcome).toEqual({ leased: 1, completed: 0, rejected: 1 });
+    expect(recordedInvocations).toHaveLength(0);
+    expect(resultSubmissions[0]?.state).toBe("TASK_STATE_REJECTED");
+    expect(String(resultSubmissions[0]?.errorMessage)).toContain("read-only");
+  });
+
+  test("refuses to send host credential to an origin outside its bridge issuer audience", async () => {
+    const policy: AgentExposurePolicy = {
+      workloadId: WORKLOAD_ID,
+      scope: "owner",
+      ownerHandle: "alice",
+      slug: "reviewer",
+      cardVisibility: "private",
+      posture: "auto",
+      offlineQueue: "hub",
+    };
+    const { runtime, a2aService } = makeDeliveryFixture({ policy });
+    let fetched = false;
+    const worker = createBrokerA2ADeliveryWorker({
+      nodeId: "node-1",
+      brokerUrl: "http://127.0.0.1:43110",
+      controlOrigin: "https://evil.example.com",
+      hostCredential: async () => ({ token: "osbr_host_token", relayOrigin: "https://mcp.openscout.app" }),
+      listEdgeExposures: () => [{ agentId: "reviewer", policy, updatedAt: new Date().toISOString() }],
+      a2aService,
+      getFlight: (id) => runtime.snapshot().flights[id],
+      fetch: (async () => {
+        fetched = true;
+        return new Response("{}", { status: 200 });
+      }) as typeof fetch,
+    });
+
+    const outcome = await worker.pollOnce();
+    expect(outcome).toEqual({ leased: 0, completed: 0, rejected: 0 });
+    expect(fetched).toBe(false);
+  });
+});
