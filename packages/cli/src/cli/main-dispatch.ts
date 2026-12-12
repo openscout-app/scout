@@ -157,7 +157,7 @@ async function main() {
     }
   }
   if (!registration) {
-    if (commandArgs.includes("--help") || commandArgs.includes("-h")) {
+    if (hasHelpFlagBeforeSeparator(commandArgs)) {
       throw new ScoutCliError(unknownScoutCommandMessage(command, SCOUT_APP_VERSION));
     }
     // Never turn harness hook invocations or hook verbs into implicit asks:
@@ -201,13 +201,21 @@ async function main() {
   await exitAfterCompletedCommand(resolvedCommand, commandArgs);
 }
 
+function hasHelpFlagBeforeSeparator(args: readonly string[]): boolean {
+  for (const arg of args) {
+    if (arg === "--") return false;
+    if (arg === "--help" || arg === "-h") return true;
+  }
+  return false;
+}
+
 /**
  * A person's own terminal signs with the instance's setup key, in memory only
  * (see operator-terminal-attribution.ts for who counts and which commands never do).
  * Every command claims the operator only on a request that key signs.
  */
 async function adoptOperatorTerminalKeyFor(command: string, args: string[], env: NodeJS.ProcessEnv): Promise<void> {
-  if (args.includes("--help") || args.includes("-h")) return;
+  if (hasHelpFlagBeforeSeparator(args)) return;
   const { adoptOperatorTerminalKey, installUnsignedOperatorClaimPolicy } = await import("./operator-terminal-attribution.ts");
   installUnsignedOperatorClaimPolicy(env);
   await adoptOperatorTerminalKey(command, {

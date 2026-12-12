@@ -62,6 +62,10 @@ function printUsage(): never {
 }
 
 export async function runConfigCommand(context: ScoutCommandContext, args: string[]): Promise<void> {
+  if (args.some((arg) => arg === "--help" || arg === "-h")) {
+    context.output.writeText(formatUserConfigUsageLines().join("\n"));
+    return;
+  }
   const [subcommand, id, ...rest] = args;
 
   if (subcommand === "agent-names") {

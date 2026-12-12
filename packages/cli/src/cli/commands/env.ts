@@ -121,7 +121,21 @@ function renderScoutEnvReport(report: ScoutEnvReport): string {
   ].join("\n");
 }
 
+export const ENV_HELP = [
+  "Usage: scout env [--context-root <path>] [--json]",
+  "",
+  "Show resolved Scout executable, agent identity, workspace root, and broker URL.",
+  "",
+  "Flags:",
+  "  --context-root <path>  Resolve project and identity from this directory",
+  "  --json                 Emit structured JSON",
+].join("\n");
+
 export async function runEnvCommand(context: ScoutCommandContext, args: string[]): Promise<void> {
+  if (args.some((arg) => arg === "--help" || arg === "-h")) {
+    context.output.writeText(ENV_HELP);
+    return;
+  }
   const options = parseContextRootCommandOptions("env", args, defaultScoutContextDirectory(context));
   const report = await loadScoutEnvReport(context, options.currentDirectory);
   context.output.writeValue(report, renderScoutEnvReport);
