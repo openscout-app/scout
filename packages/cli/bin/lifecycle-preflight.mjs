@@ -66,20 +66,31 @@ export function parseScoutArgv(argv) {
   let helpRequested = false;
   let versionRequested = false;
   let outputMode = "plain";
+  let literal = false;
   const args = [];
 
   for (const token of argv) {
-    if (token === "--json") {
+    if (!literal && token === "--") {
+      literal = true;
+      if (command !== null) {
+        args.push(token);
+      } else {
+        command = token;
+      }
+      continue;
+    }
+
+    if (!literal && token === "--json") {
       outputMode = "json";
       continue;
     }
 
-    if (command === null && (token === "--help" || token === "-h" || token === "help")) {
+    if (!literal && command === null && (token === "--help" || token === "-h" || token === "help")) {
       helpRequested = true;
       continue;
     }
 
-    if (command === null && (token === "--version" || token === "-v" || token === "-V" || token === "version")) {
+    if (!literal && command === null && (token === "--version" || token === "-v" || token === "-V" || token === "version")) {
       versionRequested = true;
       continue;
     }

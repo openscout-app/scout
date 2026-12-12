@@ -56,29 +56,38 @@ async function runWorktreeDiff(context: ScoutCommandContext, args: string[]): Pr
   let targetPath: string | undefined;
   const files: string[] = [];
   let raw = false;
+  let literal = false;
 
   for (let index = 0; index < args.length; index += 1) {
     const arg = args[index] ?? "";
-    if (arg === "--help" || arg === "-h") {
-      context.output.writeText(DIFF_HELP);
-      return;
-    }
-    if (arg === "--raw") {
-      raw = true;
+    if (!literal && arg === "--") {
+      literal = true;
       continue;
     }
-    if (arg === "--file") {
-      const value = args[++index];
-      if (!value) throw new ScoutCliError("--file needs a path");
-      files.push(value);
-      continue;
+    if (!literal) {
+      if (arg === "--help" || arg === "-h") {
+        context.output.writeText(DIFF_HELP);
+        return;
+      }
+      if (arg === "--raw") {
+        raw = true;
+        continue;
+      }
+      if (arg === "--file") {
+        const value = args[++index];
+        if (!value || value === "--") throw new ScoutCliError("--file needs a path");
+        files.push(value);
+        continue;
+      }
+      if (arg.startsWith("--file=")) {
+        const value = arg.slice("--file=".length);
+        if (!value) throw new ScoutCliError("--file needs a path");
+        files.push(value);
+        continue;
+      }
+      if (arg.startsWith("--")) throw new ScoutCliError(`unknown option for diff worktree: ${arg}`);
     }
-    if (arg.startsWith("--file=")) {
-      files.push(arg.slice("--file=".length));
-      continue;
-    }
-    if (arg.startsWith("--")) throw new ScoutCliError(`unknown option for diff worktree: ${arg}`);
-    if (targetPath) throw new ScoutCliError(`unexpected extra path: ${arg}`);
+    if (targetPath !== undefined) throw new ScoutCliError(`unexpected extra path: ${arg}`);
     targetPath = arg;
   }
 
@@ -93,30 +102,38 @@ async function runSessionDiff(context: ScoutCommandContext, args: string[]): Pro
   const selector: string[] = [];
   let include: "changed" | "all" = "changed";
   let raw = false;
+  let literal = false;
 
   for (let index = 0; index < args.length; index += 1) {
     const arg = args[index] ?? "";
-    if (arg === "--help" || arg === "-h") {
-      context.output.writeText(DIFF_HELP);
-      return;
-    }
-    if (arg === "--raw") {
-      raw = true;
+    if (!literal && arg === "--") {
+      literal = true;
+      selector.push(arg);
       continue;
     }
-    if (arg === "--all" || arg === "--touched") {
-      include = "all";
-      continue;
-    }
-    if (arg === "--changed") {
-      include = "changed";
-      continue;
-    }
-    if (arg === "--node" || arg === "--harness") {
-      const value = args[++index];
-      if (!value || value.startsWith("--")) throw new ScoutCliError(`${arg} needs a value`);
-      selector.push(arg, value);
-      continue;
+    if (!literal) {
+      if (arg === "--help" || arg === "-h") {
+        context.output.writeText(DIFF_HELP);
+        return;
+      }
+      if (arg === "--raw") {
+        raw = true;
+        continue;
+      }
+      if (arg === "--all" || arg === "--touched") {
+        include = "all";
+        continue;
+      }
+      if (arg === "--changed") {
+        include = "changed";
+        continue;
+      }
+      if (arg === "--node" || arg === "--harness") {
+        const value = args[++index];
+        if (!value || value.startsWith("--")) throw new ScoutCliError(`${arg} needs a value`);
+        selector.push(arg, value);
+        continue;
+      }
     }
     selector.push(arg);
   }

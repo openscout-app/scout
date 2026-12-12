@@ -43,8 +43,9 @@ test("default help leads with core verbs and keeps internal tools in --detail", 
   expect(help.indexOf("  status")).toBeLessThan(help.indexOf("  doctor"));
   expect(help).toContain("  search");
   expect(help).toContain("  radar");
-  expect(help).toContain("peek");
-  expect(help).toContain("hosts");
+  expect(help).toContain("scout peek");
+  expect(help).toContain("scout latest");
+  expect(help).toContain("scout hosts");
   expect(help).toContain("  show");
   expect(help).toContain("  mcp");
   expect(help).toContain("Domains (scout <domain> --help):");

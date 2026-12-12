@@ -70,14 +70,21 @@ const RUNTIME_ERROR_HINTS: Record<string, string> = {
   session_not_observed: "use the native session identity from `scout radar --all --json` on the target host",
   session_lookup_incomplete: "a harness scan is incomplete, so this ref can't be proven unique; pass --node and --harness with the session id",
   session_inventory_unavailable: "inspect source coverage with `scout radar --all --json` on the target host",
+  repo_diff_unavailable: "the runtime could not compute a repo diff for this path (path may not be a readable Git worktree, or the native repo-diff service is unavailable on this host); try `git status` or `git diff` directly",
+  repo_diff_busy: "the runtime repo-diff service is busy; retry in a moment or run `git diff` directly",
 };
 
 /** Only explicit tuples can establish identity while link domains are incomplete. */
 export function parseObservedSessionSelector(args: string[]): ObservedSessionIdentity {
   let nativeSessionId: string | undefined, nodeId: string | undefined, harness: string | undefined;
+  let literal = false;
   for (let index = 0; index < args.length; index++) {
     const arg = args[index]!;
-    if (arg === "--node" || arg === "--harness") {
+    if (!literal && arg === "--") {
+      literal = true;
+      continue;
+    }
+    if (!literal && (arg === "--node" || arg === "--harness")) {
       const value = args[++index];
       if (!value || value.startsWith("--")) throw new ScoutCliError(`${arg} needs a value`);
       if (arg === "--node") {
@@ -87,7 +94,7 @@ export function parseObservedSessionSelector(args: string[]): ObservedSessionIde
         if (harness !== undefined) throw new ScoutCliError("--harness may appear only once");
         harness = value;
       }
-    } else if (arg.startsWith("-")) throw new ScoutCliError(`unknown session selector option: ${arg}`);
+    } else if (!literal && arg.startsWith("-")) throw new ScoutCliError(`unknown session selector option: ${arg}`);
     else if (nativeSessionId !== undefined) throw new ScoutCliError(`unexpected extra session id: ${arg}`);
     else nativeSessionId = arg;
   }

@@ -5,6 +5,7 @@ import { describe, expect, test } from "bun:test";
 import type { ObservedSessionMaterials } from "@openscout/protocol";
 import { createScoutCommandContext } from "./context.ts";
 import { parseScoutArgv } from "./argv.ts";
+import { runScoutDiscovery } from "./discovery.ts";
 import { parseObservedSessionSelector, readScoutRuntimeJson } from "./runtime-read.ts";
 import { runDiffCommand } from "./commands/diff.ts";
 import { runSessionCommand } from "./commands/session.ts";
@@ -90,8 +91,73 @@ describe("runtime read consumers without web", () => {
       await expect(runSessionCommand(context, ["touched", ...tuple])).rejects.toThrow(`HTTP ${status} session_materials_identity_unverified`); expect(lines).toEqual([]); expect(paths).toHaveLength(1);
     }, () => Response.json({ error: "session_materials_identity_unverified" }, { status }));
   });
-  test("unknown worktree or unavailable diff remains a failure", async () => {
-    await fixture(async ({ context, lines }) => { await expect(runDiffCommand(context, ["worktree"])).rejects.toThrow("HTTP 503 repo_diff_unavailable"); expect(lines).toEqual([]); }, () => Response.json({ error: "repo_diff_unavailable" }, { status: 503 }));
+  test("unknown worktree, unavailable diff, and busy diff remain failures with actionable hints", async () => {
+    await fixture(async ({ context, lines }) => {
+      await expect(runDiffCommand(context, ["worktree"])).rejects.toThrow("HTTP 503 repo_diff_unavailable");
+      await expect(runDiffCommand(context, ["worktree"])).rejects.toThrow("git status");
+      expect(lines).toEqual([]);
+    }, () => Response.json({ error: "repo_diff_unavailable" }, { status: 503 }));
+    await fixture(async ({ context, lines }) => {
+      await expect(runDiffCommand(context, ["worktree"])).rejects.toThrow("HTTP 503 repo_diff_busy");
+      await expect(runDiffCommand(context, ["worktree"])).rejects.toThrow("git diff");
+      expect(lines).toEqual([]);
+    }, () => Response.json({ error: "repo_diff_busy", retryable: true }, { status: 503 }));
+  });
+  test("parseScoutArgv and diff respect -- separator, literal filenames, repeated separators, and empty paths", async () => {
+    expect(parseScoutArgv(["diff", "worktree", "--", "--json"])).toMatchObject({
+      command: "diff",
+      args: ["worktree", "--", "--json"],
+      outputMode: "plain",
+    });
+    expect(parseScoutArgv(["--json", "diff", "worktree", "--", "--json"])).toMatchObject({
+      command: "diff",
+      args: ["worktree", "--", "--json"],
+      outputMode: "json",
+    });
+    const discoveryWrites: string[] = [];
+    expect(await runScoutDiscovery(["diff", "worktree", "--file", "--help", "--json"], "test", {}, (s) => discoveryWrites.push(s))).toBe(false);
+    expect(await runScoutDiscovery(["diff", "worktree", "--file", "-h", "--json"], "test", {}, (s) => discoveryWrites.push(s))).toBe(false);
+    expect(discoveryWrites).toEqual([]);
+    expect(await runScoutDiscovery(["diff", "worktree", "--help", "--json"], "test", {}, (s) => discoveryWrites.push(s))).toBe(true);
+    expect(JSON.parse(discoveryWrites[0]!)).toMatchObject({ path: ["diff", "worktree"] });
+    // Unrelated flags alongside a real --help --json must remain in discovery (rejecting invalid help path) rather than falling through to execution.
+    await expect(runScoutDiscovery(["diff", "worktree", "--help", "--json", "--verbose"], "test", {}, () => {})).rejects.toThrow("unknown subcommand");
+    await expect(runScoutDiscovery(["unknown-ext", "--help", "--json", "--verbose"], "test", {}, () => {})).rejects.toThrow();
+    // Object.prototype property names as positional args must never crash discovery or grammar lookup.
+    expect(await runScoutDiscovery(["search", "constructor", "--json"], "test", {}, () => {})).toBe(false);
+    expect(await runScoutDiscovery(["search", "toString", "--json"], "test", {}, () => {})).toBe(false);
+    await expect(runScoutDiscovery(["search", "constructor", "--help", "--json"], "test", {}, () => {})).rejects.toThrow("unknown subcommand");
+    expect(parseObservedSessionSelector(["--node", "node-a", "--harness", "codex", "--", "--help"])).toEqual({
+      nodeId: "node-a",
+      harness: "codex",
+      nativeSessionId: "--help",
+    });
+    expect(parseObservedSessionSelector(["--node", "node-a", "--harness", "codex", "--", "--"])).toEqual({
+      nodeId: "node-a",
+      harness: "codex",
+      nativeSessionId: "--",
+    });
+    await fixture(async ({ context, paths }) => {
+      await runDiffCommand(context, ["worktree", "--", "--help"]);
+      await runDiffCommand(context, ["worktree", "--", "--"]);
+      await runDiffCommand(context, ["worktree", "--file", "--help", "--file", "-h"]);
+      expect(paths).toHaveLength(3);
+      expect(paths[0]!.searchParams.get("path")).toContain("--help");
+      expect(paths[1]!.searchParams.get("path")).toMatch(/\/--$/);
+      expect(paths[2]!.searchParams.getAll("file")).toEqual(["--help", "-h"]);
+      await expect(runDiffCommand(context, ["worktree", "--file", "--", "--raw"])).rejects.toThrow("--file needs a path");
+      await expect(runDiffCommand(context, ["worktree", "--", "", "another"])).rejects.toThrow("unexpected extra path");
+    }, () => Response.json({ worktreePath: "/repo/--help", layers: [] }));
+    await fixture(async ({ context, paths }) => {
+      await runDiffCommand(context, ["session", "--node", "node-a", "--harness", "codex", "--", "--help"]);
+      expect(paths).toHaveLength(1);
+      expect(paths[0]!.searchParams.get("nativeSessionId")).toBe("--help");
+    }, () => Response.json({
+      ...materials,
+      identity: { nodeId: "node-a", harness: "codex", nativeSessionId: "--help" },
+      files: [],
+      counts: { files: 0, changedFiles: 0, readFiles: 0 },
+    }));
   });
   test("an explicit unavailable broker never falls back to a local data source", async () => {
     const context = createScoutCommandContext({ env: { OPENSCOUT_BROKER_URL: "http://127.0.0.1:1" }, stdout() {} });

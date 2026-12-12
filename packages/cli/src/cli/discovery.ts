@@ -1,9 +1,33 @@
 import { extractInstanceFlag } from "../../bin/lifecycle-preflight.mjs";
 import { scoutDiscoveryEnv } from "./discovery-env.ts";
-import { scoutCommandHelp } from "./command-help.ts";
+import { scoutBuiltinValueFlags, scoutCommandHelp } from "./command-help.ts";
 import { renderScoutHelp } from "./help.ts";
 import { renderScoutCompletion, scoutCompletionCandidates } from "./completion.ts";
 import { hasFlagBeforeSeparator, hasHelpFlagBeforeSeparator } from "./help-flag.ts";
+
+function hasUnconsumedHelpFlag(headArgv: readonly string[], start: number): boolean {
+  if (!headArgv.some((arg) => arg === "--help" || arg === "-h")) {
+    return false;
+  }
+  if (headArgv.slice(0, start).some((arg) => arg === "--help" || arg === "-h")) {
+    return true;
+  }
+  const cmdPath: string[] = [];
+  let cursor = start;
+  while (cursor < headArgv.length && !headArgv[cursor]!.startsWith("-")) {
+    cmdPath.push(headArgv[cursor]!);
+    cursor += 1;
+  }
+  const valueFlags = scoutBuiltinValueFlags(cmdPath);
+  for (let i = start; i < headArgv.length; i += 1) {
+    const token = headArgv[i]!;
+    if (token === "--help" || token === "-h") return true;
+    if (valueFlags.has(token)) {
+      i += 1;
+    }
+  }
+  return false;
+}
 
 /** Run before service imports, instance selection, local settings or maintenance. */
 export async function runScoutDiscovery(argv: string[], version: string, env = process.env, write = (s: string) => console.log(s)): Promise<boolean> {
@@ -37,7 +61,7 @@ export async function runScoutDiscovery(argv: string[], version: string, env = p
     }
     return true;
   }
-  if (command === "help" || (json && hasHelpFlagBeforeSeparator(argv))) {
+  if (command === "help" || (json && hasUnconsumedHelpFlag(headArgv, start))) {
     env = scoutDiscoveryEnv(env, extracted.instance);
     const path = headArgv.slice(command === "help" ? start + 1 : start).filter(arg => !["--json", "--help", "-h", "--detail"].includes(arg));
     if (path[0] === "--version" || path[0] === "-v" || path[0] === "-V") path[0] = "version";
