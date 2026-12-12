@@ -1839,6 +1839,13 @@ test("the flight list returns unfinished flights from peek and never scans a sna
   const listed = await requestRouter(h, "GET", "/v1/flights?active=1");
   expect(listed.response.status).toBe(200);
   expect((listed.body as { flights: Array<{ id: string }> }).flights.map(item => item.id).sort()).toEqual(["queued", "running", "waiting"]);
+  const byRequester = await requestRouter(h, "GET", "/v1/flights?requesterId=operator&limit=3");
+  expect(byRequester.response.status).toBe(200);
+  expect((byRequester.body as { flights: Array<{ id: string }>; totalMatched: number }).totalMatched).toBe(5);
+  expect((byRequester.body as { flights: Array<{ id: string }> }).flights).toHaveLength(3);
+  const byOther = await requestRouter(h, "GET", "/v1/flights?requesterId=nobody");
+  expect(byOther.response.status).toBe(200);
+  expect(byOther.body).toEqual({ flights: [], totalMatched: 0 });
   // Only the bounded list is served; history is read one flight at a time.
   expect((await requestRouter(h, "GET", "/v1/flights")).response.status).toBe(400);
   h.deps.runtime.peek = () => ({ endpoints: {} });

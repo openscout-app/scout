@@ -192,9 +192,10 @@ async function connectTestServer(options: {
   watchStorePath?: string;
   senderId?: string;
   flights?: ScoutFlightRecord[];
-  listFlightsImpl?: () => Promise<ScoutFlightRecord[]>;
+  listFlightsImpl?: (filter?: { requesterSessionId?: string; requesterId?: string; limit?: number }) => Promise<{ flights: ScoutFlightRecord[]; totalMatched?: number }>;
   getFlightImpl?: (flightId: string) => Promise<ScoutFlightRecord | null>;
   searchAgentsDelayMs?: number;
+  onSearchAgentsBrokerUrl?: (brokerUrl: string | undefined) => void;
   addressServiceDeps?: AddressQueryServiceDeps;
   onRefreshRequested?: () => void;
   onMeshOverviewCalled?: () => void;
@@ -234,17 +235,30 @@ async function connectTestServer(options: {
         options.onCrewSummaryCalled?.();
         throw new Error("loadCrewSummary must never be called from scout_query");
       },
-      searchAgents: async () => {
+      searchAgents: async (input) => {
+        options.onSearchAgentsBrokerUrl?.(input.brokerUrl);
         if (options.searchAgentsDelayMs) {
           await new Promise((resolve) => setTimeout(resolve, options.searchAgentsDelayMs));
         }
         return [
           {
-            id: "codex-reviewer",
             agentId: "codex-reviewer",
             label: "Codex Reviewer",
+            defaultLabel: "Codex Reviewer",
+            displayName: "Codex Reviewer",
             handle: "@codex-reviewer",
+            selector: "@codex-reviewer",
+            defaultSelector: "@codex-reviewer",
             state: "idle",
+            registrationKind: "broker",
+            routable: true,
+            harness: "codex",
+            model: "gpt-6.3-astra",
+            workspace: "scout",
+            node: "node-local",
+            projectRoot: "/secret/project/root",
+            transport: "codex_app_server",
+            sessionId: "secret-session-id",
           } as any,
         ];
       },
@@ -253,8 +267,20 @@ async function connectTestServer(options: {
         options.getFlightImpl
           ? options.getFlightImpl(flightId)
           : flights.find((f) => f.id === flightId) ?? null,
-      listFlights: async () =>
-        options.listFlightsImpl ? options.listFlightsImpl() : flights,
+      listFlights: async (_brokerUrl, filter) => {
+        if (options.listFlightsImpl) return options.listFlightsImpl(filter);
+        const filtered = flights.filter((f) => {
+          if (filter?.requesterSessionId) {
+            const reqSession = typeof f.metadata?.requesterSessionId === "string" ? f.metadata.requesterSessionId : "";
+            return reqSession === filter.requesterSessionId;
+          }
+          if (filter?.requesterId) {
+            return f.requesterId === filter.requesterId;
+          }
+          return false;
+        });
+        return { flights: filtered, totalMatched: filtered.length };
+      },
       readProviderUsage: async (readOpts) => {
         if (readOpts.refresh) options.onRefreshRequested?.();
         return makeUsageReport(claudeRem, codexRem);
@@ -460,13 +486,15 @@ describe("providers and scout_query MCP tools", () => {
     }
   });
 
-  test("scout_query agents and whoami return local candidates without triggering mesh or crew remote lookups", async () => {
+  test("scout_query agents and whoami return local candidates with exact projected fields and per-request brokerUrl without mesh or crew lookups", async () => {
     let meshCalls = 0;
     let crewCalls = 0;
+    let seenBrokerUrl: string | undefined;
     const harness = await connectTestServer({
       profile: "query",
       onMeshOverviewCalled: () => { meshCalls += 1; },
       onCrewSummaryCalled: () => { crewCalls += 1; },
+      onSearchAgentsBrokerUrl: (url) => { seenBrokerUrl = url; },
     });
     try {
       const res = await harness.client.callTool({
@@ -482,17 +510,31 @@ describe("providers and scout_query MCP tools", () => {
       expect(res.isError).not.toBe(true);
       expect(meshCalls).toBe(0);
       expect(crewCalls).toBe(0);
+      expect(seenBrokerUrl).toBe("http://127.0.0.1:43110");
       const val = (res.structuredContent as {
         value: {
           me: { defaultSenderId: string; explicitAgentId: string | null; explicitSessionId: string | null };
-          found: { total: number; candidates: Array<{ agentId: string }> };
+          found: { total: number; candidates: Array<Record<string, unknown>> };
         };
       }).value;
       expect(val.me.defaultSenderId).toBe("test-agent");
       expect(val.me.explicitAgentId).toBe("test-agent");
       expect(val.me.explicitSessionId).toBe("sess-test-1");
       expect(val.found.total).toBe(1);
-      expect(val.found.candidates[0]?.agentId).toBe("codex-reviewer");
+      expect(val.found.candidates[0]).toEqual({
+        agentId: "codex-reviewer",
+        label: "Codex Reviewer",
+        displayName: "Codex Reviewer",
+        handle: "@codex-reviewer",
+        selector: "@codex-reviewer",
+        state: "idle",
+        registrationKind: "broker",
+        routable: true,
+        harness: "codex",
+        model: "gpt-6.3-astra",
+        workspace: "scout",
+        node: "node-local",
+      });
     } finally {
       await harness.close();
     }
@@ -644,6 +686,18 @@ describe("providers and scout_query MCP tools", () => {
         summary: "SECRET OWN SUMMARY BODY",
         output: "SECRET OWN OUTPUT BODY",
         labels: ["review"],
+        metadata: { requesterSessionId: "sess-test-1" },
+      },
+      {
+        id: "flt-own-completed",
+        invocationId: "inv-own-completed",
+        requesterId: "test-agent",
+        targetAgentId: "codex-reviewer",
+        state: "completed",
+        startedAt: NOW - 12_000,
+        completedAt: NOW - 9_000,
+        summary: "SECRET COMPLETED SUMMARY",
+        output: "SECRET COMPLETED OUTPUT",
       },
       {
         id: "flt-target-only",
@@ -752,14 +806,17 @@ describe("providers and scout_query MCP tools", () => {
       ],
       listFlightsImpl: async () => {
         brokerReadCount += 1;
-        return [{
-          id: "flt-flag-1",
-          invocationId: "inv-flag-1",
-          requesterId: "1",
-          targetAgentId: "another-agent",
-          state: "running",
-          startedAt: NOW - 1_000,
-        }];
+        return {
+          flights: [{
+            id: "flt-flag-1",
+            invocationId: "inv-flag-1",
+            requesterId: "1",
+            targetAgentId: "another-agent",
+            state: "running",
+            startedAt: NOW - 1_000,
+          }],
+          totalMatched: 1,
+        };
       },
       getFlightImpl: async () => {
         brokerReadCount += 1;
@@ -792,6 +849,30 @@ describe("providers and scout_query MCP tools", () => {
       });
     } finally {
       await managedFlagOnly.close();
+    }
+
+    // Agent-only scope (no sessionId) queries by requesterId and returns completed flights too.
+    const agentScoped = await connectTestServer({
+      profile: "query",
+      sessionId: null,
+      agentEnv: "test-agent",
+      senderId: "test-agent",
+      flights,
+    });
+    try {
+      const res = await agentScoped.client.callTool({
+        name: "scout_query",
+        arguments: { code: `return await scout.flights({ state: "completed" });` },
+      });
+      expect(res.isError).not.toBe(true);
+      expect((res.structuredContent as { value: { ownerId: string; ownerScope: string; flights: Array<{ id: string }> } }).value).toMatchObject({
+        ownerId: "test-agent",
+        ownerScope: "agent",
+        totalMatched: 1,
+      });
+      expect(((res.structuredContent as { value: { flights: Array<{ id: string }> } }).value.flights).map((f) => f.id)).toEqual(["flt-own-completed"]);
+    } finally {
+      await agentScoped.close();
     }
 
     // Broker unavailability propagates as a retryable operation error instead of empty list.

@@ -248,6 +248,30 @@ describe("session causal graph and origin flight queries", () => {
     const byRequester = queryFlightsByOrigin(deps, { requesterSessionId: parentSession });
     expect(byRequester.invocations.map((inv) => inv.id)).toEqual(["inv-out-3", "inv-out-2", "inv-out-1"]);
     expect(byRequester.flights.map((flight) => flight.id)).toEqual(["flt-out-3", "flt-out-2", "flt-out-1"]);
+    expect(byRequester.totalMatched).toBe(3);
+
+    // Verify bare MCP metadata.replyToSessionId matches queryFlightsByOrigin too
+    const bareSessionId = "claude-bare-session-42";
+    const bareInv = makeInvocation({
+      id: "inv-bare-mcp",
+      requesterId: "claude-agent",
+      targetAgentId: "codex-agent",
+      createdAt: 4_500,
+      metadata: { source: "scout-mcp", replyToSessionId: bareSessionId, replyToSessionHarness: "claude" },
+    });
+    const bareFlight = makeFlight({
+      id: "flt-bare-mcp",
+      invocationId: "inv-bare-mcp",
+      requesterId: "claude-agent",
+      targetAgentId: "codex-agent",
+      state: "running",
+      startedAt: 4_505,
+    });
+    deps.knownInvocations.set(bareInv.id, bareInv);
+    deps.flights[bareFlight.id] = bareFlight;
+    const byBareSession = queryFlightsByOrigin(deps, { requesterSessionId: bareSessionId });
+    expect(byBareSession.flights.map((flight) => flight.id)).toEqual(["flt-bare-mcp"]);
+    expect(byBareSession.totalMatched).toBe(1);
 
     const byTrace = queryFlightsByOrigin(deps, { traceId: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" });
     expect(byTrace.invocations.map((inv) => inv.id)).toEqual(["inv-out-3", "inv-inbound"]);

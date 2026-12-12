@@ -609,6 +609,7 @@ type ScoutMcpDependencies = {
     query?: string;
     currentDirectory: string;
     limit?: number;
+    brokerUrl?: string;
   }) => Promise<ScoutMcpAgentCandidate[]>;
   resolveAgent: (input: {
     label: string;
@@ -814,8 +815,8 @@ type ScoutMcpDependencies = {
   ) => Promise<WorkStartResponse>;
   listFlights?: (
     baseUrl: string,
-    filter?: { requesterSessionId?: string; activeOnly?: boolean; limit?: number },
-  ) => Promise<ScoutFlightRecord[]>;
+    filter?: { requesterSessionId?: string; requesterId?: string; limit?: number },
+  ) => Promise<{ flights: ScoutFlightRecord[]; totalMatched?: number }>;
   readProviderUsage?: (options: { refresh?: boolean }) => Promise<ProviderUsageReport>;
   providerQuotaWatchStorePath?: string;
   providerExecutionIdentity?: ProviderExecutionIdentity;
@@ -3079,11 +3080,12 @@ function exactCandidateMatches(
 
 async function loadScoutAgentDirectory(
   currentDirectory: string,
+  brokerUrl?: string,
 ): Promise<InternalAgentDirectoryEntry[]> {
-  const broker = await loadScoutBrokerContext();
+  const broker = await loadScoutBrokerContext(brokerUrl);
   if (!broker) {
     throw new Error(
-      `Broker is not reachable at ${resolveScoutBrokerUrl()}. Run scout setup first.`,
+      `Broker is not reachable at ${brokerUrl ?? resolveScoutBrokerUrl()}. Run scout setup first.`,
     );
   }
 
@@ -3233,6 +3235,7 @@ export async function searchScoutAgentsForMcp(input: {
   query?: string;
   currentDirectory: string;
   limit?: number;
+  brokerUrl?: string;
 }): Promise<ScoutMcpAgentCandidate[]> {
   const debugTiming = process.env.OPENSCOUT_MCP_DEBUG_TIMING === "1";
   let mark = performance.now();
@@ -3242,7 +3245,7 @@ export async function searchScoutAgentsForMcp(input: {
     mark = performance.now();
   };
   const [entries, rosterTags] = await Promise.all([
-    loadScoutAgentDirectory(input.currentDirectory),
+    loadScoutAgentDirectory(input.currentDirectory, input.brokerUrl),
     loadRosterTagsForMcp(),
   ]);
   lap("load");
@@ -3426,8 +3429,8 @@ function defaultScoutMcpDependencies(
     loadMessages: (input) => loadScoutMessages(input),
     readBrokerFeed: (input) => readScoutBrokerFeed(input),
     readTailEvents: (input) => readScoutTailEvents(input),
-    searchAgents: ({ query, currentDirectory, limit }) =>
-      searchScoutAgentsForMcp({ query, currentDirectory, limit }),
+    searchAgents: ({ query, currentDirectory, limit, brokerUrl }) =>
+      searchScoutAgentsForMcp({ query, currentDirectory, limit, brokerUrl }),
     resolveAgent: ({ label, currentDirectory }) =>
       resolveScoutAgentForMcp({ label, currentDirectory }),
     createAgentCard: ({
@@ -8163,8 +8166,24 @@ export function createScoutMcpServer(options: {
             ...(opts?.query ? { query: opts.query } : {}),
             currentDirectory: sessionCwd,
             ...(opts?.limit !== undefined ? { limit: opts.limit } : {}),
+            brokerUrl,
           });
-          const list = Array.isArray(candidates) ? (candidates as unknown as Array<Record<string, unknown>>) : [];
+          const list = Array.isArray(candidates)
+            ? candidates.map((c) => ({
+              agentId: c.agentId,
+              label: c.label,
+              displayName: c.displayName,
+              handle: c.handle ?? null,
+              selector: c.selector ?? null,
+              state: c.state,
+              registrationKind: c.registrationKind,
+              routable: Boolean(c.routable),
+              harness: c.harness ?? null,
+              model: c.model ?? null,
+              workspace: c.workspace ?? null,
+              node: c.node ?? null,
+            }))
+            : [];
           return { candidates: list, total: list.length };
         },
       });
@@ -8233,20 +8252,20 @@ export function createScoutMcpServer(options: {
 
       const fetchScopedBrokerFlights = async (filter: {
         requesterSessionId?: string;
-        activeOnly?: boolean;
+        requesterId?: string;
         limit?: number;
-      }): Promise<ScoutFlightRecord[]> => {
+      }): Promise<{ flights: ScoutFlightRecord[]; totalMatched?: number }> => {
         if (deps.listFlights) {
           return deps.listFlights(brokerUrl, filter);
         }
         const endpoint = new URL("/v1/flights", brokerUrl);
         if (filter.requesterSessionId) {
           endpoint.searchParams.set("requesterSessionId", filter.requesterSessionId);
-          if (filter.limit !== undefined) {
-            endpoint.searchParams.set("limit", String(filter.limit));
-          }
-        } else {
-          endpoint.searchParams.set("active", "1");
+        } else if (filter.requesterId) {
+          endpoint.searchParams.set("requesterId", filter.requesterId);
+        }
+        if (filter.limit !== undefined) {
+          endpoint.searchParams.set("limit", String(filter.limit));
         }
         const response = await fetch(endpoint, {
           headers: { accept: "application/json" },
@@ -8255,8 +8274,12 @@ export function createScoutMcpServer(options: {
         if (!response.ok) {
           throw new Error(`HTTP ${response.status} from ${endpoint.pathname}`);
         }
-        const payload = await response.json() as { flights?: ScoutFlightRecord[] };
-        return Array.isArray(payload.flights) ? payload.flights : [];
+        const payload = await response.json() as { flights?: ScoutFlightRecord[]; totalMatched?: number };
+        const flights = Array.isArray(payload.flights) ? payload.flights : [];
+        return {
+          flights,
+          ...(typeof payload.totalMatched === "number" ? { totalMatched: payload.totalMatched } : {}),
+        };
       };
 
       ops.push({
@@ -8264,7 +8287,7 @@ export function createScoutMcpServer(options: {
         section: "core",
         methodName: "flights",
         methodDts:
-          "/** Caller-owned flight state metadata only via scoped /v1/flights reads (no full snapshot, no reply/summary bodies). Returns ownerScope: \"unavailable\" when no explicit session or agent identity is bound. */\n  flights(opts?: { flightId?: string; state?: \"queued\" | \"waking\" | \"running\" | \"waiting\" | \"completed\" | \"failed\" | \"cancelled\"; limit?: number }): Promise<{ ownerId: string | null; ownerScope: \"session\" | \"agent\" | \"unavailable\"; totalMatched: number; truncated: boolean; flights: Array<{ id: string; invocationId: string; requesterId: string; targetAgentId: string; state: string; startedAt: number | null; completedAt: number | null; labels: string[]; waitingOnKind: string | null }> }>;",
+          "/** Caller-owned flight state metadata only via scoped /v1/flights reads (requesterSessionId or requesterId; no full snapshot, no reply/summary bodies). Returns ownerScope: \"unavailable\" when no explicit session or agent identity is bound. */\n  flights(opts?: { flightId?: string; state?: \"queued\" | \"waking\" | \"running\" | \"waiting\" | \"completed\" | \"failed\" | \"cancelled\"; limit?: number }): Promise<{ ownerId: string | null; ownerScope: \"session\" | \"agent\" | \"unavailable\"; totalMatched: number; truncated: boolean; flights: Array<{ id: string; invocationId: string; requesterId: string; targetAgentId: string; state: string; startedAt: number | null; completedAt: number | null; labels: string[]; waitingOnKind: string | null }> }>;",
         inputSchema: z.object({
           flightId: z.string().trim().min(1).max(200).optional(),
           state: z.enum(QUERY_FLIGHT_STATES).optional(),
@@ -8303,37 +8326,21 @@ export function createScoutMcpServer(options: {
             };
           }
 
-          const listOwnedSessionFlights = async (sessionId: string): Promise<ScoutFlightRecord[]> => {
-            const bySession = await fetchScopedBrokerFlights({
-              requesterSessionId: sessionId,
-              limit: 50,
-            });
-            if (!deps.listFlights) {
-              return bySession;
-            }
-            return bySession.filter((flight) => {
-              const reqSession = isPlainObject(flight.metadata) && typeof flight.metadata.requesterSessionId === "string"
-                ? flight.metadata.requesterSessionId.trim()
-                : "";
-              return (reqSession && reqSession === sessionId)
-                || (Boolean(explicitAgentId) && flight.requesterId === explicitAgentId);
-            });
-          };
-
           if (opts?.flightId) {
             if (ownerScope === "session" && explicitSessionId) {
-              // Verify session ownership through the broker's scoped origin query
-              // (plus requesterId match when explicitAgentId is also present).
-              let sessionFlights: ScoutFlightRecord[];
+              let sessionResult: { flights: ScoutFlightRecord[]; totalMatched?: number };
               try {
-                sessionFlights = await listOwnedSessionFlights(explicitSessionId);
+                sessionResult = await fetchScopedBrokerFlights({
+                  requesterSessionId: explicitSessionId,
+                  limit: 200,
+                });
               } catch (error) {
                 throw new ScoutQueryOperationError(
                   `Broker unavailable while reading flight '${opts.flightId}': ${error instanceof Error ? error.message : String(error)}`,
                   { retryable: true },
                 );
               }
-              const bySession = sessionFlights.find((f) => f.id === opts.flightId);
+              const bySession = sessionResult.flights.find((f) => f.id === opts.flightId);
               if (bySession) {
                 if (opts.state && bySession.state !== opts.state) {
                   return { ownerId, ownerScope, totalMatched: 0, truncated: false, flights: [] };
@@ -8376,15 +8383,18 @@ export function createScoutMcpServer(options: {
           }
 
           const limit = opts?.limit ?? 20;
-          let scopedFlights: ScoutFlightRecord[];
+          let scopedResult: { flights: ScoutFlightRecord[]; totalMatched?: number };
           try {
             if (ownerScope === "session" && explicitSessionId) {
-              scopedFlights = await listOwnedSessionFlights(explicitSessionId);
+              scopedResult = await fetchScopedBrokerFlights({
+                requesterSessionId: explicitSessionId,
+                limit: 200,
+              });
             } else {
-              const activeFlights = await fetchScopedBrokerFlights({ activeOnly: true, limit: 50 });
-              scopedFlights = activeFlights.filter(
-                (flight) => Boolean(explicitAgentId) && flight.requesterId === explicitAgentId,
-              );
+              scopedResult = await fetchScopedBrokerFlights({
+                requesterId: explicitAgentId!,
+                limit: 200,
+              });
             }
           } catch (error) {
             throw new ScoutQueryOperationError(
@@ -8393,15 +8403,18 @@ export function createScoutMcpServer(options: {
             );
           }
 
-          const matched = scopedFlights
+          const sorted = scopedResult.flights
             .filter((flight) => !opts?.state || flight.state === opts.state)
             .sort((a, b) => (b.startedAt ?? 0) - (a.startedAt ?? 0));
-          const sliced = matched.slice(0, limit);
+          const sliced = sorted.slice(0, limit);
+          const totalMatched = !opts?.state && typeof scopedResult.totalMatched === "number"
+            ? Math.max(scopedResult.totalMatched, sorted.length)
+            : sorted.length;
           return {
             ownerId,
             ownerScope,
-            totalMatched: matched.length,
-            truncated: matched.length > sliced.length,
+            totalMatched,
+            truncated: totalMatched > sliced.length,
             flights: sliced.map(projectFlight),
           };
         },
