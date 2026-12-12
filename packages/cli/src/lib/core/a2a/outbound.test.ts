@@ -17,7 +17,26 @@ describe("outbound A2A 1.0 client", () => {
     expect(isRemoteA2AUrl("http://example.com/a2a")).toBe(false);
     expect(isRemoteA2AUrl("@reviewer")).toBe(false);
     expect(() => parseRemoteA2AUrl("https://user:pass@a2a.openscout.app/@alice/reviewer")).toThrow(/embedded credentials/);
+    expect(() => parseRemoteA2AUrl("https://example.com/task?token=secret")).toThrow(/credential-free/);
     expect(() => parseRemoteA2AUrl("http://example.com/@alice/reviewer")).toThrow(/must use https/);
+  });
+
+  test("inline timeout preserves the submitted handle without a second send", async () => {
+    let now = 0;
+    const events: string[] = [];
+    const result = await runOutboundA2AAsk({
+      targetUrl: "https://example.org/task", body: "hello", replyMode: "inline", timeoutSeconds: 1,
+      now: () => now, sleep: async ms => { events.push("sleep"); now += ms; },
+      onTask: receipt => { events.push(receipt.taskId!); },
+      fetchImpl: (async (_url: unknown, init?: RequestInit) => {
+        const rpc = JSON.parse(String(init?.body));
+        events.push(rpc.method);
+        expect(rpc.params.configuration.blocking).toBe(false);
+        return Response.json({ result: { id: "task-1", status: { state: "TASK_STATE_SUBMITTED" } } });
+      }) as typeof fetch,
+    });
+    expect(events).toEqual(["SendMessage", "task-1", "sleep"]);
+    expect(result).toMatchObject({ taskId: "task-1", state: "TASK_STATE_SUBMITTED", timedOut: true });
   });
 
   test("exchanges WAG assertion at /oauth/token, sends SendMessage, and polls GetTask in inline mode", async () => {
@@ -161,7 +180,7 @@ describe("outbound A2A 1.0 client", () => {
     ).toThrow(/cannot be reused across multiple distinct remote A2A origins/);
 
     const localHarnessWithUrlBody = parseAskCommandOptions(
-      ["--harness", "codex", "https://example.org", "explain"],
+      ["--harness", "codex", "--", "https://example.org", "explain"],
       process.cwd(),
     );
     expect(localHarnessWithUrlBody.harness).toBe("codex");

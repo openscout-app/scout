@@ -1,3 +1,4 @@
+import { tryRemoteTask } from "../../lib/core/a2a/receipts.ts";
 import type { ScoutCommandContext } from "../context.ts";
 import { defaultScoutContextDirectory } from "../context.ts";
 import { ScoutCliError } from "../errors.ts";
@@ -44,6 +45,7 @@ export function renderStatusCommandHelp(): string {
     "Unknown next actors stay unknown. No age cutoff is applied to unresolved work.",
     "Native harness prompts are included only when captured in these broker records.",
     "",
+    "Remote A2A: use <taskId> or a2a:<taskId> with OPENSCOUT_A2A_TOKEN + OPENSCOUT_A2A_TOKEN_ORIGIN or OPENSCOUT_A2A_ISSUER.",
     "Examples:",
     "  scout status ref:7f3a9c21",
     "  scout status --all --blocked",
@@ -219,6 +221,7 @@ export async function runStatusCommand(context: ScoutCommandContext, args: strin
     ].join("\n"));
     return;
   }
+  if (options.ref && await tryRemoteTask(context, options.ref)) return;
   if (options.nextActor === "self") {
     options.nextActor = await resolveScoutSenderId(undefined, defaultScoutContextDirectory(context), context.env);
   }

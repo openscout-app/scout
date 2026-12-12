@@ -27,7 +27,7 @@ import {
 import { ScoutCliError } from "./errors.ts";
 import { unknownScoutFlagMessage } from "./registry.ts";
 import { MAX_INLINE_ASK_TIMEOUT_SECONDS } from "../lib/core/broker/ask-types.ts";
-import { isRemoteA2AUrl } from "../lib/core/a2a/outbound.ts";
+import { isRemoteA2AUrl, parseRemoteA2AUrl } from "../lib/core/a2a/outbound.ts";
 
 type ContextRootOptions = {
   currentDirectory: string;
@@ -967,11 +967,20 @@ export function parseAskCommandOptions(
   let a2aIssuer: string | undefined;
   const labels: string[] = [];
   const messageParts: string[] = [];
+  const remoteFlags = new Set(["--to", "--as", "--request-id", "--prompt-file", "--body-file",
+    "--reply-mode", "--no-wait", "--timeout", "--a2a-token", "--a2a-issuer"]);
+  const incompatible = new Set<string>();
   let firstMessageIndex: number | undefined;
 
   for (let index = 0; index < parsed.args.length; index += 1) {
     const current = parsed.args[index] ?? "";
     if (current === "--") { messageParts.push(...parsed.args.slice(index + 1)); break; }
+    if (current.startsWith("-")) {
+      const flag = current.split("=", 1)[0]!;
+      if (!remoteFlags.has(flag)) incompatible.add(flag);
+      if (replyMode && (flag === "--reply-mode" || flag === "--no-wait")) incompatible.add("multiple reply modes");
+      if (timeoutSeconds && flag === "--timeout") incompatible.add("multiple --timeout values");
+    }
     const taskBoolean = ({ "--operator": "operator", "--fyi": "fyi", "--notify": "notify", "--cancel": "cancel", "--permission": "permission" } as const)[current as "--operator"];
     if (taskBoolean) { task[taskBoolean] = true; continue; }
     const taskValue = ["--continue", "--default-action", "--window", "--option", "--because", "--skill", "--callback", "--image", "--decision", "--subject"].find(flag => current === flag || current.startsWith(`${flag}=`));
@@ -1145,8 +1154,8 @@ export function parseAskCommandOptions(
     }
     if (current === "--timeout" || current.startsWith("--timeout=")) {
       const value = parseAskFlagValue(parsed.args, index, "--timeout");
-      const parsedTimeout = Number.parseInt(value.value, 10);
-      if (!Number.isFinite(parsedTimeout) || parsedTimeout <= 0 || parsedTimeout > MAX_INLINE_ASK_TIMEOUT_SECONDS) {
+      const parsedTimeout = Number(value.value);
+      if (!Number.isInteger(parsedTimeout) || parsedTimeout <= 0 || parsedTimeout > MAX_INLINE_ASK_TIMEOUT_SECONDS) {
         throw new ScoutCliError(`invalid timeout: ${value.value} (must be between 1 and ${MAX_INLINE_ASK_TIMEOUT_SECONDS} seconds)`);
       }
       timeoutSeconds = parsedTimeout;
@@ -1248,6 +1257,7 @@ export function parseAskCommandOptions(
       continue;
     }
     if (current === "--a2a-token" || current.startsWith("--a2a-token=")) {
+      if (a2aToken) throw new ScoutCliError("--a2a-token may appear only once");
       const value = parseAskFlagValue(parsed.args, index, "--a2a-token");
       if (!value.value.trim()) missingFlagValue("--a2a-token");
       a2aToken = value.value.trim();
@@ -1255,6 +1265,7 @@ export function parseAskCommandOptions(
       continue;
     }
     if (current === "--a2a-issuer" || current.startsWith("--a2a-issuer=")) {
+      if (a2aIssuer) throw new ScoutCliError("--a2a-issuer may appear only once");
       const value = parseAskFlagValue(parsed.args, index, "--a2a-issuer");
       if (!value.value.trim()) missingFlagValue("--a2a-issuer");
       a2aIssuer = value.value.trim();
@@ -1266,68 +1277,32 @@ export function parseAskCommandOptions(
     messageParts.push(current);
   }
 
-  const hasLocalExecutionFlag = Boolean(
-    harness
-    || model
-    || reasoningEffort
-    || runtimeLiteral
-    || runtimeProfile
-    || role
-    || session
-    || placement
-    || sandbox
-    || workload
-    || onHost
-    || executionMode,
-  );
-  // Support positional remote A2A URLs only when no local route/runtime flag is set:
-  // `scout ask https://a2a.openscout.app/@owner/agent "message"`.
-  if (
-    !targetLabel
-    && !task.operator
-    && !task.ref
-    && !task.continue
-    && !projectPath
-    && !channel
-    && !hasLocalExecutionFlag
-    && messageParts.length > 0
-    && isRemoteA2AUrl(messageParts[0]!)
-  ) {
+  // Only the first positional before -- can designate a remote recipient.
+  const looksRemote = (value: string) => /^https?:\/\//i.test(value.trim());
+  if (firstMessageIndex !== undefined && looksRemote(messageParts[0]!) && !/\s/.test(messageParts[0]!.trim())) {
+    if (targetLabel) incompatible.add("--to");
     targetLabel = messageParts.shift()!.trim();
     targets.push(targetLabel);
   }
   let message = messageParts.join(" ").trim();
-  const allTargets = targets.length > 0 ? targets : (targetLabel ? [targetLabel] : []);
-  const remoteUrlTargets = allTargets.filter((candidate) => isRemoteA2AUrl(candidate));
+  const remoteUrlTargets = targets.filter(looksRemote);
   if (remoteUrlTargets.length > 0) {
-    if (
-      task.operator
-      || task.fyi
-      || callbackFile
-      || decisionFile
-      || channel
-      || projectPath
-      || hasLocalExecutionFlag
-    ) {
+    if (remoteUrlTargets.length !== targets.length) incompatible.add("--to (local target)");
+    if (timeoutSeconds && replyMode !== "inline") incompatible.add("--timeout without --reply-mode inline");
+    if (a2aToken && a2aIssuer) incompatible.add("--a2a-token with --a2a-issuer");
+    if (incompatible.size) {
       throw new ScoutCliError(
-        "Remote A2A URL asks cannot be combined with local execution or routing flags (--harness, --model, --effort, --runtime, --profile, --role, --session, --placement, --sandbox, --workload, --operator, --fyi, --channel, --project, --on, --callback, or --decision).",
+        `Remote A2A URL asks cannot be combined with ${[...incompatible].join(", ")}. For local URL prompts put -- before the URL.`,
       );
     }
-    const remoteOrigins = new Set<string>();
-    for (const rawUrl of remoteUrlTargets) {
-      let parsedUrl: URL;
-      try {
-        parsedUrl = new URL(rawUrl);
-      } catch {
-        throw new ScoutCliError(`Invalid remote A2A URL: '${rawUrl}'.`);
-      }
-      remoteOrigins.add(parsedUrl.origin);
-    }
+    const remoteOrigins = new Set(remoteUrlTargets.map(url => parseRemoteA2AUrl(url).origin));
     if (a2aToken && remoteOrigins.size > 1) {
       throw new ScoutCliError(
         "Explicit --a2a-token cannot be reused across multiple distinct remote A2A origins.",
       );
     }
+  } else if (a2aToken || a2aIssuer) {
+    throw new ScoutCliError("--a2a-token and --a2a-issuer require a remote A2A URL.");
   }
   harness = mergeRuntimeDimension("harness", harness, runtimeLiteralHarness);
   model = mergeRuntimeDimension("model", model, runtimeLiteralModel);
@@ -1336,6 +1311,7 @@ export function parseAskCommandOptions(
   if (
     !runtimeProfile
     && targetLabel
+    && !isRemoteA2AUrl(targetLabel)
     && targets.length === 1
     && !onHost
     && !completion

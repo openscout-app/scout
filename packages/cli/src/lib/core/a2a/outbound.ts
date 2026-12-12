@@ -17,10 +17,10 @@ import {
   type WorkloadSigningKeyStoreOptions,
 } from "@openscout/runtime";
 
+import { DEFAULT_INLINE_ASK_TIMEOUT_SECONDS, MAX_INLINE_ASK_TIMEOUT_SECONDS } from "../broker/ask-types.ts";
+
 const DEFAULT_HTTP_TIMEOUT_MS = 15_000;
 const DEFAULT_POLL_INTERVAL_MS = 1_000;
-const DEFAULT_INLINE_TIMEOUT_SECONDS = 30;
-const MAX_INLINE_TIMEOUT_SECONDS = 300;
 const DEFAULT_OUTBOUND_SCOPES = ["a2a:request", "a2a:read-own"] as const;
 
 export interface OutboundA2AAskOptions {
@@ -44,6 +44,7 @@ export interface OutboundA2AAskOptions {
   fetchImpl?: typeof fetch;
   sleep?: (ms: number) => Promise<void>;
   now?: () => number;
+  onTask?: (result: OutboundA2AAskResult) => void;
 }
 
 export interface OutboundA2AAskResult {
@@ -69,7 +70,7 @@ function isLoopbackHostname(hostname: string): boolean {
 export function isRemoteA2AUrl(value: string | null | undefined): boolean {
   const trimmed = value?.trim();
   if (!trimmed) return false;
-  if (!trimmed.startsWith("https://") && !trimmed.startsWith("http://")) return false;
+  if (!/^https?:\/\//i.test(trimmed)) return false;
   try {
     const parsed = new URL(trimmed);
     if (parsed.protocol === "https:") return true;
@@ -85,13 +86,16 @@ export function parseRemoteA2AUrl(raw: string): URL {
   try {
     parsed = new URL(raw.trim());
   } catch {
-    throw new Error(`Invalid remote A2A URL: '${raw}'.`);
+    throw new Error("Invalid remote A2A URL.");
   }
   if (parsed.username || parsed.password) {
     throw new Error("Remote A2A URLs must not contain embedded credentials.");
   }
   if (parsed.protocol !== "https:" && !(parsed.protocol === "http:" && isLoopbackHostname(parsed.hostname))) {
     throw new Error(`Remote A2A URL must use https:// (got '${parsed.protocol}').`);
+  }
+  if (parsed.search || /(?:osa2a_|ai_)[A-Za-z0-9_-]{16,}/.test(decodeURIComponent(parsed.pathname))) {
+    throw new Error("Use a credential-free remote A2A URL without query parameters.");
   }
   if (parsed.hash) {
     parsed.hash = "";
@@ -291,39 +295,12 @@ export async function runOutboundA2AAsk(
     throw new Error("A2A ask body must not be empty.");
   }
 
-  const fetchImpl = options.fetchImpl ?? fetch;
-  const sleep = options.sleep ?? ((ms: number) => new Promise((resolve) => setTimeout(resolve, ms)));
-  const now = options.now ?? Date.now;
-  const httpTimeoutMs = Math.max(1_000, options.httpTimeoutMs ?? DEFAULT_HTTP_TIMEOUT_MS);
-  const pollIntervalMs = Math.max(50, options.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS);
   const replyMode = options.replyMode ?? "notify";
-  const timeoutSeconds = Math.max(
-    1,
-    Math.min(MAX_INLINE_TIMEOUT_SECONDS, options.timeoutSeconds ?? DEFAULT_INLINE_TIMEOUT_SECONDS),
-  );
-
-  let bearerToken = options.bearerToken?.trim()
-    || resolveOriginBoundAmbientToken(targetUrl, options.env)
-    || undefined;
-
-  if (!bearerToken) {
-    const issuerUrl = options.issuerUrl?.trim() || options.env?.OPENSCOUT_A2A_ISSUER?.trim();
-    if (issuerUrl) {
-      const subject = options.subject?.trim()
-        || options.env?.OPENSCOUT_A2A_SUBJECT?.trim()
-        || resolveOrCreateAgentWorkloadId(options.senderId?.trim() || "operator", options.workloadOptions).workloadId;
-      bearerToken = await exchangeA2AWagBearerToken({
-        targetUrl,
-        issuerUrl,
-        subject,
-        env: options.env,
-        workloadOptions: options.workloadOptions,
-        httpTimeoutMs,
-        fetchImpl,
-      });
-    }
+  const timeoutSeconds = options.timeoutSeconds ?? DEFAULT_INLINE_ASK_TIMEOUT_SECONDS;
+  if (!Number.isInteger(timeoutSeconds) || timeoutSeconds < 1 || timeoutSeconds > MAX_INLINE_ASK_TIMEOUT_SECONDS) {
+    throw new Error(`Inline timeout must be between 1 and ${MAX_INLINE_ASK_TIMEOUT_SECONDS} seconds.`);
   }
-
+  const client = await remoteClient(targetUrl, options);
   const requestId = options.requestId?.trim() || `a2a-${randomUUID()}`;
   const messageId = `msg-${randomUUID()}`;
   const message = a2aTextMessage({
@@ -334,7 +311,7 @@ export async function runOutboundA2AAsk(
   });
 
   const sendResult = await postA2AJsonRpc<{ task?: A2ATask; message?: A2ATask["status"]["message"] }>({
-    targetUrl,
+    ...client,
     rpc: {
       jsonrpc: "2.0",
       id: requestId,
@@ -342,14 +319,12 @@ export async function runOutboundA2AAsk(
       params: {
         message,
         configuration: {
-          blocking: replyMode === "inline",
+          // Get the handle first, even for inline waits; a blocking send can
+          // time out after dispatch without ever returning a resumable ID.
+          blocking: false,
         },
       },
     },
-    bearerToken,
-    env: options.env,
-    httpTimeoutMs,
-    fetchImpl,
   });
 
   let task: A2ATask | undefined = sendResult?.task;
@@ -371,70 +346,103 @@ export async function runOutboundA2AAsk(
     };
   }
 
-  const taskId = task?.id ?? null;
-  let state: A2ATaskState = task?.status?.state ?? "TASK_STATE_UNKNOWN";
+  if (!task?.id) throw new Error("Remote A2A returned no task ID or message. Do not blindly resubmit.");
+  const initial = taskResult(client, task);
+  if (replyMode !== "inline" || !canPoll(initial.state)) return initial;
+  options.onTask?.(initial);
+  return pollTask(client, task.id, options, timeoutSeconds, initial);
+}
 
-  if (replyMode !== "inline" || !taskId || isA2ATerminalTaskState(state) || state === "TASK_STATE_INPUT_REQUIRED") {
-    const failed = state === "TASK_STATE_FAILED" || state === "TASK_STATE_REJECTED" || state === "TASK_STATE_CANCELED";
-    return {
-      ok: !failed,
-      targetUrl: targetUrl.toString(),
-      taskId,
-      contextId: task?.contextId ?? null,
-      state,
-      outputText: extractTaskOutputText(task),
-      timedOut: false,
-      ...(task ? { task } : {}),
-      ...(failed ? { error: extractTaskOutputText(task) ?? `Remote task ended in ${state}` } : {}),
-    };
-  }
+type ClientOptions = Omit<OutboundA2AAskOptions, "body" | "targetUrl">;
 
-  const deadline = now() + timeoutSeconds * 1000;
-  let pollSeq = 0;
-  while (now() < deadline) {
-    await sleep(pollIntervalMs);
-    pollSeq += 1;
-    const polled = await postA2AJsonRpc<A2ATask>({
-      targetUrl,
-      rpc: {
-        jsonrpc: "2.0",
-        id: `${requestId}:poll:${pollSeq}`,
-        method: A2A_JSON_RPC_METHODS.getTask,
-        params: { id: taskId },
-      },
-      bearerToken,
-      env: options.env,
-      httpTimeoutMs,
-      fetchImpl,
-    });
-    if (polled && typeof polled === "object" && "status" in polled) {
-      task = polled;
-      state = polled.status?.state ?? state;
-      if (isA2ATerminalTaskState(state) || state === "TASK_STATE_INPUT_REQUIRED") {
-        const failed = state === "TASK_STATE_FAILED" || state === "TASK_STATE_REJECTED" || state === "TASK_STATE_CANCELED";
-        return {
-          ok: !failed,
-          targetUrl: targetUrl.toString(),
-          taskId,
-          contextId: task.contextId ?? null,
-          state,
-          outputText: extractTaskOutputText(task),
-          timedOut: false,
-          task,
-          ...(failed ? { error: extractTaskOutputText(task) ?? `Remote task ended in ${state}` } : {}),
-        };
-      }
+async function remoteClient(targetUrl: URL, options: ClientOptions) {
+  const fetchImpl = options.fetchImpl ?? fetch;
+  const httpTimeoutMs = Math.max(1_000, options.httpTimeoutMs ?? DEFAULT_HTTP_TIMEOUT_MS);
+  let bearerToken = options.bearerToken?.trim()
+    || (!options.issuerUrl ? resolveOriginBoundAmbientToken(targetUrl, options.env) : undefined)
+    || undefined;
+
+  if (!bearerToken) {
+    const issuerUrl = options.issuerUrl?.trim() || options.env?.OPENSCOUT_A2A_ISSUER?.trim();
+    if (issuerUrl) {
+      const subject = options.subject?.trim()
+        || options.env?.OPENSCOUT_A2A_SUBJECT?.trim()
+        || resolveOrCreateAgentWorkloadId(options.senderId?.trim() || "operator", options.workloadOptions).workloadId;
+      bearerToken = await exchangeA2AWagBearerToken({
+        targetUrl,
+        issuerUrl,
+        subject,
+        env: options.env,
+        workloadOptions: options.workloadOptions,
+        httpTimeoutMs,
+        fetchImpl,
+      });
     }
   }
 
+  return { targetUrl, bearerToken, env: options.env, fetchImpl, httpTimeoutMs };
+}
+
+type Client = Awaited<ReturnType<typeof remoteClient>>;
+
+function taskResult(client: Client, task: A2ATask): OutboundA2AAskResult {
+  const state = task.status?.state ?? "TASK_STATE_UNKNOWN";
+  if (typeof task.id !== "string" || (task.contextId != null && typeof task.contextId !== "string") ||
+      typeof state !== "string" || !/^TASK_STATE_[A-Z_]+$/.test(state)) {
+    throw new Error("Invalid remote A2A task identifiers or state. Do not resubmit.");
+  }
+  const failed = state === "TASK_STATE_FAILED" || state === "TASK_STATE_REJECTED" || state === "TASK_STATE_CANCELED";
+  const outputText = extractTaskOutputText(task);
   return {
-    ok: true,
-    targetUrl: targetUrl.toString(),
-    taskId,
-    contextId: task?.contextId ?? null,
-    state,
-    outputText: extractTaskOutputText(task),
-    timedOut: true,
-    ...(task ? { task } : {}),
+    ok: !failed, targetUrl: client.targetUrl.toString(), taskId: task.id,
+    contextId: task.contextId ?? null, state, outputText, timedOut: false, task,
+    ...(failed ? { error: outputText ?? `Remote task ended in ${state}` } : {}),
   };
+}
+
+function canPoll(state: A2ATaskState) {
+  return !isA2ATerminalTaskState(state) && state !== "TASK_STATE_INPUT_REQUIRED" && state !== "TASK_STATE_AUTH_REQUIRED";
+}
+
+export async function resumeRemoteTask(target: string, taskId: string, options: ClientOptions) {
+  const client = await remoteClient(parseRemoteA2AUrl(target), options);
+  const hint = `Set OPENSCOUT_A2A_TOKEN and OPENSCOUT_A2A_TOKEN_ORIGIN=${client.targetUrl.origin}, or OPENSCOUT_A2A_ISSUER for the original sender.`;
+  if (!client.bearerToken) throw new Error(`Missing remote A2A credentials. ${hint}`);
+  try {
+    return await pollTask(client, taskId, options, options.timeoutSeconds);
+  } catch (error) {
+    if (error instanceof Error && /request failed \(40[13]\)/.test(error.message)) {
+      throw new Error(`Remote A2A credentials rejected. ${hint}`);
+    }
+    throw error;
+  }
+}
+
+async function pollTask(client: Client, taskId: string, options: ClientOptions,
+  timeoutSeconds?: number, latest?: OutboundA2AAskResult): Promise<OutboundA2AAskResult> {
+  const sleep = options.sleep ?? ((ms: number) => new Promise(resolve => setTimeout(resolve, ms)));
+  const now = options.now ?? Date.now;
+  const interval = Math.max(50, options.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS);
+  const deadline = timeoutSeconds === undefined ? Infinity : now() + timeoutSeconds * 1000;
+  while (true) {
+    if (latest) {
+      await sleep(Math.min(interval, Math.max(0, deadline - now())));
+      if (now() >= deadline) return { ...latest, timedOut: true };
+    }
+    try {
+      const response = await postA2AJsonRpc<A2ATask | { task: A2ATask }>({
+        ...client,
+        httpTimeoutMs: Math.max(1, Math.min(client.httpTimeoutMs, deadline - now())),
+        rpc: { jsonrpc: "2.0", id: randomUUID(), method: A2A_JSON_RPC_METHODS.getTask, params: { id: taskId } },
+      });
+      const task = response && "task" in response ? response.task : response;
+      if (task?.id !== taskId || !task.status) throw new Error("Invalid or mismatched A2A GetTask receipt.");
+      latest = taskResult(client, task);
+      if (!timeoutSeconds || !canPoll(latest.state)) return latest;
+    } catch (error) {
+      if (latest && now() >= deadline) return { ...latest, timedOut: true };
+      if (latest) return { ...latest, ok: false, error: "GetTask failed. Check credentials and resume this task; do not resubmit." };
+      throw error;
+    }
+  }
 }

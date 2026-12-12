@@ -1,3 +1,4 @@
+import { tryRemoteTask } from "../../lib/core/a2a/receipts.ts";
 import type { ScoutCommandContext } from "../context.ts";
 import { ScoutCliError } from "../errors.ts";
 import type { WorkRunSummary } from "@openscout/protocol";
@@ -43,6 +44,7 @@ export function renderWaitCommandHelp(): string {
     "If still pending, wait on the same ref again or run scout status <ref> --json; do not submit a duplicate ask.",
     "Inspect the returned terminal state, output, and error before reporting completion.",
     "",
+    "Remote A2A: use <taskId> or a2a:<taskId> with OPENSCOUT_A2A_TOKEN + OPENSCOUT_A2A_TOKEN_ORIGIN or OPENSCOUT_A2A_ISSUER.",
     "Examples:",
     "  scout wait inv-123",
     "  scout wait flt-123 --timeout 600",
@@ -97,6 +99,7 @@ export async function runWaitCommand(
     return;
   }
 
+  if (await tryRemoteTask(context, options.ref, options.timeoutSeconds ?? DEFAULT_WAIT_TIMEOUT_SECONDS)) return;
   const brokerUrl = resolveScoutBrokerUrl();
   const resolution = await resolveScoutWaitReference(brokerUrl, options.ref);
   if (!resolution.found) {

@@ -1,3 +1,5 @@
+import { requestScoutBrokerJson } from "@openscout/runtime/client";
+import { resolveScoutBrokerUrl } from "../../lib/core/broker/service.ts";
 import { readFileSync } from "node:fs";
 import { parseArgs } from "node:util";
 import {
@@ -21,6 +23,8 @@ import {
   isValidA2APeerInviteToken,
   isValidWorkloadId,
   validateAgentExposurePolicy,
+  type A2AApprovalDecideResponse,
+  type A2APendingApprovalRecord,
   type A2AAdminGrantUpsertRequest,
   type A2AAdminRevocationRequest,
   type A2AAdminTargetUpsertRequest,
@@ -61,6 +65,13 @@ const ADDRESS_USAGE = [
   "Manage scoped A2A 1.0 addresses (https://a2a.openscout.app) and access policies.",
   "",
   "Subcommands:",
+  "  <agent> [--json]                                Inspect a local exposure without publishing",
+  "  approvals [--status pending|approved|denied|expired|all] [--json]  Local queue (default pending)",
+  "  approve <approval-id> [--note <text>] [--json]",
+  "  deny <approval-id> [--note <text>] [--json]",
+  "  Decisions require a local operator-authenticated broker request (OPENSCOUT_ATTRIBUTION_KEY_FILE).",
+  "  approve-on-effect gates task dispatch before execution until a local operator approves.",
+  "  --control-url <url> overrides the edge control API for edge operations only.",
   "  list [--remote] [--json]                        List local (and optionally remote) A2A addresses",
   "  set <agent> --scope <machine|owner|team|global> Set an agent's scoped address and sync to the edge",
   "      [--team <slug>] [--owner <handle>] [--node <slug>] [--slug <slug>]",
@@ -77,10 +88,12 @@ const ADDRESS_USAGE = [
   "  team disable <team-slug> [--dry-run] [--json]",
   "  team add-member <team-slug> --principal <id> [--role owner|admin|member] [--actions ...] [--dry-run] [--json]",
   "  team remove-member <team-slug> --principal <id> [--dry-run] [--json]",
-  "  invite create <agent|wl_...> [--actions discover,request,read-own] [--max-uses <n>] [--expires-at <iso>] [--note <text>] [--dry-run] [--json]",
+  "  invite create <agent|wl_...> [--actions discover,request,read-own] [--max-uses <n>] [--expires-at <iso>] [--grant-expires-at <iso>] [--note <text>] [--dry-run] [--json]",
   "  invite list [--workload <agent|wl_...>] [--json]",
   "  invite revoke <invite-id> [--dry-run] [--json]",
-  "  invite redeem [<ai_...>] [--token-file <path>] [--principal <id>] [--issuer <url>] [--subject <sub>] [--json]",
+  "  invite redeem [--token-file <path> | OPENSCOUT_A2A_INVITE_TOKEN in environment] [--dry-run] [--principal <id>] [--issuer <url>] [--subject <sub>] [--json]",
+  "  Owner: invite create, then share the token privately. Peer: invite redeem, then",
+  "  scout ask <url> --a2a-issuer <url> \"message\" (or set OPENSCOUT_A2A_ISSUER).",
   "  revoke-subject --issuer <url> --subject <sub> [--reason <text>] [--dry-run] [--json]",
   "",
   "Shorthand: `scout address <agent> --scope ...` is equivalent to `scout address set <agent> --scope ...`.",
@@ -100,6 +113,7 @@ const RESERVED_SUBCOMMANDS = new Set([
 ]);
 
 export interface AddressCommandDeps {
+  brokerRequest?: typeof requestScoutBrokerJson;
   storeOptions?: A2AExposureStoreOptions;
   workloadOptions?: WorkloadSigningKeyStoreOptions;
   hostCredential?: () => Promise<MeshBridgeCredential | null>;
@@ -235,6 +249,39 @@ export async function runAddressCommand(
     return;
   }
 
+  if (first === "approvals" || first === "approve" || first === "deny") {
+    const { values, positionals } = parseArgs({
+      args: args.slice(1), allowPositionals: true,
+      options: { status: { type: "string" }, note: { type: "string" }, json: { type: "boolean" },
+        help: { type: "boolean", short: "h" } },
+    });
+    if (values.help) { ctx.output.writeText(ADDRESS_USAGE); return; }
+    const request = deps.brokerRequest ?? requestScoutBrokerJson;
+    const base = resolveScoutBrokerUrl();
+    const path = "/v1/a2a/approvals";
+    if (first === "approvals") {
+      const status = values.status ?? "pending";
+      if (positionals.length || values.note !== undefined || !["pending", "approved", "denied", "expired", "all"].includes(status)) {
+        throw new ScoutCliError("Usage: scout address approvals [--status pending|approved|denied|expired|all]");
+      }
+      const result = await request<{ approvals: A2APendingApprovalRecord[] }>(base, path + "?status=" + status);
+      ctx.output.writeValue(result, ({ approvals }) => approvals.map(row =>
+        `${row.approvalId} [${row.status}] ${row.callerPrincipalId} -> ${row.agentId} (expires ${row.expiresAt})
+  Untrusted request: ${JSON.stringify(row.text)}`,
+      ).join("\n") || "No matching A2A approvals.");
+      return;
+    }
+    const id = positionals[0]?.trim();
+    if (!id || id === "." || id === ".." || positionals.length !== 1 || values.status !== undefined) {
+      throw new ScoutCliError(`Usage: scout address ${first} <approval-id> [--note <text>]`);
+    }
+    const result = await request<A2AApprovalDecideResponse>(base, path + "/" + encodeURIComponent(id) + "/decide", {
+      method: "POST", body: { decision: first, note: values.note },
+    });
+    ctx.output.writeValue(result, ({ approval }) => `${approval.approvalId} [${approval.status}]`);
+    return;
+  }
+
   // Shorthand: `scout address <agent> --scope ...` -> `scout address set <agent> --scope ...`
   const sub = RESERVED_SUBCOMMANDS.has(first) ? first : "set";
   const subArgs = RESERVED_SUBCOMMANDS.has(first) ? args.slice(1) : args;
@@ -298,6 +345,7 @@ export async function runAddressCommand(
       args: subArgs,
       allowPositionals: true,
       options: {
+        json: { type: "boolean" },
         scope: { type: "string" },
         team: { type: "string" },
         owner: { type: "string" },
@@ -322,10 +370,19 @@ export async function runAddressCommand(
       return;
     }
     const agentId = positionals[0]?.trim();
-    if (!agentId) {
+    if (!agentId || positionals.length !== 1) {
       throw new ScoutCliError("Usage: scout address set <agent> --scope <machine|owner|team|global> [options]");
     }
     const existing = getA2AExposureRecord(agentId, deps.storeOptions);
+    if (first !== "set" && values.scope === undefined) {
+      if (Object.keys(values).some(key => key !== "json")) {
+        throw new ScoutCliError("Use scout address set <agent> or specify --scope to change an exposure.");
+      }
+      if (!existing) throw new ScoutCliError("Unknown address subcommand or local agent. Run scout address list.");
+      ctx.output.writeValue(existing, row =>
+        `${row.agentId} [${row.policy.scope} · ${row.policy.posture}] ${buildScopedA2AUrl(row.policy) ?? "(machine-only)"} (${row.policy.workloadId})`);
+      return;
+    }
     const scope = (values.scope?.trim() ?? existing?.policy.scope) as AgentExposureScope | undefined;
     if (!scope) {
       throw new ScoutCliError("--scope is required (machine | owner | team | global).");
@@ -657,7 +714,7 @@ export async function runAddressCommand(
   if (sub === "invite") {
     const inviteSub = subArgs[0];
     const inviteArgs = subArgs.slice(1);
-    if (!inviteSub || inviteSub === "--help" || inviteSub === "-h") {
+    if (!inviteSub || subArgs.includes("--help") || subArgs.includes("-h")) {
       ctx.output.writeText(ADDRESS_USAGE);
       return;
     }
@@ -766,7 +823,7 @@ export async function runAddressCommand(
         }
       }
       if (!isValidA2APeerInviteToken(token)) {
-        throw new ScoutCliError("A valid ai_... peer invite token is required (pass positional token, --token-file, or OPENSCOUT_A2A_INVITE_TOKEN).");
+        throw new ScoutCliError("A valid ai_... peer invite token is required (use --token-file or OPENSCOUT_A2A_INVITE_TOKEN).");
       }
       if (values["dry-run"]) {
         ctx.output.writeValue(
