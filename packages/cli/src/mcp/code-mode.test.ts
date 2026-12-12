@@ -192,7 +192,7 @@ async function connectTestServer(options: {
   watchStorePath?: string;
   senderId?: string;
   flights?: ScoutFlightRecord[];
-  listFlightsImpl?: (filter?: { requesterSessionId?: string; requesterId?: string; state?: string; limit?: number }) => Promise<{ flights: ScoutFlightRecord[]; totalMatched?: number; stateFiltered?: boolean }>;
+  listFlightsImpl?: (filter?: { requesterSessionId?: string; requesterId?: string; state?: string; limit?: number; ownership?: "exact" | "causal" }) => Promise<{ flights: ScoutFlightRecord[]; totalMatched?: number; stateFiltered?: boolean; ownership?: "exact" | "causal" }>;
   useRealListFlights?: boolean;
   brokerUrl?: string;
   brokerSocketPath?: string;
@@ -276,7 +276,7 @@ async function connectTestServer(options: {
       ...(options.useRealListFlights
         ? {}
         : {
-            listFlights: async (_brokerUrl: string, filter?: { requesterSessionId?: string; requesterId?: string; state?: string; limit?: number }) => {
+            listFlights: async (_brokerUrl: string, filter?: { requesterSessionId?: string; requesterId?: string; state?: string; limit?: number; ownership?: "exact" | "causal" }) => {
               if (options.listFlightsImpl) return options.listFlightsImpl(filter);
               const filtered = flights.filter((f) => {
                 if (filter?.requesterSessionId) {
@@ -288,7 +288,7 @@ async function connectTestServer(options: {
                 }
                 return false;
               });
-              return { flights: filtered, totalMatched: filtered.length };
+              return { flights: filtered, totalMatched: filtered.length, ownership: filter?.ownership ?? "exact" };
             },
           }),
       readProviderUsage: async (readOpts) => {
@@ -961,6 +961,7 @@ describe("providers and scout_query MCP tools", () => {
         }
         if (u.pathname === "/v1/flights" && u.searchParams.get("requesterSessionId") === "sess-one") {
           return Response.json({
+            ownership: "exact",
             flights: [{
               id: "flt-one",
               invocationId: "inv-one",
@@ -1007,6 +1008,7 @@ describe("providers and scout_query MCP tools", () => {
         }
         if (u.pathname === "/v1/flights" && u.searchParams.get("requesterSessionId") === "sess-two") {
           return Response.json({
+            ownership: "exact",
             flights: [{
               id: "flt-two",
               invocationId: "inv-two",
@@ -1509,8 +1511,9 @@ describe("providers and scout_query MCP tools", () => {
       listFlightsImpl: async (filter) => {
         seenFilters.push(filter ?? {});
         if (filter?.state === "failed") {
-          // Simulate an older broker that ignores `state` and returns 1 completed flight out of 250 total.
+          // Simulate a broker that supports exact ownership but ignores `state` and returns 1 completed flight out of 250 total.
           return {
+            ownership: "exact",
             totalMatched: 250,
             flights: [
               {
@@ -1525,7 +1528,7 @@ describe("providers and scout_query MCP tools", () => {
           };
         }
         // Session-scoped list misses `flt-agent-only` so exact flightId lookup falls back to agent scope.
-        return { totalMatched: 0, flights: [] };
+        return { ownership: "exact", totalMatched: 0, flights: [] };
       },
       getFlightImpl: async (flightId) => {
         if (flightId === "flt-agent-only") {
@@ -1585,6 +1588,7 @@ describe("providers and scout_query MCP tools", () => {
       profile: "query",
       agentEnv: "agent-caller-legacy",
       listFlightsImpl: async () => ({
+        ownership: "exact",
         flights: legacyFlights,
         totalMatched: 250,
       }),
@@ -1616,6 +1620,7 @@ describe("providers and scout_query MCP tools", () => {
       profile: "query",
       agentEnv: "agent-caller-legacy",
       listFlightsImpl: async () => ({
+        ownership: "exact",
         flights: exactPageFlights,
         totalMatched: 200,
       }),
@@ -1644,6 +1649,7 @@ describe("providers and scout_query MCP tools", () => {
       brokerAHits += 1;
       res.writeHead(200, { "content-type": "application/json" });
       res.end(JSON.stringify({
+        ownership: "exact",
         flights: [{ id: "flt-from-a", invocationId: "inv-a", requesterId: "agent-uds-test", targetAgentId: "worker", state: "running", startedAt: 10 }],
         totalMatched: 1,
         stateFiltered: false,
@@ -1656,6 +1662,7 @@ describe("providers and scout_query MCP tools", () => {
       fetch() {
         brokerBHits += 1;
         return Response.json({
+          ownership: "exact",
           flights: [{ id: "flt-from-b", invocationId: "inv-b", requesterId: "agent-uds-test", targetAgentId: "worker", state: "running", startedAt: 20 }],
           totalMatched: 1,
           stateFiltered: false,
@@ -2026,6 +2033,76 @@ describe("providers and scout_query MCP tools", () => {
       if (prevSocketPath === undefined) delete process.env.OPENSCOUT_BROKER_SOCKET_PATH;
       else process.env.OPENSCOUT_BROKER_SOCKET_PATH = prevSocketPath;
       brokerServer.stop(true);
+    }
+
+    // 8. Legacy broker without `ownership: "exact"` MUST fail closed for session-scoped queries
+    // (both session+agent and session-only, for list, flightId, and zero-arg brief).
+    const legacyCausalFlights: ScoutFlightRecord[] = [
+      {
+        id: "flt-causal-same-agent",
+        invocationId: "inv-causal-a",
+        requesterId: "caller-a",
+        targetAgentId: "codex-reviewer",
+        state: "running",
+        startedAt: 7_000,
+        metadata: { requesterSessionId: "sess-other", replyToSessionId: "sess-a" },
+      },
+      {
+        id: "flt-causal-other-agent",
+        invocationId: "inv-causal-b",
+        requesterId: "caller-b",
+        targetAgentId: "codex-reviewer",
+        state: "running",
+        startedAt: 8_000,
+        metadata: { requesterSessionId: "sess-other", replyToSessionId: "sess-a" },
+      },
+    ];
+    for (const agentEnv of ["caller-a", null] as const) {
+      const legacyHarness = await connectTestServer({
+        profile: "lean",
+        sessionId: "sess-a",
+        agentEnv,
+        senderId: "caller-a",
+        listFlightsImpl: async () => ({
+          flights: legacyCausalFlights,
+          totalMatched: legacyCausalFlights.length,
+        }),
+      });
+      try {
+        const listRes = await legacyHarness.client.callTool({
+          name: "scout_query",
+          arguments: { code: "return await scout.flights();" },
+        });
+        expect(listRes.isError).toBe(true);
+        expect(listRes.structuredContent).toMatchObject({
+          ok: false,
+          operation: "flights",
+          retryable: false,
+        });
+
+        const byIdRes = await legacyHarness.client.callTool({
+          name: "scout_query",
+          arguments: { code: `return await scout.flights({ flightId: "flt-causal-same-agent" });` },
+        });
+        expect(byIdRes.isError).toBe(true);
+        expect(byIdRes.structuredContent).toMatchObject({
+          ok: false,
+          operation: "flights",
+          retryable: false,
+        });
+
+        const briefRes = await legacyHarness.client.callTool({
+          name: "scout_query",
+          arguments: {},
+        });
+        expect(briefRes.isError).not.toBe(true);
+        const brief = briefRes.structuredContent as Record<string, any>;
+        expect(brief.flights).toBeUndefined();
+        expect(brief.coverage.sections.flights).toBe("unavailable");
+        expect(brief.coverage.status).toBe("partial");
+      } finally {
+        await legacyHarness.close();
+      }
     }
   });
 });

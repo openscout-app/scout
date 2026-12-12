@@ -61,7 +61,7 @@ export const SCOUT_COMMANDS: ScoutCommandRegistration[] = [
   { name: "session", summary: "Actions on a harness session" },
   {
     name: "brief",
-    summary: "Hard-budgeted local snapshot of agents, sessions, flights, and quotas",
+    summary: "Budgeted local snapshot of agents, sessions, flights, and quotas",
     grammar: { flags: "--active --active-only --budget-ms= --limit= --project=" },
   },
   {

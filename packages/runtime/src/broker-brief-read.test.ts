@@ -363,5 +363,35 @@ describe("createBrokerBriefRead", () => {
     const local = await invoke({}, { transport: "local" });
     expect(local.status).toBe(200);
     expect(local.body.schema).toBe(BROKER_BRIEF_SCHEMA);
+
+    const invokeUrl = async (url: string) => {
+      let status = 0;
+      let rawBody = "";
+      await router(
+        {
+          method: "GET",
+          url,
+          headers: {},
+          transportContext: { transport: "local" },
+        } as never,
+        {
+          writeHead(code: number) { status = code; },
+          end(chunk?: string) { rawBody = chunk ?? ""; },
+        } as never,
+      );
+      return { status, body: rawBody ? JSON.parse(rawBody) : null };
+    };
+
+    const dupOwnership = await invokeUrl("/v1/flights?requesterSessionId=sess-a&ownership=causal&ownership=exact");
+    expect(dupOwnership.status).toBe(400);
+    expect(dupOwnership.body.error).toBe("invalid_flight_ownership");
+
+    const paddedOwnership = await invokeUrl("/v1/flights?requesterSessionId=sess-a&ownership=%20exact%20");
+    expect(paddedOwnership.status).toBe(400);
+    expect(paddedOwnership.body.error).toBe("invalid_flight_ownership");
+
+    const validExact = await invokeUrl("/v1/flights?requesterSessionId=sess-a&ownership=exact");
+    expect(validExact.status).toBe(200);
+    expect(validExact.body.ownership).toBe("exact");
   });
 });

@@ -132,7 +132,7 @@ describe("buildCallerContextSplice", () => {
     await expect(buildCallerContextSplice({
       currentDirectory: sshRoot,
       attachFiles: ["config"],
-    })).rejects.toThrow(/secret or credential file/u);
+    })).rejects.toThrow(/secret or credential directory/u);
     await expect(buildCallerContextSplice({
       currentDirectory: "   ",
       attachFiles: ["app.ts"],
@@ -200,5 +200,65 @@ describe("buildCallerContextSplice", () => {
     expect(item.originalBytes).toBe(800);
     expect(item.content.includes("\uFFFD")).toBe(false);
     expect(item.sha256).toBe(createHash("sha256").update(item.content).digest("hex"));
+  });
+
+  test("excludes blocked descendants during file-to-directory and directory-to-file git diff transitions", async () => {
+    // Case 1: tracked regular file `entry` replaced by directory `entry/.env` (D entry, A entry/.env).
+    const repo1 = await initTempGitRepo();
+    writeFileSync(join(repo1, "entry"), "regular-file-initial\n", "utf8");
+    await runGit(repo1, ["add", "entry"]);
+    await runGit(repo1, ["commit", "-m", "track entry file"]);
+
+    rmSync(join(repo1, "entry"));
+    mkdirSync(join(repo1, "entry"), { recursive: true });
+    writeFileSync(join(repo1, "entry", ".env"), "TRANSITION_SECRET_A=do-not-leak\n", "utf8");
+    writeFileSync(join(repo1, "entry", "notes.txt"), "safe-descendant-note\n", "utf8");
+    await runGit(repo1, ["add", "-A"]);
+
+    const splice1 = await buildCallerContextSplice({
+      currentDirectory: repo1,
+      attachDiff: true,
+    });
+    expect(splice1).not.toBeNull();
+    expect(splice1!.items[0]!.content).toContain("safe-descendant-note");
+    expect(splice1!.items[0]!.content).not.toContain("TRANSITION_SECRET_A");
+
+    // Case 2: inverse — tracked directory `entry/.env` replaced by regular file `entry` (D entry/.env, A entry).
+    const repo2 = await initTempGitRepo();
+    mkdirSync(join(repo2, "entry"), { recursive: true });
+    writeFileSync(join(repo2, "entry", ".env"), "TRANSITION_SECRET_B=do-not-leak\n", "utf8");
+    await runGit(repo2, ["add", "entry/.env"]);
+    await runGit(repo2, ["commit", "-m", "track entry/.env"]);
+
+    rmSync(join(repo2, "entry"), { recursive: true, force: true });
+    writeFileSync(join(repo2, "entry"), "safe-replacement-file\n", "utf8");
+    await runGit(repo2, ["add", "-A"]);
+
+    const splice2 = await buildCallerContextSplice({
+      currentDirectory: repo2,
+      attachDiff: true,
+    });
+    expect(splice2).not.toBeNull();
+    expect(splice2!.items[0]!.content).toContain("safe-replacement-file");
+    expect(splice2!.items[0]!.content).not.toContain("TRANSITION_SECRET_B");
+  });
+
+  test("rejects attachDiff when the git repository itself lives under a sensitive root such as .ssh", async () => {
+    const parent = mkdtempSync(join(tmpdir(), "scout-splice-ssh-root-"));
+    tempDirs.push(parent);
+    const sshRepo = join(parent, ".ssh");
+    mkdirSync(sshRepo, { recursive: true });
+    await runGit(sshRepo, ["init", "-q"]);
+    await runGit(sshRepo, ["config", "user.email", "test@openscout.local"]);
+    await runGit(sshRepo, ["config", "user.name", "Scout Test"]);
+    writeFileSync(join(sshRepo, "config"), "Host prod\n  IdentityFile ~/.ssh/id_ed25519\n", "utf8");
+    await runGit(sshRepo, ["add", "config"]);
+    await runGit(sshRepo, ["commit", "-m", "init ssh config"]);
+    writeFileSync(join(sshRepo, "config"), "Host prod\n  User root\n", "utf8");
+
+    await expect(buildCallerContextSplice({
+      currentDirectory: sshRepo,
+      attachDiff: true,
+    })).rejects.toThrow(/secret or credential directory/u);
   });
 });

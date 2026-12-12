@@ -5439,7 +5439,12 @@ export function createBrokerHttpRouter(
       }
       stateFilter = rawState as FlightState;
     }
-    const ownershipParam = url.searchParams.get("ownership")?.trim();
+    const rawOwnershipValues = url.searchParams.getAll("ownership");
+    if (rawOwnershipValues.length > 1) {
+      json(response, 400, { error: "invalid_flight_ownership", detail: "Duplicate 'ownership' query parameter." });
+      return;
+    }
+    const ownershipParam = rawOwnershipValues[0];
     if (ownershipParam !== undefined && ownershipParam !== "exact" && ownershipParam !== "causal") {
       json(response, 400, { error: "invalid_flight_ownership", detail: `Unknown ownership mode '${ownershipParam}'.` });
       return;

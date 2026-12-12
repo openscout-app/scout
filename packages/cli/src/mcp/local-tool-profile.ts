@@ -81,7 +81,7 @@ export function buildScoutQueryDescription(
 
   return [
     `Read-only local Scout brief & QuickJS query sandbox (${scopeText}; grants: ${enabled.join(",")}).`,
-    "Call with `{}` (zero args) for a fast hard-budgeted local brief without writing JS.",
+    "Call with `{}` (zero args) for a fast budgeted local brief without writing JS.",
     "Pass `code` to join/shape in one call, or `describe` for TypeScript declarations (never both).",
     `Example: \`${example}\``,
   ].join(" ");

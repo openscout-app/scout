@@ -801,11 +801,27 @@ describe("runAskWithOptions inline wait parity", () => {
             { agentId: "ag-1", label: "@agent-id:else" },
             { agentId: "ag-2", label: "@sid:different" },
             { agentId: "ag-3", label: "@binding:else" },
+            { agentId: "ag-4", label: "@https://example.org" },
           ],
         },
       },
     });
     expect(prefixReceipt.candidates?.map((c) => c.selector)).toEqual(["id:ag-1", "id:ag-2", "id:ag-3"]);
+
+    const urlReceipt = buildScoutAskReceipt({
+      target: { target: { kind: "agent_label", label: "remote" }, display: "@remote" },
+      currentDirectory: "/tmp",
+      result: {
+        usedBroker: true,
+        targetDiagnostic: {
+          state: "ambiguous",
+          candidates: [
+            { agentId: "ag-url", label: "@https://example.org" },
+          ],
+        },
+      },
+    });
+    expect(urlReceipt.candidates?.map((c) => c.selector)).toEqual(["id:ag-url"]);
   });
 
   test("parseAskCommandOptions handles --attach-diff, --attach-file, and rejects them on remote A2A URLs", () => {

@@ -56,6 +56,7 @@ function buildAmbiguousReceiptCandidates(
     const parsedLabel = cleanLabel ? parseScoutComposerRouteTarget(cleanLabel) : null;
     const safeForDirectTo = labelIsUnique
       && resolveRuntimeProfileFromTo(cleanLabel) === null
+      && !/^https?:\/\//iu.test(cleanLabel)
       && parsedLabel?.kind === "agent_label"
       && parsedLabel.label.replace(/^@+/u, "").toLowerCase() === cleanLabel.toLowerCase();
     const selector = safeForDirectTo ? cleanLabel : `id:${agentId}`;

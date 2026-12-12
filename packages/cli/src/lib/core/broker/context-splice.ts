@@ -187,57 +187,150 @@ function isWithinRoot(canonicalRoot: string, canonicalTarget: string): boolean {
   return !rel.startsWith("..") && !isAbsolute(rel) && rel !== "..";
 }
 
+function isSensitiveDirectoryRoot(dirPath: string): boolean {
+  return isSecretPathBlocked(dirPath) || isSecretPathBlocked(join(dirPath, "__probe__"));
+}
+
+function pinRealDirectory(dirPath: string, label = "Containment root"): { dev: number; ino: number } {
+  let st: ReturnType<typeof lstatSync>;
+  try {
+    st = lstatSync(dirPath);
+  } catch {
+    throw new ContextSpliceError("path_outside_root", `${label} is no longer accessible.`);
+  }
+  if (!st.isDirectory() || st.isSymbolicLink()) {
+    throw new ContextSpliceError("path_outside_root", `${label} must be a real directory.`);
+  }
+  return { dev: Number(st.dev), ino: Number(st.ino) };
+}
+
+function assertPinnedDirectoryUnchanged(
+  dirPath: string,
+  expectedDev: number,
+  expectedIno: number,
+  label = "Containment root",
+): void {
+  const current = pinRealDirectory(dirPath, label);
+  if (current.dev !== expectedDev || current.ino !== expectedIno) {
+    throw new ContextSpliceError("path_outside_root", `${label} changed during splice verification.`);
+  }
+}
+
+function verifySymlinkFreeDirChain(
+  canonicalRoot: string,
+  expectedRootDev: number,
+  expectedRootIno: number,
+  targetDir: string,
+  expectedTargetDev: number,
+  expectedTargetIno: number,
+): void {
+  assertPinnedDirectoryUnchanged(canonicalRoot, expectedRootDev, expectedRootIno, "Containment root");
+  const rel = relative(canonicalRoot, targetDir).split(sep).join("/");
+  if (!rel) {
+    if (expectedRootDev !== expectedTargetDev || expectedRootIno !== expectedTargetIno) {
+      throw new ContextSpliceError("path_outside_root", "Workspace identity mismatch against containment root.");
+    }
+    return;
+  }
+  const parts = rel.split("/").filter((segment) => segment.length > 0);
+  if (parts.some((segment) => segment === "." || segment === "..")) {
+    throw new ContextSpliceError("path_outside_root", "Workspace resolves outside containment root.");
+  }
+  let cursor = canonicalRoot;
+  for (const part of parts) {
+    cursor = join(cursor, part);
+    pinRealDirectory(cursor, "Workspace ancestor");
+  }
+  assertPinnedDirectoryUnchanged(cursor, expectedTargetDev, expectedTargetIno, "Workspace root");
+}
+
 async function resolveCanonicalContainmentRoot(currentDirectory: string): Promise<{
   root: string;
   rootDev: number;
   rootIno: number;
   canonicalCwd: string;
+  cwdDev: number;
+  cwdIno: number;
   gitTopLevel: string | null;
 }> {
   const trimmedCwd = currentDirectory?.trim();
   if (!trimmedCwd) {
     throw new ContextSpliceError("path_outside_root", "Context splicing requires a configured workspace root.");
   }
+  // Pin the initial canonical workspace identity SYNCHRONOUSLY before any async
+  // Git discovery so replacing the directory during `git rev-parse` fails closed.
   const canonicalCwd = realpathSync(resolve(trimmedCwd));
   if (canonicalCwd === "/") {
     throw new ContextSpliceError("path_outside_root", "Refused to splice from filesystem root '/'.");
   }
-  const pinDir = (dirPath: string) => {
-    const st = lstatSync(dirPath);
-    if (!st.isDirectory() || st.isSymbolicLink()) {
-      throw new ContextSpliceError("path_outside_root", "Containment root must be a real directory.");
-    }
-    return { dev: Number(st.dev), ino: Number(st.ino) };
-  };
+  if (isSensitiveDirectoryRoot(canonicalCwd)) {
+    throw new ContextSpliceError(
+      "secret_file_blocked",
+      `Refused to splice from secret or credential directory "${basename(canonicalCwd)}".`,
+    );
+  }
+  const initialCwd = pinRealDirectory(canonicalCwd, "Workspace root");
+
+  let gitRootOutput = "";
   try {
     const gitCheck = await execSystemFile("git", ["-C", canonicalCwd, "rev-parse", "--show-toplevel"], {
       timeoutMs: 3_000,
       maxStdoutBytes: 8 * 1024,
     });
-    const out = gitCheck.stdout.trim();
-    if (out) {
-      const canonicalGitRoot = realpathSync(out);
-      if (canonicalGitRoot !== "/" && isWithinRoot(canonicalGitRoot, canonicalCwd)) {
-        const pinned = pinDir(canonicalGitRoot);
-        return {
-          root: canonicalGitRoot,
-          rootDev: pinned.dev,
-          rootIno: pinned.ino,
-          canonicalCwd,
-          gitTopLevel: canonicalGitRoot,
-        };
-      }
-    }
-  } catch (error) {
-    if (error instanceof ContextSpliceError) throw error;
+    gitRootOutput = gitCheck.stdout.trim();
+  } catch {
     // Not a git repository or git unavailable: stay strictly inside canonicalCwd.
   }
-  const pinned = pinDir(canonicalCwd);
+
+  // Re-verify the original workspace identity immediately after async discovery.
+  assertPinnedDirectoryUnchanged(canonicalCwd, initialCwd.dev, initialCwd.ino, "Workspace root");
+
+  if (gitRootOutput) {
+    let canonicalGitRoot: string;
+    try {
+      canonicalGitRoot = realpathSync(gitRootOutput);
+    } catch {
+      throw new ContextSpliceError("path_outside_root", "Git repository root is not accessible.");
+    }
+    if (canonicalGitRoot === "/") {
+      throw new ContextSpliceError("path_outside_root", "Refused to splice from filesystem root '/'.");
+    }
+    if (!isWithinRoot(canonicalGitRoot, canonicalCwd)) {
+      throw new ContextSpliceError("path_outside_root", "Workspace does not reside inside reported git repository root.");
+    }
+    if (isSensitiveDirectoryRoot(canonicalGitRoot)) {
+      throw new ContextSpliceError(
+        "secret_file_blocked",
+        `Refused to splice from secret or credential directory "${basename(canonicalGitRoot)}".`,
+      );
+    }
+    const pinnedGitRoot = pinRealDirectory(canonicalGitRoot, "Containment root");
+    verifySymlinkFreeDirChain(
+      canonicalGitRoot,
+      pinnedGitRoot.dev,
+      pinnedGitRoot.ino,
+      canonicalCwd,
+      initialCwd.dev,
+      initialCwd.ino,
+    );
+    return {
+      root: canonicalGitRoot,
+      rootDev: pinnedGitRoot.dev,
+      rootIno: pinnedGitRoot.ino,
+      canonicalCwd,
+      cwdDev: initialCwd.dev,
+      cwdIno: initialCwd.ino,
+      gitTopLevel: canonicalGitRoot,
+    };
+  }
+
   return {
     root: canonicalCwd,
-    rootDev: pinned.dev,
-    rootIno: pinned.ino,
+    rootDev: initialCwd.dev,
+    rootIno: initialCwd.ino,
     canonicalCwd,
+    cwdDev: initialCwd.dev,
+    cwdIno: initialCwd.ino,
     gitTopLevel: null,
   };
 }
@@ -497,13 +590,21 @@ function readContainedRegularFile(
 }
 
 /**
- * Parse `git diff --name-status -z -M` output into safe, non-secret pathspecs.
- * If a rename/copy touches a secret path on EITHER side, BOTH sides are excluded.
+ * Parse `git diff --name-status -z -M -C --find-copies-harder` output into safe
+ * non-secret paths AND explicit blocked paths (evaluated against both relative
+ * and canonical repo paths). If a rename/copy touches a secret path on EITHER
+ * side, BOTH sides are placed in `blockedPaths`.
  */
-function parseSafeDiffPathspecsFromNameStatusZ(raw: string): string[] {
+function parseDiffPathPolicyFromNameStatusZ(
+  raw: string,
+  gitTopLevel: string,
+): { safePaths: string[]; blockedPaths: string[] } {
   const tokens = raw.split("\0");
   const safePaths = new Set<string>();
   const blockedPaths = new Set<string>();
+
+  const isBlockedRepoPath = (relPath: string): boolean =>
+    isSecretPathBlocked(relPath) || isSecretPathBlocked(join(gitTopLevel, relPath));
 
   let i = 0;
   while (i < tokens.length) {
@@ -514,7 +615,7 @@ function parseSafeDiffPathspecsFromNameStatusZ(raw: string): string[] {
       const oldPath = tokens[i++];
       const newPath = tokens[i++];
       if (!oldPath || !newPath) continue;
-      if (isSecretPathBlocked(oldPath) || isSecretPathBlocked(newPath)) {
+      if (isBlockedRepoPath(oldPath) || isBlockedRepoPath(newPath)) {
         blockedPaths.add(oldPath);
         blockedPaths.add(newPath);
       } else {
@@ -524,7 +625,7 @@ function parseSafeDiffPathspecsFromNameStatusZ(raw: string): string[] {
     } else {
       const filePath = tokens[i++];
       if (!filePath) continue;
-      if (isSecretPathBlocked(filePath)) {
+      if (isBlockedRepoPath(filePath)) {
         blockedPaths.add(filePath);
       } else {
         safePaths.add(filePath);
@@ -535,18 +636,26 @@ function parseSafeDiffPathspecsFromNameStatusZ(raw: string): string[] {
   for (const blocked of blockedPaths) {
     safePaths.delete(blocked);
   }
-  return [...safePaths];
+  return {
+    safePaths: [...safePaths],
+    blockedPaths: [...blockedPaths],
+  };
 }
 
 async function runContainedGitDiffRange(
   gitTopLevel: string,
+  rootDev: number,
+  rootIno: number,
+  canonicalCwd: string,
+  cwdDev: number,
+  cwdIno: number,
   diffArgs: readonly string[],
   maxBytes: number,
 ): Promise<string> {
-  // Always use `--literal-pathspecs` so filenames containing globs or pathspec
-  // magic (e.g. `*`, `*.ts`, `:(glob)*`) are NEVER expanded back into secret files.
-  // Enable `-M -C --find-copies-harder` so renames AND copies from secret paths
-  // (including unchanged tracked secret files) are both excluded by path policy.
+  verifySymlinkFreeDirChain(gitTopLevel, rootDev, rootIno, canonicalCwd, cwdDev, cwdIno);
+
+  // First pass uses global `--literal-pathspecs` + `-M -C --find-copies-harder`
+  // to collect NUL-delimited exact changed paths and classify safe vs blocked.
   // Note: filtering is path-policy based, not content-level secret scanning.
   const statusRes = await execSystemFile(
     "git",
@@ -570,43 +679,68 @@ async function runContainedGitDiffRange(
       maxStdoutBytes: 2 * 1024 * 1024,
     },
   );
-  const safePaths = parseSafeDiffPathspecsFromNameStatusZ(statusRes.stdout);
+  verifySymlinkFreeDirChain(gitTopLevel, rootDev, rootIno, canonicalCwd, cwdDev, cwdIno);
+
+  const { safePaths, blockedPaths } = parseDiffPathPolicyFromNameStatusZ(statusRes.stdout, gitTopLevel);
   if (safePaths.length === 0) {
     return "";
   }
+
+  // Second pass uses explicit `:(literal)<path>` for every safe path AND
+  // `:(exclude,literal)<path>` for every blocked path so:
+  // 1) Filenames containing `*`, `:(glob)*`, etc. stay 100% literal (no globbing), AND
+  // 2) A deleted/added safe path (e.g. `D entry`) NEVER implicitly selects a
+  //    blocked descendant (e.g. `A entry/.env`) via Git directory-prefix matching.
+  const literalPathspecs = [
+    ...safePaths.map((p) => `:(literal)${p}`),
+    ...blockedPaths.map((b) => `:(exclude,literal)${b}`),
+  ];
+
   const diffRes = await execSystemFile(
     "git",
     [
-      "--literal-pathspecs",
       "-C",
       gitTopLevel,
       "diff",
+      "-M",
+      "-C",
+      "--find-copies-harder",
       "--no-color",
       "--no-ext-diff",
       "--no-textconv",
       ...diffArgs,
       "--",
-      ...safePaths,
+      ...literalPathspecs,
     ],
     {
       timeoutMs: 5_000,
       maxStdoutBytes: Math.max(maxBytes * 8, 4 * 1024 * 1024),
     },
   );
+  verifySymlinkFreeDirChain(gitTopLevel, rootDev, rootIno, canonicalCwd, cwdDev, cwdIno);
   return diffRes.stdout;
 }
 
 async function readContainedGitDiff(
   attachDiff: boolean | string,
-  gitTopLevel: string | null,
+  containment: {
+    gitTopLevel: string | null;
+    rootDev: number;
+    rootIno: number;
+    canonicalCwd: string;
+    cwdDev: number;
+    cwdIno: number;
+  },
   maxBytes: number,
 ): Promise<ContextSpliceItem> {
+  const { gitTopLevel, rootDev, rootIno, canonicalCwd, cwdDev, cwdIno } = containment;
   if (!gitTopLevel) {
     throw new ContextSpliceError(
       "diff_failed",
       "Cannot attach diff: current directory is not inside a git repository.",
     );
   }
+  verifySymlinkFreeDirChain(gitTopLevel, rootDev, rootIno, canonicalCwd, cwdDev, cwdIno);
 
   let revRange: string | null = null;
   if (typeof attachDiff === "string") {
@@ -629,8 +763,9 @@ async function readContainedGitDiff(
   let label: string;
   if (revRange) {
     try {
-      rawText = await runContainedGitDiffRange(gitTopLevel, [revRange], maxBytes);
+      rawText = await runContainedGitDiffRange(gitTopLevel, rootDev, rootIno, canonicalCwd, cwdDev, cwdIno, [revRange], maxBytes);
     } catch (error) {
+      if (error instanceof ContextSpliceError) throw error;
       throw new ContextSpliceError(
         "diff_failed",
         `git diff ${revRange} failed: ${error instanceof Error ? error.message : String(error)}`,
@@ -651,8 +786,9 @@ async function readContainedGitDiff(
 
     if (hasHead) {
       try {
-        rawText = await runContainedGitDiffRange(gitTopLevel, ["HEAD"], maxBytes);
+        rawText = await runContainedGitDiffRange(gitTopLevel, rootDev, rootIno, canonicalCwd, cwdDev, cwdIno, ["HEAD"], maxBytes);
       } catch (error) {
+        if (error instanceof ContextSpliceError) throw error;
         throw new ContextSpliceError(
           "diff_failed",
           `git diff HEAD failed: ${error instanceof Error ? error.message : String(error)}`,
@@ -661,10 +797,11 @@ async function readContainedGitDiff(
       label = "git diff HEAD";
     } else {
       try {
-        const staged = await runContainedGitDiffRange(gitTopLevel, ["--cached"], maxBytes);
-        const unstaged = await runContainedGitDiffRange(gitTopLevel, [], maxBytes);
+        const staged = await runContainedGitDiffRange(gitTopLevel, rootDev, rootIno, canonicalCwd, cwdDev, cwdIno, ["--cached"], maxBytes);
+        const unstaged = await runContainedGitDiffRange(gitTopLevel, rootDev, rootIno, canonicalCwd, cwdDev, cwdIno, [], maxBytes);
         rawText = `${staged}${unstaged}`;
       } catch (error) {
+        if (error instanceof ContextSpliceError) throw error;
         throw new ContextSpliceError(
           "diff_failed",
           `git diff failed: ${error instanceof Error ? error.message : String(error)}`,
@@ -714,11 +851,12 @@ export async function buildCallerContextSplice(
   const maxDiffBytes = input.maxDiffBytes ?? DEFAULT_MAX_DIFF_BYTES;
   const maxTotalBytes = input.maxTotalBytes ?? DEFAULT_MAX_TOTAL_SPLICE_BYTES;
 
-  const { root, rootDev, rootIno, canonicalCwd, gitTopLevel } = await resolveCanonicalContainmentRoot(input.currentDirectory);
+  const containment = await resolveCanonicalContainmentRoot(input.currentDirectory);
+  const { root, rootDev, rootIno, canonicalCwd } = containment;
   const rawItems: ContextSpliceItem[] = [];
 
   if (hasDiff) {
-    rawItems.push(await readContainedGitDiff(input.attachDiff!, gitTopLevel, maxDiffBytes));
+    rawItems.push(await readContainedGitDiff(input.attachDiff!, containment, maxDiffBytes));
   }
 
   const seenCanonicalLabels = new Set<string>();

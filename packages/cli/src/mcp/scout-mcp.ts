@@ -3911,7 +3911,7 @@ export function buildScoutMcpInstructions(
   }
   if (hasQuery) {
     lines.push(
-      "- Local read brief & multi-source queries: `scout_query` (call with `{}` for a fast hard-budgeted local brief without writing JS, `code` to join local metadata in one call, or `describe: \"all\"` for TypeScript declarations).",
+      "- Local read brief & multi-source queries: `scout_query` (call with `{}` for a fast budgeted local brief without writing JS, `code` to join local metadata in one call, or `describe: \"all\"` for TypeScript declarations).",
     );
   }
   if (hasBoard) {
@@ -8532,7 +8532,7 @@ export function createScoutMcpServer(options: {
 
           if (opts?.flightId) {
             if (ownerScope === "session" && explicitSessionId) {
-              let sessionResult: { flights: ScoutFlightRecord[]; totalMatched?: number };
+              let sessionResult: { flights: ScoutFlightRecord[]; totalMatched?: number; ownership?: "exact" | "causal" };
               try {
                 sessionResult = await fetchScopedBrokerFlights({
                   requesterSessionId: explicitSessionId,
@@ -8544,6 +8544,12 @@ export function createScoutMcpServer(options: {
                 throw new ScoutQueryOperationError(
                   `Broker unavailable while reading flight '${opts.flightId}': ${error instanceof Error ? error.message : String(error)}`,
                   { retryable: true },
+                );
+              }
+              if (sessionResult.ownership !== "exact") {
+                throw new ScoutQueryOperationError(
+                  "Broker does not support exact session-owned flight queries.",
+                  { retryable: false },
                 );
               }
               const bySession = sessionResult.flights.find((f) => (
@@ -8615,6 +8621,13 @@ export function createScoutMcpServer(options: {
             throw new ScoutQueryOperationError(
               `Broker unavailable while listing flights: ${error instanceof Error ? error.message : String(error)}`,
               { retryable: true },
+            );
+          }
+
+          if (ownerScope === "session" && explicitSessionId && scopedResult.ownership !== "exact") {
+            throw new ScoutQueryOperationError(
+              "Broker does not support exact session-owned flight queries.",
+              { retryable: false },
             );
           }
 
@@ -8894,7 +8907,7 @@ export function createScoutMcpServer(options: {
         };
       }
 
-      // Zero-arg `scout_query({})`: hard-budgeted, local-only brief strictly scoped
+      // Zero-arg `scout_query({})`: cooperatively budgeted, local-only brief strictly scoped
       // to the active profile's read grants (zero JS output tokens, zero `next` field).
       if (isBriefMode) {
         const opById = new Map(operations.map((op) => [op.id, op]));

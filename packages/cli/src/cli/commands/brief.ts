@@ -23,10 +23,10 @@ export function renderBriefCommandHelp(): string {
   return [
     "Usage: scout brief [--json] [--budget-ms <50..5000>] [--limit <1..50>] [--project <name|path>] [--active]",
     "",
-    "Hard-budgeted, machine-local read snapshot: node, local agents, observed sessions,",
+    "Cooperative-budgeted, machine-local read snapshot: node, local agents, observed sessions,",
     "caller-owned flights, pure cached provider headroom, and explicit coverage.",
     "",
-    "  --budget-ms <ms>  Hard wall-clock budget in milliseconds (50..5000, default 1500)",
+    "  --budget-ms <ms>  Cooperative wall-clock budget in milliseconds (50..5000, default 1500)",
     "  --limit <n>       Cap agents, sessions, and flights per section (1..50)",
     "  --project <ref>   Filter sessions by project name or path",
     "  --active          Only include active observed sessions (--active-only also accepted)",
