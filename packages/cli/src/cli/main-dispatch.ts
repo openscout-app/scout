@@ -20,6 +20,7 @@ import { resolveReservedScoutExtension, ScoutCommandUnavailableError, renderScou
 import { runAskWithOptions } from "./commands/ask.ts";
 import { loadScoutCommandHandler } from "./commands/index.ts";
 import { renderScoutHelp } from "./help.ts";
+import { hasHelpFlagBeforeSeparator } from "./help-flag.ts";
 import { parseImplicitAskCommandOptions } from "./options.ts";
 import { findScoutCommandRegistration, unknownScoutCommandMessage } from "./registry.ts";
 import { findScoutExtension, runScoutExtension, scoutExtensionEnv } from "./extensions.ts";
@@ -157,7 +158,7 @@ async function main() {
     }
   }
   if (!registration) {
-    if (commandArgs.includes("--help") || commandArgs.includes("-h")) {
+    if (hasHelpFlagBeforeSeparator(commandArgs)) {
       throw new ScoutCliError(unknownScoutCommandMessage(command, SCOUT_APP_VERSION));
     }
     // Never turn harness hook invocations or hook verbs into implicit asks:
@@ -207,7 +208,7 @@ async function main() {
  * Every command claims the operator only on a request that key signs.
  */
 async function adoptOperatorTerminalKeyFor(command: string, args: string[], env: NodeJS.ProcessEnv): Promise<void> {
-  if (args.includes("--help") || args.includes("-h")) return;
+  if (hasHelpFlagBeforeSeparator(args)) return;
   const { adoptOperatorTerminalKey, installUnsignedOperatorClaimPolicy } = await import("./operator-terminal-attribution.ts");
   installUnsignedOperatorClaimPolicy(env);
   await adoptOperatorTerminalKey(command, {

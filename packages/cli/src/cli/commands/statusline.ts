@@ -9,11 +9,22 @@ import {
 } from "@openscout/runtime/claude-statusline";
 
 import type { ScoutCommandContext } from "../context.ts";
+import { hasHelpFlagBeforeSeparator } from "../help-flag.ts";
 
 const DELEGATE_TIMEOUT_MS = 150;
 const MAX_DELEGATE_OUTPUT_BYTES = 64 * 1024;
 
+export const STATUSLINE_HELP = [
+  "Usage: scout statusline claude [--delegate | --no-delegate] < statusline.json",
+  "",
+  "Internal Claude Code statusline hook capturing session metadata for Scout.",
+].join("\n");
+
 export async function runStatuslineCommand(context: ScoutCommandContext, args: string[]): Promise<void> {
+  if (hasHelpFlagBeforeSeparator(args)) {
+    context.output.writeText(STATUSLINE_HELP);
+    return;
+  }
   const [provider, ...rest] = args;
   if (provider !== "claude") {
     context.output.writeText("usage: scout statusline claude");

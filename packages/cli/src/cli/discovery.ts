@@ -3,6 +3,7 @@ import { scoutDiscoveryEnv } from "./discovery-env.ts";
 import { scoutCommandHelp } from "./command-help.ts";
 import { renderScoutHelp } from "./help.ts";
 import { renderScoutCompletion, scoutCompletionCandidates } from "./completion.ts";
+import { hasFlagBeforeSeparator, hasHelpFlagBeforeSeparator } from "./help-flag.ts";
 
 /** Run before service imports, instance selection, local settings or maintenance. */
 export async function runScoutDiscovery(argv: string[], version: string, env = process.env, write = (s: string) => console.log(s)): Promise<boolean> {
@@ -17,6 +18,9 @@ export async function runScoutDiscovery(argv: string[], version: string, env = p
   }
   if (argv[start] === "relay") start++;
   const command = argv[start];
+  const sepIndex = argv.indexOf("--");
+  const headArgv = sepIndex < 0 ? argv : argv.slice(0, sepIndex);
+  const json = hasFlagBeforeSeparator(argv, "--json");
   if (command === "completion") {
     env = scoutDiscoveryEnv(env, extracted.instance);
     const args = argv.slice(start + 1);
@@ -24,8 +28,8 @@ export async function runScoutDiscovery(argv: string[], version: string, env = p
       if (!/^\d{1,2}$/.test(args[1] ?? "") || args[2] !== "--") throw new Error("invalid completion query");
       const candidates = await scoutCompletionCandidates(args.slice(3), Number(args[1]), env, version);
       if (candidates.length) write(candidates.join("\n"));
-    } else if (argv.slice(0, start).some(arg => arg === "--help" || arg === "-h") || args.some(arg => arg === "--help" || arg === "-h")) {
-      if (argv.includes("--json")) write(JSON.stringify(scoutCommandHelp(["completion"], version, env)));
+    } else if (hasHelpFlagBeforeSeparator(argv.slice(0, start)) || hasHelpFlagBeforeSeparator(args)) {
+      if (json) write(JSON.stringify(scoutCommandHelp(["completion"], version, env)));
       else write("Usage: scout completion zsh|bash|fish\nGenerate a shell script. See scout help completion --json and the Extensions documentation.");
     } else {
       if (args.length !== 1) throw new Error("usage: scout completion zsh|bash|fish");
@@ -33,11 +37,10 @@ export async function runScoutDiscovery(argv: string[], version: string, env = p
     }
     return true;
   }
-  const json = argv.includes("--json");
-  if (command === "help" || (json && (argv.includes("--help") || argv.includes("-h")))) {
+  if (command === "help" || (json && hasHelpFlagBeforeSeparator(argv))) {
     env = scoutDiscoveryEnv(env, extracted.instance);
-    const path = argv.slice(command === "help" ? start + 1 : start).filter(arg => !["--json", "--help", "-h", "--detail"].includes(arg));
-    if (!path.length && !json) write(renderScoutHelp(version, argv.includes("--detail")));
+    const path = headArgv.slice(command === "help" ? start + 1 : start).filter(arg => !["--json", "--help", "-h", "--detail"].includes(arg));
+    if (!path.length && !json) write(renderScoutHelp(version, headArgv.includes("--detail")));
     else {
       const help = scoutCommandHelp(path, version, env);
       write(json ? JSON.stringify(help) : help.markdown!);

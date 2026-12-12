@@ -20,6 +20,7 @@ import {
 import "./profile-hooks.ts";
 import type { ScoutCommandContext } from "../context.ts";
 import { defaultScoutContextDirectory } from "../context.ts";
+import { hasHelpFlagBeforeSeparator } from "../help-flag.ts";
 
 async function runAgentNamesConfig(args: string[]): Promise<void> {
   const [action, ...rest] = args;
@@ -62,6 +63,10 @@ function printUsage(): never {
 }
 
 export async function runConfigCommand(context: ScoutCommandContext, args: string[]): Promise<void> {
+  if (hasHelpFlagBeforeSeparator(args)) {
+    context.output.writeText(formatUserConfigUsageLines().join("\n"));
+    return;
+  }
   const [subcommand, id, ...rest] = args;
 
   if (subcommand === "agent-names") {

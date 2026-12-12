@@ -25,6 +25,7 @@ import {
 
 import { resolveScoutBrokerControlUrl } from "@openscout/runtime/daemon";
 import type { ScoutCommandContext } from "../context.ts";
+import { hasHelpFlagBeforeSeparator } from "../help-flag.ts";
 
 /**
  * `scout permission-hook <claude|antigravity>`:
@@ -138,7 +139,17 @@ export type PermissionHookDeps = {
 /** The longest an Antigravity hook stays open after its answer, for the lifecycle send. */
 const LIFECYCLE_FORWARD_WAIT_MS = 300;
 
-export async function runPermissionHookCommand(_context: ScoutCommandContext, args: string[]): Promise<void> {
+export const PERMISSION_HOOK_HELP = [
+  "Usage: scout permission-hook <claude|antigravity> < hook.json",
+  "",
+  "Internal harness hook entrypoint bridging tool permission events to the local Scout runtime.",
+].join("\n");
+
+export async function runPermissionHookCommand(context: ScoutCommandContext, args: string[]): Promise<void> {
+  if (hasHelpFlagBeforeSeparator(args)) {
+    context.output.writeText(PERMISSION_HOOK_HELP);
+    return;
+  }
   const target = args[0];
   if ((target !== "claude" && target !== "antigravity") || process.stdin.isTTY) {
     process.stderr.write("usage: scout permission-hook <claude|antigravity> < hook.json\n");

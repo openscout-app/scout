@@ -5,6 +5,7 @@ import { findNearestProjectRoot } from "@openscout/runtime/setup";
 import type { ScoutCommandContext } from "../context.ts";
 import { defaultScoutContextDirectory } from "../context.ts";
 import { parseContextRootCommandOptions } from "../options.ts";
+import { hasHelpFlagBeforeSeparator } from "../help-flag.ts";
 import { resolveScoutBrokerUrl, resolveScoutSenderId } from "../../lib/core/broker/service.ts";
 import { resolveScoutAppRoot, resolveScoutWorkspaceRoot } from "../../lib/shared/paths.ts";
 
@@ -121,7 +122,21 @@ function renderScoutEnvReport(report: ScoutEnvReport): string {
   ].join("\n");
 }
 
+export const ENV_HELP = [
+  "Usage: scout env [--context-root <path>] [--json]",
+  "",
+  "Show resolved Scout executable, agent identity, workspace root, and broker URL.",
+  "",
+  "Flags:",
+  "  --context-root <path>  Resolve project and identity from this directory",
+  "  --json                 Emit structured JSON",
+].join("\n");
+
 export async function runEnvCommand(context: ScoutCommandContext, args: string[]): Promise<void> {
+  if (hasHelpFlagBeforeSeparator(args)) {
+    context.output.writeText(ENV_HELP);
+    return;
+  }
   const options = parseContextRootCommandOptions("env", args, defaultScoutContextDirectory(context));
   const report = await loadScoutEnvReport(context, options.currentDirectory);
   context.output.writeValue(report, renderScoutEnvReport);

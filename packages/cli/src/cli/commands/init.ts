@@ -1,5 +1,6 @@
 import type { ScoutCommandContext } from "../context.ts";
 import { ScoutCliError } from "../errors.ts";
+import { hasHelpFlagBeforeSeparator } from "../help-flag.ts";
 import {
   DEFAULT_LOCAL_CONFIG,
   loadLocalConfig,
@@ -77,7 +78,25 @@ function parsePortFlag(flag: string, raw: string | undefined): number {
   return port;
 }
 
+export const INIT_HELP = [
+  "Usage: scout init [--force] [--host <addr>] [--broker-port <n>] [--web-port <n>] [--pairing-port <n>] [--web-local-name <name>]",
+  "",
+  "Write ~/.openscout/config.json with local host and port defaults.",
+  "",
+  "Flags:",
+  "  --force, -f             Overwrite an existing config file",
+  "  --host <addr>           Bind address (default 127.0.0.1)",
+  "  --broker-port <port>    Broker HTTP port",
+  "  --web-port <port>       Scout Web port",
+  "  --pairing-port <port>   Pairing port",
+  "  --web-local-name <name> Local mDNS hostname under scout.local",
+].join("\n");
+
 export async function runInitCommand(context: ScoutCommandContext, args: string[]): Promise<void> {
+  if (hasHelpFlagBeforeSeparator(args)) {
+    context.output.writeText(INIT_HELP);
+    return;
+  }
   const options = parseInitOptions(args);
   const path = localConfigPath();
   const existed = localConfigExists();
