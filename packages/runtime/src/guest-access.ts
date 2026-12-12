@@ -340,6 +340,15 @@ export class GuestGrantStore {
     return rows.map(fromRow);
   }
 
+  /** Existence check unbounded by list() pagination. */
+  hasActiveGrant(now: number = Date.now()): boolean {
+    this.ensure();
+    const row = this.db
+      .query("SELECT 1 AS ok FROM guest_grants WHERE revoked_at IS NULL AND expires_at > ?1 LIMIT 1")
+      .get(now);
+    return Boolean(row);
+  }
+
   /** Idempotent: returns the grant with its (first) revocation time. */
   revoke(selector: { grantId?: string; requestId?: string }, now: number = Date.now()): GuestGrantRecord | undefined {
     this.ensure();

@@ -479,6 +479,7 @@ import {
 } from "./workload-grant.js";
 import {
   createMeshBindController,
+  findMeshTlsBindAddresses,
   readPersistedAdvertiseScope,
   type MeshBindController,
   type MeshBindState,
@@ -5544,6 +5545,16 @@ const routeRequest = createBrokerHttpRouter({
     nodeId,
     nodeKeyId: nodeIdentityKeyId,
     nodeCard: currentSignedNodeCard,
+    ensureGuestTransport: async () => {
+      if (!meshBindController || meshInstanceRefusal) return;
+      await meshBindController.setGuestTransportActive(true);
+    },
+    onGuestGrantRevoked: async () => {
+      if (!meshBindController || meshInstanceRefusal) return;
+      if (!guestGrantStore?.hasActiveGrant(Date.now())) {
+        await meshBindController.setGuestTransportActive(false);
+      }
+    },
     // Milestone one: only agents whose authority is this node. A guest ask is
     // never forwarded to, or recreated on, another node.
     listAgents: () => Object.values(runtime.snapshot().agents)
@@ -5887,6 +5898,8 @@ try {
     loopbackBrokerUrl: brokerControlUrl,
     supportDirectory,
     logger: console,
+    hasActiveGuestGrant: () => Boolean(guestGrantStore?.hasActiveGrant(Date.now())),
+    resolveGuestTlsAddresses: () => findMeshTlsBindAddresses(undefined, true),
     onStateChange: async (state) => {
       advertiseScope = state.scope;
       brokerUrl = state.brokerUrl;
@@ -5901,6 +5914,14 @@ try {
     },
   });
   await meshBindController.start(bootAdvertiseScope);
+  if (!meshInstanceRefusal && guestGrantStore?.hasActiveGrant(Date.now())) {
+    await meshBindController.setGuestTransportActive(true).catch((error) => {
+      console.warn(
+        "[openscout-runtime] guest-only TLS startup bind deferred:",
+        error instanceof Error ? error.message : String(error),
+      );
+    });
+  }
   // Refresh mutable advertise/url from the controller's actual state.
   {
     const state = meshBindController.getState();
