@@ -5,6 +5,7 @@ import { describe, expect, test } from "bun:test";
 import type { ObservedSessionMaterials } from "@openscout/protocol";
 import { createScoutCommandContext } from "./context.ts";
 import { parseScoutArgv } from "./argv.ts";
+import { runScoutDiscovery } from "./discovery.ts";
 import { parseObservedSessionSelector, readScoutRuntimeJson } from "./runtime-read.ts";
 import { runDiffCommand } from "./commands/diff.ts";
 import { runSessionCommand } from "./commands/session.ts";
@@ -113,6 +114,12 @@ describe("runtime read consumers without web", () => {
       args: ["worktree", "--", "--json"],
       outputMode: "json",
     });
+    const discoveryWrites: string[] = [];
+    expect(await runScoutDiscovery(["diff", "worktree", "--file", "--help", "--json"], "test", {}, (s) => discoveryWrites.push(s))).toBe(false);
+    expect(await runScoutDiscovery(["diff", "worktree", "--file", "-h", "--json"], "test", {}, (s) => discoveryWrites.push(s))).toBe(false);
+    expect(discoveryWrites).toEqual([]);
+    expect(await runScoutDiscovery(["diff", "worktree", "--help", "--json"], "test", {}, (s) => discoveryWrites.push(s))).toBe(true);
+    expect(JSON.parse(discoveryWrites[0]!)).toMatchObject({ path: ["diff", "worktree"] });
     expect(parseObservedSessionSelector(["--node", "node-a", "--harness", "codex", "--", "--help"])).toEqual({
       nodeId: "node-a",
       harness: "codex",
