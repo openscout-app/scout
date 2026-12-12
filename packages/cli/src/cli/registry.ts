@@ -60,6 +60,11 @@ export const SCOUT_COMMANDS: ScoutCommandRegistration[] = [
   { name: "tell", hidden: true, summary: "Removed; use ask or reply" },
   { name: "session", summary: "Actions on a harness session" },
   {
+    name: "brief",
+    summary: "Hard-budgeted local snapshot of agents, sessions, flights, and quotas",
+    grammar: { flags: "--active --active-only --budget-ms= --limit= --project=" },
+  },
+  {
     name: "radar",
     summary: "Live read-only fleet brief of observed sessions",
     grammar: { flags: "--active --all --all-hosts --context-root= --host= --interpret= --limit= --machine= --on= --project= --question= --runtime= --since=" },

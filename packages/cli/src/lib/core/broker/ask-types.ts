@@ -1,4 +1,5 @@
 import type { AgentHarness, ExecutionMode, SandboxRequest, ScoutCompletionRequest, ScoutCompletionRelation, ScoutCompletionState, RouteAliasScope, ScoutExecutionResolution, SessionPlacement } from "@openscout/protocol";
+import type { ContextSpliceSummary } from "./context-splice.ts";
 
 export type ScoutAskWorkspace = "same" | "new_worktree";
 export type ScoutAskSession = "reuse" | "new";
@@ -122,6 +123,13 @@ export type ScoutAskError = {
   reason?: string;
 };
 
+export type ScoutAskReceiptCandidate = {
+  /** Directly copyable, unambiguous selector for `ask --to` / MCP `ask({ to })`. */
+  selector: string;
+  agentId: string;
+  label?: string;
+};
+
 export type ScoutAskReceipt = {
   ok: boolean;
   state: ScoutAskState;
@@ -149,6 +157,10 @@ export type ScoutAskReceipt = {
     method: "notifications/scout/reply";
     status: "scheduled" | "not_scheduled";
   };
+  /** Up to 3 directly copyable selectors returned when `state === "ambiguous"`. */
+  candidates?: ScoutAskReceiptCandidate[];
+  /** Caller-side SHA-256 sealed context splice summary (`+diff` / `+file`). */
+  contextSplice?: ContextSpliceSummary;
   next?: ScoutAskNextCall;
   error?: ScoutAskError;
 };

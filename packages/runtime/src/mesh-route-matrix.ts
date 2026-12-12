@@ -184,6 +184,7 @@ const MESH_ROUTE_MATRIX: Record<string, MeshRouteTier> = {
   "POST /v1/desk/loose-end": "local",
   "GET /v1/boards": "local",
   "GET /v1/boards/:id": "local",
+  "GET /v1/brief": "local",
   "GET /v1/work/board": "local",
   "GET /v1/work/lifecycles": "local",
   "GET /v1/work/moves": "local",

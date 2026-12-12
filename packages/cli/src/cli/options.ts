@@ -73,6 +73,10 @@ export type ScoutAskCommandOptions = ContextRootOptions & {
   decisionFile?: string;
   /** `--callback <file>`: read into `task.callback` when the ask is sent. */
   callbackFile?: string;
+  /** `--attach-diff[=<rev>]`: splice caller-side git diff into the ask body with SHA-256 seal. */
+  attachDiff?: boolean | string;
+  /** `--attach-file <path>`: splice caller-side repo-contained file(s) into the ask body with SHA-256 seal. */
+  attachFiles?: string[];
   agentName: string | null;
   requestId?: string;
   completion?: ScoutCompletionRequest;
@@ -965,6 +969,8 @@ export function parseAskCommandOptions(
   let promptFile: string | undefined;
   let callbackFile: string | undefined;
   let decisionFile: string | undefined;
+  let attachDiff: boolean | string | undefined;
+  const attachFiles: string[] = [];
   let aliasProject: string | undefined;
   let aliasHost: string | undefined;
   let a2aToken: string | undefined;
@@ -1260,6 +1266,25 @@ export function parseAskCommandOptions(
       index = value.nextIndex;
       continue;
     }
+    if (current === "--attach-diff") {
+      if (attachDiff !== undefined) throw new ScoutCliError("--attach-diff may appear only once");
+      attachDiff = true;
+      continue;
+    }
+    if (current.startsWith("--attach-diff=")) {
+      if (attachDiff !== undefined) throw new ScoutCliError("--attach-diff may appear only once");
+      const rev = current.slice("--attach-diff=".length).trim();
+      if (!rev) missingFlagValue("--attach-diff");
+      attachDiff = rev;
+      continue;
+    }
+    if (current === "--attach-file" || current.startsWith("--attach-file=")) {
+      const value = parseAskFlagValue(parsed.args, index, "--attach-file");
+      if (!value.value.trim() || value.value.startsWith("--")) missingFlagValue("--attach-file");
+      attachFiles.push(value.value.trim());
+      index = value.nextIndex;
+      continue;
+    }
     if (current === "--a2a-token" || current.startsWith("--a2a-token=")) {
       if (a2aToken) throw new ScoutCliError("--a2a-token may appear only once");
       const value = parseAskFlagValue(parsed.args, index, "--a2a-token");
@@ -1415,6 +1440,8 @@ export function parseAskCommandOptions(
     ...(image ? { image } : {}),
     ...(callbackFile ? { callbackFile } : {}),
     ...(decisionFile ? { decisionFile } : {}),
+    ...(attachDiff !== undefined ? { attachDiff } : {}),
+    ...(attachFiles.length ? { attachFiles } : {}),
     ...(targetLabel ? { targetLabel } : {}),
     ...(requestId ? { requestId } : {}),
     ...(completion ? { completion } : {}),

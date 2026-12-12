@@ -138,6 +138,7 @@ export function renderMcpCommandHelp(): string {
     `  ${Object.keys(LOCAL_MCP_TOOL_GROUPS).join(", ")}`,
     "The flag overrides OPENSCOUT_MCP_PROFILE. Use --profile default for no groups.",
     "--profile coordination serves coordination and inline app tools without scua_* (composes with computer or optional groups, e.g. coordination,query).",
+    "--profile lean serves 5 minimal coordination tools (ask, reply, invocations_wait, show, scout_query) with read-only metadata collapsed into scout_query (composes with computer or optional groups).",
     "--profile computer serves only the computer-use (scua_*) tools on its own, or composes with coordination/optional groups (e.g. coordination,computer).",
     "",
     "Route with tool fields, not quoted handles in the body. Use ask for tasks,",

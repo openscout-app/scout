@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, test } from "bun:test";
@@ -204,6 +204,8 @@ async function connectTestServer(options: {
   onMeshOverviewCalled?: () => void;
   onCrewSummaryCalled?: () => void;
   onAskCalled?: () => void;
+  askHandlerImpl?: NonNullable<Parameters<typeof createScoutMcpServer>[0]["dependencies"]>["scoutAskHandler"];
+  defaultCurrentDirectory?: string;
 } = {}) {
   const watchStorePath = options.watchStorePath ?? makeWatchStorePath();
   let claudeRem = options.claudeRemaining ?? 64;
@@ -212,11 +214,11 @@ async function connectTestServer(options: {
   const agentEnv = options.agentEnv === undefined ? senderId : options.agentEnv;
   const sessionId = options.sessionId === undefined ? "sess-test-1" : options.sessionId;
   const flights = options.flights ?? [];
-  const profileFilter = options.toolFilter ?? resolveLocalMcpProfile(options.profile ?? "query").includes;
+  const resolvedProfile = options.toolFilter ? undefined : resolveLocalMcpProfile(options.profile ?? "query");
 
   const server = createScoutMcpServer({
-    defaultCurrentDirectory: process.cwd(),
-    toolFilter: profileFilter,
+    defaultCurrentDirectory: options.defaultCurrentDirectory ?? process.cwd(),
+    ...(resolvedProfile ? { profile: resolvedProfile } : { toolFilter: options.toolFilter }),
     env: {
       PATH: process.env.PATH,
       ...(sessionId ? { OPENSCOUT_SESSION_ID: sessionId } : {}),
@@ -305,10 +307,10 @@ async function connectTestServer(options: {
         }),
       providerNow: () => NOW,
       addressServiceDeps: options.addressServiceDeps,
-      scoutAskHandler: async () => {
+      scoutAskHandler: options.askHandlerImpl ?? (async () => {
         options.onAskCalled?.();
         throw new Error("scoutAskHandler must never be reachable from scout_query");
-      },
+      }),
     },
   });
 
@@ -421,15 +423,29 @@ describe("providers and scout_query MCP tools", () => {
     }
   });
 
-  test("scout_query enforces strict XOR (including whitespace code) and maintains describe/binding parity under toolFilter", async () => {
+  test("scout_query supports zero-arg bounded brief, enforces code/describe mutual exclusion, and maintains grant parity", async () => {
     const harness = await connectTestServer({
       toolFilter: (name) => name === "scout_query" || name === "whoami",
     });
     try {
-      const neither = await harness.client.callTool({ name: "scout_query", arguments: {} });
-      expect(neither.isError).toBe(true);
-      expect((neither.structuredContent as { field?: string; retryable: boolean }).field).toBe("code");
-      expect((neither.structuredContent as { retryable: boolean }).retryable).toBe(false);
+      // Zero-arg `{}` returns bounded local brief strictly scoped to enabled grants (only whoami here).
+      const zeroArg = await harness.client.callTool({ name: "scout_query", arguments: {} });
+      expect(zeroArg.isError).not.toBe(true);
+      const brief = zeroArg.structuredContent as Record<string, any>;
+      expect(brief.ok).toBe(true);
+      expect(brief.mode).toBe("brief");
+      expect(brief.schema).toBe("scout.brief/v1");
+      expect(brief.next).toBeUndefined();
+      expect(brief.whoami).toBeDefined();
+      // Must NOT widen grants beyond toolFilter!
+      expect(brief.agents).toBeUndefined();
+      expect(brief.sessions).toBeUndefined();
+      expect(brief.flights).toBeUndefined();
+      expect(brief.providers).toBeUndefined();
+      expect(brief.coverage).toMatchObject({ status: "complete", timedOut: [] });
+      const briefText = (zeroArg.content as Array<{ type: string; text: string }>)[0]?.text ?? "";
+      expect(briefText).not.toContain("\n");
+      expect(JSON.parse(briefText).schema).toBe("scout.brief/v1");
 
       const both = await harness.client.callTool({
         name: "scout_query",
@@ -1704,6 +1720,146 @@ describe("providers and scout_query MCP tools", () => {
       else process.env.OPENSCOUT_BROKER_URL = prevUrl;
       brokerB.stop(true);
       await new Promise<void>((resolve) => brokerA.close(() => resolve()));
+    }
+  });
+
+  test("lean profile exposes 5 tools, authorizes full read-only scout_query grants, and enforces zero-arg brief budget", async () => {
+    const harness = await connectTestServer({
+      profile: "lean",
+      searchAgentsDelayMs: 180,
+    });
+    try {
+      const listed = await harness.client.listTools();
+      expect(listed.tools.map((t) => t.name).sort()).toEqual([
+        "ask",
+        "invocations_wait",
+        "reply",
+        "scout_query",
+        "show",
+      ]);
+
+      const queryTool = listed.tools.find((t) => t.name === "scout_query")!;
+      expect(queryTool.description).toContain("Promise.all([scout.agents(");
+      expect(queryTool.description).toContain("`{}`");
+
+      // Zero-arg brief under tight budget returns partial coverage without hanging.
+      const started = performance.now();
+      const partialRes = await harness.client.callTool({
+        name: "scout_query",
+        arguments: { timeoutMs: 60 },
+      });
+      expect(performance.now() - started).toBeLessThan(170);
+      expect(partialRes.isError).not.toBe(true);
+      const partial = partialRes.structuredContent as Record<string, any>;
+      expect(partial.mode).toBe("brief");
+      expect(partial.next).toBeUndefined();
+      expect(partial.coverage.status).toBe("partial");
+      expect(partial.coverage.timedOut).toContain("agents");
+      expect(partial.sessions).toBeDefined();
+      expect(partial.whoami).toBeDefined();
+
+      // Code mode inside `lean` can join agents + sessions in one Promise.all call.
+      const joinedRes = await harness.client.callTool({
+        name: "scout_query",
+        arguments: {
+          code: `const [a, s] = await Promise.all([scout.agents({ limit: 5 }), scout.sessions({ limit: 5 })]); return { agents: a.candidates.map(c => c.agentId), sessions: s.sessions.length };`,
+        },
+      });
+      expect(joinedRes.isError).not.toBe(true);
+      expect((joinedRes.structuredContent as { value: any }).value).toEqual({
+        agents: ["codex-reviewer"],
+        sessions: 1,
+      });
+    } finally {
+      await harness.close();
+    }
+  });
+
+  test("MCP ask surfaces up to 3 copyable ambiguity selectors and caller-side SHA-256 context splicing", async () => {
+    const repoDir = makeTempDir();
+    writeFileSync(join(repoDir, "notes.txt"), "hello spliced context\n", "utf8");
+    writeFileSync(join(repoDir, ".env"), "SECRET=do-not-leak\n", "utf8");
+
+    const capturedBodies: string[] = [];
+    const harness = await connectTestServer({
+      profile: "lean",
+      defaultCurrentDirectory: repoDir,
+      askHandlerImpl: async (cmd) => {
+        capturedBodies.push(cmd.body);
+        if ("to" in cmd && cmd.to === "ambiguous-name") {
+          return {
+            ok: false,
+            state: "ambiguous",
+            ids: {},
+            candidates: [
+              { selector: "reviewer.alpha", agentId: "rev-a", label: "@reviewer.alpha" },
+              { selector: "id:rev-b", agentId: "rev-b", label: "@reviewer" },
+              { selector: "id:rev-c", agentId: "rev-c", label: "@reviewer" },
+            ],
+            next: {
+              tool: "agents_resolve",
+              arguments: { label: "ambiguous-name" },
+              reason: "ambiguous-name matches multiple agents. Retry with one of: reviewer.alpha, id:rev-b, id:rev-c.",
+            },
+          };
+        }
+        return {
+          ok: true,
+          state: "queued",
+          ids: { targetAgentId: "codex-reviewer", flightId: "flt-spliced-1", invocationId: "inv-spliced-1" },
+        };
+      },
+    });
+
+    try {
+      // 1. Ambiguous refusal returns up to 3 directly copyable selectors.
+      const ambig = await harness.client.callTool({
+        name: "ask",
+        arguments: { to: "ambiguous-name", body: "check this" },
+      });
+      expect(ambig.isError).not.toBe(true);
+      const ambigData = ambig.structuredContent as Record<string, any>;
+      expect(ambigData.state).toBe("ambiguous");
+      expect(ambigData.candidates).toHaveLength(3);
+      expect(ambigData.candidates.map((c: any) => c.selector)).toEqual(["reviewer.alpha", "id:rev-b", "id:rev-c"]);
+      const ambigText = (ambig.content as Array<{ type: string; text: string }>)[0]?.text ?? "";
+      expect(ambigText).toContain("reviewer.alpha");
+      expect(ambigText).toContain("id:rev-b");
+
+      // 2. Caller-side attachFiles splices sealed bytes into body and returns contextSplice summary.
+      const spliced = await harness.client.callTool({
+        name: "ask",
+        arguments: {
+          to: "codex-reviewer",
+          body: "Review notes.txt",
+          attachFiles: ["notes.txt"],
+        },
+      });
+      const splicedData = spliced.structuredContent as Record<string, any>;
+      expect(splicedData.ok).toBe(true);
+      expect(splicedData.contextSplice).toBeDefined();
+      expect(splicedData.contextSplice.items).toHaveLength(1);
+      expect(splicedData.contextSplice.items[0].label).toBe("notes.txt");
+      expect(capturedBodies.at(-1)).toContain("hello spliced context");
+      expect(capturedBodies.at(-1)).toContain(`sha256=${splicedData.contextSplice.bundleSha256}`);
+
+      // 3. Secret file refusal fails closed BEFORE calling scoutAskHandler.
+      const countBeforeSecret = capturedBodies.length;
+      const blocked = await harness.client.callTool({
+        name: "ask",
+        arguments: {
+          to: "codex-reviewer",
+          body: "Check env",
+          attachFiles: [".env"],
+        },
+      });
+      const blockedData = blocked.structuredContent as Record<string, any>;
+      expect(blockedData.ok).toBe(false);
+      expect(blockedData.error?.code).toBe("invalid_request");
+      expect(blockedData.error?.message).toMatch(/secret or credential file/u);
+      expect(capturedBodies.length).toBe(countBeforeSecret);
+    } finally {
+      await harness.close();
     }
   });
 });

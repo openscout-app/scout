@@ -1,6 +1,17 @@
 import { registerOperatorHubTools } from "./operator-hub.ts";
 import { boardInstructions, registerBoardApp } from "./apps/board-app.ts";
-import { resolveLocalMcpProfile, type LocalMcpProfile } from "./local-tool-profile.ts";
+import {
+  buildScoutQueryDescription,
+  deriveScoutQueryGrantsFromToolFilter,
+  resolveLocalMcpProfile,
+  type LocalMcpProfile,
+  type ScoutQueryGrant,
+} from "./local-tool-profile.ts";
+import {
+  appendContextSpliceToBody,
+  buildCallerContextSplice,
+  ContextSpliceError,
+} from "../lib/core/broker/context-splice.ts";
 import { claimedSessionHarness, claimedSessionId, directoryAgentSenderId, isOperatorSenderId } from "../lib/core/broker/sender.js";
 import { createHash, randomUUID } from "node:crypto";
 import { parseRosterAddress, REPLY_POINTS_CAPABILITY, REPLY_POINT_LIMITS, REPLY_POINT_STANCES, resolveRuntimeProfileFromTo, validateTaskAsk, validateTaskReply, WORK_PLAN_MODES, type AgentRosterTag, type ScoutTaskReply, type WorkPlanSpec, type WorkRunSummary, type WorkStartResponse } from "@openscout/protocol";
@@ -1620,6 +1631,33 @@ const askReceiptSchema = z.object({
       status: z.enum(["scheduled", "not_scheduled"]),
     })
     .optional(),
+  candidates: z
+    .array(
+      z.object({
+        selector: z.string(),
+        agentId: z.string(),
+        label: z.string().optional(),
+      }),
+    )
+    .max(3)
+    .optional(),
+  contextSplice: z
+    .object({
+      bundleSha256: z.string(),
+      totalBytes: z.number().int().nonnegative(),
+      truncated: z.boolean(),
+      items: z.array(
+        z.object({
+          kind: z.enum(["diff", "file"]),
+          label: z.string(),
+          sha256: z.string(),
+          bytes: z.number().int().nonnegative(),
+          originalBytes: z.number().int().nonnegative(),
+          truncated: z.boolean(),
+        }),
+      ),
+    })
+    .optional(),
   next: z
     .object({
       tool: z.enum(["agents_resolve", "agents_search", "agents_start"]),
@@ -1987,6 +2025,10 @@ function renderMcpAskPrimitiveSummary(receipt: ScoutAskReceipt): string {
           : " MCP notification was not scheduled.";
     }
     return `Ask ${receipt.state}${target}${flight}${work}.${workPage}${delivery}`;
+  }
+  if (receipt.state === "ambiguous" && receipt.candidates && receipt.candidates.length > 0) {
+    const selectors = receipt.candidates.slice(0, 3).map((candidate) => candidate.selector);
+    return `Ask was not sent: target is ambiguous. Retry with one of: ${selectors.join(", ")}.`;
   }
   if (receipt.next) {
     return `Ask was not sent: ${receipt.next.reason}`;
@@ -3868,7 +3910,7 @@ export function buildScoutMcpInstructions(
   }
   if (hasQuery) {
     lines.push(
-      "- Multi-source read-only queries: `scout_query` (`describe: \"all\"` for its QuickJS TypeScript API, or `code: \"...\"` to join local metadata in one call).",
+      "- Local read brief & multi-source queries: `scout_query` (call with `{}` for a fast hard-budgeted local brief without writing JS, `code` to join local metadata in one call, or `describe: \"all\"` for TypeScript declarations).",
     );
   }
   if (hasBoard) {
@@ -3893,7 +3935,9 @@ export function createScoutMcpServer(options: {
   defaultCurrentDirectory: string;
   env?: NodeJS.ProcessEnv;
   dependencies?: Partial<ScoutMcpDependencies>;
+  profile?: LocalMcpProfile;
   toolFilter?: (toolName: string) => boolean;
+  queryGrantFilter?: (grant: ScoutQueryGrant) => boolean;
   /** For a server whose tools serve many connections: the connection of the current call. */
   sessionScope?: () => ScoutMcpSessionScope | undefined;
 }): McpServer {
@@ -3903,9 +3947,16 @@ export function createScoutMcpServer(options: {
     ...options.dependencies,
   };
 
-  // Tool exposure policy must gate registration itself, not a later
-  // tools/list projection: an unregistered tool rejects tools/call too.
-  const toolFilter = options.toolFilter ?? resolveLocalMcpProfile(env.OPENSCOUT_MCP_PROFILE).includes;
+  // Tool exposure policy and scout_query read grants derive from one profile
+  // table so `lean` exposes 5 tools while authorizing the exact read-only
+  // coordination surface inside `scout_query`, and custom `toolFilter` callers
+  // keep strict least-privilege parity.
+  const resolvedProfile = options.profile
+    ?? (!options.toolFilter ? resolveLocalMcpProfile(env.OPENSCOUT_MCP_PROFILE) : undefined);
+  const toolFilter = options.toolFilter ?? resolvedProfile!.includes;
+  const queryGrantFilter = options.queryGrantFilter
+    ?? resolvedProfile?.queryGrants
+    ?? deriveScoutQueryGrantsFromToolFilter(toolFilter);
 
   const server = new McpServer({
     name: "openscout",
@@ -6074,6 +6125,15 @@ export function createScoutMcpServer(options: {
         aliasProject: z.string().optional().describe("Project root for `to=alias:<name>`."),
         aliasHost: z.string().optional().describe("Authority node for `to=alias:<name>`."),
         body: z.string().min(1),
+        attachDiff: z
+          .union([z.boolean(), z.string().min(1).max(200)])
+          .optional()
+          .describe("Splice caller-side git diff (true for HEAD, or a git rev range) sealed with SHA-256."),
+        attachFiles: z
+          .array(z.string().min(1).max(512))
+          .max(16)
+          .optional()
+          .describe("Splice caller-side repo-contained text files sealed with SHA-256 (secret files and escapes rejected)."),
         currentDirectory: z.string().optional(),
         senderId: z.string().optional(),
         traceparent: z.string().optional().describe("W3C traceparent for correlation."),
@@ -6175,7 +6235,9 @@ export function createScoutMcpServer(options: {
       on: onHost,
       aliasProject,
       aliasHost,
-      body,
+      body: rawBody,
+      attachDiff,
+      attachFiles,
       currentDirectory,
       senderId,
       replyToSessionId,
@@ -6303,7 +6365,30 @@ export function createScoutMcpServer(options: {
         execution: Boolean(effectiveRuntime || harness || model || reasoningEffort || placement || resolvedSandbox || effectiveOnHost || projectPath || effectiveProfile || shouldResolveRole || workspace === "new_worktree" || session === "new"), relation: Boolean(relation),
         decisionImages: taskDecision?.images.length ?? 0 });
       const taskImage = image ? await readTaskImage(resolve(resolvedCurrentDirectory, image)) : undefined;
-      let structuredContent: ScoutAskReceipt = crewResolution && !crewResolution.ok
+      let contextSplice: ReturnType<typeof buildCallerContextSplice> = null;
+      let contextSpliceError: string | null = null;
+      if (attachDiff !== undefined || (attachFiles?.length ?? 0) > 0) {
+        try {
+          contextSplice = buildCallerContextSplice({
+            currentDirectory: resolvedCurrentDirectory,
+            attachDiff,
+            attachFiles,
+          });
+        } catch (error) {
+          contextSpliceError = error instanceof ContextSpliceError
+            ? error.message
+            : (error instanceof Error ? error.message : String(error));
+        }
+      }
+      const body = appendContextSpliceToBody(rawBody, contextSplice);
+      let structuredContent: ScoutAskReceipt = contextSpliceError
+        ? {
+            ok: false,
+            state: "failed" as const,
+            ids: {},
+            error: { code: "invalid_request" as const, message: contextSpliceError },
+          }
+        : crewResolution && !crewResolution.ok
         ? {
             ok: false,
             state: "failed" as const,
@@ -6403,6 +6488,12 @@ export function createScoutMcpServer(options: {
               ...(aliasHost ? { nodeId: aliasHost } : {}),
             } : undefined,
           });
+      if (contextSplice) {
+        structuredContent = {
+          ...structuredContent,
+          contextSplice: contextSplice.summary,
+        };
+      }
 
       return presentAskReceipt(structuredContent, { resolvedReplyMode, timeoutSeconds, resolvedCurrentDirectory, resolvedSenderId,
         targetLabel: targetTo ?? targetProjectPath, targetSession, swarmId: resolveAskSwarmId({ workItem, labels, relation }) });
@@ -8178,7 +8269,7 @@ export function createScoutMcpServer(options: {
     );
     const addressService = createAddressQueryService(deps.addressServiceDeps);
 
-    if (toolFilter("whoami")) {
+    if (queryGrantFilter("whoami")) {
       ops.push({
         id: "whoami",
         section: "core",
@@ -8205,7 +8296,7 @@ export function createScoutMcpServer(options: {
       });
     }
 
-    if (toolFilter("agents_search")) {
+    if (queryGrantFilter("agents")) {
       ops.push({
         id: "agents",
         section: "core",
@@ -8244,7 +8335,7 @@ export function createScoutMcpServer(options: {
       });
     }
 
-    if (toolFilter("sessions_radar")) {
+    if (queryGrantFilter("sessions")) {
       ops.push({
         id: "sessions",
         section: "core",
@@ -8294,7 +8385,7 @@ export function createScoutMcpServer(options: {
       });
     }
 
-    if (toolFilter("invocations_get")) {
+    if (queryGrantFilter("flights")) {
       const QUERY_FLIGHT_STATES = [
         "queued",
         "waking",
@@ -8502,7 +8593,7 @@ export function createScoutMcpServer(options: {
       });
     }
 
-    if (toolFilter("providers")) {
+    if (queryGrantFilter("providers")) {
       const snapshotDeps = () => ({
         env: requestEnv,
         readUsage: readProviderUsageSnapshot,
@@ -8549,58 +8640,60 @@ export function createScoutMcpServer(options: {
       });
     }
 
-    ops.push(
-      {
-        id: "address.list",
-        section: "address",
-        namespace: "address",
-        methodName: "list",
-        methodDts:
-          "/** List local scoped A2A addresses from this host's store (local-only; never uses remote host credentials). */\n  list(): Promise<{ local: Array<{ agentId: string; workloadId: string; scope: AddressScope; posture: AddressPosture; cardVisibility: \"private\" | \"members\" | \"public\"; offlineQueue: \"hub\" | \"reject\"; canonicalUrl: string | null; workloadUrl: string | null; updatedAt: string }> }>;",
-        inputSchema: addressListQueryInputSchema,
-        execute: async () => addressService.list(),
-      },
-      {
-        id: "address.previewSet",
-        section: "address",
-        namespace: "address",
-        methodName: "previewSet",
-        methodDts:
-          "/** Dry-run structured diff for listing or updating an agent's scoped A2A address. Never mutates state. */\n  previewSet(opts: { agent: string; scope?: AddressScope; team?: string; owner?: string; node?: string; slug?: string; posture?: AddressPosture; card?: \"private\" | \"members\" | \"public\"; offlineQueue?: \"hub\" | \"reject\"; issuers?: string[]; subjects?: string[]; maxTtlSeconds?: number; localOnly?: boolean }): Promise<{ dryRun: true; requiresApproval: true; action: \"set\"; agentId: string; workloadId: string; before: Record<string, unknown> | null; after: Record<string, unknown>; changes: AddressDiffChange[]; canonicalUrl: string | null; workloadUrl: string | null; edgeSync: \"upsert\" | \"revoke\" | \"skipped\" }>;",
-        inputSchema: addressPreviewSetQueryInputSchema,
-        execute: async (opts) => addressService.previewSet(opts),
-      },
-      {
-        id: "address.previewUnlist",
-        section: "address",
-        namespace: "address",
-        methodName: "previewUnlist",
-        methodDts:
-          "/** Dry-run structured diff for unlisting an agent from a2a.openscout.app. Never mutates state. */\n  previewUnlist(opts: { target: string; localOnly?: boolean }): Promise<{ dryRun: true; requiresApproval: true; action: \"unlist\"; workloadId: string; agentId?: string; before: Record<string, unknown> | null; after: null; changes: AddressDiffChange[]; edgeSync: \"revoke\" | \"skipped\" }>;",
-        inputSchema: addressPreviewUnlistQueryInputSchema,
-        execute: async (opts) => addressService.previewUnlist(opts),
-      },
-      {
-        id: "address.previewGrant",
-        section: "address",
-        namespace: "address",
-        methodName: "previewGrant",
-        methodDts:
-          "/** Dry-run structured diff for granting explicit A2A actions to a principal. Requires explicit actions; never mutates state. */\n  previewGrant(opts: { target: string; principal: string; actions: AddressGrantAction[]; expiresAt?: string }): Promise<{ dryRun: true; requiresApproval: true; action: \"grant\"; workloadId: string; agentId?: string; before: null; after: { principalId: string; allowedActions: AddressGrantAction[]; expiresAt?: string }; changes: AddressDiffChange[] }>;",
-        inputSchema: addressPreviewGrantQueryInputSchema,
-        execute: async (opts) => addressService.previewGrant(opts),
-      },
-      {
-        id: "address.previewUngrant",
-        section: "address",
-        namespace: "address",
-        methodName: "previewUngrant",
-        methodDts:
-          "/** Dry-run preview of an intended principal grant revocation (remote grant presence is not queried locally). Never mutates state. */\n  previewUngrant(opts: { target: string; principal: string }): Promise<{ dryRun: true; requiresApproval: true; action: \"ungrant\"; workloadId: string; agentId?: string; before: null; after: null; intendedRevoke: { principalId: string }; changes: AddressDiffChange[]; note: string }>;",
-        inputSchema: addressPreviewUngrantQueryInputSchema,
-        execute: async (opts) => addressService.previewUngrant(opts),
-      },
-    );
+    if (queryGrantFilter("address")) {
+      ops.push(
+        {
+          id: "address.list",
+          section: "address",
+          namespace: "address",
+          methodName: "list",
+          methodDts:
+            "/** List local scoped A2A addresses from this host's store (local-only; never uses remote host credentials). */\n  list(): Promise<{ local: Array<{ agentId: string; workloadId: string; scope: AddressScope; posture: AddressPosture; cardVisibility: \"private\" | \"members\" | \"public\"; offlineQueue: \"hub\" | \"reject\"; canonicalUrl: string | null; workloadUrl: string | null; updatedAt: string }> }>;",
+          inputSchema: addressListQueryInputSchema,
+          execute: async () => addressService.list(),
+        },
+        {
+          id: "address.previewSet",
+          section: "address",
+          namespace: "address",
+          methodName: "previewSet",
+          methodDts:
+            "/** Dry-run structured diff for listing or updating an agent's scoped A2A address. Never mutates state. */\n  previewSet(opts: { agent: string; scope?: AddressScope; team?: string; owner?: string; node?: string; slug?: string; posture?: AddressPosture; card?: \"private\" | \"members\" | \"public\"; offlineQueue?: \"hub\" | \"reject\"; issuers?: string[]; subjects?: string[]; maxTtlSeconds?: number; localOnly?: boolean }): Promise<{ dryRun: true; requiresApproval: true; action: \"set\"; agentId: string; workloadId: string; before: Record<string, unknown> | null; after: Record<string, unknown>; changes: AddressDiffChange[]; canonicalUrl: string | null; workloadUrl: string | null; edgeSync: \"upsert\" | \"revoke\" | \"skipped\" }>;",
+          inputSchema: addressPreviewSetQueryInputSchema,
+          execute: async (opts) => addressService.previewSet(opts),
+        },
+        {
+          id: "address.previewUnlist",
+          section: "address",
+          namespace: "address",
+          methodName: "previewUnlist",
+          methodDts:
+            "/** Dry-run structured diff for unlisting an agent from a2a.openscout.app. Never mutates state. */\n  previewUnlist(opts: { target: string; localOnly?: boolean }): Promise<{ dryRun: true; requiresApproval: true; action: \"unlist\"; workloadId: string; agentId?: string; before: Record<string, unknown> | null; after: null; changes: AddressDiffChange[]; edgeSync: \"revoke\" | \"skipped\" }>;",
+          inputSchema: addressPreviewUnlistQueryInputSchema,
+          execute: async (opts) => addressService.previewUnlist(opts),
+        },
+        {
+          id: "address.previewGrant",
+          section: "address",
+          namespace: "address",
+          methodName: "previewGrant",
+          methodDts:
+            "/** Dry-run structured diff for granting explicit A2A actions to a principal. Requires explicit actions; never mutates state. */\n  previewGrant(opts: { target: string; principal: string; actions: AddressGrantAction[]; expiresAt?: string }): Promise<{ dryRun: true; requiresApproval: true; action: \"grant\"; workloadId: string; agentId?: string; before: null; after: { principalId: string; allowedActions: AddressGrantAction[]; expiresAt?: string }; changes: AddressDiffChange[] }>;",
+          inputSchema: addressPreviewGrantQueryInputSchema,
+          execute: async (opts) => addressService.previewGrant(opts),
+        },
+        {
+          id: "address.previewUngrant",
+          section: "address",
+          namespace: "address",
+          methodName: "previewUngrant",
+          methodDts:
+            "/** Dry-run preview of an intended principal grant revocation (remote grant presence is not queried locally). Never mutates state. */\n  previewUngrant(opts: { target: string; principal: string }): Promise<{ dryRun: true; requiresApproval: true; action: \"ungrant\"; workloadId: string; agentId?: string; before: null; after: null; intendedRevoke: { principalId: string }; changes: AddressDiffChange[]; note: string }>;",
+          inputSchema: addressPreviewUngrantQueryInputSchema,
+          execute: async (opts) => addressService.previewUngrant(opts),
+        },
+      );
+    }
 
     return ops;
   }
@@ -8608,14 +8701,13 @@ export function createScoutMcpServer(options: {
   server.registerTool(
     "scout_query",
     {
-      title: "Query Scout with JavaScript · read-only",
-      description:
-        "Run a strictly read-only async JavaScript snippet in QuickJS WASM to join and shape local Scout metadata (whoami, agents, local sessions, caller-owned flights, pure provider headroom snapshots, local A2A addresses, and dry-run policy diffs). Pass exactly one of `code` or `describe`. Example: `return (await scout.agents({ limit: 5 })).candidates;`",
+      title: "Query Scout · read-only brief & QuickJS sandbox",
+      description: buildScoutQueryDescription(queryGrantFilter),
       inputSchema: z.object({
         code: z
           .string()
           .optional()
-          .describe("Async JS snippet body (auto-wrapped) or ES module (`export default async ({ scout }) => ...`). Mutually exclusive with `describe`."),
+          .describe("Async JS snippet body (auto-wrapped) or ES module (`export default async ({ scout }) => ...`). Omit both `code` and `describe` for a fast zero-arg local brief."),
         describe: z
           .enum(SCOUT_QUERY_DESCRIBE_SECTIONS)
           .optional()
@@ -8623,10 +8715,10 @@ export function createScoutMcpServer(options: {
         timeoutMs: z
           .number()
           .int()
-          .min(1_000)
+          .min(50)
           .max(60_000)
           .optional()
-          .describe("Wall-clock budget in milliseconds (default 15000, max 60000)."),
+          .describe("Wall-clock budget in milliseconds (default 1500 for zero-arg brief, 15000 for code; max 60000)."),
       }).strict(),
       annotations: {
         readOnlyHint: true,
@@ -8639,14 +8731,12 @@ export function createScoutMcpServer(options: {
       const hasCodeParam = code !== undefined;
       const hasDescribeParam = describe !== undefined;
 
-      if (hasCodeParam === hasDescribeParam) {
-        const message = hasCodeParam
-          ? "Pass exactly one of `code` or `describe`, not both."
-          : "Pass exactly one of `code` or `describe` (for example `describe: \"all\"` or `code: \"return (await scout.agents({ limit: 5 })).candidates;\"`).";
+      if (hasCodeParam && hasDescribeParam) {
+        const message = "Pass at most one of `code` or `describe`, not both.";
         const structuredContent = {
           ok: false,
           error: message,
-          field: hasCodeParam ? "describe" : "code",
+          field: "describe",
           retryable: false,
           truncated: false,
           logs: [] as string[],
@@ -8709,6 +8799,96 @@ export function createScoutMcpServer(options: {
         };
       }
 
+      // Zero-arg `scout_query({})`: hard-budgeted, local-only brief strictly scoped
+      // to the active profile's read grants (zero JS output tokens, zero `next` field).
+      if (!hasCodeParam && !hasDescribeParam) {
+        const budgetMs = Math.max(50, Math.min(5_000, timeoutMs ?? 1_500));
+        const startedMono = performance.now();
+        const deadlineMono = startedMono + budgetMs;
+        const opById = new Map(operations.map((op) => [op.id, op]));
+
+        type BriefOutcome =
+          | { status: "ok"; value: unknown }
+          | { status: "timed_out" }
+          | { status: "unavailable" };
+
+        const runSection = (opId: string, arg?: unknown): Promise<BriefOutcome> => {
+          const op = opById.get(opId);
+          if (!op) {
+            return Promise.resolve({ status: "unavailable" });
+          }
+          const remaining = Math.max(0, Math.floor(deadlineMono - performance.now()));
+          if (remaining <= 0) {
+            return Promise.resolve({ status: "timed_out" });
+          }
+          return new Promise<BriefOutcome>((resolveSection) => {
+            let settled = false;
+            const done = (outcome: BriefOutcome) => {
+              if (settled) return;
+              settled = true;
+              clearTimeout(timer);
+              resolveSection(outcome);
+            };
+            const timer = setTimeout(() => done({ status: "timed_out" }), remaining);
+            Promise.resolve()
+              .then(() => op.execute(arg))
+              .then(
+                (value) => done({ status: "ok", value }),
+                () => done({ status: "unavailable" }),
+              );
+          });
+        };
+
+        const sectionDefs: Array<{ key: "whoami" | "agents" | "sessions" | "flights" | "providers" | "address"; opId: string; arg?: unknown }> = [];
+        if (opById.has("whoami")) sectionDefs.push({ key: "whoami", opId: "whoami" });
+        if (opById.has("agents")) sectionDefs.push({ key: "agents", opId: "agents", arg: { limit: 12 } });
+        if (opById.has("sessions")) sectionDefs.push({ key: "sessions", opId: "sessions", arg: { limit: 8 } });
+        if (opById.has("flights")) sectionDefs.push({ key: "flights", opId: "flights", arg: { limit: 10 } });
+        if (opById.has("providers.snapshot")) sectionDefs.push({ key: "providers", opId: "providers.snapshot" });
+        if (sectionDefs.length === 0 && opById.has("address.list")) {
+          sectionDefs.push({ key: "address", opId: "address.list" });
+        }
+
+        const outcomes = await Promise.all(
+          sectionDefs.map(async (def) => ({
+            key: def.key,
+            outcome: await runSection(def.opId, def.arg),
+          })),
+        );
+
+        const sectionsStatus: Record<string, "ok" | "timed_out" | "unavailable"> = {};
+        const timedOut: string[] = [];
+        const briefBody: Record<string, unknown> = {
+          ok: true,
+          mode: "brief",
+          schema: "scout.brief/v1",
+          generatedAt: deps.providerNow?.() ?? Date.now(),
+        };
+
+        for (const { key, outcome } of outcomes) {
+          sectionsStatus[key] = outcome.status;
+          if (outcome.status === "timed_out") {
+            timedOut.push(key);
+          } else if (outcome.status === "ok") {
+            briefBody[key] = outcome.value;
+          }
+        }
+
+        const allOk = Object.values(sectionsStatus).every((status) => status === "ok");
+        briefBody.coverage = {
+          status: allOk ? "complete" : "partial",
+          budgetMs,
+          elapsedMs: Math.max(0, Math.round(performance.now() - startedMono)),
+          sections: sectionsStatus,
+          timedOut,
+        };
+
+        return {
+          content: createPlainTextContent(JSON.stringify(briefBody)),
+          structuredContent: briefBody,
+        };
+      }
+
       const run = await runScoutQuery({
         code: code!,
         operations,
@@ -8744,7 +8924,7 @@ export function createScoutMcpServer(options: {
       };
       const textParts: string[] = [];
       if (run.value !== undefined) {
-        textParts.push(typeof run.value === "string" ? run.value : JSON.stringify(run.value, null, 2));
+        textParts.push(typeof run.value === "string" ? run.value : JSON.stringify(run.value));
       }
       if (run.logs.length > 0) {
         textParts.push(`Logs:\n${run.logs.map((line) => `  ${line}`).join("\n")}`);
@@ -8767,7 +8947,9 @@ export async function runScoutMcpServer(options: {
   const server = createScoutMcpServer({
     defaultCurrentDirectory: options.defaultCurrentDirectory,
     env: options.env,
+    profile: options.profile,
     toolFilter: options.profile?.includes,
+    queryGrantFilter: options.profile?.queryGrants,
   });
   const transport = new StdioServerTransport();
   await server.connect(transport);

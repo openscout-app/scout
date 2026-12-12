@@ -20,8 +20,45 @@ import type {
   ScoutAskError,
   ScoutAskNextCall,
   ScoutAskReceipt,
+  ScoutAskReceiptCandidate,
   ScoutAskSenderContext,
 } from "./ask-types.ts";
+
+const MAX_AMBIGUOUS_RECEIPT_CANDIDATES = 3;
+
+function buildAmbiguousReceiptCandidates(
+  diagnostic: ScoutAskDeliveryResult["targetDiagnostic"],
+): ScoutAskReceiptCandidate[] {
+  if (!diagnostic || diagnostic.state !== "ambiguous" || !Array.isArray(diagnostic.candidates)) {
+    return [];
+  }
+  const normalizedLabelCounts = new Map<string, number>();
+  for (const candidate of diagnostic.candidates) {
+    const cleanLabel = candidate.label?.trim().replace(/^@+/u, "") ?? "";
+    if (cleanLabel) {
+      normalizedLabelCounts.set(cleanLabel.toLowerCase(), (normalizedLabelCounts.get(cleanLabel.toLowerCase()) ?? 0) + 1);
+    }
+  }
+  const seenAgentIds = new Set<string>();
+  const out: ScoutAskReceiptCandidate[] = [];
+  for (const candidate of diagnostic.candidates) {
+    const agentId = candidate.agentId?.trim();
+    if (!agentId || seenAgentIds.has(agentId)) continue;
+    seenAgentIds.add(agentId);
+    const rawLabel = candidate.label?.trim();
+    const cleanLabel = rawLabel?.replace(/^@+/u, "") ?? "";
+    const labelIsUnique = Boolean(cleanLabel)
+      && (normalizedLabelCounts.get(cleanLabel.toLowerCase()) ?? 0) === 1;
+    const selector = labelIsUnique ? cleanLabel : `id:${agentId}`;
+    out.push({
+      selector,
+      agentId,
+      ...(rawLabel ? { label: rawLabel } : {}),
+    });
+    if (out.length >= MAX_AMBIGUOUS_RECEIPT_CANDIDATES) break;
+  }
+  return out;
+}
 
 export type ScoutAskHandler = (
   command: ScoutAskCommand,
@@ -102,6 +139,11 @@ function nextCallForAskFailure(input: {
   }
 
   if (input.result.targetDiagnostic?.state === "ambiguous") {
+    const candidates = buildAmbiguousReceiptCandidates(input.result.targetDiagnostic);
+    const selectorList = candidates.map((candidate) => candidate.selector);
+    const selectorHint = selectorList.length > 0
+      ? `Retry with one of: ${selectorList.join(", ")}.`
+      : "Choose one concrete target, then retry the ask.";
     if (input.target.target.kind === "project_path") {
       return {
         tool: "agents_search",
@@ -109,12 +151,11 @@ function nextCallForAskFailure(input: {
           query: input.target.display,
           currentDirectory: input.currentDirectory,
         },
-        reason: "Choose one concrete project agent, then retry the ask.",
+        reason: selectorList.length > 0
+          ? `${input.target.display} matches multiple project agents. ${selectorHint}`
+          : "Choose one concrete project agent, then retry the ask.",
       };
     }
-    const candidates = input.result.targetDiagnostic.candidates
-      .map((candidate) => candidate.label || candidate.agentId)
-      .filter(Boolean);
     return {
       tool: "agents_resolve",
       arguments: {
@@ -122,9 +163,12 @@ function nextCallForAskFailure(input: {
         currentDirectory: input.currentDirectory,
       },
       reason: input.result.targetDiagnostic.detail
-        ?? (candidates.length > 0
-          ? `${input.target.display} matches multiple agents: ${candidates.join(", ")}. Retry with one fully qualified handle.`
-          : "Choose one concrete target, then retry the ask."),
+        ? (selectorList.length > 0 && !selectorList.every((sel) => input.result.targetDiagnostic!.detail!.includes(sel))
+            ? `${input.result.targetDiagnostic.detail} ${selectorHint}`
+            : input.result.targetDiagnostic.detail)
+        : selectorList.length > 0
+          ? `${input.target.display} matches multiple agents. ${selectorHint}`
+          : "Choose one concrete target, then retry the ask.",
     };
   }
 
@@ -215,6 +259,9 @@ export function buildScoutAskReceipt(input: {
         currentDirectory: input.currentDirectory,
       });
   const refusal = ok ? undefined : askRefusalError(input.result.targetDiagnostic);
+  const ambiguousCandidates = !ok && state === "ambiguous"
+    ? buildAmbiguousReceiptCandidates(input.result.targetDiagnostic)
+    : [];
 
   const completion = flightCompletion(input.result.flight);
   const parent = input.result.flight?.metadata?.parentCompletion as { flightId?: unknown; revision?: unknown } | undefined;
@@ -247,6 +294,7 @@ export function buildScoutAskReceipt(input: {
     ...(input.result.executionResolution
       ? { executionResolution: input.result.executionResolution }
       : {}),
+    ...(ambiguousCandidates.length > 0 ? { candidates: ambiguousCandidates } : {}),
     ...(next ? { next } : {}),
     ...(refusal ? { error: refusal } : {}),
   };

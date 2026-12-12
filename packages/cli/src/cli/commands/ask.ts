@@ -13,6 +13,11 @@ import {
 } from "../options.ts";
 import { readTaskCallbackFile, resolvePromptBody } from "../input-file.ts";
 import { scoutAskHandler, type ScoutAskHandler } from "../../lib/core/broker/ask.ts";
+import {
+  appendContextSpliceToBody,
+  buildCallerContextSplice,
+  ContextSpliceError,
+} from "../../lib/core/broker/context-splice.ts";
 import { isRemoteA2AUrl, runOutboundA2AAsk } from "../../lib/core/a2a/outbound.ts";
 import { resolveCliCrewRoleForAsk } from "../../lib/core/crew/service.ts";
 import type {
@@ -65,6 +70,8 @@ export function renderAskCommandHelp(): string {
     "                        pack.json decision (<file>#<id> picks one). Pictures upload as",
     "                        attachments; labels become --option. See docs/agent/decision-cards.agent.md",
     "  --prompt-file <path>  read the message from a UTF-8 file (--body-file also accepted)",
+    "  --attach-diff[=<rev>] splice caller-side git diff (HEAD or rev range) with SHA-256 seal",
+    "  --attach-file <path>  splice caller-side repo-contained file into the ask; repeatable",
     "  --label <label>      attach a searchable task label; repeatable",
     `  --reply-mode <notify|inline|none>  notify means acceptance, NOT operator push; inline waits briefly (default ${DEFAULT_INLINE_ASK_TIMEOUT_SECONDS}s, max ${MAX_INLINE_ASK_TIMEOUT_SECONDS}s)`,
     "  --callback <file>     a JavaScript module the worker's runtime runs when the task",
@@ -297,6 +304,14 @@ export function formatScoutAskReceiptError(
     ? renderScoutTargetLabel(targetLabel)
     : "the requested project";
   if (receipt.state === "ambiguous") {
+    const selectors = (receipt.candidates ?? [])
+      .slice(0, 3)
+      .map((candidate) => candidate.selector)
+      .filter((selector) => selector.length > 0);
+    if (selectors.length > 0) {
+      const example = selectors[0]!;
+      return `target ${renderedTarget} matches multiple agents; nothing was sent. Retry with one of: ${selectors.join(", ")} (e.g. \`scout ask --to ${example} ...\`).`;
+    }
     return receipt.next?.reason
       ? `${receipt.next.reason} Nothing was sent.`
       : `target ${renderedTarget} matches multiple agents; nothing was sent. Re-run with a fully qualified @handle or exact session:<id> to disambiguate.`;
@@ -323,12 +338,13 @@ export function formatScoutAskRoutingError(
 
   if (diagnostic?.state === "ambiguous") {
     const rendered = diagnostic.candidates
+      .slice(0, 3)
       .map((candidate) =>
         renderAmbiguousCandidate(candidate.label || candidate.agentId),
       )
       .filter((label) => label.length > 0);
     if (rendered.length > 0) {
-      return `target ${renderedTarget} matches multiple agents: ${rendered.join(", ")}. Re-run with the fully qualified form (e.g. \`scout ask --to ${rendered[0].replace(/^@/, "")} ...\`).`;
+      return `target ${renderedTarget} matches multiple agents: ${rendered.join(", ")}. Re-run with the fully qualified form (e.g. \`scout ask --to ${rendered[0]!.replace(/^@/, "")} ...\`).`;
     }
     if (diagnostic.detail) {
       return `${diagnostic.detail} Nothing was sent.`;
@@ -488,7 +504,23 @@ export async function runAskWithOptions(
     currentDirectory,
     context.env,
   );
-  const body = await resolvePromptBody(options);
+  const rawBody = await resolvePromptBody(options);
+  let contextSplice: ReturnType<typeof buildCallerContextSplice> = null;
+  if (options.attachDiff !== undefined || (options.attachFiles?.length ?? 0) > 0) {
+    try {
+      contextSplice = buildCallerContextSplice({
+        currentDirectory,
+        attachDiff: options.attachDiff,
+        attachFiles: options.attachFiles,
+      });
+    } catch (error) {
+      if (error instanceof ContextSpliceError) {
+        throw new ScoutCliError(error.message);
+      }
+      throw error;
+    }
+  }
+  const body = appendContextSpliceToBody(rawBody, contextSplice);
   const callback = options.callbackFile ? await readTaskCallbackFile(options.callbackFile) : undefined;
   const decision = options.decisionFile ? await (await import("../decision-file.ts")).readDecisionFile(options.decisionFile) : undefined;
   const to = options.targetLabel;
@@ -539,7 +571,7 @@ export async function runAskWithOptions(
       : { to: to ?? "" };
   context.stderr(`request ${requestId} (reuse with --request-id after an uncertain receipt)`);
   const callerSessionId = claimedSessionId(context.env);
-  const receipt = await askHandler({
+  const rawReceipt = await askHandler({
     requestId,
     task: { ...(options.task ?? { version: 1 }), ...(callback ? { callback } : {}), ...(decision ? { decision: decision.decision } : {}) },
     ...(decision?.images.length ? { decisionImages: decision.images } : {}),
@@ -577,6 +609,7 @@ export async function runAskWithOptions(
       ...(options.aliasHost ? { nodeId: options.aliasHost } : {}),
     } : undefined,
   });
+  const receipt = contextSplice ? { ...rawReceipt, contextSplice: contextSplice.summary } : rawReceipt;
 
   if (!receipt.ok) {
     throw new Error(formatScoutAskReceiptError(

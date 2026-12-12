@@ -26,7 +26,7 @@ const DETAIL_COMMAND_GROUPS: ReadonlyArray<{ title: string; commands: readonly s
   },
   {
     title: "Observe & Inspect",
-    commands: ["status", "radar", "peek", "latest", "check", "who", "hosts", "machines", "search", "tail", "watch", "label", "diff", "traces", "lifecycle", "quarantine"],
+    commands: ["brief", "status", "radar", "peek", "latest", "check", "who", "hosts", "machines", "search", "tail", "watch", "label", "diff", "traces", "lifecycle", "quarantine"],
   },
   {
     title: "Communication & Artifacts",
@@ -87,6 +87,7 @@ export function renderScoutHelp(version = "0.2.19", detail = false, extensions: 
     "  show         Publish screenshots, files, or diffs to a clickable Show link",
     "",
     "Inspect:",
+    "  brief        Hard-budgeted local brief of agents, sessions, flights, and quotas",
     "  status       Check a task handle, or list blocked/failed work",
     "  radar        Live fleet brief of observed sessions (one: scout peek; timeline: scout latest)",
     "  who          Agent roster (machines & projects: scout hosts)",

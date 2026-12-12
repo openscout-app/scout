@@ -100,7 +100,9 @@ export function createSharedScoutTools(baseEnv: NodeJS.ProcessEnv = process.env,
       return current()?.currentDirectory ?? baseEnv.HOME ?? "/";
     },
     env,
+    profile,
     toolFilter: profile.includes,
+    queryGrantFilter: profile.queryGrants,
     sessionScope: () => current()?.scope,
   });
 
