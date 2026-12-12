@@ -1,8 +1,12 @@
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { afterEach, expect, test } from "bun:test";
 import { generateKeyPair, NoiseHandshake, SecureTransport } from "@openscout/runtime/pairing-security";
 
 import type { Bridge } from "./bridge.ts";
-import { connectToRelay, detectHandshakePattern } from "./relay-client.ts";
+import { connectToRelay, detectHandshakePattern, isScoutRelay } from "./relay-client.ts";
+import { resolveManagedRelayCredential } from "./relay-credential.ts";
 
 /**
  * A relay the bridge connects out to, as mobile-relay.ts is: it records what
@@ -183,4 +187,87 @@ test("the relay reads a post-quantum phone's advertised pattern, not the size of
   expect(detectHandshakePattern(first(32))).toBe("XX");
   expect(detectHandshakePattern(first(96))).toBe("IK");
   expect(detectHandshakePattern(JSON.stringify({ phase: "transport", payload: "AA==" }))).toBeNull();
+});
+
+test("only the canonical Scout WSS endpoint may request a managed host credential", () => {
+  expect(isScoutRelay("wss://mesh.oscout.net/v1/relay")).toBe(true);
+  expect(isScoutRelay("wss://mesh.oscout.net/v1/relay?room=abc&role=bridge")).toBe(true);
+  expect(isScoutRelay("ws://mesh.oscout.net/v1/relay")).toBe(false);
+  expect(isScoutRelay("wss://evil.example/v1/relay")).toBe(false);
+  expect(isScoutRelay("wss://user:pass@mesh.oscout.net/v1/relay")).toBe(false);
+  expect(isScoutRelay("wss://mesh.oscout.net/other")).toBe(false);
+  expect(isScoutRelay("not-a-url")).toBe(false);
+});
+
+test("resolveManagedRelayCredential loads inline, keychain, and mode-0600 bridge credentials safely", async () => {
+  const root = mkdtempSync(join(tmpdir(), "scout-relay-cred-"));
+  const supportDir = join(root, "state");
+  const homeDir = join(root, "home");
+  mkdirSync(supportDir, { recursive: true });
+  mkdirSync(join(homeDir, ".openscout", "mesh"), { recursive: true });
+
+  try {
+    // 1. Direct mode-0600 token file fallback when no mcp-bridge.json exists.
+    const directTokenPath = join(supportDir, "mcp-bridge.token");
+    writeFileSync(directTokenPath, "osbr_direct_token_123\n", { mode: 0o600 });
+    expect(await resolveManagedRelayCredential(supportDir, homeDir)).toBe("osbr_direct_token_123");
+
+    // 2. World-readable token file is refused.
+    rmSync(directTokenPath);
+    const badPermPath = join(homeDir, ".openscout", "mesh", "bridge.token");
+    writeFileSync(badPermPath, "osbr_bad_perms\n", { mode: 0o644 });
+    expect(await resolveManagedRelayCredential(supportDir, homeDir)).toBeNull();
+
+    // 3. mcp-bridge.json referencing Keychain service resolves through Keychain reader.
+    writeFileSync(
+      join(supportDir, "mcp-bridge.json"),
+      JSON.stringify({
+        relayUrl: "https://mesh.oscout.net",
+        tokenKeychainService: "app.openscout.bridge.test",
+      }),
+      { mode: 0o600 },
+    );
+    const keychainToken = await resolveManagedRelayCredential(
+      supportDir,
+      homeDir,
+      async (service) => (service === "app.openscout.bridge.test" ? "osbr_keychain_secret_456" : null),
+    );
+    if (process.platform === "darwin") {
+      expect(keychainToken).toBe("osbr_keychain_secret_456");
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("relay client ignores relay_pong frames without routing them as Noise payloads", async () => {
+  const relay = fakeRelay();
+  bridgeOn(relay);
+  await relay.ready;
+
+  relay.raw("{\"v\":1,\"kind\":\"relay_pong\"}");
+  await wait(40);
+
+  expect(relay.fromBridge).toEqual([]);
+});
+
+test("managed Scout relay reports an enrollment error instead of dialing unauthenticated when credential is missing", async () => {
+  const errors: string[] = [];
+  let connected = false;
+  const connection = connectToRelay("wss://mesh.oscout.net/v1/relay", generateKeyPair(), {} as Bridge, {
+    loadRelayCredential: async () => null,
+    events: {
+      onConnected: () => {
+        connected = true;
+      },
+      onError: ({ error }) => {
+        errors.push(error.message);
+      },
+    },
+  });
+  cleanups.push(() => connection.disconnect());
+
+  await wait(50);
+  expect(connected).toBe(false);
+  expect(errors).toEqual(["Enroll this computer to use Scout relay."]);
 });
