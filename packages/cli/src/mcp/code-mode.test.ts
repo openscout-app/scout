@@ -187,6 +187,7 @@ async function connectTestServer(options: {
   codexRemaining?: number;
   sessionId?: string | null;
   agentEnv?: string | null;
+  managedAgentFlag?: string;
   injectProviderIdentity?: boolean;
   watchStorePath?: string;
   senderId?: string;
@@ -216,6 +217,7 @@ async function connectTestServer(options: {
       PATH: process.env.PATH,
       ...(sessionId ? { OPENSCOUT_SESSION_ID: sessionId } : {}),
       ...(agentEnv ? { OPENSCOUT_AGENT: agentEnv } : {}),
+      ...(options.managedAgentFlag ? { OPENSCOUT_MANAGED_AGENT: options.managedAgentFlag } : {}),
       OPENSCOUT_HARNESS: "claude",
       OPENSCOUT_PROVIDER: "claude",
       OPENSCOUT_MCP_ENABLE_NOTIFICATIONS: "1",
@@ -718,6 +720,69 @@ describe("providers and scout_query MCP tools", () => {
       });
     } finally {
       await unattributed.close();
+    }
+
+    // Boolean OPENSCOUT_MANAGED_AGENT="1" without an explicit agent/session id must never act as
+    // requesterId "1", must return ownerId=null + empty results, and must perform zero broker reads.
+    let brokerReadCount = 0;
+    const managedFlagOnly = await connectTestServer({
+      profile: "query",
+      sessionId: null,
+      agentEnv: null,
+      managedAgentFlag: "1",
+      senderId: "test-agent",
+      flights: [
+        {
+          id: "flt-flag-1",
+          invocationId: "inv-flag-1",
+          requesterId: "1",
+          targetAgentId: "another-agent",
+          state: "running",
+          startedAt: NOW - 1_000,
+        },
+      ],
+      listFlightsImpl: async () => {
+        brokerReadCount += 1;
+        return [{
+          id: "flt-flag-1",
+          invocationId: "inv-flag-1",
+          requesterId: "1",
+          targetAgentId: "another-agent",
+          state: "running",
+          startedAt: NOW - 1_000,
+        }];
+      },
+      getFlightImpl: async () => {
+        brokerReadCount += 1;
+        return {
+          id: "flt-flag-1",
+          invocationId: "inv-flag-1",
+          requesterId: "1",
+          targetAgentId: "another-agent",
+          state: "running",
+          startedAt: NOW - 1_000,
+        };
+      },
+    });
+    try {
+      const res = await managedFlagOnly.client.callTool({
+        name: "scout_query",
+        arguments: {
+          code: `
+            const listed = await scout.flights();
+            const direct = await scout.flights({ flightId: "flt-flag-1" });
+            return { listed, direct };
+          `,
+        },
+      });
+      expect(res.isError).not.toBe(true);
+      expect(brokerReadCount).toBe(0);
+      expect((res.structuredContent as { value: Record<string, unknown> }).value).toEqual({
+        listed: { ownerId: null, totalMatched: 0, truncated: false, flights: [] },
+        direct: { ownerId: null, totalMatched: 0, truncated: false, flights: [] },
+      });
+    } finally {
+      await managedFlagOnly.close();
     }
 
     // Broker unavailability propagates as a retryable operation error instead of empty list.

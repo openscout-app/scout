@@ -8091,7 +8091,6 @@ export function createScoutMcpServer(options: {
     return (
       replyContext?.toAgentId?.trim()
       || sourceEnv.OPENSCOUT_AGENT?.trim()
-      || sourceEnv.OPENSCOUT_MANAGED_AGENT?.trim()
       || null
     );
   }
