@@ -563,8 +563,18 @@ export class BrokerLocalInvocationService {
                 );
               }
             }
+            const a2aPosture = typeof invocation.metadata?.a2aExecutionPosture === "string"
+              ? invocation.metadata.a2aExecutionPosture
+              : undefined;
+            if (a2aPosture === "approve-on-effect") {
+              throw new SandboxPolicyError(
+                "sandbox_requirement_unmet",
+                "A2A posture 'approve-on-effect' is not enforced inside sandboxed CLI execution.",
+              );
+            }
             const requiresReadOnly =
-              invocation.execution?.permissionProfile === "observe"
+              a2aPosture === "read-only"
+              || invocation.execution?.permissionProfile === "observe"
               || invocation.execution?.permissionProfile === "review"
               || actor?.metadata?.permissionProfile === "observe"
               || actor?.metadata?.permissionProfile === "review"

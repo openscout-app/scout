@@ -86,21 +86,12 @@ export function resolveA2APostureExecution(
     }
 
     case "approve-on-effect": {
-      if (harness !== "codex") {
-        return {
-          enforceable: false,
-          reason: `Posture 'approve-on-effect' requires native Codex on-request approval + workspace-write sandbox; target harness '${harness || "unknown"}' cannot guarantee approval before side effects.`,
-        };
-      }
+      // C1: Local harnesses (including Codex workspace-write + on-request) permit
+      // in-workspace writes without prompting for approval on every effect. Fail
+      // closed honestly until a mandatory pre-effect approval gate is wired.
       return {
-        enforceable: true,
-        execution: {
-          ...baseExecution,
-          session: "new",
-          harness: "codex",
-          permissionProfile: "workspace_write",
-        },
-        enforcementSummary: "Enforced via isolated Codex workspace-write sandbox + on-request approval (permissionProfile='workspace_write').",
+        enforceable: false,
+        reason: "Posture 'approve-on-effect' requires a mandatory pre-effect approval gate that is not yet enforced by local harnesses; use 'read-only', 'sandboxed', or explicit 'auto'.",
       };
     }
 
@@ -183,16 +174,9 @@ export function assertEnforcedA2APostureOnEndpoint(
   }
 
   if (posture === "approve-on-effect") {
-    if (
-      endpoint.harness !== "codex"
-      || !approvalRequired
-      || !sandbox
-      || sandbox === "danger-full-access"
-    ) {
-      throw new Error(
-        `A2A posture 'approve-on-effect' was not enforced on selected endpoint '${endpoint.id}' (harness=${endpoint.harness}, sandbox=${sandbox ?? "none"}, approvalPolicy=${approvalPolicy ?? "none"}). Execution refused.`,
-      );
-    }
+    throw new Error(
+      "A2A posture 'approve-on-effect' requires a mandatory pre-effect approval gate not yet enforced on local endpoints. Execution refused.",
+    );
   }
 }
 

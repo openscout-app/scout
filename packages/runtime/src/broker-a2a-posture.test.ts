@@ -40,7 +40,7 @@ function makeEndpoint(overrides: Partial<AgentEndpoint> = {}): AgentEndpoint {
 }
 
 describe("broker-a2a-posture enforcement (C1)", () => {
-  test("read-only and approve-on-effect require native Codex enforcement in isolated sessions", () => {
+  test("read-only requires native Codex enforcement; approve-on-effect fails closed honestly until mandatory pre-effect gating lands", () => {
     const codexRo = resolveA2APostureExecution("read-only", {
       targetHarness: "codex",
       hasEnforcedSandbox: false,
@@ -61,17 +61,14 @@ describe("broker-a2a-posture enforcement (C1)", () => {
     }, { inboundScope: "team" });
     expect(claudeRo.enforceable).toBe(false);
 
+    // C1: approve-on-effect must fail closed for both Codex and Claude because
+    // Codex workspace-write + on-request still permits in-workspace writes without approval.
     const codexApprove = resolveA2APostureExecution("approve-on-effect", {
       targetHarness: "codex",
       hasEnforcedSandbox: false,
       hasGitWorkspace: true,
     }, { inboundScope: "owner" });
-    expect(codexApprove.enforceable).toBe(true);
-    if (codexApprove.enforceable) {
-      expect(codexApprove.execution.harness).toBe("codex");
-      expect(codexApprove.execution.permissionProfile).toBe("workspace_write");
-      expect(codexApprove.execution.session).toBe("new");
-    }
+    expect(codexApprove.enforceable).toBe(false);
 
     const claudeApprove = resolveA2APostureExecution("approve-on-effect", {
       targetHarness: "claude",
@@ -110,7 +107,7 @@ describe("broker-a2a-posture enforcement (C1)", () => {
     expect(noGit.enforceable).toBe(false);
   });
 
-  test("assertEnforcedA2APostureOnEndpoint refuses mismatched harness, missing approvalPolicy, or danger-full-access", () => {
+  test("assertEnforcedA2APostureOnEndpoint enforces native Codex read-only and refuses approve-on-effect & sandboxed host fallback", () => {
     expect(() =>
       assertEnforcedA2APostureOnEndpoint(makeInvocation("read-only"), makeEndpoint()),
     ).not.toThrow();
@@ -127,21 +124,7 @@ describe("broker-a2a-posture enforcement (C1)", () => {
         makeInvocation("approve-on-effect"),
         makeEndpoint({ metadata: { sandbox: "workspace-write", approvalPolicy: "on-request" } }),
       ),
-    ).not.toThrow();
-
-    expect(() =>
-      assertEnforcedA2APostureOnEndpoint(
-        makeInvocation("approve-on-effect"),
-        makeEndpoint({ metadata: { sandbox: "danger-full-access", approvalPolicy: "never" } }),
-      ),
-    ).toThrow(/not enforced/);
-
-    expect(() =>
-      assertEnforcedA2APostureOnEndpoint(
-        makeInvocation("approve-on-effect"),
-        makeEndpoint({ harness: "claude", metadata: { sandbox: "workspace-write", approvalPolicy: "on-request" } }),
-      ),
-    ).toThrow(/not enforced/);
+    ).toThrow(/mandatory pre-effect approval gate/);
 
     expect(() =>
       assertEnforcedA2APostureOnEndpoint(makeInvocation("sandboxed"), makeEndpoint()),

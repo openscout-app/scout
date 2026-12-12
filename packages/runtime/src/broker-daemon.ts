@@ -5926,9 +5926,12 @@ try {
       listEdgeExposures: () => a2aExposureReader.listEdgeRoutable(),
       a2aService,
       getFlight: (flightId) => runtime.snapshot().flights[flightId],
-      findFlightByEdgeTaskId: (edgeTaskId) =>
+      findFlightByEdgeTaskId: (edgeTaskId, workloadId, callerPrincipalId) =>
         Object.values(runtime.snapshot().flights).find(
-          (flight) => flight.metadata?.a2aEdgeTaskId === edgeTaskId,
+          (flight) =>
+            flight.metadata?.a2aEdgeTaskId === edgeTaskId
+            && flight.metadata?.a2aWorkloadId === workloadId
+            && flight.metadata?.a2aCallerPrincipalId === callerPrincipalId,
         ),
       log: (message) => console.log(message),
       warn: (message) => console.warn(message),

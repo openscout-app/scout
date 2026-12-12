@@ -51,8 +51,12 @@ export interface BrokerA2ADeliveryWorkerOptions {
   listEdgeExposures: () => LocalA2AExposureRecord[];
   a2aService: Pick<BrokerA2AService, "handleJsonRpc">;
   getFlight: (flightId: string) => FlightRecord | undefined;
-  /** Durable lookup of a prior local flight stamped with `metadata.a2aEdgeTaskId === edgeTaskId` (prevents duplicate execution on lease reclaim). */
-  findFlightByEdgeTaskId?: (edgeTaskId: string) => FlightRecord | undefined;
+  /** Durable lookup of a prior local flight matching edgeTaskId + workloadId + callerPrincipalId (prevents duplicate execution on lease reclaim). */
+  findFlightByEdgeTaskId?: (
+    edgeTaskId: string,
+    workloadId: string,
+    callerPrincipalId: string,
+  ) => FlightRecord | undefined;
   pollIntervalMs?: number;
   heartbeatIntervalMs?: number;
   flightPollMs?: number;
@@ -300,8 +304,9 @@ export function createBrokerA2ADeliveryWorker(
       });
       return "rejected";
     }
-    // H6: Re-check local allowedIssuers & allowedSubjects restrictions fail-closed.
-    if (localRecord.policy.allowedIssuers && localRecord.policy.allowedIssuers.length > 0) {
+    // H6: Re-check local allowedIssuers & allowedSubjects restrictions fail-closed
+    // (explicit empty array [] means deny-all, matching the edge evaluator).
+    if (Array.isArray(localRecord.policy.allowedIssuers)) {
       if (!task.issuer || !localRecord.policy.allowedIssuers.includes(task.issuer)) {
         await writeResult(endpoint, task.taskId, {
           leaseToken: task.leaseToken,
@@ -311,7 +316,7 @@ export function createBrokerA2ADeliveryWorker(
         return "rejected";
       }
     }
-    if (localRecord.policy.allowedSubjects && localRecord.policy.allowedSubjects.length > 0) {
+    if (Array.isArray(localRecord.policy.allowedSubjects)) {
       if (!task.subject || !localRecord.policy.allowedSubjects.includes(task.subject)) {
         await writeResult(endpoint, task.taskId, {
           leaseToken: task.leaseToken,
@@ -324,10 +329,14 @@ export function createBrokerA2ADeliveryWorker(
 
     const remoteContext = buildVerifiedRemoteContext(task);
 
-    // H5: Deduplicate against durable broker flights so lease reclaims NEVER re-execute completed or active work.
+    // H5: Deduplicate against durable broker flights scoped by edgeTaskId + workloadId + callerPrincipalId.
     let flightId: string | undefined;
     let latestTask: A2ATask | undefined;
-    const existingFlight = options.findFlightByEdgeTaskId?.(task.taskId);
+    const existingFlight = options.findFlightByEdgeTaskId?.(
+      task.taskId,
+      task.workloadId,
+      task.callerPrincipalId.trim(),
+    );
     if (existingFlight) {
       flightId = existingFlight.id;
     } else {
@@ -391,19 +400,27 @@ export function createBrokerA2ADeliveryWorker(
           localRecord.agentId,
           remoteContext,
         );
-        if ("result" in getResponse && getResponse.result) {
-          latestTask = getResponse.result as A2ATask;
+        // H5: Never bypass GetTask read-own authorization by falling back to raw flight fields.
+        if (getResponse.error || !("result" in getResponse) || !getResponse.result) {
+          await writeResult(endpoint, task.taskId, {
+            leaseToken: task.leaseToken,
+            state: "TASK_STATE_REJECTED",
+            errorMessage: "Result delivery denied by local read-own policy.",
+            brokerFlightId: flightId,
+          });
+          return "rejected";
         }
-        const outputText = (latestTask ? extractTaskText(latestTask) : undefined)
-          ?? flight?.output
-          ?? flight?.summary
-          ?? undefined;
+        latestTask = getResponse.result as A2ATask;
+        const outputText = extractTaskText(latestTask);
+        const statusSummary = latestTask.status.message?.parts
+          ?.map((part) => ("text" in part && typeof part.text === "string" ? part.text.trim() : ""))
+          .filter(Boolean)
+          .join("\n\n");
         const ok = await writeResult(endpoint, task.taskId, {
           leaseToken: task.leaseToken,
-          state: toBrokerResultState(flightState),
+          state: toBrokerResultState(latestTask.status.state),
           ...(outputText ? { outputText } : {}),
-          ...(flight?.summary ? { summary: flight.summary } : {}),
-          ...(flight?.error ? { errorMessage: flight.error } : {}),
+          ...(statusSummary ? { summary: statusSummary } : {}),
           brokerFlightId: flightId,
         });
         return ok ? "completed" : "rejected";
@@ -464,12 +481,23 @@ export function createBrokerA2ADeliveryWorker(
       await sleep(flightPollMs);
     }
 
-    await writeResult(endpoint, task.taskId, {
-      leaseToken: task.leaseToken,
-      state: "TASK_STATE_FAILED",
-      errorMessage: "Local broker delivery timed out waiting for flight settlement.",
-      brokerFlightId: flightId,
-    });
+    // H7: On shutdown or local wait timeout, do NOT falsely report TASK_STATE_FAILED while
+    // the local flight may still be running. Attempt CancelTask; only write back if canceled.
+    const cancelOnExit = await options.a2aService.handleJsonRpc(
+      { jsonrpc: "2.0", id: `${task.taskId}:exit-cancel`, method: "CancelTask", params: { id: flightId } },
+      options.brokerUrl,
+      localRecord.agentId,
+      remoteContext,
+    ).catch(() => null);
+    const canceledTask = cancelOnExit && "result" in cancelOnExit ? (cancelOnExit.result as A2ATask | undefined) : undefined;
+    if (canceledTask?.status.state === "TASK_STATE_CANCELED") {
+      await writeResult(endpoint, task.taskId, {
+        leaseToken: task.leaseToken,
+        state: "TASK_STATE_CANCELED",
+        summary: "Local delivery stopped before execution started.",
+        brokerFlightId: flightId,
+      });
+    }
     return "rejected";
   }
 

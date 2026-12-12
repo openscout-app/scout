@@ -379,8 +379,13 @@ describe("BrokerA2ADeliveryWorker", () => {
       listEdgeExposures: () => [{ agentId: "reviewer", policy, updatedAt: new Date().toISOString() }],
       a2aService,
       getFlight: (id) => runtime.snapshot().flights[id],
-      findFlightByEdgeTaskId: (edgeTaskId) =>
-        Object.values(runtime.snapshot().flights).find((f) => f.metadata?.a2aEdgeTaskId === edgeTaskId),
+      findFlightByEdgeTaskId: (edgeTaskId, workloadId, callerPrincipalId) =>
+        Object.values(runtime.snapshot().flights).find(
+          (f) =>
+            f.metadata?.a2aEdgeTaskId === edgeTaskId
+            && f.metadata?.a2aWorkloadId === workloadId
+            && f.metadata?.a2aCallerPrincipalId === callerPrincipalId,
+        ),
       fetch: (async (input: RequestInfo | URL, init?: RequestInit) => {
         const url = String(input);
         if (url.endsWith(A2A_BROKER_LEASE_PATH)) {
