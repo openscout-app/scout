@@ -279,11 +279,14 @@ test("local approval controls validate before requesting and send only the selec
   expect(remoteCalled).toBe(false);
 
   // Edge-only read commands must not suggest unsupported --local-only / --dry-run flags when bridge credentials are absent.
-  const noCredDeps = { hostCredential: async () => null };
-  await expect(runAddressCommand(ctx, ["team", "list"], noCredDeps)).rejects.toThrow(/scout mesh bridge connect` first\.$/);
-  await expect(runAddressCommand(ctx, ["invite", "list"], noCredDeps)).rejects.toThrow(/scout mesh bridge connect` first\.$/);
+  const noCredDarwin = { hostCredential: async () => null, platform: "darwin" as const };
+  await expect(runAddressCommand(ctx, ["team", "list"], noCredDarwin)).rejects.toThrow(/scout mesh bridge connect` first\.$/);
+  await expect(runAddressCommand(ctx, ["invite", "list"], noCredDarwin)).rejects.toThrow(/scout mesh bridge connect` first\.$/);
+  const noCredLinux = { hostCredential: async () => null, platform: "linux" as const };
+  await expect(runAddressCommand(ctx, ["team", "list"], noCredLinux)).rejects.toThrow(/mode-0600 bridge token file.*scout mesh bridge --help/);
+  await expect(runAddressCommand(ctx, ["team", "list"], noCredLinux)).rejects.not.toThrow(/mesh bridge connect/);
   await expect(runAddressCommand(ctx, ["set", "bot", "--scope", "team", "--team", "lab"], {
-    ...noCredDeps,
+    ...noCredDarwin,
     storeOptions: { supportDirectory: makeTempDir() },
     workloadOptions: { supportDirectory: makeTempDir() },
   })).rejects.toThrow(/--local-only.*--dry-run/);

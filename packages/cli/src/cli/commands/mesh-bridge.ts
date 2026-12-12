@@ -17,6 +17,7 @@ import { resolveOpenScoutSupportPaths } from "@openscout/runtime/config";
 
 import type { ScoutCommandContext } from "../context.ts";
 import { defaultScoutContextDirectory } from "../context.ts";
+import { hasHelpFlagBeforeSeparator } from "../help-flag.ts";
 import {
   MESH_BRIDGE_CREDENTIAL_KEYCHAIN_SERVICE,
   connectMeshBridge,
@@ -589,13 +590,13 @@ async function agentTokenCommand(context: ScoutCommandContext, args: string[]): 
 
 export async function runMeshBridgeCommand(context: ScoutCommandContext, args: string[]): Promise<void> {
   const subcommand = args[0];
+  if (subcommand === "--help" || subcommand === "-h" || subcommand === "help" || hasHelpFlagBeforeSeparator(args)) {
+    context.stdout(meshBridgeHelp());
+    return;
+  }
   if (process.platform !== "darwin" && ["connect", "disconnect", "token"].includes(subcommand ?? "")) {
     context.stderr("Self-service bridge credentials currently require macOS Keychain. On Linux, use the documented mode-0600 token-file bridge configuration; no sign-in or credential change was started.");
     process.exitCode = 1;
-    return;
-  }
-  if (subcommand === "--help" || subcommand === "-h" || subcommand === "help") {
-    context.stdout(meshBridgeHelp());
     return;
   }
   if (subcommand === "connect") {

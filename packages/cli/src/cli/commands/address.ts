@@ -119,6 +119,7 @@ export interface AddressCommandDeps {
   hostCredential?: () => Promise<MeshBridgeCredential | null>;
   fetchImpl?: typeof fetch;
   now?: () => number;
+  platform?: NodeJS.Platform;
 }
 
 function defaultCardVisibilityForScope(scope: AgentExposureScope): AgentCardVisibility {
@@ -166,8 +167,14 @@ async function resolveControlPlane(
     if (hintOptions.localOnly) alternatives.push("`--local-only`");
     if (hintOptions.dryRun) alternatives.push("`--dry-run`");
     const suffix = alternatives.length > 0 ? ` (or pass ${alternatives.join(" / ")})` : "";
+    const platform = deps.platform ?? process.platform;
+    const setupStep = platform === "darwin"
+      ? "Run `scout mesh bridge connect` first"
+      : platform === "linux"
+        ? "On Linux, configure a mode-0600 bridge token file (see `scout mesh bridge --help`) first"
+        : "Configure a mode-0600 bridge token file (see `scout mesh bridge --help`) first";
     throw new ScoutCliError(
-      `No approved host bridge credential found. Run \`scout mesh bridge connect\` first${suffix}.`,
+      `No approved host bridge credential found. ${setupStep}${suffix}.`,
     );
   }
   const rawOrigin =
