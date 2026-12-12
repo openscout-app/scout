@@ -107,6 +107,7 @@ import { BrokerT3Service } from "./t3/broker-service.js";
 import { externalSessionConnections, devinSessionTransport } from "./external-session-transport.js";
 import { BrokerMessageHistory } from "./broker-message-history.js";
 import { startBrokerOtlpReceiver } from "./otlp/broker-lifecycle.js";
+import { directNetworkingEnabled } from "./open-scout-network.js";
 import { configureOtlpTracingFromEnv } from "./trace-context.js";
 import { memoryMaintenanceFromEnv } from "./broker-memory-maintenance.js";
 import { scoutbotIsolationMetadata } from "./scoutbot-isolation.js";
@@ -4765,6 +4766,7 @@ const machineService = new BrokerMachineService({
   nodes: () => runtime.snapshot().nodes,
   localNodeId: nodeId,
   localHostName: hostname(),
+  directDiscoveryEnabled: () => directNetworkingEnabled(),
 });
 
 const meshApprovalsConfigFile = meshApprovalsConfigPath(supportDirectory);
@@ -6167,7 +6169,7 @@ function startBrokerCoordination(): void {
   worktreeRetirement.start();
   setTimeout(recoverStartupWork, 0).unref();
 
-  if (!meshInstanceRefusal) {
+  if (!meshInstanceRefusal && directNetworkingEnabled()) {
     meshDiscoveryService.discoverPeers().catch((error) => {
       console.error("[openscout-runtime] initial mesh discovery failed:", error);
     });
@@ -6175,6 +6177,7 @@ function startBrokerCoordination(): void {
 
   if (!meshInstanceRefusal && Number.isFinite(discoveryIntervalMs) && discoveryIntervalMs > 0) {
     setInterval(() => {
+      if (!directNetworkingEnabled()) return;
       meshDiscoveryService.discoverPeers().catch((error) => {
         console.error("[openscout-runtime] periodic mesh discovery failed:", error);
       });

@@ -4,6 +4,7 @@ import { bonjourNameRecord, pairingComputerName, startScoutPairLanBeacon, type S
 import {
   resolvedPairingConfig,
 } from "./runtime/config.ts";
+import { directNetworkingEnabled } from "@openscout/runtime/mesh";
 import { spawn, type ChildProcess } from "node:child_process";
 import { renderQRCode } from "./runtime/bridge/qr.ts";
 import { startPairingRendezvousPublisher } from "./runtime/rendezvous.ts";
@@ -127,6 +128,7 @@ async function startControlledPairingRuntime(state: PairingRuntimeControllerStat
   const config = resolvedPairingConfig();
   const relayPort = config.port + 1;
   const resolvedRelayUrl = config.relay?.trim() || null;
+  const directNetworking = directNetworkingEnabled();
   const identity = loadOrCreateIdentity();
   const publicKeyHex = bytesToHex(identity.publicKey);
 
@@ -144,14 +146,16 @@ async function startControlledPairingRuntime(state: PairingRuntimeControllerStat
 
   try {
     let managedRelay: StartedManagedRelay | null = null;
-    try {
-      managedRelay = await startManagedRelay(relayPort);
-    } catch (error) {
-      if (!resolvedRelayUrl) {
-        throw error;
+    if (directNetworking || !resolvedRelayUrl) {
+      try {
+        managedRelay = await startManagedRelay(relayPort);
+      } catch (error) {
+        if (!resolvedRelayUrl) {
+          throw error;
+        }
+        const detail = error instanceof Error ? error.message : String(error);
+        console.warn(`[pairing] managed relay unavailable; continuing with configured relay: ${detail}`);
       }
-      const detail = error instanceof Error ? error.message : String(error);
-      console.warn(`[pairing] managed relay unavailable; continuing with configured relay: ${detail}`);
     }
     state.relay = managedRelay;
 
@@ -180,7 +184,7 @@ async function startControlledPairingRuntime(state: PairingRuntimeControllerStat
     }
 
     let bonjour: BonjourAdvertisement | null = null;
-    bonjour = managedRelay
+    bonjour = directNetworking && managedRelay
       ? startBonjourRelayAdvertisement({
           port: relayPort,
           name: await pairingComputerName(),
@@ -253,8 +257,10 @@ async function startControlledPairingRuntime(state: PairingRuntimeControllerStat
       catch (error) { console.warn("[pairing] account discovery lease not renewed", error); }
     }, 30_000);
     state.accountHeartbeatTimer.unref?.();
-    // Remote-relay hosts still advertise the core's real /pair listener.
-    state.lanBeacon = startScoutPairLanBeacon(() => Boolean(state.bonjour), { webPort: state.runtime.config.port });
+    // Remote-relay hosts still advertise the core's real /pair listener only when direct networking is enabled.
+    state.lanBeacon = directNetworking
+      ? startScoutPairLanBeacon(() => Boolean(state.bonjour), { webPort: state.runtime.config.port })
+      : null;
   } catch (error) {
     const detail = error instanceof Error ? error.message : String(error);
     writeCurrent(state, {

@@ -57,6 +57,11 @@ export type BrokerMachineServiceOptions = {
    * every 15s.
    */
   cacheTtlMs?: number;
+  /**
+   * Whether active direct discovery (Tailscale + LAN scans) is permitted.
+   * When false, machine roster reads stay passive and never trigger probes.
+   */
+  directDiscoveryEnabled?: () => boolean;
 };
 
 const DEFAULT_CACHE_TTL_MS = 30_000;
@@ -84,7 +89,27 @@ export class BrokerMachineService {
     return store;
   }
 
-  private sourceStatus(lan: LanScanSnapshot | null): MachineSourceStatus {
+  private directDiscoveryActive(): boolean {
+    return this.options.directDiscoveryEnabled ? this.options.directDiscoveryEnabled() : true;
+  }
+
+  private sourceStatus(lan: LanScanSnapshot | null, directDiscovery: boolean): MachineSourceStatus {
+    if (!directDiscovery) {
+      return {
+        tailscale: {
+          available: false,
+          running: false,
+          backendState: null,
+          peerCount: 0,
+        },
+        lan: {
+          scannedAt: null,
+          mdnsEnabled: false,
+          serviceCount: 0,
+          neighborCount: 0,
+        },
+      };
+    }
     const tailscale = tailscaleStatusProbe.read().value;
     return {
       tailscale: {
@@ -108,12 +133,14 @@ export class BrokerMachineService {
    */
   async scan(options: { refresh?: boolean } = {}): Promise<MachineInventoryReport> {
     const store = this.requireStore();
+    const directDiscovery = this.directDiscoveryActive();
 
     const evidence = await collectMachineEvidence({
       nodes: this.options.nodes(),
       localNodeId: this.options.localNodeId,
       localHostName: this.options.localHostName ?? null,
-      refresh: options.refresh === true,
+      refresh: directDiscovery && options.refresh === true,
+      includeDirectDiscovery: directDiscovery,
     });
 
     const result: MachineReconcileResult = reconcileMachines(store.listMachines(), evidence);
@@ -126,7 +153,7 @@ export class BrokerMachineService {
     const report: MachineInventoryReport = {
       machines,
       generatedAt: Date.now(),
-      sources: this.sourceStatus(lanScanProbe.read().value),
+      sources: this.sourceStatus(directDiscovery ? lanScanProbe.read().value : null, directDiscovery),
     };
     this.cached = report;
     return report;

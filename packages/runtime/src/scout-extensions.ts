@@ -28,6 +28,29 @@ export const SCOUT_EXTENSION_API_VERSION = 1;
 
 export type ScoutExtensionRefusalReason = "refused" | "incompatible" | "corrupt" | "wrong_instance" | "context_invalid" | "selection_changed" | "context_delivery_failed" | "context_backend_unproven" | "input_not_authorized" | "input_protocol_invalid" | "input_delivery_failed" | "input_source_changed" | "input_value_invalid" | "input_policy_invalid" | "input_policy_busy" | "input_provenance_unverified" | "input_backend_unproven";
 
+export const SCOUT_EXTENSION_APP_VERSION = 1;
+export const SCOUT_EXTENSION_SURFACE_MAX_BYTES = 2 * 1024 * 1024;
+export const SCOUT_EXTENSION_MAX_SURFACES = 16;
+
+export type ScoutExtensionSurfacePlacement = "settings" | "nav";
+
+export type ScoutExtensionSurface = {
+  id: string;
+  title: string;
+  placement: ScoutExtensionSurfacePlacement;
+  /** Resolved, trusted HTML file inside the extension folder. */
+  entry: string;
+  /** Manifest-declared relative path inside the extension folder. */
+  entryRelative: string;
+  group?: string;
+  summary?: string;
+};
+
+export type ScoutExtensionApp = {
+  version: 1;
+  surfaces: ScoutExtensionSurface[];
+};
+
 export type ScoutExtension = {
   name: string;
   /** Missing on historical API-1 objects; never changes their transport. */
@@ -44,6 +67,8 @@ export type ScoutExtension = {
   complete?: string;
   /** Resolved, trusted Markdown file. Help never executes the extension. */
   docs?: string;
+  /** Optional additive UI surfaces hosted in sandboxed frames by Scout apps. */
+  app?: ScoutExtensionApp;
   /** Set when the extension is installed but must not run, with the reason. */
   refused?: string;
   /** Stable classification; never infer machine behavior from refused prose. */
@@ -165,11 +190,104 @@ function artifactAsset(root: string, dir: string, value: unknown, executable: bo
   return path;
 }
 
+const SUPPORTED_EXTENSION_APP_VERSIONS: ReadonlySet<unknown> = new Set([SCOUT_EXTENSION_APP_VERSION]);
+const SUPPORTED_SURFACE_PLACEMENTS: ReadonlySet<unknown> = new Set<ScoutExtensionSurfacePlacement>(["settings", "nav"]);
+
+class ExtensionAppError extends Error {
+  constructor(
+    message: string,
+    readonly refusalReason: ScoutExtensionRefusalReason,
+  ) {
+    super(message);
+  }
+}
+
+function parseExtensionApp(
+  raw: unknown,
+  realRoot: string,
+  realDir: string,
+): ScoutExtensionApp {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new ExtensionAppError("has invalid app metadata.", "corrupt");
+  }
+  const record = raw as Record<string, unknown>;
+  if (!SUPPORTED_EXTENSION_APP_VERSIONS.has(record.version)) {
+    throw new ExtensionAppError(
+      `is built for extension app version ${String(record.version ?? "(none)")}; this scout supports app version ${[...SUPPORTED_EXTENSION_APP_VERSIONS].join(", ")}.`,
+      "incompatible",
+    );
+  }
+  if (!Array.isArray(record.surfaces) || record.surfaces.length === 0 || record.surfaces.length > SCOUT_EXTENSION_MAX_SURFACES) {
+    throw new ExtensionAppError("has invalid or empty app.surfaces metadata.", "corrupt");
+  }
+  const seenIds = new Set<string>();
+  const surfaces: ScoutExtensionSurface[] = [];
+  for (const item of record.surfaces) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) {
+      throw new ExtensionAppError("has an invalid app surface declaration.", "corrupt");
+    }
+    const candidate = item as Record<string, unknown>;
+    if (typeof candidate.id !== "string" || !NAME.test(candidate.id) || seenIds.has(candidate.id)) {
+      throw new ExtensionAppError("has an invalid or duplicate app surface id.", "corrupt");
+    }
+    seenIds.add(candidate.id);
+    if (typeof candidate.title !== "string" || !candidate.title.trim() || candidate.title.trim().length > 80) {
+      throw new ExtensionAppError("has an invalid app surface title.", "corrupt");
+    }
+    if (!SUPPORTED_SURFACE_PLACEMENTS.has(candidate.placement)) {
+      throw new ExtensionAppError(
+        `declares unsupported app surface placement ${String(candidate.placement ?? "(none)")}.`,
+        "incompatible",
+      );
+    }
+    if (typeof candidate.entry !== "string" || !/\.html?$/i.test(candidate.entry)) {
+      throw new ExtensionAppError("has an app surface entry that must name an HTML file.", "corrupt");
+    }
+    let entry: string;
+    try {
+      entry = artifactAsset(realRoot, realDir, candidate.entry, false);
+      readExtensionFile(entry, SCOUT_EXTENSION_SURFACE_MAX_BYTES);
+    } catch {
+      throw new ExtensionAppError("has an invalid or untrusted app surface asset.", "refused");
+    }
+    const group = typeof candidate.group === "string" && candidate.group.trim() && candidate.group.trim().length <= 40
+      ? candidate.group.trim()
+      : undefined;
+    const summary = typeof candidate.summary === "string" && candidate.summary.trim() && candidate.summary.trim().length <= 160
+      ? candidate.summary.trim()
+      : undefined;
+    surfaces.push({
+      id: candidate.id,
+      title: candidate.title.trim(),
+      placement: candidate.placement as ScoutExtensionSurfacePlacement,
+      entry,
+      entryRelative: candidate.entry.replace(/\\/g, "/"),
+      ...(group ? { group } : {}),
+      ...(summary ? { summary } : {}),
+    });
+  }
+  return { version: 1, surfaces };
+}
+
 /** Re-resolve at read time; callers cannot use an old object to bypass current trust checks. */
 export function readScoutExtensionDocs(extension: ScoutExtension, env: Env = process.env): string | undefined {
   const current = findScoutExtension(extension.name, env);
   if (!current || current.refused) throw new Error("extension documentation is unavailable or refused");
   return current.docs ? readExtensionFile(current.docs, SCOUT_EXTENSION_DOCS_MAX_BYTES) : undefined;
+}
+
+/** Re-resolve at read time so callers cannot bypass current trust or containment checks. */
+export function readScoutExtensionSurface(
+  name: string,
+  surfaceId: string,
+  env: Env = process.env,
+): { extension: ScoutExtension; surface: ScoutExtensionSurface; html: string } | undefined {
+  const current = findScoutExtension(name, env);
+  if (!current || current.refused || !current.app) return undefined;
+  const surface = current.app.surfaces.find((entry) => entry.id === surfaceId);
+  if (!surface) return undefined;
+  const html = readExtensionFile(surface.entry, SCOUT_EXTENSION_SURFACE_MAX_BYTES);
+  return { extension: current, surface, html };
 }
 
 function readInstalled(root: string, name: string, env: Env): ScoutExtension | undefined {
@@ -194,7 +312,7 @@ function readInstalled(root: string, name: string, env: Env): ScoutExtension | u
       ? `cannot read its extension.json: permission denied (${code}).`
       : `cannot read its extension.json (${manifestPath}).`);
   }
-  let manifest: { summary?: unknown; command?: unknown; api?: unknown; version?: unknown; disabled?: unknown; completion?: unknown; complete?: unknown; docs?: unknown; instance?: unknown; invocation?: unknown };
+  let manifest: { summary?: unknown; command?: unknown; api?: unknown; version?: unknown; disabled?: unknown; completion?: unknown; complete?: unknown; docs?: unknown; instance?: unknown; invocation?: unknown; app?: unknown };
   try {
     manifest = JSON.parse(readExtensionFile(realpathSync(manifestPath), 16 * 1024));
   } catch (error) {
@@ -250,6 +368,17 @@ function readInstalled(root: string, name: string, env: Env): ScoutExtension | u
   } catch {
     return refuse(command, "has invalid or untrusted completion/documentation metadata.", summary);
   }
+  let app: ScoutExtensionApp | undefined;
+  if (manifest.app !== undefined) {
+    try {
+      app = parseExtensionApp(manifest.app, realRoot, realDir);
+    } catch (error) {
+      if (error instanceof ExtensionAppError) {
+        return refuse(command, error.message, summary, error.refusalReason);
+      }
+      return refuse(command, "has invalid or untrusted app metadata.", summary);
+    }
+  }
   // Optional instance binding is a local selection guard, not authorization.
   // Unbound API-1 artifacts remain portable; never scan another instance home.
   if (manifest.instance !== undefined) {
@@ -262,7 +391,7 @@ function readInstalled(root: string, name: string, env: Env): ScoutExtension | u
     if (instance !== resolveOpenScoutInstanceName(env)) return refuse(command,
       `is installed for instance ${instance}, not the selected instance ${resolveOpenScoutInstanceName(env)}. Install the matching artifact.`, summary, "wrong_instance");
   }
-  return { name, command, summary, root, docs, complete, completion, ...(invocation ? { api: 2 as const, invocation } : {}), ...(typeof manifest.version === "string" ? { version: manifest.version } : {}) };
+  return { name, command, summary, root, docs, complete, completion, ...(app ? { app } : {}), ...(invocation ? { api: 2 as const, invocation } : {}), ...(typeof manifest.version === "string" ? { version: manifest.version } : {}) };
 }
 
 /** The installed extension for one verb, if any. ~/.scout wins over ~/.openscout. */
@@ -325,9 +454,21 @@ export function scoutExtensionDirectoryProblem(path: string): string | undefined
   return untrusted(real) ?? ancestors(real).map(parent => untrusted(parent, true)).find(Boolean);
 }
 
-/** Bundled extensions are one executable plus a manifest. Paths are not identity. */
+/**
+ * Bundled extensions hash manifest + command, plus declared app surface HTML
+ * assets when present so tampering with any served UI invalidates the digest.
+ * CLI-only extensions keep the exact legacy hash.
+ */
 export function scoutExtensionDigest(extension: ScoutExtension): string {
   const manifest = join(extension.root, extension.name, "extension.json");
   if (statSync(manifest).size > 16 * 1024 || statSync(extension.command).size > 32 * 1024 * 1024) throw new Error("extension exceeds digest size bound");
-  return createHash("sha256").update(readFileSync(manifest)).update("\0").update(readFileSync(extension.command)).digest("hex");
+  const hash = createHash("sha256").update(readFileSync(manifest)).update("\0").update(readFileSync(extension.command));
+  if (extension.app) {
+    const sortedSurfaces = [...extension.app.surfaces].sort((a, b) => a.entryRelative.localeCompare(b.entryRelative));
+    for (const surface of sortedSurfaces) {
+      const content = readExtensionFile(surface.entry, SCOUT_EXTENSION_SURFACE_MAX_BYTES);
+      hash.update("\0surface:").update(surface.entryRelative).update("\0").update(content);
+    }
+  }
+  return hash.digest("hex");
 }

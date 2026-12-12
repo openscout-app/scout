@@ -92,7 +92,7 @@ export function resolvedPairingConfig(env: NodeJS.ProcessEnv = process.env) {
   const relay = env.OPENSCOUT_PAIRING_RELAY_URL?.trim()
     || env.OPENSCOUT_MOBILE_PAIRING_RELAY_URL?.trim()
     || config.relay
-    || (osn.discoveryEnabled ? osn.pairingRelayUrl : undefined);
+    || (osn.keepPairingRelayRunning ? osn.pairingRelayUrl : undefined);
   const filePort = isValidPort(config.port) ? config.port : undefined;
   const localConfigPort = loadLocalConfig().ports?.pairing;
   return {

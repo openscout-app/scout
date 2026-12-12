@@ -14,6 +14,58 @@ export type OpenScoutNetworkRuntimeSettings = {
   keepPairingRelayRunning: boolean;
 };
 
+export type DirectNetworkingRuntimeSettings = {
+  /**
+   * Whether direct peer-to-peer networking (Tailscale/LAN discovery, Bonjour
+   * beacons, managed local pairing relay, and direct peer probing) is active.
+   * Local execution, hosted account pairing, and hosted MCP connectors operate
+   * independently when this is disabled.
+   */
+  enabled: boolean;
+};
+
+export function defaultDirectNetworkingSettings(): DirectNetworkingRuntimeSettings {
+  return {
+    enabled: false,
+  };
+}
+
+export function normalizeDirectNetworkingSettings(input: unknown): DirectNetworkingRuntimeSettings {
+  const base = defaultDirectNetworkingSettings();
+  const record = isRecord(input) ? input : {};
+  return {
+    enabled: typeof record.enabled === "boolean"
+      ? record.enabled
+      : base.enabled,
+  };
+}
+
+export function readDirectNetworkingSettingsSync(): DirectNetworkingRuntimeSettings {
+  try {
+    const raw = readFileSync(resolveOpenScoutSupportPaths().settingsPath, "utf8");
+    const parsed = JSON.parse(raw) as unknown;
+    const network = isRecord(parsed) && isRecord(parsed.network) ? parsed.network : {};
+    if (isRecord(network.directNetworking) && typeof network.directNetworking.enabled === "boolean") {
+      return { enabled: network.directNetworking.enabled };
+    }
+    // Preserve direct networking for hosts that explicitly opted into legacy network discovery.
+    if (isRecord(network.openScoutNetwork) && network.openScoutNetwork.discoveryEnabled === true) {
+      return { enabled: true };
+    }
+    return defaultDirectNetworkingSettings();
+  } catch {
+    return defaultDirectNetworkingSettings();
+  }
+}
+
+export function directNetworkingEnabled(env: RuntimeEnv = process.env): boolean {
+  const explicit = readBooleanEnv(env.OPENSCOUT_DIRECT_NETWORKING);
+  if (explicit !== undefined) {
+    return explicit;
+  }
+  return readDirectNetworkingSettingsSync().enabled;
+}
+
 export function defaultOpenScoutNetworkSettings(): OpenScoutNetworkRuntimeSettings {
   return {
     discoveryEnabled: false,

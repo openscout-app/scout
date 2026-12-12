@@ -36,8 +36,11 @@ import { upsertManagedInstall } from "./managed-installs.js";
 import { defaultAppsSettings, normalizeAppsSettings, type OpenScoutAppsSettings } from "./apps-settings.js";
 import { readStableNodeQualifier } from "./node-identity.js";
 import {
+  defaultDirectNetworkingSettings,
   defaultOpenScoutNetworkSettings,
+  normalizeDirectNetworkingSettings,
   normalizeOpenScoutNetworkSettings,
+  type DirectNetworkingRuntimeSettings,
   type OpenScoutNetworkRuntimeSettings,
 } from "./open-scout-network.js";
 import { assertTestIsolatedUserData, ensureOpenScoutCleanSlateSync, resolveOpenScoutStateDirectory, resolveOpenScoutSupportPaths } from "./support-paths.js";
@@ -240,6 +243,7 @@ export type OpenScoutSettings = {
   };
   network: {
     openScoutNetwork: OpenScoutNetworkRuntimeSettings;
+    directNetworking: DirectNetworkingRuntimeSettings;
   };
   phone: {
     favorites: string[];
@@ -387,6 +391,7 @@ export type UpdateOpenScoutSettingsInput = {
   };
   network?: {
     openScoutNetwork?: Partial<OpenScoutSettings["network"]["openScoutNetwork"]>;
+    directNetworking?: Partial<OpenScoutSettings["network"]["directNetworking"]>;
   };
   phone?: Partial<OpenScoutSettings["phone"]>;
   voice?: Partial<OpenScoutSettings["voice"]>;
@@ -1286,6 +1291,7 @@ function defaultSettings(): OpenScoutSettings {
     },
     network: {
       openScoutNetwork: defaultOpenScoutNetworkSettings(),
+      directNetworking: defaultDirectNetworkingSettings(),
     },
     phone: {
       favorites: [],
@@ -1852,6 +1858,7 @@ async function normalizeSettingsRecord(
     },
     network: {
       openScoutNetwork: normalizeOpenScoutNetworkSettings(network.openScoutNetwork),
+      directNetworking: normalizeDirectNetworkingSettings(network.directNetworking),
     },
     phone: {
       favorites: normalizeStringList(phone.favorites),
@@ -2076,6 +2083,10 @@ export async function writeOpenScoutSettings(settings: UpdateOpenScoutSettingsIn
       openScoutNetwork: {
         ...current.network.openScoutNetwork,
         ...(settings.network?.openScoutNetwork ?? {}),
+      },
+      directNetworking: {
+        ...current.network.directNetworking,
+        ...(settings.network?.directNetworking ?? {}),
       },
     },
     phone: {
