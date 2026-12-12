@@ -1,4 +1,7 @@
 import { brokerPrincipalAccess, PrincipalAccessError } from "./broker-principal-access.js";
+import { projectConnectionsSnapshot } from "./connections-projection.js";
+import { guestGrantStatus } from "./guest-access.js";
+import type { MeshBindState } from "./mesh-bind-controller.js";
 import { applyPrincipalPolicy, computerPolicyPreview, principalPolicyChange, principalPolicyPreview, hubChange, hubObject, notificationPatch, OperatorHubStore } from "./operator-hub.js";
 import { applyComputerPolicyChange, evaluateComputerPolicy, evaluatePrincipalAccess, normalizeComputerPolicyAgent, parseComputerPolicyCapability, parseComputerPolicyChange, parsePrincipalAccessTarget, parsePolicyPrincipal, projectFlightRecord, type HubChange, type HubProposal } from "@openscout/protocol";
 import { TRUSTED_PEER_PQ_KEY_METADATA, trustedPeerPqSigningKey } from "./mesh-peer-auth.js";
@@ -1071,6 +1074,34 @@ export function createBrokerHttpRouter(
     || currentAttributionSnapshot().actors?.[access.claims.agentId]?.kind === "person")) {
     json(response, 403, { error: "turn_agent_required" }); return;
   }
+  if (method === "GET" && url.pathname === "/v1/connections") {
+    const context = request.transportContext;
+    if (!context || !["loopback", "unix-socket"].includes(context.transport) || context.guest || context.peer
+      || context.scoped || request.headers.origin !== undefined || request.headers["x-openscout-forwarded-node-id"] !== undefined) {
+      json(response, 403, { error: "local_only" }); return;
+    }
+    const localNode = await brokerService.readNode();
+    const bindState = (deps.meshBind?.getState() as Partial<MeshBindState> | undefined) ?? null;
+    const nodeCard = meshTrust?.nodeCard() ?? deps.guest?.nodeCard?.() ?? null;
+    const gateMode = meshTrust?.gateMode() ?? null;
+    const trustedPeers = meshTrust?.peers?.listTrustedPeers() ?? [];
+    const pendingEnrollments = meshTrust?.enrollment.list().filter((entry) => entry.state === "ready").length ?? 0;
+    const guestGrants = deps.guest?.grants?.list() ?? [];
+    const proposals = deps.operatorHub ? deps.operatorHub.read().proposals : [];
+    const snapshot = projectConnectionsSnapshot({
+      localNode,
+      nodes: Object.values(runtime.snapshot().nodes),
+      bindState,
+      nodeCard,
+      gateMode,
+      trustedPeers,
+      pendingEnrollments,
+      guestGrants,
+      proposals,
+    });
+    json(response, 200, snapshot);
+    return;
+  }
   if (url.pathname.startsWith("/v1/hub/")) {
     const context = request.transportContext;
     if (!context || !["loopback", "unix-socket"].includes(context.transport) || context.guest || context.peer
@@ -1115,6 +1146,29 @@ export function createBrokerHttpRouter(
           const before = peers().find(peer => peer.keyId === change.keyId);
           if (!before) throw new Error("No active trusted peer with that key ID");
           return { before, after: null };
+        }
+        case "guest-revoke": {
+          const grants = deps.guest?.grants;
+          if (!grants) throw new Error("Guest grants are unavailable");
+          const now = Date.now();
+          const match = grants.list().find((entry) =>
+            (change.grantId ? entry.id === change.grantId : entry.requestId === change.requestId)
+            && guestGrantStatus(entry, now) === "active",
+          );
+          if (!match) throw new Error("No active guest grant matching that ID");
+          // Exclude volatile lastUsedAt so guest traffic between proposal creation and
+          // operator approval never causes a spurious proposal_changed conflict.
+          const before = {
+            id: match.id,
+            requestId: match.requestId,
+            keyId: match.keyId,
+            label: match.label,
+            actorId: match.actorId,
+            allowedTargets: match.allowedTargets,
+            expiresAt: match.expiresAt,
+            status: "active" as const,
+          };
+          return { before, after: { ...before, status: "revoked" as const } };
         }
       }
     };
@@ -1278,6 +1332,17 @@ export function createBrokerHttpRouter(
               case "host-revoke":
                 if (!revokeHubPeer(change.keyId)) throw new Error("Peer unavailable");
                 break;
+              case "guest-revoke": {
+                const grants = deps.guest?.grants;
+                if (!grants) throw new Error("Guest grants unavailable");
+                const revoked = grants.revoke(
+                  change.grantId ? { grantId: change.grantId } : { requestId: change.requestId! },
+                  Date.now(),
+                );
+                if (!revoked) throw new Error("Guest grant unavailable");
+                await deps.guest?.onGuestGrantRevoked?.();
+                break;
+              }
             }
           } catch {
             failed = true;

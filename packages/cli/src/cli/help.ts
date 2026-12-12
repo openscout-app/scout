@@ -42,7 +42,7 @@ const DETAIL_COMMAND_GROUPS: ReadonlyArray<{ title: string; commands: readonly s
   },
   {
     title: "Setup, Mesh & Runtime",
-    commands: ["setup", "init", "doctor", "runtimes", "providers", "permissions", "hooks", "hub", "mcp", "mesh", "pair", "wag", "address", "auth", "server", "web", "integration", "settings", "config", "env", "home", "storage", "instance", "statusline", "extensions", "install", "update", "uninstall", "report", "feedback", "completion", "help", "version"],
+    commands: ["setup", "init", "doctor", "runtimes", "providers", "permissions", "hooks", "hub", "connections", "mcp", "mesh", "pair", "wag", "address", "auth", "server", "web", "integration", "settings", "config", "env", "home", "storage", "instance", "statusline", "extensions", "install", "update", "uninstall", "report", "feedback", "completion", "help", "version"],
   },
 ];
 

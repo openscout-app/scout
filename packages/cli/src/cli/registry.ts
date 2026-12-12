@@ -121,6 +121,7 @@ export const SCOUT_COMMANDS: ScoutCommandRegistration[] = [
   { name: "check", summary: "Read live work, optionally resolving a topic first" },
   { name: "recent", summary: "Alias for check", canonicalName: "check", hidden: true },
   { name: "hosts", summary: "Mesh machines: activity, projects, and how to start work there (ask --on)" },
+  { name: "connections", summary: "Unified view of this machine, your machines, connected assistants, and access" },
   { name: "latest", summary: "Read the broker activity timeline" },
   { name: "mcp", summary: "Run a Scout MCP server over stdio" },
   { name: "chat", summary: "Join Chat invitations, read, post, reply, and watch" },

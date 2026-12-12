@@ -205,6 +205,7 @@ const MESH_ROUTE_MATRIX: Record<string, MeshRouteTier> = {
   "GET /v1/lifecycle/tail": "local",
   "POST /v1/lifecycle/raw": "local",
   "GET /v1/hub/status": "local",
+  "GET /v1/connections": "local",
   "GET /v1/hub/notifications/prefs": "local",
   "PATCH /v1/hub/notifications/prefs": "local",
   "GET /v1/hub/computer-policy": "local",
