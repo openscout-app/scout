@@ -1,4 +1,3 @@
-import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   closeSync,
@@ -9,7 +8,8 @@ import {
   readSync,
   realpathSync,
 } from "node:fs";
-import { basename, isAbsolute, relative, resolve, sep } from "node:path";
+import { basename, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { execSystemFile } from "@openscout/runtime/setup";
 
 export const DEFAULT_MAX_SPLICE_FILES = 16;
 export const DEFAULT_MAX_FILE_BYTES = 32 * 1024;
@@ -134,6 +134,25 @@ export function isSecretPathBlocked(candidatePath: string): boolean {
   if (segments.length === 0) return false;
 
   const base = segments[segments.length - 1]!;
+
+  // Directory-level prohibitions MUST run BEFORE any basename allowlist
+  // (e.g. `.ssh/.env.example` is always blocked).
+  for (let i = 0; i < segments.length - 1; i += 1) {
+    const seg = segments[i]!;
+    if (SECRET_DIR_SEGMENTS.has(seg)) {
+      return true;
+    }
+    if (seg === ".docker" && base === "config.json") {
+      return true;
+    }
+    if (
+      seg === ".openscout"
+      && (base.startsWith("secret") || base.startsWith("auth") || base.startsWith("key") || base.includes("token"))
+    ) {
+      return true;
+    }
+  }
+
   if (ENV_ALLOWLIST_BASENAMES.has(base)) {
     return false;
   }
@@ -155,19 +174,6 @@ export function isSecretPathBlocked(candidatePath: string): boolean {
   if (/^.*(?:secret|credential|token|apikey|api_key|private[_-]?key).*\.(?:json|ya?ml|toml|ini|conf|cfg|txt|env)$/u.test(base)) {
     return true;
   }
-
-  for (let i = 0; i < segments.length - 1; i += 1) {
-    const seg = segments[i]!;
-    if (SECRET_DIR_SEGMENTS.has(seg)) {
-      return true;
-    }
-    if (seg === ".docker" && base === "config.json") {
-      return true;
-    }
-    if (seg === ".openscout" && (base.startsWith("secret") || base.startsWith("auth") || base.startsWith("key") || base.includes("token"))) {
-      return true;
-    }
-  }
   return false;
 }
 
@@ -181,65 +187,134 @@ function isWithinRoot(canonicalRoot: string, canonicalTarget: string): boolean {
   return !rel.startsWith("..") && !isAbsolute(rel) && rel !== "..";
 }
 
-function resolveCanonicalContainmentRoot(currentDirectory: string): {
+async function resolveCanonicalContainmentRoot(currentDirectory: string): Promise<{
   root: string;
+  canonicalCwd: string;
   gitTopLevel: string | null;
-} {
+}> {
   const canonicalCwd = realpathSync(resolve(currentDirectory));
-  const gitCheck = spawnSync("git", ["-C", canonicalCwd, "rev-parse", "--show-toplevel"], {
-    encoding: "utf8",
-    stdio: ["ignore", "pipe", "pipe"],
-    timeout: 3_000,
-  });
-  if ((gitCheck.status ?? 1) === 0 && gitCheck.stdout?.trim()) {
-    try {
-      const canonicalGitRoot = realpathSync(gitCheck.stdout.trim());
+  try {
+    const gitCheck = await execSystemFile("git", ["-C", canonicalCwd, "rev-parse", "--show-toplevel"], {
+      timeoutMs: 3_000,
+      maxStdoutBytes: 8 * 1024,
+    });
+    const out = gitCheck.stdout.trim();
+    if (out) {
+      const canonicalGitRoot = realpathSync(out);
       if (isWithinRoot(canonicalGitRoot, canonicalCwd)) {
-        return { root: canonicalGitRoot, gitTopLevel: canonicalGitRoot };
+        return { root: canonicalGitRoot, canonicalCwd, gitTopLevel: canonicalGitRoot };
       }
-    } catch {
-      // Fall back to canonicalCwd.
     }
+  } catch {
+    // Not a git repository or git unavailable: stay strictly inside canonicalCwd.
   }
-  return { root: canonicalCwd, gitTopLevel: null };
+  return { root: canonicalCwd, canonicalCwd, gitTopLevel: null };
 }
 
-function truncateUtf8Bytes(input: Buffer, maxBytes: number): {
+function decodeStrictBoundedUtf8(input: Buffer, maxBytes: number, truncatedInput: boolean, label: string): {
   text: string;
   bytes: number;
   truncated: boolean;
 } {
-  if (input.byteLength <= maxBytes) {
-    const text = input.toString("utf8");
-    return { text, bytes: Buffer.byteLength(text, "utf8"), truncated: false };
-  }
-  // Walk back at most 3 bytes if we sliced in the middle of a multi-byte UTF-8 sequence.
-  let end = Math.max(0, maxBytes);
-  while (end > 0 && (input[end]! & 0xc0) === 0x80) {
-    end -= 1;
-  }
-  if (end > 0) {
-    const lead = input[end - 1]!;
-    const seqLen = lead >= 0xf0 ? 4 : lead >= 0xe0 ? 3 : lead >= 0xc0 ? 2 : 1;
-    if (end - 1 + seqLen > maxBytes) {
-      end -= 1;
-    }
-  }
-  const sliced = input.subarray(0, end);
-  const text = sliced.toString("utf8");
-  return { text, bytes: Buffer.byteLength(text, "utf8"), truncated: true };
-}
-
-function assertNotBinary(buf: Buffer, label: string): void {
-  const sampleLen = Math.min(buf.byteLength, 8_192);
+  const sampleLen = Math.min(input.byteLength, 8_192);
   for (let i = 0; i < sampleLen; i += 1) {
-    if (buf[i] === 0) {
+    if (input[i] === 0) {
       throw new ContextSpliceError(
         "binary_file_rejected",
         `Refused to splice binary file "${label}". Use --image / image for screenshots or images.`,
       );
     }
   }
+
+  const willTruncate = truncatedInput || input.byteLength > maxBytes;
+  let end = Math.min(input.byteLength, maxBytes);
+  if (willTruncate && end > 0) {
+    // Walk back past any incomplete UTF-8 multi-byte sequence at the cut boundary.
+    while (end > 0 && (input[end - 1]! & 0xc0) === 0x80 && end < input.byteLength) {
+      // Only strip continuation bytes if we cut mid-sequence; check lead byte next.
+      break;
+    }
+    let leadIndex = end - 1;
+    let contCount = 0;
+    while (leadIndex >= 0 && (input[leadIndex]! & 0xc0) === 0x80 && contCount < 3) {
+      leadIndex -= 1;
+      contCount += 1;
+    }
+    if (leadIndex >= 0) {
+      const lead = input[leadIndex]!;
+      const expectedLen = lead >= 0xf0 ? 4 : lead >= 0xe0 ? 3 : lead >= 0xc0 ? 2 : 1;
+      const actualLen = end - leadIndex;
+      if (expectedLen > 1 && actualLen < expectedLen) {
+        end = leadIndex;
+      }
+    }
+  }
+
+  const slice = input.subarray(0, end);
+  let text: string;
+  try {
+    text = new TextDecoder("utf-8", { fatal: true }).decode(slice);
+  } catch {
+    throw new ContextSpliceError(
+      "binary_file_rejected",
+      `Refused to splice non-UTF-8 or binary file "${label}".`,
+    );
+  }
+  const encodedBytes = Buffer.byteLength(text, "utf8");
+  return {
+    text,
+    bytes: encodedBytes,
+    truncated: willTruncate || encodedBytes < input.byteLength,
+  };
+}
+
+interface VerifiedSegmentStat {
+  path: string;
+  dev: number;
+  ino: number;
+  isDir: boolean;
+}
+
+function captureAndVerifyNoSymlinkPath(
+  canonicalRoot: string,
+  relFromRoot: string,
+): VerifiedSegmentStat[] {
+  const parts = relFromRoot.split("/").filter((segment) => segment.length > 0);
+  if (parts.length === 0 || parts.some((segment) => segment === "." || segment === "..")) {
+    throw new ContextSpliceError("path_outside_root", `Invalid relative path "${relFromRoot}".`);
+  }
+
+  const verified: VerifiedSegmentStat[] = [];
+  let cursor = canonicalRoot;
+  for (let i = 0; i < parts.length; i += 1) {
+    cursor = join(cursor, parts[i]!);
+    let st: ReturnType<typeof lstatSync>;
+    try {
+      st = lstatSync(cursor);
+    } catch {
+      throw new ContextSpliceError("file_not_found", `Attach file not found: "${relFromRoot}".`);
+    }
+    if (st.isSymbolicLink()) {
+      throw new ContextSpliceError(
+        "path_outside_root",
+        `Refused to splice "${relFromRoot}": symbolic links are not permitted in spliced paths.`,
+      );
+    }
+    const isLast = i === parts.length - 1;
+    if (!isLast && !st.isDirectory()) {
+      throw new ContextSpliceError("unsupported_file_type", `Refused to splice "${relFromRoot}": ancestor is not a directory.`);
+    }
+    if (isLast && !st.isFile()) {
+      throw new ContextSpliceError("unsupported_file_type", `Refused to splice "${relFromRoot}": only regular files are allowed.`);
+    }
+    verified.push({
+      path: cursor,
+      dev: Number(st.dev),
+      ino: Number(st.ino),
+      isDir: !isLast,
+    });
+  }
+  return verified;
 }
 
 function readContainedRegularFile(
@@ -260,50 +335,90 @@ function readContainedRegularFile(
   }
 
   const resolvedPath = resolve(currentDirectory, trimmed);
-  let canonicalPath: string;
-  try {
-    canonicalPath = realpathSync(resolvedPath);
-  } catch {
-    throw new ContextSpliceError("file_not_found", `Attach file not found: "${trimmed}".`);
-  }
-
-  if (!isWithinRoot(canonicalRoot, canonicalPath)) {
+  if (!isWithinRoot(canonicalRoot, resolvedPath)) {
     throw new ContextSpliceError(
       "path_outside_root",
       `Refused to splice "${trimmed}": resolves outside repository/workspace root.`,
     );
   }
 
-  const relFromRoot = relative(canonicalRoot, canonicalPath).split(sep).join("/");
-  if (!relFromRoot || isSecretPathBlocked(relFromRoot) || isSecretPathBlocked(canonicalPath)) {
+  const relFromRoot = relative(canonicalRoot, resolvedPath).split(sep).join("/");
+  if (!relFromRoot || isSecretPathBlocked(relFromRoot)) {
     throw new ContextSpliceError(
       "secret_file_blocked",
-      `Refused to splice secret or credential file "${relFromRoot || basename(canonicalPath)}".`,
+      `Refused to splice secret or credential file "${relFromRoot || basename(resolvedPath)}".`,
     );
   }
 
-  const lstat = lstatSync(canonicalPath);
-  if (!lstat.isFile()) {
-    throw new ContextSpliceError(
-      "unsupported_file_type",
-      `Refused to splice "${relFromRoot}": only regular files are allowed.`,
-    );
-  }
+  // Root-anchored component-by-component walk: refuse any symlink at any ancestor
+  // or leaf, and record exact (dev, ino) of every ancestor + target before open.
+  const preVerified = captureAndVerifyNoSymlinkPath(canonicalRoot, relFromRoot);
+  const preLeaf = preVerified[preVerified.length - 1]!;
 
   const openFlags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0);
-  const fd = openSync(canonicalPath, openFlags);
+  let fd: number;
   try {
-    const stat = fstatSync(fd);
-    if (!stat.isFile()) {
+    fd = openSync(preLeaf.path, openFlags);
+  } catch {
+    throw new ContextSpliceError(
+      "path_outside_root",
+      `Refused to open "${relFromRoot}": file could not be safely opened without following links.`,
+    );
+  }
+
+  try {
+    const fdStat = fstatSync(fd);
+    if (!fdStat.isFile()) {
       throw new ContextSpliceError(
         "unsupported_file_type",
         `Refused to splice "${relFromRoot}": only regular files are allowed.`,
       );
     }
-    const originalBytes = stat.size;
-    // Read up to maxBytes + 1 so we accurately detect binary bytes and truncation
-    // without allocating multi-gigabyte buffers for huge files.
-    const toRead = Math.min(originalBytes, maxBytes + 1);
+
+    // Post-open TOCTOU verification: confirm the opened descriptor's (dev, ino)
+    // matches our pre-verified leaf AND every ancestor along the root-anchored path
+    // still has the identical directory (dev, ino) with zero symlinks.
+    if (Number(fdStat.dev) !== preLeaf.dev || Number(fdStat.ino) !== preLeaf.ino) {
+      throw new ContextSpliceError(
+        "path_outside_root",
+        `Refused to splice "${relFromRoot}": file changed during containment check.`,
+      );
+    }
+    const postVerified = captureAndVerifyNoSymlinkPath(canonicalRoot, relFromRoot);
+    if (postVerified.length !== preVerified.length) {
+      throw new ContextSpliceError(
+        "path_outside_root",
+        `Refused to splice "${relFromRoot}": path changed during containment check.`,
+      );
+    }
+    for (let i = 0; i < preVerified.length; i += 1) {
+      if (
+        postVerified[i]!.dev !== preVerified[i]!.dev
+        || postVerified[i]!.ino !== preVerified[i]!.ino
+      ) {
+        throw new ContextSpliceError(
+          "path_outside_root",
+          `Refused to splice "${relFromRoot}": directory hierarchy changed during open.`,
+        );
+      }
+    }
+
+    // On Linux, also verify /proc/self/fd/<fd> resolves strictly within canonicalRoot.
+    try {
+      const fdRealPath = realpathSync(`/proc/self/fd/${fd}`);
+      if (!isWithinRoot(canonicalRoot, fdRealPath) || isSecretPathBlocked(relative(canonicalRoot, fdRealPath))) {
+        throw new ContextSpliceError(
+          "path_outside_root",
+          `Refused to splice "${relFromRoot}": descriptor resolves outside containment root.`,
+        );
+      }
+    } catch (error) {
+      if (error instanceof ContextSpliceError) throw error;
+      // /proc/self/fd is unavailable on macOS; pre/post ancestor + (dev, ino) checks guard it.
+    }
+
+    const originalBytes = fdStat.size;
+    const toRead = Math.min(originalBytes, maxBytes + 4);
     const buf = Buffer.allocUnsafe(toRead);
     let offset = 0;
     while (offset < toRead) {
@@ -312,85 +427,97 @@ function readContainedRegularFile(
       offset += readNow;
     }
     const readBuf = buf.subarray(0, offset);
-    assertNotBinary(readBuf, relFromRoot);
+    const decoded = decodeStrictBoundedUtf8(readBuf, maxBytes, originalBytes > maxBytes, relFromRoot);
 
-    const truncatedByFileSize = originalBytes > maxBytes;
-    const bounded = truncateUtf8Bytes(readBuf, maxBytes);
     return {
       kind: "file",
       label: relFromRoot,
-      sha256: sha256Hex(bounded.text),
-      bytes: bounded.bytes,
+      sha256: sha256Hex(decoded.text),
+      bytes: decoded.bytes,
       originalBytes,
-      truncated: truncatedByFileSize || bounded.truncated,
-      content: bounded.text,
+      truncated: originalBytes > maxBytes || decoded.truncated,
+      content: decoded.text,
     };
   } finally {
     closeSync(fd);
   }
 }
 
-function unquoteGitDiffPath(raw: string): string {
-  const trimmed = raw.trim();
-  const unquoted = trimmed.startsWith("\"") && trimmed.endsWith("\"")
-    ? trimmed.slice(1, -1).replace(/\\(.)/gu, "$1")
-    : trimmed;
-  return unquoted.replace(/^[ab]\//u, "");
-}
+/**
+ * Parse `git diff --name-status -z -M` output into safe, non-secret pathspecs.
+ * If a rename/copy touches a secret path on EITHER side, BOTH sides are excluded.
+ */
+function parseSafeDiffPathspecsFromNameStatusZ(raw: string): string[] {
+  const tokens = raw.split("\0");
+  const safePaths = new Set<string>();
+  const blockedPaths = new Set<string>();
 
-function sectionTouchesSecretPath(section: string): boolean {
-  const lines = section.split(/\r?\n/u);
-  const firstLine = lines[0] ?? "";
-  // Handle both unquoted `diff --git a/x b/y` and quoted `diff --git "a/x" "b/y"`.
-  const quotedMatch = firstLine.match(/^diff --git ("[^"]+"|\S+) ("[^"]+"|\S+)$/u);
-  if (quotedMatch) {
-    if (
-      isSecretPathBlocked(unquoteGitDiffPath(quotedMatch[1]!))
-      || isSecretPathBlocked(unquoteGitDiffPath(quotedMatch[2]!))
-    ) {
-      return true;
-    }
-  }
-  const simpleMatch = firstLine.match(/^diff --git a\/(.+?) b\/(.+?)$/u);
-  if (simpleMatch) {
-    if (isSecretPathBlocked(simpleMatch[1]!) || isSecretPathBlocked(simpleMatch[2]!)) {
-      return true;
-    }
-  }
-  for (let i = 1; i < Math.min(lines.length, 12); i += 1) {
-    const line = lines[i]!;
-    if (line.startsWith("@@")) break;
-    for (const prefix of ["--- ", "+++ ", "rename from ", "rename to ", "copy from ", "copy to "]) {
-      if (line.startsWith(prefix)) {
-        const candidate = unquoteGitDiffPath(line.slice(prefix.length));
-        if (candidate !== "/dev/null" && isSecretPathBlocked(candidate)) {
-          return true;
-        }
+  let i = 0;
+  while (i < tokens.length) {
+    const status = tokens[i++];
+    if (!status) continue;
+    const code = status[0]!;
+    if (code === "R" || code === "C") {
+      const oldPath = tokens[i++];
+      const newPath = tokens[i++];
+      if (!oldPath || !newPath) continue;
+      if (isSecretPathBlocked(oldPath) || isSecretPathBlocked(newPath)) {
+        blockedPaths.add(oldPath);
+        blockedPaths.add(newPath);
+      } else {
+        safePaths.add(oldPath);
+        safePaths.add(newPath);
+      }
+    } else {
+      const filePath = tokens[i++];
+      if (!filePath) continue;
+      if (isSecretPathBlocked(filePath)) {
+        blockedPaths.add(filePath);
+      } else {
+        safePaths.add(filePath);
       }
     }
   }
-  return false;
-}
 
-function filterSecretPathsFromUnifiedDiff(rawDiff: string): string {
-  if (!rawDiff) return "";
-  const sections = rawDiff.split(/(?=^diff --git )/mu);
-  const kept: string[] = [];
-  for (const section of sections) {
-    if (!section) continue;
-    if (sectionTouchesSecretPath(section)) {
-      continue;
-    }
-    kept.push(section);
+  for (const blocked of blockedPaths) {
+    safePaths.delete(blocked);
   }
-  return kept.join("");
+  return [...safePaths];
 }
 
-function readContainedGitDiff(
+async function runContainedGitDiffRange(
+  gitTopLevel: string,
+  diffArgs: readonly string[],
+  maxBytes: number,
+): Promise<string> {
+  const statusRes = await execSystemFile(
+    "git",
+    ["-C", gitTopLevel, "diff", "--name-status", "-z", "-M", "--no-ext-diff", "--no-textconv", ...diffArgs, "--"],
+    {
+      timeoutMs: 5_000,
+      maxStdoutBytes: 2 * 1024 * 1024,
+    },
+  );
+  const safePaths = parseSafeDiffPathspecsFromNameStatusZ(statusRes.stdout);
+  if (safePaths.length === 0) {
+    return "";
+  }
+  const diffRes = await execSystemFile(
+    "git",
+    ["-C", gitTopLevel, "diff", "--no-color", "--no-ext-diff", "--no-textconv", ...diffArgs, "--", ...safePaths],
+    {
+      timeoutMs: 5_000,
+      maxStdoutBytes: Math.max(maxBytes * 8, 4 * 1024 * 1024),
+    },
+  );
+  return diffRes.stdout;
+}
+
+async function readContainedGitDiff(
   attachDiff: boolean | string,
   gitTopLevel: string | null,
   maxBytes: number,
-): ContextSpliceItem {
+): Promise<ContextSpliceItem> {
   if (!gitTopLevel) {
     throw new ContextSpliceError(
       "diff_failed",
@@ -404,7 +531,7 @@ function readContainedGitDiff(
     if (
       !trimmed
       || trimmed.startsWith("-")
-      || trimmed.includes("..") && !/^[A-Za-z0-9._/~^@+-]+\.\.\.?[A-Za-z0-9._/~^@+-]+$/u.test(trimmed)
+      || (trimmed.includes("..") && !/^[A-Za-z0-9._/~^@+-]+\.\.\.?[A-Za-z0-9._/~^@+-]+$/u.test(trimmed))
       || !SAFE_GIT_REV_PATTERN.test(trimmed)
     ) {
       throw new ContextSpliceError(
@@ -415,57 +542,63 @@ function readContainedGitDiff(
     revRange = trimmed;
   }
 
-  const runGitDiff = (args: string[]) =>
-    spawnSync(
-      "git",
-      ["-C", gitTopLevel, "diff", "--no-color", "--no-ext-diff", "--no-textconv", ...args, "--"],
-      {
-        encoding: "buffer",
-        maxBuffer: Math.max(maxBytes * 8, 4 * 1024 * 1024),
-        timeout: 5_000,
-      },
-    );
-
-  let rawOutput: Buffer;
+  let rawText = "";
   let label: string;
   if (revRange) {
-    const res = runGitDiff([revRange]);
-    if ((res.status ?? 1) !== 0) {
-      const stderr = res.stderr?.toString("utf8").trim() || "git diff failed";
-      throw new ContextSpliceError("diff_failed", `git diff ${revRange} failed: ${stderr}`);
+    try {
+      rawText = await runContainedGitDiffRange(gitTopLevel, [revRange], maxBytes);
+    } catch (error) {
+      throw new ContextSpliceError(
+        "diff_failed",
+        `git diff ${revRange} failed: ${error instanceof Error ? error.message : String(error)}`,
+      );
     }
-    rawOutput = res.stdout ?? Buffer.alloc(0);
     label = `git diff ${revRange}`;
   } else {
-    const hasHead = spawnSync("git", ["-C", gitTopLevel, "rev-parse", "--verify", "HEAD"], {
-      stdio: "ignore",
-      timeout: 3_000,
-    }).status === 0;
+    let hasHead = false;
+    try {
+      await execSystemFile("git", ["-C", gitTopLevel, "rev-parse", "--verify", "HEAD"], {
+        timeoutMs: 3_000,
+        maxStdoutBytes: 1024,
+      });
+      hasHead = true;
+    } catch {
+      hasHead = false;
+    }
+
     if (hasHead) {
-      const res = runGitDiff(["HEAD"]);
-      if ((res.status ?? 1) !== 0) {
-        const stderr = res.stderr?.toString("utf8").trim() || "git diff HEAD failed";
-        throw new ContextSpliceError("diff_failed", `git diff HEAD failed: ${stderr}`);
+      try {
+        rawText = await runContainedGitDiffRange(gitTopLevel, ["HEAD"], maxBytes);
+      } catch (error) {
+        throw new ContextSpliceError(
+          "diff_failed",
+          `git diff HEAD failed: ${error instanceof Error ? error.message : String(error)}`,
+        );
       }
-      rawOutput = res.stdout ?? Buffer.alloc(0);
       label = "git diff HEAD";
     } else {
-      const staged = runGitDiff(["--cached"]);
-      const unstaged = runGitDiff([]);
-      rawOutput = Buffer.concat([staged.stdout ?? Buffer.alloc(0), unstaged.stdout ?? Buffer.alloc(0)]);
+      try {
+        const staged = await runContainedGitDiffRange(gitTopLevel, ["--cached"], maxBytes);
+        const unstaged = await runContainedGitDiffRange(gitTopLevel, [], maxBytes);
+        rawText = `${staged}${unstaged}`;
+      } catch (error) {
+        throw new ContextSpliceError(
+          "diff_failed",
+          `git diff failed: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
       label = "git diff (unborn HEAD)";
     }
   }
 
-  const filteredText = filterSecretPathsFromUnifiedDiff(rawOutput.toString("utf8"));
-  const filteredBuf = Buffer.from(filteredText, "utf8");
-  const bounded = truncateUtf8Bytes(filteredBuf, maxBytes);
+  const rawBuf = Buffer.from(rawText, "utf8");
+  const bounded = decodeStrictBoundedUtf8(rawBuf, maxBytes, rawBuf.byteLength > maxBytes, label);
   return {
     kind: "diff",
     label,
     sha256: sha256Hex(bounded.text),
     bytes: bounded.bytes,
-    originalBytes: filteredBuf.byteLength,
+    originalBytes: rawBuf.byteLength,
     truncated: bounded.truncated,
     content: bounded.text,
   };
@@ -477,7 +610,9 @@ function readContainedGitDiff(
  * repo/cwd containment and a secret-file blocklist, bounds bytes, and seals
  * every spliced item with SHA-256 so exact bytes travel cleanly across hosts.
  */
-export function buildCallerContextSplice(input: BuildContextSpliceInput): BuiltContextSplice | null {
+export async function buildCallerContextSplice(
+  input: BuildContextSpliceInput,
+): Promise<BuiltContextSplice | null> {
   const hasDiff = input.attachDiff !== undefined && input.attachDiff !== false;
   const rawFiles = (input.attachFiles ?? []).filter((entry) => entry.length > 0);
   if (!hasDiff && rawFiles.length === 0) {
@@ -496,16 +631,16 @@ export function buildCallerContextSplice(input: BuildContextSpliceInput): BuiltC
   const maxDiffBytes = input.maxDiffBytes ?? DEFAULT_MAX_DIFF_BYTES;
   const maxTotalBytes = input.maxTotalBytes ?? DEFAULT_MAX_TOTAL_SPLICE_BYTES;
 
-  const { root, gitTopLevel } = resolveCanonicalContainmentRoot(input.currentDirectory);
+  const { root, canonicalCwd, gitTopLevel } = await resolveCanonicalContainmentRoot(input.currentDirectory);
   const rawItems: ContextSpliceItem[] = [];
 
   if (hasDiff) {
-    rawItems.push(readContainedGitDiff(input.attachDiff!, gitTopLevel, maxDiffBytes));
+    rawItems.push(await readContainedGitDiff(input.attachDiff!, gitTopLevel, maxDiffBytes));
   }
 
   const seenCanonicalLabels = new Set<string>();
   for (const filePath of rawFiles) {
-    const item = readContainedRegularFile(filePath, input.currentDirectory, root, maxFileBytes);
+    const item = readContainedRegularFile(filePath, canonicalCwd, root, maxFileBytes);
     if (seenCanonicalLabels.has(item.label)) {
       continue;
     }
@@ -532,7 +667,12 @@ export function buildCallerContextSplice(input: BuildContextSpliceInput): BuiltC
       items.push(item);
       continue;
     }
-    const clipped = truncateUtf8Bytes(Buffer.from(item.content, "utf8"), remainingTotal);
+    const clipped = decodeStrictBoundedUtf8(
+      Buffer.from(item.content, "utf8"),
+      remainingTotal,
+      true,
+      item.label,
+    );
     remainingTotal = Math.max(0, remainingTotal - clipped.bytes);
     items.push({
       ...item,

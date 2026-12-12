@@ -12,6 +12,7 @@ import {
   buildCallerContextSplice,
   ContextSpliceError,
 } from "../lib/core/broker/context-splice.ts";
+import { isRemoteA2AUrl } from "../lib/core/a2a/outbound.ts";
 import { claimedSessionHarness, claimedSessionId, directoryAgentSenderId, isOperatorSenderId } from "../lib/core/broker/sender.js";
 import { createHash, randomUUID } from "node:crypto";
 import { parseRosterAddress, REPLY_POINTS_CAPABILITY, REPLY_POINT_LIMITS, REPLY_POINT_STANCES, resolveRuntimeProfileFromTo, validateTaskAsk, validateTaskReply, WORK_PLAN_MODES, type AgentRosterTag, type ScoutTaskReply, type WorkPlanSpec, type WorkRunSummary, type WorkStartResponse } from "@openscout/protocol";
@@ -3948,15 +3949,18 @@ export function createScoutMcpServer(options: {
   };
 
   // Tool exposure policy and scout_query read grants derive from one profile
-  // table so `lean` exposes 5 tools while authorizing the exact read-only
-  // coordination surface inside `scout_query`, and custom `toolFilter` callers
-  // keep strict least-privilege parity.
+  // table. Never allow a profile's grants to silently widen a narrower custom
+  // toolFilter: reject conflicting policy inputs up front.
+  if (options.profile && options.toolFilter && options.toolFilter !== options.profile.includes) {
+    throw new Error("Conflicting MCP policy: pass either `profile` or a custom `toolFilter`, not both.");
+  }
   const resolvedProfile = options.profile
     ?? (!options.toolFilter ? resolveLocalMcpProfile(env.OPENSCOUT_MCP_PROFILE) : undefined);
   const toolFilter = options.toolFilter ?? resolvedProfile!.includes;
+  const baseQueryGrantFilter = resolvedProfile?.queryGrants ?? deriveScoutQueryGrantsFromToolFilter(toolFilter);
   const queryGrantFilter = options.queryGrantFilter
-    ?? resolvedProfile?.queryGrants
-    ?? deriveScoutQueryGrantsFromToolFilter(toolFilter);
+    ? (grant: ScoutQueryGrant) => baseQueryGrantFilter(grant) && options.queryGrantFilter!(grant)
+    : baseQueryGrantFilter;
 
   const server = new McpServer({
     name: "openscout",
@@ -6365,19 +6369,28 @@ export function createScoutMcpServer(options: {
         execution: Boolean(effectiveRuntime || harness || model || reasoningEffort || placement || resolvedSandbox || effectiveOnHost || projectPath || effectiveProfile || shouldResolveRole || workspace === "new_worktree" || session === "new"), relation: Boolean(relation),
         decisionImages: taskDecision?.images.length ?? 0 });
       const taskImage = image ? await readTaskImage(resolve(resolvedCurrentDirectory, image)) : undefined;
-      let contextSplice: ReturnType<typeof buildCallerContextSplice> = null;
+      let contextSplice: Awaited<ReturnType<typeof buildCallerContextSplice>> = null;
       let contextSpliceError: string | null = null;
-      if (attachDiff !== undefined || (attachFiles?.length ?? 0) > 0) {
-        try {
-          contextSplice = buildCallerContextSplice({
-            currentDirectory: resolvedCurrentDirectory,
-            attachDiff,
-            attachFiles,
-          });
-        } catch (error) {
-          contextSpliceError = error instanceof ContextSpliceError
-            ? error.message
-            : (error instanceof Error ? error.message : String(error));
+      const hasContextSplice = attachDiff !== undefined && attachDiff !== false
+        || (attachFiles?.length ?? 0) > 0;
+      if (hasContextSplice) {
+        if ((rawTargetTo && isRemoteA2AUrl(rawTargetTo)) || (targetTo && isRemoteA2AUrl(targetTo))) {
+          contextSpliceError = "Remote A2A URL asks cannot be combined with attachDiff or attachFiles.";
+        } else {
+          // Pin caller-side context splicing strictly to the trusted session workspace
+          // (`options.defaultCurrentDirectory`), never letting the tool argument
+          // `currentDirectory` override the containment root.
+          try {
+            contextSplice = await buildCallerContextSplice({
+              currentDirectory: options.defaultCurrentDirectory,
+              attachDiff,
+              attachFiles,
+            });
+          } catch (error) {
+            contextSpliceError = error instanceof ContextSpliceError
+              ? error.message
+              : (error instanceof Error ? error.message : String(error));
+          }
         }
       }
       const body = appendContextSpliceToBody(rawBody, contextSplice);
@@ -8718,7 +8731,7 @@ export function createScoutMcpServer(options: {
           .min(50)
           .max(60_000)
           .optional()
-          .describe("Wall-clock budget in milliseconds (default 1500 for zero-arg brief, 15000 for code; max 60000)."),
+          .describe("Wall-clock budget in milliseconds (zero-arg brief: 50..5000ms, default 1500; code mode: clamped to 1000..60000ms, default 15000)."),
       }).strict(),
       annotations: {
         readOnlyHint: true,
@@ -8728,6 +8741,7 @@ export function createScoutMcpServer(options: {
       },
     },
     async ({ code, describe, timeoutMs }) => {
+      const startedMono = performance.now();
       const hasCodeParam = code !== undefined;
       const hasDescribeParam = describe !== undefined;
 
@@ -8771,9 +8785,43 @@ export function createScoutMcpServer(options: {
       const brokerUrl = deps.resolveBrokerUrl();
       const explicitAgentId = resolveExplicitQueryAgentId(requestEnv);
       const explicitSessionId = resolveExplicitSessionId(requestEnv);
-      const resolvedSenderId = hasDescribeParam
-        ? (explicitAgentId ?? "")
-        : await resolveMcpSenderId(deps, undefined, sessionCwd, requestEnv);
+
+      const isBriefMode = !hasCodeParam && !hasDescribeParam;
+      const briefBudgetMs = Math.max(50, Math.min(5_000, timeoutMs ?? 1_500));
+      const briefDeadlineMono = startedMono + briefBudgetMs;
+
+      let resolvedSenderId: string;
+      let senderTimedOut = false;
+      if (hasDescribeParam) {
+        resolvedSenderId = explicitAgentId ?? "";
+      } else if (isBriefMode) {
+        const senderRemaining = Math.max(0, Math.floor(briefDeadlineMono - performance.now()));
+        if (senderRemaining <= 0) {
+          resolvedSenderId = explicitAgentId ?? "";
+          senderTimedOut = true;
+        } else {
+          const senderOutcome = await new Promise<{ timedOut: boolean; senderId: string }>((resolveSender) => {
+            let settled = false;
+            const done = (result: { timedOut: boolean; senderId: string }) => {
+              if (settled) return;
+              settled = true;
+              clearTimeout(timer);
+              resolveSender(result);
+            };
+            const timer = setTimeout(() => done({ timedOut: true, senderId: explicitAgentId ?? "" }), senderRemaining);
+            Promise.resolve()
+              .then(() => resolveMcpSenderId(deps, undefined, sessionCwd, requestEnv))
+              .then(
+                (id) => done({ timedOut: performance.now() > briefDeadlineMono, senderId: id }),
+                () => done({ timedOut: performance.now() > briefDeadlineMono, senderId: explicitAgentId ?? "" }),
+              );
+          });
+          resolvedSenderId = senderOutcome.senderId;
+          senderTimedOut = senderOutcome.timedOut;
+        }
+      } else {
+        resolvedSenderId = await resolveMcpSenderId(deps, undefined, sessionCwd, requestEnv);
+      }
 
       const operations = buildScoutQueryOperations({
         sessionCwd,
@@ -8801,10 +8849,7 @@ export function createScoutMcpServer(options: {
 
       // Zero-arg `scout_query({})`: hard-budgeted, local-only brief strictly scoped
       // to the active profile's read grants (zero JS output tokens, zero `next` field).
-      if (!hasCodeParam && !hasDescribeParam) {
-        const budgetMs = Math.max(50, Math.min(5_000, timeoutMs ?? 1_500));
-        const startedMono = performance.now();
-        const deadlineMono = startedMono + budgetMs;
+      if (isBriefMode) {
         const opById = new Map(operations.map((op) => [op.id, op]));
 
         type BriefOutcome =
@@ -8817,7 +8862,7 @@ export function createScoutMcpServer(options: {
           if (!op) {
             return Promise.resolve({ status: "unavailable" });
           }
-          const remaining = Math.max(0, Math.floor(deadlineMono - performance.now()));
+          const remaining = Math.floor(briefDeadlineMono - performance.now());
           if (remaining <= 0) {
             return Promise.resolve({ status: "timed_out" });
           }
@@ -8833,8 +8878,20 @@ export function createScoutMcpServer(options: {
             Promise.resolve()
               .then(() => op.execute(arg))
               .then(
-                (value) => done({ status: "ok", value }),
-                () => done({ status: "unavailable" }),
+                (value) => {
+                  if (performance.now() > briefDeadlineMono) {
+                    done({ status: "timed_out" });
+                    return;
+                  }
+                  done({ status: "ok", value });
+                },
+                () => {
+                  if (performance.now() > briefDeadlineMono) {
+                    done({ status: "timed_out" });
+                    return;
+                  }
+                  done({ status: "unavailable" });
+                },
               );
           });
         };
@@ -8852,7 +8909,9 @@ export function createScoutMcpServer(options: {
         const outcomes = await Promise.all(
           sectionDefs.map(async (def) => ({
             key: def.key,
-            outcome: await runSection(def.opId, def.arg),
+            outcome: def.key === "whoami" && senderTimedOut
+              ? ({ status: "timed_out" } as BriefOutcome)
+              : await runSection(def.opId, def.arg),
           })),
         );
 
@@ -8861,7 +8920,7 @@ export function createScoutMcpServer(options: {
         const briefBody: Record<string, unknown> = {
           ok: true,
           mode: "brief",
-          schema: "scout.brief/v1",
+          schema: "scout.query-brief/v1",
           generatedAt: deps.providerNow?.() ?? Date.now(),
         };
 
@@ -8874,11 +8933,14 @@ export function createScoutMcpServer(options: {
           }
         }
 
-        const allOk = Object.values(sectionsStatus).every((status) => status === "ok");
+        const elapsedMs = Math.max(0, Math.round(performance.now() - startedMono));
+        const allOk = !senderTimedOut
+          && Object.values(sectionsStatus).every((status) => status === "ok")
+          && elapsedMs <= briefBudgetMs;
         briefBody.coverage = {
           status: allOk ? "complete" : "partial",
-          budgetMs,
-          elapsedMs: Math.max(0, Math.round(performance.now() - startedMono)),
+          budgetMs: briefBudgetMs,
+          elapsedMs,
           sections: sectionsStatus,
           timedOut,
         };
@@ -8948,8 +9010,6 @@ export async function runScoutMcpServer(options: {
     defaultCurrentDirectory: options.defaultCurrentDirectory,
     env: options.env,
     profile: options.profile,
-    toolFilter: options.profile?.includes,
-    queryGrantFilter: options.profile?.queryGrants,
   });
   const transport = new StdioServerTransport();
   await server.connect(transport);

@@ -10,7 +10,6 @@ import type {
   ProviderQuotaRead,
 } from "@openscout/protocol";
 import { projectFlightRecord } from "@openscout/protocol";
-import { queryFlightsByOrigin } from "./broker-session-graph-read.js";
 import { readProviderQuotas } from "./broker-provider-quota-read.js";
 
 export const BROKER_BRIEF_SCHEMA = "scout.brief/v1" as const;
@@ -80,12 +79,13 @@ export interface BrokerBriefCoverage {
   budgetMs: number;
   elapsedMs: number;
   sections: {
+    node: BrokerBriefSectionStatus;
     agents: BrokerBriefSectionStatus;
     sessions: BrokerBriefSectionStatus;
     flights: BrokerBriefSectionStatus;
     quotas: BrokerBriefSectionStatus;
   };
-  timedOut: Array<"agents" | "sessions" | "flights" | "quotas">;
+  timedOut: Array<"node" | "agents" | "sessions" | "flights" | "quotas">;
 }
 
 export interface BrokerBriefPayload {
@@ -150,10 +150,10 @@ function parseBoundedInteger(
   label: string,
 ): number {
   if (raw === null) return fallback;
-  if (!/^\d+$/u.test(raw.trim())) {
+  if (!/^\d+$/u.test(raw)) {
     throw new TypeError(`Invalid ${label}: expected integer between ${min} and ${max}.`);
   }
-  const value = Number(raw.trim());
+  const value = Number(raw);
   if (!Number.isSafeInteger(value) || value < min || value > max) {
     throw new TypeError(`Invalid ${label}: expected integer between ${min} and ${max}.`);
   }
@@ -162,10 +162,20 @@ function parseBoundedInteger(
 
 function parseOptionalBoolean(raw: string | null, label: string): boolean | undefined {
   if (raw === null) return undefined;
-  const normalized = raw.trim().toLowerCase();
-  if (normalized === "1" || normalized === "true") return true;
-  if (normalized === "0" || normalized === "false") return false;
+  if (raw === "1" || raw === "true") return true;
+  if (raw === "0" || raw === "false") return false;
   throw new TypeError(`Invalid ${label}: expected true, false, 1, or 0.`);
+}
+
+function parseStrictOptionalString(raw: string | null, label: string, maxLength = 256): string | undefined {
+  if (raw === null) return undefined;
+  if (raw.length === 0 || raw.length > maxLength || raw !== raw.trim()) {
+    throw new TypeError(`Invalid ${label}.`);
+  }
+  if (/[\u0000-\u001f\u007f\uFFFD]/u.test(raw)) {
+    throw new TypeError(`Invalid ${label}: contains control or invalid UTF-8 characters.`);
+  }
+  return raw;
 }
 
 type TimedSectionOutcome<T> =
@@ -175,8 +185,9 @@ type TimedSectionOutcome<T> =
 
 function runWithBudget<T>(
   work: () => Promise<T> | T,
-  remainingMs: number,
+  deadlineMono: number,
 ): Promise<TimedSectionOutcome<T>> {
+  const remainingMs = Math.floor(deadlineMono - performance.now());
   if (remainingMs <= 0) {
     return Promise.resolve({ status: "timed_out" });
   }
@@ -192,8 +203,22 @@ function runWithBudget<T>(
     Promise.resolve()
       .then(() => work())
       .then(
-        (value) => finish({ status: "ok", value }),
-        () => finish({ status: "unavailable" }),
+        (value) => {
+          // Even if synchronous work blocked the event loop past the deadline before
+          // timer callbacks could fire, never falsely report completion inside budget.
+          if (performance.now() > deadlineMono) {
+            finish({ status: "timed_out" });
+            return;
+          }
+          finish({ status: "ok", value });
+        },
+        () => {
+          if (performance.now() > deadlineMono) {
+            finish({ status: "timed_out" });
+            return;
+          }
+          finish({ status: "unavailable" });
+        },
       );
   });
 }
@@ -216,27 +241,29 @@ function projectBriefAgents(
   nodeId: string,
   limit: number,
 ): { totalMatched: number; truncated: boolean; candidates: BrokerBriefAgentItem[] } {
-  const endpointsByAgent = new Map<string, AgentEndpoint[]>();
+  // Strictly machine-local: only consider endpoints hosted on this node before ranking.
+  const localEndpointsByAgent = new Map<string, AgentEndpoint[]>();
   for (const endpoint of Object.values(endpointsMap ?? {})) {
-    const list = endpointsByAgent.get(endpoint.agentId) ?? [];
+    if (endpoint.nodeId !== nodeId) continue;
+    const list = localEndpointsByAgent.get(endpoint.agentId) ?? [];
     list.push(endpoint);
-    endpointsByAgent.set(endpoint.agentId, list);
+    localEndpointsByAgent.set(endpoint.agentId, list);
   }
 
   const agentIds = new Set<string>([
     ...Object.keys(agentsMap ?? {}),
-    ...endpointsByAgent.keys(),
+    ...localEndpointsByAgent.keys(),
   ]);
 
   const items: BrokerBriefAgentItem[] = [];
   for (const agentId of agentIds) {
     const agent = agentsMap?.[agentId];
-    const endpoints = (endpointsByAgent.get(agentId) ?? [])
+    const endpoints = (localEndpointsByAgent.get(agentId) ?? [])
       .slice()
       .sort((a, b) => endpointStateRank(a.state) - endpointStateRank(b.state));
     const best = endpoints[0];
-    const authorityNode = agent?.authorityNodeId ?? best?.nodeId ?? nodeId;
-    if (authorityNode !== nodeId && best?.nodeId !== nodeId) {
+    const authorityNode = agent?.authorityNodeId ?? best?.nodeId ?? null;
+    if (authorityNode !== nodeId && !best) {
       // Strictly machine-local brief: omit remote mesh agents.
       continue;
     }
@@ -263,7 +290,7 @@ function projectBriefAgents(
       harness: best?.harness ?? null,
       model: rawModel,
       workspace: rawWorkspace,
-      node: authorityNode ?? null,
+      node: authorityNode ?? nodeId,
     });
   }
 
@@ -282,14 +309,41 @@ function projectBriefAgents(
   };
 }
 
+function flightOriginatingSessionId(
+  flight: FlightRecord,
+  knownInvocations: Map<string, InvocationRequest>,
+): string | null {
+  const flightMeta = flight.metadata && typeof flight.metadata === "object"
+    ? (flight.metadata as Record<string, unknown>)
+    : undefined;
+  const fromFlight = typeof flightMeta?.requesterSessionId === "string"
+    ? flightMeta.requesterSessionId.trim()
+    : "";
+  if (fromFlight) return fromFlight;
+
+  const inv = flight.invocationId ? knownInvocations.get(flight.invocationId) : undefined;
+  const invMeta = inv?.metadata && typeof inv.metadata === "object"
+    ? (inv.metadata as Record<string, unknown>)
+    : undefined;
+  const fromInv = typeof invMeta?.requesterSessionId === "string"
+    ? invMeta.requesterSessionId.trim()
+    : "";
+  return fromInv || null;
+}
+
 function projectBriefFlight(flight: FlightRecord): BrokerBriefFlightItem {
   const projected = projectFlightRecord(flight);
   const metadata = projected.metadata && typeof projected.metadata === "object"
     ? (projected.metadata as Record<string, unknown>)
     : undefined;
-  const labels = Array.isArray(metadata?.labels)
-    ? metadata.labels.filter((entry): entry is string => typeof entry === "string" && entry.length > 0)
-    : [];
+  const topLevelLabels = Array.isArray((projected as { labels?: unknown }).labels)
+    ? ((projected as { labels?: unknown[] }).labels ?? [])
+    : Array.isArray((flight as { labels?: unknown }).labels)
+      ? ((flight as { labels?: unknown[] }).labels ?? [])
+      : [];
+  const metaLabels = Array.isArray(metadata?.labels) ? metadata.labels : [];
+  const rawLabels = topLevelLabels.length > 0 ? topLevelLabels : metaLabels;
+  const labels = rawLabels.filter((entry): entry is string => typeof entry === "string" && entry.length > 0);
   const waitingOnKind = typeof projected.waitingOn?.kind === "string"
     ? projected.waitingOn.kind
     : null;
@@ -308,11 +362,13 @@ function projectBriefFlight(flight: FlightRecord): BrokerBriefFlightItem {
 
 /**
  * Hard-budgeted, machine-local read brief (`GET /v1/brief`).
- * Composes node, local agents, observed session metadata, caller-scoped flights,
+ * Composes node, local agents, observed session metadata, exact caller-owned flights,
  * and pure cached provider headroom under a strict wall-clock deadline.
  */
 export function createBrokerBriefRead(deps: BrokerBriefReadDeps) {
   return async (url: URL): Promise<{ status: number; body: unknown }> => {
+    const startedMono = performance.now();
+
     for (const key of url.searchParams.keys()) {
       if (!ALLOWED_QUERY_KEYS.has(key) || url.searchParams.getAll(key).length !== 1) {
         return { status: 400, body: { error: "invalid_brief_query", detail: `Invalid or duplicate query parameter '${key}'.` } };
@@ -324,12 +380,18 @@ export function createBrokerBriefRead(deps: BrokerBriefReadDeps) {
     let sessionLimit: number;
     let flightLimit: number;
     let activeOnly: boolean | undefined;
+    let requesterSessionId: string | undefined;
+    let requesterId: string | undefined;
+    let project: string | undefined;
     try {
       budgetMs = parseBoundedInteger(url.searchParams.get("budgetMs"), DEFAULT_BUDGET_MS, MIN_BUDGET_MS, MAX_BUDGET_MS, "budgetMs");
       agentLimit = parseBoundedInteger(url.searchParams.get("agentLimit"), DEFAULT_AGENT_LIMIT, 1, MAX_SECTION_LIMIT, "agentLimit");
       sessionLimit = parseBoundedInteger(url.searchParams.get("sessionLimit"), DEFAULT_SESSION_LIMIT, 1, MAX_SECTION_LIMIT, "sessionLimit");
       flightLimit = parseBoundedInteger(url.searchParams.get("flightLimit"), DEFAULT_FLIGHT_LIMIT, 1, MAX_SECTION_LIMIT, "flightLimit");
       activeOnly = parseOptionalBoolean(url.searchParams.get("activeOnly"), "activeOnly");
+      requesterSessionId = parseStrictOptionalString(url.searchParams.get("requesterSessionId"), "requesterSessionId");
+      requesterId = parseStrictOptionalString(url.searchParams.get("requesterId"), "requesterId");
+      project = parseStrictOptionalString(url.searchParams.get("project"), "project", 512);
     } catch (error) {
       return {
         status: 400,
@@ -340,22 +402,16 @@ export function createBrokerBriefRead(deps: BrokerBriefReadDeps) {
       };
     }
 
-    const requesterSessionId = url.searchParams.get("requesterSessionId")?.trim() || undefined;
-    const requesterId = url.searchParams.get("requesterId")?.trim() || undefined;
-    const project = url.searchParams.get("project")?.trim() || undefined;
-
     const nowMs = (deps.now ?? Date.now)();
-    const startedMono = performance.now();
     const deadlineMono = startedMono + budgetMs;
-    const remaining = () => Math.max(0, Math.floor(deadlineMono - performance.now()));
 
-    const nodeOutcomePromise = runWithBudget(() => deps.readNode(), remaining());
+    const nodeOutcomePromise = runWithBudget(() => deps.readNode(), deadlineMono);
 
     const agentsOutcomePromise = runWithBudget(async () => {
       const snap = await deps.readAgentsSnapshot();
       const endpoints = snap.endpoints ?? deps.readEndpoints?.() ?? {};
       return projectBriefAgents(snap.agents, endpoints, deps.nodeId, agentLimit);
-    }, remaining());
+    }, deadlineMono);
 
     const radarParams = new URLSearchParams();
     radarParams.set("limit", String(sessionLimit));
@@ -369,6 +425,9 @@ export function createBrokerBriefRead(deps: BrokerBriefReadDeps) {
         throw new Error(`radar_status_${res.status}`);
       }
       const radar = res.body as ObservedSessionRadar;
+      if (radar.availability === "unavailable") {
+        throw new Error("radar_unavailable");
+      }
       const rawSessions = Array.isArray(radar.sessions) ? radar.sessions : [];
       return {
         nodeId: radar.nodeId ?? deps.nodeId,
@@ -391,7 +450,7 @@ export function createBrokerBriefRead(deps: BrokerBriefReadDeps) {
             .map((link) => link.id),
         })),
       };
-    }, remaining());
+    }, deadlineMono);
 
     const flightsOutcomePromise = runWithBudget(async () => {
       const ownerScope: "session" | "agent" | "unavailable" = requesterSessionId
@@ -413,25 +472,21 @@ export function createBrokerBriefRead(deps: BrokerBriefReadDeps) {
       if (!flightsMap) {
         throw new Error("flight_inventory_unavailable");
       }
-      if (ownerScope === "session" && requesterSessionId) {
-        const result = queryFlightsByOrigin(
-          {
-            knownInvocations: deps.knownInvocations,
-            flights: flightsMap,
-            flightForInvocation: deps.flightForInvocation,
-          },
-          { requesterSessionId, limit: flightLimit },
-        );
-        return {
-          ownerId,
-          ownerScope,
-          totalMatched: result.totalMatched,
-          truncated: result.totalMatched > result.flights.length,
-          flights: result.flights.map(projectBriefFlight),
-        };
-      }
+      // Strict ownership predicate: never use causal/replyToSessionId/fork traversal,
+      // and when both requesterSessionId and requesterId are given, require both to match.
       const matched = Object.values(flightsMap)
-        .filter((flight) => flight.requesterId === requesterId)
+        .filter((flight) => {
+          if (requesterId && flight.requesterId !== requesterId) {
+            return false;
+          }
+          if (requesterSessionId) {
+            const originSession = flightOriginatingSessionId(flight, deps.knownInvocations);
+            if (originSession !== requesterSessionId) {
+              return false;
+            }
+          }
+          return true;
+        })
         .sort((a, b) => (b.startedAt ?? 0) - (a.startedAt ?? 0));
       const sliced = matched.slice(0, flightLimit);
       return {
@@ -441,7 +496,7 @@ export function createBrokerBriefRead(deps: BrokerBriefReadDeps) {
         truncated: matched.length > sliced.length,
         flights: sliced.map(projectBriefFlight),
       };
-    }, remaining());
+    }, deadlineMono);
 
     const quotasOutcomePromise = runWithBudget(async () => {
       const endpoints = deps.readEndpoints?.() ?? {};
@@ -454,7 +509,7 @@ export function createBrokerBriefRead(deps: BrokerBriefReadDeps) {
         windows: read.windows,
         truncated: Boolean(read.coverage?.truncated),
       };
-    }, remaining());
+    }, deadlineMono);
 
     const [nodeOutcome, agentsOutcome, sessionsOutcome, flightsOutcome, quotasOutcome] = await Promise.all([
       nodeOutcomePromise,
@@ -466,6 +521,7 @@ export function createBrokerBriefRead(deps: BrokerBriefReadDeps) {
 
     const nodeRecord = nodeOutcome.status === "ok" ? nodeOutcome.value : null;
     const sections = {
+      node: nodeOutcome.status,
       agents: agentsOutcome.status,
       sessions: sessionsOutcome.status,
       flights: flightsOutcome.status,
@@ -474,7 +530,8 @@ export function createBrokerBriefRead(deps: BrokerBriefReadDeps) {
     const timedOut = (Object.entries(sections) as Array<[keyof typeof sections, BrokerBriefSectionStatus]>)
       .filter(([, status]) => status === "timed_out")
       .map(([name]) => name);
-    const allOk = Object.values(sections).every((status) => status === "ok");
+    const elapsedMs = Math.max(0, Math.round(performance.now() - startedMono));
+    const allOk = Object.values(sections).every((status) => status === "ok") && elapsedMs <= budgetMs;
 
     const body: BrokerBriefPayload = {
       schema: BROKER_BRIEF_SCHEMA,
@@ -505,7 +562,7 @@ export function createBrokerBriefRead(deps: BrokerBriefReadDeps) {
       coverage: {
         status: allOk ? "complete" : "partial",
         budgetMs,
-        elapsedMs: Math.max(0, Math.round(performance.now() - startedMono)),
+        elapsedMs,
         sections: { ...sections },
         timedOut,
       },

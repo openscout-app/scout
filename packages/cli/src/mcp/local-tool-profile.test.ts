@@ -129,5 +129,11 @@ describe("local MCP profiles", () => {
     const compDesc = buildScoutQueryDescription(compQuery.queryGrants);
     expect(compDesc).not.toContain("scout.agents(");
     expect(compDesc).toContain("scout.address.list()");
+
+    // whoami-only grant must NOT emit ungranted scout.address.list() in example.
+    const whoamiOnlyDesc = buildScoutQueryDescription((grant) => grant === "whoami");
+    expect(whoamiOnlyDesc).toContain("grants: whoami");
+    expect(whoamiOnlyDesc).toContain("scout.whoami()");
+    expect(whoamiOnlyDesc).not.toContain("scout.address.list()");
   });
 });

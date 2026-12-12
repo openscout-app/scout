@@ -6,7 +6,7 @@ import type { ScoutCommandContext } from "../context.ts";
 import { defaultScoutContextDirectory } from "../context.ts";
 import { ScoutCliError } from "../errors.ts";
 import { hasHelpFlagBeforeSeparator } from "../help-flag.ts";
-import { claimedSessionId } from "../../lib/core/broker/sender.js";
+import { resolveExplicitSessionId } from "../../mcp/providers-service.ts";
 import {
   resolveScoutBrokerUrl,
   resolveScoutSenderId,
@@ -54,20 +54,23 @@ export function parseBriefCommandOptions(args: string[]): ScoutBriefCommandOptio
       continue;
     }
     if (token === "--budget-ms" || token.startsWith("--budget-ms=")) {
+      if (options.budgetMs !== undefined) throw new ScoutCliError("--budget-ms may appear only once");
       const value = token === "--budget-ms" ? args[++i] : token.slice("--budget-ms=".length);
-      if (!value) throw new ScoutCliError("missing value for --budget-ms");
+      if (!value || value.startsWith("-")) throw new ScoutCliError("missing value for --budget-ms");
       options.budgetMs = parseIntegerFlag(value, "--budget-ms", 50, 5_000);
       continue;
     }
     if (token === "--limit" || token.startsWith("--limit=")) {
+      if (options.limit !== undefined) throw new ScoutCliError("--limit may appear only once");
       const value = token === "--limit" ? args[++i] : token.slice("--limit=".length);
-      if (!value) throw new ScoutCliError("missing value for --limit");
+      if (!value || value.startsWith("-")) throw new ScoutCliError("missing value for --limit");
       options.limit = parseIntegerFlag(value, "--limit", 1, 50);
       continue;
     }
     if (token === "--project" || token.startsWith("--project=")) {
+      if (options.project !== undefined) throw new ScoutCliError("--project may appear only once");
       const value = token === "--project" ? args[++i] : token.slice("--project=".length);
-      if (!value?.trim()) throw new ScoutCliError("missing value for --project");
+      if (!value?.trim() || value.startsWith("-")) throw new ScoutCliError("missing value for --project");
       options.project = value.trim();
       continue;
     }
@@ -175,7 +178,7 @@ export async function runBriefCommand(
   const options = parseBriefCommandOptions(args);
   const currentDirectory = defaultScoutContextDirectory(context);
   const brokerUrl = (deps.resolveBrokerUrl ?? resolveScoutBrokerUrl)();
-  const explicitSessionId = claimedSessionId(context.env) ?? null;
+  const explicitSessionId = resolveExplicitSessionId(context.env);
   const explicitAgentId = resolveExplicitBriefAgentId(context.env);
   const defaultSenderId = await resolveScoutSenderId(null, currentDirectory, context.env);
 

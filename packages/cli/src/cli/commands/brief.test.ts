@@ -17,6 +17,8 @@ describe("scout brief command", () => {
     });
     expect(() => parseBriefCommandOptions(["--budget-ms", "10"])).toThrow(/50 and 5000/u);
     expect(() => parseBriefCommandOptions(["--limit", "0"])).toThrow(/1 and 50/u);
+    expect(() => parseBriefCommandOptions(["--limit", "5", "--limit", "6"])).toThrow(/only once/u);
+    expect(() => parseBriefCommandOptions(["--project", "--bogus"])).toThrow(/missing value/u);
     expect(() => parseBriefCommandOptions(["--bogus"])).toThrow(/unknown argument/u);
   });
 
@@ -96,7 +98,7 @@ describe("scout brief command", () => {
         status: "complete",
         budgetMs: 900,
         elapsedMs: 12,
-        sections: { agents: "ok", sessions: "ok", flights: "ok", quotas: "ok" },
+        sections: { node: "ok", agents: "ok", sessions: "ok", flights: "ok", quotas: "ok" },
         timedOut: [],
       },
     };

@@ -49,7 +49,13 @@ function buildAmbiguousReceiptCandidates(
     const cleanLabel = rawLabel?.replace(/^@+/u, "") ?? "";
     const labelIsUnique = Boolean(cleanLabel)
       && (normalizedLabelCounts.get(cleanLabel.toLowerCase()) ?? 0) === 1;
-    const selector = labelIsUnique ? cleanLabel : `id:${agentId}`;
+    // Never emit a label that would promote to a runtime profile (e.g. "opus", "fable")
+    // or collide with a route/URL prefix — fall back to exact `id:<agentId>`.
+    const safeForDirectTo = labelIsUnique
+      && resolveRuntimeProfileFromTo(cleanLabel) === null
+      && !/^(?:id|session|ref|alias|target|target-handle|target_handle|channel|https?):/iu.test(cleanLabel)
+      && !/\s/u.test(cleanLabel);
+    const selector = safeForDirectTo ? cleanLabel : `id:${agentId}`;
     out.push({
       selector,
       agentId,

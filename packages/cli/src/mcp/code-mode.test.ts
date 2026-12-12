@@ -434,7 +434,7 @@ describe("providers and scout_query MCP tools", () => {
       const brief = zeroArg.structuredContent as Record<string, any>;
       expect(brief.ok).toBe(true);
       expect(brief.mode).toBe("brief");
-      expect(brief.schema).toBe("scout.brief/v1");
+      expect(brief.schema).toBe("scout.query-brief/v1");
       expect(brief.next).toBeUndefined();
       expect(brief.whoami).toBeDefined();
       // Must NOT widen grants beyond toolFilter!
@@ -445,7 +445,7 @@ describe("providers and scout_query MCP tools", () => {
       expect(brief.coverage).toMatchObject({ status: "complete", timedOut: [] });
       const briefText = (zeroArg.content as Array<{ type: string; text: string }>)[0]?.text ?? "";
       expect(briefText).not.toContain("\n");
-      expect(JSON.parse(briefText).schema).toBe("scout.brief/v1");
+      expect(JSON.parse(briefText).schema).toBe("scout.query-brief/v1");
 
       const both = await harness.client.callTool({
         name: "scout_query",
@@ -1858,8 +1858,49 @@ describe("providers and scout_query MCP tools", () => {
       expect(blockedData.error?.code).toBe("invalid_request");
       expect(blockedData.error?.message).toMatch(/secret or credential file/u);
       expect(capturedBodies.length).toBe(countBeforeSecret);
+
+      // 4. Attacker-supplied currentDirectory MUST NOT override the pinned session workspace for attachFiles.
+      const otherDir = makeTempDir();
+      writeFileSync(join(otherDir, "secret-other.txt"), "OTHER WORKSPACE MARKER\n", "utf8");
+      const rootEscape = await harness.client.callTool({
+        name: "ask",
+        arguments: {
+          to: "codex-reviewer",
+          body: "Try reading other dir",
+          currentDirectory: otherDir,
+          attachFiles: ["secret-other.txt"],
+        },
+      });
+      const rootEscapeData = rootEscape.structuredContent as Record<string, any>;
+      expect(rootEscapeData.ok).toBe(false);
+      expect(rootEscapeData.error?.code).toBe("invalid_request");
+      expect(capturedBodies.length).toBe(countBeforeSecret);
+
+      // 5. Remote A2A URLs MUST refuse attachFiles/attachDiff BEFORE reading files or invoking askHandler.
+      const remoteBlocked = await harness.client.callTool({
+        name: "ask",
+        arguments: {
+          to: "https://a2a.openscout.app/@alice/reviewer",
+          body: "Check remote",
+          attachFiles: ["notes.txt"],
+        },
+      });
+      const remoteBlockedData = remoteBlocked.structuredContent as Record<string, any>;
+      expect(remoteBlockedData.ok).toBe(false);
+      expect(remoteBlockedData.error?.code).toBe("invalid_request");
+      expect(remoteBlockedData.error?.message).toMatch(/Remote A2A URL/u);
+      expect(capturedBodies.length).toBe(countBeforeSecret);
     } finally {
       await harness.close();
     }
+
+    // 6. Conflicting profile + narrower toolFilter MUST be rejected up front (never silently widened).
+    expect(() =>
+      createScoutMcpServer({
+        defaultCurrentDirectory: repoDir,
+        profile: resolveLocalMcpProfile("lean"),
+        toolFilter: (name) => name === "scout_query",
+      }),
+    ).toThrow(/Conflicting MCP policy/u);
   });
 });

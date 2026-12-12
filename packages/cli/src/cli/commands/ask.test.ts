@@ -766,7 +766,7 @@ describe("runAskWithOptions inline wait parity", () => {
         targetDiagnostic: {
           state: "ambiguous",
           candidates: [
-            { agentId: "rev-a", label: "@reviewer.alpha" },
+            { agentId: "rev-a", label: "@opus" },
             { agentId: "rev-b", label: "@reviewer" },
             { agentId: "rev-c", label: "@reviewer" },
             { agentId: "rev-d", label: "@reviewer.delta" },
@@ -776,13 +776,14 @@ describe("runAskWithOptions inline wait parity", () => {
     });
     expect(receipt.ok).toBe(false);
     expect(receipt.state).toBe("ambiguous");
+    // `@opus` would promote to a runtime profile, so it MUST emit exact `id:rev-a`.
     expect(receipt.candidates).toEqual([
-      { selector: "reviewer.alpha", agentId: "rev-a", label: "@reviewer.alpha" },
+      { selector: "id:rev-a", agentId: "rev-a", label: "@opus" },
       { selector: "id:rev-b", agentId: "rev-b", label: "@reviewer" },
       { selector: "id:rev-c", agentId: "rev-c", label: "@reviewer" },
     ]);
     const formatted = formatScoutAskReceiptError(receipt, "reviewer");
-    expect(formatted).toContain("reviewer.alpha");
+    expect(formatted).toContain("id:rev-a");
     expect(formatted).toContain("id:rev-b");
     expect(formatted).toContain("id:rev-c");
     expect(formatted).not.toContain("reviewer.delta");

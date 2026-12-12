@@ -71,8 +71,12 @@ export function buildScoutQueryDescription(
     example = "return (await scout.flights({ limit: 5 })).flights;";
   } else if (queryGrants("providers")) {
     example = "return await scout.providers.snapshot();";
-  } else {
+  } else if (queryGrants("whoami")) {
+    example = "return await scout.whoami();";
+  } else if (queryGrants("address")) {
     example = "return await scout.address.list();";
+  } else {
+    example = "return null;";
   }
 
   return [

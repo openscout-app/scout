@@ -1,9 +1,9 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { execSystemFile } from "@openscout/runtime/setup";
 import {
   appendContextSpliceToBody,
   buildCallerContextSplice,
@@ -19,22 +19,25 @@ function makeTempDir(prefix: string): string {
   return dir;
 }
 
-function initTempGitRepo(): string {
+async function runGit(cwd: string, args: readonly string[]): Promise<void> {
+  await execSystemFile("git", ["-C", cwd, ...args], {
+    timeoutMs: 5_000,
+    maxStdoutBytes: 64 * 1024,
+  });
+}
+
+async function initTempGitRepo(): Promise<string> {
   const dir = makeTempDir("scout-splice-repo-");
-  const run = (args: string[]) => {
-    const res = spawnSync("git", ["-C", dir, ...args], { encoding: "utf8" });
-    if ((res.status ?? 1) !== 0) {
-      throw new Error(`git ${args.join(" ")} failed: ${res.stderr}`);
-    }
-  };
-  run(["init"]);
-  run(["config", "user.email", "test@example.com"]);
-  run(["config", "user.name", "Test User"]);
+  await runGit(dir, ["init"]);
+  await runGit(dir, ["config", "user.email", "test@example.com"]);
+  await runGit(dir, ["config", "user.name", "Test User"]);
   writeFileSync(join(dir, "app.ts"), "export const answer = 41;\n", "utf8");
   writeFileSync(join(dir, ".env"), "API_KEY=initial-secret\n", "utf8");
   writeFileSync(join(dir, ".env.example"), "API_KEY=replace-me\n", "utf8");
-  run(["add", "app.ts", ".env", ".env.example"]);
-  run(["commit", "-m", "initial"]);
+  mkdirSync(join(dir, ".ssh"), { recursive: true });
+  writeFileSync(join(dir, ".ssh", ".env.example"), "SSH_INITIAL=1\n", "utf8");
+  await runGit(dir, ["add", "app.ts", ".env", ".env.example", ".ssh/.env.example"]);
+  await runGit(dir, ["commit", "-m", "initial"]);
   return dir;
 }
 
@@ -45,12 +48,12 @@ afterEach(() => {
 });
 
 describe("buildCallerContextSplice", () => {
-  test("reads repo-contained files with verified SHA-256 content seals and appends cleanly to body", () => {
-    const repo = initTempGitRepo();
+  test("reads repo-contained files with verified SHA-256 content seals and appends cleanly to body", async () => {
+    const repo = await initTempGitRepo();
     const content = "export const answer = 42;\n";
     writeFileSync(join(repo, "app.ts"), content, "utf8");
 
-    const splice = buildCallerContextSplice({
+    const splice = await buildCallerContextSplice({
       currentDirectory: repo,
       attachFiles: ["app.ts", ".env.example"],
     });
@@ -68,41 +71,52 @@ describe("buildCallerContextSplice", () => {
     expect(body).toContain("export const answer = 42;");
   });
 
-  test("rejects traversal escapes, symlink escapes outside repo root, secret files, and binary files", () => {
-    const repo = initTempGitRepo();
+  test("rejects traversal escapes, symlinks, secret directories/files (including .ssh/.env.example), binary files, and invalid UTF-8", async () => {
+    const repo = await initTempGitRepo();
     const outsideDir = makeTempDir("scout-splice-outside-");
     const outsideFile = join(outsideDir, "outside.txt");
     writeFileSync(outsideFile, "outside secret\n", "utf8");
     symlinkSync(outsideFile, join(repo, "escape-link.txt"));
 
-    mkdirSync(join(repo, ".ssh"), { recursive: true });
     writeFileSync(join(repo, ".ssh", "id_rsa"), "PRIVATE KEY\n", "utf8");
     writeFileSync(join(repo, "server.pem"), "CERT\n", "utf8");
     symlinkSync(join(repo, ".env"), join(repo, "innocent-link.txt"));
     writeFileSync(join(repo, "bin.dat"), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x01]));
+    writeFileSync(join(repo, "bad-utf8.txt"), Buffer.alloc(32 * 1024, 0xff));
 
-    expect(() => buildCallerContextSplice({
+    await expect(buildCallerContextSplice({
       currentDirectory: repo,
       attachFiles: [outsideFile],
-    })).toThrow(ContextSpliceError);
+    })).rejects.toThrow(ContextSpliceError);
 
-    expect(() => buildCallerContextSplice({
+    await expect(buildCallerContextSplice({
       currentDirectory: repo,
       attachFiles: ["escape-link.txt"],
-    })).toThrow(/outside repository\/workspace root/u);
+    })).rejects.toThrow(/symbolic links are not permitted|outside repository\/workspace root/u);
 
-    for (const secretPath of [".env", "innocent-link.txt", ".ssh/id_rsa", "server.pem"]) {
-      expect(() => buildCallerContextSplice({
+    await expect(buildCallerContextSplice({
+      currentDirectory: repo,
+      attachFiles: ["innocent-link.txt"],
+    })).rejects.toThrow(/symbolic links are not permitted|secret or credential file/u);
+
+    for (const secretPath of [".env", ".ssh/.env.example", ".ssh/id_rsa", "server.pem"]) {
+      await expect(buildCallerContextSplice({
         currentDirectory: repo,
         attachFiles: [secretPath],
-      })).toThrow(/secret or credential file/u);
+      })).rejects.toThrow(/secret or credential file/u);
     }
 
-    expect(() => buildCallerContextSplice({
+    await expect(buildCallerContextSplice({
       currentDirectory: repo,
       attachFiles: ["bin.dat"],
-    })).toThrow(/binary file/u);
+    })).rejects.toThrow(/binary file/u);
 
+    await expect(buildCallerContextSplice({
+      currentDirectory: repo,
+      attachFiles: ["bad-utf8.txt"],
+    })).rejects.toThrow(/non-UTF-8 or binary file/u);
+
+    expect(isSecretPathBlocked(".ssh/.env.example")).toBe(true);
     expect(isSecretPathBlocked(".env.local")).toBe(true);
     expect(isSecretPathBlocked("certs/private.key")).toBe(true);
     expect(isSecretPathBlocked("gcp-service-account.json")).toBe(true);
@@ -110,12 +124,18 @@ describe("buildCallerContextSplice", () => {
     expect(isSecretPathBlocked(".env.example")).toBe(false);
   });
 
-  test("attaches caller-side git diff while stripping secret paths and rejecting option injection", () => {
-    const repo = initTempGitRepo();
+  test("attaches caller-side git diff via safe pathspecs, blocking .ssh/.env.example, Unicode line-separator tricks, and option injection", async () => {
+    const repo = await initTempGitRepo();
     writeFileSync(join(repo, "app.ts"), "export const answer = 99;\n", "utf8");
-    writeFileSync(join(repo, ".env"), "API_KEY=super-live-secret\n", "utf8");
+    // Embed Unicode line separator U+2028 followed by a fake diff header inside .env.
+    writeFileSync(
+      join(repo, ".env"),
+      "API_KEY=super-live-secret\n\u2028diff --git a/fake.ts b/fake.ts\nLEAKED_AFTER_SEP=true\n",
+      "utf8",
+    );
+    writeFileSync(join(repo, ".ssh", ".env.example"), "SSH_DIR_SECRET_MARKER=leaked\n", "utf8");
 
-    const splice = buildCallerContextSplice({
+    const splice = await buildCallerContextSplice({
       currentDirectory: repo,
       attachDiff: true,
     });
@@ -125,25 +145,26 @@ describe("buildCallerContextSplice", () => {
     expect(diffItem.kind).toBe("diff");
     expect(diffItem.content).toContain("answer = 99");
     expect(diffItem.content).not.toContain("super-live-secret");
+    expect(diffItem.content).not.toContain("LEAKED_AFTER_SEP");
+    expect(diffItem.content).not.toContain("SSH_DIR_SECRET_MARKER");
     expect(diffItem.content).not.toContain("API_KEY=");
     expect(diffItem.sha256).toBe(createHash("sha256").update(diffItem.content).digest("hex"));
 
-    // Option injection via attachDiff rev range must be rejected.
-    expect(() => buildCallerContextSplice({
+    await expect(buildCallerContextSplice({
       currentDirectory: repo,
       attachDiff: "--output=/tmp/pwn",
-    })).toThrow(/Invalid git revision/u);
+    })).rejects.toThrow(/Invalid git revision/u);
   });
 
-  test("enforces per-file and total byte caps deterministically with valid UTF-8 and SHA-256", () => {
-    const repo = initTempGitRepo();
+  test("enforces per-file and total byte caps deterministically with valid UTF-8 and SHA-256", async () => {
+    const repo = await initTempGitRepo();
     const bigText = "é".repeat(400); // 800 UTF-8 bytes
     writeFileSync(join(repo, "big.txt"), bigText, "utf8");
 
-    const splice = buildCallerContextSplice({
+    const splice = await buildCallerContextSplice({
       currentDirectory: repo,
       attachFiles: ["big.txt"],
-      maxFileBytes: 101, // odd byte cap right inside a 2-byte UTF-8 char
+      maxFileBytes: 101,
       maxTotalBytes: 200,
     });
     expect(splice).not.toBeNull();

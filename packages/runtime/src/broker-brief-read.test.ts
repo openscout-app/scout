@@ -79,9 +79,10 @@ function makeLocalDeps(overrides: Partial<Parameters<typeof createBrokerBriefRea
       targetAgentId: "agent-local-active",
       state: "running",
       startedAt: 5_000,
+      labels: ["visible"],
       output: "SECRET OUTPUT MUST NOT LEAK",
       summary: "SECRET SUMMARY MUST NOT LEAK",
-    },
+    } as FlightRecord,
     "flt-other": {
       id: "flt-other",
       invocationId: "inv-other",
@@ -90,6 +91,7 @@ function makeLocalDeps(overrides: Partial<Parameters<typeof createBrokerBriefRea
       state: "running",
       startedAt: 6_000,
       output: "OTHER CALLER SECRET",
+      metadata: { requesterSessionId: "sess-other", replyToSessionId: "sess-a" },
     },
   };
   const knownInvocations = new Map<string, InvocationRequest>([
@@ -174,15 +176,101 @@ describe("createBrokerBriefRead", () => {
     expect(serialized).not.toContain("SECRET OUTPUT");
     expect(serialized).not.toContain("OTHER CALLER SECRET");
 
-    // With explicit requesterSessionId, returns ONLY caller's own flight metadata (no output/summary).
-    const scoped = await readBrief(new URL("http://local/v1/brief?requesterSessionId=sess-a"));
+    // With explicit requesterSessionId + requesterId, returns ONLY exact caller-owned flight
+    // (must NOT match another caller's flight whose replyToSessionId happens to point to sess-a).
+    const scoped = await readBrief(new URL("http://local/v1/brief?requesterSessionId=sess-a&requesterId=caller-a"));
     expect(scoped.status).toBe(200);
     const scopedBody = scoped.body as BrokerBriefPayload;
     expect(scopedBody.flights.ownerScope).toBe("session");
     expect(scopedBody.flights.ownerId).toBe("sess-a");
     expect(scopedBody.flights.flights.map((f) => f.id)).toEqual(["flt-mine"]);
+    expect(scopedBody.flights.flights[0]!.labels).toEqual(["visible"]);
     expect(JSON.stringify(scopedBody.flights)).not.toContain("SECRET OUTPUT");
     expect(JSON.stringify(scopedBody.flights)).not.toContain("SECRET SUMMARY");
+  });
+
+  test("marks partial coverage on synchronous budget overrun, stalled node read, and unavailable radar", async () => {
+    // 1. Synchronous blocking readAgentsSnapshot exceeding budgetMs must NOT claim complete.
+    const syncOverrun = createBrokerBriefRead(makeLocalDeps({
+      readAgentsSnapshot: () => {
+        const until = performance.now() + 80;
+        while (performance.now() < until) { /* busy spin */ }
+        return { agents: {}, endpoints: {} };
+      },
+    }));
+    const syncRes = await syncOverrun(new URL("http://local/v1/brief?budgetMs=50"));
+    expect(syncRes.status).toBe(200);
+    const syncBody = syncRes.body as BrokerBriefPayload;
+    expect(syncBody.coverage.status).toBe("partial");
+    expect(syncBody.coverage.timedOut).toContain("agents");
+
+    // 2. Stalled readNode is tracked in coverage and marks status partial.
+    const stalledNode = createBrokerBriefRead(makeLocalDeps({
+      readNode: () => new Promise(() => {}),
+    }));
+    const nodeRes = await stalledNode(new URL("http://local/v1/brief?budgetMs=55"));
+    expect(nodeRes.status).toBe(200);
+    const nodeBody = nodeRes.body as BrokerBriefPayload;
+    expect(nodeBody.coverage.status).toBe("partial");
+    expect(nodeBody.coverage.sections.node).toBe("timed_out");
+    expect(nodeBody.coverage.timedOut).toContain("node");
+
+    // 3. Unavailable radar propagates sessions: "unavailable" and partial coverage.
+    const unavailRadar = createBrokerBriefRead(makeLocalDeps({
+      readSessionRadar: async () => ({
+        status: 200,
+        body: { schema: "scout.session-radar/v1", nodeId: "node-local", availability: "unavailable", sessions: [] },
+      }),
+    }));
+    const unavailRes = await unavailRadar(new URL("http://local/v1/brief"));
+    expect(unavailRes.status).toBe(200);
+    const unavailBody = unavailRes.body as BrokerBriefPayload;
+    expect(unavailBody.coverage.status).toBe("partial");
+    expect(unavailBody.coverage.sections.sessions).toBe("unavailable");
+  });
+
+  test("does not mark a local-authority agent routable from a remote-node endpoint", async () => {
+    const readBrief = createBrokerBriefRead(makeLocalDeps({
+      readAgentsSnapshot: () => ({
+        agents: {
+          "agent-local-only-remote-ep": {
+            id: "agent-local-only-remote-ep",
+            kind: "agent",
+            displayName: "Remote Ep Agent",
+            handle: "remote-ep",
+            selector: "@remote-ep",
+            authorityNodeId: "node-local",
+            agentClass: "general",
+            capabilities: [],
+            wakePolicy: "on_demand",
+            homeNodeId: "node-local",
+            advertisedScope: "local",
+            ownerId: "operator",
+            definitionId: "agent-local-only-remote-ep",
+            defaultSelector: "@remote-ep",
+          },
+        },
+        endpoints: {
+          "ep-on-remote": {
+            id: "ep-on-remote",
+            agentId: "agent-local-only-remote-ep",
+            nodeId: "node-remote",
+            harness: "codex",
+            transport: "codex_app_server",
+            state: "active",
+            projectRoot: "/remote/repo",
+          },
+        },
+      }),
+    }));
+    const res = await readBrief(new URL("http://local/v1/brief"));
+    const body = res.body as BrokerBriefPayload;
+    expect(body.agents.candidates[0]).toMatchObject({
+      agentId: "agent-local-only-remote-ep",
+      routable: false,
+      state: "offline",
+      workspace: null,
+    });
   });
 
   test("enforces hard wall-clock budgetMs and returns explicit partial coverage on slow section", async () => {
@@ -216,6 +304,8 @@ describe("createBrokerBriefRead", () => {
     expect((await readBrief(new URL("http://local/v1/brief?budgetMs=99999"))).status).toBe(400);
     expect((await readBrief(new URL("http://local/v1/brief?agentLimit=0"))).status).toBe(400);
     expect((await readBrief(new URL("http://local/v1/brief?agentLimit=1&agentLimit=2"))).status).toBe(400);
+    expect((await readBrief(new URL("http://local/v1/brief?budgetMs=%2050%0A"))).status).toBe(400);
+    expect((await readBrief(new URL("http://local/v1/brief?project=%FF"))).status).toBe(400);
   });
 
   test("HTTP router enforces machine-local guard on GET /v1/brief (403 for remote/guest/scoped/forwarded)", async () => {
@@ -262,6 +352,10 @@ describe("createBrokerBriefRead", () => {
     expect((await invoke({}, { transport: "local", guest: true })).status).toBe(403);
     expect((await invoke({}, { transport: "local", scoped: true })).status).toBe(403);
     expect((await invoke({ "x-openscout-forwarded-node-id": "node-peer" }, { transport: "local" })).status).toBe(403);
+    expect((await invoke({ "x-forwarded-for": "10.0.0.1" }, { transport: "local" })).status).toBe(403);
+    expect((await invoke({ forwarded: "for=10.0.0.1" }, { transport: "local" })).status).toBe(403);
+    expect((await invoke({ origin: "https://evil.example" }, { transport: "local" })).status).toBe(403);
+    expect((await invoke({}, undefined as unknown as Record<string, unknown>)).status).toBe(403);
 
     const local = await invoke({}, { transport: "local" });
     expect(local.status).toBe(200);

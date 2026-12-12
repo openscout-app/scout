@@ -4366,11 +4366,17 @@ export function createBrokerHttpRouter(
   }
 
   if (method === "GET" && url.pathname === "/v1/brief") {
+    const tc = request.transportContext;
     if (
-      request.transportContext?.transport === "remote"
-      || request.transportContext?.guest
-      || request.transportContext?.scoped
+      !tc
+      || tc.transport === "remote"
+      || tc.guest
+      || tc.scoped
+      || tc.peer
       || request.headers["x-openscout-forwarded-node-id"] !== undefined
+      || request.headers["forwarded"] !== undefined
+      || request.headers["x-forwarded-for"] !== undefined
+      || request.headers["origin"] !== undefined
     ) {
       json(response, 403, { error: "forbidden" });
       return;

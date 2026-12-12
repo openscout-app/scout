@@ -505,10 +505,10 @@ export async function runAskWithOptions(
     context.env,
   );
   const rawBody = await resolvePromptBody(options);
-  let contextSplice: ReturnType<typeof buildCallerContextSplice> = null;
+  let contextSplice: Awaited<ReturnType<typeof buildCallerContextSplice>> = null;
   if (options.attachDiff !== undefined || (options.attachFiles?.length ?? 0) > 0) {
     try {
-      contextSplice = buildCallerContextSplice({
+      contextSplice = await buildCallerContextSplice({
         currentDirectory,
         attachDiff: options.attachDiff,
         attachFiles: options.attachFiles,
