@@ -1657,13 +1657,17 @@ describe("scoutAskHandler", () => {
       ok: false,
       state: "ambiguous",
       ids: {},
+      candidates: [
+        { selector: "vox.harness:codex", agentId: "vox.codex", label: "@vox.harness:codex" },
+        { selector: "vox.harness:claude", agentId: "vox.claude", label: "@vox.harness:claude" },
+      ],
       next: {
         tool: "agents_resolve",
         arguments: {
           label: "vox",
           currentDirectory: process.cwd(),
         },
-        reason: "vox matches multiple agents",
+        reason: "vox matches multiple agents Retry with one of: vox.harness:codex, vox.harness:claude.",
       },
     });
   }, 15000);

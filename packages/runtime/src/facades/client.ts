@@ -1,13 +1,12 @@
 export * from "../broker-api.js";
 export * from "../broker-flight-wait.js";
-export {
-  BROKER_BRIEF_SCHEMA,
-  type BrokerBriefAgentItem,
-  type BrokerBriefCoverage,
-  type BrokerBriefFlightItem,
-  type BrokerBriefPayload,
-  type BrokerBriefSectionStatus,
-  type BrokerBriefSessionItem,
+export type {
+  BrokerBriefAgentItem,
+  BrokerBriefCoverage,
+  BrokerBriefFlightItem,
+  BrokerBriefPayload,
+  BrokerBriefSectionStatus,
+  BrokerBriefSessionItem,
 } from "../broker-brief-read.js";
 export * from "../delivery-client.js";
 export * from "../web-full-client.js";

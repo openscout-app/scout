@@ -117,16 +117,40 @@ describe("buildCallerContextSplice", () => {
     })).rejects.toThrow(/non-UTF-8 or binary file/u);
 
     expect(isSecretPathBlocked(".ssh/.env.example")).toBe(true);
+    expect(isSecretPathBlocked(".openscout/secrets/note")).toBe(true);
     expect(isSecretPathBlocked(".env.local")).toBe(true);
     expect(isSecretPathBlocked("certs/private.key")).toBe(true);
     expect(isSecretPathBlocked("gcp-service-account.json")).toBe(true);
     expect(isSecretPathBlocked(".npmrc")).toBe(true);
     expect(isSecretPathBlocked(".env.example")).toBe(false);
+
+    // Sensitive containment root (`.ssh` directory itself) and blank root must fail closed.
+    const sshRootParent = makeTempDir("scout-splice-ssh-parent-");
+    const sshRoot = join(sshRootParent, ".ssh");
+    mkdirSync(sshRoot, { recursive: true });
+    writeFileSync(join(sshRoot, "config"), "Host prod\n", "utf8");
+    await expect(buildCallerContextSplice({
+      currentDirectory: sshRoot,
+      attachFiles: ["config"],
+    })).rejects.toThrow(/secret or credential file/u);
+    await expect(buildCallerContextSplice({
+      currentDirectory: "   ",
+      attachFiles: ["app.ts"],
+    })).rejects.toThrow(/configured workspace root/u);
   });
 
-  test("attaches caller-side git diff via safe pathspecs, blocking .ssh/.env.example, Unicode line-separator tricks, and option injection", async () => {
+  test("attaches caller-side git diff via literal pathspecs, blocking wildcard filename expansion, copies of secret files, .ssh/.env.example, Unicode separators, and option injection", async () => {
     const repo = await initTempGitRepo();
+    writeFileSync(join(repo, "key.pem"), "PEM_COPY_SECRET_MARKER\n", "utf8");
+    writeFileSync(join(repo, "*"), "wildcard-initial\n", "utf8");
+    await runGit(repo, ["add", "key.pem", "*"]);
+    await runGit(repo, ["commit", "-m", "add key.pem and wildcard file"]);
+
     writeFileSync(join(repo, "app.ts"), "export const answer = 99;\n", "utf8");
+    writeFileSync(join(repo, "*"), "wildcard-updated-marker\n", "utf8");
+    // Copy unchanged key.pem into an ordinary filename and stage it so git sees copy from key.pem.
+    writeFileSync(join(repo, "copied-from-key.txt"), "PEM_COPY_SECRET_MARKER\n", "utf8");
+    await runGit(repo, ["add", "copied-from-key.txt"]);
     // Embed Unicode line separator U+2028 followed by a fake diff header inside .env.
     writeFileSync(
       join(repo, ".env"),
@@ -144,9 +168,11 @@ describe("buildCallerContextSplice", () => {
     const diffItem = splice!.items[0]!;
     expect(diffItem.kind).toBe("diff");
     expect(diffItem.content).toContain("answer = 99");
+    expect(diffItem.content).toContain("wildcard-updated-marker");
     expect(diffItem.content).not.toContain("super-live-secret");
     expect(diffItem.content).not.toContain("LEAKED_AFTER_SEP");
     expect(diffItem.content).not.toContain("SSH_DIR_SECRET_MARKER");
+    expect(diffItem.content).not.toContain("PEM_COPY_SECRET_MARKER");
     expect(diffItem.content).not.toContain("API_KEY=");
     expect(diffItem.sha256).toBe(createHash("sha256").update(diffItem.content).digest("hex"));
 

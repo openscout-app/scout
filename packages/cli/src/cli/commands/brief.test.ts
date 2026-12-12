@@ -1,11 +1,13 @@
 import { describe, expect, test } from "bun:test";
-import { BROKER_BRIEF_SCHEMA, type BrokerBriefPayload } from "@openscout/runtime/client";
+import type { BrokerBriefPayload } from "@openscout/runtime/client";
 import {
   parseBriefCommandOptions,
   renderScoutBriefText,
   runBriefCommand,
 } from "./brief.ts";
 import type { ScoutCommandContext } from "../context.ts";
+
+const BROKER_BRIEF_SCHEMA = "scout.brief/v1" as const;
 
 describe("scout brief command", () => {
   test("parses valid flags and rejects invalid values", () => {
@@ -18,7 +20,9 @@ describe("scout brief command", () => {
     expect(() => parseBriefCommandOptions(["--budget-ms", "10"])).toThrow(/50 and 5000/u);
     expect(() => parseBriefCommandOptions(["--limit", "0"])).toThrow(/1 and 50/u);
     expect(() => parseBriefCommandOptions(["--limit", "5", "--limit", "6"])).toThrow(/only once/u);
+    expect(() => parseBriefCommandOptions(["--active", "--active-only"])).toThrow(/only once/u);
     expect(() => parseBriefCommandOptions(["--project", "--bogus"])).toThrow(/missing value/u);
+    expect(() => parseBriefCommandOptions(["--project", " --bogus"])).toThrow(/missing value/u);
     expect(() => parseBriefCommandOptions(["--bogus"])).toThrow(/unknown argument/u);
   });
 

@@ -44,7 +44,7 @@ import { extractTraceContextFromHeaders, withTraceSpan } from "./trace-context.j
 import { handleAttachmentRoute, executeHostAttachmentRead, ATTACHMENT_READ_PATH, type AttachmentHttpDeps } from "./broker-attachments-http.js";
 import { createSessionMaterialsRead } from "./broker-session-materials-read.js";
 import { createSessionBriefRead, createSessionRadarRead, type SessionBriefReadDeps } from "./broker-session-brief-read.js";
-import { createBrokerBriefRead } from "./broker-brief-read.js";
+import { createBrokerBriefRead, queryExactOwnedFlights } from "./broker-brief-read.js";
 import { createBrokerRoleStageRoutes } from "./broker-role-stage-routes.js";
 import { readObservedSessions, type ObservedSessionReadDeps } from "./broker-observed-sessions-read.js";
 import { productionHandoffReadiness } from "./supervision-handoff/contracts.js";
@@ -5438,6 +5438,25 @@ export function createBrokerHttpRouter(
         return;
       }
       stateFilter = rawState as FlightState;
+    }
+    const ownershipParam = url.searchParams.get("ownership")?.trim();
+    if (ownershipParam !== undefined && ownershipParam !== "exact" && ownershipParam !== "causal") {
+      json(response, 400, { error: "invalid_flight_ownership", detail: `Unknown ownership mode '${ownershipParam}'.` });
+      return;
+    }
+    if (ownershipParam === "exact") {
+      const limit = Math.max(1, Math.min(200, parseLimit(url) ?? 50));
+      const owned = queryExactOwnedFlights(
+        { flights, knownInvocations },
+        { requesterSessionId, requesterId, state: stateFilter, limit },
+      );
+      json(response, 200, {
+        flights: owned.flights.map((flight) => projectFlightRecord(flight)),
+        totalMatched: owned.totalMatched,
+        stateFiltered: Boolean(stateFilter),
+        ownership: "exact",
+      });
+      return;
     }
     if (requesterSessionId || traceId || originFlightId) {
       const limit = parseLimit(url);

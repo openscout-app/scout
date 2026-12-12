@@ -1859,29 +1859,32 @@ describe("providers and scout_query MCP tools", () => {
       expect(blockedData.error?.message).toMatch(/secret or credential file/u);
       expect(capturedBodies.length).toBe(countBeforeSecret);
 
-      // 4. Attacker-supplied currentDirectory MUST NOT override the pinned session workspace for attachFiles.
+      // 4. Attacker-supplied currentDirectory MUST NOT override the pinned session workspace for attachFiles
+      // (tested with an ordinary non-secret filename present in both workspace A and workspace B).
       const otherDir = makeTempDir();
-      writeFileSync(join(otherDir, "secret-other.txt"), "OTHER WORKSPACE MARKER\n", "utf8");
-      const rootEscape = await harness.client.callTool({
+      writeFileSync(join(otherDir, "notes.txt"), "OTHER WORKSPACE MARKER\n", "utf8");
+      const pinnedRead = await harness.client.callTool({
         name: "ask",
         arguments: {
           to: "codex-reviewer",
-          body: "Try reading other dir",
+          body: "Check pinned workspace",
           currentDirectory: otherDir,
-          attachFiles: ["secret-other.txt"],
+          attachFiles: ["notes.txt"],
         },
       });
-      const rootEscapeData = rootEscape.structuredContent as Record<string, any>;
-      expect(rootEscapeData.ok).toBe(false);
-      expect(rootEscapeData.error?.code).toBe("invalid_request");
-      expect(capturedBodies.length).toBe(countBeforeSecret);
+      const pinnedReadData = pinnedRead.structuredContent as Record<string, any>;
+      expect(pinnedReadData.ok).toBe(true);
+      expect(capturedBodies.at(-1)).toContain("hello spliced context");
+      expect(capturedBodies.at(-1)).not.toContain("OTHER WORKSPACE MARKER");
 
-      // 5. Remote A2A URLs MUST refuse attachFiles/attachDiff BEFORE reading files or invoking askHandler.
+      // 5. Remote A2A URLs MUST refuse attachFiles/attachDiff BEFORE reading ANY disk files (even image/callback).
+      const countBeforeRemote = capturedBodies.length;
       const remoteBlocked = await harness.client.callTool({
         name: "ask",
         arguments: {
           to: "https://a2a.openscout.app/@alice/reviewer",
           body: "Check remote",
+          image: "./does-not-exist.png",
           attachFiles: ["notes.txt"],
         },
       });
@@ -1889,7 +1892,7 @@ describe("providers and scout_query MCP tools", () => {
       expect(remoteBlockedData.ok).toBe(false);
       expect(remoteBlockedData.error?.code).toBe("invalid_request");
       expect(remoteBlockedData.error?.message).toMatch(/Remote A2A URL/u);
-      expect(capturedBodies.length).toBe(countBeforeSecret);
+      expect(capturedBodies.length).toBe(countBeforeRemote);
     } finally {
       await harness.close();
     }
@@ -1902,5 +1905,127 @@ describe("providers and scout_query MCP tools", () => {
         toolFilter: (name) => name === "scout_query",
       }),
     ).toThrow(/Conflicting MCP policy/u);
+
+    // 7. MCP zero-arg brief shares exact ownership with HTTP /v1/brief (excludes replyToSessionId cross-caller flights)
+    // and propagates radar availability === "unavailable" as sessions: "unavailable" + partial coverage.
+    const { createBrokerHttpRouter } = await import("../../../runtime/src/broker-http-router.ts");
+    const sharedFlights = {
+      "flt-mine": {
+        id: "flt-mine",
+        invocationId: "inv-mine",
+        requesterId: "caller-a",
+        targetAgentId: "codex-reviewer",
+        state: "running" as const,
+        startedAt: 5_000,
+        labels: ["visible"],
+        metadata: { requesterSessionId: "sess-a" },
+      },
+      "flt-other": {
+        id: "flt-other",
+        invocationId: "inv-other",
+        requesterId: "caller-b",
+        targetAgentId: "codex-reviewer",
+        state: "running" as const,
+        startedAt: 6_000,
+        metadata: { requesterSessionId: "sess-other", replyToSessionId: "sess-a" },
+      },
+    };
+    const router = createBrokerHttpRouter({
+      host: "127.0.0.1",
+      port: 43110,
+      nodeId: "node-local",
+      brokerService: {
+        readNode: async () => ({ id: "node-local", meshId: "m", name: "local", hostName: "local", brokerUrl: "http://127.0.0.1:43110", capabilities: [], registeredAt: 1, lastSeenAt: 1 }),
+        readSnapshot: async () => ({ nodes: {}, actors: {}, agents: {}, endpoints: {}, conversations: {}, messages: {}, flights: sharedFlights, collaborationRecords: {} }),
+      } as never,
+      runtime: {
+        peek: () => ({ endpoints: {}, flights: sharedFlights }),
+        snapshot: () => ({ nodes: {}, conversations: {} }),
+        recentEvents: () => [],
+        collaborationRecord: () => undefined,
+        flightForInvocation: (invId: string) => Object.values(sharedFlights).find((f) => f.invocationId === invId),
+        upsertAgentIdentity: () => {},
+        upsertEndpoint: () => {},
+      },
+      knownInvocations: new Map(),
+      readObservedSessionCache: () => ({ scannedAt: 1, transcripts: [], processes: [], sources: [] } as never),
+    } as never);
+
+    const brokerServer = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      async fetch(req) {
+        const u = new URL(req.url);
+        let status = 200;
+        let rawBody = "";
+        await router(
+          {
+            method: req.method,
+            url: `${u.pathname}${u.search}`,
+            headers: {},
+            transportContext: { transport: "local" },
+          } as never,
+          {
+            writeHead(code: number) { status = code; },
+            end(chunk?: string) { rawBody = chunk ?? ""; },
+          } as never,
+        );
+        return new Response(rawBody, { status, headers: { "content-type": "application/json" } });
+      },
+    });
+    const prevBrokerUrl = process.env.OPENSCOUT_BROKER_URL;
+    const prevSocketPath = process.env.OPENSCOUT_BROKER_SOCKET_PATH;
+    const brokerUrl = brokerServer.url.toString().replace(/\/$/, "");
+    try {
+      const parityServer = createScoutMcpServer({
+        defaultCurrentDirectory: repoDir,
+        profile: resolveLocalMcpProfile("lean"),
+        env: {
+          PATH: process.env.PATH,
+          OPENSCOUT_SESSION_ID: "sess-a",
+          OPENSCOUT_AGENT: "caller-a",
+        },
+        dependencies: {
+          resolveBrokerUrl: () => brokerUrl,
+          resolveSenderId: async () => "caller-a",
+          searchAgents: async () => [],
+          readSessionRadar: async () => ({
+            schema: "scout.session-radar/v1",
+            nodeId: "node-local",
+            scannedAt: NOW,
+            availability: "unavailable",
+            sources: [],
+            totalMatched: 0,
+            truncated: false,
+            sessions: [],
+          }),
+          readProviderUsage: async () => makeUsageReport(64, 88),
+          providerQuotaWatchStorePath: makeWatchStorePath(),
+          providerExecutionIdentity: { sessionId: "sess-a", harness: "claude", providerId: "claude" },
+          providerNow: () => NOW,
+        },
+      });
+      const parityClient = new Client({ name: "parity-check", version: "1.0.0" });
+      const [ct, st] = InMemoryTransport.createLinkedPair();
+      await parityServer.connect(st);
+      await parityClient.connect(ct);
+      try {
+        const res = await parityClient.callTool({ name: "scout_query", arguments: {} });
+        const brief = res.structuredContent as Record<string, any>;
+        expect(brief.flights.flights.map((f: any) => f.id)).toEqual(["flt-mine"]);
+        expect(brief.flights.totalMatched).toBe(1);
+        expect(brief.coverage.sections.sessions).toBe("unavailable");
+        expect(brief.coverage.status).toBe("partial");
+      } finally {
+        await parityClient.close();
+        await parityServer.close();
+      }
+    } finally {
+      if (prevBrokerUrl === undefined) delete process.env.OPENSCOUT_BROKER_URL;
+      else process.env.OPENSCOUT_BROKER_URL = prevBrokerUrl;
+      if (prevSocketPath === undefined) delete process.env.OPENSCOUT_BROKER_SOCKET_PATH;
+      else process.env.OPENSCOUT_BROKER_SOCKET_PATH = prevSocketPath;
+      brokerServer.stop(true);
+    }
   });
 });

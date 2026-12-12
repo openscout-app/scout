@@ -172,10 +172,28 @@ function parseStrictOptionalString(raw: string | null, label: string, maxLength 
   if (raw.length === 0 || raw.length > maxLength || raw !== raw.trim()) {
     throw new TypeError(`Invalid ${label}.`);
   }
-  if (/[\u0000-\u001f\u007f\uFFFD]/u.test(raw)) {
+  if (/[\u0000-\u001f\u007f-\u009f\uFFFD]/u.test(raw)) {
     throw new TypeError(`Invalid ${label}: contains control or invalid UTF-8 characters.`);
   }
   return raw;
+}
+
+function parseStrictIdentityParam(raw: string | null, label: string): string | undefined {
+  const value = parseStrictOptionalString(raw, label, 256);
+  if (value === undefined) return undefined;
+  if (/\s/u.test(value)) {
+    throw new TypeError(`Invalid ${label}: whitespace is not allowed in identifiers.`);
+  }
+  return value;
+}
+
+function assertValidPercentEncoding(rawSearch: string): void {
+  if (!rawSearch) return;
+  const body = rawSearch.startsWith("?") ? rawSearch.slice(1) : rawSearch;
+  // Reject malformed percent-escapes such as `%ZZ` or trailing `%2` that URLSearchParams silently preserves.
+  if (/%(?![0-9a-fA-F]{2})/u.test(body)) {
+    throw new TypeError("Invalid percent-encoding in query string.");
+  }
 }
 
 type TimedSectionOutcome<T> =
@@ -360,14 +378,68 @@ function projectBriefFlight(flight: FlightRecord): BrokerBriefFlightItem {
   };
 }
 
+export function queryExactOwnedFlights(
+  deps: {
+    flights: Record<string, FlightRecord>;
+    knownInvocations: Map<string, InvocationRequest>;
+  },
+  filter: {
+    requesterSessionId?: string;
+    requesterId?: string;
+    state?: string;
+    limit?: number;
+  },
+): { flights: FlightRecord[]; totalMatched: number } {
+  const requesterSessionId = filter.requesterSessionId?.trim() || undefined;
+  const requesterId = filter.requesterId?.trim() || undefined;
+  if (!requesterSessionId && !requesterId) {
+    return { flights: [], totalMatched: 0 };
+  }
+  const limit = Math.max(1, Math.min(200, filter.limit ?? 50));
+  const matched = Object.values(deps.flights)
+    .filter((flight) => {
+      if (filter.state && flight.state !== filter.state) {
+        return false;
+      }
+      if (requesterId && flight.requesterId !== requesterId) {
+        return false;
+      }
+      if (requesterSessionId) {
+        const originSession = flightOriginatingSessionId(flight, deps.knownInvocations);
+        if (originSession !== requesterSessionId) {
+          return false;
+        }
+      }
+      return true;
+    })
+    .sort((a, b) => (b.startedAt ?? 0) - (a.startedAt ?? 0));
+  return {
+    flights: matched.slice(0, limit),
+    totalMatched: matched.length,
+  };
+}
+
 /**
- * Hard-budgeted, machine-local read brief (`GET /v1/brief`).
+ * Cooperative wall-clock-budgeted, machine-local read brief (`GET /v1/brief`).
  * Composes node, local agents, observed session metadata, exact caller-owned flights,
- * and pure cached provider headroom under a strict wall-clock deadline.
+ * and pure cached provider headroom. Async section waits are bounded by `budgetMs`,
+ * and any section settling after the deadline is classified as `timed_out` (`partial`).
  */
 export function createBrokerBriefRead(deps: BrokerBriefReadDeps) {
   return async (url: URL): Promise<{ status: number; body: unknown }> => {
     const startedMono = performance.now();
+
+    try {
+      assertValidPercentEncoding(url.search);
+    } catch (error) {
+      return {
+        status: 400,
+        body: {
+          error: "invalid_brief_query",
+          detail: error instanceof Error ? error.message : String(error),
+        },
+      };
+    }
 
     for (const key of url.searchParams.keys()) {
       if (!ALLOWED_QUERY_KEYS.has(key) || url.searchParams.getAll(key).length !== 1) {
@@ -389,8 +461,8 @@ export function createBrokerBriefRead(deps: BrokerBriefReadDeps) {
       sessionLimit = parseBoundedInteger(url.searchParams.get("sessionLimit"), DEFAULT_SESSION_LIMIT, 1, MAX_SECTION_LIMIT, "sessionLimit");
       flightLimit = parseBoundedInteger(url.searchParams.get("flightLimit"), DEFAULT_FLIGHT_LIMIT, 1, MAX_SECTION_LIMIT, "flightLimit");
       activeOnly = parseOptionalBoolean(url.searchParams.get("activeOnly"), "activeOnly");
-      requesterSessionId = parseStrictOptionalString(url.searchParams.get("requesterSessionId"), "requesterSessionId");
-      requesterId = parseStrictOptionalString(url.searchParams.get("requesterId"), "requesterId");
+      requesterSessionId = parseStrictIdentityParam(url.searchParams.get("requesterSessionId"), "requesterSessionId");
+      requesterId = parseStrictIdentityParam(url.searchParams.get("requesterId"), "requesterId");
       project = parseStrictOptionalString(url.searchParams.get("project"), "project", 512);
     } catch (error) {
       return {
@@ -472,29 +544,19 @@ export function createBrokerBriefRead(deps: BrokerBriefReadDeps) {
       if (!flightsMap) {
         throw new Error("flight_inventory_unavailable");
       }
-      // Strict ownership predicate: never use causal/replyToSessionId/fork traversal,
-      // and when both requesterSessionId and requesterId are given, require both to match.
-      const matched = Object.values(flightsMap)
-        .filter((flight) => {
-          if (requesterId && flight.requesterId !== requesterId) {
-            return false;
-          }
-          if (requesterSessionId) {
-            const originSession = flightOriginatingSessionId(flight, deps.knownInvocations);
-            if (originSession !== requesterSessionId) {
-              return false;
-            }
-          }
-          return true;
-        })
-        .sort((a, b) => (b.startedAt ?? 0) - (a.startedAt ?? 0));
-      const sliced = matched.slice(0, flightLimit);
+      // Shared exact-ownership predicate used by both HTTP /v1/brief and MCP
+      // `scout_query` flights: checks originating session only (never replyToSessionId/
+      // parents/forks) and intersects requesterId when both are provided.
+      const owned = queryExactOwnedFlights(
+        { flights: flightsMap, knownInvocations: deps.knownInvocations },
+        { requesterSessionId, requesterId, limit: flightLimit },
+      );
       return {
         ownerId,
         ownerScope,
-        totalMatched: matched.length,
-        truncated: matched.length > sliced.length,
-        flights: sliced.map(projectBriefFlight),
+        totalMatched: owned.totalMatched,
+        truncated: owned.totalMatched > owned.flights.length,
+        flights: owned.flights.map(projectBriefFlight),
       };
     }, deadlineMono);
 

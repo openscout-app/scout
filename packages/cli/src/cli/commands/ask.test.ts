@@ -787,6 +787,25 @@ describe("runAskWithOptions inline wait parity", () => {
     expect(formatted).toContain("id:rev-b");
     expect(formatted).toContain("id:rev-c");
     expect(formatted).not.toContain("reviewer.delta");
+
+    // Protocol-recognized prefixes like `@agent-id:else`, `@sid:different`, `@binding:else`
+    // must also fall back to exact `id:<agentId>` so retries never change destination.
+    const prefixReceipt = buildScoutAskReceipt({
+      target: { target: { kind: "agent_label", label: "x" }, display: "@x" },
+      currentDirectory: "/tmp",
+      result: {
+        usedBroker: true,
+        targetDiagnostic: {
+          state: "ambiguous",
+          candidates: [
+            { agentId: "ag-1", label: "@agent-id:else" },
+            { agentId: "ag-2", label: "@sid:different" },
+            { agentId: "ag-3", label: "@binding:else" },
+          ],
+        },
+      },
+    });
+    expect(prefixReceipt.candidates?.map((c) => c.selector)).toEqual(["id:ag-1", "id:ag-2", "id:ag-3"]);
   });
 
   test("parseAskCommandOptions handles --attach-diff, --attach-file, and rejects them on remote A2A URLs", () => {

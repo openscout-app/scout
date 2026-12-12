@@ -49,6 +49,8 @@ type ScoutAskCommandBase = {
     metadata?: Record<string, unknown>;
   };
   labels?: string[];
+  /** Originating caller session id (distinct from reply destination). */
+  requesterSessionId?: string;
   replyToSessionId?: string;
   replyToSessionHarness?: AgentHarness;
   traceparent?: string;

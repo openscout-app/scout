@@ -306,6 +306,9 @@ describe("createBrokerBriefRead", () => {
     expect((await readBrief(new URL("http://local/v1/brief?agentLimit=1&agentLimit=2"))).status).toBe(400);
     expect((await readBrief(new URL("http://local/v1/brief?budgetMs=%2050%0A"))).status).toBe(400);
     expect((await readBrief(new URL("http://local/v1/brief?project=%FF"))).status).toBe(400);
+    expect((await readBrief(new URL("http://local/v1/brief?project=%ZZ"))).status).toBe(400);
+    expect((await readBrief(new URL("http://local/v1/brief?requesterId=a%20b"))).status).toBe(400);
+    expect((await readBrief(new URL("http://local/v1/brief?requesterId=a%C2%85b"))).status).toBe(400);
   });
 
   test("HTTP router enforces machine-local guard on GET /v1/brief (403 for remote/guest/scoped/forwarded)", async () => {

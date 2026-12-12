@@ -828,8 +828,8 @@ type ScoutMcpDependencies = {
   ) => Promise<WorkStartResponse>;
   listFlights?: (
     baseUrl: string,
-    filter?: { requesterSessionId?: string; requesterId?: string; state?: string; limit?: number },
-  ) => Promise<{ flights: ScoutFlightRecord[]; totalMatched?: number; stateFiltered?: boolean }>;
+    filter?: { requesterSessionId?: string; requesterId?: string; state?: string; limit?: number; ownership?: "exact" | "causal" },
+  ) => Promise<{ flights: ScoutFlightRecord[]; totalMatched?: number; stateFiltered?: boolean; ownership?: "exact" | "causal" }>;
   readProviderUsage?: (options: { refresh?: boolean }) => Promise<ProviderUsageReport>;
   providerQuotaWatchStorePath?: string;
   providerExecutionIdentity?: ProviderExecutionIdentity;
@@ -6354,6 +6354,35 @@ export function createScoutMcpServer(options: {
         : !operator && !ref && !predecessor && !channel && !targetTo && !effectiveProfile && (effectiveRuntime || resolvedHarness || resolvedModel || resolvedReasoningEffort || shouldResolveRole)
           ? resolvedCurrentDirectory
         : undefined;
+      const hasContextSplice = (attachDiff !== undefined && attachDiff !== false)
+        || (attachFiles?.length ?? 0) > 0;
+      if (hasContextSplice) {
+        let earlySpliceError: string | null = null;
+        if ((rawTargetTo && isRemoteA2AUrl(rawTargetTo)) || (targetTo && isRemoteA2AUrl(targetTo))) {
+          earlySpliceError = "Remote A2A URL asks cannot be combined with attachDiff or attachFiles.";
+        } else if (!options.defaultCurrentDirectory?.trim() || options.defaultCurrentDirectory.trim() === "/") {
+          earlySpliceError = "Context splicing requires a configured workspace root.";
+        }
+        if (earlySpliceError) {
+          return presentAskReceipt(
+            {
+              ok: false,
+              state: "failed" as const,
+              ids: {},
+              error: { code: "invalid_request" as const, message: earlySpliceError },
+            },
+            {
+              resolvedReplyMode,
+              timeoutSeconds,
+              resolvedCurrentDirectory,
+              resolvedSenderId,
+              targetLabel: targetTo ?? targetProjectPath,
+              targetSession,
+              swarmId: resolveAskSwarmId({ workItem, labels, relation }),
+            },
+          );
+        }
+      }
       // The callback file is read on this side: the task may run on another host.
       const taskCallback = callback ? await readTaskCallbackFile(resolve(resolvedCurrentDirectory, callback)) : undefined;
       // Decision pictures are read on this side, like the callback, and sent as images.
@@ -6371,26 +6400,20 @@ export function createScoutMcpServer(options: {
       const taskImage = image ? await readTaskImage(resolve(resolvedCurrentDirectory, image)) : undefined;
       let contextSplice: Awaited<ReturnType<typeof buildCallerContextSplice>> = null;
       let contextSpliceError: string | null = null;
-      const hasContextSplice = attachDiff !== undefined && attachDiff !== false
-        || (attachFiles?.length ?? 0) > 0;
       if (hasContextSplice) {
-        if ((rawTargetTo && isRemoteA2AUrl(rawTargetTo)) || (targetTo && isRemoteA2AUrl(targetTo))) {
-          contextSpliceError = "Remote A2A URL asks cannot be combined with attachDiff or attachFiles.";
-        } else {
-          // Pin caller-side context splicing strictly to the trusted session workspace
-          // (`options.defaultCurrentDirectory`), never letting the tool argument
-          // `currentDirectory` override the containment root.
-          try {
-            contextSplice = await buildCallerContextSplice({
-              currentDirectory: options.defaultCurrentDirectory,
-              attachDiff,
-              attachFiles,
-            });
-          } catch (error) {
-            contextSpliceError = error instanceof ContextSpliceError
-              ? error.message
-              : (error instanceof Error ? error.message : String(error));
-          }
+        // Pin caller-side context splicing strictly to the trusted session workspace
+        // (`options.defaultCurrentDirectory`), never letting the tool argument
+        // `currentDirectory` override the containment root.
+        try {
+          contextSplice = await buildCallerContextSplice({
+            currentDirectory: options.defaultCurrentDirectory,
+            attachDiff,
+            attachFiles,
+          });
+        } catch (error) {
+          contextSpliceError = error instanceof ContextSpliceError
+            ? error.message
+            : (error instanceof Error ? error.message : String(error));
         }
       }
       const body = appendContextSpliceToBody(rawBody, contextSplice);
@@ -6489,6 +6512,7 @@ export function createScoutMcpServer(options: {
             ...(workItem ? { workItem } : {}),
             ...(labels ? { labels } : {}),
             ...(channel ? { channel } : {}),
+            ...(resolveExplicitSessionId(env) ? { requesterSessionId: resolveExplicitSessionId(env)! } : {}),
             ...(resolvedReplyToSessionId ? { replyToSessionId: resolvedReplyToSessionId } : {}),
             ...(claimedSessionHarness(resolvedReplyToSessionId, env) ? { replyToSessionHarness: claimedSessionHarness(resolvedReplyToSessionId, env) } : {}),
             ...((traceparent ?? env.TRACEPARENT) ? { traceparent: traceparent ?? env.TRACEPARENT } : {}),
@@ -8372,6 +8396,9 @@ export function createScoutMcpServer(options: {
           const radar = deps.readSessionRadar
             ? await deps.readSessionRadar(radarInput, requestEnv)
             : await readObservedSessionRadar({ env: requestEnv }, radarInput);
+          if (radar.availability === "unavailable") {
+            throw new ScoutQueryOperationError("Observed session radar is unavailable.", { retryable: true });
+          }
           const rawSessions = Array.isArray(radar.sessions) ? radar.sessions : [];
           return {
             nodeId: radar.nodeId ?? null,
@@ -8414,15 +8441,20 @@ export function createScoutMcpServer(options: {
         requesterId?: string;
         state?: string;
         limit?: number;
-      }): Promise<{ flights: ScoutFlightRecord[]; totalMatched?: number; stateFiltered?: boolean }> => {
+        ownership?: "exact" | "causal";
+      }): Promise<{ flights: ScoutFlightRecord[]; totalMatched?: number; stateFiltered?: boolean; ownership?: "exact" | "causal" }> => {
         if (deps.listFlights) {
           return deps.listFlights(brokerUrl, filter);
         }
         const params = new URLSearchParams();
         if (filter.requesterSessionId) {
           params.set("requesterSessionId", filter.requesterSessionId);
-        } else if (filter.requesterId) {
+        }
+        if (filter.requesterId) {
           params.set("requesterId", filter.requesterId);
+        }
+        if (filter.ownership) {
+          params.set("ownership", filter.ownership);
         }
         if (filter.state) {
           params.set("state", filter.state);
@@ -8436,6 +8468,7 @@ export function createScoutMcpServer(options: {
           flights?: ScoutFlightRecord[];
           totalMatched?: number;
           stateFiltered?: boolean;
+          ownership?: "exact" | "causal";
         }>(
           brokerUrl,
           path,
@@ -8449,6 +8482,7 @@ export function createScoutMcpServer(options: {
           flights,
           ...(typeof payload?.totalMatched === "number" ? { totalMatched: payload.totalMatched } : {}),
           ...(typeof payload?.stateFiltered === "boolean" ? { stateFiltered: payload.stateFiltered } : {}),
+          ...(payload?.ownership ? { ownership: payload.ownership } : {}),
         };
       };
 
@@ -8502,6 +8536,8 @@ export function createScoutMcpServer(options: {
               try {
                 sessionResult = await fetchScopedBrokerFlights({
                   requesterSessionId: explicitSessionId,
+                  ...(explicitAgentId ? { requesterId: explicitAgentId } : {}),
+                  ownership: "exact",
                   limit: 200,
                 });
               } catch (error) {
@@ -8510,7 +8546,10 @@ export function createScoutMcpServer(options: {
                   { retryable: true },
                 );
               }
-              const bySession = sessionResult.flights.find((f) => f.id === opts.flightId);
+              const bySession = sessionResult.flights.find((f) => (
+                f.id === opts.flightId
+                && (!explicitAgentId || f.requesterId === explicitAgentId)
+              ));
               if (bySession) {
                 if (opts.state && bySession.state !== opts.state) {
                   return { ownerId, ownerScope, totalMatched: 0, truncated: false, flights: [] };
@@ -8554,17 +8593,20 @@ export function createScoutMcpServer(options: {
 
           const limit = opts?.limit ?? 20;
           const pageLimit = 200;
-          let scopedResult: { flights: ScoutFlightRecord[]; totalMatched?: number; stateFiltered?: boolean };
+          let scopedResult: { flights: ScoutFlightRecord[]; totalMatched?: number; stateFiltered?: boolean; ownership?: "exact" | "causal" };
           try {
             if (ownerScope === "session" && explicitSessionId) {
               scopedResult = await fetchScopedBrokerFlights({
                 requesterSessionId: explicitSessionId,
+                ...(explicitAgentId ? { requesterId: explicitAgentId } : {}),
+                ownership: "exact",
                 ...(opts?.state ? { state: opts.state } : {}),
                 limit: pageLimit,
               });
             } else {
               scopedResult = await fetchScopedBrokerFlights({
                 requesterId: explicitAgentId!,
+                ownership: "exact",
                 ...(opts?.state ? { state: opts.state } : {}),
                 limit: pageLimit,
               });
@@ -8583,16 +8625,21 @@ export function createScoutMcpServer(options: {
           const backendTruncated = hasBackendTotal
             ? backendTotal > scopedResult.flights.length
             : scopedResult.flights.length >= pageLimit;
-          const sorted = scopedResult.flights
-            .filter((flight) => !opts?.state || flight.state === opts.state)
+          const ownedFlights = scopedResult.flights.filter((flight) => (
+            (!explicitAgentId || flight.requesterId === explicitAgentId)
+            && (!opts?.state || flight.state === opts.state)
+          ));
+          const sorted = ownedFlights
             .sort((a, b) => (b.startedAt ?? 0) - (a.startedAt ?? 0));
           const sliced = sorted.slice(0, limit);
           const stateRequested = Boolean(opts?.state);
+          const backendConfirmedExact = scopedResult.ownership === "exact"
+            && (!stateRequested || scopedResult.stateFiltered === true);
+          const filteredOutClientSide = ownedFlights.length < scopedResult.flights.length;
           const backendConfirmedStateFilter = !stateRequested || scopedResult.stateFiltered === true;
-          const legacyUnfilteredTruncated = stateRequested
-            && !backendConfirmedStateFilter
+          const legacyUnfilteredTruncated = ((stateRequested && !backendConfirmedStateFilter) || filteredOutClientSide)
             && backendTruncated;
-          const totalMatched = backendConfirmedStateFilter
+          const totalMatched = backendConfirmedExact || (backendConfirmedStateFilter && !filteredOutClientSide)
             ? Math.max(backendTotal, sorted.length)
             : sorted.length;
           return {

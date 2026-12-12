@@ -49,12 +49,15 @@ function buildAmbiguousReceiptCandidates(
     const cleanLabel = rawLabel?.replace(/^@+/u, "") ?? "";
     const labelIsUnique = Boolean(cleanLabel)
       && (normalizedLabelCounts.get(cleanLabel.toLowerCase()) ?? 0) === 1;
-    // Never emit a label that would promote to a runtime profile (e.g. "opus", "fable")
-    // or collide with a route/URL prefix — fall back to exact `id:<agentId>`.
+    // Prove route equivalence through the canonical protocol parser: only emit
+    // a bare label when it does NOT promote to a runtime profile and parses back
+    // as an exact `agent_label` for the same label (never `agent_id`, `session_id`,
+    // `binding_ref`, `route_alias`, `project_path`, etc.). Otherwise emit `id:<agentId>`.
+    const parsedLabel = cleanLabel ? parseScoutComposerRouteTarget(cleanLabel) : null;
     const safeForDirectTo = labelIsUnique
       && resolveRuntimeProfileFromTo(cleanLabel) === null
-      && !/^(?:id|session|ref|alias|target|target-handle|target_handle|channel|https?):/iu.test(cleanLabel)
-      && !/\s/u.test(cleanLabel);
+      && parsedLabel?.kind === "agent_label"
+      && parsedLabel.label.replace(/^@+/u, "").toLowerCase() === cleanLabel.toLowerCase();
     const selector = safeForDirectTo ? cleanLabel : `id:${agentId}`;
     out.push({
       selector,
@@ -623,6 +626,7 @@ const submitAsk: ScoutAskHandler = async (command) => {
     body: command.body,
     workItem: command.workItem,
     labels: command.labels,
+    requesterSessionId: command.requesterSessionId,
     replyToSessionId: command.replyToSessionId,
     replyToSessionHarness: command.replyToSessionHarness,
     traceparent: command.traceparent,

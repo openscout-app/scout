@@ -186,6 +186,10 @@ test('HTTP ask refuses a callback file path, which is host-local', async () => {
   const before = f.calls.length;
   await expect(f.adapter.call('ask', { to: 'id:target', body: 'write the study', callback: './open-page.js' }))
     .rejects.toThrow('callback paths are host-local');
+  await expect(f.adapter.call('ask', { to: 'id:target', body: 'review diff', attachDiff: true }))
+    .rejects.toThrow('attachDiff is host-local');
+  await expect(f.adapter.call('ask', { to: 'id:target', body: 'review file', attachFiles: ['README.md'] }))
+    .rejects.toThrow('attachFiles paths are host-local');
   expect(f.calls).toHaveLength(before);
 });
 

@@ -10,7 +10,7 @@ const instanceEnvironment = () => [
 ];
 const facadeSources = {
   client: [
-    "broker-api", "delivery-client", "web-full-client", "broker-trpc-router",
+    "broker-api", "./broker-flight-wait.js", "delivery-client", "web-full-client", "broker-trpc-router",
     "mcp-events", "mcp-event-webhook", "remote-tail", "./loopback-proof.js", "./loopback-key-file.js",
   ],
   daemon: [

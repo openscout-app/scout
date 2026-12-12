@@ -1,5 +1,6 @@
 import { remoteReceipt, renderRemoteReceipt, saveRemoteTask } from "../../lib/core/a2a/receipts.ts";
 import { claimedSessionHarness, claimedSessionId } from "../../lib/core/broker/sender.js";
+import { resolveExplicitSessionId } from "../../mcp/providers-service.ts";
 import { flightSessionTrace } from "@openscout/protocol";
 import { createHash, randomUUID } from "node:crypto";
 import { buildFlightLinks } from "./flight.ts";
@@ -597,6 +598,7 @@ export async function runAskWithOptions(
     labels: options.labels,
     // The project agent's home endpoint can belong to a different harness.
     // Preserve the calling session instead of letting that endpoint answer for it.
+    ...(resolveExplicitSessionId(context.env) ? { requesterSessionId: resolveExplicitSessionId(context.env)! } : {}),
     replyToSessionId: callerSessionId,
     ...(claimedSessionHarness(callerSessionId, context.env) ? { replyToSessionHarness: claimedSessionHarness(callerSessionId, context.env) } : {}),
     ...(context.env.TRACEPARENT ? { traceparent: context.env.TRACEPARENT } : {}),

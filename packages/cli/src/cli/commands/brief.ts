@@ -50,28 +50,32 @@ export function parseBriefCommandOptions(args: string[]): ScoutBriefCommandOptio
   for (let i = 0; i < args.length; i += 1) {
     const token = args[i] ?? "";
     if (token === "--active" || token === "--active-only") {
+      if (options.activeOnly) throw new ScoutCliError("--active/--active-only may appear only once");
       options.activeOnly = true;
       continue;
     }
     if (token === "--budget-ms" || token.startsWith("--budget-ms=")) {
       if (options.budgetMs !== undefined) throw new ScoutCliError("--budget-ms may appear only once");
-      const value = token === "--budget-ms" ? args[++i] : token.slice("--budget-ms=".length);
+      const rawValue = token === "--budget-ms" ? args[++i] : token.slice("--budget-ms=".length);
+      const value = rawValue?.trim() ?? "";
       if (!value || value.startsWith("-")) throw new ScoutCliError("missing value for --budget-ms");
       options.budgetMs = parseIntegerFlag(value, "--budget-ms", 50, 5_000);
       continue;
     }
     if (token === "--limit" || token.startsWith("--limit=")) {
       if (options.limit !== undefined) throw new ScoutCliError("--limit may appear only once");
-      const value = token === "--limit" ? args[++i] : token.slice("--limit=".length);
+      const rawValue = token === "--limit" ? args[++i] : token.slice("--limit=".length);
+      const value = rawValue?.trim() ?? "";
       if (!value || value.startsWith("-")) throw new ScoutCliError("missing value for --limit");
       options.limit = parseIntegerFlag(value, "--limit", 1, 50);
       continue;
     }
     if (token === "--project" || token.startsWith("--project=")) {
       if (options.project !== undefined) throw new ScoutCliError("--project may appear only once");
-      const value = token === "--project" ? args[++i] : token.slice("--project=".length);
-      if (!value?.trim() || value.startsWith("-")) throw new ScoutCliError("missing value for --project");
-      options.project = value.trim();
+      const rawValue = token === "--project" ? args[++i] : token.slice("--project=".length);
+      const value = rawValue?.trim() ?? "";
+      if (!value || value.startsWith("-")) throw new ScoutCliError("missing value for --project");
+      options.project = value;
       continue;
     }
     throw new ScoutCliError(`unknown argument for brief: ${token}`);
@@ -198,7 +202,8 @@ export async function runBriefCommand(
   }
   if (explicitSessionId) {
     params.set("requesterSessionId", explicitSessionId);
-  } else if (explicitAgentId) {
+  }
+  if (explicitAgentId) {
     params.set("requesterId", explicitAgentId);
   }
 
