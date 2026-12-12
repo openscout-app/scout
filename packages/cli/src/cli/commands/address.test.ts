@@ -277,4 +277,14 @@ test("local approval controls validate before requesting and send only the selec
   await expect(runAddressCommand(remoteCtx, ["approve", "apr_1"], remoteDeps)).rejects.toThrow(/non-loopback/);
   await expect(runAddressCommand(remoteCtx, ["deny", "apr_1"], remoteDeps)).rejects.toThrow(/non-loopback/);
   expect(remoteCalled).toBe(false);
+
+  // Edge-only read commands must not suggest unsupported --local-only / --dry-run flags when bridge credentials are absent.
+  const noCredDeps = { hostCredential: async () => null };
+  await expect(runAddressCommand(ctx, ["team", "list"], noCredDeps)).rejects.toThrow(/scout mesh bridge connect` first\.$/);
+  await expect(runAddressCommand(ctx, ["invite", "list"], noCredDeps)).rejects.toThrow(/scout mesh bridge connect` first\.$/);
+  await expect(runAddressCommand(ctx, ["set", "bot", "--scope", "team", "--team", "lab"], {
+    ...noCredDeps,
+    storeOptions: { supportDirectory: makeTempDir() },
+    workloadOptions: { supportDirectory: makeTempDir() },
+  })).rejects.toThrow(/--local-only.*--dry-run/);
 });

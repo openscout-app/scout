@@ -41,8 +41,8 @@ export function renderWorktreesCommandHelp(): string {
     "retire  Run one sweep now. --dry-run reports what it would retire.",
     "        --project limits the sweep to that project folder.",
     "",
-    "Settings: scout config set worktree-retire on|off",
-    "          scout config set worktree-retire-idle-hours <hours>",
+    "Settings: scout settings set worktree-retire on|off",
+    "          scout settings set worktree-retire-idle-hours <hours>",
   ].join("\n");
 }
 
@@ -95,7 +95,10 @@ function renderVerdict(verdict: WorktreeVerdict): string {
 
 export function renderWorktreeRetirementReport(report: WorktreeRetirementReport): string {
   const scout = report.worktrees.filter((verdict) => verdict.action !== "skipped").length;
-  const size = `${formatApproxBytes(report.approxBytesReclaimed)} by du, approximate (APFS clones share blocks, so du reads high)`;
+  const approxNote = process.platform === "darwin"
+    ? "by du, approximate (APFS clones share blocks, so du reads high)"
+    : "by du, approximate";
+  const size = `${formatApproxBytes(report.approxBytesReclaimed)} ${approxNote}`;
   const head = report.dryRun
     ? `Dry run: would retire ${report.retired} of ${scout} agent worktree${scout === 1 ? "" : "s"}, ${size}. Nothing was changed.`
     : `Retired ${report.retired} of ${scout} agent worktree${scout === 1 ? "" : "s"}, ${size}.`;
@@ -113,7 +116,7 @@ export function renderWorktreeRetirementStatus(status: WorktreeRetirementStatus)
   ];
   if (status.running) lines.push("A sweep is running now.");
   if (!lastSweep) {
-    lines.push("No sweep has retired anything since the runtime started. Preview one: scout worktrees retire --dry-run");
+    lines.push("No sweep has retired anything since the runtime started. Preview one: scout worktree retire --dry-run");
   } else {
     lines.push(
       `Last sweep ${new Date(lastSweep.finishedAt).toLocaleString()} (${lastSweep.trigger}): retired ${lastSweep.retired}, kept ${lastSweep.kept}, ${formatApproxBytes(lastSweep.approxBytesReclaimed)} by du, approximate.`,

@@ -51,6 +51,7 @@ import {
   SUPPORTED_SCOUT_HARNESSES,
 } from "./local-agents.js";
 import {
+  formatScoutBrokerUnreachableMessage,
   maybePostJsonToActiveScoutBrokerService,
   maybeReadJsonFromActiveScoutBrokerService,
   requestScoutBrokerJson,
@@ -518,7 +519,7 @@ export async function loadScoutBrokerContext(baseUrl = resolveScoutBrokerUrl()):
 export async function requireScoutBrokerContext(baseUrl = resolveScoutBrokerUrl()): Promise<ScoutBrokerContext> {
   const context = await loadScoutBrokerContext(baseUrl);
   if (!context) {
-    throw new Error(`Broker is not reachable at ${baseUrl}. Run scout setup first.`);
+    throw new Error(formatScoutBrokerUnreachableMessage(baseUrl));
   }
   return context;
 }

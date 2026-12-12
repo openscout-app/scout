@@ -86,11 +86,20 @@ export function renderMcpDescribeOutput(description: LocalMcpProfileDescription)
   const baseLines = description.baseProfiles.map(
     (base) => `  ${base.name.padEnd(13, " ")} (${String(base.toolCount).padStart(2, " ")} tools)  ${base.summary}`,
   );
+  const omittedBoardGroup = description.groups.find((group) => !group.availableOnTransport);
+  const omittedByTransport = omittedBoardGroup
+    ? (description.profile === "full" || description.profile.split(",").includes(omittedBoardGroup.name)
+      ? omittedBoardGroup.toolCount
+      : 0)
+    : 0;
+  const transportNote = description.transport === "stdio"
+    ? "Note: pass --shared to inspect the shared HTTP transport (omits stdio-only board viewer tools)."
+    : omittedByTransport > 0
+      ? `Note: shared HTTP omits ${omittedByTransport} stdio-only board viewer tools (${description.toolCount + omittedByTransport} on stdio -> ${description.toolCount} on shared).`
+      : "Note: this profile has the same tool count on stdio and shared HTTP (no stdio-only board viewer tools are selected).";
   return [
     `MCP profile: ${description.profile} (source: ${description.source}; transport: ${description.transport}; ${description.toolCount} tools)`,
-    ...(description.transport === "stdio"
-      ? ["Note: pass --shared to inspect the shared HTTP transport (omits stdio-only board viewer tools)."]
-      : ["Note: shared HTTP transport omits stdio-only board viewer tools."]),
+    transportNote,
     "",
     `Tools (${description.toolCount}):`,
     `  ${description.tools.join(", ")}`,

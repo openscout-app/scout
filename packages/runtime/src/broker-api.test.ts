@@ -1,7 +1,7 @@
 import { BrokerAssistantClaims, protectAssistantService } from "./broker-assistant-claims.js";
 import { afterEach, describe, expect, test } from "bun:test";
 import { createServer } from "node:http";
-import { mkdtemp, rm, unlink } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -15,6 +15,8 @@ import type {
 } from "@openscout/protocol";
 
 import {
+  formatScoutBrokerUnreachableMessage,
+  isBrokerConnectionRefusedError,
   maybePostJsonToActiveScoutBrokerService,
   maybeReadJsonFromActiveScoutBrokerService,
   registerActiveScoutBrokerService,
@@ -683,4 +685,38 @@ test("active-service shortcuts cannot bypass assistant registration or answer fe
   const lease = claims.acquire("scoutbot", "answerer");
   await claims.withToken(lease.token, () => maybePostJsonToActiveScoutBrokerService(service.baseUrl, "/v1/messages", message));
   expect(writes).toBe(1);
+});
+
+test("formatScoutBrokerUnreachableMessage names active instance and sibling instances", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "scout-broker-hint-"));
+  try {
+    const claimsDir = join(dir, ".claims");
+    await mkdir(claimsDir, { recursive: true });
+    await writeFile(join(claimsDir, "dev.json"), JSON.stringify({ portBase: 24400, claimedAt: Date.now() }));
+    const msg = formatScoutBrokerUnreachableMessage("http://127.0.0.1:43110", {
+      OPENSCOUT_INSTANCE_REGISTRY: dir,
+    });
+    expect(msg).toContain("http://127.0.0.1:43110");
+    expect(msg).toContain("instance: prod");
+    expect(msg).toContain("dev (port 24400)");
+    expect(msg).toContain("--instance dev");
+
+    // Non-loopback URLs must strip credentials/query and omit local instance details.
+    const remoteMsg = formatScoutBrokerUnreachableMessage("https://user:secret@remote.example/v1?token=abc", {
+      OPENSCOUT_INSTANCE: "dev",
+      OPENSCOUT_INSTANCE_REGISTRY: dir,
+    });
+    expect(remoteMsg).toBe("Broker is not reachable at https://remote.example.");
+    expect(remoteMsg).not.toContain("secret");
+    expect(remoteMsg).not.toContain("token=abc");
+    expect(remoteMsg).not.toContain("instance:");
+
+    // Explicit non-ECONNREFUSED codes take precedence over message text; nested cause ECONNREFUSED is detected.
+    const timedOut = Object.assign(new Error("Unable to connect"), { code: "ETIMEDOUT" });
+    expect(isBrokerConnectionRefusedError(timedOut)).toBe(false);
+    const nestedRefused = new Error("fetch failed", { cause: Object.assign(new Error("connect failed"), { code: "ECONNREFUSED" }) });
+    expect(isBrokerConnectionRefusedError(nestedRefused)).toBe(true);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });

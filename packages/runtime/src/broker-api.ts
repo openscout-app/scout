@@ -1,5 +1,6 @@
 import { existsSync } from "node:fs";
 import { request as httpRequest } from "node:http";
+import { readOpenScoutInstanceLedger, resolveOpenScoutInstanceName } from "./instance.js";
 import { OPERATOR_ATTRIBUTION_HANDOFF_ENV, readLocalAdminKey, signLocalAdminRequest } from "./mesh-access-local-auth.js";
 
 import type {
@@ -523,18 +524,89 @@ async function withBrokerAttribution<T>(baseUrl: string, path: string, options: 
   return { ...options, headers: { ...options.headers, ...signLocalAdminRequest(key, { method, path, body, destinationKeyId }) } };
 }
 
+export function formatScoutBrokerUnreachableMessage(
+  baseUrl: string,
+  env: NodeJS.ProcessEnv = process.env,
+): string {
+  let sanitizedUrl = baseUrl;
+  let isLoopback = false;
+  try {
+    const parsed = new URL(baseUrl);
+    sanitizedUrl = parsed.origin;
+    const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+    isLoopback = host === "127.0.0.1" || host === "localhost" || host === "::1";
+  } catch {
+    sanitizedUrl = "configured broker URL";
+  }
+  if (!isLoopback) {
+    return `Broker is not reachable at ${sanitizedUrl}.`;
+  }
+  const activeInstance = resolveOpenScoutInstanceName(env);
+  let siblingHint = "";
+  try {
+    const ledger = readOpenScoutInstanceLedger(env);
+    const otherEntries = Object.entries(ledger.instances)
+      .filter(([name]) => name !== activeInstance)
+      .sort(([a], [b]) => a.localeCompare(b));
+    if (otherEntries.length > 0) {
+      const listed = otherEntries
+        .slice(0, 4)
+        .map(([name, entry]) => `${name} (port ${entry.portBase})`)
+        .join(", ");
+      const first = otherEntries[0]![0];
+      siblingHint = ` Other configured instances: ${listed} — retry with --instance ${first} or OPENSCOUT_INSTANCE=${first}.`;
+    }
+  } catch {
+    // Ignore unreadable instance ledgers.
+  }
+  return `Broker is not reachable at ${sanitizedUrl} (instance: ${activeInstance}).${siblingHint} Run scout setup first (or scout doctor to inspect).`;
+}
+
+function extractErrorCodes(error: unknown): string[] {
+  const codes: string[] = [];
+  let current: unknown = error;
+  for (let depth = 0; depth < 4 && current && typeof current === "object"; depth += 1) {
+    if ("code" in current && typeof (current as { code?: unknown }).code === "string") {
+      codes.push((current as { code: string }).code);
+    }
+    current = "cause" in current ? (current as { cause?: unknown }).cause : undefined;
+  }
+  return codes;
+}
+
+export function isBrokerConnectionRefusedError(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  const codes = extractErrorCodes(error);
+  if (codes.length > 0) {
+    return codes.some((code) => code === "ECONNREFUSED" || code === "ConnectionRefused");
+  }
+  const message = error instanceof Error ? error.message : String(error);
+  return /\bECONNREFUSED\b|Unable to connect|ConnectionRefused/i.test(message);
+}
+
 async function requestBrokerOverHttp<T>(
   baseUrl: string,
   path: string,
   options: ScoutBrokerJsonRequestOptions<T>,
 ): Promise<ScoutBrokerWireResponse> {
-  const response = await fetch(new URL(path, normalizeBaseUrl(baseUrl)), {
-    method: options.method ?? (options.body === undefined ? "GET" : "POST"),
-    headers: requestHeaders(options),
-    body: requestBody(options),
-    signal: options.signal,
-    redirect: options.redirect ?? "error",
-  });
+  const normalizedBase = normalizeBaseUrl(baseUrl);
+  let response: Response;
+  try {
+    response = await fetch(new URL(path, normalizedBase), {
+      method: options.method ?? (options.body === undefined ? "GET" : "POST"),
+      headers: requestHeaders(options),
+      body: requestBody(options),
+      signal: options.signal,
+      redirect: options.redirect ?? "error",
+    });
+  } catch (error) {
+    if (isBrokerConnectionRefusedError(error)) {
+      const enriched = new Error(`${formatScoutBrokerUnreachableMessage(normalizedBase)} (ECONNREFUSED)`, { cause: error }) as Error & { code?: string };
+      enriched.code = "ECONNREFUSED";
+      throw enriched;
+    }
+    throw error;
+  }
   return {
     ok: response.ok,
     status: response.status,

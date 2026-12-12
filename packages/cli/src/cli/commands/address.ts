@@ -153,6 +153,7 @@ async function resolveControlPlane(
   ctx: ScoutCommandContext,
   deps: AddressCommandDeps,
   explicitOrigin?: string,
+  hintOptions: { localOnly?: boolean; dryRun?: boolean } = {},
 ): Promise<{ origin: string; token: string }> {
   const credential = deps.hostCredential
     ? await deps.hostCredential()
@@ -161,8 +162,12 @@ async function resolveControlPlane(
         ?? resolveOpenScoutSupportPaths().supportDirectory,
     })();
   if (!credential?.token?.trim()) {
+    const alternatives: string[] = [];
+    if (hintOptions.localOnly) alternatives.push("`--local-only`");
+    if (hintOptions.dryRun) alternatives.push("`--dry-run`");
+    const suffix = alternatives.length > 0 ? ` (or pass ${alternatives.join(" / ")})` : "";
     throw new ScoutCliError(
-      "No approved host bridge credential found. Run `scout mesh bridge connect` first (or pass `--local-only` / `--dry-run`).",
+      `No approved host bridge credential found. Run \`scout mesh bridge connect\` first${suffix}.`,
     );
   }
   const rawOrigin =
@@ -486,7 +491,7 @@ export async function runAddressCommand(
     // Sync remote control plane BEFORE persisting locally so failed edge writes never leave local/remote state diverged.
     let edgeResult: Record<string, unknown> | null = null;
     if (!values["local-only"]) {
-      const endpoint = await resolveControlPlane(ctx, deps, values["control-url"]);
+      const endpoint = await resolveControlPlane(ctx, deps, values["control-url"], { localOnly: true, dryRun: true });
       if (isEdgeRoutableScope(policy.scope)) {
         const body: A2AAdminTargetUpsertRequest = {
           agentId,
@@ -561,7 +566,7 @@ export async function runAddressCommand(
     }
     let edge: Record<string, unknown> | null = null;
     if (!values["local-only"]) {
-      const endpoint = await resolveControlPlane(ctx, deps, values["control-url"]);
+      const endpoint = await resolveControlPlane(ctx, deps, values["control-url"], { localOnly: true, dryRun: true });
       edge = await callControlApi(endpoint, "DELETE", a2aAdminTargetPath(target.workloadId), undefined, fetchImpl);
     }
     if (target.agentId) {
@@ -606,7 +611,7 @@ export async function runAddressCommand(
         );
         return;
       }
-      const endpoint = await resolveControlPlane(ctx, deps, values["control-url"]);
+      const endpoint = await resolveControlPlane(ctx, deps, values["control-url"], { dryRun: true });
       const res = await callControlApi(endpoint, "PUT", a2aAdminTargetGrantsPath(target.workloadId), payload, fetchImpl);
       ctx.output.writeValue(res, () => `Granted ${payload.allowedActions.join(",")} on ${target.workloadId} to ${principalId}.`);
       return;
@@ -618,7 +623,7 @@ export async function runAddressCommand(
       );
       return;
     }
-    const endpoint = await resolveControlPlane(ctx, deps, values["control-url"]);
+    const endpoint = await resolveControlPlane(ctx, deps, values["control-url"], { dryRun: true });
     const res = await callControlApi(
       endpoint,
       "DELETE",
@@ -675,7 +680,7 @@ export async function runAddressCommand(
         );
         return;
       }
-      const endpoint = await resolveControlPlane(ctx, deps, values["control-url"]);
+      const endpoint = await resolveControlPlane(ctx, deps, values["control-url"], { dryRun: true });
       const res = await callControlApi(endpoint, "PUT", a2aAdminTeamPath(teamId), { displayName }, fetchImpl);
       ctx.output.writeValue(res, () => `Saved A2A team '${teamId}' (${displayName}).`);
       return;
@@ -687,7 +692,7 @@ export async function runAddressCommand(
         );
         return;
       }
-      const endpoint = await resolveControlPlane(ctx, deps, values["control-url"]);
+      const endpoint = await resolveControlPlane(ctx, deps, values["control-url"], { dryRun: true });
       const res = await callControlApi(endpoint, "DELETE", a2aAdminTeamPath(teamId), undefined, fetchImpl);
       ctx.output.writeValue(res, () => `Disabled A2A team '${teamId}'.`);
       return;
@@ -710,7 +715,7 @@ export async function runAddressCommand(
         );
         return;
       }
-      const endpoint = await resolveControlPlane(ctx, deps, values["control-url"]);
+      const endpoint = await resolveControlPlane(ctx, deps, values["control-url"], { dryRun: true });
       const res = await callControlApi(endpoint, "PUT", a2aAdminTeamMembersPath(teamId), body, fetchImpl);
       ctx.output.writeValue(res, () => `Added ${principalId} (${role}) to A2A team '${teamId}'.`);
       return;
@@ -724,7 +729,7 @@ export async function runAddressCommand(
         );
         return;
       }
-      const endpoint = await resolveControlPlane(ctx, deps, values["control-url"]);
+      const endpoint = await resolveControlPlane(ctx, deps, values["control-url"], { dryRun: true });
       const res = await callControlApi(
         endpoint,
         "DELETE",
@@ -809,7 +814,7 @@ export async function runAddressCommand(
         );
         return;
       }
-      const endpoint = await resolveControlPlane(ctx, deps, values["control-url"]);
+      const endpoint = await resolveControlPlane(ctx, deps, values["control-url"], { dryRun: true });
       const res = await callControlApi<A2APeerInviteCreateResponse>(
         endpoint,
         "POST",
@@ -834,7 +839,7 @@ export async function runAddressCommand(
         );
         return;
       }
-      const endpoint = await resolveControlPlane(ctx, deps, values["control-url"]);
+      const endpoint = await resolveControlPlane(ctx, deps, values["control-url"], { dryRun: true });
       const res = await callControlApi(endpoint, "DELETE", a2aAdminInvitePath(inviteId), undefined, fetchImpl);
       ctx.output.writeValue(res, () => `Revoked A2A peer invite '${inviteId}'.`);
       return;
@@ -872,7 +877,7 @@ export async function runAddressCommand(
         ...(values.issuer?.trim() ? { issuer: values.issuer.trim() } : {}),
         ...(values.subject?.trim() ? { subject: values.subject.trim() } : {}),
       };
-      const endpoint = await resolveControlPlane(ctx, deps, values["control-url"]);
+      const endpoint = await resolveControlPlane(ctx, deps, values["control-url"], { dryRun: true });
       const res = await callControlApi<A2APeerInviteRedeemResponse>(
         endpoint,
         "POST",
@@ -921,7 +926,7 @@ export async function runAddressCommand(
       );
       return;
     }
-    const endpoint = await resolveControlPlane(ctx, deps, values["control-url"]);
+    const endpoint = await resolveControlPlane(ctx, deps, values["control-url"], { dryRun: true });
     const res = await callControlApi(endpoint, "POST", A2A_ADMIN_REVOCATIONS_PATH, body, fetchImpl);
     ctx.output.writeValue(res, () => `Revoked subject '${subject}' from issuer '${issuer}'.`);
     return;

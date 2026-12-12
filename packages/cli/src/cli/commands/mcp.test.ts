@@ -87,6 +87,20 @@ test("scout mcp describe resolves flag/env/default profiles without starting a s
   expect(legacy.tools).toContain("invocations_ask");
   expect(legacy.toolCount).toBe(fullStdio.toolCount + 1);
 
+  const sharedZeroOut: string[] = [];
+  await runMcpCommand(
+    createScoutCommandContext({ env: {}, outputMode: "plain", stdout: line => sharedZeroOut.push(line) }),
+    ["describe", "--profile=coordination,query", "--shared"],
+  );
+  expect(sharedZeroOut.join("\n")).toContain("same tool count on stdio and shared HTTP");
+
+  const sharedFullOut: string[] = [];
+  await runMcpCommand(
+    createScoutCommandContext({ env: {}, outputMode: "plain", stdout: line => sharedFullOut.push(line) }),
+    ["describe", "--profile=full", "--shared"],
+  );
+  expect(sharedFullOut.join("\n")).toContain("shared HTTP omits 20 stdio-only board viewer tools");
+
   const helpOut: string[] = [];
   await runMcpCommand(
     createScoutCommandContext({ env: {}, outputMode: "plain", stdout: line => helpOut.push(line) }),

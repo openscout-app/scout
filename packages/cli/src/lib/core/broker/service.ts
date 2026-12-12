@@ -97,6 +97,7 @@ import {
   type ResolvedRelayAgentConfig,
 } from "@openscout/runtime/setup";
 import {
+  formatScoutBrokerUnreachableMessage,
   maybePostJsonToActiveScoutBrokerService,
   maybeReadJsonFromActiveScoutBrokerService,
   requestScoutBrokerJson,
@@ -1997,9 +1998,7 @@ export async function requireScoutBrokerContext(
 ): Promise<ScoutBrokerContext> {
   const context = await loadScoutBrokerContext(baseUrl);
   if (!context) {
-    throw new Error(
-      `Broker is not reachable at ${baseUrl}. Run scout setup first.`,
-    );
+    throw new Error(formatScoutBrokerUnreachableMessage(baseUrl));
   }
   return context;
 }

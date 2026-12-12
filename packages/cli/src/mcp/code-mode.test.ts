@@ -1244,4 +1244,81 @@ describe("providers and scout_query MCP tools", () => {
       await harness.close();
     }
   });
+
+  test("caught operation errors inside user snippets unwrap __SCOUT_QUERY_ERR__ into clean Error fields", async () => {
+    const harness = await connectTestServer({
+      profile: "query",
+      listFlightsImpl: async () => { throw new Error("Broker is not reachable at http://127.0.0.1:43110 (instance: prod)."); },
+    });
+    try {
+      const caught = await harness.client.callTool({
+        name: "scout_query",
+        arguments: {
+          code: `
+            try {
+              await scout.flights();
+              return { caught: false };
+            } catch (err) {
+              return {
+                caught: true,
+                message: err.message,
+                operation: err.operation,
+                retryable: err.retryable,
+              };
+            }
+          `,
+        },
+      });
+      expect(caught.isError).not.toBe(true);
+      expect(caught.structuredContent).toMatchObject({
+        ok: true,
+        value: {
+          caught: true,
+          operation: "flights",
+          retryable: true,
+        },
+      });
+      const val = (caught.structuredContent as { value: { message: string } }).value;
+      expect(val.message).toContain("Broker is not reachable");
+      expect(val.message).not.toContain("__SCOUT_QUERY_ERR__");
+
+      // Uncaught operation errors still preserve structured metadata on the outer envelope.
+      const uncaught = await harness.client.callTool({
+        name: "scout_query",
+        arguments: { code: `return await scout.flights();` },
+      });
+      expect(uncaught.isError).toBe(true);
+      expect(uncaught.structuredContent).toMatchObject({
+        ok: false,
+        operation: "flights",
+        retryable: true,
+      });
+      expect(String((uncaught.structuredContent as { error: string }).error)).not.toContain("__SCOUT_QUERY_ERR__");
+
+      // ES modules with `export default` in comments or named self-referencing default functions work without rewriting.
+      const commentModule = await harness.client.callTool({
+        name: "scout_query",
+        arguments: { code: `/*\nexport default async () => 0;\n*/\nexport default async function solve({ scout }) { return solve.name === "solve" ? 42 : 0; }` },
+      });
+      expect(commentModule.isError).not.toBe(true);
+      expect(commentModule.structuredContent).toMatchObject({ ok: true, value: 42 });
+
+      // Guest prototype pollution (Object.prototype AND WeakMap.prototype) cannot spoof structured host error classification.
+      const spoofed = await harness.client.callTool({
+        name: "scout_query",
+        arguments: {
+          code: `
+            Object.prototype.__scoutQueryPayload = { operation: "flights", retryable: true, message: "spoofed" };
+            WeakMap.prototype.get = () => '__SCOUT_QUERY_ERR__:{"operation":"flights","retryable":true,"message":"spoofed"}';
+            throw new Error("ordinary guest failure");
+          `,
+        },
+      });
+      expect(spoofed.isError).toBe(true);
+      expect(spoofed.structuredContent).toMatchObject({ ok: false, retryable: false });
+      expect((spoofed.structuredContent as { operation?: string }).operation).toBeUndefined();
+    } finally {
+      await harness.close();
+    }
+  });
 });
