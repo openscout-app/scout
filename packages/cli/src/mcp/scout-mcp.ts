@@ -229,6 +229,7 @@ import {
   readProvidersAdvice,
   readProvidersSnapshot,
   renderProvidersActionText,
+  resolveExplicitSessionId,
   type ProvidersActionInput,
 } from "./providers-service.ts";
 import {
@@ -244,6 +245,7 @@ import {
   describeScoutQueryApi,
   runScoutQuery,
   SCOUT_QUERY_DESCRIBE_SECTIONS,
+  ScoutQueryOperationError,
   type ScoutQueryOperation,
 } from "./code-mode.ts";
 import { renderObservedSessionFleetRadar, renderObservedSessionRadar } from "../cli/commands/radar.ts";
@@ -8075,14 +8077,40 @@ export function createScoutMcpServer(options: {
     },
   );
 
-  function buildScoutQueryOperations(): ScoutQueryOperation<any, any>[] {
+  type ScoutQueryRequestContext = {
+    sessionCwd: string;
+    requestEnv: NodeJS.ProcessEnv;
+    brokerUrl: string;
+    explicitAgentId: string | null;
+    explicitSessionId: string | null;
+    resolvedSenderId: string;
+  };
+
+  function resolveExplicitQueryAgentId(sourceEnv: NodeJS.ProcessEnv): string | null {
+    const replyContext = parseScoutReplyContextFromEnv(sourceEnv);
+    return (
+      replyContext?.toAgentId?.trim()
+      || sourceEnv.OPENSCOUT_AGENT?.trim()
+      || sourceEnv.OPENSCOUT_MANAGED_AGENT?.trim()
+      || null
+    );
+  }
+
+  function buildScoutQueryOperations(ctx: ScoutQueryRequestContext): ScoutQueryOperation<any, any>[] {
     const ops: ScoutQueryOperation<any, any>[] = [];
-    const sessionCwd = options.defaultCurrentDirectory;
+    const {
+      sessionCwd,
+      requestEnv,
+      brokerUrl,
+      explicitAgentId,
+      explicitSessionId,
+      resolvedSenderId,
+    } = ctx;
     const readProviderUsageSnapshot = deps.readProviderUsage ?? ((readOpts: { refresh?: boolean }) =>
       readProviderUsage(
         {
           cwd: sessionCwd,
-          env,
+          env: requestEnv,
         } as Parameters<typeof readProviderUsage>[0],
         { refresh: readOpts.refresh ?? false },
       )
@@ -8095,17 +8123,22 @@ export function createScoutMcpServer(options: {
         section: "core",
         methodName: "whoami",
         methodDts:
-          "/** Session-pinned local Scout identity, detected harness, workspace, and broker URL. */\n  whoami(): Promise<{ brokerUrl: string; defaultSenderId: string; currentDirectory: string; harness?: string; harnessSignal?: string }>;",
+          "/** Session-pinned local Scout identity, detected harness, workspace, and broker URL (local-only; never probes remote hosts). */\n  whoami(): Promise<{ brokerUrl: string; defaultSenderId: string; currentDirectory: string; explicitAgentId: string | null; explicitSessionId: string | null; harness?: string; harnessSignal?: string }>;",
         inputSchema: z.object({}).strict().optional(),
         execute: async () => {
-          const result = await handleWhoami({});
-          const data = result.structuredContent as Record<string, unknown>;
+          const { OPENSCOUT_AGENT: _agent, OPENSCOUT_MANAGED_AGENT: _managed, ...harnessEnv } = requestEnv;
+          let detectedHost = detectCodingAgentHost(harnessEnv) ?? detectCodingAgentHost(requestEnv);
+          if ((!detectedHost || detectedHost.harness === "scout") && requestEnv.REX_BLOCK?.trim()) {
+            const rexHost = await detectRexBlockHarness(requestEnv).catch(() => null);
+            if (rexHost) detectedHost = rexHost;
+          }
           return {
-            brokerUrl: String(data.brokerUrl ?? ""),
-            defaultSenderId: String(data.defaultSenderId ?? ""),
-            currentDirectory: String(data.currentDirectory ?? sessionCwd),
-            ...(typeof data.harness === "string" ? { harness: data.harness } : {}),
-            ...(typeof data.harnessSignal === "string" ? { harnessSignal: data.harnessSignal } : {}),
+            brokerUrl,
+            defaultSenderId: resolvedSenderId,
+            currentDirectory: sessionCwd,
+            explicitAgentId,
+            explicitSessionId,
+            ...(detectedHost ? { harness: detectedHost.harness, harnessSignal: detectedHost.signal } : {}),
           };
         },
       });
@@ -8117,19 +8150,19 @@ export function createScoutMcpServer(options: {
         section: "core",
         methodName: "agents",
         methodDts:
-          "/** Search local/known Scout agent metadata candidates. */\n  agents(opts?: { query?: string; limit?: number }): Promise<{ candidates: Array<Record<string, unknown>>; total: number }>;",
+          "/** Search local broker/discovered Scout agent metadata candidates (local-only; never performs remote mesh lookups). */\n  agents(opts?: { query?: string; limit?: number }): Promise<{ candidates: Array<Record<string, unknown>>; total: number }>;",
         inputSchema: z.object({
           query: z.string().trim().min(1).max(200).optional(),
-          limit: z.number().int().min(1).max(100).optional(),
+          limit: z.number().int().min(1).max(50).optional(),
         }).strict().optional(),
         execute: async (opts) => {
-          const result = await handleAgentsSearch({
+          const candidates = await deps.searchAgents({
             ...(opts?.query ? { query: opts.query } : {}),
+            currentDirectory: sessionCwd,
             ...(opts?.limit !== undefined ? { limit: opts.limit } : {}),
           });
-          const data = result.structuredContent as { agents?: Array<Record<string, unknown>> };
-          const candidates = Array.isArray(data.agents) ? data.agents : [];
-          return { candidates, total: candidates.length };
+          const list = Array.isArray(candidates) ? (candidates as unknown as Array<Record<string, unknown>>) : [];
+          return { candidates: list, total: list.length };
         },
       });
     }
@@ -8150,7 +8183,7 @@ export function createScoutMcpServer(options: {
           const resolvedProject = opts?.project
             ? resolveRadarProjectFilter(opts.project, sessionCwd)
             : undefined;
-          const radar = await (deps.readSessionRadar ?? ((input) => readObservedSessionRadar({ env }, input)))({
+          const radar = await (deps.readSessionRadar ?? ((input) => readObservedSessionRadar({ env: requestEnv }, input)))({
             ...(resolvedProject !== undefined ? { project: resolvedProject } : {}),
             ...(opts?.activeOnly !== undefined ? { activeOnly: opts.activeOnly } : {}),
             ...(opts?.limit !== undefined ? { limit: opts.limit } : {}),
@@ -8187,17 +8220,30 @@ export function createScoutMcpServer(options: {
         section: "core",
         methodName: "flights",
         methodDts:
-          "/** Caller-owned flight state metadata only (no reply output or summary bodies). */\n  flights(opts?: { flightId?: string; state?: string; limit?: number }): Promise<{ ownerId: string; totalMatched: number; truncated: boolean; flights: Array<{ id: string; invocationId: string; requesterId: string; targetAgentId: string; state: string; startedAt: number | null; completedAt: number | null; labels: string[]; waitingOnKind: string | null }> }>;",
+          "/** Caller-owned flight state metadata only (requires explicit session/agent ownership; excludes target-only or project-inferred flights and strips reply/summary bodies). */\n  flights(opts?: { flightId?: string; state?: string; limit?: number }): Promise<{ ownerId: string | null; totalMatched: number; truncated: boolean; flights: Array<{ id: string; invocationId: string; requesterId: string; targetAgentId: string; state: string; startedAt: number | null; completedAt: number | null; labels: string[]; waitingOnKind: string | null }> }>;",
         inputSchema: z.object({
           flightId: z.string().trim().min(1).max(200).optional(),
           state: z.string().trim().min(1).max(64).optional(),
           limit: z.number().int().min(1).max(50).optional(),
         }).strict().optional(),
         execute: async (opts) => {
-          const callerSenderId = (await resolveMcpSenderId(deps, undefined, sessionCwd, env))?.trim() || "";
-          const brokerUrl = deps.resolveBrokerUrl();
-          const isOwned = (flight: ScoutFlightRecord) =>
-            Boolean(callerSenderId) && (flight.requesterId === callerSenderId || flight.targetAgentId === callerSenderId);
+          // Require positive requester ownership from an explicit agent/session identity —
+          // never target-only participation or project-inferred fallback.
+          const isOwned = (flight: ScoutFlightRecord) => {
+            if (explicitAgentId && flight.requesterId === explicitAgentId) {
+              return true;
+            }
+            if (explicitSessionId && isPlainObject(flight.metadata)) {
+              const reqSession = typeof flight.metadata.requesterSessionId === "string"
+                ? flight.metadata.requesterSessionId.trim()
+                : "";
+              if (reqSession && reqSession === explicitSessionId) {
+                return true;
+              }
+            }
+            return false;
+          };
+          const ownerId = explicitAgentId ?? explicitSessionId;
           const projectFlight = (flight: ScoutFlightRecord) => {
             const waitingOnRaw = isPlainObject(flight.metadata?.waitingOn)
               ? (flight.metadata.waitingOn as Record<string, unknown>)
@@ -8215,32 +8261,59 @@ export function createScoutMcpServer(options: {
             };
           };
 
+          if (!ownerId) {
+            return { ownerId: null, totalMatched: 0, truncated: false, flights: [] };
+          }
+
           if (opts?.flightId) {
-            const flight = await deps.getFlight(brokerUrl, opts.flightId);
+            let flight: ScoutFlightRecord | null;
+            try {
+              flight = await deps.getFlight(brokerUrl, opts.flightId);
+            } catch (error) {
+              throw new ScoutQueryOperationError(
+                `Broker unavailable while reading flight '${opts.flightId}': ${error instanceof Error ? error.message : String(error)}`,
+                { retryable: true },
+              );
+            }
             if (!flight || !isOwned(flight)) {
-              return { ownerId: callerSenderId, totalMatched: 0, truncated: false, flights: [] };
+              return { ownerId, totalMatched: 0, truncated: false, flights: [] };
             }
             if (opts.state && flight.state !== opts.state) {
-              return { ownerId: callerSenderId, totalMatched: 0, truncated: false, flights: [] };
+              return { ownerId, totalMatched: 0, truncated: false, flights: [] };
             }
             return {
-              ownerId: callerSenderId,
+              ownerId,
               totalMatched: 1,
               truncated: false,
               flights: [projectFlight(flight)],
             };
           }
 
-          const allFlights = deps.listFlights
-            ? await deps.listFlights(brokerUrl)
-            : Object.values((await loadScoutBrokerContext(brokerUrl).catch(() => null))?.snapshot?.flights ?? {}) as ScoutFlightRecord[];
+          let allFlights: ScoutFlightRecord[];
+          try {
+            if (deps.listFlights) {
+              allFlights = await deps.listFlights(brokerUrl);
+            } else {
+              const broker = await loadScoutBrokerContext(brokerUrl);
+              if (!broker) {
+                throw new Error(`No response from broker at ${brokerUrl}`);
+              }
+              allFlights = Object.values(broker.snapshot?.flights ?? {}) as ScoutFlightRecord[];
+            }
+          } catch (error) {
+            throw new ScoutQueryOperationError(
+              `Broker unavailable while listing flights: ${error instanceof Error ? error.message : String(error)}`,
+              { retryable: true },
+            );
+          }
+
           const matched = allFlights
             .filter((flight) => isOwned(flight) && (!opts?.state || flight.state === opts.state))
             .sort((a, b) => (b.startedAt ?? 0) - (a.startedAt ?? 0));
           const limit = opts?.limit ?? 20;
           const sliced = matched.slice(0, limit);
           return {
-            ownerId: callerSenderId,
+            ownerId,
             totalMatched: matched.length,
             truncated: matched.length > sliced.length,
             flights: sliced.map(projectFlight),
@@ -8251,7 +8324,7 @@ export function createScoutMcpServer(options: {
 
     if (toolFilter("providers")) {
       const snapshotDeps = () => ({
-        env,
+        env: requestEnv,
         readUsage: readProviderUsageSnapshot,
         watchStorePath: deps.providerQuotaWatchStorePath,
         identity: deps.providerExecutionIdentity,
@@ -8264,7 +8337,7 @@ export function createScoutMcpServer(options: {
         namespace: "providers",
         methodName: "snapshot",
         methodDts:
-          "/** Pure read-only quota snapshot (no refresh, no watch evaluation, no notifications, session-scoped watches only). */\n  snapshot(): Promise<{ schema: \"scout.providers-status/v1\"; self: Record<string, unknown>; peers: Array<Record<string, unknown>>; watches: Array<Record<string, unknown>> }>;",
+          "/** Pure read-only quota snapshot (no refresh, no watch evaluation, no notifications, explicit session-scoped watches only). */\n  snapshot(): Promise<{ schema: \"scout.providers-status/v1\"; generatedAt: number; self: Record<string, unknown>; peers: Array<Record<string, unknown>>; watches: Array<Record<string, unknown>> }>;",
         inputSchema: z.object({}).strict().optional(),
         execute: async () => readProvidersSnapshot(snapshotDeps()),
       });
@@ -8275,7 +8348,7 @@ export function createScoutMcpServer(options: {
         namespace: "providers",
         methodName: "advise",
         methodDts:
-          "/** Pure read-only routing advice from cached observations (no refresh, no watch evaluation). */\n  advise(opts: { role: OrchestrationRoleId; bias?: RoutingBias }): Promise<{ schema: \"scout.provider-advice/v1\"; role: OrchestrationRoleId; bias: RoutingBias; recommendation: \"stay\" | \"delegate\" | \"insufficient_evidence\"; rationale: string; selfScore: number | null; scoreDelta: number | null; posture: string | null; bestAlternative: Record<string, unknown> | null }>;",
+          "/** Pure read-only routing advice from cached observations (no refresh, no watch evaluation). */\n  advise(opts: { role: OrchestrationRoleId; bias?: RoutingBias }): Promise<{ schema: \"scout.provider-advice/v1\"; role: OrchestrationRoleId; bias: RoutingBias; recommendation: \"stay\" | \"delegate\" | \"insufficient_evidence\"; rationale: string; selfScore: number | null; scoreDelta: number | null; posture: string | null; confidence: \"fresh\" | \"stale\" | \"unknown\"; bestAlternative: Record<string, unknown> | null }>;",
         inputSchema: z.object({
           role: z.enum(ORCHESTRATION_ROLE_IDS),
           bias: z.enum(["capability", "balanced", "quota"]).optional(),
@@ -8291,7 +8364,7 @@ export function createScoutMcpServer(options: {
         namespace: "address",
         methodName: "list",
         methodDts:
-          "/** List local scoped A2A addresses from this host's store (local-only; never uses remote host credentials). */\n  list(): Promise<{ local: Array<{ agentId: string; workloadId: string; scope: AddressScope; posture: AddressPosture; cardVisibility: \"private\" | \"members\" | \"public\"; offlineQueue: \"hub\" | \"reject\"; canonicalUrl: string | null; workloadUrl: string | null; updatedAt: number }> }>;",
+          "/** List local scoped A2A addresses from this host's store (local-only; never uses remote host credentials). */\n  list(): Promise<{ local: Array<{ agentId: string; workloadId: string; scope: AddressScope; posture: AddressPosture; cardVisibility: \"private\" | \"members\" | \"public\"; offlineQueue: \"hub\" | \"reject\"; canonicalUrl: string | null; workloadUrl: string | null; updatedAt: string }> }>;",
         inputSchema: addressListQueryInputSchema,
         execute: async () => addressService.list(),
       },
@@ -8371,17 +8444,17 @@ export function createScoutMcpServer(options: {
       },
     },
     async ({ code, describe, timeoutMs }) => {
-      const hasCode = Boolean(code?.trim());
-      const hasDescribe = describe !== undefined;
+      const hasCodeParam = code !== undefined;
+      const hasDescribeParam = describe !== undefined;
 
-      if (hasCode === hasDescribe) {
-        const message = hasCode
+      if (hasCodeParam === hasDescribeParam) {
+        const message = hasCodeParam
           ? "Pass exactly one of `code` or `describe`, not both."
           : "Pass exactly one of `code` or `describe` (for example `describe: \"all\"` or `code: \"return (await scout.agents({ limit: 5 })).candidates;\"`).";
         const structuredContent = {
           ok: false,
           error: message,
-          field: hasCode ? "describe" : "code",
+          field: hasCodeParam ? "describe" : "code",
           retryable: false,
           truncated: false,
           logs: [] as string[],
@@ -8393,9 +8466,43 @@ export function createScoutMcpServer(options: {
         };
       }
 
-      const operations = buildScoutQueryOperations();
+      if (hasCodeParam && !code.trim()) {
+        const message = "`code` must be a non-empty JavaScript snippet.";
+        const structuredContent = {
+          ok: false,
+          error: message,
+          field: "code",
+          retryable: false,
+          truncated: false,
+          logs: [] as string[],
+        };
+        return {
+          isError: true,
+          content: createPlainTextContent(`scout_query error: ${message}`),
+          structuredContent,
+        };
+      }
 
-      if (hasDescribe) {
+      // Snapshot request-scoped ALS state synchronously before any worker callbacks run.
+      const sessionCwd = options.defaultCurrentDirectory;
+      const requestEnv: NodeJS.ProcessEnv = { ...env };
+      const brokerUrl = deps.resolveBrokerUrl();
+      const explicitAgentId = resolveExplicitQueryAgentId(requestEnv);
+      const explicitSessionId = resolveExplicitSessionId(requestEnv);
+      const resolvedSenderId = hasDescribeParam
+        ? (explicitAgentId ?? "")
+        : await resolveMcpSenderId(deps, undefined, sessionCwd, requestEnv);
+
+      const operations = buildScoutQueryOperations({
+        sessionCwd,
+        requestEnv,
+        brokerUrl,
+        explicitAgentId,
+        explicitSessionId,
+        resolvedSenderId,
+      });
+
+      if (hasDescribeParam) {
         const api = describeScoutQueryApi(describe, operations);
         return {
           content: createPlainTextContent(api),

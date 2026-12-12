@@ -13,6 +13,7 @@ import {
 import {
   listQuotaWatches,
   readA2AExposureStore,
+  registerQuotaWatch,
   upsertA2AExposurePolicy,
 } from "@openscout/runtime";
 import type { ProviderUsageReport } from "../cli/commands/providers.ts";
@@ -20,6 +21,7 @@ import type { ScoutFlightRecord } from "../lib/core/broker/service.ts";
 import type { AddressQueryServiceDeps } from "./address-service.ts";
 import { resolveLocalMcpProfile } from "./local-tool-profile.ts";
 import { createScoutMcpServer } from "./scout-mcp.ts";
+import { createSharedScoutTools } from "./shared-tools.ts";
 
 const NOW = Date.UTC(2026, 11, 12, 6, 0, 0);
 const tempDirs: string[] = [];
@@ -184,16 +186,25 @@ async function connectTestServer(options: {
   claudeRemaining?: number;
   codexRemaining?: number;
   sessionId?: string | null;
+  agentEnv?: string | null;
+  injectProviderIdentity?: boolean;
+  watchStorePath?: string;
   senderId?: string;
   flights?: ScoutFlightRecord[];
+  listFlightsImpl?: () => Promise<ScoutFlightRecord[]>;
+  getFlightImpl?: (flightId: string) => Promise<ScoutFlightRecord | null>;
+  searchAgentsDelayMs?: number;
   addressServiceDeps?: AddressQueryServiceDeps;
   onRefreshRequested?: () => void;
+  onMeshOverviewCalled?: () => void;
+  onCrewSummaryCalled?: () => void;
   onAskCalled?: () => void;
 } = {}) {
-  const watchStorePath = makeWatchStorePath();
+  const watchStorePath = options.watchStorePath ?? makeWatchStorePath();
   let claudeRem = options.claudeRemaining ?? 64;
   let codexRem = options.codexRemaining ?? 88;
   const senderId = options.senderId ?? "test-agent";
+  const agentEnv = options.agentEnv === undefined ? senderId : options.agentEnv;
   const sessionId = options.sessionId === undefined ? "sess-test-1" : options.sessionId;
   const flights = options.flights ?? [];
   const profileFilter = options.toolFilter ?? resolveLocalMcpProfile(options.profile ?? "query").includes;
@@ -204,6 +215,7 @@ async function connectTestServer(options: {
     env: {
       PATH: process.env.PATH,
       ...(sessionId ? { OPENSCOUT_SESSION_ID: sessionId } : {}),
+      ...(agentEnv ? { OPENSCOUT_AGENT: agentEnv } : {}),
       OPENSCOUT_HARNESS: "claude",
       OPENSCOUT_PROVIDER: "claude",
       OPENSCOUT_MCP_ENABLE_NOTIFICATIONS: "1",
@@ -212,28 +224,49 @@ async function connectTestServer(options: {
       resolveBrokerUrl: () => "http://127.0.0.1:43110",
       resolveSenderId: async () => senderId,
       getLocalNode: async () => ({ id: "node-local", name: "local", hostName: "local" }),
-      searchAgents: async () => [
-        {
-          id: "codex-reviewer",
-          agentId: "codex-reviewer",
-          label: "Codex Reviewer",
-          handle: "@codex-reviewer",
-          state: "idle",
-        } as any,
-      ],
+      loadMeshOverview: async () => {
+        options.onMeshOverviewCalled?.();
+        throw new Error("loadMeshOverview must never be called from scout_query");
+      },
+      loadCrewSummary: async () => {
+        options.onCrewSummaryCalled?.();
+        throw new Error("loadCrewSummary must never be called from scout_query");
+      },
+      searchAgents: async () => {
+        if (options.searchAgentsDelayMs) {
+          await new Promise((resolve) => setTimeout(resolve, options.searchAgentsDelayMs));
+        }
+        return [
+          {
+            id: "codex-reviewer",
+            agentId: "codex-reviewer",
+            label: "Codex Reviewer",
+            handle: "@codex-reviewer",
+            state: "idle",
+          } as any,
+        ];
+      },
       readSessionRadar: async () => makeRadar(),
-      getFlight: async (_brokerUrl, flightId) => flights.find((f) => f.id === flightId) ?? null,
-      listFlights: async () => flights,
+      getFlight: async (_brokerUrl, flightId) =>
+        options.getFlightImpl
+          ? options.getFlightImpl(flightId)
+          : flights.find((f) => f.id === flightId) ?? null,
+      listFlights: async () =>
+        options.listFlightsImpl ? options.listFlightsImpl() : flights,
       readProviderUsage: async (readOpts) => {
         if (readOpts.refresh) options.onRefreshRequested?.();
         return makeUsageReport(claudeRem, codexRem);
       },
       providerQuotaWatchStorePath: watchStorePath,
-      providerExecutionIdentity: {
-        sessionId,
-        harness: "claude",
-        providerId: "claude",
-      },
+      ...(options.injectProviderIdentity === false
+        ? {}
+        : {
+          providerExecutionIdentity: {
+            sessionId,
+            harness: "claude",
+            providerId: "claude",
+          },
+        }),
       providerNow: () => NOW,
       addressServiceDeps: options.addressServiceDeps,
       scoutAskHandler: async () => {
@@ -352,7 +385,7 @@ describe("providers and scout_query MCP tools", () => {
     }
   });
 
-  test("scout_query enforces exact XOR of code vs describe and maintains describe/binding parity under toolFilter", async () => {
+  test("scout_query enforces strict XOR (including whitespace code) and maintains describe/binding parity under toolFilter", async () => {
     const harness = await connectTestServer({
       toolFilter: (name) => name === "scout_query" || name === "whoami",
     });
@@ -369,7 +402,20 @@ describe("providers and scout_query MCP tools", () => {
       expect(both.isError).toBe(true);
       expect((both.structuredContent as { field?: string }).field).toBe("describe");
 
-      // Filtered describe only advertises bound operations (whoami + address.*), never omitted providers/agents/ask.
+      const whitespaceBoth = await harness.client.callTool({
+        name: "scout_query",
+        arguments: { describe: "core", code: "   " },
+      });
+      expect(whitespaceBoth.isError).toBe(true);
+      expect((whitespaceBoth.structuredContent as { field?: string }).field).toBe("describe");
+
+      const blankCode = await harness.client.callTool({
+        name: "scout_query",
+        arguments: { code: "   \n\t " },
+      });
+      expect(blankCode.isError).toBe(true);
+      expect((blankCode.structuredContent as { field?: string }).field).toBe("code");
+
       const described = await harness.client.callTool({
         name: "scout_query",
         arguments: { describe: "all" },
@@ -385,7 +431,6 @@ describe("providers and scout_query MCP tools", () => {
       expect(data.api).not.toContain("providers:");
       expect(data.api).not.toContain("ask(");
 
-      // Runtime bindings match describe: omitted operations are not callable.
       const probe = await harness.client.callTool({
         name: "scout_query",
         arguments: {
@@ -413,24 +458,62 @@ describe("providers and scout_query MCP tools", () => {
     }
   });
 
-  test("scout_query providers.snapshot and providers.advise are strictly pure (no watch eval, no writes, no refresh, no cross-session leak)", async () => {
+  test("scout_query agents and whoami return local candidates without triggering mesh or crew remote lookups", async () => {
+    let meshCalls = 0;
+    let crewCalls = 0;
+    const harness = await connectTestServer({
+      profile: "query",
+      onMeshOverviewCalled: () => { meshCalls += 1; },
+      onCrewSummaryCalled: () => { crewCalls += 1; },
+    });
+    try {
+      const res = await harness.client.callTool({
+        name: "scout_query",
+        arguments: {
+          code: `
+            const me = await scout.whoami();
+            const found = await scout.agents({ query: "codex", limit: 5 });
+            return { me, found };
+          `,
+        },
+      });
+      expect(res.isError).not.toBe(true);
+      expect(meshCalls).toBe(0);
+      expect(crewCalls).toBe(0);
+      const val = (res.structuredContent as {
+        value: {
+          me: { defaultSenderId: string; explicitAgentId: string | null; explicitSessionId: string | null };
+          found: { total: number; candidates: Array<{ agentId: string }> };
+        };
+      }).value;
+      expect(val.me.defaultSenderId).toBe("test-agent");
+      expect(val.me.explicitAgentId).toBe("test-agent");
+      expect(val.me.explicitSessionId).toBe("sess-test-1");
+      expect(val.found.total).toBe(1);
+      expect(val.found.candidates[0]?.agentId).toBe("codex-reviewer");
+    } finally {
+      await harness.close();
+    }
+  });
+
+  test("scout_query providers.snapshot and advise are strictly pure and never fall back to OPENSCOUT_AGENT watches", async () => {
     let refreshCalls = 0;
+    const watchStorePath = makeWatchStorePath();
     const harness = await connectTestServer({
       profile: "query",
       claudeRemaining: 40,
       codexRemaining: 90,
+      watchStorePath,
       onRefreshRequested: () => { refreshCalls += 1; },
     });
     try {
-      // Arm a watch at <= 25% via the typed providers tool while balance is 40%.
       const armed = await harness.client.callTool({
         name: "providers",
         arguments: { watch: { remainingBelow: 25, note: "Notify when low" } },
       });
       expect((armed.structuredContent as { watch: { watch: { status: string } } }).watch.watch.status).toBe("active");
-      const beforeStoreBytes = readFileSync(harness.watchStorePath, "utf8");
+      const beforeStoreBytes = readFileSync(watchStorePath, "utf8");
 
-      // Now drop balance below threshold (10%) and call scout_query providers.snapshot + advise.
       harness.setBalances(10, 90);
       const queried = await harness.client.callTool({
         name: "scout_query",
@@ -439,10 +522,12 @@ describe("providers and scout_query MCP tools", () => {
             const snap = await scout.providers.snapshot();
             const adv = await scout.providers.advise({ role: "code_review", bias: "balanced" });
             return {
+              generatedAtType: typeof snap.generatedAt,
               posture: snap.self.posture,
               watchCount: snap.watches.length,
               watchStatus: snap.watches[0]?.status,
               recommendation: adv.recommendation,
+              confidenceType: typeof adv.confidence,
               hasWatchFn: typeof scout.providers.watch === "function",
               hasUnwatchFn: typeof scout.providers.unwatch === "function",
             };
@@ -451,6 +536,8 @@ describe("providers and scout_query MCP tools", () => {
       });
       expect(queried.isError).not.toBe(true);
       const value = (queried.structuredContent as { value: Record<string, unknown> }).value;
+      expect(value.generatedAtType).toBe("number");
+      expect(value.confidenceType).toBe("string");
       expect(value.posture).toBe("conserve");
       expect(value.watchCount).toBe(1);
       expect(value.watchStatus).toBe("active");
@@ -459,10 +546,9 @@ describe("providers and scout_query MCP tools", () => {
       expect(value.hasUnwatchFn).toBe(false);
       expect(refreshCalls).toBe(0);
 
-      // Watch store on disk must be byte-for-byte unchanged and watch must still be active.
-      expect(readFileSync(harness.watchStorePath, "utf8")).toBe(beforeStoreBytes);
+      expect(readFileSync(watchStorePath, "utf8")).toBe(beforeStoreBytes);
       const remaining = listQuotaWatches({
-        filePath: harness.watchStorePath,
+        filePath: watchStorePath,
         ownerSessionId: "sess-test-1",
         activeOnly: true,
         now: NOW,
@@ -473,21 +559,70 @@ describe("providers and scout_query MCP tools", () => {
       await harness.close();
     }
 
-    // Missing sessionId must return zero watches (no cross-session fallback).
-    const noSession = await connectTestServer({ profile: "query", sessionId: null });
+    // Seed an agent-keyed watch and a foreign-session watch in the SAME store, then query with
+    // OPENSCOUT_AGENT="agent-only" and NO sessionId (and no injected providerExecutionIdentity).
+    const seededStore = makeWatchStorePath();
+    const pool = {
+      poolId: "app:claude",
+      providerId: "claude",
+      routingProviderId: "claude",
+      label: "Claude",
+      plan: "Max",
+      accountId: null,
+      endpointId: null,
+      harness: "claude",
+      windows: [{
+        label: "5h",
+        usedPercent: 30,
+        percentRemaining: 70,
+        windowMs: 5 * 3600_000,
+        resetAt: NOW + 3 * 3600_000,
+        resetIn: "in 3h",
+        freshness: { ageMs: 10_000, label: "10s ago" },
+      }],
+    };
+    await registerQuotaWatch({
+      ownerSessionId: "agent-only",
+      pool,
+      pools: [pool],
+      identity: { sessionId: "agent-only", harness: "claude", providerId: "claude" },
+      remainingBelow: 20,
+      note: "Seeded by agent name",
+      now: NOW,
+      filePath: seededStore,
+    });
+    await registerQuotaWatch({
+      ownerSessionId: "foreign-session",
+      pool,
+      pools: [pool],
+      identity: { sessionId: "foreign-session", harness: "claude", providerId: "claude" },
+      remainingBelow: 20,
+      note: "Foreign session watch",
+      now: NOW,
+      filePath: seededStore,
+    });
+
+    const agentOnly = await connectTestServer({
+      profile: "query",
+      sessionId: null,
+      agentEnv: "agent-only",
+      senderId: "agent-only",
+      injectProviderIdentity: false,
+      watchStorePath: seededStore,
+    });
     try {
-      const res = await noSession.client.callTool({
+      const res = await agentOnly.client.callTool({
         name: "scout_query",
         arguments: { code: "return (await scout.providers.snapshot()).watches;" },
       });
       expect(res.isError).not.toBe(true);
       expect((res.structuredContent as { value: unknown[] }).value).toEqual([]);
     } finally {
-      await noSession.close();
+      await agentOnly.close();
     }
   });
 
-  test("scout_query enforces local metadata only for sessions and caller-owned metadata only for flights", async () => {
+  test("scout_query enforces local metadata only for sessions, positive requester ownership for flights, and propagates broker errors", async () => {
     const flights: ScoutFlightRecord[] = [
       {
         id: "flt-own-1",
@@ -499,6 +634,16 @@ describe("providers and scout_query MCP tools", () => {
         summary: "SECRET OWN SUMMARY BODY",
         output: "SECRET OWN OUTPUT BODY",
         labels: ["review"],
+      },
+      {
+        id: "flt-target-only",
+        invocationId: "inv-target-only",
+        requesterId: "someone-else",
+        targetAgentId: "test-agent",
+        state: "running",
+        startedAt: NOW - 8_000,
+        summary: "SECRET TARGET ONLY SUMMARY",
+        output: "SECRET TARGET ONLY OUTPUT",
       },
       {
         id: "flt-other-1",
@@ -519,37 +664,159 @@ describe("providers and scout_query MCP tools", () => {
           code: `
             const sessions = await scout.sessions({ activeOnly: true });
             const myFlights = await scout.flights();
+            const targetOnlyFlight = await scout.flights({ flightId: "flt-target-only" });
             const foreignFlight = await scout.flights({ flightId: "flt-other-1" });
-            return { sessions, myFlights, foreignFlight };
+            return { sessions, myFlights, targetOnlyFlight, foreignFlight };
           `,
         },
       });
       expect(res.isError).not.toBe(true);
       const raw = JSON.stringify(res.structuredContent);
-      // Untrusted transcript/headline/summary/output bodies must never appear.
       expect(raw).not.toContain("SECRET UNTRUSTED");
       expect(raw).not.toContain("SECRET BLOCKER");
       expect(raw).not.toContain("SECRET OWN SUMMARY");
       expect(raw).not.toContain("SECRET OWN OUTPUT");
+      expect(raw).not.toContain("flt-target-only");
       expect(raw).not.toContain("flt-other-1");
 
       const val = (res.structuredContent as {
         value: {
           sessions: { sessions: Array<{ nativeSessionId: string; linkedAgentIds: string[] }> };
           myFlights: { flights: Array<{ id: string; state: string }> };
+          targetOnlyFlight: { flights: unknown[] };
           foreignFlight: { flights: unknown[] };
         };
       }).value;
       expect(val.sessions.sessions[0]?.nativeSessionId).toBe("codex-thread-1");
       expect(val.sessions.sessions[0]?.linkedAgentIds).toEqual(["codex-reviewer"]);
       expect(val.myFlights.flights.map((f) => f.id)).toEqual(["flt-own-1"]);
+      expect(val.targetOnlyFlight.flights).toEqual([]);
       expect(val.foreignFlight.flights).toEqual([]);
     } finally {
       await harness.close();
     }
+
+    // Shared-project caller with no explicit agent/session identity fails closed (returns empty).
+    const unattributed = await connectTestServer({
+      profile: "query",
+      sessionId: null,
+      agentEnv: null,
+      senderId: "test-agent",
+      flights,
+    });
+    try {
+      const res = await unattributed.client.callTool({
+        name: "scout_query",
+        arguments: { code: "return await scout.flights();" },
+      });
+      expect(res.isError).not.toBe(true);
+      expect((res.structuredContent as { value: { ownerId: string | null; totalMatched: number; truncated: boolean; flights: unknown[] } }).value).toEqual({
+        ownerId: null,
+        totalMatched: 0,
+        truncated: false,
+        flights: [],
+      });
+    } finally {
+      await unattributed.close();
+    }
+
+    // Broker unavailability propagates as a retryable operation error instead of empty list.
+    const downBroker = await connectTestServer({
+      profile: "query",
+      senderId: "test-agent",
+      listFlightsImpl: async () => { throw new Error("ECONNREFUSED 127.0.0.1:43110"); },
+    });
+    try {
+      const res = await downBroker.client.callTool({
+        name: "scout_query",
+        arguments: { code: "return await scout.flights();" },
+      });
+      expect(res.isError).toBe(true);
+      expect(res.structuredContent).toMatchObject({
+        ok: false,
+        operation: "flights",
+        retryable: true,
+        truncated: false,
+      });
+    } finally {
+      await downBroker.close();
+    }
   });
 
-  test("scout_query address helpers are local-only, return structured diffs without cliCommand, and require explicit grant actions", async () => {
+  test("shared MCP connections preserve per-client identity inside scout_query worker callbacks", async () => {
+    const shared = createSharedScoutTools(
+      {
+        PATH: process.env.PATH,
+        HOME: process.env.HOME,
+        OPENSCOUT_AGENT: "base-agent",
+        OPENSCOUT_SESSION_ID: "sess-base",
+      },
+      resolveLocalMcpProfile("query"),
+    );
+
+    const makeScope = () => ({
+      notify: async () => {},
+      lifetime: new AbortController().signal,
+      flights: new Set<string>(),
+    });
+
+    const serverOne = shared.connect({
+      currentDirectory: "/tmp/client-one",
+      scope: makeScope(),
+      env: {
+        PATH: process.env.PATH,
+        HOME: process.env.HOME,
+        OPENSCOUT_AGENT: "client-one",
+        OPENSCOUT_SESSION_ID: "sess-one",
+      },
+    });
+    const serverTwo = shared.connect({
+      currentDirectory: "/tmp/client-two",
+      scope: makeScope(),
+      env: {
+        PATH: process.env.PATH,
+        HOME: process.env.HOME,
+        OPENSCOUT_AGENT: "client-two",
+        OPENSCOUT_SESSION_ID: "sess-two",
+      },
+    });
+
+    const clientOne = new Client({ name: "shared-one", version: "1.0.0" });
+    const clientTwo = new Client({ name: "shared-two", version: "1.0.0" });
+    const [c1, s1] = InMemoryTransport.createLinkedPair();
+    const [c2, s2] = InMemoryTransport.createLinkedPair();
+    await Promise.all([
+      serverOne.connect(s1),
+      clientOne.connect(c1),
+      serverTwo.connect(s2),
+      clientTwo.connect(c2),
+    ]);
+
+    try {
+      const [resOne, resTwo] = await Promise.all([
+        clientOne.callTool({ name: "scout_query", arguments: { code: "return await scout.whoami();" } }),
+        clientTwo.callTool({ name: "scout_query", arguments: { code: "return await scout.whoami();" } }),
+      ]);
+      expect(resOne.isError).not.toBe(true);
+      expect(resTwo.isError).not.toBe(true);
+      const valOne = (resOne.structuredContent as { value: Record<string, unknown> }).value;
+      const valTwo = (resTwo.structuredContent as { value: Record<string, unknown> }).value;
+
+      expect(valOne.defaultSenderId).toBe("client-one");
+      expect(valOne.explicitAgentId).toBe("client-one");
+      expect(valOne.explicitSessionId).toBe("sess-one");
+      expect(valOne.currentDirectory).toBe("/tmp/client-one");
+
+      expect(valTwo.defaultSenderId).toBe("client-two");
+      expect(valTwo.explicitAgentId).toBe("client-two");
+      expect(valTwo.explicitSessionId).toBe("sess-two");
+      expect(valTwo.currentDirectory).toBe("/tmp/client-two");
+    } finally {
+      await Promise.all([clientOne.close(), clientTwo.close(), serverOne.close(), serverTwo.close()]);
+    }
+  });
+
+  test("scout_query address helpers are local-only, return structured diffs without cliCommand, match describe types, and require explicit grant actions", async () => {
     const storeDir = makeTempDir();
     const storeOptions = { supportDirectory: storeDir };
     upsertA2AExposurePolicy(
@@ -590,6 +857,7 @@ describe("providers and scout_query MCP tools", () => {
             const unlistPreview = await scout.address.previewUnlist({ target: "vox" });
             return {
               listed,
+              updatedAtType: typeof listed.local[0]?.updatedAt,
               setPreview,
               grantPreview,
               unlistPreview,
@@ -601,7 +869,8 @@ describe("providers and scout_query MCP tools", () => {
       expect(result.isError).not.toBe(true);
       const val = (result.structuredContent as {
         value: {
-          listed: { local: Array<{ canonicalUrl: string | null }> };
+          listed: { local: Array<{ canonicalUrl: string | null; updatedAt: string }> };
+          updatedAtType: string;
           setPreview: Record<string, unknown>;
           grantPreview: Record<string, unknown>;
           unlistPreview: Record<string, unknown>;
@@ -610,6 +879,7 @@ describe("providers and scout_query MCP tools", () => {
       }).value;
 
       expect(val.hasTeams).toBe(false);
+      expect(val.updatedAtType).toBe("string");
       expect(val.listed.local[0]?.canonicalUrl).toBe("https://a2a.openscout.app/t/core/vox");
       expect(val.setPreview.dryRun).toBe(true);
       expect(val.setPreview.requiresApproval).toBe(true);
@@ -618,10 +888,8 @@ describe("providers and scout_query MCP tools", () => {
       expect(val.grantPreview.cliCommand).toBeUndefined();
       expect(val.unlistPreview.cliCommand).toBeUndefined();
 
-      // Store must remain completely unchanged.
       expect(Object.keys(readA2AExposureStore(storeOptions))).toEqual(["vox"]);
 
-      // Omitted grant actions must be rejected (no silent default to all 3 actions).
       const missingActions = await harness.client.callTool({
         name: "scout_query",
         arguments: {
@@ -638,8 +906,8 @@ describe("providers and scout_query MCP tools", () => {
     }
   });
 
-  test("scout_query rejects unknown and hidden options and distinguishes return truncation from empty results", async () => {
-    const harness = await connectTestServer({ profile: "query" });
+  test("scout_query rejects unknown/hidden options and classifies timeouts, truncation, and ordinary errors explicitly", async () => {
+    const harness = await connectTestServer({ profile: "query", searchAgentsDelayMs: 1_500 });
     try {
       const cases = [
         { code: `return await scout.whoami({ senderId: "other" });`, op: "whoami", field: "senderId" },
@@ -663,14 +931,29 @@ describe("providers and scout_query MCP tools", () => {
       expect(empty.isError).not.toBe(true);
       expect(empty.structuredContent).toMatchObject({ ok: true, value: [], truncated: false });
 
-      // Oversized return (> 64 KiB): ok=false, truncated=true.
+      // Ordinary error mentioning "65536" must NOT be misclassified as truncated.
+      const ordinary = await harness.client.callTool({
+        name: "scout_query",
+        arguments: { code: `throw new Error("port 65536 out of range");` },
+      });
+      expect(ordinary.isError).toBe(true);
+      expect(ordinary.structuredContent).toMatchObject({ ok: false, truncated: false, retryable: false });
+
+      // Real 1s sandbox timeout sets retryable=true, truncated=false.
+      const timedOut = await harness.client.callTool({
+        name: "scout_query",
+        arguments: { code: `return await scout.agents({ query: "codex" });`, timeoutMs: 1_000 },
+      });
+      expect(timedOut.isError).toBe(true);
+      expect(timedOut.structuredContent).toMatchObject({ ok: false, retryable: true, truncated: false });
+
+      // Oversized return (> 64 KiB): ok=false, truncated=true, retryable=false.
       const huge = await harness.client.callTool({
         name: "scout_query",
         arguments: { code: `return "x".repeat(70000);` },
       });
       expect(huge.isError).toBe(true);
-      expect((huge.structuredContent as { truncated: boolean; retryable: boolean }).truncated).toBe(true);
-      expect((huge.structuredContent as { retryable: boolean }).retryable).toBe(false);
+      expect(huge.structuredContent).toMatchObject({ ok: false, truncated: true, retryable: false });
     } finally {
       await harness.close();
     }

@@ -2,6 +2,7 @@ import { z, ZodError } from "zod";
 import {
   DEFAULT_SANDBOX_RETURN_BYTES,
   runSandboxedFunction,
+  type SandboxFailureReason,
   type SandboxFunction,
 } from "@openscout/runtime";
 import { A2A_GRANT_ACTIONS, ORCHESTRATION_ROLE_IDS } from "@openscout/protocol";
@@ -52,6 +53,18 @@ const SECTION_TYPE_DEFS: Record<ScoutQueryOperationSection, string> = {
   ].join("\n"),
 };
 
+export class ScoutQueryOperationError extends Error {
+  readonly retryable: boolean;
+  readonly field?: string;
+
+  constructor(message: string, options: { retryable?: boolean; field?: string } = {}) {
+    super(message);
+    this.name = "ScoutQueryOperationError";
+    this.retryable = Boolean(options.retryable);
+    this.field = options.field;
+  }
+}
+
 function encodeOperationError(payload: {
   operation: string;
   field?: string;
@@ -61,13 +74,26 @@ function encodeOperationError(payload: {
   return new Error(`${QUERY_ERROR_PREFIX}${JSON.stringify(payload)}`);
 }
 
-function decodeOperationError(raw: string): {
+function decodeOperationError(
+  raw: string,
+  failureReason?: SandboxFailureReason,
+): {
   error: string;
   operation?: string;
   field?: string;
   retryable: boolean;
   truncated: boolean;
 } {
+  if (failureReason === "return_too_large") {
+    return { error: raw, retryable: false, truncated: true };
+  }
+  if (failureReason === "timeout") {
+    return { error: raw, retryable: true, truncated: false };
+  }
+  if (failureReason === "slice" || failureReason === "non_serializable" || failureReason === "sandbox_error") {
+    return { error: raw, retryable: false, truncated: false };
+  }
+
   const markerIndex = raw.indexOf(QUERY_ERROR_PREFIX);
   if (markerIndex !== -1) {
     const jsonSlice = raw.slice(markerIndex + QUERY_ERROR_PREFIX.length).trim();
@@ -87,17 +113,14 @@ function decodeOperationError(raw: string): {
         truncated: false,
       };
     } catch {
-      // Fall through to raw message classification.
+      // Fall through to non-retryable, non-truncated error.
     }
   }
 
-  const lower = raw.toLowerCase();
-  const truncated = lower.includes("return value exceeds") || lower.includes("maxreturnbytes") || lower.includes("65536");
-  const timedOut = lower.includes("timed out") || lower.includes("timeout");
   return {
     error: raw,
-    retryable: timedOut,
-    truncated,
+    retryable: false,
+    truncated: false,
   };
 }
 
@@ -149,9 +172,12 @@ export function buildScoutQueryBindings(
         return await op.execute(parsed.data);
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
+        const retryable = error instanceof ScoutQueryOperationError ? error.retryable : false;
+        const field = error instanceof ScoutQueryOperationError ? error.field : undefined;
         throw encodeOperationError({
           operation: op.id,
-          retryable: false,
+          ...(field ? { field } : {}),
+          retryable,
           message,
         });
       }
@@ -262,7 +288,7 @@ export async function runScoutQuery(input: {
   });
 
   if (!run.ok) {
-    const decoded = decodeOperationError(run.error ?? "scout_query failed");
+    const decoded = decodeOperationError(run.error ?? "scout_query failed", run.failureReason);
     return {
       ok: false,
       error: decoded.error,

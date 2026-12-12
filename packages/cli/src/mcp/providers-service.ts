@@ -164,6 +164,20 @@ export async function resolveExecutionIdentity(
   };
 }
 
+/**
+ * Resolve an explicit session/thread identifier only — never falls back to
+ * OPENSCOUT_AGENT, so an agent without an active session never reads watches
+ * keyed by agent name.
+ */
+export function resolveExplicitSessionId(env: NodeJS.ProcessEnv): string | null {
+  return (
+    env.OPENSCOUT_SESSION_ID?.trim()
+    || env.CLAUDE_SESSION_ID?.trim()
+    || env.CODEX_THREAD_ID?.trim()
+    || null
+  );
+}
+
 export type PureProvidersSnapshotDeps = {
   env: NodeJS.ProcessEnv;
   readUsage: (options: { refresh?: boolean }) => Promise<ProviderUsageReport>;
@@ -175,21 +189,27 @@ export type PureProvidersSnapshotDeps = {
 /**
  * Pure read-only snapshot of provider quota balance, peer headroom, and active
  * session-scoped watches. Never refreshes provider telemetry, never evaluates
- * or mutates watches, never fires notifications, and never falls back to other
- * sessions' watches when the caller has no sessionId.
+ * or mutates watches, never fires notifications, and never falls back to agent
+ * name or other sessions' watches when the caller has no explicit sessionId.
  */
 export async function readProvidersSnapshot(
   deps: PureProvidersSnapshotDeps,
 ): Promise<ProvidersStatusSnapshot> {
   const now = deps.now ?? Date.now();
-  const identity = deps.identity ?? await resolveExecutionIdentity(deps.env);
+  const baseIdentity = deps.identity ?? await resolveExecutionIdentity(deps.env);
+  const explicitSessionId = deps.identity !== undefined
+    ? (deps.identity.sessionId?.trim() || null)
+    : resolveExplicitSessionId(deps.env);
+  const identity: ProviderExecutionIdentity = {
+    ...baseIdentity,
+    sessionId: explicitSessionId,
+  };
   const report = await deps.readUsage({ refresh: false });
   const pools = providerPoolsFromUsageReport(report);
-  const sessionId = identity.sessionId?.trim() || null;
-  const activeWatches = sessionId
+  const activeWatches = explicitSessionId
     ? listQuotaWatches({
       filePath: deps.watchStorePath,
-      ownerSessionId: sessionId,
+      ownerSessionId: explicitSessionId,
       activeOnly: true,
       now,
     })
