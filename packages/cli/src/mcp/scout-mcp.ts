@@ -8622,7 +8622,6 @@ export function createScoutMcpServer(options: {
             operations: operations
               .filter((op) => describe === "all" || op.section === describe)
               .map((op) => op.id),
-            api,
           },
         };
       }

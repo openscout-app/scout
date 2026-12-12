@@ -8,7 +8,7 @@ import { createScoutCommandContext } from "../context.ts";
 import { scoutCommandHelp } from "../command-help.ts";
 import { shouldEnsureBrokerUptodateForCommand } from "../uptodate.ts";
 import { loadScoutCommandHandler } from "./index.ts";
-import { parseWorktreeCommandOptions } from "./worktree.ts";
+import { parseWorktreeCommandOptions, renderWorktreeCommandHelp } from "./worktree.ts";
 
 test("parses worktree options and rejects invalid invocations", () => {
   expect(parseWorktreeCommandOptions(["list"], "/work")).toEqual({
@@ -31,6 +31,7 @@ test("registers worktree help and never requests a broker restart", () => {
   expect(scoutCommandHelp(["worktree", "gc"], "test")).toMatchObject({
     flags: expect.arrayContaining([{ name: "--dry-run", takesValue: false }, { name: "--base", takesValue: true }]),
   });
+  expect(renderWorktreeCommandHelp()).toContain("git branch -d");
   expect(shouldEnsureBrokerUptodateForCommand("worktree", ["gc"])).toBe(false);
 });
 

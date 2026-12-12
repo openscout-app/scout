@@ -449,15 +449,20 @@ describe("providers and scout_query MCP tools", () => {
         arguments: { describe: "all" },
       });
       expect(described.isError).not.toBe(true);
-      const data = described.structuredContent as { api: string; operations: string[] };
+      const data = described.structuredContent as { ok: boolean; mode: string; section: string; operations: string[]; api?: string };
+      const apiText = (described.content as Array<{ type: string; text: string }>)[0]?.text ?? "";
+      expect(data.ok).toBe(true);
+      expect(data.mode).toBe("describe");
+      expect(data.section).toBe("all");
+      expect(data.api).toBeUndefined();
       expect(data.operations).toContain("whoami");
       expect(data.operations).toContain("address.list");
       expect(data.operations).not.toContain("agents");
       expect(data.operations).not.toContain("providers.snapshot");
-      expect(data.api).toContain("whoami()");
-      expect(data.api).not.toContain("agents(");
-      expect(data.api).not.toContain("providers:");
-      expect(data.api).not.toContain("ask(");
+      expect(apiText).toContain("whoami()");
+      expect(apiText).not.toContain("agents(");
+      expect(apiText).not.toContain("providers:");
+      expect(apiText).not.toContain("ask(");
 
       const probe = await harness.client.callTool({
         name: "scout_query",

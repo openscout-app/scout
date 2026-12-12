@@ -90,8 +90,19 @@ describe("runtime read consumers without web", () => {
       await expect(runSessionCommand(context, ["touched", ...tuple])).rejects.toThrow(`HTTP ${status} session_materials_identity_unverified`); expect(lines).toEqual([]); expect(paths).toHaveLength(1);
     }, () => Response.json({ error: "session_materials_identity_unverified" }, { status }));
   });
-  test("unknown worktree or unavailable diff remains a failure", async () => {
-    await fixture(async ({ context, lines }) => { await expect(runDiffCommand(context, ["worktree"])).rejects.toThrow("HTTP 503 repo_diff_unavailable"); expect(lines).toEqual([]); }, () => Response.json({ error: "repo_diff_unavailable" }, { status: 503 }));
+  test("unknown worktree or unavailable diff remains a failure with actionable hint", async () => {
+    await fixture(async ({ context, lines }) => {
+      await expect(runDiffCommand(context, ["worktree"])).rejects.toThrow("HTTP 503 repo_diff_unavailable");
+      await expect(runDiffCommand(context, ["worktree"])).rejects.toThrow("git status");
+      expect(lines).toEqual([]);
+    }, () => Response.json({ error: "repo_diff_unavailable" }, { status: 503 }));
+  });
+  test("diff respects -- separator so literal paths starting with - do not trigger help", async () => {
+    await fixture(async ({ context, paths }) => {
+      await runDiffCommand(context, ["worktree", "--", "--help"]);
+      expect(paths).toHaveLength(1);
+      expect(paths[0]!.searchParams.get("path")).toContain("--help");
+    }, () => Response.json({ worktreePath: "/repo/--help", layers: [] }));
   });
   test("an explicit unavailable broker never falls back to a local data source", async () => {
     const context = createScoutCommandContext({ env: { OPENSCOUT_BROKER_URL: "http://127.0.0.1:1" }, stdout() {} });

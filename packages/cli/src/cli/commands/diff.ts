@@ -2,6 +2,7 @@ import { resolve } from "node:path";
 
 import type { ScoutCommandContext } from "../context.ts";
 import { ScoutCliError } from "../errors.ts";
+import { hasHelpFlagBeforeSeparator } from "../help-flag.ts";
 import { readScoutRuntimeJson, parseObservedSessionSelector, readObservedSessionMaterials } from "../runtime-read.ts";
 
 type DiffLayer = {
@@ -53,31 +54,38 @@ export async function runDiffCommand(context: ScoutCommandContext, args: string[
 }
 
 async function runWorktreeDiff(context: ScoutCommandContext, args: string[]): Promise<void> {
+  if (hasHelpFlagBeforeSeparator(args)) {
+    context.output.writeText(DIFF_HELP);
+    return;
+  }
   let targetPath: string | undefined;
   const files: string[] = [];
   let raw = false;
+  let literal = false;
 
   for (let index = 0; index < args.length; index += 1) {
     const arg = args[index] ?? "";
-    if (arg === "--help" || arg === "-h") {
-      context.output.writeText(DIFF_HELP);
-      return;
-    }
-    if (arg === "--raw") {
-      raw = true;
+    if (!literal && arg === "--") {
+      literal = true;
       continue;
     }
-    if (arg === "--file") {
-      const value = args[++index];
-      if (!value) throw new ScoutCliError("--file needs a path");
-      files.push(value);
-      continue;
+    if (!literal) {
+      if (arg === "--raw") {
+        raw = true;
+        continue;
+      }
+      if (arg === "--file") {
+        const value = args[++index];
+        if (!value) throw new ScoutCliError("--file needs a path");
+        files.push(value);
+        continue;
+      }
+      if (arg.startsWith("--file=")) {
+        files.push(arg.slice("--file=".length));
+        continue;
+      }
+      if (arg.startsWith("--")) throw new ScoutCliError(`unknown option for diff worktree: ${arg}`);
     }
-    if (arg.startsWith("--file=")) {
-      files.push(arg.slice("--file=".length));
-      continue;
-    }
-    if (arg.startsWith("--")) throw new ScoutCliError(`unknown option for diff worktree: ${arg}`);
     if (targetPath) throw new ScoutCliError(`unexpected extra path: ${arg}`);
     targetPath = arg;
   }
@@ -90,33 +98,41 @@ async function runWorktreeDiff(context: ScoutCommandContext, args: string[]): Pr
 }
 
 async function runSessionDiff(context: ScoutCommandContext, args: string[]): Promise<void> {
+  if (hasHelpFlagBeforeSeparator(args)) {
+    context.output.writeText(DIFF_HELP);
+    return;
+  }
   const selector: string[] = [];
   let include: "changed" | "all" = "changed";
   let raw = false;
+  let literal = false;
 
   for (let index = 0; index < args.length; index += 1) {
     const arg = args[index] ?? "";
-    if (arg === "--help" || arg === "-h") {
-      context.output.writeText(DIFF_HELP);
-      return;
-    }
-    if (arg === "--raw") {
-      raw = true;
+    if (!literal && arg === "--") {
+      literal = true;
+      selector.push(arg);
       continue;
     }
-    if (arg === "--all" || arg === "--touched") {
-      include = "all";
-      continue;
-    }
-    if (arg === "--changed") {
-      include = "changed";
-      continue;
-    }
-    if (arg === "--node" || arg === "--harness") {
-      const value = args[++index];
-      if (!value || value.startsWith("--")) throw new ScoutCliError(`${arg} needs a value`);
-      selector.push(arg, value);
-      continue;
+    if (!literal) {
+      if (arg === "--raw") {
+        raw = true;
+        continue;
+      }
+      if (arg === "--all" || arg === "--touched") {
+        include = "all";
+        continue;
+      }
+      if (arg === "--changed") {
+        include = "changed";
+        continue;
+      }
+      if (arg === "--node" || arg === "--harness") {
+        const value = args[++index];
+        if (!value || value.startsWith("--")) throw new ScoutCliError(`${arg} needs a value`);
+        selector.push(arg, value);
+        continue;
+      }
     }
     selector.push(arg);
   }
