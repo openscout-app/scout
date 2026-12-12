@@ -11,6 +11,7 @@ import { homedir } from "node:os";
 import { basename, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
+import { isCodexGuardianReview } from "@openscout/agent-sessions/adapters/codex/topology";
 import type { AgentHarness } from "@openscout/protocol";
 
 import { expandHomePath } from "./tool-resolution.js";
@@ -162,6 +163,7 @@ function extractCodexMeta(path: string): { ids: string[]; cwd?: string } {
     const type = stringField(record, "type");
     const payload = (record as { payload?: unknown }).payload;
     if (type === "session_meta" || type === "session_start") {
+      if (isCodexGuardianReview(payload)) return { ids: [] };
       for (const key of ["id", "session_id", "sessionId", "thread_id", "threadId"] as const) {
         const id = stringField(payload, key) ?? stringField(record, key);
         if (id) ids.add(id);

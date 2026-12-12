@@ -114,6 +114,15 @@ describe("locateHarnessSession", () => {
     expect(result.session.path).toBe(path);
   });
 
+  test("does not offer a Guardian rollout as a resumable Codex session by filename", () => {
+    const codexSessionsRoot = makeRoot("codex-review");
+    const nativeSessionId = "019fbee7-2a7f-7eb0-84bf-da22717c74d0";
+    const payload = { id: nativeSessionId, cwd: "/repo", thread_source: "guardian_review" };
+    writeFileSync(join(codexSessionsRoot, `rollout-${nativeSessionId}.jsonl`), JSON.stringify({ type: "session_meta", payload }) + "\n");
+    expect(locateHarnessSession({ harness: "codex", nativeSessionId, codexSessionsRoot }))
+      .toMatchObject({ ok: false, reason: "session_unknown" });
+  });
+
   test("fails closed on cwd conflict", () => {
     const codexRoot = makeRoot("codex-cwd");
     const day = join(codexRoot, "2026", "08", "03");
