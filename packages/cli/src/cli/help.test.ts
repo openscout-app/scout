@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 
+import { runScoutDiscovery } from "./discovery.ts";
 import { renderScoutHelp } from "./help.ts";
 
 describe("renderScoutHelp", () => {
@@ -90,4 +91,43 @@ test("grouped detail help includes work swarms and every primary command", () =>
     expect(detail).toContain(heading);
   }
   expect(detail).not.toContain("  Other:\n");
+});
+
+test("runScoutDiscovery handles top-level --help/-h/--detail directly without swallowing subcommand or version help", async () => {
+  for (const argv of [
+    ["--help"],
+    ["-h"],
+    ["--help", "--detail"],
+    ["--detail", "--help"],
+    ["relay", "--help"],
+    ["--instance", "dev", "--help"],
+  ]) {
+    const out: string[] = [];
+    const handled = await runScoutDiscovery(argv, "test", { PATH: "" }, (s) => out.push(s));
+    expect(handled, argv.join(" ")).toBe(true);
+    expect(out).toHaveLength(1);
+    if (argv.includes("--detail")) {
+      expect(out[0]).toContain("Coordinate & Swarms:");
+    } else {
+      expect(out[0]).toContain("scout test — coordinate local AI agents");
+      expect(out[0]!.split("\n").length).toBeLessThan(36);
+    }
+  }
+
+  // Subcommand help, --version --help, unknown flags, and post-separator tokens stay outside top-level discovery.
+  for (const argv of [
+    ["doctor", "--help"],
+    ["ask", "--help"],
+    ["brief", "--help"],
+    ["--version", "--help"],
+    ["--help", "--version"],
+    ["--help", "--unknown"],
+    ["--help", "--", "extra"],
+    ["--detail"],
+  ]) {
+    const out: string[] = [];
+    const handled = await runScoutDiscovery(argv, "test", { PATH: "" }, (s) => out.push(s));
+    expect(handled, argv.join(" ")).toBe(false);
+    expect(out).toEqual([]);
+  }
 });

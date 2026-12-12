@@ -58,7 +58,9 @@ export function verifyBundleStaticChecks(outfile) {
   ];
 
   for (const symbol of fragileSymbols) {
-    const callsiteRegex = new RegExp(String.raw`(?:^|[^A-Za-z0-9_$])${symbol}\s*\(`, "m");
+    // Exclude property accesses (`deps.existsSync(...)`, `fs?.existsSync(...)`) so
+    // only genuinely bare `existsSync(...)` callsites require an unaliased import.
+    const callsiteRegex = new RegExp(String.raw`(?:^|[^A-Za-z0-9_$.])${symbol}\s*\(`, "m");
     if (!callsiteRegex.test(bundle)) {
       continue;
     }

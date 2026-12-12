@@ -10,6 +10,7 @@ import {
   statSync,
   renameSync,
   existsSync,
+  readdirSync,
   rmSync,
 } from "node:fs";
 import { spawnSync } from "node:child_process";
@@ -130,13 +131,20 @@ if ((pairingBuild.status ?? 1) !== 0) process.exit(pairingBuild.status ?? 1);
 const chatResult = spawnSync("bun", ["build", resolve(packageDirectory, "src/chat-main.ts"), "--target=node", "--format=esm", "--outfile", resolve(outputDirectory, "chat.mjs")], { cwd: packageDirectory, stdio: "inherit" });
 if ((chatResult.status ?? 1) !== 0) process.exit(chatResult.status ?? 1);
 
-// Use --outdir so bun can emit WASM/asset side-files alongside the main bundle
+// Use --outdir with --splitting --format=esm so cold paths (--help, brief, ask,
+// hook ingest) only parse their own chunk instead of the entire CLI + MCP graph.
+// Keep chunks flat in dist/ so sibling relative assets (./mcp-apps/*, ./board-view.html,
+// ./board-app.mjs, ./drizzle, ./mobile-read-worker-entry.js) resolve identically from any chunk.
 const result = spawnSync(
   "bun",
   [
     "build",
     entryFile,
     "--target=bun",
+    "--format=esm",
+    "--splitting",
+    "--entry-naming=[name].mjs",
+    "--chunk-naming=chunk-[name]-[hash].mjs",
     "--outdir",
     outputDirectory,
     REFLECT_METADATA_BANNER,
@@ -147,6 +155,32 @@ const result = spawnSync(
 if ((result.status ?? 1) !== 0) {
   process.exit(result.status ?? 1);
 }
+
+// Stage the externalized Scout MCP Apps HTML assets beside dist/main.mjs so
+// non-UI CLI commands and MCP startups never parse 5+ MB of inline HTML.
+const mcpAppsHtmlSourceDir = resolve(packageDirectory, "src", "mcp", "apps", "html");
+const mcpAppsHtmlOutputDir = resolve(outputDirectory, "mcp-apps");
+const expectedMcpAppHtmlFiles = [
+  "flight-tail.html",
+  "artifacts.html",
+  "show-preview.html",
+  "radar.html",
+  "rooms.html",
+  "viewport.html",
+  "decision.html",
+  "board.html",
+];
+mkdirSync(mcpAppsHtmlOutputDir, { recursive: true });
+for (const fileName of expectedMcpAppHtmlFiles) {
+  const srcFile = resolve(mcpAppsHtmlSourceDir, fileName);
+  if (!existsSync(srcFile) || statSync(srcFile).size === 0) {
+    console.error(`  ERROR: missing or empty Scout MCP App HTML asset: ${srcFile}`);
+    console.error("  Run: bun packages/cli/src/mcp/apps/build-apps.ts");
+    process.exit(1);
+  }
+  copyFileSync(srcFile, resolve(mcpAppsHtmlOutputDir, fileName));
+}
+console.log(`  copied ${expectedMcpAppHtmlFiles.length} MCP App HTML assets -> ${mcpAppsHtmlOutputDir}`);
 
 // Like the other MCP Apps, the board resource must work from the packed CLI.
 await import("../../board-app/build.mjs");
@@ -178,7 +212,18 @@ rmSync(nodeOutputDirectory, { recursive: true, force: true });
 mkdirSync(nodeOutputDirectory, { recursive: true });
 const nodeResult = spawnSync(
   "bun",
-  ["build", nodeEntryFile, "--target=node", "--outdir", nodeOutputDirectory, REFLECT_METADATA_BANNER],
+  [
+    "build",
+    nodeEntryFile,
+    "--target=node",
+    "--format=esm",
+    "--splitting",
+    "--entry-naming=main.mjs",
+    "--chunk-naming=chunk-[name]-[hash].mjs",
+    "--outdir",
+    nodeOutputDirectory,
+    REFLECT_METADATA_BANNER,
+  ],
   { cwd: packageDirectory, stdio: "inherit" },
 );
 
@@ -365,12 +410,14 @@ for (const directory of [outputDirectory, nodeOutputDirectory]) {
   }
 }
 
-// bun names the entry output after the source file (main.js); rename to main.mjs
+// bun names the node entry after its source file (node-main.mjs); rename to main.mjs
 const bunOutput = resolve(outputDirectory, "main.js");
 if (existsSync(bunOutput) && bunOutput !== outputFile) {
   renameSync(bunOutput, outputFile);
 }
-const nodeBuiltOutput = resolve(nodeOutputDirectory, "node-main.js");
+const nodeBuiltOutput = existsSync(resolve(nodeOutputDirectory, "node-main.mjs"))
+  ? resolve(nodeOutputDirectory, "node-main.mjs")
+  : resolve(nodeOutputDirectory, "node-main.js");
 if (existsSync(nodeBuiltOutput) && nodeBuiltOutput !== nodeOutputFile) {
   renameSync(nodeBuiltOutput, nodeOutputFile);
 }
@@ -399,7 +446,16 @@ normalizeBunExecutable(outputFile);
 normalizeBunExecutable(statuslineOutput);
 normalizeNodeExecutable(nodeOutputFile);
 
-for (const built of [outputFile, statuslineOutput, nodeOutputFile, pairingRuntimeControllerOutput]) {
+const chunkBundles = [
+  ...readdirSync(outputDirectory)
+    .filter((name) => name.startsWith("chunk-") && name.endsWith(".mjs"))
+    .map((name) => resolve(outputDirectory, name)),
+  ...readdirSync(nodeOutputDirectory)
+    .filter((name) => name.startsWith("chunk-") && name.endsWith(".mjs"))
+    .map((name) => resolve(nodeOutputDirectory, name)),
+];
+
+for (const built of [outputFile, statuslineOutput, nodeOutputFile, pairingRuntimeControllerOutput, ...chunkBundles]) {
   if (!verifyBundleStaticChecks(built)) {
     process.exit(1);
   }

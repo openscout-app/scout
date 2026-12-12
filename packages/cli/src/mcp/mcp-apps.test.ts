@@ -9,6 +9,8 @@ import {
   deriveFlightLifecycle,
   detectBeforeAfterPairs,
   extractSafeFilePaths,
+  readScoutMcpAppHtml,
+  SCOUT_MCP_APP_HTML_FILES,
   SCOUT_MCP_APP_PROMPT_MAX_CHARS,
   truncatePrompt,
   readSafeArtifactPreview,
@@ -606,5 +608,18 @@ describe("Scout MCP Apps (previews, task lifecycle, persistent panel)", () => {
     } finally {
       rmSync(tempDir, { recursive: true, force: true });
     }
+  });
+
+  test("readScoutMcpAppHtml lazily loads and caches all 8 externalized HTML assets and rejects unknown names", async () => {
+    for (const fileName of SCOUT_MCP_APP_HTML_FILES) {
+      const firstPromise = readScoutMcpAppHtml(fileName);
+      const secondPromise = readScoutMcpAppHtml(fileName);
+      expect(secondPromise).toBe(firstPromise);
+      const html = await firstPromise;
+      expect(html.startsWith("<!doctype html>")).toBe(true);
+      expect(html.length).toBeGreaterThan(50_000);
+    }
+    await expect(readScoutMcpAppHtml("../package.json" as never)).rejects.toThrow(/Unknown Scout MCP App HTML asset/u);
+    await expect(readScoutMcpAppHtml("missing.html" as never)).rejects.toThrow(/Unknown Scout MCP App HTML asset/u);
   });
 });

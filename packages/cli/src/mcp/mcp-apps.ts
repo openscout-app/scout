@@ -1,4 +1,5 @@
 import { closeSync, constants, fstatSync, openSync, readSync, realpathSync } from "node:fs";
+import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, extname, relative, sep } from "node:path";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
@@ -9,16 +10,56 @@ import {
   type WorkTopologyMember,
 } from "@openscout/protocol";
 import * as z from "zod/v4";
-import {
-  SCOUT_ARTIFACTS_APP_HTML,
-  SCOUT_BOARD_APP_HTML,
-  SCOUT_DECISION_APP_HTML,
-  SCOUT_FLIGHT_TAIL_APP_HTML,
-  SCOUT_RADAR_APP_HTML,
-  SCOUT_ROOMS_APP_HTML,
-  SCOUT_SHOW_PREVIEW_APP_HTML,
-  SCOUT_VIEWPORT_APP_HTML,
-} from "./apps/generated-apps.ts";
+
+export const SCOUT_MCP_APP_HTML_FILES = [
+  "flight-tail.html",
+  "artifacts.html",
+  "show-preview.html",
+  "radar.html",
+  "rooms.html",
+  "viewport.html",
+  "decision.html",
+  "board.html",
+] as const;
+
+export type ScoutMcpAppHtmlFile = (typeof SCOUT_MCP_APP_HTML_FILES)[number];
+
+const SCOUT_MCP_APP_HTML_ALLOWLIST = new Set<string>(SCOUT_MCP_APP_HTML_FILES);
+const SCOUT_MCP_APP_HTML_CACHE = new Map<ScoutMcpAppHtmlFile, Promise<string>>();
+
+/**
+ * Lazily load one bundled MCP App HTML document from disk and cache it in memory.
+ * Probing order supports bundled `dist/main.mjs` (and sibling split chunks),
+ * `dist/node/main.mjs`, and direct source execution under `src/mcp/mcp-apps.ts`.
+ */
+export function readScoutMcpAppHtml(fileName: ScoutMcpAppHtmlFile): Promise<string> {
+  if (!SCOUT_MCP_APP_HTML_ALLOWLIST.has(fileName)) {
+    return Promise.reject(new Error(`Unknown Scout MCP App HTML asset "${fileName}".`));
+  }
+  const cached = SCOUT_MCP_APP_HTML_CACHE.get(fileName);
+  if (cached) return cached;
+
+  const pending = (async (): Promise<string> => {
+    for (const prefix of ["./mcp-apps/", "../mcp-apps/", "./apps/html/"]) {
+      try {
+        return await readFile(new URL(`${prefix}${fileName}`, import.meta.url), "utf8");
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") {
+          throw error;
+        }
+      }
+    }
+    throw new Error(
+      `Scout MCP App HTML "${fileName}" is missing. In a source checkout, run: bun packages/cli/src/mcp/apps/build-apps.ts`,
+    );
+  })().catch((error) => {
+    SCOUT_MCP_APP_HTML_CACHE.delete(fileName);
+    throw error;
+  });
+
+  SCOUT_MCP_APP_HTML_CACHE.set(fileName, pending);
+  return pending;
+}
 
 export const SCOUT_MCP_APP_MIME_TYPE = "text/html;profile=mcp-app";
 export const SCOUT_FLIGHT_TAIL_APP_URI = "ui://scout/flight-tail.html";
@@ -831,7 +872,7 @@ export function registerScoutMcpApps(
         {
           uri: SCOUT_FLIGHT_TAIL_APP_URI,
           mimeType: SCOUT_MCP_APP_MIME_TYPE,
-          text: SCOUT_FLIGHT_TAIL_APP_HTML,
+          text: await readScoutMcpAppHtml("flight-tail.html"),
         },
       ],
     }),
@@ -851,7 +892,7 @@ export function registerScoutMcpApps(
         {
           uri: SCOUT_ARTIFACTS_APP_URI,
           mimeType: SCOUT_MCP_APP_MIME_TYPE,
-          text: SCOUT_ARTIFACTS_APP_HTML,
+          text: await readScoutMcpAppHtml("artifacts.html"),
         },
       ],
     }),
@@ -871,7 +912,7 @@ export function registerScoutMcpApps(
         {
           uri: SCOUT_SHOW_PREVIEW_APP_URI,
           mimeType: SCOUT_MCP_APP_MIME_TYPE,
-          text: SCOUT_SHOW_PREVIEW_APP_HTML,
+          text: await readScoutMcpAppHtml("show-preview.html"),
         },
       ],
     }),
@@ -891,7 +932,7 @@ export function registerScoutMcpApps(
         {
           uri: SCOUT_RADAR_APP_URI,
           mimeType: SCOUT_MCP_APP_MIME_TYPE,
-          text: SCOUT_RADAR_APP_HTML,
+          text: await readScoutMcpAppHtml("radar.html"),
         },
       ],
     }),
@@ -911,7 +952,7 @@ export function registerScoutMcpApps(
         {
           uri: SCOUT_ROOMS_APP_URI,
           mimeType: SCOUT_MCP_APP_MIME_TYPE,
-          text: SCOUT_ROOMS_APP_HTML,
+          text: await readScoutMcpAppHtml("rooms.html"),
         },
       ],
     }),
@@ -931,7 +972,7 @@ export function registerScoutMcpApps(
         {
           uri: SCOUT_VIEWPORT_APP_URI,
           mimeType: SCOUT_MCP_APP_MIME_TYPE,
-          text: SCOUT_VIEWPORT_APP_HTML,
+          text: await readScoutMcpAppHtml("viewport.html"),
         },
       ],
     }),
@@ -951,7 +992,7 @@ export function registerScoutMcpApps(
         {
           uri: SCOUT_DECISION_APP_URI,
           mimeType: SCOUT_MCP_APP_MIME_TYPE,
-          text: SCOUT_DECISION_APP_HTML,
+          text: await readScoutMcpAppHtml("decision.html"),
         },
       ],
     }),
@@ -971,7 +1012,7 @@ export function registerScoutMcpApps(
         {
           uri: SCOUT_BOARD_APP_URI,
           mimeType: SCOUT_MCP_APP_MIME_TYPE,
-          text: SCOUT_BOARD_APP_HTML,
+          text: await readScoutMcpAppHtml("board.html"),
         },
       ],
     }),

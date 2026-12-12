@@ -2,6 +2,7 @@ import { extractInstanceFlag } from "../../bin/lifecycle-preflight.mjs";
 import { scoutDiscoveryEnv } from "./discovery-env.ts";
 import { scoutBuiltinValueFlags, scoutCommandHelp } from "./command-help.ts";
 import { renderScoutHelp } from "./help.ts";
+import { listScoutExtensions } from "./extensions.ts";
 import { renderScoutCompletion, scoutCompletionCandidates } from "./completion.ts";
 import { hasFlagBeforeSeparator, hasHelpFlagBeforeSeparator } from "./help-flag.ts";
 
@@ -61,12 +62,25 @@ export async function runScoutDiscovery(argv: string[], version: string, env = p
     }
     return true;
   }
+  const isTopLevelHelp =
+    !json
+    && sepIndex < 0
+    && hasUnconsumedHelpFlag(headArgv, start)
+    && headArgv.slice(start).every((arg) => arg === "--help" || arg === "-h" || arg === "--detail");
+  if (isTopLevelHelp) {
+    const detail = headArgv.includes("--detail");
+    const extensions = detail ? listScoutExtensions(scoutDiscoveryEnv(env, extracted.instance)) : undefined;
+    write(renderScoutHelp(version, detail, extensions));
+    return true;
+  }
   if (command === "help" || (json && hasUnconsumedHelpFlag(headArgv, start))) {
     env = scoutDiscoveryEnv(env, extracted.instance);
     const path = headArgv.slice(command === "help" ? start + 1 : start).filter(arg => !["--json", "--help", "-h", "--detail"].includes(arg));
     if (path[0] === "--version" || path[0] === "-v" || path[0] === "-V") path[0] = "version";
-    if (!path.length && !json) write(renderScoutHelp(version, headArgv.includes("--detail")));
-    else {
+    if (!path.length && !json) {
+      const detail = headArgv.includes("--detail");
+      write(renderScoutHelp(version, detail, detail ? listScoutExtensions(env) : undefined));
+    } else {
       const help = scoutCommandHelp(path, version, env);
       write(json ? JSON.stringify(help) : help.markdown!);
     }
