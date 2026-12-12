@@ -4,9 +4,17 @@ import {
   type SandboxFunction,
   type SandboxRun,
 } from "@openscout/runtime";
-import { ORCHESTRATION_ROLE_IDS } from "@openscout/protocol";
+import { A2A_GRANT_ACTIONS, ORCHESTRATION_ROLE_IDS } from "@openscout/protocol";
 
-export type ScoutCodeDescribeSection = "all" | "providers" | "ask";
+export const SCOUT_CODE_DESCRIBE_SECTIONS = ["all", "providers", "ask", "address"] as const;
+export type ScoutCodeDescribeSection = (typeof SCOUT_CODE_DESCRIBE_SECTIONS)[number];
+type ScoutCodeModuleSection = Exclude<ScoutCodeDescribeSection, "all">;
+
+interface ScoutCodeModuleSpec {
+  readonly section: ScoutCodeModuleSection;
+  readonly rootType: string;
+  readonly dts: string;
+}
 
 const DEFAULT_CODE_MODE_TIMEOUT_MS = 30_000;
 const MIN_CODE_MODE_TIMEOUT_MS = 1_000;
@@ -94,6 +102,109 @@ interface ScoutAskApi {
 }
 `.trim();
 
+const ADDRESS_DTS = `
+type AddressScope = "machine" | "owner" | "team" | "global";
+type AddressPosture = "read-only" | "sandboxed" | "approve-on-effect" | "auto";
+type AddressGrantAction = ${A2A_GRANT_ACTIONS.map((action) => JSON.stringify(action)).join(" | ")};
+
+interface ScoutAddressApi {
+  /** List local scoped A2A addresses (and optionally remote targets listed on a2a.openscout.app). */
+  list(opts?: { remote?: boolean; controlUrl?: string }): Promise<{
+    local: Array<{
+      agentId: string;
+      workloadId: string;
+      scope: AddressScope;
+      posture: AddressPosture;
+      cardVisibility: "private" | "members" | "public";
+      offlineQueue: "hub" | "reject";
+      canonicalUrl: string | null;
+      workloadUrl: string | null;
+      updatedAt: number;
+    }>;
+    remote?: Record<string, unknown>;
+  }>;
+
+  /** List remote A2A teams configured on the edge control plane. */
+  teams(opts?: { controlUrl?: string }): Promise<Record<string, unknown>>;
+
+  /** Dry-run preview for listing or updating an agent's scoped A2A address. Never mutates state; returns a validated policy and exact \`scout address\` CLI command. */
+  previewSet(opts: {
+    agent: string;
+    scope?: AddressScope;
+    team?: string;
+    owner?: string;
+    node?: string;
+    slug?: string;
+    posture?: AddressPosture;
+    card?: "private" | "members" | "public";
+    offlineQueue?: "hub" | "reject";
+    issuers?: string[];
+    subjects?: string[];
+    maxTtlSeconds?: number;
+    localOnly?: boolean;
+  }): Promise<{
+    dryRun: true;
+    agentId: string;
+    policy: Record<string, unknown>;
+    canonicalUrl: string | null;
+    workloadUrl: string | null;
+    edgeSync: "upsert" | "revoke" | "skipped";
+    cliCommand: string;
+  }>;
+
+  /** Dry-run preview for unlisting an agent from a2a.openscout.app. Never mutates state. */
+  previewUnlist(target: string | { target: string; localOnly?: boolean }): Promise<{
+    dryRun: true;
+    action: "unlist";
+    workloadId: string;
+    agentId?: string;
+    cliCommand: string;
+  }>;
+
+  /** Dry-run preview for granting a principal access to a listed A2A address. Never mutates state. */
+  previewGrant(opts: {
+    target: string;
+    principal: string;
+    actions?: AddressGrantAction[];
+    expiresAt?: string;
+  }): Promise<{
+    dryRun: true;
+    action: "grant";
+    workloadId: string;
+    agentId?: string;
+    grant: { principalId: string; allowedActions: AddressGrantAction[]; expiresAt?: string };
+    cliCommand: string;
+  }>;
+
+  /** Dry-run preview for revoking a principal's grant on a listed A2A address. Never mutates state. */
+  previewUngrant(opts: { target: string; principal: string }): Promise<{
+    dryRun: true;
+    action: "ungrant";
+    workloadId: string;
+    agentId?: string;
+    principalId: string;
+    cliCommand: string;
+  }>;
+}
+`.trim();
+
+const SCOUT_CODE_MODULES: readonly ScoutCodeModuleSpec[] = [
+  { section: "providers", rootType: "{ providers: ScoutProvidersApi }", dts: PROVIDERS_DTS },
+  { section: "ask", rootType: "ScoutAskApi", dts: ASK_DTS },
+  { section: "address", rootType: "{ address: ScoutAddressApi }", dts: ADDRESS_DTS },
+];
+
+export function namespaceCodeBindings(
+  namespace: string,
+  handlers: Record<string, SandboxFunction>,
+): Record<string, SandboxFunction> {
+  const out: Record<string, SandboxFunction> = {};
+  for (const [key, fn] of Object.entries(handlers)) {
+    out[`${namespace}.${key}`] = fn;
+  }
+  return out;
+}
+
 export function describeScoutCodeApi(section: ScoutCodeDescribeSection = "all"): string {
   const header = [
     "// Scout Code Mode (QuickJS WASM sandbox — no filesystem, network, process, or imports).",
@@ -101,21 +212,12 @@ export function describeScoutCodeApi(section: ScoutCodeDescribeSection = "all"):
     "// Return any JSON value (<= 64 KB) or use console.log(...).",
   ].join("\n");
 
-  if (section === "providers") {
-    return `${header}\n\n${PROVIDERS_DTS}\n\ndeclare const scout: { providers: ScoutProvidersApi };`;
-  }
-  if (section === "ask") {
-    return `${header}\n\n${ASK_DTS}\n\ndeclare const scout: ScoutAskApi;`;
-  }
-  return [
-    header,
-    "",
-    PROVIDERS_DTS,
-    "",
-    ASK_DTS,
-    "",
-    "declare const scout: ScoutAskApi & { providers: ScoutProvidersApi };",
-  ].join("\n");
+  const selected = section === "all"
+    ? SCOUT_CODE_MODULES
+    : SCOUT_CODE_MODULES.filter((mod) => mod.section === section);
+  const rootDecl = `declare const scout: ${selected.map((mod) => mod.rootType).join(" & ")};`;
+
+  return [header, ...selected.map((mod) => mod.dts), rootDecl].join("\n\n");
 }
 
 const HAS_EXPORT_DEFAULT = /(?:^|[\r\n;])\s*export\s+default\b/u;

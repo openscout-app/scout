@@ -230,8 +230,14 @@ import {
   type ProvidersActionInput,
 } from "./providers-service.ts";
 import {
+  createAddressCodeBindings,
+  type AddressCodeServiceDeps,
+} from "./address-service.ts";
+import {
   describeScoutCodeApi,
+  namespaceCodeBindings,
   runScoutCodeMode,
+  SCOUT_CODE_DESCRIBE_SECTIONS,
 } from "./code-mode.ts";
 import { renderObservedSessionFleetRadar, renderObservedSessionRadar } from "../cli/commands/radar.ts";
 import { renderObservedSessionBrief } from "../cli/commands/peek.ts";
@@ -800,6 +806,7 @@ type ScoutMcpDependencies = {
   providerQuotaWatchStorePath?: string;
   providerExecutionIdentity?: ProviderExecutionIdentity;
   providerNow?: () => number;
+  addressServiceDeps?: Omit<AddressCodeServiceDeps, "env">;
 };
 
 const flightSchema = z.object({
@@ -8065,14 +8072,14 @@ export function createScoutMcpServer(options: {
     {
       title: "Scout Code Mode (QuickJS Sandbox)",
       description:
-        "Run a small async JavaScript snippet in an isolated QuickJS WASM sandbox with typed `scout.providers.*`, `scout.ask`, `scout.wait`, `scout.agents`, and `scout.whoami` bindings. Omit `code` or pass `describe` to inspect the TypeScript API surface.",
+        "Run a small async JavaScript snippet in an isolated QuickJS WASM sandbox with typed `scout.providers.*`, `scout.address.*`, `scout.ask`, `scout.wait`, `scout.agents`, and `scout.whoami` bindings. Omit `code` or pass `describe` to inspect the TypeScript API surface.",
       inputSchema: z.object({
         code: z
           .string()
           .optional()
           .describe("Async JS snippet body (auto-wrapped) or ES module (`export default async ({ scout }) => ...`). Omit to inspect the API types."),
         describe: z
-          .enum(["all", "providers", "ask"])
+          .enum(SCOUT_CODE_DESCRIBE_SECTIONS)
           .optional()
           .describe("Return the TypeScript API declaration for Code Mode without executing code."),
         timeoutMs: z
@@ -8101,40 +8108,46 @@ export function createScoutMcpServer(options: {
       }
 
       const sandboxBindings: Record<string, (...args: unknown[]) => Promise<unknown>> = {
-        "providers.status": async (rawOpts?: unknown) => {
-          const parsed = z.object({ refresh: z.boolean().optional() }).optional().parse(rawOpts);
-          const result = await runProvidersMcpAction({ refresh: parsed?.refresh ?? false });
-          return result.status;
-        },
-        "providers.advise": async (rawOpts?: unknown) => {
-          const parsed = z.object({
-            role: z.enum(ORCHESTRATION_ROLE_IDS),
-            bias: z.enum(["capability", "balanced", "quota"]).optional(),
-            refresh: z.boolean().optional(),
-          }).parse(rawOpts ?? {});
-          const result = await runProvidersMcpAction({
-            role: parsed.role,
-            bias: parsed.bias,
-            refresh: parsed.refresh ?? false,
-          });
-          return result.advice;
-        },
-        "providers.watch": async (rawOpts?: unknown) => {
-          const parsed = providersWatchInputSchema.parse(rawOpts ?? {});
-          const result = await runProvidersMcpAction({ watch: parsed });
-          return result.watch;
-        },
-        "providers.unwatch": async (rawId?: unknown) => {
-          const id = z.string().trim().min(1).parse(rawId);
-          const result = await runProvidersMcpAction({ unwatch: id });
-          return result.unwatch;
-        },
-        "whoami": async (rawOpts?: unknown) => {
+        ...namespaceCodeBindings("providers", {
+          status: async (rawOpts?: unknown) => {
+            const parsed = z.object({ refresh: z.boolean().optional() }).optional().parse(rawOpts);
+            const result = await runProvidersMcpAction({ refresh: parsed?.refresh ?? false });
+            return result.status;
+          },
+          advise: async (rawOpts?: unknown) => {
+            const parsed = z.object({
+              role: z.enum(ORCHESTRATION_ROLE_IDS),
+              bias: z.enum(["capability", "balanced", "quota"]).optional(),
+              refresh: z.boolean().optional(),
+            }).parse(rawOpts ?? {});
+            const result = await runProvidersMcpAction({
+              role: parsed.role,
+              bias: parsed.bias,
+              refresh: parsed.refresh ?? false,
+            });
+            return result.advice;
+          },
+          watch: async (rawOpts?: unknown) => {
+            const parsed = providersWatchInputSchema.parse(rawOpts ?? {});
+            const result = await runProvidersMcpAction({ watch: parsed });
+            return result.watch;
+          },
+          unwatch: async (rawId?: unknown) => {
+            const id = z.string().trim().min(1).parse(rawId);
+            const result = await runProvidersMcpAction({ unwatch: id });
+            return result.unwatch;
+          },
+        }),
+        ...namespaceCodeBindings("address", createAddressCodeBindings({
+          env,
+          ...deps.addressServiceDeps,
+        })),
+        whoami: async (rawOpts?: unknown) => {
           const parsed = whoamiInputSchema.parse(rawOpts ?? {});
           const result = await handleWhoami(parsed);
           return result.structuredContent;
         },
-        "agents": async (rawOpts?: unknown) => {
+        agents: async (rawOpts?: unknown) => {
           const parsed = agentsSearchInputSchema.parse(rawOpts ?? {});
           const result = await handleAgentsSearch(parsed);
           return result.structuredContent;
