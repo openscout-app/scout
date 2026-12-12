@@ -101,7 +101,7 @@ import { IntegrationSlackDeliveryService } from "./integration-slack-delivery.js
 import { SlackWorkerSupervisor } from "./slack-worker-supervisor.js";
 import { verifySlackWorkerCredentials } from "./slack-worker-process.js";
 import { BrokerIntegrationSetupService } from "./broker-integration-setup.js";
-import { GuestGrantStore } from "./guest-access.js";
+import { GuestGrantStore, guestGrantStatus } from "./guest-access.js";
 import { BrokerExternalSessionService } from "./broker-external-session-service.js";
 import { BrokerT3Service } from "./t3/broker-service.js";
 import { externalSessionConnections, devinSessionTransport } from "./external-session-transport.js";
@@ -479,6 +479,7 @@ import {
 } from "./workload-grant.js";
 import {
   createMeshBindController,
+  findMeshTlsBindAddresses,
   readPersistedAdvertiseScope,
   type MeshBindController,
   type MeshBindState,
@@ -5544,6 +5545,13 @@ const routeRequest = createBrokerHttpRouter({
     nodeId,
     nodeKeyId: nodeIdentityKeyId,
     nodeCard: currentSignedNodeCard,
+    ensureGuestTransport: async () => {
+      if (!meshBindController || meshInstanceRefusal) return;
+      if (meshBindController.getState().scope === "mesh" && meshBindController.hasNonLoopbackListener()) {
+        return;
+      }
+      await meshBindController.applyScope("mesh");
+    },
     // Milestone one: only agents whose authority is this node. A guest ask is
     // never forwarded to, or recreated on, another node.
     listAgents: () => Object.values(runtime.snapshot().agents)
@@ -5887,6 +5895,14 @@ try {
     loopbackBrokerUrl: brokerControlUrl,
     supportDirectory,
     logger: console,
+    mdnsAllowed: () => directNetworkingEnabled(),
+    resolveTlsAddresses: () => {
+      const explicitTailscaleOnly = process.env.OPENSCOUT_MESH_TLS_TAILSCALE_ONLY?.trim();
+      const tailscaleOnly = explicitTailscaleOnly
+        ? explicitTailscaleOnly === "1"
+        : !directNetworkingEnabled();
+      return findMeshTlsBindAddresses(undefined, tailscaleOnly);
+    },
     onStateChange: async (state) => {
       advertiseScope = state.scope;
       brokerUrl = state.brokerUrl;
@@ -5900,7 +5916,12 @@ try {
       });
     },
   });
-  await meshBindController.start(bootAdvertiseScope);
+  const hasActiveGuestGrant = Boolean(
+    !meshInstanceRefusal
+    && guestGrantStore?.list().some((grant) => guestGrantStatus(grant, Date.now()) === "active"),
+  );
+  const initialBindScope = bootAdvertiseScope === "mesh" || hasActiveGuestGrant ? "mesh" : "local";
+  await meshBindController.start(initialBindScope);
   // Refresh mutable advertise/url from the controller's actual state.
   {
     const state = meshBindController.getState();

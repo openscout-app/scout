@@ -92,6 +92,12 @@ export type MeshBindControllerDeps = {
   addressPollMs?: number;
   loadTlsIdentity?: () => Promise<NodeTlsIdentity>;
   mdnsResponderFactory?: MdnsResponderFactory;
+  /**
+   * Optional policy gate for mDNS advertising/browsing. When false, mesh TLS
+   * listeners remain available for guard-protected direct connections (such as
+   * Tailscale guests) without broadcasting LAN mDNS packets.
+   */
+  mdnsAllowed?: () => boolean;
   onPeerFound?: (peer: MeshMdnsPeer) => void;
   onPeerLost?: (peer: MeshMdnsPeer) => void;
   /**
@@ -220,6 +226,10 @@ export function createMeshBindController(deps: MeshBindControllerDeps): MeshBind
     stopMdns();
     if (!meshMdnsEnabled(env)) {
       logger?.log("[openscout-runtime] mesh mDNS disabled via OPENSCOUT_MDNS_ENABLED");
+      return;
+    }
+    if (deps.mdnsAllowed && !deps.mdnsAllowed()) {
+      logger?.log("[openscout-runtime] mesh mDNS skipped while direct networking is disabled");
       return;
     }
     const service = new MeshMdnsService({

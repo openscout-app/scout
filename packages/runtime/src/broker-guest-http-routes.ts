@@ -40,6 +40,12 @@ export type BrokerGuestHttpDeps = {
   nodeId: string;
   nodeKeyId: string;
   nodeCard?: () => SignedNodeCard;
+  /**
+   * Ensures the runtime's authenticated direct TLS listener is bound when an
+   * owner approves a guest grant so `bootstrap.card` immediately carries live
+   * HTTPS endpoints and the TLS SPKI pin without requiring manual mesh setup.
+   */
+  ensureGuestTransport?: () => Promise<void>;
   listAgents: () => BrokerGuestAgentSummary[];
   ensureGuestActor: (actor: ActorIdentity) => Promise<void>;
   /** The guest's direct thread with the target, through the canonical conversation writer. */
@@ -255,6 +261,16 @@ async function handleGrantAdmin(
         ownerHandle: body.ownerHandle,
         expiresAt: body.expiresAt,
       }, now);
+      if (deps.ensureGuestTransport) {
+        try {
+          await deps.ensureGuestTransport();
+        } catch (bindError) {
+          console.warn(
+            "[openscout-runtime] guest transport bind deferred:",
+            bindError instanceof Error ? bindError.message : String(bindError),
+          );
+        }
+      }
       // The bootstrap is what the owner's app projects to the hosted service
       // for the client's claim: this node's signed card (identity, endpoints,
       // TLS SPKI pin) plus the grant reference. It carries no secret.
