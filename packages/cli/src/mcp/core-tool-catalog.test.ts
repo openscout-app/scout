@@ -10,7 +10,11 @@ import { SCOUTBOT_ROLE_CONFIG, buildCodexEndpointSessionOptions } from "@opensco
 import { resolveScoutMcpCodexLaunch } from "../../../agent-sessions/src/codex-launch-config.ts";
 import portableTools from "../../../mesh-extension/src/core-tools.json";
 
-import { LOCAL_MCP_TOOL_GROUPS } from "./local-tool-profile.ts";
+import {
+  COMPUTER_PROFILE_TOOLS,
+  COORDINATION_PROFILE_TOOLS,
+  LOCAL_MCP_TOOL_GROUPS,
+} from "./local-tool-profile.ts";
 import { parseMcpCommandOptions } from "../cli/commands/mcp.ts";
 import { SCOUT_READ_ONLY_TOOLS } from "../lib/core/setup/agent-guide.ts";
 import { createScoutMcpServer } from "./scout-mcp.ts";
@@ -77,6 +81,9 @@ function mentionedTools(text: string): string[] {
 test.each([
   ["hosted", hosted],
   ["local default", { env: {} }],
+  ["local coordination", { env: { OPENSCOUT_MCP_PROFILE: "coordination" } }],
+  ["local coordination,query", { env: { OPENSCOUT_MCP_PROFILE: "coordination,query" } }],
+  ["local computer", { env: { OPENSCOUT_MCP_PROFILE: "computer" } }],
   ...Object.keys(LOCAL_MCP_TOOL_GROUPS).map(group => [`local ${group}`, { env: { OPENSCOUT_MCP_PROFILE: group } }] as const),
 ] as const)(
   "%s descriptions never direct callers to an unavailable tool", (_, options) => withClient(options, async client => {
@@ -243,6 +250,11 @@ test("default, additive groups and full partition the actual local registrations
   for (const [group, tools] of Object.entries(LOCAL_MCP_TOOL_GROUPS)) {
     expect(await names({ OPENSCOUT_MCP_PROFILE: group })).toEqual([...defaults, ...tools].sort());
   }
+  expect(await names({ OPENSCOUT_MCP_PROFILE: "coordination" })).toEqual([...COORDINATION_PROFILE_TOOLS].sort());
+  expect(await names({ OPENSCOUT_MCP_PROFILE: "coordination,query" })).toEqual([...COORDINATION_PROFILE_TOOLS, "scout_query"].sort());
+  expect(await names({ OPENSCOUT_MCP_PROFILE: "coordination,computer" })).toEqual(defaults);
+  expect(await names({ OPENSCOUT_MCP_PROFILE: "computer" })).toEqual([...COMPUTER_PROFILE_TOOLS].sort());
+  expect(await names({ OPENSCOUT_MCP_PROFILE: "computer,query" })).toEqual([...COMPUTER_PROFILE_TOOLS, "scout_query"].sort());
   // An unrestricted full registration catches unclassified tools and duplicate group entries.
   expect(await names({ OPENSCOUT_MCP_PROFILE: "full" })).toEqual([...defaults, ...Object.values(LOCAL_MCP_TOOL_GROUPS).flat()].sort());
   expect(await names({ ...legacyFlag, OPENSCOUT_MCP_PROFILE: "full" })).toEqual([...catalog].sort());

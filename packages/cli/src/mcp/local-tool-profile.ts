@@ -1,5 +1,10 @@
 import { buildTools as buildBoardTools } from "@openscout/board-app/tools";
-import { SCOUT_MCP_LOCAL_DEFAULT_TOOLS } from "@openscout/protocol";
+import {
+  SCOUT_MCP_APP_BACKING_TOOLS,
+  SCOUT_MCP_LOCAL_COMPUTER_TOOLS,
+  SCOUT_MCP_LOCAL_COORDINATION_TOOLS,
+  SCOUT_MCP_LOCAL_DEFAULT_TOOLS,
+} from "@openscout/protocol";
 import { ScoutCliError } from "../cli/errors.ts";
 
 // Every generally available non-default tool belongs to exactly one group.
@@ -34,30 +39,78 @@ export const LOCAL_MCP_TOOL_GROUPS = {
 export type LocalMcpProfile = { name: string; includes: (tool: string) => boolean };
 
 /**
- * Computer use alone: the `scua_*` tools and nothing else. For hosts that bring
- * their own agents and threads (T3 Code, other IDEs) and only want Scout to see
- * and drive apps, browsers and windows on this Mac.
+ * Coordination tools plus inline MCP App backing tools, without the `scua_*`
+ * desktop/browser computer-use surface. Composes with `computer` or any
+ * optional group (e.g. `coordination,query`, `coordination,git,work`).
  */
-export const COMPUTER_PROFILE_TOOLS: readonly string[] = SCOUT_MCP_LOCAL_DEFAULT_TOOLS.filter(tool => tool.startsWith("scua_"));
+export const COORDINATION_PROFILE_TOOLS: readonly string[] = [
+  ...SCOUT_MCP_LOCAL_COORDINATION_TOOLS,
+  ...SCOUT_MCP_APP_BACKING_TOOLS,
+];
+
+/**
+ * Computer use (`scua_*`) tools. On its own (`--profile computer`), serves only
+ * computer-use tools for hosts such as T3 Code; also composes with `coordination`
+ * or optional groups (e.g. `coordination,computer`, `computer,query`).
+ */
+export const COMPUTER_PROFILE_TOOLS: readonly string[] = [...SCOUT_MCP_LOCAL_COMPUTER_TOOLS];
 
 export function resolveLocalMcpProfile(value = "default"): LocalMcpProfile {
-  const groups = new Set(value.split(",").map(part => part.trim()));
-  if (groups.size === 1 && groups.has("full")) return { name: "full", includes: () => true };
-  if (groups.has("computer")) {
-    if (groups.size !== 1) throw new ScoutCliError(`Invalid MCP profile "${value}". Use computer on its own.`);
-    const tools = new Set(COMPUTER_PROFILE_TOOLS);
-    return { name: "computer", includes: tool => tools.has(tool) };
+  const rawParts = value.split(",").map(part => part.trim());
+  if (rawParts.some(part => part.length === 0)) {
+    throw new ScoutCliError(`Invalid MCP profile "${value}". Profile tokens must be non-empty.`);
   }
-  groups.delete("default");
-  const names = [...groups].sort();
-  const tools = new Set<string>(SCOUT_MCP_LOCAL_DEFAULT_TOOLS);
-  for (const name of names) {
+  const tokens = new Set(rawParts);
+
+  if (tokens.has("full")) {
+    if (tokens.size !== 1) throw new ScoutCliError(`Invalid MCP profile "${value}". Use full on its own.`);
+    return { name: "full", includes: () => true };
+  }
+
+  const hasDefault = tokens.has("default");
+  const hasCoordination = tokens.has("coordination");
+  const hasComputer = tokens.has("computer");
+  if (hasDefault && hasCoordination) {
+    throw new ScoutCliError(`Invalid MCP profile "${value}". Cannot combine default and coordination.`);
+  }
+
+  tokens.delete("default");
+  tokens.delete("coordination");
+  tokens.delete("computer");
+
+  const optionalGroups = [...tokens].sort();
+  for (const name of optionalGroups) {
     if (!Object.hasOwn(LOCAL_MCP_TOOL_GROUPS, name)) {
-      throw new ScoutCliError(`Invalid MCP profile "${value}". Use default, full on its own, or comma-separated groups: ${Object.keys(LOCAL_MCP_TOOL_GROUPS).join(", ")}.`);
+      throw new ScoutCliError(
+        `Invalid MCP profile "${value}". Use default, coordination, computer, full on its own, or comma-separated groups: ${Object.keys(LOCAL_MCP_TOOL_GROUPS).join(", ")}.`,
+      );
     }
+  }
+
+  const tools = new Set<string>();
+  let canonicalPrefix: string[];
+  if (hasCoordination) {
+    for (const tool of COORDINATION_PROFILE_TOOLS) tools.add(tool);
+    if (hasComputer) {
+      for (const tool of COMPUTER_PROFILE_TOOLS) tools.add(tool);
+      canonicalPrefix = ["coordination", "computer"];
+    } else {
+      canonicalPrefix = ["coordination"];
+    }
+  } else if (hasComputer && !hasDefault) {
+    for (const tool of COMPUTER_PROFILE_TOOLS) tools.add(tool);
+    canonicalPrefix = ["computer"];
+  } else {
+    for (const tool of SCOUT_MCP_LOCAL_DEFAULT_TOOLS) tools.add(tool);
+    canonicalPrefix = [];
+  }
+
+  for (const name of optionalGroups) {
     for (const tool of LOCAL_MCP_TOOL_GROUPS[name as keyof typeof LOCAL_MCP_TOOL_GROUPS]) tools.add(tool);
   }
-  return { name: names.join(",") || "default", includes: tool => tools.has(tool) };
+
+  const name = [...canonicalPrefix, ...optionalGroups].join(",") || "default";
+  return { name, includes: tool => tools.has(tool) };
 }
 
 /** Leave an implicit stdio install unpinned so it can inherit its host's env. */

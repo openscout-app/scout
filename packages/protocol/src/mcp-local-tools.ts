@@ -17,9 +17,9 @@ export const SCOUT_MCP_APP_BACKING_TOOLS = [
   "scout_board_snapshot",
 ] as const;
 
-// The tools in every local coding session. The CLI registers these names and
-// the runtime uses them for Claude's launch allowlist. Not the hosted mcp:core tier.
-export const SCOUT_MCP_LOCAL_DEFAULT_TOOLS = [
+// Coordination, messaging, rooms, sessions, providers, and hub tools for local
+// coding sessions (excludes `scua_*` desktop/browser computer-use tools).
+export const SCOUT_MCP_LOCAL_COORDINATION_TOOLS = [
   "whoami", "feedback_send", "hosts_list", "agents_search", "agents_resolve",
   "ask", "work_start", "reply", "current_reply_context", "invocations_get", "invocations_wait",
   "messages_inbox", "messages_channel", "broker_feed", "attachments_read", "show",
@@ -28,7 +28,10 @@ export const SCOUT_MCP_LOCAL_DEFAULT_TOOLS = [
   "providers",
   "connections_status",
   "hub_status", "hub_hooks_preview", "hub_propose_change",
+] as const;
 
+// Local desktop, browser, layer, and window-management (`scua_*`) tools.
+export const SCOUT_MCP_LOCAL_COMPUTER_TOOLS = [
   "scua_browser_status", "scua_browser_profiles", "scua_browser_open", "scua_browser_snapshot",
   "scua_browser_click", "scua_browser_fill", "scua_browser_resize", "scua_browser_screenshot",
   "scua_browser_tabs", "scua_browser_close",
@@ -41,6 +44,12 @@ export const SCOUT_MCP_LOCAL_DEFAULT_TOOLS = [
   "scua_windows", "scua_screenshot",
   "scua_focus", "scua_inspect", "scua_act",
   "scua_wm_windows", "scua_wm_place", "scua_wm_stage", "scua_wm_distribute", "scua_wm_undo",
+] as const;
 
+// The tools in every local coding session. The CLI registers these names and
+// the runtime uses them for Claude's launch allowlist. Not the hosted mcp:core tier.
+export const SCOUT_MCP_LOCAL_DEFAULT_TOOLS = [
+  ...SCOUT_MCP_LOCAL_COORDINATION_TOOLS,
+  ...SCOUT_MCP_LOCAL_COMPUTER_TOOLS,
   ...SCOUT_MCP_APP_BACKING_TOOLS,
 ] as const;
