@@ -10,8 +10,13 @@ import {
 
 import { json, readRequestBody, badRequest } from "./broker-http-helpers.js";
 import { HeldComputerAgentConnection, type HeldAgentCall, type HeldAgentReply } from "./computer-use/agent-connection.js";
-import { LEASE_LIMITS_SECONDS, normalizeDriveNoteLine } from "./computer-use/index.js";
-import { createScoutComputerLauncher, type ScoutComputerLauncher } from "./computer-use/launcher.js";
+import {
+  buildComputerSetupUrl,
+  LEASE_LIMITS_SECONDS,
+  normalizeDriveNoteLine,
+  type ComputerMissingPermission,
+} from "./computer-use/index.js";
+import { createScoutComputerLauncher, openScoutComputerSetupUrl, type ScoutComputerLauncher } from "./computer-use/launcher.js";
 import type { OperatorHubStore } from "./operator-hub.js";
 import type { RuntimeHttpRequestLike, RuntimeHttpResponseLike } from "./portable-types.js";
 
@@ -98,6 +103,10 @@ export type HostAgentComputerDeps = {
   policy?: () => ComputerPolicy;
   /** Optional browser supervision lease lifecycle limits and clock (for tests). */
   browserLease?: BrowserLeaseLifecycleConfig;
+  /** Opens a compact Scout Computer setup URL on missing macOS permissions. Null disables; omitted defaults to `open` on live macOS hosts. */
+  openSetupUrl?: ((url: string) => void | Promise<void>) | null;
+  /** Minimum interval between automatic setup prompts for the same missing permission set. */
+  setupPromptCooldownMs?: number;
 };
 
 export type HostAgentComputer = {
@@ -1036,8 +1045,52 @@ export function createHostAgentComputer(deps: HostAgentComputerDeps = {}): HostA
     }
   }
 
+  const defaultOpenSetupUrl: ((url: string) => void | Promise<void>) | null = deps.openSetupUrl !== undefined
+    ? deps.openSetupUrl
+    : (!deps.call && process.platform === "darwin"
+        ? (setupUrl: string) => openScoutComputerSetupUrl(setupUrl)
+        : null);
+  const setupPromptCooldownMs = deps.setupPromptCooldownMs ?? 15_000;
+  const setupPromptedAt = new Map<string, number>();
+  const setupPromptsInFlight = new Set<string>();
+
+  async function promptComputerSetup(
+    missing: readonly ComputerMissingPermission[],
+    reason?: string,
+  ): Promise<{ missingPermissions: ComputerMissingPermission[]; setupUrl: string; setupPrompted: boolean } | null> {
+    const unique = [...new Set(missing)];
+    if (unique.length === 0) return null;
+    const setupUrl = buildComputerSetupUrl(unique, reason);
+    let setupPrompted = false;
+    if (defaultOpenSetupUrl) {
+      const key = [...unique].sort().join(",");
+      const nowMs = Date.now();
+      const last = setupPromptedAt.get(key) ?? 0;
+      if (!setupPromptsInFlight.has(key) && nowMs - last >= setupPromptCooldownMs) {
+        setupPromptsInFlight.add(key);
+        try {
+          await defaultOpenSetupUrl(setupUrl);
+          setupPromptedAt.set(key, Date.now());
+          setupPrompted = true;
+        } catch {
+          // Non-fatal: do not burn cooldown or claim setupPrompted when launch failed.
+        } finally {
+          setupPromptsInFlight.delete(key);
+        }
+      }
+    }
+    return { missingPermissions: unique, setupUrl, setupPrompted };
+  }
+
+  /** Only explicit bracket codes trigger setup prompts; free-form prose is never parsed. */
+  function missingPermissionsFromCode(code: string | undefined): ComputerMissingPermission[] {
+    if (code === "accessibility_denied") return ["accessibility"];
+    if (code === "screen_recording_denied") return ["screen_recording"];
+    return [];
+  }
+
   /** Maps by the bracket code only. The agent's prose is carried as detail, never read. */
-  function refused(reply: HeldAgentReply, leaseId?: string): HostAgentComputerAnswer {
+  async function refused(reply: HeldAgentReply, leaseId?: string): Promise<HostAgentComputerAnswer> {
     if (reply.failure) return noAnswer(reply);
     const message = typeof reply.error === "string" ? reply.error : "";
     const code = BRACKET_CODE.exec(message)?.[1];
@@ -1046,16 +1099,25 @@ export function createHostAgentComputer(deps: HostAgentComputerDeps = {}): HostA
       // The agent has no such method, or removed it and names the replacement.
       return { status: 503, body: scrubbed({ error: "host_agent_unsupported", ...(detail ? { detail } : {}) }) };
     }
+    const setup = await promptComputerSetup(missingPermissionsFromCode(code));
+    const setupFields = setup
+      ? {
+          missingPermissions: setup.missingPermissions,
+          setupUrl: setup.setupUrl,
+          setupPrompted: setup.setupPrompted,
+          next: `Grant ${setup.missingPermissions.join(" and ")} in the Scout Computer setup card (${setup.setupUrl}) and retry.`,
+        }
+      : {};
     const status = code ? AGENT_CODE_STATUS[code] : undefined;
     if (!code) {
       return { status: 502, body: scrubbed({ error: "host_agent_error", detail: detail || "Scout Computer refused the call without a reason." }) };
     }
     if (status === undefined) {
       // A code newer than this list: still a 502, but the code is passed on so it can be read.
-      return { status: 502, body: scrubbed({ error: code, ...(detail ? { detail } : {}) }) };
+      return { status: 502, body: scrubbed({ error: code, ...(detail ? { detail } : {}), ...setupFields }) };
     }
     const over = leaseId && LEASE_OVER_CODES.has(code) ? leaseEndNote(leaseId, code) : {};
-    const answer = { status, body: scrubbed({ error: code, ...(detail ? { detail } : {}), ...over }) };
+    const answer = { status, body: scrubbed({ error: code, ...(detail ? { detail } : {}), ...over, ...setupFields }) };
     if (leaseId && LEASE_OVER_CODES.has(code)) secrets.delete(leaseId);
     return answer;
   }
@@ -1117,8 +1179,8 @@ export function createHostAgentComputer(deps: HostAgentComputerDeps = {}): HostA
       : `Agent "${verdict.agent}" is not allowed to use Scout Computer capability "${capability}" by policy (${verdict.reason}).`;
     const next = verdict.identityVerified
       ? (capability === "live_desktop"
-          ? `Use screen: "agent" for the off-screen Agent Screen, or propose live desktop access via \`scout computer policy allow --agent ${verdict.agent} --capability live_desktop --propose --rationale "..."\`.`
-          : `Inspect with \`scout computer policy show\` or propose access via \`scout computer policy allow --agent ${verdict.agent} --capability ${capability} --propose --rationale "..."\`.`)
+          ? `Use screen: "agent" for the off-screen Agent Screen, or propose live desktop access via hub_propose_change (kind: "computer-policy") or \`scout computer policy allow --agent ${verdict.agent} --capability live_desktop --propose --rationale "..."\`.`
+          : `Inspect with \`scout computer policy show\` or propose access via hub_propose_change (kind: "computer-policy") or \`scout computer policy allow --agent ${verdict.agent} --capability ${capability} --propose --rationale "..."\`.`)
       : (capability === "live_desktop"
           ? `Use screen: "agent" for the off-screen Agent Screen, or inspect policy with \`scout computer policy show\`.`
           : `Inspect policy with \`scout computer policy show\`.`);
@@ -1388,6 +1450,16 @@ export function createHostAgentComputer(deps: HostAgentComputerDeps = {}): HostA
     const driveToken = randomBytes(32).toString("base64url");
     const boundScreen = params.screen === "live" ? "live" : "agent";
     held.set(leaseId, { secret, tokenHash: hashToken(driveToken), screen: boundScreen, agent: params.agent, begunAt: Date.now(), pendingAtBegin: consent === "pending" });
+    let setupInfo: { missingPermissions: ComputerMissingPermission[]; setupUrl: string; setupPrompted: boolean } | null = null;
+    if (methods?.has("permissions.snapshot")) {
+      const snapshot = await call!("permissions.snapshot", {}, { timeoutMs: 1_500 }).catch(() => ({ ok: false as const, result: undefined }));
+      if (snapshot.ok && snapshot.result) {
+        const missingForTiers: ComputerMissingPermission[] = [];
+        if (tiers.includes("act") && snapshot.result.accessibility === "denied") missingForTiers.push("accessibility");
+        if (tiers.includes("read") && snapshot.result.screenRecording === "denied") missingForTiers.push("screen_recording");
+        setupInfo = await promptComputerSetup(missingForTiers, params.task);
+      }
+    }
     return {
       status: 200,
       body: scrubbed({
@@ -1400,6 +1472,7 @@ export function createHostAgentComputer(deps: HostAgentComputerDeps = {}): HostA
         ...(capped(result.status, 64) ? { status: capped(result.status, 64) } : {}),
         // Set by the agent once a join is accepted; a pending lease gets them later, in drive status.
         ...(consent === "active" ? joined(result) : {}),
+        ...(setupInfo ? setupInfo : {}),
         lease,
       }),
     };
