@@ -49,6 +49,14 @@ const MESSAGES = {
 
 const COLLAB_FAST_PATH_LIMIT = 200;
 
+function isValidCollaborationRecordEntry(value: unknown): value is CollaborationRecord {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const candidate = value as Record<string, unknown>;
+  return typeof candidate.id === "string" && candidate.id.length > 0
+    && typeof candidate.kind === "string" && candidate.kind.length > 0
+    && typeof candidate.state === "string" && candidate.state.length > 0;
+}
+
 async function readOpenPermissionRecords(
   baseUrl: string,
   signal: AbortSignal,
@@ -59,15 +67,15 @@ async function readOpenPermissionRecords(
       `/v1/collaboration/records?kind=question&state=open&limit=${COLLAB_FAST_PATH_LIMIT}`,
       { signal },
     );
-    const records = Array.isArray(payload)
+    const rawRecords = Array.isArray(payload)
       ? payload
       : (payload && typeof payload === "object" && Array.isArray((payload as { records?: unknown }).records))
-        ? (payload as { records: CollaborationRecord[] }).records
+        ? (payload as { records: unknown[] }).records
         : null;
-    if (!records) return null;
+    if (!rawRecords || !rawRecords.every(isValidCollaborationRecordEntry)) return null;
     return {
-      records: records as CollaborationRecord[],
-      exhaustive: records.length < COLLAB_FAST_PATH_LIMIT,
+      records: rawRecords,
+      exhaustive: rawRecords.length < COLLAB_FAST_PATH_LIMIT,
     };
   } catch {
     return null;

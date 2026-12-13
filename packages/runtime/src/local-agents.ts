@@ -3426,13 +3426,32 @@ async function readBrokerReplySnapshot(input?: {
       : Promise.resolve(null),
   ]);
 
+  const flight = invocationPayload?.flight ?? null;
+
   // If a targeted page hit the 500-message ceiling, fall back to a bounded
-  // conversation snapshot so no valid reply is silently truncated.
+  // conversation snapshot so no valid reply is silently truncated, while
+  // always preserving the directly retrieved invocation flight even if the
+  // fallback snapshot omits older completed flights or fails.
   if (messagePages.some((page) => Array.isArray(page) && page.length >= MESSAGE_PAGE_LIMIT)) {
     const fallbackQuery = sinceMs !== undefined
       ? `/v1/snapshot?scope=conversations&since=${sinceMs}`
       : "/v1/snapshot?scope=conversations";
-    return await requestScoutBrokerJson<BrokerSnapshot>(baseUrl, fallbackQuery, { socketPath });
+    const fallbackSnapshot = await requestScoutBrokerJson<BrokerSnapshot>(
+      baseUrl,
+      fallbackQuery,
+      { socketPath },
+    ).catch(() => null);
+    if (fallbackSnapshot) {
+      if (!flight) return fallbackSnapshot;
+      const existingFlights = (fallbackSnapshot as { flights?: Record<string, FlightRecord> }).flights;
+      return {
+        ...fallbackSnapshot,
+        flights: { ...(existingFlights ?? {}), [flight.id]: flight },
+      } as unknown as BrokerSnapshot;
+    }
+    if (!flight) {
+      throw new Error("Bounded broker reply fallback snapshot failed.");
+    }
   }
 
   const messages: Record<string, MessageRecord> = {};
@@ -3442,7 +3461,6 @@ async function readBrokerReplySnapshot(input?: {
       messages[message.id] = message;
     }
   }
-  const flight = invocationPayload?.flight ?? null;
   return {
     messages,
     ...(flight ? { flights: { [flight.id]: flight } } : {}),

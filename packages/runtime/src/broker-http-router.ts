@@ -3068,10 +3068,12 @@ export function createBrokerHttpRouter(
     try {
       const id = decodeURIComponent(conversationReadMatch[1]!);
       if (!id || id.length > 1024) throw new TypeError("invalid conversation id");
-      const allConversations = runtime.peek?.()?.conversations ?? runtime.snapshot().conversations;
       const conversation = brokerService.readConversationById
         ? await brokerService.readConversationById(id)
-        : (Object.hasOwn(allConversations, id) ? allConversations[id]! : null);
+        : (() => {
+            const allConversations = runtime.peek?.()?.conversations ?? runtime.snapshot().conversations;
+            return Object.hasOwn(allConversations, id) ? allConversations[id]! : null;
+          })();
       json(response, conversation ? 200 : 404, conversation ? { conversation } : { error: "conversation_not_found" });
     } catch (error) {
       json(response, error instanceof TypeError || error instanceof URIError ? 400 : 503,

@@ -9,6 +9,7 @@ import {
 import type { NodeDefinition, TrustedPeerRecord } from "@openscout/protocol";
 import { meshPeerFetch, type SignedNodeCard } from "@openscout/runtime";
 import { requestScoutBrokerJson } from "@openscout/runtime/client";
+import { resolveBrokerSocketPathForBaseUrl } from "@openscout/runtime/daemon";
 import { readServiceDefinitionEnvironment } from "@openscout/runtime/extensions";
 import {
   checkTailscaleBinaryPath,
@@ -556,12 +557,15 @@ async function loadBrokerNodeAndMeshNodes(brokerUrl: string): Promise<{
   node: NodeDefinition | null;
   nodes: Record<string, NodeDefinition>;
 }> {
+  const socketPath = resolveBrokerSocketPathForBaseUrl(brokerUrl);
   const [node, rawNodes] = await Promise.all([
     requestScoutBrokerJson<NodeDefinition>(brokerUrl, "/v1/node", {
+      socketPath,
       headers: { accept: "application/json" },
       signal: AbortSignal.timeout(5_000),
     }).catch(() => null),
     requestScoutBrokerJson<Record<string, NodeDefinition>>(brokerUrl, "/v1/mesh/nodes", {
+      socketPath,
       headers: { accept: "application/json" },
       signal: AbortSignal.timeout(5_000),
     }).catch(async () => {
@@ -569,6 +573,7 @@ async function loadBrokerNodeAndMeshNodes(brokerUrl: string): Promise<{
         brokerUrl,
         "/v1/snapshot?scope=identity",
         {
+          socketPath,
           headers: { accept: "application/json" },
           signal: AbortSignal.timeout(5_000),
         },
