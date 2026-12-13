@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -25,6 +25,8 @@ import {
   type OpenScoutProjectConfig,
 } from "./setup.js";
 import { configuredOperatorActorIds } from "./conversations/legacy-ids.js";
+import { resetScoutdProbeClientForTests } from "./system-probes/scoutd-client.js";
+import { invalidateTmuxSessions } from "./system-probes/tmux.js";
 
 const originalHome = process.env.HOME;
 const originalSupportDirectory = process.env.OPENSCOUT_SUPPORT_DIRECTORY;
@@ -94,6 +96,46 @@ function writeProjectManifest(projectRoot: string, config: OpenScoutProjectConfi
 }
 
 describe("local agent lifecycle", () => {
+  test("the first agent list waits for one tmux inventory and distinguishes a missing session", async () => {
+    const home = useIsolatedOpenScoutHome();
+    const bin = join(home, "tmux");
+    const socketPath = join(home, "tmux.sock");
+    writeFileSync(bin, [
+      "#!/bin/sh",
+      'echo call >> "$HOME/queries"',
+      'case " $* " in *" list-sessions "*) ;; *) exit 1 ;; esac',
+      "printf 'present\\t1\\t0\\t1710000000\\t1710003600\\tclaude\\t/workspace\\n'",
+    ].join("\n"), { mode: 0o755 });
+    const previous = {
+      OPENSCOUT_TMUX_SOCKET: process.env.OPENSCOUT_TMUX_SOCKET,
+      OPENSCOUT_TMUX_BIN: process.env.OPENSCOUT_TMUX_BIN,
+      OPENSCOUT_PROBES_SOCKET: process.env.OPENSCOUT_PROBES_SOCKET,
+    };
+    // A dedicated socket keeps this inventory separate from the running host.
+    process.env.OPENSCOUT_TMUX_SOCKET = socketPath;
+    process.env.OPENSCOUT_TMUX_BIN = bin;
+    process.env.OPENSCOUT_PROBES_SOCKET = join(home, "missing-probes.sock");
+    resetScoutdProbeClientForTests();
+    try {
+      const agent = (sessionId: string) => ({
+        agentId: sessionId, definitionId: sessionId, projectName: sessionId, projectRoot: home,
+        source: "manual", defaultHarness: "claude",
+        runtime: { cwd: home, harness: "claude", transport: "tmux", sessionId, wakePolicy: "on_demand" },
+      } as const);
+      await writeRelayAgentOverrides({ present: agent("present"), missing: agent("missing") });
+      const statuses = await listLocalAgents();
+      expect(statuses.map(a => [a.sessionId, a.isOnline])).toEqual([["missing", false], ["present", true]]);
+      expect(readFileSync(join(home, "queries"), "utf8")).toBe("call\n");
+    } finally {
+      invalidateTmuxSessions({ socketPath });
+      for (const [name, value] of Object.entries(previous)) {
+        if (value === undefined) delete process.env[name];
+        else process.env[name] = value;
+      }
+      resetScoutdProbeClientForTests();
+    }
+  });
+
   test("loads agents from the relay-agent file and resolves bindings from disk", async () => {
     const home = useIsolatedOpenScoutHome();
     const workspaceRoot = join(home, "dev");
