@@ -3,9 +3,9 @@
  * One-step operator entry point for hosted npm publication of Scout packages.
  *
  * Fetches canonical public main, verifies all lockstep version sources on that
- * exact commit, creates/verifies the annotated vX.Y.Z tag on origin, dispatches
- * release-package-npm.yml for GitHub OIDC provenance publication, and streams
- * the workflow run until completion.
+ * exact commit, creates/verifies the annotated vX.Y.Z tag on origin (pushing by
+ * immutable tag object ID), dispatches release-package-npm.yml for GitHub OIDC
+ * provenance publication, and watches the exact dispatched workflow run.
  *
  * Never bumps versions or modifies tracked files in the working tree.
  */
@@ -76,11 +76,6 @@ export function normalizeGithubRemote(remote) {
     .replace(/^ssh:\/\/git@github\.com\//, "https://github.com/")
     .replace(/^git\+/, "")
     .replace(/\.git$/, "");
-}
-
-export function redactRemoteUrl(remote) {
-  const trimmed = remote.trim();
-  return trimmed.replace(/^([a-zA-Z][a-zA-Z0-9+.-]*:\/\/)([^/@\s]+)@/, "$1<redacted>@");
 }
 
 export function resolveNpmTag(version) {
@@ -190,14 +185,14 @@ export function assertCanonicalRemoteUrls(remote, fetchUrls, pushUrls) {
   for (const url of nonEmptyFetch) {
     if (normalizeGithubRemote(url) !== CANONICAL_REPOSITORY) {
       throw new Error(
-        `Remote "${remote}" fetch URL must point to ${CANONICAL_REPOSITORY}, got ${redactRemoteUrl(url)}.`,
+        `Remote "${remote}" fetch URL does not match canonical repository ${CANONICAL_REPOSITORY}.`,
       );
     }
   }
   for (const url of nonEmptyPush) {
     if (normalizeGithubRemote(url) !== CANONICAL_REPOSITORY) {
       throw new Error(
-        `Remote "${remote}" push URL must point to ${CANONICAL_REPOSITORY}, got ${redactRemoteUrl(url)}.`,
+        `Remote "${remote}" push URL does not match canonical repository ${CANONICAL_REPOSITORY}.`,
       );
     }
   }
@@ -285,10 +280,20 @@ export function parseLsRemoteTagCommit(stdout, tag) {
   return peeled ?? direct;
 }
 
-function getLocalTagCommit(tag, cwd) {
-  const res = spawnCapture("git", ["rev-parse", "--verify", "--quiet", `refs/tags/${tag}^{commit}`], cwd);
-  if (res.status !== 0) return null;
-  return res.stdout.trim() || null;
+function getLocalTagState(tag, cwd) {
+  const oidRes = spawnCapture("git", ["rev-parse", "--verify", "--quiet", `refs/tags/${tag}`], cwd);
+  if (oidRes.status !== 0) return null;
+  const oid = oidRes.stdout.trim();
+  if (!oid) return null;
+  const commitRes = spawnCapture("git", ["rev-parse", "--verify", "--quiet", `${oid}^{commit}`], cwd);
+  if (commitRes.status !== 0) {
+    throw new Error(`Local tag ${tag} (${oid.slice(0, 8)}) does not resolve to a commit.`);
+  }
+  const commit = commitRes.stdout.trim();
+  if (!commit) {
+    throw new Error(`Local tag ${tag} (${oid.slice(0, 8)}) did not yield a commit SHA.`);
+  }
+  return { oid, commit };
 }
 
 function getRemoteTagCommit(remote, tag, cwd) {
@@ -305,19 +310,19 @@ function getRemoteTagCommit(remote, tag, cwd) {
 
 function assertMatchingTagState(remote, tag, targetSha, cwd) {
   const shortSha = targetSha.slice(0, 8);
-  const localTagSha = getLocalTagCommit(tag, cwd);
+  const localTag = getLocalTagState(tag, cwd);
   const remoteTagSha = getRemoteTagCommit(remote, tag, cwd);
   if (remoteTagSha && remoteTagSha !== targetSha) {
     throw new Error(
       `Remote tag ${tag} already exists on ${remote} at ${remoteTagSha.slice(0, 8)}, not ${shortSha}. Refusing to overwrite.`,
     );
   }
-  if (localTagSha && localTagSha !== targetSha) {
+  if (localTag && localTag.commit !== targetSha) {
     throw new Error(
-      `Local tag ${tag} already exists at ${localTagSha.slice(0, 8)}, not ${shortSha}. Delete or inspect the local tag before publishing.`,
+      `Local tag ${tag} already exists at ${localTag.commit.slice(0, 8)}, not ${shortSha}. Delete or inspect the local tag before publishing.`,
     );
   }
-  return { localTagSha, remoteTagSha };
+  return { localTag, remoteTagSha };
 }
 
 function fetchRemoteMainSha(remote, cwd) {
@@ -335,58 +340,37 @@ function checkGhAuth(cwd) {
   }
 }
 
-function listWorkflowDispatchRuns(cwd) {
-  const res = spawnCapture(
-    "gh",
-    [
-      "run",
-      "list",
-      "--repo",
-      CANONICAL_GITHUB_REPOSITORY,
-      "--workflow",
-      RELEASE_WORKFLOW,
-      "--event",
-      "workflow_dispatch",
-      "--limit",
-      "10",
-      "--json",
-      "databaseId,url,headSha,status,createdAt",
-    ],
-    cwd,
+export function parseDispatchedRunUrl(output) {
+  const pattern = new RegExp(
+    `https://github\\.com/${CANONICAL_GITHUB_REPOSITORY}/actions/runs/(\\d+)`,
+    "g",
   );
-  if (res.status !== 0) {
-    const detail = (res.stderr || res.stdout || "").trim();
-    throw new Error(`Could not list ${RELEASE_WORKFLOW} runs.${detail ? `\n${detail}` : ""}`);
-  }
-  return res.stdout.trim() ? JSON.parse(res.stdout) : [];
-}
-
-export function findDispatchedRun(runs, targetSha, knownRunIds, dispatchedAtMs) {
-  const cutoff = dispatchedAtMs - 5_000;
-  const matches = runs.filter((run) => {
-    if (knownRunIds.has(run.databaseId)) return false;
-    if (run.headSha !== targetSha) return false;
-    const createdMs = Date.parse(run.createdAt ?? "");
-    return Number.isFinite(createdMs) && createdMs >= cutoff;
-  });
-  if (matches.length === 1) return matches[0];
-  if (matches.length > 1) {
+  const matches = [...output.matchAll(pattern)];
+  const uniqueIds = [...new Set(matches.map((match) => match[1]))];
+  if (uniqueIds.length === 0) return null;
+  if (uniqueIds.length > 1) {
     throw new Error(
-      `Multiple new ${RELEASE_WORKFLOW} runs matched ${targetSha.slice(0, 8)} (${matches.map((r) => r.databaseId).join(", ")}); refusing to guess which run to watch.`,
+      `Workflow dispatch output referenced multiple run IDs (${uniqueIds.join(", ")}); refusing to guess.`,
     );
   }
-  return null;
+  const databaseId = uniqueIds[0];
+  return {
+    databaseId,
+    url: `https://github.com/${CANONICAL_GITHUB_REPOSITORY}/actions/runs/${databaseId}`,
+  };
 }
 
-async function waitForDispatchedRun(targetSha, knownRunIds, dispatchedAtMs, cwd) {
-  const deadline = Date.now() + 30_000;
-  while (Date.now() < deadline) {
-    const runs = listWorkflowDispatchRuns(cwd);
-    const match = findDispatchedRun(runs, targetSha, knownRunIds, dispatchedAtMs);
-    if (match) return match;
-    await new Promise((resolve) => setTimeout(resolve, 2000));
+function dispatchWorkflow(dispatchArgs, cwd) {
+  const label = ["gh", ...dispatchArgs].join(" ");
+  console.log(`\n$ ${label}`);
+  const result = spawnCapture("gh", dispatchArgs, cwd);
+  if (result.stdout) process.stdout.write(result.stdout);
+  if (result.stderr) process.stderr.write(result.stderr);
+  if (result.error) throw result.error;
+  if ((result.status ?? 1) !== 0) {
+    throw new Error(`${label} exited with status ${result.status}`);
   }
-  return null;
+  return parseDispatchedRunUrl(`${result.stdout ?? ""}\n${result.stderr ?? ""}`);
 }
 
 async function confirmPublish(promptText) {
@@ -432,8 +416,8 @@ export async function main(argv = process.argv.slice(2), cwd = repoRoot) {
 
   const tagAction = initialTags.remoteTagSha
     ? `reuse existing remote tag ${tag} at ${shortSha}`
-    : initialTags.localTagSha
-      ? `push existing local tag ${tag} (${shortSha}) to ${options.remote}`
+    : initialTags.localTag
+      ? `push existing local tag ${tag} (${initialTags.localTag.oid.slice(0, 8)} -> ${shortSha}) to ${options.remote}`
       : `create annotated tag ${tag} at ${shortSha} and push to ${options.remote}`;
 
   console.log("");
@@ -466,11 +450,12 @@ export async function main(argv = process.argv.slice(2), cwd = repoRoot) {
 
   if (options.dryRun) {
     console.log("\nDry run passed (all 11 lockstep version sources verified). Commands that would run:");
-    if (!initialTags.localTagSha) {
+    if (!initialTags.localTag) {
       console.log(`  git tag -a ${tag} ${targetSha} -m "Scout ${version}"`);
     }
     if (!initialTags.remoteTagSha) {
-      console.log(`  git push ${options.remote} refs/tags/${tag}`);
+      const pushRef = initialTags.localTag ? `${initialTags.localTag.oid}:refs/tags/${tag}` : `<tag-oid>:refs/tags/${tag}`;
+      console.log(`  git push ${options.remote} ${pushRef}`);
     }
     console.log(`  gh ${dispatchArgs.join(" ")}`);
     return;
@@ -498,11 +483,20 @@ export async function main(argv = process.argv.slice(2), cwd = repoRoot) {
   }
   const preMutationTags = assertMatchingTagState(options.remote, tag, targetSha, cwd);
 
-  if (!preMutationTags.localTagSha) {
+  let verifiedLocalTag = preMutationTags.localTag;
+  if (!verifiedLocalTag) {
     runInherited("git", ["tag", "-a", tag, targetSha, "-m", `Scout ${version}`], cwd);
+    verifiedLocalTag = getLocalTagState(tag, cwd);
+    if (!verifiedLocalTag || verifiedLocalTag.commit !== targetSha) {
+      throw new Error(
+        `Created tag ${tag} did not resolve to ${shortSha}; refusing to push.`,
+      );
+    }
   }
+
+  // Push by verified immutable tag object ID so a concurrent local ref change cannot redirect the push.
   if (!preMutationTags.remoteTagSha) {
-    runInherited("git", ["push", options.remote, `refs/tags/${tag}`], cwd);
+    runInherited("git", ["push", options.remote, `${verifiedLocalTag.oid}:refs/tags/${tag}`], cwd);
   }
 
   // Confirm remote tag and remote main still match targetSha before workflow dispatch.
@@ -519,17 +513,12 @@ export async function main(argv = process.argv.slice(2), cwd = repoRoot) {
     );
   }
 
-  const knownRunIds = new Set(listWorkflowDispatchRuns(cwd).map((run) => run.databaseId));
-  const dispatchedAtMs = Date.now();
-  runInherited("gh", dispatchArgs, cwd);
-
   const actionsUrl = `https://github.com/${CANONICAL_GITHUB_REPOSITORY}/actions/workflows/${RELEASE_WORKFLOW}`;
-  console.log("\nLocating GitHub Actions run...");
-  const run = await waitForDispatchedRun(targetSha, knownRunIds, dispatchedAtMs, cwd);
+  const run = dispatchWorkflow(dispatchArgs, cwd);
   if (!run) {
     if (options.watch) {
       throw new Error(
-        `Dispatched ${RELEASE_WORKFLOW} for ${tag}, but could not confirm the new workflow run within 30s. Inspect ${actionsUrl} before retrying.`,
+        `Dispatched ${RELEASE_WORKFLOW} for ${tag}, but gh did not return a workflow run URL to watch (upgrade gh CLI or re-run with --no-watch). Inspect ${actionsUrl}.`,
       );
     }
     console.log(`Dispatched ${RELEASE_WORKFLOW} for ${tag}. Check status at:\n  ${actionsUrl}`);
@@ -544,7 +533,7 @@ export async function main(argv = process.argv.slice(2), cwd = repoRoot) {
 
   runInherited(
     "gh",
-    ["run", "watch", String(run.databaseId), "--repo", CANONICAL_GITHUB_REPOSITORY, "--exit-status"],
+    ["run", "watch", run.databaseId, "--repo", CANONICAL_GITHUB_REPOSITORY, "--exit-status"],
     cwd,
   );
   console.log(`\nPublished Scout ${tag} (${npmTag}) with OIDC provenance: ${run.url}`);
