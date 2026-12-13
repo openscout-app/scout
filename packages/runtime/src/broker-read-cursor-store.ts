@@ -56,6 +56,11 @@ export type BrokerReadCursorStoreOptions = {
    * archive and is still a valid read position.
    */
   readMessage: (messageId: string) => Promise<MessageRecord | undefined>;
+  /**
+   * Point read of any durable conversation. The runtime registry is rebuilt
+   * from the journal and does not hold every older conversation; SQLite does.
+   */
+  readConversation: (conversationId: string) => Promise<ConversationDefinition | undefined>;
   journal: { visitDeliveries(visitor: (delivery: DeliveryIntent) => void | Promise<void>, options?: { activeOnly?: boolean }): Promise<void> };
   updateDeliveryStatusIf: (
     input: DeliveryStatusUpdateInput,
@@ -97,8 +102,7 @@ export class BrokerReadCursorStore {
     conversationId: string,
     input: ReadCursorResolveInput,
   ): Promise<ConversationReadCursor> => {
-    const conversation = this.options.runtime.conversation(conversationId);
-    if (!conversation) {
+    if (!await this.options.readConversation(conversationId)) {
       throw new Error(`conversation ${conversationId} not found`);
     }
 
@@ -176,7 +180,7 @@ export class BrokerReadCursorStore {
   readonly updatePreferences = async (
     conversationId: string, actorId: string, change: unknown,
   ): Promise<ChatAttentionPreferences> => {
-    if (!actorId.trim() || !this.options.runtime.conversation(conversationId)) throw new Error("Conversation and actor are required.");
+    if (!actorId.trim() || !await this.options.readConversation(conversationId)) throw new Error("Conversation and actor are required.");
     // Validate the request before creating any identity or durable record.
     applyChatAttentionPreferenceChange(undefined, change);
     await this.options.ensureActor(actorId);

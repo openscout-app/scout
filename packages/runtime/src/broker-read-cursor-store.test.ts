@@ -59,9 +59,12 @@ function createStore(input: {
   deliveries?: DeliveryIntent[];
   /** Messages that history rotation moved out of the runtime's live window. */
   durableHistory?: MessageRecord[];
+  /** Conversations that exist only in the durable store, not the runtime registry. */
+  durableConversations?: ConversationDefinition[];
 } = {}) {
   const runtime = createInMemoryControlRuntime({}, { localNodeId: "node-1" });
   const durableHistory = new Map((input.durableHistory ?? []).map((message) => [message.id, message]));
+  const durableConversations = new Map((input.durableConversations ?? []).map((conversation) => [conversation.id, conversation]));
   const appended: BrokerJournalEntry[][] = [];
   const ensuredActors: string[] = [];
   const deliveryUpdates: unknown[] = [];
@@ -96,6 +99,7 @@ function createStore(input: {
       ensuredActors.push(actorId);
     },
     readMessage: async (messageId) => await runtime.readMessage(messageId) ?? durableHistory.get(messageId),
+    readConversation: async (conversationId) => runtime.conversation(conversationId) ?? durableConversations.get(conversationId),
     journal: {
       async visitDeliveries(visitor) {
         for (const delivery of input.deliveries ?? []) await visitor(delivery);
@@ -141,6 +145,34 @@ describe("BrokerReadCursorStore", () => {
     expect(runtime.readCursor("conversation-1", "operator")).toBeUndefined();
     expect(deliveryUpdates).toEqual([]);
     expect(appended.flat().every(entry => entry.kind === "conversation.read_cursor.upsert")).toBe(true);
+  });
+
+  test("resolves read positions and preferences for conversations only in the durable store", async () => {
+    const older = { ...testConversation(), id: "conversation-old", kind: "channel" as const };
+    const { runtime, store } = createStore({
+      durableConversations: [older],
+      durableHistory: [testMessage({ id: "message-old", conversationId: "conversation-old" })],
+    });
+    expect(runtime.conversation("conversation-old")).toBeUndefined();
+
+    const cursor = await store.resolve("conversation-old", { actorId: "agent-1", lastReadMessageId: "message-old" });
+    expect(cursor).toEqual(expect.objectContaining({ conversationId: "conversation-old", lastReadMessageId: "message-old" }));
+    await store.record(cursor);
+    expect(runtime.readCursor("conversation-old", "agent-1")?.lastReadMessageId).toBe("message-old");
+
+    await store.updatePreferences("conversation-old", "agent-1", { notificationMode: "mentions" });
+    expect(runtime.readCursor("conversation-old", "agent-1")?.metadata?.chatAttention).toEqual(
+      expect.objectContaining({ notificationMode: "mentions" }),
+    );
+  });
+
+  test("still reports an unknown conversation as not found", async () => {
+    const { store, ensuredActors } = createStore();
+    await expect(store.resolve("conversation-missing", { actorId: "agent-1" }))
+      .rejects.toThrow("conversation conversation-missing not found");
+    await expect(store.updatePreferences("conversation-missing", "agent-1", { notificationMode: "mentions" }))
+      .rejects.toThrow();
+    expect(ensuredActors).toEqual([]);
   });
 
   test("records read cursors durably and updates runtime state", async () => {

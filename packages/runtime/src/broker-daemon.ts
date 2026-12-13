@@ -802,6 +802,13 @@ const projection = new WorkerSQLiteProjection(dbPath, journalPath, journal, { di
  */
 const readDurableMessage = async (id: string): Promise<MessageRecord | undefined> => await runtime.readMessage(id)
   ?? (sqliteDisabled ? historicalReader.read<MessageRecord>("message", id) : (await projection.readMessages([id])).get(id));
+/**
+ * Any durable conversation by id. The runtime registry is rebuilt from the
+ * journal, which no longer holds older conversations; SQLite does. One row
+ * read, never the full snapshot.
+ */
+const readDurableConversation = async (id: string): Promise<ConversationDefinition | undefined> => runtime.conversation(id)
+  ?? sharedControlPlaneStore?.get().getConversation(id) ?? undefined;
 let observedSessionReducer: ObservedSessionReducer | null = null;
 let unsubscribeObservedSessionReducer: (() => void) | null = null;
 let projectionWarmStarted = false;
@@ -1241,6 +1248,7 @@ const readCursorStore = new BrokerReadCursorStore({
   nodeId,
   ensureActor: ensureBrokerActorForDelivery,
   readMessage: readDurableMessage,
+  readConversation: readDurableConversation,
   journal,
   updateDeliveryStatusIf: deliveryStore.updateDeliveryStatusIf,
 });
