@@ -177,7 +177,10 @@ const LEGACY_LEDGER_FILE = ".ledger.json";
  * Keep unmigrated homes in place until the journalled move actually runs. */
 function instanceDirectory(home: string): string {
   const migrated = join(home, ".openscout", "state", OPENSCOUT_INSTANCES_DIRECTORY);
-  return existsSync(migrated) ? migrated : join(home, ".openscout", OPENSCOUT_INSTANCES_DIRECTORY);
+  const legacy = join(home, ".openscout", OPENSCOUT_INSTANCES_DIRECTORY);
+  if (existsSync(migrated)) return migrated;
+  if (existsSync(legacy)) return legacy;
+  return existsSync(join(home, ".openscout", "state")) ? migrated : legacy;
 }
 
 export function openScoutInstanceRegistryDir(env: Env = process.env, home: string = homedir()): string {
