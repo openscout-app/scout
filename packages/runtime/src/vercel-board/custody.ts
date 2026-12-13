@@ -302,16 +302,18 @@ export class VercelBoardCustody {
     const task = message.task;
     if (!task) return;
     const active = this.deps.store.activeCustody(this.deps.connection.id);
-    const blocked = active.find(entry => entry.taskId === message.id && entry.state === "blocked");
-    if (blocked) {
+    const row = active.find(entry => entry.taskId === message.id && (entry.state === "blocked" || entry.state === "held"));
+    if (!row) return;
+    // A resume can receive the new grant before the feed delivers the
+    // preceding hold or unblock. Older epochs cannot revoke a newer grant.
+    if (row.epoch !== null && task.epoch < row.epoch) return;
+    if (row.state === "blocked") {
       // Held for a person: only a cancel or someone else's claim ends Scout's part. A lifted hold waits for the flight.
-      if (task.state === "canceled") await this.lostBlocked(blocked, `canceled${task.reason ? `: ${task.reason}` : ""}`);
-      else if (task.state === "ready" && task.epoch === blocked.epoch && this.deps.returnsToPool?.(message)) await this.returnToPool(blocked);
-      else if (task.state === "claimed" && task.epoch !== blocked.epoch) await this.lostBlocked(blocked, `claimed by ${task.claim ? vercelBoardPrincipalOf(task.claim.actor) : "another worker"}`);
+      if (task.state === "canceled") await this.lostBlocked(row, `canceled${task.reason ? `: ${task.reason}` : ""}`);
+      else if (task.state === "ready" && task.epoch === row.epoch && this.deps.returnsToPool?.(message)) await this.returnToPool(row);
+      else if (task.state === "claimed" && task.epoch !== row.epoch) await this.lostBlocked(row, `claimed by ${task.claim ? vercelBoardPrincipalOf(task.claim.actor) : "another worker"}`);
       return;
     }
-    const row = active.find(entry => entry.taskId === message.id && entry.state === "held");
-    if (!row) return;
     if (task.epoch === row.epoch && task.state === "claimed") return;
     const cause = task.state === "blocked" && task.blocked?.kind === "edited" ? "root edited by someone else"
       : task.state === "canceled" ? `canceled${task.reason ? `: ${task.reason}` : ""}`

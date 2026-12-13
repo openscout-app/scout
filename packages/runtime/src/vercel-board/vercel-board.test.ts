@@ -938,6 +938,7 @@ test("waiting on a person holds the task and stops renewing; the answer resumes 
   h.flights.set(row.flightId!, asking("Which branch should I review?"));
   await h.custody.tick();
   expect(h.board.task(id)).toMatchObject({ state: "blocked", blocked: { kind: "needs_input", reason: "Which branch should I review?" }, claim: null });
+  const { cursor } = await h.transport.events({ channel: "work" });
   expect(h.store.custody("c1", row.attemptId)).toMatchObject({ state: "blocked", outcome: "blocked", token: null });
   h.time.advance(600_000); // a long wait: no renewal, no lost claim
   await h.custody.tick();
@@ -952,6 +953,12 @@ test("waiting on a person holds the task and stops renewing; the answer resumes 
   // Lifted as the principal, claimed again as the role.
   expect(h.board.requests.find(request => request.path === `/tasks/${id}/unblock`)!.headers["x-board-profile"]).toBeUndefined();
   expect(h.board.task(id)!.claim!.actor).toBe(`${h.board.principal}+reviewer`);
+  // The feed can deliver the earlier unblock after the resume claim lands.
+  const { events } = await h.transport.events({ channel: "work", after: cursor });
+  const unblocked = events.find(event => event.type === "task.unblocked")!.message!;
+  expect(unblocked.task).toMatchObject({ state: "ready", epoch: 1, claim: null });
+  await h.custody.observe(unblocked);
+  expect(h.store.custody("c1", next.attemptId)!.state).toBe("held");
   h.flights.set(row.flightId!, { state: "completed", output: "Approved: the change is right.", metadata: REPLIED });
   await h.custody.tick();
   expect(h.board.task(id)).toMatchObject({ state: "completed", result: "Approved: the change is right." });
@@ -973,9 +980,14 @@ test("an answer that finishes the flight while the task is held claims once more
 test("a task cancelled on the board while held for a person ends Scout's part", async () => {
   const h = custodyHarness();
   const id = h.board.createTask({ channel: "work", text: "Review" });
+  h.board.claimAs(id, "local:user:other+bot", 1);
+  const expired = (await h.transport.message(id))!;
+  h.time.advance(2_000);
   const row = await h.custody.claim({ taskId: id, workId: "", agentId: "agent-1", startedBy: "operator" });
   h.flights.set(row.flightId!, asking("Ship it?"));
   await h.custody.tick();
+  await h.custody.observe(expired);
+  expect(h.store.custody("c1", row.attemptId)!.state).toBe("blocked");
   h.board.cancel(id);
   await h.custody.observe((await h.transport.message(id))!);
   expect(h.store.custody("c1", row.attemptId)).toMatchObject({ state: "lost", detail: "canceled" });
