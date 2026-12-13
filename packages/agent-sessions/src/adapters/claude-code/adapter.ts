@@ -20,6 +20,7 @@
 //   tool_use/tool_result  → legacy top-level action records
 //   stream_event          → partial deltas
 //   result                → turn complete
+//   control_response      → acknowledges a control_request (interrupt)
 //   error                 → error blocks
 
 import { existsSync, readdirSync, statSync } from "node:fs";
@@ -275,8 +276,14 @@ export class ClaudeCodeAdapter extends BaseAdapter {
   }
 
   interrupt(): void {
-    if (this.process && !this.process.killed) {
-      this.process.kill("SIGINT");
+    // Stop the turn through the stream-json control protocol. SIGINT ends a
+    // headless Claude Code process, which closes the session with the turn.
+    if (this.process?.stdin.writable) {
+      this.process.stdin.write(JSON.stringify({
+        type: "control_request",
+        request_id: `interrupt-${this.sequence}`,
+        request: { subtype: "interrupt" },
+      }) + "\n");
     }
     this.emitNormalized(this.normalizer.ingest({
       source: "adapter_control",

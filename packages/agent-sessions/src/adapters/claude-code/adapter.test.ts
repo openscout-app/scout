@@ -364,6 +364,69 @@ for await (const line of rl) {
     await adapter.shutdown();
   });
 
+  test("stops a turn over the control protocol and keeps the session for the next prompt", async () => {
+    const tempRoot = mkdtempSync(join(tmpdir(), "openscout-claude-interrupt-"));
+    tempPaths.add(tempRoot);
+
+    // Exits on SIGINT, as headless Claude Code does, so a signal would close the session.
+    writeFakeClaudeExecutable(tempRoot, `#!/usr/bin/env bun
+import readline from "node:readline";
+process.on("SIGINT", () => process.exit(130));
+const out = (record) => console.log(JSON.stringify(record));
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+let prompts = 0;
+for await (const line of rl) {
+  if (!line.trim()) continue;
+  const record = JSON.parse(line);
+  if (record.type === "control_request") {
+    out({ type: "control_response", response: { subtype: "success", request_id: record.request_id } });
+    out({ type: "result", subtype: "error_during_execution", is_error: true });
+    continue;
+  }
+  prompts += 1;
+  out({ type: "stream_event", event: { type: "message_start" } });
+  out({ type: "stream_event", event: { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } } });
+  out({ type: "stream_event", event: { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: prompts === 1 ? "partial" : "still here" } } });
+  if (prompts > 1) {
+    out({ type: "stream_event", event: { type: "content_block_stop", index: 0 } });
+    out({ type: "result", subtype: "success", is_error: false });
+  }
+}
+`);
+
+    process.env.PATH = `${tempRoot}:${originalPath ?? ""}`;
+    const adapter = createAdapter({
+      sessionId: `claude-test-${crypto.randomUUID()}`,
+      name: "Claude Interrupt Test",
+      cwd: tempRoot,
+      env: { PATH: process.env.PATH },
+    });
+    const collector = createEventCollector();
+    adapter.on("event", (event) => collector.push(event));
+
+    await adapter.start();
+    adapter.send({ sessionId: adapter.session.id, text: "long one" });
+    await collector.waitFor((events) => events.some((event) => event.event === "block:delta"));
+    adapter.interrupt();
+    await collector.waitFor((events) => events.some((event) => event.event === "turn:end"));
+
+    const firstEnd = collector.events.findIndex((event) => event.event === "turn:end");
+    expect(collector.events[firstEnd]).toEqual(expect.objectContaining({ status: "stopped" }));
+    // The streaming text block closes with the turn instead of staying open.
+    const textBlock = collector.events.find((event) => event.event === "block:start" && event.block.type === "text");
+    const blockEnd = collector.events.findIndex((event) => event.event === "block:end"
+      && textBlock?.event === "block:start" && event.blockId === textBlock.block.id);
+    expect(blockEnd).toBeGreaterThanOrEqual(0);
+    expect(blockEnd).toBeLessThan(firstEnd);
+
+    adapter.send({ sessionId: adapter.session.id, text: "are you there" });
+    await collector.waitFor((events) => events.filter((event) => event.event === "turn:end").length >= 2);
+    const ends = collector.events.filter((event) => event.event === "turn:end");
+    expect(ends.map((event) => event.event === "turn:end" && event.status)).toEqual(["stopped", "completed"]);
+
+    await adapter.shutdown();
+  });
+
   test("fails the turn when Claude reports an API error as a successful result", async () => {
     const tempRoot = mkdtempSync(join(tmpdir(), "openscout-claude-auth-"));
     tempPaths.add(tempRoot);

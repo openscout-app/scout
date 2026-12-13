@@ -62,6 +62,8 @@ export class ClaudeCodeEventNormalizer implements HarnessEventNormalizer {
   private questionBlockMap = new Map<string, string>();
   private activeStreamBlocks = new Map<number, TextualBlock>();
   private sawStreamTextThisTurn = false;
+  /** An interrupted turn still owes Claude Code's `error_during_execution` result; it must not end the next turn. */
+  private interruptResultPending = false;
 
   constructor(context: HarnessEventNormalizerContext, options: ClaudeCodeNormalizerOptions = {}) {
     this.context = context;
@@ -143,7 +145,11 @@ export class ClaudeCodeEventNormalizer implements HarnessEventNormalizer {
       }
       case "interrupt": {
         if (!this.currentTurn) return [];
-        return this.endTurn(this.currentTurn, "stopped");
+        // Close the blocks that were streaming, so none reads as still going.
+        const events = this.completeOpenStreamBlocks();
+        events.push(...this.endTurn(this.currentTurn, "stopped"));
+        this.interruptResultPending = true;
+        return events;
       }
       case "transport_error": {
         if (!this.currentTurn) return [];
@@ -590,6 +596,10 @@ export class ClaudeCodeEventNormalizer implements HarnessEventNormalizer {
   }
 
   private handleResult(event: Record<string, unknown>): AgentSessionStreamEvent[] {
+    // Only the next result can be the interrupted turn's.
+    const owedByInterrupt = this.interruptResultPending;
+    this.interruptResultPending = false;
+    if (owedByInterrupt && event.subtype === "error_during_execution") return [];
     const events: AgentSessionStreamEvent[] = [];
     events.push(...this.completeOpenStreamBlocks());
 
