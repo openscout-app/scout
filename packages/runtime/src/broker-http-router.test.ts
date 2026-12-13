@@ -1849,7 +1849,7 @@ test("the flight list returns unfinished flights from peek and never scans a sna
   expect((byRequester.body as { flights: Array<{ id: string }> }).flights).toHaveLength(3);
   const byOther = await requestRouter(h, "GET", "/v1/flights?requesterId=nobody");
   expect(byOther.response.status).toBe(200);
-  expect(byOther.body).toEqual({ flights: [], totalMatched: 0, stateFiltered: false });
+  expect(byOther.body).toEqual({ flights: [], totalMatched: 0, stateFiltered: false, flightIdFiltered: false });
   const byState = await requestRouter(h, "GET", "/v1/flights?requesterId=operator&state=failed&limit=2");
   expect(byState.response.status).toBe(200);
   expect(byState.body).toMatchObject({ totalMatched: 1, stateFiltered: true, flights: [{ id: "failed", state: "failed" }] });

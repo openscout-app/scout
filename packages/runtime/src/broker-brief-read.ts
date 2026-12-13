@@ -461,7 +461,11 @@ export function createBrokerBriefRead(deps: BrokerBriefReadDeps) {
 
     const agentsOutcomePromise = runWithBudget(async () => {
       const snap = await deps.readAgentsSnapshot();
-      const endpoints = snap.endpoints ?? deps.readEndpoints?.() ?? {};
+      const snapEndpoints = snap.endpoints;
+      const endpoints =
+        snapEndpoints && Object.keys(snapEndpoints).length > 0
+          ? snapEndpoints
+          : (deps.readEndpoints?.() ?? snapEndpoints ?? {});
       return projectBriefAgents(snap.agents, endpoints, deps.nodeId, agentLimit);
     }, deadlineMono);
 
