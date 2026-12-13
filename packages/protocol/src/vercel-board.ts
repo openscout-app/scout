@@ -306,7 +306,7 @@ export interface VercelBoardRoomWakeRecord {
   agentId: string;
   messageIds: string[];
   skippedCount: number;
-  reason: "mention" | "thread_subscription";
+  reason: "mention" | "thread_subscription" | "direct-reply" | "broadcast";
   at: number;
   flightId?: string;
   error?: string;
