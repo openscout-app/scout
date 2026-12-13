@@ -375,21 +375,35 @@ process.on("SIGINT", () => process.exit(130));
 const out = (record) => console.log(JSON.stringify(record));
 const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
 let prompts = 0;
+let interrupts = 0;
 for await (const line of rl) {
   if (!line.trim()) continue;
   const record = JSON.parse(line);
   if (record.type === "control_request") {
+    if (record.request?.subtype !== "interrupt" || typeof record.request_id !== "string") {
+      out({ type: "control_response", response: { subtype: "error", request_id: record.request_id, error: "bad subtype" } });
+      continue;
+    }
+    interrupts += 1;
     out({ type: "control_response", response: { subtype: "success", request_id: record.request_id } });
+    out({ type: "result", subtype: "error_during_execution", is_error: true });
+    // Emit a stray duplicate result right after the stopped turn to verify it never poisons the next turn.
     out({ type: "result", subtype: "error_during_execution", is_error: true });
     continue;
   }
   prompts += 1;
   out({ type: "stream_event", event: { type: "message_start" } });
   out({ type: "stream_event", event: { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } } });
-  out({ type: "stream_event", event: { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: prompts === 1 ? "partial" : "still here" } } });
-  if (prompts > 1) {
+  out({ type: "stream_event", event: { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: prompts === 1 ? "partial" : "still here:" + interrupts } } });
+  if (prompts === 1) {
+    out({ type: "tool_use", tool_use_id: "bash-1", tool_name: "Bash", input: { command: "sleep 10" } });
+    out({ type: "tool_use", tool_use_id: "ask-1", tool_name: "AskUserQuestion", input: { questions: [{ question: "Proceed?" }] } });
+  } else if (prompts === 2) {
     out({ type: "stream_event", event: { type: "content_block_stop", index: 0 } });
     out({ type: "result", subtype: "success", is_error: false });
+  } else {
+    out({ type: "stream_event", event: { type: "content_block_stop", index: 0 } });
+    out({ type: "result", subtype: "error_during_execution", is_error: true, result: "real turn failure" });
   }
 }
 `);
@@ -406,24 +420,191 @@ for await (const line of rl) {
 
     await adapter.start();
     adapter.send({ sessionId: adapter.session.id, text: "long one" });
-    await collector.waitFor((events) => events.some((event) => event.event === "block:delta"));
+    await collector.waitFor((events) => events.some((event) => event.event === "block:start" && event.block.type === "question"));
+    // Repeated interrupt calls while one is in flight send only a single control_request.
+    adapter.interrupt();
     adapter.interrupt();
     await collector.waitFor((events) => events.some((event) => event.event === "turn:end"));
 
     const firstEnd = collector.events.findIndex((event) => event.event === "turn:end");
     expect(collector.events[firstEnd]).toEqual(expect.objectContaining({ status: "stopped" }));
-    // The streaming text block closes with the turn instead of staying open.
+    // Streaming text, tool action, and question blocks all close before turn:end.
     const textBlock = collector.events.find((event) => event.event === "block:start" && event.block.type === "text");
-    const blockEnd = collector.events.findIndex((event) => event.event === "block:end"
-      && textBlock?.event === "block:start" && event.blockId === textBlock.block.id);
-    expect(blockEnd).toBeGreaterThanOrEqual(0);
-    expect(blockEnd).toBeLessThan(firstEnd);
+    const actionBlock = collector.events.find((event) => event.event === "block:start" && event.block.type === "action");
+    const questionBlock = collector.events.find((event) => event.event === "block:start" && event.block.type === "question");
+    for (const blockEvent of [textBlock, actionBlock, questionBlock]) {
+      const blockEnd = collector.events.findIndex((event) => event.event === "block:end"
+        && blockEvent?.event === "block:start" && event.blockId === blockEvent.block.id);
+      expect(blockEnd).toBeGreaterThanOrEqual(0);
+      expect(blockEnd).toBeLessThan(firstEnd);
+    }
 
+    // Turn 2 completes cleanly and confirms only one control_request reached the child.
     adapter.send({ sessionId: adapter.session.id, text: "are you there" });
     await collector.waitFor((events) => events.filter((event) => event.event === "turn:end").length >= 2);
-    const ends = collector.events.filter((event) => event.event === "turn:end");
-    expect(ends.map((event) => event.event === "turn:end" && event.status)).toEqual(["stopped", "completed"]);
+    const secondDelta = collector.events.find((event) => event.event === "block:delta" && event.text.includes("still here:"));
+    expect(secondDelta).toEqual(expect.objectContaining({ text: "still here:1" }));
 
+    // Turn 3's genuine error_during_execution is never swallowed.
+    adapter.send({ sessionId: adapter.session.id, text: "fail genuinely" });
+    await collector.waitFor((events) => events.filter((event) => event.event === "turn:end").length >= 3);
+    const ends = collector.events.filter((event) => event.event === "turn:end");
+    expect(ends.map((event) => event.event === "turn:end" && event.status)).toEqual(["stopped", "completed", "failed"]);
+
+    await adapter.shutdown();
+  });
+
+  test("does not report stopped when Claude rejects an interrupt", async () => {
+    const tempRoot = mkdtempSync(join(tmpdir(), "openscout-claude-interrupt-reject-"));
+    tempPaths.add(tempRoot);
+
+    writeFakeClaudeExecutable(tempRoot, `#!/usr/bin/env bun
+import readline from "node:readline";
+const out = (record) => console.log(JSON.stringify(record));
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+for await (const line of rl) {
+  if (!line.trim()) continue;
+  const record = JSON.parse(line);
+  if (record.type === "control_request") {
+    out({ type: "control_response", response: { subtype: "error", request_id: record.request_id, error: "busy" } });
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    out({ type: "result", subtype: "success", is_error: false });
+    continue;
+  }
+  out({ type: "stream_event", event: { type: "message_start" } });
+  out({ type: "stream_event", event: { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } } });
+  out({ type: "stream_event", event: { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "working" } } });
+}
+`);
+
+    process.env.PATH = `${tempRoot}:${originalPath ?? ""}`;
+    const adapter = createAdapter({
+      sessionId: `claude-test-${crypto.randomUUID()}`,
+      name: "Claude Interrupt Reject Test",
+      cwd: tempRoot,
+      env: { PATH: process.env.PATH },
+    });
+    const collector = createEventCollector();
+    const errors: Error[] = [];
+    adapter.on("event", (event) => collector.push(event));
+    adapter.on("error", (error) => errors.push(error));
+
+    await adapter.start();
+    adapter.send({ sessionId: adapter.session.id, text: "keep going" });
+    await collector.waitFor((events) => events.some((event) => event.event === "block:delta"));
+    adapter.interrupt();
+    await collector.waitFor((events) => events.some((event) => event.event === "turn:end"));
+
+    const end = collector.events.find((event) => event.event === "turn:end");
+    expect(end).toEqual(expect.objectContaining({ status: "completed" }));
+    expect(errors.map((error) => error.message)).toContain("busy");
+
+    await adapter.shutdown();
+  });
+
+  test("terminates an unresponsive child when interrupt times out", async () => {
+    const tempRoot = mkdtempSync(join(tmpdir(), "openscout-claude-interrupt-timeout-"));
+    tempPaths.add(tempRoot);
+
+    writeFakeClaudeExecutable(tempRoot, `#!/usr/bin/env bun
+import readline from "node:readline";
+const out = (record) => console.log(JSON.stringify(record));
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+for await (const line of rl) {
+  if (!line.trim()) continue;
+  const record = JSON.parse(line);
+  if (record.type === "control_request") {
+    // Deliberately ignore the interrupt request.
+    continue;
+  }
+  out({ type: "stream_event", event: { type: "message_start" } });
+  out({ type: "stream_event", event: { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } } });
+  out({ type: "stream_event", event: { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "stuck" } } });
+}
+`);
+
+    process.env.PATH = `${tempRoot}:${originalPath ?? ""}`;
+    const adapter = createAdapter({
+      sessionId: `claude-test-${crypto.randomUUID()}`,
+      name: "Claude Interrupt Timeout Test",
+      cwd: tempRoot,
+      env: { PATH: process.env.PATH },
+      options: { interruptTimeoutMs: 120 },
+    });
+    const collector = createEventCollector();
+    const errors: Error[] = [];
+    adapter.on("event", (event) => collector.push(event));
+    adapter.on("error", (error) => errors.push(error));
+
+    await adapter.start();
+    adapter.send({ sessionId: adapter.session.id, text: "hang" });
+    await collector.waitFor((events) => events.some((event) => event.event === "block:delta"));
+    adapter.interrupt();
+    await collector.waitFor((events) => events.some((event) => event.event === "turn:end"));
+
+    const end = collector.events.find((event) => event.event === "turn:end");
+    expect(end).toEqual(expect.objectContaining({ status: "failed" }));
+    expect(errors.some((error) => /did not finish interrupt/i.test(error.message))).toBe(true);
+    expect(adapter.session.status).toBe("error");
+
+    await adapter.shutdown();
+  });
+
+  test("handles unwritable or throwing stdin during interrupt without reporting stopped or crashing", async () => {
+    const tempRoot = mkdtempSync(join(tmpdir(), "openscout-claude-interrupt-stdin-"));
+    tempPaths.add(tempRoot);
+
+    writeFakeClaudeExecutable(tempRoot, `#!/usr/bin/env bun
+import readline from "node:readline";
+const out = (record) => console.log(JSON.stringify(record));
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+for await (const line of rl) {
+  if (!line.trim()) continue;
+  out({ type: "stream_event", event: { type: "message_start" } });
+  out({ type: "stream_event", event: { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } } });
+  out({ type: "stream_event", event: { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "running" } } });
+}
+`);
+
+    process.env.PATH = `${tempRoot}:${originalPath ?? ""}`;
+    const adapter = createAdapter({
+      sessionId: `claude-test-${crypto.randomUUID()}`,
+      name: "Claude Interrupt Stdin Test",
+      cwd: tempRoot,
+      env: { PATH: process.env.PATH },
+    });
+    const collector = createEventCollector();
+    adapter.on("event", (event) => collector.push(event));
+
+    await adapter.start();
+    adapter.send({ sessionId: adapter.session.id, text: "active" });
+    await collector.waitFor((events) => events.some((event) => event.event === "block:delta"));
+
+    // 1. Unwritable stdin: never falsely reports stopped.
+    const internal = adapter as unknown as { process: { stdin: { writable: boolean; write: (chunk: string) => void } } };
+    const originalProcess = internal.process;
+    internal.process = {
+      ...originalProcess,
+      stdin: { writable: false, write: () => undefined },
+    };
+    expect(() => adapter.interrupt()).not.toThrow();
+    expect(collector.events.some((event) => event.event === "turn:end")).toBe(false);
+
+    // 2. Throwing stdin.write: does not escape interrupt() and closes the turn as failed.
+    internal.process = {
+      ...originalProcess,
+      stdin: {
+        writable: true,
+        write: () => {
+          throw new Error("broken pipe");
+        },
+      },
+    };
+    expect(() => adapter.interrupt()).not.toThrow();
+    const end = collector.events.find((event) => event.event === "turn:end");
+    expect(end).toEqual(expect.objectContaining({ status: "failed" }));
+
+    internal.process = originalProcess;
     await adapter.shutdown();
   });
 

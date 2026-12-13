@@ -122,6 +122,15 @@ function wrapBunProcess(child: Subprocess<"pipe", "pipe", "pipe">): HarnessProce
 }
 
 function wrapNodeProcess(child: ChildProcessWithoutNullStreams): HarnessProcess {
+  const errorHandlers = new Set<(error: Error) => void>();
+  const dispatchError = (error: Error) => {
+    for (const handler of [...errorHandlers]) {
+      handler(error);
+    }
+  };
+  child.on("error", dispatchError);
+  child.stdin.on("error", dispatchError);
+
   return {
     runtime: "node",
     get pid() {
@@ -132,7 +141,7 @@ function wrapNodeProcess(child: ChildProcessWithoutNullStreams): HarnessProcess 
     },
     stdin: {
       get writable() {
-        return child.stdin.writable;
+        return child.stdin.writable && !child.stdin.destroyed;
       },
       write(chunk: string) {
         child.stdin.write(chunk);
@@ -142,7 +151,7 @@ function wrapNodeProcess(child: ChildProcessWithoutNullStreams): HarnessProcess 
       child.kill(signal);
     },
     onError(handler) {
-      child.once("error", handler);
+      errorHandlers.add(handler);
     },
     onExit(handler) {
       if (child.exitCode !== null || child.signalCode !== null) {

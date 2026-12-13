@@ -62,8 +62,6 @@ export class ClaudeCodeEventNormalizer implements HarnessEventNormalizer {
   private questionBlockMap = new Map<string, string>();
   private activeStreamBlocks = new Map<number, TextualBlock>();
   private sawStreamTextThisTurn = false;
-  /** An interrupted turn still owes Claude Code's `error_during_execution` result; it must not end the next turn. */
-  private interruptResultPending = false;
 
   constructor(context: HarnessEventNormalizerContext, options: ClaudeCodeNormalizerOptions = {}) {
     this.context = context;
@@ -145,19 +143,19 @@ export class ClaudeCodeEventNormalizer implements HarnessEventNormalizer {
       }
       case "interrupt": {
         if (!this.currentTurn) return [];
-        // Close the blocks that were streaming, so none reads as still going.
-        const events = this.completeOpenStreamBlocks();
+        // Close all open blocks (text, reasoning, tools, questions) so none reads as still going.
+        const events = this.closeOpenTurnBlocks("failed");
         events.push(...this.endTurn(this.currentTurn, "stopped"));
-        this.interruptResultPending = true;
         return events;
       }
       case "transport_error": {
         if (!this.currentTurn) return [];
+        const events = this.closeOpenTurnBlocks("failed");
         const message = typeof record.payload === "object" && record.payload !== null
           && typeof (record.payload as { message?: unknown }).message === "string"
           ? (record.payload as { message: string }).message
           : "Claude Code transport error.";
-        const events = this.emitError(this.currentTurn, message);
+        events.push(...this.emitError(this.currentTurn, message));
         events.push(...this.endTurn(this.currentTurn, "failed"));
         return events;
       }
@@ -166,7 +164,9 @@ export class ClaudeCodeEventNormalizer implements HarnessEventNormalizer {
           // EOF proves that no more records can arrive; it does not prove the
           // harness completed the turn successfully. Only a result record may
           // produce completed (SCO-042-C008).
-          return this.endTurn(this.currentTurn, "stopped");
+          const events = this.closeOpenTurnBlocks("failed");
+          events.push(...this.endTurn(this.currentTurn, "stopped"));
+          return events;
         }
         return [];
       }
@@ -596,12 +596,9 @@ export class ClaudeCodeEventNormalizer implements HarnessEventNormalizer {
   }
 
   private handleResult(event: Record<string, unknown>): AgentSessionStreamEvent[] {
-    // Only the next result can be the interrupted turn's.
-    const owedByInterrupt = this.interruptResultPending;
-    this.interruptResultPending = false;
-    if (owedByInterrupt && event.subtype === "error_during_execution") return [];
+    const failed = event.subtype === "error" || event.is_error === true;
     const events: AgentSessionStreamEvent[] = [];
-    events.push(...this.completeOpenStreamBlocks());
+    events.push(...this.closeOpenTurnBlocks(failed ? "failed" : "completed"));
 
     const denials = Array.isArray(event.permission_denials) ? event.permission_denials : [];
     for (const denial of denials) {
@@ -637,7 +634,6 @@ export class ClaudeCodeEventNormalizer implements HarnessEventNormalizer {
       // Claude Code reports an API failure (a rejected login, for one) as
       // `subtype: "success"` with `is_error: true` and the error as `result`.
       // Only a turn that reached the model completes.
-      const failed = event.subtype === "error" || event.is_error === true;
       if (event.is_error === true && typeof event.result === "string" && event.result.trim()) {
         events.push(...this.emitError(this.currentTurn, event.result.trim()));
       }
@@ -711,6 +707,8 @@ export class ClaudeCodeEventNormalizer implements HarnessEventNormalizer {
     turn.status = status;
     turn.endedAt = this.context.now();
     this.currentTurn = null;
+    this.toolBlockMap.clear();
+    this.questionBlockMap.clear();
     this.activeStreamBlocks.clear();
     this.sawStreamTextThisTurn = false;
     return [{
@@ -737,13 +735,43 @@ export class ClaudeCodeEventNormalizer implements HarnessEventNormalizer {
     })));
   }
 
-  private completeOpenStreamBlocks(): AgentSessionStreamEvent[] {
+  private closeOpenTurnBlocks(nonTextStatus: "completed" | "failed"): AgentSessionStreamEvent[] {
     if (!this.currentTurn) return [];
     const events: AgentSessionStreamEvent[] = [];
     for (const block of this.activeStreamBlocks.values()) {
       this.emitBlockEnd(this.currentTurn, block, "completed", events);
     }
     this.activeStreamBlocks.clear();
+
+    for (const [toolCallId, blockId] of this.toolBlockMap.entries()) {
+      if (this.questionBlockMap.has(toolCallId)) {
+        this.questionBlockMap.delete(toolCallId);
+        events.push({
+          event: "block:end",
+          sessionId: this.session.id,
+          turnId: this.currentTurn.id,
+          blockId,
+          status: nonTextStatus,
+        });
+      } else {
+        events.push({
+          event: "block:action:status",
+          sessionId: this.session.id,
+          turnId: this.currentTurn.id,
+          blockId,
+          status: nonTextStatus,
+        });
+        events.push({
+          event: "block:end",
+          sessionId: this.session.id,
+          turnId: this.currentTurn.id,
+          blockId,
+          status: nonTextStatus,
+        });
+      }
+    }
+    this.toolBlockMap.clear();
+    this.questionBlockMap.clear();
     return events;
   }
 
