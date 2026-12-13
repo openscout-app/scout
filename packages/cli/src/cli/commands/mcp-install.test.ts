@@ -645,5 +645,44 @@ describe("installScoutMcpForHosts for Claude Desktop, T3 Code, Cursor, OpenCode,
       probeServer: async () => ({ reachable: true, profile: "default", status: 200, error: null }),
     });
     expect(legacyLines[0]).toContain("profile: default");
+
+    // Environment-only OPENSCOUT_MCP_PROFILE (e.g. via scout setup without pre-parsed profile) overrides defaults.
+    const envDir = mkdtempSync(join(tmpdir(), "scout-env-profile-"));
+    const envOcPath = join(envDir, "opencode.json");
+    const envT3Path = join(envDir, "t3.json");
+    const envCalls: Call[] = [];
+    const envOutcomes = installScoutMcpForHosts({
+      env: { OPENSCOUT_MCP_PROFILE: "full" },
+      hosts: ["codex", "claude", "opencode", "t3"],
+      force: false,
+      dryRun: false,
+      resolveHostPath: (host) => (host === "opencode" ? envOcPath : host === "t3" ? envT3Path : `/tmp/${host}`),
+      resolveLaunchCommand: () => ({ command: "/tmp/scout", args: ["mcp"] }),
+      run: recordingRunner(envCalls, 1),
+    });
+    expect(envOutcomes.map((o) => o.status)).toEqual(["installed", "installed", "installed", "installed"]);
+    expect(envCalls).toContainEqual({
+      command: "/tmp/codex",
+      args: ["mcp", "add", "scout", "--env", "OPENSCOUT_MCP_PROFILE=full", "--", "/tmp/scout", "mcp"],
+    });
+    expect(envCalls).toContainEqual({
+      command: "/tmp/claude",
+      args: ["mcp", "add", "--scope", "user", "scout", "--", "/tmp/scout", "mcp", "--profile", "full"],
+    });
+    expect(JSON.parse(readFileSync(envOcPath, "utf8")).mcp.scout.environment.OPENSCOUT_MCP_PROFILE).toBe("full");
+    expect(JSON.parse(readFileSync(envT3Path, "utf8")).mcpServers.scout.env.OPENSCOUT_MCP_PROFILE).toBe("full");
+
+    const envSharedDir = mkdtempSync(join(tmpdir(), "scout-env-shared-"));
+    const envSharedLines = await enableSharedScoutMcp({
+      env: { OPENSCOUT_MCP_PROFILE: "full" },
+      hosts: ["codex"],
+      dryRun: true,
+      supportDirectory: envSharedDir,
+      instance: { name: "prod", isProd: true },
+      port: 43115,
+      resolveHostPath: () => "/tmp/codex",
+      run: recordingRunner([]),
+    });
+    expect(envSharedLines[0]).toContain("profile: full");
   });
 });

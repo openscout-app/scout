@@ -666,7 +666,8 @@ export function installScoutMcpForHosts(input: {
 }): HostInstallOutcome[] {
   const sharedUrl = input.sharedUrl ?? null;
   let launch: ScoutMcpLaunchCommand | null = null;
-  const explicitProfileName = input.profile?.name;
+  const resolvedExplicitProfile = input.profile ?? selectedLocalMcpProfile(undefined, input.env);
+  const explicitProfileName = resolvedExplicitProfile?.name;
   const codingAgentProfileName = explicitProfileName ?? CODING_AGENT_DEFAULT_PROFILE;
   // Resolved only when a host needs the stdio command, so --shared works without a stable launcher.
   const stdioLaunch = (host: ScoutMcpInstallHost) => {
@@ -705,7 +706,7 @@ export function installScoutMcpForHosts(input: {
         return { host, status: "failed", detail: "Antigravity could not list its MCP servers." };
       }
       if (!input.force && /^\s*scout\s+(?:stdio|http)\b/m.test(listed.stdout)) {
-        return { host, status: "already_installed", detail: `Antigravity already has a scout MCP entry.${input.profile ? " Rerun with --force to set its profile." : ""}` };
+        return { host, status: "already_installed", detail: `Antigravity already has a scout MCP entry.${explicitProfileName ? " Rerun with --force to set its profile." : ""}` };
       }
       const launch = stdioLaunch(host);
       const args = ["mcp", "add", "--type", "stdio", "scout", launch.command, ...launch.args];
@@ -729,7 +730,7 @@ export function installScoutMcpForHosts(input: {
         host,
         configPath: executablePath,
         launch,
-        profile: input.profile?.name,
+        profile: explicitProfileName,
         force: input.force,
         dryRun: input.dryRun,
       });
@@ -802,9 +803,10 @@ export async function enableSharedScoutMcp(input: {
   });
   const supportDirectory = resolution.effectiveSupportDirectory;
   const optInPath = sharedMcpOptInPath(supportDirectory);
+  const resolvedExplicitProfile = input.profile ?? selectedLocalMcpProfile(undefined, input.env);
   const previous = readSharedMcpOptIn(supportDirectory);
   const previousProfile = previous ? (previous.profile ?? "default") : null;
-  const profile = input.profile?.name ?? previousProfile ?? CODING_AGENT_DEFAULT_PROFILE;
+  const profile = resolvedExplicitProfile?.name ?? previousProfile ?? CODING_AGENT_DEFAULT_PROFILE;
   // An active or draining server still has clients. Never silently change
   // their tool surface, or register a URL serving a different selection.
   if (previousProfile !== null && profile !== previousProfile) {
