@@ -6154,19 +6154,19 @@ export function createScoutMcpServer(options: {
           .string()
           .min(1)
           .optional()
-          .describe("Mesh machine name (requires `projectPath` on that host; list via `hosts_list`)."),
+          .describe("Mesh machine name, e.g. build-host (requires `projectPath` on that host; list via `hosts_list`)."),
         aliasProject: z.string().optional().describe("Project root for `to=alias:<name>`."),
         aliasHost: z.string().optional().describe("Authority node for `to=alias:<name>`."),
         body: z.string().min(1),
         attachDiff: z
           .union([z.boolean(), z.string().min(1).max(200)])
           .optional()
-          .describe("Splice caller-side git diff (true for HEAD, or a git rev range) sealed with SHA-256."),
+          .describe("Splice caller-side git diff (true for HEAD, or a git rev range) sealed with SHA-256 (local clients only)."),
         attachFiles: z
           .array(z.string().min(1).max(512))
           .max(16)
           .optional()
-          .describe("Splice caller-side repo-contained text files sealed with SHA-256 (secret files and escapes rejected)."),
+          .describe("Splice caller-side repo-contained text files sealed with SHA-256 (local clients only; secret files and escapes rejected)."),
         currentDirectory: z.string().optional(),
         senderId: z.string().optional(),
         traceparent: z.string().optional().describe("W3C traceparent for correlation."),

@@ -1,11 +1,23 @@
 import { expect, test } from 'bun:test';
+import { EventEmitter } from 'node:events';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { PassThrough } from 'node:stream';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
-import { SCOUT_MCP_CORE_TOOL_NAMES, type McpEventPrincipal } from '@openscout/protocol';
+import { SCOUT_MCP_CORE_TOOL_NAMES, SCOUT_TASKS_CAPABILITY, type FlightRecord, type InvocationRequest, type McpEventPrincipal } from '@openscout/protocol';
 import { CoreHttpAdapter, selectCoreTools } from './core-http-mcp.ts';
 import { RuntimeHttpClient } from './http-client.ts';
 import { localAdminProof } from './local-admin-proof.ts';
 import { verifyLocalAdminRequest } from '../../runtime/src/mesh-access-local-auth.ts';
+import { createInMemoryControlRuntime } from '../../runtime/src/broker.ts';
+import { FileBackedBrokerJournal, type BrokerJournalEntry } from '../../runtime/src/broker-journal.ts';
+import { BrokerDurableRecordStore } from '../../runtime/src/broker-durable-record-store.ts';
+import { BrokerFlightLifecycleService } from '../../runtime/src/broker-flight-lifecycle-service.ts';
+import { BrokerMessageService } from '../../runtime/src/broker-message-service.ts';
+import { BrokerTaskService } from '../../runtime/src/broker-tasks.ts';
+import { createBrokerHttpRouter } from '../../runtime/src/broker-http-router.ts';
 const principal: McpEventPrincipal = { kind:'oauth', id:'identity', ownerKey:'owner', node:'node', agentId:'sender' };
 function fixture() {
   const calls: { url: URL; body: any; headers: Headers }[] = [];
@@ -59,6 +71,483 @@ test('reply uses canonical typed completion endpoint and pinned sender',async()=
   const f=fixture();await f.adapter.call('reply',{body:'answer',ref:'i',progress:true,requestId:'stable'});
   expect(f.calls.at(-1)!.url.pathname).toBe('/v1/messages/reply');
   expect(f.calls.at(-1)!.body).toMatchObject({senderId:'sender',ref:'i',progress:true,requestId:'stable'});
+});
+test('portable task replies carry waiting, progress, failure and final modes to the runtime unchanged',async()=>{
+  // The runtime owns the transitions (broker-tasks.test.ts); the adapter must forward each mode as typed.
+  const f=fixture(), server=f.adapter.server(), client=new Client({name:'reply-modes',version:'1'});
+  const[a,b]=InMemoryTransport.createLinkedPair();
+  await Promise.all([server.connect(b),client.connect(a)]);
+  try {
+    const waitingOn={kind:'question',summary:'Which branch?',requestRef:'q-1'};
+    const steps=[
+      {ref:'task',body:'Which branch?',requestId:'wait-1',waitingOn},
+      {ref:'task',body:'Targeting main',requestId:'progress-1',progress:true},
+      {ref:'task',body:'Merged',requestId:'final-1'},
+      {ref:'other',body:'Cannot continue',requestId:'failed-1',failed:true},
+    ];
+    for(const step of steps) expect((await client.callTool({name:'reply',arguments:step})).isError).toBeFalsy();
+    const posted=f.calls.filter(c=>c.url.pathname==='/v1/messages/reply').map(c=>c.body);
+    expect(posted).toEqual(steps.map(step=>({...step,senderId:'sender'})));
+  } finally {await client.close();await server.close();}
+});
+test('a terminal reply retried with its explicit request id resends the identical receipt request',async()=>{
+  const f=fixture(), final={ref:'task',body:'Merged',requestId:'final-1'};
+  await f.adapter.call('reply',final);await f.adapter.call('reply',final);
+  const [first,retry]=f.calls.filter(c=>c.url.pathname==='/v1/messages/reply').map(c=>c.body);
+  expect(retry).toEqual(first);expect(first).toEqual({...final,senderId:'sender'});
+});
+test('invalid or unsupported waiting replies fail before any HTTP call',async()=>{
+  const f=fixture(), waitingOn={kind:'question',summary:'Which branch?'};
+  const server=f.adapter.server(), client=new Client({name:'reply-invalid',version:'1'});
+  const[a,b]=InMemoryTransport.createLinkedPair();
+  await Promise.all([server.connect(b),client.connect(a)]);
+  try {
+    for(const [args,message] of [
+      [{ref:'task',body:'b',waitingOn,sessionId:'session',deliveryId:'delivery'},'external mailbox'],
+      [{ref:'task',body:'b',waitingOn,replyToken:'tok'},'external mailbox'],
+      [{ref:'task',body:'b',waitingOn,progress:true},'cannot be combined'],
+      [{ref:'task',body:'b',waitingOn,failed:true},'cannot be combined'],
+      [{to:'m',body:'b',waitingOn},'require --ref'],
+      [{ref:'task',body:'b',waitingOn:{kind:'deploy',summary:'x'}},'invalid arguments'],
+      [{ref:'task',body:'b',waitingOn:{kind:'question',summary:'   '}},'--waiting-on'],
+      [{ref:'task',body:'b',status:'in_progress'},'invalid arguments'],
+    ] as const) {
+      const result=await client.callTool({name:'reply',arguments:args as Record<string,unknown>});
+      expect(result.isError).toBe(true);
+      expect(JSON.stringify(result.content)).toContain(message);
+    }
+    expect(f.calls).toHaveLength(0);
+  } finally {await client.close();await server.close();}
+});
+
+test('end-to-end portable MCP reply exercises waiting, resume, lost-reply recovery, conflicts, failure, denied callers, and permission holds', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'core-http-mcp-reply-e2e-'));
+  const journal = new FileBackedBrokerJournal(join(dir, 'journal.jsonl'));
+  await journal.load();
+  const runtime = createInMemoryControlRuntime({}, { localNodeId: 'node' });
+  let serial = Promise.resolve();
+  const runWrite = <T>(work: () => Promise<T>): Promise<T> => {
+    const result = serial.then(work);
+    serial = result.then(() => {}, () => {});
+    return result;
+  };
+  const frames: BrokerJournalEntry[][] = [];
+  const durableStore = {
+    runWrite,
+    commitEntries: async (entries: BrokerJournalEntry | BrokerJournalEntry[], apply: (entries: BrokerJournalEntry[]) => Promise<void>) => {
+      const list = Array.isArray(entries) ? entries : [entries];
+      await journal.appendEntries(list);
+      frames.push(list);
+      await apply(list);
+      return list;
+    },
+    applyProjectedEntries: async () => {},
+  };
+  const records = new BrokerDurableRecordStore({
+    localNodeId: 'node',
+    runtime: {
+      peek: () => runtime.peek(),
+      planInvocation: (request: InvocationRequest) => runtime.planInvocation(request),
+      commitInvocation: (request: InvocationRequest, result: any) => runtime.commitInvocation(request, result),
+      upsertFlight: (value: FlightRecord, options?: any) => runtime.upsertFlight(value, options),
+      flightForInvocation: (id: string) => runtime.flightForInvocation(id),
+      planMessage: (message: any, options?: any) => runtime.planMessage(message, options),
+      commitMessage: (message: any, deliveries: any) => runtime.commitMessage(message, deliveries),
+      collaborationRecord: (id: string) => runtime.collaborationRecord(id),
+    } as any,
+    durableStore,
+    knownInvocations: new Map(),
+    completionCurrentFlight: id => journal.getCurrentFlightForInvocation(id),
+    completionFlight: id => journal.getFlight(id),
+    completionInvocation: id => journal.getInvocation(id),
+  });
+  const lifecycle = new BrokerFlightLifecycleService({
+    runtime,
+    journal,
+    durableStore,
+    invocationFor: id => journal.getInvocation(id),
+    updateDeliveryStatus: async () => {},
+    updateDeliveryStatusIf: async () => false,
+    promoteInvocationFlightToWork: async () => {},
+    maybeForwardFlightToAuthority: async () => {},
+    isInvocationActive: () => false,
+  });
+  const messages = new BrokerMessageService({
+    nodeId: 'node',
+    systemActorId: 'system',
+    runtime,
+    createId: prefix => prefix,
+    mesh: {
+      authorityNodeForConversation: () => null,
+      forwardConversationMessageToAuthority: async () => { throw new Error('unexpected mesh'); },
+      forwardPeerBrokerDeliveries: async () => ({}) as any,
+    },
+    recordMessage: (message, options) => records.recordMessage(message, options),
+    applyProjectedEntries: async () => {},
+    reconcileStaleLocalDeliveries: async () => {},
+    completionFlight: id => journal.getFlight(id),
+    completionCurrentFlight: id => journal.getCurrentFlightForInvocation(id),
+    persistFlight: lifecycle.recordFlight,
+    persistAcceptedReply: async () => {},
+    activeLocalEndpointForAgent: () => undefined,
+  });
+  let now = 100;
+  const tasks = new BrokerTaskService({
+    nodeId: 'node',
+    operatorActorId: 'operator',
+    snapshot: () => runtime.snapshot(),
+    openOperatorTasks: () => journal.openOperatorTasks(),
+    invocation: id => journal.getInvocation(id),
+    flight: id => journal.getFlight(id),
+    currentFlight: id => journal.getCurrentFlightForInvocation(id),
+    postMessage: message => messages.postConversationMessage(message),
+    recordFlight: (flight, eligible) => lifecycle.recordFlight(flight, eligible),
+    accept: async () => { throw new Error('unexpected accept'); },
+    now: () => ++now,
+  });
+
+  const conversation = {
+    id: 'conversation', title: 'Work', kind: 'direct',
+    participantIds: ['operator', 'worker'], authorityNodeId: 'node', visibility: 'private', shareMode: 'private',
+  } as any;
+  await runtime.upsertConversation(conversation);
+  await journal.appendEntries({ kind: 'conversation.upsert', conversation });
+
+  async function seedTask(id: string, flightPatch: Partial<FlightRecord> = {}) {
+    const request: InvocationRequest = {
+      id, requestId: id, requesterId: 'operator', requesterNodeId: 'node', targetNodeId: 'node', targetAgentId: 'worker',
+      action: 'consult', task: id, conversationId: 'conversation', messageId: `ask-${id}`, createdAt: 1,
+      ensureAwake: false, stream: false, metadata: { taskVersion: 1 }, origin: { source: 'unknown' },
+    };
+    const baseFlight: FlightRecord = {
+      id: `flight-${id}`, invocationId: id, requesterId: 'operator', targetAgentId: 'worker',
+      state: 'running', startedAt: 2, ...flightPatch,
+    };
+    await records.recordInvocation(request, { flight: baseFlight });
+  }
+
+  await seedTask('task-1');
+  await seedTask('task-2');
+  await seedTask('task-3');
+  await runtime.upsertCollaboration({
+    id: 'perm-1', kind: 'question', state: 'open', acceptanceState: 'none',
+    title: 'Permission request', summary: 'Run build?',
+    createdById: 'worker', askedById: 'worker',
+    ownerId: 'operator', nextMoveOwnerId: 'operator',
+    conversationId: 'conversation', createdAt: 1, updatedAt: 1,
+  } as any);
+  await seedTask('task-4', {
+    state: 'waiting',
+    summary: 'Waiting on permission',
+    metadata: {
+      waitingOnPermission: true,
+      permissionRequestId: 'perm-1',
+      waitingOn: { kind: 'permission', summary: 'Waiting on permission', requestRef: 'perm-1', since: 2 },
+    },
+  });
+
+  const router = createBrokerHttpRouter({
+    host: '127.0.0.1', port: 1, nodeId: 'node', meshId: 'mesh', operatorActorId: 'operator',
+    runtime,
+    tasks,
+    readFlight: async id => runtime.peek().flights[id],
+    webControl: { corsHeaders: () => ({}) },
+    brokerService: {
+      readNode: async () => ({ id: 'node', capabilities: [SCOUT_TASKS_CAPABILITY] }),
+      readInvocationLifecycle: async ({ invocationId }: { invocationId: string }) => ({
+        invocationId, flight: runtime.flightForInvocation(invocationId) ?? null,
+      }),
+      postConversationMessage: (message: any) => messages.postConversationMessage(message),
+    },
+  } as any);
+
+  const requests: { method: string; path: string; body: any; status: number }[] = [];
+  let dropNextFinal1Response = false;
+
+  class MockRes extends EventEmitter {
+    status = 0;
+    headers: Record<string, string> = {};
+    body = '';
+    destroyed = false;
+    writableEnded = false;
+    writeHead(status: number, headers: Record<string, string> = {}) { this.status = status; this.headers = headers; }
+    write(value: string) { this.body += value; }
+    end(value = '') { this.body += value; this.writableEnded = true; }
+  }
+
+  const httpClient = new RuntimeHttpClient({
+    brokerUrl: 'http://127.0.0.1:1234',
+    fetch: (async (input: any, init: any = {}) => {
+      const url = new URL(String(input));
+      const method = init.method ?? 'GET';
+      const rawBody = typeof init.body === 'string' ? init.body : '';
+      const parsedBody = rawBody ? JSON.parse(rawBody) : undefined;
+      const req = Object.assign(new PassThrough(), {
+        method,
+        url: url.pathname + url.search,
+        headers: { host: 'localhost', 'content-type': 'application/json' },
+        transportContext: { transport: 'loopback', operator: true },
+      });
+      const res = new MockRes();
+      const pending = router(req as any, res as any);
+      req.end(rawBody);
+      await pending;
+      requests.push({ method, path: url.pathname, body: parsedBody, status: res.status });
+      if (dropNextFinal1Response && url.pathname === '/v1/messages/reply' && parsedBody?.requestId === 'final-1') {
+        dropNextFinal1Response = false;
+        throw new Error('simulated lost reply response after runtime commit');
+      }
+      return new Response(res.body, { status: res.status, headers: res.headers });
+    }) as typeof fetch,
+  });
+
+  const workerServer = new CoreHttpAdapter({ client: httpClient, principal: { ...principal, agentId: 'worker' } }).server();
+  const workerClient = new Client({ name: 'worker-e2e', version: '1' });
+  const [wcA, wcB] = InMemoryTransport.createLinkedPair();
+
+  const strangerServer = new CoreHttpAdapter({ client: httpClient, principal: { ...principal, agentId: 'stranger' } }).server();
+  const strangerClient = new Client({ name: 'stranger-e2e', version: '1' });
+  const [scA, scB] = InMemoryTransport.createLinkedPair();
+
+  await Promise.all([
+    workerServer.connect(wcB), workerClient.connect(wcA),
+    strangerServer.connect(scB), strangerClient.connect(scA),
+  ]);
+
+  try {
+    // 1. Waiting -> turn end stays waiting -> progress resumes -> lost final response -> idempotent retry recovers without second terminal outcome.
+    const waitingOn = { kind: 'question', summary: 'Which branch?', requestRef: 'q-1' };
+    const waitResult = await workerClient.callTool({
+      name: 'reply',
+      arguments: { ref: 'task-1', body: 'Which branch?', requestId: 'wait-1', waitingOn },
+    });
+    expect(waitResult.isError).toBeFalsy();
+    expect(requests.at(-1)).toMatchObject({
+      method: 'POST', path: '/v1/messages/reply', status: 200,
+      body: { ref: 'task-1', body: 'Which branch?', requestId: 'wait-1', waitingOn, senderId: 'worker' },
+    });
+
+    const waitState = (await workerClient.callTool({ name: 'invocations_get', arguments: { flightId: 'flight-task-1' } })).structuredContent as any;
+    expect(waitState.terminal).toBe(false);
+    expect(waitState.flight).toMatchObject({
+      state: 'waiting',
+      summary: 'Waiting on an answer: Which branch?',
+      waitingOn: { kind: 'question', summary: 'Which branch?', requestRef: 'q-1', since: expect.any(Number), replyMessageId: expect.any(String) },
+    });
+
+    // Harness turn ending while waiting must not complete the flight.
+    await lifecycle.recordFlight({
+      ...runtime.flightForInvocation('task-1')!, state: 'completed', output: 'Which branch?', completedAt: 500,
+    });
+    const stillWaiting = (await workerClient.callTool({ name: 'invocations_get', arguments: { flightId: 'flight-task-1' } })).structuredContent as any;
+    expect(stillWaiting.terminal).toBe(false);
+    expect(stillWaiting.flight).toMatchObject({ state: 'waiting', waitingOn: { kind: 'question', summary: 'Which branch?', requestRef: 'q-1' } });
+
+    // Retrying wait-1 identically while open is idempotent; changing its blocker or mode conflicts without mutating the waiting flight.
+    const framesWhileWaiting = frames.length;
+    const waitRetry = await workerClient.callTool({
+      name: 'reply',
+      arguments: { ref: 'task-1', body: 'Which branch?', requestId: 'wait-1', waitingOn },
+    });
+    expect(waitRetry.isError).toBeFalsy();
+    expect(waitRetry.structuredContent).toMatchObject({ ok: true, duplicate: true, deliveries: [] });
+    expect(frames.length).toBe(framesWhileWaiting);
+    for (const openConflictArgs of [
+      { ref: 'task-1', body: 'Which branch?', requestId: 'wait-1', waitingOn: { kind: 'review', summary: 'Different blocker', requestRef: 'q-1' } },
+      { ref: 'task-1', body: 'Which branch?', requestId: 'wait-1' },
+    ]) {
+      const openConflict = await workerClient.callTool({ name: 'reply', arguments: openConflictArgs });
+      expect(openConflict.isError).toBe(true);
+      expect(requests.at(-1)).toMatchObject({ path: '/v1/messages/reply', status: 400 });
+    }
+    expect(frames.length).toBe(framesWhileWaiting);
+    const waitingUnchanged = (await workerClient.callTool({ name: 'invocations_get', arguments: { flightId: 'flight-task-1' } })).structuredContent as any;
+    expect(waitingUnchanged.terminal).toBe(false);
+    expect(waitingUnchanged.flight).toMatchObject({ state: 'waiting', waitingOn: { kind: 'question', summary: 'Which branch?', requestRef: 'q-1' } });
+
+    const progressResult = await workerClient.callTool({
+      name: 'reply',
+      arguments: { ref: 'task-1', body: 'Targeting main', requestId: 'progress-1', progress: true },
+    });
+    expect(progressResult.isError).toBeFalsy();
+    expect(requests.at(-1)?.body).toEqual({
+      ref: 'task-1', body: 'Targeting main', requestId: 'progress-1', progress: true, senderId: 'worker',
+    });
+    const runningState = (await workerClient.callTool({ name: 'invocations_get', arguments: { flightId: 'flight-task-1' } })).structuredContent as any;
+    expect(runningState.terminal).toBe(false);
+    expect(runningState.flight.state).toBe('running');
+    expect(runningState.flight.waitingOn).toBeUndefined();
+
+    // Lose the first terminal response after runtime commits it.
+    dropNextFinal1Response = true;
+    const lostFinal = await workerClient.callTool({
+      name: 'reply',
+      arguments: { ref: 'task-1', body: 'Merged', requestId: 'final-1' },
+    });
+    expect(lostFinal.isError).toBe(true);
+    const firstFinalRequest = requests.at(-1);
+    expect(firstFinalRequest).toMatchObject({
+      method: 'POST', path: '/v1/messages/reply', status: 200,
+      body: { ref: 'task-1', body: 'Merged', requestId: 'final-1', senderId: 'worker' },
+    });
+    expect(runtime.flightForInvocation('task-1')?.state).toBe('completed');
+    const framesAfterCommit = frames.length;
+    const task1MessagesAfterCommit = Object.values(runtime.peek().messages).filter(m => m.replyToMessageId === 'ask-task-1');
+    const originalFinal = task1MessagesAfterCommit.find(m => m.body === 'Merged')!;
+    expect(originalFinal).toBeDefined();
+
+    // Retry identical arguments with the same explicit requestId: original message returned, no second delivery or completion.
+    const recoveredFinal = await workerClient.callTool({
+      name: 'reply',
+      arguments: { ref: 'task-1', body: 'Merged', requestId: 'final-1' },
+    });
+    expect(recoveredFinal.isError).toBeFalsy();
+    expect(requests.at(-1)).toMatchObject({
+      method: 'POST', path: '/v1/messages/reply', status: 200,
+      body: firstFinalRequest?.body,
+    });
+    expect(recoveredFinal.structuredContent).toMatchObject({
+      ok: true,
+      duplicate: true,
+      deliveries: [],
+      message: { id: originalFinal.id, body: 'Merged' },
+    });
+    expect(frames.length).toBe(framesAfterCommit);
+    expect(Object.values(runtime.peek().messages).filter(m => m.replyToMessageId === 'ask-task-1')).toHaveLength(task1MessagesAfterCommit.length);
+    const doneState = (await workerClient.callTool({ name: 'invocations_get', arguments: { flightId: 'flight-task-1' } })).structuredContent as any;
+    expect(doneState.terminal).toBe(true);
+    expect(doneState.output).toBe('Merged');
+    expect(doneState.flight.state).toBe('completed');
+    expect(doneState.flight.waitingOn).toBeUndefined();
+
+    // 2. Changed body, blocker, or mode on an existing explicit requestId must conflict (400) without mutating state.
+    for (const conflictArgs of [
+      { ref: 'task-1', body: 'Different answer', requestId: 'final-1' },
+      { ref: 'task-1', body: 'Merged', requestId: 'final-1', failed: true },
+      { ref: 'task-1', body: 'Which branch?', requestId: 'wait-1', waitingOn: { kind: 'review', summary: 'Different blocker', requestRef: 'q-1' } },
+      { ref: 'task-1', body: 'Which branch?', requestId: 'wait-1' },
+    ]) {
+      const conflict = await workerClient.callTool({ name: 'reply', arguments: conflictArgs });
+      expect(conflict.isError).toBe(true);
+      expect(requests.at(-1)).toMatchObject({ path: '/v1/messages/reply', status: 400 });
+    }
+    expect(frames.length).toBe(framesAfterCommit);
+    const doneUnchanged = (await workerClient.callTool({ name: 'invocations_get', arguments: { flightId: 'flight-task-1' } })).structuredContent as any;
+    expect(doneUnchanged.flight.state).toBe('completed');
+    expect(doneUnchanged.output).toBe('Merged');
+
+    // 3. Late reply with a new requestId after completion fails with typed TaskClosedError (409) diagnostic.
+    const lateReply = await workerClient.callTool({
+      name: 'reply',
+      arguments: { ref: 'task-1', body: 'Second terminal answer', requestId: 'final-2' },
+    });
+    expect(lateReply.isError).toBe(true);
+    expect(requests.at(-1)).toMatchObject({ path: '/v1/messages/reply', status: 409 });
+    expect(JSON.stringify(lateReply.content)).toContain('task is already completed');
+    expect(frames.length).toBe(framesAfterCommit);
+
+    // 4. Separate failure task closes as failed, retries idempotently, and refuses late replies.
+    const failResult = await workerClient.callTool({
+      name: 'reply',
+      arguments: { ref: 'task-2', body: 'Cannot continue', requestId: 'failed-1', failed: true },
+    });
+    expect(failResult.isError).toBeFalsy();
+    expect(requests.at(-1)?.body).toEqual({
+      ref: 'task-2', body: 'Cannot continue', requestId: 'failed-1', failed: true, senderId: 'worker',
+    });
+    const failedState = (await workerClient.callTool({ name: 'invocations_get', arguments: { flightId: 'flight-task-2' } })).structuredContent as any;
+    expect(failedState.terminal).toBe(true);
+    expect(failedState.flight.state).toBe('failed');
+    const framesAfterFail = frames.length;
+    const failedRetry = await workerClient.callTool({
+      name: 'reply',
+      arguments: { ref: 'task-2', body: 'Cannot continue', requestId: 'failed-1', failed: true },
+    });
+    expect(failedRetry.isError).toBeFalsy();
+    expect(failedRetry.structuredContent).toMatchObject({ ok: true, duplicate: true, deliveries: [] });
+    expect(frames.length).toBe(framesAfterFail);
+    const lateFailed = await workerClient.callTool({
+      name: 'reply',
+      arguments: { ref: 'task-2', body: 'After failure', requestId: 'failed-2' },
+    });
+    expect(lateFailed.isError).toBe(true);
+    expect(JSON.stringify(lateFailed.content)).toContain('task is already failed');
+
+    // 5. Denied caller cannot spoof senderId or mutate another recipient's task.
+    const callsBeforeSpoof = requests.length;
+    const spoofed = await strangerClient.callTool({
+      name: 'reply',
+      arguments: { ref: 'task-3', body: 'Spoof', senderId: 'worker', requestId: 'spoof-1' },
+    });
+    expect(spoofed.isError).toBe(true);
+    expect(JSON.stringify(spoofed.content)).toContain('pinned to the relay principal');
+    expect(requests.length).toBe(callsBeforeSpoof);
+
+    const deniedWait = await strangerClient.callTool({
+      name: 'reply',
+      arguments: { ref: 'task-3', body: 'Hijack wait', requestId: 'denied-wait', waitingOn: { kind: 'question', summary: 'Hijack?' } },
+    });
+    expect(deniedWait.isError).toBe(true);
+    expect(requests.at(-1)).toMatchObject({ path: '/v1/messages/reply', status: 400, body: { senderId: 'stranger', requestId: 'denied-wait' } });
+
+    const deniedFinal = await strangerClient.callTool({
+      name: 'reply',
+      arguments: { ref: 'task-3', body: 'Hijack final', requestId: 'denied-final' },
+    });
+    expect(deniedFinal.isError).toBe(true);
+    expect(requests.at(-1)).toMatchObject({ path: '/v1/messages/reply', status: 400, body: { senderId: 'stranger', requestId: 'denied-final' } });
+
+    const deniedFailed = await strangerClient.callTool({
+      name: 'reply',
+      arguments: { ref: 'task-3', body: 'Hijack fail', requestId: 'denied-fail', failed: true },
+    });
+    expect(deniedFailed.isError).toBe(true);
+    expect(requests.at(-1)).toMatchObject({ path: '/v1/messages/reply', status: 400, body: { senderId: 'stranger', requestId: 'denied-fail', failed: true } });
+
+    const task3StillRunning = (await workerClient.callTool({ name: 'invocations_get', arguments: { flightId: 'flight-task-3' } })).structuredContent as any;
+    expect(task3StillRunning.terminal).toBe(false);
+    expect(task3StillRunning.flight.state).toBe('running');
+    expect(task3StillRunning.flight.waitingOn).toBeUndefined();
+    expect(Object.values(runtime.peek().messages).filter(m => m.replyToMessageId === 'ask-task-3')).toHaveLength(0);
+
+    const legitFinal = await workerClient.callTool({
+      name: 'reply',
+      arguments: { ref: 'task-3', body: 'Worker finished', requestId: 'legit-final' },
+    });
+    expect(legitFinal.isError).toBeFalsy();
+    expect(runtime.flightForInvocation('task-3')?.state).toBe('completed');
+
+    // 6. Existing permission hold stays intact when a final arrives through the portable adapter.
+    const heldFinal = await workerClient.callTool({
+      name: 'reply',
+      arguments: { ref: 'task-4', body: 'Waiting on operator', requestId: 'held-final-1' },
+    });
+    expect(heldFinal.isError).toBeFalsy();
+    const heldState = (await workerClient.callTool({ name: 'invocations_get', arguments: { flightId: 'flight-task-4' } })).structuredContent as any;
+    expect(heldState.terminal).toBe(false);
+    expect(heldState.flight).toMatchObject({
+      state: 'waiting',
+      waitingOn: { kind: 'permission', requestRef: 'perm-1', replyMessageId: expect.any(String) },
+    });
+    const framesAfterHold = frames.length;
+    const heldRetry = await workerClient.callTool({
+      name: 'reply',
+      arguments: { ref: 'task-4', body: 'Waiting on operator', requestId: 'held-final-1' },
+    });
+    expect(heldRetry.isError).toBeFalsy();
+    expect(heldRetry.structuredContent).toMatchObject({ ok: true, duplicate: true, deliveries: [] });
+    expect(frames.length).toBe(framesAfterHold);
+    const heldConflict = await workerClient.callTool({
+      name: 'reply',
+      arguments: { ref: 'task-4', body: 'Different held body', requestId: 'held-final-1' },
+    });
+    expect(heldConflict.isError).toBe(true);
+    expect(requests.at(-1)).toMatchObject({ path: '/v1/messages/reply', status: 400 });
+    expect(frames.length).toBe(framesAfterHold);
+  } finally {
+    await Promise.all([workerClient.close(), workerServer.close(), strangerClient.close(), strangerServer.close()]);
+    await rm(dir, { recursive: true, force: true });
+  }
 });
 test('FYI is deliberate and channel work fails before any HTTP call',async()=>{
   const f=fixture();

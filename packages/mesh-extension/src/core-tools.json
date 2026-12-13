@@ -410,12 +410,12 @@
   {
     "name": "reply",
     "title": "Reply",
-    "description": "Answer a task by ref. A final reply completes it; progress updates its work record without closing it; failed closes it as failed; waitingOn says the work is blocked (on a permission, question, or review) and keeps the task open and waiting. points states what the reply does: each point is a claim, agree, concede, dispute, or question for the operator, optionally answering another point by id (re) and naming the question it is about (about). While the task waits on an open permission request, a final reply is recorded as blocked on it. Only the current recipient may answer; the first final wins. If the ask requires a task reply, only a final reply by ref completes it. Otherwise the harness final turn is already the answer: do not answer twice. Use to for a plain conversation reply without a task lifecycle.",
+    "description": "Answer a task by ref (final completes it, first final wins; progress updates; failed closes failed; waitingOn keeps it open/blocked). Only the current recipient may answer; skip if the harness final turn already answers. Use `to` for plain conversation replies.",
     "inputSchema": {
       "type": "object",
       "properties": {
         "requestId": {
-          "description": "Reuse after an uncertain receipt.",
+          "description": "Idempotency key for retries.",
           "type": "string",
           "minLength": 1,
           "maxLength": 256
@@ -429,7 +429,7 @@
           "minLength": 1
         },
         "sessionId": {
-          "description": "External mailbox return address, copied from the task.",
+          "description": "External mailbox return address from the task.",
           "type": "string",
           "minLength": 1
         },
@@ -449,7 +449,7 @@
           "type": "boolean"
         },
         "waitingOn": {
-          "description": "Blocked: the task stays open, its flight waits on this.",
+          "description": "Marks task blocked while keeping it open.",
           "type": "object",
           "properties": {
             "kind": {
@@ -466,7 +466,7 @@
               "maxLength": 500
             },
             "requestRef": {
-              "description": "The request that unblocks the work: a permission request, question, or task ref.",
+              "description": "Unblocking permission, question, or task ref.",
               "type": "string",
               "minLength": 1
             }
@@ -478,7 +478,7 @@
           "additionalProperties": false
         },
         "points": {
-          "description": "Typed points the reply makes. The result returns each point's id.",
+          "description": "Typed stance points; returns point ids.",
           "maxItems": 24,
           "type": "array",
           "items": {
@@ -493,7 +493,7 @@
                   "dispute",
                   "question"
                 ],
-                "description": "claim, agree, concede, dispute, or question (a question for the operator)."
+                "description": "claim | agree | concede | dispute | question."
               },
               "text": {
                 "type": "string",
@@ -501,13 +501,13 @@
                 "maxLength": 500
               },
               "re": {
-                "description": "The id of the point this one answers.",
+                "description": "Point id this answers.",
                 "type": "string",
                 "minLength": 1,
                 "maxLength": 300
               },
               "about": {
-                "description": "A short lowercase key for the question, shared with the other agents, such as home-source.",
+                "description": "Short lowercase topic key.",
                 "type": "string",
                 "minLength": 1,
                 "maxLength": 80
@@ -644,7 +644,7 @@
   {
     "name": "ask",
     "title": "Ask",
-    "description": "Create a task and return on acceptance. For another mesh machine use on with projectPath. Use exactly one route: to, operator, channel (FYI only), projectPath/capability, ref (unfinished task follow-up), or continue (successor to a finished task). fyi deliberately creates only a message, never a task. cancel requires ref and explicitly cancels; text alone never cancels. Operator tasks request push; operator FYIs push only with notify. On an agent task, notify marks it Ready for the operator when it finishes (they get one ping and Continue or Hold); use it only for work the operator is waiting on. defaultAction completes after window seconds (default 1800) if unanswered. Use the returned handle to wait. Automatic harness final answers still complete tasks.",
+    "description": "Create a task and return on acceptance. Pick one route: `to`, `operator`, `channel` (FYI only), `projectPath` (+ `on` for another mesh machine), `ref` (follow-up/cancel), or `continue` (successor). `fyi=true` sends a message without a task; `cancel=true` requires `ref`; `notify=true` pings the operator when ready. Wait with `invocations_wait`.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -691,12 +691,12 @@
           "exclusiveMinimum": 0
         },
         "skill": {
-          "description": "Scout skill registered on the worker's machine. Loaded only for this ask. New agent asks only.",
+          "description": "Registered Scout skill on worker host (new agent asks only).",
           "type": "string",
           "minLength": 1
         },
         "callback": {
-          "description": "Local path of a JavaScript module file, e.g. open-page.js holding: export default ({ result, scout }) => scout.open(result.files[0]); The file is read here and sent with the task. The runtime on the worker's host runs it when the task ends, in a sandbox with no file, process or network access and no imports. Its default export gets { result, scout }: result has taskId, state (completed, failed or cancelled), reply (the final reply text) and files (existing files the reply names by absolute path); scout.open(path) opens an html, pdf or image file; console.log writes to the runtime log. It is not part of the worker's prompt. New tasks only.",
+          "description": "Local JS module path run sandboxed on task completion (`export default ({ result, scout }) => ...`).",
           "type": "string",
           "minLength": 1
         },
@@ -705,7 +705,7 @@
           "type": "string"
         },
         "decision": {
-          "description": "Operator tasks only: a decision card, as a local JSON file path (our shape or a decision-pack pack.json, path#id picks one decision) or the card itself. Exactly one pick, 2-3 options keyed A, B, C with label, result and undo (easy or hard), door one_way or two_way, a defaultKey only on a two-way door. Option pictures are local paths ({ path, callouts }); they upload as attachments. Labels become options. See docs/agent/decision-cards.agent.md.",
+          "description": "Operator tasks only: decision card object or local JSON path (2-3 options A/B/C, door one_way|two_way).",
           "anyOf": [
             {
               "type": "string",
@@ -721,7 +721,7 @@
           ]
         },
         "subject": {
-          "description": "Operator tasks only: the render under review, as the itemId and id that show returned. Surfaces put the question on that page.",
+          "description": "Operator tasks only: `{ kind: 'show', itemId, showId }` from `show`.",
           "type": "object",
           "properties": {
             "kind": {
@@ -745,7 +745,7 @@
           "additionalProperties": false
         },
         "completion": {
-          "description": "Require an explicit final reply; exact local id or session targets only, with a stable requestId.",
+          "description": "Require explicit final reply (exact local/session targets; needs requestId).",
           "type": "object",
           "properties": {
             "mode": {
@@ -759,7 +759,7 @@
           "additionalProperties": false
         },
         "relation": {
-          "description": "Join child work or continue a parent flight; requires a stable requestId.",
+          "description": "Join child work or continue parent flight (needs requestId).",
           "type": "object",
           "properties": {
             "parentFlightId": {
@@ -780,13 +780,13 @@
           "additionalProperties": false
         },
         "requestId": {
-          "description": "Requester-scoped idempotency key; reuse on retries.",
+          "description": "Idempotency key; reuse on retries.",
           "type": "string",
           "minLength": 1,
           "maxLength": 256
         },
         "to": {
-          "description": "Agent id, label, launch profile (fable, opus, kimi, grok, etc.), target:<name>, or ⌖name.",
+          "description": "Agent id, label, profile (fable/opus/kimi/grok), target:<name>, or ⌖name.",
           "type": "string",
           "minLength": 1
         },
@@ -800,16 +800,16 @@
           "description": "Project root to ask when you do not have a specific agent in mind; pair with harness when the capability matters. Scout resolves or creates the concrete worker and returns durable follow-up handles."
         },
         "on": {
-          "description": "Mesh machine to start the session on (e.g. build-host). Requires projectPath, read as a path on that machine (sent as typed, `~` expands there). Starts a fresh session; list machines with whoami or `scout machines`.",
+          "description": "Mesh machine name, e.g. build-host (requires `projectPath` on that host; list via `hosts_list`).",
           "type": "string",
           "minLength": 1
         },
         "aliasProject": {
-          "description": "Explicit project root for a to=alias:<name> target.",
+          "description": "Project root for `to=alias:<name>`.",
           "type": "string"
         },
         "aliasHost": {
-          "description": "Explicit authority node id/name for a to=alias:<name> target.",
+          "description": "Authority node for `to=alias:<name>`.",
           "type": "string"
         },
         "body": {
@@ -846,14 +846,15 @@
           "type": "string"
         },
         "traceparent": {
-          "description": "W3C traceparent for correlation only.",
+          "description": "W3C traceparent for correlation.",
           "type": "string"
         },
         "replyToSessionId": {
-          "description": "Optional requester session that should receive the eventual reply. When omitted, uses the current native Codex or Claude session id when available.",
+          "description": "Requester session id for replies (auto-detected when omitted).",
           "type": "string"
         },
         "labels": {
+          "description": "Tags for grouping/cancelling tasks.",
           "type": "array",
           "items": {
             "type": "string"
@@ -920,25 +921,25 @@
             "inline",
             "notify"
           ],
-          "description": "Legacy replyMode='notify' means return on acceptance, unrelated to the operator notify flag. Reply delivery mode (default 'notify'): 'notify' returns durable ids quickly and emits notifications/scout/reply when OPENSCOUT_MCP_ENABLE_NOTIFICATIONS=1 (always on for the hosted bridge), 'inline' waits briefly for dispatch acknowledgement or early completion (default 30s, max 90s), and 'none' returns durable ids only."
+          "description": "'notify' (default, returns ids immediately), 'inline' (waits up to 90s), or 'none'."
         },
         "timeoutSeconds": {
-          "description": "Caller wait budget in seconds for inline waits only (default 30, max 90); it never cancels or fails the broker ask.",
+          "description": "Inline wait budget in seconds (default 30, max 90).",
           "type": "integer",
           "minimum": 1,
           "maximum": 90
         },
         "runtime": {
-          "description": "Shell-safe RuntimeSpec: harness[/model[/effort]], such as codex/gpt-5.6-sol/xhigh or antigravity/gemini-4-neon/high.",
+          "description": "RuntimeSpec: harness[/model[/effort]].",
           "type": "string"
         },
         "role": {
-          "description": "Crew role slot from crew.json (e.g. worker, systems, advisor); walks fallback rungs if primary harness is unavailable. Explicit runtime or to always takes precedence.",
+          "description": "Crew role from crew.json; overridden by explicit runtime or to.",
           "type": "string",
           "minLength": 1
         },
         "profile": {
-          "description": "Runtime preset base. Explicit harness/model/reasoningEffort fields may override compatible dimensions.",
+          "description": "Runtime preset base.",
           "type": "string",
           "enum": [
             "antigravity",
@@ -989,7 +990,7 @@
           ]
         },
         "placement": {
-          "description": "Where a newly created harness session lives. Background is Scout-managed (default); foreground is openable in the operator's native harness UI. Codex supports foreground. Attached means a terminal-backed session; sandboxed runs inside a leased sandbox provider.",
+          "description": "Session placement: background (default), foreground, attached, or sandboxed.",
           "type": "string",
           "enum": [
             "background",
@@ -999,7 +1000,7 @@
           ]
         },
         "executionMode": {
-          "description": "Ad-hoc operator work ('work', default; personal accounts, never uses WAG) vs. systematic/automated workload ('workload'; API credentials + WAG).",
+          "description": "'work' (default, personal) vs. 'workload' (automated, WAG-scoped).",
           "type": "string",
           "enum": [
             "work",
@@ -1007,12 +1008,12 @@
           ]
         },
         "workload": {
-          "description": "Stable logical workload slug (e.g. 'hook:pr-review', 'issue-runner:default'). Implies executionMode='workload' and scopes WAG wl_... subjects.",
+          "description": "Workload slug (implies executionMode='workload').",
           "type": "string",
           "minLength": 1
         },
         "sandbox": {
-          "description": "Optional sandbox profile name (or { profile, require } requirements) resolved fail-closed on the target host.",
+          "description": "Sandbox profile name or `{ profile, require }` policy.",
           "anyOf": [
             {
               "type": "string",
@@ -1113,7 +1114,7 @@
           ]
         },
         "session": {
-          "description": "Compatibility hint. Agent-card targets are always fresh-session requests; use targetSessionId to continue exact prior context.",
+          "description": "Session reuse hint (use targetSessionId for exact continuation).",
           "type": "string",
           "enum": [
             "reuse",
@@ -1121,7 +1122,7 @@
           ]
         },
         "wait": {
-          "description": "Compatibility alias for replyMode='inline'.",
+          "description": "Alias for replyMode='inline'.",
           "type": "boolean"
         }
       },
