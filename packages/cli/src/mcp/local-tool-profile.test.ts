@@ -10,6 +10,7 @@ import {
   buildScoutQueryDescription,
   COMPUTER_PROFILE_TOOLS,
   COORDINATION_PROFILE_TOOLS,
+  describeLocalMcpProfile,
   LEAN_PROFILE_TOOLS,
   resolveLocalMcpProfile,
 } from "./local-tool-profile.ts";
@@ -135,5 +136,21 @@ describe("local MCP profiles", () => {
     expect(whoamiOnlyDesc).toContain("grants: whoami");
     expect(whoamiOnlyDesc).toContain("scout.whoami()");
     expect(whoamiOnlyDesc).not.toContain("scout.address.list()");
+  });
+
+  test("tasks compositions include app-only scout_board_snapshot while standalone lean stays at 5 tools", () => {
+    const lean = describeLocalMcpProfile("lean", {});
+    expect(lean.toolCount).toBe(5);
+    expect(lean.tools).toEqual(["ask", "invocations_wait", "reply", "scout_query", "show"]);
+    expect(lean.tools).not.toContain("scout_board_snapshot");
+
+    for (const profileName of ["lean,tasks", "lean,apps,tasks", "lean,board,tasks"]) {
+      const resolved = resolveLocalMcpProfile(profileName);
+      expect(resolved.includes("scout_board_read")).toBe(true);
+      expect(resolved.includes("scout_board_snapshot")).toBe(true);
+      const described = describeLocalMcpProfile(profileName, {});
+      expect(described.tools).toContain("scout_board_read");
+      expect(described.tools).toContain("scout_board_snapshot");
+    }
   });
 });
