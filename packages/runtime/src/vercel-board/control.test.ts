@@ -147,3 +147,40 @@ test("host check-ins edit the server-assigned card ID with its current revision"
   await new BoardPreferences(config, transport, "local", Date.now).refresh();
   expect(edits).toEqual([["42", expect.stringContaining('"general"'), { revision: 7 }]]);
 });
+
+test("control preferences trim role names, paginate past 100 messages, and debounce non-control deltas", async () => {
+  const principal = "vercel:user:owner";
+  const by = { actor: principal, principal, profile: null };
+  const shared = parseVercelBoardMessage({
+    id: "shared", labels: { kind: "channels" }, by, channel: SCOUT_CONTROL_CHANNEL, version: 2, revision: 2, re: null,
+    text: formatControlBlock("Control", "scout-channels", 1, {
+      channels: { general: { follow: true, delivery: "mention", role: "  reviewer  " } },
+    }),
+  });
+  const filler = Array.from({ length: 150 }, (_, i) => parseVercelBoardMessage({
+    id: `noise-${i}`, labels: {}, by, channel: SCOUT_CONTROL_CHANNEL, version: 1, re: null, text: `note ${i}`,
+  }));
+  let calls = 0;
+  let now = 10_000;
+  const transport = {
+    channelMessages: async (query: { limit?: number }) => {
+      calls++;
+      expect(query.limit).toBe(500);
+      return { messages: [...filler, shared], cursor: null };
+    },
+  } as unknown as VercelBoardTransport;
+  const config = { channels: ["general", SCOUT_CONTROL_CHANNEL], profile: "scout", principal } as VercelBoardConnectionConfig;
+  const prefs = new BoardPreferences(config, transport, "local", () => now);
+  await prefs.refresh();
+  expect(prefs.rule("general")?.role).toBe("reviewer");
+  expect(calls).toBe(1);
+
+  // Non-control delta within cooldown reuses cached rules instead of re-fetching.
+  now += 500;
+  await prefs.refreshForDelta(false);
+  expect(calls).toBe(1);
+
+  // Control-channel delta bypasses cooldown immediately.
+  await prefs.refreshForDelta(true);
+  expect(calls).toBe(2);
+});

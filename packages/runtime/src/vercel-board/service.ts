@@ -275,7 +275,7 @@ export class BrokerVercelBoardService {
     });
     live.follower = new VercelBoardFollower({
       connection: config, transport, store, mirror, now: this.now,
-      beforeDelta: () => live.preferences.refresh(),
+      beforeDelta: controlChanged => live.preferences.refreshForDelta(controlChanged),
       apply: roots => this.applyRoots(live, roots),
       missing: ids => this.applyMissing(live, ids),
       published: rows => {
@@ -1795,8 +1795,8 @@ export class BrokerVercelBoardService {
       return { connectionId: refreshed.config.id, channel, followed: true, conversationId, changed: true, status: this.statusOf(refreshed) };
     }
     live.config.channels = nextChannels;
-    if (channel === SCOUT_CONTROL_CHANNEL) await live.preferences.refresh();
     if (nextMirror !== undefined) live.config.mirror = nextMirror;
+    if (channel === SCOUT_CONTROL_CHANNEL) await live.preferences.refresh({ force: true });
     live.boardList = undefined;
     const conversationId = await this.room(live, channel);
     if (this.options.autoStart !== false && live.config.followMode !== "board" && !live.abort.signal.aborted) {
