@@ -15,6 +15,7 @@ import type {
   WorkItemState,
 } from "./collaboration.js";
 import type { FlightState } from "./invocations.js";
+import type { BoardCardSwarmView } from "./board-swarm.js";
 import type { WorkStationId } from "./work-lifecycle.js";
 
 /** The `:id` that names the runtime's default lifecycle. */
@@ -113,6 +114,8 @@ export interface BoardCard {
   activeFlight: BoardCardFlight | null;
   /** Null when no one holds the item. */
   claim: BoardCardClaim | null;
+  /** Native swarm DAG, feedback-loop, progressive context, and epoch checkpoint metadata when present. */
+  swarm?: BoardCardSwarmView | null;
 }
 
 /**

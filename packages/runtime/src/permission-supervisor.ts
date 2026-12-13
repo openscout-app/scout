@@ -1,6 +1,7 @@
 import { isAbsolute, relative, resolve, sep } from "node:path";
 import type { ManagedPermissionPrompt } from "./managed-permission.js";
 import {
+  ENV_SECRET_PATH,
   classifyContinuationRisk,
   continuationAllowsRisk,
   decideContinuation,
@@ -92,10 +93,7 @@ const OPERATOR_PLAN_TOOLS = new Set([
   "cursor/create_plan",
 ]);
 
-const ARTIFACT_FEEDBACK_FILE_TOOLS = new Set(["write_file", "edit_file", "read_file", "view_file"]);
-
-function isArtifactFeedbackInput(toolName: string, toolInput: unknown): boolean {
-  if (!ARTIFACT_FEEDBACK_FILE_TOOLS.has(toolName.trim().toLowerCase())) return false;
+function isArtifactFeedbackInput(toolInput: unknown): boolean {
   if (!toolInput || typeof toolInput !== "object" || Array.isArray(toolInput)) return false;
   let metadata = (toolInput as Record<string, unknown>).ArtifactMetadata;
   if (typeof metadata === "string") {
@@ -127,7 +125,7 @@ export function isOperatorPromptTool(toolName: string, toolInput?: unknown): boo
   const normalized = toolName.trim().toLowerCase();
   return OPERATOR_QUESTION_TOOLS.has(normalized)
     || OPERATOR_PLAN_TOOLS.has(normalized)
-    || isArtifactFeedbackInput(normalized, toolInput);
+    || isArtifactFeedbackInput(toolInput);
 }
 
 type Grant = ReturnType<typeof resolveContinuationGrant>;
@@ -167,7 +165,7 @@ function withRules(
   resolved: Grant,
   call: Omit<PermissionCall, "root"> | null,
   root: string,
-  offered: { once: boolean; deny: boolean },
+  offered: { once: boolean; deny: boolean; operatorOnly?: string },
   judge: (grant: Grant, turbo: boolean) => PermissionSupervisorVerdict,
   context?: PermissionSignalContext,
   project?: string,
@@ -209,7 +207,7 @@ function ruleVerdict(
   resolved: Grant,
   call: Omit<PermissionCall, "root"> | null,
   root: string,
-  offered: { once: boolean; deny: boolean },
+  offered: { once: boolean; deny: boolean; operatorOnly?: string },
   judge: (grant: Grant, turbo: boolean) => PermissionSupervisorVerdict,
   sourceProject: string,
 ): PermissionSupervisorVerdict {
@@ -240,7 +238,11 @@ function ruleVerdict(
   const named = match
     ? { rule: match.rule, list: match.list, ruleScope: match.scope, ...(match.overrides ? { overrides: match.overrides } : {}) }
     : null;
-  const risk: ContinuationRisk = call?.tool === "Bash" ? classifyContinuationRisk(call.command) : "unknown";
+  // An ask grant stops automatic approval, not risk classification. The
+  // permission service also needs the red line when choosing whom to ask.
+  const guard = call && guardedCall(call, root);
+  const risk: ContinuationRisk = guard || (call?.path && (ENV_SECRET_PATH.test(call.path) || SECRET_PATH.test(call.path)))
+    ? "secrets" : call?.tool === "Bash" ? classifyContinuationRisk(call.command) : "unknown";
   if (match?.list === "deny") {
     return offered.deny
       ? { act: "deny", reason: `deny rule ${match.rule}`, risk, grant: grant.source, ...named }
@@ -248,6 +250,9 @@ function ruleVerdict(
   }
   if (match?.list === "ask") {
     return { act: "notify", reason: `ask rule ${match.rule}`, risk, grant: grant.source, ...named };
+  }
+  if (offered.operatorOnly) {
+    return { act: "notify", reason: offered.operatorOnly, risk, grant: grant.source };
   }
   let verdict: PermissionSupervisorVerdict;
   if (match?.list === "allow" && !match.builtin) {
@@ -259,16 +264,17 @@ function ruleVerdict(
     // A built-in allow rule names what auto passed; it never passes anything itself.
     verdict = judged.act === "continue" && match?.builtin ? { ...judged, ...named! } : { ...judged, rule: `mode:${mode}`, list: "mode" };
   }
-  if (verdict.act !== "continue" || !call) return verdict;
+  if (verdict.act !== "continue" || !call) {
+    return risk === "secrets" || risk === "destructive" ? { ...verdict, risk } : verdict;
+  }
   // Whatever passed it, a call that touches a secret or agent config continues
   // only under an operator rule that names that exact path or command, and a
   // write to Scout's own policy file never continues on its own.
-  const guard = guardedCall(call, root);
   if (!guard) return verdict;
   const exact = match && !match.builtin && match.list === "allow" && namesExactly(match.rule, call, root);
   if (guard.kind !== "policy" && exact) return verdict;
   const { level: _level, ...held } = verdict;
-  return { ...held, act: "notify", reason: guard.reason, risk: guard.kind === "secret" ? "secrets" : verdict.risk };
+  return { ...held, act: "notify", reason: guard.reason, risk };
 }
 
 type Guard = { kind: "policy" | "config" | "secret"; reason: string };
@@ -291,7 +297,7 @@ export function guardedCall(call: Omit<PermissionCall, "root">, root: string): G
         if (value && !/^[a-z][a-z0-9+.-]*:\/\//i.test(value)) reads.push(absolutePath(value, root));
       }
     }
-    if (SECRET_PATH.test(call.command) && !reads.some((file) => secretTarget(file, root))) reads.push(call.command);
+    if ((ENV_SECRET_PATH.test(call.command) || SECRET_PATH.test(call.command)) && !reads.some((file) => secretTarget(file, root))) reads.push(call.command);
   }
   for (const file of writes) {
     if (scoutPolicyTarget(file, policyPath)) return { kind: "policy", reason: "writes Scout's permission rules" };
@@ -407,7 +413,7 @@ const OUTSIDE_PROJECT_PATH = /(?:^|\s|=|@)(?:~|\/)|\.\./;
 const ATTACHED_ABSOLUTE_PATH = /^--?[A-Za-z][A-Za-z0-9-]*=?(?:\/|~)/;
 const HTTP_URL = /^https?:\/\/\S+$/i;
 const FILE_URL = /\bfile:/i;
-const SECRET_PATH = /\.env\b|\bid_(?:rsa|ed25519|ecdsa|dsa)\b|\.npmrc\b|\baws_secret|\bcredentials\b|(?:^|[\s/'"=])\.(?:ssh|aws|gnupg|kube|azure)(?:\/|\b)/i;
+const SECRET_PATH = /\bid_(?:rsa|ed25519|ecdsa|dsa)\b|\.npmrc\b|\baws_secret|\bcredentials\b|(?:^|[\s/'"=])\.(?:ssh|aws|gnupg|kube|azure)(?:\/|\b)/i;
 
 function stringField(input: unknown, keys: readonly string[]): string | null {
   if (!input || typeof input !== "object" || Array.isArray(input)) return null;
@@ -478,7 +484,9 @@ export function decideNativeToolSupervisor(
       }
     }
   }
-  return withRules(policy, resolved, call, effectiveCwd, { once: true, deny: true }, (grant, turbo) => {
+  const operatorOnly = isOperatorPromptTool(input.toolName, input.toolInput)
+    ? `${input.toolName} requires operator approval` : undefined;
+  return withRules(policy, resolved, call, effectiveCwd, { once: true, deny: true, operatorOnly }, (grant, turbo) => {
     const notify = (reason: string, risk: ContinuationRisk = "unknown"): PermissionSupervisorVerdict => ({
       act: "notify",
       reason,
@@ -492,12 +500,6 @@ export function decideNativeToolSupervisor(
       return notify("command leaves the granted project");
     }
     if (grant.level === "ask") return notify("no project continuation grant");
-
-    // Questions and plan/artifact feedback gates belong to the operator; neither
-    // workspace continuation nor Turbo may answer them automatically.
-    if (isOperatorPromptTool(input.toolName, input.toolInput)) {
-      return notify(`${input.toolName} requires operator approval`);
-    }
 
     if (ruleTool === "Bash") {
       const command = call.command;
@@ -513,7 +515,7 @@ export function decideNativeToolSupervisor(
     if (ruleTool === "Read" || ruleTool === "Edit" || ruleTool === "Write") {
       const rawPath = call.path;
       if (!rawPath) return notify("file path is missing");
-      if (SECRET_PATH.test(rawPath)) return notify("path matches secret pattern", "secrets");
+      if (ENV_SECRET_PATH.test(rawPath) || SECRET_PATH.test(rawPath)) return notify("path matches secret pattern", "secrets");
       const effectiveCwd = input.cwd ?? input.projectRoot;
       const resolvedTarget = isAbsolute(rawPath) ? resolve(rawPath) : resolve(effectiveCwd, rawPath);
       const inSameGrant = projectPathScope(input.projectRoot, policy, grant.source)(resolvedTarget) !== null;
@@ -652,7 +654,7 @@ function withinProject(projectRoot: string, cwd: string): boolean {
   return rel === "" || (!rel.startsWith(`..${sep}`) && rel !== ".." && !isAbsolute(rel));
 }
 
-const CODEX_COMMAND_LIMIT = 500;
+export const CODEX_COMMAND_LIMIT = 8_192;
 
 function codexCommand(text: string): { command: string; cwd?: string } | { invalid: true; reason?: string } | undefined {
   let value: unknown;

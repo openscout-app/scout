@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { CodexObservedTopologyTracker } from "./topology.ts";
+import { CodexObservedTopologyTracker, readCodexSubagentTopology } from "./topology.ts";
 
 const tempPaths = new Set<string>();
 
@@ -133,5 +133,137 @@ model = "gpt-5.4-mini"
         toId: "codex-subagent:worker-1",
       }),
     ]));
+  });
+
+  test("scans on-disk Codex session rollouts for spawn_agent trees while skipping Guardian reviews", () => {
+    const home = makeTempDir("openscout-codex-rollout-home-");
+    const dayDir = join(home, ".codex", "sessions", "2026", "12", "13");
+    mkdirSync(dayDir, { recursive: true });
+
+    const parentThreadId = "11111111-aaaa-bbbb-cccc-000000000001";
+    const childThreadA = "22222222-aaaa-bbbb-cccc-000000000002";
+    const childThreadB = "33333333-aaaa-bbbb-cccc-000000000003";
+    const guardianThread = "44444444-aaaa-bbbb-cccc-000000000004";
+
+    writeFileSync(
+      join(dayDir, `rollout-2026-12-13T18-00-00-${parentThreadId}.jsonl`),
+      [
+        JSON.stringify({
+          type: "session_meta",
+          payload: { id: parentThreadId, cwd: "/work/repo", model: "gpt-5.4" },
+        }),
+        JSON.stringify({
+          type: "response_item",
+          payload: {
+            type: "function_call",
+            name: "spawn_agent",
+            call_id: "call-a",
+            arguments: JSON.stringify({
+              agent_type: "explorer",
+              name: "Astra Explorer",
+              message: "Trace board lease renewals\nCheck epoch monotonic guard",
+            }),
+          },
+        }),
+        JSON.stringify({
+          type: "response_item",
+          payload: {
+            type: "function_call_output",
+            call_id: "call-a",
+            output: JSON.stringify({ agent_id: childThreadA }),
+          },
+        }),
+        JSON.stringify({
+          type: "response_item",
+          payload: {
+            type: "function_call",
+            name: "spawn_agent",
+            call_id: "call-b",
+            arguments: JSON.stringify({
+              agent_type: "worker",
+              name: "Astra Builder",
+              message: "Add regression tests",
+            }),
+          },
+        }),
+      ].join("\n"),
+      "utf8",
+    );
+
+    writeFileSync(
+      join(dayDir, `rollout-2026-12-13T18-01-00-${childThreadA}.jsonl`),
+      JSON.stringify({
+        type: "session_meta",
+        payload: {
+          id: childThreadA,
+          cwd: "/work/repo",
+          model: "gpt-5.4-mini",
+          source: { subagent: { thread_spawn: { parent_thread_id: parentThreadId, agent_nickname: "Astra Explorer" } } },
+        },
+      }) + "\n" + JSON.stringify({ type: "event_msg", payload: { type: "task_started" } }),
+      "utf8",
+    );
+
+    writeFileSync(
+      join(dayDir, `rollout-2026-12-13T18-02-00-${childThreadB}.jsonl`),
+      JSON.stringify({
+        type: "session_meta",
+        payload: {
+          id: childThreadB,
+          cwd: "/work/repo",
+          model: "gpt-5.4",
+          parent_thread_id: parentThreadId,
+          agent_nickname: "Astra Verifier",
+        },
+      }) + "\n" + JSON.stringify({ type: "event_msg", payload: { type: "task_complete" } }),
+      "utf8",
+    );
+
+    writeFileSync(
+      join(dayDir, `rollout-2026-12-13T18-03-00-${guardianThread}.jsonl`),
+      JSON.stringify({
+        type: "session_meta",
+        payload: {
+          id: guardianThread,
+          thread_source: "guardian_review",
+          parent_thread_id: parentThreadId,
+        },
+      }),
+      "utf8",
+    );
+
+    const topology = readCodexSubagentTopology({
+      homeDir: home,
+      now: () => new Date("2026-12-13T19:00:00.000Z"),
+    });
+
+    expect(topology).not.toBeNull();
+    expect(topology?.source).toBe("codex-subagents");
+    expect(topology?.groups).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          id: `codex-subagents:${parentThreadId}`,
+          kind: "subagents",
+          providerMeta: expect.objectContaining({
+            harness: "codex",
+            parentSessionId: parentThreadId,
+            subagentCount: 3,
+          }),
+        }),
+      ]),
+    );
+    expect(topology?.agents).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ role: "lead", externalSessionId: parentThreadId }),
+        expect.objectContaining({ role: "subagent", name: "Astra Explorer", status: "running", externalSessionId: childThreadA, model: "gpt-5.4-mini" }),
+        expect.objectContaining({ role: "subagent", name: "Astra Builder", status: "running" }),
+        expect.objectContaining({ role: "subagent", name: "Astra Verifier", status: "completed", externalSessionId: childThreadB }),
+      ]),
+    );
+    for (const [child, state] of [[childThreadA, "running"], [childThreadB, "completed"]]) {
+      const agent = topology?.agents.find(a => a.externalSessionId === child);
+      expect(topology?.tasks.find(task => task.assigneeId === agent?.id)?.state).toBe(state);
+    }
+    expect(topology?.agents.some((agent) => agent.externalSessionId === guardianThread)).toBe(false);
   });
 });

@@ -122,6 +122,12 @@
       "import": "./dist/adapters/codex/topology.js",
       "default": "./dist/adapters/codex/topology.js"
     },
+    "./adapters/antigravity/subagent-topology": {
+      "bun": "./src/adapters/antigravity/subagent-topology.ts",
+      "types": "./dist/adapters/antigravity/subagent-topology.d.ts",
+      "import": "./dist/adapters/antigravity/subagent-topology.js",
+      "default": "./dist/adapters/antigravity/subagent-topology.js"
+    },
     "./adapters/echo": {
       "bun": "./src/adapters/echo/index.ts",
       "types": "./dist/adapters/echo/index.d.ts",

@@ -404,7 +404,7 @@ export function dryRunPermissionRule(
 
 /** `allow Bash(rm -rf ./dist:*) (overrides default deny Bash(rm -rf:*))`. */
 function ruleLabel(list: string, rule: string, overrides?: string[]): string {
-  if (list === "mode" || list === "operator" || list === "unassessed") return rule;
+  if (list === "mode" || list === "operator" || list === "unassessed" || list === "deputy") return rule;
   return overrides?.length ? `${list} ${rule} (overrides default deny ${overrides.join(", ")})` : `${list} ${rule}`;
 }
 

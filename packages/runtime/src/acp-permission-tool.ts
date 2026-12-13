@@ -1,5 +1,5 @@
-import { realpath } from "node:fs/promises";
-import { isAbsolute, relative, resolve, sep } from "node:path";
+import { lstat, realpath } from "node:fs/promises";
+import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
 
 import type { LocalAgentPermissionRequest } from "@openscout/agent-sessions/local";
 import { redactSecrets } from "@openscout/agent-sessions/secret-redaction";
@@ -14,6 +14,7 @@ const fileTools = new Map([
 const commandTools = new Set(["run_command", "bash", "shell_exec"]);
 const pathFields = ["Path", "file_path", "TargetFile", "path", "filePath"];
 const cwdFields = ["Cwd", "cwd", "workdir", "WorkingDirectory", "workingDirectory", "working_directory"];
+const namedFileTitlePattern = /^File ([\p{L}\p{N}_./@+\[\]()-]+)$/u;
 
 function record(value: unknown): Record<string, unknown> | undefined {
   return value && typeof value === "object" && !Array.isArray(value)
@@ -25,26 +26,50 @@ function fieldsFrom(input: Record<string, unknown>, keys: string[]): unknown[] {
   return keys.filter(key => Object.hasOwn(input, key)).map(key => input[key]);
 }
 
-async function singleProjectPath(root: string, values: unknown[]): Promise<string | undefined> {
+async function singleProjectPath(
+  root: string,
+  values: unknown[],
+  options: { allowMissingLeaf?: boolean } = {},
+): Promise<string | undefined> {
   if (!isAbsolute(root) || values.length === 0) return;
+  const resolvedRoot = resolve(root);
   const targets = new Set<string>();
   for (const path of values) {
     if (typeof path !== "string" || !path.trim() || path !== path.trim()
       || /[\x00-\x1f~\\]/u.test(path) || /^\w+:/u.test(path) || path.split(sep).includes("..")) return;
-    targets.add(resolve(root, path));
+    targets.add(resolve(resolvedRoot, path));
   }
   if (targets.size !== 1) return;
   const target = targets.values().next().value;
   if (!target) return;
-  const rel = relative(root, target);
+  const rel = relative(resolvedRoot, target);
   if (rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) return;
   try {
-    // Do not allow aliases (including symlinks to secrets) or unresolved paths.
-    if (await realpath(target) === target && await realpath(root) === resolve(root)) return target;
+    if (await realpath(resolvedRoot) !== resolvedRoot) return;
+    // Do not allow aliases (including existing or dangling symlinks) or paths
+    // whose existing ancestor directories resolve outside the canonical project root.
+    let cursor = target;
+    let steppedUp = false;
+    while (true) {
+      try {
+        const stat = await lstat(cursor);
+        if (stat.isSymbolicLink()) return;
+        if (steppedUp && !stat.isDirectory()) return;
+        if (await realpath(cursor) === cursor) return target;
+        return;
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException | undefined)?.code;
+        if (!options.allowMissingLeaf || code !== "ENOENT" || cursor === resolvedRoot) return;
+        const parent = dirname(cursor);
+        if (parent === cursor) return;
+        cursor = parent;
+        steppedUp = true;
+      }
+    }
   } catch { /* Unresolved paths go to the operator. */ }
 }
 
-/** Translate only structured, unambiguous ACP calls; titles are not parsed as commands or paths. */
+/** Translate only structured, unambiguous ACP calls; titles are not parsed as commands or standalone paths. */
 export async function acpPermissionTool(
   projectRoot: string,
   call: LocalAgentPermissionRequest["acpToolCall"],
@@ -52,24 +77,47 @@ export async function acpPermissionTool(
   if (!call?.offersAllowOnce) return;
   if ((call.title != null && typeof call.title !== "string")
     || (call.kind != null && typeof call.kind !== "string")) return;
-  const toolName = call.title?.trim().toLowerCase().replaceAll(" ", "_")
-    ?? (call.kind === "read" ? "read_file" : "");
+  const rawTitle = call.title?.trim() ?? "";
+  const normalizedTitle = rawTitle.toLowerCase().replaceAll(" ", "_");
+  const namedPath = namedFileTitlePattern.exec(rawTitle)?.[1];
+  const explicitKind = fileTools.get(normalizedTitle);
+  const kind = explicitKind
+    ?? ((rawTitle === "" || namedPath !== undefined) && (call.kind === "read" || call.kind === "edit")
+      ? call.kind
+      : undefined);
+  const toolName = explicitKind
+    ? normalizedTitle
+    : kind === "read"
+      ? "read_file"
+      : kind === "edit"
+        ? "write_file"
+        : normalizedTitle;
   const raw = record(call.rawInput);
   if (call.rawInput != null && !raw) return;
   const input = raw ?? {};
   const directories = fieldsFrom(input, cwdFields);
   if (input.BypassSandbox != null && input.BypassSandbox !== false && input.BypassSandbox !== "false") return;
-  const kind = fileTools.get(toolName);
   if (kind) {
     if (call.kind && call.kind !== kind) return;
     if (directories.length && await singleProjectPath(projectRoot, directories) !== resolve(projectRoot)) return;
-    const values = fieldsFrom(input, pathFields);
+    const structuredValues = fieldsFrom(input, pathFields);
     if (call.locations != null) {
       if (!Array.isArray(call.locations)) return;
-      values.push(...call.locations.map(location => record(location)?.path));
+      structuredValues.push(...call.locations.map(location => record(location)?.path));
     }
-    const path = await singleProjectPath(projectRoot, values);
-    if (path) return { projectRoot, toolName, toolInput: { Path: path } };
+    if (structuredValues.length === 0) return;
+    const values = namedPath !== undefined ? [...structuredValues, namedPath] : structuredValues;
+    const path = await singleProjectPath(projectRoot, values, { allowMissingLeaf: kind === "edit" });
+    if (path) {
+      return {
+        projectRoot,
+        toolName,
+        toolInput: {
+          Path: path,
+          ...(Object.hasOwn(input, "ArtifactMetadata") ? { ArtifactMetadata: input.ArtifactMetadata } : {}),
+        },
+      };
+    }
   } else if (commandTools.has(toolName) || call.kind === "execute") {
     if (call.kind && call.kind !== "execute") return;
     if (call.locations != null) {

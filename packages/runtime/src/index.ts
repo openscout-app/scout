@@ -13,6 +13,7 @@ export {
   WorkLifecycleRegistry,
   workLifecycleDirectory,
 } from "./broker-work-lifecycles.js";
+export * from "./broker-board-swarm.js";
 export * from "./assigned-roles-store.js";
 export * from "./role-lifecycle.js";
 export * from "./service.js";

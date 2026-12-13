@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import type { ContinuationPolicyFile } from "./continuation/grants.js";
-import { decideNativeToolSupervisor, decidePermissionSupervisor, permissionPromptCommand } from "./permission-supervisor.js";
+import { CODEX_COMMAND_LIMIT, decideNativeToolSupervisor, decidePermissionSupervisor, permissionPromptCommand } from "./permission-supervisor.js";
 
 const project = "/work/app";
 const grants = (level: "ask" | "workspace" | "unattended" | "silent" = "workspace"): ContinuationPolicyFile => ({
@@ -84,21 +84,38 @@ describe("permission supervisor", () => {
     });
   });
 
-  test("explains an oversized Codex command without storing or evaluating a partial command", () => {
-    const atLimit = "bun test ".padEnd(500, "a");
-    expect(permissionPromptCommand(codex(atLimit, project))).toBe(atLimit);
+  test("evaluates multi-worktree Codex commands up to CODEX_COMMAND_LIMIT and explains commands past the limit", () => {
     const policy: ContinuationPolicyFile = { ...grants(), defaultMode: "auto" };
-    for (const length of [501, 735, 856]) {
+    for (const length of [735, 856]) {
+      const multiPathTest = "bun test ".padEnd(length, "a");
+      expect(permissionPromptCommand(codex(multiPathTest, project))).toBe(multiPathTest);
+      expect(decidePermissionSupervisor(prompt(codex(multiPathTest, project)), grants())).toMatchObject({
+        act: "continue", risk: "workspace",
+      });
+    }
+    const atLimit = "bun test ".padEnd(CODEX_COMMAND_LIMIT, "a");
+    expect(permissionPromptCommand(codex(atLimit, project))).toBe(atLimit);
+    for (const length of [CODEX_COMMAND_LIMIT + 1, CODEX_COMMAND_LIMIT + 500]) {
       const text = codex(atLimit.padEnd(length, "b"), project);
       expect(permissionPromptCommand(text)).toBeNull();
       expect(decidePermissionSupervisor(prompt(text), policy)).toMatchObject({
         act: "notify", risk: "unknown",
-        reason: `Codex sent a ${length}-character command. Automatic approval checks commands up to 500 characters.`,
+        reason: `Codex sent a ${length}-character command. Automatic approval checks commands up to ${CODEX_COMMAND_LIMIT} characters.`,
       });
     }
     expect(decidePermissionSupervisor(prompt(codex([], project)), policy)).toMatchObject({
       act: "notify", reason: "unparsed Codex command",
     });
+  });
+
+  test("does not mistake JS process.env property access for a .env secret file", () => {
+    const inlineEnvCheck = `bun -e 'console.log(process.env.OPENSCOUT_MCP_PROFILE)'`;
+    expect(decideNativeToolSupervisor({
+      projectRoot: project, cwd: project, toolName: "Bash", toolInput: { command: inlineEnvCheck },
+    }, { ...grants(), defaultMode: "auto" })).toMatchObject({ act: "continue", rule: "mode:auto" });
+    expect(decidePermissionSupervisor(prompt(claude("cat .env")), grants())).toMatchObject({ act: "deny", risk: "secrets" });
+    expect(decidePermissionSupervisor(prompt(claude("cat .env.local")), grants())).toMatchObject({ act: "deny", risk: "secrets" });
+    expect(decidePermissionSupervisor(prompt(claude("cat .env.example")), grants())).toMatchObject({ act: "deny", rule: "Read(//**/.env.*)" });
   });
 
   test("escalates malformed Codex commands and file changes", () => {

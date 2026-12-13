@@ -88,6 +88,9 @@ class InterruptStopsTurnAdapter implements Adapter {
   completesOnSend = false;
   /** When set, send() surfaces the provider stop reason and fails the turn. */
   failStopReason: string | undefined;
+  /** When true, send() emits an approval prompt and decide() finishes the turn. */
+  asksApprovalOnSend = false;
+  decisions: string[] = [];
   private eventListeners = new Set<(event: AgentSessionStreamEvent) => void>();
 
   constructor(config: AdapterConfig) {
@@ -116,6 +119,38 @@ class InterruptStopsTurnAdapter implements Adapter {
       });
       return;
     }
+    if (this.asksApprovalOnSend) {
+      this.emit({
+        event: "turn:start",
+        sessionId: this.session.id,
+        turn: { id: "turn-1", status: "streaming", blocks: [], startedAt: Date.now() },
+      });
+      this.emit({
+        event: "block:start",
+        sessionId: this.session.id,
+        turnId: "turn-1",
+        block: {
+          id: "block-1",
+          turnId: "turn-1",
+          type: "action",
+          status: "streaming",
+          index: 0,
+          action: { kind: "command", command: "bun test", output: "", status: "awaiting_approval" },
+        },
+      });
+      this.emit({
+        event: "block:action:approval",
+        sessionId: this.session.id,
+        turnId: "turn-1",
+        blockId: "block-1",
+        approval: {
+          version: 1,
+          description: "Approve check",
+          risk: "low",
+        },
+      });
+      return;
+    }
     if (this.completesOnSend) {
       this.emit({
         event: "turn:end",
@@ -124,6 +159,16 @@ class InterruptStopsTurnAdapter implements Adapter {
         status: "completed",
       });
     }
+  }
+
+  decide(turnId: string, blockId: string, decision: "approve" | "deny"): void {
+    this.decisions.push(`${turnId}:${blockId}:${decision}`);
+    this.emit({
+      event: "turn:end",
+      sessionId: this.session.id,
+      turnId: "turn-1",
+      status: "completed",
+    });
   }
 
   interrupt(): void {
@@ -258,6 +303,25 @@ describe("waitForTurnEnd failure reasons", () => {
     });
     controller.abort();
     await expect(pending).rejects.toThrow("Local agent turn aborted.");
+    await registry.shutdown();
+  });
+
+  test("pauses active execution timeout while onPermission is waiting for a decision", async () => {
+    const { registry, sessionId, adapter } = await interruptibleSession();
+    adapter.asksApprovalOnSend = true;
+    const result = await waitForTurnEnd({
+      registry,
+      sessionId,
+      text: "run check",
+      timeoutMs: 60,
+      onPermission: async () => {
+        await Bun.sleep(160);
+        return "approve";
+      },
+    });
+    expect(result).toBe("turn-1");
+    expect(adapter.interruptCount).toBe(0);
+    expect(adapter.decisions).toEqual(["turn-1:block-1:approve"]);
     await registry.shutdown();
   });
 });

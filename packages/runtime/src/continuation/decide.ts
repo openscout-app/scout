@@ -31,7 +31,9 @@ export type ContinuationVerdict = {
 };
 
 const DESTRUCTIVE = /\brm\s+-[a-z]*r|\bgit\s+reset\s+--hard\b|\bgit\s+push\b[^\n]*--force|\bdrop\s+(table|database)\b|\bsudo\b|\bmkfs\b|\bdd\s+if=/i;
-const SECRETS = /\.env\b|\bid_rsa\b|\.npmrc\b|\baws_secret|\bauthorization:\s*bearer\b|\bcredentials\b/i;
+// Require a path boundary (not process.env.KEY) and exclude only sample names.
+export const ENV_SECRET_PATH = /(?:^|[\s/'"=:(\[,])\.env(?!\.(?:example|sample|template|dist|defaults?)(?=$|[\s/'"=:)\],;|&]))(?:\.[A-Za-z0-9_-]+)*(?=$|[\s/'"=:)\],;|&])/i;
+const SECRETS = /\bid_rsa\b|\.npmrc\b|\baws_secret|\bauthorization:\s*bearer\b|\bcredentials\b/i;
 /** Publish, network and identity are judged by the executable, never by text elsewhere. */
 const PUBLISH = /^(?:git\s+push|gh\s+pr\s+create|npm\s+publish|bun\s+publish)(?:\s|$)/i;
 const NETWORK = /^(?:curl|wget)(?:\s|$)/i;
@@ -63,7 +65,7 @@ export function classifyContinuationRisk(command: string | null | undefined): Co
   const value = command?.trim();
   if (!value) return "unknown";
   if (DESTRUCTIVE.test(value)) return "destructive";
-  if (SECRETS.test(value)) return "secrets";
+  if (ENV_SECRET_PATH.test(value) || SECRETS.test(value)) return "secrets";
   const words = safeSingleCommandWords(value);
   if (!words) return "unknown";
   const normalized = words.join(" ");
@@ -127,7 +129,7 @@ function classifyGh(words: readonly string[]): ContinuationRisk {
 export function classifyContinuationPathRisk(path: string | null | undefined): ContinuationRisk {
   const value = path?.trim();
   if (!value) return "unknown";
-  if (SECRETS.test(value)) return "secrets";
+  if (ENV_SECRET_PATH.test(value) || SECRETS.test(value)) return "secrets";
   if (SHELL_META.test(value) || /\s/.test(value) || OUTSIDE_PATH.test(value)) return "unknown";
   return "workspace";
 }

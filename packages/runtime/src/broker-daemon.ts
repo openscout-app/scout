@@ -89,6 +89,7 @@ import { NO_PERMISSION_VERDICT, readContinuationAudit } from "./continuation/per
 import { PermissionSignals, signalCallFor } from "./continuation/signals.js";
 import { configureAcpPermissionSignals } from "./acp-agent-invocation.js";
 import { permissionWaitPatch } from "./broker-blocked-reply.js";
+import { consultLiveDeputy, withSwarmDeputy } from "./broker-permission-deputy.js";
 import { BrokerPermissionService, type PermissionDecisionLog } from "./broker-permission-service.js";
 import { configureManagedPermissionHandler, configureNativePermissionWaitChecker } from "./managed-permission.js";
 import { requireProtectedAccessState, protectAccessDirectories, removeLocalAdminEnvironment } from "./mesh-access-startup.js";
@@ -4022,6 +4023,11 @@ const permissionService = new BrokerPermissionService({
   nodeId,
   createId: () => createRuntimeId("permission"),
   supervisor: (prompt) => decidePermissionSupervisor(prompt, undefined, permissionSignals),
+  consultDeputy: input => consultLiveDeputy(input, {
+    runtime, nodeId,
+    isLive: endpoint => localEndpointCanReceive(endpoint, isLocalAgentEndpointAlive),
+    dispatch: invocationDispatchService.acceptAndDispatch,
+  }),
   log: (entry) => auditPermissionDecision(entry),
   warn: (message) => console.warn(message),
   record: recordCollaborationDurably,
@@ -4061,7 +4067,8 @@ const permissionService = new BrokerPermissionService({
     });
   },
 });
-configureManagedPermissionHandler((invocation, prompt) => permissionService.wait(invocation, prompt));
+configureManagedPermissionHandler((invocation, prompt) =>
+  permissionService.wait(withSwarmDeputy(invocation, runtime, operatorActorId), prompt));
 
 /** Permission dialogs of Claude Code and Antigravity sessions, raised by their hooks. */
 const permissionClassifier = new PermissionClassifier({
@@ -4256,7 +4263,9 @@ function auditPermissionDecision(entry: PermissionDecisionLog): void {
   // An adapter can explicitly withhold an ambiguous call from automatic evaluation.
   // Do not attribute that request to the default mode, even when Turbo is on or when it closes.
   const missing = (entry.decision === "asked" || entry.decision === "closed") && !verdict && !kept && !classifierAudit;
-  const { rule: ruleName, list } = entry.decision === "answered" ? { rule: "operator", list: "operator" }
+  const { rule: ruleName, list } = entry.via === "deputy"
+    ? { rule: `deputy:${entry.deputyId ?? "lead"}`, list: "deputy" }
+    : entry.decision === "answered" ? { rule: "operator", list: "operator" }
     : missing ? NO_PERMISSION_VERDICT
     : { rule: verdict?.rule ?? kept?.rule ?? "mode:default", list: verdict?.list ?? kept?.list ?? "mode" };
   writeAudit({

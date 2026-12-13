@@ -25,6 +25,7 @@ export * from "./work-plan.js";
 export * from "./work-topology.js";
 export * from "./derived-records.js";
 export * from "./boards.js";
+export * from "./board-swarm.js";
 export * from "./work-claims.js";
 export * from "./work-update.js";
 export * from "./assigned-roles.js";

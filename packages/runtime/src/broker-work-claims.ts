@@ -9,10 +9,19 @@
  */
 import {
   WORK_CLAIM_METADATA_KEY,
+  WORK_SWARM_ATTEMPTS_METADATA_KEY,
+  WORK_SWARM_CHECKPOINTS_METADATA_KEY,
+  WORK_SWARM_CHECKPOINT_RECEIPTS_METADATA_KEY,
+  WORK_SWARM_ROOT_METADATA_KEY,
+  WORK_SWARM_NODE_METADATA_KEY,
+  WORK_SWARM_LIMITS,
   clampWorkClaimLeaseMs,
+  computeUnmetWorkNeeds,
   isWorkItemTerminalState,
   workClaimOf,
   workClaimStatus,
+  workTaskAttemptsOf,
+  workTaskCheckpointsOf,
   type CollaborationEvent,
   type CollaborationRecord,
   type WorkClaim,
@@ -22,6 +31,7 @@ import {
   type WorkClaimRequest,
   type WorkClaimResponse,
   type WorkItemRecord,
+  type WorkTaskAttempt,
 } from "@openscout/protocol";
 
 export class WorkClaimConflictError extends Error {
@@ -40,13 +50,14 @@ function leaseLeft(claim: WorkClaim, now: number): string {
   return seconds >= 120 ? `${Math.ceil(seconds / 60)}m` : `${seconds}s`;
 }
 
-function conflict(
+export function workClaimConflict(
   code: WorkClaimConflictCode,
   record: WorkItemRecord,
   error: string,
   hint: string,
   now: number,
   holder?: WorkClaim,
+  extra?: Pick<WorkClaimConflict, "unmetNeeds" | "currentHeadCommit">,
 ): WorkClaimConflictError {
   const active = holder && workClaimStatus(holder, now) === "active";
   return new WorkClaimConflictError({
@@ -56,12 +67,13 @@ function conflict(
     ...(holder ? { holder } : {}),
     ...(record.ownerId ? { ownerId: record.ownerId } : {}),
     ...(active ? { retryAfterMs: holder.leaseExpiresAt - now } : {}),
+    ...(extra ?? {}),
     hint,
   });
 }
 
 function heldConflict(record: WorkItemRecord, holder: WorkClaim, now: number, what = "Claim refused"): WorkClaimConflictError {
-  return conflict(
+  return workClaimConflict(
     "work_claim_held",
     record,
     `${what}: ${record.id} is claimed by ${holderLabel(holder)} for ${leaseLeft(holder, now)} more.`,
@@ -72,7 +84,7 @@ function heldConflict(record: WorkItemRecord, holder: WorkClaim, now: number, wh
 }
 
 /** The caller is the holder: same actor, and the same session when both name one. */
-function holds(claim: WorkClaim, actorId: string, sessionAddress: string | undefined): boolean {
+export function holdsWorkClaim(claim: WorkClaim, actorId: string, sessionAddress: string | undefined): boolean {
   if (claim.claimantId !== actorId) return false;
   return !sessionAddress || !claim.sessionAddress || claim.sessionAddress === sessionAddress;
 }
@@ -82,19 +94,31 @@ function holds(claim: WorkClaim, actorId: string, sessionAddress: string | undef
  * claim after a release or a reopen gets a new generation, and a stale attempt
  * cannot match it.
  */
-const WORK_CLAIM_GENERATION_METADATA_KEY = "workClaimGeneration";
+export const WORK_CLAIM_GENERATION_METADATA_KEY = "workClaimGeneration";
 
-function lastClaimGeneration(record: CollaborationRecord | undefined): number {
+export function lastClaimGeneration(record: CollaborationRecord | undefined): number {
   const stored = record?.metadata?.[WORK_CLAIM_GENERATION_METADATA_KEY];
   const held = record?.kind === "work_item" ? workClaimOf(record)?.leaseGeneration : undefined;
   return Math.max(typeof stored === "number" && Number.isFinite(stored) ? stored : 0, held ?? 0);
 }
 
-function withClaim(record: WorkItemRecord, claim: WorkClaim | undefined, now: number): WorkItemRecord {
+function capAttempts(attempts: readonly WorkTaskAttempt[]): WorkTaskAttempt[] {
+  return attempts.length > WORK_SWARM_LIMITS.maxAttemptsPerTask
+    ? attempts.slice(-WORK_SWARM_LIMITS.maxAttemptsPerTask)
+    : [...attempts];
+}
+
+function withClaim(
+  record: WorkItemRecord,
+  claim: WorkClaim | undefined,
+  now: number,
+  attempts?: WorkTaskAttempt[],
+): WorkItemRecord {
   const metadata = { ...(record.metadata ?? {}) };
   metadata[WORK_CLAIM_GENERATION_METADATA_KEY] = Math.max(lastClaimGeneration(record), claim?.leaseGeneration ?? 0);
   if (claim) metadata[WORK_CLAIM_METADATA_KEY] = claim;
   else delete metadata[WORK_CLAIM_METADATA_KEY];
+  if (attempts) metadata[WORK_SWARM_ATTEMPTS_METADATA_KEY] = capAttempts(attempts);
   return { ...record, updatedAt: Math.max(now, record.updatedAt), metadata };
 }
 
@@ -108,6 +132,7 @@ export interface WorkClaimInput {
   sessionAddress?: string;
   leaseMs?: number;
   expectedOwnerId?: string | null;
+  force?: boolean;
 }
 
 /**
@@ -119,12 +144,13 @@ export function applyWorkClaim(
   record: WorkItemRecord,
   input: WorkClaimInput,
   now: number,
+  allRecords?: Readonly<Record<string, CollaborationRecord>>,
 ): { record: WorkItemRecord; claim: WorkClaim; renewed: boolean } {
   if (isWorkItemTerminalState(record.state)) {
-    throw conflict("work_claim_closed", record, `Claim refused: ${record.id} is ${record.state}.`, "Reopen it first, or claim open work.", now);
+    throw workClaimConflict("work_claim_closed", record, `Claim refused: ${record.id} is ${record.state}.`, "Reopen it first, or claim open work.", now);
   }
   if (input.expectedOwnerId !== undefined && (record.ownerId ?? null) !== (input.expectedOwnerId ?? null)) {
-    throw conflict(
+    throw workClaimConflict(
       "work_claim_owner_mismatch",
       record,
       `Claim refused: ${record.id} is owned by ${record.ownerId ?? "nobody"}, not ${input.expectedOwnerId ?? "nobody"}.`,
@@ -137,10 +163,24 @@ export function applyWorkClaim(
   const leaseMs = clampWorkClaimLeaseMs(input.leaseMs);
   const current = workClaimOf(record);
   if (current && workClaimStatus(current, now) === "active") {
-    if (!holds(current, input.actorId, sessionAddress)) throw heldConflict(record, current, now);
+    if (!holdsWorkClaim(current, input.actorId, sessionAddress)) throw heldConflict(record, current, now);
     const claim: WorkClaim = { ...current, renewedAt: now, leaseExpiresAt: now + leaseMs };
     if (!claim.sessionAddress && sessionAddress) claim.sessionAddress = sessionAddress;
     return { record: withClaim(record, claim, now), claim, renewed: true };
+  }
+  if (input.force !== true) {
+    const { unmetNeeds } = computeUnmetWorkNeeds(record, allRecords ?? {});
+    if (unmetNeeds.length > 0) {
+      throw workClaimConflict(
+        "work_claim_unmet_needs",
+        record,
+        `Claim refused: ${record.id} has unmet prerequisites (${unmetNeeds.join(", ")}).`,
+        `Wait for ${unmetNeeds.join(", ")} to complete, claim ready work, or retry with force: true.`,
+        now,
+        undefined,
+        { unmetNeeds },
+      );
+    }
   }
   const claim: WorkClaim = {
     claimantId: input.actorId,
@@ -150,8 +190,35 @@ export function applyWorkClaim(
     renewedAt: now,
     leaseExpiresAt: now + leaseMs,
   };
-  const owned = record.ownerId === input.actorId ? record : { ...record, ownerId: input.actorId, nextMoveOwnerId: input.actorId };
-  return { record: withClaim(owned, claim, now), claim, renewed: false };
+  const priorEndedAt = current?.leaseExpiresAt ?? now;
+  const attempts: WorkTaskAttempt[] = [
+    ...workTaskAttemptsOf(record).map((attempt) =>
+      attempt.outcome === "active"
+        ? { ...attempt, outcome: "expired" as const, endedAt: attempt.endedAt ?? priorEndedAt }
+        : attempt,
+    ),
+    {
+      leaseGeneration: claim.leaseGeneration,
+      actorId: input.actorId,
+      ...(sessionAddress ? { sessionAddress } : {}),
+      startedAt: now,
+      outcome: "active",
+    },
+  ];
+  const retryingFailure = record.state === "waiting" && record.waitingOn?.kind === "condition"
+    && workTaskCheckpointsOf(record).at(-1)?.status === "failed";
+  const shouldStartWorking =
+    record.state === "open" || retryingFailure
+    || (record.state === "waiting" && record.waitingOn?.kind === "work_item");
+  const owned: WorkItemRecord = {
+    ...record,
+    ...(record.ownerId === input.actorId ? {} : { ownerId: input.actorId, nextMoveOwnerId: input.actorId }),
+    ...(shouldStartWorking ? { state: "working", startedAt: record.startedAt ?? now } : {}),
+  };
+  if (retryingFailure || (shouldStartWorking && owned.waitingOn?.kind === "work_item")) {
+    delete owned.waitingOn;
+  }
+  return { record: withClaim(owned, claim, now, attempts), claim, renewed: false };
 }
 
 export interface PlannedWorkClaim {
@@ -165,7 +232,12 @@ export interface PlannedWorkClaim {
 export function planWorkClaim(
   record: WorkItemRecord,
   request: WorkClaimRequest & { actorId: string },
-  context: { now: number; eventId: string; operatorActorId: string },
+  context: {
+    now: number;
+    eventId: string;
+    operatorActorId: string;
+    allRecords?: Readonly<Record<string, CollaborationRecord>>;
+  },
 ): PlannedWorkClaim {
   const action: WorkClaimAction = request.action ?? "claim";
   const { now } = context;
@@ -176,7 +248,7 @@ export function planWorkClaim(
   });
 
   if (action === "claim") {
-    const applied = applyWorkClaim(record, { ...request, sessionAddress }, now);
+    const applied = applyWorkClaim(record, { ...request, sessionAddress }, now, context.allRecords);
     const response: WorkClaimResponse = { workId: record.id, action, claim: applied.claim, ownerId: applied.record.ownerId, ...(applied.renewed ? { renewed: true } : {}) };
     if (applied.renewed) return { response, record: applied.record };
     return { response, record: applied.record, event: event("claimed", `Claimed by ${holderLabel(applied.claim)}.`, applied.claim) };
@@ -192,7 +264,7 @@ export function planWorkClaim(
     request.leaseGeneration === undefined
       ? mayOmit || current?.leaseGeneration === undefined
       : request.leaseGeneration === current?.leaseGeneration;
-  const generationRefusal = (verb: "Renew" | "Release", hint: string) => conflict(
+  const generationRefusal = (verb: "Renew" | "Release", hint: string) => workClaimConflict(
     "work_claim_stale_generation",
     record,
     request.leaseGeneration === undefined
@@ -204,9 +276,9 @@ export function planWorkClaim(
   );
 
   if (action === "renew") {
-    if (!current || status !== "active" || !holds(current, request.actorId, sessionAddress)) {
+    if (!current || status !== "active" || !holdsWorkClaim(current, request.actorId, sessionAddress)) {
       if (current && status === "active") throw heldConflict(record, current, now, "Renew refused");
-      throw conflict(
+      throw workClaimConflict(
         "work_claim_not_held",
         record,
         `Renew refused: ${request.actorId} holds no active claim on ${record.id}${current ? `; the lease of ${holderLabel(current)} ended at ${new Date(current.leaseExpiresAt).toISOString()}` : ""}.`,
@@ -221,23 +293,32 @@ export function planWorkClaim(
         "Another attempt holds this claim now. Stop work on this attempt, or read the item and use its current generation.",
       );
     }
-    const applied = applyWorkClaim(record, { actorId: request.actorId, sessionAddress, leaseMs: request.leaseMs }, now);
+    const applied = applyWorkClaim(record, { actorId: request.actorId, sessionAddress, leaseMs: request.leaseMs }, now, context.allRecords);
     return { response: { workId: record.id, action, claim: applied.claim, ownerId: applied.record.ownerId, renewed: true }, record: applied.record };
   }
 
   if (action !== "release") {
-    throw conflict("work_claim_not_held", record, `Unknown claim action ${String(action)}.`, "Use claim, renew or release.", now);
+    throw workClaimConflict("work_claim_not_held", record, `Unknown claim action ${String(action)}.`, "Use claim, renew or release.", now);
   }
   if (!current) return { response: { workId: record.id, action, claim: null, ...(record.ownerId ? { ownerId: record.ownerId } : {}) } };
   if (status === "active") {
     const isOperator = request.actorId === context.operatorActorId;
-    const mayRelease = holds(current, request.actorId, sessionAddress) || isOperator;
+    const mayRelease = holdsWorkClaim(current, request.actorId, sessionAddress) || isOperator;
     if (!mayRelease) throw heldConflict(record, current, now, "Release refused");
     if (!generationMatches(isOperator)) {
       throw generationRefusal("Release", "Another attempt holds this claim now; leave it to that attempt.");
     }
   }
-  const released = withClaim(record, undefined, now);
+  const released = releaseHeldClaim(record, current, now);
+  if (released.state === "working") {
+    const { unmetNeeds } = computeUnmetWorkNeeds(released, context.allRecords ?? {});
+    released.state = unmetNeeds.length ? "waiting" : "open";
+    if (unmetNeeds.length) {
+      released.waitingOn = { kind: "work_item", targetId: unmetNeeds[0], label: "Waiting on prerequisite tasks" };
+    } else {
+      delete released.waitingOn;
+    }
+  }
   const summary = status === "expired"
     ? `Released the expired claim of ${holderLabel(current)}.`
     : `Released the claim of ${holderLabel(current)}.`;
@@ -248,14 +329,49 @@ export function planWorkClaim(
   };
 }
 
+export function releaseHeldClaim(record: WorkItemRecord, current: WorkClaim, now: number): WorkItemRecord {
+  const existingAttempts = workTaskAttemptsOf(record);
+  const releaseOutcome = current.leaseExpiresAt <= now ? "expired" as const : "released" as const;
+  const updatedAttempts = existingAttempts.length > 0
+    ? existingAttempts.map((attempt) =>
+        attempt.outcome === "active" && attempt.leaseGeneration === current.leaseGeneration
+          ? { ...attempt, outcome: releaseOutcome, endedAt: Math.min(now, current.leaseExpiresAt) }
+          : attempt,
+      )
+    : undefined;
+  return withClaim(record, undefined, now, updatedAttempts);
+}
+
 /** A finished item holds no claim. */
 export function dropClaimWhenTerminal<T extends CollaborationRecord>(record: T): T {
-  if (record.kind !== "work_item" || !isWorkItemTerminalState(record.state) || !workClaimOf(record)) return record;
+  if (record.kind !== "work_item" || !isWorkItemTerminalState(record.state)) return record;
+  const held = workClaimOf(record);
+  const existingAttempts = workTaskAttemptsOf(record);
+  const hasActiveAttempt = existingAttempts.some((attempt) => attempt.outcome === "active");
+  if (!held && !hasActiveAttempt) return record;
   const metadata = { ...(record.metadata ?? {}) };
-  metadata[WORK_CLAIM_GENERATION_METADATA_KEY] = lastClaimGeneration(record);
-  delete metadata[WORK_CLAIM_METADATA_KEY];
+  if (held) {
+    metadata[WORK_CLAIM_GENERATION_METADATA_KEY] = lastClaimGeneration(record);
+    delete metadata[WORK_CLAIM_METADATA_KEY];
+  }
+  if (hasActiveAttempt) {
+    const terminalOutcome = record.state === "done" ? "completed" as const : "failed" as const;
+    metadata[WORK_SWARM_ATTEMPTS_METADATA_KEY] = capAttempts(
+      existingAttempts.map((attempt) =>
+        attempt.outcome === "active"
+          ? { ...attempt, outcome: terminalOutcome, endedAt: record.updatedAt }
+          : attempt,
+      ),
+    );
+  }
   return { ...record, metadata };
 }
+
+const swarmMetadataKeys = [
+  WORK_SWARM_ROOT_METADATA_KEY, WORK_SWARM_NODE_METADATA_KEY,
+  WORK_SWARM_ATTEMPTS_METADATA_KEY, WORK_SWARM_CHECKPOINTS_METADATA_KEY,
+  WORK_SWARM_CHECKPOINT_RECEIPTS_METADATA_KEY,
+] as const;
 
 /**
  * Keep the claim through a whole-record write from a client.
@@ -275,7 +391,7 @@ export function reconcileWorkClaimOnWrite(
   let claim = held;
   if (held && workClaimStatus(held, now) === "active") {
     if (incoming.ownerId !== held.claimantId) {
-      throw conflict(
+      throw workClaimConflict(
         "work_claim_held",
         incoming,
         `Write refused: it changes the owner of ${incoming.id} to ${incoming.ownerId ?? "nobody"}, but ${holderLabel(held)} holds it for ${leaseLeft(held, now)} more.`,
@@ -294,10 +410,17 @@ export function reconcileWorkClaimOnWrite(
   const incomingGeneration = incoming.metadata?.[WORK_CLAIM_GENERATION_METADATA_KEY];
   if (
     !claim
+    && swarmMetadataKeys.every(key => incoming.metadata?.[key] === existing?.metadata?.[key])
     && !(incoming.metadata && WORK_CLAIM_METADATA_KEY in incoming.metadata)
     && (generation === 0 ? incomingGeneration === undefined : incomingGeneration === generation)
   ) return incoming;
   const metadata = { ...(incoming.metadata ?? {}) };
+  // A stale client must not erase dependencies, lease history or published heads.
+  for (const key of swarmMetadataKeys) {
+    const value = existing?.metadata?.[key];
+    if (value === undefined) delete metadata[key];
+    else metadata[key] = value;
+  }
   if (generation > 0) metadata[WORK_CLAIM_GENERATION_METADATA_KEY] = generation;
   else delete metadata[WORK_CLAIM_GENERATION_METADATA_KEY];
   if (claim) metadata[WORK_CLAIM_METADATA_KEY] = claim;

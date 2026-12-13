@@ -68,6 +68,8 @@ describe("OPERATOR_TERMINAL_SIGNED_ROUTES", () => {
     }
     expect(OPERATOR_TERMINAL_SIGNED_ROUTES).toContain("GET /v1/node");
     expect(OPERATOR_TERMINAL_SIGNED_ROUTES).toContain("POST /v1/deliver");
+    expect(OPERATOR_TERMINAL_SIGNED_ROUTES).toContain("POST /v1/work/plan");
+    expect(OPERATOR_TERMINAL_SIGNED_ROUTES).toContain("POST /v1/work/checkpoint");
   });
 });
 
