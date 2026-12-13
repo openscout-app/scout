@@ -8648,8 +8648,12 @@ export function createScoutMcpServer(options: {
                   const knownTotal = typeof compatResult.totalMatched === "number"
                     ? Math.max(compatResult.totalMatched, sessionResult.totalMatched ?? 0)
                     : sessionResult.totalMatched;
+                  const initialImpliedMinimum = sessionResult.truncated === true
+                    ? sessionResult.flights.length + 1
+                    : 0;
                   const compatIncomplete =
                     compatResult.truncated === true
+                    || initialImpliedMinimum > compatResult.flights.length
                     || (typeof knownTotal === "number"
                       ? knownTotal > compatResult.flights.length
                       : compatResult.truncated !== false && compatResult.flights.length >= 200);

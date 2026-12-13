@@ -5573,7 +5573,10 @@ export async function loadScoutRosterTags(
   baseUrl: string,
   options: { signal?: AbortSignal } = {},
 ): Promise<Map<string, AgentRosterTag>> {
-  const roster = await brokerReadJson<AgentRosterListResult>(baseUrl, "/v1/roster", options.signal).catch(() => null);
+  const roster = await brokerReadJson<AgentRosterListResult>(baseUrl, "/v1/roster", options.signal).catch((error) => {
+    if (options.signal?.aborted) throw error;
+    return null;
+  });
   const tags = new Map<string, AgentRosterTag>();
   for (const entry of roster?.agents ?? []) {
     if (entry.goneAt) continue;

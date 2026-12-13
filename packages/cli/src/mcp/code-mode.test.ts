@@ -2329,7 +2329,13 @@ describe("providers and scout_query MCP tools", () => {
 
     // 10b. Exact-200 boundary and legacy truncated pagination handling.
     const exact200Flights = sortedMany.slice(0, 200);
-    let legacyMode: "exact-200" | "initial-empty-truncated" | "compat-50-truncated" | "total-210-compat-50-no-total" = "exact-200";
+    let legacyMode:
+      | "exact-200"
+      | "initial-empty-truncated"
+      | "compat-50-truncated"
+      | "total-210-compat-50-no-total"
+      | "initial-truncated-compat-no-expand"
+      | "initial-truncated-compat-200-no-meta" = "exact-200";
     const legacyPaginationBroker = Bun.serve({
       port: 0,
       hostname: "127.0.0.1",
@@ -2357,6 +2363,20 @@ describe("providers and scout_query MCP tools", () => {
             return Response.json({ ownership: "exact", truncated: true, flights: [] });
           }
           return Response.json({ ownership: "exact", truncated: true, flights: sortedMany.slice(0, 50) });
+        }
+        if (legacyMode === "initial-truncated-compat-no-expand") {
+          if (limit <= 1) {
+            return Response.json({ ownership: "exact", truncated: true, flights: sortedMany.slice(0, 1) });
+          }
+          // Compatibility read fails to expand beyond initial page and omits metadata.
+          return Response.json({ ownership: "exact", flights: sortedMany.slice(0, 1) });
+        }
+        if (legacyMode === "initial-truncated-compat-200-no-meta") {
+          if (limit <= 1) {
+            return Response.json({ ownership: "exact", truncated: true, flights: sortedMany.slice(0, 1) });
+          }
+          // Full 200-item page without pagination metadata must still fail closed.
+          return Response.json({ ownership: "exact", flights: exact200Flights });
         }
         // total-210-compat-50-no-total
         if (limit <= 1) {
@@ -2422,6 +2442,24 @@ describe("providers and scout_query MCP tools", () => {
         });
         expect(inheritedTotalFail.isError).toBe(true);
         expect(inheritedTotalFail.structuredContent).toMatchObject({ ok: false, operation: "flights", retryable: false });
+
+        // Initial page reports truncated=true ([flt-1]), compat page fails to expand ([flt-1], no metadata) -> fails closed.
+        legacyMode = "initial-truncated-compat-no-expand";
+        const noExpandFail = await legacyPagClient.callTool({
+          name: "scout_query",
+          arguments: { code: `return await scout.flights({ flightId: "flt-seq-0" });` },
+        });
+        expect(noExpandFail.isError).toBe(true);
+        expect(noExpandFail.structuredContent).toMatchObject({ ok: false, operation: "flights", retryable: false });
+
+        // Initial page reports truncated=true ([flt-1]), compat returns full 200 with no metadata -> fails closed.
+        legacyMode = "initial-truncated-compat-200-no-meta";
+        const full200NoMetaFail = await legacyPagClient.callTool({
+          name: "scout_query",
+          arguments: { code: `return await scout.flights({ flightId: "flt-seq-0" });` },
+        });
+        expect(full200NoMetaFail.isError).toBe(true);
+        expect(full200NoMetaFail.structuredContent).toMatchObject({ ok: false, operation: "flights", retryable: false });
       } finally {
         await legacyPagClient.close();
         await legacyPagServer.close();
