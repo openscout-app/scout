@@ -2327,27 +2327,199 @@ describe("providers and scout_query MCP tools", () => {
       await prevGenHarness.close();
     }
 
-    // 11. Legacy 404 /v1/brief fallback MUST abort every stalled broker fetch on brief cleanup.
+    // 10b. Exact-200 boundary and legacy truncated pagination handling.
+    const exact200Flights = sortedMany.slice(0, 200);
+    let legacyMode: "exact-200" | "initial-empty-truncated" | "compat-50-truncated" | "total-210-compat-50-no-total" = "exact-200";
+    const legacyPaginationBroker = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch(req) {
+        const u = new URL(req.url);
+        if (u.pathname !== "/v1/flights") {
+          return Response.json({ error: "not_found" }, { status: 404 });
+        }
+        const limit = Number(u.searchParams.get("limit") ?? "50");
+        if (legacyMode === "exact-200") {
+          return Response.json({
+            ownership: "exact",
+            totalMatched: 200,
+            flights: exact200Flights.slice(0, limit),
+          });
+        }
+        if (legacyMode === "initial-empty-truncated") {
+          if (limit <= 1) {
+            return Response.json({ ownership: "exact", truncated: true, flights: [] });
+          }
+          return Response.json({ ownership: "exact", truncated: false, flights: [sortedMany[0]] });
+        }
+        if (legacyMode === "compat-50-truncated") {
+          if (limit <= 1) {
+            return Response.json({ ownership: "exact", truncated: true, flights: [] });
+          }
+          return Response.json({ ownership: "exact", truncated: true, flights: sortedMany.slice(0, 50) });
+        }
+        // total-210-compat-50-no-total
+        if (limit <= 1) {
+          return Response.json({ ownership: "exact", totalMatched: 210, flights: sortedMany.slice(0, 1) });
+        }
+        return Response.json({ ownership: "exact", flights: sortedMany.slice(0, 50) });
+      },
+    });
+    const legacyPaginationUrl = legacyPaginationBroker.url.toString().replace(/\/$/, "");
+    try {
+      const legacyPagServer = createScoutMcpServer({
+        defaultCurrentDirectory: repoDir,
+        profile: resolveLocalMcpProfile("lean"),
+        env: {
+          PATH: process.env.PATH,
+          OPENSCOUT_SESSION_ID: "sess-a",
+          OPENSCOUT_AGENT: "caller-a",
+          OPENSCOUT_BROKER_URL: legacyPaginationUrl,
+          OPENSCOUT_BROKER_SOCKET_PATH: "/nonexistent/scout-legacy-pag.sock",
+        },
+        dependencies: {
+          resolveBrokerUrl: () => legacyPaginationUrl,
+          resolveSenderId: async () => "caller-a",
+        },
+      });
+      const legacyPagClient = new Client({ name: "legacy-pagination-check", version: "1.0.0" });
+      const [ct, st] = InMemoryTransport.createLinkedPair();
+      await legacyPagServer.connect(st);
+      await legacyPagClient.connect(ct);
+      try {
+        // Exactly 200 flights with totalMatched=200: genuine miss returns empty, NOT an error.
+        legacyMode = "exact-200";
+        const exact200Miss = await legacyPagClient.callTool({
+          name: "scout_query",
+          arguments: { code: `return await scout.flights({ flightId: "flt-nonexistent" });` },
+        });
+        expect(exact200Miss.isError).not.toBe(true);
+        expect((exact200Miss.structuredContent as { value: any }).value.flights).toEqual([]);
+
+        // Initial page empty with truncated=true triggers compat read and recovers flight.
+        legacyMode = "initial-empty-truncated";
+        const recoveredTrunc = await legacyPagClient.callTool({
+          name: "scout_query",
+          arguments: { code: `return await scout.flights({ flightId: ${JSON.stringify(sortedMany[0].id)} });` },
+        });
+        expect(recoveredTrunc.isError).not.toBe(true);
+        expect((recoveredTrunc.structuredContent as { value: any }).value.flights.map((f: any) => f.id)).toEqual([sortedMany[0].id]);
+
+        // Compat page capped at 50 with truncated=true and no totalMatched fails closed.
+        legacyMode = "compat-50-truncated";
+        const compatTruncFail = await legacyPagClient.callTool({
+          name: "scout_query",
+          arguments: { code: `return await scout.flights({ flightId: "flt-seq-0" });` },
+        });
+        expect(compatTruncFail.isError).toBe(true);
+        expect(compatTruncFail.structuredContent).toMatchObject({ ok: false, operation: "flights", retryable: false });
+
+        // Initial page reports totalMatched=210, compat page returns 50 without totalMatched -> fails closed.
+        legacyMode = "total-210-compat-50-no-total";
+        const inheritedTotalFail = await legacyPagClient.callTool({
+          name: "scout_query",
+          arguments: { code: `return await scout.flights({ flightId: "flt-seq-0" });` },
+        });
+        expect(inheritedTotalFail.isError).toBe(true);
+        expect(inheritedTotalFail.structuredContent).toMatchObject({ ok: false, operation: "flights", retryable: false });
+      } finally {
+        await legacyPagClient.close();
+        await legacyPagServer.close();
+      }
+    } finally {
+      legacyPaginationBroker.stop(true);
+    }
+
+    // 11. Legacy 404 /v1/brief fallback AND modern /v1/brief MUST abort every stalled broker fetch on brief cleanup,
+    // including /v1/aliases and production default /v1/provider-quotas (no injected readProviderUsage).
+    const prevHomeForAbort = process.env.HOME;
+    const prevOpenScoutHomeForAbort = process.env.OPENSCOUT_HOME;
+    const prevControlHomeForAbort = process.env.OPENSCOUT_CONTROL_HOME;
+    const prevSupportDirForAbort = process.env.OPENSCOUT_SUPPORT_DIRECTORY;
+    const isolatedAbortHome = makeTempDir();
+    const isolatedAbortSupport = join(isolatedAbortHome, ".openscout-support");
+    const { mkdirSync } = await import("node:fs");
+    mkdirSync(isolatedAbortSupport, { recursive: true });
+    writeFileSync(
+      join(isolatedAbortSupport, "settings.json"),
+      JSON.stringify({ version: 1, discovery: { workspaceRoots: [repoDir], includeCurrentRepo: true, hiddenProjectRoots: [] } }),
+      "utf8",
+    );
+    process.env.HOME = isolatedAbortHome;
+    process.env.OPENSCOUT_HOME = join(isolatedAbortHome, ".openscout");
+    process.env.OPENSCOUT_CONTROL_HOME = join(isolatedAbortHome, ".openscout");
+    process.env.OPENSCOUT_SUPPORT_DIRECTORY = isolatedAbortSupport;
+
     let startedSlowRequests = 0;
     let abortedSlowRequests = 0;
     let completedSlowRequests = 0;
+    let startedProviderQuotas = 0;
+    let abortedProviderQuotas = 0;
+    let completedProviderQuotas = 0;
+    let startedAliases = 0;
+    let abortedAliases = 0;
+    let completedAliases = 0;
+    let slowStage: "all-slow" | "aliases-and-providers-slow" | "modern-brief-providers-slow" = "all-slow";
     const slowLegacyBroker = Bun.serve({
       port: 0,
       hostname: "127.0.0.1",
       fetch(req) {
         const u = new URL(req.url);
         if (u.pathname === "/v1/brief") {
+          if (slowStage === "modern-brief-providers-slow") {
+            return Response.json({
+              schema: "scout.brief/v1",
+              generatedAt: NOW,
+              node: { id: "node-slow", name: "slow" },
+              agents: { totalMatched: 0, truncated: false, candidates: [] },
+              sessions: { availability: "available", totalMatched: 0, truncated: false, sessions: [] },
+              flights: { ownerId: "sess-a", ownerScope: "session", totalMatched: 0, truncated: false, flights: [] },
+              coverage: {
+                status: "complete",
+                budgetMs: 80,
+                elapsedMs: 1,
+                sections: { node: "ok", agents: "ok", sessions: "ok", flights: "ok", providers: "ok" },
+                timedOut: [],
+              },
+            });
+          }
           return Response.json({ error: "not_found" }, { status: 404 });
         }
+        if (slowStage === "aliases-and-providers-slow") {
+          if (u.pathname === "/health") {
+            return Response.json({ ok: true, nodeId: "node-slow", meshId: "mesh-slow" });
+          }
+          if (u.pathname === "/v1/node") {
+            return Response.json({ id: "node-slow", meshId: "mesh-slow", name: "slow", hostName: "slow", brokerUrl: "", capabilities: ["broker"], registeredAt: NOW, lastSeenAt: NOW });
+          }
+          if (u.pathname === "/v1/snapshot") {
+            return Response.json({ actors: {}, agents: {}, endpoints: {}, conversations: {}, messages: {}, flights: {}, invocations: {}, bindings: {}, nodes: {} });
+          }
+          if (u.pathname === "/v1/roster") {
+            return Response.json({ agents: [] });
+          }
+          if (u.pathname === "/v1/flights") {
+            return Response.json({ ownership: "exact", flights: [], totalMatched: 0 });
+          }
+          if (u.pathname === "/v1/observed-sessions/radar") {
+            return Response.json({ schema: "scout.session-radar/v1", scannedAt: NOW, nodeId: "node-slow", availability: "available", sources: [], totalMatched: 0, truncated: false, sessions: [] });
+          }
+        }
         startedSlowRequests += 1;
+        if (u.pathname === "/v1/provider-quotas") startedProviderQuotas += 1;
+        if (u.pathname === "/v1/aliases") startedAliases += 1;
         return new Promise<Response>((resolveResponse) => {
           const timer = setTimeout(() => {
             completedSlowRequests += 1;
-            resolveResponse(Response.json({ ok: true, flights: [], ownership: "exact" }));
+            if (u.pathname === "/v1/provider-quotas") completedProviderQuotas += 1;
+            if (u.pathname === "/v1/aliases") completedAliases += 1;
+            resolveResponse(Response.json({ ok: true, flights: [], ownership: "exact", bindings: [] }));
           }, 800);
           req.signal.addEventListener("abort", () => {
             clearTimeout(timer);
             abortedSlowRequests += 1;
+            if (u.pathname === "/v1/provider-quotas") abortedProviderQuotas += 1;
+            if (u.pathname === "/v1/aliases") abortedAliases += 1;
             resolveResponse(new Response(null, { status: 499 }));
           }, { once: true });
         });
@@ -2360,8 +2532,9 @@ describe("providers and scout_query MCP tools", () => {
         profile: resolveLocalMcpProfile("lean"),
         env: {
           PATH: process.env.PATH,
-          HOME: repoDir,
-          OPENSCOUT_HOME: join(repoDir, ".openscout"),
+          HOME: isolatedAbortHome,
+          OPENSCOUT_HOME: join(isolatedAbortHome, ".openscout"),
+          OPENSCOUT_SUPPORT_DIRECTORY: join(isolatedAbortHome, ".openscout-support"),
           OPENSCOUT_SESSION_ID: "sess-a",
           OPENSCOUT_AGENT: "caller-a",
           OPENSCOUT_BROKER_URL: slowLegacyUrl,
@@ -2370,7 +2543,6 @@ describe("providers and scout_query MCP tools", () => {
         dependencies: {
           resolveBrokerUrl: () => slowLegacyUrl,
           resolveSenderId: async () => "caller-a",
-          readProviderUsage: async () => makeUsageReport(64, 88),
           providerQuotaWatchStorePath: makeWatchStorePath(),
           providerExecutionIdentity: { sessionId: "sess-a", harness: "claude", providerId: "claude" },
           providerNow: () => NOW,
@@ -2381,18 +2553,64 @@ describe("providers and scout_query MCP tools", () => {
       await slowServer.connect(st);
       await slowClient.connect(ct);
       try {
+        // Stage 1: all fallback endpoints stall (including production /v1/provider-quotas);
+        // /v1/aliases MUST NOT even start after /v1/roster aborts.
+        slowStage = "all-slow";
         const t0 = performance.now();
         const res = await slowClient.callTool({ name: "scout_query", arguments: { timeoutMs: 80 } });
         expect(performance.now() - t0).toBeLessThan(350);
         const brief = res.structuredContent as Record<string, any>;
         expect(brief.coverage.status).toBe("partial");
-        // Wait briefly for all server-side TCP abort listeners to fire, well before the 800ms completion timer.
+        expect(brief.coverage.sections.providers).toBe("timed_out");
         const pollUntil = performance.now() + 250;
         while (abortedSlowRequests < startedSlowRequests && performance.now() < pollUntil) {
           await new Promise((r) => setTimeout(r, 15));
         }
-        expect(startedSlowRequests).toBeGreaterThanOrEqual(4);
+        expect(startedSlowRequests).toBeGreaterThanOrEqual(5);
         expect(abortedSlowRequests).toBe(startedSlowRequests);
+        expect(completedSlowRequests).toBe(0);
+        expect(startedProviderQuotas).toBe(1);
+        expect(abortedProviderQuotas).toBe(1);
+        expect(completedProviderQuotas).toBe(0);
+        expect(startedAliases).toBe(0);
+
+        // Stage 2: fast context/roster/flights/sessions, stalled /v1/aliases and /v1/provider-quotas:
+        // both MUST abort cleanly with 0 completions.
+        slowStage = "aliases-and-providers-slow";
+        const prevSlowStarted = startedSlowRequests;
+        const res2 = await slowClient.callTool({ name: "scout_query", arguments: { timeoutMs: 120 } });
+        const brief2 = res2.structuredContent as Record<string, any>;
+        expect(brief2.coverage.sections.agents).toBe("timed_out");
+        expect(brief2.coverage.sections.providers).toBe("timed_out");
+        const pollUntil2 = performance.now() + 250;
+        while (abortedSlowRequests < startedSlowRequests && performance.now() < pollUntil2) {
+          await new Promise((r) => setTimeout(r, 15));
+        }
+        expect(startedSlowRequests).toBeGreaterThan(prevSlowStarted);
+        expect(startedAliases).toBe(1);
+        expect(abortedAliases).toBe(1);
+        expect(completedAliases).toBe(0);
+        expect(startedProviderQuotas).toBe(2);
+        expect(abortedProviderQuotas).toBe(2);
+        expect(completedProviderQuotas).toBe(0);
+        expect(completedSlowRequests).toBe(0);
+
+        // Stage 3: modern /v1/brief succeeds fast while production /v1/provider-quotas stalls:
+        // /v1/provider-quotas MUST abort cleanly with 0 completions.
+        slowStage = "modern-brief-providers-slow";
+        const res3 = await slowClient.callTool({ name: "scout_query", arguments: { timeoutMs: 80 } });
+        const brief3 = res3.structuredContent as Record<string, any>;
+        expect(brief3.coverage.sections.agents).toBe("ok");
+        expect(brief3.coverage.sections.sessions).toBe("ok");
+        expect(brief3.coverage.sections.flights).toBe("ok");
+        expect(brief3.coverage.sections.providers).toBe("timed_out");
+        const pollUntil3 = performance.now() + 250;
+        while (abortedProviderQuotas < startedProviderQuotas && performance.now() < pollUntil3) {
+          await new Promise((r) => setTimeout(r, 15));
+        }
+        expect(startedProviderQuotas).toBe(3);
+        expect(abortedProviderQuotas).toBe(3);
+        expect(completedProviderQuotas).toBe(0);
         expect(completedSlowRequests).toBe(0);
       } finally {
         await slowClient.close();
@@ -2400,6 +2618,14 @@ describe("providers and scout_query MCP tools", () => {
       }
     } finally {
       slowLegacyBroker.stop(true);
+      if (prevHomeForAbort === undefined) delete process.env.HOME;
+      else process.env.HOME = prevHomeForAbort;
+      if (prevOpenScoutHomeForAbort === undefined) delete process.env.OPENSCOUT_HOME;
+      else process.env.OPENSCOUT_HOME = prevOpenScoutHomeForAbort;
+      if (prevControlHomeForAbort === undefined) delete process.env.OPENSCOUT_CONTROL_HOME;
+      else process.env.OPENSCOUT_CONTROL_HOME = prevControlHomeForAbort;
+      if (prevSupportDirForAbort === undefined) delete process.env.OPENSCOUT_SUPPORT_DIRECTORY;
+      else process.env.OPENSCOUT_SUPPORT_DIRECTORY = prevSupportDirForAbort;
     }
   });
 });

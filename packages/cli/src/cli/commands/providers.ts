@@ -121,10 +121,11 @@ export type ProviderStatusLine = { provider: string; label: string; status: stri
 
 export type ProvidersCommandDependencies = ProviderUsageFormatOptions & {
   /** Reads the Scout app's quota (`/api/service-budgets`). Null when the app is not answering. */
-  readApp?: (context: ScoutCommandContext, refresh: boolean) => Promise<unknown | null>;
+  readApp?: (context: ScoutCommandContext, refresh: boolean, signal?: AbortSignal) => Promise<unknown | null>;
   readJson?: typeof readProviderQuotaJson;
   watchStorePath?: string;
   executionIdentity?: ProviderExecutionIdentity;
+  signal?: AbortSignal;
 };
 
 export function renderProvidersCommandHelp(): string {
@@ -393,28 +394,53 @@ export async function readProviderUsage(
   context: ScoutCommandContext,
   options: ProvidersCommandDependencies & { refresh?: boolean } = {},
 ): Promise<ProviderUsageReport> {
+  if (options.signal?.aborted) {
+    throw options.signal.reason instanceof Error ? options.signal.reason : new Error("Aborted");
+  }
   const readApp = options.readApp ?? readAppQuota;
   // A refresh asks the app to read every provider again, which can be slow; its cached figures come next.
-  let app = await readApp(context, Boolean(options.refresh)).catch(() => null);
-  if (app === null && options.refresh) app = await readApp(context, false).catch(() => null);
+  let app = await readApp(context, Boolean(options.refresh), options.signal).catch((error) => {
+    if (options.signal?.aborted) throw error;
+    return null;
+  });
+  if (options.signal?.aborted) {
+    throw options.signal.reason instanceof Error ? options.signal.reason : new Error("Aborted");
+  }
+  if (app === null && options.refresh) {
+    app = await readApp(context, false, options.signal).catch((error) => {
+      if (options.signal?.aborted) throw error;
+      return null;
+    });
+  }
+  if (options.signal?.aborted) {
+    throw options.signal.reason instanceof Error ? options.signal.reason : new Error("Aborted");
+  }
   const fromApp = app === null ? null : providerQuotaReadFromApp(app);
   if (fromApp) {
     return { ...buildProviderUsageReport(fromApp.read, options), origin: "app", statuses: fromApp.statuses };
   }
   const path = `/v1/provider-quotas?limit=200${options.refresh ? "&refresh=1" : ""}`;
-  const payload = await (options.readJson ?? readProviderQuotaJson)<ProviderQuotaRead>(context, path);
+  const payload = await (options.readJson ?? readProviderQuotaJson)<ProviderQuotaRead>(context, path, options.signal);
   if (options.refresh && payload.refresh !== "unsupported") throw new ScoutCliError("provider_quotas_invalid_response: passive runtime did not report refresh unsupported");
   return { ...buildProviderUsageReport(payload, options), origin: "runtime" };
 }
 
 /** GET the app's `/api/service-budgets` on this host. Null when it is not running or turns the token away. */
-async function readAppQuota(context: Pick<ScoutCommandContext, "env">, refresh: boolean): Promise<unknown | null> {
+async function readAppQuota(
+  context: Pick<ScoutCommandContext, "env">,
+  refresh: boolean,
+  signal?: AbortSignal,
+): Promise<unknown | null> {
+  if (signal?.aborted) {
+    throw signal.reason instanceof Error ? signal.reason : new Error("Aborted");
+  }
   const token = readWebAuthToken(context.env);
   if (!token) return null;
   const port = context.env.OPENSCOUT_WEB_PORT?.trim() || String(resolveWebPort());
+  const timeoutSignal = AbortSignal.timeout(refresh ? 20_000 : 15_000);
   const response = await fetch(`http://127.0.0.1:${port}/api/service-budgets${refresh ? "?refresh=1" : ""}`, {
     headers: { authorization: `Bearer ${token}` },
-    signal: AbortSignal.timeout(refresh ? 20_000 : 15_000),
+    signal: signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal,
   });
   return response.ok ? await response.json() : null;
 }
@@ -483,11 +509,19 @@ export function providerQuotaReadFromApp(body: unknown): { read: ProviderQuotaRe
   };
 }
 
-async function readProviderQuotaJson<T>(context: Pick<ScoutCommandContext, "env">, path: string): Promise<T> {
+async function readProviderQuotaJson<T>(
+  context: Pick<ScoutCommandContext, "env">,
+  path: string,
+  signal?: AbortSignal,
+): Promise<T> {
+  if (signal?.aborted) {
+    throw signal.reason instanceof Error ? signal.reason : new Error("Aborted");
+  }
+  const timeoutSignal = AbortSignal.timeout(10_000);
   try {
     return await requestScoutBrokerJson<T>(context.env.OPENSCOUT_BROKER_URL?.trim() || resolveBrokerControlUrl(), path, {
       socketPath: context.env.OPENSCOUT_BROKER_SOCKET_PATH?.trim() || undefined,
-      signal: AbortSignal.timeout(10_000),
+      signal: signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal,
     });
   } catch (error) {
     if (!(error instanceof ScoutBrokerHttpError)) throw error;

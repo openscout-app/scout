@@ -2005,8 +2005,9 @@ export async function loadScoutLiveSessionContext(
 
 export async function requireScoutBrokerContext(
   baseUrl = resolveScoutBrokerUrl(),
+  options: { signal?: AbortSignal } = {},
 ): Promise<ScoutBrokerContext> {
-  const context = await loadScoutBrokerContext(baseUrl);
+  const context = await loadScoutBrokerContext(baseUrl, options);
   if (!context) {
     throw new Error(formatScoutBrokerUnreachableMessage(baseUrl));
   }
@@ -5589,9 +5590,19 @@ export async function listScoutAgents(
     broker?: ScoutBrokerContext;
     setup?: { discoveredAgents: ResolvedRelayAgentConfig[] };
     rosterTags?: Map<string, AgentRosterTag>;
+    signal?: AbortSignal;
   } = {},
 ): Promise<ScoutWhoEntry[]> {
-  const broker = options.broker ?? await requireScoutBrokerContext(options.brokerUrl);
+  if (options.signal?.aborted) {
+    throw options.signal.reason instanceof Error ? options.signal.reason : new Error("Aborted");
+  }
+  const broker = options.broker ?? await requireScoutBrokerContext(
+    options.brokerUrl,
+    options.signal ? { signal: options.signal } : {},
+  );
+  if (options.signal?.aborted) {
+    throw options.signal.reason instanceof Error ? options.signal.reason : new Error("Aborted");
+  }
   const nodes = { ...broker.snapshot.nodes, [broker.node.id]: broker.node };
   const selectedNodeIds = options.machine
     ? new Set(resolveScoutMachines(Object.values(nodes), options.machine).map((node) => node.id))
@@ -5603,11 +5614,17 @@ export async function listScoutAgents(
     options.setup
       ? Promise.resolve(new Map(options.setup.discoveredAgents.map((agent) => [agent.agentId, agent])))
       : loadDiscoveredAgentMap(currentDirectory),
-    brokerReadJson<{ bindings: RouteAliasBinding[] }>(broker.baseUrl, `/v1/aliases?${aliasParams}`)
-      .catch(() => ({ bindings: [] })),
+    brokerReadJson<{ bindings: RouteAliasBinding[] }>(
+      broker.baseUrl,
+      `/v1/aliases?${aliasParams}`,
+      options.signal,
+    ).catch((error) => {
+      if (options.signal?.aborted) throw error;
+      return { bindings: [] };
+    }),
     options.rosterTags
       ? Promise.resolve(options.rosterTags)
-      : loadScoutRosterTags(broker.baseUrl),
+      : loadScoutRosterTags(broker.baseUrl, options.signal ? { signal: options.signal } : {}),
   ]);
   const taskLinks = scoutWhoTaskLinks(broker.snapshot);
   const aliasesByAgent = new Map<string, RouteAliasBinding[]>();

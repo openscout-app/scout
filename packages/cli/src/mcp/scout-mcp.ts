@@ -3142,15 +3142,24 @@ async function loadScoutAgentDirectoryWithRoster(
   brokerUrl?: string,
   options: { includeRoster?: boolean; signal?: AbortSignal } = {},
 ): Promise<{ entries: InternalAgentDirectoryEntry[]; rosterTags: Map<string, AgentRosterTag> }> {
+  if (options.signal?.aborted) {
+    throw options.signal.reason instanceof Error ? options.signal.reason : new Error("Aborted");
+  }
   const effectiveBrokerUrl = brokerUrl ?? resolveScoutBrokerUrl();
   const includeRoster = options.includeRoster !== false;
   const [broker, setup, rosterTags] = await Promise.all([
     loadScoutBrokerContext(effectiveBrokerUrl, options.signal ? { signal: options.signal } : {}),
-    loadResolvedRelayAgents({ currentDirectory }),
+    loadResolvedRelayAgents({
+      currentDirectory,
+      ...(process.env.HOME?.trim() ? { userLevelHintsHome: process.env.HOME.trim() } : {}),
+    }),
     includeRoster
       ? loadRosterTagsForMcp(effectiveBrokerUrl, options.signal)
       : Promise.resolve(new Map<string, AgentRosterTag>()),
   ]);
+  if (options.signal?.aborted) {
+    throw options.signal.reason instanceof Error ? options.signal.reason : new Error("Aborted");
+  }
   if (!broker) {
     throw new Error(formatScoutBrokerUnreachableMessage(effectiveBrokerUrl));
   }
@@ -3161,6 +3170,7 @@ async function loadScoutAgentDirectoryWithRoster(
     broker,
     setup,
     rosterTags: includeRoster ? rosterTags : undefined,
+    ...(options.signal ? { signal: options.signal } : {}),
   });
 
   const whoByAgentId = new Map(
@@ -8320,9 +8330,12 @@ export function createScoutMcpServer(options: {
       readProviderUsage(
         {
           cwd: sessionCwd,
-          env: requestEnv,
+          env: brokerUrl ? { ...requestEnv, OPENSCOUT_BROKER_URL: brokerUrl } : requestEnv,
         } as Parameters<typeof readProviderUsage>[0],
-        { refresh: readOpts.refresh ?? false },
+        {
+          refresh: readOpts.refresh ?? false,
+          ...(signal ? { signal } : {}),
+        },
       )
     );
     const addressService = createAddressQueryService(deps.addressServiceDeps);
@@ -8506,6 +8519,7 @@ export function createScoutMcpServer(options: {
         const payload = await requestScoutBrokerJson<{
           flights?: ScoutFlightRecord[];
           totalMatched?: number;
+          truncated?: boolean;
           stateFiltered?: boolean;
           flightIdFiltered?: boolean;
           ownership?: "exact" | "causal";
@@ -8521,6 +8535,7 @@ export function createScoutMcpServer(options: {
         return {
           flights,
           ...(typeof payload?.totalMatched === "number" ? { totalMatched: payload.totalMatched } : {}),
+          ...(typeof payload?.truncated === "boolean" ? { truncated: payload.truncated } : {}),
           ...(typeof payload?.stateFiltered === "boolean" ? { stateFiltered: payload.stateFiltered } : {}),
           ...(typeof payload?.flightIdFiltered === "boolean" ? { flightIdFiltered: payload.flightIdFiltered } : {}),
           ...(payload?.ownership ? { ownership: payload.ownership } : {}),
@@ -8561,6 +8576,7 @@ export function createScoutMcpServer(options: {
               let sessionResult: {
                 flights: ScoutFlightRecord[];
                 totalMatched?: number;
+                truncated?: boolean;
                 flightIdFiltered?: boolean;
                 ownership?: "exact" | "causal";
               };
@@ -8591,12 +8607,17 @@ export function createScoutMcpServer(options: {
                 && (!opts.state || f.state === opts.state)
               ));
               if (!bySession && sessionResult.flightIdFiltered !== true) {
-                const knownTotal = sessionResult.totalMatched ?? sessionResult.flights.length;
-                const morePagesExist = knownTotal > sessionResult.flights.length || sessionResult.flights.length >= 1;
+                const initialHasTotal = typeof sessionResult.totalMatched === "number";
+                const morePagesExist =
+                  sessionResult.truncated === true
+                  || (initialHasTotal
+                    ? sessionResult.totalMatched! > sessionResult.flights.length
+                    : sessionResult.truncated !== false && sessionResult.flights.length >= 1);
                 if (morePagesExist) {
                   let compatResult: {
                     flights: ScoutFlightRecord[];
                     totalMatched?: number;
+                    truncated?: boolean;
                     ownership?: "exact" | "causal";
                   };
                   try {
@@ -8624,8 +8645,15 @@ export function createScoutMcpServer(options: {
                     && (!explicitAgentId || f.requesterId === explicitAgentId)
                     && (!opts.state || f.state === opts.state)
                   ));
-                  const compatTotal = compatResult.totalMatched ?? compatResult.flights.length;
-                  if (!bySession && (compatTotal > compatResult.flights.length || compatResult.flights.length >= 200)) {
+                  const knownTotal = typeof compatResult.totalMatched === "number"
+                    ? Math.max(compatResult.totalMatched, sessionResult.totalMatched ?? 0)
+                    : sessionResult.totalMatched;
+                  const compatIncomplete =
+                    compatResult.truncated === true
+                    || (typeof knownTotal === "number"
+                      ? knownTotal > compatResult.flights.length
+                      : compatResult.truncated !== false && compatResult.flights.length >= 200);
+                  if (!bySession && compatIncomplete) {
                     throw new ScoutQueryOperationError(
                       "Broker does not support server-side flightId filtering across paginated session flights.",
                       { retryable: false },
