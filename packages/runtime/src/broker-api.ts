@@ -1,6 +1,20 @@
 import { existsSync } from "node:fs";
 import { request as httpRequest } from "node:http";
-import { readOpenScoutInstanceLedger, resolveOpenScoutInstanceName } from "./instance.js";
+import { join } from "node:path";
+import {
+  isUnreachableMeshBrokerUrl,
+  isWildcardHost,
+  normalizeBrokerUrl,
+  readPersistedAdvertiseScope,
+  resolveAdvertiseScope,
+} from "./broker-advertise-scope.js";
+import {
+  deriveOpenScoutInstanceLayout,
+  readOpenScoutInstanceLedger,
+  resolveOpenScoutInstanceName,
+} from "./instance.js";
+import { resolveBrokerControlUrl, resolveBrokerPort } from "./local-config.js";
+import { resolveOpenScoutStateDirectory } from "./support-paths.js";
 import { OPERATOR_ATTRIBUTION_HANDOFF_ENV, readLocalAdminKey, signLocalAdminRequest } from "./mesh-access-local-auth.js";
 
 import type {
@@ -1520,4 +1534,45 @@ export async function maybePostJsonToActiveScoutBrokerService<T>(
   }
 
   return unhandled();
+}
+
+/**
+ * Fast, zero-daemon-import UDS socket path lookup for same-machine broker calls.
+ * Matches the local control URL, explicit `OPENSCOUT_BROKER_URL` (honoring the
+ * canonical mesh-scope loopback refusal), or local host/port advertisement
+ * without loading SQLite, Drizzle, or probing LAN/Tailscale interfaces.
+ * Callers targeting auto-discovered mesh HTTPS URLs fall back to HTTP/TLS.
+ */
+export function resolveLocalBrokerSocketPathForBaseUrl(
+  baseUrl: string,
+  env: NodeJS.ProcessEnv = process.env,
+): string | null {
+  const normalized = normalizeBrokerUrl(baseUrl);
+  const controlUrl = resolveBrokerControlUrl();
+  const supportDirectory = resolveOpenScoutStateDirectory(env);
+  const advertiseScope = resolveAdvertiseScope(
+    env,
+    () => readPersistedAdvertiseScope(supportDirectory),
+  );
+  const explicitBrokerUrl = env.OPENSCOUT_BROKER_URL?.trim();
+  const usableExplicitUrl =
+    explicitBrokerUrl && !(advertiseScope === "mesh" && isUnreachableMeshBrokerUrl(explicitBrokerUrl))
+      ? explicitBrokerUrl
+      : null;
+  const effectivePort = env.OPENSCOUT_BROKER_PORT?.trim() || String(resolveBrokerPort());
+  const explicitHost = env.OPENSCOUT_BROKER_HOST?.trim() || "127.0.0.1";
+  const hostForUrl = isWildcardHost(explicitHost) ? "127.0.0.1" : explicitHost;
+  const advertisedUrl = usableExplicitUrl || (advertiseScope !== "mesh" ? `http://${hostForUrl}:${effectivePort}` : null);
+  const matchesLocal =
+    normalized === normalizeBrokerUrl(controlUrl)
+    || (advertisedUrl !== null && normalized === normalizeBrokerUrl(advertisedUrl));
+  if (!matchesLocal) {
+    return null;
+  }
+  const explicitSocket = env.OPENSCOUT_BROKER_SOCKET_PATH?.trim();
+  if (explicitSocket) return explicitSocket;
+  if (env.OPENSCOUT_SUPPORT_DIRECTORY?.trim() && /^\/(?:private\/)?tmp\//.test(supportDirectory)) {
+    return join(supportDirectory, "runtime", "broker.sock");
+  }
+  return deriveOpenScoutInstanceLayout({ env }).brokerSocketPath;
 }

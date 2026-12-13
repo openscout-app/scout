@@ -9007,6 +9007,7 @@ export function createScoutMcpServer(options: {
 
           type BriefOutcome =
             | { status: "ok"; value: unknown }
+            | { status: "unscoped"; value: unknown }
             | { status: "timed_out" }
             | { status: "unavailable" };
 
@@ -9087,6 +9088,12 @@ export function createScoutMcpServer(options: {
                   }
                   return brokerSectionDefs.map((def) => {
                     const secStatus = brokerBrief.coverage?.sections?.[def.key] ?? "unavailable";
+                    if (secStatus === "unscoped") {
+                      return {
+                        key: def.key,
+                        outcome: { status: "unscoped", value: def.key === "flights" ? brokerBrief.flights : undefined },
+                      };
+                    }
                     if (secStatus !== "ok") {
                       return { key: def.key, outcome: { status: secStatus } };
                     }
@@ -9112,6 +9119,9 @@ export function createScoutMcpServer(options: {
                     }
                     if (def.key === "sessions") {
                       return { key: "sessions", outcome: { status: "ok", value: brokerBrief.sessions } };
+                    }
+                    if (brokerBrief.flights?.ownerScope === "unavailable") {
+                      return { key: "flights", outcome: { status: "unscoped", value: brokerBrief.flights } };
                     }
                     return { key: "flights", outcome: { status: "ok", value: brokerBrief.flights } };
                   });
@@ -9161,7 +9171,7 @@ export function createScoutMcpServer(options: {
             ...nonBrokerOutcomes.filter((o) => o.key !== "whoami"),
           ];
 
-          const sectionsStatus: Record<string, "ok" | "timed_out" | "unavailable"> = {};
+          const sectionsStatus: Record<string, "ok" | "unscoped" | "timed_out" | "unavailable"> = {};
           const timedOut: string[] = [];
           const briefBody: Record<string, unknown> = {
             ok: true,
@@ -9171,11 +9181,20 @@ export function createScoutMcpServer(options: {
           };
 
           for (const { key, outcome } of outcomes) {
-            sectionsStatus[key] = outcome.status;
-            if (outcome.status === "timed_out") {
-              timedOut.push(key);
-            } else if (outcome.status === "ok") {
+            if (
+              key === "flights"
+              && outcome.status === "ok"
+              && (outcome.value as { ownerScope?: string } | null)?.ownerScope === "unavailable"
+            ) {
+              sectionsStatus[key] = "unscoped";
               briefBody[key] = outcome.value;
+            } else {
+              sectionsStatus[key] = outcome.status;
+              if (outcome.status === "timed_out") {
+                timedOut.push(key);
+              } else if (outcome.status === "ok" || outcome.status === "unscoped") {
+                briefBody[key] = outcome.value;
+              }
             }
           }
 
@@ -9190,8 +9209,154 @@ export function createScoutMcpServer(options: {
             timedOut,
           };
 
+          const renderQueryBriefText = (): string => {
+            const lines: string[] = [];
+            const nonOk: string[] = [];
+            if (timedOut.length > 0) nonOk.push(`timed out: ${timedOut.join(", ")}`);
+            const unscoped = Object.entries(sectionsStatus)
+              .filter(([, s]) => s === "unscoped")
+              .map(([k]) => k);
+            if (unscoped.length > 0) nonOk.push(`unscoped: ${unscoped.join(", ")}`);
+            const unavailable = Object.entries(sectionsStatus)
+              .filter(([, s]) => s === "unavailable")
+              .map(([k]) => k);
+            if (unavailable.length > 0) nonOk.push(`unavailable: ${unavailable.join(", ")}`);
+            const covTag = allOk
+              ? `complete in ${elapsedMs}ms`
+              : `partial in ${elapsedMs}ms${nonOk.length > 0 ? ` (${nonOk.join("; ")})` : ""}`;
+            lines.push(`Scout Brief · ${covTag}`);
+
+            const me = briefBody.whoami as {
+              defaultSenderId?: string;
+              currentDirectory?: string;
+              explicitAgentId?: string | null;
+              explicitSessionId?: string | null;
+              harness?: string;
+            } | undefined;
+            if (me) {
+              const parts = [
+                me.defaultSenderId ?? "unknown",
+                me.explicitSessionId ? `session ${me.explicitSessionId}` : null,
+                me.explicitAgentId ? `agent ${me.explicitAgentId}` : null,
+                me.harness ? `harness ${me.harness}` : null,
+                me.currentDirectory ?? null,
+              ].filter(Boolean);
+              lines.push(`Me: ${parts.join(" · ")}`);
+            }
+
+            const ag = briefBody.agents as {
+              total?: number;
+              candidates?: Array<{
+                agentId?: string;
+                selector?: string | null;
+                state?: string;
+                routable?: boolean;
+                harness?: string | null;
+                workspace?: string | null;
+              }>;
+            } | undefined;
+            if (ag && Array.isArray(ag.candidates)) {
+              const total = ag.total ?? ag.candidates.length;
+              lines.push(`Agents (${ag.candidates.length}/${total}):`);
+              if (ag.candidates.length === 0) {
+                lines.push("  none");
+              } else {
+                for (const c of ag.candidates) {
+                  const sel = c.selector || c.agentId || "unknown";
+                  const meta = [c.state, c.routable === false ? "not routable" : null, c.harness, c.workspace].filter(Boolean).join(" · ");
+                  lines.push(`  ${sel}${meta ? ` (${meta})` : ""}`);
+                }
+              }
+            }
+
+            const sess = briefBody.sessions as {
+              totalMatched?: number;
+              truncated?: boolean;
+              sessions?: Array<{
+                harness?: string;
+                nativeSessionId?: string;
+                state?: string;
+                repoName?: string | null;
+                branch?: string | null;
+                hasBlocker?: boolean;
+              }>;
+            } | undefined;
+            if (sess && Array.isArray(sess.sessions)) {
+              const total = sess.totalMatched ?? sess.sessions.length;
+              lines.push(`Sessions (${sess.sessions.length}/${total}${sess.truncated ? "+" : ""}):`);
+              if (sess.sessions.length === 0) {
+                lines.push("  none");
+              } else {
+                for (const s of sess.sessions) {
+                  const repo = s.repoName || "no-repo";
+                  const branch = s.branch ? `@${s.branch}` : "";
+                  const blocker = s.hasBlocker ? " · BLOCKER" : "";
+                  lines.push(`  ${s.harness ?? "session"}:${s.nativeSessionId ?? "?"} · ${s.state ?? "unknown"} · ${repo}${branch}${blocker}`);
+                }
+              }
+            }
+
+            const flt = briefBody.flights as {
+              ownerId?: string | null;
+              ownerScope?: string;
+              totalMatched?: number;
+              truncated?: boolean;
+              flights?: Array<{
+                id?: string;
+                state?: string;
+                targetAgentId?: string;
+                labels?: string[];
+                waitingOnKind?: string | null;
+              }>;
+            } | undefined;
+            if (flt) {
+              if (flt.ownerScope === "unavailable") {
+                lines.push("Flights: unscoped (no session/agent identity bound; set OPENSCOUT_SESSION_ID or OPENSCOUT_AGENT)");
+              } else if (Array.isArray(flt.flights)) {
+                const total = flt.totalMatched ?? flt.flights.length;
+                lines.push(`Flights [${flt.ownerScope}:${flt.ownerId}] (${flt.flights.length}/${total}${flt.truncated ? "+" : ""}):`);
+                if (flt.flights.length === 0) {
+                  lines.push("  none");
+                } else {
+                  for (const f of flt.flights) {
+                    const labels = Array.isArray(f.labels) && f.labels.length > 0 ? ` [${f.labels.join(", ")}]` : "";
+                    const wait = f.waitingOnKind ? ` (waiting: ${f.waitingOnKind})` : "";
+                    lines.push(`  ${f.id} · ${f.state} -> ${f.targetAgentId}${labels}${wait}`);
+                  }
+                }
+              }
+            }
+
+            const prov = briefBody.providers as {
+              self?: { providerId?: string | null; resolution?: string; remainingPercent?: number | null };
+              peers?: Array<{ provider?: string; remainingPercent?: number | null }>;
+              watches?: Array<unknown> | null;
+            } | undefined;
+            if (prov) {
+              const peerSummaries = (prov.peers ?? [])
+                .slice(0, 4)
+                .map((p) => `${p.provider ?? "provider"} ${typeof p.remainingPercent === "number" ? `${Math.round(p.remainingPercent)}% rem` : "observed"}`);
+              const selfSummary = prov.self?.providerId
+                ? `${prov.self.providerId} ${typeof prov.self.remainingPercent === "number" ? `${Math.round(prov.self.remainingPercent)}% rem` : prov.self.resolution ?? "observed"}`
+                : null;
+              const items = [selfSummary, ...peerSummaries].filter(Boolean);
+              if (items.length > 0) {
+                lines.push(`Providers: ${items.join(", ")}`);
+              } else {
+                lines.push(`Providers: ${prov.self?.resolution ?? "unresolved"} (no cached quota observations)`);
+              }
+            }
+
+            const addr = briefBody.address as { addresses?: Array<{ slug?: string; url?: string }> } | undefined;
+            if (addr && Array.isArray(addr.addresses)) {
+              lines.push(`Addresses (${addr.addresses.length}): ${addr.addresses.map((a) => a.url || a.slug).filter(Boolean).join(", ") || "none"}`);
+            }
+
+            return lines.join("\n");
+          };
+
           return {
-            content: createPlainTextContent(JSON.stringify(briefBody)),
+            content: createPlainTextContent(renderQueryBriefText()),
             structuredContent: briefBody,
           };
         } finally {

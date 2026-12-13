@@ -1,6 +1,11 @@
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, test } from "bun:test";
 import type { AgentDefinition, AgentEndpoint, FlightRecord, InvocationRequest, NodeDefinition } from "@openscout/protocol";
 import { BROKER_BRIEF_SCHEMA, createBrokerBriefRead, type BrokerBriefPayload } from "./broker-brief-read.js";
+import { resolveLocalBrokerSocketPathForBaseUrl } from "./broker-api.js";
+import { resolveBrokerUrl } from "./broker-process-manager.js";
 import { createBrokerHttpRouter } from "./broker-http-router.js";
 import type { BrokerHttpRouterDeps } from "./broker-http-router.js";
 
@@ -165,7 +170,8 @@ describe("createBrokerBriefRead", () => {
     expect(body.agents.candidates.map((a) => a.agentId)).toEqual(["agent-local-active"]);
     expect(body.flights.ownerScope).toBe("unavailable");
     expect(body.flights.flights).toEqual([]);
-    expect(body.coverage.status).toBe("complete");
+    expect(body.coverage.sections.flights).toBe("unscoped");
+    expect(body.coverage.status).toBe("partial");
     expect(body.coverage.timedOut).toEqual([]);
 
     // Metadata-only sessions: never leak title, headline, or cwd.
@@ -183,6 +189,8 @@ describe("createBrokerBriefRead", () => {
     const scopedBody = scoped.body as BrokerBriefPayload;
     expect(scopedBody.flights.ownerScope).toBe("session");
     expect(scopedBody.flights.ownerId).toBe("sess-a");
+    expect(scopedBody.coverage.sections.flights).toBe("ok");
+    expect(scopedBody.coverage.status).toBe("complete");
     expect(scopedBody.flights.flights.map((f) => f.id)).toEqual(["flt-mine"]);
     expect(scopedBody.flights.flights[0]!.labels).toEqual(["visible"]);
     expect(JSON.stringify(scopedBody.flights)).not.toContain("SECRET OUTPUT");
@@ -477,5 +485,131 @@ describe("createBrokerBriefRead", () => {
     expect(activeMissing.status).toBe(200);
     expect(activeMissing.body.flightIdFiltered).toBe(true);
     expect(activeMissing.body.flights).toEqual([]);
+  });
+
+  test("resolveLocalBrokerSocketPathForBaseUrl matches custom broker URL, explicit socket, /tmp support dir, and rejects unrelated URLs", () => {
+    expect(
+      resolveLocalBrokerSocketPathForBaseUrl("http://127.0.0.1:32109", {
+        OPENSCOUT_BROKER_URL: "http://127.0.0.1:32109",
+        OPENSCOUT_SUPPORT_DIRECTORY: "/tmp/scout-test-sup",
+      }),
+    ).toBe("/tmp/scout-test-sup/runtime/broker.sock");
+
+    expect(
+      resolveLocalBrokerSocketPathForBaseUrl("http://127.0.0.1:32109", {
+        OPENSCOUT_BROKER_URL: "http://127.0.0.1:32109",
+        OPENSCOUT_SUPPORT_DIRECTORY: "/tmp/scout-test-sup",
+        OPENSCOUT_BROKER_SOCKET_PATH: "/tmp/custom.sock",
+      }),
+    ).toBe("/tmp/custom.sock");
+
+    expect(
+      resolveLocalBrokerSocketPathForBaseUrl("http://127.0.0.1:39999", {
+        OPENSCOUT_BROKER_URL: "http://127.0.0.1:32109",
+        OPENSCOUT_BROKER_SOCKET_PATH: "/tmp/custom.sock",
+      }),
+    ).toBeNull();
+
+    expect(
+      resolveLocalBrokerSocketPathForBaseUrl("http://peer.example.test:43110", {
+        OPENSCOUT_BROKER_URL: "http://127.0.0.1:32109",
+        OPENSCOUT_BROKER_SOCKET_PATH: "/tmp/custom.sock",
+      }),
+    ).toBeNull();
+
+    // OPENSCOUT_STATE_DIR takes precedence over OPENSCOUT_SUPPORT_DIRECTORY.
+    expect(
+      resolveLocalBrokerSocketPathForBaseUrl("http://127.0.0.1:32109", {
+        OPENSCOUT_BROKER_URL: "http://127.0.0.1:32109",
+        OPENSCOUT_STATE_DIR: "/tmp/primary-state",
+        OPENSCOUT_SUPPORT_DIRECTORY: "/tmp/alias-support",
+      }),
+    ).toBe("/tmp/primary-state/runtime/broker.sock");
+
+    // Distinct OPENSCOUT_BROKER_PORT must NOT match when OPENSCOUT_BROKER_URL overrides it.
+    expect(
+      resolveLocalBrokerSocketPathForBaseUrl("http://127.0.0.1:32222", {
+        OPENSCOUT_BROKER_URL: "http://127.0.0.1:32109",
+        OPENSCOUT_BROKER_PORT: "32222",
+        OPENSCOUT_BROKER_SOCKET_PATH: "/tmp/custom.sock",
+      }),
+    ).toBeNull();
+
+    // Mesh advertise scope ignores loopback OPENSCOUT_BROKER_URL advertisements (matches broker-process-manager).
+    const isolatedDir = mkdtempSync(join(tmpdir(), "scout-sock-mesh-"));
+    try {
+      expect(
+        resolveLocalBrokerSocketPathForBaseUrl("http://127.0.0.1:32109", {
+          OPENSCOUT_SUPPORT_DIRECTORY: isolatedDir,
+          OPENSCOUT_ADVERTISE_SCOPE: "mesh",
+          OPENSCOUT_BROKER_PORT: "32222",
+          OPENSCOUT_BROKER_URL: "http://127.0.0.1:32109",
+          OPENSCOUT_BROKER_SOCKET_PATH: "/tmp/explicit.sock",
+        }),
+      ).toBeNull();
+
+      // Discovery env flags (OPENSCOUT_NETWORK_DISCOVERY_ENABLED / OPENSCOUT_OSN_DISCOVERY_ENABLED) trigger mesh scope.
+      expect(
+        resolveLocalBrokerSocketPathForBaseUrl("http://127.0.0.1:32109", {
+          OPENSCOUT_SUPPORT_DIRECTORY: isolatedDir,
+          OPENSCOUT_NETWORK_DISCOVERY_ENABLED: "true",
+          OPENSCOUT_BROKER_URL: "http://127.0.0.1:32109",
+          OPENSCOUT_BROKER_SOCKET_PATH: "/tmp/explicit.sock",
+        }),
+      ).toBeNull();
+      expect(
+        resolveLocalBrokerSocketPathForBaseUrl("http://127.0.0.1:32109", {
+          OPENSCOUT_SUPPORT_DIRECTORY: isolatedDir,
+          OPENSCOUT_OSN_DISCOVERY_ENABLED: "1",
+          OPENSCOUT_BROKER_URL: "http://127.0.0.1:32109",
+          OPENSCOUT_BROKER_SOCKET_PATH: "/tmp/explicit.sock",
+        }),
+      ).toBeNull();
+
+      // IPv6 loopback URL matches canonical resolveBrokerUrl mesh refusal.
+      const ipv6MeshEnv = {
+        OPENSCOUT_SUPPORT_DIRECTORY: isolatedDir,
+        OPENSCOUT_ADVERTISE_SCOPE: "mesh",
+        OPENSCOUT_BROKER_URL: "http://[::1]:32109",
+        OPENSCOUT_BROKER_SOCKET_PATH: "/tmp/explicit.sock",
+      };
+      expect(resolveBrokerUrl("127.0.0.1", 43110, "mesh", ipv6MeshEnv, "192.168.1.50")).toBe("https://192.168.1.50:43110");
+      expect(resolveLocalBrokerSocketPathForBaseUrl("http://[::1]:32109", ipv6MeshEnv)).toBeNull();
+
+      // Persisted mesh-bind.json requires version === 1; unversioned files are ignored.
+      writeFileSync(join(isolatedDir, "mesh-bind.json"), JSON.stringify({ advertiseScope: "mesh" }));
+      expect(
+        resolveLocalBrokerSocketPathForBaseUrl("http://127.0.0.1:32109", {
+          OPENSCOUT_SUPPORT_DIRECTORY: isolatedDir,
+          OPENSCOUT_BROKER_URL: "http://127.0.0.1:32109",
+          OPENSCOUT_BROKER_SOCKET_PATH: "/tmp/explicit.sock",
+        }),
+      ).toBe("/tmp/explicit.sock");
+
+      writeFileSync(join(isolatedDir, "mesh-bind.json"), JSON.stringify({ version: 1, advertiseScope: "mesh" }));
+      expect(
+        resolveLocalBrokerSocketPathForBaseUrl("http://127.0.0.1:32109", {
+          OPENSCOUT_SUPPORT_DIRECTORY: isolatedDir,
+          OPENSCOUT_BROKER_URL: "http://127.0.0.1:32109",
+          OPENSCOUT_BROKER_SOCKET_PATH: "/tmp/explicit.sock",
+        }),
+      ).toBeNull();
+
+      // Persisted settings.json network.openScoutNetwork.discoveryEnabled triggers mesh scope when mesh-bind.json is absent.
+      rmSync(join(isolatedDir, "mesh-bind.json"));
+      writeFileSync(
+        join(isolatedDir, "settings.json"),
+        JSON.stringify({ network: { openScoutNetwork: { discoveryEnabled: true } } }),
+      );
+      expect(
+        resolveLocalBrokerSocketPathForBaseUrl("http://127.0.0.1:32109", {
+          OPENSCOUT_SUPPORT_DIRECTORY: isolatedDir,
+          OPENSCOUT_BROKER_URL: "http://127.0.0.1:32109",
+          OPENSCOUT_BROKER_SOCKET_PATH: "/tmp/explicit.sock",
+        }),
+      ).toBeNull();
+    } finally {
+      rmSync(isolatedDir, { recursive: true, force: true });
+    }
   });
 });

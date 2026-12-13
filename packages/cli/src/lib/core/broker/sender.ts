@@ -11,7 +11,7 @@ import {
   readProjectConfig,
   readRelayAgentOverrides,
 } from "@openscout/runtime/setup";
-import { detectCodingAgentHost, isCodingAgentHost } from "@openscout/runtime";
+import { detectCodingAgentHost, isCodingAgentHost } from "@openscout/runtime/coding-agent-host";
 import { resolveOperatorName } from "@openscout/runtime/config";
 
 export function resolveScoutAgentName(agentName?: string | null): string {

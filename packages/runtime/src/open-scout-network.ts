@@ -1,8 +1,9 @@
 import { DEFAULT_OPENSCOUT_MESH_RENDEZVOUS_URL } from "@openscout/protocol";
 import type { RuntimeEnv } from "./portable-types.js";
 import { readFileSync } from "node:fs";
+import { join } from "node:path";
 
-import { resolveOpenScoutSupportPaths } from "./support-paths.js";
+import { resolveOpenScoutStateDirectory, resolveOpenScoutSupportPaths } from "./support-paths.js";
 
 export const DEFAULT_OPENSCOUT_NETWORK_RENDEZVOUS_URL = DEFAULT_OPENSCOUT_MESH_RENDEZVOUS_URL;
 export const DEFAULT_OPENSCOUT_NETWORK_PAIRING_RELAY_URL = "wss://mesh.oscout.net/v1/relay";
@@ -93,9 +94,12 @@ export function normalizeOpenScoutNetworkSettings(input: unknown): OpenScoutNetw
   };
 }
 
-export function readOpenScoutNetworkSettingsSync(): OpenScoutNetworkRuntimeSettings {
+export function readOpenScoutNetworkSettingsSync(env: RuntimeEnv = process.env): OpenScoutNetworkRuntimeSettings {
   try {
-    const raw = readFileSync(resolveOpenScoutSupportPaths().settingsPath, "utf8");
+    const settingsPath = env === process.env
+      ? resolveOpenScoutSupportPaths().settingsPath
+      : join(resolveOpenScoutStateDirectory(env), "settings.json");
+    const raw = readFileSync(settingsPath, "utf8");
     const parsed = JSON.parse(raw) as unknown;
     const network = isRecord(parsed) && isRecord(parsed.network) ? parsed.network : {};
     return normalizeOpenScoutNetworkSettings(isRecord(network.openScoutNetwork) ? network.openScoutNetwork : {});
@@ -110,7 +114,7 @@ export function openScoutNetworkDiscoveryEnabled(env: RuntimeEnv = process.env):
   if (explicit !== undefined) {
     return explicit;
   }
-  return readOpenScoutNetworkSettingsSync().discoveryEnabled;
+  return readOpenScoutNetworkSettingsSync(env).discoveryEnabled;
 }
 
 export function openScoutNetworkServiceEnvironment(env: RuntimeEnv = process.env): RuntimeEnv {

@@ -17,7 +17,6 @@ import { resolveCliVersionInfo } from "./version.ts";
 import { createScoutCommandContext, defaultScoutContextDirectory } from "./context.ts";
 import { ScoutCliError } from "./errors.ts";
 import { resolveReservedScoutExtension, ScoutCommandUnavailableError, renderScoutCommandUnavailable } from "./command-unavailable.ts";
-import { runAskWithOptions } from "./commands/ask.ts";
 import { loadScoutCommandHandler } from "./commands/index.ts";
 import { renderScoutHelp } from "./help.ts";
 import { hasHelpFlagBeforeSeparator } from "./help-flag.ts";
@@ -29,7 +28,6 @@ import {
   shouldEnsureBrokerUptodateForCommand,
 } from "./uptodate.ts";
 import { brokerUpdateDebugEnabled, ensureBrokerUptodate } from "./broker-update.ts";
-import { runNativeScoutdJson } from "./scoutd.ts";
 import { exitAfterCompletedCommand } from "./completed-command-exit.ts";
 import { stripTerminalControls } from "../lib/ui/terminal/plain.ts";
 import { SCOUT_APP_VERSION } from "../lib/shared/product.ts";
@@ -132,8 +130,8 @@ async function main() {
       debug: brokerUpdateDebugEnabled(context.env),
       readCurrentMtime: readCurrentCliMtime,
       report: (message) => context.stderr(message),
-      restart: async () => runNativeScoutdJson("restart"),
-      status: async () => runNativeScoutdJson("status", { timeoutMs: 5_000 }),
+      restart: async () => (await import("./scoutd.ts")).runNativeScoutdJson("restart"),
+      status: async () => (await import("./scoutd.ts")).runNativeScoutdJson("status", { timeoutMs: 5_000 }),
     });
   }
 
@@ -182,6 +180,7 @@ async function main() {
     }
     const options = parseImplicitAskCommandOptions(implicitPromptArgs, defaultScoutContextDirectory(context));
     await adoptOperatorTerminalKeyFor("ask", commandArgs, context.env);
+    const { runAskWithOptions } = await import("./commands/ask.ts");
     await runAskWithOptions(context, options);
     await exitAfterCompletedCommand("ask");
     return;
@@ -192,6 +191,11 @@ async function main() {
   }
 
   const resolvedCommand = registration.canonicalName ?? registration.name;
+  if (resolvedCommand === "ask" && hasHelpFlagBeforeSeparator(commandArgs)) {
+    const { renderAskCommandHelp } = await import("./commands/ask-help.ts");
+    context.output.writeText(renderAskCommandHelp());
+    return;
+  }
   const handler = resolvedCommand === "brief"
     ? (await import("./commands/brief.ts")).runBriefCommand
     : resolvedCommand === "radar"

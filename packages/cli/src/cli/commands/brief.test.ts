@@ -11,12 +11,15 @@ const BROKER_BRIEF_SCHEMA = "scout.brief/v1" as const;
 
 describe("scout brief command", () => {
   test("parses valid flags and rejects invalid values", () => {
-    expect(parseBriefCommandOptions(["--budget-ms", "800", "--limit=5", "--project", "scout", "--active"])).toEqual({
+    expect(parseBriefCommandOptions(["--as", "codex", "--budget-ms", "800", "--limit=5", "--project", "scout", "--active"])).toEqual({
+      as: "codex",
       budgetMs: 800,
       limit: 5,
       project: "scout",
       activeOnly: true,
     });
+    expect(() => parseBriefCommandOptions(["--as", "--bogus"])).toThrow(/missing value/u);
+    expect(() => parseBriefCommandOptions(["--as", "a", "--as", "b"])).toThrow(/only once/u);
     expect(() => parseBriefCommandOptions(["--budget-ms", "10"])).toThrow(/50 and 5000/u);
     expect(() => parseBriefCommandOptions(["--limit", "0"])).toThrow(/1 and 50/u);
     expect(() => parseBriefCommandOptions(["--limit", "5", "--limit", "6"])).toThrow(/only once/u);
@@ -147,5 +150,79 @@ describe("scout brief command", () => {
     expect(writtenText).toContain("@codex-reviewer");
     expect(writtenText).toContain("flt-1 · running -> codex-reviewer");
     expect(renderScoutBriefText(samplePayload)).toContain("Sessions (1/1):");
+  });
+
+  test("normalizes legacy unscoped flights coverage and excludes Herdr agent contexts from TTY fallback", async () => {
+    const requestedPaths: string[] = [];
+    let writtenValue: any = null;
+    let writtenText = "";
+
+    const legacyUnscopedPayload: BrokerBriefPayload = {
+      schema: BROKER_BRIEF_SCHEMA,
+      generatedAt: 10_000,
+      node: { id: "node-1", name: "dev-mac", hostName: "dev-mac.local" },
+      agents: { totalMatched: 0, truncated: false, candidates: [] },
+      sessions: { nodeId: "node-1", scannedAt: 9_900, totalMatched: 0, truncated: false, sessions: [] },
+      flights: { ownerId: null, ownerScope: "unavailable", totalMatched: 0, truncated: false, flights: [] },
+      quotas: { availability: "unknown", windows: [], truncated: false },
+      coverage: {
+        status: "complete",
+        budgetMs: 1_500,
+        elapsedMs: 5,
+        sections: { node: "ok", agents: "ok", sessions: "ok", flights: "ok", quotas: "ok" },
+        timedOut: [],
+      },
+    };
+
+    const prevStdinTty = Object.getOwnPropertyDescriptor(process.stdin, "isTTY");
+    Object.defineProperty(process.stdin, "isTTY", { configurable: true, value: true });
+    try {
+      const herdrContext = {
+        cwd: "/tmp/scout",
+        env: { HERDR_AGENT_NAME: "builder" },
+        json: false,
+        output: {
+          writeText: (text: string) => { writtenText = text; },
+          writeValue: <T>(value: T, render: (v: T) => string) => {
+            writtenValue = value;
+            writtenText = render(value);
+          },
+        },
+        stderr: () => {},
+      } as unknown as ScoutCommandContext;
+
+      await runBriefCommand(herdrContext, [], {
+        resolveBrokerUrl: () => "http://127.0.0.1:43110",
+        fetchBrief: async (_url, path) => {
+          requestedPaths.push(path);
+          return legacyUnscopedPayload;
+        },
+      });
+
+      const partialHerdrContext = {
+        ...herdrContext,
+        env: { HERDR_ENV: "1", HERDR_PANE_ID: "pane-1" },
+      } as unknown as ScoutCommandContext;
+      await runBriefCommand(partialHerdrContext, [], {
+        resolveBrokerUrl: () => "http://127.0.0.1:43110",
+        fetchBrief: async (_url, path) => {
+          requestedPaths.push(path);
+          return legacyUnscopedPayload;
+        },
+      });
+    } finally {
+      if (prevStdinTty) Object.defineProperty(process.stdin, "isTTY", prevStdinTty);
+      else delete (process.stdin as { isTTY?: boolean }).isTTY;
+    }
+
+    for (const reqPath of requestedPaths) {
+      const parsedUrl = new URL(`http://local${reqPath}`);
+      expect(parsedUrl.searchParams.get("requesterId")).toBeNull();
+      expect(parsedUrl.searchParams.get("requesterSessionId")).toBeNull();
+    }
+    expect(writtenValue.coverage.sections.flights).toBe("unscoped");
+    expect(writtenValue.coverage.status).toBe("partial");
+    expect(writtenText).toContain("unscoped: flights");
+    expect(writtenText).toContain("Flights: unscoped");
   });
 });

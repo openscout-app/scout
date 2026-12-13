@@ -1,15 +1,15 @@
 import { existsSync } from "node:fs";
-import { isCodingAgentHost } from "@openscout/runtime";
+import { isCodingAgentHost } from "@openscout/runtime/coding-agent-host";
 import {
   adoptBrokerAttributionKey,
   forgetAdoptedBrokerAttributionKey,
   requestScoutBrokerJson,
+  resolveLocalBrokerSocketPathForBaseUrl,
   setUnsignedOperatorClaimPolicy,
-} from "@openscout/runtime/client";
+} from "@openscout/runtime/broker-api";
 import { resolveOpenScoutSupportPaths } from "@openscout/runtime/config";
-import { defaultOperatorAttributionKeyFile } from "@openscout/runtime/mesh";
-import { resolveBrokerSocketPathForBaseUrl } from "@openscout/runtime/daemon";
-import { resolveScoutBrokerUrl } from "../lib/core/broker/service.ts";
+import { defaultOperatorAttributionKeyFile } from "@openscout/runtime/mesh/local-auth";
+import { resolveScoutBrokerUrl } from "../lib/core/broker/url.ts";
 import { directoryAgentSenderId, isOperatorSenderId, resolveHerdrAgentName } from "../lib/core/broker/sender.ts";
 
 /**
@@ -150,7 +150,7 @@ export async function adoptOperatorTerminalKey(
     forget();
     return "unreadable";
   }
-  const socketPath = (deps.socketPath ?? resolveBrokerSocketPathForBaseUrl)(baseUrl);
+  const socketPath = (deps.socketPath ?? resolveLocalBrokerSocketPathForBaseUrl)(baseUrl);
   try {
     await (deps.probe ?? ((url, socket) => requestScoutBrokerJson(url, "/v1/node", { socketPath: socket, signal: AbortSignal.timeout(5_000) })))(baseUrl, socketPath);
     return "adopted";

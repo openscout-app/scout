@@ -1,3 +1,5 @@
+import { renderAskCommandHelp } from "./ask-help.ts";
+export { renderAskCommandHelp };
 import { remoteReceipt, renderRemoteReceipt, saveRemoteTask } from "../../lib/core/a2a/receipts.ts";
 import { claimedSessionHarness, claimedSessionId } from "../../lib/core/broker/sender.js";
 import { resolveExplicitSessionId } from "../../mcp/providers-service.ts";
@@ -43,82 +45,6 @@ import {
 
 const HELP_FLAGS = new Set(["--help", "-h"]);
 const DEFAULT_ASK_DISPATCH_SETTLE_MS = 4_000;
-
-export function renderAskCommandHelp(): string {
-  return [
-    'Usage: scout ask (<https://a2a-url> | --to <agent|https://...> | --operator | --channel <name> --fyi | --project <path> | --ref <task> | --continue <task>) [flags] "message"',
-    "", "Ask creates a task and returns on acceptance, not completion. Use scout wait <handle> to wait.",
-    "  --to <agent>          recipient; repeat for one independent task/receipt per target",
-    "  --project <path>      capability route; add --harness, --model, --effort, or --on <host>",
-    "  --ref <task>          add context before agent dispatch; an active turn refuses --ref",
-    "  --ref <task> --cancel explicitly cancel; receipt reports worker interruption",
-    "  --continue <task>     successor to a completed, failed, or cancelled task",
-    "  --fyi                 deliberate no-answer message; no task/work record",
-    "  --operator            human-owned task; notification always requested",
-    "  --option <choice>     operator answer choices; repeatable",
-    "  --default-action <X>  proceed with X at the answer deadline unless answered",
-    "  --window <seconds>    default-action answer window (default 1800 seconds)",
-    "  --permission          blocking operator permission request (needs --operator)",
-    "  --skill <name>        ask the agent to use this skill on its machine",
-    "  --because <reason>    why you ask; rides on any ask (operator: the blocked reason)",
-    "  --notify              operator FYI: push. Agent task: tell the operator when it is done",
-    "                        (Ready, with Continue or Hold). Use it only for work the operator",
-    "                        is waiting on, not to make an ask asynchronous",
-    "  --image <path>        attach PNG, JPEG, GIF, or WebP evidence",
-    "  --subject show:<itemId>:<showId>  operator ask about one shown render; use the",
-    "                        itemId and id that scout show returned",
-    "  --decision <file>     operator decision card: our JSON shape or one decision-pack",
-    "                        pack.json decision (<file>#<id> picks one). Pictures upload as",
-    "                        attachments; labels become --option. See docs/agent/decision-cards.agent.md",
-    "  --prompt-file <path>  read the message from a UTF-8 file (--body-file also accepted)",
-    "  --attach-diff[=<rev>] splice caller-side git diff (HEAD or rev range) with SHA-256 seal",
-    "  --attach-file <path>  splice caller-side repo-contained file into the ask; repeatable",
-    "  --label <label>      attach a searchable task label; repeatable",
-    `  --reply-mode <notify|inline|none>  notify means acceptance, NOT operator push; inline waits briefly (default ${DEFAULT_INLINE_ASK_TIMEOUT_SECONDS}s, max ${MAX_INLINE_ASK_TIMEOUT_SECONDS}s)`,
-    "  --callback <file>     a JavaScript module the worker's runtime runs when the task",
-    "                        ends; its default export gets { result, scout }. result has",
-    "                        taskId, state, reply and files; scout.open(path) opens an",
-    "                        html, pdf or image file. Sandboxed: no file, process, network",
-    "                        or imports. The file is read and sent with the ask",
-    "  --request-id <id>     local retries only; remote sends always use a fresh message ID",
-    "",
-    "Remote A2A: use an HTTPS URL first or --to <url>. Use -- before a URL used as local prompt text.",
-    "  Allowed: --as, --request-id, --prompt-file/--body-file, --reply-mode, --no-wait,",
-    "  --timeout (inline only), and one credential option. No local routes, execution flags,",
-    "  labels, attachments, callbacks, operator options or --notify. URLs must be credential-free.",
-    "  --a2a-token <bearer>  explicit token (prefer OPENSCOUT_A2A_TOKEN + OPENSCOUT_A2A_TOKEN_ORIGIN;",
-    "                        without an origin, the environment token is only for https://a2a.openscout.app)",
-    "  --a2a-issuer <url>    exchange a workload grant (or set OPENSCOUT_A2A_ISSUER)",
-    "  Resume via scout status <taskId> or scout wait <taskId> with environment credentials.",
-    "  Do not retry a remote ask to resume it: even the same request ID can duplicate work.",
-    "",
-    "  --completion explicit require an explicit final reply on an exact local recipient",
-    "  --join-to <task>      child of an active explicit-completion task",
-    "  --continue-for <task> continuation obligation on an active parent, NOT --continue",
-    "  --placement <background|foreground|attached|sandboxed>  new-session placement",
-    "  --execution-mode <work|workload>  ad-hoc operator work (default) vs systematic workload",
-    "  --workload <slug>     logical workload slug (implies --execution-mode workload; scopes WAG wl_...)",
-    "  --sandbox <profile|none>  run inside a configured sandbox profile (or none to opt out)",
-    "  --runtime <harness[/model[/effort]]> or --profile <name>  runtime selection",
-    "  --role <role>         crew role slot from crew.json (walks fallback; explicit --runtime or --to wins)",
-    "Unknown flags are errors. Routing modes cannot be combined. Message text never cancels work.",
-    "An automatic final turn still answers the task; do not also call reply.",
-    "", "Examples:",
-    '  scout ask --to reviewer "review the parser"',
-    '  scout ask https://a2a.openscout.app/@alice/reviewer "review PR #42"',
-    '  scout ask --project ../app --harness codex "run the suite"',
-    '  scout ask --runtime antigravity/gemini-4-neon/high "review the diff"',
-    '  scout ask --to researcher --callback ./open-page.js "write the study as an html page"',
-    "    where open-page.js is: export default ({ result, scout }) => scout.open(result.files[0]);",
-    '  scout ask --ref inv-123 "scope change: skip the tests"',
-    '  scout ask --continue inv-123 "port the fix"',
-    '  scout ask --operator --option yes --option no "Ship to production?"',
-    '  scout ask --operator --fyi --notify "Production is down" --image ./graph.png',
-    '  scout ask --operator --decision ./card.json "Which pricing table ships?"',
-    '  scout ask --channel shared --fyi "Deploy done"',
-    '  scout reply --ref inv-123 "Two findings, one blocking"',
-  ].join("\n");
-}
 
 function buildAskLinks(receipt: ScoutAskReceipt, env: NodeJS.ProcessEnv) {
   return buildFlightLinks({ ...receipt.ids, workId: receipt.workPageUnavailable ? undefined : receipt.ids.workId }, env);

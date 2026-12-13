@@ -33,7 +33,7 @@ const ALLOWED_QUERY_KEYS = new Set([
   "activeOnly",
 ]);
 
-export type BrokerBriefSectionStatus = "ok" | "timed_out" | "unavailable";
+export type BrokerBriefSectionStatus = "ok" | "unscoped" | "timed_out" | "unavailable";
 
 export interface BrokerBriefAgentItem {
   agentId: string;
@@ -562,11 +562,15 @@ export function createBrokerBriefRead(deps: BrokerBriefReadDeps) {
     ]);
 
     const nodeRecord = nodeOutcome.status === "ok" ? nodeOutcome.value : null;
+    const flightsSectionStatus: BrokerBriefSectionStatus =
+      flightsOutcome.status === "ok" && flightsOutcome.value.ownerScope === "unavailable"
+        ? "unscoped"
+        : flightsOutcome.status;
     const sections = {
       node: nodeOutcome.status,
       agents: agentsOutcome.status,
       sessions: sessionsOutcome.status,
-      flights: flightsOutcome.status,
+      flights: flightsSectionStatus,
       quotas: quotasOutcome.status,
     } as const;
     const timedOut = (Object.entries(sections) as Array<[keyof typeof sections, BrokerBriefSectionStatus]>)
