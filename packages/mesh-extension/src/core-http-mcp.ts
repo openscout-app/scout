@@ -203,8 +203,10 @@ export class CoreHttpAdapter {
       };
     }
     if (name === 'reply') {
-      validateTaskReply(a);
+      try { validateTaskReply(a); } catch (error) { throw new CoreToolUserError((error as Error).message); }
       if (a.sessionId || a.deliveryId || a.replyToken) {
+        // The external mailbox contract has no blocked state; refuse before HTTP, as the local MCP does.
+        if (a.waitingOn) throw new CoreToolUserError('waitingOn is not available on external mailbox replies');
         if (!a.ref || !a.sessionId || !a.deliveryId || a.image)
           throw new Error('external reply requires its exact task and correlated return address');
         if (a.points?.length && !(await request('/v1/node')).capabilities?.includes(REPLY_POINTS_CAPABILITY))
@@ -215,7 +217,7 @@ export class CoreHttpAdapter {
       if (!node.capabilities?.includes(SCOUT_TASKS_CAPABILITY)) throw new Error(`runtime requires ${SCOUT_TASKS_CAPABILITY}`);
       if (a.points?.length && !node.capabilities.includes(REPLY_POINTS_CAPABILITY)) throw new Error(`runtime requires ${REPLY_POINTS_CAPABILITY} for reply points`);
       if (a.image) throw new Error('image paths are host-local; submit inline evidence through a local Scout client');
-      return request('/v1/messages/reply', { ...pick(a, ['ref','to','progress','failed','points','body','attachments']),
+      return request('/v1/messages/reply', { ...pick(a, ['ref','to','progress','failed','waitingOn','points','body','attachments']),
         requestId: a.requestId ?? `reply-${randomUUID()}`, senderId });
     }
     if (name === 'ask') {

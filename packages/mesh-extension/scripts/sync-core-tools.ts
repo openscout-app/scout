@@ -1,8 +1,9 @@
 /**
  * Refresh packages/mesh-extension/src/core-tools.json from the CLI's MCP server.
- * The HTTP adapter serves this catalog; its input schemas must match the stdio
- * server's, with additionalProperties: false on every object (the adapter
- * rejects undeclared keys). Run after changing a core tool's arguments:
+ * The HTTP adapter serves this catalog; its descriptions and input schemas must
+ * match the stdio server's, with additionalProperties: false on every object
+ * (the adapter rejects undeclared keys). Run after changing a core tool's
+ * description or arguments:
  *   bun run --cwd packages/mesh-extension sync:core-tools
  */
 import { readFileSync, writeFileSync } from "node:fs";
@@ -30,7 +31,7 @@ function canonical(value: unknown): unknown {
 }
 
 const path = join(import.meta.dir, "..", "src", "core-tools.json");
-const catalog = JSON.parse(readFileSync(path, "utf8")) as Array<{ name: string; inputSchema: unknown }>;
+const catalog = JSON.parse(readFileSync(path, "utf8")) as Array<{ name: string; description?: string; inputSchema: unknown }>;
 const server = createScoutMcpServer({ defaultCurrentDirectory: "/", env: {}, toolFilter: (name) => SCOUT_MCP_CORE_TOOL_NAMES.includes(name as never) });
 const client = new Client({ name: "catalog-sync", version: "1" });
 const [serverSide, clientSide] = InMemoryTransport.createLinkedPair();
@@ -41,8 +42,10 @@ try {
   for (const entry of catalog) {
     const tool = live.get(entry.name);
     if (!tool) throw new Error(`${entry.name} is in the catalog but not served by the CLI`);
+    const description = tool.description ?? "";
     const next = strict(tool.inputSchema);
-    if (JSON.stringify(canonical(next)) !== JSON.stringify(canonical(entry.inputSchema))) { entry.inputSchema = next; changed.push(entry.name); }
+    const drift = entry.description !== description || JSON.stringify(canonical(next)) !== JSON.stringify(canonical(entry.inputSchema));
+    if (drift) { entry.description = description; entry.inputSchema = next; changed.push(entry.name); }
   }
   writeFileSync(path, `${JSON.stringify(catalog, null, 2)}\n`);
   console.log(changed.length ? `updated: ${changed.join(", ")}` : "catalog already current");

@@ -65,6 +65,11 @@ test("mcp:core catalog matches the tools the hosted bridge registers", () =>
     const portableAsk = portableTools.find(tool => tool.name === "ask")!;
     expect(ask.inputSchema).toMatchObject({ properties: { on: { description: portableAsk.inputSchema.properties.on!.description } } });
     expect(portableAsk.inputSchema.properties.on!.description).toContain("e.g. build-host");
+    for (const name of ["attachDiff", "attachFiles"] as const) {
+      const description = portableAsk.inputSchema.properties[name]!.description;
+      expect(description).toContain("local clients only");
+      expect(ask.inputSchema).toMatchObject({ properties: { [name]: { description } } });
+    }
   }));
 
 // Include every tool prefix (not just the historical hosted prefixes), plus
@@ -153,7 +158,8 @@ test.each([
 test("Scoutbot's configured stdio server reads a turn attachment from its own Scout instance", async () => {
   // Keep the Unix socket path short enough on macOS. No installed broker is used.
   const home = mkdtempSync("/tmp/smcp-");
-  const instance = "mcp-test";
+  // Each concurrent test process has its own socket directory on macOS.
+  const instance = `mcp-test-${home.slice(-6).toLowerCase()}`;
   const layout = deriveOpenScoutInstanceLayout({ name: instance, home, env: {} });
   const replyFile = join(home, "reply.json");
   const replyContext = {
@@ -220,6 +226,7 @@ test("Scoutbot's configured stdio server reads a turn attachment from its own Sc
   } finally {
     await client.close();
     await broker.stop(true);
+    rmSync(layout.brokerSocketPath, { force: true });
     rmSync(home, { recursive: true, force: true });
   }
 });

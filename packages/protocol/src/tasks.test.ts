@@ -81,9 +81,32 @@ test.each([
 ] as const)("valid ask %#", (patch, route) => {
   expect(() => validateTaskAsk(task(patch), route)).not.toThrow();
 });
-test.each([{}, { ref: "task", to: "message" }, { ref: "task", progress: true, failed: true },
-  { to: "message", progress: true }, { to: "message", failed: true }])("invalid reply %#", reply => {
+test.each([
+  {},
+  { ref: "task", to: "message" },
+  { ref: "task", progress: true, failed: true },
+  { ref: "task", progress: true, waitingOn: { kind: "question" as const, summary: "Which branch?" } },
+  { ref: "task", failed: true, waitingOn: { kind: "question" as const, summary: "Which branch?" } },
+  { to: "message", progress: true },
+  { to: "message", failed: true },
+  { to: "message", waitingOn: { kind: "question" as const, summary: "Which branch?" } },
+  { ref: "task", waitingOn: { kind: "deploy" as never, summary: "Need deploy" } },
+  { ref: "task", waitingOn: { kind: "question" as const, summary: "   " } },
+  { ref: "task", waitingOn: { kind: "review" as const, summary: "x".repeat(501) } },
+  { ref: "task", waitingOn: { kind: "permission" as const, summary: "Approve", requestRef: "" } },
+])("invalid reply %#", reply => {
   expect(() => validateTaskReply(reply)).toThrow();
+});
+test.each([
+  { ref: "task" },
+  { to: "message" },
+  { ref: "task", progress: true },
+  { ref: "task", failed: true },
+  { ref: "task", waitingOn: { kind: "question" as const, summary: "Which branch?", requestRef: "q-1" } },
+  { ref: "task", waitingOn: { kind: "review" as const, summary: "Review the diff" } },
+  { ref: "task", waitingOn: { kind: "permission" as const, summary: "Approve command", requestRef: "perm-1" } },
+])("valid reply %#", reply => {
+  expect(() => validateTaskReply(reply)).not.toThrow();
 });
 test("notification policy separates FYIs, interrupting questions and normal defaults", () => {
   expect(taskNotificationPolicy(task({ operator: true, fyi: true }))).toEqual({ requested: false, priority: "interrupting" });
