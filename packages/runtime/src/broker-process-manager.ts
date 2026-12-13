@@ -1,7 +1,7 @@
 import "./bun-bootstrap.js";
 import type { RuntimeEnv, RuntimePlatform } from "./portable-types.js";
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { homedir, networkInterfaces, type NetworkInterfaceInfo } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -25,7 +25,6 @@ import {
   applyOpenScoutInstanceEnvironment,
   assertOpenScoutInstanceIsolation,
   deriveOpenScoutInstanceLayout,
-  openScoutInstanceMeshRefusal,
   resolveOpenScoutInstanceName,
 } from "./instance.js";
 import {
@@ -43,8 +42,32 @@ import {
   type SystemctlRunner,
 } from "./systemd-user-service.js";
 import {
-  openScoutNetworkDiscoveryEnabled,
-} from "./open-scout-network.js";
+  DEFAULT_ADVERTISE_SCOPE,
+  MESH_BIND_CONFIG_FILE,
+  isLoopbackHost,
+  isUnreachableMeshBrokerUrl,
+  isWildcardHost,
+  meshBindConfigPath,
+  normalizeBrokerUrl,
+  readPersistedAdvertiseScope,
+  resolveAdvertiseScope,
+  writePersistedAdvertiseScope,
+  type BrokerAdvertiseScope,
+  type MeshBindPersistedConfig,
+  type PersistedAdvertiseScopeReader,
+} from "./broker-advertise-scope.js";
+export {
+  DEFAULT_ADVERTISE_SCOPE,
+  MESH_BIND_CONFIG_FILE,
+  isLoopbackHost,
+  meshBindConfigPath,
+  readPersistedAdvertiseScope,
+  resolveAdvertiseScope,
+  writePersistedAdvertiseScope,
+  type BrokerAdvertiseScope,
+  type MeshBindPersistedConfig,
+  type PersistedAdvertiseScopeReader,
+};
 import { readTailscaleSelfWebHostsSync } from "./tailscale.js";
 import { OPENSCOUT_PORTS, resolveBrokerControlUrl, resolveBrokerPort } from "./local-config.js";
 import {
@@ -64,7 +87,6 @@ function isTmpPath(p: string): boolean {
 }
 
 export type BrokerServiceMode = "dev" | "prod" | "custom";
-export type BrokerAdvertiseScope = "local" | "mesh";
 export type BrokerHealthTransport = ScoutBrokerJsonRequestTrace["transport"] | "in_process";
 
 export type BrokerServiceConfig = {
@@ -186,78 +208,6 @@ export const DEFAULT_BROKER_HOST = "127.0.0.1";
  */
 export const DEFAULT_BROKER_HOST_MESH = "0.0.0.0";
 export const DEFAULT_BROKER_PORT: number = OPENSCOUT_PORTS.broker;
-export const DEFAULT_ADVERTISE_SCOPE: BrokerAdvertiseScope = "local";
-
-/**
- * Optional reader of the support-dir mesh-bind.json desired scope. Injected
- * lazily so this module does not import the bind controller (cycle risk);
- * broker-daemon / service config call sites pass it when available.
- */
-export type PersistedAdvertiseScopeReader = () => BrokerAdvertiseScope | null;
-
-/** Support-dir file written by POST /v1/mesh/bind (reboot restore, §11.5). */
-export const MESH_BIND_CONFIG_FILE = "mesh-bind.json";
-
-export type MeshBindPersistedConfig = {
-  version: 1;
-  advertiseScope: BrokerAdvertiseScope;
-};
-
-export function meshBindConfigPath(supportDirectory?: string): string {
-  const dir = supportDirectory ?? resolveOpenScoutSupportPaths().supportDirectory;
-  return join(dir, MESH_BIND_CONFIG_FILE);
-}
-
-/** Read persisted desired advertise scope, if any. */
-export function readPersistedAdvertiseScope(
-  supportDirectory?: string,
-): BrokerAdvertiseScope | null {
-  const path = meshBindConfigPath(supportDirectory);
-  if (!existsSync(path)) return null;
-  try {
-    const parsed = JSON.parse(readFileSync(path, "utf8")) as MeshBindPersistedConfig;
-    if (parsed.version !== 1) return null;
-    if (parsed.advertiseScope === "mesh" || parsed.advertiseScope === "local") {
-      return parsed.advertiseScope;
-    }
-  } catch {
-    // corrupt file — ignore and fall through to env default
-  }
-  return null;
-}
-
-/** Write desired advertise scope (reboot restore; no service restart). */
-export function writePersistedAdvertiseScope(
-  scope: BrokerAdvertiseScope,
-  supportDirectory?: string,
-): void {
-  const path = meshBindConfigPath(supportDirectory);
-  mkdirSync(dirname(path), { recursive: true });
-  const payload: MeshBindPersistedConfig = { version: 1, advertiseScope: scope };
-  const tmp = `${path}.${process.pid}.tmp`;
-  writeFileSync(tmp, `${JSON.stringify(payload, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
-  renameSync(tmp, path);
-}
-
-export function resolveAdvertiseScope(
-  env: RuntimeEnv = process.env,
-  readPersisted: PersistedAdvertiseScopeReader | null = null,
-): BrokerAdvertiseScope {
-  // A non-prod OPENSCOUT_INSTANCE stays local unless explicitly opted in.
-  if (openScoutInstanceMeshRefusal(env)) return "local";
-  // Persisted bind posture wins over env so a reboot restores the announced
-  // scope (docs/proposals/mesh-trust-cone.md §11.5). Env remains the boot
-  // default when nothing has been persisted.
-  const persisted = readPersisted?.() ?? null;
-  if (persisted === "mesh" || persisted === "local") {
-    return persisted;
-  }
-  if (openScoutNetworkDiscoveryEnabled(env)) return "mesh";
-  const raw = (env.OPENSCOUT_ADVERTISE_SCOPE ?? "").trim().toLowerCase();
-  if (raw === "mesh") return "mesh";
-  if (raw === "local") return "local";
-  return DEFAULT_ADVERTISE_SCOPE;
-}
 
 /**
  * Host for the *plaintext* TCP listener. P1.5 always binds loopback for
@@ -276,11 +226,6 @@ export function resolveBrokerHost(
     return explicit;
   }
   return DEFAULT_BROKER_HOST;
-}
-
-export function isLoopbackHost(host: string): boolean {
-  const trimmed = host.trim();
-  return trimmed === "127.0.0.1" || trimmed === "::1" || trimmed === "localhost";
 }
 
 function localBrokerControlHost(host: string): string {
@@ -404,20 +349,6 @@ function parseIPv4(address: string): [number, number, number, number] | null {
   return numbers as [number, number, number, number];
 }
 
-function isUnreachableMeshBrokerUrl(value: string): boolean {
-  try {
-    const host = new URL(value).hostname;
-    return isLoopbackHost(host) || isWildcardHost(host);
-  } catch {
-    return false;
-  }
-}
-
-function isWildcardHost(host: string): boolean {
-  const trimmed = host.trim();
-  return trimmed === "0.0.0.0" || trimmed === "::" || trimmed === "[::]";
-}
-
 export function buildLocalBrokerControlUrl(host = DEFAULT_BROKER_HOST, port = DEFAULT_BROKER_PORT): string {
   return buildDefaultBrokerUrl(localBrokerControlHost(host), port);
 }
@@ -427,14 +358,6 @@ export function buildDefaultBrokerSocketPath(runtimeDirectory: string): string {
 }
 
 export const DEFAULT_BROKER_URL = buildDefaultBrokerUrl();
-
-function normalizeBrokerUrl(value: string): string {
-  try {
-    return new URL(value).toString();
-  } catch {
-    return value.trim();
-  }
-}
 
 /** Same-machine broker API URL — ~/.openscout/config.json (+ env overlays). */
 export function resolveScoutBrokerControlUrl(

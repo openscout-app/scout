@@ -1,9 +1,15 @@
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync } from "node:fs";
 import { request as httpRequest } from "node:http";
 import { join } from "node:path";
 import {
+  isUnreachableMeshBrokerUrl,
+  isWildcardHost,
+  normalizeBrokerUrl,
+  readPersistedAdvertiseScope,
+  resolveAdvertiseScope,
+} from "./broker-advertise-scope.js";
+import {
   deriveOpenScoutInstanceLayout,
-  openScoutInstanceMeshRefusal,
   readOpenScoutInstanceLedger,
   resolveOpenScoutInstanceName,
 } from "./instance.js";
@@ -1530,80 +1536,35 @@ export async function maybePostJsonToActiveScoutBrokerService<T>(
   return unhandled();
 }
 
-function normalizeLocalBrokerUrl(value: string): string {
-  try {
-    return new URL(value).toString();
-  } catch {
-    return value.trim();
-  }
-}
-
-function isLoopbackOrWildcardBrokerUrl(value: string): boolean {
-  try {
-    const host = new URL(value).hostname.toLowerCase();
-    return (
-      host === "127.0.0.1"
-      || host === "localhost"
-      || host === "::1"
-      || host === "[::1]"
-      || host === "0.0.0.0"
-      || host === "::"
-      || host === "[::]"
-    );
-  } catch {
-    return false;
-  }
-}
-
-function resolveLocalAdvertiseScope(
-  env: NodeJS.ProcessEnv,
-  supportDirectory: string,
-): "local" | "mesh" {
-  if (openScoutInstanceMeshRefusal(env)) return "local";
-  try {
-    const raw = readFileSync(join(supportDirectory, "mesh-bind.json"), "utf8");
-    const parsed = JSON.parse(raw) as { advertiseScope?: unknown };
-    if (parsed.advertiseScope === "mesh" || parsed.advertiseScope === "local") {
-      return parsed.advertiseScope;
-    }
-  } catch {
-    // No persisted mesh-bind config.
-  }
-  const discovery = (env.OPENSCOUT_NETWORK_DISCOVERY ?? "").trim().toLowerCase();
-  if (discovery === "1" || discovery === "true" || discovery === "yes" || discovery === "on") {
-    return "mesh";
-  }
-  return (env.OPENSCOUT_ADVERTISE_SCOPE ?? "").trim().toLowerCase() === "mesh" ? "mesh" : "local";
-}
-
 /**
  * Fast, zero-daemon-import UDS socket path lookup for same-machine broker calls.
- * Matches the local control URL, explicit OPENSCOUT_BROKER_URL (respecting mesh
- * advertise-scope loopback refusal), or OPENSCOUT_BROKER_PORT without loading
- * SQLite, Drizzle, or probing `which`/`tailscale`.
+ * Shares the canonical advertise-scope and unreachable-mesh-URL rules with
+ * `broker-process-manager.ts` without loading SQLite, Drizzle, or probing
+ * `which`/`tailscale`.
  */
 export function resolveLocalBrokerSocketPathForBaseUrl(
   baseUrl: string,
   env: NodeJS.ProcessEnv = process.env,
 ): string | null {
-  const normalized = normalizeLocalBrokerUrl(baseUrl);
+  const normalized = normalizeBrokerUrl(baseUrl);
   const controlUrl = resolveBrokerControlUrl();
   const supportDirectory = resolveOpenScoutStateDirectory(env);
-  const advertiseScope = resolveLocalAdvertiseScope(env, supportDirectory);
+  const advertiseScope = resolveAdvertiseScope(
+    env,
+    () => readPersistedAdvertiseScope(supportDirectory),
+  );
   const explicitBrokerUrl = env.OPENSCOUT_BROKER_URL?.trim();
   const usableExplicitUrl =
-    explicitBrokerUrl && !(advertiseScope === "mesh" && isLoopbackOrWildcardBrokerUrl(explicitBrokerUrl))
+    explicitBrokerUrl && !(advertiseScope === "mesh" && isUnreachableMeshBrokerUrl(explicitBrokerUrl))
       ? explicitBrokerUrl
       : null;
   const explicitPort = env.OPENSCOUT_BROKER_PORT?.trim();
   const explicitHost = env.OPENSCOUT_BROKER_HOST?.trim() || "127.0.0.1";
-  const hostForUrl = explicitHost === "0.0.0.0" || explicitHost === "::" || explicitHost === "[::]"
-    ? "127.0.0.1"
-    : explicitHost;
+  const hostForUrl = isWildcardHost(explicitHost) ? "127.0.0.1" : explicitHost;
   const advertisedUrl = usableExplicitUrl || (explicitPort && advertiseScope !== "mesh" ? `http://${hostForUrl}:${explicitPort}` : null);
   const matchesLocal =
-    normalized === normalizeLocalBrokerUrl(controlUrl)
-    || (advertisedUrl !== null && normalized === normalizeLocalBrokerUrl(advertisedUrl));
+    normalized === normalizeBrokerUrl(controlUrl)
+    || (advertisedUrl !== null && normalized === normalizeBrokerUrl(advertisedUrl));
   if (!matchesLocal) {
     return null;
   }
