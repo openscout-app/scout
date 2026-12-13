@@ -12,7 +12,9 @@ import {
   shutdownAllAcpAgentSessions,
 } from "./acp-agent-invocation.js";
 
-import type { InvocationRequest, QuestionRecord } from "@openscout/protocol";
+import { collapseAgentNotification, type InvocationRequest, type QuestionRecord } from "@openscout/protocol";
+import { agentNotificationForPermissionRequest } from "./agent-notification-builders.js";
+import { permissionCardFromRequest } from "./permission-card.js";
 import { BrokerPermissionService } from "./broker-permission-service.js";
 import { configureManagedPermissionHandler, withManagedPermissionContext } from "./managed-permission.js";
 import { warmWorkerContinuation } from "./host-launch-admission.js";
@@ -284,7 +286,7 @@ for await (const line of rl) {
   chmodSync(executable, 0o755);
 
   const records = new Map<string, QuestionRecord>();
-  const notifications: string[] = [];
+  const notifications: ReturnType<typeof agentNotificationForPermissionRequest>[] = [];
   const service = new BrokerPermissionService({
     operatorId: "operator", nodeId: "node", createId: () => `permission-${records.size}`,
     record: async record => { records.set(record.id, record); },
@@ -295,7 +297,10 @@ for await (const line of rl) {
     // to interpreting the card text as a separate permission dialog.
     supervisor: () => ({ act: "continue", reason: "dialog", risk: "workspace", grant: "dialog" }),
     notify: (_, record, prompt) => {
-      notifications.push(record.id);
+      notifications.push(agentNotificationForPermissionRequest({
+        requestId: record.id, createdAt: record.createdAt, agentId: "agent", agentName: "Reviewer",
+        text: prompt.text, view: prompt.view, agentHarness: prompt.harness, conversationId: record.conversationId,
+      }));
       void service.decide(record.id, prompt.version, "deny");
     },
     sleep: () => Bun.sleep(1),
@@ -338,9 +343,26 @@ for await (const line of rl) {
     // `rm -rf dist` meets the default deny rule, which answers it without asking the operator.
     expect(notifications).toHaveLength(6);
 
+    // An ACP title can name the file without proving what the operation does.
+    // It must remain interactive even under a workspace grant.
+    setGrants([{ scope: "project", path: tempRoot, level: "workspace" }]);
+    expect((await run({ title: "File src/core.test.ts", rawInput: { content: "private draft" } })).output).toBe("deny");
+    const push = notifications.at(-1)!;
+    expect(push.route).toMatchObject({ open: "inbox", requestId: push.itemId, conversationId: "chn-test" });
+    expect(collapseAgentNotification(push)).toMatchObject({ title: "Allow file access", body: "ACP test · src/core.test.ts" });
+    const request = records.get(push.itemId)!;
+    expect(request.metadata?.permissionRequest).not.toHaveProperty("native");
+    expect(request.metadata?.permissionRequest).toMatchObject({
+      sessionId: "scout-acp-policy", harnessSessionId: "provider-session",
+    });
+    expect(permissionCardFromRequest(request, { harness: "codex" })).toMatchObject({
+      action: { summary: "File access", target: "src/core.test.ts" }, where: { harness: "cursor" },
+    });
+    expect(JSON.stringify([request.metadata, push])).not.toContain("private draft");
+
     expect((await run(read, "auto_approve")).output).toBe("allow");
     expect((await run(read, "safe_reject")).output).toBe("deny");
-    expect(records.size).toBe(9);
+    expect(records.size).toBe(10);
   } finally {
     configureManagedPermissionHandler(undefined);
     if (previousHome === undefined) delete process.env.OPENSCOUT_HOME;

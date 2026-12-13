@@ -19,6 +19,8 @@ type NativeDisplay = {
 };
 
 type PermissionRequestMetadata = {
+  harness?: string;
+  display?: Pick<NativeDisplay, "action" | "target" | "note">;
   projectRoot?: string;
   decisions?: string[];
   decisionLabels?: Record<string, string>;
@@ -63,12 +65,13 @@ export function permissionCardFromRequest(record: QuestionRecord, where: Permiss
   const request = record.metadata?.permissionRequest as PermissionRequestMetadata | undefined;
   if (!request || typeof request !== "object") return undefined;
   const native = request.native;
-  const display = native?.display;
+  const display = native?.display ?? request.display;
+  const harness = text(native?.harness) ?? text(request.harness) ?? where.harness;
   const tool = text(native?.tool);
   const summary = text(display?.action) ?? text(record.summary) ?? (tool ? `Use ${toolName(tool)}` : "Use a tool");
   const fields = [
-    ...(display?.fields ?? []).filter((entry) => text(entry?.key) && text(entry?.value)),
-    ...(display?.questions ?? []).map((entry) => ({
+    ...(native?.display?.fields ?? []).filter((entry) => text(entry?.key) && text(entry?.value)),
+    ...(native?.display?.questions ?? []).map((entry) => ({
       key: text(entry.header) ?? "Question",
       value: [entry.question, ...(entry.options ?? []).map((option) => `· ${option.label}`)].join("\n"),
     })),
@@ -102,14 +105,14 @@ export function permissionCardFromRequest(record: QuestionRecord, where: Permiss
     action: {
       summary,
       ...(tool ? { tool: toolName(tool) } : {}),
-      ...(text(display?.command) ? { command: text(display?.command) } : {}),
+      ...(text(native?.display?.command) ? { command: text(native?.display?.command) } : {}),
       ...(text(display?.target) ? { target: text(display?.target) } : {}),
       ...(fields.length ? { fields } : {}),
     },
     where: {
       ...(project ? { project: basename(project) } : {}),
       ...(where.session ? { session: where.session } : {}),
-      ...(text(native?.harness) ?? where.harness ? { harness: text(native?.harness) ?? where.harness } : {}),
+      ...(harness ? { harness } : {}),
       ...(where.host ? { host: where.host } : {}),
     },
     scope,

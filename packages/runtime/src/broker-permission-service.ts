@@ -203,6 +203,9 @@ export class BrokerPermissionService {
       metadata: {
         ...(brokerAttributionFromMetadata(invocation.metadata) ? { attribution: brokerAttributionFromMetadata(invocation.metadata) } : {}),
         permissionRequest: { sessionId: prompt.sessionId, projectRoot: prompt.projectRoot, nodeId: this.deps.nodeId,
+          ...(prompt.harness ? { harness: prompt.harness } : {}),
+          ...(prompt.harnessSessionId ? { harnessSessionId: prompt.harnessSessionId } : {}),
+          ...(prompt.display ? { display: prompt.display } : {}),
           invocationId: invocation.id, flightId: flight?.id, version: prompt.version, decisions: prompt.decisions, decisionLabels: prompt.decisionLabels },
         ...(automatic ? { permissionVerdict: verdictSummary(automatic) } : {}),
       },

@@ -18,6 +18,8 @@ import type { SessionAttentionItem } from "@openscout/runtime";
 import type { WebAgent } from "../../shared/api/web.ts";
 
 export type AgentAttentionEntry = {
+  /** Same request as the inbox row, even when its prompt is truncated here. */
+  permissionRequestId?: string;
   /** The question / approval / handoff text the operator is being asked about. */
   ask: string | null;
   updatedAt: number;
@@ -25,6 +27,7 @@ export type AgentAttentionEntry = {
 
 export type AgentAttentionCollaborationRow = {
   agentId: string | null;
+  permissionRequestId?: string;
   title: string;
   summary: string | null;
   updatedAt: number;
@@ -109,6 +112,7 @@ export function buildAgentAttentionIndex(input: {
 
   for (const row of input.collaborationRows) {
     consider(row.agentId, {
+      ...(row.permissionRequestId ? { permissionRequestId: row.permissionRequestId } : {}),
       ask: clampAsk(row.summary?.trim() || row.title.trim() || null),
       updatedAt: row.updatedAt,
     });

@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { directChannelNaturalKey } from "@openscout/protocol";
 import { createRuntimeRegistrySnapshot } from "../../../../runtime/src/registry.ts";
 import { buildMobileAgentSummary, buildMobileSessionSnapshot, resolveMobileConversation } from "./service.ts";
+import { buildAgentAttentionIndex } from "../attention/agent-attention.ts";
 import { buildMobileSessionSnapshot as desktopSnapshot, resolveMobileConversation as desktopResolve } from "./service.ts";
 
 function fixture() {
@@ -35,6 +36,36 @@ test("channel-only lanes resolve to null and render empty history in both mobile
   }
   expect(buildMobileSessionSnapshot(snapshot, "worker").session.providerMeta?.conversationId).toBeNull();
   expect(() => buildMobileSessionSnapshot(snapshot, "unknown")).toThrow("Unknown mobile session");
+});
+
+test("mobile attention names the actual permission as well as the legacy flat prompt", () => {
+  const snapshot = fixture();
+  const attention = buildAgentAttentionIndex({
+    sessionItems: [], agentIdBySessionId: new Map(),
+    collaborationRows: [{ agentId: "worker", title: "Permission request", summary: "File src/a.ts", updatedAt: 1, permissionRequestId: "request-a" }],
+  });
+  expect(buildMobileAgentSummary(snapshot, snapshot.agents.worker!, attention)).toMatchObject({
+    needsAttention: true, pendingAsk: "File src/a.ts",
+    pendingAskDetail: { kind: "permission", permissionRequestId: "request-a" },
+  });
+});
+
+test("delivery notices stay in coordination while an identical operator message stays in chat", () => {
+  const snapshot = fixture();
+  snapshot.conversations.shared!.metadata = { source: "vercel-board" };
+  const body = "Broker notice: a work request";
+  for (const [id, metadata] of Object.entries({
+    broker: { source: "broker-channel-attention", brokerGenerated: true, attentionKind: "channel_pointer" },
+    lead: { vercelBoardPlanId: "demo", vercelBoardEvents: [{ kind: "completed", title: "Review" }] },
+    task: { source: "vercel-board", vercelBoardTaskId: "work" },
+    operator: {},
+  })) {
+    snapshot.messages[id] = { id, conversationId: "shared", actorId: "operator", originNodeId: "local",
+      class: "operator", body, policy: "durable", visibility: "workspace", createdAt: Date.now(), metadata };
+  }
+  const chat = buildMobileSessionSnapshot(snapshot, "shared");
+  expect(chat.turns.map(turn => [turn.id, turn.isUserTurn])).toEqual([["operator", true]]);
+  expect(Object.keys(snapshot.messages)).toHaveLength(4);
 });
 
 test("operator DM and non-channel consult fallback stay routable", () => {

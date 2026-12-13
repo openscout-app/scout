@@ -106,7 +106,7 @@ mock.module("@openscout/runtime/harnesses", () => ({
       const sessionId = entry.sessionId?.trim().replace(/\.jsonl$/u, "");
       return sessionId === normalizedRef || entry.transcriptPath.includes(normalizedRef);
     });
-    if (!transcript || !["grok", "kimi", "opencode", "cursor"].includes(transcript.source)) {
+    if (!transcript || !["grok", "kimi", "opencode", "cursor", "antigravity"].includes(transcript.source)) {
       return null;
     }
     return {
@@ -1523,11 +1523,15 @@ describe("loadSessionRefObservePayload", () => {
     await expect(loadSessionRefObservePayload(sharedSessionId)).resolves.toBeNull();
   });
 
-  test("scopes broker endpoint tail reads across same-id Kimi, OpenCode, and Grok transcripts", async () => {
+  test("scopes ACP tail reads and continues past an unavailable agent with the same provider id", async () => {
     const sharedSessionId = "shared-acp-native-session";
     const grokPath = `/tmp/grok/${sharedSessionId}/events.jsonl`;
     const opencodePath = `/tmp/opencode/${sharedSessionId}.jsonl`;
     const kimiPath = `/tmp/kimi/${sharedSessionId}.jsonl`;
+    const antigravityPath = join(tmpdir(), "antigravity", `${sharedSessionId}.jsonl`);
+    queryAgentsResult = [makeAgent({
+      id: "owner-antigravity", harness: "antigravity", transport: "antigravity_acp", harnessSessionId: sharedSessionId,
+    })];
     const collidingDiscovery: TailDiscoveryStub = {
       generatedAt: Date.now(),
       processes: [],
@@ -1562,13 +1566,17 @@ describe("loadSessionRefObservePayload", () => {
           mtimeMs: Date.now() + 1,
           size: 100,
         },
+        {
+          source: "antigravity", transcriptPath: antigravityPath, sessionId: sharedSessionId,
+          cwd: "/workspace", project: "workspace", harness: "scout-managed", mtimeMs: Date.now(), size: 150,
+        },
       ],
       totals: {
         total: 0,
         scoutManaged: 0,
         hudsonManaged: 0,
         unattributed: 0,
-        transcripts: 3,
+        transcripts: 4,
       },
     };
     // The cached inventory sees only the wrong-source collision. The exact
@@ -1585,6 +1593,7 @@ describe("loadSessionRefObservePayload", () => {
           ["grok", "grok_acp"],
           ["opencode", "opencode_acp"],
           ["kimi", "kimi_acp"],
+          ["antigravity", "antigravity_acp"],
         ].map(([harness, transport]) => [
           `endpoint-${harness}`,
           {
@@ -1605,6 +1614,7 @@ describe("loadSessionRefObservePayload", () => {
       ["grok", grokPath],
       ["opencode", opencodePath],
       ["kimi", kimiPath],
+      ["antigravity", antigravityPath],
     ]);
     for (const [harness, expectedPath] of expectedPaths) {
       const payload = await loadSessionRefObservePayload(
@@ -1616,6 +1626,14 @@ describe("loadSessionRefObservePayload", () => {
       expect(payload?.historyPath).toBe(expectedPath);
       expect(payload?.data.metadata?.session?.adapterType).toBe(harness);
     }
+
+    // A warm broker inventory already contains the authoritative transcript.
+    // Opening the same request should not start another local discovery.
+    tailDiscoveryResult = collidingDiscovery;
+    localTailDiscoveryCalls = 0;
+    const warm = await loadSessionRefObservePayload(`session:antigravity:${sharedSessionId}`);
+    expect(warm?.historyPath).toBe(antigravityPath);
+    expect(localTailDiscoveryCalls).toBe(0);
   });
 
   test("attaches discovered native history to a broker session ref", async () => {

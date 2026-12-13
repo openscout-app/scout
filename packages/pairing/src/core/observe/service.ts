@@ -2034,6 +2034,7 @@ async function readExactEndpointHistory(
 async function readExactEndpointTail(
   endpoint: AgentEndpoint,
   providerRefs: string[],
+  brokerDiscovery: DiscoverySnapshot | null,
 ): Promise<Awaited<ReturnType<typeof readTailEventsForSession>>> {
   const endpointHarness = canonicalSessionHarness(endpoint.harness);
   const expectedTailSource = endpointHarness === "grok-acp" ? "grok" : endpointHarness;
@@ -2062,8 +2063,12 @@ async function readExactEndpointTail(
     return null;
   };
 
+  if (brokerDiscovery) {
+    const tail = await readFromDiscovery(brokerDiscovery);
+    if (tail) return tail;
+  }
   const discovery = await getTailDiscovery().catch(() => null);
-  if (discovery) {
+  if (discovery && discovery !== brokerDiscovery) {
     const tail = await readFromDiscovery(discovery);
     if (tail) return tail;
   }
@@ -2224,6 +2229,7 @@ async function loadBrokerSessionRefObservePayload(
   refId: string,
   harness: string | null = null,
   brokerContext?: ObserveBrokerContext | null,
+  brokerDiscovery: DiscoverySnapshot | null = null,
 ): Promise<SessionRefObservePayload | null | typeof AMBIGUOUS_BROKER_SESSION_REF> {
   const normalizedRef = normalizeSessionRefId(refId);
   if (!normalizedRef) {
@@ -2333,7 +2339,7 @@ async function loadBrokerSessionRefObservePayload(
     };
   }
 
-  const nativeTail = await readExactEndpointTail(endpoint, providerRefs);
+  const nativeTail = await readExactEndpointTail(endpoint, providerRefs, brokerDiscovery);
   if (nativeTail) {
     const sessionId = nativeTail.transcript.sessionId?.trim() || providerSessionId;
     const current = Date.now() - nativeTail.transcript.mtimeMs <= 5 * 60_000;
@@ -2461,8 +2467,10 @@ export async function loadSessionRefObservePayload(
   // unrelated database row whose opaque provider id happens to collide.
   const matchedAgent = brokerHasPresentationMatch ? undefined : matchingAgents[0];
   if (matchedAgent) {
-    const payload = await loadAgentObservePayload(matchedAgent.id);
-    if (payload) {
+    const payload = await buildAgentObservePayload(matchedAgent, brokerContext);
+    // A synthetic "no trace" row can shadow the exact ACP transcript. Keep
+    // it only if neither an exact endpoint nor a scoped transcript can help.
+    if (payload.source !== "unavailable" || (!brokerSelection && !matchingTranscripts.length)) {
       return {
         kind: "agent",
         refId: normalizedRef,
@@ -2481,6 +2489,7 @@ export async function loadSessionRefObservePayload(
     normalizedRef,
     requestedHarness,
     brokerContext,
+    discovery,
   );
   if (brokerPayload === AMBIGUOUS_BROKER_SESSION_REF) {
     return null;

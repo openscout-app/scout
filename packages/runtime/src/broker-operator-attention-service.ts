@@ -59,6 +59,8 @@ export type NativeQuestionInput = {
 
 /** A harness permission dialog the operator must answer before a flight goes on. */
 export type PermissionRequestInput = {
+  /** The live adapter knows its harness even when the roster endpoint is stale. */
+  agentHarness?: string;
   /** The open question record that holds the request. */
   requestId: string;
   /** The dialog as the harness shows it. Only ever travels sealed. */
@@ -330,6 +332,7 @@ export class BrokerOperatorAttentionService {
       agentName: this.agentName(input.agentId),
       agentId: input.agentId,
       ...this.agentShorthand(input.agentId),
+      ...(input.agentHarness ? { agentHarness: input.agentHarness } : {}),
       project: notificationProjectName(input.projectRoot),
       createdAt: input.createdAt ?? this.now(),
       conversationId: input.conversationId,
