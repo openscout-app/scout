@@ -1,6 +1,19 @@
 import type { ObserveEvent } from "../../shared/api/observe.ts";
 import { canonicalSessionHarness, formatSessionRouteRef, parseSessionRouteRef } from "../../shared/session-route-ref.ts";
 
+/** Preserve file headers before clipping the middle of a Codex tool call.
+ * Ordinary code-mode source and stored intermediate snippets aren't paths. */
+export function mobilePatchPaths(name: string, input: string): string[] {
+  if (name !== "apply_patch" && !(name === "exec" && input.includes("apply_patch("))) return [];
+  const paths = new Set<string>();
+  for (const match of input.matchAll(/^\*\*\* (?:Update|Add|Delete) File: ([^\r\n]+)$/gm)) {
+    const path = match[1]!.trim();
+    if (path && path.length <= 512) paths.add(path);
+    if (paths.size === 8) break;
+  }
+  return [...paths];
+}
+
 /** A provider id is not globally unique. Keep named reads on their harness,
  * even if the requested session has not appeared in discovery yet. */
 export function mobileTranscriptRefs(sessionId: string, harness?: string | null): string[] {

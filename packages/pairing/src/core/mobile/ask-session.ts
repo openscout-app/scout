@@ -1,4 +1,5 @@
-import { scoutSessionReplyTarget, validateScoutSessionReplyResult } from "@openscout/runtime/client";
+import { isSessionReplyHarness, scoutSessionReplyTarget, validateScoutSessionReplyResult } from "@openscout/runtime/client";
+import { sessionAttachmentReference } from "../pairing/runtime/bridge/fileserver.ts";
 // Reply from the phone to a harness session Scout did not start (seen in the
 // transcript tail: session id, harness, cwd). A session open somewhere gets
 // the words where it runs — its Herdr pane, its Orca terminal, its tmux pane, or its terminal tab
@@ -14,6 +15,7 @@ export type MobileAskSessionInput = {
   harness?: string | null;
   cwd?: string | null;
   body: string;
+  attachmentIds?: string[];
   clientMessageId?: string | null;
 };
 
@@ -52,6 +54,7 @@ export type MobileAskSessionDeps = {
 };
 
 const REFUSAL_MESSAGES: Record<string, string> = {
+  attachment_unavailable: "An upload expired or is missing on this host. Check the thread before attaching the file again.",
   empty_body: "Type a reply before sending.",
   request_id_required: "Update the app on this device before sending this reply.",
   session_input_unsupported: "Update Scout on this Mac before sending replies into open sessions.",
@@ -85,12 +88,17 @@ export async function askMobileHarnessSession(
 ): Promise<MobileAskSessionResult> {
   const sessionId = input.sessionId.trim();
   const harness = input.harness?.trim() ?? "";
-  const body = input.body.trim();
-  if (!body) return mobileAskSessionRefusal("empty_body");
+  let body = input.body.trim();
+  if (!body && !input.attachmentIds?.length) return mobileAskSessionRefusal("empty_body");
   if (!sessionId) return mobileAskSessionRefusal("session_unknown");
 
   if (!input.clientMessageId?.trim()) return mobileAskSessionRefusal("request_id_required");
-  if (harness !== "claude" && harness !== "codex") return mobileAskSessionRefusal("session_not_resumable");
+  if (!isSessionReplyHarness(harness)) return mobileAskSessionRefusal("session_not_resumable");
+  if (input.attachmentIds?.length) {
+    const references = input.attachmentIds.map(sessionAttachmentReference);
+    if (references.includes(null)) return mobileAskSessionRefusal("attachment_unavailable");
+    body = [body || "Review the attached files.", "Attached files on this host:", ...references].join("\n");
+  }
 
   // The broker reserves one durable command before typing or resuming.
   const cwd = input.cwd?.trim() || undefined;

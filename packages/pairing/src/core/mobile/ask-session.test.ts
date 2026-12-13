@@ -1,4 +1,8 @@
 import { describe, expect, test } from "bun:test";
+import { rmSync } from "node:fs";
+import { join } from "node:path";
+import { resolveOpenScoutPairingHome } from "@openscout/runtime/config";
+import { storePairingAttachmentBlob } from "../pairing/runtime/bridge/fileserver.ts";
 
 import type { ScoutAskResult } from "../broker/service.ts";
 import { askMobileHarnessSession } from "./ask-session.ts";
@@ -17,6 +21,28 @@ function fakeAsk(result: ScoutAskResult) {
 }
 
 describe("mobile.askSession", () => {
+  test("a file-only Antigravity reply references a live local upload and never sends a partial retry", async () => {
+    const { ask, calls } = fakeAsk({ usedBroker: true, conversationId: "dm", targetSessionId: SOURCE, flight: { id: "f" } as never });
+    const upload = storePairingAttachmentBlob({ data: "aGk=", mediaType: "text/plain", fileName: "notes.txt" }, { port: 1 });
+    const path = join(resolveOpenScoutPairingHome(), "attachments", upload.id);
+    try {
+      const input = { sessionId: SOURCE, harness: "antigravity", clientMessageId: "file-1", body: "", attachmentIds: [upload.id] };
+      const deps = { ask, senderId: "operator" };
+      expect(await askMobileHarnessSession(input, deps)).toMatchObject({ ok: true, sessionId: SOURCE });
+      expect(calls[0]).toMatchObject({ target: { sessionId: SOURCE, harness: "antigravity", forkIfLive: false },
+        sessionDelivery: "in_place_or_resume", clientMessageId: "file-1" });
+      expect(calls[0]!.body).toContain(JSON.stringify({ name: "notes.txt", type: "text/plain", path }));
+      await askMobileHarnessSession(input, deps);
+      expect(calls[1]).toEqual(calls[0]);
+      expect(await askMobileHarnessSession({ ...input, body: "check", attachmentIds: [upload.id, "../missing"] }, deps))
+        .toMatchObject({ ok: false, code: "attachment_unavailable" });
+      expect(calls).toHaveLength(2);
+    } finally {
+      rmSync(path, { force: true });
+      rmSync(path + ".json", { force: true });
+    }
+  });
+
   test("resumes a session nothing holds with an exact-session ask that never forks", async () => {
     const { ask, calls } = fakeAsk({ usedBroker: true, conversationId: "dm.1", messageId: "msg.1", targetSessionId: SOURCE, flight: { id: "flt.1" } as never });
     const result = await askMobileHarnessSession(

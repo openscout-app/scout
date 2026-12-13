@@ -47,6 +47,7 @@ export type OperatorSignalInput = {
 
 /** A native harness session paused on an interactive question for the operator (not a permission request). */
 export type NativeQuestionInput = {
+  agentHarness?: string;
   /** Stable notification item id (e.g. keyed by session + tool call id). */
   itemId: string;
   view: AgentNotificationView;
@@ -372,6 +373,7 @@ export class BrokerOperatorAttentionService {
       agentName: this.agentName(input.agentId),
       agentId: input.agentId,
       ...this.agentShorthand(input.agentId),
+      ...(input.agentHarness ? { agentHarness: input.agentHarness } : {}),
       project: notificationProjectName(input.projectRoot),
       createdAt: input.createdAt ?? this.now(),
       sessionId: input.sessionId,

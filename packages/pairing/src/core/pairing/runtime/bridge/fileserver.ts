@@ -126,6 +126,14 @@ export function storePairingAttachmentBlob(
   };
 }
 
+/** Native session input is text. Only reference a live bridge upload on this host. */
+export function sessionAttachmentReference(id: string): string | null {
+  if (!/^att-[a-f0-9-]{36}$/.test(id)) return null;
+  const entry = resolvePairingAttachment(id, Date.now());
+  if (!entry) return null;
+  return JSON.stringify({ name: entry.fileName, type: entry.mediaType, path: entry.path });
+}
+
 /// Read a hosted blob back as bytes, for a client that cannot follow the URL.
 /// Returns null for an id that never existed, has expired, or whose file is
 /// gone — the caller reports "not found" and never a partial read.

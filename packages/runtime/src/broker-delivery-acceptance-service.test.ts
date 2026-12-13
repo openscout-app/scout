@@ -544,6 +544,20 @@ describe("broker session input receipts", () => {
     } finally { await rm(directory, { recursive: true, force: true }); }
   });
 
+  test("submits an exact Antigravity reply once and replays the receipt", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "scout-session-antigravity-"));
+    try {
+      const submitted: string[] = [];
+      const harness = createHarness({ requestReceipts: new BrokerRequestReceipts(directory),
+        submitSessionInput: async input => { submitted.push(input.harness); return { ok: true, via: "herdr", location: "pane1" }; } });
+      const request: ScoutDeliverRequest = { ...payload, target: { kind: "session_id", sessionId: "native-1", harness: "antigravity" } };
+      for (let i = 0; i < 2; i++) {
+        expect(await harness.service.accept(request)).toMatchObject({ receipt: { inputSubmitted: { harness: "antigravity", sessionId: "native-1" } } });
+      }
+      expect(submitted).toEqual(["antigravity"]);
+    } finally { await rm(directory, { recursive: true, force: true }); }
+  });
+
   test("accepts the attribution and request id the broker router stamps on a reply", async () => {
     const directory = await mkdtemp(join(tmpdir(), "scout-session-attribution-"));
     try {

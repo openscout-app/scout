@@ -4143,6 +4143,7 @@ const nativePermissions = new NativePermissionRequests({
       itemId,
       view,
       agentId: actorId,
+      agentHarness: ask.harness,
       requesterNodeId: nodeId,
       projectRoot: ask.cwd,
       sessionId: ask.sessionId,

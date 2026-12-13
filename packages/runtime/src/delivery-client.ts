@@ -73,21 +73,25 @@ export type ScoutSessionReplyInput = {
   requesterId: string;
   requesterNodeId: string;
   sessionId: string;
-  harness: "claude" | "codex";
+  harness: ScoutSessionInputReceipt["harness"];
   body: string;
   source: string;
 };
 
 /** Native-reply policy, shared by thin app adapters and command preparation. */
-export function scoutSessionReplyTarget(sessionId: string, harness: "claude" | "codex") {
+export function isSessionReplyHarness(value: unknown): value is ScoutSessionInputReceipt["harness"] {
+  return value === "claude" || value === "codex" || value === "antigravity";
+}
+
+export function scoutSessionReplyTarget(sessionId: string, harness: ScoutSessionInputReceipt["harness"]) {
   return { kind: "session_id" as const, sessionId: sessionId.trim(), harness, forkIfLive: harness === "codex" };
 }
 
 /** Prepare plain-text continuation, never a fork or an unreceipted input. */
 export function prepareScoutSessionReply(input: ScoutSessionReplyInput): ScoutDeliverRequest {
   if (!input.clientMessageId?.trim()) throw new Error("request_id_required: session input requires a stable client message id");
-  if (!input.sessionId.trim() || !input.body.trim() || !["claude", "codex"].includes(input.harness)) {
-    throw new Error("session_input_unsupported: requires an exact local Claude or Codex session and non-empty text");
+  if (!input.sessionId.trim() || !input.body.trim() || !isSessionReplyHarness(input.harness)) {
+    throw new Error("session_input_unsupported: requires a supported local session and non-empty text");
   }
   const sessionId = input.sessionId.trim();
   return prepareScoutDelivery({ clientMessageId: input.clientMessageId, command: {
@@ -133,7 +137,7 @@ export async function deliverScoutRequest(broker: ScoutDeliveryBroker, prepared:
   });
   if (prepared.sessionDelivery && result.kind === "delivery") {
     const target = prepared.target;
-    if (target?.kind !== "session_id" || (target.harness !== "claude" && target.harness !== "codex")) {
+    if (target?.kind !== "session_id" || !isSessionReplyHarness(target.harness)) {
       throw new Error("delivery_unconfirmed: broker returned acceptance for an unsupported native target");
     }
     validateScoutSessionReplyResult({ sessionId: target.sessionId, harness: target.harness }, result);
