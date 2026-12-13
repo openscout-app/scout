@@ -684,5 +684,20 @@ describe("installScoutMcpForHosts for Claude Desktop, T3 Code, Cursor, OpenCode,
       run: recordingRunner([]),
     });
     expect(envSharedLines[0]).toContain("profile: full");
+
+    // Explicit --profile overrides an invalid OPENSCOUT_MCP_PROFILE in --shared mode without throwing.
+    const overrideSharedDir = mkdtempSync(join(tmpdir(), "scout-override-shared-"));
+    const overrideSharedLines = await enableSharedScoutMcp({
+      env: { OPENSCOUT_MCP_PROFILE: "invalid" },
+      profile: resolveLocalMcpProfile("full"),
+      hosts: ["codex"],
+      dryRun: true,
+      supportDirectory: overrideSharedDir,
+      instance: { name: "prod", isProd: true },
+      port: 43115,
+      resolveHostPath: () => "/tmp/codex",
+      run: recordingRunner([]),
+    });
+    expect(overrideSharedLines[0]).toContain("profile: full");
   });
 });

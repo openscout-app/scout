@@ -666,7 +666,9 @@ export function installScoutMcpForHosts(input: {
 }): HostInstallOutcome[] {
   const sharedUrl = input.sharedUrl ?? null;
   let launch: ScoutMcpLaunchCommand | null = null;
-  const resolvedExplicitProfile = input.profile ?? selectedLocalMcpProfile(undefined, input.env);
+  const resolvedExplicitProfile = sharedUrl
+    ? input.profile
+    : (input.profile ?? selectedLocalMcpProfile(undefined, input.env));
   const explicitProfileName = resolvedExplicitProfile?.name;
   const codingAgentProfileName = explicitProfileName ?? CODING_AGENT_DEFAULT_PROFILE;
   // Resolved only when a host needs the stdio command, so --shared works without a stable launcher.
@@ -833,6 +835,7 @@ export async function enableSharedScoutMcp(input: {
   }
   const install = () => installScoutMcpForHosts({
     env: input.env,
+    profile: resolvedExplicitProfile,
     hosts: input.hosts,
     force: true,
     dryRun: input.dryRun,
