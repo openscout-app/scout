@@ -1,18 +1,20 @@
 import { isAbsolute, resolve } from "node:path";
-import { requestScoutBrokerJson } from "@openscout/runtime/client";
+import {
+  requestScoutBrokerJson,
+  resolveLocalBrokerSocketPathForBaseUrl,
+} from "@openscout/runtime/broker-api";
+import { isCodingAgentHost } from "@openscout/runtime/coding-agent-host";
 import type { BrokerBriefPayload } from "@openscout/runtime/client";
-import { resolveBrokerSocketPathForBaseUrl } from "@openscout/runtime/daemon";
 import type { ScoutCommandContext } from "../context.ts";
 import { defaultScoutContextDirectory } from "../context.ts";
 import { ScoutCliError } from "../errors.ts";
 import { hasHelpFlagBeforeSeparator } from "../help-flag.ts";
-import { resolveExplicitSessionId } from "../../mcp/providers-service.ts";
-import {
-  resolveScoutBrokerUrl,
-  resolveScoutSenderId,
-} from "../../lib/core/broker/service.ts";
+import { resolveExplicitSessionId } from "../../lib/session-env.ts";
+import { resolveScoutBrokerUrl } from "../../lib/core/broker/url.ts";
+import { resolveScoutSenderId } from "../../lib/core/broker/sender.ts";
 
 export interface ScoutBriefCommandOptions {
+  as?: string;
   budgetMs?: number;
   limit?: number;
   project?: string;
@@ -21,11 +23,12 @@ export interface ScoutBriefCommandOptions {
 
 export function renderBriefCommandHelp(): string {
   return [
-    "Usage: scout brief [--json] [--budget-ms <50..5000>] [--limit <1..50>] [--project <name|path>] [--active]",
+    "Usage: scout brief [--json] [--as <agent>] [--budget-ms <50..5000>] [--limit <1..50>] [--project <name|path>] [--active]",
     "",
     "Cooperative-budgeted, machine-local read snapshot: node, local agents, observed sessions,",
     "caller-owned flights, pure cached provider headroom, and explicit coverage.",
     "",
+    "  --as <agent>      Scope caller-owned flights to this agent id",
     "  --budget-ms <ms>  Cooperative wall-clock budget in milliseconds (50..5000, default 1500)",
     "  --limit <n>       Cap agents, sessions, and flights per section (1..50)",
     "  --project <ref>   Filter sessions by project name or path",
@@ -49,6 +52,14 @@ export function parseBriefCommandOptions(args: string[]): ScoutBriefCommandOptio
   const options: ScoutBriefCommandOptions = {};
   for (let i = 0; i < args.length; i += 1) {
     const token = args[i] ?? "";
+    if (token === "--as" || token.startsWith("--as=")) {
+      if (options.as !== undefined) throw new ScoutCliError("--as may appear only once");
+      const rawValue = token === "--as" ? args[++i] : token.slice("--as=".length);
+      const value = rawValue?.trim() ?? "";
+      if (!value || value.startsWith("-")) throw new ScoutCliError("missing value for --as");
+      options.as = value;
+      continue;
+    }
     if (token === "--active" || token === "--active-only") {
       if (options.activeOnly) throw new ScoutCliError("--active/--active-only may appear only once");
       options.activeOnly = true;
@@ -106,9 +117,19 @@ export function renderScoutBriefText(brief: BrokerBriefPayload & {
   const lines: string[] = [];
   const nodeLabel = brief.node.name || brief.node.hostName || brief.node.id;
   const cov = brief.coverage;
+  const nonOkReasons: string[] = [];
+  if (cov.timedOut.length > 0) nonOkReasons.push(`timed out: ${cov.timedOut.join(", ")}`);
+  const unscopedSections = Object.entries(cov.sections)
+    .filter(([, status]) => status === "unscoped")
+    .map(([name]) => name);
+  if (unscopedSections.length > 0) nonOkReasons.push(`unscoped: ${unscopedSections.join(", ")}`);
+  const unavailableSections = Object.entries(cov.sections)
+    .filter(([, status]) => status === "unavailable")
+    .map(([name]) => name);
+  if (unavailableSections.length > 0) nonOkReasons.push(`unavailable: ${unavailableSections.join(", ")}`);
   const covTag = cov.status === "complete"
     ? `complete in ${cov.elapsedMs}ms`
-    : `partial in ${cov.elapsedMs}ms (timed out: ${cov.timedOut.join(", ") || "none"})`;
+    : `partial in ${cov.elapsedMs}ms${nonOkReasons.length > 0 ? ` (${nonOkReasons.join("; ")})` : ""}`;
   lines.push(`Scout Brief · ${nodeLabel} · ${covTag}`);
   if (brief.whoami) {
     lines.push(`Me: ${brief.whoami.defaultSenderId}${brief.whoami.explicitSessionId ? ` · session ${brief.whoami.explicitSessionId}` : ""}`);
@@ -146,6 +167,8 @@ export function renderScoutBriefText(brief: BrokerBriefPayload & {
         lines.push(`  ${flight.id} · ${flight.state} -> ${flight.targetAgentId}`);
       }
     }
+  } else {
+    lines.push("Flights: unscoped (no session/agent identity bound; pass --as <agent> or set OPENSCOUT_SESSION_ID / OPENSCOUT_AGENT)");
   }
 
   if (brief.quotas.availability === "available" && brief.quotas.windows.length > 0) {
@@ -183,8 +206,17 @@ export async function runBriefCommand(
   const currentDirectory = defaultScoutContextDirectory(context);
   const brokerUrl = (deps.resolveBrokerUrl ?? resolveScoutBrokerUrl)();
   const explicitSessionId = resolveExplicitSessionId(context.env);
-  const explicitAgentId = resolveExplicitBriefAgentId(context.env);
-  const defaultSenderId = await resolveScoutSenderId(null, currentDirectory, context.env);
+  const defaultSenderId = await resolveScoutSenderId(options.as ?? null, currentDirectory, context.env);
+  const interactiveHumanTerminal =
+    !explicitSessionId
+    && !options.as
+    && !resolveExplicitBriefAgentId(context.env)
+    && !isCodingAgentHost(context.env)
+    && Boolean(process.stdin.isTTY || process.stdout.isTTY);
+  const explicitAgentId =
+    options.as
+    ?? resolveExplicitBriefAgentId(context.env)
+    ?? (interactiveHumanTerminal ? defaultSenderId : null);
 
   const params = new URLSearchParams();
   const budgetMs = options.budgetMs ?? 1_500;
@@ -213,7 +245,7 @@ export async function runBriefCommand(
     ? await deps.fetchBrief(brokerUrl, path, signal)
     : await requestScoutBrokerJson<BrokerBriefPayload>(brokerUrl, path, {
         signal,
-        socketPath: resolveBrokerSocketPathForBaseUrl(brokerUrl),
+        socketPath: resolveLocalBrokerSocketPathForBaseUrl(brokerUrl, context.env),
       });
 
   const enriched = {

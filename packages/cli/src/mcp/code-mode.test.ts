@@ -444,8 +444,9 @@ describe("providers and scout_query MCP tools", () => {
       expect(brief.providers).toBeUndefined();
       expect(brief.coverage).toMatchObject({ status: "complete", timedOut: [] });
       const briefText = (zeroArg.content as Array<{ type: string; text: string }>)[0]?.text ?? "";
-      expect(briefText).not.toContain("\n");
-      expect(JSON.parse(briefText).schema).toBe("scout.query-brief/v1");
+      expect(briefText).toContain("Scout Brief · complete");
+      expect(briefText).toContain("Me: test-agent");
+      expect(briefText.trim().startsWith("{")).toBe(false);
 
       const both = await harness.client.callTool({
         name: "scout_query",
@@ -2664,6 +2665,30 @@ describe("providers and scout_query MCP tools", () => {
       else process.env.OPENSCOUT_CONTROL_HOME = prevControlHomeForAbort;
       if (prevSupportDirForAbort === undefined) delete process.env.OPENSCOUT_SUPPORT_DIRECTORY;
       else process.env.OPENSCOUT_SUPPORT_DIRECTORY = prevSupportDirForAbort;
+    }
+
+    // 12. Unbound zero-arg scout_query({}) MUST mark flights "unscoped" (coverage "partial")
+    // and emit compact human/LLM-readable text in content (never raw JSON blobs).
+    const unscopedHarness = await connectTestServer({
+      profile: "lean",
+      sessionId: null,
+      agentEnv: null,
+      senderId: "unbound-caller",
+    });
+    try {
+      const unscopedRes = await unscopedHarness.client.callTool({ name: "scout_query", arguments: {} });
+      expect(unscopedRes.isError).not.toBe(true);
+      const unscopedBrief = unscopedRes.structuredContent as Record<string, any>;
+      expect(unscopedBrief.flights.ownerScope).toBe("unavailable");
+      expect(unscopedBrief.coverage.sections.flights).toBe("unscoped");
+      expect(unscopedBrief.coverage.status).toBe("partial");
+      const text = (unscopedRes.content as Array<{ type: string; text: string }>)[0]?.text ?? "";
+      expect(text.trim().startsWith("{")).toBe(false);
+      expect(text).toContain("Scout Brief · partial");
+      expect(text).toContain("unscoped: flights");
+      expect(text).toContain("Flights: unscoped");
+    } finally {
+      await unscopedHarness.close();
     }
   });
 });

@@ -1,6 +1,9 @@
 import { existsSync } from "node:fs";
 import { request as httpRequest } from "node:http";
-import { readOpenScoutInstanceLedger, resolveOpenScoutInstanceName } from "./instance.js";
+import { join } from "node:path";
+import { deriveOpenScoutInstanceLayout, readOpenScoutInstanceLedger, resolveOpenScoutInstanceName } from "./instance.js";
+import { resolveBrokerControlUrl } from "./local-config.js";
+import { resolveOpenScoutSupportPaths } from "./support-paths.js";
 import { OPERATOR_ATTRIBUTION_HANDOFF_ENV, readLocalAdminKey, signLocalAdminRequest } from "./mesh-access-local-auth.js";
 
 import type {
@@ -1520,4 +1523,34 @@ export async function maybePostJsonToActiveScoutBrokerService<T>(
   }
 
   return unhandled();
+}
+
+function normalizeLocalBrokerUrl(value: string): string {
+  try {
+    return new URL(value).toString();
+  } catch {
+    return value.trim();
+  }
+}
+
+/**
+ * Fast, zero-daemon-import UDS socket path lookup for same-machine broker calls.
+ * Matches the local control URL without loading SQLite, Drizzle, or probing `which`/`tailscale`.
+ */
+export function resolveLocalBrokerSocketPathForBaseUrl(
+  baseUrl: string,
+  env: NodeJS.ProcessEnv = process.env,
+): string | null {
+  const normalized = normalizeLocalBrokerUrl(baseUrl);
+  const controlUrl = resolveBrokerControlUrl();
+  if (normalized !== normalizeLocalBrokerUrl(controlUrl)) {
+    return null;
+  }
+  const explicitSocket = env.OPENSCOUT_BROKER_SOCKET_PATH?.trim();
+  if (explicitSocket) return explicitSocket;
+  const supportDirectory = env.OPENSCOUT_SUPPORT_DIRECTORY?.trim() || resolveOpenScoutSupportPaths().supportDirectory;
+  if (env.OPENSCOUT_SUPPORT_DIRECTORY?.trim() && /^\/(?:private\/)?tmp\//.test(supportDirectory)) {
+    return join(supportDirectory, "runtime", "broker.sock");
+  }
+  return deriveOpenScoutInstanceLayout({ env }).brokerSocketPath;
 }

@@ -11,12 +11,15 @@ const BROKER_BRIEF_SCHEMA = "scout.brief/v1" as const;
 
 describe("scout brief command", () => {
   test("parses valid flags and rejects invalid values", () => {
-    expect(parseBriefCommandOptions(["--budget-ms", "800", "--limit=5", "--project", "scout", "--active"])).toEqual({
+    expect(parseBriefCommandOptions(["--as", "codex", "--budget-ms", "800", "--limit=5", "--project", "scout", "--active"])).toEqual({
+      as: "codex",
       budgetMs: 800,
       limit: 5,
       project: "scout",
       activeOnly: true,
     });
+    expect(() => parseBriefCommandOptions(["--as", "--bogus"])).toThrow(/missing value/u);
+    expect(() => parseBriefCommandOptions(["--as", "a", "--as", "b"])).toThrow(/only once/u);
     expect(() => parseBriefCommandOptions(["--budget-ms", "10"])).toThrow(/50 and 5000/u);
     expect(() => parseBriefCommandOptions(["--limit", "0"])).toThrow(/1 and 50/u);
     expect(() => parseBriefCommandOptions(["--limit", "5", "--limit", "6"])).toThrow(/only once/u);

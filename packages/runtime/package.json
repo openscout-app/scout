@@ -139,6 +139,12 @@
       "import": "./dist/terminal-environment.js",
       "default": "./dist/terminal-environment.js"
     },
+    "./coding-agent-host": {
+      "bun": "./src/coding-agent-host.ts",
+      "types": "./dist/coding-agent-host.d.ts",
+      "import": "./dist/coding-agent-host.js",
+      "default": "./dist/coding-agent-host.js"
+    },
     "./agent-workspace": {
       "bun": "./src/agent-workspace.ts",
       "types": "./dist/agent-workspace.d.ts",

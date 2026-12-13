@@ -2,6 +2,7 @@ import { requestScoutBrokerJson } from "@openscout/runtime/client";
 import { resolveScoutBrokerUrl } from "../../lib/core/broker/service.ts";
 import { readFileSync } from "node:fs";
 import { parseArgs } from "node:util";
+import { meshBridgeTokenFilePath } from "../../mcp/mesh-bridge.ts";
 import {
   A2A_ADMIN_INVITES_PATH,
   A2A_ADMIN_REVOCATIONS_PATH,
@@ -156,23 +157,23 @@ async function resolveControlPlane(
   explicitOrigin?: string,
   hintOptions: { localOnly?: boolean; dryRun?: boolean } = {},
 ): Promise<{ origin: string; token: string }> {
+  const supportDirectory = deps.storeOptions?.supportDirectory
+    ?? resolveOpenScoutSupportPaths().supportDirectory;
   const credential = deps.hostCredential
     ? await deps.hostCredential()
-    : await meshBridgeCredentialSource({
-      supportDirectory: deps.storeOptions?.supportDirectory
-        ?? resolveOpenScoutSupportPaths().supportDirectory,
-    })();
+    : await meshBridgeCredentialSource({ supportDirectory })();
   if (!credential?.token?.trim()) {
     const alternatives: string[] = [];
     if (hintOptions.localOnly) alternatives.push("`--local-only`");
     if (hintOptions.dryRun) alternatives.push("`--dry-run`");
     const suffix = alternatives.length > 0 ? ` (or pass ${alternatives.join(" / ")})` : "";
     const platform = deps.platform ?? process.platform;
+    const tokenFilePath = meshBridgeTokenFilePath(supportDirectory);
     const setupStep = platform === "darwin"
       ? "Run `scout mesh bridge connect` first"
       : platform === "linux"
-        ? "On Linux, configure a mode-0600 bridge token file (see `scout mesh bridge --help`) first"
-        : "Configure a mode-0600 bridge token file (see `scout mesh bridge --help`) first";
+        ? `On Linux, write the host bridge credential (relay infra token) to a mode-0600 bridge token file at ${tokenFilePath} (see \`scout mesh bridge --help\`) first`
+        : `Write the host bridge credential (relay infra token) to a mode-0600 bridge token file at ${tokenFilePath} (see \`scout mesh bridge --help\`) first`;
     throw new ScoutCliError(
       `No approved host bridge credential found. ${setupStep}${suffix}.`,
     );

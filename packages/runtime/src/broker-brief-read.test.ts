@@ -165,7 +165,8 @@ describe("createBrokerBriefRead", () => {
     expect(body.agents.candidates.map((a) => a.agentId)).toEqual(["agent-local-active"]);
     expect(body.flights.ownerScope).toBe("unavailable");
     expect(body.flights.flights).toEqual([]);
-    expect(body.coverage.status).toBe("complete");
+    expect(body.coverage.sections.flights).toBe("unscoped");
+    expect(body.coverage.status).toBe("partial");
     expect(body.coverage.timedOut).toEqual([]);
 
     // Metadata-only sessions: never leak title, headline, or cwd.
@@ -183,6 +184,8 @@ describe("createBrokerBriefRead", () => {
     const scopedBody = scoped.body as BrokerBriefPayload;
     expect(scopedBody.flights.ownerScope).toBe("session");
     expect(scopedBody.flights.ownerId).toBe("sess-a");
+    expect(scopedBody.coverage.sections.flights).toBe("ok");
+    expect(scopedBody.coverage.status).toBe("complete");
     expect(scopedBody.flights.flights.map((f) => f.id)).toEqual(["flt-mine"]);
     expect(scopedBody.flights.flights[0]!.labels).toEqual(["visible"]);
     expect(JSON.stringify(scopedBody.flights)).not.toContain("SECRET OUTPUT");
