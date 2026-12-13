@@ -333,9 +333,9 @@ export type ContinuationAuditEntry = {
   choiceLabels?: Record<string, string>;
   /** The surface that answered: ios, mac-companion, web, cli or watcher. */
   via?: string;
-  /** The rule that decided, exactly as written, or `mode:auto` / `mode:default`. */
+  /** The rule, mode, operator answer or explicit absence of a verdict. */
   rule?: string;
-  /** allow, ask, deny, or mode. */
+  /** allow, ask, deny, mode, operator or unassessed. */
   list?: string;
   /** Where the rule is defined: `policy` or `project:<path>`. */
   ruleScope?: string;

@@ -354,7 +354,7 @@ export function decidePermissionSupervisor(
       act: "continue", level: grant.level, reason: `${turbo ? "turbo" : grant.level} continues ${risk}`, risk, grant: grant.source,
     });
     const stops = (risk: ContinuationRisk) => notify(`${turbo ? "turbo" : grant.level} does not auto-continue ${risk}`, risk);
-    if (codex && "invalid" in codex) return notify("unparsed Codex command");
+    if (codex && "invalid" in codex) return notify(codex.reason ?? "unparsed Codex command");
     if (codex && !codex.cwd) return notify("command has no working directory");
     if (!turbo && commandCwd !== undefined && !withinProject(prompt.projectRoot, commandCwd)) {
       return notify("command leaves the granted project");
@@ -652,13 +652,22 @@ function withinProject(projectRoot: string, cwd: string): boolean {
   return rel === "" || (!rel.startsWith(`..${sep}`) && rel !== ".." && !isAbsolute(rel));
 }
 
-function codexCommand(text: string): { command: string; cwd?: string } | { invalid: true } | undefined {
+const CODEX_COMMAND_LIMIT = 500;
+
+function codexCommand(text: string): { command: string; cwd?: string } | { invalid: true; reason?: string } | undefined {
   let value: unknown;
   try { value = JSON.parse(text); } catch { return undefined; }
   if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
   const request = value as Record<string, unknown>;
   if (request.method !== "item/commandExecution/requestApproval") return undefined;
-  if (typeof request.command !== "string" || !request.command.trim() || request.command.length > 500) return { invalid: true };
+  if (typeof request.command !== "string" || !request.command.trim()) return { invalid: true };
   if (request.cwd !== undefined && typeof request.cwd !== "string") return { invalid: true };
+  if (request.command.length > CODEX_COMMAND_LIMIT) {
+    // Explain the hold without making a truncated command eligible for evaluation or logging.
+    return {
+      invalid: true,
+      reason: `Codex sent a ${request.command.length}-character command. Automatic approval checks commands up to ${CODEX_COMMAND_LIMIT} characters.`,
+    };
+  }
   return { command: request.command, ...(typeof request.cwd === "string" ? { cwd: request.cwd } : {}) };
 }
