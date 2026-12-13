@@ -397,3 +397,55 @@ test("old open and answered questions survive the rolling conversation snapshot"
   const selected = queryRuntimeRegistrySnapshot(snapshot, { since: 10 * DAY_MS, scope: "conversations" });
   expect(Object.keys(selected.collaborationRecords).sort()).toEqual(["answered", "open"]);
 });
+
+test("scope=identity excludes stale and retired agents and their ghost actors while preserving current agents and non-agent actors", () => {
+  const activeAgent = agent("active-agent");
+  const staleAgent = { ...agent("stale-agent"), metadata: { staleLocalRegistration: true } };
+  const retiredAgent = { ...agent("retired-agent"), metadata: { retiredFromFleet: true } };
+  const human = actor("operator");
+  const snapshot = createRuntimeRegistrySnapshot({
+    actors: {
+      operator: human,
+      "active-agent": activeAgent,
+      "stale-agent": staleAgent,
+      "retired-agent": retiredAgent,
+    },
+    agents: {
+      "active-agent": activeAgent,
+      "stale-agent": staleAgent,
+      "retired-agent": retiredAgent,
+    },
+  });
+  const identity = queryRuntimeRegistrySnapshot(snapshot, { scope: "identity" });
+  expect(Object.keys(identity.agents)).toEqual(["active-agent"]);
+  expect(Object.keys(identity.actors).sort()).toEqual(["active-agent", "operator"]);
+});
+
+test("conversations carrying top-level createdAt older than since are excluded when idle", () => {
+  const snapshot = createRuntimeRegistrySnapshot({
+    conversations: {
+      old: {
+        id: "old",
+        kind: "direct",
+        title: "Old DM",
+        visibility: "private",
+        shareMode: "local",
+        authorityNodeId: "node-1",
+        participantIds: ["operator"],
+        createdAt: 100,
+      },
+      fresh: {
+        id: "fresh",
+        kind: "direct",
+        title: "Fresh DM",
+        visibility: "private",
+        shareMode: "local",
+        authorityNodeId: "node-1",
+        participantIds: ["operator"],
+        createdAt: 5_000,
+      },
+    },
+  });
+  const selected = queryRuntimeRegistrySnapshot(snapshot, { since: 1_000, scope: "conversations" });
+  expect(Object.keys(selected.conversations)).toEqual(["fresh"]);
+});

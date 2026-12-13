@@ -1,5 +1,7 @@
 import { open } from "node:fs/promises";
 import { StringDecoder } from "node:string_decoder";
+import { resolveBillingMode } from "@openscout/agent-sessions/protocol/cost";
+import type { BudgetBillingMode } from "@openscout/protocol";
 import { redactSecrets } from "@openscout/agent-sessions/secret-redaction";
 
 import { parsedEventsToArray, type AnyTranscriptSource as TranscriptSource, type DiscoveredTranscript, type TailContext, type TailEvent } from "./types.js";
@@ -15,7 +17,7 @@ export type TailSessionTokenTotals = {
   output: number;
   cacheRead: number;
   cacheWrite: number;
-  /** Codex only: reasoning output, already included in `output`. */
+  /** Reasoning output, already included in `output`. */
   reasoningOutput?: number;
 };
 
@@ -28,6 +30,7 @@ export type TailSessionLastTurn = {
 };
 
 export type TailSessionUsage = {
+  billingMode?: BudgetBillingMode;
   sessionId: string;
   source: string;
   transcriptPath: string;
@@ -93,6 +96,7 @@ type ScanState = {
   decoder: StringDecoder;
   totals: Totals;
   sawTokens: boolean;
+  billingMode?: BudgetBillingMode;
   /** Claude repeats one message's usage on every content block; count each id once. */
   claudePending: { id: string; input: number; output: number; cacheRead: number; cacheWrite: number } | null;
   model: string | null;
@@ -158,15 +162,31 @@ function commitClaudePending(state: ScanState): void {
   state.claudePending = null;
 }
 
+// Keep only the normalized mode, never raw sign-in or quota metadata.
+function observeBilling(state: ScanState, entry: Record<string, unknown>, usage?: Record<string, unknown> | null): void {
+  const mode = usage?.billingMode ?? entry.billingMode;
+  const plan = usage?.planType ?? entry.planType ?? entry.plan_type;
+  const auth = entry.authMethodId ?? entry.apiKeySource ?? entry.authMode;
+  const resolved = resolveBillingMode({
+    billingMode: mode === "api" || mode === "subscription" || mode === "unknown" ? mode : undefined,
+    provider: typeof entry.provider === "string" ? entry.provider : undefined,
+    authMethod: typeof auth === "string" ? auth : undefined,
+    usage: { planType: typeof plan === "string" ? plan : undefined },
+  });
+  if (resolved !== "unknown" || mode === "unknown") state.billingMode = resolved;
+}
+
 function applyClaudeLine(state: ScanState, line: string): void {
-  if (!line.includes("\"usage\"") && !line.includes("\"model\"")) return;
+  if (!line.includes("\"usage\"") && !line.includes("\"model\"") && !line.includes("\"apiKeySource\"")) return;
   const entry = parseJson(line);
+  if (entry?.subtype === "init") observeBilling(state, entry);
   const message = record(entry?.message);
   if (!message || message.role !== "assistant") return;
   const model = typeof message.model === "string" ? message.model.trim() : "";
   if (model && model !== "<synthetic>") state.model = model;
   const usage = record(message.usage);
   if (!usage) return;
+  observeBilling(state, message, usage);
   const id = typeof message.id === "string" && message.id ? message.id : null;
   const next = {
     id: id ?? `line:${state.offset}`,
@@ -191,16 +211,18 @@ function applyCodexLine(state: ScanState, line: string): void {
   if (!line.includes("\"token_count\"")) return;
   const payload = record(parseJson(line)?.payload);
   if (payload?.type !== "token_count") return;
+  observeBilling(state, record(payload.rate_limits) ?? payload);
   const total = record(record(payload.info)?.total_token_usage);
   if (!total) return;
   // total_token_usage is already cumulative for the session; the newest wins.
   const input = num(total.input_tokens);
   const cacheRead = num(total.cached_input_tokens);
+  const cacheWrite = num(total.cache_write_input_tokens ?? total.cache_creation_input_tokens);
   state.totals = {
-    input: Math.max(0, input - cacheRead),
+    input: Math.max(0, input - cacheRead - cacheWrite),
     output: num(total.output_tokens),
     cacheRead,
-    cacheWrite: num(total.cache_write_input_tokens),
+    cacheWrite,
     reasoningOutput: num(total.reasoning_output_tokens),
   };
   state.sawTokens = true;
@@ -214,6 +236,8 @@ function applyPiLine(state: ScanState, line: string): void {
   if (model) state.model = model;
   const usage = record(message.usage);
   if (!usage) return;
+  observeBilling(state, message, usage);
+  state.totals.reasoningOutput += num(usage.reasoningOutputTokens);
   state.totals.input += num(usage.input);
   state.totals.output += num(usage.output);
   state.totals.cacheRead += num(usage.cacheRead);
@@ -227,10 +251,14 @@ function applyAntigravityLine(state: ScanState, line: string): void {
   if (!entry || entry.type !== "PLANNER_RESPONSE") return;
   const model = typeof entry.model === "string" ? entry.model.trim() : "";
   if (model) state.model = model;
+  observeBilling(state, entry);
   const input = num(entry.input_tokens);
   const output = num(entry.output_tokens);
   const cacheRead = num(entry.cache_read_tokens);
-  if (input > 0 || output > 0 || cacheRead > 0) {
+  const cacheWrite = num(entry.cache_write_tokens);
+  if (input > 0 || output > 0 || cacheRead > 0 || cacheWrite > 0) {
+    state.totals.cacheWrite += cacheWrite;
+    state.totals.reasoningOutput += num(entry.reasoning_output_tokens);
     state.totals.input += input;
     state.totals.output += output;
     state.totals.cacheRead += cacheRead;
@@ -391,6 +419,7 @@ function usageFromState(state: ScanState, transcript: DiscoveredTranscript): Tai
     source: transcript.source,
     transcriptPath: transcript.transcriptPath,
     model: state.model,
+    billingMode: state.billingMode,
     tokens: state.sawTokens
       ? {
         input: totals.input,

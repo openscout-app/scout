@@ -1,3 +1,5 @@
+import { WorkerSQLiteProjection } from "./sqlite-projection-worker.js";
+import { FileBackedBrokerJournal } from "./broker-journal.js";
 import { OperatorHubStore } from "./operator-hub.js";
 
 import { realpathSync } from "node:fs";
@@ -287,6 +289,83 @@ async function requestRouter(
 }
 
 describe("createBrokerHttpRouter", () => {
+  test("meters API calls atomically and rolls up deduplicated usage independently of list limits", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "broker-budget-"));
+    const journalPath = join(dir, "journal.jsonl");
+    const journal = new FileBackedBrokerJournal(journalPath);
+    await journal.load();
+    const store = new WorkerSQLiteProjection(join(dir, "runtime.sqlite"), journalPath, journal);
+    try {
+      await store.warm();
+      const harness = createHarness();
+      harness.deps.brokerService.budget = async query => store.budget(query);
+      const post = (body: unknown) => requestRouter(harness, "POST", "/v1/budget/usage", { body });
+      const get = (query: string) => requestRouter(harness, "GET", "/v1/budget/" + query);
+      const voice = {
+        scope: "harness_execution", source: "provider_session_snapshot", dedupKey: "voice:s1", sessionId: "s1",
+        harness: "pi", model: "gpt-6-luna", occurredAt: 1000, inputTokens: 1000000, outputTokens: 200000,
+        cacheReadInputTokens: 200, cacheCreationInputTokens: 10, reasoningOutputTokens: 300,
+        flightId: "f", invocationId: "i", workId: "w", agentId: "a", billingMode: "subscription",
+      };
+      const bot = {
+        scope: "protocol_overhead", source: "provider_exact", dedupKey: "bot:s1:1", sessionId: "s1",
+        harness: "scoutbot", model: "gpt-6.3-astra", occurredAt: 2000, totalTokens: 20, billedUsd: 0.03,
+      };
+      expect((await post([voice, { ...bot, totalTokens: -1 }])).response.status).toBe(400);
+      expect((await get("summary")).body).toMatchObject({ eventCount: 0, estimatedUsd: null, billedUsd: null });
+      expect((await post([voice, bot])).body).toEqual({ ok: true, accepted: 2 });
+      expect((await post({ ...bot, totalTokens: undefined })).response.status).toBe(200);
+      expect((await post(bot)).response.status).toBe(200);
+      expect((await post({ ...voice, occurredAt: 500, inputTokens: 2000000 })).response.status).toBe(200);
+      expect((await post({ ...voice, inputTokens: 500, occurredAt: 3000 })).response.status).toBe(200);
+      expect((await get("usage?sessionId=s1&limit=1")).body).toMatchObject({ usage: [bot] });
+      expect((await get("usage?workId=w&agentId=a&flightId=f&invocationId=i&scope=harness_execution&since=1000&until=1000")).body)
+        .toMatchObject({ usage: [{ inputTokens: 1000000, provider: "openai", billedUsd: 0 }] });
+      const summary = (await get("summary?sessionId=s1")).body;
+      expect((await get("sessions/s1")).body).toEqual(summary);
+      expect((await get("sessions/s1?sessionId=s2")).response.status).toBe(400);
+      expect(summary).toEqual({
+        unpricedEventCount: 1,
+        byBillingMode: {
+          subscription: {
+            eventCount: 1, unpricedEventCount: 0, inputTokens: 1000000, outputTokens: 200000,
+            totalTokens: 1200000, reasoningOutputTokens: 300, cacheRead: 200, cacheWrite: 10,
+            estimatedUsd: expect.closeTo(0.2, 8), billedUsd: 0,
+          },
+          api: expect.objectContaining({ eventCount: 1, totalTokens: 20, billedUsd: 0.03, estimatedUsd: null }),
+          unknown: expect.objectContaining({ eventCount: 0, totalTokens: 0, billedUsd: null, estimatedUsd: null }),
+        },
+        inputTokens: 1000000, outputTokens: 200000, totalTokens: 1200020, reasoningOutputTokens: 300,
+        cacheRead: 200, cacheWrite: 10, estimatedUsd: expect.closeTo(0.2, 8), billedUsd: 0.03, eventCount: 2,
+        models: ["gpt-6-luna", "gpt-6.3-astra"], billingModes: ["api", "subscription"],
+        sources: ["provider_exact", "provider_session_snapshot"], firstOccurredAt: 1000, lastOccurredAt: 2000,
+      });
+      expect((await get("summary?since=2000")).body).toMatchObject({ estimatedUsd: null, billedUsd: 0.03 });
+      const unpriced = {
+        ...voice, dedupKey: "no-card", sessionId: "s/2", model: "gpt-6.3-astra", estimatedUsd: null,
+      };
+      expect((await post({ ...unpriced, billedUsd: 0 })).response.status).toBe(200);
+      await post({ ...unpriced, billingMode: undefined });
+      expect((await get("usage?sessionId=s%2F2")).body).toMatchObject({
+        usage: [{ ...unpriced, billedUsd: 0, totalTokens: 1200000 }],
+      });
+      expect((await get("sessions/s%2F2")).body).toMatchObject({
+        eventCount: 1, estimatedUsd: null, billedUsd: 0,
+        byBillingMode: { subscription: { unpricedEventCount: 1, totalTokens: 1200000, billedUsd: 0, estimatedUsd: null } },
+      });
+      await post({ ...bot, dedupKey: "uncertain", billingMode: "unknown", billedUsd: null });
+      expect((await get("summary?sessionId=s1")).body).toMatchObject({
+        eventCount: 3, totalTokens: 1200040, billedUsd: 0.03, billingModes: ["api", "subscription", "unknown"],
+        byBillingMode: { unknown: { eventCount: 1, totalTokens: 20, billedUsd: null } },
+      });
+      expect((await get("usage?limit=0")).response.status).toBe(400);
+      expect((await post({ ...voice, billedUsd: 1 })).response.status).toBe(400);
+    } finally {
+      store.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   test("node-state forwards optional projectRoot/agentId filters and preserves unfiltered GET", async () => {
     const harness = createHarness();
     const queries: unknown[] = [];
@@ -857,6 +936,62 @@ describe("createBrokerHttpRouter", () => {
     expect(result.response.status).toBe(200);
     expect(queries).toEqual([{ limit: 160 }]);
     expect(result.body).toMatchObject({ projectionId: "projection-1", sequence: 7 });
+  });
+
+  test("serves lightweight /v1/conversations and /v1/conversations/:id locally and refuses remote callers", async () => {
+    const channel = {
+      id: "chn-1",
+      kind: "channel" as const,
+      title: "general",
+      visibility: "workspace" as const,
+      shareMode: "local" as const,
+      authorityNodeId: "node-local",
+      participantIds: ["operator"],
+    };
+    const dm = {
+      id: "dm-1",
+      kind: "direct" as const,
+      title: "DM",
+      visibility: "private" as const,
+      shareMode: "local" as const,
+      authorityNodeId: "node-local",
+      participantIds: ["operator", "agent-1"],
+    };
+    const harness = createHarness({
+      brokerService: {
+        ...createHarness().deps.brokerService,
+        readConversations: async (query) => ({
+          conversations: query?.kind === "channel" ? { "chn-1": channel } : { "chn-1": channel, "dm-1": dm },
+          ...(query?.includeReadCursors ? { readCursors: { "operator:chn-1": { actorId: "operator", conversationId: "chn-1", lastReadSeq: 5, updatedAt: 100 } } } : {}),
+        }),
+        readConversationById: async (id) => (id === "chn-1" ? channel : null),
+      },
+    });
+
+    const list = await requestRouter(harness, "GET", "/v1/conversations?kind=channel&includeReadCursors=1");
+    expect(list.response.status).toBe(200);
+    expect(list.body).toEqual({
+      conversations: { "chn-1": channel },
+      readCursors: { "operator:chn-1": { actorId: "operator", conversationId: "chn-1", lastReadSeq: 5, updatedAt: 100 } },
+    });
+
+    const one = await requestRouter(harness, "GET", "/v1/conversations/chn-1");
+    expect(one.response.status).toBe(200);
+    expect(one.body).toEqual({ conversation: channel });
+
+    const missing = await requestRouter(harness, "GET", "/v1/conversations/does-not-exist");
+    expect(missing.response.status).toBe(404);
+
+    // Inherited Object.prototype keys must return 404, never resolve prototype values.
+    const protoKey = await requestRouter(createHarness(), "GET", "/v1/conversations/constructor");
+    expect(protoKey.response.status).toBe(404);
+    const toStringKey = await requestRouter(createHarness(), "GET", "/v1/conversations/toString");
+    expect(toStringKey.response.status).toBe(404);
+
+    const remoteList = await requestRouter(harness, "GET", "/v1/conversations", { transportContext: { transport: "remote" } as never });
+    expect(remoteList.response.status).toBe(403);
+    const remoteOne = await requestRouter(harness, "GET", "/v1/conversations/chn-1", { transportContext: { transport: "remote" } as never });
+    expect(remoteOne.response.status).toBe(403);
   });
 
   test("forwards scoped alias writes to the authoritative broker without touching the local store", async () => {

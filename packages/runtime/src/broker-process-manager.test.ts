@@ -736,7 +736,9 @@ describe("tmp support directory handling", () => {
   });
 
   test("a non-prod instance derives its own label, socket and control home", async () => {
+    const home = mkdtempSync(join(tmpdir(), "scout-broker-instance-"));
     await withEnv({
+      HOME: home,
       OPENSCOUT_INSTANCE: "dev",
       OPENSCOUT_SUPPORT_DIRECTORY: undefined,
       OPENSCOUT_CONTROL_HOME: undefined,
@@ -745,7 +747,7 @@ describe("tmp support directory handling", () => {
       OPENSCOUT_BROKER_SERVICE_LABEL: undefined,
     }, () => {
       const serviceConfig = resolveBrokerServiceConfig();
-      const root = join(homedir(), ".openscout", "instances", "dev");
+      const root = join(home, ".openscout", "instances", "dev");
       expect(serviceConfig.label).toBe("app.openscout.dev");
       expect(serviceConfig.supportDirectory).toBe(join(root, "support"));
       expect(serviceConfig.controlHome).toBe(join(root, "control-plane"));

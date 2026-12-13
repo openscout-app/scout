@@ -1,3 +1,4 @@
+import { budgetRead, budgetWrite, type BudgetQuery } from "./broker-budget.js";
 import { existsSync } from "node:fs";
 import { request as httpRequest } from "node:http";
 import { join } from "node:path";
@@ -209,7 +210,18 @@ export type ScoutBrokerCapabilityAvailabilityQuery = {
   force?: boolean;
 };
 
+export type ScoutBrokerConversationsQuery = {
+  kind?: string;
+  includeReadCursors?: boolean;
+};
+
+export type ScoutBrokerConversationsResponse = {
+  conversations: Record<string, ConversationDefinition>;
+  readCursors?: Record<string, RuntimeRegistrySnapshot["readCursors"][string]>;
+};
+
 export type ActiveScoutBrokerService = {
+  budget?: (query: BudgetQuery) => Promise<unknown>;
   /** Local assistant answerer leases; never included in snapshots. */
   assistantClaims?: import("./broker-assistant-claims.js").BrokerAssistantClaims;
   baseUrl: string;
@@ -222,6 +234,8 @@ export type ActiveScoutBrokerService = {
   readSnapshot: (query?: RuntimeRegistrySnapshotQuery) => Promise<RuntimeRegistrySnapshot>;
   readNotificationRouting?: () => Promise<RuntimeNotificationRoutingSnapshot>;
   withSnapshot?: <T>(query:RuntimeRegistrySnapshotQuery,consume:(snapshot:RuntimeRegistrySnapshot)=>Promise<T>,options?:{signal?:AbortSignal})=>Promise<T>;
+  readConversations?: (query?: ScoutBrokerConversationsQuery) => Promise<ScoutBrokerConversationsResponse>;
+  readConversationById?: (id: string) => Promise<ConversationDefinition | null>;
   readConversationProjection?: (
     query: ScoutBrokerConversationProjectionQuery,
   ) => Promise<ConversationProjectionSnapshot | null>;
@@ -1226,6 +1240,11 @@ export async function maybeReadJsonFromActiveScoutBrokerService<T>(
 
   const url = new URL(path, normalizeBaseUrl(baseUrl));
 
+  const budgetSession = url.pathname.match(/^\/v1\/budget\/sessions\/([^/]+)$/);
+  if (service.budget && (budgetSession || url.pathname === "/v1/budget/usage" || url.pathname === "/v1/budget/summary")) {
+    return handled(await service.budget(budgetRead(url, budgetSession?.[1])) as T);
+  }
+
   if (url.pathname === "/health") {
     return handled(await service.readHealth() as T);
   }
@@ -1254,6 +1273,24 @@ export async function maybeReadJsonFromActiveScoutBrokerService<T>(
   if (url.pathname === "/v1/notification-routing") {
     if (!service.readNotificationRouting) return unhandled();
     return handled(await service.readNotificationRouting() as T);
+  }
+
+  if (url.pathname === "/v1/conversations") {
+    if (!service.readConversations) return unhandled();
+    return handled(await service.readConversations({
+      kind: trimOrUndefined(url.searchParams.get("kind")),
+      includeReadCursors: parseBoolean(url.searchParams.get("includeReadCursors")),
+    }) as T);
+  }
+
+  const conversationReadMatch = url.pathname.match(/^\/v1\/conversations\/([^/]+)$/);
+  if (conversationReadMatch) {
+    if (!service.readConversationById) return unhandled();
+    const id = decodeURIComponent(conversationReadMatch[1]!);
+    if (!id || id.length > 1024) throw new TypeError("invalid conversation id");
+    const conversation = await service.readConversationById(id);
+    if (!conversation) throw new Error(`HTTP 404: conversation_not_found`);
+    return handled({ conversation } as T);
   }
 
   if (url.pathname === "/v1/conversation-projection") {
@@ -1415,6 +1452,10 @@ export async function maybePostJsonToActiveScoutBrokerService<T>(
   }
 
   const url = new URL(path, normalizeBaseUrl(baseUrl));
+
+  if (service.budget && url.pathname === "/v1/budget/usage") {
+    return handled(await service.budget(budgetWrite(body)) as T);
+  }
 
   if (url.pathname === "/v1/commands") {
     return handled(await service.executeCommand(body as ControlCommand) as T);

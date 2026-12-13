@@ -9,6 +9,8 @@ export interface VercelBoardFollowerDeps {
   transport: VercelBoardTransport;
   store: VercelBoardStore;
   mirror: VercelBoardMirror;
+  /** Resolve routing preferences before publishing a live batch. */
+  beforeDelta?(controlChanged: boolean): Promise<void>;
   /**
    * Side effects for changed task roots, before the read commits: custody
    * checks and promoted work items. Must be idempotent, since a lost commit
@@ -280,6 +282,16 @@ export class VercelBoardFollower {
 
   private async commit(cursorChannel: string, from: string | null, to: string, read: Read, delta: boolean): Promise<number> {
     const { connection, store, mirror } = this.deps;
+    if (delta) {
+      const controlChanged = cursorChannel === "scout/control"
+        || [...read.messages.values()].some(message => message.channel === "scout/control")
+        || [...read.deleted.entries()].some(([id, channel]) =>
+          channel === "scout/control"
+          || channel === VERCEL_BOARD_BOARD_CURSOR_CHANNEL
+          || mirror.message(connection.id, id)?.channel === "scout/control",
+        );
+      await this.deps.beforeDelta?.(controlChanged);
+    }
     const newer = [...read.messages.values()].filter(message => message.version > (mirror.version(connection.id, message.id) ?? -1));
     const roots = newer.filter(message => message.task && message.re === null);
     if (roots.length) await this.deps.apply(roots);

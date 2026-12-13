@@ -27,6 +27,12 @@ import {
   runHomeMigration,
   type HomeMigrationJournal,
 } from "./home-migrate.ts";
+import {
+  claimOpenScoutInstance,
+  deriveOpenScoutInstanceLayout,
+  findOpenScoutInstanceIsolationViolations,
+  readOpenScoutInstanceLedger,
+} from "./instance.ts";
 import { loadOrCreateNodeIdentity } from "./node-identity.ts";
 import { PAIRING_HOST_BINDING_FILE } from "./pairing-security/host-binding.ts";
 import { PairingTrustOwner } from "./pairing-security/trust-owner.ts";
@@ -104,6 +110,30 @@ describe("planHomeMigration & runHomeMigration", () => {
     expect(existsSync(join(paths.legacyScoutDir, HOME_MIGRATE_MOVED_FILENAME))).toBe(false);
     expect(existsSync(join(paths.legacyScoutDir, "skills", "custom.md"))).toBe(true);
     expect(existsSync(paths.legacyDeskDir)).toBe(true);
+  });
+
+  test("the migrated registry keeps the instance root and port reservation isolated", async () => {
+    const { home, platform, env, paths } = createSandbox();
+    const registry = join(paths.openscoutHome, "instances");
+    const entry = claimOpenScoutInstance("review", { OPENSCOUT_INSTANCE_REGISTRY: registry }, home);
+    expect(entry).not.toBeNull();
+    const options = { home, platform, env, name: "review" };
+    expect(deriveOpenScoutInstanceLayout(options).root).toBe(join(registry, "review"));
+
+    await runHomeMigration({ home, platform, env, assertWritersStopped: () => {} });
+
+    const root = join(paths.stateDir, "instances", "review");
+    const layout = deriveOpenScoutInstanceLayout(options);
+    expect(layout.root).toBe(root);
+    expect(layout.ports.broker).toBe(entry!.portBase);
+    expect(readOpenScoutInstanceLedger(env, home).instances.review).toEqual(entry!);
+    expect(findOpenScoutInstanceIsolationViolations({
+      ...options, extraPaths: [{ label: "instance", value: layout.supportDirectory }],
+    })).toEqual([]);
+    expect(findOpenScoutInstanceIsolationViolations({
+      ...options, extraPaths: [{ label: "prod", value: join(paths.stateDir, "pairing") }],
+    })).toHaveLength(1);
+    expect(existsSync(registry)).toBe(false);
   });
 
   test("migrates all layout classes, checkpoints real SQLite WAL databases, enforces 0700 pairing, leaves work and .fab untouched, and writes MOVED.md", async () => {

@@ -1,4 +1,6 @@
-export type AdapterCostProvider = "openai" | "anthropic" | "unknown";
+import type { BudgetBillingMode } from "@openscout/protocol";
+
+export type AdapterCostProvider = "openai" | "anthropic" | "google" | "xai" | "moonshot" | "unknown";
 
 export type AdapterCostUsage = {
   inputTokens?: number | null;
@@ -27,7 +29,11 @@ export type AdapterCostInput = {
   adapterType?: string | null;
   model?: string | null;
   usage?: AdapterCostUsage | null;
-  billingMode?: "api" | "subscription" | null;
+  billingMode?: BudgetBillingMode | null;
+  authMethod?: string | null;
+  billedUsd?: number | null;
+  /** A generic cost signal is weaker than an explicit plan or invoice. */
+  reportedUsd?: number | null;
   capturedAt?: number | null;
   subscriptionWindows?: AdapterSubscriptionWindowSnapshot[] | null;
 };
@@ -75,14 +81,57 @@ export type AdapterCostEstimate = {
   lineItems: AdapterCostLineItem[];
   totalUsd: number | null;
   billedTotalUsd: number | null;
-  billingMode: "api" | "subscription";
+  billingMode: BudgetBillingMode;
   subscriptionWindows: AdapterSubscriptionWindowSnapshot[];
 };
 
-const OPENAI_PROVIDER_HINTS = ["openai", "codex", "codex_app_server"];
-const ANTHROPIC_PROVIDER_HINTS = ["anthropic", "claude", "claude-code", "claude_stream_json"];
+const PROVIDER_HINTS = new Map<string, AdapterCostProvider>([
+  ...["openai", "openai-codex", "codex", "codex_app_server"].map(id => [id, "openai"] as const),
+  ...["anthropic", "claude", "claude-code", "claude_stream_json"].map(id => [id, "anthropic"] as const),
+  ...["google", "google-antigravity", "gemini", "antigravity", "antigravity-acp", "antigravity_acp"].map(id => [id, "google"] as const),
+  ...["xai", "x-ai", "grok", "grok-acp", "grok_acp"].map(id => [id, "xai"] as const),
+  ...["moonshot", "moonshotai", "kimi", "kimi-acp", "kimi_acp"].map(id => [id, "moonshot"] as const),
+]);
+
+// The runtime catalog knows the provider for these ids, but the pinned
+// economics snapshot has no corresponding rates.
+const UNPRICED_OPENAI_IDS = new Set(["gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.3-astra"]);
 
 const RATE_CARDS: Record<string, AdapterCostRateCard> = {
+  // Community estimates from model-economics.generated.ts (2026-11-10),
+  // not verified invoices. No cache discounts published in that snapshot;
+  // cache tokens use the base input rate. GPT-6.2 and gpt-6.3-astra lack
+  // entries and intentionally have no card.
+  "openai:gpt-5.6": { provider: "openai", model: "gpt-5.6", inputPerM: 4, cachedInputPerM: null, cacheWritePerM: null, outputPerM: 20 },
+  "openai:gpt-5.6-luna": { provider: "openai", model: "gpt-5.6-luna", inputPerM: 0.2, cachedInputPerM: null, cacheWritePerM: null, outputPerM: 1.2 },
+  "openai:gpt-5.6-sol": { provider: "openai", model: "gpt-5.6-sol", inputPerM: 4, cachedInputPerM: null, cacheWritePerM: null, outputPerM: 20 },
+  "openai:gpt-5.6-terra": { provider: "openai", model: "gpt-5.6-terra", inputPerM: 2, cachedInputPerM: null, cacheWritePerM: null, outputPerM: 12 },
+  "openai:gpt-6-astra": { provider: "openai", model: "gpt-6-astra", inputPerM: 10, cachedInputPerM: null, cacheWritePerM: null, outputPerM: 50 },
+  "openai:gpt-6-luna": { provider: "openai", model: "gpt-6-luna", inputPerM: 0.1, cachedInputPerM: null, cacheWritePerM: null, outputPerM: 0.5 },
+  "openai:gpt-6-sol": { provider: "openai", model: "gpt-6-sol", inputPerM: 2, cachedInputPerM: null, cacheWritePerM: null, outputPerM: 10 },
+  "openai:gpt-6.1-sol": { provider: "openai", model: "gpt-6.1-sol", inputPerM: 2, cachedInputPerM: null, cacheWritePerM: null, outputPerM: 10 },
+  "openai:gpt-6.1-terra": { provider: "openai", model: "gpt-6.1-terra", inputPerM: 1, cachedInputPerM: null, cacheWritePerM: null, outputPerM: 5 },
+  "google:gemini-2.5-flash": { provider: "google", model: "gemini-2.5-flash", inputPerM: 0.3, cachedInputPerM: null, cacheWritePerM: null, outputPerM: 2.5 },
+  "google:gemini-2.5-pro": { provider: "google", model: "gemini-2.5-pro", inputPerM: 1.25, cachedInputPerM: null, cacheWritePerM: null, outputPerM: 10 },
+  "google:gemini-3-flash-preview": { provider: "google", model: "gemini-3-flash-preview", inputPerM: 0.5, cachedInputPerM: null, cacheWritePerM: null, outputPerM: 3 },
+  "google:gemini-3.1-pro-preview": { provider: "google", model: "gemini-3.1-pro-preview", inputPerM: 2, cachedInputPerM: null, cacheWritePerM: null, outputPerM: 12 },
+  "google:gemini-3.5-flash": { provider: "google", model: "gemini-3.5-flash", inputPerM: 1.5, cachedInputPerM: null, cacheWritePerM: null, outputPerM: 9 },
+  "google:gemini-3.6-flash": { provider: "google", model: "gemini-3.6-flash", inputPerM: 0.75, cachedInputPerM: null, cacheWritePerM: null, outputPerM: 3.75 },
+  "google:gemini-3.7-flash": { provider: "google", model: "gemini-3.7-flash", inputPerM: 0.75, cachedInputPerM: null, cacheWritePerM: null, outputPerM: 3.75 },
+  "google:gemini-3.8-flash": { provider: "google", model: "gemini-3.8-flash", inputPerM: 0.75, cachedInputPerM: null, cacheWritePerM: null, outputPerM: 3.75 },
+  "google:gemini-4-argon": { provider: "google", model: "gemini-4-argon", inputPerM: 2, cachedInputPerM: null, cacheWritePerM: null, outputPerM: 10 },
+  "google:gemini-4-carbon": { provider: "google", model: "gemini-4-carbon", inputPerM: 2, cachedInputPerM: null, cacheWritePerM: null, outputPerM: 10 },
+  "xai:grok-4.3": { provider: "xai", model: "grok-4.3", inputPerM: 1.25, cachedInputPerM: null, cacheWritePerM: null, outputPerM: 2.5 },
+  "xai:grok-4.5": { provider: "xai", model: "grok-4.5", inputPerM: 2, cachedInputPerM: null, cacheWritePerM: null, outputPerM: 6 },
+  "xai:grok-4.6": { provider: "xai", model: "grok-4.6", inputPerM: 2, cachedInputPerM: null, cacheWritePerM: null, outputPerM: 6 },
+  "xai:grok-4.7": { provider: "xai", model: "grok-4.7", inputPerM: 2, cachedInputPerM: null, cacheWritePerM: null, outputPerM: 6 },
+  "xai:grok-build-0.1": { provider: "xai", model: "grok-build-0.1", inputPerM: 1, cachedInputPerM: null, cacheWritePerM: null, outputPerM: 2 },
+  "moonshot:kimi-k2.6": { provider: "moonshot", model: "kimi-k2.6", inputPerM: 0.95, cachedInputPerM: null, cacheWritePerM: null, outputPerM: 4 },
+  "moonshot:kimi-k2.7-code": { provider: "moonshot", model: "kimi-k2.7-code", inputPerM: 0.95, cachedInputPerM: null, cacheWritePerM: null, outputPerM: 4 },
+  "moonshot:kimi-k2.7-code-highspeed": { provider: "moonshot", model: "kimi-k2.7-code-highspeed", inputPerM: 1.9, cachedInputPerM: null, cacheWritePerM: null, outputPerM: 8 },
+  "moonshot:kimi-k3": { provider: "moonshot", model: "kimi-k3", inputPerM: 3, cachedInputPerM: null, cacheWritePerM: null, outputPerM: 15 },
+  "moonshot:kimi-k3.1-pro": { provider: "moonshot", model: "kimi-k3.1-pro", inputPerM: 2, cachedInputPerM: null, cacheWritePerM: null, outputPerM: 10 },
+  "moonshot:kimi-k3.1-pro-highspeed": { provider: "moonshot", model: "kimi-k3.1-pro-highspeed", inputPerM: 4, cachedInputPerM: null, cacheWritePerM: null, outputPerM: 20 },
   "openai:gpt-5.5": { provider: "openai", model: "gpt-5.5", inputPerM: 5, cachedInputPerM: 0.5, cacheWritePerM: null, outputPerM: 30, webSearchPer1K: 10 },
   "openai:gpt-5.5-pro": { provider: "openai", model: "gpt-5.5-pro", inputPerM: 30, cachedInputPerM: null, cacheWritePerM: null, outputPerM: 180, webSearchPer1K: 10 },
   "openai:gpt-5.4": { provider: "openai", model: "gpt-5.4", inputPerM: 2.5, cachedInputPerM: 0.25, cacheWritePerM: null, outputPerM: 15, webSearchPer1K: 10 },
@@ -140,6 +189,29 @@ const RATE_CARDS: Record<string, AdapterCostRateCard> = {
  * and snapshots here rather than matching names by pattern.
  */
 const CARD_MODEL_IDS: Record<string, readonly string[]> = {
+  "openai:gpt-5.6": ["gpt-5-6"],
+  "openai:gpt-5.6-luna": ["gpt-5-6-luna"],
+  "openai:gpt-5.6-sol": ["gpt-5-6-sol"],
+  "openai:gpt-5.6-terra": ["gpt-5-6-terra"],
+  "openai:gpt-6.1-sol": ["gpt-6-1-sol"],
+  "openai:gpt-6.1-terra": ["gpt-6-1-terra"],
+  "google:gemini-2.5-flash": ["gemini-2-5-flash"],
+  "google:gemini-2.5-pro": ["gemini-2-5-pro"],
+  "google:gemini-3.1-pro-preview": ["gemini-3-1-pro-preview"],
+  "google:gemini-3.5-flash": ["gemini-3-5-flash"],
+  "google:gemini-3.6-flash": ["gemini-3-6-flash"],
+  "google:gemini-3.7-flash": ["gemini-3-7-flash"],
+  "google:gemini-3.8-flash": ["gemini-3-8-flash"],
+  "xai:grok-4.3": ["grok-4-3"],
+  "xai:grok-4.5": ["grok-4-5"],
+  "xai:grok-4.6": ["grok-4-6"],
+  "xai:grok-4.7": ["grok-4-7"],
+  "xai:grok-build-0.1": ["grok-build-0-1"],
+  "moonshot:kimi-k2.6": ["kimi-k2-6"],
+  "moonshot:kimi-k2.7-code": ["kimi-k2-7-code"],
+  "moonshot:kimi-k2.7-code-highspeed": ["kimi-k2-7-code-highspeed"],
+  "moonshot:kimi-k3.1-pro": ["kimi-k3-1-pro"],
+  "moonshot:kimi-k3.1-pro-highspeed": ["kimi-k3-1-pro-highspeed"],
   "anthropic:claude-fable-5.2": ["claude-fable-5-2"],
   "anthropic:claude-fable-5.1": ["claude-fable-5-1"],
   "anthropic:claude-fable-5": ["claude-fable-5"],
@@ -180,33 +252,34 @@ export function normalizeAdapterCostProvider(input: {
 }): AdapterCostProvider {
   const provider = input.provider?.trim().toLowerCase() ?? "";
   const adapterType = input.adapterType?.trim().toLowerCase() ?? "";
-  const model = normalizeAdapterCostModel(input.model) ?? "";
-  const haystack = [provider, adapterType].filter(Boolean);
-  if (haystack.some((value) => OPENAI_PROVIDER_HINTS.some((hint) => value.includes(hint)))) {
-    return "openai";
-  }
-  if (haystack.some((value) => ANTHROPIC_PROVIDER_HINTS.some((hint) => value.includes(hint)))) {
-    return "anthropic";
-  }
-  // Otherwise the provider is the one on the model's card.
-  return cardForModel(model)?.provider ?? "unknown";
+  const model = input.model?.trim().toLowerCase() ?? "";
+  // Pi and OpenCode are transports, not providers. OpenCode may carry
+  // provider/model#variant; strip only that explicit transport envelope.
+  const [prefix] = model.split("/");
+  return PROVIDER_HINTS.get(provider)
+    ?? (model.includes("/") ? PROVIDER_HINTS.get(prefix!) : undefined)
+    ?? PROVIDER_HINTS.get(adapterType)
+    ?? cardForModel(model)?.provider
+    ?? (UNPRICED_OPENAI_IDS.has(model) ? "openai" : "unknown");
 }
 
 export function normalizeAdapterCostModel(model: string | null | undefined): string | null {
   if (!model) return null;
-  // The id as the provider reports it. Other spellings are listed in
-  // CARD_MODEL_IDS, never rewritten here.
-  return model.trim().toLowerCase();
+  // Only remove a recognized transport envelope, not a model suffix.
+  const id = model.trim().toLowerCase();
+  const [prefix, name, extra] = id.split("/");
+  return name && extra === undefined && PROVIDER_HINTS.has(prefix!) ? name.split("#")[0]! : id;
 }
 
 export function adapterTokenBreakdown(usage: AdapterCostUsage | null | undefined): AdapterTokenBreakdown {
-  const input = numberOrNull(usage?.inputTokens);
   const cachedInput = numberOrNull(usage?.cacheReadInputTokens);
   const cacheWrite = numberOrNull(usage?.cacheCreationInputTokens);
-  const output = numberOrNull(usage?.outputTokens);
   const reasoningOutput = numberOrNull(usage?.reasoningOutputTokens);
-  const observedTotal = [input, output].reduce<number>((sum, value) => sum + (value ?? 0), 0);
-  const total = numberOrNull(usage?.totalTokens) ?? (observedTotal || null);
+  const input = numberOrNull(usage?.inputTokens)
+    ?? (cachedInput == null && cacheWrite == null ? null : (cachedInput ?? 0) + (cacheWrite ?? 0));
+  const output = numberOrNull(usage?.outputTokens) ?? reasoningOutput;
+  const reported = numberOrNull(usage?.totalTokens);
+  const total = input == null && output == null ? reported : Math.max(reported ?? 0, (input ?? 0) + (output ?? 0));
   return {
     input,
     uncachedInput: input == null ? null : Math.max(0, input - (cachedInput ?? 0) - (cacheWrite ?? 0)),
@@ -236,7 +309,7 @@ export function estimateAdapterCost(input: AdapterCostInput): AdapterCostEstimat
       usage,
       lineItems: [],
       totalUsd: null,
-      billedTotalUsd: null,
+      billedTotalUsd: billingMode === "subscription" ? 0 : input.billedUsd ?? null,
       billingMode,
       subscriptionWindows: input.subscriptionWindows ?? [],
     };
@@ -265,6 +338,9 @@ export function estimateAdapterCost(input: AdapterCostInput): AdapterCostEstimat
     },
   ].filter((item) => item.quantity > 0);
 
+  // A total alone cannot be split across differently priced input/output.
+  const totalUsd = lineItems.length || usage.total === 0
+    ? lineItems.reduce((sum, item) => sum + item.costUsd, 0) : null;
   return {
     provider,
     model,
@@ -273,11 +349,18 @@ export function estimateAdapterCost(input: AdapterCostInput): AdapterCostEstimat
     capturedAt: input.capturedAt ?? Date.now(),
     usage,
     lineItems,
-    totalUsd: lineItems.reduce((sum, item) => sum + item.costUsd, 0),
-    billedTotalUsd: lineItems.reduce((sum, item) => sum + item.billedCostUsd, 0),
+    totalUsd,
+    billedTotalUsd: billingMode === "subscription" ? 0 : input.billedUsd ?? (billingMode === "api" ? totalUsd : null),
     billingMode,
     subscriptionWindows: input.subscriptionWindows ?? [],
   };
+}
+
+/** A zero charge is not a zero list price. An unpriced model may
+ * still have a provider-supplied API-equivalent estimate. */
+export function adapterEquivalentUsd(estimate: AdapterCostEstimate, reported?: number | null): number | null {
+  if (estimate.billingMode === "subscription") return estimate.totalUsd ?? (reported || null);
+  return reported || estimate.totalUsd;
 }
 
 function resolveRateCard(
@@ -315,14 +398,36 @@ function numberOrNull(value: number | null | undefined): number | null {
   return typeof value === "number" && Number.isFinite(value) ? value : null;
 }
 
-function resolveBillingMode(input: AdapterCostInput): AdapterCostEstimate["billingMode"] {
+// A model, zero charge or arbitrary plan name is not proof of a subscription.
+// Match known account/credential labels, never credential values.
+const API_LABELS = new Set([
+  "api", "api-key", "apikey", "api-usage", "pay-as-you-go", "payg", "anthropic-api-key", "openai-api-key",
+  "gemini-api-key", "google-api-key", "api-key-helper", "apikeyhelper", "vertex-ai", "bedrock",
+]);
+const SUBSCRIPTION_LABELS = new Set([
+  "subscription", "chatgptauthtokens", "plus", "pro", "pro-lite", "max", "max-5x", "max-20x", "team", "business",
+  "enterprise", "edu", "ultra", "chatgpt", "chatgpt-plus", "chatgpt-pro", "claude-pro", "claude-max",
+  "claudeai", "claude.ai", "claude-code-oauth-token", "google-ai-pro", "google-ai-ultra", "oauth-personal",
+]);
+
+export function resolveBillingMode(input: AdapterCostInput): BudgetBillingMode {
   if (input.billingMode) return input.billingMode;
-  const adapterType = input.adapterType?.trim().toLowerCase();
-  if (adapterType === "claude-code" || adapterType === "claude_stream_json") {
+  if (input.billedUsd != null && input.billedUsd > 0) return "api";
+  const label = (value?: string | null) => value?.trim().toLowerCase().replace(/[ _]+/g, "-") ?? "";
+  const auth = label(input.authMethod);
+  const plan = label(input.usage?.planType);
+  if (API_LABELS.has(auth) || API_LABELS.has(plan)) return "api";
+  if (SUBSCRIPTION_LABELS.has(plan) || SUBSCRIPTION_LABELS.has(auth)) return "subscription";
+  // These Pi provider ids identify account-backed routes, unlike openai/google.
+  const provider = label(input.provider);
+  const route = input.model?.includes("/") ? label(input.model.split("/")[0]) : "";
+  if ([provider, route].some(id => id === "openai-codex" || id === "google-antigravity")) return "subscription";
+  // Claude Code uses stored sign-in by default; agy ACP uses the interactive
+  // Google sign-in. Do not apply this to generic Anthropic or Gemini clients.
+  const adapter = label(input.adapterType);
+  if (!plan && (!auth || auth === "none") &&
+    ["claude-code", "claude-stream-json", "claude", "antigravity", "antigravity-acp"].includes(adapter)) {
     return "subscription";
   }
-  const planType = input.usage?.planType?.trim().toLowerCase();
-  if (!planType) return "api";
-  if (planType === "api" || planType.includes("api")) return "api";
-  return "subscription";
+  return (input.reportedUsd ?? 0) > 0 ? "api" : "unknown";
 }

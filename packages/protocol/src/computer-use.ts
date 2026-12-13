@@ -40,6 +40,8 @@ export type ComputerStatus = {
   permissions?: {
     accessibility?: string;
     screenRecording?: string;
+    missing?: Array<"accessibility" | "screen_recording">;
+    setupUrl?: string;
     notes?: string[];
   };
   build?: ComputerBuildInfo;

@@ -6,7 +6,6 @@ import {
   canonicalPath,
   listOpenScoutInstances,
   normalizeOpenScoutInstanceName,
-  OPENSCOUT_INSTANCES_DIRECTORY,
   openScoutInstanceLiveness,
   openScoutInstanceRegistryDir,
   releaseOpenScoutInstance,
@@ -57,11 +56,13 @@ export function renderInstanceCommandHelp(): string {
 }
 
 async function rows(env: NodeJS.ProcessEnv): Promise<{ rows: InstanceRow[]; corruptClaims: string[]; pruned: string[] }> {
-  const registry = await listOpenScoutInstances(env, commandHome(env));
+  const home = commandHome(env);
+  const defaultInstancesDir = openScoutInstanceRegistryDir({}, home);
+  const registry = await listOpenScoutInstances(env, home);
   const list = Object.entries(registry.instances)
     .sort(([left], [right]) => left.localeCompare(right))
     .map(([name, entry]) => {
-      const root = entry.root ?? join(commandHome(env), ".openscout", OPENSCOUT_INSTANCES_DIRECTORY, name);
+      const root = entry.root ?? join(defaultInstancesDir, name);
       return {
         name,
         portBase: entry.portBase,

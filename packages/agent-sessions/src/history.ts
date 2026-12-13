@@ -16,6 +16,10 @@ import {
 } from "./model-window-registry.js";
 import { classifyHarnessPrompt } from "./adapters/prompt-classifiers.js";
 import { boundUserMessage } from "./protocol/journal.js";
+import {
+  extractBoundedStructuredToolResult,
+  utf8ByteLength,
+} from "./protocol/normalizer.js";
 import type { ClassifiedPrompt, PromptPart } from "./protocol/prompt-parts.js";
 import type {
   Action,
@@ -805,9 +809,13 @@ class ClaudeCodeHistoryParser {
       }) as Record<string, unknown>[];
 
       if (toolResults.length === content.length) {
+        const sharedToolUseResult = toolResults.length === 1 ? record.toolUseResult : undefined;
         for (const toolResult of toolResults) {
           this.handleToolResult({
             ...toolResult,
+            ...(sharedToolUseResult !== undefined && toolResult.toolUseResult === undefined
+              ? { toolUseResult: sharedToolUseResult }
+              : {}),
             tool_use_id: typeof toolResult.tool_use_id === "string"
               ? toolResult.tool_use_id
               : toolResult.id,
@@ -1141,16 +1149,26 @@ class ClaudeCodeHistoryParser {
       });
     }
 
+    const block = this.blockById.get(blockId);
     const status = record.is_error === true ? "failed" : "completed";
-    this.emitEvent(capturedAt, {
+    const statusEvent: Extract<AgentSessionStreamEvent, { event: "block:action:status" }> = {
       event: "block:action:status",
       sessionId: this.session.id,
       turnId: turn.id,
       blockId,
       status,
-    });
+    };
+    if (block?.type === "action" && block.action.kind === "tool_call") {
+      const structuredResult = extractBoundedStructuredToolResult(
+        record,
+        utf8ByteLength(JSON.stringify(statusEvent)) + 64,
+      );
+      if (structuredResult !== undefined) {
+        statusEvent.meta = { result: structuredResult };
+      }
+    }
+    this.emitEvent(capturedAt, statusEvent);
 
-    const block = this.blockById.get(blockId);
     if (block) {
       this.emitBlockEnd(capturedAt, turn, block, status === "failed" ? "failed" : "completed");
     }
@@ -1616,14 +1634,20 @@ class PiHistoryParser {
     }
     if (isRecord(message.usage)) {
       const usage = this.ensureObserveMetaRecord("observeUsage");
-      const inputTokens = maybeNumber(message.usage.input);
-      const outputTokens = maybeNumber(message.usage.output);
-      const cacheReadInputTokens = maybeNumber(message.usage.cacheRead);
-      const totalTokens = maybeNumber(message.usage.totalTokens);
-      if (inputTokens !== undefined) usage.inputTokens = inputTokens;
-      if (outputTokens !== undefined) usage.outputTokens = outputTokens;
-      if (cacheReadInputTokens !== undefined) usage.cacheReadInputTokens = cacheReadInputTokens;
-      if (totalTokens !== undefined) usage.totalTokens = totalTokens;
+      // Pi message usage is per response, not a lifetime counter.
+      const raw = message.usage;
+      const add = (key: string, value: unknown) => {
+        const n = maybeNumber(value);
+        if (n !== undefined && n >= 0) usage[key] = (maybeNumber(usage[key]) ?? 0) + n;
+      };
+      add("inputTokens", raw.input);
+      add("outputTokens", raw.output);
+      add("cacheReadInputTokens", raw.cacheRead);
+      add("cacheCreationInputTokens", raw.cacheWrite);
+      if (isRecord(raw.cost)) add("estimatedUsd", raw.cost.total);
+      const prompt = (maybeNumber(raw.input) ?? 0) + (maybeNumber(raw.cacheRead) ?? 0) + (maybeNumber(raw.cacheWrite) ?? 0);
+      usage.contextInputTokens = prompt;
+      add("totalTokens", maybeNumber(raw.totalTokens) ?? prompt + (maybeNumber(raw.output) ?? 0));
       changed = true;
     }
     if (changed) {
@@ -2041,14 +2065,22 @@ class CodexHistoryParser {
         this.handleToolCall(payload, capturedAt);
         break;
       case "function_call_output":
-      case "custom_tool_call_output":
+      case "custom_tool_call_output": {
+        const structuredPayload =
+          payload.structuredContent !== undefined || payload.structured_content !== undefined || payload.toolUseResult !== undefined
+            ? payload
+            : isRecord(payload.output)
+              ? { structuredContent: payload.output }
+              : undefined;
         this.handleToolOutput(
           capturedAt,
           maybeString(payload.call_id),
           renderToolResultContent(payload.output),
           false,
+          structuredPayload,
         );
         break;
+      }
       case "web_search_call":
         this.handleWebSearchCall(payload, capturedAt);
         break;
@@ -2270,6 +2302,7 @@ class CodexHistoryParser {
     toolCallId: string | undefined,
     output: string,
     isError: boolean,
+    structuredPayload?: Record<string, unknown>,
   ): void {
     if (!toolCallId) {
       return;
@@ -2291,18 +2324,28 @@ class CodexHistoryParser {
       });
     }
 
+    const block = this.blockById.get(blockId);
     const exitCode = this.extractExitCode(output);
     const status = isError || (exitCode != null && exitCode !== 0) ? "failed" : "completed";
-    this.emitEvent(capturedAt, {
+    const statusEvent: Extract<AgentSessionStreamEvent, { event: "block:action:status" }> = {
       event: "block:action:status",
       sessionId: this.session.id,
       turnId: turn.id,
       blockId,
       status,
       ...(exitCode != null ? { meta: { exitCode } } : {}),
-    });
+    };
+    if (block?.type === "action" && block.action.kind === "tool_call" && structuredPayload) {
+      const structuredResult = extractBoundedStructuredToolResult(
+        structuredPayload,
+        utf8ByteLength(JSON.stringify(statusEvent)) + 64,
+      );
+      if (structuredResult !== undefined) {
+        statusEvent.meta = { ...statusEvent.meta, result: structuredResult };
+      }
+    }
+    this.emitEvent(capturedAt, statusEvent);
 
-    const block = this.blockById.get(blockId);
     if (block) {
       this.emitBlockEnd(capturedAt, turn, block, status === "failed" ? "failed" : "completed");
     }

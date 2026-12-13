@@ -384,15 +384,13 @@ describe("mesh-extension HTTPS SAS enrollment and host resolution", () => {
       if (target === "http://broker.test/v1/node") {
         return jsonResponse(200, { card: localCard, gateMode: "verify-enforce" });
       }
-      if (target === "http://broker.test/v1/snapshot") {
+      if (target === "http://broker.test/v1/mesh/nodes") {
         return jsonResponse(200, {
-          nodes: {
-            "node-peer": {
-              id: "node-peer",
-              name: "peer-box",
-              hostName: "peer-box.local",
-              brokerUrl: "https://peer.test:43110",
-            },
+          "node-peer": {
+            id: "node-peer",
+            name: "peer-box",
+            hostName: "peer-box.local",
+            brokerUrl: "https://peer.test:43110",
           },
         });
       }

@@ -332,7 +332,11 @@ export function applySessionStreamEvent(
       if (!blockState) return;
       const block = blockState.block;
       if (block.type === "action") {
-        (block as ActionBlock).action.status = event.status;
+        const actionBlock = block as ActionBlock;
+        actionBlock.action.status = event.status;
+        if (actionBlock.action.kind === "tool_call" && event.meta && "result" in event.meta) {
+          actionBlock.action.result = event.meta.result;
+        }
       }
       break;
     }

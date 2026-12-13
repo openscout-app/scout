@@ -149,6 +149,13 @@ export class OpenAICompatAdapter extends BaseAdapter {
   // Request execution — build messages, fetch, parse SSE
   // ---------------------------------------------------------------------------
 
+  private recordUsage(chunk: ChatCompletionChunk, turn: Turn): void {
+    // Usage-only SSE chunks have no choices.
+    if (!chunk.usage) return;
+    this.session.providerMeta = { ...this.session.providerMeta, usage: chunk.usage, usageTurnId: turn.id };
+    this.emit("event", { event: "session:update", session: { ...this.session } });
+  }
+
   private async executeRequest(turn: Turn, prompt: Prompt): Promise<void> {
     const { baseUrl, apiKey, model, maxTokens, temperature } = this.options;
 
@@ -319,6 +326,7 @@ export class OpenAICompatAdapter extends BaseAdapter {
             continue;
           }
 
+          this.recordUsage(chunk, turn);
           const choice = chunk.choices[0];
           if (!choice) continue;
 
@@ -402,6 +410,7 @@ export class OpenAICompatAdapter extends BaseAdapter {
       if (buffer.trim().startsWith("data: ") && buffer.trim() !== "data: [DONE]") {
         try {
           const chunk: ChatCompletionChunk = JSON.parse(buffer.trim().slice(6));
+          this.recordUsage(chunk, turn);
           const choice = chunk.choices[0];
           if (choice?.finish_reason) {
             if (reasoningBlock) {

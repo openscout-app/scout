@@ -240,4 +240,100 @@ describe("Scout Computer Unix NDJSON transport, on-demand launcher, and policy",
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("drive/begin and permission codes surface scout-computer://setup, coalesce concurrent prompts, ignore prose, and handle launch failure", async () => {
+    const opened: string[] = [];
+    let shouldFailOpen = true;
+    const service = createHostAgentComputer({
+      openSetupUrl: async (url) => {
+        await new Promise((resolve) => setTimeout(resolve, 15));
+        if (shouldFailOpen) throw new Error("open failed");
+        opened.push(url);
+      },
+      setupPromptCooldownMs: 60_000,
+      call: async (method) => {
+        if (method === "ping") return { ok: true, result: { methods: "drive.begin,permissions.snapshot,input.text,input.key,windows.order" } };
+        if (method === "permissions.snapshot") return { ok: true, result: { accessibility: "denied", screenRecording: "granted" } };
+        if (method === "drive.begin") {
+          return {
+            ok: true,
+            result: {
+              consent: "active",
+              leaseSecret: "secret-setup",
+              targets: "com.anthropic.claudefordesktop",
+              tiers: "read,act",
+              screen: "agent",
+              lease: JSON.stringify({ leaseId: "lease-setup-1" }),
+            },
+          };
+        }
+        if (method === "input.text") {
+          return { ok: false, error: "[accessibility_denied] Accessibility permission is denied." };
+        }
+        if (method === "input.key") {
+          return { ok: false, error: "[helper_failed] accessibility denied in free-form prose" };
+        }
+        return { ok: true, result: {} };
+      },
+    });
+
+    // First attempt fails to launch open(): reports setupPrompted: false and does NOT burn cooldown.
+    const begun = await service.handle("POST /v1/host-agent/computer/drive/begin", {
+      task: "Type into Claude Desktop",
+      targets: ["com.anthropic.claudefordesktop"],
+      tiers: ["read", "act"],
+      screen: "agent",
+    });
+    expect(begun.status).toBe(200);
+    expect(begun.body).toMatchObject({
+      missingPermissions: ["accessibility"],
+      setupPrompted: false,
+    });
+    expect(String((begun.body as { setupUrl?: string }).setupUrl)).toContain("scout-computer://setup?need=accessibility");
+    expect(opened).toHaveLength(0);
+
+    // Concurrent failures coalesce into a single setup launch (no duplicate prompts).
+    shouldFailOpen = false;
+    const driveToken = (begun.body as { driveToken: string }).driveToken;
+    const concurrent = await Promise.all(
+      Array.from({ length: 4 }, () =>
+        service.handle("POST /v1/host-agent/computer/text", {
+          leaseId: "lease-setup-1",
+          driveToken,
+          bundleId: "com.anthropic.claudefordesktop",
+          text: "hello",
+        }),
+      ),
+    );
+    expect(opened).toHaveLength(1);
+    expect(concurrent.filter((res) => (res.body as { setupPrompted?: boolean }).setupPrompted === true)).toHaveLength(1);
+    expect(concurrent.every((res) => (res.body as { error?: string }).error === "accessibility_denied")).toBe(true);
+
+    // Free-form prose with a non-permission bracket code must NEVER trigger setupUrl.
+    const proseOnly = await service.handle("POST /v1/host-agent/computer/key", {
+      leaseId: "lease-setup-1",
+      driveToken,
+      bundleId: "com.anthropic.claudefordesktop",
+      key: "return",
+    });
+    expect(proseOnly.body).toMatchObject({ error: "helper_failed" });
+    expect((proseOnly.body as { setupUrl?: string }).setupUrl).toBeUndefined();
+
+    // Client status() also surfaces missing permissions + setupUrl when denied.
+    const client = createScoutComputerClient({
+      runtimeRequestImpl: async (method, path) => {
+        if (method === "GET" && path === "/capabilities") return { status: 200, body: { reachable: true, leased: true, methods: ["drive.begin"] } };
+        if (method === "GET" && path === "/drive/status") return { status: 200, body: { connected: true, state: "idle", leases: [] } };
+        return null;
+      },
+      agentCallImpl: async () => ({ ok: true, result: { accessibility: "denied", screenRecording: "granted" } }),
+    });
+    const status = await client.status();
+    expect(status.permissions).toMatchObject({
+      accessibility: "denied",
+      screenRecording: "granted",
+      missing: ["accessibility"],
+      setupUrl: "scout-computer://setup?need=accessibility",
+    });
+  });
 });

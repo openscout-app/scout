@@ -206,6 +206,7 @@ export type PairingSessionCandidate = {
 
 export type PairingInvocationResult = {
   output: string;
+  metadata?: Record<string, unknown>;
 };
 
 export type EnsurePairingSessionForCodexThreadInput = {
@@ -950,6 +951,9 @@ export async function invokePairingSessionEndpoint(
         if (turnRequiresAttention(observedTurn) || terminalTurn(observedTurn)) {
           return {
             output: completedTurnOutput(observedTurn),
+            ...(snapshot.session.providerMeta ? { metadata: {
+              model: snapshot.session.model, providerMeta: snapshot.session.providerMeta,
+            } } : {}),
           };
         }
       }

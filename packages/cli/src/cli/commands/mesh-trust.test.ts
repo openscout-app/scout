@@ -529,41 +529,52 @@ describe("mesh enrollment over self-signed HTTPS and host resolution", () => {
   });
 
   test("resolveMeshEnrollPeerUrls resolves discovered names, rejects ambiguity, and defaults unknown hosts to https/http :43110", async () => {
-    const snapshotFetch = (async (url: unknown) => {
-      if (String(url) === "http://broker.test/v1/snapshot") {
-        return jsonResponse(200, {
-          nodes: {
-            "self-node": { id: "self-node", name: "studio", hostName: "studio.local", brokerUrl: "https://127.0.0.1:43110" },
-            "peer-a": {
-              id: "peer-a",
-              name: "studio-box.local",
-              hostName: "studio-box.local",
-              brokerUrl: "https://studio-box.tail.ts.net.:43110",
-              meshEntrypoints: [{ kind: "http", url: "https://192.168.1.50:43110" }],
-            },
-            "dup-1": { id: "dup-1", name: "worker.local", hostName: "worker.local", brokerUrl: "https://10.0.0.1:43110" },
-            "dup-2": { id: "dup-2", name: "worker.local", hostName: "worker.local", brokerUrl: "https://10.0.0.2:43110" },
-          },
-        });
+    const discoveredNodes = {
+      "self-node": { id: "self-node", name: "studio", hostName: "studio.local", brokerUrl: "https://127.0.0.1:43110" },
+      "peer-a": {
+        id: "peer-a",
+        name: "studio-box.local",
+        hostName: "studio-box.local",
+        brokerUrl: "https://studio-box.tail.ts.net.:43110",
+        meshEntrypoints: [{ kind: "http", url: "https://192.168.1.50:43110" }],
+      },
+      "dup-1": { id: "dup-1", name: "worker.local", hostName: "worker.local", brokerUrl: "https://10.0.0.1:43110" },
+      "dup-2": { id: "dup-2", name: "worker.local", hostName: "worker.local", brokerUrl: "https://10.0.0.2:43110" },
+    };
+    const nodesFetch = (async (url: unknown) => {
+      if (String(url) === "http://broker.test/v1/mesh/nodes") {
+        return jsonResponse(200, discoveredNodes);
       }
       return jsonResponse(404, { error: "not_found" });
     }) as MeshTrustFetch;
 
-    expect(await resolveMeshEnrollPeerUrls("http://broker.test", "studio-box", snapshotFetch, "self-node")).toEqual([
+    expect(await resolveMeshEnrollPeerUrls("http://broker.test", "studio-box", nodesFetch, "self-node")).toEqual([
+      "https://studio-box.tail.ts.net.:43110",
+      "https://192.168.1.50:43110",
+    ]);
+
+    // Older brokers without /v1/mesh/nodes fall back cleanly to /v1/snapshot?scope=identity.
+    const fallbackFetch = (async (url: unknown) => {
+      if (String(url) === "http://broker.test/v1/snapshot?scope=identity") {
+        return jsonResponse(200, { nodes: discoveredNodes });
+      }
+      return jsonResponse(404, { error: "not_found" });
+    }) as MeshTrustFetch;
+    expect(await resolveMeshEnrollPeerUrls("http://broker.test", "studio-box", fallbackFetch, "self-node")).toEqual([
       "https://studio-box.tail.ts.net.:43110",
       "https://192.168.1.50:43110",
     ]);
 
     await expect(
-      resolveMeshEnrollPeerUrls("http://broker.test", "worker", snapshotFetch, "self-node"),
+      resolveMeshEnrollPeerUrls("http://broker.test", "worker", nodesFetch, "self-node"),
     ).rejects.toThrow("matches multiple mesh nodes");
 
-    expect(await resolveMeshEnrollPeerUrls("http://broker.test", "192.168.1.99:43110", snapshotFetch, "self-node")).toEqual([
+    expect(await resolveMeshEnrollPeerUrls("http://broker.test", "192.168.1.99:43110", nodesFetch, "self-node")).toEqual([
       "https://192.168.1.99:43110",
       "http://192.168.1.99:43110",
     ]);
 
-    expect(await resolveMeshEnrollPeerUrls("http://broker.test", "other-host", snapshotFetch, "self-node")).toEqual([
+    expect(await resolveMeshEnrollPeerUrls("http://broker.test", "other-host", nodesFetch, "self-node")).toEqual([
       "https://other-host:43110",
       "http://other-host:43110",
     ]);

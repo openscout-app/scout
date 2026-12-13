@@ -25,6 +25,7 @@ import { handleDeskRoute, type DeskHttpDeps } from "./broker-desk-http.js";
 import { handleWorkspaceSuggestionRoute, type WorkspaceSuggestionsHttpDeps } from "./workspace-suggestions/http.js";
 import { handleWorktreeRetirementRoute, type WorktreeRetirementHttpDeps } from "./broker-worktree-retirement-http.js";
 import { handleFeedWorkRoute, type FeedWorkHttpDeps } from "./broker-feed-work-http.js";
+import { budgetRead, budgetWrite, type BudgetQuery } from "./broker-budget.js";
 import { RoleSlotError } from "./role-slots-store.js";
 import { RolePassError } from "./role-pass-scheduler.js";
 import { roleSlotBoardCards } from "./broker-roles-http.js";
@@ -287,7 +288,13 @@ function badRequest(response: RuntimeHttpResponseLike, error: unknown): void {
 
 export type BrokerHttpRuntime = {
   /** Metadata-only peek: endpoint readers must not detach/message-scan the registry. */
-  peek?: () => { endpoints: Record<string, AgentEndpoint>; flights?: Record<string, FlightRecord> };
+  peek?: () => {
+    nodes?: Record<string, NodeDefinition>;
+    endpoints: Record<string, AgentEndpoint>;
+    conversations?: Record<string, ConversationDefinition>;
+    readCursors?: Record<string, unknown>;
+    flights?: Record<string, FlightRecord>;
+  };
   attributionSnapshot?: () => RuntimeSnapshot;
   snapshot: () => { nodes: Record<string, NodeDefinition>; conversations: Record<string, ConversationDefinition>; messages?: Record<string, MessageRecord>; invocations?: Record<string, InvocationRequest> };
   recentEvents: (limit: number) => unknown;
@@ -3034,6 +3041,49 @@ export function createBrokerHttpRouter(
     return;
   }
 
+  if (method === "GET" && url.pathname === "/v1/conversations") {
+    if (denyRemoteMutation()) return;
+    if (brokerService.readConversations) {
+      json(response, 200, await brokerService.readConversations({
+        kind: url.searchParams.get("kind")?.trim() || undefined,
+        includeReadCursors: parseBooleanQueryParam(url.searchParams.get("includeReadCursors")),
+      }));
+      return;
+    }
+    const peek = runtime.peek?.();
+    const allConversations = peek?.conversations ?? runtime.snapshot().conversations;
+    const kind = url.searchParams.get("kind")?.trim() || undefined;
+    const conversations = kind
+      ? Object.fromEntries(Object.entries(allConversations).filter(([, c]) => c.kind === kind))
+      : { ...allConversations };
+    const includeReadCursors = parseBooleanQueryParam(url.searchParams.get("includeReadCursors"));
+    json(response, 200, {
+      conversations,
+      ...(includeReadCursors ? { readCursors: { ...(peek?.readCursors ?? {}) } } : {}),
+    });
+    return;
+  }
+
+  const conversationReadMatch = method === "GET" ? url.pathname.match(/^\/v1\/conversations\/([^/]+)$/) : null;
+  if (conversationReadMatch) {
+    if (denyRemoteMutation()) return;
+    try {
+      const id = decodeURIComponent(conversationReadMatch[1]!);
+      if (!id || id.length > 1024) throw new TypeError("invalid conversation id");
+      const conversation = brokerService.readConversationById
+        ? await brokerService.readConversationById(id)
+        : (() => {
+            const allConversations = runtime.peek?.()?.conversations ?? runtime.snapshot().conversations;
+            return Object.hasOwn(allConversations, id) ? allConversations[id]! : null;
+          })();
+      json(response, conversation ? 200 : 404, conversation ? { conversation } : { error: "conversation_not_found" });
+    } catch (error) {
+      json(response, error instanceof TypeError || error instanceof URIError ? 400 : 503,
+        { error: "conversation_read_unavailable", detail: error instanceof Error ? error.message : String(error) });
+    }
+    return;
+  }
+
   if (method === "GET" && url.pathname === "/v1/conversation-projection") {
     if (!brokerService.readConversationProjection) {
       notFound(response);
@@ -3160,6 +3210,29 @@ export function createBrokerHttpRouter(
         ...(timingDesc ? { desc: timingDesc } : {}),
       }]),
     });
+    return;
+  }
+
+  const budgetSession = method === "GET" ? url.pathname.match(/^\/v1\/budget\/sessions\/([^/]+)$/) : null;
+  if (budgetSession || (method === "GET" && (url.pathname === "/v1/budget/usage" || url.pathname === "/v1/budget/summary"))
+    || (method === "POST" && url.pathname === "/v1/budget/usage")) {
+    let query: BudgetQuery;
+    try {
+      query = method === "GET" ? budgetRead(url, budgetSession?.[1])
+        : budgetWrite(await readRequestBody(request, { maxBytes: 1024 * 1024 }));
+    } catch (error) {
+      badRequest(response, error);
+      return;
+    }
+    if (!brokerService.budget) {
+      json(response, 503, { error: "budget_storage_unavailable" });
+      return;
+    }
+    try {
+      json(response, 200, await brokerService.budget(query));
+    } catch {
+      json(response, 503, { error: "budget_storage_unavailable" });
+    }
     return;
   }
 
@@ -4310,7 +4383,7 @@ export function createBrokerHttpRouter(
   }
 
   if (method === "GET" && url.pathname === "/v1/mesh/nodes") {
-    json(response, 200, runtime.snapshot().nodes);
+    json(response, 200, runtime.peek?.()?.nodes ?? runtime.snapshot().nodes);
     return;
   }
 

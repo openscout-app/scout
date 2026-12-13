@@ -954,6 +954,15 @@ export class RecoverableSQLiteProjection {
     }
   }
 
+  async budget(query: import("./broker-budget.js").BudgetQuery): Promise<unknown> {
+    if (this.closed || this.options.disabled) throw new Error("Budget storage is unavailable.");
+    return this.enqueueResult(async () => {
+      const store = await this.ensureStore();
+      if (!store) throw new Error("Budget storage is unavailable.");
+      return store.budget(query);
+    });
+  }
+
   async readMessages(ids: readonly string[]): Promise<Map<string, MessageRecord>> {
     if (ids.length > 128) throw new Error("historical_message_read_capacity");
     if (this.closed || this.options.disabled) throw new Error("Historical message storage is unavailable.");

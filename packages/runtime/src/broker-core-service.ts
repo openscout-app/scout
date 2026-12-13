@@ -54,6 +54,7 @@ import { listBrokerMessagesAsync } from "./broker-core-message-read-model.js";
 import type { BrokerRouteTargetInput } from "./scout-dispatcher.js";
 import {
   createRuntimeRegistrySnapshot,
+  queryRuntimeIdentitySnapshot,
   queryRuntimeRegistrySnapshot,
   queryRuntimeRegistrySnapshotAsync,
   queryRuntimeNotificationRouting,
@@ -138,6 +139,7 @@ export type BrokerCoreServiceDeps = {
   readStartupStatus?: () => ScoutBrokerStartupStatus;
   readStorageStatus?: () => ScoutBrokerStorageStatus;
   readMemoryStatus?: () => unknown;
+  budget?: ActiveScoutBrokerService["budget"];
   readHome?: () => Promise<unknown>;
   readMeshNodeState?: (query?: import("./mesh-node-state.js").MeshNodeStateQuery) => Promise<unknown> | unknown;
   readCapabilities?: (
@@ -862,6 +864,7 @@ export function createBrokerCoreService(
   const readConversationProjection = deps.projection.conversationSnapshot;
   const withSnapshot:NonNullable<ActiveScoutBrokerService['withSnapshot']>=async(query,consume,options)=>{
     if(query.scope==='agents')return consume(createRuntimeRegistrySnapshot({agents:currentLocalAgentRecords(deps.runtime.peek().agents,deps.nodeId)}));
+    if(query.scope==='identity')return consume(queryRuntimeIdentitySnapshot(deps.runtime.peek()));
     return withMessageCapture(deps.runtime.peek().messages,async messages=>{const snapshot=deps.runtime.snapshot();snapshot.messages=messages;return consume(await queryRuntimeRegistrySnapshotAsync(snapshot,query,options));},{...options,stream:true});
   };
   return protectAssistantService({
@@ -908,12 +911,28 @@ export function createBrokerCoreService(
         },
       };
     },
+    budget: deps.budget,
     readHome: deps.readHome,
     readMeshNodeState: deps.readMeshNodeState,
     readNode: async () => deps.localNode,
     withSnapshot,
     readSnapshot: async(query)=>withSnapshot(query??{},async snapshot=>({...snapshot,messages:await materializeMessageRecords(snapshot.messages)})),
     readNotificationRouting: async () => queryRuntimeNotificationRouting(deps.runtime.peek()),
+    readConversations: async (query) => {
+      const peek = deps.runtime.peek();
+      const kind = query?.kind?.trim() || undefined;
+      const conversations = kind
+        ? Object.fromEntries(Object.entries(peek.conversations).filter(([, c]) => c.kind === kind))
+        : { ...peek.conversations };
+      return {
+        conversations,
+        ...(query?.includeReadCursors ? { readCursors: { ...peek.readCursors } } : {}),
+      };
+    },
+    readConversationById: async (id) => {
+      const conversations = deps.runtime.peek().conversations;
+      return Object.hasOwn(conversations, id) ? conversations[id]! : null;
+    },
     ...(readConversationProjection
       ? {
           readConversationProjection: async (query) =>

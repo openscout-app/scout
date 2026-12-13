@@ -35,7 +35,7 @@ type Env = Record<string, string | undefined>;
 
 export const OPENSCOUT_PROD_INSTANCE = "prod";
 export const OPENSCOUT_DEV_INSTANCE = "dev";
-/** Every non-prod instance lives under `~/.openscout/instances/<name>`. */
+/** Non-prod instances share a parent with their registry. */
 export const OPENSCOUT_INSTANCES_DIRECTORY = "instances";
 
 /** Prod's fixed port map. Mirrors OPENSCOUT_PORTS in local-config.ts. */
@@ -123,7 +123,7 @@ export const OPENSCOUT_INSTANCE_AVOIDED_PORTS: readonly number[] = [
 
 // ── Instance registry ───────────────────────────────────────────────────────
 //
-// ~/.openscout/instances (OPENSCOUT_INSTANCE_REGISTRY overrides) records which
+// The instance registry (OPENSCOUT_INSTANCE_REGISTRY overrides) records which
 // non-prod instance owns which port block, with no shared read-modify-write:
 //
 //   .slots/<portBase>     created with O_EXCL; content = the owning instance.
@@ -173,10 +173,19 @@ function testStallAfterSlot(env: Env): void {
 }
 const LEGACY_LEDGER_FILE = ".ledger.json";
 
-/** `~/.openscout/instances` (OPENSCOUT_INSTANCE_REGISTRY overrides). */
+/** Migration moves the registry and its default roots as one directory.
+ * Keep unmigrated homes in place until the journalled move actually runs. */
+function instanceDirectory(home: string): string {
+  const migrated = join(home, ".openscout", "state", OPENSCOUT_INSTANCES_DIRECTORY);
+  const legacy = join(home, ".openscout", OPENSCOUT_INSTANCES_DIRECTORY);
+  if (existsSync(migrated)) return migrated;
+  if (existsSync(legacy)) return legacy;
+  return existsSync(join(home, ".openscout", "state")) ? migrated : legacy;
+}
+
 export function openScoutInstanceRegistryDir(env: Env = process.env, home: string = homedir()): string {
   return env.OPENSCOUT_INSTANCE_REGISTRY?.trim()
-    || join(home, ".openscout", OPENSCOUT_INSTANCES_DIRECTORY);
+    || instanceDirectory(home);
 }
 
 function slotsDir(env: Env, home: string): string {
@@ -505,7 +514,7 @@ function isValidInstanceBlockBase(base: number): boolean {
 
 /** Default root of a non-prod instance (OPENSCOUT_INSTANCE_ROOT may move it). */
 function defaultInstanceRoot(home: string, name: string): string {
-  return join(home, ".openscout", OPENSCOUT_INSTANCES_DIRECTORY, name);
+  return join(instanceDirectory(home), name);
 }
 
 /**
@@ -681,7 +690,7 @@ export function openScoutInstanceLivenessProbes(
   entry: OpenScoutInstanceLedgerEntry,
   home: string = homedir(),
 ): { root: string; ports: number[]; pids: number[] } {
-  const root = entry.root ?? join(home, ".openscout", OPENSCOUT_INSTANCES_DIRECTORY, name);
+  const root = entry.root ?? defaultInstanceRoot(home, name);
   const ports = new Set<number>(
     Object.values(deriveOpenScoutInstancePorts(name, { OPENSCOUT_INSTANCE_PORT_BASE: String(entry.portBase) })),
   );
@@ -879,7 +888,7 @@ export function repairOpenScoutInstanceRegistry(
 
   const rootsOnDisk = (() => {
     try {
-      return readdirSync(join(home, ".openscout", OPENSCOUT_INSTANCES_DIRECTORY), { withFileTypes: true })
+      return readdirSync(instanceDirectory(home), { withFileTypes: true })
         .filter((entry) => entry.isDirectory() && safeNormalize(entry.name) === entry.name)
         .map((entry) => entry.name);
     } catch {
@@ -1190,7 +1199,7 @@ export function deriveOpenScoutInstanceLayout(options: OpenScoutInstanceLayoutOp
   const explicitRoot = env.OPENSCOUT_INSTANCE_ROOT?.trim();
   const root = explicitRoot
     ? resolve(expandHome(explicitRoot, home))
-    : ledger?.instances[name]?.root ?? join(home, ".openscout", OPENSCOUT_INSTANCES_DIRECTORY, name);
+    : ledger?.instances[name]?.root ?? defaultInstanceRoot(home, name);
   const supportDirectory = join(root, "support");
   const runtimeDirectory = join(supportDirectory, "runtime");
   const nodeQualifier = `${hostLabel}-${name}`;
@@ -1667,9 +1676,9 @@ export function findOpenScoutInstanceIsolationViolations(
     prod.relayHub,
     prod.socketDirectory,
   ].map(canonicalPath);
-  // Instance roots live under ~/.openscout/instances; that subtree is the only
-  // part of prod's homes an instance may write.
-  const carveOuts = [join(prod.openscoutHome, OPENSCOUT_INSTANCES_DIRECTORY)].map(canonicalPath);
+  // Only the active instance subtree is writable. A registry override must
+  // never carve an arbitrary directory out of production state.
+  const carveOuts = [instanceDirectory(resolvedHome)].map(canonicalPath);
 
   const paths: IsolationCheck[] = [
     ...PATH_ENV_KEYS
@@ -1761,7 +1770,7 @@ export function assertOpenScoutInstanceIsolation(
     [
       `Refusing to start ${surface} for OpenScout instance "${name}": it would touch the prod instance.`,
       ...violations.map((violation) => `  - ${violation}`),
-      `A non-prod instance keeps its own directories (under ~/.openscout/instances/${name}), its own port block`,
+      `A non-prod instance keeps its own directories (under ${instanceDirectory(options.home ?? homedir())}/${name}), its own port block`,
       "and its own service. Unset the overrides above, or run without OPENSCOUT_INSTANCE to act on prod.",
     ].join("\n"),
     violations,

@@ -1,0 +1,2 @@
+CREATE INDEX IF NOT EXISTS `idx_budget_usage_events_agent` ON `budget_usage_events` (`agent_id`,"occurred_at" desc);--> statement-breakpoint
+CREATE INDEX IF NOT EXISTS `idx_budget_usage_events_work` ON `budget_usage_events` (`work_id`,"occurred_at" desc);

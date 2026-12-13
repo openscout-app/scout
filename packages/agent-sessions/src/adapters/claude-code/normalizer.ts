@@ -24,6 +24,7 @@ import type {
 import {
   boundOpaqueValue,
   boundActionInlineText,
+  extractBoundedStructuredToolResult,
   MAX_ACTION_OUTPUT_EVENT_UTF8_BYTES,
   MAX_DIAGNOSTIC_UTF8_BYTES,
   MAX_OPAQUE_BLOCK_VALUE_UTF8_BYTES,
@@ -247,6 +248,9 @@ export class ClaudeCodeEventNormalizer implements HarnessEventNormalizer {
     if (typeof event.model === "string" && event.model.trim()) {
       this.session.model = event.model;
     }
+    if (typeof event.apiKeySource === "string") {
+      this.session.providerMeta = { ...this.session.providerMeta, apiKeySource: event.apiKeySource };
+    }
     // Topology refresh is a filesystem side effect owned by the live shell.
     // Fixtures pass topology_observed separately when needed.
     return [this.sessionUpdateEvent()];
@@ -302,12 +306,17 @@ export class ClaudeCodeEventNormalizer implements HarnessEventNormalizer {
     const content = asRecord(event.message)?.content ?? event.content;
     if (!Array.isArray(content)) return [];
 
+    const toolResults = content
+      .map((part) => asRecord(part))
+      .filter((record): record is Record<string, unknown> => record?.type === "tool_result");
+    const sharedToolUseResult = toolResults.length === 1 ? event.toolUseResult : undefined;
     const events: AgentSessionStreamEvent[] = [];
-    for (const part of content) {
-      const record = asRecord(part);
-      if (record?.type === "tool_result") {
-        events.push(...this.handleToolResult(record));
-      }
+    for (const record of toolResults) {
+      events.push(...this.handleToolResult(
+        sharedToolUseResult !== undefined && record.toolUseResult === undefined
+          ? { ...record, toolUseResult: sharedToolUseResult }
+          : record,
+      ));
     }
     return events;
   }
@@ -553,15 +562,26 @@ export class ClaudeCodeEventNormalizer implements HarnessEventNormalizer {
         };
       }
     }
+    const block = this.currentTurn.blocks.find((entry) => entry.id === blockId);
+    const statusEvent: Extract<AgentSessionStreamEvent, { event: "block:action:status" }> = {
+      event: "block:action:status",
+      sessionId: this.session.id,
+      turnId: this.currentTurn.id,
+      blockId,
+      status,
+    };
+    if (block?.type === "action" && block.action.kind === "tool_call") {
+      const structuredResult = extractBoundedStructuredToolResult(
+        event,
+        utf8ByteLength(JSON.stringify(statusEvent)) + 64,
+      );
+      if (structuredResult !== undefined) {
+        statusEvent.meta = { result: structuredResult };
+      }
+    }
     return [
       ...outputEvents,
-      {
-        event: "block:action:status",
-        sessionId: this.session.id,
-        turnId: this.currentTurn.id,
-        blockId,
-        status,
-      },
+      statusEvent,
       {
         event: "block:end",
         sessionId: this.session.id,
@@ -734,6 +754,7 @@ export class ClaudeCodeEventNormalizer implements HarnessEventNormalizer {
     const cost = event.total_cost_usd;
     this.session.providerMeta = {
       ...(this.session.providerMeta ?? {}),
+      usageTurnId: this.currentTurn?.id,
       usage: {
         inputTokens: count(usage.input_tokens) + cacheRead + cacheWrite,
         outputTokens: count(usage.output_tokens),

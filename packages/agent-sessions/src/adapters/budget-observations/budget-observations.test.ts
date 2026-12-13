@@ -183,6 +183,61 @@ describe("adapter budget observations", () => {
     ]);
   });
 
+  test("meters ACP results and Pi steps without counting context capacity as tokens or estimates as spend", () => {
+    for (const [harness, model, provider] of [
+      ["opencode", "openai/gpt-5.6-sol#high", "openai"],
+      ["antigravity", "gemini-3.1-pro-preview", "google"],
+      ["kimi", "kimi-k3", "moonshot"], ["grok", "grok-4.7", "xai"],
+      ["cursor", "claude-sonnet-4-6", "anthropic"], ["devin", "gpt-6-luna", "openai"],
+    ]) {
+      const input = { id: "endpoint", harness, model, transport: harness + "_acp" };
+      const result = readAdapterBudgetObservations({
+        ...input, providerMeta: { acp: { usageTurnId: "t", usage: {
+          inputTokens: 100, outputTokens: 40, cachedInputTokens: 20, reasoningTokens: 30, costUsd: 0.01,
+        } } },
+      });
+      expect(result.usage[0]).toMatchObject({
+        provider, source: "provider_reported", turnId: "t", billedUsd: harness === "antigravity" ? 0 : 0.01,
+        metadata: { billingMode: harness === "antigravity" ? "subscription" : "api" },
+        usage: { totalTokens: 140, cacheReadInputTokens: 20, reasoningOutputTokens: 30 },
+      });
+      expect(result.usage[0]?.estimatedUsd).toBeGreaterThan(0);
+      expect(readAdapterBudgetObservations({ ...input, providerMeta: { usage: { used: 100, size: 1000 } } }).usage).toEqual([]);
+    }
+    const pi = readAdapterBudgetObservations({
+      id: "pi", harness: "pi", model: "gpt-6-luna", providerMeta: {
+        usage: { input: 90, cacheRead: 9, cacheWrite: 1, output: 50 },
+      },
+    }).usage[0]!;
+    expect(pi.usage.inputTokens).toBe(100);
+    expect(pi.usage.totalTokens).toBe(150);
+    expect(pi.estimatedUsd).toBeCloseTo(0.000035, 9);
+    expect(pi.billedUsd).toBeUndefined();
+  });
+
+  test("separates account coverage, API credentials and missing signals across shared adapters", () => {
+    for (const [harness, providerMeta, billingMode] of [
+      ["codex", { observeQuota: { planType: "pro" } }, "subscription"],
+      ["claude", { apiKeySource: "ANTHROPIC_API_KEY" }, "api"],
+      ["claude", { planType: "Max" }, "subscription"],
+      ["antigravity", { acp: { authMethodId: "oauth-personal" } }, "subscription"],
+      ["antigravity", { acp: { authMethodId: "api-key" } }, "api"],
+      ["pi", { observeRuntime: { modelProvider: "openai-codex" } }, "subscription"],
+      ["pi", { provider: "openai" }, "unknown"],
+      ["opencode", { planType: "plus", billingMode: "api" }, "api"],
+      ["opencode", { billingMode: "unknown" }, "unknown"],
+    ] as const) {
+      const [event] = readAdapterBudgetObservations({
+        id: harness, harness, model: "unlisted",
+        providerMeta: { ...providerMeta, usage: { inputTokens: 100, outputTokens: 75, costUsd: 0 } },
+      }).usage;
+      expect(event, harness).toMatchObject({
+        metadata: { billingMode }, estimatedUsd: null, usage: { totalTokens: 175 },
+      });
+      if (billingMode === "subscription") expect(event?.billedUsd).toBe(0);
+    }
+  });
+
   test("does not interpret unknown adapter metadata", () => {
     const observations = readAdapterBudgetObservations({
       id: "endpoint-unknown",
