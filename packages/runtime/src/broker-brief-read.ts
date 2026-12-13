@@ -9,7 +9,7 @@ import type {
   ObservedSessionRadar,
   ProviderQuotaRead,
 } from "@openscout/protocol";
-import { projectFlightBriefSummary } from "@openscout/protocol";
+import { BUILT_IN_AGENT_DEFINITION_IDS, projectFlightBriefSummary } from "@openscout/protocol";
 import { readProviderQuotas } from "./broker-provider-quota-read.js";
 
 export const BROKER_BRIEF_SCHEMA = "scout.brief/v1" as const;
@@ -275,7 +275,13 @@ function projectBriefAgents(
 
   const items: BrokerBriefAgentItem[] = [];
   for (const agentId of agentIds) {
+    if (agentId === "operator") continue;
     const agent = agentsMap?.[agentId];
+    const definitionId =
+      agent?.definitionId?.trim()
+      || (typeof agent?.metadata?.definitionId === "string" ? agent.metadata.definitionId.trim() : "")
+      || agentId;
+    if (BUILT_IN_AGENT_DEFINITION_IDS.has(definitionId)) continue;
     const endpoints = (localEndpointsByAgent.get(agentId) ?? [])
       .slice()
       .sort((a, b) => endpointStateRank(a.state) - endpointStateRank(b.state));

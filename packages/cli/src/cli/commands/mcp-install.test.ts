@@ -68,7 +68,7 @@ describe("shared Scout MCP install", () => {
     expect(install(false, true)).toBe("installed");
     expect(calls).toEqual([["mcp", "list"]]);
     expect(install()).toBe("installed");
-    expect(calls.at(-1)).toEqual(["mcp", "add", "--type", "stdio", "scout", "/bin/scout", "mcp"]);
+    expect(calls.at(-1)).toEqual(["mcp", "add", "--type", "stdio", "scout", "/bin/scout", "mcp", "--profile", "lean"]);
     listing = "scout   stdio   /custom/scout";
     expect(install()).toBe("already_installed");
     expect(calls.at(-1)).toEqual(["mcp", "list"]);
@@ -180,6 +180,7 @@ describe("shared Scout MCP install", () => {
     expect(readSharedMcpOptIn(dir)).toBeNull();
     expect(existsSync(join(dir, "shared-mcp.json"))).toBe(false);
     expect(calls.every((call) => call.args[1] === "get")).toBe(true);
+    expect(lines[0]).toContain("profile: lean");
     expect(lines).toContain(`[codex] Would run: /tmp/codex mcp add scout --url ${SHARED_URL}`);
   });
 
@@ -404,13 +405,14 @@ describe("installScoutMcpForHosts for Zed", () => {
   test("creates the settings file when Zed has none yet", () => {
     const settingsPath = settingsFile();
 
+    const zedExpected = { command: "/opt/scout/bin/scout", args: ["mcp", "--profile", "lean"] };
     expect(installZed(settingsPath)).toEqual({
       host: "zed",
       status: "installed",
       detail: `Installed scout MCP for Zed in ${settingsPath}.`,
     });
     expect(JSON.parse(readFileSync(settingsPath, "utf8"))).toEqual({
-      context_servers: { scout: launch },
+      context_servers: { scout: zedExpected },
     });
     expect(existsSync(`${settingsPath}.scout-backup`)).toBe(false);
   });
@@ -444,7 +446,10 @@ describe("installScoutMcpForHosts for Zed", () => {
       detail: `Zed has a different scout entry in ${settingsPath}. Rerun with --force to replace it.`,
     });
     expect(installZed(settingsPath, { force: true })?.status).toBe("installed");
-    expect(JSON.parse(readFileSync(settingsPath, "utf8")).context_servers.scout).toEqual(launch);
+    expect(JSON.parse(readFileSync(settingsPath, "utf8")).context_servers.scout).toEqual({
+      command: "/opt/scout/bin/scout",
+      args: ["mcp", "--profile", "lean"],
+    });
   });
 
   test("dry-run describes the change without writing", () => {
@@ -453,7 +458,7 @@ describe("installScoutMcpForHosts for Zed", () => {
     expect(installZed(settingsPath, { dryRun: true })).toEqual({
       host: "zed",
       status: "installed",
-      detail: `Would add context_servers.scout in ${settingsPath}: /opt/scout/bin/scout mcp`,
+      detail: `Would add context_servers.scout in ${settingsPath}: /opt/scout/bin/scout mcp --profile lean`,
     });
     expect(existsSync(settingsPath)).toBe(false);
   });
@@ -558,13 +563,14 @@ describe("installScoutMcpForHosts for Claude Desktop, T3 Code, Cursor, OpenCode,
     expect(ocJson.mcp.scout).toEqual({
       type: "local",
       command: ["/opt/scout/bin/scout", "mcp"],
+      environment: { OPENSCOUT_MCP_PROFILE: "lean" },
       enabled: true,
     });
 
     const hermesText = readFileSync(hermesPath, "utf8");
     expect(hermesText).toContain("# Personal Hermes config");
     expect(hermesText).toContain("filesystem:");
-    expect(hermesText).toContain("  scout:\n    command: \"/opt/scout/bin/scout\"\n    args: [\"mcp\"]");
+    expect(hermesText).toContain("  scout:\n    command: \"/opt/scout/bin/scout\"\n    args: [\"mcp\"]\n    env:\n      OPENSCOUT_MCP_PROFILE: \"lean\"");
     expect(hermesText).toContain("other_flag: true");
 
     // Re-running is idempotent, and conflicting entry requires --force
@@ -601,5 +607,97 @@ describe("installScoutMcpForHosts for Claude Desktop, T3 Code, Cursor, OpenCode,
     });
     expect(forced[0]?.status).toBe("installed");
     expect(readFileSync(hermesPath, "utf8")).toContain('command: "/other/scout"');
+  });
+
+  test("defaults fresh codex and claude installs to lean while preserving legacy shared opt-in profiles", async () => {
+    const calls: Call[] = [];
+    const outcomes = installScoutMcpForHosts({
+      env: {},
+      hosts: ["codex", "claude"],
+      force: false,
+      dryRun: false,
+      resolveHostPath: (host) => `/tmp/${host}`,
+      resolveLaunchCommand: () => ({ command: "/tmp/scout", args: ["mcp"] }),
+      run: recordingRunner(calls, 1),
+    });
+    expect(outcomes.map((o) => o.status)).toEqual(["installed", "installed"]);
+    expect(calls).toContainEqual({
+      command: "/tmp/codex",
+      args: ["mcp", "add", "scout", "--env", "OPENSCOUT_MCP_PROFILE=lean", "--", "/tmp/scout", "mcp"],
+    });
+    expect(calls).toContainEqual({
+      command: "/tmp/claude",
+      args: ["mcp", "add", "--scope", "user", "scout", "--", "/tmp/scout", "mcp", "--profile", "lean"],
+    });
+
+    // Legacy shared opt-in file without explicit profile field preserves "default" on re-run.
+    const legacyDir = mkdtempSync(join(tmpdir(), "scout-legacy-shared-"));
+    writeSharedMcpOptIn(legacyDir, 43115, 1);
+    const legacyLines = await enableSharedScoutMcp({
+      env: {},
+      hosts: ["codex"],
+      dryRun: true,
+      supportDirectory: legacyDir,
+      instance: { name: "prod", isProd: true },
+      port: 43115,
+      resolveHostPath: () => "/tmp/codex",
+      run: recordingRunner([]),
+      probeServer: async () => ({ reachable: true, profile: "default", status: 200, error: null }),
+    });
+    expect(legacyLines[0]).toContain("profile: default");
+
+    // Environment-only OPENSCOUT_MCP_PROFILE (e.g. via scout setup without pre-parsed profile) overrides defaults.
+    const envDir = mkdtempSync(join(tmpdir(), "scout-env-profile-"));
+    const envOcPath = join(envDir, "opencode.json");
+    const envT3Path = join(envDir, "t3.json");
+    const envCalls: Call[] = [];
+    const envOutcomes = installScoutMcpForHosts({
+      env: { OPENSCOUT_MCP_PROFILE: "full" },
+      hosts: ["codex", "claude", "opencode", "t3"],
+      force: false,
+      dryRun: false,
+      resolveHostPath: (host) => (host === "opencode" ? envOcPath : host === "t3" ? envT3Path : `/tmp/${host}`),
+      resolveLaunchCommand: () => ({ command: "/tmp/scout", args: ["mcp"] }),
+      run: recordingRunner(envCalls, 1),
+    });
+    expect(envOutcomes.map((o) => o.status)).toEqual(["installed", "installed", "installed", "installed"]);
+    expect(envCalls).toContainEqual({
+      command: "/tmp/codex",
+      args: ["mcp", "add", "scout", "--env", "OPENSCOUT_MCP_PROFILE=full", "--", "/tmp/scout", "mcp"],
+    });
+    expect(envCalls).toContainEqual({
+      command: "/tmp/claude",
+      args: ["mcp", "add", "--scope", "user", "scout", "--", "/tmp/scout", "mcp", "--profile", "full"],
+    });
+    expect(JSON.parse(readFileSync(envOcPath, "utf8")).mcp.scout.environment.OPENSCOUT_MCP_PROFILE).toBe("full");
+    expect(JSON.parse(readFileSync(envT3Path, "utf8")).mcpServers.scout.env.OPENSCOUT_MCP_PROFILE).toBe("full");
+
+    const envSharedDir = mkdtempSync(join(tmpdir(), "scout-env-shared-"));
+    const envSharedLines = await enableSharedScoutMcp({
+      env: { OPENSCOUT_MCP_PROFILE: "full" },
+      hosts: ["codex"],
+      dryRun: true,
+      supportDirectory: envSharedDir,
+      instance: { name: "prod", isProd: true },
+      port: 43115,
+      resolveHostPath: () => "/tmp/codex",
+      run: recordingRunner([]),
+    });
+    expect(envSharedLines[0]).toContain("profile: full");
+
+    // Explicit --profile overrides an invalid OPENSCOUT_MCP_PROFILE in --shared mode without throwing.
+    const overrideSharedDir = mkdtempSync(join(tmpdir(), "scout-override-shared-"));
+    const overrideSharedLines = await enableSharedScoutMcp({
+      env: { OPENSCOUT_MCP_PROFILE: "invalid" },
+      profile: resolveLocalMcpProfile("full"),
+      hosts: ["codex"],
+      dryRun: true,
+      supportDirectory: overrideSharedDir,
+      instance: { name: "prod", isProd: true },
+      port: 43115,
+      resolveHostPath: () => "/tmp/codex",
+      run: recordingRunner([]),
+    });
+    expect(overrideSharedLines[0]).toContain("profile: full");
   });
 });

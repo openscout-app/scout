@@ -139,10 +139,18 @@ export function renderScoutBriefText(brief: BrokerBriefPayload & {
   if (brief.agents.candidates.length === 0) {
     lines.push("  none");
   } else {
+    const selectorCounts = new Map<string, number>();
+    for (const agent of brief.agents.candidates) {
+      const sel = agent.selector || agent.agentId;
+      selectorCounts.set(sel, (selectorCounts.get(sel) ?? 0) + 1);
+    }
     for (const agent of brief.agents.candidates) {
       const selector = agent.selector || agent.agentId;
-      const meta = [agent.state, agent.harness, agent.workspace].filter(Boolean).join(" · ");
-      lines.push(`  ${selector} (${meta})`);
+      const disambiguator = (selectorCounts.get(selector) ?? 0) > 1 && agent.agentId !== selector
+        ? ` [${agent.agentId}]`
+        : "";
+      const meta = [agent.state, agent.harness, agent.model, agent.workspace].filter(Boolean).join(" · ");
+      lines.push(`  ${selector}${disambiguator} (${meta})`);
     }
   }
 
@@ -164,7 +172,9 @@ export function renderScoutBriefText(brief: BrokerBriefPayload & {
       lines.push("  none");
     } else {
       for (const flight of brief.flights.flights) {
-        lines.push(`  ${flight.id} · ${flight.state} -> ${flight.targetAgentId}`);
+        const labels = Array.isArray(flight.labels) && flight.labels.length > 0 ? ` [${flight.labels.join(", ")}]` : "";
+        const wait = flight.waitingOnKind ? ` (waiting: ${flight.waitingOnKind})` : "";
+        lines.push(`  ${flight.id} · ${flight.state} -> ${flight.targetAgentId}${labels}${wait}`);
       }
     }
   } else {

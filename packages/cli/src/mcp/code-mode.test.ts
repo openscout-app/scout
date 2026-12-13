@@ -206,6 +206,8 @@ async function connectTestServer(options: {
   onAskCalled?: () => void;
   askHandlerImpl?: NonNullable<Parameters<typeof createScoutMcpServer>[0]["dependencies"]>["scoutAskHandler"];
   defaultCurrentDirectory?: string;
+  agentsOverride?: Array<Record<string, unknown>>;
+  emptyProviders?: boolean;
 } = {}) {
   const watchStorePath = options.watchStorePath ?? makeWatchStorePath();
   let claudeRem = options.claudeRemaining ?? 64;
@@ -245,6 +247,9 @@ async function connectTestServer(options: {
         options.onSearchAgentsBrokerUrl?.(input.brokerUrl);
         if (options.searchAgentsDelayMs) {
           await new Promise((resolve) => setTimeout(resolve, options.searchAgentsDelayMs));
+        }
+        if (options.agentsOverride) {
+          return options.agentsOverride as any;
         }
         return [
           {
@@ -293,6 +298,13 @@ async function connectTestServer(options: {
           }),
       readProviderUsage: async (readOpts) => {
         if (readOpts.refresh) options.onRefreshRequested?.();
+        if (options.emptyProviders) {
+          return {
+            generatedAt: NOW,
+            providers: [],
+            windows: [],
+          } as any;
+        }
         return makeUsageReport(claudeRem, codexRem);
       },
       providerQuotaWatchStorePath: watchStorePath,
@@ -2689,6 +2701,58 @@ describe("providers and scout_query MCP tools", () => {
       expect(text).toContain("Flights: unscoped");
     } finally {
       await unscopedHarness.close();
+    }
+
+    // 13. Zero-arg scout_query({}) disambiguates shared handles inline and renders calm "Providers: none cached".
+    const disambigHarness = await connectTestServer({
+      profile: "lean",
+      injectProviderIdentity: false,
+      emptyProviders: true,
+      agentsOverride: [
+        {
+          agentId: "auditor.alpha.ab",
+          label: "Auditor Alpha",
+          defaultLabel: "Auditor Alpha",
+          displayName: "Auditor Alpha",
+          handle: "@auditor",
+          selector: "@auditor",
+          defaultSelector: "@auditor",
+          state: "idle",
+          registrationKind: "broker",
+          routable: true,
+          harness: "codex",
+          model: "gpt-6.3-astra",
+          workspace: "sandbox-app",
+          node: "node-local",
+        },
+        {
+          agentId: "auditor.beta.ab",
+          label: "Auditor Beta",
+          defaultLabel: "Auditor Beta",
+          displayName: "Auditor Beta",
+          handle: "@auditor",
+          selector: "@auditor",
+          defaultSelector: "@auditor",
+          state: "idle",
+          registrationKind: "broker",
+          routable: true,
+          harness: "claude",
+          model: "sonnet-4-6",
+          workspace: "sandbox-app",
+          node: "node-local",
+        },
+      ],
+    });
+    try {
+      const res = await disambigHarness.client.callTool({ name: "scout_query", arguments: {} });
+      expect(res.isError).not.toBe(true);
+      const text = (res.content as Array<{ type: string; text: string }>)[0]?.text ?? "";
+      expect(text).toContain("@auditor [auditor.alpha.ab] (idle · codex · gpt-6.3-astra · sandbox-app)");
+      expect(text).toContain("@auditor [auditor.beta.ab] (idle · claude · sonnet-4-6 · sandbox-app)");
+      expect(text).toContain("Providers: none cached");
+      expect(text).not.toContain("Providers: unresolved");
+    } finally {
+      await disambigHarness.close();
     }
   });
 });

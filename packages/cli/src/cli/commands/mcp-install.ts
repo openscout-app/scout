@@ -64,6 +64,7 @@ const HOST_ALIASES: Record<string, ScoutMcpInstallHost> = {
 };
 
 const UI_MCP_APPS_DEFAULT_PROFILE = "default,chat,routing,operator,apps";
+const CODING_AGENT_DEFAULT_PROFILE = "lean";
 
 type ScoutMcpInstallOptions = {
   profile?: LocalMcpProfile;
@@ -279,6 +280,12 @@ export function renderMcpInstallHelp(): string {
     "T3 Code (`t3` / `t3-code`), Cursor, OpenCode, Hermes, and Zed safely merge",
     "into their user config files and save a `.scout-backup` copy first.",
     "",
+    "Coding-agent hosts (`codex`, `claude`, `antigravity`, `opencode`, `hermes`,",
+    "`zed`, and `--shared`) default to the 5-tool `lean` profile (`scout_query`,",
+    "`ask`, `reply`, `invocations_wait`, `show`) unless `--profile` or",
+    "`OPENSCOUT_MCP_PROFILE` is set (use `--profile default`, `lean,computer`,",
+    "or `full` to widen the tool set).",
+    "",
     "UI-capable hosts (`claude-desktop`, `t3`, `cursor`) default to the full",
     "SEP-1865 MCP Apps profile (`default,chat,routing,operator,apps`) unless",
     "an explicit `--profile` is provided.",
@@ -379,6 +386,7 @@ function installThroughHostCli(input: {
   host: CliHost;
   executablePath: string;
   transport: ScoutMcpTransport;
+  explicitProfile?: boolean;
   force: boolean;
   dryRun: boolean;
   run: CommandRunner;
@@ -389,7 +397,7 @@ function installThroughHostCli(input: {
     return {
       host: input.host,
       status: "already_installed",
-      detail: `${label} already has a scout MCP entry.${input.transport.kind === "stdio" && input.transport.profile ? " Rerun with --force to set its profile." : ""}`,
+      detail: `${label} already has a scout MCP entry.${input.explicitProfile ? " Rerun with --force to set its profile." : ""}`,
     };
   }
 
@@ -545,7 +553,7 @@ function installForConfigFileHost(input: {
     input.profile
     ?? (input.host === "claude-desktop" || input.host === "t3" || input.host === "cursor"
       ? UI_MCP_APPS_DEFAULT_PROFILE
-      : undefined);
+      : CODING_AGENT_DEFAULT_PROFILE);
 
   let plan: ConfigEditPlan;
   try {
@@ -658,11 +666,16 @@ export function installScoutMcpForHosts(input: {
 }): HostInstallOutcome[] {
   const sharedUrl = input.sharedUrl ?? null;
   let launch: ScoutMcpLaunchCommand | null = null;
+  const resolvedExplicitProfile = sharedUrl
+    ? input.profile
+    : (input.profile ?? selectedLocalMcpProfile(undefined, input.env));
+  const explicitProfileName = resolvedExplicitProfile?.name;
+  const codingAgentProfileName = explicitProfileName ?? CODING_AGENT_DEFAULT_PROFILE;
   // Resolved only when a host needs the stdio command, so --shared works without a stable launcher.
   const stdioLaunch = (host: ScoutMcpInstallHost) => {
     launch ??= (input.resolveLaunchCommand ?? resolveCurrentScoutMcpLaunchCommand)(input.env);
-    if (host === "codex" || !input.profile) return launch;
-    return { ...launch, args: [...launch.args, "--profile", input.profile.name] };
+    if (host === "codex") return launch;
+    return { ...launch, args: [...launch.args, "--profile", codingAgentProfileName] };
   };
   const run = input.run
     ?? (input.context ? defaultCommandRunner(input.context) : undefined);
@@ -695,7 +708,7 @@ export function installScoutMcpForHosts(input: {
         return { host, status: "failed", detail: "Antigravity could not list its MCP servers." };
       }
       if (!input.force && /^\s*scout\s+(?:stdio|http)\b/m.test(listed.stdout)) {
-        return { host, status: "already_installed", detail: `Antigravity already has a scout MCP entry.${input.profile ? " Rerun with --force to set its profile." : ""}` };
+        return { host, status: "already_installed", detail: `Antigravity already has a scout MCP entry.${explicitProfileName ? " Rerun with --force to set its profile." : ""}` };
       }
       const launch = stdioLaunch(host);
       const args = ["mcp", "add", "--type", "stdio", "scout", launch.command, ...launch.args];
@@ -719,7 +732,7 @@ export function installScoutMcpForHosts(input: {
         host,
         configPath: executablePath,
         launch,
-        profile: input.profile?.name,
+        profile: explicitProfileName,
         force: input.force,
         dryRun: input.dryRun,
       });
@@ -727,7 +740,8 @@ export function installScoutMcpForHosts(input: {
     return installThroughHostCli({
       host,
       executablePath,
-      transport: sharedUrl ? { kind: "http", url: sharedUrl } : { kind: "stdio", ...stdioLaunch(host), profile: input.profile?.name },
+      transport: sharedUrl ? { kind: "http", url: sharedUrl } : { kind: "stdio", ...stdioLaunch(host), profile: codingAgentProfileName },
+      explicitProfile: Boolean(explicitProfileName),
       // A shared install always replaces the per-session entry.
       force: input.force || sharedUrl !== null,
       dryRun: input.dryRun,
@@ -791,12 +805,14 @@ export async function enableSharedScoutMcp(input: {
   });
   const supportDirectory = resolution.effectiveSupportDirectory;
   const optInPath = sharedMcpOptInPath(supportDirectory);
+  const resolvedExplicitProfile = input.profile ?? selectedLocalMcpProfile(undefined, input.env);
   const previous = readSharedMcpOptIn(supportDirectory);
-  const profile = input.profile?.name ?? previous?.profile ?? "default";
+  const previousProfile = previous ? (previous.profile ?? "default") : null;
+  const profile = resolvedExplicitProfile?.name ?? previousProfile ?? CODING_AGENT_DEFAULT_PROFILE;
   // An active or draining server still has clients. Never silently change
   // their tool surface, or register a URL serving a different selection.
-  if (previous && profile !== (previous.profile ?? "default")) {
-    throw new ScoutCliError(`The shared server uses MCP profile "${previous.profile ?? "default"}". Run scout mcp install --force and let the old sessions exit before installing --shared --profile ${profile}.`);
+  if (previousProfile !== null && profile !== previousProfile) {
+    throw new ScoutCliError(`The shared server uses MCP profile "${previousProfile}". Run scout mcp install --force and let the old sessions exit before installing --shared --profile ${profile}.`);
   }
   const port = previous?.port ?? input.port ?? sharedMcpPort(input.env);
   const url = sharedMcpUrl(port);
@@ -819,6 +835,7 @@ export async function enableSharedScoutMcp(input: {
   }
   const install = () => installScoutMcpForHosts({
     env: input.env,
+    profile: resolvedExplicitProfile,
     hosts: input.hosts,
     force: true,
     dryRun: input.dryRun,
