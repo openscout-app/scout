@@ -385,4 +385,88 @@ describe("extension app.surfaces contract", () => {
     symlinkSync(outsideFile, join(symlinked.dir, "web/escape.html"));
     expect(findScoutExtension("badlink", symlinked.env)?.refusalReason).toBe("refused");
   });
+
+  test("validates mcp server args and mcp-app ui:// surfaces, and refuses malformed mcp metadata", () => {
+    const validMcpApp = createExtensionFixture("floor", {
+      api: 1,
+      command: "bin/scout-floor",
+      version: "0.1.0",
+      mcp: { args: ["mcp", "--readonly"] },
+      app: {
+        version: 1,
+        surfaces: [
+          {
+            id: "floor",
+            title: "Floor",
+            placement: "nav",
+            kind: "mcp-app",
+            resourceUri: "ui://floor/room.html",
+          },
+        ],
+      },
+    });
+
+    const ext = findScoutExtension("floor", validMcpApp.env);
+    expect(ext?.refused).toBeUndefined();
+    expect(ext?.mcp).toEqual({ args: ["mcp", "--readonly"] });
+    expect(ext?.app?.surfaces[0]).toMatchObject({
+      id: "floor",
+      title: "Floor",
+      placement: "nav",
+      kind: "mcp-app",
+      resourceUri: "ui://floor/room.html",
+    });
+    expect(readScoutExtensionSurface("floor", "floor", validMcpApp.env)).toBeUndefined();
+    expect(scoutExtensionDigest(ext!)).toHaveLength(64);
+
+    const missingMcp = createExtensionFixture("nomcp", {
+      api: 1,
+      command: "bin/scout-nomcp",
+      app: {
+        version: 1,
+        surfaces: [{ id: "room", title: "Room", placement: "nav", kind: "mcp-app", resourceUri: "ui://nomcp/room.html" }],
+      },
+    });
+    expect(findScoutExtension("nomcp", missingMcp.env)?.refusalReason).toBe("corrupt");
+
+    const badShellArgs = createExtensionFixture("badargs", {
+      api: 1,
+      command: "bin/scout-badargs",
+      mcp: { args: ["mcp; rm -rf /"] },
+    });
+    expect(findScoutExtension("badargs", badShellArgs.env)?.refusalReason).toBe("corrupt");
+
+    const badUri = createExtensionFixture("baduri", {
+      api: 1,
+      command: "bin/scout-baduri",
+      mcp: { args: ["mcp"] },
+      app: {
+        version: 1,
+        surfaces: [{ id: "room", title: "Room", placement: "nav", kind: "mcp-app", resourceUri: "https://example.com/app.html" }],
+      },
+    });
+    expect(findScoutExtension("baduri", badUri.env)?.refusalReason).toBe("corrupt");
+
+    const traversalUri = createExtensionFixture("travuri", {
+      api: 1,
+      command: "bin/scout-travuri",
+      mcp: { args: ["mcp"] },
+      app: {
+        version: 1,
+        surfaces: [{ id: "room", title: "Room", placement: "nav", kind: "mcp-app", resourceUri: "ui://travuri/../escape.html" }],
+      },
+    });
+    expect(findScoutExtension("travuri", traversalUri.env)?.refusalReason).toBe("corrupt");
+
+    const badKind = createExtensionFixture("badkind", {
+      api: 1,
+      command: "bin/scout-badkind",
+      mcp: { args: ["mcp"] },
+      app: {
+        version: 1,
+        surfaces: [{ id: "room", title: "Room", placement: "nav", kind: "react-bundle", resourceUri: "ui://badkind/room.html" }],
+      },
+    });
+    expect(findScoutExtension("badkind", badKind.env)?.refusalReason).toBe("incompatible");
+  });
 });
