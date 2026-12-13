@@ -73,16 +73,15 @@ function uniqueCandidates(candidates: CandidateInput[]): CandidateInput[] {
 
 function codexAppBundleCandidates(env: Record<string, string | undefined>): CandidateInput[] {
   const appNames = ["Codex.app", "ChatGPT.app"];
-  const candidates = appNames.flatMap((appName): CandidateInput[] => [
-    {
-      path: join("/Applications", appName, "Contents", "Resources", "codex"),
-      source: "codex_app_bundle",
-    },
-    {
-      path: join(env.HOME ?? "", "Applications", appName, "Contents", "Resources", "codex"),
-      source: "codex_app_bundle",
-    },
-  ]);
+  const candidates = appNames.flatMap((appName) =>
+    ["/Applications", join(env.HOME ?? "", "Applications")].flatMap((directory): CandidateInput[] => {
+      const resources = join(directory, appName, "Contents", "Resources");
+      return [
+        { path: join(resources, "codex"), source: "codex_app_bundle" },
+        { path: join(resources, "codex-cli", "bin", "codex"), source: "codex_app_bundle" },
+      ];
+    }),
+  );
   return candidates.filter((candidate) => candidate.path.trim().length > 0);
 }
 

@@ -81,6 +81,18 @@ describe("Codex executable inventory", () => {
     expect(inventory.selected?.source).toBe("codex_app_bundle");
   });
 
+  test("finds the nested ChatGPT CLI ahead of an older PATH runtime", async () => {
+    const home = mkdtempSync(join(tmpdir(), "openscout-codex-nested-"));
+    tempPaths.add(home);
+    const nested = join(home, "Applications", "ChatGPT.app", "Contents", "Resources", "codex-cli", "bin");
+    mkdirSync(nested, { recursive: true });
+    const bundled = fakeCodex(nested, "999.0.0");
+    fakeCodex(home, "0.162.1");
+    const env = { HOME: home, PATH: home };
+    expect(resolveCodexExecutableInventory(env).selectedPath).toBe(bundled);
+    expect(await resolveCodexExecutableAsync(env)).toBe(bundled);
+  });
+
   test("prefers an explicit executable even when PATH has a newer one", () => {
     const explicitRoot = mkdtempSync(join(tmpdir(), "openscout-codex-explicit-"));
     const pathRoot = mkdtempSync(join(tmpdir(), "openscout-codex-path-"));
