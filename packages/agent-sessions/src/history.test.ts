@@ -1348,4 +1348,107 @@ describe("history snapshot replay", () => {
       ["N2", "mid_turn", 0],
     ]);
   });
+
+  test("preserves structured MCP tool results on tool_call actions across Claude and Codex history", () => {
+    const radar = {
+      schema: "scout.session-radar/v1",
+      sessions: [{ identity: { nodeId: "local", harness: "codex", nativeSessionId: "abc" }, activity: { state: "working", lastActivityAt: 1000 } }],
+    };
+
+    // 1. Claude user record with human-readable content + top-level toolUseResult
+    const claudeSingle = createHistorySessionSnapshot({
+      adapterType: "claude-code",
+      path: "/tmp/claude-structured.jsonl",
+      baseTimestampMs: 1000,
+      content: [
+        JSON.stringify({ type: "user", message: { role: "user", content: "check radar" } }),
+        JSON.stringify({
+          type: "assistant",
+          message: {
+            role: "assistant",
+            content: [{ type: "tool_use", id: "tu-1", name: "mcp__scout__sessions_radar", input: {} }],
+          },
+        }),
+        JSON.stringify({
+          type: "user",
+          toolUseResult: { content: [{ type: "text", text: "Observed sessions (1)" }], structuredContent: radar },
+          message: {
+            role: "user",
+            content: [{ type: "tool_result", tool_use_id: "tu-1", content: [{ type: "text", text: "Observed sessions (1)" }] }],
+          },
+        }),
+      ].join("\n"),
+    });
+    const claudeAction = claudeSingle.snapshot.turns[0]?.blocks.find((b) => b.block.type === "action")?.block;
+    expect(claudeAction?.type === "action" && claudeAction.action.kind === "tool_call").toBe(true);
+    if (claudeAction?.type === "action" && claudeAction.action.kind === "tool_call") {
+      expect(claudeAction.action.output).toBe("Observed sessions (1)");
+      expect(claudeAction.action.result).toEqual({
+        content: [{ type: "text", text: "Observed sessions (1)" }],
+        structuredContent: radar,
+      });
+    }
+
+    // 2. Claude multi-tool_result message does not bleed top-level toolUseResult across calls,
+    //    while per-block structuredContent is kept on the matching tool_call.
+    const claudeMulti = createHistorySessionSnapshot({
+      adapterType: "claude-code",
+      path: "/tmp/claude-multi-structured.jsonl",
+      baseTimestampMs: 1000,
+      content: [
+        JSON.stringify({ type: "user", message: { role: "user", content: "run two tools" } }),
+        JSON.stringify({
+          type: "assistant",
+          message: {
+            role: "assistant",
+            content: [
+              { type: "tool_use", id: "tu-a", name: "mcp__scout__sessions_radar", input: {} },
+              { type: "tool_use", id: "tu-b", name: "Bash", input: { command: "pwd" } },
+            ],
+          },
+        }),
+        JSON.stringify({
+          type: "user",
+          toolUseResult: { ambiguous: true },
+          message: {
+            role: "user",
+            content: [
+              { type: "tool_result", tool_use_id: "tu-a", content: "Observed sessions (1)", structuredContent: radar },
+              { type: "tool_result", tool_use_id: "tu-b", content: "/tmp" },
+            ],
+          },
+        }),
+      ].join("\n"),
+    });
+    const multiActions = claudeMulti.snapshot.turns[0]?.blocks
+      .filter((b) => b.block.type === "action")
+      .map((b) => (b.block.type === "action" ? b.block.action : null));
+    expect(multiActions?.[0]?.kind === "tool_call" ? multiActions[0].result : undefined).toEqual(radar);
+    expect(multiActions?.[1]?.kind).toBe("command");
+
+    // 3. Codex function_call_output carrying structuredContent preserves it on action.result.
+    const codexStructured = createHistorySessionSnapshot({
+      adapterType: "codex",
+      path: "/tmp/rollout-structured.jsonl",
+      baseTimestampMs: 1000,
+      content: [
+        JSON.stringify({ type: "response_item", payload: { type: "function_call", call_id: "c-1", name: "mcp__scout__sessions_radar", arguments: "{}" } }),
+        JSON.stringify({
+          type: "response_item",
+          payload: {
+            type: "function_call_output",
+            call_id: "c-1",
+            output: "Observed sessions (1)",
+            structuredContent: radar,
+          },
+        }),
+      ].join("\n"),
+    });
+    const codexAction = codexStructured.snapshot.turns[0]?.blocks.find((b) => b.block.type === "action")?.block;
+    expect(codexAction?.type === "action" && codexAction.action.kind === "tool_call").toBe(true);
+    if (codexAction?.type === "action" && codexAction.action.kind === "tool_call") {
+      expect(codexAction.action.output).toBe("Observed sessions (1)");
+      expect(codexAction.action.result).toEqual(radar);
+    }
+  });
 });

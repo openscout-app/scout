@@ -294,6 +294,31 @@ function renderToolResultContent(content: unknown): string {
   return stringifyUnknown(content);
 }
 
+const MAX_STRUCTURED_TOOL_RESULT_BYTES = 128 * 1024;
+
+function extractStructuredToolResult(record: Record<string, unknown>): unknown {
+  const candidate =
+    record.structuredContent !== undefined
+      ? record.structuredContent
+      : record.structured_content !== undefined
+        ? record.structured_content
+        : record.toolUseResult !== undefined
+          ? record.toolUseResult
+          : undefined;
+  if (candidate === null || candidate === undefined || typeof candidate !== "object") {
+    return undefined;
+  }
+  try {
+    const serialized = JSON.stringify(candidate);
+    if (!serialized || Buffer.byteLength(serialized, "utf8") > MAX_STRUCTURED_TOOL_RESULT_BYTES) {
+      return undefined;
+    }
+  } catch {
+    return undefined;
+  }
+  return candidate;
+}
+
 function renderContentPartsText(content: unknown): string {
   if (typeof content === "string") {
     return content;
@@ -805,9 +830,13 @@ class ClaudeCodeHistoryParser {
       }) as Record<string, unknown>[];
 
       if (toolResults.length === content.length) {
+        const sharedToolUseResult = toolResults.length === 1 ? record.toolUseResult : undefined;
         for (const toolResult of toolResults) {
           this.handleToolResult({
             ...toolResult,
+            ...(sharedToolUseResult !== undefined && toolResult.toolUseResult === undefined
+              ? { toolUseResult: sharedToolUseResult }
+              : {}),
             tool_use_id: typeof toolResult.tool_use_id === "string"
               ? toolResult.tool_use_id
               : toolResult.id,
@@ -1141,6 +1170,10 @@ class ClaudeCodeHistoryParser {
       });
     }
 
+    const block = this.blockById.get(blockId);
+    const structuredResult = block?.type === "action" && block.action.kind === "tool_call"
+      ? extractStructuredToolResult(record)
+      : undefined;
     const status = record.is_error === true ? "failed" : "completed";
     this.emitEvent(capturedAt, {
       event: "block:action:status",
@@ -1148,9 +1181,9 @@ class ClaudeCodeHistoryParser {
       turnId: turn.id,
       blockId,
       status,
+      ...(structuredResult !== undefined ? { meta: { result: structuredResult } } : {}),
     });
 
-    const block = this.blockById.get(blockId);
     if (block) {
       this.emitBlockEnd(capturedAt, turn, block, status === "failed" ? "failed" : "completed");
     }
@@ -2041,14 +2074,18 @@ class CodexHistoryParser {
         this.handleToolCall(payload, capturedAt);
         break;
       case "function_call_output":
-      case "custom_tool_call_output":
+      case "custom_tool_call_output": {
+        const structuredResult = extractStructuredToolResult(payload)
+          ?? (isRecord(payload.output) ? extractStructuredToolResult({ structuredContent: payload.output }) : undefined);
         this.handleToolOutput(
           capturedAt,
           maybeString(payload.call_id),
           renderToolResultContent(payload.output),
           false,
+          structuredResult,
         );
         break;
+      }
       case "web_search_call":
         this.handleWebSearchCall(payload, capturedAt);
         break;
@@ -2270,6 +2307,7 @@ class CodexHistoryParser {
     toolCallId: string | undefined,
     output: string,
     isError: boolean,
+    structuredResult?: unknown,
   ): void {
     if (!toolCallId) {
       return;
@@ -2291,18 +2329,23 @@ class CodexHistoryParser {
       });
     }
 
+    const block = this.blockById.get(blockId);
     const exitCode = this.extractExitCode(output);
     const status = isError || (exitCode != null && exitCode !== 0) ? "failed" : "completed";
+    const meta: Record<string, unknown> = {};
+    if (exitCode != null) meta.exitCode = exitCode;
+    if (block?.type === "action" && block.action.kind === "tool_call" && structuredResult !== undefined) {
+      meta.result = structuredResult;
+    }
     this.emitEvent(capturedAt, {
       event: "block:action:status",
       sessionId: this.session.id,
       turnId: turn.id,
       blockId,
       status,
-      ...(exitCode != null ? { meta: { exitCode } } : {}),
+      ...(Object.keys(meta).length > 0 ? { meta } : {}),
     });
 
-    const block = this.blockById.get(blockId);
     if (block) {
       this.emitBlockEnd(capturedAt, turn, block, status === "failed" ? "failed" : "completed");
     }

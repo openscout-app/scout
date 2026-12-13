@@ -302,12 +302,17 @@ export class ClaudeCodeEventNormalizer implements HarnessEventNormalizer {
     const content = asRecord(event.message)?.content ?? event.content;
     if (!Array.isArray(content)) return [];
 
+    const toolResults = content
+      .map((part) => asRecord(part))
+      .filter((record): record is Record<string, unknown> => record?.type === "tool_result");
+    const sharedToolUseResult = toolResults.length === 1 ? event.toolUseResult : undefined;
     const events: AgentSessionStreamEvent[] = [];
-    for (const part of content) {
-      const record = asRecord(part);
-      if (record?.type === "tool_result") {
-        events.push(...this.handleToolResult(record));
-      }
+    for (const record of toolResults) {
+      events.push(...this.handleToolResult(
+        sharedToolUseResult !== undefined && record.toolUseResult === undefined
+          ? { ...record, toolUseResult: sharedToolUseResult }
+          : record,
+      ));
     }
     return events;
   }
@@ -553,6 +558,30 @@ export class ClaudeCodeEventNormalizer implements HarnessEventNormalizer {
         };
       }
     }
+    const block = this.currentTurn.blocks.find((entry) => entry.id === blockId);
+    const structuredCandidate =
+      event.structuredContent !== undefined
+        ? event.structuredContent
+        : event.structured_content !== undefined
+          ? event.structured_content
+          : event.toolUseResult;
+    let structuredResult: unknown;
+    if (
+      block?.type === "action"
+      && block.action.kind === "tool_call"
+      && structuredCandidate !== null
+      && structuredCandidate !== undefined
+      && typeof structuredCandidate === "object"
+    ) {
+      try {
+        const serialized = JSON.stringify(structuredCandidate);
+        if (serialized && Buffer.byteLength(serialized, "utf8") <= 128 * 1024) {
+          structuredResult = structuredCandidate;
+        }
+      } catch {
+        structuredResult = undefined;
+      }
+    }
     return [
       ...outputEvents,
       {
@@ -561,6 +590,7 @@ export class ClaudeCodeEventNormalizer implements HarnessEventNormalizer {
         turnId: this.currentTurn.id,
         blockId,
         status,
+        ...(structuredResult !== undefined ? { meta: { result: structuredResult } } : {}),
       },
       {
         event: "block:end",
