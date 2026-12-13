@@ -84,10 +84,10 @@ export function mobileCoordinationActivity(activity: WebFleetActivity[]): WebFle
     shown.add(message.id);
     const notice = kind !== "broker_notice" ? boardActivity(kind, message, meta, room) : {
       kind, title: pointer?.intent === "consult" ? "Routed a work request" : "Routed a message",
-      summary: "The broker notified the agent about a message in a channel.",
+      summary: "The runtime notified the agent about a message in a channel.",
     };
     return [{
-      ...item, ...notice, actorName: kind === "broker_notice" ? "Broker" : "Board", actorId: null,
+      ...item, ...notice, actorName: kind === "broker_notice" ? "Runtime" : "Board", actorId: null,
       actorHarness: null, actorModel: null, workspaceRoot: null, conversationId: null,
     }];
   });
@@ -111,7 +111,7 @@ function mobileWork(asks: WebFleetAsk[]) {
     const room = parseJson<Metadata>(message.room, {});
     const kind = mobileCoordinationKind(meta, room);
     if (!kind) return ask;
-    const task = kind === "broker_notice" ? "Broker delivery"
+    const task = kind === "broker_notice" ? "Runtime delivery"
       : [kind === "board_task" ? "Board" : "Board update", boardChannel(meta, room),
           boardActivity(kind, message, meta, room).summary].filter(Boolean).join(" · ");
     return { ...ask, task, conversationId: null };

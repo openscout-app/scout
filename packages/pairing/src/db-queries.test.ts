@@ -3205,7 +3205,7 @@ describe("web db query fleet", () => {
       });
       expect(rows.find(item => item.messageId === "quoted")).toMatchObject({ actorId: "operator", conversationId: "board-room" });
       expect(rows.find(item => item.messageId === "pointer-off-page")).toMatchObject({
-        actorId: null, actorName: "Broker", kind: "broker_notice", conversationId: null,
+        actorId: null, actorName: "Runtime", kind: "broker_notice", conversationId: null,
       });
       expect(queryFleet().activity.filter(item => item.ts === now)).toEqual(raw);
       store.recordMessage({
