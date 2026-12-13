@@ -286,7 +286,13 @@ function badRequest(response: RuntimeHttpResponseLike, error: unknown): void {
 
 export type BrokerHttpRuntime = {
   /** Metadata-only peek: endpoint readers must not detach/message-scan the registry. */
-  peek?: () => { endpoints: Record<string, AgentEndpoint>; flights?: Record<string, FlightRecord> };
+  peek?: () => {
+    nodes?: Record<string, NodeDefinition>;
+    endpoints: Record<string, AgentEndpoint>;
+    conversations?: Record<string, ConversationDefinition>;
+    readCursors?: Record<string, unknown>;
+    flights?: Record<string, FlightRecord>;
+  };
   attributionSnapshot?: () => RuntimeSnapshot;
   snapshot: () => { nodes: Record<string, NodeDefinition>; conversations: Record<string, ConversationDefinition>; messages?: Record<string, MessageRecord>; invocations?: Record<string, InvocationRequest> };
   recentEvents: (limit: number) => unknown;
@@ -3033,6 +3039,49 @@ export function createBrokerHttpRouter(
     return;
   }
 
+  if (method === "GET" && url.pathname === "/v1/conversations") {
+    if (denyRemoteMutation()) return;
+    if (brokerService.readConversations) {
+      json(response, 200, await brokerService.readConversations({
+        kind: url.searchParams.get("kind")?.trim() || undefined,
+        includeReadCursors: parseBooleanQueryParam(url.searchParams.get("includeReadCursors")),
+      }));
+      return;
+    }
+    const peek = runtime.peek?.();
+    const allConversations = peek?.conversations ?? runtime.snapshot().conversations;
+    const kind = url.searchParams.get("kind")?.trim() || undefined;
+    const conversations = kind
+      ? Object.fromEntries(Object.entries(allConversations).filter(([, c]) => c.kind === kind))
+      : { ...allConversations };
+    const includeReadCursors = parseBooleanQueryParam(url.searchParams.get("includeReadCursors"));
+    json(response, 200, {
+      conversations,
+      ...(includeReadCursors ? { readCursors: { ...(peek?.readCursors ?? {}) } } : {}),
+    });
+    return;
+  }
+
+  const conversationReadMatch = method === "GET" ? url.pathname.match(/^\/v1\/conversations\/([^/]+)$/) : null;
+  if (conversationReadMatch) {
+    if (denyRemoteMutation()) return;
+    try {
+      const id = decodeURIComponent(conversationReadMatch[1]!);
+      if (!id || id.length > 1024) throw new TypeError("invalid conversation id");
+      const conversation = brokerService.readConversationById
+        ? await brokerService.readConversationById(id)
+        : (() => {
+            const allConversations = runtime.peek?.()?.conversations ?? runtime.snapshot().conversations;
+            return Object.hasOwn(allConversations, id) ? allConversations[id]! : null;
+          })();
+      json(response, conversation ? 200 : 404, conversation ? { conversation } : { error: "conversation_not_found" });
+    } catch (error) {
+      json(response, error instanceof TypeError || error instanceof URIError ? 400 : 503,
+        { error: "conversation_read_unavailable", detail: error instanceof Error ? error.message : String(error) });
+    }
+    return;
+  }
+
   if (method === "GET" && url.pathname === "/v1/conversation-projection") {
     if (!brokerService.readConversationProjection) {
       notFound(response);
@@ -4296,7 +4345,7 @@ export function createBrokerHttpRouter(
   }
 
   if (method === "GET" && url.pathname === "/v1/mesh/nodes") {
-    json(response, 200, runtime.snapshot().nodes);
+    json(response, 200, runtime.peek?.()?.nodes ?? runtime.snapshot().nodes);
     return;
   }
 

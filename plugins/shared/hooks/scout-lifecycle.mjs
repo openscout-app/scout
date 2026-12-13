@@ -25,7 +25,7 @@ async function readStdin() {
   }
 }
 
-async function fetchSnapshot(brokerUrl) {
+async function fetchActiveFlightsPayload(brokerUrl) {
   const fixturePath = process.env.OPENSCOUT_HOOK_SNAPSHOT_FILE;
   if (fixturePath) {
     try {
@@ -37,7 +37,7 @@ async function fetchSnapshot(brokerUrl) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 1200);
   try {
-    const res = await fetch(`${brokerUrl.replace(/\/$/, "")}/v1/snapshot`, {
+    const res = await fetch(`${brokerUrl.replace(/\/$/, "")}/v1/flights?active=1`, {
       signal: controller.signal,
     });
     if (!res.ok) return null;
@@ -49,10 +49,13 @@ async function fetchSnapshot(brokerUrl) {
   }
 }
 
-function activeFlightsFrom(snapshot) {
-  const flights = snapshot?.flights && typeof snapshot.flights === "object"
-    ? Object.values(snapshot.flights)
-    : [];
+function activeFlightsFrom(payload) {
+  const rawFlights = payload?.flights;
+  const flights = Array.isArray(rawFlights)
+    ? rawFlights
+    : rawFlights && typeof rawFlights === "object"
+      ? Object.values(rawFlights)
+      : [];
   return flights.filter((f) => f && ACTIVE_STATES.has(String(f.state ?? "").toLowerCase()));
 }
 
@@ -77,12 +80,12 @@ async function main() {
   const brokerUrl = process.env.OPENSCOUT_BROKER_URL || "http://127.0.0.1:65535";
 
   if (event === "SessionStart") {
-    const snapshot = await fetchSnapshot(brokerUrl);
-    if (!snapshot) {
+    const payload = await fetchActiveFlightsPayload(brokerUrl);
+    if (!payload) {
       process.stdout.write("{}\n");
       return;
     }
-    const active = activeFlightsFrom(snapshot);
+    const active = activeFlightsFrom(payload);
     if (active.length === 0) {
       process.stdout.write("{}\n");
       return;
@@ -114,12 +117,12 @@ async function main() {
       process.stdout.write("{}\n");
       return;
     }
-    const snapshot = await fetchSnapshot(brokerUrl);
-    if (!snapshot) {
+    const payload = await fetchActiveFlightsPayload(brokerUrl);
+    if (!payload) {
       process.stdout.write("{}\n");
       return;
     }
-    const ownedActive = activeFlightsFrom(snapshot).filter((f) => ownedByConversation(f, conversationId));
+    const ownedActive = activeFlightsFrom(payload).filter((f) => ownedByConversation(f, conversationId));
     if (ownedActive.length === 0) {
       process.stdout.write("{}\n");
       return;

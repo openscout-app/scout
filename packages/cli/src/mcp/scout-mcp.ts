@@ -4028,8 +4028,21 @@ export function createScoutMcpServer(options: {
   registerAttachmentReaderTool(server, {
     currentContext: () => parseScoutReplyContextFromEnv(env),
     lookupMessage: async (id) => {
-      const broker = await loadScoutBrokerContext(deps.resolveBrokerUrl());
-      return { message: broker?.snapshot.messages?.[id] ?? null, localNodeId: broker?.node.id ?? null };
+      const baseUrl = deps.resolveBrokerUrl();
+      const socketPath = resolveBrokerSocketPathForBaseUrl(baseUrl);
+      const [msgPayload, nodePayload] = await Promise.all([
+        requestScoutBrokerJson<{ message?: import("@openscout/protocol").MessageRecord }>(
+          baseUrl,
+          `/v1/messages/${encodeURIComponent(id)}`,
+          { socketPath, signal: AbortSignal.timeout(5_000) },
+        ).catch(() => null),
+        requestScoutBrokerJson<{ id?: string }>(
+          baseUrl,
+          "/v1/node",
+          { socketPath, signal: AbortSignal.timeout(5_000) },
+        ).catch(() => null),
+      ]);
+      return { message: msgPayload?.message ?? null, localNodeId: nodePayload?.id ?? null };
     },
     brokerUrl: deps.resolveBrokerUrl(),
     env,

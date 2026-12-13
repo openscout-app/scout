@@ -23,6 +23,7 @@ export interface ConversationDefinition {
   topic?: string;
   parentConversationId?: ScoutId;
   messageId?: ScoutId;
+  createdAt?: number;
   metadata?: MetadataMap;
 }
 

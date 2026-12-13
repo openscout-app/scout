@@ -209,6 +209,16 @@ export type ScoutBrokerCapabilityAvailabilityQuery = {
   force?: boolean;
 };
 
+export type ScoutBrokerConversationsQuery = {
+  kind?: string;
+  includeReadCursors?: boolean;
+};
+
+export type ScoutBrokerConversationsResponse = {
+  conversations: Record<string, ConversationDefinition>;
+  readCursors?: Record<string, RuntimeRegistrySnapshot["readCursors"][string]>;
+};
+
 export type ActiveScoutBrokerService = {
   /** Local assistant answerer leases; never included in snapshots. */
   assistantClaims?: import("./broker-assistant-claims.js").BrokerAssistantClaims;
@@ -222,6 +232,8 @@ export type ActiveScoutBrokerService = {
   readSnapshot: (query?: RuntimeRegistrySnapshotQuery) => Promise<RuntimeRegistrySnapshot>;
   readNotificationRouting?: () => Promise<RuntimeNotificationRoutingSnapshot>;
   withSnapshot?: <T>(query:RuntimeRegistrySnapshotQuery,consume:(snapshot:RuntimeRegistrySnapshot)=>Promise<T>,options?:{signal?:AbortSignal})=>Promise<T>;
+  readConversations?: (query?: ScoutBrokerConversationsQuery) => Promise<ScoutBrokerConversationsResponse>;
+  readConversationById?: (id: string) => Promise<ConversationDefinition | null>;
   readConversationProjection?: (
     query: ScoutBrokerConversationProjectionQuery,
   ) => Promise<ConversationProjectionSnapshot | null>;
@@ -1252,6 +1264,24 @@ export async function maybeReadJsonFromActiveScoutBrokerService<T>(
   if (url.pathname === "/v1/notification-routing") {
     if (!service.readNotificationRouting) return unhandled();
     return handled(await service.readNotificationRouting() as T);
+  }
+
+  if (url.pathname === "/v1/conversations") {
+    if (!service.readConversations) return unhandled();
+    return handled(await service.readConversations({
+      kind: trimOrUndefined(url.searchParams.get("kind")),
+      includeReadCursors: parseBoolean(url.searchParams.get("includeReadCursors")),
+    }) as T);
+  }
+
+  const conversationReadMatch = url.pathname.match(/^\/v1\/conversations\/([^/]+)$/);
+  if (conversationReadMatch) {
+    if (!service.readConversationById) return unhandled();
+    const id = decodeURIComponent(conversationReadMatch[1]!);
+    if (!id || id.length > 1024) throw new TypeError("invalid conversation id");
+    const conversation = await service.readConversationById(id);
+    if (!conversation) throw new Error(`HTTP 404: conversation_not_found`);
+    return handled({ conversation } as T);
   }
 
   if (url.pathname === "/v1/conversation-projection") {
