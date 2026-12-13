@@ -797,6 +797,142 @@ for await (const line of rl) {
     expect(collector.events.some((event) => event.event === "turn:end" && event.status === "stopped")).toBe(true);
   });
 
+  test("handles Round-3 edge cases: reentrant turn:start interrupt, reentrant shutdown send, errors array, delayed UUID-less dup, and unwritable deferred flush", async () => {
+    const tempRoot = mkdtempSync(join(tmpdir(), "openscout-claude-interrupt-r3-"));
+    tempPaths.add(tempRoot);
+
+    writeFakeClaudeExecutable(tempRoot, `#!/usr/bin/env bun
+import readline from "node:readline";
+const out = (record) => console.log(JSON.stringify(record));
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+const stdinOrder = [];
+let mode = "";
+for await (const line of rl) {
+  if (!line.trim()) continue;
+  const record = JSON.parse(line);
+  stdinOrder.push(record.type === "control_request" ? "interrupt" : "user:" + record.message.content);
+  if (record.type === "control_request") {
+    if (mode === "immediate-interrupt") {
+      out({ type: "control_response", response: { subtype: "success", request_id: record.request_id } });
+      out({ type: "result", subtype: "error_during_execution", is_error: true });
+    } else if (mode === "delayed-uuidless-dup") {
+      out({ type: "control_response", response: { subtype: "success", request_id: record.request_id } });
+      out({ type: "result", subtype: "error_during_execution", is_error: true });
+      setTimeout(() => {
+        out({ type: "result", subtype: "error_during_execution", is_error: true });
+        setTimeout(() => {
+          out({ type: "stream_event", event: { type: "message_start" } });
+          out({ type: "stream_event", event: { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } } });
+          out({ type: "stream_event", event: { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "order:" + stdinOrder.join("|") } } });
+          out({ type: "stream_event", event: { type: "content_block_stop", index: 0 } });
+          out({ type: "result", subtype: "success", is_error: false });
+        }, 15);
+      }, 10);
+    } else if (mode === "errors-array") {
+      out({ type: "control_response", response: { subtype: "success", request_id: record.request_id } });
+      out({ type: "result", subtype: "error_during_execution", is_error: true, errors: ["Execution failed: quota exhausted"] });
+    }
+    continue;
+  }
+  const text = record.message.content;
+  mode = text;
+  if (text === "after-dup") continue;
+  out({ type: "stream_event", event: { type: "message_start" } });
+  out({ type: "stream_event", event: { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } } });
+  out({ type: "stream_event", event: { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "started:" + text } } });
+}
+`);
+
+    process.env.PATH = `${tempRoot}:${originalPath ?? ""}`;
+    const adapter = createAdapter({
+      sessionId: `claude-test-${crypto.randomUUID()}`,
+      name: "Claude Interrupt R3 Test",
+      cwd: tempRoot,
+      env: { PATH: process.env.PATH },
+    });
+    const collector = createEventCollector();
+    const errors: Error[] = [];
+    let interruptOnFirstTurnStart = true;
+    adapter.on("event", (event) => {
+      collector.push(event);
+      if (event.event === "turn:start" && interruptOnFirstTurnStart) {
+        interruptOnFirstTurnStart = false;
+        adapter.interrupt();
+      }
+    });
+    adapter.on("error", (error) => errors.push(error));
+
+    await adapter.start();
+
+    // 1. Reentrant interrupt() from turn:start writes user prompt BEFORE control_request.
+    adapter.send({ sessionId: adapter.session.id, text: "immediate-interrupt" });
+    await collector.waitFor((events) => events.some((event) => event.event === "turn:end"));
+    expect(collector.events.find((event) => event.event === "turn:end")).toEqual(expect.objectContaining({ status: "stopped" }));
+
+    // 2. Delayed UUID-less duplicate does not fail queued turn B, and stdin order had user before interrupt.
+    adapter.send({ sessionId: adapter.session.id, text: "delayed-uuidless-dup" });
+    await collector.waitFor((events) => events.some((event) => event.event === "block:delta" && event.text.includes("started:delayed-uuidless-dup")));
+    adapter.interrupt();
+    adapter.send({ sessionId: adapter.session.id, text: "after-dup" });
+    await collector.waitFor((events) => events.filter((event) => event.event === "turn:end").length >= 3);
+    expect(collector.events.filter((event) => event.event === "turn:end").map((e) => e.event === "turn:end" && e.status))
+      .toEqual(["stopped", "stopped", "completed"]);
+    const orderDelta = collector.events.find((event) => event.event === "block:delta" && event.text.startsWith("order:"));
+    expect(orderDelta?.event === "block:delta" ? orderDelta.text : "").toContain("user:immediate-interrupt|interrupt|");
+
+    // 3. Genuine execution failure carrying `errors` array even after ack fails with diagnostic block.
+    adapter.send({ sessionId: adapter.session.id, text: "errors-array" });
+    await collector.waitFor((events) => events.some((event) => event.event === "block:delta" && event.text.includes("started:errors-array")));
+    adapter.interrupt();
+    await collector.waitFor((events) => events.filter((event) => event.event === "turn:end").length >= 4);
+    expect(collector.events.filter((event) => event.event === "turn:end")[3]).toEqual(expect.objectContaining({ status: "failed" }));
+    expect(collector.events.some((event) => event.event === "block:start" && event.block.type === "error" && event.block.message.includes("quota exhausted"))).toBe(true);
+
+    // 4. Reentrant send() inside shutdown's turn:end never opens a new turn.
+    let sendOnShutdownEnd = false;
+    adapter.on("event", (event) => {
+      if (event.event === "turn:end" && sendOnShutdownEnd) {
+        sendOnShutdownEnd = false;
+        adapter.send({ sessionId: adapter.session.id, text: "reentrant-during-shutdown" });
+      }
+    });
+    adapter.send({ sessionId: adapter.session.id, text: "hold-for-shutdown" });
+    await collector.waitFor((events) => events.some((event) => event.event === "block:delta" && event.text.includes("started:hold-for-shutdown")));
+    sendOnShutdownEnd = true;
+    await adapter.shutdown();
+    const internal = adapter as unknown as { normalizer: { turnOpen: boolean } };
+    expect(adapter.session.status).toBe("closed");
+    expect(internal.normalizer.turnOpen).toBe(false);
+
+    // 5. Unwritable stdin before deferred flush fails session instead of silently dropping queued prompt.
+    const adapter2 = createAdapter({
+      sessionId: `claude-test-${crypto.randomUUID()}`,
+      name: "Claude Deferred Unwritable Test",
+      cwd: tempRoot,
+      env: { PATH: process.env.PATH },
+    });
+    const collector2 = createEventCollector();
+    const errors2: Error[] = [];
+    adapter2.on("event", (event) => collector2.push(event));
+    adapter2.on("error", (error) => errors2.push(error));
+    await adapter2.start();
+    adapter2.send({ sessionId: adapter2.session.id, text: "immediate-interrupt" });
+    await collector2.waitFor((events) => events.some((event) => event.event === "block:delta"));
+    adapter2.interrupt();
+    adapter2.send({ sessionId: adapter2.session.id, text: "queued-before-unwritable" });
+    const internal2 = adapter2 as unknown as { process: { stdin: { writable: boolean; write: (chunk: string) => void }; kill: () => void; killed: boolean } };
+    adapter2.on("event", (event) => {
+      if (event.event === "turn:end" && event.status === "stopped") {
+        internal2.process = { ...internal2.process, stdin: { writable: false, write: () => undefined } };
+      }
+    });
+    await collector2.waitFor((events) => events.some((event) => event.event === "turn:end"));
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(adapter2.session.status).toBe("error");
+    expect(errors2.some((error) => /stdin became unwritable/i.test(error.message))).toBe(true);
+    await adapter2.shutdown();
+  });
+
   test("fails the turn when Claude reports an API error as a successful result", async () => {
     const tempRoot = mkdtempSync(join(tmpdir(), "openscout-claude-auth-"));
     tempPaths.add(tempRoot);
