@@ -102,7 +102,7 @@ export const LOCAL_MCP_TOOL_GROUPS = {
   work: ["skills_list", "skills_run", "flight_cancel", "labels_brief", "labels_feed", "labels_cancel", "work_update", "work_retry", "work_move",
     "work_review", "work_lifecycle", "derived_read", "derived_write", "derived_pending"],
   // Scout's own board: what `/board` opens in the generated plugins.
-  tasks: ["scout_board_read", "scout_task_claim", "scout_task_renew", "scout_task_release"],
+  tasks: ["scout_board_read", "scout_board_plan", "scout_task_claim", "scout_task_checkpoint", "scout_task_renew", "scout_task_release"],
   integrations: ["integrations_setup", "integrations_get", "integrations_verify", "integrations_manifest",
     "integrations_start", "integrations_pause", "integrations_disconnect", "integrations_resume",
     "vercel_board_plan", "vercel_board_dispatcher"],
@@ -255,7 +255,7 @@ export const LOCAL_MCP_TOOL_GROUP_DESCRIPTIONS: Record<keyof typeof LOCAL_MCP_TO
   git: "Read worktree changes and diffs",
   memory: "Search, store, supersede, and forget durable scoped memory",
   work: "Skills, work runs, labels, retries, reviews, and derived views",
-  tasks: "Claim, renew, and release Scout board tasks",
+  tasks: "Plan swarms, claim, checkpoint, renew and release Scout board tasks",
   integrations: "Connect and manage Slack, Vercel Board, and external bridges",
   operator: "Read decision cards and post feed updates",
   board: "Vercel Board interactive MCP App viewer tools",

@@ -1,4 +1,10 @@
 import { DEFAULT_BOARD_ID, scoutBrokerBoardPath, type BoardListResponse, type BoardRead, type BoardReadQuery, CHANNEL_ID_PREFIX, EMPTY_SESSION_TASK_LINK, REPLY_POINTS_CAPABILITY, SCOUT_TASKS_CAPABILITY,agentRosterTag, resolveSessionTaskLink, type SessionTaskLink, flightSessionTrace, workRevisionOf, type AgentRosterListResult, type AgentRosterTag, type ScoutTaskReply, type AttachmentUpload, type WorkClaimConflict, type WorkClaimRequest, type WorkClaimResponse, type WorkUpdateConflict, type WorkUpdateRequest, type WorkUpdateResponse } from "@openscout/protocol";
+import type {
+  WorkSwarmPlanRequest,
+  WorkSwarmPlanResponse,
+  WorkTaskCheckpointRequest,
+  WorkTaskCheckpointResponse,
+} from "@openscout/protocol";
 import { WatchFrameAccumulator, WatchReferenceCache } from "./watch-retention.ts";
 import { assertLocalAttachmentBroker, postOperatorAttachment } from "../../../cli/notify-attachment-runtime.ts";
 import { setTimeout as delay } from "node:timers/promises";
@@ -3154,6 +3160,11 @@ function workClaimConflictFrom(error: unknown): ScoutWorkClaimConflictError | nu
     try {
       const body = JSON.parse(error.body) as Partial<WorkClaimConflict>;
       if (typeof body.code === "string" && body.code.startsWith("work_claim_") && typeof body.error === "string") {
+        // Keep the broker's recovery details, including an explicit null (no published head).
+        if (body.unmetNeeds !== undefined && !(Array.isArray(body.unmetNeeds) && body.unmetNeeds.every(id => typeof id === "string"))) {
+          delete body.unmetNeeds;
+        }
+        if (body.currentHeadCommit != null && typeof body.currentHeadCommit !== "string") delete body.currentHeadCommit;
         return new ScoutWorkClaimConflictError(body as WorkClaimConflict);
       }
     } catch {
@@ -3198,6 +3209,34 @@ export async function readScoutBoard(
     brokerReadJson<BoardListResponse>(baseUrl, scoutBrokerPaths.v1.boards),
   ]);
   return { ...read, boards: list.boards };
+}
+
+/** Publish the root and task graph in one runtime write. */
+export function planScoutWorkSwarm(
+  brokerUrl: string,
+  request: WorkSwarmPlanRequest,
+  options?: { signal?: AbortSignal },
+): Promise<WorkSwarmPlanResponse> {
+  return brokerPostJson<WorkSwarmPlanResponse>(brokerUrl, scoutBrokerPaths.v1.workPlan, request, options);
+}
+
+export type WorkCheckpointOutcome =
+  | { ok: true; result: WorkTaskCheckpointResponse }
+  | { ok: false; conflict: WorkClaimConflict };
+
+export async function checkpointScoutWorkItem(
+  brokerUrl: string,
+  request: WorkTaskCheckpointRequest,
+  options?: { signal?: AbortSignal },
+): Promise<WorkCheckpointOutcome> {
+  try {
+    const result = await brokerPostJson<WorkTaskCheckpointResponse>(brokerUrl, scoutBrokerPaths.v1.workCheckpoint, request, options);
+    return { ok: true, result };
+  } catch (error) {
+    const refused = workClaimConflictFrom(error);
+    if (!refused) throw error;
+    return { ok: false, conflict: refused.conflict };
+  }
 }
 
 /** Claim, renew or release a work item. The runtime decides as one compare-and-set. */

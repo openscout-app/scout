@@ -3,6 +3,7 @@ import { boardInstructions, registerBoardApp } from "./apps/board-app.ts";
 import {
   buildScoutQueryDescription,
   deriveScoutQueryGrantsFromToolFilter,
+  LOCAL_MCP_TOOL_GROUPS,
   resolveLocalMcpProfile,
   type LocalMcpProfile,
   type ScoutQueryGrant,
@@ -162,6 +163,8 @@ import {
   updateScoutWorkItem,
   moveScoutWorkItem,
   claimScoutWorkItem,
+  planScoutWorkSwarm,
+  checkpointScoutWorkItem,
   readScoutBoard,
   retryScoutWorkItem,
   planScoutBoardTasks,
@@ -751,6 +754,8 @@ type ScoutMcpDependencies = {
   moveWorkItem?: typeof moveScoutWorkItem;
   readBoard?: typeof readScoutBoard;
   claimWorkItem?: typeof claimScoutWorkItem;
+  planWorkSwarm?: typeof planScoutWorkSwarm;
+  checkpointWorkItem?: typeof checkpointScoutWorkItem;
   retryWorkItem?: typeof retryScoutWorkItem;
   planBoardTasks?: typeof planScoutBoardTasks;
   reviewWorkMove?: typeof reviewScoutWorkMove;
@@ -3817,7 +3822,7 @@ export const SCOUT_MCP_INSTRUCTIONS = [
 
 /** The line for Scout's own board, when the `tasks` group serves it. */
 export const SCOUT_BOARD_MCP_INSTRUCTIONS =
-  "- Scout's board (what `/board` means): `scout_board_read` reads it and shows it inline on MCP Apps hosts; take, renew and give back a card with `scout_task_claim` / `scout_task_renew` / `scout_task_release`.";
+  "- Scout's board (what `/board` means): `scout_board_read` reads it and shows it inline on MCP Apps hosts; plan tasks and dependencies with `scout_board_plan`. Take, renew or give back a card with `scout_task_claim` / `scout_task_renew` / `scout_task_release`. Publish with `scout_task_checkpoint` using the claim’s leaseGeneration and optionally the board’s laneHeadCommit as expectedHeadCommit.";
 
 /** Instructions for the computer-only profile, which serves no coordination tools. */
 export const SCOUT_COMPUTER_MCP_INSTRUCTIONS = [
@@ -3944,9 +3949,9 @@ export function buildScoutMcpInstructions(
     );
   }
   if (hasBoard) {
-    const taskTools = ["scout_task_claim", "scout_task_renew", "scout_task_release"].filter(toolFilter);
+    const taskTools = LOCAL_MCP_TOOL_GROUPS.tasks.filter(name => name !== "scout_board_read" && toolFilter(name));
     lines.push(
-      taskTools.length === 3
+      taskTools.length === LOCAL_MCP_TOOL_GROUPS.tasks.length - 1
         ? SCOUT_BOARD_MCP_INSTRUCTIONS
         : taskTools.length > 0
           ? `- Scout's board (what \`/board\` means): \`scout_board_read\` reads it and shows it inline on MCP Apps hosts; manage cards with ${taskTools.map((t) => `\`${t}\``).join(" / ")}.`
@@ -7774,7 +7779,9 @@ export function createScoutMcpServer(options: {
 
   registerBoardTools(server, {
     ...boardReadDeps,
-    claim: deps.claimWorkItem ?? claimScoutWorkItem,
+    claim: request => (deps.claimWorkItem ?? claimScoutWorkItem)(request, deps.resolveBrokerUrl()),
+    planWorkSwarm: request => (deps.planWorkSwarm ?? planScoutWorkSwarm)(deps.resolveBrokerUrl(), request),
+    checkpointWorkItem: request => (deps.checkpointWorkItem ?? checkpointScoutWorkItem)(deps.resolveBrokerUrl(), request),
     resolveSender: async (senderId, currentDirectory) => resolveMcpSenderId(deps, senderId, resolveToolCurrentDirectory(currentDirectory, options.defaultCurrentDirectory), env),
     sessionAddress: () => claimedSessionId(env),
   });

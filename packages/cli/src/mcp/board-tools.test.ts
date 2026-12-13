@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
-import type { BoardCard, BoardListResponse, BoardRead, BoardReadQuery, WorkClaimConflict, WorkClaimRequest } from "@openscout/protocol";
+import type { BoardCard, BoardListResponse, BoardRead, BoardReadQuery, WorkClaimConflict, WorkClaimRequest, WorkSwarmPlanResponse, WorkTaskCheckpoint } from "@openscout/protocol";
 import { readBoardForTool, registerBoardTools, type BoardToolDeps } from "./board-tools.ts";
 import { describeLocalMcpProfile } from "./local-tool-profile.ts";
 import { registerScoutMcpApps, SCOUT_BOARD_APP_URI } from "./mcp-apps.ts";
@@ -17,6 +17,12 @@ const card: BoardCard = {
   claim: { claimantId: "agent.builder", claimantName: "Builder", claimantHarness: "claude", leaseGeneration: 3, leaseExpiresAt: 900, status: "active" },
 };
 
+const checkpoint: WorkTaskCheckpoint = {
+  id: "cp-1", parentCheckpointId: null, workId: card.workId, leaseGeneration: 3, actorId: "agent.builder",
+  createdAt: 100, status: "review", summary: "Ready for review", branch: "topic", headCommit: "a".repeat(40),
+  contentSha256: "b".repeat(64), contextPaths: ["src/main.ts"], artifacts: [{ path: "report.txt", sha256: null }],
+};
+
 const board: BoardRead & BoardListResponse = {
   boards: [{ id: "delivery", name: "Delivery", version: 1, isDefault: true }],
   board: { id: "delivery", name: "Delivery", version: 1, hash: "h1", description: null },
@@ -29,14 +35,44 @@ async function withTools<T>(deps: Partial<BoardToolDeps>, run: (client: Client) 
   const server = new McpServer({ name: "test", version: "1" });
   registerBoardTools(server, {
     readBoard: async () => board,
+    planWorkSwarm: async () => { throw new Error("Unexpected plan"); },
+    checkpointWorkItem: async () => { throw new Error("Unexpected checkpoint"); },
     claim: async request => ({ workId: request.workId, action: request.action ?? "claim", claim: null }),
     resolveSender: async senderId => senderId ?? "agent.builder",
     ...deps,
   });
+  return withClient(server, run);
+}
+
+async function withClient<T>(server: McpServer, run: (client: Client) => Promise<T>) {
   const client = new Client({ name: "test", version: "1" });
   const [a, b] = InMemoryTransport.createLinkedPair();
   await Promise.all([server.connect(a), client.connect(b)]);
   try { return await run(client); } finally { await client.close(); await server.close(); }
+}
+
+async function withBoardBroker(
+  respond: (path: string, body: Record<string, unknown>) => Response,
+  run: (client: Client) => Promise<void>,
+) {
+  const broker = Bun.serve({
+    hostname: "127.0.0.1", port: 0,
+    async fetch(request) {
+      if (request.method !== "POST") return new Response(null, { status: 405 });
+      return respond(new URL(request.url).pathname, await request.json() as Record<string, unknown>);
+    },
+  });
+  try {
+    const server = createScoutMcpServer({
+      defaultCurrentDirectory: "/tmp",
+      env: { OPENSCOUT_MCP_PROFILE: "lean,tasks", CODEX_THREAD_ID: "session-9" },
+      dependencies: { resolveBrokerUrl: () => broker.url.origin, resolveSenderId: async () => "agent.builder" },
+    });
+    await withClient(server, async client => {
+      await client.listTools(); // Validate structured successes and errors against the advertised schemas.
+      await run(client);
+    });
+  } finally { broker.stop(true); }
 }
 
 test("scout_board_read returns the board with each card's claim and web link, and is read-only", async () => {
@@ -63,6 +99,93 @@ test("scout_board_read returns the board with each card's claim and web link, an
   });
 });
 
+test("scout_board_read exposes swarm readiness, lane head, upstream context and attempt history", async () => {
+  const swarm: NonNullable<BoardCard["swarm"]> = {
+    rootWorkId: "root", key: "build", lane: "cli", stage: "build", needs: ["work-0"], feedsBackTo: [],
+    unmetNeeds: ["work-0"], loopTargets: [], readiness: "waiting", preferredHarness: "codex", preferredModel: null,
+    contextPaths: ["src/main.ts"], latestCheckpoint: checkpoint, laneHeadCommit: checkpoint.headCommit,
+    upstreamContext: [{ workId: "work-0", title: "Design", state: "working", summary: null, checkpointId: null,
+      branch: null, headCommit: null, contentSha256: null, contextPaths: ["design.md"] }],
+    attempts: [{ leaseGeneration: 3, actorId: "agent.builder", startedAt: 10, endedAt: 100, outcome: "review", checkpointId: "cp-1" }],
+  };
+  await withTools({ readBoard: async () => ({ ...board, cards: [{ ...card, claim: null, state: "waiting", swarm }] }) }, async client => {
+    await client.listTools();
+    const result = await client.callTool({ name: "scout_board_read", arguments: {} });
+    expect(result.structuredContent).toMatchObject({ cards: [{ swarm }] });
+    const text = (result.content as Array<{ text: string }>)[0]!.text;
+    expect(text).toContain("readiness=waiting");
+    expect(text).toContain("unmetNeeds=work-0");
+    expect(text).toContain(`laneHeadCommit=${checkpoint.headCommit}`);
+  });
+});
+
+test("scout_board_plan posts a single graph and scout_task_checkpoint publishes the caller's fenced review", async () => {
+  const plan = {
+    title: "Ship", parentId: "outer", requestId: "plan-1", deputizeLead: true,
+    tasks: [
+      { key: "build", title: "Build", lane: "cli", priority: "high", harness: "codex", contextPaths: ["src/main.ts"] },
+      { key: "check", title: "Check", needs: ["build"], feedsBackTo: ["build"] },
+    ],
+  };
+  const planned: WorkSwarmPlanResponse = {
+    title: plan.title, rootWorkId: "root", parentWorkId: "outer", deputizeLead: true, readyWorkIds: ["work-1"], backEdges: [],
+    tasks: [
+      { key: "build", title: "Build", workId: "work-1", lane: "cli", stage: null, readiness: "ready",
+        needs: [], unmetNeeds: [], feedsBackTo: [], contextPaths: ["src/main.ts"] },
+      { key: "check", title: "Check", workId: "work-2", lane: null, stage: null, readiness: "waiting",
+        needs: ["work-1"], unmetNeeds: ["work-1"], feedsBackTo: ["work-1"], contextPaths: [] },
+    ],
+  };
+  const publish = {
+    workId: "work-1", requestId: "review-1", leaseGeneration: 3, status: "review", summary: checkpoint.summary,
+    expectedHeadCommit: null, headCommit: checkpoint.headCommit, branch: "topic", contextPaths: checkpoint.contextPaths,
+    artifacts: checkpoint.artifacts, reopenFeedbackTargets: true,
+  };
+  const receipt = { workId: "work-1", state: "review", checkpoint, claimReleased: true, newlyReadyWorkIds: [], reopenedFeedbackWorkIds: [] };
+  const sent: unknown[] = [];
+  await withBoardBroker((path, body) => {
+    sent.push({ path, body });
+    return Response.json(path === "/v1/work/plan" ? planned : receipt);
+  }, async client => {
+    const result = await client.callTool({ name: "scout_board_plan", arguments: plan });
+    expect(result.structuredContent).toMatchObject(planned);
+    expect((result.content as Array<{ text: string }>)[0]!.text).toContain("build (work-1)");
+    const published = await client.callTool({ name: "scout_task_checkpoint", arguments: publish });
+    expect(published.isError).not.toBe(true);
+    expect(published.structuredContent).toMatchObject(receipt);
+    const caller = { actorId: "agent.builder", sessionAddress: "session-9" };
+    expect(sent).toEqual([
+      { path: "/v1/work/plan", body: { ...plan, ...caller } },
+      { path: "/v1/work/checkpoint", body: { ...publish, ...caller } },
+    ]);
+  });
+});
+
+test("claim and checkpoint preserve HTTP 409 prerequisites and lane heads, including no published head", async () => {
+  const unmet = { code: "work_claim_unmet_needs", unmetNeeds: ["work-0"], workId: "work-1", error: "Waiting", hint: "Finish dependencies." };
+  const head = { code: "work_claim_head_conflict", workId: "work-1", error: "Stale head", hint: "Read the board." };
+  await withBoardBroker((path, body) => {
+    const conflict = path === "/v1/work/claim" || body.requestId === "needs"
+      ? unmet
+      : { ...head, currentHeadCommit: body.requestId === "empty" ? null : checkpoint.headCommit };
+    return Response.json(conflict, { status: 409 });
+  }, async client => {
+    const claim = await client.callTool({ name: "scout_task_claim", arguments: { workId: "work-1" } });
+    expect(claim.isError).toBe(true);
+    expect(JSON.parse((claim.content as Array<{ text: string }>)[0]!.text)).toMatchObject(unmet);
+    for (const [requestId, conflict] of Object.entries({
+      needs: unmet, stale: { ...head, currentHeadCommit: checkpoint.headCommit }, empty: { ...head, currentHeadCommit: null },
+    })) {
+      const result = await client.callTool({ name: "scout_task_checkpoint", arguments: {
+        workId: "work-1", requestId, leaseGeneration: 3, expectedHeadCommit: "c".repeat(40), summary: "Progress",
+      } });
+      expect(result.isError).toBe(true);
+      expect(result.structuredContent).toMatchObject(conflict);
+      expect(JSON.parse((result.content as Array<{ text: string }>)[0]!.text)).toMatchObject(conflict);
+    }
+  });
+});
+
 test("scout_task_claim, renew and release send one action each as the resolved sender", async () => {
   const sent: WorkClaimRequest[] = [];
   const lease = (leaseGeneration: number, leaseExpiresAt: number) =>
@@ -80,7 +203,7 @@ test("scout_task_claim, renew and release send one action each as the resolved s
     expect(names).toEqual(expect.arrayContaining(["scout_task_claim", "scout_task_renew", "scout_task_release"]));
     expect(names).not.toContain("work_claim");
 
-    const claimed = await client.callTool({ name: "scout_task_claim", arguments: { workId: "work-1", leaseMs: 70_000 } });
+    const claimed = await client.callTool({ name: "scout_task_claim", arguments: { workId: "work-1", leaseMs: 70_000, force: true } });
     expect(claimed.isError).toBeFalsy();
     expect(claimed.structuredContent).toEqual({
       senderId: "agent.builder", workId: "work-1", action: "claim", ownerId: "agent.builder", renewed: false, claim: lease(1, 70_010),
@@ -90,7 +213,7 @@ test("scout_task_claim, renew and release send one action each as the resolved s
     const released = await client.callTool({ name: "scout_task_release", arguments: { workId: "work-1", leaseGeneration: 1 } });
     expect(released.structuredContent).toMatchObject({ action: "release", claim: null, ownerId: null });
     expect(sent).toEqual([
-      { workId: "work-1", actorId: "agent.builder", action: "claim", leaseMs: 70_000, sessionAddress: "session-9" },
+      { workId: "work-1", actorId: "agent.builder", action: "claim", leaseMs: 70_000, force: true, sessionAddress: "session-9" },
       { workId: "work-1", actorId: "agent.builder", action: "renew", leaseGeneration: 1, sessionAddress: "session-9" },
       { workId: "work-1", actorId: "agent.builder", action: "release", leaseGeneration: 1 },
     ]);
