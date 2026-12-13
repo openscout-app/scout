@@ -24,6 +24,7 @@ import type {
 import {
   boundOpaqueValue,
   boundActionInlineText,
+  extractBoundedStructuredToolResult,
   MAX_ACTION_OUTPUT_EVENT_UTF8_BYTES,
   MAX_DIAGNOSTIC_UTF8_BYTES,
   MAX_OPAQUE_BLOCK_VALUE_UTF8_BYTES,
@@ -559,39 +560,25 @@ export class ClaudeCodeEventNormalizer implements HarnessEventNormalizer {
       }
     }
     const block = this.currentTurn.blocks.find((entry) => entry.id === blockId);
-    const structuredCandidate =
-      event.structuredContent !== undefined
-        ? event.structuredContent
-        : event.structured_content !== undefined
-          ? event.structured_content
-          : event.toolUseResult;
-    let structuredResult: unknown;
-    if (
-      block?.type === "action"
-      && block.action.kind === "tool_call"
-      && structuredCandidate !== null
-      && structuredCandidate !== undefined
-      && typeof structuredCandidate === "object"
-    ) {
-      try {
-        const serialized = JSON.stringify(structuredCandidate);
-        if (serialized && Buffer.byteLength(serialized, "utf8") <= 128 * 1024) {
-          structuredResult = structuredCandidate;
-        }
-      } catch {
-        structuredResult = undefined;
+    const statusEvent: Extract<AgentSessionStreamEvent, { event: "block:action:status" }> = {
+      event: "block:action:status",
+      sessionId: this.session.id,
+      turnId: this.currentTurn.id,
+      blockId,
+      status,
+    };
+    if (block?.type === "action" && block.action.kind === "tool_call") {
+      const structuredResult = extractBoundedStructuredToolResult(
+        event,
+        utf8ByteLength(JSON.stringify(statusEvent)) + 64,
+      );
+      if (structuredResult !== undefined) {
+        statusEvent.meta = { result: structuredResult };
       }
     }
     return [
       ...outputEvents,
-      {
-        event: "block:action:status",
-        sessionId: this.session.id,
-        turnId: this.currentTurn.id,
-        blockId,
-        status,
-        ...(structuredResult !== undefined ? { meta: { result: structuredResult } } : {}),
-      },
+      statusEvent,
       {
         event: "block:end",
         sessionId: this.session.id,

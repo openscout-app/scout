@@ -16,6 +16,10 @@ import {
 } from "./model-window-registry.js";
 import { classifyHarnessPrompt } from "./adapters/prompt-classifiers.js";
 import { boundUserMessage } from "./protocol/journal.js";
+import {
+  extractBoundedStructuredToolResult,
+  utf8ByteLength,
+} from "./protocol/normalizer.js";
 import type { ClassifiedPrompt, PromptPart } from "./protocol/prompt-parts.js";
 import type {
   Action,
@@ -292,31 +296,6 @@ function renderToolResultContent(content: unknown): string {
   }
 
   return stringifyUnknown(content);
-}
-
-const MAX_STRUCTURED_TOOL_RESULT_BYTES = 128 * 1024;
-
-function extractStructuredToolResult(record: Record<string, unknown>): unknown {
-  const candidate =
-    record.structuredContent !== undefined
-      ? record.structuredContent
-      : record.structured_content !== undefined
-        ? record.structured_content
-        : record.toolUseResult !== undefined
-          ? record.toolUseResult
-          : undefined;
-  if (candidate === null || candidate === undefined || typeof candidate !== "object") {
-    return undefined;
-  }
-  try {
-    const serialized = JSON.stringify(candidate);
-    if (!serialized || Buffer.byteLength(serialized, "utf8") > MAX_STRUCTURED_TOOL_RESULT_BYTES) {
-      return undefined;
-    }
-  } catch {
-    return undefined;
-  }
-  return candidate;
 }
 
 function renderContentPartsText(content: unknown): string {
@@ -1171,18 +1150,24 @@ class ClaudeCodeHistoryParser {
     }
 
     const block = this.blockById.get(blockId);
-    const structuredResult = block?.type === "action" && block.action.kind === "tool_call"
-      ? extractStructuredToolResult(record)
-      : undefined;
     const status = record.is_error === true ? "failed" : "completed";
-    this.emitEvent(capturedAt, {
+    const statusEvent: Extract<AgentSessionStreamEvent, { event: "block:action:status" }> = {
       event: "block:action:status",
       sessionId: this.session.id,
       turnId: turn.id,
       blockId,
       status,
-      ...(structuredResult !== undefined ? { meta: { result: structuredResult } } : {}),
-    });
+    };
+    if (block?.type === "action" && block.action.kind === "tool_call") {
+      const structuredResult = extractBoundedStructuredToolResult(
+        record,
+        utf8ByteLength(JSON.stringify(statusEvent)) + 64,
+      );
+      if (structuredResult !== undefined) {
+        statusEvent.meta = { result: structuredResult };
+      }
+    }
+    this.emitEvent(capturedAt, statusEvent);
 
     if (block) {
       this.emitBlockEnd(capturedAt, turn, block, status === "failed" ? "failed" : "completed");
@@ -2075,14 +2060,18 @@ class CodexHistoryParser {
         break;
       case "function_call_output":
       case "custom_tool_call_output": {
-        const structuredResult = extractStructuredToolResult(payload)
-          ?? (isRecord(payload.output) ? extractStructuredToolResult({ structuredContent: payload.output }) : undefined);
+        const structuredPayload =
+          payload.structuredContent !== undefined || payload.structured_content !== undefined || payload.toolUseResult !== undefined
+            ? payload
+            : isRecord(payload.output)
+              ? { structuredContent: payload.output }
+              : undefined;
         this.handleToolOutput(
           capturedAt,
           maybeString(payload.call_id),
           renderToolResultContent(payload.output),
           false,
-          structuredResult,
+          structuredPayload,
         );
         break;
       }
@@ -2307,7 +2296,7 @@ class CodexHistoryParser {
     toolCallId: string | undefined,
     output: string,
     isError: boolean,
-    structuredResult?: unknown,
+    structuredPayload?: Record<string, unknown>,
   ): void {
     if (!toolCallId) {
       return;
@@ -2332,19 +2321,24 @@ class CodexHistoryParser {
     const block = this.blockById.get(blockId);
     const exitCode = this.extractExitCode(output);
     const status = isError || (exitCode != null && exitCode !== 0) ? "failed" : "completed";
-    const meta: Record<string, unknown> = {};
-    if (exitCode != null) meta.exitCode = exitCode;
-    if (block?.type === "action" && block.action.kind === "tool_call" && structuredResult !== undefined) {
-      meta.result = structuredResult;
-    }
-    this.emitEvent(capturedAt, {
+    const statusEvent: Extract<AgentSessionStreamEvent, { event: "block:action:status" }> = {
       event: "block:action:status",
       sessionId: this.session.id,
       turnId: turn.id,
       blockId,
       status,
-      ...(Object.keys(meta).length > 0 ? { meta } : {}),
-    });
+      ...(exitCode != null ? { meta: { exitCode } } : {}),
+    };
+    if (block?.type === "action" && block.action.kind === "tool_call" && structuredPayload) {
+      const structuredResult = extractBoundedStructuredToolResult(
+        structuredPayload,
+        utf8ByteLength(JSON.stringify(statusEvent)) + 64,
+      );
+      if (structuredResult !== undefined) {
+        statusEvent.meta = { ...statusEvent.meta, result: structuredResult };
+      }
+    }
+    this.emitEvent(capturedAt, statusEvent);
 
     if (block) {
       this.emitBlockEnd(capturedAt, turn, block, status === "failed" ? "failed" : "completed");

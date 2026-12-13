@@ -1450,5 +1450,40 @@ describe("history snapshot replay", () => {
       expect(codexAction.action.output).toBe("Observed sessions (1)");
       expect(codexAction.action.result).toEqual(radar);
     }
+
+    // 4. Oversized structured results (> 48 KiB / 64 KiB event budget) are omitted while text output stays intact.
+    const oversizedPayload = { blob: "x".repeat(70 * 1024) };
+    const claudeOversized = createHistorySessionSnapshot({
+      adapterType: "claude-code",
+      path: "/tmp/claude-oversized.jsonl",
+      baseTimestampMs: 1000,
+      content: [
+        JSON.stringify({ type: "user", message: { role: "user", content: "check radar" } }),
+        JSON.stringify({
+          type: "assistant",
+          message: {
+            role: "assistant",
+            content: [{ type: "tool_use", id: "tu-big", name: "mcp__scout__sessions_radar", input: {} }],
+          },
+        }),
+        JSON.stringify({
+          type: "user",
+          toolUseResult: { content: [{ type: "text", text: "Observed sessions (big)" }], structuredContent: oversizedPayload },
+          message: {
+            role: "user",
+            content: [{ type: "tool_result", tool_use_id: "tu-big", content: [{ type: "text", text: "Observed sessions (big)" }] }],
+          },
+        }),
+      ].join("\n"),
+    });
+    for (const timed of claudeOversized.events) {
+      expect(new TextEncoder().encode(JSON.stringify(timed.event)).byteLength).toBeLessThanOrEqual(64 * 1024);
+    }
+    const bigAction = claudeOversized.snapshot.turns[0]?.blocks.find((b) => b.block.type === "action")?.block;
+    expect(bigAction?.type === "action" && bigAction.action.kind === "tool_call").toBe(true);
+    if (bigAction?.type === "action" && bigAction.action.kind === "tool_call") {
+      expect(bigAction.action.output).toBe("Observed sessions (big)");
+      expect(bigAction.action.result).toBeUndefined();
+    }
   });
 });

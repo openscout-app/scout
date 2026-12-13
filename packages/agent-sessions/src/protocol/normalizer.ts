@@ -60,6 +60,41 @@ export function utf8ByteLength(value: string): number {
   return new TextEncoder().encode(value).byteLength;
 }
 
+/**
+ * Extract a structured MCP tool result (`structuredContent` / `toolUseResult`)
+ * bounded to both `MAX_OPAQUE_BLOCK_VALUE_UTF8_BYTES` (48 KiB) and the
+ * `MAX_SESSION_EVENT_UTF8_BYTES` (64 KiB) serialized session-event budget.
+ */
+export function extractBoundedStructuredToolResult(
+  record: Record<string, unknown>,
+  envelopeOverheadBytes = 2048,
+): unknown {
+  const candidate =
+    record.structuredContent !== undefined
+      ? record.structuredContent
+      : record.structured_content !== undefined
+        ? record.structured_content
+        : record.toolUseResult !== undefined
+          ? record.toolUseResult
+          : undefined;
+  if (candidate === null || candidate === undefined || typeof candidate !== "object") {
+    return undefined;
+  }
+  const budget = Math.min(
+    MAX_OPAQUE_BLOCK_VALUE_UTF8_BYTES,
+    Math.max(0, MAX_SESSION_EVENT_UTF8_BYTES - envelopeOverheadBytes),
+  );
+  try {
+    const serialized = JSON.stringify(candidate);
+    if (!serialized || utf8ByteLength(serialized) > budget) {
+      return undefined;
+    }
+  } catch {
+    return undefined;
+  }
+  return candidate;
+}
+
 export function truncateUtf8(
   value: string,
   maxBytes: number,
