@@ -46,6 +46,8 @@ export interface WorkClaimRequest {
    * this value. `null` means the item must have no owner.
    */
   expectedOwnerId?: string | null;
+  /** Bypass forward `needs[]` readiness check when intentionally claiming early. */
+  force?: boolean;
 }
 
 export interface WorkClaimResponse {
@@ -63,7 +65,9 @@ export type WorkClaimConflictCode =
   | "work_claim_owner_mismatch"
   | "work_claim_not_held"
   | "work_claim_stale_generation"
-  | "work_claim_closed";
+  | "work_claim_closed"
+  | "work_claim_unmet_needs"
+  | "work_claim_head_conflict";
 
 /** The body of a 409 from the claim API and from writes that would break a claim. */
 export interface WorkClaimConflict {
@@ -72,6 +76,10 @@ export interface WorkClaimConflict {
   workId: string;
   holder?: WorkClaim;
   ownerId?: string;
+  /** Unmet prerequisite `workId`s when `code === "work_claim_unmet_needs"`. */
+  unmetNeeds?: string[];
+  /** Current published lane or task head commit when `code === "work_claim_head_conflict"`. */
+  currentHeadCommit?: string | null;
   /** Time left on the holder's lease. */
   retryAfterMs?: number;
   /** What the caller can do next. */
