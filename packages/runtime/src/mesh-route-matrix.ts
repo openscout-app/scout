@@ -191,6 +191,8 @@ const MESH_ROUTE_MATRIX: Record<string, MeshRouteTier> = {
   "GET /v1/work/runs": "local",
   "GET /v1/work/sweeps": "local",
   "GET /v1/conversation-projection": "local",
+  "GET /v1/conversations": "local",
+  "GET /v1/conversations/:id": "local",
   "GET /v1/conversations/:id/read-cursors": "local",
   "GET /v1/conversations/:id/thread-events": "local",
   "GET /v1/conversations/:id/thread-snapshot": "local",

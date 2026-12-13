@@ -158,6 +158,25 @@ function currentAgent(agent: AgentDefinition): boolean {
     && agent.metadata?.retiredFromFleet !== true;
 }
 
+/**
+ * Compact identity view: all nodes, current (non-stale, non-retired) agents,
+ * and actors that are either non-agent identities or current agents.
+ */
+export function queryRuntimeIdentitySnapshot(
+  snapshot: Pick<RuntimeRegistrySnapshot, "nodes" | "actors" | "agents">,
+): RuntimeRegistrySnapshot {
+  const agents = Object.values(snapshot.agents).filter(currentAgent);
+  const currentAgentIds = new Set(agents.map((agent) => agent.id));
+  const actors = Object.values(snapshot.actors).filter(
+    (actor) => !(actor.id in snapshot.agents) || currentAgentIds.has(actor.id),
+  );
+  return createRuntimeRegistrySnapshot({
+    nodes: { ...snapshot.nodes },
+    actors: recordById(actors),
+    agents: recordById(agents),
+  });
+}
+
 function currentOrRecentEndpoint(endpoint: AgentEndpoint, since: number): boolean {
   return endpoint.metadata?.staleLocalRegistration !== true
     && (endpoint.state !== "offline" || recordTimestamp(endpoint) >= since);
@@ -183,11 +202,7 @@ export function queryRuntimeRegistrySnapshot(
     });
   }
   if (query.scope === "identity") {
-    return createRuntimeRegistrySnapshot({
-      nodes: { ...snapshot.nodes },
-      actors: { ...snapshot.actors },
-      agents: { ...snapshot.agents },
-    });
+    return queryRuntimeIdentitySnapshot(snapshot);
   }
 
   const since = finiteTimestamp(query.since);
@@ -373,7 +388,7 @@ function finishRegistryQuery(snapshot:RuntimeRegistrySnapshot,query:RuntimeRegis
 
 export async function queryRuntimeRegistrySnapshotAsync(snapshot:RuntimeRegistrySnapshot,query:RuntimeRegistrySnapshotQuery={},options?:{signal?:AbortSignal}):Promise<RuntimeRegistrySnapshot>{
  if(query.scope==='agents')return createRuntimeRegistrySnapshot({agents:{...snapshot.agents}});
- if(query.scope==='identity')return createRuntimeRegistrySnapshot({nodes:{...snapshot.nodes},actors:{...snapshot.actors},agents:{...snapshot.agents}});
+ if(query.scope==='identity')return queryRuntimeIdentitySnapshot(snapshot);
  const since=finiteTimestamp(query.since),conversationScoped=query.scope==='conversations';if(since===null&&!conversationScoped)return snapshot;
  const cutoff=since??0,messageConversationIds=new Set<string>(),messageActorIds=new Set<string>();
  const messages=await filterMessageRecordsAsync(snapshot.messages,message=>{if(!(message.createdAt>=cutoff))return false;messageConversationIds.add(message.conversationId);messageActorIds.add(message.actorId);return true;},options);

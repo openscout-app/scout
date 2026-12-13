@@ -34,9 +34,11 @@ import type {
   AgentDefinition,
   AgentEndpoint,
   AgentHarness,
+  FlightRecord,
   InvocationRequest,
   MessageAttachment,
   MessageClass,
+  MessageRecord,
   ScoutPermissionProfile,
   ScoutReplyContext,
 } from "@openscout/protocol";
@@ -3371,11 +3373,35 @@ export async function isLocalAgentEndpointAliveAsync(endpoint: AgentEndpoint): P
   return sessionId ? isLocalAgentSessionAliveAsync(sessionId) : false;
 }
 
-async function readBrokerReplySnapshot(): Promise<BrokerSnapshot> {
+async function readBrokerReplySnapshot(input?: {
+  askedAt?: number;
+  flightId?: string;
+}): Promise<BrokerSnapshot> {
   const baseUrl = resolveBrokerUrl();
-  return await requestScoutBrokerJson<BrokerSnapshot>(baseUrl, "/v1/snapshot", {
-    socketPath: resolveBrokerSocketPathForBaseUrl(baseUrl),
-  });
+  const socketPath = resolveBrokerSocketPathForBaseUrl(baseUrl);
+  const since = typeof input?.askedAt === "number" && Number.isFinite(input.askedAt)
+    ? Math.max(0, Math.floor(input.askedAt) - 1000)
+    : undefined;
+  const query = new URLSearchParams({ limit: "200" });
+  if (since !== undefined) query.set("since", String(since));
+  const [messagesList, flightPayload] = await Promise.all([
+    requestScoutBrokerJson<MessageRecord[]>(baseUrl, `/v1/messages?${query.toString()}`, { socketPath }),
+    input?.flightId
+      ? requestScoutBrokerJson<{ flight?: FlightRecord }>(
+          baseUrl,
+          `/v1/flights/${encodeURIComponent(input.flightId)}`,
+          { socketPath },
+        ).catch(() => null)
+      : Promise.resolve(null),
+  ]);
+  const messages = Object.fromEntries(
+    (Array.isArray(messagesList) ? messagesList : []).map((message) => [message.id, message]),
+  );
+  const flight = flightPayload?.flight;
+  return {
+    messages,
+    ...(flight ? { flights: { [flight.id]: flight } } : {}),
+  } as unknown as BrokerSnapshot;
 }
 
 export function localAgentReplyFromSnapshot(
@@ -6711,7 +6737,7 @@ async function invokeFlatSessionInPlace(
     // on the same session says nothing about a turn in their pane.
     holderState: (sessionId, harness) => readSessionHolderState(sessionId, harness, { outsideScout: true }),
     explicitReply: async () => localAgentReplyFromSnapshot(
-      await readBrokerReplySnapshot(),
+      await readBrokerReplySnapshot({ askedAt, flightId }),
       { agentRuntimeId, invocation, flightId, askedAt },
     ),
     onProgress: hooks.onProgress,
@@ -7447,7 +7473,11 @@ export async function waitForLocalAgentReply(input: {
   while (Date.now() <= deadline) {
     // One slow snapshot read on a busy runtime is not the agent failing; skip
     // this poll and let the deadline bound the wait.
-    const snapshot = await (input.readSnapshot ?? readBrokerReplySnapshot)().catch(() => null);
+    const snapshot = await (
+      input.readSnapshot
+        ? input.readSnapshot()
+        : readBrokerReplySnapshot({ askedAt: input.askedAt, flightId: input.flightId })
+    ).catch(() => null);
     const output = snapshot ? localAgentReplyFromSnapshot(snapshot, input) : null;
     if (output !== null) return output;
     if (input.transcriptReply) {

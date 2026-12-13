@@ -552,16 +552,37 @@ async function loadMeshTrustSection(
   }
 }
 
+async function loadBrokerNodeAndMeshNodes(brokerUrl: string): Promise<{
+  node: NodeDefinition | null;
+  nodes: Record<string, NodeDefinition>;
+}> {
+  const [node, rawNodes] = await Promise.all([
+    requestScoutBrokerJson<NodeDefinition>(brokerUrl, "/v1/node", {
+      headers: { accept: "application/json" },
+      signal: AbortSignal.timeout(5_000),
+    }).catch(() => null),
+    requestScoutBrokerJson<Record<string, NodeDefinition>>(brokerUrl, "/v1/mesh/nodes", {
+      headers: { accept: "application/json" },
+      signal: AbortSignal.timeout(5_000),
+    }).catch(() => null),
+  ]);
+  const nodes: Record<string, NodeDefinition> = rawNodes && typeof rawNodes === "object" ? { ...rawNodes } : {};
+  if (node && !(node.id in nodes)) {
+    nodes[node.id] = node;
+  }
+  return { node, nodes };
+}
+
 export async function loadMeshStatus(options: { all?: boolean } = {}): Promise<MeshStatusReport> {
   const brokerUrl = resolveScoutBrokerUrl();
-  const [health, context, tailscale] = await Promise.all([
+  const [health, meshInfo, tailscale] = await Promise.all([
     readScoutBrokerHealth(brokerUrl),
-    loadScoutBrokerContext(brokerUrl),
+    loadBrokerNodeAndMeshNodes(brokerUrl),
     readTailscaleStatus(),
   ]);
 
-  const localNode = context?.node ?? null;
-  const nodes = visibleMeshNodes(context?.snapshot.nodes ?? {}, { ...options, localNodeId: localNode?.id });
+  const localNode = meshInfo.node;
+  const nodes = visibleMeshNodes(meshInfo.nodes, { ...options, localNodeId: localNode?.id });
   const remoteNodes = Object.values(nodes).filter((node) => node.id !== localNode?.id);
   const meshId = health.meshId ?? localNode?.meshId ?? null;
   const trust = await loadMeshTrustSection(brokerUrl, health.reachable, remoteNodes);
@@ -654,11 +675,11 @@ export async function runMeshLeave(): Promise<MeshStatusReport> {
 
 export async function runMeshPing(target: string): Promise<MeshPingReport> {
   const brokerUrl = resolveScoutBrokerUrl();
-  const context = await loadScoutBrokerContext(brokerUrl);
-  const localMeshId = context?.node.meshId ?? null;
+  const meshInfo = await loadBrokerNodeAndMeshNodes(brokerUrl);
+  const localMeshId = meshInfo.node?.meshId ?? null;
 
   // Resolve the target: URL, node id/name, or hostname. Try LAN before Tailscale.
-  const probeUrls = resolveMeshPingUrls(target, context?.snapshot.nodes ?? {});
+  const probeUrls = resolveMeshPingUrls(target, meshInfo.nodes);
   const start = performance.now();
   let lastError: string | null = null;
   let lastUrl = probeUrls[0] ?? `http://${target}:43110`;
@@ -731,10 +752,10 @@ export async function loadMeshNodes(options: { all?: boolean } = {}): Promise<{
   nodes: Record<string, NodeDefinition>;
 }> {
   const brokerUrl = resolveScoutBrokerUrl();
-  const context = await loadScoutBrokerContext(brokerUrl);
+  const meshInfo = await loadBrokerNodeAndMeshNodes(brokerUrl);
   return {
     brokerUrl,
-    localNodeId: context?.node.id ?? null,
-    nodes: visibleMeshNodes(context?.snapshot.nodes ?? {}, { ...options, localNodeId: context?.node.id }),
+    localNodeId: meshInfo.node?.id ?? null,
+    nodes: visibleMeshNodes(meshInfo.nodes, { ...options, localNodeId: meshInfo.node?.id }),
   };
 }

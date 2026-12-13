@@ -859,6 +859,56 @@ describe("createBrokerHttpRouter", () => {
     expect(result.body).toMatchObject({ projectionId: "projection-1", sequence: 7 });
   });
 
+  test("serves lightweight /v1/conversations and /v1/conversations/:id locally and refuses remote callers", async () => {
+    const channel = {
+      id: "chn-1",
+      kind: "channel" as const,
+      title: "general",
+      visibility: "workspace" as const,
+      shareMode: "local" as const,
+      authorityNodeId: "node-local",
+      participantIds: ["operator"],
+    };
+    const dm = {
+      id: "dm-1",
+      kind: "direct" as const,
+      title: "DM",
+      visibility: "private" as const,
+      shareMode: "local" as const,
+      authorityNodeId: "node-local",
+      participantIds: ["operator", "agent-1"],
+    };
+    const harness = createHarness({
+      brokerService: {
+        ...createHarness().deps.brokerService,
+        readConversations: async (query) => ({
+          conversations: query?.kind === "channel" ? { "chn-1": channel } : { "chn-1": channel, "dm-1": dm },
+          ...(query?.includeReadCursors ? { readCursors: { "operator:chn-1": { actorId: "operator", conversationId: "chn-1", lastReadSeq: 5, updatedAt: 100 } } } : {}),
+        }),
+        readConversationById: async (id) => (id === "chn-1" ? channel : null),
+      },
+    });
+
+    const list = await requestRouter(harness, "GET", "/v1/conversations?kind=channel&includeReadCursors=1");
+    expect(list.response.status).toBe(200);
+    expect(list.body).toEqual({
+      conversations: { "chn-1": channel },
+      readCursors: { "operator:chn-1": { actorId: "operator", conversationId: "chn-1", lastReadSeq: 5, updatedAt: 100 } },
+    });
+
+    const one = await requestRouter(harness, "GET", "/v1/conversations/chn-1");
+    expect(one.response.status).toBe(200);
+    expect(one.body).toEqual({ conversation: channel });
+
+    const missing = await requestRouter(harness, "GET", "/v1/conversations/does-not-exist");
+    expect(missing.response.status).toBe(404);
+
+    const remoteList = await requestRouter(harness, "GET", "/v1/conversations", { transportContext: { transport: "remote" } as never });
+    expect(remoteList.response.status).toBe(403);
+    const remoteOne = await requestRouter(harness, "GET", "/v1/conversations/chn-1", { transportContext: { transport: "remote" } as never });
+    expect(remoteOne.response.status).toBe(403);
+  });
+
   test("forwards scoped alias writes to the authoritative broker without touching the local store", async () => {
     const forwards: Array<{ nodeSelector: string; path: string; method: string; body?: unknown }> = [];
     const harness = createHarness({

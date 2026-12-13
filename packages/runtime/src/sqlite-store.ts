@@ -1011,6 +1011,7 @@ interface ConversationRow {
   parent_conversation_id: string | null;
   message_id: string | null;
   metadata_json: string | null;
+  created_at?: number | null;
 }
 
 interface BindingRow {
@@ -2191,6 +2192,7 @@ export class SQLiteControlPlaneStore {
       memberMap.set(row.conversation_id, list);
     }
     for (const row of conversations) {
+      const createdAt = row.created_at != null ? (normalizeTimestampMs(row.created_at) ?? undefined) : undefined;
       snapshot.conversations[row.id] = {
         id: row.id,
         kind: row.kind,
@@ -2202,6 +2204,7 @@ export class SQLiteControlPlaneStore {
         topic: row.topic ?? undefined,
         parentConversationId: row.parent_conversation_id ?? undefined,
         messageId: row.message_id ?? undefined,
+        ...(createdAt !== undefined ? { createdAt } : {}),
         metadata: parseJson<Record<string, unknown> | undefined>(row.metadata_json, undefined),
       };
     }

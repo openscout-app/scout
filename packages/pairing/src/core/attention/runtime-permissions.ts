@@ -15,11 +15,12 @@ import { basename } from "node:path";
 
 import type { CollaborationRecord } from "@openscout/protocol";
 import { nativeActorName, VERCEL_BOARD_ADAPTER_ID } from "@openscout/protocol";
-import { ScoutBrokerHttpError, type NativePermissionDisplay } from "@openscout/runtime";
+import { requestScoutBrokerJson, ScoutBrokerHttpError, type NativePermissionDisplay } from "@openscout/runtime";
 
 import {
   decideScoutPermission,
   loadScoutBrokerContext,
+  resolveScoutBrokerUrl,
   type ScoutBrokerSnapshot,
 } from "../broker/service.ts";
 import type { MobileInboxItem } from "../pairing/runtime/bridge/router.ts";
@@ -45,6 +46,24 @@ const MESSAGES = {
   ended: "The session isn't waiting on this anymore.",
   unreachable: "Couldn't reach the runtime.",
 } as const;
+
+async function readOpenPermissionRecords(
+  baseUrl: string,
+  signal: AbortSignal,
+): Promise<CollaborationRecord[] | null> {
+  try {
+    const payload = await requestScoutBrokerJson<CollaborationRecord[] | { records?: CollaborationRecord[] }>(
+      baseUrl,
+      "/v1/collaboration/records?kind=question&state=open",
+      { signal },
+    );
+    if (Array.isArray(payload)) return payload;
+    if (payload && Array.isArray(payload.records)) return payload.records;
+    return [];
+  } catch {
+    return null;
+  }
+}
 
 function defaultLoadBroker(): Promise<RuntimeBroker | null> {
   return loadScoutBrokerContext(undefined, {
@@ -230,6 +249,13 @@ function permissionInboxItem(snapshot: ScoutBrokerSnapshot, permission: OpenPerm
  * adds nothing rather than failing the rest of the inbox.
  */
 export async function queryPermissionInboxItems(deps: RuntimePermissionDeps = {}): Promise<MobileInboxItem[]> {
+  if (!deps.loadBroker) {
+    const baseUrl = resolveScoutBrokerUrl();
+    const records = await readOpenPermissionRecords(baseUrl, AbortSignal.timeout(READ_TIMEOUT_MS));
+    if (records && !records.some((record) => openPermission(record) !== null)) {
+      return [];
+    }
+  }
   const broker = await readBroker(deps);
   if (!broker) return [];
   const { snapshot } = broker;
@@ -280,9 +306,19 @@ export async function decideMobilePermission(
   input: { requestId: string; decision: MobilePermissionDecision },
   deps: RuntimePermissionDeps & { decide?: typeof decideScoutPermission } = {},
 ): Promise<MobilePermissionDecideResult> {
-  const broker = await readBroker(deps);
-  if (!broker) return failure("unreachable");
-  const record = broker.snapshot.collaborationRecords?.[input.requestId];
+  let baseUrl: string;
+  let record: CollaborationRecord | undefined;
+  if (!deps.loadBroker) {
+    baseUrl = resolveScoutBrokerUrl();
+    const records = await readOpenPermissionRecords(baseUrl, AbortSignal.timeout(READ_TIMEOUT_MS));
+    if (!records) return failure("unreachable");
+    record = records.find((candidate) => candidate.id === input.requestId);
+  } else {
+    const broker = await readBroker(deps);
+    if (!broker) return failure("unreachable");
+    baseUrl = broker.baseUrl;
+    record = broker.snapshot.collaborationRecords?.[input.requestId];
+  }
   const permission = record ? openPermission(record) : null;
   if (!permission) return failure("ended");
   const decision =
@@ -295,7 +331,7 @@ export async function decideMobilePermission(
       version: permission.version,
       decision,
       via: "ios",
-      baseUrl: broker.baseUrl,
+      baseUrl,
     });
     return { ok: true };
   } catch (error) {

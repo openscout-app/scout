@@ -129,12 +129,17 @@ export async function resolveMeshEnrollPeerUrls(
   const wanted = normalizeNodeLookupName(trimmed);
   let nodes: NodeDefinition[] = [];
   try {
-    const snapshot = await requestJson(fetchImpl, brokerUrlFor(brokerUrl, "/v1/snapshot")) as {
-      nodes?: Record<string, NodeDefinition>;
-    };
-    nodes = Object.values(snapshot?.nodes ?? {}).filter((node) => !localNodeId || node.id !== localNodeId);
+    const rawNodes = await requestJson(fetchImpl, brokerUrlFor(brokerUrl, "/v1/mesh/nodes")) as Record<string, NodeDefinition> | null;
+    nodes = Object.values(rawNodes ?? {}).filter((node) => !localNodeId || node.id !== localNodeId);
   } catch {
-    // Snapshot lookup is best-effort; callers without a snapshot route still dial directly.
+    try {
+      const snapshot = await requestJson(fetchImpl, brokerUrlFor(brokerUrl, "/v1/snapshot?scope=identity")) as {
+        nodes?: Record<string, NodeDefinition>;
+      };
+      nodes = Object.values(snapshot?.nodes ?? {}).filter((node) => !localNodeId || node.id !== localNodeId);
+    } catch {
+      // Node lookup is best-effort; callers without a mesh nodes route still dial directly.
+    }
   }
 
   const exactMatches = nodes.filter((node) => {
