@@ -1,7 +1,12 @@
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { request as httpRequest } from "node:http";
 import { join } from "node:path";
-import { deriveOpenScoutInstanceLayout, readOpenScoutInstanceLedger, resolveOpenScoutInstanceName } from "./instance.js";
+import {
+  deriveOpenScoutInstanceLayout,
+  openScoutInstanceMeshRefusal,
+  readOpenScoutInstanceLedger,
+  resolveOpenScoutInstanceName,
+} from "./instance.js";
 import { resolveBrokerControlUrl } from "./local-config.js";
 import { resolveOpenScoutStateDirectory } from "./support-paths.js";
 import { OPERATOR_ATTRIBUTION_HANDOFF_ENV, readLocalAdminKey, signLocalAdminRequest } from "./mesh-access-local-auth.js";
@@ -1533,10 +1538,49 @@ function normalizeLocalBrokerUrl(value: string): string {
   }
 }
 
+function isLoopbackOrWildcardBrokerUrl(value: string): boolean {
+  try {
+    const host = new URL(value).hostname.toLowerCase();
+    return (
+      host === "127.0.0.1"
+      || host === "localhost"
+      || host === "::1"
+      || host === "[::1]"
+      || host === "0.0.0.0"
+      || host === "::"
+      || host === "[::]"
+    );
+  } catch {
+    return false;
+  }
+}
+
+function resolveLocalAdvertiseScope(
+  env: NodeJS.ProcessEnv,
+  supportDirectory: string,
+): "local" | "mesh" {
+  if (openScoutInstanceMeshRefusal(env)) return "local";
+  try {
+    const raw = readFileSync(join(supportDirectory, "mesh-bind.json"), "utf8");
+    const parsed = JSON.parse(raw) as { advertiseScope?: unknown };
+    if (parsed.advertiseScope === "mesh" || parsed.advertiseScope === "local") {
+      return parsed.advertiseScope;
+    }
+  } catch {
+    // No persisted mesh-bind config.
+  }
+  const discovery = (env.OPENSCOUT_NETWORK_DISCOVERY ?? "").trim().toLowerCase();
+  if (discovery === "1" || discovery === "true" || discovery === "yes" || discovery === "on") {
+    return "mesh";
+  }
+  return (env.OPENSCOUT_ADVERTISE_SCOPE ?? "").trim().toLowerCase() === "mesh" ? "mesh" : "local";
+}
+
 /**
  * Fast, zero-daemon-import UDS socket path lookup for same-machine broker calls.
- * Matches the local control URL, explicit OPENSCOUT_BROKER_URL, or OPENSCOUT_BROKER_PORT
- * without loading SQLite, Drizzle, or probing `which`/`tailscale`.
+ * Matches the local control URL, explicit OPENSCOUT_BROKER_URL (respecting mesh
+ * advertise-scope loopback refusal), or OPENSCOUT_BROKER_PORT without loading
+ * SQLite, Drizzle, or probing `which`/`tailscale`.
  */
 export function resolveLocalBrokerSocketPathForBaseUrl(
   baseUrl: string,
@@ -1544,13 +1588,19 @@ export function resolveLocalBrokerSocketPathForBaseUrl(
 ): string | null {
   const normalized = normalizeLocalBrokerUrl(baseUrl);
   const controlUrl = resolveBrokerControlUrl();
+  const supportDirectory = resolveOpenScoutStateDirectory(env);
+  const advertiseScope = resolveLocalAdvertiseScope(env, supportDirectory);
   const explicitBrokerUrl = env.OPENSCOUT_BROKER_URL?.trim();
+  const usableExplicitUrl =
+    explicitBrokerUrl && !(advertiseScope === "mesh" && isLoopbackOrWildcardBrokerUrl(explicitBrokerUrl))
+      ? explicitBrokerUrl
+      : null;
   const explicitPort = env.OPENSCOUT_BROKER_PORT?.trim();
   const explicitHost = env.OPENSCOUT_BROKER_HOST?.trim() || "127.0.0.1";
   const hostForUrl = explicitHost === "0.0.0.0" || explicitHost === "::" || explicitHost === "[::]"
     ? "127.0.0.1"
     : explicitHost;
-  const advertisedUrl = explicitBrokerUrl || (explicitPort ? `http://${hostForUrl}:${explicitPort}` : null);
+  const advertisedUrl = usableExplicitUrl || (explicitPort && advertiseScope !== "mesh" ? `http://${hostForUrl}:${explicitPort}` : null);
   const matchesLocal =
     normalized === normalizeLocalBrokerUrl(controlUrl)
     || (advertisedUrl !== null && normalized === normalizeLocalBrokerUrl(advertisedUrl));
@@ -1559,7 +1609,6 @@ export function resolveLocalBrokerSocketPathForBaseUrl(
   }
   const explicitSocket = env.OPENSCOUT_BROKER_SOCKET_PATH?.trim();
   if (explicitSocket) return explicitSocket;
-  const supportDirectory = resolveOpenScoutStateDirectory(env);
   if (env.OPENSCOUT_SUPPORT_DIRECTORY?.trim() && /^\/(?:private\/)?tmp\//.test(supportDirectory)) {
     return join(supportDirectory, "runtime", "broker.sock");
   }

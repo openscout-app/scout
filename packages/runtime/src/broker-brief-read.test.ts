@@ -494,6 +494,7 @@ describe("createBrokerBriefRead", () => {
     expect(
       resolveLocalBrokerSocketPathForBaseUrl("http://127.0.0.1:32109", {
         OPENSCOUT_BROKER_URL: "http://127.0.0.1:32109",
+        OPENSCOUT_SUPPORT_DIRECTORY: "/tmp/scout-test-sup",
         OPENSCOUT_BROKER_SOCKET_PATH: "/tmp/custom.sock",
       }),
     ).toBe("/tmp/custom.sock");
@@ -527,6 +528,16 @@ describe("createBrokerBriefRead", () => {
         OPENSCOUT_BROKER_URL: "http://127.0.0.1:32109",
         OPENSCOUT_BROKER_PORT: "32222",
         OPENSCOUT_BROKER_SOCKET_PATH: "/tmp/custom.sock",
+      }),
+    ).toBeNull();
+
+    // Mesh advertise scope ignores loopback OPENSCOUT_BROKER_URL advertisements (matches broker-process-manager).
+    expect(
+      resolveLocalBrokerSocketPathForBaseUrl("http://127.0.0.1:32109", {
+        OPENSCOUT_ADVERTISE_SCOPE: "mesh",
+        OPENSCOUT_BROKER_PORT: "32222",
+        OPENSCOUT_BROKER_URL: "http://127.0.0.1:32109",
+        OPENSCOUT_BROKER_SOCKET_PATH: "/tmp/explicit.sock",
       }),
     ).toBeNull();
   });
