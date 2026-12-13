@@ -27,9 +27,10 @@ export async function invokeKimiAcpAgent(
     adapterType: "kimi-acp",
     label: "Kimi Code ACP",
     adapterOptions: {
-      // The ACP adapter answers every Kimi permission request with
-      // "allow once" itself, so Scout's permission supervisor and the
-      // operator never see them. Without it Kimi waits on its first tool call.
+      // The ACP adapter resolves Kimi permission requests itself (selecting
+      // an offered allow option, or cancelling if none exists), so Scout's
+      // permission supervisor and the operator never see them. Without it
+      // Kimi waits on its first tool call.
       permissionMode: "auto_approve",
     },
   });

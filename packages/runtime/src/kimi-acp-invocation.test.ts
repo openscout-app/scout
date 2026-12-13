@@ -142,6 +142,7 @@ for await (const line of rl) {
   function writeQuietAfterToolKimi(directory: string): string {
     const kimiPath = join(directory, "kimi");
     writeFileSync(kimiPath, `#!/usr/bin/env bun
+import { writeSync } from "node:fs";
 import readline from "node:readline";
 
 const mode = process.env.OPENSCOUT_TEST_KIMI_MODE;
@@ -173,12 +174,21 @@ for await (const line of rl) {
       }
     });
   } else if (id === "quiet-permission-1" && message.result) {
+    const outcome = message.result.outcome;
+    if (outcome?.outcome !== "selected" || outcome?.optionId !== "allow-once") {
+      send({ id: promptRequestId, error: { code: -32000, message: "unexpected permission outcome: " + JSON.stringify(outcome) } });
+      continue;
+    }
     update({ sessionUpdate: "tool_call_update", toolCallId: "ls-1", status: "completed" });
     // The next model step streams nothing for a while.
     await new Promise((resolve) => setTimeout(resolve, 400));
     if (mode === "exit") {
-      process.stderr.write("kimi: upstream connection reset\\n");
+      writeSync(2, "kimi: upstream connection reset\\n");
       process.exit(3);
+    }
+    if (mode === "rpc-error") {
+      send({ id: promptRequestId, error: { code: -32000, message: "upstream model failed after tool" } });
+      continue;
     }
     update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "final answer after the tool" } });
     send({ id: promptRequestId, result: { stopReason: "end_turn" } });
@@ -220,5 +230,21 @@ for await (const line of rl) {
     });
 
     await expect(invocation).rejects.toThrow(/ACP agent exited with code 3.*upstream connection reset/);
+  });
+
+  test("fails when session/prompt returns an RPC error after an approved tool", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "openscout-kimi-acp-rpc-error-"));
+    tempDirs.add(directory);
+    process.env.KIMI_CLI_BIN = writeQuietAfterToolKimi(directory);
+    process.env.OPENSCOUT_TEST_KIMI_MODE = "rpc-error";
+
+    const invocation = invokeKimiAcpAgent({
+      sessionId: "kimi-quiet-rpc-error",
+      cwd: directory,
+      prompt: "explain, then run ls",
+      timeoutMs: 5_000,
+    });
+
+    await expect(invocation).rejects.toThrow(/upstream model failed after tool/);
   });
 });
