@@ -74,6 +74,7 @@ import {
   invalidateTmuxSessions,
   readTmuxSessionExists,
   readTmuxSessionExistsSnapshot,
+  tmuxSessionsProbe,
 } from "./system-probes/index.js";
 import { invokeGrokAcpAgent } from "./grok-acp-invocation.js";
 import { invokeKimiAcpAgent } from "./kimi-acp-invocation.js";
@@ -5637,15 +5638,18 @@ export async function listLocalAgents(options: {
   void options;
   const overrides = await readRelayAgentOverrides();
 
-  return Object.entries(overrides)
+  const agents = Object.entries(overrides)
     .filter(([agentId]) => !BUILT_IN_AGENT_DEFINITION_IDS.has(agentId))
-    .map(([agentId, override]) => (
-      localAgentStatusFromRecord(
-        agentId,
-        localAgentRecordFromRelayAgentOverride(agentId, override),
-        localAgentStatusSource(agentId, overrides),
-      )
-    ))
+    .map(([agentId, override]) => ({ agentId, record: localAgentRecordFromRelayAgentOverride(agentId, override) }));
+
+  // A short-lived CLI can exit before a snapshot read finishes its first
+  // refresh. Wait once for the shared inventory before projecting the rows.
+  if (agents.some(({ record }) => record.transport === "tmux")) {
+    await tmuxSessionsProbe.for({}).fresh();
+  }
+
+  return agents
+    .map(({ agentId, record }) => localAgentStatusFromRecord(agentId, record, localAgentStatusSource(agentId, overrides)))
     .sort((lhs, rhs) => lhs.projectName.localeCompare(rhs.projectName) || lhs.agentId.localeCompare(rhs.agentId));
 }
 
