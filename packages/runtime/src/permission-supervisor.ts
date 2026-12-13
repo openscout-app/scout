@@ -407,7 +407,7 @@ const OUTSIDE_PROJECT_PATH = /(?:^|\s|=|@)(?:~|\/)|\.\./;
 const ATTACHED_ABSOLUTE_PATH = /^--?[A-Za-z][A-Za-z0-9-]*=?(?:\/|~)/;
 const HTTP_URL = /^https?:\/\/\S+$/i;
 const FILE_URL = /\bfile:/i;
-const SECRET_PATH = /\.env\b|\bid_(?:rsa|ed25519|ecdsa|dsa)\b|\.npmrc\b|\baws_secret|\bcredentials\b|(?:^|[\s/'"=])\.(?:ssh|aws|gnupg|kube|azure)(?:\/|\b)/i;
+const SECRET_PATH = /(?:^|[\s/'"=:(\[,])\.env(?:\.(?!example\b|sample\b|template\b|dist\b|defaults?\b)[A-Za-z0-9_-]+)?(?=$|[\s/'"=:)\],;|&])|\bid_(?:rsa|ed25519|ecdsa|dsa)\b|\.npmrc\b|\baws_secret|\bcredentials\b|(?:^|[\s/'"=])\.(?:ssh|aws|gnupg|kube|azure)(?:\/|\b)/i;
 
 function stringField(input: unknown, keys: readonly string[]): string | null {
   if (!input || typeof input !== "object" || Array.isArray(input)) return null;
@@ -652,7 +652,7 @@ function withinProject(projectRoot: string, cwd: string): boolean {
   return rel === "" || (!rel.startsWith(`..${sep}`) && rel !== ".." && !isAbsolute(rel));
 }
 
-const CODEX_COMMAND_LIMIT = 500;
+export const CODEX_COMMAND_LIMIT = 8_192;
 
 function codexCommand(text: string): { command: string; cwd?: string } | { invalid: true; reason?: string } | undefined {
   let value: unknown;

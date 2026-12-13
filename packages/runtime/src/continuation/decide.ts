@@ -31,7 +31,7 @@ export type ContinuationVerdict = {
 };
 
 const DESTRUCTIVE = /\brm\s+-[a-z]*r|\bgit\s+reset\s+--hard\b|\bgit\s+push\b[^\n]*--force|\bdrop\s+(table|database)\b|\bsudo\b|\bmkfs\b|\bdd\s+if=/i;
-const SECRETS = /\.env\b|\bid_rsa\b|\.npmrc\b|\baws_secret|\bauthorization:\s*bearer\b|\bcredentials\b/i;
+const SECRETS = /(?:^|[\s/'"=:(\[,])\.env(?:\.(?!example\b|sample\b|template\b|dist\b|defaults?\b)[A-Za-z0-9_-]+)?(?=$|[\s/'"=:)\],;|&])|\bid_rsa\b|\.npmrc\b|\baws_secret|\bauthorization:\s*bearer\b|\bcredentials\b/i;
 /** Publish, network and identity are judged by the executable, never by text elsewhere. */
 const PUBLISH = /^(?:git\s+push|gh\s+pr\s+create|npm\s+publish|bun\s+publish)(?:\s|$)/i;
 const NETWORK = /^(?:curl|wget)(?:\s|$)/i;

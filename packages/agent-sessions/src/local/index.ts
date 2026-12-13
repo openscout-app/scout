@@ -546,11 +546,19 @@ export async function waitForTurnEnd(options: {
       let unansweredPermission: string | undefined;
       let sessionErrorTimer: ReturnType<typeof setTimeout> | undefined;
       let lastErrorMessage: string | undefined;
+      let remainingMs = options.timeoutMs;
+      let activeStartedAt = Date.now();
+      let pendingPermissions = 0;
+
       const settle = (callback: () => void): void => {
         if (settled) {
           return;
         }
         settled = true;
+        if (timeout) {
+          clearTimeout(timeout);
+          timeout = undefined;
+        }
         if (sessionErrorTimer) clearTimeout(sessionErrorTimer);
         callback();
       };
@@ -559,10 +567,41 @@ export async function waitForTurnEnd(options: {
       // synchronously, which the subscriber below would settle on first and
       // overwrite the specific error with the generic interrupted message.
       // The settled latch keeps whichever reason lands first.
-      timeout = setTimeout(() => {
-        settle(() => reject(timeoutError(options.timeoutMs, unansweredPermission)));
-        registry.interrupt(sessionId);
-      }, options.timeoutMs);
+      const armTimeout = (): void => {
+        if (settled || pendingPermissions > 0) {
+          return;
+        }
+        if (timeout) {
+          clearTimeout(timeout);
+        }
+        activeStartedAt = Date.now();
+        timeout = setTimeout(() => {
+          settle(() => reject(timeoutError(options.timeoutMs, unansweredPermission)));
+          registry.interrupt(sessionId);
+        }, Math.max(1, remainingMs));
+      };
+
+      const pauseTimeoutForPermission = (): void => {
+        if (pendingPermissions === 0 && timeout) {
+          const elapsed = Math.max(0, Date.now() - activeStartedAt);
+          remainingMs = Math.max(1, remainingMs - elapsed);
+          clearTimeout(timeout);
+          timeout = undefined;
+        }
+        pendingPermissions += 1;
+      };
+
+      const resumeTimeoutAfterPermission = (): void => {
+        if (pendingPermissions <= 0) {
+          return;
+        }
+        pendingPermissions -= 1;
+        if (pendingPermissions === 0) {
+          armTimeout();
+        }
+      };
+
+      armTimeout();
 
       if (signal) {
         const abort = (): void => {
@@ -621,7 +660,8 @@ export async function waitForTurnEnd(options: {
               // The turn ended, or this version was already answered.
             }
           };
-          void options.onPermission(request).then(answer, () => answer("deny"));
+          pauseTimeoutForPermission();
+          void options.onPermission(request).then(answer, () => answer("deny")).finally(resumeTimeoutAfterPermission);
           return;
         }
 

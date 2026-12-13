@@ -1,4 +1,7 @@
 import { expect, test } from "bun:test";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { registerSecretValue, resetSecretRegistryForTests } from "@openscout/agent-sessions/secret-redaction";
 import { acpPermissionPresentation, acpPermissionTool } from "./acp-permission-tool.js";
 
@@ -56,5 +59,88 @@ test("pushes omit raw command arguments and redact known secrets in paths", () =
     expect(command.view).toEqual({ view: "turn.approve.tool", tool: "command execution", summary: "Reviewer" });
   } finally {
     resetSecretRegistryForTests();
+  }
+});
+
+test("maps structured File titles and new in-project file writes while blocking symlinks and mismatches", async () => {
+  const tempRoot = realpathSync(mkdtempSync(join(tmpdir(), "openscout-acp-tool-")));
+  try {
+    const project = join(tempRoot, "project");
+    const outside = join(tempRoot, "outside");
+    mkdirSync(join(project, "design"), { recursive: true });
+    mkdirSync(outside, { recursive: true });
+    const existing = join(project, "design", "existing.md");
+    writeFileSync(existing, "# Existing\n");
+    const danglingLink = join(project, "design", "dangling.md");
+    symlinkSync(join(outside, "missing-secret.md"), danglingLink);
+    const dirLink = join(project, "linked-dir");
+    symlinkSync(outside, dirLink);
+
+    // Antigravity ACP "File <relPath>" with structured kind + matching location maps cleanly.
+    expect(await acpPermissionTool(project, {
+      title: "File design/existing.md",
+      kind: "edit",
+      rawInput: { path: existing },
+      locations: [{ path: existing }],
+      offersAllowOnce: true,
+    })).toEqual({
+      projectRoot: project,
+      toolName: "write_file",
+      toolInput: { Path: existing },
+    });
+
+    // Creating a brand-new file (even under a not-yet-created subdirectory) inside projectRoot maps cleanly for edits.
+    const newFile = join(project, "design", "sub", "mcp-client.md");
+    expect(await acpPermissionTool(project, {
+      title: "write_file",
+      kind: "edit",
+      rawInput: { Path: newFile },
+      locations: [{ path: newFile }],
+      offersAllowOnce: true,
+    })).toEqual({
+      projectRoot: project,
+      toolName: "write_file",
+      toolInput: { Path: newFile },
+    });
+    expect(await acpPermissionTool(project, {
+      title: "File design/sub/mcp-client.md",
+      kind: "edit",
+      locations: [{ path: newFile }],
+      offersAllowOnce: true,
+    })).toEqual({
+      projectRoot: project,
+      toolName: "write_file",
+      toolInput: { Path: newFile },
+    });
+
+    // Reads of non-existent files still escalate.
+    expect(await acpPermissionTool(project, {
+      title: "read_file",
+      kind: "read",
+      rawInput: { Path: newFile },
+      offersAllowOnce: true,
+    })).toBeUndefined();
+
+    // Dangling symlinks, symlinked parent directories, and mismatched File titles never map.
+    expect(await acpPermissionTool(project, {
+      title: "write_file",
+      kind: "edit",
+      rawInput: { Path: danglingLink },
+      offersAllowOnce: true,
+    })).toBeUndefined();
+    expect(await acpPermissionTool(project, {
+      title: "write_file",
+      kind: "edit",
+      rawInput: { Path: join(dirLink, "new.md") },
+      offersAllowOnce: true,
+    })).toBeUndefined();
+    expect(await acpPermissionTool(project, {
+      title: "File design/other.md",
+      kind: "edit",
+      locations: [{ path: existing }],
+      offersAllowOnce: true,
+    })).toBeUndefined();
+  } finally {
+    rmSync(tempRoot, { recursive: true, force: true });
   }
 });
