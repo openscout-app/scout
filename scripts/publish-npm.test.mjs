@@ -7,17 +7,20 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
 import {
+  assertCanonicalRemoteUrls,
   findDispatchedRun,
   normalizeGithubRemote,
   parseArgs,
   parseLsRemoteTagCommit,
   PUBLIC_PACKAGES,
+  redactRemoteUrl,
   resolveNpmTag,
   verifyRefLockstep,
   VERSION_MANIFESTS,
 } from "./publish-npm.mjs";
 
 const scriptPath = fileURLToPath(new URL("./publish-npm.mjs", import.meta.url));
+const repoRoot = fileURLToPath(new URL("..", import.meta.url));
 
 function makeLockstepFiles(version, overrides = {}) {
   const pkgByDir = new Map(PUBLIC_PACKAGES.map((pkg) => [pkg.dir, pkg.name]));
@@ -80,12 +83,37 @@ test("resolveNpmTag maps stable versions to latest and dev prereleases to dev", 
   assert.throws(() => resolveNpmTag("1.2.3-dev.01"), /Invalid release version/);
 });
 
-test("normalizeGithubRemote normalizes ssh, https, git+https, and .git URLs", () => {
+test("normalizeGithubRemote and assertCanonicalRemoteUrls verify both fetch and push URLs and redact credentials", () => {
   const canonical = "https://github.com/openscout-app/scout";
   assert.equal(normalizeGithubRemote("git@github.com:openscout-app/scout.git"), canonical);
   assert.equal(normalizeGithubRemote("ssh://git@github.com/openscout-app/scout.git"), canonical);
   assert.equal(normalizeGithubRemote("git+https://github.com/openscout-app/scout.git"), canonical);
   assert.equal(normalizeGithubRemote("https://github.com/openscout-app/scout"), canonical);
+
+  assertCanonicalRemoteUrls(
+    "origin",
+    ["git@github.com:openscout-app/scout.git"],
+    ["https://github.com/openscout-app/scout.git"],
+  );
+
+  assert.equal(
+    redactRemoteUrl("https://user:supersecret@github.com/fork/scout.git"),
+    "https://<redacted>@github.com/fork/scout.git",
+  );
+  assert.throws(
+    () =>
+      assertCanonicalRemoteUrls(
+        "origin",
+        ["git@github.com:openscout-app/scout.git"],
+        ["https://user:supersecret@github.com/fork/scout.git"],
+      ),
+    (err) => {
+      assert.match(err.message, /push URL must point to/);
+      assert.match(err.message, /<redacted>@github\.com\/fork\/scout\.git/);
+      assert.doesNotMatch(err.message, /supersecret/);
+      return true;
+    },
+  );
 });
 
 test("parseLsRemoteTagCommit prefers peeled annotated tag commit SHA", () => {
@@ -120,33 +148,60 @@ test("verifyRefLockstep passes when all 11 sources agree and fails closed on dri
   );
 });
 
-test("findDispatchedRun matches target headSha and recent creation timestamp", () => {
+test("findDispatchedRun requires a new run ID, matching headSha, valid timestamp, and unique match", () => {
   const now = Date.parse("2026-12-13T17:00:00Z");
+  const known = new Set([100, 101]);
   const runs = [
     {
       databaseId: 100,
       url: "https://github.com/openscout-app/scout/actions/runs/100",
       headSha: "aaaa",
       status: "completed",
-      createdAt: "2026-12-13T16:50:00Z",
+      createdAt: "2026-12-13T17:00:00Z",
     },
     {
       databaseId: 101,
       url: "https://github.com/openscout-app/scout/actions/runs/101",
-      headSha: "bbbb",
+      headSha: "aaaa",
       status: "queued",
-      createdAt: "2026-12-13T17:00:02Z",
+      createdAt: "2026-12-13T16:59:59Z",
     },
     {
       databaseId: 102,
       url: "https://github.com/openscout-app/scout/actions/runs/102",
       headSha: "aaaa",
       status: "queued",
-      createdAt: "2026-12-13T17:00:03Z",
+      createdAt: "",
+    },
+    {
+      databaseId: 103,
+      url: "https://github.com/openscout-app/scout/actions/runs/103",
+      headSha: "aaaa",
+      status: "queued",
+      createdAt: "2026-12-13T17:00:02Z",
     },
   ];
-  assert.equal(findDispatchedRun(runs, "aaaa", now)?.databaseId, 102);
-  assert.equal(findDispatchedRun(runs, "cccc", now), null);
+  assert.equal(findDispatchedRun(runs, "aaaa", known, now)?.databaseId, 103);
+  assert.equal(findDispatchedRun(runs, "cccc", known, now), null);
+  assert.throws(
+    () =>
+      findDispatchedRun(
+        [
+          ...runs,
+          {
+            databaseId: 104,
+            url: "https://github.com/openscout-app/scout/actions/runs/104",
+            headSha: "aaaa",
+            status: "queued",
+            createdAt: "2026-12-13T17:00:03Z",
+          },
+        ],
+        "aaaa",
+        known,
+        now,
+      ),
+    /Multiple new release-package-npm\.yml runs matched/,
+  );
 });
 
 function setupStubEnv(config) {
@@ -159,12 +214,16 @@ function setupStubEnv(config) {
   writeFileSync(
     stateJson,
     JSON.stringify({
-      remoteUrl: config.remoteUrl ?? "git@github.com:openscout-app/scout.git",
+      fetchUrls: config.fetchUrls ?? [config.remoteUrl ?? "git@github.com:openscout-app/scout.git"],
+      pushUrls: config.pushUrls ?? [config.remoteUrl ?? "git@github.com:openscout-app/scout.git"],
       fetchShas: config.fetchShas ?? ["25585e2100000000000000000000000000000000"],
       fetchCount: 0,
-      localTagSha: config.localTagSha ?? null,
+      localTagShas: config.localTagShas ?? [config.localTagSha ?? null],
+      localTagChecks: 0,
       remoteTagSha: config.remoteTagSha ?? null,
       ghAuthed: config.ghAuthed ?? true,
+      dispatched: false,
+      priorRunIds: config.priorRunIds ?? [55555],
     }),
   );
   writeFileSync(logFile, "");
@@ -177,7 +236,8 @@ const state = JSON.parse(readFileSync(${JSON.stringify(stateJson)}, "utf8"));
 const files = JSON.parse(readFileSync(${JSON.stringify(filesJson)}, "utf8"));
 const cmd = args[0];
 if (cmd === "remote" && args[1] === "get-url") {
-  console.log(state.remoteUrl);
+  const urls = args.includes("--push") ? state.pushUrls : state.fetchUrls;
+  console.log(urls.join("\\n"));
   process.exit(0);
 }
 if (cmd === "fetch") {
@@ -191,7 +251,11 @@ if (cmd === "rev-parse" && args[1] === "FETCH_HEAD^{commit}") {
   process.exit(0);
 }
 if (cmd === "rev-parse" && args.includes("--verify")) {
-  if (state.localTagSha) { console.log(state.localTagSha); process.exit(0); }
+  const idx = Math.min(state.localTagChecks, state.localTagShas.length - 1);
+  const sha = state.localTagShas[idx];
+  state.localTagChecks += 1;
+  writeFileSync(${JSON.stringify(stateJson)}, JSON.stringify(state));
+  if (sha) { console.log(sha); process.exit(0); }
   process.exit(1);
 }
 if (cmd === "show" && args[1] === "-s") {
@@ -211,7 +275,16 @@ if (cmd === "ls-remote") {
   }
   process.exit(0);
 }
-if (cmd === "tag" || cmd === "push") {
+if (cmd === "tag") {
+  const targetSha = args[3];
+  state.localTagShas = [targetSha];
+  writeFileSync(${JSON.stringify(stateJson)}, JSON.stringify(state));
+  process.exit(0);
+}
+if (cmd === "push") {
+  const sha = state.localTagShas[state.localTagShas.length - 1];
+  state.remoteTagSha = sha;
+  writeFileSync(${JSON.stringify(stateJson)}, JSON.stringify(state));
   process.exit(0);
 }
 console.error("Unexpected git invocation:", args);
@@ -219,7 +292,7 @@ process.exit(2);
 `;
 
   const ghStub = `#!/usr/bin/env node
-import { appendFileSync, readFileSync } from "node:fs";
+import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
 const args = process.argv.slice(2);
 appendFileSync(${JSON.stringify(logFile)}, "gh " + args.join(" ") + "\\n");
 const state = JSON.parse(readFileSync(${JSON.stringify(stateJson)}, "utf8"));
@@ -229,17 +302,29 @@ if (args[0] === "auth" && args[1] === "status") {
   process.exit(0);
 }
 if (args[0] === "workflow" && args[1] === "run") {
+  state.dispatched = true;
+  writeFileSync(${JSON.stringify(stateJson)}, JSON.stringify(state));
   process.exit(0);
 }
 if (args[0] === "run" && args[1] === "list") {
   const sha = state.fetchShas[Math.min(Math.max(state.fetchCount - 1, 0), state.fetchShas.length - 1)];
-  console.log(JSON.stringify([{
-    databaseId: 98765,
-    url: "https://github.com/openscout-app/scout/actions/runs/98765",
+  const runs = state.priorRunIds.map((id) => ({
+    databaseId: id,
+    url: "https://github.com/openscout-app/scout/actions/runs/" + id,
     headSha: sha,
-    status: "queued",
+    status: "completed",
     createdAt: new Date().toISOString(),
-  }]));
+  }));
+  if (state.dispatched) {
+    runs.unshift({
+      databaseId: 98765,
+      url: "https://github.com/openscout-app/scout/actions/runs/98765",
+      headSha: sha,
+      status: "queued",
+      createdAt: new Date().toISOString(),
+    });
+  }
+  console.log(JSON.stringify(runs));
   process.exit(0);
 }
 if (args[0] === "run" && args[1] === "watch") {
@@ -286,8 +371,8 @@ test("CLI --dry-run verifies lockstep without tagging or dispatching", () => {
   }
 });
 
-test("CLI --yes tags, pushes, dispatches release-package-npm.yml, and watches the run", () => {
-  const stub = setupStubEnv({ version: "0.9.0" });
+test("CLI --yes tags, pushes, re-verifies remote tag and main, dispatches, and watches only the new run", () => {
+  const stub = setupStubEnv({ version: "0.9.0", priorRunIds: [55555] });
   try {
     const res = spawnSync(process.execPath, [scriptPath, "--yes"], {
       env: stub.env,
@@ -296,10 +381,52 @@ test("CLI --yes tags, pushes, dispatches release-package-npm.yml, and watches th
     assert.equal(res.status, 0, res.stderr || res.stdout);
     assert.match(res.stdout, /Published Scout v0\.9\.0 \(latest\) with OIDC provenance/);
     const calls = readFileSync(stub.logFile, "utf8");
+    assert.match(calls, /^git remote get-url --push --all origin$/m);
     assert.match(calls, /^git tag -a v0\.9\.0 25585e2100000000000000000000000000000000 -m Scout 0\.9\.0$/m);
     assert.match(calls, /^git push origin refs\/tags\/v0\.9\.0$/m);
     assert.match(calls, /^gh workflow run release-package-npm\.yml --repo openscout-app\/scout --ref main -f tag=v0\.9\.0 -f npm_tag=latest$/m);
     assert.match(calls, /^gh run watch 98765 --repo openscout-app\/scout --exit-status$/m);
+  } finally {
+    stub.cleanup();
+  }
+});
+
+test("CLI refuses divergent pushurl and redacts embedded credentials", () => {
+  const stub = setupStubEnv({
+    version: "0.9.0",
+    fetchUrls: ["git@github.com:openscout-app/scout.git"],
+    pushUrls: ["https://token-user:topsecret@github.com/evil/scout.git"],
+  });
+  try {
+    const res = spawnSync(process.execPath, [scriptPath, "--dry-run"], {
+      env: stub.env,
+      encoding: "utf8",
+    });
+    assert.notEqual(res.status, 0);
+    assert.match(res.stderr, /push URL must point to/);
+    assert.match(res.stderr, /<redacted>@github\.com\/evil\/scout\.git/);
+    assert.doesNotMatch(res.stderr, /topsecret/);
+  } finally {
+    stub.cleanup();
+  }
+});
+
+test("CLI refuses if local tag changes to another commit before push", () => {
+  const stub = setupStubEnv({
+    version: "0.9.0",
+    localTagShas: [null, "deadbeef00000000000000000000000000000000"],
+  });
+  try {
+    const res = spawnSync(process.execPath, [scriptPath, "--yes"], {
+      env: stub.env,
+      encoding: "utf8",
+    });
+    assert.notEqual(res.status, 0);
+    assert.match(res.stderr, /Local tag v0\.9\.0 already exists at deadbeef/);
+    const calls = readFileSync(stub.logFile, "utf8");
+    assert.doesNotMatch(calls, /^git tag /m);
+    assert.doesNotMatch(calls, /^git push /m);
+    assert.doesNotMatch(calls, /^gh workflow run /m);
   } finally {
     stub.cleanup();
   }
@@ -348,19 +475,7 @@ test("CLI refuses if origin/main moves between inspection and publish", () => {
   }
 });
 
-test("CLI refuses non-canonical remote and non-TTY execution without --yes", () => {
-  const badRemote = setupStubEnv({ remoteUrl: "git@github.com:someone-else/scout.git" });
-  try {
-    const res = spawnSync(process.execPath, [scriptPath, "--dry-run"], {
-      env: badRemote.env,
-      encoding: "utf8",
-    });
-    assert.notEqual(res.status, 0);
-    assert.match(res.stderr, /must point to https:\/\/github\.com\/openscout-app\/scout/);
-  } finally {
-    badRemote.cleanup();
-  }
-
+test("CLI refuses non-TTY execution without --yes and bun run forwards arguments", () => {
   const nonTty = setupStubEnv({ version: "0.9.0" });
   try {
     const res = spawnSync(process.execPath, [scriptPath], {
@@ -372,4 +487,15 @@ test("CLI refuses non-canonical remote and non-TTY execution without --yes", () 
   } finally {
     nonTty.cleanup();
   }
+
+  const bunHelp = spawnSync("bun", ["run", "publish:npm", "--", "--help"], {
+    cwd: repoRoot,
+    encoding: "utf8",
+  });
+  assert.equal(
+    bunHelp.status,
+    0,
+    bunHelp.error?.message || bunHelp.stderr || bunHelp.stdout || "bun run publish:npm failed",
+  );
+  assert.match(bunHelp.stdout, /bun run publish:npm \[version\] \[options\]/);
 });
