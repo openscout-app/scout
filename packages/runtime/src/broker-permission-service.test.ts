@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { assertValidCollaborationRecord, type FlightRecord, type InvocationRequest, type QuestionRecord } from "@openscout/protocol";
-import { BrokerPermissionService, PermissionDeliveryUnconfirmedError, PermissionRequestEndedError, permissionAnswerVia, type PermissionDecisionLog, type PermissionReattachment } from "./broker-permission-service.js";
+import { BrokerPermissionService, PermissionDeliveryUnconfirmedError, PermissionRequestEndedError, isDeputyEligiblePermission, permissionAnswerVia, type DeputyConsultationInput, type DeputyPermissionDecision, type PermissionDecisionLog, type PermissionReattachment } from "./broker-permission-service.js";
 import { configureManagedPermissionHandler, withManagedPermissionContext } from "./managed-permission.js";
 import { parseTmuxPermission, tmuxPermissionPrompt, waitForTmuxPermission } from "./tmux-permission.js";
 import { waitForReadyComposer } from "./local-agents.js";
@@ -9,7 +9,7 @@ import type { PermissionSupervisorVerdict } from "./permission-supervisor.js";
 const trust = `old scrollback\nAccessing workspace:\n /tmp/project\nQuick safety check: Is this a project you trust?\n ❯ No, exit\n   Yes, I trust this folder\n Enter to confirm · Esc to cancel`;
 const tool = `Bash command\n rm -rf dist\nThis command requires approval\nDo you want to proceed?\n ❯ 1. Yes\n   2. Yes, and don't ask again in this project\n   3. No\nEsc to cancel`;
 const invocation = { id: "inv", targetAgentId: "agent", conversationId: "chn-test" } as InvocationRequest;
-function harness(options: { reattach?: (request: { sessionId: string; projectRoot: string; text: string }) => Promise<PermissionReattachment>; localInvocation?: boolean; supervisor?: () => PermissionSupervisorVerdict } = {}) {
+function harness(options: { reattach?: (request: { sessionId: string; projectRoot: string; text: string }) => Promise<PermissionReattachment>; localInvocation?: boolean; supervisor?: () => PermissionSupervisorVerdict; consultDeputy?: (input: DeputyConsultationInput) => Promise<DeputyPermissionDecision | null | undefined>; deputyTimeoutMs?: number } = {}) {
   const records = new Map<string, QuestionRecord>();
   const audits: Array<{ requestId: string; delivered: boolean; reason: string }> = [];
   const logs: PermissionDecisionLog[] = [];
@@ -22,6 +22,8 @@ function harness(options: { reattach?: (request: { sessionId: string; projectRoo
     read: id => records.get(id), requests: () => [...records.values()], flight: () => ({ id: "flt", state } as FlightRecord),
     localInvocation: () => options.localInvocation ?? true,
     supervisor: options.supervisor,
+    consultDeputy: options.consultDeputy,
+    deputyTimeoutMs: options.deputyTimeoutMs,
     log: entry => {
       logs.push(entry);
       if (entry.decision === "approved" || entry.decision === "denied") audits.push({ requestId: entry.requestId, delivered: entry.delivered !== false, reason: entry.reason });
@@ -593,6 +595,7 @@ describe("permission supervisor lifecycle", () => {
     expect(permissionAnswerVia("mac-companion")).toBe("mac-companion");
     expect(permissionAnswerVia("web")).toBe("web");
     expect(permissionAnswerVia("watcher")).toBeUndefined();
+    expect(permissionAnswerVia("deputy")).toBeUndefined();
     expect(permissionAnswerVia("phone")).toBeUndefined();
     expect(permissionAnswerVia(3)).toBeUndefined();
   });
@@ -822,5 +825,111 @@ describe("the decision record", () => {
     expect(answers).toEqual([]);
     expect(h.records.get(id)?.state).toBe("open");
     expect((h.records.get(id)?.metadata?.permissionRequest as Record<string, unknown> | undefined)?.autoApplyAt).toBeUndefined();
+  });
+
+  test("deputized swarm orchestrator settles eligible unknown asks once without interrupting the operator and records via deputy", async () => {
+    const unknownVerdict: PermissionSupervisorVerdict = {
+      act: "notify",
+      reason: "workspace does not auto-continue unknown",
+      risk: "unknown",
+      grant: "project:/work/app",
+    };
+    const consulted: string[] = [];
+    const h = harness({
+      supervisor: () => unknownVerdict,
+      consultDeputy: async ({ deputyId, record }) => {
+        consulted.push(`${deputyId}:${record.nextMoveOwnerId}`);
+        return { decision: "once", reason: "verified local python fixture check inside assigned worktree" };
+      },
+    });
+    const answers: string[] = [];
+    const deputizedInvocation = {
+      ...invocation,
+      metadata: { swarmAuthority: "deputized", leadAgentId: "proto-orchestrator" },
+    } as InvocationRequest;
+    await h.service.wait(deputizedInvocation, {
+      ...prompt(answers),
+      decisions: ["once", "project", "deny"] as Array<"once" | "deny">,
+    });
+
+    expect(consulted).toEqual(["proto-orchestrator:proto-orchestrator"]);
+    expect(answers).toEqual(["once"]);
+    expect(h.notifications).toHaveLength(0);
+    expect(h.records.get("permission-1")).toMatchObject({
+      state: "closed",
+      answer: "once",
+      answeredById: "proto-orchestrator",
+      metadata: {
+        permissionActuation: {
+          via: "deputy",
+          initiatedBy: "proto-orchestrator",
+          reason: "verified local python fixture check inside assigned worktree",
+        },
+      },
+    });
+    expect(h.logs).toHaveLength(1);
+    expect(h.logs[0]).toMatchObject({
+      decision: "approved",
+      answer: "once",
+      via: "deputy",
+      deputyId: "proto-orchestrator",
+      reason: "verified local python fixture check inside assigned worktree",
+    });
+  });
+
+  test("Tier 2 red lines bypass the deputy and go straight to the operator, and deputy timeout escalates to the operator", async () => {
+    const basePrompt = prompt();
+    expect(isDeputyEligiblePermission(basePrompt, { act: "notify", reason: "reads ~/.ssh", risk: "secrets", grant: "project:/work/app" })).toBe(false);
+    expect(isDeputyEligiblePermission(basePrompt, { act: "notify", reason: "removes tree", risk: "destructive", grant: "project:/work/app" })).toBe(false);
+    expect(isDeputyEligiblePermission(basePrompt, { act: "notify", reason: "hosted CI", risk: "publish", grant: "project:/work/app", list: "ask", rule: "Bash(gh workflow run:*)" })).toBe(false);
+    expect(isDeputyEligiblePermission(basePrompt, { act: "notify", reason: "pipe to shell", risk: "network", grant: "project:/work/app", signal: "download-execute" })).toBe(false);
+    expect(isDeputyEligiblePermission(basePrompt, { act: "notify", reason: "writes Scout's permission rules", risk: "unknown", grant: "project:/work/app" })).toBe(false);
+    expect(isDeputyEligiblePermission({ ...basePrompt, supervisorVerdict: null }, { act: "notify", reason: "unknown", risk: "unknown", grant: "project:/work/app" })).toBe(false);
+
+    // Secrets bypass deputy consultation entirely and notify the operator immediately.
+    let deputyCalls = 0;
+    const redLineHarness = harness({
+      supervisor: () => ({ act: "notify", reason: "reads ~/.ssh/config", risk: "secrets", grant: "project:/work/app" }),
+      consultDeputy: async () => {
+        deputyCalls += 1;
+        return { decision: "once" };
+      },
+    });
+    const redLineAnswers: string[] = [];
+    const redLineWait = redLineHarness.service.wait(
+      { ...invocation, metadata: { swarmDeputyId: "proto-orchestrator" } } as InvocationRequest,
+      prompt(redLineAnswers),
+    );
+    await until(() => redLineHarness.notifications.length === 1);
+    expect(deputyCalls).toBe(0);
+    await expect(
+      redLineHarness.service.decideAsDeputy("permission-1", "v", "once", "proto-orchestrator"),
+    ).rejects.toThrow();
+    await redLineHarness.service.decide("permission-1", "v", "deny");
+    await redLineWait;
+    expect(redLineAnswers).toEqual(["deny"]);
+
+    // Deputy timeout escalates cleanly to operatorId without stranding the flight.
+    const timeoutHarness = harness({
+      supervisor: () => ({ act: "notify", reason: "workspace does not auto-continue unknown", risk: "unknown", grant: "project:/work/app" }),
+      deputyTimeoutMs: 25,
+      consultDeputy: async () => {
+        await new Promise((resolve) => setTimeout(resolve, 120));
+        return { decision: "once" };
+      },
+    });
+    const timeoutAnswers: string[] = [];
+    const timeoutWait = timeoutHarness.service.wait(
+      { ...invocation, metadata: { swarmDeputyId: "proto-orchestrator" } } as InvocationRequest,
+      prompt(timeoutAnswers),
+    );
+    await until(() => timeoutHarness.notifications.length === 1);
+    expect(timeoutHarness.records.get("permission-1")?.nextMoveOwnerId).toBe("operator");
+    await expect(
+      timeoutHarness.service.decideAsDeputy("permission-1", "v", "project", "proto-orchestrator"),
+    ).rejects.toThrow("only grant once or deny");
+    await timeoutHarness.service.decide("permission-1", "v", "once");
+    await timeoutWait;
+    expect(timeoutAnswers).toEqual(["once"]);
   });
 });

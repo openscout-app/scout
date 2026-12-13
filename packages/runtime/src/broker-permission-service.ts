@@ -4,13 +4,72 @@ import type { ManagedPermissionPrompt, PermissionDecision } from "./managed-perm
 import type { JevPermissionClassification } from "./continuation/jev-permission-classifier.js";
 import { PERMISSION_SUPERVISOR_ACTOR_ID, type PermissionSupervisorVerdict } from "./permission-supervisor.js";
 
-/** The surface that answered a permission request: the phone, the Mac Companion, the web app, the CLI, or the watcher. */
-export const PERMISSION_ANSWER_VIAS = ["ios", "mac-companion", "web", "cli", "watcher"] as const;
+/** The surface that answered a permission request: the phone, the Mac Companion, the web app, the CLI, the watcher, or a deputized orchestrator. */
+export const PERMISSION_ANSWER_VIAS = ["ios", "mac-companion", "web", "cli", "watcher", "deputy"] as const;
 export type PermissionAnswerVia = typeof PERMISSION_ANSWER_VIAS[number];
 
 export function permissionAnswerVia(value: unknown): PermissionAnswerVia | undefined {
-  return typeof value === "string" && (PERMISSION_ANSWER_VIAS as readonly string[]).includes(value) && value !== "watcher"
+  return typeof value === "string"
+    && (PERMISSION_ANSWER_VIAS as readonly string[]).includes(value)
+    && value !== "watcher"
+    && value !== "deputy"
     ? value as PermissionAnswerVia : undefined;
+}
+
+export type DeputyPermissionDecision = {
+  decision: "once" | "deny";
+  reason?: string;
+};
+
+export type DeputyConsultationInput = {
+  invocation: InvocationRequest;
+  record: QuestionRecord;
+  prompt: ManagedPermissionPrompt;
+  deputyId: string;
+  verdict: PermissionSupervisorVerdict;
+};
+
+const DEFAULT_DEPUTY_TIMEOUT_MS = 90_000;
+const DEPUTY_BLOCKED_REASON_RE = /writes Scout's permission rules|writes agent config|watcher error|question|plan|feedback/i;
+
+export function extractSwarmDeputyId(
+  invocation: InvocationRequest,
+  operatorId: string,
+): string | undefined {
+  const meta = invocation.metadata;
+  if (!meta || typeof meta !== "object" || Array.isArray(meta)) return undefined;
+  const record = meta as Record<string, unknown>;
+  const explicit = typeof record.swarmDeputyId === "string" && record.swarmDeputyId.trim()
+    ? record.swarmDeputyId.trim()
+    : typeof record.deputyAgentId === "string" && record.deputyAgentId.trim()
+      ? record.deputyAgentId.trim()
+      : record.swarmAuthority === "deputized" && typeof record.leadAgentId === "string" && record.leadAgentId.trim()
+        ? record.leadAgentId.trim()
+        : undefined;
+  if (!explicit || explicit === operatorId || explicit === invocation.targetAgentId) {
+    return undefined;
+  }
+  return explicit;
+}
+
+/**
+ * Tier 2 red-line guard: a deputized orchestrator may never approve secrets,
+ * destructive commands, explicit operator ask/deny rules (such as hosted CI
+ * triggers), download-execute signals, policy/agent-config writes, interactive
+ * user questions/plans, or ambiguous calls without a concrete supervisor verdict.
+ */
+export function isDeputyEligiblePermission(
+  prompt: ManagedPermissionPrompt,
+  verdict: PermissionSupervisorVerdict | null | undefined,
+): verdict is PermissionSupervisorVerdict {
+  if (!verdict || prompt.supervisorVerdict === null) return false;
+  if (!prompt.decisions.includes("once")) return false;
+  if (verdict.risk === "secrets" || verdict.risk === "destructive") return false;
+  if (verdict.list === "ask" || verdict.list === "deny") return false;
+  if (verdict.signal === "download-execute") return false;
+  if (verdict.grant === "error") return false;
+  if (DEPUTY_BLOCKED_REASON_RE.test(verdict.reason)) return false;
+  return true;
 }
 
 /** What became of one permission request: the five outcomes the record keeps. */
@@ -27,6 +86,8 @@ export type PermissionDecisionLog = {
   /** The decision sent, for an answer or an automatic approve or deny. */
   answer?: PermissionDecision;
   via?: PermissionAnswerVia;
+  /** The deputized orchestrator agent id when `via === "deputy"`. */
+  deputyId?: string;
   /** False when keys were sent but delivery was not confirmed. */
   delivered?: boolean;
   reason: string;
@@ -104,6 +165,9 @@ export class BrokerPermissionService {
     transition: (invocationId: string, state: "waiting" | "running", requestId: string | null) => Promise<unknown>;
     notify: (invocation: InvocationRequest, record: QuestionRecord, prompt: ManagedPermissionPrompt) => void;
     supervisor?: (prompt: ManagedPermissionPrompt) => PermissionSupervisorVerdict;
+    /** Optional Tier 1 swarm deputy handler consulted before interrupting the human operator on non-red-line asks. */
+    consultDeputy?: (input: DeputyConsultationInput) => Promise<DeputyPermissionDecision | null | undefined>;
+    deputyTimeoutMs?: number;
     warn?: (message: string) => void;
     /** Told once per decision: an ask, an answer, an automatic approve or deny, or a close nobody answered. */
     log?: (entry: PermissionDecisionLog) => void;
@@ -193,11 +257,16 @@ export class BrokerPermissionService {
       automatic = { act: "notify", reason: "watcher error", risk: "unknown", grant: "error" };
       this.deps.warn?.(`[openscout-runtime] permission watcher error: ${error instanceof Error ? error.message : String(error)}`);
     }
+    const deputyId = extractSwarmDeputyId(invocation, this.deps.operatorId);
+    const deputyEligible = Boolean(deputyId && isDeputyEligiblePermission(prompt, automatic));
+    const initialNextMoveOwnerId = deputyEligible && deputyId && this.deps.consultDeputy
+      ? deputyId
+      : this.deps.operatorId;
     const record: QuestionRecord = {
       id, kind: "question", state: "open", acceptanceState: "none",
       title: "Permission request", summary: prompt.text,
       createdById: invocation.targetAgentId, askedById: invocation.targetAgentId,
-      ownerId: this.deps.operatorId, nextMoveOwnerId: this.deps.operatorId,
+      ownerId: this.deps.operatorId, nextMoveOwnerId: initialNextMoveOwnerId,
       conversationId: invocation.conversationId,
       createdAt: Date.now(), updatedAt: Date.now(),
       metadata: {
@@ -206,6 +275,7 @@ export class BrokerPermissionService {
           ...(prompt.harness ? { harness: prompt.harness } : {}),
           ...(prompt.harnessSessionId ? { harnessSessionId: prompt.harnessSessionId } : {}),
           ...(prompt.display ? { display: prompt.display } : {}),
+          ...(deputyEligible && deputyId ? { deputyId } : {}),
           invocationId: invocation.id, flightId: flight?.id, version: prompt.version, decisions: prompt.decisions, decisionLabels: prompt.decisionLabels },
         ...(automatic ? { permissionVerdict: verdictSummary(automatic) } : {}),
       },
@@ -227,7 +297,53 @@ export class BrokerPermissionService {
           throw error;
         }
       }
-      if (!pending.done) {
+      if (!pending.done && deputyEligible && deputyId && automatic && this.deps.consultDeputy) {
+        await this.deps.transition(invocation.id, "waiting", id);
+        const timeoutMs = Math.max(10, this.deps.deputyTimeoutMs ?? DEFAULT_DEPUTY_TIMEOUT_MS);
+        let deputyReply: DeputyPermissionDecision | null | undefined = null;
+        let deputyTimer: ReturnType<typeof setTimeout> | undefined;
+        try {
+          deputyReply = await Promise.race([
+            this.deps.consultDeputy({
+              invocation,
+              record: this.deps.read(id) ?? record,
+              prompt,
+              deputyId,
+              verdict: automatic,
+            }),
+            pending.settled.then(() => null),
+            new Promise<null>((resolve) => {
+              deputyTimer = setTimeout(() => resolve(null), timeoutMs);
+              deputyTimer.unref?.();
+            }),
+          ]);
+        } catch (error) {
+          this.deps.warn?.(`[openscout-runtime] deputy consultation failed for ${id}: ${error instanceof Error ? error.message : String(error)}`);
+          deputyReply = null;
+        } finally {
+          if (deputyTimer) clearTimeout(deputyTimer);
+        }
+
+        if (!pending.done && deputyReply && (deputyReply.decision === "once" || deputyReply.decision === "deny")
+          && prompt.decisions.includes(deputyReply.decision)) {
+          await this.decideAsDeputy(id, prompt.version, deputyReply.decision, deputyId, deputyReply.reason, automatic);
+        } else if (!pending.done) {
+          const current = this.deps.read(id) ?? record;
+          const prevReq = (current.metadata?.permissionRequest && typeof current.metadata.permissionRequest === "object")
+            ? { ...(current.metadata.permissionRequest as Record<string, unknown>), deputyEscalated: true }
+            : { deputyId, deputyEscalated: true };
+          const escalated: QuestionRecord = {
+            ...current,
+            nextMoveOwnerId: this.deps.operatorId,
+            updatedAt: Date.now(),
+            metadata: { ...current.metadata, permissionRequest: prevReq },
+          };
+          await this.deps.record(escalated);
+          this.deps.notify(invocation, escalated, prompt);
+          this.log({ decision: "asked", requestId: id, record: escalated, prompt, verdict: automatic,
+            reason: automatic.reason });
+        }
+      } else if (!pending.done) {
         await this.deps.transition(invocation.id, "waiting", id);
         this.deps.notify(invocation, record, prompt);
         this.log({ decision: "asked", requestId: id, record, prompt, ...(automatic ? { verdict: automatic } : {}),
@@ -445,15 +561,118 @@ export class BrokerPermissionService {
   }
 
   private logAnswer(id: string, prompt: ManagedPermissionPrompt, decision: PermissionDecision, delivered: boolean,
-    automatic?: PermissionSupervisorVerdict, via?: PermissionAnswerVia): void {
+    automatic?: PermissionSupervisorVerdict, via?: PermissionAnswerVia, deputy?: { id: string; reason?: string }): void {
     const record = this.deps.read(id);
     if (!record) return;
+    const isDeputy = via === "deputy" && Boolean(deputy?.id);
     this.log({
-      decision: automatic ? (decision === "deny" ? "denied" : "approved") : "answered",
+      decision: (automatic || isDeputy) ? (decision === "deny" ? "denied" : "approved") : "answered",
       requestId: id, record, prompt, answer: decision, delivered,
-      ...(automatic ? { verdict: automatic, via: "watcher" as const } : via ? { via } : {}),
-      reason: automatic?.reason ?? (delivered ? `the operator chose ${decision}` : "decision delivery unconfirmed"),
+      ...(isDeputy
+        ? { via: "deputy" as const, deputyId: deputy!.id, ...(automatic ? { verdict: automatic } : {}) }
+        : automatic ? { verdict: automatic, via: "watcher" as const } : via ? { via } : {}),
+      reason: isDeputy
+        ? (deputy!.reason?.trim() || `deputized orchestrator ${deputy!.id} chose ${decision}`)
+        : automatic?.reason ?? (delivered ? `the operator chose ${decision}` : "decision delivery unconfirmed"),
     });
+  }
+
+  /**
+   * Settles an open Tier 1 permission request on behalf of the swarm's deputized
+   * orchestrator. Deputies can only issue `once` or `deny` (never permanent project
+   * rules) and cannot override Tier 2 red lines.
+   */
+  async decideAsDeputy(
+    id: string,
+    version: string,
+    decision: PermissionDecision,
+    deputyId: string,
+    deputyReason?: string,
+    verdict?: PermissionSupervisorVerdict,
+  ): Promise<void> {
+    if (decision !== "once" && decision !== "deny") {
+      throw new Error("Deputized orchestrators can only grant once or deny.");
+    }
+    const opened = this.deps.read(id);
+    if (!opened || opened.state !== "open") {
+      throw new PermissionRequestEndedError("Permission request is already settled.", false);
+    }
+    const reqMeta = opened.metadata?.permissionRequest as Record<string, unknown> | undefined;
+    const authorizedDeputy = typeof reqMeta?.deputyId === "string" ? reqMeta.deputyId : undefined;
+    if (!authorizedDeputy || authorizedDeputy !== deputyId) {
+      throw new Error("Caller is not the deputized orchestrator for this permission request.");
+    }
+    const pending = this.pending.get(id) ?? await this.adopt(opened);
+    const record = this.deps.read(id) ?? opened;
+    if (record.state !== "open" || pending.done) {
+      throw new PermissionRequestEndedError("Permission request is already settled.", false);
+    }
+    const effectiveVerdict = verdict ?? pending.prompt.supervisorVerdict ?? this.deps.supervisor?.(pending.prompt);
+    if (!isDeputyEligiblePermission(pending.prompt, effectiveVerdict)) {
+      throw new Error("Permission request requires direct operator approval.");
+    }
+    if (pending.busy) throw new Error("Permission request is already being answered.");
+    if (pending.prompt.version !== version) throw new Error("Permission request changed. Refresh.");
+    if (!pending.prompt.decisions.includes(decision)) throw new Error("The harness does not offer this permission scope.");
+    if (actuationAttempted(record)) {
+      throw new Error("A decision may already have been sent. Open the session.");
+    }
+    pending.busy = true;
+    clearAutoApplyTimer(pending);
+    let actuated = false;
+    try {
+      if (!await pending.prompt.isCurrent()) throw new Error("Permission prompt is no longer present. Refresh.");
+      const parent = brokerAttributionFromMetadata(record.metadata);
+      const attribution: ScoutAttribution = {
+        actorId: deputyId,
+        rootActorId: parent?.rootActorId ?? this.deps.operatorId,
+        source: "system",
+        ...(parent?.rootPeerKeyId ? { rootPeerKeyId: parent.rootPeerKeyId } : {}),
+      };
+      const reason = deputyReason?.trim() || `deputized orchestrator ${deputyId} chose ${decision}`;
+      await this.deps.record({
+        ...record,
+        updatedAt: Date.now(),
+        metadata: {
+          ...record.metadata,
+          permissionActuation: {
+            decision,
+            at: Date.now(),
+            status: "attempt",
+            attribution,
+            via: "deputy",
+            initiatedBy: deputyId,
+            reason,
+            grant: effectiveVerdict.grant,
+            risk: effectiveVerdict.risk,
+          },
+        },
+      });
+      const flight = pending.adopted ? undefined : this.deps.flight(pending.invocationId);
+      if (flight && ENDED_FLIGHT_STATES.includes(flight.state)) {
+        throw new Error("Permission request's flight is no longer active.");
+      }
+      actuated = true;
+      await pending.prompt.answer(decision);
+      await this.close(id, decision, "closed", deputyId);
+      pending.done = true;
+      pending.resolveSettled();
+      this.logAnswer(id, pending.prompt, decision, true, effectiveVerdict, "deputy", { id: deputyId, reason });
+    } catch (error) {
+      const sent = actuated;
+      pending.error = actuated
+        ? new PermissionDeliveryUnconfirmedError(error instanceof Error ? error.message : String(error))
+        : error instanceof Error ? error : new Error(String(error));
+      pending.done = true;
+      pending.resolveSettled();
+      await this.close(id, `Decision delivery unconfirmed: ${error instanceof Error ? error.message : String(error)}`, "declined", deputyId)
+        .catch(() => undefined);
+      if (sent) this.logAnswer(id, pending.prompt, decision, false, effectiveVerdict, "deputy", { id: deputyId, reason: deputyReason });
+      throw pending.error;
+    } finally {
+      pending.busy = false;
+      if (pending.adopted && pending.done && this.pending.get(id) === pending) this.pending.delete(id);
+    }
   }
 
   async decide(id: string, version: string, decision: PermissionDecision, automatic?: PermissionSupervisorVerdict, operatorAttribution?: ScoutAttribution, via?: PermissionAnswerVia): Promise<void> {

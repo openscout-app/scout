@@ -84,6 +84,15 @@ export type {
   ClaudeSubagentTopologyOptions,
 } from "./adapters/claude-code/subagent-topology.js";
 export {
+  readCodexSubagentTopology,
+} from "./adapters/codex/topology.js";
+export {
+  readAntigravitySubagentTopology,
+} from "./adapters/antigravity/subagent-topology.js";
+export type {
+  AntigravitySubagentTopologyOptions,
+} from "./adapters/antigravity/subagent-topology.js";
+export {
   describeClaudeToolCall,
   findClaudePendingToolCall,
   findClaudePendingToolContext,

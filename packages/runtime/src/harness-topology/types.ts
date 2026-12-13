@@ -1,6 +1,6 @@
 import type { ObservedHarnessTopology } from "@openscout/agent-sessions/protocol/primitives";
 
-export type HarnessTopologySource = "claude" | "codex";
+export type HarnessTopologySource = "claude" | "codex" | "antigravity";
 
 export type HarnessTopologyObservationSummary = {
   groups: number;

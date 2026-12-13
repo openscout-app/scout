@@ -3,10 +3,11 @@ import { existsSync, watch as fsWatch, type FSWatcher } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
+import { readAntigravitySubagentTopology } from "@openscout/agent-sessions/adapters/antigravity/subagent-topology";
 import { readClaudeAgentTeamTopology } from "@openscout/agent-sessions/adapters/claude-code/team-topology";
 import { readClaudeSubagentTopology } from "@openscout/agent-sessions/adapters/claude-code/subagent-topology";
 import { readClaudeWorkflowTopology } from "@openscout/agent-sessions/adapters/claude-code/workflow-topology";
-import { CodexObservedTopologyTracker } from "@openscout/agent-sessions/adapters/codex/topology";
+import { readCodexSubagentTopology } from "@openscout/agent-sessions/adapters/codex/topology";
 import type { ObservedHarnessTopology } from "@openscout/agent-sessions/protocol/primitives";
 
 import type {
@@ -90,7 +91,7 @@ function sourceKey(topology: ObservedHarnessTopology): string {
 }
 
 function normalizeSources(sources: HarnessTopologySource[] | undefined): HarnessTopologySource[] {
-  if (!sources || sources.length === 0) return ["claude", "codex"];
+  if (!sources || sources.length === 0) return ["claude", "codex", "antigravity"];
   return [...new Set(sources)];
 }
 
@@ -131,12 +132,20 @@ export function scanObservedHarnessTopologies(
   }
 
   if (sources.includes("codex")) {
-    const tracker = new CodexObservedTopologyTracker({
+    const topology = readCodexSubagentTopology({
       homeDir,
       cwd: options.cwd,
       now,
     });
-    const topology = tracker.toTopology();
+    if (topology) topologies.push(topology);
+  }
+
+  if (sources.includes("antigravity")) {
+    const topology = readAntigravitySubagentTopology({
+      homeDir,
+      cwd: options.cwd,
+      now,
+    });
     if (topology) topologies.push(topology);
   }
 
@@ -156,6 +165,9 @@ function topologyWatchRoots(options: HarnessTopologyObserverOptions): string[] {
   }
   if (sources.includes("codex")) {
     candidates.push(join(homeDir, ".codex", "sessions"));
+  }
+  if (sources.includes("antigravity")) {
+    candidates.push(join(homeDir, ".gemini", "antigravity-cli", "brain"));
   }
   return candidates.filter((dir) => existsSync(dir));
 }
@@ -204,12 +216,21 @@ async function scanObservedHarnessTopologiesAsync(
 
   if (sources.includes("codex")) {
     await yieldToEventLoop();
-    const tracker = new CodexObservedTopologyTracker({
+    const topology = readCodexSubagentTopology({
       homeDir,
       cwd: options.cwd,
       now,
     });
-    const topology = tracker.toTopology();
+    if (topology) topologies.push(topology);
+  }
+
+  if (sources.includes("antigravity")) {
+    await yieldToEventLoop();
+    const topology = readAntigravitySubagentTopology({
+      homeDir,
+      cwd: options.cwd,
+      now,
+    });
     if (topology) topologies.push(topology);
   }
 

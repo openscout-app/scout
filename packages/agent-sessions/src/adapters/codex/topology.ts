@@ -13,9 +13,11 @@ import type {
 export type CodexObservedTopologyOptions = {
   cwd?: string;
   homeDir?: string;
+  sessionsRoot?: string;
   threadId?: string | null;
   threadPath?: string | null;
   sessionName?: string;
+  maxRolloutFiles?: number;
   now?: () => Date;
 };
 
@@ -515,4 +517,448 @@ export class CodexObservedTopologyTracker {
       ],
     };
   }
+}
+
+type CodexRolloutFile = {
+  path: string;
+  mtimeMs: number;
+};
+
+type CodexParsedSpawn = {
+  callId: string;
+  toolName: string;
+  role: string;
+  agentType: string;
+  prompt?: string;
+  model?: string;
+  childThreadId?: string;
+  status: "running" | "completed" | "failed";
+};
+
+function collectRecentCodexRollouts(root: string, maxFiles: number): CodexRolloutFile[] {
+  if (!existsSync(root) || !statIsDirectory(root)) return [];
+  const results: CodexRolloutFile[] = [];
+  const walk = (dir: string, depth: number): void => {
+    if (depth > 4) return;
+    let entries: string[];
+    try {
+      entries = readdirSync(dir);
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      if (!entry || entry.startsWith(".")) continue;
+      const fullPath = join(dir, entry);
+      if (entry.endsWith(".jsonl")) {
+        try {
+          const stat = statSync(fullPath);
+          if (stat.isFile()) {
+            results.push({ path: fullPath, mtimeMs: stat.mtimeMs });
+          }
+        } catch {
+          /* ignore transient file disappearance */
+        }
+      } else if (statIsDirectory(fullPath)) {
+        walk(fullPath, depth + 1);
+      }
+    }
+  };
+  walk(root, 0);
+  results.sort((left, right) => right.mtimeMs - left.mtimeMs);
+  return results.slice(0, maxFiles);
+}
+
+function parseJsonObject(raw: unknown): Record<string, unknown> | null {
+  if (isObject(raw)) return raw;
+  if (typeof raw !== "string" || !raw.trim()) return null;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    return isObject(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function summarizeTitle(text: string | undefined, fallback: string): string {
+  if (!text) return fallback;
+  const first = text
+    .split(/\r?\n/)
+    .map((line) => line.replace(/^[#>*\-\s]+/, "").trim())
+    .find((line) => line.length > 0);
+  if (!first) return fallback;
+  return first.length <= 120 ? first : `${first.slice(0, 119)}…`;
+}
+
+/**
+ * Read-only disk scanner for Codex subagent and multi-thread collaboration trees
+ * recorded in `~/.codex/sessions/YYYY/MM/DD/*.jsonl`, merged with any configured
+ * `.codex/agents/*.toml` definitions.
+ */
+export function readCodexSubagentTopology(
+  options: CodexObservedTopologyOptions = {},
+): ObservedHarnessTopology | null {
+  const homeDir = options.homeDir ?? homedir();
+  const now = options.now ?? (() => new Date());
+  const sessionsRoot = options.sessionsRoot?.trim() || join(homeDir, ".codex", "sessions");
+  const maxRolloutFiles = options.maxRolloutFiles ?? 40;
+  const targetThreadId = options.threadId?.trim() || null;
+
+  const baseTracker = new CodexObservedTopologyTracker(options);
+  const baseTopology = baseTracker.toTopology();
+
+  const rollouts = collectRecentCodexRollouts(sessionsRoot, maxRolloutFiles);
+  const groups: ObservedHarnessGroup[] = [...(baseTopology?.groups ?? [])];
+  const agents = new Map<string, ObservedHarnessAgent>(
+    (baseTopology?.agents ?? []).map((agent) => [agent.id, agent]),
+  );
+  const tasks = new Map<string, ObservedHarnessTask>(
+    (baseTopology?.tasks ?? []).map((task) => [task.id, task]),
+  );
+  const relationships = new Map<string, ObservedHarnessRelationship>(
+    (baseTopology?.relationships ?? []).map((rel) => [rel.id, rel]),
+  );
+  const sourceRefs = new Map<string, ObservedHarnessSourceRef>(
+    (baseTopology?.sourceRefs ?? []).map((ref) => [ref.id, ref]),
+  );
+
+  type RolloutInfo = {
+    threadId: string;
+    path: string;
+    cwd?: string;
+    model?: string;
+    parentThreadId?: string;
+    subagentNickname?: string;
+    subagentRole?: string;
+    spawns: CodexParsedSpawn[];
+  };
+
+  const parsedRollouts = new Map<string, RolloutInfo>();
+
+  for (const file of rollouts) {
+    let raw: string;
+    try {
+      raw = readFileSync(file.path, "utf8");
+    } catch {
+      continue;
+    }
+    if (!raw.trim()) continue;
+
+    const uuidFromFilename = /([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i.exec(basename(file.path))?.[1];
+    let threadId = uuidFromFilename ?? basename(file.path, ".jsonl");
+    let cwd: string | undefined;
+    let model: string | undefined;
+    let parentThreadId: string | undefined;
+    let subagentNickname: string | undefined;
+    let subagentRole: string | undefined;
+    let guardian = false;
+    const spawnsByCallId = new Map<string, CodexParsedSpawn>();
+    const closedAgentIds = new Set<string>();
+
+    for (const line of raw.split("\n")) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      let record: unknown;
+      try {
+        record = JSON.parse(trimmed);
+      } catch {
+        continue;
+      }
+      if (!isObject(record)) continue;
+      const type = stringValue(record.type);
+      const payload = isObject(record.payload) ? record.payload : record;
+
+      if (type === "session_meta" || type === "session_start") {
+        if (isCodexGuardianReview(payload)) {
+          guardian = true;
+          break;
+        }
+        threadId = firstString(payload, ["id", "thread_id", "threadId", "session_id", "sessionId"]) ?? threadId;
+        cwd = firstString(payload, ["cwd"]) ?? cwd;
+        model = firstString(payload, ["model"]) ?? model;
+        parentThreadId = firstString(payload, ["parent_thread_id", "parentThreadId"]) ?? parentThreadId;
+        subagentNickname = firstString(payload, ["agent_nickname", "agentNickname"]) ?? subagentNickname;
+        subagentRole = firstString(payload, ["agent_role", "agentRole"]) ?? subagentRole;
+        const source = isObject(payload.source) ? payload.source : null;
+        const subSource = source ? (source.subagent ?? source.sub_agent) : null;
+        if (isObject(subSource)) {
+          const threadSpawn = isObject(subSource.thread_spawn) ? subSource.thread_spawn : subSource;
+          parentThreadId = firstString(threadSpawn, ["parent_thread_id", "parentThreadId"]) ?? parentThreadId;
+          subagentNickname = firstString(threadSpawn, ["agent_nickname", "agentNickname"]) ?? subagentNickname;
+          subagentRole = firstString(threadSpawn, ["agent_role", "agentRole"]) ?? subagentRole;
+        }
+        continue;
+      }
+
+      if (type === "turn_context") {
+        cwd = firstString(payload, ["cwd"]) ?? cwd;
+        model = firstString(payload, ["model"]) ?? model;
+        continue;
+      }
+
+      // Direct app-server item format (`subagent` / `collabToolCall`) persisted in rollout logs
+      const itemCandidate = type === "subagent" || type === "collabToolCall"
+        ? record
+        : (payload.type === "subagent" || payload.type === "collabToolCall" ? payload : null);
+      if (itemCandidate) {
+        const itemType = stringValue(itemCandidate.type);
+        const callId = firstString(itemCandidate, ["id", "call_id", "callId"]) ?? `item-${spawnsByCallId.size + 1}`;
+        const tool = firstString(itemCandidate, ["tool"]) ?? itemType ?? "subagent";
+        if (itemType === "subagent" || tool === "spawn_agent") {
+          const rawStatus = taskStateFromStatus(itemCandidate.status ?? itemCandidate.agentStatus, "completed");
+          spawnsByCallId.set(callId, {
+            callId,
+            toolName: tool,
+            role: firstString(itemCandidate, ["agentName", "agent_name", "name", "role"]) ?? `subagent-${spawnsByCallId.size + 1}`,
+            agentType: firstString(itemCandidate, ["agentType", "agent_type"]) ?? "subagent",
+            prompt: firstString(itemCandidate, ["prompt", "description", "message"]),
+            model: firstString(itemCandidate, ["model"]) ?? model,
+            childThreadId: firstString(itemCandidate, ["receiverThreadId", "receiver_thread_id", "newThreadId", "new_thread_id", "threadId", "agentId", "agent_id"]),
+            status: rawStatus === "failed" || rawStatus === "error" ? "failed" : rawStatus === "running" || rawStatus === "in_progress" ? "running" : "completed",
+          });
+        }
+        continue;
+      }
+
+      // Codex responses API function_call / function_call_output rollout entries
+      const payloadType = stringValue(payload.type);
+      if (payloadType === "function_call") {
+        const fnName = stringValue(payload.name);
+        const callId = firstString(payload, ["call_id", "id"]);
+        if (fnName === "spawn_agent" && callId) {
+          const args = parseJsonObject(payload.arguments) ?? {};
+          const agentType = firstString(args, ["agent_type", "role", "type"]) ?? "default";
+          const nickname = firstString(args, ["name", "agent_name", "nickname"]);
+          spawnsByCallId.set(callId, {
+            callId,
+            toolName: "spawn_agent",
+            role: nickname ?? (agentType !== "default" ? agentType : `subagent-${spawnsByCallId.size + 1}`),
+            agentType,
+            prompt: firstString(args, ["message", "prompt", "task"]),
+            model: firstString(args, ["model"]) ?? model,
+            status: "running",
+          });
+        } else if (fnName === "close_agent") {
+          const args = parseJsonObject(payload.arguments) ?? {};
+          const target = firstString(args, ["id", "agent_id", "thread_id"]);
+          if (target) closedAgentIds.add(target);
+        }
+      } else if (payloadType === "function_call_output") {
+        const callId = firstString(payload, ["call_id", "id"]);
+        const spawn = callId ? spawnsByCallId.get(callId) : undefined;
+        if (spawn) {
+          const outObj = parseJsonObject(payload.output);
+          const childId = outObj
+            ? firstString(outObj, ["agent_id", "thread_id", "id"])
+            : /([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i.exec(String(payload.output ?? ""))?.[1];
+          if (childId) {
+            spawn.childThreadId = childId;
+            spawn.status = "completed";
+          } else if (/error|failed/i.test(String(payload.output ?? ""))) {
+            spawn.status = "failed";
+          }
+        }
+      }
+    }
+
+    if (guardian) continue;
+    for (const spawn of spawnsByCallId.values()) {
+      if (spawn.childThreadId && closedAgentIds.has(spawn.childThreadId)) {
+        spawn.status = "completed";
+      }
+    }
+
+    parsedRollouts.set(threadId, {
+      threadId,
+      path: file.path,
+      cwd,
+      model,
+      parentThreadId,
+      subagentNickname,
+      subagentRole,
+      spawns: [...spawnsByCallId.values()],
+    });
+  }
+
+  // Correlate child rollouts that declared `parentThreadId` even when parent rollout wasn't in window or had no output UUID
+  for (const info of parsedRollouts.values()) {
+    if (!info.parentThreadId) continue;
+    let parent = parsedRollouts.get(info.parentThreadId);
+    if (!parent) {
+      parent = {
+        threadId: info.parentThreadId,
+        path: info.path,
+        cwd: info.cwd,
+        model: info.model,
+        spawns: [],
+      };
+      parsedRollouts.set(info.parentThreadId, parent);
+    }
+    const existing = parent.spawns.find((spawn) => spawn.childThreadId === info.threadId);
+    if (existing) {
+      if (info.subagentNickname && existing.role.startsWith("subagent-")) {
+        existing.role = info.subagentNickname;
+      }
+      if (info.model && !existing.model) {
+        existing.model = info.model;
+      }
+    } else {
+      parent.spawns.push({
+        callId: `child-${info.threadId}`,
+        toolName: "spawn_agent",
+        role: info.subagentNickname ?? info.subagentRole ?? `Codex ${info.threadId.slice(0, 8)}`,
+        agentType: info.subagentRole ?? "subagent",
+        model: info.model,
+        childThreadId: info.threadId,
+        status: "completed",
+      });
+    }
+  }
+
+  for (const parent of parsedRollouts.values()) {
+    if (parent.spawns.length === 0) continue;
+    if (targetThreadId && parent.threadId !== targetThreadId) continue;
+    if (options.cwd && parent.cwd && parent.cwd !== options.cwd && !parent.cwd.startsWith(`${options.cwd}/`)) {
+      continue;
+    }
+
+    const threadSeg = stableSegment(parent.threadId);
+    const groupId = `codex-subagents:${threadSeg}`;
+    const leadId = agentIdForThread(parent.threadId);
+    const rolloutRefId = sourceRefId("codex-rollout", parent.path);
+
+    sourceRefs.set(rolloutRefId, {
+      id: rolloutRefId,
+      kind: "file",
+      ref: parent.path,
+      label: `Codex session ${parent.threadId.slice(0, 8)} rollout`,
+    });
+
+    if (!groups.some((group) => group.id === groupId)) {
+      groups.push({
+        id: groupId,
+        kind: "subagents",
+        name: `Codex session ${parent.threadId.slice(0, 8)} subagents`,
+        sourceRef: rolloutRefId,
+        providerMeta: {
+          harness: "codex",
+          parentSessionId: parent.threadId,
+          threadId: parent.threadId,
+          subagentCount: parent.spawns.length,
+          ...(parent.cwd ? { cwd: parent.cwd } : {}),
+        },
+      });
+    }
+
+    const anyRunning = parent.spawns.some((spawn) => spawn.status === "running");
+    agents.set(leadId, {
+      id: leadId,
+      name: `Codex ${parent.threadId.slice(0, 8)}`,
+      role: "lead",
+      type: "thread",
+      status: anyRunning ? "active" : "completed",
+      model: parent.model,
+      cwd: parent.cwd,
+      externalSessionId: parent.threadId,
+      sourceRef: rolloutRefId,
+      providerMeta: {
+        harness: "codex",
+        subagentCount: parent.spawns.length,
+      },
+    });
+
+    const leadMemberRelId = `codex-rel:${threadSeg}:lead-member-of`;
+    relationships.set(leadMemberRelId, {
+      id: leadMemberRelId,
+      kind: "member_of",
+      fromId: leadId,
+      toId: groupId,
+    });
+
+    for (const spawn of parent.spawns) {
+      const childInfo = spawn.childThreadId ? parsedRollouts.get(spawn.childThreadId) : undefined;
+      const childSeg = stableSegment(spawn.childThreadId ?? spawn.callId);
+      const childAgentId = spawn.childThreadId
+        ? agentIdForThread(spawn.childThreadId)
+        : `codex-subagent:${threadSeg}:${childSeg}`;
+      const taskId = `codex-task:${threadSeg}:${stableSegment(spawn.callId)}`;
+
+      agents.set(childAgentId, {
+        id: childAgentId,
+        name: spawn.role,
+        role: "subagent",
+        type: spawn.agentType,
+        status: spawn.status,
+        model: childInfo?.model ?? spawn.model,
+        cwd: childInfo?.cwd ?? parent.cwd,
+        externalSessionId: spawn.childThreadId,
+        sourceRef: rolloutRefId,
+        providerMeta: {
+          harness: "codex",
+          parentSessionId: parent.threadId,
+          toolName: spawn.toolName,
+        },
+      });
+
+      tasks.set(taskId, {
+        id: taskId,
+        title: summarizeTitle(spawn.prompt, spawn.role),
+        state: spawn.status,
+        assigneeId: childAgentId,
+        sourceRef: rolloutRefId,
+        providerMeta: {
+          harness: "codex",
+          parentSessionId: parent.threadId,
+          codexCallId: spawn.callId,
+          ...(spawn.prompt ? { promptPreview: spawn.prompt } : {}),
+        },
+      });
+
+      const memberRelId = `codex-rel:${threadSeg}:${childSeg}:member-of`;
+      const spawnRelId = `codex-rel:${threadSeg}:${childSeg}:spawned`;
+      const assignRelId = `codex-rel:${threadSeg}:${childSeg}:assigned-to`;
+      relationships.set(memberRelId, {
+        id: memberRelId,
+        kind: "member_of",
+        fromId: childAgentId,
+        toId: groupId,
+      });
+      relationships.set(spawnRelId, {
+        id: spawnRelId,
+        kind: "spawned",
+        fromId: leadId,
+        toId: childAgentId,
+      });
+      relationships.set(assignRelId, {
+        id: assignRelId,
+        kind: "assigned_to",
+        fromId: taskId,
+        toId: childAgentId,
+      });
+    }
+  }
+
+  if (
+    groups.length === 0
+    && agents.size === 0
+    && tasks.size === 0
+    && relationships.size === 0
+  ) {
+    return null;
+  }
+
+  return {
+    schemaVersion: TOPOLOGY_SCHEMA_VERSION,
+    ownership: "harness_observed",
+    source: CODEX_TOPOLOGY_SOURCE,
+    observedAt: now().toISOString(),
+    groups,
+    agents: [...agents.values()],
+    tasks: [...tasks.values()],
+    relationships: [...relationships.values()],
+    sourceRefs: [...sourceRefs.values()],
+    limitations: [
+      "Codex subagent and collaboration topology is observed read-only from rollout files, app-server events, and Codex-owned config.",
+      "Scout reads Codex-owned topology as source material and does not write or repair Codex agent state.",
+    ],
+  };
 }
