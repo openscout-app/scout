@@ -147,6 +147,7 @@ export function runMeshBridgeLaunchctl(
 export function meshBridgeHelp(): string {
   if (process.platform === "darwin") return MESH_BRIDGE_HELP;
   const defaultTokenPath = meshBridgeTokenFilePath(supportDirectory());
+  const quotedTokenPath = `'${defaultTokenPath.replace(/'/g, "'\\''")}'`;
   return MESH_BRIDGE_HELP.replace(
     `  --token <bearer>    Relay infra token; prefer --token-keychain
   --token-keychain <service>
@@ -156,7 +157,7 @@ export function meshBridgeHelp(): string {
     `  --token <bearer>    Host bridge credential (relay infra token); prefer --token-file
   --token-file <path> Read the host bridge credential from a mode-0600 file
                       (default: ${defaultTokenPath};
-                       e.g. umask 077 && printf '%s' "$TOKEN" > ${defaultTokenPath})
+                       e.g. umask 077 && printf '%s' "$TOKEN" > ${quotedTokenPath})
 `,
   );
 }

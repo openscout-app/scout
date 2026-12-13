@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import type { AgentDefinition, AgentEndpoint, FlightRecord, InvocationRequest, NodeDefinition } from "@openscout/protocol";
 import { BROKER_BRIEF_SCHEMA, createBrokerBriefRead, type BrokerBriefPayload } from "./broker-brief-read.js";
+import { resolveLocalBrokerSocketPathForBaseUrl } from "./broker-api.js";
 import { createBrokerHttpRouter } from "./broker-http-router.js";
 import type { BrokerHttpRouterDeps } from "./broker-http-router.js";
 
@@ -480,5 +481,35 @@ describe("createBrokerBriefRead", () => {
     expect(activeMissing.status).toBe(200);
     expect(activeMissing.body.flightIdFiltered).toBe(true);
     expect(activeMissing.body.flights).toEqual([]);
+  });
+
+  test("resolveLocalBrokerSocketPathForBaseUrl matches custom broker URL, explicit socket, /tmp support dir, and rejects unrelated URLs", () => {
+    expect(
+      resolveLocalBrokerSocketPathForBaseUrl("http://127.0.0.1:32109", {
+        OPENSCOUT_BROKER_URL: "http://127.0.0.1:32109",
+        OPENSCOUT_SUPPORT_DIRECTORY: "/tmp/scout-test-sup",
+      }),
+    ).toBe("/tmp/scout-test-sup/runtime/broker.sock");
+
+    expect(
+      resolveLocalBrokerSocketPathForBaseUrl("http://127.0.0.1:32109", {
+        OPENSCOUT_BROKER_URL: "http://127.0.0.1:32109",
+        OPENSCOUT_BROKER_SOCKET_PATH: "/tmp/custom.sock",
+      }),
+    ).toBe("/tmp/custom.sock");
+
+    expect(
+      resolveLocalBrokerSocketPathForBaseUrl("http://127.0.0.1:39999", {
+        OPENSCOUT_BROKER_URL: "http://127.0.0.1:32109",
+        OPENSCOUT_BROKER_SOCKET_PATH: "/tmp/custom.sock",
+      }),
+    ).toBeNull();
+
+    expect(
+      resolveLocalBrokerSocketPathForBaseUrl("http://peer.example.test:43110", {
+        OPENSCOUT_BROKER_URL: "http://127.0.0.1:32109",
+        OPENSCOUT_BROKER_SOCKET_PATH: "/tmp/custom.sock",
+      }),
+    ).toBeNull();
   });
 });

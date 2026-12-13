@@ -3,12 +3,12 @@ import {
   requestScoutBrokerJson,
   resolveLocalBrokerSocketPathForBaseUrl,
 } from "@openscout/runtime/broker-api";
-import { isCodingAgentHost } from "@openscout/runtime/coding-agent-host";
 import type { BrokerBriefPayload } from "@openscout/runtime/client";
 import type { ScoutCommandContext } from "../context.ts";
 import { defaultScoutContextDirectory } from "../context.ts";
 import { ScoutCliError } from "../errors.ts";
 import { hasHelpFlagBeforeSeparator } from "../help-flag.ts";
+import { isOperatorTerminal } from "../operator-terminal-attribution.ts";
 import { resolveExplicitSessionId } from "../../lib/session-env.ts";
 import { resolveScoutBrokerUrl } from "../../lib/core/broker/url.ts";
 import { resolveScoutSenderId } from "../../lib/core/broker/sender.ts";
@@ -210,9 +210,11 @@ export async function runBriefCommand(
   const interactiveHumanTerminal =
     !explicitSessionId
     && !options.as
-    && !resolveExplicitBriefAgentId(context.env)
-    && !isCodingAgentHost(context.env)
-    && Boolean(process.stdin.isTTY || process.stdout.isTTY);
+    && isOperatorTerminal({
+      env: context.env,
+      stdinIsTty: Boolean(process.stdin.isTTY),
+      stdoutIsTty: Boolean(process.stdout.isTTY),
+    });
   const explicitAgentId =
     options.as
     ?? resolveExplicitBriefAgentId(context.env)
@@ -241,12 +243,28 @@ export async function runBriefCommand(
 
   const path = `/v1/brief?${params.toString()}`;
   const signal = AbortSignal.timeout(budgetMs + 2_000);
-  const payload = deps.fetchBrief
+  const rawPayload = deps.fetchBrief
     ? await deps.fetchBrief(brokerUrl, path, signal)
     : await requestScoutBrokerJson<BrokerBriefPayload>(brokerUrl, path, {
         signal,
         socketPath: resolveLocalBrokerSocketPathForBaseUrl(brokerUrl, context.env),
       });
+
+  const payload: BrokerBriefPayload =
+    rawPayload.flights?.ownerScope === "unavailable"
+    && rawPayload.coverage?.sections?.flights === "ok"
+      ? {
+          ...rawPayload,
+          coverage: {
+            ...rawPayload.coverage,
+            status: "partial",
+            sections: {
+              ...rawPayload.coverage.sections,
+              flights: "unscoped",
+            },
+          },
+        }
+      : rawPayload;
 
   const enriched = {
     ...payload,

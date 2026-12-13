@@ -1535,7 +1535,8 @@ function normalizeLocalBrokerUrl(value: string): string {
 
 /**
  * Fast, zero-daemon-import UDS socket path lookup for same-machine broker calls.
- * Matches the local control URL without loading SQLite, Drizzle, or probing `which`/`tailscale`.
+ * Matches the local control URL, explicit OPENSCOUT_BROKER_URL, or OPENSCOUT_BROKER_PORT
+ * without loading SQLite, Drizzle, or probing `which`/`tailscale`.
  */
 export function resolveLocalBrokerSocketPathForBaseUrl(
   baseUrl: string,
@@ -1543,7 +1544,18 @@ export function resolveLocalBrokerSocketPathForBaseUrl(
 ): string | null {
   const normalized = normalizeLocalBrokerUrl(baseUrl);
   const controlUrl = resolveBrokerControlUrl();
-  if (normalized !== normalizeLocalBrokerUrl(controlUrl)) {
+  const explicitBrokerUrl = env.OPENSCOUT_BROKER_URL?.trim();
+  const explicitPort = env.OPENSCOUT_BROKER_PORT?.trim();
+  const explicitHost = env.OPENSCOUT_BROKER_HOST?.trim() || "127.0.0.1";
+  const hostForUrl = explicitHost === "0.0.0.0" || explicitHost === "::" || explicitHost === "[::]"
+    ? "127.0.0.1"
+    : explicitHost;
+  const portBrokerUrl = explicitPort ? `http://${hostForUrl}:${explicitPort}` : null;
+  const matchesLocal =
+    normalized === normalizeLocalBrokerUrl(controlUrl)
+    || (explicitBrokerUrl !== undefined && explicitBrokerUrl.length > 0 && normalized === normalizeLocalBrokerUrl(explicitBrokerUrl))
+    || (portBrokerUrl !== null && normalized === normalizeLocalBrokerUrl(portBrokerUrl));
+  if (!matchesLocal) {
     return null;
   }
   const explicitSocket = env.OPENSCOUT_BROKER_SOCKET_PATH?.trim();
