@@ -4,8 +4,9 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { openScoutBrokerEventStream } from "./broker-api.js";
+import { openScoutBrokerEventStream, registerActiveScoutBrokerService } from "./broker-api.js";
 import {
+  readBrokerJson,
   ScoutFlightWaitError,
   waitForBrokerFlight,
 } from "./broker-flight-wait.js";
@@ -550,6 +551,32 @@ describe("waitForBrokerFlight", () => {
       expect(writtenWithoutReader).toBeLessThan(256);
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  test("deadline and external abort preempt a stalled in-process active broker service read", async () => {
+    registerActiveScoutBrokerService({
+      baseUrl: "http://stalled-inproc.test",
+      readNode: () => new Promise(() => {
+        // Never resolves — simulates a stalled in-process broker read.
+      }),
+    } as never);
+    try {
+      const t0 = performance.now();
+      await expect(
+        readBrokerJson("http://stalled-inproc.test", "/v1/node", AbortSignal.timeout(40)),
+      ).rejects.toThrow();
+      expect(performance.now() - t0).toBeLessThan(200);
+
+      const ac = new AbortController();
+      setTimeout(() => ac.abort(new Error("stalled_inproc_aborted")), 25);
+      const t1 = performance.now();
+      await expect(
+        readBrokerJson("http://stalled-inproc.test", "/v1/node", ac.signal),
+      ).rejects.toThrow("stalled_inproc_aborted");
+      expect(performance.now() - t1).toBeLessThan(200);
+    } finally {
+      registerActiveScoutBrokerService(null);
     }
   });
 });

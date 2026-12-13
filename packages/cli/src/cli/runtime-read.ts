@@ -43,12 +43,19 @@ function isValidSelectorPart(value: string | undefined): value is string {
 }
 
 /** Read the selected broker only. No web cookie, app startup, or local fallback. */
-export async function readScoutRuntimeJson<T>(context: Pick<ScoutCommandContext, "env">, path: string): Promise<T> {
+export async function readScoutRuntimeJson<T>(
+  context: Pick<ScoutCommandContext, "env">,
+  path: string,
+  options: { signal?: AbortSignal } = {},
+): Promise<T> {
   const baseUrl = context.env.OPENSCOUT_BROKER_URL?.trim() || resolveBrokerControlUrl();
+  const signal = options.signal
+    ? AbortSignal.any([options.signal, AbortSignal.timeout(10_000)])
+    : AbortSignal.timeout(10_000);
   try {
     return await requestScoutBrokerJson<T>(baseUrl, path, {
       socketPath: context.env.OPENSCOUT_BROKER_SOCKET_PATH?.trim() || undefined,
-      signal: AbortSignal.timeout(10_000),
+      signal,
     });
   } catch (error) {
     if (!(error instanceof ScoutBrokerHttpError)) throw error;
@@ -146,7 +153,7 @@ export function buildObservedSessionRadarQuery(opts: ReadObservedSessionRadarOpt
 
 export async function readObservedSessionRadar(
   context: Pick<ScoutCommandContext, "env">,
-  opts: ReadObservedSessionRadarOptions = {},
+  opts: ReadObservedSessionRadarOptions & { signal?: AbortSignal } = {},
 ): Promise<ObservedSessionRadar> {
   const params = buildObservedSessionRadarQuery(opts);
   const query = params.toString();
@@ -154,6 +161,7 @@ export async function readObservedSessionRadar(
     const result = await readScoutRuntimeJson<ObservedSessionRadar>(
       context,
       `/v1/observed-sessions/radar${query ? `?${query}` : ""}`,
+      opts.signal ? { signal: opts.signal } : {},
     );
     if (result?.schema !== OBSERVED_SESSION_RADAR_SCHEMA || !Array.isArray(result.sessions)) {
       throw new ScoutCliError("session_radar_invalid_response");

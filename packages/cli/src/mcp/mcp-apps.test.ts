@@ -655,6 +655,16 @@ describe("Scout MCP Apps (previews, task lifecycle, persistent panel)", () => {
       const recovered = await p1;
       expect(recovered.startsWith("<!doctype html>")).toBe(true);
       expect(recovered.length).toBeGreaterThan(50_000);
+
+      // Unusual nested installation path containing `/dist/node/` in an ancestor directory
+      // MUST still resolve sibling `./mcp-apps/` for `.../dist/node/pkg/dist/main.mjs`.
+      const nestedDist = join(pkgRoot, "dist", "node", "pkg", "dist");
+      const nestedApps = join(nestedDist, "mcp-apps");
+      mkdirSync(nestedApps, { recursive: true });
+      copyFileSync(validRadarPath, join(nestedApps, "radar.html"));
+      const nestedBaseUrl = pathToFileURL(join(nestedDist, "main.mjs")).href;
+      const nestedHtml = await readScoutMcpAppHtml("radar.html", { baseUrl: nestedBaseUrl });
+      expect(nestedHtml.startsWith("<!doctype html>")).toBe(true);
     } finally {
       rmSync(pkgRoot, { recursive: true, force: true });
     }

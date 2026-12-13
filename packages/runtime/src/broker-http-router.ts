@@ -5449,16 +5449,27 @@ export function createBrokerHttpRouter(
       json(response, 400, { error: "invalid_flight_ownership", detail: `Unknown ownership mode '${ownershipParam}'.` });
       return;
     }
+    const rawFlightIdValues = url.searchParams.getAll("flightId");
+    if (rawFlightIdValues.length > 1) {
+      json(response, 400, { error: "invalid_flight_id", detail: "Duplicate 'flightId' query parameter." });
+      return;
+    }
+    const flightIdParam = rawFlightIdValues[0];
+    if (flightIdParam !== undefined && (flightIdParam.trim().length === 0 || flightIdParam !== flightIdParam.trim())) {
+      json(response, 400, { error: "invalid_flight_id", detail: "Invalid 'flightId' query parameter." });
+      return;
+    }
     if (ownershipParam === "exact") {
       const limit = Math.max(1, Math.min(200, parseLimit(url) ?? 50));
       const owned = queryExactOwnedFlights(
         { flights, knownInvocations },
-        { requesterSessionId, requesterId, state: stateFilter, limit },
+        { requesterSessionId, requesterId, flightId: flightIdParam, state: stateFilter, limit },
       );
       json(response, 200, {
         flights: owned.flights.map((flight) => projectFlightRecord(flight)),
         totalMatched: owned.totalMatched,
         stateFiltered: Boolean(stateFilter),
+        flightIdFiltered: Boolean(flightIdParam),
         ownership: "exact",
       });
       return;
@@ -5472,21 +5483,27 @@ export function createBrokerHttpRouter(
             flights,
             flightForInvocation: (invocationId) => runtime.flightForInvocation(invocationId),
           },
-          { requesterSessionId, traceId, originFlightId, state: stateFilter, limit },
+          { requesterSessionId, traceId, originFlightId, flightId: flightIdParam, state: stateFilter, limit },
         ),
         stateFiltered: Boolean(stateFilter),
+        flightIdFiltered: Boolean(flightIdParam),
       });
       return;
     }
     if (requesterId) {
       const limit = Math.max(1, Math.min(200, parseLimit(url) ?? 50));
       const matched = Object.values(flights)
-        .filter((flight) => flight.requesterId === requesterId && (!stateFilter || flight.state === stateFilter))
+        .filter((flight) => (
+          flight.requesterId === requesterId
+          && (!flightIdParam || flight.id === flightIdParam)
+          && (!stateFilter || flight.state === stateFilter)
+        ))
         .sort((a, b) => (b.startedAt ?? 0) - (a.startedAt ?? 0));
       json(response, 200, {
         flights: matched.slice(0, limit).map((flight) => projectFlightRecord(flight)),
         totalMatched: matched.length,
         stateFiltered: Boolean(stateFilter),
+        flightIdFiltered: Boolean(flightIdParam),
       });
       return;
     }
@@ -5496,9 +5513,14 @@ export function createBrokerHttpRouter(
     }
     json(response, 200, {
       flights: Object.values(flights).filter(
-        (flight) => ACTIVE_FLIGHT_LIST_STATES.has(flight.state) && (!stateFilter || flight.state === stateFilter),
+        (flight) => (
+          ACTIVE_FLIGHT_LIST_STATES.has(flight.state)
+          && (!flightIdParam || flight.id === flightIdParam)
+          && (!stateFilter || flight.state === stateFilter)
+        ),
       ),
       stateFiltered: Boolean(stateFilter),
+      flightIdFiltered: Boolean(flightIdParam),
     });
     return;
   }

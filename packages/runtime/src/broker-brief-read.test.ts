@@ -393,5 +393,89 @@ describe("createBrokerBriefRead", () => {
     const validExact = await invokeUrl("/v1/flights?requesterSessionId=sess-a&ownership=exact");
     expect(validExact.status).toBe(200);
     expect(validExact.body.ownership).toBe("exact");
+
+    const dupFlightId = await invokeUrl("/v1/flights?requesterSessionId=sess-a&ownership=exact&flightId=a&flightId=b");
+    expect(dupFlightId.status).toBe(400);
+    expect(dupFlightId.body.error).toBe("invalid_flight_id");
+
+    const blankFlightId = await invokeUrl("/v1/flights?requesterSessionId=sess-a&ownership=exact&flightId=%20");
+    expect(blankFlightId.status).toBe(400);
+    expect(blankFlightId.body.error).toBe("invalid_flight_id");
+
+    const validFlightId = await invokeUrl("/v1/flights?requesterSessionId=sess-a&ownership=exact&flightId=flt-missing&limit=1");
+    expect(validFlightId.status).toBe(200);
+    expect(validFlightId.body.flightIdFiltered).toBe(true);
+    expect(validFlightId.body.flights).toEqual([]);
+
+    // Causal query and active=1 MUST filter by flightId BEFORE pagination and keep invocations aligned.
+    const causalFlights: Record<string, any> = {};
+    const causalInvocations = new Map<string, any>();
+    for (let i = 0; i < 210; i += 1) {
+      causalInvocations.set(`inv-c-${i}`, {
+        id: `inv-c-${i}`,
+        requesterId: "caller-a",
+        targetAgentId: "worker",
+        action: "consult",
+        task: "check",
+        createdAt: 1_000 + i,
+        trace: { traceId: "trace-210", spanId: `span-${i}` },
+      });
+      causalFlights[`flt-c-${i}`] = {
+        id: `flt-c-${i}`,
+        invocationId: `inv-c-${i}`,
+        requesterId: "caller-a",
+        targetAgentId: "worker",
+        state: "running",
+        startedAt: 1_000 + i,
+      };
+    }
+    const causalRouter = createBrokerHttpRouter({
+      host: "127.0.0.1",
+      port: 43110,
+      nodeId: "node-local",
+      brokerService: {
+        readNode: async () => ({ id: "node-local", meshId: "m", name: "local", hostName: "local", brokerUrl: "http://127.0.0.1:43110", capabilities: [], registeredAt: 1, lastSeenAt: 1 }),
+        readSnapshot: async () => ({ nodes: {}, actors: {}, agents: {}, endpoints: {}, conversations: {}, messages: {}, flights: causalFlights, collaborationRecords: {} }),
+      } as unknown as BrokerHttpRouterDeps["brokerService"],
+      runtime: {
+        peek: () => ({ endpoints: {}, flights: causalFlights }),
+        snapshot: () => ({ nodes: {}, conversations: {} }),
+        recentEvents: () => [],
+        collaborationRecord: () => undefined,
+        flightForInvocation: (invId: string) => Object.values(causalFlights).find((f: any) => f.invocationId === invId),
+        upsertAgentIdentity: () => {},
+        upsertEndpoint: () => {},
+      },
+      knownInvocations: causalInvocations,
+      readObservedSessionCache: () => ({ scannedAt: 1, transcripts: [], processes: [], sources: [] } as never),
+    } as unknown as BrokerHttpRouterDeps);
+
+    const invokeCausal = async (url: string) => {
+      let status = 0;
+      let rawBody = "";
+      await causalRouter(
+        { method: "GET", url, headers: {}, transportContext: { transport: "local" } } as never,
+        { writeHead(code: number) { status = code; }, end(chunk?: string) { rawBody = chunk ?? ""; } } as never,
+      );
+      return { status, body: rawBody ? JSON.parse(rawBody) : null };
+    };
+
+    const causalOldest = await invokeCausal("/v1/flights?traceId=trace-210&limit=1&flightId=flt-c-0");
+    expect(causalOldest.status).toBe(200);
+    expect(causalOldest.body.flightIdFiltered).toBe(true);
+    expect(causalOldest.body.totalMatched).toBe(1);
+    expect(causalOldest.body.flights.map((f: any) => f.id)).toEqual(["flt-c-0"]);
+    expect(causalOldest.body.invocations.map((inv: any) => inv.id)).toEqual(["inv-c-0"]);
+
+    const causalMissing = await invokeCausal("/v1/flights?traceId=trace-210&limit=1&flightId=flt-missing");
+    expect(causalMissing.status).toBe(200);
+    expect(causalMissing.body.totalMatched).toBe(0);
+    expect(causalMissing.body.flights).toEqual([]);
+    expect(causalMissing.body.invocations).toEqual([]);
+
+    const activeMissing = await invokeCausal("/v1/flights?active=1&flightId=flt-missing");
+    expect(activeMissing.status).toBe(200);
+    expect(activeMissing.body.flightIdFiltered).toBe(true);
+    expect(activeMissing.body.flights).toEqual([]);
   });
 });

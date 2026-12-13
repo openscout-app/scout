@@ -2,7 +2,8 @@ import { createHash } from "node:crypto";
 import { closeSync, constants, fstatSync, openSync, readSync, realpathSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { basename, extname, relative, sep } from "node:path";
+import { basename, dirname, extname, relative, sep } from "node:path";
+import { fileURLToPath } from "node:url";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import {
   deriveWorkTopology,
@@ -11,29 +12,26 @@ import {
   type WorkTopologyMember,
 } from "@openscout/protocol";
 import * as z from "zod/v4";
-import { SCOUT_MCP_APP_HTML_SHA256 } from "./apps/app-manifest.generated.ts";
+import SCOUT_MCP_APP_HTML_SHA256 from "./apps/html/manifest.json";
 
-export const SCOUT_MCP_APP_HTML_FILES = [
-  "flight-tail.html",
-  "artifacts.html",
-  "show-preview.html",
-  "radar.html",
-  "rooms.html",
-  "viewport.html",
-  "decision.html",
-  "board.html",
-] as const;
+export type ScoutMcpAppHtmlFile = keyof typeof SCOUT_MCP_APP_HTML_SHA256;
 
-export type ScoutMcpAppHtmlFile = (typeof SCOUT_MCP_APP_HTML_FILES)[number];
+export const SCOUT_MCP_APP_HTML_FILES = Object.keys(
+  SCOUT_MCP_APP_HTML_SHA256,
+) as readonly ScoutMcpAppHtmlFile[];
 
 const SCOUT_MCP_APP_HTML_ALLOWLIST = new Set<string>(SCOUT_MCP_APP_HTML_FILES);
 const SCOUT_MCP_APP_HTML_CACHE = new Map<string, Promise<string>>();
 
 function resolveScoutMcpAppHtmlUrl(fileName: ScoutMcpAppHtmlFile, baseUrl: string): URL {
-  if (baseUrl.endsWith("/mcp-apps.ts")) {
+  const filePath = fileURLToPath(baseUrl);
+  const dir = dirname(filePath);
+  const dirName = basename(dir);
+  const parentName = basename(dirname(dir));
+  if (basename(filePath) === "mcp-apps.ts" && dirName === "mcp" && parentName === "src") {
     return new URL(`./apps/html/${fileName}`, baseUrl);
   }
-  if (baseUrl.includes("/dist/node/")) {
+  if (dirName === "node" && parentName === "dist") {
     return new URL(`../mcp-apps/${fileName}`, baseUrl);
   }
   return new URL(`./mcp-apps/${fileName}`, baseUrl);

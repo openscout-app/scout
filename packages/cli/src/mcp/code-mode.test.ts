@@ -1502,8 +1502,8 @@ describe("providers and scout_query MCP tools", () => {
     }
   });
 
-  test("scout_query flights forwards state filter, reports truncated when older backend truncates, and reports agent provenance on fallback", async () => {
-    const seenFilters: Array<{ requesterSessionId?: string; requesterId?: string; state?: string; limit?: number }> = [];
+  test("scout_query flights forwards state filter, reports truncated when older backend truncates, and never widens session flightId lookup to agent scope", async () => {
+    const seenFilters: Array<{ requesterSessionId?: string; requesterId?: string; flightId?: string; state?: string; limit?: number }> = [];
     const harness = await connectTestServer({
       profile: "query",
       sessionId: "sess-caller-1",
@@ -1527,7 +1527,7 @@ describe("providers and scout_query MCP tools", () => {
             ],
           };
         }
-        // Session-scoped list misses `flt-agent-only` so exact flightId lookup falls back to agent scope.
+        // Session-scoped exact lookup misses `flt-agent-only` (owned by another session of the same agent).
         return { ownership: "exact", totalMatched: 0, flights: [] };
       },
       getFlightImpl: async (flightId) => {
@@ -1559,18 +1559,51 @@ describe("providers and scout_query MCP tools", () => {
       expect(res.isError).not.toBe(true);
       const val = (res.structuredContent as { value: any }).value;
 
-      // Backend received the state filter.
+      // Backend received both the state filter and exact flightId filter.
       expect(seenFilters.some((f) => f.state === "failed")).toBe(true);
+      expect(seenFilters.some((f) => f.flightId === "flt-agent-only" && f.limit === 1)).toBe(true);
       // Older backend ignored `state` on a truncated page -> truncated MUST stay true.
       expect(val.filtered.flights).toEqual([]);
       expect(val.filtered.truncated).toBe(true);
 
-      // Exact flightId fallback resolved via agent ownership -> must report agent provenance, not session.
-      expect(val.exact.ownerScope).toBe("agent");
-      expect(val.exact.ownerId).toBe("agent-caller-1");
-      expect(val.exact.flights.map((f: any) => f.id)).toEqual(["flt-agent-only"]);
+      // Session-scoped flightId lookup MUST NOT silently widen to agent scope when session misses.
+      expect(val.exact.ownerScope).toBe("session");
+      expect(val.exact.ownerId).toBe("sess-caller-1");
+      expect(val.exact.flights).toEqual([]);
     } finally {
       await harness.close();
+    }
+
+    // Agent-only caller (no explicit sessionId) still resolves its own agent-scoped flightId cleanly.
+    const agentOnlyHarness = await connectTestServer({
+      profile: "query",
+      sessionId: null,
+      agentEnv: "agent-caller-1",
+      getFlightImpl: async (flightId) => (
+        flightId === "flt-agent-only"
+          ? {
+              id: "flt-agent-only",
+              invocationId: "inv-agent-only",
+              requesterId: "agent-caller-1",
+              targetAgentId: "worker-1",
+              state: "completed",
+              startedAt: 200,
+            }
+          : null
+      ),
+    });
+    try {
+      const res = await agentOnlyHarness.client.callTool({
+        name: "scout_query",
+        arguments: { code: `return await scout.flights({ flightId: "flt-agent-only" });` },
+      });
+      expect(res.isError).not.toBe(true);
+      const val = (res.structuredContent as { value: any }).value;
+      expect(val.ownerScope).toBe("agent");
+      expect(val.ownerId).toBe("agent-caller-1");
+      expect(val.flights.map((f: any) => f.id)).toEqual(["flt-agent-only"]);
+    } finally {
+      await agentOnlyHarness.close();
     }
   });
 
@@ -2103,6 +2136,534 @@ describe("providers and scout_query MCP tools", () => {
       } finally {
         await legacyHarness.close();
       }
+    }
+
+    // 9. Production zero-arg scout_query({}) consumes GET /v1/brief in ONE round trip, runs whoami in parallel
+    // (slow sender never starves broker sections), finds exact flightId beyond 200-item pagination without
+    // widening scope, and projects waitingOnKind + metadata.labels identically to runtime /v1/brief.
+    const manyFlights: Record<string, any> = {};
+    for (let i = 0; i < 210; i += 1) {
+      manyFlights[`flt-seq-${i}`] = {
+        id: `flt-seq-${i}`,
+        invocationId: `inv-seq-${i}`,
+        requesterId: "caller-a",
+        targetAgentId: "codex-reviewer",
+        state: i === 0 ? "waiting" : "running",
+        startedAt: 1_000 + i,
+        metadata: {
+          requesterSessionId: "sess-a",
+          labels: i === 0 ? ["from-meta"] : [],
+          waitingOn: i === 0
+            ? { kind: "review", summary: "Need OK", since: 1_000 }
+            : { kind: "review", summary: "STALE ON RUNNING", since: 900 },
+        },
+      };
+    }
+    manyFlights["flt-same-agent-other-sess"] = {
+      id: "flt-same-agent-other-sess",
+      invocationId: "inv-other-sess",
+      requesterId: "caller-a",
+      targetAgentId: "codex-reviewer",
+      state: "running",
+      startedAt: 9_999,
+      metadata: { requesterSessionId: "sess-b" },
+    };
+
+    const seenUnifiedPaths: string[] = [];
+    const unifiedRouter = createBrokerHttpRouter({
+      host: "127.0.0.1",
+      port: 43110,
+      nodeId: "node-local",
+      brokerService: {
+        readNode: async () => ({ id: "node-local", meshId: "m", name: "local", hostName: "local", brokerUrl: "http://127.0.0.1:43110", capabilities: [], registeredAt: 1, lastSeenAt: 1 }),
+        readSnapshot: async () => ({ nodes: {}, actors: {}, agents: {}, endpoints: {}, conversations: {}, messages: {}, flights: manyFlights, collaborationRecords: {} }),
+      } as never,
+      runtime: {
+        peek: () => ({ endpoints: {}, flights: manyFlights }),
+        snapshot: () => ({ nodes: {}, conversations: {} }),
+        recentEvents: () => [],
+        collaborationRecord: () => undefined,
+        flightForInvocation: (invId: string) => Object.values(manyFlights).find((f: any) => f.invocationId === invId),
+        upsertAgentIdentity: () => {},
+        upsertEndpoint: () => {},
+      },
+      knownInvocations: new Map(),
+      readObservedSessionCache: () => ({ scannedAt: 1, transcripts: [], processes: [], sources: [] } as never),
+    } as never);
+
+    const unifiedBroker = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      async fetch(req) {
+        const u = new URL(req.url);
+        seenUnifiedPaths.push(`${u.pathname}${u.search}`);
+        let status = 200;
+        let rawBody = "";
+        await unifiedRouter(
+          {
+            method: req.method,
+            url: `${u.pathname}${u.search}`,
+            headers: {},
+            transportContext: { transport: "local" },
+          } as never,
+          {
+            writeHead(code: number) { status = code; },
+            end(chunk?: string) { rawBody = chunk ?? ""; },
+          } as never,
+        );
+        return new Response(rawBody, { status, headers: { "content-type": "application/json" } });
+      },
+    });
+    const unifiedBrokerUrl = unifiedBroker.url.toString().replace(/\/$/, "");
+    try {
+      const unifiedServer = createScoutMcpServer({
+        defaultCurrentDirectory: repoDir,
+        profile: resolveLocalMcpProfile("lean"),
+        env: {
+          PATH: process.env.PATH,
+          OPENSCOUT_SESSION_ID: "sess-a",
+          OPENSCOUT_AGENT: "caller-a",
+          OPENSCOUT_BROKER_SOCKET_PATH: "/nonexistent/scout-unified-test.sock",
+        },
+        dependencies: {
+          resolveBrokerUrl: () => unifiedBrokerUrl,
+          resolveSenderId: async () => {
+            // Slow sender lookup MUST NOT starve /v1/brief sections!
+            await new Promise((r) => setTimeout(r, 150));
+            return "caller-a";
+          },
+          readProviderUsage: async () => makeUsageReport(64, 88),
+          providerQuotaWatchStorePath: makeWatchStorePath(),
+          providerExecutionIdentity: { sessionId: "sess-a", harness: "claude", providerId: "claude" },
+          providerNow: () => NOW,
+        },
+      });
+      const unifiedClient = new Client({ name: "unified-brief-check", version: "1.0.0" });
+      const [ct, st] = InMemoryTransport.createLinkedPair();
+      await unifiedServer.connect(st);
+      await unifiedClient.connect(ct);
+      try {
+        // 9a. Tight 80ms budget: whoami times out at 150ms, yet /v1/brief agents/sessions/flights still succeed in ONE request!
+        const res = await unifiedClient.callTool({ name: "scout_query", arguments: { timeoutMs: 80 } });
+        const brief = res.structuredContent as Record<string, any>;
+        expect(seenUnifiedPaths.filter((p) => p.startsWith("/v1/brief"))).toHaveLength(1);
+        expect(seenUnifiedPaths.some((p) => p.startsWith("/v1/snapshot"))).toBe(false);
+        expect(brief.coverage.sections.whoami).toBe("timed_out");
+        expect(brief.coverage.sections.flights).toBe("ok");
+        expect(brief.coverage.sections.agents).toBe("ok");
+        expect(brief.coverage.sections.sessions).toBe("ok");
+        // Stale metadata.waitingOn on running flights MUST be projected to null!
+        expect(brief.flights.flights[0].waitingOnKind).toBeNull();
+
+        // 9b. Exact flightId beyond 200-item pagination returns oldest flight (`flt-seq-0`) with waitingOnKind="approval" + metadata labels,
+        // while another session's flight under the SAME agent (`flt-same-agent-other-sess`) returns empty!
+        const lookupRes = await unifiedClient.callTool({
+          name: "scout_query",
+          arguments: {
+            code: `
+              const oldest = await scout.flights({ flightId: "flt-seq-0" });
+              const foreignSameAgent = await scout.flights({ flightId: "flt-same-agent-other-sess" });
+              return { oldest, foreignSameAgent };
+            `,
+          },
+        });
+        expect(lookupRes.isError).not.toBe(true);
+        const lookupVal = (lookupRes.structuredContent as { value: any }).value;
+        expect(lookupVal.oldest.flights).toHaveLength(1);
+        expect(lookupVal.oldest.flights[0]).toMatchObject({
+          id: "flt-seq-0",
+          waitingOnKind: "review",
+          labels: ["from-meta"],
+        });
+        expect(lookupVal.foreignSameAgent.flights).toEqual([]);
+        expect(lookupVal.foreignSameAgent.ownerScope).toBe("session");
+      } finally {
+        await unifiedClient.close();
+        await unifiedServer.close();
+      }
+    } finally {
+      unifiedBroker.stop(true);
+    }
+
+    // 10. Pre-flightIdFiltered exact broker compatibility (ownership: "exact" without flightIdFiltered: true):
+    // recovers flights within 200 via bounded session-scoped compat read and fails closed beyond 200.
+    const sortedMany = Object.values(manyFlights)
+      .filter((f: any) => f.metadata?.requesterSessionId === "sess-a")
+      .sort((a: any, b: any) => b.startedAt - a.startedAt);
+    const prevGenHarness = await connectTestServer({
+      profile: "lean",
+      sessionId: "sess-a",
+      agentEnv: "caller-a",
+      senderId: "caller-a",
+      listFlightsImpl: async (filter) => {
+        // Simulates a PR #634 broker that supports ownership=exact but ignores flightId.
+        const lim = filter?.limit ?? 50;
+        return {
+          ownership: "exact",
+          totalMatched: sortedMany.length,
+          flights: sortedMany.slice(0, lim),
+        };
+      },
+    });
+    try {
+      const within200 = await prevGenHarness.client.callTool({
+        name: "scout_query",
+        arguments: { code: `return await scout.flights({ flightId: "flt-seq-208" });` },
+      });
+      expect(within200.isError).not.toBe(true);
+      expect((within200.structuredContent as { value: any }).value.flights.map((f: any) => f.id)).toEqual(["flt-seq-208"]);
+
+      const beyond200 = await prevGenHarness.client.callTool({
+        name: "scout_query",
+        arguments: { code: `return await scout.flights({ flightId: "flt-seq-0" });` },
+      });
+      expect(beyond200.isError).toBe(true);
+      expect(beyond200.structuredContent).toMatchObject({
+        ok: false,
+        operation: "flights",
+        retryable: false,
+      });
+    } finally {
+      await prevGenHarness.close();
+    }
+
+    // 10b. Exact-200 boundary and legacy truncated pagination handling.
+    const exact200Flights = sortedMany.slice(0, 200);
+    let legacyMode:
+      | "exact-200"
+      | "initial-empty-truncated"
+      | "compat-50-truncated"
+      | "total-210-compat-50-no-total"
+      | "initial-truncated-compat-no-expand"
+      | "initial-truncated-compat-200-no-meta" = "exact-200";
+    const legacyPaginationBroker = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch(req) {
+        const u = new URL(req.url);
+        if (u.pathname !== "/v1/flights") {
+          return Response.json({ error: "not_found" }, { status: 404 });
+        }
+        const limit = Number(u.searchParams.get("limit") ?? "50");
+        if (legacyMode === "exact-200") {
+          return Response.json({
+            ownership: "exact",
+            totalMatched: 200,
+            flights: exact200Flights.slice(0, limit),
+          });
+        }
+        if (legacyMode === "initial-empty-truncated") {
+          if (limit <= 1) {
+            return Response.json({ ownership: "exact", truncated: true, flights: [] });
+          }
+          return Response.json({ ownership: "exact", truncated: false, flights: [sortedMany[0]] });
+        }
+        if (legacyMode === "compat-50-truncated") {
+          if (limit <= 1) {
+            return Response.json({ ownership: "exact", truncated: true, flights: [] });
+          }
+          return Response.json({ ownership: "exact", truncated: true, flights: sortedMany.slice(0, 50) });
+        }
+        if (legacyMode === "initial-truncated-compat-no-expand") {
+          if (limit <= 1) {
+            return Response.json({ ownership: "exact", truncated: true, flights: sortedMany.slice(0, 1) });
+          }
+          // Compatibility read fails to expand beyond initial page and omits metadata.
+          return Response.json({ ownership: "exact", flights: sortedMany.slice(0, 1) });
+        }
+        if (legacyMode === "initial-truncated-compat-200-no-meta") {
+          if (limit <= 1) {
+            return Response.json({ ownership: "exact", truncated: true, flights: sortedMany.slice(0, 1) });
+          }
+          // Full 200-item page without pagination metadata must still fail closed.
+          return Response.json({ ownership: "exact", flights: exact200Flights });
+        }
+        // total-210-compat-50-no-total
+        if (limit <= 1) {
+          return Response.json({ ownership: "exact", totalMatched: 210, flights: sortedMany.slice(0, 1) });
+        }
+        return Response.json({ ownership: "exact", flights: sortedMany.slice(0, 50) });
+      },
+    });
+    const legacyPaginationUrl = legacyPaginationBroker.url.toString().replace(/\/$/, "");
+    try {
+      const legacyPagServer = createScoutMcpServer({
+        defaultCurrentDirectory: repoDir,
+        profile: resolveLocalMcpProfile("lean"),
+        env: {
+          PATH: process.env.PATH,
+          OPENSCOUT_SESSION_ID: "sess-a",
+          OPENSCOUT_AGENT: "caller-a",
+          OPENSCOUT_BROKER_URL: legacyPaginationUrl,
+          OPENSCOUT_BROKER_SOCKET_PATH: "/nonexistent/scout-legacy-pag.sock",
+        },
+        dependencies: {
+          resolveBrokerUrl: () => legacyPaginationUrl,
+          resolveSenderId: async () => "caller-a",
+        },
+      });
+      const legacyPagClient = new Client({ name: "legacy-pagination-check", version: "1.0.0" });
+      const [ct, st] = InMemoryTransport.createLinkedPair();
+      await legacyPagServer.connect(st);
+      await legacyPagClient.connect(ct);
+      try {
+        // Exactly 200 flights with totalMatched=200: genuine miss returns empty, NOT an error.
+        legacyMode = "exact-200";
+        const exact200Miss = await legacyPagClient.callTool({
+          name: "scout_query",
+          arguments: { code: `return await scout.flights({ flightId: "flt-nonexistent" });` },
+        });
+        expect(exact200Miss.isError).not.toBe(true);
+        expect((exact200Miss.structuredContent as { value: any }).value.flights).toEqual([]);
+
+        // Initial page empty with truncated=true triggers compat read and recovers flight.
+        legacyMode = "initial-empty-truncated";
+        const recoveredTrunc = await legacyPagClient.callTool({
+          name: "scout_query",
+          arguments: { code: `return await scout.flights({ flightId: ${JSON.stringify(sortedMany[0].id)} });` },
+        });
+        expect(recoveredTrunc.isError).not.toBe(true);
+        expect((recoveredTrunc.structuredContent as { value: any }).value.flights.map((f: any) => f.id)).toEqual([sortedMany[0].id]);
+
+        // Compat page capped at 50 with truncated=true and no totalMatched fails closed.
+        legacyMode = "compat-50-truncated";
+        const compatTruncFail = await legacyPagClient.callTool({
+          name: "scout_query",
+          arguments: { code: `return await scout.flights({ flightId: "flt-seq-0" });` },
+        });
+        expect(compatTruncFail.isError).toBe(true);
+        expect(compatTruncFail.structuredContent).toMatchObject({ ok: false, operation: "flights", retryable: false });
+
+        // Initial page reports totalMatched=210, compat page returns 50 without totalMatched -> fails closed.
+        legacyMode = "total-210-compat-50-no-total";
+        const inheritedTotalFail = await legacyPagClient.callTool({
+          name: "scout_query",
+          arguments: { code: `return await scout.flights({ flightId: "flt-seq-0" });` },
+        });
+        expect(inheritedTotalFail.isError).toBe(true);
+        expect(inheritedTotalFail.structuredContent).toMatchObject({ ok: false, operation: "flights", retryable: false });
+
+        // Initial page reports truncated=true ([flt-1]), compat page fails to expand ([flt-1], no metadata) -> fails closed.
+        legacyMode = "initial-truncated-compat-no-expand";
+        const noExpandFail = await legacyPagClient.callTool({
+          name: "scout_query",
+          arguments: { code: `return await scout.flights({ flightId: "flt-seq-0" });` },
+        });
+        expect(noExpandFail.isError).toBe(true);
+        expect(noExpandFail.structuredContent).toMatchObject({ ok: false, operation: "flights", retryable: false });
+
+        // Initial page reports truncated=true ([flt-1]), compat returns full 200 with no metadata -> fails closed.
+        legacyMode = "initial-truncated-compat-200-no-meta";
+        const full200NoMetaFail = await legacyPagClient.callTool({
+          name: "scout_query",
+          arguments: { code: `return await scout.flights({ flightId: "flt-seq-0" });` },
+        });
+        expect(full200NoMetaFail.isError).toBe(true);
+        expect(full200NoMetaFail.structuredContent).toMatchObject({ ok: false, operation: "flights", retryable: false });
+      } finally {
+        await legacyPagClient.close();
+        await legacyPagServer.close();
+      }
+    } finally {
+      legacyPaginationBroker.stop(true);
+    }
+
+    // 11. Legacy 404 /v1/brief fallback AND modern /v1/brief MUST abort every stalled broker fetch on brief cleanup,
+    // including /v1/aliases and production default /v1/provider-quotas (no injected readProviderUsage).
+    const prevHomeForAbort = process.env.HOME;
+    const prevOpenScoutHomeForAbort = process.env.OPENSCOUT_HOME;
+    const prevControlHomeForAbort = process.env.OPENSCOUT_CONTROL_HOME;
+    const prevSupportDirForAbort = process.env.OPENSCOUT_SUPPORT_DIRECTORY;
+    const isolatedAbortHome = makeTempDir();
+    const isolatedAbortSupport = join(isolatedAbortHome, ".openscout-support");
+    const { mkdirSync } = await import("node:fs");
+    mkdirSync(isolatedAbortSupport, { recursive: true });
+    writeFileSync(
+      join(isolatedAbortSupport, "settings.json"),
+      JSON.stringify({ version: 1, discovery: { workspaceRoots: [repoDir], includeCurrentRepo: true, hiddenProjectRoots: [] } }),
+      "utf8",
+    );
+    process.env.HOME = isolatedAbortHome;
+    process.env.OPENSCOUT_HOME = join(isolatedAbortHome, ".openscout");
+    process.env.OPENSCOUT_CONTROL_HOME = join(isolatedAbortHome, ".openscout");
+    process.env.OPENSCOUT_SUPPORT_DIRECTORY = isolatedAbortSupport;
+
+    let startedSlowRequests = 0;
+    let abortedSlowRequests = 0;
+    let completedSlowRequests = 0;
+    let startedProviderQuotas = 0;
+    let abortedProviderQuotas = 0;
+    let completedProviderQuotas = 0;
+    let startedAliases = 0;
+    let abortedAliases = 0;
+    let completedAliases = 0;
+    let slowStage: "all-slow" | "aliases-and-providers-slow" | "modern-brief-providers-slow" = "all-slow";
+    const slowLegacyBroker = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch(req) {
+        const u = new URL(req.url);
+        if (u.pathname === "/v1/brief") {
+          if (slowStage === "modern-brief-providers-slow") {
+            return Response.json({
+              schema: "scout.brief/v1",
+              generatedAt: NOW,
+              node: { id: "node-slow", name: "slow" },
+              agents: { totalMatched: 0, truncated: false, candidates: [] },
+              sessions: { availability: "available", totalMatched: 0, truncated: false, sessions: [] },
+              flights: { ownerId: "sess-a", ownerScope: "session", totalMatched: 0, truncated: false, flights: [] },
+              coverage: {
+                status: "complete",
+                budgetMs: 80,
+                elapsedMs: 1,
+                sections: { node: "ok", agents: "ok", sessions: "ok", flights: "ok", providers: "ok" },
+                timedOut: [],
+              },
+            });
+          }
+          return Response.json({ error: "not_found" }, { status: 404 });
+        }
+        if (slowStage === "aliases-and-providers-slow") {
+          if (u.pathname === "/health") {
+            return Response.json({ ok: true, nodeId: "node-slow", meshId: "mesh-slow" });
+          }
+          if (u.pathname === "/v1/node") {
+            return Response.json({ id: "node-slow", meshId: "mesh-slow", name: "slow", hostName: "slow", brokerUrl: "", capabilities: ["broker"], registeredAt: NOW, lastSeenAt: NOW });
+          }
+          if (u.pathname === "/v1/snapshot") {
+            return Response.json({ actors: {}, agents: {}, endpoints: {}, conversations: {}, messages: {}, flights: {}, invocations: {}, bindings: {}, nodes: {} });
+          }
+          if (u.pathname === "/v1/roster") {
+            return Response.json({ agents: [] });
+          }
+          if (u.pathname === "/v1/flights") {
+            return Response.json({ ownership: "exact", flights: [], totalMatched: 0 });
+          }
+          if (u.pathname === "/v1/observed-sessions/radar") {
+            return Response.json({ schema: "scout.session-radar/v1", scannedAt: NOW, nodeId: "node-slow", availability: "available", sources: [], totalMatched: 0, truncated: false, sessions: [] });
+          }
+        }
+        startedSlowRequests += 1;
+        if (u.pathname === "/v1/provider-quotas") startedProviderQuotas += 1;
+        if (u.pathname === "/v1/aliases") startedAliases += 1;
+        return new Promise<Response>((resolveResponse) => {
+          const timer = setTimeout(() => {
+            completedSlowRequests += 1;
+            if (u.pathname === "/v1/provider-quotas") completedProviderQuotas += 1;
+            if (u.pathname === "/v1/aliases") completedAliases += 1;
+            resolveResponse(Response.json({ ok: true, flights: [], ownership: "exact", bindings: [] }));
+          }, 800);
+          req.signal.addEventListener("abort", () => {
+            clearTimeout(timer);
+            abortedSlowRequests += 1;
+            if (u.pathname === "/v1/provider-quotas") abortedProviderQuotas += 1;
+            if (u.pathname === "/v1/aliases") abortedAliases += 1;
+            resolveResponse(new Response(null, { status: 499 }));
+          }, { once: true });
+        });
+      },
+    });
+    const slowLegacyUrl = slowLegacyBroker.url.toString().replace(/\/$/, "");
+    try {
+      const slowServer = createScoutMcpServer({
+        defaultCurrentDirectory: repoDir,
+        profile: resolveLocalMcpProfile("lean"),
+        env: {
+          PATH: process.env.PATH,
+          HOME: isolatedAbortHome,
+          OPENSCOUT_HOME: join(isolatedAbortHome, ".openscout"),
+          OPENSCOUT_SUPPORT_DIRECTORY: join(isolatedAbortHome, ".openscout-support"),
+          OPENSCOUT_SESSION_ID: "sess-a",
+          OPENSCOUT_AGENT: "caller-a",
+          OPENSCOUT_BROKER_URL: slowLegacyUrl,
+          OPENSCOUT_BROKER_SOCKET_PATH: "/nonexistent/scout-slow-legacy.sock",
+        },
+        dependencies: {
+          resolveBrokerUrl: () => slowLegacyUrl,
+          resolveSenderId: async () => "caller-a",
+          providerQuotaWatchStorePath: makeWatchStorePath(),
+          providerExecutionIdentity: { sessionId: "sess-a", harness: "claude", providerId: "claude" },
+          providerNow: () => NOW,
+        },
+      });
+      const slowClient = new Client({ name: "slow-legacy-abort-check", version: "1.0.0" });
+      const [ct, st] = InMemoryTransport.createLinkedPair();
+      await slowServer.connect(st);
+      await slowClient.connect(ct);
+      try {
+        // Stage 1: all fallback endpoints stall (including production /v1/provider-quotas);
+        // /v1/aliases MUST NOT even start after /v1/roster aborts.
+        slowStage = "all-slow";
+        const t0 = performance.now();
+        const res = await slowClient.callTool({ name: "scout_query", arguments: { timeoutMs: 80 } });
+        expect(performance.now() - t0).toBeLessThan(350);
+        const brief = res.structuredContent as Record<string, any>;
+        expect(brief.coverage.status).toBe("partial");
+        expect(brief.coverage.sections.providers).toBe("timed_out");
+        const pollUntil = performance.now() + 250;
+        while (abortedSlowRequests < startedSlowRequests && performance.now() < pollUntil) {
+          await new Promise((r) => setTimeout(r, 15));
+        }
+        expect(startedSlowRequests).toBeGreaterThanOrEqual(5);
+        expect(abortedSlowRequests).toBe(startedSlowRequests);
+        expect(completedSlowRequests).toBe(0);
+        expect(startedProviderQuotas).toBe(1);
+        expect(abortedProviderQuotas).toBe(1);
+        expect(completedProviderQuotas).toBe(0);
+        expect(startedAliases).toBe(0);
+
+        // Stage 2: fast context/roster/flights/sessions, stalled /v1/aliases and /v1/provider-quotas:
+        // both MUST abort cleanly with 0 completions.
+        slowStage = "aliases-and-providers-slow";
+        const prevSlowStarted = startedSlowRequests;
+        const res2 = await slowClient.callTool({ name: "scout_query", arguments: { timeoutMs: 120 } });
+        const brief2 = res2.structuredContent as Record<string, any>;
+        expect(brief2.coverage.sections.agents).toBe("timed_out");
+        expect(brief2.coverage.sections.providers).toBe("timed_out");
+        const pollUntil2 = performance.now() + 250;
+        while (abortedSlowRequests < startedSlowRequests && performance.now() < pollUntil2) {
+          await new Promise((r) => setTimeout(r, 15));
+        }
+        expect(startedSlowRequests).toBeGreaterThan(prevSlowStarted);
+        expect(startedAliases).toBe(1);
+        expect(abortedAliases).toBe(1);
+        expect(completedAliases).toBe(0);
+        expect(startedProviderQuotas).toBe(2);
+        expect(abortedProviderQuotas).toBe(2);
+        expect(completedProviderQuotas).toBe(0);
+        expect(completedSlowRequests).toBe(0);
+
+        // Stage 3: modern /v1/brief succeeds fast while production /v1/provider-quotas stalls:
+        // /v1/provider-quotas MUST abort cleanly with 0 completions.
+        slowStage = "modern-brief-providers-slow";
+        const res3 = await slowClient.callTool({ name: "scout_query", arguments: { timeoutMs: 80 } });
+        const brief3 = res3.structuredContent as Record<string, any>;
+        expect(brief3.coverage.sections.agents).toBe("ok");
+        expect(brief3.coverage.sections.sessions).toBe("ok");
+        expect(brief3.coverage.sections.flights).toBe("ok");
+        expect(brief3.coverage.sections.providers).toBe("timed_out");
+        const pollUntil3 = performance.now() + 250;
+        while (abortedProviderQuotas < startedProviderQuotas && performance.now() < pollUntil3) {
+          await new Promise((r) => setTimeout(r, 15));
+        }
+        expect(startedProviderQuotas).toBe(3);
+        expect(abortedProviderQuotas).toBe(3);
+        expect(completedProviderQuotas).toBe(0);
+        expect(completedSlowRequests).toBe(0);
+      } finally {
+        await slowClient.close();
+        await slowServer.close();
+      }
+    } finally {
+      slowLegacyBroker.stop(true);
+      if (prevHomeForAbort === undefined) delete process.env.HOME;
+      else process.env.HOME = prevHomeForAbort;
+      if (prevOpenScoutHomeForAbort === undefined) delete process.env.OPENSCOUT_HOME;
+      else process.env.OPENSCOUT_HOME = prevOpenScoutHomeForAbort;
+      if (prevControlHomeForAbort === undefined) delete process.env.OPENSCOUT_CONTROL_HOME;
+      else process.env.OPENSCOUT_CONTROL_HOME = prevControlHomeForAbort;
+      if (prevSupportDirForAbort === undefined) delete process.env.OPENSCOUT_SUPPORT_DIRECTORY;
+      else process.env.OPENSCOUT_SUPPORT_DIRECTORY = prevSupportDirForAbort;
     }
   });
 });

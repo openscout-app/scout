@@ -13,6 +13,7 @@ import {
   readdirSync,
   rmSync,
 } from "node:fs";
+import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -158,29 +159,38 @@ if ((result.status ?? 1) !== 0) {
 
 // Stage the externalized Scout MCP Apps HTML assets beside dist/main.mjs so
 // non-UI CLI commands and MCP startups never parse 5+ MB of inline HTML.
+// Read the single canonical manifest.json so asset names and SHA-256 digests stay in lockstep.
 const mcpAppsHtmlSourceDir = resolve(packageDirectory, "src", "mcp", "apps", "html");
+const mcpAppsManifestPath = resolve(mcpAppsHtmlSourceDir, "manifest.json");
 const mcpAppsHtmlOutputDir = resolve(outputDirectory, "mcp-apps");
-const expectedMcpAppHtmlFiles = [
-  "flight-tail.html",
-  "artifacts.html",
-  "show-preview.html",
-  "radar.html",
-  "rooms.html",
-  "viewport.html",
-  "decision.html",
-  "board.html",
-];
+if (!existsSync(mcpAppsManifestPath)) {
+  console.error(`  ERROR: missing Scout MCP App manifest: ${mcpAppsManifestPath}`);
+  console.error("  Run: bun packages/cli/src/mcp/apps/build-apps.ts");
+  process.exit(1);
+}
+const mcpAppsManifest = JSON.parse(readFileSync(mcpAppsManifestPath, "utf8"));
+const expectedMcpAppHtmlFiles = Object.entries(mcpAppsManifest);
+if (expectedMcpAppHtmlFiles.length === 0) {
+  console.error(`  ERROR: empty Scout MCP App manifest: ${mcpAppsManifestPath}`);
+  process.exit(1);
+}
 mkdirSync(mcpAppsHtmlOutputDir, { recursive: true });
-for (const fileName of expectedMcpAppHtmlFiles) {
+for (const [fileName, expectedSha256] of expectedMcpAppHtmlFiles) {
   const srcFile = resolve(mcpAppsHtmlSourceDir, fileName);
   if (!existsSync(srcFile) || statSync(srcFile).size === 0) {
     console.error(`  ERROR: missing or empty Scout MCP App HTML asset: ${srcFile}`);
     console.error("  Run: bun packages/cli/src/mcp/apps/build-apps.ts");
     process.exit(1);
   }
+  const actualSha256 = createHash("sha256").update(readFileSync(srcFile, "utf8"), "utf8").digest("hex");
+  if (actualSha256 !== expectedSha256) {
+    console.error(`  ERROR: Scout MCP App HTML asset "${fileName}" digest mismatch (expected ${expectedSha256}, got ${actualSha256}).`);
+    console.error("  Run: bun packages/cli/src/mcp/apps/build-apps.ts");
+    process.exit(1);
+  }
   copyFileSync(srcFile, resolve(mcpAppsHtmlOutputDir, fileName));
 }
-console.log(`  copied ${expectedMcpAppHtmlFiles.length} MCP App HTML assets -> ${mcpAppsHtmlOutputDir}`);
+console.log(`  copied and verified ${expectedMcpAppHtmlFiles.length} MCP App HTML assets -> ${mcpAppsHtmlOutputDir}`);
 
 // Like the other MCP Apps, the board resource must work from the packed CLI.
 await import("../../board-app/build.mjs");
