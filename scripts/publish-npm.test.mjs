@@ -263,7 +263,7 @@ if (cmd === "tag") {
   process.exit(0);
 }
 if (cmd === "push") {
-  const refspec = args[2];
+  const refspec = args[args.length - 1];
   const [srcOid] = refspec.split(":");
   state.remoteTagSha = state.oidToCommit[srcOid] ?? null;
   writeFileSync(${JSON.stringify(stateJson)}, JSON.stringify(state));
@@ -321,6 +321,7 @@ test("CLI --dry-run verifies lockstep without tagging or dispatching", () => {
     });
     assert.equal(res.status, 0, res.stderr || res.stdout);
     assert.match(res.stdout, /Dry run passed \(all 11 lockstep version sources verified\)/);
+    assert.match(res.stdout, /git push --no-follow-tags origin <tag-oid>:refs\/tags\/v0\.9\.0/);
     assert.match(res.stdout, /gh workflow run release-package-npm\.yml --repo openscout-app\/scout --ref main -f tag=v0\.9\.0 -f npm_tag=latest/);
     const calls = readFileSync(stub.logFile, "utf8");
     assert.doesNotMatch(calls, /^git tag /m);
@@ -343,7 +344,7 @@ test("CLI --yes creates tag, pushes immutable tag object ID, dispatches, and wat
     const calls = readFileSync(stub.logFile, "utf8");
     assert.match(calls, /^git remote get-url --push --all origin$/m);
     assert.match(calls, /^git tag -a v0\.9\.0 25585e2100000000000000000000000000000000 -m Scout 0\.9\.0$/m);
-    assert.match(calls, /^git push origin aaabbbcc00000000000000000000000000000000:refs\/tags\/v0\.9\.0$/m);
+    assert.match(calls, /^git push --no-follow-tags origin aaabbbcc00000000000000000000000000000000:refs\/tags\/v0\.9\.0$/m);
     assert.match(calls, /^gh workflow run release-package-npm\.yml --repo openscout-app\/scout --ref main -f tag=v0\.9\.0 -f npm_tag=latest$/m);
     assert.match(calls, /^gh run watch 98765 --repo openscout-app\/scout --exit-status$/m);
     assert.doesNotMatch(calls, /^gh run list /m);
@@ -361,6 +362,7 @@ test("CLI fails closed in watch mode when gh workflow run returns no run URL", (
     });
     assert.notEqual(res.status, 0);
     assert.match(res.stderr, /gh did not return a workflow run URL to watch/);
+    assert.doesNotMatch(res.stderr, /re-run with --no-watch/);
   } finally {
     stub.cleanup();
   }

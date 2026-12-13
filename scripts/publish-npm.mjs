@@ -455,7 +455,7 @@ export async function main(argv = process.argv.slice(2), cwd = repoRoot) {
     }
     if (!initialTags.remoteTagSha) {
       const pushRef = initialTags.localTag ? `${initialTags.localTag.oid}:refs/tags/${tag}` : `<tag-oid>:refs/tags/${tag}`;
-      console.log(`  git push ${options.remote} ${pushRef}`);
+      console.log(`  git push --no-follow-tags ${options.remote} ${pushRef}`);
     }
     console.log(`  gh ${dispatchArgs.join(" ")}`);
     return;
@@ -496,7 +496,11 @@ export async function main(argv = process.argv.slice(2), cwd = repoRoot) {
 
   // Push by verified immutable tag object ID so a concurrent local ref change cannot redirect the push.
   if (!preMutationTags.remoteTagSha) {
-    runInherited("git", ["push", options.remote, `${verifiedLocalTag.oid}:refs/tags/${tag}`], cwd);
+    runInherited(
+      "git",
+      ["push", "--no-follow-tags", options.remote, `${verifiedLocalTag.oid}:refs/tags/${tag}`],
+      cwd,
+    );
   }
 
   // Confirm remote tag and remote main still match targetSha before workflow dispatch.
@@ -518,7 +522,7 @@ export async function main(argv = process.argv.slice(2), cwd = repoRoot) {
   if (!run) {
     if (options.watch) {
       throw new Error(
-        `Dispatched ${RELEASE_WORKFLOW} for ${tag}, but gh did not return a workflow run URL to watch (upgrade gh CLI or re-run with --no-watch). Inspect ${actionsUrl}.`,
+        `Dispatched ${RELEASE_WORKFLOW} for ${tag}, but gh did not return a workflow run URL to watch. Inspect ${actionsUrl} before retrying (do not re-dispatch if a run already started).`,
       );
     }
     console.log(`Dispatched ${RELEASE_WORKFLOW} for ${tag}. Check status at:\n  ${actionsUrl}`);
