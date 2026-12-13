@@ -204,12 +204,13 @@ export class ClaudeCodeEventNormalizer implements HarnessEventNormalizer {
         return this.handleResult(event);
       case "error": {
         if (!this.currentTurn) return [];
+        const events = this.closeOpenTurnBlocks("failed");
         const message = typeof asRecord(event.error)?.message === "string"
           ? String(asRecord(event.error)!.message)
           : typeof event.message === "string"
             ? event.message
             : "Unknown error";
-        const events = this.emitError(this.currentTurn, message);
+        events.push(...this.emitError(this.currentTurn, message));
         events.push(...this.endTurn(this.currentTurn, "failed"));
         return events;
       }

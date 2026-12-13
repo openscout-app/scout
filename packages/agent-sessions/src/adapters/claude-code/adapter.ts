@@ -86,6 +86,8 @@ export class ClaudeCodeAdapter extends BaseAdapter {
   private pendingAnswers = new Map<string, (answer: string[]) => void>();
   private pendingInterrupt: PendingInterrupt | null = null;
   private pendingPrompts: Prompt[] = [];
+  private flushPromptTimer: ReturnType<typeof setTimeout> | null = null;
+  private seenResultUuids = new Set<string>();
   private interruptSequence = 1;
   private readonly interruptTimeoutMs: number;
 
@@ -227,6 +229,7 @@ export class ClaudeCodeAdapter extends BaseAdapter {
         return;
       }
       this.clearPendingInterrupt();
+      this.clearFlushPromptTimer();
       this.pendingPrompts = [];
       if (code !== 0) {
         const tail = this.stderrTail.join("\n").trim();
@@ -255,7 +258,7 @@ export class ClaudeCodeAdapter extends BaseAdapter {
       return;
     }
 
-    if (this.pendingInterrupt !== null) {
+    if (this.pendingInterrupt !== null || this.normalizer.turnOpen || this.pendingPrompts.length > 0) {
       this.pendingPrompts.push(prompt);
       return;
     }
@@ -325,7 +328,7 @@ export class ClaudeCodeAdapter extends BaseAdapter {
       return;
     }
     if (!this.process?.stdin.writable) {
-      this.emitAdapterError(new Error("Claude Code process stdin is not writable for interrupt"));
+      this.failSession(new Error("Claude Code process stdin is not writable for interrupt"));
       return;
     }
 
@@ -343,14 +346,6 @@ export class ClaudeCodeAdapter extends BaseAdapter {
 
     const timer = setTimeout(() => {
       if (this.pendingInterrupt?.requestId !== requestId) return;
-      this.clearPendingInterrupt();
-      this.pendingPrompts = [];
-      const child = this.process;
-      this.process = null;
-      if (child) {
-        if (!child.killed) child.kill("SIGINT");
-        void child.stopOwnedGroup?.().catch(() => undefined);
-      }
       this.failSession(new Error(
         `Claude Code did not finish interrupt ${requestId} within ${this.interruptTimeoutMs}ms`,
       ));
@@ -366,8 +361,16 @@ export class ClaudeCodeAdapter extends BaseAdapter {
 
   async shutdown(): Promise<void> {
     this.clearPendingInterrupt();
+    this.clearFlushPromptTimer();
     this.pendingPrompts = [];
     this.pendingAnswers.clear();
+    if (this.normalizer.turnOpen) {
+      this.emitNormalized(this.normalizer.ingest({
+        source: "adapter_control",
+        sequence: this.sequence++,
+        event: "transport_closed",
+      }));
+    }
     const child = this.process;
     this.process = null;
     if (child) {
@@ -413,10 +416,28 @@ export class ClaudeCodeAdapter extends BaseAdapter {
    * Filesystem topology and stdin writeback remain shell side effects.
    */
   private handleHarnessPayload(payload: unknown): void {
+    if (this.session.status === "error" || this.session.status === "closed") {
+      return;
+    }
+
     const record = asRecord(payload);
     if (record?.type === "control_response") {
       this.handleControlResponse(record);
       return;
+    }
+
+    if (record?.type === "result") {
+      const uuid = typeof record.uuid === "string" && record.uuid.trim() ? record.uuid.trim() : null;
+      if (uuid) {
+        if (this.seenResultUuids.has(uuid)) {
+          return;
+        }
+        this.seenResultUuids.add(uuid);
+        if (this.seenResultUuids.size > 64) {
+          const oldest = this.seenResultUuids.values().next().value;
+          if (oldest !== undefined) this.seenResultUuids.delete(oldest);
+        }
+      }
     }
 
     if (
@@ -425,19 +446,21 @@ export class ClaudeCodeAdapter extends BaseAdapter {
       && this.normalizer.turnOpen
       && this.currentTurn?.id === this.pendingInterrupt.turnId
     ) {
-      this.clearPendingInterrupt();
-      if (record.subtype === "error_during_execution" || record.is_error === true) {
+      const pending = this.clearPendingInterrupt();
+      const hasExplicitErrorText = typeof record.result === "string" && record.result.trim().length > 0;
+      const isInterruptTermination = record.subtype === "error_during_execution"
+        && (pending?.acked === true || !hasExplicitErrorText);
+      if (isInterruptTermination) {
         this.emitNormalized(this.normalizer.ingest({
           source: "adapter_control",
           sequence: this.sequence++,
           event: "interrupt",
         }));
         this.pushObservedTopology();
-        this.flushNextPendingPrompt();
         return;
       }
-      // The turn completed cleanly before the interrupt took effect; fall through
-      // so the normalizer closes it as completed and preserves usage/output.
+      // Genuine API error or turn that completed cleanly before interrupt took effect:
+      // fall through so the normalizer preserves error diagnostics or completion usage.
     }
 
     const events = this.normalizer.ingest({
@@ -460,7 +483,6 @@ export class ClaudeCodeAdapter extends BaseAdapter {
 
     if (record.type === "result") {
       this.pushObservedTopology();
-      this.flushNextPendingPrompt();
     }
 
     // Shell owns stdin writeback for AskUserQuestion. Modern Claude Code nests
@@ -583,6 +605,25 @@ export class ClaudeCodeAdapter extends BaseAdapter {
     return pending;
   }
 
+  private clearFlushPromptTimer(): void {
+    if (this.flushPromptTimer !== null) {
+      clearTimeout(this.flushPromptTimer);
+      this.flushPromptTimer = null;
+    }
+  }
+
+  private scheduleFlushNextPendingPrompt(): void {
+    if (this.flushPromptTimer !== null || this.pendingPrompts.length === 0) return;
+    if (this.session.status !== "active") {
+      this.pendingPrompts = [];
+      return;
+    }
+    this.flushPromptTimer = setTimeout(() => {
+      this.flushPromptTimer = null;
+      this.flushNextPendingPrompt();
+    }, 0);
+  }
+
   private flushNextPendingPrompt(): void {
     if (this.pendingInterrupt !== null || this.normalizer.turnOpen) return;
     if (this.session.status !== "active" || !this.process?.stdin.writable) {
@@ -617,10 +658,13 @@ export class ClaudeCodeAdapter extends BaseAdapter {
   }
 
   private emitNormalized(events: readonly AgentSessionStreamEvent[]): void {
+    let endedTurn = false;
     for (const event of events) {
       if (event.event === "session:update") {
         this.session.name = event.session.name;
-        this.session.status = event.session.status;
+        if (this.session.status !== "error" && this.session.status !== "closed") {
+          this.session.status = event.session.status;
+        }
         this.session.cwd = event.session.cwd;
         this.session.model = event.session.model;
         this.session.providerMeta = event.session.providerMeta;
@@ -632,15 +676,29 @@ export class ClaudeCodeAdapter extends BaseAdapter {
         this.clearPendingInterrupt();
         this.currentTurn = null;
         this.pendingAnswers.clear();
+        endedTurn = true;
       }
       this.emit("event", event);
+    }
+    if (endedTurn && this.session.status === "active" && this.pendingPrompts.length > 0) {
+      this.scheduleFlushNextPendingPrompt();
     }
   }
 
   private failSession(error: Error): void {
+    if (this.session.status === "error" || this.session.status === "closed") {
+      return;
+    }
     this.clearPendingInterrupt();
+    this.clearFlushPromptTimer();
     this.pendingPrompts = [];
     this.pendingAnswers.clear();
+    const child = this.process;
+    this.process = null;
+    if (child) {
+      if (!child.killed) child.kill("SIGINT");
+      void child.stopOwnedGroup?.().catch(() => undefined);
+    }
     this.emitNormalized(this.normalizer.ingest({
       source: "adapter_control",
       sequence: this.sequence++,

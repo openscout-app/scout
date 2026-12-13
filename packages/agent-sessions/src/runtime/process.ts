@@ -129,7 +129,7 @@ function wrapNodeProcess(child: ChildProcessWithoutNullStreams): HarnessProcess 
     }
   };
   child.on("error", dispatchError);
-  child.stdin.on("error", dispatchError);
+  child.stdin?.on("error", dispatchError);
 
   return {
     runtime: "node",
@@ -141,9 +141,12 @@ function wrapNodeProcess(child: ChildProcessWithoutNullStreams): HarnessProcess 
     },
     stdin: {
       get writable() {
-        return child.stdin.writable && !child.stdin.destroyed;
+        return Boolean(child.stdin && child.stdin.writable && !child.stdin.destroyed);
       },
       write(chunk: string) {
+        if (!child.stdin) {
+          throw new Error("Child process stdin is not piped");
+        }
         child.stdin.write(chunk);
       },
     },
