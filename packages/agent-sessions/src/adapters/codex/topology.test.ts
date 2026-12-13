@@ -200,7 +200,7 @@ model = "gpt-5.4-mini"
           model: "gpt-5.4-mini",
           source: { subagent: { thread_spawn: { parent_thread_id: parentThreadId, agent_nickname: "Astra Explorer" } } },
         },
-      }),
+      }) + "\n" + JSON.stringify({ type: "event_msg", payload: { type: "task_started" } }),
       "utf8",
     );
 
@@ -215,7 +215,7 @@ model = "gpt-5.4-mini"
           parent_thread_id: parentThreadId,
           agent_nickname: "Astra Verifier",
         },
-      }),
+      }) + "\n" + JSON.stringify({ type: "event_msg", payload: { type: "task_complete" } }),
       "utf8",
     );
 
@@ -255,11 +255,15 @@ model = "gpt-5.4-mini"
     expect(topology?.agents).toEqual(
       expect.arrayContaining([
         expect.objectContaining({ role: "lead", externalSessionId: parentThreadId }),
-        expect.objectContaining({ role: "subagent", name: "Astra Explorer", externalSessionId: childThreadA, model: "gpt-5.4-mini" }),
+        expect.objectContaining({ role: "subagent", name: "Astra Explorer", status: "running", externalSessionId: childThreadA, model: "gpt-5.4-mini" }),
         expect.objectContaining({ role: "subagent", name: "Astra Builder", status: "running" }),
-        expect.objectContaining({ role: "subagent", name: "Astra Verifier", externalSessionId: childThreadB }),
+        expect.objectContaining({ role: "subagent", name: "Astra Verifier", status: "completed", externalSessionId: childThreadB }),
       ]),
     );
+    for (const [child, state] of [[childThreadA, "running"], [childThreadB, "completed"]]) {
+      const agent = topology?.agents.find(a => a.externalSessionId === child);
+      expect(topology?.tasks.find(task => task.assigneeId === agent?.id)?.state).toBe(state);
+    }
     expect(topology?.agents.some((agent) => agent.externalSessionId === guardianThread)).toBe(false);
   });
 });

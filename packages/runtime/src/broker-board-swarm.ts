@@ -9,6 +9,7 @@ import {
   WORK_REVISION_METADATA_KEY,
   WORK_SWARM_ATTEMPTS_METADATA_KEY,
   WORK_SWARM_CHECKPOINTS_METADATA_KEY,
+  WORK_SWARM_CHECKPOINT_RECEIPTS_METADATA_KEY,
   WORK_SWARM_LIMITS,
   WORK_SWARM_NODE_METADATA_KEY,
   WORK_SWARM_ROOT_METADATA_KEY,
@@ -91,6 +92,12 @@ export interface PlanWorkTaskCheckpointContext {
   now: number;
   allRecords: Readonly<Record<string, CollaborationRecord>>;
   createId?: (prefix: string) => string;
+}
+
+interface WorkCheckpointReceipt {
+  requestId: string;
+  requestSha256: string;
+  response: WorkTaskCheckpointResponse;
 }
 
 export interface PlannedWorkTaskCheckpoint {
@@ -267,19 +274,19 @@ function reconstructPlanResponse(
   for (const workId of rootMeta.taskWorkIds) {
     const rec = existingRecords[workId];
     if (!rec || rec.kind !== "work_item") continue;
-    const node = workSwarmNodeOf(rec);
     const swarmView = computeWorkCardSwarmView(rec, existingRecords, now, backEdges);
+    if (!swarmView) continue;
     tasks.push({
-      key: node?.key ?? rec.id,
+      key: swarmView.key,
       workId: rec.id,
       title: rec.title,
-      lane: node?.lane ?? null,
-      stage: node?.stage ?? null,
-      needs: node?.needs ?? [],
-      feedsBackTo: node?.feedsBackTo ?? [],
-      unmetNeeds: swarmView?.unmetNeeds ?? [],
-      readiness: swarmView?.readiness ?? "ready",
-      contextPaths: node?.contextPaths ?? [],
+      lane: swarmView.lane,
+      stage: swarmView.stage,
+      needs: swarmView.needs,
+      feedsBackTo: swarmView.feedsBackTo,
+      unmetNeeds: swarmView.unmetNeeds,
+      readiness: swarmView.readiness,
+      contextPaths: workSwarmNodeOf(rec)?.contextPaths ?? [],
     });
   }
 
@@ -651,8 +658,12 @@ export function planWorkTaskCheckpoint(
   });
 
   const existingCheckpoints = workTaskCheckpointsOf(record);
+  const ledger = record.metadata?.[WORK_SWARM_CHECKPOINT_RECEIPTS_METADATA_KEY];
+  const receipts: WorkCheckpointReceipt[] = Array.isArray(ledger) ? ledger : [];
   if (requestId) {
-    const existing = existingCheckpoints.find((cp) => cp.requestId === requestId);
+    const receipt = receipts.find(entry => entry.requestId === requestId);
+    // Older records only have an idempotency key on the checkpoint itself.
+    const existing = receipt ?? existingCheckpoints.find(cp => cp.requestId === requestId);
     if (existing) {
       if (existing.requestSha256 !== requestSha256) {
         throw new WorkSwarmError(
@@ -660,6 +671,9 @@ export function planWorkTaskCheckpoint(
           `Checkpoint requestId "${requestId}" was already used with a different payload.`,
           "request_id_conflict",
         );
+      }
+      if ("response" in existing) {
+        return { response: { ...existing.response, idempotentReplay: true }, entries: [] };
       }
       return {
         response: {
@@ -790,25 +804,17 @@ export function planWorkTaskCheckpoint(
       && (attempt.outcome === "active" || idx === existingAttempts.length - 1);
     if (!isMatch) return attempt;
     matchedAttempt = true;
-    const outcome =
-      status === "done"
-        ? "completed"
-        : status === "review"
-          ? "review"
-          : status === "failed"
-            ? "failed"
-            : attempt.outcome;
-    const endedAt =
-      status === "done" || status === "review" || status === "failed"
-        ? context.now
-        : attempt.endedAt;
-    return {
-      ...attempt,
-      checkpointId: checkpoint.id,
-      summary,
-      outcome,
-      ...(endedAt !== undefined ? { endedAt } : {}),
-    };
+    const updated = { ...attempt, checkpointId: checkpoint.id, summary };
+    if (status === "progress" || status === "handoff") {
+      if (statusOfClaim === "active" && claim?.leaseGeneration === leaseGeneration) {
+        updated.outcome = "active";
+        delete updated.endedAt;
+      }
+    } else {
+      updated.outcome = status === "done" ? "completed" : status;
+      updated.endedAt = context.now;
+    }
+    return updated;
   });
 
   const shouldDropClaim = status === "done" || status === "failed";
@@ -983,15 +989,19 @@ export function planWorkTaskCheckpoint(
     }
   }
 
-  return {
-    response: {
-      workId: updatedRecord.id,
-      state: updatedRecord.state,
-      checkpoint,
-      claimReleased,
-      newlyReadyWorkIds,
-      reopenedFeedbackWorkIds,
-    },
-    entries,
+  const response: WorkTaskCheckpointResponse = {
+    workId: updatedRecord.id,
+    state: updatedRecord.state,
+    checkpoint,
+    claimReleased,
+    newlyReadyWorkIds,
+    reopenedFeedbackWorkIds,
   };
+  // Commit the original dispatch lists in the same record as the publication.
+  if (requestId) {
+    nextMetadata[WORK_SWARM_CHECKPOINT_RECEIPTS_METADATA_KEY] = [
+      ...receipts, { requestId, requestSha256, response },
+    ].slice(-WORK_SWARM_LIMITS.maxCheckpointReceiptsPerTask);
+  }
+  return { response, entries };
 }

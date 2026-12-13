@@ -26,11 +26,13 @@ export type DeputyConsultationInput = {
   record: QuestionRecord;
   prompt: ManagedPermissionPrompt;
   deputyId: string;
+  signal: AbortSignal;
+  timeoutMs: number;
   verdict: PermissionSupervisorVerdict;
 };
 
 const DEFAULT_DEPUTY_TIMEOUT_MS = 90_000;
-const DEPUTY_BLOCKED_REASON_RE = /writes Scout's permission rules|writes agent config|watcher error|question|plan|feedback/i;
+const DEPUTY_BLOCKED_REASON_RE = /writes Scout's permission rules|writes agent config|watcher error|question|plan|feedback|requires operator approval/i;
 
 export function extractSwarmDeputyId(
   invocation: InvocationRequest,
@@ -62,7 +64,7 @@ export function isDeputyEligiblePermission(
   prompt: ManagedPermissionPrompt,
   verdict: PermissionSupervisorVerdict | null | undefined,
 ): verdict is PermissionSupervisorVerdict {
-  if (!verdict || prompt.supervisorVerdict === null) return false;
+  if (verdict?.act !== "notify" || prompt.supervisorVerdict === null) return false;
   if (!prompt.decisions.includes("once")) return false;
   if (verdict.risk === "secrets" || verdict.risk === "destructive") return false;
   if (verdict.list === "ask" || verdict.list === "deny") return false;
@@ -300,6 +302,7 @@ export class BrokerPermissionService {
       if (!pending.done && deputyEligible && deputyId && automatic && this.deps.consultDeputy) {
         await this.deps.transition(invocation.id, "waiting", id);
         const timeoutMs = Math.max(10, this.deps.deputyTimeoutMs ?? DEFAULT_DEPUTY_TIMEOUT_MS);
+        const consultation = new AbortController();
         let deputyReply: DeputyPermissionDecision | null | undefined = null;
         let deputyTimer: ReturnType<typeof setTimeout> | undefined;
         try {
@@ -309,6 +312,8 @@ export class BrokerPermissionService {
               record: this.deps.read(id) ?? record,
               prompt,
               deputyId,
+              signal: consultation.signal,
+              timeoutMs,
               verdict: automatic,
             }),
             pending.settled.then(() => null),
@@ -321,6 +326,7 @@ export class BrokerPermissionService {
           this.deps.warn?.(`[openscout-runtime] deputy consultation failed for ${id}: ${error instanceof Error ? error.message : String(error)}`);
           deputyReply = null;
         } finally {
+          consultation.abort();
           if (deputyTimer) clearTimeout(deputyTimer);
         }
 
@@ -599,7 +605,7 @@ export class BrokerPermissionService {
     }
     const reqMeta = opened.metadata?.permissionRequest as Record<string, unknown> | undefined;
     const authorizedDeputy = typeof reqMeta?.deputyId === "string" ? reqMeta.deputyId : undefined;
-    if (!authorizedDeputy || authorizedDeputy !== deputyId) {
+    if (!authorizedDeputy || authorizedDeputy !== deputyId || reqMeta?.deputyEscalated === true) {
       throw new Error("Caller is not the deputized orchestrator for this permission request.");
     }
     const pending = this.pending.get(id) ?? await this.adopt(opened);

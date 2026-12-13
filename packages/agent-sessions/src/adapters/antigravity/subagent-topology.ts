@@ -184,7 +184,8 @@ function parseConversationTranscript(
   let cwd: string | undefined;
   const spawns: ParsedSubagentSpawn[] = [];
   const spawnsByChildId = new Map<string, ParsedSubagentSpawn>();
-  let pendingResponses: ParsedSubagentSpawn[] = [];
+  // GENERIC results follow batch order, including non-spawn calls.
+  let pendingResponses: (ParsedSubagentSpawn | undefined)[] = [];
 
   for (const line of raw.split("\n")) {
     const trimmed = line.trim();
@@ -223,8 +224,8 @@ function parseConversationTranscript(
       }
     }
 
-    if (pendingResponses.length > 0 && parsed.type === "GENERIC" && content) {
-      const target = pendingResponses.shift()!;
+    const target = parsed.type === "GENERIC" ? pendingResponses.shift() : undefined;
+    if (target && content) {
       if (/error|failed/i.test(content) && !content.includes("conversation")) {
         target.status = "failed";
         target.resultPreview = truncatePreview(content);
@@ -245,7 +246,7 @@ function parseConversationTranscript(
 
     pendingResponses = [];
     const createdAt = stringValue(parsed.created_at);
-    for (const rawCall of toolCalls) {
+    for (const [position, rawCall] of toolCalls.entries()) {
       if (!isObject(rawCall)) continue;
       const name = stringValue(rawCall.name);
       const args = isObject(rawCall.args) ? rawCall.args : {};
@@ -267,7 +268,7 @@ function parseConversationTranscript(
           status: "running",
         };
         spawns.push(spawn);
-        pendingResponses.push(spawn);
+        pendingResponses[position] = spawn;
       } else if (name === "run_workflow") {
         const description = decodeTranscriptArg(args.Description) ?? "Workflow run";
         const spawn: ParsedSubagentSpawn = {
@@ -282,7 +283,7 @@ function parseConversationTranscript(
           status: "running",
         };
         spawns.push(spawn);
-        pendingResponses.push(spawn);
+        pendingResponses[position] = spawn;
       }
     }
   }

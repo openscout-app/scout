@@ -25,6 +25,7 @@ export const WORK_SWARM_ROOT_METADATA_KEY = "workSwarm" as const;
 export const WORK_SWARM_NODE_METADATA_KEY = "workSwarmNode" as const;
 export const WORK_SWARM_ATTEMPTS_METADATA_KEY = "workAttempts" as const;
 export const WORK_SWARM_CHECKPOINTS_METADATA_KEY = "workCheckpoints" as const;
+export const WORK_SWARM_CHECKPOINT_RECEIPTS_METADATA_KEY = "workCheckpointReceipts" as const;
 
 export const WORK_SWARM_LIMITS = {
   maxPlanTasks: 128,
@@ -32,6 +33,7 @@ export const WORK_SWARM_LIMITS = {
   maxArtifacts: 32,
   maxAttemptsPerTask: 24,
   maxCheckpointsPerTask: 32,
+  maxCheckpointReceiptsPerTask: 512,
   maxSummaryCharacters: 4_000,
 } as const;
 
@@ -446,14 +448,17 @@ export function computeWorkCardSwarmView(
     ? computeUnmetWorkNeeds(record, allRecords, precomputedBackEdges)
     : { unmetNeeds: [], loopTargets: [] };
 
+  // A retry supersedes the previous failure, even after that retry releases or expires.
+  const failedCheckpoint = latestCheckpoint?.status === "failed"
+    && Math.max(claim?.leaseGeneration ?? 0, attempts.at(-1)?.leaseGeneration ?? 0) <= latestCheckpoint.leaseGeneration;
   let readiness: BoardCardReadiness;
   if (record.state === "done") {
     readiness = "completed";
-  } else if (record.state === "cancelled" || record.waitingOn?.kind === "failed_run" || latestCheckpoint?.status === "failed") {
+  } else if (record.state === "cancelled" || record.waitingOn?.kind === "failed_run" || failedCheckpoint) {
     readiness = "failed";
   } else if (record.state === "review") {
     readiness = "review";
-  } else if (claimActive || record.state === "working") {
+  } else if (claimActive || (!claim && record.state === "working")) {
     readiness = "claimed";
   } else if (unmetNeeds.length > 0) {
     readiness = "waiting";

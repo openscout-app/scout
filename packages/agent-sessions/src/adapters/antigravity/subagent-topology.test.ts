@@ -28,6 +28,7 @@ describe("readAntigravitySubagentTopology", () => {
           created_at: "2026-12-13T18:00:00Z",
           model: "gemini-4-carbon-high",
           tool_calls: [
+            { name: "view_file", args: { Path: "notes.md" } },
             {
               name: "invoke_subagent",
               args: {
@@ -49,20 +50,21 @@ describe("readAntigravitySubagentTopology", () => {
             },
           ],
         }),
+        JSON.stringify({ step_index: 2, source: "MODEL", type: "GENERIC", content: "File contents: notes" }),
         JSON.stringify({
-          step_index: 2,
+          step_index: 3,
           source: "MODEL",
           type: "GENERIC",
           content: `Subagent launched with conversationId: ${childA}`,
         }),
         JSON.stringify({
-          step_index: 3,
+          step_index: 4,
           source: "MODEL",
           type: "GENERIC",
           content: `Subagent launched with conversationId: ${childB}`,
         }),
         JSON.stringify({
-          step_index: 4,
+          step_index: 5,
           source: "USER_IMPLICIT",
           type: "USER_INPUT",
           content: `<SYSTEM_MESSAGE>\n[Message] sender=${childA} content=Finished auditing MCP client transport.\n</SYSTEM_MESSAGE>`,

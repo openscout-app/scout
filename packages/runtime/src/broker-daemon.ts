@@ -89,6 +89,7 @@ import { NO_PERMISSION_VERDICT, readContinuationAudit } from "./continuation/per
 import { PermissionSignals, signalCallFor } from "./continuation/signals.js";
 import { configureAcpPermissionSignals } from "./acp-agent-invocation.js";
 import { permissionWaitPatch } from "./broker-blocked-reply.js";
+import { consultLiveDeputy, withSwarmDeputy } from "./broker-permission-deputy.js";
 import { BrokerPermissionService, type PermissionDecisionLog } from "./broker-permission-service.js";
 import { configureManagedPermissionHandler, configureNativePermissionWaitChecker } from "./managed-permission.js";
 import { requireProtectedAccessState, protectAccessDirectories, removeLocalAdminEnvironment } from "./mesh-access-startup.js";
@@ -4014,6 +4015,11 @@ const permissionService = new BrokerPermissionService({
   nodeId,
   createId: () => createRuntimeId("permission"),
   supervisor: (prompt) => decidePermissionSupervisor(prompt, undefined, permissionSignals),
+  consultDeputy: input => consultLiveDeputy(input, {
+    runtime, nodeId,
+    isLive: endpoint => localEndpointCanReceive(endpoint, isLocalAgentEndpointAlive),
+    dispatch: invocationDispatchService.acceptAndDispatch,
+  }),
   log: (entry) => auditPermissionDecision(entry),
   warn: (message) => console.warn(message),
   record: recordCollaborationDurably,
@@ -4053,7 +4059,8 @@ const permissionService = new BrokerPermissionService({
     });
   },
 });
-configureManagedPermissionHandler((invocation, prompt) => permissionService.wait(invocation, prompt));
+configureManagedPermissionHandler((invocation, prompt) =>
+  permissionService.wait(withSwarmDeputy(invocation, runtime, operatorActorId), prompt));
 
 /** Permission dialogs of Claude Code and Antigravity sessions, raised by their hooks. */
 const permissionClassifier = new PermissionClassifier({

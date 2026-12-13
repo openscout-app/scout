@@ -629,6 +629,7 @@ export function readCodexSubagentTopology(
     parentThreadId?: string;
     subagentNickname?: string;
     subagentRole?: string;
+    taskStatus?: CodexParsedSpawn["status"];
     spawns: CodexParsedSpawn[];
   };
 
@@ -651,6 +652,7 @@ export function readCodexSubagentTopology(
     let subagentNickname: string | undefined;
     let subagentRole: string | undefined;
     let guardian = false;
+    let taskStatus: RolloutInfo["taskStatus"];
     const spawnsByCallId = new Map<string, CodexParsedSpawn>();
     const closedAgentIds = new Set<string>();
 
@@ -693,6 +695,16 @@ export function readCodexSubagentTopology(
         cwd = firstString(payload, ["cwd"]) ?? cwd;
         model = firstString(payload, ["model"]) ?? model;
         continue;
+      }
+
+      if (type === "event_msg") {
+        switch (payload.type) {
+          case "task_started": taskStatus = "running"; break;
+          case "task_complete":
+          case "task_completed": taskStatus = "completed"; break;
+          case "task_failed":
+          case "turn_aborted": taskStatus = "failed"; break;
+        }
       }
 
       // Direct app-server item format (`subagent` / `collabToolCall`) persisted in rollout logs
@@ -751,8 +763,8 @@ export function readCodexSubagentTopology(
             ? firstString(outObj, ["agent_id", "thread_id", "id"])
             : /([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i.exec(String(payload.output ?? ""))?.[1];
           if (childId) {
+            // The call finished spawning, not executing the child's task.
             spawn.childThreadId = childId;
-            spawn.status = "completed";
           } else if (/error|failed/i.test(String(payload.output ?? ""))) {
             spawn.status = "failed";
           }
@@ -775,6 +787,7 @@ export function readCodexSubagentTopology(
       parentThreadId,
       subagentNickname,
       subagentRole,
+      taskStatus,
       spawns: [...spawnsByCallId.values()],
     });
   }
@@ -809,7 +822,7 @@ export function readCodexSubagentTopology(
         agentType: info.subagentRole ?? "subagent",
         model: info.model,
         childThreadId: info.threadId,
-        status: "completed",
+        status: "running",
       });
     }
   }
@@ -849,6 +862,12 @@ export function readCodexSubagentTopology(
       });
     }
 
+    for (const spawn of parent.spawns) {
+      const child = spawn.childThreadId ? parsedRollouts.get(spawn.childThreadId) : undefined;
+      if (child?.taskStatus && (spawn.status === "running" || child.taskStatus === "failed")) {
+        spawn.status = child.taskStatus;
+      }
+    }
     const anyRunning = parent.spawns.some((spawn) => spawn.status === "running");
     agents.set(leadId, {
       id: leadId,

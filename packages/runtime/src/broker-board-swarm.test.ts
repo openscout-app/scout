@@ -117,6 +117,9 @@ describe("native board swarm", () => {
     });
     const workId = critic.workId;
     expect(card(workId).swarm).toMatchObject({ readiness: "waiting", unmetNeeds: [coder.workId, docs.workId] });
+    const forced = await work.claim({ workId, actorId: "operator", force: true });
+    await work.claim({ workId, action: "release", actorId: "operator", leaseGeneration: forced.claim!.leaseGeneration });
+    expect(card(workId)).toMatchObject({ state: "waiting", swarm: { readiness: "waiting" } });
     const docsDone = await work.checkpoint({ ...await claim(docs.workId), status: "done", summary: "Docs ready" });
     expect(docsDone.newlyReadyWorkIds).toEqual([]);
     const blocked = { workId, actorId: "critic" };
@@ -135,7 +138,7 @@ describe("native board swarm", () => {
     expect(batches.at(-1)).toHaveLength(4);
     const count = batches.length;
     expect(await post(paths.workCheckpoint, request)).toMatchObject({
-      status: 200, body: { idempotentReplay: true, checkpoint: result.checkpoint },
+      status: 200, body: { ...result, idempotentReplay: true },
     });
     expect(await post(paths.workCheckpoint, { ...request, summary: "Different" })).toMatchObject({
       status: 409, body: { code: "request_id_conflict" },
@@ -150,7 +153,7 @@ describe("native board swarm", () => {
       headCommit: "abc1234", contentSha256: result.checkpoint.contentSha256, contextPaths: ["src/input.ts", "src/result.ts"],
     });
     expect((await work.move({ ...blocked, to: "doing", claim: true })).applied).toBe(true);
-    expect(card(workId).swarm!.attempts).toMatchObject([{ actorId: "critic", outcome: "active" }]);
+    expect(card(workId).swarm!.attempts.at(-1)).toMatchObject({ actorId: "critic", outcome: "active" });
   });
 
   test("a Coder ↔ Critic cycle starts, then review explicitly reopens the completed Coder for a fresh attempt", async () => {
@@ -166,7 +169,15 @@ describe("native board swarm", () => {
     expect(first.newlyReadyWorkIds).toEqual([critic]);
     const review = { ...await claim(critic), reopenFeedbackTargets: true, summary: "Fix edge case" };
     expect((await work.checkpoint(review)).reopenedFeedbackWorkIds).toEqual([]);
-    expect((await work.checkpoint({ ...review, status: "review" })).reopenedFeedbackWorkIds).toEqual([coder]);
+    const feedback = { ...review, status: "review" as const, requestId: "feedback" };
+    const response = await work.checkpoint(feedback);
+    expect(response.reopenedFeedbackWorkIds).toEqual([coder]);
+    expect(card(critic).swarm!.attempts[0].endedAt).toBeDefined();
+    await work.checkpoint({ ...review, status: "progress", summary: "Review resumed" });
+    const resumed = card(critic).swarm!.attempts[0];
+    expect(resumed.outcome).toBe("active");
+    expect(resumed.endedAt).toBeUndefined();
+    expect(await work.checkpoint(feedback)).toEqual({ ...response, idempotentReplay: true });
     expect(card(coder)).toMatchObject({ state: "open", swarm: { readiness: "ready" } });
     expect((await claim(coder)).leaseGeneration).toBe(2);
     expect(card(coder).swarm!.attempts.map(a => a.outcome)).toEqual(["completed", "active"]);
@@ -177,6 +188,8 @@ describe("native board swarm", () => {
     const { tasks: [coder] } = await work.planSwarm(plan);
     const stale = { ...await claim(coder.workId), summary: "Late" };
     clock.now += 86_400_001;
+    expect(card(coder.workId).swarm!.readiness).toBe("ready");
+    expect((await work.planSwarm(plan)).readyWorkIds).toEqual([coder.workId]);
     expect(await post(paths.workCheckpoint, stale)).toMatchObject({ status: 409, body: { code: "work_claim_not_held" } });
     const next = await claim(coder.workId);
     expect(await post(paths.workCheckpoint, stale)).toMatchObject({ status: 409, body: { code: "work_claim_stale_generation" } });
@@ -184,6 +197,37 @@ describe("native board swarm", () => {
     expect(card(coder.workId).swarm).toMatchObject({
       latestCheckpoint: null, attempts: [{ outcome: "expired", leaseGeneration: 1 }, { outcome: "active", leaseGeneration: 2 }],
     });
+  });
+
+  test("releasing work restores readiness and a fresh lease supersedes a failed epoch", async () => {
+    const { work, claim, card } = setup();
+    const { tasks: [{ workId }] } = await work.planSwarm(plan);
+    await work.claim({ ...await claim(workId), action: "release" });
+    expect(card(workId)).toMatchObject({ state: "open", swarm: { readiness: "ready" } });
+    expect((await work.planSwarm(plan)).readyWorkIds).toEqual([workId]);
+    await work.checkpoint({ ...await claim(workId), status: "failed", summary: "Retry" });
+    expect(card(workId).swarm!.readiness).toBe("failed");
+    await claim(workId, "retry");
+    expect(card(workId)).toMatchObject({ state: "working", swarm: { readiness: "claimed" } });
+    expect((await work.planSwarm(plan)).readyWorkIds).toEqual([]);
+  });
+
+  test("receipt replay survives board history eviction without republishing an old head", async () => {
+    const { work, claim, card, post, batches } = setup();
+    const { tasks: [{ workId }] } = await work.planSwarm(plan);
+    const lease = await claim(workId);
+    const request = { ...lease, requestId: "first", summary: "Original", headCommit: "aaaaaaa" };
+    const first = await work.checkpoint(request);
+    for (let i = 0; i < 32; i++) {
+      await work.checkpoint({ ...lease, requestId: "next-" + i, summary: "Next", headCommit: "bbbbbbb" });
+    }
+    const before = batches.length;
+    expect(await work.checkpoint(request)).toEqual({ ...first, idempotentReplay: true });
+    expect(await post(paths.workCheckpoint, { ...request, summary: "Different" })).toMatchObject({
+      status: 409, body: { code: "request_id_conflict" },
+    });
+    expect(batches).toHaveLength(before);
+    expect(card(workId).swarm!.laneHeadCommit).toBe("bbbbbbb");
   });
 
   test("lane CAS reports a null or current head and orders sibling publications within one clock tick", async () => {

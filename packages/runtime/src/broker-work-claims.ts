@@ -11,6 +11,7 @@ import {
   WORK_CLAIM_METADATA_KEY,
   WORK_SWARM_ATTEMPTS_METADATA_KEY,
   WORK_SWARM_CHECKPOINTS_METADATA_KEY,
+  WORK_SWARM_CHECKPOINT_RECEIPTS_METADATA_KEY,
   WORK_SWARM_ROOT_METADATA_KEY,
   WORK_SWARM_NODE_METADATA_KEY,
   WORK_SWARM_LIMITS,
@@ -20,6 +21,7 @@ import {
   workClaimOf,
   workClaimStatus,
   workTaskAttemptsOf,
+  workTaskCheckpointsOf,
   type CollaborationEvent,
   type CollaborationRecord,
   type WorkClaim,
@@ -203,15 +205,17 @@ export function applyWorkClaim(
       outcome: "active",
     },
   ];
+  const retryingFailure = record.state === "waiting" && record.waitingOn?.kind === "condition"
+    && workTaskCheckpointsOf(record).at(-1)?.status === "failed";
   const shouldStartWorking =
-    record.state === "open"
+    record.state === "open" || retryingFailure
     || (record.state === "waiting" && record.waitingOn?.kind === "work_item");
   const owned: WorkItemRecord = {
     ...record,
     ...(record.ownerId === input.actorId ? {} : { ownerId: input.actorId, nextMoveOwnerId: input.actorId }),
     ...(shouldStartWorking ? { state: "working", startedAt: record.startedAt ?? now } : {}),
   };
-  if (shouldStartWorking && owned.waitingOn?.kind === "work_item") {
+  if (retryingFailure || (shouldStartWorking && owned.waitingOn?.kind === "work_item")) {
     delete owned.waitingOn;
   }
   return { record: withClaim(owned, claim, now, attempts), claim, renewed: false };
@@ -306,6 +310,15 @@ export function planWorkClaim(
     }
   }
   const released = releaseHeldClaim(record, current, now);
+  if (released.state === "working") {
+    const { unmetNeeds } = computeUnmetWorkNeeds(released, context.allRecords ?? {});
+    released.state = unmetNeeds.length ? "waiting" : "open";
+    if (unmetNeeds.length) {
+      released.waitingOn = { kind: "work_item", targetId: unmetNeeds[0], label: "Waiting on prerequisite tasks" };
+    } else {
+      delete released.waitingOn;
+    }
+  }
   const summary = status === "expired"
     ? `Released the expired claim of ${holderLabel(current)}.`
     : `Released the claim of ${holderLabel(current)}.`;
@@ -357,6 +370,7 @@ export function dropClaimWhenTerminal<T extends CollaborationRecord>(record: T):
 const swarmMetadataKeys = [
   WORK_SWARM_ROOT_METADATA_KEY, WORK_SWARM_NODE_METADATA_KEY,
   WORK_SWARM_ATTEMPTS_METADATA_KEY, WORK_SWARM_CHECKPOINTS_METADATA_KEY,
+  WORK_SWARM_CHECKPOINT_RECEIPTS_METADATA_KEY,
 ] as const;
 
 /**

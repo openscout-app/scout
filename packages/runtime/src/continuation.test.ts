@@ -206,6 +206,18 @@ describe("classifyContinuationRisk", () => {
 });
 
 describe("decideContinuation", () => {
+  test("multi-suffix environment files require approval, unlike sample files and JS properties", () => {
+    for (const path of [".env.production.local", "config/.env.staging.local"]) {
+      const paneBody = BASH_PERMISSION.replace("bun test packages/web/server", "cat " + path);
+      expect(decideContinuation({ paneBody, policy: "workspace" })).toMatchObject({
+        act: "notify", risk: "secrets", keys: null,
+      });
+    }
+    for (const name of [".env.example", ".env.sample", ".env.template", ".env.dist", "process.env.OPENSCOUT_MCP_PROFILE"]) {
+      expect(classifyContinuationRisk("cat " + name)).toBe("workspace");
+    }
+  });
+
   test("workspace continues in-repo tests and would send the Yes option, not don't-ask-again", () => {
     expect(decideContinuation({ paneBody: BASH_PERMISSION, policy: "workspace" })).toMatchObject({
       act: "continue",
