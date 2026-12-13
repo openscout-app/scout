@@ -226,6 +226,20 @@ describe("permission cards", () => {
     } },
   } as unknown as QuestionRecord);
 
+  test("distinguishes closed permission waits from delivered answers in history", async () => {
+    const h = harness();
+    const record = request();
+    const stateAfter = async (patch: Partial<QuestionRecord>) => {
+      h.records.set(record.id, { ...record, state: "closed", ...patch });
+      return (await h.service.view(record.id))?.state;
+    };
+    expect(await stateAfter({ answer: "Permission hook lease expired before a decision." })).toBe("closed");
+    expect(await stateAfter({ answer: "Prompt is no longer present" })).toBe("closed");
+    expect(await stateAfter({ state: "declined", answer: "Decision delivery unconfirmed", answeredAt: 2 })).toBe("closed");
+    expect(await stateAfter({ answer: "once", answeredAt: 2, answeredById: "operator" })).toBe("answered");
+    expect(await stateAfter({ answer: "deny", answeredAt: 2, answeredById: "supervisor" })).toBe("answered");
+  });
+
   test("names the action, where, scope, reason and only the backed answers", () => {
     const card = permissionCardFromRequest(request(), { session: "scout-decision-cards" })!;
     expect(card.question).toBe("Run bun test?");

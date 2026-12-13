@@ -360,9 +360,13 @@ export class BrokerDecisionCardService {
     const requests = Array.isArray(metadata.decisionRequests) ? metadata.decisionRequests as Array<{ note?: string; at: number }> : undefined;
     const { card, origin } = this.cardFor(record);
     const defaulted = flight?.metadata?.operatorOutcome === "proceeded_with_default";
+    // Permission waits also store their close reason in record.answer. Only a
+    // completed, offered choice is a permission answer.
+    const answered = !!answer || (!!record.answer && (!permission ||
+      (record.state === "closed" && permission.decisions?.includes(record.answer))));
     const state: OperatorCardView["state"] = record.state === "open"
       ? defaulted ? "defaulted" : requests?.length ? "needs_material" : "open"
-      : answer?.by === "default" || defaulted ? "defaulted" : record.answer || answer ? "answered" : "closed";
+      : answer?.by === "default" || defaulted ? "defaulted" : answered ? "answered" : "closed";
     const options = Array.isArray(taskMeta.options) ? (taskMeta.options as unknown[]).flatMap((option) => text(option) ?? [])
       : permission ? (permission.decisions ?? []).map((decision) => permission.decisionLabels?.[decision] ?? decision) : [];
     const subject = taskSubjectOf(taskMeta.subject) ?? taskSubjectOf(message?.metadata?.subject);
