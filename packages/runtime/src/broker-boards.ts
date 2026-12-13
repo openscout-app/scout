@@ -9,9 +9,11 @@
  */
 import {
   DEFAULT_BOARD_ID,
+  computeWorkCardSwarmView,
   flightSessionTrace,
   workClaimOf,
   workClaimStatus,
+  workSwarmNodeOf,
   type BoardCard,
   type BoardCardFlight,
   type BoardCardSource,
@@ -26,6 +28,7 @@ import {
   type WorkLifecycleSummary,
 } from "@openscout/protocol";
 
+import { swarmBackEdgesFor } from "./broker-board-swarm.js";
 import { invocationWorkId } from "./broker-failed-work.js";
 import type { WorkBoard } from "./broker-work-lifecycles.js";
 
@@ -108,6 +111,7 @@ export function joinBoard(
     if (!actorId) return null;
     return registry.actors[actorId]?.displayName?.trim() || registry.agents[actorId]?.displayName?.trim() || null;
   };
+  const getBackEdges = swarmBackEdgesFor(registry.collaborationRecords);
 
   const cards = placed.items.flatMap((item): BoardCard[] => {
     const record = records.get(item.workId);
@@ -115,6 +119,13 @@ export function joinBoard(
     const parent = record.parentId ? registry.collaborationRecords[record.parentId] : undefined;
     const workFlights = flights.get(record.id) ?? [];
     const meaningful = lastMeaningful(record, events.get(record.id), newestFlight(workFlights));
+    const swarmNode = workSwarmNodeOf(record);
+    const swarm = computeWorkCardSwarmView(
+      record,
+      registry.collaborationRecords,
+      now,
+      swarmNode ? getBackEdges(swarmNode.rootWorkId) : undefined,
+    );
     return [{
       workId: record.id,
       column: item.station,
@@ -141,6 +152,7 @@ export function joinBoard(
       source: cardSource(record),
       activeFlight: activeFlight(workFlights),
       claim: cardClaim(record, name, harness, now),
+      ...(swarm ? { swarm } : {}),
     }];
   });
 

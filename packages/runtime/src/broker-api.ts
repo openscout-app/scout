@@ -448,6 +448,8 @@ function senderClaimField(path: string, body: Record<string, unknown>): string |
     case "/v1/tasks/notify":
     case "/v1/collaboration/events":
     case "/v1/work/claim":
+    case "/v1/work/plan":
+    case "/v1/work/checkpoint":
     case "/v1/work/update":
     case "/v1/work/move":
     case "/v1/work/review":

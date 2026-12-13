@@ -30,6 +30,7 @@ import {
   workLifecycleToXState,
   workPlacementOf,
   workRevisionOf,
+  workSwarmNodeOf,
   type CollaborationEvent,
   type CollaborationEventKind,
   type CollaborationRecord,
@@ -48,15 +49,19 @@ import {
   type WorkReviewRequest,
   type WorkReviewResponse,
   type WorkStationId,
-  type WorkClaim,
   type WorkClaimRequest,
   type WorkClaimResponse,
+  type WorkSwarmPlanRequest,
+  type WorkSwarmPlanResponse,
+  type WorkTaskCheckpointRequest,
+  type WorkTaskCheckpointResponse,
   type WorkUpdateRequest,
   type WorkUpdateResponse,
 } from "@openscout/protocol";
 
 import type { BrokerJournalEntry } from "./broker-journal.js";
 import { RetryablePreEffectFailure, type BrokerRequestReceipts } from "./broker-request-receipts.js";
+import { planNativeWorkSwarm, planWorkTaskCheckpoint } from "./broker-board-swarm.js";
 import { WorkClaimConflictError, applyWorkClaim, dropClaimWhenTerminal, planWorkClaim } from "./broker-work-claims.js";
 import {
   WORK_UPDATE_FINGERPRINT_METADATA_KEY,
@@ -268,11 +273,11 @@ export function planWorkMove(
   machine: CompiledWorkLifecycle,
   record: WorkItemRecord,
   request: WorkMoveRequest & { actorId: string },
-  context: { now: number; moveId: string; children?: WorkItemRecord[]; claim?: WorkClaim },
+  context: { now: number; moveId: string; children?: WorkItemRecord[]; claimMetadata?: WorkItemRecord["metadata"] },
 ): PlannedWorkMove {
   const claimed = Boolean(request.claim) && record.ownerId !== request.actorId;
   let base: WorkItemRecord = claimed ? { ...record, ownerId: request.actorId, nextMoveOwnerId: request.actorId } : record;
-  if (context.claim) base = { ...base, metadata: { ...(base.metadata ?? {}), workClaim: context.claim } };
+  if (context.claimMetadata) base = { ...base, metadata: context.claimMetadata };
   const decision = decideWorkMove(machine, {
     item: { ...base, placement: workPlacementOf(base) },
     to: request.to,
@@ -529,16 +534,44 @@ export class BrokerWorkLifecycleService {
   }
 
   private async commit(record: WorkItemRecord | undefined, event: CollaborationEvent | undefined): Promise<void> {
-    if (record) assertValidCollaborationRecord(record);
-    if (event) assertValidCollaborationEvent(event, record ?? this.options.runtime.collaborationRecord(event.recordId));
-    const entries: BrokerJournalEntry[] = [
-      ...(record ? [{ kind: "collaboration.record" as const, record }] : []),
-      ...(event ? [{ kind: "collaboration.event.record" as const, event }] : []),
-    ];
+    const entries: BrokerJournalEntry[] = [];
+    if (record) entries.push({ kind: "collaboration.record", record });
+    if (event) entries.push({ kind: "collaboration.event.record", event });
+    await this.commitBatch(entries);
+  }
+
+  private allWorkRecords(current?: WorkItemRecord): Record<string, CollaborationRecord> {
+    const records: Record<string, CollaborationRecord> = Object.create(null);
+    for (const item of this.options.listWorkItems()) records[item.id] = item;
+    if (current) records[current.id] = current;
+    return records;
+  }
+
+  private async commitBatch(entries: BrokerJournalEntry[]): Promise<void> {
     if (!entries.length) return;
-    await this.options.durableStore.commitEntries(entries, async () => {
-      if (record) await this.options.runtime.upsertCollaboration(record);
-      if (event) await this.options.runtime.appendCollaborationEvent(event);
+    const recordsById = new Map<string, CollaborationRecord>();
+    for (const entry of entries) {
+      if (entry.kind === "collaboration.record") {
+        assertValidCollaborationRecord(entry.record);
+        recordsById.set(entry.record.id, entry.record);
+      }
+    }
+    for (const entry of entries) {
+      if (entry.kind === "collaboration.event.record") {
+        assertValidCollaborationEvent(
+          entry.event,
+          recordsById.get(entry.event.recordId) ?? this.options.runtime.collaborationRecord(entry.event.recordId),
+        );
+      }
+    }
+    await this.options.durableStore.commitEntries(entries, async (committed) => {
+      for (const entry of committed) {
+        if (entry.kind === "collaboration.record") {
+          await this.options.runtime.upsertCollaboration(entry.record);
+        } else if (entry.kind === "collaboration.event.record") {
+          await this.options.runtime.appendCollaborationEvent(entry.event);
+        }
+      }
     });
   }
 
@@ -637,10 +670,15 @@ export class BrokerWorkLifecycleService {
       const actorId = request.actorId?.trim() || this.options.operatorActorId;
       const now = this.now();
       // A claiming move takes the lease first; a contended claim stops the move with a conflict.
-      const claim = request.claim
-        ? applyWorkClaim(record, { actorId, sessionAddress: request.sessionAddress, leaseMs: request.leaseMs }, now).claim
+      // Keep the original state for move validation, but persist the entire lease epoch.
+      const claimMetadata = request.claim
+        ? applyWorkClaim(record, {
+            actorId, sessionAddress: request.sessionAddress, leaseMs: request.leaseMs,
+          }, now, this.allWorkRecords(record)).record.metadata
         : undefined;
-      const plan = planWorkMove(machine, record, { ...request, actorId }, { now, moveId: this.options.createId("move"), children, claim });
+      const plan = planWorkMove(machine, record, { ...request, actorId }, {
+        now, moveId: this.options.createId("move"), children, claimMetadata,
+      });
       if (plan.event) await this.commit(plan.record, plan.event);
       return { decision: plan.decision, ...(plan.event && plan.move ? { move: plan.move } : {}), applied: Boolean(plan.record) };
     });
@@ -654,11 +692,44 @@ export class BrokerWorkLifecycleService {
       }
       const record = this.workItem(request.workId.trim());
       const actorId = request.actorId?.trim() || this.options.operatorActorId;
+      const allRecords = this.allWorkRecords(record);
       const plan = planWorkClaim(record, { ...request, actorId }, {
-        now: this.now(), eventId: this.options.createId("claim"), operatorActorId: this.options.operatorActorId,
+        now: this.now(), eventId: this.options.createId("claim"), operatorActorId: this.options.operatorActorId, allRecords,
       });
       await this.commit(plan.record, plan.event);
       return plan.response;
+    });
+
+  /** Atomically publish a native swarm DAG / feedback-loop task graph under the writer. */
+  readonly planSwarm = (request: WorkSwarmPlanRequest): Promise<WorkSwarmPlanResponse> =>
+    this.options.durableStore.runWrite(async () => {
+      const actorId = request.actorId?.trim() || this.options.operatorActorId;
+      const planned = planNativeWorkSwarm(request, {
+        actorId,
+        now: this.now(),
+        existingRecords: this.allWorkRecords(),
+        createId: this.options.createId,
+      });
+      await this.commitBatch(planned.entries);
+      return planned.response;
+    });
+
+  /** Publish an epoch-fenced, CAS-guarded checkpoint and atomically unblock or reopen swarm tasks. */
+  readonly checkpoint = (request: WorkTaskCheckpointRequest): Promise<WorkTaskCheckpointResponse> =>
+    this.options.durableStore.runWrite(async () => {
+      if (!request.workId?.trim()) throw new WorkLifecycleError(400, "workId is required.");
+      const record = this.workItem(request.workId.trim());
+      const actorId = request.actorId?.trim() || this.options.operatorActorId;
+      const allRecords = this.allWorkRecords(record);
+      const planned = planWorkTaskCheckpoint(record, request, {
+        actorId,
+        isOperator: actorId === this.options.operatorActorId,
+        now: this.now(),
+        allRecords,
+        createId: this.options.createId,
+      });
+      await this.commitBatch(planned.entries);
+      return planned.response;
     });
 
   /** Apply a partial update and its ledger event atomically under the writer. */
@@ -699,6 +770,7 @@ export class BrokerWorkLifecycleService {
               now: this.now(),
               eventId: this.options.createId("evt"),
               latestFlight,
+              allRecords: workSwarmNodeOf(record) ? this.allWorkRecords(record) : undefined,
               requestId,
               fingerprint,
             },
