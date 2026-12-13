@@ -207,8 +207,8 @@ describe("second review", () => {
     expect(bash(file, "git add src/app.ts")).toMatchObject({ act: "continue" });
   });
 
-  test("JS/TS optional-chaining .key expressions in heredocs do not false-positive as secret key files", () => {
-    const file = policy({ permissions: { defaultMode: "auto", allow: ["Bash(cat:*)"] } });
+  test("non-shell heredoc bodies do not false-positive on .key expressions while shell heredocs and all real operands stay strictly guarded", () => {
+    const file = policy({ permissions: { defaultMode: "auto", allow: ["Bash(cat:*)", "Bash(git add:*)", "Bash(tool:*)"] } });
     const heredocEdit = [
       "python3 - <<'EOF'",
       "const id = member.nativeSwarm?.node?.key;",
@@ -217,10 +217,17 @@ describe("second review", () => {
     ].join("\n");
     expect(bash(file, heredocEdit)).toMatchObject({ act: "continue" });
 
-    // Real .key / .pem / .p12 / .pfx files (including punctuation and dotfiles) remain strictly guarded in both Read and Bash.
-    for (const secretPath of ["server.key", "./certs/tls.pem", "certs/.key", "certs/server (1).pem", "client[2].p12", "backup,old.pfx"]) {
+    // Shell interpreter heredocs and unquoted $(...) expansions inside heredocs remain strictly enforced.
+    expect(bash(file, "bash <<'EOF'\nrm -rf build\nEOF")).toMatchObject({ act: "deny" });
+    expect(bash(file, "cat <<EOF\n$(rm -rf build)\nEOF")).toMatchObject({ act: "deny" });
+    expect(bash(file, "python3 - <<'EOF'\nopen('~/.ssh/id_ed25519').read()\nEOF")).toMatchObject({ act: "notify", risk: "secrets" });
+
+    // Real .key / .pem / .p12 / .pfx files (including optional-chain-like punctuation, dotfiles, non-readers, and --flag=value) remain strictly guarded.
+    for (const secretPath of ["server.key", "./certs/tls.pem", "certs/.key", "certs/server (1).pem", "client[2].p12", "backup,old.pfx", "server?.key", "server?.backup.pem"]) {
       expect(native(file, "Read", { file_path: secretPath }), `Read ${secretPath}`).toMatchObject({ act: "notify", risk: "secrets" });
-      expect(bash(file, `cat '${secretPath}'`), `Bash ${secretPath}`).toMatchObject({ act: "notify", risk: "secrets" });
+      expect(bash(file, `cat '${secretPath}'`), `Bash cat ${secretPath}`).toMatchObject({ act: "notify", risk: "secrets" });
+      expect(bash(file, `git add '${secretPath}'`), `Bash git add ${secretPath}`).toMatchObject({ act: "notify", risk: "secrets" });
+      expect(bash(file, `tool --input='${secretPath}'`), `Bash flag ${secretPath}`).toMatchObject({ act: "notify", risk: "secrets" });
     }
   });
 });

@@ -90,7 +90,14 @@ export async function openScoutComputerSetupUrl(url: string): Promise<void> {
   } catch {
     return;
   }
-  if (parsed.protocol !== "scout-computer:" || parsed.hostname !== "setup" || (parsed.pathname !== "" && parsed.pathname !== "/")) {
+  if (
+    parsed.protocol !== "scout-computer:"
+    || parsed.hostname !== "setup"
+    || (parsed.pathname !== "" && parsed.pathname !== "/")
+    || parsed.username !== ""
+    || parsed.password !== ""
+    || parsed.port !== ""
+  ) {
     return;
   }
   await execFileAsync("/usr/bin/open", [parsed.toString()], { timeout: 5_000 });

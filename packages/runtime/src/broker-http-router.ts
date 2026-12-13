@@ -1474,10 +1474,6 @@ export function createBrokerHttpRouter(
   if (await handleHostAgentComputerRoute(request, response, url, deps.hostAgentComputer, {
     operatorHub: deps.operatorHub,
     verifiedAgentId: access.claims?.agentId,
-    principal: access.principal,
-    canProposeComputerPolicy: () =>
-      isLocalReviewOperator(request)
-      || access.permits({ action: "write", host: nodeId, resourceId: "hub/proposals" }),
   })) return;
   if (url.pathname === "/v1/assistant-claims" || url.pathname.startsWith("/v1/assistant-claims/")) {
     if (request.transportContext?.transport === "remote" || request.transportContext?.guest || request.headers.origin || request.headers["x-openscout-forwarded-node-id"]) { json(response, 403, { error: "local_only" }); return; }

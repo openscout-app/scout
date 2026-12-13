@@ -6,7 +6,6 @@ import {
   evaluateComputerPolicy,
   type ComputerPolicy,
   type ComputerPolicyCapability,
-  type ScoutPrincipal,
 } from "@openscout/protocol";
 
 import { json, readRequestBody, badRequest } from "./broker-http-helpers.js";
@@ -73,8 +72,6 @@ export type HostAgentComputerCaller = {
   local?: boolean;
   identityVerified?: boolean;
   policy?: ComputerPolicy;
-  /** Optional hook to surface a pending Hub approval card when live_desktop hits local_default_deny. */
-  proposeLiveDesktop?: (request: { agent: string; identityVerified: boolean; task?: string }) => { id: string; state: string } | null;
 };
 
 export const BROWSER_LEASE_DEFAULTS = Object.freeze({
@@ -1055,6 +1052,7 @@ export function createHostAgentComputer(deps: HostAgentComputerDeps = {}): HostA
         : null);
   const setupPromptCooldownMs = deps.setupPromptCooldownMs ?? 15_000;
   const setupPromptedAt = new Map<string, number>();
+  const setupPromptsInFlight = new Set<string>();
 
   async function promptComputerSetup(
     missing: readonly ComputerMissingPermission[],
@@ -1068,13 +1066,16 @@ export function createHostAgentComputer(deps: HostAgentComputerDeps = {}): HostA
       const key = [...unique].sort().join(",");
       const nowMs = Date.now();
       const last = setupPromptedAt.get(key) ?? 0;
-      if (nowMs - last >= setupPromptCooldownMs) {
+      if (!setupPromptsInFlight.has(key) && nowMs - last >= setupPromptCooldownMs) {
+        setupPromptsInFlight.add(key);
         try {
           await defaultOpenSetupUrl(setupUrl);
-          setupPromptedAt.set(key, nowMs);
+          setupPromptedAt.set(key, Date.now());
           setupPrompted = true;
         } catch {
           // Non-fatal: do not burn cooldown or claim setupPrompted when launch failed.
+        } finally {
+          setupPromptsInFlight.delete(key);
         }
       }
     }
@@ -1160,31 +1161,10 @@ export function createHostAgentComputer(deps: HostAgentComputerDeps = {}): HostA
     return { agent: raw.toLowerCase(), identityVerified: caller?.identityVerified === true };
   }
 
-  function hasValidDriveBeginProposalInput(input: Fields | undefined): boolean {
-    if (!input) return false;
-    try {
-      const task = text(input, "task", { max: HOST_AGENT_COMPUTER_LIMITS.taskCharacters, required: true })?.trim();
-      if (!task) return false;
-      const targets = list(input, "targets", HOST_AGENT_COMPUTER_LIMITS.targets);
-      if (!targets?.length) return false;
-      for (const target of targets) {
-        if (target !== "agent-screen" && target !== "any-app" && !(BUNDLE_ID.test(target) && target.includes("."))) {
-          return false;
-        }
-      }
-      const tiers = list(input, "tiers", 2);
-      if (!tiers?.length || tiers.some((tier) => tier !== "read" && tier !== "act")) return false;
-      return true;
-    } catch {
-      return false;
-    }
-  }
-
   function checkPolicy(
     capability: ComputerPolicyCapability,
     input: Fields | undefined,
     caller?: HostAgentComputerCaller,
-    options?: { routeKey?: string },
   ): HostAgentComputerAnswer | null {
     const policy = activePolicy(caller);
     if (!policy) return null;
@@ -1192,35 +1172,18 @@ export function createHostAgentComputer(deps: HostAgentComputerDeps = {}): HostA
     const local = caller?.local ?? true;
     const verdict = evaluateComputerPolicy(policy, { agent, local, identityVerified }, capability);
     if (verdict.effect === "allow") return null;
-    // Only auto-propose an exact-agent rule for broker-verified local callers
-    // with a valid drive/begin request. Unverified sessions never auto-propose "*".
-    const autoProposal = capability === "live_desktop"
-      && options?.routeKey === "POST /drive/begin"
-      && verdict.reason === "local_default_deny"
-      && local
-      && verdict.identityVerified
-      && hasValidDriveBeginProposalInput(input)
-      && caller?.proposeLiveDesktop
-      ? caller.proposeLiveDesktop({
-          agent: verdict.agent,
-          identityVerified: true,
-          task: typeof input?.task === "string" ? input.task : undefined,
-        })
-      : null;
     const detail = capability === "live_desktop"
       ? (verdict.identityVerified
           ? `Agent "${verdict.agent}" is not allowed to use Scout Computer on the live desktop by policy (${verdict.reason}). Use screen: "agent" for the off-screen Agent Screen, or ask the operator to allow live_desktop.`
           : `Unverified local session "${verdict.agent}" cannot use Scout Computer on the live desktop by policy (${verdict.reason}). Use screen: "agent" for the off-screen Agent Screen, or run as a Scout-verified session.`)
       : `Agent "${verdict.agent}" is not allowed to use Scout Computer capability "${capability}" by policy (${verdict.reason}).`;
-    const next = autoProposal
-      ? `A pending live-desktop approval card (${autoProposal.id}) has been surfaced to the operator in Scout (Back to you / Hub). Retry once approved, or use screen: "agent" for the off-screen Agent Screen.`
-      : verdict.identityVerified
-        ? (capability === "live_desktop"
-            ? `Use screen: "agent" for the off-screen Agent Screen, or propose live desktop access via \`scout computer policy allow --agent ${verdict.agent} --capability live_desktop --propose --rationale "..."\`.`
-            : `Inspect with \`scout computer policy show\` or propose access via \`scout computer policy allow --agent ${verdict.agent} --capability ${capability} --propose --rationale "..."\`.`)
-        : (capability === "live_desktop"
-            ? `Use screen: "agent" for the off-screen Agent Screen, or inspect policy with \`scout computer policy show\`.`
-            : `Inspect policy with \`scout computer policy show\`.`);
+    const next = verdict.identityVerified
+      ? (capability === "live_desktop"
+          ? `Use screen: "agent" for the off-screen Agent Screen, or propose live desktop access via hub_propose_change (kind: "computer-policy") or \`scout computer policy allow --agent ${verdict.agent} --capability live_desktop --propose --rationale "..."\`.`
+          : `Inspect with \`scout computer policy show\` or propose access via hub_propose_change (kind: "computer-policy") or \`scout computer policy allow --agent ${verdict.agent} --capability ${capability} --propose --rationale "..."\`.`)
+      : (capability === "live_desktop"
+          ? `Use screen: "agent" for the off-screen Agent Screen, or inspect policy with \`scout computer policy show\`.`
+          : `Inspect policy with \`scout computer policy show\`.`);
     return {
       status: 403,
       body: {
@@ -1231,7 +1194,6 @@ export function createHostAgentComputer(deps: HostAgentComputerDeps = {}): HostA
         identityVerified: verdict.identityVerified,
         capability,
         reason: verdict.reason,
-        ...(autoProposal ? { proposalId: autoProposal.id, proposalState: autoProposal.state } : {}),
         next,
       },
     };
@@ -2138,7 +2100,7 @@ export function createHostAgentComputer(deps: HostAgentComputerDeps = {}): HostA
         const required = capabilityForRoute(key, inputFields);
         const denied = required === "any"
           ? checkAnyComputerAccess(inputFields, caller)
-          : checkPolicy(required, inputFields, caller, { routeKey: key });
+          : checkPolicy(required, inputFields, caller);
         if (denied) return denied;
         if (key === "GET /capabilities") return await capabilities();
         if (key === "GET /drive/status") return await driveStatus();
@@ -2185,12 +2147,7 @@ export async function handleHostAgentComputerRoute(
   response: RuntimeHttpResponseLike,
   url: URL,
   service?: HostAgentComputer,
-  routeContext?: {
-    operatorHub?: OperatorHubStore;
-    verifiedAgentId?: string;
-    principal?: ScoutPrincipal;
-    canProposeComputerPolicy?: () => boolean;
-  },
+  routeContext?: { operatorHub?: OperatorHubStore; verifiedAgentId?: string },
 ): Promise<boolean> {
   if (!url.pathname.startsWith(`${HOST_AGENT_COMPUTER_PREFIX}/`)) return false;
   const starts = request.method === "POST" && url.pathname === "/v1/host-agent/computer/start";
@@ -2223,24 +2180,7 @@ export async function handleHostAgentComputerRoute(
     local: true,
     agent: routeContext?.verifiedAgentId ?? headerAgent,
     identityVerified: Boolean(routeContext?.verifiedAgentId),
-    ...(routeContext?.operatorHub
-      ? {
-          policy: routeContext.operatorHub.computerPolicy(),
-          proposeLiveDesktop: ({ agent, identityVerified, task }) => {
-            if (!identityVerified) return null;
-            if (routeContext.canProposeComputerPolicy && !routeContext.canProposeComputerPolicy()) return null;
-            const rationale = task?.trim()
-              ? `Allow Scout Computer on the live desktop: ${task.trim().slice(0, 240)}`
-              : "Allow Scout Computer on the live desktop";
-            return routeContext.operatorHub!.queueComputerPolicyProposal({
-              agent,
-              capabilities: ["live_desktop"],
-              rationale,
-              proposedBy: routeContext.principal,
-            });
-          },
-        }
-      : {}),
+    ...(routeContext?.operatorHub ? { policy: routeContext.operatorHub.computerPolicy() } : {}),
   };
   const answer = await computer.handle(route, input, caller);
   json(response, answer.status, answer.body);
