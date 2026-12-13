@@ -623,6 +623,7 @@ type ScoutMcpDependencies = {
     currentDirectory: string;
     limit?: number;
     brokerUrl?: string;
+    signal?: AbortSignal;
   }) => Promise<ScoutMcpAgentCandidate[]>;
   resolveAgent: (input: {
     label: string;
@@ -813,7 +814,7 @@ type ScoutMcpDependencies = {
     env: NodeJS.ProcessEnv;
   }) => Promise<CrewWhoAmISummary | null>;
   readSessionRadar?: (
-    input: ReadObservedSessionRadarOptions,
+    input: ReadObservedSessionRadarOptions & { signal?: AbortSignal },
     envOverride?: NodeJS.ProcessEnv,
   ) => Promise<ObservedSessionRadar>;
   readSessionFleetRadar?: (
@@ -3139,15 +3140,15 @@ function exactCandidateMatches(
 async function loadScoutAgentDirectoryWithRoster(
   currentDirectory: string,
   brokerUrl?: string,
-  options: { includeRoster?: boolean } = {},
+  options: { includeRoster?: boolean; signal?: AbortSignal } = {},
 ): Promise<{ entries: InternalAgentDirectoryEntry[]; rosterTags: Map<string, AgentRosterTag> }> {
   const effectiveBrokerUrl = brokerUrl ?? resolveScoutBrokerUrl();
   const includeRoster = options.includeRoster !== false;
   const [broker, setup, rosterTags] = await Promise.all([
-    loadScoutBrokerContext(effectiveBrokerUrl),
+    loadScoutBrokerContext(effectiveBrokerUrl, options.signal ? { signal: options.signal } : {}),
     loadResolvedRelayAgents({ currentDirectory }),
     includeRoster
-      ? loadRosterTagsForMcp(effectiveBrokerUrl)
+      ? loadRosterTagsForMcp(effectiveBrokerUrl, options.signal)
       : Promise.resolve(new Map<string, AgentRosterTag>()),
   ]);
   if (!broker) {
@@ -3285,8 +3286,11 @@ async function loadScoutAgentDirectoryWithRoster(
 }
 
 /** Roster tags by agent id; empty when the broker has no roster. */
-async function loadRosterTagsForMcp(brokerUrl?: string): Promise<Map<string, AgentRosterTag>> {
-  return loadScoutRosterTags(brokerUrl ?? resolveScoutBrokerUrl()).catch(() => new Map<string, AgentRosterTag>());
+async function loadRosterTagsForMcp(brokerUrl?: string, signal?: AbortSignal): Promise<Map<string, AgentRosterTag>> {
+  return loadScoutRosterTags(
+    brokerUrl ?? resolveScoutBrokerUrl(),
+    signal ? { signal } : {},
+  ).catch(() => new Map<string, AgentRosterTag>());
 }
 
 /** The agent a roster code (`OS-003`, `os003`, `003`) names, or null. Never a guess. */
@@ -3310,6 +3314,7 @@ export async function searchScoutAgentsForMcp(input: {
   currentDirectory: string;
   limit?: number;
   brokerUrl?: string;
+  signal?: AbortSignal;
 }): Promise<ScoutMcpAgentCandidate[]> {
   const debugTiming = process.env.OPENSCOUT_MCP_DEBUG_TIMING === "1";
   let mark = performance.now();
@@ -3321,7 +3326,7 @@ export async function searchScoutAgentsForMcp(input: {
   const { entries, rosterTags } = await loadScoutAgentDirectoryWithRoster(
     input.currentDirectory,
     input.brokerUrl,
-    { includeRoster: true },
+    { includeRoster: true, ...(input.signal ? { signal: input.signal } : {}) },
   );
   lap("load");
   const directory = buildAgentCandidateDirectory(entries);
@@ -3506,8 +3511,8 @@ function defaultScoutMcpDependencies(
     loadMessages: (input) => loadScoutMessages(input),
     readBrokerFeed: (input) => readScoutBrokerFeed(input),
     readTailEvents: (input) => readScoutTailEvents(input),
-    searchAgents: ({ query, currentDirectory, limit, brokerUrl }) =>
-      searchScoutAgentsForMcp({ query, currentDirectory, limit, brokerUrl }),
+    searchAgents: ({ query, currentDirectory, limit, brokerUrl, signal }) =>
+      searchScoutAgentsForMcp({ query, currentDirectory, limit, brokerUrl, signal }),
     resolveAgent: ({ label, currentDirectory }) =>
       resolveScoutAgentForMcp({ label, currentDirectory }),
     createAgentCard: ({
@@ -8369,7 +8374,8 @@ export function createScoutMcpServer(options: {
             currentDirectory: sessionCwd,
             ...(opts?.limit !== undefined ? { limit: opts.limit } : {}),
             brokerUrl,
-          });
+            ...(signal ? { signal } : {}),
+          } as Parameters<typeof deps.searchAgents>[0]);
           const list = Array.isArray(candidates)
             ? candidates.map((c) => ({
               agentId: c.agentId,
@@ -8412,9 +8418,10 @@ export function createScoutMcpServer(options: {
             ...(opts?.activeOnly !== undefined ? { activeOnly: opts.activeOnly } : {}),
             ...(opts?.limit !== undefined ? { limit: opts.limit } : {}),
           };
+          const radarWithSignal = { ...radarInput, ...(signal ? { signal } : {}) };
           const radar = deps.readSessionRadar
-            ? await deps.readSessionRadar(radarInput, requestEnv)
-            : await readObservedSessionRadar({ env: requestEnv }, radarInput);
+            ? await deps.readSessionRadar(radarWithSignal, requestEnv)
+            : await readObservedSessionRadar({ env: requestEnv }, radarWithSignal);
           if (radar.availability === "unavailable") {
             throw new ScoutQueryOperationError("Observed session radar is unavailable.", { retryable: true });
           }
@@ -8578,11 +8585,54 @@ export function createScoutMcpServer(options: {
                   { retryable: false },
                 );
               }
-              const bySession = sessionResult.flights.find((f) => (
+              let bySession = sessionResult.flights.find((f) => (
                 f.id === opts.flightId
                 && (!explicitAgentId || f.requesterId === explicitAgentId)
                 && (!opts.state || f.state === opts.state)
               ));
+              if (!bySession && sessionResult.flightIdFiltered !== true) {
+                const knownTotal = sessionResult.totalMatched ?? sessionResult.flights.length;
+                const morePagesExist = knownTotal > sessionResult.flights.length || sessionResult.flights.length >= 1;
+                if (morePagesExist) {
+                  let compatResult: {
+                    flights: ScoutFlightRecord[];
+                    totalMatched?: number;
+                    ownership?: "exact" | "causal";
+                  };
+                  try {
+                    compatResult = await fetchScopedBrokerFlights({
+                      requesterSessionId: explicitSessionId,
+                      ...(explicitAgentId ? { requesterId: explicitAgentId } : {}),
+                      ownership: "exact",
+                      ...(opts.state ? { state: opts.state } : {}),
+                      limit: 200,
+                    });
+                  } catch (error) {
+                    throw new ScoutQueryOperationError(
+                      `Broker unavailable while reading flight '${opts.flightId}': ${error instanceof Error ? error.message : String(error)}`,
+                      { retryable: true },
+                    );
+                  }
+                  if (compatResult.ownership !== "exact") {
+                    throw new ScoutQueryOperationError(
+                      "Broker does not support exact session-owned flight queries.",
+                      { retryable: false },
+                    );
+                  }
+                  bySession = compatResult.flights.find((f) => (
+                    f.id === opts.flightId
+                    && (!explicitAgentId || f.requesterId === explicitAgentId)
+                    && (!opts.state || f.state === opts.state)
+                  ));
+                  const compatTotal = compatResult.totalMatched ?? compatResult.flights.length;
+                  if (!bySession && (compatTotal > compatResult.flights.length || compatResult.flights.length >= 200)) {
+                    throw new ScoutQueryOperationError(
+                      "Broker does not support server-side flightId filtering across paginated session flights.",
+                      { retryable: false },
+                    );
+                  }
+                }
+              }
               if (!bySession) {
                 // Never silently widen a session-scoped lookup to agent scope.
                 return { ownerId, ownerScope, totalMatched: 0, truncated: false, flights: [] };
@@ -9113,6 +9163,9 @@ export function createScoutMcpServer(options: {
             structuredContent: briefBody,
           };
         } finally {
+          if (briefAbort && !briefAbort.signal.aborted) {
+            briefAbort.abort(new Error("Brief finished"));
+          }
           if (briefAbortTimer) clearTimeout(briefAbortTimer);
         }
       }

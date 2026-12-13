@@ -1254,9 +1254,11 @@ function scoutTargetDiagnosticFromDeliveryFailure(
 
 export async function readScoutBrokerHealth(
   baseUrl = resolveScoutBrokerUrl(),
+  options: { signal?: AbortSignal } = {},
 ): Promise<ScoutBrokerHealthState> {
   const checkedAt = Date.now();
   try {
+    options.signal?.throwIfAborted();
     const direct = await maybeReadJsonFromActiveScoutBrokerService<ScoutBrokerHealthPayload>(
       baseUrl,
       scoutBrokerPaths.health,
@@ -1271,6 +1273,7 @@ export async function readScoutBrokerHealth(
       : await (async () => {
           const result = await requestScoutBrokerJsonWithTrace<ScoutBrokerHealthPayload>(baseUrl, scoutBrokerPaths.health, {
             socketPath: resolveBrokerSocketPathForBaseUrl(baseUrl),
+            ...(options.signal ? { signal: options.signal } : {}),
           });
           return {
             health: result.value,
@@ -1917,9 +1920,9 @@ export type ScoutBrokerContextResult =
 
 export async function loadScoutBrokerContextResult(
   baseUrl = resolveScoutBrokerUrl(),
-  options: { scope?: "agents" | "conversations" | "identity" } = {},
+  options: { scope?: "agents" | "conversations" | "identity"; signal?: AbortSignal } = {},
 ): Promise<ScoutBrokerContextResult> {
-  const health = await readScoutBrokerHealth(baseUrl);
+  const health = await readScoutBrokerHealth(baseUrl, options.signal ? { signal: options.signal } : {});
   if (!health.reachable || !health.ok) {
     return {
       ok: false,
@@ -1932,11 +1935,11 @@ export async function loadScoutBrokerContextResult(
     ? `${scoutBrokerPaths.v1.snapshot}?scope=${options.scope}`
     : scoutBrokerPaths.v1.snapshot;
   const [nodeResult, snapshotResult] = await Promise.all([
-    brokerReadJson<ScoutBrokerNodeRecord>(baseUrl, scoutBrokerPaths.v1.node).then(
+    brokerReadJson<ScoutBrokerNodeRecord>(baseUrl, scoutBrokerPaths.v1.node, options.signal).then(
       (node) => ({ ok: true as const, node }),
       (error: unknown) => ({ ok: false as const, error }),
     ),
-    brokerReadJson<ScoutBrokerSnapshot>(baseUrl, snapshotPath).then(
+    brokerReadJson<ScoutBrokerSnapshot>(baseUrl, snapshotPath, options.signal).then(
       (snapshot) => ({ ok: true as const, snapshot }),
       (error: unknown) => ({ ok: false as const, error }),
     ),
@@ -1965,8 +1968,9 @@ export async function loadScoutBrokerContextResult(
 
 export async function loadScoutBrokerContext(
   baseUrl = resolveScoutBrokerUrl(),
+  options: { signal?: AbortSignal } = {},
 ): Promise<ScoutBrokerContext | null> {
-  const result = await loadScoutBrokerContextResult(baseUrl);
+  const result = await loadScoutBrokerContextResult(baseUrl, options);
   return result.ok ? result.context : null;
 }
 
@@ -5564,8 +5568,11 @@ async function loadDiscoveredAgentMap(
 }
 
 /** Roster tags by agent id; empty when the broker has no roster (older runtimes). */
-export async function loadScoutRosterTags(baseUrl: string): Promise<Map<string, AgentRosterTag>> {
-  const roster = await brokerReadJson<AgentRosterListResult>(baseUrl, "/v1/roster").catch(() => null);
+export async function loadScoutRosterTags(
+  baseUrl: string,
+  options: { signal?: AbortSignal } = {},
+): Promise<Map<string, AgentRosterTag>> {
+  const roster = await brokerReadJson<AgentRosterListResult>(baseUrl, "/v1/roster", options.signal).catch(() => null);
   const tags = new Map<string, AgentRosterTag>();
   for (const entry of roster?.agents ?? []) {
     if (entry.goneAt) continue;

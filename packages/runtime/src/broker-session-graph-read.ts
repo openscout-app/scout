@@ -91,6 +91,7 @@ export type FlightOriginFilter = {
   requesterSessionId?: string;
   traceId?: string;
   originFlightId?: string;
+  flightId?: string;
   state?: FlightState;
   limit?: number;
 };
@@ -231,6 +232,7 @@ export function queryFlightsByOrigin(
   const requesterSessionId = trimmed(filter.requesterSessionId);
   const traceIdFilter = trimmed(filter.traceId);
   const originFlightIdFilter = trimmed(filter.originFlightId);
+  const flightIdFilter = trimmed(filter.flightId);
   const stateFilter = filter.state;
   const limit = Math.max(1, Math.min(MAX_FLIGHT_QUERY_LIMIT, filter.limit ?? DEFAULT_FLIGHT_QUERY_LIMIT));
 
@@ -268,6 +270,7 @@ export function queryFlightsByOrigin(
       if (flight && matchingFlightIds.has(flight.id)) continue;
       if (!invocationMatchesOrigin(invocation, requesterSessionId, matchingFlightIds, matchingTraceSpans)) continue;
     }
+    if (flightIdFilter && (!flight || flight.id !== flightIdFilter)) continue;
     if (stateFilter && (!flight || flight.state !== stateFilter)) continue;
     matchedInvocations.push(invocation);
   }

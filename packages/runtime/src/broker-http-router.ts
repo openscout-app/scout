@@ -5476,21 +5476,15 @@ export function createBrokerHttpRouter(
     }
     if (requesterSessionId || traceId || originFlightId) {
       const limit = parseLimit(url);
-      const causal = queryFlightsByOrigin(
-        {
-          knownInvocations,
-          flights,
-          flightForInvocation: (invocationId) => runtime.flightForInvocation(invocationId),
-        },
-        { requesterSessionId, traceId, originFlightId, state: stateFilter, limit: flightIdParam ? undefined : limit },
-      );
-      const filteredFlights = flightIdParam
-        ? causal.flights.filter((flight) => flight.id === flightIdParam)
-        : causal.flights;
       json(response, 200, {
-        ...causal,
-        flights: filteredFlights,
-        totalMatched: flightIdParam ? filteredFlights.length : causal.totalMatched,
+        ...queryFlightsByOrigin(
+          {
+            knownInvocations,
+            flights,
+            flightForInvocation: (invocationId) => runtime.flightForInvocation(invocationId),
+          },
+          { requesterSessionId, traceId, originFlightId, flightId: flightIdParam, state: stateFilter, limit },
+        ),
         stateFiltered: Boolean(stateFilter),
         flightIdFiltered: Boolean(flightIdParam),
       });
@@ -5519,9 +5513,14 @@ export function createBrokerHttpRouter(
     }
     json(response, 200, {
       flights: Object.values(flights).filter(
-        (flight) => ACTIVE_FLIGHT_LIST_STATES.has(flight.state) && (!stateFilter || flight.state === stateFilter),
+        (flight) => (
+          ACTIVE_FLIGHT_LIST_STATES.has(flight.state)
+          && (!flightIdParam || flight.id === flightIdParam)
+          && (!stateFilter || flight.state === stateFilter)
+        ),
       ),
       stateFiltered: Boolean(stateFilter),
+      flightIdFiltered: Boolean(flightIdParam),
     });
     return;
   }

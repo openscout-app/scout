@@ -2284,5 +2284,122 @@ describe("providers and scout_query MCP tools", () => {
     } finally {
       unifiedBroker.stop(true);
     }
+
+    // 10. Pre-flightIdFiltered exact broker compatibility (ownership: "exact" without flightIdFiltered: true):
+    // recovers flights within 200 via bounded session-scoped compat read and fails closed beyond 200.
+    const sortedMany = Object.values(manyFlights)
+      .filter((f: any) => f.metadata?.requesterSessionId === "sess-a")
+      .sort((a: any, b: any) => b.startedAt - a.startedAt);
+    const prevGenHarness = await connectTestServer({
+      profile: "lean",
+      sessionId: "sess-a",
+      agentEnv: "caller-a",
+      senderId: "caller-a",
+      listFlightsImpl: async (filter) => {
+        // Simulates a PR #634 broker that supports ownership=exact but ignores flightId.
+        const lim = filter?.limit ?? 50;
+        return {
+          ownership: "exact",
+          totalMatched: sortedMany.length,
+          flights: sortedMany.slice(0, lim),
+        };
+      },
+    });
+    try {
+      const within200 = await prevGenHarness.client.callTool({
+        name: "scout_query",
+        arguments: { code: `return await scout.flights({ flightId: "flt-seq-208" });` },
+      });
+      expect(within200.isError).not.toBe(true);
+      expect((within200.structuredContent as { value: any }).value.flights.map((f: any) => f.id)).toEqual(["flt-seq-208"]);
+
+      const beyond200 = await prevGenHarness.client.callTool({
+        name: "scout_query",
+        arguments: { code: `return await scout.flights({ flightId: "flt-seq-0" });` },
+      });
+      expect(beyond200.isError).toBe(true);
+      expect(beyond200.structuredContent).toMatchObject({
+        ok: false,
+        operation: "flights",
+        retryable: false,
+      });
+    } finally {
+      await prevGenHarness.close();
+    }
+
+    // 11. Legacy 404 /v1/brief fallback MUST abort every stalled broker fetch on brief cleanup.
+    let startedSlowRequests = 0;
+    let abortedSlowRequests = 0;
+    let completedSlowRequests = 0;
+    const slowLegacyBroker = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch(req) {
+        const u = new URL(req.url);
+        if (u.pathname === "/v1/brief") {
+          return Response.json({ error: "not_found" }, { status: 404 });
+        }
+        startedSlowRequests += 1;
+        return new Promise<Response>((resolveResponse) => {
+          const timer = setTimeout(() => {
+            completedSlowRequests += 1;
+            resolveResponse(Response.json({ ok: true, flights: [], ownership: "exact" }));
+          }, 800);
+          req.signal.addEventListener("abort", () => {
+            clearTimeout(timer);
+            abortedSlowRequests += 1;
+            resolveResponse(new Response(null, { status: 499 }));
+          }, { once: true });
+        });
+      },
+    });
+    const slowLegacyUrl = slowLegacyBroker.url.toString().replace(/\/$/, "");
+    try {
+      const slowServer = createScoutMcpServer({
+        defaultCurrentDirectory: repoDir,
+        profile: resolveLocalMcpProfile("lean"),
+        env: {
+          PATH: process.env.PATH,
+          HOME: repoDir,
+          OPENSCOUT_HOME: join(repoDir, ".openscout"),
+          OPENSCOUT_SESSION_ID: "sess-a",
+          OPENSCOUT_AGENT: "caller-a",
+          OPENSCOUT_BROKER_URL: slowLegacyUrl,
+          OPENSCOUT_BROKER_SOCKET_PATH: "/nonexistent/scout-slow-legacy.sock",
+        },
+        dependencies: {
+          resolveBrokerUrl: () => slowLegacyUrl,
+          resolveSenderId: async () => "caller-a",
+          readProviderUsage: async () => makeUsageReport(64, 88),
+          providerQuotaWatchStorePath: makeWatchStorePath(),
+          providerExecutionIdentity: { sessionId: "sess-a", harness: "claude", providerId: "claude" },
+          providerNow: () => NOW,
+        },
+      });
+      const slowClient = new Client({ name: "slow-legacy-abort-check", version: "1.0.0" });
+      const [ct, st] = InMemoryTransport.createLinkedPair();
+      await slowServer.connect(st);
+      await slowClient.connect(ct);
+      try {
+        const t0 = performance.now();
+        const res = await slowClient.callTool({ name: "scout_query", arguments: { timeoutMs: 80 } });
+        expect(performance.now() - t0).toBeLessThan(350);
+        const brief = res.structuredContent as Record<string, any>;
+        expect(brief.coverage.status).toBe("partial");
+        // Wait briefly for all server-side TCP abort listeners to fire, well before the 800ms completion timer.
+        const pollUntil = performance.now() + 250;
+        while (abortedSlowRequests < startedSlowRequests && performance.now() < pollUntil) {
+          await new Promise((r) => setTimeout(r, 15));
+        }
+        expect(startedSlowRequests).toBeGreaterThanOrEqual(4);
+        expect(abortedSlowRequests).toBe(startedSlowRequests);
+        expect(completedSlowRequests).toBe(0);
+      } finally {
+        await slowClient.close();
+        await slowServer.close();
+      }
+    } finally {
+      slowLegacyBroker.stop(true);
+    }
   });
 });
