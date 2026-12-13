@@ -4,7 +4,9 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import type { BoardCard, BoardListResponse, BoardRead, BoardReadQuery, WorkClaimConflict, WorkClaimRequest } from "@openscout/protocol";
 import { readBoardForTool, registerBoardTools, type BoardToolDeps } from "./board-tools.ts";
+import { describeLocalMcpProfile } from "./local-tool-profile.ts";
 import { registerScoutMcpApps, SCOUT_BOARD_APP_URI } from "./mcp-apps.ts";
+import { createScoutMcpServer } from "./scout-mcp.ts";
 
 const card: BoardCard = {
   workId: "work-1", column: "doing", revision: 2, reviewPending: false, next: ["review"],
@@ -139,4 +141,64 @@ test("the board page refreshes through an app-only snapshot that returns the sam
     const result = await client.callTool({ name: "scout_board_snapshot", arguments: { boardId: "delivery" } });
     expect(result.structuredContent).toMatchObject({ board: { id: "delivery" }, cards: [{ workId: "work-1", url: null }] });
   } finally { await client.close(); await server.close(); }
+});
+
+test("lean+tasks compositions expose scout_board_read, the board HTML resource, and app-only scout_board_snapshot refresh", async () => {
+  for (const profile of ["lean,tasks", "lean,apps,tasks", "lean,board,tasks"]) {
+    const env = { OPENSCOUT_MCP_PROFILE: profile, OPENSCOUT_WEB_ORIGIN: "http://127.0.0.1:43120" };
+    const server = createScoutMcpServer({
+      defaultCurrentDirectory: "/tmp",
+      env,
+      dependencies: {
+        resolveBrokerUrl: () => "http://127.0.0.1:43110",
+        readBoard: async (boardId) => ({ ...board, board: { ...board.board, id: boardId ?? board.board.id } }),
+      },
+    });
+    const client = new Client({ name: "test", version: "1" });
+    const [a, b] = InMemoryTransport.createLinkedPair();
+    await Promise.all([server.connect(a), client.connect(b)]);
+    try {
+      const listed = (await client.listTools()).tools;
+      const listedNames = listed.map(tool => tool.name).sort();
+      expect(listedNames).toEqual(describeLocalMcpProfile(profile, {}).tools);
+
+      const boardReadTool = listed.find(tool => tool.name === "scout_board_read");
+      expect((boardReadTool?._meta as { ui?: { resourceUri?: string } } | undefined)?.ui?.resourceUri).toBe(SCOUT_BOARD_APP_URI);
+
+      const snapshotTool = listed.find(tool => tool.name === "scout_board_snapshot");
+      expect(snapshotTool).toBeDefined();
+      expect((snapshotTool?._meta as { ui?: { visibility?: string[] } } | undefined)?.ui?.visibility).toEqual(["app"]);
+
+      const readResult = await client.callTool({ name: "scout_board_read", arguments: { boardId: "delivery" } });
+      expect(readResult.isError).not.toBe(true);
+      expect(readResult.structuredContent).toMatchObject({ board: { id: "delivery" }, cards: [{ workId: "work-1" }] });
+
+      const resource = await client.readResource({ uri: SCOUT_BOARD_APP_URI });
+      const html = (resource.contents[0] as { text?: string } | undefined)?.text ?? "";
+      expect(html).toContain("scout_board_snapshot");
+
+      const refreshResult = await client.callTool({ name: "scout_board_snapshot", arguments: { boardId: "delivery" } });
+      expect(refreshResult.isError).not.toBe(true);
+      expect(refreshResult.structuredContent).toMatchObject({ board: { id: "delivery" }, cards: [{ workId: "work-1" }] });
+    } finally {
+      await client.close();
+      await server.close();
+    }
+  }
+
+  // Standalone lean remains strictly five tools without board tools.
+  const leanServer = createScoutMcpServer({
+    defaultCurrentDirectory: "/tmp",
+    env: { OPENSCOUT_MCP_PROFILE: "lean" },
+  });
+  const leanClient = new Client({ name: "test", version: "1" });
+  const [a, b] = InMemoryTransport.createLinkedPair();
+  await Promise.all([leanServer.connect(a), leanClient.connect(b)]);
+  try {
+    const leanNames = (await leanClient.listTools()).tools.map(tool => tool.name).sort();
+    expect(leanNames).toEqual(["ask", "invocations_wait", "reply", "scout_query", "show"]);
+  } finally {
+    await leanClient.close();
+    await leanServer.close();
+  }
 });

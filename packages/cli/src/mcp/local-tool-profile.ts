@@ -116,6 +116,16 @@ export const LOCAL_MCP_TOOL_GROUPS = {
   ],
 } as const;
 
+// App-only supporting tools required by optional groups whose model-facing
+// tools open an inline Scout MCP App. Kept separate from LOCAL_MCP_TOOL_GROUPS
+// so default/group/full partitioning stays duplicate-free (default and
+// coordination already include all SCOUT_MCP_APP_BACKING_TOOLS).
+const LOCAL_MCP_GROUP_APP_BACKING_TOOLS: Partial<
+  Record<keyof typeof LOCAL_MCP_TOOL_GROUPS, readonly string[]>
+> = {
+  tasks: ["scout_board_snapshot"],
+};
+
 export type LocalMcpProfile = {
   name: string;
   includes: (tool: string) => boolean;
@@ -215,7 +225,9 @@ export function resolveLocalMcpProfile(value = "default"): LocalMcpProfile {
   }
 
   for (const name of optionalGroups) {
-    for (const tool of LOCAL_MCP_TOOL_GROUPS[name as keyof typeof LOCAL_MCP_TOOL_GROUPS]) tools.add(tool);
+    const groupKey = name as keyof typeof LOCAL_MCP_TOOL_GROUPS;
+    for (const tool of LOCAL_MCP_TOOL_GROUPS[groupKey]) tools.add(tool);
+    for (const backingTool of LOCAL_MCP_GROUP_APP_BACKING_TOOLS[groupKey] ?? []) tools.add(backingTool);
   }
 
   const includes = (tool: string) => tools.has(tool);
