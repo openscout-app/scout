@@ -222,6 +222,60 @@ export function projectFlightRecord(flight: FlightRecord): FlightRecord {
   return { ...rest, ...(waitingOn ? { waitingOn } : {}), ...(sessionId ? { sessionId } : {}) };
 }
 
+export interface FlightBriefSummary {
+  id: string;
+  invocationId: string;
+  requesterId: string;
+  targetAgentId: string;
+  state: string;
+  startedAt: number | null;
+  completedAt: number | null;
+  labels: string[];
+  waitingOnKind: string | null;
+}
+
+/**
+ * Canonical compact flight projection shared by runtime `/v1/brief` and MCP
+ * `scout_query` so both surfaces derive `waitingOnKind` and `labels` identically.
+ */
+export function projectFlightBriefSummary(
+  flight: Pick<FlightRecord, "id" | "invocationId" | "requesterId" | "targetAgentId"> & {
+    state: string;
+    startedAt?: number;
+    completedAt?: number;
+    labels?: readonly string[];
+    waitingOn?: FlightRecord["waitingOn"];
+    metadata?: Record<string, unknown>;
+  },
+): FlightBriefSummary {
+  const projected = projectFlightRecord(flight as FlightRecord);
+  const metadata = projected.metadata && typeof projected.metadata === "object"
+    ? (projected.metadata as Record<string, unknown>)
+    : undefined;
+  const topLevelLabels = Array.isArray((projected as { labels?: unknown }).labels)
+    ? ((projected as { labels?: unknown[] }).labels ?? [])
+    : Array.isArray(flight.labels)
+      ? flight.labels
+      : [];
+  const metaLabels = Array.isArray(metadata?.labels) ? metadata.labels : [];
+  const rawLabels = topLevelLabels.length > 0 ? topLevelLabels : metaLabels;
+  const labels = rawLabels.filter((entry): entry is string => typeof entry === "string" && entry.length > 0);
+  const waitingOnKind = typeof projected.waitingOn?.kind === "string"
+    ? projected.waitingOn.kind
+    : null;
+  return {
+    id: projected.id,
+    invocationId: projected.invocationId,
+    requesterId: projected.requesterId,
+    targetAgentId: projected.targetAgentId,
+    state: projected.state,
+    startedAt: typeof projected.startedAt === "number" ? projected.startedAt : null,
+    completedAt: typeof projected.completedAt === "number" ? projected.completedAt : null,
+    labels,
+    waitingOnKind,
+  };
+}
+
 /**
  * One concrete harness session used while executing a flight. Flights are the
  * stable coordination handle; sessions are ephemeral execution resources and

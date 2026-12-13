@@ -1502,8 +1502,8 @@ describe("providers and scout_query MCP tools", () => {
     }
   });
 
-  test("scout_query flights forwards state filter, reports truncated when older backend truncates, and reports agent provenance on fallback", async () => {
-    const seenFilters: Array<{ requesterSessionId?: string; requesterId?: string; state?: string; limit?: number }> = [];
+  test("scout_query flights forwards state filter, reports truncated when older backend truncates, and never widens session flightId lookup to agent scope", async () => {
+    const seenFilters: Array<{ requesterSessionId?: string; requesterId?: string; flightId?: string; state?: string; limit?: number }> = [];
     const harness = await connectTestServer({
       profile: "query",
       sessionId: "sess-caller-1",
@@ -1527,7 +1527,7 @@ describe("providers and scout_query MCP tools", () => {
             ],
           };
         }
-        // Session-scoped list misses `flt-agent-only` so exact flightId lookup falls back to agent scope.
+        // Session-scoped exact lookup misses `flt-agent-only` (owned by another session of the same agent).
         return { ownership: "exact", totalMatched: 0, flights: [] };
       },
       getFlightImpl: async (flightId) => {
@@ -1559,18 +1559,51 @@ describe("providers and scout_query MCP tools", () => {
       expect(res.isError).not.toBe(true);
       const val = (res.structuredContent as { value: any }).value;
 
-      // Backend received the state filter.
+      // Backend received both the state filter and exact flightId filter.
       expect(seenFilters.some((f) => f.state === "failed")).toBe(true);
+      expect(seenFilters.some((f) => f.flightId === "flt-agent-only" && f.limit === 1)).toBe(true);
       // Older backend ignored `state` on a truncated page -> truncated MUST stay true.
       expect(val.filtered.flights).toEqual([]);
       expect(val.filtered.truncated).toBe(true);
 
-      // Exact flightId fallback resolved via agent ownership -> must report agent provenance, not session.
-      expect(val.exact.ownerScope).toBe("agent");
-      expect(val.exact.ownerId).toBe("agent-caller-1");
-      expect(val.exact.flights.map((f: any) => f.id)).toEqual(["flt-agent-only"]);
+      // Session-scoped flightId lookup MUST NOT silently widen to agent scope when session misses.
+      expect(val.exact.ownerScope).toBe("session");
+      expect(val.exact.ownerId).toBe("sess-caller-1");
+      expect(val.exact.flights).toEqual([]);
     } finally {
       await harness.close();
+    }
+
+    // Agent-only caller (no explicit sessionId) still resolves its own agent-scoped flightId cleanly.
+    const agentOnlyHarness = await connectTestServer({
+      profile: "query",
+      sessionId: null,
+      agentEnv: "agent-caller-1",
+      getFlightImpl: async (flightId) => (
+        flightId === "flt-agent-only"
+          ? {
+              id: "flt-agent-only",
+              invocationId: "inv-agent-only",
+              requesterId: "agent-caller-1",
+              targetAgentId: "worker-1",
+              state: "completed",
+              startedAt: 200,
+            }
+          : null
+      ),
+    });
+    try {
+      const res = await agentOnlyHarness.client.callTool({
+        name: "scout_query",
+        arguments: { code: `return await scout.flights({ flightId: "flt-agent-only" });` },
+      });
+      expect(res.isError).not.toBe(true);
+      const val = (res.structuredContent as { value: any }).value;
+      expect(val.ownerScope).toBe("agent");
+      expect(val.ownerId).toBe("agent-caller-1");
+      expect(val.flights.map((f: any) => f.id)).toEqual(["flt-agent-only"]);
+    } finally {
+      await agentOnlyHarness.close();
     }
   });
 
@@ -2103,6 +2136,153 @@ describe("providers and scout_query MCP tools", () => {
       } finally {
         await legacyHarness.close();
       }
+    }
+
+    // 9. Production zero-arg scout_query({}) consumes GET /v1/brief in ONE round trip, runs whoami in parallel
+    // (slow sender never starves broker sections), finds exact flightId beyond 200-item pagination without
+    // widening scope, and projects waitingOnKind + metadata.labels identically to runtime /v1/brief.
+    const manyFlights: Record<string, any> = {};
+    for (let i = 0; i < 210; i += 1) {
+      manyFlights[`flt-seq-${i}`] = {
+        id: `flt-seq-${i}`,
+        invocationId: `inv-seq-${i}`,
+        requesterId: "caller-a",
+        targetAgentId: "codex-reviewer",
+        state: i === 0 ? "waiting" : "running",
+        startedAt: 1_000 + i,
+        metadata: {
+          requesterSessionId: "sess-a",
+          labels: i === 0 ? ["from-meta"] : [],
+          waitingOn: i === 0
+            ? { kind: "review", summary: "Need OK", since: 1_000 }
+            : { kind: "review", summary: "STALE ON RUNNING", since: 900 },
+        },
+      };
+    }
+    manyFlights["flt-same-agent-other-sess"] = {
+      id: "flt-same-agent-other-sess",
+      invocationId: "inv-other-sess",
+      requesterId: "caller-a",
+      targetAgentId: "codex-reviewer",
+      state: "running",
+      startedAt: 9_999,
+      metadata: { requesterSessionId: "sess-b" },
+    };
+
+    const seenUnifiedPaths: string[] = [];
+    const unifiedRouter = createBrokerHttpRouter({
+      host: "127.0.0.1",
+      port: 43110,
+      nodeId: "node-local",
+      brokerService: {
+        readNode: async () => ({ id: "node-local", meshId: "m", name: "local", hostName: "local", brokerUrl: "http://127.0.0.1:43110", capabilities: [], registeredAt: 1, lastSeenAt: 1 }),
+        readSnapshot: async () => ({ nodes: {}, actors: {}, agents: {}, endpoints: {}, conversations: {}, messages: {}, flights: manyFlights, collaborationRecords: {} }),
+      } as never,
+      runtime: {
+        peek: () => ({ endpoints: {}, flights: manyFlights }),
+        snapshot: () => ({ nodes: {}, conversations: {} }),
+        recentEvents: () => [],
+        collaborationRecord: () => undefined,
+        flightForInvocation: (invId: string) => Object.values(manyFlights).find((f: any) => f.invocationId === invId),
+        upsertAgentIdentity: () => {},
+        upsertEndpoint: () => {},
+      },
+      knownInvocations: new Map(),
+      readObservedSessionCache: () => ({ scannedAt: 1, transcripts: [], processes: [], sources: [] } as never),
+    } as never);
+
+    const unifiedBroker = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      async fetch(req) {
+        const u = new URL(req.url);
+        seenUnifiedPaths.push(`${u.pathname}${u.search}`);
+        let status = 200;
+        let rawBody = "";
+        await unifiedRouter(
+          {
+            method: req.method,
+            url: `${u.pathname}${u.search}`,
+            headers: {},
+            transportContext: { transport: "local" },
+          } as never,
+          {
+            writeHead(code: number) { status = code; },
+            end(chunk?: string) { rawBody = chunk ?? ""; },
+          } as never,
+        );
+        return new Response(rawBody, { status, headers: { "content-type": "application/json" } });
+      },
+    });
+    const unifiedBrokerUrl = unifiedBroker.url.toString().replace(/\/$/, "");
+    try {
+      const unifiedServer = createScoutMcpServer({
+        defaultCurrentDirectory: repoDir,
+        profile: resolveLocalMcpProfile("lean"),
+        env: {
+          PATH: process.env.PATH,
+          OPENSCOUT_SESSION_ID: "sess-a",
+          OPENSCOUT_AGENT: "caller-a",
+          OPENSCOUT_BROKER_SOCKET_PATH: "/nonexistent/scout-unified-test.sock",
+        },
+        dependencies: {
+          resolveBrokerUrl: () => unifiedBrokerUrl,
+          resolveSenderId: async () => {
+            // Slow sender lookup MUST NOT starve /v1/brief sections!
+            await new Promise((r) => setTimeout(r, 150));
+            return "caller-a";
+          },
+          readProviderUsage: async () => makeUsageReport(64, 88),
+          providerQuotaWatchStorePath: makeWatchStorePath(),
+          providerExecutionIdentity: { sessionId: "sess-a", harness: "claude", providerId: "claude" },
+          providerNow: () => NOW,
+        },
+      });
+      const unifiedClient = new Client({ name: "unified-brief-check", version: "1.0.0" });
+      const [ct, st] = InMemoryTransport.createLinkedPair();
+      await unifiedServer.connect(st);
+      await unifiedClient.connect(ct);
+      try {
+        // 9a. Tight 80ms budget: whoami times out at 150ms, yet /v1/brief agents/sessions/flights still succeed in ONE request!
+        const res = await unifiedClient.callTool({ name: "scout_query", arguments: { timeoutMs: 80 } });
+        const brief = res.structuredContent as Record<string, any>;
+        expect(seenUnifiedPaths.filter((p) => p.startsWith("/v1/brief"))).toHaveLength(1);
+        expect(seenUnifiedPaths.some((p) => p.startsWith("/v1/snapshot"))).toBe(false);
+        expect(brief.coverage.sections.whoami).toBe("timed_out");
+        expect(brief.coverage.sections.flights).toBe("ok");
+        expect(brief.coverage.sections.agents).toBe("ok");
+        expect(brief.coverage.sections.sessions).toBe("ok");
+        // Stale metadata.waitingOn on running flights MUST be projected to null!
+        expect(brief.flights.flights[0].waitingOnKind).toBeNull();
+
+        // 9b. Exact flightId beyond 200-item pagination returns oldest flight (`flt-seq-0`) with waitingOnKind="approval" + metadata labels,
+        // while another session's flight under the SAME agent (`flt-same-agent-other-sess`) returns empty!
+        const lookupRes = await unifiedClient.callTool({
+          name: "scout_query",
+          arguments: {
+            code: `
+              const oldest = await scout.flights({ flightId: "flt-seq-0" });
+              const foreignSameAgent = await scout.flights({ flightId: "flt-same-agent-other-sess" });
+              return { oldest, foreignSameAgent };
+            `,
+          },
+        });
+        expect(lookupRes.isError).not.toBe(true);
+        const lookupVal = (lookupRes.structuredContent as { value: any }).value;
+        expect(lookupVal.oldest.flights).toHaveLength(1);
+        expect(lookupVal.oldest.flights[0]).toMatchObject({
+          id: "flt-seq-0",
+          waitingOnKind: "review",
+          labels: ["from-meta"],
+        });
+        expect(lookupVal.foreignSameAgent.flights).toEqual([]);
+        expect(lookupVal.foreignSameAgent.ownerScope).toBe("session");
+      } finally {
+        await unifiedClient.close();
+        await unifiedServer.close();
+      }
+    } finally {
+      unifiedBroker.stop(true);
     }
   });
 });

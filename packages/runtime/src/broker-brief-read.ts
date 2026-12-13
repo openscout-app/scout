@@ -9,7 +9,7 @@ import type {
   ObservedSessionRadar,
   ProviderQuotaRead,
 } from "@openscout/protocol";
-import { projectFlightRecord } from "@openscout/protocol";
+import { projectFlightBriefSummary } from "@openscout/protocol";
 import { readProviderQuotas } from "./broker-provider-quota-read.js";
 
 export const BROKER_BRIEF_SCHEMA = "scout.brief/v1" as const;
@@ -350,32 +350,7 @@ function flightOriginatingSessionId(
 }
 
 function projectBriefFlight(flight: FlightRecord): BrokerBriefFlightItem {
-  const projected = projectFlightRecord(flight);
-  const metadata = projected.metadata && typeof projected.metadata === "object"
-    ? (projected.metadata as Record<string, unknown>)
-    : undefined;
-  const topLevelLabels = Array.isArray((projected as { labels?: unknown }).labels)
-    ? ((projected as { labels?: unknown[] }).labels ?? [])
-    : Array.isArray((flight as { labels?: unknown }).labels)
-      ? ((flight as { labels?: unknown[] }).labels ?? [])
-      : [];
-  const metaLabels = Array.isArray(metadata?.labels) ? metadata.labels : [];
-  const rawLabels = topLevelLabels.length > 0 ? topLevelLabels : metaLabels;
-  const labels = rawLabels.filter((entry): entry is string => typeof entry === "string" && entry.length > 0);
-  const waitingOnKind = typeof projected.waitingOn?.kind === "string"
-    ? projected.waitingOn.kind
-    : null;
-  return {
-    id: projected.id,
-    invocationId: projected.invocationId,
-    requesterId: projected.requesterId,
-    targetAgentId: projected.targetAgentId,
-    state: projected.state,
-    startedAt: typeof projected.startedAt === "number" ? projected.startedAt : null,
-    completedAt: typeof projected.completedAt === "number" ? projected.completedAt : null,
-    labels,
-    waitingOnKind,
-  };
+  return projectFlightBriefSummary(flight);
 }
 
 export function queryExactOwnedFlights(
@@ -386,18 +361,23 @@ export function queryExactOwnedFlights(
   filter: {
     requesterSessionId?: string;
     requesterId?: string;
+    flightId?: string;
     state?: string;
     limit?: number;
   },
 ): { flights: FlightRecord[]; totalMatched: number } {
   const requesterSessionId = filter.requesterSessionId?.trim() || undefined;
   const requesterId = filter.requesterId?.trim() || undefined;
+  const flightId = filter.flightId?.trim() || undefined;
   if (!requesterSessionId && !requesterId) {
     return { flights: [], totalMatched: 0 };
   }
   const limit = Math.max(1, Math.min(200, filter.limit ?? 50));
   const matched = Object.values(deps.flights)
     .filter((flight) => {
+      if (flightId && flight.id !== flightId) {
+        return false;
+      }
       if (filter.state && flight.state !== filter.state) {
         return false;
       }

@@ -393,5 +393,18 @@ describe("createBrokerBriefRead", () => {
     const validExact = await invokeUrl("/v1/flights?requesterSessionId=sess-a&ownership=exact");
     expect(validExact.status).toBe(200);
     expect(validExact.body.ownership).toBe("exact");
+
+    const dupFlightId = await invokeUrl("/v1/flights?requesterSessionId=sess-a&ownership=exact&flightId=a&flightId=b");
+    expect(dupFlightId.status).toBe(400);
+    expect(dupFlightId.body.error).toBe("invalid_flight_id");
+
+    const blankFlightId = await invokeUrl("/v1/flights?requesterSessionId=sess-a&ownership=exact&flightId=%20");
+    expect(blankFlightId.status).toBe(400);
+    expect(blankFlightId.body.error).toBe("invalid_flight_id");
+
+    const validFlightId = await invokeUrl("/v1/flights?requesterSessionId=sess-a&ownership=exact&flightId=flt-missing&limit=1");
+    expect(validFlightId.status).toBe(200);
+    expect(validFlightId.body.flightIdFiltered).toBe(true);
+    expect(validFlightId.body.flights).toEqual([]);
   });
 });

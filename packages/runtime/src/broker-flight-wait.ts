@@ -115,13 +115,17 @@ export type WaitForBrokerFlightOptions<
   onUpdate?: (flight: TFlight, detail: string) => void;
 };
 
-async function readBrokerJson<T>(
+export async function readBrokerJson<T>(
   baseUrl: string,
   path: string,
   signal?: AbortSignal,
 ): Promise<T> {
   signal?.throwIfAborted();
-  const direct = await maybeReadJsonFromActiveScoutBrokerService<T>(baseUrl, path);
+  const direct = await raceWithSignal(
+    maybeReadJsonFromActiveScoutBrokerService<T>(baseUrl, path),
+    signal,
+  );
+  signal?.throwIfAborted();
   if (direct.handled) {
     return direct.value;
   }

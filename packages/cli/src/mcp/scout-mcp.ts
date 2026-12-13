@@ -15,8 +15,8 @@ import {
 import { isRemoteA2AUrl } from "../lib/core/a2a/outbound.ts";
 import { claimedSessionHarness, claimedSessionId, directoryAgentSenderId, isOperatorSenderId } from "../lib/core/broker/sender.js";
 import { createHash, randomUUID } from "node:crypto";
-import { parseRosterAddress, REPLY_POINTS_CAPABILITY, REPLY_POINT_LIMITS, REPLY_POINT_STANCES, resolveRuntimeProfileFromTo, validateTaskAsk, validateTaskReply, WORK_PLAN_MODES, type AgentRosterTag, type ScoutTaskReply, type WorkPlanSpec, type WorkRunSummary, type WorkStartResponse } from "@openscout/protocol";
-import { formatScoutBrokerUnreachableMessage, requestScoutBrokerJson } from "@openscout/runtime/client";
+import { parseRosterAddress, projectFlightBriefSummary, REPLY_POINTS_CAPABILITY, REPLY_POINT_LIMITS, REPLY_POINT_STANCES, resolveRuntimeProfileFromTo, validateTaskAsk, validateTaskReply, WORK_PLAN_MODES, type AgentRosterTag, type ScoutTaskReply, type WorkPlanSpec, type WorkRunSummary, type WorkStartResponse } from "@openscout/protocol";
+import { formatScoutBrokerUnreachableMessage, requestScoutBrokerJson, ScoutBrokerHttpError, type BrokerBriefPayload } from "@openscout/runtime/client";
 import { resolveBrokerSocketPathForBaseUrl } from "@openscout/runtime/daemon";
 import { readTaskImage } from "../cli/task-image.ts";
 import { prepareDecision, readDecisionFile } from "../cli/decision-file.ts";
@@ -828,8 +828,22 @@ type ScoutMcpDependencies = {
   ) => Promise<WorkStartResponse>;
   listFlights?: (
     baseUrl: string,
-    filter?: { requesterSessionId?: string; requesterId?: string; state?: string; limit?: number; ownership?: "exact" | "causal" },
-  ) => Promise<{ flights: ScoutFlightRecord[]; totalMatched?: number; stateFiltered?: boolean; ownership?: "exact" | "causal" }>;
+    filter?: {
+      requesterSessionId?: string;
+      requesterId?: string;
+      flightId?: string;
+      state?: string;
+      limit?: number;
+      ownership?: "exact" | "causal";
+      signal?: AbortSignal;
+    },
+  ) => Promise<{
+    flights: ScoutFlightRecord[];
+    totalMatched?: number;
+    stateFiltered?: boolean;
+    flightIdFiltered?: boolean;
+    ownership?: "exact" | "causal";
+  }>;
   readProviderUsage?: (options: { refresh?: boolean }) => Promise<ProviderUsageReport>;
   providerQuotaWatchStorePath?: string;
   providerExecutionIdentity?: ProviderExecutionIdentity;
@@ -8273,7 +8287,8 @@ export function createScoutMcpServer(options: {
     brokerUrl: string;
     explicitAgentId: string | null;
     explicitSessionId: string | null;
-    resolvedSenderId: string;
+    resolveSenderId: () => Promise<string>;
+    signal?: AbortSignal;
   };
 
   function resolveExplicitQueryAgentId(sourceEnv: NodeJS.ProcessEnv): string | null {
@@ -8293,7 +8308,8 @@ export function createScoutMcpServer(options: {
       brokerUrl,
       explicitAgentId,
       explicitSessionId,
-      resolvedSenderId,
+      resolveSenderId,
+      signal,
     } = ctx;
     const readProviderUsageSnapshot = deps.readProviderUsage ?? ((readOpts: { refresh?: boolean }) =>
       readProviderUsage(
@@ -8317,10 +8333,13 @@ export function createScoutMcpServer(options: {
         execute: async () => {
           const { OPENSCOUT_AGENT: _agent, OPENSCOUT_MANAGED_AGENT: _managed, ...harnessEnv } = requestEnv;
           let detectedHost = detectCodingAgentHost(harnessEnv) ?? detectCodingAgentHost(requestEnv);
-          if ((!detectedHost || detectedHost.harness === "scout") && requestEnv.REX_BLOCK?.trim()) {
-            const rexHost = await detectRexBlockHarness(requestEnv).catch(() => null);
-            if (rexHost) detectedHost = rexHost;
-          }
+          const [resolvedSenderId, rexHost] = await Promise.all([
+            resolveSenderId(),
+            (!detectedHost || detectedHost.harness === "scout") && requestEnv.REX_BLOCK?.trim()
+              ? detectRexBlockHarness(requestEnv).catch(() => null)
+              : Promise.resolve(null),
+          ]);
+          if (rexHost) detectedHost = rexHost;
           return {
             brokerUrl,
             defaultSenderId: resolvedSenderId,
@@ -8439,12 +8458,19 @@ export function createScoutMcpServer(options: {
       const fetchScopedBrokerFlights = async (filter: {
         requesterSessionId?: string;
         requesterId?: string;
+        flightId?: string;
         state?: string;
         limit?: number;
         ownership?: "exact" | "causal";
-      }): Promise<{ flights: ScoutFlightRecord[]; totalMatched?: number; stateFiltered?: boolean; ownership?: "exact" | "causal" }> => {
+      }): Promise<{
+        flights: ScoutFlightRecord[];
+        totalMatched?: number;
+        stateFiltered?: boolean;
+        flightIdFiltered?: boolean;
+        ownership?: "exact" | "causal";
+      }> => {
         if (deps.listFlights) {
-          return deps.listFlights(brokerUrl, filter);
+          return deps.listFlights(brokerUrl, { ...filter, ...(signal ? { signal } : {}) });
         }
         const params = new URLSearchParams();
         if (filter.requesterSessionId) {
@@ -8452,6 +8478,9 @@ export function createScoutMcpServer(options: {
         }
         if (filter.requesterId) {
           params.set("requesterId", filter.requesterId);
+        }
+        if (filter.flightId) {
+          params.set("flightId", filter.flightId);
         }
         if (filter.ownership) {
           params.set("ownership", filter.ownership);
@@ -8464,16 +8493,20 @@ export function createScoutMcpServer(options: {
         }
         const query = params.toString();
         const path = query ? `/v1/flights?${query}` : "/v1/flights";
+        const effectiveSignal = signal
+          ? AbortSignal.any([signal, AbortSignal.timeout(10_000)])
+          : AbortSignal.timeout(10_000);
         const payload = await requestScoutBrokerJson<{
           flights?: ScoutFlightRecord[];
           totalMatched?: number;
           stateFiltered?: boolean;
+          flightIdFiltered?: boolean;
           ownership?: "exact" | "causal";
         }>(
           brokerUrl,
           path,
           {
-            signal: AbortSignal.timeout(10_000),
+            signal: effectiveSignal,
             socketPath: resolveBrokerSocketPathForBaseUrl(brokerUrl),
           },
         );
@@ -8482,6 +8515,7 @@ export function createScoutMcpServer(options: {
           flights,
           ...(typeof payload?.totalMatched === "number" ? { totalMatched: payload.totalMatched } : {}),
           ...(typeof payload?.stateFiltered === "boolean" ? { stateFiltered: payload.stateFiltered } : {}),
+          ...(typeof payload?.flightIdFiltered === "boolean" ? { flightIdFiltered: payload.flightIdFiltered } : {}),
           ...(payload?.ownership ? { ownership: payload.ownership } : {}),
         };
       };
@@ -8503,22 +8537,7 @@ export function createScoutMcpServer(options: {
             : explicitAgentId ? "agent" : "unavailable";
           const ownerId = explicitSessionId ?? explicitAgentId;
 
-          const projectFlight = (flight: ScoutFlightRecord) => {
-            const waitingOnRaw = isPlainObject(flight.metadata?.waitingOn)
-              ? (flight.metadata.waitingOn as Record<string, unknown>)
-              : null;
-            return {
-              id: flight.id,
-              invocationId: flight.invocationId,
-              requesterId: flight.requesterId,
-              targetAgentId: flight.targetAgentId,
-              state: flight.state,
-              startedAt: flight.startedAt ?? null,
-              completedAt: flight.completedAt ?? null,
-              labels: Array.isArray(flight.labels) ? [...flight.labels] : [],
-              waitingOnKind: typeof waitingOnRaw?.kind === "string" ? waitingOnRaw.kind : null,
-            };
-          };
+          const projectFlight = (flight: ScoutFlightRecord) => projectFlightBriefSummary(flight);
 
           if (ownerScope === "unavailable" || !ownerId) {
             return {
@@ -8532,13 +8551,20 @@ export function createScoutMcpServer(options: {
 
           if (opts?.flightId) {
             if (ownerScope === "session" && explicitSessionId) {
-              let sessionResult: { flights: ScoutFlightRecord[]; totalMatched?: number; ownership?: "exact" | "causal" };
+              let sessionResult: {
+                flights: ScoutFlightRecord[];
+                totalMatched?: number;
+                flightIdFiltered?: boolean;
+                ownership?: "exact" | "causal";
+              };
               try {
                 sessionResult = await fetchScopedBrokerFlights({
                   requesterSessionId: explicitSessionId,
                   ...(explicitAgentId ? { requesterId: explicitAgentId } : {}),
+                  flightId: opts.flightId,
                   ownership: "exact",
-                  limit: 200,
+                  ...(opts.state ? { state: opts.state } : {}),
+                  limit: 1,
                 });
               } catch (error) {
                 throw new ScoutQueryOperationError(
@@ -8555,22 +8581,19 @@ export function createScoutMcpServer(options: {
               const bySession = sessionResult.flights.find((f) => (
                 f.id === opts.flightId
                 && (!explicitAgentId || f.requesterId === explicitAgentId)
+                && (!opts.state || f.state === opts.state)
               ));
-              if (bySession) {
-                if (opts.state && bySession.state !== opts.state) {
-                  return { ownerId, ownerScope, totalMatched: 0, truncated: false, flights: [] };
-                }
-                return {
-                  ownerId,
-                  ownerScope,
-                  totalMatched: 1,
-                  truncated: false,
-                  flights: [projectFlight(bySession)],
-                };
-              }
-              if (!explicitAgentId) {
+              if (!bySession) {
+                // Never silently widen a session-scoped lookup to agent scope.
                 return { ownerId, ownerScope, totalMatched: 0, truncated: false, flights: [] };
               }
+              return {
+                ownerId,
+                ownerScope,
+                totalMatched: 1,
+                truncated: false,
+                flights: [projectFlight(bySession)],
+              };
             }
 
             let flight: ScoutFlightRecord | null;
@@ -8598,7 +8621,7 @@ export function createScoutMcpServer(options: {
           }
 
           const limit = opts?.limit ?? 20;
-          const pageLimit = 200;
+          const requestLimit = opts?.state ? 200 : Math.min(200, limit);
           let scopedResult: { flights: ScoutFlightRecord[]; totalMatched?: number; stateFiltered?: boolean; ownership?: "exact" | "causal" };
           try {
             if (ownerScope === "session" && explicitSessionId) {
@@ -8607,14 +8630,14 @@ export function createScoutMcpServer(options: {
                 ...(explicitAgentId ? { requesterId: explicitAgentId } : {}),
                 ownership: "exact",
                 ...(opts?.state ? { state: opts.state } : {}),
-                limit: pageLimit,
+                limit: requestLimit,
               });
             } else {
               scopedResult = await fetchScopedBrokerFlights({
                 requesterId: explicitAgentId!,
                 ownership: "exact",
                 ...(opts?.state ? { state: opts.state } : {}),
-                limit: pageLimit,
+                limit: requestLimit,
               });
             }
           } catch (error) {
@@ -8637,7 +8660,7 @@ export function createScoutMcpServer(options: {
             : scopedResult.flights.length;
           const backendTruncated = hasBackendTotal
             ? backendTotal > scopedResult.flights.length
-            : scopedResult.flights.length >= pageLimit;
+            : scopedResult.flights.length >= requestLimit;
           const ownedFlights = scopedResult.flights.filter((flight) => (
             (!explicitAgentId || flight.requesterId === explicitAgentId)
             && (!opts?.state || flight.state === opts.state)
@@ -8850,38 +8873,20 @@ export function createScoutMcpServer(options: {
       const briefBudgetMs = Math.max(50, Math.min(5_000, timeoutMs ?? 1_500));
       const briefDeadlineMono = startedMono + briefBudgetMs;
 
-      let resolvedSenderId: string;
-      let senderTimedOut = false;
-      if (hasDescribeParam) {
-        resolvedSenderId = explicitAgentId ?? "";
-      } else if (isBriefMode) {
-        const senderRemaining = Math.max(0, Math.floor(briefDeadlineMono - performance.now()));
-        if (senderRemaining <= 0) {
-          resolvedSenderId = explicitAgentId ?? "";
-          senderTimedOut = true;
-        } else {
-          const senderOutcome = await new Promise<{ timedOut: boolean; senderId: string }>((resolveSender) => {
-            let settled = false;
-            const done = (result: { timedOut: boolean; senderId: string }) => {
-              if (settled) return;
-              settled = true;
-              clearTimeout(timer);
-              resolveSender(result);
-            };
-            const timer = setTimeout(() => done({ timedOut: true, senderId: explicitAgentId ?? "" }), senderRemaining);
-            Promise.resolve()
-              .then(() => resolveMcpSenderId(deps, undefined, sessionCwd, requestEnv))
-              .then(
-                (id) => done({ timedOut: performance.now() > briefDeadlineMono, senderId: id }),
-                () => done({ timedOut: performance.now() > briefDeadlineMono, senderId: explicitAgentId ?? "" }),
-              );
-          });
-          resolvedSenderId = senderOutcome.senderId;
-          senderTimedOut = senderOutcome.timedOut;
+      let cachedSenderPromise: Promise<string> | undefined;
+      const resolveSenderLazy = (): Promise<string> => {
+        if (!cachedSenderPromise) {
+          cachedSenderPromise = hasDescribeParam
+            ? Promise.resolve(explicitAgentId ?? "")
+            : resolveMcpSenderId(deps, undefined, sessionCwd, requestEnv);
         }
-      } else {
-        resolvedSenderId = await resolveMcpSenderId(deps, undefined, sessionCwd, requestEnv);
-      }
+        return cachedSenderPromise;
+      };
+
+      const briefAbort = isBriefMode ? new AbortController() : undefined;
+      const briefAbortTimer = briefAbort
+        ? setTimeout(() => briefAbort.abort(new Error("Brief budget exceeded")), briefBudgetMs)
+        : undefined;
 
       const operations = buildScoutQueryOperations({
         sessionCwd,
@@ -8889,10 +8894,12 @@ export function createScoutMcpServer(options: {
         brokerUrl,
         explicitAgentId,
         explicitSessionId,
-        resolvedSenderId,
+        resolveSenderId: resolveSenderLazy,
+        ...(briefAbort ? { signal: briefAbort.signal } : {}),
       });
 
       if (hasDescribeParam) {
+        if (briefAbortTimer) clearTimeout(briefAbortTimer);
         const api = describeScoutQueryApi(describe, operations);
         return {
           content: createPlainTextContent(api),
@@ -8909,106 +8916,205 @@ export function createScoutMcpServer(options: {
 
       // Zero-arg `scout_query({})`: cooperatively budgeted, local-only brief strictly scoped
       // to the active profile's read grants (zero JS output tokens, zero `next` field).
+      // Consumes runtime GET /v1/brief in one round trip when available (falling back cleanly
+      // to grant-scoped parallel ops on legacy brokers or injected per-section test mocks),
+      // while running `whoami` and `providers` in parallel with zero serial sender stall.
       if (isBriefMode) {
-        const opById = new Map(operations.map((op) => [op.id, op]));
+        try {
+          const opById = new Map(operations.map((op) => [op.id, op]));
 
-        type BriefOutcome =
-          | { status: "ok"; value: unknown }
-          | { status: "timed_out" }
-          | { status: "unavailable" };
+          type BriefOutcome =
+            | { status: "ok"; value: unknown }
+            | { status: "timed_out" }
+            | { status: "unavailable" };
 
-        const runSection = (opId: string, arg?: unknown): Promise<BriefOutcome> => {
-          const op = opById.get(opId);
-          if (!op) {
-            return Promise.resolve({ status: "unavailable" });
-          }
-          const remaining = Math.floor(briefDeadlineMono - performance.now());
-          if (remaining <= 0) {
-            return Promise.resolve({ status: "timed_out" });
-          }
-          return new Promise<BriefOutcome>((resolveSection) => {
-            let settled = false;
-            const done = (outcome: BriefOutcome) => {
-              if (settled) return;
-              settled = true;
-              clearTimeout(timer);
-              resolveSection(outcome);
-            };
-            const timer = setTimeout(() => done({ status: "timed_out" }), remaining);
-            Promise.resolve()
-              .then(() => op.execute(arg))
-              .then(
-                (value) => {
+          const runSection = (opId: string, arg?: unknown): Promise<BriefOutcome> => {
+            const op = opById.get(opId);
+            if (!op) {
+              return Promise.resolve({ status: "unavailable" });
+            }
+            const remaining = Math.floor(briefDeadlineMono - performance.now());
+            if (remaining <= 0) {
+              return Promise.resolve({ status: "timed_out" });
+            }
+            return new Promise<BriefOutcome>((resolveSection) => {
+              let settled = false;
+              const done = (outcome: BriefOutcome) => {
+                if (settled) return;
+                settled = true;
+                clearTimeout(timer);
+                resolveSection(outcome);
+              };
+              const timer = setTimeout(() => done({ status: "timed_out" }), remaining);
+              Promise.resolve()
+                .then(() => op.execute(arg))
+                .then(
+                  (value) => {
+                    if (performance.now() > briefDeadlineMono) {
+                      done({ status: "timed_out" });
+                      return;
+                    }
+                    done({ status: "ok", value });
+                  },
+                  () => {
+                    if (briefAbort?.signal.aborted || performance.now() > briefDeadlineMono) {
+                      done({ status: "timed_out" });
+                      return;
+                    }
+                    done({ status: "unavailable" });
+                  },
+                );
+            });
+          };
+
+          const hasCustomBrokerSectionDeps = Boolean(
+            options.dependencies?.searchAgents
+            || options.dependencies?.readSessionRadar
+            || options.dependencies?.listFlights,
+          );
+          const brokerSectionDefs: Array<{ key: "agents" | "sessions" | "flights"; opId: string; arg: unknown }> = [];
+          if (opById.has("agents")) brokerSectionDefs.push({ key: "agents", opId: "agents", arg: { limit: 12 } });
+          if (opById.has("sessions")) brokerSectionDefs.push({ key: "sessions", opId: "sessions", arg: { limit: 8 } });
+          if (opById.has("flights")) brokerSectionDefs.push({ key: "flights", opId: "flights", arg: { limit: 10 } });
+
+          const runBrokerSections = async (): Promise<Array<{ key: "agents" | "sessions" | "flights"; outcome: BriefOutcome }>> => {
+            if (brokerSectionDefs.length === 0) return [];
+            if (!hasCustomBrokerSectionDeps) {
+              const remaining = Math.max(50, Math.min(5_000, Math.floor(briefDeadlineMono - performance.now())));
+              const params = new URLSearchParams();
+              params.set("budgetMs", String(remaining));
+              params.set("agentLimit", "12");
+              params.set("sessionLimit", "8");
+              params.set("flightLimit", "10");
+              if (opById.has("flights")) {
+                if (explicitSessionId) params.set("requesterSessionId", explicitSessionId);
+                if (explicitAgentId) params.set("requesterId", explicitAgentId);
+              }
+              try {
+                const brokerBrief = await requestScoutBrokerJson<BrokerBriefPayload>(
+                  brokerUrl,
+                  `/v1/brief?${params.toString()}`,
+                  {
+                    signal: briefAbort!.signal,
+                    socketPath: resolveBrokerSocketPathForBaseUrl(brokerUrl),
+                  },
+                );
+                if (brokerBrief && brokerBrief.schema === "scout.brief/v1") {
                   if (performance.now() > briefDeadlineMono) {
-                    done({ status: "timed_out" });
-                    return;
+                    return brokerSectionDefs.map((def) => ({ key: def.key, outcome: { status: "timed_out" } }));
                   }
-                  done({ status: "ok", value });
-                },
-                () => {
-                  if (performance.now() > briefDeadlineMono) {
-                    done({ status: "timed_out" });
-                    return;
-                  }
-                  done({ status: "unavailable" });
-                },
-              );
-          });
-        };
+                  return brokerSectionDefs.map((def) => {
+                    const secStatus = brokerBrief.coverage?.sections?.[def.key] ?? "unavailable";
+                    if (secStatus !== "ok") {
+                      return { key: def.key, outcome: { status: secStatus } };
+                    }
+                    if (def.key === "agents") {
+                      const candidates = (brokerBrief.agents?.candidates ?? []).map((c) => ({
+                        agentId: c.agentId,
+                        label: c.displayName,
+                        displayName: c.displayName,
+                        handle: c.handle,
+                        selector: c.selector,
+                        state: c.state,
+                        registrationKind: "broker",
+                        routable: c.routable,
+                        harness: c.harness,
+                        model: c.model,
+                        workspace: c.workspace,
+                        node: c.node,
+                      }));
+                      return {
+                        key: "agents",
+                        outcome: { status: "ok", value: { candidates, total: brokerBrief.agents?.totalMatched ?? candidates.length } },
+                      };
+                    }
+                    if (def.key === "sessions") {
+                      return { key: "sessions", outcome: { status: "ok", value: brokerBrief.sessions } };
+                    }
+                    return { key: "flights", outcome: { status: "ok", value: brokerBrief.flights } };
+                  });
+                }
+              } catch (error) {
+                const isLegacyUnsupported =
+                  error instanceof ScoutBrokerHttpError
+                  && (error.status === 404 || error.status === 405 || error.status === 501);
+                if (!isLegacyUnsupported) {
+                  const status: "timed_out" | "unavailable" =
+                    briefAbort?.signal.aborted || performance.now() > briefDeadlineMono
+                      ? "timed_out"
+                      : "unavailable";
+                  return brokerSectionDefs.map((def) => ({ key: def.key, outcome: { status } }));
+                }
+                // Legacy broker without /v1/brief: fall through to per-section parallel ops.
+              }
+            }
+            return Promise.all(
+              brokerSectionDefs.map(async (def) => ({
+                key: def.key,
+                outcome: await runSection(def.opId, def.arg),
+              })),
+            );
+          };
 
-        const sectionDefs: Array<{ key: "whoami" | "agents" | "sessions" | "flights" | "providers" | "address"; opId: string; arg?: unknown }> = [];
-        if (opById.has("whoami")) sectionDefs.push({ key: "whoami", opId: "whoami" });
-        if (opById.has("agents")) sectionDefs.push({ key: "agents", opId: "agents", arg: { limit: 12 } });
-        if (opById.has("sessions")) sectionDefs.push({ key: "sessions", opId: "sessions", arg: { limit: 8 } });
-        if (opById.has("flights")) sectionDefs.push({ key: "flights", opId: "flights", arg: { limit: 10 } });
-        if (opById.has("providers.snapshot")) sectionDefs.push({ key: "providers", opId: "providers.snapshot" });
-        if (sectionDefs.length === 0 && opById.has("address.list")) {
-          sectionDefs.push({ key: "address", opId: "address.list" });
-        }
-
-        const outcomes = await Promise.all(
-          sectionDefs.map(async (def) => ({
-            key: def.key,
-            outcome: def.key === "whoami" && senderTimedOut
-              ? ({ status: "timed_out" } as BriefOutcome)
-              : await runSection(def.opId, def.arg),
-          })),
-        );
-
-        const sectionsStatus: Record<string, "ok" | "timed_out" | "unavailable"> = {};
-        const timedOut: string[] = [];
-        const briefBody: Record<string, unknown> = {
-          ok: true,
-          mode: "brief",
-          schema: "scout.query-brief/v1",
-          generatedAt: deps.providerNow?.() ?? Date.now(),
-        };
-
-        for (const { key, outcome } of outcomes) {
-          sectionsStatus[key] = outcome.status;
-          if (outcome.status === "timed_out") {
-            timedOut.push(key);
-          } else if (outcome.status === "ok") {
-            briefBody[key] = outcome.value;
+          const nonBrokerDefs: Array<{ key: "whoami" | "providers" | "address"; opId: string }> = [];
+          if (opById.has("whoami")) nonBrokerDefs.push({ key: "whoami", opId: "whoami" });
+          if (opById.has("providers.snapshot")) nonBrokerDefs.push({ key: "providers", opId: "providers.snapshot" });
+          if (brokerSectionDefs.length === 0 && nonBrokerDefs.length === 0 && opById.has("address.list")) {
+            nonBrokerDefs.push({ key: "address", opId: "address.list" });
           }
+
+          const [nonBrokerOutcomes, brokerOutcomes] = await Promise.all([
+            Promise.all(
+              nonBrokerDefs.map(async (def) => ({
+                key: def.key,
+                outcome: await runSection(def.opId),
+              })),
+            ),
+            runBrokerSections(),
+          ]);
+
+          const outcomes: Array<{ key: string; outcome: BriefOutcome }> = [
+            ...nonBrokerOutcomes.filter((o) => o.key === "whoami"),
+            ...brokerOutcomes,
+            ...nonBrokerOutcomes.filter((o) => o.key !== "whoami"),
+          ];
+
+          const sectionsStatus: Record<string, "ok" | "timed_out" | "unavailable"> = {};
+          const timedOut: string[] = [];
+          const briefBody: Record<string, unknown> = {
+            ok: true,
+            mode: "brief",
+            schema: "scout.query-brief/v1",
+            generatedAt: deps.providerNow?.() ?? Date.now(),
+          };
+
+          for (const { key, outcome } of outcomes) {
+            sectionsStatus[key] = outcome.status;
+            if (outcome.status === "timed_out") {
+              timedOut.push(key);
+            } else if (outcome.status === "ok") {
+              briefBody[key] = outcome.value;
+            }
+          }
+
+          const elapsedMs = Math.max(0, Math.round(performance.now() - startedMono));
+          const allOk = Object.values(sectionsStatus).every((status) => status === "ok")
+            && elapsedMs <= briefBudgetMs;
+          briefBody.coverage = {
+            status: allOk ? "complete" : "partial",
+            budgetMs: briefBudgetMs,
+            elapsedMs,
+            sections: sectionsStatus,
+            timedOut,
+          };
+
+          return {
+            content: createPlainTextContent(JSON.stringify(briefBody)),
+            structuredContent: briefBody,
+          };
+        } finally {
+          if (briefAbortTimer) clearTimeout(briefAbortTimer);
         }
-
-        const elapsedMs = Math.max(0, Math.round(performance.now() - startedMono));
-        const allOk = !senderTimedOut
-          && Object.values(sectionsStatus).every((status) => status === "ok")
-          && elapsedMs <= briefBudgetMs;
-        briefBody.coverage = {
-          status: allOk ? "complete" : "partial",
-          budgetMs: briefBudgetMs,
-          elapsedMs,
-          sections: sectionsStatus,
-          timedOut,
-        };
-
-        return {
-          content: createPlainTextContent(JSON.stringify(briefBody)),
-          structuredContent: briefBody,
-        };
       }
 
       const run = await runScoutQuery({
