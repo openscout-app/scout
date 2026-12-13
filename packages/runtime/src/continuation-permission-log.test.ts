@@ -13,6 +13,7 @@ import {
   type ContinuationAuditEntry,
 } from "./continuation/grants.js";
 import {
+  NO_PERMISSION_VERDICT,
   appendPermissionRule,
   dryRunPermissionRule,
   permissionRecordRow,
@@ -62,6 +63,25 @@ describe("the record", () => {
       { signal: "agent-config", total: 1, held: 1, yes: 1, no: 0 },
       { signal: "push-scope", total: 1, held: 0, yes: 0, no: 1 },
     ]);
+  });
+
+  test("an unassessed request is distinct from a default-mode verdict even in earlier logs", () => {
+    const { audit } = scratch();
+    const unassessed = line({
+      decision: "asked", outcome: "asked", backend: "managed", risk: "unknown", command: null,
+      reason: "no supervisor", list: "mode", rule: "mode:default",
+    });
+    appendContinuationAudit(unassessed, audit);
+    appendContinuationAudit({ ...unassessed, at: 2_000, reason: "no project continuation grant" }, audit);
+    appendContinuationAudit({ ...unassessed, at: 3_000, rule: "Read(private)", list: "ask" }, audit);
+    const [explicit, defaultMode, missing] = readPermissionLog({}, audit);
+    expect(explicit).toMatchObject({ rule: "Read(private)", list: "ask" });
+    expect(defaultMode).toMatchObject({ rule: "mode:default", list: "mode" });
+    expect(missing).toMatchObject({ decision: "asked", rule: "no verdict", list: "unassessed", label: "no verdict" });
+    const current = permissionRecordRow({ ...unassessed, ...NO_PERMISSION_VERDICT, reason: "Tool inputs unavailable" });
+    expect(current).toMatchObject({ decision: "asked", rule: missing.rule, list: missing.list, label: missing.label });
+    expect(readPermissionLog({ rule: "mode:default" }, audit).map(row => row.at)).toEqual([2_000]);
+    expect(permissionRecordRow({ ...unassessed, decision: "answered", rule: "operator", list: "operator" })?.rule).toBe("operator");
   });
 
   test("filters by decision, agent, rule and window, newest first", () => {

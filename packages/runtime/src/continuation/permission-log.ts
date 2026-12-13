@@ -63,7 +63,7 @@ export type PermissionRecordRow = {
   choices?: string[];
   choiceLabels?: Record<string, string>;
   via?: string;
-  /** The rule as written, `mode:auto` / `mode:default`, or `operator` for an answer by hand. */
+  /** A matched rule, mode, operator answer or explicit absence of a verdict. */
   rule: string;
   list: string;
   ruleScope?: string;
@@ -161,6 +161,8 @@ export function readContinuationAudit(path = continuationAuditPath(), since = 0)
   return entries.sort((left, right) => left.at - right.at);
 }
 
+export const NO_PERMISSION_VERDICT = { rule: "no verdict", list: "unassessed" } as const;
+
 /**
  * One line as a record row, or null for a line that is not a decision (a key
  * attempt, a pane mismatch, a claim another server took). Lines written
@@ -173,6 +175,12 @@ export function permissionRecordRow(entry: ContinuationAuditEntry): PermissionRe
     ?? (entry.outcome === "sent" || entry.outcome === "failed" ? (legacyOperator ? "answered" : "approved") : null);
   if (!decision) return null;
   const via = entry.via ?? (entry.grant === "operator:companion" ? "mac-companion" : !legacyOperator && decision === "approved" ? "watcher" : undefined);
+  // Earlier asks without a supervisor verdict wrote mode:default as a placeholder.
+  // Only repair that explicit combination. A genuine mode decision is historical.
+  const missing = decision === "asked" && entry.reason === "no supervisor" && !entry.classifier
+    && entry.rule === "mode:default" && entry.list === "mode";
+  const rule = missing ? NO_PERMISSION_VERDICT.rule : entry.rule ?? (decision === "answered" ? "operator" : "mode:auto");
+  const list = missing ? NO_PERMISSION_VERDICT.list : entry.list ?? (decision === "answered" ? "operator" : "mode");
   return {
     at: entry.at,
     decision,
@@ -181,8 +189,7 @@ export function permissionRecordRow(entry: ContinuationAuditEntry): PermissionRe
     ...(entry.choiceLabels ? { choiceLabels: entry.choiceLabels } : {}),
     ...(Array.isArray(entry.choices) ? { choices: entry.choices.filter(value => typeof value === "string") } : {}),
     ...(via ? { via } : {}),
-    rule: entry.rule ?? (decision === "answered" ? "operator" : "mode:auto"),
-    list: entry.list ?? (decision === "answered" ? "operator" : "mode"),
+    rule, list,
     ...(entry.ruleScope ? { ruleScope: entry.ruleScope } : {}),
     ...(entry.overrides?.length ? { overrides: entry.overrides } : {}),
     ...(entry.signal ? { signal: entry.signal } : {}),
@@ -192,7 +199,7 @@ export function permissionRecordRow(entry: ContinuationAuditEntry): PermissionRe
     ...(entry.firstSeen ? { firstSeen: true } : {}),
     ...(entry.classifier ? { classifier: entry.classifier } : {}),
     ...(entry.classifierFallback ? { classifierFallback: entry.classifierFallback } : {}),
-    label: ruleLabel(entry.list ?? (decision === "answered" ? "operator" : "mode"), entry.rule ?? (decision === "answered" ? "operator" : "mode:auto"), entry.overrides),
+    label: ruleLabel(list, rule, entry.overrides),
     risk: entry.risk,
     reason: redactSecrets(entry.reason),
     ...(entry.agentId ? { agentId: entry.agentId } : {}),
@@ -397,7 +404,7 @@ export function dryRunPermissionRule(
 
 /** `allow Bash(rm -rf ./dist:*) (overrides default deny Bash(rm -rf:*))`. */
 function ruleLabel(list: string, rule: string, overrides?: string[]): string {
-  if (list === "mode" || list === "operator") return rule;
+  if (list === "mode" || list === "operator" || list === "unassessed") return rule;
   return overrides?.length ? `${list} ${rule} (overrides default deny ${overrides.join(", ")})` : `${list} ${rule}`;
 }
 

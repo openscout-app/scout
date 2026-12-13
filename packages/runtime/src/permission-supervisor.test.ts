@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import type { ContinuationPolicyFile } from "./continuation/grants.js";
-import { decideNativeToolSupervisor, decidePermissionSupervisor } from "./permission-supervisor.js";
+import { decideNativeToolSupervisor, decidePermissionSupervisor, permissionPromptCommand } from "./permission-supervisor.js";
 
 const project = "/work/app";
 const grants = (level: "ask" | "workspace" | "unattended" | "silent" = "workspace"): ContinuationPolicyFile => ({
@@ -81,6 +81,23 @@ describe("permission supervisor", () => {
     expect(decidePermissionSupervisor(prompt(codex("bun test", "/work/outside")), grants()).act).toBe("notify");
     expect(decidePermissionSupervisor(prompt(codex("bun test && git push origin main", project)), grants())).toMatchObject({
       act: "notify", risk: "unknown",
+    });
+  });
+
+  test("explains an oversized Codex command without storing or evaluating a partial command", () => {
+    const atLimit = "bun test ".padEnd(500, "a");
+    expect(permissionPromptCommand(codex(atLimit, project))).toBe(atLimit);
+    const policy: ContinuationPolicyFile = { ...grants(), defaultMode: "auto" };
+    for (const length of [501, 735, 856]) {
+      const text = codex(atLimit.padEnd(length, "b"), project);
+      expect(permissionPromptCommand(text)).toBeNull();
+      expect(decidePermissionSupervisor(prompt(text), policy)).toMatchObject({
+        act: "notify", risk: "unknown",
+        reason: `Codex sent a ${length}-character command. Automatic approval checks commands up to 500 characters.`,
+      });
+    }
+    expect(decidePermissionSupervisor(prompt(codex([], project)), policy)).toMatchObject({
+      act: "notify", reason: "unparsed Codex command",
     });
   });
 

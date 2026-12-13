@@ -85,7 +85,7 @@ import { appendContinuationAudit, continuationPolicyPath, DEFAULT_AUTO_APPLY_DEL
 import { PermissionClassifier } from "./continuation/permission-classifier.js";
 import { HOOK_ALLOW_CACHE_DEFAULT_TTL_SECONDS, isFastPathEligiblePolicy } from "./hook-allow-cache.js";
 import { FirstSeenPermissionTracker } from "./continuation/first-seen.js";
-import { readContinuationAudit } from "./continuation/permission-log.js";
+import { NO_PERMISSION_VERDICT, readContinuationAudit } from "./continuation/permission-log.js";
 import { PermissionSignals, signalCallFor } from "./continuation/signals.js";
 import { configureAcpPermissionSignals } from "./acp-agent-invocation.js";
 import { permissionWaitPatch } from "./broker-blocked-reply.js";
@@ -4243,7 +4243,12 @@ function auditPermissionDecision(entry: PermissionDecisionLog): void {
     : entry.decision === "closed" ? "closed"
     : entry.delivered === false ? "failed" : "sent";
   const toolName = native?.tool ?? permissionPromptTool(prompt);
-  const ruleName = entry.decision === "answered" ? "operator" : verdict?.rule ?? kept?.rule ?? "mode:default";
+  // An adapter can explicitly withhold an ambiguous call from automatic evaluation.
+  // Do not attribute that request to the default mode, even when Turbo is on or when it closes.
+  const missing = (entry.decision === "asked" || entry.decision === "closed") && !verdict && !kept && !classifierAudit;
+  const { rule: ruleName, list } = entry.decision === "answered" ? { rule: "operator", list: "operator" }
+    : missing ? NO_PERMISSION_VERDICT
+    : { rule: verdict?.rule ?? kept?.rule ?? "mode:default", list: verdict?.list ?? kept?.list ?? "mode" };
   writeAudit({
     at: Date.now(), outcome, decision: entry.decision, backend: native?.harness ? `native:${native.harness}` : "managed",
     requestId: entry.requestId,
@@ -4255,7 +4260,7 @@ function auditPermissionDecision(entry: PermissionDecisionLog): void {
     ...(entry.answer ? { answer: entry.answer } : {}),
     ...(entry.via ? { via: entry.via } : {}),
     rule: ruleName,
-    list: entry.decision === "answered" ? "operator" : verdict?.list ?? kept?.list ?? "mode",
+    list,
     ...((verdict?.ruleScope ?? kept?.ruleScope) ? { ruleScope: verdict?.ruleScope ?? kept?.ruleScope } : {}),
     ...(entry.decision === "answered" ? {} : auditOverrides(verdict?.overrides ?? kept?.overrides?.split(", "))),
     ...auditSignal(verdict ?? kept),
@@ -4263,7 +4268,10 @@ function auditPermissionDecision(entry: PermissionDecisionLog): void {
     ...auditAgent(entry.record.askedById ?? entry.record.createdById),
     level: verdict?.level ?? "ask", grant: verdict?.grant ?? kept?.grant ?? "default",
     command: command ? command.slice(0, 500) : null, risk: verdict?.risk ?? kept?.risk ?? "unknown",
-    keys: null, source: "rules", reason: entry.reason,
+    keys: null, source: "rules",
+    reason: missing && entry.prompt?.supervisorVerdict === null
+      ? "The harness request could not be matched to a verified tool and its inputs."
+      : entry.reason,
   });
   const signalKind = entry.decision === "asked"
     ? "permission.asked"
