@@ -39,7 +39,7 @@ import {
 } from "@openscout/protocol";
 
 import { canonicalRequest } from "./broker-request-receipts.js";
-import { applyWorkClaim, dropClaimWhenTerminal, reconcileWorkClaimOnWrite } from "./broker-work-claims.js";
+import { applyWorkClaim, dropClaimWhenTerminal, holdsWorkClaim, reconcileWorkClaimOnWrite, releaseHeldClaim } from "./broker-work-claims.js";
 
 export const WORK_UPDATE_REQUEST_ID_METADATA_KEY = "workUpdateRequestId" as const;
 export const WORK_UPDATE_FINGERPRINT_METADATA_KEY = "workUpdateFingerprint" as const;
@@ -146,28 +146,6 @@ function stripUndefined<T extends Record<string, unknown>>(obj: T): T {
     if (obj[key] === undefined) delete obj[key];
   }
   return obj;
-}
-
-function holdsClaim(
-  claim: WorkClaim,
-  actorId: string,
-  sessionAddress: string | undefined,
-): boolean {
-  if (claim.claimantId !== actorId) return false;
-  return !sessionAddress || !claim.sessionAddress || claim.sessionAddress === sessionAddress;
-}
-
-function releaseHeldClaim(record: WorkItemRecord, now: number): WorkItemRecord {
-  const held = workClaimOf(record);
-  const storedGeneration =
-    typeof record.metadata?.workClaimGeneration === "number" && Number.isFinite(record.metadata.workClaimGeneration)
-      ? record.metadata.workClaimGeneration
-      : 0;
-  const generation = Math.max(storedGeneration, held?.leaseGeneration ?? 0);
-  const metadata = { ...(record.metadata ?? {}) };
-  if (generation > 0) metadata.workClaimGeneration = generation;
-  delete metadata[WORK_CLAIM_METADATA_KEY];
-  return { ...record, updatedAt: Math.max(now, record.updatedAt), metadata };
 }
 
 function taskOwnershipOf(
@@ -357,6 +335,7 @@ export function planWorkUpdate(
     now: number;
     eventId: string;
     latestFlight?: FlightRecord;
+    allRecords?: Readonly<Record<string, CollaborationRecord>>;
     requestId?: string;
     fingerprint?: string;
   },
@@ -413,13 +392,13 @@ export function planWorkUpdate(
   }
 
   const sessionAddress = normalizeOptionalString(request.sessionAddress);
-  const nextState = request.state ?? current.state;
+  let nextState = request.state ?? current.state;
   const requestedOwnerId =
     request.ownerId === undefined ? current.ownerId : normalizeOptionalString(request.ownerId);
 
   const heldClaim = workClaimOf(current);
   const heldActive = Boolean(heldClaim && workClaimStatus(heldClaim, now) === "active");
-  const holding = Boolean(heldActive && heldClaim && holdsClaim(heldClaim, request.actorId, sessionAddress));
+  const holding = Boolean(heldActive && heldClaim && holdsWorkClaim(heldClaim, request.actorId, sessionAddress));
   const takes = Boolean(
     !isWorkItemTerminalState(nextState)
     && requestedOwnerId === request.actorId
@@ -432,12 +411,13 @@ export function planWorkUpdate(
   let nextClaim: WorkClaim | undefined;
 
   if (takes) {
-    const applied = applyWorkClaim(current, { actorId: request.actorId, sessionAddress }, now);
+    const applied = applyWorkClaim(current, { actorId: request.actorId, sessionAddress }, now, context.allRecords);
     workingBase = applied.record;
+    if (!ownership.taskOwned) nextState = request.state ?? workingBase.state;
     claimRecorded = !applied.renewed;
     nextClaim = applied.claim;
-  } else if (holding && requestedOwnerId !== request.actorId) {
-    workingBase = releaseHeldClaim(current, now);
+  } else if (heldClaim && holding && requestedOwnerId !== request.actorId) {
+    workingBase = releaseHeldClaim(current, heldClaim, now);
     claimReleased = true;
   }
 
@@ -469,13 +449,13 @@ export function planWorkUpdate(
   const nextWaitingOn =
     request.waitingOn === undefined
       ? nextState === "waiting"
-        ? workingBase.waitingOn
+        ? workingBase.waitingOn ?? current.waitingOn
         : undefined
       : normalizeWorkItemWaitingOn(request.waitingOn);
 
   const existingPlacement = workPlacementOf(workingBase);
   let nextPlacement: WorkPlacement | null = existingPlacement;
-  if (existingPlacement && nextState !== workingBase.state) {
+  if (existingPlacement && nextState !== current.state) {
     const station = machine.stationForState(nextState);
     if (station !== existingPlacement.station) {
       nextPlacement = {

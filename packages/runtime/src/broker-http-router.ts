@@ -186,8 +186,9 @@ import type {
 import type { BrokerWorkOrchestrator } from "./broker-work-orchestrator.js";
 import type { BrokerBoardService } from "./broker-boards.js";
 import { WorkClaimConflictError } from "./broker-work-claims.js";
+import { WorkSwarmError } from "./broker-board-swarm.js";
 import { WorkUpdateConflictError } from "./broker-work-update.js";
-import type { DerivedWriteRequest, WorkClaimRequest, WorkLifecycle, WorkMoveRequest, WorkPlanMode, WorkPlanSpec, WorkReviewRequest, WorkUpdateRequest } from "@openscout/protocol";
+import type { DerivedWriteRequest, WorkClaimRequest, WorkLifecycle, WorkMoveRequest, WorkPlanMode, WorkPlanSpec, WorkReviewRequest, WorkSwarmPlanRequest, WorkTaskCheckpointRequest, WorkUpdateRequest } from "@openscout/protocol";
 import { DerivedRecordError, type BrokerDerivedRecordService } from "./broker-derived-records.js";
 import { handleBrokerHttpEntityWriteRoute } from "./broker-http-entity-write-routes.js";
 import { handleBrokerGuestRoute, type BrokerGuestHttpDeps } from "./broker-guest-http-routes.js";
@@ -3684,6 +3685,16 @@ export function createBrokerHttpRouter(
         json(response, 200, await work.claim({ ...body, actorId: attribution.actorId }));
         return;
       }
+      if (method === "POST" && url.pathname === "/v1/work/plan") {
+        const body = await readRequestBody<WorkSwarmPlanRequest>(request, { maxBytes: 256 * 1024 });
+        json(response, 200, await work.planSwarm({ ...body, actorId: attributedActorId(body.actorId) }));
+        return;
+      }
+      if (method === "POST" && url.pathname === "/v1/work/checkpoint") {
+        const body = await readRequestBody<WorkTaskCheckpointRequest>(request, { maxBytes: 256 * 1024 });
+        json(response, 200, await work.checkpoint({ ...body, actorId: attributedActorId(body.actorId) }));
+        return;
+      }
       if (method === "POST" && url.pathname === "/v1/work/update") {
         const body = await readRequestBody<WorkUpdateRequest>(request, { maxBytes: 64 * 1024 });
         const snapshot = currentAttributionSnapshot();
@@ -3696,6 +3707,9 @@ export function createBrokerHttpRouter(
     } catch (error) {
       if (error instanceof WorkClaimConflictError) json(response, error.status, error.conflict);
       else if (error instanceof WorkUpdateConflictError) json(response, error.status, error.conflict);
+      else if (error instanceof WorkSwarmError) {
+        json(response, error.status, { error: error.message, ...(error.code ? { code: error.code } : {}) });
+      }
       else if (error instanceof WorkLifecycleError) json(response, error.status, { error: error.message });
       else if (error instanceof Error && error.message === "request id already assigned to different content") {
         json(response, 409, { error: error.message, code: "request_id_conflict" });
