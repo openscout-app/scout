@@ -3184,6 +3184,10 @@ describe("web db query fleet", () => {
       }
       const raw = queryFleet().activity.filter(item => item.ts === now);
       expect(raw).toHaveLength(8);
+      const bounded = queryMobileFleet({ activityLimit: 8 });
+      expect(bounded.activityPageFull).toBe(true);
+      expect(bounded.activity.length).toBeLessThan(8);
+      expect(queryMobileFleet({ activityLimit: 0 }).activityPageFull).toBe(false);
       const mobile = queryMobileFleet();
       expect(mobile.totals.activity).toBe(mobile.activity.length);
       const queued = mobile.activeAsks.filter(ask => ask.invocationId === "inv-structured" || ask.invocationId === "inv-legacy");

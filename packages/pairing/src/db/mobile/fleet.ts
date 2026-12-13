@@ -118,11 +118,15 @@ function mobileWork(asks: WebFleetAsk[]) {
   });
 }
 
-export function queryMobileFleet(options?: Parameters<typeof queryFleet>[0]): WebFleetState {
-  const fleet = queryFleet(options);
+export function queryMobileFleet(options?: Parameters<typeof queryFleet>[0]): WebFleetState & { activityPageFull: boolean } {
+  const activityLimit = options?.activityLimit ?? 80;
+  const fleet = queryFleet({ ...options, activityLimit });
+  // The phone shows a lower bound when the read stops inside its lookback
+  // window. A full page of deliveries can shrink to just a few notices.
+  const activityPageFull = activityLimit > 0 && fleet.activity.length >= activityLimit;
   const activity = mobileCoordinationActivity(fleet.activity);
   const split = fleet.activeAsks.length;
   const asks = mobileWork([...fleet.activeAsks, ...fleet.recentCompleted]);
   return { ...fleet, activeAsks: asks.slice(0, split), recentCompleted: asks.slice(split),
-    activity, totals: { ...fleet.totals, activity: activity.length } };
+    activity, activityPageFull, totals: { ...fleet.totals, activity: activity.length } };
 }

@@ -37,7 +37,7 @@ import {
 } from "@openscout/runtime/setup";
 
 import { upScoutAgent } from "../agents/service.ts";
-import type { queryFleet } from "../../db-queries.ts";
+import type { queryMobileFleet } from "../../db/mobile/fleet.ts";
 import {
   loadServiceBudgets,
   type ServiceGauge,
@@ -1045,8 +1045,8 @@ export async function getScoutMobileSessions(
 }
 
 export async function getScoutFleet(
-  options?: Parameters<typeof queryFleet>[0],
-): Promise<ReturnType<typeof queryFleet>> {
+  options?: Parameters<typeof queryMobileFleet>[0],
+): Promise<ReturnType<typeof queryMobileFleet>> {
   return mobileReadWorker.read("fleet", options);
 }
 

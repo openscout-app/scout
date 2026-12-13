@@ -1,5 +1,5 @@
 import { Worker } from "node:worker_threads";
-import type { queryFleet } from "./fleet.ts";
+import type { queryMobileFleet } from "./mobile/fleet.ts";
 import type { queryMobileAgentDetail } from "./mobile/agents.ts";
 import type { queryTerminalSessions } from "./terminal-sessions.ts";
 import type { queryHeartrate } from "./activity.ts";
@@ -17,11 +17,11 @@ export class MobileReadWorker {
     import.meta.url,
   ), private readonly requestTimeoutMs = 15_000) {}
 
-  read(kind: "fleet", options?: Parameters<typeof queryFleet>[0]): Promise<ReturnType<typeof queryFleet>>;
+  read(kind: "fleet", options?: Parameters<typeof queryMobileFleet>[0]): Promise<ReturnType<typeof queryMobileFleet>>;
   read(kind: "agentDetail", options: string): Promise<ReturnType<typeof queryMobileAgentDetail>>;
   read(kind: "terminalSessions", options: Parameters<typeof queryTerminalSessions>[0]): Promise<ReturnType<typeof queryTerminalSessions>>;
   read(kind: "heartrate"): Promise<ReturnType<typeof queryHeartrate>>;
-  read(kind: "fleet" | "heartrate" | "agentDetail" | "terminalSessions", options?: Parameters<typeof queryFleet>[0] | Parameters<typeof queryTerminalSessions>[0] | string): Promise<any> {
+  read(kind: "fleet" | "heartrate" | "agentDetail" | "terminalSessions", options?: Parameters<typeof queryMobileFleet>[0] | Parameters<typeof queryTerminalSessions>[0] | string): Promise<any> {
     if (this.pending.size >= 32) return Promise.reject(new Error("Mobile read queue is full; try again shortly."));
     if (!this.worker) {
       const worker = new Worker(this.url);
