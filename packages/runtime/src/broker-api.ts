@@ -13,7 +13,7 @@ import {
   readOpenScoutInstanceLedger,
   resolveOpenScoutInstanceName,
 } from "./instance.js";
-import { resolveBrokerControlUrl } from "./local-config.js";
+import { resolveBrokerControlUrl, resolveBrokerPort } from "./local-config.js";
 import { resolveOpenScoutStateDirectory } from "./support-paths.js";
 import { OPERATOR_ATTRIBUTION_HANDOFF_ENV, readLocalAdminKey, signLocalAdminRequest } from "./mesh-access-local-auth.js";
 
@@ -1538,9 +1538,10 @@ export async function maybePostJsonToActiveScoutBrokerService<T>(
 
 /**
  * Fast, zero-daemon-import UDS socket path lookup for same-machine broker calls.
- * Shares the canonical advertise-scope and unreachable-mesh-URL rules with
- * `broker-process-manager.ts` without loading SQLite, Drizzle, or probing
- * `which`/`tailscale`.
+ * Matches the local control URL, explicit `OPENSCOUT_BROKER_URL` (honoring the
+ * canonical mesh-scope loopback refusal), or local host/port advertisement
+ * without loading SQLite, Drizzle, or probing LAN/Tailscale interfaces.
+ * Callers targeting auto-discovered mesh HTTPS URLs fall back to HTTP/TLS.
  */
 export function resolveLocalBrokerSocketPathForBaseUrl(
   baseUrl: string,
@@ -1558,10 +1559,10 @@ export function resolveLocalBrokerSocketPathForBaseUrl(
     explicitBrokerUrl && !(advertiseScope === "mesh" && isUnreachableMeshBrokerUrl(explicitBrokerUrl))
       ? explicitBrokerUrl
       : null;
-  const explicitPort = env.OPENSCOUT_BROKER_PORT?.trim();
+  const effectivePort = env.OPENSCOUT_BROKER_PORT?.trim() || String(resolveBrokerPort());
   const explicitHost = env.OPENSCOUT_BROKER_HOST?.trim() || "127.0.0.1";
   const hostForUrl = isWildcardHost(explicitHost) ? "127.0.0.1" : explicitHost;
-  const advertisedUrl = usableExplicitUrl || (explicitPort && advertiseScope !== "mesh" ? `http://${hostForUrl}:${explicitPort}` : null);
+  const advertisedUrl = usableExplicitUrl || (advertiseScope !== "mesh" ? `http://${hostForUrl}:${effectivePort}` : null);
   const matchesLocal =
     normalized === normalizeBrokerUrl(controlUrl)
     || (advertisedUrl !== null && normalized === normalizeBrokerUrl(advertisedUrl));
