@@ -21,6 +21,8 @@ export const scoutBrokerPaths = {
     tailDiscover: "/v1/tail/discover",
     tailRecent: "/v1/tail/recent",
     tailUsage: "/v1/tail/usage",
+    budgetUsage: "/v1/budget/usage",
+    budgetSummary: "/v1/budget/summary",
     repoWatchSnapshot: "/v1/repo-watch/snapshot",
     machines: "/v1/machines",
     machinesScan: "/v1/machines/scan",
@@ -127,6 +129,10 @@ export function scoutBrokerBoardPath(
   if (query.cursor !== undefined) search.set("cursor", query.cursor);
   const q = search.toString();
   return `${scoutBrokerPaths.v1.boards}/${encodeURIComponent(boardId)}${q ? `?${q}` : ""}`;
+}
+
+export function scoutBrokerBudgetSessionPath(sessionId: string): string {
+  return `/v1/budget/sessions/${encodeURIComponent(sessionId)}`;
 }
 
 export function scoutBrokerInvocationPath(invocationId: string): string {

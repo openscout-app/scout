@@ -1,3 +1,4 @@
+import { invocationWorkId } from "./broker-failed-work.js";
 import { assertLocalPlacement } from "./permission-policy.js";
 import { assertEnforcedA2APostureOnEndpoint } from "./broker-a2a-posture.js";
 import { sandboxRequestSchema } from "./broker-command-boundary-schemas.js";
@@ -1234,6 +1235,21 @@ export class BrokerLocalInvocationService {
       );
       const completedEndpoint = this.completedEndpoint(liveEndpoint, result);
       const completedSessionId = localEndpointTraceSessionId(completedEndpoint);
+      // Persist attribution with fresh telemetry, not with every endpoint
+      // heartbeat. A reply may already have closed this flight.
+      const meta = "metadata" in result ? result.metadata : undefined;
+      const provider = meta?.providerMeta as Record<string, unknown> | undefined;
+      const acp = provider?.acp as Record<string, unknown> | undefined;
+      if (meta?.usage || meta?.observeUsage || provider?.usage || provider?.observeUsage || acp?.usage) {
+        completedEndpoint.metadata = {
+          ...completedEndpoint.metadata,
+          budgetContext: {
+            flightId: runningFlight.id, invocationId: invocation.id, workId: invocationWorkId(invocation),
+            conversationId: invocation.conversationId, messageId: invocation.messageId, sessionId: completedSessionId,
+            occurredAt: this.now(),
+          },
+        };
+      }
       const refinesSessionId = (
         dispatchAck.sessionId
         && completedSessionId
@@ -1304,10 +1320,10 @@ export class BrokerLocalInvocationService {
         });
 
         await this.options.persistEndpoint({
-          ...liveEndpoint,
+          ...completedEndpoint,
           state: "idle",
           metadata: {
-            ...(liveEndpoint.metadata ?? {}),
+            ...(completedEndpoint.metadata ?? {}),
             lastFailedAt: this.now(),
             lastError: failedFlight.error,
           },

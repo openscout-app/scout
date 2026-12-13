@@ -218,6 +218,10 @@ export class WorkerSQLiteProjection {
     await this.flush();
     return this.rpc("retryQuarantine", args);
   }
+  async budget(query: import("./broker-budget.js").BudgetQuery): Promise<unknown> {
+    if (this.closed || this.options.disabled) throw new Error("Budget storage is unavailable.");
+    return this.read("budget", [query], undefined);
+  }
   readMessages(...args: Parameters<RecoverableSQLiteProjection["readMessages"]>): ReturnType<RecoverableSQLiteProjection["readMessages"]> {
     if (this.closed || this.options.disabled) return Promise.reject(new Error("Historical message storage is unavailable."));
     return this.read("readMessages", args, new Map());

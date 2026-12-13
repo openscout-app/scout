@@ -7043,6 +7043,7 @@ export async function invokeLocalAgentEndpoint(
       externalSessionId: result.threadId,
       metadata: {
         ...await observedRuntimeMetadataAfterInvocation(endpoint),
+        ...(result.usage ? { usage: result.usage } : {}),
         ...(result.codexAppServer ? { codexAppServer: result.codexAppServer } : {}),
       },
     };
@@ -7059,7 +7060,10 @@ export async function invokeLocalAgentEndpoint(
     return {
       output: result.output,
       externalSessionId: result.sessionId,
-      metadata: await observedRuntimeMetadataAfterInvocation(endpoint),
+      metadata: {
+        ...await observedRuntimeMetadataAfterInvocation(endpoint),
+        ...(result.usage ? { usage: result.usage } : {}),
+      },
     };
   }
 
@@ -7282,6 +7286,7 @@ export async function invokeLocalAgentEndpoint(
     return {
       output: result.output,
       externalSessionId: result.threadId,
+      ...(result.usage ? { metadata: { usage: result.usage } } : {}),
     };
   }
 
@@ -7302,6 +7307,7 @@ export async function invokeLocalAgentEndpoint(
     return {
       output: result.output,
       externalSessionId: result.sessionId,
+      ...(result.usage ? { metadata: { usage: result.usage } } : {}),
     };
   }
 

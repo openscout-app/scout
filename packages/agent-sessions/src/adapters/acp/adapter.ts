@@ -1122,7 +1122,7 @@ export class AcpAdapter extends BaseAdapter {
       // usage_update notification — OpenCode does. Without this the turn looks
       // like it consumed nothing at all.
       if (isRecord(response.usage)) {
-        this.updateProviderMeta({ usage: response.usage });
+        this.updateProviderMeta({ usage: response.usage, usageTurnId: turnId });
       }
       // Surface the raw ACP stopReason so callers can distinguish "end_turn"
       // from a truncation or refusal without parsing the mapped status.
@@ -1185,6 +1185,8 @@ export class AcpAdapter extends BaseAdapter {
       ended: false,
     };
     this.activeTurn = active;
+    // A warm session may not report usage on every prompt.
+    this.updateProviderMeta({ usage: undefined, usageTurnId: undefined });
     this.setStatus("active");
     this.emit("event", { event: "turn:start", sessionId: this.session.id, turn });
     return active;
@@ -1398,7 +1400,7 @@ export class AcpAdapter extends BaseAdapter {
         if (this.type === "antigravity-acp") this.captureAntigravityConfig(update.configOptions);
         return;
       case "usage_update":
-        this.updateProviderMeta({ usage: update });
+        this.updateProviderMeta({ usage: update, usageTurnId: undefined });
         return;
       default:
         return;

@@ -18,7 +18,7 @@ test("mobile capabilities use the bundled published catalog while offline", asyn
   expect(catalog.models.some((model) => (
     model.id === "gpt-5.6-sol" && model.harnesses.includes("codex")
   ))).toBe(true);
-  expect(catalog.defaultsByHarness.codex?.model).toBe("gpt-6-astra");
+  expect(catalog.defaultsByHarness.codex?.model).toBe("gpt-6.3-astra");
   expect(catalog.efforts.find((effort) => effort.id === "ultra")).toBeDefined();
 });
 

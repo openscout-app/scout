@@ -29,8 +29,11 @@ import type {
   ActorIdentity,
   AgentDefinition,
   AgentEndpoint,
+  BudgetBillingMode,
   BudgetQuotaWindowSnapshot,
   BudgetUsageRecord,
+  BudgetUsageSummary,
+  BudgetUsageTotals,
   CollaborationEvent,
   CollaborationRecord,
   CollaborationRelation,
@@ -101,7 +104,7 @@ import {
   deliveryAttemptsTable,
   deliveriesTable,
 } from "./drizzle-schema.js";
-import { budgetObservationsFromEndpoint } from "./budget-observations.js";
+import { budgetObservationsFromEndpoint, budgetUsageFromFlight } from "./budget-observations.js";
 import {
   runtimeSessionHandleForEndpoint,
   runtimeSessionPrimaryAlias,
@@ -695,6 +698,7 @@ interface BudgetQuotaWindowRow {
 }
 
 interface BudgetUsageListOptions {
+  workId?: string;
   scope?: BudgetUsageRecord["scope"];
   provider?: string;
   agentId?: string;
@@ -719,7 +723,13 @@ interface BudgetQuotaWindowListOptions {
   limit?: number;
 }
 
+function budgetMode(value: unknown): BudgetBillingMode {
+  return value === "api" || value === "subscription" ? value : "unknown";
+}
+
 function budgetUsageFromRow(row: BudgetUsageRow): BudgetUsageRecord {
+  const metadata = parseJson<Record<string, unknown> | undefined>(row.metadata_json, undefined);
+  const billingMode = budgetMode(metadata?.billingMode);
   return {
     id: row.id,
     scope: row.scope,
@@ -738,17 +748,18 @@ function budgetUsageFromRow(row: BudgetUsageRow): BudgetUsageRecord {
     flightId: row.flight_id ?? undefined,
     workId: row.work_id ?? undefined,
     occurredAt: row.occurred_at,
-    inputTokens: row.input_tokens ?? undefined,
-    outputTokens: row.output_tokens ?? undefined,
-    reasoningOutputTokens: row.reasoning_output_tokens ?? undefined,
-    cacheCreationInputTokens: row.cache_creation_input_tokens ?? undefined,
-    cacheReadInputTokens: row.cache_read_input_tokens ?? undefined,
-    totalTokens: row.total_tokens ?? undefined,
-    estimatedUsd: row.estimated_usd ?? undefined,
-    billedUsd: row.billed_usd ?? undefined,
+    inputTokens: row.input_tokens ?? 0,
+    outputTokens: row.output_tokens ?? 0,
+    reasoningOutputTokens: row.reasoning_output_tokens ?? 0,
+    cacheCreationInputTokens: row.cache_creation_input_tokens ?? 0,
+    cacheReadInputTokens: row.cache_read_input_tokens ?? 0,
+    totalTokens: row.total_tokens ?? (row.input_tokens ?? 0) + (row.output_tokens ?? 0),
+    billingMode,
+    estimatedUsd: row.estimated_usd,
+    billedUsd: billingMode === "subscription" ? 0 : row.billed_usd,
     currency: row.currency ?? undefined,
     dedupKey: row.dedup_key ?? undefined,
-    metadata: parseJson<Record<string, unknown> | undefined>(row.metadata_json, undefined),
+    metadata,
     createdAt: row.created_at,
   };
 }
@@ -3191,7 +3202,7 @@ export class SQLiteControlPlaneStore {
   private recordEndpointBudgetObservations(endpoint: AgentEndpoint): void {
     const observations = budgetObservationsFromEndpoint(endpoint, currentTimestampMs());
     for (const record of observations.usage) {
-      this.recordBudgetUsageEvent(record);
+      this.recordHarnessUsage(record);
     }
     // Prune before writing, so a batch is never deleted in the call that
     // recorded it.
@@ -3217,7 +3228,85 @@ export class SQLiteControlPlaneStore {
     return result.changes ?? 0;
   }
 
+  // A lifetime snapshot and provider turns are overlapping views. Keep
+  // attributed turns intact and store only the unallocated snapshot balance.
+  // Recompute that balance for late turns as well as for transcript rescans.
+  private recordHarnessUsage(record: BudgetUsageRecord): void {
+    if (!record.sessionId) return this.recordBudgetUsageEvent(record);
+    (this.db as SQLiteTransactionalDatabase).transaction(() => {
+      const turn = record.source === "provider_reported";
+      const previous = this.db.query(
+        `SELECT * FROM budget_usage_events WHERE session_id = ?1 AND harness IS ?2
+         AND id LIKE 'budget:usage:%' AND source IN ('provider_session_snapshot','observed_transcript')
+         ORDER BY occurred_at DESC LIMIT 1`,
+      ).get(record.sessionId!, record.harness ?? null) as BudgetUsageRow | null;
+      const prior = previous && budgetUsageFromRow(previous);
+      if (turn) {
+        const covered = prior && prior.occurredAt >= record.occurredAt;
+        this.recordBudgetUsageEvent(covered && record.billingMode === "unknown" && !record.billedUsd
+          ? { ...record, billingMode: prior.billingMode } : record);
+        if (!covered) return;
+      }
+      const original = prior?.metadata?.snapshot as Partial<BudgetUsageRecord> | undefined;
+      const snapshot = turn ? { ...prior!, ...original } : { ...record };
+      if (!turn && prior) {
+        if ((snapshot.totalTokens ?? 0) < (original?.totalTokens ?? prior.totalTokens ?? 0)) return;
+        if (snapshot.occurredAt < prior.occurredAt) return;
+        if (snapshot.billingMode === "unknown" && !snapshot.billedUsd) snapshot.billingMode = prior.billingMode;
+        snapshot.agentId ??= prior.agentId;
+        snapshot.endpointId ??= prior.endpointId;
+        snapshot.createdAt = prior.createdAt;
+        // Refresh legacy endpoint-keyed observations in place.
+        snapshot.id = prior.id;
+        snapshot.dedupKey = prior.dedupKey;
+        snapshot.source = prior.source;
+      }
+      // A quota/plan snapshot can arrive after its turn receipts. Attribute
+      // only otherwise unclassified turns within its coverage, never invoices.
+      if (!turn && snapshot.billingMode && snapshot.billingMode !== "unknown") {
+        this.db.query(
+          `UPDATE budget_usage_events SET metadata_json = json_set(COALESCE(metadata_json, '{}'), '$.billingMode', ?1),
+            billed_usd = CASE WHEN ?1 = 'subscription' THEN 0 ELSE billed_usd END
+           WHERE session_id = ?2 AND harness IS ?3 AND id LIKE 'budget:usage:%'
+             AND source = 'provider_reported' AND occurred_at <= ?4 AND COALESCE(billed_usd, 0) = 0
+             AND COALESCE(json_extract(metadata_json, '$.billingMode'), 'unknown') = 'unknown'`,
+        ).run(snapshot.billingMode, record.sessionId!, record.harness ?? null, snapshot.occurredAt);
+      }
+      const allocated = this.db.query(
+        `SELECT sum(input_tokens) AS inputTokens, sum(output_tokens) AS outputTokens,
+          sum(cache_read_input_tokens) AS cacheReadInputTokens,
+          sum(cache_creation_input_tokens) AS cacheCreationInputTokens,
+          sum(reasoning_output_tokens) AS reasoningOutputTokens, sum(total_tokens) AS totalTokens,
+          sum(estimated_usd) AS estimatedUsd, sum(billed_usd) AS billedUsd
+         FROM budget_usage_events WHERE session_id = ?1 AND harness IS ?2
+          AND id LIKE 'budget:usage:%' AND source = 'provider_reported' AND occurred_at <= ?3`,
+      ).get(record.sessionId!, record.harness ?? null, snapshot.occurredAt) as BudgetUsageRecord;
+      if (allocated.totalTokens || allocated.billedUsd || allocated.estimatedUsd) {
+        const counters: Partial<BudgetUsageRecord> = {};
+        for (const key of ["inputTokens", "outputTokens", "cacheReadInputTokens", "cacheCreationInputTokens",
+          "reasoningOutputTokens", "totalTokens", "estimatedUsd", "billedUsd"] as const) {
+          const value = snapshot[key];
+          if (value == null) continue;
+          counters[key] = value;
+          snapshot[key] = Math.max(0, value - (allocated[key] ?? 0));
+        }
+        snapshot.metadata = { ...snapshot.metadata, snapshot: counters };
+        // Only the residual may shrink, never an attributed turn.
+        if (prior) this.db.query("DELETE FROM budget_usage_events WHERE id = ?1").run(prior.id);
+        if (snapshot.totalTokens === 0 && !snapshot.billedUsd) return;
+      }
+      this.recordBudgetUsageEvent(snapshot);
+    })();
+  }
+
   recordBudgetUsageEvent(record: BudgetUsageRecord): void {
+    const mode = budgetMode(record.billingMode ?? record.metadata?.billingMode);
+    const input = record.inputTokens ?? (record.cacheReadInputTokens ?? 0) + (record.cacheCreationInputTokens ?? 0);
+    const output = record.outputTokens ?? record.reasoningOutputTokens ?? 0;
+    // A later cost-only receipt can enrich a token-bearing record without
+    // resetting its counters. On first write, absent buckets start at zero.
+    const total = record.totalTokens ?? (record.inputTokens != null || record.outputTokens != null || input || output
+      ? input + output : null);
     const createdAt = record.createdAt ?? currentTimestampMs();
     this.db.query(
       `INSERT INTO budget_usage_events (
@@ -3228,37 +3317,46 @@ export class SQLiteControlPlaneStore {
         billed_usd, currency, dedup_key, metadata_json, created_at
       ) VALUES (
         ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15,
-        ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29
+        ?16, ?17, ?18, ?19, ?20, ?21, ?22, COALESCE(?23, 0), ?24, ?25, ?26, ?27, ?28, ?29
       )
-      ON CONFLICT(id) DO UPDATE SET
-        scope = excluded.scope,
-        source = excluded.source,
-        provider = excluded.provider,
-        harness = excluded.harness,
-        transport = excluded.transport,
-        model = excluded.model,
-        agent_id = excluded.agent_id,
-        endpoint_id = excluded.endpoint_id,
-        session_id = excluded.session_id,
-        project_root = excluded.project_root,
-        conversation_id = excluded.conversation_id,
-        message_id = excluded.message_id,
-        invocation_id = excluded.invocation_id,
-        flight_id = excluded.flight_id,
-        work_id = excluded.work_id,
-        occurred_at = excluded.occurred_at,
-        input_tokens = excluded.input_tokens,
-        output_tokens = excluded.output_tokens,
-        reasoning_output_tokens = excluded.reasoning_output_tokens,
-        cache_creation_input_tokens = excluded.cache_creation_input_tokens,
-        cache_read_input_tokens = excluded.cache_read_input_tokens,
-        total_tokens = excluded.total_tokens,
-        estimated_usd = excluded.estimated_usd,
-        billed_usd = excluded.billed_usd,
-        currency = excluded.currency,
-        dedup_key = excluded.dedup_key,
-        metadata_json = excluded.metadata_json,
-        created_at = excluded.created_at`,
+      ON CONFLICT DO UPDATE SET
+        provider = COALESCE(excluded.provider, provider),
+        harness = COALESCE(excluded.harness, harness),
+        transport = COALESCE(excluded.transport, transport),
+        model = COALESCE(excluded.model, model),
+        agent_id = COALESCE(excluded.agent_id, agent_id),
+        endpoint_id = COALESCE(excluded.endpoint_id, endpoint_id),
+        session_id = COALESCE(excluded.session_id, session_id),
+        project_root = COALESCE(excluded.project_root, project_root),
+        conversation_id = COALESCE(excluded.conversation_id, conversation_id),
+        message_id = COALESCE(excluded.message_id, message_id),
+        invocation_id = COALESCE(excluded.invocation_id, invocation_id),
+        flight_id = COALESCE(excluded.flight_id, flight_id),
+        work_id = COALESCE(excluded.work_id, work_id),
+        currency = COALESCE(excluded.currency, currency),
+        occurred_at = CASE WHEN occurred_at IS NULL OR excluded.occurred_at > occurred_at THEN excluded.occurred_at ELSE occurred_at END,
+        input_tokens = CASE WHEN input_tokens IS NULL OR excluded.input_tokens > input_tokens THEN excluded.input_tokens ELSE input_tokens END,
+        output_tokens = CASE WHEN output_tokens IS NULL OR excluded.output_tokens > output_tokens THEN excluded.output_tokens ELSE output_tokens END,
+        reasoning_output_tokens = CASE WHEN reasoning_output_tokens IS NULL OR excluded.reasoning_output_tokens > reasoning_output_tokens THEN excluded.reasoning_output_tokens ELSE reasoning_output_tokens END,
+        cache_creation_input_tokens = CASE WHEN cache_creation_input_tokens IS NULL OR excluded.cache_creation_input_tokens > cache_creation_input_tokens THEN excluded.cache_creation_input_tokens ELSE cache_creation_input_tokens END,
+        cache_read_input_tokens = CASE WHEN cache_read_input_tokens IS NULL OR excluded.cache_read_input_tokens > cache_read_input_tokens THEN excluded.cache_read_input_tokens ELSE cache_read_input_tokens END,
+        total_tokens = CASE WHEN total_tokens IS NULL OR excluded.total_tokens > total_tokens THEN excluded.total_tokens ELSE total_tokens END,
+        estimated_usd = CASE WHEN estimated_usd IS NULL OR excluded.estimated_usd > estimated_usd THEN excluded.estimated_usd ELSE estimated_usd END,
+        billed_usd = CASE
+          WHEN json_extract(excluded.metadata_json, '$.billingMode') = 'subscription' THEN 0
+          WHEN json_extract(excluded.metadata_json, '$.billingMode') = 'unknown'
+            AND json_extract(metadata_json, '$.billingMode') = 'subscription' THEN 0
+          WHEN json_extract(metadata_json, '$.billingMode') = 'subscription' THEN excluded.billed_usd
+          WHEN billed_usd IS NULL OR excluded.billed_usd > billed_usd THEN excluded.billed_usd ELSE billed_usd END,
+        metadata_json = CASE WHEN json_extract(excluded.metadata_json, '$.billingMode') = 'unknown'
+          AND json_extract(metadata_json, '$.billingMode') IN ('api','subscription')
+          THEN json_set(excluded.metadata_json, '$.billingMode', json_extract(metadata_json, '$.billingMode'))
+          ELSE excluded.metadata_json END
+      WHERE scope = excluded.scope AND source = excluded.source
+        AND dedup_key IS excluded.dedup_key
+        AND occurred_at <= excluded.occurred_at
+        AND (session_id IS NULL OR excluded.session_id IS NULL OR session_id = excluded.session_id)
+        AND (total_tokens IS NULL OR ?23 IS NULL OR excluded.total_tokens >= total_tokens)`,
     ).run(
       record.id,
       record.scope,
@@ -3277,22 +3375,36 @@ export class SQLiteControlPlaneStore {
       record.flightId ?? null,
       record.workId ?? null,
       record.occurredAt,
-      record.inputTokens ?? null,
-      record.outputTokens ?? null,
-      record.reasoningOutputTokens ?? null,
-      record.cacheCreationInputTokens ?? null,
-      record.cacheReadInputTokens ?? null,
-      record.totalTokens ?? null,
+      input,
+      output,
+      record.reasoningOutputTokens ?? 0,
+      record.cacheCreationInputTokens ?? 0,
+      record.cacheReadInputTokens ?? 0,
+      total,
       record.estimatedUsd ?? null,
-      record.billedUsd ?? null,
-      record.currency ?? null,
+      mode === "subscription" ? 0 : record.billedUsd ?? null,
+      record.currency ?? "USD",
       record.dedupKey ?? null,
-      stringify(record.metadata),
+      stringify({ ...record.metadata, billingMode: mode }),
       createdAt,
     );
   }
 
-  listBudgetUsageEvents(options: BudgetUsageListOptions = {}): BudgetUsageRecord[] {
+  budget(query: import("./broker-budget.js").BudgetQuery) {
+    if (query.kind === "ingest" || query.kind === "observations") {
+      (this.db as SQLiteTransactionalDatabase).transaction(() => {
+        for (const record of query.records) {
+          if (query.kind === "observations") this.recordHarnessUsage(record);
+          else this.recordBudgetUsageEvent(record);
+        }
+      })();
+      return { ok: true, accepted: query.records.length };
+    }
+    return query.kind === "summary" ? this.summarizeBudgetUsage(query.filters)
+      : { usage: this.listBudgetUsageEvents(query.filters) };
+  }
+
+  private budgetWhere(options: BudgetUsageListOptions) {
     const predicates: string[] = [];
     const params: SQLiteBinding[] = [];
     const addPredicate = (sql: string, value: SQLiteBinding): void => {
@@ -3301,6 +3413,7 @@ export class SQLiteControlPlaneStore {
     };
 
     if (options.scope) addPredicate("scope = ?", options.scope);
+    if (options.workId) addPredicate("work_id = ?", options.workId);
     if (options.provider) addPredicate("provider = ?", options.provider);
     if (options.agentId) addPredicate("agent_id = ?", options.agentId);
     if (options.endpointId) addPredicate("endpoint_id = ?", options.endpointId);
@@ -3311,6 +3424,54 @@ export class SQLiteControlPlaneStore {
     if (typeof options.until === "number") addPredicate("occurred_at <= ?", options.until);
 
     const where = predicates.length > 0 ? `WHERE ${predicates.join(" AND ")}` : "";
+    return { where, params };
+  }
+
+  summarizeBudgetUsage(options: BudgetUsageListOptions = {}): BudgetUsageSummary {
+    const { where, params } = this.budgetWhere(options);
+    type SummaryRow = BudgetUsageTotals & {
+      mode: BudgetBillingMode; models: string; sources: string; firstOccurredAt: number; lastOccurredAt: number;
+    };
+    // One indexed scan; at most three groups cross the SQLite boundary.
+    const rows = queryAllDynamic<SummaryRow>(this.readDb, `SELECT
+        CASE json_extract(metadata_json, '$.billingMode')
+          WHEN 'subscription' THEN 'subscription' WHEN 'api' THEN 'api' ELSE 'unknown' END AS mode,
+        count(*) AS eventCount, count(*) - count(estimated_usd) AS unpricedEventCount,
+        min(occurred_at) AS firstOccurredAt, max(occurred_at) AS lastOccurredAt,
+        total(input_tokens) AS inputTokens, total(output_tokens) AS outputTokens,
+        total(reasoning_output_tokens) AS reasoningOutputTokens,
+        total(cache_read_input_tokens) AS cacheRead, total(cache_creation_input_tokens) AS cacheWrite,
+        total(COALESCE(total_tokens, COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0))) AS totalTokens,
+        sum(estimated_usd) AS estimatedUsd, sum(billed_usd) AS billedUsd,
+        json_group_array(DISTINCT model) FILTER (WHERE model IS NOT NULL) AS models,
+        json_group_array(DISTINCT source) AS sources
+      FROM budget_usage_events ${where} GROUP BY mode ORDER BY mode`, params);
+    const empty = (): BudgetUsageTotals => ({
+      eventCount: 0, unpricedEventCount: 0, inputTokens: 0, outputTokens: 0, reasoningOutputTokens: 0,
+      cacheRead: 0, cacheWrite: 0, totalTokens: 0, estimatedUsd: null, billedUsd: null,
+    });
+    const byBillingMode = { api: empty(), subscription: empty(), unknown: empty() };
+    const all = empty();
+    for (const { mode, models, sources, firstOccurredAt, lastOccurredAt, ...totals } of rows) {
+      if (mode === "subscription") totals.billedUsd = 0; // Includes legacy unpriced snapshots.
+      byBillingMode[mode] = totals;
+      for (const key of Object.keys(all) as (keyof BudgetUsageTotals)[]) {
+        const value = totals[key];
+        if (value != null) all[key] = (all[key] ?? 0) + value;
+      }
+    }
+    const distinct = <T extends string>(key: "models" | "sources") =>
+      [...new Set(rows.flatMap(row => JSON.parse(row[key]) as T[]))].sort();
+    return {
+      ...all, byBillingMode, billingModes: rows.map(row => row.mode),
+      firstOccurredAt: rows.length ? Math.min(...rows.map(row => row.firstOccurredAt)) : null,
+      lastOccurredAt: rows.length ? Math.max(...rows.map(row => row.lastOccurredAt)) : null,
+      models: distinct("models"), sources: distinct("sources"),
+    };
+  }
+
+  listBudgetUsageEvents(options: BudgetUsageListOptions = {}): BudgetUsageRecord[] {
+    const { where, params } = this.budgetWhere(options);
     const rows = queryAllDynamic<BudgetUsageRow>(
       this.readDb,
       `SELECT *
@@ -3841,6 +4002,20 @@ export class SQLiteControlPlaneStore {
         recorded.completedAt ?? null,
         options.preserveCurrent ? 1 : 0,
       );
+
+      if (recorded.metadata?.usage) {
+        const usage = budgetUsageFromFlight(recorded);
+        if (usage) {
+          const parent = this.db.query("SELECT * FROM invocations WHERE id = ?1").get(recorded.invocationId) as InvocationRow | null;
+          if (parent) {
+            const invocation = invocationRequestFromRow(parent);
+            usage.workId ??= resolveInvocationCollaborationRecordId(invocation) ?? invocationStringValue(invocation, "workId");
+            usage.conversationId ??= invocation.conversationId;
+            usage.messageId ??= invocation.messageId;
+          }
+          this.recordHarnessUsage(usage);
+        }
+      }
 
       // Dual-write the flight's status onto the merged invocation record
       // (Phase 3 flight→invocation storage merge, expand phase). Reads still

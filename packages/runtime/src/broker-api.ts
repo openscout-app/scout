@@ -1,3 +1,4 @@
+import { budgetRead, budgetWrite, type BudgetQuery } from "./broker-budget.js";
 import { existsSync } from "node:fs";
 import { request as httpRequest } from "node:http";
 import { join } from "node:path";
@@ -220,6 +221,7 @@ export type ScoutBrokerConversationsResponse = {
 };
 
 export type ActiveScoutBrokerService = {
+  budget?: (query: BudgetQuery) => Promise<unknown>;
   /** Local assistant answerer leases; never included in snapshots. */
   assistantClaims?: import("./broker-assistant-claims.js").BrokerAssistantClaims;
   baseUrl: string;
@@ -1236,6 +1238,11 @@ export async function maybeReadJsonFromActiveScoutBrokerService<T>(
 
   const url = new URL(path, normalizeBaseUrl(baseUrl));
 
+  const budgetSession = url.pathname.match(/^\/v1\/budget\/sessions\/([^/]+)$/);
+  if (service.budget && (budgetSession || url.pathname === "/v1/budget/usage" || url.pathname === "/v1/budget/summary")) {
+    return handled(await service.budget(budgetRead(url, budgetSession?.[1])) as T);
+  }
+
   if (url.pathname === "/health") {
     return handled(await service.readHealth() as T);
   }
@@ -1443,6 +1450,10 @@ export async function maybePostJsonToActiveScoutBrokerService<T>(
   }
 
   const url = new URL(path, normalizeBaseUrl(baseUrl));
+
+  if (service.budget && url.pathname === "/v1/budget/usage") {
+    return handled(await service.budget(budgetWrite(body)) as T);
+  }
 
   if (url.pathname === "/v1/commands") {
     return handled(await service.executeCommand(body as ControlCommand) as T);

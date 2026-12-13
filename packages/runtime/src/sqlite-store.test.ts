@@ -8,6 +8,7 @@ import type { WorkItemRecord } from "@openscout/protocol";
 
 import { applyControlPlaneSchemaMigrations } from "./control-plane-migrations.ts";
 import { CONTROL_PLANE_SCHEMA_VERSION } from "./schema.ts";
+import { transcriptBudgetUsage } from "./budget-observations.js";
 import { SQLiteControlPlaneStore } from "./sqlite-store.ts";
 
 const dbRoots = new Set<string>();
@@ -920,6 +921,49 @@ describe("SQLiteControlPlaneStore", () => {
     }
   });
 
+  test("allocates a rescanned lifetime snapshot across late, retried and new flight turns once", () => {
+    const store = createStore();
+    try {
+      seedAgent(store);
+      const at = 1_800_000_000_000;
+      const snapshot = transcriptBudgetUsage({
+        source: "codex", sessionId: "native", model: "gpt-5.4", transcriptPath: "unused",
+        tokens: { input: 150, cacheRead: 50, cacheWrite: 0, output: 40 },
+        complete: true, scannedBytes: 1, size: 1, lastTurn: null,
+      }, at)!;
+      const scan = () => store.budget({ kind: "observations", records: [snapshot] });
+      const turn = (id: string, occurredAt: number) => store.upsertEndpoint({
+        id: "endpoint", nodeId: "node-1", agentId: "agent-1", sessionId: "route",
+        harness: "codex", transport: "codex_app_server", state: "idle",
+        metadata: {
+          model: "gpt-5.4", usage: { inputTokens: 100, cachedInputTokens: 25, outputTokens: 20 },
+          budgetContext: { sessionId: "native", workId: "w", flightId: id, invocationId: "i-" + id, occurredAt },
+        },
+      });
+      scan();
+      turn("a", at - 10);
+      turn("a", at - 10);
+      scan();
+      expect(store.summarizeBudgetUsage({ sessionId: "native" })).toMatchObject({ totalTokens: 240, cacheRead: 50 });
+      snapshot.billingMode = "subscription"; // A later quota read identifies the plan.
+      snapshot.billedUsd = 0;
+      scan();
+      turn("b", at - 1);
+      scan();
+      turn("c", at + 1);
+      scan();
+      expect(store.summarizeBudgetUsage()).toMatchObject({
+        eventCount: 3, totalTokens: 360, cacheRead: 75, billedUsd: 0,
+        byBillingMode: {
+          subscription: { eventCount: 2, totalTokens: 240, billedUsd: 0 },
+          unknown: { eventCount: 1, totalTokens: 120, billedUsd: null },
+        },
+      });
+      expect(store.summarizeBudgetUsage({ workId: "w", flightId: "a", invocationId: "i-a" }))
+        .toMatchObject({ eventCount: 1, totalTokens: 120 });
+    } finally { store.close(); }
+  });
+
   test("records budget observations from endpoint provider metadata", () => {
     const store = createStore();
 
@@ -1176,7 +1220,7 @@ describe("SQLiteControlPlaneStore", () => {
         transport: "claude_stream_json",
         model: "claude-sonnet-4.5",
         sessionId: "claude-session",
-        inputTokens: 12,
+        inputTokens: 197, // inclusive of cache reads and writes
         outputTokens: 24,
         cacheReadInputTokens: 125,
         cacheCreationInputTokens: 60,
@@ -2237,6 +2281,25 @@ describe("invocation flight-status shadow columns", () => {
     } finally {
       store.close();
     }
+  });
+
+  test("a flight with its own provider receipt meters once even without an endpoint upsert", () => {
+    const store = createStore();
+    try {
+      seedInvocation(store);
+      const flight = {
+        id: "flight-status-1", invocationId: "inv-status-1", requesterId: "operator", targetAgentId: "agent-1",
+        state: "completed", completedAt: 1_800_000_000_000,
+        metadata: {
+          dispatchAck: { sessionId: "s", endpointId: "e", harness: "opencode", transport: "opencode_acp" },
+          model: "openai/gpt-5.6-sol", usage: { inputTokens: 100, outputTokens: 10, costUsd: 0.05 },
+        },
+      } as const;
+      store.recordFlight(flight);
+      store.recordFlight(flight);
+      expect(store.summarizeBudgetUsage({ sessionId: "s", flightId: flight.id, invocationId: flight.invocationId }))
+        .toMatchObject({ eventCount: 1, totalTokens: 110, billedUsd: 0.05, estimatedUsd: expect.closeTo(0.0006, 8) });
+    } finally { store.close(); }
   });
 
   test("recordFlight dual-writes the flight status onto the invocation row", () => {

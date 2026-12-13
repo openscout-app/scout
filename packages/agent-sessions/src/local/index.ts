@@ -109,6 +109,10 @@ export type LocalAgentTransport =
 export type LocalAgentWarmth = "warm" | "lazy";
 
 export type LocalAgentUsage = {
+  reasoningOutputTokens?: number;
+  cacheCreationInputTokens?: number;
+  planType?: string;
+  authMode?: string;
   inputTokens?: number;
   outputTokens?: number;
   cachedInputTokens?: number;
@@ -728,10 +732,11 @@ function readUsageRecord(record: Record<string, unknown> | undefined): LocalAgen
       ?? numberValue(record.completion_tokens),
     cachedInputTokens: numberValue(record.cachedInputTokens)
       ?? numberValue(record.cached_input_tokens),
-    cacheWriteTokens: numberValue(record.cacheWriteTokens),
+    cacheWriteTokens: numberValue(record.cacheWriteTokens) ?? numberValue(record.cacheCreationInputTokens),
+    reasoningOutputTokens: numberValue(record.reasoningOutputTokens) ?? numberValue(record.reasoningTokens),
     totalTokens: numberValue(record.totalTokens)
       ?? numberValue(record.total_tokens),
-    costUsd: numberValue(record.costUsd),
+    costUsd: numberValue(record.costUsd) ?? numberValue(record.estimatedUsd),
   };
 
   return Object.values(usage).some((value) => typeof value === "number") ? usage : undefined;
@@ -940,12 +945,7 @@ async function createCodexLocalAgentClient(
         warm,
       },
       ...(result.usage ? {
-        usage: {
-          inputTokens: result.usage.inputTokens,
-          outputTokens: result.usage.outputTokens,
-          cachedInputTokens: result.usage.cachedInputTokens,
-          totalTokens: result.usage.totalTokens,
-        },
+        usage: result.usage,
       } : {}),
       metadata: {
         providerMeta: {

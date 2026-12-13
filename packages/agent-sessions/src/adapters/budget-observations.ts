@@ -1,3 +1,4 @@
+import { readObservedProviderBudgetObservations } from "./budget-common.js";
 import type {
   AdapterBudgetObservationInput,
   AdapterBudgetObservations,
@@ -31,5 +32,13 @@ export function readAdapterBudgetObservations(
   if (hint.includes("claude")) {
     return readClaudeCodeBudgetObservations(input, now);
   }
-  return emptyObservations();
+  if (!/(?:^|[ _-])(pi|opencode|antigravity|gemini|grok|kimi|cursor|devin|openclaw|acp|openai)(?:$|[ _-])/.test(hint)) {
+    return emptyObservations();
+  }
+  const harness = input.harness ?? input.adapterType ?? input.transport ?? "unknown";
+  return readObservedProviderBudgetObservations(input, {
+    provider: harness,
+    usageMetadataSource: `${harness}.providerMeta.usage`,
+    includeQuotaWindows: true,
+  }, now);
 }

@@ -139,6 +139,7 @@ export type BrokerCoreServiceDeps = {
   readStartupStatus?: () => ScoutBrokerStartupStatus;
   readStorageStatus?: () => ScoutBrokerStorageStatus;
   readMemoryStatus?: () => unknown;
+  budget?: ActiveScoutBrokerService["budget"];
   readHome?: () => Promise<unknown>;
   readMeshNodeState?: (query?: import("./mesh-node-state.js").MeshNodeStateQuery) => Promise<unknown> | unknown;
   readCapabilities?: (
@@ -910,6 +911,7 @@ export function createBrokerCoreService(
         },
       };
     },
+    budget: deps.budget,
     readHome: deps.readHome,
     readMeshNodeState: deps.readMeshNodeState,
     readNode: async () => deps.localNode,

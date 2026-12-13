@@ -1423,6 +1423,7 @@ describe("BrokerLocalInvocationService", () => {
       invokeResult: {
         output: "session reply",
         externalSessionId: "provider-session-1",
+        metadata: { usage: { inputTokens: 120 } },
       },
       now: 25_000,
     });
@@ -1451,6 +1452,9 @@ describe("BrokerLocalInvocationService", () => {
       state: "idle",
       metadata: expect.objectContaining({
         externalSessionId: "provider-session-1",
+        budgetContext: expect.objectContaining({
+          sessionId: "provider-session-1", flightId: "flight-1", invocationId: "invocation-1",
+        }),
         pendingExternalSession: false,
       }),
     }));
