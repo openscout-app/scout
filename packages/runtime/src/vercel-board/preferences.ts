@@ -109,12 +109,12 @@ export class BoardPreferences {
 
   private async read(generation: number) {
     const messages: VercelBoardWireMessage[] = [];
-    let after: string | undefined;
+    let after = "0";
     let truncated = false;
     for (let pageIndex = 0; pageIndex < MAX_CONTROL_PAGES; pageIndex++) {
       const page = await this.transport.channelMessages({
         channel: SCOUT_CONTROL_CHANNEL,
-        ...(after ? { after } : {}),
+        after,
         limit: CONTROL_PAGE_LIMIT,
       });
       if (generation !== this.generation) return;

@@ -284,7 +284,12 @@ export class VercelBoardFollower {
     const { connection, store, mirror } = this.deps;
     if (delta) {
       const controlChanged = cursorChannel === "scout/control"
-        || [...read.messages.values()].some(message => message.channel === "scout/control");
+        || [...read.messages.values()].some(message => message.channel === "scout/control")
+        || [...read.deleted.entries()].some(([id, channel]) =>
+          channel === "scout/control"
+          || channel === VERCEL_BOARD_BOARD_CURSOR_CHANNEL
+          || mirror.message(connection.id, id)?.channel === "scout/control",
+        );
       await this.deps.beforeDelta?.(controlChanged);
     }
     const newer = [...read.messages.values()].filter(message => message.version > (mirror.version(connection.id, message.id) ?? -1));
