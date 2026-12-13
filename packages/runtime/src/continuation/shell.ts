@@ -39,8 +39,6 @@ export function shellSegments(command: string, depth = 0): ShellSegment[] {
   let piped = false;
   let redirects: string[] = [];
   let redirectNext = false;
-  type PendingHeredoc = { delimiter: string; stripTabs: boolean; quoted: boolean; shellCommand: boolean };
-  let pendingHeredocs: PendingHeredoc[] = [];
   const endWord = () => {
     if (!started) return;
     if (redirectNext) { redirects.push(word); redirectNext = false; } else words.push(word);
@@ -58,47 +56,6 @@ export function shellSegments(command: string, depth = 0): ShellSegment[] {
     words = [];
     text = "";
     redirects = [];
-  };
-  const isShellInterpreter = (segmentWords: string[]): boolean => {
-    const head = unwrap(segmentWords).words[0];
-    return Boolean(head && /^(?:ba|z|da|k|fi|c|tc)?sh$/.test(head));
-  };
-  const consumeHeredocs = (startIndex: number): number => {
-    let cursor = startIndex;
-    const queue = pendingHeredocs;
-    pendingHeredocs = [];
-    for (const doc of queue) {
-      const bodyLines: string[] = [];
-      while (cursor < command.length) {
-        const nl = command.indexOf("\n", cursor);
-        const line = nl < 0 ? command.slice(cursor) : command.slice(cursor, nl);
-        cursor = nl < 0 ? command.length : nl + 1;
-        const trimmed = doc.stripTabs ? line.replace(/^\t+/, "") : line;
-        if (trimmed === doc.delimiter) break;
-        bodyLines.push(line);
-      }
-      const body = bodyLines.join("\n");
-      if (!body) continue;
-      if (doc.shellCommand) {
-        nested.push(body);
-      } else if (!doc.quoted) {
-        // Unquoted heredocs still expand $(...) and `...` in the shell.
-        for (let i = 0; i < body.length; i++) {
-          if (body[i] === "\\" && body[i + 1] !== undefined) { i++; continue; }
-          if (body[i] === "$" && body[i + 1] === "(") {
-            const sub = balanced(body, i + 1);
-            nested.push(sub.inner);
-            i = sub.end;
-          } else if (body[i] === "`") {
-            const close = body.indexOf("`", i + 1);
-            const end = close < 0 ? body.length : close;
-            nested.push(body.slice(i + 1, end));
-            i = end;
-          }
-        }
-      }
-    }
-    return cursor - 1;
   };
   for (let index = 0; index < command.length; index++) {
     const char = command[index]!;
@@ -146,48 +103,8 @@ export function shellSegments(command: string, depth = 0): ShellSegment[] {
       index = close;
       continue;
     }
-    if (char === "<" && next === "<" && command[index + 2] !== "<") {
-      endWord();
-      let scan = index + 2;
-      let stripTabs = false;
-      if (command[scan] === "-") { stripTabs = true; scan++; }
-      while (scan < command.length && (command[scan] === " " || command[scan] === "\t")) scan++;
-      let delimiter = "";
-      let delimQuoted = false;
-      let delimQuote: "'" | '"' | null = null;
-      while (scan < command.length) {
-        const c = command[scan]!;
-        if (delimQuote) {
-          if (c === delimQuote) { delimQuote = null; scan++; continue; }
-          delimiter += c;
-          scan++;
-          continue;
-        }
-        if (c === "'" || c === '"') { delimQuote = c; delimQuoted = true; scan++; continue; }
-        if (c === "\\" && scan + 1 < command.length) { delimQuoted = true; delimiter += command[scan + 1]!; scan += 2; continue; }
-        if (/[\s;&|<>()]/.test(c)) break;
-        delimiter += c;
-        scan++;
-      }
-      if (delimiter) {
-        pendingHeredocs.push({
-          delimiter,
-          stripTabs,
-          quoted: delimQuoted,
-          shellCommand: isShellInterpreter(words),
-        });
-        text += command.slice(index, scan);
-        index = scan - 1;
-        continue;
-      }
-    }
     if (char === "(" || char === ")" || char === "{" && /\s/.test(next ?? " ") || char === "}" && !started) { endSegment(false); continue; }
-    if (char === "\n") {
-      endSegment(false);
-      if (pendingHeredocs.length > 0) index = consumeHeredocs(index + 1);
-      continue;
-    }
-    if (char === ";") { endSegment(false); continue; }
+    if (char === ";" || char === "\n") { endSegment(false); continue; }
     if (char === "&" && next === "&") { endSegment(false); index++; continue; }
     if (char === "|" && next === "|") { endSegment(false); index++; continue; }
     if (char === "|") { endSegment(true); if (next === "&") index++; continue; }
