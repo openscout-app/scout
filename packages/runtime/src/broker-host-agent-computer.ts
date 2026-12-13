@@ -1056,10 +1056,10 @@ export function createHostAgentComputer(deps: HostAgentComputerDeps = {}): HostA
   const setupPromptCooldownMs = deps.setupPromptCooldownMs ?? 15_000;
   const setupPromptedAt = new Map<string, number>();
 
-  function promptComputerSetup(
+  async function promptComputerSetup(
     missing: readonly ComputerMissingPermission[],
     reason?: string,
-  ): { missingPermissions: ComputerMissingPermission[]; setupUrl: string; setupPrompted: boolean } | null {
+  ): Promise<{ missingPermissions: ComputerMissingPermission[]; setupUrl: string; setupPrompted: boolean } | null> {
     const unique = [...new Set(missing)];
     if (unique.length === 0) return null;
     const setupUrl = buildComputerSetupUrl(unique, reason);
@@ -1069,37 +1069,36 @@ export function createHostAgentComputer(deps: HostAgentComputerDeps = {}): HostA
       const nowMs = Date.now();
       const last = setupPromptedAt.get(key) ?? 0;
       if (nowMs - last >= setupPromptCooldownMs) {
-        setupPromptedAt.set(key, nowMs);
         try {
-          void Promise.resolve(defaultOpenSetupUrl(setupUrl)).catch(() => {});
+          await defaultOpenSetupUrl(setupUrl);
+          setupPromptedAt.set(key, nowMs);
           setupPrompted = true;
         } catch {
-          // Non-fatal: setupUrl is still returned to the caller.
+          // Non-fatal: do not burn cooldown or claim setupPrompted when launch failed.
         }
       }
     }
     return { missingPermissions: unique, setupUrl, setupPrompted };
   }
 
-  function missingPermissionsFromError(code: string | undefined, detail: string): ComputerMissingPermission[] {
-    const missing: ComputerMissingPermission[] = [];
-    const lower = `${code ?? ""} ${detail}`.toLowerCase();
-    if (code === "accessibility_denied" || /\baccessibility\b/.test(lower) && /\b(denied|missing|required|grant|not trusted|unavailable)\b/.test(lower)) {
-      missing.push("accessibility");
-    }
-    if (code === "screen_recording_denied" || /\bscreen[\s_-]?recording\b/.test(lower) && /\b(denied|missing|required|grant|unavailable)\b/.test(lower)) {
-      missing.push("screen_recording");
-    }
-    return missing;
+  /** Only explicit bracket codes trigger setup prompts; free-form prose is never parsed. */
+  function missingPermissionsFromCode(code: string | undefined): ComputerMissingPermission[] {
+    if (code === "accessibility_denied") return ["accessibility"];
+    if (code === "screen_recording_denied") return ["screen_recording"];
+    return [];
   }
 
   /** Maps by the bracket code only. The agent's prose is carried as detail, never read. */
-  function refused(reply: HeldAgentReply, leaseId?: string): HostAgentComputerAnswer {
+  async function refused(reply: HeldAgentReply, leaseId?: string): Promise<HostAgentComputerAnswer> {
     if (reply.failure) return noAnswer(reply);
     const message = typeof reply.error === "string" ? reply.error : "";
     const code = BRACKET_CODE.exec(message)?.[1];
     const detail = message.replace(BRACKET_CODE, "").slice(0, HOST_AGENT_COMPUTER_LIMITS.resultString);
-    const setup = promptComputerSetup(missingPermissionsFromError(code, detail));
+    if (code === "unsupported") {
+      // The agent has no such method, or removed it and names the replacement.
+      return { status: 503, body: scrubbed({ error: "host_agent_unsupported", ...(detail ? { detail } : {}) }) };
+    }
+    const setup = await promptComputerSetup(missingPermissionsFromCode(code));
     const setupFields = setup
       ? {
           missingPermissions: setup.missingPermissions,
@@ -1108,13 +1107,9 @@ export function createHostAgentComputer(deps: HostAgentComputerDeps = {}): HostA
           next: `Grant ${setup.missingPermissions.join(" and ")} in the Scout Computer setup card (${setup.setupUrl}) and retry.`,
         }
       : {};
-    if (code === "unsupported") {
-      // The agent has no such method, or removed it and names the replacement.
-      return { status: 503, body: scrubbed({ error: "host_agent_unsupported", ...(detail ? { detail } : {}) }) };
-    }
     const status = code ? AGENT_CODE_STATUS[code] : undefined;
     if (!code) {
-      return { status: 502, body: scrubbed({ error: "host_agent_error", detail: detail || "Scout Computer refused the call without a reason.", ...setupFields }) };
+      return { status: 502, body: scrubbed({ error: "host_agent_error", detail: detail || "Scout Computer refused the call without a reason." }) };
     }
     if (status === undefined) {
       // A code newer than this list: still a 502, but the code is passed on so it can be read.
@@ -1165,6 +1160,26 @@ export function createHostAgentComputer(deps: HostAgentComputerDeps = {}): HostA
     return { agent: raw.toLowerCase(), identityVerified: caller?.identityVerified === true };
   }
 
+  function hasValidDriveBeginProposalInput(input: Fields | undefined): boolean {
+    if (!input) return false;
+    try {
+      const task = text(input, "task", { max: HOST_AGENT_COMPUTER_LIMITS.taskCharacters, required: true })?.trim();
+      if (!task) return false;
+      const targets = list(input, "targets", HOST_AGENT_COMPUTER_LIMITS.targets);
+      if (!targets?.length) return false;
+      for (const target of targets) {
+        if (target !== "agent-screen" && target !== "any-app" && !(BUNDLE_ID.test(target) && target.includes("."))) {
+          return false;
+        }
+      }
+      const tiers = list(input, "tiers", 2);
+      if (!tiers?.length || tiers.some((tier) => tier !== "read" && tier !== "act")) return false;
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   function checkPolicy(
     capability: ComputerPolicyCapability,
     input: Fields | undefined,
@@ -1177,14 +1192,18 @@ export function createHostAgentComputer(deps: HostAgentComputerDeps = {}): HostA
     const local = caller?.local ?? true;
     const verdict = evaluateComputerPolicy(policy, { agent, local, identityVerified }, capability);
     if (verdict.effect === "allow") return null;
+    // Only auto-propose an exact-agent rule for broker-verified local callers
+    // with a valid drive/begin request. Unverified sessions never auto-propose "*".
     const autoProposal = capability === "live_desktop"
       && options?.routeKey === "POST /drive/begin"
       && verdict.reason === "local_default_deny"
       && local
+      && verdict.identityVerified
+      && hasValidDriveBeginProposalInput(input)
       && caller?.proposeLiveDesktop
       ? caller.proposeLiveDesktop({
           agent: verdict.agent,
-          identityVerified: verdict.identityVerified,
+          identityVerified: true,
           task: typeof input?.task === "string" ? input.task : undefined,
         })
       : null;
@@ -1476,7 +1495,7 @@ export function createHostAgentComputer(deps: HostAgentComputerDeps = {}): HostA
         const missingForTiers: ComputerMissingPermission[] = [];
         if (tiers.includes("act") && snapshot.result.accessibility === "denied") missingForTiers.push("accessibility");
         if (tiers.includes("read") && snapshot.result.screenRecording === "denied") missingForTiers.push("screen_recording");
-        setupInfo = promptComputerSetup(missingForTiers, params.task);
+        setupInfo = await promptComputerSetup(missingForTiers, params.task);
       }
     }
     return {
@@ -2166,7 +2185,12 @@ export async function handleHostAgentComputerRoute(
   response: RuntimeHttpResponseLike,
   url: URL,
   service?: HostAgentComputer,
-  routeContext?: { operatorHub?: OperatorHubStore; verifiedAgentId?: string; principal?: ScoutPrincipal },
+  routeContext?: {
+    operatorHub?: OperatorHubStore;
+    verifiedAgentId?: string;
+    principal?: ScoutPrincipal;
+    canProposeComputerPolicy?: () => boolean;
+  },
 ): Promise<boolean> {
   if (!url.pathname.startsWith(`${HOST_AGENT_COMPUTER_PREFIX}/`)) return false;
   const starts = request.method === "POST" && url.pathname === "/v1/host-agent/computer/start";
@@ -2203,12 +2227,13 @@ export async function handleHostAgentComputerRoute(
       ? {
           policy: routeContext.operatorHub.computerPolicy(),
           proposeLiveDesktop: ({ agent, identityVerified, task }) => {
-            const targetAgent = identityVerified ? agent : "*";
+            if (!identityVerified) return null;
+            if (routeContext.canProposeComputerPolicy && !routeContext.canProposeComputerPolicy()) return null;
             const rationale = task?.trim()
               ? `Allow Scout Computer on the live desktop: ${task.trim().slice(0, 240)}`
               : "Allow Scout Computer on the live desktop";
             return routeContext.operatorHub!.queueComputerPolicyProposal({
-              agent: targetAgent,
+              agent,
               capabilities: ["live_desktop"],
               rationale,
               proposedBy: routeContext.principal,

@@ -217,8 +217,10 @@ describe("second review", () => {
     ].join("\n");
     expect(bash(file, heredocEdit)).toMatchObject({ act: "continue" });
 
-    // Real .key / .pem files remain strictly guarded even in auto mode.
-    expect(bash(file, "cat server.key")).toMatchObject({ act: "notify", risk: "secrets" });
-    expect(bash(file, "cat ./certs/tls.pem")).toMatchObject({ act: "notify", risk: "secrets" });
+    // Real .key / .pem / .p12 / .pfx files (including punctuation and dotfiles) remain strictly guarded in both Read and Bash.
+    for (const secretPath of ["server.key", "./certs/tls.pem", "certs/.key", "certs/server (1).pem", "client[2].p12", "backup,old.pfx"]) {
+      expect(native(file, "Read", { file_path: secretPath }), `Read ${secretPath}`).toMatchObject({ act: "notify", risk: "secrets" });
+      expect(bash(file, `cat '${secretPath}'`), `Bash ${secretPath}`).toMatchObject({ act: "notify", risk: "secrets" });
+    }
   });
 });

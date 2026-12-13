@@ -241,7 +241,7 @@ describe("Scout Computer Unix NDJSON transport, on-demand launcher, and policy",
     }
   });
 
-  test("local_default_deny on live screen auto-queues one idempotent Hub proposal while explicit deny never proposes", async () => {
+  test("local_default_deny on live screen auto-queues one idempotent Hub proposal only for verified callers with valid requests", async () => {
     const dir = mkdtempSync(join(tmpdir(), "sc-hub-auto-"));
     const hubPath = join(dir, "hub.json");
     try {
@@ -255,40 +255,89 @@ describe("Scout Computer Unix NDJSON transport, on-demand launcher, and policy",
       });
 
       const proposeLiveDesktop = ({ agent, identityVerified, task }: { agent: string; identityVerified: boolean; task?: string }) =>
-        store.queueComputerPolicyProposal({
-          agent: identityVerified ? agent : "*",
-          capabilities: ["live_desktop"],
-          rationale: task ? `Allow live desktop: ${task}` : "Allow live desktop",
-          proposedBy: { kind: "local_process", transport: "loopback" },
-        });
+        identityVerified
+          ? store.queueComputerPolicyProposal({
+              agent,
+              capabilities: ["live_desktop"],
+              rationale: task ? `Allow live desktop: ${task}` : "Allow live desktop",
+              proposedBy: { kind: "local_process", transport: "loopback" },
+            })
+          : null;
 
-      const first = await service.handle("POST /v1/host-agent/computer/drive/begin", {
+      // 1. Unverified caller MUST NOT auto-propose wildcard "*".
+      const unverified = await service.handle("POST /v1/host-agent/computer/drive/begin", {
         task: "Type next prompt into Claude Desktop",
         targets: ["com.anthropic.claudefordesktop"],
         tiers: ["read", "act"],
         screen: "live",
       }, { agent: "scout", local: true, identityVerified: false, proposeLiveDesktop });
+      expect(unverified.status).toBe(403);
+      expect((unverified.body as { proposalId?: string }).proposalId).toBeUndefined();
+      expect(store.read().proposals).toHaveLength(0);
+
+      // 2. Malformed live request from a verified caller MUST NOT queue a proposal.
+      const malformed = await service.handle("POST /v1/host-agent/computer/drive/begin", {
+        task: "",
+        targets: [],
+        tiers: ["read"],
+        screen: "live",
+      }, { agent: "builder", local: true, identityVerified: true, proposeLiveDesktop });
+      expect(malformed.status).toBe(403);
+      expect((malformed.body as { proposalId?: string }).proposalId).toBeUndefined();
+      expect(store.read().proposals).toHaveLength(0);
+
+      // 3. Verified caller with a valid request queues ONE exact-agent pending proposal.
+      const first = await service.handle("POST /v1/host-agent/computer/drive/begin", {
+        task: "Type next prompt into Claude Desktop",
+        targets: ["com.anthropic.claudefordesktop"],
+        tiers: ["read", "act"],
+        screen: "live",
+      }, { agent: "builder", local: true, identityVerified: true, proposeLiveDesktop });
       expect(first.status).toBe(403);
       const firstId = (first.body as { proposalId?: string }).proposalId;
       expect(typeof firstId).toBe("string");
       expect((first.body as { proposalState?: string }).proposalState).toBe("pending");
       expect(store.read().proposals).toHaveLength(1);
+      expect(store.read().proposals[0]?.change).toEqual({
+        kind: "computer-policy",
+        upsertRule: { agent: "builder", effect: "allow", capabilities: ["live_desktop"] },
+      });
 
-      // Retrying with a different task reuses the existing pending proposal instead of duplicating it.
+      // Retrying with different task wording reuses the pending proposal and refreshes stale previews.
+      const policyUpdate = store.read();
+      policyUpdate.computerPolicy = applyComputerPolicyChange(policyUpdate.computerPolicy, {
+        upsertRule: { agent: "other", effect: "allow", capabilities: ["live_desktop"] },
+      });
+      store.write(policyUpdate);
       const second = await service.handle("POST /v1/host-agent/computer/drive/begin", {
         task: "Second attempt with different task wording",
         targets: ["com.anthropic.claudefordesktop"],
         tiers: ["read", "act"],
         screen: "live",
-      }, { agent: "scout", local: true, identityVerified: false, proposeLiveDesktop });
+      }, { agent: "builder", local: true, identityVerified: true, proposeLiveDesktop });
       expect((second.body as { proposalId?: string }).proposalId).toBe(firstId);
       expect(store.read().proposals).toHaveLength(1);
+      expect((store.read().proposals[0]?.preview as { before: { rules: unknown[] } }).before.rules).toHaveLength(1);
 
-      // Explicit deny rule must NEVER auto-propose.
+      // 4. Declined proposal suppresses immediate re-proposal.
+      const declinedState = store.read();
+      declinedState.proposals[0]!.state = "declined";
+      store.write(declinedState);
+      const afterDecline = await service.handle("POST /v1/host-agent/computer/drive/begin", {
+        task: "Retry after decline",
+        targets: ["com.anthropic.claudefordesktop"],
+        tiers: ["read"],
+        screen: "live",
+      }, { agent: "builder", local: true, identityVerified: true, proposeLiveDesktop });
+      expect(afterDecline.status).toBe(403);
+      expect((afterDecline.body as { proposalId?: string }).proposalId).toBeUndefined();
+      expect(store.read().proposals).toHaveLength(1);
+
+      // 5. Explicit deny rule must NEVER auto-propose.
       const state = store.read();
       state.proposals = [];
       state.computerPolicy = applyComputerPolicyChange(state.computerPolicy, {
-        upsertRule: { agent: "*", effect: "deny", capabilities: ["live_desktop"] },
+        upsertRule: { agent: "builder", effect: "deny", capabilities: ["live_desktop"] },
       });
       store.write(state);
 
@@ -297,7 +346,7 @@ describe("Scout Computer Unix NDJSON transport, on-demand launcher, and policy",
         targets: ["com.anthropic.claudefordesktop"],
         tiers: ["read"],
         screen: "live",
-      }, { agent: "scout", local: true, identityVerified: false, proposeLiveDesktop });
+      }, { agent: "builder", local: true, identityVerified: true, proposeLiveDesktop });
       expect(explicitDeny.status).toBe(403);
       expect((explicitDeny.body as { proposalId?: string }).proposalId).toBeUndefined();
       expect(store.read().proposals).toHaveLength(0);
@@ -306,13 +355,17 @@ describe("Scout Computer Unix NDJSON transport, on-demand launcher, and policy",
     }
   });
 
-  test("drive/begin and permission errors surface scout-computer://setup and rate-limit native setup prompts", async () => {
+  test("drive/begin and permission codes surface scout-computer://setup, ignore free-form prose, and handle launch failure", async () => {
     const opened: string[] = [];
+    let shouldFailOpen = true;
     const service = createHostAgentComputer({
-      openSetupUrl: (url) => { opened.push(url); },
+      openSetupUrl: async (url) => {
+        if (shouldFailOpen) throw new Error("open failed");
+        opened.push(url);
+      },
       setupPromptCooldownMs: 60_000,
       call: async (method) => {
-        if (method === "ping") return { ok: true, result: { methods: "drive.begin,permissions.snapshot,input.text,windows.order" } };
+        if (method === "ping") return { ok: true, result: { methods: "drive.begin,permissions.snapshot,input.text,input.key,windows.order" } };
         if (method === "permissions.snapshot") return { ok: true, result: { accessibility: "denied", screenRecording: "granted" } };
         if (method === "drive.begin") {
           return {
@@ -330,10 +383,14 @@ describe("Scout Computer Unix NDJSON transport, on-demand launcher, and policy",
         if (method === "input.text") {
           return { ok: false, error: "[accessibility_denied] Accessibility permission is denied." };
         }
+        if (method === "input.key") {
+          return { ok: false, error: "[helper_failed] accessibility denied in free-form prose" };
+        }
         return { ok: true, result: {} };
       },
     });
 
+    // First attempt fails to launch open(): reports setupPrompted: false and does NOT burn cooldown.
     const begun = await service.handle("POST /v1/host-agent/computer/drive/begin", {
       task: "Type into Claude Desktop",
       targets: ["com.anthropic.claudefordesktop"],
@@ -343,12 +400,13 @@ describe("Scout Computer Unix NDJSON transport, on-demand launcher, and policy",
     expect(begun.status).toBe(200);
     expect(begun.body).toMatchObject({
       missingPermissions: ["accessibility"],
-      setupPrompted: true,
+      setupPrompted: false,
     });
     expect(String((begun.body as { setupUrl?: string }).setupUrl)).toContain("scout-computer://setup?need=accessibility");
-    expect(opened).toHaveLength(1);
+    expect(opened).toHaveLength(0);
 
-    // Rapid follow-up failure on the same missing permission returns setupUrl without re-popping within cooldown.
+    // Once open() succeeds, explicit [accessibility_denied] opens once and engages cooldown.
+    shouldFailOpen = false;
     const driveToken = (begun.body as { driveToken: string }).driveToken;
     const failedAct = await service.handle("POST /v1/host-agent/computer/text", {
       leaseId: "lease-setup-1",
@@ -359,9 +417,32 @@ describe("Scout Computer Unix NDJSON transport, on-demand launcher, and policy",
     expect(failedAct.body).toMatchObject({
       error: "accessibility_denied",
       missingPermissions: ["accessibility"],
+      setupPrompted: true,
+    });
+    expect(opened).toHaveLength(1);
+
+    // Repeat within cooldown does not re-open.
+    const repeatAct = await service.handle("POST /v1/host-agent/computer/text", {
+      leaseId: "lease-setup-1",
+      driveToken,
+      bundleId: "com.anthropic.claudefordesktop",
+      text: "hello again",
+    });
+    expect(repeatAct.body).toMatchObject({
+      error: "accessibility_denied",
       setupPrompted: false,
     });
     expect(opened).toHaveLength(1);
+
+    // Free-form prose with a non-permission bracket code must NEVER trigger setupUrl.
+    const proseOnly = await service.handle("POST /v1/host-agent/computer/key", {
+      leaseId: "lease-setup-1",
+      driveToken,
+      bundleId: "com.anthropic.claudefordesktop",
+      key: "return",
+    });
+    expect(proseOnly.body).toMatchObject({ error: "helper_failed" });
+    expect((proseOnly.body as { setupUrl?: string }).setupUrl).toBeUndefined();
 
     // Client status() also surfaces missing permissions + setupUrl when denied.
     const client = createScoutComputerClient({

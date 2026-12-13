@@ -191,7 +191,8 @@ export class OperatorHubStore {
   /**
    * Idempotently queue a pending `computer-policy` allow proposal so the operator
    * sees it in Scout Web / Hub without mutating policy directly. Reuses any
-   * already-pending proposal for the exact same change.
+   * fresh already-pending proposal for the exact same change and proposer,
+   * respects prior declines, and never mutates active policy.
    */
   queueComputerPolicyProposal(input: {
     agent: string;
@@ -202,13 +203,29 @@ export class OperatorHubStore {
     const change = hubChange({
       kind: "computer-policy",
       upsertRule: { agent: input.agent, effect: "allow", capabilities: input.capabilities },
-    });
+    }) as Extract<HubChange, { kind: "computer-policy" }>;
     const canonicalChange = canonicalRequest(change);
+    const canonicalProposer = canonicalRequest(input.proposedBy ?? null);
     const state = this.read();
-    const existing = state.proposals.find(
-      (entry) => entry.state === "pending" && canonicalRequest(entry.change) === canonicalChange,
+    // Respect a prior operator decline for the same change instead of re-prompting.
+    const declined = state.proposals.some(
+      (entry) => entry.state === "declined" && canonicalRequest(entry.change) === canonicalChange,
     );
-    if (existing) return existing;
+    if (declined) return null;
+    const currentPreview = computerPolicyPreview(state.computerPolicy, change);
+    const canonicalCurrentPreview = canonicalRequest(currentPreview);
+    const existing = state.proposals.find(
+      (entry) =>
+        entry.state === "pending"
+        && canonicalRequest(entry.change) === canonicalChange
+        && canonicalRequest(entry.proposedBy ?? null) === canonicalProposer,
+    );
+    if (existing) {
+      if (canonicalRequest(existing.preview) === canonicalCurrentPreview) return existing;
+      existing.preview = currentPreview;
+      this.write(state);
+      return existing;
+    }
     const rationale = input.rationale.trim().slice(0, 2048) || "Allow Scout Computer capability";
     const requestId = `computer-policy:${input.agent}:${input.capabilities.join(",")}`;
     const id = this.proposalId(change, rationale, requestId, input.proposedBy);
@@ -224,7 +241,7 @@ export class OperatorHubStore {
       change,
       rationale,
       ...(input.proposedBy ? { proposedBy: input.proposedBy } : {}),
-      preview: computerPolicyPreview(state.computerPolicy, change as Extract<HubChange, { kind: "computer-policy" }>),
+      preview: currentPreview,
       state: "pending",
     };
     state.proposals.push(proposal);

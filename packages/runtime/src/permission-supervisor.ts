@@ -288,7 +288,8 @@ export function guardedCall(call: Omit<PermissionCall, "root">, root: string): G
       // `scp ~/.aws/credentials host:`), so every plain word and `--flag=value` is checked.
       for (const word of [...segment.words.slice(1), ...segment.redirects]) {
         const value = word.startsWith("-") ? (word.includes("=") ? word.slice(word.indexOf("=") + 1) : "") : word;
-        if (value && !/^[a-z][a-z0-9+.-]*:\/\//i.test(value)) reads.push(absolutePath(value, root));
+        const jsOptionalChain = !value.includes("/") && /[A-Za-z0-9_$]\?\.[A-Za-z_$]/.test(value);
+        if (value && !jsOptionalChain && !/^[a-z][a-z0-9+.-]*:\/\//i.test(value)) reads.push(absolutePath(value, root));
       }
     }
     if (SECRET_PATH.test(call.command) && !reads.some((file) => secretTarget(file, root))) reads.push(call.command);
