@@ -31,17 +31,36 @@ export type ScoutExtensionRefusalReason = "refused" | "incompatible" | "corrupt"
 export const SCOUT_EXTENSION_APP_VERSION = 1;
 export const SCOUT_EXTENSION_SURFACE_MAX_BYTES = 2 * 1024 * 1024;
 export const SCOUT_EXTENSION_MAX_SURFACES = 16;
+export const SCOUT_EXTENSION_MCP_MAX_ARGS = 16;
+export const SCOUT_EXTENSION_MCP_RESOURCE_URI = /^ui:\/\/[a-z0-9][a-z0-9-]{0,39}\/[a-zA-Z0-9._/-]{1,128}(?![\s\S])/;
+
+function isValidMcpAppResourceUri(value: unknown): value is string {
+  if (typeof value !== "string" || !SCOUT_EXTENSION_MCP_RESOURCE_URI.test(value)) {
+    return false;
+  }
+  const rest = value.slice("ui://".length);
+  const parts = rest.split("/");
+  return parts.length >= 2 && parts.every((part) => part.length > 0 && part !== "." && part !== "..");
+}
 
 export type ScoutExtensionSurfacePlacement = "settings" | "nav";
+export type ScoutExtensionSurfaceKind = "html" | "mcp-app";
+
+export type ScoutExtensionMcp = {
+  args: string[];
+};
 
 export type ScoutExtensionSurface = {
   id: string;
   title: string;
   placement: ScoutExtensionSurfacePlacement;
-  /** Resolved, trusted HTML file inside the extension folder. */
-  entry: string;
+  kind?: ScoutExtensionSurfaceKind;
+  /** SEP-1865 ui:// resource URI when kind === "mcp-app". */
+  resourceUri?: string;
+  /** Resolved, trusted HTML file inside the extension folder (required for kind === "html", optional for "mcp-app"). */
+  entry?: string;
   /** Manifest-declared relative path inside the extension folder. */
-  entryRelative: string;
+  entryRelative?: string;
   group?: string;
   summary?: string;
 };
@@ -67,6 +86,8 @@ export type ScoutExtension = {
   complete?: string;
   /** Resolved, trusted Markdown file. Help never executes the extension. */
   docs?: string;
+  /** Optional stdio MCP server arguments spawned against the trusted extension command. */
+  mcp?: ScoutExtensionMcp;
   /** Optional additive UI surfaces hosted in sandboxed frames by Scout apps. */
   app?: ScoutExtensionApp;
   /** Set when the extension is installed but must not run, with the reason. */
@@ -196,6 +217,7 @@ function artifactAsset(root: string, dir: string, value: unknown, executable: bo
 
 const SUPPORTED_EXTENSION_APP_VERSIONS: ReadonlySet<unknown> = new Set([SCOUT_EXTENSION_APP_VERSION]);
 const SUPPORTED_SURFACE_PLACEMENTS: ReadonlySet<unknown> = new Set<ScoutExtensionSurfacePlacement>(["settings", "nav"]);
+const SUPPORTED_SURFACE_KINDS: ReadonlySet<unknown> = new Set<ScoutExtensionSurfaceKind>(["html", "mcp-app"]);
 
 class ExtensionAppError extends Error {
   constructor(
@@ -206,10 +228,26 @@ class ExtensionAppError extends Error {
   }
 }
 
+function parseExtensionMcp(raw: unknown): ScoutExtensionMcp {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new ExtensionAppError("has invalid mcp metadata.", "corrupt");
+  }
+  const record = raw as Record<string, unknown>;
+  if (
+    !Array.isArray(record.args)
+    || record.args.length > SCOUT_EXTENSION_MCP_MAX_ARGS
+    || !record.args.every((arg) => typeof arg === "string" && SCOUT_COMPLETION_WORD.test(arg))
+  ) {
+    throw new ExtensionAppError("has invalid mcp.args metadata.", "corrupt");
+  }
+  return { args: [...(record.args as string[])] };
+}
+
 function parseExtensionApp(
   raw: unknown,
   realRoot: string,
   realDir: string,
+  hasMcp: boolean,
 ): ScoutExtensionApp {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
     throw new ExtensionAppError("has invalid app metadata.", "corrupt");
@@ -244,16 +282,41 @@ function parseExtensionApp(
         "incompatible",
       );
     }
-    if (typeof candidate.entry !== "string" || !/\.html?$/i.test(candidate.entry)) {
-      throw new ExtensionAppError("has an app surface entry that must name an HTML file.", "corrupt");
+    if (candidate.kind !== undefined && !SUPPORTED_SURFACE_KINDS.has(candidate.kind)) {
+      throw new ExtensionAppError(
+        `declares unsupported app surface kind ${String(candidate.kind)}.`,
+        "incompatible",
+      );
     }
-    let entry: string;
-    try {
-      entry = artifactAsset(realRoot, realDir, candidate.entry, false);
-      readExtensionFile(entry, SCOUT_EXTENSION_SURFACE_MAX_BYTES);
-    } catch {
-      throw new ExtensionAppError("has an invalid or untrusted app surface asset.", "refused");
+    const kind: ScoutExtensionSurfaceKind = (candidate.kind as ScoutExtensionSurfaceKind | undefined) ?? "html";
+    let resourceUri: string | undefined;
+    if (kind === "mcp-app") {
+      if (!hasMcp) {
+        throw new ExtensionAppError("declares an mcp-app surface without mcp server metadata.", "corrupt");
+      }
+      if (!isValidMcpAppResourceUri(candidate.resourceUri)) {
+        throw new ExtensionAppError("has an invalid mcp-app surface resourceUri.", "corrupt");
+      }
+      resourceUri = candidate.resourceUri;
+    } else if (candidate.resourceUri !== undefined) {
+      throw new ExtensionAppError("declares resourceUri on a non-mcp-app surface.", "corrupt");
     }
+
+    let entry: string | undefined;
+    let entryRelative: string | undefined;
+    if (kind === "html" || candidate.entry !== undefined) {
+      if (typeof candidate.entry !== "string" || !/\.html?$/i.test(candidate.entry)) {
+        throw new ExtensionAppError("has an app surface entry that must name an HTML file.", "corrupt");
+      }
+      try {
+        entry = artifactAsset(realRoot, realDir, candidate.entry, false);
+        readExtensionFile(entry, SCOUT_EXTENSION_SURFACE_MAX_BYTES);
+      } catch {
+        throw new ExtensionAppError("has an invalid or untrusted app surface asset.", "refused");
+      }
+      entryRelative = candidate.entry.replace(/\\/g, "/");
+    }
+
     const group = typeof candidate.group === "string" && candidate.group.trim() && candidate.group.trim().length <= 40
       ? candidate.group.trim()
       : undefined;
@@ -264,8 +327,8 @@ function parseExtensionApp(
       id: candidate.id,
       title: candidate.title.trim(),
       placement: candidate.placement as ScoutExtensionSurfacePlacement,
-      entry,
-      entryRelative: candidate.entry.replace(/\\/g, "/"),
+      ...(kind === "mcp-app" ? { kind, resourceUri } : {}),
+      ...(entry ? { entry, entryRelative } : {}),
       ...(group ? { group } : {}),
       ...(summary ? { summary } : {}),
     });
@@ -289,7 +352,7 @@ export function readScoutExtensionSurface(
   const current = findScoutExtension(name, env);
   if (!current || current.refused || !current.app) return undefined;
   const surface = current.app.surfaces.find((entry) => entry.id === surfaceId);
-  if (!surface) return undefined;
+  if (!surface || !surface.entry) return undefined;
   const html = readExtensionFile(surface.entry, SCOUT_EXTENSION_SURFACE_MAX_BYTES);
   return { extension: current, surface, html };
 }
@@ -316,7 +379,7 @@ function readInstalled(root: string, name: string, env: Env): ScoutExtension | u
       ? `cannot read its extension.json: permission denied (${code}).`
       : `cannot read its extension.json (${manifestPath}).`);
   }
-  let manifest: { summary?: unknown; command?: unknown; api?: unknown; version?: unknown; disabled?: unknown; completion?: unknown; complete?: unknown; docs?: unknown; instance?: unknown; invocation?: unknown; app?: unknown };
+  let manifest: { summary?: unknown; command?: unknown; api?: unknown; version?: unknown; disabled?: unknown; completion?: unknown; complete?: unknown; docs?: unknown; instance?: unknown; invocation?: unknown; mcp?: unknown; app?: unknown };
   try {
     manifest = JSON.parse(readExtensionFile(realpathSync(manifestPath), 16 * 1024));
   } catch (error) {
@@ -372,10 +435,21 @@ function readInstalled(root: string, name: string, env: Env): ScoutExtension | u
   } catch {
     return refuse(command, "has invalid or untrusted completion/documentation metadata.", summary);
   }
+  let mcp: ScoutExtensionMcp | undefined;
+  if (manifest.mcp !== undefined) {
+    try {
+      mcp = parseExtensionMcp(manifest.mcp);
+    } catch (error) {
+      if (error instanceof ExtensionAppError) {
+        return refuse(command, error.message, summary, error.refusalReason);
+      }
+      return refuse(command, "has invalid mcp metadata.", summary, "corrupt");
+    }
+  }
   let app: ScoutExtensionApp | undefined;
   if (manifest.app !== undefined) {
     try {
-      app = parseExtensionApp(manifest.app, realRoot, realDir);
+      app = parseExtensionApp(manifest.app, realRoot, realDir, Boolean(mcp));
     } catch (error) {
       if (error instanceof ExtensionAppError) {
         return refuse(command, error.message, summary, error.refusalReason);
@@ -395,7 +469,7 @@ function readInstalled(root: string, name: string, env: Env): ScoutExtension | u
     if (instance !== resolveOpenScoutInstanceName(env)) return refuse(command,
       `is installed for instance ${instance}, not the selected instance ${resolveOpenScoutInstanceName(env)}. Install the matching artifact.`, summary, "wrong_instance");
   }
-  return { name, command, summary, root, docs, complete, completion, ...(app ? { app } : {}), ...(invocation ? { api: 2 as const, invocation } : {}), ...(typeof manifest.version === "string" ? { version: manifest.version } : {}) };
+  return { name, command, summary, root, docs, complete, completion, ...(mcp ? { mcp } : {}), ...(app ? { app } : {}), ...(invocation ? { api: 2 as const, invocation } : {}), ...(typeof manifest.version === "string" ? { version: manifest.version } : {}) };
 }
 
 /** The installed extension for one verb, if any. ~/.scout wins over ~/.openscout. */
@@ -468,12 +542,18 @@ export function scoutExtensionDigest(extension: ScoutExtension): string {
   if (statSync(manifest).size > 16 * 1024 || statSync(extension.command).size > 32 * 1024 * 1024) throw new Error("extension exceeds digest size bound");
   const hash = createHash("sha256").update(readFileSync(manifest)).update("\0").update(readFileSync(extension.command));
   if (extension.app) {
-    const sortedSurfaces = [...extension.app.surfaces].sort((a, b) =>
-      a.entryRelative < b.entryRelative ? -1 : a.entryRelative > b.entryRelative ? 1 : 0,
-    );
+    const sortedSurfaces = [...extension.app.surfaces].sort((a, b) => {
+      const keyA = a.entryRelative ?? `mcp:${a.id}:${a.resourceUri ?? ""}`;
+      const keyB = b.entryRelative ?? `mcp:${b.id}:${b.resourceUri ?? ""}`;
+      return keyA < keyB ? -1 : keyA > keyB ? 1 : 0;
+    });
     for (const surface of sortedSurfaces) {
-      const content = readExtensionFileBytes(surface.entry, SCOUT_EXTENSION_SURFACE_MAX_BYTES);
-      hash.update("\0surface:").update(surface.entryRelative).update("\0").update(content);
+      if (surface.entry && surface.entryRelative) {
+        const content = readExtensionFileBytes(surface.entry, SCOUT_EXTENSION_SURFACE_MAX_BYTES);
+        hash.update("\0surface:").update(surface.entryRelative).update("\0").update(content);
+      } else if (surface.resourceUri) {
+        hash.update("\0mcp-surface:").update(surface.id).update("\0").update(surface.resourceUri);
+      }
     }
   }
   return hash.digest("hex");
