@@ -778,7 +778,7 @@ export function createBrokerHttpRouter(
       const snap = await brokerService.readSnapshot({ scope: "agents" });
       return {
         agents: snap.agents,
-        endpoints: snap.endpoints,
+        endpoints: runtime.peek ? runtime.peek().endpoints : snap.endpoints,
       };
     },
     readEndpoints: runtime.peek ? () => runtime.peek!().endpoints : undefined,

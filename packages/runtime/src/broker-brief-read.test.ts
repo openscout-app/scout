@@ -305,6 +305,113 @@ describe("createBrokerBriefRead", () => {
     expect(body.flights.flights.map((f) => f.id)).toEqual(["flt-mine"]);
   });
 
+  test("uses live runtime endpoints when scope=agents snapshot omits endpoints", async () => {
+    const localAgent: AgentDefinition = {
+      id: "codex-live.local",
+      kind: "agent",
+      definitionId: "codex-live",
+      displayName: "Codex Live",
+      handle: "codex-live",
+      selector: "@codex-live",
+      defaultSelector: "@codex-live",
+      agentClass: "general",
+      capabilities: ["chat", "invoke"],
+      wakePolicy: "on_demand",
+      authorityNodeId: "node-local",
+    };
+    const liveEndpoint: AgentEndpoint = {
+      id: "ep-codex-live",
+      agentId: "codex-live.local",
+      nodeId: "node-local",
+      harness: "codex",
+      transport: "local_socket",
+      state: "active",
+      cwd: "/workspace/app",
+      projectRoot: "/workspace/app",
+      metadata: { model: "gpt-6.3-astra" },
+    };
+
+    // 1. Direct createBrokerBriefRead: readAgentsSnapshot returns endpoints: {} (like scope=agents)
+    const readBrief = createBrokerBriefRead(makeLocalDeps({
+      readAgentsSnapshot: async () => ({
+        agents: { [localAgent.id]: localAgent },
+        endpoints: {},
+      }),
+      readEndpoints: () => ({ [liveEndpoint.id]: liveEndpoint }),
+    }));
+    const directRes = await readBrief(new URL("http://local/v1/brief"));
+    expect(directRes.status).toBe(200);
+    const directBody = directRes.body as BrokerBriefPayload;
+    expect(directBody.agents.candidates).toEqual([
+      expect.objectContaining({
+        agentId: "codex-live.local",
+        state: "active",
+        routable: true,
+        harness: "codex",
+        model: "gpt-6.3-astra",
+        workspace: "app",
+      }),
+    ]);
+
+    // 2. End-to-end through createBrokerHttpRouter where brokerService.readSnapshot({ scope: "agents" }) omits endpoints
+    const router = createBrokerHttpRouter({
+      host: "127.0.0.1",
+      port: 43110,
+      nodeId: "node-local",
+      brokerService: {
+        readNode: async () => ({ id: "node-local", meshId: "m", name: "local", hostName: "local", brokerUrl: "http://127.0.0.1:43110", capabilities: [], registeredAt: 1, lastSeenAt: 1 }),
+        readSnapshot: async () => ({
+          nodes: {},
+          actors: {},
+          agents: { [localAgent.id]: localAgent },
+          endpoints: {},
+          conversations: {},
+          messages: {},
+          flights: {},
+          collaborationRecords: {},
+        }),
+      } as unknown as BrokerHttpRouterDeps["brokerService"],
+      runtime: {
+        peek: () => ({ endpoints: { [liveEndpoint.id]: liveEndpoint }, flights: {} }),
+        snapshot: () => ({ nodes: {}, conversations: {} }),
+        recentEvents: () => [],
+        collaborationRecord: () => undefined,
+        flightForInvocation: () => undefined,
+        upsertAgentIdentity: () => {},
+        upsertEndpoint: () => {},
+      },
+      knownInvocations: new Map(),
+      readObservedSessionCache: () => ({ scannedAt: 1, transcripts: [], processes: [], sources: [] } as never),
+    } as unknown as BrokerHttpRouterDeps);
+
+    let status = 0;
+    let rawBody = "";
+    await router(
+      {
+        method: "GET",
+        url: "/v1/brief",
+        headers: { host: "127.0.0.1:43110" },
+        transportContext: { transport: "unix", remoteAddress: "unix" },
+      } as never,
+      {
+        writeHead(code: number) { status = code; },
+        end(chunk?: string) { rawBody = chunk ?? ""; },
+      } as never,
+    );
+    expect(status).toBe(200);
+    const routerBody = JSON.parse(rawBody) as BrokerBriefPayload;
+    expect(routerBody.agents.candidates).toEqual([
+      expect.objectContaining({
+        agentId: "codex-live.local",
+        state: "active",
+        routable: true,
+        harness: "codex",
+        model: "gpt-6.3-astra",
+        workspace: "app",
+      }),
+    ]);
+  });
+
   test("rejects unknown, duplicate, or out-of-range query params with 400", async () => {
     const readBrief = createBrokerBriefRead(makeLocalDeps());
     expect((await readBrief(new URL("http://local/v1/brief?bogus=1"))).status).toBe(400);
