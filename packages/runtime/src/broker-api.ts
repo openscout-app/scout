@@ -3,7 +3,7 @@ import { request as httpRequest } from "node:http";
 import { join } from "node:path";
 import { deriveOpenScoutInstanceLayout, readOpenScoutInstanceLedger, resolveOpenScoutInstanceName } from "./instance.js";
 import { resolveBrokerControlUrl } from "./local-config.js";
-import { resolveOpenScoutSupportPaths } from "./support-paths.js";
+import { resolveOpenScoutStateDirectory } from "./support-paths.js";
 import { OPERATOR_ATTRIBUTION_HANDOFF_ENV, readLocalAdminKey, signLocalAdminRequest } from "./mesh-access-local-auth.js";
 
 import type {
@@ -1550,17 +1550,16 @@ export function resolveLocalBrokerSocketPathForBaseUrl(
   const hostForUrl = explicitHost === "0.0.0.0" || explicitHost === "::" || explicitHost === "[::]"
     ? "127.0.0.1"
     : explicitHost;
-  const portBrokerUrl = explicitPort ? `http://${hostForUrl}:${explicitPort}` : null;
+  const advertisedUrl = explicitBrokerUrl || (explicitPort ? `http://${hostForUrl}:${explicitPort}` : null);
   const matchesLocal =
     normalized === normalizeLocalBrokerUrl(controlUrl)
-    || (explicitBrokerUrl !== undefined && explicitBrokerUrl.length > 0 && normalized === normalizeLocalBrokerUrl(explicitBrokerUrl))
-    || (portBrokerUrl !== null && normalized === normalizeLocalBrokerUrl(portBrokerUrl));
+    || (advertisedUrl !== null && normalized === normalizeLocalBrokerUrl(advertisedUrl));
   if (!matchesLocal) {
     return null;
   }
   const explicitSocket = env.OPENSCOUT_BROKER_SOCKET_PATH?.trim();
   if (explicitSocket) return explicitSocket;
-  const supportDirectory = env.OPENSCOUT_SUPPORT_DIRECTORY?.trim() || resolveOpenScoutSupportPaths().supportDirectory;
+  const supportDirectory = resolveOpenScoutStateDirectory(env);
   if (env.OPENSCOUT_SUPPORT_DIRECTORY?.trim() && /^\/(?:private\/)?tmp\//.test(supportDirectory)) {
     return join(supportDirectory, "runtime", "broker.sock");
   }

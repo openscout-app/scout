@@ -198,14 +198,28 @@ describe("scout brief command", () => {
           return legacyUnscopedPayload;
         },
       });
+
+      const partialHerdrContext = {
+        ...herdrContext,
+        env: { HERDR_ENV: "1", HERDR_PANE_ID: "pane-1" },
+      } as unknown as ScoutCommandContext;
+      await runBriefCommand(partialHerdrContext, [], {
+        resolveBrokerUrl: () => "http://127.0.0.1:43110",
+        fetchBrief: async (_url, path) => {
+          requestedPaths.push(path);
+          return legacyUnscopedPayload;
+        },
+      });
     } finally {
       if (prevStdinTty) Object.defineProperty(process.stdin, "isTTY", prevStdinTty);
       else delete (process.stdin as { isTTY?: boolean }).isTTY;
     }
 
-    const parsedUrl = new URL(`http://local${requestedPaths[0]!}`);
-    expect(parsedUrl.searchParams.get("requesterId")).toBeNull();
-    expect(parsedUrl.searchParams.get("requesterSessionId")).toBeNull();
+    for (const reqPath of requestedPaths) {
+      const parsedUrl = new URL(`http://local${reqPath}`);
+      expect(parsedUrl.searchParams.get("requesterId")).toBeNull();
+      expect(parsedUrl.searchParams.get("requesterSessionId")).toBeNull();
+    }
     expect(writtenValue.coverage.sections.flights).toBe("unscoped");
     expect(writtenValue.coverage.status).toBe("partial");
     expect(writtenText).toContain("unscoped: flights");

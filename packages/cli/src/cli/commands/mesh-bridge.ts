@@ -154,7 +154,7 @@ export function meshBridgeHelp(): string {
                       Read the token from the macOS keychain (default:
                       OPENSCOUT_MCP_BRIDGE_TOKEN)
 `,
-    `  --token <bearer>    Host bridge credential (relay infra token); prefer --token-file
+    () => `  --token <bearer>    Host bridge credential (relay infra token); prefer --token-file
   --token-file <path> Read the host bridge credential from a mode-0600 file
                       (default: ${defaultTokenPath};
                        e.g. umask 077 && printf '%s' "$TOKEN" > ${quotedTokenPath})

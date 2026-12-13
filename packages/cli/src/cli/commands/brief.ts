@@ -207,9 +207,14 @@ export async function runBriefCommand(
   const brokerUrl = (deps.resolveBrokerUrl ?? resolveScoutBrokerUrl)();
   const explicitSessionId = resolveExplicitSessionId(context.env);
   const defaultSenderId = await resolveScoutSenderId(options.as ?? null, currentDirectory, context.env);
+  const herdrPaneContext = Boolean(
+    context.env.HERDR_PANE_ID?.trim()
+    || ["1", "true", "yes", "on"].includes(context.env.HERDR_ENV?.trim().toLowerCase() ?? ""),
+  );
   const interactiveHumanTerminal =
     !explicitSessionId
     && !options.as
+    && !herdrPaneContext
     && isOperatorTerminal({
       env: context.env,
       stdinIsTty: Boolean(process.stdin.isTTY),

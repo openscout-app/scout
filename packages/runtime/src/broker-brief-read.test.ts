@@ -511,5 +511,23 @@ describe("createBrokerBriefRead", () => {
         OPENSCOUT_BROKER_SOCKET_PATH: "/tmp/custom.sock",
       }),
     ).toBeNull();
+
+    // OPENSCOUT_STATE_DIR takes precedence over OPENSCOUT_SUPPORT_DIRECTORY.
+    expect(
+      resolveLocalBrokerSocketPathForBaseUrl("http://127.0.0.1:32109", {
+        OPENSCOUT_BROKER_URL: "http://127.0.0.1:32109",
+        OPENSCOUT_STATE_DIR: "/tmp/primary-state",
+        OPENSCOUT_SUPPORT_DIRECTORY: "/tmp/alias-support",
+      }),
+    ).toBe("/tmp/primary-state/runtime/broker.sock");
+
+    // Distinct OPENSCOUT_BROKER_PORT must NOT match when OPENSCOUT_BROKER_URL overrides it.
+    expect(
+      resolveLocalBrokerSocketPathForBaseUrl("http://127.0.0.1:32222", {
+        OPENSCOUT_BROKER_URL: "http://127.0.0.1:32109",
+        OPENSCOUT_BROKER_PORT: "32222",
+        OPENSCOUT_BROKER_SOCKET_PATH: "/tmp/custom.sock",
+      }),
+    ).toBeNull();
   });
 });
