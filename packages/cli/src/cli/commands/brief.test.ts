@@ -152,6 +152,89 @@ describe("scout brief command", () => {
     expect(renderScoutBriefText(samplePayload)).toContain("Sessions (1/1):");
   });
 
+  test("renders flight waitingOnKind, labels, agent models, and inline disambiguators for shared handles", () => {
+    const rendered = renderScoutBriefText({
+      schema: BROKER_BRIEF_SCHEMA,
+      generatedAt: 10_000,
+      node: { id: "node-1", name: "dev-mac", hostName: "dev-mac.local" },
+      agents: {
+        totalMatched: 3,
+        truncated: false,
+        candidates: [
+          {
+            agentId: "auditor.alpha.ab",
+            displayName: "Auditor Alpha",
+            handle: "auditor",
+            selector: "@auditor",
+            state: "idle",
+            routable: true,
+            harness: "codex",
+            model: "gpt-6.3-astra",
+            workspace: "sandbox-app",
+            node: "node-1",
+          },
+          {
+            agentId: "auditor.beta.ab",
+            displayName: "Auditor Beta",
+            handle: "auditor",
+            selector: "@auditor",
+            state: "idle",
+            routable: true,
+            harness: "claude",
+            model: "sonnet-4-6",
+            workspace: "sandbox-app",
+            node: "node-1",
+          },
+          {
+            agentId: "solo.ab",
+            displayName: "Solo",
+            handle: "solo",
+            selector: "@solo",
+            state: "active",
+            routable: true,
+            harness: "codex",
+            model: "gpt-6.3-astra",
+            workspace: "sandbox-app",
+            node: "node-1",
+          },
+        ],
+      },
+      sessions: { nodeId: "node-1", scannedAt: 9_900, totalMatched: 0, truncated: false, sessions: [] },
+      flights: {
+        ownerId: "sess-1",
+        ownerScope: "session",
+        totalMatched: 1,
+        truncated: false,
+        flights: [
+          {
+            id: "flt-wait-1",
+            invocationId: "inv-wait-1",
+            requesterId: "caller-a",
+            targetAgentId: "solo.ab",
+            state: "waiting",
+            startedAt: 9_000,
+            completedAt: null,
+            labels: ["ab-own", "review"],
+            waitingOnKind: "review",
+          },
+        ],
+      },
+      quotas: { availability: "unknown", windows: [], truncated: false },
+      coverage: {
+        status: "complete",
+        budgetMs: 1_500,
+        elapsedMs: 8,
+        sections: { node: "ok", agents: "ok", sessions: "ok", flights: "ok", quotas: "ok" },
+        timedOut: [],
+      },
+    });
+    expect(rendered).toContain("@auditor [auditor.alpha.ab] (idle · codex · gpt-6.3-astra · sandbox-app)");
+    expect(rendered).toContain("@auditor [auditor.beta.ab] (idle · claude · sonnet-4-6 · sandbox-app)");
+    expect(rendered).toContain("@solo (active · codex · gpt-6.3-astra · sandbox-app)");
+    expect(rendered).not.toContain("@solo [solo.ab]");
+    expect(rendered).toContain("flt-wait-1 · waiting -> solo.ab [ab-own, review] (waiting: review)");
+  });
+
   test("normalizes legacy unscoped flights coverage and excludes Herdr agent contexts from TTY fallback", async () => {
     const requestedPaths: string[] = [];
     let writtenValue: any = null;

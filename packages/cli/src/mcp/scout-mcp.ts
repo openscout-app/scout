@@ -9252,6 +9252,7 @@ export function createScoutMcpServer(options: {
                 state?: string;
                 routable?: boolean;
                 harness?: string | null;
+                model?: string | null;
                 workspace?: string | null;
               }>;
             } | undefined;
@@ -9261,10 +9262,18 @@ export function createScoutMcpServer(options: {
               if (ag.candidates.length === 0) {
                 lines.push("  none");
               } else {
+                const selCounts = new Map<string, number>();
+                for (const c of ag.candidates) {
+                  const s = c.selector || c.agentId || "unknown";
+                  selCounts.set(s, (selCounts.get(s) ?? 0) + 1);
+                }
                 for (const c of ag.candidates) {
                   const sel = c.selector || c.agentId || "unknown";
-                  const meta = [c.state, c.routable === false ? "not routable" : null, c.harness, c.workspace].filter(Boolean).join(" · ");
-                  lines.push(`  ${sel}${meta ? ` (${meta})` : ""}`);
+                  const disambig = (selCounts.get(sel) ?? 0) > 1 && c.agentId && c.agentId !== sel
+                    ? ` [${c.agentId}]`
+                    : "";
+                  const meta = [c.state, c.routable === false ? "not routable" : null, c.harness, c.model, c.workspace].filter(Boolean).join(" · ");
+                  lines.push(`  ${sel}${disambig}${meta ? ` (${meta})` : ""}`);
                 }
               }
             }
@@ -9337,13 +9346,18 @@ export function createScoutMcpServer(options: {
                 .slice(0, 4)
                 .map((p) => `${p.provider ?? "provider"} ${typeof p.remainingPercent === "number" ? `${Math.round(p.remainingPercent)}% rem` : "observed"}`);
               const selfSummary = prov.self?.providerId
-                ? `${prov.self.providerId} ${typeof prov.self.remainingPercent === "number" ? `${Math.round(prov.self.remainingPercent)}% rem` : prov.self.resolution ?? "observed"}`
+                ? (typeof prov.self.remainingPercent === "number"
+                  ? `${prov.self.providerId} ${Math.round(prov.self.remainingPercent)}% rem`
+                  : prov.self.resolution && prov.self.resolution !== "unresolved"
+                    ? `${prov.self.providerId} ${prov.self.resolution}`
+                    : null)
                 : null;
               const items = [selfSummary, ...peerSummaries].filter(Boolean);
               if (items.length > 0) {
                 lines.push(`Providers: ${items.join(", ")}`);
               } else {
-                lines.push(`Providers: ${prov.self?.resolution ?? "unresolved"} (no cached quota observations)`);
+                const res = prov.self?.resolution;
+                lines.push(res && res !== "unresolved" ? `Providers: ${res}` : "Providers: none cached");
               }
             }
 

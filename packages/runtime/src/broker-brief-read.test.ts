@@ -197,6 +197,77 @@ describe("createBrokerBriefRead", () => {
     expect(JSON.stringify(scopedBody.flights)).not.toContain("SECRET SUMMARY");
   });
 
+  test("excludes operator and built-in agent definitions (scout, reviewer, builder, research) to match who/ask", async () => {
+    const readBrief = createBrokerBriefRead(makeLocalDeps({
+      readAgentsSnapshot: async () => ({
+        agents: {
+          "agent-real.local": {
+            id: "agent-real.local",
+            kind: "agent",
+            definitionId: "auditor",
+            displayName: "Auditor",
+            handle: "auditor",
+            selector: "@auditor",
+            defaultSelector: "@auditor",
+            agentClass: "general",
+            capabilities: ["chat", "invoke"],
+            wakePolicy: "on_demand",
+            authorityNodeId: "node-local",
+          },
+          "reviewer.builtin": {
+            id: "reviewer.builtin",
+            kind: "agent",
+            definitionId: "reviewer",
+            displayName: "Built-in Reviewer",
+            handle: "reviewer",
+            selector: "@reviewer",
+            defaultSelector: "@reviewer",
+            agentClass: "general",
+            capabilities: ["chat", "invoke"],
+            wakePolicy: "on_demand",
+            authorityNodeId: "node-local",
+          },
+          operator: {
+            id: "operator",
+            kind: "agent",
+            definitionId: "operator",
+            displayName: "Operator",
+            handle: "operator",
+            selector: "@operator",
+            defaultSelector: "@operator",
+            agentClass: "general",
+            capabilities: ["chat"],
+            wakePolicy: "manual",
+            authorityNodeId: "node-local",
+          },
+        },
+        endpoints: {
+          "ep-real": {
+            id: "ep-real",
+            agentId: "agent-real.local",
+            nodeId: "node-local",
+            harness: "codex",
+            transport: "local_socket",
+            state: "idle",
+          },
+          "ep-rev": {
+            id: "ep-rev",
+            agentId: "reviewer.builtin",
+            nodeId: "node-local",
+            harness: "claude",
+            transport: "local_socket",
+            state: "active",
+          },
+        },
+      }),
+    }));
+    const res = await readBrief(new URL("http://local/v1/brief"));
+    expect(res.status).toBe(200);
+    const body = res.body as BrokerBriefPayload;
+    expect(body.agents.candidates.map((c) => c.agentId)).toEqual(["agent-real.local"]);
+    expect(body.agents.candidates[0]?.routable).toBe(true);
+  });
+
   test("marks partial coverage on synchronous budget overrun, stalled node read, and unavailable radar", async () => {
     // 1. Synchronous blocking readAgentsSnapshot exceeding budgetMs must NOT claim complete.
     const syncOverrun = createBrokerBriefRead(makeLocalDeps({
