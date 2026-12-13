@@ -903,6 +903,12 @@ describe("createBrokerHttpRouter", () => {
     const missing = await requestRouter(harness, "GET", "/v1/conversations/does-not-exist");
     expect(missing.response.status).toBe(404);
 
+    // Inherited Object.prototype keys must return 404, never resolve prototype values.
+    const protoKey = await requestRouter(createHarness(), "GET", "/v1/conversations/constructor");
+    expect(protoKey.response.status).toBe(404);
+    const toStringKey = await requestRouter(createHarness(), "GET", "/v1/conversations/toString");
+    expect(toStringKey.response.status).toBe(404);
+
     const remoteList = await requestRouter(harness, "GET", "/v1/conversations", { transportContext: { transport: "remote" } as never });
     expect(remoteList.response.status).toBe(403);
     const remoteOne = await requestRouter(harness, "GET", "/v1/conversations/chn-1", { transportContext: { transport: "remote" } as never });

@@ -3374,30 +3374,75 @@ export async function isLocalAgentEndpointAliveAsync(endpoint: AgentEndpoint): P
 }
 
 async function readBrokerReplySnapshot(input?: {
+  agentRuntimeId?: string;
+  invocation?: InvocationRequest;
   askedAt?: number;
   flightId?: string;
 }): Promise<BrokerSnapshot> {
   const baseUrl = resolveBrokerUrl();
   const socketPath = resolveBrokerSocketPathForBaseUrl(baseUrl);
-  const since = typeof input?.askedAt === "number" && Number.isFinite(input.askedAt)
-    ? Math.max(0, Math.floor(input.askedAt) - 1000)
+  // `askedAt` comes from `nowSeconds()` (epoch seconds), whereas `/v1/messages?since=`
+  // compares against epoch milliseconds. Normalize to ms with the existing 1s skew buffer.
+  const askedAtMs = typeof input?.askedAt === "number" && Number.isFinite(input.askedAt)
+    ? (input.askedAt >= 1_000_000_000_000 ? Math.floor(input.askedAt) : Math.floor(input.askedAt) * 1000)
     : undefined;
-  const query = new URLSearchParams({ limit: "200" });
-  if (since !== undefined) query.set("since", String(since));
-  const [messagesList, flightPayload] = await Promise.all([
-    requestScoutBrokerJson<MessageRecord[]>(baseUrl, `/v1/messages?${query.toString()}`, { socketPath }),
-    input?.flightId
-      ? requestScoutBrokerJson<{ flight?: FlightRecord }>(
+  const sinceMs = askedAtMs !== undefined ? Math.max(0, askedAtMs - 1000) : undefined;
+
+  const MESSAGE_PAGE_LIMIT = 500;
+  const buildMessagePath = (extra: Record<string, string>) => {
+    const query = new URLSearchParams({ limit: String(MESSAGE_PAGE_LIMIT), ...extra });
+    if (sinceMs !== undefined) query.set("since", String(sinceMs));
+    return `/v1/messages?${query.toString()}`;
+  };
+
+  const convId = input?.invocation?.conversationId;
+  const agentId = input?.agentRuntimeId;
+  const messageQueries: Array<Promise<MessageRecord[]>> = [];
+  if (convId) {
+    messageQueries.push(
+      requestScoutBrokerJson<MessageRecord[]>(baseUrl, buildMessagePath({ conversationId: convId }), { socketPath }),
+    );
+  }
+  if (agentId) {
+    messageQueries.push(
+      requestScoutBrokerJson<MessageRecord[]>(baseUrl, buildMessagePath({ participantId: agentId }), { socketPath }),
+    );
+  }
+  if (messageQueries.length === 0) {
+    messageQueries.push(
+      requestScoutBrokerJson<MessageRecord[]>(baseUrl, buildMessagePath({}), { socketPath }),
+    );
+  }
+
+  const invocationId = input?.invocation?.id;
+  const [messagePages, invocationPayload] = await Promise.all([
+    Promise.all(messageQueries),
+    invocationId
+      ? requestScoutBrokerJson<{ flight?: FlightRecord | null }>(
           baseUrl,
-          `/v1/flights/${encodeURIComponent(input.flightId)}`,
+          `/v1/invocations/${encodeURIComponent(invocationId)}`,
           { socketPath },
         ).catch(() => null)
       : Promise.resolve(null),
   ]);
-  const messages = Object.fromEntries(
-    (Array.isArray(messagesList) ? messagesList : []).map((message) => [message.id, message]),
-  );
-  const flight = flightPayload?.flight;
+
+  // If a targeted page hit the 500-message ceiling, fall back to a bounded
+  // conversation snapshot so no valid reply is silently truncated.
+  if (messagePages.some((page) => Array.isArray(page) && page.length >= MESSAGE_PAGE_LIMIT)) {
+    const fallbackQuery = sinceMs !== undefined
+      ? `/v1/snapshot?scope=conversations&since=${sinceMs}`
+      : "/v1/snapshot?scope=conversations";
+    return await requestScoutBrokerJson<BrokerSnapshot>(baseUrl, fallbackQuery, { socketPath });
+  }
+
+  const messages: Record<string, MessageRecord> = {};
+  for (const page of messagePages) {
+    if (!Array.isArray(page)) continue;
+    for (const message of page) {
+      messages[message.id] = message;
+    }
+  }
+  const flight = invocationPayload?.flight ?? null;
   return {
     messages,
     ...(flight ? { flights: { [flight.id]: flight } } : {}),
@@ -6737,7 +6782,7 @@ async function invokeFlatSessionInPlace(
     // on the same session says nothing about a turn in their pane.
     holderState: (sessionId, harness) => readSessionHolderState(sessionId, harness, { outsideScout: true }),
     explicitReply: async () => localAgentReplyFromSnapshot(
-      await readBrokerReplySnapshot({ askedAt, flightId }),
+      await readBrokerReplySnapshot({ agentRuntimeId, invocation, askedAt, flightId }),
       { agentRuntimeId, invocation, flightId, askedAt },
     ),
     onProgress: hooks.onProgress,
@@ -7476,7 +7521,12 @@ export async function waitForLocalAgentReply(input: {
     const snapshot = await (
       input.readSnapshot
         ? input.readSnapshot()
-        : readBrokerReplySnapshot({ askedAt: input.askedAt, flightId: input.flightId })
+        : readBrokerReplySnapshot({
+            agentRuntimeId: input.agentRuntimeId,
+            invocation: input.invocation,
+            askedAt: input.askedAt,
+            flightId: input.flightId,
+          })
     ).catch(() => null);
     const output = snapshot ? localAgentReplyFromSnapshot(snapshot, input) : null;
     if (output !== null) return output;

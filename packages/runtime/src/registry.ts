@@ -168,7 +168,7 @@ export function queryRuntimeIdentitySnapshot(
   const agents = Object.values(snapshot.agents).filter(currentAgent);
   const currentAgentIds = new Set(agents.map((agent) => agent.id));
   const actors = Object.values(snapshot.actors).filter(
-    (actor) => !(actor.id in snapshot.agents) || currentAgentIds.has(actor.id),
+    (actor) => !Object.hasOwn(snapshot.agents, actor.id) || currentAgentIds.has(actor.id),
   );
   return createRuntimeRegistrySnapshot({
     nodes: { ...snapshot.nodes },

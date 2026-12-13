@@ -927,7 +927,10 @@ export function createBrokerCoreService(
         ...(query?.includeReadCursors ? { readCursors: { ...peek.readCursors } } : {}),
       };
     },
-    readConversationById: async (id) => deps.runtime.peek().conversations[id] ?? null,
+    readConversationById: async (id) => {
+      const conversations = deps.runtime.peek().conversations;
+      return Object.hasOwn(conversations, id) ? conversations[id]! : null;
+    },
     ...(readConversationProjection
       ? {
           readConversationProjection: async (query) =>

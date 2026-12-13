@@ -47,19 +47,28 @@ const MESSAGES = {
   unreachable: "Couldn't reach the runtime.",
 } as const;
 
+const COLLAB_FAST_PATH_LIMIT = 200;
+
 async function readOpenPermissionRecords(
   baseUrl: string,
   signal: AbortSignal,
-): Promise<CollaborationRecord[] | null> {
+): Promise<{ records: CollaborationRecord[]; exhaustive: boolean } | null> {
   try {
-    const payload = await requestScoutBrokerJson<CollaborationRecord[] | { records?: CollaborationRecord[] }>(
+    const payload = await requestScoutBrokerJson<unknown>(
       baseUrl,
-      "/v1/collaboration/records?kind=question&state=open",
+      `/v1/collaboration/records?kind=question&state=open&limit=${COLLAB_FAST_PATH_LIMIT}`,
       { signal },
     );
-    if (Array.isArray(payload)) return payload;
-    if (payload && Array.isArray(payload.records)) return payload.records;
-    return [];
+    const records = Array.isArray(payload)
+      ? payload
+      : (payload && typeof payload === "object" && Array.isArray((payload as { records?: unknown }).records))
+        ? (payload as { records: CollaborationRecord[] }).records
+        : null;
+    if (!records) return null;
+    return {
+      records: records as CollaborationRecord[],
+      exhaustive: records.length < COLLAB_FAST_PATH_LIMIT,
+    };
   } catch {
     return null;
   }
@@ -251,8 +260,9 @@ function permissionInboxItem(snapshot: ScoutBrokerSnapshot, permission: OpenPerm
 export async function queryPermissionInboxItems(deps: RuntimePermissionDeps = {}): Promise<MobileInboxItem[]> {
   if (!deps.loadBroker) {
     const baseUrl = resolveScoutBrokerUrl();
-    const records = await readOpenPermissionRecords(baseUrl, AbortSignal.timeout(READ_TIMEOUT_MS));
-    if (records && !records.some((record) => openPermission(record) !== null)) {
+    const fast = await readOpenPermissionRecords(baseUrl, AbortSignal.timeout(READ_TIMEOUT_MS));
+    // Only conclude the inbox is empty when the bounded query was exhaustive.
+    if (fast && fast.exhaustive && !fast.records.some((record) => openPermission(record) !== null)) {
       return [];
     }
   }
@@ -306,14 +316,20 @@ export async function decideMobilePermission(
   input: { requestId: string; decision: MobilePermissionDecision },
   deps: RuntimePermissionDeps & { decide?: typeof decideScoutPermission } = {},
 ): Promise<MobilePermissionDecideResult> {
-  let baseUrl: string;
+  let baseUrl: string | null = null;
   let record: CollaborationRecord | undefined;
   if (!deps.loadBroker) {
-    baseUrl = resolveScoutBrokerUrl();
-    const records = await readOpenPermissionRecords(baseUrl, AbortSignal.timeout(READ_TIMEOUT_MS));
-    if (!records) return failure("unreachable");
-    record = records.find((candidate) => candidate.id === input.requestId);
-  } else {
+    const candidateBaseUrl = resolveScoutBrokerUrl();
+    const fast = await readOpenPermissionRecords(candidateBaseUrl, AbortSignal.timeout(READ_TIMEOUT_MS));
+    const matched = fast?.records.find((candidate) => candidate.id === input.requestId);
+    if (matched) {
+      baseUrl = candidateBaseUrl;
+      record = matched;
+    } else if (fast?.exhaustive) {
+      return failure("ended");
+    }
+  }
+  if (!baseUrl) {
     const broker = await readBroker(deps);
     if (!broker) return failure("unreachable");
     baseUrl = broker.baseUrl;

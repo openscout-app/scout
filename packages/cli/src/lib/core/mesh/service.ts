@@ -564,7 +564,17 @@ async function loadBrokerNodeAndMeshNodes(brokerUrl: string): Promise<{
     requestScoutBrokerJson<Record<string, NodeDefinition>>(brokerUrl, "/v1/mesh/nodes", {
       headers: { accept: "application/json" },
       signal: AbortSignal.timeout(5_000),
-    }).catch(() => null),
+    }).catch(async () => {
+      const identity = await requestScoutBrokerJson<{ nodes?: Record<string, NodeDefinition> }>(
+        brokerUrl,
+        "/v1/snapshot?scope=identity",
+        {
+          headers: { accept: "application/json" },
+          signal: AbortSignal.timeout(5_000),
+        },
+      ).catch(() => null);
+      return identity?.nodes ?? null;
+    }),
   ]);
   const nodes: Record<string, NodeDefinition> = rawNodes && typeof rawNodes === "object" ? { ...rawNodes } : {};
   if (node && !(node.id in nodes)) {

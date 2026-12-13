@@ -4029,12 +4029,18 @@ export function createScoutMcpServer(options: {
     currentContext: () => parseScoutReplyContextFromEnv(env),
     lookupMessage: async (id) => {
       const baseUrl = deps.resolveBrokerUrl();
-      const [msgRes, nodeRes] = await Promise.all([
-        fetch(new URL(`/v1/messages/${encodeURIComponent(id)}`, baseUrl), { headers: { accept: "application/json" } }).catch(() => null),
-        fetch(new URL("/v1/node", baseUrl), { headers: { accept: "application/json" } }).catch(() => null),
+      const [msgPayload, nodePayload] = await Promise.all([
+        requestScoutBrokerJson<{ message?: import("@openscout/protocol").MessageRecord }>(
+          baseUrl,
+          `/v1/messages/${encodeURIComponent(id)}`,
+          { signal: AbortSignal.timeout(5_000) },
+        ).catch(() => null),
+        requestScoutBrokerJson<{ id?: string }>(
+          baseUrl,
+          "/v1/node",
+          { signal: AbortSignal.timeout(5_000) },
+        ).catch(() => null),
       ]);
-      const msgPayload = msgRes?.ok ? await msgRes.json().catch(() => null) as { message?: import("@openscout/protocol").MessageRecord } | null : null;
-      const nodePayload = nodeRes?.ok ? await nodeRes.json().catch(() => null) as { id?: string } | null : null;
       return { message: msgPayload?.message ?? null, localNodeId: nodePayload?.id ?? null };
     },
     brokerUrl: deps.resolveBrokerUrl(),

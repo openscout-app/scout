@@ -1278,6 +1278,7 @@ export async function maybeReadJsonFromActiveScoutBrokerService<T>(
   if (conversationReadMatch) {
     if (!service.readConversationById) return unhandled();
     const id = decodeURIComponent(conversationReadMatch[1]!);
+    if (!id || id.length > 1024) throw new TypeError("invalid conversation id");
     const conversation = await service.readConversationById(id);
     if (!conversation) throw new Error(`HTTP 404: conversation_not_found`);
     return handled({ conversation } as T);
