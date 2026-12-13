@@ -27,8 +27,10 @@ export async function invokeKimiAcpAgent(
     adapterType: "kimi-acp",
     label: "Kimi Code ACP",
     adapterOptions: {
-      // These broker-owned invocations have no attached approval consumer.
-      // Kimi otherwise waits indefinitely on its first ACP tool call.
+      // The ACP adapter resolves Kimi permission requests itself (selecting
+      // an offered allow option, or cancelling if none exists), so Scout's
+      // permission supervisor and the operator never see them. Without it
+      // Kimi waits on its first tool call.
       permissionMode: "auto_approve",
     },
   });
