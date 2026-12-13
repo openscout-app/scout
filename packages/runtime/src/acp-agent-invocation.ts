@@ -35,7 +35,7 @@ export function acpSupervisorVerdict(
     return { act: "notify", reason: "watcher error", risk: "unknown", grant: "error" };
   }
 }
-import { acpPermissionTool } from "./acp-permission-tool.js";
+import { acpPermissionPresentation, acpPermissionTool } from "./acp-permission-tool.js";
 import { RequesterWaitTimeoutError } from "./requester-timeout.js";
 
 export interface AcpAgentInvocationOptions {
@@ -385,6 +385,9 @@ export async function invokeAcpAgent(
       const offersAlways = request.acpToolCall?.offersAllowAlways === true;
       const accepted = await requestPermission({
         sessionId: options.sessionId,
+        harness: tailSource,
+        ...(entry.nativeSessionId ? { harnessSessionId: entry.nativeSessionId } : {}),
+        ...acpPermissionPresentation(options.cwd, options.label, request.acpToolCall),
         projectRoot: options.cwd,
         text: `${options.label} asks permission: ${description}`,
         supervisorVerdict: verdict,

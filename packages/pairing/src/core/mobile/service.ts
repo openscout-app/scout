@@ -63,6 +63,7 @@ import { resolveOperatorName } from "@openscout/runtime/config";
 import { postScoutbotOperatorMessage } from "../../scoutbot/runner.ts";
 import type { AgentAttentionEntry } from "../attention/agent-attention.ts";
 import { createAgentAttentionIndexReader } from "../attention/build-agent-attention-index.ts";
+import { mobileCoordinationKind } from "./coordination.ts";
 
 export async function getScoutMobileRuntimeCapabilities(
   projectRoot?: string,
@@ -167,10 +168,10 @@ export type ScoutMobileAgentSummary = {
   /// approval, or handoff). Feeds the phone's "Requests" band. Additive and
   /// backward-compatible: older clients ignore it.
   needsAttention: boolean;
-  /// The pending ask text when `needsAttention` is true, else null. A flat
-  /// string; the iOS client also accepts a structured object but a bare string
-  /// is sufficient (it defaults the kind to a question).
+  /// Preserve the flat prompt for older clients. A permission is also listed
+  /// in the inbox. Correlate by request id, never by agent name or prompt.
   pendingAsk: string | null;
+  pendingAskDetail?: { kind: "permission"; permissionRequestId: string };
 };
 
 export type ScoutMobileSessionSummary = {
@@ -588,10 +589,14 @@ async function resolveMobileWorkspaceRoot(rawWorkspaceId: string, currentDirecto
   throw new Error(`Workspace is not available on this Mac: ${rawWorkspaceId}. Choose a project from the current workspace list.`);
 }
 
+function isCoordination(snapshot: ScoutBrokerSnapshot, message: MessageRecord): boolean {
+  return !!mobileCoordinationKind(message.metadata, snapshot.conversations[message.conversationId]?.metadata);
+}
+
 function latestMessageByConversation(snapshot: ScoutBrokerSnapshot): Map<string, MessageRecord[]> {
   const buckets = new Map<string, MessageRecord[]>();
   for (const message of Object.values(snapshot.messages)) {
-    if (isBrokerRequesterWaitTimeoutStatusMessage(message)) {
+    if (isBrokerRequesterWaitTimeoutStatusMessage(message) || isCoordination(snapshot, message)) {
       continue;
     }
     const next = buckets.get(message.conversationId) ?? [];
@@ -762,6 +767,9 @@ export function buildMobileAgentSummary(
     lastActiveAt,
     needsAttention: attentionEntry !== null,
     pendingAsk: attentionEntry?.ask ?? null,
+    ...(attentionEntry?.permissionRequestId
+      ? { pendingAskDetail: { kind: "permission", permissionRequestId: attentionEntry.permissionRequestId } }
+      : {}),
   };
 }
 
@@ -842,8 +850,8 @@ function messagesForConversation(
   conversationId: string,
 ): MessageRecord[] {
   return Object.values(snapshot.messages)
-    .filter((message) => !isBrokerRequesterWaitTimeoutStatusMessage(message))
     .filter((message) => message.conversationId === conversationId)
+    .filter((message) => !isBrokerRequesterWaitTimeoutStatusMessage(message) && !isCoordination(snapshot, message))
     .sort((left, right) => requireTimestampMs(left.createdAt) - requireTimestampMs(right.createdAt));
 }
 
@@ -1504,6 +1512,7 @@ export async function getScoutMobileActivity(
     .filter((message) => {
       const conversation = snapshot.conversations?.[message.conversationId];
       if (!conversation || !mediatedKinds.has(conversation.kind)) return false;
+      if (isCoordination(snapshot, message)) return false;
       if (filters.agentId && message.actorId !== filters.agentId) return false;
       if (filters.actorId && message.actorId !== filters.actorId) return false;
       if (filters.conversationId && message.conversationId !== filters.conversationId) return false;
@@ -1807,7 +1816,12 @@ export async function getScoutMobileConversations(
   const selfIds = operatorActorIds();
 
   const byConversation = new Map<string, MessageRecord[]>();
+  const coordination = new Set<string>();
   for (const message of Object.values(snapshot.messages ?? {})) {
+    if (isCoordination(snapshot, message)) {
+      coordination.add(message.conversationId);
+      continue;
+    }
     const bucket = byConversation.get(message.conversationId);
     if (bucket) bucket.push(message);
     else byConversation.set(message.conversationId, [message]);
@@ -1825,6 +1839,7 @@ export async function getScoutMobileConversations(
   const rows: ScoutMobileCommsConversation[] = [];
   for (const conv of Object.values(snapshot.conversations ?? {})) {
     if (!includeKinds.has(conv.kind)) continue;
+    if (conv.kind === "direct" && coordination.has(conv.id) && !byConversation.has(conv.id)) continue;
     const mobileKind = commsMobileKind(conv.kind);
     if (filters.kind && filters.kind !== mobileKind) continue;
 
@@ -1870,7 +1885,7 @@ export async function getScoutMobileConversationMessages(
   const selfIds = operatorActorIds();
 
   const messages = Object.values(snapshot.messages ?? {})
-    .filter((m) => m.conversationId === conversationId)
+    .filter((m) => m.conversationId === conversationId && !isCoordination(snapshot, m))
     .sort((a, b) => requireTimestampMs(a.createdAt) - requireTimestampMs(b.createdAt));
   const trimmed = limit > 0 && messages.length > limit
     ? messages.slice(messages.length - limit)

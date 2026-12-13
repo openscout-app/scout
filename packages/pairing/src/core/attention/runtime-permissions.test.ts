@@ -41,12 +41,13 @@ function permissionRecord(id: string, overrides: {
   };
 }
 
-function snapshot(records: ReturnType<typeof permissionRecord>[], extra: Partial<Record<"agents" | "actors" | "endpoints", Record<string, unknown>>> = {}) {
+function snapshot(records: ReturnType<typeof permissionRecord>[], extra: Partial<Record<"agents" | "actors" | "endpoints" | "invocations", Record<string, unknown>>> = {}) {
   return {
     collaborationRecords: Object.fromEntries(records.map((record) => [record.id, record])),
     agents: extra.agents ?? {},
     actors: extra.actors ?? {},
     endpoints: extra.endpoints ?? {},
+    invocations: extra.invocations ?? {},
   } as unknown as ScoutBrokerSnapshot;
 }
 
@@ -54,6 +55,45 @@ const broker = (records: ReturnType<typeof permissionRecord>[], baseUrl = "http:
   async () => ({ baseUrl, snapshot: snapshot(records, extra) });
 
 describe("queryPermissionInboxItems", () => {
+  test("a managed Board permission names the live adapter, file and task, keeping its own answer route", async () => {
+    const display = { action: "File access", target: "src/core.test.ts" };
+    const record = permissionRecord("request", {
+      createdById: "agent", conversationId: "review",
+      permissionRequest: { version: "v", sessionId: "relay", invocationId: "inv", decisions: ["once", "deny"],
+        harness: "antigravity", harnessSessionId: "actual-session", display },
+    });
+    const items = await queryPermissionInboxItems({
+      loadBroker: broker([record], undefined, {
+        endpoints: { stale: { agentId: "agent", harness: "codex" } },
+        invocations: { inv: { metadata: { source: "vercel-board" }, task: "Dispatch\n\n> Review the server\n> More details\n\nOther tasks" } },
+      }),
+    });
+    expect(items[0]).toMatchObject({
+      id: "request", sessionId: "actual-session", conversationId: null, harness: "antigravity", adapterType: "antigravity",
+      title: "File access", context: { text: "Review the server", source: "task" },
+      permission: { display, decisions: ["approve", "deny"] },
+    });
+  });
+
+  test("an older Board request uses only the endpoint for the same session and invocation", async () => {
+    const record = permissionRecord("request", {
+      createdById: "agent", conversationId: "delivery",
+      permissionRequest: { version: "v", sessionId: "relay", invocationId: "inv", decisions: ["once", "deny"] },
+    });
+    const project = (lastInvocationId: string) => queryPermissionInboxItems({
+      loadBroker: broker([record], undefined, {
+        endpoints: {
+          stale: { agentId: "agent", harness: "codex" },
+          live: { agentId: "agent", harness: "antigravity", sessionId: "relay",
+            metadata: { externalSessionId: "transcript", lastInvocationId } },
+        },
+        invocations: { inv: { metadata: { source: "vercel-board" }, task: "delivery" } },
+      }),
+    });
+    expect((await project("inv"))[0]).toMatchObject({ sessionId: "transcript", harness: "antigravity", conversationId: null });
+    expect((await project("other"))[0]).toMatchObject({ sessionId: "", harness: null, conversationId: null });
+  });
+
   test("maps a native request: display action as title, the harness as the agent's name", async () => {
     const items = await queryPermissionInboxItems({ loadBroker: broker([permissionRecord("perm-1")]) });
 

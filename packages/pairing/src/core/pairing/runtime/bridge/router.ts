@@ -83,6 +83,7 @@ import {
 } from "../../../mobile/service.ts";
 import { askScoutQuestion, loadScoutBrokerContext, readPermissionHistory, savePermissionHistoryRule, readScoutBrokerTailRecent } from "../../../broker/service.ts";
 import { askMobileHarnessSession } from "../../../mobile/ask-session.ts";
+import { mobileTranscriptEvents, mobileTranscriptRefs } from "../../../mobile/session-transcript.ts";
 import { loadSessionRefObservePayload } from "../../../observe/service.ts";
 import { formatSessionRouteRef } from "../../../../shared/session-route-ref.ts";
 import { toSessionUpdate } from "../../../../models/screens/agents/agents-feed-article.ts";
@@ -1571,13 +1572,7 @@ const mobileRouter = t.router({
     }))
     .query(async ({ input }) => {
       const limit = input.limit ?? 80;
-      const raw = input.sessionId.trim();
-      const formatted = formatSessionRouteRef(input.harness ?? null, raw);
-      const candidates: string[] = [];
-      if (formatted) candidates.push(formatted);
-      if (!candidates.includes(raw)) candidates.push(raw);
-      const bare = raw.includes(":") ? raw.split(":").pop()!.trim() : "";
-      if (bare && !candidates.includes(bare)) candidates.push(bare);
+      const candidates = mobileTranscriptRefs(input.sessionId, input.harness);
 
       let payload: Awaited<ReturnType<typeof loadSessionRefObservePayload>> = null;
       for (const candidate of candidates) {
@@ -1616,17 +1611,7 @@ const mobileRouter = t.router({
       }
 
       const allEvents = data?.events ?? [];
-      const tailEvents = allEvents.length > limit ? allEvents.slice(-limit) : allEvents;
-      const events = tailEvents.map((ev) => ({
-        id: ev.id,
-        kind: ev.kind,
-        at: typeof ev.t === "number" ? ev.t : undefined,
-        text: ev.text,
-        tool: ev.tool ?? undefined,
-        arg: ev.arg ?? undefined,
-        detail: ev.detail ?? undefined,
-        live: ev.live ?? undefined,
-      }));
+      const events = mobileTranscriptEvents(allEvents, limit);
 
       return {
         found: Boolean(data || (stepLines && stepLines.length > 0)),

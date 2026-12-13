@@ -1,5 +1,6 @@
 import { AsyncLocalStorage } from "node:async_hooks";
-import type { InvocationRequest } from "@openscout/protocol";
+import type { AgentNotificationView, InvocationRequest } from "@openscout/protocol";
+import type { NativePermissionDisplay } from "./native-permission.js";
 import type { PermissionSupervisorVerdict } from "./permission-supervisor.js";
 
 export type PermissionDecision = "once" | "project" | "user" | "deny";
@@ -8,6 +9,11 @@ export type ManagedPermissionPrompt = {
   projectRoot: string;
   cwd?: string;
   text: string;
+  /** Presentation only. A managed prompt still answers through its live callback. */
+  harness?: string;
+  harnessSessionId?: string;
+  display?: NativePermissionDisplay;
+  view?: AgentNotificationView;
   version: string;
   decisions: PermissionDecision[];
   decisionLabels?: Partial<Record<PermissionDecision, string>>;

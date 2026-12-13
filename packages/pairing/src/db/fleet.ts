@@ -104,6 +104,7 @@ type FleetAskRow = {
 type FleetAttentionRow = {
   record_kind: "work_item" | "question";
   record_id: string;
+  permission_request_id: string | null;
   title: string;
   summary: string | null;
   conversation_id: string | null;
@@ -491,6 +492,8 @@ export function queryFleetAttentionRows(requesterIds: string[], limit: number): 
        SELECT
          cr.kind AS record_kind,
          cr.id AS record_id,
+         CASE WHEN cr.kind = 'question' AND json_type(cr.detail_json, '$.metadata.permissionRequest') = 'object'
+           THEN cr.id END AS permission_request_id,
          cr.title,
          cr.summary,
          cr.conversation_id,
@@ -531,6 +534,7 @@ export function queryFleetAttentionRows(requesterIds: string[], limit: number): 
      SELECT
        cr.record_kind,
        cr.record_id,
+       cr.permission_request_id,
        cr.title,
        cr.summary,
        cr.conversation_id,
@@ -553,12 +557,14 @@ export function queryFleetAttentionRows(requesterIds: string[], limit: number): 
  */
 export function queryOperatorAttentionRows(limit = 48): Array<{
   agentId: string | null;
+  permissionRequestId?: string;
   title: string;
   summary: string | null;
   updatedAt: number;
 }> {
   return queryFleetAttentionRows(fleetRequesterIds(), limit).map((row) => ({
     agentId: row.agent_id,
+    ...(row.permission_request_id ? { permissionRequestId: row.permission_request_id } : {}),
     title: row.title,
     summary: row.summary,
     updatedAt: normalizeTimestampMs(row.updated_at) ?? Date.now(),

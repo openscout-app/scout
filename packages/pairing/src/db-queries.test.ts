@@ -3,6 +3,7 @@ import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
+import { queryMobileFleet } from "./db/mobile/fleet.ts";
 
 import {
   ATTENTION_STALE_AFTER_MS,
@@ -3148,6 +3149,78 @@ describe("web db query agents", () => {
 });
 
 describe("web db query fleet", () => {
+  test("mobile keeps one notice per Board delivery and leaves operator chat and the audit feed alone", () => {
+    const store = createSeededStore();
+    const now = Date.now();
+    try {
+      store.upsertConversation({
+        id: "board-room", kind: "channel", title: "server", visibility: "workspace", shareMode: "local",
+        authorityNodeId: "node-1", participantIds: ["agent-1", "operator"],
+        metadata: { source: "vercel-board", vercelBoardChannel: "server" },
+      });
+      const body = 'Lead update for plan demo on Board channel server.\n- Task msg_1 "Review the change" completed.';
+      for (const id of ["legacy", "structured", "quoted"]) {
+        const metadata = id === "legacy" ? { requestId: `vercel-board-lead-${"a".repeat(32)}` }
+          : id === "structured" ? { vercelBoardPlanId: "demo",
+            vercelBoardEvents: [{ kind: "completed", title: "Review the change" }] } : {};
+        store.recordMessage({
+          id, conversationId: "board-room", actorId: "operator", originNodeId: "node-1", class: "operator",
+          body, visibility: "workspace", policy: "durable", createdAt: now, metadata,
+        });
+        if (id === "quoted") continue;
+        store.recordInvocation({
+          id: `inv-${id}`, requesterId: "operator", requesterNodeId: "node-1", targetAgentId: "agent-1",
+          action: "consult", task: body, conversationId: "board-room", messageId: id,
+          ensureAwake: true, stream: false, createdAt: now,
+        });
+      }
+      for (const id of ["legacy", "structured", "off-page"]) {
+        store.recordMessage({
+          id: `pointer-${id}`, conversationId: "c.conv-1", actorId: "operator", originNodeId: "node-1",
+          class: "status", body: "Broker notice: work in a channel", visibility: "private", policy: "durable", createdAt: now,
+          metadata: { source: "broker-channel-attention", brokerGenerated: true, attentionKind: "channel_pointer",
+            channelPointer: { messageId: id, conversationId: "board-room", intent: "consult" } },
+        });
+      }
+      const raw = queryFleet().activity.filter(item => item.ts === now);
+      expect(raw).toHaveLength(8);
+      const mobile = queryMobileFleet();
+      expect(mobile.totals.activity).toBe(mobile.activity.length);
+      const queued = mobile.activeAsks.filter(ask => ask.invocationId === "inv-structured" || ask.invocationId === "inv-legacy");
+      expect(queued).toHaveLength(2);
+      for (const ask of queued) expect(ask).toMatchObject({
+        conversationId: null, task: "Board update · server · Review the change", status: "queued",
+      });
+      expect(queryFleet().activeAsks.find(ask => ask.invocationId === "inv-legacy")?.conversationId).toBe("board-room");
+      const rows = mobile.activity.filter(item => item.ts === now);
+      expect(rows).toHaveLength(4);
+      const updates = rows.filter(item => item.kind === "board_update");
+      expect(updates.map(item => item.messageId).sort()).toEqual(["legacy", "structured"]);
+      for (const row of updates) expect(row).toMatchObject({
+        actorId: null, actorName: "Board", conversationId: null, title: "server · Completed", summary: "Review the change",
+      });
+      expect(rows.find(item => item.messageId === "quoted")).toMatchObject({ actorId: "operator", conversationId: "board-room" });
+      expect(rows.find(item => item.messageId === "pointer-off-page")).toMatchObject({
+        actorId: null, actorName: "Broker", kind: "broker_notice", conversationId: null,
+      });
+      expect(queryFleet().activity.filter(item => item.ts === now)).toEqual(raw);
+      store.recordMessage({
+        id: "dispatch", conversationId: "c.conv-1", actorId: "operator", originNodeId: "node-1", class: "operator",
+        body: "Routing instructions\n> Review the server\n> full brief", visibility: "private", policy: "durable", createdAt: now,
+        metadata: { source: "vercel-board", vercelBoardChannel: "server", vercelBoardTaskId: "task" },
+      });
+      store.recordInvocation({
+        id: "inv-task", requesterId: "operator", requesterNodeId: "node-1", targetAgentId: "agent-1", action: "consult",
+        task: "Routing instructions\n> Review the server\n> full brief", conversationId: "c.conv-1", messageId: "dispatch",
+        ensureAwake: true, stream: false, createdAt: now,
+      });
+      expect(queryMobileFleet({ activityLimit: 0 }).activeAsks.find(ask => ask.invocationId === "inv-task"))
+        .toMatchObject({ conversationId: null, task: "Board · server · Review the server", status: "queued" });
+    } finally {
+      store.close();
+    }
+  });
+
   test("retires stale attention and collapses live duplicate title-owner rows", () => {
     const store = createSeededStore();
     const now = 1_900_000_000_000;
@@ -4884,6 +4957,7 @@ test("permission requests retain separate rows and point attention at the waitin
     });
     const rows = queryFleetAttentionRows(["operator"], 20).filter(row => row.record_id.startsWith("permission-"));
     expect(rows.map(row => row.record_id).sort()).toEqual(["permission-a", "permission-b"]);
+    expect(rows.map(row => row.permission_request_id).sort()).toEqual(["permission-a", "permission-b"]);
     expect(rows.map(row => row.agent_id)).toEqual(["agent-1", "agent-1"]);
   } finally { store.close(); }
 });

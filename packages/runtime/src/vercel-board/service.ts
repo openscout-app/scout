@@ -809,6 +809,7 @@ export class BrokerVercelBoardService {
       ...(prepared?.lines ?? []),
     ].join("\n");
     const ownerId = this.ownerOf(input.agentId);
+    const taskTitle = input.task.text.trim().split(/[\r\n]/u, 1)[0]?.trim().slice(0, 200);
     const response = await this.options.deliver({
       requestId: vercelBoardScopedId("vercel-board-dispatch", live.config.id, input.taskId, input.attemptId),
       requesterId, requesterNodeId: this.options.nodeId,
@@ -816,10 +817,12 @@ export class BrokerVercelBoardService {
       // A direct ask from the requester. The brief is plumbing: it stays out of the
       // channel's room, where people talk about the board. The agent is in the room.
       messageMetadata: { source: VERCEL_BOARD_ADAPTER_ID, vercelBoardConnectionId: live.config.id, vercelBoardChannel: input.task.channel, vercelBoardTaskId: input.taskId,
+        vercelBoardTaskTitle: taskTitle,
         vercelBoardConversationId: roomId, vercelBoardAgentId: input.agentId, vercelBoardOwnerId: ownerId },
       // Only a promoted task has a work item to attach to.
       ...(input.workId ? { collaborationRecordId: input.workId } : {}),
       invocationMetadata: { source: VERCEL_BOARD_ADAPTER_ID, vercelBoardConnectionId: live.config.id, vercelBoardTaskId: input.taskId, vercelBoardAttemptId: input.attemptId,
+        vercelBoardTaskTitle: taskTitle,
         vercelBoardAgentId: input.agentId, vercelBoardOwnerId: ownerId },
     });
     requireVercelBoardDelivery(response, input.agentId);
@@ -1030,6 +1033,16 @@ export class BrokerVercelBoardService {
       requesterId: this.options.operatorId, requesterNodeId: this.options.nodeId,
       target, body, intent: "consult", ensureAwake: true,
       channel,
+      // The Board produced the report. Delivery copies message.source to
+      // the invocation, so keep that field reserved for actual task dispatch.
+      messageMetadata: {
+        vercelBoardConnectionId: live.config.id,
+        vercelBoardPlanId: notice.planId, vercelBoardChannel: notice.channel,
+        vercelBoardEvents: notice.events.slice(0, 3).map(event => ({
+          kind: event.kind, title: event.title.slice(0, 160),
+        })),
+        vercelBoardEventCount: notice.events.length,
+      },
       invocationMetadata: {
         vercelBoardPlanId: notice.planId,
         ...(notice.lineage ? { planLineage: notice.lineage } : {}),

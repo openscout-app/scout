@@ -14,7 +14,7 @@ import { shapeAttentionContext, type AttentionContext } from "@openscout/agent-s
 import { basename } from "node:path";
 
 import type { CollaborationRecord } from "@openscout/protocol";
-import { nativeActorName } from "@openscout/protocol";
+import { nativeActorName, VERCEL_BOARD_ADAPTER_ID } from "@openscout/protocol";
 import { ScoutBrokerHttpError, type NativePermissionDisplay } from "@openscout/runtime";
 
 import {
@@ -65,7 +65,11 @@ type OpenPermission = {
   invocationId: string | null;
   decisions: string[];
   rulePreview: string[];
-  native: { harness: string | null; display: NativePermissionDisplay | undefined; context: AttentionContext | null } | null;
+  native: boolean;
+  harness: string | null;
+  harnessSessionId: string | null;
+  display: NativePermissionDisplay | undefined;
+  context: AttentionContext | null;
 };
 
 function object(value: unknown): Record<string, unknown> | null {
@@ -133,7 +137,11 @@ function openPermission(record: CollaborationRecord): OpenPermission | null {
     invocationId: text(raw.invocationId) ?? null,
     decisions: Array.isArray(raw.decisions) ? raw.decisions.filter((d): d is string => typeof d === "string") : [],
     rulePreview: Array.isArray(preview) ? preview.filter((rule): rule is string => typeof rule === "string" && rule.trim().length > 0) : [],
-    native: native ? { harness: text(native.harness) ?? null, display: parsePermissionDisplay(native.display), context: parseContext(native.context) } : null,
+    native: !!native,
+    harness: text(native?.harness) ?? text(raw.harness) ?? null,
+    harnessSessionId: text(raw.harnessSessionId) ?? null,
+    display: parsePermissionDisplay(native?.display ?? raw.display),
+    context: parseContext(native?.context),
   };
 }
 
@@ -145,7 +153,7 @@ function agentName(snapshot: ScoutBrokerSnapshot, actorId: string): string {
 }
 
 function harnessFor(snapshot: ScoutBrokerSnapshot, permission: OpenPermission): string | null {
-  if (permission.native?.harness) return permission.native.harness;
+  if (permission.harness) return permission.harness;
   const actorId = permission.record.createdById;
   const nativeHarness = /^native:([^:]+):/u.exec(actorId)?.[1];
   if (nativeHarness) return nativeHarness;
@@ -163,21 +171,45 @@ function mobileDecisions(decisions: string[]): MobilePermissionDecision[] {
   ];
 }
 
+// A Board dispatch is a delivery envelope. A tap should read the worker's
+// transcript. Older requests may have it only on the exact live endpoint.
+function boardSession(snapshot: ScoutBrokerSnapshot, permission: OpenPermission) {
+  if (permission.harness && permission.harnessSessionId) {
+    return { harness: permission.harness, sessionId: permission.harnessSessionId };
+  }
+  if (!permission.sessionId || !permission.invocationId) return;
+  const matches = Object.values(snapshot.endpoints ?? {}).filter(endpoint =>
+    endpoint.agentId === permission.record.createdById && endpoint.sessionId === permission.sessionId
+    && endpoint.metadata?.lastInvocationId === permission.invocationId
+    && endpoint.metadata?.pendingExternalSession !== true
+    && (!permission.harness || endpoint.harness === permission.harness));
+  const endpoint = matches.length === 1 ? matches[0] : undefined;
+  const sessionId = text(endpoint?.metadata?.externalSessionId);
+  if (endpoint?.harness && sessionId) return { harness: endpoint.harness, sessionId };
+}
+
 function permissionInboxItem(snapshot: ScoutBrokerSnapshot, permission: OpenPermission): MobileInboxItem {
-  const { record } = permission;
-  const display = permission.native?.display;
+  const { record, display } = permission;
+  const invocation = snapshot.invocations?.[permission.invocationId ?? ""];
+  const onBoard = invocation?.metadata?.source === VERCEL_BOARD_ADAPTER_ID;
+  const boardDispatch = !permission.native && onBoard;
+  const session = boardDispatch ? boardSession(snapshot, permission) : undefined;
+  const harness = boardDispatch ? session?.harness ?? null : harnessFor(snapshot, permission);
+  // Board dispatches wrap the task in delivery instructions and append prior
+  // results. Show the quoted task heading, never the tail of another result.
+  const task = onBoard
+    ? text(invocation.metadata?.vercelBoardTaskTitle) ?? /^>[ \t]+([^\r\n]+)/mu.exec(invocation.task)?.[1]
+    : invocation?.task;
   return {
     id: record.id,
     kind: "permission",
     createdAt: record.createdAt,
-    sessionId: permission.sessionId ?? record.conversationId ?? "",
-    conversationId: record.conversationId ?? null,
-    harness: permission.sessionId ? harnessFor(snapshot, permission) : null,
-    context: permission.native?.context ?? shapeAttentionContext(
-      snapshot.invocations?.[permission.invocationId ?? ""]?.task, "task",
-    ),
+    sessionId: boardDispatch ? session?.sessionId ?? "" : permission.sessionId ?? record.conversationId ?? "",
+    conversationId: boardDispatch ? null : record.conversationId ?? null,
+    harness: permission.sessionId ? harness : null,
+    context: permission.context ?? shapeAttentionContext(task, "task"),
     sessionName: agentName(snapshot, record.createdById),
-    adapterType: harnessFor(snapshot, permission) ?? (permission.native ? "native" : "tmux"),
+    adapterType: harness ?? permission.harness ?? (permission.native ? "native" : "tmux"),
     turnId: null,
     blockId: null,
     version: null,

@@ -1678,6 +1678,11 @@ test("a session-addressed lead routes to session_id and carries factual plan lin
   });
   expect(updates[0]!.body).toContain("Lineage: originSession=sess.1111222233334444@origin-host");
   expect(updates[0]!.body).toContain("parentPlanId=env-root");
+  expect(updates[0]!.messageMetadata).toMatchObject({
+    vercelBoardPlanId: "work-plan-lineage", vercelBoardEventCount: 1,
+    vercelBoardEvents: [{ kind: "completed" }],
+  });
+  expect(updates[0]!.messageMetadata).not.toHaveProperty("source");
   expect(updates[0]!.invocationMetadata).toEqual({
     vercelBoardPlanId: "work-plan-lineage",
     planLineage: lineage,

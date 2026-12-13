@@ -1,6 +1,6 @@
 /** Synchronous SQLite belongs here, never on the encrypted bridge's event loop. */
 import { parentPort } from "node:worker_threads";
-import { queryFleet } from "./fleet.ts";
+import { queryMobileFleet } from "./mobile/fleet.ts";
 import { queryMobileAgentDetail } from "./mobile/agents.ts";
 import { queryTerminalSessions } from "./terminal-sessions.ts";
 import { queryHeartrate } from "./activity.ts";
@@ -9,7 +9,7 @@ parentPort!.on("message", ({ id, kind, options }) => {
   try {
     let value: unknown;
     switch (kind) {
-      case "fleet": value = queryFleet(options); break;
+      case "fleet": value = queryMobileFleet(options); break;
       case "heartrate": value = queryHeartrate(); break;
       case "agentDetail": value = queryMobileAgentDetail(options); break;
       case "terminalSessions": value = queryTerminalSessions(options); break;

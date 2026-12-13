@@ -4033,14 +4033,15 @@ const permissionService = new BrokerPermissionService({
   notify: (invocation, record, prompt) => {
     const flightId = runtime.flightForInvocation(invocation.id)?.id;
     const context = shapeAttentionContext(invocation.task, "task");
-    let view = permissionDialogView(prompt.text);
-    if (context) {
+    let view = prompt.view ?? permissionDialogView(prompt.text);
+    if (!prompt.view && context) {
       if (view.view === "turn.approve.command" && !view.why) view.why = context.text;
       if (view.view === "turn.approve.edit") view.summary = context.text;
     }
     view = withSignalLine(view, record.metadata?.permissionVerdict as Record<string, unknown> | undefined);
     operatorAttentionService.queuePermissionRequest({
       view,
+      ...(prompt.harness ? { agentHarness: prompt.harness } : {}),
       ...(prompt.decisions.includes("project") ? { canAlwaysAllow: true } : {}),
       requestId: record.id, text: prompt.text, agentId: invocation.targetAgentId, requesterNodeId: nodeId,
       projectRoot: prompt.projectRoot, sessionId: prompt.sessionId, createdAt: record.createdAt,
