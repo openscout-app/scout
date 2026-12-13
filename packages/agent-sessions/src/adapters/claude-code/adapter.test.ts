@@ -815,19 +815,9 @@ for await (const line of rl) {
     if (mode === "immediate-interrupt") {
       out({ type: "control_response", response: { subtype: "success", request_id: record.request_id } });
       out({ type: "result", subtype: "error_during_execution", is_error: true });
-    } else if (mode === "delayed-uuidless-dup") {
+    } else if (mode === "immediate-bare-failure") {
       out({ type: "control_response", response: { subtype: "success", request_id: record.request_id } });
       out({ type: "result", subtype: "error_during_execution", is_error: true });
-      setTimeout(() => {
-        out({ type: "result", subtype: "error_during_execution", is_error: true });
-        setTimeout(() => {
-          out({ type: "stream_event", event: { type: "message_start" } });
-          out({ type: "stream_event", event: { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } } });
-          out({ type: "stream_event", event: { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "order:" + stdinOrder.join("|") } } });
-          out({ type: "stream_event", event: { type: "content_block_stop", index: 0 } });
-          out({ type: "result", subtype: "success", is_error: false });
-        }, 15);
-      }, 10);
     } else if (mode === "errors-array") {
       out({ type: "control_response", response: { subtype: "success", request_id: record.request_id } });
       out({ type: "result", subtype: "error_during_execution", is_error: true, errors: ["Execution failed: quota exhausted"] });
@@ -836,7 +826,18 @@ for await (const line of rl) {
   }
   const text = record.message.content;
   mode = text;
-  if (text === "after-dup") continue;
+  if (text === "fail-immediately-bare") {
+    out({ type: "result", subtype: "error_during_execution", is_error: true });
+    continue;
+  }
+  if (text === "record-order") {
+    out({ type: "stream_event", event: { type: "message_start" } });
+    out({ type: "stream_event", event: { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } } });
+    out({ type: "stream_event", event: { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "order:" + stdinOrder.join("|") } } });
+    out({ type: "stream_event", event: { type: "content_block_stop", index: 0 } });
+    out({ type: "result", subtype: "success", is_error: false });
+    continue;
+  }
   out({ type: "stream_event", event: { type: "message_start" } });
   out({ type: "stream_event", event: { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } } });
   out({ type: "stream_event", event: { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "started:" + text } } });
@@ -869,14 +870,15 @@ for await (const line of rl) {
     await collector.waitFor((events) => events.some((event) => event.event === "turn:end"));
     expect(collector.events.find((event) => event.event === "turn:end")).toEqual(expect.objectContaining({ status: "stopped" }));
 
-    // 2. Delayed UUID-less duplicate does not fail queued turn B, and stdin order had user before interrupt.
-    adapter.send({ sessionId: adapter.session.id, text: "delayed-uuidless-dup" });
-    await collector.waitFor((events) => events.some((event) => event.event === "block:delta" && event.text.includes("started:delayed-uuidless-dup")));
+    // 2. Genuine bare UUID-less execution failure immediately after an interrupted turn is never swallowed.
+    adapter.send({ sessionId: adapter.session.id, text: "immediate-bare-failure" });
+    await collector.waitFor((events) => events.some((event) => event.event === "block:delta" && event.text.includes("started:immediate-bare-failure")));
     adapter.interrupt();
-    adapter.send({ sessionId: adapter.session.id, text: "after-dup" });
-    await collector.waitFor((events) => events.filter((event) => event.event === "turn:end").length >= 3);
+    adapter.send({ sessionId: adapter.session.id, text: "fail-immediately-bare" });
+    adapter.send({ sessionId: adapter.session.id, text: "record-order" });
+    await collector.waitFor((events) => events.filter((event) => event.event === "turn:end").length >= 4);
     expect(collector.events.filter((event) => event.event === "turn:end").map((e) => e.event === "turn:end" && e.status))
-      .toEqual(["stopped", "stopped", "completed"]);
+      .toEqual(["stopped", "stopped", "failed", "completed"]);
     const orderDelta = collector.events.find((event) => event.event === "block:delta" && event.text.startsWith("order:"));
     expect(orderDelta?.event === "block:delta" ? orderDelta.text : "").toContain("user:immediate-interrupt|interrupt|");
 
@@ -884,8 +886,8 @@ for await (const line of rl) {
     adapter.send({ sessionId: adapter.session.id, text: "errors-array" });
     await collector.waitFor((events) => events.some((event) => event.event === "block:delta" && event.text.includes("started:errors-array")));
     adapter.interrupt();
-    await collector.waitFor((events) => events.filter((event) => event.event === "turn:end").length >= 4);
-    expect(collector.events.filter((event) => event.event === "turn:end")[3]).toEqual(expect.objectContaining({ status: "failed" }));
+    await collector.waitFor((events) => events.filter((event) => event.event === "turn:end").length >= 5);
+    expect(collector.events.filter((event) => event.event === "turn:end")[4]).toEqual(expect.objectContaining({ status: "failed" }));
     expect(collector.events.some((event) => event.event === "block:start" && event.block.type === "error" && event.block.message.includes("quota exhausted"))).toBe(true);
 
     // 4. Reentrant send() inside shutdown's turn:end never opens a new turn.

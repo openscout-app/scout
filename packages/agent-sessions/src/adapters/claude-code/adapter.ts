@@ -90,8 +90,6 @@ export class ClaudeCodeAdapter extends BaseAdapter {
   private seenResultUuids = new Set<string>();
   private handlingHarnessOutput = false;
   private shuttingDown = false;
-  private sawHarnessActivityThisTurn = false;
-  private recentUuidlessInterruptGraceUntil = 0;
   private interruptSequence = 1;
   private readonly interruptTimeoutMs: number;
 
@@ -320,8 +318,6 @@ export class ClaudeCodeAdapter extends BaseAdapter {
       return;
     }
 
-    this.sawHarnessActivityThisTurn = false;
-
     // Adapter shell opens the turn; the pure normalizer owns stream events.
     this.emitNormalized(this.normalizer.ingest({
       source: "adapter_control",
@@ -457,9 +453,8 @@ export class ClaudeCodeAdapter extends BaseAdapter {
       (typeof record.result === "string" && record.result.trim().length > 0)
       || (Array.isArray(record.errors) && record.errors.some((entry) => typeof entry === "string" && entry.trim().length > 0));
 
-    let resultUuid: string | null = null;
     if (record?.type === "result") {
-      resultUuid = typeof record.uuid === "string" && record.uuid.trim() ? record.uuid.trim() : null;
+      const resultUuid = typeof record.uuid === "string" && record.uuid.trim() ? record.uuid.trim() : null;
       if (resultUuid) {
         if (this.seenResultUuids.has(resultUuid)) {
           return;
@@ -469,20 +464,7 @@ export class ClaudeCodeAdapter extends BaseAdapter {
           const oldest = this.seenResultUuids.values().next().value;
           if (oldest !== undefined) this.seenResultUuids.delete(oldest);
         }
-      } else if (
-        this.pendingInterrupt === null
-        && !this.sawHarnessActivityThisTurn
-        && this.recentUuidlessInterruptGraceUntil > Date.now()
-        && record.subtype === "error_during_execution"
-        && !hasExplicitResultError(record)
-      ) {
-        // Drop a delayed UUID-less duplicate of the just-interrupted turn's bare
-        // error_during_execution before the next turn has emitted any harness output.
-        return;
       }
-    } else if (record && typeof record.type === "string" && record.type !== "system") {
-      this.sawHarnessActivityThisTurn = true;
-      this.recentUuidlessInterruptGraceUntil = 0;
     }
 
     if (
@@ -495,9 +477,6 @@ export class ClaudeCodeAdapter extends BaseAdapter {
       const isInterruptTermination = record.subtype === "error_during_execution"
         && !hasExplicitResultError(record);
       if (isInterruptTermination) {
-        if (!resultUuid) {
-          this.recentUuidlessInterruptGraceUntil = Date.now() + 250;
-        }
         this.emitNormalized(this.normalizer.ingest({
           source: "adapter_control",
           sequence: this.sequence++,
