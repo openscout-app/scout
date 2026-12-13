@@ -206,4 +206,19 @@ describe("second review", () => {
     }
     expect(bash(file, "git add src/app.ts")).toMatchObject({ act: "continue" });
   });
+
+  test("JS/TS optional-chaining .key expressions in heredocs do not false-positive as secret key files", () => {
+    const file = policy({ permissions: { defaultMode: "auto", allow: ["Bash(cat:*)"] } });
+    const heredocEdit = [
+      "python3 - <<'EOF'",
+      "const id = member.nativeSwarm?.node?.key;",
+      "console.log(id);",
+      "EOF",
+    ].join("\n");
+    expect(bash(file, heredocEdit)).toMatchObject({ act: "continue" });
+
+    // Real .key / .pem files remain strictly guarded even in auto mode.
+    expect(bash(file, "cat server.key")).toMatchObject({ act: "notify", risk: "secrets" });
+    expect(bash(file, "cat ./certs/tls.pem")).toMatchObject({ act: "notify", risk: "secrets" });
+  });
 });

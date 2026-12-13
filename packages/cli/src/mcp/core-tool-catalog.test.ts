@@ -300,4 +300,9 @@ test("Hub tools are local by default and expose no decision mutation", () =>
     const { tools } = await client.listTools();
     expect(tools.filter(tool => tool.name.startsWith("hub_")).map(tool => [tool.name, tool.annotations?.readOnlyHint]).sort())
       .toEqual([["hub_hooks_preview", true], ["hub_propose_change", false], ["hub_status", true]]);
+    const propose = tools.find(tool => tool.name === "hub_propose_change");
+    const changeKinds = ((propose?.inputSchema as { properties?: { change?: { anyOf?: Array<{ properties?: { kind?: { const?: string } } }>; oneOf?: Array<{ properties?: { kind?: { const?: string } } }> } } })?.properties?.change?.anyOf
+      ?? (propose?.inputSchema as { properties?: { change?: { oneOf?: Array<{ properties?: { kind?: { const?: string } } }> } } })?.properties?.change?.oneOf
+      ?? []).map(entry => entry.properties?.kind?.const);
+    expect(changeKinds).toContain("computer-policy");
   }));

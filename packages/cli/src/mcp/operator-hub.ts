@@ -2,8 +2,22 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 
 const harness = z.enum(["claude", "antigravity"]);
+const computerCapability = z.enum(["agent_screen", "live_desktop"]);
+const computerPolicyRule = z.object({
+  agent: z.string().min(1).max(256),
+  effect: z.enum(["allow", "deny"]),
+  capabilities: z.array(computerCapability).min(1).max(2),
+}).strict();
 const change = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("hook-repair"), harness }).strict(),
+  z.object({
+    kind: z.literal("computer-policy"),
+    reset: z.boolean().optional(),
+    localDefaults: z.array(computerCapability).max(2).optional(),
+    rules: z.array(computerPolicyRule).max(128).optional(),
+    upsertRule: computerPolicyRule.optional(),
+    removeAgent: z.string().min(1).max(256).optional(),
+  }).strict(),
   z.object({
     kind: z.literal("notifications"),
     patch: z.object({

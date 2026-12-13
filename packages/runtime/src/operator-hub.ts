@@ -187,4 +187,48 @@ export class OperatorHubStore {
         : [change, rationale, requestId],
     )).digest("hex");
   }
+
+  /**
+   * Idempotently queue a pending `computer-policy` allow proposal so the operator
+   * sees it in Scout Web / Hub without mutating policy directly. Reuses any
+   * already-pending proposal for the exact same change.
+   */
+  queueComputerPolicyProposal(input: {
+    agent: string;
+    capabilities: ComputerPolicyCapability[];
+    rationale: string;
+    proposedBy?: ScoutPrincipal;
+  }): HubProposal | null {
+    const change = hubChange({
+      kind: "computer-policy",
+      upsertRule: { agent: input.agent, effect: "allow", capabilities: input.capabilities },
+    });
+    const canonicalChange = canonicalRequest(change);
+    const state = this.read();
+    const existing = state.proposals.find(
+      (entry) => entry.state === "pending" && canonicalRequest(entry.change) === canonicalChange,
+    );
+    if (existing) return existing;
+    const rationale = input.rationale.trim().slice(0, 2048) || "Allow Scout Computer capability";
+    const requestId = `computer-policy:${input.agent}:${input.capabilities.join(",")}`;
+    const id = this.proposalId(change, rationale, requestId, input.proposedBy);
+    const byId = state.proposals.find((entry) => entry.id === id);
+    if (byId && byId.state === "pending") return byId;
+    if (state.proposals.length >= 256) {
+      const settled = state.proposals.findIndex((entry) => entry.state !== "pending" && entry.state !== "applying");
+      if (settled < 0) return null;
+      state.proposals.splice(settled, 1);
+    }
+    const proposal: HubProposal = {
+      id: byId ? this.proposalId(change, rationale, `${requestId}:${randomUUID()}`, input.proposedBy) : id,
+      change,
+      rationale,
+      ...(input.proposedBy ? { proposedBy: input.proposedBy } : {}),
+      preview: computerPolicyPreview(state.computerPolicy, change as Extract<HubChange, { kind: "computer-policy" }>),
+      state: "pending",
+    };
+    state.proposals.push(proposal);
+    this.write(state);
+    return proposal;
+  }
 }

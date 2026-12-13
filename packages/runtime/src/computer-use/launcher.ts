@@ -81,6 +81,12 @@ async function defaultLaunchBundle(bundlePath: string): Promise<void> {
   });
 }
 
+/** Opens a `scout-computer://setup?...` URL on macOS so the compact native setup card surfaces. */
+export async function openScoutComputerSetupUrl(url: string): Promise<void> {
+  if (process.platform !== "darwin" || !url.startsWith("scout-computer://setup")) return;
+  await execFileAsync("/usr/bin/open", [url], { timeout: 5_000 });
+}
+
 export async function resolveScoutComputerBundlePath(
   env: Record<string, string | undefined> = process.env,
   deps: Pick<ComputerLauncherDeps, "isDirectory" | "isExecutable"> = {},

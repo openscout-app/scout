@@ -240,4 +240,144 @@ describe("Scout Computer Unix NDJSON transport, on-demand launcher, and policy",
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("local_default_deny on live screen auto-queues one idempotent Hub proposal while explicit deny never proposes", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "sc-hub-auto-"));
+    const hubPath = join(dir, "hub.json");
+    try {
+      const store = new OperatorHubStore(hubPath);
+      const service = createHostAgentComputer({
+        policy: () => store.computerPolicy(),
+        call: async (method) => {
+          if (method === "ping") return { ok: true, result: { methods: "drive.begin,windows.order" } };
+          return { ok: true, result: { consent: "active", leaseSecret: "secret-auto", lease: JSON.stringify({ leaseId: "lease-auto-1" }) } };
+        },
+      });
+
+      const proposeLiveDesktop = ({ agent, identityVerified, task }: { agent: string; identityVerified: boolean; task?: string }) =>
+        store.queueComputerPolicyProposal({
+          agent: identityVerified ? agent : "*",
+          capabilities: ["live_desktop"],
+          rationale: task ? `Allow live desktop: ${task}` : "Allow live desktop",
+          proposedBy: { kind: "local_process", transport: "loopback" },
+        });
+
+      const first = await service.handle("POST /v1/host-agent/computer/drive/begin", {
+        task: "Type next prompt into Claude Desktop",
+        targets: ["com.anthropic.claudefordesktop"],
+        tiers: ["read", "act"],
+        screen: "live",
+      }, { agent: "scout", local: true, identityVerified: false, proposeLiveDesktop });
+      expect(first.status).toBe(403);
+      const firstId = (first.body as { proposalId?: string }).proposalId;
+      expect(typeof firstId).toBe("string");
+      expect((first.body as { proposalState?: string }).proposalState).toBe("pending");
+      expect(store.read().proposals).toHaveLength(1);
+
+      // Retrying with a different task reuses the existing pending proposal instead of duplicating it.
+      const second = await service.handle("POST /v1/host-agent/computer/drive/begin", {
+        task: "Second attempt with different task wording",
+        targets: ["com.anthropic.claudefordesktop"],
+        tiers: ["read", "act"],
+        screen: "live",
+      }, { agent: "scout", local: true, identityVerified: false, proposeLiveDesktop });
+      expect((second.body as { proposalId?: string }).proposalId).toBe(firstId);
+      expect(store.read().proposals).toHaveLength(1);
+
+      // Explicit deny rule must NEVER auto-propose.
+      const state = store.read();
+      state.proposals = [];
+      state.computerPolicy = applyComputerPolicyChange(state.computerPolicy, {
+        upsertRule: { agent: "*", effect: "deny", capabilities: ["live_desktop"] },
+      });
+      store.write(state);
+
+      const explicitDeny = await service.handle("POST /v1/host-agent/computer/drive/begin", {
+        task: "Should not queue a proposal",
+        targets: ["com.anthropic.claudefordesktop"],
+        tiers: ["read"],
+        screen: "live",
+      }, { agent: "scout", local: true, identityVerified: false, proposeLiveDesktop });
+      expect(explicitDeny.status).toBe(403);
+      expect((explicitDeny.body as { proposalId?: string }).proposalId).toBeUndefined();
+      expect(store.read().proposals).toHaveLength(0);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("drive/begin and permission errors surface scout-computer://setup and rate-limit native setup prompts", async () => {
+    const opened: string[] = [];
+    const service = createHostAgentComputer({
+      openSetupUrl: (url) => { opened.push(url); },
+      setupPromptCooldownMs: 60_000,
+      call: async (method) => {
+        if (method === "ping") return { ok: true, result: { methods: "drive.begin,permissions.snapshot,input.text,windows.order" } };
+        if (method === "permissions.snapshot") return { ok: true, result: { accessibility: "denied", screenRecording: "granted" } };
+        if (method === "drive.begin") {
+          return {
+            ok: true,
+            result: {
+              consent: "active",
+              leaseSecret: "secret-setup",
+              targets: "com.anthropic.claudefordesktop",
+              tiers: "read,act",
+              screen: "agent",
+              lease: JSON.stringify({ leaseId: "lease-setup-1" }),
+            },
+          };
+        }
+        if (method === "input.text") {
+          return { ok: false, error: "[accessibility_denied] Accessibility permission is denied." };
+        }
+        return { ok: true, result: {} };
+      },
+    });
+
+    const begun = await service.handle("POST /v1/host-agent/computer/drive/begin", {
+      task: "Type into Claude Desktop",
+      targets: ["com.anthropic.claudefordesktop"],
+      tiers: ["read", "act"],
+      screen: "agent",
+    });
+    expect(begun.status).toBe(200);
+    expect(begun.body).toMatchObject({
+      missingPermissions: ["accessibility"],
+      setupPrompted: true,
+    });
+    expect(String((begun.body as { setupUrl?: string }).setupUrl)).toContain("scout-computer://setup?need=accessibility");
+    expect(opened).toHaveLength(1);
+
+    // Rapid follow-up failure on the same missing permission returns setupUrl without re-popping within cooldown.
+    const driveToken = (begun.body as { driveToken: string }).driveToken;
+    const failedAct = await service.handle("POST /v1/host-agent/computer/text", {
+      leaseId: "lease-setup-1",
+      driveToken,
+      bundleId: "com.anthropic.claudefordesktop",
+      text: "hello",
+    });
+    expect(failedAct.body).toMatchObject({
+      error: "accessibility_denied",
+      missingPermissions: ["accessibility"],
+      setupPrompted: false,
+    });
+    expect(opened).toHaveLength(1);
+
+    // Client status() also surfaces missing permissions + setupUrl when denied.
+    const client = createScoutComputerClient({
+      runtimeRequestImpl: async (method, path) => {
+        if (method === "GET" && path === "/capabilities") return { status: 200, body: { reachable: true, leased: true, methods: ["drive.begin"] } };
+        if (method === "GET" && path === "/drive/status") return { status: 200, body: { connected: true, state: "idle", leases: [] } };
+        return null;
+      },
+      agentCallImpl: async () => ({ ok: true, result: { accessibility: "denied", screenRecording: "granted" } }),
+    });
+    const status = await client.status();
+    expect(status.permissions).toMatchObject({
+      accessibility: "denied",
+      screenRecording: "granted",
+      missing: ["accessibility"],
+      setupUrl: "scout-computer://setup?need=accessibility",
+    });
+  });
 });

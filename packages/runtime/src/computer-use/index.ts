@@ -60,6 +60,24 @@ export type ScoutComputerOptions = {
 };
 
 /** What this process knows of a lease it began: what it names and how much time it has left. */
+export type ComputerMissingPermission = "accessibility" | "screen_recording";
+
+/**
+ * Compact floating setup card URL understood by ScoutComputer (`ComputerSetupDeepLink.swift`).
+ */
+export function buildComputerSetupUrl(
+  missing: readonly ComputerMissingPermission[],
+  reason?: string,
+): string {
+  const unique = [...new Set(missing)];
+  const params = new URLSearchParams();
+  if (unique.length > 0) params.set("need", unique.join(","));
+  const trimmed = reason?.trim().replace(/\s+/g, " ").slice(0, 140);
+  if (trimmed) params.set("reason", trimmed);
+  const query = params.toString();
+  return query ? `scout-computer://setup?${query}` : "scout-computer://setup";
+}
+
 export type ComputerLeaseInfo = {
   leaseId: string;
   targets: string[];
@@ -735,6 +753,11 @@ export function createScoutComputerClient(options: ScoutComputerOptions = {}): S
         retryable,
         ...(code === "lease_pending" ? { consent: "pending" } : {}),
         ...(next ? { next } : {}),
+        ...(typeof body.proposalId === "string" && body.proposalId ? { proposalId: body.proposalId } : {}),
+        ...(typeof body.proposalState === "string" && body.proposalState ? { proposalState: body.proposalState } : {}),
+        ...(typeof body.setupUrl === "string" && body.setupUrl ? { setupUrl: body.setupUrl } : {}),
+        ...(Array.isArray(body.missingPermissions) && body.missingPermissions.length ? { missingPermissions: body.missingPermissions } : {}),
+        ...(typeof body.setupPrompted === "boolean" ? { setupPrompted: body.setupPrompted } : {}),
         ...(body.ended !== undefined ? { endedAs: body.ended } : {}),
         ...(typeof body.hint === "string" ? { hint: body.hint } : {}),
         ...(typeof body.begunSecondsAgo === "number" ? { begunSecondsAgo: body.begunSecondsAgo } : {}),
@@ -974,10 +997,18 @@ export function createScoutComputerClient(options: ScoutComputerOptions = {}): S
         runtimeDriveStatus(),
         agentCall("permissions.snapshot", {}).catch(() => ({ ok: false as const, result: undefined })),
       ]);
+      const missingPermissions: ComputerMissingPermission[] = [];
+      if (snapshot.ok && snapshot.result) {
+        if (snapshot.result.accessibility === "denied") missingPermissions.push("accessibility");
+        if (snapshot.result.screenRecording === "denied") missingPermissions.push("screen_recording");
+      }
       const permissions: ComputerStatus["permissions"] = snapshot.ok && snapshot.result
         ? {
             ...(typeof snapshot.result.accessibility === "string" ? { accessibility: snapshot.result.accessibility } : {}),
             ...(typeof snapshot.result.screenRecording === "string" ? { screenRecording: snapshot.result.screenRecording } : {}),
+            ...(missingPermissions.length > 0
+              ? { missing: missingPermissions, setupUrl: buildComputerSetupUrl(missingPermissions) }
+              : {}),
             notes: [
               "source=agent",
               ...(typeof snapshot.result.bundleId === "string" && snapshot.result.bundleId ? [`bundleId=${snapshot.result.bundleId}`] : []),
