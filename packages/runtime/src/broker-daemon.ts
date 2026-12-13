@@ -4244,8 +4244,8 @@ function auditPermissionDecision(entry: PermissionDecisionLog): void {
     : entry.delivered === false ? "failed" : "sent";
   const toolName = native?.tool ?? permissionPromptTool(prompt);
   // An adapter can explicitly withhold an ambiguous call from automatic evaluation.
-  // Do not attribute that request to the default mode, even when Turbo is on.
-  const missing = entry.decision === "asked" && !verdict && !kept && !classifierAudit;
+  // Do not attribute that request to the default mode, even when Turbo is on or when it closes.
+  const missing = (entry.decision === "asked" || entry.decision === "closed") && !verdict && !kept && !classifierAudit;
   const { rule: ruleName, list } = entry.decision === "answered" ? { rule: "operator", list: "operator" }
     : missing ? NO_PERMISSION_VERDICT
     : { rule: verdict?.rule ?? kept?.rule ?? "mode:default", list: verdict?.list ?? kept?.list ?? "mode" };
