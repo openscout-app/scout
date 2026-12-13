@@ -3,6 +3,7 @@ import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 
 import { discoveryDirectoryEntries } from "./discovery-directory.js";
+import { isCodexGuardianReview } from "@openscout/agent-sessions/adapters/codex/topology";
 import { classifyCodexPrompt } from "@openscout/agent-sessions/adapters/codex/prompt-markup";
 import { compactClassifiedPrompt, type ClassifiedPrompt } from "@openscout/agent-sessions";
 
@@ -43,11 +44,12 @@ const METADATA_CACHE_LIMIT = 512;
 type TranscriptFileStat = { path: string; mtimeMs: number; size: number };
 type TranscriptMetadata = { cwd: string | null; sessionId: string | null; parentSessionId?: string | null; agentNickname?: string | null };
 
-const metadataCache = new Map<string, TranscriptFileStat & TranscriptMetadata>();
+// Cache excluded rollouts too, so repeated scans do not reread their headers.
+const metadataCache = new Map<string, TranscriptFileStat & { metadata: TranscriptMetadata | null }>();
 
-function rememberMetadata(file: TranscriptFileStat, metadata: TranscriptMetadata): TranscriptMetadata {
+function rememberMetadata(file: TranscriptFileStat, metadata: TranscriptMetadata | null): TranscriptMetadata | null {
   metadataCache.delete(file.path);
-  metadataCache.set(file.path, { ...file, ...metadata });
+  metadataCache.set(file.path, { ...file, metadata });
   while (metadataCache.size > METADATA_CACHE_LIMIT) {
     const oldest = metadataCache.keys().next().value;
     if (!oldest) break;
@@ -174,10 +176,10 @@ function metadataRecord(value: unknown): Record<string, unknown> | null {
     : null;
 }
 
-function readCodexMetadata(file: TranscriptFileStat): TranscriptMetadata {
+function readCodexMetadata(file: TranscriptFileStat): TranscriptMetadata | null {
   const cached = metadataCache.get(file.path);
   if (cached && cached.mtimeMs === file.mtimeMs && cached.size === file.size) {
-    return { cwd: cached.cwd, sessionId: cached.sessionId, parentSessionId: cached.parentSessionId, agentNickname: cached.agentNickname };
+    return cached.metadata;
   }
 
   const head = readFileHead(file.path);
@@ -198,6 +200,7 @@ function readCodexMetadata(file: TranscriptFileStat): TranscriptMetadata {
         ? payload.id
         : null;
       if (record.type === "session_meta") {
+        if (isCodexGuardianReview(payload)) return rememberMetadata(file, null);
         const source = metadataRecord(payload.source);
         const spawn = metadataRecord(metadataRecord(source?.sub_agent)?.thread_spawn);
         const parent = payload.parent_thread_id ?? spawn?.parent_thread_id;
@@ -264,14 +267,20 @@ function discoverCodexTranscripts(scope: TailDiscoveryScope): DiscoveredTranscri
       if (!existing || file.mtimeMs > existing.mtimeMs) byPath.set(file.path, file);
     }
   }
-  return [...byPath.values()]
-    .sort((a, b) => b.mtimeMs - a.mtimeMs)
-    .slice(0, discoveryLimit(scope))
-    .map((file) => codexTranscriptForFile(file, titles));
+  const limit = discoveryLimit(scope);
+  const transcripts: DiscoveredTranscript[] = [];
+  for (const file of [...byPath.values()].sort((a, b) => b.mtimeMs - a.mtimeMs)) {
+    const transcript = codexTranscriptForFile(file, titles);
+    if (!transcript) continue;
+    transcripts.push(transcript);
+    if (transcripts.length >= limit) break;
+  }
+  return transcripts;
 }
 
-function codexTranscriptForFile(file: TranscriptFileStat, titles?: Map<string, string | null>): DiscoveredTranscript {
+function codexTranscriptForFile(file: TranscriptFileStat, titles?: Map<string, string | null>): DiscoveredTranscript | null {
   const meta = readCodexMetadata(file);
+  if (!meta) return null;
   const sessionId = meta.sessionId
     ?? sessionIdFromCodexPath(file.path);
   return {

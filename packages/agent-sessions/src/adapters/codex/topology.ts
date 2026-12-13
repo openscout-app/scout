@@ -26,6 +26,15 @@ function isObject(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
 }
 
+/** Codex writes permission checks as child rollouts. Only session metadata identifies them. */
+export function isCodexGuardianReview(payload: unknown): boolean {
+  if (!isObject(payload)) return false;
+  if (payload.thread_source === "guardian_review") return true;
+  if (!isObject(payload.source)) return false;
+  const subagent = payload.source.subagent ?? payload.source.sub_agent;
+  return isObject(subagent) && subagent.other === "guardian";
+}
+
 function stringValue(value: unknown): string | undefined {
   return typeof value === "string" && value.trim().length > 0 ? value.trim() : undefined;
 }
