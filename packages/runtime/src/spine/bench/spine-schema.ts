@@ -80,13 +80,13 @@ CREATE TABLE IF NOT EXISTS store_meta (
   store_id TEXT NOT NULL,
   store_epoch INTEGER NOT NULL,
   schema_version INTEGER NOT NULL,
-  min_retained_seq INTEGER NOT NULL CHECK (min_retained_seq >= 1 AND min_retained_seq <= 9007199254740991),
+  min_retained_seq INTEGER NOT NULL CHECK (typeof(min_retained_seq) = 'integer' AND min_retained_seq >= 1 AND min_retained_seq <= 9007199254740991),
   node_id TEXT NOT NULL,
   created_at INTEGER NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS log (
-  seq INTEGER PRIMARY KEY CHECK (seq >= 1 AND seq <= 9007199254740991),
+  seq INTEGER PRIMARY KEY CHECK (typeof(seq) = 'integer' AND seq >= 1 AND seq <= 9007199254740991),
   ts INTEGER NOT NULL,
   coll TEXT NOT NULL,
   id TEXT NOT NULL,
@@ -151,7 +151,7 @@ CREATE TABLE IF NOT EXISTS conversation (
   visibility TEXT NOT NULL,
   share_mode TEXT NOT NULL,
   authority_node_id TEXT NOT NULL,
-  last_seq INTEGER NOT NULL CHECK (last_seq >= 0 AND last_seq <= 9007199254740991),
+  last_seq INTEGER NOT NULL CHECK (typeof(last_seq) = 'integer' AND last_seq >= 0 AND last_seq <= 9007199254740991),
   last_message_id TEXT,
   last_message_at INTEGER NOT NULL,
   message_count INTEGER NOT NULL,
@@ -165,7 +165,7 @@ CREATE TABLE IF NOT EXISTS member (
   conversation_id TEXT NOT NULL,
   actor_id TEXT NOT NULL,
   role TEXT NOT NULL,
-  read_seq INTEGER NOT NULL CHECK (read_seq >= 0 AND read_seq <= 9007199254740991),
+  read_seq INTEGER NOT NULL CHECK (typeof(read_seq) = 'integer' AND read_seq >= 0 AND read_seq <= 9007199254740991),
   joined_at INTEGER NOT NULL,
   PRIMARY KEY (conversation_id, actor_id)
 ) WITHOUT ROWID;
@@ -173,7 +173,7 @@ CREATE INDEX IF NOT EXISTS idx_member_actor ON member(actor_id, conversation_id)
 
 CREATE TABLE IF NOT EXISTS message (
   conversation_id TEXT NOT NULL,
-  seq INTEGER NOT NULL CHECK (seq >= 1 AND seq <= 9007199254740991),
+  seq INTEGER NOT NULL CHECK (typeof(seq) = 'integer' AND seq >= 1 AND seq <= 9007199254740991),
   id TEXT NOT NULL,
   actor_id TEXT NOT NULL,
   origin_node_id TEXT NOT NULL,
@@ -274,7 +274,7 @@ CREATE TABLE IF NOT EXISTS request_receipt (
   requester_id TEXT NOT NULL,
   operation TEXT NOT NULL,
   request_id TEXT NOT NULL,
-  seq INTEGER NOT NULL CHECK (seq >= 1 AND seq <= 9007199254740991),
+  seq INTEGER NOT NULL CHECK (typeof(seq) = 'integer' AND seq >= 1 AND seq <= 9007199254740991),
   record_id TEXT NOT NULL,
   created_at INTEGER NOT NULL,
   PRIMARY KEY (requester_id, operation, request_id)
@@ -454,6 +454,12 @@ export const SPINE_READ_SQL = {
   pointReadFlightById: `SELECT id, invocation_id, generation, requester_id, target_actor_id, state,
               next_move_owner, summary, started_at, updated_at, completed_at, rev
        FROM flight WHERE id = ?`,
+  threadLatestPage: `SELECT conversation_id, seq, id, actor_id, origin_node_id, class,
+              body, body_bytes, body_sha256, body_ref_only, reply_to_message_id, created_at, rev
+       FROM message
+       WHERE conversation_id = ?
+       ORDER BY seq DESC
+       LIMIT ?`,
   threadKeysetPage: `SELECT conversation_id, seq, id, actor_id, origin_node_id, class,
               body, body_bytes, body_sha256, body_ref_only, reply_to_message_id, created_at, rev
        FROM message
@@ -511,6 +517,7 @@ export class SpineBenchQueries {
   private readonly messageByIdStmt;
   private readonly actorByIdStmt;
   private readonly flightByIdStmt;
+  private readonly threadLatestPageStmt;
   private readonly threadPageStmt;
   private readonly threadDeepCursorStmt;
   private readonly recentConversationsStmt;
@@ -537,6 +544,7 @@ export class SpineBenchQueries {
     this.messageByIdStmt = db.query<SpineMessageRow>(SPINE_READ_SQL.pointReadMessageById);
     this.actorByIdStmt = db.query<Record<string, unknown>>(SPINE_READ_SQL.pointReadActorById);
     this.flightByIdStmt = db.query<Record<string, unknown>>(SPINE_READ_SQL.pointReadFlightById);
+    this.threadLatestPageStmt = db.query<SpineMessageRow>(SPINE_READ_SQL.threadLatestPage);
     this.threadPageStmt = db.query<SpineMessageRow>(SPINE_READ_SQL.threadKeysetPage);
     this.threadDeepCursorStmt = db.query<{ seq: number }>(SPINE_READ_SQL.threadDeepCursor);
     this.recentConversationsStmt = db.query<SpineConversationRow>(SPINE_READ_SQL.conversationListRecent);
@@ -587,7 +595,11 @@ export class SpineBenchQueries {
   }
 
   readMessageById(id: string): SpineMessageRow | null {
-    return this.messageByIdStmt.get(id);
+    const row = this.messageByIdStmt.get(id);
+    if (row) {
+      assertSafeSeq("message.seq", row.seq, false);
+    }
+    return row;
   }
 
   readActorById(id: string): Record<string, unknown> | null {
@@ -600,16 +612,22 @@ export class SpineBenchQueries {
 
   /**
    * Keyset-paginated thread read enforcing the absolute <= 256 KiB hard wire
-   * ceiling using exact serialized UTF-8 JSON byte lengths. Never exempts the
-   * envelope or first item; throws `WireBudgetExceededError` if even the empty
-   * envelope or minimal refOnly first item cannot fit within `effectiveMaxBytes`.
+   * ceiling using exact serialized UTF-8 JSON byte lengths.
+   *
+   * When `beforeSeq` is `null`/`undefined` (first page), returns the latest
+   * messages including `seq = Number.MAX_SAFE_INTEGER`. When `beforeSeq` is
+   * provided, validates it as a safe integer and returns messages strictly
+   * older (`seq < beforeSeq`).
    */
   readThreadPageJson(
     conversationId: string,
-    beforeSeq = Number.MAX_SAFE_INTEGER,
+    beforeSeq: number | null = null,
     limit = 50,
     maxBytes = MAX_PAGE_RESPONSE_BYTES,
   ): { json: string; bytes: number; count: number; nextBeforeSeq: number | null; hasMore: boolean } {
+    if (beforeSeq !== null) {
+      assertSafeSeq("beforeSeq", beforeSeq, false);
+    }
     const effectiveMaxBytes = clampWireMaxBytes(maxBytes);
     const envelopeBaseBytes = Buffer.byteLength(
       JSON.stringify({
@@ -628,7 +646,10 @@ export class SpineBenchQueries {
       );
     }
 
-    const rows = this.threadPageStmt.all(conversationId, beforeSeq, limit);
+    const rows =
+      beforeSeq === null
+        ? this.threadLatestPageStmt.all(conversationId, limit)
+        : this.threadPageStmt.all(conversationId, beforeSeq, limit);
     const itemJsons: string[] = [];
     let itemsBytes = 0;
     let nextBeforeSeq: number | null = null;
@@ -636,6 +657,7 @@ export class SpineBenchQueries {
 
     for (let i = 0; i < rows.length; i += 1) {
       const row = rows[i]!;
+      assertSafeSeq("message.seq", row.seq, false);
       let itemJson = JSON.stringify(row);
       let itemBytes = Buffer.byteLength(itemJson, "utf8");
       const sep = itemJsons.length > 0 ? 1 : 0;
@@ -676,7 +698,10 @@ export class SpineBenchQueries {
 
   findThreadDeepCursor(conversationId: string, offset: number): number | null {
     const row = this.threadDeepCursorStmt.get(conversationId, offset);
-    return row ? row.seq : null;
+    if (!row) {
+      return null;
+    }
+    return assertSafeSeq("message.seq", row.seq, false);
   }
 
   /**
@@ -713,6 +738,7 @@ export class SpineBenchQueries {
 
     for (let i = 0; i < rows.length; i += 1) {
       const row = rows[i]!;
+      assertSafeSeq("conversation.last_seq", row.last_seq, true);
       const itemJson = JSON.stringify(row);
       const itemBytes = Buffer.byteLength(itemJson, "utf8");
       const sep = itemJsons.length > 0 ? 1 : 0;
@@ -794,6 +820,7 @@ export class SpineBenchQueries {
         if (row.coll === "message") {
           const msg = this.messageByIdStmt.get(row.id);
           if (msg) {
+            assertSafeSeq("message.seq", msg.seq, false);
             if (msg.body_ref_only === 1 || msg.body_bytes > INLINE_BODY_MAX_BYTES) {
               refOnly = true;
               record = {
@@ -890,11 +917,19 @@ export class SpineBenchQueries {
   }
 
   lookupReceipt(requesterId: string, operation: string, requestId: string): { seq: number; record_id: string } | null {
-    return this.receiptLookupStmt.get(requesterId, operation, requestId);
+    const row = this.receiptLookupStmt.get(requesterId, operation, requestId);
+    if (row) {
+      assertSafeSeq("request_receipt.seq", row.seq, false);
+    }
+    return row;
   }
 
   lookupLogByIdem(idem: string): { seq: number; id: string } | null {
-    return this.logByIdemStmt.get(idem);
+    const row = this.logByIdemStmt.get(idem);
+    if (row) {
+      assertSafeSeq("log.seq", row.seq, false);
+    }
+    return row;
   }
 
   /**
@@ -915,7 +950,11 @@ export class SpineBenchQueries {
     // authoritative check still runs inside BEGIN IMMEDIATE.
     const preExisting = this.receiptLookupStmt.get(input.requesterId, operation, input.requestId);
     if (preExisting) {
+      assertSafeSeq("request_receipt.seq", preExisting.seq, false);
       const existingMsg = this.messageByIdStmt.get(preExisting.record_id);
+      if (existingMsg) {
+        assertSafeSeq("message.seq", existingMsg.seq, false);
+      }
       return {
         seq: preExisting.seq,
         recordId: preExisting.record_id,
@@ -951,8 +990,12 @@ export class SpineBenchQueries {
     try {
       const existing = this.receiptLookupStmt.get(input.requesterId, operation, input.requestId);
       if (existing) {
-        this.db.exec("COMMIT");
+        assertSafeSeq("request_receipt.seq", existing.seq, false);
         const existingMsg = this.messageByIdStmt.get(existing.record_id);
+        if (existingMsg) {
+          assertSafeSeq("message.seq", existingMsg.seq, false);
+        }
+        this.db.exec("COMMIT");
         return {
           seq: existing.seq,
           recordId: existing.record_id,
@@ -971,7 +1014,7 @@ export class SpineBenchQueries {
         "upsert",
         idem,
       ) as { lastInsertRowid: number | bigint };
-      const seq = Number(logResult.lastInsertRowid);
+      const seq = assertSafeSeq("log.seq", Number(logResult.lastInsertRowid), false);
 
       this.insertMessageStmt.run(
         input.conversationId,
@@ -1059,9 +1102,14 @@ export class SpineBenchQueries {
         params: [sample.flightId],
       },
       {
+        name: "thread_latest_page_50",
+        sql: SPINE_READ_SQL.threadLatestPage,
+        params: [sample.conversationId, 50],
+      },
+      {
         name: "thread_keyset_page_50",
         sql: SPINE_READ_SQL.threadKeysetPage,
-        params: [sample.conversationId, Number.MAX_SAFE_INTEGER, 50],
+        params: [sample.conversationId, MAX_SAFE_SEQ, 50],
       },
       {
         name: "thread_deep_cursor",

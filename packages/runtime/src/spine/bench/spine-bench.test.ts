@@ -298,7 +298,7 @@ describe("Wave 0 spine torture fixture and gate:spine harness", () => {
 
         // Thread page pagination must strictly obey <= 256 KiB and walk all 4 messages.
         const seenThreadIds: string[] = [];
-        let beforeSeq = Number.MAX_SAFE_INTEGER;
+        let beforeSeq: number | null = null;
         let pages = 0;
         while (pages < 10) {
           pages += 1;
@@ -336,7 +336,7 @@ describe("Wave 0 spine torture fixture and gate:spine harness", () => {
         expect(convPage.count).toBeLessThan(61);
 
         // Caller maxBytes > 256 KiB (e.g. 500_000) must be clamped to hard 256 KiB ceiling.
-        expect(queries.readThreadPageJson("conv-b1", Number.MAX_SAFE_INTEGER, 50, 500_000).bytes).toBeLessThanOrEqual(
+        expect(queries.readThreadPageJson("conv-b1", null, 50, 500_000).bytes).toBeLessThanOrEqual(
           MAX_PAGE_RESPONSE_BYTES,
         );
         expect(queries.readRecentConversationsJson(100, 500_000).bytes).toBeLessThanOrEqual(
@@ -348,7 +348,7 @@ describe("Wave 0 spine torture fixture and gate:spine harness", () => {
 
         // Oversized 270k-char conversationId envelope must throw WireBudgetExceededError.
         const hugeId = "x".repeat(270_000);
-        expect(() => queries.readThreadPageJson(hugeId, Number.MAX_SAFE_INTEGER, 50, 500_000)).toThrow(
+        expect(() => queries.readThreadPageJson(hugeId, null, 50, 500_000)).toThrow(
           WireBudgetExceededError,
         );
 
@@ -370,7 +370,7 @@ describe("Wave 0 spine torture fixture and gate:spine harness", () => {
           commitTs: BENCH_ANCHOR_NOW_MS + 100,
         });
         expect(() =>
-          queries.readThreadPageJson("conv-b1-huge-item", Number.MAX_SAFE_INTEGER, 50, 500_000),
+          queries.readThreadPageJson("conv-b1-huge-item", null, 50, 500_000),
         ).toThrow(WireBudgetExceededError);
         const hugeLogSeq = db
           .query<{ seq: number }>("SELECT seq FROM log WHERE id = ?")
@@ -741,6 +741,120 @@ describe("Wave 0 spine torture fixture and gate:spine harness", () => {
           expect(seenById.get("msg-b4-3")).toBe(3);
           expect(seenById.get("msg-b4-4")).toBe(4);
           expect(seenById.get("msg-b4-5")).toBe(5);
+        }
+      } finally {
+        db.close();
+      }
+    });
+  });
+
+  test("B5-B7 regression: unbounded first thread page includes MAX_SAFE_SEQ, all read/append seqs validate safe-integer domain, and SQLite CHECK rejects float 1.5", () => {
+    withTempDir("scout-spine-b5-b7-", (dir) => {
+      const db = openSpineBenchDb(join(dir, "spine.sqlite"));
+      const blobDir = join(dir, "blobs");
+      try {
+        initSpineBenchSchema(db, {
+          storeId: "store-b5-b7",
+          storeEpoch: 1,
+          nodeId: "node-000",
+          createdAt: BENCH_ANCHOR_NOW_MS,
+        });
+        db.query(
+          `INSERT INTO conversation (id, kind, title, visibility, share_mode, authority_node_id, last_seq, last_message_id, last_message_at, message_count, preview_text, created_at, rev)
+           VALUES ('c', 'channel', 'Boundary Thread', 'workspace', 'local', 'node-000', ?, 'msg-max', ?, 2, '', ?, 1)`,
+        ).run(MAX_SAFE_SEQ, BENCH_ANCHOR_NOW_MS, BENCH_ANCHOR_NOW_MS);
+
+        // B5: Insert a message at seq = 1 and a message at exact MAX_SAFE_SEQ (9007199254740991).
+        db.exec(`
+          INSERT INTO message (conversation_id, seq, id, actor_id, origin_node_id, class, body, body_bytes, body_sha256, body_ref_only, reply_to_message_id, created_at, rev)
+          VALUES ('c', 1, 'msg-1', 'actor-0', 'node-000', 'agent', 'first', 5, NULL, 0, NULL, 100, 1);
+          INSERT INTO message (conversation_id, seq, id, actor_id, origin_node_id, class, body, body_bytes, body_sha256, body_ref_only, reply_to_message_id, created_at, rev)
+          VALUES ('c', ${MAX_SAFE_SEQ}, 'msg-max', 'actor-0', 'node-000', 'agent', 'max-safe', 8, NULL, 0, NULL, 200, 1);
+        `);
+
+        const queries = new SpineBenchQueries(db, { blobDir });
+        // Unbounded first page (`readThreadPageJson("c")`) MUST return msg-max at 9007199254740991!
+        const page1 = queries.readThreadPageJson("c");
+        const parsed1 = JSON.parse(page1.json) as { items: Array<{ id: string; seq: number }>; nextBeforeSeq: number | null };
+        expect(parsed1.items.map((m) => [m.id, m.seq])).toEqual([
+          ["msg-max", MAX_SAFE_SEQ],
+          ["msg-1", 1],
+        ]);
+        // Exclusive beforeSeq = MAX_SAFE_SEQ returns only msg-1.
+        const pageOlder = queries.readThreadPageJson("c", MAX_SAFE_SEQ);
+        const parsedOlder = JSON.parse(pageOlder.json) as { items: Array<{ id: string }> };
+        expect(parsedOlder.items.map((m) => m.id)).toEqual(["msg-1"]);
+        // Invalid beforeSeq throws RangeError.
+        expect(() => queries.readThreadPageJson("c", 0)).toThrow(RangeError);
+        expect(() => queries.readThreadPageJson("c", 1.5)).toThrow(RangeError);
+        expect(() => queries.readThreadPageJson("c", MAX_SAFE_SEQ + 1)).toThrow(RangeError);
+
+        // B7: Floating-point 1.5 must be rejected by SQLite CHECK/type constraints on all sequence tables.
+        expect(() =>
+          db.exec("UPDATE store_meta SET min_retained_seq = 1.5 WHERE id = 1"),
+        ).toThrow(/CHECK constraint failed/i);
+        expect(() =>
+          db.exec("INSERT INTO log (seq, ts, coll, id, rev, op, idem) VALUES (1.5, 1, 'message', 'f', 1, 'upsert', NULL)"),
+        ).toThrow(/datatype mismatch|CHECK constraint failed/i);
+        expect(() =>
+          db.exec("UPDATE conversation SET last_seq = 1.5 WHERE id = 'c'"),
+        ).toThrow(/CHECK constraint failed/i);
+        expect(() =>
+          db.exec("INSERT INTO member (conversation_id, actor_id, role, read_seq, joined_at) VALUES ('c', 'a', 'member', 1.5, 1)"),
+        ).toThrow(/CHECK constraint failed/i);
+        expect(() =>
+          db.exec("INSERT INTO message (conversation_id, seq, id, actor_id, origin_node_id, class, body, body_bytes, body_sha256, body_ref_only, reply_to_message_id, created_at, rev) VALUES ('c', 1.5, 'msg-f', 'a', 'n', 'agent', 'x', 1, NULL, 0, NULL, 1, 1)"),
+        ).toThrow(/CHECK constraint failed/i);
+        expect(() =>
+          db.exec("INSERT INTO request_receipt (requester_id, operation, request_id, seq, record_id, created_at) VALUES ('a', 'message.post', 'r-f', 1.5, 'msg-1', 1)"),
+        ).toThrow(/CHECK constraint failed/i);
+
+        // B6: Legacy unchecked DB with 9223372036854775807 overflow throws RangeError across ALL read & append seq surfaces.
+        const legacyDb = openSpineBenchDb(":memory:");
+        try {
+          legacyDb.exec(`
+            CREATE TABLE store_meta (id INTEGER PRIMARY KEY, store_id TEXT, store_epoch INTEGER, schema_version INTEGER, min_retained_seq INTEGER, node_id TEXT, created_at INTEGER);
+            INSERT INTO store_meta VALUES (1, 's', 1, 1, 1, 'n', 1);
+            CREATE TABLE log (seq INTEGER PRIMARY KEY, ts INTEGER, coll TEXT, id TEXT, rev INTEGER, op TEXT, idem TEXT);
+            CREATE TABLE node (id TEXT PRIMARY KEY);
+            CREATE TABLE actor (id TEXT PRIMARY KEY, kind TEXT, display_name TEXT, handle TEXT, agent_class TEXT, wake_policy TEXT, home_node_id TEXT, authority_node_id TEXT, owner_id TEXT, created_at INTEGER, updated_at INTEGER, rev INTEGER);
+            CREATE TABLE endpoint (id TEXT PRIMARY KEY, actor_id TEXT, node_id TEXT, harness TEXT, transport TEXT, state TEXT, session_id TEXT, cwd TEXT, capabilities_json TEXT, lease_until INTEGER, updated_at INTEGER, rev INTEGER);
+            CREATE TABLE conversation (id TEXT PRIMARY KEY, kind TEXT, title TEXT, visibility TEXT, share_mode TEXT, authority_node_id TEXT, last_seq INTEGER, last_message_id TEXT, last_message_at INTEGER, message_count INTEGER, preview_text TEXT, created_at INTEGER, rev INTEGER);
+            CREATE TABLE message (conversation_id TEXT, seq INTEGER, id TEXT, actor_id TEXT, origin_node_id TEXT, class TEXT, body TEXT, body_bytes INTEGER, body_sha256 TEXT, body_ref_only INTEGER, reply_to_message_id TEXT, created_at INTEGER, rev INTEGER);
+            CREATE TABLE flight (id TEXT PRIMARY KEY, invocation_id TEXT, generation INTEGER, requester_id TEXT, target_actor_id TEXT, state TEXT, next_move_owner TEXT, summary TEXT, started_at INTEGER, updated_at INTEGER, completed_at INTEGER, rev INTEGER);
+            CREATE TABLE request_receipt (requester_id TEXT, operation TEXT, request_id TEXT, seq INTEGER, record_id TEXT, created_at INTEGER);
+            INSERT INTO conversation VALUES ('c-leg', 'channel', 'Legacy', 'workspace', 'local', 'n', 9223372036854775807, 'msg-ovf', 1, 1, '', 1, 1);
+            INSERT INTO message VALUES ('c-leg', 9223372036854775807, 'msg-ovf', 'a', 'n', 'agent', 'hi', 2, NULL, 0, NULL, 1, 1);
+            INSERT INTO log VALUES (1, 1, 'message', 'msg-ovf', 1, 'upsert', 'idem-good-log-bad-msg');
+            INSERT INTO log VALUES (9223372036854775807, 1, 'actor', 'a-ovf', 1, 'upsert', 'idem-ovf');
+            INSERT INTO request_receipt VALUES ('a', 'message.post', 'req-ovf', 9223372036854775807, 'msg-ovf', 1);
+          `);
+          const leg = new SpineBenchQueries(legacyDb, { blobDir });
+          expect(() => leg.readMessageById("msg-ovf")).toThrow(RangeError);
+          expect(() => leg.readThreadPageJson("c-leg")).toThrow(RangeError);
+          expect(() => leg.findThreadDeepCursor("c-leg", 0)).toThrow(RangeError);
+          expect(() => leg.readRecentConversationsJson(10)).toThrow(RangeError);
+          expect(() => leg.lookupReceipt("a", "message.post", "req-ovf")).toThrow(RangeError);
+          expect(() => leg.lookupLogByIdem("idem-ovf")).toThrow(RangeError);
+          // Even when log.seq = 1 is valid, joining nested message.seq = 9223372036854775807 must throw RangeError!
+          expect(() => leg.readChangesJson(0, 1)).toThrow(RangeError);
+          // Duplicate replay returning overflow receipt seq must throw RangeError!
+          expect(() =>
+            leg.appendMessageImmediate({
+              requesterId: "a",
+              requestId: "req-ovf",
+              conversationId: "c-leg",
+              messageId: "msg-dup",
+              actorId: "a",
+              originNodeId: "n",
+              messageClass: "agent",
+              body: "dup",
+              createdAt: 1,
+              commitTs: 1,
+            }),
+          ).toThrow(RangeError);
+        } finally {
+          legacyDb.close();
         }
       } finally {
         db.close();

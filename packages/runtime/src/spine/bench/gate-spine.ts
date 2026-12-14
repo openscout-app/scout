@@ -224,7 +224,7 @@ export function runSpineGate(options: RunSpineGateOptions = {}): SpineGateReport
     const threadPage50 = measureSync(readIterations, (iter) => {
       // Half of samples hit the hot mega-thread, half hit Zipf threads.
       const convId = iter % 2 === 0 ? manifest.hotConversationId : sampleRng.pick(convIds);
-      const page = readerQueries.readThreadPageJson(convId, Number.MAX_SAFE_INTEGER, 50);
+      const page = readerQueries.readThreadPageJson(convId, null, 50);
       if (page.bytes > threadPage50MaxBytes) {
         threadPage50MaxBytes = page.bytes;
       }
