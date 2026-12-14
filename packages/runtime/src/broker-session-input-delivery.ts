@@ -5,7 +5,7 @@ import { flatDispatchSessionId } from "./broker-session-wake.js";
 import { buildDispatchEnvelope } from "./scout-dispatcher.js";
 import type { InPlaceDelivery } from "./in-place/deliver.js";
 import { isSessionReplyHarness } from "./delivery-client.js";
-import { readAntigravitySessionRecords } from "./antigravity-session-records.js";
+import { readAntigravitySessionWaitingState } from "./antigravity-session-records.js";
 
 type Accepted = Extract<ScoutDeliverResponse, { kind: "delivery" }>;
 type SessionInputAcceptance = {
@@ -105,11 +105,14 @@ export async function acceptSessionInput(
     );
   }
   // Do not type a fresh prompt into a native question or resume a second
-  // copy while the original session is waiting for an answer.
+  // copy while the original session is waiting for an answer (or its marker is unreadable).
   if (harness === "antigravity") {
-    const records = await readAntigravitySessionRecords();
-    if (records.some(row => row.sessionId === sessionId && row.status === "waiting")) {
+    const waitingState = await readAntigravitySessionWaitingState(sessionId);
+    if (waitingState.state === "waiting") {
       return reject("session_blocked", "Answer the pending question in Antigravity first.");
+    }
+    if (waitingState.state === "unreadable") {
+      return reject("session_blocked", "Could not verify Antigravity question state; check Antigravity before sending input.");
     }
   }
   // Receipt reservation already exists. Any throw or uncertain external result remains unknown.

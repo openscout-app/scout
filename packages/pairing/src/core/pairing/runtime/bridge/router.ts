@@ -1748,7 +1748,7 @@ const mobileRouter = t.router({
   askSessionDurable: mobileAskSessionProcedure,
   // A distinct route prevents older hosts stripping unknown fields and
   // accepting only the words of an attachment-bearing reply.
-  askSessionWithAttachments: procedure
+  askSessionWithAttachments: protectedMobileProcedure
     .input(mobileAskSessionInputSchema.extend({
       attachmentIds: z.array(z.string().min(1).max(64)).min(1).max(8),
     }))

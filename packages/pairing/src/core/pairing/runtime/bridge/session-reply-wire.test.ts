@@ -33,3 +33,22 @@ test("an old wire router cannot reinterpret the durable method as its unreceipte
     .rejects.toMatchObject({ code: "NOT_FOUND" });
   expect(inputs).toBe(0);
 });
+
+test("askSessionWithAttachments rejects plaintext, untrusted, and missing-device contexts before attachment resolution", async () => {
+  const input = {
+    sessionId: "native",
+    harness: "claude",
+    body: "check file",
+    clientMessageId: "stable-1",
+    attachmentIds: ["00000000-0000-0000-0000-000000000000"],
+  };
+  const unauthorizedContexts = [
+    { bridge: {} as never, cwd: "/tmp/scout-wire-test", secureTransport: false, trustedPeer: true, deviceId: "dev-1" },
+    { bridge: {} as never, cwd: "/tmp/scout-wire-test", secureTransport: true, trustedPeer: false, deviceId: "dev-1" },
+    { bridge: {} as never, cwd: "/tmp/scout-wire-test", secureTransport: true, trustedPeer: true },
+  ];
+  for (const ctx of unauthorizedContexts) {
+    const caller = bridgeRouter.createCaller(ctx);
+    await expect(caller.mobile.askSessionWithAttachments(input)).rejects.toMatchObject({ code: "UNAUTHORIZED" });
+  }
+});

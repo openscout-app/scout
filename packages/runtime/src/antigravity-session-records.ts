@@ -111,9 +111,86 @@ export async function writeAntigravitySessionRecord(
   await mkdir(directory, { recursive: true });
   const target = join(directory, `${record.sessionId}.json`);
   const temp = join(directory, `.${record.sessionId}.${process.pid}.${Date.now()}.tmp`);
-  await writeFile(temp, `${JSON.stringify(record)}\n`, { encoding: "utf8", mode: 0o600 });
+  let payload = `${JSON.stringify(record)}\n`;
+  if (Buffer.byteLength(payload, "utf8") > MAX_RECORD_BYTES) {
+    // Keep the waiting marker compact and readable even when tool arguments are large.
+    const boundedRecord: Omit<AntigravitySessionRecord, "recordPath"> = {
+      ...record,
+      toolCall: record.toolCall
+        ? { id: record.toolCall.id, name: record.toolCall.name, args: {} }
+        : null,
+    };
+    payload = `${JSON.stringify(boundedRecord)}\n`;
+  }
+  await writeFile(temp, payload, { encoding: "utf8", mode: 0o600 });
   await rename(temp, target);
   return target;
+}
+
+export type AntigravitySessionWaitingState =
+  | { state: "absent" }
+  | { state: "expired" }
+  | { state: "not_waiting"; record: AntigravitySessionRecord }
+  | { state: "waiting"; record: AntigravitySessionRecord }
+  | { state: "unreadable" };
+
+/**
+ * Bounded O(1) per-session lookup that distinguishes missing/expired records
+ * from malformed, oversized, or unreadable ones so session input guards fail
+ * closed instead of typing into an active Antigravity question.
+ */
+export async function readAntigravitySessionWaitingState(
+  sessionId: string,
+  options: { directory?: string; now?: number } = {},
+): Promise<AntigravitySessionWaitingState> {
+  if (!isValidAntigravitySessionId(sessionId)) return { state: "absent" };
+  const directory = options.directory ?? resolveAntigravitySessionRecordsDirectory();
+  const now = options.now ?? Date.now();
+  const normalizedId = sessionId.trim();
+  const recordPath = join(directory, `${normalizedId}.json`);
+  let raw: string;
+  try {
+    raw = await readFile(recordPath, "utf8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException | null)?.code === "ENOENT") {
+      return { state: "absent" };
+    }
+    return { state: "unreadable" };
+  }
+  if (!raw || Buffer.byteLength(raw, "utf8") > MAX_RECORD_BYTES) {
+    return { state: "unreadable" };
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return { state: "unreadable" };
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return { state: "unreadable" };
+  }
+  const obj = parsed as Record<string, unknown>;
+  const parsedSessionId = typeof obj.sessionId === "string" ? obj.sessionId.trim() : "";
+  if (!isValidAntigravitySessionId(parsedSessionId) || parsedSessionId.toLowerCase() !== normalizedId.toLowerCase()) {
+    return { state: "unreadable" };
+  }
+  const status = obj.status === "waiting" || obj.status === "busy" || obj.status === "idle"
+    ? obj.status
+    : null;
+  if (!status) return { state: "unreadable" };
+  if (status === "waiting") {
+    const statusUpdatedAt = typeof obj.statusUpdatedAt === "number" && Number.isFinite(obj.statusUpdatedAt)
+      ? obj.statusUpdatedAt
+      : 0;
+    if (statusUpdatedAt <= 0 || now - statusUpdatedAt > ANTIGRAVITY_WAITING_TTL_MS) {
+      return { state: "expired" };
+    }
+  }
+  const record = parseAntigravitySessionRecord(raw, recordPath, now);
+  if (!record) return { state: "unreadable" };
+  return record.status === "waiting"
+    ? { state: "waiting", record }
+    : { state: "not_waiting", record };
 }
 
 export async function removeAntigravitySessionRecord(
