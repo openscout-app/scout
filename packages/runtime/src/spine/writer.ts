@@ -695,12 +695,17 @@ export class SpineWriter {
 
   commitBatch(
     commands: readonly SpineCommand[],
-    options?: { journalSyncJson?: string },
+    options?: { journalSyncJson?: string; beforeCommitInTx?: () => void },
   ): SpineCommitResult[] {
     if (this.closed) throw new Error("SpineWriter is closed.");
     if (commands.length === 0) {
-      if (options?.journalSyncJson !== undefined) {
-        this.setJournalSyncJson(options.journalSyncJson);
+      if (options?.journalSyncJson !== undefined || options?.beforeCommitInTx) {
+        this.inImmediateTx(() => {
+          options.beforeCommitInTx?.();
+          if (options.journalSyncJson !== undefined) {
+            this.writeJournalSyncJsonInTx(options.journalSyncJson);
+          }
+        });
       }
       return [];
     }
@@ -734,6 +739,7 @@ export class SpineWriter {
           results.push(res);
           if (!res.replayed) highestNewSeq = res.seq;
         }
+        options?.beforeCommitInTx?.();
         if (options?.journalSyncJson !== undefined) {
           this.writeJournalSyncJsonInTx(options.journalSyncJson);
         }

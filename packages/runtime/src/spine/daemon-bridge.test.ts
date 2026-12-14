@@ -8,6 +8,7 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  renameSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -34,7 +35,7 @@ import {
   SpineJournalReconcileError,
   type SpineDaemonBridge,
 } from "./daemon-bridge.js";
-import { openSpineKernel, SpineWriter } from "./index.js";
+import { openSpineKernel, SpineReaderPool, SpineWriter } from "./index.js";
 
 const tempDirs: string[] = [];
 const openBridges: SpineDaemonBridge[] = [];
@@ -1330,5 +1331,321 @@ describe("Spine daemon bridge (OPENSCOUT_SPINE_MODE=off|shadow|primary)", () => 
         endpointGcIntervalMs: 0,
       }),
     ).rejects.toThrow(/Path traversal/i);
+  });
+
+  test("R4-B1a & R4-B1b: direct primary seal fails closed on mid-migration in-place rewrite or atomic inode swap", async () => {
+    const actor = (idx: number, name: string): BrokerJournalEntry => ({
+      kind: "actor.upsert",
+      actor: { id: `r4_b1_${idx}`, kind: "agent", displayName: name },
+    });
+
+    const build257 = () => Array.from({ length: 257 }, (_, i) =>
+      encodeJournalEntries([actor(i + 1, i === 0 ? "A_NAME" : `N_${i + 1}`)]),
+    ).join("");
+
+    // R4-B1a: in-place rewrite of actor 1 ("A_NAME" -> "B_NAME", same length) + append actor 258 after batch 256.
+    {
+      const dir = makeTempDir();
+      const journalPath = join(dir, "broker-journal.jsonl");
+      writeFileSync(journalPath, build257(), "utf8");
+
+      const origCommitBatch = SpineWriter.prototype.commitBatch;
+      let mutated = false;
+      SpineWriter.prototype.commitBatch = function patched(commands, opts) {
+        const res = origCommitBatch.call(this, commands, opts);
+        if (!mutated && commands.length === 256) {
+          mutated = true;
+          const disk = readFileSync(journalPath, "utf8");
+          const rewritten = disk.replace('"A_NAME"', '"B_NAME"');
+          expect(Buffer.byteLength(rewritten, "utf8")).toBe(Buffer.byteLength(disk, "utf8"));
+          writeFileSync(journalPath, rewritten + encodeJournalEntries([actor(258, "N_258")]), "utf8");
+        }
+        return res;
+      };
+
+      let err: unknown;
+      try {
+        await createSpineDaemonBridge({
+          controlHome: dir,
+          journalPath,
+          nodeId: "node_r4_b1a",
+          mode: "primary",
+          endpointGcIntervalMs: 0,
+        });
+      } catch (caught) {
+        err = caught;
+      } finally {
+        SpineWriter.prototype.commitBatch = origCommitBatch;
+      }
+
+      expect(mutated).toBe(true);
+      expect(err).toBeInstanceOf(SpineJournalReconcileError);
+      expect((err as SpineJournalReconcileError).code).toBe("journal_generation_mismatch");
+
+      const probe = openSpineKernel({ dbPath: join(dir, "spine.sqlite"), nodeId: "node_r4_b1a" });
+      try {
+        const sync = JSON.parse(probe.writer.getJournalSyncJson()!) as { status: string };
+        expect(sync.status).toBe("in_progress");
+      } finally {
+        probe.close();
+      }
+    }
+
+    // R4-B1b: atomic rename/inode swap after batch 256 (even with identical prefix bytes + actor 258).
+    {
+      const dir = makeTempDir();
+      const journalPath = join(dir, "broker-journal.jsonl");
+      const content = build257();
+      writeFileSync(journalPath, content, "utf8");
+
+      const origCommitBatch = SpineWriter.prototype.commitBatch;
+      let swapped = false;
+      SpineWriter.prototype.commitBatch = function patched(commands, opts) {
+        const res = origCommitBatch.call(this, commands, opts);
+        if (!swapped && commands.length === 256) {
+          swapped = true;
+          const replacement = join(dir, "broker-journal.replacement.jsonl");
+          writeFileSync(replacement, content + encodeJournalEntries([actor(258, "N_258")]), "utf8");
+          renameSync(replacement, journalPath);
+        }
+        return res;
+      };
+
+      let err: unknown;
+      try {
+        await createSpineDaemonBridge({
+          controlHome: dir,
+          journalPath,
+          nodeId: "node_r4_b1b",
+          mode: "primary",
+          endpointGcIntervalMs: 0,
+        });
+      } catch (caught) {
+        err = caught;
+      } finally {
+        SpineWriter.prototype.commitBatch = origCommitBatch;
+      }
+
+      expect(swapped).toBe(true);
+      expect(err).toBeInstanceOf(SpineJournalReconcileError);
+      expect((err as SpineJournalReconcileError).code).toBe("journal_generation_mismatch");
+
+      const probe = openSpineKernel({ dbPath: join(dir, "spine.sqlite"), nodeId: "node_r4_b1b" });
+      try {
+        const sync = JSON.parse(probe.writer.getJournalSyncJson()!) as { status: string };
+        expect(sync.status).toBe("in_progress");
+      } finally {
+        probe.close();
+      }
+    }
+  });
+
+  test("R4-B2a & R4-B2b: atomic pre-seal check drains concurrent appends before sealing and fails closed on last-moment truncation", async () => {
+    const makeFixed1024Frame = (idx: number): string => {
+      const base: BrokerJournalEntry = {
+        kind: "actor.upsert",
+        actor: { id: `r4_b2_${idx}`, kind: "agent", displayName: "" },
+      };
+      const padLen = 1024 - Buffer.byteLength(encodeJournalEntries([base]), "utf8");
+      const line = encodeJournalEntries([{
+        kind: "actor.upsert",
+        actor: { id: `r4_b2_${idx}`, kind: "agent", displayName: "p".repeat(padLen) },
+      }]);
+      expect(Buffer.byteLength(line, "utf8")).toBe(1024);
+      return line;
+    };
+
+    // R4-B2a: append frame 2 right before the final seal commitBatch() executes -> drained & imported!
+    {
+      const dir = makeTempDir();
+      const journalPath = join(dir, "broker-journal.jsonl");
+      const frame1 = makeFixed1024Frame(1);
+      const frame2 = makeFixed1024Frame(2);
+      writeFileSync(journalPath, frame1, "utf8");
+
+      const origCommitBatch = SpineWriter.prototype.commitBatch;
+      let appended = false;
+      SpineWriter.prototype.commitBatch = function patched(commands, opts) {
+        if (!appended && opts?.journalSyncJson && JSON.parse(opts.journalSyncJson).status === "complete") {
+          appended = true;
+          appendFileSync(journalPath, frame2, "utf8");
+        }
+        return origCommitBatch.call(this, commands, opts);
+      };
+
+      let bridge: SpineDaemonBridge | null = null;
+      try {
+        bridge = await createSpineDaemonBridge({
+          controlHome: dir,
+          journalPath,
+          nodeId: "node_r4_b2a",
+          mode: "primary",
+          endpointGcIntervalMs: 0,
+        });
+      } finally {
+        SpineWriter.prototype.commitBatch = origCommitBatch;
+      }
+
+      openBridges.push(bridge!);
+      expect(appended).toBe(true);
+      expect(bridge!.migration.status).toBe("complete");
+      expect(bridge!.status().journalSync?.byteOffset).toBe(2048);
+      expect(bridge!.kernel.reader.head().seq).toBe(2);
+      expect(bridge!.kernel.reader.get("actor", "r4_b2_2").record).not.toBeNull();
+    }
+
+    // R4-B2b: truncate journal to 0 bytes right before the final seal commitBatch() executes -> fails closed!
+    {
+      const dir = makeTempDir();
+      const journalPath = join(dir, "broker-journal.jsonl");
+      writeFileSync(journalPath, makeFixed1024Frame(1), "utf8");
+
+      const origCommitBatch = SpineWriter.prototype.commitBatch;
+      let truncated = false;
+      SpineWriter.prototype.commitBatch = function patched(commands, opts) {
+        if (!truncated && opts?.journalSyncJson && JSON.parse(opts.journalSyncJson).status === "complete") {
+          truncated = true;
+          truncateSync(journalPath, 0);
+        }
+        return origCommitBatch.call(this, commands, opts);
+      };
+
+      let err: unknown;
+      try {
+        await createSpineDaemonBridge({
+          controlHome: dir,
+          journalPath,
+          nodeId: "node_r4_b2b",
+          mode: "primary",
+          endpointGcIntervalMs: 0,
+        });
+      } catch (caught) {
+        err = caught;
+      } finally {
+        SpineWriter.prototype.commitBatch = origCommitBatch;
+      }
+
+      expect(truncated).toBe(true);
+      expect(err).toBeInstanceOf(SpineJournalReconcileError);
+      expect((err as SpineJournalReconcileError).code).toBe("journal_truncated");
+
+      const probe = openSpineKernel({ dbPath: join(dir, "spine.sqlite"), nodeId: "node_r4_b2b" });
+      try {
+        const sync = JSON.parse(probe.writer.getJournalSyncJson()!) as { status: string };
+        expect(sync.status).toBe("in_progress");
+      } finally {
+        probe.close();
+      }
+    }
+  });
+
+  test("R4-B3: single-pass child overlay sees earlier uncommitted frames and quarantines invalid delivery.status.update (1e999) without aborting", async () => {
+    for (const badField of ["leaseGeneration", "nextAttemptAt"] as const) {
+      const dir = makeTempDir();
+      const journalPath = join(dir, "broker-journal.jsonl");
+
+      const frame1 = encodeJournalEntries([{
+        kind: "deliveries.record",
+        deliveries: [{
+          id: `d_r4_${badField}`,
+          targetId: "w1",
+          targetKind: "agent",
+          policy: "durable",
+          reason: "invocation",
+          transport: "local_socket",
+          status: "pending",
+        }],
+      }]);
+      // Raw JSON with 1e999 parses to Infinity in JS, which fails SpineWriter finite-number validation.
+      const frame2 = `{"kind":"delivery.status.update","deliveryId":"d_r4_${badField}","status":"leased","metadata":{"${badField}":1e999}}\n`;
+      const frame3 = encodeJournalEntries([{
+        kind: "actor.upsert",
+        actor: { id: "a_r4_after", kind: "agent", displayName: "AfterBadDeliveryUpdate" },
+      }]);
+
+      writeFileSync(journalPath, frame1 + frame2 + frame3, "utf8");
+
+      const bridge = await createSpineDaemonBridge({
+        controlHome: dir,
+        journalPath,
+        nodeId: `node_r4_b3_${badField}`,
+        mode: "primary",
+        endpointGcIntervalMs: 0,
+      });
+      openBridges.push(bridge!);
+
+      expect(bridge!.migration.status).toBe("complete");
+      expect(bridge!.migration.malformedEntriesSkipped).toBe(1);
+      expect(bridge!.kernel.reader.get("delivery", `d_r4_${badField}`).record?.status).toBe("pending");
+      expect(bridge!.kernel.reader.get("actor", "a_r4_after").record?.displayName).toBe("AfterBadDeliveryUpdate");
+    }
+  });
+
+  test("R4-B4: operational SpineReaderPool.get() error propagates without quarantining valid actor or advancing checkpoint", async () => {
+    const dir = makeTempDir();
+    const journalPath = join(dir, "broker-journal.jsonl");
+
+    const frame1 = encodeJournalEntries([{
+      kind: "actor.upsert",
+      actor: { id: "a_r4_op_1", kind: "agent", displayName: "OpActor1" },
+    }]);
+    const frame2 = encodeJournalEntries([{
+      kind: "actor.upsert",
+      actor: { id: "a_r4_op_2", kind: "agent", displayName: "OpActor2" },
+    }]);
+    writeFileSync(journalPath, frame1 + frame2, "utf8");
+
+    const origGet = SpineReaderPool.prototype.get;
+    let threwOnce = false;
+    SpineReaderPool.prototype.get = function patchedGet(collection, id, opts) {
+      if (!threwOnce && collection === "actor" && id === "a_r4_op_1") {
+        threwOnce = true;
+        throw new Error("simulated operational reader failure");
+      }
+      return origGet.call(this, collection, id, opts);
+    };
+
+    let err: unknown;
+    try {
+      await createSpineDaemonBridge({
+        controlHome: dir,
+        journalPath,
+        nodeId: "node_r4_b4",
+        mode: "primary",
+        endpointGcIntervalMs: 0,
+      });
+    } catch (caught) {
+      err = caught;
+    } finally {
+      SpineReaderPool.prototype.get = origGet;
+    }
+
+    expect(threwOnce).toBe(true);
+    expect(err).toBeInstanceOf(Error);
+    expect((err as Error).message).toBe("simulated operational reader failure");
+
+    // Verify checkpoint was NOT advanced and a_r4_op_1 was NOT quarantined.
+    const probe = openSpineKernel({ dbPath: join(dir, "spine.sqlite"), nodeId: "node_r4_b4" });
+    try {
+      expect(probe.reader.head().seq).toBe(0);
+      expect(probe.writer.getJournalSyncJson()).toBeNull();
+    } finally {
+      probe.close();
+    }
+
+    // Retry without fault -> BOTH a_r4_op_1 and a_r4_op_2 are imported cleanly!
+    const recovered = await createSpineDaemonBridge({
+      controlHome: dir,
+      journalPath,
+      nodeId: "node_r4_b4",
+      mode: "primary",
+      endpointGcIntervalMs: 0,
+    });
+    openBridges.push(recovered!);
+    expect(recovered!.migration.status).toBe("complete");
+    expect(recovered!.migration.malformedEntriesSkipped).toBe(0);
+    expect(recovered!.kernel.reader.head().seq).toBe(2);
+    expect(recovered!.kernel.reader.get("actor", "a_r4_op_1").record?.displayName).toBe("OpActor1");
+    expect(recovered!.kernel.reader.get("actor", "a_r4_op_2").record?.displayName).toBe("OpActor2");
   });
 });

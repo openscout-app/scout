@@ -477,6 +477,44 @@ export type SpineMirrorBatchOptions = {
   startEntryIndex?: number;
   /** Optional JSON string written atomically to `store_meta.journal_sync_json` in the same SQLite transaction. */
   journalSyncJson?: string;
+  /** Optional synchronous guard executed inside `BEGIN IMMEDIATE` right before commit. */
+  beforeCommitInTx?: () => void;
+};
+
+export type SpineShadowBatchOverlay = {
+  actors: Map<string, SpineRecordObject | null>;
+  deliveries: Map<string, SpineDeliveryRecord | null>;
+  addedEndpointsByActor: Map<string, Set<string>>;
+  deletedEndpointIds: Set<string>;
+};
+
+export function createSpineShadowBatchOverlay(): SpineShadowBatchOverlay {
+  return {
+    actors: new Map(),
+    deliveries: new Map(),
+    addedEndpointsByActor: new Map(),
+    deletedEndpointIds: new Set(),
+  };
+}
+
+export function cloneSpineShadowBatchOverlay(parent: SpineShadowBatchOverlay): SpineShadowBatchOverlay {
+  const addedEndpointsByActor = new Map<string, Set<string>>();
+  for (const [actorId, set] of parent.addedEndpointsByActor.entries()) {
+    addedEndpointsByActor.set(actorId, new Set(set));
+  }
+  return {
+    actors: new Map(parent.actors),
+    deliveries: new Map(parent.deliveries),
+    addedEndpointsByActor,
+    deletedEndpointIds: new Set(parent.deletedEndpointIds),
+  };
+}
+
+export type SpineTranslatedFrameResult = {
+  commands: SpineCommand[];
+  mirroredEntries: number;
+  ignoredEntries: number;
+  nextOverlay: SpineShadowBatchOverlay;
 };
 
 /**
@@ -515,104 +553,84 @@ export class SpineShadowMirror implements BrokerCommittedEntryPublisher {
   }
 
   /**
-   * Dry-run validates a physical batch of journal entries against both
-   * `validateBrokerJournalEntry()` AND `validateSpineCommand()` on every
-   * translated SpineCommand (zero mutation to DB, overlay, or stats).
-   * Guarantees 100% validation parity with `SpineWriter.commitBatch()`.
+   * Single-pass transactional translation + validation for one physical journal frame.
+   *
+   * Operates on a cloned child of `options.overlay` (which tracks earlier uncommitted
+   * frames in the current batch), runs `validateBrokerJournalEntry()` + `translateEntry()`
+   * + `validateSpineCommand()` ONCE per entry, and returns the exact `SpineCommand[]`
+   * to commit plus the promoted child overlay. If any entry fails validation, the parent
+   * `options.overlay` remains completely untouched.
    */
-  validateTranslatedBatch(entries: readonly BrokerJournalEntry[]): void {
-    const batchActors = new Map<string, SpineRecordObject | null>();
-    const batchDeliveries = new Map<string, SpineDeliveryRecord | null>();
-    const batchAddedEndpointsByActor = new Map<string, Set<string>>();
-    const batchDeletedEndpointIds = new Set<string>();
-
-    const readActor = (id: string): SpineRecordObject | null => {
-      if (batchActors.has(id)) return batchActors.get(id)!;
-      return this.reader.get("actor", id).record;
-    };
-
-    const readDelivery = (id: string): SpineDeliveryRecord | null => {
-      if (batchDeliveries.has(id)) return batchDeliveries.get(id)!;
-      return this.reader.get("delivery", id).record as SpineDeliveryRecord | null;
-    };
-
-    const listEndpointIdsForActor = (actorId: string): string[] => {
-      const ids = new Set<string>();
-      let cursor: string | null = null;
-      do {
-        const page = this.reader.list("endpoint", { actorId }, { before: cursor, limit: 500 });
-        for (const ep of page.items) {
-          const epId = ep.id as string;
-          if (!batchDeletedEndpointIds.has(epId)) ids.add(epId);
-        }
-        cursor = page.nextCursor;
-      } while (cursor);
-      const added = batchAddedEndpointsByActor.get(actorId);
-      if (added) {
-        for (const epId of added) {
-          if (!batchDeletedEndpointIds.has(epId)) ids.add(epId);
-        }
-      }
-      return [...ids];
-    };
+  translateValidatedFrame(
+    entries: readonly BrokerJournalEntry[],
+    options: {
+      idemPrefix: string;
+      startEntryIndex: number;
+      overlay: SpineShadowBatchOverlay;
+    },
+  ): SpineTranslatedFrameResult {
+    const child = cloneSpineShadowBatchOverlay(options.overlay);
+    const accessors = this.buildOverlayAccessors(child);
+    const commands: SpineCommand[] = [];
+    let mirroredEntries = 0;
+    let ignoredEntries = 0;
 
     for (let idx = 0; idx < entries.length; idx += 1) {
       const entry = entries[idx]!;
       validateBrokerJournalEntry(entry);
       let subIndex = 0;
-      const makeIdem = (kind: string, id: string): string => `dryrun:${idx}:${subIndex++}:${kind}:${id}`;
-      const mapped = this.translateEntry(entry, makeIdem, {
-        readActor,
-        setActor: (id, rec) => batchActors.set(id, rec),
-        readDelivery,
-        setDelivery: (id, rec) => batchDeliveries.set(id, rec),
-        trackEndpointUpsert: (actorId, epId) => {
-          batchDeletedEndpointIds.delete(epId);
-          let set = batchAddedEndpointsByActor.get(actorId);
-          if (!set) {
-            set = new Set();
-            batchAddedEndpointsByActor.set(actorId, set);
-          }
-          set.add(epId);
-        },
-        trackEndpointDelete: (epId) => {
-          batchDeletedEndpointIds.add(epId);
-        },
-        listEndpointIdsForActor,
-      });
+      const makeIdem = (kind: string, id: string): string => {
+        const key = `${options.idemPrefix}:${options.startEntryIndex + idx}:${subIndex}:${kind}:${id}`;
+        subIndex += 1;
+        return key;
+      };
+      const mapped = this.translateEntry(entry, makeIdem, accessors);
+      if (mapped.length === 0) {
+        ignoredEntries += 1;
+        continue;
+      }
       for (const cmd of mapped) {
         validateSpineCommand(cmd);
       }
+      commands.push(...mapped);
+      mirroredEntries += 1;
     }
+
+    return { commands, mirroredEntries, ignoredEntries, nextOverlay: child };
   }
 
-  mirrorEntries(entries: readonly BrokerJournalEntry[], options?: SpineMirrorBatchOptions): number {
-    if (entries.length === 0) {
-      if (options?.journalSyncJson !== undefined) {
-        this.writer.setJournalSyncJson(options.journalSyncJson);
+  /**
+   * Commits an already-translated, already-validated batch of `SpineCommand[]`
+   * produced by `translateValidatedFrame()`, avoiding any second translation pass.
+   */
+  commitPretranslatedBatch(
+    commands: readonly SpineCommand[],
+    statsDelta: { mirroredEntries: number; ignoredEntries: number },
+    options?: { journalSyncJson?: string; beforeCommitInTx?: () => void },
+  ): void {
+    if (commands.length > 0) {
+      const results = this.writer.commitBatch(commands, options);
+      const last = results[results.length - 1];
+      if (last) {
+        this.stats.lastSeq = last.seq;
       }
-      return 0;
+    } else if (options?.journalSyncJson !== undefined || options?.beforeCommitInTx) {
+      this.writer.commitBatch([], options);
     }
-    const prefix = options?.idemPrefix ?? this.options.idemPrefix ?? "shadow";
-    const deterministicBase = options?.startEntryIndex;
-    const commands: SpineCommand[] = [];
-    let mirrored = 0;
 
-    // Intra-batch read-your-own-writes overlay so batched mutations (e.g.
-    // agent.upsert + agent.delete or deliveries.record + delivery.status.update)
-    // resolve accurately while still committing the whole batch atomically.
-    const batchActors = new Map<string, SpineRecordObject | null>();
-    const batchDeliveries = new Map<string, SpineDeliveryRecord | null>();
-    const batchAddedEndpointsByActor = new Map<string, Set<string>>();
-    const batchDeletedEndpointIds = new Set<string>();
+    this.stats.mirroredBatches += 1;
+    this.stats.mirroredEntries += statsDelta.mirroredEntries;
+    this.stats.ignoredEntries += statsDelta.ignoredEntries;
+  }
 
+  private buildOverlayAccessors(overlay: SpineShadowBatchOverlay) {
     const readActor = (id: string): SpineRecordObject | null => {
-      if (batchActors.has(id)) return batchActors.get(id)!;
+      if (overlay.actors.has(id)) return overlay.actors.get(id)!;
       return this.reader.get("actor", id).record;
     };
 
     const readDelivery = (id: string): SpineDeliveryRecord | null => {
-      if (batchDeliveries.has(id)) return batchDeliveries.get(id)!;
+      if (overlay.deliveries.has(id)) return overlay.deliveries.get(id)!;
       return this.reader.get("delivery", id).record as SpineDeliveryRecord | null;
     };
 
@@ -623,18 +641,56 @@ export class SpineShadowMirror implements BrokerCommittedEntryPublisher {
         const page = this.reader.list("endpoint", { actorId }, { before: cursor, limit: 500 });
         for (const ep of page.items) {
           const epId = ep.id as string;
-          if (!batchDeletedEndpointIds.has(epId)) ids.add(epId);
+          if (!overlay.deletedEndpointIds.has(epId)) ids.add(epId);
         }
         cursor = page.nextCursor;
       } while (cursor);
-      const added = batchAddedEndpointsByActor.get(actorId);
+      const added = overlay.addedEndpointsByActor.get(actorId);
       if (added) {
         for (const epId of added) {
-          if (!batchDeletedEndpointIds.has(epId)) ids.add(epId);
+          if (!overlay.deletedEndpointIds.has(epId)) ids.add(epId);
         }
       }
       return [...ids];
     };
+
+    return {
+      readActor,
+      setActor: (id: string, rec: SpineRecordObject | null) => overlay.actors.set(id, rec),
+      readDelivery,
+      setDelivery: (id: string, rec: SpineDeliveryRecord | null) => overlay.deliveries.set(id, rec),
+      trackEndpointUpsert: (actorId: string, epId: string) => {
+        overlay.deletedEndpointIds.delete(epId);
+        let set = overlay.addedEndpointsByActor.get(actorId);
+        if (!set) {
+          set = new Set();
+          overlay.addedEndpointsByActor.set(actorId, set);
+        }
+        set.add(epId);
+      },
+      trackEndpointDelete: (epId: string) => {
+        overlay.deletedEndpointIds.add(epId);
+      },
+      listEndpointIdsForActor,
+    };
+  }
+
+  mirrorEntries(entries: readonly BrokerJournalEntry[], options?: SpineMirrorBatchOptions): number {
+    if (entries.length === 0) {
+      if (options?.journalSyncJson !== undefined || options?.beforeCommitInTx) {
+        this.writer.commitBatch([], {
+          journalSyncJson: options.journalSyncJson,
+          beforeCommitInTx: options.beforeCommitInTx,
+        });
+      }
+      return 0;
+    }
+    const prefix = options?.idemPrefix ?? this.options.idemPrefix ?? "shadow";
+    const deterministicBase = options?.startEntryIndex;
+    const overlay = createSpineShadowBatchOverlay();
+    const accessors = this.buildOverlayAccessors(overlay);
+    const commands: SpineCommand[] = [];
+    let mirrored = 0;
 
     for (let idx = 0; idx < entries.length; idx += 1) {
       const entry = entries[idx]!;
@@ -648,25 +704,7 @@ export class SpineShadowMirror implements BrokerCommittedEntryPublisher {
         }
         return this.nextIdem(prefix, kind, id);
       };
-      const mapped = this.translateEntry(entry, makeIdem, {
-        readActor,
-        setActor: (id, rec) => batchActors.set(id, rec),
-        readDelivery,
-        setDelivery: (id, rec) => batchDeliveries.set(id, rec),
-        trackEndpointUpsert: (actorId, epId) => {
-          batchDeletedEndpointIds.delete(epId);
-          let set = batchAddedEndpointsByActor.get(actorId);
-          if (!set) {
-            set = new Set();
-            batchAddedEndpointsByActor.set(actorId, set);
-          }
-          set.add(epId);
-        },
-        trackEndpointDelete: (epId) => {
-          batchDeletedEndpointIds.add(epId);
-        },
-        listEndpointIdsForActor,
-      });
+      const mapped = this.translateEntry(entry, makeIdem, accessors);
       if (mapped.length === 0) {
         this.stats.ignoredEntries += 1;
         continue;
@@ -678,13 +716,17 @@ export class SpineShadowMirror implements BrokerCommittedEntryPublisher {
     if (commands.length > 0) {
       const results = this.writer.commitBatch(commands, {
         journalSyncJson: options?.journalSyncJson,
+        beforeCommitInTx: options?.beforeCommitInTx,
       });
       const last = results[results.length - 1];
       if (last) {
         this.stats.lastSeq = last.seq;
       }
-    } else if (options?.journalSyncJson !== undefined) {
-      this.writer.setJournalSyncJson(options.journalSyncJson);
+    } else if (options?.journalSyncJson !== undefined || options?.beforeCommitInTx) {
+      this.writer.commitBatch([], {
+        journalSyncJson: options.journalSyncJson,
+        beforeCommitInTx: options.beforeCommitInTx,
+      });
     }
 
     this.stats.mirroredBatches += 1;

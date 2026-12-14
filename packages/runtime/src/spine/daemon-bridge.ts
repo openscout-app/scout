@@ -21,8 +21,14 @@ import {
   assertSafeSpineStoragePaths,
   openRegularFileNoFollow,
 } from "./path-safety.js";
-import type { SpineShadowMirror, SpineShadowStats } from "./shadow.js";
-import type { SpineHead, SpineSynchronousMode } from "./types.js";
+import {
+  createSpineShadowBatchOverlay,
+  JournalEntryValidationError,
+  type SpineShadowBatchOverlay,
+  type SpineShadowMirror,
+  type SpineShadowStats,
+} from "./shadow.js";
+import { SpineError, type SpineCommand, type SpineHead, type SpineSynchronousMode } from "./types.js";
 
 export type SpineDaemonMode = "off" | "shadow" | "primary";
 
@@ -471,6 +477,13 @@ function* readJournalLinesFromFdSync(
  * - Atomically commits each 256-entry batch AND final EOF flush with the
  *   updated `store_meta.journal_sync_json` in the same SQLite transaction.
  */
+class JournalGrewDuringSealError extends Error {
+  constructor(readonly newSize: number) {
+    super(`Journal grew to ${newSize} bytes during seal verification.`);
+    this.name = "JournalGrewDuringSealError";
+  }
+}
+
 function reconcileJournalWithCheckpoint(options: {
   kernel: SpineKernel;
   mirror: SpineShadowMirror;
@@ -639,21 +652,94 @@ function reconcileJournalWithCheckpoint(options: {
       };
     };
 
-    // Empty journal or already caught up to EOF.
-    if (targetFileSize === startOffset) {
-      if (markCompleteAtEof && existing?.status !== "complete") {
-        const doneState = makeSyncState("complete");
-        kernel.writer.setJournalSyncJson(JSON.stringify(doneState));
-        return buildReport(
-          {
-            attempted: targetFileSize > 0 || existing !== null,
-            migrated: false,
-            status: "complete",
-            durationMs: Number((performance.now() - start).toFixed(2)),
-          },
-          doneState,
-        );
+    /**
+     * Phase 2 atomic seal verification executed INSIDE `BEGIN IMMEDIATE` right
+     * before `store_meta.journal_sync_json` transitions to `status = "complete"`.
+     *
+     * Re-opens the journal path with `O_NOFOLLOW | O_NONBLOCK`, verifies:
+     * 1. Exact path identity (`dev`/`ino` matches opened fd — catches inode swap)
+     * 2. No truncation (`size >= cursorOffset`)
+     * 3. No unconsumed concurrent append (`size === cursorOffset`, else throws
+     *    `JournalGrewDuringSealError` so the seal tx rolls back and the loop drains)
+     * 4. Exact cryptographic continuity over `[0, cursorOffset)` matching the
+     *    in-memory consumed-byte tracker (catches any in-place rewrite).
+     */
+    const verifySealInTx = (): void => {
+      let verifyOpened: ReturnType<typeof openRegularFileNoFollow>;
+      try {
+        verifyOpened = openRegularFileNoFollow(safeJournalPath, "broker journal");
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+          throw new SpineJournalReconcileError(
+            "journal_missing",
+            `Journal disappeared during primary seal (${safeJournalPath}).`,
+          );
+        }
+        throw error;
       }
+      try {
+        if (verifyOpened.dev !== opened.dev || verifyOpened.ino !== opened.ino) {
+          throw new SpineJournalReconcileError(
+            "journal_generation_mismatch",
+            "Journal file was replaced (inode/device changed) during reconciliation; rebuild spine.sqlite.",
+          );
+        }
+        if (verifyOpened.size < cursorOffset || verifyOpened.size < targetFileSize) {
+          throw new SpineJournalReconcileError(
+            "journal_truncated",
+            `Journal truncated during seal verification (size ${verifyOpened.size} < expected ${Math.max(cursorOffset, targetFileSize)}).`,
+          );
+        }
+        if (verifyOpened.size > cursorOffset) {
+          throw new JournalGrewDuringSealError(verifyOpened.size);
+        }
+        if (cursorOffset > 0) {
+          const expected = continuity.snapshot();
+          const actual = computeContinuityChain(verifyOpened.fd, cursorOffset);
+          if (
+            actual.fullBlocks !== expected.fullBlocks
+            || actual.fullBlocksChainSha256 !== expected.fullBlocksChainSha256
+            || actual.tailSha256 !== expected.tailSha256
+          ) {
+            throw new SpineJournalReconcileError(
+              "journal_generation_mismatch",
+              "Journal continuity verification failed before primary seal: consumed bytes changed on disk.",
+            );
+          }
+        }
+      } finally {
+        try { closeSync(verifyOpened.fd); } catch {}
+      }
+    };
+
+    const idemPrefix = `journal:${generationId}`;
+    const utf8Decoder = new TextDecoder("utf-8", { fatal: true });
+    let pendingOverlay: SpineShadowBatchOverlay = createSpineShadowBatchOverlay();
+    let pendingCommands: SpineCommand[] = [];
+    let pendingMirroredEntries = 0;
+    let pendingIgnoredEntries = 0;
+    let pendingEntryCount = 0;
+    let lastCommittedOffset = startOffset;
+
+    const flushInProgress = (): SpineJournalSyncState => {
+      const nextState = makeSyncState("in_progress");
+      const nextJson = JSON.stringify(nextState);
+      mirror.commitPretranslatedBatch(
+        pendingCommands,
+        { mirroredEntries: pendingMirroredEntries, ignoredEntries: pendingIgnoredEntries },
+        { journalSyncJson: nextJson },
+      );
+      pendingCommands = [];
+      pendingOverlay = createSpineShadowBatchOverlay();
+      pendingMirroredEntries = 0;
+      pendingIgnoredEntries = 0;
+      pendingEntryCount = 0;
+      lastCommittedOffset = cursorOffset;
+      return nextState;
+    };
+
+    // Fast path for non-primary shadow when already caught up at EOF.
+    if (!markCompleteAtEof && targetFileSize === startOffset) {
       return buildReport(
         {
           durationMs: Number((performance.now() - start).toFixed(2)),
@@ -662,99 +748,107 @@ function reconcileJournalWithCheckpoint(options: {
       );
     }
 
-    const idemPrefix = `journal:${generationId}`;
-    const utf8Decoder = new TextDecoder("utf-8", { fatal: true });
-    const pendingEntries: BrokerJournalEntry[] = [];
-    let batchStartEntryIndex = cursorEntryIndex;
-
-    const flushPending = (status: SpineJournalSyncStatus): SpineJournalSyncState => {
-      const nextState = makeSyncState(status);
-      const nextJson = JSON.stringify(nextState);
-      mirror.mirrorEntries(pendingEntries, {
-        idemPrefix,
-        startEntryIndex: batchStartEntryIndex,
-        journalSyncJson: nextJson,
-      });
-      pendingEntries.length = 0;
-      batchStartEntryIndex = cursorEntryIndex;
-      return nextState;
-    };
-
-    // Drain until current fstat(fd).size is fully consumed (handles concurrent appends
-    // during primary cutover and detects mid-reconciliation truncation before sealing).
+    // Main drain + two-phase atomic seal loop.
     let passStartOffset = startOffset;
+    let sealedState: SpineJournalSyncState | null = null;
     while (true) {
-      for (const line of readJournalLinesFromFdSync(opened.fd, passStartOffset, targetFileSize)) {
-        // Step 1: Strict UTF-8 + frame decode — isolated from commit errors.
-        let decoded: BrokerJournalEntry[];
-        try {
-          const text = utf8Decoder.decode(line.raw);
-          decoded = decodeJournalLine(text);
-        } catch (error) {
-          // Unsupported journal.batch / generation framing versions always fail closed.
-          if (error instanceof UnsupportedJournalFrameError) {
-            throw error;
+      if (targetFileSize > passStartOffset) {
+        for (const line of readJournalLinesFromFdSync(opened.fd, passStartOffset, targetFileSize)) {
+          // Step 1: Strict UTF-8 + frame decode — isolated from commit & operational errors.
+          let decoded: BrokerJournalEntry[];
+          try {
+            const text = utf8Decoder.decode(line.raw);
+            decoded = decodeJournalLine(text);
+          } catch (error) {
+            // Unsupported journal.batch / generation framing versions always fail closed.
+            if (error instanceof UnsupportedJournalFrameError) {
+              throw error;
+            }
+            // An unterminated trailing EOF fragment with invalid UTF-8 or incomplete JSON
+            // is a torn/in-flight write: NEVER advance byteOffset past the last complete frame!
+            if (!line.hasNewline) {
+              tornTrailingBytes = line.bytes;
+              break;
+            }
+            deltaLinesRead += 1;
+            totalLinesRead += 1;
+            cursorOffset += line.bytes;
+            continuity.appendConsumedBytes(line.frameBytes);
+            deltaMalformedLines += 1;
+            totalMalformedLines += 1;
+            continue;
           }
-          // An unterminated trailing EOF fragment with invalid UTF-8 or incomplete JSON
-          // is a torn/in-flight write: NEVER advance byteOffset past the last complete frame!
-          if (!line.hasNewline) {
-            tornTrailingBytes = line.bytes;
-            break;
+
+          // Step 2: Single-pass physical-frame validation + translation BEFORE advancing
+          // cursorOffset/continuity so operational reader errors never advance checkpoint!
+          if (decoded.length === 0) {
+            deltaLinesRead += 1;
+            totalLinesRead += 1;
+            cursorOffset += line.bytes;
+            continuity.appendConsumedBytes(line.frameBytes);
+            continue;
           }
-          deltaLinesRead += 1;
-          totalLinesRead += 1;
-          cursorOffset += line.bytes;
-          continuity.appendConsumedBytes(line.frameBytes);
-          deltaMalformedLines += 1;
-          totalMalformedLines += 1;
-          continue;
-        }
 
-        // Complete physical frame decoded — advance offset & feed exact consumed bytes into continuity hash.
-        deltaLinesRead += 1;
-        totalLinesRead += 1;
-        cursorOffset += line.bytes;
-        continuity.appendConsumedBytes(line.frameBytes);
-
-        // Step 2a: Shared legacy journal record contract across ALL physical batch members
-        // (including unprojected kinds like binding.upsert / invocation.dispatch_job.record
-        // and shared metadata checks). Matches legacy broker-journal.ts atomicity 100%.
-        if (decoded.length > 0) {
+          // Step 2a: Shared legacy journal record contract across ALL physical batch members
+          // (including unprojected kinds & metadata checks), matching broker-journal.ts 100%.
           const problems = decoded.map(journalEntryProblem);
           const structuralProblem = problems.find((p) => p?.structural);
           if (structuralProblem) {
             throw new UnsupportedJournalFrameError(structuralProblem.reason);
           }
           if (problems.some((p) => p !== null)) {
+            deltaLinesRead += 1;
+            totalLinesRead += 1;
+            cursorOffset += line.bytes;
+            continuity.appendConsumedBytes(line.frameBytes);
             deltaMalformedEntries += decoded.length;
             totalMalformedEntries += decoded.length;
             continue;
           }
 
-          // Step 2b: Spine projection + SpineWriter validateSpineCommand() parity check
-          // across the entire physical batch BEFORE enqueueing any entry.
-          let spineValid = true;
+          // Step 2b: Single-pass child-overlay translation + validateSpineCommand() parity.
+          // Narrow catch ONLY for recognized validation errors; operational errors propagate!
+          let translated;
           try {
-            mirror.validateTranslatedBatch(decoded);
-          } catch {
-            spineValid = false;
-          }
-          if (!spineValid) {
+            translated = mirror.translateValidatedFrame(decoded, {
+              idemPrefix,
+              startEntryIndex: cursorEntryIndex,
+              overlay: pendingOverlay,
+            });
+          } catch (error) {
+            const isValidationError = error instanceof JournalEntryValidationError
+              || (error instanceof SpineError && error.code === "invalid_command");
+            if (!isValidationError) {
+              throw error;
+            }
+            deltaLinesRead += 1;
+            totalLinesRead += 1;
+            cursorOffset += line.bytes;
+            continuity.appendConsumedBytes(line.frameBytes);
             deltaMalformedEntries += decoded.length;
             totalMalformedEntries += decoded.length;
             continue;
           }
-        }
 
-        for (const entry of decoded) {
-          deltaEntriesDecoded += 1;
-          pendingEntries.push(entry);
-          cursorEntryIndex += 1;
-        }
+          // Frame succeeded: promote child overlay & advance cursor + continuity atomically in memory.
+          deltaLinesRead += 1;
+          totalLinesRead += 1;
+          cursorOffset += line.bytes;
+          continuity.appendConsumedBytes(line.frameBytes);
+          pendingOverlay = translated.nextOverlay;
+          if (translated.commands.length > 0) {
+            pendingCommands.push(...translated.commands);
+          }
+          pendingMirroredEntries += translated.mirroredEntries;
+          pendingIgnoredEntries += translated.ignoredEntries;
+          deltaEntriesDecoded += decoded.length;
+          pendingEntryCount += decoded.length;
+          cursorEntryIndex += decoded.length;
 
-        // Step 3: Threshold batch commit — OUTSIDE decode/validation try/catch so commit errors always fail closed.
-        if (pendingEntries.length >= JOURNAL_FLUSH_BATCH_ENTRIES) {
-          flushPending("in_progress");
+          // Step 3: Threshold batch commit — ALWAYS status = "in_progress" (never bundled with seal!).
+          if (pendingEntryCount >= JOURNAL_FLUSH_BATCH_ENTRIES) {
+            flushInProgress();
+          }
         }
       }
 
@@ -762,7 +856,7 @@ function reconcileJournalWithCheckpoint(options: {
         break;
       }
 
-      // Verify post-pass file size against consumed offset & initial targetFileSize to catch mid-pass truncation.
+      // Check post-pass file size for mid-pass truncation before flushing remaining records.
       const liveSize = fstatSync(opened.fd).size;
       if (liveSize < cursorOffset || liveSize < targetFileSize) {
         throw new SpineJournalReconcileError(
@@ -771,12 +865,38 @@ function reconcileJournalWithCheckpoint(options: {
         );
       }
       if (markCompleteAtEof && liveSize > cursorOffset) {
-        // Concurrent bytes were appended while draining; keep consuming before sealing `complete`.
         passStartOffset = cursorOffset;
         targetFileSize = liveSize;
         continue;
       }
-      break;
+
+      // Phase 1 final flush: commit any remaining records/offset strictly as `in_progress`.
+      if (pendingEntryCount > 0 || pendingCommands.length > 0 || cursorOffset > lastCommittedOffset) {
+        flushInProgress();
+      }
+
+      if (!markCompleteAtEof) {
+        break;
+      }
+
+      // Phase 2 atomic seal: verify inode identity, size, and full continuity chain INSIDE BEGIN IMMEDIATE!
+      const candidateComplete = makeSyncState("complete");
+      try {
+        kernel.writer.commitBatch([], {
+          journalSyncJson: JSON.stringify(candidateComplete),
+          beforeCommitInTx: verifySealInTx,
+        });
+        sealedState = candidateComplete;
+        break;
+      } catch (error) {
+        if (error instanceof JournalGrewDuringSealError) {
+          // Journal grew concurrently before seal tx acquired BEGIN IMMEDIATE; drain new bytes and retry seal.
+          passStartOffset = cursorOffset;
+          targetFileSize = error.newSize;
+          continue;
+        }
+        throw error;
+      }
     }
 
     // If a torn trailing non-LF frame was encountered at EOF:
@@ -784,9 +904,9 @@ function reconcileJournalWithCheckpoint(options: {
     // - In `primary` mode, FAIL CLOSED (never mark `complete` while trailing bytes remain unresolved!).
     // - In `shadow` mode, hold cleanly at `cursorOffset` so appending the remaining bytes self-heals on next catch-up.
     if (tornTrailingBytes > 0) {
-      const heldState = cursorOffset > startOffset || pendingEntries.length > 0
-        ? flushPending("in_progress")
-        : existing;
+      const heldState = cursorOffset > lastCommittedOffset || pendingEntryCount > 0 || pendingCommands.length > 0
+        ? flushInProgress()
+        : (parseJournalSyncState(kernel.writer.getJournalSyncJson()) ?? existing);
       if (markCompleteAtEof) {
         throw new SpineJournalReconcileError(
           "torn_trailing_frame",
@@ -811,15 +931,14 @@ function reconcileJournalWithCheckpoint(options: {
       );
     }
 
-    // Final EOF commit — OUTSIDE decode/validation try/catch; only marks `complete` after EOF + commit succeed.
-    const finalState = flushPending(markCompleteAtEof ? "complete" : "in_progress");
+    const finalState = sealedState ?? parseJournalSyncState(kernel.writer.getJournalSyncJson()) ?? existing;
     const seqAfter = kernel.reader.head().seq;
 
     return buildReport(
       {
-        attempted: true,
+        attempted: targetFileSize > startOffset || (markCompleteAtEof && existing !== null) || deltaLinesRead > 0,
         migrated: seqAfter > headBefore.seq || deltaEntriesDecoded > 0,
-        status: finalState.status,
+        status: finalState?.status ?? "not_started",
         journalLinesRead: deltaLinesRead,
         journalEntriesDecoded: deltaEntriesDecoded,
         malformedLinesSkipped: deltaMalformedLines,
