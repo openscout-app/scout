@@ -521,8 +521,15 @@
           }
         },
         "body": {
+          "description": "Inline reply text (omit when passing promptFile).",
           "type": "string",
           "minLength": 1
+        },
+        "promptFile": {
+          "description": "Absolute path to a local UTF-8 reply file (<= 512 KiB, regular non-symlink file; local clients only).",
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024
         },
         "senderId": {
           "type": "string"
@@ -560,9 +567,6 @@
           "description": "Link-backed attachments (e.g. images). Each needs a mediaType and a fetchable url; agents should pass URLs they already have rather than uploading bytes."
         }
       },
-      "required": [
-        "body"
-      ],
       "$schema": "http://json-schema.org/draft-07/schema#",
       "additionalProperties": false
     },
@@ -813,8 +817,15 @@
           "type": "string"
         },
         "body": {
+          "description": "Inline prompt text (omit when passing promptFile).",
           "type": "string",
           "minLength": 1
+        },
+        "promptFile": {
+          "description": "Absolute path to a local UTF-8 brief/markdown file (<= 512 KiB, regular non-symlink file; allows scratch/tmp/repo paths; local clients only).",
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024
         },
         "attachDiff": {
           "description": "Splice caller-side git diff (true for HEAD, or a git rev range) sealed with SHA-256 (local clients only).",
@@ -1126,9 +1137,6 @@
           "type": "boolean"
         }
       },
-      "required": [
-        "body"
-      ],
       "$schema": "http://json-schema.org/draft-07/schema#",
       "additionalProperties": false
     },
