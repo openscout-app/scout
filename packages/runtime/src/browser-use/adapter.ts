@@ -19,6 +19,7 @@ import {
   type BrowserSurfaceMode,
 } from "@openscout/protocol";
 import type { BrowserSupervisionController } from "./supervision.js";
+import { isDedicatedScoutDirectoryName } from "./scout-native.js";
 
 export interface BrowserAdapter {
   readonly id: BrowserAdapterId;
@@ -223,6 +224,20 @@ export class BrowserRouter {
   async execute(request: BrowserActionRequest): Promise<BrowserReceipt> {
     const at = this.now();
 
+    if (request.tabId !== undefined && request.tabId.trim().length === 0) {
+      return {
+        ok: false,
+        action: request.action,
+        adapter: request.adapter ?? this.order[0] ?? "scout-companion",
+        mode: request.mode ?? "companion",
+        url: request.url,
+        controlAvailable: false,
+        error: "Invalid tabId: must be a non-empty string.",
+        data: { code: "invalid_tab_id" },
+        at,
+      };
+    }
+
     if (request.url) {
       const validatedUrl = validateBrowserUrl(request.url);
       if (!validatedUrl.ok) {
@@ -337,41 +352,56 @@ export class BrowserRouter {
       };
     }
 
-    if (request.mode && !isAdapterCompatibleWithMode(adapter.id, request.mode)) {
+    const effectiveMode: BrowserSurfaceMode | undefined =
+      request.mode
+      ?? (active && active.adapter === adapter.id ? active.mode : undefined)
+      ?? (adapter.id === "scout-companion" ? "companion" : undefined);
+    const effectiveProfileScope: BrowserProfileScope | undefined =
+      request.profileScope
+      ?? (active && active.adapter === adapter.id ? active.profileScope : undefined);
+
+    if (effectiveMode && !isAdapterCompatibleWithMode(adapter.id, effectiveMode)) {
       return {
         ok: false,
         action: request.action,
         adapter: adapter.id,
-        mode: request.mode,
+        mode: effectiveMode,
         leaseId: active?.leaseId,
         url: request.url,
         controlAvailable: false,
-        error: `Adapter '${adapter.id}' does not support mode '${request.mode}'.`,
+        error: `Adapter '${adapter.id}' does not support mode '${effectiveMode}'.`,
         data: { code: "incompatible_adapter_mode" },
         at,
       };
     }
 
-    if (request.profileScope === "personal") {
-      const reqProfileKey = normalizeProfileKey(request.profile);
+    const reqProfileKey = normalizeProfileKey(request.profile);
+    const targetingPersonalProfile =
+      effectiveProfileScope === "personal"
+      || (effectiveMode === "regular"
+        && request.profile !== undefined
+        && reqProfileKey !== null
+        && !isDedicatedScoutDirectoryName(request.profile));
+
+    if (targetingPersonalProfile) {
       const leaseProfileKey = normalizeProfileKey(active?.profileDirectory ?? active?.profile);
-      const effectiveMode = request.mode ?? active?.mode ?? (adapter.id === "scout-companion" ? "companion" : "regular");
       const leaseMatchesTuple = Boolean(
         active?.personalProfilePermitted === true
         && active.driverId === request.driverId
         && active.profileScope === "personal"
         && active.adapter === adapter.id
-        && active.mode === effectiveMode
+        && active.mode === (effectiveMode ?? "regular")
         && leaseProfileKey !== null
         && reqProfileKey !== null
         && leaseProfileKey === reqProfileKey,
       );
+
       if (request.allowPersonalProfile !== true && !leaseMatchesTuple) {
         return {
           ok: false,
           action: request.action,
           adapter: adapter.id,
-          mode: request.mode ?? "regular",
+          mode: effectiveMode ?? "regular",
           leaseId: active?.leaseId,
           url: request.url,
           controlAvailable: false,
@@ -385,7 +415,7 @@ export class BrowserRouter {
           ok: false,
           action: request.action,
           adapter: adapter.id,
-          mode: request.mode ?? "regular",
+          mode: effectiveMode ?? "regular",
           leaseId: active?.leaseId,
           url: request.url,
           controlAvailable: false,
@@ -399,17 +429,17 @@ export class BrowserRouter {
     if (
       request.action === "close"
       && request.scope === "browser"
-      && (request.mode === "regular"
-        || request.mode === "companion"
-        || request.profileScope === "scout-scoped"
-        || request.profileScope === "personal"
+      && (effectiveMode === "regular"
+        || effectiveMode === "companion"
+        || effectiveProfileScope === "scout-scoped"
+        || effectiveProfileScope === "personal"
         || adapter.id === "scout-companion")
     ) {
       return {
         ok: false,
         action: "close",
         adapter: adapter.id,
-        mode: request.mode ?? (adapter.id === "scout-companion" ? "companion" : "regular"),
+        mode: effectiveMode ?? (adapter.id === "scout-companion" ? "companion" : "regular"),
         leaseId: active?.leaseId,
         controlAvailable: false,
         error: "Refusing to close the user's regular browser; close individual tabs or quit the browser directly.",
@@ -418,13 +448,19 @@ export class BrowserRouter {
       };
     }
 
+    const normalizedRequest: BrowserActionRequest = {
+      ...request,
+      ...(effectiveMode && request.mode === undefined ? { mode: effectiveMode } : {}),
+      ...(effectiveProfileScope && request.profileScope === undefined ? { profileScope: effectiveProfileScope } : {}),
+    };
+
     if (!this.supervision) {
-      return adapter.execute(request, active ?? undefined);
+      return adapter.execute(normalizedRequest, active ?? undefined);
     }
 
-    const prepared = await this.supervision.prepare(request, adapter.id);
+    const prepared = await this.supervision.prepare(normalizedRequest, adapter.id);
     const enrichedRequest: BrowserActionRequest = {
-      ...request,
+      ...normalizedRequest,
       screen: prepared.screen,
       ...(prepared.windowBounds ? { windowBounds: prepared.windowBounds } : {}),
     };

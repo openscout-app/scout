@@ -391,5 +391,42 @@ describe("BrowserRouter", () => {
     expect(safariClose.ok).toBe(false);
     expect((safariClose.data as { code?: string }).code).toBe("regular_browser_close_refused");
     expect(safariRan).toBe(false);
+
+    // Round 2 #5: Regular Safari lease with omitted mode on close scope='browser' MUST be refused at router AND forward effective mode
+    let safariCalledWithLease = false;
+    const safariRouter = new BrowserRouter([
+      createScoutSafariAdapter({
+        platform: "darwin",
+        safariExists: async () => true,
+        runScript: async () => {
+          safariCalledWithLease = true;
+          return { code: 0, stdout: "", stderr: "" };
+        },
+      }),
+    ], { now: () => 10_000 });
+    const safariLease = await safariRouter.acquireLease({
+      driverId: "agent-safari",
+      prefer: "scout-safari",
+      mode: "regular",
+    });
+    expect(safariLease.ok).toBe(true);
+    const omittedModeClose = await safariRouter.execute({
+      action: "close",
+      driverId: "agent-safari",
+      scope: "browser",
+    });
+    expect(omittedModeClose.ok).toBe(false);
+    expect((omittedModeClose.data as { code?: string }).code).toBe("regular_browser_close_refused");
+    expect(safariCalledWithLease).toBe(false);
+
+    // Round 2 #8: Empty/whitespace tabId rejected centrally by BrowserRouter
+    const emptyTabId = await router.execute({
+      action: "close",
+      driverId: "agent-1",
+      mode: "managed",
+      tabId: "  ",
+    });
+    expect(emptyTabId.ok).toBe(false);
+    expect((emptyTabId.data as { code?: string }).code).toBe("invalid_tab_id");
   });
 });

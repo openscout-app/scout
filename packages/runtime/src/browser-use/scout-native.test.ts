@@ -129,9 +129,10 @@ describe("scout-native browser adapter", () => {
           },
           close() {},
         }),
-        launchChrome: async ({ profileDir }) => {
+        launchChrome: async ({ profileDir, cdpPort }) => {
           launched = true;
           launchedProfileDir = profileDir;
+          writeFileSync(join(profileDir, "DevToolsActivePort"), `${cdpPort}\n/devtools/browser/1\n`);
         },
         openRegularUrl: async (url) => {
           openedRegularUrl = url;
@@ -439,6 +440,7 @@ describe("scout-native browser profile process", () => {
 
     const { dir, cleanup } = makeSupportDir();
     try {
+      writeFileSync(join(dir, "Scout", "ChromeProfiles", "agent-browser", "DevToolsActivePort"), "9398\n/devtools/browser/1\n");
       const cdpCalls: Array<{ method: string; params?: Record<string, unknown> }> = [];
       let currentUrl = "https://github.com/openscout-app/scout";
       const adapter = createScoutNativeBrowserAdapter({
@@ -549,7 +551,10 @@ describe("scout-native browser profile process", () => {
           },
           close() {},
         }),
-        launchChrome: async () => { cdpRunning = true; },
+        launchChrome: async ({ profileDir, cdpPort }) => {
+          cdpRunning = true;
+          writeFileSync(join(profileDir, "DevToolsActivePort"), `${cdpPort}\n/devtools/browser/1\n`);
+        },
         fetchImpl: (async (input: string | URL | Request) => {
           const url = String(input);
           if (!cdpRunning) return new Response("down", { status: 503 });
@@ -572,6 +577,7 @@ describe("scout-native browser profile process", () => {
 
       // Navigate timeout recovers when the page actually reached interactive state.
       cdpRunning = true;
+      writeFileSync(join(dir, "Scout", "ChromeProfiles", "agent-browser", "DevToolsActivePort"), "9397\n/devtools/browser/1\n");
       const opened = await adapter.execute({ action: "open", mode: "managed", url: "http://127.0.0.1:43128/hub" });
       expect(opened.ok).toBe(true);
       expect(opened.url).toBe("http://127.0.0.1:43128/hub");
@@ -1153,15 +1159,23 @@ describe("two-mode normal-Chrome profile architecture & macOS com.google.Chrome 
       expect((symlinkClose.data as { alreadyClosed?: boolean }).alreadyClosed).toBe(true);
       expect(browserCloseCalled).toBe(false);
 
-      // Unverified defaultCdpPort refuses Browser.close
+      // Unverified defaultCdpPort is NOT attached for ANY managed CDP action (tabs or Browser.close)
+      const unverifiedTabs = await adapter.execute({
+        action: "tabs",
+        driverId: "agent-1",
+        mode: "managed",
+      });
+      expect(unverifiedTabs.ok).toBe(false);
+      expect(unverifiedTabs.error).toContain("Managed Chrome is not running");
+
       const unverifiedClose = await adapter.execute({
         action: "close",
         driverId: "agent-1",
         mode: "managed",
         scope: "browser",
       });
-      expect(unverifiedClose.ok).toBe(false);
-      expect((unverifiedClose.data as { code?: string }).code).toBe("unverified_managed_cdp_ownership");
+      expect(unverifiedClose.ok).toBe(true);
+      expect((unverifiedClose.data as { alreadyClosed?: boolean }).alreadyClosed).toBe(true);
       expect(browserCloseCalled).toBe(false);
     } finally {
       cleanup();
@@ -1277,6 +1291,197 @@ describe("two-mode normal-Chrome profile architecture & macOS com.google.Chrome 
       );
       expect(wildcardAttempt.ok).toBe(false);
       expect((wildcardAttempt.data as { code?: string }).code).toBe("personal_profile_permission_required");
+    } finally {
+      cleanup();
+    }
+  });
+
+  test("Round 2 #1 & #2: rejects port-only DevToolsActivePort, revalidates cached wsPath, and blocks unverified default-port tabs", async () => {
+    const { dir, cleanup } = makeSupportDir();
+    try {
+      const profileDir = join(dir, "Scout", "ChromeProfiles", "agent-browser");
+      // Port-only DevToolsActivePort (no wsPath) MUST NOT be trusted
+      writeFileSync(join(profileDir, "DevToolsActivePort"), "9334\n");
+
+      let liveWsUrl = "ws://127.0.0.1:9334/devtools/browser/personal-or-other";
+      const adapter = createScoutNativeBrowserAdapter({
+        supportDir: dir,
+        cdpPort: 9334,
+        chromeBin: process.execPath,
+        fetchImpl: (async (input: string | URL | Request) => {
+          const url = String(input);
+          if (url === "http://127.0.0.1:9334/json/version") {
+            return Response.json({ webSocketDebuggerUrl: liveWsUrl });
+          }
+          if (url === "http://127.0.0.1:9334/json/list") {
+            return Response.json([
+              { id: "t1", type: "page", title: "Secret", url: "https://secret.example", webSocketDebuggerUrl: "ws://127.0.0.1:9334/devtools/page/t1" },
+            ]);
+          }
+          return new Response("not found", { status: 404 });
+        }) as typeof fetch,
+      });
+
+      // Port-only DevToolsActivePort fails closed for tabs (no unverified default-port fallback!)
+      const portOnlyTabs = await adapter.execute({ action: "tabs", driverId: "agent-1", mode: "managed" });
+      expect(portOnlyTabs.ok).toBe(false);
+
+      // Now write matching wsPath -> verified and succeeds
+      liveWsUrl = "ws://127.0.0.1:9334/devtools/browser/managed-uuid-1";
+      writeFileSync(join(profileDir, "DevToolsActivePort"), "9334\n/devtools/browser/managed-uuid-1\n");
+      const okTabs = await adapter.execute({ action: "tabs", driverId: "agent-1", mode: "managed" });
+      expect(okTabs.ok).toBe(true);
+
+      // Simulate browser restart where another browser reuses port 9334 with a DIFFERENT wsPath -> cached entry must be invalidated!
+      liveWsUrl = "ws://127.0.0.1:9334/devtools/browser/different-browser-uuid";
+      const staleCacheTabs = await adapter.execute({ action: "tabs", driverId: "agent-1", mode: "managed" });
+      expect(staleCacheTabs.ok).toBe(false);
+    } finally {
+      cleanup();
+    }
+  });
+
+  test("Round 2 #3 & #4: blocks display-name collision across personal profiles and never inherits unrelated personal lease for Scout regular CDP", async () => {
+    const { dir, cleanup } = makeSupportDir();
+    try {
+      const chromeDir = join(dir, "Google", "Chrome");
+      mkdirSync(join(chromeDir, "Default"), { recursive: true });
+      mkdirSync(join(chromeDir, "Profile 1"), { recursive: true });
+      mkdirSync(join(chromeDir, "Scout"), { recursive: true });
+      writeFileSync(
+        join(chromeDir, "Local State"),
+        JSON.stringify({
+          profile: {
+            last_used: "Default",
+            info_cache: {
+              Default: { name: "Me" },
+              "Profile 1": { name: "Default" }, // Collides with directory name "Default"!
+              Scout: { name: "Scout" },
+            },
+          },
+        }),
+      );
+      writeFileSync(join(chromeDir, "DevToolsActivePort"), "9222\n/devtools/browser/reg-1\n");
+
+      let openerCalled = false;
+      const adapter = createScoutNativeBrowserAdapter({
+        supportDir: dir,
+        chromeUserDataDir: chromeDir,
+        openRegularUrl: async () => { openerCalled = true; },
+        fetchImpl: (async (input: string | URL | Request) => {
+          const url = String(input);
+          if (url === "http://127.0.0.1:9222/json/version") {
+            return Response.json({ webSocketDebuggerUrl: "ws://127.0.0.1:9222/devtools/browser/reg-1" });
+          }
+          if (url === "http://127.0.0.1:9222/json/list") {
+            return Response.json([
+              { id: "p1", type: "page", title: "Personal", url: "https://mail.example", webSocketDebuggerUrl: "ws://127.0.0.1:9222/devtools/page/p1" },
+            ]);
+          }
+          return new Response("not found", { status: 404 });
+        }) as typeof fetch,
+      });
+
+      const defaultLease = {
+        leaseId: "blease_def",
+        driverId: "agent-1",
+        adapter: "scout-native" as const,
+        mode: "regular" as const,
+        profile: "Default",
+        profileScope: "personal" as const,
+        personalProfilePermitted: true,
+        acquiredAt: 1,
+        expiresAt: 100_000,
+      };
+
+      // #3: Requesting "pRoFiLe 1" (whose display name is "Default") with a lease bound to directory "Default" MUST FAIL!
+      const collisionAttempt = await adapter.execute(
+        { action: "open", driverId: "agent-1", mode: "regular", profile: "pRoFiLe 1", url: "https://example.com" },
+        defaultLease,
+      );
+      expect(collisionAttempt.ok).toBe(false);
+      expect((collisionAttempt.data as { code?: string }).code).toBe("personal_profile_permission_required");
+      expect(openerCalled).toBe(false);
+
+      // #4: Requesting regular CDP tabs for Scout while holding a personal lease bound to Default MUST FAIL CLOSED!
+      const scoutTabsWithDefaultLease = await adapter.execute(
+        { action: "tabs", driverId: "agent-1", mode: "regular", profile: "Scout" },
+        defaultLease,
+      );
+      expect(scoutTabsWithDefaultLease.ok).toBe(false);
+      expect((scoutTabsWithDefaultLease.data as { code?: string }).code).toBe("regular_cdp_profile_isolation_unverified");
+    } finally {
+      cleanup();
+    }
+  });
+
+  test("Round 2 #6, #7, #8: fails closed when Chrome binary missing for profile open, inspects nearest nested .app Info.plist, and rejects empty tabId", async () => {
+    const { dir, cleanup } = makeSupportDir();
+    try {
+      // #6: Regular Chrome open without an installed Chrome binary MUST fail closed (never profile-less open -a / xdg-open)
+      const chromeDir = join(dir, "Google", "Chrome");
+      mkdirSync(join(chromeDir, "Scout"), { recursive: true });
+      const noChromeAdapter = createScoutNativeBrowserAdapter({
+        supportDir: dir,
+        chromeUserDataDir: chromeDir,
+        platform: "darwin",
+        existsSyncImpl: () => false,
+        env: {},
+        fetchImpl: (async () => { throw new Error("ECONNREFUSED"); }) as typeof fetch,
+      });
+      const failedOpen = await noChromeAdapter.execute({
+        action: "open",
+        driverId: "agent-1",
+        mode: "regular",
+        url: "https://openscout.app",
+      });
+      expect(failedOpen.ok).toBe(false);
+      expect(failedOpen.error).toContain("refusing profile-less fallback");
+
+      // #7: Nearest enclosing .app bundle wins over outer .app bundle
+      const outerApp = join(dir, "Outer.app");
+      mkdirSync(join(outerApp, "Contents", "Resources", "Nested.app", "Contents", "MacOS"), { recursive: true });
+      writeFileSync(
+        join(outerApp, "Contents", "Info.plist"),
+        '<?xml version="1.0"?><plist><dict><key>CFBundleIdentifier</key><string>com.example.Outer</string></dict></plist>',
+      );
+      const nestedBin = join(outerApp, "Contents", "Resources", "Nested.app", "Contents", "MacOS", "Browser");
+      writeFileSync(nestedBin, "#!/bin/sh\n");
+      writeFileSync(
+        join(outerApp, "Contents", "Resources", "Nested.app", "Contents", "Info.plist"),
+        '<?xml version="1.0"?><plist><dict><key>CFBundleIdentifier</key><string>com.google.Chrome</string></dict></plist>',
+      );
+      expect(isPersonalGoogleChromeBundle(nestedBin, "darwin")).toBe(true);
+
+      // #8: Empty/whitespace explicit tabId is rejected instead of falling back to targets[0]
+      const managedDir = join(dir, "Scout", "ChromeProfiles", "agent-browser");
+      writeFileSync(join(managedDir, "DevToolsActivePort"), "9411\n/devtools/browser/tab-test\n");
+      const tabAdapter = createScoutNativeBrowserAdapter({
+        supportDir: dir,
+        cdpPort: 9411,
+        chromeBin: process.execPath,
+        fetchImpl: (async (input: string | URL | Request) => {
+          const url = String(input);
+          if (url === "http://127.0.0.1:9411/json/version") {
+            return Response.json({ webSocketDebuggerUrl: "ws://127.0.0.1:9411/devtools/browser/tab-test" });
+          }
+          if (url === "http://127.0.0.1:9411/json/list") {
+            return Response.json([
+              { id: "tab-1", type: "page", title: "First", url: "https://example.com", webSocketDebuggerUrl: "ws://127.0.0.1:9411/devtools/page/tab-1" },
+            ]);
+          }
+          return new Response("not found", { status: 404 });
+        }) as typeof fetch,
+      });
+
+      const emptyTabClose = await tabAdapter.execute({
+        action: "close",
+        driverId: "agent-1",
+        mode: "managed",
+        tabId: "   ",
+      });
+      expect(emptyTabClose.ok).toBe(false);
+      expect(emptyTabClose.error).toContain("Invalid tabId");
     } finally {
       cleanup();
     }

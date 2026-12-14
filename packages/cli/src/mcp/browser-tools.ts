@@ -6,6 +6,7 @@ import { createDefaultBrowserRouter, type BrowserRouter } from "@openscout/runti
 const adapterSchema = z.enum(BROWSER_ADAPTER_IDS).optional();
 const modeSchema = z.enum(["companion", "managed", "regular", "remote"]).optional();
 const profileScopeSchema = z.enum(["scout-scoped", "personal", "managed"]).optional();
+const tabIdSchema = z.string().trim().min(1).optional();
 
 /** Shared routing and two-mode profile authorization schema across all browser action tools. */
 const routingAuthSchema = {
@@ -140,7 +141,7 @@ export function registerBrowserTools(
       description: "Inspect the live DOM, interactive elements, selectors, and text of the active non-headless browser page.",
       inputSchema: {
         ...routingAuthSchema,
-        tabId: z.string().optional(),
+        tabId: tabIdSchema,
         url: z.string().optional(),
         secretCutoffOrigins: z.array(z.string()).optional(),
       },
@@ -171,7 +172,7 @@ export function registerBrowserTools(
         selector: z.string().optional(),
         label: z.string().optional(),
         ...routingAuthSchema,
-        tabId: z.string().optional(),
+        tabId: tabIdSchema,
       },
     },
     async (args) => {
@@ -200,7 +201,7 @@ export function registerBrowserTools(
         label: z.string().optional(),
         text: z.string(),
         ...routingAuthSchema,
-        tabId: z.string().optional(),
+        tabId: tabIdSchema,
       },
     },
     async (args) => {
@@ -232,7 +233,7 @@ export function registerBrowserTools(
         deviceScaleFactor: z.number().positive().optional(),
         reset: z.boolean().optional(),
         ...routingAuthSchema,
-        tabId: z.string().optional(),
+        tabId: tabIdSchema,
       },
     },
     async (args) => {
@@ -265,7 +266,7 @@ export function registerBrowserTools(
       description: "Capture a PNG screenshot of the active non-headless browser tab and return the saved file path.",
       inputSchema: {
         ...routingAuthSchema,
-        tabId: z.string().optional(),
+        tabId: tabIdSchema,
         url: z.string().optional(),
         outputPath: z.string().optional(),
         secretCutoffOrigins: z.array(z.string()).optional(),
@@ -296,7 +297,7 @@ export function registerBrowserTools(
       inputSchema: {
         scope: z.enum(["tab", "browser"]).optional(),
         ...routingAuthSchema,
-        tabId: z.string().optional(),
+        tabId: tabIdSchema,
       },
     },
     async (args) => {

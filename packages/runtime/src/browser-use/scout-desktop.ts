@@ -222,7 +222,11 @@ export function createScoutDesktopAdapter(options: ScoutDesktopAdapterOptions = 
   }
 
   function pick(targets: ScoutDesktopTarget[], request: BrowserActionRequest): ScoutDesktopTarget | null {
-    if (request.tabId) return targets.find((t) => String(t.targetId) === request.tabId) ?? null;
+    if (request.tabId !== undefined) {
+      const normalized = request.tabId.trim();
+      if (!normalized) return null;
+      return targets.find((t) => String(t.targetId) === normalized) ?? null;
+    }
     if (request.url) {
       const exact = targets.find((t) => t.url === request.url);
       if (exact) return exact;

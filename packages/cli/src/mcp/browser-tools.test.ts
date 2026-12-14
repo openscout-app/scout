@@ -151,6 +151,13 @@ describe("MCP browser tools", () => {
         arguments: { ...authArgs, scope: "browser" },
       });
       expect(badClose.isError).toBe(true);
+
+      // Round 2 #8: empty/whitespace explicit tabId rejected by MCP schema
+      const emptyTabRes = await client.callTool({
+        name: "scua_browser_close",
+        arguments: { ...authArgs, scope: "tab", tabId: "   " },
+      });
+      expect(emptyTabRes.isError).toBe(true);
     } finally {
       await Promise.all([client.close(), server.close()]);
     }
