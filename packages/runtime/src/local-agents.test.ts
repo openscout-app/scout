@@ -3,6 +3,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, wr
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import type { AgentEndpoint } from "@openscout/protocol";
 
 import {
   DEFAULT_CLAUDE_SCOUT_ALLOWED_TOOLS,
@@ -17,6 +18,7 @@ import {
   buildLocalAgentDirectInvocationPrompt,
   buildLocalAgentNudge,
   buildPlainAcpInvocationPrompt,
+  endpointInvocationPrompt,
   buildLocalAgentSystemPrompt,
   buildLocalAgentSystemPromptTemplate,
   clearEndpointFailureMetadata,
@@ -856,6 +858,92 @@ describe("local agent prompts", () => {
     const execute = buildPlainAcpInvocationPrompt({ ...base, action: "execute" });
     expect(execute).not.toContain("broker-visible");
     expect(execute).not.toContain("Task:");
+  });
+
+  test("session-backed ACP harnesses get the operator's text, not the relay envelope", () => {
+    const invocation = {
+      id: "inv-1",
+      requesterId: "operator",
+      requesterNodeId: "node-1",
+      targetAgentId: "grok",
+      action: "consult",
+      task: "What changed in the router?",
+      conversationId: "dm.operator.grok",
+      messageId: "msg-request-1",
+      ensureAwake: true,
+      stream: false,
+      createdAt: 1,
+    } as const;
+    for (const transport of ["grok_acp", "kimi_acp", "cursor_acp", "opencode_acp", "devin_acp", "antigravity_acp"] as const) {
+      for (const sessionBacked of [true, false]) {
+        const endpoint = {
+          id: `endpoint-${transport}`,
+          agentId: "grok",
+          nodeId: "node-1",
+          harness: "grok",
+          transport,
+          state: "idle",
+          metadata: { sessionBacked },
+        } as AgentEndpoint;
+        const prompt = endpointInvocationPrompt(endpoint, "grok", invocation);
+        expect(prompt).toBe("What changed in the router? (From operator through Scout.)");
+        expect(prompt).not.toContain("SCOUT BROKER REPLY MODE");
+      }
+    }
+  });
+
+  test("ACP asks that need explicit completion keep the reply instructions", () => {
+    const endpoint = {
+      id: "endpoint-grok",
+      agentId: "grok",
+      nodeId: "node-1",
+      harness: "grok",
+      transport: "grok_acp",
+      state: "idle",
+      metadata: { sessionBacked: true },
+    } as AgentEndpoint;
+    const prompt = endpointInvocationPrompt(endpoint, "grok", {
+      id: "inv-1",
+      requesterId: "operator",
+      requesterNodeId: "node-1",
+      targetAgentId: "grok",
+      action: "consult",
+      task: "Finish the migration.",
+      conversationId: "dm.operator.grok",
+      messageId: "msg-request-1",
+      ensureAwake: true,
+      stream: false,
+      createdAt: 1,
+      metadata: { completion: { mode: "explicit" }, completionFlightId: "flt-1" },
+    });
+    expect(prompt).toContain("SCOUT BROKER REPLY MODE");
+    expect(prompt).toContain("explicit completion");
+  });
+
+  test("session-backed non-ACP endpoints still get the attached-session prompt", () => {
+    const endpoint = {
+      id: "endpoint-codex",
+      agentId: "codex",
+      nodeId: "node-1",
+      harness: "codex",
+      transport: "codex_app_server",
+      state: "idle",
+      metadata: { sessionBacked: true },
+    } as AgentEndpoint;
+    const prompt = endpointInvocationPrompt(endpoint, "codex", {
+      id: "inv-1",
+      requesterId: "operator",
+      requesterNodeId: "node-1",
+      targetAgentId: "codex",
+      action: "consult",
+      task: "What changed in the router?",
+      conversationId: "dm.operator.codex",
+      messageId: "msg-request-1",
+      ensureAwake: true,
+      stream: false,
+      createdAt: 1,
+    });
+    expect(prompt).toContain("SCOUT BROKER REPLY MODE");
   });
 
   test("wake nudge delivers direct messages without reply marker instructions", () => {
