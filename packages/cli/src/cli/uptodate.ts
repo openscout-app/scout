@@ -37,7 +37,7 @@ export function shouldEnsureBrokerUptodateForCommand(command: string | null, arg
   if (command === "worktree") return false;
   // Session Hub commands and the foreground runner do not need the broker.
   if (command === "hub" && ["status", "join", "leave", "hooks", "runner"].includes(args.find((arg) => !arg.startsWith("-")) ?? "status")) return false;
-  return command !== "chat" && command !== "status" && command !== "report" && command !== "feedback" && command !== "mcp" && command !== "statusline" && command !== "permission-hook" && command !== "hook" && command !== "search";
+  return command !== "chat" && command !== "status" && command !== "report" && command !== "feedback" && command !== "mcp" && command !== "statusline" && command !== "permission-hook" && command !== "hook" && command !== "search" && command !== "query";
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

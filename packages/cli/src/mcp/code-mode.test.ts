@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, test } from "bun:test";
@@ -200,6 +200,7 @@ async function connectTestServer(options: {
   searchAgentsDelayMs?: number;
   onSearchAgentsBrokerUrl?: (brokerUrl: string | undefined) => void;
   addressServiceDeps?: AddressQueryServiceDeps;
+  toolUseQueryDeps?: NonNullable<Parameters<typeof createScoutMcpServer>[0]["dependencies"]>["toolUseQueryDeps"];
   onRefreshRequested?: () => void;
   onMeshOverviewCalled?: () => void;
   onCrewSummaryCalled?: () => void;
@@ -232,6 +233,7 @@ async function connectTestServer(options: {
       OPENSCOUT_MCP_ENABLE_NOTIFICATIONS: "1",
     },
     dependencies: {
+      ...(options.toolUseQueryDeps ? { toolUseQueryDeps: options.toolUseQueryDeps } : {}),
       resolveBrokerUrl: () => options.brokerUrl ?? "http://127.0.0.1:43110",
       resolveSenderId: async () => senderId,
       getLocalNode: async () => ({ id: "node-local", name: "local", hostName: "local" }),
@@ -2753,6 +2755,80 @@ describe("providers and scout_query MCP tools", () => {
       expect(text).not.toContain("Providers: unresolved");
     } finally {
       await disambigHarness.close();
+    }
+  });
+
+  test("scout_query exposes tools.query and tools.summary under sessions grant with describe section parity", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "scout-mcp-tool-use-"));
+    const indexPath = join(dir, "tool-use-index.sqlite");
+    const claudeRoot = join(dir, "claude");
+    mkdirSync(join(claudeRoot, "repo"), { recursive: true });
+    const nowIso = new Date(Date.now() - 60_000).toISOString();
+    writeFileSync(
+      join(claudeRoot, "repo", "sess-mcp-tools.jsonl"),
+      `${JSON.stringify({
+        type: "assistant",
+        timestamp: nowIso,
+        sessionId: "sess-mcp-tools",
+        cwd: "/workspace/demo",
+        message: {
+          content: [
+            { type: "tool_use", id: "m1", name: "mcp__scout__ask", input: { to: "codex", message: "hi" } },
+          ],
+        },
+      })}\n`,
+      "utf8",
+    );
+
+    const env: NodeJS.ProcessEnv = {
+      ...process.env,
+      HOME: dir,
+      OPENSCOUT_SUPPORT_DIRECTORY: join(dir, "state"),
+      OPENSCOUT_TAIL_CLAUDE_PROJECTS_ROOT: claudeRoot,
+      OPENSCOUT_TAIL_CODEX_SESSIONS_ROOT: join(dir, "empty-codex"),
+      OPENSCOUT_TAIL_ANTIGRAVITY_ROOT: join(dir, "empty-agy"),
+      OPENSCOUT_TAIL_KIMI_SESSIONS_ROOT: join(dir, "empty-kimi"),
+      OPENSCOUT_TAIL_GROK_SESSIONS_ROOT: join(dir, "empty-grok"),
+      OPENSCOUT_TAIL_PI_SESSIONS_ROOT: join(dir, "empty-pi"),
+      OPENSCOUT_TAIL_OPENCODE_DATA_DIR: join(dir, "empty-opencode"),
+    };
+
+    const withSessions = await connectTestServer({
+      profile: "lean",
+      toolUseQueryDeps: { env, indexPath },
+    });
+    const withoutSessions = await connectTestServer({
+      toolFilter: (name) => name === "scout_query" || name === "whoami",
+    });
+    try {
+      const described = await withSessions.client.callTool({
+        name: "scout_query",
+        arguments: { describe: "tools" },
+      });
+      expect(described.isError).not.toBe(true);
+      const descData = described.structuredContent as { operations: string[] };
+      expect(descData.operations).toEqual(["tools.query", "tools.summary"]);
+
+      const run = await withSessions.client.callTool({
+        name: "scout_query",
+        arguments: {
+          code: `return await scout.tools.summary({ since: "30d" });`,
+        },
+      });
+      expect(run.isError).not.toBe(true);
+      const val = (run.structuredContent as { value: { totals: { calls: number }; revealedPreference: { scoutMcpCalls: number } } }).value;
+      expect(val.totals.calls).toBe(1);
+      expect(val.revealedPreference.scoutMcpCalls).toBe(1);
+
+      const denied = await withoutSessions.client.callTool({
+        name: "scout_query",
+        arguments: { describe: "tools" },
+      });
+      expect((denied.structuredContent as { operations: string[] }).operations).toEqual([]);
+    } finally {
+      await withSessions.close();
+      await withoutSessions.close();
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 });

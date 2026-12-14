@@ -88,6 +88,7 @@ export * from "./issue-runner-service.js";
 export * from "./session-attention.js";
 export * from "./conversations/index.js";
 export * from "./knowledge/index.js";
+export * from "./tool-use-index/index.js";
 export * from "./repo-watch/index.js";
 export * from "./workspace-suggestions/index.js";
 export * from "./repo-diff/index.js";
