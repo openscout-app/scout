@@ -134,3 +134,33 @@ export {
   type ManagedLocalSessionTransport,
   type ManagedLocalSessionTransportDescriptor,
 } from "./runtime-descriptors.js";
+
+export {
+  BROKER_RUNTIME_PROFILES,
+  BUILT_IN_HARNESS_CATALOG,
+  CODEX_EXECUTABLE_BINARY_NAME,
+  DEFAULT_HARNESS_CATALOG_SUPPORT,
+  DIRECT_LOCAL_AGENT_TRANSPORTS,
+  SUPPORTED_LOCAL_AGENT_HARNESS_IDS,
+  isDirectLocalAgentTransport,
+  usesCustomCodexExecutableInventory,
+  type BrokerRuntimeProfile,
+  type DirectLocalAgentTransport,
+} from "./catalog-descriptors.js";
+
+export {
+  CLAUDE_TRANSCRIPT_FORMAT,
+  CODEX_TRANSCRIPT_FORMAT,
+  INDEXED_SESSION_HARNESSES,
+  SESSION_LOCATOR_HARNESSES,
+  defaultAntigravitySessionRoots,
+  discoverIndexedSessionRoots,
+  dispatchIndexedSessionHarness,
+  indexedSessionSidecarKind,
+  indexedSessionUsesClaudeProjectMirror,
+  isIndexedSessionTranscriptFile,
+  normalizeSessionLocatorHarness,
+  usesCodexTranscriptFormat,
+  type IndexedSessionHarness,
+  type IndexedSessionSidecarKind,
+} from "./transcript-descriptors.js";
