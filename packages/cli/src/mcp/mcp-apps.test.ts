@@ -4,8 +4,10 @@ import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { CallToolResultSchema } from "@modelcontextprotocol/sdk/types.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { createScoutMcpServer } from "./scout-mcp.ts";
+import { openWorkLink, workLink } from "./apps/work-link.ts";
 import {
   deriveFlightLifecycle,
   detectBeforeAfterPairs,
@@ -154,6 +156,65 @@ describe("Scout MCP Apps (previews, task lifecycle, persistent panel)", () => {
     }
   });
 
+  test("Codex opens the local Work page once, through the app-only tool even if openLink would acknowledge it", async () => {
+    const opened: string[] = [];
+    const origin = "http://127.0.0.1:24410";
+    const server = createScoutMcpServer({
+      defaultCurrentDirectory: tmpdir(),
+      env: { OPENSCOUT_WEB_PORT: "24410", OPENSCOUT_WEB_HOST: "127.0.0.1" },
+      dependencies: { openWorkPage: async url => { opened.push(url); return true; } },
+    });
+    const [a, b] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: "test", version: "1" });
+    await Promise.all([server.connect(b), client.connect(a)]);
+    try {
+      const url = workLink({ workUrl: origin + "/work/work-1", followUrl: origin + "/sessions/other" })!;
+      const host = {
+        getHostVersion: () => ({ name: "Codex", version: "1" }),
+        getHostCapabilities: () => ({ serverTools: {}, openLinks: {} }),
+        callServerTool: async (params: { name: string; arguments?: Record<string, unknown> }) => CallToolResultSchema.parse(await client.callTool(params)),
+        openLink: async () => { opened.push("host"); return {}; },
+      };
+      expect(await openWorkLink(host, url)).toBe("opened");
+      expect(opened).toEqual([origin + "/work/work-1"]);
+      for (const args of [
+        { origin: "http://127.0.0.1:9999", workId: "work-1" },
+        { origin: "https://example.org", workId: "work-1" },
+        { origin, workId: "../settings" },
+        { origin, workId: ".." },
+        { origin, workId: "work-1?redirect=elsewhere" },
+      ]) {
+        expect((await client.callTool({ name: "scout_work_open", arguments: args })).isError).toBe(true);
+      }
+      expect(opened).toHaveLength(1);
+    } finally {
+      await client.close();
+      await server.close();
+    }
+  });
+
+  test("Work links preserve host navigation and report unavailable or denied requests", async () => {
+    const url = workLink({ workUrl: "javascript:bad", followUrl: "http://localhost:43120/work/work-1" })!;
+    expect(workLink({ workUrl: "file:///tmp/example", followUrl: "invalid" })).toBeNull();
+    const calls: string[] = [];
+    const host = {
+      getHostVersion: () => ({ name: "Scout Desktop", version: "1" }),
+      getHostCapabilities: () => ({ serverTools: {}, openLinks: {} }),
+      callServerTool: async () => { calls.push("unavailable"); throw new Error("Unknown tool"); },
+      openLink: async ({ url }: { url: string }) => { calls.push(url); return {}; },
+    };
+    expect(await openWorkLink(host, url)).toBe("opened");
+    expect(calls).toEqual([url.href]);
+    const codex = { ...host, getHostVersion: () => ({ name: "Codex", version: "1" }) };
+    const remote = new URL("https://example.org/work/work-1");
+    expect(await openWorkLink(codex, remote)).toBe("opened");
+    expect(await openWorkLink(codex, url)).toBe("unconfirmed");
+    expect(calls).toEqual([url.href, remote.href, "unavailable", url.href]);
+    expect(await openWorkLink({ ...codex, openLink: async () => ({ isError: true }) }, url)).toBe("failed");
+    expect(await openWorkLink({ ...host, openLink: async () => { throw new Error("Denied"); } }, url)).toBe("failed");
+    expect(await openWorkLink({ ...host, getHostCapabilities: () => ({}) }, url)).toBe("failed");
+  });
+
   test("registers all eight ui:// apps, inline tool bindings, and app-only snapshot/control tools", async () => {
     const tempDir = mkdtempSync(join(tmpdir(), "scout-mcp-apps-"));
     const sampleFile = join(tempDir, "scene1.html");
@@ -232,7 +293,7 @@ describe("Scout MCP Apps (previews, task lifecycle, persistent panel)", () => {
       expect(tailHtml).toContain("[hidden]");
       expect(tailHtml).toContain('data-slot="prompt"');
       expect(tailHtml).toContain("prompt-toggle");
-      expect(tailHtml).toContain("btn-show");
+      expect(tailHtml).toContain("scout_work_open");
       expect(tailHtml).toContain("data-copy");
       expect(tailHtml).not.toContain("<iframe");
 
@@ -301,6 +362,7 @@ describe("Scout MCP Apps (previews, task lifecycle, persistent panel)", () => {
       for (const appTool of [
         "scout_flight_tail",
         "scout_work_snapshot",
+        "scout_work_open",
         "scout_artifact_preview",
         "scout_flight_cancel",
         "scout_radar_snapshot",

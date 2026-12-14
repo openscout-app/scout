@@ -7,6 +7,7 @@ export const SCOUT_MCP_APP_BACKING_TOOLS = [
   "scout_flight_cancel",
   "scout_artifact_preview",
   "scout_work_snapshot",
+  "scout_work_open",
   "scout_radar_snapshot",
   "scout_session_peek",
   "scout_rooms_snapshot",
