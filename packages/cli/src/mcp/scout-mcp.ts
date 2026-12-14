@@ -16,7 +16,7 @@ import {
 import { isRemoteA2AUrl } from "../lib/core/a2a/outbound.ts";
 import { claimedSessionHarness, claimedSessionId, directoryAgentSenderId, isOperatorSenderId } from "../lib/core/broker/sender.js";
 import { createHash, randomUUID } from "node:crypto";
-import { parseRosterAddress, projectFlightBriefSummary, REPLY_POINTS_CAPABILITY, REPLY_POINT_LIMITS, REPLY_POINT_STANCES, resolveRuntimeProfileFromTo, validateTaskAsk, validateTaskReply, WORK_PLAN_MODES, type AgentRosterTag, type ScoutTaskReply, type WorkPlanSpec, type WorkRunSummary, type WorkStartResponse } from "@openscout/protocol";
+import { CHECKPOINT_SHOW_MEDIA_TYPE, parseRosterAddress, projectFlightBriefSummary, REPLY_POINTS_CAPABILITY, REPLY_POINT_LIMITS, REPLY_POINT_STANCES, resolveRuntimeProfileFromTo, validateTaskAsk, validateTaskReply, WORK_PLAN_MODES, type AgentRosterTag, type ScoutTaskReply, type WorkPlanSpec, type WorkRunSummary, type WorkStartResponse } from "@openscout/protocol";
 import { formatScoutBrokerUnreachableMessage, requestScoutBrokerJson, ScoutBrokerHttpError, type BrokerBriefPayload } from "@openscout/runtime/client";
 import { resolveBrokerSocketPathForBaseUrl } from "@openscout/runtime/daemon";
 import { readTaskImage } from "../cli/task-image.ts";
@@ -4881,6 +4881,42 @@ export function createScoutMcpServer(options: {
       return result as unknown as Record<string, unknown>;
     },
     readBoard: input => readBoardForTool(boardReadDeps, input),
+    readCheckpointReview: async ({ showId }) => {
+      const baseUrl = deps.resolveBrokerUrl();
+      const socketPath = resolveBrokerSocketPathForBaseUrl(baseUrl);
+      const detail = await requestScoutBrokerJson<{
+        show?: { id?: string; kind?: string; mediaType?: string; title?: string; caption?: string };
+      }>(
+        baseUrl,
+        `/v1/shows/${encodeURIComponent(showId)}`,
+        { socketPath, signal: AbortSignal.timeout(5_000) },
+      ).catch(() => null);
+      const show = detail?.show;
+      if (!show || show.mediaType !== CHECKPOINT_SHOW_MEDIA_TYPE) return null;
+      const bytesUrl = new URL(`/v1/shows/${encodeURIComponent(showId)}/bytes`, baseUrl);
+      const response = await fetch(bytesUrl, {
+        headers: { accept: "application/json" },
+        redirect: "error",
+        signal: AbortSignal.timeout(5_000),
+        ...(socketPath ? { unix: socketPath } : {}),
+      } as RequestInit).catch(() => null);
+      if (!response || !response.ok) return null;
+      const text = await response.text().catch(() => "");
+      if (!text || Buffer.byteLength(text, "utf8") > 64 * 1024) return null;
+      let checkpoint: unknown;
+      try {
+        checkpoint = JSON.parse(text);
+      } catch {
+        return null;
+      }
+      return {
+        checkpoint,
+        review: {
+          id: show.id || showId,
+          outcome: "completed",
+        },
+      };
+    },
   });
   registerSessionRenameTools(server, aliasBrokerRequest, env);
 

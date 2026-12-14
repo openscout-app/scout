@@ -366,4 +366,74 @@ describe("BrokerA2AService", () => {
       expect(runtime.flightForInvocation("invocation-1")?.id).toBe("peer-flight");
     });
   });
+
+  test("serves strict A2A 1.0 cards and flat-part tasks when negotiated without breaking compat defaults", async () => {
+    const { runtime, service } = createService();
+    await runtime.upsertActor(testActor());
+    await runtime.upsertAgent(testAgent());
+    await runtime.upsertEndpoint(testEndpoint());
+
+    const compatCard = await service.agentCardForRequest("http://broker.test") as Record<string, unknown>;
+    expect(compatCard.protocolVersion).toBe("1.0");
+    expect(compatCard.url).toBe("http://broker.test/a2a");
+    expect(compatCard.metadata).toBeDefined();
+
+    const strictBrokerCard = await service.agentCardForRequest("http://broker.test", undefined, {
+      kind: "local",
+      wireFormat: "strict",
+    }) as Record<string, unknown>;
+    expect(strictBrokerCard.version).toBe("1.0.0");
+    expect("protocolVersion" in strictBrokerCard).toBe(false);
+    expect("url" in strictBrokerCard).toBe(false);
+    expect("preferredTransport" in strictBrokerCard).toBe(false);
+    expect("metadata" in strictBrokerCard).toBe(false);
+    expect((strictBrokerCard.capabilities as Record<string, unknown>).stateTransitionHistory).toBeUndefined();
+    expect(strictBrokerCard.supportedInterfaces).toEqual([
+      expect.objectContaining({
+        url: "http://broker.test/a2a",
+        protocolBinding: "JSONRPC",
+        protocolVersion: "1.0",
+      }),
+    ]);
+    expect("transport" in ((strictBrokerCard.supportedInterfaces as Array<Record<string, unknown>>)[0]!)).toBe(false);
+
+    const strictAgentCard = await service.agentCardForRequest("https://broker.openscout.test", "agent-1", {
+      kind: "local",
+      protocolVersion: "1.0",
+    }) as Record<string, unknown>;
+    expect("protocolVersion" in strictAgentCard).toBe(false);
+    expect("url" in strictAgentCard).toBe(false);
+    expect("metadata" in strictAgentCard).toBe(false);
+
+    const sent = await service.handleJsonRpc({
+      jsonrpc: "2.0",
+      id: "strict-send",
+      method: "SendMessage",
+      params: {
+        tenant: "agent-1",
+        message: {
+          role: "ROLE_USER",
+          messageId: "msg-strict-1",
+          parts: [{ text: "Review strict checkpoint." }],
+        },
+      },
+    }, "https://broker.openscout.test", undefined, { kind: "local", wireFormat: "strict" });
+
+    const task = (sent.result as { task: Record<string, unknown> }).task;
+    expect(task.id).toBe("flight-1");
+    expect(task.metadata).toEqual({ scoutInvocationId: "a2a-inv-1" });
+    const history = task.history as Array<{ parts?: Array<Record<string, unknown>> }>;
+    expect(history[0]?.parts?.[0]?.text).toBe("Review strict checkpoint.");
+    expect("kind" in (history[0]?.parts?.[0] ?? {})).toBe(false);
+
+    const fetched = await service.handleJsonRpc({
+      jsonrpc: "2.0",
+      id: "strict-get",
+      method: "GetTask",
+      params: { id: "flight-1" },
+    }, "https://broker.openscout.test", undefined, { kind: "local", protocolVersion: "1.0" });
+    const reconnected = fetched.result as Record<string, unknown>;
+    expect(reconnected.id).toBe("flight-1");
+    expect(reconnected.metadata).toEqual({ scoutInvocationId: "a2a-inv-1" });
+  });
 });

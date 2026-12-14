@@ -11,8 +11,11 @@ import {
   isA2ATerminalTaskState,
   isEdgeRoutableScope,
   isValidWorkloadId,
+  resolveA2AWireFormat,
   validateAgentExposurePolicy,
   type A2AAgentCard,
+  type A2AStrictAgentCard,
+  type A2AWireFormat,
   type A2AJsonRpcRequest,
   type A2AJsonRpcResponse,
   type A2AListTasksParams,
@@ -74,9 +77,24 @@ export type BrokerA2ARemoteCallContext = {
   approvalId?: string;
 };
 
+export type BrokerA2AWireOptions = {
+  /** Explicit wire format (`"strict"` for strict A2A 1.0, `"legacy"` for 0.3, `"compat"` default). */
+  wireFormat?: A2AWireFormat;
+  /** Optional A2A-Version header value (e.g. `"1.0"`). */
+  protocolVersion?: string;
+};
+
 export type BrokerA2ACallContext =
-  | { kind: "local" }
-  | BrokerA2ARemoteCallContext;
+  | ({ kind: "local" } & BrokerA2AWireOptions)
+  | (BrokerA2ARemoteCallContext & BrokerA2AWireOptions);
+
+function resolveCallWireFormat(context: BrokerA2ACallContext | undefined): A2AWireFormat {
+  if (!context || (!context.wireFormat && !context.protocolVersion)) return "compat";
+  return resolveA2AWireFormat({
+    wireFormat: context.wireFormat,
+    protocolVersion: context.protocolVersion,
+  });
+}
 
 const SCOPE_RANK: Record<AgentExposureScope, number> = {
   machine: 0,
@@ -228,10 +246,16 @@ export function a2aTaskContextId(flight: FlightRecord, invocation: InvocationReq
     ?? flight.id;
 }
 
-export function a2aTaskForFlight(flight: FlightRecord, invocation: InvocationRequest | undefined): A2ATask {
+export function a2aTaskForFlight(
+  flight: FlightRecord,
+  invocation: InvocationRequest | undefined,
+  options: { wireFormat?: A2AWireFormat; stripLocalHints?: boolean } = {},
+): A2ATask {
   return a2aTaskFromFlight(flight, invocation, {
     contextId: a2aTaskContextId(flight, invocation),
     includeHistory: true,
+    ...(options.wireFormat ? { wireFormat: options.wireFormat } : {}),
+    ...(options.stripLocalHints !== undefined ? { stripLocalHints: options.stripLocalHints } : {}),
   });
 }
 
@@ -247,15 +271,54 @@ export function buildOpenScoutA2ABrokerCard(input: {
   origin: string;
   nodeId: string;
   brokerUrl: string;
-}): A2AAgentCard {
+  wireFormat?: A2AWireFormat;
+}): A2AAgentCard | A2AStrictAgentCard {
+  const wireFormat = resolveA2AWireFormat({ wireFormat: input.wireFormat });
   const skills = input.cards.slice(0, 100).map((card) => ({
     id: card.agentId.toLowerCase().replace(/[^a-z0-9._-]+/g, "-") || card.agentId,
     name: card.displayName,
     description: card.description ?? `Route work to ${card.displayName} through OpenScout.`,
-    tags: ["openscout", card.harness, card.transport],
+    tags: wireFormat === "strict" ? ["openscout"] : ["openscout", card.harness, card.transport],
     inputModes: card.defaultInputModes?.length ? card.defaultInputModes : ["text/plain"],
     outputModes: card.defaultOutputModes?.length ? card.defaultOutputModes : ["text/plain"],
   }));
+
+  const resolvedSkills = skills.length > 0 ? skills : [{
+    id: "openscout-route",
+    name: "OpenScout route",
+    description: "Route text tasks to a registered OpenScout agent.",
+    tags: ["openscout"],
+    inputModes: ["text/plain"],
+    outputModes: ["text/plain"],
+  }];
+
+  if (wireFormat === "strict") {
+    return {
+      name: "OpenScout Broker",
+      description: "Local OpenScout broker router for registered Scout agents.",
+      version: "1.0.0",
+      provider: {
+        organization: "OpenScout",
+        url: "https://openscout.app",
+      },
+      capabilities: {
+        streaming: false,
+        pushNotifications: false,
+        extendedAgentCard: true,
+      },
+      defaultInputModes: ["text/plain"],
+      defaultOutputModes: ["text/plain"],
+      skills: resolvedSkills,
+      supportedInterfaces: [
+        {
+          url: a2aRpcUrl(input.origin),
+          protocolBinding: "JSONRPC",
+          protocolVersion: "1.0",
+          tenant: "openscout",
+        },
+      ],
+    };
+  }
 
   return {
     protocolVersion: "1.0",
@@ -275,14 +338,7 @@ export function buildOpenScoutA2ABrokerCard(input: {
     },
     defaultInputModes: ["text/plain"],
     defaultOutputModes: ["text/plain"],
-    skills: skills.length > 0 ? skills : [{
-      id: "openscout-route",
-      name: "OpenScout route",
-      description: "Route text tasks to a registered OpenScout agent.",
-      tags: ["openscout"],
-      inputModes: ["text/plain"],
-      outputModes: ["text/plain"],
-    }],
+    skills: resolvedSkills,
     supportedInterfaces: [
       {
         url: a2aRpcUrl(input.origin),
@@ -423,9 +479,10 @@ export class BrokerA2AService {
     origin: string,
     agentId?: string,
     context?: BrokerA2ACallContext,
-  ): Promise<A2AAgentCard | null> {
+  ): Promise<A2AAgentCard | A2AStrictAgentCard | null> {
     const cards = await this.listScoutAgentCards();
     const remote = isRemoteCallContext(context);
+    const wireFormat = resolveCallWireFormat(context);
     if (!agentId) {
       if (remote) {
         // Never leak the local broker roster across a non-machine boundary.
@@ -436,6 +493,7 @@ export class BrokerA2AService {
         origin,
         nodeId: this.options.nodeId,
         brokerUrl: this.options.brokerUrl,
+        wireFormat,
       });
     }
     const card = cards.find((candidate) => candidate.agentId === agentId || candidate.handle === agentId);
@@ -448,11 +506,12 @@ export class BrokerA2AService {
     }
     return a2aAgentCardFromScoutCard(card, {
       url: a2aRpcUrl(origin, card.agentId),
-      ...(policy && remote ? { exposure: policy, stripLocalHints: true } : {}),
+      wireFormat,
+      ...(policy && remote ? { exposure: policy, stripLocalHints: true } : wireFormat === "strict" ? { stripLocalHints: true } : {}),
       capabilities: {
         streaming: false,
         pushNotifications: false,
-        stateTransitionHistory: !remote,
+        stateTransitionHistory: !remote && wireFormat !== "strict",
         extendedAgentCard: !remote,
       },
     });
@@ -517,22 +576,29 @@ export class BrokerA2AService {
     }
   }
 
+  private taskOptionsForContext(context?: BrokerA2ACallContext): { wireFormat: A2AWireFormat; stripLocalHints: boolean } {
+    const wireFormat = resolveCallWireFormat(context);
+    return { wireFormat, stripLocalHints: isRemoteCallContext(context) || wireFormat === "strict" };
+  }
+
   private async waitForTask(
     flight: FlightRecord,
     invocation: InvocationRequest,
     timeoutMs: number,
+    context?: BrokerA2ACallContext,
   ): Promise<A2ATask> {
+    const taskOptions = this.taskOptionsForContext(context);
     const deadline = Date.now() + timeoutMs;
     let current = flight;
     while (Date.now() < deadline) {
       current = this.options.runtime.snapshot().flights[flight.id] ?? current;
       const state = a2aTaskStateFromFlightState(current.state);
       if (isA2ATerminalTaskState(state) || state === "TASK_STATE_INPUT_REQUIRED") {
-        return a2aTaskForFlight(current, invocation);
+        return a2aTaskForFlight(current, invocation, taskOptions);
       }
       await this.sleep(100);
     }
-    return a2aTaskForFlight(this.options.runtime.snapshot().flights[flight.id] ?? current, invocation);
+    return a2aTaskForFlight(this.options.runtime.snapshot().flights[flight.id] ?? current, invocation, taskOptions);
   }
 
   private async handleSendMessage(
@@ -672,8 +738,8 @@ export class BrokerA2AService {
 
     const blocking = recordBoolean(asMetadataRecord(input.configuration), "blocking") === true;
     return blocking
-      ? this.waitForTask(flight, invocation, a2aBlockingTimeoutMs(input))
-      : a2aTaskForFlight(flight, invocation);
+      ? this.waitForTask(flight, invocation, a2aBlockingTimeoutMs(input), context)
+      : a2aTaskForFlight(flight, invocation, this.taskOptionsForContext(context));
   }
 
   private taskById(taskId: string): { flight: FlightRecord; invocation: InvocationRequest | undefined } | null {
@@ -702,7 +768,7 @@ export class BrokerA2AService {
         data: { taskId },
       });
     }
-    return a2aTaskForFlight(found.flight, found.invocation);
+    return a2aTaskForFlight(found.flight, found.invocation, this.taskOptionsForContext(context));
   }
 
   private async handleListTasks(
@@ -728,8 +794,9 @@ export class BrokerA2AService {
       ))
       .sort((left, right) => (right.flight.startedAt ?? 0) - (left.flight.startedAt ?? 0));
     const page = rows.slice(offset, offset + limit);
+    const taskOptions = this.taskOptionsForContext(context);
     return {
-      tasks: page.map(({ flight, invocation }) => a2aTaskForFlight(flight, invocation)),
+      tasks: page.map(({ flight, invocation }) => a2aTaskForFlight(flight, invocation, taskOptions)),
       pageSize: limit,
       totalSize: rows.length,
       ...(offset + limit < rows.length ? { nextPageToken: String(offset + limit) } : {}),
@@ -750,9 +817,10 @@ export class BrokerA2AService {
         data: { taskId },
       });
     }
+    const taskOptions = this.taskOptionsForContext(context);
     const state = a2aTaskStateFromFlightState(found.flight.state);
     if (isA2ATerminalTaskState(state)) {
-      return a2aTaskForFlight(found.flight, found.invocation);
+      return a2aTaskForFlight(found.flight, found.invocation, taskOptions);
     }
     const current = this.options.currentFlightForInvocation?.(found.flight.invocationId);
     const superseding = supersedingFlight(found.flight, current);
@@ -766,7 +834,7 @@ export class BrokerA2AService {
           `A2A client cancelled this superseded flight; invocation ${found.flight.invocationId} continues on ${superseding.id}.`)
         : null;
       const latest = cancelled ?? this.taskById(taskId)?.flight ?? found.flight;
-      if (isA2ATerminalTaskState(a2aTaskStateFromFlightState(latest.state))) return a2aTaskForFlight(latest, found.invocation);
+      if (isA2ATerminalTaskState(a2aTaskStateFromFlightState(latest.state))) return a2aTaskForFlight(latest, found.invocation, taskOptions);
       throw Object.assign(new Error(`A2A task ${taskId} is superseded by ${superseding.id} and could not be cancelled.`), {
         code: -32004,
         data: { taskId, state },
@@ -807,6 +875,6 @@ export class BrokerA2AService {
     if (recorded?.id !== taskId || !isA2ATerminalTaskState(a2aTaskStateFromFlightState(recorded.state))) {
       throw Object.assign(new Error(`A2A task ${taskId} changed before it could be cancelled.`), { code: -32004, data: { taskId } });
     }
-    return a2aTaskForFlight(recorded, found.invocation);
+    return a2aTaskForFlight(recorded, found.invocation, taskOptions);
   }
 }
