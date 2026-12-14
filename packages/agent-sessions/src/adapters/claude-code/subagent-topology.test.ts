@@ -188,4 +188,181 @@ describe("readClaudeSubagentTopology", () => {
     expect(topology?.agents.some((agent) => agent.id.includes("session-a"))).toBe(false);
     expect(topology?.agents.some((agent) => agent.id.includes("session-b"))).toBe(true);
   });
+
+  test("streams multi-chunk and oversized noise lines without dropping subagent metadata or status", () => {
+    const home = makeTempHome();
+    const sessionId = "session-huge-lines";
+    const agentId = "a999999999";
+    const projectDir = join(home, ".claude", "projects", "-repo-huge");
+    const subagentsDir = join(projectDir, sessionId, "subagents");
+    mkdirSync(subagentsDir, { recursive: true });
+
+    const giantNoise = "B".repeat(700 * 1024);
+    const parentPath = join(projectDir, `${sessionId}.jsonl`);
+    writeFileSync(parentPath, jsonl([
+      {
+        type: "user",
+        timestamp: "2026-12-14T00:00:00.000Z",
+        cwd: "/repo/huge",
+        message: { role: "user", content: [{ type: "tool_result", tool_use_id: "toolu_other", content: giantNoise }] },
+      },
+      {
+        type: "assistant",
+        timestamp: "2026-12-14T00:01:00.000Z",
+        cwd: "/repo/huge",
+        message: {
+          role: "assistant",
+          content: [{
+            type: "tool_use",
+            id: "toolu_target",
+            name: "Task",
+            input: {
+              description: "Inspect giant transcript",
+              prompt: "Verify streaming handles oversized lines cleanly.",
+            },
+          }],
+        },
+      },
+      {
+        type: "user",
+        timestamp: "2026-12-14T00:03:00.000Z",
+        cwd: "/repo/huge",
+        message: {
+          role: "user",
+          content: [{
+            type: "tool_result",
+            tool_use_id: "toolu_target",
+            content: "Completed audit cleanly.",
+            is_error: false,
+          }],
+        },
+      },
+    ]), "utf8");
+
+    writeFileSync(join(subagentsDir, `agent-${agentId}.meta.json`), JSON.stringify({
+      agentType: "Explore",
+      description: "Inspect giant transcript",
+      toolUseId: "toolu_target",
+    }), "utf8");
+
+    const childPath = join(subagentsDir, `agent-${agentId}.jsonl`);
+    writeFileSync(childPath, jsonl([
+      {
+        type: "user",
+        timestamp: "2026-12-14T00:01:01.000Z",
+        cwd: "/repo/huge",
+        message: { role: "user", content: "Verify streaming handles oversized lines cleanly." },
+      },
+      {
+        type: "assistant",
+        timestamp: "2026-12-14T00:01:05.000Z",
+        cwd: "/repo/huge",
+        message: {
+          role: "assistant",
+          model: "claude-sonnet-4-6",
+          content: [{ type: "tool_use", id: "toolu_read", name: "Read", input: { file_path: "/repo/big.bin" } }],
+        },
+      },
+      {
+        type: "user",
+        timestamp: "2026-12-14T00:01:10.000Z",
+        cwd: "/repo/huge",
+        message: {
+          role: "user",
+          content: [{ type: "tool_result", tool_use_id: "toolu_read", content: `fake "type":"assistant" ${giantNoise}` }],
+        },
+      },
+      {
+        type: "assistant",
+        timestamp: "2026-12-14T00:02:00.000Z",
+        cwd: "/repo/huge",
+        message: {
+          role: "assistant",
+          model: "claude-sonnet-4-6",
+          content: [{ type: "text", text: "Final streamed answer." }],
+        },
+      },
+    ]), "utf8");
+
+    const topology = readClaudeSubagentTopology({
+      homeDir: home,
+      claudeSessionId: sessionId,
+    });
+
+    const subagent = topology?.agents.find((agent) => agent.role === "subagent");
+    expect(subagent).toMatchObject({
+      name: "Inspect giant transcript",
+      status: "completed",
+      model: "claude-sonnet-4-6",
+      cwd: "/repo/huge",
+      providerMeta: {
+        claudeToolUseId: "toolu_target",
+        resultPreview: "Final streamed answer.",
+        firstTimestamp: "2026-12-14T00:01:01.000Z",
+        latestTimestamp: "2026-12-14T00:02:00.000Z",
+        eventCount: 4,
+      },
+    });
+  });
+
+  test("caches unchanged files and invalidates when transcripts change on disk", () => {
+    const home = makeTempHome();
+    const sessionId = "session-cache-test";
+    const agentId = "acache01";
+    const projectDir = join(home, ".claude", "projects", "-repo-cache");
+    const subagentsDir = join(projectDir, sessionId, "subagents");
+    mkdirSync(subagentsDir, { recursive: true });
+
+    const parentPath = join(projectDir, `${sessionId}.jsonl`);
+    writeFileSync(parentPath, jsonl([
+      { type: "system", sessionId, cwd: "/repo/cache" },
+    ]), "utf8");
+
+    const childPath = join(subagentsDir, `agent-${agentId}.jsonl`);
+    const firstEvents = [
+      {
+        type: "user",
+        timestamp: "2026-12-14T01:00:00.000Z",
+        cwd: "/repo/cache",
+        message: { role: "user", content: "Run check" },
+      },
+      {
+        type: "assistant",
+        timestamp: "2026-12-14T01:00:05.000Z",
+        cwd: "/repo/cache",
+        message: {
+          role: "assistant",
+          model: "claude-sonnet-4-6",
+          content: [{ type: "tool_use", id: "toolu_step", name: "Bash", input: { command: "echo hi" } }],
+        },
+      },
+    ];
+    writeFileSync(childPath, jsonl(firstEvents), "utf8");
+
+    const first = readClaudeSubagentTopology({ homeDir: home, claudeSessionId: sessionId });
+    const cachedSecond = readClaudeSubagentTopology({ homeDir: home, claudeSessionId: sessionId });
+    expect(first?.agents.find((a) => a.role === "subagent")?.status).toBe("running");
+    expect(cachedSecond?.agents.find((a) => a.role === "subagent")?.status).toBe("running");
+
+    // Append final assistant step -> file size & mtime change -> cache invalidates.
+    writeFileSync(childPath, jsonl([
+      ...firstEvents,
+      {
+        type: "assistant",
+        timestamp: "2026-12-14T01:00:10.000Z",
+        cwd: "/repo/cache",
+        message: {
+          role: "assistant",
+          model: "claude-sonnet-4-6",
+          content: [{ type: "text", text: "All checks passed." }],
+        },
+      },
+    ]), "utf8");
+
+    const updated = readClaudeSubagentTopology({ homeDir: home, claudeSessionId: sessionId });
+    const subagent = updated?.agents.find((a) => a.role === "subagent");
+    expect(subagent?.status).toBe("completed");
+    expect(subagent?.providerMeta?.resultPreview).toBe("All checks passed.");
+    expect(subagent?.providerMeta?.eventCount).toBe(3);
+  });
 });
