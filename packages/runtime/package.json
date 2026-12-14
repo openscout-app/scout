@@ -241,6 +241,12 @@
       "import": "./dist/harness-catalog.js",
       "default": "./dist/harness-catalog.js"
     },
+    "./harness-adapter": {
+      "bun": "./src/harness-adapter/index.ts",
+      "types": "./dist/harness-adapter/index.d.ts",
+      "import": "./dist/harness-adapter/index.js",
+      "default": "./dist/harness-adapter/index.js"
+    },
     "./dist-access": {
       "bun": "./src/dist-access.ts",
       "types": "./dist/dist-access.d.ts",

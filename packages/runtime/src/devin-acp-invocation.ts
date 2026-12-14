@@ -28,9 +28,8 @@ export async function invokeDevinAcpAgent(
     adapterType: "devin-acp",
     label: "Devin ACP",
     adapterOptions: {
-      // These broker-owned invocations have no attached approval consumer.
-      // Devin otherwise waits indefinitely on its first ACP tool call.
-      permissionMode: "auto_approve",
+      // Interactive, matching Kimi and Grok ACP: each session/request_permission
+      // routes through Scout's permission supervisor instead of auto-approving.
       ...(options.adapterOptions ?? {}),
     },
   });
