@@ -93,16 +93,18 @@ function assertSafeRawJsonSeq(raw: string, meta: SpineMeta): void {
               throw new SpineTransportError(`Duplicate spine ${decoded} key in JSON payload`, { meta, retryable: false });
             }
             seen.add(decoded);
-            if (decoded === "seq") {
+            if (decoded === "seq" || decoded === "storeEpoch") {
               j += 1;
               while (j < raw.length && /\s/.test(raw[j]!)) j += 1;
-              const valStart = j;
-              while (j < raw.length && !/[\s,}\]]/.test(raw[j]!)) j += 1;
-              const token = raw.slice(valStart, j);
-              if (!/^(?:0|[1-9]\d*)$/.test(token) || parseSafeSeq(token) === undefined) {
-                throw new SpineTransportError(`Invalid or unsafe spine seq token: ${token}`, { meta, retryable: false });
+              if (decoded === "seq" || raw[j] !== '"') {
+                const valStart = j;
+                while (j < raw.length && !/[\s,}\]]/.test(raw[j]!)) j += 1;
+                const token = raw.slice(valStart, j);
+                if (!/^(?:0|[1-9]\d*)$/.test(token) || parseSafeSeq(token) === undefined) {
+                  throw new SpineTransportError(`Invalid or unsafe spine ${decoded} token: ${token}`, { meta, retryable: false });
+                }
+                i = j;
               }
-              i = j;
             }
           }
         }
@@ -251,13 +253,49 @@ export class SpineClient {
       throw new SpineTransportError("Spine /v1/head response is missing a valid seq", { meta, retryable: false });
     }
     const bodyStoreId = typeof data.storeId === "string" ? data.storeId.trim() : "";
-    const bodyStoreEpoch = typeof data.storeEpoch === "string" ? data.storeEpoch.trim() : "";
-    const declaredStore = bodyStoreEpoch || bodyStoreId;
-    if (declaredStore && meta.store && meta.store !== declaredStore) {
-      throw new SpineTransportError(`Contradictory /v1/head storeEpoch: header ${meta.store} !== body ${declaredStore}`, { meta, retryable: false });
+    let bodyStoreEpoch = "";
+    const numericEpoch = typeof data.storeEpoch === "number";
+    if (typeof data.storeEpoch === "string") {
+      bodyStoreEpoch = data.storeEpoch.trim();
+    } else if (numericEpoch) {
+      if (!Number.isSafeInteger(data.storeEpoch as number) || (data.storeEpoch as number) < 0) {
+        throw new SpineTransportError(`Invalid spine /v1/head storeEpoch: ${String(data.storeEpoch)}`, { meta, retryable: false });
+      }
+      bodyStoreEpoch = String(data.storeEpoch);
     }
-    const storeId = bodyStoreId || (meta.store ?? "");
-    const storeEpoch = bodyStoreEpoch || (meta.store ?? "") || storeId;
+
+    let storeEpoch: string;
+    if (bodyStoreId && bodyStoreEpoch) {
+      const composite = `${bodyStoreId}:${bodyStoreEpoch}`;
+      if (meta.store) {
+        if (meta.store === composite) {
+          storeEpoch = composite;
+        } else if (!numericEpoch && bodyStoreId === bodyStoreEpoch && meta.store === bodyStoreEpoch) {
+          storeEpoch = bodyStoreEpoch;
+        } else {
+          throw new SpineTransportError(
+            `Contradictory /v1/head store metadata: header ${meta.store}, storeId ${bodyStoreId}, storeEpoch ${bodyStoreEpoch}`,
+            { meta, retryable: false },
+          );
+        }
+      } else if (numericEpoch) {
+        storeEpoch = composite;
+      } else if (bodyStoreId === bodyStoreEpoch) {
+        storeEpoch = bodyStoreEpoch;
+      } else {
+        throw new SpineTransportError(
+          `Contradictory /v1/head storeId (${bodyStoreId}) and storeEpoch (${bodyStoreEpoch})`,
+          { meta, retryable: false },
+        );
+      }
+    } else {
+      const declared = bodyStoreEpoch || bodyStoreId;
+      if (declared && meta.store && meta.store !== declared) {
+        throw new SpineTransportError(`Contradictory /v1/head storeEpoch: header ${meta.store} !== body ${declared}`, { meta, retryable: false });
+      }
+      storeEpoch = meta.store ?? declared;
+    }
+    const storeId = bodyStoreId || storeEpoch;
     const head: SpineHead = {
       nodeId: String(data.nodeId ?? ""), storeId, storeEpoch, seq,
       minSeq: typeof data.minSeq === "number" && Number.isSafeInteger(data.minSeq) && data.minSeq >= 0 ? data.minSeq : 0,

@@ -516,6 +516,9 @@ describe("@openscout/client transport & six wire shapes", () => {
       { body: '{"nodeId":"n","storeId":"A","store\\u0049d":"ep","seq":5}', headers: { "Scout-Seq": "5", "Scout-Store": "ep" } },
       { body: '{"nodeId":"n","storeId":"B","storeEpoch":"B","seq":5}', headers: { "Scout-Seq": "5", "Scout-Store": "A" } },
       { body: '{"nodeId":"n","storeId":"A","storeEpoch":"A","seq":9}', headers: { "Scout-Seq": "5", "Scout-Store": "A" } },
+      { body: '{"nodeId":"n","storeId":"A","storeEpoch":"B","seq":9}', headers: { "Scout-Seq": "9", "Scout-Store": "B" } },
+      { body: '{"nodeId":"n","storeEpoch":"B","storeId":"A","seq":9}', headers: { "Scout-Seq": "9", "Scout-Store": "B" } },
+      { body: '{"nodeId":"n","storeId":"store-1","storeEpoch":1,"seq":9}', headers: { "Scout-Seq": "9", "Scout-Store": "store-1:2" } },
     ]) {
       const badHeadClient = createSpineClient({
         baseUrl: "http://localhost",
@@ -523,6 +526,21 @@ describe("@openscout/client transport & six wire shapes", () => {
       });
       await expect(badHeadClient.head()).rejects.toBeInstanceOf(SpineTransportError);
     }
+
+    // Wave 1 canonical wire format: Scout-Store: "store-1:1" with { storeId: "store-1", storeEpoch: 1, seq: 9 } succeeds.
+    const wave1HeadClient = createSpineClient({
+      baseUrl: "http://localhost",
+      fetch: async () =>
+        new Response('{"nodeId":"n","storeId":"store-1","storeEpoch":1,"seq":9,"minSeq":0,"schema":1}', {
+          status: 200,
+          headers: { "content-type": "application/json", "Scout-Seq": "9", "Scout-Store": "store-1:1" },
+        }),
+    });
+    const wave1Head = await wave1HeadClient.head();
+    expect(wave1Head.head).toEqual({
+      nodeId: "n", storeId: "store-1", storeEpoch: "store-1:1", seq: 9, minSeq: 0, schema: 1,
+    });
+    expect(wave1Head.meta).toEqual({ seq: 9, store: "store-1:1" });
 
     const mkSseClient = (sse: string) =>
       createSpineClient({

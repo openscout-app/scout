@@ -544,10 +544,12 @@ describe("SpineSyncEngine 3-step loop & resync recovery", () => {
     await expect(badHeadEngine.start()).rejects.toThrow();
     expect(badHeadEngine.seq).toBeNull();
 
-    // 7. Malformed Scout-Seq: wat and fractional /v1/head during 410 resync fail closed and preserve baseline (A, 5).
+    // 7. Malformed Scout-Seq, fractional /v1/head, and contradictory storeId/storeEpoch (both key orderings) during 410 resync preserve baseline (A, 5).
     for (const badResync of [
       { body: '{"nodeId":"n","storeId":"A","storeEpoch":"A","seq":9}', headers: { "Scout-Seq": "wat", "Scout-Store": "A" } },
       { body: '{"nodeId":"n","storeId":"A","storeEpoch":"A","seq":9.000000000000001}', headers: { "Scout-Seq": "9", "Scout-Store": "A" } },
+      { body: '{"nodeId":"n","storeId":"A","storeEpoch":"B","seq":9}', headers: { "Scout-Seq": "9", "Scout-Store": "B" } },
+      { body: '{"nodeId":"n","storeEpoch":"B","storeId":"A","seq":9}', headers: { "Scout-Seq": "9", "Scout-Store": "B" } },
     ]) {
       let headCall = 0;
       let errResolve!: (e: Error) => void;
