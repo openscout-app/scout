@@ -6768,7 +6768,7 @@ export function createScoutMcpServer(options: {
       }
 
       const transientFallbackTrigger = askDispatchError
-        ?? (structuredContent && !structuredContent.ok && structuredContent.error?.code === "broker_unreachable"
+        ?? (structuredContent && !structuredContent.ok && (structuredContent.error?.code === "broker_unreachable" || structuredContent.error?.code === "preflight_failed")
           ? new BrokerTransientError(structuredContent.error.message, {
               baseUrl: deps.resolveBrokerUrl(),
               reason: "unreachable",

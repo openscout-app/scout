@@ -45,6 +45,12 @@ const TRANSIENT_ERROR_CODES = new Set([
 const TRANSIENT_MESSAGE_PATTERN =
   /ECONNREFUSED|ECONNRESET|ETIMEDOUT|EPIPE|EHOSTUNREACH|ENOTFOUND|EAI_AGAIN|socket hang up|Unable to connect|ConnectionRefused|fetch failed|network error|temporarily unavailable|timed out|abort/i;
 
+const SECURITY_OR_POLICY_PATTERN =
+  /operator_attribution_required|permission_denied|permission denied|trust_required|trust required|unauthorized|forbidden|policy_denied|policy denied|sandbox_violation|sandbox violation|path_traversal|path traversal|not a symlink|escaping symlink|\bsymlink\b|secret file|consent_required|access_denied|scope_denied/i;
+
+const CALLER_INPUT_PATTERN =
+  /invalid_request|target_unroutable|agent_not_found|task_followup_not_sent|task_followup_unauthorized|runtime_spec_invalid|runtime_conflict|origin=caller_input|must be an absolute path|provide either body or promptFile|requires either body or promptFile|exceeds maximum size/i;
+
 export class BrokerTransientError extends Error {
   readonly errorOrigin: ScoutErrorOrigin = "scout_transport";
   readonly retryable = true;
@@ -200,7 +206,92 @@ export function isBrokerTransientFailure(error: unknown): boolean {
   return false;
 }
 
+function readNumericErrorStatus(error: unknown): number | undefined {
+  if (error instanceof ScoutBrokerHttpError) return error.status;
+  if (error && typeof error === "object" && "status" in error && typeof (error as { status?: unknown }).status === "number") {
+    return (error as { status: number }).status;
+  }
+  return undefined;
+}
+
+/**
+ * Return true for security, auth, permission, trust, sandbox, or path-safety
+ * failures. Direct CLI fallback MUST fail closed (never trigger) on these.
+ */
+export function isSecurityOrPolicyError(error: unknown): boolean {
+  const status = readNumericErrorStatus(error);
+  if (status === 401 || status === 403) {
+    return true;
+  }
+  const code = readNestedErrorCode(error);
+  if (code && SECURITY_OR_POLICY_PATTERN.test(code)) {
+    return true;
+  }
+  if (error instanceof Error) {
+    if (SECURITY_OR_POLICY_PATTERN.test(error.message)) {
+      return true;
+    }
+    if (error.cause && error.cause !== error && isSecurityOrPolicyError(error.cause)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Return true for caller-input validation errors (400/404/409/422, bad flags,
+ * invalid `promptFile`, nonexistent project path, etc.). Direct CLI fallback
+ * MUST NOT trigger on caller-input errors.
+ */
+export function isCallerInputError(error: unknown): boolean {
+  if (!error) return false;
+  if (error instanceof BrokerTransientError || error instanceof BrokerVersionSkewError) {
+    return false;
+  }
+  if (typeof error === "object" && "errorOrigin" in error) {
+    const origin = (error as { errorOrigin?: unknown }).errorOrigin;
+    if (origin === "caller_input") return true;
+    if (origin === "scout_transport" || origin === "scout_version" || origin === "target_harness") {
+      return false;
+    }
+  }
+  const status = readNumericErrorStatus(error);
+  if (status === 400 || status === 404 || status === 409 || status === 422) {
+    return true;
+  }
+  if (error instanceof Error) {
+    if (error.name === "ScoutCliError" || error.name === "ContextSpliceError") {
+      return true;
+    }
+    if (CALLER_INPUT_PATTERN.test(error.message)) {
+      return true;
+    }
+    if (error.cause && error.cause !== error && isCallerInputError(error.cause)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Return true when an error originated from the target harness/model itself
+ * (never a Scout failure, so direct CLI fallback MUST NOT mask it).
+ */
+export function isTargetHarnessError(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  const obj = error as { errorOrigin?: unknown; kind?: unknown; message?: unknown };
+  if (obj.errorOrigin === "target_harness") return true;
+  if (obj.kind === "terminal_failure") return true;
+  if (typeof obj.message === "string" && obj.message.includes("origin=target_harness")) {
+    return true;
+  }
+  return false;
+}
+
 export function formatBrokerErrorShortReason(error: unknown): string {
+  if (error instanceof BrokerVersionSkewError) {
+    return `version skew (${error.capability})`;
+  }
   if (error instanceof BrokerTransientError) {
     return error.reason === "malformed_node"
       ? "unexpected /v1/node response"

@@ -9,6 +9,9 @@ import {
   formatCallerInputError,
   formatTargetHarnessError,
   isBrokerTransientFailure,
+  isCallerInputError,
+  isSecurityOrPolicyError,
+  isTargetHarnessError,
   SCOUT_ERROR_ORIGINS,
   type ScoutErrorOrigin,
 } from "./broker-capability.ts";
@@ -23,6 +26,9 @@ export {
   formatCallerInputError,
   formatTargetHarnessError,
   isBrokerTransientFailure,
+  isCallerInputError,
+  isSecurityOrPolicyError,
+  isTargetHarnessError,
   SCOUT_ERROR_ORIGINS,
   type ScoutErrorOrigin,
 };

@@ -551,16 +551,16 @@ export async function runAskWithOptions(
     askFailure = error;
   }
 
-  const brokerUnreachableError = askFailure
-    ?? (rawReceipt && !rawReceipt.ok && rawReceipt.error?.code === "broker_unreachable"
+  const brokerFallbackTrigger = askFailure
+    ?? (rawReceipt && !rawReceipt.ok && (rawReceipt.error?.code === "broker_unreachable" || rawReceipt.error?.code === "preflight_failed")
       ? new BrokerTransientError(rawReceipt.error.message, {
           baseUrl: deps.brokerUrl ?? resolveScoutBrokerUrl(),
           reason: "unreachable",
         })
       : null);
-  if (brokerUnreachableError) {
+  if (brokerFallbackTrigger) {
     const fallbackPlan = resolveDirectHarnessFallbackPlan({
-      error: brokerUnreachableError,
+      error: brokerFallbackTrigger,
       host: options.onHost,
       task: options.task,
       channel: options.channel,
