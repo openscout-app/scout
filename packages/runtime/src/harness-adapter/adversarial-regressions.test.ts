@@ -1685,4 +1685,91 @@ done
     expect(healthyResume.nativeSessionId).toBe("nat-r10");
     await adapter.drive!.stop(healthyResume.sessionId);
   });
+
+  // -------------------------------------------------------------------------
+  // Round 11: B1-R11 (initialize protocolVersion & object validation)
+  // -------------------------------------------------------------------------
+  test("R11-1: start and resume reject unsupported protocolVersion (999/'2'/null) and non-object initialize results with 0 surviving PIDs and immediate sessionId reuse", async () => {
+    const workDir = mkdtempSync(join(tmpdir(), "openscout-r11-1-"));
+    tempDirs.push(workDir);
+
+    const pidLog = join(workDir, "r11-pids.log");
+    writeFileSync(pidLog, "", "utf8");
+    const scriptPath = join(workDir, "r11-1-init.mjs");
+    writeFileSync(
+      scriptPath,
+      `#!/usr/bin/env node
+import { createInterface } from "node:readline";
+import { appendFileSync } from "node:fs";
+appendFileSync(${JSON.stringify(pidLog)}, String(process.pid) + "\\n", "utf8");
+const initResult = JSON.parse(process.env.R11_INIT_RESULT || '{"protocolVersion":1}');
+const send = (obj) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...obj }) + "\\n");
+createInterface({ input: process.stdin, crlfDelay: Infinity }).on("line", (line) => {
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") return send({ id: msg.id, result: initResult });
+  if (msg.method === "session/new") return send({ id: msg.id, result: { sessionId: "healthy-r11-new" } });
+  if (msg.method === "session/load") return send({ id: msg.id, result: { sessionId: msg.params.sessionId } });
+});
+`,
+      "utf8",
+    );
+    chmodSync(scriptPath, 0o755);
+
+    const adapter = createConfigDrivenAcpAdapter({
+      schemaVersion: 1,
+      id: "r11-1-init",
+      displayName: "R11-1 Init",
+      transport: "acp-stdio",
+      binary: scriptPath,
+      requestTimeoutMs: 5_000,
+    });
+
+    const badInitResults: unknown[] = [{ protocolVersion: 999 }, { protocolVersion: "2" }, { protocolVersion: null }, null, 42, []];
+
+    for (const badInit of badInitResults) {
+      await expect(
+        adapter.drive!.start({
+          cwd: workDir,
+          sessionId: "r11-start-reuse",
+          env: { R11_INIT_RESULT: JSON.stringify(badInit) },
+        }),
+      ).rejects.toThrow(/protocol version|non-object/i);
+
+      await expect(
+        adapter.drive!.resume({
+          cwd: workDir,
+          sessionId: "r11-resume-reuse",
+          nativeSessionId: "nat-r11",
+          env: { R11_INIT_RESULT: JSON.stringify(badInit) },
+        }),
+      ).rejects.toThrow(/protocol version|non-object/i);
+    }
+
+    const failedPids = readFileSync(pidLog, "utf8")
+      .trim()
+      .split("\n")
+      .map((p) => Number.parseInt(p, 10));
+    expect(failedPids).toHaveLength(badInitResults.length * 2);
+    for (const pid of failedPids) {
+      expect(isPidAlive(pid)).toBe(false);
+    }
+
+    // Immediate sessionId reuse succeeds once the harness returns protocolVersion: 1
+    const okStart = await adapter.drive!.start({
+      cwd: workDir,
+      sessionId: "r11-start-reuse",
+      env: { R11_INIT_RESULT: JSON.stringify({ protocolVersion: 1 }) },
+    });
+    expect(okStart.nativeSessionId).toBe("healthy-r11-new");
+    await adapter.drive!.stop(okStart.sessionId);
+
+    const okResume = await adapter.drive!.resume({
+      cwd: workDir,
+      sessionId: "r11-resume-reuse",
+      nativeSessionId: "nat-r11",
+      env: { R11_INIT_RESULT: JSON.stringify({ protocolVersion: 1 }) },
+    });
+    expect(okResume.nativeSessionId).toBe("nat-r11");
+    await adapter.drive!.stop(okResume.sessionId);
+  });
 });

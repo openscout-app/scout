@@ -36,6 +36,7 @@ import type {
 } from "./types.js";
 
 const HARNESS_ID_REGEX = /^[a-z0-9][a-z0-9._-]{0,63}$/u;
+const ACP_PROTOCOL_VERSION = 1;
 const MAX_PROBE_OUTPUT_BYTES = 1024 * 1024;
 const MAX_ACP_LINE_BYTES = 4 * 1024 * 1024;
 const MAX_STDERR_RING_BYTES = 16 * 1024;
@@ -1038,11 +1039,24 @@ export function createConfigDrivenAcpAdapter(rawManifest: unknown): HarnessAdapt
         markSessionDead(code, signal);
       });
 
-      await callRpc(createdSession, "initialize", {
-        protocolVersion: 1,
+      const rawInit = await callRpc(createdSession, "initialize", {
+        protocolVersion: ACP_PROTOCOL_VERSION,
         clientCapabilities: { fs: { readTextFile: false, writeTextFile: false } },
         clientInfo: { name: "openscout", version: "1.0.0" },
       });
+      if (rawInit === null || typeof rawInit !== "object" || Array.isArray(rawInit)) {
+        throw new Error(`ACP initialize returned non-object result for harness "${manifest.id}"`);
+      }
+      const initRecord = rawInit as Record<string, unknown>;
+      if (initRecord.protocolVersion !== ACP_PROTOCOL_VERSION) {
+        const reported =
+          typeof initRecord.protocolVersion === "number" || typeof initRecord.protocolVersion === "string"
+            ? String(initRecord.protocolVersion)
+            : typeof initRecord.protocolVersion;
+        throw new Error(
+          `ACP protocol version ${reported} is not supported for harness "${manifest.id}" (expected ${ACP_PROTOCOL_VERSION})`,
+        );
+      }
 
       if (resumeNativeSessionId !== undefined) {
         const rawLoaded = await callRpc(createdSession, "session/load", {
