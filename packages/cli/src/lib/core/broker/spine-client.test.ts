@@ -5966,4 +5966,158 @@ describe("Wave 2c CLI & MCP Spine cutover", () => {
       expect(live.seenPaths.some((p) => p.includes("/v1/snapshot"))).toBe(false);
     }
   });
+
+  test("conversations scope over UDS scales past SOMAXCONN (320 conversations, 640 messages, 334 invocations) with bounded global pagination and 0 ECONNREFUSED", async () => {
+    isolateOpenScoutEnv();
+
+    const conversationCount = 320;
+    const now = Date.now();
+
+    for (const mode of ["primary", "shadow"] as const) {
+      const nodeId = `node_scale_uds_${mode}`;
+      const live = startLiveSpineServer({ nodeId, mountMode: mode });
+
+      const batch: Array<Parameters<typeof live.kernel.writer.commit>[0]> = [
+        {
+          op: "node.put",
+          idem: `scale:${mode}:node`,
+          record: {
+            id: nodeId,
+            meshId: "mesh-scale",
+            name: "scale-box",
+            advertiseScope: "local",
+            registeredAt: now - 10_000,
+          },
+        },
+        {
+          op: "actor.put",
+          idem: `scale:${mode}:operator`,
+          record: {
+            id: "operator",
+            kind: "person",
+            displayName: "Operator",
+            handle: "operator",
+          },
+        },
+        {
+          op: "actor.put",
+          idem: `scale:${mode}:agent`,
+          record: {
+            id: "agent-alpha",
+            kind: "agent",
+            displayName: "Agent Alpha",
+            handle: "alpha",
+            agentClass: "general",
+            authorityNodeId: nodeId,
+            homeNodeId: nodeId,
+            capabilities: ["chat", "invoke"],
+            wakePolicy: "on_demand",
+          },
+        },
+      ];
+
+      for (let i = 1; i <= conversationCount; i += 1) {
+        const convId = `conv-${String(i).padStart(3, "0")}`;
+        batch.push({
+          op: "conversation.put",
+          idem: `scale:${mode}:conv:${i}`,
+          record: {
+            id: convId,
+            kind: "direct",
+            title: `Conversation ${i}`,
+            visibility: "workspace",
+            shareMode: "local",
+            authorityNodeId: nodeId,
+            participantIds: ["operator", "agent-alpha"],
+            updatedAt: now - (conversationCount - i),
+          },
+        });
+        for (let m = 1; m <= 2; m += 1) {
+          batch.push({
+            op: "message.post",
+            idem: `scale:${mode}:msg:${i}:${m}`,
+            record: {
+              id: `msg-${String(i).padStart(3, "0")}-${m}`,
+              conversationId: convId,
+              actorId: m === 1 ? "operator" : "agent-alpha",
+              originNodeId: nodeId,
+              class: "agent",
+              body: `Message ${m} in ${convId}`,
+              visibility: "workspace",
+              policy: "durable",
+              createdAt: now - 1000 + m,
+            },
+          });
+        }
+        // Seed 15 invocations on conv-001 (with an active running flight on the oldest inv-001-01)
+        // to prove newest-12 per-conversation cap + active-flight retention match legacy parity.
+        const invCount = i === 1 ? 15 : 1;
+        for (let k = 1; k <= invCount; k += 1) {
+          const invId = `inv-${String(i).padStart(3, "0")}-${String(k).padStart(2, "0")}`;
+          const fltId = `flt-${String(i).padStart(3, "0")}-${String(k).padStart(2, "0")}`;
+          const isOldestActive = i === 1 && k === 1;
+          batch.push({
+            op: "invocation.create",
+            idem: `scale:${mode}:inv:${i}:${k}`,
+            record: {
+              id: invId,
+              requesterId: "operator",
+              requesterNodeId: nodeId,
+              targetActorId: "agent-alpha",
+              targetAgentId: "agent-alpha",
+              action: "consult",
+              task: `Task ${invId}`,
+              conversationId: convId,
+              ensureAwake: true,
+              stream: false,
+              createdAt: now - 5000 + k * 10,
+            },
+          });
+          batch.push({
+            op: "flight.put",
+            idem: `scale:${mode}:flt:${i}:${k}`,
+            record: {
+              id: fltId,
+              invocationId: invId,
+              requesterId: "operator",
+              targetActorId: "agent-alpha",
+              targetAgentId: "agent-alpha",
+              state: isOldestActive ? "running" : "completed",
+              startedAt: now - 5000 + k * 10,
+              ...(isOldestActive ? {} : { completedAt: now - 4900 + k * 10, output: `done-${invId}` }),
+            },
+          });
+        }
+      }
+      live.kernel.writer.commitBatch(batch);
+
+      process.env.OPENSCOUT_SPINE_MODE = mode;
+      process.env.OPENSCOUT_BROKER_PORT = String(live.port);
+      process.env.OPENSCOUT_BROKER_SOCKET_PATH = live.socketPath;
+      live.seenPaths.length = 0;
+      live.seenTransports.length = 0;
+
+      const res = await loadScoutBrokerContextResult(live.baseUrl, { scope: "conversations" });
+      expect(res.ok).toBe(true);
+      if (res.ok) {
+        expect(Object.keys(res.context.snapshot.conversations).length).toBe(conversationCount);
+        expect(Object.keys(res.context.snapshot.messages).length).toBe(conversationCount * 2);
+        // 319 conversations * 1 + conv-001 (newest 12 + oldest active inv-001-01 = 13) = 332 invocations & 332 flights
+        expect(Object.keys(res.context.snapshot.invocations).length).toBe(332);
+        expect(res.context.snapshot.invocations["inv-001-01"]).toBeDefined();
+        expect(res.context.snapshot.invocations["inv-001-02"]).toBeUndefined();
+        expect(res.context.snapshot.invocations["inv-001-03"]).toBeUndefined();
+        expect(res.context.snapshot.invocations["inv-001-04"]).toBeDefined();
+        expect(res.context.snapshot.invocations["inv-001-15"]).toBeDefined();
+        expect(Object.keys(res.context.snapshot.flights).length).toBe(332);
+        expect(res.context.snapshot.flights["flt-001-01"]?.state).toBe("running");
+      }
+
+      // All requests routed over UDS, 0 /v1/snapshot, and far fewer total requests than 320 * 2!
+      expect(live.seenTransports.length).toBeGreaterThan(0);
+      expect(live.seenTransports.every((t) => t === "uds")).toBe(true);
+      expect(live.seenPaths.some((p) => p.includes("/v1/snapshot"))).toBe(false);
+      expect(live.seenPaths.length).toBeLessThan(30);
+    }
+  });
 });

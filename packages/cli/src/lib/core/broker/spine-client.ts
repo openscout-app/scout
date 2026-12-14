@@ -52,6 +52,38 @@ const MAX_SPINE_HYDRATE_MESSAGE_BYTES = 2 * 1024 * 1024;
 const ACTIVE_FLIGHT_STATES = ["queued", "waking", "running", "waiting"] as const;
 const ACTIVE_FLIGHT_STATE_SET = new Set<string>(ACTIVE_FLIGHT_STATES);
 const MAX_SPINE_PAGES = 10_000;
+const SPINE_FANOUT_CONCURRENCY = 8;
+const SPINE_GLOBAL_LIST_THRESHOLD = 16;
+const SPINE_GLOBAL_LIST_PAGE_SIZE = 500;
+
+async function mapWithConcurrency<T, R>(
+  items: readonly T[],
+  concurrency: number,
+  fn: (item: T, index: number) => Promise<R>,
+): Promise<R[]> {
+  if (items.length === 0) return [];
+  const limit = Math.max(1, Math.min(concurrency, items.length));
+  const results = new Array<R>(items.length);
+  let nextIndex = 0;
+  let failed = false;
+
+  const worker = async (): Promise<void> => {
+    while (!failed) {
+      const current = nextIndex;
+      if (current >= items.length) return;
+      nextIndex += 1;
+      try {
+        results[current] = await fn(items[current]!, current);
+      } catch (error) {
+        failed = true;
+        throw error;
+      }
+    }
+  };
+
+  await Promise.all(Array.from({ length: limit }, () => worker()));
+  return results;
+}
 
 export function resolveCliSpineMode(
   env: Record<string, string | undefined> = process.env,
@@ -395,7 +427,7 @@ const SPINE_CONVERSATION_INTERNAL_KEYS = new Set([
 const SPINE_FLIGHT_INTERNAL_KEYS = new Set(["targetActorId", "generation", "nextMoveOwner"]);
 const SPINE_MESSAGE_INTERNAL_KEYS = new Set(["bodyRef", "bodyBytes", "seq"]);
 const SPINE_INVOCATION_INTERNAL_KEYS = new Set(["targetActorId"]);
-const SPINE_MEMBER_INTERNAL_KEYS = new Set(["readSeq"]);
+const SPINE_MEMBER_INTERNAL_KEYS = new Set(["readSeq", "role"]);
 
 function normalizeEndpointRecord(raw: Record<string, unknown>): AgentEndpoint | null {
   if (typeof raw.id !== "string" || !raw.id.trim()) return null;
@@ -466,15 +498,21 @@ function normalizeReadCursorRecord(raw: Record<string, unknown>): { key: string;
       : typeof raw.readSeq === "number" && Number.isFinite(raw.readSeq) && raw.readSeq > 0
         ? raw.readSeq
         : undefined;
+  const lastReadMessageId =
+    typeof raw.lastReadMessageId === "string" && raw.lastReadMessageId.length > 0
+      ? raw.lastReadMessageId
+      : undefined;
+  // Membership-only rows synchronized from conversation participants have no read cursor yet.
+  if (lastReadAt === 0 && updatedAt === 0 && lastReadSeq === undefined && !lastReadMessageId) {
+    return null;
+  }
   const cursor: ConversationReadCursor = {
     ...(cleaned as unknown as ConversationReadCursor),
     conversationId: raw.conversationId,
     actorId: raw.actorId,
     lastReadAt,
     updatedAt,
-    ...(typeof raw.lastReadMessageId === "string" && raw.lastReadMessageId.length > 0
-      ? { lastReadMessageId: raw.lastReadMessageId }
-      : {}),
+    ...(lastReadMessageId ? { lastReadMessageId } : {}),
     ...(lastReadSeq !== undefined ? { lastReadSeq } : {}),
   };
   return {
@@ -750,116 +788,218 @@ export async function loadSpineScopedContext(
       }
     }
 
-    // Fetch messages per conversation using Spine's indexed (conversation_id, seq DESC)
-    // query so busy conversations never starve quiet ones and clock-skewed messages are never
-    // dropped by premature early stopping on `createdAt`.
+    // Fetch messages and (in conversations scope) invocations without unbounded per-conversation
+    // fan-out so large histories (thousands of conversations) never overflow macOS SOMAXCONN=128
+    // on UDS sockets. For <= 16 conversations use bounded-concurrency per-conversation queries;
+    // for > 16 conversations paginate global lists (~500 rows/page) and group in memory.
     const sinceCutoff =
       typeof options.since === "number" && Number.isFinite(options.since) && options.since > 0
         ? options.since
         : null;
     const conversationIds = Object.keys(conversations);
-    const perConvMessageBuckets = await Promise.all(
-      conversationIds.map((conversationId) =>
-        listSpineCollectionPaginated<Record<string, unknown>>(client, "message", {
-          filter: { conversationId },
-          pageSize,
-          maxItems: options.messageLimit,
-          signal: options.signal,
-        }),
-      ),
-    );
-    const rawMessages = perConvMessageBuckets.flat().filter((raw) => {
-      if (sinceCutoff === null || !isPlainRecord(raw)) return true;
-      return typeof raw.createdAt === "number" && raw.createdAt >= sinceCutoff;
-    });
+    const conversationIdSet = new Set(conversationIds);
+    const globalPageSize = Math.max(pageSize, SPINE_GLOBAL_LIST_PAGE_SIZE);
+    const useGlobalConversationLists = conversationIds.length > SPINE_GLOBAL_LIST_THRESHOLD;
 
-    // Hydrate refOnly messages (64 KiB .. 2 MiB) so large bodies match legacy parity.
-    // Fail closed on hydration errors (including 404 or mismatched record.id) rather than returning body: "".
-    const hydratedMessages = await Promise.all(
-      rawMessages.map(async (raw) => {
-        if (!isPlainRecord(raw)) return raw;
+    const loadMessages = async (): Promise<Record<string, unknown>[]> => {
+      if (conversationIds.length === 0) return [];
+      let allRawMessages: Record<string, unknown>[];
+      if (useGlobalConversationLists) {
+        const globalMessages = await listSpineCollectionPaginated<Record<string, unknown>>(client, "message", {
+          pageSize: globalPageSize,
+          signal: options.signal,
+        });
+        const filtered = globalMessages.filter(
+          (raw) =>
+            isPlainRecord(raw)
+            && typeof raw.conversationId === "string"
+            && conversationIdSet.has(raw.conversationId),
+        );
         if (
-          raw.body === null
-          && typeof raw.id === "string"
-          && raw.id.trim().length > 0
-          && isPlainRecord(raw.bodyRef)
-          && raw.bodyRef.refOnly === true
+          typeof options.messageLimit === "number"
+          && Number.isFinite(options.messageLimit)
+          && options.messageLimit >= 0
         ) {
-          const refBytes =
-            typeof raw.bodyRef.bytes === "number" && Number.isFinite(raw.bodyRef.bytes)
-              ? raw.bodyRef.bytes
-              : typeof raw.bodyBytes === "number" && Number.isFinite(raw.bodyBytes)
-                ? raw.bodyBytes
-                : 0;
-          if (refBytes <= MAX_SPINE_HYDRATE_MESSAGE_BYTES) {
-            try {
-              const point = await client.get<Record<string, unknown>>("message", raw.id, {
-                hydrate: true,
-                ...(options.signal ? { signal: options.signal } : {}),
-              });
-              if (!isPlainRecord(point.record) || typeof point.record.body !== "string") {
-                throw new SpineTransportError(
-                  `Spine failed to hydrate refOnly message "${raw.id}": response missing string body`,
-                  { code: "message_hydrate_failed", meta: point.meta, retryable: false },
-                );
-              }
-              if (point.record.id !== raw.id) {
-                throw new SpineTransportError(
-                  `Spine hydration for message "${raw.id}" returned mismatched id "${String(point.record.id ?? "")}"`,
-                  { code: "message_hydrate_id_mismatch", meta: point.meta, retryable: false },
-                );
-              }
-              return { ...raw, body: point.record.body };
-            } catch (error) {
-              if (error instanceof SpineError && error.status === 404) {
-                throw new SpineTransportError(
-                  `Spine failed to hydrate refOnly message "${raw.id}": ${error.message}`,
-                  { code: "message_hydrate_failed", meta: error.meta, retryable: false, cause: error },
-                );
-              }
-              throw error;
-            }
+          const perConvCap = Math.floor(options.messageLimit);
+          const byConv = new Map<string, Record<string, unknown>[]>();
+          for (const raw of filtered) {
+            const convId = raw.conversationId as string;
+            const bucket = byConv.get(convId) ?? [];
+            bucket.push(raw);
+            byConv.set(convId, bucket);
+          }
+          allRawMessages = [];
+          for (const bucket of byConv.values()) {
+            bucket.sort((left, right) => {
+              const leftSeq = typeof left.seq === "number" && Number.isFinite(left.seq) ? left.seq : 0;
+              const rightSeq = typeof right.seq === "number" && Number.isFinite(right.seq) ? right.seq : 0;
+              if (rightSeq !== leftSeq) return rightSeq - leftSeq;
+              const leftAt = typeof left.createdAt === "number" && Number.isFinite(left.createdAt) ? left.createdAt : 0;
+              const rightAt = typeof right.createdAt === "number" && Number.isFinite(right.createdAt) ? right.createdAt : 0;
+              return rightAt - leftAt;
+            });
+            allRawMessages.push(...bucket.slice(0, perConvCap));
+          }
+        } else {
+          allRawMessages = filtered;
+        }
+      } else {
+        const perConvMessageBuckets = await mapWithConcurrency(
+          conversationIds,
+          SPINE_FANOUT_CONCURRENCY,
+          (conversationId) =>
+            listSpineCollectionPaginated<Record<string, unknown>>(client, "message", {
+              filter: { conversationId },
+              pageSize,
+              maxItems: options.messageLimit,
+              signal: options.signal,
+            }),
+        );
+        allRawMessages = perConvMessageBuckets.flat();
+      }
+      return allRawMessages.filter((raw) => {
+        if (sinceCutoff === null || !isPlainRecord(raw)) return true;
+        return typeof raw.createdAt === "number" && raw.createdAt >= sinceCutoff;
+      });
+    };
+
+    const loadConversationInvocations = async (): Promise<Record<string, InvocationRequest>> => {
+      const result: Record<string, InvocationRequest> = {};
+      if (scope !== "conversations") {
+        for (const raw of rawDefaultInvocations) {
+          if (!isPlainRecord(raw)) continue;
+          const invocation = normalizeInvocationRecord(raw);
+          if (invocation) result[invocation.id] = invocation;
+        }
+        return result;
+      }
+      if (conversationIds.length === 0) return result;
+      if (useGlobalConversationLists) {
+        const globalInvocations = await listSpineCollectionPaginated<Record<string, unknown>>(client, "invocation", {
+          pageSize: globalPageSize,
+          signal: options.signal,
+        });
+        const activeFlightInvocationIds = new Set(
+          Object.values(flights)
+            .filter((flight) => ACTIVE_FLIGHT_STATE_SET.has(flight.state) && flight.invocationId)
+            .map((flight) => flight.invocationId),
+        );
+        const byConv = new Map<string, InvocationRequest[]>();
+        for (const raw of globalInvocations) {
+          if (!isPlainRecord(raw)) continue;
+          const invocation = normalizeInvocationRecord(raw);
+          if (!invocation) continue;
+          if (activeFlightInvocationIds.has(invocation.id)) {
+            result[invocation.id] = invocation;
+          }
+          if (!invocation.conversationId || !conversationIdSet.has(invocation.conversationId)) continue;
+          const bucket = byConv.get(invocation.conversationId) ?? [];
+          bucket.push(invocation);
+          byConv.set(invocation.conversationId, bucket);
+        }
+        for (const bucket of byConv.values()) {
+          bucket.sort((left, right) => {
+            if (right.createdAt !== left.createdAt) return right.createdAt - left.createdAt;
+            return Buffer.compare(Buffer.from(right.id, "utf8"), Buffer.from(left.id, "utf8"));
+          });
+          for (const invocation of bucket.slice(0, CONVERSATIONS_SCOPE_INVOCATIONS_PER_CONV)) {
+            result[invocation.id] = invocation;
           }
         }
-        return raw;
-      }),
-    );
+      } else {
+        // Match queryRuntimeRegistrySnapshot({ scope: "conversations" }) exactly:
+        // fetch the newest 12 invocations per conversation via indexed conversationId filter
+        // so quiet conversations are never starved by noisy ones.
+        const perConvInvocationBuckets = await mapWithConcurrency(
+          conversationIds,
+          SPINE_FANOUT_CONCURRENCY,
+          (conversationId) =>
+            listSpineCollectionPaginated<Record<string, unknown>>(client, "invocation", {
+              filter: { conversationId },
+              pageSize: CONVERSATIONS_SCOPE_INVOCATIONS_PER_CONV,
+              maxItems: CONVERSATIONS_SCOPE_INVOCATIONS_PER_CONV,
+              signal: options.signal,
+            }),
+        );
+        for (const bucket of perConvInvocationBuckets) {
+          for (const raw of bucket) {
+            if (!isPlainRecord(raw)) continue;
+            const invocation = normalizeInvocationRecord(raw);
+            if (invocation) result[invocation.id] = invocation;
+          }
+        }
+      }
+      return result;
+    };
+
+    const [rawMessages, invocations] = await Promise.all([
+      loadMessages(),
+      loadConversationInvocations(),
+    ]);
+
+    // Hydrate refOnly messages (64 KiB .. 2 MiB) with bounded concurrency so large bodies
+    // match legacy parity without exhausting UDS sockets. Fail closed on hydration errors
+    // (including 404 or mismatched record.id) rather than returning body: "".
+    const refOnlyIndices: number[] = [];
+    for (let i = 0; i < rawMessages.length; i += 1) {
+      const raw = rawMessages[i];
+      if (
+        isPlainRecord(raw)
+        && raw.body === null
+        && typeof raw.id === "string"
+        && raw.id.trim().length > 0
+        && isPlainRecord(raw.bodyRef)
+        && raw.bodyRef.refOnly === true
+      ) {
+        const refBytes =
+          typeof raw.bodyRef.bytes === "number" && Number.isFinite(raw.bodyRef.bytes)
+            ? raw.bodyRef.bytes
+            : typeof raw.bodyBytes === "number" && Number.isFinite(raw.bodyBytes)
+              ? raw.bodyBytes
+              : 0;
+        if (refBytes <= MAX_SPINE_HYDRATE_MESSAGE_BYTES) {
+          refOnlyIndices.push(i);
+        }
+      }
+    }
+    const hydratedMessages = [...rawMessages];
+    await mapWithConcurrency(refOnlyIndices, SPINE_FANOUT_CONCURRENCY, async (idx) => {
+      const raw = rawMessages[idx] as Record<string, unknown>;
+      const msgId = raw.id as string;
+      try {
+        const point = await client.get<Record<string, unknown>>("message", msgId, {
+          hydrate: true,
+          ...(options.signal ? { signal: options.signal } : {}),
+        });
+        if (!isPlainRecord(point.record) || typeof point.record.body !== "string") {
+          throw new SpineTransportError(
+            `Spine failed to hydrate refOnly message "${msgId}": response missing string body`,
+            { code: "message_hydrate_failed", meta: point.meta, retryable: false },
+          );
+        }
+        if (point.record.id !== msgId) {
+          throw new SpineTransportError(
+            `Spine hydration for message "${msgId}" returned mismatched id "${String(point.record.id ?? "")}"`,
+            { code: "message_hydrate_id_mismatch", meta: point.meta, retryable: false },
+          );
+        }
+        hydratedMessages[idx] = { ...raw, body: point.record.body };
+      } catch (error) {
+        if (error instanceof SpineError && error.status === 404) {
+          throw new SpineTransportError(
+            `Spine failed to hydrate refOnly message "${msgId}": ${error.message}`,
+            { code: "message_hydrate_failed", meta: error.meta, retryable: false, cause: error },
+          );
+        }
+        throw error;
+      }
+    });
 
     const messages: Record<string, MessageRecord> = {};
     for (const raw of hydratedMessages) {
       if (!isPlainRecord(raw)) continue;
       const message = normalizeMessageRecord(raw);
       if (message) messages[message.id] = message;
-    }
-
-    const invocations: Record<string, InvocationRequest> = {};
-    if (scope === "conversations") {
-      // Match queryRuntimeRegistrySnapshot({ scope: "conversations" }) exactly:
-      // fetch the newest 12 invocations per conversation via indexed conversationId filter
-      // so quiet conversations are never starved by noisy ones.
-      const perConvInvocationBuckets = await Promise.all(
-        conversationIds.map((conversationId) =>
-          listSpineCollectionPaginated<Record<string, unknown>>(client, "invocation", {
-            filter: { conversationId },
-            pageSize: CONVERSATIONS_SCOPE_INVOCATIONS_PER_CONV,
-            maxItems: CONVERSATIONS_SCOPE_INVOCATIONS_PER_CONV,
-            signal: options.signal,
-          }),
-        ),
-      );
-      for (const bucket of perConvInvocationBuckets) {
-        for (const raw of bucket) {
-          if (!isPlainRecord(raw)) continue;
-          const invocation = normalizeInvocationRecord(raw);
-          if (invocation) invocations[invocation.id] = invocation;
-        }
-      }
-    } else {
-      for (const raw of rawDefaultInvocations) {
-        if (!isPlainRecord(raw)) continue;
-        const invocation = normalizeInvocationRecord(raw);
-        if (invocation) invocations[invocation.id] = invocation;
-      }
     }
 
     // Backfill invocations referenced by active flights that fell outside the fetched window.
@@ -875,8 +1015,10 @@ export async function loadSpineScopedContext(
       }
     }
     if (missingActiveInvocationIds.size > 0) {
-      const backfilled = await Promise.all(
-        [...missingActiveInvocationIds].map(async (invId) => {
+      const backfilled = await mapWithConcurrency(
+        [...missingActiveInvocationIds],
+        SPINE_FANOUT_CONCURRENCY,
+        async (invId) => {
           try {
             const point = await client.get<Record<string, unknown>>("invocation", invId, {
               ...(options.signal ? { signal: options.signal } : {}),
@@ -904,26 +1046,41 @@ export async function loadSpineScopedContext(
             }
             throw error;
           }
-        }),
+        },
       );
       for (const invocation of backfilled) {
         invocations[invocation.id] = invocation;
       }
     }
 
-    // In conversations scope, fetch flights for every selected conversation invocation via
-    // indexed invocationId filter so completed flights on quiet conversations are retained too.
+    // In conversations scope, fetch flights for every selected conversation invocation so
+    // completed flights on quiet conversations are retained too (global list when > 16
+    // selected invocations; bounded-concurrency per-invocation queries when <= 16).
     if (scope === "conversations") {
       const selectedInvocationIds = Object.keys(invocations);
-      if (selectedInvocationIds.length > 0) {
-        const flightBuckets = await Promise.all(
-          selectedInvocationIds.map((invocationId) =>
+      if (selectedInvocationIds.length > SPINE_GLOBAL_LIST_THRESHOLD) {
+        const selectedInvocationIdSet = new Set(selectedInvocationIds);
+        const globalFlights = await listSpineCollectionPaginated<Record<string, unknown>>(client, "flight", {
+          pageSize: globalPageSize,
+          signal: options.signal,
+        });
+        for (const raw of globalFlights) {
+          if (!isPlainRecord(raw)) continue;
+          const flight = normalizeFlightRecord(raw);
+          if (flight && selectedInvocationIdSet.has(flight.invocationId)) {
+            flights[flight.id] = flight;
+          }
+        }
+      } else if (selectedInvocationIds.length > 0) {
+        const flightBuckets = await mapWithConcurrency(
+          selectedInvocationIds,
+          SPINE_FANOUT_CONCURRENCY,
+          (invocationId) =>
             listSpineCollectionPaginated<Record<string, unknown>>(client, "flight", {
               filter: { invocationId },
               pageSize,
               signal: options.signal,
             }),
-          ),
         );
         for (const bucket of flightBuckets) {
           for (const raw of bucket) {
