@@ -4,8 +4,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   auditExplainPlan,
+  buildSpineLiveSqlInventory,
+  memberCompositeId,
   openSpineKernel,
   SPINE_CHANGES_LOG_SQL,
+  SPINE_COLLECTIONS,
   SPINE_ENDPOINT_GC_SQL,
   SPINE_HEAD_LOG_SQL,
   SPINE_INLINE_BODY_LIMIT_BYTES,
@@ -640,6 +643,61 @@ describe("Spine Hard Kernel — schema, writer, reader & invariants", () => {
         expect((err as SpineError).code).toBe("invalid_command");
       }
 
+      // Strict message.bodyRef validation: inline string + bodyRef (even string "xyz") or refOnly !== true -> 400 invalid_command.
+      for (const badMsg of [
+        {
+          op: "message.post", idem: "m_inline_str_ref",
+          record: {
+            id: "msg_b1", conversationId: "conv_a", actorId: "a1", originNodeId: "node_1",
+            class: "agent", body: "hello", bodyRef: "xyz", visibility: "private", policy: "durable", createdAt: 201,
+          },
+        },
+        {
+          op: "message.post", idem: "m_inline_obj_ref",
+          record: {
+            id: "msg_b2", conversationId: "conv_a", actorId: "a1", originNodeId: "node_1",
+            class: "agent", body: "hello", bodyRef: { refOnly: true, bytes: storedBlob.bytes, sha256: storedBlob.sha256 },
+            visibility: "private", policy: "durable", createdAt: 202,
+          },
+        },
+        {
+          op: "message.post", idem: "m_null_ref_false",
+          record: {
+            id: "msg_b3", conversationId: "conv_a", actorId: "a1", originNodeId: "node_1",
+            class: "agent", body: null, bodyRef: { refOnly: false, bytes: storedBlob.bytes, sha256: storedBlob.sha256 },
+            visibility: "private", policy: "durable", createdAt: 203,
+          },
+        },
+      ]) {
+        try {
+          kernel.writer.commit(badMsg as never);
+          expect.unreachable("invalid bodyRef combination must throw 400");
+        } catch (err) {
+          expect((err as SpineError).status).toBe(400);
+          expect((err as SpineError).code).toBe("invalid_command");
+        }
+      }
+
+      // Unambiguous member composite ID: ["a", "b\0c"] vs ["a\0b", "c"] NEVER collide across writes, reads, or changes().
+      const memA = kernel.writer.commit({
+        op: "member.put",
+        idem: "mem_nul_a",
+        record: { conversationId: "a", actorId: "b\u0000c", readSeq: 1, lastReadAt: 100 },
+      });
+      const memB = kernel.writer.commit({
+        op: "member.put",
+        idem: "mem_nul_b",
+        record: { conversationId: "a\u0000b", actorId: "c", readSeq: 2, lastReadAt: 200 },
+      });
+      expect(memA.id).not.toBe(memB.id);
+      expect(memA.rev).toBe(1);
+      expect(memB.rev).toBe(1);
+      expect(kernel.reader.get("member", memberCompositeId("a", "b\u0000c")).record?.readSeq).toBe(1);
+      expect(kernel.reader.get("member", memberCompositeId("a\u0000b", "c")).record?.readSeq).toBe(2);
+      const memChanges = kernel.reader.changes({ after: memA.seq - 1, limit: 10 });
+      expect(memChanges.changes).toHaveLength(2);
+      expect(memChanges.changes.map((c) => c.id)).toEqual([memA.id, memB.id]);
+
       // Missing blob reference (valid 64-hex sha256 that does not exist on disk) -> 400 missing_blob.
       try {
         kernel.writer.commit({
@@ -1008,5 +1066,82 @@ describe("Spine Hard Kernel — schema, writer, reader & invariants", () => {
       }
     }
     expect(hits).toEqual([]);
+  });
+
+  test("Proxy-instrumented 100% live SQL audit proves every executed statement is inventoried and passes EQP+VDBE", () => {
+    const kernel = openSpineKernel({ dbPath: ":memory:", nodeId: "node_proxy" });
+    try {
+      const capturedSql = new Set<string>();
+      const rawQuery = kernel.writer.db.query.bind(kernel.writer.db);
+      kernel.writer.db.query = ((sql: string) => {
+        if (!sql.startsWith("EXPLAIN ")) capturedSql.add(sql);
+        return rawQuery(sql);
+      }) as typeof kernel.writer.db.query;
+
+      // Exercise ALL 19 command ops + edit-latest + gc + compact + head + get + list (page 1 & 2) + changes.
+      kernel.writer.commitBatch([
+        { op: "node.put", idem: "p_n1", record: { id: "n1", meshId: "m", name: "N1", advertiseScope: "local" } },
+        { op: "node.put", idem: "p_n2", record: { id: "n2", meshId: "m", name: "N2", advertiseScope: "local" } },
+        { op: "node.del", idem: "p_nd", id: "n2" },
+        { op: "actor.put", idem: "p_a1", record: { id: "a1", kind: "agent", displayName: "A1", handle: "h1", authorityNodeId: "n1" } },
+        { op: "actor.put", idem: "p_a2", record: { id: "a2", kind: "agent", displayName: "A2" } },
+        { op: "actor.del", idem: "p_ad", id: "a2" },
+        { op: "endpoint.put", idem: "p_e1", record: { id: "e1", actorId: "a1", nodeId: "n1", transport: "structured", state: "active", leaseUntil: 5000 } },
+        { op: "endpoint.put", idem: "p_e2", record: { id: "e2", actorId: "a1", nodeId: "n1", transport: "structured", state: "active", leaseUntil: 100 } },
+        { op: "endpoint.put", idem: "p_e3", record: { id: "e3", actorId: "a1", nodeId: "n1", transport: "structured", state: "active" } },
+        { op: "endpoint.del", idem: "p_ed", id: "e3" },
+        { op: "conversation.put", idem: "p_c1", record: { id: "c1", kind: "direct", title: "C1", visibility: "private", shareMode: "local", authorityNodeId: "n1" } },
+        { op: "conversation.put", idem: "p_c2", record: { id: "c2", kind: "direct", title: "C2", visibility: "private", shareMode: "local", authorityNodeId: "n1" } },
+        { op: "member.put", idem: "p_mb1", record: { conversationId: "c1", actorId: "a1", readSeq: 0, lastReadAt: 100 } },
+        { op: "member.put", idem: "p_mb2", record: { conversationId: "c2", actorId: "a1", readSeq: 0, lastReadAt: 100 } },
+        { op: "member.del", idem: "p_mbd", conversationId: "c2", actorId: "a1" },
+        { op: "message.post", idem: "p_m1", record: { id: "m1", conversationId: "c1", actorId: "a1", originNodeId: "n1", class: "agent", body: "one", visibility: "private", policy: "durable", createdAt: 100 } },
+        { op: "message.post", idem: "p_m2", record: { id: "m2", conversationId: "c1", actorId: "a1", originNodeId: "n1", class: "agent", body: "two", visibility: "private", policy: "durable", createdAt: 101 } },
+        { op: "message.post", idem: "p_m2_edit", allowExistingId: true, record: { id: "m2", conversationId: "c1", actorId: "a1", originNodeId: "n1", class: "agent", body: "two edited", visibility: "private", policy: "durable", createdAt: 102 } },
+        { op: "invocation.create", idem: "p_i1", record: { id: "i1", requesterId: "a1", requesterNodeId: "n1", targetActorId: "a1", parentId: "i0", conversationId: "c1", action: "execute", task: "t", createdAt: 100 } },
+        { op: "flight.put", idem: "p_f1", record: { id: "f1", invocationId: "i1", requesterId: "a1", targetActorId: "a1", state: "running", updatedAt: 100 } },
+        { op: "delivery.put", idem: "p_d1", record: { id: "d1", messageId: "m1", invocationId: "i1", targetId: "a1", transport: "structured", status: "queued", updatedAt: 100 } },
+        { op: "delivery.claim", idem: "p_dc", id: "d1", leaseOwner: "w1", leaseExpiresAt: 500, now: 100 },
+        { op: "delivery.settle", idem: "p_ds", id: "d1", expectedGeneration: 1, leaseOwner: "w1", status: "delivered" },
+        { op: "decision.put", idem: "p_dec1", record: { id: "dec1", kind: "permission", status: "pending", flightId: "f1", decidedWithoutOperator: true, decidedAt: 100, createdAt: 100 } },
+        { op: "grant.put", idem: "p_g1", record: { id: "g1", kind: "workload", subjectId: "a1", scope: "read", status: "active", issuedAt: 100 } },
+        { op: "show.put", idem: "p_s1", record: { id: "s1", conversationId: "c1", actorId: "a1", title: "S", kind: "diff", createdAt: 100 } },
+        { op: "quota.record", idem: "p_q1", record: { id: "q1", providerId: "prov1", scope: "win", observedAt: 100 } },
+      ]);
+
+      kernel.writer.gcExpiredEndpoints(200);
+      kernel.writer.compactLog(2);
+
+      // Exercise head, get across ALL 13 collections, changes, and list page 1 + page 2.
+      kernel.reader.head();
+      for (const coll of SPINE_COLLECTIONS) {
+        const id = coll === "member" ? memberCompositeId("c1", "a1") : "x1";
+        kernel.reader.get(coll, id);
+        const p1 = kernel.reader.list(coll, {}, { limit: 1 });
+        if (p1.nextCursor) {
+          kernel.reader.list(coll, {}, { before: p1.nextCursor, limit: 1 });
+        }
+      }
+      kernel.reader.changes({ after: 2, limit: 50 });
+
+      const inventory = buildSpineLiveSqlInventory({ now: 200, conversationId: "c1" });
+      const inventoriedSql = new Set(inventory.map((e) => e.sql));
+
+      const uncovered = [...capturedSql].filter((sql) => !inventoriedSql.has(sql));
+      expect(uncovered).toEqual([]);
+
+      // Restore rawQuery and assert EVERY single statement in the inventory passes EQP+VDBE with 0 violations!
+      kernel.writer.db.query = rawQuery;
+      for (const entry of inventory) {
+        const audit = kernel.reader.auditQuery(entry.sql, entry.params);
+        expect({ name: entry.name, passed: audit.passed, violations: audit.violations }).toEqual({
+          name: entry.name,
+          passed: true,
+          violations: [],
+        });
+      }
+    } finally {
+      kernel.close();
+    }
   });
 });

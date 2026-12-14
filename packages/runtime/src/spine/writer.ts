@@ -8,9 +8,11 @@ import { SpineBlobStore } from "./blobs.js";
 import { applySpineWriterPragmas, initializeSpineSchema, readSpineHead } from "./schema.js";
 import {
   memberCompositeId,
+  SPINE_COLLECTIONS,
   SPINE_DEFAULT_PREVIEW_CHARS,
   SPINE_INLINE_BODY_LIMIT_BYTES,
   SpineError,
+  splitMemberCompositeId,
   type SpineCollection,
   type SpineCommand,
   type SpineCommitResult,
@@ -30,10 +32,24 @@ export const SPINE_RECEIPT_LOOKUP_SQL =
   "SELECT payload_hash, seq, coll, record_id, rev, result_json FROM request_receipt WHERE requester_id = ?1 AND operation = ?2 AND request_id = ?3";
 export const SPINE_LAST_INSERT_ROWID_SQL = "SELECT last_insert_rowid() AS seq";
 export const SPINE_COMPACT_LOG_COUNT_SQL = "SELECT COUNT(*) AS count FROM log WHERE seq < ?1";
+export const SPINE_COMPACT_LOG_DELETE_SQL = "DELETE FROM log WHERE seq < ?1";
+export const SPINE_UPDATE_MIN_RETAINED_SEQ_SQL = "UPDATE store_meta SET min_retained_seq = ?1 WHERE singleton = 1";
+export const SPINE_INSERT_LOG_CMD_SQL = "INSERT INTO log (ts, coll, id, rev, op, idem) VALUES (?1, ?2, ?3, ?4, ?5, ?6)";
+export const SPINE_INSERT_LOG_GC_SQL = "INSERT INTO log (ts, coll, id, rev, op, idem) VALUES (?1, 'endpoint', ?2, ?3, 'del', NULL)";
+export const SPINE_INSERT_RECEIPT_SQL =
+  "INSERT INTO request_receipt (requester_id, operation, request_id, payload_hash, seq, coll, record_id, rev, result_json, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)";
+export const SPINE_DELETE_NODE_SQL = "DELETE FROM node WHERE id = ?1";
+export const SPINE_DELETE_ACTOR_SQL = "DELETE FROM actor WHERE id = ?1";
+export const SPINE_DELETE_ENDPOINT_SQL = "DELETE FROM endpoint WHERE id = ?1";
+export const SPINE_DELETE_MEMBER_SQL = "DELETE FROM member WHERE conversation_id = ?1 AND actor_id = ?2";
 export const SPINE_MESSAGE_EXISTING_SQL = "SELECT conversation_id, seq FROM message WHERE id = ?1";
 export const SPINE_CONVERSATION_HEAD_SQL = "SELECT id, last_message_id, last_seq FROM conversation WHERE id = ?1";
 export const SPINE_CONVERSATION_EXISTING_SQL =
   "SELECT last_seq, last_message_id, last_message_at, message_count, preview_text, created_at FROM conversation WHERE id = ?1";
+export const SPINE_UPDATE_CONVERSATION_NEW_MSG_SQL =
+  "UPDATE conversation SET last_seq = MAX(last_seq, ?2), last_message_id = ?3, last_message_at = MAX(last_message_at, ?4), message_count = message_count + 1, preview_text = ?5, updated_at = ?6 WHERE id = ?1";
+export const SPINE_UPDATE_CONVERSATION_PREVIEW_SQL =
+  "UPDATE conversation SET preview_text = ?2, last_message_at = MAX(last_message_at, ?3), updated_at = ?4 WHERE id = ?1";
 export const SPINE_FLIGHT_GEN_SQL = "SELECT generation FROM flight WHERE id = ?1";
 export const SPINE_DELIVERY_CLAIM_LOOKUP_SQL =
   "SELECT status, lease_owner, lease_generation, lease_expires_at, data_json FROM delivery WHERE id = ?1";
@@ -42,24 +58,129 @@ export const SPINE_DELIVERY_SETTLE_LOOKUP_SQL =
 export const SPINE_REV_MEMBER_SQL = "SELECT rev FROM member WHERE conversation_id = ?1 AND actor_id = ?2";
 export const SPINE_REV_LOG_SQL = "SELECT rev FROM log WHERE coll = ?1 AND id = ?2 ORDER BY seq DESC LIMIT 1";
 
-export const SPINE_WRITER_AUDIT_QUERIES: ReadonlyArray<{
+export function spineRevByIdSql(collection: Exclude<SpineCollection, "member">): string {
+  return `SELECT rev FROM ${collection} WHERE id = ?1`;
+}
+
+const SPINE_UPSERT_TABLE_SCHEMAS: ReadonlyArray<{
+  table: SpineCollection;
+  pkCols: readonly string[];
+  cols: readonly string[];
+  sampleParams: readonly (string | number | null)[];
+}> = [
+  {
+    table: "node", pkCols: ["id"],
+    cols: ["id", "mesh_id", "name", "host_name", "advertise_scope", "broker_url", "web_url", "public_key", "trust_tier", "rev", "updated_at", "data_json"],
+    sampleParams: ["n1", "m1", "N", null, "local", null, null, null, null, 1, 100, "{}"],
+  },
+  {
+    table: "actor", pkCols: ["id"],
+    cols: ["id", "kind", "display_name", "handle", "agent_class", "authority_node_id", "owner_id", "home_node_id", "rev", "created_at", "updated_at", "data_json"],
+    sampleParams: ["a1", "agent", "A", null, null, null, null, null, 1, 100, 100, "{}"],
+  },
+  {
+    table: "endpoint", pkCols: ["id"],
+    cols: ["id", "actor_id", "node_id", "transport", "state", "lease_until", "capabilities_json", "rev", "updated_at", "data_json"],
+    sampleParams: ["e1", "a1", "n1", "structured", "active", null, "[]", 1, 100, "{}"],
+  },
+  {
+    table: "conversation", pkCols: ["id"],
+    cols: ["id", "kind", "title", "visibility", "share_mode", "authority_node_id", "last_seq", "last_message_id", "last_message_at", "message_count", "preview_text", "rev", "created_at", "updated_at", "data_json"],
+    sampleParams: ["c1", "direct", "C", "private", "local", "n1", 0, null, 0, 0, null, 1, 100, 100, "{}"],
+  },
+  {
+    table: "member", pkCols: ["conversation_id", "actor_id"],
+    cols: ["conversation_id", "actor_id", "read_seq", "last_read_message_id", "last_read_at", "rev", "updated_at", "data_json"],
+    sampleParams: ["c1", "a1", 0, null, 100, 1, 100, "{}"],
+  },
+  {
+    table: "message", pkCols: ["conversation_id", "seq"],
+    cols: ["conversation_id", "seq", "id", "actor_id", "origin_node_id", "msg_class", "body", "body_ref_only", "body_blob_sha256", "body_bytes", "reply_to_message_id", "visibility", "policy", "created_at", "rev", "data_json"],
+    sampleParams: ["c1", 1, "m1", "a1", "n1", "agent", "hi", 0, null, 2, null, "private", "durable", 100, 1, "{}"],
+  },
+  {
+    table: "invocation", pkCols: ["id"],
+    cols: ["id", "requester_id", "requester_node_id", "target_actor_id", "target_node_id", "parent_id", "conversation_id", "message_id", "action", "created_at", "rev", "data_json"],
+    sampleParams: ["i1", "a1", "n1", "a2", null, null, null, null, "execute", 100, 1, "{}"],
+  },
+  {
+    table: "flight", pkCols: ["id"],
+    cols: ["id", "invocation_id", "generation", "requester_id", "target_actor_id", "state", "next_move_owner", "execution_resolution_json", "started_at", "completed_at", "rev", "updated_at", "data_json"],
+    sampleParams: ["f1", "i1", 1, "a1", "a2", "running", null, null, null, null, 1, 100, "{}"],
+  },
+  {
+    table: "delivery", pkCols: ["id"],
+    cols: ["id", "message_id", "invocation_id", "target_id", "target_node_id", "transport", "status", "lease_owner", "lease_generation", "lease_expires_at", "next_attempt_at", "rev", "updated_at", "data_json"],
+    sampleParams: ["d1", null, null, "a2", null, "structured", "queued", null, 0, null, null, 1, 100, "{}"],
+  },
+  {
+    table: "decision", pkCols: ["id"],
+    cols: ["id", "kind", "status", "actor_id", "flight_id", "conversation_id", "default_action", "decided_by", "decided_at", "decided_without_operator", "expires_at", "rev", "created_at", "updated_at", "data_json"],
+    sampleParams: ["dec1", "permission", "pending", null, null, null, null, null, null, 0, null, 1, 100, 100, "{}"],
+  },
+  {
+    table: "grant", pkCols: ["id"],
+    cols: ["id", "kind", "subject_id", "scope", "status", "issued_at", "expires_at", "revoked_at", "rev", "updated_at", "data_json"],
+    sampleParams: ["g1", "workload", "a1", "read", "active", 100, null, null, 1, 100, "{}"],
+  },
+  {
+    table: "show", pkCols: ["id"],
+    cols: ["id", "conversation_id", "actor_id", "title", "kind", "rev", "created_at", "updated_at", "data_json"],
+    sampleParams: ["s1", null, "a1", "Title", "diff", 1, 100, 100, "{}"],
+  },
+  {
+    table: "quota_observation", pkCols: ["id"],
+    cols: ["id", "provider_id", "scope", "observed_at", "rev", "data_json"],
+    sampleParams: ["q1", "p1", "window", 100, 1, "{}"],
+  },
+];
+
+export type SpineAuditQueryEntry = {
   name: string;
   sql: string;
-  params: readonly (string | number)[];
-}> = [
-  { name: "writer.endpoint_gc", sql: SPINE_ENDPOINT_GC_SQL, params: [1000, 500] },
-  { name: "writer.receipt_lookup", sql: SPINE_RECEIPT_LOOKUP_SQL, params: ["anon", "node.put", "idem_probe"] },
-  { name: "writer.last_insert_rowid", sql: SPINE_LAST_INSERT_ROWID_SQL, params: [] },
-  { name: "writer.compact_log_count", sql: SPINE_COMPACT_LOG_COUNT_SQL, params: [10] },
-  { name: "writer.message_existing", sql: SPINE_MESSAGE_EXISTING_SQL, params: ["msg_probe"] },
-  { name: "writer.conversation_head", sql: SPINE_CONVERSATION_HEAD_SQL, params: ["conv_probe"] },
-  { name: "writer.conversation_existing", sql: SPINE_CONVERSATION_EXISTING_SQL, params: ["conv_probe"] },
-  { name: "writer.flight_gen", sql: SPINE_FLIGHT_GEN_SQL, params: ["flt_probe"] },
-  { name: "writer.delivery_claim_lookup", sql: SPINE_DELIVERY_CLAIM_LOOKUP_SQL, params: ["del_probe"] },
-  { name: "writer.delivery_settle_lookup", sql: SPINE_DELIVERY_SETTLE_LOOKUP_SQL, params: ["del_probe"] },
-  { name: "writer.rev_member", sql: SPINE_REV_MEMBER_SQL, params: ["conv_probe", "actor_probe"] },
-  { name: "writer.rev_log", sql: SPINE_REV_LOG_SQL, params: ["node", "node_probe"] },
-];
+  params: readonly (string | number | null)[];
+};
+
+export function buildSpineWriterAuditQueries(): SpineAuditQueryEntry[] {
+  const entries: SpineAuditQueryEntry[] = [
+    { name: "writer.endpoint_gc", sql: SPINE_ENDPOINT_GC_SQL, params: [1000, 500] },
+    { name: "writer.receipt_lookup", sql: SPINE_RECEIPT_LOOKUP_SQL, params: ["anon", "node.put", "idem_probe"] },
+    { name: "writer.last_insert_rowid", sql: SPINE_LAST_INSERT_ROWID_SQL, params: [] },
+    { name: "writer.compact_log_count", sql: SPINE_COMPACT_LOG_COUNT_SQL, params: [10] },
+    { name: "writer.compact_log_delete", sql: SPINE_COMPACT_LOG_DELETE_SQL, params: [10] },
+    { name: "writer.update_min_retained_seq", sql: SPINE_UPDATE_MIN_RETAINED_SEQ_SQL, params: [10] },
+    { name: "writer.insert_log_cmd", sql: SPINE_INSERT_LOG_CMD_SQL, params: [100, "node", "n1", 1, "put", '["a","node.put","k"]'] },
+    { name: "writer.insert_log_gc", sql: SPINE_INSERT_LOG_GC_SQL, params: [100, "e1", 2] },
+    { name: "writer.insert_receipt", sql: SPINE_INSERT_RECEIPT_SQL, params: ["anon", "node.put", "k", "h", 1, "node", "n1", 1, "{}", 100] },
+    { name: "writer.delete_node", sql: SPINE_DELETE_NODE_SQL, params: ["n1"] },
+    { name: "writer.delete_actor", sql: SPINE_DELETE_ACTOR_SQL, params: ["a1"] },
+    { name: "writer.delete_endpoint", sql: SPINE_DELETE_ENDPOINT_SQL, params: ["e1"] },
+    { name: "writer.delete_member", sql: SPINE_DELETE_MEMBER_SQL, params: ["c1", "a1"] },
+    { name: "writer.message_existing", sql: SPINE_MESSAGE_EXISTING_SQL, params: ["msg_probe"] },
+    { name: "writer.conversation_head", sql: SPINE_CONVERSATION_HEAD_SQL, params: ["conv_probe"] },
+    { name: "writer.conversation_existing", sql: SPINE_CONVERSATION_EXISTING_SQL, params: ["conv_probe"] },
+    { name: "writer.update_conv_new_msg", sql: SPINE_UPDATE_CONVERSATION_NEW_MSG_SQL, params: ["c1", 1, "m1", 100, "hi", 100] },
+    { name: "writer.update_conv_preview", sql: SPINE_UPDATE_CONVERSATION_PREVIEW_SQL, params: ["c1", "hi", 100, 100] },
+    { name: "writer.flight_gen", sql: SPINE_FLIGHT_GEN_SQL, params: ["flt_probe"] },
+    { name: "writer.delivery_claim_lookup", sql: SPINE_DELIVERY_CLAIM_LOOKUP_SQL, params: ["del_probe"] },
+    { name: "writer.delivery_settle_lookup", sql: SPINE_DELIVERY_SETTLE_LOOKUP_SQL, params: ["del_probe"] },
+    { name: "writer.rev_member", sql: SPINE_REV_MEMBER_SQL, params: ["conv_probe", "actor_probe"] },
+    { name: "writer.rev_log", sql: SPINE_REV_LOG_SQL, params: ["node", "node_probe"] },
+  ];
+  for (const coll of SPINE_COLLECTIONS) {
+    if (coll !== "member") {
+      entries.push({ name: `writer.rev.${coll}`, sql: spineRevByIdSql(coll), params: ["id_probe"] });
+    }
+  }
+  for (const spec of SPINE_UPSERT_TABLE_SCHEMAS) {
+    entries.push({
+      name: `writer.upsert.${spec.table}`,
+      sql: cachedUpsertSql(spec.table, spec.pkCols, spec.cols),
+      params: spec.sampleParams,
+    });
+  }
+  return entries;
+}
 
 type ReceiptRow = {
   payload_hash: string;
@@ -332,10 +453,12 @@ function validateCommand(cmd: unknown): asserts cmd is SpineCommand {
       assertOptionalFiniteNumber(r.seq, "record.seq");
       assertOptionalFiniteNumber(r.bodyBytes, "record.bodyBytes");
       if (typeof r.body === "string") {
-        // valid string body
+        if (r.bodyRef !== undefined) {
+          throw new SpineError(400, "invalid_command", "message.post with string body must not include bodyRef.");
+        }
       } else if (r.body === null) {
-        if (!isPlainObject(r.bodyRef)) {
-          throw new SpineError(400, "invalid_command", "message.post with body=null requires bodyRef.");
+        if (!isPlainObject(r.bodyRef) || r.bodyRef.refOnly !== true) {
+          throw new SpineError(400, "invalid_command", "message.post with body=null requires bodyRef with refOnly: true.");
         }
         const sha = r.bodyRef.sha256;
         const bytes = r.bodyRef.bytes;
@@ -559,9 +682,8 @@ export class SpineWriter {
       const expired = this.db.query<{ id: string; rev: number }>(SPINE_ENDPOINT_GC_SQL)
         .all(now, Math.max(1, Math.min(limit, 5000)));
       for (const row of expired) {
-        this.db.query("DELETE FROM endpoint WHERE id = ?1").run(row.id);
-        this.db.query("INSERT INTO log (ts, coll, id, rev, op, idem) VALUES (?1, 'endpoint', ?2, ?3, 'del', NULL)")
-          .run(now, row.id, row.rev + 1);
+        this.db.query(SPINE_DELETE_ENDPOINT_SQL).run(row.id);
+        this.db.query(SPINE_INSERT_LOG_GC_SQL).run(now, row.id, row.rev + 1);
         lastSeq = this.db.query<{ seq: number }>(SPINE_LAST_INSERT_ROWID_SQL).get()?.seq ?? lastSeq;
         deletedIds.push(row.id);
       }
@@ -582,9 +704,9 @@ export class SpineWriter {
       const head = readSpineHead(this.db);
       const effective = Math.min(beforeSeq, head.seq);
       deleted = this.db.query<{ count: number }>(SPINE_COMPACT_LOG_COUNT_SQL).get(effective)?.count ?? 0;
-      if (deleted > 0) this.db.query("DELETE FROM log WHERE seq < ?1").run(effective);
+      if (deleted > 0) this.db.query(SPINE_COMPACT_LOG_DELETE_SQL).run(effective);
       minRetainedSeq = Math.max(head.minSeq, effective);
-      this.db.query("UPDATE store_meta SET min_retained_seq = ?1 WHERE singleton = 1").run(minRetainedSeq);
+      this.db.query(SPINE_UPDATE_MIN_RETAINED_SEQ_SQL).run(minRetainedSeq);
     });
     return { deleted, minRetainedSeq };
   }
@@ -736,16 +858,14 @@ export class SpineWriter {
     }
 
     const nextRev = currentRev + 1;
-    this.db.query("INSERT INTO log (ts, coll, id, rev, op, idem) VALUES (?1, ?2, ?3, ?4, ?5, ?6)")
-      .run(now, coll, id, nextRev, logOp, scopedIdem);
+    this.db.query(SPINE_INSERT_LOG_CMD_SQL).run(now, coll, id, nextRev, logOp, scopedIdem);
     const seq = this.db.query<{ seq: number }>(SPINE_LAST_INSERT_ROWID_SQL).get()!.seq;
 
     const committedRecord = this.applyDomainInTx(cmd, seq, nextRev, now, preparedMessage, plannedDelivery);
     const resultJson = committedRecord ? JSON.stringify(committedRecord) : null;
 
-    this.db.query(
-      "INSERT INTO request_receipt (requester_id, operation, request_id, payload_hash, seq, coll, record_id, rev, result_json, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-    ).run(receiptRequester, cmd.op, idemKey, payloadHash, seq, coll, id, nextRev, resultJson, now);
+    this.db.query(SPINE_INSERT_RECEIPT_SQL)
+      .run(receiptRequester, cmd.op, idemKey, payloadHash, seq, coll, id, nextRev, resultJson, now);
 
     return { seq, storeId: this.storeId, storeEpoch: this.storeEpoch, replayed: false, coll, id, rev: nextRev, record: committedRecord };
   }
@@ -769,7 +889,7 @@ export class SpineWriter {
         });
         return r;
       }
-      case "node.del": this.db.query("DELETE FROM node WHERE id = ?1").run(cmd.id); return null;
+      case "node.del": this.db.query(SPINE_DELETE_NODE_SQL).run(cmd.id); return null;
       case "actor.put": {
         const r = cmd.record;
         this.upsert("actor", ["id"], {
@@ -780,7 +900,7 @@ export class SpineWriter {
         });
         return r;
       }
-      case "actor.del": this.db.query("DELETE FROM actor WHERE id = ?1").run(cmd.id); return null;
+      case "actor.del": this.db.query(SPINE_DELETE_ACTOR_SQL).run(cmd.id); return null;
       case "endpoint.put": {
         const r = cmd.record;
         this.upsert("endpoint", ["id"], {
@@ -790,7 +910,7 @@ export class SpineWriter {
         });
         return r;
       }
-      case "endpoint.del": this.db.query("DELETE FROM endpoint WHERE id = ?1").run(cmd.id); return null;
+      case "endpoint.del": this.db.query(SPINE_DELETE_ENDPOINT_SQL).run(cmd.id); return null;
       case "conversation.put": return this.writeConversationInTx(cmd.record, rev, now);
       case "member.put": {
         const r = cmd.record;
@@ -802,7 +922,7 @@ export class SpineWriter {
         return r;
       }
       case "member.del":
-        this.db.query("DELETE FROM member WHERE conversation_id = ?1 AND actor_id = ?2").run(cmd.conversationId, cmd.actorId);
+        this.db.query(SPINE_DELETE_MEMBER_SQL).run(cmd.conversationId, cmd.actorId);
         return null;
       case "message.post": return this.writeMessageInTx(preparedMessage!, seq, rev, now);
       case "invocation.create": {
@@ -933,14 +1053,12 @@ export class SpineWriter {
 
     if (conv) {
       if (isNew) {
-        this.db.query(
-          "UPDATE conversation SET last_seq = MAX(last_seq, ?2), last_message_id = ?3, last_message_at = MAX(last_message_at, ?4), message_count = message_count + 1, preview_text = ?5, updated_at = ?6 WHERE id = ?1",
-        ).run(rec.conversationId, effectiveSeq, rec.id, rec.createdAt, prepared.previewText, now);
+        this.db.query(SPINE_UPDATE_CONVERSATION_NEW_MSG_SQL)
+          .run(rec.conversationId, effectiveSeq, rec.id, rec.createdAt, prepared.previewText, now);
       } else if (conv.last_message_id === rec.id || conv.last_seq === effectiveSeq) {
         // Refresh latest-message preview atomically when the latest message is updated.
-        this.db.query(
-          "UPDATE conversation SET preview_text = ?2, last_message_at = MAX(last_message_at, ?3), updated_at = ?4 WHERE id = ?1",
-        ).run(rec.conversationId, prepared.previewText, rec.createdAt, now);
+        this.db.query(SPINE_UPDATE_CONVERSATION_PREVIEW_SQL)
+          .run(rec.conversationId, prepared.previewText, rec.createdAt, now);
       }
     }
     return persisted;
@@ -996,16 +1114,16 @@ export class SpineWriter {
 
   private readCurrentRevInTx(coll: SpineCollection, id: string): number {
     if (coll === "member") {
-      const sep = id.indexOf("\u0000");
-      if (sep < 0) return 0;
+      const pair = splitMemberCompositeId(id);
+      if (!pair) return 0;
       const row = this.db.query<{ rev: number }>(SPINE_REV_MEMBER_SQL)
-        .get(id.slice(0, sep), id.slice(sep + 1));
-      return row?.rev ?? 0;
+        .get(pair.conversationId, pair.actorId);
+      if (row) return row.rev;
+      return this.db.query<{ rev: number }>(SPINE_REV_LOG_SQL).get(coll, id)?.rev ?? 0;
     }
-    const row = this.db.query<{ rev: number }>(`SELECT rev FROM ${coll} WHERE id = ?1`).get(id);
+    const row = this.db.query<{ rev: number }>(spineRevByIdSql(coll)).get(id);
     if (row) return row.rev;
-    return this.db.query<{ rev: number }>(SPINE_REV_LOG_SQL)
-      .get(coll, id)?.rev ?? 0;
+    return this.db.query<{ rev: number }>(SPINE_REV_LOG_SQL).get(coll, id)?.rev ?? 0;
   }
 }
 

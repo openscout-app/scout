@@ -594,7 +594,7 @@ export class SpineReaderPool {
       // byte-cap truncation never skips any intermediate seq on the next page.
       const latestByKey = new Map<string, (typeof windowRows)[number]>();
       for (const row of windowRows) {
-        const key = `${row.coll}\u0000${row.id}`;
+        const key = JSON.stringify([row.coll, row.id]);
         latestByKey.delete(key);
         latestByKey.set(key, row);
       }
@@ -662,15 +662,25 @@ export class SpineReaderPool {
     return this.blobs.readUtf8(sha256);
   }
 
-  explainQueryPlan(sql: string, params: readonly (string | number)[] = []): SpineExplainRow[] {
-    return this.pickReader().query<SpineExplainRow>(`EXPLAIN QUERY PLAN ${sql}`).all(...params);
+  explainQueryPlan(sql: string, params: readonly (string | number | null)[] = []): SpineExplainRow[] {
+    const stmt = this.pickReader().query<SpineExplainRow>(`EXPLAIN QUERY PLAN ${sql}`);
+    try {
+      return stmt.all(...params);
+    } finally {
+      (stmt as { finalize?: () => void }).finalize?.();
+    }
   }
 
-  explainVdbe(sql: string, params: readonly (string | number)[] = []): SpineVdbeRow[] {
-    return this.pickReader().query<SpineVdbeRow>(`EXPLAIN ${sql}`).all(...params);
+  explainVdbe(sql: string, params: readonly (string | number | null)[] = []): SpineVdbeRow[] {
+    const stmt = this.pickReader().query<SpineVdbeRow>(`EXPLAIN ${sql}`);
+    try {
+      return stmt.all(...params);
+    } finally {
+      (stmt as { finalize?: () => void }).finalize?.();
+    }
   }
 
-  auditQuery(sql: string, params: readonly (string | number)[] = []): ExplainAuditFinding {
+  auditQuery(sql: string, params: readonly (string | number | null)[] = []): ExplainAuditFinding {
     return auditExplainPlan(this.explainQueryPlan(sql, params), this.explainVdbe(sql, params));
   }
 

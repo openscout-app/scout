@@ -29,6 +29,8 @@ export function applySpineReaderPragmas(db: ControlPlaneSqliteDatabase): void {
   db.exec(`PRAGMA temp_store = MEMORY;`);
 }
 
+export const SPINE_STORE_META_SQL =
+  "SELECT node_id, store_id, store_epoch, schema_version, min_retained_seq FROM store_meta WHERE singleton = 1";
 export const SPINE_HEAD_LOG_SQL = "SELECT seq FROM log WHERE seq >= 0 ORDER BY seq DESC LIMIT 1";
 
 export const SPINE_SCHEMA_DDL = `
@@ -328,9 +330,7 @@ export function initializeSpineSchema(
 ): SpineHead {
   db.exec(SPINE_SCHEMA_DDL);
 
-  const existing = db.query<StoreMetaRow>(
-    "SELECT node_id, store_id, store_epoch, schema_version, min_retained_seq FROM store_meta WHERE singleton = 1",
-  ).get();
+  const existing = db.query<StoreMetaRow>(SPINE_STORE_META_SQL).get();
 
   if (!existing) {
     const nodeId = options.nodeId?.trim() || `node_${randomUUID()}`;
@@ -345,9 +345,7 @@ export function initializeSpineSchema(
 }
 
 export function readSpineHead(db: ControlPlaneSqliteDatabase): SpineHead {
-  const meta = db.query<StoreMetaRow>(
-    "SELECT node_id, store_id, store_epoch, schema_version, min_retained_seq FROM store_meta WHERE singleton = 1",
-  ).get();
+  const meta = db.query<StoreMetaRow>(SPINE_STORE_META_SQL).get();
   if (!meta) {
     throw new Error("spine store_meta row is missing");
   }

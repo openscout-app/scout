@@ -405,16 +405,30 @@ export class SpineError extends Error {
 }
 
 export function memberCompositeId(conversationId: string, actorId: string): string {
-  return `${conversationId}\u0000${actorId}`;
+  return JSON.stringify([conversationId, actorId]);
 }
 
 export function splitMemberCompositeId(id: string): { conversationId: string; actorId: string } | null {
-  const nullIdx = id.indexOf("\u0000");
-  if (nullIdx > 0 && nullIdx < id.length - 1) {
-    return { conversationId: id.slice(0, nullIdx), actorId: id.slice(nullIdx + 1) };
+  if (id.startsWith("[")) {
+    try {
+      const parsed = JSON.parse(id) as unknown;
+      if (
+        Array.isArray(parsed)
+        && parsed.length === 2
+        && typeof parsed[0] === "string"
+        && typeof parsed[1] === "string"
+        && parsed[0].length > 0
+        && parsed[1].length > 0
+      ) {
+        return { conversationId: parsed[0], actorId: parsed[1] };
+      }
+    } catch {
+      return null;
+    }
+    return null;
   }
   const colonIdx = id.indexOf(":");
-  if (colonIdx > 0 && colonIdx < id.length - 1) {
+  if (colonIdx > 0 && colonIdx < id.length - 1 && id.indexOf(":", colonIdx + 1) < 0) {
     return { conversationId: id.slice(0, colonIdx), actorId: id.slice(colonIdx + 1) };
   }
   return null;
