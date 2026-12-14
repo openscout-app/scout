@@ -153,6 +153,8 @@ export type BrokerCoreServiceDeps = {
    * Without it, lookups read the registry only.
    */
   readConversation?: (id: string) => Promise<ConversationDefinition | undefined>;
+  readMessage?: (id: string) => Promise<MessageRecord | undefined> | MessageRecord | undefined;
+  readMessages?: (query?: ScoutBrokerMessageQuery) => Promise<MessageRecord[]> | MessageRecord[];
   readCapabilities?: (
     query?: ScoutBrokerCapabilitiesQuery,
   ) => Promise<ScoutCapabilityMatrixSnapshot>;
@@ -584,11 +586,14 @@ async function deliveryMatchesAgent(
   delivery: DeliveryIntent,
   snapshot: RuntimeRegistrySnapshot,
   agentId: string,
+  readMessage?: BrokerCoreServiceDeps["readMessage"],
 ): Promise<boolean> {
   if (delivery.targetId === agentId) {
     return true;
   }
-  const message = delivery.messageId ? await readMessageRecord(snapshot.messages, delivery.messageId) : undefined;
+  const message = delivery.messageId
+    ? ((await readMessage?.(delivery.messageId)) ?? await readMessageRecord(snapshot.messages, delivery.messageId))
+    : undefined;
   if (message && messageMentionsAgent(message, agentId)) {
     return true;
   }
@@ -602,9 +607,12 @@ async function deliveryAt(
   delivery: DeliveryIntent,
   snapshot: RuntimeRegistrySnapshot,
   attempts: DeliveryAttempt[],
+  readMessage?: BrokerCoreServiceDeps["readMessage"],
 ): Promise<number> {
   const latestAttempt = attempts.at(-1)?.createdAt;
-  const messageAt = delivery.messageId ? (await readMessageRecord(snapshot.messages, delivery.messageId))?.createdAt : undefined;
+  const messageAt = delivery.messageId
+    ? ((await readMessage?.(delivery.messageId)) ?? await readMessageRecord(snapshot.messages, delivery.messageId))?.createdAt
+    : undefined;
   const invocationAt = delivery.invocationId ? snapshot.invocations[delivery.invocationId]?.createdAt : undefined;
   return latestAttempt ?? messageAt ?? invocationAt ?? metadataNumber(delivery.metadata, "createdAt") ?? 0;
 }
@@ -613,6 +621,7 @@ async function deliveryToFeedItem(
   delivery: DeliveryIntent,
   snapshot: RuntimeRegistrySnapshot,
   attempts: DeliveryAttempt[],
+  readMessage?: BrokerCoreServiceDeps["readMessage"],
 ): Promise<AgentBrokerFeedItem> {
   const invocation = delivery.invocationId
     ? snapshot.invocations[delivery.invocationId]
@@ -621,7 +630,7 @@ async function deliveryToFeedItem(
     id: `delivery:${delivery.id}`,
     kind: "delivery",
     severity: deliverySeverity(delivery.status),
-    at: await deliveryAt(delivery, snapshot, attempts),
+    at: await deliveryAt(delivery, snapshot, attempts, readMessage),
     title: `Delivery ${delivery.status}`,
     summary: compactText(
       metadataString(delivery.metadata, "failureReason")
@@ -775,7 +784,7 @@ async function readAgentBrokerFeed(
     .map(endpointStatus);
   const deliveries: DeliveryIntent[] = [];
   for (const delivery of deps.journal.listDeliveries({ limit: sourceLimit })) {
-    if (await deliveryMatchesAgent(delivery, snapshot, agentId)) deliveries.push(delivery);
+    if (await deliveryMatchesAgent(delivery, snapshot, agentId, deps.readMessage)) deliveries.push(delivery);
   }
   const visibleDeliveries = deliveries
     .filter((delivery) => visibleDeliveryStatus(delivery.status, includeAcknowledged));
@@ -792,12 +801,20 @@ async function readAgentBrokerFeed(
     items.push(invocationToFeedItem(invocation));
   }
 
-  for (const message of await listBrokerMessagesAsync(deps.runtime, {
-    participantId: agentId,
-    inboxOnly: false,
-    since,
-    limit: sourceLimit,
-  })) {
+  const feedMessages = deps.readMessages
+    ? await deps.readMessages({
+        participantId: agentId,
+        inboxOnly: false,
+        since,
+        limit: sourceLimit,
+      })
+    : await listBrokerMessagesAsync(deps.runtime, {
+        participantId: agentId,
+        inboxOnly: false,
+        since,
+        limit: sourceLimit,
+      });
+  for (const message of feedMessages) {
     items.push(messageToFeedItem(message, agentId));
   }
 
@@ -807,7 +824,7 @@ async function readAgentBrokerFeed(
 
   for (const delivery of visibleDeliveries) {
     const attempts = deps.journal.listDeliveryAttempts(delivery.id);
-    items.push(await deliveryToFeedItem(delivery, snapshot, attempts));
+    items.push(await deliveryToFeedItem(delivery, snapshot, attempts, deps.readMessage));
     for (const attempt of attempts) {
       if (attempt.status === "failed" || includeAcknowledged) {
         items.push(deliveryAttemptToFeedItem(delivery, attempt));
@@ -969,7 +986,10 @@ export function createBrokerCoreService(
                 ),
         }
       : {}),
-    readMessages: async (query) => listBrokerMessagesAsync(deps.runtime, query),
+    readMessages: async (query) =>
+      deps.readMessages
+        ? await deps.readMessages(query)
+        : listBrokerMessagesAsync(deps.runtime, query),
     readActivity: async (query) =>
       await listBrokerActivity(
         deps.projection,

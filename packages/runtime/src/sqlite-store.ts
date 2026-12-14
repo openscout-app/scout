@@ -1,6 +1,7 @@
 import { projectFlightRecord } from "@openscout/protocol";
 import { canonicalMessageRecord } from "./message-record-canonical.js";
 import type { BrokerInvocationDispatchJob } from "./broker-dispatch-job.js";
+import type { BrokerJournalEntry } from "./broker-mutations.js";
 import { NATIVE_READ_THREAD_MAX_MESSAGE_BYTES } from "./conversation-thread-artifact.js";
 import { createHash } from "node:crypto";
 import { mkdirSync } from "node:fs";
@@ -1605,6 +1606,145 @@ export class SQLiteControlPlaneStore {
   enableAuxMode(): void {
     if (!this.closed) {
       this.db.exec("PRAGMA foreign_keys = OFF;");
+    }
+  }
+
+  /**
+   * Apply a legacy journal aux entry during one-shot migration without ever
+   * downgrading newer or terminal live rows already present in SQLite.
+   * Returns true if a write occurred, false if skipped because live state was newer/present.
+   */
+  applyMigratedAuxEntry(entry: BrokerJournalEntry): boolean {
+    const TERMINAL_DISPATCH_STATES = new Set(["completed", "failed", "cancelled", "abandoned"]);
+    const TERMINAL_ACTION_STATES = new Set(["completed", "failed", "cancelled"]);
+    switch (entry.kind) {
+      case "binding.upsert": {
+        const existing = queryGet<{ id: string }, [string]>(
+          this.db,
+          "SELECT id FROM bindings WHERE id = ?1",
+          entry.binding.id,
+        );
+        if (existing) return false;
+        this.upsertBinding(entry.binding);
+        return true;
+      }
+      case "collaboration.record": {
+        const existing = queryGet<{ updated_at: number }, [string]>(
+          this.db,
+          "SELECT updated_at FROM collaboration_records WHERE id = ?1",
+          entry.record.id,
+        );
+        if (existing && existing.updated_at >= entry.record.updatedAt) return false;
+        this.recordCollaborationRecord(entry.record);
+        return true;
+      }
+      case "collaboration.event.record": {
+        const existing = queryGet<{ id: string }, [string]>(
+          this.db,
+          "SELECT id FROM collaboration_events WHERE id = ?1",
+          entry.event.id,
+        );
+        if (existing) return false;
+        this.recordCollaborationEvent(entry.event);
+        return true;
+      }
+      case "delivery.attempt.record": {
+        const existing = queryGet<{ id: string }, [string]>(
+          this.db,
+          "SELECT id FROM delivery_attempts WHERE id = ?1",
+          entry.attempt.id,
+        );
+        if (existing) return false;
+        this.recordDeliveryAttempt(entry.attempt);
+        return true;
+      }
+      case "durable.action.record": {
+        const existing = queryGet<{ state: string; updated_at: number }, [string]>(
+          this.db,
+          "SELECT state, updated_at FROM durable_actions WHERE id = ?1",
+          entry.action.id,
+        );
+        if (existing) {
+          if (TERMINAL_ACTION_STATES.has(existing.state) && !TERMINAL_ACTION_STATES.has(entry.action.state)) {
+            return false;
+          }
+          if (existing.updated_at >= entry.action.updatedAt) return false;
+        }
+        this.recordDurableAction(entry.action);
+        return true;
+      }
+      case "durable.action.heartbeat": {
+        const existing = queryGet<{ state: string; lease_generation: number }, [string]>(
+          this.db,
+          "SELECT state, lease_generation FROM durable_actions WHERE id = ?1",
+          entry.input.actionId,
+        );
+        if (existing && (TERMINAL_ACTION_STATES.has(existing.state) || existing.lease_generation > entry.input.generation)) {
+          return false;
+        }
+        this.heartbeatDurableAction(entry.input);
+        return true;
+      }
+      case "durable.attempt.record": {
+        const existing = queryGet<{ id: string }, [string]>(
+          this.db,
+          "SELECT id FROM durable_attempts WHERE id = ?1",
+          entry.attempt.id,
+        );
+        if (existing) return false;
+        this.recordDurableAttempt(entry.attempt);
+        return true;
+      }
+      case "durable.checkpoint.record": {
+        const existing = queryGet<{ name: string }, [string, string]>(
+          this.db,
+          "SELECT name FROM durable_checkpoints WHERE action_id = ?1 AND name = ?2",
+          entry.checkpoint.actionId,
+          entry.checkpoint.name,
+        );
+        if (existing) return false;
+        this.commitDurableCheckpoint(entry.checkpoint);
+        return true;
+      }
+      case "durable.signal.record": {
+        const existing = queryGet<{ name: string }, [string, string]>(
+          this.db,
+          "SELECT name FROM durable_signals WHERE action_id = ?1 AND name = ?2",
+          entry.signal.actionId,
+          entry.signal.name,
+        );
+        if (existing) return false;
+        this.emitDurableSignal(entry.signal);
+        return true;
+      }
+      case "invocation.dispatch_job.record": {
+        const existing = queryGet<{ status: string; updated_at: number }, [string]>(
+          this.db,
+          "SELECT status, updated_at FROM invocation_dispatch_jobs WHERE id = ?1",
+          entry.job.id,
+        );
+        const incomingUpdatedAt = entry.job.updatedAt ?? entry.job.createdAt ?? 0;
+        if (existing) {
+          if (TERMINAL_DISPATCH_STATES.has(existing.status) && !TERMINAL_DISPATCH_STATES.has(entry.job.state)) {
+            return false;
+          }
+          if (existing.updated_at >= incomingUpdatedAt) return false;
+        }
+        this.upsertInvocationDispatchJob(entry.job);
+        return true;
+      }
+      case "scout.dispatch.record": {
+        const existing = queryGet<{ id: string }, [string]>(
+          this.db,
+          "SELECT id FROM scout_dispatches WHERE id = ?1",
+          entry.dispatch.id,
+        );
+        if (existing) return false;
+        this.recordScoutDispatch(entry.dispatch);
+        return true;
+      }
+      default:
+        return false;
     }
   }
 

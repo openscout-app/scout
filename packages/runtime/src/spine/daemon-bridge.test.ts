@@ -5,7 +5,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import type { BrokerJournalEntry } from "../broker-mutations.js";
+import { createInMemoryControlRuntime } from "../broker.js";
+import { BrokerReadCursorStore } from "../broker-read-cursor-store.js";
 import { BrokerStartupTrafficGate } from "../broker-startup-traffic-gate.js";
+import { loadScoutBrokerContext } from "../scout-broker.js";
 import { SpineBrokerStore } from "../spine-broker-store.js";
 import { SQLiteControlPlaneStore } from "../sqlite-store.js";
 import { createSpineClient } from "../../../client/src/index.js";
@@ -430,5 +433,501 @@ describe("Spine daemon bridge (unconditional primary + one-shot migration)", () 
     } finally {
       auxStore.close();
     }
+  });
+
+  test("Finding 1: pre-Wave-3C completed Spine checkpoint still migrates aux entries independently before archiving", async () => {
+    const dir = makeTempDir("scout-spine-aux-checkpoint-");
+    const journalPath = join(dir, "broker-journal.jsonl");
+    const auxStore = new SQLiteControlPlaneStore(join(dir, "control-plane.sqlite"), { auxOnly: true });
+
+    try {
+      const bridge1 = await createSpineDaemonBridge({ controlHome: dir, nodeId: "node_aux", auxStore, endpointGcIntervalMs: 0 });
+      openBridges.push(bridge1);
+      // Simulate pre-Wave-3C checkpoint with status:"complete" but NO auxMigrated:true.
+      bridge1.kernel.writer.commitBatch(
+        [{ op: "node.put", idem: "seed-node", record: { id: "node_aux", meshId: "m1", name: "N", advertiseScope: "local" } }],
+        { journalSyncJson: JSON.stringify({ version: 2, status: "complete", generationId: "gen-pre-w3c" }) },
+      );
+      const seqBefore = bridge1.kernel.reader.head().seq;
+
+      writeFileSync(
+        journalPath,
+        encodeLegacyEntries([
+          {
+            kind: "node.upsert",
+            node: { id: "node_aux", meshId: "m1", name: "Stale Name", advertiseScope: "local" },
+          },
+          {
+            kind: "invocation.dispatch_job.record",
+            job: {
+              id: "job_legacy_1",
+              invocationId: "inv_legacy_1",
+              state: "queued",
+              createdAt: 1000,
+              updatedAt: 1000,
+            } as never,
+          },
+        ]),
+        "utf8",
+      );
+
+      // Without auxStore, aux entries MUST fail closed and leave broker-journal.jsonl intact.
+      expect(() => migrateLegacyJournalOnce({ kernel: bridge1.kernel, journalPath })).toThrow(/auxStore/i);
+      expect(existsSync(journalPath)).toBe(true);
+
+      // With auxStore, ONLY aux entries migrate (Spine seq untouched), checkpoint gets auxMigrated:true, and file archives.
+      const report = migrateLegacyJournalOnce({ kernel: bridge1.kernel, journalPath, auxStore });
+      expect(report.migrated).toBe(true);
+      expect(report.auxEntriesApplied).toBe(1);
+      expect(bridge1.kernel.reader.head().seq).toBe(seqBefore);
+      expect(bridge1.kernel.reader.get("node", "node_aux").record?.name).toBe("N");
+      expect(auxStore.getInvocationDispatchJob("job_legacy_1")?.invocationId).toBe("inv_legacy_1");
+      expect(JSON.parse(bridge1.kernel.writer.getJournalSyncJson() ?? "{}").auxMigrated).toBe(true);
+      expect(existsSync(journalPath)).toBe(false);
+      expect(existsSync(`${journalPath}.migrated`)).toBe(true);
+    } finally {
+      auxStore.close();
+    }
+  });
+
+  test("Finding 2: missing/incomplete checkpoint never downgrades newer or terminal live Spine or aux rows", async () => {
+    const dir = makeTempDir("scout-spine-no-downgrade-");
+    const journalPath = join(dir, "broker-journal.jsonl");
+    const auxStore = new SQLiteControlPlaneStore(join(dir, "control-plane.sqlite"), { auxOnly: true });
+
+    try {
+      const bridge = await createSpineDaemonBridge({ controlHome: dir, nodeId: "node_nd", auxStore, endpointGcIntervalMs: 0 });
+      openBridges.push(bridge);
+
+      // Seed live terminal flight in Spine and live completed dispatch job + newer collaboration record in aux SQLite,
+      // with NO completed journal_sync_json checkpoint.
+      bridge.kernel.writer.commitBatch([
+        {
+          op: "flight.put",
+          idem: "live-flight-complete",
+          record: {
+            id: "flt_live",
+            invocationId: "inv_live",
+            requesterId: "op",
+            targetActorId: "agent_1",
+            state: "completed",
+            startedAt: 1000,
+            completedAt: 5000,
+            output: "final live result",
+          },
+        },
+      ]);
+      auxStore.upsertInvocationDispatchJob({
+        id: "job_live",
+        invocationId: "inv_live",
+        state: "completed",
+        createdAt: 1000,
+        updatedAt: 5000,
+      } as never);
+      auxStore.recordCollaborationRecord({
+        id: "work_live",
+        kind: "work_item",
+        title: "Newer live title",
+        state: "done",
+        acceptanceState: "accepted",
+        createdById: "op",
+        createdAt: 1000,
+        updatedAt: 5000,
+      });
+
+      writeFileSync(
+        journalPath,
+        encodeLegacyEntries([
+          {
+            kind: "flight.record",
+            flight: {
+              id: "flt_live",
+              invocationId: "inv_live",
+              requesterId: "op",
+              targetAgentId: "agent_1",
+              state: "running",
+              startedAt: 1000,
+            },
+          },
+          {
+            kind: "invocation.dispatch_job.record",
+            job: {
+              id: "job_live",
+              invocationId: "inv_live",
+              state: "queued",
+              createdAt: 1000,
+              updatedAt: 1000,
+            } as never,
+          },
+          {
+            kind: "collaboration.record",
+            record: {
+              id: "work_live",
+              kind: "work_item",
+              title: "Stale journal title",
+              state: "open",
+              acceptanceState: "none",
+              createdById: "op",
+              createdAt: 1000,
+              updatedAt: 1000,
+            },
+          },
+          {
+            kind: "collaboration.record",
+            record: {
+              id: "work_missing",
+              kind: "work_item",
+              title: "Backfilled missing item",
+              state: "open",
+              acceptanceState: "none",
+              createdById: "op",
+              createdAt: 1200,
+              updatedAt: 1200,
+            },
+          },
+        ]),
+        "utf8",
+      );
+
+      const report = migrateLegacyJournalOnce({ kernel: bridge.kernel, journalPath, auxStore });
+      expect(report.migrated).toBe(true);
+      expect(bridge.kernel.reader.get("flight", "flt_live").record?.state).toBe("completed");
+      expect(auxStore.getInvocationDispatchJob("job_live")?.state).toBe("completed");
+      expect(auxStore.getCollaborationRecord("work_live")?.title).toBe("Newer live title");
+      expect(auxStore.getCollaborationRecord("work_missing")?.title).toBe("Backfilled missing item");
+    } finally {
+      auxStore.close();
+    }
+  });
+
+  test("Finding 3: migration fails closed on persistence/translation errors without sealing checkpoint or archiving journal", async () => {
+    const dir = makeTempDir("scout-spine-fail-closed-");
+    const journalPath = join(dir, "broker-journal.jsonl");
+    const auxStore = new SQLiteControlPlaneStore(join(dir, "control-plane.sqlite"), { auxOnly: true });
+
+    try {
+      const bridge = await createSpineDaemonBridge({ controlHome: dir, nodeId: "node_fc", auxStore, endpointGcIntervalMs: 0 });
+      openBridges.push(bridge);
+
+      // Invalid Spine entry (empty conversation id triggers SpineError during translation/commit).
+      writeFileSync(
+        journalPath,
+        `${JSON.stringify({
+          kind: "conversation.upsert",
+          conversation: {
+            id: "",
+            kind: "channel",
+            title: "Broken",
+            visibility: "workspace",
+            shareMode: "local",
+            authorityNodeId: "node_fc",
+            participantIds: [],
+          },
+        })}\n`,
+        "utf8",
+      );
+
+      expect(() => migrateLegacyJournalOnce({ kernel: bridge.kernel, journalPath, auxStore })).toThrow();
+      expect(bridge.kernel.writer.getJournalSyncJson()).toBeNull();
+      expect(existsSync(journalPath)).toBe(true);
+      expect(existsSync(`${journalPath}.migrated`)).toBe(false);
+    } finally {
+      auxStore.close();
+    }
+  });
+
+  test("Finding 4: durable messages and read cursors remain visible after full restart with zero historical messages in RAM", async () => {
+    const dir = makeTempDir("scout-spine-restart-visibility-");
+    const auxPath = join(dir, "control-plane.sqlite");
+
+    // Boot 1: write conversation, durable message, and read cursor + attention preferences.
+    {
+      const aux1 = new SQLiteControlPlaneStore(auxPath, { auxOnly: true });
+      const bridge1 = await createSpineDaemonBridge({ controlHome: dir, nodeId: "node_rv", auxStore: aux1, endpointGcIntervalMs: 0 });
+      try {
+        const store1 = new SpineBrokerStore({ kernel: bridge1.kernel, aux: aux1 });
+        await store1.commitEntries([
+          { kind: "actor.upsert", actor: { id: "op", kind: "person", displayName: "Op", handle: "op", createdAt: 1000 } },
+          {
+            kind: "conversation.upsert",
+            conversation: {
+              id: "conv_rv",
+              kind: "direct",
+              title: "Restart Room",
+              visibility: "private",
+              shareMode: "local",
+              authorityNodeId: "node_rv",
+              participantIds: ["op"],
+              createdAt: 1000,
+            },
+          },
+          {
+            kind: "message.record",
+            message: {
+              id: "msg_rv_1",
+              conversationId: "conv_rv",
+              actorId: "op",
+              originNodeId: "node_rv",
+              class: "agent",
+              body: "Persisted before restart",
+              visibility: "private",
+              policy: "durable",
+              createdAt: 1500,
+            },
+          },
+          {
+            kind: "conversation.read_cursor.upsert",
+            cursor: {
+              conversationId: "conv_rv",
+              actorId: "op",
+              readerNodeId: "node_rv",
+              lastReadMessageId: "msg_rv_1",
+              lastReadSeq: 3,
+              lastReadAt: 1600,
+              updatedAt: 1600,
+              metadata: { chatAttention: { muted: true } },
+            },
+          },
+        ]);
+      } finally {
+        bridge1.close();
+        aux1.close();
+      }
+    }
+
+    // Boot 2: fresh Spine + runtime hydrated from working snapshot (zero messages in RAM).
+    const aux2 = new SQLiteControlPlaneStore(auxPath, { auxOnly: true });
+    const bridge2 = await createSpineDaemonBridge({ controlHome: dir, nodeId: "node_rv", auxStore: aux2, endpointGcIntervalMs: 0 });
+    openBridges.push(bridge2);
+    try {
+      const store2 = new SpineBrokerStore({ kernel: bridge2.kernel, aux: aux2 });
+      const working = store2.hydrateWorkingSnapshot();
+      expect(Object.keys(working.messages)).toEqual([]);
+      expect(working.readCursors["conv_rv\u0000op"]?.lastReadMessageId).toBe("msg_rv_1");
+
+      // Durable messages remain visible across all listMessages query shapes.
+      expect(store2.listMessages({ conversationId: "conv_rv" }, working.conversations).map((m) => m.id)).toEqual(["msg_rv_1"]);
+      expect(store2.listMessages({ participantId: "op" }, working.conversations).map((m) => m.id)).toEqual(["msg_rv_1"]);
+      expect(store2.listMessages({}, working.conversations).map((m) => m.id)).toEqual(["msg_rv_1"]);
+
+      // BrokerReadCursorStore sees pre-restart read cursor AND latest durable message after restart.
+      const runtime2 = createInMemoryControlRuntime(working, { localNodeId: "node_rv" });
+      const cursorStore = new BrokerReadCursorStore({
+        runtime: runtime2,
+        projection: { latestThreadSeq: async () => 3 },
+        durableStore: store2,
+        operatorActorId: "op",
+        nodeId: "node_rv",
+        ensureActor: async () => {},
+        readMessage: async (id) => store2.getMessage(id),
+        readConversation: async (id) => store2.getConversation(id),
+        readLatestMessage: (cid) => store2.latestMessageForConversation(cid),
+        readCursorFromStore: (cid, aid) => store2.getReadCursor(cid, aid),
+        listCursorsFromStore: (cid) => store2.listReadCursorsForConversation(cid),
+        journal: store2,
+        updateDeliveryStatusIf: async () => false,
+      });
+
+      const listed = cursorStore.listForConversation("conv_rv");
+      expect(listed).toHaveLength(1);
+      expect(listed[0]?.lastReadMessageId).toBe("msg_rv_1");
+      expect(listed[0]?.metadata?.chatAttention).toEqual({ muted: true });
+
+      const resolved = await cursorStore.resolve("conv_rv", { actorId: "op" });
+      expect(resolved.lastReadMessageId).toBe("msg_rv_1");
+      expect(resolved.lastReadSeq).toBe(3);
+    } finally {
+      aux2.close();
+    }
+  });
+
+  test("Finding 5: recovery paginates past >256 KiB records and >200 flights and matches canonical workPromotion & taskFollowup contracts", async () => {
+    const dir = makeTempDir("scout-spine-recovery-");
+    const bridge = await createSpineDaemonBridge({ controlHome: dir, nodeId: "node_rec", endpointGcIntervalMs: 0 });
+    openBridges.push(bridge);
+    const store = new SpineBrokerStore({ kernel: bridge.kernel, aux: null });
+
+    // Seed 205 completed flights: #0 is >270 KiB (exceeding public 256 KiB wire cap!) and #204 carries canonical workPromotion.status === "pending".
+    const flightEntries: BrokerJournalEntry[] = [];
+    for (let i = 0; i < 205; i += 1) {
+      flightEntries.push({
+        kind: "flight.record",
+        flight: {
+          id: `flt_${String(i).padStart(4, "0")}`,
+          invocationId: `inv_${i}`,
+          requesterId: "op",
+          targetAgentId: "agent_1",
+          state: "completed",
+          startedAt: 1000 + i,
+          completedAt: 2000 + i,
+          output: i === 0 ? "X".repeat(270 * 1024) : "ok",
+          ...(i === 204
+            ? {
+                metadata: {
+                  workPromotion: {
+                    version: 1,
+                    status: "pending",
+                    workId: "work_204",
+                    invocationId: "inv_204",
+                    flightId: "flt_0204",
+                    flightState: "completed",
+                    eventId: "evt_204",
+                    expectedRecordHash: null,
+                    at: 2204,
+                  },
+                },
+              }
+            : {}),
+        },
+      });
+    }
+    await store.commitEntries(flightEntries);
+
+    const pendingPromotions = store.listPendingWorkPromotionFlights();
+    expect(pendingPromotions.map((f) => f.id)).toEqual(["flt_0204"]);
+
+    // Canonical queued taskFollowup contract (metadata.taskFollowup.invocationId + audience.delivery === "none").
+    await store.commitEntries([
+      {
+        kind: "conversation.upsert",
+        conversation: {
+          id: "conv_fu",
+          kind: "direct",
+          title: "Followup",
+          visibility: "private",
+          shareMode: "local",
+          authorityNodeId: "node_rec",
+          participantIds: ["op", "agent_1"],
+        },
+      },
+      {
+        kind: "invocation.record",
+        invocation: {
+          id: "inv_fu",
+          requesterId: "op",
+          requesterNodeId: "node_rec",
+          targetAgentId: "agent_1",
+          action: "consult",
+          task: "Do work",
+          conversationId: "conv_fu",
+          createdAt: 1000,
+        },
+      },
+      {
+        kind: "flight.record",
+        flight: {
+          id: "flt_fu",
+          invocationId: "inv_fu",
+          requesterId: "op",
+          targetAgentId: "agent_1",
+          state: "queued",
+          startedAt: 1000,
+        },
+      },
+      {
+        kind: "message.record",
+        message: {
+          id: "msg_fu_1",
+          conversationId: "conv_fu",
+          actorId: "op",
+          originNodeId: "node_rec",
+          class: "status",
+          body: "Extra context while queued",
+          audience: { delivery: "none" },
+          visibility: "private",
+          policy: "durable",
+          createdAt: 1100,
+          metadata: {
+            source: "scout-task-followup",
+            taskFollowup: { invocationId: "inv_fu", cancel: false },
+          },
+        },
+      },
+    ]);
+
+    expect((await store.pendingTaskFollowups("inv_fu")).map((m) => m.id)).toEqual(["msg_fu_1"]);
+
+    // Once the current flight is terminal, pendingTaskFollowups returns [].
+    await store.commitEntries({
+      kind: "flight.record",
+      flight: {
+        id: "flt_fu",
+        invocationId: "inv_fu",
+        requesterId: "op",
+        targetAgentId: "agent_1",
+        state: "completed",
+        startedAt: 1000,
+        completedAt: 1500,
+      },
+    });
+    expect(await store.pendingTaskFollowups("inv_fu")).toEqual([]);
+  });
+
+  test("Finding 6: loadScoutBrokerContext reads via Spine endpoints with zero /v1/snapshot calls", async () => {
+    const dir = makeTempDir("scout-spine-broker-ctx-");
+    const bridge = await createSpineDaemonBridge({ controlHome: dir, nodeId: "node_ctx", endpointGcIntervalMs: 0 });
+    openBridges.push(bridge);
+    const store = new SpineBrokerStore({ kernel: bridge.kernel, aux: null });
+    await store.commitEntries([
+      { kind: "actor.upsert", actor: { id: "op", kind: "person", displayName: "Operator", handle: "op", createdAt: 1000 } },
+      {
+        kind: "agent.upsert",
+        agent: {
+          id: "agent_ctx",
+          kind: "agent",
+          definitionId: "def_ctx",
+          displayName: "Agent Ctx",
+          handle: "agent-ctx",
+          agentClass: "general",
+          capabilities: ["chat"],
+          wakePolicy: "manual",
+          homeNodeId: "node_ctx",
+          authorityNodeId: "node_ctx",
+          advertiseScope: "local",
+        },
+      },
+      {
+        kind: "conversation.upsert",
+        conversation: {
+          id: "conv_ctx",
+          kind: "channel",
+          title: "Ctx",
+          visibility: "workspace",
+          shareMode: "local",
+          authorityNodeId: "node_ctx",
+          participantIds: ["op", "agent_ctx"],
+        },
+      },
+      {
+        kind: "message.record",
+        message: {
+          id: "msg_ctx_1",
+          conversationId: "conv_ctx",
+          actorId: "op",
+          originNodeId: "node_ctx",
+          class: "agent",
+          body: "hello ctx",
+          visibility: "workspace",
+          policy: "durable",
+          createdAt: 1050,
+        },
+      },
+    ]);
+
+    const { baseUrl, fallbackHits } = await mountOnNodeHttp(bridge, (pathname) => {
+      if (pathname === "/health") return { status: 200, body: { ok: true } };
+      if (pathname === "/v1/node") return { status: 200, body: { id: "node_ctx" } };
+      if (pathname === "/v1/messages") return { status: 200, body: store.listMessages({}) };
+      if (pathname === "/v1/snapshot") return { status: 404, body: { error: "retired" } };
+      return { status: 404, body: { error: "not_found" } };
+    });
+
+    const ctx = await loadScoutBrokerContext(baseUrl);
+    expect(ctx).not.toBeNull();
+    expect(ctx!.node.id).toBe("node_ctx");
+    expect(ctx!.snapshot.agents.agent_ctx?.displayName).toBe("Agent Ctx");
+    expect(ctx!.snapshot.conversations.conv_ctx?.title).toBe("Ctx");
+    expect(ctx!.snapshot.messages.msg_ctx_1?.body).toBe("hello ctx");
+    expect(fallbackHits.some((h) => h.includes("/v1/snapshot"))).toBe(false);
   });
 });

@@ -61,6 +61,12 @@ export type BrokerReadCursorStoreOptions = {
    * from the journal and does not hold every older conversation; SQLite does.
    */
   readConversation: (conversationId: string) => Promise<ConversationDefinition | undefined>;
+  /** Direct indexed read of latest message in a conversation (used when RAM omits history). */
+  readLatestMessage?: (conversationId: string) => Promise<MessageRecord | undefined> | MessageRecord | undefined;
+  /** Direct indexed read of a durable read cursor (used when conversation is beyond RAM working set). */
+  readCursorFromStore?: (conversationId: string, actorId: string) => ConversationReadCursor | undefined;
+  /** Direct indexed list of durable read cursors for a conversation. */
+  listCursorsFromStore?: (conversationId: string) => ConversationReadCursor[];
   journal: { visitDeliveries(visitor: (delivery: DeliveryIntent) => void | Promise<void>, options?: { activeOnly?: boolean }): Promise<void> };
   updateDeliveryStatusIf: (
     input: DeliveryStatusUpdateInput,
@@ -93,9 +99,18 @@ export class BrokerReadCursorStore {
   constructor(private readonly options: BrokerReadCursorStoreOptions) {}
 
   readonly listForConversation = (conversationId: string): ConversationReadCursor[] => {
-    return Object.values(this.options.runtime.snapshot().readCursors)
-      .filter((cursor) => cursor.conversationId === conversationId)
-      .sort((left, right) => right.updatedAt - left.updatedAt);
+    const byActor = new Map<string, ConversationReadCursor>();
+    for (const cursor of this.options.listCursorsFromStore?.(conversationId) ?? []) {
+      byActor.set(cursor.actorId, cursor);
+    }
+    for (const cursor of Object.values(this.options.runtime.snapshot().readCursors)) {
+      if (cursor.conversationId !== conversationId) continue;
+      const existing = byActor.get(cursor.actorId);
+      if (!existing || cursor.updatedAt >= existing.updatedAt) {
+        byActor.set(cursor.actorId, cursor);
+      }
+    }
+    return [...byActor.values()].sort((left, right) => right.updatedAt - left.updatedAt);
   };
 
   readonly resolve = async (
@@ -128,7 +143,7 @@ export class BrokerReadCursorStore {
     let lastReadAt = finitePositiveNumber(input.lastReadAt) ?? Date.now();
     let lastReadMessageId = lastReadMessage?.id;
 
-    const current = this.options.runtime.readCursor(conversationId, actorId);
+    const current = this.currentCursor(conversationId, actorId);
     if (current) {
       if (await this.isBehind({ lastReadSeq, lastReadMessageId }, current)) {
         lastReadMessageId = current.lastReadMessageId;
@@ -161,7 +176,7 @@ export class BrokerReadCursorStore {
     await this.options.durableStore.runWrite(async () => {
       // Resolution happens before the write queue. Another device can advance
       // the cursor in between; re-check inside the canonical writer's lock.
-      const current = this.options.runtime.readCursor(cursor.conversationId, cursor.actorId);
+      const current = this.currentCursor(cursor.conversationId, cursor.actorId);
       if (current && await this.isBehind(cursor, current)) return;
       // A preference write may have happened after read-position resolution.
       // Read acknowledgements never own or replace personal attention settings.
@@ -185,7 +200,7 @@ export class BrokerReadCursorStore {
     applyChatAttentionPreferenceChange(undefined, change);
     await this.options.ensureActor(actorId);
     return this.options.durableStore.runWrite(async () => {
-      const current = this.options.runtime.readCursor(conversationId, actorId);
+      const current = this.currentCursor(conversationId, actorId);
       const preferences = applyChatAttentionPreferenceChange(current?.metadata?.chatAttention, change);
       const cursor: ConversationReadCursor = {
         ...(current ?? { conversationId, actorId, lastReadAt: 0 }),
@@ -236,7 +251,19 @@ export class BrokerReadCursorStore {
     return acknowledged;
   };
 
+  private currentCursor(conversationId: string, actorId: string): ConversationReadCursor | undefined {
+    const fromRuntime = this.options.runtime.readCursor(conversationId, actorId);
+    const fromStore = this.options.readCursorFromStore?.(conversationId, actorId);
+    if (!fromRuntime) return fromStore;
+    if (!fromStore) return fromRuntime;
+    return fromStore.updatedAt > fromRuntime.updatedAt ? fromStore : fromRuntime;
+  }
+
   private async latestMessageForConversation(conversationId: string): Promise<MessageRecord | undefined> {
+    if (this.options.readLatestMessage) {
+      const fromStore = await this.options.readLatestMessage(conversationId);
+      if (fromStore) return fromStore;
+    }
     return (await selectMessageRecordsAsync(this.options.runtime.snapshot().messages ?? {}, 1,
       (left, right) => right.createdAt - left.createdAt,
       (message) => message.conversationId === conversationId,{selection:{conversationIds:[conversationId],newestFirst:true}}))[0];

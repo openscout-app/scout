@@ -1,4 +1,4 @@
-import { createHash, randomBytes } from "node:crypto";
+import { createHash } from "node:crypto";
 import { closeSync, existsSync, lstatSync, readSync, renameSync } from "node:fs";
 import { performance } from "node:perf_hooks";
 
@@ -6,6 +6,7 @@ import type { BrokerJournalEntry } from "../broker-mutations.js";
 import type { SQLiteControlPlaneStore } from "../sqlite-store.js";
 import type { SpineKernel } from "./index.js";
 import { assertSafeJournalPath, openRegularFileNoFollow } from "./path-safety.js";
+import { memberCompositeId } from "./types.js";
 
 export const LEGACY_JOURNAL_BATCH_KIND = "journal.batch.v1";
 export const LEGACY_JOURNAL_GENERATION_KIND = "journal.generation.v1";
@@ -189,26 +190,159 @@ function renameMigratedJournal(journalPath: string): string | null {
   try {
     renameSync(journalPath, target);
     return target;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code === "ENOENT") {
+      return null;
+    }
+    throw error;
+  }
+}
+
+type ParsedMigrationCheckpoint = {
+  raw: Record<string, unknown>;
+  coreComplete: boolean;
+  auxMigrated: boolean;
+  generationId: string | null;
+};
+
+function parseMigrationCheckpoint(raw: string | null): ParsedMigrationCheckpoint | null {
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+    return {
+      raw: parsed,
+      coreComplete: parsed.status === "complete",
+      auxMigrated: parsed.auxMigrated === true,
+      generationId: typeof parsed.generationId === "string" && parsed.generationId.trim() ? parsed.generationId.trim() : null,
+    };
   } catch {
     return null;
   }
 }
 
-function isAlreadyCompletedCheckpoint(raw: string | null): boolean {
-  if (!raw) return false;
-  try {
-    const parsed = JSON.parse(raw) as { status?: unknown };
-    return parsed?.status === "complete";
-  } catch {
-    return false;
+function deriveDeterministicJournalId(fd: number): string {
+  const probe = Buffer.allocUnsafe(64 * 1024);
+  const bytesRead = readSync(fd, probe, 0, probe.length, 0);
+  const headSlice = probe.subarray(0, Math.max(0, bytesRead));
+  // Prefer an explicit journal.generation.v1 header when present on line 1.
+  const nl = headSlice.indexOf(0x0a);
+  const firstLine = (nl === -1 ? headSlice : headSlice.subarray(0, nl)).toString("utf8").trim();
+  if (firstLine) {
+    try {
+      const parsed = JSON.parse(firstLine) as { kind?: unknown; generationId?: unknown };
+      if (parsed?.kind === LEGACY_JOURNAL_GENERATION_KIND && typeof parsed.generationId === "string" && parsed.generationId.trim()) {
+        return parsed.generationId.trim();
+      }
+    } catch {
+      // Fall back to deterministic content hash below.
+    }
+  }
+  return createHash("sha256").update(headSlice).digest("hex").slice(0, 32);
+}
+
+const TERMINAL_SPINE_FLIGHT_STATES = new Set(["completed", "failed", "cancelled"]);
+const TERMINAL_SPINE_DELIVERY_STATUSES = new Set(["delivered", "failed", "cancelled", "dead_letter", "acked"]);
+
+function numericField(record: Record<string, unknown> | null, key: string): number {
+  const value = record?.[key];
+  return typeof value === "number" && Number.isFinite(value) ? value : 0;
+}
+
+/**
+ * When migrating into a pre-populated Spine DB without a completed checkpoint,
+ * never allow an older journal record to overwrite newer or terminal live state.
+ */
+function shouldSkipCoreEntryOverExistingSpine(
+  kernel: SpineKernel,
+  entry: BrokerJournalEntry,
+): boolean {
+  switch (entry.kind) {
+    case "node.upsert": {
+      const existing = kernel.reader.get("node", entry.node.id).record;
+      if (!existing) return false;
+      const incomingAt = Math.max(entry.node.lastSeenAt ?? 0, entry.node.registeredAt ?? 0);
+      const existingAt = Math.max(numericField(existing, "lastSeenAt"), numericField(existing, "registeredAt"), numericField(existing, "updatedAt"));
+      return existingAt > 0 && existingAt >= incomingAt;
+    }
+    case "actor.upsert": {
+      const existing = kernel.reader.get("actor", entry.actor.id).record;
+      if (!existing) return false;
+      const incomingAt = entry.actor.createdAt ?? 0;
+      const existingAt = Math.max(numericField(existing, "updatedAt"), numericField(existing, "createdAt"));
+      return existingAt > 0 && existingAt >= incomingAt;
+    }
+    case "agent.upsert": {
+      const existing = kernel.reader.get("actor", entry.agent.id).record;
+      if (!existing) return false;
+      const incomingAt = entry.agent.createdAt ?? 0;
+      const existingAt = Math.max(numericField(existing, "updatedAt"), numericField(existing, "createdAt"));
+      return existingAt > 0 && existingAt >= incomingAt;
+    }
+    case "agent.endpoint.upsert": {
+      const existing = kernel.reader.get("endpoint", entry.endpoint.id).record;
+      if (!existing) return false;
+      const incomingAt = typeof entry.endpoint.metadata?.leaseUntil === "number" ? entry.endpoint.metadata.leaseUntil : 0;
+      const existingAt = Math.max(numericField(existing, "leaseUntil"), numericField(existing, "updatedAt"));
+      return existingAt > 0 && existingAt >= incomingAt;
+    }
+    case "conversation.upsert": {
+      const existing = kernel.reader.get("conversation", entry.conversation.id).record;
+      if (!existing) return false;
+      const incomingAt = entry.conversation.createdAt ?? 0;
+      const existingAt = Math.max(numericField(existing, "updatedAt"), numericField(existing, "createdAt"));
+      return existingAt > 0 && existingAt >= incomingAt;
+    }
+    case "conversation.read_cursor.upsert": {
+      const existing = kernel.reader.get("member", memberCompositeId(entry.cursor.conversationId, entry.cursor.actorId)).record;
+      if (!existing) return false;
+      const existingReadSeq = numericField(existing, "readSeq");
+      const incomingReadSeq = entry.cursor.lastReadSeq ?? 0;
+      if (existingReadSeq > incomingReadSeq) return true;
+      const existingAt = Math.max(numericField(existing, "lastReadAt"), numericField(existing, "updatedAt"));
+      const incomingAt = Math.max(entry.cursor.lastReadAt ?? 0, entry.cursor.updatedAt ?? 0);
+      return existingAt > 0 && existingAt >= incomingAt;
+    }
+    case "message.record":
+      return kernel.reader.get("message", entry.message.id).record !== null;
+    case "invocation.record":
+      return kernel.reader.get("invocation", entry.invocation.id).record !== null;
+    case "flight.record": {
+      const existing = kernel.reader.get("flight", entry.flight.id).record;
+      if (!existing) return false;
+      const existingState = typeof existing.state === "string" ? existing.state : "";
+      if (TERMINAL_SPINE_FLIGHT_STATES.has(existingState) && !TERMINAL_SPINE_FLIGHT_STATES.has(entry.flight.state)) {
+        return true;
+      }
+      const existingAt = Math.max(numericField(existing, "completedAt"), numericField(existing, "startedAt"), numericField(existing, "updatedAt"));
+      const incomingAt = Math.max(entry.flight.completedAt ?? 0, entry.flight.startedAt ?? 0);
+      return existingAt > 0 && existingAt >= incomingAt;
+    }
+    case "delivery.status.update": {
+      const existing = kernel.reader.get("delivery", entry.deliveryId).record;
+      if (!existing) return false;
+      const existingStatus = typeof existing.status === "string" ? existing.status : "";
+      return TERMINAL_SPINE_DELIVERY_STATUSES.has(existingStatus) && !TERMINAL_SPINE_DELIVERY_STATUSES.has(entry.status);
+    }
+    case "deliveries.record": {
+      return entry.deliveries.every((del) => {
+        const existing = kernel.reader.get("delivery", del.id).record;
+        if (!existing) return false;
+        const existingStatus = typeof existing.status === "string" ? existing.status : "";
+        return TERMINAL_SPINE_DELIVERY_STATUSES.has(existingStatus) || existingStatus === del.status;
+      });
+    }
+    default:
+      return false;
   }
 }
 
 /**
  * One-shot streaming migration from legacy `broker-journal.jsonl` into
  * `spine.sqlite` (core entities) and `control-plane.sqlite` (aux tables).
- * Seals the Spine migration checkpoint and renames `broker-journal.jsonl` to
- * `broker-journal.jsonl.migrated` so subsequent boots take 0 ms.
+ * Tracks core and aux completion independently, fails closed on any persistence
+ * error without sealing or archiving, and renames `broker-journal.jsonl` to
+ * `broker-journal.jsonl.migrated` only after both core and aux complete cleanly.
  */
 export function migrateLegacyJournalOnce(input: {
   journalPath: string;
@@ -237,7 +371,11 @@ export function migrateLegacyJournalOnce(input: {
 
   assertSafeJournalPath(journalPath);
 
-  if (isAlreadyCompletedCheckpoint(kernel.writer.getJournalSyncJson())) {
+  const existingCheckpoint = parseMigrationCheckpoint(kernel.writer.getJournalSyncJson());
+  const coreAlreadyComplete = existingCheckpoint?.coreComplete === true;
+  const auxAlreadyComplete = existingCheckpoint?.auxMigrated === true;
+
+  if (coreAlreadyComplete && auxAlreadyComplete) {
     const renamedTo = renameMigratedJournal(journalPath);
     if (renamedTo) {
       log?.(`[openscout-runtime] spine migration already complete; archived legacy journal to ${renamedTo}`);
@@ -255,9 +393,13 @@ export function migrateLegacyJournalOnce(input: {
     };
   }
 
-  const mirror = kernel.createShadowMirror();
-  const generationId = randomBytes(16).toString("hex");
+  const opened = openRegularFileNoFollow(journalPath, "broker journal");
+  const generationId = existingCheckpoint?.generationId ?? deriveDeterministicJournalId(opened.fd);
   const idemPrefix = `legacy_migrate:${generationId}`;
+  const initialHeadSeq = kernel.reader.head().seq;
+  const protectExistingSpineRows = !coreAlreadyComplete && initialHeadSeq > 0;
+  const mirror = coreAlreadyComplete ? null : kernel.createShadowMirror();
+  const resumedCoreWatermark = coreAlreadyComplete ? 0 : (kernel.reader.getShadowWatermark(idemPrefix) ?? 0);
 
   let linesRead = 0;
   let entriesDecoded = 0;
@@ -267,46 +409,84 @@ export function migrateLegacyJournalOnce(input: {
 
   let pendingSpine: BrokerJournalEntry[] = [];
   let pendingAux: BrokerJournalEntry[] = [];
-  let batchStartEntryIndex = 0;
+  let coreEntryCursor = 0;
+  let batchStartEntryIndex = resumedCoreWatermark;
 
   const flushBatch = (): void => {
-    if (pendingSpine.length > 0) {
+    if (!coreAlreadyComplete && mirror && pendingSpine.length > 0) {
+      const spineBatch = pendingSpine;
+      pendingSpine = [];
       const batch = mirror.beginBatch({ idemPrefix, startEntryIndex: batchStartEntryIndex });
-      let appended = 0;
-      for (const entry of pendingSpine) {
-        try {
-          batch.appendFrame([entry]);
-          appended += 1;
-        } catch {
-          malformedLinesSkipped += 1;
+      let appendedInBatch = 0;
+      for (const entry of spineBatch) {
+        if (protectExistingSpineRows && shouldSkipCoreEntryOverExistingSpine(kernel, entry)) {
+          continue;
         }
+        batch.appendFrame([entry]);
+        appendedInBatch += 1;
       }
-      if (appended > 0) {
+      if (appendedInBatch > 0) {
         mirror.commitBatch(batch);
+        batchStartEntryIndex += appendedInBatch;
       }
-      batchStartEntryIndex += appended;
+    } else {
       pendingSpine = [];
     }
-    if (pendingAux.length > 0 && auxStore) {
+
+    if (pendingAux.length > 0) {
+      if (!auxStore) {
+        throw new Error(
+          `Legacy journal contains ${pendingAux.length} auxiliary entries, but no auxStore was provided for migration.`,
+        );
+      }
       const auxBatch = pendingAux;
       pendingAux = [];
       auxStore.enableAuxMode();
       auxStore.runReplayTransaction(() => {
         for (const entry of auxBatch) {
-          try {
-            applyAuxEntryToSqlite(auxStore, entry);
+          if (auxStore.applyMigratedAuxEntry(entry)) {
             auxEntriesApplied += 1;
-          } catch {
-            // Best-effort migration for historical aux rows.
           }
         }
       });
-    } else {
-      pendingAux = [];
     }
   };
 
-  const opened = openRegularFileNoFollow(journalPath, "broker journal");
+  const processDecodedLine = (rawLine: string): void => {
+    linesRead += 1;
+    let entries: BrokerJournalEntry[];
+    try {
+      entries = decodeLegacyJournalLine(rawLine);
+    } catch (error) {
+      // Only genuinely malformed/truncated JSONL syntax lines are skipped;
+      // frame limit or unsupported format errors fail closed.
+      if (error instanceof SyntaxError) {
+        malformedLinesSkipped += 1;
+        return;
+      }
+      throw error;
+    }
+
+    for (const entry of entries) {
+      entriesDecoded += 1;
+      if (isAuxBrokerEntry(entry)) {
+        if (!auxAlreadyComplete) {
+          pendingAux.push(entry);
+        }
+      } else if (!coreAlreadyComplete) {
+        const entryIndex = coreEntryCursor;
+        coreEntryCursor += 1;
+        if (entryIndex >= resumedCoreWatermark) {
+          pendingSpine.push(entry);
+        }
+      }
+    }
+
+    if (pendingSpine.length >= FLUSH_BATCH_ENTRIES || pendingAux.length >= FLUSH_BATCH_ENTRIES) {
+      flushBatch();
+    }
+  };
+
   const chunk = Buffer.allocUnsafe(READ_CHUNK_BYTES);
   let carry = Buffer.alloc(0);
 
@@ -325,43 +505,14 @@ export function migrateLegacyJournalOnce(input: {
         const rawLine = buf.subarray(cursor, nl).toString("utf8").trim();
         cursor = nl + 1;
         if (!rawLine) continue;
-        linesRead += 1;
-        try {
-          const entries = decodeLegacyJournalLine(rawLine);
-          for (const entry of entries) {
-            entriesDecoded += 1;
-            if (isAuxBrokerEntry(entry)) {
-              pendingAux.push(entry);
-            } else {
-              pendingSpine.push(entry);
-            }
-          }
-          if (pendingSpine.length >= FLUSH_BATCH_ENTRIES || pendingAux.length >= FLUSH_BATCH_ENTRIES) {
-            flushBatch();
-          }
-        } catch {
-          malformedLinesSkipped += 1;
-        }
+        processDecodedLine(rawLine);
       }
       carry = cursor < buf.length ? Buffer.from(buf.subarray(cursor)) : Buffer.alloc(0);
     }
     if (carry.length > 0) {
       const trailing = carry.toString("utf8").trim();
       if (trailing) {
-        linesRead += 1;
-        try {
-          const entries = decodeLegacyJournalLine(trailing);
-          for (const entry of entries) {
-            entriesDecoded += 1;
-            if (isAuxBrokerEntry(entry)) {
-              pendingAux.push(entry);
-            } else {
-              pendingSpine.push(entry);
-            }
-          }
-        } catch {
-          malformedLinesSkipped += 1;
-        }
+        processDecodedLine(trailing);
       }
     }
     flushBatch();
@@ -371,14 +522,16 @@ export function migrateLegacyJournalOnce(input: {
 
   const emptySha = createHash("sha256").digest("hex");
   const completeCheckpoint = JSON.stringify({
+    ...(existingCheckpoint?.raw ?? {}),
     version: 2,
     status: "complete",
+    auxMigrated: true,
     generationId,
-    fullBlocks: 0,
-    fullBlocksChainSha256: emptySha,
-    tailSha256: emptySha,
+    fullBlocks: existingCheckpoint?.raw.fullBlocks ?? 0,
+    fullBlocksChainSha256: existingCheckpoint?.raw.fullBlocksChainSha256 ?? emptySha,
+    tailSha256: existingCheckpoint?.raw.tailSha256 ?? emptySha,
     byteOffset: totalBytes,
-    entryIndex: batchStartEntryIndex,
+    entryIndex: coreAlreadyComplete ? (existingCheckpoint?.raw.entryIndex ?? 0) : batchStartEntryIndex,
     linesRead,
     malformedLinesSkipped,
     malformedEntriesSkipped: 0,

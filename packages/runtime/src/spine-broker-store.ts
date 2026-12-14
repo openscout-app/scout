@@ -1,20 +1,25 @@
-import type {
-  AgentEndpoint,
-  CollaborationEvent,
-  CollaborationRecord,
-  ConversationDefinition,
-  DeliveryAttempt,
-  DeliveryIntent,
-  DurableAction,
-  FlightRecord,
-  InvocationRequest,
-  MessageRecord,
-  NodeDefinition,
-  ScoutDispatchRecord,
-  ThreadEventEnvelope,
-  ThreadSnapshot,
+import {
+  conversationNaturalKey,
+  conversationsWithNaturalKey,
+  type AgentEndpoint,
+  type CollaborationEvent,
+  type CollaborationRecord,
+  type ConversationDefinition,
+  type ConversationReadCursor,
+  type DeliveryAttempt,
+  type DeliveryIntent,
+  type DurableAction,
+  type FlightRecord,
+  type InvocationRequest,
+  type MessageRecord,
+  type NodeDefinition,
+  type ScoutDispatchRecord,
+  type ThreadEventEnvelope,
+  type ThreadSnapshot,
 } from "@openscout/protocol";
 
+import type { ScoutBrokerMessageQuery } from "./broker-api.js";
+import { isBrokerRequesterWaitTimeoutStatusMessage } from "./broker-core-message-read-model.js";
 import type { BrokerInvocationDispatchJob } from "./broker-dispatch-job.js";
 import { newestWorkFlight } from "./broker-failed-work.js";
 import { matchesPendingInvocationResultReply, pendingInvocationResultReply } from "./broker-invocation-result-delivery-service.js";
@@ -35,8 +40,8 @@ import {
 import { applyAuxEntryToSqlite, isAuxBrokerEntry } from "./spine/legacy-migrator.js";
 import type { SpineKernel } from "./spine/index.js";
 import {
+  memberCompositeId,
   SPINE_MAX_LIMIT,
-  SPINE_MAX_PAGE_BYTES,
   type SpineCollection,
   type SpineRecordObject,
 } from "./spine/types.js";
@@ -118,6 +123,44 @@ function spineRecordToDelivery(record: SpineRecordObject): DeliveryIntent {
   return record as unknown as DeliveryIntent;
 }
 
+function spineRecordToReadCursor(record: SpineRecordObject): ConversationReadCursor | null {
+  const conversationId = typeof record.conversationId === "string" ? record.conversationId : "";
+  const actorId = typeof record.actorId === "string" ? record.actorId : "";
+  if (!conversationId || !actorId) return null;
+  const readSeq = typeof record.readSeq === "number" && Number.isFinite(record.readSeq) && record.readSeq > 0
+    ? record.readSeq
+    : undefined;
+  const lastReadMessageId = typeof record.lastReadMessageId === "string" && record.lastReadMessageId.trim().length > 0
+    ? record.lastReadMessageId
+    : undefined;
+  const lastReadAt = typeof record.lastReadAt === "number" && Number.isFinite(record.lastReadAt) && record.lastReadAt > 0
+    ? record.lastReadAt
+    : undefined;
+  const metadata = isRecordObject(record.metadata) ? record.metadata : undefined;
+  const hasExplicitCursorOrPrefs =
+    readSeq !== undefined
+    || lastReadMessageId !== undefined
+    || lastReadAt !== undefined
+    || metadata?.chatAttention !== undefined
+    || metadata?.scoutReadBoundary !== undefined;
+  if (!hasExplicitCursorOrPrefs) return null;
+  const updatedAt = typeof record.updatedAt === "number" && Number.isFinite(record.updatedAt) && record.updatedAt > 0
+    ? record.updatedAt
+    : lastReadAt ?? 0;
+  return {
+    conversationId,
+    actorId,
+    ...(typeof record.readerNodeId === "string" && record.readerNodeId.trim()
+      ? { readerNodeId: record.readerNodeId }
+      : {}),
+    ...(lastReadMessageId ? { lastReadMessageId } : {}),
+    ...(readSeq !== undefined ? { lastReadSeq: readSeq } : {}),
+    lastReadAt: lastReadAt ?? 0,
+    updatedAt,
+    ...(metadata ? { metadata } : {}),
+  };
+}
+
 export type SpineBrokerStoreOptions = {
   kernel: SpineKernel;
   aux: SQLiteControlPlaneStore | null;
@@ -161,16 +204,10 @@ export class SpineBrokerStore {
     while (out.length < maxItems) {
       const remaining = maxItems - out.length;
       const limit = Number.isFinite(remaining) ? Math.min(SPINE_MAX_LIMIT, remaining) : SPINE_MAX_LIMIT;
-      let page;
-      try {
-        page = this.options.kernel.reader.list(collection, filter, {
-          limit,
-          before,
-          maxBytes: SPINE_MAX_PAGE_BYTES,
-        });
-      } catch {
-        break;
-      }
+      const page = this.options.kernel.reader.listInternal(collection, filter, {
+        limit,
+        before,
+      });
       if (page.items.length === 0) break;
       out.push(...page.items);
       if (!page.hasMore || !page.nextCursor) break;
@@ -181,8 +218,8 @@ export class SpineBrokerStore {
 
   /**
    * Hydrate only the small live working set needed for fast in-process routing
-   * (nodes, actors/agents, endpoints, bindings, recent conversations, active/recent
-   * flights & invocations, pending deliveries) with ZERO historical messages in RAM.
+   * (nodes, actors/agents, endpoints, bindings, recent conversations + their read cursors,
+   * active/recent flights & invocations) with ZERO historical messages in RAM.
    */
   hydrateWorkingSnapshot(): RuntimeRegistrySnapshot {
     const snapshot = createRuntimeRegistrySnapshot();
@@ -209,7 +246,15 @@ export class SpineBrokerStore {
 
     for (const row of this.listCollectionPages("conversation", {}, MAX_HYDRATED_CONVERSATIONS)) {
       const conv = spineRecordToConversation(row);
-      if (conv.id) snapshot.conversations[conv.id] = conv;
+      if (conv.id) {
+        snapshot.conversations[conv.id] = conv;
+        for (const memberRow of this.listCollectionPages("member", { conversationId: conv.id })) {
+          const cursor = spineRecordToReadCursor(memberRow);
+          if (cursor) {
+            snapshot.readCursors[`${cursor.conversationId}\u0000${cursor.actorId}`] = cursor;
+          }
+        }
+      }
     }
 
     const hydratedInvocationIds = new Set<string>();
@@ -432,12 +477,12 @@ export class SpineBrokerStore {
 
   findDelivery(predicate: (delivery: DeliveryIntent) => boolean): DeliveryIntent | undefined {
     for (const status of PENDING_DELIVERY_STATUSES) {
-      for (const row of this.listCollectionPages("delivery", { status }, 500)) {
+      for (const row of this.listCollectionPages("delivery", { status })) {
         const delivery = spineRecordToDelivery(row);
         if (predicate(delivery)) return delivery;
       }
     }
-    for (const row of this.listCollectionPages("delivery", {}, 500)) {
+    for (const row of this.listCollectionPages("delivery", {})) {
       const delivery = spineRecordToDelivery(row);
       if (predicate(delivery)) return delivery;
     }
@@ -457,7 +502,7 @@ export class SpineBrokerStore {
     if (options.invocationId) filter.invocationId = options.invocationId;
     else if (options.status) filter.status = options.status;
     const needsPostFilter = Boolean(options.transport || (options.invocationId && options.status));
-    const rows = this.listCollectionPages("delivery", filter, needsPostFilter ? 500 : limit);
+    const rows = this.listCollectionPages("delivery", filter, needsPostFilter ? Number.POSITIVE_INFINITY : limit);
     const out: DeliveryIntent[] = [];
     for (const row of rows) {
       const delivery = spineRecordToDelivery(row);
@@ -471,10 +516,17 @@ export class SpineBrokerStore {
 
   async visitDeliveries(
     visitor: (delivery: DeliveryIntent) => boolean | void | Promise<void>,
-    _options?: { activeOnly?: boolean },
+    options?: { activeOnly?: boolean },
   ): Promise<void> {
+    if (options?.activeOnly === false) {
+      for (const row of this.listCollectionPages("delivery", {})) {
+        const result = await visitor(spineRecordToDelivery(row));
+        if (result === false) return;
+      }
+      return;
+    }
     for (const status of PENDING_DELIVERY_STATUSES) {
-      for (const row of this.listCollectionPages("delivery", { status }, 500)) {
+      for (const row of this.listCollectionPages("delivery", { status })) {
         const result = await visitor(spineRecordToDelivery(row));
         if (result === false) return;
       }
@@ -482,10 +534,10 @@ export class SpineBrokerStore {
   }
 
   listPendingPeerForwardDeliveries(options?: { limit?: number }): DeliveryIntent[] {
-    const limit = options?.limit ?? 500;
+    const limit = options?.limit ?? Number.POSITIVE_INFINITY;
     const out: DeliveryIntent[] = [];
     for (const status of ["accepted", "deferred", "pending"] as const) {
-      for (const row of this.listCollectionPages("delivery", { status }, limit)) {
+      for (const row of this.listCollectionPages("delivery", { status })) {
         const delivery = spineRecordToDelivery(row);
         if (delivery.transport === "peer_broker") {
           out.push(delivery);
@@ -497,9 +549,9 @@ export class SpineBrokerStore {
   }
 
   listPendingPeerMirrorDeliveries(options?: { limit?: number }): DeliveryIntent[] {
-    const limit = options?.limit ?? 500;
+    const limit = options?.limit ?? Number.POSITIVE_INFINITY;
     const out: DeliveryIntent[] = [];
-    for (const row of this.listCollectionPages("delivery", { status: "peer_acked" }, limit)) {
+    for (const row of this.listCollectionPages("delivery", { status: "peer_acked" })) {
       const delivery = spineRecordToDelivery(row);
       if (delivery.transport === "peer_broker") {
         out.push(delivery);
@@ -512,9 +564,12 @@ export class SpineBrokerStore {
   listPendingWorkPromotionFlights(): FlightRecord[] {
     const out: FlightRecord[] = [];
     for (const state of ["completed", "failed", "cancelled"] as const) {
-      for (const row of this.listCollectionPages("flight", { state }, 200)) {
+      for (const row of this.listCollectionPages("flight", { state })) {
         const flight = spineRecordToFlight(row);
-        if (flight.metadata?.workPromotionPending === true) {
+        const promotion = isRecordObject(flight.metadata?.workPromotion)
+          ? flight.metadata.workPromotion
+          : undefined;
+        if (promotion?.status === "pending" || flight.metadata?.workPromotionPending === true) {
           out.push(flight);
         }
       }
@@ -525,7 +580,7 @@ export class SpineBrokerStore {
   pendingTerminalReports(): IterableIterator<FlightRecord> {
     const out: FlightRecord[] = [];
     for (const state of ["completed", "failed", "cancelled"] as const) {
-      for (const row of this.listCollectionPages("flight", { state }, 200)) {
+      for (const row of this.listCollectionPages("flight", { state })) {
         const flight = spineRecordToFlight(row);
         const intent = pendingTerminalReport(flight);
         if (intent && matchesPendingTerminalReport(flight, intent)) {
@@ -538,7 +593,7 @@ export class SpineBrokerStore {
 
   pendingInvocationResultFlights(): IterableIterator<FlightRecord> {
     const out: FlightRecord[] = [];
-    for (const row of this.listCollectionPages("flight", { state: "completed" }, 200)) {
+    for (const row of this.listCollectionPages("flight", { state: "completed" })) {
       const flight = spineRecordToFlight(row);
       const intent = pendingInvocationResultReply(flight);
       if (intent && matchesPendingInvocationResultReply(flight, intent)) {
@@ -551,14 +606,143 @@ export class SpineBrokerStore {
   async pendingTaskFollowups(invocationId: string): Promise<MessageRecord[]> {
     const inv = this.getInvocation(invocationId);
     if (!inv?.conversationId) return [];
+    const currentFlight = this.getCurrentFlightForInvocation(invocationId);
+    if (currentFlight && (currentFlight.state === "completed" || currentFlight.state === "failed" || currentFlight.state === "cancelled")) {
+      return [];
+    }
     const out: MessageRecord[] = [];
-    for (const row of this.listCollectionPages("message", { conversationId: inv.conversationId }, 200)) {
+    for (const row of this.listCollectionPages("message", { conversationId: inv.conversationId })) {
       const msg = spineRecordToMessage(row);
-      if (msg.metadata?.taskFollowupFor === invocationId && msg.metadata?.followupDelivered !== true) {
+      const followup = isRecordObject(msg.metadata?.taskFollowup) ? msg.metadata.taskFollowup : undefined;
+      const matchesCanonical = followup?.invocationId === invocationId
+        && !followup.cancel
+        && msg.audience?.delivery === "none";
+      const matchesLegacy = msg.metadata?.taskFollowupFor === invocationId
+        && msg.metadata?.followupDelivered !== true;
+      if (matchesCanonical || matchesLegacy) {
         out.push(msg);
       }
     }
     return out;
+  }
+
+  getReadCursor(conversationId: string, actorId: string): ConversationReadCursor | undefined {
+    const row = this.options.kernel.reader.get("member", memberCompositeId(conversationId, actorId)).record;
+    return row ? (spineRecordToReadCursor(row) ?? undefined) : undefined;
+  }
+
+  listReadCursorsForConversation(conversationId: string): ConversationReadCursor[] {
+    const out: ConversationReadCursor[] = [];
+    for (const row of this.listCollectionPages("member", { conversationId })) {
+      const cursor = spineRecordToReadCursor(row);
+      if (cursor) out.push(cursor);
+    }
+    return out.sort((left, right) => right.updatedAt - left.updatedAt);
+  }
+
+  latestMessageForConversation(conversationId: string): MessageRecord | undefined {
+    const page = this.options.kernel.reader.listInternal("message", { conversationId }, { limit: 1 });
+    return page.items.length > 0 ? spineRecordToMessage(page.items[0]!) : undefined;
+  }
+
+  /**
+   * Direct indexed Spine read path for `GET /v1/messages`, keeping durable
+   * historical messages visible across restarts with zero full-history RAM load.
+   */
+  listMessages(
+    input: ScoutBrokerMessageQuery = {},
+    conversationsById?: Record<string, ConversationDefinition>,
+  ): MessageRecord[] {
+    const limit = typeof input.limit === "number" && Number.isFinite(input.limit) && input.limit > 0
+      ? Math.min(input.limit, 500)
+      : 100;
+    const convCache = new Map<string, ConversationDefinition | undefined>();
+    const loadConversation = (id: string): ConversationDefinition | undefined => {
+      if (convCache.has(id)) return convCache.get(id);
+      const fromMap = conversationsById?.[id];
+      const conv = fromMap ?? this.getConversation(id);
+      convCache.set(id, conv);
+      return conv;
+    };
+
+    const participantId = input.participantId?.trim() || undefined;
+    const since = input.since ?? undefined;
+
+    let conversationIds: string[] | null = null;
+    if (input.conversationId) {
+      const requested = loadConversation(input.conversationId);
+      const naturalKey = requested ? conversationNaturalKey(requested) : null;
+      if (naturalKey && conversationsById) {
+        const matched = conversationsWithNaturalKey(Object.values(conversationsById), naturalKey).map((c) => c.id);
+        conversationIds = matched.length > 0 ? [...new Set(matched)] : [input.conversationId];
+      } else {
+        conversationIds = [input.conversationId];
+      }
+    }
+
+    const matchesParticipant = (message: MessageRecord): boolean => {
+      if (!participantId) return true;
+      const conversation = loadConversation(message.conversationId);
+      const participantConversation = Boolean(conversation?.participantIds.includes(participantId));
+      const directConversation = conversation?.kind === "direct" || conversation?.kind === "group_direct";
+      const authored = message.actorId === participantId;
+      const addressed = Boolean(message.mentions?.some((mention) => mention.actorId === participantId))
+        || Boolean(message.audience?.notify?.includes(participantId))
+        || Boolean(message.audience?.invoke?.includes(participantId))
+        || Boolean(message.audience?.visibleTo?.includes(participantId));
+      if (input.inboxOnly) {
+        return addressed || (participantConversation && directConversation);
+      }
+      return authored || addressed || participantConversation;
+    };
+
+    const byId = new Map<string, MessageRecord>();
+    const collect = (rows: SpineRecordObject[]): void => {
+      for (const row of rows) {
+        const msg = spineRecordToMessage(row);
+        if (byId.has(msg.id)) continue;
+        if (isBrokerRequesterWaitTimeoutStatusMessage(msg)) continue;
+        if (since !== undefined && msg.createdAt < since) continue;
+        if (!matchesParticipant(msg)) continue;
+        byId.set(msg.id, msg);
+      }
+    };
+
+    if (conversationIds) {
+      const perConvBudget = Math.max(limit * 2, limit + 50);
+      for (const convId of conversationIds) {
+        collect(this.listCollectionPages("message", { conversationId: convId }, perConvBudget));
+      }
+    } else if (participantId) {
+      const memberConvIds = new Set<string>();
+      for (const memberRow of this.listCollectionPages("member", { actorId: participantId })) {
+        const cid = typeof memberRow.conversationId === "string" ? memberRow.conversationId : "";
+        if (cid) memberConvIds.add(cid);
+      }
+      if (conversationsById) {
+        for (const conv of Object.values(conversationsById)) {
+          if (conv.participantIds.includes(participantId)) memberConvIds.add(conv.id);
+        }
+      }
+      const perConvBudget = Math.max(limit, 50);
+      for (const cid of memberConvIds) {
+        collect(this.listCollectionPages("message", { conversationId: cid }, perConvBudget));
+      }
+      collect(this.listCollectionPages("message", { actorId: participantId }, Math.max(limit * 2, 100)));
+    } else {
+      const recentConvs = this.listCollectionPages("conversation", {}, Math.max(50, limit));
+      const perConvBudget = Math.max(10, Math.ceil((limit * 2) / Math.max(1, Math.min(recentConvs.length, 25))));
+      for (const conv of recentConvs) {
+        const cid = typeof conv.id === "string" ? conv.id : "";
+        if (!cid) continue;
+        collect(this.listCollectionPages("message", { conversationId: cid }, perConvBudget));
+      }
+    }
+
+    return [...byId.values()]
+      .sort((lhs, rhs) => rhs.createdAt - lhs.createdAt)
+      .slice(0, limit)
+      .reverse();
   }
 
   /**

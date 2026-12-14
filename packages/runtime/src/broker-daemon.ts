@@ -1180,6 +1180,9 @@ const readCursorStore = new BrokerReadCursorStore({
   ensureActor: ensureBrokerActorForDelivery,
   readMessage: readDurableMessage,
   readConversation: readDurableConversation,
+  readLatestMessage: (conversationId) => journal.latestMessageForConversation(conversationId),
+  readCursorFromStore: (conversationId, actorId) => journal.getReadCursor(conversationId, actorId),
+  listCursorsFromStore: (conversationId) => journal.listReadCursorsForConversation(conversationId),
   journal,
   updateDeliveryStatusIf: deliveryStore.updateDeliveryStatusIf,
 });
@@ -4389,6 +4392,8 @@ const brokerService = createBrokerCoreService({
   projection,
   journal,
   threadEvents,
+  readMessage: readDurableMessage,
+  readMessages: (query) => journal.listMessages(query, runtime.snapshot().conversations),
   isReconciledStaleFlightActivityItem,
   readChildServices: () => ({
     ...webControl.readChildServiceSnapshots(),

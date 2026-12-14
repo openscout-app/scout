@@ -664,6 +664,30 @@ export class SpineReaderPool {
     });
   }
 
+  /**
+   * In-process indexed pagination helper for broker internals (`SpineBrokerStore`).
+   * Uses the exact same indexed SQL as `list()` without enforcing the 256 KiB HTTP
+   * wire envelope cap, so oversized records never halt in-process recovery pagination.
+   */
+  listInternal(
+    collection: SpineCollection,
+    filter: Record<string, unknown> = {},
+    options: Omit<SpineListOptions, "maxBytes"> = {},
+  ): SpineListResult {
+    const limit = clampLimit(options.limit);
+    const built = buildIndexedListQuery(collection, filter, options.before, limit + 1);
+    return this.withReadTx((db) => {
+      const head = readSpineHead(db);
+      const rows = db.query<Record<string, unknown>>(built.sql).all(...built.params);
+      const hasMore = rows.length > limit;
+      const candidates = hasMore ? rows.slice(0, limit) : rows;
+      const items = candidates.map((row) => built.hydrateRow(row));
+      const lastRow = candidates.length > 0 ? candidates[candidates.length - 1]! : null;
+      const nextCursor = hasMore && lastRow ? encodeCursor(built.cursorTuple(lastRow)) : null;
+      return { head, collection, items, nextCursor, hasMore, bytes: 0 };
+    });
+  }
+
   changes(options: SpineChangesOptions): SpineChangesResult {
     if (!Number.isInteger(options.after) || options.after < 0) {
       throw new SpineError(400, "invalid_cursor", "after must be a non-negative integer.");
