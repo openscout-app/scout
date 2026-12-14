@@ -1772,4 +1772,70 @@ createInterface({ input: process.stdin, crlfDelay: Infinity }).on("line", (line)
     expect(okResume.nativeSessionId).toBe("nat-r11");
     await adapter.drive!.stop(okResume.sessionId);
   });
+
+  // -------------------------------------------------------------------------
+  // Round 12: B1-R12 (ACP stopReason -> DriveTurnResult.status mapping on send & steer)
+  // -------------------------------------------------------------------------
+  test("R12-1: maps ACP stopReason (end_turn, cancelled, refusal, max_tokens, max_turn_requests) on both send() and steer()", async () => {
+    const workDir = mkdtempSync(join(tmpdir(), "openscout-r12-1-"));
+    tempDirs.push(workDir);
+
+    const scriptPath = join(workDir, "r12-1-stopreason.mjs");
+    writeFileSync(
+      scriptPath,
+      `#!/usr/bin/env node
+import { createInterface } from "node:readline";
+const send = (obj) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...obj }) + "\\n");
+createInterface({ input: process.stdin, crlfDelay: Infinity }).on("line", (line) => {
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") return send({ id: msg.id, result: { protocolVersion: 1 } });
+  if (msg.method === "session/new") return send({ id: msg.id, result: { sessionId: "r12-sess" } });
+  if (msg.method === "session/prompt") {
+    const reason = msg.params?.prompt?.[0]?.text ?? "end_turn";
+    send({
+      method: "session/update",
+      params: {
+        sessionId: "r12-sess",
+        update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "reason:" + reason } },
+      },
+    });
+    return send({ id: msg.id, result: reason === "omitted" ? {} : { stopReason: reason } });
+  }
+});
+`,
+      "utf8",
+    );
+    chmodSync(scriptPath, 0o755);
+
+    const adapter = createConfigDrivenAcpAdapter({
+      schemaVersion: 1,
+      id: "r12-1-stopreason",
+      displayName: "R12-1 StopReason",
+      transport: "acp-stdio",
+      binary: scriptPath,
+      requestTimeoutMs: 5_000,
+    });
+
+    const handle = await adapter.drive!.start({ cwd: workDir });
+    try {
+      const cases: Array<[string, "completed" | "interrupted" | "failed", "steered" | "interrupted" | "failed"]> = [
+        ["end_turn", "completed", "steered"],
+        ["omitted", "completed", "steered"],
+        ["cancelled", "interrupted", "interrupted"],
+        ["refusal", "failed", "failed"],
+        ["max_tokens", "failed", "failed"],
+        ["max_turn_requests", "failed", "failed"],
+      ];
+
+      for (const [reason, expectedSendStatus, expectedSteerStatus] of cases) {
+        const sendRes = await adapter.drive!.send(handle.sessionId, { prompt: reason });
+        expect(sendRes.status).toBe(expectedSendStatus);
+
+        const steerRes = await adapter.drive!.steer!(handle.sessionId, { instruction: reason });
+        expect(steerRes?.status).toBe(expectedSteerStatus);
+      }
+    } finally {
+      await adapter.drive!.stop(handle.sessionId);
+    }
+  });
 });

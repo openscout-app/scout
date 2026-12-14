@@ -516,6 +516,20 @@ function extractTextFromPromptResult(result: unknown, streamedChunks: string[]):
   return "";
 }
 
+function mapStopReasonToTurnStatus(
+  result: unknown,
+  successStatus: "completed" | "steered",
+): DriveTurnResult["status"] {
+  const stopReason = asRecord(result).stopReason;
+  if (stopReason === undefined || stopReason === null || stopReason === "end_turn") {
+    return successStatus;
+  }
+  if (stopReason === "cancelled") {
+    return "interrupted";
+  }
+  return "failed";
+}
+
 /**
  * Create one data-driven HarnessAdapter directly from a validated JSON manifest.
  *
@@ -1051,7 +1065,7 @@ export function createConfigDrivenAcpAdapter(rawManifest: unknown): HarnessAdapt
       if (initRecord.protocolVersion !== ACP_PROTOCOL_VERSION) {
         const reported =
           typeof initRecord.protocolVersion === "number" || typeof initRecord.protocolVersion === "string"
-            ? String(initRecord.protocolVersion)
+            ? `${JSON.stringify(initRecord.protocolVersion)} (${typeof initRecord.protocolVersion})`
             : typeof initRecord.protocolVersion;
         throw new Error(
           `ACP protocol version ${reported} is not supported for harness "${manifest.id}" (expected ${ACP_PROTOCOL_VERSION})`,
@@ -1180,12 +1194,14 @@ export function createConfigDrivenAcpAdapter(rawManifest: unknown): HarnessAdapt
                 },
                 input.timeoutMs ?? manifest.requestTimeoutMs,
               );
+              const stopReason = asRecord(result).stopReason;
               return {
                 sessionId: session.sessionId,
                 nativeSessionId: session.nativeSessionId,
                 output: extractTextFromPromptResult(result, turnState.chunks),
-                status: "completed",
+                status: mapStopReasonToTurnStatus(result, "completed"),
                 ...(session.model ? { model: session.model } : {}),
+                ...(typeof stopReason === "string" ? { metadata: { stopReason } } : {}),
               };
             } catch (error) {
               if (session.activeTurn === turnState) {
@@ -1232,12 +1248,14 @@ export function createConfigDrivenAcpAdapter(rawManifest: unknown): HarnessAdapt
                 prompt: [{ type: "text", text: input.instruction }],
                 steer: true,
               });
+              const stopReason = asRecord(result).stopReason;
               return {
                 sessionId: session.sessionId,
                 nativeSessionId: session.nativeSessionId,
                 output: extractTextFromPromptResult(result, turnState.chunks),
-                status: "steered",
+                status: mapStopReasonToTurnStatus(result, "steered"),
                 ...(session.model ? { model: session.model } : {}),
+                ...(typeof stopReason === "string" ? { metadata: { stopReason } } : {}),
               };
             } catch (error) {
               if (session.activeTurn === turnState) {
