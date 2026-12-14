@@ -1,6 +1,7 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { createServer, type Server } from "node:http";
+import * as fs from "node:fs";
 import {
   appendFileSync,
   existsSync,
@@ -1893,6 +1894,9 @@ describe("Spine daemon bridge (OPENSCOUT_SPINE_MODE=off|shadow|primary)", () => 
     await runBoundedCheck(4, 5);
     // Default maxSealRetries (16) -> 17 total seal attempts, bounded cleanly.
     await runBoundedCheck(undefined, 17);
+    // Non-finite maxSealRetries (NaN, Infinity) fall back to default 16 and cannot disable retry ceiling.
+    await runBoundedCheck(Number.NaN, 17);
+    await runBoundedCheck(Number.POSITIVE_INFINITY, 17);
   });
 
   test("R5-4: endpoint reassignment + old-owner agent.delete preserves endpoint under new owner identically within or across 256-entry batches", async () => {
@@ -1948,6 +1952,63 @@ describe("Spine daemon bridge (OPENSCOUT_SPINE_MODE=off|shadow|primary)", () => 
       expect(ep).not.toBeNull();
       expect(ep?.actorId).toBe("agent_y");
       expect(ep?.agentId).toBe("agent_y");
+    }
+  });
+
+  test("R6-1: same-length in-place rewrite between postFdStat and postPathStat fails closed with journal_generation_mismatch", async () => {
+    const dir = makeTempDir();
+    const journalPath = join(dir, "broker-journal.jsonl");
+    const base: BrokerJournalEntry = {
+      kind: "actor.upsert",
+      actor: { id: "r6_1", kind: "agent", displayName: "A_MARK_" },
+    };
+    const padLen = 1024 - Buffer.byteLength(encodeJournalEntries([base]), "utf8");
+    const frame = encodeJournalEntries([{
+      kind: "actor.upsert",
+      actor: { id: "r6_1", kind: "agent", displayName: `A_MARK_${"r".repeat(padLen)}` },
+    }]);
+    expect(Buffer.byteLength(frame, "utf8")).toBe(1024);
+    writeFileSync(journalPath, frame, "utf8");
+
+    const origLstat = fs.lstatSync;
+    let rewroteBetweenPostStats = false;
+    const lstatSpy = spyOn(fs, "lstatSync").mockImplementation(((pathArg: fs.PathLike, opts?: fs.StatSyncOptions) => {
+      // Trigger rewrite right when verifySealInTx calls fs.lstatSync(safeJournalPath, { bigint: true })
+      // immediately AFTER postFdStat has already been captured!
+      if (!rewroteBetweenPostStats && opts && (opts as { bigint?: boolean }).bigint === true && String(pathArg).endsWith("broker-journal.jsonl")) {
+        rewroteBetweenPostStats = true;
+        const rewritten = frame.replace("A_MARK_", "B_MARK_");
+        expect(Buffer.byteLength(rewritten, "utf8")).toBe(1024);
+        writeFileSync(journalPath, rewritten, "utf8");
+      }
+      return origLstat(pathArg, opts as never);
+    }) as typeof fs.lstatSync);
+
+    let err: unknown;
+    try {
+      await createSpineDaemonBridge({
+        controlHome: dir,
+        journalPath,
+        nodeId: "node_r6_1",
+        mode: "primary",
+        endpointGcIntervalMs: 0,
+      });
+    } catch (caught) {
+      err = caught;
+    } finally {
+      lstatSpy.mockRestore();
+    }
+
+    expect(rewroteBetweenPostStats).toBe(true);
+    expect(err).toBeInstanceOf(SpineJournalReconcileError);
+    expect((err as SpineJournalReconcileError).code).toBe("journal_generation_mismatch");
+
+    const probe = openSpineKernel({ dbPath: join(dir, "spine.sqlite"), nodeId: "node_r6_1" });
+    try {
+      const sync = JSON.parse(probe.writer.getJournalSyncJson()!) as { status: string };
+      expect(sync.status).toBe("in_progress");
+    } finally {
+      probe.close();
     }
   });
 });

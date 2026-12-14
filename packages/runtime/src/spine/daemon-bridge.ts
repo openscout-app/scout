@@ -1,5 +1,6 @@
 import { createHash, randomBytes } from "node:crypto";
-import { closeSync, fstatSync, lstatSync, mkdirSync, readSync } from "node:fs";
+import * as fs from "node:fs";
+import { closeSync, lstatSync, mkdirSync, readSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { performance } from "node:perf_hooks";
 import type { BrokerCommittedEntryPublisher } from "../broker-durable-store.js";
@@ -487,6 +488,14 @@ class JournalGrewDuringSealError extends Error {
   }
 }
 
+function resolveMaxSealRetries(explicit: number | undefined): number {
+  if (explicit === undefined) return DEFAULT_MAX_SEAL_RETRIES;
+  if (typeof explicit !== "number" || !Number.isFinite(explicit) || explicit < 0) {
+    return DEFAULT_MAX_SEAL_RETRIES;
+  }
+  return Math.floor(explicit);
+}
+
 function reconcileJournalWithCheckpoint(options: {
   kernel: SpineKernel;
   mirror: SpineShadowMirror;
@@ -496,7 +505,7 @@ function reconcileJournalWithCheckpoint(options: {
   maxSealRetries?: number;
 }): SpineDaemonMigrationReport {
   const { kernel, mirror, mode, journalPath, verifyFullContinuity } = options;
-  const maxSealRetries = Math.max(0, Math.floor(options.maxSealRetries ?? DEFAULT_MAX_SEAL_RETRIES));
+  const maxSealRetries = resolveMaxSealRetries(options.maxSealRetries);
   const markCompleteAtEof = mode === "primary";
   const existing = parseJournalSyncState(kernel.writer.getJournalSyncJson());
   const headBefore = kernel.reader.head();
@@ -597,9 +606,9 @@ function reconcileJournalWithCheckpoint(options: {
 
   const start = performance.now();
   const opened = openRegularFileNoFollow(safeJournalPath, "broker journal");
-  const openedBigStat = fstatSync(opened.fd, { bigint: true });
 
   try {
+    const openedBigStat = fs.fstatSync(opened.fd, { bigint: true });
     let targetFileSize = opened.size;
     const generationId = existing?.generationId ?? randomBytes(8).toString("hex");
 
@@ -713,7 +722,7 @@ function reconcileJournalWithCheckpoint(options: {
         throw error;
       }
       try {
-        const preStat = fstatSync(verifyOpened.fd, { bigint: true });
+        const preStat = fs.fstatSync(verifyOpened.fd, { bigint: true });
         const expectedMinSize = BigInt(Math.max(cursorOffset, targetFileSize));
         const cursorBig = BigInt(cursorOffset);
 
@@ -749,10 +758,10 @@ function reconcileJournalWithCheckpoint(options: {
         }
 
         // Post-hash revalidation on both fd and path to close any TOCTOU window during hashing.
-        const postFdStat = fstatSync(verifyOpened.fd, { bigint: true });
-        let postPathStat: ReturnType<typeof lstatSync>;
+        const postFdStat = fs.fstatSync(verifyOpened.fd, { bigint: true });
+        let postPathStat: ReturnType<typeof fs.lstatSync>;
         try {
-          postPathStat = lstatSync(safeJournalPath, { bigint: true });
+          postPathStat = fs.lstatSync(safeJournalPath, { bigint: true });
         } catch (error) {
           if ((error as NodeJS.ErrnoException).code === "ENOENT") {
             throw new SpineJournalReconcileError(
@@ -784,7 +793,12 @@ function reconcileJournalWithCheckpoint(options: {
           const grownSize = postFdStat.size > postPathStat.size ? postFdStat.size : postPathStat.size;
           throw new JournalGrewDuringSealError(Number(grownSize));
         }
-        if (postFdStat.mtimeNs !== preStat.mtimeNs || postFdStat.ctimeNs !== preStat.ctimeNs) {
+        if (
+          postFdStat.mtimeNs !== preStat.mtimeNs
+          || postFdStat.ctimeNs !== preStat.ctimeNs
+          || postPathStat.mtimeNs !== preStat.mtimeNs
+          || postPathStat.ctimeNs !== preStat.ctimeNs
+        ) {
           throw new SpineJournalReconcileError(
             "journal_generation_mismatch",
             "Journal modified in place during seal hash verification; rebuild spine.sqlite.",
@@ -940,7 +954,7 @@ function reconcileJournalWithCheckpoint(options: {
       }
 
       // Check post-pass file size for mid-pass truncation before flushing remaining records.
-      const liveSize = fstatSync(opened.fd).size;
+      const liveSize = fs.fstatSync(opened.fd).size;
       if (liveSize < cursorOffset || liveSize < targetFileSize) {
         throw new SpineJournalReconcileError(
           "journal_truncated",
