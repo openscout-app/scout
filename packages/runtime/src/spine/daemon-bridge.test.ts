@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { createServer, type Server } from "node:http";
 import {
   appendFileSync,
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
@@ -10,6 +11,7 @@ import {
   rmSync,
   statSync,
   symlinkSync,
+  truncateSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -32,7 +34,7 @@ import {
   SpineJournalReconcileError,
   type SpineDaemonBridge,
 } from "./daemon-bridge.js";
-import { openSpineKernel } from "./index.js";
+import { openSpineKernel, SpineWriter } from "./index.js";
 
 const tempDirs: string[] = [];
 const openBridges: SpineDaemonBridge[] = [];
@@ -528,25 +530,39 @@ describe("Spine daemon bridge (OPENSCOUT_SPINE_MODE=off|shadow|primary)", () => 
       afterFail.close();
     }
 
-    // Commit error during final flush fails closed (never swallowed as malformedLinesSkipped) and closes kernel cleanly.
+    // Commit error during final flush (immutable_conversation conflict across valid messages) fails closed
+    // (never swallowed as malformedLinesSkipped) and closes kernel cleanly.
     const commitErrDir = makeTempDir();
     const commitErrJournal = join(commitErrDir, "broker-journal.jsonl");
-    const missingBlobEntry = {
+    const msgConvA: BrokerJournalEntry = {
       kind: "message.record",
       message: {
-        id: "msg_missing_blob",
-        conversationId: "conv_1",
+        id: "msg_conflict_1",
+        conversationId: "conv_a",
         actorId: "ok_1",
         originNodeId: "node_b3",
         class: "agent",
-        body: null,
-        bodyRef: { refOnly: true, bytes: 100, sha256: "0".repeat(64) },
+        body: "first conversation",
         visibility: "workspace",
         policy: "durable",
         createdAt: 1700000000000,
       },
-    } as unknown as BrokerJournalEntry;
-    writeFileSync(commitErrJournal, encodeJournalEntries([validA, missingBlobEntry]), "utf8");
+    };
+    const msgConvB: BrokerJournalEntry = {
+      kind: "message.record",
+      message: {
+        id: "msg_conflict_1",
+        conversationId: "conv_b",
+        actorId: "ok_1",
+        originNodeId: "node_b3",
+        class: "agent",
+        body: "moved conversation",
+        visibility: "workspace",
+        policy: "durable",
+        createdAt: 1700000001000,
+      },
+    };
+    writeFileSync(commitErrJournal, encodeJournalEntries([validA, msgConvA, msgConvB]), "utf8");
     await expect(
       createSpineDaemonBridge({
         controlHome: commitErrDir,
@@ -555,7 +571,7 @@ describe("Spine daemon bridge (OPENSCOUT_SPINE_MODE=off|shadow|primary)", () => 
         mode: "primary",
         endpointGcIntervalMs: 0,
       }),
-    ).rejects.toThrow(/missing_blob|does not exist in blob store/i);
+    ).rejects.toThrow(/immutable_conversation|belongs to conversation/i);
 
     const probeCommitErr = openSpineKernel({ dbPath: join(commitErrDir, "spine.sqlite"), nodeId: "node_b3c" });
     try {
@@ -1035,5 +1051,284 @@ describe("Spine daemon bridge (OPENSCOUT_SPINE_MODE=off|shadow|primary)", () => 
         }),
       ).rejects.toThrow(/non-regular|non-directory/i);
     }
+  });
+
+  test("R3-1: in-memory continuity chain detects mid-reconciliation in-place rewrite of already-consumed bytes on promotion", async () => {
+    const dir = makeTempDir();
+    const journalPath = join(dir, "broker-journal.jsonl");
+    writeFileSync(journalPath, "", "utf8");
+
+    const shadow = await createSpineDaemonBridge({
+      controlHome: dir,
+      journalPath,
+      nodeId: "node_r3_1",
+      mode: "shadow",
+    });
+
+    const actor = (idx: number, name: string): BrokerJournalEntry => ({
+      kind: "actor.upsert",
+      actor: { id: `r3_a_${idx}`, kind: "agent", displayName: name },
+    });
+
+    const initialLines = Array.from({ length: 256 }, (_, i) =>
+      encodeJournalEntries([actor(i + 1, i === 0 ? "A_NAME" : `N_${i + 1}`)]),
+    ).join("");
+    writeFileSync(journalPath, initialLines, "utf8");
+
+    // During batch 256 commit, rewrite actor 1's displayName ("A_NAME" -> "B_NAME", exact same length)
+    // and append actor 257! In-memory continuity must hash the consumed "A_NAME" bytes, NOT reread "B_NAME".
+    let rewrote = false;
+    const unsub = shadow!.kernel.writer.subscribeHead(() => {
+      if (rewrote) return;
+      rewrote = true;
+      const disk = readFileSync(journalPath, "utf8");
+      const rewritten = disk.replace('"A_NAME"', '"B_NAME"');
+      expect(Buffer.byteLength(rewritten, "utf8")).toBe(Buffer.byteLength(disk, "utf8"));
+      writeFileSync(journalPath, rewritten + encodeJournalEntries([actor(257, "N_257")]), "utf8");
+    });
+
+    try {
+      shadow!.reconcileJournal();
+    } finally {
+      unsub();
+      shadow!.close();
+    }
+    expect(rewrote).toBe(true);
+
+    // Primary promotion MUST detect that consumed bytes changed ("A_NAME" -> "B_NAME") and fail closed!
+    let mismatchErr: unknown;
+    try {
+      await createSpineDaemonBridge({
+        controlHome: dir,
+        journalPath,
+        nodeId: "node_r3_1",
+        mode: "primary",
+        endpointGcIntervalMs: 0,
+      });
+    } catch (err) {
+      mismatchErr = err;
+    }
+    expect(mismatchErr).toBeInstanceOf(SpineJournalReconcileError);
+    expect((mismatchErr as SpineJournalReconcileError).code).toBe("journal_generation_mismatch");
+  });
+
+  test("R3-2: mid-reconciliation journal truncation throws journal_truncated (never seals complete) and resumes cleanly after restore", async () => {
+    const dir = makeTempDir();
+    const journalPath = join(dir, "broker-journal.jsonl");
+
+    // Build 257 exact 1,024-byte frames (263,168 bytes total; first 256 = 262,144 bytes).
+    const makeFixedFrame = (idx: number): string => {
+      const base: BrokerJournalEntry = {
+        kind: "actor.upsert",
+        actor: { id: `pad_${idx}`, kind: "agent", displayName: "" },
+      };
+      const emptyLen = Buffer.byteLength(encodeJournalEntries([base]), "utf8");
+      const padLen = 1024 - emptyLen;
+      expect(padLen).toBeGreaterThan(0);
+      const padded: BrokerJournalEntry = {
+        kind: "actor.upsert",
+        actor: { id: `pad_${idx}`, kind: "agent", displayName: "x".repeat(padLen) },
+      };
+      const line = encodeJournalEntries([padded]);
+      expect(Buffer.byteLength(line, "utf8")).toBe(1024);
+      return line;
+    };
+
+    const first256 = Array.from({ length: 256 }, (_, i) => makeFixedFrame(i + 1)).join("");
+    const frame257 = makeFixedFrame(257);
+    const fullJournal = first256 + frame257;
+    expect(Buffer.byteLength(first256, "utf8")).toBe(262_144);
+    expect(Buffer.byteLength(fullJournal, "utf8")).toBe(263_168);
+    writeFileSync(journalPath, fullJournal, "utf8");
+
+    // Truncate journal to 262,144 bytes right after batch 256 commits during primary startup!
+    const origCommitBatch = SpineWriter.prototype.commitBatch;
+    let truncatedOnce = false;
+    SpineWriter.prototype.commitBatch = function patchedCommitBatch(commands, opts) {
+      const res = origCommitBatch.call(this, commands, opts);
+      if (!truncatedOnce && commands.length === 256) {
+        truncatedOnce = true;
+        truncateSync(journalPath, 262_144);
+      }
+      return res;
+    };
+
+    let truncErr: unknown;
+    try {
+      await createSpineDaemonBridge({
+        controlHome: dir,
+        journalPath,
+        nodeId: "node_r3_2",
+        mode: "primary",
+        endpointGcIntervalMs: 0,
+      });
+    } catch (err) {
+      truncErr = err;
+    } finally {
+      SpineWriter.prototype.commitBatch = origCommitBatch;
+    }
+
+    expect(truncatedOnce).toBe(true);
+    expect(truncErr).toBeInstanceOf(SpineJournalReconcileError);
+    expect((truncErr as SpineJournalReconcileError).code).toBe("journal_truncated");
+
+    // Verify status was NOT sealed complete.
+    const probe = openSpineKernel({ dbPath: join(dir, "spine.sqlite"), nodeId: "node_r3_2" });
+    try {
+      expect(probe.reader.head().seq).toBe(256);
+      const sync = JSON.parse(probe.writer.getJournalSyncJson()!) as { status: string; byteOffset: number };
+      expect(sync.status).toBe("in_progress");
+      expect(sync.byteOffset).toBe(262_144);
+    } finally {
+      probe.close();
+    }
+
+    // Restore frame 257 and reopen primary -> imports all 257 and seals status=complete!
+    appendFileSync(journalPath, frame257, "utf8");
+    const recovered = await createSpineDaemonBridge({
+      controlHome: dir,
+      journalPath,
+      nodeId: "node_r3_2",
+      mode: "primary",
+      endpointGcIntervalMs: 0,
+    });
+    openBridges.push(recovered!);
+    expect(recovered!.migration.status).toBe("complete");
+    expect(recovered!.kernel.reader.head().seq).toBe(257);
+    expect(recovered!.kernel.reader.get("actor", "pad_257").record).not.toBeNull();
+  });
+
+  test("R3-3: shared journalEntryProblem() quarantines whole physical batches with bad unprojected kinds or invalid metadata", async () => {
+    const dir = makeTempDir();
+    const journalPath = join(dir, "broker-journal.jsonl");
+
+    const makeBatchLine = (entries: unknown[]): string => {
+      const payload = JSON.stringify(entries);
+      return `${JSON.stringify({
+        kind: JOURNAL_BATCH_KIND,
+        version: 1,
+        count: entries.length,
+        sha256: createHash("sha256").update(payload, "utf8").digest("hex"),
+        payload,
+      })}\n`;
+    };
+
+    const badBatch1 = makeBatchLine([
+      { kind: "actor.upsert", actor: { id: "a_iso_1", kind: "agent", displayName: "Iso1" } },
+      { kind: "binding.upsert" },
+    ]);
+    const badBatch2 = makeBatchLine([
+      { kind: "actor.upsert", actor: { id: "a_iso_2", kind: "agent", displayName: "Iso2" } },
+      { kind: "invocation.dispatch_job.record" },
+    ]);
+    const badBatch3 = makeBatchLine([
+      { kind: "actor.upsert", actor: { id: "a_iso_3", kind: "agent", displayName: "Iso3" } },
+      { kind: "actor.upsert", actor: { id: "a_bad_meta", kind: "agent", displayName: "BadMeta", metadata: 42 } },
+    ]);
+    const goodStandalone = encodeJournalEntries([
+      { kind: "actor.upsert", actor: { id: "a_clean_only", kind: "agent", displayName: "CleanOnly" } },
+    ]);
+
+    writeFileSync(journalPath, badBatch1 + badBatch2 + badBatch3 + goodStandalone, "utf8");
+
+    const bridge = await createSpineDaemonBridge({
+      controlHome: dir,
+      journalPath,
+      nodeId: "node_r3_3",
+      mode: "primary",
+      endpointGcIntervalMs: 0,
+    });
+    openBridges.push(bridge!);
+
+    expect(bridge!.migration.status).toBe("complete");
+    expect(bridge!.migration.journalEntriesDecoded).toBe(1);
+    expect(bridge!.migration.malformedEntriesSkipped).toBe(6);
+    expect(bridge!.kernel.reader.get("actor", "a_iso_1").record).toBeNull();
+    expect(bridge!.kernel.reader.get("actor", "a_iso_2").record).toBeNull();
+    expect(bridge!.kernel.reader.get("actor", "a_iso_3").record).toBeNull();
+    expect(bridge!.kernel.reader.get("actor", "a_clean_only").record?.displayName).toBe("CleanOnly");
+  });
+
+  test("R3-4: validateSpineCommand() parity quarantines flight.record with invalid optional nextMoveOwner: 42 without aborting migration", async () => {
+    const dir = makeTempDir();
+    const journalPath = join(dir, "broker-journal.jsonl");
+
+    const badFlightLine = `${JSON.stringify({
+      kind: "flight.record",
+      flight: {
+        id: "flt_bad_nmo",
+        invocationId: "inv_1",
+        requesterId: "op_1",
+        targetAgentId: "ag_1",
+        state: "running",
+        nextMoveOwner: 42,
+      },
+    })}\n`;
+    const goodActor = encodeJournalEntries([
+      { kind: "actor.upsert", actor: { id: "a_after_flt", kind: "agent", displayName: "AfterFlight" } },
+    ]);
+
+    writeFileSync(journalPath, badFlightLine + goodActor, "utf8");
+
+    const bridge = await createSpineDaemonBridge({
+      controlHome: dir,
+      journalPath,
+      nodeId: "node_r3_4",
+      mode: "primary",
+      endpointGcIntervalMs: 0,
+    });
+    openBridges.push(bridge!);
+
+    expect(bridge!.migration.status).toBe("complete");
+    expect(bridge!.migration.malformedEntriesSkipped).toBe(1);
+    expect(bridge!.kernel.reader.get("flight", "flt_bad_nmo").record).toBeNull();
+    expect(bridge!.kernel.reader.get("actor", "a_after_flt").record?.displayName).toBe("AfterFlight");
+  });
+
+  test("R3-5: rejects raw .. path traversal before lexical resolve across dbPath, journalPath, and blobsDir with 0 bytes written to decoy", async () => {
+    const root = makeTempDir();
+    const control = join(root, "control");
+    const decoy = join(root, "decoy");
+    const decoyChild = join(decoy, "child");
+    mkdirSync(control, { recursive: true });
+    mkdirSync(decoyChild, { recursive: true });
+    symlinkSync(decoyChild, join(control, "link"));
+
+    // 1. dbPath with raw `..` through symlink: control/link/../other.sqlite -> would escape to decoy/other.sqlite!
+    const traversalDb = `${control}/link/../other.sqlite`;
+    await expect(
+      createSpineDaemonBridge({
+        controlHome: control,
+        dbPath: traversalDb,
+        nodeId: "node_r3_5",
+        mode: "primary",
+        endpointGcIntervalMs: 0,
+      }),
+    ).rejects.toThrow(/Path traversal/i);
+    expect(existsSync(join(decoy, "other.sqlite"))).toBe(false);
+
+    // 2. journalPath with raw `..`.
+    const traversalJournal = `${control}/link/../broker-journal.jsonl`;
+    await expect(
+      createSpineDaemonBridge({
+        controlHome: control,
+        journalPath: traversalJournal,
+        nodeId: "node_r3_5j",
+        mode: "primary",
+        endpointGcIntervalMs: 0,
+      }),
+    ).rejects.toThrow(/Path traversal/i);
+
+    // 3. blobsDir with raw `..`.
+    const traversalBlobs = `${control}/link/../blobs`;
+    await expect(
+      createSpineDaemonBridge({
+        controlHome: control,
+        blobsDir: traversalBlobs,
+        nodeId: "node_r3_5b",
+        mode: "primary",
+        endpointGcIntervalMs: 0,
+      }),
+    ).rejects.toThrow(/Path traversal/i);
   });
 });

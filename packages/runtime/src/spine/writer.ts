@@ -341,7 +341,7 @@ function commandMeta(cmd: SpineCommand): { coll: SpineCollection; id: string; lo
   }
 }
 
-function validateCommand(cmd: unknown): asserts cmd is SpineCommand {
+export function validateSpineCommand(cmd: unknown): asserts cmd is SpineCommand {
   if (!isPlainObject(cmd)) {
     throw new SpineError(400, "invalid_command", "Command payload must be a JSON object.");
   }
@@ -614,12 +614,12 @@ export class SpineWriter {
   private closed = false;
 
   constructor(options: SpineOpenOptions) {
-    this.dbPath = options.dbPath;
     this.inlineBodyLimitBytes = options.inlineBodyLimitBytes ?? SPINE_INLINE_BODY_LIMIT_BYTES;
-    const blobsDir = options.blobsDir ?? (options.dbPath === ":memory:" ? null : join(dirname(options.dbPath), "blobs"));
-    assertSafeSpineStoragePaths(options.dbPath, blobsDir);
-    this.blobs = new SpineBlobStore(blobsDir);
-    const db = openRuntimeSqliteDatabase(options.dbPath, { create: true });
+    const rawBlobsDir = options.blobsDir ?? (options.dbPath === ":memory:" ? null : join(dirname(options.dbPath), "blobs"));
+    const safePaths = assertSafeSpineStoragePaths(options.dbPath, rawBlobsDir);
+    this.dbPath = safePaths.dbPath;
+    this.blobs = new SpineBlobStore(safePaths.blobsDir);
+    const db = openRuntimeSqliteDatabase(safePaths.dbPath, { create: true });
     let head: SpineHead;
     try {
       applySpineWriterPragmas(db, options.synchronous ?? "NORMAL");
@@ -712,7 +712,7 @@ export class SpineWriter {
     try {
       for (let i = 0; i < commands.length; i += 1) {
         const cmd = commands[i];
-        validateCommand(cmd);
+        validateSpineCommand(cmd);
         if (cmd.op === "message.post") {
           const prepared = this.prepareMessageOutsideTx(cmd.record);
           preparedMessages.set(i, prepared);

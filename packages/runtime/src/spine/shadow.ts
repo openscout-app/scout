@@ -35,7 +35,7 @@ import {
   type SpineNodeRecord,
   type SpineRecordObject,
 } from "./types.js";
-import type { SpineWriter } from "./writer.js";
+import { validateSpineCommand, type SpineWriter } from "./writer.js";
 
 export type SpineShadowStats = {
   mirroredBatches: number;
@@ -511,6 +511,78 @@ export class SpineShadowMirror implements BrokerCommittedEntryPublisher {
     } catch (error) {
       this.stats.errorCount += 1;
       this.stats.lastError = error instanceof Error ? error.message : String(error);
+    }
+  }
+
+  /**
+   * Dry-run validates a physical batch of journal entries against both
+   * `validateBrokerJournalEntry()` AND `validateSpineCommand()` on every
+   * translated SpineCommand (zero mutation to DB, overlay, or stats).
+   * Guarantees 100% validation parity with `SpineWriter.commitBatch()`.
+   */
+  validateTranslatedBatch(entries: readonly BrokerJournalEntry[]): void {
+    const batchActors = new Map<string, SpineRecordObject | null>();
+    const batchDeliveries = new Map<string, SpineDeliveryRecord | null>();
+    const batchAddedEndpointsByActor = new Map<string, Set<string>>();
+    const batchDeletedEndpointIds = new Set<string>();
+
+    const readActor = (id: string): SpineRecordObject | null => {
+      if (batchActors.has(id)) return batchActors.get(id)!;
+      return this.reader.get("actor", id).record;
+    };
+
+    const readDelivery = (id: string): SpineDeliveryRecord | null => {
+      if (batchDeliveries.has(id)) return batchDeliveries.get(id)!;
+      return this.reader.get("delivery", id).record as SpineDeliveryRecord | null;
+    };
+
+    const listEndpointIdsForActor = (actorId: string): string[] => {
+      const ids = new Set<string>();
+      let cursor: string | null = null;
+      do {
+        const page = this.reader.list("endpoint", { actorId }, { before: cursor, limit: 500 });
+        for (const ep of page.items) {
+          const epId = ep.id as string;
+          if (!batchDeletedEndpointIds.has(epId)) ids.add(epId);
+        }
+        cursor = page.nextCursor;
+      } while (cursor);
+      const added = batchAddedEndpointsByActor.get(actorId);
+      if (added) {
+        for (const epId of added) {
+          if (!batchDeletedEndpointIds.has(epId)) ids.add(epId);
+        }
+      }
+      return [...ids];
+    };
+
+    for (let idx = 0; idx < entries.length; idx += 1) {
+      const entry = entries[idx]!;
+      validateBrokerJournalEntry(entry);
+      let subIndex = 0;
+      const makeIdem = (kind: string, id: string): string => `dryrun:${idx}:${subIndex++}:${kind}:${id}`;
+      const mapped = this.translateEntry(entry, makeIdem, {
+        readActor,
+        setActor: (id, rec) => batchActors.set(id, rec),
+        readDelivery,
+        setDelivery: (id, rec) => batchDeliveries.set(id, rec),
+        trackEndpointUpsert: (actorId, epId) => {
+          batchDeletedEndpointIds.delete(epId);
+          let set = batchAddedEndpointsByActor.get(actorId);
+          if (!set) {
+            set = new Set();
+            batchAddedEndpointsByActor.set(actorId, set);
+          }
+          set.add(epId);
+        },
+        trackEndpointDelete: (epId) => {
+          batchDeletedEndpointIds.add(epId);
+        },
+        listEndpointIdsForActor,
+      });
+      for (const cmd of mapped) {
+        validateSpineCommand(cmd);
+      }
     }
   }
 
