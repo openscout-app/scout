@@ -907,6 +907,29 @@ export function createBrokerCoreService(
       const snapshot = deps.runtime.peek();
       const agentCounts = summarizeBrokerAgentCounts(snapshot, deps.nodeId);
       const startup = deps.readStartupStatus?.();
+      const storage = deps.readStorageStatus?.();
+      const spineMigration = (
+        storage?.spine as {
+          migration?: {
+            status?: "ok" | "skipped" | "failed";
+            error?: string | null;
+            attempted?: boolean;
+            migrated?: boolean;
+            renamedTo?: string | null;
+          };
+        } | undefined
+      )?.migration;
+      const legacyMigration = storage?.legacyMigration ?? (
+        spineMigration && typeof spineMigration.status === "string"
+          ? {
+              status: spineMigration.status,
+              error: spineMigration.error ?? null,
+              attempted: Boolean(spineMigration.attempted),
+              migrated: Boolean(spineMigration.migrated),
+              renamedTo: spineMigration.renamedTo ?? null,
+            }
+          : undefined
+      );
       return {
         ok: true,
         nodeId: deps.nodeId,
@@ -919,7 +942,8 @@ export function createBrokerCoreService(
         ...(startup
           ? { startup }
           : {}),
-        ...(deps.readStorageStatus ? { storage: deps.readStorageStatus() } : {}),
+        ...(storage ? { storage } : {}),
+        ...(legacyMigration?.status === "failed" ? { legacyMigration } : {}),
         ...(deps.readMemoryStatus ? { memory: deps.readMemoryStatus() } : {}),
         counts: {
           nodes: Object.keys(snapshot.nodes).length,

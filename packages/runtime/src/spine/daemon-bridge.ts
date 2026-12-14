@@ -27,6 +27,8 @@ export type SpineDaemonStatus = {
   dbName: string;
   head: SpineHead;
   migration: LegacyJournalMigrationReport;
+  migrationReport: LegacyJournalMigrationReport;
+  migrationError: string | null;
   endpointGc: SpineEndpointGcStats;
 };
 
@@ -54,6 +56,8 @@ export type SpineDaemonBridge = BrokerCommittedEntryPublisher & {
   readonly dbPath: string;
   readonly kernel: SpineKernel;
   readonly migration: LegacyJournalMigrationReport;
+  readonly migrationReport: LegacyJournalMigrationReport;
+  readonly migrationError: string | null;
   canonicalizeGateTarget: (rawUrl: string) => string;
   handleNodeRequest: (req: RuntimeHttpRequestLike, res: RuntimeHttpResponseLike) => Promise<boolean>;
   runEndpointGc: (now?: number) => { deleted: number; deletedIds: string[]; seq: number | null };
@@ -151,15 +155,26 @@ export async function createSpineDaemonBridge(
 
   let gcTimer: ReturnType<typeof setInterval> | null = null;
   try {
-    const migration: LegacyJournalMigrationReport = safeJournalPath
-      ? migrateLegacyJournalOnce({
+    let migration: LegacyJournalMigrationReport;
+    if (safeJournalPath) {
+      try {
+        migration = migrateLegacyJournalOnce({
           journalPath: safeJournalPath,
           kernel,
           auxStore: options.auxStore,
           log: options.log,
-        })
-      : {
-          attempted: false,
+        });
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        const warning =
+          `[openscout-runtime] WARNING: legacy journal migration failed (${message}); `
+          + `broker-journal.jsonl was preserved untouched on disk and the broker is booting normally on spine.sqlite.`;
+        console.error(warning);
+        options.log?.(warning);
+        migration = {
+          status: "failed",
+          error: message,
+          attempted: true,
           migrated: false,
           renamedTo: null,
           linesRead: 0,
@@ -169,6 +184,22 @@ export async function createSpineDaemonBridge(
           durationMs: 0,
           resultingSeq: kernel.reader.head().seq,
         };
+      }
+    } else {
+      migration = {
+        status: "skipped",
+        error: null,
+        attempted: false,
+        migrated: false,
+        renamedTo: null,
+        linesRead: 0,
+        entriesDecoded: 0,
+        auxEntriesApplied: 0,
+        malformedLinesSkipped: 0,
+        durationMs: 0,
+        resultingSeq: kernel.reader.head().seq,
+      };
+    }
 
     let closed = false;
     const gcIntervalMs = resolveGcIntervalMs(options.endpointGcIntervalMs, env);
@@ -207,6 +238,8 @@ export async function createSpineDaemonBridge(
       dbName: basename(safeStorage.dbPath),
       head: kernel.reader.head(),
       migration: { ...migration },
+      migrationReport: { ...migration },
+      migrationError: migration.error,
       endpointGc: { ...gcStats },
     });
 
@@ -279,9 +312,11 @@ export async function createSpineDaemonBridge(
 
     options.log?.(
       `[openscout-runtime] spine primary seq=${kernel.reader.head().seq}`
-      + (migration.migrated
+      + (migration.status === "ok"
         ? ` migrated=${migration.entriesDecoded} (${migration.durationMs}ms)`
-        : ""),
+        : migration.status === "failed"
+          ? ` migration=failed`
+          : ""),
     );
 
     return {
@@ -289,6 +324,8 @@ export async function createSpineDaemonBridge(
       dbPath: safeStorage.dbPath,
       kernel,
       migration,
+      migrationReport: migration,
+      migrationError: migration.error,
       canonicalizeGateTarget: canonicalizeSpineGateTarget,
       notifyCommitted(_entries: BrokerJournalEntry[]) {
         // SpineBrokerStore writes directly to kernel; no separate mirror step needed.

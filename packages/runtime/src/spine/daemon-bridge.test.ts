@@ -1,6 +1,6 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { createServer, type Server } from "node:http";
-import { existsSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -185,6 +185,10 @@ describe("Spine daemon bridge (unconditional primary + one-shot migration)", () 
 
     try {
       expect(bridge.mode).toBe("primary");
+      expect(bridge.migration.status).toBe("ok");
+      expect(bridge.migration.error).toBeNull();
+      expect(bridge.migrationReport).toEqual(bridge.migration);
+      expect(bridge.migrationError).toBeNull();
       expect(bridge.migration.attempted).toBe(true);
       expect(bridge.migration.migrated).toBe(true);
       expect(bridge.migration.entriesDecoded).toBe(5);
@@ -216,6 +220,8 @@ describe("Spine daemon bridge (unconditional primary + one-shot migration)", () 
         endpointGcIntervalMs: 0,
       });
       openBridges.push(rebooted);
+      expect(rebooted.migration.status).toBe("skipped");
+      expect(rebooted.migration.error).toBeNull();
       expect(rebooted.migration.attempted).toBe(false);
       expect(rebooted.migration.migrated).toBe(false);
       expect(rebooted.kernel.reader.head().seq).toBe(seqAfterMigration);
@@ -1712,6 +1718,138 @@ describe("Spine daemon bridge (unconditional primary + one-shot migration)", () 
       expect(existsSync(`${journalPath}.migrated`)).toBe(true);
     } finally {
       auxStore.close();
+    }
+  });
+
+  test("boots cleanly on spine.sqlite when legacy journal migration fails on an unsupported entry kind", async () => {
+    const dir = makeTempDir("scout-spine-nonfatal-migration-");
+    const journalPath = join(dir, "broker-journal.jsonl");
+
+    // 1. Seed a healthy, populated spine.sqlite first.
+    const seedBridge = await createSpineDaemonBridge({
+      controlHome: dir,
+      nodeId: "node_nonfatal",
+      endpointGcIntervalMs: 0,
+    });
+    seedBridge.kernel.writer.commitBatch([
+      {
+        op: "actor.put",
+        idem: "seed-actor-1",
+        record: {
+          id: "actor_existing",
+          kind: "person",
+          displayName: "Existing Operator",
+          handle: "existing",
+          createdAt: 1000,
+        },
+      },
+      {
+        op: "conversation.put",
+        idem: "seed-conv-1",
+        record: {
+          id: "conv_existing",
+          kind: "channel",
+          title: "Healthy Channel",
+          visibility: "workspace",
+          shareMode: "local",
+          authorityNodeId: "node_nonfatal",
+          participantIds: ["actor_existing"],
+          createdAt: 1000,
+        },
+      },
+    ]);
+    const seededSeq = seedBridge.kernel.reader.head().seq;
+    expect(seededSeq).toBe(2);
+    seedBridge.close();
+
+    // 2. Place a legacy broker-journal.jsonl containing an unsupported entry kind next to spine.sqlite.
+    const rawJournal = `${JSON.stringify({ kind: "future.unknown", id: "x1" })}\n`;
+    writeFileSync(journalPath, rawJournal, "utf8");
+
+    const errorSpy = spyOn(console, "error").mockImplementation(() => {});
+    const logs: string[] = [];
+    try {
+      // 3. createSpineDaemonBridge must NOT throw — broker boots cleanly on spine.sqlite.
+      const bridge = await createSpineDaemonBridge({
+        controlHome: dir,
+        journalPath,
+        nodeId: "node_nonfatal",
+        endpointGcIntervalMs: 0,
+        log: (msg) => logs.push(msg),
+      });
+      openBridges.push(bridge);
+
+      // Journal is preserved untouched on disk (NOT renamed to .migrated).
+      expect(existsSync(journalPath)).toBe(true);
+      expect(existsSync(`${journalPath}.migrated`)).toBe(false);
+      expect(readFileSync(journalPath, "utf8")).toBe(rawJournal);
+
+      // Loud error warning logged and structured migration error exposed.
+      expect(errorSpy).toHaveBeenCalled();
+      expect(
+        errorSpy.mock.calls.some((call) => String(call[0]).includes("legacy journal migration failed")),
+      ).toBe(true);
+      expect(logs.some((line) => line.includes("legacy journal migration failed"))).toBe(true);
+
+      expect(bridge.migration.status).toBe("failed");
+      expect(bridge.migration.attempted).toBe(true);
+      expect(bridge.migration.migrated).toBe(false);
+      expect(bridge.migration.renamedTo).toBeNull();
+      expect(bridge.migration.error).toMatch(/Unsupported legacy journal entry kind "future\.unknown"/i);
+      expect(bridge.migrationReport).toEqual(bridge.migration);
+      expect(bridge.migrationError).toBe(bridge.migration.error);
+
+      const snapshot = bridge.status();
+      expect(snapshot.migration.status).toBe("failed");
+      expect(snapshot.migration.error).toBe(bridge.migration.error);
+      expect(snapshot.migrationReport).toEqual(snapshot.migration);
+      expect(snapshot.migrationError).toBe(bridge.migration.error);
+
+      // Existing Spine records remain readable.
+      expect(bridge.kernel.reader.get("actor", "actor_existing").record?.displayName).toBe("Existing Operator");
+      expect(bridge.kernel.reader.get("conversation", "conv_existing").record?.title).toBe("Healthy Channel");
+
+      // Live Spine writes and HTTP /v1/head + /v1/spine/status work normally.
+      const writeResult = bridge.kernel.writer.commitBatch([
+        {
+          op: "actor.put",
+          idem: "live-actor-after-failed-migration",
+          record: {
+            id: "actor_live",
+            kind: "agent",
+            displayName: "Live Agent",
+            createdAt: 2000,
+          },
+        },
+      ]);
+      expect(writeResult[0]?.seq).toBe(seededSeq + 1);
+      expect(bridge.kernel.reader.head().seq).toBe(seededSeq + 1);
+      expect(bridge.kernel.reader.get("actor", "actor_live").record?.displayName).toBe("Live Agent");
+
+      const { baseUrl } = await mountOnNodeHttp(bridge);
+      const headRes = await fetch(`${baseUrl}/v1/head`);
+      expect(headRes.status).toBe(200);
+      const headJson = (await headRes.json()) as { seq: number };
+      expect(headJson.seq).toBe(seededSeq + 1);
+
+      const statusRes = await fetch(`${baseUrl}/v1/spine/status`);
+      expect(statusRes.status).toBe(200);
+      const statusJson = (await statusRes.json()) as {
+        migration: { status: string; error: string | null };
+        migrationReport: { status: string; error: string | null };
+        migrationError: string | null;
+      };
+      expect(statusJson.migration.status).toBe("failed");
+      expect(statusJson.migration.error).toMatch(/future\.unknown/);
+      expect(statusJson.migrationReport).toEqual(statusJson.migration);
+      expect(statusJson.migrationError).toBe(statusJson.migration.error);
+
+      // Direct callers of migrateLegacyJournalOnce still fail closed.
+      expect(() => migrateLegacyJournalOnce({ kernel: bridge.kernel, journalPath })).toThrow(
+        /Unsupported legacy journal entry kind "future\.unknown"/i,
+      );
+    } finally {
+      errorSpy.mockRestore();
     }
   });
 });
