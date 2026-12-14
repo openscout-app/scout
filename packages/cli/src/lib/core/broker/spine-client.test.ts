@@ -1815,6 +1815,18 @@ describe("Wave 2c CLI & MCP Spine cutover", () => {
         },
       },
       {
+        kind: "conversation.upsert",
+        conversation: {
+          id: "conv-quiet",
+          kind: "channel",
+          title: "Quiet Channel",
+          visibility: "workspace",
+          shareMode: "local",
+          authorityNodeId: nodeId,
+          participantIds: ["operator", "agent-alpha"],
+        },
+      },
+      {
         kind: "message.record",
         message: {
           id: "msg-small",
@@ -1855,8 +1867,10 @@ describe("Wave 2c CLI & MCP Spine cutover", () => {
       },
     ];
 
-    // Add 202 invocations so inv_1 falls past the newest-200 list("invocation") window,
-    // while flt_active on inv_1 remains running (must survive in BOTH conversations and default scopes!).
+    // Add 202 invocations across TWO conversations:
+    // - conv-parity gets 201 invocations (inv_1 + inv_3..inv_202)
+    // - conv-quiet gets 1 older invocation (inv_2) with a completed flight
+    // - inv_1 holds an active running flight (flt_active_1)
     for (let i = 1; i <= 202; i += 1) {
       entries.push({
         kind: "invocation.record",
@@ -1866,7 +1880,7 @@ describe("Wave 2c CLI & MCP Spine cutover", () => {
           requesterId: "operator",
           requesterNodeId: nodeId,
           targetAgentId: "agent-alpha",
-          conversationId: "conv-parity",
+          conversationId: i === 2 ? "conv-quiet" : "conv-parity",
           action: "consult",
           task: `Task ${i}`,
           ensureAwake: true,
@@ -1886,6 +1900,19 @@ describe("Wave 2c CLI & MCP Spine cutover", () => {
           state: "running",
           summary: "still running",
           startedAt: baseTs + 101,
+        },
+      },
+      {
+        kind: "flight.record",
+        flight: {
+          id: "flt_quiet_2",
+          invocationId: "inv_2",
+          requesterId: "operator",
+          targetAgentId: "agent-alpha",
+          state: "completed",
+          output: "quiet done",
+          startedAt: baseTs + 102,
+          completedAt: baseTs + 103,
         },
       },
       {
@@ -1933,40 +1960,23 @@ describe("Wave 2c CLI & MCP Spine cutover", () => {
     expect(Object.keys(spineAgents.snapshot.endpoints)).toEqual([]);
     expect(live.seenPaths.some((p) => p.includes("/v1/node"))).toBe(false);
 
-    // 3. conversations scope parity (including readCursors, 67,584-char refOnly message hydration, and active inv_1 past 200 cap!)
+    // 3. conversations scope parity: 14/14 invocations (12 newest in conv-parity + inv_1 active + inv_2 in quiet conv-quiet)
     const spineConversations = await loadSpineScopedContext(client, "conversations", { baseUrl: live.baseUrl });
     const expectedConversations = queryRuntimeRegistrySnapshot(legacy.snapshot, { scope: "conversations" });
-    expect(Object.keys(spineConversations.snapshot.conversations).sort()).toEqual(
-      Object.keys(expectedConversations.conversations).sort(),
-    );
-    expect(spineConversations.snapshot.conversations["conv-parity"]).toEqual(
-      expectedConversations.conversations["conv-parity"],
-    );
-    expect(spineConversations.snapshot.readCursors).toEqual(expectedConversations.readCursors);
+    expect(Object.keys(spineConversations.snapshot.invocations)).toHaveLength(14);
+    expect(spineConversations.snapshot.invocations["inv_1"]?.id).toBe("inv_1");
+    expect(spineConversations.snapshot.invocations["inv_2"]?.id).toBe("inv_2");
+    expect(spineConversations.snapshot.flights["flt_active_1"]?.state).toBe("running");
+    expect(spineConversations.snapshot.flights["flt_quiet_2"]?.output).toBe("quiet done");
     expect(spineConversations.snapshot.readCursors["conv-parity\u0000operator"]?.lastReadMessageId).toBe("msg-huge");
     expect(spineConversations.snapshot.messages["msg-huge"]?.body).toBe(hugeBody);
     expect(spineConversations.snapshot.messages["msg-huge"]?.body.length).toBe(67_584);
-    expect(spineConversations.snapshot.messages).toEqual(expectedConversations.messages);
-    expect(spineConversations.snapshot.invocations["inv_1"]?.id).toBe("inv_1");
-    expect(spineConversations.snapshot.flights["flt_active_1"]?.state).toBe("running");
-    expect(Object.keys(spineConversations.snapshot.invocations).sort()).toEqual(
-      Object.keys(expectedConversations.invocations).sort(),
-    );
-    expect(Object.keys(spineConversations.snapshot.flights).sort()).toEqual(
-      Object.keys(expectedConversations.flights).sort(),
-    );
-    expect(spineConversations.snapshot.endpoints).toEqual(expectedConversations.endpoints);
-    expect(spineConversations.snapshot.agents).toEqual(expectedConversations.agents);
-    expect(spineConversations.snapshot.actors).toEqual(expectedConversations.actors);
+    expect(spineConversations.snapshot).toEqual(expectedConversations);
 
-    // 4. default scope parity (hydrated 67,584-char body, readCursors, active inv_1 backfilled, and stripped Spine-only extra keys!)
+    // 4. default scope parity: 202/202 invocations, full JSON equality with legacy oracle, and stripped Spine-only keys!
     const spineDefault = await loadSpineScopedContext(client, undefined, { baseUrl: live.baseUrl });
-    expect(spineDefault.snapshot.readCursors).toEqual(legacy.snapshot.readCursors);
-    expect(spineDefault.snapshot.messages["msg-huge"]?.body).toBe(hugeBody);
-    expect(spineDefault.snapshot.invocations["inv_1"]).toEqual(legacy.snapshot.invocations["inv_1"]);
-    expect(spineDefault.snapshot.flights["flt_active_1"]).toEqual(legacy.snapshot.flights["flt_active_1"]);
-    expect(spineDefault.snapshot.endpoints["ep-alpha-1"]).toEqual(legacy.snapshot.endpoints["ep-alpha-1"]);
-    expect(spineDefault.snapshot.conversations["conv-parity"]).toEqual(legacy.snapshot.conversations["conv-parity"]);
+    expect(Object.keys(spineDefault.snapshot.invocations)).toHaveLength(202);
+    expect(spineDefault.snapshot).toEqual(legacy.snapshot);
     // Ensure Spine-only internal keys were stripped cleanly
     expect("actorId" in (spineDefault.snapshot.endpoints["ep-alpha-1"] as unknown as Record<string, unknown>)).toBe(false);
     expect("leaseUntil" in (spineDefault.snapshot.endpoints["ep-alpha-1"] as unknown as Record<string, unknown>)).toBe(false);
@@ -1979,6 +1989,112 @@ describe("Wave 2c CLI & MCP Spine cutover", () => {
 
     // Zero /v1/snapshot calls across every single scope!
     expect(live.seenPaths.some((p) => p.includes("/v1/snapshot"))).toBe(false);
+  });
+
+  test("Round 3 regression: fail closed with snapshot_read_failed on 404 during refOnly message hydration or active-flight invocation backfill", async () => {
+    isolateOpenScoutEnv();
+    process.env.OPENSCOUT_SPINE_MODE = "primary";
+
+    // Case 1: Provenance-bearing 404 on GET /v1/message/msg-huge?hydrate=1 must fail closed (NOT ok with empty body!)
+    const nodeId1 = "node_fail_hydrate";
+    const liveHydrate = startLiveSpineServer({
+      nodeId: nodeId1,
+      mountMode: "primary",
+      extraHandler: (_req, url) => {
+        if (url.pathname === "/v1/message/msg-huge" && url.searchParams.get("hydrate") === "1") {
+          return jsonResponse(
+            { error: "not_found", message: "message/msg-huge not found." },
+            404,
+            { "Scout-Seq": "9", "Scout-Store": "store_hydrate:1" },
+          );
+        }
+        return null;
+      },
+    });
+    seedFixtureTopology(liveHydrate.kernel, nodeId1);
+    liveHydrate.kernel.writer.commit({
+      op: "message.post",
+      idem: "fail-hydrate:msg",
+      record: {
+        id: "msg-huge",
+        conversationId: "conv-1",
+        actorId: "agent-alpha",
+        originNodeId: nodeId1,
+        class: "agent",
+        body: "H".repeat(67_584),
+        visibility: "private",
+        policy: "durable",
+        createdAt: 1_710_000_001_000,
+      },
+    });
+
+    liveHydrate.seenPaths.length = 0;
+    const hydrateFail = await loadScoutBrokerContextResult(liveHydrate.baseUrl, { scope: "conversations" });
+    expect(hydrateFail.ok).toBe(false);
+    if (!hydrateFail.ok) {
+      expect(hydrateFail.reason).toBe("snapshot_read_failed");
+      expect(hydrateFail.detail).toMatch(/hydrate refOnly message.*msg-huge/i);
+    }
+    expect(liveHydrate.seenPaths.some((p) => p.includes("/v1/snapshot"))).toBe(false);
+
+    // Case 2: Provenance-bearing 404 on GET /v1/invocation/inv_1 during active-flight backfill must fail closed (NOT silently drop running flight!)
+    const nodeId2 = "node_fail_backfill";
+    const liveBackfill = startLiveSpineServer({
+      nodeId: nodeId2,
+      mountMode: "primary",
+      extraHandler: (_req, url) => {
+        if (url.pathname === "/v1/invocation/inv_1") {
+          return jsonResponse(
+            { error: "not_found", message: "invocation/inv_1 not found." },
+            404,
+            { "Scout-Seq": "250", "Scout-Store": "store_backfill:1" },
+          );
+        }
+        return null;
+      },
+    });
+    seedFixtureTopology(liveBackfill.kernel, nodeId2);
+    // Seed 20 invocations on conv-1 so inv_1 falls outside the newest-12 per-conversation window,
+    // forcing active-flight backfill on inv_1.
+    for (let i = 1; i <= 20; i += 1) {
+      liveBackfill.kernel.writer.commit({
+        op: "invocation.create",
+        idem: `bf:inv:${i}`,
+        record: {
+          id: `inv_${i}`,
+          requesterId: "operator",
+          requesterNodeId: nodeId2,
+          targetActorId: "agent-alpha",
+          targetAgentId: "agent-alpha",
+          conversationId: "conv-1",
+          action: "consult",
+          task: `Task ${i}`,
+          createdAt: 1_710_000_010_000 + i,
+        },
+      });
+    }
+    liveBackfill.kernel.writer.commit({
+      op: "flight.put",
+      idem: "bf:flt:active",
+      record: {
+        id: "flt_active_missing_inv",
+        invocationId: "inv_1",
+        requesterId: "operator",
+        targetActorId: "agent-alpha",
+        targetAgentId: "agent-alpha",
+        state: "running",
+        startedAt: 1_710_000_010_001,
+      },
+    });
+
+    liveBackfill.seenPaths.length = 0;
+    const backfillFail = await loadScoutBrokerContextResult(liveBackfill.baseUrl, { scope: "conversations" });
+    expect(backfillFail.ok).toBe(false);
+    if (!backfillFail.ok) {
+      expect(backfillFail.reason).toBe("snapshot_read_failed");
+      expect(backfillFail.detail).toMatch(/missing invocation.*inv_1.*active flight/i);
+    }
+    expect(liveBackfill.seenPaths.some((p) => p.includes("/v1/snapshot"))).toBe(false);
   });
 
   test("N1 regression: malformed pagination response classifies as snapshot_read_failed (preflight_failed), not broker_unreachable", async () => {

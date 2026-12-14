@@ -583,6 +583,8 @@ function currentLocalAgentRecords(
  * projections (`identity`, `agents`, `conversations`), and keeping history
  * reads strictly bounded (never fetching unwindowed lifetime history).
  */
+const CONVERSATIONS_SCOPE_INVOCATIONS_PER_CONV = 12;
+
 export async function loadSpineScopedContext(
   client: SpineClient,
   scope?: SpineBrokerContextScope,
@@ -599,7 +601,7 @@ export async function loadSpineScopedContext(
   const fetchMembers = scope === "conversations" || scope === undefined;
   const fetchFlights = scope === "conversations" || scope === undefined;
   const fetchMessages = scope === "conversations" || scope === undefined;
-  const fetchInvocations = scope === "conversations" || scope === undefined;
+  const fetchDefaultInvocations = scope === undefined;
 
   const [
     rawNodes,
@@ -610,7 +612,7 @@ export async function loadSpineScopedContext(
     rawFlights,
     rawActiveFlightBuckets,
     rawMessages,
-    rawInvocations,
+    rawDefaultInvocations,
   ] = await Promise.all([
     fetchNodes
       ? listSpineCollectionPaginated<Record<string, unknown>>(client, "node", {
@@ -640,10 +642,10 @@ export async function loadSpineScopedContext(
           signal: options.signal,
         })
       : Promise.resolve([]),
-    fetchFlights
+    fetchFlights && scope === undefined
       ? listSpineCollectionPaginated<Record<string, unknown>>(client, "flight", {
           pageSize,
-          maxItems: options.flightLimit ?? DEFAULT_BOUNDED_FLIGHT_LIMIT,
+          maxItems: options.flightLimit,
           signal: options.signal,
         })
       : Promise.resolve([]),
@@ -665,10 +667,10 @@ export async function loadSpineScopedContext(
           signal: options.signal,
         })
       : Promise.resolve([]),
-    fetchInvocations
+    fetchDefaultInvocations
       ? listSpineCollectionPaginated<Record<string, unknown>>(client, "invocation", {
           pageSize,
-          maxItems: options.invocationLimit ?? DEFAULT_BOUNDED_INVOCATION_LIMIT,
+          maxItems: options.invocationLimit,
           signal: options.signal,
         })
       : Promise.resolve([]),
@@ -757,6 +759,7 @@ export async function loadSpineScopedContext(
     }
 
     // Hydrate bounded refOnly messages (64 KiB .. 2 MiB) so large bodies match legacy parity.
+    // Fail closed on hydration errors (including 404) rather than silently returning body: "".
     const hydratedMessages = await Promise.all(
       rawMessages.map(async (raw) => {
         if (!isPlainRecord(raw)) return raw;
@@ -779,13 +782,21 @@ export async function loadSpineScopedContext(
                 hydrate: true,
                 ...(options.signal ? { signal: options.signal } : {}),
               });
-              if (isPlainRecord(point.record) && typeof point.record.body === "string") {
-                return { ...raw, body: point.record.body };
+              if (!isPlainRecord(point.record) || typeof point.record.body !== "string") {
+                throw new SpineTransportError(
+                  `Spine failed to hydrate refOnly message "${raw.id}": response missing string body`,
+                  { code: "message_hydrate_failed", meta: point.meta, retryable: false },
+                );
               }
+              return { ...raw, body: point.record.body };
             } catch (error) {
-              if (!(error instanceof SpineError && error.status === 404)) {
-                throw error;
+              if (error instanceof SpineError && error.status === 404) {
+                throw new SpineTransportError(
+                  `Spine failed to hydrate refOnly message "${raw.id}": ${error.message}`,
+                  { code: "message_hydrate_failed", meta: error.meta, retryable: false, cause: error },
+                );
               }
+              throw error;
             }
           }
         }
@@ -801,13 +812,38 @@ export async function loadSpineScopedContext(
     }
 
     const invocations: Record<string, InvocationRequest> = {};
-    for (const raw of rawInvocations) {
-      if (!isPlainRecord(raw)) continue;
-      const invocation = normalizeInvocationRecord(raw);
-      if (invocation) invocations[invocation.id] = invocation;
+    if (scope === "conversations") {
+      // Match queryRuntimeRegistrySnapshot({ scope: "conversations" }) exactly:
+      // fetch the newest 12 invocations per conversation via indexed conversationId filter
+      // so quiet conversations are never starved by noisy ones.
+      const conversationIds = Object.keys(conversations);
+      const perConvInvocationBuckets = await Promise.all(
+        conversationIds.map((conversationId) =>
+          listSpineCollectionPaginated<Record<string, unknown>>(client, "invocation", {
+            filter: { conversationId },
+            pageSize: CONVERSATIONS_SCOPE_INVOCATIONS_PER_CONV,
+            maxItems: CONVERSATIONS_SCOPE_INVOCATIONS_PER_CONV,
+            signal: options.signal,
+          }),
+        ),
+      );
+      for (const bucket of perConvInvocationBuckets) {
+        for (const raw of bucket) {
+          if (!isPlainRecord(raw)) continue;
+          const invocation = normalizeInvocationRecord(raw);
+          if (invocation) invocations[invocation.id] = invocation;
+        }
+      }
+    } else {
+      for (const raw of rawDefaultInvocations) {
+        if (!isPlainRecord(raw)) continue;
+        const invocation = normalizeInvocationRecord(raw);
+        if (invocation) invocations[invocation.id] = invocation;
+      }
     }
 
-    // Backfill invocations referenced by active flights that fell outside the bounded invocation window.
+    // Backfill invocations referenced by active flights that fell outside the fetched window.
+    // Fail closed on 404 rather than silently dropping a live active flight.
     const missingActiveInvocationIds = new Set<string>();
     for (const flight of Object.values(flights)) {
       if (
@@ -825,17 +861,51 @@ export async function loadSpineScopedContext(
             const point = await client.get<Record<string, unknown>>("invocation", invId, {
               ...(options.signal ? { signal: options.signal } : {}),
             });
-            return isPlainRecord(point.record) ? normalizeInvocationRecord(point.record) : null;
+            const normalized = isPlainRecord(point.record) ? normalizeInvocationRecord(point.record) : null;
+            if (!normalized) {
+              throw new SpineTransportError(
+                `Spine failed to backfill active-flight invocation "${invId}": malformed invocation payload`,
+                { code: "invocation_backfill_failed", meta: point.meta, retryable: false },
+              );
+            }
+            return normalized;
           } catch (error) {
             if (error instanceof SpineError && error.status === 404) {
-              return null;
+              throw new SpineTransportError(
+                `Spine missing invocation "${invId}" referenced by active flight: ${error.message}`,
+                { code: "invocation_backfill_failed", meta: error.meta, retryable: false, cause: error },
+              );
             }
             throw error;
           }
         }),
       );
       for (const invocation of backfilled) {
-        if (invocation) invocations[invocation.id] = invocation;
+        invocations[invocation.id] = invocation;
+      }
+    }
+
+    // In conversations scope, fetch flights for every selected conversation invocation via
+    // indexed invocationId filter so completed flights on quiet conversations are retained too.
+    if (scope === "conversations") {
+      const selectedInvocationIds = Object.keys(invocations);
+      if (selectedInvocationIds.length > 0) {
+        const flightBuckets = await Promise.all(
+          selectedInvocationIds.map((invocationId) =>
+            listSpineCollectionPaginated<Record<string, unknown>>(client, "flight", {
+              filter: { invocationId },
+              pageSize,
+              signal: options.signal,
+            }),
+          ),
+        );
+        for (const bucket of flightBuckets) {
+          for (const raw of bucket) {
+            if (!isPlainRecord(raw)) continue;
+            const flight = normalizeFlightRecord(raw);
+            if (flight) flights[flight.id] = flight;
+          }
+        }
       }
     }
 
