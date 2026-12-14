@@ -3466,6 +3466,63 @@ describe("sendScoutMessage", () => {
     });
   });
 
+  test("treats the operator's name as the operator, not a relay agent to register", async () => {
+    const home = useIsolatedOpenScoutHome();
+    const scratch = join(home, "scratch");
+    mkdirSync(scratch, { recursive: true });
+    process.env.OPENSCOUT_OPERATOR_NAME = "arach";
+    const requests: string[] = [];
+    const postedActorIds: string[] = [];
+    const captured: { message?: { actorId: string } } = {};
+    const snapshot = {
+      actors: {},
+      agents: {},
+      endpoints: {},
+      conversations: {},
+      messages: {},
+      flights: {},
+    };
+    globalThis.fetch = (async (input, init) => {
+      const request = input instanceof Request ? input : new Request(input, init);
+      const url = new URL(request.url);
+      requests.push(`${request.method} ${url.pathname}`);
+      if (request.method === "GET" && url.pathname === "/health") {
+        return jsonResponse({ ok: true, nodeId: "node-1", meshId: "mesh-1" });
+      }
+      if (request.method === "GET" && url.pathname === "/v1/node") {
+        return jsonResponse({ id: "node-1", capabilities: ["ask-reply/1"] });
+      }
+      if (request.method === "GET" && url.pathname === "/v1/snapshot") {
+        return jsonResponse(snapshot);
+      }
+      if (request.method === "POST" && url.pathname === "/v1/actors") {
+        postedActorIds.push(((await request.json()) as { id: string }).id);
+        return jsonResponse({ ok: true });
+      }
+      if (request.method === "POST" && url.pathname === "/v1/conversations") {
+        return jsonResponse({ ok: true });
+      }
+      if (request.method === "POST" && url.pathname === "/v1/messages") {
+        captured.message = await request.json() as { actorId: string };
+        return jsonResponse({ ok: true });
+      }
+      return jsonResponse({ error: "not found" }, 404);
+    }) as typeof fetch;
+
+    const senderId = await resolveScoutSenderId(null, scratch, {} as NodeJS.ProcessEnv);
+    expect(senderId).toBe("arach");
+    await sendScoutMessage({
+      senderId,
+      body: "status update",
+      channel: "huddle-v1",
+      currentDirectory: scratch,
+    });
+
+    expect(captured.message?.actorId).toBe("operator");
+    expect(postedActorIds).not.toContain("arach");
+    expect(requests).not.toContain("POST /v1/agents");
+  });
+
   test("uses explicit send target as route intent and leaves body mentions as text", async () => {
     useIsolatedOpenScoutHome();
 
