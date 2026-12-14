@@ -1,6 +1,7 @@
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 
+import { redactSecrets } from "@openscout/agent-sessions/secret-redaction";
 import type { RuntimeMcpServerConfig } from "./mcp-discovery.js";
 import { resolveOpenScoutSupportPaths } from "./support-paths.js";
 
@@ -38,7 +39,7 @@ export async function loadRuntimeMcpServerCatalog(
     }
     return {
       servers: [],
-      warnings: [`Could not read MCP server catalog at ${path}: ${error instanceof Error ? error.message : String(error)}`],
+      warnings: [redactSecrets(`Could not read MCP server catalog at ${path}: ${error instanceof Error ? error.message : String(error)}`).slice(0, 512)],
     };
   }
 }
@@ -47,7 +48,7 @@ export function normalizeRuntimeMcpServerCatalogFile(
   value: unknown,
   options: { sourcePath?: string } = {},
 ): RuntimeMcpServerCatalogLoadResult {
-  if (!value || typeof value !== "object") {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
     return {
       servers: [],
       warnings: ["MCP server catalog must be a JSON object."],
@@ -57,22 +58,26 @@ export function normalizeRuntimeMcpServerCatalogFile(
   const file = value as RuntimeMcpServerCatalogFile;
   const rawServers = Array.isArray(file.servers) ? file.servers : [];
   const warnings: string[] = [];
-  const servers: RuntimeMcpServerConfig[] = [];
+  const servers = new Map<string, RuntimeMcpServerConfig>();
 
   rawServers.forEach((rawServer, index) => {
     const server = normalizeMcpServerConfig(rawServer);
     if (server) {
-      servers.push(server);
+      // Resolve overrides before starting any process, including a later disable.
+      if (servers.has(server.id)) {
+        warnings.push(redactSecrets(`Duplicate MCP server id "${server.id}" at entry ${index}; using the later entry.`));
+      }
+      servers.set(server.id, server);
       return;
     }
-    warnings.push(`Ignored invalid MCP server entry ${index} in ${options.sourcePath ?? "catalog"}.`);
+    warnings.push(redactSecrets(`Ignored invalid MCP server entry ${index} in ${options.sourcePath ?? "catalog"}.`));
   });
 
-  return { servers, warnings };
+  return { servers: [...servers.values()], warnings };
 }
 
 function normalizeMcpServerConfig(value: unknown): RuntimeMcpServerConfig | null {
-  if (!value || typeof value !== "object") {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
     return null;
   }
   const raw = value as Record<string, unknown>;
@@ -104,7 +109,7 @@ function normalizeStringArray(value: unknown): string[] | undefined {
 }
 
 function normalizeStringRecord(value: unknown): Record<string, string | undefined> | undefined {
-  if (!value || typeof value !== "object") {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
     return undefined;
   }
   const out: Record<string, string | undefined> = {};
