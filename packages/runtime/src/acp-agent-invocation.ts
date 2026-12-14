@@ -36,10 +36,16 @@ export function acpSupervisorVerdict(
   }
 }
 import { acpPermissionPresentation, acpPermissionTool } from "./acp-permission-tool.js";
+import {
+  ANTIGRAVITY_ACP_DESCRIPTOR,
+  acpHarnessForAdapter,
+  acpTransportForAdapter,
+  type AcpAdapterType,
+} from "./harness-adapter/runtime-descriptors.js";
 import { RequesterWaitTimeoutError } from "./requester-timeout.js";
 
 export interface AcpAgentInvocationOptions {
-  adapterType: "grok-acp" | "kimi-acp" | "cursor-acp" | "opencode-acp" | "devin-acp" | "antigravity-acp";
+  adapterType: AcpAdapterType;
   label: string;
   /** Stable broker/runtime session id. It is not an ACP provider session id. */
   sessionId: string;
@@ -128,21 +134,11 @@ export async function hasLiveAcpWorker(poolKey: string): Promise<boolean> {
 }
 
 function harnessForAdapter(adapterType: AcpAgentInvocationOptions["adapterType"]): LocalAgentHarness {
-  if (adapterType === "grok-acp") return "grok";
-  if (adapterType === "kimi-acp") return "kimi";
-  if (adapterType === "opencode-acp") return "opencode";
-  if (adapterType === "antigravity-acp") return "antigravity";
-  if (adapterType === "devin-acp") return "devin";
-  return "cursor";
+  return acpHarnessForAdapter(adapterType);
 }
 
 function transportForAdapter(adapterType: AcpAgentInvocationOptions["adapterType"]): LocalAgentTransport {
-  if (adapterType === "grok-acp") return "grok_acp";
-  if (adapterType === "kimi-acp") return "kimi_acp";
-  if (adapterType === "opencode-acp") return "opencode_acp";
-  if (adapterType === "antigravity-acp") return "antigravity_acp";
-  if (adapterType === "devin-acp") return "devin_acp";
-  return "cursor_acp";
+  return acpTransportForAdapter(adapterType);
 }
 
 function resolvedPoolKey(options: AcpAgentInvocationOptions): string {
@@ -522,8 +518,8 @@ export function invokeAntigravityAcpAgent(options: Omit<AcpAgentInvocationOption
   const envPermissionMode = process.env.OPENSCOUT_ANTIGRAVITY_PERMISSION_MODE?.trim();
   return invokeAcpAgent({
     ...options,
-    adapterType: "antigravity-acp",
-    label: "Google Antigravity",
+    adapterType: ANTIGRAVITY_ACP_DESCRIPTOR.adapterType,
+    label: ANTIGRAVITY_ACP_DESCRIPTOR.label,
     adapterOptions: {
       // agy already allows what its own settings.json allows; what it asks
       // about goes to Scout's permission supervisor, which continues what the

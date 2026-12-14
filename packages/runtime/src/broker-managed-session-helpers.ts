@@ -12,9 +12,17 @@ import {
   type PairingSession,
 } from "./pairing-session-agents.js";
 import type { LiveTerminalSession } from "./live-terminal-session.js";
+import {
+  LIVE_TERMINAL_HARNESS_NAMES,
+  isManagedLocalSessionTransport,
+  managedLocalSessionTransportDescriptor,
+  transportUsesThreadId,
+  type ManagedLocalSessionHarness,
+  type ManagedLocalSessionTransport,
+} from "./harness-adapter/runtime-descriptors.js";
 import { resolveAgentLabel, type RuntimeSnapshot } from "./scout-dispatcher.js";
 
-export type ManagedLocalSessionTransport = "codex_app_server" | "claude_stream_json" | "antigravity_acp";
+export type { ManagedLocalSessionTransport };
 
 export function localAgentMetadataSource(metadata: Record<string, unknown> | undefined): string | null {
   const source = metadata?.source;
@@ -179,9 +187,8 @@ export function managedLocalSessionDefaultDisplayName(input: {
   cwd: string;
 }): string {
   const projectName = basename(input.projectRoot ?? input.cwd) || input.cwd;
-  if (input.transport === "codex_app_server") return `Codex (${projectName})`;
-  if (input.transport === "antigravity_acp") return `Antigravity (${projectName})`;
-  return `Claude (${projectName})`;
+  const { displayName } = managedLocalSessionTransportDescriptor(input.transport);
+  return `${displayName} (${projectName})`;
 }
 
 export function suggestedManagedLocalSessionSelector(input: {
@@ -190,12 +197,8 @@ export function suggestedManagedLocalSessionSelector(input: {
   cwd: string;
 }): string {
   const projectName = normalizeAgentSelectorSegment(basename(input.projectRoot ?? input.cwd) || "session") || "session";
-  const prefix = input.transport === "codex_app_server"
-    ? "codex"
-    : input.transport === "antigravity_acp"
-      ? "antigravity"
-      : "claude";
-  return `@${prefix}-${projectName}`;
+  const { selectorPrefix } = managedLocalSessionTransportDescriptor(input.transport);
+  return `@${selectorPrefix}-${projectName}`;
 }
 
 export function buildManagedLocalSessionAgent(input: {
@@ -241,7 +244,7 @@ export function buildManagedLocalSessionAgent(input: {
 export function buildManagedLocalSessionEndpointBinding(input: {
   agentId: string;
   transport: ManagedLocalSessionTransport;
-  harness: "codex" | "claude" | "antigravity";
+  harness: ManagedLocalSessionHarness;
   sessionId: string;
   cwd: string;
   projectRoot?: string;
@@ -285,7 +288,7 @@ export function buildManagedLocalSessionEndpointBinding(input: {
       transport: input.transport,
       project: projectName,
       projectRoot,
-      threadId: input.transport === "codex_app_server" ? input.sessionId : undefined,
+      threadId: transportUsesThreadId(input.transport) ? input.sessionId : undefined,
       externalSessionId: input.sessionId,
       startedAt: String(Date.now()),
     },
@@ -337,15 +340,6 @@ export function buildManagedLocalSessionPairingEndpointBinding(input: {
     },
   };
 }
-
-const LIVE_TERMINAL_HARNESS_NAMES: Record<LiveTerminalSession["harness"], string> = {
-  claude: "Claude",
-  grok: "Grok",
-  codex: "Codex",
-  pi: "Pi",
-  kimi: "Kimi",
-  opencode: "OpenCode",
-};
 
 export function liveTerminalDefaultDisplayName(input: { harness: LiveTerminalSession["harness"]; projectRoot?: string; cwd: string }): string {
   const projectName = basename(input.projectRoot ?? input.cwd) || input.cwd;
@@ -494,9 +488,7 @@ export function managedLocalSessionEndpointForAgent(
     endpoint.agentId === agentId
     && endpoint.nodeId === nodeId
     && (
-      endpoint.transport === "codex_app_server"
-      || endpoint.transport === "claude_stream_json"
-      || endpoint.transport === "antigravity_acp"
+      isManagedLocalSessionTransport(endpoint.transport)
       || endpoint.transport === "pairing_bridge"
       || ((endpoint.transport === "tmux" || endpoint.transport === "ghostty" || endpoint.transport === "rex") && endpoint.metadata?.attachedLive === true)
     )

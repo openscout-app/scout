@@ -2,6 +2,7 @@ import {
   invokeAcpAgent,
   type AcpAgentInvocationResult,
 } from "./acp-agent-invocation.js";
+import { KIMI_ACP_DESCRIPTOR } from "./harness-adapter/runtime-descriptors.js";
 
 export interface KimiAcpInvocationOptions {
   sessionId: string;
@@ -25,8 +26,8 @@ export async function invokeKimiAcpAgent(
   const envPermissionMode = process.env.OPENSCOUT_KIMI_PERMISSION_MODE?.trim();
   return await invokeAcpAgent({
     ...options,
-    adapterType: "kimi-acp",
-    label: "Kimi Code ACP",
+    adapterType: KIMI_ACP_DESCRIPTOR.adapterType,
+    label: KIMI_ACP_DESCRIPTOR.label,
     adapterOptions: {
       // Interactive, as for Antigravity: each session/request_permission goes
       // to Scout's permission supervisor, which continues what the operator's

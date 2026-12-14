@@ -32,6 +32,15 @@ import {
 import type { InPlaceProbe } from "./in-place/deliver.js";
 import { inPlaceSessionForEndpoint } from "./in-place/invoke.js";
 import {
+  harnessFailsClosedOnUnboundHeldSession,
+  harnessUsesTmuxSessionObservation,
+  transportAllowsOfflineCandidateReuse,
+  transportDefaultSessionPlacement,
+  transportSupportsDirectSessionPreparation,
+  transportUsesMetadataOnlyProviderSessionId,
+  transportUsesThreadId,
+} from "./harness-adapter/runtime-descriptors.js";
+import {
   discardAdoptedSessionEvidence,
   endpointSessionIdIsUnverified,
   sessionObservationMetadata,
@@ -131,7 +140,7 @@ export function promoteLocalEndpointProviderSession(
     || null;
   // Pi's direct result id is the Scout adapter/runtime key, not Pi's native
   // session identity. Only provider metadata may promote a Pi endpoint.
-  const reportedSessionId = endpoint.transport === "pi_rpc"
+  const reportedSessionId = transportUsesMetadataOnlyProviderSessionId(endpoint.transport)
     ? metadataProviderSessionId
     : result.externalSessionId?.trim() || metadataProviderSessionId;
   return {
@@ -142,7 +151,7 @@ export function promoteLocalEndpointProviderSession(
       ...(reportedSessionId ? {
         externalSessionId: reportedSessionId,
         pendingExternalSession: false,
-        ...(endpoint.transport === "codex_app_server" ? { threadId: reportedSessionId } : {}),
+        ...(transportUsesThreadId(endpoint.transport) ? { threadId: reportedSessionId } : {}),
       } : {}),
     },
   };
@@ -163,7 +172,7 @@ export class BrokerLocalEndpointResolver {
       includeOffline: true,
     }).filter((endpoint) => {
       if (endpoint.state === "offline"
-        && (endpoint.transport !== "codex_app_server" || hasRetiredEndpointRegistration(endpoint))) return false;
+        && (!transportAllowsOfflineCandidateReuse(endpoint.transport) || hasRetiredEndpointRegistration(endpoint))) return false;
       if (endpoint.metadata?.staleLocalRegistration === true) {
         return false;
       }
@@ -194,7 +203,7 @@ export class BrokerLocalEndpointResolver {
       targetSessionId,
       { includeWakeable: invocation.ensureAwake },
     );
-    if (existing?.transport === "codex_app_server" && existing.state === "offline") {
+    if (transportAllowsOfflineCandidateReuse(existing?.transport) && existing?.state === "offline") {
       // Only the physical connection probe admits this offline candidate.
       // Repair historical turn-failure latches without replacing the session.
       existing = { ...existing, state: "idle", metadata: clearEndpointFailureMetadata(existing.metadata) };
@@ -295,13 +304,13 @@ export class BrokerLocalEndpointResolver {
           throw new Error("The agent workspace is retiring or retired. Start a fresh session to continue.");
         }
         try {
-          const checked = endpoint.transport === "tmux" && endpoint.harness === "claude"
+          const checked = endpoint.transport === "tmux" && harnessUsesTmuxSessionObservation(endpoint.harness)
             ? await this.withObservedSessionEvidence(endpoint, { verifyIdentity: true, invocation })
             : { endpoint };
           if (!endpointMatchesTargetSession(checked.endpoint, targetSessionId!)) {
             throw new Error(`session_identity_mismatch: session ${targetSessionId} is not the current native session`);
           }
-          if (endpoint.transport === "tmux" && endpoint.harness === "claude" && hasExplicitRuntime) {
+          if (endpoint.transport === "tmux" && harnessUsesTmuxSessionObservation(endpoint.harness) && hasExplicitRuntime) {
             assertEndpointObservedRuntimeMatches(checked.endpoint, invocation, this.now(), checked.resumeHarness);
           }
           if (checked.resumeHarness) {
@@ -327,7 +336,7 @@ export class BrokerLocalEndpointResolver {
           }
           // Preparation can fail independently of an already-live Codex
           // connection. Surface that error, but do not latch its route offline.
-          if (endpoint.transport === "codex_app_server" && await this.endpointIsAlive(endpoint)) {
+          if (transportAllowsOfflineCandidateReuse(endpoint.transport) && await this.endpointIsAlive(endpoint)) {
             await this.options.persistEndpoint({ ...endpoint, state: "idle" });
             throw error;
           }
@@ -471,8 +480,8 @@ ForInvocation` settles that debt for the transports that can be asked directly
     options: { verifyIdentity: boolean; invocation: InvocationRequest },
   ): Promise<{ endpoint: AgentEndpoint; resumeHarness?: string }> {
     const adopted = typeof endpoint.metadata?.externalSessionAdoptedAt === "number";
-    const tmuxClaude = endpoint.transport === "tmux" && endpoint.harness === "claude";
-    if (!tmuxClaude && !adopted && !options.verifyIdentity && observedRuntimeForEndpoint(endpoint).model) return { endpoint };
+    const tmuxObservedHarness = endpoint.transport === "tmux" && harnessUsesTmuxSessionObservation(endpoint.harness);
+    if (!tmuxObservedHarness && !adopted && !options.verifyIdentity && observedRuntimeForEndpoint(endpoint).model) return { endpoint };
     const observed = await this.observedEndpoint(endpoint);
     if (!observed) {
       const quarantined = discardAdoptedSessionEvidence(endpoint);
@@ -481,13 +490,13 @@ ForInvocation` settles that debt for the transports that can be asked directly
       const exactNative = target && target !== endpoint.id && target !== endpoint.sessionId;
       if (
         !adopted
-        && tmuxClaude
+        && tmuxObservedHarness
         && (options.invocation.execution?.model || options.invocation.execution?.reasoningEffort)
         && !provisionedRuntimeForPendingEndpoint(endpoint, this.now())
       ) {
         throw new Error(`session_runtime_unobserved: session ${target ?? endpoint.sessionId ?? endpoint.id} has no current model or effort observation`);
       }
-      if (!adopted && exactNative && endpoint.transport === "tmux" && endpoint.harness === "claude") {
+      if (!adopted && exactNative && tmuxObservedHarness) {
         // A configured-agent restart creates a fresh context. A flat
         // dispatch or a one-off with a durable native id can use --resume.
         const canResume = (endpoint.metadata?.flatDispatch === true || canResumeOneOffTmuxWorker(endpoint))
@@ -501,7 +510,7 @@ ForInvocation` settles that debt for the transports that can be asked directly
         } };
         await this.options.persistEndpoint(awaitingResume);
         // This is a supported routing hint, not a persisted runtime observation.
-        return { endpoint: awaitingResume, resumeHarness: "claude" };
+        return { endpoint: awaitingResume, resumeHarness: endpoint.harness };
       }
       return { endpoint: quarantined };
     }
@@ -533,11 +542,7 @@ ForInvocation` settles that debt for the transports that can be asked directly
   async prepareLocalEndpointForInvocation(endpoint: AgentEndpoint): Promise<AgentEndpoint> {
     if (
       endpoint.metadata?.sessionBacked !== true
-      || (
-        endpoint.transport !== "codex_app_server"
-        && endpoint.transport !== "claude_stream_json"
-        && endpoint.transport !== "pi_rpc"
-      )
+      || !transportSupportsDirectSessionPreparation(endpoint.transport)
       || (
         endpoint.metadata?.pendingExternalSession !== true
         && localEndpointProviderSessionId(endpoint)
@@ -580,7 +585,7 @@ ForInvocation` settles that debt for the transports that can be asked directly
         throw new Error(`${probe.code}: could not verify which pane holds ${session.harness} session ${session.sessionId}; nothing was started`);
       }
       // Codex guards its own thread: the revive below parks on the lock.
-      if (probe.held && session.harness === "claude") {
+      if (probe.held && harnessFailsClosedOnUnboundHeldSession(session.harness)) {
         throw new Error(
           `session_live_unbound: Claude session ${session.sessionId} is running, but not in Herdr, Orca, tmux, a terminal `
             + "Scout can type into, or with the Scout channel; nothing was started",
@@ -635,7 +640,7 @@ ForInvocation` settles that debt for the transports that can be asked directly
       includeOffline: true,
     }).filter((endpoint) => {
       if (endpoint.state === "offline"
-        && (endpoint.transport !== "codex_app_server" || hasRetiredEndpointRegistration(endpoint))) return false;
+        && (!transportAllowsOfflineCandidateReuse(endpoint.transport) || hasRetiredEndpointRegistration(endpoint))) return false;
       if (endpoint.metadata?.staleLocalRegistration === true) {
         return false;
       }
@@ -690,7 +695,7 @@ function endpointPlacement(endpoint: AgentEndpoint): SessionPlacement {
   if (endpoint.metadata?.placement === "attached") return "attached";
   if (endpoint.metadata?.placement === "foreground") return "foreground";
   if (endpoint.metadata?.placement === "background") return "background";
-  return endpoint.transport === "codex_app_server" ? "foreground" : "background";
+  return transportDefaultSessionPlacement(endpoint.transport);
 }
 
 function assertEndpointPlacementMatches(endpoint: AgentEndpoint, invocation: InvocationRequest): void {

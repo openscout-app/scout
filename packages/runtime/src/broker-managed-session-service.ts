@@ -15,6 +15,11 @@ import {
 import type { RuntimeSnapshot } from "./scout-dispatcher.js";
 import type { LiveTerminalSession } from "./live-terminal-session.js";
 import {
+  isAttachableManagedLocalSessionTransport,
+  isManagedLocalSessionTransport,
+  managedLocalSessionTransportDescriptor,
+} from "./harness-adapter/runtime-descriptors.js";
+import {
   buildLiveTerminalEndpointBinding,
   buildLiveTerminalSessionAgent,
   buildManagedLocalSessionAgent,
@@ -325,11 +330,11 @@ export class BrokerManagedSessionService {
       throw new Error("externalSessionId is required");
     }
 
-    if (input.transport !== "codex_app_server" && input.transport !== "claude_stream_json" && input.transport !== "antigravity_acp") {
+    if (!isManagedLocalSessionTransport(input.transport)) {
       throw new Error(`unsupported local session transport ${input.transport}`);
     }
 
-    if (input.transport !== "codex_app_server" && input.transport !== "antigravity_acp") {
+    if (!isAttachableManagedLocalSessionTransport(input.transport)) {
       throw new Error("local session attach currently supports codex_app_server and antigravity_acp");
     }
 
@@ -391,15 +396,16 @@ export class BrokerManagedSessionService {
       this.options.nodeId,
     );
 
-    if (input.transport === "antigravity_acp") {
+    const transportDescriptor = managedLocalSessionTransportDescriptor(input.transport);
+    if (transportDescriptor.directAttachEndpoint) {
       const endpoint = buildManagedLocalSessionEndpointBinding({
         agentId: agent.id,
-        transport: "antigravity_acp",
-        harness: "antigravity",
+        transport: transportDescriptor.transport,
+        harness: transportDescriptor.harness,
         sessionId: externalSessionId,
         cwd,
         projectRoot,
-        existingEndpoint: existingEndpoint?.transport === "antigravity_acp" ? existingEndpoint : null,
+        existingEndpoint: existingEndpoint?.transport === transportDescriptor.transport ? existingEndpoint : null,
         selector: agent.selector ?? agent.defaultSelector ?? null,
         definitionId: agent.handle ?? agent.displayName,
         nodeId: this.options.nodeId,
