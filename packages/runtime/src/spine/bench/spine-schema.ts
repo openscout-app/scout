@@ -19,6 +19,18 @@ export const SPINE_SCHEMA_VERSION = 1;
 export const INLINE_BODY_MAX_BYTES = 64 * 1024; // 64 KiB inline threshold
 export const MAX_PAGE_RESPONSE_BYTES = 256 * 1024; // 256 KiB hard wire cap
 export const BODY_PREVIEW_MAX_BYTES = 180;
+/** Maximum sequence representable losslessly in JSON and JavaScript Numbers (`Number.MAX_SAFE_INTEGER`). */
+export const MAX_SAFE_SEQ = Number.MAX_SAFE_INTEGER;
+
+function assertSafeSeq(label: string, value: number, allowZero = false): number {
+  const min = allowZero ? 0 : 1;
+  if (!Number.isSafeInteger(value) || value < min || value > MAX_SAFE_SEQ) {
+    throw new RangeError(
+      `${label} must be a safe integer in [${min}, ${MAX_SAFE_SEQ}], got ${String(value)}`,
+    );
+  }
+  return value;
+}
 
 /**
  * Thrown when a bounded wire response cannot fit within the Hard Kernel's
@@ -68,13 +80,13 @@ CREATE TABLE IF NOT EXISTS store_meta (
   store_id TEXT NOT NULL,
   store_epoch INTEGER NOT NULL,
   schema_version INTEGER NOT NULL,
-  min_retained_seq INTEGER NOT NULL,
+  min_retained_seq INTEGER NOT NULL CHECK (min_retained_seq >= 1 AND min_retained_seq <= 9007199254740991),
   node_id TEXT NOT NULL,
   created_at INTEGER NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS log (
-  seq INTEGER PRIMARY KEY,
+  seq INTEGER PRIMARY KEY CHECK (seq >= 1 AND seq <= 9007199254740991),
   ts INTEGER NOT NULL,
   coll TEXT NOT NULL,
   id TEXT NOT NULL,
@@ -139,7 +151,7 @@ CREATE TABLE IF NOT EXISTS conversation (
   visibility TEXT NOT NULL,
   share_mode TEXT NOT NULL,
   authority_node_id TEXT NOT NULL,
-  last_seq INTEGER NOT NULL,
+  last_seq INTEGER NOT NULL CHECK (last_seq >= 0 AND last_seq <= 9007199254740991),
   last_message_id TEXT,
   last_message_at INTEGER NOT NULL,
   message_count INTEGER NOT NULL,
@@ -153,7 +165,7 @@ CREATE TABLE IF NOT EXISTS member (
   conversation_id TEXT NOT NULL,
   actor_id TEXT NOT NULL,
   role TEXT NOT NULL,
-  read_seq INTEGER NOT NULL,
+  read_seq INTEGER NOT NULL CHECK (read_seq >= 0 AND read_seq <= 9007199254740991),
   joined_at INTEGER NOT NULL,
   PRIMARY KEY (conversation_id, actor_id)
 ) WITHOUT ROWID;
@@ -161,7 +173,7 @@ CREATE INDEX IF NOT EXISTS idx_member_actor ON member(actor_id, conversation_id)
 
 CREATE TABLE IF NOT EXISTS message (
   conversation_id TEXT NOT NULL,
-  seq INTEGER NOT NULL,
+  seq INTEGER NOT NULL CHECK (seq >= 1 AND seq <= 9007199254740991),
   id TEXT NOT NULL,
   actor_id TEXT NOT NULL,
   origin_node_id TEXT NOT NULL,
@@ -262,7 +274,7 @@ CREATE TABLE IF NOT EXISTS request_receipt (
   requester_id TEXT NOT NULL,
   operation TEXT NOT NULL,
   request_id TEXT NOT NULL,
-  seq INTEGER NOT NULL,
+  seq INTEGER NOT NULL CHECK (seq >= 1 AND seq <= 9007199254740991),
   record_id TEXT NOT NULL,
   created_at INTEGER NOT NULL,
   PRIMARY KEY (requester_id, operation, request_id)
@@ -562,13 +574,15 @@ export class SpineBenchQueries {
     if (!row) {
       throw new Error("store_meta row missing");
     }
+    const minRetainedSeq = assertSafeSeq("store_meta.min_retained_seq", row.min_retained_seq, false);
+    const seq = assertSafeSeq("head.seq", row.seq, true);
     return {
       storeId: row.store_id,
       storeEpoch: row.store_epoch,
       schemaVersion: row.schema_version,
-      minRetainedSeq: row.min_retained_seq,
+      minRetainedSeq,
       nodeId: row.node_id,
-      seq: row.seq,
+      seq,
     };
   }
 
@@ -744,9 +758,7 @@ export class SpineBenchQueries {
     limit = 500,
     maxBytes = MAX_PAGE_RESPONSE_BYTES,
   ): { json: string; bytes: number; logRows: number; emitted: number; lastSeq: number; hasMore: boolean } {
-    if (!Number.isSafeInteger(afterSeq) || afterSeq < 0) {
-      throw new RangeError(`afterSeq must be a finite non-negative safe integer, got ${String(afterSeq)}`);
-    }
+    assertSafeSeq("afterSeq", afterSeq, true);
     const effectiveMaxBytes = clampWireMaxBytes(maxBytes);
     const envelopeBaseBytes = Buffer.byteLength(
       JSON.stringify({
@@ -773,6 +785,7 @@ export class SpineBenchQueries {
 
     for (let i = 0; i < rows.length; i += 1) {
       const row = rows[i]!;
+      assertSafeSeq("log.seq", row.seq, false);
       const key = `${row.coll}\u0000${row.id}`;
       let refOnly = false;
       let record: unknown;

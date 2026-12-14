@@ -11,6 +11,7 @@ import {
   INLINE_BODY_MAX_BYTES,
   inspectQueryPlan,
   MAX_PAGE_RESPONSE_BYTES,
+  MAX_SAFE_SEQ,
   openSpineBenchDb,
   runSpineGate,
   seedTortureFixture,
@@ -571,8 +572,8 @@ describe("Wave 0 spine torture fixture and gate:spine harness", () => {
         expect(auxDbSpoof.passed).toBe(false);
         expect(auxDbSpoof.violations.some((v) => v.kind === "full_table_scan")).toBe(true);
 
-        // O(log N) single-row Last lookup passes natively without upper-bound workarounds,
-        // and reads max 64-bit SQLite integer primary key (9223372036854775807).
+        // O(log N) single-row Last lookup passes natively, handles Number.MAX_SAFE_INTEGER (9007199254740991)
+        // cleanly across readHead + readChangesJson round-trips, and rejects > MAX_SAFE_INTEGER at CHECK & read boundaries.
         const singleRowLast = inspectQueryPlan(db, {
           name: "single_row_last_head_seq",
           sql: "SELECT seq FROM log WHERE seq > 0 ORDER BY seq DESC LIMIT 1",
@@ -581,20 +582,52 @@ describe("Wave 0 spine torture fixture and gate:spine harness", () => {
         expect(singleRowLast.passed).toBe(true);
         expect(singleRowLast.violations).toEqual([]);
 
-        db.exec(
-          "INSERT INTO log (seq, ts, coll, id, rev, op, idem) VALUES (9223372036854775807, 1, 'message', 'msg-max-i64', 1, 'upsert', 'idem-max-i64')",
-        );
-        const maxSeqRow = db
-          .query<{ seq: string }>(
-            "SELECT CAST(COALESCE((SELECT seq FROM log WHERE seq > 0 ORDER BY seq DESC LIMIT 1), 0) AS TEXT) AS seq",
-          )
-          .get()!;
-        expect(maxSeqRow.seq).toBe("9223372036854775807");
+        // SQLite CHECK constraint rejects values above Number.MAX_SAFE_INTEGER (9007199254740991).
+        expect(() =>
+          db.exec(
+            "INSERT INTO log (seq, ts, coll, id, rev, op, idem) VALUES (9223372036854775807, 1, 'message', 'msg-overflow', 1, 'upsert', 'idem-overflow')",
+          ),
+        ).toThrow(/CHECK constraint failed/i);
 
-        // Invalid afterSeq values (NaN / Infinity / negative) must throw RangeError instead of producing invalid JSON.
+        // Exact Number.MAX_SAFE_INTEGER round-trips through readHead and readChangesJson pagination.
+        db.exec(
+          `INSERT INTO log (seq, ts, coll, id, rev, op, idem) VALUES (${MAX_SAFE_SEQ}, 1, 'message', 'msg-max-safe', 1, 'upsert', 'idem-max-safe')`,
+        );
+        expect(queries.readHead().seq).toBe(MAX_SAFE_SEQ);
+        const maxSafePage1 = queries.readChangesJson(0, 10);
+        expect(maxSafePage1.lastSeq).toBe(MAX_SAFE_SEQ);
+        const maxSafePage2 = queries.readChangesJson(maxSafePage1.lastSeq, 10);
+        expect(maxSafePage2.emitted).toBe(0);
+        expect(maxSafePage2.lastSeq).toBe(MAX_SAFE_SEQ);
+
+        // Legacy/corrupted table without CHECK constraint containing 9223372036854775807 must fail loudly on readHead & readChangesJson.
+        const legacyDb = openSpineBenchDb(":memory:");
+        try {
+          legacyDb.exec(`
+            CREATE TABLE store_meta (id INTEGER PRIMARY KEY, store_id TEXT, store_epoch INTEGER, schema_version INTEGER, min_retained_seq INTEGER, node_id TEXT, created_at INTEGER);
+            INSERT INTO store_meta VALUES (1, 's', 1, 1, 1, 'n', 1);
+            CREATE TABLE log (seq INTEGER PRIMARY KEY, ts INTEGER, coll TEXT, id TEXT, rev INTEGER, op TEXT, idem TEXT);
+            CREATE TABLE node (id TEXT PRIMARY KEY);
+            CREATE TABLE actor (id TEXT PRIMARY KEY, kind TEXT, display_name TEXT, handle TEXT, agent_class TEXT, wake_policy TEXT, home_node_id TEXT, authority_node_id TEXT, owner_id TEXT, created_at INTEGER, updated_at INTEGER, rev INTEGER);
+            CREATE TABLE endpoint (id TEXT PRIMARY KEY, actor_id TEXT, node_id TEXT, harness TEXT, transport TEXT, state TEXT, session_id TEXT, cwd TEXT, capabilities_json TEXT, lease_until INTEGER, updated_at INTEGER, rev INTEGER);
+            CREATE TABLE conversation (id TEXT PRIMARY KEY, kind TEXT, title TEXT, visibility TEXT, share_mode TEXT, authority_node_id TEXT, last_seq INTEGER, last_message_id TEXT, last_message_at INTEGER, message_count INTEGER, preview_text TEXT, created_at INTEGER, rev INTEGER);
+            CREATE TABLE message (conversation_id TEXT, seq INTEGER, id TEXT, actor_id TEXT, origin_node_id TEXT, class TEXT, body TEXT, body_bytes INTEGER, body_sha256 TEXT, body_ref_only INTEGER, reply_to_message_id TEXT, created_at INTEGER, rev INTEGER);
+            CREATE TABLE flight (id TEXT PRIMARY KEY, invocation_id TEXT, generation INTEGER, requester_id TEXT, target_actor_id TEXT, state TEXT, next_move_owner TEXT, summary TEXT, started_at INTEGER, updated_at INTEGER, completed_at INTEGER, rev INTEGER);
+            CREATE TABLE request_receipt (requester_id TEXT, operation TEXT, request_id TEXT, seq INTEGER, record_id TEXT, created_at INTEGER);
+            INSERT INTO log VALUES (9223372036854775807, 1, 'message', 'corrupt', 1, 'upsert', NULL);
+          `);
+          const legacyQueries = new SpineBenchQueries(legacyDb);
+          expect(() => legacyQueries.readHead()).toThrow(RangeError);
+          expect(() => legacyQueries.readChangesJson(0, 10)).toThrow(RangeError);
+        } finally {
+          legacyDb.close();
+        }
+
+        // Invalid afterSeq values (NaN / Infinity / negative / > MAX_SAFE_INTEGER) must throw RangeError.
         expect(() => queries.readChangesJson(Number.NaN, 10)).toThrow(RangeError);
         expect(() => queries.readChangesJson(Number.POSITIVE_INFINITY, 10)).toThrow(RangeError);
         expect(() => queries.readChangesJson(-1, 10)).toThrow(RangeError);
+        expect(() => queries.readChangesJson(MAX_SAFE_SEQ + 1, 10)).toThrow(RangeError);
 
         // Canonical query catalog shares SPINE_READ_SQL directly and includes thread_deep_cursor.
         const catalog = queries.indexedReadQueries({

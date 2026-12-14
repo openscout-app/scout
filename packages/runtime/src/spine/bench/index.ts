@@ -28,6 +28,7 @@ export {
   initSpineBenchSchema,
   INLINE_BODY_MAX_BYTES,
   MAX_PAGE_RESPONSE_BYTES,
+  MAX_SAFE_SEQ,
   openSpineBenchDb,
   SPINE_DDL,
   SPINE_READ_SQL,
