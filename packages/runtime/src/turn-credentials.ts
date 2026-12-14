@@ -142,21 +142,17 @@ export function verifyTurnCredential(token: unknown, input: TurnCredentialVerify
   return claims;
 }
 
-/**
- * The runtime installs one issuer at startup; prompt and reply-context builders
- * attach its credential to a dispatched turn. With none installed (tests,
- * embedded use) turns carry no credential.
- */
-export type TurnCredentialIssuer = (invocation: InvocationRequest) => NonNullable<ScoutReplyContext["turn"]> | undefined;
-let installedIssuer: TurnCredentialIssuer | undefined;
+import {
+  installTurnCredentialIssuer,
+  turnCredentialForInvocation,
+  type TurnCredentialIssuer,
+} from "./turn-credential-issuer-slot.js";
 
-export function installTurnCredentialIssuer(issuer: TurnCredentialIssuer | undefined): void {
-  installedIssuer = issuer;
-}
-
-export function turnCredentialForInvocation(invocation: InvocationRequest): ScoutReplyContext["turn"] {
-  try { return installedIssuer?.(invocation); } catch { return undefined; }
-}
+export {
+  installTurnCredentialIssuer,
+  turnCredentialForInvocation,
+  type TurnCredentialIssuer,
+};
 
 /** Issuer for a runtime: finds the invocation's flight and signs with the node key. */
 export function createTurnCredentialIssuer(input: {

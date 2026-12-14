@@ -21,7 +21,7 @@ const facadeSources = {
     "support-paths", "scout-home", "home-migrate", "local-config", "user-config", "user-config-fields",
     "crew", "instance", "path-trust",
   ],
-  setup: ["./setup.js", "onboarding", "diagnostic-report", "core-report", "system-probes"],
+  setup: ["./setup.js", "onboarding", "openscout-discovery", "diagnostic-report", "core-report", "system-probes"],
   harnesses: [
     "harness-catalog", "harness-topology", "harness-model-preferences", "local-agents",
     "local-agent-harnesses", "control-plane-agents", "scoutbot-role", "agent-workspace", "agent-workspace-retirement",

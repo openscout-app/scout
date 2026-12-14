@@ -1,13 +1,7 @@
 import { WEB_READ_INDEXES_SQL } from "./web-read-indexes.js";
-import { INTEGRATION_SLACK_EVENTS_SCHEMA } from "./integration-slack-events.js";
-import { INTEGRATION_SLACK_DELIVERY_SCHEMA } from "./integration-slack-delivery.js";
-import { INTEGRATION_WORKER_SQLITE_SCHEMA } from "./integration-worker-leases.js";
 import { VERCEL_BOARD_CUSTODY_ROLES_SQL, VERCEL_BOARD_LEADS_SQL, VERCEL_BOARD_ROLES_SQL, VERCEL_BOARD_ROOM_ROUTER_SQL, VERCEL_BOARD_SQLITE_SCHEMA } from "./vercel-board/schema.js";
 import { INTEGRATION_SETUP_SQLITE_SCHEMA } from "./integration-setup-schema.js";
 import { GUEST_GRANTS_SQLITE_SCHEMA } from "./guest-access.js";
-import { WORK_RUNS_AND_EVIDENCE_SQLITE_SCHEMA } from "./work-evidence.js";
-import { HOST_RESOURCE_LEASES_SQLITE_SCHEMA } from "./host-resource-leases.js";
-import { WORK_STEPS_SQLITE_SCHEMA } from "./work-step-runner.js";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -20,16 +14,22 @@ import {
   CONTROL_PLANE_HISTORY_ANCHORS_SQLITE_SCHEMA,
   CONTROL_PLANE_SCHEMA_VERSION,
   CONTROL_PLANE_SQLITE_SCHEMA,
+  HOST_RESOURCE_LEASES_SQLITE_SCHEMA,
+  INTEGRATION_SLACK_DELIVERY_SCHEMA,
+  INTEGRATION_SLACK_EVENTS_SCHEMA,
+  INTEGRATION_WORKER_SQLITE_SCHEMA,
   MACHINES_SQLITE_SCHEMA,
   CONTROL_PLANE_TERMINAL_SESSION_SQLITE_SCHEMA,
   CONTROL_PLANE_TERMINAL_WORKSPACE_SQLITE_SCHEMA,
   CONTROL_PLANE_ROLE_SLOTS_SQLITE_SCHEMA,
-} from "./schema.js";
+  WORK_RUNS_AND_EVIDENCE_SQLITE_SCHEMA,
+  WORK_STEPS_SQLITE_SCHEMA,
+} from "./schema-sql.js";
 import { resolveOpenScoutSupportPaths } from "./support-paths.js";
 import {
   canonicalMeshNodeId,
   stripBonjourCollisionSuffix,
-} from "./node-identity.js";
+} from "./bonjour-hostname.js";
 
 export type ControlPlaneSchemaMigration = {
   id: string;

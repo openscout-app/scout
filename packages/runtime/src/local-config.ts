@@ -16,7 +16,7 @@ import {
   resolveOpenScoutStateDirectory,
 } from "./support-paths.js";
 import { deriveOpenScoutInstanceLayout } from "./instance.js";
-import { stripBonjourCollisionSuffix } from "./node-identity.js";
+import { stripBonjourCollisionSuffix } from "./bonjour-hostname.js";
 
 export const LOCAL_CONFIG_VERSION = 1;
 export const DEFAULT_SCOUT_WEB_PORTAL_HOST = "scout.local";

@@ -1,17 +1,7 @@
 import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
 import type { ControlPlaneSqliteTransactionalDatabase } from "./sqlite-adapter.js";
 
-export const INTEGRATION_WORKER_SQLITE_SCHEMA = `
-CREATE TABLE IF NOT EXISTS integration_worker_leases (
-  operation_id TEXT PRIMARY KEY REFERENCES integration_setup_operations(id) ON DELETE RESTRICT,
-  owner_id TEXT NOT NULL,
-  generation INTEGER NOT NULL CHECK (generation >= 1),
-  token_hash TEXT NOT NULL,
-  expires_at INTEGER NOT NULL,
-  state TEXT NOT NULL CHECK (state IN ('starting', 'connected', 'stopped')),
-  updated_at INTEGER NOT NULL
-);
-`;
+export { INTEGRATION_WORKER_SQLITE_SCHEMA } from "./schema-sql.js";
 export interface IntegrationWorkerGrant {
   operationId: string;
   generation: number;
