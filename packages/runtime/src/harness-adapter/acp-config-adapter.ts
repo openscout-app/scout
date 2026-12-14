@@ -1026,13 +1026,17 @@ export function createConfigDrivenAcpAdapter(rawManifest: unknown): HarnessAdapt
       });
 
       if (resumeNativeSessionId !== undefined) {
-        const loaded = asRecord(
-          await callRpc(createdSession, "session/load", {
-            sessionId: resumeNativeSessionId,
-            cwd,
-            mcpServers: [],
-          }),
-        );
+        const rawLoaded = await callRpc(createdSession, "session/load", {
+          sessionId: resumeNativeSessionId,
+          cwd,
+          mcpServers: [],
+        });
+        if (rawLoaded === null || typeof rawLoaded !== "object" || Array.isArray(rawLoaded)) {
+          throw new Error(
+            `ACP session/load returned non-object result for harness "${manifest.id}"`,
+          );
+        }
+        const loaded = rawLoaded as Record<string, unknown>;
         if (Object.prototype.hasOwnProperty.call(loaded, "sessionId")) {
           const rawLoadedId = loaded.sessionId;
           if (typeof rawLoadedId !== "string" || rawLoadedId.trim() !== resumeNativeSessionId) {

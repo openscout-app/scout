@@ -1460,4 +1460,70 @@ createInterface({ input: process.stdin, crlfDelay: Infinity }).on("line", (line)
     const wireReply = JSON.parse(readFileSync(wireLog, "utf8").trim());
     expect(wireReply).toEqual({ outcome: { outcome: "cancelled" } });
   });
+
+  // -------------------------------------------------------------------------
+  // Round 8: B1-R8 (non-object session/load results rejected & children reaped)
+  // -------------------------------------------------------------------------
+  test("R8-1: session/load returning false, 42, [], 'no', or null rejects with 0 responder calls and 0 surviving children", async () => {
+    const workDir = mkdtempSync(join(tmpdir(), "openscout-r8-1-"));
+    tempDirs.push(workDir);
+
+    const pidLog = join(workDir, "r8-pids.log");
+    writeFileSync(pidLog, "", "utf8");
+    const scriptPath = join(workDir, "r8-1-load.mjs");
+    writeFileSync(
+      scriptPath,
+      `#!/usr/bin/env node
+import { createInterface } from "node:readline";
+import { appendFileSync } from "node:fs";
+appendFileSync(${JSON.stringify(pidLog)}, String(process.pid) + "\\n", "utf8");
+const rawResult = JSON.parse(process.env.R8_LOAD_RESULT || "null");
+const send = (obj) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...obj }) + "\\n");
+createInterface({ input: process.stdin, crlfDelay: Infinity }).on("line", (line) => {
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") return send({ id: msg.id, result: { protocolVersion: 1 } });
+  if (msg.method === "session/load") return send({ id: msg.id, result: rawResult });
+});
+`,
+      "utf8",
+    );
+    chmodSync(scriptPath, 0o755);
+
+    const adapter = wrapHarnessAdapter(
+      createConfigDrivenAcpAdapter({
+        schemaVersion: 1,
+        id: "r8-1-load",
+        displayName: "R8-1 Load",
+        transport: "acp-stdio",
+        binary: scriptPath,
+        requestTimeoutMs: 5_000,
+      }),
+    );
+
+    let responderCalls = 0;
+    adapter.decide!.onDecisionRequest!(() => {
+      responderCalls += 1;
+      return "allow_once";
+    });
+
+    for (const nonObjectResult of [false, 42, [], "no", null]) {
+      await expect(
+        adapter.drive!.resume({
+          cwd: workDir,
+          nativeSessionId: "expected-r8",
+          env: { R8_LOAD_RESULT: JSON.stringify(nonObjectResult) },
+        }),
+      ).rejects.toThrow(/non-object result/i);
+    }
+
+    expect(responderCalls).toBe(0);
+    const spawnedPids = readFileSync(pidLog, "utf8")
+      .trim()
+      .split("\n")
+      .map((p) => Number.parseInt(p, 10));
+    expect(spawnedPids).toHaveLength(5);
+    for (const pid of spawnedPids) {
+      expect(isPidAlive(pid)).toBe(false);
+    }
+  });
 });
