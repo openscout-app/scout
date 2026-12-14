@@ -129,6 +129,8 @@ export type BrowserLease = {
   mode: BrowserSurfaceMode;
   screen?: BrowserScreenSpace;
   profile?: string;
+  /** Canonical profile directory bound to this lease when applicable. */
+  profileDirectory?: string;
   profileScope?: BrowserProfileScope;
   /** True when the operator explicitly permitted this lease to target a real personal Chrome profile. */
   personalProfilePermitted?: boolean;
@@ -186,6 +188,38 @@ export type BrowserReceipt = {
   error?: string;
   at: number;
 };
+
+const ALLOWED_BROWSER_URL_SCHEMES = new Set(["http:", "https:", "about:", "file:"]);
+
+/**
+ * Validates a browser navigation URL before dispatching to a browser binary or adapter.
+ * Rejects switch-shaped inputs (leading '-'), control characters, and disallowed schemes.
+ */
+export function validateBrowserUrl(input: string): { ok: true; url: string } | { ok: false; error: string } {
+  const trimmed = input.trim();
+  if (!trimmed) {
+    return { ok: false, error: "Browser URL must not be empty." };
+  }
+  if (trimmed.startsWith("-")) {
+    return { ok: false, error: `Invalid browser URL '${trimmed}': URLs must not start with '-'.` };
+  }
+  if (/[\x00-\x1f\x7f]/.test(trimmed)) {
+    return { ok: false, error: "Invalid browser URL: control characters are not permitted." };
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return { ok: false, error: `Invalid browser URL '${trimmed}'.` };
+  }
+  if (!ALLOWED_BROWSER_URL_SCHEMES.has(parsed.protocol.toLowerCase())) {
+    return {
+      ok: false,
+      error: `Disallowed browser URL scheme '${parsed.protocol}' (allowed: http:, https:, about:, file:).`,
+    };
+  }
+  return { ok: true, url: trimmed };
+}
 
 /** Normalize a URL or origin string to its canonical origin (scheme + host + port), or null if invalid. */
 export function normalizeOrigin(input: string): string | null {

@@ -7,6 +7,15 @@ const adapterSchema = z.enum(BROWSER_ADAPTER_IDS).optional();
 const modeSchema = z.enum(["companion", "managed", "regular", "remote"]).optional();
 const profileScopeSchema = z.enum(["scout-scoped", "personal", "managed"]).optional();
 
+/** Shared routing and two-mode profile authorization schema across all browser action tools. */
+const routingAuthSchema = {
+  adapter: adapterSchema,
+  mode: modeSchema,
+  profile: z.string().optional(),
+  profileScope: profileScopeSchema,
+  allowPersonalProfile: z.boolean().optional(),
+};
+
 function formatReceipt(receipt: BrowserReceipt) {
   return {
     content: [{ type: "text" as const, text: JSON.stringify(receipt, null, 2) }],
@@ -65,11 +74,7 @@ export function registerBrowserTools(
         direct: z.boolean().optional(),
         screen: z.enum(["agent", "live"]).optional(),
         pip: z.boolean().optional(),
-        profile: z.string().optional(),
-        profileScope: profileScopeSchema,
-        allowPersonalProfile: z.boolean().optional(),
-        adapter: adapterSchema,
-        mode: modeSchema,
+        ...routingAuthSchema,
         newTab: z.boolean().optional(),
         background: z.boolean().optional(),
         allowOrigins: z.array(z.string()).optional(),
@@ -111,8 +116,7 @@ export function registerBrowserTools(
     {
       description: "List open tabs in Scout's active non-headless browser session.",
       inputSchema: {
-        profile: z.string().optional(),
-        adapter: adapterSchema,
+        ...routingAuthSchema,
       },
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },
     },
@@ -120,8 +124,11 @@ export function registerBrowserTools(
       const receipt = await router.execute({
         action: "tabs",
         driverId: defaultDriverId,
-        profile: args.profile,
         adapter: args.adapter,
+        mode: args.mode,
+        profile: args.profile,
+        profileScope: args.profileScope,
+        allowPersonalProfile: args.allowPersonalProfile,
       });
       return formatReceipt(receipt);
     },
@@ -132,8 +139,7 @@ export function registerBrowserTools(
     {
       description: "Inspect the live DOM, interactive elements, selectors, and text of the active non-headless browser page.",
       inputSchema: {
-        adapter: adapterSchema,
-        profile: z.string().optional(),
+        ...routingAuthSchema,
         tabId: z.string().optional(),
         url: z.string().optional(),
         secretCutoffOrigins: z.array(z.string()).optional(),
@@ -145,7 +151,10 @@ export function registerBrowserTools(
         action: "snapshot",
         driverId: defaultDriverId,
         adapter: args.adapter,
+        mode: args.mode,
         profile: args.profile,
+        profileScope: args.profileScope,
+        allowPersonalProfile: args.allowPersonalProfile,
         tabId: args.tabId,
         url: args.url,
         policy: args.secretCutoffOrigins?.length ? { secretCutoffOrigins: args.secretCutoffOrigins } : undefined,
@@ -161,9 +170,8 @@ export function registerBrowserTools(
       inputSchema: {
         selector: z.string().optional(),
         label: z.string().optional(),
-        profile: z.string().optional(),
+        ...routingAuthSchema,
         tabId: z.string().optional(),
-        adapter: adapterSchema,
       },
     },
     async (args) => {
@@ -172,9 +180,12 @@ export function registerBrowserTools(
         driverId: defaultDriverId,
         selector: args.selector,
         label: args.label,
-        profile: args.profile,
-        tabId: args.tabId,
         adapter: args.adapter,
+        mode: args.mode,
+        profile: args.profile,
+        profileScope: args.profileScope,
+        allowPersonalProfile: args.allowPersonalProfile,
+        tabId: args.tabId,
       });
       return formatReceipt(receipt);
     },
@@ -188,9 +199,8 @@ export function registerBrowserTools(
         selector: z.string().optional(),
         label: z.string().optional(),
         text: z.string(),
-        profile: z.string().optional(),
+        ...routingAuthSchema,
         tabId: z.string().optional(),
-        adapter: adapterSchema,
       },
     },
     async (args) => {
@@ -200,9 +210,12 @@ export function registerBrowserTools(
         selector: args.selector,
         label: args.label,
         text: args.text,
-        profile: args.profile,
-        tabId: args.tabId,
         adapter: args.adapter,
+        mode: args.mode,
+        profile: args.profile,
+        profileScope: args.profileScope,
+        allowPersonalProfile: args.allowPersonalProfile,
+        tabId: args.tabId,
       });
       return formatReceipt(receipt);
     },
@@ -218,9 +231,8 @@ export function registerBrowserTools(
         mobile: z.boolean().optional(),
         deviceScaleFactor: z.number().positive().optional(),
         reset: z.boolean().optional(),
-        profile: z.string().optional(),
+        ...routingAuthSchema,
         tabId: z.string().optional(),
-        adapter: adapterSchema,
       },
     },
     async (args) => {
@@ -236,9 +248,12 @@ export function registerBrowserTools(
             }
           : undefined,
         reset: args.reset,
-        profile: args.profile,
-        tabId: args.tabId,
         adapter: args.adapter,
+        mode: args.mode,
+        profile: args.profile,
+        profileScope: args.profileScope,
+        allowPersonalProfile: args.allowPersonalProfile,
+        tabId: args.tabId,
       });
       return formatReceipt(receipt);
     },
@@ -249,8 +264,7 @@ export function registerBrowserTools(
     {
       description: "Capture a PNG screenshot of the active non-headless browser tab and return the saved file path.",
       inputSchema: {
-        adapter: adapterSchema,
-        profile: z.string().optional(),
+        ...routingAuthSchema,
         tabId: z.string().optional(),
         url: z.string().optional(),
         outputPath: z.string().optional(),
@@ -262,7 +276,10 @@ export function registerBrowserTools(
         action: "screenshot",
         driverId: defaultDriverId,
         adapter: args.adapter,
+        mode: args.mode,
         profile: args.profile,
+        profileScope: args.profileScope,
+        allowPersonalProfile: args.allowPersonalProfile,
         tabId: args.tabId,
         url: args.url,
         outputPath: args.outputPath,
@@ -278,9 +295,8 @@ export function registerBrowserTools(
       description: "Close the active tab or managed browser session.",
       inputSchema: {
         scope: z.enum(["tab", "browser"]).optional(),
-        profile: z.string().optional(),
+        ...routingAuthSchema,
         tabId: z.string().optional(),
-        adapter: adapterSchema,
       },
     },
     async (args) => {
@@ -288,9 +304,12 @@ export function registerBrowserTools(
         action: "close",
         driverId: defaultDriverId,
         scope: args.scope,
-        profile: args.profile,
-        tabId: args.tabId,
         adapter: args.adapter,
+        mode: args.mode,
+        profile: args.profile,
+        profileScope: args.profileScope,
+        allowPersonalProfile: args.allowPersonalProfile,
+        tabId: args.tabId,
       });
       return formatReceipt(receipt);
     },

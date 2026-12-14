@@ -243,6 +243,24 @@ end run`;
         }
 
         if (request.action === "close") {
+          if (
+            request.scope === "browser"
+            && (request.mode === "regular"
+              || request.profileScope === "scout-scoped"
+              || request.profileScope === "personal")
+          ) {
+            return {
+              ok: false,
+              action: "close",
+              adapter: "scout-safari",
+              mode: request.mode ?? "regular",
+              leaseId: lease?.leaseId,
+              controlAvailable: false,
+              error: "Refusing to close the user's regular Safari window; close individual tabs or quit Safari directly.",
+              data: { code: "regular_browser_close_refused" },
+              at,
+            };
+          }
           const script = request.scope === "browser"
             ? `tell application "Safari" to close front window`
             : `tell application "Safari" to close current tab of front window`;

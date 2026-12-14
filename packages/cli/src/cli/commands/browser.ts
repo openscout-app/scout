@@ -1,5 +1,6 @@
 import {
   BROWSER_ADAPTER_IDS,
+  validateBrowserUrl,
   type BrowserActionKind,
   type BrowserActionRequest,
   type BrowserAdapterId,
@@ -321,8 +322,15 @@ export async function runBrowserCommand(
   if (action === "open") {
     const url = parsed.positional[0] ?? parsed.url;
     if (!url) throw new ScoutCliError("scout browser open requires a <url>");
-    request.url = url;
-  } else if (action === "click") {
+    const validated = validateBrowserUrl(url);
+    if (!validated.ok) throw new ScoutCliError(validated.error);
+    request.url = validated.url;
+  } else if (request.url) {
+    const validated = validateBrowserUrl(request.url);
+    if (!validated.ok) throw new ScoutCliError(validated.error);
+    request.url = validated.url;
+  }
+  if (action === "click") {
     const selector = parsed.positional[0];
     if (!selector && !parsed.label) throw new ScoutCliError("scout browser click requires a <selector> or --label");
     request.selector = selector;
@@ -341,6 +349,7 @@ export async function runBrowserCommand(
   const receipt = await router.execute(request);
   if (context.output.mode === "json") {
     context.output.writeValue(receipt, () => "");
+    if (!receipt.ok) process.exitCode = 1;
   } else if (receipt.ok) {
     const detail = [receipt.adapter, receipt.url, receipt.title, receipt.artifactPath].filter(Boolean).join(" · ");
     context.output.writeText(`${receipt.action}: ok${detail ? ` (${detail})` : ""}`);

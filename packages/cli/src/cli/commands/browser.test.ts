@@ -135,5 +135,27 @@ describe("scout browser CLI", () => {
       profileScope: "personal",
       allowPersonalProfile: true,
     });
+
+    // B2: switch-shaped --url argument is rejected before reaching the router
+    const switchUrlRun = makeContext("plain");
+    await expect(
+      runBrowserCommand(switchUrlRun.context, ["open", "--url=--user-data-dir=/foreign"], router),
+    ).rejects.toThrow("must not start with '-'");
+
+    // Bonus hygiene: --json mode sets non-zero exit code on failed receipts
+    const prevExit = process.exitCode;
+    process.exitCode = 0;
+    try {
+      const jsonFailRun = makeContext("json");
+      await runBrowserCommand(
+        jsonFailRun.context,
+        ["close", "--mode", "regular", "--scope", "browser", "--json"],
+        router,
+      );
+      expect(JSON.parse(jsonFailRun.lines[0]!).ok).toBe(false);
+      expect(process.exitCode).toBe(1);
+    } finally {
+      process.exitCode = prevExit ?? 0;
+    }
   });
 });

@@ -75,6 +75,20 @@ export function createScoutCompanionAdapter(options: CompanionAdapterOptions = {
         };
       }
 
+      if (request.action === "close" && request.scope === "browser") {
+        return {
+          ok: false,
+          action: "close",
+          adapter: "scout-companion",
+          mode: "companion",
+          leaseId: lease?.leaseId,
+          controlAvailable: false,
+          error: "Refusing to close the user's regular browser through Scout Browser Companion; close individual tabs or quit the browser directly.",
+          data: { code: "regular_browser_close_refused" },
+          at,
+        };
+      }
+
       try {
         const response = await fetchImpl(`${bridgeUrl}/command`, {
           method: "POST",

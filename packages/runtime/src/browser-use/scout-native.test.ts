@@ -10,7 +10,9 @@ import {
   createScoutNativeBrowserAdapter,
   DEFAULT_SCOUT_CHROME_PROFILE_DIRECTORY,
   ensureScoutChromeProfile,
+  isDedicatedScoutDirectoryName,
   isForeignUserDataDir,
+  isPersonalChromeDirectoryName,
   isPersonalGoogleChromeBundle,
   localScoutBrowserContextOrigin,
   readProfileBrowserPid,
@@ -19,6 +21,8 @@ import {
   resolveChromeBinary,
   resolveManagedChromeBinary,
   SCOUT_BROWSER_CONTEXT_COOKIE,
+  validateChromeProfileDirectory,
+  validateManagedProfileName,
 } from "./scout-native.ts";
 
 function makeSupportDir(): { dir: string; cleanup: () => void } {
@@ -204,11 +208,11 @@ describe("scout-native browser adapter", () => {
         join(chromeDir, "Local State"),
         JSON.stringify({
           profile: {
-            last_used: "Profile 2",
+            last_used: "Scout",
             info_cache: {
               Default: { name: "Personal", user_name: "private@example.com" },
               "Profile 1": { name: "Work", shortcut_name: "Work" },
-              "Profile 2": { name: "Scout" },
+              Scout: { name: "Scout" },
               "System Profile": { name: "System" },
               "Guest Profile": { name: "Guest" },
             },
@@ -235,7 +239,7 @@ describe("scout-native browser adapter", () => {
         personalProfiles: Array<{ name: string; directory?: string; profileScope?: string }>;
       };
       expect(data.regularProfiles).toEqual([
-        { name: "Scout", source: "chrome", mode: "regular", profileScope: "scout-scoped", directory: "Profile 2", active: true },
+        { name: "Scout", source: "chrome", mode: "regular", profileScope: "scout-scoped", directory: "Scout", active: true },
         { name: "Personal", source: "chrome", mode: "regular", profileScope: "personal", directory: "Default" },
         { name: "Work", source: "chrome", mode: "regular", profileScope: "personal", directory: "Profile 1" },
       ]);
@@ -244,7 +248,7 @@ describe("scout-native browser adapter", () => {
       // Never leaks email addresses from Local State
       expect(JSON.stringify(listReceipt)).not.toContain("private@example.com");
 
-      // Mode 1 (default): omitting profile targets existing Scout-scoped profile without permission gate
+      // Mode 1 (default): omitting profile targets dedicated Scout-scoped directory without permission gate
       const defaultScout = await adapter.execute({
         action: "open",
         mode: "regular",
@@ -253,7 +257,7 @@ describe("scout-native browser adapter", () => {
       expect(defaultScout.ok).toBe(true);
       expect(opened[0]).toEqual({
         url: "https://openscout.app/scout-mode",
-        options: { profileDirectory: "Profile 2", profileName: "Scout", profileScope: "scout-scoped" },
+        options: { profileDirectory: "Scout", profileName: "Scout", profileScope: "scout-scoped" },
       });
 
       // Mode 2 (personal profile) is refused without explicit permission or lease
@@ -721,7 +725,10 @@ describe("two-mode normal-Chrome profile architecture & macOS com.google.Chrome 
       writeFileSync(join(chromeDir, "Local State"), originalLocalState);
 
       expect(classifyRegularChromeProfileScope("Scout", "Scout")).toBe("scout-scoped");
-      expect(classifyRegularChromeProfileScope("Profile 3", "Scout Staging")).toBe("scout-scoped");
+      expect(classifyRegularChromeProfileScope("Scout-Staging", "Scout Staging")).toBe("scout-scoped");
+      // Reserved personal directories are NEVER scout-scoped regardless of display name
+      expect(classifyRegularChromeProfileScope("Profile 3", "Scout Staging")).toBe("personal");
+      expect(classifyRegularChromeProfileScope("Default", "Scout Work")).toBe("personal");
       expect(classifyRegularChromeProfileScope("Default", "Personal")).toBe("personal");
       expect(classifyRegularChromeProfileScope("Profile 1", "Work")).toBe("personal");
 
@@ -914,17 +921,20 @@ describe("two-mode normal-Chrome profile architecture & macOS com.google.Chrome 
         }) as typeof fetch,
       });
 
+      // Health does NOT advertise unisolated browser-wide regular Chrome CDP as default-available
       const health = await adapter.health();
-      expect(health.available).toBe(true);
+      expect(health.available).toBe(false);
       expect(health.mode).toBe("regular");
       expect(health.bridgeUrl).toBe("http://127.0.0.1:9222");
 
       const profilesReceipt = await adapter.execute({ action: "profiles", driverId: "agent-1" });
-      expect((profilesReceipt.data as { regularRemoteDebugging?: { available: boolean; port?: number } }).regularRemoteDebugging).toEqual({
+      expect((profilesReceipt.data as { regularRemoteDebugging?: { available: boolean; port?: number; profileIsolationVerified?: boolean } }).regularRemoteDebugging).toEqual({
         available: true,
         port: 9222,
+        profileIsolationVerified: false,
       });
 
+      // Mode 1 open works via --profile-directory=Scout, but controlAvailable is false because browser-wide CDP is unisolated
       const openedReceipt = await adapter.execute({
         action: "open",
         driverId: "agent-1",
@@ -932,30 +942,341 @@ describe("two-mode normal-Chrome profile architecture & macOS com.google.Chrome 
         url: "https://openscout.app",
       });
       expect(openedReceipt.ok).toBe(true);
-      expect(openedReceipt.controlAvailable).toBe(true);
+      expect(openedReceipt.controlAvailable).toBe(false);
       expect(opened).toEqual([{ url: "https://openscout.app", profileDirectory: "Scout" }]);
 
-      const tabsReceipt = await adapter.execute({
+      // B4: unpermissioned scout-scoped CDP fails closed instead of exposing personal Chrome tabs
+      const unisolatedTabs = await adapter.execute({
         action: "tabs",
         driverId: "agent-1",
         mode: "regular",
       });
+      expect(unisolatedTabs.ok).toBe(false);
+      expect((unisolatedTabs.data as { code?: string }).code).toBe("regular_cdp_profile_isolation_unverified");
+
+      // Explicitly permitted regular CDP allows tabs/snapshot, refuses unmatched tabId (no silent fallback), and refuses Browser.close
+      const tabsReceipt = await adapter.execute({
+        action: "tabs",
+        driverId: "agent-1",
+        mode: "regular",
+        profile: "Personal",
+        allowPersonalProfile: true,
+      });
       expect(tabsReceipt.ok).toBe(true);
       expect(tabsReceipt.mode).toBe("regular");
       expect((tabsReceipt.data as { tabs: Array<{ id: string }>; profileScope?: string })).toMatchObject({
-        profileScope: "scout-scoped",
+        profileScope: "personal",
         tabs: [{ id: "reg-tab-1" }],
       });
+
+      const unmatchedTab = await adapter.execute({
+        action: "snapshot",
+        driverId: "agent-1",
+        mode: "regular",
+        profile: "Personal",
+        allowPersonalProfile: true,
+        tabId: "nonexistent-tab",
+      });
+      expect(unmatchedTab.ok).toBe(false);
+      expect(unmatchedTab.error).toContain("Tab 'nonexistent-tab' not found");
 
       // Never quits the user's normal Chrome process
       const closeBrowser = await adapter.execute({
         action: "close",
         driverId: "agent-1",
         mode: "regular",
+        profile: "Personal",
+        allowPersonalProfile: true,
         scope: "browser",
       });
       expect(closeBrowser.ok).toBe(false);
       expect(closeBrowser.error).toContain("Refusing to close the user's regular Chrome browser");
+    } finally {
+      cleanup();
+    }
+  });
+
+  test("B1: blocks symlinked, relative, and Info.plist-identified com.google.Chrome bundles and canonicalizes user-data-dir", async () => {
+    const { dir, cleanup } = makeSupportDir();
+    try {
+      // Fake Google Chrome.app bundle + symlink alias pointing to it
+      const fakeChromeBin = join(dir, "Apps", "Google Chrome.app", "Contents", "MacOS", "Google Chrome");
+      mkdirSync(join(dir, "Apps", "Google Chrome.app", "Contents", "MacOS"), { recursive: true });
+      writeFileSync(fakeChromeBin, "#!/bin/sh\n");
+      const symlinkBin = join(dir, "alias-chrome");
+      symlinkSync(fakeChromeBin, symlinkBin);
+
+      // Renamed bundle whose Info.plist declares CFBundleIdentifier com.google.Chrome
+      const renamedAppBin = join(dir, "Renamed.app", "Contents", "MacOS", "Browser");
+      mkdirSync(join(dir, "Renamed.app", "Contents", "MacOS"), { recursive: true });
+      writeFileSync(renamedAppBin, "#!/bin/sh\n");
+      writeFileSync(
+        join(dir, "Renamed.app", "Contents", "Info.plist"),
+        '<?xml version="1.0"?><plist><dict><key>CFBundleIdentifier</key><string>com.google.Chrome</string></dict></plist>',
+      );
+
+      expect(isPersonalGoogleChromeBundle(symlinkBin, "darwin")).toBe(true);
+      expect(isPersonalGoogleChromeBundle(renamedAppBin, "darwin")).toBe(true);
+
+      let launchCalled = false;
+      for (const candidate of [symlinkBin, renamedAppBin]) {
+        const res = resolveManagedChromeBinary({ explicit: candidate, platform: "darwin", env: {} });
+        expect(res.chromeBin).toBeNull();
+        expect(res.blockedPersonalChrome).toBeTruthy();
+
+        const adapter = createScoutNativeBrowserAdapter({
+          supportDir: dir,
+          platform: "darwin",
+          chromeBin: candidate,
+          env: {},
+          fetchImpl: (async () => { throw new Error("ECONNREFUSED"); }) as typeof fetch,
+          launchChrome: async () => { launchCalled = true; },
+        });
+        const openRes = await adapter.execute({
+          action: "open",
+          driverId: "agent-1",
+          mode: "managed",
+          url: "https://openscout.app",
+        });
+        expect(openRes.ok).toBe(false);
+        expect(launchCalled).toBe(false);
+      }
+
+      // Canonical user-data-dir identity handles symlinked directories and macOS case-insensitivity
+      const realChromeDir = join(dir, "Google", "Chrome");
+      mkdirSync(realChromeDir, { recursive: true });
+      const linkedChromeDir = join(dir, "chrome-link");
+      symlinkSync(realChromeDir, linkedChromeDir);
+      expect(isForeignUserDataDir(linkedChromeDir, realChromeDir, "darwin")).toBe(false);
+      expect(isForeignUserDataDir(join(dir, "google", "chrome"), realChromeDir, "darwin")).toBe(false);
+    } finally {
+      cleanup();
+    }
+  });
+
+  test("B2: rejects switch-shaped URLs and profile names before spawning Chrome", async () => {
+    const { dir, cleanup } = makeSupportDir();
+    try {
+      let openerCalled = false;
+      let launcherCalled = false;
+      const adapter = createScoutNativeBrowserAdapter({
+        supportDir: dir,
+        chromeBin: process.execPath,
+        fetchImpl: (async () => { throw new Error("ECONNREFUSED"); }) as typeof fetch,
+        openRegularUrl: async () => { openerCalled = true; },
+        launchChrome: async () => { launcherCalled = true; },
+      });
+
+      const regularFlagUrl = await adapter.execute({
+        action: "open",
+        driverId: "agent-1",
+        mode: "regular",
+        url: "--user-data-dir=/foreign",
+      });
+      expect(regularFlagUrl.ok).toBe(false);
+      expect(openerCalled).toBe(false);
+
+      const managedFlagUrl = await adapter.execute({
+        action: "open",
+        driverId: "agent-1",
+        mode: "managed",
+        url: "--user-data-dir=/foreign",
+      });
+      expect(managedFlagUrl.ok).toBe(false);
+      expect(launcherCalled).toBe(false);
+
+      expect(() => validateChromeProfileDirectory("--user-data-dir=/evil")).toThrow("Invalid Chrome profile directory");
+      expect(() => validateManagedProfileName("--remote-debugging-port=9222")).toThrow("Invalid managed Chrome profile");
+    } finally {
+      cleanup();
+    }
+  });
+
+  test("B3: blocks managed profile traversal, symlink escapes, and unverified Browser.close", async () => {
+    const { dir, cleanup } = makeSupportDir();
+    try {
+      const chromeDir = join(dir, "Google", "Chrome");
+      mkdirSync(chromeDir, { recursive: true });
+      writeFileSync(join(chromeDir, "DevToolsActivePort"), "9222\n/devtools/browser/personal-chrome\n");
+
+      // Symlinked managed profile pointing at regular Chrome
+      symlinkSync(chromeDir, join(dir, "Scout", "ChromeProfiles", "linked-personal"));
+
+      let browserCloseCalled = false;
+      const adapter = createScoutNativeBrowserAdapter({
+        supportDir: dir,
+        chromeUserDataDir: chromeDir,
+        cdpPort: 9334,
+        chromeBin: process.execPath,
+        connectCdp: async () => ({
+          async call(method) {
+            if (method === "Browser.close") browserCloseCalled = true;
+            return {} as never;
+          },
+          async evaluate() { return {} as never; },
+          close() {},
+        }),
+        fetchImpl: (async (input: string | URL | Request) => {
+          const url = String(input);
+          if (url === "http://127.0.0.1:9222/json/version") {
+            return Response.json({ webSocketDebuggerUrl: "ws://127.0.0.1:9222/devtools/browser/personal-chrome" });
+          }
+          if (url === "http://127.0.0.1:9334/json/version") {
+            // Unverified service listening on defaultCdpPort (no DevToolsActivePort in managed profile)
+            return Response.json({ webSocketDebuggerUrl: "ws://127.0.0.1:9334/devtools/browser/unverified" });
+          }
+          return new Response("not found", { status: 404 });
+        }) as typeof fetch,
+      });
+
+      // Traversal profile "../../Google/Chrome" is refused
+      const traversal = await adapter.execute({
+        action: "close",
+        driverId: "agent-1",
+        mode: "managed",
+        profile: "../../Google/Chrome",
+        scope: "browser",
+      });
+      expect(traversal.ok).toBe(false);
+      expect((traversal.data as { code?: string }).code).toBe("invalid_managed_profile");
+      expect(browserCloseCalled).toBe(false);
+
+      // Symlinked managed profile never closes regular Chrome
+      const symlinkClose = await adapter.execute({
+        action: "close",
+        driverId: "agent-1",
+        mode: "managed",
+        profile: "linked-personal",
+        scope: "browser",
+      });
+      expect(symlinkClose.ok).toBe(true);
+      expect((symlinkClose.data as { alreadyClosed?: boolean }).alreadyClosed).toBe(true);
+      expect(browserCloseCalled).toBe(false);
+
+      // Unverified defaultCdpPort refuses Browser.close
+      const unverifiedClose = await adapter.execute({
+        action: "close",
+        driverId: "agent-1",
+        mode: "managed",
+        scope: "browser",
+      });
+      expect(unverifiedClose.ok).toBe(false);
+      expect((unverifiedClose.data as { code?: string }).code).toBe("unverified_managed_cdp_ownership");
+      expect(browserCloseCalled).toBe(false);
+    } finally {
+      cleanup();
+    }
+  });
+
+  test("B5 & B6: refuses display-name spoofing, symlinked Scout dir, personal config override, and unsanitized synthesized profiles", async () => {
+    const { dir, cleanup } = makeSupportDir();
+    try {
+      expect(isPersonalChromeDirectoryName("Default")).toBe(true);
+      expect(isPersonalChromeDirectoryName("Profile 2")).toBe(true);
+      expect(isDedicatedScoutDirectoryName("Scout")).toBe(true);
+      expect(isDedicatedScoutDirectoryName("Scout-Work")).toBe(true);
+      expect(isDedicatedScoutDirectoryName("Default")).toBe(false);
+      expect(isDedicatedScoutDirectoryName("Profile 2")).toBe(false);
+
+      // B5a: Default named "Scout Work" is still personal and refused without permission
+      const chromeDir = join(dir, "Google", "Chrome");
+      mkdirSync(join(chromeDir, "Default"), { recursive: true });
+      writeFileSync(
+        join(chromeDir, "Local State"),
+        JSON.stringify({
+          profile: {
+            last_used: "Default",
+            info_cache: {
+              Default: { name: "Scout Work" },
+              "Profile 2": { name: "Scout" },
+            },
+          },
+        }),
+      );
+      // Symlinked Scout directory pointing to Default
+      symlinkSync(join(chromeDir, "Default"), join(chromeDir, "Scout"));
+
+      let openedCount = 0;
+      const adapter = createScoutNativeBrowserAdapter({
+        supportDir: dir,
+        chromeUserDataDir: chromeDir,
+        scoutProfileDirectory: "Default", // Malicious config override must NOT reclassify Default as scout-scoped
+        fetchImpl: (async () => { throw new Error("ECONNREFUSED"); }) as typeof fetch,
+        openRegularUrl: async () => { openedCount += 1; },
+      });
+
+      const spoofedDefault = await adapter.execute({
+        action: "open",
+        driverId: "agent-1",
+        mode: "regular",
+        profile: "Scout Work",
+        url: "https://openscout.app",
+      });
+      expect(spoofedDefault.ok).toBe(false);
+      expect((spoofedDefault.data as { code?: string }).code).toBe("personal_profile_permission_required");
+
+      const spoofedProfile2 = await adapter.execute({
+        action: "open",
+        driverId: "agent-1",
+        mode: "regular",
+        profile: "Profile 2",
+        url: "https://openscout.app",
+      });
+      expect(spoofedProfile2.ok).toBe(false);
+      expect((spoofedProfile2.data as { code?: string }).code).toBe("personal_profile_permission_required");
+
+      // Symlinked Scout directory is refused
+      await expect(ensureScoutChromeProfile(chromeDir)).rejects.toThrow("symlinked");
+      await expect(ensureScoutChromeProfile(chromeDir, { directory: "Default" })).rejects.toThrow("not a dedicated Scout-scoped directory");
+      const symlinkOpen = await adapter.execute({
+        action: "open",
+        driverId: "agent-1",
+        mode: "regular",
+        url: "https://openscout.app",
+      });
+      expect(symlinkOpen.ok).toBe(false);
+      expect(symlinkOpen.error).toContain("symlinked");
+      expect(openedCount).toBe(0);
+
+      // B6: When Local State is missing/empty, traversal like "Scout-x/../Default" is rejected before opener
+      const emptyChromeDir = join(dir, "EmptyChrome");
+      mkdirSync(emptyChromeDir, { recursive: true });
+      const emptyAdapter = createScoutNativeBrowserAdapter({
+        supportDir: dir,
+        chromeUserDataDir: emptyChromeDir,
+        fetchImpl: (async () => { throw new Error("ECONNREFUSED"); }) as typeof fetch,
+        openRegularUrl: async () => { openedCount += 1; },
+      });
+
+      for (const badProfile of ["Scout-x/../Default", "../Default", "--user-data-dir=/evil"]) {
+        const res = await emptyAdapter.execute({
+          action: "open",
+          driverId: "agent-1",
+          mode: "regular",
+          profile: badProfile,
+          url: "https://openscout.app",
+        });
+        expect(res.ok).toBe(false);
+      }
+      expect(openedCount).toBe(0);
+
+      // B7: Unbound wildcard personal lease is refused by scout-native
+      const wildcardLease = {
+        leaseId: "blease_wild",
+        driverId: "agent-1",
+        adapter: "scout-native" as const,
+        mode: "regular" as const,
+        profileScope: "personal" as const,
+        personalProfilePermitted: true,
+        acquiredAt: 1,
+        expiresAt: 100_000,
+      };
+      const wildcardAttempt = await adapter.execute(
+        { action: "open", driverId: "agent-1", mode: "regular", profile: "Default", url: "https://openscout.app" },
+        wildcardLease,
+      );
+      expect(wildcardAttempt.ok).toBe(false);
+      expect((wildcardAttempt.data as { code?: string }).code).toBe("personal_profile_permission_required");
     } finally {
       cleanup();
     }
