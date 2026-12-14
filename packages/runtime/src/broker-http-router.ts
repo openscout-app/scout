@@ -45,6 +45,7 @@ import { extractTraceContextFromHeaders, withTraceSpan } from "./trace-context.j
 import { handleAttachmentRoute, executeHostAttachmentRead, ATTACHMENT_READ_PATH, type AttachmentHttpDeps } from "./broker-attachments-http.js";
 import { createSessionMaterialsRead } from "./broker-session-materials-read.js";
 import { createSessionBriefRead, createSessionRadarRead, type SessionBriefReadDeps } from "./broker-session-brief-read.js";
+import { createNormalizedSessionRead, createSessionRawSliceRead } from "./broker-session-normalized-read.js";
 import { createBrokerBriefRead, queryExactOwnedFlights } from "./broker-brief-read.js";
 import { createBrokerRoleStageRoutes } from "./broker-role-stage-routes.js";
 import { readObservedSessions, type ObservedSessionReadDeps } from "./broker-observed-sessions-read.js";
@@ -779,6 +780,8 @@ export function createBrokerHttpRouter(
   };
   const readSessionBrief = createSessionBriefRead(sessionBriefDeps);
   const readSessionRadar = createSessionRadarRead(sessionBriefDeps);
+  const readNormalizedSession = createNormalizedSessionRead(sessionBriefDeps);
+  const readSessionRawSlice = createSessionRawSliceRead(sessionBriefDeps);
   const readBrokerBrief = createBrokerBriefRead({
     nodeId,
     readNode: () => brokerService.readNode(),
@@ -4450,6 +4453,17 @@ export function createBrokerHttpRouter(
   if (method === "GET" && url.pathname === "/v1/observed-sessions/brief") {
     if (request.transportContext?.transport === "remote" || request.transportContext?.guest) { json(response, 403, { error: "forbidden" }); return; }
     const result = await readSessionBrief(url); json(response, result.status, result.body); return;
+  }
+
+  // Normalized sessions and their raw slices stay on this machine: no mesh variant.
+  if (method === "GET" && url.pathname === "/v1/observed-sessions/normalized") {
+    if (request.transportContext?.transport === "remote" || request.transportContext?.guest) { json(response, 403, { error: "forbidden" }); return; }
+    const result = await readNormalizedSession(url); json(response, result.status, result.body); return;
+  }
+
+  if (method === "GET" && url.pathname === "/v1/observed-sessions/raw") {
+    if (request.transportContext?.transport === "remote" || request.transportContext?.guest) { json(response, 403, { error: "forbidden" }); return; }
+    const result = await readSessionRawSlice(url); json(response, result.status, result.body); return;
   }
 
   if (method === "GET" && url.pathname === "/v1/brief") {

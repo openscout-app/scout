@@ -1,8 +1,15 @@
 import { requestScoutBrokerJson, ScoutBrokerHttpError } from "@openscout/runtime/client";
 import { resolveBrokerControlUrl } from "@openscout/runtime/config";
 import {
+  NORMALIZED_SESSION_LIMITS,
+  NormalizedSessionSchema,
   OBSERVED_SESSION_BRIEF_SCHEMA,
   OBSERVED_SESSION_RADAR_SCHEMA,
+  SessionRawRefSchema,
+  SessionRawSliceSchema,
+  type NormalizedSession,
+  type SessionRawRef,
+  type SessionRawSlice,
   type ObservedSessionBrief,
   type ObservedSessionFleetRadar,
   type ObservedSessionIdentity,
@@ -81,6 +88,11 @@ const RUNTIME_ERROR_HINTS: Record<string, string> = {
   repo_diff_path_unreadable: "the target path could not be read by the runtime; check filesystem permissions",
   repo_diff_unavailable: "the native repo-diff service is unavailable on this host or the path is not a Git repository; try `git status` or `git diff` directly",
   repo_diff_busy: "the runtime repo-diff service is busy; retry in a moment or run `git diff` directly",
+  invalid_raw_ref: "pass a rawRef exactly as a normalized session read returned it",
+  raw_ref_misaligned: "the span no longer starts at a record boundary; read the normalized session again for fresh rawRefs",
+  raw_ref_out_of_range: "the transcript is shorter than the span; read the normalized session again for fresh rawRefs",
+  raw_ref_kind_mismatch: "this harness stores records, not lines (or the reverse); use the rawRef kind the normalized read returned",
+  raw_ref_not_found: "that record is no longer in the session; read the normalized session again for fresh rawRefs",
 };
 
 /** Only explicit tuples can establish identity while link domains are incomplete. */
@@ -315,4 +327,51 @@ export async function readObservedSessionBrief(
     }
   }
   return readLocalBrief();
+}
+
+export type ReadNormalizedSessionOptions = Omit<ReadObservedSessionBriefOptions, "on"> & {
+  /** Newest turns to return; defaults to 5, at most 20. */
+  turns?: number;
+};
+
+/**
+ * Normalized, typed view of one session on this machine. Validated against the
+ * protocol's Zod contract, so a drifting runtime fails loudly here.
+ */
+export async function readNormalizedSession(
+  context: Pick<ScoutCommandContext, "env">,
+  opts: ReadNormalizedSessionOptions,
+  options: { signal?: AbortSignal } = {},
+): Promise<NormalizedSession> {
+  const { turns, ...selector } = opts;
+  const params = buildObservedSessionBriefQuery(selector);
+  if (turns !== undefined) {
+    if (!Number.isInteger(turns) || turns < 1 || turns > NORMALIZED_SESSION_LIMITS.maxTurns) {
+      throw new ScoutCliError(`invalid_turns: turns must be an integer from 1 to ${NORMALIZED_SESSION_LIMITS.maxTurns}`);
+    }
+    params.set("turns", String(turns));
+  }
+  const result = await readScoutRuntimeJson<unknown>(context, `/v1/observed-sessions/normalized?${params.toString()}`, options);
+  const parsed = NormalizedSessionSchema.safeParse(result);
+  if (!parsed.success) throw new ScoutCliError("normalized_session_invalid_response");
+  return parsed.data;
+}
+
+/** The bounded, redacted original records behind one normalized item's `rawRef`. */
+export async function readSessionRawSlice(
+  context: Pick<ScoutCommandContext, "env">,
+  opts: { rawRef: SessionRawRef; nodeId?: string },
+  options: { signal?: AbortSignal } = {},
+): Promise<SessionRawSlice> {
+  const ref = SessionRawRefSchema.safeParse(opts.rawRef);
+  if (!ref.success) throw new ScoutCliError("invalid_raw_ref");
+  const params = new URLSearchParams({ rawRef: JSON.stringify(ref.data) });
+  if (opts.nodeId !== undefined) {
+    if (!isValidSelectorPart(opts.nodeId)) throw new ScoutCliError("invalid_session_selector: invalid nodeId");
+    params.set("nodeId", opts.nodeId);
+  }
+  const result = await readScoutRuntimeJson<unknown>(context, `/v1/observed-sessions/raw?${params.toString()}`, options);
+  const parsed = SessionRawSliceSchema.safeParse(result);
+  if (!parsed.success) throw new ScoutCliError("session_raw_invalid_response");
+  return parsed.data;
 }
