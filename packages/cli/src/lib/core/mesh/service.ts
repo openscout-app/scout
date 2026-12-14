@@ -27,6 +27,12 @@ import {
   type ScoutBrokerNodeRecord,
 } from "../broker/service.ts";
 import {
+  createCliSpineClient,
+  isSpineRouteNotFoundError,
+  loadSpineScopedContext,
+  resolveCliSpineMode,
+} from "../broker/spine-client.ts";
+import {
   listMeshEnrollmentSessions,
   readMeshTrustedPeers,
   type MeshPostQuantumStatus,
@@ -557,6 +563,22 @@ async function loadBrokerNodeAndMeshNodes(brokerUrl: string): Promise<{
   node: NodeDefinition | null;
   nodes: Record<string, NodeDefinition>;
 }> {
+  const spineMode = resolveCliSpineMode();
+  if (spineMode !== "off") {
+    try {
+      const client = createCliSpineClient(brokerUrl, { mode: spineMode });
+      const spineContext = await loadSpineScopedContext(client, "identity", {
+        baseUrl: brokerUrl,
+        signal: AbortSignal.timeout(5_000),
+      });
+      return { node: spineContext.node, nodes: spineContext.snapshot.nodes };
+    } catch (error) {
+      if (!isSpineRouteNotFoundError(error)) {
+        return { node: null, nodes: {} };
+      }
+    }
+  }
+
   const socketPath = resolveBrokerSocketPathForBaseUrl(brokerUrl);
   const [node, rawNodes] = await Promise.all([
     requestScoutBrokerJson<NodeDefinition>(brokerUrl, "/v1/node", {

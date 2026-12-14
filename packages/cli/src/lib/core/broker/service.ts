@@ -143,6 +143,14 @@ import {
   scoutBrokerMessagesListPath,
   scoutBrokerPaths,
 } from "./paths.ts";
+import { SpineTransportError } from "@openscout/client";
+import {
+  createCliSpineClient,
+  isSpineRouteNotFoundError,
+  loadSpineScopedContext,
+  resolveCliSpineMode,
+  waitForSpineFlight,
+} from "./spine-client.ts";
 import { buildScoutAskMetadata } from "./ask-metadata.ts";
 import type {
   ScoutAskReplyMode,
@@ -1372,6 +1380,26 @@ function scoutBrokerReadErrorDetail(error: unknown): string {
 export async function readScoutBrokerSnapshotResult(
   baseUrl = resolveScoutBrokerUrl(),
 ): Promise<ScoutBrokerSnapshotResult> {
+  const spineMode = resolveCliSpineMode();
+  if (spineMode !== "off") {
+    try {
+      const client = createCliSpineClient(baseUrl, { mode: spineMode });
+      const spineContext = await loadSpineScopedContext(client, undefined, { baseUrl });
+      return {
+        ok: true,
+        snapshot: spineContext.snapshot,
+      };
+    } catch (error) {
+      if (!isSpineRouteNotFoundError(error)) {
+        return {
+          ok: false,
+          reason: "snapshot_read_failed",
+          detail: scoutBrokerReadErrorDetail(error),
+        };
+      }
+    }
+  }
+
   try {
     return {
       ok: true,
@@ -1926,6 +1954,40 @@ export async function loadScoutBrokerContextResult(
   baseUrl = resolveScoutBrokerUrl(),
   options: { scope?: "agents" | "conversations" | "identity"; signal?: AbortSignal } = {},
 ): Promise<ScoutBrokerContextResult> {
+  const spineMode = resolveCliSpineMode();
+  if (spineMode !== "off") {
+    try {
+      const client = createCliSpineClient(baseUrl, { mode: spineMode });
+      const spineContext = await loadSpineScopedContext(client, options.scope, {
+        baseUrl,
+        signal: options.signal,
+      });
+      return {
+        ok: true,
+        context: {
+          baseUrl,
+          node: spineContext.node,
+          snapshot: spineContext.snapshot,
+        },
+      };
+    } catch (error) {
+      if (!isSpineRouteNotFoundError(error)) {
+        if (error instanceof SpineTransportError && error.status === undefined && !error.aborted) {
+          return {
+            ok: false,
+            reason: "health_failed",
+            detail: scoutBrokerReadErrorDetail(error),
+          };
+        }
+        return {
+          ok: false,
+          reason: "snapshot_read_failed",
+          detail: scoutBrokerReadErrorDetail(error),
+        };
+      }
+    }
+  }
+
   const health = await readScoutBrokerHealth(baseUrl, options.signal ? { signal: options.signal } : {});
   if (!health.reachable || !health.ok) {
     return {
@@ -5001,6 +5063,19 @@ export async function waitForScoutFlight(
     onUpdate?: (flight: ScoutFlightRecord, detail: string) => void;
   } = {},
 ): Promise<ScoutFlightRecord> {
+  const spineMode = resolveCliSpineMode();
+  if (spineMode !== "off") {
+    const client = createCliSpineClient(baseUrl, { mode: spineMode });
+    return waitForSpineFlight(client, flightId, {
+      ...options,
+      legacyFallback: ({ timeoutSeconds, signal }) =>
+        waitForBrokerFlight<ScoutFlightRecord>(baseUrl, flightId, {
+          ...options,
+          timeoutSeconds,
+          signal,
+        }),
+    });
+  }
   return waitForBrokerFlight<ScoutFlightRecord>(baseUrl, flightId, options);
 }
 

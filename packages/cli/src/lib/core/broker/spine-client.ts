@@ -1,0 +1,1337 @@
+import { statSync } from "node:fs";
+import {
+  createSpineClient,
+  CursorExpiredError,
+  SpineClient,
+  SpineError,
+  SpineTransportError,
+  StoreEpochMismatchError,
+  type SpineCollection,
+  type SpineFetchLike,
+  type SpineFilterValue,
+  type SpineHead,
+} from "@openscout/client";
+import {
+  projectFlightRecord,
+  type AgentDefinition,
+  type AgentEndpoint,
+  type ConversationDefinition,
+  type FlightRecord,
+  type InvocationRequest,
+  type MessageRecord,
+  type NodeDefinition,
+} from "@openscout/protocol";
+import {
+  ScoutFlightWaitError,
+  type ScoutFlightHandoffEvent,
+} from "@openscout/runtime/client";
+import { resolveBrokerSocketPathForBaseUrl } from "@openscout/runtime/daemon";
+import {
+  createRuntimeRegistrySnapshot,
+  type RuntimeActorIdentity,
+  type RuntimeRegistrySnapshot,
+} from "@openscout/runtime/routing";
+import type { ScoutFlightRecord } from "./service.ts";
+
+export type CliSpineMode = "off" | "shadow" | "primary";
+export type ActiveCliSpineMode = Exclude<CliSpineMode, "off">;
+export type SpineBrokerContextScope = "identity" | "agents" | "conversations";
+
+export const SPINE_RESYNC_BACKOFF_MS = [100, 200, 400, 1000] as const;
+export const DEFAULT_SPINE_PAGE_SIZE = 250;
+export const DEFAULT_BOUNDED_MESSAGE_LIMIT = 200;
+export const DEFAULT_BOUNDED_FLIGHT_LIMIT = 200;
+export const DEFAULT_BOUNDED_INVOCATION_LIMIT = 200;
+const MAX_SPINE_PAGES = 10_000;
+
+export function resolveCliSpineMode(
+  env: Record<string, string | undefined> = process.env,
+): CliSpineMode {
+  const raw = env.OPENSCOUT_SPINE_MODE?.trim().toLowerCase();
+  if (!raw || raw === "off" || raw === "0" || raw === "false") {
+    return "off";
+  }
+  if (raw === "shadow") {
+    return "shadow";
+  }
+  if (raw === "primary") {
+    return "primary";
+  }
+  throw new Error(
+    `Invalid OPENSCOUT_SPINE_MODE "${env.OPENSCOUT_SPINE_MODE}". Expected one of: off, shadow, primary.`,
+  );
+}
+
+function isLiveUnixSocket(path: string | null | undefined): path is string {
+  const trimmed = path?.trim();
+  if (!trimmed) return false;
+  try {
+    return statSync(trimmed).isSocket();
+  } catch {
+    return false;
+  }
+}
+
+export type CreateCliSpineClientOptions = {
+  mode?: ActiveCliSpineMode;
+  socketPath?: string | null;
+  timeoutMs?: number;
+  headers?: Record<string, string>;
+  fetch?: SpineFetchLike;
+};
+
+/**
+ * Builds a `@openscout/client` `SpineClient` targeting the local UDS socket
+ * when present, falling back to HTTP `baseUrl`, and applying `/spine/v1/...`
+ * routing in `shadow` mode vs `/v1/...` in `primary` mode.
+ */
+export function createCliSpineClient(
+  baseUrl: string,
+  options: CreateCliSpineClientOptions = {},
+): SpineClient {
+  const mode: ActiveCliSpineMode = options.mode ?? "primary";
+  const normalizedBaseUrl = baseUrl.trim().replace(/\/+$/, "");
+  const resolvedSocket = options.socketPath === undefined
+    ? resolveBrokerSocketPathForBaseUrl(normalizedBaseUrl)
+    : options.socketPath;
+  const useSocket = isLiveUnixSocket(resolvedSocket);
+
+  const baseFetch: SpineFetchLike =
+    options.fetch ?? ((input, init) => globalThis.fetch(input, init));
+
+  if (useSocket) {
+    const fetchImpl: SpineFetchLike = mode === "shadow"
+      ? (input, init) => {
+          const url = new URL(input);
+          if (url.pathname === "/v1" || url.pathname.startsWith("/v1/")) {
+            url.pathname = `/spine${url.pathname}`;
+          }
+          return baseFetch(url.toString(), init);
+        }
+      : baseFetch;
+    return createSpineClient({
+      socketPath: resolvedSocket,
+      timeoutMs: options.timeoutMs,
+      headers: options.headers,
+      fetch: fetchImpl,
+    });
+  }
+
+  const effectiveBaseUrl = mode === "shadow" && !normalizedBaseUrl.endsWith("/spine")
+    ? `${normalizedBaseUrl}/spine`
+    : normalizedBaseUrl;
+  return createSpineClient({
+    baseUrl: effectiveBaseUrl,
+    timeoutMs: options.timeoutMs,
+    headers: options.headers,
+    fetch: baseFetch,
+  });
+}
+
+/**
+ * Distinguishes a route-not-mounted 404 (older daemon without Spine routes,
+ * or unmounted `/spine/v1/...` prefix) from a Spine record-not-found 404
+ * (which carries `Scout-Seq` / `Scout-Store` response provenance).
+ */
+export function isSpineRouteNotFoundError(error: unknown): boolean {
+  if (!(error instanceof SpineError) || error.status !== 404) {
+    return false;
+  }
+  if (/^Unknown spine route:/i.test(error.message)) {
+    return true;
+  }
+  const hasSpineProvenance =
+    (error.meta?.seq !== null && error.meta?.seq !== undefined)
+    || Boolean(error.meta?.store);
+  return !hasSpineProvenance;
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value && typeof value === "object" && !Array.isArray(value));
+}
+
+function clampPositiveInt(value: number | undefined, fallback: number, max: number): number {
+  if (typeof value !== "number" || !Number.isFinite(value) || value < 1) {
+    return fallback;
+  }
+  return Math.min(Math.floor(value), max);
+}
+
+type PaginatedListOptions = {
+  filter?: Record<string, SpineFilterValue>;
+  pageSize?: number;
+  maxItems?: number;
+  signal?: AbortSignal;
+};
+
+async function listSpineCollectionPaginated<T = Record<string, unknown>>(
+  client: SpineClient,
+  collection: SpineCollection,
+  options: PaginatedListOptions = {},
+): Promise<T[]> {
+  const pageSize = clampPositiveInt(options.pageSize, DEFAULT_SPINE_PAGE_SIZE, 500);
+  const maxItems =
+    typeof options.maxItems === "number" && Number.isFinite(options.maxItems) && options.maxItems >= 0
+      ? Math.floor(options.maxItems)
+      : Number.POSITIVE_INFINITY;
+  if (maxItems === 0) return [];
+
+  const items: T[] = [];
+  const seenCursors = new Set<string>();
+  let before: string | undefined;
+
+  for (let pageIndex = 0; pageIndex < MAX_SPINE_PAGES; pageIndex += 1) {
+    options.signal?.throwIfAborted();
+    const remaining = Number.isFinite(maxItems) ? maxItems - items.length : pageSize;
+    if (remaining <= 0) break;
+
+    const limit = Math.min(pageSize, remaining);
+    const page = await client.list<T>(
+      collection,
+      { filter: options.filter, before, limit },
+      options.signal ? { signal: options.signal } : undefined,
+    );
+
+    if (page.items.length > 0) {
+      if (Number.isFinite(maxItems) && items.length + page.items.length > maxItems) {
+        items.push(...page.items.slice(0, maxItems - items.length));
+      } else {
+        items.push(...page.items);
+      }
+    }
+
+    if (!page.hasMore) {
+      return items;
+    }
+
+    const nextCursor = typeof page.nextBefore === "string" ? page.nextBefore.trim() : "";
+    if (!nextCursor) {
+      throw new SpineTransportError(
+        `Spine pagination for "${collection}" returned hasMore=true with missing or empty cursor`,
+        { meta: page.meta, retryable: false },
+      );
+    }
+    if (nextCursor === before || seenCursors.has(nextCursor)) {
+      throw new SpineTransportError(
+        `Spine pagination for "${collection}" returned repeating cursor "${nextCursor}"`,
+        { meta: page.meta, retryable: false },
+      );
+    }
+
+    if (items.length >= maxItems) {
+      return items;
+    }
+
+    seenCursors.add(nextCursor);
+    before = nextCursor;
+  }
+
+  throw new SpineTransportError(
+    `Spine pagination for "${collection}" exceeded safety limit of ${MAX_SPINE_PAGES} pages`,
+    { retryable: false },
+  );
+}
+
+function normalizeNodeRecord(raw: Record<string, unknown>): NodeDefinition | null {
+  if (typeof raw.id !== "string" || !raw.id.trim()) return null;
+  const registeredAt =
+    typeof raw.registeredAt === "number" && Number.isFinite(raw.registeredAt)
+      ? raw.registeredAt
+      : typeof raw.updatedAt === "number" && Number.isFinite(raw.updatedAt)
+        ? raw.updatedAt
+        : 0;
+  return {
+    ...(raw as unknown as NodeDefinition),
+    id: raw.id,
+    meshId: typeof raw.meshId === "string" ? raw.meshId : "",
+    name: typeof raw.name === "string" ? raw.name : raw.id,
+    advertiseScope: (typeof raw.advertiseScope === "string"
+      ? raw.advertiseScope
+      : "local") as NodeDefinition["advertiseScope"],
+    registeredAt,
+  };
+}
+
+function stripLegacyShadowKeys(raw: Record<string, unknown>): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(raw)) {
+    if (key === "_legacyActor" || key === "_legacyAgent") continue;
+    out[key] = value;
+  }
+  return out;
+}
+
+function mapSpineActorRecord(
+  raw: Record<string, unknown>,
+  localNodeId: string,
+): { actor?: RuntimeActorIdentity; agent?: AgentDefinition } {
+  if (typeof raw.id !== "string" || !raw.id.trim()) return {};
+  const legacyActor = isPlainRecord(raw._legacyActor) && typeof raw._legacyActor.id === "string"
+    ? (raw._legacyActor as unknown as RuntimeActorIdentity)
+    : undefined;
+  const legacyAgent = isPlainRecord(raw._legacyAgent) && typeof raw._legacyAgent.id === "string"
+    ? (raw._legacyAgent as unknown as AgentDefinition)
+    : undefined;
+
+  const clean = stripLegacyShadowKeys(raw);
+  const actor: RuntimeActorIdentity = legacyActor ?? {
+    ...(clean as unknown as RuntimeActorIdentity),
+    id: raw.id,
+    kind: (typeof raw.kind === "string" ? raw.kind : "agent") as RuntimeActorIdentity["kind"],
+    displayName: typeof raw.displayName === "string" ? raw.displayName : raw.id,
+  };
+
+  let agent: AgentDefinition | undefined;
+  if (legacyAgent) {
+    agent = legacyAgent;
+  } else if (
+    raw.kind === "agent"
+    && (!legacyActor || typeof raw.agentClass === "string")
+  ) {
+    const authorityNodeId =
+      typeof raw.authorityNodeId === "string" && raw.authorityNodeId.trim()
+        ? raw.authorityNodeId
+        : typeof raw.homeNodeId === "string" && raw.homeNodeId.trim()
+          ? raw.homeNodeId
+          : localNodeId;
+    const homeNodeId =
+      typeof raw.homeNodeId === "string" && raw.homeNodeId.trim()
+        ? raw.homeNodeId
+        : authorityNodeId;
+    agent = {
+      ...(clean as unknown as AgentDefinition),
+      id: raw.id,
+      kind: "agent",
+      displayName: typeof raw.displayName === "string" ? raw.displayName : raw.id,
+      definitionId:
+        typeof raw.definitionId === "string" && raw.definitionId.trim()
+          ? raw.definitionId
+          : raw.id,
+      agentClass: (typeof raw.agentClass === "string"
+        ? raw.agentClass
+        : "general") as AgentDefinition["agentClass"],
+      capabilities: Array.isArray(raw.capabilities)
+        ? (raw.capabilities as AgentDefinition["capabilities"])
+        : [],
+      wakePolicy: (typeof raw.wakePolicy === "string"
+        ? raw.wakePolicy
+        : "manual") as AgentDefinition["wakePolicy"],
+      homeNodeId,
+      authorityNodeId,
+      advertiseScope: (typeof raw.advertiseScope === "string"
+        ? raw.advertiseScope
+        : "local") as AgentDefinition["advertiseScope"],
+    };
+  }
+
+  return { actor, agent };
+}
+
+function normalizeEndpointRecord(raw: Record<string, unknown>): AgentEndpoint | null {
+  if (typeof raw.id !== "string" || !raw.id.trim()) return null;
+  const agentId =
+    typeof raw.agentId === "string" && raw.agentId.trim()
+      ? raw.agentId
+      : typeof raw.actorId === "string" && raw.actorId.trim()
+        ? raw.actorId
+        : "";
+  if (!agentId) return null;
+  return {
+    ...(raw as unknown as AgentEndpoint),
+    id: raw.id,
+    agentId,
+    nodeId: typeof raw.nodeId === "string" ? raw.nodeId : "",
+    harness: (typeof raw.harness === "string" ? raw.harness : "claude") as AgentEndpoint["harness"],
+    transport: (typeof raw.transport === "string"
+      ? raw.transport
+      : "local_socket") as AgentEndpoint["transport"],
+    state: (typeof raw.state === "string" ? raw.state : "idle") as AgentEndpoint["state"],
+  };
+}
+
+function normalizeConversationRecord(raw: Record<string, unknown>): ConversationDefinition | null {
+  if (typeof raw.id !== "string" || !raw.id.trim()) return null;
+  return {
+    ...(raw as unknown as ConversationDefinition),
+    id: raw.id,
+    kind: (typeof raw.kind === "string" ? raw.kind : "channel") as ConversationDefinition["kind"],
+    title: typeof raw.title === "string" ? raw.title : raw.id,
+    visibility: (typeof raw.visibility === "string"
+      ? raw.visibility
+      : "workspace") as ConversationDefinition["visibility"],
+    shareMode: (typeof raw.shareMode === "string"
+      ? raw.shareMode
+      : "local") as ConversationDefinition["shareMode"],
+    authorityNodeId: typeof raw.authorityNodeId === "string" ? raw.authorityNodeId : "",
+    participantIds: Array.isArray(raw.participantIds)
+      ? raw.participantIds.filter((id): id is string => typeof id === "string")
+      : [],
+  };
+}
+
+function normalizeFlightRecord(raw: Record<string, unknown>): FlightRecord | null {
+  if (typeof raw.id !== "string" || !raw.id.trim()) return null;
+  const targetAgentId =
+    typeof raw.targetAgentId === "string" && raw.targetAgentId.trim()
+      ? raw.targetAgentId
+      : typeof raw.targetActorId === "string" && raw.targetActorId.trim()
+        ? raw.targetActorId
+        : "";
+  const base: FlightRecord = {
+    ...(raw as unknown as FlightRecord),
+    id: raw.id,
+    invocationId: typeof raw.invocationId === "string" ? raw.invocationId : "",
+    requesterId: typeof raw.requesterId === "string" ? raw.requesterId : "",
+    targetAgentId,
+    state: (typeof raw.state === "string" ? raw.state : "queued") as FlightRecord["state"],
+  };
+  return projectFlightRecord(base);
+}
+
+function normalizeMessageRecord(raw: Record<string, unknown>): MessageRecord | null {
+  if (typeof raw.id !== "string" || !raw.id.trim()) return null;
+  return {
+    ...(raw as unknown as MessageRecord),
+    id: raw.id,
+    conversationId: typeof raw.conversationId === "string" ? raw.conversationId : "",
+    actorId: typeof raw.actorId === "string" ? raw.actorId : "",
+    originNodeId: typeof raw.originNodeId === "string" ? raw.originNodeId : "",
+    class: (typeof raw.class === "string" ? raw.class : "agent") as MessageRecord["class"],
+    body: typeof raw.body === "string" ? raw.body : "",
+    visibility: (typeof raw.visibility === "string"
+      ? raw.visibility
+      : "workspace") as MessageRecord["visibility"],
+    policy: (typeof raw.policy === "string" ? raw.policy : "durable") as MessageRecord["policy"],
+    createdAt: typeof raw.createdAt === "number" && Number.isFinite(raw.createdAt) ? raw.createdAt : 0,
+  };
+}
+
+function normalizeInvocationRecord(raw: Record<string, unknown>): InvocationRequest | null {
+  if (typeof raw.id !== "string" || !raw.id.trim()) return null;
+  const targetAgentId =
+    typeof raw.targetAgentId === "string" && raw.targetAgentId.trim()
+      ? raw.targetAgentId
+      : typeof raw.targetActorId === "string" && raw.targetActorId.trim()
+        ? raw.targetActorId
+        : "";
+  return {
+    ...(raw as unknown as InvocationRequest),
+    id: raw.id,
+    origin: (isPlainRecord(raw.origin) && typeof raw.origin.source === "string"
+      ? (raw.origin as unknown as InvocationRequest["origin"])
+      : { source: "unknown" }),
+    requesterId: typeof raw.requesterId === "string" ? raw.requesterId : "",
+    requesterNodeId: typeof raw.requesterNodeId === "string" ? raw.requesterNodeId : "",
+    targetAgentId,
+    action: (typeof raw.action === "string" ? raw.action : "consult") as InvocationRequest["action"],
+    task: typeof raw.task === "string" ? raw.task : "",
+    ensureAwake: typeof raw.ensureAwake === "boolean" ? raw.ensureAwake : true,
+    stream: typeof raw.stream === "boolean" ? raw.stream : true,
+    createdAt: typeof raw.createdAt === "number" && Number.isFinite(raw.createdAt) ? raw.createdAt : 0,
+  };
+}
+
+export type LoadSpineScopedContextOptions = {
+  baseUrl?: string;
+  signal?: AbortSignal;
+  pageSize?: number;
+  messageLimit?: number;
+  flightLimit?: number;
+  invocationLimit?: number;
+};
+
+export type SpineScopedContext = {
+  baseUrl: string;
+  node: NodeDefinition;
+  snapshot: RuntimeRegistrySnapshot;
+  head: SpineHead;
+};
+
+/**
+ * Loads only the Spine collections required for the requested scope, validating
+ * pagination cursors on every page and keeping default history reads strictly
+ * bounded (never fetching unwindowed lifetime history).
+ */
+export async function loadSpineScopedContext(
+  client: SpineClient,
+  scope?: SpineBrokerContextScope,
+  options: LoadSpineScopedContextOptions = {},
+): Promise<SpineScopedContext> {
+  options.signal?.throwIfAborted();
+  const pageSize = options.pageSize ?? DEFAULT_SPINE_PAGE_SIZE;
+
+  const { head } = await client.head(options.signal ? { signal: options.signal } : undefined);
+
+  const fetchConversations = scope === "conversations" || scope === undefined;
+  const fetchFlights = scope === "conversations" || scope === undefined;
+  const fetchMessages = scope === undefined;
+  const fetchInvocations = scope === undefined;
+
+  const [
+    rawNodes,
+    rawActors,
+    rawEndpoints,
+    rawConversations,
+    rawFlights,
+    rawMessages,
+    rawInvocations,
+  ] = await Promise.all([
+    listSpineCollectionPaginated<Record<string, unknown>>(client, "node", {
+      pageSize,
+      signal: options.signal,
+    }),
+    listSpineCollectionPaginated<Record<string, unknown>>(client, "actor", {
+      pageSize,
+      signal: options.signal,
+    }),
+    listSpineCollectionPaginated<Record<string, unknown>>(client, "endpoint", {
+      pageSize,
+      signal: options.signal,
+    }),
+    fetchConversations
+      ? listSpineCollectionPaginated<Record<string, unknown>>(client, "conversation", {
+          pageSize,
+          signal: options.signal,
+        })
+      : Promise.resolve([]),
+    fetchFlights
+      ? listSpineCollectionPaginated<Record<string, unknown>>(client, "flight", {
+          pageSize,
+          maxItems: options.flightLimit ?? DEFAULT_BOUNDED_FLIGHT_LIMIT,
+          signal: options.signal,
+        })
+      : Promise.resolve([]),
+    fetchMessages
+      ? listSpineCollectionPaginated<Record<string, unknown>>(client, "message", {
+          pageSize,
+          maxItems: options.messageLimit ?? DEFAULT_BOUNDED_MESSAGE_LIMIT,
+          signal: options.signal,
+        })
+      : Promise.resolve([]),
+    fetchInvocations
+      ? listSpineCollectionPaginated<Record<string, unknown>>(client, "invocation", {
+          pageSize,
+          maxItems: options.invocationLimit ?? DEFAULT_BOUNDED_INVOCATION_LIMIT,
+          signal: options.signal,
+        })
+      : Promise.resolve([]),
+  ]);
+
+  const nodes: Record<string, NodeDefinition> = {};
+  for (const raw of rawNodes) {
+    if (!isPlainRecord(raw)) continue;
+    const node = normalizeNodeRecord(raw);
+    if (node) nodes[node.id] = node;
+  }
+
+  let localNode = head.nodeId ? nodes[head.nodeId] : undefined;
+  if (!localNode) {
+    const nodeList = Object.values(nodes);
+    if (nodeList.length === 1 && (!head.nodeId || nodeList[0]!.id === head.nodeId)) {
+      localNode = nodeList[0]!;
+    } else if (head.nodeId) {
+      localNode = {
+        id: head.nodeId,
+        meshId: "",
+        name: head.nodeId,
+        advertiseScope: "local",
+        registeredAt: 0,
+      };
+      nodes[localNode.id] = localNode;
+    } else {
+      throw new SpineTransportError("Spine /v1/head returned no nodeId and node collection is empty", {
+        retryable: false,
+      });
+    }
+  }
+
+  const actors: Record<string, RuntimeActorIdentity> = {};
+  const agents: Record<string, AgentDefinition> = {};
+  for (const raw of rawActors) {
+    if (!isPlainRecord(raw)) continue;
+    const mapped = mapSpineActorRecord(raw, localNode.id);
+    if (mapped.actor) actors[mapped.actor.id] = mapped.actor;
+    if (mapped.agent) agents[mapped.agent.id] = mapped.agent;
+  }
+
+  const endpoints: Record<string, AgentEndpoint> = {};
+  for (const raw of rawEndpoints) {
+    if (!isPlainRecord(raw)) continue;
+    const endpoint = normalizeEndpointRecord(raw);
+    if (endpoint) endpoints[endpoint.id] = endpoint;
+  }
+
+  const conversations: Record<string, ConversationDefinition> = {};
+  for (const raw of rawConversations) {
+    if (!isPlainRecord(raw)) continue;
+    const conversation = normalizeConversationRecord(raw);
+    if (conversation) conversations[conversation.id] = conversation;
+  }
+
+  const flights: Record<string, FlightRecord> = {};
+  for (const raw of rawFlights) {
+    if (!isPlainRecord(raw)) continue;
+    const flight = normalizeFlightRecord(raw);
+    if (flight) flights[flight.id] = flight;
+  }
+
+  const messages: Record<string, MessageRecord> = {};
+  for (const raw of rawMessages) {
+    if (!isPlainRecord(raw)) continue;
+    const message = normalizeMessageRecord(raw);
+    if (message) messages[message.id] = message;
+  }
+
+  const invocations: Record<string, InvocationRequest> = {};
+  for (const raw of rawInvocations) {
+    if (!isPlainRecord(raw)) continue;
+    const invocation = normalizeInvocationRecord(raw);
+    if (invocation) invocations[invocation.id] = invocation;
+  }
+
+  const snapshot = createRuntimeRegistrySnapshot({
+    nodes,
+    actors,
+    agents,
+    endpoints,
+    conversations,
+    flights,
+    messages,
+    invocations,
+  });
+
+  return {
+    baseUrl: options.baseUrl ?? client.transport.baseUrl ?? "",
+    node: localNode,
+    snapshot,
+    head,
+  };
+}
+
+/* ── Spine Flight Wait (Point GET + SSE Push, 0 /v1/snapshot) ── */
+
+export type SpineLegacyFlightFallback = (input: {
+  timeoutSeconds?: number;
+  signal?: AbortSignal;
+  deadline: number | null;
+}) => Promise<ScoutFlightRecord>;
+
+export type SpineResyncBackoffInfo = {
+  attempt: number;
+  delayMs: number;
+  reason: "cursor_expired" | "store_epoch_mismatch" | "stream_eof" | "network_error";
+};
+
+export type WaitForSpineFlightOptions = {
+  timeoutSeconds?: number;
+  pollIntervalMs?: number;
+  signal?: AbortSignal;
+  invocationId?: string;
+  exactFlight?: boolean;
+  waitUntil?: "acknowledged" | "completed";
+  useStream?: boolean;
+  onHandoff?: (event: ScoutFlightHandoffEvent<ScoutFlightRecord>) => void;
+  onUpdate?: (flight: ScoutFlightRecord, detail: string) => void;
+  onResyncBackoff?: (info: SpineResyncBackoffInfo) => void;
+  legacyFallback?: SpineLegacyFlightFallback;
+};
+
+function isAcknowledgedFlightState(state: string | null | undefined): boolean {
+  return state === "running" || state === "waiting" || state === "completed";
+}
+
+function supersededReplacementFlightId(flight: ScoutFlightRecord): string | null {
+  const replacement = flight.metadata?.supersededByFlightId;
+  return typeof replacement === "string" && replacement.length > 0 && replacement !== flight.id
+    ? replacement
+    : null;
+}
+
+function toAbortError(reason: unknown, fallback?: unknown): Error {
+  if (reason instanceof Error) return reason;
+  if (fallback instanceof Error && (fallback.name === "AbortError" || fallback.name === "TimeoutError")) {
+    return fallback;
+  }
+  return Object.assign(new Error("Operation aborted"), { name: "AbortError" });
+}
+
+function isAbortLikeError(error: unknown): boolean {
+  return (
+    (error instanceof SpineTransportError && (error.aborted || error.timedOut))
+    || (error instanceof Error && (error.name === "AbortError" || error.name === "TimeoutError"))
+  );
+}
+
+function createDeadlineLinkedSignal(
+  externalSignal: AbortSignal | undefined,
+  remainingMs: number | null,
+): { signal: AbortSignal; timedOut: () => boolean; cleanup: () => void } {
+  const controller = new AbortController();
+  let didTimeout = false;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+
+  const onExternalAbort = () => {
+    controller.abort(externalSignal?.reason);
+  };
+
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      controller.abort(externalSignal.reason);
+    } else {
+      externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+    }
+  }
+
+  if (remainingMs !== null && !controller.signal.aborted) {
+    timer = setTimeout(() => {
+      didTimeout = true;
+      controller.abort(Object.assign(new Error("Spine flight wait deadline exceeded"), { name: "TimeoutError" }));
+    }, Math.max(1, remainingMs));
+  }
+
+  return {
+    signal: controller.signal,
+    timedOut: () => didTimeout,
+    cleanup: () => {
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      externalSignal?.removeEventListener("abort", onExternalAbort);
+    },
+  };
+}
+
+function raceWithLinkedSignal<T>(
+  promise: Promise<T>,
+  linkedSignal: AbortSignal,
+): Promise<T> {
+  if (linkedSignal.aborted) {
+    return Promise.reject(toAbortError(linkedSignal.reason));
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(toAbortError(linkedSignal.reason));
+    linkedSignal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => {
+        linkedSignal.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      (error) => {
+        linkedSignal.removeEventListener("abort", onAbort);
+        reject(error);
+      },
+    );
+  });
+}
+
+async function sleepWithDeadline(
+  ms: number,
+  externalSignal: AbortSignal | undefined,
+  deadline: number | null,
+  makeTimeoutError: () => ScoutFlightWaitError<ScoutFlightRecord>,
+): Promise<void> {
+  if (externalSignal?.aborted) {
+    throw toAbortError(externalSignal.reason);
+  }
+  if (deadline !== null && Date.now() >= deadline) {
+    throw makeTimeoutError();
+  }
+  const budget = deadline === null ? ms : Math.min(ms, Math.max(0, deadline - Date.now()));
+  if (budget <= 0) {
+    if (deadline !== null && Date.now() >= deadline) {
+      throw makeTimeoutError();
+    }
+    return;
+  }
+
+  await new Promise<void>((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(toAbortError(externalSignal?.reason));
+    };
+    const timer = setTimeout(() => {
+      externalSignal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, budget);
+    externalSignal?.addEventListener("abort", onAbort, { once: true });
+  });
+
+  if (externalSignal?.aborted) {
+    throw toAbortError(externalSignal.reason);
+  }
+  if (deadline !== null && Date.now() >= deadline) {
+    throw makeTimeoutError();
+  }
+}
+
+function parseSpineFlightOrThrow(
+  raw: unknown,
+  label: string,
+  meta?: { seq: number | null; store: string | null },
+): ScoutFlightRecord {
+  if (!isPlainRecord(raw)) {
+    throw new SpineTransportError(`Spine ${label} returned malformed flight payload`, {
+      meta,
+      retryable: false,
+    });
+  }
+  const normalized = normalizeFlightRecord(raw);
+  if (!normalized) {
+    throw new SpineTransportError(`Spine ${label} returned flight missing id`, {
+      meta,
+      retryable: false,
+    });
+  }
+  return normalized;
+}
+
+/**
+ * Waits for a flight to reach terminal (or acknowledged) state using Spine
+ * point GET (`GET /v1/flight/:id`) + SSE change push (`GET /v1/changes/stream`),
+ * with 0 `/v1/snapshot` calls.
+ *
+ * Honors a single shared `deadline` and caller `AbortSignal` across Spine reads,
+ * `409`/`410` exponential resync backoff (`100ms → 200ms → 400ms → 1000ms`),
+ * and any `404` route-not-mounted legacy fallback.
+ */
+export async function waitForSpineFlight(
+  client: SpineClient,
+  flightId: string,
+  options: WaitForSpineFlightOptions = {},
+): Promise<ScoutFlightRecord> {
+  const exactFlight = options.exactFlight === true;
+  const expectedInvocationId = options.invocationId?.trim() || undefined;
+  const deadline =
+    typeof options.timeoutSeconds === "number"
+    && Number.isFinite(options.timeoutSeconds)
+    && options.timeoutSeconds > 0
+      ? Date.now() + options.timeoutSeconds * 1000
+      : null;
+
+  const remainingMs = (): number | null => (
+    deadline === null ? null : Math.max(0, deadline - Date.now())
+  );
+  const deadlineExceeded = (): boolean => deadline !== null && Date.now() >= deadline;
+
+  const startedWithInvocationId = !exactFlight && flightId.startsWith("inv-");
+  let trackedInvocationId = expectedInvocationId ?? (startedWithInvocationId ? flightId : undefined);
+  let currentFlightId = startedWithInvocationId ? "" : flightId;
+  let handedOffFromFlightId: string | undefined;
+  let lastFlight: ScoutFlightRecord | null = null;
+  let lastFlightId = "";
+  let lastState = "";
+  let lastSummary = "";
+  let consecutiveResyncs = 0;
+
+  const makeTimeoutError = (): ScoutFlightWaitError<ScoutFlightRecord> => {
+    const reportedFlightId = lastFlight?.id || currentFlightId || flightId;
+    return new ScoutFlightWaitError<ScoutFlightRecord>({
+      kind: "timeout",
+      message: `Timed out waiting for flight ${reportedFlightId}.`,
+      flightId: reportedFlightId,
+      originalFlightId: flightId,
+      invocationId: lastFlight?.invocationId || trackedInvocationId,
+      flight: lastFlight,
+      handedOffFromFlightId,
+    });
+  };
+
+  const makeUnavailableError = (): ScoutFlightWaitError<ScoutFlightRecord> => {
+    const missingId = currentFlightId || flightId;
+    return new ScoutFlightWaitError<ScoutFlightRecord>({
+      kind: "unavailable",
+      message: `Flight ${missingId} is no longer available.`,
+      flightId: missingId,
+      originalFlightId: flightId,
+      invocationId: trackedInvocationId,
+      flight: null,
+      handedOffFromFlightId,
+    });
+  };
+
+  const runWithBudget = async <T>(
+    fn: (signal: AbortSignal) => Promise<T>,
+  ): Promise<T> => {
+    if (options.signal?.aborted) {
+      throw toAbortError(options.signal.reason);
+    }
+    const rem = remainingMs();
+    if (rem !== null && rem <= 0) {
+      throw makeTimeoutError();
+    }
+    const linked = createDeadlineLinkedSignal(options.signal, rem);
+    try {
+      return await fn(linked.signal);
+    } catch (error) {
+      if (options.signal?.aborted) {
+        throw toAbortError(options.signal.reason, error);
+      }
+      if (linked.timedOut() || (isAbortLikeError(error) && deadlineExceeded())) {
+        throw makeTimeoutError();
+      }
+      throw error;
+    } finally {
+      linked.cleanup();
+    }
+  };
+
+  const runLegacyFallback = async (
+    fallback: SpineLegacyFlightFallback,
+  ): Promise<ScoutFlightRecord> => {
+    if (options.signal?.aborted) {
+      throw toAbortError(options.signal.reason);
+    }
+    const rem = remainingMs();
+    if (rem !== null && rem <= 0) {
+      throw makeTimeoutError();
+    }
+    const linked = createDeadlineLinkedSignal(options.signal, rem);
+    try {
+      const result = await raceWithLinkedSignal(
+        fallback({
+          timeoutSeconds: rem !== null ? rem / 1000 : undefined,
+          signal: linked.signal,
+          deadline,
+        }),
+        linked.signal,
+      );
+      if (options.signal?.aborted) {
+        throw toAbortError(options.signal.reason);
+      }
+      if (deadline !== null && Date.now() > deadline) {
+        throw makeTimeoutError();
+      }
+      return result;
+    } catch (error) {
+      if (error instanceof ScoutFlightWaitError) {
+        throw error;
+      }
+      if (options.signal?.aborted) {
+        throw toAbortError(options.signal.reason, error);
+      }
+      if (linked.timedOut() || (deadline !== null && Date.now() > deadline)) {
+        throw makeTimeoutError();
+      }
+      throw error;
+    } finally {
+      linked.cleanup();
+    }
+  };
+
+  const evaluateFlight = (flight: ScoutFlightRecord): ScoutFlightRecord | null => {
+    lastFlight = flight;
+    if (!exactFlight && flight.invocationId && !trackedInvocationId) {
+      trackedInvocationId = flight.invocationId;
+    }
+
+    let handoffFrom: string | null = null;
+    if (!exactFlight) {
+      if (!currentFlightId) {
+        currentFlightId = flight.id;
+      } else if (flight.id !== currentFlightId) {
+        handoffFrom = currentFlightId;
+        currentFlightId = flight.id;
+        handedOffFromFlightId ??= handoffFrom;
+        if (trackedInvocationId) {
+          options.onHandoff?.({
+            invocationId: trackedInvocationId,
+            fromFlightId: handoffFrom,
+            toFlightId: flight.id,
+            flight,
+          });
+        }
+      }
+    }
+
+    if (
+      flight.id !== lastFlightId
+      || flight.state !== lastState
+      || (flight.summary ?? "") !== lastSummary
+    ) {
+      const baseDetail = [flight.state, flight.summary].filter(Boolean).join(" - ");
+      const detail = handoffFrom
+        ? `handoff ${handoffFrom} -> ${flight.id}${baseDetail ? ` (${baseDetail})` : ""}`
+        : baseDetail;
+      if (detail) {
+        options.onUpdate?.(flight, detail);
+      }
+      lastFlightId = flight.id;
+      lastState = flight.state;
+      lastSummary = flight.summary ?? "";
+    }
+
+    if (options.waitUntil === "acknowledged" && isAcknowledgedFlightState(flight.state)) {
+      return flight;
+    }
+    if (flight.state === "completed") {
+      return flight;
+    }
+    if (flight.state === "failed" || flight.state === "cancelled") {
+      throw new ScoutFlightWaitError<ScoutFlightRecord>({
+        kind: "terminal_failure",
+        message: flight.error || flight.summary || `Flight ${flight.id} failed.`,
+        flightId: flight.id,
+        originalFlightId: flightId,
+        invocationId: flight.invocationId || trackedInvocationId,
+        flight,
+        handedOffFromFlightId,
+      });
+    }
+    return null;
+  };
+
+  const findLatestInvocationFlight = async (
+    invId: string,
+    signal: AbortSignal,
+  ): Promise<{ flight: ScoutFlightRecord | null; meta: { seq: number | null; store: string | null } }> => {
+    const page = await client.list<Record<string, unknown>>(
+      "flight",
+      { filter: { invocationId: invId }, limit: 10 },
+      { signal },
+    );
+    for (const raw of page.items) {
+      if (!isPlainRecord(raw)) continue;
+      const candidate = normalizeFlightRecord(raw);
+      if (!candidate) continue;
+      if (candidate.invocationId !== invId) continue;
+      if (!supersededReplacementFlightId(candidate)) {
+        return { flight: candidate, meta: page.meta };
+      }
+    }
+    if (page.items.length > 0 && isPlainRecord(page.items[0])) {
+      const fallbackCandidate = normalizeFlightRecord(page.items[0]);
+      if (fallbackCandidate && fallbackCandidate.invocationId === invId) {
+        return { flight: fallbackCandidate, meta: page.meta };
+      }
+    }
+    return { flight: null, meta: page.meta };
+  };
+
+  const reconcileSuperseded = async (
+    candidate: ScoutFlightRecord,
+    signal: AbortSignal,
+  ): Promise<ScoutFlightRecord | null> => {
+    if (exactFlight) return candidate;
+    const replacementId = supersededReplacementFlightId(candidate);
+    if (!replacementId) return candidate;
+
+    const invId = trackedInvocationId || candidate.invocationId;
+    if (!invId) return null;
+
+    try {
+      const got = await client.get<Record<string, unknown>>("flight", replacementId, { signal });
+      const replacement = parseSpineFlightOrThrow(got.record, `GET /v1/flight/${replacementId}`, got.meta);
+      if (
+        replacement.id === replacementId
+        && replacement.invocationId === invId
+        && !supersededReplacementFlightId(replacement)
+      ) {
+        return replacement;
+      }
+    } catch (error) {
+      if (!(error instanceof SpineError && error.status === 404)) {
+        throw error;
+      }
+    }
+
+    const listed = await findLatestInvocationFlight(invId, signal);
+    if (
+      listed.flight
+      && listed.flight.id !== candidate.id
+      && listed.flight.invocationId === invId
+      && !supersededReplacementFlightId(listed.flight)
+    ) {
+      return listed.flight;
+    }
+    return null;
+  };
+
+  const explicitPollIntervalMs =
+    typeof options.pollIntervalMs === "number"
+    && Number.isFinite(options.pollIntervalMs)
+    && options.pollIntervalMs > 0
+      ? options.pollIntervalMs
+      : 250;
+
+  while (true) {
+    if (options.signal?.aborted) {
+      throw toAbortError(options.signal.reason);
+    }
+    if (deadlineExceeded()) {
+      throw makeTimeoutError();
+    }
+
+    // 1. Point GET for the current flight (or invocation list when started with inv-...).
+    let fetchedFlight: ScoutFlightRecord | null = null;
+    let pointMeta: { seq: number | null; store: string | null } = { seq: null, store: null };
+
+    try {
+      if (!currentFlightId && trackedInvocationId) {
+        const listed = await runWithBudget((signal) =>
+          findLatestInvocationFlight(trackedInvocationId!, signal),
+        );
+        fetchedFlight = listed.flight;
+        pointMeta = listed.meta;
+        if (!fetchedFlight) {
+          throw makeUnavailableError();
+        }
+      } else {
+        const got = await runWithBudget((signal) =>
+          client.get<Record<string, unknown>>("flight", currentFlightId, { signal }),
+        );
+        pointMeta = got.meta;
+        const parsed = parseSpineFlightOrThrow(got.record, `GET /v1/flight/${currentFlightId}`, got.meta);
+        if (parsed.id !== currentFlightId) {
+          throw new SpineTransportError(
+            `Spine returned mismatched flight id "${parsed.id}" for requested flight "${currentFlightId}"`,
+            { meta: got.meta, retryable: false },
+          );
+        }
+        if (expectedInvocationId && parsed.invocationId !== expectedInvocationId) {
+          throw new SpineTransportError(
+            `Spine flight "${parsed.id}" invocationId "${parsed.invocationId}" does not match expected "${expectedInvocationId}"`,
+            { meta: got.meta, retryable: false },
+          );
+        }
+        fetchedFlight = parsed;
+      }
+    } catch (error) {
+      if (error instanceof ScoutFlightWaitError) {
+        throw error;
+      }
+      if (options.signal?.aborted) {
+        throw toAbortError(options.signal.reason, error);
+      }
+      if (isSpineRouteNotFoundError(error)) {
+        if (options.legacyFallback) {
+          return await runLegacyFallback(options.legacyFallback);
+        }
+        throw error;
+      }
+      if (error instanceof SpineError && error.status === 404) {
+        // Spine IS mounted, and the specific flight record was not found.
+        if (!exactFlight && trackedInvocationId) {
+          const listed = await runWithBudget((signal) =>
+            findLatestInvocationFlight(trackedInvocationId!, signal),
+          );
+          if (listed.flight) {
+            fetchedFlight = listed.flight;
+            pointMeta = listed.meta;
+          } else {
+            throw makeUnavailableError();
+          }
+        } else {
+          throw makeUnavailableError();
+        }
+      } else {
+        throw error;
+      }
+    }
+
+    if (options.signal?.aborted) {
+      throw toAbortError(options.signal.reason);
+    }
+    if (deadlineExceeded()) {
+      throw makeTimeoutError();
+    }
+
+    const authoritative = fetchedFlight
+      ? await runWithBudget((signal) => reconcileSuperseded(fetchedFlight!, signal))
+      : null;
+
+    if (authoritative) {
+      if (expectedInvocationId && authoritative.invocationId !== expectedInvocationId) {
+        throw new SpineTransportError(
+          `Spine flight "${authoritative.id}" invocationId "${authoritative.invocationId}" does not match expected "${expectedInvocationId}"`,
+          { meta: pointMeta, retryable: false },
+        );
+      }
+      const settled = evaluateFlight(authoritative);
+      if (settled) {
+        if (options.signal?.aborted) {
+          throw toAbortError(options.signal.reason);
+        }
+        if (deadline !== null && Date.now() > deadline) {
+          throw makeTimeoutError();
+        }
+        return settled;
+      }
+    }
+
+    if (options.useStream === false) {
+      await sleepWithDeadline(explicitPollIntervalMs, options.signal, deadline, makeTimeoutError);
+      continue;
+    }
+
+    // 2. Establish exact race-free SSE cursor from the point GET's Scout-Seq header.
+    let afterSeq = pointMeta.seq;
+    let storeEpoch = pointMeta.store ?? undefined;
+    if (afterSeq === null) {
+      try {
+        const headRes = await runWithBudget((signal) => client.head({ signal }));
+        afterSeq = headRes.head.seq;
+        storeEpoch ??= headRes.meta.store ?? (headRes.head.storeEpoch || undefined);
+      } catch (error) {
+        if (isSpineRouteNotFoundError(error) && options.legacyFallback) {
+          return await runLegacyFallback(options.legacyFallback);
+        }
+        throw error;
+      }
+    }
+
+    // 3. Stream live Spine change events from `afterSeq` (reconnect handled here
+    //    so HTTP 500 propagates cleanly and 409/410 gets bounded exponential backoff).
+    const rem = remainingMs();
+    if (rem !== null && rem <= 0) {
+      throw makeTimeoutError();
+    }
+    const streamLinked = createDeadlineLinkedSignal(options.signal, rem);
+    let resyncReason: SpineResyncBackoffInfo["reason"] | null = null;
+
+    try {
+      for await (const event of client.streamChanges<Record<string, unknown>>({
+        after: afterSeq,
+        storeEpoch,
+        signal: streamLinked.signal,
+        reconnect: false,
+      })) {
+        consecutiveResyncs = 0;
+
+        if (options.signal?.aborted) {
+          throw toAbortError(options.signal.reason);
+        }
+        if (deadlineExceeded()) {
+          throw makeTimeoutError();
+        }
+
+        if (event.collection !== "flight" && event.collection !== "flights") {
+          continue;
+        }
+
+        if (event.op === "delete") {
+          if (event.id === currentFlightId) {
+            if (!exactFlight && trackedInvocationId) {
+              const listed = await findLatestInvocationFlight(trackedInvocationId, streamLinked.signal);
+              if (listed.flight) {
+                const settled = evaluateFlight(listed.flight);
+                if (settled) {
+                  if (deadline !== null && Date.now() > deadline) throw makeTimeoutError();
+                  return settled;
+                }
+                continue;
+              }
+            }
+            throw makeUnavailableError();
+          }
+          continue;
+        }
+
+        let rawRecord: unknown = event.record;
+        if (event.refOnly || !isPlainRecord(rawRecord)) {
+          if (event.id !== currentFlightId && (exactFlight || !trackedInvocationId)) {
+            continue;
+          }
+          const hydrated = await client.get<Record<string, unknown>>("flight", event.id, {
+            signal: streamLinked.signal,
+          });
+          rawRecord = hydrated.record;
+        }
+
+        const candidate = parseSpineFlightOrThrow(rawRecord, `SSE event ${event.eventId}`);
+        if (event.id && candidate.id !== event.id) {
+          throw new SpineTransportError(
+            `Spine SSE event id "${event.id}" does not match flight record id "${candidate.id}"`,
+            { retryable: false },
+          );
+        }
+
+        if (exactFlight) {
+          if (candidate.id !== flightId) {
+            continue;
+          }
+          if (expectedInvocationId && candidate.invocationId !== expectedInvocationId) {
+            throw new SpineTransportError(
+              `Spine flight "${candidate.id}" invocationId "${candidate.invocationId}" does not match expected "${expectedInvocationId}"`,
+              { retryable: false },
+            );
+          }
+        } else if (candidate.id === currentFlightId) {
+          if (expectedInvocationId && candidate.invocationId !== expectedInvocationId) {
+            throw new SpineTransportError(
+              `Spine flight "${candidate.id}" invocationId "${candidate.invocationId}" does not match expected "${expectedInvocationId}"`,
+              { retryable: false },
+            );
+          }
+          if (trackedInvocationId && candidate.invocationId && candidate.invocationId !== trackedInvocationId) {
+            continue;
+          }
+        } else if (trackedInvocationId && candidate.invocationId === trackedInvocationId) {
+          // Legitimate invocation handoff to a newer flight for the same invocation.
+        } else {
+          continue;
+        }
+
+        const nextAuthoritative = await reconcileSuperseded(candidate, streamLinked.signal);
+        if (!nextAuthoritative) {
+          continue;
+        }
+        const settled = evaluateFlight(nextAuthoritative);
+        if (settled) {
+          if (options.signal?.aborted) {
+            throw toAbortError(options.signal.reason);
+          }
+          if (deadline !== null && Date.now() > deadline) {
+            throw makeTimeoutError();
+          }
+          return settled;
+        }
+      }
+
+      // Stream ended cleanly (EOF) before terminal state; reconcile via point GET.
+      resyncReason = "stream_eof";
+    } catch (error) {
+      if (error instanceof ScoutFlightWaitError) {
+        throw error;
+      }
+      if (options.signal?.aborted) {
+        throw toAbortError(options.signal.reason, error);
+      }
+      if (streamLinked.timedOut() || deadlineExceeded()) {
+        throw makeTimeoutError();
+      }
+      if (isSpineRouteNotFoundError(error)) {
+        if (options.legacyFallback) {
+          return await runLegacyFallback(options.legacyFallback);
+        }
+        throw error;
+      }
+      if (error instanceof CursorExpiredError) {
+        resyncReason = "cursor_expired";
+      } else if (error instanceof StoreEpochMismatchError) {
+        resyncReason = "store_epoch_mismatch";
+      } else if (
+        error instanceof SpineTransportError
+        && error.status === undefined
+        && error.retryable
+        && !error.aborted
+      ) {
+        resyncReason = "network_error";
+      } else {
+        throw error;
+      }
+    } finally {
+      streamLinked.cleanup();
+    }
+
+    if (resyncReason !== null) {
+      const attempt = consecutiveResyncs + 1;
+      const delayMs = SPINE_RESYNC_BACKOFF_MS[
+        Math.min(consecutiveResyncs, SPINE_RESYNC_BACKOFF_MS.length - 1)
+      ]!;
+      consecutiveResyncs += 1;
+      options.onResyncBackoff?.({ attempt, delayMs, reason: resyncReason });
+      await sleepWithDeadline(delayMs, options.signal, deadline, makeTimeoutError);
+    }
+  }
+}

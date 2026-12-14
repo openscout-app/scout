@@ -60,6 +60,7 @@
         "@modelcontextprotocol/server": "2.3.0",
         "@openscout/agent-sessions": "workspace:*",
         "@openscout/board-app": "workspace:*",
+        "@openscout/client": "workspace:*",
         "@openscout/pairing": "workspace:*",
         "@openscout/protocol": "workspace:*",
         "@openscout/runtime": "workspace:*",
