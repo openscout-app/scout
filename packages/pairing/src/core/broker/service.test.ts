@@ -23,18 +23,25 @@ import {
 
 import {
   askScoutQuestion,
+  decideScoutPermission,
+  decideScoutRemoteApproval,
+  invalidateScoutBrokerContextCache,
+  listScoutMessageReactions,
   loadScoutBrokerContext,
   loadScoutMessages,
+  loadScoutRemoteApprovals,
   markScoutConversationRead,
   openScoutPeerSession,
   readScoutBrokerHealth,
   readScoutChatQuestionHistory,
   readScoutBrokerTailDiscovery,
   readScoutBrokerTailRecent,
+  requestScoutHostWeb,
   resolveScoutBrokerUrl,
   ScoutDirectDeliveryUnavailableError,
   sendScoutConversationSteer,
   sendScoutConversationMessage,
+  sendScoutMessageReaction,
   cancelScoutChatFlight,
   sendScoutDirectMessage,
   sendScoutMessage,
@@ -674,6 +681,244 @@ describe("broker status resilience", () => {
     expect(await loadScoutBrokerContext(undefined, { since: 991 })).toBeNull();
     await Bun.sleep(0);
     expect((await loadScoutBrokerContext(undefined, { since: 991 }))?.freshness).toMatchObject({ lastSuccessAt: now, stale: false, lastFailureAt: null });
+  });
+
+  test("coalesces callers with AbortSignals and isolates individual caller aborts from shared fetches", async () => {
+    useIsolatedOpenScoutHome();
+    let snapshotRequests = 0;
+    let underlyingAborted = false;
+    let releaseSnapshot: (() => void) | null = null;
+    const snapshotStarted = new Promise<void>((resolve) => {
+      releaseSnapshot = resolve;
+    });
+    let resolveSnapshotFetch: ((response: Response) => void) | null = null;
+
+    globalThis.fetch = (async (input, init) => {
+      const request = input instanceof Request ? input : new Request(input, init);
+      const url = new URL(request.url);
+      if (url.pathname === "/health") {
+        return jsonResponse({ ok: true, nodeId: "node-1", meshId: "mesh-1" });
+      }
+      if (url.pathname === "/v1/node") {
+        return jsonResponse({ id: "node-1" });
+      }
+      if (url.pathname === "/v1/snapshot") {
+        snapshotRequests += 1;
+        init?.signal?.addEventListener("abort", () => {
+          underlyingAborted = true;
+        }, { once: true });
+        releaseSnapshot?.();
+        return new Promise<Response>((resolve) => {
+          resolveSnapshotFetch = resolve;
+        });
+      }
+      return jsonResponse({ error: "unexpected request" }, 404);
+    }) as unknown as typeof fetch;
+
+    const controllerA = new AbortController();
+    const controllerB = new AbortController();
+    const pendingA = loadScoutBrokerContext(undefined, { since: 7777, signal: controllerA.signal });
+    const pendingB = loadScoutBrokerContext(undefined, { since: 7777, signal: controllerB.signal });
+
+    await snapshotStarted;
+    expect(snapshotRequests).toBe(1);
+
+    // Aborting caller A must release A immediately without cancelling the
+    // shared underlying fetch or caller B.
+    controllerA.abort(new Error("caller A timed out"));
+    expect(await pendingA).toBeNull();
+    expect(underlyingAborted).toBe(false);
+
+    resolveSnapshotFetch!(jsonResponse({
+      nodes: {},
+      actors: {},
+      agents: {},
+      endpoints: {},
+      conversations: {},
+      bindings: {},
+      messages: {},
+      readCursors: {},
+      invocations: {},
+      flights: {},
+      collaborationRecords: {},
+    }));
+
+    const resultB = await pendingB;
+    expect(resultB?.node.id).toBe("node-1");
+    expect(snapshotRequests).toBe(1);
+
+    // A third caller passing its own signal hits the populated 30s cache.
+    const controllerC = new AbortController();
+    const resultC = await loadScoutBrokerContext(undefined, { since: 7777, signal: controllerC.signal });
+    expect(resultC?.node.id).toBe("node-1");
+    expect(snapshotRequests).toBe(1);
+  });
+
+  test("does not allow an invalidated in-flight context read to repopulate stale cache entries", async () => {
+    useIsolatedOpenScoutHome();
+    let snapshotRequests = 0;
+    let resolveFirstSnapshot: ((response: Response) => void) | null = null;
+    let signalFirstStarted: (() => void) | null = null;
+    const firstStarted = new Promise<void>((resolve) => {
+      signalFirstStarted = resolve;
+    });
+
+    globalThis.fetch = (async (input, init) => {
+      const request = input instanceof Request ? input : new Request(input, init);
+      const url = new URL(request.url);
+      if (url.pathname === "/health") {
+        return jsonResponse({ ok: true, nodeId: "node-1", meshId: "mesh-1" });
+      }
+      if (url.pathname === "/v1/node") {
+        return jsonResponse({ id: "node-1", advertiseScope: snapshotRequests === 0 ? "local" : "mesh" });
+      }
+      if (url.pathname === "/v1/snapshot") {
+        snapshotRequests += 1;
+        if (snapshotRequests === 1) {
+          signalFirstStarted?.();
+          return new Promise<Response>((resolve) => {
+            resolveFirstSnapshot = resolve;
+          });
+        }
+        return jsonResponse({
+          nodes: {},
+          actors: {},
+          agents: {},
+          endpoints: {},
+          conversations: {},
+          bindings: {},
+          messages: {},
+          readCursors: {},
+          invocations: {},
+          flights: {},
+          collaborationRecords: {},
+        });
+      }
+      return jsonResponse({ error: "unexpected request" }, 404);
+    }) as unknown as typeof fetch;
+
+    const controller = new AbortController();
+    const staleRead = loadScoutBrokerContext(undefined, { since: 8888, signal: controller.signal });
+    await firstStarted;
+
+    // Out-of-band invalidation while the first read is still in flight.
+    invalidateScoutBrokerContextCache(resolveScoutBrokerUrl());
+
+    // First read finishes later with stale state; it must not repopulate cache.
+    resolveFirstSnapshot!(jsonResponse({
+      nodes: {},
+      actors: {},
+      agents: {},
+      endpoints: {},
+      conversations: {},
+      bindings: {},
+      messages: {},
+      readCursors: {},
+      invocations: {},
+      flights: {},
+      collaborationRecords: {},
+    }));
+    await staleRead;
+
+    // Next read must fetch fresh data instead of serving the invalidated result.
+    const fresh = await loadScoutBrokerContext(undefined, { since: 8888 });
+    expect(fresh?.node.advertiseScope).toBe("mesh");
+    expect(snapshotRequests).toBe(2);
+  });
+});
+
+describe("direct broker routes without snapshot preflight", () => {
+  test("reactions, remote approvals, host web, and permission decisions call broker routes directly without /v1/snapshot", async () => {
+    useIsolatedOpenScoutHome();
+    const requested: Array<{ method: string; path: string }> = [];
+    globalThis.fetch = (async (input, init) => {
+      const request = input instanceof Request ? input : new Request(input, init);
+      const url = new URL(request.url);
+      requested.push({ method: request.method, path: url.pathname + url.search });
+      if (url.pathname === "/v1/message-reactions" && request.method === "POST") {
+        return jsonResponse({ replayed: false });
+      }
+      if (url.pathname === "/v1/message-reactions" && request.method === "GET") {
+        return jsonResponse([{ messageId: "msg-1", emoji: "👍", actorId: "operator", createdAt: 1 }]);
+      }
+      if (url.pathname === "/v1/approvals/remote") {
+        return jsonResponse({ nodes: [{ nodeId: "node-2", label: "peer", state: "live", approvals: [], truncated: false, updatedAt: 1 }] });
+      }
+      if (url.pathname === "/v1/approvals/remote/decide") {
+        return jsonResponse({ ok: true });
+      }
+      if (url.pathname === "/v1/hosts/web-request") {
+        return jsonResponse({ status: 200, body: { ok: true } });
+      }
+      if (url.pathname === "/v1/permissions/decide") {
+        return jsonResponse({ ok: true });
+      }
+      return jsonResponse({ error: `unexpected ${url.pathname}` }, 500);
+    }) as unknown as typeof fetch;
+
+    expect(await sendScoutMessageReaction({ channelId: "chn-1", messageId: "msg-1", actorId: "operator", emoji: "👍" })).toEqual({
+      usedBroker: true,
+      replayed: false,
+    });
+    expect(await listScoutMessageReactions("chn-1")).toHaveLength(1);
+    expect(await loadScoutRemoteApprovals()).toHaveLength(1);
+    expect(await decideScoutRemoteApproval({
+      nodeId: "node-2",
+      sessionId: "sess-1",
+      turnId: "turn-1",
+      blockId: "blk-1",
+      version: 1,
+      decision: "approve",
+    })).toEqual({ ok: true });
+    expect(await requestScoutHostWeb({ nodeId: "node-2", path: "/health", method: "GET" })).toEqual({
+      status: 200,
+      body: { ok: true },
+    });
+    await expect(decideScoutPermission({
+      requestId: "perm-1",
+      version: "1",
+      decision: "once",
+    })).resolves.toBeUndefined();
+
+    expect(requested.some((entry) => entry.path.startsWith("/v1/snapshot") || entry.path === "/health" || entry.path === "/v1/node")).toBe(false);
+    expect(requested.map((entry) => `${entry.method} ${entry.path}`)).toEqual([
+      "POST /v1/message-reactions",
+      "GET /v1/message-reactions?conversationId=chn-1",
+      "GET /v1/approvals/remote",
+      "POST /v1/approvals/remote/decide",
+      "POST /v1/hosts/web-request",
+      "POST /v1/permissions/decide",
+    ]);
+  });
+
+  test("preserves broker-unreachable semantics when direct broker routes fail to connect", async () => {
+    useIsolatedOpenScoutHome();
+    globalThis.fetch = (async () => {
+      throw new Error("Connection refused");
+    }) as unknown as typeof fetch;
+
+    expect(await sendScoutMessageReaction({ channelId: "chn-1", messageId: "msg-1", actorId: "operator", emoji: "👍" })).toEqual({
+      usedBroker: false,
+    });
+    expect(await listScoutMessageReactions("chn-1")).toBeNull();
+    expect(await loadScoutRemoteApprovals()).toEqual([]);
+    expect(await decideScoutRemoteApproval({
+      nodeId: "node-2",
+      sessionId: "sess-1",
+      turnId: "turn-1",
+      blockId: "blk-1",
+      version: 1,
+      decision: "approve",
+    })).toEqual({ ok: false, error: "local broker is unavailable" });
+    expect(await requestScoutHostWeb({ nodeId: "node-2", path: "/health", method: "GET" })).toEqual({
+      status: 503,
+      body: { error: "Local broker is unavailable" },
+    });
+    await expect(decideScoutPermission({
+      requestId: "perm-1",
+      version: "1",
+      decision: "once",
+    })).rejects.toThrow("Local broker is unavailable");
   });
 });
 

@@ -27,6 +27,7 @@ import { agentRosterTag, type ConversationDefinition, type TrustedPeerRecord } f
 import {
   createBrokerHttpRouter,
   type BrokerHttpRouterDeps,
+  type UnboundedSnapshotWarningEvent,
 } from "./broker-http-router.js";
 import { RolePassError } from "./role-pass-scheduler.js";
 import { migrateControlPlaneDatabaseSchema } from "./control-plane-migrations.js";
@@ -762,6 +763,79 @@ describe("createBrokerHttpRouter", () => {
         expect((await requestRouter(harness, "GET", path)).body).toEqual({ agents: { "agent-a": { id: "agent-a" } } });
       }
     }
+  });
+
+  test("accepts explicit ?full=1 opt-in and emits throttled telemetry warnings for bare and unwindowed snapshots", async () => {
+    const warnings: UnboundedSnapshotWarningEvent[] = [];
+    const queries: unknown[] = [];
+    const harness = createHarness({
+      unboundedSnapshotWarnIntervalMs: 60_000,
+      onUnboundedSnapshotWarning: (event) => warnings.push(event),
+      brokerService: {
+        ...createHarness().deps.brokerService,
+        readSnapshot: async (query) => {
+          queries.push(query);
+          return { nodes: {} } as never;
+        },
+      },
+    });
+
+    // Bounded, scoped, or explicit ?full=1 requests emit no warning.
+    for (const path of [
+      "/v1/snapshot?full=1",
+      "/v1/snapshot?since=1234",
+      "/v1/snapshot?scope=agents",
+      "/v1/snapshot?scope=identity",
+      "/v1/snapshot?scope=conversations&since=1234",
+      "/v1/mesh/snapshot",
+    ]) {
+      const res = await requestRouter(harness, "GET", path);
+      expect(res.response.status).toBe(200);
+    }
+    expect(warnings).toEqual([]);
+
+    // Bare /v1/snapshot remains 200 (backwards compatible) and warns once within the throttle window.
+    const bare1 = await requestRouter(harness, "GET", "/v1/snapshot");
+    const bare2 = await requestRouter(harness, "GET", "/v1/snapshot");
+    expect(bare1.response.status).toBe(200);
+    expect(bare2.response.status).toBe(200);
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toMatchObject({
+      event: "broker.snapshot.unbounded",
+      reason: "bare_snapshot",
+      path: "/v1/snapshot",
+      scope: null,
+    });
+
+    // Unwindowed scope=conversations remains 200 and emits its own warning.
+    const conv = await requestRouter(harness, "GET", "/v1/snapshot?scope=conversations");
+    expect(conv.response.status).toBe(200);
+    expect(warnings).toHaveLength(2);
+    expect(warnings[1]).toMatchObject({
+      event: "broker.snapshot.unbounded",
+      reason: "unwindowed_conversations",
+      path: "/v1/snapshot?scope=conversations",
+      scope: "conversations",
+    });
+
+    // Verify suppressed count is reported once the throttle interval elapses.
+    const fastWarnings: UnboundedSnapshotWarningEvent[] = [];
+    const fastHarness = createHarness({
+      unboundedSnapshotWarnIntervalMs: 10,
+      onUnboundedSnapshotWarning: (event) => fastWarnings.push(event),
+      brokerService: {
+        ...createHarness().deps.brokerService,
+        readSnapshot: async () => ({ nodes: {} }) as never,
+      },
+    });
+    await requestRouter(fastHarness, "GET", "/v1/snapshot");
+    await requestRouter(fastHarness, "GET", "/v1/snapshot");
+    await requestRouter(fastHarness, "GET", "/v1/snapshot");
+    expect(fastWarnings).toHaveLength(1);
+    await Bun.sleep(15);
+    await requestRouter(fastHarness, "GET", "/v1/snapshot");
+    expect(fastWarnings).toHaveLength(2);
+    expect(fastWarnings[1]?.suppressed).toBe(2);
   });
 
   test("roster routes refuse remote, guest and scoped callers even when ingress only warns", async () => {

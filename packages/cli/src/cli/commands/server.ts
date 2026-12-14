@@ -29,7 +29,7 @@ import {
 } from "@openscout/runtime/harnesses";
 import { resolveOpenScoutSetupContextRoot } from "@openscout/runtime/setup";
 
-import { loadScoutBrokerContext, resolveScoutBrokerUrl } from "../../lib/core/broker/service.ts";
+import { readScoutBrokerNode, resolveScoutBrokerUrl } from "../../lib/core/broker/service.ts";
 import type { ScoutCommandContext } from "../context.ts";
 import { ScoutCliError } from "../errors.ts";
 
@@ -387,13 +387,13 @@ function buildMergedServerEnv(entry: string, mode: ScoutServerMode, flagEnv: Rec
   return mergedEnv;
 }
 
-async function withLiveBrokerInternalUrl(env: NodeJS.ProcessEnv): Promise<NodeJS.ProcessEnv> {
+export async function withLiveBrokerInternalUrl(env: NodeJS.ProcessEnv): Promise<NodeJS.ProcessEnv> {
   if (env.OPENSCOUT_BROKER_INTERNAL_URL?.trim() || env.OPENSCOUT_BROKER_URL?.trim()) {
     return env;
   }
 
-  const broker = await loadScoutBrokerContext().catch(() => null);
-  const brokerUrl = broker?.node.brokerUrl?.trim();
+  const node = await readScoutBrokerNode().catch(() => null);
+  const brokerUrl = node?.brokerUrl?.trim();
   if (!brokerUrl) {
     return env;
   }

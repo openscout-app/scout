@@ -2007,6 +2007,29 @@ export async function loadScoutLiveSessionContext(
   }
 }
 
+export async function readScoutBrokerNode(
+  baseUrl = resolveScoutBrokerUrl(),
+  options: { signal?: AbortSignal } = {},
+): Promise<ScoutBrokerNodeRecord | null> {
+  try {
+    const node = await brokerReadJson<ScoutBrokerNodeRecord>(baseUrl, scoutBrokerPaths.v1.node, options.signal);
+    return node?.id ? node : null;
+  } catch {
+    return null;
+  }
+}
+
+async function requireScoutBrokerNode(
+  baseUrl = resolveScoutBrokerUrl(),
+  options: { signal?: AbortSignal } = {},
+): Promise<{ baseUrl: string; node: ScoutBrokerNodeRecord }> {
+  const node = await readScoutBrokerNode(baseUrl, options);
+  if (!node) {
+    throw new Error(formatScoutBrokerUnreachableMessage(baseUrl));
+  }
+  return { baseUrl, node };
+}
+
 export async function requireScoutBrokerContext(
   baseUrl = resolveScoutBrokerUrl(),
   options: { signal?: AbortSignal } = {},
@@ -4149,21 +4172,26 @@ export async function attachScoutManagedLocalSession(input: {
   displayName?: string;
   liveTerminal?: LiveTerminalSession;
 }): Promise<ScoutManagedLocalSessionAttachment> {
-  const broker = await requireScoutBrokerContext();
-  return brokerPostJson<ScoutManagedLocalSessionAttachment>(
-    broker.baseUrl,
-    scoutBrokerPaths.v1.localSessionsAttach,
-    {
-      ...(input.liveTerminal ? { liveTerminal: input.liveTerminal } : {}),
-      externalSessionId: input.externalSessionId,
-      transport: input.transport,
-      cwd: input.currentDirectory,
-      ...(input.projectRoot ? { projectRoot: input.projectRoot } : {}),
-      ...(input.agentId ? { agentId: input.agentId } : {}),
-      ...(input.alias ? { alias: input.alias } : {}),
-      ...(input.displayName ? { displayName: input.displayName } : {}),
-    },
-  );
+  const baseUrl = resolveScoutBrokerUrl();
+  try {
+    return await brokerPostJson<ScoutManagedLocalSessionAttachment>(
+      baseUrl,
+      scoutBrokerPaths.v1.localSessionsAttach,
+      {
+        ...(input.liveTerminal ? { liveTerminal: input.liveTerminal } : {}),
+        externalSessionId: input.externalSessionId,
+        transport: input.transport,
+        cwd: input.currentDirectory,
+        ...(input.projectRoot ? { projectRoot: input.projectRoot } : {}),
+        ...(input.agentId ? { agentId: input.agentId } : {}),
+        ...(input.alias ? { alias: input.alias } : {}),
+        ...(input.displayName ? { displayName: input.displayName } : {}),
+      },
+    );
+  } catch (error) {
+    if (error instanceof ScoutBrokerHttpError) throw error;
+    throw new Error(formatScoutBrokerUnreachableMessage(baseUrl));
+  }
 }
 
 export async function sendScoutDirectMessage(input: {
@@ -4178,7 +4206,7 @@ export async function sendScoutDirectMessage(input: {
   source?: string;
   deviceId?: string;
 }): Promise<ScoutDirectMessageResult> {
-  const broker = await requireScoutBrokerContext();
+  const { baseUrl, node } = await requireScoutBrokerNode();
   const createdAt = Date.now();
   const source = input.source?.trim() || "scout-mobile";
   const attachments = normalizeOutgoingAttachments(input.attachments);
@@ -4186,11 +4214,11 @@ export async function sendScoutDirectMessage(input: {
   // non-empty consult body. Preserve the attachment and supply the invocation
   // task instead of surfacing a raw invalid_request after upload.
   const body = input.body.trim() || (attachments?.length ? "Review the attached message." : "");
-  const delivery = await brokerPostDeliver(broker.baseUrl, {
+  const delivery = await brokerPostDeliver(baseUrl, {
     id: deliveryRequestId(input.clientMessageId, createdAt),
     caller: {
       actorId: OPERATOR_ID,
-      nodeId: broker.node.id,
+      nodeId: node.id,
       currentDirectory: input.currentDirectory,
       metadata: { source },
     },
@@ -5247,20 +5275,26 @@ export async function markScoutConversationRead(
   cursor: ScoutBrokerReadCursorRecord;
   acknowledgedDeliveries: number;
 }> {
-  const broker = await requireScoutBrokerContext(options.baseUrl);
+  const baseUrl = options.baseUrl ?? resolveScoutBrokerUrl();
+  const readerNodeId = options.readerNodeId ?? (await requireScoutBrokerNode(baseUrl)).node.id;
   const conversationId = options.conversationId ?? scoutConversationIdForChannel(options.channel);
-  return brokerPostJson(
-    broker.baseUrl,
-    `/v1/conversations/${encodeURIComponent(conversationId)}/read-cursors`,
-    {
-      actorId: options.actorId,
-      readerNodeId: options.readerNodeId ?? broker.node.id,
-      lastReadMessageId: options.lastReadMessageId,
-      lastReadSeq: options.lastReadSeq,
-      lastReadAt: options.lastReadAt,
-      metadata: options.metadata,
-    },
-  );
+  try {
+    return await brokerPostJson(
+      baseUrl,
+      `/v1/conversations/${encodeURIComponent(conversationId)}/read-cursors`,
+      {
+        actorId: options.actorId,
+        readerNodeId,
+        lastReadMessageId: options.lastReadMessageId,
+        lastReadSeq: options.lastReadSeq,
+        lastReadAt: options.lastReadAt,
+        metadata: options.metadata,
+      },
+    );
+  } catch (error) {
+    if (error instanceof ScoutBrokerHttpError) throw error;
+    throw new Error(formatScoutBrokerUnreachableMessage(baseUrl));
+  }
 }
 
 export type ScoutActivityItem = {

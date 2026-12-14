@@ -1412,6 +1412,30 @@ export async function recordScoutBrokerReadCursor(
   });
 }
 
+function awaitWithAbortSignal<T>(
+  promise: Promise<T>,
+  signal: AbortSignal | undefined,
+): Promise<T | null> {
+  if (!signal) return promise;
+  if (signal.aborted) return Promise.resolve(null);
+  return new Promise<T | null>((resolve, reject) => {
+    const onAbort = () => {
+      resolve(null);
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      (error) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(error);
+      },
+    );
+  });
+}
+
 export async function loadScoutBrokerContext(
   baseUrl = resolveScoutBrokerUrl(),
   options: {
@@ -1429,6 +1453,9 @@ export async function loadScoutBrokerContext(
     initialRefreshDelayMs?: number;
   } = {},
 ): Promise<ScoutBrokerContext | null> {
+  if (options.signal?.aborted) {
+    return null;
+  }
   const usesRollingWindow = options.since === undefined;
   const since = usesRollingWindow
     ? Math.floor(
@@ -1443,14 +1470,12 @@ export async function loadScoutBrokerContext(
   if (options.force) {
     invalidateScoutBrokerContextCache(baseUrl);
   }
-  const cacheKey = options.signal
-    ? null
-    : [
-        baseUrl,
-        resolveBrokerSocketPathForBaseUrl(baseUrl) ?? "http",
-        usesRollingWindow ? "rolling-24h" : since ?? "full",
-        options.scope ?? "default",
-      ].join("\u0000");
+  const cacheKey = [
+    baseUrl,
+    resolveBrokerSocketPathForBaseUrl(baseUrl) ?? "http",
+    usesRollingWindow ? "rolling-24h" : since ?? "full",
+    options.scope ?? "default",
+  ].join("\u0000");
   const now = Date.now();
   for (const [key, entry] of scoutBrokerContextCache) {
     if (
@@ -1464,7 +1489,9 @@ export async function loadScoutBrokerContext(
 
   const readContext = async (): Promise<ScoutBrokerContext | null> => {
     // One deadline covers health + node + snapshot, including transport fallback.
-    const signal = boundedBrokerSignal(options.signal, BROKER_CONTEXT_TIMEOUT_MS);
+    // Never bind a single caller's AbortSignal to the shared coalesced read,
+    // or one short timeout cancels every other waiter.
+    const signal = boundedBrokerSignal(undefined, BROKER_CONTEXT_TIMEOUT_MS);
     const health = await readScoutBrokerHealth(baseUrl, { signal });
     if (!health.reachable || !health.ok) {
       return null;
@@ -1491,10 +1518,6 @@ export async function loadScoutBrokerContext(
       return null;
     }
   };
-
-  if (!cacheKey) {
-    return readContext();
-  }
 
   const refresh = (entry: ScoutBrokerContextCacheEntry, delayMs = 0) => {
     if (entry.inFlight) return entry.inFlight;
@@ -1552,7 +1575,7 @@ export async function loadScoutBrokerContext(
       void refresh(cached, options.initialRefreshDelayMs);
       return null;
     }
-    return refresh(cached);
+    return awaitWithAbortSignal(refresh(cached), options.signal);
   }
 
   const entry: ScoutBrokerContextCacheEntry = {
@@ -1568,7 +1591,7 @@ export async function loadScoutBrokerContext(
     void refresh(entry, options.initialRefreshDelayMs);
     return null;
   }
-  return refresh(entry);
+  return awaitWithAbortSignal(refresh(entry), options.signal);
 }
 
 export async function requireScoutBrokerContext(baseUrl = resolveScoutBrokerUrl()): Promise<ScoutBrokerContext> {
@@ -2825,32 +2848,35 @@ export async function sendScoutMessageReaction(input: {
   emoji: string;
   remove?: boolean;
 }): Promise<{ usedBroker: false } | { usedBroker: true; replayed: boolean }> {
-  const broker = await loadScoutBrokerContext();
-  if (!broker) return { usedBroker: false };
-  const result = await brokerPostJson<{ replayed?: boolean }>(
-    broker.baseUrl,
-    input.remove
-      ? scoutBrokerPaths.v1.messageReactionsRemove
-      : scoutBrokerPaths.v1.messageReactions,
-    {
-      channelId: input.channelId,
-      messageId: input.messageId,
-      actorId: input.actorId,
-      emoji: input.emoji,
-      createdAt: Date.now(),
-    },
-  );
-  return { usedBroker: true, replayed: result.replayed === true };
+  const baseUrl = resolveScoutBrokerUrl();
+  try {
+    const result = await brokerPostJson<{ replayed?: boolean }>(
+      baseUrl,
+      input.remove
+        ? scoutBrokerPaths.v1.messageReactionsRemove
+        : scoutBrokerPaths.v1.messageReactions,
+      {
+        channelId: input.channelId,
+        messageId: input.messageId,
+        actorId: input.actorId,
+        emoji: input.emoji,
+        createdAt: Date.now(),
+      },
+    );
+    return { usedBroker: true, replayed: result.replayed === true };
+  } catch (error) {
+    if (error instanceof ScoutBrokerHttpError) throw error;
+    return { usedBroker: false };
+  }
 }
 
 export async function listScoutMessageReactions(
   channelId: string,
 ): Promise<MessageReactionRecord[] | null> {
-  const broker = await loadScoutBrokerContext();
-  if (!broker) return null;
+  const baseUrl = resolveScoutBrokerUrl();
   const path = `${scoutBrokerPaths.v1.messageReactions}?conversationId=${encodeURIComponent(channelId)}`;
   try {
-    return await brokerReadJson<MessageReactionRecord[]>(broker.baseUrl, path);
+    return await brokerReadJson<MessageReactionRecord[]>(baseUrl, path);
   } catch {
     // Reactions are additive. A restoring broker or a missing route must not
     // take the whole Chat feed down with it.
@@ -3341,10 +3367,9 @@ export type ScoutRemoteApprovalNode = {
 };
 
 export async function loadScoutRemoteApprovals(): Promise<ScoutRemoteApprovalNode[]> {
-  const broker = await loadScoutBrokerContext().catch(() => null);
-  if (!broker) return [];
+  const baseUrl = resolveScoutBrokerUrl();
   try {
-    const payload = await brokerReadJson<{ nodes?: ScoutRemoteApprovalNode[] }>(broker.baseUrl, "/v1/approvals/remote", {
+    const payload = await brokerReadJson<{ nodes?: ScoutRemoteApprovalNode[] }>(baseUrl, "/v1/approvals/remote", {
       signal: AbortSignal.timeout(2_000),
     });
     return Array.isArray(payload.nodes) ? payload.nodes : [];
@@ -3363,22 +3388,30 @@ export async function decideScoutRemoteApproval(input: {
   decision: "approve" | "deny";
   reason?: string | null;
 }): Promise<{ ok: true } | { ok: false; error: string }> {
-  const broker = await loadScoutBrokerContext();
-  if (!broker) return { ok: false, error: "local broker is unavailable" };
+  const baseUrl = resolveScoutBrokerUrl();
   const { reason, ...rest } = input;
-  const result = await brokerPostJson<{ ok?: true; error?: string }>(
-    broker.baseUrl,
-    "/v1/approvals/remote/decide",
-    { ...rest, ...(reason?.trim() ? { reason: reason.trim() } : {}) },
-    { acceptErrorJson: (value): value is { error: string } => Boolean(value && typeof (value as { error?: unknown }).error === "string") },
-  );
-  return result.error ? { ok: false, error: result.error } : { ok: true };
+  try {
+    const result = await brokerPostJson<{ ok?: true; error?: string }>(
+      baseUrl,
+      "/v1/approvals/remote/decide",
+      { ...rest, ...(reason?.trim() ? { reason: reason.trim() } : {}) },
+      { acceptErrorJson: (value): value is { error: string } => Boolean(value && typeof (value as { error?: unknown }).error === "string") },
+    );
+    return result.error ? { ok: false, error: result.error } : { ok: true };
+  } catch (error) {
+    if (error instanceof ScoutBrokerHttpError) throw error;
+    return { ok: false, error: "local broker is unavailable" };
+  }
 }
 
 export async function requestScoutHostWeb(input: { nodeId: string; path: string; method: "GET" | "POST"; body?: unknown }): Promise<{ status: number; body: unknown; binary?: { data: string; contentType: string } }> {
-  const broker = await loadScoutBrokerContext();
-  if (!broker) return { status: 503, body: { error: "Local broker is unavailable" } };
-  return brokerPostJson(broker.baseUrl, "/v1/hosts/web-request", input);
+  const baseUrl = resolveScoutBrokerUrl();
+  try {
+    return await brokerPostJson(baseUrl, "/v1/hosts/web-request", input);
+  } catch (error) {
+    if (error instanceof ScoutBrokerHttpError) throw error;
+    return { status: 503, body: { error: "Local broker is unavailable" } };
+  }
 }
 
 export async function askScoutQuestion(input: {
@@ -4139,11 +4172,16 @@ export function savePermissionHistoryRule(input: { id: string; project: string; 
 
 export async function decideScoutPermission(input: { requestId: string; version: string; decision: "once" | "project" | "user" | "deny"; via?: "ios" | "mac-companion" | "web" | "cli"; baseUrl?: string }): Promise<void> {
   const { baseUrl: givenBaseUrl, ...body } = input;
-  const baseUrl = givenBaseUrl ?? (await loadScoutBrokerContext())?.baseUrl;
-  if (!baseUrl) throw new Error("Local broker is unavailable");
-  const result = await brokerPostJson<{ ok?: boolean; error?: string; outcome?: string; sessionOpen?: boolean }>(baseUrl, "/v1/permissions/decide", body, {
-    acceptErrorJson: (value): value is { error: string; outcome: string } => Boolean(value && typeof value === "object" && typeof (value as { error?: unknown }).error === "string" && ["refused", "unconfirmed", "ended"].includes(String((value as { outcome?: unknown }).outcome))),
-  });
+  const baseUrl = givenBaseUrl ?? resolveScoutBrokerUrl();
+  let result: { ok?: boolean; error?: string; outcome?: string; sessionOpen?: boolean };
+  try {
+    result = await brokerPostJson<{ ok?: boolean; error?: string; outcome?: string; sessionOpen?: boolean }>(baseUrl, "/v1/permissions/decide", body, {
+      acceptErrorJson: (value): value is { error: string; outcome: string } => Boolean(value && typeof value === "object" && typeof (value as { error?: unknown }).error === "string" && ["refused", "unconfirmed", "ended"].includes(String((value as { outcome?: unknown }).outcome))),
+    });
+  } catch (error) {
+    if (error instanceof ScoutBrokerHttpError || givenBaseUrl) throw error;
+    throw new Error("Local broker is unavailable");
+  }
   // "ended": nothing can answer the request any more, and the runtime has settled it.
   if (result.error) throw Object.assign(new Error(result.error), result.outcome === "ended"
     ? { status: 410, outcome: "ended", sessionOpen: result.sessionOpen === true }

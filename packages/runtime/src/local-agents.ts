@@ -3378,7 +3378,9 @@ export async function isLocalAgentEndpointAliveAsync(endpoint: AgentEndpoint): P
   return sessionId ? isLocalAgentSessionAliveAsync(sessionId) : false;
 }
 
-async function readBrokerReplySnapshot(input?: {
+const REPLY_SNAPSHOT_FALLBACK_WINDOW_MS = 24 * 60 * 60 * 1_000;
+
+export async function readBrokerReplySnapshot(input?: {
   agentRuntimeId?: string;
   invocation?: InvocationRequest;
   askedAt?: number;
@@ -3388,8 +3390,13 @@ async function readBrokerReplySnapshot(input?: {
   const socketPath = resolveBrokerSocketPathForBaseUrl(baseUrl);
   // `askedAt` comes from `nowSeconds()` (epoch seconds), whereas `/v1/messages?since=`
   // compares against epoch milliseconds. Normalize to ms with the existing 1s skew buffer.
-  const askedAtMs = typeof input?.askedAt === "number" && Number.isFinite(input.askedAt)
-    ? (input.askedAt >= 1_000_000_000_000 ? Math.floor(input.askedAt) : Math.floor(input.askedAt) * 1000)
+  const rawAnchor = typeof input?.askedAt === "number" && Number.isFinite(input.askedAt)
+    ? input.askedAt
+    : (typeof input?.invocation?.createdAt === "number" && Number.isFinite(input.invocation.createdAt)
+        ? input.invocation.createdAt
+        : undefined);
+  const askedAtMs = rawAnchor !== undefined
+    ? (rawAnchor >= 1_000_000_000_000 ? Math.floor(rawAnchor) : Math.floor(rawAnchor) * 1000)
     : undefined;
   const sinceMs = askedAtMs !== undefined ? Math.max(0, askedAtMs - 1000) : undefined;
 
@@ -3436,11 +3443,13 @@ async function readBrokerReplySnapshot(input?: {
   // If a targeted page hit the 500-message ceiling, fall back to a bounded
   // conversation snapshot so no valid reply is silently truncated, while
   // always preserving the directly retrieved invocation flight even if the
-  // fallback snapshot omits older completed flights or fails.
+  // fallback snapshot omits older completed flights or fails. Always pass a
+  // positive `since` timestamp so the fallback never pulls a lifetime snapshot.
   if (messagePages.some((page) => Array.isArray(page) && page.length >= MESSAGE_PAGE_LIMIT)) {
-    const fallbackQuery = sinceMs !== undefined
-      ? `/v1/snapshot?scope=conversations&since=${sinceMs}`
-      : "/v1/snapshot?scope=conversations";
+    const fallbackSinceMs = sinceMs !== undefined && sinceMs > 0
+      ? sinceMs
+      : Math.max(1, Date.now() - REPLY_SNAPSHOT_FALLBACK_WINDOW_MS);
+    const fallbackQuery = `/v1/snapshot?scope=conversations&since=${fallbackSinceMs}`;
     const fallbackSnapshot = await requestScoutBrokerJson<BrokerSnapshot>(
       baseUrl,
       fallbackQuery,

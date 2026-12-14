@@ -10,6 +10,7 @@ import {
   resolveBunExecutable,
   resolveScoutWebServerEntry,
   resolveServerBrowserUrl,
+  withLiveBrokerInternalUrl,
 } from "./server.ts";
 
 describe("server command helpers", () => {
@@ -114,6 +115,38 @@ describe("server command helpers", () => {
         error: "Scout web is running outside broker management.",
       }), { status: 200, headers: { "content-type": "application/json" } }),
     })).rejects.toThrow("Scout web is running outside broker management.");
+  });
+
+  test("resolves live broker internal url from /v1/node without pulling /v1/snapshot", async () => {
+    const originalFetch = globalThis.fetch;
+    const originalSocketPath = process.env.OPENSCOUT_BROKER_SOCKET_PATH;
+    const originalBrokerUrl = process.env.OPENSCOUT_BROKER_URL;
+    const requested: string[] = [];
+    process.env.OPENSCOUT_BROKER_URL = "http://broker.test:43110";
+    process.env.OPENSCOUT_BROKER_SOCKET_PATH = join(tmpdir(), `missing-scout-broker-${Date.now()}.sock`);
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = new URL(input instanceof Request ? input.url : String(input));
+      requested.push(url.pathname);
+      if (url.pathname === "/v1/node") {
+        return new Response(JSON.stringify({
+          id: "node-1",
+          brokerUrl: "http://127.0.0.1:43110",
+        }), { headers: { "content-type": "application/json" } });
+      }
+      return new Response(JSON.stringify({ error: "unexpected" }), { status: 500 });
+    }) as typeof fetch;
+
+    try {
+      const resolved = await withLiveBrokerInternalUrl({});
+      expect(resolved.OPENSCOUT_BROKER_INTERNAL_URL).toBe("http://127.0.0.1:43110");
+      expect(requested).toEqual(["/v1/node"]);
+    } finally {
+      globalThis.fetch = originalFetch;
+      if (originalSocketPath === undefined) delete process.env.OPENSCOUT_BROKER_SOCKET_PATH;
+      else process.env.OPENSCOUT_BROKER_SOCKET_PATH = originalSocketPath;
+      if (originalBrokerUrl === undefined) delete process.env.OPENSCOUT_BROKER_URL;
+      else process.env.OPENSCOUT_BROKER_URL = originalBrokerUrl;
+    }
   });
 });
 
