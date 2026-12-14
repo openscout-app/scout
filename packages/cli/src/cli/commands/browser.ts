@@ -1,5 +1,6 @@
 import {
   BROWSER_ADAPTER_IDS,
+  validateBrowserTabId,
   validateBrowserUrl,
   type BrowserActionKind,
   type BrowserActionRequest,
@@ -163,7 +164,9 @@ function parseFlags(args: string[]): {
     if (arg === "--tab" || arg.startsWith("--tab=")) {
       const [val, next] = takeValue(i, "--tab");
       i = next;
-      tabId = val;
+      const validatedTabId = validateBrowserTabId(val);
+      if (!validatedTabId.ok) throw new ScoutCliError(validatedTabId.error);
+      tabId = validatedTabId.tabId;
       continue;
     }
     if (arg === "--label" || arg.startsWith("--label=")) {

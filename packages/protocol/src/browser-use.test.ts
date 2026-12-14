@@ -5,6 +5,7 @@ import {
   isSecretCutoffOrigin,
   normalizeOrigin,
   pickBrowserAdapter,
+  validateBrowserTabId,
   validateBrowserUrl,
   type BrowserAdapterHealth,
 } from "./browser-use.js";
@@ -43,6 +44,14 @@ describe("browser-use protocol helpers", () => {
     expect(validateBrowserUrl("data:text/html,hi").ok).toBe(false);
     expect(validateBrowserUrl("https://example.com/\x00evil").ok).toBe(false);
     expect(validateBrowserUrl("   ").ok).toBe(false);
+  });
+
+  test("validateBrowserTabId accepts valid non-empty IDs and rejects blank or control-character IDs", () => {
+    expect(validateBrowserTabId("tab-1")).toEqual({ ok: true, tabId: "tab-1" });
+    expect(validateBrowserTabId("  tab-2  ")).toEqual({ ok: true, tabId: "tab-2" });
+    expect(validateBrowserTabId("").ok).toBe(false);
+    expect(validateBrowserTabId("   \t\n").ok).toBe(false);
+    expect(validateBrowserTabId("tab\x001").ok).toBe(false);
   });
 
   test("pickBrowserAdapter prefers Scout companion, then Scout native, then external", () => {

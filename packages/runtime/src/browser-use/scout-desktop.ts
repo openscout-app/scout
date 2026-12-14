@@ -17,11 +17,12 @@ import { readFile, writeFile } from "node:fs/promises";
 import { connect, type Socket } from "node:net";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
-import type {
-  BrowserActionRequest,
-  BrowserAdapterHealth,
-  BrowserLease,
-  BrowserReceipt,
+import {
+  validateBrowserTabId,
+  type BrowserActionRequest,
+  type BrowserAdapterHealth,
+  type BrowserLease,
+  type BrowserReceipt,
 } from "@openscout/protocol";
 import type { BrowserAdapter } from "./adapter.js";
 import { buildClickScript, buildFillScript, SNAPSHOT_SCRIPT, type CdpSessionLike } from "./scout-native.js";
@@ -265,6 +266,18 @@ export function createScoutDesktopAdapter(options: ScoutDesktopAdapterOptions = 
 
     async execute(request: BrowserActionRequest, lease?: BrowserLease): Promise<BrowserReceipt> {
       const receipt = base(request, lease);
+      if (request.tabId !== undefined) {
+        const validatedTabId = validateBrowserTabId(request.tabId);
+        if (!validatedTabId.ok) {
+          return {
+            ...receipt,
+            ok: false,
+            controlAvailable: false,
+            error: validatedTabId.error,
+            data: { code: "invalid_tab_id" },
+          };
+        }
+      }
       const driver = request.driverId || "agent";
       try {
         const relay = await relayFor(driver);

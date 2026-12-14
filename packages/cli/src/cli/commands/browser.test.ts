@@ -157,5 +157,15 @@ describe("scout browser CLI", () => {
     } finally {
       process.exitCode = prevExit ?? 0;
     }
+
+    // Round 3 B7: CLI rejects empty and whitespace --tab values before dispatch
+    const blankTabEq = makeContext();
+    await expect(
+      runBrowserCommand(blankTabEq.context, ["close", "--tab="], router),
+    ).rejects.toThrow("Invalid tabId");
+    const blankTabArg = makeContext();
+    await expect(
+      runBrowserCommand(blankTabArg.context, ["close", "--tab", "   "], router),
+    ).rejects.toThrow("Invalid tabId");
   });
 });

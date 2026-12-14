@@ -16,10 +16,11 @@
  */
 import { spawn } from "node:child_process";
 import { existsSync, lstatSync, readFileSync, realpathSync } from "node:fs";
-import { mkdir, readdir, readFile, readlink, writeFile } from "node:fs/promises";
+import { mkdir, readdir, readFile, readlink, rm, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import {
+  validateBrowserTabId,
   validateBrowserUrl,
   type BrowserActionRequest,
   type BrowserAdapterHealth,
@@ -80,6 +81,8 @@ export type ScoutNativeBrowserOptions = {
   interactionRetryMs?: number;
   /** Optional override for click/fill retry poll interval (defaults to 150ms). */
   interactionRetryPollMs?: number;
+  /** Override clock for deterministic lease expiration tests. */
+  now?: () => number;
   /** Optional injection for opening a URL in the user's regular Chrome. */
   openRegularUrl?: (
     url: string,
@@ -253,6 +256,119 @@ function canonicalizePathPreservingCase(
   return trailing.length > 0 ? join(canonical, ...trailing) : canonical;
 }
 
+function readUIntBEBounded(buf: Buffer, offset: number, byteSize: number): number | null {
+  if (offset < 0 || byteSize <= 0 || offset + byteSize > buf.length) return null;
+  if (byteSize === 1) return buf[offset]!;
+  if (byteSize === 2) return buf.readUInt16BE(offset);
+  if (byteSize === 4) return buf.readUInt32BE(offset);
+  if (byteSize === 8) {
+    const hi = buf.readUInt32BE(offset);
+    const lo = buf.readUInt32BE(offset + 4);
+    const val = hi * 0x1_0000_0000 + lo;
+    return Number.isSafeInteger(val) ? val : null;
+  }
+  return null;
+}
+
+/**
+ * Pure zero-dependency Apple `bplist00` binary plist reader for `CFBundleIdentifier`
+ * in the root dictionary. Returns null on invalid or non-matching plists.
+ */
+export function parseBinaryPlistBundleId(buf: Buffer): string | null {
+  if (buf.length < 40) return null;
+  if (buf.subarray(0, 8).toString("ascii") !== "bplist00") return null;
+
+  const trailerOffset = buf.length - 32;
+  const offsetIntSize = buf[trailerOffset + 6]!;
+  const objectRefSize = buf[trailerOffset + 7]!;
+  if (![1, 2, 4, 8].includes(offsetIntSize) || ![1, 2, 4, 8].includes(objectRefSize)) {
+    return null;
+  }
+  const numObjects = readUIntBEBounded(buf, trailerOffset + 8, 8);
+  const topObject = readUIntBEBounded(buf, trailerOffset + 16, 8);
+  const offsetTableOffset = readUIntBEBounded(buf, trailerOffset + 24, 8);
+  if (
+    numObjects === null
+    || topObject === null
+    || offsetTableOffset === null
+    || numObjects <= 0
+    || topObject >= numObjects
+    || offsetTableOffset < 8
+    || offsetTableOffset + numObjects * offsetIntSize > trailerOffset
+  ) {
+    return null;
+  }
+
+  const objectOffset = (ref: number): number | null => {
+    if (ref < 0 || ref >= numObjects) return null;
+    const off = readUIntBEBounded(buf, offsetTableOffset + ref * offsetIntSize, offsetIntSize);
+    if (off === null || off < 8 || off >= offsetTableOffset) return null;
+    return off;
+  };
+
+  const readCountAndStart = (pos: number): { count: number; dataStart: number } | null => {
+    if (pos < 8 || pos >= offsetTableOffset) return null;
+    const low = buf[pos]! & 0x0f;
+    if (low < 0x0f) {
+      return { count: low, dataStart: pos + 1 };
+    }
+    if (pos + 1 >= offsetTableOffset) return null;
+    const intMarker = buf[pos + 1]!;
+    if ((intMarker & 0xf0) !== 0x10) return null;
+    const intBytes = 1 << (intMarker & 0x0f);
+    if (intBytes > 8 || pos + 2 + intBytes > offsetTableOffset) return null;
+    const count = readUIntBEBounded(buf, pos + 2, intBytes);
+    if (count === null) return null;
+    return { count, dataStart: pos + 2 + intBytes };
+  };
+
+  const readStringObject = (ref: number): string | null => {
+    const pos = objectOffset(ref);
+    if (pos === null) return null;
+    const type = (buf[pos]! & 0xf0) >> 4;
+    if (type !== 0x5 && type !== 0x6) return null;
+    const header = readCountAndStart(pos);
+    if (!header) return null;
+    if (type === 0x5) {
+      if (header.dataStart + header.count > offsetTableOffset) return null;
+      return buf.subarray(header.dataStart, header.dataStart + header.count).toString("latin1");
+    }
+    const byteLen = header.count * 2;
+    if (header.dataStart + byteLen > offsetTableOffset) return null;
+    let out = "";
+    for (let i = 0; i < byteLen; i += 2) {
+      out += String.fromCharCode(buf.readUInt16BE(header.dataStart + i));
+    }
+    return out;
+  };
+
+  const rootPos = objectOffset(topObject);
+  if (rootPos === null) return null;
+  if (((buf[rootPos]! & 0xf0) >> 4) !== 0x0d) return null;
+  const dictHeader = readCountAndStart(rootPos);
+  if (!dictHeader) return null;
+  const keysEnd = dictHeader.dataStart + dictHeader.count * objectRefSize;
+  const valsEnd = keysEnd + dictHeader.count * objectRefSize;
+  if (valsEnd > offsetTableOffset) return null;
+
+  for (let i = 0; i < dictHeader.count; i += 1) {
+    const keyRef = readUIntBEBounded(buf, dictHeader.dataStart + i * objectRefSize, objectRefSize);
+    if (keyRef === null) return null;
+    if (readStringObject(keyRef) === "CFBundleIdentifier") {
+      const valRef = readUIntBEBounded(buf, keysEnd + i * objectRefSize, objectRefSize);
+      if (valRef === null) return null;
+      return readStringObject(valRef)?.trim() || null;
+    }
+  }
+  return null;
+}
+
+const KNOWN_DISTINCT_MACOS_APP_BUNDLES = new Set([
+  "google chrome canary.app",
+  "chromium.app",
+  "brave browser.app",
+]);
+
 function enclosingAppBundlePath(binPath: string): string | null {
   const trimmed = binPath.trim();
   if (!trimmed) return null;
@@ -268,59 +384,112 @@ function enclosingAppBundlePath(binPath: string): string | null {
   return null;
 }
 
-function readEnclosingAppBundleId(
+function readEnclosingAppBundleInfo(
   binPath: string,
-  readFileSyncImpl: (path: string, encoding: "utf8") => string = readFileSync,
-): string | null {
+  readFileSyncImpl?: (path: string) => Buffer | string,
+): { hasAppBundle: boolean; appBundle: string | null; plistPresent: boolean; bundleId: string | null } {
   const appBundle = enclosingAppBundlePath(binPath);
-  if (!appBundle) return null;
-  try {
-    const plist = readFileSyncImpl(join(appBundle, "Contents", "Info.plist"), "utf8");
-    const match = plist.match(/<key>\s*CFBundleIdentifier\s*<\/key>\s*<string>\s*([^<]+?)\s*<\/string>/i);
-    return match?.[1]?.trim() || null;
-  } catch {
-    return null;
+  if (!appBundle) {
+    return { hasAppBundle: false, appBundle: null, plistPresent: false, bundleId: null };
   }
+  const plistPath = join(appBundle, "Contents", "Info.plist");
+  let raw: Buffer | string;
+  try {
+    raw = readFileSyncImpl ? readFileSyncImpl(plistPath) : readFileSync(plistPath);
+  } catch {
+    return { hasAppBundle: true, appBundle, plistPresent: false, bundleId: null };
+  }
+  const buf = Buffer.isBuffer(raw) ? raw : Buffer.from(raw, "utf8");
+  if (buf.length >= 8 && buf.subarray(0, 8).toString("ascii") === "bplist00") {
+    return {
+      hasAppBundle: true,
+      appBundle,
+      plistPresent: true,
+      bundleId: parseBinaryPlistBundleId(buf),
+    };
+  }
+  const text = Buffer.isBuffer(raw) ? raw.toString("utf8") : raw;
+  const match = text.match(/<key>\s*CFBundleIdentifier\s*<\/key>\s*<string>\s*([^<]+?)\s*<\/string>/i);
+  return {
+    hasAppBundle: true,
+    appBundle,
+    plistPresent: true,
+    bundleId: match?.[1]?.trim() || null,
+  };
 }
 
-function wsUrlMatchesPath(wsUrl: string | undefined, expectedWsPath: string | undefined): boolean {
+function isLoopbackHostname(hostname: string): boolean {
+  const lower = hostname.toLowerCase();
+  return lower === "127.0.0.1" || lower === "localhost" || lower === "::1" || lower === "[::1]";
+}
+
+/**
+ * Validates that a DevTools WebSocket URL uses `ws:` on loopback with the exact
+ * expected port and pathname (no foreign host, wrong port, or query/hash tampering).
+ */
+export function wsUrlMatchesEndpoint(
+  wsUrl: string | undefined,
+  expectedPort: number,
+  expectedWsPath: string | undefined,
+): boolean {
   if (!wsUrl || !expectedWsPath || !expectedWsPath.startsWith("/")) return false;
+  if (!Number.isInteger(expectedPort) || expectedPort <= 0 || expectedPort >= 65536) return false;
   try {
     const parsed = new URL(wsUrl);
-    return parsed.pathname === expectedWsPath;
+    if (parsed.protocol !== "ws:") return false;
+    if (!isLoopbackHostname(parsed.hostname)) return false;
+    const actualPort = parsed.port ? Number(parsed.port) : 80;
+    if (actualPort !== expectedPort) return false;
+    if (parsed.pathname !== expectedWsPath) return false;
+    if (parsed.search || parsed.hash) return false;
+    return true;
   } catch {
     return false;
   }
 }
 
+function buildVerifiedLoopbackWsUrl(port: number, wsPath: string): string {
+  return `ws://127.0.0.1:${port}${wsPath}`;
+}
+
 /**
  * True when `chromeBin` points to the user's personal Google Chrome app bundle
  * (`com.google.Chrome`) on macOS — resolving relative paths, symlinks, and the
- * enclosing `.app/Contents/Info.plist` `CFBundleIdentifier` when present.
- * Distinct Chromium bundles such as Chrome Canary, Chromium, and Brave Browser return false.
+ * nearest enclosing `.app/Contents/Info.plist` (both XML and binary `bplist00`).
+ * Fails closed for macOS `.app` bundles with unparseable plists or unknown `.app`
+ * bundles lacking a verified non-personal `CFBundleIdentifier`.
  */
 export function isPersonalGoogleChromeBundle(
   chromeBin: string,
   platform: NodeJS.Platform = process.platform,
   options: {
     realpath?: (path: string) => string;
-    readFileSync?: (path: string, encoding: "utf8") => string;
+    readFileSync?: (path: string) => Buffer | string;
   } = {},
 ): boolean {
   if (platform !== "darwin") return false;
   const trimmed = chromeBin.trim();
   if (!trimmed) return false;
   const realpathImpl = options.realpath ?? realpathSync;
-  const readFileSyncImpl = options.readFileSync ?? readFileSync;
   const resolvedPath = resolve(trimmed);
   const canonicalPath = canonicalizePathPreservingCase(resolvedPath, realpathImpl);
   for (const candidate of [trimmed, resolvedPath, canonicalPath]) {
     if (/(?:^|\/)Google Chrome\.app(?:\/|$)/i.test(candidate)) {
       return true;
     }
-    const bundleId = readEnclosingAppBundleId(candidate, readFileSyncImpl);
-    if (bundleId === "com.google.Chrome") {
-      return true;
+    const info = readEnclosingAppBundleInfo(candidate, options.readFileSync);
+    if (info.hasAppBundle) {
+      if (info.bundleId === "com.google.Chrome") {
+        return true;
+      }
+      if (info.plistPresent && info.bundleId === null) {
+        // Unparseable or corrupted Info.plist on an enclosing .app bundle: fail closed.
+        return true;
+      }
+      if (!info.plistPresent && info.appBundle && !KNOWN_DISTINCT_MACOS_APP_BUNDLES.has(basename(info.appBundle).toLowerCase())) {
+        // Unknown macOS .app bundle without an identifiable Info.plist: fail closed.
+        return true;
+      }
     }
   }
   return false;
@@ -404,7 +573,7 @@ export function resolveManagedChromeBinary(options: {
   env?: Record<string, string | undefined>;
   allowPersonalChromeForeignDataDir?: boolean;
   realpath?: (path: string) => string;
-  readFileSync?: (path: string, encoding: "utf8") => string;
+  readFileSync?: (path: string) => Buffer | string;
 } = {}): ManagedChromeBinaryResolution {
   const platform = options.platform ?? process.platform;
   const exists = options.exists ?? existsSync;
@@ -1243,7 +1412,67 @@ export function createScoutNativeBrowserAdapter(options: ScoutNativeBrowserOptio
     ?? Number(env.SCOUT_BROWSER_DEBUG_PORT ?? env.ACTION_BROWSER_DEBUG_PORT ?? DEFAULT_CDP_PORT);
   const defaultProfile = options.defaultProfile ?? env.SCOUT_BROWSER_PROFILE ?? DEFAULT_PROFILE_NAME;
   const fetchImpl = options.fetchImpl ?? fetch;
+  const now = options.now ?? (() => Date.now());
   const verifiedManagedPorts = new Map<number, { profile: string; profileDir: string; wsPath: string }>();
+
+  async function verifyManagedEndpointOwnership(
+    profileName: string,
+    profileDirOverride?: string,
+    expected?: { port: number; wsPath: string },
+  ): Promise<{ port: number; wsUrl: string; wsPath: string; profile: string; profileDir: string; verifiedManaged: true } | null> {
+    let safeName: string;
+    try {
+      safeName = validateManagedProfileName(profileName);
+    } catch {
+      return null;
+    }
+    const dir = profileDirOverride ?? existingProfileDir(supportDir, safeName, platform);
+    if (!dir) return null;
+    // Re-verify containment, no-symlink, and foreignness from regular Chrome's User Data dir every time.
+    const verifiedDir = existingProfileDir(supportDir, safeName, platform);
+    if (!verifiedDir || canonicalizePath(verifiedDir, platform) !== canonicalizePath(dir, platform)) {
+      return null;
+    }
+    if (!isForeignUserDataDir(verifiedDir, chromeUserDataDir, platform)) {
+      return null;
+    }
+
+    const activeInfo = await readDevToolsActivePortInfo(verifiedDir);
+    if (!activeInfo?.wsPath) return null;
+    if (expected && (activeInfo.port !== expected.port || activeInfo.wsPath !== expected.wsPath)) {
+      return null;
+    }
+
+    // Always check regular Chrome collision (even on cached lookups!).
+    const regularDebugInfo = await readDevToolsActivePortInfo(chromeUserDataDir);
+    if (
+      regularDebugInfo
+      && (activeInfo.port === regularDebugInfo.port
+        || (regularDebugInfo.wsPath && activeInfo.wsPath === regularDebugInfo.wsPath))
+    ) {
+      return null;
+    }
+
+    const hit = await probeCdpPort(activeInfo.port);
+    if (!hit || !wsUrlMatchesEndpoint(hit.wsUrl, activeInfo.port, activeInfo.wsPath)) {
+      return null;
+    }
+
+    const verifiedWsUrl = buildVerifiedLoopbackWsUrl(activeInfo.port, activeInfo.wsPath);
+    verifiedManagedPorts.set(activeInfo.port, {
+      profile: safeName,
+      profileDir: verifiedDir,
+      wsPath: activeInfo.wsPath,
+    });
+    return {
+      port: activeInfo.port,
+      wsUrl: verifiedWsUrl,
+      wsPath: activeInfo.wsPath,
+      profile: safeName,
+      profileDir: verifiedDir,
+      verifiedManaged: true,
+    };
+  }
 
   async function discoverManagedProfiles(probeLive = false): Promise<BrowserProfileInfo[]> {
     const [scoutProfiles, actionProfiles] = await Promise.all([
@@ -1253,18 +1482,10 @@ export function createScoutNativeBrowserAdapter(options: ScoutNativeBrowserOptio
     const seen = new Set(scoutProfiles.map((p) => p.name));
     const merged = [...scoutProfiles, ...actionProfiles.filter((p) => !seen.has(p.name))];
     if (!probeLive) return merged;
-    const regularDebugInfo = await readDevToolsActivePortInfo(chromeUserDataDir);
     return Promise.all(merged.map(async (profile) => {
-      const dir = existingProfileDir(supportDir, profile.name, platform);
-      if (!dir || !isForeignUserDataDir(dir, chromeUserDataDir, platform)) return profile;
-      const activeInfo = await readDevToolsActivePortInfo(dir);
-      if (!activeInfo?.wsPath) return profile;
-      if (regularDebugInfo && activeInfo.port === regularDebugInfo.port && activeInfo.wsPath === regularDebugInfo.wsPath) {
-        return profile;
-      }
-      const hit = await probeCdpPort(activeInfo.port);
-      if (!hit || !wsUrlMatchesPath(hit.wsUrl, activeInfo.wsPath)) return profile;
-      return { ...profile, active: true, cdpPort: hit.port };
+      const verified = await verifyManagedEndpointOwnership(profile.name);
+      if (!verified) return profile;
+      return { ...profile, active: true, cdpPort: verified.port };
     }));
   }
 
@@ -1316,54 +1537,33 @@ export function createScoutNativeBrowserAdapter(options: ScoutNativeBrowserOptio
     }
   }
 
-  async function findRegularChromeRemoteDebugging(): Promise<{ port: number; wsUrl?: string } | null> {
+  async function findRegularChromeRemoteDebugging(): Promise<{ port: number; wsUrl: string } | null> {
     const info = await readDevToolsActivePortInfo(chromeUserDataDir);
     if (!info?.wsPath) return null;
     const hit = await probeCdpPort(info.port);
     if (!hit) return null;
-    if (!wsUrlMatchesPath(hit.wsUrl, info.wsPath)) {
+    if (!wsUrlMatchesEndpoint(hit.wsUrl, info.port, info.wsPath)) {
       return null;
     }
     return {
-      port: hit.port,
-      wsUrl: hit.wsUrl,
+      port: info.port,
+      wsUrl: buildVerifiedLoopbackWsUrl(info.port, info.wsPath),
     };
   }
 
   async function findLiveCdpPortForProfile(
     profileName: string,
-  ): Promise<{ port: number; wsUrl?: string; verifiedManaged: true } | null> {
+  ): Promise<{ port: number; wsUrl: string; verifiedManaged: true } | null> {
     const safeName = validateManagedProfileName(profileName);
-    const regularDebugInfo = await readDevToolsActivePortInfo(chromeUserDataDir);
-    const dir = existingProfileDir(supportDir, safeName, platform);
-    if (dir && isForeignUserDataDir(dir, chromeUserDataDir, platform)) {
-      const activeInfo = await readDevToolsActivePortInfo(dir);
-      if (activeInfo?.wsPath) {
-        const hit = await probeCdpPort(activeInfo.port);
-        if (hit && wsUrlMatchesPath(hit.wsUrl, activeInfo.wsPath)) {
-          const collidesRegular = Boolean(
-            regularDebugInfo
-            && activeInfo.port === regularDebugInfo.port
-            && activeInfo.wsPath === regularDebugInfo.wsPath,
-          );
-          if (!collidesRegular) {
-            verifiedManagedPorts.set(hit.port, { profile: safeName, profileDir: dir, wsPath: activeInfo.wsPath });
-            return { ...hit, verifiedManaged: true };
-          }
-        }
-      }
-    }
-    for (const [port, owned] of verifiedManagedPorts.entries()) {
+    const direct = await verifyManagedEndpointOwnership(safeName);
+    if (direct) return direct;
+    for (const [port, owned] of [...verifiedManagedPorts.entries()]) {
       if (owned.profile !== safeName) continue;
-      const diskInfo = await readDevToolsActivePortInfo(owned.profileDir);
-      if (!diskInfo?.wsPath || diskInfo.port !== port || diskInfo.wsPath !== owned.wsPath) {
-        verifiedManagedPorts.delete(port);
-        continue;
-      }
-      const hit = await probeCdpPort(port);
-      if (hit && wsUrlMatchesPath(hit.wsUrl, owned.wsPath)) {
-        return { ...hit, verifiedManaged: true };
-      }
+      const revalidated = await verifyManagedEndpointOwnership(owned.profile, owned.profileDir, {
+        port,
+        wsPath: owned.wsPath,
+      });
+      if (revalidated) return revalidated;
       verifiedManagedPorts.delete(port);
     }
     return null;
@@ -1372,7 +1572,7 @@ export function createScoutNativeBrowserAdapter(options: ScoutNativeBrowserOptio
   async function findLiveCdpPort(
     profileName?: string,
     explicit = false,
-  ): Promise<{ port: number; wsUrl?: string; profile?: string; verifiedManaged: true } | null> {
+  ): Promise<{ port: number; wsUrl: string; profile?: string; verifiedManaged: true } | null> {
     if (profileName) {
       const safeName = validateManagedProfileName(profileName);
       const direct = await findLiveCdpPortForProfile(safeName);
@@ -1387,36 +1587,15 @@ export function createScoutNativeBrowserAdapter(options: ScoutNativeBrowserOptio
       const hit = await findLiveCdpPortForProfile(activeProfiles[0].name);
       if (hit) return { ...hit, profile: activeProfiles[0].name };
     }
-    for (const [port, owned] of verifiedManagedPorts.entries()) {
-      const diskInfo = await readDevToolsActivePortInfo(owned.profileDir);
-      if (!diskInfo?.wsPath || diskInfo.port !== port || diskInfo.wsPath !== owned.wsPath) {
-        verifiedManagedPorts.delete(port);
-        continue;
-      }
-      const hit = await probeCdpPort(port);
-      if (hit && wsUrlMatchesPath(hit.wsUrl, owned.wsPath)) {
-        return { ...hit, profile: owned.profile, verifiedManaged: true };
-      }
+    for (const [port, owned] of [...verifiedManagedPorts.entries()]) {
+      const revalidated = await verifyManagedEndpointOwnership(owned.profile, owned.profileDir, {
+        port,
+        wsPath: owned.wsPath,
+      });
+      if (revalidated) return { ...revalidated, profile: owned.profile };
       verifiedManagedPorts.delete(port);
     }
     return null;
-  }
-
-  async function allocateCdpPort(): Promise<number> {
-    const [managed, regularDebugInfo] = await Promise.all([
-      discoverManagedProfiles(true),
-      readDevToolsActivePortInfo(chromeUserDataDir),
-    ]);
-    const usedPorts = new Set(managed.map((p) => p.cdpPort).filter((p): p is number => typeof p === "number"));
-    if (regularDebugInfo) usedPorts.add(regularDebugInfo.port);
-    for (const port of verifiedManagedPorts.keys()) usedPorts.add(port);
-    for (let offset = 0; offset < 20; offset += 1) {
-      const candidate = defaultCdpPort + offset;
-      if (usedPorts.has(candidate)) continue;
-      const busy = await probeCdpPort(candidate);
-      if (!busy) return candidate;
-    }
-    return defaultCdpPort;
   }
 
   async function defaultLaunchChrome(args: {
@@ -1517,38 +1696,29 @@ export function createScoutNativeBrowserAdapter(options: ScoutNativeBrowserOptio
       if (!checked.ok) throw new Error(checked.error);
       validatedUrl = checked.url;
     }
-    const cdpPort = await allocateCdpPort();
+    // Remove any stale pre-launch DevToolsActivePort (we already verified no live browser owns it)
+    // and launch with --remote-debugging-port=0 so Chromium allocates an ephemeral port and writes
+    // a fresh DevToolsActivePort (port + wsPath) inside the managed profile directory.
+    await rm(join(profileDir, "DevToolsActivePort"), { force: true }).catch(() => {});
     const launcher = options.launchChrome ?? defaultLaunchChrome;
     await launcher({
       chromeBin: managedBinary.chromeBin,
       profileDir,
-      cdpPort,
+      cdpPort: 0,
       url: validatedUrl,
       background,
       windowBounds,
     });
 
     const deadline = Date.now() + CHROME_LAUNCH_TIMEOUT_MS;
-    const regularDebugInfo = await readDevToolsActivePortInfo(chromeUserDataDir);
     while (Date.now() < deadline) {
-      const activeInfo = await readDevToolsActivePortInfo(profileDir);
-      if (activeInfo?.wsPath) {
-        const collidesRegular = Boolean(
-          regularDebugInfo
-          && activeInfo.port === regularDebugInfo.port
-          && activeInfo.wsPath === regularDebugInfo.wsPath,
-        );
-        if (!collidesRegular) {
-          const ready = await probeCdpPort(activeInfo.port);
-          if (ready && wsUrlMatchesPath(ready.wsUrl, activeInfo.wsPath)) {
-            verifiedManagedPorts.set(ready.port, { profile: safeName, profileDir, wsPath: activeInfo.wsPath });
-            return { ...ready, verifiedManaged: true };
-          }
-        }
+      const verified = await verifyManagedEndpointOwnership(safeName, profileDir);
+      if (verified) {
+        return verified;
       }
       await new Promise((resolve) => setTimeout(resolve, 200));
     }
-    throw new Error(`Managed Chrome launched with profile '${safeName}' but verified DevToolsActivePort (port + wsPath) did not respond on port ${cdpPort}.`);
+    throw new Error(`Managed Chrome launched with profile '${safeName}' (--remote-debugging-port=0) but verified DevToolsActivePort (port + wsPath) did not respond.`);
   }
 
   async function listPageTargets(port: number): Promise<CdpTarget[]> {
@@ -1557,7 +1727,22 @@ export function createScoutNativeBrowserAdapter(options: ScoutNativeBrowserOptio
     });
     if (!response.ok) throw new Error(`Chrome CDP /json/list returned HTTP ${response.status}`);
     const targets = (await response.json()) as CdpTarget[];
-    return targets.filter((t) => t.type === "page" && Boolean(t.webSocketDebuggerUrl));
+    const verified: CdpTarget[] = [];
+    for (const t of targets) {
+      if (t.type !== "page" || !t.webSocketDebuggerUrl) continue;
+      let parsed: URL;
+      try {
+        parsed = new URL(t.webSocketDebuggerUrl);
+      } catch {
+        continue;
+      }
+      if (!wsUrlMatchesEndpoint(t.webSocketDebuggerUrl, port, parsed.pathname)) continue;
+      verified.push({
+        ...t,
+        webSocketDebuggerUrl: buildVerifiedLoopbackWsUrl(port, parsed.pathname),
+      });
+    }
+    return verified;
   }
 
   async function pickTarget(
@@ -1565,11 +1750,11 @@ export function createScoutNativeBrowserAdapter(options: ScoutNativeBrowserOptio
     request: BrowserActionRequest,
     pickOptions: { allowFallbackToFirst?: boolean } = {},
   ): Promise<CdpTarget> {
+    let normalizedTabId: string | undefined;
     if (request.tabId !== undefined) {
-      const normalizedTabId = request.tabId.trim();
-      if (!normalizedTabId) {
-        throw new Error("Invalid tabId: must be a non-empty string.");
-      }
+      const validated = validateBrowserTabId(request.tabId);
+      if (!validated.ok) throw new Error(validated.error);
+      normalizedTabId = validated.tabId;
     }
     if (request.url !== undefined && !pickOptions.allowFallbackToFirst) {
       if (!request.url.trim()) {
@@ -1580,8 +1765,7 @@ export function createScoutNativeBrowserAdapter(options: ScoutNativeBrowserOptio
     if (targets.length === 0) {
       throw new Error("Chrome has no open page tabs. Call scua_browser_open first.");
     }
-    if (request.tabId !== undefined) {
-      const normalizedTabId = request.tabId.trim();
+    if (normalizedTabId !== undefined) {
       const exact = targets.find((t) => t.id === normalizedTabId);
       if (exact) return exact;
       if (!pickOptions.allowFallbackToFirst) {
@@ -1609,7 +1793,17 @@ export function createScoutNativeBrowserAdapter(options: ScoutNativeBrowserOptio
         });
         if (res.ok) {
           const target = (await res.json()) as CdpTarget;
-          if (target.webSocketDebuggerUrl) return target;
+          if (target.webSocketDebuggerUrl) {
+            let pathname = "";
+            try {
+              pathname = new URL(target.webSocketDebuggerUrl).pathname;
+            } catch {
+              pathname = "";
+            }
+            if (wsUrlMatchesEndpoint(target.webSocketDebuggerUrl, port, pathname)) {
+              return { ...target, webSocketDebuggerUrl: buildVerifiedLoopbackWsUrl(port, pathname) };
+            }
+          }
         }
       } catch {
         // try fallback method
@@ -1798,26 +1992,17 @@ export function createScoutNativeBrowserAdapter(options: ScoutNativeBrowserOptio
     return { match: null, error: matched.error };
   }
 
-  function resolveLeaseCanonicalDirectory(
-    lease: BrowserLease,
-    regularProfiles: BrowserProfileInfo[],
-  ): string | null {
+  function resolveFrozenLeaseDirectory(lease: BrowserLease): string | null {
+    // Prefer the canonical directory frozen at lease acquisition time.
     if (lease.profileDirectory?.trim()) {
       return lease.profileDirectory.trim().toLowerCase();
     }
+    // Never reinterpret a mutable display name against a potentially mutated Local State:
+    // accept lease.profile without profileDirectory ONLY if it is already a canonical Chrome directory.
     const raw = lease.profile?.trim();
     if (!raw) return null;
-    const needle = raw.toLowerCase();
-    // Always resolve directory match first so a colliding display name on another profile
-    // can never masquerade as a different directory identity.
-    const byDir = regularProfiles.find((p) => p.directory?.toLowerCase() === needle);
-    if (byDir?.directory) return byDir.directory.toLowerCase();
-    const byNameMatches = regularProfiles.filter((p) => p.name.toLowerCase() === needle && p.directory);
-    if (byNameMatches.length === 1 && byNameMatches[0]?.directory) {
-      return byNameMatches[0].directory.toLowerCase();
-    }
-    if (regularProfiles.length === 0) {
-      return needle;
+    if (isPersonalChromeDirectoryName(raw) || isDedicatedScoutDirectoryName(raw)) {
+      return raw.toLowerCase();
     }
     return null;
   }
@@ -1826,12 +2011,13 @@ export function createScoutNativeBrowserAdapter(options: ScoutNativeBrowserOptio
     request: BrowserActionRequest,
     lease: BrowserLease | undefined,
     resolved: BrowserProfileInfo,
-    regularProfiles: BrowserProfileInfo[],
   ): boolean {
     if (resolved.profileScope !== "personal") return true;
     if (request.allowPersonalProfile === true) return true;
     if (
       lease?.personalProfilePermitted === true
+      && typeof lease.expiresAt === "number"
+      && lease.expiresAt > now()
       && lease.driverId === request.driverId
       && lease.adapter === "scout-native"
       && lease.mode === "regular"
@@ -1839,9 +2025,9 @@ export function createScoutNativeBrowserAdapter(options: ScoutNativeBrowserOptio
     ) {
       const resolvedDir = resolved.directory?.trim().toLowerCase();
       if (!resolvedDir) return false;
-      const leaseCanonicalDir = resolveLeaseCanonicalDirectory(lease, regularProfiles);
-      if (!leaseCanonicalDir) return false;
-      return leaseCanonicalDir === resolvedDir;
+      const frozenLeaseDir = resolveFrozenLeaseDirectory(lease);
+      if (!frozenLeaseDir) return false;
+      return frozenLeaseDir === resolvedDir;
     }
     return false;
   }
@@ -2185,8 +2371,73 @@ export function createScoutNativeBrowserAdapter(options: ScoutNativeBrowserOptio
       };
     },
 
+    async resolveProfileDirectory(profile: string): Promise<string | null> {
+      const regularProfiles = await readRegularChromeProfiles(chromeUserDataDir, { scoutProfileDirectory, platform });
+      const needle = profile.trim().toLowerCase();
+      if (!needle) return null;
+      const byDir = regularProfiles.find((p) => p.directory?.toLowerCase() === needle);
+      if (byDir?.directory) return byDir.directory;
+      const byNameMatches = regularProfiles.filter((p) => p.name.toLowerCase() === needle && p.directory);
+      if (byNameMatches.length === 1 && byNameMatches[0]?.directory) {
+        return byNameMatches[0].directory;
+      }
+      if (regularProfiles.length === 0) {
+        try {
+          const safe = validateChromeProfileDirectory(profile);
+          assertRegularProfileDirectorySafe(chromeUserDataDir, safe, platform);
+          return safe;
+        } catch {
+          return null;
+        }
+      }
+      return null;
+    },
+
     async execute(request: BrowserActionRequest, lease?: BrowserLease): Promise<BrowserReceipt> {
-      const at = Date.now();
+      const at = now();
+
+      if (request.tabId !== undefined) {
+        const validatedTabId = validateBrowserTabId(request.tabId);
+        if (!validatedTabId.ok) {
+          return {
+            ok: false,
+            action: request.action,
+            adapter: "scout-native",
+            mode: request.mode ?? lease?.mode ?? "managed",
+            leaseId: lease?.leaseId,
+            url: request.url,
+            controlAvailable: false,
+            error: validatedTabId.error,
+            data: { code: "invalid_tab_id" },
+            at,
+          };
+        }
+      }
+
+      // B5 defense-in-depth: never allow browser-wide close under a regular/companion/personal/scout-scoped
+      // request or lease, even if the caller omitted mode or passed mode: "managed".
+      if (
+        request.action === "close"
+        && request.scope === "browser"
+        && (request.mode === "regular"
+          || lease?.mode === "regular"
+          || request.profileScope === "scout-scoped"
+          || request.profileScope === "personal"
+          || lease?.profileScope === "scout-scoped"
+          || lease?.profileScope === "personal")
+      ) {
+        return {
+          ok: false,
+          action: "close",
+          adapter: "scout-native",
+          mode: "regular",
+          leaseId: lease?.leaseId,
+          controlAvailable: false,
+          error: "Refusing to close the user's regular Chrome browser; close individual tabs or quit Chrome directly.",
+          data: { code: "regular_browser_close_refused" },
+          at,
+        };
+      }
 
       if (request.action === "profiles") {
         const [discovered, regularCdp] = await Promise.all([
@@ -2246,7 +2497,7 @@ export function createScoutNativeBrowserAdapter(options: ScoutNativeBrowserOptio
           // Mode 1 scout-scoped NEVER inherits an unrelated or unbound personal lease for browser-wide regular CDP.
           const personalAuthorized =
             profileScope === "personal"
-              ? isPersonalProfilePermitted(request, lease, profileMatch, regularProfiles)
+              ? isPersonalProfilePermitted(request, lease, profileMatch)
               : request.allowPersonalProfile === true;
 
           if (profileScope === "personal" && !personalAuthorized) {
@@ -2600,6 +2851,23 @@ export function createScoutNativeBrowserAdapter(options: ScoutNativeBrowserOptio
         const cdp = await findLiveCdpPort(profileName, explicitProfile);
         if (!cdp) {
           if (request.action === "close") {
+            // If DevToolsActivePort exists and points to a live but unverified/colliding endpoint
+            // (e.g. colliding with regular Chrome), refuse explicitly instead of reporting alreadyClosed.
+            const dir = existingProfileDir(supportDir, profileName, platform);
+            const staleOrColliding = dir ? await readDevToolsActivePortInfo(dir) : null;
+            if (staleOrColliding && (await probeCdpPort(staleOrColliding.port))) {
+              return {
+                ok: false,
+                action: "close",
+                adapter: "scout-native",
+                mode: "managed",
+                leaseId: lease?.leaseId,
+                controlAvailable: false,
+                error: `Refusing to close unverified or colliding CDP endpoint on port ${staleOrColliding.port} for profile '${profileName}'.`,
+                data: { code: "unverified_managed_cdp_ownership", cdpPort: staleOrColliding.port, profile: profileName },
+                at,
+              };
+            }
             return {
               ok: true,
               action: "close",

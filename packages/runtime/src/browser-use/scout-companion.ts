@@ -2,11 +2,12 @@
  * Scout Chrome Companion adapter: talks to the local Chrome Companion bridge
  * (compatible with the MV3 companion extension WebSocket/HTTP bridge).
  */
-import type {
-  BrowserActionRequest,
-  BrowserAdapterHealth,
-  BrowserLease,
-  BrowserReceipt,
+import {
+  validateBrowserTabId,
+  type BrowserActionRequest,
+  type BrowserAdapterHealth,
+  type BrowserLease,
+  type BrowserReceipt,
 } from "@openscout/protocol";
 import type { BrowserAdapter } from "./adapter.js";
 
@@ -60,6 +61,23 @@ export function createScoutCompanionAdapter(options: CompanionAdapterOptions = {
 
     async execute(request: BrowserActionRequest, lease?: BrowserLease): Promise<BrowserReceipt> {
       const at = Date.now();
+      if (request.tabId !== undefined) {
+        const validatedTabId = validateBrowserTabId(request.tabId);
+        if (!validatedTabId.ok) {
+          return {
+            ok: false,
+            action: request.action,
+            adapter: "scout-companion",
+            mode: "companion",
+            leaseId: lease?.leaseId,
+            url: request.url,
+            controlAvailable: false,
+            error: validatedTabId.error,
+            data: { code: "invalid_tab_id" },
+            at,
+          };
+        }
+      }
       if (request.action === "companion_status") {
         const status = await this.health();
         return {

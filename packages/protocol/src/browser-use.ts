@@ -221,6 +221,18 @@ export function validateBrowserUrl(input: string): { ok: true; url: string } | {
   return { ok: true, url: trimmed };
 }
 
+/** Validates an explicit browser tabId selector (rejects empty/whitespace and control chars). */
+export function validateBrowserTabId(input: string): { ok: true; tabId: string } | { ok: false; error: string } {
+  const trimmed = input.trim();
+  if (!trimmed) {
+    return { ok: false, error: "Invalid tabId: must be a non-empty string." };
+  }
+  if (/[\x00-\x1f\x7f]/.test(trimmed)) {
+    return { ok: false, error: "Invalid tabId: control characters are not permitted." };
+  }
+  return { ok: true, tabId: trimmed };
+}
+
 /** Normalize a URL or origin string to its canonical origin (scheme + host + port), or null if invalid. */
 export function normalizeOrigin(input: string): string | null {
   try {

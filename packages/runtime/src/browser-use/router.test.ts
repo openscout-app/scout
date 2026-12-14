@@ -419,6 +419,111 @@ describe("BrowserRouter", () => {
     expect((omittedModeClose.data as { code?: string }).code).toBe("regular_browser_close_refused");
     expect(safariCalledWithLease).toBe(false);
 
+    // Round 3 B5: mode: "managed" override under an active regular lease MUST be refused at router AND directly at Safari adapter
+    const managedOverrideAtRouter = await safariRouter.execute({
+      action: "close",
+      driverId: "agent-safari",
+      mode: "managed",
+      scope: "browser",
+    });
+    expect(managedOverrideAtRouter.ok).toBe(false);
+    expect((managedOverrideAtRouter.data as { code?: string }).code).toBe("lease_mode_downgrade_refused");
+    expect(safariCalledWithLease).toBe(false);
+
+    const directSafariRegularLease = safariLease.ok ? safariLease.lease : undefined;
+    const directSafariManagedOverride = await safari.execute(
+      { action: "close", driverId: "agent-safari", mode: "managed", scope: "browser" },
+      directSafariRegularLease,
+    );
+    expect(directSafariManagedOverride.ok).toBe(false);
+    expect((directSafariManagedOverride.data as { code?: string }).code).toBe("regular_browser_close_refused");
+    expect(safariRan).toBe(false);
+
+    const directSafariOmittedMode = await safari.execute(
+      { action: "close", driverId: "agent-safari", scope: "browser" },
+      directSafariRegularLease,
+    );
+    expect(directSafariOmittedMode.ok).toBe(false);
+    expect((directSafariOmittedMode.data as { code?: string }).code).toBe("regular_browser_close_refused");
+    expect(safariRan).toBe(false);
+
+    // Round 3 B7: direct Safari & Companion adapters reject blank/whitespace tabId
+    const directSafariBlankTab = await safari.execute({
+      action: "close",
+      driverId: "agent-safari",
+      tabId: "   ",
+    });
+    expect(directSafariBlankTab.ok).toBe(false);
+    expect((directSafariBlankTab.data as { code?: string }).code).toBe("invalid_tab_id");
+    expect(safariRan).toBe(false);
+
+    const directCompanionBlankTab = await companion.execute({
+      action: "close",
+      driverId: "agent-1",
+      tabId: "",
+    });
+    expect(directCompanionBlankTab.ok).toBe(false);
+    expect((directCompanionBlankTab.data as { code?: string }).code).toBe("invalid_tab_id");
+
+    // Round 3 B4: BrowserRouter freezes canonical profileDirectory at acquireLease and blocks post-mutation display-name swap
+    let workDirectory = "Profile 1";
+    const dynamicNative: BrowserAdapter = {
+      id: "scout-native",
+      async health() {
+        return { id: "scout-native", available: true, mode: "regular" };
+      },
+      async resolveProfileDirectory(profile: string) {
+        if (profile.toLowerCase() === "work") return workDirectory;
+        if (profile.toLowerCase() === "profile 1") return "Profile 1";
+        if (profile.toLowerCase() === "profile 2") return "Profile 2";
+        return null;
+      },
+      async execute(request: BrowserActionRequest) {
+        return {
+          ok: true,
+          action: request.action,
+          adapter: "scout-native",
+          mode: "regular",
+          url: request.url,
+          controlAvailable: true,
+          at: 10_000,
+        };
+      },
+    };
+    const driftRouter = new BrowserRouter([dynamicNative], { now: () => 10_000 });
+    const workLeaseRes = await driftRouter.acquireLease({
+      driverId: "agent-drift",
+      mode: "regular",
+      profile: "Work",
+      profileScope: "personal",
+      allowPersonalProfile: true,
+    });
+    expect(workLeaseRes.ok).toBe(true);
+    if (workLeaseRes.ok) {
+      expect(workLeaseRes.lease.profileDirectory).toBe("Profile 1");
+    }
+    // Before mutation: "Work" resolves to Profile 1 -> allowed
+    const beforeMutation = await driftRouter.execute({
+      action: "open",
+      driverId: "agent-drift",
+      mode: "regular",
+      profile: "Work",
+      url: "https://example.com",
+    });
+    expect(beforeMutation.ok).toBe(true);
+
+    // Mutate inventory so "Work" now points to Profile 2 -> MUST be refused!
+    workDirectory = "Profile 2";
+    const afterMutation = await driftRouter.execute({
+      action: "open",
+      driverId: "agent-drift",
+      mode: "regular",
+      profile: "Work",
+      url: "https://example.com",
+    });
+    expect(afterMutation.ok).toBe(false);
+    expect((afterMutation.data as { code?: string }).code).toBe("personal_profile_permission_required");
+
     // Round 2 #8: Empty/whitespace tabId rejected centrally by BrowserRouter
     const emptyTabId = await router.execute({
       action: "close",

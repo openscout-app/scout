@@ -15,6 +15,7 @@ import {
   isPersonalChromeDirectoryName,
   isPersonalGoogleChromeBundle,
   localScoutBrowserContextOrigin,
+  parseBinaryPlistBundleId,
   readProfileBrowserPid,
   readRegularChromeProfiles,
   resolveBrowserProfileProcess,
@@ -23,6 +24,7 @@ import {
   SCOUT_BROWSER_CONTEXT_COOKIE,
   validateChromeProfileDirectory,
   validateManagedProfileName,
+  wsUrlMatchesEndpoint,
 } from "./scout-native.ts";
 
 function makeSupportDir(): { dir: string; cleanup: () => void } {
@@ -132,7 +134,8 @@ describe("scout-native browser adapter", () => {
         launchChrome: async ({ profileDir, cdpPort }) => {
           launched = true;
           launchedProfileDir = profileDir;
-          writeFileSync(join(profileDir, "DevToolsActivePort"), `${cdpPort}\n/devtools/browser/1\n`);
+          expect(cdpPort).toBe(0);
+          writeFileSync(join(profileDir, "DevToolsActivePort"), "9399\n/devtools/browser/1\n");
         },
         openRegularUrl: async (url) => {
           openedRegularUrl = url;
@@ -332,6 +335,7 @@ describe("scout-native browser adapter", () => {
       writeFileSync(join(dir, "Scout", "ChromeProfiles", "scout-native", "DevToolsActivePort"), "9334\n/devtools/browser/live\n");
 
       let launchedArgs: { profileDir: string; cdpPort: number } | null = null;
+      const ephemeralWorkPort = 9335;
       const adapter = createScoutNativeBrowserAdapter({
         supportDir: dir,
         cdpPort: 9334,
@@ -343,7 +347,7 @@ describe("scout-native browser adapter", () => {
         }),
         launchChrome: async ({ profileDir, cdpPort }) => {
           launchedArgs = { profileDir, cdpPort };
-          writeFileSync(join(profileDir, "DevToolsActivePort"), `${cdpPort}\n/devtools/browser/new\n`);
+          writeFileSync(join(profileDir, "DevToolsActivePort"), `${ephemeralWorkPort}\n/devtools/browser/new\n`);
         },
         fetchImpl: (async (input: string | URL | Request) => {
           const url = String(input);
@@ -355,12 +359,12 @@ describe("scout-native browser adapter", () => {
               { id: "live-tab", type: "page", title: "Live", url: "https://live.test/", webSocketDebuggerUrl: "ws://127.0.0.1:9334/devtools/page/live-tab" },
             ]);
           }
-          if (launchedArgs && url === `http://127.0.0.1:${launchedArgs.cdpPort}/json/version`) {
-            return Response.json({ webSocketDebuggerUrl: `ws://127.0.0.1:${launchedArgs.cdpPort}/devtools/browser/new` });
+          if (launchedArgs && url === `http://127.0.0.1:${ephemeralWorkPort}/json/version`) {
+            return Response.json({ webSocketDebuggerUrl: `ws://127.0.0.1:${ephemeralWorkPort}/devtools/browser/new` });
           }
-          if (launchedArgs && url === `http://127.0.0.1:${launchedArgs.cdpPort}/json/list`) {
+          if (launchedArgs && url === `http://127.0.0.1:${ephemeralWorkPort}/json/list`) {
             return Response.json([
-              { id: "new-tab", type: "page", title: "Example", url: "https://example.com", webSocketDebuggerUrl: `ws://127.0.0.1:${launchedArgs.cdpPort}/devtools/page/new-tab` },
+              { id: "new-tab", type: "page", title: "Example", url: "https://example.com", webSocketDebuggerUrl: `ws://127.0.0.1:${ephemeralWorkPort}/devtools/page/new-tab` },
             ]);
           }
           return new Response("not found", { status: 404 });
@@ -378,7 +382,7 @@ describe("scout-native browser adapter", () => {
       expect((tabs.data as { profile?: string; cdpPort?: number }).profile).toBe("scout-native");
       expect((tabs.data as { cdpPort?: number }).cdpPort).toBe(9334);
 
-      // Explicitly asking for 'work' launches it on a distinct free port instead of hijacking 9334
+      // Explicitly asking for 'work' launches with --remote-debugging-port=0 and discovers Chromium's ephemeral port 9335
       const openedWork = await adapter.execute({
         action: "open",
         mode: "managed",
@@ -388,11 +392,11 @@ describe("scout-native browser adapter", () => {
       expect(openedWork.ok).toBe(true);
       expect(launchedArgs).toEqual({
         profileDir: join(dir, "Action", "ChromeProfiles", "work"),
-        cdpPort: 9335,
+        cdpPort: 0,
       });
       expect((openedWork.data as { profile?: string; cdpPort?: number })).toMatchObject({
         profile: "work",
-        cdpPort: 9335,
+        cdpPort: ephemeralWorkPort,
       });
     } finally {
       cleanup();
@@ -829,19 +833,21 @@ describe("two-mode normal-Chrome profile architecture & macOS com.google.Chrome 
       const adapter = createScoutNativeBrowserAdapter({
         supportDir: dir,
         chromeUserDataDir: chromeDir,
+        now: () => 50_000,
         fetchImpl: (async () => { throw new Error("ECONNREFUSED"); }) as typeof fetch,
         openRegularUrl: async (url, opts) => {
           opened.push({ url, profileDirectory: opts?.profileDirectory, profileScope: opts?.profileScope });
         },
       });
 
-      // Lease scoped to Work permits opening Work (by name or directory)
+      // Lease scoped to Work (with frozen canonical profileDirectory) permits opening Work
       const workLease = {
         leaseId: "blease_work",
         driverId: "agent-1",
         adapter: "scout-native" as const,
         mode: "regular" as const,
         profile: "Work",
+        profileDirectory: "Profile 1",
         profileScope: "personal" as const,
         personalProfilePermitted: true,
         acquiredAt: 1,
@@ -1367,6 +1373,7 @@ describe("two-mode normal-Chrome profile architecture & macOS com.google.Chrome 
       const adapter = createScoutNativeBrowserAdapter({
         supportDir: dir,
         chromeUserDataDir: chromeDir,
+        now: () => 50_000,
         openRegularUrl: async () => { openerCalled = true; },
         fetchImpl: (async (input: string | URL | Request) => {
           const url = String(input);
@@ -1482,6 +1489,312 @@ describe("two-mode normal-Chrome profile architecture & macOS com.google.Chrome 
       });
       expect(emptyTabClose.ok).toBe(false);
       expect(emptyTabClose.error).toContain("Invalid tabId");
+    } finally {
+      cleanup();
+    }
+  });
+
+  test("Round 3 B1, B2, B3: re-checks regular Chrome collision on cached endpoints, enforces strict loopback+port WS validation, and cold-launches with --remote-debugging-port=0", async () => {
+    const { dir, cleanup } = makeSupportDir();
+    try {
+      const chromeDir = join(dir, "Google", "Chrome");
+      mkdirSync(chromeDir, { recursive: true });
+      const managedDir = join(dir, "Scout", "ChromeProfiles", "agent-browser");
+
+      // B2 unit checks: scheme, host, exact port, exact pathname, no query/hash
+      expect(wsUrlMatchesEndpoint("ws://127.0.0.1:9411/devtools/browser/abc", 9411, "/devtools/browser/abc")).toBe(true);
+      expect(wsUrlMatchesEndpoint("ws://localhost:9411/devtools/browser/abc", 9411, "/devtools/browser/abc")).toBe(true);
+      expect(wsUrlMatchesEndpoint("ws://127.0.0.1:9222/devtools/browser/abc", 9411, "/devtools/browser/abc")).toBe(false);
+      expect(wsUrlMatchesEndpoint("ws://evil.example:9411/devtools/browser/abc", 9411, "/devtools/browser/abc")).toBe(false);
+      expect(wsUrlMatchesEndpoint("http://127.0.0.1:9411/devtools/browser/abc", 9411, "/devtools/browser/abc")).toBe(false);
+      expect(wsUrlMatchesEndpoint("ws://127.0.0.1:9411/devtools/browser/abc?x=1", 9411, "/devtools/browser/abc")).toBe(false);
+
+      // B2: /json/version on 9411 pointing to regular Chrome's ws://127.0.0.1:9222/... MUST be rejected
+      writeFileSync(join(managedDir, "DevToolsActivePort"), "9411\n/devtools/browser/hijack\n");
+      let versionWsUrl = "ws://127.0.0.1:9222/devtools/browser/hijack";
+      let launchedPort: number | null = null;
+      let connectedWsUrls: string[] = [];
+
+      const adapter = createScoutNativeBrowserAdapter({
+        supportDir: dir,
+        chromeUserDataDir: chromeDir,
+        chromeBin: process.execPath,
+        connectCdp: async (wsUrl) => {
+          connectedWsUrls.push(wsUrl);
+          return {
+            async call() { return {} as never; },
+            async evaluate() { return { readyState: "complete", url: "https://example.com", title: "Example" } as never; },
+            close() {},
+          };
+        },
+        launchChrome: async ({ profileDir, cdpPort }) => {
+          launchedPort = cdpPort;
+          // Stale DevToolsActivePort must have been removed before launch
+          expect(existsSync(join(profileDir, "DevToolsActivePort"))).toBe(false);
+          writeFileSync(join(profileDir, "DevToolsActivePort"), "9411\n/devtools/browser/fresh-1\n");
+          versionWsUrl = "ws://127.0.0.1:9411/devtools/browser/fresh-1";
+        },
+        fetchImpl: (async (input: string | URL | Request) => {
+          const url = String(input);
+          if (url === "http://127.0.0.1:9411/json/version") {
+            return Response.json({ webSocketDebuggerUrl: versionWsUrl });
+          }
+          if (url === "http://127.0.0.1:9411/json/list") {
+            return Response.json([
+              // Malicious target claiming port 9222 must be filtered out; valid localhost target normalized to 127.0.0.1
+              { id: "bad", type: "page", title: "Bad", url: "https://bad.example", webSocketDebuggerUrl: "ws://127.0.0.1:9222/devtools/page/bad" },
+              { id: "good", type: "page", title: "Good", url: "https://good.example", webSocketDebuggerUrl: "ws://localhost:9411/devtools/page/good" },
+            ]);
+          }
+          return new Response("not found", { status: 404 });
+        }) as typeof fetch,
+      });
+
+      // B2: mismatched WS port on /json/version fails closed
+      const wrongPortTabs = await adapter.execute({ action: "tabs", driverId: "agent-1", mode: "managed" });
+      expect(wrongPortTabs.ok).toBe(false);
+
+      // B3: cold managed open removes stale DevToolsActivePort, launches with cdpPort === 0, and verifies newly written (9411, /devtools/browser/fresh-1)
+      const coldOpen = await adapter.execute({
+        action: "open",
+        driverId: "agent-1",
+        mode: "managed",
+        url: "https://good.example",
+      });
+      expect(coldOpen.ok).toBe(true);
+      expect(launchedPort).toBe(0);
+      // Valid target's WS URL is canonicalized to ws://127.0.0.1:9411/... (never trusting arbitrary host/port)
+      expect(connectedWsUrls.every((u) => u.startsWith("ws://127.0.0.1:9411/"))).toBe(true);
+
+      // Tabs filters out the foreign-port target 'bad' and only returns 'good'
+      const verifiedTabs = await adapter.execute({ action: "tabs", driverId: "agent-1", mode: "managed" });
+      expect(verifiedTabs.ok).toBe(true);
+      const tabIds = ((verifiedTabs.data as { tabs: Array<{ id: string }> }).tabs).map((t) => t.id);
+      expect(tabIds).toEqual(["good"]);
+
+      // B1: now regular Chrome also claims port 9411 in its DevToolsActivePort -> CACHED verifiedManagedPorts entry MUST fail closed!
+      writeFileSync(join(chromeDir, "DevToolsActivePort"), "9411\n/devtools/browser/reg-collision\n");
+      const postCollisionTabs = await adapter.execute({ action: "tabs", driverId: "agent-1", mode: "managed" });
+      expect(postCollisionTabs.ok).toBe(false);
+      const postCollisionClose = await adapter.execute({
+        action: "close",
+        driverId: "agent-1",
+        mode: "managed",
+        scope: "browser",
+      });
+      expect(postCollisionClose.ok).toBe(false);
+    } finally {
+      cleanup();
+    }
+  });
+
+  test("Round 3 B4 & B5: blocks post-mutation display-name lease drift, name-only leases, expired leases, and direct browser-wide close under regular lease", async () => {
+    const { dir, cleanup } = makeSupportDir();
+    try {
+      const chromeDir = join(dir, "Google", "Chrome");
+      mkdirSync(join(chromeDir, "Default"), { recursive: true });
+      mkdirSync(join(chromeDir, "Profile 1"), { recursive: true });
+      mkdirSync(join(chromeDir, "Profile 2"), { recursive: true });
+      writeFileSync(
+        join(chromeDir, "Local State"),
+        JSON.stringify({
+          profile: {
+            last_used: "Default",
+            info_cache: {
+              Default: { name: "Personal" },
+              "Profile 1": { name: "OldWork" },
+              "Profile 2": { name: "Work" }, // Inventory mutated: Profile 2 now wears the "Work" display name!
+            },
+          },
+        }),
+      );
+
+      let opened = false;
+      let closedBrowser = false;
+      const managedDir = join(dir, "Scout", "ChromeProfiles", "agent-browser");
+      writeFileSync(join(managedDir, "DevToolsActivePort"), "9422\n/devtools/browser/managed-live\n");
+
+      const adapter = createScoutNativeBrowserAdapter({
+        supportDir: dir,
+        chromeUserDataDir: chromeDir,
+        chromeBin: process.execPath,
+        now: () => 50_000,
+        openRegularUrl: async () => { opened = true; },
+        connectCdp: async () => ({
+          async call(method) {
+            if (method === "Browser.close") closedBrowser = true;
+            return {} as never;
+          },
+          async evaluate() { return {} as never; },
+          close() {},
+        }),
+        fetchImpl: (async (input: string | URL | Request) => {
+          const url = String(input);
+          if (url === "http://127.0.0.1:9422/json/version") {
+            return Response.json({ webSocketDebuggerUrl: "ws://127.0.0.1:9422/devtools/browser/managed-live" });
+          }
+          return new Response("not found", { status: 404 });
+        }) as typeof fetch,
+      });
+
+      // B4a: Frozen lease bound to Profile 1 cannot authorize Profile 2 after Profile 2 adopts display name "Work"
+      const frozenProfile1Lease = {
+        leaseId: "blease_p1",
+        driverId: "agent-1",
+        adapter: "scout-native" as const,
+        mode: "regular" as const,
+        profile: "Work",
+        profileDirectory: "Profile 1",
+        profileScope: "personal" as const,
+        personalProfilePermitted: true,
+        acquiredAt: 1,
+        expiresAt: 100_000,
+      };
+      const drifted = await adapter.execute(
+        { action: "open", driverId: "agent-1", mode: "regular", profile: "Work", url: "https://example.com" },
+        frozenProfile1Lease,
+      );
+      expect(drifted.ok).toBe(false);
+      expect((drifted.data as { code?: string }).code).toBe("personal_profile_permission_required");
+      expect(opened).toBe(false);
+
+      // B4b: Name-only personal lease (missing frozen profileDirectory) MUST NOT authorize a display-name match
+      const nameOnlyLease = {
+        leaseId: "blease_nameonly",
+        driverId: "agent-1",
+        adapter: "scout-native" as const,
+        mode: "regular" as const,
+        profile: "Work",
+        profileScope: "personal" as const,
+        personalProfilePermitted: true,
+        acquiredAt: 1,
+        expiresAt: 100_000,
+      };
+      const nameOnlyAttempt = await adapter.execute(
+        { action: "open", driverId: "agent-1", mode: "regular", profile: "Work", url: "https://example.com" },
+        nameOnlyLease,
+      );
+      expect(nameOnlyAttempt.ok).toBe(false);
+      expect((nameOnlyAttempt.data as { code?: string }).code).toBe("personal_profile_permission_required");
+
+      // B4c: Expired personal lease (expiresAt: 1 < now 50_000) MUST be rejected directly at scout-native
+      const expiredLease = {
+        leaseId: "blease_expired",
+        driverId: "agent-1",
+        adapter: "scout-native" as const,
+        mode: "regular" as const,
+        profile: "Default",
+        profileDirectory: "Default",
+        profileScope: "personal" as const,
+        personalProfilePermitted: true,
+        acquiredAt: 0,
+        expiresAt: 1,
+      };
+      const expiredAttempt = await adapter.execute(
+        { action: "open", driverId: "agent-1", mode: "regular", profile: "Default", url: "https://example.com" },
+        expiredLease,
+      );
+      expect(expiredAttempt.ok).toBe(false);
+      expect((expiredAttempt.data as { code?: string }).code).toBe("personal_profile_permission_required");
+
+      // B5: Direct scout-native close scope='browser' with omitted mode OR mode='managed' under a regular lease MUST fail closed
+      const omittedModeClose = await adapter.execute(
+        { action: "close", driverId: "agent-1", scope: "browser" },
+        frozenProfile1Lease,
+      );
+      expect(omittedModeClose.ok).toBe(false);
+      expect((omittedModeClose.data as { code?: string }).code).toBe("regular_browser_close_refused");
+
+      const managedOverrideClose = await adapter.execute(
+        { action: "close", driverId: "agent-1", mode: "managed", scope: "browser" },
+        frozenProfile1Lease,
+      );
+      expect(managedOverrideClose.ok).toBe(false);
+      expect((managedOverrideClose.data as { code?: string }).code).toBe("regular_browser_close_refused");
+      expect(closedBrowser).toBe(false);
+    } finally {
+      cleanup();
+    }
+  });
+
+  test("Round 3 B6: parses binary bplist00 Info.plist for CFBundleIdentifier and fails closed on corrupted/unknown .app plists", () => {
+    /** Builds a spec-compliant Apple binary plist (`bplist00`) for a flat string->string dictionary. */
+    function makeBinaryPlistDict(entries: Array<[string, string]>): Buffer {
+      const objects: Buffer[] = [];
+      // Object 0: dict with N entries (keys at 1..N, values at N+1..2N)
+      const count = entries.length;
+      const dictBytes = [0xd0 | (count & 0x0f)];
+      for (let i = 0; i < count; i += 1) dictBytes.push(1 + i);
+      for (let i = 0; i < count; i += 1) dictBytes.push(1 + count + i);
+      objects.push(Buffer.from(dictBytes));
+
+      const encodeAsciiString = (text: string): Buffer => {
+        const raw = Buffer.from(text, "ascii");
+        if (raw.length < 15) {
+          return Buffer.concat([Buffer.from([0x50 | raw.length]), raw]);
+        }
+        return Buffer.concat([Buffer.from([0x5f, 0x10, raw.length]), raw]);
+      };
+      for (const [k] of entries) objects.push(encodeAsciiString(k));
+      for (const [, v] of entries) objects.push(encodeAsciiString(v));
+
+      const header = Buffer.from("bplist00", "ascii");
+      const offsets: number[] = [];
+      let cursor = header.length;
+      for (const obj of objects) {
+        offsets.push(cursor);
+        cursor += obj.length;
+      }
+      const offsetTableOffset = cursor;
+      const offsetTable = Buffer.from(offsets); // 1-byte offsets (small fixture < 256 bytes)
+      const trailer = Buffer.alloc(32);
+      trailer[6] = 1; // offsetIntSize = 1
+      trailer[7] = 1; // objectRefSize = 1
+      trailer.writeBigUInt64BE(BigInt(objects.length), 8);
+      trailer.writeBigUInt64BE(0n, 16); // topObject = 0
+      trailer.writeBigUInt64BE(BigInt(offsetTableOffset), 24);
+
+      return Buffer.concat([header, ...objects, offsetTable, trailer]);
+    }
+
+    const chromeBinaryPlist = makeBinaryPlistDict([
+      ["CFBundleName", "Renamed"],
+      ["CFBundleIdentifier", "com.google.Chrome"],
+    ]);
+    const braveBinaryPlist = makeBinaryPlistDict([
+      ["CFBundleName", "Brave"],
+      ["CFBundleIdentifier", "com.brave.Browser"],
+    ]);
+
+    expect(parseBinaryPlistBundleId(chromeBinaryPlist)).toBe("com.google.Chrome");
+    expect(parseBinaryPlistBundleId(braveBinaryPlist)).toBe("com.brave.Browser");
+    expect(parseBinaryPlistBundleId(Buffer.from("bplist00corrupted", "ascii"))).toBeNull();
+
+    const { dir, cleanup } = makeSupportDir();
+    try {
+      // Binary Info.plist inside renamed .app with com.google.Chrome MUST be blocked
+      const renamedApp = join(dir, "Renamed.app");
+      mkdirSync(join(renamedApp, "Contents", "MacOS"), { recursive: true });
+      const renamedBin = join(renamedApp, "Contents", "MacOS", "Browser");
+      writeFileSync(renamedBin, "#!/bin/sh\n");
+      writeFileSync(join(renamedApp, "Contents", "Info.plist"), chromeBinaryPlist);
+      expect(isPersonalGoogleChromeBundle(renamedBin, "darwin")).toBe(true);
+
+      // Binary Info.plist with non-personal bundle id (com.brave.Browser) is allowed
+      const braveApp = join(dir, "CustomBrave.app");
+      mkdirSync(join(braveApp, "Contents", "MacOS"), { recursive: true });
+      const braveBin = join(braveApp, "Contents", "MacOS", "Brave");
+      writeFileSync(braveBin, "#!/bin/sh\n");
+      writeFileSync(join(braveApp, "Contents", "Info.plist"), braveBinaryPlist);
+      expect(isPersonalGoogleChromeBundle(braveBin, "darwin")).toBe(false);
+
+      // Corrupted/unparseable binary Info.plist fails closed (treated as unsafe personal bundle)
+      const corruptApp = join(dir, "Corrupt.app");
+      mkdirSync(join(corruptApp, "Contents", "MacOS"), { recursive: true });
+      const corruptBin = join(corruptApp, "Contents", "MacOS", "Browser");
+      writeFileSync(corruptBin, "#!/bin/sh\n");
+      writeFileSync(join(corruptApp, "Contents", "Info.plist"), Buffer.from("bplist00broken"));
+      expect(isPersonalGoogleChromeBundle(corruptBin, "darwin")).toBe(true);
     } finally {
       cleanup();
     }
