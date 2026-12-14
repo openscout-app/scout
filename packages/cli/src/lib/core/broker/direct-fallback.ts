@@ -1,28 +1,32 @@
 /**
  * Direct local harness fallback ("Never a Scout Failure").
  *
- * When a local ask targets a directly runnable local harness (e.g. `claude`,
- * `codex`, `athena`) in a local project directory and the local Scout broker is
- * transiently unavailable (ECONNREFUSED, timeout, HTTP 502/503/504, transient
- * `/v1/node`), Scout falls back transparently to running the exact local
- * harness CLI safely (preserving normal permission defaults, piping long briefs
- * via stdin to avoid argv limits) and returns an honest structured receipt with
- * `mode: "direct_fallback"` and `fallbackReason`.
+ * When a local ask targets a directly runnable local harness or launch profile
+ * (`claude`, `codex`, `grok`, `kimi`, `athena`, `opus`, `fable`) in a local
+ * project directory and Scout's broker/runtime fails for any non-security,
+ * non-caller-input reason (broker down, timeout, 500/502/503/504, malformed
+ * `/v1/node`, version skew, unexpected broker error), Scout transparently falls
+ * back to invoking the local harness CLI directly — preserving safe default
+ * permissions (never injecting bypass/yolo flags), piping long briefs cleanly
+ * via stdin or a cleaned-up temp file, and returning an honest structured
+ * receipt with `mode: "direct_fallback"` and `fallbackReason`.
  */
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { mkdir, writeFile } from "node:fs/promises";
-import { homedir } from "node:os";
+import { mkdir, rm, writeFile } from "node:fs/promises";
+import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
 import {
   formatBrokerErrorShortReason,
   formatTargetHarnessError,
-  isBrokerTransientFailure,
+  isCallerInputError,
+  isSecurityOrPolicyError,
+  isTargetHarnessError,
   type ScoutErrorOrigin,
 } from "./broker-capability.ts";
 
-export type DirectFallbackHarness = "claude" | "codex" | "athena";
+export type DirectFallbackHarness = "claude" | "codex" | "grok" | "kimi" | "athena";
 
 export interface DirectHarnessCommandSpec {
   readonly harness: DirectFallbackHarness;
@@ -89,6 +93,7 @@ export interface DirectHarnessFallbackResult {
 }
 
 const DEFAULT_FALLBACK_TIMEOUT_MS = 10 * 60 * 1000;
+const KIMI_INLINE_PROMPT_MAX_BYTES = 128 * 1024;
 
 export function isDirectFallbackDisabled(
   noDirectFallback?: boolean,
@@ -99,62 +104,112 @@ export function isDirectFallbackDisabled(
   return raw === "1" || raw === "true" || raw === "yes";
 }
 
+function normalizeDirectHarnessToken(value: string | undefined): DirectFallbackHarness | null {
+  const normalized = value?.trim().toLowerCase();
+  if (!normalized) return null;
+  if (normalized === "claude" || normalized === "claude-code" || normalized === "claude_code") {
+    return "claude";
+  }
+  if (normalized === "codex" || normalized === "codex-app-server" || normalized === "codex_app_server") {
+    return "codex";
+  }
+  if (normalized === "grok" || normalized === "grok-acp" || normalized === "grok_acp") {
+    return "grok";
+  }
+  if (normalized === "kimi" || normalized === "kimi-acp" || normalized === "kimi_acp" || normalized === "kimi-code") {
+    return "kimi";
+  }
+  if (normalized === "athena") {
+    return "athena";
+  }
+  return null;
+}
+
 /**
- * Resolve a directly runnable local harness from explicit harness, runtime
- * profile, model name, or `OPENSCOUT_DIRECT_FALLBACK_HARNESS`.
+ * Resolve a directly runnable local harness (and any profile-default model)
+ * from explicit harness, launch profile (`fable`, `opus`, `grok`, `kimi`,
+ * `codex`, `athena`), model name, or `OPENSCOUT_DIRECT_FALLBACK_HARNESS`.
  * Returns `null` when no directly runnable local harness can be inferred safely.
  */
+export function resolveDirectFallbackTarget(input: {
+  readonly harness?: string;
+  readonly model?: string;
+  readonly runtimeProfile?: string;
+  readonly env?: NodeJS.ProcessEnv;
+}): { readonly harness: DirectFallbackHarness; readonly model?: string } | null {
+  const explicitModel = input.model?.trim() || undefined;
+  const explicitHarness = normalizeDirectHarnessToken(input.harness);
+  if (explicitHarness) {
+    return { harness: explicitHarness, ...(explicitModel ? { model: explicitModel } : {}) };
+  }
+
+  const profile = input.runtimeProfile?.trim().toLowerCase();
+  if (profile === "fable") {
+    return { harness: "claude", model: explicitModel ?? "fable" };
+  }
+  if (profile === "opus") {
+    return { harness: "claude", model: explicitModel ?? "opus" };
+  }
+  if (profile === "claude") {
+    return { harness: "claude", ...(explicitModel ? { model: explicitModel } : {}) };
+  }
+  if (profile === "grok") {
+    return { harness: "grok", ...(explicitModel ? { model: explicitModel } : {}) };
+  }
+  if (profile === "kimi") {
+    return { harness: "kimi", ...(explicitModel ? { model: explicitModel } : {}) };
+  }
+  if (profile === "codex") {
+    return { harness: "codex", ...(explicitModel ? { model: explicitModel } : {}) };
+  }
+  if (profile === "athena") {
+    return { harness: "athena", ...(explicitModel ? { model: explicitModel } : {}) };
+  }
+
+  const modelLower = explicitModel?.toLowerCase();
+  if (modelLower) {
+    if (modelLower.startsWith("athena")) return { harness: "athena", model: explicitModel };
+    if (modelLower.startsWith("grok")) return { harness: "grok", model: explicitModel };
+    if (modelLower.startsWith("kimi") || modelLower.startsWith("moonshot")) return { harness: "kimi", model: explicitModel };
+    if (modelLower.startsWith("claude") || modelLower === "opus" || modelLower === "sonnet" || modelLower === "haiku" || modelLower === "fable") {
+      return { harness: "claude", model: explicitModel };
+    }
+    if (modelLower.startsWith("gpt-") || modelLower.startsWith("o1") || modelLower.startsWith("o3") || modelLower.startsWith("o4") || modelLower.includes("codex")) {
+      return { harness: "codex", model: explicitModel };
+    }
+  }
+
+  const envDefault = normalizeDirectHarnessToken(input.env?.OPENSCOUT_DIRECT_FALLBACK_HARNESS);
+  if (envDefault) {
+    return { harness: envDefault, ...(explicitModel ? { model: explicitModel } : {}) };
+  }
+
+  return null;
+}
+
 export function resolveDirectFallbackHarness(input: {
   readonly harness?: string;
   readonly model?: string;
   readonly runtimeProfile?: string;
   readonly env?: NodeJS.ProcessEnv;
 }): DirectFallbackHarness | null {
-  const normalizedHarness = input.harness?.trim().toLowerCase();
-  if (normalizedHarness === "claude" || normalizedHarness === "claude-code" || normalizedHarness === "claude_code") {
-    return "claude";
-  }
-  if (normalizedHarness === "codex" || normalizedHarness === "codex-app-server" || normalizedHarness === "codex_app_server") {
-    return "codex";
-  }
-  if (normalizedHarness === "athena") {
-    return "athena";
-  }
-
-  const profile = input.runtimeProfile?.trim().toLowerCase();
-  if (profile === "opus" || profile === "claude") {
-    return "claude";
-  }
-  if (profile === "codex") {
-    return "codex";
-  }
-  if (profile === "athena") {
-    return "athena";
-  }
-
-  const model = input.model?.trim().toLowerCase();
-  if (model) {
-    if (model.startsWith("athena")) return "athena";
-    if (model.startsWith("claude") || model === "opus" || model === "sonnet" || model === "haiku") {
-      return "claude";
-    }
-    if (model.startsWith("gpt-") || model.startsWith("o1") || model.startsWith("o3") || model.startsWith("o4") || model.includes("codex")) {
-      return "codex";
-    }
-  }
-
-  const envDefault = input.env?.OPENSCOUT_DIRECT_FALLBACK_HARNESS?.trim().toLowerCase();
-  if (envDefault === "claude" || envDefault === "codex" || envDefault === "athena") {
-    return envDefault;
-  }
-
-  return null;
+  return resolveDirectFallbackTarget(input)?.harness ?? null;
 }
 
 /**
- * Narrow, safe eligibility gate: ONLY triggers on transient broker failures for
- * local, non-FYI, non-cancel, non-remote, non-explicit-completion asks where a
- * concrete local `projectPath` and runnable local harness are known.
+ * Broad "always solve the user's problem" eligibility gate with strict
+ * fail-closed security & input guards:
+ *
+ * - BLOCKS on security/auth/policy/permission/trust/path-safety errors (401/403,
+ *   `permission_denied`, `trust_required`, `symlink`, `sandbox_violation`, etc.)
+ * - BLOCKS on caller-input errors (400/404/409/422, bad flags, invalid `promptFile`)
+ * - BLOCKS on target-harness errors (`errorOrigin === "target_harness"`)
+ * - BLOCKS on `--no-direct-fallback` / `OPENSCOUT_NO_DIRECT_FALLBACK=1`,
+ *   remote `--on <host>`, FYI, cancel, operator, channel, ref, continue, or
+ *   explicit completion asks
+ * - ALLOWS direct local CLI fallback on ANY other Scout/broker failure
+ *   (ECONNREFUSED, timeout, 500/502/503/504, malformed `/v1/node`,
+ *   `BrokerVersionSkewError`, unexpected broker/runtime error).
  */
 export function resolveDirectHarnessFallbackPlan(
   input: DirectHarnessFallbackEligibilityInput,
@@ -163,7 +218,14 @@ export function resolveDirectHarnessFallbackPlan(
   if (isDirectFallbackDisabled(input.noDirectFallback, env)) {
     return null;
   }
-  if (!isBrokerTransientFailure(input.error)) {
+  if (!input.error) {
+    return null;
+  }
+  if (
+    isSecurityOrPolicyError(input.error)
+    || isCallerInputError(input.error)
+    || isTargetHarnessError(input.error)
+  ) {
     return null;
   }
   if (input.host?.trim()) {
@@ -182,13 +244,13 @@ export function resolveDirectHarnessFallbackPlan(
     return null;
   }
 
-  const harness = resolveDirectFallbackHarness({
+  const target = resolveDirectFallbackTarget({
     harness: input.harness,
     model: input.model,
     runtimeProfile: input.runtimeProfile,
     env,
   });
-  if (!harness) {
+  if (!target) {
     return null;
   }
 
@@ -198,8 +260,8 @@ export function resolveDirectHarnessFallbackPlan(
   }
   const projectPath = resolve(rawDir);
   return {
-    harness,
-    ...(input.model?.trim() ? { model: input.model.trim() } : {}),
+    harness: target.harness,
+    ...(target.model ? { model: target.model } : {}),
     projectPath,
     fallbackReason: formatBrokerErrorShortReason(input.error),
   };
@@ -207,14 +269,15 @@ export function resolveDirectHarnessFallbackPlan(
 
 /**
  * Build a safe, non-interactive local CLI invocation that preserves normal
- * harness safety/permission defaults (NEVER injects bypass/yolo flags) and
- * streams the prompt over stdin so 200-line briefs never hit argv limits.
+ * harness safety/permission defaults (NEVER injects bypass/yolo/auto-approve
+ * flags) and feeds long briefs via stdin or a temporary prompt file.
  */
 export function buildDirectHarnessCommand(input: {
   readonly harness: DirectFallbackHarness;
   readonly prompt: string;
   readonly model?: string;
   readonly projectPath: string;
+  readonly promptFilePath?: string;
   readonly env?: NodeJS.ProcessEnv;
 }): DirectHarnessCommandSpec {
   const env = input.env ?? process.env;
@@ -245,6 +308,41 @@ export function buildDirectHarnessCommand(input: {
     args.push("-");
     return {
       harness: "codex",
+      command,
+      args,
+      cwd: input.projectPath,
+      stdinText: input.prompt,
+    };
+  }
+
+  if (input.harness === "grok") {
+    const command = env.OPENSCOUT_DIRECT_FALLBACK_GROK_BIN?.trim() || "grok";
+    const args = input.promptFilePath
+      ? ["--prompt-file", input.promptFilePath, "--output-format", "plain", "--cwd", input.projectPath]
+      : ["-p", "--output-format", "plain", "--cwd", input.projectPath];
+    if (model) {
+      args.push("--model", model);
+    }
+    return {
+      harness: "grok",
+      command,
+      args,
+      cwd: input.projectPath,
+      stdinText: input.promptFilePath ? "" : input.prompt,
+    };
+  }
+
+  if (input.harness === "kimi") {
+    const command = env.OPENSCOUT_DIRECT_FALLBACK_KIMI_BIN?.trim() || "kimi";
+    const promptArg = input.promptFilePath && Buffer.byteLength(input.prompt, "utf8") > KIMI_INLINE_PROMPT_MAX_BYTES
+      ? `Read and follow the complete instructions in ${input.promptFilePath}.`
+      : input.prompt;
+    const args = ["-p", promptArg, "--output-format", "text"];
+    if (model) {
+      args.push("--model", model);
+    }
+    return {
+      harness: "kimi",
       command,
       args,
       cwd: input.projectPath,
@@ -349,16 +447,37 @@ export async function executeDirectHarnessFallback(input: {
     process.stderr.write(`${warning}\n`);
   }
 
-  const spec = buildDirectHarnessCommand({
-    harness: input.plan.harness,
-    prompt: input.prompt,
-    model: input.plan.model,
-    projectPath: input.plan.projectPath,
-    env,
-  });
+  let tempPromptFilePath: string | undefined;
+  const needsTempPromptFile =
+    input.plan.harness === "grok"
+    || (input.plan.harness === "kimi" && Buffer.byteLength(input.prompt, "utf8") > KIMI_INLINE_PROMPT_MAX_BYTES);
+  if (needsTempPromptFile) {
+    const tmpDir = join(tmpdir(), `openscout-direct-fallback-${randomUUID().slice(0, 8)}`);
+    await mkdir(tmpDir, { recursive: true });
+    tempPromptFilePath = join(tmpDir, "prompt.md");
+    await writeFile(tempPromptFilePath, input.prompt, "utf8");
+  }
 
-  const runner = input.runner ?? ((cmd) => runDirectHarnessCommand(cmd, { env }));
-  const output = await runner(spec);
+  let spec: DirectHarnessCommandSpec;
+  let output: DirectHarnessRunOutput;
+  try {
+    spec = buildDirectHarnessCommand({
+      harness: input.plan.harness,
+      prompt: input.prompt,
+      model: input.plan.model,
+      projectPath: input.plan.projectPath,
+      promptFilePath: tempPromptFilePath,
+      env,
+    });
+
+    const runner = input.runner ?? ((cmd) => runDirectHarnessCommand(cmd, { env }));
+    output = await runner(spec);
+  } finally {
+    if (tempPromptFilePath) {
+      await rm(join(tempPromptFilePath, ".."), { recursive: true, force: true }).catch(() => {});
+    }
+  }
+
   const reply = output.stdout.trim();
   const ok = output.exitCode === 0;
 

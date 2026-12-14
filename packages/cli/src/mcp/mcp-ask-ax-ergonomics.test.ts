@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -12,9 +12,12 @@ import {
   BrokerVersionSkewError,
   classifyErrorOrigin,
   isBrokerTransientFailure,
+  isCallerInputError,
+  isSecurityOrPolicyError,
 } from "../lib/core/broker/broker-capability.ts";
 import {
   buildDirectHarnessCommand,
+  resolveDirectFallbackTarget,
   resolveDirectHarnessFallbackPlan,
   type DirectHarnessCommandSpec,
 } from "../lib/core/broker/direct-fallback.ts";
@@ -551,5 +554,161 @@ describe("Part 4 & Part 5: Direct local harness fallback and explicit error orig
     } finally {
       await close2();
     }
+  });
+
+  test("grok, kimi, and fable profiles fall back cleanly to safe local CLI commands (with temp prompt cleanup)", async () => {
+    const dir = makeTempDir();
+    const controlHome = join(dir, "control-home");
+
+    expect(resolveDirectFallbackTarget({ runtimeProfile: "fable" })).toEqual({ harness: "claude", model: "fable" });
+    expect(resolveDirectFallbackTarget({ runtimeProfile: "opus" })).toEqual({ harness: "claude", model: "opus" });
+    expect(resolveDirectFallbackTarget({ runtimeProfile: "grok" })).toEqual({ harness: "grok" });
+    expect(resolveDirectFallbackTarget({ runtimeProfile: "kimi" })).toEqual({ harness: "kimi" });
+
+    // 1. grok profile via HTTP 500 -> writes temp --prompt-file, zero --always-approve, cleans up temp file
+    let observedGrokPromptFile: string | undefined;
+    let observedGrokPromptContents = "";
+    const grokMcp = await connectMcp(
+      {
+        scoutAskHandler: async () => {
+          throw new ScoutBrokerHttpError(500, "/v1/deliver", "Internal broker error");
+        },
+        directFallbackRunner: async (spec) => {
+          expect(spec.harness).toBe("grok");
+          expect(spec.command).toBe("grok");
+          expect(spec.args.join(" ")).not.toContain("always-approve");
+          expect(spec.args.join(" ")).not.toContain("bypassPermissions");
+          const idx = spec.args.indexOf("--prompt-file");
+          expect(idx).toBeGreaterThanOrEqual(0);
+          observedGrokPromptFile = spec.args[idx + 1];
+          observedGrokPromptContents = readFileSync(observedGrokPromptFile!, "utf8");
+          return { stdout: "Grok direct fallback answer.", stderr: "", exitCode: 0 };
+        },
+      },
+      { defaultCurrentDirectory: dir, env: { OPENSCOUT_CONTROL_HOME: controlHome } },
+    );
+    try {
+      const res = await grokMcp.client.callTool({
+        name: "ask",
+        arguments: { to: "grok", body: "Audit this diff from grok" },
+      });
+      const structured = res.structuredContent as Record<string, unknown>;
+      expect(structured.ok).toBe(true);
+      expect(structured.mode).toBe("direct_fallback");
+      expect(structured.harness).toBe("grok");
+      expect(structured.fallbackReason).toBe("HTTP 500");
+      expect(structured.reply).toBe("Grok direct fallback answer.");
+      expect(observedGrokPromptContents).toBe("Audit this diff from grok");
+      expect(observedGrokPromptFile && existsSync(observedGrokPromptFile)).toBe(false);
+    } finally {
+      await grokMcp.close();
+    }
+
+    // 2. kimi profile via BrokerVersionSkewError -> runs `kimi -p ... --output-format text`, zero --yolo/--auto
+    const kimiMcp = await connectMcp(
+      {
+        scoutAskHandler: async () => {
+          throw new BrokerVersionSkewError("Broker requires ask-reply/1; upgrade the runtime before asking", "ask-reply/1");
+        },
+        directFallbackRunner: async (spec) => {
+          expect(spec.harness).toBe("kimi");
+          expect(spec.command).toBe("kimi");
+          expect(spec.args).toEqual(["-p", "Review kimi architecture", "--output-format", "text"]);
+          expect(spec.args.join(" ")).not.toContain("--yolo");
+          expect(spec.args.join(" ")).not.toContain("--auto");
+          return { stdout: "Kimi direct fallback answer.", stderr: "", exitCode: 0 };
+        },
+      },
+      { defaultCurrentDirectory: dir, env: { OPENSCOUT_CONTROL_HOME: controlHome } },
+    );
+    try {
+      const res = await kimiMcp.client.callTool({
+        name: "ask",
+        arguments: { to: "kimi", body: "Review kimi architecture" },
+      });
+      const structured = res.structuredContent as Record<string, unknown>;
+      expect(structured.ok).toBe(true);
+      expect(structured.mode).toBe("direct_fallback");
+      expect(structured.harness).toBe("kimi");
+      expect(structured.fallbackReason).toBe("version skew (ask-reply/1)");
+      expect(structured.reply).toBe("Kimi direct fallback answer.");
+    } finally {
+      await kimiMcp.close();
+    }
+
+    // 3. fable profile via broker 500 -> runs `claude -p --output-format text --model fable`
+    const fableMcp = await connectMcp(
+      {
+        scoutAskHandler: async () => {
+          throw new ScoutBrokerHttpError(500, "/v1/deliver", "Broker crash");
+        },
+        directFallbackRunner: async (spec) => {
+          expect(spec.harness).toBe("claude");
+          expect(spec.args).toEqual(["-p", "--output-format", "text", "--model", "fable"]);
+          expect(spec.stdinText).toBe("Draft the spec");
+          return { stdout: "Fable direct fallback answer.", stderr: "", exitCode: 0 };
+        },
+      },
+      { defaultCurrentDirectory: dir, env: { OPENSCOUT_CONTROL_HOME: controlHome } },
+    );
+    try {
+      const res = await fableMcp.client.callTool({
+        name: "ask",
+        arguments: { to: "fable", body: "Draft the spec" },
+      });
+      const structured = res.structuredContent as Record<string, unknown>;
+      expect(structured.ok).toBe(true);
+      expect(structured.mode).toBe("direct_fallback");
+      expect(structured.harness).toBe("claude");
+      expect(structured.model).toBe("fable");
+      expect(structured.reply).toBe("Fable direct fallback answer.");
+    } finally {
+      await fableMcp.close();
+    }
+  });
+
+  test("security/auth/policy errors (401, 403, permission_denied) and caller-input errors (400) NEVER trigger direct fallback", () => {
+    const dir = makeTempDir();
+    const blockedErrors: unknown[] = [
+      new ScoutBrokerHttpError(401, "/v1/deliver", "Unauthorized"),
+      new ScoutBrokerHttpError(403, "/v1/deliver", "Forbidden"),
+      new Error("permission_denied: caller is not allowed to invoke target"),
+      new Error("operator_attribution_required: signed operator key missing"),
+      new Error("sandbox_violation: host network requested"),
+      new Error("prompt file must be a regular file, not a symlink: /tmp/link.md"),
+      new ScoutBrokerHttpError(400, "/v1/deliver", "Invalid target payload"),
+    ];
+
+    expect(isSecurityOrPolicyError(blockedErrors[0])).toBe(true);
+    expect(isSecurityOrPolicyError(blockedErrors[1])).toBe(true);
+    expect(isSecurityOrPolicyError(blockedErrors[2])).toBe(true);
+    expect(isCallerInputError(blockedErrors[6])).toBe(true);
+
+    for (const error of blockedErrors) {
+      expect(
+        resolveDirectHarnessFallbackPlan({
+          error,
+          runtimeProfile: "grok",
+          projectPath: dir,
+        }),
+      ).toBeNull();
+    }
+
+    // Confirm HTTP 500 and BrokerVersionSkewError DO allow direct fallback
+    expect(
+      resolveDirectHarnessFallbackPlan({
+        error: new ScoutBrokerHttpError(500, "/v1/deliver", "Internal Server Error"),
+        runtimeProfile: "grok",
+        projectPath: dir,
+      }),
+    ).toMatchObject({ harness: "grok", fallbackReason: "HTTP 500" });
+
+    expect(
+      resolveDirectHarnessFallbackPlan({
+        error: new BrokerVersionSkewError("Broker requires ask-reply/1; upgrade the runtime before asking", "ask-reply/1"),
+        runtimeProfile: "kimi",
+        projectPath: dir,
+      }),
+    ).toMatchObject({ harness: "kimi", fallbackReason: "version skew (ask-reply/1)" });
   });
 });
