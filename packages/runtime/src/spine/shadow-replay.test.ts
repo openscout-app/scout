@@ -1,0 +1,448 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
+import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { BrokerJournalEntry } from "../broker-journal.js";
+import { encodeJournalEntries, encodeJournalGeneration } from "../broker-journal-framing.js";
+import { openRuntimeSqliteDatabase } from "../sqlite-adapter.js";
+import {
+  applyEntriesToLegacyState,
+  createEmptyLegacyReplayState,
+  formatReplayScorecard,
+  openSpineKernel,
+  runSpineReplay,
+  SPINE_INLINE_BODY_LIMIT_BYTES,
+  verifyShadowEquivalence,
+} from "./index.js";
+
+const tempDirs: string[] = [];
+
+function makeTempDir(prefix: string): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop()!;
+    try { rmSync(dir, { recursive: true, force: true }); } catch {}
+  }
+});
+
+function buildFixtureEntries(): BrokerJournalEntry[] {
+  const largeBody = "B".repeat(SPINE_INLINE_BODY_LIMIT_BYTES + 2048);
+  return [
+    {
+      kind: "node.upsert",
+      node: {
+        id: "node_alpha",
+        meshId: "mesh_1",
+        name: "Alpha Host",
+        advertiseScope: "local",
+      },
+    },
+    {
+      kind: "actor.upsert",
+      actor: {
+        id: "actor_op",
+        kind: "person",
+        displayName: "Operator",
+        handle: "operator",
+        createdAt: 1000,
+      },
+    },
+    {
+      kind: "agent.upsert",
+      agent: {
+        id: "agent_builder",
+        kind: "agent",
+        definitionId: "def_builder",
+        displayName: "Builder",
+        handle: "builder",
+        agentClass: "builder",
+        capabilities: ["chat", "invoke", "execute"],
+        wakePolicy: "on_demand",
+        homeNodeId: "node_alpha",
+        authorityNodeId: "node_alpha",
+        advertiseScope: "local",
+        createdAt: 1100,
+      },
+    },
+    {
+      kind: "agent.upsert",
+      agent: {
+        id: "agent_temp",
+        kind: "agent",
+        definitionId: "def_temp",
+        displayName: "Temp Agent",
+        agentClass: "general",
+        capabilities: ["chat"],
+        wakePolicy: "manual",
+        homeNodeId: "node_alpha",
+        authorityNodeId: "node_alpha",
+        advertiseScope: "local",
+        createdAt: 1150,
+      },
+    },
+    {
+      kind: "agent.endpoint.upsert",
+      endpoint: {
+        id: "ep_builder_live",
+        agentId: "agent_builder",
+        nodeId: "node_alpha",
+        harness: "native",
+        transport: "local_socket",
+        state: "active",
+        metadata: { leaseUntil: 9_999_999_999_999 },
+      },
+    },
+    {
+      kind: "agent.endpoint.upsert",
+      endpoint: {
+        id: "ep_builder_expired",
+        agentId: "agent_builder",
+        nodeId: "node_alpha",
+        harness: "native",
+        transport: "local_socket",
+        state: "offline",
+        metadata: { leaseUntil: 100 },
+      },
+    },
+    {
+      kind: "agent.endpoint.upsert",
+      endpoint: {
+        id: "ep_temp_1",
+        agentId: "agent_temp",
+        nodeId: "node_alpha",
+        harness: "native",
+        transport: "local_socket",
+        state: "offline",
+      },
+    },
+    // Deleting agent_temp must cascade-delete ep_temp_1 and match legacy snapshot exactly.
+    {
+      kind: "agent.delete",
+      agentId: "agent_temp",
+    },
+    {
+      kind: "actor.delete",
+      actorId: "agent_temp",
+    },
+    {
+      kind: "conversation.upsert",
+      conversation: {
+        id: "conv_main",
+        kind: "direct",
+        title: "Operator <> Builder",
+        visibility: "private",
+        shareMode: "local",
+        authorityNodeId: "node_alpha",
+        participantIds: ["actor_op", "agent_builder"],
+        createdAt: 1200,
+      },
+    },
+    {
+      kind: "message.record",
+      message: {
+        id: "msg_1",
+        conversationId: "conv_main",
+        actorId: "actor_op",
+        originNodeId: "node_alpha",
+        class: "agent",
+        body: "Please run verification.",
+        visibility: "private",
+        policy: "durable",
+        createdAt: 1300,
+      },
+    },
+    {
+      kind: "message.record",
+      message: {
+        id: "msg_large_blob",
+        conversationId: "conv_main",
+        actorId: "agent_builder",
+        originNodeId: "node_alpha",
+        class: "agent",
+        body: largeBody,
+        visibility: "private",
+        policy: "durable",
+        createdAt: 1400,
+      },
+    },
+    {
+      kind: "conversation.read_cursor.upsert",
+      cursor: {
+        conversationId: "conv_main",
+        actorId: "actor_op",
+        lastReadMessageId: "msg_large_blob",
+        lastReadSeq: 2,
+        lastReadAt: 1450,
+        updatedAt: 1450,
+      },
+    },
+    {
+      kind: "invocation.record",
+      invocation: {
+        id: "inv_1",
+        origin: { source: "verified" },
+        requesterId: "actor_op",
+        requesterNodeId: "node_alpha",
+        targetAgentId: "agent_builder",
+        action: "execute",
+        task: "Run suite",
+        conversationId: "conv_main",
+        messageId: "msg_1",
+        ensureAwake: true,
+        stream: true,
+        createdAt: 1310,
+      },
+    },
+    {
+      kind: "flight.record",
+      flight: {
+        id: "flt_1",
+        invocationId: "inv_1",
+        requesterId: "actor_op",
+        targetAgentId: "agent_builder",
+        state: "running",
+        startedAt: 1320,
+      },
+    },
+    {
+      kind: "flight.record",
+      flight: {
+        id: "flt_1",
+        invocationId: "inv_1",
+        requesterId: "actor_op",
+        targetAgentId: "agent_builder",
+        state: "completed",
+        summary: "All green",
+        startedAt: 1320,
+        completedAt: 1500,
+      },
+    },
+    {
+      kind: "deliveries.record",
+      deliveries: [
+        {
+          id: "del_1",
+          messageId: "msg_1",
+          invocationId: "inv_1",
+          targetId: "agent_builder",
+          targetKind: "agent",
+          transport: "local_socket",
+          reason: "invocation",
+          policy: "durable",
+          status: "queued",
+        },
+      ],
+    },
+    {
+      kind: "delivery.status.update",
+      deliveryId: "del_1",
+      status: "delivered",
+      metadata: { leaseGeneration: 1 },
+    },
+  ];
+}
+
+describe("Spine Shadow Mirror & Real-History Replay CLI", () => {
+  test("mirrors legacy journal batches into Spine with 100% record-level hash equivalence (0 divergences)", () => {
+    const dir = makeTempDir("scout-spine-shadow-");
+    const kernel = openSpineKernel({ dbPath: join(dir, "spine.sqlite"), nodeId: "node_alpha" });
+
+    try {
+      const mirror = kernel.createShadowMirror();
+      const legacy = createEmptyLegacyReplayState();
+      const entries = buildFixtureEntries();
+
+      applyEntriesToLegacyState(legacy, entries);
+      mirror.notifyCommitted(entries);
+
+      const stats = mirror.getStats();
+      expect(stats.errorCount).toBe(0);
+      expect(stats.mirroredBatches).toBe(1);
+      expect(stats.mirroredEntries).toBe(entries.length);
+
+      const report = verifyShadowEquivalence(legacy, kernel.reader);
+      expect(report.ok).toBe(true);
+      expect(report.divergences).toEqual([]);
+      expect(report.counts.nodes!.matched).toBe(1);
+      expect(report.counts.actors!.matched).toBe(2);
+      expect(report.counts.endpoints!.matched).toBe(2);
+      expect(report.counts.conversations!.matched).toBe(1);
+      expect(report.counts.members!.matched).toBe(1);
+      expect(report.counts.messages!.matched).toBe(2);
+      expect(report.counts.invocations!.matched).toBe(1);
+      expect(report.counts.flights!.matched).toBe(1);
+      expect(report.counts.deliveries!.matched).toBe(1);
+
+      // Tamper one legacy record and confirm the verifier reports exact divergence.
+      legacy.snapshot.nodes.node_alpha = { ...legacy.snapshot.nodes.node_alpha!, name: "Tampered Host" };
+      const tamperedReport = verifyShadowEquivalence(legacy, kernel.reader);
+      expect(tamperedReport.ok).toBe(false);
+      expect(tamperedReport.divergences).toHaveLength(1);
+      expect(tamperedReport.divergences[0]!.collection).toBe("nodes");
+      expect(tamperedReport.divergences[0]!.kind).toBe("hash_mismatch");
+
+      // Restore node and tamper ONLY Spine's reader-visible actor displayName (leaving _legacyActor untouched).
+      legacy.snapshot.nodes.node_alpha = { ...legacy.snapshot.nodes.node_alpha!, name: "Alpha Host" };
+      const actorRow = kernel.reader.get("actor", "actor_op").record!;
+      kernel.writer.db.query("UPDATE actor SET display_name = 'Drift Name', data_json = ?1 WHERE id = 'actor_op'")
+        .run(JSON.stringify({ ...actorRow, displayName: "Drift Name" }));
+      const actorDrift = verifyShadowEquivalence(legacy, kernel.reader);
+      expect(actorDrift.ok).toBe(false);
+      expect(actorDrift.divergences.some((d) => d.collection === "actors" && d.id === "actor_op" && d.kind === "hash_mismatch")).toBe(true);
+    } finally {
+      kernel.close();
+    }
+  });
+
+  test("runSpineReplay replays framed journal + read-only legacy DB and produces passing scorecard", async () => {
+    const dir = makeTempDir("scout-spine-replay-fixture-");
+    const journalPath = join(dir, "legacy-journal.jsonl");
+    const legacyDbPath = join(dir, "legacy.sqlite");
+    const outDir = join(dir, "replay-out");
+
+    const entries = buildFixtureEntries();
+    // Write a realistic framed journal: generation header + batch frame + singletons + history.rotate.
+    const lines = [
+      encodeJournalGeneration(),
+      encodeJournalEntries(entries.slice(0, 6)),
+      encodeJournalEntries(entries.slice(6)),
+      encodeJournalEntries([{
+        kind: "history.rotate",
+        cutoff: 1350,
+        rotatedAt: 2000,
+        evicted: {
+          messageIds: ["msg_1"],
+          invocationIds: [],
+          flightIds: [],
+          deliveryIds: [],
+          collaborationEventIds: [],
+        },
+      }]),
+    ];
+    writeFileSync(journalPath, lines.join(""), "utf8");
+
+    // Create a checkpointed WAL-mode legacy SQLite DB with NO -wal/-shm sidecars on disk and verify
+    // replay inspects it cleanly without SQLITE_CANTOPEN and leaves source bit-for-bit untouched.
+    const legacyDb = openRuntimeSqliteDatabase(legacyDbPath, { create: true });
+    legacyDb.exec("PRAGMA journal_mode = WAL; CREATE TABLE legacy_meta (id INTEGER PRIMARY KEY); INSERT INTO legacy_meta VALUES (1); PRAGMA wal_checkpoint(TRUNCATE);");
+    legacyDb.close?.();
+    for (const suffix of ["-wal", "-shm"]) {
+      if (existsSync(`${legacyDbPath}${suffix}`)) unlinkSync(`${legacyDbPath}${suffix}`);
+    }
+    expect(existsSync(`${legacyDbPath}-wal`)).toBe(false);
+    expect(existsSync(`${legacyDbPath}-shm`)).toBe(false);
+    const shaFile = (p: string) => createHash("sha256").update(readFileSync(p)).digest("hex");
+    const beforeStat = statSync(legacyDbPath);
+    const beforeHash = shaFile(legacyDbPath);
+
+    const scorecard = await runSpineReplay({
+      journalPath,
+      legacyDbPath,
+      outDir,
+      now: 5000,
+      benchmarkIterations: 15,
+      keepOutDir: true,
+    });
+
+    const afterStat = statSync(legacyDbPath);
+    expect(afterStat.size).toBe(beforeStat.size);
+    expect(afterStat.mtimeMs).toBe(beforeStat.mtimeMs);
+    expect(shaFile(legacyDbPath)).toBe(beforeHash);
+    expect(existsSync(`${legacyDbPath}-wal`)).toBe(false);
+    expect(existsSync(`${legacyDbPath}-shm`)).toBe(false);
+
+    expect(scorecard.verification.ok).toBe(true);
+    expect(scorecard.verification.divergences).toEqual([]);
+    expect(scorecard.verification.counts.messages!.retainedHistorical).toBe(1);
+    expect(scorecard.explainAudit.passed).toBe(true);
+    expect(scorecard.explainAudit.violationsCount).toBe(0);
+    // Exhaustive live SQL audit inventory: head + changes + point reads + writer queries + page 1 & before page 2 lists.
+    expect(scorecard.explainAudit.checks.length).toBeGreaterThanOrEqual(120);
+    expect(scorecard.endpointGcDryRun.totalEndpoints).toBe(2);
+    expect(scorecard.endpointGcDryRun.expiredLeases).toBe(1);
+    expect(scorecard.diskBytes.spineBlobsBytes).toBeGreaterThan(SPINE_INLINE_BODY_LIMIT_BYTES);
+    expect(scorecard.hottestConversationId).toBe("conv_main");
+
+    const formatted = formatReplayScorecard(scorecard);
+    expect(formatted).toContain("Legacy vs Spine Replay Scorecard");
+    expect(formatted).toContain("Hash verification: PASS");
+    expect(formatted).toContain("EXPLAIN QUERY PLAN audit: PASS");
+  });
+
+  test("runSpineReplay rejects source/out collisions and fails verification on malformed or empty-verified journals", async () => {
+    const dir = makeTempDir("scout-spine-replay-guards-");
+    const journalPath = join(dir, "journal.jsonl");
+    const legacyDbPath = join(dir, "spine.sqlite");
+
+    writeFileSync(journalPath, "{\"bad json\n", "utf8");
+    const legacyDb = openRuntimeSqliteDatabase(legacyDbPath, { create: true });
+    legacyDb.exec("CREATE TABLE t (id INTEGER PRIMARY KEY);");
+    legacyDb.close?.();
+
+    // 1. Source colliding with --out is refused before opening any writer.
+    await expect(runSpineReplay({ legacyDbPath, outDir: dir })).rejects.toThrow(/collides|resides inside/i);
+    await expect(runSpineReplay({ journalPath, outDir: dir })).rejects.toThrow(/collides|resides inside/i);
+
+    // 1b. Hard-linked legacy DB at outDir/spine.sqlite AND existing outDir/spine.sqlite are refused!
+    const hardlinkOut = join(dir, "out-hardlink");
+    mkdirSync(hardlinkOut, { recursive: true });
+    linkSync(legacyDbPath, join(hardlinkOut, "spine.sqlite"));
+    await expect(runSpineReplay({ legacyDbPath, outDir: hardlinkOut })).rejects.toThrow(/hard link|overwrite/i);
+
+    const existingOut = join(dir, "out-existing");
+    mkdirSync(existingOut, { recursive: true });
+    writeFileSync(join(existingOut, "spine.sqlite"), "preexisting", "utf8");
+    await expect(runSpineReplay({ journalPath, outDir: existingOut })).rejects.toThrow(/overwrite existing/i);
+
+    // 1c. Dangling symlinks at spine.sqlite-wal or blobs are caught by lstatSync (never clobbered).
+    const danglingWalOut = join(dir, "out-dangling-wal");
+    mkdirSync(danglingWalOut, { recursive: true });
+    symlinkSync(join(dir, "nonexistent-legacy-wal"), join(danglingWalOut, "spine.sqlite-wal"));
+    await expect(runSpineReplay({ journalPath, outDir: danglingWalOut })).rejects.toThrow(/symlink|overwrite/i);
+
+    const danglingBlobsOut = join(dir, "out-dangling-blobs");
+    mkdirSync(danglingBlobsOut, { recursive: true });
+    symlinkSync(join(dir, "nonexistent-blobs-target"), join(danglingBlobsOut, "blobs"));
+    await expect(runSpineReplay({ journalPath, outDir: danglingBlobsOut })).rejects.toThrow(/symlink|overwrite/i);
+
+    // 2. Malformed journal line forces verification.ok === false.
+    const badCard = await runSpineReplay({
+      journalPath,
+      outDir: join(dir, "out-malformed"),
+      benchmarkIterations: 5,
+    });
+    expect(badCard.malformedLinesSkipped).toBe(1);
+    expect(badCard.verification.ok).toBe(false);
+
+    // 3. Non-empty journal with only generation header (0 verified records) forces verification.ok === false.
+    const headerOnlyJournal = join(dir, "header-only.jsonl");
+    writeFileSync(headerOnlyJournal, encodeJournalGeneration(), "utf8");
+    const emptyCard = await runSpineReplay({
+      journalPath: headerOnlyJournal,
+      outDir: join(dir, "out-empty"),
+      benchmarkIterations: 5,
+    });
+    expect(emptyCard.verification.matched).toBe(0);
+    expect(emptyCard.verification.ok).toBe(false);
+
+    // 4. Legacy DB-only replay (no journal) fails verification rather than returning vacuous ok=true, matched=0.
+    const populatedLegacyDb = join(dir, "populated-legacy.sqlite");
+    const popDb = openRuntimeSqliteDatabase(populatedLegacyDb, { create: true });
+    popDb.exec("CREATE TABLE legacy_rows (id INTEGER PRIMARY KEY); INSERT INTO legacy_rows VALUES (1);");
+    popDb.close?.();
+    const dbOnlyCard = await runSpineReplay({
+      legacyDbPath: populatedLegacyDb,
+      outDir: join(dir, "out-db-only"),
+      benchmarkIterations: 5,
+    });
+    expect(dbOnlyCard.verification.matched).toBe(0);
+    expect(dbOnlyCard.verification.ok).toBe(false);
+    expect(dbOnlyCard.verification.divergences.some((d) => d.id === "no_verified_records")).toBe(true);
+  });
+});

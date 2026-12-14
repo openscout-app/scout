@@ -1,0 +1,1406 @@
+import { createHash } from "node:crypto";
+import {
+  projectFlightRecord,
+  type AgentDefinition,
+  type AgentEndpoint,
+  type ConversationDefinition,
+  type ConversationReadCursor,
+  type DeliveryIntent,
+  type FlightRecord,
+  type InvocationRequest,
+  type MessageRecord,
+  type NodeDefinition,
+} from "@openscout/protocol";
+import type { BrokerCommittedEntryPublisher } from "../broker-durable-store.js";
+import type { BrokerJournalEntry } from "../broker-journal.js";
+import {
+  createRuntimeRegistrySnapshot,
+  type RuntimeActorIdentity,
+  type RuntimeRegistrySnapshot,
+} from "../registry.js";
+import type { SpineReaderPool } from "./reader.js";
+import {
+  memberCompositeId,
+  type SpineActorRecord,
+  type SpineBlobRef,
+  type SpineCollection,
+  type SpineCommand,
+  type SpineConversationRecord,
+  type SpineDeliveryRecord,
+  type SpineEndpointRecord,
+  type SpineFlightRecord,
+  type SpineInvocationRecord,
+  type SpineMemberRecord,
+  type SpineMessageRecord,
+  type SpineNodeRecord,
+  type SpineRecordObject,
+} from "./types.js";
+import { validateSpineCommand, type SpineWriter } from "./writer.js";
+
+export type SpineShadowStats = {
+  mirroredBatches: number;
+  mirroredEntries: number;
+  ignoredEntries: number;
+  errorCount: number;
+  lastSeq: number;
+  lastError: string | null;
+};
+
+export type LegacyShadowState = {
+  snapshot: RuntimeRegistrySnapshot;
+  deliveries?: ReadonlyMap<string, DeliveryIntent> | Record<string, DeliveryIntent>;
+};
+
+export type ShadowDivergenceKind = "missing_in_spine" | "extra_in_spine" | "hash_mismatch";
+
+export type ShadowDivergence = {
+  collection: string;
+  id: string;
+  kind: ShadowDivergenceKind;
+  legacyHash?: string;
+  spineHash?: string;
+  legacyRecord?: unknown;
+  spineRecord?: unknown;
+};
+
+export type ShadowCollectionSummary = {
+  legacy: number;
+  spine: number;
+  matched: number;
+  diverged: number;
+  retainedHistorical?: number;
+};
+
+export type ShadowVerificationReport = {
+  ok: boolean;
+  matched: number;
+  divergences: ShadowDivergence[];
+  counts: Record<string, ShadowCollectionSummary>;
+};
+
+export type VerifyShadowOptions = {
+  /** Maximum mismatch record samples retained in `divergences` (default 100). */
+  maxDivergenceSamples?: number;
+  /** Optional IDs evicted from legacy RAM by history.rotate but intentionally retained in Spine. */
+  retainedHistoricalIds?: Partial<Record<SpineCollection, ReadonlySet<string>>>;
+};
+
+/**
+ * Deterministic deep-sorted canonical JSON stringifier (strips undefined object properties).
+ */
+export function canonicalJson(value: unknown): string {
+  if (value === null || typeof value !== "object") {
+    return JSON.stringify(value);
+  }
+  if (Array.isArray(value)) {
+    return `[${value.map((item) => (item === undefined ? "null" : canonicalJson(item))).join(",")}]`;
+  }
+  const record = value as Record<string, unknown>;
+  const keys = Object.keys(record).filter((k) => record[k] !== undefined).sort();
+  return `{${keys.map((k) => `${JSON.stringify(k)}:${canonicalJson(record[k])}`).join(",")}}`;
+}
+
+export function canonicalRecordHash(value: unknown): string {
+  return createHash("sha256").update(canonicalJson(value), "utf8").digest("hex");
+}
+
+function mergeMetadata(
+  current: Record<string, unknown> | undefined,
+  patch: Record<string, unknown> | undefined,
+): Record<string, unknown> | undefined {
+  if (!patch) return current;
+  return { ...(current ?? {}), ...patch };
+}
+
+function extractLeaseUntil(endpoint: AgentEndpoint): number | null {
+  const meta = endpoint.metadata as Record<string, unknown> | undefined;
+  const raw = meta?.leaseUntil ?? meta?.expiresAt;
+  return typeof raw === "number" && Number.isFinite(raw) ? raw : null;
+}
+
+function extractEndpointCapabilities(endpoint: AgentEndpoint): string[] {
+  const meta = endpoint.metadata as Record<string, unknown> | undefined;
+  if (Array.isArray(meta?.capabilities)) {
+    return meta.capabilities.filter((c): c is string => typeof c === "string");
+  }
+  return [];
+}
+
+function projectExpectedActorFields(
+  actor: RuntimeActorIdentity | undefined,
+  agent: AgentDefinition | undefined,
+): Record<string, unknown> {
+  const id = (agent ?? actor)!.id;
+  const kind = (actor ?? agent)!.kind;
+  const displayName = (actor ?? agent)!.displayName;
+  const handle = actor?.handle ?? agent?.handle ?? null;
+  const createdAt = actor?.createdAt ?? (agent as (AgentDefinition & { createdAt?: number }) | undefined)?.createdAt ?? null;
+  return {
+    id,
+    kind,
+    displayName,
+    handle,
+    createdAt,
+    agentClass: agent?.agentClass ?? null,
+    authorityNodeId: agent?.authorityNodeId ?? null,
+    ownerId: agent?.ownerId ?? null,
+    homeNodeId: agent?.homeNodeId ?? null,
+    definitionId: agent?.definitionId ?? null,
+    capabilities: agent?.capabilities ?? null,
+    wakePolicy: agent?.wakePolicy ?? null,
+    advertiseScope: agent?.advertiseScope ?? null,
+    labels: actor?.labels ?? agent?.labels ?? null,
+    metadata: actor?.metadata ?? agent?.metadata ?? null,
+  };
+}
+
+function projectSpineActorFields(row: SpineRecordObject): Record<string, unknown> {
+  return {
+    id: row.id ?? null,
+    kind: row.kind ?? null,
+    displayName: row.displayName ?? null,
+    handle: row.handle ?? null,
+    createdAt: row.createdAt ?? null,
+    agentClass: row.agentClass ?? null,
+    authorityNodeId: row.authorityNodeId ?? null,
+    ownerId: row.ownerId ?? null,
+    homeNodeId: row.homeNodeId ?? null,
+    definitionId: row.definitionId ?? null,
+    capabilities: row.capabilities ?? null,
+    wakePolicy: row.wakePolicy ?? null,
+    advertiseScope: row.advertiseScope ?? null,
+    labels: row.labels ?? null,
+    metadata: row.metadata ?? null,
+  };
+}
+
+function buildUnifiedActorRecord(
+  actor: RuntimeActorIdentity | undefined,
+  agent: AgentDefinition | undefined,
+): SpineActorRecord {
+  const projected = projectExpectedActorFields(actor, agent);
+  const base: SpineActorRecord = {
+    id: projected.id as string,
+    kind: projected.kind as string,
+    displayName: projected.displayName as string,
+    ...(projected.handle !== null ? { handle: projected.handle as string } : {}),
+    ...(projected.createdAt !== null ? { createdAt: projected.createdAt as number } : {}),
+    ...(projected.agentClass !== null ? { agentClass: projected.agentClass as string } : {}),
+    ...(projected.authorityNodeId !== null ? { authorityNodeId: projected.authorityNodeId as string } : {}),
+    ...(projected.ownerId !== null ? { ownerId: projected.ownerId as string } : {}),
+    ...(projected.homeNodeId !== null ? { homeNodeId: projected.homeNodeId as string } : {}),
+    ...(projected.definitionId !== null ? { definitionId: projected.definitionId } : {}),
+    ...(projected.capabilities !== null ? { capabilities: projected.capabilities } : {}),
+    ...(projected.wakePolicy !== null ? { wakePolicy: projected.wakePolicy } : {}),
+    ...(projected.advertiseScope !== null ? { advertiseScope: projected.advertiseScope } : {}),
+    ...(projected.labels !== null ? { labels: projected.labels } : {}),
+    ...(projected.metadata !== null ? { metadata: projected.metadata } : {}),
+    ...(actor ? { _legacyActor: actor } : {}),
+    ...(agent ? { _legacyAgent: agent } : {}),
+  };
+  return base;
+}
+
+export class JournalEntryValidationError extends Error {
+  constructor(
+    readonly entryKind: string,
+    message: string,
+  ) {
+    super(message);
+    this.name = "JournalEntryValidationError";
+  }
+}
+
+function isRecordObject(value: unknown): value is Record<string, unknown> {
+  return Boolean(value && typeof value === "object" && !Array.isArray(value));
+}
+
+function assertNonEmptyStr(value: unknown, kind: string, field: string): void {
+  if (typeof value !== "string" || value.trim().length === 0) {
+    throw new JournalEntryValidationError(kind, `Journal entry "${kind}" missing required non-empty string "${field}".`);
+  }
+}
+
+function assertFiniteNum(value: unknown, kind: string, field: string): void {
+  if (typeof value !== "number" || !Number.isFinite(value)) {
+    throw new JournalEntryValidationError(kind, `Journal entry "${kind}" missing required finite number "${field}".`);
+  }
+}
+
+function assertNestedObject(value: unknown, kind: string, field: string): Record<string, unknown> {
+  if (!isRecordObject(value)) {
+    throw new JournalEntryValidationError(kind, `Journal entry "${kind}" missing required object "${field}".`);
+  }
+  return value;
+}
+
+function assertOptionalStr(value: unknown, kind: string, field: string): void {
+  if (value !== undefined && typeof value !== "string") {
+    throw new JournalEntryValidationError(kind, `Journal entry "${kind}" requires string "${field}".`);
+  }
+}
+
+function assertOptionalNullableStr(value: unknown, kind: string, field: string): void {
+  if (value !== undefined && value !== null && typeof value !== "string") {
+    throw new JournalEntryValidationError(kind, `Journal entry "${kind}" requires string or null "${field}".`);
+  }
+}
+
+function assertOptionalFiniteNum(value: unknown, kind: string, field: string): void {
+  if (value !== undefined && (typeof value !== "number" || !Number.isFinite(value))) {
+    throw new JournalEntryValidationError(kind, `Journal entry "${kind}" requires finite number "${field}".`);
+  }
+}
+
+function assertOptionalNullableFiniteNum(value: unknown, kind: string, field: string): void {
+  if (value !== undefined && value !== null && (typeof value !== "number" || !Number.isFinite(value))) {
+    throw new JournalEntryValidationError(kind, `Journal entry "${kind}" requires finite number or null "${field}".`);
+  }
+}
+
+function assertOptionalStrArray(value: unknown, kind: string, field: string): void {
+  if (value !== undefined && (!Array.isArray(value) || !value.every((item) => typeof item === "string"))) {
+    throw new JournalEntryValidationError(kind, `Journal entry "${kind}" requires string[] "${field}".`);
+  }
+}
+
+function assertOptionalObj(value: unknown, kind: string, field: string): void {
+  if (value !== undefined && !isRecordObject(value)) {
+    throw new JournalEntryValidationError(kind, `Journal entry "${kind}" requires plain object "${field}".`);
+  }
+}
+
+function assertOptionalNullableObj(value: unknown, kind: string, field: string): void {
+  if (value !== undefined && value !== null && !isRecordObject(value)) {
+    throw new JournalEntryValidationError(kind, `Journal entry "${kind}" requires plain object or null "${field}".`);
+  }
+}
+
+const VALID_SHA256_HEX_RE = /^[0-9a-f]{64}$/;
+
+/**
+ * Validates required AND optional projected domain fields on a decoded legacy
+ * journal entry BEFORE translation touches nested properties or SpineWriter
+ * runs `validateCommand()`. Ensures schema-corrupt entries are cleanly
+ * classified as domain validation failures rather than uncaught TypeError or
+ * fatal storage aborts.
+ */
+export function validateBrokerJournalEntry(entry: unknown): asserts entry is BrokerJournalEntry {
+  if (!isRecordObject(entry) || typeof entry.kind !== "string" || entry.kind.trim().length === 0) {
+    throw new JournalEntryValidationError("unknown", "Journal entry must be an object with a non-empty string kind.");
+  }
+  const kind = entry.kind;
+  switch (kind) {
+    case "node.upsert": {
+      const n = assertNestedObject(entry.node, kind, "node");
+      assertNonEmptyStr(n.id, kind, "node.id");
+      assertNonEmptyStr(n.meshId, kind, "node.meshId");
+      assertNonEmptyStr(n.name, kind, "node.name");
+      assertNonEmptyStr(n.advertiseScope, kind, "node.advertiseScope");
+      assertOptionalStr(n.hostName, kind, "node.hostName");
+      assertOptionalStr(n.brokerUrl, kind, "node.brokerUrl");
+      assertOptionalStr(n.webUrl, kind, "node.webUrl");
+      assertOptionalStr(n.publicKey, kind, "node.publicKey");
+      assertOptionalStr(n.trustTier, kind, "node.trustTier");
+      assertOptionalFiniteNum(n.updatedAt, kind, "node.updatedAt");
+      break;
+    }
+    case "actor.upsert": {
+      const a = assertNestedObject(entry.actor, kind, "actor");
+      assertNonEmptyStr(a.id, kind, "actor.id");
+      assertNonEmptyStr(a.kind, kind, "actor.kind");
+      assertNonEmptyStr(a.displayName, kind, "actor.displayName");
+      assertOptionalStr(a.handle, kind, "actor.handle");
+      assertOptionalStr(a.agentClass, kind, "actor.agentClass");
+      assertOptionalStr(a.authorityNodeId, kind, "actor.authorityNodeId");
+      assertOptionalStr(a.ownerId, kind, "actor.ownerId");
+      assertOptionalStr(a.homeNodeId, kind, "actor.homeNodeId");
+      assertOptionalFiniteNum(a.createdAt, kind, "actor.createdAt");
+      assertOptionalFiniteNum(a.updatedAt, kind, "actor.updatedAt");
+      break;
+    }
+    case "agent.upsert": {
+      const a = assertNestedObject(entry.agent, kind, "agent");
+      assertNonEmptyStr(a.id, kind, "agent.id");
+      assertNonEmptyStr(a.kind, kind, "agent.kind");
+      assertNonEmptyStr(a.displayName, kind, "agent.displayName");
+      assertOptionalStr(a.handle, kind, "agent.handle");
+      assertOptionalStr(a.agentClass, kind, "agent.agentClass");
+      assertOptionalStr(a.authorityNodeId, kind, "agent.authorityNodeId");
+      assertOptionalStr(a.ownerId, kind, "agent.ownerId");
+      assertOptionalStr(a.homeNodeId, kind, "agent.homeNodeId");
+      assertOptionalFiniteNum(a.createdAt, kind, "agent.createdAt");
+      assertOptionalFiniteNum(a.updatedAt, kind, "agent.updatedAt");
+      break;
+    }
+    case "agent.delete":
+      assertNonEmptyStr(entry.agentId, kind, "agentId");
+      break;
+    case "actor.delete":
+      assertNonEmptyStr(entry.actorId, kind, "actorId");
+      break;
+    case "agent.endpoint.upsert": {
+      const ep = assertNestedObject(entry.endpoint, kind, "endpoint");
+      assertNonEmptyStr(ep.id, kind, "endpoint.id");
+      assertNonEmptyStr(ep.agentId, kind, "endpoint.agentId");
+      assertNonEmptyStr(ep.nodeId, kind, "endpoint.nodeId");
+      assertNonEmptyStr(ep.transport, kind, "endpoint.transport");
+      assertNonEmptyStr(ep.state, kind, "endpoint.state");
+      assertOptionalFiniteNum(ep.updatedAt, kind, "endpoint.updatedAt");
+      break;
+    }
+    case "agent.endpoint.delete":
+      assertNonEmptyStr(entry.endpointId, kind, "endpointId");
+      break;
+    case "conversation.upsert": {
+      const c = assertNestedObject(entry.conversation, kind, "conversation");
+      assertNonEmptyStr(c.id, kind, "conversation.id");
+      assertNonEmptyStr(c.kind, kind, "conversation.kind");
+      assertNonEmptyStr(c.title, kind, "conversation.title");
+      assertNonEmptyStr(c.visibility, kind, "conversation.visibility");
+      assertNonEmptyStr(c.shareMode, kind, "conversation.shareMode");
+      assertNonEmptyStr(c.authorityNodeId, kind, "conversation.authorityNodeId");
+      assertOptionalStrArray(c.participantIds, kind, "conversation.participantIds");
+      assertOptionalFiniteNum(c.lastSeq, kind, "conversation.lastSeq");
+      assertOptionalNullableStr(c.lastMessageId, kind, "conversation.lastMessageId");
+      assertOptionalFiniteNum(c.lastMessageAt, kind, "conversation.lastMessageAt");
+      assertOptionalFiniteNum(c.messageCount, kind, "conversation.messageCount");
+      assertOptionalNullableStr(c.previewText, kind, "conversation.previewText");
+      assertOptionalFiniteNum(c.createdAt, kind, "conversation.createdAt");
+      assertOptionalFiniteNum(c.updatedAt, kind, "conversation.updatedAt");
+      break;
+    }
+    case "conversation.read_cursor.upsert": {
+      const cur = assertNestedObject(entry.cursor, kind, "readCursor");
+      assertNonEmptyStr(cur.conversationId, kind, "cursor.conversationId");
+      assertNonEmptyStr(cur.actorId, kind, "cursor.actorId");
+      assertFiniteNum(cur.lastReadAt, kind, "cursor.lastReadAt");
+      assertOptionalFiniteNum(cur.lastReadSeq, kind, "cursor.lastReadSeq");
+      assertOptionalNullableStr(cur.lastReadMessageId, kind, "cursor.lastReadMessageId");
+      assertOptionalFiniteNum(cur.updatedAt, kind, "cursor.updatedAt");
+      break;
+    }
+    case "message.record": {
+      const m = assertNestedObject(entry.message, kind, "message");
+      assertNonEmptyStr(m.id, kind, "message.id");
+      assertNonEmptyStr(m.conversationId, kind, "message.conversationId");
+      assertNonEmptyStr(m.actorId, kind, "message.actorId");
+      assertNonEmptyStr(m.originNodeId, kind, "message.originNodeId");
+      assertNonEmptyStr(m.class, kind, "message.class");
+      assertNonEmptyStr(m.visibility, kind, "message.visibility");
+      assertNonEmptyStr(m.policy, kind, "message.policy");
+      assertFiniteNum(m.createdAt, kind, "message.createdAt");
+      assertOptionalStr(m.replyToMessageId, kind, "message.replyToMessageId");
+      assertOptionalFiniteNum(m.seq, kind, "message.seq");
+      assertOptionalFiniteNum(m.bodyBytes, kind, "message.bodyBytes");
+      if (typeof m.body === "string") {
+        if (m.bodyRef !== undefined) {
+          throw new JournalEntryValidationError(kind, `Journal entry "${kind}" with string body must not include bodyRef.`);
+        }
+      } else if (m.body === null) {
+        const ref = assertNestedObject(m.bodyRef, kind, "message.bodyRef");
+        if (ref.refOnly !== true || typeof ref.sha256 !== "string" || !VALID_SHA256_HEX_RE.test(ref.sha256)
+          || typeof ref.bytes !== "number" || !Number.isInteger(ref.bytes) || ref.bytes < 0) {
+          throw new JournalEntryValidationError(kind, `Journal entry "${kind}" with body=null requires valid bodyRef.`);
+        }
+      } else {
+        throw new JournalEntryValidationError(kind, `Journal entry "${kind}" requires string or null "message.body".`);
+      }
+      break;
+    }
+    case "invocation.record": {
+      const inv = assertNestedObject(entry.invocation, kind, "invocation");
+      assertNonEmptyStr(inv.id, kind, "invocation.id");
+      assertNonEmptyStr(inv.requesterId, kind, "invocation.requesterId");
+      assertNonEmptyStr(inv.requesterNodeId, kind, "invocation.requesterNodeId");
+      assertNonEmptyStr(inv.targetAgentId, kind, "invocation.targetAgentId");
+      assertNonEmptyStr(inv.action, kind, "invocation.action");
+      if (typeof inv.task !== "string") {
+        throw new JournalEntryValidationError(kind, `Journal entry "${kind}" requires string "invocation.task".`);
+      }
+      assertFiniteNum(inv.createdAt, kind, "invocation.createdAt");
+      assertOptionalStr(inv.targetNodeId, kind, "invocation.targetNodeId");
+      assertOptionalStr(inv.parentId, kind, "invocation.parentId");
+      assertOptionalStr(inv.conversationId, kind, "invocation.conversationId");
+      assertOptionalStr(inv.messageId, kind, "invocation.messageId");
+      break;
+    }
+    case "flight.record": {
+      const flt = assertNestedObject(entry.flight, kind, "flight");
+      assertNonEmptyStr(flt.id, kind, "flight.id");
+      assertNonEmptyStr(flt.invocationId, kind, "flight.invocationId");
+      assertNonEmptyStr(flt.requesterId, kind, "flight.requesterId");
+      assertNonEmptyStr(flt.targetAgentId, kind, "flight.targetAgentId");
+      assertNonEmptyStr(flt.state, kind, "flight.state");
+      assertOptionalFiniteNum(flt.generation, kind, "flight.generation");
+      assertOptionalNullableObj(flt.executionResolution, kind, "flight.executionResolution");
+      assertOptionalFiniteNum(flt.startedAt, kind, "flight.startedAt");
+      assertOptionalFiniteNum(flt.completedAt, kind, "flight.completedAt");
+      assertOptionalFiniteNum(flt.updatedAt, kind, "flight.updatedAt");
+      break;
+    }
+    case "deliveries.record": {
+      if (!Array.isArray(entry.deliveries)) {
+        throw new JournalEntryValidationError(kind, `Journal entry "${kind}" requires array "deliveries".`);
+      }
+      for (const del of entry.deliveries) {
+        const d = assertNestedObject(del, kind, "deliveries[]");
+        assertNonEmptyStr(d.id, kind, "deliveries[].id");
+        assertNonEmptyStr(d.targetId, kind, "deliveries[].targetId");
+        assertNonEmptyStr(d.transport, kind, "deliveries[].transport");
+        assertNonEmptyStr(d.status, kind, "deliveries[].status");
+        assertOptionalStr(d.messageId, kind, "deliveries[].messageId");
+        assertOptionalStr(d.invocationId, kind, "deliveries[].invocationId");
+        assertOptionalStr(d.targetNodeId, kind, "deliveries[].targetNodeId");
+        assertOptionalNullableStr(d.leaseOwner, kind, "deliveries[].leaseOwner");
+        assertOptionalNullableFiniteNum(d.leaseExpiresAt, kind, "deliveries[].leaseExpiresAt");
+        assertOptionalFiniteNum(d.updatedAt, kind, "deliveries[].updatedAt");
+        assertOptionalObj(d.metadata, kind, "deliveries[].metadata");
+      }
+      break;
+    }
+    case "delivery.status.update":
+      assertNonEmptyStr(entry.deliveryId, kind, "deliveryId");
+      assertNonEmptyStr(entry.status, kind, "status");
+      assertOptionalNullableStr(entry.leaseOwner, kind, "leaseOwner");
+      assertOptionalNullableFiniteNum(entry.leaseExpiresAt, kind, "leaseExpiresAt");
+      assertOptionalObj(entry.metadata, kind, "metadata");
+      break;
+    default:
+      break;
+  }
+}
+
+export type SpineMirrorBatchOptions = {
+  idemPrefix?: string;
+  /** Optional 0-based journal entry index for deterministic source-derived idempotency keys. */
+  startEntryIndex?: number;
+  /** Optional JSON string written atomically to `store_meta.journal_sync_json` in the same SQLite transaction. */
+  journalSyncJson?: string;
+  /** Optional synchronous guard executed inside `BEGIN IMMEDIATE` right before commit. */
+  beforeCommitInTx?: () => void;
+};
+
+export type SpineShadowBatchOverlay = {
+  actors: Map<string, SpineRecordObject | null>;
+  deliveries: Map<string, SpineDeliveryRecord | null>;
+  /** Authoritative latest owner actorId per endpoint id (`null` = deleted tombstone). */
+  endpointOwnerById: Map<string, string | null>;
+};
+
+export function createSpineShadowBatchOverlay(): SpineShadowBatchOverlay {
+  return {
+    actors: new Map(),
+    deliveries: new Map(),
+    endpointOwnerById: new Map(),
+  };
+}
+
+export function cloneSpineShadowBatchOverlay(parent: SpineShadowBatchOverlay): SpineShadowBatchOverlay {
+  return {
+    actors: new Map(parent.actors),
+    deliveries: new Map(parent.deliveries),
+    endpointOwnerById: new Map(parent.endpointOwnerById),
+  };
+}
+
+export type SpineTranslatedFrameResult = {
+  commands: SpineCommand[];
+  mirroredEntries: number;
+  ignoredEntries: number;
+  nextOverlay: SpineShadowBatchOverlay;
+};
+
+/**
+ * Opt-in Wave 1 shadow mirror. Implements `BrokerCommittedEntryPublisher` so the
+ * legacy commit path can mirror every committed journal batch into Spine without
+ * ever blocking or failing live writes.
+ */
+export class SpineShadowMirror implements BrokerCommittedEntryPublisher {
+  private counter = 0;
+  private stats: SpineShadowStats = {
+    mirroredBatches: 0,
+    mirroredEntries: 0,
+    ignoredEntries: 0,
+    errorCount: 0,
+    lastSeq: 0,
+    lastError: null,
+  };
+
+  constructor(
+    private readonly writer: SpineWriter,
+    private readonly reader: SpineReaderPool,
+    private readonly options: { idemPrefix?: string } = {},
+  ) {}
+
+  getStats(): SpineShadowStats {
+    return { ...this.stats };
+  }
+
+  notifyCommitted(entries: BrokerJournalEntry[]): void {
+    try {
+      this.mirrorEntries(entries);
+    } catch (error) {
+      this.stats.errorCount += 1;
+      this.stats.lastError = error instanceof Error ? error.message : String(error);
+    }
+  }
+
+  /**
+   * Single-pass transactional translation + validation for one physical journal frame.
+   *
+   * Operates on a cloned child of `options.overlay` (which tracks earlier uncommitted
+   * frames in the current batch), runs `validateBrokerJournalEntry()` + `translateEntry()`
+   * + `validateSpineCommand()` ONCE per entry, and returns the exact `SpineCommand[]`
+   * to commit plus the promoted child overlay. If any entry fails validation, the parent
+   * `options.overlay` remains completely untouched.
+   */
+  translateValidatedFrame(
+    entries: readonly BrokerJournalEntry[],
+    options: {
+      idemPrefix: string;
+      startEntryIndex: number;
+      overlay: SpineShadowBatchOverlay;
+    },
+  ): SpineTranslatedFrameResult {
+    const child = cloneSpineShadowBatchOverlay(options.overlay);
+    const accessors = this.buildOverlayAccessors(child);
+    const commands: SpineCommand[] = [];
+    let mirroredEntries = 0;
+    let ignoredEntries = 0;
+
+    for (let idx = 0; idx < entries.length; idx += 1) {
+      const entry = entries[idx]!;
+      validateBrokerJournalEntry(entry);
+      let subIndex = 0;
+      const makeIdem = (kind: string, id: string): string => {
+        const key = `${options.idemPrefix}:${options.startEntryIndex + idx}:${subIndex}:${kind}:${id}`;
+        subIndex += 1;
+        return key;
+      };
+      const mapped = this.translateEntry(entry, makeIdem, accessors);
+      if (mapped.length === 0) {
+        ignoredEntries += 1;
+        continue;
+      }
+      for (const cmd of mapped) {
+        validateSpineCommand(cmd);
+      }
+      commands.push(...mapped);
+      mirroredEntries += 1;
+    }
+
+    return { commands, mirroredEntries, ignoredEntries, nextOverlay: child };
+  }
+
+  /**
+   * Commits an already-translated, already-validated batch of `SpineCommand[]`
+   * produced by `translateValidatedFrame()`, avoiding any second translation pass.
+   */
+  commitPretranslatedBatch(
+    commands: readonly SpineCommand[],
+    statsDelta: { mirroredEntries: number; ignoredEntries: number },
+    options?: { journalSyncJson?: string; beforeCommitInTx?: () => void },
+  ): void {
+    if (commands.length > 0) {
+      const results = this.writer.commitBatch(commands, options);
+      const last = results[results.length - 1];
+      if (last) {
+        this.stats.lastSeq = last.seq;
+      }
+    } else if (options?.journalSyncJson !== undefined || options?.beforeCommitInTx) {
+      this.writer.commitBatch([], options);
+    }
+
+    this.stats.mirroredBatches += 1;
+    this.stats.mirroredEntries += statsDelta.mirroredEntries;
+    this.stats.ignoredEntries += statsDelta.ignoredEntries;
+  }
+
+  private buildOverlayAccessors(overlay: SpineShadowBatchOverlay) {
+    const readActor = (id: string): SpineRecordObject | null => {
+      if (overlay.actors.has(id)) return overlay.actors.get(id)!;
+      return this.reader.get("actor", id).record;
+    };
+
+    const readDelivery = (id: string): SpineDeliveryRecord | null => {
+      if (overlay.deliveries.has(id)) return overlay.deliveries.get(id)!;
+      return this.reader.get("delivery", id).record as SpineDeliveryRecord | null;
+    };
+
+    const listEndpointIdsForActor = (actorId: string): string[] => {
+      const ids = new Set<string>();
+      let cursor: string | null = null;
+      do {
+        const page = this.reader.list("endpoint", { actorId }, { before: cursor, limit: 500 });
+        for (const ep of page.items) {
+          const epId = ep.id as string;
+          if (overlay.endpointOwnerById.has(epId)) {
+            if (overlay.endpointOwnerById.get(epId) === actorId) {
+              ids.add(epId);
+            }
+          } else {
+            ids.add(epId);
+          }
+        }
+        cursor = page.nextCursor;
+      } while (cursor);
+      for (const [epId, owner] of overlay.endpointOwnerById.entries()) {
+        if (owner === actorId) {
+          ids.add(epId);
+        }
+      }
+      return [...ids];
+    };
+
+    return {
+      readActor,
+      setActor: (id: string, rec: SpineRecordObject | null) => overlay.actors.set(id, rec),
+      readDelivery,
+      setDelivery: (id: string, rec: SpineDeliveryRecord | null) => overlay.deliveries.set(id, rec),
+      trackEndpointUpsert: (actorId: string, epId: string) => {
+        overlay.endpointOwnerById.set(epId, actorId);
+      },
+      trackEndpointDelete: (epId: string) => {
+        overlay.endpointOwnerById.set(epId, null);
+      },
+      listEndpointIdsForActor,
+    };
+  }
+
+  mirrorEntries(entries: readonly BrokerJournalEntry[], options?: SpineMirrorBatchOptions): number {
+    if (entries.length === 0) {
+      if (options?.journalSyncJson !== undefined || options?.beforeCommitInTx) {
+        this.writer.commitBatch([], {
+          journalSyncJson: options.journalSyncJson,
+          beforeCommitInTx: options.beforeCommitInTx,
+        });
+      }
+      return 0;
+    }
+    const prefix = options?.idemPrefix ?? this.options.idemPrefix ?? "shadow";
+    const deterministicBase = options?.startEntryIndex;
+    const overlay = createSpineShadowBatchOverlay();
+    const accessors = this.buildOverlayAccessors(overlay);
+    const commands: SpineCommand[] = [];
+    let mirrored = 0;
+
+    for (let idx = 0; idx < entries.length; idx += 1) {
+      const entry = entries[idx]!;
+      validateBrokerJournalEntry(entry);
+      let subIndex = 0;
+      const makeIdem = (kind: string, id: string): string => {
+        if (deterministicBase !== undefined) {
+          const key = `${prefix}:${deterministicBase + idx}:${subIndex}:${kind}:${id}`;
+          subIndex += 1;
+          return key;
+        }
+        return this.nextIdem(prefix, kind, id);
+      };
+      const mapped = this.translateEntry(entry, makeIdem, accessors);
+      if (mapped.length === 0) {
+        this.stats.ignoredEntries += 1;
+        continue;
+      }
+      commands.push(...mapped);
+      mirrored += 1;
+    }
+
+    if (commands.length > 0) {
+      const results = this.writer.commitBatch(commands, {
+        journalSyncJson: options?.journalSyncJson,
+        beforeCommitInTx: options?.beforeCommitInTx,
+      });
+      const last = results[results.length - 1];
+      if (last) {
+        this.stats.lastSeq = last.seq;
+      }
+    } else if (options?.journalSyncJson !== undefined || options?.beforeCommitInTx) {
+      this.writer.commitBatch([], {
+        journalSyncJson: options.journalSyncJson,
+        beforeCommitInTx: options.beforeCommitInTx,
+      });
+    }
+
+    this.stats.mirroredBatches += 1;
+    this.stats.mirroredEntries += mirrored;
+    return mirrored;
+  }
+
+  private nextIdem(prefix: string, kind: string, id: string): string {
+    this.counter += 1;
+    return `${prefix}:${this.counter}:${kind}:${id}`;
+  }
+
+  private translateEntry(
+    entry: BrokerJournalEntry,
+    makeIdem: (kind: string, id: string) => string,
+    overlay: {
+      readActor: (id: string) => SpineRecordObject | null;
+      setActor: (id: string, record: SpineRecordObject | null) => void;
+      readDelivery: (id: string) => SpineDeliveryRecord | null;
+      setDelivery: (id: string, record: SpineDeliveryRecord | null) => void;
+      trackEndpointUpsert: (actorId: string, epId: string) => void;
+      trackEndpointDelete: (epId: string) => void;
+      listEndpointIdsForActor: (actorId: string) => string[];
+    },
+  ): SpineCommand[] {
+    switch (entry.kind) {
+      case "node.upsert": {
+        const node = entry.node;
+        const record: SpineNodeRecord = { ...node };
+        return [{
+          op: "node.put",
+          idem: makeIdem(entry.kind, node.id),
+          record,
+        }];
+      }
+
+      case "actor.upsert": {
+        const existing = overlay.readActor(entry.actor.id);
+        const existingAgent = existing?._legacyAgent as AgentDefinition | undefined;
+        const record = buildUnifiedActorRecord(entry.actor, existingAgent);
+        overlay.setActor(entry.actor.id, record);
+        return [{
+          op: "actor.put",
+          idem: makeIdem(entry.kind, entry.actor.id),
+          record,
+        }];
+      }
+
+      case "agent.upsert": {
+        const existing = overlay.readActor(entry.agent.id);
+        const existingActor = existing?._legacyActor as RuntimeActorIdentity | undefined;
+        const synthesizedActor: RuntimeActorIdentity = existingActor ?? {
+          id: entry.agent.id,
+          kind: entry.agent.kind,
+          ...(entry.agent.createdAt !== undefined ? { createdAt: entry.agent.createdAt } : {}),
+          displayName: entry.agent.displayName,
+          ...(entry.agent.handle !== undefined ? { handle: entry.agent.handle } : {}),
+          ...(entry.agent.labels !== undefined ? { labels: entry.agent.labels } : {}),
+          ...(entry.agent.metadata !== undefined ? { metadata: entry.agent.metadata } : {}),
+        };
+        const record = buildUnifiedActorRecord(synthesizedActor, entry.agent);
+        overlay.setActor(entry.agent.id, record);
+        return [{
+          op: "actor.put",
+          idem: makeIdem(entry.kind, entry.agent.id),
+          record,
+        }];
+      }
+
+      case "agent.delete": {
+        const cmds: SpineCommand[] = [];
+        const existing = overlay.readActor(entry.agentId);
+        const existingActor = existing?._legacyActor as RuntimeActorIdentity | undefined;
+        if (existingActor) {
+          const stripped = buildUnifiedActorRecord(existingActor, undefined);
+          overlay.setActor(entry.agentId, stripped);
+          cmds.push({
+            op: "actor.put",
+            idem: makeIdem(entry.kind, `${entry.agentId}:strip`),
+            record: stripped,
+          });
+        } else if (existing) {
+          overlay.setActor(entry.agentId, null);
+          cmds.push({
+            op: "actor.del",
+            idem: makeIdem(entry.kind, entry.agentId),
+            id: entry.agentId,
+          });
+        }
+        // Mirror legacy cascade delete of endpoints belonging to this agent.
+        for (const epId of overlay.listEndpointIdsForActor(entry.agentId)) {
+          overlay.trackEndpointDelete(epId);
+          cmds.push({
+            op: "endpoint.del",
+            idem: makeIdem("agent.delete.ep", epId),
+            id: epId,
+          });
+        }
+        return cmds;
+      }
+
+      case "actor.delete": {
+        const existing = overlay.readActor(entry.actorId);
+        const existingAgent = existing?._legacyAgent as AgentDefinition | undefined;
+        if (existingAgent) {
+          const stripped = buildUnifiedActorRecord(undefined, existingAgent);
+          overlay.setActor(entry.actorId, stripped);
+          return [{
+            op: "actor.put",
+            idem: makeIdem(entry.kind, `${entry.actorId}:strip`),
+            record: stripped,
+          }];
+        }
+        overlay.setActor(entry.actorId, null);
+        return [{
+          op: "actor.del",
+          idem: makeIdem(entry.kind, entry.actorId),
+          id: entry.actorId,
+        }];
+      }
+
+      case "agent.endpoint.upsert": {
+        const ep = entry.endpoint;
+        const record: SpineEndpointRecord = {
+          ...ep,
+          actorId: ep.agentId,
+          leaseUntil: extractLeaseUntil(ep),
+          capabilities: extractEndpointCapabilities(ep),
+        };
+        overlay.trackEndpointUpsert(ep.agentId, ep.id);
+        return [{
+          op: "endpoint.put",
+          idem: makeIdem(entry.kind, ep.id),
+          record,
+        }];
+      }
+
+      case "agent.endpoint.delete":
+        overlay.trackEndpointDelete(entry.endpointId);
+        return [{
+          op: "endpoint.del",
+          idem: makeIdem(entry.kind, entry.endpointId),
+          id: entry.endpointId,
+        }];
+
+      case "conversation.upsert": {
+        const conv = entry.conversation;
+        const record: SpineConversationRecord = { ...conv };
+        return [{
+          op: "conversation.put",
+          idem: makeIdem(entry.kind, conv.id),
+          record,
+        }];
+      }
+
+      case "conversation.read_cursor.upsert": {
+        const cur = entry.cursor;
+        const record: SpineMemberRecord = {
+          ...cur,
+          readSeq: cur.lastReadSeq ?? 0,
+          lastReadMessageId: cur.lastReadMessageId ?? null,
+          lastReadAt: cur.lastReadAt,
+          updatedAt: cur.updatedAt,
+        };
+        return [{
+          op: "member.put",
+          idem: makeIdem(entry.kind, memberCompositeId(cur.conversationId, cur.actorId)),
+          record,
+        }];
+      }
+
+      case "message.record": {
+        const msg = entry.message;
+        const record: SpineMessageRecord = { ...msg };
+        return [{
+          op: "message.post",
+          idem: makeIdem(entry.kind, msg.id),
+          allowExistingId: true,
+          record,
+          ts: msg.createdAt,
+        }];
+      }
+
+      case "invocation.record": {
+        const inv: InvocationRequest = {
+          ...entry.invocation,
+          origin: entry.invocation.origin ?? { source: "unknown" },
+        };
+        const record: SpineInvocationRecord = {
+          ...inv,
+          targetActorId: inv.targetAgentId,
+        };
+        return [{
+          op: "invocation.create",
+          idem: makeIdem(entry.kind, inv.id),
+          allowExistingId: true,
+          record,
+          ts: inv.createdAt,
+        }];
+      }
+
+      case "flight.record": {
+        const projected = projectFlightRecord(entry.flight);
+        const nextMoveOwner = typeof projected.metadata?.nextMoveOwner === "string"
+          ? projected.metadata.nextMoveOwner
+          : null;
+        const record: SpineFlightRecord = {
+          ...projected,
+          targetActorId: projected.targetAgentId,
+          ...(nextMoveOwner !== null ? { nextMoveOwner } : {}),
+        };
+        return [{
+          op: "flight.put",
+          idem: makeIdem(entry.kind, projected.id),
+          record,
+        }];
+      }
+
+      case "deliveries.record": {
+        return entry.deliveries.map((del) => {
+          const leaseGen = typeof del.metadata?.leaseGeneration === "number"
+            ? del.metadata.leaseGeneration
+            : 0;
+          const nextAttempt = typeof del.metadata?.nextAttemptAt === "number"
+            ? del.metadata.nextAttemptAt
+            : null;
+          const record: SpineDeliveryRecord = {
+            ...del,
+            leaseGeneration: leaseGen,
+            nextAttemptAt: nextAttempt,
+          };
+          overlay.setDelivery(del.id, record);
+          return {
+            op: "delivery.put" as const,
+            idem: makeIdem(entry.kind, del.id),
+            record,
+          };
+        });
+      }
+
+      case "delivery.status.update": {
+        const current = overlay.readDelivery(entry.deliveryId);
+        if (!current) return [];
+        const mergedMeta = mergeMetadata(
+          current.metadata as Record<string, unknown> | undefined,
+          entry.metadata,
+        );
+        const leaseGen = typeof mergedMeta?.leaseGeneration === "number"
+          ? mergedMeta.leaseGeneration
+          : (current.leaseGeneration ?? 0);
+        const nextAttempt = typeof mergedMeta?.nextAttemptAt === "number"
+          ? mergedMeta.nextAttemptAt
+          : (current.nextAttemptAt ?? null);
+        const next: SpineDeliveryRecord = {
+          ...current,
+          status: entry.status,
+          leaseOwner: entry.leaseOwner ?? undefined,
+          leaseExpiresAt: entry.leaseExpiresAt ?? undefined,
+          leaseGeneration: leaseGen,
+          nextAttemptAt: nextAttempt,
+          ...(mergedMeta !== undefined ? { metadata: mergedMeta } : {}),
+        };
+        overlay.setDelivery(entry.deliveryId, next);
+        return [{
+          op: "delivery.put",
+          idem: makeIdem(entry.kind, entry.deliveryId),
+          record: next,
+        }];
+      }
+
+      default:
+        return [];
+    }
+  }
+}
+
+/**
+ * Pure legacy journal state reducer mirroring `FileBackedBrokerJournal.apply()`
+ * for deterministic shadow verification and offline real-history replay.
+ */
+export function applyEntriesToLegacyState(
+  state: {
+    snapshot: RuntimeRegistrySnapshot;
+    deliveries: Map<string, DeliveryIntent>;
+    evictedIds?: Record<SpineCollection, Set<string>>;
+  },
+  entries: readonly BrokerJournalEntry[],
+): void {
+  for (const entry of entries) {
+    switch (entry.kind) {
+      case "node.upsert":
+        state.snapshot.nodes[entry.node.id] = entry.node;
+        break;
+      case "actor.upsert":
+        state.snapshot.actors[entry.actor.id] = entry.actor;
+        break;
+      case "agent.upsert":
+        state.snapshot.agents[entry.agent.id] = entry.agent;
+        if (!state.snapshot.actors[entry.agent.id]) {
+          state.snapshot.actors[entry.agent.id] = {
+            id: entry.agent.id,
+            kind: entry.agent.kind,
+            ...(entry.agent.createdAt !== undefined ? { createdAt: entry.agent.createdAt } : {}),
+            displayName: entry.agent.displayName,
+            ...(entry.agent.handle !== undefined ? { handle: entry.agent.handle } : {}),
+            ...(entry.agent.labels !== undefined ? { labels: entry.agent.labels } : {}),
+            ...(entry.agent.metadata !== undefined ? { metadata: entry.agent.metadata } : {}),
+          };
+        }
+        break;
+      case "agent.endpoint.upsert":
+        state.snapshot.endpoints[entry.endpoint.id] = entry.endpoint;
+        break;
+      case "agent.endpoint.delete":
+        delete state.snapshot.endpoints[entry.endpointId];
+        break;
+      case "agent.delete":
+        delete state.snapshot.agents[entry.agentId];
+        for (const ep of Object.values(state.snapshot.endpoints)) {
+          if (ep.agentId === entry.agentId) {
+            delete state.snapshot.endpoints[ep.id];
+          }
+        }
+        break;
+      case "actor.delete":
+        delete state.snapshot.actors[entry.actorId];
+        break;
+      case "conversation.upsert":
+        state.snapshot.conversations[entry.conversation.id] = entry.conversation;
+        break;
+      case "binding.upsert":
+        state.snapshot.bindings[entry.binding.id] = entry.binding;
+        break;
+      case "message.record":
+        state.snapshot.messages[entry.message.id] = entry.message;
+        break;
+      case "conversation.read_cursor.upsert":
+        state.snapshot.readCursors[memberCompositeId(entry.cursor.conversationId, entry.cursor.actorId)] = entry.cursor;
+        break;
+      case "invocation.record":
+        state.snapshot.invocations[entry.invocation.id] = {
+          ...entry.invocation,
+          origin: entry.invocation.origin ?? { source: "unknown" },
+        };
+        break;
+      case "flight.record":
+        state.snapshot.flights[entry.flight.id] = projectFlightRecord(entry.flight);
+        break;
+      case "collaboration.record":
+        state.snapshot.collaborationRecords[entry.record.id] = entry.record;
+        break;
+      case "deliveries.record":
+        for (const del of entry.deliveries) {
+          state.deliveries.set(del.id, del);
+        }
+        break;
+      case "delivery.status.update": {
+        const current = state.deliveries.get(entry.deliveryId);
+        if (!current) break;
+        state.deliveries.set(entry.deliveryId, {
+          ...current,
+          status: entry.status,
+          leaseOwner: entry.leaseOwner ?? undefined,
+          leaseExpiresAt: entry.leaseExpiresAt ?? undefined,
+          metadata: mergeMetadata(current.metadata, entry.metadata),
+        });
+        break;
+      }
+      case "history.rotate": {
+        if (entry.evicted) {
+          for (const id of entry.evicted.messageIds) {
+            delete state.snapshot.messages[id];
+            state.evictedIds?.message.add(id);
+          }
+          for (const id of entry.evicted.invocationIds) {
+            delete state.snapshot.invocations[id];
+            state.evictedIds?.invocation.add(id);
+          }
+          for (const id of entry.evicted.flightIds) {
+            delete state.snapshot.flights[id];
+            state.evictedIds?.flight.add(id);
+          }
+          for (const id of entry.evicted.deliveryIds) {
+            state.deliveries.delete(id);
+            state.evictedIds?.delivery.add(id);
+          }
+        }
+        break;
+      }
+      default:
+        break;
+    }
+  }
+}
+
+export function createEmptyLegacyReplayState(): {
+  snapshot: RuntimeRegistrySnapshot;
+  deliveries: Map<string, DeliveryIntent>;
+  evictedIds: Record<SpineCollection, Set<string>>;
+} {
+  return {
+    snapshot: createRuntimeRegistrySnapshot(),
+    deliveries: new Map(),
+    evictedIds: {
+      node: new Set(),
+      actor: new Set(),
+      endpoint: new Set(),
+      conversation: new Set(),
+      member: new Set(),
+      message: new Set(),
+      invocation: new Set(),
+      flight: new Set(),
+      delivery: new Set(),
+      decision: new Set(),
+      grant: new Set(),
+      show: new Set(),
+      quota_observation: new Set(),
+    },
+  };
+}
+
+function drainAllPages(reader: SpineReaderPool, collection: SpineCollection): SpineRecordObject[] {
+  const all: SpineRecordObject[] = [];
+  let cursor: string | null = null;
+  do {
+    const page = reader.list(collection, {}, { before: cursor, limit: 500 });
+    all.push(...page.items);
+    cursor = page.nextCursor;
+  } while (cursor);
+  return all;
+}
+
+function stripSpineConversationMeta(record: SpineRecordObject): Record<string, unknown> {
+  const { lastSeq: _ls, lastMessageId: _lmi, lastMessageAt: _lma, messageCount: _mc, previewText: _pt, ...rest } = record;
+  return rest;
+}
+
+function normalizeSpineEndpoint(record: SpineRecordObject): Record<string, unknown> {
+  const { actorId: _a, leaseUntil: _l, capabilities: _c, ...rest } = record;
+  return rest;
+}
+
+function normalizeSpineMember(record: SpineRecordObject): Record<string, unknown> {
+  const { readSeq: _rs, ...rest } = record;
+  if (rest.lastReadMessageId === null) delete rest.lastReadMessageId;
+  return rest;
+}
+
+function normalizeSpineMessage(record: SpineRecordObject, reader: SpineReaderPool): Record<string, unknown> {
+  const { seq: _s, bodyBytes: _bb, bodyRef, ...rest } = record;
+  if (bodyRef && typeof bodyRef === "object" && (bodyRef as SpineBlobRef).refOnly && (bodyRef as SpineBlobRef).sha256) {
+    const hydrated = reader.readBlob((bodyRef as SpineBlobRef).sha256!);
+    return { ...rest, body: hydrated };
+  }
+  return rest;
+}
+
+function normalizeSpineInvocation(record: SpineRecordObject): Record<string, unknown> {
+  const { targetActorId: _t, ...rest } = record;
+  return rest;
+}
+
+function normalizeSpineFlight(record: SpineRecordObject): Record<string, unknown> {
+  const { targetActorId: _t, generation: _g, nextMoveOwner: _n, ...rest } = record;
+  return rest;
+}
+
+function normalizeSpineDelivery(record: SpineRecordObject): Record<string, unknown> {
+  const { leaseGeneration: _lg, nextAttemptAt: _na, ...rest } = record;
+  if (rest.leaseOwner === null) delete rest.leaseOwner;
+  if (rest.leaseExpiresAt === null) delete rest.leaseExpiresAt;
+  return rest;
+}
+
+function compareCollection(
+  label: string,
+  legacyMap: Map<string, unknown>,
+  spineMap: Map<string, unknown>,
+  divergences: ShadowDivergence[],
+  maxSamples: number,
+  retainedHistorical?: ReadonlySet<string>,
+): ShadowCollectionSummary {
+  let matched = 0;
+  let diverged = 0;
+  let retainedCount = 0;
+
+  for (const [id, legacyVal] of legacyMap) {
+    if (!spineMap.has(id)) {
+      diverged += 1;
+      if (divergences.length < maxSamples) {
+        divergences.push({
+          collection: label,
+          id,
+          kind: "missing_in_spine",
+          legacyHash: canonicalRecordHash(legacyVal),
+          legacyRecord: legacyVal,
+        });
+      }
+      continue;
+    }
+    const spineVal = spineMap.get(id);
+    const lHash = canonicalRecordHash(legacyVal);
+    const sHash = canonicalRecordHash(spineVal);
+    if (lHash === sHash) {
+      matched += 1;
+    } else {
+      diverged += 1;
+      if (divergences.length < maxSamples) {
+        divergences.push({
+          collection: label,
+          id,
+          kind: "hash_mismatch",
+          legacyHash: lHash,
+          spineHash: sHash,
+          legacyRecord: legacyVal,
+          spineRecord: spineVal,
+        });
+      }
+    }
+  }
+
+  for (const [id, spineVal] of spineMap) {
+    if (legacyMap.has(id)) continue;
+    if (retainedHistorical?.has(id)) {
+      retainedCount += 1;
+      continue;
+    }
+    diverged += 1;
+    if (divergences.length < maxSamples) {
+      divergences.push({
+        collection: label,
+        id,
+        kind: "extra_in_spine",
+        spineHash: canonicalRecordHash(spineVal),
+        spineRecord: spineVal,
+      });
+    }
+  }
+
+  return {
+    legacy: legacyMap.size,
+    spine: spineMap.size,
+    matched,
+    diverged,
+    ...(retainedCount > 0 ? { retainedHistorical: retainedCount } : {}),
+  };
+}
+
+/**
+ * Canonical deterministic record-level hash comparator across all mirrored collections.
+ * Reads Spine strictly through `SpineReaderPool` (never bypassing indexed queries).
+ */
+export function verifyShadowEquivalence(
+  legacyState: LegacyShadowState,
+  spineReader: SpineReaderPool,
+  options: VerifyShadowOptions = {},
+): ShadowVerificationReport {
+  const maxSamples = options.maxDivergenceSamples ?? 100;
+  const retained = options.retainedHistoricalIds;
+  const divergences: ShadowDivergence[] = [];
+  const counts: Record<string, ShadowCollectionSummary> = {};
+
+  // 1. Nodes
+  const legacyNodes = new Map<string, NodeDefinition>(Object.entries(legacyState.snapshot.nodes));
+  const spineNodes = new Map<string, SpineRecordObject>(
+    drainAllPages(spineReader, "node").map((r) => [r.id as string, r]),
+  );
+  counts.nodes = compareCollection("nodes", legacyNodes, spineNodes, divergences, maxSamples, retained?.node);
+
+  // 2. Actors (compare actual reader-visible projected Spine fields, never sidecar copies)
+  const actorIds = new Set([
+    ...Object.keys(legacyState.snapshot.actors),
+    ...Object.keys(legacyState.snapshot.agents),
+  ]);
+  const legacyActors = new Map<string, unknown>();
+  for (const id of actorIds) {
+    legacyActors.set(
+      id,
+      projectExpectedActorFields(legacyState.snapshot.actors[id], legacyState.snapshot.agents[id]),
+    );
+  }
+  const spineActors = new Map<string, unknown>();
+  for (const row of drainAllPages(spineReader, "actor")) {
+    spineActors.set(row.id as string, projectSpineActorFields(row));
+  }
+  counts.actors = compareCollection("actors", legacyActors, spineActors, divergences, maxSamples, retained?.actor);
+
+  // 3. Endpoints
+  const legacyEndpoints = new Map<string, AgentEndpoint>(Object.entries(legacyState.snapshot.endpoints));
+  const spineEndpoints = new Map<string, unknown>(
+    drainAllPages(spineReader, "endpoint").map((r) => [r.id as string, normalizeSpineEndpoint(r)]),
+  );
+  counts.endpoints = compareCollection("endpoints", legacyEndpoints, spineEndpoints, divergences, maxSamples, retained?.endpoint);
+
+  // 4. Conversations
+  const legacyConversations = new Map<string, ConversationDefinition>(
+    Object.entries(legacyState.snapshot.conversations),
+  );
+  const spineConversations = new Map<string, unknown>(
+    drainAllPages(spineReader, "conversation").map((r) => [r.id as string, stripSpineConversationMeta(r)]),
+  );
+  counts.conversations = compareCollection(
+    "conversations",
+    legacyConversations,
+    spineConversations,
+    divergences,
+    maxSamples,
+    retained?.conversation,
+  );
+
+  // 5. Members (read cursors)
+  const legacyMembers = new Map<string, ConversationReadCursor>();
+  for (const cur of Object.values(legacyState.snapshot.readCursors)) {
+    legacyMembers.set(memberCompositeId(cur.conversationId, cur.actorId), cur);
+  }
+  const spineMembers = new Map<string, unknown>(
+    drainAllPages(spineReader, "member").map((r) => [
+      memberCompositeId(r.conversationId as string, r.actorId as string),
+      normalizeSpineMember(r),
+    ]),
+  );
+  counts.members = compareCollection("members", legacyMembers, spineMembers, divergences, maxSamples, retained?.member);
+
+  // 6. Messages (hydrates >64 KiB offloaded blobs for full bit-for-bit verification)
+  const legacyMessages = new Map<string, MessageRecord>(Object.entries(legacyState.snapshot.messages));
+  const spineMessages = new Map<string, unknown>(
+    drainAllPages(spineReader, "message").map((r) => [r.id as string, normalizeSpineMessage(r, spineReader)]),
+  );
+  counts.messages = compareCollection("messages", legacyMessages, spineMessages, divergences, maxSamples, retained?.message);
+
+  // 7. Invocations
+  const legacyInvocations = new Map<string, InvocationRequest>(Object.entries(legacyState.snapshot.invocations));
+  const spineInvocations = new Map<string, unknown>(
+    drainAllPages(spineReader, "invocation").map((r) => [r.id as string, normalizeSpineInvocation(r)]),
+  );
+  counts.invocations = compareCollection(
+    "invocations",
+    legacyInvocations,
+    spineInvocations,
+    divergences,
+    maxSamples,
+    retained?.invocation,
+  );
+
+  // 8. Flights
+  const legacyFlights = new Map<string, FlightRecord>(Object.entries(legacyState.snapshot.flights));
+  const spineFlights = new Map<string, unknown>(
+    drainAllPages(spineReader, "flight").map((r) => [r.id as string, normalizeSpineFlight(r)]),
+  );
+  counts.flights = compareCollection("flights", legacyFlights, spineFlights, divergences, maxSamples, retained?.flight);
+
+  // 9. Deliveries
+  const legacyDeliveries = new Map<string, DeliveryIntent>();
+  if (legacyState.deliveries instanceof Map) {
+    for (const [id, del] of legacyState.deliveries) legacyDeliveries.set(id, del);
+  } else if (legacyState.deliveries) {
+    for (const [id, del] of Object.entries(legacyState.deliveries)) legacyDeliveries.set(id, del);
+  }
+  const spineDeliveries = new Map<string, unknown>(
+    drainAllPages(spineReader, "delivery").map((r) => [r.id as string, normalizeSpineDelivery(r)]),
+  );
+  counts.deliveries = compareCollection(
+    "deliveries",
+    legacyDeliveries,
+    spineDeliveries,
+    divergences,
+    maxSamples,
+    retained?.delivery,
+  );
+
+  let totalMatched = 0;
+  let totalDiverged = 0;
+  for (const summary of Object.values(counts)) {
+    totalMatched += summary.matched;
+    totalDiverged += summary.diverged;
+  }
+
+  return {
+    ok: totalDiverged === 0,
+    matched: totalMatched,
+    divergences,
+    counts,
+  };
+}

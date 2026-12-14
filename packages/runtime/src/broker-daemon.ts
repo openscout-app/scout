@@ -392,6 +392,8 @@ import { BrokerControlStreamService } from "./broker-control-stream-service.js";
 import { json } from "./broker-http-helpers.js";
 import { targetSkills } from "./broker-skills.js";
 import { createBrokerHttpRouter, type BrokerHttpRouterDeps } from "./broker-http-router.js";
+import { createSpineDaemonBridge, resolveSpineMode } from "./spine/daemon-bridge.js";
+import { assertSafeJournalPath } from "./spine/path-safety.js";
 import { BrokerRequestReceipts, ProvenRequestFailure, RetryablePreEffectFailure } from "./broker-request-receipts.js";
 import { resolveSessionWorkspace } from "./agent-workspace.js";
 import { WorktreeRetirementService } from "./agent-workspace-retirement.js";
@@ -769,6 +771,9 @@ const messageHistory=process.env.OPENSCOUT_BROKER_DISK_HISTORY !== "1" ? undefin
 if (messageHistory && retentionDays > 0) {
   console.warn("[openscout-runtime] history rotation: message eviction is not implemented under OPENSCOUT_BROKER_DISK_HISTORY; messages are retained until that lands");
 }
+if (resolveSpineMode(process.env) !== "off") {
+  assertSafeJournalPath(journalPath);
+}
 const journal = new FileBackedBrokerJournal(journalPath, {
   dispatchJobHistory: historicalReader,
   messageHistory,
@@ -1066,6 +1071,13 @@ const mcpEvents = process.env.OPENSCOUT_MCP_EVENTS === "1" && sharedControlPlane
       channel: (id) => runtime.conversation(id),
     }, { permits: (principal, target) => operatorHub.permits(principal, { ...target, host: nodeId }) })
   : undefined;
+const spineBridge = await createSpineDaemonBridge({
+  controlHome,
+  journalPath,
+  nodeId,
+  env: process.env,
+  log: (message) => console.log(message),
+});
 const durableStore = new BrokerDurableStore({
   memoryMaintenance,
   deferProjection: () => deferStartupProjection,
@@ -1075,7 +1087,10 @@ const durableStore = new BrokerDurableStore({
   threadEvents,
   eventPublisher: { notifyCommitted(entries) {
     try { jetStreamService?.notifyCommitted(entries); }
-    finally { mcpEvents?.capture(entries); }
+    finally {
+      try { mcpEvents?.capture(entries); }
+      finally { spineBridge?.notifyCommitted(entries); }
+    }
   } },
 });
 // Before the broker admits a single write: a first-enable `now` boundary has
@@ -5688,7 +5703,9 @@ async function routeBrokerHttpRequest(
   request: RuntimeHttpRequestLike,
   response: RuntimeHttpResponseLike,
 ): Promise<void> {
-  if (!startupTrafficGate.admits(request.method, request.url ?? "/")) {
+  const rawUrl = request.url ?? "/";
+  const gateTarget = spineBridge?.canonicalizeGateTarget(rawUrl) ?? rawUrl;
+  if (!startupTrafficGate.admits(request.method, gateTarget)) {
     const startup = startupTrafficGate.snapshot();
     json(response, 503, {
       error: "broker_restoring",
@@ -5698,6 +5715,9 @@ async function routeBrokerHttpRequest(
       startup,
       retryable: true,
     });
+    return;
+  }
+  if (spineBridge && await spineBridge.handleNodeRequest(request, response)) {
     return;
   }
   await routeRequest(request, response).catch((error) => {
@@ -6428,6 +6448,7 @@ async function shutdownBroker(exitCode = 0): Promise<void> {
   sharedControlPlaneStore?.close();
   historicalReader.close();
   await Promise.all([closeServer(socketServer), closeServer(server)]);
+  spineBridge?.close();
   await journal.close();
   await unlink(brokerSocketPath).catch(() => undefined);
   await unlink(resolveOpenScoutSupportPaths().hostInfoPath).catch(() => undefined);

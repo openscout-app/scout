@@ -1,0 +1,7 @@
+{
+  "path": "packages/runtime/src/harness-adapter/acp-config-adapter.ts",
+  "symbol": "node:child_process",
+  "category": "process-lifecycle",
+  "reason": "Config-driven ACP adapter spawns async probe and ACP stdio harness processes",
+  "owner": "runtime"
+}

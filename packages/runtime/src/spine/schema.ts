@@ -1,0 +1,372 @@
+import { randomUUID } from "node:crypto";
+import type { ControlPlaneSqliteDatabase } from "../sqlite-adapter.js";
+import {
+  SPINE_SCHEMA_VERSION,
+  type SpineHead,
+  type SpineSynchronousMode,
+} from "./types.js";
+
+export const SPINE_MMAP_SIZE_BYTES = 268435456;
+export const SPINE_BUSY_TIMEOUT_MS = 5000;
+
+export function applySpineWriterPragmas(
+  db: ControlPlaneSqliteDatabase,
+  synchronous: SpineSynchronousMode = "NORMAL",
+): void {
+  db.exec(`PRAGMA journal_mode = WAL;`);
+  db.exec(`PRAGMA synchronous = ${synchronous};`);
+  db.exec(`PRAGMA foreign_keys = ON;`);
+  db.exec(`PRAGMA busy_timeout = ${SPINE_BUSY_TIMEOUT_MS};`);
+  db.exec(`PRAGMA mmap_size = ${SPINE_MMAP_SIZE_BYTES};`);
+  db.exec(`PRAGMA temp_store = MEMORY;`);
+}
+
+export function applySpineReaderPragmas(db: ControlPlaneSqliteDatabase): void {
+  db.exec(`PRAGMA query_only = ON;`);
+  db.exec(`PRAGMA foreign_keys = ON;`);
+  db.exec(`PRAGMA busy_timeout = ${SPINE_BUSY_TIMEOUT_MS};`);
+  db.exec(`PRAGMA mmap_size = ${SPINE_MMAP_SIZE_BYTES};`);
+  db.exec(`PRAGMA temp_store = MEMORY;`);
+}
+
+export const SPINE_STORE_META_SQL =
+  "SELECT node_id, store_id, store_epoch, schema_version, min_retained_seq FROM store_meta WHERE singleton = 1";
+export const SPINE_JOURNAL_SYNC_READ_SQL =
+  "SELECT journal_sync_json FROM store_meta WHERE singleton = 1";
+export const SPINE_JOURNAL_SYNC_WRITE_SQL =
+  "UPDATE store_meta SET journal_sync_json = ?1 WHERE singleton = 1";
+export const SPINE_HEAD_LOG_SQL = "SELECT seq FROM log WHERE seq >= 0 ORDER BY seq DESC LIMIT 1";
+
+export const SPINE_SCHEMA_DDL = `
+CREATE TABLE IF NOT EXISTS store_meta (
+  singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+  node_id TEXT NOT NULL,
+  store_id TEXT NOT NULL,
+  store_epoch INTEGER NOT NULL,
+  schema_version INTEGER NOT NULL,
+  min_retained_seq INTEGER NOT NULL DEFAULT 0,
+  journal_sync_json TEXT
+);
+
+CREATE TABLE IF NOT EXISTS log (
+  seq INTEGER PRIMARY KEY AUTOINCREMENT,
+  ts INTEGER NOT NULL,
+  coll TEXT NOT NULL,
+  id TEXT NOT NULL,
+  rev INTEGER NOT NULL,
+  op TEXT NOT NULL CHECK (op IN ('put', 'del')),
+  idem TEXT UNIQUE
+);
+CREATE INDEX IF NOT EXISTS idx_log_coll_id_seq ON log(coll, id, seq DESC);
+
+CREATE TABLE IF NOT EXISTS node (
+  id TEXT PRIMARY KEY,
+  mesh_id TEXT NOT NULL,
+  name TEXT NOT NULL,
+  host_name TEXT,
+  advertise_scope TEXT NOT NULL,
+  broker_url TEXT,
+  web_url TEXT,
+  public_key TEXT,
+  trust_tier TEXT,
+  rev INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  data_json TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS actor (
+  id TEXT PRIMARY KEY,
+  kind TEXT NOT NULL,
+  display_name TEXT NOT NULL,
+  handle TEXT,
+  agent_class TEXT,
+  authority_node_id TEXT,
+  owner_id TEXT,
+  home_node_id TEXT,
+  rev INTEGER NOT NULL,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  data_json TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_actor_kind_id ON actor(kind, id);
+CREATE INDEX IF NOT EXISTS idx_actor_handle ON actor(handle, id) WHERE handle IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_actor_authority_id ON actor(authority_node_id, id) WHERE authority_node_id IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS endpoint (
+  id TEXT PRIMARY KEY,
+  actor_id TEXT NOT NULL,
+  node_id TEXT NOT NULL,
+  transport TEXT NOT NULL,
+  state TEXT NOT NULL,
+  lease_until INTEGER,
+  capabilities_json TEXT NOT NULL DEFAULT '[]',
+  rev INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  data_json TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_endpoint_actor_id ON endpoint(actor_id, id);
+CREATE INDEX IF NOT EXISTS idx_endpoint_node_id ON endpoint(node_id, id);
+CREATE INDEX IF NOT EXISTS idx_endpoint_state_id ON endpoint(state, id);
+CREATE INDEX IF NOT EXISTS idx_endpoint_lease_until ON endpoint(lease_until, id) WHERE lease_until IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS conversation (
+  id TEXT PRIMARY KEY,
+  kind TEXT NOT NULL,
+  title TEXT NOT NULL,
+  visibility TEXT NOT NULL,
+  share_mode TEXT NOT NULL,
+  authority_node_id TEXT NOT NULL,
+  last_seq INTEGER NOT NULL DEFAULT 0,
+  last_message_id TEXT,
+  last_message_at INTEGER NOT NULL DEFAULT 0,
+  message_count INTEGER NOT NULL DEFAULT 0,
+  preview_text TEXT,
+  rev INTEGER NOT NULL,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  data_json TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_conversation_recent ON conversation(last_seq DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_conversation_kind_recent ON conversation(kind, last_seq DESC, id DESC);
+
+CREATE TABLE IF NOT EXISTS member (
+  conversation_id TEXT NOT NULL,
+  actor_id TEXT NOT NULL,
+  read_seq INTEGER NOT NULL DEFAULT 0,
+  last_read_message_id TEXT,
+  last_read_at INTEGER NOT NULL DEFAULT 0,
+  rev INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  data_json TEXT NOT NULL,
+  PRIMARY KEY (conversation_id, actor_id)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_member_actor_conv ON member(actor_id, conversation_id);
+
+CREATE TABLE IF NOT EXISTS message (
+  conversation_id TEXT NOT NULL,
+  seq INTEGER NOT NULL,
+  id TEXT NOT NULL,
+  actor_id TEXT NOT NULL,
+  origin_node_id TEXT NOT NULL,
+  msg_class TEXT NOT NULL,
+  body TEXT,
+  body_ref_only INTEGER NOT NULL DEFAULT 0 CHECK (body_ref_only IN (0, 1)),
+  body_blob_sha256 TEXT,
+  body_bytes INTEGER NOT NULL DEFAULT 0,
+  reply_to_message_id TEXT,
+  visibility TEXT NOT NULL,
+  policy TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  rev INTEGER NOT NULL,
+  data_json TEXT NOT NULL,
+  CHECK (
+    (body_ref_only = 0 AND body IS NOT NULL AND body_blob_sha256 IS NULL)
+    OR (
+      body_ref_only = 1
+      AND body IS NULL
+      AND body_blob_sha256 IS NOT NULL
+      AND length(body_blob_sha256) = 64
+      AND length(CAST(body_blob_sha256 AS BLOB)) = 64
+      AND body_blob_sha256 NOT GLOB '*[^0-9a-f]*'
+    )
+  ),
+  PRIMARY KEY (conversation_id, seq)
+) WITHOUT ROWID;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_message_id ON message(id);
+CREATE INDEX IF NOT EXISTS idx_message_actor_seq ON message(actor_id, seq DESC);
+
+CREATE TABLE IF NOT EXISTS invocation (
+  id TEXT PRIMARY KEY,
+  requester_id TEXT NOT NULL,
+  requester_node_id TEXT NOT NULL,
+  target_actor_id TEXT NOT NULL,
+  target_node_id TEXT,
+  parent_id TEXT,
+  conversation_id TEXT,
+  message_id TEXT,
+  action TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  rev INTEGER NOT NULL,
+  data_json TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_invocation_created ON invocation(created_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_invocation_requester ON invocation(requester_id, created_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_invocation_target ON invocation(target_actor_id, created_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_invocation_parent ON invocation(parent_id, created_at DESC, id DESC) WHERE parent_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_invocation_conversation ON invocation(conversation_id, created_at DESC, id DESC) WHERE conversation_id IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS flight (
+  id TEXT PRIMARY KEY,
+  invocation_id TEXT NOT NULL,
+  generation INTEGER NOT NULL DEFAULT 1,
+  requester_id TEXT NOT NULL,
+  target_actor_id TEXT NOT NULL,
+  state TEXT NOT NULL,
+  next_move_owner TEXT,
+  execution_resolution_json TEXT,
+  started_at INTEGER,
+  completed_at INTEGER,
+  rev INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  data_json TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_flight_invocation_gen ON flight(invocation_id, generation DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_flight_updated ON flight(updated_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_flight_state_updated ON flight(state, updated_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_flight_target_updated ON flight(target_actor_id, updated_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_flight_target_state ON flight(target_actor_id, state, updated_at DESC, id DESC);
+
+CREATE TABLE IF NOT EXISTS delivery (
+  id TEXT PRIMARY KEY,
+  message_id TEXT,
+  invocation_id TEXT,
+  target_id TEXT NOT NULL,
+  target_node_id TEXT,
+  transport TEXT NOT NULL,
+  status TEXT NOT NULL,
+  lease_owner TEXT,
+  lease_generation INTEGER NOT NULL DEFAULT 0,
+  lease_expires_at INTEGER,
+  next_attempt_at INTEGER,
+  rev INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  data_json TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_delivery_updated ON delivery(updated_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_delivery_target_status ON delivery(target_id, status, updated_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_delivery_status_updated ON delivery(status, updated_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_delivery_status_lease ON delivery(status, lease_expires_at, id);
+CREATE INDEX IF NOT EXISTS idx_delivery_invocation ON delivery(invocation_id, id) WHERE invocation_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_delivery_message ON delivery(message_id, id) WHERE message_id IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS decision (
+  id TEXT PRIMARY KEY,
+  kind TEXT NOT NULL,
+  status TEXT NOT NULL,
+  actor_id TEXT,
+  flight_id TEXT,
+  conversation_id TEXT,
+  default_action TEXT,
+  decided_by TEXT,
+  decided_at INTEGER,
+  decided_without_operator INTEGER NOT NULL DEFAULT 0,
+  expires_at INTEGER,
+  rev INTEGER NOT NULL,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  data_json TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_decision_created ON decision(created_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_decision_status_created ON decision(status, created_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_decision_flight ON decision(flight_id, created_at DESC, id DESC) WHERE flight_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_decision_without_op ON decision(decided_without_operator, decided_at DESC, id DESC);
+
+CREATE TABLE IF NOT EXISTS grant (
+  id TEXT PRIMARY KEY,
+  kind TEXT NOT NULL,
+  subject_id TEXT NOT NULL,
+  scope TEXT NOT NULL,
+  status TEXT NOT NULL,
+  issued_at INTEGER NOT NULL,
+  expires_at INTEGER,
+  revoked_at INTEGER,
+  rev INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  data_json TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_grant_subject_id ON grant(subject_id, id);
+CREATE INDEX IF NOT EXISTS idx_grant_subject_status ON grant(subject_id, status, id);
+CREATE INDEX IF NOT EXISTS idx_grant_kind_status ON grant(kind, status, id);
+CREATE INDEX IF NOT EXISTS idx_grant_status_id ON grant(status, id);
+CREATE INDEX IF NOT EXISTS idx_grant_status_expires ON grant(status, expires_at, id);
+
+CREATE TABLE IF NOT EXISTS request_receipt (
+  requester_id TEXT NOT NULL,
+  operation TEXT NOT NULL,
+  request_id TEXT NOT NULL,
+  payload_hash TEXT NOT NULL,
+  seq INTEGER NOT NULL,
+  coll TEXT NOT NULL,
+  record_id TEXT NOT NULL,
+  rev INTEGER NOT NULL,
+  result_json TEXT,
+  created_at INTEGER NOT NULL,
+  PRIMARY KEY (requester_id, operation, request_id)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_request_receipt_seq ON request_receipt(seq);
+
+CREATE TABLE IF NOT EXISTS show (
+  id TEXT PRIMARY KEY,
+  conversation_id TEXT,
+  actor_id TEXT NOT NULL,
+  title TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  rev INTEGER NOT NULL,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  data_json TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_show_created ON show(created_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_show_conversation ON show(conversation_id, created_at DESC, id DESC) WHERE conversation_id IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS quota_observation (
+  id TEXT PRIMARY KEY,
+  provider_id TEXT NOT NULL,
+  scope TEXT NOT NULL,
+  observed_at INTEGER NOT NULL,
+  rev INTEGER NOT NULL,
+  data_json TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_quota_time ON quota_observation(observed_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_quota_provider_time ON quota_observation(provider_id, observed_at DESC, id DESC);
+`;
+
+type StoreMetaRow = {
+  node_id: string;
+  store_id: string;
+  store_epoch: number;
+  schema_version: number;
+  min_retained_seq: number;
+};
+
+export function initializeSpineSchema(
+  db: ControlPlaneSqliteDatabase,
+  options: { nodeId?: string; storeId?: string; storeEpoch?: number } = {},
+): SpineHead {
+  db.exec(SPINE_SCHEMA_DDL);
+
+  // Idempotent additive column migration for databases created before journal_sync_json existed.
+  const metaCols = db.query<{ name: string }>("PRAGMA table_info(store_meta)").all();
+  if (!metaCols.some((c) => c.name === "journal_sync_json")) {
+    db.exec("ALTER TABLE store_meta ADD COLUMN journal_sync_json TEXT;");
+  }
+
+  const existing = db.query<StoreMetaRow>(SPINE_STORE_META_SQL).get();
+
+  if (!existing) {
+    const nodeId = options.nodeId?.trim() || `node_${randomUUID()}`;
+    const storeId = options.storeId?.trim() || `store_${randomUUID()}`;
+    const storeEpoch = options.storeEpoch ?? 1;
+    db.query(
+      "INSERT INTO store_meta (singleton, node_id, store_id, store_epoch, schema_version, min_retained_seq) VALUES (1, ?1, ?2, ?3, ?4, 0)",
+    ).run(nodeId, storeId, storeEpoch, SPINE_SCHEMA_VERSION);
+  }
+
+  return readSpineHead(db);
+}
+
+export function readSpineHead(db: ControlPlaneSqliteDatabase): SpineHead {
+  const meta = db.query<StoreMetaRow>(SPINE_STORE_META_SQL).get();
+  if (!meta) {
+    throw new Error("spine store_meta row is missing");
+  }
+  const latest = db.query<{ seq: number | null }>(SPINE_HEAD_LOG_SQL).get();
+  return {
+    nodeId: meta.node_id,
+    storeId: meta.store_id,
+    storeEpoch: meta.store_epoch,
+    seq: latest?.seq ?? meta.min_retained_seq,
+    minSeq: meta.min_retained_seq,
+    schemaVersion: meta.schema_version,
+  };
+}

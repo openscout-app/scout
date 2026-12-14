@@ -241,6 +241,12 @@
       "import": "./dist/harness-catalog.js",
       "default": "./dist/harness-catalog.js"
     },
+    "./harness-adapter": {
+      "bun": "./src/harness-adapter/index.ts",
+      "types": "./dist/harness-adapter/index.d.ts",
+      "import": "./dist/harness-adapter/index.js",
+      "default": "./dist/harness-adapter/index.js"
+    },
     "./dist-access": {
       "bun": "./src/dist-access.ts",
       "types": "./dist/dist-access.d.ts",
@@ -673,6 +679,12 @@
       "types": "./dist/task-callback-sandbox.d.ts",
       "import": "./dist/task-callback-sandbox.js",
       "default": "./dist/task-callback-sandbox.js"
+    },
+    "./spine": {
+      "bun": "./src/spine/index.ts",
+      "types": "./dist/spine/index.d.ts",
+      "import": "./dist/spine/index.js",
+      "default": "./dist/spine/index.js"
     }
   },
   "types": "./dist/index.d.ts",
