@@ -316,18 +316,27 @@ describe("SpineSyncEngine 3-step loop & resync recovery", () => {
             headers: { "content-type": "application/json", "Scout-Seq": "9", "Scout-Store": "ep-1" },
           });
         }
+        if (path === "/v1/messages/future") {
+          // Future hydrated record (seq=11 > event.seq=10) with NO rev -> must use rev=0 so real (11, 3) wins!
+          return new Response(JSON.stringify({ record: { id: "future", seq: 11, body: "future-no-rev" } }), {
+            status: 200,
+            headers: { "content-type": "application/json", "Scout-Seq": "11", "Scout-Store": "ep-1" },
+          });
+        }
         if (path === "/v1/changes/stream") {
           const sse = [
             'id: ep-1:6\ndata: {"seq":6,"rev":6,"coll":"messages","id":"x","op":"upsert","refOnly":true}\n\n',
             'id: ep-1:7\ndata: {"seq":7,"rev":7,"coll":"messages","id":"y","op":"upsert","refOnly":true}\n\n',
             'id: ep-1:8\ndata: {"seq":8,"rev":8,"coll":"messages","id":"z","op":"upsert","refOnly":true}\n\n',
             'id: ep-1:9\ndata: {"seq":9,"rev":9,"coll":"messages","id":"w","op":"upsert","refOnly":true}\n\n',
+            'id: ep-1:10\ndata: {"seq":10,"rev":10,"coll":"messages","id":"future","op":"upsert","refOnly":true}\n\n',
+            'id: ep-1:11\ndata: {"seq":11,"rev":3,"coll":"messages","id":"future","op":"upsert","record":{"id":"future","seq":11,"rev":3,"body":"authoritative-11-3"}}\n\n',
           ].join("");
           return new Response(new ReadableStream({
             start(c) { c.enqueue(new TextEncoder().encode(sse)); },
           }), {
             status: 200,
-            headers: { "content-type": "text/event-stream", "Scout-Seq": "9", "Scout-Store": "ep-1" },
+            headers: { "content-type": "text/event-stream", "Scout-Seq": "11", "Scout-Store": "ep-1" },
           });
         }
         return new Response("not found", { status: 404 });
@@ -337,7 +346,7 @@ describe("SpineSyncEngine 3-step loop & resync recovery", () => {
     const engine = createSyncEngine({ client, mounted: [{ collection: "messages" }] });
     try {
       await engine.start();
-      await engine.waitForSeq(9);
+      await engine.waitForSeq(11);
       const x = engine.store.getEntry<{ id: string; body: string }>("messages", "x");
       expect(x?.seq).toBe(5);
       expect(x?.rev).toBe(5);
@@ -345,6 +354,10 @@ describe("SpineSyncEngine 3-step loop & resync recovery", () => {
       expect(engine.store.get("messages", "y")).toBeUndefined();
       expect(engine.store.get("messages", "z")).toBeUndefined();
       expect(engine.store.get("messages", "w")).toBeUndefined();
+      const fut = engine.store.getEntry<{ id: string; body: string }>("messages", "future");
+      expect(fut?.seq).toBe(11);
+      expect(fut?.rev).toBe(3);
+      expect(fut?.record?.body).toBe("authoritative-11-3");
     } finally {
       await engine.stop();
     }
@@ -471,6 +484,30 @@ describe("SpineSyncEngine 3-step loop & resync recovery", () => {
     } finally {
       await preserveEngine.stop();
     }
+
+    // 5. Custom spec.load() returning blank Scout-Store / fractional Scout-Seq fails closed.
+    const badCustomEngine = createSyncEngine({
+      client: missingStoreClient,
+      mounted: [{
+        collection: "messages",
+        load: async () => ({ items: [{ id: "bad", rev: 1, seq: 1 }], meta: { store: "   ", seq: 1.5 } }),
+      }],
+    });
+    await expect(badCustomEngine.start()).rejects.toBeInstanceOf(StoreEpochMismatchError);
+    expect(badCustomEngine.store.size).toBe(0);
+
+    // 6. Empty mounted: [] with /v1/head missing valid seq (Scout-Seq: wat, no body seq) fails instead of fabricating seq=0.
+    const badHeadClient = createSpineClient({
+      baseUrl: "http://localhost",
+      fetch: async () =>
+        new Response(JSON.stringify({ nodeId: "n", storeId: "ep-1", storeEpoch: "ep-1" }), {
+          status: 200,
+          headers: { "content-type": "application/json", "Scout-Seq": "wat", "Scout-Store": "ep-1" },
+        }),
+    });
+    const badHeadEngine = createSyncEngine({ client: badHeadClient, mounted: [] });
+    await expect(badHeadEngine.start()).rejects.toThrow();
+    expect(badHeadEngine.seq).toBeNull();
   });
 
   test("B4: stop() during bootstrap blocks post-stop publication, concurrent start() is idempotent, and restart across epoch replaces state", async () => {
@@ -627,6 +664,52 @@ describe("SpineSyncEngine 3-step loop & resync recovery", () => {
     } finally {
       await raceEngine.stop();
     }
+
+    // 5. Reentrant stop() invoked inside user-supplied getRev() callback blocks stale hydration mutation.
+    let reentrantTriggered!: () => void;
+    const reentrantDone = new Promise<void>((r) => { reentrantTriggered = r; });
+    const reentrantClient = createSpineClient({
+      baseUrl: "http://localhost",
+      fetch: async (url) => {
+        const path = new URL(url).pathname;
+        if (path === "/v1/messages") {
+          return new Response(JSON.stringify({ items: [], hasMore: false }), {
+            status: 200,
+            headers: { "content-type": "application/json", "Scout-Seq": "1", "Scout-Store": "ep-re" },
+          });
+        }
+        if (path === "/v1/messages/re-1") {
+          return new Response(JSON.stringify({ record: { id: "re-1", seq: 2, rev: 2, body: "must-not-write" } }), {
+            status: 200,
+            headers: { "content-type": "application/json", "Scout-Seq": "2", "Scout-Store": "ep-re" },
+          });
+        }
+        return new Response(new ReadableStream({
+          start(c) {
+            c.enqueue(new TextEncoder().encode('id: ep-re:2\ndata: {"seq":2,"rev":2,"coll":"messages","id":"re-1","op":"upsert","refOnly":true}\n\n'));
+          },
+        }), {
+          status: 200,
+          headers: { "content-type": "text/event-stream", "Scout-Seq": "2", "Scout-Store": "ep-re" },
+        });
+      },
+    });
+    let reentrantEngine!: ReturnType<typeof createSyncEngine>;
+    reentrantEngine = createSyncEngine({
+      client: reentrantClient,
+      mounted: [{
+        collection: "messages",
+        getRev: (item: unknown) => {
+          void reentrantEngine.stop();
+          reentrantTriggered();
+          return (item as { rev?: number }).rev;
+        },
+      }],
+    });
+    await reentrantEngine.start();
+    await reentrantDone;
+    await reentrantEngine.stop();
+    expect(reentrantEngine.store.get("messages", "re-1")).toBeUndefined();
   });
 
   test("B5: transient failure during 410 resync never escapes as an unhandled rejection and recovers automatically", async () => {

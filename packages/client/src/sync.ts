@@ -80,9 +80,15 @@ const defaultId = (item: unknown): string => {
   throw new SpineTransportError("Mounted spine record is missing an `id` field");
 };
 
+const isValidSeq = (v: unknown): v is number => typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
+const trimStore = (v: string | null | undefined): string | null => {
+  const s = v?.trim() ?? "";
+  return s.length > 0 ? s : null;
+};
+
 const defaultNum = (item: unknown, field: "rev" | "seq"): number | undefined => {
   const val = item && typeof item === "object" ? (item as Record<string, unknown>)[field] : undefined;
-  return typeof val === "number" && Number.isSafeInteger(val) && val >= 0 ? val : undefined;
+  return isValidSeq(val) ? val : undefined;
 };
 
 function sleepAbortable(ms: number, signal: AbortSignal): Promise<void> {
@@ -199,16 +205,16 @@ export class SpineSyncEngine {
 
       if (this.opts.mounted.length === 0) {
         const { head, meta } = await this.client.head({ signal });
-        baselineSeq = meta.seq ?? head.seq;
-        baselineStore = meta.store ?? (head.storeEpoch || null);
-        if (!baselineStore) throw new StoreEpochMismatchError("Spine head response is missing Scout-Store / storeEpoch");
+        baselineSeq = isValidSeq(meta.seq) ? meta.seq : isValidSeq(head.seq) ? head.seq : null;
+        baselineStore = trimStore(meta.store) ?? trimStore(head.storeEpoch);
       } else {
         for (const [idx, spec] of this.opts.mounted.entries()) {
           const page = spec.load ? await spec.load(this.client, signal) : await this.client.list(spec.collection, spec.params, { signal });
-          // Fail closed: every mounted page must carry valid Scout-Store and Scout-Seq provenance.
-          if (!page.meta.store || page.meta.seq === null) { provenanceFailed = true; break; }
-          if (baselineStore === null) baselineStore = page.meta.store;
-          else if (page.meta.store !== baselineStore) { provenanceFailed = true; break; }
+          // Fail closed: every mounted page must carry valid trimmed Scout-Store and safe non-negative Scout-Seq.
+          const pageStore = trimStore(page.meta.store);
+          if (!pageStore || !isValidSeq(page.meta.seq)) { provenanceFailed = true; break; }
+          if (baselineStore === null) baselineStore = pageStore;
+          else if (pageStore !== baselineStore) { provenanceFailed = true; break; }
           if (idx === 0) baselineSeq = page.meta.seq;
 
           const getId = spec.getId ?? defaultId;
@@ -223,15 +229,16 @@ export class SpineSyncEngine {
         }
       }
 
-      if (provenanceFailed || baselineSeq === null || !baselineStore) continue;
+      const validStore = trimStore(baselineStore);
+      if (provenanceFailed || !validStore || !isValidSeq(baselineSeq)) continue;
       if (signal.aborted || gen !== this.runGeneration) throw new SpineTransportError("SpineSyncEngine stopped", { aborted: true });
 
-      const epochChanged = this.storeEpochValue !== null && this.storeEpochValue !== baselineStore;
+      const epochChanged = this.storeEpochValue !== null && this.storeEpochValue !== validStore;
       if (resync || epochChanged || this.opts.mounted.length > 0) this.store.replaceAll(staged);
       else for (const entry of staged.entries()) this.store.apply(entry);
       this.seqValue = baselineSeq;
-      this.storeEpochValue = baselineStore;
-      const info: SyncBaselineInfo = { seq: baselineSeq, storeEpoch: baselineStore, resync: resync || epochChanged };
+      this.storeEpochValue = validStore;
+      const info: SyncBaselineInfo = { seq: baselineSeq, storeEpoch: validStore, resync: resync || epochChanged };
       this.opts.onSynced?.(info);
       this.notifyWaiters();
       return info;
@@ -308,6 +315,8 @@ export class SpineSyncEngine {
       const spec = this.opts.mounted.find((m) => m.collection === event.collection);
       const recSeq = spec?.getSeq?.(record) ?? defaultNum(record, "seq");
       const recRev = spec?.getRev?.(record) ?? defaultNum(record, "rev");
+      // Re-check generation after user-supplied getSeq/getRev callbacks in case of reentrant stop/start.
+      if (signal.aborted || gen !== this.runGeneration) return false;
       // Reject stale, conflicting, or unverifiable hydrations rather than fabricating a version.
       if (recSeq !== undefined) {
         if (recSeq < event.seq) return false;
@@ -318,10 +327,10 @@ export class SpineSyncEngine {
       } else if (meta.seq === null || meta.seq < event.seq) {
         return false;
       }
+      const nextRev = recRev ?? (recSeq !== undefined && recSeq > event.seq ? 0 : event.rev);
       return this.store.apply({
         collection: event.collection, id: event.id,
-        rev: recRev ?? (recSeq !== undefined && recSeq > event.seq ? recSeq : event.rev),
-        seq: recSeq ?? event.seq, deleted: false, record,
+        rev: nextRev, seq: recSeq ?? event.seq, deleted: false, record,
       }).changed;
     } catch (error) {
       if (error instanceof SpineTransportError && error.status === 404) return false;

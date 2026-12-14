@@ -523,13 +523,22 @@ describe("@openscout/client transport & six wire shapes", () => {
       expect(retries).toBe(0);
     }
 
-    // Unsafe or fractional JSON seq tokens (including IEEE-754 rounding trap 1.00000000000000001) reject before rounding.
-    for (const badJsonSeq of [unsafe, "1.5", "1.00000000000000001", "-1", "1e2"]) {
+    // Unsafe or fractional JSON seq tokens (including IEEE-754 rounding trap, unicode-escaped keys, and duplicate keys).
+    for (const badPayload of [
+      `{"seq":${unsafe},"coll":"messages","id":"m1","op":"upsert","record":{"id":"m1"}}`,
+      `{"seq":1.5,"coll":"messages","id":"m1","op":"upsert","record":{"id":"m1"}}`,
+      `{"seq":1.00000000000000001,"coll":"messages","id":"m1","op":"upsert","record":{"id":"m1"}}`,
+      `{"seq":-1,"coll":"messages","id":"m1","op":"upsert","record":{"id":"m1"}}`,
+      `{"seq":1e2,"coll":"messages","id":"m1","op":"upsert","record":{"id":"m1"}}`,
+      `{"s\\u0065q":1.00000000000000001,"coll":"messages","id":"m1","op":"upsert","record":{"id":"m1"}}`,
+      `{"seq":1,"seq":2.00000000000000001,"coll":"messages","id":"m1","op":"upsert","record":{"id":"m1"}}`,
+    ]) {
       let retries = 0;
       await expect((async () => {
-        for await (const _ of mkSseClient(
-          `data: {"seq":${badJsonSeq},"coll":"messages","id":"m1","op":"upsert","record":{"id":"m1"}}\n\n`,
-        ).streamChanges({ after: 0, onReconnect: () => { retries += 1; } })) { /* unreachable */ }
+        for await (const _ of mkSseClient(`data: ${badPayload}\n\n`).streamChanges({
+          after: 0,
+          onReconnect: () => { retries += 1; },
+        })) { /* unreachable */ }
       })()).rejects.toBeInstanceOf(SpineTransportError);
       expect(retries).toBe(0);
     }

@@ -76,23 +76,28 @@ function assertSafeRawJsonSeq(raw: string, meta: SpineMeta): void {
   while (i < raw.length) {
     const ch = raw[i]!;
     if (ch === '"') {
-      const start = i + 1;
+      const start = i;
       i += 1;
       while (i < raw.length && raw[i] !== '"') i += raw[i] === "\\" ? 2 : 1;
-      const key = raw.slice(start, i);
+      const rawKey = raw.slice(start, i + 1);
       i += 1;
-      if (depth === 1 && key === "seq") {
-        while (i < raw.length && /\s/.test(raw[i]!)) i += 1;
-        if (raw[i] === ":") {
-          i += 1;
-          while (i < raw.length && /\s/.test(raw[i]!)) i += 1;
-          const valStart = i;
-          while (i < raw.length && !/[\s,}\]]/.test(raw[i]!)) i += 1;
-          const token = raw.slice(valStart, i);
-          if (!/^(?:0|[1-9]\d*)$/.test(token) || parseSafeSeq(token) === undefined) {
-            throw new SpineTransportError(`Invalid or unsafe spine seq token: ${token}`, { meta, retryable: false });
+      if (depth === 1) {
+        let j = i;
+        while (j < raw.length && /\s/.test(raw[j]!)) j += 1;
+        if (raw[j] === ":") {
+          let decoded: unknown;
+          try { decoded = JSON.parse(rawKey); } catch { decoded = undefined; }
+          if (decoded === "seq") {
+            j += 1;
+            while (j < raw.length && /\s/.test(raw[j]!)) j += 1;
+            const valStart = j;
+            while (j < raw.length && !/[\s,}\]]/.test(raw[j]!)) j += 1;
+            const token = raw.slice(valStart, j);
+            if (!/^(?:0|[1-9]\d*)$/.test(token) || parseSafeSeq(token) === undefined) {
+              throw new SpineTransportError(`Invalid or unsafe spine seq token: ${token}`, { meta, retryable: false });
+            }
+            i = j;
           }
-          return;
         }
       }
     } else {
@@ -214,11 +219,23 @@ export class SpineClient {
   /** R1: `GET /v1/head` */
   async head(options?: SpineRequestOptions): Promise<SpineHeadResponse> {
     const { data, meta } = await this.transport.requestJson<Record<string, unknown>>("GET", "/v1/head", { request: options });
-    const storeId = String(data.storeId ?? meta.store ?? "");
+    const rawSeq = data.seq;
+    let seq: number;
+    if (rawSeq !== undefined) {
+      if (typeof rawSeq !== "number" || !Number.isSafeInteger(rawSeq) || rawSeq < 0) {
+        throw new SpineTransportError(`Invalid spine /v1/head seq: ${String(rawSeq)}`, { meta, retryable: false });
+      }
+      seq = rawSeq;
+    } else if (meta.seq !== null) {
+      seq = meta.seq;
+    } else {
+      throw new SpineTransportError("Spine /v1/head response is missing a valid seq", { meta, retryable: false });
+    }
+    const storeId = (typeof data.storeId === "string" ? data.storeId.trim() : "") || (meta.store ?? "");
+    const storeEpoch = (typeof data.storeEpoch === "string" ? data.storeEpoch.trim() : "") || (meta.store ?? "") || storeId;
     const head: SpineHead = {
-      nodeId: String(data.nodeId ?? ""), storeId, storeEpoch: String(data.storeEpoch ?? meta.store ?? storeId),
-      seq: typeof data.seq === "number" ? data.seq : (meta.seq ?? 0),
-      minSeq: typeof data.minSeq === "number" ? data.minSeq : 0,
+      nodeId: String(data.nodeId ?? ""), storeId, storeEpoch, seq,
+      minSeq: typeof data.minSeq === "number" && Number.isSafeInteger(data.minSeq) && data.minSeq >= 0 ? data.minSeq : 0,
       schema: typeof data.schema === "number" || typeof data.schema === "string" ? data.schema : 1,
     };
     return { head, meta };
