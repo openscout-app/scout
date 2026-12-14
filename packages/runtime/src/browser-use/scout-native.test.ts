@@ -7,9 +7,13 @@ import {
   buildScoutBrowserContextScript,
   chromeBundleIdFor,
   createScoutNativeBrowserAdapter,
+  isPersonalChromeAppBinary,
   localScoutBrowserContextOrigin,
   readProfileBrowserPid,
   resolveBrowserProfileProcess,
+  resolveChromeBinary,
+  resolveManagedChrome,
+  resolveRegularChromeBinary,
   SCOUT_BROWSER_CONTEXT_COOKIE,
 } from "./scout-native.ts";
 
@@ -378,10 +382,22 @@ describe("scout-native browser profile process", () => {
   });
 
   test("names the app a Chrome binary belongs to", () => {
+    expect(chromeBundleIdFor("/Applications/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing")).toBe("com.google.chrome.for.testing");
     expect(chromeBundleIdFor("/Applications/Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary")).toBe("com.google.Chrome.canary");
+    expect(chromeBundleIdFor("/Applications/Google Chrome Dev.app/Contents/MacOS/Google Chrome Dev")).toBe("com.google.Chrome.dev");
+    expect(chromeBundleIdFor("/Applications/Google Chrome Beta.app/Contents/MacOS/Google Chrome Beta")).toBe("com.google.Chrome.beta");
     expect(chromeBundleIdFor("/Applications/Chromium.app/Contents/MacOS/Chromium")).toBe("org.chromium.Chromium");
     expect(chromeBundleIdFor("/Applications/Brave Browser.app/Contents/MacOS/Brave Browser")).toBe("com.brave.Browser");
+    expect(chromeBundleIdFor("/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge")).toBe("com.microsoft.edgemac");
+    expect(chromeBundleIdFor("/Applications/Vivaldi.app/Contents/MacOS/Vivaldi")).toBe("com.vivaldi.Vivaldi");
     expect(chromeBundleIdFor("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")).toBe("com.google.Chrome");
+
+    expect(isPersonalChromeAppBinary("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")).toBe(true);
+    expect(isPersonalChromeAppBinary("/Users/dev/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")).toBe(true);
+    expect(isPersonalChromeAppBinary("/Applications/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing")).toBe(false);
+    expect(isPersonalChromeAppBinary("/Applications/Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary")).toBe(false);
+    expect(isPersonalChromeAppBinary("/Applications/Chromium.app/Contents/MacOS/Chromium")).toBe(false);
+    expect(isPersonalChromeAppBinary(process.execPath)).toBe(false);
   });
 
   test("marks only loopback Scout origins with private browser-use virtual space context", async () => {
@@ -550,6 +566,235 @@ describe("scout-native browser profile process", () => {
       expect(fillAttempts).toBe(2);
     } finally {
       cleanup();
+    }
+  });
+});
+
+describe("macOS agent-browser Chrome bundle isolation", () => {
+  const MAC_HOME = "/Users/tester";
+  const MAC_SUPPORT = "/Users/tester/Library/Application Support";
+  const REGULAR_CHROME = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
+  const CHROME_FOR_TESTING = "/Applications/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing";
+  const CHROMIUM = "/Applications/Chromium.app/Contents/MacOS/Chromium";
+  const CANARY = "/Applications/Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary";
+  const DEV = "/Applications/Google Chrome Dev.app/Contents/MacOS/Google Chrome Dev";
+  const BETA = "/Applications/Google Chrome Beta.app/Contents/MacOS/Google Chrome Beta";
+  const BRAVE = "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser";
+
+  function macOpts(installed: readonly string[], dirs: Record<string, string[]> = {}, env: Record<string, string | undefined> = {}) {
+    const present = new Set(installed);
+    return {
+      platform: "darwin" as const,
+      arch: "arm64",
+      env,
+      homeDir: MAC_HOME,
+      supportDir: MAC_SUPPORT,
+      exists: (p: string) => present.has(p),
+      readDir: (p: string) => dirs[p] ?? [],
+    };
+  }
+
+  test("prefers distinct-bundle Chromium browsers ahead of regular Google Chrome on macOS", () => {
+    // Chrome for Testing beats everything else including regular Chrome.
+    expect(resolveChromeBinary(undefined, macOpts([REGULAR_CHROME, BRAVE, CANARY, CHROMIUM, CHROME_FOR_TESTING]))).toBe(CHROME_FOR_TESTING);
+
+    // Distinct-bundle apps follow Chrome for Testing in priority order.
+    expect(resolveChromeBinary(undefined, macOpts([REGULAR_CHROME, BRAVE, BETA, DEV, CANARY, CHROMIUM]))).toBe(CHROMIUM);
+    expect(resolveChromeBinary(undefined, macOpts([REGULAR_CHROME, BRAVE, BETA, DEV, CANARY]))).toBe(CANARY);
+    expect(resolveChromeBinary(undefined, macOpts([REGULAR_CHROME, BRAVE, BETA, DEV]))).toBe(DEV);
+    expect(resolveChromeBinary(undefined, macOpts([REGULAR_CHROME, BRAVE, BETA]))).toBe(BETA);
+    expect(resolveChromeBinary(undefined, macOpts([REGULAR_CHROME, BRAVE]))).toBe(BRAVE);
+
+    // Regular Google Chrome is only used as a last-resort fallback.
+    expect(resolveChromeBinary(undefined, macOpts([REGULAR_CHROME]))).toBe(REGULAR_CHROME);
+    expect(resolveChromeBinary(undefined, macOpts([]))).toBeNull();
+  });
+
+  test("discovers Puppeteer and Playwright Chrome for Testing caches (newest version + native arch, skipping headless shell)", () => {
+    const puppeteerRoot = join(MAC_HOME, ".cache/puppeteer/chrome");
+    const puppeteerOld = join(puppeteerRoot, "mac_arm-131.0.6778.204/chrome-mac-arm64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing");
+    const puppeteerNew = join(puppeteerRoot, "mac_arm-140.0.7339.80/chrome-mac-arm64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing");
+    const puppeteerIntel = join(puppeteerRoot, "mac-141.0.7390.1/chrome-mac-x64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing");
+
+    expect(
+      resolveChromeBinary(
+        undefined,
+        macOpts(
+          [REGULAR_CHROME, CHROMIUM, puppeteerOld, puppeteerNew, puppeteerIntel],
+          { [puppeteerRoot]: ["mac_arm-131.0.6778.204", "mac-141.0.7390.1", "mac_arm-140.0.7339.80"] },
+        ),
+      ),
+    ).toBe(puppeteerNew);
+
+    const playwrightRoot = join(MAC_HOME, "Library/Caches/ms-playwright");
+    const playwrightOld = join(playwrightRoot, "chromium-1148/chrome-mac/Chromium.app/Contents/MacOS/Chromium");
+    const playwrightNew = join(playwrightRoot, "chromium-1208/chrome-mac-arm64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing");
+    const headlessShell = join(playwrightRoot, "chromium_headless_shell-1300/chrome-mac-arm64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing");
+
+    expect(
+      resolveChromeBinary(
+        undefined,
+        macOpts(
+          [REGULAR_CHROME, playwrightOld, playwrightNew, headlessShell],
+          { [playwrightRoot]: ["chromium-1148", "chromium_headless_shell-1300", "chromium-1208"] },
+        ),
+      ),
+    ).toBe(playwrightNew);
+  });
+
+  test("honors explicit override, SCOUT_CHROME_BIN, and CHROME_PATH ahead of auto-discovery", () => {
+    const customBin = "/opt/custom/Chromium.app/Contents/MacOS/Chromium";
+    const envBin = "/opt/env/Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary";
+    const chromePathBin = "/opt/path/Brave Browser.app/Contents/MacOS/Brave Browser";
+
+    const installed = [REGULAR_CHROME, CHROME_FOR_TESTING, customBin, envBin, chromePathBin];
+    expect(
+      resolveChromeBinary(
+        customBin,
+        macOpts(installed, {}, { SCOUT_CHROME_BIN: envBin, CHROME_PATH: chromePathBin }),
+      ),
+    ).toBe(customBin);
+    expect(
+      resolveChromeBinary(
+        undefined,
+        macOpts(installed, {}, { SCOUT_CHROME_BIN: envBin, CHROME_PATH: chromePathBin }),
+      ),
+    ).toBe(envBin);
+    expect(
+      resolveChromeBinary(
+        undefined,
+        macOpts(installed, {}, { CHROME_PATH: chromePathBin }),
+      ),
+    ).toBe(chromePathBin);
+  });
+
+  test("keeps regular Chrome handoffs targeting Google Chrome.app even when isolated browsers exist", () => {
+    expect(
+      resolveRegularChromeBinary(undefined, macOpts([REGULAR_CHROME, CHROME_FOR_TESTING, CHROMIUM, CANARY])),
+    ).toBe(REGULAR_CHROME);
+    expect(
+      resolveRegularChromeBinary(CANARY, macOpts([REGULAR_CHROME, CANARY])),
+    ).toBe(CANARY);
+  });
+
+  test("surfaces macOS com.google.Chrome collision warnings in health, profiles, and open receipts when falling back", async () => {
+    // 1. Direct resolution metadata: isolated vs colliding vs Linux.
+    const isolated = resolveManagedChrome(undefined, macOpts([REGULAR_CHROME, CHROME_FOR_TESTING]));
+    expect(isolated).toEqual({
+      binary: CHROME_FOR_TESTING,
+      bundleId: "com.google.chrome.for.testing",
+      sharesPersonalChromeBundle: false,
+    });
+
+    const colliding = resolveManagedChrome(undefined, macOpts([REGULAR_CHROME]));
+    expect(colliding?.binary).toBe(REGULAR_CHROME);
+    expect(colliding?.bundleId).toBe("com.google.Chrome");
+    expect(colliding?.sharesPersonalChromeBundle).toBe(true);
+    expect(colliding?.isolationWarning).toContain("com.google.Chrome");
+    expect(colliding?.isolationWarning).toContain("SCOUT_CHROME_BIN");
+
+    const linux = resolveManagedChrome(undefined, {
+      platform: "linux",
+      env: {},
+      exists: (p) => p === "/usr/bin/google-chrome",
+      readDir: () => [],
+    });
+    expect(linux).toEqual({
+      binary: "/usr/bin/google-chrome",
+      bundleId: "com.google.Chrome",
+      sharesPersonalChromeBundle: false,
+    });
+
+    // 2. Adapter health(), profiles, and open surface the warning when only Google Chrome.app exists.
+    const { dir, cleanup } = makeSupportDir();
+    try {
+      let launched = false;
+      const collidingAdapter = createScoutNativeBrowserAdapter({
+        supportDir: dir,
+        cdpPort: 9411,
+        resolveChromeOptions: macOpts([REGULAR_CHROME]),
+        connectCdp: async () => ({
+          async call() { return {} as never; },
+          async evaluate() { return { readyState: "complete", url: "https://openscout.app", title: "OpenScout" } as never; },
+          close() {},
+        }),
+        launchChrome: async () => { launched = true; },
+        fetchImpl: (async (input: string | URL | Request) => {
+          const url = String(input);
+          if (!launched) return new Response("offline", { status: 503 });
+          if (url === "http://127.0.0.1:9411/json/version") {
+            return Response.json({ webSocketDebuggerUrl: "ws://127.0.0.1:9411/devtools/browser/1" });
+          }
+          if (url === "http://127.0.0.1:9411/json/list") {
+            return Response.json([
+              { id: "tab-1", type: "page", title: "OpenScout", url: "https://openscout.app", webSocketDebuggerUrl: "ws://127.0.0.1:9411/devtools/page/tab-1" },
+            ]);
+          }
+          return new Response("not found", { status: 404 });
+        }) as typeof fetch,
+      });
+
+      const idleHealth = await collidingAdapter.health();
+      expect(idleHealth.available).toBe(true);
+      expect(idleHealth.reason).toContain("com.google.Chrome");
+
+      const profilesReceipt = await collidingAdapter.execute({ action: "profiles" });
+      expect(profilesReceipt.ok).toBe(true);
+      expect((profilesReceipt.data as { managedBrowser?: { bundleId: string; isolated: boolean; warning?: string } }).managedBrowser).toMatchObject({
+        bundleId: "com.google.Chrome",
+        isolated: false,
+      });
+      expect((profilesReceipt.data as { managedBrowser?: { warning?: string } }).managedBrowser?.warning).toContain("com.google.Chrome");
+
+      const openReceipt = await collidingAdapter.execute({ action: "open", mode: "managed", url: "https://openscout.app" });
+      expect(openReceipt.ok).toBe(true);
+      expect((openReceipt.data as { bundleId?: string; isolationWarning?: string }).bundleId).toBe("com.google.Chrome");
+      expect((openReceipt.data as { isolationWarning?: string }).isolationWarning).toContain("com.google.Chrome");
+
+      const liveHealth = await collidingAdapter.health();
+      expect(liveHealth.available).toBe(true);
+      expect(liveHealth.reason).toContain("com.google.Chrome");
+
+      // 3. When an isolated browser (Chrome for Testing) is present, no collision warning is emitted.
+      const isolatedAdapter = createScoutNativeBrowserAdapter({
+        supportDir: dir,
+        cdpPort: 9412,
+        resolveChromeOptions: macOpts([REGULAR_CHROME, CHROME_FOR_TESTING]),
+        fetchImpl: (async () => new Response("offline", { status: 503 })) as typeof fetch,
+      });
+      const isolatedHealth = await isolatedAdapter.health();
+      expect(isolatedHealth.available).toBe(true);
+      expect(isolatedHealth.reason).not.toContain("Warning:");
+
+      const isolatedProfiles = await isolatedAdapter.execute({ action: "profiles" });
+      expect((isolatedProfiles.data as { managedBrowser?: { bundleId: string; isolated: boolean; warning?: string } }).managedBrowser).toEqual({
+        binary: CHROME_FOR_TESTING,
+        bundleId: "com.google.chrome.for.testing",
+        isolated: true,
+      });
+    } finally {
+      cleanup();
+    }
+  });
+
+  test("resolves isolated browser bundle id for a running profile process", async () => {
+    const root = mkdtempSync(join(tmpdir(), "scout-profile-isolated-"));
+    try {
+      const dir = join(root, "Scout/ChromeProfiles/agent-browser");
+      mkdirSync(dir, { recursive: true });
+      symlinkSync("host.local-7788", join(dir, "SingletonLock"));
+      const resolved = await resolveBrowserProfileProcess("agent-browser", {
+        supportDir: root,
+        isAlive: (pid) => pid === 7788,
+        resolveChromeOptions: macOpts([REGULAR_CHROME, CHROME_FOR_TESTING]),
+      });
+      expect(resolved).toEqual({
+        profile: "agent-browser",
+        pid: 7788,
+        bundleId: "com.google.chrome.for.testing",
+      });
+    } finally {
+      rmSync(root, { recursive: true, force: true });
     }
   });
 });

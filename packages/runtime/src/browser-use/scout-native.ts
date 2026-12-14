@@ -6,7 +6,7 @@
  * WebSocket CDP with zero external browser binaries.
  */
 import { execFile, spawn } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, readdirSync } from "node:fs";
 import { mkdir, readdir, readFile, readlink, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -59,6 +59,8 @@ export type ScoutNativeBrowserOptions = {
   interactionRetryPollMs?: number;
   /** Optional injection for opening a URL in the user's regular Chrome. */
   openRegularUrl?: (url: string, options?: { profileDirectory?: string; profileName?: string }) => Promise<void>;
+  /** Optional overrides for Chrome binary discovery (mainly for deterministic unit tests). */
+  resolveChromeOptions?: ResolveChromeBinaryOptions;
 };
 
 interface CdpTarget {
@@ -150,17 +152,193 @@ class CdpSession {
   }
 }
 
-export function resolveChromeBinary(explicit?: string): string | null {
+export const PERSONAL_CHROME_BUNDLE_ID = "com.google.Chrome";
+
+export type ResolveChromeBinaryOptions = {
+  platform?: NodeJS.Platform;
+  arch?: string;
+  env?: Record<string, string | undefined>;
+  homeDir?: string;
+  supportDir?: string;
+  exists?: (path: string) => boolean;
+  readDir?: (path: string) => string[];
+};
+
+export type ChromeResolution = {
+  binary: string;
+  bundleId: string;
+  /** True on macOS when the resolved binary shares com.google.Chrome with personal Chrome. */
+  sharesPersonalChromeBundle: boolean;
+  /** Actionable remediation note when sharesPersonalChromeBundle is true. */
+  isolationWarning?: string;
+};
+
+function defaultReadDir(dir: string): string[] {
+  try {
+    return readdirSync(dir);
+  } catch {
+    return [];
+  }
+}
+
+function compareDescNatural(a: string, b: string): number {
+  return b.localeCompare(a, undefined, { numeric: true, sensitivity: "base" });
+}
+
+function macArchFolders(arch: string): string[] {
+  return arch === "arm64"
+    ? ["chrome-mac-arm64", "chrome-mac-x64", "chrome-mac"]
+    : ["chrome-mac-x64", "chrome-mac-arm64", "chrome-mac"];
+}
+
+function cachedMacChromeCandidates(
+  root: string,
+  arch: string,
+  readDir: (path: string) => string[],
+  entryFilter?: (name: string) => boolean,
+): string[] {
+  const entries = readDir(root)
+    .filter((name) => !name.startsWith(".") && (!entryFilter || entryFilter(name)))
+    .sort((a, b) => {
+      if (arch === "arm64") {
+        const aArm = a.includes("arm");
+        const bArm = b.includes("arm");
+        if (aArm && !bArm) return -1;
+        if (!aArm && bArm) return 1;
+      }
+      return compareDescNatural(a, b);
+    });
+
+  const archDirs = macArchFolders(arch);
+  const out: string[] = [];
+  for (const entry of entries) {
+    const base = join(root, entry);
+    for (const archDir of archDirs) {
+      out.push(
+        join(base, archDir, "Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing"),
+        join(base, archDir, "Chromium.app/Contents/MacOS/Chromium"),
+      );
+    }
+    out.push(
+      join(base, "Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing"),
+      join(base, "Chromium.app/Contents/MacOS/Chromium"),
+    );
+  }
+  return out;
+}
+
+/**
+ * True when `chromeBin` points to the regular macOS `Google Chrome.app` bundle
+ * (`com.google.Chrome`), excluding distinct-bundle variants like Chrome for
+ * Testing, Chrome Canary, Chrome Beta, Chrome Dev, Chromium, or Brave.
+ */
+export function isPersonalChromeAppBinary(chromeBin: string): boolean {
+  return /(?:^|\/)Google Chrome\.app(?:\/|$)/.test(chromeBin);
+}
+
+/**
+ * Resolves the managed Chromium binary for Scout's `agent-browser` profiles.
+ *
+ * On macOS, distinct-bundle browsers (Chrome for Testing, Chromium, Chrome
+ * Canary/Dev/Beta, Brave) are preferred ahead of `/Applications/Google Chrome.app`.
+ * Launching `/Applications/Google Chrome.app` registers a second process under
+ * `com.google.Chrome` in LaunchServices, which causes Dock clicks and external
+ * links to hijack into the signed-out agent profile while running. A custom
+ * `.app` bundle wrapper around `Google Chrome.app` is intentionally not used:
+ * macOS AMFI sends `SIGKILL` to copied Chrome binaries whose restricted
+ * entitlements/provisioning profile do not match a renamed `CFBundleIdentifier`,
+ * and ad-hoc re-signing breaks Mach port rendezvous with signed
+ * `Google Chrome Helper.app` processes (`SIGTRAP`).
+ */
+export function resolveChromeBinary(
+  explicit?: string,
+  options: ResolveChromeBinaryOptions = {},
+): string | null {
+  const platform = options.platform ?? process.platform;
+  const arch = options.arch ?? process.arch;
+  const env = options.env ?? process.env;
+  const home = options.homeDir ?? homedir();
+  const supportDir = options.supportDir ?? join(home, "Library/Application Support");
+  const exists = options.exists ?? existsSync;
+  const readDir = options.readDir ?? defaultReadDir;
+
+  const explicitCandidates = [
+    explicit,
+    env.SCOUT_CHROME_BIN,
+    env.CHROME_PATH,
+  ].filter((candidate): candidate is string => Boolean(candidate));
+
+  for (const candidate of explicitCandidates) {
+    if (exists(candidate)) return candidate;
+  }
+
+  const discoveredCandidates = platform === "darwin"
+    ? [
+        // 1. Purpose-built Chrome for Testing installs (never collides with personal Chrome).
+        "/Applications/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing",
+        join(home, "Applications/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing"),
+        join(supportDir, "Scout/Browsers/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing"),
+        ...cachedMacChromeCandidates(join(supportDir, "Scout/Browsers/chrome"), arch, readDir),
+        ...cachedMacChromeCandidates(join(home, ".cache/puppeteer/chrome"), arch, readDir),
+        ...cachedMacChromeCandidates(
+          join(home, "Library/Caches/ms-playwright"),
+          arch,
+          readDir,
+          (name) => name.startsWith("chromium-") && !name.startsWith("chromium_headless_shell"),
+        ),
+        ...cachedMacChromeCandidates("/opt/homebrew/Caskroom/google-chrome-for-testing", arch, readDir),
+        ...cachedMacChromeCandidates("/usr/local/Caskroom/google-chrome-for-testing", arch, readDir),
+
+        // 2. Distinct-bundle Chromium apps on macOS.
+        "/Applications/Chromium.app/Contents/MacOS/Chromium",
+        join(home, "Applications/Chromium.app/Contents/MacOS/Chromium"),
+        ...cachedMacChromeCandidates("/opt/homebrew/Caskroom/chromium", arch, readDir),
+        ...cachedMacChromeCandidates("/usr/local/Caskroom/chromium", arch, readDir),
+        "/Applications/Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary",
+        join(home, "Applications/Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary"),
+        "/Applications/Google Chrome Dev.app/Contents/MacOS/Google Chrome Dev",
+        join(home, "Applications/Google Chrome Dev.app/Contents/MacOS/Google Chrome Dev"),
+        "/Applications/Google Chrome Beta.app/Contents/MacOS/Google Chrome Beta",
+        join(home, "Applications/Google Chrome Beta.app/Contents/MacOS/Google Chrome Beta"),
+        "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
+        join(home, "Applications/Brave Browser.app/Contents/MacOS/Brave Browser"),
+
+        // 3. Last-resort fallback: regular Google Chrome (shares com.google.Chrome).
+        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+        join(home, "Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
+      ]
+    : [
+        "/usr/bin/google-chrome",
+        "/usr/bin/google-chrome-stable",
+        "/usr/bin/chromium",
+        "/usr/bin/chromium-browser",
+      ];
+
+  for (const candidate of discoveredCandidates) {
+    if (exists(candidate)) return candidate;
+  }
+  return null;
+}
+
+/**
+ * Resolves the operator's regular Google Chrome binary for `mode: "regular"`
+ * handoffs so regular-profile opens stay on personal Chrome even when managed
+ * profiles use an isolated browser such as Chrome for Testing or Chromium.
+ */
+export function resolveRegularChromeBinary(
+  explicit?: string,
+  options: ResolveChromeBinaryOptions = {},
+): string | null {
+  const platform = options.platform ?? process.platform;
+  const home = options.homeDir ?? homedir();
+  const exists = options.exists ?? existsSync;
+
   const candidates = [
     explicit,
-    process.env.SCOUT_CHROME_BIN,
-    process.env.CHROME_PATH,
-    ...(process.platform === "darwin"
+    ...(platform === "darwin"
       ? [
           "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-          "/Applications/Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary",
-          "/Applications/Chromium.app/Contents/MacOS/Chromium",
-          "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
+          join(home, "Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
         ]
       : [
           "/usr/bin/google-chrome",
@@ -171,9 +349,31 @@ export function resolveChromeBinary(explicit?: string): string | null {
   ].filter((candidate): candidate is string => Boolean(candidate));
 
   for (const candidate of candidates) {
-    if (existsSync(candidate)) return candidate;
+    if (exists(candidate)) return candidate;
   }
   return null;
+}
+
+export function resolveManagedChrome(
+  explicit?: string,
+  options: ResolveChromeBinaryOptions = {},
+): ChromeResolution | null {
+  const binary = resolveChromeBinary(explicit, options);
+  if (!binary) return null;
+  const platform = options.platform ?? process.platform;
+  const bundleId = chromeBundleIdFor(binary);
+  const sharesPersonalChromeBundle = platform === "darwin" && isPersonalChromeAppBinary(binary);
+  return {
+    binary,
+    bundleId,
+    sharesPersonalChromeBundle,
+    ...(sharesPersonalChromeBundle
+      ? {
+          isolationWarning:
+            "Managed browser is using Google Chrome (com.google.Chrome), which shares a macOS bundle ID with personal Chrome and can hijack Dock clicks or external links into the agent profile while running. Install an isolated Chromium browser (for example: `npx @puppeteer/browsers install chrome`, `brew install --cask chromium`, or Google Chrome Canary) or set SCOUT_CHROME_BIN.",
+        }
+      : {}),
+  };
 }
 
 async function listProfileDir(root: string, source: "scout" | "action"): Promise<BrowserProfileInfo[]> {
@@ -248,10 +448,15 @@ async function readDevToolsActivePort(profileDir: string): Promise<number | null
 
 /** The macOS app a Chrome binary belongs to, by bundle id: what a lease names to move its windows. */
 export function chromeBundleIdFor(chromeBin: string): string {
+  if (chromeBin.includes("Google Chrome for Testing.app")) return "com.google.chrome.for.testing";
   if (chromeBin.includes("Google Chrome Canary.app")) return "com.google.Chrome.canary";
+  if (chromeBin.includes("Google Chrome Dev.app")) return "com.google.Chrome.dev";
+  if (chromeBin.includes("Google Chrome Beta.app")) return "com.google.Chrome.beta";
   if (chromeBin.includes("Chromium.app")) return "org.chromium.Chromium";
   if (chromeBin.includes("Brave Browser.app")) return "com.brave.Browser";
-  return "com.google.Chrome";
+  if (chromeBin.includes("Microsoft Edge.app")) return "com.microsoft.edgemac";
+  if (chromeBin.includes("Vivaldi.app")) return "com.vivaldi.Vivaldi";
+  return PERSONAL_CHROME_BUNDLE_ID;
 }
 
 function processAlive(pid: number): boolean {
@@ -300,15 +505,24 @@ export type BrowserProfileProcess = { profile: string; pid: number; bundleId: st
  */
 export async function resolveBrowserProfileProcess(
   profileName: string,
-  options: { supportDir?: string; chromeBin?: string; isAlive?: (pid: number) => boolean } = {},
+  options: {
+    supportDir?: string;
+    chromeBin?: string;
+    isAlive?: (pid: number) => boolean;
+    resolveChromeOptions?: ResolveChromeBinaryOptions;
+  } = {},
 ): Promise<BrowserProfileProcess | null> {
   const name = profileName.trim();
   if (!name || name.includes("/") || name.startsWith(".")) return null;
-  const dir = existingProfileDir(options.supportDir ?? join(homedir(), "Library/Application Support"), name);
+  const supportDir = options.supportDir ?? join(homedir(), "Library/Application Support");
+  const dir = existingProfileDir(supportDir, name);
   if (!dir) return null;
   const pid = await readProfileBrowserPid(dir, options.isAlive);
   if (pid === null) return null;
-  const chromeBin = resolveChromeBinary(options.chromeBin);
+  const chromeBin = resolveChromeBinary(options.chromeBin, {
+    supportDir,
+    ...options.resolveChromeOptions,
+  });
   return { profile: name, pid, bundleId: chromeBundleIdFor(chromeBin ?? "") };
 }
 
@@ -633,6 +847,11 @@ export function createScoutNativeBrowserAdapter(options: ScoutNativeBrowserOptio
     ?? Number(process.env.SCOUT_BROWSER_DEBUG_PORT ?? process.env.ACTION_BROWSER_DEBUG_PORT ?? DEFAULT_CDP_PORT);
   const defaultProfile = options.defaultProfile ?? process.env.SCOUT_BROWSER_PROFILE ?? DEFAULT_PROFILE_NAME;
   const fetchImpl = options.fetchImpl ?? fetch;
+  const resolveChromeOptions: ResolveChromeBinaryOptions = {
+    supportDir,
+    ...options.resolveChromeOptions,
+  };
+  const resolveManaged = () => resolveManagedChrome(options.chromeBin, resolveChromeOptions);
 
   async function discoverManagedProfiles(probeLive = false): Promise<BrowserProfileInfo[]> {
     const [scoutProfiles, actionProfiles] = await Promise.all([
@@ -788,9 +1007,10 @@ export function createScoutNativeBrowserAdapter(options: ScoutNativeBrowserOptio
     const existing = await findLiveCdpPort(profileName, explicitProfile);
     if (existing) return existing;
 
-    const chromeBin = resolveChromeBinary(options.chromeBin);
+    const resolved = resolveManaged();
+    const chromeBin = resolved?.binary ?? null;
     if (!chromeBin) {
-      throw new Error("Google Chrome was not found on this host. Set SCOUT_CHROME_BIN or install Google Chrome.");
+      throw new Error("No Chromium-based browser was found on this host. Install Chrome for Testing, Chromium, or Google Chrome, or set SCOUT_CHROME_BIN.");
     }
     const profileDir = await resolveProfileDir(profileName);
     const cdpPort = await allocateCdpPort();
@@ -870,7 +1090,7 @@ export function createScoutNativeBrowserAdapter(options: ScoutNativeBrowserOptio
   ): Promise<void> {
     if (process.platform === "darwin") {
       if (regularOptions?.profileDirectory) {
-        const chromeBin = resolveChromeBinary(options.chromeBin);
+        const chromeBin = resolveRegularChromeBinary(options.chromeBin, resolveChromeOptions);
         if (chromeBin) {
           // Invoking the Chrome binary directly hands off over Chrome's singleton IPC
           // to that exact profile window, whereas `open -a ... --args` drops `--args`
@@ -887,7 +1107,7 @@ export function createScoutNativeBrowserAdapter(options: ScoutNativeBrowserOptio
       return;
     }
     if (regularOptions?.profileDirectory) {
-      const chromeBin = resolveChromeBinary(options.chromeBin);
+      const chromeBin = resolveRegularChromeBinary(options.chromeBin, resolveChromeOptions);
       if (chromeBin) {
         const child = spawn(chromeBin, [`--profile-directory=${regularOptions.profileDirectory}`, url], {
           detached: true,
@@ -933,8 +1153,8 @@ export function createScoutNativeBrowserAdapter(options: ScoutNativeBrowserOptio
     async health(): Promise<BrowserAdapterHealth> {
       const discovered = await discoverProfiles(true);
       const live = await findLiveCdpPort();
-      const chromeBin = resolveChromeBinary(options.chromeBin);
-      const activeManaged = discovered.managed.find((p) => p.active);
+      const resolved = resolveManaged();
+      const chromeBin = resolved?.binary ?? null;
       if (live) {
         return {
           id: "scout-native",
@@ -942,20 +1162,21 @@ export function createScoutNativeBrowserAdapter(options: ScoutNativeBrowserOptio
           mode: "managed",
           bridgeUrl: `http://127.0.0.1:${live.port}`,
           profiles: discovered.all,
-          ...(activeManaged ? {} : {}),
+          ...(resolved?.isolationWarning ? { reason: resolved.isolationWarning } : {}),
         };
       }
+      const readyReason = chromeBin
+        ? discovered.managed.length > 0
+          ? "Managed non-headless Chrome ready (auto-launches on first open)."
+          : `Non-headless Chrome ready (auto-creates '${defaultProfile}' profile on first open).`
+        : "Google Chrome binary not found on this host.";
       return {
         id: "scout-native",
         available: Boolean(chromeBin),
         mode: "managed",
         bridgeUrl: `http://127.0.0.1:${defaultCdpPort}`,
         profiles: discovered.all,
-        reason: chromeBin
-          ? discovered.managed.length > 0
-            ? "Managed non-headless Chrome ready (auto-launches on first open)."
-            : `Non-headless Chrome ready (auto-creates '${defaultProfile}' profile on first open).`
-          : "Google Chrome binary not found on this host.",
+        reason: resolved?.isolationWarning ? `${readyReason} Warning: ${resolved.isolationWarning}` : readyReason,
       };
     },
 
@@ -965,6 +1186,7 @@ export function createScoutNativeBrowserAdapter(options: ScoutNativeBrowserOptio
       if (request.action === "profiles") {
         const discovered = await discoverProfiles(true);
         const activeManagedProfile = discovered.managed.find((p) => p.active)?.name ?? null;
+        const resolved = resolveManaged();
         return {
           ok: true,
           action: "profiles",
@@ -978,6 +1200,16 @@ export function createScoutNativeBrowserAdapter(options: ScoutNativeBrowserOptio
             regularProfiles: discovered.regular,
             activeManagedProfile,
             defaultProfile,
+            ...(resolved
+              ? {
+                  managedBrowser: {
+                    binary: resolved.binary,
+                    bundleId: resolved.bundleId,
+                    isolated: !resolved.sharesPersonalChromeBundle,
+                    ...(resolved.isolationWarning ? { warning: resolved.isolationWarning } : {}),
+                  },
+                }
+              : {}),
           },
           at,
         };
@@ -1177,6 +1409,7 @@ export function createScoutNativeBrowserAdapter(options: ScoutNativeBrowserOptio
               "({ readyState: document.readyState, url: location.href, title: document.title })",
             );
           });
+          const resolved = resolveManaged();
           return {
             ok: true,
             action: "open",
@@ -1190,6 +1423,12 @@ export function createScoutNativeBrowserAdapter(options: ScoutNativeBrowserOptio
               tabId: target.id,
               cdpPort: cdp.port,
               profile: profileName,
+              ...(resolved
+                ? {
+                    bundleId: resolved.bundleId,
+                    ...(resolved.isolationWarning ? { isolationWarning: resolved.isolationWarning } : {}),
+                  }
+                : {}),
               // The browser process, so the agent screen can take this instance alone.
               ...(await profilePid(profileName)),
             },

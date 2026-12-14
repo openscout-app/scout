@@ -7,6 +7,7 @@ import {
   extractAgentScreenBounds,
   formatBrowserSupervisionNote,
   resolveBrowserScreenSpace,
+  targetBundleIdForBrowser,
 } from "./supervision.js";
 
 function makeFakeComputerClient(options: {
@@ -160,11 +161,27 @@ describe("Browser Use virtual agent space & supervision", () => {
     );
   });
 
+  test("derives supervision target bundle id from the resolved managed Chromium binary", () => {
+    expect(targetBundleIdForBrowser("scout-native", "/Applications/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing"))
+      .toBe("com.google.chrome.for.testing");
+    expect(targetBundleIdForBrowser("scout-native", "/Applications/Chromium.app/Contents/MacOS/Chromium"))
+      .toBe("org.chromium.Chromium");
+    expect(targetBundleIdForBrowser("scout-native", "/Applications/Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary"))
+      .toBe("com.google.Chrome.canary");
+    expect(targetBundleIdForBrowser("scout-native", "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"))
+      .toBe("com.google.Chrome");
+    expect(targetBundleIdForBrowser("scout-native", null)).toBe("com.google.Chrome");
+    expect(targetBundleIdForBrowser("scout-safari")).toBe("com.apple.Safari");
+  });
+
   test("opens virtual agent screen with PiP, passes display bounds, updates HUD notes, and closes cleanly", async () => {
     const { client, calls } = makeFakeComputerClient();
     const { adapter, requests } = makeRecordingAdapter("scout-native");
     const router = new BrowserRouter([adapter], {
-      supervision: createComputerBrowserSupervision({ client }),
+      supervision: createComputerBrowserSupervision({
+        client,
+        chromeBin: "/Applications/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing",
+      }),
     });
 
     const openReceipt = await router.execute({
@@ -186,7 +203,7 @@ describe("Browser Use virtual agent space & supervision", () => {
     expect(requests[0]?.windowBounds).toEqual({ x: 2560, y: 0, width: 1440, height: 900 });
     expect(calls.map((c) => c.method)).toEqual(["driveBegin", "layerOpen", "driveNote"]);
     expect(calls[0]?.args).toMatchObject({
-      targets: ["com.google.Chrome", "agent-screen"],
+      targets: ["com.google.chrome.for.testing", "agent-screen"],
       tiers: ["read", "act"],
       screen: "agent",
     });

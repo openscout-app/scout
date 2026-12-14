@@ -20,6 +20,7 @@ import type {
   BrowserWindowBounds,
 } from "@openscout/protocol";
 import { createScoutComputerClient, type ScoutComputerClient } from "../computer-use/index.js";
+import { chromeBundleIdFor, PERSONAL_CHROME_BUNDLE_ID, resolveChromeBinary } from "./scout-native.js";
 
 export type BrowserSupervisionPreparation = {
   screen: BrowserScreenSpace;
@@ -153,10 +154,15 @@ const FALLBACK_IDLE_MS = 90_000;
 const FALLBACK_MAX_MS = 10 * 60_000;
 const FALLBACK_MAX_CONCURRENT = 4;
 
-export function targetBundleIdForBrowser(adapterId: BrowserAdapterId): string | undefined {
+export function targetBundleIdForBrowser(
+  adapterId: BrowserAdapterId,
+  chromeBin?: string | null,
+): string | undefined {
   switch (adapterId) {
-    case "scout-native":
-      return "com.google.Chrome";
+    case "scout-native": {
+      const resolved = chromeBin !== undefined ? chromeBin : resolveChromeBinary();
+      return resolved ? chromeBundleIdFor(resolved) : PERSONAL_CHROME_BUNDLE_ID;
+    }
     case "scout-safari":
       return "com.apple.Safari";
     default:
@@ -182,6 +188,8 @@ export function createComputerBrowserSupervision(
     maxConcurrent?: number;
     /** Clock injection for deterministic unit tests. */
     now?: () => number;
+    /** Optional Chrome binary override for deterministic target bundle ID resolution. */
+    chromeBin?: string | null;
   } = {},
 ): BrowserSupervisionController {
   let sharedClient: ScoutComputerClient | null = options.client ?? null;
@@ -340,7 +348,7 @@ export function createComputerBrowserSupervision(
         };
       }
 
-      const browserBundleId = targetBundleIdForBrowser(adapterId);
+      const browserBundleId = targetBundleIdForBrowser(adapterId, options.chromeBin);
 
       // Prefer the runtime-owned browser supervision lease so short-lived CLI calls
       // and multiple MCP sessions reuse one lease + Agent Screen with idle/max TTLs.
