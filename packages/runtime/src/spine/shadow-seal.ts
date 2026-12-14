@@ -9,6 +9,7 @@ export type SealedShadowWatermarkPayload = {
   readonly watermark: Readonly<SpineShadowWatermark>;
   readonly expectedBaseSeq?: number;
   readonly expectedBaseWatermark?: number;
+  readonly writeWatermark: boolean;
   readonly seedOnlyWhenAbsent: boolean;
 };
 
@@ -28,6 +29,7 @@ export function createShadowCommitSeal(payload: {
   watermark: Readonly<SpineShadowWatermark>;
   expectedBaseSeq?: number;
   expectedBaseWatermark?: number;
+  writeWatermark?: boolean;
   seedOnlyWhenAbsent?: boolean;
 }): SpineShadowCommitSeal {
   const token: SpineShadowCommitSeal = Object.freeze({ __brand: "SpineShadowCommitSeal" as const });
@@ -40,6 +42,7 @@ export function createShadowCommitSeal(payload: {
       watermark: Object.freeze({ ...payload.watermark }),
       ...(payload.expectedBaseSeq !== undefined ? { expectedBaseSeq: payload.expectedBaseSeq } : {}),
       ...(payload.expectedBaseWatermark !== undefined ? { expectedBaseWatermark: payload.expectedBaseWatermark } : {}),
+      writeWatermark: payload.writeWatermark !== false,
       seedOnlyWhenAbsent: payload.seedOnlyWhenAbsent === true,
     }),
   );

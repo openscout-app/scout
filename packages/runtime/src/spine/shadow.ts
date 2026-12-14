@@ -769,51 +769,46 @@ export class SpineShadowMirror implements BrokerCommittedEntryPublisher {
     }
 
     const hasEntries = state.nextEntryIndex > state.startEntryIndex;
-    const watermark: Readonly<SpineShadowWatermark> | undefined = hasEntries || state.commands.length > 0
-      ? Object.freeze({
-          idemPrefix: state.idemPrefix,
-          startEntryIndex: state.startEntryIndex,
-          committedEndExclusive: state.nextEntryIndex,
-        })
-      : undefined;
+    const writeWatermark = hasEntries || state.commands.length > 0;
+    const watermark: Readonly<SpineShadowWatermark> = Object.freeze({
+      idemPrefix: state.idemPrefix,
+      startEntryIndex: state.startEntryIndex,
+      committedEndExclusive: state.nextEntryIndex,
+    });
 
     state.lifecycle = "committing";
     try {
-      if (watermark) {
-        const committedWatermark = this.reader.getShadowWatermark(state.idemPrefix) ?? 0;
-        const needsWatermarkWrite = state.nextEntryIndex > committedWatermark;
-        const watermarkChanged = committedWatermark !== state.baseWatermark;
-        if (
-          state.commands.length > 0
-          || needsWatermarkWrite
-          || watermarkChanged
-          || options?.journalSyncJson !== undefined
-          || options?.beforeCommitInTx
-        ) {
-          const seal = createShadowCommitSeal({
-            writer: this.writer,
-            commands: state.commands,
-            watermark,
-            expectedBaseSeq: state.baseSeq,
-            expectedBaseWatermark: state.baseWatermark,
-          });
-          const results = this.writer.commitBatch(state.commands, {
-            journalSyncJson: options?.journalSyncJson,
-            beforeCommitInTx: options?.beforeCommitInTx,
-            shadowWatermark: watermark,
-            shadowWatermarkSeal: seal,
-          });
-          for (const res of results) {
-            if (res.seq > this.stats.lastSeq) {
-              this.stats.lastSeq = res.seq;
-            }
+      const committedWatermark = this.reader.getShadowWatermark(state.idemPrefix) ?? 0;
+      const needsWatermarkWrite = writeWatermark && state.nextEntryIndex > committedWatermark;
+      const watermarkChanged = committedWatermark !== state.baseWatermark;
+      const headChanged = this.reader.head().seq !== state.baseSeq;
+      if (
+        state.commands.length > 0
+        || needsWatermarkWrite
+        || watermarkChanged
+        || headChanged
+        || options?.journalSyncJson !== undefined
+        || options?.beforeCommitInTx
+      ) {
+        const seal = createShadowCommitSeal({
+          writer: this.writer,
+          commands: state.commands,
+          watermark,
+          expectedBaseSeq: state.baseSeq,
+          expectedBaseWatermark: state.baseWatermark,
+          writeWatermark,
+        });
+        const results = this.writer.commitBatch(state.commands, {
+          journalSyncJson: options?.journalSyncJson,
+          beforeCommitInTx: options?.beforeCommitInTx,
+          shadowWatermark: watermark,
+          shadowWatermarkSeal: seal,
+        });
+        for (const res of results) {
+          if (res.seq > this.stats.lastSeq) {
+            this.stats.lastSeq = res.seq;
           }
         }
-      } else if (options?.journalSyncJson !== undefined || options?.beforeCommitInTx) {
-        this.writer.commitBatch([], {
-          journalSyncJson: options.journalSyncJson,
-          beforeCommitInTx: options.beforeCommitInTx,
-        });
       }
       state.lifecycle = "committed";
     } catch (error) {

@@ -1472,6 +1472,66 @@ describe("Spine Shadow Mirror & Real-History Replay CLI", () => {
         } finally {
           kernelWmOcc.close();
         }
+
+        // (o) Round 12 OCC check: empty side-effecting batch (0 entries, 0 commands,
+        //     carrying journalSyncJson + beforeCommitInTx) MUST still fail closed with
+        //     409 stale_batch BEFORE running beforeCommitInTx or writing journalSyncJson,
+        //     and a fresh non-stale empty batch must NOT write a spurious watermark row.
+        const dirEmptyOcc = makeTempDir("scout-spine-r12-empty-occ-");
+        const kernelEmptyOcc = openSpineKernel({ dbPath: join(dirEmptyOcc, "spine.sqlite"), nodeId: "node_alpha" });
+        try {
+          const emptyMirror = kernelEmptyOcc.createShadowMirror();
+          const freshEmpty = emptyMirror.beginBatch({ idemPrefix: "empty_occ", startEntryIndex: 0 });
+          freshEmpty.appendFrame([]);
+          let freshHookRan = false;
+          emptyMirror.commitBatch(freshEmpty, {
+            journalSyncJson: JSON.stringify({ step: "fresh" }),
+            beforeCommitInTx: () => {
+              freshHookRan = true;
+            },
+          });
+          expect(freshHookRan).toBe(true);
+          expect(kernelEmptyOcc.writer.getJournalSyncJson()).toBe(JSON.stringify({ step: "fresh" }));
+          expect(kernelEmptyOcc.reader.getShadowWatermark("empty_occ")).toBeNull();
+        } finally {
+          kernelEmptyOcc.close();
+        }
+
+        const dirStaleEmpty = makeTempDir("scout-spine-r12-stale-empty-");
+        const kernelStaleEmpty = openSpineKernel({ dbPath: join(dirStaleEmpty, "spine.sqlite"), nodeId: "node_alpha" });
+        try {
+          const staleMirror = kernelStaleEmpty.createShadowMirror();
+          const b = staleMirror.beginBatch({ idemPrefix: "empty_occ", startEntryIndex: 0 });
+          b.appendFrame([]);
+
+          const w = staleMirror.beginBatch({ idemPrefix: "empty_occ", startEntryIndex: 0 });
+          w.appendFrame([deleteAgentA]);
+          staleMirror.commitBatch(w);
+          expect(kernelStaleEmpty.reader.head().seq).toBe(0);
+          expect(kernelStaleEmpty.reader.getShadowWatermark("empty_occ")).toBe(1);
+
+          let ran = false;
+          let staleEmptyErr: unknown;
+          try {
+            staleMirror.commitBatch(b, {
+              journalSyncJson: JSON.stringify({ stale: true }),
+              beforeCommitInTx: () => {
+                ran = true;
+              },
+            });
+          } catch (err) {
+            staleEmptyErr = err;
+          }
+          expect(staleEmptyErr).toBeInstanceOf(SpineError);
+          expect((staleEmptyErr as SpineError).status).toBe(409);
+          expect((staleEmptyErr as SpineError).code).toBe("stale_batch");
+          expect(ran).toBe(false);
+          expect(kernelStaleEmpty.writer.getJournalSyncJson()).toBeNull();
+          expect(kernelStaleEmpty.reader.head().seq).toBe(0);
+          expect(kernelStaleEmpty.reader.getShadowWatermark("empty_occ")).toBe(1);
+        } finally {
+          kernelStaleEmpty.close();
+        }
       } finally {
         kernel.close();
       }

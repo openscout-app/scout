@@ -777,6 +777,7 @@ export class SpineWriter {
       watermark: Readonly<SpineShadowWatermark>;
       expectedBaseSeq?: number;
       expectedBaseWatermark?: number;
+      writeWatermark: boolean;
       seedOnlyWhenAbsent: boolean;
     } | null = null;
     if (options?.shadowWatermark !== undefined || options?.shadowWatermarkSeal !== undefined) {
@@ -809,6 +810,7 @@ export class SpineWriter {
         watermark: verified.watermark,
         ...(verified.expectedBaseSeq !== undefined ? { expectedBaseSeq: verified.expectedBaseSeq } : {}),
         ...(verified.expectedBaseWatermark !== undefined ? { expectedBaseWatermark: verified.expectedBaseWatermark } : {}),
+        writeWatermark: verified.writeWatermark,
         seedOnlyWhenAbsent: verified.seedOnlyWhenAbsent,
       };
     }
@@ -856,7 +858,7 @@ export class SpineWriter {
           if (options?.journalSyncJson !== undefined) {
             this.writeJournalSyncJsonInTx(options.journalSyncJson);
           }
-          if (verifiedWatermark) {
+          if (verifiedWatermark && verifiedWatermark.writeWatermark) {
             this.writeShadowWatermarkInTx(verifiedWatermark.watermark, verifiedWatermark.seedOnlyWhenAbsent);
           }
         });
@@ -922,7 +924,7 @@ export class SpineWriter {
         if (options?.journalSyncJson !== undefined) {
           this.writeJournalSyncJsonInTx(options.journalSyncJson);
         }
-        if (verifiedWatermark) {
+        if (verifiedWatermark && verifiedWatermark.writeWatermark) {
           this.writeShadowWatermarkInTx(verifiedWatermark.watermark, verifiedWatermark.seedOnlyWhenAbsent);
         }
       });
