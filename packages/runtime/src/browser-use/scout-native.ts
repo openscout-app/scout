@@ -273,8 +273,10 @@ function readUIntBEBounded(buf: Buffer, offset: number, byteSize: number): numbe
 }
 
 /**
- * Pure zero-dependency Apple `bplist00` binary plist reader for `CFBundleIdentifier`
- * in the root dictionary. Returns null on invalid or non-matching plists.
+ * Pure zero-dependency Apple `bplist00` binary plist reader for root-level
+ * `CFBundleIdentifier`. Validates the entire reachable binary plist object graph
+ * (bounds, types, non-cyclic references, and string keys) before returning.
+ * Returns null on any malformed or non-matching plist.
  */
 export function parseBinaryPlistBundleId(buf: Buffer): string | null {
   if (buf.length < 40) return null;
@@ -344,38 +346,318 @@ export function parseBinaryPlistBundleId(buf: Buffer): string | null {
     return out;
   };
 
+  const visiting = new Set<number>();
+  const validated = new Set<number>();
+  const MAX_DEPTH = 64;
+
+  const validateObject = (ref: number, depth: number): boolean => {
+    if (depth > MAX_DEPTH) return false;
+    if (visiting.has(ref)) return false;
+    if (validated.has(ref)) return true;
+    const pos = objectOffset(ref);
+    if (pos === null) return false;
+    const marker = buf[pos]!;
+    const hi = (marker & 0xf0) >> 4;
+    const lo = marker & 0x0f;
+    visiting.add(ref);
+    let ok = false;
+
+    if (hi === 0x0) {
+      ok = lo === 0x0 || lo === 0x8 || lo === 0x9 || lo === 0xf;
+    } else if (hi === 0x1) {
+      if (lo <= 4) {
+        const byteLen = 1 << lo;
+        ok = pos + 1 + byteLen <= offsetTableOffset;
+      }
+    } else if (hi === 0x2) {
+      if (lo === 2 || lo === 3) {
+        const byteLen = 1 << lo;
+        ok = pos + 1 + byteLen <= offsetTableOffset;
+      }
+    } else if (hi === 0x3) {
+      ok = lo === 3 && pos + 9 <= offsetTableOffset;
+    } else if (hi === 0x4 || hi === 0x5) {
+      const header = readCountAndStart(pos);
+      ok = Boolean(header && header.dataStart + header.count <= offsetTableOffset);
+    } else if (hi === 0x6) {
+      const header = readCountAndStart(pos);
+      ok = Boolean(header && header.dataStart + header.count * 2 <= offsetTableOffset);
+    } else if (hi === 0x8) {
+      const byteLen = lo + 1;
+      ok = pos + 1 + byteLen <= offsetTableOffset;
+    } else if (hi === 0xa || hi === 0xc) {
+      const header = readCountAndStart(pos);
+      if (header && header.dataStart + header.count * objectRefSize <= offsetTableOffset) {
+        ok = true;
+        for (let i = 0; i < header.count; i += 1) {
+          const elemRef = readUIntBEBounded(buf, header.dataStart + i * objectRefSize, objectRefSize);
+          if (elemRef === null || !validateObject(elemRef, depth + 1)) {
+            ok = false;
+            break;
+          }
+        }
+      }
+    } else if (hi === 0xd) {
+      const header = readCountAndStart(pos);
+      if (header) {
+        const keysEnd = header.dataStart + header.count * objectRefSize;
+        const valsEnd = keysEnd + header.count * objectRefSize;
+        if (valsEnd <= offsetTableOffset) {
+          ok = true;
+          for (let i = 0; i < header.count; i += 1) {
+            const keyRef = readUIntBEBounded(buf, header.dataStart + i * objectRefSize, objectRefSize);
+            const valRef = readUIntBEBounded(buf, keysEnd + i * objectRefSize, objectRefSize);
+            if (
+              keyRef === null
+              || valRef === null
+              || readStringObject(keyRef) === null
+              || !validateObject(keyRef, depth + 1)
+              || !validateObject(valRef, depth + 1)
+            ) {
+              ok = false;
+              break;
+            }
+          }
+        }
+      }
+    }
+
+    visiting.delete(ref);
+    if (ok) validated.add(ref);
+    return ok;
+  };
+
+  // Validate the entire reachable binary plist object graph before trusting any field.
+  if (!validateObject(topObject, 0)) return null;
+
   const rootPos = objectOffset(topObject);
   if (rootPos === null) return null;
   if (((buf[rootPos]! & 0xf0) >> 4) !== 0x0d) return null;
   const dictHeader = readCountAndStart(rootPos);
   if (!dictHeader) return null;
   const keysEnd = dictHeader.dataStart + dictHeader.count * objectRefSize;
-  const valsEnd = keysEnd + dictHeader.count * objectRefSize;
-  if (valsEnd > offsetTableOffset) return null;
 
+  let foundBundleId: string | null = null;
   for (let i = 0; i < dictHeader.count; i += 1) {
     const keyRef = readUIntBEBounded(buf, dictHeader.dataStart + i * objectRefSize, objectRefSize);
     if (keyRef === null) return null;
     if (readStringObject(keyRef) === "CFBundleIdentifier") {
+      if (foundBundleId !== null) return null; // duplicate root CFBundleIdentifier
       const valRef = readUIntBEBounded(buf, keysEnd + i * objectRefSize, objectRefSize);
       if (valRef === null) return null;
-      return readStringObject(valRef)?.trim() || null;
+      const val = readStringObject(valRef)?.trim() ?? "";
+      if (!val || /[\s\x00-\x1f\x7f]/.test(val)) return null;
+      foundBundleId = val;
     }
   }
-  return null;
+  return foundBundleId;
 }
 
-function parseXmlPlistBundleId(buf: Buffer): string | null {
+function decodeXmlEntities(text: string): string | null {
+  let valid = true;
+  const decoded = text.replace(/&(#x[0-9a-fA-F]+|#[0-9]+|amp|lt|gt|quot|apos);/g, (_m, ent: string) => {
+    if (ent === "amp") return "&";
+    if (ent === "lt") return "<";
+    if (ent === "gt") return ">";
+    if (ent === "quot") return '"';
+    if (ent === "apos") return "'";
+    const codePoint = ent.startsWith("#x") ? Number.parseInt(ent.slice(2), 16) : Number.parseInt(ent.slice(1), 10);
+    if (!Number.isInteger(codePoint) || codePoint <= 0 || codePoint > 0x10ffff) {
+      valid = false;
+      return "";
+    }
+    return String.fromCodePoint(codePoint);
+  });
+  if (!valid) return null;
+  // Reject dangling/unknown entity references
+  if (/&(?!#x[0-9a-fA-F]+;|#[0-9]+;|amp;|lt;|gt;|quot;|apos;)/.test(text)) return null;
+  return decoded;
+}
+
+/**
+ * Strict recursive XML plist parser that validates the complete XML plist tree
+ * (balanced tags, valid plist element kinds, zero unclosed elements) and extracts
+ * ONLY the root-level `<dict>` `CFBundleIdentifier` `<string>` value.
+ */
+export function parseXmlPlistBundleId(buf: Buffer): string | null {
   if (buf.includes(0)) return null;
-  const text = buf.toString("utf8");
-  const plistMatch = text.match(/<plist\b[^>]*>([\s\S]*?)<\/plist>/i);
-  if (!plistMatch?.[1]) return null;
-  const dictMatch = plistMatch[1].match(/<dict\b[^>]*>([\s\S]*?)<\/dict>/i);
-  if (!dictMatch?.[1]) return null;
-  const dictBody = dictMatch[1].replace(/<!--[\s\S]*?-->/g, "");
-  const matches = [...dictBody.matchAll(/<key>\s*CFBundleIdentifier\s*<\/key>\s*<string>\s*([^<\r\n]+?)\s*<\/string>/gi)];
-  if (matches.length !== 1) return null;
-  const bundleId = matches[0]?.[1]?.trim() ?? "";
+  let text = buf.toString("utf8");
+  if (text.startsWith("\uFEFF")) text = text.slice(1);
+  const len = text.length;
+  let pos = 0;
+
+  const skipWsAndComments = (): boolean => {
+    while (pos < len) {
+      const ch = text[pos]!;
+      if (ch === " " || ch === "\t" || ch === "\r" || ch === "\n") {
+        pos += 1;
+        continue;
+      }
+      if (text.startsWith("<!--", pos)) {
+        const end = text.indexOf("-->", pos + 4);
+        if (end < 0) return false;
+        pos = end + 3;
+        continue;
+      }
+      break;
+    }
+    return true;
+  };
+
+  const skipPrologue = (): boolean => {
+    if (!skipWsAndComments()) return false;
+    if (text.startsWith("<?xml", pos)) {
+      const end = text.indexOf("?>", pos + 5);
+      if (end < 0) return false;
+      pos = end + 2;
+      if (!skipWsAndComments()) return false;
+    }
+    if (text.startsWith("<!DOCTYPE", pos)) {
+      const end = text.indexOf(">", pos + 9);
+      if (end < 0) return false;
+      const doctypeBody = text.slice(pos + 9, end);
+      // Reject internal DTD subsets (`<!DOCTYPE ... [...]>`)
+      if (doctypeBody.includes("[")) return false;
+      pos = end + 1;
+      if (!skipWsAndComments()) return false;
+    }
+    return true;
+  };
+
+  type OpenTag = { name: string; selfClosing: boolean };
+
+  const readOpenTag = (): OpenTag | null => {
+    if (pos >= len || text[pos] !== "<") return null;
+    if (text[pos + 1] === "/" || text[pos + 1] === "!" || text[pos + 1] === "?") return null;
+    const gt = text.indexOf(">", pos + 1);
+    if (gt < 0) return null;
+    const inside = text.slice(pos + 1, gt);
+    if (inside.includes("<")) return null;
+    const selfClosing = inside.endsWith("/");
+    const trimmed = (selfClosing ? inside.slice(0, -1) : inside).trim();
+    const match = trimmed.match(/^([A-Za-z][A-Za-z0-9_-]*)(?:\s+([\s\S]*))?$/);
+    if (!match) return null;
+    pos = gt + 1;
+    return { name: match[1]!, selfClosing };
+  };
+
+  const readCloseTag = (expectedName: string): boolean => {
+    if (!text.startsWith("</", pos)) return false;
+    const gt = text.indexOf(">", pos + 2);
+    if (gt < 0) return false;
+    const name = text.slice(pos + 2, gt).trim();
+    if (name !== expectedName) return false;
+    pos = gt + 1;
+    return true;
+  };
+
+  const readLeafText = (tagName: string, selfClosing: boolean): string | null => {
+    if (selfClosing) return "";
+    const closeNeedle = `</${tagName}`;
+    const lt = text.indexOf("<", pos);
+    if (lt < 0 || !text.startsWith(closeNeedle, lt)) return null;
+    const raw = text.slice(pos, lt);
+    pos = lt;
+    if (!readCloseTag(tagName)) return null;
+    return decodeXmlEntities(raw);
+  };
+
+  const MAX_DEPTH = 64;
+  type ParsedValue =
+    | { kind: "string"; value: string }
+    | { kind: "dict"; entries: Map<string, ParsedValue> }
+    | { kind: "other" };
+
+  const parseDict = (selfClosing: boolean, depth: number): ParsedValue | null => {
+    if (depth > MAX_DEPTH) return null;
+    const entries = new Map<string, ParsedValue>();
+    if (selfClosing) return { kind: "dict", entries };
+    while (true) {
+      if (!skipWsAndComments()) return null;
+      if (text.startsWith("</dict", pos)) {
+        if (!readCloseTag("dict")) return null;
+        return { kind: "dict", entries };
+      }
+      const keyTag = readOpenTag();
+      if (!keyTag || keyTag.name !== "key") return null;
+      const keyName = readLeafText("key", keyTag.selfClosing);
+      if (keyName === null) return null;
+      if (entries.has(keyName) && keyName === "CFBundleIdentifier") return null;
+      const val = parseValue(depth + 1);
+      if (!val) return null;
+      entries.set(keyName, val);
+    }
+  };
+
+  const parseArray = (selfClosing: boolean, depth: number): ParsedValue | null => {
+    if (depth > MAX_DEPTH) return null;
+    if (selfClosing) return { kind: "other" };
+    while (true) {
+      if (!skipWsAndComments()) return null;
+      if (text.startsWith("</array", pos)) {
+        if (!readCloseTag("array")) return null;
+        return { kind: "other" };
+      }
+      const item = parseValue(depth + 1);
+      if (!item) return null;
+    }
+  };
+
+  const parseValue = (depth: number): ParsedValue | null => {
+    if (depth > MAX_DEPTH) return null;
+    if (!skipWsAndComments()) return null;
+    const tag = readOpenTag();
+    if (!tag) return null;
+    switch (tag.name) {
+      case "dict":
+        return parseDict(tag.selfClosing, depth);
+      case "array":
+        return parseArray(tag.selfClosing, depth);
+      case "string": {
+        const value = readLeafText("string", tag.selfClosing);
+        return value === null ? null : { kind: "string", value };
+      }
+      case "integer": {
+        const value = readLeafText("integer", tag.selfClosing);
+        if (value === null || !/^\s*[+-]?(?:0x[0-9a-fA-F]+|[0-9]+)\s*$/.test(value)) return null;
+        return { kind: "other" };
+      }
+      case "real": {
+        const value = readLeafText("real", tag.selfClosing);
+        if (value === null || !/^\s*[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?\s*$|^\s*[+-]?(?:inf|infinity|nan)\s*$/i.test(value)) {
+          return null;
+        }
+        return { kind: "other" };
+      }
+      case "true":
+      case "false": {
+        const value = readLeafText(tag.name, tag.selfClosing);
+        if (value === null || value.trim().length > 0) return null;
+        return { kind: "other" };
+      }
+      case "data":
+      case "date": {
+        const value = readLeafText(tag.name, tag.selfClosing);
+        return value === null ? null : { kind: "other" };
+      }
+      default:
+        return null;
+    }
+  };
+
+  if (!skipPrologue()) return null;
+  const plistTag = readOpenTag();
+  if (!plistTag || plistTag.name !== "plist" || plistTag.selfClosing) return null;
+  const root = parseValue(0);
+  if (!root || root.kind !== "dict") return null;
+  if (!skipWsAndComments()) return null;
+  if (!readCloseTag("plist")) return null;
+  if (!skipWsAndComments()) return null;
+  if (pos !== len) return null;
+
+  const bundleEntry = root.entries.get("CFBundleIdentifier");
+  if (!bundleEntry || bundleEntry.kind !== "string") return null;
+  const bundleId = bundleEntry.value.trim();
   if (!bundleId || /[\s\x00-\x1f\x7f]/.test(bundleId)) return null;
   return bundleId;
 }
@@ -461,12 +743,78 @@ function buildVerifiedLoopbackWsUrl(port: number, wsPath: string): string {
   return `ws://127.0.0.1:${port}${wsPath}`;
 }
 
+export type MacOsAppBundleIdentity =
+  | { state: "not_app_bundle" }
+  | { state: "verified_personal"; appBundle: string; bundleId: string }
+  | { state: "verified_distinct"; appBundle: string; bundleId: string }
+  | { state: "unknown"; appBundle: string; reason: string };
+
+/**
+ * Classifies a macOS binary's enclosing `.app` bundle identity into a strict 3-state
+ * verdict (`verified_personal` | `verified_distinct` | `unknown`), or `not_app_bundle`
+ * when not inside a `.app` bundle or not on darwin.
+ *
+ * `unknown` (missing, unreadable, or malformed `Info.plist`) is ALWAYS refused for
+ * managed launch and is NEVER overridable by `SCOUT_ALLOW_CHROME_FOREIGN_USER_DATA_DIR`.
+ */
+export function classifyMacOsAppBundle(
+  chromeBin: string,
+  platform: NodeJS.Platform = process.platform,
+  options: {
+    realpath?: (path: string) => string;
+    readFileSync?: (path: string) => Buffer | string;
+  } = {},
+): MacOsAppBundleIdentity {
+  if (platform !== "darwin") return { state: "not_app_bundle" };
+  const trimmed = chromeBin.trim();
+  if (!trimmed) return { state: "not_app_bundle" };
+  const realpathImpl = options.realpath ?? realpathSync;
+  const resolvedPath = resolve(trimmed);
+  const canonicalPath = canonicalizePathPreservingCase(resolvedPath, realpathImpl);
+
+  let verifiedPersonal: { appBundle: string; bundleId: string } | null = null;
+  let verifiedDistinct: { appBundle: string; bundleId: string } | null = null;
+
+  for (const candidate of [trimmed, resolvedPath, canonicalPath]) {
+    const info = readEnclosingAppBundleInfo(candidate, options.readFileSync);
+    if (info.hasAppBundle) {
+      const appBundle = info.appBundle!;
+      if (!info.plistPresent) {
+        return {
+          state: "unknown",
+          appBundle,
+          reason: `Enclosing macOS app bundle '${appBundle}' has a missing or unreadable Info.plist.`,
+        };
+      }
+      if (!info.bundleId) {
+        return {
+          state: "unknown",
+          appBundle,
+          reason: `Enclosing macOS app bundle '${appBundle}' has a malformed Info.plist or lacks a valid root CFBundleIdentifier.`,
+        };
+      }
+      if (info.bundleId.toLowerCase() === "com.google.chrome" || /(?:^|\/)Google Chrome\.app(?:\/|$)/i.test(candidate)) {
+        verifiedPersonal = { appBundle, bundleId: info.bundleId };
+      } else {
+        verifiedDistinct = { appBundle, bundleId: info.bundleId };
+      }
+    } else if (/(?:^|\/)Google Chrome\.app(?:\/|$)/i.test(candidate)) {
+      verifiedPersonal = { appBundle: candidate, bundleId: "com.google.Chrome" };
+    }
+  }
+
+  if (verifiedPersonal) {
+    return { state: "verified_personal", ...verifiedPersonal };
+  }
+  if (verifiedDistinct) {
+    return { state: "verified_distinct", ...verifiedDistinct };
+  }
+  return { state: "not_app_bundle" };
+}
+
 /**
  * True when `chromeBin` points to the user's personal Google Chrome app bundle
- * (`com.google.Chrome`) on macOS — resolving relative paths, symlinks, and the
- * nearest enclosing `.app/Contents/Info.plist` (both XML and binary `bplist00`).
- * Fails closed for macOS `.app` bundles with unparseable plists or unknown `.app`
- * bundles lacking a verified non-personal `CFBundleIdentifier`.
+ * (`com.google.Chrome`) OR an unverified/unknown macOS `.app` bundle (fail-closed).
  */
 export function isPersonalGoogleChromeBundle(
   chromeBin: string,
@@ -476,29 +824,15 @@ export function isPersonalGoogleChromeBundle(
     readFileSync?: (path: string) => Buffer | string;
   } = {},
 ): boolean {
-  if (platform !== "darwin") return false;
-  const trimmed = chromeBin.trim();
-  if (!trimmed) return false;
-  const realpathImpl = options.realpath ?? realpathSync;
-  const resolvedPath = resolve(trimmed);
-  const canonicalPath = canonicalizePathPreservingCase(resolvedPath, realpathImpl);
-  for (const candidate of [trimmed, resolvedPath, canonicalPath]) {
-    if (/(?:^|\/)Google Chrome\.app(?:\/|$)/i.test(candidate)) {
-      return true;
-    }
-    const info = readEnclosingAppBundleInfo(candidate, options.readFileSync);
-    if (info.hasAppBundle) {
-      // Fail closed for ALL macOS .app bundles unless Info.plist is present, structurally valid,
-      // and positively identifies a non-personal CFBundleIdentifier.
-      if (!info.plistPresent || !info.bundleId) {
-        return true;
-      }
-      if (info.bundleId.toLowerCase() === "com.google.chrome") {
-        return true;
-      }
-    }
-  }
-  return false;
+  const identity = classifyMacOsAppBundle(chromeBin, platform, options);
+  return identity.state === "verified_personal" || identity.state === "unknown";
+}
+
+function unknownAppBundleError(chromeBin: string, reason: string): string {
+  return (
+    `Refusing to launch ${chromeBin} with a foreign --user-data-dir on macOS because its app bundle identity could not be verified (${reason}). ` +
+    `Unknown or malformed macOS .app bundles are never permitted for managed launch (even with ${PERSONAL_CHROME_FOREIGN_DIR_OVERRIDE_ENV}=1).`
+  );
 }
 
 /**
@@ -594,7 +928,14 @@ export function resolveManagedChromeBinary(options: {
   for (const candidate of explicitCandidates) {
     if (!exists(candidate)) continue;
     const canonicalCandidate = canonicalizePathPreservingCase(candidate, options.realpath ?? realpathSync);
-    if (isPersonalGoogleChromeBundle(candidate, platform, bundleCheckOpts) && !allowForeign) {
+    const identity = classifyMacOsAppBundle(candidate, platform, bundleCheckOpts);
+    if (identity.state === "unknown") {
+      return {
+        chromeBin: null,
+        reason: unknownAppBundleError(canonicalCandidate, identity.reason),
+      };
+    }
+    if (identity.state === "verified_personal" && !allowForeign) {
       return {
         chromeBin: null,
         blockedPersonalChrome: canonicalCandidate,
@@ -608,13 +949,24 @@ export function resolveManagedChromeBinary(options: {
     for (const candidate of MACOS_DISTINCT_CHROMIUM_BINS) {
       if (!exists(candidate)) continue;
       const canonicalCandidate = canonicalizePathPreservingCase(candidate, options.realpath ?? realpathSync);
-      if (isPersonalGoogleChromeBundle(canonicalCandidate, platform, bundleCheckOpts) && !allowForeign) {
-        continue;
+      const identity = classifyMacOsAppBundle(canonicalCandidate, platform, bundleCheckOpts);
+      if (identity.state === "verified_distinct") {
+        return { chromeBin: canonicalCandidate };
       }
-      return { chromeBin: canonicalCandidate };
+      if (identity.state === "verified_personal" && allowForeign) {
+        return { chromeBin: canonicalCandidate };
+      }
+      // `unknown` bundles are never selected, even when allowForeign is set.
     }
     if (exists(MACOS_PERSONAL_CHROME_BIN)) {
-      if (allowForeign) {
+      const identity = classifyMacOsAppBundle(MACOS_PERSONAL_CHROME_BIN, platform, bundleCheckOpts);
+      if (identity.state === "unknown") {
+        return {
+          chromeBin: null,
+          reason: unknownAppBundleError(MACOS_PERSONAL_CHROME_BIN, identity.reason),
+        };
+      }
+      if (allowForeign && identity.state === "verified_personal") {
         return { chromeBin: MACOS_PERSONAL_CHROME_BIN };
       }
       return {
@@ -1620,12 +1972,14 @@ export function createScoutNativeBrowserAdapter(options: ScoutNativeBrowserOptio
     windowBounds?: BrowserWindowBounds;
   }): Promise<void> {
     const canonicalBin = canonicalizePathPreservingCase(args.chromeBin);
-    if (
-      isPersonalGoogleChromeBundle(canonicalBin, platform)
-      && isForeignUserDataDir(args.profileDir, chromeUserDataDir, platform)
-      && !allowForeignPersonalChrome
-    ) {
-      throw new Error(personalChromeForeignDirError(canonicalBin));
+    if (isForeignUserDataDir(args.profileDir, chromeUserDataDir, platform)) {
+      const binIdentity = classifyMacOsAppBundle(canonicalBin, platform);
+      if (binIdentity.state === "unknown") {
+        throw new Error(unknownAppBundleError(canonicalBin, binIdentity.reason));
+      }
+      if (binIdentity.state === "verified_personal" && !allowForeignPersonalChrome) {
+        throw new Error(personalChromeForeignDirError(canonicalBin));
+      }
     }
     let safeUrl = "about:blank";
     if (args.url !== undefined) {
@@ -1650,12 +2004,14 @@ export function createScoutNativeBrowserAdapter(options: ScoutNativeBrowserOptio
     ];
     if (platform === "darwin" && (args.background || Boolean(args.windowBounds))) {
       const appBundle = enclosingAppBundlePath(canonicalBin) ?? canonicalBin;
-      if (
-        isPersonalGoogleChromeBundle(appBundle, platform)
-        && isForeignUserDataDir(args.profileDir, chromeUserDataDir, platform)
-        && !allowForeignPersonalChrome
-      ) {
-        throw new Error(personalChromeForeignDirError(appBundle));
+      if (isForeignUserDataDir(args.profileDir, chromeUserDataDir, platform)) {
+        const bundleIdentity = classifyMacOsAppBundle(appBundle, platform);
+        if (bundleIdentity.state === "unknown") {
+          throw new Error(unknownAppBundleError(appBundle, bundleIdentity.reason));
+        }
+        if (bundleIdentity.state === "verified_personal" && !allowForeignPersonalChrome) {
+          throw new Error(personalChromeForeignDirError(appBundle));
+        }
       }
       const child = spawn("open", ["-n", "-g", "-a", appBundle, "--args", ...chromeArgs], {
         detached: true,
@@ -1696,12 +2052,14 @@ export function createScoutNativeBrowserAdapter(options: ScoutNativeBrowserOptio
       );
     }
     const profileDir = await resolveProfileDir(safeName);
-    if (
-      isPersonalGoogleChromeBundle(managedBinary.chromeBin, platform)
-      && isForeignUserDataDir(profileDir, chromeUserDataDir, platform)
-      && !allowForeignPersonalChrome
-    ) {
-      throw new Error(personalChromeForeignDirError(managedBinary.chromeBin));
+    if (isForeignUserDataDir(profileDir, chromeUserDataDir, platform)) {
+      const managedIdentity = classifyMacOsAppBundle(managedBinary.chromeBin, platform);
+      if (managedIdentity.state === "unknown") {
+        throw new Error(unknownAppBundleError(managedBinary.chromeBin, managedIdentity.reason));
+      }
+      if (managedIdentity.state === "verified_personal" && !allowForeignPersonalChrome) {
+        throw new Error(personalChromeForeignDirError(managedBinary.chromeBin));
+      }
     }
     let validatedUrl: string | undefined;
     if (url !== undefined) {

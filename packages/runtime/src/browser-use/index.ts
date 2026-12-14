@@ -9,6 +9,7 @@ export {
 } from "./scout-desktop.js";
 export {
   DEFAULT_SCOUT_CHROME_PROFILE_DIRECTORY,
+  classifyMacOsAppBundle,
   classifyRegularChromeProfileScope,
   createScoutNativeBrowserAdapter,
   ensureScoutChromeProfile,
@@ -17,6 +18,7 @@ export {
   isPersonalChromeDirectoryName,
   isPersonalGoogleChromeBundle,
   parseBinaryPlistBundleId,
+  parseXmlPlistBundleId,
   readDevToolsActivePortInfo,
   readRegularChromeProfiles,
   resolveChromeBinary,
@@ -26,6 +28,7 @@ export {
   wsUrlMatchesEndpoint,
   type EnsureScoutChromeProfileOptions,
   type EnsuredScoutChromeProfile,
+  type MacOsAppBundleIdentity,
   type ManagedChromeBinaryResolution,
   type ScoutNativeBrowserOptions,
 } from "./scout-native.js";

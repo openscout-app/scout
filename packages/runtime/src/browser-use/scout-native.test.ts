@@ -6,6 +6,7 @@ import {
   buildScoutBrowserContext,
   buildScoutBrowserContextScript,
   chromeBundleIdFor,
+  classifyMacOsAppBundle,
   classifyRegularChromeProfileScope,
   createScoutNativeBrowserAdapter,
   DEFAULT_SCOUT_CHROME_PROFILE_DIRECTORY,
@@ -16,6 +17,7 @@ import {
   isPersonalGoogleChromeBundle,
   localScoutBrowserContextOrigin,
   parseBinaryPlistBundleId,
+  parseXmlPlistBundleId,
   readProfileBrowserPid,
   readRegularChromeProfiles,
   resolveBrowserProfileProcess,
@@ -641,7 +643,16 @@ describe("two-mode normal-Chrome profile architecture & macOS com.google.Chrome 
       expect(resolveChromeBinary(undefined, { platform: "darwin", exists: existsOnlyPersonal, env: {} })).toBe(personalChrome);
 
       // resolveManagedChromeBinary refuses to silently pick personal Google Chrome.app on macOS
-      const managedRes = resolveManagedChromeBinary({ platform: "darwin", exists: existsOnlyPersonal, env: {} });
+      const readPersonalPlist = (p: string) => {
+        if (p === "/Applications/Google Chrome.app/Contents/Info.plist") return plistFor("com.google.Chrome");
+        throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+      };
+      const managedRes = resolveManagedChromeBinary({
+        platform: "darwin",
+        exists: existsOnlyPersonal,
+        readFileSync: readPersonalPlist,
+        env: {},
+      });
       expect(managedRes.chromeBin).toBeNull();
       expect(managedRes.blockedPersonalChrome).toBe(personalChrome);
       expect(managedRes.reason).toContain("com.google.Chrome");
@@ -696,10 +707,14 @@ describe("two-mode normal-Chrome profile architecture & macOS com.google.Chrome 
       expect(explicitOpen.ok).toBe(false);
       expect(launchCalled).toBe(false);
 
-      // Explicit opt-in override allows it when consciously requested
+      // Explicit opt-in override allows verified_personal Google Chrome when consciously requested
       const optInRes = resolveManagedChromeBinary({
         platform: "darwin",
         exists: existsOnlyPersonal,
+        readFileSync: (p) => {
+          if (p === "/Applications/Google Chrome.app/Contents/Info.plist") return plistFor("com.google.Chrome");
+          throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+        },
         env: { SCOUT_ALLOW_CHROME_FOREIGN_USER_DATA_DIR: "1" },
       });
       expect(optInRes.chromeBin).toBe(personalChrome);
@@ -1030,10 +1045,14 @@ describe("two-mode normal-Chrome profile architecture & macOS com.google.Chrome 
   test("B1: blocks symlinked, relative, and Info.plist-identified com.google.Chrome bundles and canonicalizes user-data-dir", async () => {
     const { dir, cleanup } = makeSupportDir();
     try {
-      // Fake Google Chrome.app bundle + symlink alias pointing to it
+      // Fake Google Chrome.app bundle (with valid Info.plist) + symlink alias pointing to it
       const fakeChromeBin = join(dir, "Apps", "Google Chrome.app", "Contents", "MacOS", "Google Chrome");
       mkdirSync(join(dir, "Apps", "Google Chrome.app", "Contents", "MacOS"), { recursive: true });
       writeFileSync(fakeChromeBin, "#!/bin/sh\n");
+      writeFileSync(
+        join(dir, "Apps", "Google Chrome.app", "Contents", "Info.plist"),
+        '<?xml version="1.0"?><plist version="1.0"><dict><key>CFBundleIdentifier</key><string>com.google.Chrome</string></dict></plist>',
+      );
       const symlinkBin = join(dir, "alias-chrome");
       symlinkSync(fakeChromeBin, symlinkBin);
 
@@ -1961,5 +1980,158 @@ describe("two-mode normal-Chrome profile architecture & macOS com.google.Chrome 
     } finally {
       cleanup();
     }
+  });
+
+  test("Round 5 B6: strict recursive XML plist parser, full bplist00 graph validation, and 3-state bundle identity never overridden for unknown", () => {
+    // 1. Structural XML plist parser rejects malformed XML (unclosed <array>)
+    const unclosedArrayXml = Buffer.from(
+      '<?xml version="1.0" encoding="UTF-8"?>'
+      + '<plist version="1.0"><dict>'
+      + '<key>CFBundleIdentifier</key><string>org.chromium.Chromium</string>'
+      + '<key>Broken</key><array><string>oops</dict></plist>',
+      "utf8",
+    );
+    expect(parseXmlPlistBundleId(unclosedArrayXml)).toBeNull();
+
+    // 1b. Nested CFBundleIdentifier inside a child <dict> NEVER overrides or spoofs the root dict!
+    const nestedSpoofInPersonalChromeXml = Buffer.from(
+      '<?xml version="1.0" encoding="UTF-8"?>'
+      + '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">'
+      + '<plist version="1.0"><dict>'
+      + '<key>NestedHelper</key><dict><key>CFBundleIdentifier</key><string>org.chromium.Chromium</string></dict>'
+      + '<key>CFBundleIdentifier</key><string>com.google.Chrome</string>'
+      + '<key>Flags</key><array><true/><false/><integer>42</integer><real>3.14</real><data>AQID</data><date>2026-01-01T00:00:00Z</date></array>'
+      + '</dict></plist>',
+      "utf8",
+    );
+    expect(parseXmlPlistBundleId(nestedSpoofInPersonalChromeXml)).toBe("com.google.Chrome");
+
+    // 1c. Nested CFBundleIdentifier with NO root CFBundleIdentifier returns null
+    const nestedOnlyXml = Buffer.from(
+      '<?xml version="1.0"?><plist version="1.0"><dict>'
+      + '<key>Nested</key><dict><key>CFBundleIdentifier</key><string>org.chromium.Chromium</string></dict>'
+      + '</dict></plist>',
+      "utf8",
+    );
+    expect(parseXmlPlistBundleId(nestedOnlyXml)).toBeNull();
+
+    // 2. Full bplist00 object-graph validation rejects out-of-range sibling dict value even when CFBundleIdentifier itself is valid
+    function makeCorruptSiblingBinaryPlist(): Buffer {
+      const encodeAscii = (text: string): Buffer => {
+        const raw = Buffer.from(text, "ascii");
+        if (raw.length < 15) return Buffer.concat([Buffer.from([0x50 | raw.length]), raw]);
+        return Buffer.concat([Buffer.from([0x5f, 0x10, raw.length]), raw]);
+      };
+      // Object 0: dict with 2 entries:
+      //   key 1 ("CFBundleIdentifier") -> val 3 ("org.chromium.Chromium")
+      //   key 2 ("Sibling")            -> val 99 (OUT OF RANGE! numObjects is only 4)
+      const dictObj = Buffer.from([0xd2, 1, 2, 3, 99]);
+      const objects = [dictObj, encodeAscii("CFBundleIdentifier"), encodeAscii("Sibling"), encodeAscii("org.chromium.Chromium")];
+      const header = Buffer.from("bplist00", "ascii");
+      const offsets: number[] = [];
+      let cursor = header.length;
+      for (const obj of objects) {
+        offsets.push(cursor);
+        cursor += obj.length;
+      }
+      const offsetTableOffset = cursor;
+      const offsetTable = Buffer.from(offsets);
+      const trailer = Buffer.alloc(32);
+      trailer[6] = 1;
+      trailer[7] = 1;
+      trailer.writeBigUInt64BE(BigInt(objects.length), 8);
+      trailer.writeBigUInt64BE(0n, 16);
+      trailer.writeBigUInt64BE(BigInt(offsetTableOffset), 24);
+      return Buffer.concat([header, ...objects, offsetTable, trailer]);
+    }
+    expect(parseBinaryPlistBundleId(makeCorruptSiblingBinaryPlist())).toBeNull();
+
+    // 2b. Cyclic bplist00 object graph (dict referencing itself as a sibling value) is rejected
+    function makeCyclicBinaryPlist(): Buffer {
+      const encodeAscii = (text: string): Buffer => {
+        const raw = Buffer.from(text, "ascii");
+        if (raw.length < 15) return Buffer.concat([Buffer.from([0x50 | raw.length]), raw]);
+        return Buffer.concat([Buffer.from([0x5f, 0x10, raw.length]), raw]);
+      };
+      // Object 0: dict with 2 entries: key 1 -> val 3, key 2 -> val 0 (CYCLE!)
+      const dictObj = Buffer.from([0xd2, 1, 2, 3, 0]);
+      const objects = [dictObj, encodeAscii("CFBundleIdentifier"), encodeAscii("Self"), encodeAscii("org.chromium.Chromium")];
+      const header = Buffer.from("bplist00", "ascii");
+      const offsets: number[] = [];
+      let cursor = header.length;
+      for (const obj of objects) {
+        offsets.push(cursor);
+        cursor += obj.length;
+      }
+      const offsetTableOffset = cursor;
+      const offsetTable = Buffer.from(offsets);
+      const trailer = Buffer.alloc(32);
+      trailer[6] = 1;
+      trailer[7] = 1;
+      trailer.writeBigUInt64BE(BigInt(objects.length), 8);
+      trailer.writeBigUInt64BE(0n, 16);
+      trailer.writeBigUInt64BE(BigInt(offsetTableOffset), 24);
+      return Buffer.concat([header, ...objects, offsetTable, trailer]);
+    }
+    expect(parseBinaryPlistBundleId(makeCyclicBinaryPlist())).toBeNull();
+
+    // 3. 3-state bundle identity: verified_personal vs verified_distinct vs unknown
+    const renamedBin = "/Applications/Renamed.app/Contents/MacOS/Browser";
+    expect(
+      classifyMacOsAppBundle(renamedBin, "darwin", { readFileSync: () => nestedSpoofInPersonalChromeXml }),
+    ).toMatchObject({ state: "verified_personal", bundleId: "com.google.Chrome" });
+
+    expect(
+      classifyMacOsAppBundle(renamedBin, "darwin", {
+        readFileSync: () => '<?xml version="1.0"?><plist version="1.0"><dict><key>CFBundleIdentifier</key><string>org.chromium.Chromium</string></dict></plist>',
+      }),
+    ).toMatchObject({ state: "verified_distinct", bundleId: "org.chromium.Chromium" });
+
+    expect(
+      classifyMacOsAppBundle(renamedBin, "darwin", { readFileSync: () => unclosedArrayXml }),
+    ).toMatchObject({ state: "unknown" });
+
+    // 3b. allowPersonalChromeForeignDataDir: true NEVER overrides `unknown` (missing/corrupt Info.plist)!
+    const missingPlist = () => { throw Object.assign(new Error("ENOENT"), { code: "ENOENT" }); };
+    const overrideOnUnknownExplicit = resolveManagedChromeBinary({
+      explicit: renamedBin,
+      platform: "darwin",
+      exists: (p) => p === renamedBin,
+      readFileSync: missingPlist,
+      allowPersonalChromeForeignDataDir: true,
+      env: { SCOUT_ALLOW_CHROME_FOREIGN_USER_DATA_DIR: "1" },
+    });
+    expect(overrideOnUnknownExplicit.chromeBin).toBeNull();
+    expect(overrideOnUnknownExplicit.reason).toContain("never permitted");
+
+    const personalBin = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
+    const overrideOnUnknownPersonal = resolveManagedChromeBinary({
+      platform: "darwin",
+      exists: (p) => p === personalBin,
+      readFileSync: missingPlist,
+      allowPersonalChromeForeignDataDir: true,
+      env: { SCOUT_ALLOW_CHROME_FOREIGN_USER_DATA_DIR: "1" },
+    });
+    expect(overrideOnUnknownPersonal.chromeBin).toBeNull();
+    expect(overrideOnUnknownPersonal.reason).toContain("never permitted");
+
+    const overrideOnCorruptBinary = resolveManagedChromeBinary({
+      explicit: renamedBin,
+      platform: "darwin",
+      exists: (p) => p === renamedBin,
+      readFileSync: () => makeCorruptSiblingBinaryPlist(),
+      allowPersonalChromeForeignDataDir: true,
+    });
+    expect(overrideOnCorruptBinary.chromeBin).toBeNull();
+
+    // Whereas verified_personal CAN still be explicitly opted in when Info.plist positively confirms com.google.Chrome
+    const overrideOnVerifiedPersonal = resolveManagedChromeBinary({
+      explicit: renamedBin,
+      platform: "darwin",
+      exists: (p) => p === renamedBin,
+      readFileSync: () => nestedSpoofInPersonalChromeXml,
+      allowPersonalChromeForeignDataDir: true,
+    });
+    expect(overrideOnVerifiedPersonal.chromeBin).toBe(renamedBin);
   });
 });
