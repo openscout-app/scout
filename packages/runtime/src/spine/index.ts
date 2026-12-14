@@ -7,6 +7,7 @@ import type { SpineOpenOptions } from "./types.js";
 import { SpineWriter } from "./writer.js";
 
 export * from "./types.js";
+export * from "./path-safety.js";
 export * from "./schema.js";
 export * from "./blobs.js";
 export * from "./writer.js";
@@ -15,6 +16,7 @@ export * from "./stream.js";
 export * from "./http.js";
 export * from "./shadow.js";
 export * from "./replay-cli.js";
+export * from "./daemon-bridge.js";
 
 export type SpineKernel = {
   writer: SpineWriter;
@@ -36,13 +38,19 @@ export function openSpineKernel(
   },
 ): SpineKernel {
   const writer = new SpineWriter(options);
-  const reader = new SpineReaderPool({
-    dbPath: options.dbPath,
-    blobs: writer.blobs,
-    poolSize: options.readerPoolSize,
-    inlineBodyLimitBytes: options.inlineBodyLimitBytes,
-    sharedMemoryDb: options.dbPath === ":memory:" ? writer.db : undefined,
-  });
+  let reader: SpineReaderPool;
+  try {
+    reader = new SpineReaderPool({
+      dbPath: options.dbPath,
+      blobs: writer.blobs,
+      poolSize: options.readerPoolSize,
+      inlineBodyLimitBytes: options.inlineBodyLimitBytes,
+      sharedMemoryDb: options.dbPath === ":memory:" ? writer.db : undefined,
+    });
+  } catch (error) {
+    writer.close();
+    throw error;
+  }
 
   const httpDeps: SpineHttpDeps = {
     writer,

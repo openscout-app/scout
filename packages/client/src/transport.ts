@@ -90,22 +90,43 @@ export function createSpineStatusError(
   meta: SpineMeta,
   ctx: RequestErrorContext = {},
 ): SpineError {
-  const code = str(body.code);
+  const code = str(body.code) ?? str(body.error);
+  const details = body.details && typeof body.details === "object" && !Array.isArray(body.details)
+    ? (body.details as Record<string, unknown>)
+    : undefined;
   const detail = str(body.message) ?? str(body.error) ?? `Spine request failed${status ? ` with HTTP ${status}` : ""}`;
-  if (status === 410 || code === "cursor_expired") {
+  if (status === 410 || code === "cursor_expired" || code === "cursor_compacted") {
     return new CursorExpiredError(detail, {
-      after: num(body.after) ?? ctx.after, minSeq: num(body.minSeq), storeEpoch: str(body.storeEpoch) ?? meta.store ?? undefined, meta,
+      after: num(body.after) ?? num(details?.after) ?? ctx.after,
+      minSeq: num(body.minSeq) ?? num(details?.minSeq),
+      storeEpoch: str(body.storeEpoch) ?? meta.store ?? undefined,
+      meta,
     });
   }
-  if (status === 409 || code === "store_epoch_mismatch") {
+  if (
+    status === 409
+    && (code === "idempotency_conflict"
+      || code === "stale_lease"
+      || code === "immutable_record"
+      || code === "immutable_conversation")
+  ) {
+    return new SpineTransportError(detail, { status: 409, code, meta, retryable: false });
+  }
+  if (status === 409 || code === "store_epoch_mismatch" || code === "store_mismatch" || code === "cursor_ahead") {
     return new StoreEpochMismatchError(detail, {
       expectedStore: str(body.expectedStore) ?? ctx.expectedStore,
       actualStore: str(body.actualStore) ?? str(body.storeEpoch) ?? str(body.storeId) ?? meta.store ?? undefined,
-      after: num(body.after) ?? ctx.after, headSeq: num(body.headSeq) ?? num(body.seq) ?? meta.seq ?? undefined, meta,
+      after: num(body.after) ?? num(details?.after) ?? ctx.after,
+      headSeq: num(body.headSeq) ?? num(body.seq) ?? num(details?.seq) ?? meta.seq ?? undefined,
+      meta,
     });
   }
   if (status === 400 && (code === "unindexed_filter" || (ctx.expectIndexedFilter && !code))) {
-    return new UnindexedFilterError(detail, { collection: ctx.collection, filter: str(body.filter), meta });
+    return new UnindexedFilterError(detail, {
+      collection: ctx.collection,
+      filter: str(body.filter) ?? str(details?.filterKey),
+      meta,
+    });
   }
   return new SpineTransportError(detail, { status, code, meta, retryable: status === undefined || status === 408 || status === 429 || status >= 500 });
 }

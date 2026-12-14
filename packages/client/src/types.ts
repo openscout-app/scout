@@ -46,6 +46,7 @@ export interface SpineStreamChangesParams {
 export interface SpineCommandInput<TPayload = unknown> { operation: string; payload: TPayload; idem: string; requesterId?: string; }
 export interface SpineCommandResponse<TResult = unknown> { seq: number; record: TResult; deduplicated?: boolean; meta: SpineMeta; }
 export interface SpineRequestOptions { signal?: AbortSignal; timeoutMs?: number; headers?: Record<string, string>; }
+export interface SpineGetOptions extends SpineRequestOptions { hydrate?: boolean; }
 export interface SpineCommandRetryOptions { maxAttempts?: number; initialDelayMs?: number; maxDelayMs?: number; backoffFactor?: number; }
 export interface SpineCommandOptions extends SpineRequestOptions { retry?: SpineCommandRetryOptions; }
 

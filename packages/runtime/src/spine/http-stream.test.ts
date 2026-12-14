@@ -329,6 +329,97 @@ describe("Spine HTTP 6-shape router & unified replay-into-live SSE stream", () =
       }));
       expect(missingRec.status).toBe(400);
 
+      // B5: Wrapped client command payload cannot override outer operation/op.
+      const opOverrideRes = await kernel.httpHandler(new Request("http://spine.local/v1/commands", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          operation: "actor.put",
+          idem: "b5_op_override",
+          payload: {
+            op: "node.put",
+            record: { id: "n_spoof", meshId: "m", name: "Spoof", advertiseScope: "local" },
+          },
+        }),
+      }));
+      expect(opOverrideRes.status).toBe(400);
+      expect(kernel.reader.get("node", "n_spoof").record).toBeNull();
+      expect(kernel.reader.get("actor", "n_spoof").record).toBeNull();
+
+      // B5: Wrapped client command payload cannot override outer idem (shared outer idem -> 409 idempotency_conflict).
+      const idemFirstRes = await kernel.httpHandler(new Request("http://spine.local/v1/commands", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          operation: "actor.put",
+          idem: "outer",
+          payload: {
+            record: { id: "a_b5", kind: "agent", displayName: "One" },
+          },
+        }),
+      }));
+      expect(idemFirstRes.status).toBe(201);
+
+      const idemConflictRes = await kernel.httpHandler(new Request("http://spine.local/v1/commands", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          operation: "actor.put",
+          idem: "outer",
+          payload: {
+            idem: "inner",
+            record: { id: "a_b5", kind: "agent", displayName: "Two" },
+          },
+        }),
+      }));
+      expect(idemConflictRes.status).toBe(409);
+      const idemConflictBody = (await idemConflictRes.json()) as { error: string };
+      expect(idemConflictBody.error).toBe("idempotency_conflict");
+      expect(kernel.reader.get("actor", "a_b5").record?.displayName).toBe("One");
+
+      // R2-7: Wrapped delivery.claim payload.now cannot override outer now to bypass 409 stale_lease.
+      const putDelRes = await kernel.httpHandler(new Request("http://spine.local/v1/commands", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          operation: "delivery.put",
+          idem: "r2_7_del_put",
+          payload: { id: "d_r2_7", targetId: "a_b5", transport: "structured", status: "queued" },
+        }),
+      }));
+      expect(putDelRes.status).toBe(201);
+
+      const claim1Res = await kernel.httpHandler(new Request("http://spine.local/v1/commands", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          operation: "delivery.claim",
+          idem: "r2_7_claim_1",
+          ts: 10,
+          now: 10,
+          payload: { id: "d_r2_7", leaseOwner: "w1", leaseExpiresAt: 500 },
+        }),
+      }));
+      expect(claim1Res.status).toBe(201);
+
+      const claimSpoofRes = await kernel.httpHandler(new Request("http://spine.local/v1/commands", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          operation: "delivery.claim",
+          idem: "r2_7_claim_spoof",
+          ts: 10,
+          now: 10,
+          payload: { id: "d_r2_7", leaseOwner: "w2", leaseExpiresAt: 1500, now: 999 },
+        }),
+      }));
+      expect(claimSpoofRes.status).toBe(409);
+      const claimSpoofBody = (await claimSpoofRes.json()) as { error: string };
+      expect(claimSpoofBody.error).toBe("stale_lease");
+      const currentDel = kernel.reader.get("delivery", "d_r2_7").record!;
+      expect(currentDel.leaseOwner).toBe("w1");
+      expect(currentDel.leaseGeneration).toBe(1);
+
       // Non-string message body (123) -> 400 (never silently coerced to "").
       const badBody = await kernel.httpHandler(new Request("http://spine.local/v1/commands", {
         method: "POST",

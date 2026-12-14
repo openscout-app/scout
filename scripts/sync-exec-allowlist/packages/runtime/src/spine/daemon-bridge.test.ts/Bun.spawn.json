@@ -1,0 +1,7 @@
+{
+  "path": "packages/runtime/src/spine/daemon-bridge.test.ts",
+  "symbol": "Bun.spawn",
+  "category": "test",
+  "reason": "Creates temporary POSIX FIFOs via mkfifo to verify non-blocking rejection of non-regular journal, SQLite, sidecar, and blob paths",
+  "owner": "tests"
+}

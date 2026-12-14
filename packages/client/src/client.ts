@@ -4,7 +4,7 @@ import {
 } from "./transport.js";
 import type {
   SpineChangeEvent, SpineChangeOp, SpineChangesParams, SpineChangesResponse, SpineClientConfig, SpineCollection,
-  SpineCommandInput, SpineCommandOptions, SpineCommandResponse, SpineCommandRetryOptions, SpineGetResponse,
+  SpineCommandInput, SpineCommandOptions, SpineCommandResponse, SpineCommandRetryOptions, SpineGetOptions, SpineGetResponse,
   SpineHead, SpineHeadResponse, SpineListParams, SpineListResponse, SpineMeta, SpineRequestOptions, SpineStreamChangesParams,
 } from "./types.js";
 
@@ -205,10 +205,22 @@ function normalizeChangeEvent<T>(
   if (parsedId?.seq !== undefined && raw.seq !== undefined && parsedId.seq !== seq) {
     throw new SpineTransportError(`Contradictory SSE id seq (${parsedId.seq}) and body seq (${seq})`, { meta, retryable: false });
   }
-  const { storeEpoch } = resolveStoreProvenance(raw, parsedId?.storeEpoch || fallbackStore, meta, "change event");
-  const op: SpineChangeOp = raw.op === "delete" || raw.op === "remove" || raw.op === "tombstone"
+  let expectedStore = parsedId?.storeEpoch || fallbackStore;
+  if (
+    parsedId?.storeEpoch
+    && /^\d+$/.test(parsedId.storeEpoch)
+    && fallbackStore
+    && fallbackStore.endsWith(`:${parsedId.storeEpoch}`)
+  ) {
+    expectedStore = fallbackStore;
+  }
+  const { storeEpoch } = resolveStoreProvenance(raw, expectedStore, meta, "change event");
+  const op: SpineChangeOp = raw.op === "delete" || raw.op === "del" || raw.op === "remove" || raw.op === "tombstone"
     ? "delete" : raw.op === "invalidate" ? "invalidate" : "upsert";
-  const refOnly = Boolean(raw.refOnly);
+  const recordIsRefOnly = Boolean(
+    raw.record && typeof raw.record === "object" && !Array.isArray(raw.record) && (raw.record as Record<string, unknown>).refOnly === true,
+  );
+  const refOnly = Boolean(raw.refOnly) || recordIsRefOnly;
   const rev = typeof raw.rev === "number" && Number.isSafeInteger(raw.rev) && raw.rev >= 0 ? raw.rev : seq;
   return {
     seq, storeEpoch, eventId: formatEventId(storeEpoch || undefined, seq),
@@ -320,7 +332,11 @@ export class SpineClient {
     const head: SpineHead = {
       nodeId: String(data.nodeId ?? ""), storeId, storeEpoch, seq,
       minSeq: typeof data.minSeq === "number" && Number.isSafeInteger(data.minSeq) && data.minSeq >= 0 ? data.minSeq : 0,
-      schema: typeof data.schema === "number" || typeof data.schema === "string" ? data.schema : 1,
+      schema: typeof data.schema === "number" || typeof data.schema === "string"
+        ? data.schema
+        : typeof data.schemaVersion === "number"
+          ? data.schemaVersion
+          : 1,
     };
     return { head, meta };
   }
@@ -337,14 +353,16 @@ export class SpineClient {
       { request: options, context: { collection, expectIndexedFilter: true } },
     );
     const items = Array.isArray(data.items) ? (data.items as T[]) : Array.isArray(data) ? (data as T[]) : [];
-    const nextBefore = typeof data.nextBefore === "string" ? data.nextBefore : typeof data.nextBefore === "number" ? String(data.nextBefore) : undefined;
+    const rawNext = data.nextBefore ?? data.nextCursor;
+    const nextBefore = typeof rawNext === "string" ? rawNext : typeof rawNext === "number" ? String(rawNext) : undefined;
     return { items, nextBefore, hasMore: typeof data.hasMore === "boolean" ? data.hasMore : nextBefore !== undefined, meta };
   }
 
   /** R3: `GET /v1/<collection>/<id>` */
-  async get<T = unknown>(collection: SpineCollection, id: string, options?: SpineRequestOptions): Promise<SpineGetResponse<T>> {
+  async get<T = unknown>(collection: SpineCollection, id: string, options?: SpineGetOptions): Promise<SpineGetResponse<T>> {
+    const suffix = options?.hydrate ? "?hydrate=1" : "";
     const { data, meta } = await this.transport.requestJson<unknown>(
-      "GET", `/v1/${encodeURIComponent(collection)}/${encodeURIComponent(id)}`, { request: options, context: { collection } },
+      "GET", `/v1/${encodeURIComponent(collection)}/${encodeURIComponent(id)}${suffix}`, { request: options, context: { collection } },
     );
     const record = data && typeof data === "object" && !Array.isArray(data) && "record" in data ? (data as { record: T }).record : (data as T);
     return { record, meta };
@@ -365,7 +383,12 @@ export class SpineClient {
       .filter((row): row is Record<string, unknown> => Boolean(row && typeof row === "object"))
       .map((row) => normalizeChangeEvent<T>(row, fallbackStore, undefined, meta));
     const lastSeq = changes.length > 0 ? changes[changes.length - 1]!.seq : undefined;
-    return { changes, nextAfter: typeof data.nextAfter === "number" ? data.nextAfter : lastSeq, hasMore: Boolean(data.hasMore), meta };
+    const nextAfter = typeof data.nextAfter === "number"
+      ? data.nextAfter
+      : typeof data.lastSeq === "number"
+        ? data.lastSeq
+        : lastSeq;
+    return { changes, nextAfter, hasMore: Boolean(data.hasMore), meta };
   }
 
   /** R5: `GET /v1/changes/stream?after=<seq>` with `Last-Event-ID` reconnect and `410`/`409` surfacing. */
@@ -468,7 +491,11 @@ export class SpineClient {
         return {
           seq: typeof data.seq === "number" ? data.seq : (meta.seq ?? 0),
           record: data.record as TResult,
-          deduplicated: typeof data.deduplicated === "boolean" ? data.deduplicated : undefined,
+          deduplicated: typeof data.deduplicated === "boolean"
+            ? data.deduplicated
+            : typeof data.replayed === "boolean"
+              ? data.replayed
+              : undefined,
           meta,
         };
       } catch (error) {

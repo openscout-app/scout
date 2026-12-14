@@ -31,6 +31,10 @@ export function applySpineReaderPragmas(db: ControlPlaneSqliteDatabase): void {
 
 export const SPINE_STORE_META_SQL =
   "SELECT node_id, store_id, store_epoch, schema_version, min_retained_seq FROM store_meta WHERE singleton = 1";
+export const SPINE_JOURNAL_SYNC_READ_SQL =
+  "SELECT journal_sync_json FROM store_meta WHERE singleton = 1";
+export const SPINE_JOURNAL_SYNC_WRITE_SQL =
+  "UPDATE store_meta SET journal_sync_json = ?1 WHERE singleton = 1";
 export const SPINE_HEAD_LOG_SQL = "SELECT seq FROM log WHERE seq >= 0 ORDER BY seq DESC LIMIT 1";
 
 export const SPINE_SCHEMA_DDL = `
@@ -40,7 +44,8 @@ CREATE TABLE IF NOT EXISTS store_meta (
   store_id TEXT NOT NULL,
   store_epoch INTEGER NOT NULL,
   schema_version INTEGER NOT NULL,
-  min_retained_seq INTEGER NOT NULL DEFAULT 0
+  min_retained_seq INTEGER NOT NULL DEFAULT 0,
+  journal_sync_json TEXT
 );
 
 CREATE TABLE IF NOT EXISTS log (
@@ -329,6 +334,12 @@ export function initializeSpineSchema(
   options: { nodeId?: string; storeId?: string; storeEpoch?: number } = {},
 ): SpineHead {
   db.exec(SPINE_SCHEMA_DDL);
+
+  // Idempotent additive column migration for databases created before journal_sync_json existed.
+  const metaCols = db.query<{ name: string }>("PRAGMA table_info(store_meta)").all();
+  if (!metaCols.some((c) => c.name === "journal_sync_json")) {
+    db.exec("ALTER TABLE store_meta ADD COLUMN journal_sync_json TEXT;");
+  }
 
   const existing = db.query<StoreMetaRow>(SPINE_STORE_META_SQL).get();
 

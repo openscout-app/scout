@@ -1,5 +1,5 @@
 import { parseArgs } from "node:util";
-import { resolve } from "node:path";
+import { join, resolve } from "node:path";
 import { profiles, run } from "./run.js";
 import { regressions, type Metrics } from "./score.js";
 
@@ -23,15 +23,22 @@ const config = { ...profiles[profile as keyof typeof profiles] };
 for (const key of Object.keys(config) as (keyof typeof config)[])
   if (values[key] !== undefined) config[key] = Number(values[key]);
 const base: Metrics | undefined = values.compare ? await Bun.file(values.compare).json() : undefined;
+function resolveTargetOption(raw: string | undefined): { module?: string; targetName?: string } {
+  if (!raw || raw === "broker") return { module: undefined, targetName: "broker" };
+  if (raw === "spine") return { module: join(import.meta.dir, "spine-target.ts"), targetName: "spine" };
+  return { module: resolve(raw), targetName: "kernel" };
+}
+
 async function execute() {
   const controller = new AbortController();
   const interrupt = () => controller.abort(130);
   const terminate = () => controller.abort(143);
   process.on("SIGINT", interrupt);
   process.on("SIGTERM", terminate);
+  const target = resolveTargetOption(values.target);
   try {
     const result = await run(
-      { ...config, module: values.target ? resolve(values.target) : undefined },
+      { ...config, ...target },
       Math.random,
       controller.signal,
     );

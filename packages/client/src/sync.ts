@@ -17,7 +17,23 @@ export function newest<T = unknown>(current: VersionedEntry<T> | undefined, inco
   return { entry: current, changed: false };
 }
 
-const slotKey = (collection: string, id: string): string => `${collection}\0${id}`;
+const COLLECTION_CANONICAL: Record<string, string> = {
+  node: "nodes", nodes: "nodes",
+  actor: "actors", actors: "actors",
+  endpoint: "endpoints", endpoints: "endpoints",
+  conversation: "conversations", conversations: "conversations",
+  member: "members", members: "members",
+  message: "messages", messages: "messages",
+  invocation: "invocations", invocations: "invocations",
+  flight: "flights", flights: "flights",
+  delivery: "deliveries", deliveries: "deliveries",
+  decision: "decisions", decisions: "decisions",
+  grant: "grants", grants: "grants",
+  show: "shows", shows: "shows",
+  quota_observation: "quota_observations", quota_observations: "quota_observations",
+};
+const canonicalCollection = (collection: string): string => COLLECTION_CANONICAL[collection] ?? collection;
+const slotKey = (collection: string, id: string): string => `${canonicalCollection(collection)}\0${id}`;
 
 export class MonotonicRecordStore {
   private readonly slots = new Map<string, VersionedEntry>();
@@ -35,12 +51,14 @@ export class MonotonicRecordStore {
     return entry && !entry.deleted ? entry.record : undefined;
   }
   list<T = unknown>(collection: SpineCollection): T[] {
+    const target = canonicalCollection(collection);
     const out: T[] = [];
-    for (const e of this.slots.values()) if (e.collection === collection && !e.deleted && e.record !== undefined) out.push(e.record as T);
+    for (const e of this.slots.values()) if (canonicalCollection(e.collection) === target && !e.deleted && e.record !== undefined) out.push(e.record as T);
     return out;
   }
   entries(collection?: SpineCollection): VersionedEntry[] {
-    return Array.from(this.slots.values()).filter((e) => !collection || e.collection === collection);
+    const target = collection ? canonicalCollection(collection) : undefined;
+    return Array.from(this.slots.values()).filter((e) => !target || canonicalCollection(e.collection) === target);
   }
   replaceAll(next: MonotonicRecordStore): void {
     this.slots.clear();
@@ -304,14 +322,15 @@ export class SpineSyncEngine {
       return this.store.apply({ collection: event.collection, id: event.id, rev: event.rev, seq: event.seq, deleted: false, record: event.record }).changed;
     }
     try {
-      const { record, meta } = await this.client.get(event.collection, event.id, { signal });
+      const { record, meta } = await this.client.get(event.collection, event.id, { signal, hydrate: true });
       if (signal.aborted || gen !== this.runGeneration) return false;
       if (this.storeEpochValue && meta.store && meta.store !== this.storeEpochValue) {
         throw new StoreEpochMismatchError(`Store epoch changed during refOnly hydration: expected ${this.storeEpochValue}, got ${meta.store}`, {
           expectedStore: this.storeEpochValue, actualStore: meta.store, after: event.seq, headSeq: meta.seq ?? undefined, meta,
         });
       }
-      const spec = this.opts.mounted.find((m) => m.collection === event.collection);
+      const eventColl = canonicalCollection(event.collection);
+      const spec = this.opts.mounted.find((m) => canonicalCollection(m.collection) === eventColl);
       const recSeq = spec?.getSeq?.(record) ?? defaultNum(record, "seq");
       const recRev = spec?.getRev?.(record) ?? defaultNum(record, "rev");
       // Re-check generation after user-supplied getSeq/getRev callbacks in case of reentrant stop/start.

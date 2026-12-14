@@ -112,3 +112,40 @@ test("isolated broker sustains all operations and preserves acknowledged writes 
   expect(score.convergence).toBe(1);
   expect(regressions(score)).toEqual([]);
 }, 45000);
+
+test("real Wave 1 spine target sustains all operations, SSE resumes, and preserves writes across SIGKILL", async () => {
+  const score = await run(
+    {
+      ...profiles.smoke,
+      module: join(import.meta.dir, "spine-target.ts"),
+      targetName: "spine",
+      duration: 2,
+      kills: 1,
+      subscribers: 3,
+    },
+    () => 0,
+  );
+  expect(score.target).toBe("spine");
+  for (const op of [
+    "head",
+    "list",
+    "thread",
+    "changes",
+    "point",
+    "messages",
+    "retry",
+    "deliveries",
+    "flights",
+    "decisions",
+  ]) {
+    expect(score.latency[op].n).toBeGreaterThan(0);
+  }
+  expect(score.samples.every((s) => s.rss > 0 && s.heapUsed > 0 && s.fds > 0)).toBe(true);
+  expect(score.samples.some((s) => s.db + s.wal > 0)).toBe(true);
+  expect(score.streams.events).toBeGreaterThan(0);
+  expect(score.streams.resumes).toBeGreaterThan(0);
+  expect(score.restarts).toBe(1);
+  expect(score.verified).toBeGreaterThan(score.acknowledged);
+  expect(score.convergence).toBe(1);
+  expect(regressions(score)).toEqual([]);
+}, 30000);

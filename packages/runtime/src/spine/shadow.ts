@@ -35,7 +35,7 @@ import {
   type SpineNodeRecord,
   type SpineRecordObject,
 } from "./types.js";
-import type { SpineWriter } from "./writer.js";
+import { validateSpineCommand, type SpineWriter } from "./writer.js";
 
 export type SpineShadowStats = {
   mirroredBatches: number;
@@ -201,6 +201,316 @@ function buildUnifiedActorRecord(
   return base;
 }
 
+export class JournalEntryValidationError extends Error {
+  constructor(
+    readonly entryKind: string,
+    message: string,
+  ) {
+    super(message);
+    this.name = "JournalEntryValidationError";
+  }
+}
+
+function isRecordObject(value: unknown): value is Record<string, unknown> {
+  return Boolean(value && typeof value === "object" && !Array.isArray(value));
+}
+
+function assertNonEmptyStr(value: unknown, kind: string, field: string): void {
+  if (typeof value !== "string" || value.trim().length === 0) {
+    throw new JournalEntryValidationError(kind, `Journal entry "${kind}" missing required non-empty string "${field}".`);
+  }
+}
+
+function assertFiniteNum(value: unknown, kind: string, field: string): void {
+  if (typeof value !== "number" || !Number.isFinite(value)) {
+    throw new JournalEntryValidationError(kind, `Journal entry "${kind}" missing required finite number "${field}".`);
+  }
+}
+
+function assertNestedObject(value: unknown, kind: string, field: string): Record<string, unknown> {
+  if (!isRecordObject(value)) {
+    throw new JournalEntryValidationError(kind, `Journal entry "${kind}" missing required object "${field}".`);
+  }
+  return value;
+}
+
+function assertOptionalStr(value: unknown, kind: string, field: string): void {
+  if (value !== undefined && typeof value !== "string") {
+    throw new JournalEntryValidationError(kind, `Journal entry "${kind}" requires string "${field}".`);
+  }
+}
+
+function assertOptionalNullableStr(value: unknown, kind: string, field: string): void {
+  if (value !== undefined && value !== null && typeof value !== "string") {
+    throw new JournalEntryValidationError(kind, `Journal entry "${kind}" requires string or null "${field}".`);
+  }
+}
+
+function assertOptionalFiniteNum(value: unknown, kind: string, field: string): void {
+  if (value !== undefined && (typeof value !== "number" || !Number.isFinite(value))) {
+    throw new JournalEntryValidationError(kind, `Journal entry "${kind}" requires finite number "${field}".`);
+  }
+}
+
+function assertOptionalNullableFiniteNum(value: unknown, kind: string, field: string): void {
+  if (value !== undefined && value !== null && (typeof value !== "number" || !Number.isFinite(value))) {
+    throw new JournalEntryValidationError(kind, `Journal entry "${kind}" requires finite number or null "${field}".`);
+  }
+}
+
+function assertOptionalStrArray(value: unknown, kind: string, field: string): void {
+  if (value !== undefined && (!Array.isArray(value) || !value.every((item) => typeof item === "string"))) {
+    throw new JournalEntryValidationError(kind, `Journal entry "${kind}" requires string[] "${field}".`);
+  }
+}
+
+function assertOptionalObj(value: unknown, kind: string, field: string): void {
+  if (value !== undefined && !isRecordObject(value)) {
+    throw new JournalEntryValidationError(kind, `Journal entry "${kind}" requires plain object "${field}".`);
+  }
+}
+
+function assertOptionalNullableObj(value: unknown, kind: string, field: string): void {
+  if (value !== undefined && value !== null && !isRecordObject(value)) {
+    throw new JournalEntryValidationError(kind, `Journal entry "${kind}" requires plain object or null "${field}".`);
+  }
+}
+
+const VALID_SHA256_HEX_RE = /^[0-9a-f]{64}$/;
+
+/**
+ * Validates required AND optional projected domain fields on a decoded legacy
+ * journal entry BEFORE translation touches nested properties or SpineWriter
+ * runs `validateCommand()`. Ensures schema-corrupt entries are cleanly
+ * classified as domain validation failures rather than uncaught TypeError or
+ * fatal storage aborts.
+ */
+export function validateBrokerJournalEntry(entry: unknown): asserts entry is BrokerJournalEntry {
+  if (!isRecordObject(entry) || typeof entry.kind !== "string" || entry.kind.trim().length === 0) {
+    throw new JournalEntryValidationError("unknown", "Journal entry must be an object with a non-empty string kind.");
+  }
+  const kind = entry.kind;
+  switch (kind) {
+    case "node.upsert": {
+      const n = assertNestedObject(entry.node, kind, "node");
+      assertNonEmptyStr(n.id, kind, "node.id");
+      assertNonEmptyStr(n.meshId, kind, "node.meshId");
+      assertNonEmptyStr(n.name, kind, "node.name");
+      assertNonEmptyStr(n.advertiseScope, kind, "node.advertiseScope");
+      assertOptionalStr(n.hostName, kind, "node.hostName");
+      assertOptionalStr(n.brokerUrl, kind, "node.brokerUrl");
+      assertOptionalStr(n.webUrl, kind, "node.webUrl");
+      assertOptionalStr(n.publicKey, kind, "node.publicKey");
+      assertOptionalStr(n.trustTier, kind, "node.trustTier");
+      assertOptionalFiniteNum(n.updatedAt, kind, "node.updatedAt");
+      break;
+    }
+    case "actor.upsert": {
+      const a = assertNestedObject(entry.actor, kind, "actor");
+      assertNonEmptyStr(a.id, kind, "actor.id");
+      assertNonEmptyStr(a.kind, kind, "actor.kind");
+      assertNonEmptyStr(a.displayName, kind, "actor.displayName");
+      assertOptionalStr(a.handle, kind, "actor.handle");
+      assertOptionalStr(a.agentClass, kind, "actor.agentClass");
+      assertOptionalStr(a.authorityNodeId, kind, "actor.authorityNodeId");
+      assertOptionalStr(a.ownerId, kind, "actor.ownerId");
+      assertOptionalStr(a.homeNodeId, kind, "actor.homeNodeId");
+      assertOptionalFiniteNum(a.createdAt, kind, "actor.createdAt");
+      assertOptionalFiniteNum(a.updatedAt, kind, "actor.updatedAt");
+      break;
+    }
+    case "agent.upsert": {
+      const a = assertNestedObject(entry.agent, kind, "agent");
+      assertNonEmptyStr(a.id, kind, "agent.id");
+      assertNonEmptyStr(a.kind, kind, "agent.kind");
+      assertNonEmptyStr(a.displayName, kind, "agent.displayName");
+      assertOptionalStr(a.handle, kind, "agent.handle");
+      assertOptionalStr(a.agentClass, kind, "agent.agentClass");
+      assertOptionalStr(a.authorityNodeId, kind, "agent.authorityNodeId");
+      assertOptionalStr(a.ownerId, kind, "agent.ownerId");
+      assertOptionalStr(a.homeNodeId, kind, "agent.homeNodeId");
+      assertOptionalFiniteNum(a.createdAt, kind, "agent.createdAt");
+      assertOptionalFiniteNum(a.updatedAt, kind, "agent.updatedAt");
+      break;
+    }
+    case "agent.delete":
+      assertNonEmptyStr(entry.agentId, kind, "agentId");
+      break;
+    case "actor.delete":
+      assertNonEmptyStr(entry.actorId, kind, "actorId");
+      break;
+    case "agent.endpoint.upsert": {
+      const ep = assertNestedObject(entry.endpoint, kind, "endpoint");
+      assertNonEmptyStr(ep.id, kind, "endpoint.id");
+      assertNonEmptyStr(ep.agentId, kind, "endpoint.agentId");
+      assertNonEmptyStr(ep.nodeId, kind, "endpoint.nodeId");
+      assertNonEmptyStr(ep.transport, kind, "endpoint.transport");
+      assertNonEmptyStr(ep.state, kind, "endpoint.state");
+      assertOptionalFiniteNum(ep.updatedAt, kind, "endpoint.updatedAt");
+      break;
+    }
+    case "agent.endpoint.delete":
+      assertNonEmptyStr(entry.endpointId, kind, "endpointId");
+      break;
+    case "conversation.upsert": {
+      const c = assertNestedObject(entry.conversation, kind, "conversation");
+      assertNonEmptyStr(c.id, kind, "conversation.id");
+      assertNonEmptyStr(c.kind, kind, "conversation.kind");
+      assertNonEmptyStr(c.title, kind, "conversation.title");
+      assertNonEmptyStr(c.visibility, kind, "conversation.visibility");
+      assertNonEmptyStr(c.shareMode, kind, "conversation.shareMode");
+      assertNonEmptyStr(c.authorityNodeId, kind, "conversation.authorityNodeId");
+      assertOptionalStrArray(c.participantIds, kind, "conversation.participantIds");
+      assertOptionalFiniteNum(c.lastSeq, kind, "conversation.lastSeq");
+      assertOptionalNullableStr(c.lastMessageId, kind, "conversation.lastMessageId");
+      assertOptionalFiniteNum(c.lastMessageAt, kind, "conversation.lastMessageAt");
+      assertOptionalFiniteNum(c.messageCount, kind, "conversation.messageCount");
+      assertOptionalNullableStr(c.previewText, kind, "conversation.previewText");
+      assertOptionalFiniteNum(c.createdAt, kind, "conversation.createdAt");
+      assertOptionalFiniteNum(c.updatedAt, kind, "conversation.updatedAt");
+      break;
+    }
+    case "conversation.read_cursor.upsert": {
+      const cur = assertNestedObject(entry.cursor, kind, "readCursor");
+      assertNonEmptyStr(cur.conversationId, kind, "cursor.conversationId");
+      assertNonEmptyStr(cur.actorId, kind, "cursor.actorId");
+      assertFiniteNum(cur.lastReadAt, kind, "cursor.lastReadAt");
+      assertOptionalFiniteNum(cur.lastReadSeq, kind, "cursor.lastReadSeq");
+      assertOptionalNullableStr(cur.lastReadMessageId, kind, "cursor.lastReadMessageId");
+      assertOptionalFiniteNum(cur.updatedAt, kind, "cursor.updatedAt");
+      break;
+    }
+    case "message.record": {
+      const m = assertNestedObject(entry.message, kind, "message");
+      assertNonEmptyStr(m.id, kind, "message.id");
+      assertNonEmptyStr(m.conversationId, kind, "message.conversationId");
+      assertNonEmptyStr(m.actorId, kind, "message.actorId");
+      assertNonEmptyStr(m.originNodeId, kind, "message.originNodeId");
+      assertNonEmptyStr(m.class, kind, "message.class");
+      assertNonEmptyStr(m.visibility, kind, "message.visibility");
+      assertNonEmptyStr(m.policy, kind, "message.policy");
+      assertFiniteNum(m.createdAt, kind, "message.createdAt");
+      assertOptionalStr(m.replyToMessageId, kind, "message.replyToMessageId");
+      assertOptionalFiniteNum(m.seq, kind, "message.seq");
+      assertOptionalFiniteNum(m.bodyBytes, kind, "message.bodyBytes");
+      if (typeof m.body === "string") {
+        if (m.bodyRef !== undefined) {
+          throw new JournalEntryValidationError(kind, `Journal entry "${kind}" with string body must not include bodyRef.`);
+        }
+      } else if (m.body === null) {
+        const ref = assertNestedObject(m.bodyRef, kind, "message.bodyRef");
+        if (ref.refOnly !== true || typeof ref.sha256 !== "string" || !VALID_SHA256_HEX_RE.test(ref.sha256)
+          || typeof ref.bytes !== "number" || !Number.isInteger(ref.bytes) || ref.bytes < 0) {
+          throw new JournalEntryValidationError(kind, `Journal entry "${kind}" with body=null requires valid bodyRef.`);
+        }
+      } else {
+        throw new JournalEntryValidationError(kind, `Journal entry "${kind}" requires string or null "message.body".`);
+      }
+      break;
+    }
+    case "invocation.record": {
+      const inv = assertNestedObject(entry.invocation, kind, "invocation");
+      assertNonEmptyStr(inv.id, kind, "invocation.id");
+      assertNonEmptyStr(inv.requesterId, kind, "invocation.requesterId");
+      assertNonEmptyStr(inv.requesterNodeId, kind, "invocation.requesterNodeId");
+      assertNonEmptyStr(inv.targetAgentId, kind, "invocation.targetAgentId");
+      assertNonEmptyStr(inv.action, kind, "invocation.action");
+      if (typeof inv.task !== "string") {
+        throw new JournalEntryValidationError(kind, `Journal entry "${kind}" requires string "invocation.task".`);
+      }
+      assertFiniteNum(inv.createdAt, kind, "invocation.createdAt");
+      assertOptionalStr(inv.targetNodeId, kind, "invocation.targetNodeId");
+      assertOptionalStr(inv.parentId, kind, "invocation.parentId");
+      assertOptionalStr(inv.conversationId, kind, "invocation.conversationId");
+      assertOptionalStr(inv.messageId, kind, "invocation.messageId");
+      break;
+    }
+    case "flight.record": {
+      const flt = assertNestedObject(entry.flight, kind, "flight");
+      assertNonEmptyStr(flt.id, kind, "flight.id");
+      assertNonEmptyStr(flt.invocationId, kind, "flight.invocationId");
+      assertNonEmptyStr(flt.requesterId, kind, "flight.requesterId");
+      assertNonEmptyStr(flt.targetAgentId, kind, "flight.targetAgentId");
+      assertNonEmptyStr(flt.state, kind, "flight.state");
+      assertOptionalFiniteNum(flt.generation, kind, "flight.generation");
+      assertOptionalNullableObj(flt.executionResolution, kind, "flight.executionResolution");
+      assertOptionalFiniteNum(flt.startedAt, kind, "flight.startedAt");
+      assertOptionalFiniteNum(flt.completedAt, kind, "flight.completedAt");
+      assertOptionalFiniteNum(flt.updatedAt, kind, "flight.updatedAt");
+      break;
+    }
+    case "deliveries.record": {
+      if (!Array.isArray(entry.deliveries)) {
+        throw new JournalEntryValidationError(kind, `Journal entry "${kind}" requires array "deliveries".`);
+      }
+      for (const del of entry.deliveries) {
+        const d = assertNestedObject(del, kind, "deliveries[]");
+        assertNonEmptyStr(d.id, kind, "deliveries[].id");
+        assertNonEmptyStr(d.targetId, kind, "deliveries[].targetId");
+        assertNonEmptyStr(d.transport, kind, "deliveries[].transport");
+        assertNonEmptyStr(d.status, kind, "deliveries[].status");
+        assertOptionalStr(d.messageId, kind, "deliveries[].messageId");
+        assertOptionalStr(d.invocationId, kind, "deliveries[].invocationId");
+        assertOptionalStr(d.targetNodeId, kind, "deliveries[].targetNodeId");
+        assertOptionalNullableStr(d.leaseOwner, kind, "deliveries[].leaseOwner");
+        assertOptionalNullableFiniteNum(d.leaseExpiresAt, kind, "deliveries[].leaseExpiresAt");
+        assertOptionalFiniteNum(d.updatedAt, kind, "deliveries[].updatedAt");
+        assertOptionalObj(d.metadata, kind, "deliveries[].metadata");
+      }
+      break;
+    }
+    case "delivery.status.update":
+      assertNonEmptyStr(entry.deliveryId, kind, "deliveryId");
+      assertNonEmptyStr(entry.status, kind, "status");
+      assertOptionalNullableStr(entry.leaseOwner, kind, "leaseOwner");
+      assertOptionalNullableFiniteNum(entry.leaseExpiresAt, kind, "leaseExpiresAt");
+      assertOptionalObj(entry.metadata, kind, "metadata");
+      break;
+    default:
+      break;
+  }
+}
+
+export type SpineMirrorBatchOptions = {
+  idemPrefix?: string;
+  /** Optional 0-based journal entry index for deterministic source-derived idempotency keys. */
+  startEntryIndex?: number;
+  /** Optional JSON string written atomically to `store_meta.journal_sync_json` in the same SQLite transaction. */
+  journalSyncJson?: string;
+  /** Optional synchronous guard executed inside `BEGIN IMMEDIATE` right before commit. */
+  beforeCommitInTx?: () => void;
+};
+
+export type SpineShadowBatchOverlay = {
+  actors: Map<string, SpineRecordObject | null>;
+  deliveries: Map<string, SpineDeliveryRecord | null>;
+  /** Authoritative latest owner actorId per endpoint id (`null` = deleted tombstone). */
+  endpointOwnerById: Map<string, string | null>;
+};
+
+export function createSpineShadowBatchOverlay(): SpineShadowBatchOverlay {
+  return {
+    actors: new Map(),
+    deliveries: new Map(),
+    endpointOwnerById: new Map(),
+  };
+}
+
+export function cloneSpineShadowBatchOverlay(parent: SpineShadowBatchOverlay): SpineShadowBatchOverlay {
+  return {
+    actors: new Map(parent.actors),
+    deliveries: new Map(parent.deliveries),
+    endpointOwnerById: new Map(parent.endpointOwnerById),
+  };
+}
+
+export type SpineTranslatedFrameResult = {
+  commands: SpineCommand[];
+  mirroredEntries: number;
+  ignoredEntries: number;
+  nextOverlay: SpineShadowBatchOverlay;
+};
+
 /**
  * Opt-in Wave 1 shadow mirror. Implements `BrokerCommittedEntryPublisher` so the
  * legacy commit path can mirror every committed journal batch into Spine without
@@ -236,27 +546,85 @@ export class SpineShadowMirror implements BrokerCommittedEntryPublisher {
     }
   }
 
-  mirrorEntries(entries: readonly BrokerJournalEntry[]): number {
-    if (entries.length === 0) return 0;
-    const prefix = this.options.idemPrefix ?? "shadow";
+  /**
+   * Single-pass transactional translation + validation for one physical journal frame.
+   *
+   * Operates on a cloned child of `options.overlay` (which tracks earlier uncommitted
+   * frames in the current batch), runs `validateBrokerJournalEntry()` + `translateEntry()`
+   * + `validateSpineCommand()` ONCE per entry, and returns the exact `SpineCommand[]`
+   * to commit plus the promoted child overlay. If any entry fails validation, the parent
+   * `options.overlay` remains completely untouched.
+   */
+  translateValidatedFrame(
+    entries: readonly BrokerJournalEntry[],
+    options: {
+      idemPrefix: string;
+      startEntryIndex: number;
+      overlay: SpineShadowBatchOverlay;
+    },
+  ): SpineTranslatedFrameResult {
+    const child = cloneSpineShadowBatchOverlay(options.overlay);
+    const accessors = this.buildOverlayAccessors(child);
     const commands: SpineCommand[] = [];
-    let mirrored = 0;
+    let mirroredEntries = 0;
+    let ignoredEntries = 0;
 
-    // Intra-batch read-your-own-writes overlay so batched mutations (e.g.
-    // agent.upsert + agent.delete or deliveries.record + delivery.status.update)
-    // resolve accurately while still committing the whole batch atomically.
-    const batchActors = new Map<string, SpineRecordObject | null>();
-    const batchDeliveries = new Map<string, SpineDeliveryRecord | null>();
-    const batchAddedEndpointsByActor = new Map<string, Set<string>>();
-    const batchDeletedEndpointIds = new Set<string>();
+    for (let idx = 0; idx < entries.length; idx += 1) {
+      const entry = entries[idx]!;
+      validateBrokerJournalEntry(entry);
+      let subIndex = 0;
+      const makeIdem = (kind: string, id: string): string => {
+        const key = `${options.idemPrefix}:${options.startEntryIndex + idx}:${subIndex}:${kind}:${id}`;
+        subIndex += 1;
+        return key;
+      };
+      const mapped = this.translateEntry(entry, makeIdem, accessors);
+      if (mapped.length === 0) {
+        ignoredEntries += 1;
+        continue;
+      }
+      for (const cmd of mapped) {
+        validateSpineCommand(cmd);
+      }
+      commands.push(...mapped);
+      mirroredEntries += 1;
+    }
 
+    return { commands, mirroredEntries, ignoredEntries, nextOverlay: child };
+  }
+
+  /**
+   * Commits an already-translated, already-validated batch of `SpineCommand[]`
+   * produced by `translateValidatedFrame()`, avoiding any second translation pass.
+   */
+  commitPretranslatedBatch(
+    commands: readonly SpineCommand[],
+    statsDelta: { mirroredEntries: number; ignoredEntries: number },
+    options?: { journalSyncJson?: string; beforeCommitInTx?: () => void },
+  ): void {
+    if (commands.length > 0) {
+      const results = this.writer.commitBatch(commands, options);
+      const last = results[results.length - 1];
+      if (last) {
+        this.stats.lastSeq = last.seq;
+      }
+    } else if (options?.journalSyncJson !== undefined || options?.beforeCommitInTx) {
+      this.writer.commitBatch([], options);
+    }
+
+    this.stats.mirroredBatches += 1;
+    this.stats.mirroredEntries += statsDelta.mirroredEntries;
+    this.stats.ignoredEntries += statsDelta.ignoredEntries;
+  }
+
+  private buildOverlayAccessors(overlay: SpineShadowBatchOverlay) {
     const readActor = (id: string): SpineRecordObject | null => {
-      if (batchActors.has(id)) return batchActors.get(id)!;
+      if (overlay.actors.has(id)) return overlay.actors.get(id)!;
       return this.reader.get("actor", id).record;
     };
 
     const readDelivery = (id: string): SpineDeliveryRecord | null => {
-      if (batchDeliveries.has(id)) return batchDeliveries.get(id)!;
+      if (overlay.deliveries.has(id)) return overlay.deliveries.get(id)!;
       return this.reader.get("delivery", id).record as SpineDeliveryRecord | null;
     };
 
@@ -267,39 +635,69 @@ export class SpineShadowMirror implements BrokerCommittedEntryPublisher {
         const page = this.reader.list("endpoint", { actorId }, { before: cursor, limit: 500 });
         for (const ep of page.items) {
           const epId = ep.id as string;
-          if (!batchDeletedEndpointIds.has(epId)) ids.add(epId);
+          if (overlay.endpointOwnerById.has(epId)) {
+            if (overlay.endpointOwnerById.get(epId) === actorId) {
+              ids.add(epId);
+            }
+          } else {
+            ids.add(epId);
+          }
         }
         cursor = page.nextCursor;
       } while (cursor);
-      const added = batchAddedEndpointsByActor.get(actorId);
-      if (added) {
-        for (const epId of added) {
-          if (!batchDeletedEndpointIds.has(epId)) ids.add(epId);
+      for (const [epId, owner] of overlay.endpointOwnerById.entries()) {
+        if (owner === actorId) {
+          ids.add(epId);
         }
       }
       return [...ids];
     };
 
-    for (const entry of entries) {
-      const mapped = this.translateEntry(entry, prefix, {
-        readActor,
-        setActor: (id, rec) => batchActors.set(id, rec),
-        readDelivery,
-        setDelivery: (id, rec) => batchDeliveries.set(id, rec),
-        trackEndpointUpsert: (actorId, epId) => {
-          batchDeletedEndpointIds.delete(epId);
-          let set = batchAddedEndpointsByActor.get(actorId);
-          if (!set) {
-            set = new Set();
-            batchAddedEndpointsByActor.set(actorId, set);
-          }
-          set.add(epId);
-        },
-        trackEndpointDelete: (epId) => {
-          batchDeletedEndpointIds.add(epId);
-        },
-        listEndpointIdsForActor,
-      });
+    return {
+      readActor,
+      setActor: (id: string, rec: SpineRecordObject | null) => overlay.actors.set(id, rec),
+      readDelivery,
+      setDelivery: (id: string, rec: SpineDeliveryRecord | null) => overlay.deliveries.set(id, rec),
+      trackEndpointUpsert: (actorId: string, epId: string) => {
+        overlay.endpointOwnerById.set(epId, actorId);
+      },
+      trackEndpointDelete: (epId: string) => {
+        overlay.endpointOwnerById.set(epId, null);
+      },
+      listEndpointIdsForActor,
+    };
+  }
+
+  mirrorEntries(entries: readonly BrokerJournalEntry[], options?: SpineMirrorBatchOptions): number {
+    if (entries.length === 0) {
+      if (options?.journalSyncJson !== undefined || options?.beforeCommitInTx) {
+        this.writer.commitBatch([], {
+          journalSyncJson: options.journalSyncJson,
+          beforeCommitInTx: options.beforeCommitInTx,
+        });
+      }
+      return 0;
+    }
+    const prefix = options?.idemPrefix ?? this.options.idemPrefix ?? "shadow";
+    const deterministicBase = options?.startEntryIndex;
+    const overlay = createSpineShadowBatchOverlay();
+    const accessors = this.buildOverlayAccessors(overlay);
+    const commands: SpineCommand[] = [];
+    let mirrored = 0;
+
+    for (let idx = 0; idx < entries.length; idx += 1) {
+      const entry = entries[idx]!;
+      validateBrokerJournalEntry(entry);
+      let subIndex = 0;
+      const makeIdem = (kind: string, id: string): string => {
+        if (deterministicBase !== undefined) {
+          const key = `${prefix}:${deterministicBase + idx}:${subIndex}:${kind}:${id}`;
+          subIndex += 1;
+          return key;
+        }
+        return this.nextIdem(prefix, kind, id);
+      };
+      const mapped = this.translateEntry(entry, makeIdem, accessors);
       if (mapped.length === 0) {
         this.stats.ignoredEntries += 1;
         continue;
@@ -309,11 +707,19 @@ export class SpineShadowMirror implements BrokerCommittedEntryPublisher {
     }
 
     if (commands.length > 0) {
-      const results = this.writer.commitBatch(commands);
+      const results = this.writer.commitBatch(commands, {
+        journalSyncJson: options?.journalSyncJson,
+        beforeCommitInTx: options?.beforeCommitInTx,
+      });
       const last = results[results.length - 1];
       if (last) {
         this.stats.lastSeq = last.seq;
       }
+    } else if (options?.journalSyncJson !== undefined || options?.beforeCommitInTx) {
+      this.writer.commitBatch([], {
+        journalSyncJson: options.journalSyncJson,
+        beforeCommitInTx: options.beforeCommitInTx,
+      });
     }
 
     this.stats.mirroredBatches += 1;
@@ -328,7 +734,7 @@ export class SpineShadowMirror implements BrokerCommittedEntryPublisher {
 
   private translateEntry(
     entry: BrokerJournalEntry,
-    prefix: string,
+    makeIdem: (kind: string, id: string) => string,
     overlay: {
       readActor: (id: string) => SpineRecordObject | null;
       setActor: (id: string, record: SpineRecordObject | null) => void;
@@ -345,7 +751,7 @@ export class SpineShadowMirror implements BrokerCommittedEntryPublisher {
         const record: SpineNodeRecord = { ...node };
         return [{
           op: "node.put",
-          idem: this.nextIdem(prefix, entry.kind, node.id),
+          idem: makeIdem(entry.kind, node.id),
           record,
         }];
       }
@@ -357,7 +763,7 @@ export class SpineShadowMirror implements BrokerCommittedEntryPublisher {
         overlay.setActor(entry.actor.id, record);
         return [{
           op: "actor.put",
-          idem: this.nextIdem(prefix, entry.kind, entry.actor.id),
+          idem: makeIdem(entry.kind, entry.actor.id),
           record,
         }];
       }
@@ -378,7 +784,7 @@ export class SpineShadowMirror implements BrokerCommittedEntryPublisher {
         overlay.setActor(entry.agent.id, record);
         return [{
           op: "actor.put",
-          idem: this.nextIdem(prefix, entry.kind, entry.agent.id),
+          idem: makeIdem(entry.kind, entry.agent.id),
           record,
         }];
       }
@@ -392,14 +798,14 @@ export class SpineShadowMirror implements BrokerCommittedEntryPublisher {
           overlay.setActor(entry.agentId, stripped);
           cmds.push({
             op: "actor.put",
-            idem: this.nextIdem(prefix, entry.kind, `${entry.agentId}:strip`),
+            idem: makeIdem(entry.kind, `${entry.agentId}:strip`),
             record: stripped,
           });
         } else if (existing) {
           overlay.setActor(entry.agentId, null);
           cmds.push({
             op: "actor.del",
-            idem: this.nextIdem(prefix, entry.kind, entry.agentId),
+            idem: makeIdem(entry.kind, entry.agentId),
             id: entry.agentId,
           });
         }
@@ -408,7 +814,7 @@ export class SpineShadowMirror implements BrokerCommittedEntryPublisher {
           overlay.trackEndpointDelete(epId);
           cmds.push({
             op: "endpoint.del",
-            idem: this.nextIdem(prefix, "agent.delete.ep", epId),
+            idem: makeIdem("agent.delete.ep", epId),
             id: epId,
           });
         }
@@ -423,14 +829,14 @@ export class SpineShadowMirror implements BrokerCommittedEntryPublisher {
           overlay.setActor(entry.actorId, stripped);
           return [{
             op: "actor.put",
-            idem: this.nextIdem(prefix, entry.kind, `${entry.actorId}:strip`),
+            idem: makeIdem(entry.kind, `${entry.actorId}:strip`),
             record: stripped,
           }];
         }
         overlay.setActor(entry.actorId, null);
         return [{
           op: "actor.del",
-          idem: this.nextIdem(prefix, entry.kind, entry.actorId),
+          idem: makeIdem(entry.kind, entry.actorId),
           id: entry.actorId,
         }];
       }
@@ -446,7 +852,7 @@ export class SpineShadowMirror implements BrokerCommittedEntryPublisher {
         overlay.trackEndpointUpsert(ep.agentId, ep.id);
         return [{
           op: "endpoint.put",
-          idem: this.nextIdem(prefix, entry.kind, ep.id),
+          idem: makeIdem(entry.kind, ep.id),
           record,
         }];
       }
@@ -455,7 +861,7 @@ export class SpineShadowMirror implements BrokerCommittedEntryPublisher {
         overlay.trackEndpointDelete(entry.endpointId);
         return [{
           op: "endpoint.del",
-          idem: this.nextIdem(prefix, entry.kind, entry.endpointId),
+          idem: makeIdem(entry.kind, entry.endpointId),
           id: entry.endpointId,
         }];
 
@@ -464,7 +870,7 @@ export class SpineShadowMirror implements BrokerCommittedEntryPublisher {
         const record: SpineConversationRecord = { ...conv };
         return [{
           op: "conversation.put",
-          idem: this.nextIdem(prefix, entry.kind, conv.id),
+          idem: makeIdem(entry.kind, conv.id),
           record,
         }];
       }
@@ -480,7 +886,7 @@ export class SpineShadowMirror implements BrokerCommittedEntryPublisher {
         };
         return [{
           op: "member.put",
-          idem: this.nextIdem(prefix, entry.kind, memberCompositeId(cur.conversationId, cur.actorId)),
+          idem: makeIdem(entry.kind, memberCompositeId(cur.conversationId, cur.actorId)),
           record,
         }];
       }
@@ -490,7 +896,7 @@ export class SpineShadowMirror implements BrokerCommittedEntryPublisher {
         const record: SpineMessageRecord = { ...msg };
         return [{
           op: "message.post",
-          idem: this.nextIdem(prefix, entry.kind, msg.id),
+          idem: makeIdem(entry.kind, msg.id),
           allowExistingId: true,
           record,
           ts: msg.createdAt,
@@ -508,7 +914,7 @@ export class SpineShadowMirror implements BrokerCommittedEntryPublisher {
         };
         return [{
           op: "invocation.create",
-          idem: this.nextIdem(prefix, entry.kind, inv.id),
+          idem: makeIdem(entry.kind, inv.id),
           allowExistingId: true,
           record,
           ts: inv.createdAt,
@@ -527,7 +933,7 @@ export class SpineShadowMirror implements BrokerCommittedEntryPublisher {
         };
         return [{
           op: "flight.put",
-          idem: this.nextIdem(prefix, entry.kind, projected.id),
+          idem: makeIdem(entry.kind, projected.id),
           record,
         }];
       }
@@ -548,7 +954,7 @@ export class SpineShadowMirror implements BrokerCommittedEntryPublisher {
           overlay.setDelivery(del.id, record);
           return {
             op: "delivery.put" as const,
-            idem: this.nextIdem(prefix, entry.kind, del.id),
+            idem: makeIdem(entry.kind, del.id),
             record,
           };
         });
@@ -579,7 +985,7 @@ export class SpineShadowMirror implements BrokerCommittedEntryPublisher {
         overlay.setDelivery(entry.deliveryId, next);
         return [{
           op: "delivery.put",
-          idem: this.nextIdem(prefix, entry.kind, entry.deliveryId),
+          idem: makeIdem(entry.kind, entry.deliveryId),
           record: next,
         }];
       }
