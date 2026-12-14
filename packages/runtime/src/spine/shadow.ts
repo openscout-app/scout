@@ -495,7 +495,8 @@ export type SpineMirrorBatchOptions = {
 
 export type { SpineShadowWatermark };
 
-const frameCommandProvenance = new WeakMap<readonly SpineCommand[], SpineShadowWatermark>();
+const frameCommandProvenance = new WeakMap<readonly SpineCommand[], Readonly<SpineShadowWatermark>>();
+const commandFrameProvenance = new WeakMap<SpineCommand, Readonly<SpineShadowWatermark>>();
 
 function makeDeterministicShadowIdem(
   idemPrefix: string,
@@ -559,7 +560,7 @@ export type SpineTranslatedFrameResult = {
   mirroredEntries: number;
   ignoredEntries: number;
   nextOverlay: SpineShadowBatchOverlay;
-  shadowWatermark: SpineShadowWatermark;
+  readonly shadowWatermark: Readonly<SpineShadowWatermark>;
 };
 
 /**
@@ -569,6 +570,7 @@ export type SpineTranslatedFrameResult = {
  */
 export class SpineShadowMirror implements BrokerCommittedEntryPublisher {
   private counter = 0;
+  private readonly emittedCommandEntriesByPrefix = new Map<string, Set<number>>();
   private stats: SpineShadowStats = {
     mirroredBatches: 0,
     mirroredEntries: 0,
@@ -637,8 +639,10 @@ export class SpineShadowMirror implements BrokerCommittedEntryPublisher {
 
     const accessors = this.buildOverlayAccessors(child);
     const commands: SpineCommand[] = [];
+    const newlyEmittedEntryIndices: number[] = [];
     let mirroredEntries = 0;
     let ignoredEntries = 0;
+    let lastUncommittedSkippedEntryNum = -1;
 
     for (let idx = 0; idx < entries.length; idx += 1) {
       validateBrokerJournalEntry(entries[idx]);
@@ -649,8 +653,12 @@ export class SpineShadowMirror implements BrokerCommittedEntryPublisher {
       const entry = entries[idx]!;
       const entryNum = options.startEntryIndex + idx;
       const entryKey = makeSourceEntryKey(idemPrefix, entryNum);
-      if (entryNum < committedWatermark || idx <= lastCommittedIdx || child.seenSourceEntries.has(entryKey)) {
+      if (entryNum < committedWatermark || idx <= lastCommittedIdx) {
         child.seenSourceEntries.add(entryKey);
+        continue;
+      }
+      if (child.seenSourceEntries.has(entryKey)) {
+        lastUncommittedSkippedEntryNum = Math.max(lastUncommittedSkippedEntryNum, entryNum);
         continue;
       }
       let subIndex = 0;
@@ -669,25 +677,57 @@ export class SpineShadowMirror implements BrokerCommittedEntryPublisher {
         validateSpineCommand(cmd);
       }
       commands.push(...mapped);
+      newlyEmittedEntryIndices.push(entryNum);
       mirroredEntries += 1;
     }
 
     const frameEndExclusive = options.startEntryIndex + entries.length;
+    const effectiveStartEntryIndex = lastUncommittedSkippedEntryNum >= 0
+      ? Math.max(options.startEntryIndex, lastUncommittedSkippedEntryNum + 1)
+      : options.startEntryIndex;
     child.pendingEndExclusiveByPrefix.set(idemPrefix, Math.max(allowedStart, frameEndExclusive));
-    const shadowWatermark: SpineShadowWatermark = {
+
+    const internalWatermark: Readonly<SpineShadowWatermark> = Object.freeze({
       idemPrefix,
-      startEntryIndex: options.startEntryIndex,
+      startEntryIndex: effectiveStartEntryIndex,
       committedEndExclusive: frameEndExclusive,
-    };
-    frameCommandProvenance.set(commands, shadowWatermark);
+    });
+    const returnedWatermark: Readonly<SpineShadowWatermark> = Object.freeze({ ...internalWatermark });
+    frameCommandProvenance.set(commands, internalWatermark);
+    for (const cmd of commands) {
+      commandFrameProvenance.set(cmd, internalWatermark);
+    }
+    if (newlyEmittedEntryIndices.length > 0) {
+      let emitted = this.emittedCommandEntriesByPrefix.get(idemPrefix);
+      if (!emitted) {
+        emitted = new Set();
+        this.emittedCommandEntriesByPrefix.set(idemPrefix, emitted);
+      }
+      for (const entryNum of newlyEmittedEntryIndices) {
+        emitted.add(entryNum);
+      }
+    }
 
     return {
       commands,
       mirroredEntries,
       ignoredEntries,
       nextOverlay: child,
-      shadowWatermark,
+      shadowWatermark: returnedWatermark,
     };
+  }
+
+  private pruneEmittedCommandEntries(idemPrefix: string, committedEndExclusive: number): void {
+    const emitted = this.emittedCommandEntriesByPrefix.get(idemPrefix);
+    if (!emitted) return;
+    for (const idx of emitted) {
+      if (idx < committedEndExclusive) {
+        emitted.delete(idx);
+      }
+    }
+    if (emitted.size === 0) {
+      this.emittedCommandEntriesByPrefix.delete(idemPrefix);
+    }
   }
 
   /**
@@ -699,24 +739,53 @@ export class SpineShadowMirror implements BrokerCommittedEntryPublisher {
     statsDelta: {
       mirroredEntries: number;
       ignoredEntries: number;
-      shadowWatermark?: SpineShadowWatermark;
+      shadowWatermark?: Readonly<SpineShadowWatermark>;
     },
     options?: {
       journalSyncJson?: string;
       beforeCommitInTx?: () => void;
-      shadowWatermark?: SpineShadowWatermark;
+      shadowWatermark?: Readonly<SpineShadowWatermark>;
+      nonDeterministic?: boolean;
     },
   ): void {
-    const provenance = frameCommandProvenance.get(commands);
-    const effectiveWatermark = options?.shadowWatermark ?? statsDelta.shadowWatermark;
-    const isDeterministic = provenance !== undefined || commands.some((cmd) => parseDeterministicShadowIdem(cmd.idem) !== null);
-    if (isDeterministic && !effectiveWatermark) {
+    if (
+      statsDelta.shadowWatermark
+      && options?.shadowWatermark
+      && (
+        statsDelta.shadowWatermark.idemPrefix !== options.shadowWatermark.idemPrefix
+        || statsDelta.shadowWatermark.startEntryIndex !== options.shadowWatermark.startEntryIndex
+        || statsDelta.shadowWatermark.committedEndExclusive !== options.shadowWatermark.committedEndExclusive
+      )
+    ) {
       throw new SpineError(
         400,
         "invalid_command",
-        "Deterministic pretranslated batch commits require shadowWatermark.",
+        "Conflicting shadowWatermark supplied in statsDelta and options.",
+        { statsWatermark: statsDelta.shadowWatermark, optionsWatermark: options.shadowWatermark },
       );
     }
+
+    const provenance = frameCommandProvenance.get(commands);
+    const effectiveWatermark = options?.shadowWatermark ?? statsDelta.shadowWatermark;
+    const hasDeterministicProvenance = provenance !== undefined
+      || commands.some((cmd) => parseDeterministicShadowIdem(cmd.idem) !== null || commandFrameProvenance.has(cmd));
+
+    if (options?.nonDeterministic === true) {
+      if (hasDeterministicProvenance || effectiveWatermark !== undefined) {
+        throw new SpineError(
+          400,
+          "invalid_command",
+          "nonDeterministic cannot be set for deterministic pretranslated batches or when shadowWatermark is supplied.",
+        );
+      }
+    } else if (!effectiveWatermark) {
+      throw new SpineError(
+        400,
+        "invalid_command",
+        "Pretranslated batch commits require shadowWatermark (or explicit nonDeterministic: true for non-deterministic batches).",
+      );
+    }
+
     if (
       provenance !== undefined
       && effectiveWatermark !== undefined
@@ -733,9 +802,92 @@ export class SpineShadowMirror implements BrokerCommittedEntryPublisher {
         { expected: provenance, actual: effectiveWatermark },
       );
     }
+
+    if (effectiveWatermark !== undefined) {
+      const wmPrefix = assertCanonicalIdemPrefix(effectiveWatermark.idemPrefix, "shadowWatermark.idemPrefix");
+      if (!Number.isSafeInteger(effectiveWatermark.startEntryIndex) || effectiveWatermark.startEntryIndex < 0) {
+        throw new SpineError(400, "invalid_command", "shadowWatermark.startEntryIndex must be a non-negative integer.");
+      }
+      if (
+        !Number.isSafeInteger(effectiveWatermark.committedEndExclusive)
+        || effectiveWatermark.committedEndExclusive < effectiveWatermark.startEntryIndex
+      ) {
+        throw new SpineError(
+          400,
+          "invalid_command",
+          "shadowWatermark.committedEndExclusive must be an integer >= startEntryIndex.",
+        );
+      }
+
+      const presentEntryIndices = new Set<number>();
+      for (const cmd of commands) {
+        const parsed = parseDeterministicShadowIdem(cmd.idem);
+        if (parsed) {
+          if (
+            parsed.idemPrefix !== wmPrefix
+            || parsed.entryIndex < effectiveWatermark.startEntryIndex
+            || parsed.entryIndex >= effectiveWatermark.committedEndExclusive
+          ) {
+            throw new SpineError(
+              400,
+              "invalid_command",
+              `Deterministic command (${parsed.idemPrefix}:${parsed.entryIndex}) falls outside shadowWatermark [${effectiveWatermark.startEntryIndex}, ${effectiveWatermark.committedEndExclusive}) for "${wmPrefix}".`,
+            );
+          }
+          presentEntryIndices.add(parsed.entryIndex);
+        }
+        const cmdProv = commandFrameProvenance.get(cmd);
+        if (
+          cmdProv
+          && (
+            cmdProv.idemPrefix !== wmPrefix
+            || cmdProv.startEntryIndex < effectiveWatermark.startEntryIndex
+            || cmdProv.committedEndExclusive > effectiveWatermark.committedEndExclusive
+          )
+        ) {
+          throw new SpineError(
+            400,
+            "invalid_command",
+            "Pretranslated command provenance falls outside supplied shadowWatermark.",
+            { commandProvenance: cmdProv, shadowWatermark: effectiveWatermark },
+          );
+        }
+      }
+
+      const emittedEntries = this.emittedCommandEntriesByPrefix.get(wmPrefix);
+      if (emittedEntries && emittedEntries.size > 0) {
+        const currentWatermark = this.reader.getShadowWatermark(wmPrefix) ?? 0;
+        for (const idx of emittedEntries) {
+          if (idx < currentWatermark) {
+            emittedEntries.delete(idx);
+            continue;
+          }
+          if (
+            idx >= effectiveWatermark.startEntryIndex
+            && idx < effectiveWatermark.committedEndExclusive
+            && !presentEntryIndices.has(idx)
+          ) {
+            throw new SpineError(
+              400,
+              "invalid_command",
+              `Pretranslated batch omits translated commands for entry index ${idx} of "${wmPrefix}".`,
+              { idemPrefix: wmPrefix, missingEntryIndex: idx, shadowWatermark: effectiveWatermark },
+            );
+          }
+        }
+      }
+    }
+
     const commitOptions = effectiveWatermark
-      ? { ...options, shadowWatermark: effectiveWatermark }
-      : options;
+      ? {
+          journalSyncJson: options?.journalSyncJson,
+          beforeCommitInTx: options?.beforeCommitInTx,
+          shadowWatermark: effectiveWatermark,
+        }
+      : {
+          journalSyncJson: options?.journalSyncJson,
+          beforeCommitInTx: options?.beforeCommitInTx,
+        };
     if (commands.length > 0) {
       const results = this.writer.commitBatch(commands, commitOptions);
       for (const res of results) {
@@ -743,8 +895,12 @@ export class SpineShadowMirror implements BrokerCommittedEntryPublisher {
           this.stats.lastSeq = res.seq;
         }
       }
-    } else if (commitOptions?.journalSyncJson !== undefined || commitOptions?.beforeCommitInTx || commitOptions?.shadowWatermark) {
+    } else if (commitOptions.journalSyncJson !== undefined || commitOptions.beforeCommitInTx || commitOptions.shadowWatermark) {
       this.writer.commitBatch([], commitOptions);
+    }
+
+    if (effectiveWatermark !== undefined) {
+      this.pruneEmittedCommandEntries(effectiveWatermark.idemPrefix, effectiveWatermark.committedEndExclusive);
     }
 
     this.stats.mirroredBatches += 1;
@@ -951,6 +1107,10 @@ export class SpineShadowMirror implements BrokerCommittedEntryPublisher {
         beforeCommitInTx: options?.beforeCommitInTx,
         shadowWatermark,
       });
+    }
+
+    if (shadowWatermark !== undefined) {
+      this.pruneEmittedCommandEntries(shadowWatermark.idemPrefix, shadowWatermark.committedEndExclusive);
     }
 
     this.stats.mirroredBatches += 1;
