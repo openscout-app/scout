@@ -17,6 +17,7 @@ const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
 export type StoredBlobInfo = {
   sha256: string;
   bytes: number;
+  created: boolean;
 };
 
 /**
@@ -40,16 +41,17 @@ export class SpineBlobStore {
     const bytes = buffer.byteLength;
 
     if (this.memoryFallback) {
-      if (!this.memoryFallback.has(sha256)) {
+      const existed = this.memoryFallback.has(sha256);
+      if (!existed) {
         this.memoryFallback.set(sha256, content);
       }
-      return { sha256, bytes };
+      return { sha256, bytes, created: !existed };
     }
 
     const dir = this.blobsDir!;
     const targetPath = join(dir, sha256);
     if (existsSync(targetPath)) {
-      return { sha256, bytes };
+      return { sha256, bytes, created: false };
     }
 
     mkdirSync(dir, { recursive: true });
@@ -75,7 +77,17 @@ export class SpineBlobStore {
       }
     }
 
-    return { sha256, bytes };
+    return { sha256, bytes, created: true };
+  }
+
+  delete(sha256: string): void {
+    if (!SHA256_HEX_RE.test(sha256)) return;
+    if (this.memoryFallback) {
+      this.memoryFallback.delete(sha256);
+      return;
+    }
+    const targetPath = join(this.blobsDir!, sha256);
+    try { unlinkSync(targetPath); } catch {}
   }
 
   readUtf8(sha256: string): string | null {

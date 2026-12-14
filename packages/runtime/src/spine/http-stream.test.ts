@@ -8,7 +8,12 @@ import { openSpineKernel, type SpineKernel } from "./index.js";
 
 const tempDirs: string[] = [];
 
-function makeKernel(opts: { maxPendingFrames?: number; onStreamShed?: (reason: string) => void } = {}): SpineKernel {
+function makeKernel(opts: {
+  maxPendingFrames?: number;
+  maxCommandBytes?: number;
+  drainTimeoutMs?: number;
+  onStreamShed?: (reason: string) => void;
+} = {}): SpineKernel {
   const dir = mkdtempSync(join(tmpdir(), "scout-spine-http-test-"));
   tempDirs.push(dir);
   return openSpineKernel({
@@ -16,6 +21,8 @@ function makeKernel(opts: { maxPendingFrames?: number; onStreamShed?: (reason: s
     nodeId: "node_http_1",
     heartbeatMs: 0,
     maxPendingFrames: opts.maxPendingFrames,
+    maxCommandBytes: opts.maxCommandBytes,
+    drainTimeoutMs: opts.drainTimeoutMs,
     onStreamShed: opts.onStreamShed,
   });
 }
@@ -236,7 +243,7 @@ describe("Spine HTTP 6-shape router & unified replay-into-live SSE stream", () =
     }
   });
 
-  test("sheds slow SSE consumers cleanly instead of buffering unbounded RAM", async () => {
+  test("demand-aware SSE catch-up delivers large backlogs without shedding, while stalled live consumers are shed", async () => {
     const shedReasons: string[] = [];
     const kernel = makeKernel({
       maxPendingFrames: 3,
@@ -244,31 +251,143 @@ describe("Spine HTTP 6-shape router & unified replay-into-live SSE stream", () =
     });
 
     try {
-      // Pre-populate 10 commits and open a stream without draining it.
-      for (let i = 1; i <= 10; i += 1) {
+      // 1. Preload 60 commits (> maxPendingFrames=3): a healthy consumer catches up completely with 0 shedding!
+      for (let i = 1; i <= 60; i += 1) {
         kernel.writer.commit({
           op: "node.put",
-          idem: `shed_n_${i}`,
+          idem: `catchup_n_${i}`,
           record: { id: `n_${i}`, meshId: "m", name: `N${i}`, advertiseScope: "local" },
         });
       }
 
-      const res = await kernel.httpHandler(new Request("http://spine.local/v1/changes/stream?after=0"));
-      expect(res.status).toBe(200);
+      const acHealthy = new AbortController();
+      const healthyRes = await kernel.httpHandler(new Request("http://spine.local/v1/changes/stream?after=0", {
+        signal: acHealthy.signal,
+      }));
+      expect(healthyRes.status).toBe(200);
+      // Pause briefly before starting to read — demand-aware pull() must NOT shed during catch-up!
+      await new Promise((r) => setTimeout(r, 25));
+      expect(shedReasons).toEqual([]);
 
-      // Allow the stream loop to hit the bounded highWaterMark (3) and shed.
-      await new Promise((r) => setTimeout(r, 40));
+      const healthyReader = healthyRes.body!.getReader();
+      const caughtUp = await readSseEvents(healthyReader, 60);
+      expect(caughtUp).toHaveLength(60);
+      expect(caughtUp[59]!.id).toBe("1:60");
+      expect(shedReasons).toEqual([]);
+      acHealthy.abort();
+      await healthyReader.cancel();
+
+      // 2. Stalled consumer: open stream at after=55, do NOT read so buffer fills to maxPendingFrames=3,
+      // then commit live writes — stalled consumer is shed cleanly!
+      const stalledRes = await kernel.httpHandler(new Request("http://spine.local/v1/changes/stream?after=55"));
+      expect(stalledRes.status).toBe(200);
+      // Wait for ReadableStream initial pull() to fill its highWaterMark (3).
+      await new Promise((r) => setTimeout(r, 15));
+      // Now commit a live write while consumer is stalled at desiredSize <= 0.
+      kernel.writer.commit({
+        op: "node.put",
+        idem: "shed_live_61",
+        record: { id: "n_61", meshId: "m", name: "N61", advertiseScope: "local" },
+      });
       expect(shedReasons).toContain("backpressure_limit_exceeded");
 
-      // Reading the stream terminates cleanly (EOF) after at most maxPendingFrames buffered frames.
-      const reader = res.body!.getReader();
+      const stalledReader = stalledRes.body!.getReader();
       let chunks = 0;
       while (true) {
-        const { done } = await reader.read();
+        const { done } = await stalledReader.read();
         if (done) break;
         chunks += 1;
       }
       expect(chunks).toBeLessThanOrEqual(3);
+    } finally {
+      kernel.close();
+    }
+  });
+
+  test("enforces command validation (400), Fetch payload cap (413), and Node writable backpressure shedding", async () => {
+    const shedReasons: string[] = [];
+    const kernel = makeKernel({
+      maxCommandBytes: 1024,
+      drainTimeoutMs: 40,
+      onStreamShed: (reason) => shedReasons.push(reason),
+    });
+
+    try {
+      // Unknown op -> 400 (never 500).
+      const badOp = await kernel.httpHandler(new Request("http://spine.local/v1/commands", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ op: "bogus.op", idem: "i1" }),
+      }));
+      expect(badOp.status).toBe(400);
+
+      // Missing record object -> 400.
+      const missingRec = await kernel.httpHandler(new Request("http://spine.local/v1/commands", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ op: "node.put", idem: "i2" }),
+      }));
+      expect(missingRec.status).toBe(400);
+
+      // Non-string message body (123) -> 400 (never silently coerced to "").
+      const badBody = await kernel.httpHandler(new Request("http://spine.local/v1/commands", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          op: "message.post",
+          idem: "i3",
+          record: {
+            id: "m_bad", conversationId: "c1", actorId: "a1", originNodeId: "n1",
+            class: "agent", body: 123, visibility: "private", policy: "durable", createdAt: 1,
+          },
+        }),
+      }));
+      expect(badBody.status).toBe(400);
+
+      // Fetch body exceeding maxCommandBytes -> 413 payload_too_large.
+      const tooBig = await kernel.httpHandler(new Request("http://spine.local/v1/commands", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ op: "node.put", idem: "i4", record: { id: "n", meshId: "m", name: "x".repeat(2000), advertiseScope: "local" } }),
+      }));
+      expect(tooBig.status).toBe(413);
+
+      // Unsupported filter combination on HTTP route -> 400 unindexed_filter.
+      const badGrantFilter = await kernel.httpHandler(new Request("http://spine.local/v1/grants?kind=two"));
+      expect(badGrantFilter.status).toBe(400);
+
+      // Node writable backpressure: res.write() returns false without emitting drain -> sheds cleanly on timeout!
+      kernel.writer.commit({
+        op: "node.put",
+        idem: "bp_1",
+        record: { id: "bp_1", meshId: "m", name: "BP1", advertiseScope: "local" },
+      });
+      kernel.writer.commit({
+        op: "node.put",
+        idem: "bp_2",
+        record: { id: "bp_2", meshId: "m", name: "BP2", advertiseScope: "local" },
+      });
+
+      let destroyed = false;
+      const req = Object.assign(new EventEmitter(), {
+        method: "GET",
+        url: "/v1/changes/stream?after=0",
+        headers: {},
+        resume() {},
+        destroy() {},
+      }) as unknown as RuntimeHttpRequestLike;
+      const res = Object.assign(new EventEmitter(), {
+        writableEnded: false,
+        destroyed: false,
+        writeHead() {},
+        write() { return false; }, // Signal backpressure and never emit 'drain'.
+        end() { this.writableEnded = true; },
+        destroy() { destroyed = true; this.destroyed = true; },
+      }) as unknown as RuntimeHttpResponseLike;
+
+      await kernel.handleNodeRequest(req, res);
+      expect(shedReasons).toContain("node_writable_backpressure");
+      expect(destroyed).toBe(true);
     } finally {
       kernel.close();
     }

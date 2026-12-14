@@ -54,7 +54,7 @@ export type SpineChangeStreamOptions = {
   storeId?: string;
   batchLimit?: number;
   heartbeatMs?: number;
-  /** Maximum unconsumed frames buffered in the ReadableStream before shedding the slow consumer. */
+  /** Maximum unconsumed frames buffered in the ReadableStream before shedding a stalled live consumer. */
   maxPendingFrames?: number;
   signal?: AbortSignal;
   onShed?: (reason: string) => void;
@@ -67,11 +67,12 @@ export type SpineChangeStreamHandle = {
 };
 
 /**
- * Unified replay-into-live SSE stream: "live is replay that has caught up."
+ * Demand-aware unified replay-into-live SSE stream: "live is replay that has caught up."
  *
- * One loop reads from `reader.changes({ after })` until caught up, then waits on
- * the writer's head-advance signal before looping again. Slow consumers whose
- * unread buffer hits `maxPendingFrames` are shed cleanly instead of growing RAM.
+ * Catch-up is driven lazily by `ReadableStream.pull()` so preloaded backlogs of arbitrary
+ * size never shed a healthy consuming client before it reads. Once the consumer's buffer
+ * reaches `maxPendingFrames` (`desiredSize <= 0`), incoming live commits shed the stalled
+ * consumer cleanly instead of buffering unbounded RAM.
  */
 export function openSpineChangeStream(options: SpineChangeStreamOptions): SpineChangeStreamHandle {
   const {
@@ -96,22 +97,18 @@ export function openSpineChangeStream(options: SpineChangeStreamOptions): SpineC
 
   const encoder = new TextEncoder();
   let cursor = options.after;
+  let pendingChanges: SpineChangeEntry[] = initial.changes;
+  let pendingIndex = 0;
+  let pendingLastSeq = initial.lastSeq;
+  let pendingHasMore = initial.hasMore;
+  let pendingEpoch = initial.head.storeEpoch;
+
   let closed = false;
-  let wakeResolve: (() => void) | null = null;
   let headDirty = false;
+  let wakeResolve: (() => void) | null = null;
   let unsubscribe: (() => void) | null = null;
   let heartbeatTimer: ReturnType<typeof setTimeout> | null = null;
   let controllerRef: ReadableStreamDefaultController<Uint8Array> | null = null;
-  let initialBatch: typeof initial | null = initial;
-
-  const wake = () => {
-    headDirty = true;
-    if (wakeResolve) {
-      const fn = wakeResolve;
-      wakeResolve = null;
-      fn();
-    }
-  };
 
   const cleanup = () => {
     if (closed) return;
@@ -123,6 +120,28 @@ export function openSpineChangeStream(options: SpineChangeStreamOptions): SpineC
     if (unsubscribe) {
       unsubscribe();
       unsubscribe = null;
+    }
+    if (wakeResolve) {
+      const fn = wakeResolve;
+      wakeResolve = null;
+      fn();
+    }
+  };
+
+  const shedConsumer = (reason: string) => {
+    if (closed) return;
+    onShed?.(reason);
+    cleanup();
+    try { controllerRef?.close(); } catch {}
+  };
+
+  const onHeadAdvanced = () => {
+    if (closed) return;
+    headDirty = true;
+    // If consumer has already filled the bounded queue and is not draining while new live commits arrive, shed.
+    if (controllerRef && controllerRef.desiredSize !== null && controllerRef.desiredSize <= 0) {
+      shedConsumer("backpressure_limit_exceeded");
+      return;
     }
     if (wakeResolve) {
       const fn = wakeResolve;
@@ -154,101 +173,89 @@ export function openSpineChangeStream(options: SpineChangeStreamOptions): SpineC
     });
   };
 
-  const enqueueFrame = (
-    controller: ReadableStreamDefaultController<Uint8Array>,
-    text: string,
-  ): boolean => {
-    if (closed) return false;
-    const desired = controller.desiredSize;
-    if (desired !== null && desired <= 0) {
-      // Consumer is too slow to keep up — shed immediately without unbounded buffering.
-      onShed?.("backpressure_limit_exceeded");
-      cleanup();
-      try {
-        controller.close();
-      } catch {}
-      return false;
-    }
-    try {
-      controller.enqueue(encoder.encode(text));
-      return true;
-    } catch {
-      cleanup();
-      return false;
-    }
+  const fetchNextBatch = () => {
+    const batch = reader.changes({
+      after: cursor,
+      limit: batchLimit,
+      storeEpoch: initial.head.storeEpoch,
+      storeId: initial.head.storeId,
+    });
+    pendingChanges = batch.changes;
+    pendingIndex = 0;
+    pendingLastSeq = batch.lastSeq;
+    pendingHasMore = batch.hasMore;
+    pendingEpoch = batch.head.storeEpoch;
   };
 
-  const runLoop = async (controller: ReadableStreamDefaultController<Uint8Array>) => {
-    unsubscribe = subscribeHead(() => wake());
-    if (signal) {
-      if (signal.aborted) {
-        cleanup();
-        try { controller.close(); } catch {}
-        return;
-      }
-      signal.addEventListener("abort", () => {
-        cleanup();
-        try { controller.close(); } catch {}
-      }, { once: true });
+  const emitErrorAndClose = (controller: ReadableStreamDefaultController<Uint8Array>, error: unknown) => {
+    if (!closed) {
+      const payload = error instanceof SpineError
+        ? error.toJSON()
+        : { error: "stream_error", message: String(error) };
+      try {
+        controller.enqueue(encoder.encode(`event: error\ndata: ${JSON.stringify(payload)}\n\n`));
+        controller.close();
+      } catch {}
     }
-
-    try {
-      while (!closed) {
-        headDirty = false;
-        let batch = initialBatch;
-        initialBatch = null;
-        if (!batch) {
-          batch = reader.changes({
-            after: cursor,
-            limit: batchLimit,
-            storeEpoch: initial.head.storeEpoch,
-            storeId: initial.head.storeId,
-          });
-        }
-
-        for (const change of batch.changes) {
-          if (!enqueueFrame(controller, formatSseChangeFrame(batch.head.storeEpoch, change))) {
-            return;
-          }
-        }
-
-        cursor = batch.lastSeq;
-
-        if (batch.hasMore) {
-          // Yield a microtask so reader pulls can drain before emitting the next catch-up batch.
-          await Promise.resolve();
-          continue;
-        }
-
-        const outcome = await waitForHeadOrHeartbeat();
-        if (outcome === "closed") {
-          return;
-        }
-        if (outcome === "heartbeat") {
-          if (!enqueueFrame(controller, `: keepalive ${initial.head.storeEpoch}:${cursor}\n\n`)) {
-            return;
-          }
-        }
-      }
-    } catch (error) {
-      if (!closed) {
-        const payload = error instanceof SpineError
-          ? error.toJSON()
-          : { error: "stream_error", message: String(error) };
-        try {
-          controller.enqueue(encoder.encode(`event: error\ndata: ${JSON.stringify(payload)}\n\n`));
-          controller.close();
-        } catch {}
-      }
-      cleanup();
-    }
+    cleanup();
   };
 
   const stream = new ReadableStream<Uint8Array>(
     {
       start(controller) {
         controllerRef = controller;
-        void runLoop(controller);
+        unsubscribe = subscribeHead(() => onHeadAdvanced());
+        if (signal) {
+          if (signal.aborted) {
+            cleanup();
+            try { controller.close(); } catch {}
+            return;
+          }
+          signal.addEventListener("abort", () => {
+            cleanup();
+            try { controller.close(); } catch {}
+          }, { once: true });
+        }
+      },
+      async pull(controller) {
+        try {
+          while (!closed) {
+            if (pendingIndex < pendingChanges.length) {
+              const entry = pendingChanges[pendingIndex++]!;
+              if (pendingIndex === pendingChanges.length) {
+                cursor = pendingLastSeq;
+              }
+              controller.enqueue(encoder.encode(formatSseChangeFrame(pendingEpoch, entry)));
+              return;
+            }
+
+            // Current batch is drained; finalize cursor advancement.
+            cursor = pendingLastSeq;
+
+            if (pendingHasMore || headDirty) {
+              headDirty = false;
+              fetchNextBatch();
+              if (pendingChanges.length === 0 && !pendingHasMore) {
+                cursor = pendingLastSeq;
+              }
+              continue;
+            }
+
+            // Caught up — wait for next live commit or heartbeat.
+            const outcome = await waitForHeadOrHeartbeat();
+            if (outcome === "closed" || closed) {
+              return;
+            }
+            if (outcome === "heartbeat") {
+              controller.enqueue(encoder.encode(`: keepalive ${initial.head.storeEpoch}:${cursor}\n\n`));
+              return;
+            }
+            headDirty = false;
+            fetchNextBatch();
+          }
+        } catch (error) {
+          emitErrorAndClose(controller, error);
+        }
       },
       cancel() {
         cleanup();
@@ -262,9 +269,7 @@ export function openSpineChangeStream(options: SpineChangeStreamOptions): SpineC
     stream,
     close: () => {
       cleanup();
-      try {
-        controllerRef?.close();
-      } catch {}
+      try { controllerRef?.close(); } catch {}
     },
   };
 }

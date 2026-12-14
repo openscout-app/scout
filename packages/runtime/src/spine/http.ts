@@ -9,12 +9,17 @@ import {
 } from "./types.js";
 import type { SpineHeadListener, SpineWriter } from "./writer.js";
 
+export const SPINE_MAX_COMMAND_BYTES = 16 * 1024 * 1024;
+const DEFAULT_NODE_DRAIN_TIMEOUT_MS = 5_000;
+
 export type SpineHttpDeps = {
   writer: SpineWriter;
   reader: SpineReaderPool;
   subscribeHead?: (listener: SpineHeadListener) => () => void;
   heartbeatMs?: number;
   maxPendingFrames?: number;
+  maxCommandBytes?: number;
+  drainTimeoutMs?: number;
   onStreamShed?: (reason: string) => void;
 };
 
@@ -57,6 +62,41 @@ function parseStoreHeader(raw: string | null): { storeId?: string; storeEpoch?: 
   return { storeId: trimmed };
 }
 
+async function readBoundedFetchBody(request: Request, maxBytes: number): Promise<string> {
+  const declared = request.headers.get("content-length");
+  if (declared && /^\d+$/.test(declared.trim())) {
+    if (Number.parseInt(declared.trim(), 10) > maxBytes) {
+      throw new SpineError(413, "payload_too_large", `Command body exceeds ${maxBytes}-byte limit.`);
+    }
+  }
+  if (!request.body) {
+    const text = await request.text();
+    if (Buffer.byteLength(text, "utf8") > maxBytes) {
+      throw new SpineError(413, "payload_too_large", `Command body exceeds ${maxBytes}-byte limit.`);
+    }
+    return text;
+  }
+
+  const reader = request.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel();
+        throw new SpineError(413, "payload_too_large", `Command body exceeds ${maxBytes}-byte limit.`);
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  return Buffer.concat(chunks.map((c) => Buffer.from(c.buffer, c.byteOffset, c.byteLength)), total).toString("utf8");
+}
+
 /**
  * Six-shape HTTP router for the Spine Hard Kernel:
  * 1. GET /v1/head
@@ -68,6 +108,7 @@ function parseStoreHeader(raw: string | null): { storeId?: string; storeEpoch?: 
  */
 export function createSpineHttpHandler(deps: SpineHttpDeps): (request: Request) => Promise<Response> {
   const subscribeHead = deps.subscribeHead ?? ((listener) => deps.writer.subscribeHead(listener));
+  const maxCommandBytes = deps.maxCommandBytes ?? SPINE_MAX_COMMAND_BYTES;
 
   return async (request: Request): Promise<Response> => {
     const url = new URL(request.url, "http://localhost");
@@ -113,15 +154,11 @@ export function createSpineHttpHandler(deps: SpineHttpDeps): (request: Request) 
         if (lastEventId && lastEventId.trim()) {
           const parsed = parseStreamCursor(lastEventId);
           after = parsed.after;
-          if (parsed.storeEpoch !== undefined) {
-            storeEpoch = parsed.storeEpoch;
-          }
+          if (parsed.storeEpoch !== undefined) storeEpoch = parsed.storeEpoch;
         } else if (afterParam !== null && afterParam.trim()) {
           const parsed = parseStreamCursor(afterParam);
           after = parsed.after;
-          if (parsed.storeEpoch !== undefined) {
-            storeEpoch = parsed.storeEpoch;
-          }
+          if (parsed.storeEpoch !== undefined) storeEpoch = parsed.storeEpoch;
         }
 
         const batchLimit = parseOptionalInt(url.searchParams.get("limit"), "limit");
@@ -151,14 +188,14 @@ export function createSpineHttpHandler(deps: SpineHttpDeps): (request: Request) 
 
       // 6. POST /v1/commands
       if (method === "POST" && pathname === "/v1/commands") {
+        const rawText = await readBoundedFetchBody(request, maxCommandBytes);
         let payload: unknown;
         try {
-          payload = await request.json();
+          payload = JSON.parse(rawText);
         } catch {
           throw new SpineError(400, "invalid_command", "Request body must be valid JSON.");
         }
-        const cmd = payload as SpineCommand;
-        const result = deps.writer.commit(cmd);
+        const result = deps.writer.commit(payload as SpineCommand);
         const head = deps.reader.head();
         return jsonResponse(result.replayed ? 200 : 201, result, head);
       }
@@ -191,15 +228,10 @@ export function createSpineHttpHandler(deps: SpineHttpDeps): (request: Request) 
             let maxBytes: number | undefined;
 
             for (const [key, value] of url.searchParams.entries()) {
-              if (key === "before") {
-                before = value;
-              } else if (key === "limit") {
-                limit = parseOptionalInt(value, "limit");
-              } else if (key === "maxBytes") {
-                maxBytes = parseOptionalInt(value, "maxBytes");
-              } else {
-                filter[key] = value;
-              }
+              if (key === "before") before = value;
+              else if (key === "limit") limit = parseOptionalInt(value, "limit");
+              else if (key === "maxBytes") maxBytes = parseOptionalInt(value, "maxBytes");
+              else filter[key] = value;
             }
 
             const page = deps.reader.list(collection, filter, { before, limit, maxBytes });
@@ -233,14 +265,7 @@ function safeReadHead(reader: SpineReaderPool): SpineHead {
   try {
     return reader.head();
   } catch {
-    return {
-      nodeId: "unknown",
-      storeId: "unknown",
-      storeEpoch: 0,
-      seq: 0,
-      minSeq: 0,
-      schemaVersion: 0,
-    };
+    return { nodeId: "unknown", storeId: "unknown", storeEpoch: 0, seq: 0, minSeq: 0, schemaVersion: 0 };
   }
 }
 
@@ -255,27 +280,65 @@ function isSpineRoutePath(pathname: string): boolean {
   return resolveSpineCollection(decodeURIComponent(segments[0]!)) !== null;
 }
 
-function readNodeRequestBody(req: RuntimeHttpRequestLike, maxBytes = 16 * 1024 * 1024): Promise<string> {
+function readNodeRequestBody(req: RuntimeHttpRequestLike, maxBytes: number): Promise<string> {
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = [];
     let total = 0;
+    let settled = false;
     req.on("data", (chunk: Buffer | string) => {
+      if (settled) return;
       const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, "utf8");
       total += buf.byteLength;
       if (total > maxBytes) {
-        reject(new SpineError(413, "payload_too_large", "Command body exceeds maximum allowed size."));
+        settled = true;
+        reject(new SpineError(413, "payload_too_large", `Command body exceeds ${maxBytes}-byte limit.`));
         return;
       }
       chunks.push(buf);
     });
-    req.on("end", () => resolve(Buffer.concat(chunks, total).toString("utf8")));
-    req.on("error", (err: Error) => reject(err));
+    req.on("end", () => {
+      if (settled) return;
+      settled = true;
+      resolve(Buffer.concat(chunks, total).toString("utf8"));
+    });
+    req.on("error", (err: Error) => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    });
+  });
+}
+
+function waitForNodeDrain(
+  res: RuntimeHttpResponseLike,
+  timeoutMs: number,
+): Promise<"drained" | "closed" | "timeout"> {
+  if (res.writableEnded || res.destroyed) return Promise.resolve("closed");
+  return new Promise((resolve) => {
+    let done = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const finish = (result: "drained" | "closed" | "timeout") => {
+      if (done) return;
+      done = true;
+      if (timer) clearTimeout(timer);
+      res.off?.("drain", onDrain);
+      res.off?.("close", onClose);
+      res.off?.("error", onClose);
+      resolve(result);
+    };
+    const onDrain = () => finish("drained");
+    const onClose = () => finish("closed");
+    res.on("drain", onDrain);
+    res.on("close", onClose);
+    res.on("error", onClose);
+    timer = setTimeout(() => finish("timeout"), timeoutMs);
+    timer.unref?.();
   });
 }
 
 /**
  * Thin Node IncomingMessage/ServerResponse mount adapter for Wave 2 broker HTTP/UDS integration.
- * Returns `true` if the request matched a Spine route and was handled, `false` otherwise.
+ * Enforces bounded writable backpressure via drain waits and slow-consumer shedding.
  */
 export async function handleSpineNodeRequest(
   deps: SpineHttpDeps,
@@ -289,14 +352,13 @@ export async function handleSpineNodeRequest(
   }
 
   const handler = createSpineHttpHandler(deps);
+  const maxCommandBytes = deps.maxCommandBytes ?? SPINE_MAX_COMMAND_BYTES;
+  const drainTimeoutMs = deps.drainTimeoutMs ?? DEFAULT_NODE_DRAIN_TIMEOUT_MS;
   const method = (req.method ?? "GET").toUpperCase();
   const headers = new Headers();
   for (const [key, value] of Object.entries(req.headers)) {
-    if (Array.isArray(value)) {
-      headers.set(key, value.join(", "));
-    } else if (typeof value === "string") {
-      headers.set(key, value);
-    }
+    if (Array.isArray(value)) headers.set(key, value.join(", "));
+    else if (typeof value === "string") headers.set(key, value);
   }
 
   const abortController = new AbortController();
@@ -305,34 +367,23 @@ export async function handleSpineNodeRequest(
   let body: string | undefined;
   if (method !== "GET" && method !== "HEAD") {
     try {
-      body = await readNodeRequestBody(req);
+      body = await readNodeRequestBody(req, maxCommandBytes);
     } catch (error) {
       const head = safeReadHead(deps.reader);
       const status = error instanceof SpineError ? error.status : 400;
       const json = error instanceof SpineError
         ? error.toJSON()
         : { error: "invalid_command", message: String(error) };
-      res.writeHead(status, {
-        "Content-Type": "application/json; charset=utf-8",
-        ...spineResponseHeaders(head),
-      });
+      res.writeHead(status, { "Content-Type": "application/json; charset=utf-8", ...spineResponseHeaders(head) });
       res.end(JSON.stringify(json));
       return true;
     }
   }
 
-  const request = new Request(url.toString(), {
-    method,
-    headers,
-    body,
-    signal: abortController.signal,
-  });
-
+  const request = new Request(url.toString(), { method, headers, body, signal: abortController.signal });
   const response = await handler(request);
   const outHeaders: Record<string, string> = {};
-  response.headers.forEach((value, key) => {
-    outHeaders[key] = value;
-  });
+  response.headers.forEach((value, key) => { outHeaders[key] = value; });
   res.writeHead(response.status, outHeaders);
 
   if (!response.body) {
@@ -341,6 +392,7 @@ export async function handleSpineNodeRequest(
   }
 
   const reader = response.body.getReader();
+  let shed = false;
   try {
     while (true) {
       const { done, value } = await reader.read();
@@ -349,10 +401,25 @@ export async function handleSpineNodeRequest(
         await reader.cancel();
         break;
       }
-      res.write(value);
+      const writableReady = res.write(value);
+      if (writableReady === false) {
+        const outcome = await waitForNodeDrain(res, drainTimeoutMs);
+        if (outcome === "timeout") {
+          shed = true;
+          deps.onStreamShed?.("node_writable_backpressure");
+          abortController.abort();
+          await reader.cancel();
+          res.destroy?.();
+          break;
+        }
+        if (outcome === "closed") {
+          await reader.cancel();
+          break;
+        }
+      }
     }
   } finally {
-    if (!res.writableEnded && !res.destroyed) {
+    if (!shed && !res.writableEnded && !res.destroyed) {
       res.end();
     }
   }

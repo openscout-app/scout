@@ -18,6 +18,7 @@ type AckLine = {
   idem: string;
   id: string;
   body: string;
+  createdAt: number;
 };
 
 describe("Spine Hard Kernel — real SIGKILL crash-recovery torture test", () => {
@@ -58,6 +59,7 @@ for (let i = 0; i < count; i += 1) {
   const idem = \`crash_r\${round}_i\${i}\`;
   const id = \`msg_r\${round}_i\${i}\`;
   const body = \`payload round \${round} item \${i}\`;
+  const createdAt = 10000 + round * 1000 + i;
   const res = writer.commit({
     op: "message.post",
     idem,
@@ -72,11 +74,11 @@ for (let i = 0; i < count; i += 1) {
       body,
       visibility: "private",
       policy: "durable",
-      createdAt: 10000 + round * 1000 + i,
+      createdAt,
     },
   });
   // Flush acknowledgement line strictly AFTER synchronous SQLite COMMIT returns.
-  process.stdout.write(JSON.stringify({ seq: res.seq, idem, id, body }) + "\\n");
+  process.stdout.write(JSON.stringify({ seq: res.seq, idem, id, body, createdAt }) + "\\n");
 }
 writer.close();
 `,
@@ -164,7 +166,7 @@ writer.close();
             body: ack.body,
             visibility: "private",
             policy: "durable",
-            createdAt: 10000,
+            createdAt: ack.createdAt,
           },
         });
         expect(replayed.replayed).toBe(true);

@@ -1,4 +1,3 @@
-import { createHash } from "node:crypto";
 import { openRuntimeSqliteDatabase, type ControlPlaneSqliteDatabase } from "../sqlite-adapter.js";
 import type { SpineBlobStore } from "./blobs.js";
 import { applySpineReaderPragmas, readSpineHead } from "./schema.js";
@@ -39,6 +38,28 @@ export type SpineReaderPoolOptions = {
 };
 
 export type SpineExplainRow = { id: number; parent: number; notused: number; detail: string };
+
+export type ExplainAuditFinding = {
+  passed: boolean;
+  violations: string[];
+  details: string[];
+};
+
+/**
+ * Audits an EXPLAIN QUERY PLAN result with zero exemptions:
+ * rejects bare/indexed SCAN, USE TEMP B-TREE, and AUTOMATIC INDEX.
+ */
+export function auditExplainPlan(rows: readonly SpineExplainRow[]): ExplainAuditFinding {
+  const details = rows.map((r) => r.detail);
+  const violations: string[] = [];
+  for (const detail of details) {
+    if (/\bSCAN\b/i.test(detail)) violations.push(`forbidden SCAN: ${detail}`);
+    if (/\bUSE TEMP B-TREE\b/i.test(detail)) violations.push(`forbidden USE TEMP B-TREE: ${detail}`);
+    if (/\bAUTOMATIC\b.*\bINDEX\b/i.test(detail)) violations.push(`forbidden AUTOMATIC INDEX: ${detail}`);
+  }
+  return { passed: violations.length === 0, violations, details };
+}
+
 type CursorTuple = (string | number)[];
 type BuiltQuery = {
   sql: string;
@@ -72,7 +93,7 @@ function clampLimit(limit?: number): number {
 
 function clampMaxBytes(maxBytes?: number): number {
   if (maxBytes === undefined) return SPINE_DEFAULT_PAGE_BYTES;
-  if (!Number.isFinite(maxBytes) || maxBytes < 1024) throw new SpineError(400, "invalid_cursor", "maxBytes must be at least 1024.");
+  if (!Number.isFinite(maxBytes) || maxBytes < 512) throw new SpineError(400, "invalid_cursor", "maxBytes must be at least 512.");
   return Math.min(Math.floor(maxBytes), SPINE_MAX_PAGE_BYTES);
 }
 
@@ -97,6 +118,12 @@ function assertAllowed(collection: SpineCollection, filter: Record<string, unkno
   }
 }
 
+function rejectCombo(collection: SpineCollection, keys: readonly string[]): never {
+  throw new SpineError(400, "unindexed_filter", `Filter combination [${keys.join(", ")}] is not indexed on "${collection}".`, {
+    collection, filterKeys: keys,
+  });
+}
+
 const parseDataJson = (row: Record<string, unknown>): SpineRecordObject => JSON.parse(row.data_json as string) as SpineRecordObject;
 
 function hydrateConversationRow(row: Record<string, unknown>): SpineRecordObject {
@@ -110,7 +137,6 @@ function hydrateConversationRow(row: Record<string, unknown>): SpineRecordObject
   };
 }
 
-/** Indexed ascending keyset query on `id` with optional leading equality filters. */
 function ascIdQuery(
   table: string,
   eqCols: readonly string[],
@@ -136,7 +162,6 @@ function ascIdQuery(
   };
 }
 
-/** Indexed descending keyset query on `(sortCol DESC, id DESC)` with optional leading equality filters. */
 function descTupleQuery(
   table: string,
   selectCols: string,
@@ -166,8 +191,9 @@ function descTupleQuery(
 }
 
 /**
- * Builds an index-backed SQL query for R2 list reads.
- * Every query uses a bounded index predicate so EXPLAIN QUERY PLAN reports SEARCH (0 full-table SCANs).
+ * Builds a strictly index-backed SQL query for R2 list reads.
+ * Rejects any unindexed key or unindexed combination with 400 unindexed_filter.
+ * Every accepted query executes with 0 SCAN, 0 USE TEMP B-TREE, and 0 AUTOMATIC INDEX.
  */
 export function buildIndexedListQuery(
   collection: SpineCollection,
@@ -176,7 +202,7 @@ export function buildIndexedListQuery(
   fetchLimit: number,
 ): BuiltQuery {
   const f = cleanFilter(rawFilter);
-  const keys = Object.keys(f);
+  const keys = Object.keys(f).sort();
 
   switch (collection) {
     case "node":
@@ -185,7 +211,7 @@ export function buildIndexedListQuery(
 
     case "actor": {
       assertAllowed(collection, f, ["kind", "handle", "authorityNodeId"]);
-      if (keys.length > 1) throw new SpineError(400, "unindexed_filter", "actor supports at most one indexed filter key.");
+      if (keys.length > 1) rejectCombo(collection, keys);
       const colMap: Record<string, string> = { kind: "kind", handle: "handle", authorityNodeId: "authority_node_id" };
       const k = keys[0];
       return k
@@ -195,7 +221,7 @@ export function buildIndexedListQuery(
 
     case "endpoint": {
       assertAllowed(collection, f, ["actorId", "nodeId", "state", "expiredBefore"]);
-      if (keys.length > 1) throw new SpineError(400, "unindexed_filter", "endpoint supports at most one indexed filter key.");
+      if (keys.length > 1) rejectCombo(collection, keys);
       if (f.expiredBefore !== undefined) {
         const cutoff = Number(f.expiredBefore);
         if (!Number.isFinite(cutoff)) throw new SpineError(400, "invalid_cursor", "expiredBefore must be finite.");
@@ -263,9 +289,7 @@ export function buildIndexedListQuery(
 
     case "message": {
       assertAllowed(collection, f, ["conversationId", "actorId"]);
-      if (f.conversationId !== undefined && f.actorId !== undefined) {
-        throw new SpineError(400, "unindexed_filter", "message accepts either conversationId or actorId, not both.");
-      }
+      if (keys.length > 1) rejectCombo(collection, keys);
       if (f.conversationId !== undefined || f.actorId !== undefined) {
         const col = f.conversationId !== undefined ? "conversation_id" : "actor_id";
         const val = String(f.conversationId ?? f.actorId);
@@ -292,7 +316,7 @@ export function buildIndexedListQuery(
 
     case "invocation": {
       assertAllowed(collection, f, ["requesterId", "targetActorId", "parentId", "conversationId"]);
-      if (keys.length > 1) throw new SpineError(400, "unindexed_filter", "invocation supports at most one indexed filter key.");
+      if (keys.length > 1) rejectCombo(collection, keys);
       const colMap: Record<string, string> = {
         requesterId: "requester_id", targetActorId: "target_actor_id", parentId: "parent_id", conversationId: "conversation_id",
       };
@@ -306,7 +330,7 @@ export function buildIndexedListQuery(
     case "flight": {
       assertAllowed(collection, f, ["invocationId", "state", "targetActorId"]);
       if (f.invocationId !== undefined) {
-        if (keys.length > 1) throw new SpineError(400, "unindexed_filter", "invocationId cannot be combined with other flight filters.");
+        if (keys.length > 1) rejectCombo(collection, keys);
         return descTupleQuery("flight", "id, generation, data_json", "generation", ["invocation_id"], [String(f.invocationId)], before, fetchLimit);
       }
       const eqCols: string[] = [];
@@ -318,18 +342,27 @@ export function buildIndexedListQuery(
 
     case "delivery": {
       assertAllowed(collection, f, ["targetId", "status", "invocationId", "messageId"]);
-      if (f.invocationId !== undefined) return ascIdQuery("delivery", ["invocation_id"], [String(f.invocationId)], before, fetchLimit);
-      if (f.messageId !== undefined) return ascIdQuery("delivery", ["message_id"], [String(f.messageId)], before, fetchLimit);
-      const eqCols: string[] = [];
-      const eqVals: string[] = [];
-      if (f.targetId !== undefined) { eqCols.push("target_id"); eqVals.push(String(f.targetId)); }
-      if (f.status !== undefined) { eqCols.push("status"); eqVals.push(String(f.status)); }
-      return descTupleQuery("delivery", "id, updated_at, data_json", "updated_at", eqCols, eqVals, before, fetchLimit);
+      if (keys.length === 0) {
+        return descTupleQuery("delivery", "id, updated_at, data_json", "updated_at", [], [], before, fetchLimit);
+      }
+      if (keys.length === 1 && f.invocationId !== undefined) {
+        return ascIdQuery("delivery", ["invocation_id"], [String(f.invocationId)], before, fetchLimit);
+      }
+      if (keys.length === 1 && f.messageId !== undefined) {
+        return ascIdQuery("delivery", ["message_id"], [String(f.messageId)], before, fetchLimit);
+      }
+      if (keys.length === 1 && f.status !== undefined) {
+        return descTupleQuery("delivery", "id, updated_at, data_json", "updated_at", ["status"], [String(f.status)], before, fetchLimit);
+      }
+      if (keys.length === 2 && f.targetId !== undefined && f.status !== undefined) {
+        return descTupleQuery("delivery", "id, updated_at, data_json", "updated_at", ["target_id", "status"], [String(f.targetId), String(f.status)], before, fetchLimit);
+      }
+      rejectCombo(collection, keys);
     }
 
     case "decision": {
       assertAllowed(collection, f, ["status", "flightId", "decidedWithoutOperator"]);
-      if (keys.length > 1) throw new SpineError(400, "unindexed_filter", "decision supports at most one indexed filter key.");
+      if (keys.length > 1) rejectCombo(collection, keys);
       if (f.decidedWithoutOperator !== undefined) {
         const flag = f.decidedWithoutOperator === true || f.decidedWithoutOperator === "true" || f.decidedWithoutOperator === "1" || f.decidedWithoutOperator === 1 ? 1 : 0;
         return descTupleQuery("decision", "id, decided_at, data_json", "decided_at", ["decided_without_operator"], [flag], before, fetchLimit);
@@ -344,11 +377,16 @@ export function buildIndexedListQuery(
 
     case "grant": {
       assertAllowed(collection, f, ["subjectId", "kind", "status"]);
-      if (f.subjectId !== undefined && f.status !== undefined) return ascIdQuery("grant", ["subject_id", "status"], [String(f.subjectId), String(f.status)], before, fetchLimit);
-      if (f.kind !== undefined && f.status !== undefined) return ascIdQuery("grant", ["kind", "status"], [String(f.kind), String(f.status)], before, fetchLimit);
-      if (f.subjectId !== undefined) return ascIdQuery("grant", ["subject_id"], [String(f.subjectId)], before, fetchLimit);
-      if (f.status !== undefined) return ascIdQuery("grant", ["status"], [String(f.status)], before, fetchLimit);
-      return ascIdQuery("grant", [], [], before, fetchLimit);
+      if (keys.length === 0) return ascIdQuery("grant", [], [], before, fetchLimit);
+      if (keys.length === 1 && f.subjectId !== undefined) return ascIdQuery("grant", ["subject_id"], [String(f.subjectId)], before, fetchLimit);
+      if (keys.length === 1 && f.status !== undefined) return ascIdQuery("grant", ["status"], [String(f.status)], before, fetchLimit);
+      if (keys.length === 2 && f.subjectId !== undefined && f.status !== undefined) {
+        return ascIdQuery("grant", ["subject_id", "status"], [String(f.subjectId), String(f.status)], before, fetchLimit);
+      }
+      if (keys.length === 2 && f.kind !== undefined && f.status !== undefined) {
+        return ascIdQuery("grant", ["kind", "status"], [String(f.kind), String(f.status)], before, fetchLimit);
+      }
+      rejectCombo(collection, keys);
     }
 
     case "show":
@@ -426,26 +464,51 @@ export class SpineReaderPool {
       const hasExtraRow = rows.length > limit;
       const candidates = hasExtraRow ? rows.slice(0, limit) : rows;
 
-      const items: SpineRecordObject[] = [];
-      const baseEnvelopeBytes = Buffer.byteLength(
-        JSON.stringify({ collection, items: [], nextCursor: null, hasMore: true, head }),
+      // Account for exact worst-case JSON envelope bytes (both hasMore=false and hasMore=true+cursor).
+      const baseFalseBytes = Buffer.byteLength(
+        JSON.stringify({ collection, items: [], nextCursor: null, hasMore: false, head }),
         "utf8",
       );
-      let totalBytes = baseEnvelopeBytes;
+      const baseTrueEmptyCursorBytes = Buffer.byteLength(
+        JSON.stringify({ collection, items: [], nextCursor: "", hasMore: true, head }),
+        "utf8",
+      );
+
+      const items: SpineRecordObject[] = [];
+      let itemsPayloadBytes = 0;
       let truncatedByBytes = false;
       let lastRow: Record<string, unknown> | null = null;
 
-      for (const row of candidates) {
+      for (let idx = 0; idx < candidates.length; idx += 1) {
+        const row = candidates[idx]!;
         const item = built.hydrateRow(row);
-        const itemBytes = Buffer.byteLength(JSON.stringify(item), "utf8") + (items.length > 0 ? 1 : 0);
-        const candidateCursor = encodeCursor(built.cursorTuple(row));
-        const cursorExtraBytes = Buffer.byteLength(JSON.stringify(candidateCursor), "utf8");
-        if (items.length > 0 && totalBytes + itemBytes + cursorExtraBytes > maxBytes) {
+        const itemBytes = Buffer.byteLength(JSON.stringify(item), "utf8");
+        const commaBytes = items.length > 0 ? 1 : 0;
+        const nextItemsPayloadBytes = itemsPayloadBytes + commaBytes + itemBytes;
+        const isTerminal = !hasExtraRow && idx === candidates.length - 1;
+
+        const cursorBytes = isTerminal
+          ? 0
+          : Buffer.byteLength(encodeCursor(built.cursorTuple(row)), "utf8");
+        const projectedEnvelopeBytes = isTerminal
+          ? baseFalseBytes + nextItemsPayloadBytes
+          : baseTrueEmptyCursorBytes + cursorBytes + nextItemsPayloadBytes;
+
+        if (projectedEnvelopeBytes > maxBytes) {
+          if (items.length === 0) {
+            throw new SpineError(
+              422,
+              "record_too_large",
+              `Single record in "${collection}" exceeds the ${maxBytes}-byte response wire cap (${projectedEnvelopeBytes} bytes).`,
+              { collection, bytes: projectedEnvelopeBytes, maxBytes },
+            );
+          }
           truncatedByBytes = true;
           break;
         }
+
         items.push(item);
-        totalBytes += itemBytes;
+        itemsPayloadBytes = nextItemsPayloadBytes;
         lastRow = row;
       }
 
@@ -455,14 +518,16 @@ export class SpineReaderPool {
         JSON.stringify({ collection, items, nextCursor, hasMore, head }),
         "utf8",
       );
-      return {
-        head,
-        collection,
-        items,
-        nextCursor,
-        hasMore,
-        bytes: actualEnvelopeBytes,
-      };
+      if (actualEnvelopeBytes > maxBytes) {
+        throw new SpineError(
+          422,
+          "record_too_large",
+          `Serialized page for "${collection}" exceeds ${maxBytes}-byte cap (${actualEnvelopeBytes} bytes).`,
+          { collection, bytes: actualEnvelopeBytes, maxBytes },
+        );
+      }
+
+      return { head, collection, items, nextCursor, hasMore, bytes: actualEnvelopeBytes };
     });
   }
 
@@ -503,8 +568,8 @@ export class SpineReaderPool {
       const hasExtraRow = rawRows.length > limit;
       const windowRows = hasExtraRow ? rawRows.slice(0, limit) : rawRows;
 
-      // Collapse repeated (coll, id) mutations strictly in ascending seq order so
-      // truncating by byte cap never skips any intermediate seq on the next page.
+      // Collapse repeated (coll, id) strictly in ascending seq order so
+      // byte-cap truncation never skips any intermediate seq on the next page.
       const latestByKey = new Map<string, (typeof windowRows)[number]>();
       for (const row of windowRows) {
         const key = `${row.coll}\u0000${row.id}`;
@@ -513,12 +578,14 @@ export class SpineReaderPool {
       }
       const collapsed = [...latestByKey.values()];
 
-      const changes: SpineChangeEntry[] = [];
-      const baseEnvelopeBytes = Buffer.byteLength(
-        JSON.stringify({ changes: [], lastSeq: head.seq, hasMore: true, head }),
+      // Worst-case base envelope uses hasMore=false (5 bytes vs 4) and head.seq (max digit count).
+      const baseWorstBytes = Buffer.byteLength(
+        JSON.stringify({ changes: [], lastSeq: head.seq, hasMore: false, head }),
         "utf8",
       );
-      let totalBytes = baseEnvelopeBytes;
+
+      const changes: SpineChangeEntry[] = [];
+      let entriesBytes = 0;
       let truncatedByBytes = false;
       let lastIncludedSeq = options.after;
 
@@ -528,13 +595,23 @@ export class SpineReaderPool {
           seq: row.seq, ts: row.ts, coll: row.coll, id: row.id, rev: row.rev, op: row.op,
           ...(joined !== undefined ? { record: joined } : {}),
         };
-        const entryBytes = Buffer.byteLength(JSON.stringify(entry), "utf8") + (changes.length > 0 ? 1 : 0);
-        if (changes.length > 0 && totalBytes + entryBytes > maxBytes) {
+        const entryBytes = Buffer.byteLength(JSON.stringify(entry), "utf8");
+        const commaBytes = changes.length > 0 ? 1 : 0;
+        const projected = baseWorstBytes + entriesBytes + commaBytes + entryBytes;
+        if (projected > maxBytes) {
+          if (changes.length === 0) {
+            throw new SpineError(
+              422,
+              "record_too_large",
+              `Single change entry at seq ${row.seq} exceeds the ${maxBytes}-byte wire cap (${projected} bytes).`,
+              { seq: row.seq, bytes: projected, maxBytes },
+            );
+          }
           truncatedByBytes = true;
           break;
         }
         changes.push(entry);
-        totalBytes += entryBytes;
+        entriesBytes += commaBytes + entryBytes;
         lastIncludedSeq = row.seq;
       }
 
@@ -546,6 +623,14 @@ export class SpineReaderPool {
         JSON.stringify({ changes, lastSeq, hasMore, head }),
         "utf8",
       );
+      if (actualEnvelopeBytes > maxBytes) {
+        throw new SpineError(
+          422,
+          "record_too_large",
+          `Serialized changes page exceeds ${maxBytes}-byte cap (${actualEnvelopeBytes} bytes).`,
+          { bytes: actualEnvelopeBytes, maxBytes },
+        );
+      }
 
       return { head, changes, lastSeq, hasMore, bytes: actualEnvelopeBytes };
     });
@@ -630,7 +715,8 @@ export class SpineReaderPool {
       }
       const bytes = Buffer.byteLength(row.data_json, "utf8");
       if (bytes >= this.inlineBodyLimitBytes) {
-        return { refOnly: true, bytes, sha256: createHash("sha256").update(row.data_json, "utf8").digest("hex") };
+        // Inline row exceeded 64 KiB due to metadata/envelope without an external blob file.
+        return { refOnly: true, bytes };
       }
       return JSON.parse(row.data_json) as SpineRecordObject;
     }
@@ -639,7 +725,7 @@ export class SpineReaderPool {
     const raw = JSON.stringify(record);
     const bytes = Buffer.byteLength(raw, "utf8");
     if (bytes >= this.inlineBodyLimitBytes) {
-      return { refOnly: true, bytes, sha256: createHash("sha256").update(raw, "utf8").digest("hex") };
+      return { refOnly: true, bytes };
     }
     return record;
   }

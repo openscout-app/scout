@@ -30,6 +30,8 @@ export function openSpineKernel(
   options: SpineOpenOptions & {
     heartbeatMs?: number;
     maxPendingFrames?: number;
+    maxCommandBytes?: number;
+    drainTimeoutMs?: number;
     onStreamShed?: (reason: string) => void;
   },
 ): SpineKernel {
@@ -48,6 +50,8 @@ export function openSpineKernel(
     subscribeHead: (listener) => writer.subscribeHead(listener),
     heartbeatMs: options.heartbeatMs,
     maxPendingFrames: options.maxPendingFrames,
+    maxCommandBytes: options.maxCommandBytes,
+    drainTimeoutMs: options.drainTimeoutMs,
     onStreamShed: options.onStreamShed,
   };
 

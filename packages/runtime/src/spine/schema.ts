@@ -143,7 +143,7 @@ CREATE TABLE IF NOT EXISTS message (
   origin_node_id TEXT NOT NULL,
   msg_class TEXT NOT NULL,
   body TEXT,
-  body_ref_only INTEGER NOT NULL DEFAULT 0,
+  body_ref_only INTEGER NOT NULL DEFAULT 0 CHECK (body_ref_only IN (0, 1)),
   body_blob_sha256 TEXT,
   body_bytes INTEGER NOT NULL DEFAULT 0,
   reply_to_message_id TEXT,
@@ -152,7 +152,8 @@ CREATE TABLE IF NOT EXISTS message (
   created_at INTEGER NOT NULL,
   rev INTEGER NOT NULL,
   data_json TEXT NOT NULL,
-  CHECK ((body_ref_only = 0 AND body_blob_sha256 IS NULL) OR (body_ref_only = 1 AND body IS NULL AND length(body_blob_sha256) = 64)),
+  CHECK (body_ref_only = 0 OR (body IS NULL AND body_blob_sha256 IS NOT NULL AND length(body_blob_sha256) = 64 AND body_blob_sha256 NOT GLOB '*[^0-9a-f]*')),
+  CHECK (body_ref_only = 1 OR body_blob_sha256 IS NULL),
   PRIMARY KEY (conversation_id, seq)
 ) WITHOUT ROWID;
 CREATE UNIQUE INDEX IF NOT EXISTS idx_message_id ON message(id);
@@ -267,10 +268,12 @@ CREATE TABLE IF NOT EXISTS request_receipt (
   requester_id TEXT NOT NULL,
   operation TEXT NOT NULL,
   request_id TEXT NOT NULL,
+  payload_hash TEXT NOT NULL,
   seq INTEGER NOT NULL,
   coll TEXT NOT NULL,
   record_id TEXT NOT NULL,
   rev INTEGER NOT NULL,
+  result_json TEXT,
   created_at INTEGER NOT NULL,
   PRIMARY KEY (requester_id, operation, request_id)
 ) WITHOUT ROWID;

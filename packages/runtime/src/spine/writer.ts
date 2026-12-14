@@ -24,19 +24,39 @@ import {
   type SpineRecordObject,
 } from "./types.js";
 
-type ReceiptRow = { seq: number; coll: SpineCollection; record_id: string; rev: number };
-type LogIdemRow = { seq: number; coll: SpineCollection; id: string; rev: number; op: SpineLogOp };
+export const SPINE_ENDPOINT_GC_SQL =
+  "SELECT id, rev FROM endpoint WHERE lease_until IS NOT NULL AND lease_until <= ?1 ORDER BY lease_until ASC, id ASC LIMIT ?2";
+
+type ReceiptRow = {
+  payload_hash: string;
+  seq: number;
+  coll: SpineCollection;
+  record_id: string;
+  rev: number;
+  result_json: string | null;
+};
+
 type PrePreparedMessage = {
   bodyInline: string | null;
   bodyBlobSha256: string | null;
   bodyBytes: number;
   previewText: string;
   storedRecord: SpineMessageRecord;
+  createdBlobSha256: string | null;
 };
 
 export type SpineHeadListener = (seq: number) => void;
 export type SpineEndpointGcResult = { deleted: number; deletedIds: string[]; seq: number | null };
 export type SpineLogCompactResult = { deleted: number; minRetainedSeq: number };
+
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
+
+const VALID_COMMAND_OPS = new Set<SpineCommand["op"]>([
+  "node.put", "node.del", "actor.put", "actor.del", "endpoint.put", "endpoint.del",
+  "conversation.put", "member.put", "member.del", "message.post", "invocation.create",
+  "flight.put", "delivery.put", "delivery.claim", "delivery.settle",
+  "decision.put", "grant.put", "show.put", "quota.record",
+]);
 
 const upsertSqlCache = new Map<string, string>();
 
@@ -51,6 +71,37 @@ function cachedUpsertSql(table: string, pkCols: readonly string[], cols: readonl
     upsertSqlCache.set(key, sql);
   }
   return sql;
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return Boolean(value && typeof value === "object" && !Array.isArray(value));
+}
+
+function assertNonEmptyString(value: unknown, field: string): void {
+  if (typeof value !== "string" || value.trim().length === 0) {
+    throw new SpineError(400, "invalid_command", `${field} must be a non-empty string.`);
+  }
+}
+
+function assertFiniteNumber(value: unknown, field: string): void {
+  if (typeof value !== "number" || !Number.isFinite(value)) {
+    throw new SpineError(400, "invalid_command", `${field} must be a finite number.`);
+  }
+}
+
+function canonicalPayloadJson(value: unknown): string {
+  if (value === null || typeof value !== "object") return JSON.stringify(value);
+  if (Array.isArray(value)) {
+    return `[${value.map((item) => (item === undefined ? "null" : canonicalPayloadJson(item))).join(",")}]`;
+  }
+  const obj = value as Record<string, unknown>;
+  const keys = Object.keys(obj).filter((k) => obj[k] !== undefined).sort();
+  return `{${keys.map((k) => `${JSON.stringify(k)}:${canonicalPayloadJson(obj[k])}`).join(",")}}`;
+}
+
+function computeCommandPayloadHash(cmd: SpineCommand): string {
+  const { idem: _i, requesterId: _r, requestId: _q, ts: _t, ...semantic } = cmd as Record<string, unknown>;
+  return createHash("sha256").update(canonicalPayloadJson(semantic), "utf8").digest("hex");
 }
 
 function commandMeta(cmd: SpineCommand): { coll: SpineCollection; id: string; logOp: SpineLogOp } {
@@ -77,28 +128,174 @@ function commandMeta(cmd: SpineCommand): { coll: SpineCollection; id: string; lo
   }
 }
 
-function validateCommand(cmd: SpineCommand): void {
-  if (!cmd || typeof cmd !== "object") {
-    throw new SpineError(400, "invalid_command", "Command payload must be an object.");
+function validateCommand(cmd: unknown): asserts cmd is SpineCommand {
+  if (!isPlainObject(cmd)) {
+    throw new SpineError(400, "invalid_command", "Command payload must be a JSON object.");
   }
-  if (typeof cmd.idem !== "string" || cmd.idem.trim().length === 0) {
-    throw new SpineError(400, "invalid_command", "Command requires a non-empty idem key.");
+  const op = cmd.op;
+  if (typeof op !== "string" || !VALID_COMMAND_OPS.has(op as SpineCommand["op"])) {
+    throw new SpineError(400, "invalid_command", `Unsupported command op "${String(op)}".`);
   }
-  const { id } = commandMeta(cmd);
-  if (typeof id !== "string" || id.trim().length === 0) {
-    throw new SpineError(400, "invalid_command", `Command ${cmd.op} requires a non-empty record id.`);
-  }
-  if (cmd.op === "message.post" && (!cmd.record.conversationId?.trim() || !cmd.record.actorId?.trim())) {
-    throw new SpineError(400, "invalid_command", "message.post requires conversationId and actorId.");
-  }
-  if (cmd.op === "flight.put" && !cmd.record.invocationId?.trim()) {
-    throw new SpineError(400, "invalid_command", "flight.put requires invocationId.");
-  }
-  if (cmd.op === "delivery.claim" && (!cmd.leaseOwner || !Number.isFinite(cmd.leaseExpiresAt))) {
-    throw new SpineError(400, "invalid_command", "delivery.claim requires leaseOwner and finite leaseExpiresAt.");
-  }
-  if (cmd.op === "delivery.settle" && (!Number.isInteger(cmd.expectedGeneration) || cmd.expectedGeneration < 0)) {
-    throw new SpineError(400, "invalid_command", "delivery.settle requires non-negative integer expectedGeneration.");
+  assertNonEmptyString(cmd.idem, "idem");
+
+  const requireRecord = (): Record<string, unknown> => {
+    if (!isPlainObject(cmd.record)) {
+      throw new SpineError(400, "invalid_command", `Command ${op} requires a record object.`);
+    }
+    return cmd.record;
+  };
+
+  switch (op as SpineCommand["op"]) {
+    case "node.put": {
+      const r = requireRecord();
+      assertNonEmptyString(r.id, "record.id");
+      assertNonEmptyString(r.meshId, "record.meshId");
+      assertNonEmptyString(r.name, "record.name");
+      assertNonEmptyString(r.advertiseScope, "record.advertiseScope");
+      break;
+    }
+    case "node.del":
+    case "actor.del":
+    case "endpoint.del":
+      assertNonEmptyString(cmd.id, "id");
+      break;
+    case "actor.put": {
+      const r = requireRecord();
+      assertNonEmptyString(r.id, "record.id");
+      assertNonEmptyString(r.kind, "record.kind");
+      assertNonEmptyString(r.displayName, "record.displayName");
+      break;
+    }
+    case "endpoint.put": {
+      const r = requireRecord();
+      assertNonEmptyString(r.id, "record.id");
+      assertNonEmptyString(r.actorId, "record.actorId");
+      assertNonEmptyString(r.nodeId, "record.nodeId");
+      assertNonEmptyString(r.transport, "record.transport");
+      assertNonEmptyString(r.state, "record.state");
+      break;
+    }
+    case "conversation.put": {
+      const r = requireRecord();
+      assertNonEmptyString(r.id, "record.id");
+      assertNonEmptyString(r.kind, "record.kind");
+      assertNonEmptyString(r.title, "record.title");
+      assertNonEmptyString(r.visibility, "record.visibility");
+      assertNonEmptyString(r.shareMode, "record.shareMode");
+      assertNonEmptyString(r.authorityNodeId, "record.authorityNodeId");
+      break;
+    }
+    case "member.put": {
+      const r = requireRecord();
+      assertNonEmptyString(r.conversationId, "record.conversationId");
+      assertNonEmptyString(r.actorId, "record.actorId");
+      assertFiniteNumber(r.readSeq, "record.readSeq");
+      assertFiniteNumber(r.lastReadAt, "record.lastReadAt");
+      break;
+    }
+    case "member.del":
+      assertNonEmptyString(cmd.conversationId, "conversationId");
+      assertNonEmptyString(cmd.actorId, "actorId");
+      break;
+    case "message.post": {
+      const r = requireRecord();
+      assertNonEmptyString(r.id, "record.id");
+      assertNonEmptyString(r.conversationId, "record.conversationId");
+      assertNonEmptyString(r.actorId, "record.actorId");
+      assertNonEmptyString(r.originNodeId, "record.originNodeId");
+      assertNonEmptyString(r.class, "record.class");
+      assertNonEmptyString(r.visibility, "record.visibility");
+      assertNonEmptyString(r.policy, "record.policy");
+      assertFiniteNumber(r.createdAt, "record.createdAt");
+      if (typeof r.body === "string") {
+        // valid string body
+      } else if (r.body === null) {
+        if (!isPlainObject(r.bodyRef)) {
+          throw new SpineError(400, "invalid_command", "message.post with body=null requires bodyRef.");
+        }
+        const sha = r.bodyRef.sha256;
+        const bytes = r.bodyRef.bytes;
+        if (typeof sha !== "string" || !SHA256_HEX_RE.test(sha) || typeof bytes !== "number" || !Number.isInteger(bytes) || bytes < 0) {
+          throw new SpineError(400, "invalid_command", "bodyRef requires a 64-char lowercase hex sha256 and non-negative integer bytes.");
+        }
+      } else {
+        throw new SpineError(400, "invalid_command", "record.body must be a string or null with valid bodyRef.");
+      }
+      break;
+    }
+    case "invocation.create": {
+      const r = requireRecord();
+      assertNonEmptyString(r.id, "record.id");
+      assertNonEmptyString(r.requesterId, "record.requesterId");
+      assertNonEmptyString(r.requesterNodeId, "record.requesterNodeId");
+      assertNonEmptyString(r.targetActorId, "record.targetActorId");
+      assertNonEmptyString(r.action, "record.action");
+      if (typeof r.task !== "string") throw new SpineError(400, "invalid_command", "record.task must be a string.");
+      assertFiniteNumber(r.createdAt, "record.createdAt");
+      break;
+    }
+    case "flight.put": {
+      const r = requireRecord();
+      assertNonEmptyString(r.id, "record.id");
+      assertNonEmptyString(r.invocationId, "record.invocationId");
+      assertNonEmptyString(r.requesterId, "record.requesterId");
+      assertNonEmptyString(r.targetActorId, "record.targetActorId");
+      assertNonEmptyString(r.state, "record.state");
+      break;
+    }
+    case "delivery.put": {
+      const r = requireRecord();
+      assertNonEmptyString(r.id, "record.id");
+      assertNonEmptyString(r.targetId, "record.targetId");
+      assertNonEmptyString(r.transport, "record.transport");
+      assertNonEmptyString(r.status, "record.status");
+      break;
+    }
+    case "delivery.claim":
+      assertNonEmptyString(cmd.id, "id");
+      assertNonEmptyString(cmd.leaseOwner, "leaseOwner");
+      assertFiniteNumber(cmd.leaseExpiresAt, "leaseExpiresAt");
+      break;
+    case "delivery.settle":
+      assertNonEmptyString(cmd.id, "id");
+      assertNonEmptyString(cmd.status, "status");
+      if (typeof cmd.expectedGeneration !== "number" || !Number.isInteger(cmd.expectedGeneration) || cmd.expectedGeneration < 0) {
+        throw new SpineError(400, "invalid_command", "delivery.settle requires non-negative integer expectedGeneration.");
+      }
+      break;
+    case "decision.put": {
+      const r = requireRecord();
+      assertNonEmptyString(r.id, "record.id");
+      assertNonEmptyString(r.kind, "record.kind");
+      assertNonEmptyString(r.status, "record.status");
+      break;
+    }
+    case "grant.put": {
+      const r = requireRecord();
+      assertNonEmptyString(r.id, "record.id");
+      assertNonEmptyString(r.kind, "record.kind");
+      assertNonEmptyString(r.subjectId, "record.subjectId");
+      assertNonEmptyString(r.scope, "record.scope");
+      assertNonEmptyString(r.status, "record.status");
+      assertFiniteNumber(r.issuedAt, "record.issuedAt");
+      break;
+    }
+    case "show.put": {
+      const r = requireRecord();
+      assertNonEmptyString(r.id, "record.id");
+      assertNonEmptyString(r.actorId, "record.actorId");
+      assertNonEmptyString(r.title, "record.title");
+      assertNonEmptyString(r.kind, "record.kind");
+      break;
+    }
+    case "quota.record": {
+      const r = requireRecord();
+      assertNonEmptyString(r.id, "record.id");
+      assertNonEmptyString(r.providerId, "record.providerId");
+      assertNonEmptyString(r.scope, "record.scope");
+      assertFiniteNumber(r.observedAt, "record.observedAt");
+      break;
+    }
   }
 }
 
@@ -152,24 +349,39 @@ export class SpineWriter {
 
     // Phase 1 (outside SQLite tx): validate & offload bodies > inlineBodyLimitBytes to blobs/.
     const preparedMessages = new Map<number, PrePreparedMessage>();
-    for (let i = 0; i < commands.length; i += 1) {
-      const cmd = commands[i]!;
-      validateCommand(cmd);
-      if (cmd.op === "message.post") {
-        preparedMessages.set(i, this.prepareMessageOutsideTx(cmd.record));
+    const newlyCreatedBlobs: string[] = [];
+
+    try {
+      for (let i = 0; i < commands.length; i += 1) {
+        const cmd = commands[i];
+        validateCommand(cmd);
+        if (cmd.op === "message.post") {
+          const prepared = this.prepareMessageOutsideTx(cmd.record);
+          preparedMessages.set(i, prepared);
+          if (prepared.createdBlobSha256) newlyCreatedBlobs.push(prepared.createdBlobSha256);
+        }
       }
+    } catch (error) {
+      for (const sha of newlyCreatedBlobs) this.blobs.delete(sha);
+      throw error;
     }
 
     // Phase 2 (synchronous BEGIN IMMEDIATE ... COMMIT): receipt check + domain write + zero-payload log.
     const results: SpineCommitResult[] = [];
     let highestNewSeq: number | null = null;
-    this.inImmediateTx(() => {
-      for (let i = 0; i < commands.length; i += 1) {
-        const res = this.applyCommandInTx(commands[i]!, preparedMessages.get(i));
-        results.push(res);
-        if (!res.replayed) highestNewSeq = res.seq;
-      }
-    });
+    try {
+      this.inImmediateTx(() => {
+        for (let i = 0; i < commands.length; i += 1) {
+          const res = this.applyCommandInTx(commands[i]!, preparedMessages.get(i));
+          results.push(res);
+          if (!res.replayed) highestNewSeq = res.seq;
+        }
+      });
+    } catch (error) {
+      // Unlink any newly created blob files if the SQLite transaction rolled back.
+      for (const sha of newlyCreatedBlobs) this.blobs.delete(sha);
+      throw error;
+    }
 
     if (highestNewSeq !== null) this.notifyHead(highestNewSeq);
     return results;
@@ -181,9 +393,8 @@ export class SpineWriter {
     let lastSeq: number | null = null;
 
     this.inImmediateTx(() => {
-      const expired = this.db.query<{ id: string; rev: number }>(
-        "SELECT id, rev FROM endpoint WHERE lease_until IS NOT NULL AND lease_until <= ?1 ORDER BY lease_until ASC, id ASC LIMIT ?2",
-      ).all(now, Math.max(1, Math.min(limit, 5000)));
+      const expired = this.db.query<{ id: string; rev: number }>(SPINE_ENDPOINT_GC_SQL)
+        .all(now, Math.max(1, Math.min(limit, 5000)));
       for (const row of expired) {
         this.db.query("DELETE FROM endpoint WHERE id = ?1").run(row.id);
         this.db.query("INSERT INTO log (ts, coll, id, rev, op, idem) VALUES (?1, 'endpoint', ?2, ?3, 'del', NULL)")
@@ -248,18 +459,22 @@ export class SpineWriter {
 
   private prepareMessageOutsideTx(record: SpineMessageRecord): PrePreparedMessage {
     if (record.body === null && record.bodyRef) {
-      if (!/^[0-9a-f]{64}$/.test(record.bodyRef.sha256) || !Number.isInteger(record.bodyRef.bytes) || record.bodyRef.bytes < 0) {
-        throw new SpineError(400, "invalid_command", "bodyRef requires a valid 64-hex sha256 and non-negative integer bytes.");
+      const sha = record.bodyRef.sha256!;
+      if (!this.blobs.has(sha)) {
+        throw new SpineError(400, "missing_blob", `Referenced blob ${sha} does not exist in blob store.`, { sha256: sha });
       }
+      const existingContent = this.blobs.readUtf8(sha) ?? "";
       return {
         bodyInline: null,
-        bodyBlobSha256: record.bodyRef.sha256,
+        bodyBlobSha256: sha,
         bodyBytes: record.bodyRef.bytes,
-        previewText: "",
-        storedRecord: { ...record, body: null, bodyBytes: record.bodyRef.bytes },
+        previewText: makePreview(existingContent),
+        storedRecord: { ...record, body: null, bodyRef: { refOnly: true, bytes: record.bodyRef.bytes, sha256: sha }, bodyBytes: record.bodyRef.bytes },
+        createdBlobSha256: null,
       };
     }
-    const bodyText = typeof record.body === "string" ? record.body : "";
+
+    const bodyText = record.body as string;
     const bodyBytes = Buffer.byteLength(bodyText, "utf8");
     const jsonEncodedBytes = Buffer.byteLength(JSON.stringify(bodyText), "utf8");
     const previewText = makePreview(bodyText);
@@ -271,6 +486,7 @@ export class SpineWriter {
         bodyBytes: blob.bytes,
         previewText,
         storedRecord: { ...record, body: null, bodyRef: { refOnly: true, bytes: blob.bytes, sha256: blob.sha256 }, bodyBytes: blob.bytes },
+        createdBlobSha256: blob.created ? blob.sha256 : null,
       };
     }
     return {
@@ -279,6 +495,7 @@ export class SpineWriter {
       bodyBytes,
       previewText,
       storedRecord: { ...record, body: bodyText, bodyBytes },
+      createdBlobSha256: null,
     };
   }
 
@@ -286,11 +503,23 @@ export class SpineWriter {
     const requesterId = cmd.requesterId?.trim() || "_idem";
     const requestId = cmd.requestId?.trim() || cmd.idem;
     const now = cmd.ts ?? Date.now();
+    const payloadHash = computeCommandPayloadHash(cmd);
+    const scopedIdem = `${requesterId}\u0000${cmd.op}\u0000${requestId}`;
 
+    // Scoped idempotency lookup by (requester_id, operation, request_id).
     const receipt = this.db.query<ReceiptRow>(
-      "SELECT seq, coll, record_id, rev FROM request_receipt WHERE requester_id = ?1 AND operation = ?2 AND request_id = ?3",
+      "SELECT payload_hash, seq, coll, record_id, rev, result_json FROM request_receipt WHERE requester_id = ?1 AND operation = ?2 AND request_id = ?3",
     ).get(requesterId, cmd.op, requestId);
+
     if (receipt) {
+      if (receipt.payload_hash !== payloadHash) {
+        throw new SpineError(
+          409,
+          "idempotency_conflict",
+          `Idempotency key "${requestId}" was already committed for (${requesterId}, ${cmd.op}) with a different payload.`,
+          { requesterId, operation: cmd.op, requestId, seq: receipt.seq },
+        );
+      }
       return {
         seq: receipt.seq,
         storeId: this.storeId,
@@ -299,21 +528,7 @@ export class SpineWriter {
         coll: receipt.coll,
         id: receipt.record_id,
         rev: receipt.rev,
-        record: this.readCurrentRecordInTx(receipt.coll, receipt.record_id),
-      };
-    }
-
-    const existingLog = this.db.query<LogIdemRow>("SELECT seq, coll, id, rev, op FROM log WHERE idem = ?1").get(cmd.idem);
-    if (existingLog) {
-      return {
-        seq: existingLog.seq,
-        storeId: this.storeId,
-        storeEpoch: this.storeEpoch,
-        replayed: true,
-        coll: existingLog.coll,
-        id: existingLog.id,
-        rev: existingLog.rev,
-        record: existingLog.op === "del" ? null : this.readCurrentRecordInTx(existingLog.coll, existingLog.id),
+        record: receipt.result_json ? (JSON.parse(receipt.result_json) as SpineRecordObject) : null,
       };
     }
 
@@ -329,16 +544,37 @@ export class SpineWriter {
         ? this.planDeliverySettleInTx(cmd, now)
         : null;
 
+    // Validate message immutability BEFORE inserting into log so rejected writes never advance seq.
+    if (cmd.op === "message.post") {
+      const existingMsg = this.db.query<{ conversation_id: string }>(
+        "SELECT conversation_id FROM message WHERE id = ?1",
+      ).get(cmd.record.id);
+      if (existingMsg) {
+        if (existingMsg.conversation_id !== cmd.record.conversationId) {
+          throw new SpineError(
+            409,
+            "immutable_conversation",
+            `Message ${cmd.record.id} belongs to conversation ${existingMsg.conversation_id} and cannot move to ${cmd.record.conversationId}.`,
+            { id: cmd.record.id, existingConversationId: existingMsg.conversation_id, requestedConversationId: cmd.record.conversationId },
+          );
+        }
+        if (!cmd.allowExistingId) {
+          throw new SpineError(409, "immutable_record", `Message ${cmd.record.id} already exists.`, { id: cmd.record.id });
+        }
+      }
+    }
+
     const nextRev = currentRev + 1;
     this.db.query("INSERT INTO log (ts, coll, id, rev, op, idem) VALUES (?1, ?2, ?3, ?4, ?5, ?6)")
-      .run(now, coll, id, nextRev, logOp, cmd.idem);
+      .run(now, coll, id, nextRev, logOp, scopedIdem);
     const seq = this.db.query<{ seq: number }>("SELECT last_insert_rowid() AS seq").get()!.seq;
 
     const committedRecord = this.applyDomainInTx(cmd, seq, nextRev, now, preparedMessage, plannedDelivery);
+    const resultJson = committedRecord ? JSON.stringify(committedRecord) : null;
 
     this.db.query(
-      "INSERT INTO request_receipt (requester_id, operation, request_id, seq, coll, record_id, rev, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-    ).run(requesterId, cmd.op, requestId, seq, coll, id, nextRev, now);
+      "INSERT INTO request_receipt (requester_id, operation, request_id, payload_hash, seq, coll, record_id, rev, result_json, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+    ).run(requesterId, cmd.op, requestId, payloadHash, seq, coll, id, nextRev, resultJson, now);
 
     return { seq, storeId: this.storeId, storeEpoch: this.storeEpoch, replayed: false, coll, id, rev: nextRev, record: committedRecord };
   }
@@ -397,7 +633,7 @@ export class SpineWriter {
       case "member.del":
         this.db.query("DELETE FROM member WHERE conversation_id = ?1 AND actor_id = ?2").run(cmd.conversationId, cmd.actorId);
         return null;
-      case "message.post": return this.writeMessageInTx(cmd, preparedMessage!, seq, rev, now);
+      case "message.post": return this.writeMessageInTx(preparedMessage!, seq, rev, now);
       case "invocation.create": {
         const r = cmd.record;
         this.upsert("invocation", ["id"], {
@@ -499,7 +735,6 @@ export class SpineWriter {
   }
 
   private writeMessageInTx(
-    cmd: Extract<SpineCommand, { op: "message.post" }>,
     prepared: PrePreparedMessage,
     seq: number,
     rev: number,
@@ -510,20 +745,8 @@ export class SpineWriter {
       "SELECT conversation_id, seq FROM message WHERE id = ?1",
     ).get(rec.id);
 
-    let effectiveSeq = seq;
-    let isNew = true;
-    if (existing) {
-      if (!cmd.allowExistingId) {
-        throw new SpineError(409, "immutable_record", `Message ${rec.id} already exists.`, { id: rec.id });
-      }
-      isNew = false;
-      effectiveSeq = existing.seq;
-      if (existing.conversation_id !== rec.conversationId) {
-        this.db.query("DELETE FROM message WHERE conversation_id = ?1 AND seq = ?2")
-          .run(existing.conversation_id, existing.seq);
-        effectiveSeq = seq;
-      }
-    }
+    const isNew = !existing;
+    const effectiveSeq = existing ? existing.seq : seq;
 
     const persisted: SpineMessageRecord = { ...rec, seq: effectiveSeq };
     this.upsert("message", ["conversation_id", "seq"], {
@@ -535,12 +758,20 @@ export class SpineWriter {
       created_at: rec.createdAt, rev, data_json: JSON.stringify(persisted),
     });
 
-    if (isNew) {
-      const convExists = this.db.query<{ id: string }>("SELECT id FROM conversation WHERE id = ?1").get(rec.conversationId);
-      if (convExists) {
+    const conv = this.db.query<{ id: string; last_message_id: string | null; last_seq: number }>(
+      "SELECT id, last_message_id, last_seq FROM conversation WHERE id = ?1",
+    ).get(rec.conversationId);
+
+    if (conv) {
+      if (isNew) {
         this.db.query(
           "UPDATE conversation SET last_seq = MAX(last_seq, ?2), last_message_id = ?3, last_message_at = MAX(last_message_at, ?4), message_count = message_count + 1, preview_text = ?5, updated_at = ?6 WHERE id = ?1",
         ).run(rec.conversationId, effectiveSeq, rec.id, rec.createdAt, prepared.previewText, now);
+      } else if (conv.last_message_id === rec.id || conv.last_seq === effectiveSeq) {
+        // Refresh latest-message preview atomically when the latest message is updated.
+        this.db.query(
+          "UPDATE conversation SET preview_text = ?2, last_message_at = MAX(last_message_at, ?3), updated_at = ?4 WHERE id = ?1",
+        ).run(rec.conversationId, prepared.previewText, rec.createdAt, now);
       }
     }
     return persisted;
@@ -606,18 +837,6 @@ export class SpineWriter {
     if (row) return row.rev;
     return this.db.query<{ rev: number }>("SELECT rev FROM log WHERE coll = ?1 AND id = ?2 ORDER BY seq DESC LIMIT 1")
       .get(coll, id)?.rev ?? 0;
-  }
-
-  private readCurrentRecordInTx(coll: SpineCollection, id: string): SpineRecordObject | null {
-    if (coll === "member") {
-      const sep = id.indexOf("\u0000");
-      if (sep < 0) return null;
-      const row = this.db.query<{ data_json: string }>("SELECT data_json FROM member WHERE conversation_id = ?1 AND actor_id = ?2")
-        .get(id.slice(0, sep), id.slice(sep + 1));
-      return row ? (JSON.parse(row.data_json) as SpineRecordObject) : null;
-    }
-    const row = this.db.query<{ data_json: string }>(`SELECT data_json FROM ${coll} WHERE id = ?1`).get(id);
-    return row ? (JSON.parse(row.data_json) as SpineRecordObject) : null;
   }
 }
 

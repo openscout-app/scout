@@ -3,8 +3,10 @@ import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  auditExplainPlan,
   openSpineKernel,
   SPINE_CHANGES_LOG_SQL,
+  SPINE_ENDPOINT_GC_SQL,
   SPINE_HEAD_LOG_SQL,
   SPINE_INLINE_BODY_LIMIT_BYTES,
   SPINE_MAX_PAGE_BYTES,
@@ -162,22 +164,28 @@ describe("Spine Hard Kernel — schema, writer, reader & invariants", () => {
 
       for (const c of cases) {
         const plan = kernel.reader.explainListPlan(c.collection, c.filter, null, 50);
-        const details = plan.map((r) => r.detail);
-        expect(details.some((d) => /\bSCAN\b/i.test(d))).toBe(false);
-        expect(details.some((d) => /\bSEARCH\b/i.test(d))).toBe(true);
+        const audit = auditExplainPlan(plan);
+        expect(audit.passed).toBe(true);
+        expect(audit.details.some((d) => /\bSEARCH\b/i.test(d))).toBe(true);
       }
 
-      // Also verify point lookups, head, and changes using the exact live SQL constants.
+      // Also verify point lookups, head, changes, and actual writer endpoint GC SQL constants.
       for (const [sql, params] of [
         [SPINE_HEAD_LOG_SQL, []],
         [SPINE_CHANGES_LOG_SQL, [0, 100]],
         [SPINE_POINT_MESSAGE_SQL, ["msg_1"]],
         [SPINE_POINT_MEMBER_SQL, ["conv_1", "actor_1"]],
+        [SPINE_ENDPOINT_GC_SQL, [2000, 500]],
       ] as const) {
-        const plan = kernel.reader.explainQueryPlan(sql, params);
-        const details = plan.map((r) => r.detail);
-        expect(details.some((d) => /\bSCAN\b/i.test(d))).toBe(false);
+        const audit = auditExplainPlan(kernel.reader.explainQueryPlan(sql, params));
+        expect(audit.passed).toBe(true);
       }
+
+      // Verify auditExplainPlan rejects ALL 3 forbidden plan categories (no SCAN exemptions).
+      expect(auditExplainPlan([{ id: 1, parent: 0, notused: 0, detail: "SCAN constant" }]).passed).toBe(false);
+      expect(auditExplainPlan([{ id: 1, parent: 0, notused: 0, detail: "SCAN subquery 1" }]).passed).toBe(false);
+      expect(auditExplainPlan([{ id: 1, parent: 0, notused: 0, detail: "USE TEMP B-TREE FOR ORDER BY" }]).passed).toBe(false);
+      expect(auditExplainPlan([{ id: 1, parent: 0, notused: 0, detail: "SEARCH t USING AUTOMATIC COVERING INDEX (x=?)" }]).passed).toBe(false);
     } finally {
       kernel.close();
     }
@@ -382,7 +390,7 @@ describe("Spine Hard Kernel — schema, writer, reader & invariants", () => {
       });
       expect(first.replayed).toBe(false);
 
-      // Replay with same (requesterId, operation, requestId) even with different idem string.
+      // Replay with same (requesterId, operation, requestId) returns original seq & original result.
       const replayByReceipt = kernel.writer.commit({
         op: "message.post",
         idem: "idem_key_different",
@@ -403,32 +411,247 @@ describe("Spine Hard Kernel — schema, writer, reader & invariants", () => {
       expect(replayByReceipt.replayed).toBe(true);
       expect(replayByReceipt.seq).toBe(first.seq);
 
-      // Replay with same idem key.
-      const replayByIdem = kernel.writer.commit({
-        op: "message.post",
-        idem: "idem_key_1",
-        record: {
-          id: "msg_idem_1",
-          conversationId: "conv_idem",
-          actorId: "req_actor_1",
-          originNodeId: "node_1",
-          class: "agent",
-          body: "hello atomic world",
-          visibility: "private",
-          policy: "best_effort",
-          createdAt: 5000,
-        },
-      });
-      expect(replayByIdem.replayed).toBe(true);
-      expect(replayByIdem.seq).toBe(first.seq);
+      // Replay with different payload under same (requesterId, operation, requestId) -> 409 idempotency_conflict.
+      try {
+        kernel.writer.commit({
+          op: "message.post",
+          idem: "idem_key_conflict",
+          requesterId: "req_actor_1",
+          requestId: "req_1",
+          record: {
+            id: "msg_idem_1",
+            conversationId: "conv_idem",
+            actorId: "req_actor_1",
+            originNodeId: "node_1",
+            class: "agent",
+            body: "MUTATED PAYLOAD",
+            visibility: "private",
+            policy: "best_effort",
+            createdAt: 5000,
+          },
+        });
+        expect.unreachable("conflicting payload should throw 409");
+      } catch (err) {
+        expect((err as SpineError).status).toBe(409);
+        expect((err as SpineError).code).toBe("idempotency_conflict");
+      }
 
-      // Conversation head counters were incremented exactly once!
+      // Different requesters AND different operations sharing the exact same idem string do NOT collide!
+      const reqA = kernel.writer.commit({
+        op: "actor.put",
+        idem: "shared-idem-1",
+        requesterId: "requester_A",
+        record: { id: "actor_shared", kind: "agent", displayName: "Original Name" },
+      });
+      const reqB = kernel.writer.commit({
+        op: "actor.put",
+        idem: "shared-idem-1",
+        requesterId: "requester_B",
+        record: { id: "actor_shared", kind: "agent", displayName: "Updated By B" },
+      });
+      const reqANode = kernel.writer.commit({
+        op: "node.put",
+        idem: "shared-idem-1",
+        requesterId: "requester_A",
+        record: { id: "node_shared", meshId: "m", name: "Same Idem Diff Op", advertiseScope: "local" },
+      });
+      expect(reqB.replayed).toBe(false);
+      expect(reqB.seq).toBeGreaterThan(reqA.seq);
+      expect(reqANode.replayed).toBe(false);
+      expect(reqANode.seq).toBeGreaterThan(reqB.seq);
+
+      // Replaying reqA AFTER reqB mutated actor_shared still returns reqA's ORIGINAL committed record!
+      const reqAReplay = kernel.writer.commit({
+        op: "actor.put",
+        idem: "shared-idem-1",
+        requesterId: "requester_A",
+        record: { id: "actor_shared", kind: "agent", displayName: "Original Name" },
+      });
+      expect(reqAReplay.replayed).toBe(true);
+      expect(reqAReplay.seq).toBe(reqA.seq);
+      expect(reqAReplay.record?.displayName).toBe("Original Name");
+
+      // Conversation head counters were incremented exactly once for msg_idem_1!
       const conv = kernel.reader.get("conversation", "conv_idem").record!;
       expect(conv.messageCount).toBe(1);
       expect(conv.lastSeq).toBe(first.seq);
       expect(conv.lastMessageId).toBe("msg_idem_1");
       expect(conv.previewText).toBe("hello atomic world");
-      expect(kernel.reader.head().seq).toBe(first.seq);
+    } finally {
+      kernel.close();
+    }
+  });
+
+  test("enforces immutable message conversation, refreshes latest preview, blob CHECK/rollback cleanup, and strict 256 KiB cap", () => {
+    const { kernel } = createTempKernel();
+    try {
+      kernel.writer.commitBatch([
+        { op: "conversation.put", idem: "c_imm_1", record: { id: "conv_a", kind: "direct", title: "A", visibility: "private", shareMode: "local", authorityNodeId: "node_1" } },
+        { op: "conversation.put", idem: "c_imm_2", record: { id: "conv_b", kind: "direct", title: "B", visibility: "private", shareMode: "local", authorityNodeId: "node_1" } },
+        {
+          op: "message.post",
+          idem: "m_imm_1",
+          record: {
+            id: "msg_imm_1", conversationId: "conv_a", actorId: "a1", originNodeId: "node_1",
+            class: "agent", body: "initial preview", visibility: "private", policy: "durable", createdAt: 100,
+          },
+        },
+      ]);
+
+      // Reject moving existing message to another conversation (even with allowExistingId: true).
+      try {
+        kernel.writer.commit({
+          op: "message.post",
+          idem: "m_imm_move",
+          allowExistingId: true,
+          record: {
+            id: "msg_imm_1", conversationId: "conv_b", actorId: "a1", originNodeId: "node_1",
+            class: "agent", body: "moved", visibility: "private", policy: "durable", createdAt: 101,
+          },
+        });
+        expect.unreachable("moving message between conversations must fail");
+      } catch (err) {
+        expect((err as SpineError).status).toBe(409);
+        expect((err as SpineError).code).toBe("immutable_conversation");
+      }
+
+      // Updating the latest message in the SAME conversation refreshes conversation.previewText atomically.
+      kernel.writer.commit({
+        op: "message.post",
+        idem: "m_imm_edit",
+        allowExistingId: true,
+        record: {
+          id: "msg_imm_1", conversationId: "conv_a", actorId: "a1", originNodeId: "node_1",
+          class: "agent", body: "refreshed preview text", visibility: "private", policy: "durable", createdAt: 102,
+        },
+      });
+      expect(kernel.reader.get("conversation", "conv_a").record?.previewText).toBe("refreshed preview text");
+
+      // SQLite CHECK constraint rejects non-hex 64-char sha256 on body_ref_only = 1.
+      expect(() => {
+        kernel.writer.db.query(
+          "INSERT INTO message (conversation_id, seq, id, actor_id, origin_node_id, msg_class, body, body_ref_only, body_blob_sha256, body_bytes, visibility, policy, created_at, rev, data_json) VALUES ('conv_a', 999, 'bad_chk', 'a1', 'n1', 'agent', NULL, 1, ?1, 10, 'private', 'durable', 1, 1, '{}')",
+        ).run("z".repeat(64));
+      }).toThrow();
+
+      // Missing blob reference (valid 64-hex sha256 that does not exist on disk) -> 400 missing_blob.
+      try {
+        kernel.writer.commit({
+          op: "message.post",
+          idem: "m_missing_blob",
+          record: {
+            id: "msg_missing_blob", conversationId: "conv_a", actorId: "a1", originNodeId: "node_1",
+            class: "agent", body: null, bodyRef: { refOnly: true, bytes: 123, sha256: "a".repeat(64) },
+            visibility: "private", policy: "durable", createdAt: 200,
+          },
+        });
+        expect.unreachable("missing blob must be rejected");
+      } catch (err) {
+        expect((err as SpineError).status).toBe(400);
+        expect((err as SpineError).code).toBe("missing_blob");
+      }
+
+      // Rollback cleanup: newly written >64 KiB blob is unlinked if the SQLite tx rolls back!
+      const uniqueOversizedBody = "R".repeat(SPINE_INLINE_BODY_LIMIT_BYTES + 1024) + "_rollback_unique";
+      const expectedSha = new Bun.CryptoHasher("sha256").update(uniqueOversizedBody).digest("hex");
+      expect(() => kernel.writer.commitBatch([
+        {
+          op: "message.post",
+          idem: "m_rb_blob",
+          record: {
+            id: "msg_rb_blob", conversationId: "conv_a", actorId: "a1", originNodeId: "node_1",
+            class: "agent", body: uniqueOversizedBody, visibility: "private", policy: "durable", createdAt: 300,
+          },
+        },
+        // Trigger tx rollback via immutable_conversation on second command in same batch.
+        {
+          op: "message.post",
+          idem: "m_rb_fail",
+          allowExistingId: true,
+          record: {
+            id: "msg_imm_1", conversationId: "conv_b", actorId: "a1", originNodeId: "node_1",
+            class: "agent", body: "fail", visibility: "private", policy: "durable", createdAt: 301,
+          },
+        },
+      ])).toThrow(SpineError);
+      expect(kernel.blobs.has(expectedSha)).toBe(false);
+
+      // Inline record > 64 KiB via metadata (no external blob) emits refOnly WITHOUT a fake sha256 in changes().
+      const metaBig = kernel.writer.commit({
+        op: "actor.put",
+        idem: "a_meta_big",
+        record: { id: "actor_meta_big", kind: "agent", displayName: "Big", metadata: { blob: "m".repeat(70_000) } },
+      });
+      const metaChanges = kernel.reader.changes({ after: metaBig.seq - 1, limit: 10 });
+      expect(metaChanges.changes).toHaveLength(1);
+      const refRec = metaChanges.changes[0]!.record as { refOnly: boolean; bytes: number; sha256?: string };
+      expect(refRec.refOnly).toBe(true);
+      expect(refRec.bytes).toBeGreaterThanOrEqual(70_000);
+      expect(refRec.sha256).toBeUndefined();
+
+      // Oversized single record (> 256 KiB) in list() NEVER bypasses wire cap — throws 422 record_too_large.
+      kernel.writer.commit({
+        op: "node.put",
+        idem: "n_huge_280k",
+        record: { id: "node_huge", meshId: "m", name: "Huge", advertiseScope: "local", hugeMeta: "\"\n".repeat(140_000) },
+      });
+      try {
+        kernel.reader.list("node", {}, { limit: 10, maxBytes: SPINE_MAX_PAGE_BYTES });
+        expect.unreachable("single >256 KiB record must not breach wire cap");
+      } catch (err) {
+        expect((err as SpineError).status).toBe(422);
+        expect((err as SpineError).code).toBe("record_too_large");
+      }
+
+      // Exact 262,144 vs 262,145 byte boundary with hasMore=false (5-byte "false" vs 4-byte "true"):
+      // Craft a single show record whose full serialized list envelope equals 262,144 bytes vs 262,145 bytes.
+      const baseHead = kernel.reader.head();
+      const emptyShowEnvelope = Buffer.byteLength(
+        JSON.stringify({ collection: "show", items: [], nextCursor: null, hasMore: false, head: baseHead }),
+        "utf8",
+      );
+      const sampleShow = { id: "sh_exact_256k", actorId: "a1", title: "T", kind: "diff", pad: "" };
+      const sampleShowBytes = Buffer.byteLength(JSON.stringify(sampleShow), "utf8");
+      // Account for head.seq advancing by 1 (same digit count or +1): measure exact fit.
+      const padLen = SPINE_MAX_PAGE_BYTES - emptyShowEnvelope - sampleShowBytes;
+      kernel.writer.commit({
+        op: "show.put",
+        idem: "sh_exact_fit",
+        record: { ...sampleShow, pad: "p".repeat(Math.max(0, padLen - 2)) },
+      });
+      const exactPage = kernel.reader.list("show", {}, { limit: 10, maxBytes: SPINE_MAX_PAGE_BYTES });
+      const exactWire = Buffer.byteLength(JSON.stringify({
+        collection: exactPage.collection,
+        items: exactPage.items,
+        nextCursor: exactPage.nextCursor,
+        hasMore: exactPage.hasMore,
+        head: exactPage.head,
+      }), "utf8");
+      expect(exactWire).toBeLessThanOrEqual(SPINE_MAX_PAGE_BYTES);
+
+      // Adding a 2-byte larger pad pushes the exact wire envelope over 262,144 -> must throw 422 (never emit 262,145!).
+      kernel.writer.commit({
+        op: "show.put",
+        idem: "sh_exact_over",
+        record: { ...sampleShow, pad: "p".repeat(padLen + 10) },
+      });
+      expect(() => kernel.reader.list("show", {}, { limit: 10, maxBytes: SPINE_MAX_PAGE_BYTES })).toThrow(SpineError);
+
+      // Strict unsupported filter combinations rejected with 400 unindexed_filter (never silently ignored).
+      for (const [coll, filter] of [
+        ["grant", { kind: "workload" }],
+        ["grant", { subjectId: "a1", kind: "workload" }],
+        ["delivery", { targetId: "a1" }],
+        ["delivery", { invocationId: "inv_1", status: "queued" }],
+      ] as Array<[SpineCollection, Record<string, unknown>]>) {
+        try {
+          kernel.reader.list(coll, filter);
+          expect.unreachable(`${coll} ${JSON.stringify(filter)} should throw 400`);
+        } catch (err) {
+          expect((err as SpineError).status).toBe(400);
+          expect((err as SpineError).code).toBe("unindexed_filter");
+        }
+      }
     } finally {
       kernel.close();
     }

@@ -126,27 +126,78 @@ function extractEndpointCapabilities(endpoint: AgentEndpoint): string[] {
   return [];
 }
 
+function projectExpectedActorFields(
+  actor: RuntimeActorIdentity | undefined,
+  agent: AgentDefinition | undefined,
+): Record<string, unknown> {
+  const id = (agent ?? actor)!.id;
+  const kind = (actor ?? agent)!.kind;
+  const displayName = (actor ?? agent)!.displayName;
+  const handle = actor?.handle ?? agent?.handle ?? null;
+  const createdAt = actor?.createdAt ?? (agent as (AgentDefinition & { createdAt?: number }) | undefined)?.createdAt ?? null;
+  return {
+    id,
+    kind,
+    displayName,
+    handle,
+    createdAt,
+    agentClass: agent?.agentClass ?? null,
+    authorityNodeId: agent?.authorityNodeId ?? null,
+    ownerId: agent?.ownerId ?? null,
+    homeNodeId: agent?.homeNodeId ?? null,
+    definitionId: agent?.definitionId ?? null,
+    capabilities: agent?.capabilities ?? null,
+    wakePolicy: agent?.wakePolicy ?? null,
+    advertiseScope: agent?.advertiseScope ?? null,
+    labels: actor?.labels ?? agent?.labels ?? null,
+    metadata: actor?.metadata ?? agent?.metadata ?? null,
+  };
+}
+
+function projectSpineActorFields(row: SpineRecordObject): Record<string, unknown> {
+  return {
+    id: row.id ?? null,
+    kind: row.kind ?? null,
+    displayName: row.displayName ?? null,
+    handle: row.handle ?? null,
+    createdAt: row.createdAt ?? null,
+    agentClass: row.agentClass ?? null,
+    authorityNodeId: row.authorityNodeId ?? null,
+    ownerId: row.ownerId ?? null,
+    homeNodeId: row.homeNodeId ?? null,
+    definitionId: row.definitionId ?? null,
+    capabilities: row.capabilities ?? null,
+    wakePolicy: row.wakePolicy ?? null,
+    advertiseScope: row.advertiseScope ?? null,
+    labels: row.labels ?? null,
+    metadata: row.metadata ?? null,
+  };
+}
+
 function buildUnifiedActorRecord(
   actor: RuntimeActorIdentity | undefined,
   agent: AgentDefinition | undefined,
 ): SpineActorRecord {
+  const projected = projectExpectedActorFields(actor, agent);
   const base: SpineActorRecord = {
-    id: (agent ?? actor)!.id,
-    kind: (actor ?? agent)!.kind,
-    displayName: (actor ?? agent)!.displayName,
+    id: projected.id as string,
+    kind: projected.kind as string,
+    displayName: projected.displayName as string,
+    ...(projected.handle !== null ? { handle: projected.handle as string } : {}),
+    ...(projected.createdAt !== null ? { createdAt: projected.createdAt as number } : {}),
+    ...(projected.agentClass !== null ? { agentClass: projected.agentClass as string } : {}),
+    ...(projected.authorityNodeId !== null ? { authorityNodeId: projected.authorityNodeId as string } : {}),
+    ...(projected.ownerId !== null ? { ownerId: projected.ownerId as string } : {}),
+    ...(projected.homeNodeId !== null ? { homeNodeId: projected.homeNodeId as string } : {}),
+    ...(projected.definitionId !== null ? { definitionId: projected.definitionId } : {}),
+    ...(projected.capabilities !== null ? { capabilities: projected.capabilities } : {}),
+    ...(projected.wakePolicy !== null ? { wakePolicy: projected.wakePolicy } : {}),
+    ...(projected.advertiseScope !== null ? { advertiseScope: projected.advertiseScope } : {}),
+    ...(projected.labels !== null ? { labels: projected.labels } : {}),
+    ...(projected.metadata !== null ? { metadata: projected.metadata } : {}),
     ...(actor ? { _legacyActor: actor } : {}),
     ...(agent ? { _legacyAgent: agent } : {}),
   };
-  if (actor?.handle ?? agent?.handle) base.handle = actor?.handle ?? agent?.handle;
-  if (actor?.createdAt ?? (agent as (AgentDefinition & { createdAt?: number }) | undefined)?.createdAt) {
-    base.createdAt = actor?.createdAt ?? (agent as { createdAt?: number }).createdAt;
-  }
-  if (agent) {
-    base.agentClass = agent.agentClass;
-    base.authorityNodeId = agent.authorityNodeId;
-    if (agent.ownerId) base.ownerId = agent.ownerId;
-    base.homeNodeId = agent.homeNodeId;
-  }
   return base;
 }
 
@@ -713,8 +764,8 @@ function normalizeSpineMember(record: SpineRecordObject): Record<string, unknown
 
 function normalizeSpineMessage(record: SpineRecordObject, reader: SpineReaderPool): Record<string, unknown> {
   const { seq: _s, bodyBytes: _bb, bodyRef, ...rest } = record;
-  if (bodyRef && typeof bodyRef === "object" && (bodyRef as SpineBlobRef).refOnly) {
-    const hydrated = reader.readBlob((bodyRef as SpineBlobRef).sha256);
+  if (bodyRef && typeof bodyRef === "object" && (bodyRef as SpineBlobRef).refOnly && (bodyRef as SpineBlobRef).sha256) {
+    const hydrated = reader.readBlob((bodyRef as SpineBlobRef).sha256!);
     return { ...rest, body: hydrated };
   }
   return rest;
@@ -832,24 +883,21 @@ export function verifyShadowEquivalence(
   );
   counts.nodes = compareCollection("nodes", legacyNodes, spineNodes, divergences, maxSamples, retained?.node);
 
-  // 2. Actors (unified actors + agents)
+  // 2. Actors (compare actual reader-visible projected Spine fields, never sidecar copies)
   const actorIds = new Set([
     ...Object.keys(legacyState.snapshot.actors),
     ...Object.keys(legacyState.snapshot.agents),
   ]);
   const legacyActors = new Map<string, unknown>();
   for (const id of actorIds) {
-    legacyActors.set(id, {
-      actor: legacyState.snapshot.actors[id] ?? null,
-      agent: legacyState.snapshot.agents[id] ?? null,
-    });
+    legacyActors.set(
+      id,
+      projectExpectedActorFields(legacyState.snapshot.actors[id], legacyState.snapshot.agents[id]),
+    );
   }
   const spineActors = new Map<string, unknown>();
   for (const row of drainAllPages(spineReader, "actor")) {
-    spineActors.set(row.id as string, {
-      actor: (row._legacyActor as RuntimeActorIdentity | undefined) ?? null,
-      agent: (row._legacyAgent as AgentDefinition | undefined) ?? null,
-    });
+    spineActors.set(row.id as string, projectSpineActorFields(row));
   }
   counts.actors = compareCollection("actors", legacyActors, spineActors, divergences, maxSamples, retained?.actor);
 

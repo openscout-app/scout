@@ -82,7 +82,7 @@ export type SpineHead = {
 export type SpineBlobRef = {
   refOnly: true;
   bytes: number;
-  sha256: string;
+  sha256?: string;
 };
 
 export type SpineRecordObject = Record<string, unknown>;
@@ -378,6 +378,10 @@ export type SpineErrorCode =
   | "cursor_compacted"
   | "stale_lease"
   | "immutable_record"
+  | "immutable_conversation"
+  | "idempotency_conflict"
+  | "missing_blob"
+  | "record_too_large"
   | "payload_too_large";
 
 export class SpineError extends Error {
