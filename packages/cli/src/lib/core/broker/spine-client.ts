@@ -1509,58 +1509,92 @@ export async function waitForSpineFlight(
   };
 
   const MAX_INVOCATION_FLIGHT_PAGES = 100;
+  const MAX_INVOCATION_SNAPSHOT_RETRIES = 5;
 
   const findLatestInvocationFlight = async (
     invId: string,
     signal: AbortSignal,
-    preferredTarget?: { flightId: string; generation: number } | null,
+    preferredTarget?: { sourceFlightId?: string; flightId: string; generation: number } | null,
   ): Promise<{
     flight: ScoutFlightRecord | null;
     generation: number;
     sawSuperseded: boolean;
     meta: { seq: number | null; store: string | null };
   }> => {
-    const allRawItems: unknown[] = [];
-    let before: string | undefined;
-    const seenCursors = new Set<string>();
-    let bestMeta: { seq: number | null; store: string | null } = { seq: null, store: null };
-    let exhausted = false;
+    let allRawItems: unknown[] = [];
+    let snapshotMeta: { seq: number | null; store: string | null } = { seq: null, store: null };
+    let snapshotConsistent = false;
 
-    for (let pageIndex = 0; pageIndex < MAX_INVOCATION_FLIGHT_PAGES; pageIndex += 1) {
-      const page = await client.list<Record<string, unknown>>(
-        "flight",
-        { filter: { invocationId: invId }, limit: 20, ...(before ? { before } : {}) },
-        { signal },
-      );
-      spineObserved = true;
-      if (
-        bestMeta.seq === null
-        || (page.meta.seq !== null && page.meta.seq >= bestMeta.seq)
-      ) {
-        bestMeta = page.meta;
+    for (let attempt = 0; attempt < MAX_INVOCATION_SNAPSHOT_RETRIES; attempt += 1) {
+      const pageItems: unknown[] = [];
+      let before: string | undefined;
+      const seenCursors = new Set<string>();
+      let firstMeta: { seq: number | null; store: string | null } | null = null;
+      let exhausted = false;
+      let drifted = false;
+
+      for (let pageIndex = 0; pageIndex < MAX_INVOCATION_FLIGHT_PAGES; pageIndex += 1) {
+        const page = await client.list<Record<string, unknown>>(
+          "flight",
+          { filter: { invocationId: invId }, limit: 20, ...(before ? { before } : {}) },
+          { signal },
+        );
+        spineObserved = true;
+        if (firstMeta === null) {
+          firstMeta = page.meta;
+        } else if (
+          (firstMeta.seq !== null && page.meta.seq !== null && page.meta.seq !== firstMeta.seq)
+          || (firstMeta.store !== null && page.meta.store !== null && page.meta.store !== firstMeta.store)
+        ) {
+          // Concurrent write or store change occurred between page 1 and page N —
+          // restart from page 1 so multi-page reconciliation operates on one consistent snapshot.
+          drifted = true;
+          break;
+        }
+        for (const item of page.items) {
+          pageItems.push(item);
+        }
+        if (!page.hasMore) {
+          exhausted = true;
+          break;
+        }
+        const nextCursor = typeof page.nextBefore === "string" ? page.nextBefore.trim() : "";
+        if (!nextCursor || nextCursor === before || seenCursors.has(nextCursor)) {
+          throw new SpineTransportError(
+            `Spine list("flight", { invocationId: "${invId}" }) returned hasMore=true with invalid or repeating cursor`,
+            { meta: page.meta, retryable: false },
+          );
+        }
+        seenCursors.add(nextCursor);
+        before = nextCursor;
       }
-      for (const item of page.items) {
-        allRawItems.push(item);
+
+      if (drifted) {
+        snapshotMeta = firstMeta ?? { seq: null, store: null };
+        continue;
       }
-      if (!page.hasMore) {
-        exhausted = true;
-        break;
-      }
-      const nextCursor = typeof page.nextBefore === "string" ? page.nextBefore.trim() : "";
-      if (!nextCursor || nextCursor === before || seenCursors.has(nextCursor)) {
+      if (!exhausted) {
         throw new SpineTransportError(
-          `Spine list("flight", { invocationId: "${invId}" }) returned hasMore=true with invalid or repeating cursor`,
-          { meta: page.meta, retryable: false },
+          `Spine list("flight", { invocationId: "${invId}" }) exceeded ${MAX_INVOCATION_FLIGHT_PAGES} pages`,
+          { meta: firstMeta ?? { seq: null, store: null }, retryable: false },
         );
       }
-      seenCursors.add(nextCursor);
-      before = nextCursor;
+      allRawItems = pageItems;
+      snapshotMeta = firstMeta ?? { seq: null, store: null };
+      snapshotConsistent = true;
+      break;
     }
-    if (!exhausted) {
-      throw new SpineTransportError(
-        `Spine list("flight", { invocationId: "${invId}" }) exceeded ${MAX_INVOCATION_FLIGHT_PAGES} pages`,
-        { meta: bestMeta, retryable: false },
-      );
+
+    if (!snapshotConsistent) {
+      // Bounded snapshot retries exhausted under continuous concurrent writes:
+      // do NOT settle a torn read and return the earlier `firstMeta` cursor so
+      // SSE/polling resumes without skipping intervening commits.
+      return {
+        flight: null,
+        generation: Math.max(observedGenerationFloor, trackedGeneration),
+        sawSuperseded: true,
+        meta: snapshotMeta,
+      };
     }
 
     // Pass 1: parse validated same-invocation records and advance the observed
@@ -1646,13 +1680,14 @@ export async function waitForSpineFlight(
       return cursorId;
     };
 
-    // Determine whether an explicit requested successor governs equal-generation selection.
+    // Authoritative list supersession mapping overrides any stale pre-list GET target!
+    const sourceId = preferredTarget?.sourceFlightId || currentFlightId;
     const explicitTarget =
-      preferredTarget
-      ?? awaitedReplacement
-      ?? (currentFlightId && supersededTargets.has(currentFlightId)
-        ? { flightId: supersededTargets.get(currentFlightId)!, generation: currentFloor }
-        : null);
+      (sourceId && supersededTargets.has(sourceId)
+        ? { flightId: supersededTargets.get(sourceId)!, generation: currentFloor }
+        : null)
+      ?? preferredTarget
+      ?? awaitedReplacement;
 
     const preferredIds = new Set<string>();
     let strictEqualGenTarget: { flightId: string; generation: number } | null = null;
@@ -1666,6 +1701,10 @@ export async function waitForSpineFlight(
         awaitedReplacement = strictEqualGenTarget;
         sawSuperseded = true;
       }
+    } else if (currentFlightId && !isFlightSupersededAt(currentFlightId, currentFloor)) {
+      // Prefer the already-adopted / requested flight at equal generation unless
+      // superseded so unrelated equal-gen flights with later timestamps cannot displace it.
+      preferredIds.add(currentFlightId);
     } else if (!currentFlightId && supersededTargets.size > 0) {
       // Pure invocation-ID wait with no explicit flight-ID successor: soft-prefer
       // forward supersession chain endpoints on equal-generation ties.
@@ -1699,7 +1738,7 @@ export async function waitForSpineFlight(
           flight: candidates[0]!.flight,
           generation: candidates[0]!.generation,
           sawSuperseded,
-          meta: bestMeta,
+          meta: snapshotMeta,
         };
       }
     }
@@ -1707,7 +1746,7 @@ export async function waitForSpineFlight(
       flight: null,
       generation: currentFloor,
       sawSuperseded,
-      meta: bestMeta,
+      meta: snapshotMeta,
     };
   };
 
@@ -1724,14 +1763,14 @@ export async function waitForSpineFlight(
     const replacementId = !exactFlight && !belowFloor ? supersededReplacementFlightId(candidate) : null;
 
     if (replacementId !== null) {
-      let targetForList: { flightId: string; generation: number } | null = null;
+      let targetForList: { sourceFlightId?: string; flightId: string; generation: number } | null = null;
       if (!hasTrackedFlight || candidate.id === currentFlightId || candidateGeneration > trackedGeneration) {
         recordObservedGeneration(candidateGeneration);
         recordFlightSupersededAt(candidate.id, candidateGeneration);
         if (!awaitedReplacement || candidateGeneration >= awaitedReplacement.generation) {
           awaitedReplacement = { flightId: replacementId, generation: candidateGeneration };
         }
-        targetForList = { flightId: replacementId, generation: candidateGeneration };
+        targetForList = { sourceFlightId: candidate.id, flightId: replacementId, generation: candidateGeneration };
         if (candidate.id === currentFlightId) {
           lastFlight = candidate;
         }
