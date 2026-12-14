@@ -25,6 +25,22 @@ const CURL_MENU = [
 // Fake stand-in value only. Never register a real credential here.
 const FAKE_KEY = "fake-test-credential-value-0042";
 
+const SUBAGENT_BASH_BANNER = [
+  "│ self needs approval for Bash",
+  "│",
+  "│ ● Bash(ssh -o BatchMode=yes -o ConnectTimeout=5 worker.example.org \"rm -rf /tmp/soak-check",
+  "│   && ps aux | grep -E 'demo|bun' | grep -v grep\")",
+  "│",
+  "│ ctrl+k approve · alt+j manage",
+  "",
+  ">",
+  "",
+  "● Agent(self: Wave 2 cleanup...) · Gemini 4 Neon   Reading file · 2m11s",
+  "● Agent(self: Linux VM memory soak...) · Gemini 4 Neon   Blocked · Bash · 23m9s",
+  "? for shortcuts                                         auto · Gemini 4 Neon · high · 4 subagent(s)",
+  "",
+].join("\n");
+
 afterEach(() => resetSecretRegistryForTests());
 
 describe("readAntigravityPermissionMenu", () => {
@@ -96,6 +112,109 @@ describe("readAntigravityPermissionMenu", () => {
     expect(readAntigravityPermissionMenu(CURL_MENU.replace("Run this command?", "Command line"), 45)).toBeNull();
     expect(readAntigravityPermissionMenu(CURL_MENU.replace(/esc to cancel.*\n/u, ""), 45)).toBeNull();
   });
+
+  test("reads a live subagent approval banner with wrapped body, border, status rows, and shortcuts footer", () => {
+    expect(readAntigravityPermissionMenu(SUBAGENT_BASH_BANNER, 45)).toEqual({
+      question: "self needs approval for Bash",
+      subject: "Bash(ssh -o BatchMode=yes -o ConnectTimeout=5 worker.example.org \"rm -rf /tmp/soak-check && ps aux | grep -E 'demo|bun' | grep -v grep\")",
+      options: [
+        { key: "ctrl+k", label: "Approve" },
+        { key: "alt+j", label: "Manage" },
+      ],
+      selected: "ctrl+k",
+    });
+  });
+
+  test("reads subagent banners with ASCII or omitted borders, bullet variants, and approve-only hints", () => {
+    const asciiBorder = [
+      "| research needs approval for Write",
+      "| • Write(/tmp/example-notes.md)",
+      "| ctrl+k approve",
+      "────────",
+      ">",
+      "? for shortcuts                                         auto · Gemini 4 Neon · high",
+    ].join("\n");
+    expect(readAntigravityPermissionMenu(asciiBorder, 20)).toEqual({
+      question: "research needs approval for Write",
+      subject: "Write(/tmp/example-notes.md)",
+      options: [{ key: "ctrl+k", label: "Approve" }],
+      selected: "ctrl+k",
+    });
+
+    const borderless = [
+      "research needs approval for WebFetch",
+      "",
+      "● WebFetch(https://example.com/status",
+      "| jq .ok)",
+      "",
+      "ctrl+k approve • alt+j manage",
+      ">",
+    ].join("\n");
+    expect(readAntigravityPermissionMenu(borderless, 20)).toEqual({
+      question: "research needs approval for WebFetch",
+      subject: "WebFetch(https://example.com/status | jq .ok)",
+      options: [
+        { key: "ctrl+k", label: "Approve" },
+        { key: "alt+j", label: "Manage" },
+      ],
+      selected: "ctrl+k",
+    });
+  });
+
+  test("redacts secrets in the subagent approval banner subject", () => {
+    registerSecretValue(FAKE_KEY, "test");
+    const secretBanner = SUBAGENT_BASH_BANNER.replace(
+      "/tmp/soak-check",
+      `/tmp/soak-check --token ${FAKE_KEY}`,
+    );
+    const menu = readAntigravityPermissionMenu(secretBanner, 45)!;
+    expect(menu).not.toBeNull();
+    expect(menu.subject).not.toContain(FAKE_KEY);
+    expect(menu.question).toBe("self needs approval for Bash");
+  });
+
+  test("returns null when a subagent banner is dismissed or scrolled above normal output", () => {
+    const dismissed = [
+      ">",
+      "",
+      "● Agent(self: Wave 2 cleanup...) · Gemini 4 Neon   Reading file · 2m11s",
+      "? for shortcuts                                         auto · Gemini 4 Neon · high · 1 subagent(s)",
+    ].join("\n");
+    expect(readAntigravityPermissionMenu(dismissed, 45)).toBeNull();
+
+    const scrolledAboveProse = [
+      "│ self needs approval for Bash",
+      "│",
+      "│ ● Bash(git status)",
+      "│",
+      "│ ctrl+k approve · alt+j manage",
+      "",
+      "● Ran (git status)",
+      "Working tree is clean.",
+      ">",
+      "? for shortcuts                                         auto · Gemini 4 Neon · high",
+    ].join("\n");
+    expect(readAntigravityPermissionMenu(scrolledAboveProse, 45)).toBeNull();
+
+    const scrolledAboveUserTurn = [
+      "│ self needs approval for Bash",
+      "│ ● Bash(git status)",
+      "│ ctrl+k approve · alt+j manage",
+      "> run the test suite next",
+      "? for shortcuts                                         auto · Gemini 4 Neon · high",
+    ].join("\n");
+    expect(readAntigravityPermissionMenu(scrolledAboveUserTurn, 45)).toBeNull();
+
+    // Header scrolled out of the visible viewport rows.
+    expect(readAntigravityPermissionMenu(SUBAGENT_BASH_BANNER, 8)).toBeNull();
+  });
+
+  test("prefers a live numbered menu over an older subagent banner higher up", () => {
+    const combined = `${SUBAGENT_BASH_BANNER}\n${CURL_MENU}`;
+    const menu = readAntigravityPermissionMenu(combined, 60);
+    expect(menu?.question).toBe("Run this command?");
+    expect(menu?.options[0]).toEqual({ key: "1", label: "Yes, run command" });
+  });
 });
 
 describe("sameAntigravityPermissionMenu", () => {
@@ -105,5 +224,32 @@ describe("sameAntigravityPermissionMenu", () => {
     expect(sameAntigravityPermissionMenu(a, moved)).toBe(true);
     const other = readAntigravityPermissionMenu(CURL_MENU.replaceAll("example.com", "example.org"), 45)!;
     expect(sameAntigravityPermissionMenu(a, other)).toBe(false);
+  });
+
+  test("treats identical subagent banners as the same menu even as status timers tick", () => {
+    const a = readAntigravityPermissionMenu(SUBAGENT_BASH_BANNER, 45)!;
+    const ticked = readAntigravityPermissionMenu(
+      SUBAGENT_BASH_BANNER.replace("2m11s", "2m18s").replace("23m9s", "23m16s"),
+      45,
+    )!;
+    expect(sameAntigravityPermissionMenu(a, ticked)).toBe(true);
+
+    const otherCmd = readAntigravityPermissionMenu(
+      SUBAGENT_BASH_BANNER.replace("/tmp/soak-check", "/tmp/other-check"),
+      45,
+    )!;
+    expect(sameAntigravityPermissionMenu(a, otherCmd)).toBe(false);
+
+    const otherTool = readAntigravityPermissionMenu(
+      SUBAGENT_BASH_BANNER.replace("self needs approval for Bash", "research needs approval for Write"),
+      45,
+    )!;
+    expect(sameAntigravityPermissionMenu(a, otherTool)).toBe(false);
+
+    const approveOnly = readAntigravityPermissionMenu(
+      SUBAGENT_BASH_BANNER.replace("ctrl+k approve · alt+j manage", "ctrl+k approve"),
+      45,
+    )!;
+    expect(sameAntigravityPermissionMenu(a, approveOnly)).toBe(false);
   });
 });

@@ -3,9 +3,10 @@
  *
  * Antigravity's PreToolUse hook carries no menu, so its options exist only where
  * Antigravity draws them. This reads that drawing as it is: the question, what it
- * asks about, and each numbered option with Antigravity's own label. Nothing here
- * builds, renames or guesses an option. Pressing an option's number picks it and
- * confirms it, so answering the menu is sending that one key.
+ * asks about, and each option with Antigravity's own key and label. Nothing here
+ * builds, renames or guesses an option.
+ *
+ * Main-agent prompts draw a numbered menu whose digit picks and confirms an option:
  *
  *   Requesting permission for:
  *      curl -sI https://example.com
@@ -16,19 +17,27 @@
  *     4. No, cancel
  *     ↑/↓ Navigate · tab Amend · ctrl+g edit/expand command
  *   esc to cancel                                     accept-edits · Gemini · high
+ *
+ * Subagent prompts draw an inline approval banner above the idle composer prompt:
+ *
+ *   │ self needs approval for Bash
+ *   │
+ *   │ ● Bash(git status)
+ *   │
+ *   │ ctrl+k approve · alt+j manage
  */
 
 import { redactSecrets } from "../../secret-redaction.js";
 
 export type AntigravityMenuOption = {
-  /** The key that picks this option: its number. */
+  /** The key or shortcut that picks this option (e.g. "1" or "ctrl+k"). */
   key: string;
   /** Antigravity's label, as drawn (wrapped lines joined). */
   label: string;
 };
 
 export type AntigravityPermissionMenu = {
-  /** Antigravity's question, e.g. "Run this command?". */
+  /** Antigravity's question, e.g. "Run this command?" or "self needs approval for Bash". */
   question: string;
   /** What it asks about (the command, path or tool), or null when the screen shows none. */
   subject: string | null;
@@ -39,18 +48,31 @@ export type AntigravityPermissionMenu = {
 
 const OPTION = /^([>❯›]\s*)?(\d{1,2})\.\s+(\S.*)$/u;
 const HEADER = "requesting permission for:";
+const SUBAGENT_HEADER = /^(\S.*?)\s+needs approval for\s+(\S.*)$/iu;
+const SUBAGENT_HINT = /^ctrl\+k\s+approve(?:\s*[·•|]\s*\S.*)?$/iu;
+const SUBAGENT_MANAGE = /\balt\+j\s+manage\b/iu;
+const SUBAGENT_TRAILER_DIVIDER = /^(?:[─━═╌┄└╰┘╯]+|[-_]{3,}|[│┃|])$/u;
+const SUBAGENT_TRAILER_PROMPT = /^[>❯›]$/u;
+const SUBAGENT_TRAILER_STATUS = /^[●•○◉◎◐◓◑◒⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]\s*Agent\(/u;
+const SUBAGENT_TRAILER_SHORTCUTS = /^\?\s+for shortcuts\b/iu;
+const MAX_BANNER_SCAN = 25;
 const MAX_SUBJECT = 2_000;
 const MAX_LABEL = 600;
 
 /**
  * The live menu in the visible part of a screen, or null when none is showing.
  * Only the last `rows` lines count: a copy of a menu in scrollback is not waiting.
- * The menu must end the screen (its navigation line, then "esc to cancel"), so an
- * old question left higher up the viewport never reads as live.
+ * A numbered menu must end the screen (its navigation line, then "esc to cancel"),
+ * and a subagent approval banner may only be followed by the live composer prompt,
+ * dividers, active subagent status rows, and the "? for shortcuts" status bar.
  */
 export function readAntigravityPermissionMenu(screen: string, rows: number): AntigravityPermissionMenu | null {
   if (!Number.isInteger(rows) || rows <= 0) return null;
   const lines = screen.replaceAll("\r", "").replace(/\n$/u, "").split("\n").slice(-rows).map((line) => line.trimEnd());
+  return readNumberedPermissionMenu(lines) ?? readSubagentApprovalBanner(lines);
+}
+
+function readNumberedPermissionMenu(lines: string[]): AntigravityPermissionMenu | null {
   const body = lines.map((line) => line.trim()).filter(Boolean);
   // The footer: navigation hints, then the "esc to cancel" line that carries the status.
   if (body.length < 4 || !/^esc to cancel\b/iu.test(body.at(-1)!) || !/\bNavigate\b/u.test(body.at(-2)!)) return null;
@@ -96,6 +118,81 @@ export function readAntigravityPermissionMenu(screen: string, rows: number): Ant
     subject: subject ? redactSecrets(subject).slice(0, MAX_SUBJECT) : null,
     options: options.map((option) => ({ key: option.key, label: redactSecrets(option.label).slice(0, MAX_LABEL) })),
     selected,
+  };
+}
+
+function isSubagentTrailerLine(trimmed: string): boolean {
+  return SUBAGENT_TRAILER_PROMPT.test(trimmed)
+    || SUBAGENT_TRAILER_DIVIDER.test(trimmed)
+    || SUBAGENT_TRAILER_STATUS.test(trimmed)
+    || SUBAGENT_TRAILER_SHORTCUTS.test(trimmed);
+}
+
+function stripCardBorder(line: string, borderKind: "unicode" | "pipe" | "none"): string {
+  if (borderKind === "unicode") return line.replace(/^\s*(?:[│┃]\s*)?/u, "").trim();
+  if (borderKind === "pipe") return line.replace(/^\s*(?:\|\s*)?/u, "").trim();
+  return line.trim();
+}
+
+function readSubagentApprovalBanner(lines: string[]): AntigravityPermissionMenu | null {
+  let hintIdx = -1;
+  let borderKind: "unicode" | "pipe" | "none" = "none";
+  let hintText = "";
+
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const raw = lines[i]!;
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+
+    const borderMatch = /^([│┃|])\s*(.*)$/u.exec(trimmed);
+    const candidateBorder: "unicode" | "pipe" | "none" = !borderMatch
+      ? "none"
+      : borderMatch[1] === "|"
+        ? "pipe"
+        : "unicode";
+    const candidateText = (borderMatch ? borderMatch[2]! : trimmed).trim();
+
+    if (SUBAGENT_HINT.test(candidateText)) {
+      hintIdx = i;
+      borderKind = candidateBorder;
+      hintText = candidateText;
+      break;
+    }
+    if (!isSubagentTrailerLine(trimmed)) return null;
+  }
+  if (hintIdx < 0) return null;
+
+  const minHeaderIdx = Math.max(0, hintIdx - MAX_BANNER_SCAN);
+  let headerIdx = -1;
+  let headerText = "";
+  for (let i = hintIdx - 1; i >= minHeaderIdx; i--) {
+    const text = stripCardBorder(lines[i]!, borderKind);
+    if (!text) continue;
+    if (SUBAGENT_HINT.test(text)) break;
+    if (SUBAGENT_HEADER.test(text)) {
+      headerIdx = i;
+      headerText = text;
+      break;
+    }
+  }
+  if (headerIdx < 0) return null;
+
+  const bodyLines = lines
+    .slice(headerIdx + 1, hintIdx)
+    .map((line) => stripCardBorder(line, borderKind))
+    .filter(Boolean);
+  const rawSubject = bodyLines.join(" ").replace(/^[●•]\s+/u, "").trim();
+
+  const options: AntigravityMenuOption[] = [{ key: "ctrl+k", label: "Approve" }];
+  if (SUBAGENT_MANAGE.test(hintText)) {
+    options.push({ key: "alt+j", label: "Manage" });
+  }
+
+  return {
+    question: redactSecrets(headerText).slice(0, MAX_LABEL),
+    subject: rawSubject ? redactSecrets(rawSubject).slice(0, MAX_SUBJECT) : null,
+    options,
+    selected: "ctrl+k",
   };
 }
 
