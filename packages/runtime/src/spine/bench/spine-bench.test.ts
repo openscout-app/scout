@@ -611,6 +611,7 @@ describe("Wave 0 spine torture fixture and gate:spine harness", () => {
             CREATE TABLE actor (id TEXT PRIMARY KEY, kind TEXT, display_name TEXT, handle TEXT, agent_class TEXT, wake_policy TEXT, home_node_id TEXT, authority_node_id TEXT, owner_id TEXT, created_at INTEGER, updated_at INTEGER, rev INTEGER);
             CREATE TABLE endpoint (id TEXT PRIMARY KEY, actor_id TEXT, node_id TEXT, harness TEXT, transport TEXT, state TEXT, session_id TEXT, cwd TEXT, capabilities_json TEXT, lease_until INTEGER, updated_at INTEGER, rev INTEGER);
             CREATE TABLE conversation (id TEXT PRIMARY KEY, kind TEXT, title TEXT, visibility TEXT, share_mode TEXT, authority_node_id TEXT, last_seq INTEGER, last_message_id TEXT, last_message_at INTEGER, message_count INTEGER, preview_text TEXT, created_at INTEGER, rev INTEGER);
+            CREATE TABLE member (conversation_id TEXT, actor_id TEXT, role TEXT, read_seq INTEGER, joined_at INTEGER, PRIMARY KEY (conversation_id, actor_id)) WITHOUT ROWID;
             CREATE TABLE message (conversation_id TEXT, seq INTEGER, id TEXT, actor_id TEXT, origin_node_id TEXT, class TEXT, body TEXT, body_bytes INTEGER, body_sha256 TEXT, body_ref_only INTEGER, reply_to_message_id TEXT, created_at INTEGER, rev INTEGER);
             CREATE TABLE flight (id TEXT PRIMARY KEY, invocation_id TEXT, generation INTEGER, requester_id TEXT, target_actor_id TEXT, state TEXT, next_move_owner TEXT, summary TEXT, started_at INTEGER, updated_at INTEGER, completed_at INTEGER, rev INTEGER);
             CREATE TABLE request_receipt (requester_id TEXT, operation TEXT, request_id TEXT, seq INTEGER, record_id TEXT, created_at INTEGER);
@@ -820,6 +821,7 @@ describe("Wave 0 spine torture fixture and gate:spine harness", () => {
             CREATE TABLE actor (id TEXT PRIMARY KEY, kind TEXT, display_name TEXT, handle TEXT, agent_class TEXT, wake_policy TEXT, home_node_id TEXT, authority_node_id TEXT, owner_id TEXT, created_at INTEGER, updated_at INTEGER, rev INTEGER);
             CREATE TABLE endpoint (id TEXT PRIMARY KEY, actor_id TEXT, node_id TEXT, harness TEXT, transport TEXT, state TEXT, session_id TEXT, cwd TEXT, capabilities_json TEXT, lease_until INTEGER, updated_at INTEGER, rev INTEGER);
             CREATE TABLE conversation (id TEXT PRIMARY KEY, kind TEXT, title TEXT, visibility TEXT, share_mode TEXT, authority_node_id TEXT, last_seq INTEGER, last_message_id TEXT, last_message_at INTEGER, message_count INTEGER, preview_text TEXT, created_at INTEGER, rev INTEGER);
+            CREATE TABLE member (conversation_id TEXT, actor_id TEXT, role TEXT, read_seq INTEGER, joined_at INTEGER, PRIMARY KEY (conversation_id, actor_id)) WITHOUT ROWID;
             CREATE TABLE message (conversation_id TEXT, seq INTEGER, id TEXT, actor_id TEXT, origin_node_id TEXT, class TEXT, body TEXT, body_bytes INTEGER, body_sha256 TEXT, body_ref_only INTEGER, reply_to_message_id TEXT, created_at INTEGER, rev INTEGER);
             CREATE TABLE flight (id TEXT PRIMARY KEY, invocation_id TEXT, generation INTEGER, requester_id TEXT, target_actor_id TEXT, state TEXT, next_move_owner TEXT, summary TEXT, started_at INTEGER, updated_at INTEGER, completed_at INTEGER, rev INTEGER);
             CREATE TABLE request_receipt (requester_id TEXT, operation TEXT, request_id TEXT, seq INTEGER, record_id TEXT, created_at INTEGER);
@@ -853,6 +855,52 @@ describe("Wave 0 spine torture fixture and gate:spine harness", () => {
               commitTs: 1,
             }),
           ).toThrow(RangeError);
+
+          // B6a: Fresh append against a legacy DB whose log head is 9223372036854775807 must throw RangeError
+          // on attempt 1 (never falling back to SQLite's random ROWID allocator!).
+          expect(() =>
+            leg.appendMessageImmediate({
+              requesterId: "a",
+              requestId: "req-fresh-1",
+              conversationId: "c-leg",
+              messageId: "msg-fresh-1",
+              actorId: "a",
+              originNodeId: "n",
+              messageClass: "agent",
+              body: "fresh",
+              createdAt: 2,
+              commitTs: 2,
+            }),
+          ).toThrow(RangeError);
+
+          // B6a: Fresh append when log head is already at MAX_SAFE_SEQ (9007199254740991) must throw RangeError!
+          legacyDb.exec(`DELETE FROM log; INSERT INTO log VALUES (${MAX_SAFE_SEQ}, 1, 'actor', 'a-max', 1, 'upsert', NULL);`);
+          expect(() =>
+            leg.appendMessageImmediate({
+              requesterId: "a",
+              requestId: "req-exhausted",
+              conversationId: "c-leg",
+              messageId: "msg-exhausted",
+              actorId: "a",
+              originNodeId: "n",
+              messageClass: "agent",
+              body: "exhausted",
+              createdAt: 3,
+              commitTs: 3,
+            }),
+          ).toThrow(RangeError);
+
+          // B6b: readChangesJson validates conversation.last_seq, member.read_seq, and request_receipt.seq on join!
+          legacyDb.exec("DELETE FROM log;");
+          legacyDb.exec("INSERT INTO member VALUES ('c-leg', 'a', 'member', 9223372036854775807, 1);");
+          legacyDb.exec("INSERT INTO log VALUES (1, 1, 'conversation', 'c-leg', 1, 'upsert', NULL);");
+          expect(() => leg.readChangesJson(0, 1)).toThrow(RangeError);
+
+          legacyDb.exec("DELETE FROM log; INSERT INTO log VALUES (1, 1, 'member', 'c-leg:a', 1, 'upsert', NULL);");
+          expect(() => leg.readChangesJson(0, 1)).toThrow(RangeError);
+
+          legacyDb.exec("DELETE FROM log; INSERT INTO log VALUES (1, 1, 'request_receipt', 'a:message.post:req-ovf', 1, 'upsert', NULL);");
+          expect(() => leg.readChangesJson(0, 1)).toThrow(RangeError);
         } finally {
           legacyDb.close();
         }

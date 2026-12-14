@@ -251,6 +251,10 @@ export function runSpineGate(options: RunSpineGateOptions = {}): SpineGateReport
       }
     });
 
+    // Pre-warm changes catch-up JIT path before recording histogram samples.
+    for (let w = 0; w < 3; w += 1) {
+      readerQueries.readChangesJson(0, 500);
+    }
     let changesCatchup500MaxBytes = 0;
     const changesCatchup500 = measureSync(readIterations, () => {
       const afterSeq = sampleRng.int(0, Math.max(0, manifest.finalSeq - 500));

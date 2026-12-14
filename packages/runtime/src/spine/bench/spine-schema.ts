@@ -454,6 +454,11 @@ export const SPINE_READ_SQL = {
   pointReadFlightById: `SELECT id, invocation_id, generation, requester_id, target_actor_id, state,
               next_move_owner, summary, started_at, updated_at, completed_at, rev
        FROM flight WHERE id = ?`,
+  pointReadConversationById: `SELECT id, kind, title, visibility, share_mode, authority_node_id,
+              last_seq, last_message_id, last_message_at, message_count, preview_text, created_at, rev
+       FROM conversation WHERE id = ?`,
+  pointReadMemberByKey: `SELECT conversation_id, actor_id, role, read_seq, joined_at
+       FROM member WHERE conversation_id = ? AND actor_id = ?`,
   threadLatestPage: `SELECT conversation_id, seq, id, actor_id, origin_node_id, class,
               body, body_bytes, body_sha256, body_ref_only, reply_to_message_id, created_at, rev
        FROM message
@@ -514,9 +519,12 @@ export const SPINE_READ_SQL = {
 export class SpineBenchQueries {
   private readonly blobDir?: string;
   private readonly headStmt;
+  private readonly headMaxSeqStmt;
   private readonly messageByIdStmt;
   private readonly actorByIdStmt;
   private readonly flightByIdStmt;
+  private readonly conversationByIdStmt;
+  private readonly memberByKeyStmt;
   private readonly threadLatestPageStmt;
   private readonly threadPageStmt;
   private readonly threadDeepCursorStmt;
@@ -525,7 +533,7 @@ export class SpineBenchQueries {
   private readonly activeEndpointsByActorStmt;
   private readonly receiptLookupStmt;
   private readonly logByIdemStmt;
-  private readonly insertLogStmt;
+  private readonly insertLogWithSeqStmt;
   private readonly insertMessageStmt;
   private readonly updateConversationHeadStmt;
   private readonly insertReceiptStmt;
@@ -540,10 +548,21 @@ export class SpineBenchQueries {
       node_id: string;
       seq: number;
     }>(SPINE_READ_SQL.head);
+    this.headMaxSeqStmt = db.query<{ seq: number }>(
+      `SELECT COALESCE((SELECT seq FROM log WHERE seq > 0 ORDER BY seq DESC LIMIT 1), 0) AS seq`,
+    );
 
     this.messageByIdStmt = db.query<SpineMessageRow>(SPINE_READ_SQL.pointReadMessageById);
     this.actorByIdStmt = db.query<Record<string, unknown>>(SPINE_READ_SQL.pointReadActorById);
     this.flightByIdStmt = db.query<Record<string, unknown>>(SPINE_READ_SQL.pointReadFlightById);
+    this.conversationByIdStmt = db.query<SpineConversationRow>(SPINE_READ_SQL.pointReadConversationById);
+    this.memberByKeyStmt = db.query<{
+      conversation_id: string;
+      actor_id: string;
+      role: string;
+      read_seq: number;
+      joined_at: number;
+    }>(SPINE_READ_SQL.pointReadMemberByKey);
     this.threadLatestPageStmt = db.query<SpineMessageRow>(SPINE_READ_SQL.threadLatestPage);
     this.threadPageStmt = db.query<SpineMessageRow>(SPINE_READ_SQL.threadKeysetPage);
     this.threadDeepCursorStmt = db.query<{ seq: number }>(SPINE_READ_SQL.threadDeepCursor);
@@ -553,8 +572,8 @@ export class SpineBenchQueries {
     this.receiptLookupStmt = db.query<{ seq: number; record_id: string }>(SPINE_READ_SQL.idempotencyRequestReceiptLookup);
     this.logByIdemStmt = db.query<{ seq: number; id: string }>(SPINE_READ_SQL.idempotencyLogIdemLookup);
 
-    this.insertLogStmt = db.query(
-      `INSERT INTO log (ts, coll, id, rev, op, idem) VALUES (?, ?, ?, ?, ?, ?)`,
+    this.insertLogWithSeqStmt = db.query(
+      `INSERT INTO log (seq, ts, coll, id, rev, op, idem) VALUES (?, ?, ?, ?, ?, ?, ?)`,
     );
 
     this.insertMessageStmt = db.query(
@@ -838,6 +857,37 @@ export class SpineBenchQueries {
           record = this.actorByIdStmt.get(row.id) ?? undefined;
         } else if (row.coll === "flight") {
           record = this.flightByIdStmt.get(row.id) ?? undefined;
+        } else if (row.coll === "conversation") {
+          const conv = this.conversationByIdStmt.get(row.id);
+          if (conv) {
+            assertSafeSeq("conversation.last_seq", conv.last_seq, true);
+            record = conv;
+          }
+        } else if (row.coll === "member") {
+          const sep = row.id.includes("\u0000") ? "\u0000" : ":";
+          const sepIdx = row.id.indexOf(sep);
+          if (sepIdx > 0) {
+            const convId = row.id.slice(0, sepIdx);
+            const actorId = row.id.slice(sepIdx + 1);
+            const mem = this.memberByKeyStmt.get(convId, actorId);
+            if (mem) {
+              assertSafeSeq("member.read_seq", mem.read_seq, true);
+              record = mem;
+            }
+          }
+        } else if (row.coll === "request_receipt") {
+          const sep = row.id.includes("\u0000") ? "\u0000" : ":";
+          const parts = row.id.split(sep);
+          if (parts.length >= 3) {
+            const requesterId = parts[0]!;
+            const operation = parts[1]!;
+            const requestId = parts.slice(2).join(sep);
+            const receipt = this.receiptLookupStmt.get(requesterId, operation, requestId);
+            if (receipt) {
+              assertSafeSeq("request_receipt.seq", receipt.seq, false);
+              record = receipt;
+            }
+          }
         }
       }
 
@@ -1006,15 +1056,22 @@ export class SpineBenchQueries {
         };
       }
 
-      const logResult = this.insertLogStmt.run(
+      const headSeq = this.headMaxSeqStmt.get()?.seq ?? 0;
+      assertSafeSeq("log.head", headSeq, true);
+      if (headSeq >= MAX_SAFE_SEQ) {
+        throw new RangeError(`log sequence exhausted at ${headSeq}`);
+      }
+      const seq = headSeq + 1;
+
+      this.insertLogWithSeqStmt.run(
+        seq,
         input.commitTs,
         "message",
         input.messageId,
         1,
         "upsert",
         idem,
-      ) as { lastInsertRowid: number | bigint };
-      const seq = assertSafeSeq("log.seq", Number(logResult.lastInsertRowid), false);
+      );
 
       this.insertMessageStmt.run(
         input.conversationId,
@@ -1100,6 +1157,16 @@ export class SpineBenchQueries {
         name: "point_read_flight_by_id",
         sql: SPINE_READ_SQL.pointReadFlightById,
         params: [sample.flightId],
+      },
+      {
+        name: "point_read_conversation_by_id",
+        sql: SPINE_READ_SQL.pointReadConversationById,
+        params: [sample.conversationId],
+      },
+      {
+        name: "point_read_member_by_key",
+        sql: SPINE_READ_SQL.pointReadMemberByKey,
+        params: [sample.conversationId, sample.actorId],
       },
       {
         name: "thread_latest_page_50",
