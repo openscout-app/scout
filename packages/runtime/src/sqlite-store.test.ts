@@ -784,6 +784,7 @@ describe("SQLiteControlPlaneStore", () => {
       expect(indexNames).toContain("idx_deliveries_created_at");
       expect(indexNames).toContain("idx_delivery_attempts_created_at");
       expect(indexNames).toContain("idx_durable_actions_kind_due_at_updated_at");
+      expect(indexNames).toContain("idx_collaboration_records_updated_at_id");
       expect(indexNames).toContain("idx_collaboration_records_kind_state_updated_at");
       expect(indexNames).toContain("idx_collaboration_records_parent_kind_state_updated_at");
       expect(indexNames).toContain("idx_collaboration_records_owner_kind_state_updated_at");
@@ -3481,6 +3482,129 @@ test("collaboration event keyset pagination in SQLite enumerates 505 events with
     } finally {
       dupStore.close();
     }
+  } finally {
+    store.close();
+  }
+});
+
+test("collaboration records support incremental updatedAt cursor pagination, updatedAfter filtering, and indexed query plans", () => {
+  const store = createStore();
+  try {
+    store.upsertNode({ id: "node", meshId: "mesh", name: "Test", advertiseScope: "local", registeredAt: 1 });
+    store.upsertActor({ id: "agent-1", kind: "agent", displayName: "Agent 1" });
+
+    // Seed records with ties on updatedAt across multiple timestamps.
+    const seeded: Array<[id: string, createdAt: number, updatedAt: number]> = [
+      ["rec-01", 10, 100],
+      ["rec-02", 20, 100],
+      ["rec-03", 30, 100],
+      ["rec-04", 40, 200],
+      ["rec-05", 50, 200],
+      ["rec-06", 60, 300],
+    ];
+    for (const [id, createdAt, updatedAt] of seeded) {
+      store.recordCollaborationRecord({
+        id,
+        kind: "work_item",
+        title: id,
+        createdById: "agent-1",
+        state: "open",
+        acceptanceState: "none",
+        createdAt,
+        updatedAt,
+      });
+    }
+
+    // 1. Keyset pagination in ascending (updatedAt, id) order across tie-breaks.
+    const seen: string[] = [];
+    let afterUpdatedAt: number | undefined;
+    let afterId: string | undefined;
+    while (true) {
+      const page = store.listCollaborationRecords({
+        orderByUpdatedAt: true,
+        ...(afterUpdatedAt !== undefined ? { afterUpdatedAt, afterId } : {}),
+        limit: 2,
+      });
+      seen.push(...page.map((r) => r.id));
+      if (page.length < 2) break;
+      const last = page[page.length - 1]!;
+      afterUpdatedAt = last.updatedAt;
+      afterId = last.id;
+    }
+    expect(seen).toEqual(["rec-01", "rec-02", "rec-03", "rec-04", "rec-05", "rec-06"]);
+
+    // 2. Mutating an older record advances its updatedAt and is picked up by the trailing cursor.
+    store.recordCollaborationRecord({
+      id: "rec-01",
+      kind: "work_item",
+      title: "rec-01 updated",
+      createdById: "agent-1",
+      state: "working",
+      acceptanceState: "none",
+      createdAt: 10,
+      updatedAt: 400,
+    });
+    expect(
+      store.listCollaborationRecords({
+        orderByUpdatedAt: true,
+        afterUpdatedAt: 300,
+        afterId: "rec-06",
+        limit: 10,
+      }).map((r) => [r.id, r.updatedAt]),
+    ).toEqual([["rec-01", 400]]);
+
+    // 3. Inclusive updatedAfter filter (default descending and ascending update order).
+    const descAfter200 = store.listCollaborationRecords({ updatedAfter: 200 });
+    expect(descAfter200.map((r) => r.updatedAt)).toEqual([400, 300, 200, 200]);
+    expect(descAfter200.slice(0, 2).map((r) => r.id)).toEqual(["rec-01", "rec-06"]);
+    expect(new Set(descAfter200.slice(2).map((r) => r.id))).toEqual(new Set(["rec-04", "rec-05"]));
+    expect(
+      store.listCollaborationRecords({ updatedAfter: 200, orderByUpdatedAt: true }).map((r) => r.id),
+    ).toEqual(["rec-04", "rec-05", "rec-06", "rec-01"]);
+    expect(
+      store.listCollaborationRecords({ updatedAfter: 200, orderByUpdatedAt: true, afterUpdatedAt: 200, afterId: "rec-04" }).map((r) => r.id),
+    ).toEqual(["rec-05", "rec-06", "rec-01"]);
+    expect(
+      store.listCollaborationRecords({ updatedAfter: 250, orderByUpdatedAt: true, afterUpdatedAt: 100, afterId: "rec-02" }).map((r) => r.id),
+    ).toEqual(["rec-06", "rec-01"]);
+    expect(store.listCollaborationRecords({ updatedAfter: 401 })).toEqual([]);
+    expect(store.listCollaborationRecords({ updatedAfter: 401, orderByUpdatedAt: true })).toEqual([]);
+
+    // 4. Invalid / conflicting cursors fail closed.
+    for (const bad of [
+      { orderByCreatedAt: true, orderByUpdatedAt: true },
+      { orderByUpdatedAt: true, afterCreatedAt: 10, afterId: "rec-01" },
+      { orderByCreatedAt: true, afterUpdatedAt: 100, afterId: "rec-01" },
+      { orderByUpdatedAt: true, afterCreatedAt: 10, afterUpdatedAt: 100, afterId: "rec-01" },
+      { afterUpdatedAt: 100, afterId: "rec-01" },
+      { orderByUpdatedAt: true, afterUpdatedAt: 100 },
+      { orderByUpdatedAt: true, afterId: "rec-01" },
+      { orderByUpdatedAt: true, afterUpdatedAt: 100.5, afterId: "rec-01" },
+      { orderByUpdatedAt: true, afterUpdatedAt: Number.NaN, afterId: "rec-01" },
+      { orderByUpdatedAt: true, afterUpdatedAt: 100, afterId: "   " },
+      { updatedAfter: 100.5 },
+      { updatedAfter: Number.POSITIVE_INFINITY },
+    ]) {
+      expect(() => store.listCollaborationRecords(bad)).toThrow();
+    }
+
+    // 5. EXPLAIN QUERY PLAN verifies index seek with zero table scan and zero temp B-tree.
+    const db = getWritableDb(store);
+    const keysetPlan = db.query(
+      "EXPLAIN QUERY PLAN SELECT * FROM collaboration_records WHERE (updated_at, id) > (?1, ?2) ORDER BY updated_at ASC, id ASC LIMIT ?3",
+    ).all(100, "rec-02", 200) as Array<{ detail: string }>;
+    const keysetDetails = keysetPlan.map((row) => row.detail).join("\n");
+    expect(keysetDetails).toContain("SEARCH collaboration_records USING INDEX idx_collaboration_records_updated_at_id");
+    expect(keysetDetails).not.toContain("SCAN collaboration_records");
+    expect(keysetDetails).not.toContain("TEMP B-TREE");
+
+    const sincePlan = db.query(
+      "EXPLAIN QUERY PLAN SELECT * FROM collaboration_records WHERE updated_at >= ?1 ORDER BY updated_at ASC, id ASC LIMIT ?2",
+    ).all(200, 200) as Array<{ detail: string }>;
+    const sinceDetails = sincePlan.map((row) => row.detail).join("\n");
+    expect(sinceDetails).toContain("SEARCH collaboration_records USING INDEX idx_collaboration_records_updated_at_id");
+    expect(sinceDetails).not.toContain("SCAN collaboration_records");
+    expect(sinceDetails).not.toContain("TEMP B-TREE");
   } finally {
     store.close();
   }

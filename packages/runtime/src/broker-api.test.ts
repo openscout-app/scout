@@ -670,6 +670,47 @@ test("collaboration history query forwards scope and a stable creation cursor", 
   expect(observed).toMatchObject({ kind: "question", state: "closed", conversationId: "room", includeThreads: true, orderByCreatedAt: true, afterCreatedAt: 123, afterId: "question-2", limit: 51 });
 });
 
+test("collaboration history query forwards update-order cursor and updatedAfter/updatedSince filters", async () => {
+  let observed: unknown;
+  registerActiveScoutBrokerService({ baseUrl: "http://history-updated.test", readCollaborationRecords: async (query: unknown) => { observed = query; return []; } } as unknown as ActiveScoutBrokerService);
+
+  const keyset = await maybeReadJsonFromActiveScoutBrokerService(
+    "http://history-updated.test",
+    "/v1/collaboration/records?orderByUpdatedAt=true&afterUpdatedAt=456&afterId=work-2&limit=250",
+  );
+  expect(keyset).toMatchObject({ handled: true });
+  expect(observed).toMatchObject({
+    orderByCreatedAt: false,
+    orderByUpdatedAt: true,
+    afterUpdatedAt: 456,
+    afterId: "work-2",
+    limit: 250,
+  });
+
+  const afterRes = await maybeReadJsonFromActiveScoutBrokerService(
+    "http://history-updated.test",
+    "/v1/collaboration/records?updatedAfter=789&orderByUpdatedAt=1",
+  );
+  expect(afterRes).toMatchObject({ handled: true });
+  expect(observed).toMatchObject({ orderByUpdatedAt: true, updatedAfter: 789 });
+
+  const sinceRes = await maybeReadJsonFromActiveScoutBrokerService(
+    "http://history-updated.test",
+    "/v1/collaboration/records?updatedSince=900",
+  );
+  expect(sinceRes).toMatchObject({ handled: true });
+  expect(observed).toMatchObject({ orderByUpdatedAt: false, updatedAfter: 900 });
+
+  for (const badPath of [
+    "/v1/collaboration/records?orderByCreatedAt=true&orderByUpdatedAt=true",
+    "/v1/collaboration/records?orderByUpdatedAt=true&afterUpdatedAt=12.5&afterId=work-2",
+    "/v1/collaboration/records?updatedAfter=abc",
+    "/v1/collaboration/records?updatedAfter=100&updatedSince=100",
+  ]) {
+    await expect(maybeReadJsonFromActiveScoutBrokerService("http://history-updated.test", badPath)).rejects.toThrow();
+  }
+});
+
 
 test("active-service shortcuts cannot bypass assistant registration or answer fencing", async () => {
   const claims = new BrokerAssistantClaims(["scoutbot"]); let writes = 0;

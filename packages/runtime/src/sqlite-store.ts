@@ -4547,13 +4547,43 @@ export class SQLiteControlPlaneStore {
     includeThreads?: boolean;
     orderByCreatedAt?: boolean;
     afterCreatedAt?: number;
+    orderByUpdatedAt?: boolean;
+    afterUpdatedAt?: number;
     afterId?: string;
+    updatedAfter?: number;
     limit?: number;
     kind?: CollaborationRecord["kind"];
     state?: string;
     ownerId?: string;
     nextMoveOwnerId?: string;
   } = {}): CollaborationRecord[] {
+    const isValidTs = (value: unknown): value is number => (
+      typeof value === "number" && Number.isSafeInteger(value)
+    );
+    if (options.orderByCreatedAt && options.orderByUpdatedAt) {
+      throw new Error("Collaboration record pagination cannot combine orderByCreatedAt=true and orderByUpdatedAt=true.");
+    }
+    if (options.afterCreatedAt != null && options.afterUpdatedAt != null) {
+      throw new Error("Collaboration record pagination cannot combine afterCreatedAt and afterUpdatedAt cursors.");
+    }
+    if (options.updatedAfter != null && !isValidTs(options.updatedAfter)) {
+      throw new Error("updatedAfter must be a valid integer timestamp.");
+    }
+    if (options.afterCreatedAt != null) {
+      if (!isValidTs(options.afterCreatedAt) || !options.orderByCreatedAt || !options.afterId?.trim()) {
+        throw new Error("A creation-order cursor requires orderByCreatedAt=true, a valid integer timestamp, and a record ID.");
+      }
+    } else if (options.afterUpdatedAt != null) {
+      if (!isValidTs(options.afterUpdatedAt) || !options.orderByUpdatedAt || !options.afterId?.trim()) {
+        throw new Error("An update-order cursor requires orderByUpdatedAt=true, a valid integer timestamp, and a record ID.");
+      }
+    } else if (options.afterId != null) {
+      if (options.orderByUpdatedAt) {
+        throw new Error("An update-order cursor requires orderByUpdatedAt=true, a valid integer timestamp, and a record ID.");
+      }
+      throw new Error("A creation-order cursor requires orderByCreatedAt=true, a valid integer timestamp, and a record ID.");
+    }
+
     const filters: string[] = [];
     const values: Array<string | number> = [];
 
@@ -4565,8 +4595,15 @@ export class SQLiteControlPlaneStore {
         : `conversation_id = ${slot}`);
     }
     if (options.afterCreatedAt != null) {
-      values.push(options.afterCreatedAt, options.afterId ?? "");
+      values.push(options.afterCreatedAt, options.afterId!);
       filters.push(`(created_at > ?${values.length - 1} OR (created_at = ?${values.length - 1} AND id > ?${values.length}))`);
+    }
+    if (options.afterUpdatedAt != null && (options.updatedAfter == null || options.afterUpdatedAt >= options.updatedAfter)) {
+      values.push(options.afterUpdatedAt, options.afterId!);
+      filters.push(`(updated_at, id) > (?${values.length - 1}, ?${values.length})`);
+    } else if (options.updatedAfter != null) {
+      values.push(options.updatedAfter);
+      filters.push(`updated_at >= ?${values.length}`);
     }
 
     if (options.kind) {
@@ -4587,10 +4624,15 @@ export class SQLiteControlPlaneStore {
     }
 
     const limit = options.limit ?? 200;
+    const orderBy = options.orderByCreatedAt
+      ? "ORDER BY created_at ASC, id ASC"
+      : options.orderByUpdatedAt
+        ? "ORDER BY updated_at ASC, id ASC"
+        : "ORDER BY updated_at DESC";
     const sql = [
       "SELECT * FROM collaboration_records",
       filters.length ? `WHERE ${filters.join(" AND ")}` : "",
-      options.orderByCreatedAt ? "ORDER BY created_at ASC, id ASC" : "ORDER BY updated_at DESC",
+      orderBy,
       `LIMIT ?${values.length + 1}`,
     ].filter(Boolean).join(" ");
     const rows = queryAll<CollaborationRecordRow, Array<string | number>>(this.readDb, sql, ...values, limit);

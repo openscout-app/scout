@@ -3796,3 +3796,170 @@ test("GET /v1/collaboration/events paginates 505 events across both cursors and 
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("GET /v1/collaboration/records paginates incrementally by updatedAt + id, filters via updatedAfter/updatedSince, and rejects invalid cursors with 400", async () => {
+  const { createBrokerCoreService } = await import("./broker-core-service.js");
+  const { createRuntimeRegistrySnapshot } = await import("./registry.js");
+  const dir = mkdtempSync(join(tmpdir(), "openscout-collab-records-http-"));
+  const sqliteStore = new SQLiteControlPlaneStore(join(dir, "control-plane.sqlite"));
+  try {
+    sqliteStore.upsertNode({ id: "node-test", meshId: "mesh-test", name: "Test", advertiseScope: "local", registeredAt: 1 });
+    sqliteStore.upsertActor({ id: "agent-1", kind: "agent", displayName: "Agent 1" });
+
+    // Seed 12 records with ties on updatedAt so pagination crosses both tied and advancing timestamps.
+    sqliteStore.runReplayTransaction(() => {
+      for (let i = 1; i <= 12; i += 1) {
+        const id = `rec-${String(i).padStart(2, "0")}`;
+        const updatedAt = 1_000 + Math.floor((i - 1) / 3) * 100;
+        sqliteStore.recordCollaborationRecord({
+          id,
+          kind: "work_item",
+          title: `Record ${id}`,
+          createdById: "agent-1",
+          state: "open",
+          acceptanceState: "none",
+          createdAt: 100 + i,
+          updatedAt,
+        });
+      }
+    });
+
+    const snapshot = createRuntimeRegistrySnapshot();
+    const coreService = createBrokerCoreService({
+      baseUrl: "http://127.0.0.1:43110",
+      nodeId: "node-test",
+      meshId: "mesh-test",
+      localNode: { id: "node-test", meshId: "mesh-test", name: "Test", advertiseScope: "local", registeredAt: 1 },
+      runtime: { peek: () => snapshot, snapshot: async () => snapshot },
+      projection: {
+        listMessages: async () => [],
+        listFlights: async () => [],
+        listActivityItems: async () => [],
+      },
+      journal: {
+        listCollaborationRecords: (options) => sqliteStore.listCollaborationRecords(options),
+        listCollaborationEvents: (options) => sqliteStore.listCollaborationEvents(options),
+        listDeliveries: () => [],
+        listDeliveryAttempts: () => [],
+        listScoutDispatches: () => [],
+      },
+      threadEvents: {
+        replay: async () => [],
+        snapshot: async (conversationId) => ({ conversationId, latestSeq: 0, messages: [], flights: [], collaborationRecords: [], collaborationEvents: [] }),
+        openWatch: async () => { throw new Error("unused"); },
+        renewWatch: async () => { throw new Error("unused"); },
+        closeWatch: async () => {},
+      },
+      isReconciledStaleFlightActivityItem: () => false,
+      executeCommand: async () => ({ ok: true }),
+    });
+
+    const harness = createHarness();
+    harness.deps.brokerService.readCollaborationRecords = coreService.readCollaborationRecords;
+
+    // 1. Keyset pagination in orderByUpdatedAt=true across tied updatedAt boundaries (page size 4).
+    const pagedIds: string[] = [];
+    let afterUpdatedAt: number | undefined;
+    let afterId: string | undefined;
+    while (true) {
+      const qs = new URLSearchParams({ orderByUpdatedAt: "true", limit: "4" });
+      if (afterUpdatedAt !== undefined && afterId !== undefined) {
+        qs.set("afterUpdatedAt", String(afterUpdatedAt));
+        qs.set("afterId", afterId);
+      }
+      const res = await requestRouter(harness, "GET", `/v1/collaboration/records?${qs.toString()}`);
+      expect(res.response.status).toBe(200);
+      const page = res.body as Array<{ id: string; updatedAt: number }>;
+      for (const item of page) pagedIds.push(item.id);
+      if (page.length < 4) break;
+      const last = page[page.length - 1]!;
+      afterUpdatedAt = last.updatedAt;
+      afterId = last.id;
+    }
+    expect(pagedIds).toEqual([
+      "rec-01", "rec-02", "rec-03",
+      "rec-04", "rec-05", "rec-06",
+      "rec-07", "rec-08", "rec-09",
+      "rec-10", "rec-11", "rec-12",
+    ]);
+
+    // 2. Trailing incremental poll returns 0 rows until a record changes, then returns only the changed record.
+    const idlePoll = await requestRouter(
+      harness,
+      "GET",
+      `/v1/collaboration/records?orderByUpdatedAt=true&afterUpdatedAt=${afterUpdatedAt}&afterId=${afterId}&limit=500`,
+    );
+    expect(idlePoll.response.status).toBe(200);
+    expect(idlePoll.body).toEqual([]);
+
+    sqliteStore.recordCollaborationRecord({
+      id: "rec-02",
+      kind: "work_item",
+      title: "Record rec-02 mutated",
+      createdById: "agent-1",
+      state: "working",
+      acceptanceState: "none",
+      createdAt: 102,
+      updatedAt: 2_000,
+    });
+    const deltaPoll = await requestRouter(
+      harness,
+      "GET",
+      `/v1/collaboration/records?orderByUpdatedAt=true&afterUpdatedAt=${afterUpdatedAt}&afterId=${afterId}&limit=500`,
+    );
+    expect(deltaPoll.response.status).toBe(200);
+    expect((deltaPoll.body as Array<{ id: string; updatedAt: number }>).map((r) => [r.id, r.updatedAt])).toEqual([
+      ["rec-02", 2_000],
+    ]);
+
+    // 3. Inclusive updatedAfter and updatedSince filters.
+    const afterRes = await requestRouter(harness, "GET", "/v1/collaboration/records?updatedAfter=1300&orderByUpdatedAt=true");
+    expect(afterRes.response.status).toBe(200);
+    expect((afterRes.body as Array<{ id: string }>).map((r) => r.id)).toEqual(["rec-10", "rec-11", "rec-12", "rec-02"]);
+
+    const sinceRes = await requestRouter(harness, "GET", "/v1/collaboration/records?updatedSince=1300&orderByUpdatedAt=1");
+    expect(sinceRes.response.status).toBe(200);
+    expect((sinceRes.body as Array<{ id: string }>).map((r) => r.id)).toEqual(["rec-10", "rec-11", "rec-12", "rec-02"]);
+
+    const emptyAfter = await requestRouter(harness, "GET", "/v1/collaboration/records?updatedAfter=2001");
+    expect(emptyAfter.response.status).toBe(200);
+    expect(emptyAfter.body).toEqual([]);
+
+    // 4. Invalid cursors and conflicting ordering fail closed with HTTP 400.
+    for (const badQuery of [
+      "orderByCreatedAt=true&orderByUpdatedAt=true",
+      "orderByCreatedAt=1&orderByUpdatedAt=1",
+      "orderByUpdatedAt=bad",
+      "orderByUpdatedAt=",
+      "orderByCreatedAt=bad",
+      "afterUpdatedAt=1000&afterId=rec-01",
+      "orderByUpdatedAt=0&afterUpdatedAt=1000&afterId=rec-01",
+      "orderByUpdatedAt=true&afterUpdatedAt=1000",
+      "orderByUpdatedAt=true&afterId=rec-01",
+      "orderByUpdatedAt=true&afterUpdatedAt=&afterId=rec-01",
+      "orderByUpdatedAt=true&afterUpdatedAt=abc&afterId=rec-01",
+      "orderByUpdatedAt=true&afterUpdatedAt=1000.5&afterId=rec-01",
+      "orderByUpdatedAt=true&afterUpdatedAt=1e3&afterId=rec-01",
+      "orderByUpdatedAt=true&afterUpdatedAt=0x10&afterId=rec-01",
+      "orderByUpdatedAt=true&afterUpdatedAt=9007199254740992&afterId=rec-01",
+      "orderByUpdatedAt=true&afterUpdatedAt=1000&afterId=",
+      "orderByUpdatedAt=true&afterUpdatedAt=1000&afterId=%20",
+      "orderByUpdatedAt=true&afterCreatedAt=100&afterUpdatedAt=1000&afterId=rec-01",
+      "orderByCreatedAt=true&afterUpdatedAt=1000&afterId=rec-01",
+      "orderByCreatedAt=true&afterCreatedAt=100.5&afterId=rec-01",
+      "updatedAfter=",
+      "updatedAfter=abc",
+      "updatedAfter=1000.5",
+      "updatedAfter=1e3",
+      "updatedAfter=9007199254740992",
+      "updatedSince=1000.5",
+      "updatedAfter=1000&updatedSince=1000",
+    ]) {
+      const bad = await requestRouter(harness, "GET", `/v1/collaboration/records?${badQuery}`);
+      expect({ badQuery, status: bad.response.status }).toEqual({ badQuery, status: 400 });
+    }
+  } finally {
+    sqliteStore.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

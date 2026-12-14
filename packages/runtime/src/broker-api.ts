@@ -196,7 +196,10 @@ export type ScoutBrokerCollaborationRecordQuery = {
   includeThreads?: boolean;
   orderByCreatedAt?: boolean;
   afterCreatedAt?: number;
+  orderByUpdatedAt?: boolean;
+  afterUpdatedAt?: number;
   afterId?: string;
+  updatedAfter?: number;
   kind?: string;
   state?: string;
   ownerId?: string;
@@ -216,6 +219,7 @@ export type ScoutBrokerCollaborationEventQuery = {
 
 const STRICT_CURSOR_NUMBER_PATTERN = /^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:e[+-]\d+)?$/;
 const STRICT_CURSOR_DECIMAL_PATTERN = /^-?(?:0|[1-9]\d*)\.\d+$/;
+const STRICT_CURSOR_INTEGER_PATTERN = /^(?:0|-?[1-9]\d*)$/;
 
 function normalizeDecimalLiteral(raw: string): string {
   const negative = raw.startsWith("-");
@@ -267,11 +271,89 @@ function parseStrictCursorTimestamp(raw: string | null): number | undefined {
   return Number.NaN;
 }
 
-function parseStrictOrderByCreatedAt(raw: string | null): boolean {
+function parseStrictIntegerCursorTimestamp(raw: string | null): number | undefined {
+  if (raw === null) return undefined;
+  if (!STRICT_CURSOR_INTEGER_PATTERN.test(raw)) return Number.NaN;
+  const parsed = Number(raw);
+  if (!Number.isSafeInteger(parsed)) return Number.NaN;
+  return parsed === 0 ? 0 : parsed;
+}
+
+function parseStrictBooleanQueryParam(name: string, raw: string | null): boolean {
   if (raw === null) return false;
   if (raw === "true" || raw === "1") return true;
   if (raw === "false" || raw === "0") return false;
-  throw new Error(`Invalid orderByCreatedAt value "${raw}". Expected true, false, 1, or 0.`);
+  throw new Error(`Invalid ${name} value "${raw}". Expected true, false, 1, or 0.`);
+}
+
+function parseStrictOrderByCreatedAt(raw: string | null): boolean {
+  return parseStrictBooleanQueryParam("orderByCreatedAt", raw);
+}
+
+export function isValidCollaborationRecordCursorTimestamp(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value);
+}
+
+export function assertValidCollaborationRecordCursor(query: {
+  orderByCreatedAt?: boolean;
+  afterCreatedAt?: number;
+  orderByUpdatedAt?: boolean;
+  afterUpdatedAt?: number;
+  afterId?: string;
+  updatedAfter?: number;
+}): void {
+  if (query.orderByCreatedAt && query.orderByUpdatedAt) {
+    throw new Error("Collaboration record pagination cannot combine orderByCreatedAt=true and orderByUpdatedAt=true.");
+  }
+  if (query.afterCreatedAt != null && query.afterUpdatedAt != null) {
+    throw new Error("Collaboration record pagination cannot combine afterCreatedAt and afterUpdatedAt cursors.");
+  }
+  if (query.updatedAfter != null && !isValidCollaborationRecordCursorTimestamp(query.updatedAfter)) {
+    throw new Error("updatedAfter must be a valid integer timestamp.");
+  }
+  if (query.afterCreatedAt != null) {
+    if (!isValidCollaborationRecordCursorTimestamp(query.afterCreatedAt) || !query.orderByCreatedAt || !query.afterId?.trim()) {
+      throw new Error("A creation-order cursor requires orderByCreatedAt=true, a valid integer timestamp, and a record ID.");
+    }
+    return;
+  }
+  if (query.afterUpdatedAt != null) {
+    if (!isValidCollaborationRecordCursorTimestamp(query.afterUpdatedAt) || !query.orderByUpdatedAt || !query.afterId?.trim()) {
+      throw new Error("An update-order cursor requires orderByUpdatedAt=true, a valid integer timestamp, and a record ID.");
+    }
+    return;
+  }
+  if (query.afterId != null) {
+    if (query.orderByUpdatedAt) {
+      throw new Error("An update-order cursor requires orderByUpdatedAt=true, a valid integer timestamp, and a record ID.");
+    }
+    throw new Error("A creation-order cursor requires orderByCreatedAt=true, a valid integer timestamp, and a record ID.");
+  }
+}
+
+export function parseCollaborationRecordCursorParams(
+  searchParams: URLSearchParams,
+): Pick<
+  ScoutBrokerCollaborationRecordQuery,
+  "orderByCreatedAt" | "afterCreatedAt" | "orderByUpdatedAt" | "afterUpdatedAt" | "afterId" | "updatedAfter"
+> {
+  const hasUpdatedAfter = searchParams.has("updatedAfter");
+  const hasUpdatedSince = searchParams.has("updatedSince");
+  if (hasUpdatedAfter && hasUpdatedSince) {
+    throw new Error("Collaboration record query cannot combine updatedAfter and updatedSince.");
+  }
+  return {
+    orderByCreatedAt: parseStrictBooleanQueryParam("orderByCreatedAt", searchParams.get("orderByCreatedAt")),
+    afterCreatedAt: parseStrictIntegerCursorTimestamp(searchParams.get("afterCreatedAt")),
+    orderByUpdatedAt: parseStrictBooleanQueryParam("orderByUpdatedAt", searchParams.get("orderByUpdatedAt")),
+    afterUpdatedAt: parseStrictIntegerCursorTimestamp(searchParams.get("afterUpdatedAt")),
+    afterId: searchParams.has("afterId") ? (searchParams.get("afterId") ?? "") : undefined,
+    updatedAfter: hasUpdatedAfter
+      ? parseStrictIntegerCursorTimestamp(searchParams.get("updatedAfter"))
+      : hasUpdatedSince
+        ? parseStrictIntegerCursorTimestamp(searchParams.get("updatedSince"))
+        : undefined,
+  };
 }
 
 export function isValidCollaborationEventCursorTimestamp(value: unknown): value is number {
@@ -1492,12 +1574,12 @@ export async function maybeReadJsonFromActiveScoutBrokerService<T>(
     if (!service.readCollaborationRecords) {
       return unhandled();
     }
+    const cursor = parseCollaborationRecordCursorParams(url.searchParams);
+    assertValidCollaborationRecordCursor(cursor);
     return handled(await service.readCollaborationRecords({
       conversationId: trimOrUndefined(url.searchParams.get("conversationId")),
       includeThreads: url.searchParams.get("includeThreads") === "true",
-      orderByCreatedAt: url.searchParams.get("orderByCreatedAt") === "true",
-      afterCreatedAt: url.searchParams.has("afterCreatedAt") ? Number(url.searchParams.get("afterCreatedAt")) : undefined,
-      afterId: trimOrUndefined(url.searchParams.get("afterId")),
+      ...cursor,
       kind: trimOrUndefined(url.searchParams.get("kind")),
       state: trimOrUndefined(url.searchParams.get("state")),
       ownerId: trimOrUndefined(url.searchParams.get("ownerId")),

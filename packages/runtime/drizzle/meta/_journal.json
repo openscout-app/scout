@@ -274,6 +274,13 @@
       "when": 1797200000000,
       "tag": "0039_drop_context_blocks_and_packs",
       "breakpoints": true
+    },
+    {
+      "idx": 39,
+      "version": "6",
+      "when": 1797300000000,
+      "tag": "0040_collaboration_records_updated_at_id",
+      "breakpoints": true
     }
   ]
 }
