@@ -740,17 +740,30 @@ describe("Wave 2c CLI & MCP Spine cutover", () => {
     ]);
     process.env.OPENSCOUT_SPINE_MODE = "primary";
 
+    // Exact-flight wait returns already-terminal flight in 1 point GET (0 list, 0 SSE, 0 /v1/snapshot).
+    live.seenPaths.length = 0;
+    const exactCompleted = await waitForScoutFlight(live.baseUrl, "flt-done", {
+      exactFlight: true,
+      timeoutSeconds: 2,
+    });
+    expect(exactCompleted.state).toBe("completed");
+    expect(exactCompleted.output).toBe("already finished");
+    expect(live.seenPaths).toEqual(["GET /v1/flight/flt-done"]);
+    expect(live.seenPaths.some((p) => p.includes("/changes/stream") || p.includes("/snapshot"))).toBe(false);
+
+    // Non-exact wait reconciles against newer invocation peers via 1 list (still 0 SSE, 0 /v1/snapshot).
     live.seenPaths.length = 0;
     const completed = await waitForScoutFlight(live.baseUrl, "flt-done", { timeoutSeconds: 2 });
     expect(completed.state).toBe("completed");
     expect(completed.output).toBe("already finished");
-    expect(live.seenPaths).toEqual(["GET /v1/flight/flt-done"]);
+    expect(live.seenPaths.filter((p) => p === "GET /v1/flight/flt-done").length).toBe(1);
+    expect(live.seenPaths.filter((p) => p.startsWith("GET /v1/flight?")).length).toBe(1);
     expect(live.seenPaths.some((p) => p.includes("/changes/stream") || p.includes("/snapshot"))).toBe(false);
 
     live.seenPaths.length = 0;
     let failureErr: unknown;
     try {
-      await waitForScoutFlight(live.baseUrl, "flt-fail", { timeoutSeconds: 2 });
+      await waitForScoutFlight(live.baseUrl, "flt-fail", { exactFlight: true, timeoutSeconds: 2 });
     } catch (err) {
       failureErr = err;
     }
@@ -3546,6 +3559,404 @@ describe("Wave 2c CLI & MCP Spine cutover", () => {
         expect((err as SpineTransportError).status).toBe(404);
         expect(legacyCalls).toEqual([]);
         expect(live.seenPaths.some((p) => p.includes("/v1/flights/") || p.includes("/v1/snapshot"))).toBe(false);
+      }
+    }
+  });
+
+  test("R10-B1 regression: unresolved supersession persists observed generation floor so subsequent lower-generation completions are ignored", async () => {
+    isolateOpenScoutEnv();
+
+    for (const mode of ["primary", "shadow"] as const) {
+      for (const useStream of [true, false]) {
+        const prefix = mode === "primary" ? "/v1" : "/spine/v1";
+
+        // Reproduction A: initial unresolved gen 2 superseded by absent flight-home -> same-ID gen 1 STALE ignored -> gen 2 completion resolves.
+        {
+          const nodeId = `node_r10b1_a_${mode}_${useStream ? "sse" : "poll"}`;
+          let initialListSeen = false;
+          const timers: ReturnType<typeof setTimeout>[] = [];
+          const live = startLiveSpineServer({
+            nodeId,
+            mountMode: mode,
+            extraHandler: (_req, url) => {
+              if (!initialListSeen && url.pathname === `${prefix}/flight` && url.searchParams.get("invocationId") === "inv-task") {
+                initialListSeen = true;
+                // After initial unresolved supersession reconciliation finishes, commit stale same-ID gen 1 completion, then authoritative gen 2 completion!
+                timers.push(setTimeout(() => {
+                  live.kernel.writer.commit({
+                    op: "flight.put",
+                    idem: `r10b1:a:${mode}:${useStream}:g1stale`,
+                    record: {
+                      id: "flight-local",
+                      invocationId: "inv-task",
+                      generation: 1,
+                      requesterId: "operator",
+                      targetActorId: "agent-local",
+                      targetAgentId: "agent-local",
+                      state: "completed",
+                      output: "STALE",
+                      completedAt: 1_710_000_000_250,
+                    },
+                  });
+                }, 25));
+                timers.push(setTimeout(() => {
+                  live.kernel.writer.commit({
+                    op: "flight.put",
+                    idem: `r10b1:a:${mode}:${useStream}:home_g2done`,
+                    record: {
+                      id: "flight-home",
+                      invocationId: "inv-task",
+                      generation: 2,
+                      requesterId: "operator",
+                      targetActorId: "agent-home",
+                      targetAgentId: "agent-home",
+                      state: "completed",
+                      output: "DONE2",
+                      completedAt: 1_710_000_000_300,
+                    },
+                  });
+                }, 80));
+              }
+              return null;
+            },
+          });
+
+          live.kernel.writer.commit({
+            op: "flight.put",
+            idem: `r10b1:a:${mode}:${useStream}:local_g2sup`,
+            record: {
+              id: "flight-local",
+              invocationId: "inv-task",
+              generation: 2,
+              requesterId: "operator",
+              targetActorId: "agent-local",
+              targetAgentId: "agent-local",
+              state: "running",
+              startedAt: 1_710_000_000_100,
+              metadata: {
+                supersededByFlightId: "flight-home",
+              },
+            },
+          });
+
+          process.env.OPENSCOUT_SPINE_MODE = mode;
+          live.seenPaths.length = 0;
+
+          const updates: string[] = [];
+          let result;
+          try {
+            result = await waitForScoutFlight(live.baseUrl, "flight-local", {
+              useStream,
+              timeoutSeconds: 2,
+              pollIntervalMs: 20,
+              onUpdate: (f) => updates.push(`${f.id}:${f.state}:${f.output ?? ""}`),
+            });
+          } finally {
+            for (const t of timers) clearTimeout(t);
+          }
+
+          expect(initialListSeen).toBe(true);
+          expect(result.id).toBe("flight-home");
+          expect(result.state).toBe("completed");
+          expect(result.output).toBe("DONE2");
+          expect(updates.some((u) => u.includes("STALE"))).toBe(false);
+          expect(live.seenPaths.some((p) => p.includes("/v1/snapshot"))).toBe(false);
+        }
+
+        // Reproduction B: adopt gen 2 running -> unresolved gen 3 superseded by absent flight-home -> same-ID gen 2 STALE ignored -> gen 3 completion resolves.
+        {
+          const nodeId = `node_r10b1_b_${mode}_${useStream ? "sse" : "poll"}`;
+          let gen3Committed = false;
+          let gen3ListSeen = false;
+          const timers: ReturnType<typeof setTimeout>[] = [];
+          const live = startLiveSpineServer({
+            nodeId,
+            mountMode: mode,
+            extraHandler: (_req, url) => {
+              if (
+                gen3Committed
+                && !gen3ListSeen
+                && url.pathname === `${prefix}/flight`
+                && url.searchParams.get("invocationId") === "inv-task"
+              ) {
+                gen3ListSeen = true;
+                timers.push(setTimeout(() => {
+                  live.kernel.writer.commit({
+                    op: "flight.put",
+                    idem: `r10b1:b:${mode}:${useStream}:g2stale`,
+                    record: {
+                      id: "flight-local",
+                      invocationId: "inv-task",
+                      generation: 2,
+                      requesterId: "operator",
+                      targetActorId: "agent-local",
+                      targetAgentId: "agent-local",
+                      state: "completed",
+                      output: "STALE",
+                      completedAt: 1_710_000_000_350,
+                    },
+                  });
+                }, 25));
+                timers.push(setTimeout(() => {
+                  live.kernel.writer.commit({
+                    op: "flight.put",
+                    idem: `r10b1:b:${mode}:${useStream}:home_g3done`,
+                    record: {
+                      id: "flight-home",
+                      invocationId: "inv-task",
+                      generation: 3,
+                      requesterId: "operator",
+                      targetActorId: "agent-home",
+                      targetAgentId: "agent-home",
+                      state: "completed",
+                      output: "DONE3",
+                      completedAt: 1_710_000_000_400,
+                    },
+                  });
+                }, 80));
+              }
+              return null;
+            },
+          });
+
+          live.kernel.writer.commit({
+            op: "flight.put",
+            idem: `r10b1:b:${mode}:${useStream}:local_g2run`,
+            record: {
+              id: "flight-local",
+              invocationId: "inv-task",
+              generation: 2,
+              requesterId: "operator",
+              targetActorId: "agent-local",
+              targetAgentId: "agent-local",
+              state: "running",
+              startedAt: 1_710_000_000_100,
+            },
+          });
+
+          process.env.OPENSCOUT_SPINE_MODE = mode;
+          live.seenPaths.length = 0;
+
+          const updates: string[] = [];
+          const waitPromise = waitForScoutFlight(live.baseUrl, "flight-local", {
+            useStream,
+            timeoutSeconds: 2,
+            pollIntervalMs: 20,
+            onUpdate: (f) => updates.push(`${f.id}:${f.state}:${f.output ?? ""}`),
+          });
+
+          timers.push(setTimeout(() => {
+            gen3Committed = true;
+            live.kernel.writer.commit({
+              op: "flight.put",
+              idem: `r10b1:b:${mode}:${useStream}:local_g3sup`,
+              record: {
+                id: "flight-local",
+                invocationId: "inv-task",
+                generation: 3,
+                requesterId: "operator",
+                targetActorId: "agent-local",
+                targetAgentId: "agent-local",
+                state: "running",
+                startedAt: 1_710_000_000_200,
+                metadata: {
+                  supersededByFlightId: "flight-home",
+                },
+              },
+            });
+          }, 30));
+
+          let result;
+          try {
+            result = await waitPromise;
+          } finally {
+            for (const t of timers) clearTimeout(t);
+          }
+
+          expect(gen3ListSeen).toBe(true);
+          expect(result.id).toBe("flight-home");
+          expect(result.state).toBe("completed");
+          expect(result.output).toBe("DONE3");
+          expect(updates.some((u) => u.includes("STALE"))).toBe(false);
+          expect(live.seenPaths.some((p) => p.includes("/v1/snapshot"))).toBe(false);
+        }
+      }
+    }
+  });
+
+  test("R10-B2 regression: non-exact wait reconciles terminal point GET against already-committed newer peer (completed or running), while exactFlight stays on original", async () => {
+    isolateOpenScoutEnv();
+
+    for (const mode of ["primary", "shadow"] as const) {
+      for (const useStream of [true, false]) {
+        const prefix = mode === "primary" ? "/v1" : "/spine/v1";
+
+        // Case 1: Pre-committed terminal flight-local (gen 1, STALE) + terminal flight-home (gen 2, DONE2).
+        {
+          const nodeId = `node_r10b2_term_${mode}_${useStream ? "sse" : "poll"}`;
+          const live = startLiveSpineServer({ nodeId, mountMode: mode });
+          live.kernel.writer.commitBatch([
+            {
+              op: "flight.put",
+              idem: `r10b2:term:${mode}:${useStream}:local`,
+              record: {
+                id: "flight-local",
+                invocationId: "inv-task",
+                generation: 1,
+                requesterId: "operator",
+                targetActorId: "agent-local",
+                targetAgentId: "agent-local",
+                state: "completed",
+                output: "STALE",
+                completedAt: 1_710_000_000_100,
+              },
+            },
+            {
+              op: "flight.put",
+              idem: `r10b2:term:${mode}:${useStream}:home`,
+              record: {
+                id: "flight-home",
+                invocationId: "inv-task",
+                generation: 2,
+                requesterId: "operator",
+                targetActorId: "agent-home",
+                targetAgentId: "agent-home",
+                state: "completed",
+                output: "DONE2",
+                completedAt: 1_710_000_000_200,
+              },
+            },
+          ]);
+
+          process.env.OPENSCOUT_SPINE_MODE = mode;
+
+          // 1a. Non-exact flight-ID wait MUST resolve DONE2 with 0 STALE updates, 0 SSE, 0 /v1/snapshot!
+          live.seenPaths.length = 0;
+          const nonExactUpdates: string[] = [];
+          const nonExactHandoffs: string[] = [];
+          const nonExactRes = await waitForScoutFlight(live.baseUrl, "flight-local", {
+            useStream,
+            timeoutSeconds: 2,
+            pollIntervalMs: 20,
+            onHandoff: (ev) => nonExactHandoffs.push(`${ev.fromFlightId}->${ev.toFlightId}`),
+            onUpdate: (f) => nonExactUpdates.push(`${f.id}:${f.output ?? ""}`),
+          });
+          expect(nonExactRes.id).toBe("flight-home");
+          expect(nonExactRes.output).toBe("DONE2");
+          expect(nonExactHandoffs).toEqual(["flight-local->flight-home"]);
+          expect(nonExactUpdates.some((u) => u.includes("STALE"))).toBe(false);
+          expect(live.seenPaths.filter((p) => p.startsWith(`GET ${prefix}/flight?`)).length).toBe(1);
+          expect(live.seenPaths.some((p) => p.includes("/changes/stream") || p.includes("/v1/snapshot"))).toBe(false);
+
+          // 1b. Invocation-ID wait agrees on DONE2!
+          live.seenPaths.length = 0;
+          const invUpdates: string[] = [];
+          const invRes = await waitForScoutFlight(live.baseUrl, "inv-task", {
+            useStream,
+            timeoutSeconds: 2,
+            pollIntervalMs: 20,
+            onUpdate: (f) => invUpdates.push(`${f.id}:${f.output ?? ""}`),
+          });
+          expect(invRes.id).toBe("flight-home");
+          expect(invRes.output).toBe("DONE2");
+          expect(invUpdates.some((u) => u.includes("STALE"))).toBe(false);
+          expect(live.seenPaths.some((p) => p.includes("/changes/stream") || p.includes("/v1/snapshot"))).toBe(false);
+
+          // 1c. Explicit exactFlight: true returns STALE in 1 GET with list=0, 0 SSE, 0 /v1/snapshot!
+          live.seenPaths.length = 0;
+          const exactRes = await waitForScoutFlight(live.baseUrl, "flight-local", {
+            exactFlight: true,
+            useStream,
+            timeoutSeconds: 2,
+            pollIntervalMs: 20,
+          });
+          expect(exactRes.id).toBe("flight-local");
+          expect(exactRes.output).toBe("STALE");
+          expect(live.seenPaths).toEqual([`GET ${prefix}/flight/flight-local`]);
+        }
+
+        // Case 2: Pre-committed terminal flight-local (gen 1, STALE) + RUNNING flight-home (gen 2) -> non-exact adopts gen 2 and waits for DONE2!
+        {
+          const nodeId = `node_r10b2_run_${mode}_${useStream ? "sse" : "poll"}`;
+          const live = startLiveSpineServer({ nodeId, mountMode: mode });
+          live.kernel.writer.commitBatch([
+            {
+              op: "flight.put",
+              idem: `r10b2:run:${mode}:${useStream}:local`,
+              record: {
+                id: "flight-local",
+                invocationId: "inv-task",
+                generation: 1,
+                requesterId: "operator",
+                targetActorId: "agent-local",
+                targetAgentId: "agent-local",
+                state: "completed",
+                output: "STALE",
+                completedAt: 1_710_000_000_100,
+              },
+            },
+            {
+              op: "flight.put",
+              idem: `r10b2:run:${mode}:${useStream}:home_run`,
+              record: {
+                id: "flight-home",
+                invocationId: "inv-task",
+                generation: 2,
+                requesterId: "operator",
+                targetActorId: "agent-home",
+                targetAgentId: "agent-home",
+                state: "running",
+                startedAt: 1_710_000_000_200,
+              },
+            },
+          ]);
+
+          process.env.OPENSCOUT_SPINE_MODE = mode;
+          live.seenPaths.length = 0;
+
+          const updates: string[] = [];
+          const handoffs: string[] = [];
+          const timers: ReturnType<typeof setTimeout>[] = [];
+          const waitPromise = waitForScoutFlight(live.baseUrl, "flight-local", {
+            useStream,
+            timeoutSeconds: 2,
+            pollIntervalMs: 20,
+            onHandoff: (ev) => handoffs.push(`${ev.fromFlightId}->${ev.toFlightId}`),
+            onUpdate: (f) => updates.push(`${f.id}:${f.state}:${f.output ?? ""}`),
+          });
+
+          timers.push(setTimeout(() => {
+            live.kernel.writer.commit({
+              op: "flight.put",
+              idem: `r10b2:run:${mode}:${useStream}:home_done`,
+              record: {
+                id: "flight-home",
+                invocationId: "inv-task",
+                generation: 2,
+                requesterId: "operator",
+                targetActorId: "agent-home",
+                targetAgentId: "agent-home",
+                state: "completed",
+                output: "DONE2",
+                completedAt: 1_710_000_000_300,
+              },
+            });
+          }, 45));
+
+          let result;
+          try {
+            result = await waitPromise;
+          } finally {
+            for (const t of timers) clearTimeout(t);
+          }
+
+          expect(result.id).toBe("flight-home");
+          expect(result.state).toBe("completed");
+          expect(result.output).toBe("DONE2");
+          expect(handoffs).toEqual(["flight-local->flight-home"]);
+          expect(updates.some((u) => u.includes("STALE"))).toBe(false);
+          expect(live.seenPaths.some((p) => p.includes("/v1/snapshot"))).toBe(false);
+        }
       }
     }
   });
