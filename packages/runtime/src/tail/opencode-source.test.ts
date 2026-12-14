@@ -330,6 +330,63 @@ describe("OpenCode SQLite store", () => {
     expect(OpenCodeSource.findTranscript!("ses_migrated")).toMatchObject({ title: "Migrated v2 title", size: 1 });
   });
 
+  test("v2 discovery ranks sessions by effective turn activity before applying SQL LIMIT", () => {
+    const now = Date.now();
+    const db = createV2Store(dbPath);
+    for (let index = 0; index < 80; index++) {
+      addSession(db, `ses_recent_${index}`, `/fixture/recent-${index}`, `Recent ${index}`, now - 1_000 - index * 100);
+    }
+    // Session 81 has the oldest session.time_updated, yet holds the newest session_message write.
+    addSession(db, "ses_active_turn", "/fixture/active-turn", "Active turn", now - 5 * 24 * 60 * 60 * 1000);
+    addRow(db, "ses_active_turn", "msg_newest", 1, "user", { text: "Newest turn", time: { created: now } }, now);
+    db.close();
+
+    for (const limit of [32, 80]) {
+      process.env.OPENSCOUT_TAIL_DISCOVERY_LIMIT = String(limit);
+      const transcripts = OpenCodeSource.discoverTranscripts([]) as DiscoveredTranscript[];
+      expect(transcripts).toHaveLength(limit);
+      expect(transcripts[0]?.sessionId).toBe("ses_active_turn");
+      expect(transcripts[0]?.mtimeMs).toBe(now);
+    }
+  });
+
+  test("v1 discovery ranks sessions by effective message and part activity before applying SQL LIMIT", () => {
+    const now = Date.now();
+    const db = new Database(dbPath, { create: true });
+    db.exec(`CREATE TABLE session (id text PRIMARY KEY, project_id text NOT NULL, parent_id text, slug text NOT NULL,
+      directory text NOT NULL, title text NOT NULL, version text NOT NULL, time_created integer NOT NULL, time_updated integer NOT NULL)`);
+    db.exec("CREATE TABLE message (id text PRIMARY KEY, session_id text NOT NULL, time_created integer NOT NULL, time_updated integer NOT NULL, data text NOT NULL)");
+    db.exec("CREATE TABLE part (id text PRIMARY KEY, message_id text NOT NULL, session_id text NOT NULL, time_created integer NOT NULL, time_updated integer NOT NULL, data text NOT NULL)");
+
+    const insertSession = db.query("INSERT INTO session VALUES (?, 'prj', NULL, ?, ?, ?, '1.0.0', ?, ?)");
+    for (let index = 0; index < 80; index++) {
+      const updated = now - 1_000 - index * 100;
+      insertSession.run(`ses_v1_recent_${index}`, `r${index}`, `/fixture/v1-${index}`, `V1 recent ${index}`, updated - 1_000, updated);
+    }
+    // Session 81 has the oldest session.time_updated, yet holds the newest part update.
+    const staleAt = now - 5 * 24 * 60 * 60 * 1000;
+    insertSession.run("ses_v1_active_part", "active", "/fixture/v1-active", "V1 active part", staleAt - 1_000, staleAt);
+    db.query("INSERT INTO message VALUES ('msg_v1_old', 'ses_v1_active_part', ?, ?, ?)").run(
+      staleAt,
+      staleAt,
+      JSON.stringify({ role: "assistant", time: { created: staleAt } }),
+    );
+    db.query("INSERT INTO part VALUES ('prt_v1_newest', 'msg_v1_old', 'ses_v1_active_part', ?, ?, ?)").run(
+      now,
+      now,
+      JSON.stringify({ type: "text", text: "Newest v1 part" }),
+    );
+    db.close();
+
+    for (const limit of [32, 80]) {
+      process.env.OPENSCOUT_TAIL_DISCOVERY_LIMIT = String(limit);
+      const transcripts = OpenCodeSource.discoverTranscripts([]) as DiscoveredTranscript[];
+      expect(transcripts).toHaveLength(limit);
+      expect(transcripts[0]?.sessionId).toBe("ses_v1_active_part");
+      expect(transcripts[0]?.mtimeMs).toBe(now);
+    }
+  });
+
   test("recent event replay isolates sessions that share one SQLite store path", async () => {
     const now = Date.now();
     const db = createV2Store(dbPath);

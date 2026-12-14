@@ -186,15 +186,24 @@ function toSession(dbPath: string, schema: OpenCodeStoreSchema, row: SessionRow)
 const V2_SESSION_COLUMNS = `
   s.id, s.directory, s.title, s.parent_id, s.time_created, s.time_updated,
   (SELECT count(*) FROM session_message m WHERE m.session_id = s.id) AS rows,
-  (SELECT max(m.time_updated) FROM session_message m WHERE m.session_id = s.id) AS rows_updated`;
+  coalesce(
+    (SELECT max(max(coalesce(m.time_updated, 0), coalesce(m.time_created, 0))) FROM session_message m WHERE m.session_id = s.id),
+    0
+  ) AS rows_updated`;
 
 const V1_SESSION_COLUMNS = `
   s.id, s.directory, s.title, s.parent_id, s.time_created, s.time_updated,
   (SELECT count(*) FROM message m WHERE m.session_id = s.id)
     + (SELECT count(*) FROM part p WHERE p.session_id = s.id) AS rows,
   max(
-    coalesce((SELECT max(m.time_updated) FROM message m WHERE m.session_id = s.id), 0),
-    coalesce((SELECT max(p.time_updated) FROM part p WHERE p.session_id = s.id), 0)
+    coalesce(
+      (SELECT max(max(coalesce(m.time_updated, 0), coalesce(m.time_created, 0))) FROM message m WHERE m.session_id = s.id),
+      0
+    ),
+    coalesce(
+      (SELECT max(max(coalesce(p.time_updated, 0), coalesce(p.time_created, 0))) FROM part p WHERE p.session_id = s.id),
+      0
+    )
   ) AS rows_updated`;
 
 /**
@@ -206,25 +215,52 @@ export function listOpenCodeStoreSessions(dbPath: string, since: number, limit: 
     const schemas = availableSchemas(db);
     if (!schemas.v2 && !schemas.v1) return [];
     const sessions: OpenCodeStoreSession[] = [];
-    // A session's own time_updated moves with each turn; a turn row newer than
-    // the session covers a writer that has not touched the session row yet.
+    // Rank by effective latest activity (session row plus message/part writes)
+    // before applying SQL LIMIT so an active session whose session.time_updated
+    // lags behind its turns is never dropped by the cap.
     if (schemas.v2) {
-      const rows = db.query(`SELECT ${V2_SESSION_COLUMNS} FROM session_v2 s
-          WHERE s.time_updated >= ?1
-             OR s.id IN (SELECT session_id FROM session_message WHERE time_created >= ?1 OR time_updated >= ?1)
-          ORDER BY s.time_updated DESC LIMIT ?2`).all(since, limit) as SessionRow[];
+      const rows = db.query(`
+          WITH candidates AS (
+            SELECT id FROM session_v2 WHERE time_updated >= ?1
+            UNION
+            SELECT session_id AS id FROM session_message WHERE time_created >= ?1 OR time_updated >= ?1
+          ),
+          ranked AS (
+            SELECT ${V2_SESSION_COLUMNS}
+            FROM candidates c
+            JOIN session_v2 s ON s.id = c.id
+          )
+          SELECT id, directory, title, parent_id, time_created, time_updated, rows, rows_updated
+          FROM ranked
+          WHERE max(coalesce(time_updated, 0), rows_updated) >= ?1
+          ORDER BY max(coalesce(time_updated, 0), rows_updated) DESC, id ASC
+          LIMIT ?2`).all(since, limit) as SessionRow[];
       for (const row of rows) {
         const session = toSession(dbPath, "v2", row);
         if (session && session.timeUpdated >= since) sessions.push(session);
       }
     }
     if (schemas.v1) {
-      const excludeV2 = schemas.v2 ? " AND NOT EXISTS (SELECT 1 FROM session_v2 v2 WHERE v2.id = s.id)" : "";
-      const rows = db.query(`SELECT ${V1_SESSION_COLUMNS} FROM session s
-          WHERE (s.time_updated >= ?1
-             OR s.id IN (SELECT session_id FROM message WHERE time_created >= ?1 OR time_updated >= ?1)
-             OR s.id IN (SELECT session_id FROM part WHERE time_created >= ?1 OR time_updated >= ?1))${excludeV2}
-          ORDER BY s.time_updated DESC LIMIT ?2`).all(since, limit) as SessionRow[];
+      const excludeV2 = schemas.v2 ? "WHERE NOT EXISTS (SELECT 1 FROM session_v2 v2 WHERE v2.id = s.id)" : "";
+      const rows = db.query(`
+          WITH candidates AS (
+            SELECT id FROM session WHERE time_updated >= ?1
+            UNION
+            SELECT session_id AS id FROM message WHERE time_created >= ?1 OR time_updated >= ?1
+            UNION
+            SELECT session_id AS id FROM part WHERE time_created >= ?1 OR time_updated >= ?1
+          ),
+          ranked AS (
+            SELECT ${V1_SESSION_COLUMNS}
+            FROM candidates c
+            JOIN session s ON s.id = c.id
+            ${excludeV2}
+          )
+          SELECT id, directory, title, parent_id, time_created, time_updated, rows, rows_updated
+          FROM ranked
+          WHERE max(coalesce(time_updated, 0), rows_updated) >= ?1
+          ORDER BY max(coalesce(time_updated, 0), rows_updated) DESC, id ASC
+          LIMIT ?2`).all(since, limit) as SessionRow[];
       for (const row of rows) {
         const session = toSession(dbPath, "v1", row);
         if (session && session.timeUpdated >= since) sessions.push(session);
