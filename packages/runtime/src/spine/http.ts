@@ -49,6 +49,14 @@ function parseOptionalInt(raw: string | null, name: string): number | undefined 
   return Number.parseInt(raw, 10);
 }
 
+function decodePathSegment(segment: string): string {
+  try {
+    return decodeURIComponent(segment);
+  } catch {
+    throw new SpineError(400, "invalid_path", "Malformed URL encoding in path.");
+  }
+}
+
 function parseStoreHeader(raw: string | null): { storeId?: string; storeEpoch?: number } {
   if (!raw || !raw.trim()) return {};
   const trimmed = raw.trim();
@@ -204,10 +212,10 @@ export function createSpineHttpHandler(deps: SpineHttpDeps): (request: Request) 
       if (method === "GET" && pathname.startsWith("/v1/")) {
         const segments = pathname.slice("/v1/".length).split("/").filter(Boolean);
         if (segments.length === 1 || segments.length === 2) {
-          const collection = resolveSpineCollection(decodeURIComponent(segments[0]!));
+          const collection = resolveSpineCollection(decodePathSegment(segments[0]!));
           if (collection) {
             if (segments.length === 2) {
-              const id = decodeURIComponent(segments[1]!);
+              const id = decodePathSegment(segments[1]!);
               const hydrateBlob = url.searchParams.get("hydrate") === "1"
                 || url.searchParams.get("hydrate") === "true";
               const point = deps.reader.get(collection, id, { hydrateBlob });
@@ -277,7 +285,11 @@ function isSpineRoutePath(pathname: string): boolean {
   if (!clean.startsWith("/v1/")) return false;
   const segments = clean.slice("/v1/".length).split("/").filter(Boolean);
   if (segments.length < 1 || segments.length > 2) return false;
-  return resolveSpineCollection(decodeURIComponent(segments[0]!)) !== null;
+  try {
+    return resolveSpineCollection(decodeURIComponent(segments[0]!)) !== null;
+  } catch {
+    return true;
+  }
 }
 
 function readNodeRequestBody(req: RuntimeHttpRequestLike, maxBytes: number): Promise<string> {

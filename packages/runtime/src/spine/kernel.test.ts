@@ -5,6 +5,7 @@ import { join } from "node:path";
 import {
   auditExplainPlan,
   buildSpineLiveSqlInventory,
+  encodeSpineCursorForAudit,
   memberCompositeId,
   openSpineKernel,
   SPINE_CHANGES_LOG_SQL,
@@ -16,6 +17,7 @@ import {
   SPINE_POINT_MEMBER_SQL,
   SPINE_POINT_MESSAGE_SQL,
   SpineError,
+  splitMemberCompositeId,
   type SpineCollection,
   type SpineKernel,
 } from "./index.js";
@@ -694,6 +696,9 @@ describe("Spine Hard Kernel — schema, writer, reader & invariants", () => {
       expect(memB.rev).toBe(1);
       expect(kernel.reader.get("member", memberCompositeId("a", "b\u0000c")).record?.readSeq).toBe(1);
       expect(kernel.reader.get("member", memberCompositeId("a\u0000b", "c")).record?.readSeq).toBe(2);
+      // Legacy colon fallback must reject embedded NUL bytes (never resolve "a\0b:c" to ["a\0b", "c"]).
+      expect(splitMemberCompositeId("a\u0000b:c")).toBeNull();
+      expect(kernel.reader.get("member", "a\u0000b:c").record).toBeNull();
       const memChanges = kernel.reader.changes({ after: memA.seq - 1, limit: 10 });
       expect(memChanges.changes).toHaveLength(2);
       expect(memChanges.changes.map((c) => c.id)).toEqual([memA.id, memB.id]);
@@ -1072,13 +1077,24 @@ describe("Spine Hard Kernel — schema, writer, reader & invariants", () => {
     const kernel = openSpineKernel({ dbPath: ":memory:", nodeId: "node_proxy" });
     try {
       const capturedSql = new Set<string>();
-      const rawQuery = kernel.writer.db.query.bind(kernel.writer.db);
-      kernel.writer.db.query = ((sql: string) => {
-        if (!sql.startsWith("EXPLAIN ")) capturedSql.add(sql);
-        return rawQuery(sql);
-      }) as typeof kernel.writer.db.query;
+      const rawDb = kernel.writer.db;
+      const proxiedDb = new Proxy(rawDb, {
+        get(target, prop, receiver) {
+          if (prop === "query") {
+            return (sql: string) => {
+              if (!sql.startsWith("EXPLAIN ")) capturedSql.add(sql);
+              return target.query(sql);
+            };
+          }
+          const value = Reflect.get(target, prop, receiver);
+          return typeof value === "function" ? value.bind(target) : value;
+        },
+      });
+      // Install outer Proxy on BOTH writer and reader handles (Bun SQLite ignores direct `.query = ...`).
+      (kernel.writer as unknown as { db: typeof rawDb }).db = proxiedDb;
+      (kernel.reader as unknown as { readers: Array<typeof rawDb> }).readers = [proxiedDb];
 
-      // Exercise ALL 19 command ops + edit-latest + gc + compact + head + get + list (page 1 & 2) + changes.
+      // Exercise ALL 19 command ops + edit-latest + gc + compact + head + get + all list shapes + changes.
       kernel.writer.commitBatch([
         { op: "node.put", idem: "p_n1", record: { id: "n1", meshId: "m", name: "N1", advertiseScope: "local" } },
         { op: "node.put", idem: "p_n2", record: { id: "n2", meshId: "m", name: "N2", advertiseScope: "local" } },
@@ -1112,26 +1128,55 @@ describe("Spine Hard Kernel — schema, writer, reader & invariants", () => {
       kernel.writer.gcExpiredEndpoints(200);
       kernel.writer.compactLog(2);
 
-      // Exercise head, get across ALL 13 collections, changes, and list page 1 + page 2.
+      // Exercise head, get across ALL 13 collections, changes, and every indexed list filter on page 1 + cursor page 2.
       kernel.reader.head();
       for (const coll of SPINE_COLLECTIONS) {
         const id = coll === "member" ? memberCompositeId("c1", "a1") : "x1";
         kernel.reader.get(coll, id);
-        const p1 = kernel.reader.list(coll, {}, { limit: 1 });
-        if (p1.nextCursor) {
-          kernel.reader.list(coll, {}, { before: p1.nextCursor, limit: 1 });
-        }
+      }
+
+      const curId = encodeSpineCursorForAudit(["id_cursor"]);
+      const curTuple = encodeSpineCursorForAudit([1000, "id_cursor"]);
+      const curMember = encodeSpineCursorForAudit(["c1", "a1"]);
+      const curSeq = encodeSpineCursorForAudit([1000]);
+      const curMsgGlobal = encodeSpineCursorForAudit(["c1", 1000]);
+
+      const allListVariants: Array<[SpineCollection, Record<string, unknown>, string | null]> = [
+        ["node", {}, curId],
+        ["actor", {}, curId], ["actor", { kind: "agent" }, curId], ["actor", { handle: "h1" }, curId], ["actor", { authorityNodeId: "n1" }, curId],
+        ["endpoint", {}, curId], ["endpoint", { actorId: "a1" }, curId], ["endpoint", { nodeId: "n1" }, curId], ["endpoint", { state: "active" }, curId], ["endpoint", { expiredBefore: 200 }, curTuple],
+        ["conversation", {}, curTuple], ["conversation", { kind: "direct" }, curTuple],
+        ["member", {}, curMember], ["member", { conversationId: "c1" }, curId], ["member", { actorId: "a1" }, curId], ["member", { conversationId: "c1", actorId: "a1" }, null],
+        ["message", {}, curMsgGlobal], ["message", { conversationId: "c1" }, curSeq], ["message", { actorId: "a1" }, curSeq],
+        ["invocation", {}, curTuple], ["invocation", { requesterId: "a1" }, curTuple], ["invocation", { targetActorId: "a1" }, curTuple], ["invocation", { parentId: "i0" }, curTuple], ["invocation", { conversationId: "c1" }, curTuple],
+        ["flight", {}, curTuple], ["flight", { invocationId: "i1" }, curTuple], ["flight", { state: "running" }, curTuple], ["flight", { targetActorId: "a1" }, curTuple], ["flight", { targetActorId: "a1", state: "running" }, curTuple],
+        ["delivery", {}, curTuple], ["delivery", { status: "queued" }, curTuple], ["delivery", { targetId: "a1", status: "queued" }, curTuple], ["delivery", { invocationId: "i1" }, curId], ["delivery", { messageId: "m1" }, curId],
+        ["decision", {}, curTuple], ["decision", { status: "pending" }, curTuple], ["decision", { flightId: "f1" }, curTuple], ["decision", { decidedWithoutOperator: true }, curTuple],
+        ["grant", {}, curId], ["grant", { subjectId: "a1" }, curId], ["grant", { status: "active" }, curId], ["grant", { subjectId: "a1", status: "active" }, curId], ["grant", { kind: "workload", status: "active" }, curId],
+        ["show", {}, curTuple], ["show", { conversationId: "c1" }, curTuple],
+        ["quota_observation", {}, curTuple], ["quota_observation", { providerId: "prov1" }, curTuple],
+      ];
+      for (const [coll, filter, beforeCur] of allListVariants) {
+        kernel.reader.list(coll, filter, { limit: 10 });
+        if (beforeCur) kernel.reader.list(coll, filter, { before: beforeCur, limit: 10 });
       }
       kernel.reader.changes({ after: 2, limit: 50 });
+
+      // Non-vacuous check: outer Proxy MUST have captured all live statements (> 100 distinct SQL strings).
+      expect(capturedSql.size).toBeGreaterThanOrEqual(100);
 
       const inventory = buildSpineLiveSqlInventory({ now: 200, conversationId: "c1" });
       const inventoriedSql = new Set(inventory.map((e) => e.sql));
 
+      // Bidirectional equality between live captured SQL and authoritative audit inventory!
       const uncovered = [...capturedSql].filter((sql) => !inventoriedSql.has(sql));
+      const staleInInventory = [...inventoriedSql].filter((sql) => !capturedSql.has(sql));
       expect(uncovered).toEqual([]);
+      expect(staleInInventory).toEqual([]);
 
-      // Restore rawQuery and assert EVERY single statement in the inventory passes EQP+VDBE with 0 violations!
-      kernel.writer.db.query = rawQuery;
+      // Restore raw handles and assert EVERY single statement passes EQP+VDBE with 0 violations!
+      (kernel.writer as unknown as { db: typeof rawDb }).db = rawDb;
+      (kernel.reader as unknown as { readers: Array<typeof rawDb> }).readers = [rawDb];
       for (const entry of inventory) {
         const audit = kernel.reader.auditQuery(entry.sql, entry.params);
         expect({ name: entry.name, passed: audit.passed, violations: audit.violations }).toEqual({

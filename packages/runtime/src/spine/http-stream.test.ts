@@ -356,6 +356,20 @@ describe("Spine HTTP 6-shape router & unified replay-into-live SSE stream", () =
       const badGrantFilter = await kernel.httpHandler(new Request("http://spine.local/v1/grants?kind=two"));
       expect(badGrantFilter.status).toBe(400);
 
+      // Malformed percent-encoding in path -> 400 invalid_path (never 500!).
+      const badPct = await kernel.httpHandler(new Request("http://spine.local/v1/members/%"));
+      expect(badPct.status).toBe(400);
+      expect((await badPct.json() as { error: string }).error).toBe("invalid_path");
+
+      // Legacy colon member ID containing NUL byte -> 404 (never resolves to ["a\0b", "c"]).
+      kernel.writer.commit({
+        op: "member.put",
+        idem: "http_mem_nul",
+        record: { conversationId: "a\u0000b", actorId: "c", readSeq: 1, lastReadAt: 100 },
+      });
+      const nulColonMember = await kernel.httpHandler(new Request("http://spine.local/v1/members/a%00b:c"));
+      expect(nulColonMember.status).toBe(404);
+
       // Node writable backpressure: res.write() returns false without emitting drain -> sheds cleanly on timeout!
       kernel.writer.commit({
         op: "node.put",

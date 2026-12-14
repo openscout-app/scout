@@ -371,6 +371,7 @@ export type SpineChangesResult = {
 export type SpineErrorCode =
   | "invalid_command"
   | "invalid_cursor"
+  | "invalid_path"
   | "unindexed_filter"
   | "not_found"
   | "store_mismatch"
@@ -427,6 +428,7 @@ export function splitMemberCompositeId(id: string): { conversationId: string; ac
     }
     return null;
   }
+  if (id.includes("\u0000")) return null;
   const colonIdx = id.indexOf(":");
   if (colonIdx > 0 && colonIdx < id.length - 1 && id.indexOf(":", colonIdx + 1) < 0) {
     return { conversationId: id.slice(0, colonIdx), actorId: id.slice(colonIdx + 1) };
