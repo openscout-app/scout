@@ -1312,6 +1312,96 @@ describe("Spine Shadow Mirror & Real-History Replay CLI", () => {
         expect(kernel.reader.getShadowWatermark("legacy_seed")).toBe(42);
         mirror.seedLegacyWatermark("legacy_seed", 99);
         expect(kernel.reader.getShadowWatermark("legacy_seed")).toBe(42);
+
+        // (j) F1: whitespace-padded unsealed deterministic idem (" [\"det\", ...]") is trimmed before
+        //     classification and rejected with 400 invalid_command (no receipt or seq created).
+        const paddedDetIdem = ` ${JSON.stringify(["det", "padded_unsealed", 0, 0, "conversation.upsert", "c_pad"])}`;
+        let paddedErr: unknown;
+        try {
+          kernel.writer.commitBatch([{
+            op: "conversation.put",
+            idem: paddedDetIdem,
+            record: {
+              id: "c_pad",
+              kind: "direct",
+              title: "Padded",
+              visibility: "private",
+              shareMode: "local",
+              authorityNodeId: "node_alpha",
+              participantIds: ["a"],
+            },
+          }]);
+        } catch (err) {
+          paddedErr = err;
+        }
+        expect(paddedErr).toBeInstanceOf(SpineError);
+        expect((paddedErr as SpineError).status).toBe(400);
+        expect((paddedErr as SpineError).code).toBe("invalid_command");
+        expect(kernel.reader.getShadowWatermark("padded_unsealed")).toBeNull();
+        expect(kernel.reader.hasReceipt("conversation.put", paddedDetIdem.trim())).toBe(false);
+        expect(kernel.reader.get("conversation", "c_pad").record).toBeNull();
+
+        // (k) F2: mutating caller-owned arrays after appendFrame() cannot mutate staged batch commands.
+        const mutIds = ["a"];
+        const snapBatch = mirror.beginBatch({ idemPrefix: "snapshot_isolation", startEntryIndex: 0 });
+        snapBatch.appendFrame([{
+          kind: "conversation.upsert",
+          conversation: {
+            id: "c_snap",
+            kind: "direct",
+            title: "Snap Room",
+            visibility: "private",
+            shareMode: "local",
+            authorityNodeId: "node_alpha",
+            participantIds: mutIds,
+            createdAt: 1000,
+          },
+        }]);
+        mutIds.push("b");
+        mirror.commitBatch(snapBatch);
+        expect(kernel.reader.get("conversation", "c_snap").record?.participantIds).toEqual(["a"]);
+        expect(kernel.reader.list("member", { conversationId: "c_snap" }).items.map((m) => m.actorId)).toEqual(["a"]);
+
+        // (l) F3: reentrant appendFrame() inside beforeCommitInTx() fails with 400 invalid_command,
+        //     rolls back cleanly, and restores lifecycle="open" so retry commit succeeds cleanly.
+        const reentrantBatch = mirror.beginBatch({ idemPrefix: "reentrant", startEntryIndex: 0 });
+        reentrantBatch.appendFrame([{
+          kind: "conversation.upsert",
+          conversation: {
+            id: "c_reent",
+            kind: "direct",
+            title: "Reentrant Room",
+            visibility: "private",
+            shareMode: "local",
+            authorityNodeId: "node_alpha",
+            participantIds: ["a"],
+            createdAt: 1000,
+          },
+        }]);
+        const seqBeforeReentrant = kernel.reader.head().seq;
+        let reentrantErr: unknown;
+        try {
+          mirror.commitBatch(reentrantBatch, {
+            beforeCommitInTx: () => {
+              reentrantBatch.appendFrame([conv([])]);
+            },
+          });
+        } catch (err) {
+          reentrantErr = err;
+        }
+        expect(reentrantErr).toBeInstanceOf(SpineError);
+        expect((reentrantErr as SpineError).status).toBe(400);
+        expect((reentrantErr as SpineError).code).toBe("invalid_command");
+        expect(kernel.reader.head().seq).toBe(seqBeforeReentrant);
+        expect(kernel.reader.getShadowWatermark("reentrant")).toBeNull();
+        expect(kernel.reader.get("conversation", "c_reent").record).toBeNull();
+
+        // Retrying commitBatch afterward succeeds cleanly because rollback restored lifecycle="open".
+        const retriedSummary = mirror.commitBatch(reentrantBatch);
+        expect(retriedSummary.committed).toBe(true);
+        expect(retriedSummary.entryCount).toBe(1);
+        expect(kernel.reader.getShadowWatermark("reentrant")).toBe(1);
+        expect(kernel.reader.list("member", { conversationId: "c_reent" }).items.map((m) => m.actorId)).toEqual(["a"]);
       } finally {
         kernel.close();
       }

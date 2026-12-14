@@ -577,7 +577,7 @@ type InternalShadowBatchState = {
   overlay: SpineShadowBatchOverlay;
   mirroredEntries: number;
   ignoredEntries: number;
-  committed: boolean;
+  lifecycle: "open" | "committing" | "committed";
 };
 
 const shadowBatchStates = new WeakMap<SpineShadowBatch, InternalShadowBatchState>();
@@ -600,14 +600,21 @@ export class SpineShadowBatch {
    * Atomically validates and translates one physical journal frame against a cloned child
    * overlay. If any entry or translated command fails validation, this batch remains
    * completely untouched.
+   *
+   * A staged batch is strictly append-only sequential from `startEntryIndex`; overlapping
+   * source slices are handled across sequential `mirrorEntries()` / `beginBatch()` calls.
    */
   appendFrame(entries: readonly BrokerJournalEntry[]): SpineShadowFrameAppendResult {
     const state = shadowBatchStates.get(this);
     if (!state) {
       throw new SpineError(400, "invalid_command", "Invalid SpineShadowBatch handle.");
     }
-    if (state.committed) {
-      throw new SpineError(400, "invalid_command", "Cannot append frames to an already-committed SpineShadowBatch.");
+    if (state.lifecycle !== "open") {
+      throw new SpineError(
+        400,
+        "invalid_command",
+        `Cannot append frames to a SpineShadowBatch in "${state.lifecycle}" state.`,
+      );
     }
     return state.mirror.appendFrameToBatch(state, entries);
   }
@@ -625,7 +632,7 @@ export class SpineShadowBatch {
       mirroredEntries: state.mirroredEntries,
       ignoredEntries: state.ignoredEntries,
       commandCount: state.commands.length,
-      committed: state.committed,
+      committed: state.lifecycle === "committed",
     });
   }
 }
@@ -698,7 +705,7 @@ export class SpineShadowMirror implements BrokerCommittedEntryPublisher {
       overlay: createSpineShadowBatchOverlay(),
       mirroredEntries: 0,
       ignoredEntries: 0,
-      committed: false,
+      lifecycle: "open",
     });
     return batch;
   }
@@ -748,8 +755,12 @@ export class SpineShadowMirror implements BrokerCommittedEntryPublisher {
     if (!state || state.mirror !== this) {
       throw new SpineError(400, "invalid_command", "Invalid or foreign SpineShadowBatch handle.");
     }
-    if (state.committed) {
-      throw new SpineError(400, "invalid_command", "SpineShadowBatch has already been committed.");
+    if (state.lifecycle !== "open") {
+      throw new SpineError(
+        400,
+        "invalid_command",
+        `Cannot commit a SpineShadowBatch in "${state.lifecycle}" state.`,
+      );
     }
 
     const hasEntries = state.nextEntryIndex > state.startEntryIndex;
@@ -761,35 +772,41 @@ export class SpineShadowMirror implements BrokerCommittedEntryPublisher {
         })
       : undefined;
 
-    if (watermark) {
-      const committedWatermark = this.reader.getShadowWatermark(state.idemPrefix) ?? 0;
-      const needsWatermarkWrite = state.nextEntryIndex > committedWatermark;
-      if (state.commands.length > 0 || needsWatermarkWrite || options?.journalSyncJson !== undefined || options?.beforeCommitInTx) {
-        const seal = createShadowCommitSeal({
-          writer: this.writer,
-          commands: state.commands,
-          watermark,
-        });
-        const results = this.writer.commitBatch(state.commands, {
-          journalSyncJson: options?.journalSyncJson,
-          beforeCommitInTx: options?.beforeCommitInTx,
-          shadowWatermark: watermark,
-          shadowWatermarkSeal: seal,
-        });
-        for (const res of results) {
-          if (res.seq > this.stats.lastSeq) {
-            this.stats.lastSeq = res.seq;
+    state.lifecycle = "committing";
+    try {
+      if (watermark) {
+        const committedWatermark = this.reader.getShadowWatermark(state.idemPrefix) ?? 0;
+        const needsWatermarkWrite = state.nextEntryIndex > committedWatermark;
+        if (state.commands.length > 0 || needsWatermarkWrite || options?.journalSyncJson !== undefined || options?.beforeCommitInTx) {
+          const seal = createShadowCommitSeal({
+            writer: this.writer,
+            commands: state.commands,
+            watermark,
+          });
+          const results = this.writer.commitBatch(state.commands, {
+            journalSyncJson: options?.journalSyncJson,
+            beforeCommitInTx: options?.beforeCommitInTx,
+            shadowWatermark: watermark,
+            shadowWatermarkSeal: seal,
+          });
+          for (const res of results) {
+            if (res.seq > this.stats.lastSeq) {
+              this.stats.lastSeq = res.seq;
+            }
           }
         }
+      } else if (options?.journalSyncJson !== undefined || options?.beforeCommitInTx) {
+        this.writer.commitBatch([], {
+          journalSyncJson: options.journalSyncJson,
+          beforeCommitInTx: options.beforeCommitInTx,
+        });
       }
-    } else if (options?.journalSyncJson !== undefined || options?.beforeCommitInTx) {
-      this.writer.commitBatch([], {
-        journalSyncJson: options.journalSyncJson,
-        beforeCommitInTx: options.beforeCommitInTx,
-      });
+      state.lifecycle = "committed";
+    } catch (error) {
+      state.lifecycle = "open";
+      throw error;
     }
 
-    state.committed = true;
     this.stats.mirroredBatches += 1;
     this.stats.mirroredEntries += state.mirroredEntries;
     this.stats.ignoredEntries += state.ignoredEntries;
@@ -814,7 +831,7 @@ export class SpineShadowMirror implements BrokerCommittedEntryPublisher {
     let ignoredEntries = 0;
 
     for (let idx = 0; idx < entries.length; idx += 1) {
-      const entry = entries[idx]!;
+      const entry = structuredClone(entries[idx]!);
       const entryNum = state.nextEntryIndex + idx;
       const entryKey = makeSourceEntryKey(state.idemPrefix, entryNum);
       if (entryNum < committedWatermark || idx <= lastCommittedIdx || child.seenSourceEntries.has(entryKey)) {

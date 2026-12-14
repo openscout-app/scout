@@ -830,7 +830,8 @@ export class SpineWriter {
       for (let i = 0; i < commands.length; i += 1) {
         const cmd = commands[i];
         validateSpineCommand(cmd);
-        const parsed = parseDeterministicShadowIdem(cmd.idem);
+        const normalizedIdem = typeof cmd.idem === "string" ? cmd.idem.trim() : "";
+        const parsed = parseDeterministicShadowIdem(normalizedIdem);
         if (parsed) {
           if (!wm) {
             throw new SpineError(
