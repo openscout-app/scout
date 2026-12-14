@@ -82,8 +82,18 @@ const defaultId = (item: unknown): string => {
 
 const defaultNum = (item: unknown, field: "rev" | "seq"): number | undefined => {
   const val = item && typeof item === "object" ? (item as Record<string, unknown>)[field] : undefined;
-  return typeof val === "number" && Number.isFinite(val) ? val : undefined;
+  return typeof val === "number" && Number.isSafeInteger(val) && val >= 0 ? val : undefined;
 };
+
+function sleepAbortable(ms: number, signal: AbortSignal): Promise<void> {
+  if (ms <= 0) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    if (signal.aborted) return reject(new SpineTransportError("SpineSyncEngine stopped", { aborted: true }));
+    const onAbort = () => { clearTimeout(timer); reject(new SpineTransportError("SpineSyncEngine stopped", { aborted: true })); };
+    const timer = setTimeout(() => { signal.removeEventListener("abort", onAbort); resolve(); }, ms);
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+}
 
 export class SpineSyncEngine {
   readonly client: SpineClient;
@@ -92,7 +102,9 @@ export class SpineSyncEngine {
   private seqValue: number | null = null;
   private storeEpochValue: string | null = null;
   private controller: AbortController | null = null;
+  private startPromise: Promise<SyncBaselineInfo> | null = null;
   private loopPromise: Promise<void> | null = null;
+  private runGeneration = 0;
   private waiters: Array<{ targetSeq: number; resolve: () => void; reject: (err: Error) => void }> = [];
 
   constructor(options: SpineSyncOptions) {
@@ -105,30 +117,43 @@ export class SpineSyncEngine {
   get storeEpoch(): string | null { return this.storeEpochValue; }
   get running(): boolean { return this.controller !== null && !this.controller.signal.aborted; }
 
-  /** Step 1 (page mounted views), then background Step 2–3 (SSE tail + monotonic reducer). */
-  async start(signal?: AbortSignal): Promise<SyncBaselineInfo> {
-    if (this.loopPromise) throw new SpineTransportError("SpineSyncEngine is already running");
+  /** Step 1 (page mounted views), then background Step 2–3 (SSE tail + monotonic reducer). Idempotent while active. */
+  start(signal?: AbortSignal): Promise<SyncBaselineInfo> {
+    if (this.startPromise) return this.startPromise;
+    const gen = ++this.runGeneration;
     const controller = new AbortController();
     this.controller = controller;
     const onAbort = () => controller.abort(signal?.reason);
     if (signal) signal.aborted ? controller.abort(signal.reason) : signal.addEventListener("abort", onAbort, { once: true });
-    try {
-      const baseline = await this.bootstrap(controller.signal, false);
-      this.loopPromise = this.tailLoop(controller.signal).finally(() => {
+
+    const bootstrapPromise = this.bootstrap(controller.signal, false, gen).catch((err) => {
+      if (this.runGeneration === gen) this.startPromise = null;
+      throw err;
+    });
+    this.startPromise = bootstrapPromise;
+    this.loopPromise = bootstrapPromise
+      .then(() => this.tailLoop(controller.signal, gen), () => {})
+      .finally(() => {
         signal?.removeEventListener("abort", onAbort);
-        if (this.controller === controller) this.controller = null;
-        this.loopPromise = null;
+        if (this.runGeneration === gen) {
+          this.controller = null;
+          this.startPromise = null;
+          this.loopPromise = null;
+        }
         for (const w of this.waiters.splice(0)) w.reject(new SpineTransportError("SpineSyncEngine stopped", { aborted: true }));
       });
-      return baseline;
-    } catch (error) {
-      signal?.removeEventListener("abort", onAbort);
-      if (this.controller === controller) this.controller = null;
-      throw error;
-    }
+    return bootstrapPromise;
   }
 
-  async stop(): Promise<void> { this.controller?.abort(); await this.loopPromise?.catch(() => {}); }
+  async stop(): Promise<void> {
+    this.runGeneration += 1;
+    this.controller?.abort();
+    const pending = this.loopPromise;
+    this.controller = null;
+    this.startPromise = null;
+    this.loopPromise = null;
+    await pending?.catch(() => {});
+  }
 
   waitForSeq(targetSeq: number, timeoutMs = 5_000): Promise<void> {
     if (this.seqValue !== null && this.seqValue >= targetSeq) return Promise.resolve();
@@ -147,14 +172,32 @@ export class SpineSyncEngine {
     this.waiters = this.waiters.filter((w) => (this.seqValue! >= w.targetSeq ? (w.resolve(), false) : true));
   }
 
-  private async bootstrap(signal: AbortSignal, resync: boolean): Promise<SyncBaselineInfo> {
-    for (let attempt = 0; attempt < 3; attempt += 1) {
+  private async bootstrap(signal: AbortSignal, resync: boolean, gen: number): Promise<SyncBaselineInfo> {
+    let needPreHead = this.opts.mounted.length === 0;
+    for (let attempt = 0; attempt < 4; attempt += 1) {
+      if (signal.aborted || gen !== this.runGeneration) throw new SpineTransportError("SpineSyncEngine stopped", { aborted: true });
       const staged = new MonotonicRecordStore();
-      let baselineSeq: number | null = null, baselineStore: string | null = null, storeChanged = false;
-      for (const spec of this.opts.mounted) {
+      let baselineSeq: number | null = null, baselineStore: string | null = null, storeChanged = false, missingMeta = false;
+
+      if (needPreHead) {
+        const { head, meta } = await this.client.head({ signal });
+        baselineSeq = meta.seq ?? head.seq;
+        baselineStore = meta.store ?? (head.storeEpoch || null);
+        if (!baselineStore) throw new StoreEpochMismatchError("Spine head response is missing storeEpoch");
+      }
+
+      for (const [idx, spec] of this.opts.mounted.entries()) {
         const page = spec.load ? await spec.load(this.client, signal) : await this.client.list(spec.collection, spec.params, { signal });
-        if (baselineSeq === null) { baselineSeq = page.meta.seq; baselineStore = page.meta.store; }
-        else if (baselineStore && page.meta.store && page.meta.store !== baselineStore) { storeChanged = true; break; }
+        if (page.meta.store) {
+          if (baselineStore === null) baselineStore = page.meta.store;
+          else if (page.meta.store !== baselineStore) { storeChanged = true; break; }
+        } else if (!needPreHead) {
+          missingMeta = true;
+        }
+        if (!needPreHead && idx === 0) {
+          if (page.meta.seq !== null) baselineSeq = page.meta.seq;
+          else missingMeta = true;
+        }
         const fallbackSeq = page.meta.seq ?? baselineSeq ?? 0;
         const getId = spec.getId ?? defaultId;
         for (const item of page.items) {
@@ -166,45 +209,72 @@ export class SpineSyncEngine {
           });
         }
       }
+
       if (storeChanged) continue;
-      if (baselineSeq === null || !baselineStore) {
-        const { head, meta } = await this.client.head({ signal });
-        baselineSeq ??= meta.seq ?? head.seq;
-        baselineStore ??= meta.store ?? head.storeEpoch;
+      if (missingMeta) { needPreHead = true; continue; }
+      if (needPreHead && this.opts.mounted.length > 0) {
+        const post = await this.client.head({ signal });
+        const postStore = post.meta.store ?? (post.head.storeEpoch || null);
+        if (postStore && baselineStore && postStore !== baselineStore) continue;
       }
-      if (resync) this.store.replaceAll(staged);
+      if (baselineSeq === null || !baselineStore) { needPreHead = true; continue; }
+      if (signal.aborted || gen !== this.runGeneration) throw new SpineTransportError("SpineSyncEngine stopped", { aborted: true });
+
+      const epochChanged = this.storeEpochValue !== null && this.storeEpochValue !== baselineStore;
+      if (resync || epochChanged) this.store.replaceAll(staged);
       else for (const entry of staged.entries()) this.store.apply(entry);
       this.seqValue = baselineSeq;
       this.storeEpochValue = baselineStore;
-      const info: SyncBaselineInfo = { seq: baselineSeq, storeEpoch: baselineStore, resync };
+      const info: SyncBaselineInfo = { seq: baselineSeq, storeEpoch: baselineStore, resync: resync || epochChanged };
       this.opts.onSynced?.(info);
       this.notifyWaiters();
       return info;
     }
-    throw new StoreEpochMismatchError("Store epoch changed repeatedly during baseline paging");
+    throw new StoreEpochMismatchError("Store epoch changed or metadata remained incomplete during baseline paging");
   }
 
-  private async tailLoop(signal: AbortSignal): Promise<void> {
-    while (!signal.aborted) {
+  private async tailLoop(signal: AbortSignal, gen: number): Promise<void> {
+    const initialRetryMs = this.opts.initialRetryMs ?? 100;
+    const maxRetryMs = this.opts.maxRetryMs ?? 5_000;
+    const jitterRatio = Math.min(1, Math.max(0, this.opts.jitterRatio ?? 0.2));
+
+    while (!signal.aborted && gen === this.runGeneration) {
       try {
         const stream = this.client.streamChanges({
           after: this.seqValue ?? 0, storeEpoch: this.storeEpochValue ?? undefined, signal, reconnect: true,
-          initialRetryMs: this.opts.initialRetryMs, maxRetryMs: this.opts.maxRetryMs, jitterRatio: this.opts.jitterRatio, onReconnect: this.opts.onReconnect,
+          initialRetryMs, maxRetryMs, jitterRatio, onReconnect: this.opts.onReconnect,
         });
         for await (const event of stream) {
-          if (signal.aborted) return;
+          if (signal.aborted || gen !== this.runGeneration) return;
           const applied = await this.applyChangeEvent(event, signal);
+          if (signal.aborted || gen !== this.runGeneration) return;
           if (this.seqValue === null || event.seq > this.seqValue) this.seqValue = event.seq;
           this.opts.onChange?.(event, applied);
           this.notifyWaiters();
         }
         return;
       } catch (error) {
-        if (signal.aborted || (error instanceof SpineTransportError && error.aborted)) return;
+        if (signal.aborted || gen !== this.runGeneration || (error instanceof SpineTransportError && error.aborted)) return;
         if (error instanceof CursorExpiredError || error instanceof StoreEpochMismatchError) {
           const reason: SyncResyncReason = error instanceof CursorExpiredError ? "cursor_expired" : "store_epoch_mismatch";
           this.opts.onResync?.({ reason, error, previousSeq: this.seqValue, previousStore: this.storeEpochValue });
-          await this.bootstrap(signal, true);
+          let resyncAttempt = 0;
+          while (!signal.aborted && gen === this.runGeneration) {
+            try {
+              await this.bootstrap(signal, true, gen);
+              break;
+            } catch (resyncErr) {
+              if (signal.aborted || gen !== this.runGeneration || (resyncErr instanceof SpineTransportError && resyncErr.aborted)) return;
+              const err = resyncErr instanceof Error ? resyncErr : new Error(String(resyncErr));
+              this.opts.onError?.(err);
+              if (!(resyncErr instanceof SpineTransportError && resyncErr.retryable)) return;
+              resyncAttempt += 1;
+              const base = Math.min(maxRetryMs, initialRetryMs * 2 ** (resyncAttempt - 1));
+              const delayMs = Math.round(base + base * jitterRatio * Math.random());
+              this.opts.onReconnect?.({ attempt: resyncAttempt, delayMs, after: this.seqValue ?? 0, storeEpoch: this.storeEpochValue ?? undefined, error: err });
+              try { await sleepAbortable(delayMs, signal); } catch { return; }
+            }
+          }
           continue;
         }
         this.opts.onError?.(error instanceof Error ? error : new Error(String(error)));
@@ -227,12 +297,16 @@ export class SpineSyncEngine {
           expectedStore: this.storeEpochValue, actualStore: meta.store, after: event.seq, headSeq: meta.seq ?? undefined, meta,
         });
       }
-      const recRev = defaultNum(record, "rev"), recSeq = defaultNum(record, "seq");
+      const spec = this.opts.mounted.find((m) => m.collection === event.collection);
+      const recSeq = spec?.getSeq?.(record) ?? defaultNum(record, "seq");
+      const recRev = spec?.getRev?.(record) ?? defaultNum(record, "rev");
+      // Refuse stale hydrations rather than fabricating a newer version with Math.max.
+      if (recSeq !== undefined && recSeq < event.seq) return false;
+      if (recSeq === undefined && recRev !== undefined && recRev < event.rev) return false;
+      if (recSeq === undefined && recRev === undefined && meta.seq !== null && meta.seq < event.seq) return false;
       return this.store.apply({
         collection: event.collection, id: event.id,
-        rev: recRev !== undefined ? Math.max(event.rev, recRev) : event.rev,
-        seq: recSeq !== undefined ? Math.max(event.seq, recSeq) : event.seq,
-        deleted: false, record,
+        rev: recRev ?? event.rev, seq: recSeq ?? event.seq, deleted: false, record,
       }).changed;
     } catch (error) {
       if (error instanceof SpineTransportError && error.status === 404) return false;

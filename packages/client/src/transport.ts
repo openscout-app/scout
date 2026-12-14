@@ -1,6 +1,7 @@
 import type { SpineFetchInit, SpineFetchLike, SpineMeta, SpineRequestOptions, SpineTransportConfig } from "./types.js";
 
 const DEFAULT_TIMEOUT_MS = 10_000;
+const MAX_SAFE_BIGINT = BigInt(Number.MAX_SAFE_INTEGER);
 type BaseErrOpts = { status?: number; code?: string; meta?: SpineMeta; cause?: unknown };
 
 export class SpineError extends Error {
@@ -51,11 +52,18 @@ export class SpineTransportError extends SpineError {
   }
 }
 
+/** Parses an exact non-negative decimal integer <= `Number.MAX_SAFE_INTEGER` (never rounds). */
+export function parseSafeSeq(raw: string | undefined | null): number | undefined {
+  const s = raw?.trim() ?? "";
+  if (!/^\d+$/.test(s)) return undefined;
+  const big = BigInt(s);
+  return big <= MAX_SAFE_BIGINT ? Number(big) : undefined;
+}
+
 export function readSpineMeta(headers: Headers): SpineMeta {
-  const rawSeq = headers.get("scout-seq")?.trim() ?? "";
-  const seq = /^\d+$/.test(rawSeq) ? Number(rawSeq) : null;
+  const seq = parseSafeSeq(headers.get("scout-seq")) ?? null;
   const store = headers.get("scout-store")?.trim() || null;
-  return { seq: seq !== null && Number.isSafeInteger(seq) ? seq : null, store };
+  return { seq, store };
 }
 
 export interface RequestErrorContext {
@@ -94,6 +102,17 @@ export function createSpineStatusError(
   return new SpineTransportError(detail, { status, code, meta, retryable: status === undefined || status === 408 || status === 429 || status >= 500 });
 }
 
+export function serializeJsonBody(value: unknown): string {
+  try {
+    const serialized = JSON.stringify(value);
+    if (serialized === undefined) throw new TypeError("JSON.stringify returned undefined");
+    return serialized;
+  } catch (cause) {
+    const msg = cause instanceof Error ? cause.message : String(cause);
+    throw new SpineTransportError(`Failed to serialize Spine request body: ${msg}`, { retryable: false, cause });
+  }
+}
+
 async function parseErrorBody(response: Response): Promise<Record<string, unknown>> {
   const text = await response.text().catch(() => "");
   if (!text) return {};
@@ -108,7 +127,7 @@ async function parseErrorBody(response: Response): Promise<Record<string, unknow
 interface IsolatedSignal {
   signal: AbortSignal;
   clearTimeoutOnly: () => void;
-  cleanup: () => void;
+  cleanup: (abortInternal?: boolean) => void;
   wasTimedOut: () => boolean;
   wasCallerAborted: () => boolean;
 }
@@ -123,7 +142,11 @@ function createIsolatedSignal(callerSignal?: AbortSignal, timeoutMs?: number): I
     timer = setTimeout(() => { timedOut = true; controller.abort(new Error(`Spine request timed out after ${timeoutMs}ms`)); }, timeoutMs);
   }
   const clearTimeoutOnly = () => { if (timer !== undefined) { clearTimeout(timer); timer = undefined; } };
-  const cleanup = () => { clearTimeoutOnly(); callerSignal?.removeEventListener("abort", onCallerAbort); };
+  const cleanup = (abortInternal = false) => {
+    clearTimeoutOnly();
+    callerSignal?.removeEventListener("abort", onCallerAbort);
+    if (abortInternal && !controller.signal.aborted) controller.abort();
+  };
   return {
     signal: controller.signal, clearTimeoutOnly, cleanup,
     wasTimedOut: () => timedOut, wasCallerAborted: () => callerAborted || Boolean(callerSignal?.aborted),
@@ -171,12 +194,12 @@ export class SpineTransport {
   }
 
   async requestJson<T = unknown>(
-    method: string, path: string, opts?: { body?: unknown; request?: SpineRequestOptions; context?: RequestErrorContext },
+    method: string, path: string, opts?: { body?: unknown; rawBody?: string; request?: SpineRequestOptions; context?: RequestErrorContext },
   ): Promise<SpineJsonResult<T>> {
+    const body = opts?.rawBody !== undefined ? opts.rawBody : opts?.body !== undefined ? serializeJsonBody(opts.body) : undefined;
     const isolated = createIsolatedSignal(opts?.request?.signal, opts?.request?.timeoutMs ?? this.timeoutMs);
     try {
       const headers: Record<string, string> = { accept: "application/json", ...opts?.request?.headers };
-      const body = opts?.body !== undefined ? JSON.stringify(opts.body) : undefined;
       if (body !== undefined) headers["content-type"] ??= "application/json";
       const { response, meta } = await this.open(method, path, headers, isolated, body, opts?.context);
       const text = await response.text();
@@ -193,7 +216,7 @@ export class SpineTransport {
       const { response, meta } = await this.open("GET", path, headers, isolated, undefined, opts?.context);
       if (!response.body) throw new SpineTransportError("Spine SSE response had no readable body", { status: response.status, meta, retryable: true });
       isolated.clearTimeoutOnly();
-      return { response, meta, cleanup: isolated.cleanup };
-    } catch (error) { isolated.cleanup(); throw this.wrapError(error, isolated); }
+      return { response, meta, cleanup: () => isolated.cleanup(true) };
+    } catch (error) { isolated.cleanup(true); throw this.wrapError(error, isolated); }
   }
 }

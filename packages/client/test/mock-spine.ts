@@ -35,6 +35,7 @@ export interface MockSpineServer {
   storeEpoch: string;
   readonly seq: number;
   readonly minSeq: number;
+  readonly activeSubscribers: number;
   readonly lastEventIds: string[];
   readonly getCalls: Array<{ collection: string; id: string }>;
   readonly commandAttempts: Map<string, number>;
@@ -359,6 +360,7 @@ export function createMockSpineServer(opts?: {
     set storeEpoch(v: string) { storeEpoch = v; },
     get seq() { return seq; },
     get minSeq() { return minSeq; },
+    get activeSubscribers() { return subscribers.size; },
     lastEventIds,
     getCalls,
     commandAttempts,

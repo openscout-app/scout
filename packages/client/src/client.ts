@@ -1,5 +1,6 @@
 import {
-  CursorExpiredError, SpineError, SpineTransport, SpineTransportError, StoreEpochMismatchError, createSpineStatusError,
+  CursorExpiredError, SpineError, SpineTransport, SpineTransportError, StoreEpochMismatchError,
+  createSpineStatusError, parseSafeSeq, serializeJsonBody,
 } from "./transport.js";
 import type {
   SpineChangeEvent, SpineChangeOp, SpineChangesParams, SpineChangesResponse, SpineClientConfig, SpineCollection,
@@ -46,35 +47,61 @@ function assertStoreEpoch(expected: string | undefined, actual: string | null | 
   }
 }
 
-/** Parses SSE `id:` of the form `<storeEpoch>:<seq>` or `<seq>`. */
+/** Parses SSE `id:` of the form `<storeEpoch>:<seq>` or `<seq>` (returns empty on unsafe integers). */
 export function parseEventId(rawId: string | undefined): { storeEpoch?: string; seq?: number } {
   const trimmed = rawId?.trim();
   if (!trimmed) return {};
   const sep = trimmed.lastIndexOf(":");
   if (sep > 0) {
-    const seqStr = trimmed.slice(sep + 1);
-    if (/^\d+$/.test(seqStr)) return { storeEpoch: trimmed.slice(0, sep), seq: Number(seqStr) };
+    const seq = parseSafeSeq(trimmed.slice(sep + 1));
+    if (seq !== undefined) return { storeEpoch: trimmed.slice(0, sep), seq };
   }
-  return /^\d+$/.test(trimmed) ? { seq: Number(trimmed) } : {};
+  const seq = parseSafeSeq(trimmed);
+  return seq !== undefined ? { seq } : {};
+}
+
+function parseEventIdStrict(rawId: string | undefined, meta: SpineMeta): { storeEpoch?: string; seq?: number } {
+  const trimmed = rawId?.trim();
+  if (!trimmed) return {};
+  const sep = trimmed.lastIndexOf(":");
+  const suffix = sep > 0 ? trimmed.slice(sep + 1) : trimmed;
+  if (/^-?\d+$/.test(suffix)) {
+    const seq = parseSafeSeq(suffix);
+    if (seq === undefined) {
+      throw new SpineTransportError(`Unsafe spine sequence number in SSE id: ${trimmed}`, { meta, retryable: false });
+    }
+    return sep > 0 ? { storeEpoch: trimmed.slice(0, sep), seq } : { seq };
+  }
+  return {};
 }
 
 export const formatEventId = (storeEpoch: string | undefined, seq: number): string =>
   storeEpoch ? `${storeEpoch}:${seq}` : String(seq);
 
 function normalizeChangeEvent<T>(
-  raw: Record<string, unknown>, fallbackStore: string, parsedId?: { storeEpoch?: string; seq?: number },
+  raw: Record<string, unknown>, fallbackStore: string, parsedId?: { storeEpoch?: string; seq?: number }, meta?: SpineMeta,
 ): SpineChangeEvent<T> {
-  const seq = typeof raw.seq === "number" && Number.isFinite(raw.seq) ? raw.seq : (parsedId?.seq ?? 0);
+  let seq: number;
+  if (raw.seq !== undefined) {
+    if (typeof raw.seq !== "number" || !Number.isSafeInteger(raw.seq) || raw.seq < 0) {
+      throw new SpineTransportError(`Unsafe spine sequence number in change event: ${String(raw.seq)}`, { meta, retryable: false });
+    }
+    seq = raw.seq;
+  } else if (parsedId?.seq !== undefined) {
+    seq = parsedId.seq;
+  } else {
+    throw new SpineTransportError("Spine change event is missing a valid sequence number", { meta, retryable: false });
+  }
   const storeEpoch = (typeof raw.storeEpoch === "string" && raw.storeEpoch) || parsedId?.storeEpoch || fallbackStore;
   const op: SpineChangeOp = raw.op === "delete" || raw.op === "remove" || raw.op === "tombstone"
     ? "delete" : raw.op === "invalidate" ? "invalidate" : "upsert";
   const refOnly = Boolean(raw.refOnly);
+  const rev = typeof raw.rev === "number" && Number.isSafeInteger(raw.rev) && raw.rev >= 0 ? raw.rev : seq;
   return {
     seq, storeEpoch, eventId: formatEventId(storeEpoch || undefined, seq),
     collection: String(raw.collection ?? raw.coll ?? "") as SpineCollection,
     id: String(raw.id ?? raw.recordId ?? ""),
-    rev: typeof raw.rev === "number" && Number.isFinite(raw.rev) ? raw.rev : seq,
-    op, ts: typeof raw.ts === "number" ? raw.ts : undefined, idem: typeof raw.idem === "string" ? raw.idem : undefined,
+    rev, op, ts: typeof raw.ts === "number" ? raw.ts : undefined, idem: typeof raw.idem === "string" ? raw.idem : undefined,
     refOnly, record: refOnly || op === "delete" ? undefined : (raw.record as T | undefined),
   };
 }
@@ -83,8 +110,11 @@ interface RawSseFrame { event: string; id?: string; data: string; retryMs?: numb
 
 async function* parseSseFrames(body: ReadableStream<Uint8Array>, signal?: AbortSignal): AsyncGenerator<RawSseFrame> {
   const reader = body.getReader();
+  const onAbort = () => { void reader.cancel().catch(() => {}); };
+  if (signal) signal.aborted ? onAbort() : signal.addEventListener("abort", onAbort, { once: true });
   const decoder = new TextDecoder("utf-8");
-  let buf = "", event = "message", id: string | undefined, data: string[] = [], retryMs: number | undefined;
+  let buf = "", event = "message", id: string | undefined, data: string[] = [], retryMs: number | undefined, pendingCR = false;
+
   const applyLine = (line: string) => {
     if (!line || line.startsWith(":")) return;
     const colon = line.indexOf(":");
@@ -96,27 +126,50 @@ async function* parseSseFrames(body: ReadableStream<Uint8Array>, signal?: AbortS
     else if (field === "event") event = val;
     else if (field === "retry" && /^\d+$/.test(val)) retryMs = Number(val);
   };
+
   const flush = (): RawSseFrame | undefined => {
-    if (data.length === 0 && id === undefined && event === "message") { retryMs = undefined; return undefined; }
+    if (data.length === 0 && id === undefined && event === "message" && retryMs === undefined) return undefined;
     const frame: RawSseFrame = { event: event || "message", id, data: data.join("\n"), retryMs };
     event = "message"; id = undefined; data = []; retryMs = undefined;
     return frame;
   };
+
   try {
     while (!signal?.aborted) {
       const { value, done } = await reader.read();
-      if (done) { buf += decoder.decode(); break; }
-      buf += decoder.decode(value, { stream: true });
-      for (let idx = buf.search(/\r\n|\n|\r/); idx !== -1; idx = buf.search(/\r\n|\n|\r/)) {
-        const line = buf.slice(0, idx);
-        buf = buf.slice(idx + (buf[idx] === "\r" && buf[idx + 1] === "\n" ? 2 : 1));
-        if (line.length === 0) { const f = flush(); if (f) yield f; } else applyLine(line);
+      if (signal?.aborted) return;
+      let chunk = done ? decoder.decode() : decoder.decode(value, { stream: true });
+      if (chunk.length > 0 && pendingCR) {
+        pendingCR = false;
+        if (chunk[0] === "\n") chunk = chunk.slice(1);
       }
+      buf += chunk;
+      for (let idx = buf.search(/\r\n|\n|\r/); idx !== -1; idx = buf.search(/\r\n|\n|\r/)) {
+        if (signal?.aborted) return;
+        const line = buf.slice(0, idx);
+        const isCR = buf[idx] === "\r";
+        const isCRLF = isCR && buf[idx + 1] === "\n";
+        if (isCR && idx === buf.length - 1 && !done) pendingCR = true;
+        buf = buf.slice(idx + (isCRLF ? 2 : 1));
+        if (line.length === 0) {
+          const f = flush();
+          if (f) {
+            if (signal?.aborted) return;
+            yield f;
+            if (signal?.aborted) return;
+          }
+        } else {
+          applyLine(line);
+        }
+      }
+      if (done) break;
     }
+    if (signal?.aborted) return;
     if (buf.length > 0) applyLine(buf);
     const trailing = flush();
-    if (trailing && trailing.data.length > 0) yield trailing;
+    if (trailing && (trailing.data.length > 0 || trailing.retryMs !== undefined)) yield trailing;
   } finally {
+    signal?.removeEventListener("abort", onAbort);
     await reader.cancel().catch(() => {});
   }
 }
@@ -181,7 +234,7 @@ export class SpineClient {
     const rawList = Array.isArray(data.changes) ? data.changes : Array.isArray(data.items) ? data.items : [];
     const changes = rawList
       .filter((row): row is Record<string, unknown> => Boolean(row && typeof row === "object"))
-      .map((row) => normalizeChangeEvent<T>(row, fallbackStore));
+      .map((row) => normalizeChangeEvent<T>(row, fallbackStore, undefined, meta));
     const lastSeq = changes.length > 0 ? changes[changes.length - 1]!.seq : undefined;
     return { changes, nextAfter: typeof data.nextAfter === "number" ? data.nextAfter : lastSeq, hasMore: Boolean(data.hasMore), meta };
   }
@@ -199,16 +252,16 @@ export class SpineClient {
       const headers: Record<string, string> = {};
       if (connectedOnce || currentStore) headers["Last-Event-ID"] = formatEventId(currentStore, cursorSeq);
       if (currentStore) headers["Scout-Store"] = currentStore;
-      let cleanup: (() => void) | undefined, reconnectError: Error | undefined;
+      let cleanup: (() => void) | undefined, bodyToCancel: ReadableStream<Uint8Array> | null = null, reconnectError: Error | undefined;
       try {
         const stream = await this.transport.openStream(`/v1/changes/stream?after=${encodeURIComponent(String(cursorSeq))}`, {
           request: { signal: params.signal, headers }, context: { after: cursorSeq, expectedStore: currentStore },
         });
         cleanup = stream.cleanup;
+        bodyToCancel = stream.response.body;
         assertStoreEpoch(currentStore, stream.meta.store, cursorSeq, stream.meta);
         currentStore ??= stream.meta.store ?? undefined;
         connectedOnce = true;
-        attempts = 0;
 
         for await (const frame of parseSseFrames(stream.response.body!, params.signal)) {
           if (frame.retryMs !== undefined) serverRetryMs = frame.retryMs;
@@ -223,10 +276,13 @@ export class SpineClient {
             throw new SpineTransportError("Malformed JSON in Spine SSE frame", { meta: stream.meta, retryable: true, cause });
           }
           if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) continue;
-          const event = normalizeChangeEvent<T>(parsed as Record<string, unknown>, currentStore ?? stream.meta.store ?? "", parseEventId(frame.id));
+          const parsedId = parseEventIdStrict(frame.id, stream.meta);
+          const event = normalizeChangeEvent<T>(parsed as Record<string, unknown>, currentStore ?? stream.meta.store ?? "", parsedId, stream.meta);
           assertStoreEpoch(currentStore, event.storeEpoch, cursorSeq, stream.meta, event.seq);
           if (!currentStore && event.storeEpoch) currentStore = event.storeEpoch;
           if (event.seq <= cursorSeq) continue;
+          attempts = 0;
+          if (params.signal?.aborted) return;
           cursorSeq = event.seq;
           yield event;
         }
@@ -238,7 +294,10 @@ export class SpineClient {
           || params.signal?.aborted || !reconnect;
         if (fatal) throw error;
         reconnectError = error instanceof Error ? error : new Error(String(error));
-      } finally { cleanup?.(); }
+      } finally {
+        if (bodyToCancel && !bodyToCancel.locked) await bodyToCancel.cancel().catch(() => {});
+        cleanup?.();
+      }
 
       attempts += 1;
       if (attempts > maxAttempts) { if (reconnectError) throw reconnectError; return; }
@@ -255,15 +314,21 @@ export class SpineClient {
   ): Promise<SpineCommandResponse<TResult>> {
     const idem = input.idem?.trim();
     if (!idem) throw new SpineTransportError("POST /v1/commands requires a non-empty idempotency key (idem)");
+    // Serialize once before retrying so local JSON errors fail fast and caller mutations cannot alter wire bytes.
+    const rawBody = serializeJsonBody({
+      operation: input.operation, payload: input.payload, idem,
+      ...(input.requesterId !== undefined ? { requesterId: input.requesterId } : {}),
+    });
     const retry = { ...this.commandRetry, ...options?.retry };
     const maxAttempts = Math.max(1, retry.maxAttempts);
-    const body = { operation: input.operation, payload: input.payload, idem, ...(input.requesterId !== undefined ? { requesterId: input.requesterId } : {}) };
     const headers = { ...options?.headers, "Idempotency-Key": idem };
 
     let lastError: unknown;
     for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
       try {
-        const { data, meta } = await this.transport.requestJson<Record<string, unknown>>("POST", "/v1/commands", { body, request: { ...options, headers } });
+        const { data, meta } = await this.transport.requestJson<Record<string, unknown>>("POST", "/v1/commands", {
+          rawBody, request: { ...options, headers },
+        });
         return {
           seq: typeof data.seq === "number" ? data.seq : (meta.seq ?? 0),
           record: data.record as TResult,

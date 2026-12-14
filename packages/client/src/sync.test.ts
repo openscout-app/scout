@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import {
   MonotonicRecordStore,
+  StoreEpochMismatchError,
   createSpineClient,
   createSyncEngine,
   newest,
@@ -226,7 +227,8 @@ describe("SpineSyncEngine 3-step loop & resync recovery", () => {
     }
   });
 
-  test("chaos soak over UDS: 50 random disconnects with upserts, updates, refOnly, and deletes converge 100% with server", async () => {
+  test("chaos soak over UDS: 50 disconnects with upserts, updates, refOnly, and deletes converge 100% with server", async () => {
+    let reconnects = 0;
     const client = createSpineClient({ socketPath: server.socketPath });
     const engine = createSyncEngine({
       client,
@@ -234,11 +236,17 @@ describe("SpineSyncEngine 3-step loop & resync recovery", () => {
       initialRetryMs: 1,
       maxRetryMs: 5,
       jitterRatio: 0,
+      onReconnect: () => { reconnects += 1; },
     });
 
     try {
       await engine.start();
       let drops = 0;
+      const waitConnected = async () => {
+        for (let t = 0; t < 200 && server.activeSubscribers === 0; t += 1) {
+          await new Promise((r) => setTimeout(r, 1));
+        }
+      };
 
       for (let step = 1; step <= 80; step += 1) {
         const slot = `rec-${step % 20}`;
@@ -251,18 +259,279 @@ describe("SpineSyncEngine 3-step loop & resync recovery", () => {
         }
 
         if (drops < 50 && step <= 50) {
+          await waitConnected();
           drops += 1;
           server.disconnectAllStreams(drops <= 2 ? "error" : "close");
-          await new Promise((r) => setTimeout(r, 2));
+          await waitConnected();
         }
       }
 
       await engine.waitForSeq(80, 10_000);
+      expect(drops).toBe(50);
+      expect(reconnects).toBeGreaterThanOrEqual(50);
       const clientSnapshot = engine.store.list<MockRecord>("messages").sort((a, b) => a.id.localeCompare(b.id));
       const serverSnapshot = server.snapshot("messages");
       expect(clientSnapshot).toEqual(serverSnapshot);
     } finally {
       await engine.stop();
+    }
+  });
+
+  test("B2: stale refOnly GET never fabricates a higher version or overwrites newer stored state", async () => {
+    const client = createSpineClient({
+      baseUrl: "http://spine.local",
+      fetch: async (url) => {
+        const path = new URL(url).pathname;
+        if (path === "/v1/messages") {
+          return new Response(JSON.stringify({ items: [{ id: "x", rev: 5, seq: 5, body: "v5-current" }], hasMore: false }), {
+            status: 200,
+            headers: { "content-type": "application/json", "Scout-Seq": "5", "Scout-Store": "ep-1" },
+          });
+        }
+        if (path === "/v1/messages/x") {
+          // Stale read returning (4, 4) for a refOnly event at (6, 6).
+          return new Response(JSON.stringify({ record: { id: "x", rev: 4, seq: 4, body: "stale-v4" } }), {
+            status: 200,
+            headers: { "content-type": "application/json", "Scout-Seq": "6", "Scout-Store": "ep-1" },
+          });
+        }
+        if (path === "/v1/messages/y") {
+          // Stale header-only read (no seq/rev on body, Scout-Seq: 4 < event.seq 7).
+          return new Response(JSON.stringify({ record: { id: "y", body: "stale-header-only" } }), {
+            status: 200,
+            headers: { "content-type": "application/json", "Scout-Seq": "4", "Scout-Store": "ep-1" },
+          });
+        }
+        if (path === "/v1/changes/stream") {
+          const sse = [
+            'id: ep-1:6\ndata: {"seq":6,"rev":6,"coll":"messages","id":"x","op":"upsert","refOnly":true}\n\n',
+            'id: ep-1:7\ndata: {"seq":7,"rev":7,"coll":"messages","id":"y","op":"upsert","refOnly":true}\n\n',
+          ].join("");
+          return new Response(new ReadableStream({
+            start(c) { c.enqueue(new TextEncoder().encode(sse)); },
+          }), {
+            status: 200,
+            headers: { "content-type": "text/event-stream", "Scout-Seq": "7", "Scout-Store": "ep-1" },
+          });
+        }
+        return new Response("not found", { status: 404 });
+      },
+    });
+
+    const engine = createSyncEngine({ client, mounted: [{ collection: "messages" }] });
+    try {
+      await engine.start();
+      await engine.waitForSeq(7);
+      // Baseline (5, 5) MUST survive untouched; stale (4, 4) MUST NOT overwrite it.
+      const x = engine.store.getEntry<{ id: string; body: string }>("messages", "x");
+      expect(x?.seq).toBe(5);
+      expect(x?.rev).toBe(5);
+      expect(x?.record?.body).toBe("v5-current");
+      // Stale header-only GET for y MUST NOT be fabricated into (7, 7).
+      expect(engine.store.get("messages", "y")).toBeUndefined();
+    } finally {
+      await engine.stop();
+    }
+  });
+
+  test("B3: missing Scout-Seq on page 1 never permits mixed-epoch baseline publication", async () => {
+    let call = 0;
+    const mkMixedClient = (stabilizeOnRetry: boolean) =>
+      createSpineClient({
+        baseUrl: "http://spine.local",
+        fetch: async (url) => {
+          const path = new URL(url).pathname;
+          if (path === "/v1/conversations") {
+            call += 1;
+            const epoch = stabilizeOnRetry && call > 1 ? "epoch-B" : "epoch-A";
+            const headers: Record<string, string> = { "content-type": "application/json", "Scout-Store": epoch };
+            if (stabilizeOnRetry && call > 1) headers["Scout-Seq"] = "2";
+            return new Response(JSON.stringify({ items: [{ id: `conv-${epoch}`, rev: 1, seq: 1 }], hasMore: false }), { status: 200, headers });
+          }
+          if (path === "/v1/messages") {
+            return new Response(JSON.stringify({ items: [{ id: "msg-epoch-B", rev: 2, seq: 2 }], hasMore: false }), {
+              status: 200,
+              headers: { "content-type": "application/json", "Scout-Seq": "2", "Scout-Store": "epoch-B" },
+            });
+          }
+          if (path === "/v1/changes/stream") {
+            return new Response(new ReadableStream({ start() {} }), {
+              status: 200,
+              headers: { "content-type": "text/event-stream", "Scout-Seq": "2", "Scout-Store": "epoch-B" },
+            });
+          }
+          return new Response("not found", { status: 404 });
+        },
+      });
+
+    // 1. Persistent mixed epoch A (seq=null) + epoch B (seq=2) throws StoreEpochMismatchError with zero published records.
+    const failing = createSyncEngine({
+      client: mkMixedClient(false),
+      mounted: [{ collection: "conversations" }, { collection: "messages" }],
+    });
+    await expect(failing.start()).rejects.toBeInstanceOf(StoreEpochMismatchError);
+    expect(failing.store.size).toBe(0);
+    expect(failing.storeEpoch).toBeNull();
+
+    // 2. When retry stabilizes on epoch-B, ONLY epoch-B records are published (no leaked epoch-A records).
+    call = 0;
+    const recovering = createSyncEngine({
+      client: mkMixedClient(true),
+      mounted: [{ collection: "conversations" }, { collection: "messages" }],
+    });
+    try {
+      const baseline = await recovering.start();
+      expect(baseline).toEqual({ seq: 2, storeEpoch: "epoch-B", resync: false });
+      expect(recovering.store.get("conversations", "conv-epoch-A")).toBeUndefined();
+      expect(recovering.store.get("conversations", "conv-epoch-B")).toBeDefined();
+      expect(recovering.store.get("messages", "msg-epoch-B")).toBeDefined();
+    } finally {
+      await recovering.stop();
+    }
+  });
+
+  test("B4: stop() during bootstrap blocks post-stop publication, concurrent start() is idempotent, and restart across epoch replaces state", async () => {
+    // 1. stop() mid-bootstrap prevents publication & onSynced.
+    let releasePage!: () => void;
+    let bootstrapCalls = 0;
+    let syncedCount = 0;
+    const gatedClient = createSpineClient({
+      baseUrl: "http://spine.local",
+      fetch: async (url) => {
+        const path = new URL(url).pathname;
+        if (path === "/v1/messages") {
+          bootstrapCalls += 1;
+          await new Promise<void>((r) => { releasePage = r; });
+          return new Response(JSON.stringify({ items: [{ id: "m1", rev: 1, seq: 1 }], hasMore: false }), {
+            status: 200,
+            headers: { "content-type": "application/json", "Scout-Seq": "1", "Scout-Store": "ep-1" },
+          });
+        }
+        return new Response(new ReadableStream({ start() {} }), {
+          status: 200,
+          headers: { "content-type": "text/event-stream", "Scout-Seq": "1", "Scout-Store": "ep-1" },
+        });
+      },
+    });
+
+    const engine = createSyncEngine({
+      client: gatedClient,
+      mounted: [{ collection: "messages" }],
+      onSynced: () => { syncedCount += 1; },
+    });
+
+    // Concurrent start() returns the exact same in-flight promise (only 1 bootstrap call).
+    const p1 = engine.start();
+    const p2 = engine.start();
+    expect(p1).toBe(p2);
+    expect(bootstrapCalls).toBe(1);
+
+    // Stop while bootstrap is still awaiting page response, then release the page.
+    const stopPromise = engine.stop();
+    releasePage();
+    await stopPromise;
+    await expect(p1).rejects.toThrow();
+
+    expect(syncedCount).toBe(0);
+    expect(engine.store.size).toBe(0);
+    expect(engine.seq).toBeNull();
+    expect(engine.storeEpoch).toBeNull();
+
+    // 2. Restarting on a different store epoch atomically replaces stale records from the old epoch.
+    server.commit({ collection: "messages", id: "old-ep", record: { id: "old-ep", conversationId: "c1", body: "stale" } });
+    const liveClient = createSpineClient({ socketPath: server.socketPath });
+    const restartEngine = createSyncEngine({
+      client: liveClient,
+      mounted: [{ collection: "messages", params: { filter: { conversationId: "c1" }, limit: 50 } }],
+    });
+    await restartEngine.start();
+    expect(restartEngine.store.get<MockRecord>("messages", "old-ep")?.body).toBe("stale");
+    await restartEngine.stop();
+
+    server.switchStoreEpoch("store-v2-after-stop", [
+      { collection: "messages", record: { id: "fresh-ep", conversationId: "c1", body: "fresh" } },
+    ]);
+    try {
+      const baseline = await restartEngine.start();
+      expect(baseline.storeEpoch).toBe("store-v2-after-stop");
+      expect(baseline.resync).toBe(true);
+      expect(restartEngine.store.get("messages", "old-ep")).toBeUndefined();
+      expect(restartEngine.store.get<MockRecord>("messages", "fresh-ep")?.body).toBe("fresh");
+    } finally {
+      await restartEngine.stop();
+    }
+  });
+
+  test("B5: transient failure during 410 resync never escapes as an unhandled rejection and recovers automatically", async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => { unhandled.push(reason); };
+    process.on("unhandledRejection", onUnhandled);
+
+    let listCalls = 0;
+    let streamCalls = 0;
+    const errors: Error[] = [];
+    let recoveredResolve!: () => void;
+    const recovered = new Promise<void>((r) => { recoveredResolve = r; });
+
+    const client = createSpineClient({
+      baseUrl: "http://spine.local",
+      fetch: async (url) => {
+        const path = new URL(url).pathname;
+        if (path === "/v1/messages") {
+          listCalls += 1;
+          if (listCalls === 1) {
+            return new Response(JSON.stringify({ items: [{ id: "m1", rev: 1, seq: 1, body: "init" }], hasMore: false }), {
+              status: 200,
+              headers: { "content-type": "application/json", "Scout-Seq": "1", "Scout-Store": "ep-1" },
+            });
+          }
+          if (listCalls <= 3) {
+            // Two transient 503 failures during 410 resync bootstrap.
+            return new Response(JSON.stringify({ message: "restarting" }), { status: 503 });
+          }
+          return new Response(JSON.stringify({ items: [{ id: "m2", rev: 1, seq: 10, body: "recovered" }], hasMore: false }), {
+            status: 200,
+            headers: { "content-type": "application/json", "Scout-Seq": "10", "Scout-Store": "ep-1" },
+          });
+        }
+        if (path === "/v1/changes/stream") {
+          streamCalls += 1;
+          if (streamCalls === 1) {
+            return new Response(JSON.stringify({ code: "cursor_expired", minSeq: 8 }), {
+              status: 410,
+              headers: { "content-type": "application/json", "Scout-Seq": "10", "Scout-Store": "ep-1" },
+            });
+          }
+          return new Response(new ReadableStream({ start() {} }), {
+            status: 200,
+            headers: { "content-type": "text/event-stream", "Scout-Seq": "10", "Scout-Store": "ep-1" },
+          });
+        }
+        return new Response("not found", { status: 404 });
+      },
+    });
+
+    const engine = createSyncEngine({
+      client,
+      mounted: [{ collection: "messages" }],
+      initialRetryMs: 2,
+      maxRetryMs: 10,
+      jitterRatio: 0,
+      onError: (err) => { errors.push(err); },
+      onSynced: (info) => { if (info.resync) recoveredResolve(); },
+    });
+
+    try {
+      await engine.start();
+      await recovered;
+      expect(listCalls).toBe(4);
+      expect(errors.length).toBe(2);
+      expect(engine.store.get("messages", "m1")).toBeUndefined();
+      expect(engine.store.get<{ body: string }>("messages", "m2")?.body).toBe("recovered");
+      expect(unhandled).toHaveLength(0);
+    } finally {
+      await engine.stop();
+      process.off("unhandledRejection", onUnhandled);
     }
   });
 });
