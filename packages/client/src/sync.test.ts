@@ -277,9 +277,9 @@ describe("SpineSyncEngine 3-step loop & resync recovery", () => {
     }
   });
 
-  test("B2: stale refOnly GET never fabricates a higher version or overwrites newer stored state", async () => {
+  test("B2: stale, conflicting, or unverifiable refOnly GET never fabricates a higher version or overwrites newer state", async () => {
     const client = createSpineClient({
-      baseUrl: "http://spine.local",
+      baseUrl: "http://localhost",
       fetch: async (url) => {
         const path = new URL(url).pathname;
         if (path === "/v1/messages") {
@@ -302,16 +302,32 @@ describe("SpineSyncEngine 3-step loop & resync recovery", () => {
             headers: { "content-type": "application/json", "Scout-Seq": "4", "Scout-Store": "ep-1" },
           });
         }
+        if (path === "/v1/messages/z") {
+          // Unverifiable read: no record.seq, no record.rev, and no Scout-Seq header at all!
+          return new Response(JSON.stringify({ record: { id: "z", body: "unverifiable" } }), {
+            status: 200,
+            headers: { "content-type": "application/json", "Scout-Store": "ep-1" },
+          });
+        }
+        if (path === "/v1/messages/w") {
+          // Conflicting read: record.seq === event.seq (9) but record.rev (4) < event.rev (9)!
+          return new Response(JSON.stringify({ record: { id: "w", seq: 9, rev: 4, body: "conflicting-rev" } }), {
+            status: 200,
+            headers: { "content-type": "application/json", "Scout-Seq": "9", "Scout-Store": "ep-1" },
+          });
+        }
         if (path === "/v1/changes/stream") {
           const sse = [
             'id: ep-1:6\ndata: {"seq":6,"rev":6,"coll":"messages","id":"x","op":"upsert","refOnly":true}\n\n',
             'id: ep-1:7\ndata: {"seq":7,"rev":7,"coll":"messages","id":"y","op":"upsert","refOnly":true}\n\n',
+            'id: ep-1:8\ndata: {"seq":8,"rev":8,"coll":"messages","id":"z","op":"upsert","refOnly":true}\n\n',
+            'id: ep-1:9\ndata: {"seq":9,"rev":9,"coll":"messages","id":"w","op":"upsert","refOnly":true}\n\n',
           ].join("");
           return new Response(new ReadableStream({
             start(c) { c.enqueue(new TextEncoder().encode(sse)); },
           }), {
             status: 200,
-            headers: { "content-type": "text/event-stream", "Scout-Seq": "7", "Scout-Store": "ep-1" },
+            headers: { "content-type": "text/event-stream", "Scout-Seq": "9", "Scout-Store": "ep-1" },
           });
         }
         return new Response("not found", { status: 404 });
@@ -321,14 +337,14 @@ describe("SpineSyncEngine 3-step loop & resync recovery", () => {
     const engine = createSyncEngine({ client, mounted: [{ collection: "messages" }] });
     try {
       await engine.start();
-      await engine.waitForSeq(7);
-      // Baseline (5, 5) MUST survive untouched; stale (4, 4) MUST NOT overwrite it.
+      await engine.waitForSeq(9);
       const x = engine.store.getEntry<{ id: string; body: string }>("messages", "x");
       expect(x?.seq).toBe(5);
       expect(x?.rev).toBe(5);
       expect(x?.record?.body).toBe("v5-current");
-      // Stale header-only GET for y MUST NOT be fabricated into (7, 7).
       expect(engine.store.get("messages", "y")).toBeUndefined();
+      expect(engine.store.get("messages", "z")).toBeUndefined();
+      expect(engine.store.get("messages", "w")).toBeUndefined();
     } finally {
       await engine.stop();
     }
@@ -338,7 +354,7 @@ describe("SpineSyncEngine 3-step loop & resync recovery", () => {
     let call = 0;
     const mkMixedClient = (stabilizeOnRetry: boolean) =>
       createSpineClient({
-        baseUrl: "http://spine.local",
+        baseUrl: "http://localhost",
         fetch: async (url) => {
           const path = new URL(url).pathname;
           if (path === "/v1/conversations") {
@@ -388,6 +404,73 @@ describe("SpineSyncEngine 3-step loop & resync recovery", () => {
     } finally {
       await recovering.stop();
     }
+
+    // 3. Page lacking Scout-Store fails closed even when /v1/head returns valid Scout-Store.
+    const missingStoreClient = createSpineClient({
+      baseUrl: "http://localhost",
+      fetch: async (url) => {
+        const path = new URL(url).pathname;
+        if (path === "/v1/head") {
+          return new Response(JSON.stringify({ nodeId: "n", storeId: "ep-1", storeEpoch: "ep-1", seq: 5, minSeq: 0, schema: 1 }), {
+            status: 200,
+            headers: { "content-type": "application/json", "Scout-Seq": "5", "Scout-Store": "ep-1" },
+          });
+        }
+        return new Response(JSON.stringify({ items: [{ id: "untrusted", rev: 1, seq: 1 }], hasMore: false }), {
+          status: 200,
+          headers: { "content-type": "application/json", "Scout-Seq": "5" }, // Missing Scout-Store!
+        });
+      },
+    });
+    const missingStoreEngine = createSyncEngine({ client: missingStoreClient, mounted: [{ collection: "messages" }] });
+    await expect(missingStoreEngine.start()).rejects.toBeInstanceOf(StoreEpochMismatchError);
+    expect(missingStoreEngine.store.size).toBe(0);
+    expect(missingStoreEngine.storeEpoch).toBeNull();
+
+    // 4. Resync failure due to missing Scout-Store fails closed and preserves last good baseline state.
+    let listPhase = 0;
+    let resyncErrResolve!: (e: Error) => void;
+    const resyncErrPromise = new Promise<Error>((r) => { resyncErrResolve = r; });
+    const preserveClient = createSpineClient({
+      baseUrl: "http://localhost",
+      fetch: async (url) => {
+        const path = new URL(url).pathname;
+        if (path === "/v1/messages") {
+          listPhase += 1;
+          if (listPhase === 1) {
+            return new Response(JSON.stringify({ items: [{ id: "good-1", rev: 1, seq: 3, body: "keep" }], hasMore: false }), {
+              status: 200,
+              headers: { "content-type": "application/json", "Scout-Seq": "3", "Scout-Store": "ep-good" },
+            });
+          }
+          // Subsequent resync pages omit Scout-Store -> must fail closed and preserve good-1!
+          return new Response(JSON.stringify({ items: [{ id: "bad-untagged", rev: 1, seq: 9 }], hasMore: false }), {
+            status: 200,
+            headers: { "content-type": "application/json", "Scout-Seq": "9" },
+          });
+        }
+        return new Response(JSON.stringify({ code: "cursor_expired", minSeq: 5 }), {
+          status: 410,
+          headers: { "content-type": "application/json", "Scout-Seq": "9", "Scout-Store": "ep-good" },
+        });
+      },
+    });
+    const preserveEngine = createSyncEngine({
+      client: preserveClient,
+      mounted: [{ collection: "messages" }],
+      onError: (err) => { resyncErrResolve(err); },
+    });
+    try {
+      await preserveEngine.start();
+      const err = await resyncErrPromise;
+      expect(err).toBeInstanceOf(StoreEpochMismatchError);
+      expect(preserveEngine.store.get<{ body: string }>("messages", "good-1")?.body).toBe("keep");
+      expect(preserveEngine.store.get("messages", "bad-untagged")).toBeUndefined();
+      expect(preserveEngine.seq).toBe(3);
+      expect(preserveEngine.storeEpoch).toBe("ep-good");
+    } finally {
+      await preserveEngine.stop();
+    }
   });
 
   test("B4: stop() during bootstrap blocks post-stop publication, concurrent start() is idempotent, and restart across epoch replaces state", async () => {
@@ -396,7 +479,7 @@ describe("SpineSyncEngine 3-step loop & resync recovery", () => {
     let bootstrapCalls = 0;
     let syncedCount = 0;
     const gatedClient = createSpineClient({
-      baseUrl: "http://spine.local",
+      baseUrl: "http://localhost",
       fetch: async (url) => {
         const path = new URL(url).pathname;
         if (path === "/v1/messages") {
@@ -460,6 +543,90 @@ describe("SpineSyncEngine 3-step loop & resync recovery", () => {
     } finally {
       await restartEngine.stop();
     }
+
+    // 3. Same-epoch restart reconciles deletions that happened while stopped (no stale ghosts).
+    server.commit({ collection: "messages", id: "ephemeral-1", record: { id: "ephemeral-1", conversationId: "c1", body: "temp" } });
+    const sameEpochEngine = createSyncEngine({
+      client: liveClient,
+      mounted: [{ collection: "messages", params: { filter: { conversationId: "c1" }, limit: 50 } }],
+    });
+    await sameEpochEngine.start();
+    expect(sameEpochEngine.store.get<MockRecord>("messages", "ephemeral-1")?.body).toBe("temp");
+    await sameEpochEngine.stop();
+
+    // Delete ephemeral-1 while stopped on the SAME epoch.
+    server.commit({ collection: "messages", id: "ephemeral-1", op: "delete" });
+    try {
+      const restarted = await sameEpochEngine.start();
+      expect(restarted.storeEpoch).toBe("store-v2-after-stop");
+      expect(sameEpochEngine.store.get("messages", "ephemeral-1")).toBeUndefined();
+      expect(sameEpochEngine.store.get<MockRecord>("messages", "fresh-ep")?.body).toBe("fresh");
+    } finally {
+      await sameEpochEngine.stop();
+    }
+
+    // 4. Generation-scoped hydration guard & waitForSeq isolation across rapid stop + restart.
+    let releaseOldGet!: () => void;
+    let oldGetStartedResolve!: () => void;
+    const oldGetStarted = new Promise<void>((r) => { oldGetStartedResolve = r; });
+    let genPhase = 1;
+    const raceClient = createSpineClient({
+      baseUrl: "http://localhost",
+      fetch: async (url) => {
+        const path = new URL(url).pathname;
+        if (path === "/v1/messages") {
+          const seq = genPhase === 1 ? 1 : 5;
+          return new Response(JSON.stringify({ items: [{ id: `gen-${genPhase}`, rev: seq, seq }], hasMore: false }), {
+            status: 200,
+            headers: { "content-type": "application/json", "Scout-Seq": String(seq), "Scout-Store": "ep-race" },
+          });
+        }
+        if (path === "/v1/messages/slow-old") {
+          oldGetStartedResolve();
+          // Intentionally ignore signal so we prove the post-await generation guard blocks mutation!
+          await new Promise<void>((r) => { releaseOldGet = r; });
+          return new Response(JSON.stringify({ record: { id: "slow-old", rev: 2, seq: 2, body: "zombie-from-gen1" } }), {
+            status: 200,
+            headers: { "content-type": "application/json", "Scout-Seq": "2", "Scout-Store": "ep-race" },
+          });
+        }
+        if (path === "/v1/changes/stream") {
+          const sse = genPhase === 1
+            ? 'id: ep-race:2\ndata: {"seq":2,"rev":2,"coll":"messages","id":"slow-old","op":"upsert","refOnly":true}\n\n'
+            : 'id: ep-race:6\ndata: {"seq":6,"rev":6,"coll":"messages","id":"gen-2-live","op":"upsert","record":{"id":"gen-2-live","rev":6,"seq":6}}\n\n';
+          return new Response(new ReadableStream({
+            start(c) { c.enqueue(new TextEncoder().encode(sse)); },
+          }), {
+            status: 200,
+            headers: { "content-type": "text/event-stream", "Scout-Seq": genPhase === 1 ? "2" : "6", "Scout-Store": "ep-race" },
+          });
+        }
+        return new Response("not found", { status: 404 });
+      },
+    });
+
+    const raceEngine = createSyncEngine({ client: raceClient, mounted: [{ collection: "messages" }] });
+    await raceEngine.start();
+    await oldGetStarted;
+
+    // Stop gen 1 without awaiting its stuck GET, switch to gen 2, restart, and register waitForSeq(6).
+    const stopOld = raceEngine.stop();
+    genPhase = 2;
+    await raceEngine.start();
+    const waitGen2 = raceEngine.waitForSeq(6);
+
+    // Release gen 1's slow GET now while gen 2 is active and waiting!
+    releaseOldGet();
+    await stopOld;
+
+    try {
+      // Gen 2's waiter MUST resolve (not rejected by gen 1's finally), and gen 1's zombie MUST NOT mutate store.
+      await waitGen2;
+      expect(raceEngine.store.get("messages", "slow-old")).toBeUndefined();
+      expect(raceEngine.store.get("messages", "gen-2-live")).toBeDefined();
+    } finally {
+      await raceEngine.stop();
+    }
   });
 
   test("B5: transient failure during 410 resync never escapes as an unhandled rejection and recovers automatically", async () => {
@@ -474,7 +641,7 @@ describe("SpineSyncEngine 3-step loop & resync recovery", () => {
     const recovered = new Promise<void>((r) => { recoveredResolve = r; });
 
     const client = createSpineClient({
-      baseUrl: "http://spine.local",
+      baseUrl: "http://localhost",
       fetch: async (url) => {
         const path = new URL(url).pathname;
         if (path === "/v1/messages") {

@@ -324,7 +324,7 @@ describe("@openscout/client transport & six wire shapes", () => {
   test("streamChanges surfaces in-band SSE reset frames for 410 and 409 without retrying", async () => {
     const mkClient = (frame: string) =>
       createSpineClient({
-        baseUrl: "http://spine.local",
+        baseUrl: "http://localhost",
         fetch: async () =>
           new Response(new TextEncoder().encode(frame), {
             status: 200,
@@ -361,7 +361,7 @@ describe("@openscout/client transport & six wire shapes", () => {
 
     const mkChunkedClient = (chunks: string[]) =>
       createSpineClient({
-        baseUrl: "http://spine.local",
+        baseUrl: "http://localhost",
         fetch: async () =>
           new Response(chunkedStream(chunks), {
             status: 200,
@@ -387,16 +387,22 @@ describe("@openscout/client transport & six wire shapes", () => {
     expect(retries).toBe(0);
   });
 
-  test("B6: SSE Scout-Store header mismatch cancels response stream and aborts internal signal", async () => {
-    let bodyCancelled = false;
+  test("B6: SSE Scout-Store header mismatch aborts immediately without hanging on deferred body.cancel()", async () => {
+    let bodyCancelCalled = false;
+    let fetchSignalAbortedBeforeCancel = false;
     let fetchSignalAborted = false;
     const client = createSpineClient({
-      baseUrl: "http://spine.local",
+      baseUrl: "http://localhost",
       fetch: async (_url, init) => {
         init?.signal?.addEventListener("abort", () => { fetchSignalAborted = true; });
         const body = new ReadableStream<Uint8Array>({
           start() { /* stays open unless cancelled */ },
-          cancel() { bodyCancelled = true; },
+          cancel() {
+            bodyCancelCalled = true;
+            fetchSignalAbortedBeforeCancel = fetchSignalAborted;
+            // Never-resolving cancel promise: must NOT block StoreEpochMismatchError!
+            return new Promise<void>(() => {});
+          },
         });
         return new Response(body, {
           status: 200,
@@ -408,8 +414,9 @@ describe("@openscout/client transport & six wire shapes", () => {
     await expect((async () => {
       for await (const _ of client.streamChanges({ after: 1, storeEpoch: "epoch-expected" })) { /* unreachable */ }
     })()).rejects.toBeInstanceOf(StoreEpochMismatchError);
-    expect(bodyCancelled).toBe(true);
     expect(fetchSignalAborted).toBe(true);
+    expect(bodyCancelCalled).toBe(true);
+    expect(fetchSignalAbortedBeforeCancel).toBe(true);
   });
 
   test("B7: caller abort stops already-buffered SSE frames in the same chunk immediately", async () => {
@@ -417,7 +424,7 @@ describe("@openscout/client transport & six wire shapes", () => {
       .map((seq) => `id: ep:${seq}\ndata: {"seq":${seq},"coll":"messages","id":"m-${seq}","op":"upsert","record":{"id":"m-${seq}"}}\n\n`)
       .join("");
     const client = createSpineClient({
-      baseUrl: "http://spine.local",
+      baseUrl: "http://localhost",
       fetch: async () =>
         new Response(new TextEncoder().encode(multiFrameChunk), {
           status: 200,
@@ -439,7 +446,7 @@ describe("@openscout/client transport & six wire shapes", () => {
     let openCount = 0;
     const delays: number[] = [];
     const emptyClient = createSpineClient({
-      baseUrl: "http://spine.local",
+      baseUrl: "http://localhost",
       fetch: async () => {
         openCount += 1;
         return new Response(new ReadableStream({ start(c) { c.close(); } }), {
@@ -468,7 +475,7 @@ describe("@openscout/client transport & six wire shapes", () => {
     // 2. Standalone `retry: 17\n\n` directive (no data line) is preserved and applied on reconnect.
     const retryDelays: number[] = [];
     const retryClient = createSpineClient({
-      baseUrl: "http://spine.local",
+      baseUrl: "http://localhost",
       fetch: async () =>
         new Response(new TextEncoder().encode("retry: 17\n\n"), {
           status: 200,
@@ -487,40 +494,57 @@ describe("@openscout/client transport & six wire shapes", () => {
     expect(retryDelays).toEqual([17, 17]);
   });
 
-  test("B9: unsafe sequence numbers > Number.MAX_SAFE_INTEGER are rejected instead of rounding", async () => {
+  test("B9: malformed SSE ids, fractional JSON seq, and unsafe > MAX_SAFE_INTEGER sequences are rejected without rounding or fallback", async () => {
     const unsafe = "9007199254740993";
     expect(parseEventId(`ep:${unsafe}`)).toEqual({});
     expect(parseEventId(unsafe)).toEqual({});
+    expect(parseEventId("1.5")).toEqual({});
+    expect(parseEventId("wat")).toEqual({});
     expect(readSpineMeta(new Headers({ "Scout-Seq": unsafe, "Scout-Store": "ep" }))).toEqual({ seq: null, store: "ep" });
 
-    // Unsafe SSE id: line rejects with non-retryable SpineTransportError (0 retries).
-    let retries = 0;
-    const unsafeIdClient = createSpineClient({
-      baseUrl: "http://spine.local",
-      fetch: async () =>
-        new Response(
-          new TextEncoder().encode(`id: ep:${unsafe}\ndata: {"coll":"messages","id":"m1","op":"upsert","record":{"id":"m1"}}\n\n`),
-          { status: 200, headers: { "content-type": "text/event-stream", "Scout-Store": "ep" } },
-        ),
-    });
-    await expect((async () => {
-      for await (const _ of unsafeIdClient.streamChanges({ after: 0, onReconnect: () => { retries += 1; } })) { /* unreachable */ }
-    })()).rejects.toBeInstanceOf(SpineTransportError);
-    expect(retries).toBe(0);
+    const mkSseClient = (sse: string) =>
+      createSpineClient({
+        baseUrl: "http://localhost",
+        fetch: async () =>
+          new Response(new TextEncoder().encode(sse), {
+            status: 200,
+            headers: { "content-type": "text/event-stream", "Scout-Store": "ep" },
+          }),
+      });
 
-    // Unsafe JSON seq rejects with non-retryable SpineTransportError (0 retries).
-    const unsafeJsonClient = createSpineClient({
-      baseUrl: "http://spine.local",
-      fetch: async () =>
-        new Response(
-          new TextEncoder().encode(`data: {"seq":${unsafe},"coll":"messages","id":"m1","op":"upsert","record":{"id":"m1"}}\n\n`),
-          { status: 200, headers: { "content-type": "text/event-stream", "Scout-Store": "ep" } },
-        ),
-    });
-    await expect((async () => {
-      for await (const _ of unsafeJsonClient.streamChanges({ after: 0, onReconnect: () => { retries += 1; } })) { /* unreachable */ }
-    })()).rejects.toBeInstanceOf(SpineTransportError);
-    expect(retries).toBe(0);
+    // Present-but-malformed SSE id: must throw immediately even when JSON body has a valid seq: 1.
+    for (const badId of [`ep:${unsafe}`, "1.5", "wat", "1.00000000000000001", "-1", "ep:01", ""]) {
+      let retries = 0;
+      await expect((async () => {
+        for await (const _ of mkSseClient(
+          `id: ${badId}\ndata: {"seq":1,"coll":"messages","id":"m1","op":"upsert","record":{"id":"m1"}}\n\n`,
+        ).streamChanges({ after: 0, onReconnect: () => { retries += 1; } })) { /* unreachable */ }
+      })()).rejects.toBeInstanceOf(SpineTransportError);
+      expect(retries).toBe(0);
+    }
+
+    // Unsafe or fractional JSON seq tokens (including IEEE-754 rounding trap 1.00000000000000001) reject before rounding.
+    for (const badJsonSeq of [unsafe, "1.5", "1.00000000000000001", "-1", "1e2"]) {
+      let retries = 0;
+      await expect((async () => {
+        for await (const _ of mkSseClient(
+          `data: {"seq":${badJsonSeq},"coll":"messages","id":"m1","op":"upsert","record":{"id":"m1"}}\n\n`,
+        ).streamChanges({ after: 0, onReconnect: () => { retries += 1; } })) { /* unreachable */ }
+      })()).rejects.toBeInstanceOf(SpineTransportError);
+      expect(retries).toBe(0);
+    }
+
+    // Valid top-level seq with `"seq": 1.5` inside nested record string body must NOT false-positive.
+    const ac = new AbortController();
+    const okEvents: SpineChangeEvent[] = [];
+    for await (const ev of mkSseClient(
+      'id: ep:1\ndata: {"record":{"id":"m1","body":"literal \\"seq\\": 1.5 inside text"},"seq":1,"coll":"messages","id":"m1","op":"upsert"}\n\n',
+    ).streamChanges({ after: 0, signal: ac.signal, reconnect: false })) {
+      okEvents.push(ev);
+      ac.abort();
+    }
+    expect(okEvents).toHaveLength(1);
+    expect(okEvents[0]!.seq).toBe(1);
   });
 
   test("B10: command() fails fast on local JSON.stringify errors and freezes payload bytes across retries", async () => {
@@ -529,7 +553,7 @@ describe("@openscout/client transport & six wire shapes", () => {
     const payload = { collection: "messages", id: "m-freeze", body: "original" };
 
     const client = createSpineClient({
-      baseUrl: "http://spine.local",
+      baseUrl: "http://localhost",
       commandRetry: { maxAttempts: 3, initialDelayMs: 5, maxDelayMs: 10, backoffFactor: 1 },
       fetch: async (_url, init) => {
         fetchCalls += 1;

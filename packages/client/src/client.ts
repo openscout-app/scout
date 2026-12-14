@@ -47,32 +47,60 @@ function assertStoreEpoch(expected: string | undefined, actual: string | null | 
   }
 }
 
-/** Parses SSE `id:` of the form `<storeEpoch>:<seq>` or `<seq>` (returns empty on unsafe integers). */
+/** Parses SSE `id:` of the form `<storeEpoch>:<seq>` or `<seq>` (returns empty on malformed/unsafe values). */
 export function parseEventId(rawId: string | undefined): { storeEpoch?: string; seq?: number } {
-  const trimmed = rawId?.trim();
-  if (!trimmed) return {};
-  const sep = trimmed.lastIndexOf(":");
-  if (sep > 0) {
-    const seq = parseSafeSeq(trimmed.slice(sep + 1));
-    if (seq !== undefined) return { storeEpoch: trimmed.slice(0, sep), seq };
-  }
-  const seq = parseSafeSeq(trimmed);
-  return seq !== undefined ? { seq } : {};
+  if (rawId === undefined) return {};
+  const match = /^(?:([^\s]+):)?(0|[1-9]\d*)$/.exec(rawId.trim());
+  if (!match) return {};
+  const seq = parseSafeSeq(match[2]!);
+  if (seq === undefined) return {};
+  return match[1] ? { storeEpoch: match[1], seq } : { seq };
 }
 
 function parseEventIdStrict(rawId: string | undefined, meta: SpineMeta): { storeEpoch?: string; seq?: number } {
-  const trimmed = rawId?.trim();
-  if (!trimmed) return {};
-  const sep = trimmed.lastIndexOf(":");
-  const suffix = sep > 0 ? trimmed.slice(sep + 1) : trimmed;
-  if (/^-?\d+$/.test(suffix)) {
-    const seq = parseSafeSeq(suffix);
-    if (seq === undefined) {
-      throw new SpineTransportError(`Unsafe spine sequence number in SSE id: ${trimmed}`, { meta, retryable: false });
-    }
-    return sep > 0 ? { storeEpoch: trimmed.slice(0, sep), seq } : { seq };
+  if (rawId === undefined) return {};
+  const trimmed = rawId.trim();
+  const match = /^(?:([^\s]+):)?(0|[1-9]\d*)$/.exec(trimmed);
+  if (!match) {
+    throw new SpineTransportError(`Malformed spine SSE id: ${rawId}`, { meta, retryable: false });
   }
-  return {};
+  const seq = parseSafeSeq(match[2]!);
+  if (seq === undefined) {
+    throw new SpineTransportError(`Unsafe spine sequence number in SSE id: ${trimmed}`, { meta, retryable: false });
+  }
+  return match[1] ? { storeEpoch: match[1], seq } : { seq };
+}
+
+function assertSafeRawJsonSeq(raw: string, meta: SpineMeta): void {
+  let depth = 0, i = 0;
+  while (i < raw.length) {
+    const ch = raw[i]!;
+    if (ch === '"') {
+      const start = i + 1;
+      i += 1;
+      while (i < raw.length && raw[i] !== '"') i += raw[i] === "\\" ? 2 : 1;
+      const key = raw.slice(start, i);
+      i += 1;
+      if (depth === 1 && key === "seq") {
+        while (i < raw.length && /\s/.test(raw[i]!)) i += 1;
+        if (raw[i] === ":") {
+          i += 1;
+          while (i < raw.length && /\s/.test(raw[i]!)) i += 1;
+          const valStart = i;
+          while (i < raw.length && !/[\s,}\]]/.test(raw[i]!)) i += 1;
+          const token = raw.slice(valStart, i);
+          if (!/^(?:0|[1-9]\d*)$/.test(token) || parseSafeSeq(token) === undefined) {
+            throw new SpineTransportError(`Invalid or unsafe spine seq token: ${token}`, { meta, retryable: false });
+          }
+          return;
+        }
+      }
+    } else {
+      if (ch === "{" || ch === "[") depth += 1;
+      else if (ch === "}" || ch === "]") depth -= 1;
+      i += 1;
+    }
+  }
 }
 
 export const formatEventId = (storeEpoch: string | undefined, seq: number): string =>
@@ -170,7 +198,7 @@ async function* parseSseFrames(body: ReadableStream<Uint8Array>, signal?: AbortS
     if (trailing && (trailing.data.length > 0 || trailing.retryMs !== undefined)) yield trailing;
   } finally {
     signal?.removeEventListener("abort", onAbort);
-    await reader.cancel().catch(() => {});
+    void reader.cancel().catch(() => {});
   }
 }
 
@@ -271,6 +299,7 @@ export class SpineClient {
             throw createSpineStatusError(typeof body.status === "number" ? body.status : undefined, body, stream.meta, { after: cursorSeq, expectedStore: currentStore });
           }
           if (!frame.data) continue;
+          assertSafeRawJsonSeq(frame.data, stream.meta);
           let parsed: unknown;
           try { parsed = JSON.parse(frame.data); } catch (cause) {
             throw new SpineTransportError("Malformed JSON in Spine SSE frame", { meta: stream.meta, retryable: true, cause });
@@ -295,8 +324,8 @@ export class SpineClient {
         if (fatal) throw error;
         reconnectError = error instanceof Error ? error : new Error(String(error));
       } finally {
-        if (bodyToCancel && !bodyToCancel.locked) await bodyToCancel.cancel().catch(() => {});
         cleanup?.();
+        if (bodyToCancel && !bodyToCancel.locked) void bodyToCancel.cancel().catch(() => {});
       }
 
       attempts += 1;
