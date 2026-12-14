@@ -120,7 +120,7 @@ import type {
   TrustedPeerRecord,
 } from "@openscout/protocol";
 
-import type { ActiveScoutBrokerService } from "./broker-api.js";
+import { parseCollaborationEventCursorParams, type ActiveScoutBrokerService } from "./broker-api.js";
 import { a2aJsonRpcError, type BrokerA2AService } from "./broker-a2a-service.js";
 import type { BrokerA2AApprovalStore } from "./broker-a2a-approvals.js";
 import { isValidA2AApprovalDecision, type A2AApprovalDecideRequest, type A2AApprovalStatus } from "@openscout/protocol";
@@ -3949,10 +3949,15 @@ export function createBrokerHttpRouter(
   }
 
   if (method === "GET" && url.pathname === "/v1/collaboration/events") {
-    json(response, 200, await brokerService.readCollaborationEvents?.({
-      limit: parseLimit(url),
-      recordId: url.searchParams.get("recordId") ?? undefined,
-    }));
+    try {
+      json(response, 200, await brokerService.readCollaborationEvents?.({
+        limit: parseLimit(url),
+        recordId: url.searchParams.get("recordId") ?? undefined,
+        ...parseCollaborationEventCursorParams(url.searchParams),
+      }));
+    } catch (error) {
+      badRequest(response, error);
+    }
     return;
   }
 

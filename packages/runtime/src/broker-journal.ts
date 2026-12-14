@@ -148,7 +148,7 @@ type JournalSnapshotState = {
    * replayed deletes rebuild it so the runtime can fence stale roster writes
    * that would resurrect a retired actor's membership. */
   retiredActorIds: Set<string>;
-  collaborationEvents: CollaborationEvent[];
+  collaborationEvents: Map<string, CollaborationEvent>;
   deliveries: Map<string, DeliveryIntent>;
   deliveryAttempts: Map<string, DeliveryAttempt[]>;
   durableActions: Map<string, DurableAction>;
@@ -588,7 +588,7 @@ export class FileBackedBrokerJournal {
   private readonly state: JournalSnapshotState = {
     snapshot: createRuntimeRegistrySnapshot(),
     retiredActorIds: new Set<string>(),
-    collaborationEvents: [],
+    collaborationEvents: new Map<string, CollaborationEvent>(),
     deliveries: new Map<string, DeliveryIntent>(),
     deliveryAttempts: new Map<string, DeliveryAttempt[]>(),
     durableActions: new Map<string, DurableAction>(),
@@ -1290,7 +1290,7 @@ export class FileBackedBrokerJournal {
       flights,
       deliveries: [...plan.deliveryIds].flatMap(id => this.state.deliveries.has(id) ? [this.state.deliveries.get(id)!] : []),
       deliveryAttempts: attempts,
-      collaborationEvents: this.state.collaborationEvents.filter(event => plan.collaborationEventIds.has(event.id)),
+      collaborationEvents: [...plan.collaborationEventIds].flatMap(id => this.state.collaborationEvents.has(id) ? [this.state.collaborationEvents.get(id)!] : []),
     };
   }
 
@@ -1385,11 +1385,48 @@ export class FileBackedBrokerJournal {
       .slice(0, limit);
   }
 
-  listCollaborationEvents(options: { limit?: number; recordId?: string } = {}): CollaborationEvent[] {
+  listCollaborationEvents(options: {
+    limit?: number;
+    recordId?: string;
+    orderByCreatedAt?: boolean;
+    afterCreatedAt?: number;
+    afterId?: string;
+    beforeCreatedAt?: number;
+    beforeId?: string;
+  } = {}): CollaborationEvent[] {
+    const isValidTs = (value: unknown): value is number => (
+      typeof value === "number" && Number.isFinite(value) && (!Number.isInteger(value) || Number.isSafeInteger(value))
+    );
+    const hasAfter = options.afterCreatedAt != null || options.afterId != null;
+    const hasBefore = options.beforeCreatedAt != null || options.beforeId != null;
+    if (hasAfter && hasBefore) {
+      throw new Error("Collaboration event pagination cannot combine after and before cursors.");
+    }
+    if (hasBefore && options.orderByCreatedAt) {
+      throw new Error("A descending before cursor cannot be combined with orderByCreatedAt=true.");
+    }
+    if (hasAfter && (!isValidTs(options.afterCreatedAt) || !options.orderByCreatedAt || !options.afterId?.trim())) {
+      throw new Error("A creation-order cursor requires orderByCreatedAt=true, a valid timestamp, and an event ID.");
+    }
+    if (hasBefore && (!isValidTs(options.beforeCreatedAt) || !options.beforeId?.trim())) {
+      throw new Error("A descending before cursor requires a valid timestamp and an event ID.");
+    }
+
+    const compareUtf8Bytes = (left: string, right: string): number => (
+      left === right ? 0 : Buffer.compare(Buffer.from(left, "utf8"), Buffer.from(right, "utf8"))
+    );
     const limit = options.limit ?? 200;
-    return [...this.state.collaborationEvents]
+    return [...this.state.collaborationEvents.values()]
       .filter((event) => !options.recordId || event.recordId === options.recordId)
-      .sort((left, right) => right.at - left.at)
+      .filter((event) => options.afterCreatedAt == null
+        || event.at > options.afterCreatedAt
+        || (event.at === options.afterCreatedAt && compareUtf8Bytes(event.id, options.afterId!) > 0))
+      .filter((event) => options.beforeCreatedAt == null
+        || event.at < options.beforeCreatedAt
+        || (event.at === options.beforeCreatedAt && compareUtf8Bytes(event.id, options.beforeId!) < 0))
+      .sort((left, right) => options.orderByCreatedAt
+        ? left.at - right.at || compareUtf8Bytes(left.id, right.id)
+        : right.at - left.at || compareUtf8Bytes(right.id, left.id))
       .slice(0, limit);
   }
 
@@ -1475,18 +1512,14 @@ export class FileBackedBrokerJournal {
 
   /** Every journaled collaboration event by id — the verifier's expected records. */
   collaborationEventsById(): Map<string, CollaborationEvent> {
-    const found = new Map<string, CollaborationEvent>();
-    for (const event of this.state.collaborationEvents) {
-      found.set(event.id, event);
-    }
-    return found;
+    return new Map(this.state.collaborationEvents);
   }
 
   /** The newest event of each named record, in one pass without copying the ledger. A tie goes to the later append. */
   latestCollaborationEvents(recordIds: ReadonlySet<string>): Map<string, CollaborationEvent> {
     const latest = new Map<string, CollaborationEvent>();
     if (recordIds.size === 0) return latest;
-    for (const event of this.state.collaborationEvents) {
+    for (const event of this.state.collaborationEvents.values()) {
       if (!recordIds.has(event.recordId)) continue;
       const current = latest.get(event.recordId);
       if (!current || event.at >= current.at) latest.set(event.recordId, event);
@@ -2371,7 +2404,10 @@ export class FileBackedBrokerJournal {
         this.state.snapshot.collaborationRecords[entry.record.id] = entry.record;
         return;
       case "collaboration.event.record":
-        this.state.collaborationEvents.push(entry.event);
+        // Upsert by event.id matching SQLite PRIMARY KEY(id) INSERT OR REPLACE semantics,
+        // moving updated ids to latest insertion order so latestCollaborationEvents tie-breaks consistently.
+        this.state.collaborationEvents.delete(entry.event.id);
+        this.state.collaborationEvents.set(entry.event.id, entry.event);
         return;
       case "deliveries.record":
         for (const delivery of entry.deliveries) {
@@ -2461,7 +2497,7 @@ export class FileBackedBrokerJournal {
       queuedFollowupMessageIds: this.followupTaskByMessage.keys(),
       deliveries: this.state.deliveries.values(),
       dispatchJobs: this.state.invocationDispatchJobs.values(),
-      collaborationEvents: this.state.collaborationEvents,
+      collaborationEvents: [...this.state.collaborationEvents.values()],
       deliveryAttempts: [...this.state.deliveryAttempts.values()].flat(),
       // Under the disk-backed async history the records map is a proxy that
       // cannot answer `in`; assume present so referent-absent never evicts
@@ -2527,9 +2563,9 @@ export class FileBackedBrokerJournal {
         this.state.deliveryAttempts.set(deliveryId, kept);
       }
     }
-    this.state.collaborationEvents = this.state.collaborationEvents.filter(
-      (event) => !evicted.collaborationEventIds.has(event.id),
-    );
+    for (const eventId of evicted.collaborationEventIds) {
+      this.state.collaborationEvents.delete(eventId);
+    }
 
     this.appliedRotations.push({ cutoff: entry.cutoff, ...evicted, dispatchJobIds: new Set(entry.evicted?.dispatchJobIds ?? []), controlEventIds: new Set(entry.evicted?.controlEventIds ?? []) });
   }

@@ -186,8 +186,114 @@ export type ScoutBrokerCollaborationRecordQuery = {
 
 export type ScoutBrokerCollaborationEventQuery = {
   recordId?: string;
+  orderByCreatedAt?: boolean;
+  afterCreatedAt?: number;
+  afterId?: string;
+  beforeCreatedAt?: number;
+  beforeId?: string;
   limit?: number;
 };
+
+const STRICT_CURSOR_NUMBER_PATTERN = /^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:e[+-]\d+)?$/;
+const STRICT_CURSOR_DECIMAL_PATTERN = /^-?(?:0|[1-9]\d*)\.\d+$/;
+
+function normalizeDecimalLiteral(raw: string): string {
+  const negative = raw.startsWith("-");
+  const unsigned = negative ? raw.slice(1) : raw;
+  const dotIndex = unsigned.indexOf(".");
+  if (dotIndex === -1) {
+    return unsigned === "0" ? "0" : (negative ? `-${unsigned}` : unsigned);
+  }
+  const intPart = unsigned.slice(0, dotIndex);
+  const fracPart = unsigned.slice(dotIndex + 1).replace(/0+$/, "");
+  if (fracPart.length === 0) {
+    return intPart === "0" ? "0" : (negative ? `-${intPart}` : intPart);
+  }
+  return negative ? `-${intPart}.${fracPart}` : `${intPart}.${fracPart}`;
+}
+
+function expandCanonicalJsNumberString(canonical: string): string {
+  const match = canonical.match(/^(-?)(\d+)(?:\.(\d+))?e([+-]\d+)$/);
+  if (!match) return canonical;
+  const [, sign, intPart, fracPart = "", expStr] = match;
+  const exp = Number(expStr);
+  const digits = `${intPart}${fracPart}`;
+  const decimalPos = intPart!.length + exp;
+  if (decimalPos <= 0) {
+    return `${sign}0.${"0".repeat(-decimalPos)}${digits}`;
+  }
+  if (decimalPos >= digits.length) {
+    return `${sign}${digits}${"0".repeat(decimalPos - digits.length)}`;
+  }
+  return `${sign}${digits.slice(0, decimalPos)}.${digits.slice(decimalPos)}`;
+}
+
+function parseStrictCursorTimestamp(raw: string | null): number | undefined {
+  if (raw === null) return undefined;
+  if (!STRICT_CURSOR_NUMBER_PATTERN.test(raw)) return Number.NaN;
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed) || Math.abs(parsed) > Number.MAX_SAFE_INTEGER) return Number.NaN;
+  const normalizedZero = parsed === 0 ? 0 : parsed;
+  const canonical = String(normalizedZero);
+  if (canonical === raw) {
+    return normalizedZero;
+  }
+  if (STRICT_CURSOR_DECIMAL_PATTERN.test(raw)) {
+    const normalized = normalizeDecimalLiteral(raw);
+    if (expandCanonicalJsNumberString(canonical) === normalized) {
+      return normalizedZero;
+    }
+  }
+  return Number.NaN;
+}
+
+function parseStrictOrderByCreatedAt(raw: string | null): boolean {
+  if (raw === null) return false;
+  if (raw === "true" || raw === "1") return true;
+  if (raw === "false" || raw === "0") return false;
+  throw new Error(`Invalid orderByCreatedAt value "${raw}". Expected true, false, 1, or 0.`);
+}
+
+export function isValidCollaborationEventCursorTimestamp(value: unknown): value is number {
+  if (typeof value !== "number" || !Number.isFinite(value)) return false;
+  if (Number.isInteger(value) && !Number.isSafeInteger(value)) return false;
+  return true;
+}
+
+export function assertValidCollaborationEventCursor(query: {
+  orderByCreatedAt?: boolean;
+  afterCreatedAt?: number;
+  afterId?: string;
+  beforeCreatedAt?: number;
+  beforeId?: string;
+}): void {
+  const hasAfter = query.afterCreatedAt != null || query.afterId != null;
+  const hasBefore = query.beforeCreatedAt != null || query.beforeId != null;
+  if (hasAfter && hasBefore) {
+    throw new Error("Collaboration event pagination cannot combine after and before cursors.");
+  }
+  if (hasBefore && query.orderByCreatedAt) {
+    throw new Error("A descending before cursor cannot be combined with orderByCreatedAt=true.");
+  }
+  if (hasAfter && (!isValidCollaborationEventCursorTimestamp(query.afterCreatedAt) || !query.orderByCreatedAt || !query.afterId?.trim())) {
+    throw new Error("A creation-order cursor requires orderByCreatedAt=true, a valid timestamp, and an event ID.");
+  }
+  if (hasBefore && (!isValidCollaborationEventCursorTimestamp(query.beforeCreatedAt) || !query.beforeId?.trim())) {
+    throw new Error("A descending before cursor requires a valid timestamp and an event ID.");
+  }
+}
+
+export function parseCollaborationEventCursorParams(
+  searchParams: URLSearchParams,
+): Pick<ScoutBrokerCollaborationEventQuery, "orderByCreatedAt" | "afterCreatedAt" | "afterId" | "beforeCreatedAt" | "beforeId"> {
+  return {
+    orderByCreatedAt: parseStrictOrderByCreatedAt(searchParams.get("orderByCreatedAt")),
+    afterCreatedAt: parseStrictCursorTimestamp(searchParams.get("afterCreatedAt")),
+    afterId: searchParams.has("afterId") ? (searchParams.get("afterId") ?? "") : undefined,
+    beforeCreatedAt: parseStrictCursorTimestamp(searchParams.get("beforeCreatedAt")),
+    beforeId: searchParams.has("beforeId") ? (searchParams.get("beforeId") ?? "") : undefined,
+  };
+}
 
 export type ScoutBrokerThreadEventQuery = {
   conversationId: string;
@@ -1407,6 +1513,7 @@ export async function maybeReadJsonFromActiveScoutBrokerService<T>(
     }
     return handled(await service.readCollaborationEvents({
       recordId: trimOrUndefined(url.searchParams.get("recordId")),
+      ...parseCollaborationEventCursorParams(url.searchParams),
       limit: parseLimit(url.searchParams.get("limit")),
     }) as T);
   }

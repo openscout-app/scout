@@ -1607,3 +1607,108 @@ test("latest collaboration events name the newest event of each asked record", a
   expect([...latest.entries()].map(([recordId, e]) => [recordId, e.id]).sort()).toEqual([["rec-a", "a-3"], ["rec-b", "b-tie"]]);
   expect(journal.latestCollaborationEvents(new Set()).size).toBe(0);
 });
+
+test("collaboration event keyset pagination enumerates 505 events with tie-breaks across the 500-item boundary", async () => {
+  const { journal } = createJournal();
+  await journal.load();
+
+  const entries: Array<{ kind: "collaboration.event.record"; event: { id: string; recordId: string; recordKind: "work_item"; kind: "progressed"; actorId: string; at: number } }> = [];
+  for (let i = 0; i < 505; i += 1) {
+    // Cluster duplicate timestamps across both the 500-item ASC boundary (i=497..503) and DESC boundary (i=1..7).
+    const at = i >= 497 && i <= 503
+      ? 5000
+      : i >= 1 && i <= 7
+        ? 100
+        : 1000 + i;
+    const id = `evt-${String(i).padStart(4, "0")}`;
+    entries.push({
+      kind: "collaboration.event.record",
+      event: { id, recordId: "rec-505", recordKind: "work_item", kind: "progressed", actorId: "agent-1", at },
+    });
+  }
+  entries.push({
+    kind: "collaboration.event.record",
+    event: { id: "evt-other", recordId: "rec-other", recordKind: "work_item", kind: "progressed", actorId: "agent-1", at: 5000 },
+  });
+  await journal.appendEntries(entries);
+
+  // Descending keyset pagination (default created_at DESC, id DESC) with limit 500.
+  const descIds: string[] = [];
+  let beforeCreatedAt: number | undefined;
+  let beforeId: string | undefined;
+  while (true) {
+    const page = journal.listCollaborationEvents({
+      recordId: "rec-505",
+      limit: 500,
+      ...(beforeCreatedAt !== undefined ? { beforeCreatedAt, beforeId } : {}),
+    });
+    for (const item of page) descIds.push(item.id);
+    if (page.length < 500) break;
+    const last = page[page.length - 1]!;
+    beforeCreatedAt = last.at;
+    beforeId = last.id;
+  }
+  expect(descIds).toHaveLength(505);
+  expect(new Set(descIds).size).toBe(505);
+  expect(descIds).not.toContain("evt-other");
+
+  // Ascending keyset pagination (orderByCreatedAt: true -> created_at ASC, id ASC) with limit 500.
+  const ascIds: string[] = [];
+  let afterCreatedAt: number | undefined;
+  let afterId: string | undefined;
+  while (true) {
+    const page = journal.listCollaborationEvents({
+      recordId: "rec-505",
+      orderByCreatedAt: true,
+      limit: 500,
+      ...(afterCreatedAt !== undefined ? { afterCreatedAt, afterId } : {}),
+    });
+    for (const item of page) ascIds.push(item.id);
+    if (page.length < 500) break;
+    const last = page[page.length - 1]!;
+    afterCreatedAt = last.at;
+    afterId = last.id;
+  }
+  expect(ascIds).toHaveLength(505);
+  expect(new Set(ascIds).size).toBe(505);
+  expect([...ascIds].reverse()).toEqual(descIds);
+
+  // Invalid cursor combinations reject loudly.
+  expect(() => journal.listCollaborationEvents({ beforeCreatedAt: 100, beforeId: "evt-0001", orderByCreatedAt: true })).toThrow();
+  expect(() => journal.listCollaborationEvents({ beforeCreatedAt: 100, beforeId: "evt-0001", afterCreatedAt: 50, afterId: "evt-0000", orderByCreatedAt: true })).toThrow();
+  expect(() => journal.listCollaborationEvents({ beforeCreatedAt: 100 })).toThrow();
+  expect(() => journal.listCollaborationEvents({ beforeId: "evt-0001" })).toThrow();
+  expect(() => journal.listCollaborationEvents({ afterCreatedAt: 100, afterId: "evt-0001" })).toThrow();
+  expect(() => journal.listCollaborationEvents({ beforeCreatedAt: 9007199254740992, beforeId: "evt-0001" })).toThrow();
+  expect(() => journal.listCollaborationEvents({ beforeCreatedAt: Infinity, beforeId: "evt-0001" })).toThrow();
+
+  // Fractional stored timestamps (including scientific-stringified small floats ±1e-7) paginate cleanly in both directions.
+  await journal.appendEntries([
+    { kind: "collaboration.event.record", event: { id: "frac-neg", recordId: "rec-frac", recordKind: "work_item", kind: "progressed", actorId: "agent-1", at: -0.0000001 } },
+    { kind: "collaboration.event.record", event: { id: "frac-tiny", recordId: "rec-frac", recordKind: "work_item", kind: "progressed", actorId: "agent-1", at: 0.0000001 } },
+    { kind: "collaboration.event.record", event: { id: "frac-1", recordId: "rec-frac", recordKind: "work_item", kind: "progressed", actorId: "agent-1", at: 3.5 } },
+    { kind: "collaboration.event.record", event: { id: "frac-2", recordId: "rec-frac", recordKind: "work_item", kind: "progressed", actorId: "agent-1", at: 3.5 } },
+    { kind: "collaboration.event.record", event: { id: "frac-3", recordId: "rec-frac", recordKind: "work_item", kind: "progressed", actorId: "agent-1", at: 4.25 } },
+  ]);
+  expect(journal.listCollaborationEvents({ recordId: "rec-frac", beforeCreatedAt: 3.5, beforeId: "frac-2" }).map((e) => e.id)).toEqual(["frac-1", "frac-tiny", "frac-neg"]);
+  expect(journal.listCollaborationEvents({ recordId: "rec-frac", beforeCreatedAt: 1e-7, beforeId: "frac-tiny" }).map((e) => e.id)).toEqual(["frac-neg"]);
+  expect(journal.listCollaborationEvents({ recordId: "rec-frac", orderByCreatedAt: true, afterCreatedAt: -1e-7, afterId: "frac-neg" }).map((e) => e.id)).toEqual(["frac-tiny", "frac-1", "frac-2", "frac-3"]);
+  expect(journal.listCollaborationEvents({ recordId: "rec-frac", orderByCreatedAt: true, afterCreatedAt: 3.5, afterId: "frac-1" }).map((e) => e.id)).toEqual(["frac-2", "frac-3"]);
+
+  // Duplicate event.id upserts in place (matching SQLite PRIMARY KEY(id) INSERT OR REPLACE semantics).
+  const { journal: dupJournal } = createJournal();
+  await dupJournal.load();
+  await dupJournal.appendEntries([
+    { kind: "collaboration.event.record", event: { id: "dup-id", recordId: "rec-1", recordKind: "work_item", kind: "progressed", actorId: "agent-1", at: 10 } },
+    { kind: "collaboration.event.record", event: { id: "other-id", recordId: "rec-1", recordKind: "work_item", kind: "progressed", actorId: "agent-1", at: 15 } },
+    { kind: "collaboration.event.record", event: { id: "dup-id", recordId: "rec-2", recordKind: "work_item", kind: "progressed", actorId: "agent-1", at: 20 } },
+  ]);
+  expect(dupJournal.listCollaborationEvents({ recordId: "rec-1" }).map((e) => e.id)).toEqual(["other-id"]);
+  expect(dupJournal.listCollaborationEvents({ recordId: "rec-2" }).map((e) => e.id)).toEqual(["dup-id"]);
+  const page1 = dupJournal.listCollaborationEvents({ limit: 1 });
+  expect(page1.map((e) => [e.id, e.recordId, e.at])).toEqual([["dup-id", "rec-2", 20]]);
+  const page2 = dupJournal.listCollaborationEvents({ limit: 1, beforeCreatedAt: page1[0]!.at, beforeId: page1[0]!.id });
+  expect(page2.map((e) => [e.id, e.recordId, e.at])).toEqual([["other-id", "rec-1", 15]]);
+  const page3 = dupJournal.listCollaborationEvents({ limit: 1, beforeCreatedAt: page2[0]!.at, beforeId: page2[0]!.id });
+  expect(page3).toEqual([]);
+});

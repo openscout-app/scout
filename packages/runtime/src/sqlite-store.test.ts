@@ -3333,3 +3333,155 @@ test("ask origin and trace survive SQLite restart; legacy rows stay unknown and 
     expect(db.query("SELECT origin_json,trace_json FROM invocations WHERE id=?1").get(ask.id)).toEqual({ origin_json: null, trace_json: null });
   } finally { reopened.close(); }
 });
+
+test("collaboration event keyset pagination in SQLite enumerates 505 events with tie-breaks across 500-item boundaries", () => {
+  const store = createStore();
+  try {
+    store.upsertNode({ id: "node", meshId: "mesh", name: "Test", advertiseScope: "local", registeredAt: 1 });
+    store.upsertActor({ id: "agent-1", kind: "agent", displayName: "Agent 1" });
+    store.recordCollaborationRecord({
+      id: "rec-505",
+      kind: "work_item",
+      title: "Large history work item",
+      createdById: "agent-1",
+      state: "open",
+      acceptanceState: "none",
+      createdAt: 1,
+      updatedAt: 1,
+    });
+    store.recordCollaborationRecord({
+      id: "rec-other",
+      kind: "work_item",
+      title: "Other work item",
+      createdById: "agent-1",
+      state: "open",
+      acceptanceState: "none",
+      createdAt: 1,
+      updatedAt: 1,
+    });
+
+    for (let i = 0; i < 505; i += 1) {
+      const at = i >= 497 && i <= 503
+        ? 5000
+        : i >= 1 && i <= 7
+          ? 100
+          : 1000 + i;
+      store.recordCollaborationEvent({
+        id: `evt-${String(i).padStart(4, "0")}`,
+        recordId: "rec-505",
+        recordKind: "work_item",
+        kind: "progressed",
+        actorId: "agent-1",
+        at,
+      });
+    }
+    store.recordCollaborationEvent({
+      id: "evt-other",
+      recordId: "rec-other",
+      recordKind: "work_item",
+      kind: "progressed",
+      actorId: "agent-1",
+      at: 5000,
+    });
+
+    const descIds: string[] = [];
+    let beforeCreatedAt: number | undefined;
+    let beforeId: string | undefined;
+    while (true) {
+      const page = store.listCollaborationEvents({
+        recordId: "rec-505",
+        limit: 500,
+        ...(beforeCreatedAt !== undefined ? { beforeCreatedAt, beforeId } : {}),
+      });
+      for (const item of page) descIds.push(item.id);
+      if (page.length < 500) break;
+      const last = page[page.length - 1]!;
+      beforeCreatedAt = last.at;
+      beforeId = last.id;
+    }
+    expect(descIds).toHaveLength(505);
+    expect(new Set(descIds).size).toBe(505);
+    expect(descIds).not.toContain("evt-other");
+
+    const ascIds: string[] = [];
+    let afterCreatedAt: number | undefined;
+    let afterId: string | undefined;
+    while (true) {
+      const page = store.listCollaborationEvents({
+        recordId: "rec-505",
+        orderByCreatedAt: true,
+        limit: 500,
+        ...(afterCreatedAt !== undefined ? { afterCreatedAt, afterId } : {}),
+      });
+      for (const item of page) ascIds.push(item.id);
+      if (page.length < 500) break;
+      const last = page[page.length - 1]!;
+      afterCreatedAt = last.at;
+      afterId = last.id;
+    }
+    expect(ascIds).toHaveLength(505);
+    expect(new Set(ascIds).size).toBe(505);
+    expect([...ascIds].reverse()).toEqual(descIds);
+
+    expect(() => store.listCollaborationEvents({ beforeCreatedAt: 100, beforeId: "evt-0001", orderByCreatedAt: true })).toThrow();
+    expect(() => store.listCollaborationEvents({ beforeCreatedAt: 100, beforeId: "evt-0001", afterCreatedAt: 50, afterId: "evt-0000", orderByCreatedAt: true })).toThrow();
+    expect(() => store.listCollaborationEvents({ beforeCreatedAt: NaN, beforeId: "evt-0001" })).toThrow();
+    expect(() => store.listCollaborationEvents({ beforeCreatedAt: 9007199254740992, beforeId: "evt-0001" })).toThrow();
+    expect(() => store.listCollaborationEvents({ beforeCreatedAt: Infinity, beforeId: "evt-0001" })).toThrow();
+    expect(() => store.listCollaborationEvents({ afterCreatedAt: 100, afterId: "evt-0001" })).toThrow();
+
+    // Fractional stored timestamps (including ±1e-7) paginate cleanly in SQLite.
+    store.recordCollaborationRecord({
+      id: "rec-frac",
+      kind: "work_item",
+      title: "Fractional ts work item",
+      createdById: "agent-1",
+      state: "open",
+      acceptanceState: "none",
+      createdAt: 1,
+      updatedAt: 1,
+    });
+    store.recordCollaborationEvent({ id: "frac-neg", recordId: "rec-frac", recordKind: "work_item", kind: "progressed", actorId: "agent-1", at: -0.0000001 });
+    store.recordCollaborationEvent({ id: "frac-tiny", recordId: "rec-frac", recordKind: "work_item", kind: "progressed", actorId: "agent-1", at: 0.0000001 });
+    store.recordCollaborationEvent({ id: "frac-1", recordId: "rec-frac", recordKind: "work_item", kind: "progressed", actorId: "agent-1", at: 3.5 });
+    store.recordCollaborationEvent({ id: "frac-2", recordId: "rec-frac", recordKind: "work_item", kind: "progressed", actorId: "agent-1", at: 3.5 });
+    store.recordCollaborationEvent({ id: "frac-3", recordId: "rec-frac", recordKind: "work_item", kind: "progressed", actorId: "agent-1", at: 4.25 });
+    expect(store.listCollaborationEvents({ recordId: "rec-frac", beforeCreatedAt: 3.5, beforeId: "frac-2" }).map((e) => e.id)).toEqual(["frac-1", "frac-tiny", "frac-neg"]);
+    expect(store.listCollaborationEvents({ recordId: "rec-frac", beforeCreatedAt: 1e-7, beforeId: "frac-tiny" }).map((e) => e.id)).toEqual(["frac-neg"]);
+    expect(store.listCollaborationEvents({ recordId: "rec-frac", orderByCreatedAt: true, afterCreatedAt: -1e-7, afterId: "frac-neg" }).map((e) => e.id)).toEqual(["frac-tiny", "frac-1", "frac-2", "frac-3"]);
+    expect(store.listCollaborationEvents({ recordId: "rec-frac", orderByCreatedAt: true, afterCreatedAt: 3.5, afterId: "frac-1" }).map((e) => e.id)).toEqual(["frac-2", "frac-3"]);
+
+    // Duplicate event.id replaces prior row (matching journal parity on limit=1 unfiltered + filtered reads).
+    const dupStore = createStore();
+    try {
+      dupStore.upsertNode({ id: "node", meshId: "mesh", name: "Test", advertiseScope: "local", registeredAt: 1 });
+      dupStore.upsertActor({ id: "agent-1", kind: "agent", displayName: "Agent 1" });
+      for (const id of ["rec-1", "rec-2"]) {
+        dupStore.recordCollaborationRecord({
+          id,
+          kind: "work_item",
+          title: id,
+          createdById: "agent-1",
+          state: "open",
+          acceptanceState: "none",
+          createdAt: 1,
+          updatedAt: 1,
+        });
+      }
+      dupStore.recordCollaborationEvent({ id: "dup-id", recordId: "rec-1", recordKind: "work_item", kind: "progressed", actorId: "agent-1", at: 10 });
+      dupStore.recordCollaborationEvent({ id: "other-id", recordId: "rec-1", recordKind: "work_item", kind: "progressed", actorId: "agent-1", at: 15 });
+      dupStore.recordCollaborationEvent({ id: "dup-id", recordId: "rec-2", recordKind: "work_item", kind: "progressed", actorId: "agent-1", at: 20 });
+      expect(dupStore.listCollaborationEvents({ recordId: "rec-1" }).map((e) => e.id)).toEqual(["other-id"]);
+      expect(dupStore.listCollaborationEvents({ recordId: "rec-2" }).map((e) => e.id)).toEqual(["dup-id"]);
+      const p1 = dupStore.listCollaborationEvents({ limit: 1 });
+      expect(p1.map((e) => [e.id, e.recordId, e.at])).toEqual([["dup-id", "rec-2", 20]]);
+      const p2 = dupStore.listCollaborationEvents({ limit: 1, beforeCreatedAt: p1[0]!.at, beforeId: p1[0]!.id });
+      expect(p2.map((e) => [e.id, e.recordId, e.at])).toEqual([["other-id", "rec-1", 15]]);
+      expect(dupStore.listCollaborationEvents({ limit: 1, beforeCreatedAt: p2[0]!.at, beforeId: p2[0]!.id })).toEqual([]);
+    } finally {
+      dupStore.close();
+    }
+  } finally {
+    store.close();
+  }
+});

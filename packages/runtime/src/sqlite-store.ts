@@ -4279,7 +4279,33 @@ export class SQLiteControlPlaneStore {
     return rows.map(buildCollaborationRecord);
   }
 
-  listCollaborationEvents(options: { limit?: number; recordId?: string } = {}): CollaborationEvent[] {
+  listCollaborationEvents(options: {
+    limit?: number;
+    recordId?: string;
+    orderByCreatedAt?: boolean;
+    afterCreatedAt?: number;
+    afterId?: string;
+    beforeCreatedAt?: number;
+    beforeId?: string;
+  } = {}): CollaborationEvent[] {
+    const isValidTs = (value: unknown): value is number => (
+      typeof value === "number" && Number.isFinite(value) && (!Number.isInteger(value) || Number.isSafeInteger(value))
+    );
+    const hasAfter = options.afterCreatedAt != null || options.afterId != null;
+    const hasBefore = options.beforeCreatedAt != null || options.beforeId != null;
+    if (hasAfter && hasBefore) {
+      throw new Error("Collaboration event pagination cannot combine after and before cursors.");
+    }
+    if (hasBefore && options.orderByCreatedAt) {
+      throw new Error("A descending before cursor cannot be combined with orderByCreatedAt=true.");
+    }
+    if (hasAfter && (!isValidTs(options.afterCreatedAt) || !options.orderByCreatedAt || !options.afterId?.trim())) {
+      throw new Error("A creation-order cursor requires orderByCreatedAt=true, a valid timestamp, and an event ID.");
+    }
+    if (hasBefore && (!isValidTs(options.beforeCreatedAt) || !options.beforeId?.trim())) {
+      throw new Error("A descending before cursor requires a valid timestamp and an event ID.");
+    }
+
     const filters: string[] = [];
     const values: Array<string | number> = [];
 
@@ -4287,12 +4313,20 @@ export class SQLiteControlPlaneStore {
       filters.push(`record_id = ?${values.length + 1}`);
       values.push(options.recordId);
     }
+    if (options.afterCreatedAt != null) {
+      values.push(options.afterCreatedAt, options.afterId!);
+      filters.push(`(created_at > ?${values.length - 1} OR (created_at = ?${values.length - 1} AND id > ?${values.length}))`);
+    }
+    if (options.beforeCreatedAt != null) {
+      values.push(options.beforeCreatedAt, options.beforeId!);
+      filters.push(`(created_at < ?${values.length - 1} OR (created_at = ?${values.length - 1} AND id < ?${values.length}))`);
+    }
 
     const limit = options.limit ?? 200;
     const sql = [
       "SELECT * FROM collaboration_events",
       filters.length ? `WHERE ${filters.join(" AND ")}` : "",
-      "ORDER BY created_at DESC",
+      options.orderByCreatedAt ? "ORDER BY created_at ASC, id ASC" : "ORDER BY created_at DESC, id DESC",
       `LIMIT ?${values.length + 1}`,
     ].filter(Boolean).join(" ");
     const rows = queryAll<CollaborationEventRow, Array<string | number>>(this.readDb, sql, ...values, limit);

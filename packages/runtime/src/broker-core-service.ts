@@ -34,8 +34,9 @@ import type {
   ThreadWatchRenewResponse,
 } from "@openscout/protocol";
 
-import type {
-  ActiveScoutBrokerService,
+import {
+  assertValidCollaborationEventCursor,
+  type ActiveScoutBrokerService,
   ScoutBrokerActivityQuery,
   ScoutBrokerBuildIdentity,
   ScoutBrokerCapabilitiesQuery,
@@ -95,6 +96,11 @@ type BrokerCoreJournal = {
   listCollaborationEvents: (options?: {
     limit?: number;
     recordId?: string;
+    orderByCreatedAt?: boolean;
+    afterCreatedAt?: number;
+    afterId?: string;
+    beforeCreatedAt?: number;
+    beforeId?: string;
   }) => unknown;
   listDeliveries: (options?: {
     transport?: DeliveryIntent["transport"];
@@ -229,9 +235,15 @@ function listBrokerCollaborationEvents(
   journal: BrokerCoreJournal,
   input: ScoutBrokerCollaborationEventQuery,
 ) {
+  assertValidCollaborationEventCursor(input);
   return journal.listCollaborationEvents({
     limit: normalizeLimit(input.limit),
     recordId: input.recordId,
+    orderByCreatedAt: input.orderByCreatedAt,
+    afterCreatedAt: input.afterCreatedAt,
+    afterId: input.afterId,
+    beforeCreatedAt: input.beforeCreatedAt,
+    beforeId: input.beforeId,
   });
 }
 
