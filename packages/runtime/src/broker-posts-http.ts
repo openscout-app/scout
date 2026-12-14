@@ -1,7 +1,7 @@
 import { realpath } from "node:fs/promises";
 import { resolve } from "node:path";
 import { z } from "zod";
-import { POST_LIMITS, type AgentEndpoint, type ScoutPost } from "@openscout/protocol";
+import { POST_LIMITS, type AgentEndpoint, type ScoutPost, type ScoutShow } from "@openscout/protocol";
 import type { RuntimeSnapshot } from "./scout-dispatcher.js";
 import type { RuntimeHttpRequestLike, RuntimeHttpResponseLike } from "./portable-types.js";
 import { json, readRequestBody, senderUnverified } from "./broker-http-helpers.js";
@@ -73,23 +73,72 @@ export type PostHttpDeps = {
   shows?: BrokerShowStore;
   snapshot: () => Pick<RuntimeSnapshot, "agents" | "endpoints">;
   authorName?: PostAuthorNamer;
+  /** Optional per-request factory so batch reads build session/display resolvers once. */
+  createAuthorName?: () => PostAuthorNamer;
   /** Ids of person actors, so an unproven claim of one is refused. */
   personActorIds?: () => ReadonlySet<string>;
 };
 
+type PostOrShowEntry =
+  | { kind: "post"; post: ScoutPost; createdAt: number; id: string }
+  | { kind: "show"; show: ScoutShow; createdAt: number; id: string };
+
 /** Posts and the shows no post carries, oldest first, newest `limit`. */
 export async function listPosts(deps: PostHttpDeps, since: number, limit: number): Promise<ScoutPost[]> {
+  if (limit <= 0) return [];
   // A carried show may predate `since`, so fold against every post.
   const all = await deps.store!.list(0);
-  const carried = new Set(all.flatMap(post => post.file ? [post.file.showId] : []));
-  const posts = all.filter(post => post.createdAt > since);
-  const snapshot = deps.snapshot();
-  const shows = deps.shows ? (await deps.shows.listAll(since)).filter(show => !carried.has(show.id)) : [];
-  const fromShows = shows.map(show => postFromShow(show, deps.authorName?.({
-    agentId: show.agentId, harness: show.harness, sessionId: show.sessionId,
-    endpoint: Object.values(snapshot.endpoints).find(e => e.agentId === show.agentId && (!show.sessionId || endpointStronglyMatchesSession(e, show.sessionId))),
-  })));
-  return [...posts, ...fromShows].sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id)).slice(-limit);
+  const carried = new Set<string>();
+  const combined: PostOrShowEntry[] = [];
+  for (const post of all) {
+    if (post.file) carried.add(post.file.showId);
+    if (post.createdAt > since) {
+      combined.push({ kind: "post", post, createdAt: post.createdAt, id: post.id });
+    }
+  }
+  if (deps.shows) {
+    for (const show of await deps.shows.listAll(since)) {
+      if (!carried.has(show.id)) {
+        combined.push({ kind: "show", show, createdAt: show.createdAt, id: show.id });
+      }
+    }
+  }
+  combined.sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id));
+  const selected = combined.slice(-limit);
+  const showAgentIds = new Set<string>();
+  for (const entry of selected) {
+    if (entry.kind === "show") showAgentIds.add(entry.show.agentId);
+  }
+  if (showAgentIds.size === 0) {
+    return selected.map(entry => (entry as Extract<PostOrShowEntry, { kind: "post" }>).post);
+  }
+  const authorName = deps.createAuthorName ? deps.createAuthorName() : deps.authorName;
+  let endpointsByAgentId: Map<string, AgentEndpoint[]> | undefined;
+  if (authorName) {
+    const snapshot = deps.snapshot();
+    endpointsByAgentId = new Map<string, AgentEndpoint[]>();
+    for (const id in snapshot.endpoints) {
+      if (!Object.hasOwn(snapshot.endpoints, id)) continue;
+      const endpoint = snapshot.endpoints[id]!;
+      if (!showAgentIds.has(endpoint.agentId)) continue;
+      const list = endpointsByAgentId.get(endpoint.agentId);
+      if (list) list.push(endpoint);
+      else endpointsByAgentId.set(endpoint.agentId, [endpoint]);
+    }
+  }
+  return selected.map(entry => {
+    if (entry.kind === "post") return entry.post;
+    const show = entry.show;
+    const name = authorName?.({
+      agentId: show.agentId,
+      harness: show.harness,
+      sessionId: show.sessionId,
+      endpoint: endpointsByAgentId?.get(show.agentId)?.find(
+        e => !show.sessionId || endpointStronglyMatchesSession(e, show.sessionId),
+      ),
+    });
+    return postFromShow(show, name);
+  });
 }
 
 export async function handlePostRoute(request: RuntimeHttpRequestLike, response: RuntimeHttpResponseLike, url: URL, deps: PostHttpDeps): Promise<boolean> {
@@ -120,7 +169,8 @@ export async function handlePostRoute(request: RuntimeHttpRequestLike, response:
         keyOf: (showId: string) => shows.get(showId).then(show => show.sourcePath, () => undefined),
         attach: () => shows.show({ path: file, caption: text, currentDirectory: caller.currentDirectory, agentId: caller.actorId, sessionId: session.sessionId, harness: session.harness }),
       } : undefined;
-      const name = deps.authorName?.({ agentId: caller.actorId, harness: session.harness, sessionId: session.sessionId, endpoint: session.endpoint });
+      const authorName = deps.createAuthorName ? deps.createAuthorName() : deps.authorName;
+      const name = authorName?.({ agentId: caller.actorId, harness: session.harness, sessionId: session.sessionId, endpoint: session.endpoint });
       const post = await store.post({ text, links, milestone, currentDirectory: caller.currentDirectory, file: attachment, author: { agentId: caller.actorId, sessionId: session.sessionId, harness: session.harness, name } });
       json(response, 201, { post });
     } else {

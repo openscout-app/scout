@@ -1,8 +1,10 @@
-import { afterEach, expect, test } from "bun:test";
-import { mkdtemp, mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { afterEach, expect, spyOn, test } from "bun:test";
+import { mkdtemp, mkdir, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { EventEmitter } from "node:events";
+import type { ScoutShow } from "@openscout/protocol";
 import { BrokerShowStore, assertShowPath } from "./broker-show-store.js";
 import { handleShowRoute, showByteRange } from "./broker-shows-http.js";
 import type { RuntimeHttpRequestLike, RuntimeHttpResponseLike } from "./portable-types.js";
@@ -366,4 +368,68 @@ test("publishes inline scout.checkpoint/v1 exhibits and asset packets over /v1/s
   expect(replayBody.replayed).toBe(true);
   expect(replayBody.show.id).toBe(body.show.id);
   expect(replayBody.shows).toHaveLength(2);
+});
+
+test("caches show records in memory across repeated reads, updates on write/eviction, and invalidates on external disk edits", async () => {
+  const limits = { fileBytes: 32, storeBytes: 12, records: 100 };
+  const { workspace, store, input } = await fixture(limits);
+  await writeFile(join(workspace, input.path), "123456");
+  const first = await store.show({ ...input, caption: "rev 1" });
+  const second = await store.show({ ...input, caption: "rev 2" });
+
+  const restarted = new BrokerShowStore(store.directory, "node-test", limits);
+  const loadSpy = spyOn(restarted as unknown as { loadRecordsFromDisk: () => Promise<ScoutShow[]> }, "loadRecordsFromDisk");
+
+  // Concurrent cold reads coalesce into a single disk load.
+  const [allA, allB, byProject] = await Promise.all([
+    restarted.listAll(),
+    restarted.listAll(),
+    restarted.list(workspace),
+  ]);
+  expect(allA.map(s => s.id)).toEqual([first.id, second.id]);
+  expect(allB.map(s => s.id)).toEqual([first.id, second.id]);
+  expect(byProject.map(s => s.id)).toEqual([first.id, second.id]);
+  expect(loadSpy).toHaveBeenCalledTimes(1);
+
+  // Repeated warm reads do not touch disk beyond directory stat.
+  for (let i = 0; i < 5; i++) {
+    expect((await restarted.listAll()).map(s => s.id)).toEqual([first.id, second.id]);
+    expect((await restarted.list(workspace)).map(s => s.id)).toEqual([first.id, second.id]);
+  }
+  expect(loadSpy).toHaveBeenCalledTimes(1);
+
+  // A new write that evicts `first` updates the cache in place without a disk reload.
+  const third = await restarted.show({ ...input, caption: "rev 3" });
+  expect((await restarted.listAll()).map(s => s.id)).toEqual([second.id, third.id]);
+  expect((await restarted.list(workspace)).map(s => s.id)).toEqual([second.id, third.id]);
+  expect((await restarted.get(third.id)).id).toBe(third.id);
+  await expect(restarted.get(first.id)).rejects.toThrow("show_not_found");
+  expect(loadSpy).toHaveBeenCalledTimes(1);
+
+  // External deletion on disk changes directory stat and invalidates the cache.
+  await rm(join(restarted.directory, `${second.id}.json`));
+  expect((await restarted.listAll()).map(s => s.id)).toEqual([third.id]);
+  expect(loadSpy).toHaveBeenCalledTimes(2);
+  expect((await restarted.listAll()).map(s => s.id)).toEqual([third.id]);
+  expect(loadSpy).toHaveBeenCalledTimes(2);
+
+  // External addition on disk changes directory stat and is picked up automatically.
+  const externalId = randomUUID();
+  const canonicalWorkspace = await realpath(workspace);
+  const externalShow: ScoutShow = {
+    ...third,
+    id: externalId,
+    itemId: "external-item",
+    supersedes: undefined,
+    caption: "added externally",
+    projectRoot: canonicalWorkspace,
+    worktree: canonicalWorkspace,
+    createdAt: third.createdAt + 10,
+  };
+  await writeFile(join(restarted.directory, `${externalId}.json`), JSON.stringify(externalShow), "utf8");
+  expect((await restarted.listAll()).map(s => s.id)).toEqual([third.id, externalId]);
+  expect((await restarted.list(workspace)).map(s => s.id)).toEqual([third.id, externalId]);
+  expect(loadSpy).toHaveBeenCalledTimes(3);
+  expect((await restarted.listAll()).map(s => s.id)).toEqual([third.id, externalId]);
+  expect(loadSpy).toHaveBeenCalledTimes(3);
 });

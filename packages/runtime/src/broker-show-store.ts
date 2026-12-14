@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { constants } from "node:fs";
-import { mkdir, open, readFile, readdir, realpath, rename, rm, writeFile } from "node:fs/promises";
+import { mkdir, open, readFile, readdir, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import {
   CHECKPOINT_SCHEMA,
@@ -146,22 +146,119 @@ function normalizeQuestions(questions: string[] | undefined): string[] | undefin
   return cleaned.length > 0 ? cleaned : undefined;
 }
 
+type ShowDirStamp = {
+  ino: bigint;
+  size: bigint;
+  mtimeNs: bigint;
+  ctimeNs: bigint;
+};
+
+function sameDirStamp(a: ShowDirStamp | null, b: ShowDirStamp | null): boolean {
+  return a !== null && b !== null && a.ino === b.ino && a.size === b.size && a.mtimeNs === b.mtimeNs && a.ctimeNs === b.ctimeNs;
+}
+
+const SHOW_DISK_READ_CONCURRENCY = 32;
+
 export class BrokerShowStore {
   private busy = false;
   private listeners = new Set<(record: ScoutShow) => void>();
+  private cached: ScoutShow[] | null = null;
+  private cachedById: Map<string, ScoutShow> | null = null;
+  private cachedStamp: ShowDirStamp | null = null;
+  private loadPromise: Promise<ScoutShow[]> | null = null;
+  private cacheEpoch = 0;
   constructor(readonly directory: string, readonly nodeId: string, readonly limits: { fileBytes: number; storeBytes: number; records: number } = SHOW_LIMITS) {}
   subscribe(listener: (record: ScoutShow) => void): () => void {
     this.listeners.add(listener); return () => { this.listeners.delete(listener); };
   }
-  private async records(): Promise<ScoutShow[]> {
+  private async readDirStamp(): Promise<ShowDirStamp | null> {
+    try {
+      const info = await stat(this.directory, { bigint: true });
+      return { ino: info.ino, size: info.size, mtimeNs: info.mtimeNs, ctimeNs: info.ctimeNs };
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+      throw error;
+    }
+  }
+  private async loadRecordsFromDisk(): Promise<ScoutShow[]> {
     await mkdir(this.directory, { recursive: true, mode: 0o700 });
     const files = await readdir(this.directory);
+    const jsonFiles = files.filter(f => /^[a-f0-9-]+\.json$/.test(f));
     const records: ScoutShow[] = [];
-    for (const file of files.filter(f => /^[a-f0-9-]+\.json$/.test(f))) {
-      try { records.push(JSON.parse(await readFile(join(this.directory, file), "utf8")) as ScoutShow); }
-      catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
-    }
+    const concurrency = Math.min(SHOW_DISK_READ_CONCURRENCY, jsonFiles.length);
+    let nextIndex = 0;
+    await Promise.all(
+      Array.from({ length: concurrency }, async () => {
+        while (nextIndex < jsonFiles.length) {
+          const file = jsonFiles[nextIndex++]!;
+          try { records.push(JSON.parse(await readFile(join(this.directory, file), "utf8")) as ScoutShow); }
+          catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+        }
+      }),
+    );
     return records.sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id));
+  }
+  private async recordCommitted(victims: readonly ScoutShow[], record: ScoutShow): Promise<void> {
+    this.cacheEpoch += 1;
+    this.loadPromise = null;
+    if (this.cached) {
+      const victimIds = victims.length > 0 ? new Set(victims.map(v => v.id)) : null;
+      const next = victimIds ? this.cached.filter(r => !victimIds.has(r.id)) : [...this.cached];
+      next.push(record);
+      next.sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id));
+      this.cached = next;
+      if (this.cachedById) {
+        if (victimIds) {
+          for (const id of victimIds) this.cachedById.delete(id);
+        }
+        this.cachedById.set(record.id, record);
+      }
+      this.cachedStamp = await this.readDirStamp();
+    } else {
+      this.cachedStamp = null;
+    }
+  }
+  private async records(): Promise<ScoutShow[]> {
+    const currentStamp = await this.readDirStamp();
+    if (currentStamp === null) {
+      await mkdir(this.directory, { recursive: true, mode: 0o700 });
+      const createdStamp = await this.readDirStamp();
+      this.cacheEpoch += 1;
+      this.loadPromise = null;
+      this.cached = [];
+      this.cachedById = new Map();
+      this.cachedStamp = createdStamp;
+      return this.cached;
+    }
+    if (this.cached !== null && sameDirStamp(this.cachedStamp, currentStamp)) {
+      return this.cached;
+    }
+    if (this.loadPromise) {
+      return this.loadPromise;
+    }
+    const startedEpoch = this.cacheEpoch;
+    const pending = (async () => {
+      const loaded = await this.loadRecordsFromDisk();
+      const stampAfter = await this.readDirStamp();
+      if (this.cacheEpoch === startedEpoch) {
+        if (sameDirStamp(currentStamp, stampAfter)) {
+          this.cached = loaded;
+          this.cachedById = new Map(loaded.map(r => [r.id, r]));
+          this.cachedStamp = stampAfter;
+        } else {
+          this.cached = null;
+          this.cachedById = null;
+          this.cachedStamp = null;
+        }
+      }
+      return loaded;
+    })();
+    this.loadPromise = pending;
+    try {
+      return await pending;
+    } finally {
+      if (this.loadPromise === pending) this.loadPromise = null;
+    }
   }
   async list(projectRoot: string, since = 0): Promise<ScoutShow[]> {
     const root = await realpath(projectRoot);
@@ -173,6 +270,14 @@ export class BrokerShowStore {
   }
   async get(id: string): Promise<ScoutShow> {
     if (!/^[a-f0-9-]{36}$/.test(id)) throw new ShowError("show_not_found", 404);
+    if (this.cachedById !== null && this.cachedStamp !== null) {
+      const currentStamp = await this.readDirStamp();
+      if (sameDirStamp(this.cachedStamp, currentStamp)) {
+        const hit = this.cachedById.get(id);
+        if (!hit) throw new ShowError("show_not_found", 404);
+        return hit;
+      }
+    }
     try { return JSON.parse(await readFile(join(this.directory, `${id}.json`), "utf8")); }
     catch { throw new ShowError("show_not_found", 404); }
   }
@@ -395,6 +500,7 @@ export class BrokerShowStore {
       const metadata = join(this.directory, `${id}.pending`);
       await writeFile(metadata, JSON.stringify(record), { mode: 0o600 });
       await rename(metadata, join(this.directory, `${id}.json`));
+      await this.recordCommitted(victims, record);
       for (const listener of this.listeners) { try { listener(record); } catch {} }
       return { show: record, replayed: false };
     } finally {
@@ -511,6 +617,7 @@ export class BrokerShowStore {
       const metadata = join(this.directory, `${id}.pending`);
       await writeFile(metadata, JSON.stringify(record), { mode: 0o600 });
       await rename(metadata, join(this.directory, `${id}.json`));
+      await this.recordCommitted(victims, record);
       for (const listener of this.listeners) { try { listener(record); } catch {} }
       return { show: record, replayed: false };
     } finally { await handle.close(); await rm(temporary, { force: true }); }

@@ -1,12 +1,13 @@
+import { randomUUID } from "node:crypto";
 import { afterEach, expect, test } from "bun:test";
 import { appendFile, mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { EventEmitter } from "node:events";
-import type { AgentEndpoint } from "@openscout/protocol";
+import type { AgentEndpoint, ScoutShow } from "@openscout/protocol";
 import { BrokerShowStore } from "./broker-show-store.js";
 import { BrokerPostStore } from "./broker-post-store.js";
-import { handlePostRoute, resolveCallerSession, type PostHttpDeps } from "./broker-posts-http.js";
+import { handlePostRoute, listPosts, resolveCallerSession, type PostHttpDeps } from "./broker-posts-http.js";
 import { handleShowRoute } from "./broker-shows-http.js";
 import type { RuntimeHttpRequestLike, RuntimeHttpResponseLike } from "./portable-types.js";
 
@@ -181,4 +182,142 @@ test("a repeat outside the window goes through", async () => {
   await expect(store.post({ text: "Same", currentDirectory: workspace, author })).rejects.toThrow("post_repeated");
   await new Promise(resolve => setTimeout(resolve, 80));
   expect((await store.post({ text: "Same", currentDirectory: workspace, author })).text).toBe("Same");
+});
+
+test("listPosts slices before naming shows and indexes endpoints once across 500 shows and 2,000 endpoints", async () => {
+  const { dir, workspace, shows, store } = await fixture({}, 100);
+  await mkdir(shows.directory, { recursive: true });
+  const baseTime = 1_700_000_000_000;
+  const seededShows: ScoutShow[] = [];
+  for (let i = 0; i < 500; i++) {
+    const id = randomUUID();
+    const record: ScoutShow = {
+      id,
+      itemId: `item-${i}`,
+      agentId: `agent-${i}`,
+      sessionId: `native-${i}`,
+      harness: "claude",
+      nodeId: "node-test",
+      projectRoot: workspace,
+      worktree: workspace,
+      sourcePath: join(workspace, `shot-${i}.png`),
+      kind: "image",
+      mediaType: "image/png",
+      byteSize: 42,
+      sha256: "0".repeat(64),
+      caption: `Show ${i}`,
+      createdAt: baseTime + i * 10,
+    };
+    seededShows.push(record);
+    await writeFile(join(shows.directory, `${id}.json`), JSON.stringify(record), "utf8");
+  }
+
+  // Carry one of the newest shows (index 495) inside a post and add one plain post near the tail.
+  const carriedShow = seededShows[495]!;
+  const carriedPostId = randomUUID();
+  const plainPostId = randomUUID();
+  await mkdir(store.directory, { recursive: true });
+  await writeFile(
+    join(store.directory, "posts.jsonl"),
+    [
+      JSON.stringify({
+        id: carriedPostId,
+        source: "post",
+        author: { agentId: "agent-495", sessionId: "native-495", harness: "claude", name: "Carried Author", nodeId: "node-test" },
+        projectRoot: workspace,
+        project: "workspace",
+        worktree: workspace,
+        text: "Post carrying show 495",
+        file: { showId: carriedShow.id, kind: "image", mediaType: "image/png", byteSize: 42, name: "shot-495.png" },
+        createdAt: baseTime + 495 * 10 + 5,
+      }),
+      JSON.stringify({
+        id: plainPostId,
+        source: "post",
+        author: { agentId: "agent-plain", nodeId: "node-test" },
+        projectRoot: workspace,
+        project: "workspace",
+        worktree: workspace,
+        text: "Plain tail post",
+        createdAt: baseTime + 499 * 10 + 5,
+      }),
+    ].join("\n") + "\n",
+    "utf8",
+  );
+
+  const endpoints: Record<string, AgentEndpoint> = {};
+  for (let i = 0; i < 2000; i++) {
+    endpoints[`ep-${i}`] = endpoint(`agent-${i}`, `scout-session-${i}`, { externalSessionId: `native-${i}` });
+  }
+
+  // Warm the show store cache so the timing assertion covers listPosts itself.
+  expect(await shows.listAll(0)).toHaveLength(500);
+
+  let authorNameCalls = 0;
+  let createAuthorNameCalls = 0;
+  let snapshotCalls = 0;
+  const matchedEndpoints = new Map<string, string | undefined>();
+  const deps: PostHttpDeps = {
+    store,
+    shows,
+    snapshot: () => {
+      snapshotCalls += 1;
+      return { agents: {}, endpoints };
+    },
+    createAuthorName: () => {
+      createAuthorNameCalls += 1;
+      return ({ agentId, endpoint: matched }) => {
+        authorNameCalls += 1;
+        matchedEndpoints.set(agentId, matched?.id);
+        return `named:${agentId}`;
+      };
+    },
+  };
+
+  const startedAt = performance.now();
+  const page = await listPosts(deps, 0, 20);
+  const elapsedMs = performance.now() - startedAt;
+
+  expect(page).toHaveLength(20);
+  expect(authorNameCalls).toBeLessThanOrEqual(20);
+  // 20 items total: 1 plain post + 1 carried-show post + 18 uncarried shows.
+  expect(authorNameCalls).toBe(18);
+  expect(createAuthorNameCalls).toBe(1);
+  expect(snapshotCalls).toBe(1);
+  expect(elapsedMs).toBeLessThan(50);
+
+  // Carried show is folded into its post, never emitted twice as a show.
+  expect(page.some(item => item.id === carriedShow.id)).toBe(false);
+  expect(page.some(item => item.id === carriedPostId && item.source === "post")).toBe(true);
+  expect(page.at(-1)?.id).toBe(plainPostId);
+
+  // Exact oldest-first ordering parity across the newest 20 items.
+  const expectedIds = [
+    ...seededShows.slice(481).filter(s => s.id !== carriedShow.id).map(s => ({ id: s.id, createdAt: s.createdAt })),
+    { id: carriedPostId, createdAt: baseTime + 495 * 10 + 5 },
+    { id: plainPostId, createdAt: baseTime + 499 * 10 + 5 },
+  ]
+    .sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id))
+    .slice(-20)
+    .map(item => item.id);
+  expect(page.map(item => item.id)).toEqual(expectedIds);
+
+  // Every selected show received its matching endpoint.
+  for (const item of page) {
+    if (item.source === "show") {
+      expect(item.author.name).toBe(`named:${item.author.agentId}`);
+      const index = item.author.agentId.replace("agent-", "");
+      expect(matchedEndpoints.get(item.author.agentId)).toBe(`endpoint.scout-session-${index}`);
+    }
+  }
+
+  // A page containing only plain posts skips snapshot and author naming completely.
+  authorNameCalls = 0;
+  createAuthorNameCalls = 0;
+  snapshotCalls = 0;
+  const tailOnly = await listPosts(deps, baseTime + 499 * 10, 20);
+  expect(tailOnly.map(item => item.id)).toEqual([plainPostId]);
+  expect(authorNameCalls).toBe(0);
+  expect(createAuthorNameCalls).toBe(0);
+  expect(snapshotCalls).toBe(0);
 });

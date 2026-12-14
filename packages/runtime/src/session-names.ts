@@ -142,6 +142,7 @@ export function deriveSessionWorkTitles(input: {
   collaborationRecords: Record<string, CollaborationRecord>;
 }): Map<string, { name: string; from: SessionNameDerivation }> {
   const sessionsByAgent = new Map<string, Set<string>>();
+  const endpointsByAgent = new Map<string, AgentEndpoint[]>();
   for (const id in input.endpoints) {
     if (!Object.hasOwn(input.endpoints, id)) continue;
     const endpoint = input.endpoints[id]!;
@@ -153,6 +154,9 @@ export function deriveSessionWorkTitles(input: {
     const keys = sessionsByAgent.get(endpoint.agentId) ?? new Set<string>();
     keys.add(sessionKey(harness, nativeIds[0]!));
     sessionsByAgent.set(endpoint.agentId, keys);
+    const list = endpointsByAgent.get(endpoint.agentId);
+    if (list) list.push(endpoint);
+    else endpointsByAgent.set(endpoint.agentId, [endpoint]);
   }
   const workByAgent = new Map<string, WorkItemRecord>();
   for (const id in input.collaborationRecords) {
@@ -170,8 +174,7 @@ export function deriveSessionWorkTitles(input: {
     const name = normalizeDerived(work.title);
     if (!name) continue;
     // Every id the agent's endpoints answer to resolves to this name.
-    for (const endpoint of Object.values(input.endpoints)) {
-      if (endpoint.agentId !== agentId || endpoint.nodeId !== input.nodeId || !validId(endpoint.harness)) continue;
+    for (const endpoint of endpointsByAgent.get(agentId) ?? []) {
       const harness = observedHarness(endpoint.harness);
       for (const nativeId of endpointNativeIds(endpoint)) {
         const key = sessionKey(harness, nativeId);
@@ -228,8 +231,9 @@ export class SessionNameService {
    * Names for broker endpoints: an operator name on any alias wins before a
    * work title on another alias, or null to keep the endpoint's own label.
    */
-  endpointNamer(): (endpoint: AgentEndpoint) => string | null {
-    const resolve = this.resolver();
+  endpointNamer(
+    resolve = this.resolver(),
+  ): (endpoint: AgentEndpoint) => string | null {
     return (endpoint) => {
       if (!validId(endpoint.harness)) return null;
       const resolutions = endpointNativeIds(endpoint).map((nativeId) => resolve(endpoint.harness, nativeId, null));
