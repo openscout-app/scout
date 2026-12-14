@@ -2583,14 +2583,48 @@ export function createBrokerHttpRouter(
     return;
   }
 
+  const parseA2AHttpWireContext = (): { kind: "local"; wireFormat: "strict" | "legacy" | "compat"; protocolVersion?: string } | undefined => {
+    const rawVersionHeader = request.headers["a2a-version"];
+    const protocolVersion = (Array.isArray(rawVersionHeader) ? rawVersionHeader[0] : rawVersionHeader)?.trim() || undefined;
+    const rawFormat = url.searchParams.get("format")?.trim() || undefined;
+    if (!protocolVersion && !rawFormat) return undefined;
+    if (rawFormat && rawFormat !== "strict" && rawFormat !== "legacy" && rawFormat !== "compat") {
+      throw Object.assign(new Error(`Unsupported A2A format: ${rawFormat}`), { code: -32602 });
+    }
+    const wireFormat = rawFormat === "strict" || rawFormat === "legacy" || rawFormat === "compat"
+      ? rawFormat
+      : protocolVersion?.startsWith("1.")
+        ? "strict"
+        : protocolVersion?.startsWith("0.")
+          ? "legacy"
+          : undefined;
+    if (!wireFormat) {
+      throw Object.assign(new Error(`Unsupported A2A-Version header: ${protocolVersion}`), { code: -32602 });
+    }
+    if (wireFormat === "strict" && protocolVersion && !protocolVersion.startsWith("1.")) {
+      throw Object.assign(new Error("Strict A2A requires protocol version 1.x."), { code: -32602 });
+    }
+    return { kind: "local", wireFormat, ...(protocolVersion ? { protocolVersion } : {}) };
+  };
+
   if (
     method === "GET"
     && (url.pathname === "/.well-known/agent-card.json" || url.pathname === "/v1/a2a/agent-card.json" || a2aAgentCardMatch)
   ) {
+    let wireContext: ReturnType<typeof parseA2AHttpWireContext>;
+    try {
+      wireContext = parseA2AHttpWireContext();
+    } catch (error) {
+      a2aJson(response, 400, {
+        error: "invalid_request",
+        detail: error instanceof Error ? error.message : String(error),
+      });
+      return;
+    }
     const pathAgentId = a2aAgentCardMatch
       ? decodeURIComponent(a2aAgentCardMatch[1] ?? "")
       : url.searchParams.get("agentId")?.trim() || undefined;
-    const card = await a2aService.agentCardForRequest(url.origin, pathAgentId);
+    const card = await a2aService.agentCardForRequest(url.origin, pathAgentId, wireContext);
     if (!card) {
       a2aJson(response, 404, {
         error: "not_found",
@@ -2604,6 +2638,7 @@ export function createBrokerHttpRouter(
 
   if (method === "POST" && (url.pathname === "/a2a" || url.pathname === "/v1/a2a/rpc" || a2aAgentRpcMatch)) {
     try {
+      const wireContext = parseA2AHttpWireContext();
       let body = await readRequestBody<A2AJsonRpcRequest>(request);
       if (["message/send", "message/sendStreaming", "SendMessage"].includes(body.method)) {
         const params = body.params as any;
@@ -2617,14 +2652,17 @@ export function createBrokerHttpRouter(
         }
       }
       const pathAgentId = a2aAgentRpcMatch ? decodeURIComponent(a2aAgentRpcMatch[1] ?? "") : undefined;
-      const result = await a2aService.handleJsonRpc(body, url.origin, pathAgentId);
+      const result = await a2aService.handleJsonRpc(body, url.origin, pathAgentId, wireContext);
       a2aJson(response, result.error ? 200 : 200, result);
     } catch (error) {
       if (senderUnverified(response, error)) return;
+      const withCode = error as Error & { code?: number };
       a2aJson(response, 200, a2aJsonRpcError(
         null,
-        -32700,
-        `A2A JSON-RPC parse error: ${error instanceof Error ? error.message : String(error)}`,
+        typeof withCode.code === "number" ? withCode.code : -32700,
+        typeof withCode.code === "number"
+          ? (withCode.message || "Invalid A2A request.")
+          : `A2A JSON-RPC parse error: ${error instanceof Error ? error.message : String(error)}`,
       ));
     }
     return;

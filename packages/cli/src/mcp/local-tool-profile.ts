@@ -113,6 +113,7 @@ export const LOCAL_MCP_TOOL_GROUPS = {
   query: ["scout_query"],
   apps: [
     "scout_artifacts",
+    "scout_checkpoint_review",
   ],
 } as const;
 
