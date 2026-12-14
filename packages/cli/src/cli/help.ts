@@ -84,7 +84,6 @@ export function renderScoutHelp(version = "0.2.19", detail = false, extensions?:
     "  work         Run multi-agent swarms (--swarm, --mode panel|relay|bakeoff|pool|sweep)",
     "  reply        Answer a task (--progress keeps it open)",
     "  wait         Wait for a task, swarm, or remote a2a:<id> to finish",
-    "  announce     Speak a short milestone to the local operator",
     "  show         Publish screenshots, files, or diffs to a clickable Show link",
     "",
     "Inspect:",
