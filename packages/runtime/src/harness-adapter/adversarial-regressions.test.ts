@@ -1573,7 +1573,7 @@ createInterface({ input: process.stdin, crlfDelay: Infinity }).on("line", (line)
     // 1. start(): child emits newline-less session/new result and exits -> rejects, sessionId not poisoned
     await expect(
       adapter.drive!.start({ cwd: workDir, sessionId: "reusable-start", env: { R9_EXIT_ON_INIT: "1" } }),
-    ).rejects.toThrow(/exited during session initialization/i);
+    ).rejects.toThrow(/exited/i);
 
     // Same sessionId can be immediately reused for a healthy start
     const liveStart = await adapter.drive!.start({
@@ -1592,7 +1592,7 @@ createInterface({ input: process.stdin, crlfDelay: Infinity }).on("line", (line)
         nativeSessionId: "nat-r9",
         env: { R9_EXIT_ON_INIT: "1" },
       }),
-    ).rejects.toThrow(/exited during session initialization/i);
+    ).rejects.toThrow(/exited/i);
 
     // Same sessionId can be immediately reused for a healthy resume
     const liveResume = await adapter.drive!.resume({
@@ -1603,5 +1603,86 @@ createInterface({ input: process.stdin, crlfDelay: Infinity }).on("line", (line)
     });
     expect(liveResume.nativeSessionId).toBe("nat-r9");
     await adapter.drive!.stop(liveResume.sessionId);
+  });
+
+  // -------------------------------------------------------------------------
+  // Round 10: B1-R10 (child exits while grandchild holds stdout/stderr pipes open)
+  // -------------------------------------------------------------------------
+  test("R10-1: start and resume reject on child exit even when a pipe-holding grandchild emits a delayed response, and allow immediate sessionId reuse", async () => {
+    const workDir = mkdtempSync(join(tmpdir(), "openscout-r10-1-"));
+    tempDirs.push(workDir);
+
+    const scriptPath = join(workDir, "r10-1-grandchild.sh");
+    writeFileSync(
+      scriptPath,
+      `#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}\\n'
+      ;;
+    *'"session/new"'*)
+      if [ "$R10_GRANDCHILD" = "1" ]; then
+        (sleep 0.05; printf '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"grandchild-spoofed-1"}}\\n'; sleep 0.1) &
+        exit 0
+      else
+        printf '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"healthy-r10"}}\\n'
+      fi
+      ;;
+    *'"session/load"'*)
+      if [ "$R10_GRANDCHILD" = "1" ]; then
+        (sleep 0.05; printf '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"nat-r10"}}\\n'; sleep 0.1) &
+        exit 0
+      else
+        printf '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"nat-r10"}}\\n'
+      fi
+      ;;
+  esac
+done
+`,
+      "utf8",
+    );
+    chmodSync(scriptPath, 0o755);
+
+    const adapter = createConfigDrivenAcpAdapter({
+      schemaVersion: 1,
+      id: "r10-1-grandchild",
+      displayName: "R10-1 Grandchild",
+      transport: "acp-stdio",
+      binary: scriptPath,
+      requestTimeoutMs: 5_000,
+    });
+
+    // 1. start(): child exits immediately while grandchild holds pipe & replies 50ms later -> must reject!
+    await expect(
+      adapter.drive!.start({ cwd: workDir, sessionId: "r10-start", env: { R10_GRANDCHILD: "1" } }),
+    ).rejects.toThrow(/exited/i);
+
+    const healthyStart = await adapter.drive!.start({
+      cwd: workDir,
+      sessionId: "r10-start",
+      env: { R10_GRANDCHILD: "0" },
+    });
+    expect(healthyStart.nativeSessionId).toBe("healthy-r10");
+    await adapter.drive!.stop(healthyStart.sessionId);
+
+    // 2. resume(): child exits immediately while grandchild holds pipe & replies 50ms later -> must reject!
+    await expect(
+      adapter.drive!.resume({
+        cwd: workDir,
+        sessionId: "r10-resume",
+        nativeSessionId: "nat-r10",
+        env: { R10_GRANDCHILD: "1" },
+      }),
+    ).rejects.toThrow(/exited/i);
+
+    const healthyResume = await adapter.drive!.resume({
+      cwd: workDir,
+      sessionId: "r10-resume",
+      nativeSessionId: "nat-r10",
+      env: { R10_GRANDCHILD: "0" },
+    });
+    expect(healthyResume.nativeSessionId).toBe("nat-r10");
+    await adapter.drive!.stop(healthyResume.sessionId);
   });
 });

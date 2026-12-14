@@ -997,26 +997,45 @@ export function createConfigDrivenAcpAdapter(rawManifest: unknown): HarnessAdapt
         });
       });
 
-      child.on("close", (code, signal) => {
+      const markSessionDead = (code: number | null, signal: NodeJS.Signals | null) => {
         createdSession.exited = true;
         resolveExit();
-        // Flush any trailing complete line decoded before EOF.
-        const tail = createdSession.buffer + createdSession.decoder.end();
-        createdSession.buffer = "";
-        if (!createdSession.closed && tail.trim().length > 0 && Buffer.byteLength(tail, "utf8") <= MAX_ACP_LINE_BYTES) {
-          handleIncomingLine(createdSession, tail);
-        }
         if (sessions.get(createdSession.sessionId) === createdSession) {
           sessions.delete(createdSession.sessionId);
         }
         createdSession.closed = true;
         createdSession.activeTurn = null;
+        try {
+          createdSession.child.stdout.destroy();
+        } catch {
+          // ignore
+        }
+        try {
+          createdSession.child.stderr.destroy();
+        } catch {
+          // ignore
+        }
         rejectPendingRpcs(
           createdSession,
           new Error(
             `ACP process for "${manifest.id}" exited unexpectedly (code=${String(code)}, signal=${String(signal)})`,
           ),
         );
+      };
+
+      // Handle child exit immediately even if a grandchild keeps inherited stdout/stderr pipes open.
+      child.once("exit", (code, signal) => {
+        markSessionDead(code, signal);
+      });
+
+      child.on("close", (code, signal) => {
+        // Flush any trailing complete line decoded before EOF only if the child hasn't already been torn down.
+        const tail = createdSession.buffer + createdSession.decoder.end();
+        createdSession.buffer = "";
+        if (!createdSession.closed && !createdSession.exited && tail.trim().length > 0 && Buffer.byteLength(tail, "utf8") <= MAX_ACP_LINE_BYTES) {
+          handleIncomingLine(createdSession, tail);
+        }
+        markSessionDead(code, signal);
       });
 
       await callRpc(createdSession, "initialize", {
@@ -1063,7 +1082,12 @@ export function createConfigDrivenAcpAdapter(rawManifest: unknown): HarnessAdapt
         createdSession.nativeSessionId = createdId;
       }
 
-      if (createdSession.closed || createdSession.exited) {
+      if (
+        createdSession.closed
+        || createdSession.exited
+        || createdSession.child.exitCode !== null
+        || createdSession.child.signalCode !== null
+      ) {
         throw new Error(
           `ACP process for harness "${manifest.id}" exited during session initialization`,
         );
