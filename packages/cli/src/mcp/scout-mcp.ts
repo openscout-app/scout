@@ -273,11 +273,13 @@ import {
   type AddressQueryServiceDeps,
 } from "./address-service.ts";
 import {
+  createToolUseQueryOperations,
   describeScoutQueryApi,
   runScoutQuery,
   SCOUT_QUERY_DESCRIBE_SECTIONS,
   ScoutQueryOperationError,
   type ScoutQueryOperation,
+  type ToolUseCodeModeDeps,
 } from "./code-mode.ts";
 import { renderObservedSessionFleetRadar, renderObservedSessionRadar } from "../cli/commands/radar.ts";
 import { renderObservedSessionBrief } from "../cli/commands/peek.ts";
@@ -846,6 +848,7 @@ type ScoutMcpDependencies = {
   readSessionBrief?: (
     input: ReadObservedSessionBriefOptions,
   ) => Promise<ObservedSessionBrief>;
+  toolUseQueryDeps?: ToolUseCodeModeDeps;
   startWorkPlan?: (
     brokerUrl: string,
     spec: WorkPlanSpec,
@@ -8820,6 +8823,13 @@ export function createScoutMcpServer(options: {
           };
         },
       });
+
+      ops.push(
+        ...createToolUseQueryOperations({
+          env: requestEnv,
+          ...deps.toolUseQueryDeps,
+        }),
+      );
     }
 
     if (queryGrantFilter("flights")) {

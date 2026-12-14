@@ -1,13 +1,21 @@
+import { homedir } from "node:os";
 import { z, ZodError } from "zod";
 import {
   DEFAULT_SANDBOX_RETURN_BYTES,
+  queryToolUseIndex,
   runSandboxedFunction,
+  summarizeToolUseIndex,
+  TOOL_USE_GROUP_BY_VALUES,
   type SandboxFailureReason,
   type SandboxFunction,
+  type ToolUseQueryExecutionOptions,
+  type ToolUseQueryInput,
+  type ToolUseQueryResult,
+  type ToolUseSummaryResult,
 } from "@openscout/runtime";
 import { A2A_GRANT_ACTIONS, ORCHESTRATION_ROLE_IDS } from "@openscout/protocol";
 
-export const SCOUT_QUERY_DESCRIBE_SECTIONS = ["all", "core", "providers", "address"] as const;
+export const SCOUT_QUERY_DESCRIBE_SECTIONS = ["all", "core", "providers", "address", "tools"] as const;
 export type ScoutQueryDescribeSection = (typeof SCOUT_QUERY_DESCRIBE_SECTIONS)[number];
 export type ScoutQueryOperationSection = Exclude<ScoutQueryDescribeSection, "all">;
 
@@ -50,6 +58,10 @@ const SECTION_TYPE_DEFS: Record<ScoutQueryOperationSection, string> = {
     `type AddressPosture = "read-only" | "sandboxed" | "approve-on-effect" | "auto";`,
     `type AddressGrantAction = ${A2A_GRANT_ACTIONS.map((action) => JSON.stringify(action)).join(" | ")};`,
     `interface AddressDiffChange { field: string; before: unknown; after: unknown; }`,
+  ].join("\n"),
+  tools: [
+    `type ToolUseGroupBy = ${TOOL_USE_GROUP_BY_VALUES.map((dim) => JSON.stringify(dim)).join(" | ")};`,
+    `interface ToolCallRawRef { kind: "jsonl_span"; harness: string; nativeSessionId: string; path: string; line: number; byteOffset: number; byteLength: number; byteStart: number; byteEnd: number; }`,
   ].join("\n"),
 };
 
@@ -307,4 +319,138 @@ export async function runScoutQuery(input: {
     truncated: false,
     logs: run.logs,
   };
+}
+
+function foldHomePath(value: string, home: string): string {
+  if (home && value.startsWith(`${home}/`)) {
+    return `~/${value.slice(home.length + 1)}`;
+  }
+  return value;
+}
+
+function foldToolUseQueryResultPaths(result: ToolUseQueryResult, home: string): ToolUseQueryResult {
+  return {
+    ...result,
+    groups: result.groups.map((bucket) => ({
+      ...bucket,
+      samples: bucket.samples.map((sample) => ({
+        ...sample,
+        rawRef: {
+          ...sample.rawRef,
+          path: foldHomePath(sample.rawRef.path, home),
+        },
+      })),
+    })),
+    calls: result.calls.map((call) => ({
+      ...call,
+      projectRoot: call.projectRoot ? foldHomePath(call.projectRoot, home) : null,
+      rawRef: {
+        ...call.rawRef,
+        path: foldHomePath(call.rawRef.path, home),
+      },
+    })),
+    index: {
+      ...result.index,
+      indexPath: foldHomePath(result.index.indexPath, home),
+    },
+  };
+}
+
+function foldToolUseSummaryResultPaths(result: ToolUseSummaryResult, home: string): ToolUseSummaryResult {
+  return {
+    ...result,
+    index: {
+      ...result.index,
+      indexPath: foldHomePath(result.index.indexPath, home),
+    },
+  };
+}
+
+const toolUseQueryCodeModeInputSchema = z.object({
+  since: z.union([z.string().trim().min(1).max(64), z.number().int().min(0)]).optional(),
+  until: z.union([z.string().trim().min(1).max(64), z.number().int().min(0)]).optional(),
+  harness: z.union([z.string().trim().min(1).max(64), z.array(z.string().trim().min(1).max(64)).max(16)]).optional(),
+  tool: z.string().trim().min(1).max(200).optional(),
+  mcpServer: z.string().trim().min(1).max(200).optional(),
+  commandBin: z.string().trim().min(1).max(100).optional(),
+  sessionId: z.string().trim().min(1).max(200).optional(),
+  project: z.string().trim().min(1).max(256).optional(),
+  groupBy: z.enum(TOOL_USE_GROUP_BY_VALUES).optional(),
+  limit: z.number().int().min(1).max(100).optional(),
+  samples: z.number().int().min(0).max(10).optional(),
+  includeCalls: z.boolean().optional(),
+}).strict().optional();
+
+const toolUseSummaryCodeModeInputSchema = z.object({
+  since: z.union([z.string().trim().min(1).max(64), z.number().int().min(0)]).optional(),
+  until: z.union([z.string().trim().min(1).max(64), z.number().int().min(0)]).optional(),
+  harness: z.union([z.string().trim().min(1).max(64), z.array(z.string().trim().min(1).max(64)).max(16)]).optional(),
+  project: z.string().trim().min(1).max(256).optional(),
+  limit: z.number().int().min(1).max(50).optional(),
+}).strict().optional();
+
+export interface ToolUseCodeModeDeps {
+  env?: NodeJS.ProcessEnv;
+  indexPath?: string;
+  queryToolUse?: (input: ToolUseQueryInput, options?: ToolUseQueryExecutionOptions) => ToolUseQueryResult;
+  summarizeToolUse?: (
+    input: Pick<ToolUseQueryInput, "since" | "until" | "harness" | "project" | "limit" | "indexPath">,
+    options?: ToolUseQueryExecutionOptions,
+  ) => ToolUseSummaryResult;
+}
+
+/**
+ * Build strictly read-only `scout.tools.query(...)` and `scout.tools.summary(...)`
+ * operations for `scout_query` code mode.
+ */
+export function createToolUseQueryOperations(
+  deps: ToolUseCodeModeDeps = {},
+): ScoutQueryOperation<any, any>[] {
+  const home = deps.env?.HOME?.trim() || homedir();
+  const runQuery = deps.queryToolUse ?? queryToolUseIndex;
+  const runSummary = deps.summarizeToolUse ?? summarizeToolUseIndex;
+
+  return [
+    {
+      id: "tools.query",
+      section: "tools",
+      namespace: "tools",
+      methodName: "query",
+      methodDts:
+        "/** Query the local incremental 30-day cross-session tool-use index with aggregated groups, revealed-preference stats, and rawRef deep links. */\n  query(opts?: { since?: string | number; until?: string | number; harness?: string | string[]; tool?: string; mcpServer?: string; commandBin?: string; sessionId?: string; project?: string; groupBy?: ToolUseGroupBy; limit?: number; samples?: number; includeCalls?: boolean }): Promise<{ schema: \"scout.tool-use-query/v1\"; window: { sinceMs: number; untilMs: number; sinceIso: string; untilIso: string }; totals: { calls: number; distinctSessions: number; distinctTools: number; distinctHarnesses: number }; groupBy: ToolUseGroupBy; groups: Array<{ key: string; count: number; distinctSessions: number; sharePct: number; samples: Array<{ id: string; ts: number; harness: string; sessionId: string; toolName: string; commandBin: string | null; summary: string | null; rawRef: ToolCallRawRef }> }>; revealedPreference: { scoutMcpCalls: number; scoutCliCalls: number; scoutTotalCalls: number; rawHarnessCliCalls: number; scoutSharePct: number | null; scoutMcpByTool: Array<{ toolName: string; count: number; distinctSessions: number }>; rawHarnessCliByBin: Array<{ commandBin: string; count: number; distinctSessions: number }> }; calls: Array<{ id: string; sessionId: string; harness: string; ts: number; toolName: string; toolCategory: string; mcpServer: string | null; commandBin: string | null; status: string; summary: string | null; rawRef: ToolCallRawRef }> }>;",
+      inputSchema: toolUseQueryCodeModeInputSchema,
+      execute: async (opts) => {
+        const result = runQuery(
+          {
+            ...(opts ?? {}),
+            ...(deps.indexPath ? { indexPath: deps.indexPath } : {}),
+            limit: opts?.limit ?? 25,
+            samples: opts?.samples ?? 3,
+          },
+          { env: deps.env },
+        );
+        return foldToolUseQueryResultPaths(result, home);
+      },
+    },
+    {
+      id: "tools.summary",
+      section: "tools",
+      namespace: "tools",
+      methodName: "summary",
+      methodDts:
+        "/** Compact 30-day cross-session tool-use summary: top tools, per-harness totals, and Scout-vs-raw-CLI revealed preference. */\n  summary(opts?: { since?: string | number; until?: string | number; harness?: string | string[]; project?: string; limit?: number }): Promise<{ schema: \"scout.tool-use-summary/v1\"; window: { sinceMs: number; untilMs: number; sinceIso: string; untilIso: string }; totals: { calls: number; distinctSessions: number; distinctTools: number; distinctHarnesses: number }; topTools: Array<{ toolName: string; count: number; distinctSessions: number; sharePct: number }>; byHarness: Array<{ harness: string; count: number; distinctSessions: number; sharePct: number }>; revealedPreference: { scoutMcpCalls: number; scoutCliCalls: number; scoutTotalCalls: number; rawHarnessCliCalls: number; scoutSharePct: number | null } }>;",
+      inputSchema: toolUseSummaryCodeModeInputSchema,
+      execute: async (opts) => {
+        const result = runSummary(
+          {
+            ...(opts ?? {}),
+            ...(deps.indexPath ? { indexPath: deps.indexPath } : {}),
+            limit: opts?.limit ?? 15,
+          },
+          { env: deps.env },
+        );
+        return foldToolUseSummaryResultPaths(result, home);
+      },
+    },
+  ];
 }
