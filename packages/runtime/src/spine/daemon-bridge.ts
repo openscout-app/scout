@@ -58,7 +58,8 @@ export type SpineJournalReconcileErrorCode =
   | "journal_generation_mismatch"
   | "journal_missing"
   | "journal_corrupt_checkpoint"
-  | "torn_trailing_frame";
+  | "torn_trailing_frame"
+  | "journal_still_growing";
 
 export class SpineJournalReconcileError extends Error {
   constructor(
@@ -118,6 +119,7 @@ export type SpineDaemonBridgeOptions = {
   blobsDir?: string;
   synchronous?: SpineSynchronousMode;
   endpointGcIntervalMs?: number;
+  maxSealRetries?: number;
   startupGate?: SpineStartupGateLike;
   env?: Record<string, string | undefined>;
   log?: (message: string) => void;
@@ -138,6 +140,7 @@ export type SpineDaemonBridge = BrokerCommittedEntryPublisher & {
 };
 
 const DEFAULT_ENDPOINT_GC_INTERVAL_MS = 60_000;
+const DEFAULT_MAX_SEAL_RETRIES = 16;
 const CONTINUITY_BLOCK_BYTES = 65_536;
 const JOURNAL_READ_CHUNK_BYTES = 256 * 1024;
 const JOURNAL_FLUSH_BATCH_ENTRIES = 256;
@@ -490,8 +493,10 @@ function reconcileJournalWithCheckpoint(options: {
   mode: Exclude<SpineDaemonMode, "off">;
   journalPath: string | undefined;
   verifyFullContinuity: boolean;
+  maxSealRetries?: number;
 }): SpineDaemonMigrationReport {
   const { kernel, mirror, mode, journalPath, verifyFullContinuity } = options;
+  const maxSealRetries = Math.max(0, Math.floor(options.maxSealRetries ?? DEFAULT_MAX_SEAL_RETRIES));
   const markCompleteAtEof = mode === "primary";
   const existing = parseJournalSyncState(kernel.writer.getJournalSyncJson());
   const headBefore = kernel.reader.head();
@@ -533,7 +538,20 @@ function reconcileJournalWithCheckpoint(options: {
   // Validate path safety BEFORE lstat so raw `..` traversal and symlinks are always rejected.
   const safeJournalPath = assertSafeJournalPath(journalPath);
 
+  let sealRetries = 0;
+  const consumeSealRetry = (): void => {
+    sealRetries += 1;
+    if (sealRetries > maxSealRetries) {
+      throw new SpineJournalReconcileError(
+        "journal_still_growing",
+        `Legacy journal continued growing across ${maxSealRetries} seal retries; quiesce the legacy writer and retry primary migration.`,
+      );
+    }
+  };
+
   // Use lstat-based existence check so broken symlinks are caught and rejected rather than treated as missing.
+  // Route the missing-journal primary fast path through a guarded `beforeCommitInTx` seal so a journal created
+  // concurrently right before commit cannot be permanently skipped!
   if (!lstatExists(safeJournalPath)) {
     if (existing && (existing.status === "in_progress" || existing.byteOffset > 0)) {
       throw new SpineJournalReconcileError(
@@ -541,29 +559,45 @@ function reconcileJournalWithCheckpoint(options: {
         `Cannot resume journal sync: journal file is missing (${safeJournalPath}) while checkpoint is at byte ${existing.byteOffset}.`,
       );
     }
-    if (markCompleteAtEof) {
-      const doneState: SpineJournalSyncState = {
-        version: 2,
-        status: "complete",
-        generationId: randomBytes(8).toString("hex"),
-        fullBlocks: 0,
-        fullBlocksChainSha256: "",
-        tailSha256: "",
-        byteOffset: 0,
-        entryIndex: 0,
-        linesRead: 0,
-        malformedLinesSkipped: 0,
-        malformedEntriesSkipped: 0,
-        updatedAt: Date.now(),
-      };
-      kernel.writer.setJournalSyncJson(JSON.stringify(doneState));
-      return buildReport({ status: "complete" }, doneState);
+    if (!markCompleteAtEof) {
+      return buildReport({}, existing);
     }
-    return buildReport({}, existing);
+    const doneState: SpineJournalSyncState = {
+      version: 2,
+      status: "complete",
+      generationId: randomBytes(8).toString("hex"),
+      fullBlocks: 0,
+      fullBlocksChainSha256: "",
+      tailSha256: "",
+      byteOffset: 0,
+      entryIndex: 0,
+      linesRead: 0,
+      malformedLinesSkipped: 0,
+      malformedEntriesSkipped: 0,
+      updatedAt: Date.now(),
+    };
+    try {
+      kernel.writer.commitBatch([], {
+        journalSyncJson: JSON.stringify(doneState),
+        beforeCommitInTx: () => {
+          if (lstatExists(safeJournalPath)) {
+            throw new JournalGrewDuringSealError(1);
+          }
+        },
+      });
+      return buildReport({ status: "complete" }, doneState);
+    } catch (error) {
+      if (!(error instanceof JournalGrewDuringSealError)) {
+        throw error;
+      }
+      // A journal appeared right before the empty-seal transaction committed; fall through and reconcile it!
+      consumeSealRetry();
+    }
   }
 
   const start = performance.now();
   const opened = openRegularFileNoFollow(safeJournalPath, "broker journal");
+  const openedBigStat = fstatSync(opened.fd, { bigint: true });
 
   try {
     let targetFileSize = opened.size;
@@ -657,12 +691,13 @@ function reconcileJournalWithCheckpoint(options: {
      * before `store_meta.journal_sync_json` transitions to `status = "complete"`.
      *
      * Re-opens the journal path with `O_NOFOLLOW | O_NONBLOCK`, verifies:
-     * 1. Exact path identity (`dev`/`ino` matches opened fd — catches inode swap)
-     * 2. No truncation (`size >= cursorOffset`)
-     * 3. No unconsumed concurrent append (`size === cursorOffset`, else throws
-     *    `JournalGrewDuringSealError` so the seal tx rolls back and the loop drains)
-     * 4. Exact cryptographic continuity over `[0, cursorOffset)` matching the
-     *    in-memory consumed-byte tracker (catches any in-place rewrite).
+     * 1. Pre-hash `dev`/`ino` matches opened fd and `size === cursorOffset`
+     * 2. Exact cryptographic continuity over `[0, cursorOffset)` matching the
+     *    in-memory consumed-byte tracker
+     * 3. Post-hash revalidation on BOTH `verifyFd` and `safeJournalPath`:
+     *    rejects inode swap, truncation, concurrent append (rolling back seal
+     *    to drain), or in-place modification (`mtimeNs`/`ctimeNs` change) that
+     *    occurred *during* the SHA-256 pass!
      */
     const verifySealInTx = (): void => {
       let verifyOpened: ReturnType<typeof openRegularFileNoFollow>;
@@ -678,21 +713,26 @@ function reconcileJournalWithCheckpoint(options: {
         throw error;
       }
       try {
-        if (verifyOpened.dev !== opened.dev || verifyOpened.ino !== opened.ino) {
+        const preStat = fstatSync(verifyOpened.fd, { bigint: true });
+        const expectedMinSize = BigInt(Math.max(cursorOffset, targetFileSize));
+        const cursorBig = BigInt(cursorOffset);
+
+        if (preStat.dev !== openedBigStat.dev || preStat.ino !== openedBigStat.ino) {
           throw new SpineJournalReconcileError(
             "journal_generation_mismatch",
             "Journal file was replaced (inode/device changed) during reconciliation; rebuild spine.sqlite.",
           );
         }
-        if (verifyOpened.size < cursorOffset || verifyOpened.size < targetFileSize) {
+        if (preStat.size < expectedMinSize) {
           throw new SpineJournalReconcileError(
             "journal_truncated",
-            `Journal truncated during seal verification (size ${verifyOpened.size} < expected ${Math.max(cursorOffset, targetFileSize)}).`,
+            `Journal truncated during seal verification (size ${preStat.size} < expected ${expectedMinSize}).`,
           );
         }
-        if (verifyOpened.size > cursorOffset) {
-          throw new JournalGrewDuringSealError(verifyOpened.size);
+        if (preStat.size > cursorBig) {
+          throw new JournalGrewDuringSealError(Number(preStat.size));
         }
+
         if (cursorOffset > 0) {
           const expected = continuity.snapshot();
           const actual = computeContinuityChain(verifyOpened.fd, cursorOffset);
@@ -706,6 +746,49 @@ function reconcileJournalWithCheckpoint(options: {
               "Journal continuity verification failed before primary seal: consumed bytes changed on disk.",
             );
           }
+        }
+
+        // Post-hash revalidation on both fd and path to close any TOCTOU window during hashing.
+        const postFdStat = fstatSync(verifyOpened.fd, { bigint: true });
+        let postPathStat: ReturnType<typeof lstatSync>;
+        try {
+          postPathStat = lstatSync(safeJournalPath, { bigint: true });
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+            throw new SpineJournalReconcileError(
+              "journal_missing",
+              `Journal disappeared during seal hash verification (${safeJournalPath}).`,
+            );
+          }
+          throw error;
+        }
+        if (postPathStat.isSymbolicLink() || !postPathStat.isFile()) {
+          throw new SpineJournalReconcileError(
+            "journal_generation_mismatch",
+            "Journal path changed to a non-regular file or symlink during seal verification.",
+          );
+        }
+        if (postPathStat.dev !== preStat.dev || postPathStat.ino !== preStat.ino) {
+          throw new SpineJournalReconcileError(
+            "journal_generation_mismatch",
+            "Journal file was replaced during seal hash verification; rebuild spine.sqlite.",
+          );
+        }
+        if (postFdStat.size < expectedMinSize || postPathStat.size < expectedMinSize) {
+          throw new SpineJournalReconcileError(
+            "journal_truncated",
+            `Journal truncated during seal hash verification (fd=${postFdStat.size}, path=${postPathStat.size}, expected=${expectedMinSize}).`,
+          );
+        }
+        if (postFdStat.size > cursorBig || postPathStat.size > cursorBig) {
+          const grownSize = postFdStat.size > postPathStat.size ? postFdStat.size : postPathStat.size;
+          throw new JournalGrewDuringSealError(Number(grownSize));
+        }
+        if (postFdStat.mtimeNs !== preStat.mtimeNs || postFdStat.ctimeNs !== preStat.ctimeNs) {
+          throw new SpineJournalReconcileError(
+            "journal_generation_mismatch",
+            "Journal modified in place during seal hash verification; rebuild spine.sqlite.",
+          );
         }
       } finally {
         try { closeSync(verifyOpened.fd); } catch {}
@@ -865,6 +948,11 @@ function reconcileJournalWithCheckpoint(options: {
         );
       }
       if (markCompleteAtEof && liveSize > cursorOffset) {
+        // Flush any newly decoded entries as in_progress before checking retry ceiling so progress isn't lost.
+        if (pendingEntryCount > 0 || pendingCommands.length > 0 || cursorOffset > lastCommittedOffset) {
+          flushInProgress();
+        }
+        consumeSealRetry();
         passStartOffset = cursorOffset;
         targetFileSize = liveSize;
         continue;
@@ -890,7 +978,8 @@ function reconcileJournalWithCheckpoint(options: {
         break;
       } catch (error) {
         if (error instanceof JournalGrewDuringSealError) {
-          // Journal grew concurrently before seal tx acquired BEGIN IMMEDIATE; drain new bytes and retry seal.
+          // Journal grew concurrently before/during seal tx; enforce bounded retry ceiling then drain.
+          consumeSealRetry();
           passStartOffset = cursorOffset;
           targetFileSize = error.newSize;
           continue;
@@ -1010,6 +1099,7 @@ export async function createSpineDaemonBridge(
       mode,
       journalPath: safeJournalPath,
       verifyFullContinuity: true,
+      maxSealRetries: options.maxSealRetries,
     });
 
     const gcIntervalMs = mode === "primary" ? resolveGcIntervalMs(options.endpointGcIntervalMs, env) : 0;
@@ -1063,6 +1153,7 @@ export async function createSpineDaemonBridge(
             mode,
             journalPath: safeJournalPath,
             verifyFullContinuity: fullCheck,
+            maxSealRetries: options.maxSealRetries,
           });
           latestMigration = report;
           reconcileNeeded = false;

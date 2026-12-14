@@ -484,29 +484,23 @@ export type SpineMirrorBatchOptions = {
 export type SpineShadowBatchOverlay = {
   actors: Map<string, SpineRecordObject | null>;
   deliveries: Map<string, SpineDeliveryRecord | null>;
-  addedEndpointsByActor: Map<string, Set<string>>;
-  deletedEndpointIds: Set<string>;
+  /** Authoritative latest owner actorId per endpoint id (`null` = deleted tombstone). */
+  endpointOwnerById: Map<string, string | null>;
 };
 
 export function createSpineShadowBatchOverlay(): SpineShadowBatchOverlay {
   return {
     actors: new Map(),
     deliveries: new Map(),
-    addedEndpointsByActor: new Map(),
-    deletedEndpointIds: new Set(),
+    endpointOwnerById: new Map(),
   };
 }
 
 export function cloneSpineShadowBatchOverlay(parent: SpineShadowBatchOverlay): SpineShadowBatchOverlay {
-  const addedEndpointsByActor = new Map<string, Set<string>>();
-  for (const [actorId, set] of parent.addedEndpointsByActor.entries()) {
-    addedEndpointsByActor.set(actorId, new Set(set));
-  }
   return {
     actors: new Map(parent.actors),
     deliveries: new Map(parent.deliveries),
-    addedEndpointsByActor,
-    deletedEndpointIds: new Set(parent.deletedEndpointIds),
+    endpointOwnerById: new Map(parent.endpointOwnerById),
   };
 }
 
@@ -641,14 +635,19 @@ export class SpineShadowMirror implements BrokerCommittedEntryPublisher {
         const page = this.reader.list("endpoint", { actorId }, { before: cursor, limit: 500 });
         for (const ep of page.items) {
           const epId = ep.id as string;
-          if (!overlay.deletedEndpointIds.has(epId)) ids.add(epId);
+          if (overlay.endpointOwnerById.has(epId)) {
+            if (overlay.endpointOwnerById.get(epId) === actorId) {
+              ids.add(epId);
+            }
+          } else {
+            ids.add(epId);
+          }
         }
         cursor = page.nextCursor;
       } while (cursor);
-      const added = overlay.addedEndpointsByActor.get(actorId);
-      if (added) {
-        for (const epId of added) {
-          if (!overlay.deletedEndpointIds.has(epId)) ids.add(epId);
+      for (const [epId, owner] of overlay.endpointOwnerById.entries()) {
+        if (owner === actorId) {
+          ids.add(epId);
         }
       }
       return [...ids];
@@ -660,16 +659,10 @@ export class SpineShadowMirror implements BrokerCommittedEntryPublisher {
       readDelivery,
       setDelivery: (id: string, rec: SpineDeliveryRecord | null) => overlay.deliveries.set(id, rec),
       trackEndpointUpsert: (actorId: string, epId: string) => {
-        overlay.deletedEndpointIds.delete(epId);
-        let set = overlay.addedEndpointsByActor.get(actorId);
-        if (!set) {
-          set = new Set();
-          overlay.addedEndpointsByActor.set(actorId, set);
-        }
-        set.add(epId);
+        overlay.endpointOwnerById.set(epId, actorId);
       },
       trackEndpointDelete: (epId: string) => {
-        overlay.deletedEndpointIds.add(epId);
+        overlay.endpointOwnerById.set(epId, null);
       },
       listEndpointIdsForActor,
     };

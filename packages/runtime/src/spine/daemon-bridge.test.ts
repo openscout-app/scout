@@ -1648,4 +1648,306 @@ describe("Spine daemon bridge (OPENSCOUT_SPINE_MODE=off|shadow|primary)", () => 
     expect(recovered!.kernel.reader.get("actor", "a_r4_op_1").record?.displayName).toBe("OpActor1");
     expect(recovered!.kernel.reader.get("actor", "a_r4_op_2").record?.displayName).toBe("OpActor2");
   });
+
+  test("R5-1a & R5-1b: post-hash stat revalidation catches appends and in-place rewrites occurring during the seal SHA-256 pass", async () => {
+    const makeFixed1024Actor = (id: string, prefix: string): string => {
+      const base: BrokerJournalEntry = {
+        kind: "actor.upsert",
+        actor: { id, kind: "agent", displayName: prefix },
+      };
+      const padLen = 1024 - Buffer.byteLength(encodeJournalEntries([base]), "utf8");
+      const line = encodeJournalEntries([{
+        kind: "actor.upsert",
+        actor: { id, kind: "agent", displayName: prefix + "z".repeat(padLen) },
+      }]);
+      expect(Buffer.byteLength(line, "utf8")).toBe(1024);
+      return line;
+    };
+
+    const hashProto = Object.getPrototypeOf(createHash("sha256")) as {
+      update: (this: unknown, data: unknown, enc?: unknown) => unknown;
+    };
+
+    // R5-1a: append frame 2 *during* SHA-256 hashing inside verifySealInTx -> rolls back seal, drains frame 2, seals complete!
+    {
+      const dir = makeTempDir();
+      const journalPath = join(dir, "broker-journal.jsonl");
+      const frame1 = makeFixed1024Actor("r5_1a_1", "A_ONE_");
+      const frame2 = makeFixed1024Actor("r5_1a_2", "A_TWO_");
+      writeFileSync(journalPath, frame1, "utf8");
+
+      const origCommitBatch = SpineWriter.prototype.commitBatch;
+      const origHashUpdate = hashProto.update;
+      let injectedDuringHash = false;
+
+      SpineWriter.prototype.commitBatch = function patchedCommit(commands, opts) {
+        const isSeal = Boolean(opts?.journalSyncJson && JSON.parse(opts.journalSyncJson).status === "complete");
+        if (isSeal && !injectedDuringHash) {
+          hashProto.update = function patchedUpdate(data, enc) {
+            const ret = origHashUpdate.call(this, data, enc);
+            if (!injectedDuringHash) {
+              injectedDuringHash = true;
+              appendFileSync(journalPath, frame2, "utf8");
+            }
+            return ret;
+          };
+          try {
+            return origCommitBatch.call(this, commands, opts);
+          } finally {
+            hashProto.update = origHashUpdate;
+          }
+        }
+        return origCommitBatch.call(this, commands, opts);
+      };
+
+      let bridge: SpineDaemonBridge | null = null;
+      try {
+        bridge = await createSpineDaemonBridge({
+          controlHome: dir,
+          journalPath,
+          nodeId: "node_r5_1a",
+          mode: "primary",
+          endpointGcIntervalMs: 0,
+        });
+      } finally {
+        hashProto.update = origHashUpdate;
+        SpineWriter.prototype.commitBatch = origCommitBatch;
+      }
+
+      openBridges.push(bridge!);
+      expect(injectedDuringHash).toBe(true);
+      expect(bridge!.migration.status).toBe("complete");
+      expect(bridge!.status().journalSync?.byteOffset).toBe(2048);
+      expect(bridge!.kernel.reader.head().seq).toBe(2);
+      expect(bridge!.kernel.reader.get("actor", "r5_1a_2").record).not.toBeNull();
+    }
+
+    // R5-1b: same-length in-place rewrite ("A_ONE_" -> "B_ONE_") *during* SHA-256 hashing inside verifySealInTx -> fails closed!
+    {
+      const dir = makeTempDir();
+      const journalPath = join(dir, "broker-journal.jsonl");
+      const frame1 = makeFixed1024Actor("r5_1b_1", "A_ONE_");
+      writeFileSync(journalPath, frame1, "utf8");
+
+      const origCommitBatch = SpineWriter.prototype.commitBatch;
+      const origHashUpdate = hashProto.update;
+      let rewroteDuringHash = false;
+
+      SpineWriter.prototype.commitBatch = function patchedCommit(commands, opts) {
+        const isSeal = Boolean(opts?.journalSyncJson && JSON.parse(opts.journalSyncJson).status === "complete");
+        if (isSeal && !rewroteDuringHash) {
+          hashProto.update = function patchedUpdate(data, enc) {
+            const ret = origHashUpdate.call(this, data, enc);
+            if (!rewroteDuringHash) {
+              rewroteDuringHash = true;
+              const rewritten = frame1.replace("A_ONE_", "B_ONE_");
+              expect(Buffer.byteLength(rewritten, "utf8")).toBe(1024);
+              writeFileSync(journalPath, rewritten, "utf8");
+            }
+            return ret;
+          };
+          try {
+            return origCommitBatch.call(this, commands, opts);
+          } finally {
+            hashProto.update = origHashUpdate;
+          }
+        }
+        return origCommitBatch.call(this, commands, opts);
+      };
+
+      let err: unknown;
+      try {
+        await createSpineDaemonBridge({
+          controlHome: dir,
+          journalPath,
+          nodeId: "node_r5_1b",
+          mode: "primary",
+          endpointGcIntervalMs: 0,
+        });
+      } catch (caught) {
+        err = caught;
+      } finally {
+        hashProto.update = origHashUpdate;
+        SpineWriter.prototype.commitBatch = origCommitBatch;
+      }
+
+      expect(rewroteDuringHash).toBe(true);
+      expect(err).toBeInstanceOf(SpineJournalReconcileError);
+      expect((err as SpineJournalReconcileError).code).toBe("journal_generation_mismatch");
+
+      const probe = openSpineKernel({ dbPath: join(dir, "spine.sqlite"), nodeId: "node_r5_1b" });
+      try {
+        const sync = JSON.parse(probe.writer.getJournalSyncJson()!) as { status: string };
+        expect(sync.status).toBe("in_progress");
+      } finally {
+        probe.close();
+      }
+    }
+  });
+
+  test("R5-2: missing-journal primary fast path routes through guarded beforeCommitInTx seal and reconciles a journal created right before commit", async () => {
+    const dir = makeTempDir();
+    const journalPath = join(dir, "broker-journal.jsonl");
+    expect(existsSync(journalPath)).toBe(false);
+
+    const base: BrokerJournalEntry = {
+      kind: "actor.upsert",
+      actor: { id: "r5_2_late", kind: "agent", displayName: "" },
+    };
+    const padLen = 1024 - Buffer.byteLength(encodeJournalEntries([base]), "utf8");
+    const lateFrame = encodeJournalEntries([{
+      kind: "actor.upsert",
+      actor: { id: "r5_2_late", kind: "agent", displayName: "k".repeat(padLen) },
+    }]);
+    expect(Buffer.byteLength(lateFrame, "utf8")).toBe(1024);
+
+    const origCommitBatch = SpineWriter.prototype.commitBatch;
+    let createdLateJournal = false;
+    SpineWriter.prototype.commitBatch = function patchedCommit(commands, opts) {
+      if (!createdLateJournal && commands.length === 0 && opts?.journalSyncJson && JSON.parse(opts.journalSyncJson).status === "complete") {
+        createdLateJournal = true;
+        writeFileSync(journalPath, lateFrame, "utf8");
+      }
+      return origCommitBatch.call(this, commands, opts);
+    };
+
+    let bridge: SpineDaemonBridge | null = null;
+    try {
+      bridge = await createSpineDaemonBridge({
+        controlHome: dir,
+        journalPath,
+        nodeId: "node_r5_2",
+        mode: "primary",
+        endpointGcIntervalMs: 0,
+      });
+    } finally {
+      SpineWriter.prototype.commitBatch = origCommitBatch;
+    }
+
+    openBridges.push(bridge!);
+    expect(createdLateJournal).toBe(true);
+    expect(bridge!.migration.status).toBe("complete");
+    expect(bridge!.status().journalSync?.byteOffset).toBe(1024);
+    expect(bridge!.kernel.reader.head().seq).toBe(1);
+    expect(bridge!.kernel.reader.get("actor", "r5_2_late").record).not.toBeNull();
+  });
+
+  test("R5-3: bounded seal retry ceiling terminates deterministically with journal_still_growing under continuous appends", async () => {
+    const makeFrame = (idx: number): string => {
+      const base: BrokerJournalEntry = {
+        kind: "actor.upsert",
+        actor: { id: `r5_3_${idx}`, kind: "agent", displayName: "" },
+      };
+      const padLen = 1024 - Buffer.byteLength(encodeJournalEntries([base]), "utf8");
+      return encodeJournalEntries([{
+        kind: "actor.upsert",
+        actor: { id: `r5_3_${idx}`, kind: "agent", displayName: "g".repeat(padLen) },
+      }]);
+    };
+
+    const runBoundedCheck = async (maxSealRetries: number | undefined, expectedSealAttempts: number) => {
+      const dir = makeTempDir();
+      const journalPath = join(dir, "broker-journal.jsonl");
+      writeFileSync(journalPath, makeFrame(0), "utf8");
+
+      const origCommitBatch = SpineWriter.prototype.commitBatch;
+      let sealAttempts = 0;
+      SpineWriter.prototype.commitBatch = function patchedCommit(commands, opts) {
+        if (commands.length === 0 && opts?.journalSyncJson && JSON.parse(opts.journalSyncJson).status === "complete") {
+          sealAttempts += 1;
+          appendFileSync(journalPath, makeFrame(sealAttempts), "utf8");
+        }
+        return origCommitBatch.call(this, commands, opts);
+      };
+
+      let err: unknown;
+      try {
+        await createSpineDaemonBridge({
+          controlHome: dir,
+          journalPath,
+          nodeId: `node_r5_3_${maxSealRetries ?? "default"}`,
+          mode: "primary",
+          endpointGcIntervalMs: 0,
+          ...(maxSealRetries !== undefined ? { maxSealRetries } : {}),
+        });
+      } catch (caught) {
+        err = caught;
+      } finally {
+        SpineWriter.prototype.commitBatch = origCommitBatch;
+      }
+
+      expect(err).toBeInstanceOf(SpineJournalReconcileError);
+      expect((err as SpineJournalReconcileError).code).toBe("journal_still_growing");
+      expect(sealAttempts).toBe(expectedSealAttempts);
+
+      const probe = openSpineKernel({ dbPath: join(dir, "spine.sqlite"), nodeId: "node_r5_3_probe" });
+      try {
+        const sync = JSON.parse(probe.writer.getJournalSyncJson()!) as { status: string };
+        expect(sync.status).toBe("in_progress");
+      } finally {
+        probe.close();
+      }
+    };
+
+    // Explicit maxSealRetries: 4 -> 5 total seal attempts (initial + 4 retries), then journal_still_growing.
+    await runBoundedCheck(4, 5);
+    // Default maxSealRetries (16) -> 17 total seal attempts, bounded cleanly.
+    await runBoundedCheck(undefined, 17);
+  });
+
+  test("R5-4: endpoint reassignment + old-owner agent.delete preserves endpoint under new owner identically within or across 256-entry batches", async () => {
+    for (const prefixCount of [0, 254, 255] as const) {
+      const dir = makeTempDir();
+      const journalPath = join(dir, "broker-journal.jsonl");
+
+      const prefixLines = Array.from({ length: prefixCount }, (_, i) =>
+        encodeJournalEntries([{
+          kind: "actor.upsert",
+          actor: { id: `pad_ep_${i}`, kind: "agent", displayName: `Pad ${i}` },
+        }]),
+      ).join("");
+
+      const frame1 = encodeJournalEntries([{
+        kind: "agent.endpoint.upsert",
+        endpoint: {
+          id: "ep_reassigned",
+          agentId: "agent_x",
+          nodeId: "node_r5_4",
+          transport: "local_socket",
+          state: "active",
+        },
+      }]);
+      const frame2 = encodeJournalEntries([{
+        kind: "agent.endpoint.upsert",
+        endpoint: {
+          id: "ep_reassigned",
+          agentId: "agent_y",
+          nodeId: "node_r5_4",
+          transport: "local_socket",
+          state: "active",
+        },
+      }]);
+      const frame3 = encodeJournalEntries([{
+        kind: "agent.delete",
+        agentId: "agent_x",
+      }]);
+
+      writeFileSync(journalPath, prefixLines + frame1 + frame2 + frame3, "utf8");
+
+      const bridge = await createSpineDaemonBridge({
+        controlHome: dir,
+        journalPath,
+        nodeId: `node_r5_4_${prefixCount}`,
+        mode: "primary",
+        endpointGcIntervalMs: 0,
+      });
+      openBridges.push(bridge!);
+
+      expect(bridge!.migration.status).toBe("complete");
+      const ep = bridge!.kernel.reader.get("endpoint", "ep_reassigned").record;
+      expect(ep).not.toBeNull();
+      expect(ep?.actorId).toBe("agent_y");
+      expect(ep?.agentId).toBe("agent_y");
+    }
+  });
 });
