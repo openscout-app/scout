@@ -197,6 +197,7 @@ export * from "./turn-attention-classifier.js";
 export * from "./turn-recovery.js";
 export * from "./trace-context.js";
 export * from "./log-rotation.js";
+export * from "./availability-log.js";
 export * from "./macos-storage-hygiene.js";
 export * from "./trace-rotation/index.js";
 export * from "./scope-taxonomy-loader.js";

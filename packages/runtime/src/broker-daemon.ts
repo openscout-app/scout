@@ -118,6 +118,7 @@ import {
   formatStorageBytes,
 } from "./state-storage-budget.js";
 import { rotateLogsInDirectory } from "./log-rotation.js";
+import { AvailabilityTracker } from "./availability-log.js";
 import { applyScoutStorageHygiene } from "./macos-storage-hygiene.js";
 import { createServer, type IncomingMessage } from "node:http";
 import { existsSync, realpathSync, statSync } from "node:fs";
@@ -747,6 +748,12 @@ nodeId = resolveStableLocalNodeId({
   supportDirectory,
 });
 
+const availabilityLog = new AvailabilityTracker({ source: "broker", env: process.env });
+availabilityLog.transition("broker", "starting", "startup", {
+  pid: process.pid,
+  detail: `broker starting on 127.0.0.1:${port}`,
+});
+
 const sqliteDisabled = process.env.OPENSCOUT_DISABLE_SQLITE === "1";
 if (!sqliteDisabled) {
   await mkdir(dirname(dbPath), { recursive: true });
@@ -755,6 +762,12 @@ const sharedControlPlaneStore = sqliteDisabled
   ? null
   : new LazyControlPlaneStore(() => new SQLiteControlPlaneStore(dbPath, { auxOnly: true }));
 assertSafeJournalPath(journalPath);
+if (existsSync(journalPath)) {
+  availabilityLog.transition("legacy_migration", "migrating", "legacy_migration_started", {
+    pid: process.pid,
+    detail: "migrating legacy broker journal into spine",
+  });
+}
 const spineBridge = await createSpineDaemonBridge({
   controlHome,
   journalPath,
@@ -763,6 +776,18 @@ const spineBridge = await createSpineDaemonBridge({
   env: process.env,
   log: (message) => console.log(message),
 });
+if (spineBridge.migration.migrated) {
+  availabilityLog.transition("legacy_migration", "available", "legacy_migration_ok", {
+    pid: process.pid,
+    detail: `migrated ${spineBridge.migration.entriesDecoded} entries (${spineBridge.migration.auxEntriesApplied} aux) in ${spineBridge.migration.durationMs}ms`,
+  });
+} else if (spineBridge.migration.status === "failed") {
+  availabilityLog.transition("legacy_migration", "degraded", "legacy_migration_failed", {
+    pid: process.pid,
+    force: true,
+    detail: spineBridge.migration.error ?? "legacy journal migration failed",
+  });
+}
 let threadEventsRef: ThreadEventPlane | null = null;
 let mcpEventsRef: BrokerMcpEvents | undefined;
 const durableStore = new SpineBrokerStore({
@@ -1450,6 +1475,7 @@ const webControl = new BrokerWebControlService({
   tailnetWebHosts,
   trustedHosts: webStartTrustedHosts,
   env: process.env,
+  availabilityTracker: availabilityLog,
   operatorAttributionKeyFile,
   log: (message, detail) => {
     if (detail === undefined) {
@@ -5586,6 +5612,10 @@ try {
   }
   await bootstrapIdentityWrite;
   startupTrafficGate.admitMutations();
+  availabilityLog.transition("broker", "available", "ready", {
+    pid: process.pid,
+    detail: `broker listening on 127.0.0.1:${port} (scope: ${advertiseScope})`,
+  });
   console.log(`[openscout-runtime] broker listening on 127.0.0.1:${port} (scope: ${advertiseScope}, url: ${brokerUrl})`);
   console.log(`[openscout-runtime] broker local socket ${brokerSocketPath}`);
   if (scoutbotProcessEnabled) scoutbotService.start();
@@ -5601,6 +5631,10 @@ try {
   console.log(`[openscout-runtime] sqlite ${sqliteDisabled ? "disabled" : dbPath}`);
 } catch (error) {
   startupTrafficGate.fail(error);
+  availabilityLog.transition("broker", "unavailable", "startup_failed", {
+    pid: process.pid,
+    detail: error instanceof Error ? error.message : String(error),
+  });
   console.error("[openscout-runtime] startup failed", startupTrafficGate.snapshot());
   unregisterActiveScoutBrokerService(brokerService);
   await Promise.all([closeServer(socketServer), closeServer(server)]).catch(() => undefined);
@@ -5881,12 +5915,16 @@ function startBrokerCoordination(): void {
   }
 }
 
-async function shutdownBroker(exitCode = 0): Promise<void> {
+async function shutdownBroker(exitCode = 0, detail = "broker shutdown"): Promise<void> {
   derivedRecords.stop();
   if (shuttingDown) {
     return;
   }
   shuttingDown = true;
+  availabilityLog.transition("broker", "stopped", "shutdown", {
+    pid: process.pid,
+    detail,
+  });
   routineRunner.stop();
   trackerRunner.stop();
   roleStageController?.close();
@@ -5950,7 +5988,7 @@ async function shutdownBroker(exitCode = 0): Promise<void> {
 
 for (const signal of ["SIGINT", "SIGTERM"] as const) {
   process.on(signal, () => {
-    shutdownBroker(0).catch((error) => {
+    shutdownBroker(0, `received ${signal}`).catch((error) => {
       console.error("[openscout-runtime] shutdown failed:", error);
       process.exit(1);
     });
@@ -5963,7 +6001,7 @@ if (Number.isFinite(parentPid) && parentPid > 0 && parentPid !== process.pid) {
       process.kill(parentPid, 0);
     } catch {
       console.log(`[openscout-runtime] parent ${parentPid} is gone, exiting broker`);
-      shutdownBroker(0).catch((error) => {
+      shutdownBroker(0, `parent pid ${parentPid} exited`).catch((error) => {
         console.error("[openscout-runtime] shutdown failed:", error);
         process.exit(1);
       });

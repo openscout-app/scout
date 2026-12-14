@@ -417,6 +417,61 @@ pub struct Finding {
     pub cause: String,
     pub action: String,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConditionTransitionKind {
+    Opened,
+    Escalated,
+    Recovered,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConditionTransition {
+    pub condition: String,
+    pub kind: ConditionTransitionKind,
+    pub from_level: Option<NoticeLevel>,
+    pub to_level: Option<NoticeLevel>,
+    pub cause: String,
+}
+
+/// Compare health sweep conditions before and after an observation pass,
+/// emitting only actual open, escalation, or recovery transitions.
+pub fn diff_conditions(before: &[Condition], after: &[Condition]) -> Vec<ConditionTransition> {
+    let mut transitions = Vec::new();
+    for cond in after {
+        match before.iter().find(|prev| prev.condition == cond.condition) {
+            None => transitions.push(ConditionTransition {
+                condition: cond.condition.clone(),
+                kind: ConditionTransitionKind::Opened,
+                from_level: None,
+                to_level: Some(cond.notice_level),
+                cause: cond.cause.clone(),
+            }),
+            Some(prev) if cond.notice_level > prev.notice_level => {
+                transitions.push(ConditionTransition {
+                    condition: cond.condition.clone(),
+                    kind: ConditionTransitionKind::Escalated,
+                    from_level: Some(prev.notice_level),
+                    to_level: Some(cond.notice_level),
+                    cause: cond.cause.clone(),
+                });
+            }
+            Some(_) => {}
+        }
+    }
+    for prev in before {
+        if !after.iter().any(|cond| cond.condition == prev.condition) {
+            transitions.push(ConditionTransition {
+                condition: prev.condition.clone(),
+                kind: ConditionTransitionKind::Recovered,
+                from_level: Some(prev.notice_level),
+                to_level: None,
+                cause: prev.cause.clone(),
+            });
+        }
+    }
+    transitions
+}
+
 pub fn disk_level(disk: Option<(u64, u64)>) -> u8 {
     match disk {
         Some((free, _)) if free < GIB / 4 => 2,
@@ -850,5 +905,38 @@ mod tests {
         assert!(s.conditions[0].cause.starts_with("critical"));
         s.observe(30, None, SPACE);
         assert!(s.conditions.is_empty());
+    }
+    #[test]
+    fn diff_conditions_emits_only_open_escalate_and_recover_transitions() {
+        let mut s = Sweep::default();
+
+        let before = s.conditions.clone();
+        s.observe(10, None, Some((GIB / 2, 100 * GIB)));
+        let opened = diff_conditions(&before, &s.conditions);
+        assert_eq!(opened.len(), 1);
+        assert_eq!(opened[0].condition, "disk");
+        assert_eq!(opened[0].kind, ConditionTransitionKind::Opened);
+
+        // Steady-state repeat observation produces zero transitions.
+        let before = s.conditions.clone();
+        s.observe(15, None, Some((GIB / 2, 100 * GIB)));
+        assert!(diff_conditions(&before, &s.conditions).is_empty());
+
+        // Escalation from low (Recovery) to critical (Outage) emits Escalated.
+        let before = s.conditions.clone();
+        s.observe(20, None, Some((GIB / 8, 100 * GIB)));
+        let escalated = diff_conditions(&before, &s.conditions);
+        assert_eq!(escalated.len(), 1);
+        assert_eq!(escalated[0].kind, ConditionTransitionKind::Escalated);
+        assert_eq!(escalated[0].from_level, Some(NoticeLevel::Recovery));
+        assert_eq!(escalated[0].to_level, Some(NoticeLevel::Outage));
+
+        // Recovery clears the condition and emits Recovered.
+        let before = s.conditions.clone();
+        s.observe(30, None, SPACE);
+        let recovered = diff_conditions(&before, &s.conditions);
+        assert_eq!(recovered.len(), 1);
+        assert_eq!(recovered[0].kind, ConditionTransitionKind::Recovered);
+        assert_eq!(recovered[0].to_level, None);
     }
 }

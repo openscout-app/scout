@@ -1,6 +1,7 @@
 #[cfg(not(unix))]
 compile_error!("scoutd first slice requires a Unix-like platform.");
 
+mod availability_log;
 mod health_observations;
 mod health_sweep;
 mod health_worker;
@@ -804,6 +805,111 @@ impl SupervisionTestHooks {
     }
 }
 
+fn log_scoutd_transition(
+    config: &Config,
+    component: &str,
+    from: Option<&str>,
+    to: &str,
+    reason: &str,
+    pid: Option<u32>,
+    detail: impl Into<String>,
+) {
+    let event = availability_log::AvailabilityTransition::new(
+        "scoutd", component, from, to, reason, pid, detail,
+    );
+    availability_log::append_transition(&config.support_directory, &event);
+}
+
+fn health_condition_component(condition: &str) -> &'static str {
+    match condition {
+        "startup-projection" => "broker",
+        "web" => "web",
+        "relay" => "relay",
+        "disk" => "disk",
+        _ => "supervisor",
+    }
+}
+
+fn health_condition_state(condition: &str, level: health_sweep::NoticeLevel) -> &'static str {
+    if matches!(condition, "web" | "relay") || level >= health_sweep::NoticeLevel::Outage {
+        "unavailable"
+    } else {
+        "degraded"
+    }
+}
+
+fn log_health_condition_transitions(
+    config: &Config,
+    base_pid: u32,
+    transitions: &[health_sweep::ConditionTransition],
+) {
+    let supervisor_pid = std::process::id();
+    for transition in transitions {
+        let component = health_condition_component(&transition.condition);
+        let pid = if component == "broker" {
+            Some(base_pid)
+        } else {
+            Some(supervisor_pid)
+        };
+        match transition.kind {
+            health_sweep::ConditionTransitionKind::Opened => {
+                let to = health_condition_state(
+                    &transition.condition,
+                    transition.to_level.unwrap_or_default(),
+                );
+                log_scoutd_transition(
+                    config,
+                    component,
+                    Some("available"),
+                    to,
+                    "health_degraded",
+                    pid,
+                    format!("{}: {}", transition.condition, transition.cause),
+                );
+            }
+            health_sweep::ConditionTransitionKind::Escalated => {
+                let from = health_condition_state(
+                    &transition.condition,
+                    transition.from_level.unwrap_or_default(),
+                );
+                let to = health_condition_state(
+                    &transition.condition,
+                    transition.to_level.unwrap_or_default(),
+                );
+                log_scoutd_transition(
+                    config,
+                    component,
+                    Some(from),
+                    to,
+                    "health_degraded",
+                    pid,
+                    format!(
+                        "{} escalated to {:?}: {}",
+                        transition.condition,
+                        transition.to_level.unwrap_or_default(),
+                        transition.cause
+                    ),
+                );
+            }
+            health_sweep::ConditionTransitionKind::Recovered => {
+                let from = health_condition_state(
+                    &transition.condition,
+                    transition.from_level.unwrap_or_default(),
+                );
+                log_scoutd_transition(
+                    config,
+                    component,
+                    Some(from),
+                    "available",
+                    "health_recovered",
+                    pid,
+                    format!("{} recovered", transition.condition),
+                );
+            }
+        }
+    }
+}
+
 fn supervise_service(config: &Config) -> Result<(), String> {
     supervise_service_inner(
         config,
@@ -860,6 +966,15 @@ fn supervise_service_inner(
         "[scoutd] starting Bun base from {}",
         config.runtime_entrypoint().display(),
     );
+    log_scoutd_transition(
+        config,
+        "supervisor",
+        None,
+        "starting",
+        "startup",
+        Some(std::process::id()),
+        "scoutd supervisor starting",
+    );
 
     let started_at_ms = epoch_ms();
     let mut restart_count = 0_u32;
@@ -872,14 +987,52 @@ fn supervise_service_inner(
             if let Some(hooks) = test_hooks.as_mut() {
                 hooks.base.take().expect("test base")
             } else {
-                spawn_base_process(config)?
+                match spawn_base_process(config) {
+                    Ok(child) => child,
+                    Err(error) => {
+                        log_scoutd_transition(
+                            config,
+                            "base",
+                            None,
+                            "unavailable",
+                            "crash_exit",
+                            None,
+                            format!("failed to start Bun base: {error}"),
+                        );
+                        return Err(error);
+                    }
+                }
             }
         }
         #[cfg(not(test))]
         {
-            spawn_base_process(config)?
+            match spawn_base_process(config) {
+                Ok(child) => child,
+                Err(error) => {
+                    log_scoutd_transition(
+                        config,
+                        "base",
+                        None,
+                        "unavailable",
+                        "crash_exit",
+                        None,
+                        format!("failed to start Bun base: {error}"),
+                    );
+                    return Err(error);
+                }
+            }
         }
     };
+    let mut base_avail_state = "starting";
+    log_scoutd_transition(
+        config,
+        "base",
+        None,
+        "starting",
+        "startup",
+        Some(child.id()),
+        "spawned Bun base",
+    );
 
     let base_spawned_at_ms = if testing { started_at_ms } else { epoch_ms() };
 
@@ -887,6 +1040,7 @@ fn supervise_service_inner(
     let mut probe_restart_delay = RESTART_MIN_DELAY;
     let mut last_probe_exit: Option<ChildExitTelemetry> = None;
     let mut probe_state: String;
+    let mut probes_avail_state: &str;
     let mut next_probe_restart_at: Option<Instant> = None;
     let probe_spawn = {
         #[cfg(test)]
@@ -910,11 +1064,34 @@ fn supervise_service_inner(
                 config.probes_socket_path.display()
             );
             probe_state = "running".to_string();
+            probes_avail_state = "available";
+            log_scoutd_transition(
+                config,
+                "probes",
+                None,
+                "available",
+                "startup",
+                Some(child.id()),
+                "probe server started",
+            );
             Some(child)
         }
         Err(error) => {
             eprintln!("[scoutd] probe server failed to start: {error}");
             probe_state = "failed".to_string();
+            probes_avail_state = "unavailable";
+            log_scoutd_transition(
+                config,
+                "probes",
+                None,
+                "unavailable",
+                "crash_exit",
+                None,
+                format!(
+                    "probe server failed to start: {error}; retry in {}ms",
+                    probe_restart_delay.as_millis()
+                ),
+            );
             next_probe_restart_at = Some(clock_now!() + probe_restart_delay);
             probe_restart_delay = doubled_delay(probe_restart_delay);
             None
@@ -947,6 +1124,25 @@ fn supervise_service_inner(
         ),
         || terminate_supervised_children(&mut child, &mut probe_child),
     )?;
+    log_scoutd_transition(
+        config,
+        "base",
+        Some(base_avail_state),
+        "available",
+        "startup",
+        Some(child.id()),
+        "Bun base running",
+    );
+    base_avail_state = "available";
+    log_scoutd_transition(
+        config,
+        "supervisor",
+        Some("starting"),
+        "available",
+        "startup",
+        Some(std::process::id()),
+        format!("scoutd supervisor ready (base pid {})", child.id()),
+    );
     let mut state_publication = StatePublication::new(clock_now!());
     // State publication is diagnostic after startup. A failed write must not
     // relinquish ownership of healthy children to launchd.
@@ -985,12 +1181,14 @@ fn supervise_service_inner(
         health_worker::Worker::start(config.clone())
     };
     let mut health_worker_backoff = health_worker::RestartBackoff::new(clock_now!());
+    let mut health_worker_degraded = false;
     // Off in tests: the watcher reads the real process tree and host.
     let mut memory_watch = if testing {
         None
     } else {
         memory_watch::Watcher::start(memory_watch::WatchConfig {
             root: std::process::id() as i32,
+            support_directory: config.support_directory.clone(),
             snapshot_dir: memory_snapshot_dir(config),
             state_path: config.runtime_directory.join("memory-watch.json"),
             tripwires_path: config.open_scout_home.join(memory_watch::TRIPWIRES_FILE),
@@ -1053,6 +1251,18 @@ fn supervise_service_inner(
             if health_worker.is_some() {
                 health_worker_backoff.started();
                 next_health_sweep = clock_now!();
+                if health_worker_degraded {
+                    health_worker_degraded = false;
+                    log_scoutd_transition(
+                        config,
+                        "supervisor",
+                        Some("degraded"),
+                        "available",
+                        "health_recovered",
+                        Some(std::process::id()),
+                        "health worker restarted",
+                    );
+                }
             } else {
                 let delay = health_worker_backoff.failed(clock_now!());
                 eprintln!(
@@ -1116,6 +1326,22 @@ fn supervise_service_inner(
             }
             let delay = health_worker_backoff.failed(clock_now!());
             eprintln!("[scoutd] health worker disconnected #{}; restarting in {}s; delivery reservations preserved", health_worker_backoff.failures, delay.as_secs());
+            if !health_worker_degraded {
+                health_worker_degraded = true;
+                log_scoutd_transition(
+                    config,
+                    "supervisor",
+                    Some("available"),
+                    "degraded",
+                    "health_degraded",
+                    Some(std::process::id()),
+                    format!(
+                        "health worker disconnected #{}; restarting in {}s",
+                        health_worker_backoff.failures,
+                        delay.as_secs()
+                    ),
+                );
+            }
             health_worker = None;
             // Lost observations must not consume the next slow sweep.
             next_slow_sweep = clock_now!();
@@ -1149,7 +1375,11 @@ fn supervise_service_inner(
             };
             let observation = injected.or(collected);
             if let Some(observation) = observation {
+                let before_conditions = health_sweep.conditions.clone();
                 let restart = health_sweep.observe_all(now, &observation);
+                let condition_transitions =
+                    health_sweep::diff_conditions(&before_conditions, &health_sweep.conditions);
+                log_health_condition_transitions(config, child.id(), &condition_transitions);
                 let runtime_up = observation
                     .health
                     .as_deref()
@@ -1241,6 +1471,16 @@ fn supervise_service_inner(
                     #[cfg(not(test))]
                     let intercepted = false;
                     if !intercepted {
+                        log_scoutd_transition(
+                            config,
+                            "base",
+                            Some(base_avail_state),
+                            "restarting",
+                            "health_degraded",
+                            Some(child.id()),
+                            "health sweep terminating degraded Bun base for restart",
+                        );
+                        base_avail_state = "restarting";
                         // Only this retained Child carries signalling authority.
                         if let Err(error) =
                             terminate_child(&mut child, "degraded Bun base", CHILD_SHUTDOWN_TIMEOUT)
@@ -1260,12 +1500,26 @@ fn supervise_service_inner(
 
         if let Some(probe) = probe_child.as_mut() {
             if let Some(status) = probe.try_wait().map_err(|error| error.to_string())? {
+                let exited_probe_pid = probe.id();
                 last_probe_exit = Some(child_exit_telemetry(&status));
                 eprintln!("[scoutd] probe server exited: {status}");
                 probe_child = None;
                 probe_state = "exited".to_string();
                 probe_restart_count = probe_restart_count.saturating_add(1);
                 next_probe_restart_at = Some(clock_now!() + probe_restart_delay);
+                log_scoutd_transition(
+                    config,
+                    "probes",
+                    Some(probes_avail_state),
+                    "unavailable",
+                    "crash_exit",
+                    Some(exited_probe_pid),
+                    format!(
+                        "probe server exited ({status}); restart #{probe_restart_count} in {}ms",
+                        probe_restart_delay.as_millis()
+                    ),
+                );
+                probes_avail_state = "unavailable";
                 refresh_state!(
                     "probe-exited",
                     write_state!(
@@ -1301,6 +1555,20 @@ fn supervise_service_inner(
                                 config.probes_socket_path.display()
                             );
                             probe_state = "running".to_string();
+                            log_scoutd_transition(
+                                config,
+                                "probes",
+                                Some(probes_avail_state),
+                                "available",
+                                if probe_restart_count > 1 {
+                                    "backoff"
+                                } else {
+                                    "restart"
+                                },
+                                Some(child.id()),
+                                format!("probe server restarted (restart #{probe_restart_count})"),
+                            );
+                            probes_avail_state = "available";
                             probe_child = Some(child);
                             next_probe_restart_at = None;
                         }
@@ -1319,7 +1587,27 @@ fn supervise_service_inner(
 
         match child.try_wait().map_err(|error| error.to_string())? {
             Some(status) => {
+                let exited_base_pid = child.id();
                 last_child_exit = Some(child_exit_telemetry(&status));
+                let exit_reason = if base_avail_state == "restarting" {
+                    "restart"
+                } else {
+                    "crash_exit"
+                };
+                log_scoutd_transition(
+                    config,
+                    "base",
+                    Some(base_avail_state),
+                    "unavailable",
+                    exit_reason,
+                    Some(exited_base_pid),
+                    format!(
+                        "Bun base exited ({status}); restart #{} scheduled after {}ms",
+                        restart_count.saturating_add(1),
+                        restart_delay.as_millis()
+                    ),
+                );
+                base_avail_state = "unavailable";
                 refresh_state!(
                     "base-exited",
                     write_state!(
@@ -1343,13 +1631,52 @@ fn supervise_service_inner(
                 );
                 eprintln!("[scoutd] Bun base exited: {status}");
                 restart_count = restart_count.saturating_add(1);
+                if restart_delay > RESTART_MIN_DELAY {
+                    log_scoutd_transition(
+                        config,
+                        "base",
+                        Some(base_avail_state),
+                        "restarting",
+                        "backoff",
+                        None,
+                        format!(
+                            "waiting {}ms backoff before respawning Bun base (restart #{restart_count})",
+                            restart_delay.as_millis()
+                        ),
+                    );
+                    base_avail_state = "restarting";
+                }
                 sleep_until_or_shutdown(clock_now!() + restart_delay);
                 if SHUTDOWN_REQUESTED.load(Ordering::SeqCst) {
                     break;
                 }
                 restart_delay = doubled_delay(restart_delay);
                 runtime_build = configured_runtime_artifact(config);
-                child = spawn_base_process(config)?;
+                child = match spawn_base_process(config) {
+                    Ok(next_child) => next_child,
+                    Err(error) => {
+                        log_scoutd_transition(
+                            config,
+                            "base",
+                            Some(base_avail_state),
+                            "unavailable",
+                            "crash_exit",
+                            None,
+                            format!("failed to respawn Bun base: {error}"),
+                        );
+                        return Err(error);
+                    }
+                };
+                log_scoutd_transition(
+                    config,
+                    "base",
+                    Some(base_avail_state),
+                    "available",
+                    "restart",
+                    Some(child.id()),
+                    format!("respawned Bun base (restart #{restart_count})"),
+                );
+                base_avail_state = "available";
                 // Crash respawns must not postpone an open projection outage.
                 // Only supervisor startup and sweep recovery grant a boot window.
                 refresh_state!(
@@ -1415,6 +1742,39 @@ fn supervise_service_inner(
     if let Some(watch) = memory_watch.take() {
         watch.stop();
     }
+    log_scoutd_transition(
+        config,
+        "base",
+        Some(base_avail_state),
+        "stopped",
+        "shutdown",
+        Some(child.id()),
+        "scoutd stopping Bun base",
+    );
+    if let Some(probe) = probe_child.as_ref() {
+        log_scoutd_transition(
+            config,
+            "probes",
+            Some(probes_avail_state),
+            "stopped",
+            "shutdown",
+            Some(probe.id()),
+            "scoutd stopping probe server",
+        );
+    }
+    log_scoutd_transition(
+        config,
+        "supervisor",
+        Some(if health_worker_degraded {
+            "degraded"
+        } else {
+            "available"
+        }),
+        "stopped",
+        "shutdown",
+        Some(std::process::id()),
+        "scoutd supervisor shutting down",
+    );
     let stopping_state = write_state!(
         "stopping",
         write_daemon_state(

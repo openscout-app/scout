@@ -720,6 +720,8 @@ fn trigger(kq: i32, ident: usize) {
 pub struct WatchConfig {
     /// scoutd's pid: the tree under it is what is watched.
     pub root: i32,
+    /// OpenScout support directory for shared logs (`<support>/logs/availability-transitions.jsonl`).
+    pub support_directory: PathBuf,
     pub snapshot_dir: PathBuf,
     /// The latest reading, rewritten each sample, for atop and doctor.
     pub state_path: PathBuf,
@@ -896,6 +898,32 @@ impl TripwireSource {
     }
 }
 
+fn pressure_availability_state(pressure: Pressure) -> &'static str {
+    match pressure {
+        Pressure::Normal => "available",
+        Pressure::Warn => "degraded",
+        Pressure::Critical => "unavailable",
+    }
+}
+
+fn pressure_transition_reason(to: Pressure) -> &'static str {
+    match to {
+        Pressure::Normal => "health_recovered",
+        Pressure::Warn => "memory_pressure_warn",
+        Pressure::Critical => "memory_pressure_critical",
+    }
+}
+
+fn role_availability_component(role: &str) -> &'static str {
+    match role {
+        "scout-web" => "web",
+        "scout-broker" => "broker",
+        "scout-base" => "base",
+        "scoutd probes" => "probes",
+        _ => "supervisor",
+    }
+}
+
 fn run(kq: i32, config: WatchConfig, decisions: Sender<Decision>) {
     let mut policy = Policy::new(config.root);
     let mut tripwires = TripwireSource::new(config.tripwires_path.clone(), config.env.clone());
@@ -942,13 +970,24 @@ fn run(kq: i32, config: WatchConfig, decisions: Sender<Decision>) {
         let procs = tree(config.root, &mut roles);
         watch_exits(kq, &procs, &mut watched);
         if host.pressure != last_pressure {
-            eprintln!(
-                "[scoutd] memory watch: pressure {:?} -> {:?} ({}% available, swap {} MB)",
+            let detail = format!(
+                "host memory pressure {:?} -> {:?} ({}% available, swap {} MB)",
                 last_pressure,
                 host.pressure,
                 host.available_percent.unwrap_or(-1),
                 host.swap_used_mb.unwrap_or(0)
             );
+            eprintln!("[scoutd] memory watch: {detail}");
+            let event = super::availability_log::AvailabilityTransition::new(
+                "scoutd",
+                "supervisor",
+                Some(pressure_availability_state(last_pressure)),
+                pressure_availability_state(host.pressure),
+                pressure_transition_reason(host.pressure),
+                u32::try_from(config.root).ok(),
+                detail,
+            );
+            super::availability_log::append_transition(&config.support_directory, &event);
             last_pressure = host.pressure;
         }
         let tripwires = tripwires.get().clone();
@@ -986,6 +1025,20 @@ fn run(kq: i32, config: WatchConfig, decisions: Sender<Decision>) {
                     path
                 }
                 Decision::Stop { .. } | Decision::Kill { .. } => {
+                    let is_kill = matches!(&decision, Decision::Kill { .. });
+                    let event = super::availability_log::AvailabilityTransition::new(
+                        "scoutd",
+                        role_availability_component(&role),
+                        Some(if is_kill { "restarting" } else { "available" }),
+                        if is_kill { "unavailable" } else { "restarting" },
+                        "memory_tripwire",
+                        u32::try_from(pid).ok(),
+                        format!(
+                            "{} {role} (pid {pid}) at {footprint_mb} MB (tripwire {tripwire_mb} MB)",
+                            if is_kill { "SIGKILL" } else { "SIGTERM" }
+                        ),
+                    );
+                    super::availability_log::append_transition(&config.support_directory, &event);
                     let _ = decisions.send(decision.clone());
                     None
                 }
@@ -1437,6 +1490,7 @@ mod tests {
             .unwrap();
         let mut watcher = Watcher::start(WatchConfig {
             root: std::process::id() as i32,
+            support_directory: dir.clone(),
             snapshot_dir: dir.join("memory"),
             state_path: state_path.clone(),
             tripwires_path,
@@ -1469,6 +1523,16 @@ mod tests {
             thread::sleep(Duration::from_millis(50));
         }
         assert!(stop.is_some());
+        let avail_log = dir
+            .join("logs")
+            .join(super::super::availability_log::AVAILABILITY_LOG_FILENAME);
+        let avail_lines = fs::read_to_string(&avail_log).unwrap_or_default();
+        assert!(
+            avail_lines.contains("\"reason\":\"memory_tripwire\"")
+                && avail_lines.contains(&format!("\"pid\":{}", child.id())),
+            "expected memory_tripwire transition for pid {} in {avail_lines:?}",
+            child.id()
+        );
         watcher.stop();
         child.kill().unwrap();
         let _ = child.wait();
