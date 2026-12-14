@@ -44,7 +44,7 @@ const ANSI_OSC = /\x1B\][^\x07]*(?:\x07|\x1B\\)/gu;
 const FOOTER = /\b(?:Esc to cancel|to cancel)\b/i;
 const PROCEED = /\b(?:Do you want to proceed\?|Proceed\?(?:\s*\([^)]*\))?)/i;
 const PERMISSION_RULE = /\bPermission rule\s+(.+?)\s+requires confirmation/i;
-const REQUIRES_APPROVAL = /^\s*(?:This command requires approval|Confirm the command is safe to run outside of the sandbox|(?:This command (?:is |was )?)?flagged as potentially unsafe|(?:A variable in )?this command can['’]t be checked before it runs|Command contains .+ that can['’]t be checked)[.!]?\s*$/i;
+const REQUIRES_APPROVAL = /^\s*(?:This command requires approval|Confirm the command is safe to run outside of the sandbox|(?:This command (?:is |was )?)?flagged as potentially unsafe|(?:A variable in )?this command can['’]t be checked before it runs|Command contains .+ that can['’]t be checked|(?:Command\s+)?parser aborted(?:\s*\([^)]*\))?)[.!]?\s*$/i;
 const HOLD = /\bauto mode held this action\b/i;
 const PLAN_PROMPT = /\bYes, and use auto mode\b|\bNo, keep planning\b/i;
 const POST_PROMPT_ACTIVITY = /(?:^|\n)\s*(?:⏺|●)\s+(?:Bash|Edit|Glob|Grep|Read|Search|Task|Update|WebFetch|WebSearch|Write)\b/imu;
@@ -282,7 +282,9 @@ function commandNear(
     .slice(Math.max(minIndex + 1, around - 6), around)
     .map((line) => line.trim())
     .filter(Boolean)
-    .filter((line) => !REQUIRES_APPROVAL.test(line) && !/^\/permissions\b/i.test(line))
+    .filter((line) => !isDialogNoticeLine(line) && !COMMAND_FENCE_RULE.test(line))
+    .map((line) => line.replace(/^[│┃]\s*/u, "").trim())
+    .filter(Boolean)
     .at(-1);
   return { command: previous ? clamp(previous, MAX_COMMAND_CHARS) : null, action: null, commandExact: false };
 }
