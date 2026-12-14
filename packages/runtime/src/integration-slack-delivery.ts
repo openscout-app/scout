@@ -4,32 +4,7 @@ import { BrokerIntegrationSetupService, IntegrationSetupError } from "./broker-i
 import type { ControlPlaneSqliteTransactionalDatabase } from "./sqlite-adapter.js";
 import { slackActorId, slackDeliveryId } from "./slack-identities.js";
 
-export const INTEGRATION_SLACK_DELIVERY_SCHEMA = `
-CREATE TABLE IF NOT EXISTS integration_slack_threads (
-  operation_id TEXT NOT NULL REFERENCES integration_setup_operations(id) ON DELETE RESTRICT,
-  channel_id TEXT NOT NULL,
-  thread_ts TEXT NOT NULL,
-  binding_revision INTEGER NOT NULL,
-  binding_ref TEXT NOT NULL,
-  updated_at INTEGER NOT NULL,
-  PRIMARY KEY (operation_id, channel_id, thread_ts)
-);
-CREATE TABLE IF NOT EXISTS integration_slack_deliveries (
-  operation_id TEXT NOT NULL REFERENCES integration_setup_operations(id) ON DELETE RESTRICT,
-  event_key TEXT NOT NULL,
-  channel_id TEXT NOT NULL,
-  thread_ts TEXT NOT NULL,
-  user_id TEXT NOT NULL,
-  binding_revision INTEGER NOT NULL,
-  request_json TEXT NOT NULL,
-  response_json TEXT,
-  updated_at INTEGER NOT NULL,
-  PRIMARY KEY (operation_id, event_key)
-);
-CREATE INDEX IF NOT EXISTS idx_integration_slack_pending_thread
-  ON integration_slack_deliveries (operation_id, channel_id, thread_ts)
-  WHERE response_json IS NULL;
-`;
+export { INTEGRATION_SLACK_DELIVERY_SCHEMA } from "./schema-sql.js";
 const timestamp = z.string().regex(/^\d+\.\d+$/);
 const schema = z.object({
   generation: z.number().int().positive(), token: z.string().min(1).max(256),

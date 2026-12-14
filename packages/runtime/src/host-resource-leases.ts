@@ -2,29 +2,7 @@ import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
 import { readFileSync } from "node:fs";
 import type { ControlPlaneSqliteTransactionalDatabase } from "./sqlite-adapter.js";
 
-export const HOST_RESOURCE_LEASES_SQLITE_SCHEMA = `
-CREATE TABLE IF NOT EXISTS host_resource_leases (
-  resource TEXT NOT NULL,
-  slot TEXT NOT NULL,
-  owner_run_id TEXT NOT NULL,
-  owner_step_id TEXT NOT NULL,
-  generation INTEGER NOT NULL CHECK (generation >= 1),
-  token_hash TEXT NOT NULL,
-  owner_pgid INTEGER,
-  pid_start_token TEXT,
-  boot_id TEXT NOT NULL,
-  state TEXT NOT NULL CHECK (state IN ('active', 'released')),
-  acquired_at INTEGER NOT NULL,
-  lease_expires_at INTEGER NOT NULL,
-  released_at INTEGER,
-  updated_at INTEGER NOT NULL,
-  PRIMARY KEY (resource, slot)
-);
-CREATE INDEX IF NOT EXISTS idx_host_resource_leases_state_expiry
-  ON host_resource_leases (state, lease_expires_at);
-CREATE INDEX IF NOT EXISTS idx_host_resource_leases_run
-  ON host_resource_leases (owner_run_id, state);
-`;
+export { HOST_RESOURCE_LEASES_SQLITE_SCHEMA } from "./schema-sql.js";
 
 export interface HostResourceSlotRef {
   /** Resource namespace, e.g. `port:devserver`, `capture:screen`, `repo:<root>:integrate`, `harness:opus`. */

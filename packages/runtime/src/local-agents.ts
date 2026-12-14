@@ -5,7 +5,7 @@ import { macHostLaunchAdmission, warmWorkerContinuation } from "./host-launch-ad
 import { FailedRunError, failureCauseForError } from "./failed-run-error.js";
 import { receiveTransportLiveness } from "./local-endpoint-liveness.js";
 import { hasExplicitCompletion } from "@openscout/protocol";
-import { turnCredentialForInvocation } from "./turn-credentials.js";
+import { turnCredentialForInvocation } from "./turn-credential-issuer-slot.js";
 import { isExternalSessionEndpoint } from "./external-session-transport.js";
 import { isA2AHttpEndpoint } from "./a2a-http-endpoint.js";
 import { hasManagedPermissionContext, isNativePermissionPendingForSession, type ManagedPermissionPrompt } from "./managed-permission.js";

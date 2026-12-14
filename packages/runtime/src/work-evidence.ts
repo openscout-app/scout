@@ -1,47 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { ControlPlaneSqliteTransactionalDatabase } from "./sqlite-adapter.js";
 
-export const WORK_RUNS_AND_EVIDENCE_SQLITE_SCHEMA = `
-CREATE TABLE IF NOT EXISTS work_runs (
-  id TEXT PRIMARY KEY,
-  connection_id TEXT,
-  lifecycle_id TEXT NOT NULL,
-  lifecycle_version INTEGER NOT NULL CHECK (lifecycle_version >= 1),
-  lifecycle_hash TEXT NOT NULL,
-  root_work_id TEXT NOT NULL,
-  base_sha TEXT,
-  brief_rev TEXT,
-  capture_settings_hash TEXT,
-  params_json TEXT NOT NULL DEFAULT '{}',
-  state TEXT NOT NULL CHECK (state IN ('active', 'paused', 'completed', 'cancelled')),
-  failure_count INTEGER NOT NULL DEFAULT 0 CHECK (failure_count >= 0),
-  max_failures INTEGER NOT NULL DEFAULT 2 CHECK (max_failures >= 1),
-  created_at INTEGER NOT NULL,
-  updated_at INTEGER NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_work_runs_root_work
-  ON work_runs (root_work_id);
-CREATE INDEX IF NOT EXISTS idx_work_runs_connection_state
-  ON work_runs (connection_id, state);
-
-CREATE TABLE IF NOT EXISTS work_evidence (
-  id TEXT PRIMARY KEY,
-  run_id TEXT NOT NULL REFERENCES work_runs(id) ON DELETE CASCADE,
-  work_id TEXT,
-  round INTEGER NOT NULL DEFAULT 1 CHECK (round >= 1),
-  kind TEXT NOT NULL,
-  ref TEXT NOT NULL,
-  sha256 TEXT NOT NULL,
-  produced_by_step_id TEXT,
-  superseded_by TEXT,
-  metadata_json TEXT,
-  created_at INTEGER NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_work_evidence_work_round
-  ON work_evidence (work_id, round, kind);
-CREATE INDEX IF NOT EXISTS idx_work_evidence_run_kind
-  ON work_evidence (run_id, kind);
-`;
+export { WORK_RUNS_AND_EVIDENCE_SQLITE_SCHEMA } from "./schema-sql.js";
 
 export const WORK_RUN_STATES = ["active", "paused", "completed", "cancelled"] as const;
 export type WorkRunState = (typeof WORK_RUN_STATES)[number];

@@ -1,7 +1,14 @@
-import { WINDOW_SLOTS } from "../broker-host-agent-computer.js";
-
 // Where a window goes, as parts of a display. Everything here is arithmetic on
 // fractions: nothing is asked and nothing moves.
+
+/** The places a window can go, and the parts of a display a group can share. */
+export const WINDOW_SLOTS = Object.freeze([
+  "left", "right", "top", "bottom", "maximize", "center",
+  "top-left", "top-right", "bottom-left", "bottom-right",
+  "left-third", "center-third", "right-third",
+] as const);
+/** Windows in one arrangement: the agent's own cap. */
+export const ARRANGE_WINDOWS_MAX = 16;
 
 export type Part = { x: number; y: number; w: number; h: number };
 export type Grid = { columns: number; rows: number };

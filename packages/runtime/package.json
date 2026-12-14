@@ -685,6 +685,66 @@
       "types": "./dist/spine/index.d.ts",
       "import": "./dist/spine/index.js",
       "default": "./dist/spine/index.js"
+    },
+    "./schema-sql": {
+      "bun": "./src/schema-sql.ts",
+      "types": "./dist/schema-sql.d.ts",
+      "import": "./dist/schema-sql.js",
+      "default": "./dist/schema-sql.js"
+    },
+    "./provider-telemetry-bootstrap": {
+      "bun": "./src/provider-telemetry-bootstrap.ts",
+      "types": "./dist/provider-telemetry-bootstrap.d.ts",
+      "import": "./dist/provider-telemetry-bootstrap.js",
+      "default": "./dist/provider-telemetry-bootstrap.js"
+    },
+    "./repo-diff": {
+      "bun": "./src/repo-diff/index.ts",
+      "types": "./dist/repo-diff/index.d.ts",
+      "import": "./dist/repo-diff/index.js",
+      "default": "./dist/repo-diff/index.js"
+    },
+    "./claude-session-records": {
+      "bun": "./src/claude-session-records.ts",
+      "types": "./dist/claude-session-records.d.ts",
+      "import": "./dist/claude-session-records.js",
+      "default": "./dist/claude-session-records.js"
+    },
+    "./session-attention": {
+      "bun": "./src/session-attention.ts",
+      "types": "./dist/session-attention.d.ts",
+      "import": "./dist/session-attention.js",
+      "default": "./dist/session-attention.js"
+    },
+    "./continuation": {
+      "bun": "./src/continuation.ts",
+      "types": "./dist/continuation.d.ts",
+      "import": "./dist/continuation.js",
+      "default": "./dist/continuation.js"
+    },
+    "./computer-use/window-manager": {
+      "bun": "./src/computer-use/window-manager.ts",
+      "types": "./dist/computer-use/window-manager.d.ts",
+      "import": "./dist/computer-use/window-manager.js",
+      "default": "./dist/computer-use/window-manager.js"
+    },
+    "./computer-use/window-layout": {
+      "bun": "./src/computer-use/window-layout.ts",
+      "types": "./dist/computer-use/window-layout.d.ts",
+      "import": "./dist/computer-use/window-layout.js",
+      "default": "./dist/computer-use/window-layout.js"
+    },
+    "./mesh-rendezvous": {
+      "bun": "./src/mesh-rendezvous.ts",
+      "types": "./dist/mesh-rendezvous.d.ts",
+      "import": "./dist/mesh-rendezvous.js",
+      "default": "./dist/mesh-rendezvous.js"
+    },
+    "./openscout-discovery": {
+      "bun": "./src/openscout-discovery.ts",
+      "types": "./dist/openscout-discovery.d.ts",
+      "import": "./dist/openscout-discovery.js",
+      "default": "./dist/openscout-discovery.js"
     }
   },
   "types": "./dist/index.d.ts",

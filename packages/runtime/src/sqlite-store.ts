@@ -12,7 +12,7 @@ import { and, asc, eq, inArray } from "drizzle-orm";
 import {
   canonicalMeshNodeId,
   stripBonjourCollisionSuffix,
-} from "./node-identity.js";
+} from "./bonjour-hostname.js";
 
 import {
   readChatMessageCorrection,
