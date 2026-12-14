@@ -168,6 +168,31 @@ function unquoteArgValue(value: string): string {
   return trimmed;
 }
 
+function isShortClusterModeFlag(flag: string): boolean {
+  if (MODE_FLAG_NAMES.has(flag)) return true;
+  if (/^-[a-z]+$/u.test(flag)) {
+    return MODE_FLAG_NAMES.has(`-${flag[flag.length - 1]}`);
+  }
+  return false;
+}
+
+function hasForbiddenClusteredShortMode(lowered: string): boolean {
+  if (lowered.startsWith("--") || !lowered.startsWith("-") || lowered.length <= 2) {
+    return false;
+  }
+  for (let k = 1; k < lowered.length - 1; k += 1) {
+    const ch = lowered[k]!;
+    if (ch < "a" || ch > "z") break;
+    if (MODE_FLAG_NAMES.has(`-${ch}`)) {
+      const suffix = unquoteArgValue(lowered.slice(k + 1).replace(/^=/u, ""));
+      if (FORBIDDEN_PERMISSION_MODE_VALUES.has(suffix)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 function inspectArgsArray(args: readonly unknown[], adapterId: string, path: string): void {
   for (let i = 0; i < args.length; i += 1) {
     const item = args[i];
@@ -190,13 +215,13 @@ function inspectArgsArray(args: readonly unknown[], adapterId: string, path: str
           `${path}[${i}]=${JSON.stringify(trimmed)} enables auto-approval and is forbidden`,
         );
       }
-      if (MODE_FLAG_NAMES.has(flag) && FORBIDDEN_PERMISSION_MODE_VALUES.has(val)) {
+      if (isShortClusterModeFlag(flag) && FORBIDDEN_PERMISSION_MODE_VALUES.has(val)) {
         throw new AutoApproveForbiddenError(
           adapterId,
           `${path}[${i}]=${JSON.stringify(trimmed)} enables auto-approval and is forbidden`,
         );
       }
-    } else if (MODE_FLAG_NAMES.has(lowered)) {
+    } else if (isShortClusterModeFlag(lowered)) {
       const next = args[i + 1];
       if (typeof next === "string" && FORBIDDEN_PERMISSION_MODE_VALUES.has(unquoteArgValue(next.toLowerCase()))) {
         throw new AutoApproveForbiddenError(
@@ -204,18 +229,11 @@ function inspectArgsArray(args: readonly unknown[], adapterId: string, path: str
           `${path}[${i}..${i + 1}] sets forbidden auto-approve mode ${JSON.stringify(next)}`,
         );
       }
-    } else if (!lowered.startsWith("--") && lowered.length > 2) {
-      // Handle attached short-option values like "-anever" or "-aNEVER"
-      const shortFlag = lowered.slice(0, 2);
-      if (MODE_FLAG_NAMES.has(shortFlag)) {
-        const attachedVal = unquoteArgValue(lowered.slice(2));
-        if (FORBIDDEN_PERMISSION_MODE_VALUES.has(attachedVal)) {
-          throw new AutoApproveForbiddenError(
-            adapterId,
-            `${path}[${i}]=${JSON.stringify(trimmed)} sets forbidden auto-approve mode`,
-          );
-        }
-      }
+    } else if (hasForbiddenClusteredShortMode(lowered)) {
+      throw new AutoApproveForbiddenError(
+        adapterId,
+        `${path}[${i}]=${JSON.stringify(trimmed)} sets forbidden auto-approve mode`,
+      );
     }
   }
 }

@@ -1112,7 +1112,7 @@ createInterface({ input: process.stdin, crlfDelay: Infinity }).on("line", (line)
     ).rejects.toThrow(AutoApproveForbiddenError);
   });
 
-  test("R3-2: rejects --dangerously-bypass-approvals-and-sandbox, -a never, -a=never, and attached -anever/-aNEVER while allowing -a on-request", () => {
+  test("R3-2: rejects --dangerously-bypass-approvals-and-sandbox, -a never, -a=never, attached -anever/-aNEVER, and clustered -va never/-vanever/-va=never while allowing -a/-va on-request", () => {
     for (const badArgs of [
       ["--dangerously-bypass-approvals-and-sandbox"],
       ["--dangerously-bypass-approvals-and-sandbox=true"],
@@ -1122,6 +1122,11 @@ createInterface({ input: process.stdin, crlfDelay: Infinity }).on("line", (line)
       ["-aNEVER"],
       ["-aauto_approve"],
       ["-a", "auto_approve"],
+      ["-va", "never"],
+      ["-vanever"],
+      ["-va=never"],
+      ["-vA", "never"],
+      ["-xvaauto_approve"],
     ]) {
       expect(() =>
         parseAcpHarnessManifest({
@@ -1135,7 +1140,12 @@ createInterface({ input: process.stdin, crlfDelay: Infinity }).on("line", (line)
     }
 
     // Valid interactive approval flags must still be permitted
-    for (const goodArgs of [["-a", "on-request"], ["-aon-request"]]) {
+    for (const goodArgs of [
+      ["-a", "on-request"],
+      ["-aon-request"],
+      ["-va", "on-request"],
+      ["-vaon-request"],
+    ]) {
       const parsed = parseAcpHarnessManifest({
         schemaVersion: 1,
         id: "r3-2-good-flag",
