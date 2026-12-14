@@ -1,4 +1,4 @@
-import { isLoopbackProofOrigin, loopbackProofHeaders } from "@openscout/runtime/client";
+import { isLoopbackProofOrigin, loopbackProofHeaders } from "@openscout/runtime/loopback-proof";
 import { constants, openSync, fstatSync, readFileSync, closeSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { execFile } from 'node:child_process';

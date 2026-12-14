@@ -608,6 +608,12 @@
       "import": "./dist/mcp-event-webhook.js",
       "default": "./dist/mcp-event-webhook.js"
     },
+    "./loopback-proof": {
+      "bun": "./src/loopback-proof.ts",
+      "types": "./dist/loopback-proof.d.ts",
+      "import": "./dist/loopback-proof.js",
+      "default": "./dist/loopback-proof.js"
+    },
     "./scout-extensions": {
       "bun": "./src/scout-extensions.ts",
       "types": "./dist/scout-extensions.d.ts",

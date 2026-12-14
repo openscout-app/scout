@@ -177,9 +177,9 @@ test("Scoutbot's configured stdio server reads a turn attachment from its own Sc
       switch (new URL(request.url).pathname) {
         case "/health": return Response.json({ ok: true });
         case "/v1/node": return Response.json({ id: "node-test" });
-        case "/v1/snapshot": return Response.json({ messages: {
-          "msg-test": { id: "msg-test", originNodeId: "node-test", actorId: "operator", conversationId: "c-test",
-            attachments: [{ id: "text-test", mediaType: blob.mediaType, blob }] },
+        case "/v1/messages/msg-test": return Response.json({ message: {
+          id: "msg-test", originNodeId: "node-test", actorId: "operator", conversationId: "c-test",
+          attachments: [{ id: "text-test", mediaType: blob.mediaType, blob }],
         } });
         case "/v1/attachments/read":
           expect(await request.json()).toEqual({ actorId: "scoutbot", conversationId: "c-test", messageId: "msg-test", blobId, mode: "text" });
