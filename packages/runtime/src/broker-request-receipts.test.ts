@@ -318,3 +318,56 @@ test("closeIfAbsent observes in-flight run operations and durably fences absent 
     expect((await new BrokerRequestReceipts(dir).get("operator", "absent-key", "deliver"))?.state).toBe("failed");
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
+
+test("closeIfAbsent re-verifies directory durability after a failed sync and overlapping run rejects unknown receipts", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "scout-close-durability-"));
+  try {
+    let dirSyncAttempts = 0;
+    let failDirSync = true;
+    const ledger = new BrokerRequestReceipts(dir, {
+      sync: async (file, kind) => {
+        if (kind === "directory") {
+          dirSyncAttempts++;
+          if (failDirSync) throw new Error("directory flush failed");
+        }
+        await file.sync();
+      },
+    });
+    const failure = {
+      code: "attachment_unavailable",
+      message: "expired",
+      evidence: "attachment_expired_before_acceptance",
+    };
+
+    // First close fails on directory sync after rename.
+    await expect(ledger.closeIfAbsent("operator", "fence-key", "deliver", failure)).rejects.toThrow("directory flush failed");
+    expect(dirSyncAttempts).toBe(1);
+
+    // Second close while directory sync still fails MUST also fail instead of certifying the fence.
+    await expect(ledger.closeIfAbsent("operator", "fence-key", "deliver", failure)).rejects.toThrow("directory flush failed");
+    expect(dirSyncAttempts).toBe(2);
+
+    // Once directory sync succeeds, closeIfAbsent certifies the durable failed fence.
+    failDirSync = false;
+    const certified = await ledger.closeIfAbsent("operator", "fence-key", "deliver", failure);
+    expect(certified.state).toBe("failed");
+    expect(dirSyncAttempts).toBe(3);
+
+    // Overlapping closeIfAbsent + same-content run on an unresolved unknown receipt must throw request_outcome_unknown, never undefined.
+    const clean = new BrokerRequestReceipts(dir);
+    await expect(clean.run("operator", "unknown-key", "deliver", { body: "x" }, async () => {
+      throw new Error("crashed mid-flight");
+    })).rejects.toThrow("crashed mid-flight");
+
+    let releaseReconcile!: () => void;
+    const gate = new Promise<void>(resolve => { releaseReconcile = resolve; });
+    const closing = clean.closeIfAbsent("operator", "unknown-key", "deliver", failure, async () => {
+      await gate;
+      return null;
+    });
+    const overlappingRun = clean.run("operator", "unknown-key", "deliver", { body: "x" }, async () => "must-not-run");
+    releaseReconcile();
+    expect((await closing).state).toBe("unknown");
+    await expect(overlappingRun).rejects.toThrow("request_outcome_unknown");
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});

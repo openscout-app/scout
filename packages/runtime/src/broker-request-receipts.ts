@@ -150,7 +150,14 @@ export class BrokerRequestReceipts {
     const pending = Promise.resolve().then(async (): Promise<RequestReceipt> => {
       const prior = await this.read(key, lease);
       if (prior) {
-        if (prior.state === "done" || prior.state === "failed") return prior;
+        if (prior.state === "done") return prior;
+        if (prior.state === "failed") {
+          // A prior save() may have renamed the failed receipt before failing its
+          // directory sync. Re-confirm directory durability before certifying the fence.
+          await this.ensureDirectory(prior);
+          await this.syncDirectory(prior);
+          return prior;
+        }
         if (prior.state === "unknown") {
           const recovered = await reconcile?.();
           if (recovered !== undefined && recovered !== null) {
@@ -204,6 +211,12 @@ export class BrokerRequestReceipts {
     }
     return this.directoryReady;
   }
+  private async syncDirectory(record: Readonly<RequestReceipt>): Promise<void> {
+    const directory = await open(this.directory, "r");
+    try {
+      if (this.options.sync) await this.options.sync(directory, "directory", record); else await directory.sync();
+    } finally { await directory.close(); }
+  }
   private async save(record: RequestReceipt, lease: ReceiptLease): Promise<void> {
     const payload = JSON.stringify(record);
     lease.resize(Buffer.byteLength(payload));
@@ -217,10 +230,7 @@ export class BrokerRequestReceipts {
         if (this.options.sync) await this.options.sync(file, "file", record); else await file.sync();
       } finally { await file.close(); }
       await rename(temporary, path);
-      const directory = await open(this.directory, "r");
-      try {
-        if (this.options.sync) await this.options.sync(directory, "directory", record); else await directory.sync();
-      } finally { await directory.close(); }
+      await this.syncDirectory(record);
     } catch (error) {
       // A failed directory sync may leave an unknown reservation. Preserve it:
       // absence of a successful receipt never authorizes another execution.
@@ -252,6 +262,9 @@ export class BrokerRequestReceipts {
     if (receipt.state === "failed") {
       const failure = receipt.failure!;
       throw new ProvenRequestFailure(failure.message, failure.code, failure.evidence);
+    }
+    if (receipt.state !== "done") {
+      throw new Error("request_outcome_unknown: reconcile this request; do not replace it");
     }
     return receipt.result as T;
   }
