@@ -218,7 +218,9 @@ export class SpineClient {
 
   /** R1: `GET /v1/head` */
   async head(options?: SpineRequestOptions): Promise<SpineHeadResponse> {
-    const { data, meta } = await this.transport.requestJson<Record<string, unknown>>("GET", "/v1/head", { request: options });
+    const { data, meta } = await this.transport.requestJson<Record<string, unknown>>("GET", "/v1/head", {
+      request: options, validateRaw: assertSafeRawJsonSeq,
+    });
     const rawSeq = data.seq;
     let seq: number;
     if (rawSeq !== undefined) {

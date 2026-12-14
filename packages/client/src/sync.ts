@@ -222,7 +222,7 @@ export class SpineSyncEngine {
             const itemSeq = spec.getSeq?.(item) ?? defaultNum(item, "seq") ?? page.meta.seq;
             staged.apply({
               collection: spec.collection, id: getId(item),
-              rev: spec.getRev?.(item) ?? defaultNum(item, "rev") ?? itemSeq,
+              rev: spec.getRev?.(item) ?? defaultNum(item, "rev") ?? 0,
               seq: itemSeq, deleted: false, record: item,
             });
           }

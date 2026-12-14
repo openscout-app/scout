@@ -361,6 +361,41 @@ describe("SpineSyncEngine 3-step loop & resync recovery", () => {
     } finally {
       await engine.stop();
     }
+
+    // Staggered mounted page with unversioned { id: "m", seq: 7 } gets rev=0 so authoritative (7, 3) wins cleanly.
+    const unversionedClient = createSpineClient({
+      baseUrl: "http://localhost",
+      fetch: async (url) => {
+        const path = new URL(url).pathname;
+        if (path === "/v1/messages") {
+          return new Response(JSON.stringify({ items: [{ id: "m", seq: 7, body: "mounted-no-rev" }], hasMore: false }), {
+            status: 200,
+            headers: { "content-type": "application/json", "Scout-Seq": "6", "Scout-Store": "ep-1" },
+          });
+        }
+        return new Response(new ReadableStream({
+          start(c) {
+            c.enqueue(new TextEncoder().encode(
+              'id: ep-1:7\ndata: {"seq":7,"rev":3,"coll":"messages","id":"m","op":"upsert","record":{"id":"m","seq":7,"rev":3,"body":"authoritative-7-3"}}\n\n',
+            ));
+          },
+        }), {
+          status: 200,
+          headers: { "content-type": "text/event-stream", "Scout-Seq": "7", "Scout-Store": "ep-1" },
+        });
+      },
+    });
+    const unversionedEngine = createSyncEngine({ client: unversionedClient, mounted: [{ collection: "messages" }] });
+    try {
+      await unversionedEngine.start();
+      await unversionedEngine.waitForSeq(7);
+      const m = unversionedEngine.store.getEntry<{ id: string; body: string }>("messages", "m");
+      expect(m?.seq).toBe(7);
+      expect(m?.rev).toBe(3);
+      expect(m?.record?.body).toBe("authoritative-7-3");
+    } finally {
+      await unversionedEngine.stop();
+    }
   });
 
   test("B3: missing Scout-Seq on page 1 never permits mixed-epoch baseline publication", async () => {
@@ -508,6 +543,52 @@ describe("SpineSyncEngine 3-step loop & resync recovery", () => {
     const badHeadEngine = createSyncEngine({ client: badHeadClient, mounted: [] });
     await expect(badHeadEngine.start()).rejects.toThrow();
     expect(badHeadEngine.seq).toBeNull();
+
+    // 7. Malformed Scout-Seq: wat and fractional /v1/head during 410 resync fail closed and preserve baseline (A, 5).
+    for (const badResync of [
+      { body: '{"nodeId":"n","storeId":"A","storeEpoch":"A","seq":9}', headers: { "Scout-Seq": "wat", "Scout-Store": "A" } },
+      { body: '{"nodeId":"n","storeId":"A","storeEpoch":"A","seq":9.000000000000001}', headers: { "Scout-Seq": "9", "Scout-Store": "A" } },
+    ]) {
+      let headCall = 0;
+      let errResolve!: (e: Error) => void;
+      const errPromise = new Promise<Error>((r) => { errResolve = r; });
+      const resyncHeadClient = createSpineClient({
+        baseUrl: "http://localhost",
+        fetch: async (url) => {
+          const path = new URL(url).pathname;
+          if (path === "/v1/head") {
+            headCall += 1;
+            if (headCall === 1) {
+              return new Response('{"nodeId":"n","storeId":"A","storeEpoch":"A","seq":5,"minSeq":0,"schema":1}', {
+                status: 200,
+                headers: { "content-type": "application/json", "Scout-Seq": "5", "Scout-Store": "A" },
+              });
+            }
+            return new Response(badResync.body, {
+              status: 200,
+              headers: { "content-type": "application/json", ...badResync.headers },
+            });
+          }
+          return new Response(JSON.stringify({ code: "cursor_expired", minSeq: 8 }), {
+            status: 410,
+            headers: { "content-type": "application/json", "Scout-Seq": "9", "Scout-Store": "A" },
+          });
+        },
+      });
+      const resyncHeadEngine = createSyncEngine({
+        client: resyncHeadClient,
+        mounted: [],
+        onError: (e) => { errResolve(e); },
+      });
+      try {
+        await resyncHeadEngine.start();
+        await errPromise;
+        expect(resyncHeadEngine.storeEpoch).toBe("A");
+        expect(resyncHeadEngine.seq).toBe(5);
+      } finally {
+        await resyncHeadEngine.stop();
+      }
+    }
   });
 
   test("B4: stop() during bootstrap blocks post-stop publication, concurrent start() is idempotent, and restart across epoch replaces state", async () => {

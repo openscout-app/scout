@@ -500,7 +500,23 @@ describe("@openscout/client transport & six wire shapes", () => {
     expect(parseEventId(unsafe)).toEqual({});
     expect(parseEventId("1.5")).toEqual({});
     expect(parseEventId("wat")).toEqual({});
-    expect(readSpineMeta(new Headers({ "Scout-Seq": unsafe, "Scout-Store": "ep" }))).toEqual({ seq: null, store: "ep" });
+    expect(readSpineMeta(new Headers({ "Scout-Store": "ep" }))).toEqual({ seq: null, store: "ep" });
+    for (const badHeader of [unsafe, "wat", "1.5", ""]) {
+      expect(() => readSpineMeta(new Headers({ "Scout-Seq": badHeader, "Scout-Store": "ep" }))).toThrow(SpineTransportError);
+    }
+
+    // /v1/head rejects malformed Scout-Seq header AND fractional JSON seq before IEEE-754 rounding.
+    for (const badHead of [
+      { body: '{"nodeId":"n","storeId":"ep","storeEpoch":"ep","seq":1.00000000000000001}', headers: { "Scout-Seq": "1", "Scout-Store": "ep" } },
+      { body: '{"nodeId":"n","storeId":"ep","storeEpoch":"ep","seq":9007199254740990.9}', headers: { "Scout-Seq": "1", "Scout-Store": "ep" } },
+      { body: '{"nodeId":"n","storeId":"ep","storeEpoch":"ep","seq":1}', headers: { "Scout-Seq": "wat", "Scout-Store": "ep" } },
+    ]) {
+      const badHeadClient = createSpineClient({
+        baseUrl: "http://localhost",
+        fetch: async () => new Response(badHead.body, { status: 200, headers: { "content-type": "application/json", ...badHead.headers } }),
+      });
+      await expect(badHeadClient.head()).rejects.toBeInstanceOf(SpineTransportError);
+    }
 
     const mkSseClient = (sse: string) =>
       createSpineClient({

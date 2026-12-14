@@ -52,16 +52,24 @@ export class SpineTransportError extends SpineError {
   }
 }
 
-/** Parses an exact non-negative decimal integer <= `Number.MAX_SAFE_INTEGER` (never rounds). */
+/** Parses an exact canonical non-negative decimal integer <= `Number.MAX_SAFE_INTEGER` (never rounds). */
 export function parseSafeSeq(raw: string | undefined | null): number | undefined {
   const s = raw?.trim() ?? "";
-  if (!/^\d+$/.test(s)) return undefined;
+  if (!/^(?:0|[1-9]\d*)$/.test(s)) return undefined;
   const big = BigInt(s);
   return big <= MAX_SAFE_BIGINT ? Number(big) : undefined;
 }
 
 export function readSpineMeta(headers: Headers): SpineMeta {
-  const seq = parseSafeSeq(headers.get("scout-seq")) ?? null;
+  const rawSeq = headers.get("scout-seq");
+  let seq: number | null = null;
+  if (rawSeq !== null) {
+    const parsed = parseSafeSeq(rawSeq);
+    if (parsed === undefined) {
+      throw new SpineTransportError(`Malformed or unsafe Scout-Seq header: ${rawSeq}`, { retryable: false });
+    }
+    seq = parsed;
+  }
   const store = headers.get("scout-store")?.trim() || null;
   return { seq, store };
 }
@@ -194,7 +202,7 @@ export class SpineTransport {
   }
 
   async requestJson<T = unknown>(
-    method: string, path: string, opts?: { body?: unknown; rawBody?: string; request?: SpineRequestOptions; context?: RequestErrorContext },
+    method: string, path: string, opts?: { body?: unknown; rawBody?: string; request?: SpineRequestOptions; context?: RequestErrorContext; validateRaw?: (text: string, meta: SpineMeta) => void },
   ): Promise<SpineJsonResult<T>> {
     const body = opts?.rawBody !== undefined ? opts.rawBody : opts?.body !== undefined ? serializeJsonBody(opts.body) : undefined;
     const isolated = createIsolatedSignal(opts?.request?.signal, opts?.request?.timeoutMs ?? this.timeoutMs);
@@ -203,6 +211,7 @@ export class SpineTransport {
       if (body !== undefined) headers["content-type"] ??= "application/json";
       const { response, meta } = await this.open(method, path, headers, isolated, body, opts?.context);
       const text = await response.text();
+      if (text.length > 0) opts?.validateRaw?.(text, meta);
       try { return { data: (text.length > 0 ? JSON.parse(text) : undefined) as T, meta, status: response.status }; }
       catch (cause) { throw new SpineTransportError("Spine returned malformed JSON response", { status: response.status, meta, cause }); }
     } catch (error) { throw this.wrapError(error, isolated); }
