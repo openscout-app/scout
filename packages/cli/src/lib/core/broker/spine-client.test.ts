@@ -2902,4 +2902,191 @@ describe("Wave 2c CLI & MCP Spine cutover", () => {
       }
     }
   });
+
+  test("R8-B1 regression: mid-wait provenance-free 404 fails closed after Spine handoff without falling back to legacy", async () => {
+    isolateOpenScoutEnv();
+
+    for (const mode of ["primary", "shadow"] as const) {
+      for (const useStream of [true, false]) {
+        const nodeId = `node_r8b1_${mode}_${useStream ? "sse" : "poll"}`;
+        let inject404 = false;
+        const legacyCalls: string[] = [];
+
+        const live = startLiveSpineServer({
+          nodeId,
+          mountMode: mode,
+          extraHandler: (req, url) => {
+            if (
+              url.pathname.startsWith("/v1/flights/")
+              || url.pathname.startsWith("/v1/invocations/")
+              || url.pathname === "/v1/snapshot"
+            ) {
+              legacyCalls.push(`${req.method} ${url.pathname}${url.search}`);
+              return jsonResponse({
+                id: "flight-local",
+                invocationId: "inv-task",
+                requesterId: "operator",
+                targetAgentId: "agent-local",
+                state: "completed",
+                output: "STALE_LEGACY",
+              });
+            }
+            if (inject404) {
+              // Provenance-free 404 (no Scout-Seq / Scout-Store headers) injected mid-wait!
+              return jsonResponse({ error: "not_found" }, 404);
+            }
+            return null;
+          },
+        });
+
+        live.kernel.writer.commitBatch([
+          {
+            op: "flight.put",
+            idem: `r8b1:${mode}:${useStream}:local:run`,
+            record: {
+              id: "flight-local",
+              invocationId: "inv-task",
+              generation: 1,
+              requesterId: "operator",
+              targetActorId: "agent-local",
+              targetAgentId: "agent-local",
+              state: "running",
+              startedAt: 1_710_000_000_100,
+            },
+          },
+          {
+            op: "flight.put",
+            idem: `r8b1:${mode}:${useStream}:home:run`,
+            record: {
+              id: "flight-home",
+              invocationId: "inv-task",
+              generation: 2,
+              requesterId: "operator",
+              targetActorId: "agent-home",
+              targetAgentId: "agent-home",
+              state: "running",
+              startedAt: 1_710_000_000_200,
+            },
+          },
+        ]);
+
+        process.env.OPENSCOUT_SPINE_MODE = mode;
+        live.seenPaths.length = 0;
+
+        const handoffs: string[] = [];
+        let err: unknown;
+        try {
+          await waitForScoutFlight(live.baseUrl, "flight-local", {
+            useStream,
+            timeoutSeconds: 1,
+            pollIntervalMs: 20,
+            onHandoff: (ev) => {
+              handoffs.push(ev.toFlightId);
+              inject404 = true;
+            },
+          });
+        } catch (caught) {
+          err = caught;
+        }
+
+        expect(handoffs).toEqual(["flight-home"]);
+        expect(err).toBeInstanceOf(SpineTransportError);
+        expect((err as SpineTransportError).status).toBe(404);
+        expect(legacyCalls).toEqual([]);
+        expect(live.seenPaths.some((p) => p.includes("/v1/flights/") || p.includes("/v1/snapshot"))).toBe(false);
+      }
+    }
+  });
+
+  test("R8-B2 regression: same-ID lower-generation flight records are ignored across SSE and polling in primary and shadow", async () => {
+    isolateOpenScoutEnv();
+
+    for (const mode of ["primary", "shadow"] as const) {
+      for (const useStream of [true, false]) {
+        for (const exactFlight of [false, true]) {
+          const nodeId = `node_r8b2_${mode}_${useStream ? "sse" : "poll"}_${exactFlight ? "exact" : "flex"}`;
+          const live = startLiveSpineServer({ nodeId, mountMode: mode });
+          live.kernel.writer.commit({
+            op: "flight.put",
+            idem: `r8b2:${mode}:${useStream}:${exactFlight}:home:g2run`,
+            record: {
+              id: "flight-home",
+              invocationId: "inv-task",
+              generation: 2,
+              requesterId: "operator",
+              targetActorId: "agent-home",
+              targetAgentId: "agent-home",
+              state: "running",
+              startedAt: 1_710_000_000_200,
+            },
+          });
+
+          process.env.OPENSCOUT_SPINE_MODE = mode;
+          live.seenPaths.length = 0;
+
+          const updates: string[] = [];
+          const timers: ReturnType<typeof setTimeout>[] = [];
+
+          const waitPromise = waitForScoutFlight(live.baseUrl, "flight-home", {
+            useStream,
+            exactFlight,
+            timeoutSeconds: 2,
+            pollIntervalMs: 20,
+            onUpdate: (f) => updates.push(`${f.id}:${f.state}:${f.output ?? ""}`),
+          });
+
+          // At 45ms: stale lower-generation same-ID record completes with "STALE" — MUST be ignored!
+          timers.push(setTimeout(() => {
+            live.kernel.writer.commit({
+              op: "flight.put",
+              idem: `r8b2:${mode}:${useStream}:${exactFlight}:home:g1stale`,
+              record: {
+                id: "flight-home",
+                invocationId: "inv-task",
+                generation: 1,
+                requesterId: "operator",
+                targetActorId: "agent-home",
+                targetAgentId: "agent-home",
+                state: "completed",
+                output: "STALE",
+                completedAt: 1_710_000_000_250,
+              },
+            });
+          }, 45));
+
+          // At 95ms: authoritative gen 2 completes with "peer finished"
+          timers.push(setTimeout(() => {
+            live.kernel.writer.commit({
+              op: "flight.put",
+              idem: `r8b2:${mode}:${useStream}:${exactFlight}:home:g2done`,
+              record: {
+                id: "flight-home",
+                invocationId: "inv-task",
+                generation: 2,
+                requesterId: "operator",
+                targetActorId: "agent-home",
+                targetAgentId: "agent-home",
+                state: "completed",
+                output: "peer finished",
+                completedAt: 1_710_000_000_300,
+              },
+            });
+          }, 95));
+
+          let result;
+          try {
+            result = await waitPromise;
+          } finally {
+            for (const t of timers) clearTimeout(t);
+          }
+
+          expect(result.id).toBe("flight-home");
+          expect(result.state).toBe("completed");
+          expect(result.output).toBe("peer finished");
+          expect(updates.some((u) => u.includes("STALE"))).toBe(false);
+          expect(live.seenPaths.some((p) => p.includes("/v1/snapshot"))).toBe(false);
+        }
+      }
+    }
+  });
 });

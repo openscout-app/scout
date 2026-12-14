@@ -1358,13 +1358,13 @@ export async function waitForSpineFlight(
     candidateGeneration: number,
     explicitlySuperseded = false,
   ): boolean => {
+    if (hasTrackedFlight && candidateGeneration < trackedGeneration) {
+      return false;
+    }
     if (!hasTrackedFlight || candidate.id === currentFlightId) {
       return true;
     }
     if (exactFlight) {
-      return false;
-    }
-    if (candidateGeneration < trackedGeneration) {
       return false;
     }
     if (candidateGeneration > trackedGeneration) {
@@ -1516,11 +1516,10 @@ export async function waitForSpineFlight(
     candidateGeneration: number,
     signal: AbortSignal,
   ): Promise<{ flight: ScoutFlightRecord | null; generation: number; meta?: { seq: number | null; store: string | null } }> => {
-    if (exactFlight) return { flight: candidate, generation: candidateGeneration };
-
     if (!canAdoptReplacementFlight(candidate, candidateGeneration)) {
       return { flight: null, generation: trackedGeneration };
     }
+    if (exactFlight) return { flight: candidate, generation: candidateGeneration };
 
     const invId = trackedInvocationId || candidate.invocationId;
     const replacementId = supersededReplacementFlightId(candidate);
@@ -1649,7 +1648,7 @@ export async function waitForSpineFlight(
         throw toAbortError(options.signal.reason, error);
       }
       if (isSpineRouteNotFoundError(error)) {
-        if (options.legacyFallback) {
+        if (!hasTrackedFlight && options.legacyFallback) {
           return await runLegacyFallback(options.legacyFallback);
         }
         throw error;
@@ -1724,7 +1723,7 @@ export async function waitForSpineFlight(
         afterSeq = headRes.head.seq;
         storeEpoch ??= headRes.meta.store ?? (headRes.head.storeEpoch || undefined);
       } catch (error) {
-        if (isSpineRouteNotFoundError(error) && options.legacyFallback) {
+        if (isSpineRouteNotFoundError(error) && !hasTrackedFlight && options.legacyFallback) {
           return await runLegacyFallback(options.legacyFallback);
         }
         throw error;
@@ -1867,7 +1866,7 @@ export async function waitForSpineFlight(
         throw makeTimeoutError();
       }
       if (isSpineRouteNotFoundError(error)) {
-        if (options.legacyFallback) {
+        if (!hasTrackedFlight && options.legacyFallback) {
           return await runLegacyFallback(options.legacyFallback);
         }
         throw error;
