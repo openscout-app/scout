@@ -436,8 +436,17 @@ export class SpineBrokerStore {
     return out;
   }
 
+  private hydrateMessageRow(row: SpineRecordObject): MessageRecord {
+    const msg = spineRecordToMessage(row);
+    const hasBlobRef = typeof row.bodyRef === "string" && row.bodyRef.length > 0;
+    if ((typeof msg.body !== "string" || hasBlobRef) && msg.id) {
+      return this.getMessage(msg.id) ?? { ...msg, body: typeof msg.body === "string" ? msg.body : "" };
+    }
+    return msg;
+  }
+
   getCurrentFlightForInvocation(invocationId: string): FlightRecord | undefined {
-    const page = this.options.kernel.reader.list("flight", { invocationId }, { limit: 1 });
+    const page = this.options.kernel.reader.listInternal("flight", { invocationId }, { limit: 1 });
     const row = page.items[0];
     return row ? spineRecordToFlight(row) : undefined;
   }
@@ -620,7 +629,7 @@ export class SpineBrokerStore {
       const matchesLegacy = msg.metadata?.taskFollowupFor === invocationId
         && msg.metadata?.followupDelivered !== true;
       if (matchesCanonical || matchesLegacy) {
-        out.push(msg);
+        out.push(this.hydrateMessageRow(row));
       }
     }
     return out;
@@ -642,7 +651,7 @@ export class SpineBrokerStore {
 
   latestMessageForConversation(conversationId: string): MessageRecord | undefined {
     const page = this.options.kernel.reader.listInternal("message", { conversationId }, { limit: 1 });
-    return page.items.length > 0 ? spineRecordToMessage(page.items[0]!) : undefined;
+    return page.items.length > 0 ? this.hydrateMessageRow(page.items[0]!) : undefined;
   }
 
   /**
@@ -696,15 +705,15 @@ export class SpineBrokerStore {
       return authored || addressed || participantConversation;
     };
 
-    const byId = new Map<string, MessageRecord>();
+    const byId = new Map<string, { row: SpineRecordObject; msg: MessageRecord }>();
     const collect = (rows: SpineRecordObject[]): void => {
       for (const row of rows) {
         const msg = spineRecordToMessage(row);
         if (byId.has(msg.id)) continue;
-        if (isBrokerRequesterWaitTimeoutStatusMessage(msg)) continue;
+        if (typeof msg.body === "string" && isBrokerRequesterWaitTimeoutStatusMessage(msg)) continue;
         if (since !== undefined && msg.createdAt < since) continue;
         if (!matchesParticipant(msg)) continue;
-        byId.set(msg.id, msg);
+        byId.set(msg.id, { row, msg });
       }
     };
 
@@ -724,24 +733,49 @@ export class SpineBrokerStore {
           if (conv.participantIds.includes(participantId)) memberConvIds.add(conv.id);
         }
       }
-      const perConvBudget = Math.max(limit, 50);
+      const perConvBudget = Math.max(limit * 2, limit + 50);
       for (const cid of memberConvIds) {
         collect(this.listCollectionPages("message", { conversationId: cid }, perConvBudget));
       }
       collect(this.listCollectionPages("message", { actorId: participantId }, Math.max(limit * 2, 100)));
     } else {
-      const recentConvs = this.listCollectionPages("conversation", {}, Math.max(50, limit));
-      const perConvBudget = Math.max(10, Math.ceil((limit * 2) / Math.max(1, Math.min(recentConvs.length, 25))));
-      for (const conv of recentConvs) {
+      // Enumerate conversations in indexed activity order and pull up to `limit` newest
+      // messages from each candidate conversation, pruning conversations whose latest
+      // timestamp is strictly older than our current global top-N cutoff.
+      let cutoffCreatedAt = Number.NEGATIVE_INFINITY;
+      const refreshCutoff = (): void => {
+        if (byId.size < limit) return;
+        const top = [...byId.values()].sort((a, b) => b.msg.createdAt - a.msg.createdAt);
+        cutoffCreatedAt = top[limit - 1]!.msg.createdAt;
+        if (byId.size > limit * 4) {
+          byId.clear();
+          for (const entry of top.slice(0, limit * 2)) {
+            byId.set(entry.msg.id, entry);
+          }
+        }
+      };
+
+      const perConvBudget = Math.max(limit + 20, limit);
+      for (const conv of this.listCollectionPages("conversation", {})) {
         const cid = typeof conv.id === "string" ? conv.id : "";
         if (!cid) continue;
+        const lastMessageAt = typeof conv.lastMessageAt === "number" && Number.isFinite(conv.lastMessageAt)
+          ? conv.lastMessageAt
+          : 0;
+        if (lastMessageAt > 0) {
+          if (since !== undefined && lastMessageAt < since) continue;
+          if (cutoffCreatedAt > Number.NEGATIVE_INFINITY && lastMessageAt < cutoffCreatedAt) continue;
+        }
         collect(this.listCollectionPages("message", { conversationId: cid }, perConvBudget));
+        refreshCutoff();
       }
     }
 
     return [...byId.values()]
-      .sort((lhs, rhs) => rhs.createdAt - lhs.createdAt)
+      .sort((lhs, rhs) => rhs.msg.createdAt - lhs.msg.createdAt)
       .slice(0, limit)
+      .map(({ row }) => this.hydrateMessageRow(row))
+      .filter((msg) => !isBrokerRequesterWaitTimeoutStatusMessage(msg))
       .reverse();
   }
 
@@ -905,12 +939,17 @@ export class SpineBrokerStore {
   }
 
   openOperatorTasks(): Iterable<InvocationRequest> {
+    const seenInvocationIds = new Set<string>();
     const out: InvocationRequest[] = [];
-    for (const row of this.listCollectionPages("invocation", {}, 200)) {
-      const inv = spineRecordToInvocation(row);
-      if (inv.metadata?.humanOwned === true) {
-        const flight = this.getCurrentFlightForInvocation(inv.id);
-        if (!flight || (flight.state !== "completed" && flight.state !== "failed" && flight.state !== "cancelled")) {
+    for (const state of ACTIVE_FLIGHT_STATES) {
+      for (const row of this.listCollectionPages("flight", { state })) {
+        const flight = spineRecordToFlight(row);
+        if (!flight.invocationId || seenInvocationIds.has(flight.invocationId)) continue;
+        seenInvocationIds.add(flight.invocationId);
+        const inv = this.getInvocation(flight.invocationId);
+        if (!inv || inv.metadata?.humanOwned !== true) continue;
+        const current = this.getCurrentFlightForInvocation(inv.id);
+        if (current && current.state !== "completed" && current.state !== "failed" && current.state !== "cancelled") {
           out.push(inv);
         }
       }

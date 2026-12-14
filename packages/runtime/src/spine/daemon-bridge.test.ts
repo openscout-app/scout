@@ -930,4 +930,335 @@ describe("Spine daemon bridge (unconditional primary + one-shot migration)", () 
     expect(ctx!.snapshot.messages.msg_ctx_1?.body).toBe("hello ctx");
     expect(fallbackHits.some((h) => h.includes("/v1/snapshot"))).toBe(false);
   });
+
+  test("Round 2 B1: protects completed/acknowledged deliveries per-item and guards historical deletes on pre-populated Spine", async () => {
+    const dir = makeTempDir("scout-spine-r2-b1-");
+    const journalPath = join(dir, "broker-journal.jsonl");
+    const bridge = await createSpineDaemonBridge({ controlHome: dir, nodeId: "node_b1", endpointGcIntervalMs: 0 });
+    openBridges.push(bridge);
+
+    bridge.kernel.writer.commitBatch([
+      {
+        op: "actor.put",
+        idem: "live-agent",
+        record: { id: "agent_alive", kind: "agent", displayName: "Alive", updatedAt: 5000 },
+      },
+      {
+        op: "delivery.put",
+        idem: "live-del-completed",
+        record: { id: "del_completed", targetId: "agent_alive", targetKind: "agent", transport: "local_socket", reason: "mention", policy: "durable", status: "completed" },
+      },
+      {
+        op: "delivery.put",
+        idem: "live-del-acked",
+        record: { id: "del_acked", targetId: "agent_alive", targetKind: "agent", transport: "local_socket", reason: "mention", policy: "durable", status: "acknowledged" },
+      },
+    ]);
+
+    writeFileSync(
+      journalPath,
+      encodeLegacyEntries([
+        {
+          kind: "deliveries.record",
+          deliveries: [
+            { id: "del_completed", targetId: "agent_alive", targetKind: "agent", transport: "local_socket", reason: "mention", policy: "durable", status: "pending" },
+            { id: "del_acked", targetId: "agent_alive", targetKind: "agent", transport: "local_socket", reason: "mention", policy: "durable", status: "pending" },
+            { id: "del_new_sibling", targetId: "agent_alive", targetKind: "agent", transport: "local_socket", reason: "mention", policy: "durable", status: "pending" },
+          ],
+        },
+        { kind: "agent.delete", agentId: "agent_alive" },
+      ]),
+      "utf8",
+    );
+
+    const report = migrateLegacyJournalOnce({ kernel: bridge.kernel, journalPath });
+    expect(report.migrated).toBe(true);
+    expect(bridge.kernel.reader.get("delivery", "del_completed").record?.status).toBe("completed");
+    expect(bridge.kernel.reader.get("delivery", "del_acked").record?.status).toBe("acknowledged");
+    expect(bridge.kernel.reader.get("delivery", "del_new_sibling").record?.status).toBe("pending");
+    expect(bridge.kernel.reader.get("actor", "agent_alive").record?.displayName).toBe("Alive");
+  });
+
+  test("Round 2 B2: ordered aux replay applies latest journal state for migrated rows while protecting preexisting live rows and heartbeats", async () => {
+    const dir = makeTempDir("scout-spine-r2-b2-");
+    const journalPath = join(dir, "broker-journal.jsonl");
+    const auxStore = new SQLiteControlPlaneStore(join(dir, "control-plane.sqlite"), { auxOnly: true });
+    const bridge = await createSpineDaemonBridge({ controlHome: dir, nodeId: "node_b2", auxStore, endpointGcIntervalMs: 0 });
+    openBridges.push(bridge);
+
+    try {
+      // Seed preexisting live binding + durable action with newer heartbeat.
+      auxStore.upsertBinding({
+        id: "bind_live",
+        conversationId: "conv_1",
+        platform: "slack",
+        mode: "bridge",
+        externalChannelId: "live-chan",
+      });
+      auxStore.recordDurableAction({
+        id: "act_live",
+        kind: "dispatch",
+        subjectId: "inv_1",
+        authorityCellId: "node_b2",
+        state: "running",
+        leaseOwner: "worker-1",
+        leaseGeneration: 2,
+        leaseExpiresAt: 65_000,
+        createdAt: 1000,
+        updatedAt: 5000,
+      });
+
+      writeFileSync(
+        journalPath,
+        encodeLegacyEntries([
+          {
+            kind: "binding.upsert",
+            binding: { id: "bind_live", conversationId: "conv_1", platform: "slack", mode: "bridge", externalChannelId: "stale-chan" },
+          },
+          {
+            kind: "binding.upsert",
+            binding: { id: "bind_new", conversationId: "conv_1", platform: "slack", mode: "bridge", externalChannelId: "chan-v1" },
+          },
+          {
+            kind: "binding.upsert",
+            binding: { id: "bind_new", conversationId: "conv_1", platform: "slack", mode: "bridge", externalChannelId: "chan-v2" },
+          },
+          {
+            kind: "durable.action.record",
+            action: {
+              id: "act_new",
+              kind: "dispatch",
+              subjectId: "inv_2",
+              authorityCellId: "node_b2",
+              state: "running",
+              leaseOwner: "worker-1",
+              leaseGeneration: 1,
+              leaseExpiresAt: 10_000,
+              createdAt: 1000,
+              updatedAt: 1000,
+            },
+          },
+          {
+            kind: "durable.attempt.record",
+            attempt: { id: "att_new", actionId: "act_new", attempt: 1, state: "running", leaseGeneration: 1, startedAt: 1000 },
+          },
+          {
+            kind: "durable.attempt.record",
+            attempt: { id: "att_new", actionId: "act_new", attempt: 1, state: "completed", leaseGeneration: 1, startedAt: 1000, completedAt: 2000 },
+          },
+          {
+            kind: "durable.action.heartbeat",
+            input: { actionId: "act_live", owner: "worker-1", generation: 2, heartbeatAt: 2000, leaseMs: 10_000 },
+          },
+        ]),
+        "utf8",
+      );
+
+      const report = migrateLegacyJournalOnce({ kernel: bridge.kernel, journalPath, auxStore });
+      expect(report.migrated).toBe(true);
+      const bindings = new Map(auxStore.listBindings().map((b) => [b.id, b]));
+      expect(bindings.get("bind_live")?.externalChannelId).toBe("live-chan");
+      expect(bindings.get("bind_new")?.externalChannelId).toBe("chan-v2");
+      expect(auxStore.getDurableAction("act_live")?.leaseExpiresAt).toBe(65_000);
+      expect(auxStore.getDurableAction("act_live")?.updatedAt).toBe(5000);
+      expect(auxStore.listDurableAttempts("act_new")[0]?.state).toBe("completed");
+    } finally {
+      auxStore.close();
+    }
+  });
+
+  test("Round 2 B3: fails closed on malformed journal.batch.v1 members and resumes from persisted sourceEntryIndex", async () => {
+    expect(() =>
+      decodeLegacyJournalLine(JSON.stringify({ kind: "journal.batch.v1", entries: [{ kind: "actor.upsert" }, { bad: true }] })),
+    ).toThrow(/Malformed entry/i);
+
+    const dir = makeTempDir("scout-spine-r2-b3-");
+    const journalPath = join(dir, "broker-journal.jsonl");
+    const bridge = await createSpineDaemonBridge({ controlHome: dir, nodeId: "node_b3", endpointGcIntervalMs: 0 });
+    openBridges.push(bridge);
+
+    // Pre-write an in_progress checkpoint saying source entries 0 and 1 were already consumed.
+    bridge.kernel.writer.commitBatch([], {
+      journalSyncJson: JSON.stringify({
+        version: 2,
+        status: "in_progress",
+        auxMigrated: false,
+        generationId: "gen-resume-1",
+        sourceEntryIndex: 2,
+        entryIndex: 0,
+      }),
+    });
+
+    writeFileSync(
+      journalPath,
+      [
+        `${JSON.stringify({ kind: "journal.generation.v1", generationId: "gen-resume-1", createdAt: 900 })}\n`,
+        encodeLegacyEntries([
+          { kind: "actor.upsert", actor: { id: "skip_0", kind: "person", displayName: "Skip 0", createdAt: 1000 } },
+          { kind: "actor.upsert", actor: { id: "skip_1", kind: "person", displayName: "Skip 1", createdAt: 1000 } },
+          { kind: "actor.upsert", actor: { id: "apply_2", kind: "person", displayName: "Apply 2", createdAt: 1000 } },
+        ]),
+      ].join(""),
+      "utf8",
+    );
+
+    const report = migrateLegacyJournalOnce({ kernel: bridge.kernel, journalPath });
+    expect(report.migrated).toBe(true);
+    expect(bridge.kernel.reader.get("actor", "skip_0").record).toBeNull();
+    expect(bridge.kernel.reader.get("actor", "skip_1").record).toBeNull();
+    expect(bridge.kernel.reader.get("actor", "apply_2").record?.displayName).toBe("Apply 2");
+    expect(JSON.parse(bridge.kernel.writer.getJournalSyncJson() ?? "{}").sourceEntryIndex).toBe(3);
+  });
+
+  test("Round 2 B4 & B5: hydrates >64 KiB blob messages, computes true global top-N messages, reads >256 KiB flights, and enumerates >200 operator tasks", async () => {
+    const dir = makeTempDir("scout-spine-r2-b45-");
+    const bridge = await createSpineDaemonBridge({ controlHome: dir, nodeId: "node_b45", endpointGcIntervalMs: 0 });
+    openBridges.push(bridge);
+    const store = new SpineBrokerStore({ kernel: bridge.kernel, aux: null });
+
+    const bigBody = "B".repeat(70 * 1024);
+    await store.commitEntries([
+      {
+        kind: "conversation.upsert",
+        conversation: { id: "conv_hot", kind: "channel", title: "Hot", visibility: "workspace", shareMode: "local", authorityNodeId: "node_b45", participantIds: ["op"] },
+      },
+      {
+        kind: "conversation.upsert",
+        conversation: { id: "conv_cool", kind: "channel", title: "Cool", visibility: "workspace", shareMode: "local", authorityNodeId: "node_b45", participantIds: ["op"] },
+      },
+      {
+        kind: "invocation.record",
+        invocation: {
+          id: "inv_blob",
+          requesterId: "op",
+          requesterNodeId: "node_b45",
+          targetAgentId: "agent_1",
+          action: "consult",
+          task: "Blob followup",
+          conversationId: "conv_cool",
+          createdAt: 1000,
+        },
+      },
+      {
+        kind: "flight.record",
+        flight: {
+          id: "flt_blob",
+          invocationId: "inv_blob",
+          requesterId: "op",
+          targetAgentId: "agent_1",
+          state: "queued",
+          startedAt: 1000,
+          output: "F".repeat(270 * 1024),
+        },
+      },
+      {
+        kind: "message.record",
+        message: {
+          id: "msg_blob_fu",
+          conversationId: "conv_cool",
+          actorId: "op",
+          originNodeId: "node_b45",
+          class: "status",
+          body: bigBody,
+          audience: { delivery: "none" },
+          visibility: "workspace",
+          policy: "durable",
+          createdAt: 1050,
+          metadata: { source: "scout-task-followup", taskFollowup: { invocationId: "inv_blob", cancel: false } },
+        },
+      },
+    ]);
+
+    // 1. >256 KiB current flight read via listInternal (never throws 422).
+    expect(store.getCurrentFlightForInvocation("inv_blob")?.id).toBe("flt_blob");
+
+    // 2. >64 KiB blob hydration in BOTH listMessages() and pendingTaskFollowups().
+    const followups = await store.pendingTaskFollowups("inv_blob");
+    expect(followups).toHaveLength(1);
+    expect(followups[0]?.body).toBe(bigBody);
+    const coolMsgs = store.listMessages({ conversationId: "conv_cool" });
+    expect(coolMsgs.find((m) => m.id === "msg_blob_fu")?.body).toBe(bigBody);
+
+    // 3. True global top-N messages: 25 newest messages all in conv_hot beat older messages in conv_cool.
+    const hotEntries: BrokerJournalEntry[] = [];
+    for (let i = 0; i < 25; i += 1) {
+      hotEntries.push({
+        kind: "message.record",
+        message: {
+          id: `msg_hot_${String(i).padStart(2, "0")}`,
+          conversationId: "conv_hot",
+          actorId: "op",
+          originNodeId: "node_b45",
+          class: "agent",
+          body: `hot ${i}`,
+          visibility: "workspace",
+          policy: "durable",
+          createdAt: 5000 + i,
+        },
+      });
+    }
+    await store.commitEntries(hotEntries);
+    const top20 = store.listMessages({ limit: 20 });
+    expect(top20).toHaveLength(20);
+    expect(top20[0]?.id).toBe("msg_hot_05");
+    expect(top20[19]?.id).toBe("msg_hot_24");
+
+    // 4. Exhaustive openOperatorTasks() past 200 newer completed invocations.
+    const opEntries: BrokerJournalEntry[] = [
+      {
+        kind: "invocation.record",
+        invocation: {
+          id: "inv_op_old",
+          requesterId: "agent_1",
+          requesterNodeId: "node_b45",
+          targetAgentId: "op",
+          action: "consult",
+          task: "Need operator decision",
+          createdAt: 100,
+          metadata: { humanOwned: true, defaultAction: "proceed", operatorAnswerDeadline: 500 },
+        },
+      },
+      {
+        kind: "flight.record",
+        flight: {
+          id: "flt_op_old",
+          invocationId: "inv_op_old",
+          requesterId: "agent_1",
+          targetAgentId: "op",
+          state: "waiting",
+          startedAt: 100,
+        },
+      },
+    ];
+    for (let i = 0; i < 205; i += 1) {
+      opEntries.push(
+        {
+          kind: "invocation.record",
+          invocation: {
+            id: `inv_done_${i}`,
+            requesterId: "op",
+            requesterNodeId: "node_b45",
+            targetAgentId: "agent_1",
+            action: "consult",
+            task: `done ${i}`,
+            createdAt: 2000 + i,
+          },
+        },
+        {
+          kind: "flight.record",
+          flight: {
+            id: `flt_done_${i}`,
+            invocationId: `inv_done_${i}`,
+            requesterId: "op",
+            targetAgentId: "agent_1",
+            state: "completed",
+            startedAt: 2000 + i,
+            completedAt: 3000 + i,
+          },
+        },
+      );
+    }
+    await store.commitEntries(opEntries);
+    expect([...store.openOperatorTasks()].map((inv) => inv.id)).toContain("inv_op_old");
+  });
 });

@@ -1611,113 +1611,147 @@ export class SQLiteControlPlaneStore {
 
   /**
    * Apply a legacy journal aux entry during one-shot migration without ever
-   * downgrading newer or terminal live rows already present in SQLite.
-   * Returns true if a write occurred, false if skipped because live state was newer/present.
+   * downgrading newer or terminal live rows that preexisted before this migration
+   * run, while allowing ordered subsequent journal updates to rows created during
+   * the current migration run.
+   * Returns true if a write occurred, false if skipped because live state was newer/protected.
    */
-  applyMigratedAuxEntry(entry: BrokerJournalEntry): boolean {
+  applyMigratedAuxEntry(entry: BrokerJournalEntry, migratedKeys: Set<string> = new Set()): boolean {
     const TERMINAL_DISPATCH_STATES = new Set(["completed", "failed", "cancelled", "abandoned"]);
     const TERMINAL_ACTION_STATES = new Set(["completed", "failed", "cancelled"]);
     switch (entry.kind) {
       case "binding.upsert": {
+        const key = `binding:${entry.binding.id}`;
         const existing = queryGet<{ id: string }, [string]>(
           this.db,
           "SELECT id FROM bindings WHERE id = ?1",
           entry.binding.id,
         );
-        if (existing) return false;
+        if (existing && !migratedKeys.has(key)) return false;
         this.upsertBinding(entry.binding);
+        migratedKeys.add(key);
         return true;
       }
       case "collaboration.record": {
+        const key = `collab_record:${entry.record.id}`;
         const existing = queryGet<{ updated_at: number }, [string]>(
           this.db,
           "SELECT updated_at FROM collaboration_records WHERE id = ?1",
           entry.record.id,
         );
-        if (existing && existing.updated_at >= entry.record.updatedAt) return false;
+        if (existing) {
+          const isMigratedInRun = migratedKeys.has(key);
+          if (!isMigratedInRun && existing.updated_at >= entry.record.updatedAt) return false;
+          if (isMigratedInRun && existing.updated_at > entry.record.updatedAt) return false;
+        }
         this.recordCollaborationRecord(entry.record);
+        migratedKeys.add(key);
         return true;
       }
       case "collaboration.event.record": {
+        const key = `collab_event:${entry.event.id}`;
         const existing = queryGet<{ id: string }, [string]>(
           this.db,
           "SELECT id FROM collaboration_events WHERE id = ?1",
           entry.event.id,
         );
-        if (existing) return false;
+        if (existing && !migratedKeys.has(key)) return false;
         this.recordCollaborationEvent(entry.event);
+        migratedKeys.add(key);
         return true;
       }
       case "delivery.attempt.record": {
+        const key = `delivery_attempt:${entry.attempt.id}`;
         const existing = queryGet<{ id: string }, [string]>(
           this.db,
           "SELECT id FROM delivery_attempts WHERE id = ?1",
           entry.attempt.id,
         );
-        if (existing) return false;
+        if (existing && !migratedKeys.has(key)) return false;
         this.recordDeliveryAttempt(entry.attempt);
+        migratedKeys.add(key);
         return true;
       }
       case "durable.action.record": {
+        const key = `durable_action:${entry.action.id}`;
         const existing = queryGet<{ state: string; updated_at: number }, [string]>(
           this.db,
           "SELECT state, updated_at FROM durable_actions WHERE id = ?1",
           entry.action.id,
         );
         if (existing) {
+          const isMigratedInRun = migratedKeys.has(key);
           if (TERMINAL_ACTION_STATES.has(existing.state) && !TERMINAL_ACTION_STATES.has(entry.action.state)) {
             return false;
           }
-          if (existing.updated_at >= entry.action.updatedAt) return false;
+          if (!isMigratedInRun && existing.updated_at >= entry.action.updatedAt) return false;
+          if (isMigratedInRun && existing.updated_at > entry.action.updatedAt) return false;
         }
         this.recordDurableAction(entry.action);
+        migratedKeys.add(key);
         return true;
       }
       case "durable.action.heartbeat": {
-        const existing = queryGet<{ state: string; lease_generation: number }, [string]>(
+        const key = `durable_action:${entry.input.actionId}`;
+        const existing = queryGet<
+          { state: string; lease_generation: number; updated_at: number; lease_expires_at: number | null },
+          [string]
+        >(
           this.db,
-          "SELECT state, lease_generation FROM durable_actions WHERE id = ?1",
+          "SELECT state, lease_generation, updated_at, lease_expires_at FROM durable_actions WHERE id = ?1",
           entry.input.actionId,
         );
-        if (existing && (TERMINAL_ACTION_STATES.has(existing.state) || existing.lease_generation > entry.input.generation)) {
-          return false;
-        }
-        this.heartbeatDurableAction(entry.input);
-        return true;
+        if (!existing) return false;
+        const incomingExpiresAt = entry.input.heartbeatAt + entry.input.leaseMs;
+        if (TERMINAL_ACTION_STATES.has(existing.state)) return false;
+        if (existing.lease_generation > entry.input.generation) return false;
+        const isMigratedInRun = migratedKeys.has(key);
+        if (existing.updated_at > entry.input.heartbeatAt) return false;
+        if (!isMigratedInRun && existing.updated_at === entry.input.heartbeatAt) return false;
+        if (existing.lease_expires_at !== null && existing.lease_expires_at > incomingExpiresAt) return false;
+        if (!isMigratedInRun && existing.lease_expires_at !== null && existing.lease_expires_at >= incomingExpiresAt) return false;
+        return this.heartbeatDurableAction(entry.input) !== null;
       }
       case "durable.attempt.record": {
+        const key = `durable_attempt:${entry.attempt.id}`;
         const existing = queryGet<{ id: string }, [string]>(
           this.db,
           "SELECT id FROM durable_attempts WHERE id = ?1",
           entry.attempt.id,
         );
-        if (existing) return false;
+        if (existing && !migratedKeys.has(key)) return false;
         this.recordDurableAttempt(entry.attempt);
+        migratedKeys.add(key);
         return true;
       }
       case "durable.checkpoint.record": {
+        const key = `durable_checkpoint:${entry.checkpoint.actionId}\u0000${entry.checkpoint.name}`;
         const existing = queryGet<{ name: string }, [string, string]>(
           this.db,
           "SELECT name FROM durable_checkpoints WHERE action_id = ?1 AND name = ?2",
           entry.checkpoint.actionId,
           entry.checkpoint.name,
         );
-        if (existing) return false;
+        if (existing && !migratedKeys.has(key)) return false;
         this.commitDurableCheckpoint(entry.checkpoint);
+        migratedKeys.add(key);
         return true;
       }
       case "durable.signal.record": {
+        const key = `durable_signal:${entry.signal.actionId}\u0000${entry.signal.name}`;
         const existing = queryGet<{ name: string }, [string, string]>(
           this.db,
           "SELECT name FROM durable_signals WHERE action_id = ?1 AND name = ?2",
           entry.signal.actionId,
           entry.signal.name,
         );
-        if (existing) return false;
+        if (existing && !migratedKeys.has(key)) return false;
         this.emitDurableSignal(entry.signal);
+        migratedKeys.add(key);
         return true;
       }
       case "invocation.dispatch_job.record": {
+        const key = `dispatch_job:${entry.job.id}`;
         const existing = queryGet<{ status: string; updated_at: number }, [string]>(
           this.db,
           "SELECT status, updated_at FROM invocation_dispatch_jobs WHERE id = ?1",
@@ -1725,22 +1759,27 @@ export class SQLiteControlPlaneStore {
         );
         const incomingUpdatedAt = entry.job.updatedAt ?? entry.job.createdAt ?? 0;
         if (existing) {
+          const isMigratedInRun = migratedKeys.has(key);
           if (TERMINAL_DISPATCH_STATES.has(existing.status) && !TERMINAL_DISPATCH_STATES.has(entry.job.state)) {
             return false;
           }
-          if (existing.updated_at >= incomingUpdatedAt) return false;
+          if (!isMigratedInRun && existing.updated_at >= incomingUpdatedAt) return false;
+          if (isMigratedInRun && existing.updated_at > incomingUpdatedAt) return false;
         }
         this.upsertInvocationDispatchJob(entry.job);
+        migratedKeys.add(key);
         return true;
       }
       case "scout.dispatch.record": {
+        const key = `scout_dispatch:${entry.dispatch.id}`;
         const existing = queryGet<{ id: string }, [string]>(
           this.db,
           "SELECT id FROM scout_dispatches WHERE id = ?1",
           entry.dispatch.id,
         );
-        if (existing) return false;
+        if (existing && !migratedKeys.has(key)) return false;
         this.recordScoutDispatch(entry.dispatch);
+        migratedKeys.add(key);
         return true;
       }
       default:
@@ -5135,8 +5174,8 @@ export class SQLiteControlPlaneStore {
     const leaseExpiresAt = input.heartbeatAt + input.leaseMs;
     const result = this.db.query(
       `UPDATE durable_actions
-       SET lease_expires_at = ?4,
-           updated_at = ?5
+       SET lease_expires_at = MAX(COALESCE(lease_expires_at, 0), ?4),
+           updated_at = MAX(updated_at, ?5)
        WHERE id = ?1
          AND lease_owner = ?2
          AND lease_generation = ?3
