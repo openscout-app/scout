@@ -29,6 +29,7 @@
     "check": "bun run sync-exec:fence && bun run check:core && bun run check:types",
     "bench:scout-query": "bun ./scripts/scout-query-benchmark.ts",
     "bench:athena": "bun packages/runtime/src/harness-adapter/athena/bench-cli.ts",
+    "eval:harness-discovery": "bun packages/cli/src/evals/harness-discovery/runner.ts",
     "gate:spine": "bun ./scripts/gate-spine.ts",
     "spine:replay": "bun ./packages/runtime/src/spine/replay-cli.ts",
     "check:types": "bun run --cwd packages/protocol check && bun run --cwd packages/client check && bun run --cwd packages/agent-sessions check && bun run --cwd packages/runtime check && bun run --cwd packages/session-trace check && bun run --cwd packages/pairing check && bun run --cwd packages/cli check && bun run --cwd packages/mesh-extension check",
