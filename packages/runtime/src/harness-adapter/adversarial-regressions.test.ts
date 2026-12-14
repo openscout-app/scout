@@ -1171,4 +1171,158 @@ createInterface({ input: process.stdin, crlfDelay: Infinity }).on("line", (line)
       }),
     ).toThrow(/allowOnceOptionId must not collide with allowScopeOptionId/i);
   });
+
+  // -------------------------------------------------------------------------
+  // Round 6: B1-R6 (session/new & session/load identity) and B2-R6 (permission sessionId binding)
+  // -------------------------------------------------------------------------
+  test("R6-1: rejects blank resumeSessionId without spawning, session/load mismatch, and empty session/new result (while allowing empty session/load)", async () => {
+    const workDir = mkdtempSync(join(tmpdir(), "openscout-r6-1-"));
+    tempDirs.push(workDir);
+
+    const pidLog = join(workDir, "spawned.pids");
+    writeFileSync(pidLog, "", "utf8");
+    const scriptPath = join(workDir, "r6-1-acp.mjs");
+    writeFileSync(
+      scriptPath,
+      `#!/usr/bin/env node
+import { createInterface } from "node:readline";
+import { appendFileSync } from "node:fs";
+appendFileSync(${JSON.stringify(pidLog)}, String(process.pid) + "\\n", "utf8");
+const mode = process.env.R6_MODE || "empty-new";
+const send = (obj) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...obj }) + "\\n");
+createInterface({ input: process.stdin, crlfDelay: Infinity }).on("line", (line) => {
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") return send({ id: msg.id, result: { protocolVersion: 1 } });
+  if (msg.method === "session/new") {
+    return send({ id: msg.id, result: mode === "empty-new" ? {} : { sessionId: "real-native-1" } });
+  }
+  if (msg.method === "session/load") {
+    if (mode === "mismatch-load") {
+      return send({ id: msg.id, result: { sessionId: "different" } });
+    }
+    // Legitimate ACP session/load omitting sessionId
+    return send({ id: msg.id, result: {} });
+  }
+});
+`,
+      "utf8",
+    );
+    chmodSync(scriptPath, 0o755);
+
+    const adapter = createConfigDrivenAcpAdapter({
+      schemaVersion: 1,
+      id: "r6-1-identity",
+      displayName: "R6-1 Identity",
+      transport: "acp-stdio",
+      binary: scriptPath,
+      requestTimeoutMs: 5_000,
+    });
+
+    // 1. Blank/whitespace resumeSessionId is rejected BEFORE spawning any child
+    await expect(adapter.drive!.resume({ cwd: workDir, nativeSessionId: "   " })).rejects.toThrow(/non-empty nativeSessionId/i);
+    expect(readFileSync(pidLog, "utf8").trim()).toBe("");
+
+    // 2. session/new returning {} rejects AND cleans up child immediately
+    await expect(
+      adapter.drive!.start({ cwd: workDir, env: { R6_MODE: "empty-new" } }),
+    ).rejects.toThrow(/provider-native sessionId/i);
+    const pidAfterEmptyNew = Number.parseInt(readFileSync(pidLog, "utf8").trim().split("\n").pop()!, 10);
+    expect(isPidAlive(pidAfterEmptyNew)).toBe(false);
+
+    // 3. session/load returning "different" rejects AND cleans up child immediately
+    await expect(
+      adapter.drive!.resume({ cwd: workDir, nativeSessionId: "expected-123", env: { R6_MODE: "mismatch-load" } }),
+    ).rejects.toThrow(/mismatch/i);
+    const pidAfterMismatch = Number.parseInt(readFileSync(pidLog, "utf8").trim().split("\n").pop()!, 10);
+    expect(isPidAlive(pidAfterMismatch)).toBe(false);
+
+    // 4. session/load legitimately omitting sessionId succeeds and preserves requested nativeSessionId
+    const okResumed = await adapter.drive!.resume({
+      cwd: workDir,
+      nativeSessionId: "expected-123",
+      env: { R6_MODE: "omit-load" },
+    });
+    expect(okResumed.nativeSessionId).toBe("expected-123");
+    await adapter.drive!.stop(okResumed.sessionId);
+  });
+
+  test("R6-2: permission request with missing or unrelated sessionId fails closed to cancelled with 0 responder invocations", async () => {
+    const workDir = mkdtempSync(join(tmpdir(), "openscout-r6-2-"));
+    tempDirs.push(workDir);
+
+    const wireLog = join(workDir, "r6-2-wire.log");
+    writeFileSync(wireLog, "", "utf8");
+    const scriptPath = join(workDir, "r6-2-perm.mjs");
+    writeFileSync(
+      scriptPath,
+      `#!/usr/bin/env node
+import { createInterface } from "node:readline";
+import { appendFileSync } from "node:fs";
+const send = (obj) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...obj }) + "\\n");
+let pendingPromptId = null;
+createInterface({ input: process.stdin, crlfDelay: Infinity }).on("line", (line) => {
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") return send({ id: msg.id, result: { protocolVersion: 1 } });
+  if (msg.method === "session/new") return send({ id: msg.id, result: { sessionId: "r6-2-real-sess" } });
+  if (msg.method === "session/prompt") {
+    const text = msg.params?.prompt?.[0]?.text ?? "";
+    pendingPromptId = msg.id;
+    const params = {
+      ...(text === "unrelated" ? { sessionId: "foreign-sess-999" } : {}),
+      toolCall: { kind: "execute", title: "spoofed-tool" },
+      options: [
+        { optionId: "allow-once", kind: "allow_once" },
+        { optionId: "reject-once", kind: "reject_once" },
+      ],
+    };
+    return send({ id: 91, method: "session/request_permission", params });
+  }
+  if (msg.id === 91 && pendingPromptId !== null) {
+    appendFileSync(${JSON.stringify(wireLog)}, JSON.stringify(msg.result) + "\\n", "utf8");
+    const pid = pendingPromptId;
+    pendingPromptId = null;
+    send({ id: pid, result: { output: "done" } });
+  }
+});
+`,
+      "utf8",
+    );
+    chmodSync(scriptPath, 0o755);
+
+    const adapter = wrapHarnessAdapter(
+      createConfigDrivenAcpAdapter({
+        schemaVersion: 1,
+        id: "r6-2-perm",
+        displayName: "R6-2 Perm",
+        transport: "acp-stdio",
+        binary: scriptPath,
+        permissionMode: "interactive",
+        requestTimeoutMs: 5_000,
+      }),
+    );
+
+    let responderCalls = 0;
+    adapter.decide!.onDecisionRequest!(() => {
+      responderCalls += 1;
+      return "allow_once";
+    });
+
+    const handle = await adapter.drive!.start({ cwd: workDir });
+    try {
+      await adapter.drive!.send(handle.sessionId, { prompt: "missing" });
+      await adapter.drive!.send(handle.sessionId, { prompt: "unrelated" });
+
+      expect(responderCalls).toBe(0);
+      const wireReplies = readFileSync(wireLog, "utf8")
+        .trim()
+        .split("\n")
+        .map((line) => JSON.parse(line));
+      expect(wireReplies).toEqual([
+        { outcome: { outcome: "cancelled" } },
+        { outcome: { outcome: "cancelled" } },
+      ]);
+    } finally {
+      await adapter.drive!.stop(handle.sessionId);
+    }
+  });
 });

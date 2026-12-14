@@ -756,10 +756,23 @@ export function createConfigDrivenAcpAdapter(rawManifest: unknown): HarnessAdapt
   async function handleIncomingRequest(session: ActiveAcpSession, msg: JsonRpcMessage): Promise<void> {
     if (msg.method === "session/request_permission") {
       const params = asRecord(msg.params);
+      const incomingSessionId = typeof params.sessionId === "string" ? params.sessionId : "";
+      if (!incomingSessionId || !session.nativeSessionId || incomingSessionId !== session.nativeSessionId) {
+        // Strictly bind permission requests to this session's nativeSessionId;
+        // fail closed to cancelled without invoking any DecisionResponder.
+        if (msg.id !== undefined && !session.closed) {
+          try {
+            sendJsonRpc(session, { id: msg.id, result: createCancelledDecisionPayload().payload });
+          } catch {
+            // session may have closed
+          }
+        }
+        return;
+      }
       const nativePrompt = {
         ...params,
         id: msg.id,
-        sessionId: (typeof params.sessionId === "string" && params.sessionId) || session.nativeSessionId,
+        sessionId: incomingSessionId,
       };
       const request = decidePort.translatePrompt(nativePrompt);
       // Invariant: NEVER auto-approve. In safe_reject mode or when no responder
@@ -1011,7 +1024,7 @@ export function createConfigDrivenAcpAdapter(rawManifest: unknown): HarnessAdapt
         clientInfo: { name: "openscout", version: "1.0.0" },
       });
 
-      if (resumeNativeSessionId) {
+      if (resumeNativeSessionId !== undefined) {
         const loaded = asRecord(
           await callRpc(createdSession, "session/load", {
             sessionId: resumeNativeSessionId,
@@ -1019,9 +1032,13 @@ export function createConfigDrivenAcpAdapter(rawManifest: unknown): HarnessAdapt
             mcpServers: [],
           }),
         );
-        createdSession.nativeSessionId =
-          (typeof loaded.sessionId === "string" && loaded.sessionId)
-          || resumeNativeSessionId;
+        const loadedId = typeof loaded.sessionId === "string" ? loaded.sessionId.trim() : "";
+        if (loadedId.length > 0 && loadedId !== resumeNativeSessionId) {
+          throw new Error(
+            `ACP session/load mismatch for harness "${manifest.id}": requested "${resumeNativeSessionId}", received "${loadedId}"`,
+          );
+        }
+        createdSession.nativeSessionId = resumeNativeSessionId;
       } else {
         const created = asRecord(
           await callRpc(createdSession, "session/new", {
@@ -1030,9 +1047,13 @@ export function createConfigDrivenAcpAdapter(rawManifest: unknown): HarnessAdapt
             ...(model ? { model } : {}),
           }),
         );
-        createdSession.nativeSessionId =
-          (typeof created.sessionId === "string" && created.sessionId)
-          || sessionId;
+        const createdId = typeof created.sessionId === "string" ? created.sessionId.trim() : "";
+        if (!createdId) {
+          throw new Error(
+            `ACP session/new for harness "${manifest.id}" did not return a provider-native sessionId`,
+          );
+        }
+        createdSession.nativeSessionId = createdId;
       }
 
       sessions.set(sessionId, createdSession);
@@ -1067,13 +1088,17 @@ export function createConfigDrivenAcpAdapter(rawManifest: unknown): HarnessAdapt
           },
 
           async resume(input: DriveResumeInput): Promise<DriveSessionHandle> {
+            const requestedNativeId = typeof input.nativeSessionId === "string" ? input.nativeSessionId.trim() : "";
+            if (!requestedNativeId) {
+              throw new Error(`ACP resume for harness "${manifest.id}" requires a non-empty nativeSessionId`);
+            }
             localSessionCounter += 1;
             const sessionId = input.sessionId?.trim() || `${manifest.id}-session-${localSessionCounter}`;
             const session = await spawnAcpSession(
               input.cwd,
               sessionId,
               input.env,
-              input.nativeSessionId,
+              requestedNativeId,
               input.model,
             );
             return {
