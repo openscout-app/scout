@@ -591,6 +591,46 @@ describe("SpineSyncEngine 3-step loop & resync recovery", () => {
         await resyncHeadEngine.stop();
       }
     }
+
+    // 8. B12: contradictory Wave 1 composite SSE body (storeId:"store-1", storeEpoch:2 OR storeId:"other", storeEpoch:1) leaves sync state untouched.
+    for (const badFrame of [
+      'id: store-1:1:9\ndata: {"seq":9,"storeId":"store-1","storeEpoch":2,"coll":"messages","id":"poison","op":"upsert","record":{"id":"poison","seq":9,"rev":1}}\n\n',
+      'id: store-1:1:9\ndata: {"seq":9,"storeId":"other","storeEpoch":1,"coll":"messages","id":"poison","op":"upsert","record":{"id":"poison","seq":9,"rev":1}}\n\n',
+    ]) {
+      let errResolve!: (e: Error) => void;
+      const errPromise = new Promise<Error>((r) => { errResolve = r; });
+      const b12Client = createSpineClient({
+        baseUrl: "http://localhost",
+        fetch: async (url) => {
+          const path = new URL(url).pathname;
+          if (path === "/v1/messages") {
+            return new Response(JSON.stringify({ items: [{ id: "seed-1", seq: 5, rev: 1, body: "intact" }], hasMore: false }), {
+              status: 200,
+              headers: { "content-type": "application/json", "Scout-Seq": "5", "Scout-Store": "store-1:1" },
+            });
+          }
+          return new Response(new TextEncoder().encode(badFrame), {
+            status: 200,
+            headers: { "content-type": "text/event-stream", "Scout-Seq": "9", "Scout-Store": "store-1:1" },
+          });
+        },
+      });
+      const b12Engine = createSyncEngine({
+        client: b12Client,
+        mounted: [{ collection: "messages" }],
+        onError: (e) => { errResolve(e); },
+      });
+      try {
+        await b12Engine.start();
+        await errPromise;
+        expect(b12Engine.storeEpoch).toBe("store-1:1");
+        expect(b12Engine.seq).toBe(5);
+        expect(b12Engine.store.get<{ body: string }>("messages", "seed-1")?.body).toBe("intact");
+        expect(b12Engine.store.get("messages", "poison")).toBeUndefined();
+      } finally {
+        await b12Engine.stop();
+      }
+    }
   });
 
   test("B4: stop() during bootstrap blocks post-stop publication, concurrent start() is idempotent, and restart across epoch replaces state", async () => {

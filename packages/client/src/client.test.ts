@@ -586,15 +586,27 @@ describe("@openscout/client transport & six wire shapes", () => {
       expect(retries).toBe(0);
     }
 
-    // B12: contradictory SSE id vs JSON body seq or storeEpoch rejects without yielding or retrying.
-    for (const contradictorySse of [
-      'id: ep:6\ndata: {"seq":9,"storeEpoch":"ep","coll":"messages","id":"m1","op":"upsert","record":{"id":"m1"}}\n\n',
-      'id: ep:9\ndata: {"seq":9,"storeEpoch":"other","coll":"messages","id":"m1","op":"upsert","record":{"id":"m1"}}\n\n',
-    ]) {
+    // B12: contradictory SSE id vs JSON body seq, storeEpoch, or Wave 1 composite storeId+storeEpoch rejects without yielding or retrying.
+    const mkWave1SseClient = (sse: string) =>
+      createSpineClient({
+        baseUrl: "http://localhost",
+        fetch: async () =>
+          new Response(new TextEncoder().encode(sse), {
+            status: 200,
+            headers: { "content-type": "text/event-stream", "Scout-Seq": "9", "Scout-Store": "store-1:1" },
+          }),
+      });
+
+    for (const [clientFactory, contradictorySse] of [
+      [mkSseClient, 'id: ep:6\ndata: {"seq":9,"storeEpoch":"ep","coll":"messages","id":"m1","op":"upsert","record":{"id":"m1"}}\n\n'],
+      [mkSseClient, 'id: ep:9\ndata: {"seq":9,"storeEpoch":"other","coll":"messages","id":"m1","op":"upsert","record":{"id":"m1"}}\n\n'],
+      [mkWave1SseClient, 'id: store-1:1:9\ndata: {"seq":9,"storeId":"store-1","storeEpoch":2,"coll":"messages","id":"m1","op":"upsert","record":{"id":"m1"}}\n\n'],
+      [mkWave1SseClient, 'id: store-1:1:9\ndata: {"seq":9,"storeId":"other","storeEpoch":1,"coll":"messages","id":"m1","op":"upsert","record":{"id":"m1"}}\n\n'],
+    ] as const) {
       let retries = 0;
       const yielded: SpineChangeEvent[] = [];
       await expect((async () => {
-        for await (const ev of mkSseClient(contradictorySse).streamChanges({
+        for await (const ev of clientFactory(contradictorySse).streamChanges({
           after: 0,
           onReconnect: () => { retries += 1; },
         })) {
@@ -604,6 +616,19 @@ describe("@openscout/client transport & six wire shapes", () => {
       expect(retries).toBe(0);
       expect(yielded).toHaveLength(0);
     }
+
+    // Matching Wave 1 composite storeId + numeric storeEpoch succeeds cleanly.
+    const acW1 = new AbortController();
+    const w1Events: SpineChangeEvent[] = [];
+    for await (const ev of mkWave1SseClient(
+      'id: store-1:1:9\ndata: {"seq":9,"storeId":"store-1","storeEpoch":1,"coll":"messages","id":"m1","op":"upsert","record":{"id":"m1"}}\n\n',
+    ).streamChanges({ after: 0, storeEpoch: "store-1:1", signal: acW1.signal, reconnect: false })) {
+      w1Events.push(ev);
+      acW1.abort();
+    }
+    expect(w1Events).toHaveLength(1);
+    expect(w1Events[0]!.storeEpoch).toBe("store-1:1");
+    expect(w1Events[0]!.seq).toBe(9);
 
     // Valid top-level seq with `"seq": 1.5` inside nested record string body must NOT false-positive.
     const ac = new AbortController();

@@ -120,6 +120,63 @@ function assertSafeRawJsonSeq(raw: string, meta: SpineMeta): void {
 export const formatEventId = (storeEpoch: string | undefined, seq: number): string =>
   storeEpoch ? `${storeEpoch}:${seq}` : String(seq);
 
+function resolveStoreProvenance(
+  raw: Record<string, unknown>,
+  expectedStore: string | null | undefined,
+  meta: SpineMeta | undefined,
+  label: string,
+): { storeId: string; storeEpoch: string } {
+  const expected = expectedStore?.trim() || "";
+  const bodyStoreId = typeof raw.storeId === "string" ? raw.storeId.trim() : "";
+  let bodyStoreEpoch = "";
+  const numericEpoch = typeof raw.storeEpoch === "number";
+  if (typeof raw.storeEpoch === "string") {
+    bodyStoreEpoch = raw.storeEpoch.trim();
+  } else if (numericEpoch) {
+    if (!Number.isSafeInteger(raw.storeEpoch as number) || (raw.storeEpoch as number) < 0) {
+      throw new SpineTransportError(`Invalid spine ${label} storeEpoch: ${String(raw.storeEpoch)}`, { meta, retryable: false });
+    }
+    bodyStoreEpoch = String(raw.storeEpoch);
+  } else if (raw.storeEpoch !== undefined && raw.storeEpoch !== null) {
+    throw new SpineTransportError(`Invalid spine ${label} storeEpoch type`, { meta, retryable: false });
+  }
+
+  let storeEpoch: string;
+  if (bodyStoreId && bodyStoreEpoch) {
+    const composite = `${bodyStoreId}:${bodyStoreEpoch}`;
+    if (expected) {
+      if (expected === composite) storeEpoch = composite;
+      else if (!numericEpoch && bodyStoreId === bodyStoreEpoch && expected === bodyStoreEpoch) storeEpoch = bodyStoreEpoch;
+      else {
+        throw new SpineTransportError(
+          `Contradictory ${label} store metadata: expected ${expected}, storeId ${bodyStoreId}, storeEpoch ${bodyStoreEpoch}`,
+          { meta, retryable: false },
+        );
+      }
+    } else if (numericEpoch) {
+      storeEpoch = composite;
+    } else if (bodyStoreId === bodyStoreEpoch) {
+      storeEpoch = bodyStoreEpoch;
+    } else {
+      throw new SpineTransportError(`Contradictory ${label} storeId (${bodyStoreId}) and storeEpoch (${bodyStoreEpoch})`, { meta, retryable: false });
+    }
+  } else if (bodyStoreEpoch || bodyStoreId) {
+    const declared = bodyStoreEpoch || bodyStoreId;
+    if (expected) {
+      const ok = numericEpoch ? (expected === declared || expected.endsWith(`:${declared}`)) : expected === declared;
+      if (!ok) {
+        throw new SpineTransportError(`Contradictory ${label} storeEpoch: expected ${expected} !== body ${declared}`, { meta, retryable: false });
+      }
+      storeEpoch = expected;
+    } else {
+      storeEpoch = declared;
+    }
+  } else {
+    storeEpoch = expected;
+  }
+  return { storeId: bodyStoreId || storeEpoch, storeEpoch };
+}
+
 function normalizeChangeEvent<T>(
   raw: Record<string, unknown>, fallbackStore: string, parsedId?: { storeEpoch?: string; seq?: number }, meta?: SpineMeta,
 ): SpineChangeEvent<T> {
@@ -137,11 +194,7 @@ function normalizeChangeEvent<T>(
   if (parsedId?.seq !== undefined && raw.seq !== undefined && parsedId.seq !== seq) {
     throw new SpineTransportError(`Contradictory SSE id seq (${parsedId.seq}) and body seq (${seq})`, { meta, retryable: false });
   }
-  const bodyEpoch = typeof raw.storeEpoch === "string" && raw.storeEpoch.trim().length > 0 ? raw.storeEpoch.trim() : undefined;
-  if (parsedId?.storeEpoch && bodyEpoch && parsedId.storeEpoch !== bodyEpoch) {
-    throw new SpineTransportError(`Contradictory SSE id storeEpoch (${parsedId.storeEpoch}) and body storeEpoch (${bodyEpoch})`, { meta, retryable: false });
-  }
-  const storeEpoch = bodyEpoch || parsedId?.storeEpoch || fallbackStore;
+  const { storeEpoch } = resolveStoreProvenance(raw, parsedId?.storeEpoch || fallbackStore, meta, "change event");
   const op: SpineChangeOp = raw.op === "delete" || raw.op === "remove" || raw.op === "tombstone"
     ? "delete" : raw.op === "invalidate" ? "invalidate" : "upsert";
   const refOnly = Boolean(raw.refOnly);
@@ -252,50 +305,7 @@ export class SpineClient {
     } else {
       throw new SpineTransportError("Spine /v1/head response is missing a valid seq", { meta, retryable: false });
     }
-    const bodyStoreId = typeof data.storeId === "string" ? data.storeId.trim() : "";
-    let bodyStoreEpoch = "";
-    const numericEpoch = typeof data.storeEpoch === "number";
-    if (typeof data.storeEpoch === "string") {
-      bodyStoreEpoch = data.storeEpoch.trim();
-    } else if (numericEpoch) {
-      if (!Number.isSafeInteger(data.storeEpoch as number) || (data.storeEpoch as number) < 0) {
-        throw new SpineTransportError(`Invalid spine /v1/head storeEpoch: ${String(data.storeEpoch)}`, { meta, retryable: false });
-      }
-      bodyStoreEpoch = String(data.storeEpoch);
-    }
-
-    let storeEpoch: string;
-    if (bodyStoreId && bodyStoreEpoch) {
-      const composite = `${bodyStoreId}:${bodyStoreEpoch}`;
-      if (meta.store) {
-        if (meta.store === composite) {
-          storeEpoch = composite;
-        } else if (!numericEpoch && bodyStoreId === bodyStoreEpoch && meta.store === bodyStoreEpoch) {
-          storeEpoch = bodyStoreEpoch;
-        } else {
-          throw new SpineTransportError(
-            `Contradictory /v1/head store metadata: header ${meta.store}, storeId ${bodyStoreId}, storeEpoch ${bodyStoreEpoch}`,
-            { meta, retryable: false },
-          );
-        }
-      } else if (numericEpoch) {
-        storeEpoch = composite;
-      } else if (bodyStoreId === bodyStoreEpoch) {
-        storeEpoch = bodyStoreEpoch;
-      } else {
-        throw new SpineTransportError(
-          `Contradictory /v1/head storeId (${bodyStoreId}) and storeEpoch (${bodyStoreEpoch})`,
-          { meta, retryable: false },
-        );
-      }
-    } else {
-      const declared = bodyStoreEpoch || bodyStoreId;
-      if (declared && meta.store && meta.store !== declared) {
-        throw new SpineTransportError(`Contradictory /v1/head storeEpoch: header ${meta.store} !== body ${declared}`, { meta, retryable: false });
-      }
-      storeEpoch = meta.store ?? declared;
-    }
-    const storeId = bodyStoreId || storeEpoch;
+    const { storeId, storeEpoch } = resolveStoreProvenance(data, meta.store, meta, "/v1/head");
     const head: SpineHead = {
       nodeId: String(data.nodeId ?? ""), storeId, storeEpoch, seq,
       minSeq: typeof data.minSeq === "number" && Number.isSafeInteger(data.minSeq) && data.minSeq >= 0 ? data.minSeq : 0,
