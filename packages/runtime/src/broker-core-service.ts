@@ -11,7 +11,6 @@ import type {
   AgentDefinition,
   CollaborationRecord,
   ConversationDefinition,
-  ConversationProjectionSnapshot,
   ControlCommand,
   DeliveryAttempt,
   DeliveryIntent,
@@ -77,7 +76,6 @@ type BrokerCoreProjection = {
     actorId?: string;
     conversationId?: string;
   }) => Promise<ActivityItem[]>;
-  conversationSnapshot?: (limit?: number) => Promise<ConversationProjectionSnapshot | null>;
 };
 
 type BrokerCoreJournal = {
@@ -880,7 +878,6 @@ export function createBrokerCoreService(
   const postConversationMessage = deps.postConversationMessage;
   const readCapabilities = deps.readCapabilities;
   const readRuntimeCatalog = deps.readRuntimeCatalog;
-  const readConversationProjection = deps.projection.conversationSnapshot;
   const withSnapshot:NonNullable<ActiveScoutBrokerService['withSnapshot']>=async(query,consume,options)=>{
     if(query.scope==='agents')return consume(createRuntimeRegistrySnapshot({agents:currentLocalAgentRecords(deps.runtime.peek().agents,deps.nodeId)}));
     if(query.scope==='identity')return consume(queryRuntimeIdentitySnapshot(deps.runtime.peek()));
@@ -953,12 +950,6 @@ export function createBrokerCoreService(
       const conversations = deps.runtime.peek().conversations;
       return Object.hasOwn(conversations, id) ? conversations[id]! : null;
     },
-    ...(readConversationProjection
-      ? {
-          readConversationProjection: async (query) =>
-            await readConversationProjection.call(deps.projection, query.limit),
-        }
-      : {}),
     ...(readRuntimeCatalog
       ? { readRuntimeCatalog: async (query) => await readRuntimeCatalog(query) }
       : {}),

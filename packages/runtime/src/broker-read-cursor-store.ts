@@ -7,7 +7,7 @@ import type {
   MessageRecord,
 } from "@openscout/protocol";
 
-import type { BrokerJournalEntry } from "./broker-journal.js";
+import type { BrokerJournalEntry } from "./broker-mutations.js";
 import type { DeliveryStatusUpdateInput } from "./broker-delivery-store.js";
 
 type DurableStore = {

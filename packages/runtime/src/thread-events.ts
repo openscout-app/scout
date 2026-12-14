@@ -12,7 +12,16 @@ import type {
   ThreadWatchRenewResponse,
 } from "@openscout/protocol";
 
-import type { RecoverableSQLiteProjection } from "./sqlite-projection.js";
+export type ThreadEventProjectionStore = {
+  oldestThreadSeq(conversationId: string): Promise<number>;
+  latestThreadSeq(conversationId: string): Promise<number>;
+  listThreadEvents(options: {
+    conversationId: string;
+    afterSeq?: number;
+    limit?: number;
+  }): Promise<ThreadEventEnvelope[]>;
+  getThreadSnapshot(conversationId: string): Promise<ThreadSnapshot | null>;
+};
 
 type ConversationLookup = {
   conversation(conversationId: string): ConversationDefinition | undefined;
@@ -55,7 +64,7 @@ export class ThreadEventPlane {
     private readonly options: {
       nodeId: string;
       runtime: ConversationLookup;
-      projection: Pick<RecoverableSQLiteProjection, "oldestThreadSeq" | "latestThreadSeq" | "listThreadEvents" | "getThreadSnapshot">;
+      projection: ThreadEventProjectionStore;
       defaultLeaseMs?: number;
       maxLeaseMs?: number;
       maxReplayLimit?: number;

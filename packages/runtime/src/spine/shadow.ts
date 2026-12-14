@@ -11,8 +11,7 @@ import {
   type MessageRecord,
   type NodeDefinition,
 } from "@openscout/protocol";
-import type { BrokerCommittedEntryPublisher } from "../broker-durable-store.js";
-import type { BrokerJournalEntry } from "../broker-journal.js";
+import type { BrokerCommittedEntryPublisher, BrokerJournalEntry } from "../broker-mutations.js";
 import {
   createRuntimeRegistrySnapshot,
   type RuntimeActorIdentity,
@@ -1672,29 +1671,36 @@ export function applyEntriesToLegacyState(
         });
         break;
       }
-      case "history.rotate": {
-        if (entry.evicted) {
-          for (const id of entry.evicted.messageIds) {
+      default: {
+        const legacy = entry as unknown as {
+          kind?: string;
+          evicted?: {
+            messageIds?: string[];
+            invocationIds?: string[];
+            flightIds?: string[];
+            deliveryIds?: string[];
+          };
+        };
+        if (legacy.kind === "history.rotate" && legacy.evicted) {
+          for (const id of legacy.evicted.messageIds ?? []) {
             delete state.snapshot.messages[id];
             state.evictedIds?.message.add(id);
           }
-          for (const id of entry.evicted.invocationIds) {
+          for (const id of legacy.evicted.invocationIds ?? []) {
             delete state.snapshot.invocations[id];
             state.evictedIds?.invocation.add(id);
           }
-          for (const id of entry.evicted.flightIds) {
+          for (const id of legacy.evicted.flightIds ?? []) {
             delete state.snapshot.flights[id];
             state.evictedIds?.flight.add(id);
           }
-          for (const id of entry.evicted.deliveryIds) {
+          for (const id of legacy.evicted.deliveryIds ?? []) {
             state.deliveries.delete(id);
             state.evictedIds?.delivery.add(id);
           }
         }
         break;
       }
-      default:
-        break;
     }
   }
 }

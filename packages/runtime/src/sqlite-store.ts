@@ -1,8 +1,6 @@
 import { projectFlightRecord } from "@openscout/protocol";
 import { canonicalMessageRecord } from "./message-record-canonical.js";
-import { ControlPlaneHistoryReader, ControlPlaneHistoryStore, type HistoricalPublication, type HistoricalRecordLocation } from "./control-plane-history-store.js";
-import { ControlPlaneHistoryRelocation, ensureHistoryAnchorSchema, type HistoricalTypedReader } from "./control-plane-history-relocation.js";
-import type { HistoryRotationPlan } from "./history-rotation.js";
+import type { BrokerInvocationDispatchJob } from "./broker-dispatch-job.js";
 import { NATIVE_READ_THREAD_MAX_MESSAGE_BYTES } from "./conversation-thread-artifact.js";
 import { createHash } from "node:crypto";
 import { mkdirSync } from "node:fs";
@@ -1571,15 +1569,24 @@ export class SQLiteControlPlaneStore {
   private conversationsApi: ConversationsApi | null = null;
   private closed = false;
   private lastQuotaHistoryPruneAt = 0;
-  private historyReader: ControlPlaneHistoryReader | null = null;
-  private historyRelocation: ControlPlaneHistoryRelocation | null = null;
 
-  constructor(dbPath: string) {
+  constructor(dbPath: string, options?: { auxOnly?: boolean }) {
     mkdirSync(dirname(dbPath), { recursive: true });
     this.db = openControlPlaneSqliteDatabase(dbPath, { create: true });
     configureControlPlaneDatabase(this.db);
     migrateControlPlaneDatabaseSchema(this.db);
-    ensureHistoryAnchorSchema(this.db);
+    if (options?.auxOnly) {
+      this.db.exec("PRAGMA foreign_keys = OFF;");
+    }
+    this.db.exec(
+      `CREATE TABLE IF NOT EXISTS invocation_dispatch_jobs (
+        id TEXT PRIMARY KEY,
+        invocation_id TEXT NOT NULL,
+        status TEXT NOT NULL,
+        updated_at INTEGER NOT NULL,
+        payload_json TEXT NOT NULL
+      );`,
+    );
     this.readDb = openControlPlaneSqliteDatabase(dbPath, { readonly: true });
     this.readDb.exec("PRAGMA busy_timeout = 5000;");
     this.readDb.exec("PRAGMA query_only = ON;");
@@ -1590,52 +1597,15 @@ export class SQLiteControlPlaneStore {
     });
   }
 
-  configureHistory(directory: string): void {
-    this.historyReader?.close();
-    this.historyReader = new ControlPlaneHistoryReader(directory);
-  }
-
-  publishHistoryRotation(plan: HistoryRotationPlan, history: ControlPlaneHistoryStore) {
-    return this.relocation().publish(plan, history);
-  }
-
-  removePublishedHistory(publication: HistoricalPublication | readonly HistoricalPublication[], allowed: HistoryRotationPlan, history: ControlPlaneHistoryStore) {
-    return this.relocation().remove(publication, allowed, history);
-  }
-
-  private relocation(): ControlPlaneHistoryRelocation {
-    if (this.historyRelocation) return this.historyRelocation;
-    const read: HistoricalTypedReader = (kind, ids) => {
-      switch (kind) {
-        case "message": return this.readMessages(ids);
-        case "invocation": return this.readInvocations(ids);
-        case "flight": return this.readFlights(ids);
-        case "delivery": return this.readDeliveries(ids);
-        case "delivery_attempt": return this.readDeliveryAttempts(ids);
-        case "collaboration_event": return this.readCollaborationEvents(ids);
-      }
-    };
-    return this.historyRelocation = new ControlPlaneHistoryRelocation(this.db, read);
-  }
-
-  readArchivedMessage(id: string): MessageRecord | undefined { return this.anchoredRecord<MessageRecord>("message", id); }
-
-  private anchoredRecord<T>(kind: string, id: string): T | undefined {
-    const anchor = this.readDb.query<{ location_json: string }>("SELECT location_json FROM broker_history_anchors WHERE kind=?1 AND id=?2").get(kind, id);
-    if (!anchor) return undefined;
-    if (!this.historyReader) throw new Error("historical reader not configured for archived anchor");
-    return this.historyReader.readLocationIfPresent<T>(JSON.parse(anchor.location_json) as HistoricalRecordLocation);
-  }
-
-  private historicalFallback<T>(kind: string, ids: readonly string[], found: Map<string, T>): Map<string, T> {
-    for (const id of ids) {
-      const anchored = this.anchoredRecord<T>(kind, id);
-      if (anchored !== undefined) { found.set(id, anchored); continue; }
-      if (found.has(id) || !this.historyReader) continue;
-      const historical = this.historyReader.read<T>(kind, id);
-      if (historical !== undefined) found.set(id, historical);
+  /**
+   * Disable cross-table foreign key checks when core entities (nodes, actors,
+   * conversations, messages, invocations, flights, deliveries) live in Spine
+   * (`spine.sqlite`) and this database serves auxiliary operational tables only.
+   */
+  enableAuxMode(): void {
+    if (!this.closed) {
+      this.db.exec("PRAGMA foreign_keys = OFF;");
     }
-    return found;
   }
 
   get isClosed(): boolean {
@@ -2050,7 +2020,6 @@ export class SQLiteControlPlaneStore {
       clearTimeout(this.flushPendingEventsTimer);
       this.flushPendingEventsTimer = null;
     }
-    this.historyReader?.close();
     this.readDb.close?.();
     this.db.close?.();
   }
@@ -2233,7 +2202,7 @@ export class SQLiteControlPlaneStore {
       };
     }
 
-    const messages = queryAll<MessageRow>(this.readDb, "SELECT * FROM messages WHERE NOT EXISTS (SELECT 1 FROM broker_history_anchors h WHERE h.kind='message' AND h.id=messages.id)");
+    const messages = queryAll<MessageRow>(this.readDb, "SELECT * FROM messages");
     const mentionRows = queryAll<MentionRow>(
       this.readDb,
       "SELECT * FROM message_mentions ORDER BY message_id, actor_id",
@@ -2287,7 +2256,7 @@ export class SQLiteControlPlaneStore {
       snapshot.readCursors[`${cursor.conversationId}\u0000${cursor.actorId}`] = cursor;
     }
 
-    const invocations = queryAll<InvocationRow>(this.readDb, "SELECT * FROM invocations WHERE NOT EXISTS (SELECT 1 FROM broker_history_anchors h WHERE h.kind='invocation' AND h.id=invocations.id)");
+    const invocations = queryAll<InvocationRow>(this.readDb, "SELECT * FROM invocations");
     for (const row of invocations) {
       snapshot.invocations[row.id] = invocationRequestFromRow(row);
     }
@@ -2435,12 +2404,6 @@ export class SQLiteControlPlaneStore {
     );
     const hasEarlier = rows.length > limit;
     const page = rows.slice(0, limit).reverse();
-    for (const row of page) {
-      const historical = this.anchoredRecord<MessageRecord>("message", row.id);
-      if (historical) row.body = options.nativePreview
-        ? Buffer.from(historical.body).subarray(0, NATIVE_READ_THREAD_MAX_MESSAGE_BYTES + 4).toString("utf8")
-        : historical.body;
-    }
 
     return {
       projectionId: options.projectionId,
@@ -3002,8 +2965,7 @@ export class SQLiteControlPlaneStore {
          FROM invocations i
         WHERE i.target_agent_id = ?1
           AND COALESCE(i.state, '') NOT IN ${terminal}
-          AND NOT EXISTS (SELECT 1 FROM flights f WHERE f.invocation_id = i.id AND f.state IN ${terminal})
-          AND NOT EXISTS (SELECT 1 FROM broker_history_anchors a WHERE a.kind = 'invocation' AND a.id = i.id)`,
+          AND NOT EXISTS (SELECT 1 FROM flights f WHERE f.invocation_id = i.id AND f.state IN ${terminal})`,
     ];
     let total = 0;
     for (const sql of queries) {
@@ -3682,7 +3644,6 @@ export class SQLiteControlPlaneStore {
         stringify(nextMessage.metadata),
         nextMessage.createdAt,
       );
-      this.db.query("DELETE FROM broker_history_anchors WHERE kind='message' AND id=?1").run(nextMessage.id);
       this.db.query("DELETE FROM message_mentions WHERE message_id = ?1").run(nextMessage.id);
       for (const mention of nextMessage.mentions ?? []) {
         this.db.query(
@@ -3924,7 +3885,6 @@ export class SQLiteControlPlaneStore {
       stringify(invocation.origin ?? { source: "unknown" }),
       stringify(invocation.trace),
     );
-    this.db.query("DELETE FROM broker_history_anchors WHERE kind='invocation' AND id=?1").run(invocation.id);
     this.recordActivityItem(this.projectInvocationActivity({ ...invocation, messageId: messageId ?? undefined }));
   }
 
@@ -3934,8 +3894,6 @@ export class SQLiteControlPlaneStore {
   }
 
   recordFlight(flight: FlightRecord, options: { preserveCurrent?: boolean } = {}): ThreadEventEnvelope[] {
-    const archivedInvocation = this.anchoredRecord<InvocationRequest>("invocation", flight.invocationId);
-    if (archivedInvocation) this.recordInvocation(archivedInvocation);
     let recorded = flight;
     // One transaction so the flight row and the invocation shadow can never
     // durably diverge — a crash between the two writes would otherwise leave
@@ -4073,6 +4031,143 @@ export class SQLiteControlPlaneStore {
       dispatch.dispatchedAt,
       JSON.stringify(dispatch),
     );
+  }
+
+  listScoutDispatches(options: { limit?: number; askedLabel?: string; invocationId?: string } = {}): ScoutDispatchRecord[] {
+    const limit = Math.max(1, Math.min(500, Math.floor(options.limit ?? 100)));
+    const askedLabel = options.askedLabel?.trim();
+    const invocationId = options.invocationId?.trim();
+    const clauses: string[] = [];
+    const params: Array<string | number> = [];
+    if (askedLabel) {
+      clauses.push(`asked_label = ?${params.length + 1}`);
+      params.push(askedLabel);
+    }
+    if (invocationId) {
+      clauses.push(`invocation_id = ?${params.length + 1}`);
+      params.push(invocationId);
+    }
+    params.push(limit);
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+    const rows = queryAllDynamic<{ payload_json: string }>(
+      this.readDb,
+      `SELECT payload_json FROM scout_dispatches
+       ${where}
+       ORDER BY dispatched_at DESC, id DESC
+       LIMIT ?${params.length}`,
+      params,
+    );
+    const out: ScoutDispatchRecord[] = [];
+    for (const row of rows) {
+      const parsed = parseJson<ScoutDispatchRecord | undefined>(row.payload_json, undefined);
+      if (parsed) out.push(parsed);
+    }
+    return out;
+  }
+
+  listBindings(): ConversationBinding[] {
+    const rows = queryAll<BindingRow>(this.readDb, "SELECT * FROM bindings");
+    return rows.map((row) => ({
+      id: row.id,
+      conversationId: row.conversation_id,
+      platform: row.platform,
+      mode: row.mode,
+      externalChannelId: row.external_channel_id,
+      externalThreadId: row.external_thread_id ?? undefined,
+      metadata: parseJson<Record<string, unknown> | undefined>(row.metadata_json, undefined),
+    }));
+  }
+
+  getCollaborationRecord(recordId: string): CollaborationRecord | undefined {
+    const row = queryGet<CollaborationRecordRow, [string]>(
+      this.readDb,
+      "SELECT * FROM collaboration_records WHERE id = ?1",
+      recordId,
+    );
+    return row ? buildCollaborationRecord(row) : undefined;
+  }
+
+  latestCollaborationEvents(recordIds: readonly string[]): Map<string, CollaborationEvent> {
+    const result = new Map<string, CollaborationEvent>();
+    for (const id of recordIds) {
+      if (!id || result.has(id)) continue;
+      const row = queryGet<CollaborationEventRow, [string]>(
+        this.readDb,
+        `SELECT * FROM collaboration_events
+         WHERE record_id = ?1
+         ORDER BY created_at DESC, id DESC
+         LIMIT 1`,
+        id,
+      );
+      if (row) result.set(id, collaborationEventFromRow(row));
+    }
+    return result;
+  }
+
+  upsertInvocationDispatchJob(job: BrokerInvocationDispatchJob): void {
+    this.db.query(
+      `INSERT OR REPLACE INTO invocation_dispatch_jobs (id, invocation_id, status, updated_at, payload_json)
+       VALUES (?1, ?2, ?3, ?4, ?5)`,
+    ).run(
+      job.id,
+      job.invocationId,
+      job.state,
+      job.updatedAt ?? job.createdAt ?? currentTimestampMs(),
+      JSON.stringify(job),
+    );
+  }
+
+  getInvocationDispatchJob(jobId: string): BrokerInvocationDispatchJob | undefined {
+    const row = queryGet<{ payload_json: string }, [string]>(
+      this.readDb,
+      "SELECT payload_json FROM invocation_dispatch_jobs WHERE id = ?1",
+      jobId,
+    );
+    return row ? parseJson<BrokerInvocationDispatchJob | undefined>(row.payload_json, undefined) : undefined;
+  }
+
+  getInvocationDispatchJobForInvocation(invocationId: string): BrokerInvocationDispatchJob | undefined {
+    const row = queryGet<{ payload_json: string }, [string]>(
+      this.readDb,
+      "SELECT payload_json FROM invocation_dispatch_jobs WHERE invocation_id = ?1 ORDER BY updated_at DESC, id DESC LIMIT 1",
+      invocationId,
+    );
+    return row ? parseJson<BrokerInvocationDispatchJob | undefined>(row.payload_json, undefined) : undefined;
+  }
+
+  listRecoverableInvocationDispatchJobs(options: { limit?: number } = {}): BrokerInvocationDispatchJob[] {
+    const limit = Math.max(1, Math.min(5_000, Math.floor(options.limit ?? 500)));
+    const rows = queryAll<{ payload_json: string }, [number]>(
+      this.readDb,
+      `SELECT payload_json FROM invocation_dispatch_jobs
+       WHERE status NOT IN ('completed', 'failed', 'cancelled', 'abandoned')
+       ORDER BY updated_at ASC, id ASC
+       LIMIT ?1`,
+      limit,
+    );
+    const out: BrokerInvocationDispatchJob[] = [];
+    for (const row of rows) {
+      const parsed = parseJson<BrokerInvocationDispatchJob | undefined>(row.payload_json, undefined);
+      if (parsed) out.push(parsed);
+    }
+    return out;
+  }
+
+  listDurableActions(): DurableAction[] {
+    const rows = queryAll<DurableActionRow>(
+      this.readDb,
+      "SELECT * FROM durable_actions ORDER BY updated_at DESC, id DESC LIMIT 500",
+    );
+    return rows.map((row) => durableActionFromRow(row));
+  }
+
+  listDurableActionsByKind(kind: DurableAction["kind"]): DurableAction[] {
+    const rows = queryAll<DurableActionRow, [string]>(
+      this.readDb,
+      "SELECT * FROM durable_actions WHERE kind = ?1 ORDER BY updated_at DESC, id DESC",
+      kind,
+    );
+    return rows.map((row) => durableActionFromRow(row));
   }
 
   recordCollaborationRecord(record: CollaborationRecord): ThreadEventEnvelope[] {
@@ -4474,20 +4569,9 @@ export class SQLiteControlPlaneStore {
     if (!invocation) return { invocation: null, flight: null, deliveries: [] };
     const shadow = this.readDb.query<{ flight_id: string | null }>("SELECT flight_id FROM invocations WHERE id=?1").get(invocationId)?.flight_id;
     const latest = shadow ?? this.readDb.query<{ id: string }>("SELECT id FROM flights WHERE invocation_id=?1 ORDER BY rowid DESC LIMIT 1").get(invocationId)?.id;
-    let flight = latest ? this.readFlights([latest]).get(latest) ?? null : null;
-    if (!flight && this.historyReader) {
-      const location = this.historyReader.page({ kind: "flight", invocationId, order: "desc", limit: 1 })[0];
-      if (location) flight = this.historyReader.readLocationIfPresent<FlightRecord>(location) ?? null;
-    }
-    const deliveries = new Map(this.listDeliveries({ invocationId, limit: 500 }).map(delivery => [delivery.id, delivery]));
-    for (const location of this.historyReader?.page({ kind: "delivery", invocationId, limit: 500 }) ?? []) {
-      if (deliveries.size >= 500) break;
-      if (!deliveries.has(location.id)) {
-        const archived = this.historyReader!.readLocationIfPresent<DeliveryIntent>(location);
-        if (archived) deliveries.set(location.id, archived);
-      }
-    }
-    return { invocation, flight, deliveries: [...deliveries.values()] };
+    const flight = latest ? this.readFlights([latest]).get(latest) ?? null : null;
+    const deliveries = this.listDeliveries({ invocationId, limit: 500 });
+    return { invocation, flight, deliveries };
   }
 
   referencedAttachmentHashes(candidates: ReadonlySet<string>): Set<string> {
@@ -4550,7 +4634,7 @@ export class SQLiteControlPlaneStore {
         ));
       }
     }
-    return this.historicalFallback("message", ids, found);
+    return found;
   }
 
   readInvocations(ids: readonly string[]): Map<string, InvocationRequest> {
@@ -4565,7 +4649,7 @@ export class SQLiteControlPlaneStore {
         found.set(row.id, invocationRequestFromRow(row));
       }
     }
-    return this.historicalFallback("invocation", ids, found);
+    return found;
   }
 
   readFlights(ids: readonly string[]): Map<string, FlightRecord> {
@@ -4580,7 +4664,7 @@ export class SQLiteControlPlaneStore {
         found.set(row.id, flightRecordFromRow(row));
       }
     }
-    return this.historicalFallback("flight", ids, found);
+    return found;
   }
 
   readDeliveries(ids: readonly string[]): Map<string, DeliveryIntent> {
@@ -4595,7 +4679,7 @@ export class SQLiteControlPlaneStore {
         found.set(row.id, deliveryIntentFromRow(row));
       }
     }
-    return this.historicalFallback("delivery", ids, found);
+    return found;
   }
 
   readDeliveryAttempts(ids: readonly string[]): Map<string, DeliveryAttempt> {
@@ -4610,7 +4694,7 @@ export class SQLiteControlPlaneStore {
         found.set(row.id, deliveryAttemptFromRow(row));
       }
     }
-    return this.historicalFallback("delivery_attempt", ids, found);
+    return found;
   }
 
   readCollaborationEvents(ids: readonly string[]): Map<string, CollaborationEvent> {
@@ -4625,7 +4709,7 @@ export class SQLiteControlPlaneStore {
         found.set(row.id, collaborationEventFromRow(row));
       }
     }
-    return this.historicalFallback("collaboration_event", ids, found);
+    return found;
   }
 
   updateDeliveryStatus(

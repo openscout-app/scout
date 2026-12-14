@@ -29,7 +29,7 @@ import {
   type ManualReviewStoredOccurrence,
 } from "@openscout/protocol";
 
-import type { BrokerJournalEntry } from "./broker-journal.js";
+import type { BrokerJournalEntry } from "./broker-mutations.js";
 
 export type ManualReviewOccurrenceServiceDeps = {
   /** The node that holds the occurrence. Request IDs are unique within it. */

@@ -59,7 +59,7 @@ import {
   type WorkUpdateResponse,
 } from "@openscout/protocol";
 
-import type { BrokerJournalEntry } from "./broker-journal.js";
+import type { BrokerJournalEntry } from "./broker-mutations.js";
 import { RetryablePreEffectFailure, type BrokerRequestReceipts } from "./broker-request-receipts.js";
 import { planNativeWorkSwarm, planWorkTaskCheckpoint } from "./broker-board-swarm.js";
 import { WorkClaimConflictError, applyWorkClaim, dropClaimWhenTerminal, planWorkClaim } from "./broker-work-claims.js";

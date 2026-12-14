@@ -4,8 +4,15 @@ import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { pipeline } from "node:stream/promises";
 import { createGzip } from "node:zlib";
 
-import { ControlPlaneHistoryStore, type HistoricalPartitionPruneReport } from "./control-plane-history-store.js";
 import { openControlPlaneSqliteDatabase } from "./sqlite-adapter.js";
+
+export type HistoricalPartitionPruneReport = {
+  beforeBytes: number;
+  afterBytes: number;
+  reclaimedBytes: number;
+  orphanPartitions: string[];
+  prunedPartitions: string[];
+};
 
 const MIB = 1024 * 1024;
 const HOUR_MS = 60 * 60 * 1_000;
@@ -795,17 +802,6 @@ export async function pruneStateStorageBudget(
     const cap = config.bucketCaps.historyPartitions;
     if (options.pruneHistory) {
       historyReport = await options.pruneHistory(cap, dryRun);
-    } else {
-      const historyDir = join(paths.controlHome, "history");
-      const catalogExists = (await safeFileBytes(join(historyDir, "catalog.sqlite"))) > 0;
-      if (catalogExists) {
-        const store = new ControlPlaneHistoryStore(historyDir);
-        try {
-          historyReport = store.pruneToBudget({ maxBytes: cap, dryRun });
-        } finally {
-          store.close();
-        }
-      }
     }
     if (historyReport && historyReport.reclaimedBytes > 0) {
       bucketSummaries.historyPartitions.reclaimedBytes = historyReport.reclaimedBytes;

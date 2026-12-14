@@ -1,5 +1,5 @@
 import type { ScoutBrokerChildServiceSnapshot } from "../broker-api.js";
-import type { BrokerJournalEntry } from "../broker-journal.js";
+import type { BrokerJournalEntry } from "../broker-mutations.js";
 import { resolveJetStreamConfig, type JetStreamRuntimeConfig } from "./config.js";
 import { ScoutJetStreamConnection } from "./connection.js";
 import {

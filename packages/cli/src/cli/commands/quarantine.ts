@@ -1,8 +1,36 @@
 import { requestScoutBrokerJson, ScoutBrokerHttpError } from "@openscout/runtime/client";
 import { resolveBrokerControlUrl } from "@openscout/runtime/config";
-import type { QuarantineEvidence, QuarantineMetadata, QuarantineSummary } from "../../../../runtime/src/broker-quarantine.js";
 import type { ScoutCommandContext } from "../context.ts";
 import { ScoutCliError } from "../errors.ts";
+
+type QuarantineMetadata = {
+  id: string;
+  kind: string;
+  reason: string;
+  status: "open" | "acknowledged" | "deferred" | "resolved";
+  bytes: number;
+  scope: { sessionIds: string[] };
+  sessionId?: string | null;
+  createdAt?: number;
+  updatedAt?: number;
+  [key: string]: unknown;
+};
+
+type QuarantineEvidence = QuarantineMetadata & {
+  payload: string;
+  source: { path: string };
+  decisions?: Array<{ at: number; action: string; outcome: string; detail?: string }>;
+  evidenceBase64?: string;
+  digest?: string;
+};
+
+type QuarantineSummary = {
+  openCount: number;
+  acknowledgedCount: number;
+  deferredCount?: number;
+  resolvedCount?: number;
+  samples: QuarantineMetadata[];
+};
 
 type QuarantineOptions = { command: "list" | "show" | "acknowledge" | "defer" | "retry"; id?: string;
   sessionId?: string; status: "open" | "acknowledged" | "deferred" | "resolved"; limit: number; json: boolean; help: boolean };

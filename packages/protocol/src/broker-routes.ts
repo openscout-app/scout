@@ -7,9 +7,7 @@ export const scoutBrokerPaths = {
   v1: {
     home: "/v1/home",
     node: "/v1/node",
-    snapshot: "/v1/snapshot",
     notificationRouting: "/v1/notification-routing",
-    conversationProjection: "/v1/conversation-projection",
     capabilities: "/v1/capabilities",
     runtimeCatalog: "/v1/runtime-catalog",
     topologySnapshot: "/v1/topology/snapshot",

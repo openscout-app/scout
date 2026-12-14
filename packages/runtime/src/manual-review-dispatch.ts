@@ -61,7 +61,7 @@ import {
 } from "@openscout/protocol";
 
 import { ManualReviewBoardError } from "./manual-review-board-routines.js";
-import type { BrokerJournalEntry } from "./broker-journal.js";
+import type { BrokerJournalEntry } from "./broker-mutations.js";
 import { manualReviewOccurrenceId } from "./manual-review-occurrences.js";
 
 export type ManualReviewDispatchServiceDeps = {

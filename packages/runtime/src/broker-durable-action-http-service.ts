@@ -3,7 +3,7 @@ import type {
   DurableActionHeartbeatInput,
 } from "@openscout/protocol";
 
-import type { BrokerJournalEntry } from "./broker-journal.js";
+import type { BrokerJournalEntry } from "./broker-mutations.js";
 import { isManualReviewAction } from "./manual-review-occurrences.js";
 
 export type DurableActionHeartbeatBody = {

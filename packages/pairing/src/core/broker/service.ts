@@ -1203,28 +1203,12 @@ export async function readScoutBrokerHome(
 }
 
 export async function readScoutConversationProjection(
-  limit = 160,
-  baseUrl = resolveScoutBrokerUrl(),
-  options: { signal?: AbortSignal } = {},
+  _limit = 160,
+  _baseUrl = resolveScoutBrokerUrl(),
+  _options: { signal?: AbortSignal } = {},
 ): Promise<ConversationProjectionSnapshot | null> {
-  const query = new URLSearchParams({
-    limit: String(Math.min(160, Math.max(1, Math.floor(limit)))),
-  });
-  try {
-    return await brokerReadJson<ConversationProjectionSnapshot>(
-      baseUrl,
-      `${scoutBrokerPaths.v1.conversationProjection}?${query}`,
-      {
-        ...options,
-        // This endpoint is only a first-paint cache lookup. It must lose quickly
-        // to the local compatibility view rather than inherit the generic 30s
-        // broker timeout when a daemon is wedged or rebuilding its projection.
-        signal: options.signal ?? AbortSignal.timeout(450),
-      },
-    );
-  } catch {
-    return null;
-  }
+  // Retired with Wave 3C: conversation state is served directly from Spine.
+  return null;
 }
 
 export async function readScoutBrokerRuntimeCatalog(

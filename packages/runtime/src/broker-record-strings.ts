@@ -1,5 +1,5 @@
 import type { DeliveryPolicy, DeliveryReason, DeliveryStatus, DeliveryTargetKind, DeliveryTransport } from "@openscout/protocol";
-import type { BrokerJournalEntry } from "./broker-journal.js";
+import type { BrokerJournalEntry } from "./broker-mutations.js";
 
 // Fixed vocabulary only: this table never retains journal IDs, bodies, metadata,
 // unknown values or record objects. Missing/new protocol values pass through.

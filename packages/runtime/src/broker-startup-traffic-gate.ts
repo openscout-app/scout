@@ -3,7 +3,6 @@ const RESTORING_READ_PATHS = new Set([
   "/v1/head",
   "/v1/home",
   "/v1/node",
-  "/v1/snapshot",
   "/v1/spine/status",
   "/v1/web/status",
 ]);
@@ -75,10 +74,6 @@ export class BrokerStartupTrafficGate {
     if (this.progressive) {
       if (this.coreReady && normalizedMethod === "POST"
         && ["/v1/actors", "/v1/agents", "/v1/endpoints"].includes(path)) return true;
-      if ((normalizedMethod === "GET" || normalizedMethod === "HEAD") && path === "/v1/snapshot") {
-        const scope = new URL(requestTarget, "http://broker.local").searchParams.get("scope");
-        return scope === "agents" || scope === "identity" ? this.coreReady : this.historyReady;
-      }
       // Home depends on the projection; an empty/partial prior launch is not
       // a complete history result. Health remains available with coverage.
       if (path === "/v1/home") return false;

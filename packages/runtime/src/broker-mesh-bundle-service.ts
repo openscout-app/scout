@@ -10,8 +10,8 @@ import {
   type NodeDefinition,
 } from "@openscout/protocol";
 
-import type { BrokerDurableCommitOptions } from "./broker-durable-store.js";
-import type { BrokerJournalEntry } from "./broker-journal.js";
+import type { BrokerDurableCommitOptions } from "./broker-mutations.js";
+import type { BrokerJournalEntry } from "./broker-mutations.js";
 
 export type BrokerMeshBundle = {
   originNode: NodeDefinition;

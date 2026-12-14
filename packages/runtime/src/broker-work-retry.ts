@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { hasExplicitCompletion,
   type CollaborationRecord, type FlightRecord, type InvocationRequest, type ScoutDeliverRequest, type ScoutDeliverResponse,
   type WorkItemRecord, type WorkRetryRequest, type WorkRetryResponse } from "@openscout/protocol";
-import type { BrokerDurableStore } from "./broker-durable-store.js";
+import type { BrokerDurableStoreLike } from "./broker-mutations.js";
 import type { RuntimeRegistrySnapshot } from "./registry.js";
 import { isFailedWork, newestWorkFlight, projectWorkFlight } from "./broker-failed-work.js";
 import { readMessageRecord } from "./broker-message-records.js";
@@ -20,7 +20,7 @@ type Options = {
   nodeId: string;
   snapshot(): RuntimeRegistrySnapshot;
   record(id: string): CollaborationRecord | undefined;
-  durableStore: Pick<BrokerDurableStore, "runWrite" | "commitEntries" | "applyProjectedEntries">;
+  durableStore: BrokerDurableStoreLike;
   apply(record: WorkItemRecord): Promise<void>;
   appendEvent(event: import("@openscout/protocol").CollaborationEvent): Promise<void>;
   accept(request: ScoutDeliverRequest): Promise<ScoutDeliverResponse>;

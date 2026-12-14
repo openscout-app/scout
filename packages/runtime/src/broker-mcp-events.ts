@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { z } from "zod";
 import type { PrincipalAccessTarget, CollaborationRecord, ConversationDefinition, FlightRecord, McpEventDelivery, McpEventPrincipal } from "@openscout/protocol";
 import type { ControlPlaneSqliteDatabase } from "./sqlite-adapter.js";
-import type { BrokerJournalEntry } from "./broker-journal.js";
+import type { BrokerJournalEntry } from "./broker-mutations.js";
 import { McpEventError, parseWebhookUrl, validateWebhookSecret, verifyWebhook, type WebhookPost } from "./mcp-event-webhook.js";
 
 export const mcpEventPrincipalSchema = z.discriminatedUnion("kind", [

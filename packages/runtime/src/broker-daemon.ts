@@ -104,11 +104,9 @@ import { BrokerIntegrationSetupService } from "./broker-integration-setup.js";
 import { GuestGrantStore } from "./guest-access.js";
 import { BrokerExternalSessionService } from "./broker-external-session-service.js";
 import { externalSessionConnections, devinSessionTransport } from "./external-session-transport.js";
-import { BrokerMessageHistory } from "./broker-message-history.js";
 import { startBrokerOtlpReceiver } from "./otlp/broker-lifecycle.js";
 import { directNetworkingEnabled } from "./open-scout-network.js";
 import { configureOtlpTracingFromEnv } from "./trace-context.js";
-import { memoryMaintenanceFromEnv } from "./broker-memory-maintenance.js";
 import { scoutbotIsolationMetadata } from "./scoutbot-isolation.js";
 import { randomUUID } from "node:crypto";
 import { BrokerCommandAdmission, BrokerStorageMonitor } from "./broker-storage-pressure.js";
@@ -121,10 +119,6 @@ import {
 } from "./state-storage-budget.js";
 import { rotateLogsInDirectory } from "./log-rotation.js";
 import { applyScoutStorageHygiene } from "./macos-storage-hygiene.js";
-import { ControlPlaneHistoryReader, historicalRecordKey } from "./control-plane-history-store.js";
-import { constrainHistoryRotationBatch, selectHistoryRotationBatch } from "./history-rotation-batch.js";
-import { publishHistoryRotationPages } from "./history-rotation-publication.js";
-import { revalidateHistoryRotation } from "./history-rotation-revalidation.js";
 import { createServer, type IncomingMessage } from "node:http";
 import { existsSync, realpathSync, statSync } from "node:fs";
 import { mkdir, rename, unlink, writeFile } from "node:fs/promises";
@@ -174,9 +168,9 @@ import {
 } from "./broker-control-events.js";
 import { BrokerPresenceService } from "./broker-presence-service.js";
 import { BrokerDeliveryStore } from "./broker-delivery-store.js";
-import { FileBackedBrokerJournal, type BrokerJournalEntry } from "./broker-journal.js";
+import type { BrokerJournalEntry } from "./broker-mutations.js";
 import { BrokerDurableRecordStore } from "./broker-durable-record-store.js";
-import { BrokerDurableStore } from "./broker-durable-store.js";
+import { SpineBrokerStore } from "./spine-broker-store.js";
 import { BrokerStartupTrafficGate } from "./broker-startup-traffic-gate.js";
 import { BrokerReadCursorStore } from "./broker-read-cursor-store.js";
 import { BrokerWorkItemStore } from "./broker-work-item-store.js";
@@ -216,7 +210,6 @@ import {
   resolveRetentionDays,
   retentionCutoff,
 } from "./retention-clock.js";
-import { planHistoryRotation, refineVerifiedRotation } from "./history-rotation.js";
 import {
   resolveAgentLabel,
   type BrokerRouteTargetInput,
@@ -276,13 +269,8 @@ import {
   writeMeshApprovalsConfig,
 } from "./mesh-approvals.js";
 import { normalizeCodexAppServerLaunchArgs } from "./codex-app-server.js";
-import { WorkerSQLiteProjection } from "./sqlite-projection-worker.js";
 import { describeDependencyLinkReport, describeRuntimeFault, inspectDependencyLinks, lastDependencyLinkReport, recordDependencyLinkReport, runtimeCheckoutRoot } from "./dependency-links.js";
-import {
-  ObservedSessionReducer,
-  subscribeObservedSessionReducer,
-} from "./observed-session-reducer.js";
-import { replacePersistedActiveObservedSessionSeeds, tailMemoryStats } from "./tail/service.js";
+import { tailMemoryStats } from "./tail/service.js";
 import { macHostLaunchAdmission, readMacHostPressure } from "./host-launch-admission.js";
 import { installMemorySnapshot } from "./memory-snapshot.js";
 import { ThreadEventPlane } from "./thread-events.js";
@@ -390,7 +378,7 @@ import { BrokerControlStreamService } from "./broker-control-stream-service.js";
 import { json } from "./broker-http-helpers.js";
 import { targetSkills } from "./broker-skills.js";
 import { createBrokerHttpRouter, type BrokerHttpRouterDeps } from "./broker-http-router.js";
-import { createSpineDaemonBridge, resolveSpineMode } from "./spine/daemon-bridge.js";
+import { createSpineDaemonBridge } from "./spine/daemon-bridge.js";
 import { assertSafeJournalPath } from "./spine/path-safety.js";
 import { BrokerRequestReceipts, ProvenRequestFailure, RetryablePreEffectFailure } from "./broker-request-receipts.js";
 import { resolveSessionWorkspace } from "./agent-workspace.js";
@@ -530,21 +518,18 @@ function sleep(ms: number): Promise<void> {
 
 const controlHome = resolveControlPlaneHome();
 const dbPath = join(controlHome, "control-plane.sqlite");
+const spineDbPath = join(controlHome, "spine.sqlite");
 const journalPath = join(controlHome, "broker-journal.jsonl");
-const historyDirectory = join(controlHome, "history");
-const historicalReader = new ControlPlaneHistoryReader(historyDirectory);
 /** Free space kept for durable writes; 256 MB unless `OPENSCOUT_STORAGE_MIN_FREE_MB` says otherwise. */
 function configuredStorageReserveBytes(value: string | undefined): number | undefined {
   const megabytes = Number(value?.trim());
   return value?.trim() && Number.isFinite(megabytes) && megabytes >= 0 ? megabytes * 1024 * 1024 : undefined;
 }
 const storageMonitor = new BrokerStorageMonitor(controlHome, {
-  journal: { path: journalPath, warningBytes: 64 * 1024 * 1024 },
+  spine: { path: spineDbPath, warningBytes: 1024 * 1024 * 1024 },
+  spineWal: { path: `${spineDbPath}-wal`, warningBytes: 128 * 1024 * 1024 },
   database: { path: dbPath, warningBytes: 512 * 1024 * 1024 },
   databaseWal: { path: `${dbPath}-wal`, warningBytes: 128 * 1024 * 1024 },
-  historicalIndex: { path: join(historyDirectory, "catalog.sqlite"), warningBytes: 256 * 1024 * 1024 },
-  quarantine: { path: `${journalPath}.quarantine.sqlite`, warningBytes: 64 * 1024 * 1024 },
-  quarantineWal: { path: `${journalPath}.quarantine.sqlite-wal`, warningBytes: 64 * 1024 * 1024 },
 }, { minimumFreeDiskBytes: configuredStorageReserveBytes(process.env.OPENSCOUT_STORAGE_MIN_FREE_MB) });
 const commandAdmission = new BrokerCommandAdmission({ pressure: () => storageMonitor.admissionPressure() });
 const port = Number.parseInt(
@@ -762,66 +747,56 @@ nodeId = resolveStableLocalNodeId({
   supportDirectory,
 });
 
-const memoryMaintenance = memoryMaintenanceFromEnv(process.env);
-const historyCount=(value:string|undefined,fallback:number)=>{const n=Number(value);return Number.isSafeInteger(n)&&n>0?n:fallback;};
-// Experimental until the full packaged memory budget passes.
-const messageHistory=process.env.OPENSCOUT_BROKER_DISK_HISTORY !== "1" ? undefined : await BrokerMessageHistory.create(journalPath,{snapshotReaders:historyCount(process.env.OPENSCOUT_BROKER_HISTORY_SNAPSHOT_READERS,2),coldReaders:historyCount(process.env.OPENSCOUT_BROKER_HISTORY_COLD_READERS,4)});
-if (messageHistory && retentionDays > 0) {
-  console.warn("[openscout-runtime] history rotation: message eviction is not implemented under OPENSCOUT_BROKER_DISK_HISTORY; messages are retained until that lands");
-}
-if (resolveSpineMode(process.env) !== "off") {
-  assertSafeJournalPath(journalPath);
-}
-const journal = new FileBackedBrokerJournal(journalPath, {
-  dispatchJobHistory: historicalReader,
-  messageHistory,
-  progressiveStartup: true,
-  memoryMaintenance,
-  ...(process.env.OPENSCOUT_BROKER_BODY_CACHE === "1" ? { messageBodyCache: { encodedSnapshots: process.env.OPENSCOUT_BROKER_ENCODED_SNAPSHOT === "1" } } : {}),
-  shareLoadedStrings: process.env.OPENSCOUT_BROKER_SHARED_STRINGS === "1",
-});
-const journalLoadReport = await journal.load();
-const initialSnapshot = journal.snapshot();
-assertNoReservedStoredAgentNames(initialSnapshot.agents, { localNodeId: nodeId });
-
 const sqliteDisabled = process.env.OPENSCOUT_DISABLE_SQLITE === "1";
-// Retired actor tombstones aren't visible in the snapshot projection — the
-// journal tracked them during replay so the runtime can fence stale
-// whole-record roster writes that would resurrect a deleted member.
-const runtime = createInMemoryControlRuntime(initialSnapshot, {
-  localNodeId: nodeId,
-  retiredActorIds: journal.retiredActorIds(),
-});
-replaceControlEventBacklog(runtime.recentEvents(500), 500);
 if (!sqliteDisabled) {
   await mkdir(dirname(dbPath), { recursive: true });
 }
 const sharedControlPlaneStore = sqliteDisabled
   ? null
-  : new LazyControlPlaneStore(() => new SQLiteControlPlaneStore(dbPath));
-const projection = new WorkerSQLiteProjection(dbPath, journalPath, journal, { disabled: sqliteDisabled, historyDirectory });
+  : new LazyControlPlaneStore(() => new SQLiteControlPlaneStore(dbPath, { auxOnly: true }));
+assertSafeJournalPath(journalPath);
+const spineBridge = await createSpineDaemonBridge({
+  controlHome,
+  journalPath,
+  nodeId,
+  auxStore: sharedControlPlaneStore?.get() ?? null,
+  env: process.env,
+  log: (message) => console.log(message),
+});
+let threadEventsRef: ThreadEventPlane | null = null;
+let mcpEventsRef: BrokerMcpEvents | undefined;
+const durableStore = new SpineBrokerStore({
+  kernel: spineBridge.kernel,
+  aux: sharedControlPlaneStore?.get() ?? null,
+  threadEvents: { publish: (events) => { threadEventsRef?.publish(events); } },
+  eventPublisher: {
+    notifyCommitted(entries) {
+      mcpEventsRef?.capture(entries);
+    },
+  },
+});
+const journal = durableStore;
+const projection = durableStore;
+const initialSnapshot = durableStore.hydrateWorkingSnapshot();
+assertNoReservedStoredAgentNames(initialSnapshot.agents, { localNodeId: nodeId });
+
+const runtime = createInMemoryControlRuntime(initialSnapshot, {
+  localNodeId: nodeId,
+});
+replaceControlEventBacklog(runtime.recentEvents(500), 500);
 /**
- * Any durable message by id. History rotation keeps only the live window in
- * the runtime; SQLite (or the history archive without SQLite) holds the rest.
+ * Any durable message by id: check live working set, then read straight from Spine.
  */
-const readDurableMessage = async (id: string): Promise<MessageRecord | undefined> => await runtime.readMessage(id)
-  ?? (sqliteDisabled ? historicalReader.read<MessageRecord>("message", id) : (await projection.readMessages([id])).get(id));
+const readDurableMessage = async (id: string): Promise<MessageRecord | undefined> =>
+  await runtime.readMessage(id) ?? durableStore.getMessage(id);
 /**
- * Any durable conversation by id. The runtime registry is rebuilt from the
- * journal, which no longer holds older conversations; SQLite does. One row
- * read, never the full snapshot.
+ * Any durable conversation by id: check live working set, then read straight from Spine.
  */
 const readDurableConversation = async (id: string): Promise<ConversationDefinition | undefined> =>
   (Object.hasOwn(runtime.peek().conversations, id) ? runtime.conversation(id) : undefined)
+  ?? durableStore.getConversation(id)
   ?? sharedControlPlaneStore?.get().getConversation(id) ?? undefined;
-let observedSessionReducer: ObservedSessionReducer | null = null;
-let unsubscribeObservedSessionReducer: (() => void) | null = null;
-let projectionWarmStarted = false;
-let deferStartupProjection = true;
-let controlEventWrites: Promise<void> = Promise.resolve();
-const bootstrapProjectionOptions = () => (
-  projectionWarmStarted ? undefined : { enqueueProjection: false as const }
-);
+const bootstrapProjectionOptions = () => undefined;
 const routeAliasDatabase = sharedControlPlaneStore?.routeAliasDatabase ?? null;
 const integrationSetupService = routeAliasDatabase
   ? new BrokerIntegrationSetupService({ database: routeAliasDatabase, ownerRealmId: meshId, nodeId, snapshot: () => runtime.snapshot(), verifyCredentials: verifySlackWorkerCredentials })
@@ -1036,31 +1011,8 @@ const threadEvents = new ThreadEventPlane({
   runtime,
   projection,
 });
-// Opt-in event transport. Disabled by default; constructing it is cheap and
-// `start()` is the only thing that touches a process, a socket, or a file.
-const jetStreamConfig = (() => {
-  try {
-    return resolveJetStreamConfig();
-  } catch (error) {
-    // A malformed opt-in configuration disables the transport; it never stops
-    // the broker, which remains the canonical writer with or without JetStream.
-    console.error("[openscout-jetstream] configuration rejected; transport disabled:", error);
-    return null;
-  }
-})();
-const jetStreamService = !localAdminKey && jetStreamConfig?.enabled
-  ? new BrokerJetStreamService({
-      config: jetStreamConfig,
-      journal,
-      publisherNodeId: nodeId,
-      // scout-base owns the sidecar process when it started one. A bare broker
-      // run (no base supervisor) manages its own.
-      manageSidecar: jetStreamConfig.manageServer,
-      log: (message, detail) => (detail === undefined ? console.log(message) : console.log(message, detail)),
-      warn: (message, detail) => (detail === undefined ? console.warn(message) : console.warn(message, detail)),
-      error: (message, detail) => (detail === undefined ? console.error(message) : console.error(message, detail)),
-    })
-  : null;
+threadEventsRef = threadEvents;
+const jetStreamService: BrokerJetStreamService | null = null;
 const operatorHub = new OperatorHubStore(join(supportDirectory, "operator-hub.json"));
 const mcpEvents = process.env.OPENSCOUT_MCP_EVENTS === "1" && sharedControlPlaneStore
   ? new BrokerMcpEvents(sharedControlPlaneStore.routeAliasDatabase, {
@@ -1069,35 +1021,7 @@ const mcpEvents = process.env.OPENSCOUT_MCP_EVENTS === "1" && sharedControlPlane
       channel: (id) => runtime.conversation(id),
     }, { permits: (principal, target) => operatorHub.permits(principal, { ...target, host: nodeId }) })
   : undefined;
-const spineBridge = await createSpineDaemonBridge({
-  controlHome,
-  journalPath,
-  nodeId,
-  env: process.env,
-  log: (message) => console.log(message),
-});
-const durableStore = new BrokerDurableStore({
-  memoryMaintenance,
-  deferProjection: () => deferStartupProjection,
-  afterRuntime: () => controlEventWrites,
-  journal,
-  projection,
-  threadEvents,
-  eventPublisher: { notifyCommitted(entries) {
-    try { jetStreamService?.notifyCommitted(entries); }
-    finally {
-      try { mcpEvents?.capture(entries); }
-      finally { spineBridge?.notifyCommitted(entries); }
-    }
-  } },
-});
-// Before the broker admits a single write: a first-enable `now` boundary has
-// to be committed ahead of the records it is meant to exclude, not after the
-// transport happens to come up.
-if (jetStreamService) {
-  await jetStreamService.establishStartBoundary();
-}
-messageHistory?.setCaptureGate(durableStore.runWrite);
+mcpEventsRef = mcpEvents;
 const runDurableWrite = durableStore.runWrite;
 const commitDurableEntries = durableStore.commitEntries;
 const applyProjectedEntries = durableStore.applyProjectedEntries;
@@ -1152,20 +1076,12 @@ const meshForwardingService = new BrokerMeshForwardingService({
   projectRootForTarget: brokerTargetProjectRoot,
   peerFetch: daemonMeshPeerFetch,
 });
-const journalDerivedControlEvents = process.env.OPENSCOUT_JOURNAL_CONTROL_EVENTS === "1";
 const controlStreams = new BrokerControlStreamService({
-  enqueueEvent: (event) => {
-    if (!journalDerivedControlEvents) return;
-    // Opt-in diagnostic mode: mirror derived entity ControlEvents to the
-    // journal. By default, canonical entity records already own durable truth
-    // and live SSE/WebSocket fan-out stays strictly in memory.
-    controlEventWrites = journal.appendEntries([{ kind: "control.event.record", event }]).then(() => {});
-    void controlEventWrites.catch(() => {});
-  },
-  findDeliveryById: (deliveryId) => journal.getDelivery(deliveryId),
-  listDeliveries: (options) => projection.listDeliveries(options),
-  messageById: (messageId) => runtime.readMessage(messageId),
-  invocationById: (invocationId) => knownInvocations.get(invocationId),
+  enqueueEvent: () => {},
+  findDeliveryById: (deliveryId) => durableStore.getDelivery(deliveryId),
+  listDeliveries: (options) => durableStore.listDeliveries(options),
+  messageById: (messageId) => readDurableMessage(messageId),
+  invocationById: (invocationId) => knownInvocations.get(invocationId) ?? durableStore.getInvocation(invocationId),
   // Reads the same registered source the tRPC subscribe path uses, so both
   // transports hand a new subscriber the identical current value.
   presenceSnapshot: () => snapshotPresenceControlEvents(),
@@ -2019,7 +1935,7 @@ const flightLifecycleService = new BrokerFlightLifecycleService({
   maybeForwardFlightToAuthority: (flight) => meshForwardingService.maybeForwardFlightToAuthority(flight),
   bootedAt: brokerBootedAt,
   localNodeId: () => nodeId,
-  sessionActivity: () => observedSessionReducer?.lastActivityBySession() ?? new Map(),
+  sessionActivity: () => new Map(),
   isInvocationActive: (invocationId) => flightCompletion(runtime.flightForInvocation(invocationId))?.awaitingFinal === true
     || replyCompletionRecovery.isPending(invocationId)
     || localInvocationService.hasActiveInvocation(invocationId) || externalSessionService.hasPendingInvocation(invocationId),
@@ -2325,241 +2241,25 @@ async function sweepRegistryRetention(): Promise<void> {
   }
 }
 
-// Verify storage outside the command writer. Recheck versions and dependency
-// eligibility in its short commit phase; historical IO must not block asks.
-let historyRotationCursor: string | null = null;
-let historyRotationPressure: unknown = null;
-async function rotateHistory(): Promise<number> {
-  if (shuttingDown || retentionDays <= 0 || sqliteDisabled) {
-    return 0;
-  }
-  const cutoff = retentionCutoff(Date.now(), retentionDays);
-  const countsOf = (plan: {
-    messageIds: ReadonlySet<string>;
-    invocationIds: ReadonlySet<string>;
-    flightIds: ReadonlySet<string>;
-    deliveryIds: ReadonlySet<string>;
-    deliveryAttemptIds: ReadonlySet<string>;
-    collaborationEventIds: ReadonlySet<string>;
-  }) => ({
-    messages: plan.messageIds.size,
-    flights: plan.flightIds.size,
-    invocations: plan.invocationIds.size,
-    deliveries: plan.deliveryIds.size,
-    deliveryAttempts: plan.deliveryAttemptIds.size,
-    collaborationEvents: plan.collaborationEventIds.size,
-  });
-  type RotationOutcome =
-    | { skipped: string }
-    | {
-        rotated: true;
-        evicted: ReturnType<typeof countsOf>;
-        retained: ReturnType<typeof countsOf>;
-        retainedIds: {
-          messageIds: string[];
-          invocationIds: string[];
-          flightIds: string[];
-          deliveryIds: string[];
-          deliveryAttemptIds: string[];
-          collaborationEventIds: string[];
-        };
-      }
-    | null;
-  const snapshotAtPreparation = journal.snapshot();
-  const eligible = planHistoryRotation(snapshotAtPreparation, cutoff, journal.historyRotationContext());
-  const batch = selectHistoryRotationBatch(eligible, journal.verificationRecords(eligible), { cursor: historyRotationCursor, maxBytes: 64 * 1024 * 1024 });
-  historyRotationCursor = batch.cursor;
-  historyRotationPressure = batch.pressure;
-  const plan = batch.plan;
-  if (!batch.selectedRecords) return 0;
-  const preparedRecords = structuredClone(journal.verificationRecords(plan));
-  const boundary = await durableStore.awaitProjectionBoundary();
-  if (!boundary.ok) {
-    console.warn(`[openscout-runtime] history rotation skipped: ${boundary.reason}`);
-    return 0;
-  }
-  const publication = await publishHistoryRotationPages(plan, remaining => projection.publishHistoryRotation(remaining));
-  historyRotationPressure = { selection: batch.pressure, publication: publication.blocked.slice(0, 16) };
-  const verification = await durableStore.verifyPersisted(plan);
-  if (shuttingDown) return 0;
-  // SQLite verification alone is not a historical publication receipt.
-  for (const key of Object.keys(plan) as (keyof typeof plan)[]) {
-    for (const id of verification.present[key]) if (!publication.published[key].has(id)) verification.present[key].delete(id);
-  }
-  const outcome: RotationOutcome = await durableStore.runWrite(async () => {
-    if (shuttingDown) return null;
-    const snapshot = journal.snapshot();
-    const stillEligible = planHistoryRotation(snapshot, cutoff, journal.historyRotationContext());
-    const { present, missing } = revalidateHistoryRotation(plan, verification.present, stillEligible,
-      preparedRecords, journal.verificationRecords(plan));
-    // Partial batches must keep the same safe removal order after late writes:
-    // attempts before deliveries, and invocations before their last flight.
-    const constrained = constrainHistoryRotationBatch(present, stillEligible, journal.verificationRecords(stillEligible));
-    for (const key of Object.keys(plan) as (keyof typeof plan)[]) {
-      for (const id of present[key]) if (!constrained[key].has(id)) { present[key].delete(id); missing[key].add(id); }
-    }
-    // Re-run the dependency closure over the verified answer: a record that
-    // could not be proven durable stays live, so every candidate connected
-    // to it — referents and dependents — stays journaled too. Eviction is
-    // failed verification retains connected members of this bounded selection.
-    const attemptsById = journal.deliveryAttemptsById();
-    const { evictable, retained } = refineVerifiedRotation(present, missing, {
-      invocation: (id) => snapshot.invocations[id],
-      flight: (id) => snapshot.flights[id],
-      delivery: (id) => journal.getDelivery(id),
-      deliveryAttempt: (id) => attemptsById.get(id),
-    });
-    const evicted = {
-      messageIds: [...evictable.messageIds],
-      invocationIds: [...evictable.invocationIds],
-      flightIds: [...evictable.flightIds],
-      deliveryIds: [...evictable.deliveryIds],
-      deliveryAttemptIds: [...evictable.deliveryAttemptIds],
-      collaborationEventIds: [...evictable.collaborationEventIds],
-    };
-    if (!Object.values(evicted).some(ids => ids.length > 0)) return null;
-    let rotated = false;
-    await commitDurableEntries(
-      [{ kind: "history.rotate", cutoff, rotatedAt: Date.now(), evicted, publications: publication.publications }],
-      async () => {
-        runtime.applyHistoryRotation(evictable);
-        for (const invocationId of evictable.invocationIds) {
-          knownInvocations.delete(invocationId);
-        }
-        rotated = true;
-      },
-    );
-    const firstFive = (ids: ReadonlySet<string>) => [...ids].slice(0, 5);
-    return rotated
-      ? {
-          rotated: true,
-          evicted: countsOf(evictable),
-          retained: countsOf(retained),
-          retainedIds: {
-            messageIds: firstFive(retained.messageIds),
-            invocationIds: firstFive(retained.invocationIds),
-            flightIds: firstFive(retained.flightIds),
-            deliveryIds: firstFive(retained.deliveryIds),
-            deliveryAttemptIds: firstFive(retained.deliveryAttemptIds),
-            collaborationEventIds: firstFive(retained.collaborationEventIds),
-          },
-        }
-      : null;
-  });
-  if (outcome !== null && "skipped" in outcome) {
-    console.warn(`[openscout-runtime] history rotation skipped: ${outcome.skipped}`);
-  } else if (outcome !== null) {
-    const { evicted, retained, retainedIds } = outcome;
-    console.log(`[openscout-runtime] history rotated: cutoff ${new Date(cutoff).toISOString()}, evicted ${evicted.messages}/${evicted.flights}/${evicted.invocations}/${evicted.deliveries}/${evicted.deliveryAttempts}/${evicted.collaborationEvents} (M/F/I/D/A/C), retained-unverified ${retained.messages}/${retained.flights}/${retained.invocations}/${retained.deliveries}/${retained.deliveryAttempts}/${retained.collaborationEvents}`);
-    const retainedTotal = retained.messages + retained.flights + retained.invocations
-      + retained.deliveries + retained.deliveryAttempts + retained.collaborationEvents;
-    if (retainedTotal > 0) {
-      const samples: string[] = [];
-      if (retainedIds.messageIds.length > 0) samples.push(`messages: ${retainedIds.messageIds.join(", ")}`);
-      if (retainedIds.flightIds.length > 0) samples.push(`flights: ${retainedIds.flightIds.join(", ")}`);
-      if (retainedIds.invocationIds.length > 0) samples.push(`invocations: ${retainedIds.invocationIds.join(", ")}`);
-      if (retainedIds.deliveryIds.length > 0) samples.push(`deliveries: ${retainedIds.deliveryIds.join(", ")}`);
-      if (retainedIds.deliveryAttemptIds.length > 0) samples.push(`delivery attempts: ${retainedIds.deliveryAttemptIds.join(", ")}`);
-      if (retainedIds.collaborationEventIds.length > 0) samples.push(`collaboration events: ${retainedIds.collaborationEventIds.join(", ")}`);
-      console.warn(`[openscout-runtime] history rotation retained ${retainedTotal} record(s) the projection has not durably persisted — they stay journaled and retry next rotation. First ids — ${samples.join("; ")}`);
-    }
-  }
-  return outcome && "rotated" in outcome ? Object.values(outcome.evicted).reduce((sum, count) => sum + count, 0) : 0;
-}
-
-async function archiveDispatchJobs(): Promise<number> {
-  if (shuttingDown || retentionDays <= 0 || sqliteDisabled) return 0;
-  const cutoff = retentionCutoff(Date.now(), retentionDays);
-  const jobs = journal.captureArchivableInvocationDispatchJobs({ cutoff });
-  if (!jobs.length) return 0;
-  const records = journal.dispatchJobHistoricalRecords(jobs);
-  // A prior publication may have won just before a job changed, so its old
-  // catalog version is a compare-and-swap precondition rather than a permanent
-  // collision. Fresh hot-state revalidation still owns permission to evict.
-  const expectedDigests = new Map<string, string>();
-  for (const record of records) {
-    const location = historicalReader.locate(record.kind, record.id);
-    if (location) expectedDigests.set(historicalRecordKey(record.kind, record.id), location.digest);
-  }
-  await projection.publishHistoricalPage(records, { expectedDigests });
-  if (shuttingDown) return 0;
-  return durableStore.runWrite(async () => {
-    if (shuttingDown) return 0;
-    const dispatchJobIds = journal.revalidateArchivedInvocationDispatchJobs(jobs, cutoff);
-    if (!dispatchJobIds.length) throw new Error("Dispatch history changed during publication; keeping hot state for retry.");
-    await commitDurableEntries({ kind: "history.rotate", cutoff, rotatedAt: Date.now(), evicted: {
-      messageIds: [], invocationIds: [], flightIds: [], deliveryIds: [], deliveryAttemptIds: [], collaborationEventIds: [], dispatchJobIds,
-    } }, async () => {});
-    return dispatchJobIds.length;
-  });
-}
-
-// Export one bounded page per maintenance turn on the projection worker.
-// Free SQLite pages are reused; a whole-file VACUUM belongs to offline upkeep.
-async function archiveControlPlane(): Promise<number> {
-  if (shuttingDown || archiveDays <= 0 || !sharedControlPlaneStore) return 0;
-  const boundary = await durableStore.awaitProjectionBoundary();
-  if (!boundary.ok) {
-    throw new Error(`Control-plane archive deferred: ${boundary.reason}`);
-  }
-  if (shuttingDown) return 0;
-  const cutoff = retentionCutoff(Date.now(), archiveDays);
-  const archived = await projection.archiveEvents({
-    cutoff,
-    archiveDir: controlPlaneArchiveDirectory(), pageSize: 1000, maxPages: 1,
-  });
-  if (shuttingDown) return 0;
-  const controlEventIds = archived.verifiedEventIds ?? [];
-  if (controlEventIds.length) await durableStore.runWrite(async () => {
-    if (shuttingDown) return;
-    await commitDurableEntries({ kind: "history.rotate", cutoff, rotatedAt: Date.now(), evicted: {
-      messageIds: [], invocationIds: [], flightIds: [], deliveryIds: [], deliveryAttemptIds: [], collaborationEventIds: [], controlEventIds,
-    } }, async () => {});
-  });
-  if (archived.rows > 0) console.log(`[openscout-runtime] control-plane events archived: ${archived.rows} rows, ${archived.bytesWritten} bytes across ${archived.weeks.length} week(s)`);
-  return archived.rows;
-}
-
 const storageMaintenance = new BrokerStorageMaintenance({
-  page: async signal => {
-    signal.throwIfAborted();
-    if (shuttingDown || !startupTrafficGate.snapshot().mutationsAdmitted) return 0;
-    const rotated = await rotateHistory();
-    signal.throwIfAborted();
-    const jobs = await archiveDispatchJobs();
-    signal.throwIfAborted();
-    const events = await archiveControlPlane();
-    return rotated + jobs + events;
-  },
+  page: async () => 0,
   compact: async signal => {
     signal.throwIfAborted();
     if (shuttingDown) return;
     await attachmentBlobStore?.collect(signal);
     signal.throwIfAborted();
-    // Capture before flushing, so only receipts inside a proven byte boundary
-    // may be discarded. Newer receipts remain protected even if a concurrent
-    // canonical write reaches the compaction prefix in between these awaits.
-    const historicalCleanupBoundary = await journal.captureReplayBoundary();
-    const boundary = await durableStore.awaitProjectionBoundary();
-    signal.throwIfAborted();
-    if (!boundary.ok) throw new Error(`Journal compaction deferred: ${boundary.reason}`);
-    const report = await journal.compactIfNeeded({ signal, historicalCleanupApplied: true, historicalCleanupBoundary });
-    if (report.state === "budget") console.warn(`[openscout-runtime] journal compaction retained source: ${report.reason}`);
-    signal.throwIfAborted();
-    if (retentionDays > 0) {
+    if (retentionDays > 0 && sharedControlPlaneStore) {
       try {
         const now = Date.now();
-        const pruned = await projection.pruneProjectionTables({
-          threadCutoff: retentionCutoff(now, retentionDays),
-          activityCutoff: retentionCutoff(now, Math.max(retentionDays, 14)),
-          maxRows: 5_000,
-        });
-        if (pruned.threadEvents > 0 || pruned.activityItems > 0) {
-          console.log(`[openscout-runtime] pruned projection tables: ${pruned.threadEvents} thread_events, ${pruned.activityItems} activity_items`);
+        const store = sharedControlPlaneStore.get();
+        const threadEventsPruned = store.pruneThreadEvents({ cutoff: retentionCutoff(now, retentionDays), maxRows: 5_000 });
+        const activityItemsPruned = store.pruneActivityItems({ cutoff: retentionCutoff(now, Math.max(retentionDays, 14)), maxRows: 5_000 });
+        if (threadEventsPruned > 0 || activityItemsPruned > 0) {
+          console.log(`[openscout-runtime] pruned aux tables: ${threadEventsPruned} thread_events, ${activityItemsPruned} activity_items`);
         }
       } catch (error) {
         if (!signal.aborted) {
-          console.warn("[openscout-runtime] projection table pruning skipped:", error);
+          console.warn("[openscout-runtime] aux table pruning skipped:", error);
         }
       }
     }
@@ -2584,12 +2284,7 @@ const storageMaintenance = new BrokerStorageMaintenance({
       const pullback = await stateStorageBudget.enforce({
         signal,
         activeAgentIds,
-        pruneHistory: (maxBytes, dryRun) => projection.pruneHistoryPartitions({ maxBytes, dryRun, maxPartitions: 256 }),
       });
-      if (pullback?.historyReport) {
-        const evicted = [...pullback.historyReport.orphanPartitions, ...pullback.historyReport.prunedPartitions];
-        if (evicted.length > 0) historicalReader.evictOpenPartitions(evicted);
-      }
       if (pullback && pullback.reclaimedBytes > 0) {
         console.log(
           `[openscout-runtime] state storage pullback reclaimed ${formatStorageBytes(pullback.reclaimedBytes)} `
@@ -2748,26 +2443,8 @@ if (process.env.OPENSCOUT_ATTACHMENTS_DISABLED !== "1" && !sqliteDisabled) {
         if (!candidates.size) return new Set();
         const found = await markAttachmentReferences(candidates,
           [iterateMessageRecordsAsync(runtime.peek().messages, { signal })], id => Boolean(runtime.conversation(id)), signal);
-        if (!sqliteDisabled) {
-          // The hot view is not evidence of historical absence. Flush before
-          // consulting retained projected bindings, then scan archived messages.
-          await projection.flush();
-          for (const hash of sharedControlPlaneStore!.get().referencedAttachmentHashes(candidates)) found.add(hash);
-        }
-        let after: { timestamp: number; id: string } | undefined;
-        while (true) {
-          signal?.throwIfAborted();
-          const page = historicalReader.page({ kind: "message", limit: 64, after });
-          if (!page.length) break;
-          for (const location of page) {
-            signal?.throwIfAborted();
-            const archived = historicalReader.readLocationIfPresent<MessageRecord>(location);
-            if (!archived || !runtime.conversation(archived.conversationId)) continue;
-            const current = await runtime.readMessage(archived.id) ?? (sqliteDisabled ? archived : (await projection.readMessages([archived.id])).get(archived.id));
-            for (const attachment of current?.attachments ?? []) if (attachment.blob && candidates.has(attachment.blob.sha256)) found.add(attachment.blob.sha256);
-          }
-          const last = page[page.length-1]!; after = { timestamp: last.timestamp, id: last.id };
-          await new Promise<void>(resolve => setImmediate(resolve));
+        if (!sqliteDisabled && sharedControlPlaneStore) {
+          for (const hash of sharedControlPlaneStore.get().referencedAttachmentHashes(candidates)) found.add(hash);
         }
         return found;
       },
@@ -2939,7 +2616,6 @@ if (vercelBoardService) {
 const terminalReportDeliveryService = new BrokerTerminalReportDeliveryService({
   nodeId,
   flightById: (id) => journal.getFlight(id),
-  quarantineRecord: (entry, reason) => projection.quarantineRecord(entry, reason),
   postMessage: postConversationMessage,
   markDelivered: (flightId, expected) => durableStore.runWrite(async () => {
     const current = journal.getFlight(flightId);
@@ -2968,7 +2644,6 @@ function recoverTerminalReports(): void {
 
 const invocationResultDeliveryService = new BrokerInvocationResultDeliveryService({
   flightForInvocation: (id) => runtime.flightForInvocation(id),
-  quarantineRecord: (entry, reason) => projection.quarantineRecord(entry, reason),
   postMessage: postConversationMessage,
   markDelivered: (invocationId, expected) => durableStore.runWrite(async () => {
     const current = runtime.flightForInvocation(invocationId);
@@ -4520,7 +4195,7 @@ function decisionCardWhere(actorId: string | undefined, sessionId: string | unde
 }
 
 const workRetry = new BrokerWorkRetryService({
-  nodeId, snapshot: () => journal.snapshot(), record: id => journal.getCollaborationRecord(id), durableStore,
+  nodeId, snapshot: () => runtime.snapshot(), record: id => journal.getCollaborationRecord(id), durableStore,
   apply: record => runtime.upsertCollaboration(record), appendEvent: event => runtime.appendCollaborationEvent(event),
   accept: request => deliveryAcceptanceService.accept(request),
   place: (before, after, context) => placeRuntimeChange(workLifecycleRegistry.forRecord(before), before, after, context),
@@ -4717,12 +4392,11 @@ const brokerService = createBrokerCoreService({
   isReconciledStaleFlightActivityItem,
   readChildServices: () => ({
     ...webControl.readChildServiceSnapshots(),
-    ...(jetStreamService ? { jetstream: jetStreamService.status() } : {}),
   }),
   readProjectionStatus: () => projection.statusSnapshot(),
-  readMemoryStatus: () => ({ storage: storageMonitor.status(), stateBudget: stateStorageBudget.status(), admission: commandAdmission.status(), requestReceipts: requestReceipts.status(), quarantine: projection.statusSnapshot().quarantine ?? null, journalCompaction: journal.liveCompactionStatus(), historyRotation: historyRotationPressure, storageMaintenance: storageMaintenance.status(), maintenance: memoryMaintenance?.status() ?? { enabled: false }, messageBodies: journal.messageBodyCacheStatus(), messageHistory: messageHistory?.status() ?? {enabled:false} }),
-  readStartupStatus: () => ({ ...startupTrafficGate.snapshot(), journal: journal.startupStatus() }),
-  readStorageStatus: () => ({ journal: journal.writeStatus() }),
+  readMemoryStatus: () => ({ storage: storageMonitor.status(), stateBudget: stateStorageBudget.status(), admission: commandAdmission.status(), requestReceipts: requestReceipts.status(), storageMaintenance: storageMaintenance.status(), spine: spineBridge.status() }),
+  readStartupStatus: () => startupTrafficGate.snapshot(),
+  readStorageStatus: () => ({ spine: spineBridge.status() }),
   budget: query => projection.budget(query),
   readHome: () => homeService.read(),
   readConversation: readDurableConversation,
@@ -5401,22 +5075,9 @@ const routeRequest = createBrokerHttpRouter({
   },
   requestReceipts,
   deliveryReceiptsOwnedByService: true,
-  readFlight: async id => runtime.flight(id)
-    ?? (sqliteDisabled ? historicalReader.read<FlightRecord>("flight", id) : (await projection.readFlights([id])).get(id)),
+  readFlight: async id => runtime.flight(id) ?? durableStore.getFlight(id),
   readMessage: readDurableMessage,
-  readHistoricalInvocationSnapshot: id => projection.readInvocationSnapshot(id),
-  historyQueries: { read: (kind, ids) => projection.readHistoricalRecords(kind, ids),
-    page: options => projection.pageHistoricalRecords(options) },
-  quarantineQueries: {
-    status: () => projection.statusSnapshot().quarantine ?? { openCount: 0, acknowledgedCount: 0, samples: [] },
-    list: options => projection.listQuarantine(options),
-    read: id => projection.readQuarantine(id),
-    acknowledge: id => projection.acknowledgeQuarantine(id),
-    defer: id => projection.deferQuarantine(id),
-    // Fence concurrent canonical updates while selecting the latest journal
-    // value; a retry only repairs the derived projection, never redispatches work.
-    retry: id => durableStore.runWrite(() => projection.retryQuarantine(id)),
-  },
+  readHistoricalInvocationSnapshot: async id => durableStore.readInvocationSnapshot(id),
   mcpEvents,
   meshFeedback: new MeshFeedback({
     supportDirectory,
@@ -5447,7 +5108,6 @@ const routeRequest = createBrokerHttpRouter({
     lifecycle: async (action, phase) => {
       const event = { id: createRuntimeId("event"), kind: "mesh.bridge.lifecycle" as const,
         ts: Date.now(), actorId: operatorActorId, nodeId, payload: { action, phase } };
-      await journal.appendEntries([{ kind: "control.event.record", event }]);
       controlStreams.streamRecordedEvent(event);
       publishControlEvent(event);
     },
@@ -5461,8 +5121,6 @@ const routeRequest = createBrokerHttpRouter({
         peer.keyId === keyId && !peer.revokedAt && (!peer.expiresAt || peer.expiresAt > Date.now())),
     },
   },
-  encodedSnapshotBodies: process.env.OPENSCOUT_BROKER_ENCODED_SNAPSHOT === "1",
-  onSnapshotFlushedBytes: memoryMaintenance ? (bytes) => memoryMaintenance.snapshotEncoded(bytes) : undefined,
   host,
   port,
   nodeId,
@@ -5777,104 +5435,6 @@ console.log(`[openscout-runtime] secret redaction armed (${secretRedaction.regis
   }
 }
 
-let projectionRetryDelayMs = 2_000;
-let projectionRetryTimer: ReturnType<typeof setTimeout> | undefined;
-
-async function restoreStartupProjection(): Promise<void> {
-  let canonicalStartupFailure = false;
-  try {
-    if (startupTrafficGate.snapshot().nextRetryAt !== undefined) {
-      await storageMonitor.refresh();
-      const pressure = storageMonitor.admissionPressure();
-      if (pressure) throw new Error(pressure);
-    }
-    if (shuttingDown) return;
-    projectionWarmStarted = true;
-    await projection.warm();
-    if (!sqliteDisabled) {
-      // Wait for the original replay, then schedule its accepted startup suffix
-      // before enabling live writes. No payload closure is retained for that
-      // suffix, and writes after its barrier queue strictly behind catch-up.
-      await projection.flush();
-      let catchUp: Promise<void> = Promise.resolve();
-      await durableStore.runWrite(async () => {
-        await controlEventWrites;
-        const boundary = await projection.captureStartupCatchUpBoundary();
-        catchUp = projection.catchUpStartup(boundary);
-        void catchUp.catch(() => {});
-        deferStartupProjection = false;
-      }).catch((error) => {
-        // A failed canonical event append or journal barrier is not a derived
-        // projection failure: never keep accepting writes on that evidence.
-        canonicalStartupFailure = true;
-        throw error;
-      });
-      await catchUp;
-      startupTrafficGate.restoringSessions();
-      const persistedObservedSessions = await projection.persistedActiveObservedSessionUpdates();
-      if (shuttingDown) return;
-      const status = projection.statusSnapshot();
-      if (status.state !== "ready") throw new Error(status.detail ?? "SQLite projection is unavailable.");
-      observedSessionReducer = new ObservedSessionReducer({
-        async applyObservedSessionBatch(updates) {
-          await projection.applyObservedSessionBatch(updates);
-          // Reuse bounded incremental scans. Never couple a transcript read
-          // failure to delivery or replay of the observed-session feed.
-          const active = updates.filter(update =>
-            ["codex", "claude", "antigravity", "pi"].includes(update.source) && update.lastEventKind !== "user");
-          if (!active.length) return;
-          try {
-            const usage = await readTailSessionUsage(active.map(update => update.sourceSessionId));
-            const records = usage.sessions.flatMap(session => {
-              const update = active.find(item => item.sourceSessionId === session.sessionId && item.source === session.source);
-              const record = update && transcriptBudgetUsage(session, update.sourceFreshAt);
-              return record ? [{ ...record, projectRoot: update?.projectRoot ?? undefined }] : [];
-            });
-            if (records.length) await projection.budget({ kind: "observations", records });
-          } catch (error) {
-            console.warn("[openscout-runtime] transcript metering unavailable", error);
-          }
-        },
-      });
-      if (persistedObservedSessions !== null) {
-        const hydration = observedSessionReducer.hydratePersistedActiveSessions(
-          persistedObservedSessions,
-        );
-        const lifecycleSeeds = replacePersistedActiveObservedSessionSeeds(
-          persistedObservedSessions.map((update) => ({
-            source: update.source,
-            sourceSessionId: update.sourceSessionId,
-            lastActivityAt: update.lastActivityAt,
-            project: update.project,
-            projectRoot: update.projectRoot,
-            cwd: update.cwd,
-          })),
-        );
-        if (hydration.dropped > 0 || lifecycleSeeds.dropped > 0) {
-          console.warn(
-            `[openscout-runtime] bounded observed-session restart seed: `
-            + `${hydration.hydrated} reducer rows, ${lifecycleSeeds.seeded} lifecycle rows, `
-            + `${hydration.dropped + lifecycleSeeds.dropped} dropped`,
-          );
-        }
-      }
-      unsubscribeObservedSessionReducer = subscribeObservedSessionReducer(observedSessionReducer);
-    }
-    deferStartupProjection = false;
-    startupTrafficGate.admitMutations();
-  } catch (error) {
-    if (shuttingDown) return;
-    if (canonicalStartupFailure) throw error;
-    // SQLite is derived. A healthy canonical journal still supports core
-    // registration and snapshots, but cannot certify projection-backed work.
-    deferStartupProjection = true;
-    projection.retireStartupWorker(error);
-    startupTrafficGate.degradeProjection(error, Date.now() + projectionRetryDelayMs);
-    projectionRetryDelayMs = Math.min(projectionRetryDelayMs * 2, 60_000);
-    console.error("[openscout-runtime] startup projection degraded; core remains available", startupTrafficGate.snapshot());
-  }
-}
-
 const brokerSocketRebindGuard = createUnixSocketRebindGuard({
   socketPath: brokerSocketPath,
   getServer: () => socketServer,
@@ -6003,17 +5563,12 @@ try {
     });
     a2aDeliveryWorker.start();
   }
-  // Expensive maintenance and initial message coverage run with listeners and
-  // safe registry commands available. Compaction completes before projection
-  // captures a byte boundary, so rename can never invalidate its replay cursor.
-  await journal.finishStartup();
   startupTrafficGate.admitHistory();
-  console.log(`[openscout-runtime] startup history ready ${JSON.stringify(startupTrafficGate.snapshot())}`);
   if (Number.isFinite(startupBoundaryTestDelayMs) && startupBoundaryTestDelayMs > 0) {
     await sleep(startupBoundaryTestDelayMs);
   }
   await bootstrapIdentityWrite;
-  await restoreStartupProjection();
+  startupTrafficGate.admitMutations();
   console.log(`[openscout-runtime] broker listening on 127.0.0.1:${port} (scope: ${advertiseScope}, url: ${brokerUrl})`);
   console.log(`[openscout-runtime] broker local socket ${brokerSocketPath}`);
   if (scoutbotProcessEnabled) scoutbotService.start();
@@ -6025,16 +5580,7 @@ try {
   }
   console.log(`[openscout-runtime] node ${nodeId} in mesh ${meshId}`);
   console.log(`[openscout-runtime] mesh trust: keyId ${nodeIdentityKeyId} fingerprint ${nodeIdentityFingerprint} (gate: ${effectiveGateMode()})`);
-  console.log(`[openscout-runtime] journal ${journalPath}`);
-  // Re-read the report after finishStartup(): under progressive startup the
-  // deferred compaction folds its real compactionMs/compactedBytes back in.
-  const finalLoadReport = journal.loadReport() ?? journalLoadReport;
-  console.log(
-    `[openscout-runtime] journal load ${finalLoadReport.totalMs}ms `
-    + `(scan ${finalLoadReport.scanMs}ms, compaction ${finalLoadReport.compactionMs}ms, `
-    + `${finalLoadReport.validEntries} entries, ${finalLoadReport.sourceBytes} -> ${finalLoadReport.compactedBytes} bytes, `
-    + `compactionReason ${finalLoadReport.compactionReason})`,
-  );
+  console.log(`[openscout-runtime] spine ${spineBridge.dbPath} (seq ${spineBridge.kernel.reader.head().seq})`);
   console.log(`[openscout-runtime] sqlite ${sqliteDisabled ? "disabled" : dbPath}`);
 } catch (error) {
   startupTrafficGate.fail(error);
@@ -6058,8 +5604,7 @@ try {
 
 const MB = 1024 * 1024;
 const storageFileLabels: Record<string, string> = {
-  journal: "journal", database: "database", databaseWal: "database log", historicalIndex: "history index",
-  quarantine: "quarantine", quarantineWal: "quarantine log",
+  spine: "spine", spineWal: "spine log", database: "database", databaseWal: "database log",
 };
 /** Raise or clear the flags of work that can fall behind. Health stays up. */
 function reportStorageHealthFlags(): void {
@@ -6070,10 +5615,6 @@ function reportStorageHealthFlags(): void {
     over.unshift(`free disk ${Math.round(storage.freeDiskBytes / MB)} MB, below the ${Math.round(storage.minimumFreeDiskBytes / MB)} MB reserve for durable writes`);
   }
   healthResponder.report("storage", over.length ? over.join("; ") : null);
-  const compaction = journal.liveCompactionStatus();
-  healthResponder.report("journal_compaction", compaction?.state === "budget"
-    ? `stopped at its scan budget after ${compaction.durationMs} ms; ${Math.round(compaction.sourceBytes / MB)} MB journal not compacted`
-    : null);
   const maintenance = storageMaintenance.status();
   healthResponder.report("storage_maintenance", maintenance.phase === "error" ? describeRuntimeFault(maintenance.lastError ?? "failed") : null);
   healthResponder.report("storage_budget", describeStateStorageBudgetHealth(stateStorageBudget.status()));
@@ -6195,12 +5736,6 @@ function sweepAndCompactMeshNodes(): void {
   } catch (error) {
     console.error("[openscout-runtime] mesh node compaction failed:", error);
   }
-}
-
-// Opt-in event transport. `start()` swallows its own failures: an absent or
-// broken NATS must degrade the transport, never the broker.
-if (jetStreamService) {
-  void jetStreamService.start();
 }
 
 // Heartbeat for relay-agent watchdogs: relays self-terminate once this file's
@@ -6335,7 +5870,6 @@ async function shutdownBroker(exitCode = 0): Promise<void> {
     return;
   }
   shuttingDown = true;
-  clearTimeout(projectionRetryTimer);
   routineRunner.stop();
   trackerRunner.stop();
   roleStageController?.close();
@@ -6380,11 +5914,6 @@ async function shutdownBroker(exitCode = 0): Promise<void> {
     console.warn("[openscout-runtime] managed stdio shutdown failed:", error);
   });
   await webControl.stop();
-  // Publisher-first, transport-last: the final checkpoint pass needs a live
-  // server to ack against, and an owned sidecar must outlive the broker's drain.
-  await jetStreamService?.stop().catch((error) => {
-    console.warn("[openscout-runtime] jetstream shutdown failed:", error);
-  });
   brokerSocketRebindGuard.stop();
   peerDelivery.stop();
   await healthResponder.stop();
@@ -6394,23 +5923,9 @@ async function shutdownBroker(exitCode = 0): Promise<void> {
   irohBridgeService?.stop();
   controlStreams.closeAll();
   trpcHandler.broadcastReconnectNotification();
-  unsubscribeObservedSessionReducer?.();
-  unsubscribeObservedSessionReducer = null;
-  await observedSessionReducer?.close({ flush: false }).catch((error) => {
-    console.warn("[openscout-runtime] observed session reducer shutdown failed:", error);
-  });
-  observedSessionReducer = null;
-  // The journal and harness transcripts are authoritative. The SQLite/native
-  // views are rebuildable and may still be queued behind startup replay, so a
-  // process stop must abandon that derived work instead of waiting without a
-  // bound and forcing the supervisor to SIGKILL the broker.
-  durableStore.abandonProjectedEntries();
-  projection.close();
   sharedControlPlaneStore?.close();
-  historicalReader.close();
   await Promise.all([closeServer(socketServer), closeServer(server)]);
-  spineBridge?.close();
-  await journal.close();
+  spineBridge.close();
   await unlink(brokerSocketPath).catch(() => undefined);
   await unlink(resolveOpenScoutSupportPaths().hostInfoPath).catch(() => undefined);
   process.exit(exitCode);
@@ -6440,31 +5955,4 @@ if (Number.isFinite(parentPid) && parentPid > 0 && parentPid !== process.pid) {
   parentWatcher.unref();
 }
 
-// A retry only reopens the derived SQLite worker. The broker, registered
-// sessions and canonical journal stay live while the storage fault clears.
-function coordinateWhenReady(): void {
-  if (shuttingDown) return;
-  const { mutationsAdmitted, nextRetryAt } = startupTrafficGate.snapshot();
-  if (mutationsAdmitted) {
-    startBrokerCoordination();
-    return;
-  }
-  if (nextRetryAt === undefined) return;
-  projectionRetryTimer = setTimeout(async () => {
-    try {
-      await restoreStartupProjection();
-    } catch (error) {
-      // A failed canonical append/barrier is fatal, just as on the first pass.
-      startupTrafficGate.fail(error);
-      console.error("[openscout-runtime] canonical startup recovery failed:", error);
-      await shutdownBroker(1);
-      return;
-    }
-    if (startupTrafficGate.snapshot().mutationsAdmitted) {
-      console.log("[openscout-runtime] startup projection recovered; dispatch ready");
-    }
-    coordinateWhenReady();
-  }, Math.max(0, nextRetryAt - Date.now()));
-  projectionRetryTimer.unref();
-}
-coordinateWhenReady();
+startBrokerCoordination();
