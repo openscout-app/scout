@@ -149,6 +149,7 @@ import type {
   ScoutAskSenderContext,
   ScoutAskWorkspace,
 } from "./ask-types.ts";
+import { isOperatorSenderId } from "./sender.ts";
 export {
   resolveHerdrAgentName,
   resolveHumanAskSenderName,
@@ -2654,7 +2655,11 @@ async function resolveConversationActorId(
   currentDirectory: string,
   displayName?: string,
 ): Promise<string> {
-  const normalized = actorId.trim() || OPERATOR_ID;
+  const trimmed = actorId.trim();
+  // Outside a project with no agent context, a person's sender id is the
+  // operator's name (see resolveScoutSenderId). That person is the operator,
+  // not a relay agent to register under their name.
+  const normalized = !trimmed || isOperatorSenderId(trimmed) ? OPERATOR_ID : trimmed;
   if (snapshot.agents[normalized] || snapshot.actors[normalized]) {
     return normalized;
   }

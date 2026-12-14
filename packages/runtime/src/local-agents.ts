@@ -2978,7 +2978,7 @@ function attachedPiEndpointLaunchArgs(endpoint: AgentEndpoint): string[] {
   );
 }
 
-function endpointInvocationPrompt(
+export function endpointInvocationPrompt(
   endpoint: AgentEndpoint,
   agentName: string,
   invocation: InvocationRequest,
@@ -3004,12 +3004,17 @@ function endpointInvocationPrompt(
     return invocation.task;
   }
 
-  if (sessionBacked) {
-    return buildAttachedSessionInvocationPrompt(invocation, agentName);
+  // An ACP turn's own answer is the reply: the runtime posts the result's
+  // output back to the conversation. The relay envelope would only reach the
+  // harness as text, and its transcript would show it as the operator's
+  // prompt. An ask that opts into explicit completion still needs the reply
+  // instructions, because a plain final answer does not complete it.
+  if (endpoint.transport.endsWith("_acp") && !hasExplicitCompletion(invocation)) {
+    return buildPlainAcpInvocationPrompt(invocation);
   }
 
-  if (endpoint.transport === "antigravity_acp") {
-    return buildPlainAcpInvocationPrompt(invocation);
+  if (sessionBacked) {
+    return buildAttachedSessionInvocationPrompt(invocation, agentName);
   }
 
   return buildLocalAgentDirectInvocationPrompt(agentName, invocation);
