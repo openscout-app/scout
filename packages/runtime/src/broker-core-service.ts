@@ -79,6 +79,13 @@ type BrokerCoreProjection = {
   }) => Promise<ActivityItem[]>;
 };
 
+export type BrokerCoreDurableCounts = {
+  conversations: number;
+  messages: number;
+  flights: number;
+  collaborationRecords: number;
+};
+
 type BrokerCoreJournal = {
   listCollaborationRecords: (options?: {
     conversationId?: string;
@@ -114,6 +121,7 @@ type BrokerCoreJournal = {
     limit?: number;
     askedLabel?: string;
   }) => ScoutDispatchRecord[];
+  readDurableCounts?: () => BrokerCoreDurableCounts;
 };
 
 type BrokerCoreThreadEvents = {
@@ -148,6 +156,7 @@ export type BrokerCoreServiceDeps = {
   readStartupStatus?: () => ScoutBrokerStartupStatus;
   readStorageStatus?: () => ScoutBrokerStorageStatus;
   readMemoryStatus?: () => unknown;
+  readDurableCounts?: () => BrokerCoreDurableCounts;
   budget?: ActiveScoutBrokerService["budget"];
   readHome?: () => Promise<unknown>;
   readMeshNodeState?: (query?: import("./mesh-node-state.js").MeshNodeStateQuery) => Promise<unknown> | unknown;
@@ -910,6 +919,7 @@ export function createBrokerCoreService(
       // Synchronous summary only: no detached copy of every historical map.
       const snapshot = deps.runtime.peek();
       const agentCounts = summarizeBrokerAgentCounts(snapshot, deps.nodeId);
+      const durableCounts = deps.readDurableCounts?.() ?? deps.journal.readDurableCounts?.();
       const startup = deps.readStartupStatus?.();
       const storage = deps.readStorageStatus?.();
       const spineMigration = (
@@ -964,11 +974,24 @@ export function createBrokerCoreService(
           retiredAgentRegistrations: agentCounts.retiredAgentRegistrations,
           oneTimeAgentCards: agentCounts.oneTimeAgentCards,
           persistentAgentCards: agentCounts.persistentAgentCards,
-          conversations: Object.keys(snapshot.conversations).length,
-          messages: startup?.historyReady === false ? null : messageRecordCount(snapshot.messages),
-          flights: Object.keys(snapshot.flights).length,
-          collaborationRecords: Object.keys(snapshot.collaborationRecords)
-            .length,
+          conversations: Math.max(
+            Object.keys(snapshot.conversations).length,
+            durableCounts?.conversations ?? 0,
+          ),
+          messages: startup?.historyReady === false
+            ? null
+            : Math.max(
+                messageRecordCount(snapshot.messages),
+                durableCounts?.messages ?? 0,
+              ),
+          flights: Math.max(
+            Object.keys(snapshot.flights).length,
+            durableCounts?.flights ?? 0,
+          ),
+          collaborationRecords: Math.max(
+            Object.keys(snapshot.collaborationRecords).length,
+            durableCounts?.collaborationRecords ?? 0,
+          ),
         },
       };
     },

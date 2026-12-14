@@ -797,6 +797,19 @@ export class SpineReaderPool {
     return this.blobs.readUtf8(sha256);
   }
 
+  /**
+   * Consistent durable row counts for core control-plane collections within a
+   * single read transaction. Used by `/health` so counts stay truthful across
+   * restarts without hydrating historical messages into RAM.
+   */
+  countCoreCollections(): { conversations: number; messages: number; flights: number } {
+    return this.withReadTx((db) => ({
+      conversations: db.query<{ count: number }>("SELECT COUNT(*) AS count FROM conversation").get()?.count ?? 0,
+      messages: db.query<{ count: number }>("SELECT COUNT(*) AS count FROM message").get()?.count ?? 0,
+      flights: db.query<{ count: number }>("SELECT COUNT(*) AS count FROM flight").get()?.count ?? 0,
+    }));
+  }
+
   explainQueryPlan(sql: string, params: readonly (string | number | null)[] = []): SpineExplainRow[] {
     const stmt = this.pickReader().query<SpineExplainRow>(`EXPLAIN QUERY PLAN ${sql}`);
     try {

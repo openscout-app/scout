@@ -4420,6 +4420,7 @@ const brokerService = createBrokerCoreService({
   threadEvents,
   readMessage: readDurableMessage,
   readMessages: (query) => journal.listMessages(query, runtime.snapshot().conversations),
+  readDurableCounts: () => journal.readDurableCounts(),
   isReconciledStaleFlightActivityItem,
   readChildServices: () => ({
     ...webControl.readChildServiceSnapshots(),

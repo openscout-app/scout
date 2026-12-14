@@ -982,6 +982,90 @@ test("health does not report an empty history while coverage is pending", async 
   expect((await service.readHealth()).counts?.messages).toBeNull();
 });
 
+test("health reports durable store totals when RAM snapshot has zero historical messages", async () => {
+  const snapshot = createRuntimeRegistrySnapshot();
+  const baseDeps = {
+    baseUrl: "http://broker.test",
+    nodeId: "node-1",
+    meshId: "mesh-1",
+    localNode: {
+      id: "node-1",
+      meshId: "mesh-1",
+      name: "node-1",
+      advertiseScope: "local" as const,
+      registeredAt: 1,
+      lastSeenAt: 1,
+    },
+    runtime: {
+      snapshot: () => snapshot,
+      peek: () => snapshot,
+    },
+    projection: {
+      listActivityItems: async () => [],
+    },
+    journal: {
+      listCollaborationRecords: () => [],
+      listCollaborationEvents: () => [],
+      listDeliveries: () => [],
+      listDeliveryAttempts: () => [],
+      listScoutDispatches: () => [],
+      readDurableCounts: () => ({
+        conversations: 14,
+        messages: 420,
+        flights: 37,
+        collaborationRecords: 19,
+      }),
+    },
+    threadEvents: {
+      replay: async () => [],
+      snapshot: async (conversationId: string) => ({
+        conversation: snapshot.conversations[conversationId]!,
+        latestSeq: 0,
+        messages: [],
+        collaboration: [],
+        activeFlights: [],
+      }),
+      openWatch: async (request: { watcherId: string; conversationId: string; afterSeq?: number }) => ({
+        watchId: `${request.watcherId}-watch`,
+        conversationId: request.conversationId,
+        authorityNodeId: "node-1",
+        acceptedAfterSeq: request.afterSeq ?? 0,
+        latestSeq: 0,
+        leaseExpiresAt: 999,
+        mode: "snapshot_then_stream" as const,
+      }),
+      renewWatch: async (request: { watchId: string }) => ({
+        watchId: request.watchId,
+        leaseExpiresAt: 999,
+      }),
+      closeWatch: async () => {},
+    },
+    isReconciledStaleFlightActivityItem: () => false,
+    executeCommand: async () => ({ ok: true }),
+  };
+
+  const service = createBrokerCoreService(baseDeps);
+  const health = await service.readHealth();
+  expect(health.counts).toMatchObject({
+    conversations: 14,
+    messages: 420,
+    flights: 37,
+    collaborationRecords: 19,
+  });
+
+  // Still suppresses message count while startup history coverage is pending.
+  const restoringService = createBrokerCoreService({
+    ...baseDeps,
+    readStartupStatus: () => ({ state: "restoring", mutationsAdmitted: false, historyReady: false }),
+  });
+  expect((await restoringService.readHealth()).counts).toMatchObject({
+    conversations: 14,
+    messages: null,
+    flights: 37,
+    collaborationRecords: 19,
+  });
+});
+
 test("collaboration history rejects partial or unstable cursors", async () => {
   const service = createReadOnlyBrokerCoreService(createRuntimeRegistrySnapshot());
   for (const query of [
