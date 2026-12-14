@@ -989,6 +989,10 @@ export type WaitForSpineFlightOptions = {
   legacyFallback?: SpineLegacyFlightFallback;
 };
 
+function isTerminalFlightState(state: string | null | undefined): boolean {
+  return state === "completed" || state === "failed" || state === "cancelled";
+}
+
 function isAcknowledgedFlightState(state: string | null | undefined): boolean {
   return state === "running" || state === "waiting" || state === "completed";
 }
@@ -1408,17 +1412,50 @@ export async function waitForSpineFlight(
   ): Promise<{ flight: ScoutFlightRecord | null; meta: { seq: number | null; store: string | null } }> => {
     const page = await client.list<Record<string, unknown>>(
       "flight",
-      { filter: { invocationId: invId }, limit: 10 },
+      { filter: { invocationId: invId }, limit: 20 },
       { signal },
     );
-    for (const raw of page.items) {
+    const ranked: Array<{
+      flight: ScoutFlightRecord;
+      generation: number;
+      timestamp: number;
+      terminal: boolean;
+      index: number;
+    }> = [];
+    for (let idx = 0; idx < page.items.length; idx += 1) {
+      const raw = page.items[idx];
       if (!isPlainRecord(raw)) continue;
       const candidate = normalizeFlightRecord(raw);
-      if (!candidate) continue;
-      if (candidate.invocationId !== invId) continue;
-      if (!supersededReplacementFlightId(candidate)) {
-        return { flight: candidate, meta: page.meta };
-      }
+      if (!candidate || candidate.invocationId !== invId) continue;
+      if (supersededReplacementFlightId(candidate)) continue;
+      const generation =
+        typeof raw.generation === "number" && Number.isFinite(raw.generation)
+          ? raw.generation
+          : 0;
+      const timestamp =
+        typeof candidate.completedAt === "number" && Number.isFinite(candidate.completedAt)
+          ? candidate.completedAt
+          : typeof raw.updatedAt === "number" && Number.isFinite(raw.updatedAt)
+            ? raw.updatedAt
+            : typeof candidate.startedAt === "number" && Number.isFinite(candidate.startedAt)
+              ? candidate.startedAt
+              : 0;
+      ranked.push({
+        flight: candidate,
+        generation,
+        timestamp,
+        terminal: isTerminalFlightState(candidate.state),
+        index: idx,
+      });
+    }
+    if (ranked.length > 0) {
+      ranked.sort((left, right) => {
+        if (right.generation !== left.generation) return right.generation - left.generation;
+        if (right.terminal !== left.terminal) return right.terminal ? 1 : -1;
+        if (right.timestamp !== left.timestamp) return right.timestamp - left.timestamp;
+        return left.index - right.index;
+      });
+      return { flight: ranked[0]!.flight, meta: page.meta };
     }
     if (page.items.length > 0 && isPlainRecord(page.items[0])) {
       const fallbackCandidate = normalizeFlightRecord(page.items[0]);
@@ -1429,43 +1466,67 @@ export async function waitForSpineFlight(
     return { flight: null, meta: page.meta };
   };
 
-  const reconcileSuperseded = async (
+  const reconcileInvocationFlight = async (
     candidate: ScoutFlightRecord,
     signal: AbortSignal,
-  ): Promise<ScoutFlightRecord | null> => {
-    if (exactFlight) return candidate;
-    const replacementId = supersededReplacementFlightId(candidate);
-    if (!replacementId) return candidate;
+  ): Promise<{ flight: ScoutFlightRecord | null; meta?: { seq: number | null; store: string | null } }> => {
+    if (exactFlight) return { flight: candidate };
 
     const invId = trackedInvocationId || candidate.invocationId;
-    if (!invId) return null;
-
-    try {
-      const got = await client.get<Record<string, unknown>>("flight", replacementId, { signal });
-      const replacement = parseSpineFlightOrThrow(got.record, `GET /v1/flight/${replacementId}`, got.meta);
-      if (
-        replacement.id === replacementId
-        && replacement.invocationId === invId
-        && !supersededReplacementFlightId(replacement)
-      ) {
-        return replacement;
+    const replacementId = supersededReplacementFlightId(candidate);
+    if (replacementId) {
+      if (!invId) return { flight: null };
+      try {
+        const got = await client.get<Record<string, unknown>>("flight", replacementId, { signal });
+        const replacement = parseSpineFlightOrThrow(got.record, `GET /v1/flight/${replacementId}`, got.meta);
+        if (
+          replacement.id === replacementId
+          && replacement.invocationId === invId
+          && !supersededReplacementFlightId(replacement)
+        ) {
+          return { flight: replacement, meta: got.meta };
+        }
+      } catch (error) {
+        if (!(error instanceof SpineError && error.status === 404)) {
+          throw error;
+        }
       }
-    } catch (error) {
-      if (!(error instanceof SpineError && error.status === 404)) {
+      const listed = await findLatestInvocationFlight(invId, signal);
+      if (
+        listed.flight
+        && listed.flight.id !== candidate.id
+        && listed.flight.invocationId === invId
+        && !supersededReplacementFlightId(listed.flight)
+      ) {
+        return { flight: listed.flight, meta: listed.meta };
+      }
+      return { flight: null, meta: listed.meta };
+    }
+
+    // For non-terminal non-exact waits with a known invocationId, reconcile via
+    // indexed `list("flight", { invocationId })` so an already-committed peer
+    // handoff flight (e.g. gen 2 completed before wait started or during resync)
+    // is discovered immediately without missing it in SSE `after=headSeq`.
+    if (!isTerminalFlightState(candidate.state) && invId) {
+      try {
+        const listed = await findLatestInvocationFlight(invId, signal);
+        if (
+          listed.flight
+          && listed.flight.invocationId === invId
+          && !supersededReplacementFlightId(listed.flight)
+        ) {
+          return { flight: listed.flight, meta: listed.meta };
+        }
+        return { flight: candidate, meta: listed.meta };
+      } catch (error) {
+        if (isSpineRouteNotFoundError(error)) {
+          return { flight: candidate };
+        }
         throw error;
       }
     }
 
-    const listed = await findLatestInvocationFlight(invId, signal);
-    if (
-      listed.flight
-      && listed.flight.id !== candidate.id
-      && listed.flight.invocationId === invId
-      && !supersededReplacementFlightId(listed.flight)
-    ) {
-      return listed.flight;
-    }
-    return null;
+    return { flight: candidate };
   };
 
   const explicitPollIntervalMs =
@@ -1557,9 +1618,13 @@ export async function waitForSpineFlight(
       throw makeTimeoutError();
     }
 
-    const authoritative = fetchedFlight
-      ? await runWithBudget((signal) => reconcileSuperseded(fetchedFlight!, signal))
-      : null;
+    const reconciled = fetchedFlight
+      ? await runWithBudget((signal) => reconcileInvocationFlight(fetchedFlight!, signal))
+      : { flight: null };
+    if (reconciled.meta && reconciled.meta.seq !== null) {
+      pointMeta = reconciled.meta;
+    }
+    const authoritative = reconciled.flight;
 
     if (authoritative) {
       if (expectedInvocationId && authoritative.invocationId !== expectedInvocationId) {
@@ -1693,7 +1758,8 @@ export async function waitForSpineFlight(
           continue;
         }
 
-        const nextAuthoritative = await reconcileSuperseded(candidate, streamLinked.signal);
+        const nextReconciled = await reconcileInvocationFlight(candidate, streamLinked.signal);
+        const nextAuthoritative = nextReconciled.flight;
         if (!nextAuthoritative) {
           continue;
         }

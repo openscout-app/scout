@@ -2619,4 +2619,95 @@ describe("Wave 2c CLI & MCP Spine cutover", () => {
       expect(live.seenPaths.some((p) => p.includes("/v1/snapshot"))).toBe(false);
     }
   });
+
+  test("R6-B1 regression: already-committed peer handoff flight resolves immediately across primary/shadow, SSE/polling, with/without invocationId, while exactFlight stays locked", async () => {
+    isolateOpenScoutEnv();
+
+    for (const mode of ["primary", "shadow"] as const) {
+      const nodeId = `node_r6b1_${mode}`;
+      const live = startLiveSpineServer({ nodeId, mountMode: mode });
+      live.kernel.writer.commitBatch([
+        {
+          op: "flight.put",
+          idem: `r6b1:${mode}:local`,
+          record: {
+            id: "flight-local",
+            invocationId: "inv-task",
+            generation: 1,
+            requesterId: "operator",
+            targetActorId: "agent-local",
+            targetAgentId: "agent-local",
+            state: "running",
+            summary: "local running",
+            startedAt: 1_710_000_000_100,
+          },
+        },
+        {
+          op: "flight.put",
+          idem: `r6b1:${mode}:home`,
+          record: {
+            id: "flight-home",
+            invocationId: "inv-task",
+            generation: 2,
+            requesterId: "operator",
+            targetActorId: "agent-home",
+            targetAgentId: "agent-home",
+            state: "completed",
+            output: "peer finished",
+            startedAt: 1_710_000_000_200,
+            completedAt: 1_710_000_000_300,
+          },
+        },
+      ]);
+
+      process.env.OPENSCOUT_SPINE_MODE = mode;
+
+      // Test all 4 combinations per mode (8 total across primary & shadow):
+      // useStream: true (SSE) vs false (polling) × invocationId provided vs omitted
+      for (const useStream of [true, false]) {
+        for (const invocationId of ["inv-task", undefined]) {
+          live.seenPaths.length = 0;
+          const handoffs: Array<{ from: string; to: string; invocationId: string }> = [];
+          const updates: string[] = [];
+
+          const result = await waitForScoutFlight(live.baseUrl, "flight-local", {
+            useStream,
+            ...(invocationId ? { invocationId } : {}),
+            timeoutSeconds: 2,
+            pollIntervalMs: 25,
+            onHandoff: (e) => handoffs.push({ from: e.fromFlightId, to: e.toFlightId, invocationId: e.invocationId }),
+            onUpdate: (_f, detail) => updates.push(detail),
+          });
+
+          expect(result.id).toBe("flight-home");
+          expect(result.state).toBe("completed");
+          expect(result.output).toBe("peer finished");
+          expect(handoffs).toEqual([{ from: "flight-local", to: "flight-home", invocationId: "inv-task" }]);
+          expect(updates.some((u) => u.includes("handoff flight-local -> flight-home"))).toBe(true);
+          expect(live.seenPaths.some((p) => p.includes("/v1/snapshot"))).toBe(false);
+          expect(live.seenPaths.some((p) => p.includes("/changes/stream"))).toBe(false);
+        }
+      }
+
+      // exactFlight: true MUST stay strictly locked to flight-local (never switch to flight-home)
+      live.seenPaths.length = 0;
+      const exactHandoffs: string[] = [];
+      let exactErr: unknown;
+      try {
+        await waitForScoutFlight(live.baseUrl, "flight-local", {
+          exactFlight: true,
+          invocationId: "inv-task",
+          timeoutSeconds: 0.08,
+          onHandoff: (e) => exactHandoffs.push(e.toFlightId),
+        });
+      } catch (err) {
+        exactErr = err;
+      }
+      expect(exactHandoffs).toHaveLength(0);
+      expect(exactErr).toBeInstanceOf(ScoutFlightWaitError);
+      expect((exactErr as ScoutFlightWaitError).kind).toBe("timeout");
+      expect((exactErr as ScoutFlightWaitError).flightId).toBe("flight-local");
+      expect(live.seenPaths.some((p) => p.includes("/v1/snapshot"))).toBe(false);
+    }
+  });
 });
