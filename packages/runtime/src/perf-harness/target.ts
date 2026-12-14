@@ -52,7 +52,8 @@ export function connect(
   async function ready(first: boolean) {
     const until = Date.now() + 15000;
     for (;;) {
-      if (server.child.exitCode !== null) throw new Error("Target exited during boot");
+      if (server.child.exitCode !== null || server.child.signalCode !== null)
+        throw new Error("Target exited during boot");
       try {
         if (kernel) {
           const head = await request("head", "/v1/head");

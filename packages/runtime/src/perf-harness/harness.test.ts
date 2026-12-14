@@ -1,7 +1,32 @@
 import { expect, test } from "bun:test";
 import { join } from "node:path";
+import { tmpdir } from "node:os";
+import { scoutAppSocketPath } from "../in-place/scout-app-socket.js";
+import { resolveOpenScoutSocketDirectory } from "../instance.js";
+import { childEnvironment } from "./process.js";
 import { profiles, run } from "./run.js";
 import { histogram, regressions, slope } from "./score.js";
+
+test("child socket resolution and service ports stay off the installed instance", () => {
+  const root = join(tmpdir(), "perf-isolation");
+  const env = childEnvironment(root);
+  expect(env.OPENSCOUT_SOCKET_DIR).toBe(join(root, "run"));
+  expect(env.OPENSCOUT_APP_SOCKET).toBe(join(root, "missing-app.sock"));
+  expect(resolveOpenScoutSocketDirectory({ env })).toBe(env.OPENSCOUT_SOCKET_DIR);
+  expect(scoutAppSocketPath(env)).toBe(env.OPENSCOUT_APP_SOCKET);
+  for (const value of [
+    env.OPENSCOUT_BROKER_PORT,
+    env.OPENSCOUT_LISTENING_PORT,
+    env.OPENSCOUT_WEB_PORT,
+    env.OPENSCOUT_WEB_TERMINAL_RELAY_PORT,
+    env.OPENSCOUT_PAIRING_PORT,
+    env.OPENSCOUT_JETSTREAM_PORT,
+    env.OPENSCOUT_JETSTREAM_MONITOR_PORT,
+  ]) {
+    const port = Number(value);
+    expect(Number.isInteger(port) && port > 0 && port <= 65533 && (port + 2 < 43100 || port >= 43200)).toBe(true);
+  }
+});
 
 test("exact nearest ranks, restart-adjusted slope and portable regression gates", () => {
   const h = histogram(Array.from({ length: 100 }, (_, i) => 100 - i));

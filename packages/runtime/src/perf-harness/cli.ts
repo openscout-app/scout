@@ -23,7 +23,30 @@ const config = { ...profiles[profile as keyof typeof profiles] };
 for (const key of Object.keys(config) as (keyof typeof config)[])
   if (values[key] !== undefined) config[key] = Number(values[key]);
 const base: Metrics | undefined = values.compare ? await Bun.file(values.compare).json() : undefined;
-const score = await run({ ...config, module: values.target ? resolve(values.target) : undefined });
+async function execute() {
+  const controller = new AbortController();
+  const interrupt = () => controller.abort(130);
+  const terminate = () => controller.abort(143);
+  process.on("SIGINT", interrupt);
+  process.on("SIGTERM", terminate);
+  try {
+    const result = await run(
+      { ...config, module: values.target ? resolve(values.target) : undefined },
+      Math.random,
+      controller.signal,
+    );
+    controller.signal.throwIfAborted();
+    return result;
+  } catch (error) {
+    if (!controller.signal.aborted) throw error;
+    // run() has now reaped its child and removed the temporary state.
+    process.exit(controller.signal.reason);
+  } finally {
+    process.off("SIGINT", interrupt);
+    process.off("SIGTERM", terminate);
+  }
+}
+const score = await execute();
 const failures = regressions(score, base);
 const json = JSON.stringify({ ...score, failures }, null, 2);
 if (values.save) await Bun.write(values.save, json + "\n");

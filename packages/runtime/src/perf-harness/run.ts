@@ -91,7 +91,7 @@ async function writeBatch(t: Target, i: number, acks: Ack[]) {
   acks.push({ kind: "decisions", ...question, field: "state", value: "open" });
 }
 
-export async function run(config: Config, random = Math.random) {
+export async function run(config: Config, random = Math.random, signal?: AbortSignal) {
   const { duration, writers, readers, subscribers, slow, kills } = config;
   if (
     ![writers, readers, subscribers, slow, kills].every(Number.isSafeInteger) ||
@@ -147,23 +147,34 @@ export async function run(config: Config, random = Math.random) {
   }
   try {
     for (let round = 0; round <= kills; round++) {
+      signal?.throwIfAborted();
       const server = launch(root, config.module);
       const t = connect(server, kernel, measure);
       const controller = new AbortController();
       const tasks: Promise<void>[] = [];
       let stopping = false;
+      const cancel = () => {
+        stopping = true;
+        controller.abort();
+        // Interrupt any in-flight HTTP operations. The finally block reaps
+        // the child before the outer cleanup removes its state.
+        void server.stop();
+      };
+      signal?.addEventListener("abort", cancel, { once: true });
       try {
         await t.ready(!round);
         if (round) {
           await verify(t);
           restarts++;
         }
+        signal?.throwIfAborted();
         const sample = async () => {
           const data = await server.sample();
           samples.push({ round, ms: performance.now() - start, ...data, maxBytes });
           if (data.rss > 1024 ** 3) throw new Error("RSS > 1 GiB");
         };
         await sample();
+        signal?.throwIfAborted();
         const clients = Array.from({ length: subscribers }, (_, i) =>
           subscribe(t, i < slow, streams, controller.signal, random),
         );
@@ -173,10 +184,13 @@ export async function run(config: Config, random = Math.random) {
           p.catch(failure.reject);
         };
         for (const c of clients) watch(c.done);
+        const interruptHandshake = () => failure.reject(signal?.reason);
+        signal?.addEventListener("abort", interruptHandshake, { once: true });
         const timeout = setTimeout(() => failure.reject(new Error("Timed out waiting for SSE headers")), 8000);
         try {
           await Promise.race([Promise.all(clients.map((c) => c.started)), failure.promise]);
         } finally {
+          signal?.removeEventListener("abort", interruptHandshake);
           clearTimeout(timeout);
         }
         const until = performance.now() + (duration * 1000) / (kills + 1);
@@ -228,6 +242,7 @@ export async function run(config: Config, random = Math.random) {
           if (result) acks.push({ kind: "messages", ...result, field: "body", value: m.body });
         } else await verify(t);
       } finally {
+        signal?.removeEventListener("abort", cancel);
         stopping = true;
         controller.abort();
         await Promise.allSettled(tasks);
