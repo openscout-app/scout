@@ -4,6 +4,8 @@ import { deliveryRequestMessageId } from "./broker-delivery-receipt-recovery.js"
 import { flatDispatchSessionId } from "./broker-session-wake.js";
 import { buildDispatchEnvelope } from "./scout-dispatcher.js";
 import type { InPlaceDelivery } from "./in-place/deliver.js";
+import { isSessionReplyHarness } from "./delivery-client.js";
+import { readAntigravitySessionWaitingState } from "./antigravity-session-records.js";
 
 type Accepted = Extract<ScoutDeliverResponse, { kind: "delivery" }>;
 type SessionInputAcceptance = {
@@ -14,7 +16,7 @@ type SessionInputAcceptance = {
 };
 
 export type SessionInputDeliveryOptions = {
-  submitSessionInput?: (input: { sessionId: string; harness: "claude" | "codex"; body: string }) => Promise<InPlaceDelivery>;
+  submitSessionInput?: (input: { sessionId: string; harness: ScoutSessionInputReceipt["harness"]; body: string }) => Promise<InPlaceDelivery>;
   upsertSessionInputActor?: (actor: ActorIdentity) => Promise<void>;
 };
 
@@ -33,7 +35,7 @@ export function validateSessionInputRequest(payload: ScoutDeliverRequest): void 
   const target = payload.target;
   if (payload.sessionDelivery !== "in_place_or_resume" || payload.intent !== "consult" || !payload.body.trim()
     || target?.kind !== "session_id" || !target.sessionId.trim()
-    || (target.harness !== "claude" && target.harness !== "codex")
+    || !isSessionReplyHarness(target.harness)
     || Object.keys(target).some(key => !["kind", "sessionId", "harness", "forkIfLive"].includes(key))
     || (target.forkIfLive && target.harness !== "codex")
     || payload.targetAgentId || payload.targetSessionId || payload.channel || payload.routePolicy
@@ -42,7 +44,7 @@ export function validateSessionInputRequest(payload: ScoutDeliverRequest): void 
     || payload.executionSource || payload.labels?.length
     || (payload.execution && Object.entries(payload.execution).some(([key, value]) => value !== undefined && (key !== "session" || value !== "existing")))
     || (payload.invocationMetadata && Object.keys(payload.invocationMetadata).some(key => !SESSION_INPUT_INVOCATION_METADATA_KEYS.has(key)))) {
-    throw new Error("session_input_unsupported: requires an exact local Claude or Codex session without attachments or execution options");
+    throw new Error("session_input_unsupported: requires a supported exact local session without attachments or execution options");
   }
 }
 
@@ -62,7 +64,7 @@ export function recoverSessionInputDelivery(message: MessageRecord | undefined, 
     || response.conversation?.id !== message.conversationId || receipt.routeKind !== "dm"
     || !response.targetAgentId || response.targetAgentId !== receipt.targetAgentId
     || submitted?.kind !== "in_place" || submitted.state !== "submitted"
-    || (submitted.harness !== "claude" && submitted.harness !== "codex")
+    || !isSessionReplyHarness(submitted.harness)
     || !["herdr", "orca", "tmux", "rex", "t3", "claude-channel", "scout-computer", "lattices", "scout-app"].includes(submitted.via)
     || typeof submitted.location !== "string" || !submitted.location
     || !submitted.sessionId || submitted.sessionId !== response.targetSessionId || submitted.sessionId !== receipt.targetSessionId) return null;
@@ -77,7 +79,7 @@ export async function acceptSessionInput(
   deps: BrokerDeliveryAcceptanceServiceOptions & SessionInputDeliveryOptions,
 ): Promise<ScoutDeliverResponse | null> {
   const target = payload.target;
-  if (target?.kind !== "session_id" || (target.harness !== "claude" && target.harness !== "codex")) throw new Error("invalid session input target");
+  if (target?.kind !== "session_id" || !isSessionReplyHarness(target.harness)) throw new Error("invalid session input target");
   if (!deps.submitSessionInput || !deps.upsertSessionInputActor) throw new Error("session_input_unsupported: broker cannot submit live input");
   const { requesterId, requesterNodeId, createdAt } = context;
   const sessionId = target.sessionId.trim();
@@ -101,6 +103,17 @@ export async function acceptSessionInput(
       "sandbox_session_input_denied",
       "Direct host session input is refused for an agent governed by a sandbox policy.",
     );
+  }
+  // Do not type a fresh prompt into a native question or resume a second
+  // copy while the original session is waiting for an answer (or its marker is unreadable).
+  if (harness === "antigravity") {
+    const waitingState = await readAntigravitySessionWaitingState(sessionId);
+    if (waitingState.state === "waiting") {
+      return reject("session_blocked", "Answer the pending question in Antigravity first.");
+    }
+    if (waitingState.state === "unreadable") {
+      return reject("session_blocked", "Could not verify Antigravity question state; check Antigravity before sending input.");
+    }
   }
   // Receipt reservation already exists. Any throw or uncertain external result remains unknown.
   let result: InPlaceDelivery;

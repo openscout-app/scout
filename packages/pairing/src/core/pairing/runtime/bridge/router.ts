@@ -81,9 +81,9 @@ import {
   sendScoutMobileComms,
   sendScoutMobileMessage,
 } from "../../../mobile/service.ts";
-import { askScoutQuestion, loadScoutBrokerContext, readPermissionHistory, savePermissionHistoryRule, readScoutBrokerTailRecent } from "../../../broker/service.ts";
-import { askMobileHarnessSession } from "../../../mobile/ask-session.ts";
-import { mobileTranscriptEvents, mobileTranscriptRefs } from "../../../mobile/session-transcript.ts";
+import { askScoutQuestion, loadScoutBrokerContext, lookupScoutAskReceipt, readPermissionHistory, savePermissionHistoryRule, readScoutBrokerTailRecent } from "../../../broker/service.ts";
+import { askMobileHarnessSession, MOBILE_ATTACHMENT_SESSION_SENDER_ID } from "../../../mobile/ask-session.ts";
+import { mobilePatchPaths, mobileTranscriptEvents, mobileTranscriptRefs } from "../../../mobile/session-transcript.ts";
 import { loadSessionRefObservePayload } from "../../../observe/service.ts";
 import { formatSessionRouteRef } from "../../../../shared/session-route-ref.ts";
 import { toSessionUpdate } from "../../../../models/screens/agents/agents-feed-article.ts";
@@ -530,7 +530,11 @@ function compactTranscriptStepLine(line: string): string | null {
       if (kind === "function_call" || kind === "custom_tool_call" || kind === "local_shell_call") {
         const next = { ...payload };
         if (typeof next.arguments === "string" && next.arguments.length > 2000) next.arguments = next.arguments.slice(0, 2000);
-        if (typeof next.input === "string") next.input = trimStepText(next.input);
+        if (typeof next.input === "string") {
+          const paths = mobilePatchPaths(next.name, next.input);
+          if (paths.length) next.patchPaths = paths;
+          next.input = trimStepText(next.input);
+        }
         return JSON.stringify({ type: entry.type, timestamp: entry.timestamp, payload: next });
       }
       if (kind === "function_call_output" || kind === "custom_tool_call_output") {
@@ -1742,6 +1746,20 @@ const mobileRouter = t.router({
   // Versioned wire name: old bridges reject before input instead of ignoring
   // a new field and repeating an unreceipted terminal submission.
   askSessionDurable: mobileAskSessionProcedure,
+  // A distinct route prevents older hosts stripping unknown fields and
+  // accepting only the words of an attachment-bearing reply.
+  askSessionWithAttachments: protectedMobileProcedure
+    .input(mobileAskSessionInputSchema.extend({
+      attachmentIds: z.array(z.string().min(1).max(64)).min(1).max(8),
+    }))
+    .mutation(({ input }) => askMobileHarnessSession(input, {
+      ask: askScoutQuestion,
+      lookupReceipt: lookupScoutAskReceipt,
+      // Bind attachment-bearing receipts to the immutable local operator actor ID
+      // so renaming the operator display name never shifts the receipt namespace.
+      senderId: MOBILE_ATTACHMENT_SESSION_SENDER_ID,
+      fallbackCurrentDirectory: resolveMobileCurrentDirectory(),
+    })),
 
   // Approve / Deny a Claude permission prompt in a Herdr pane: presses the
   // dialog's Yes or No, only while the dialog the phone was shown (`version`)

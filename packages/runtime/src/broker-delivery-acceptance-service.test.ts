@@ -544,6 +544,88 @@ describe("broker session input receipts", () => {
     } finally { await rm(directory, { recursive: true, force: true }); }
   });
 
+  test("submits an exact Antigravity reply once and replays the receipt", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "scout-session-antigravity-"));
+    try {
+      const submitted: string[] = [];
+      const harness = createHarness({ requestReceipts: new BrokerRequestReceipts(directory),
+        submitSessionInput: async input => { submitted.push(input.harness); return { ok: true, via: "herdr", location: "pane1" }; } });
+      const request: ScoutDeliverRequest = { ...payload, target: { kind: "session_id", sessionId: "native-1", harness: "antigravity" } };
+      for (let i = 0; i < 2; i++) {
+        expect(await harness.service.accept(request)).toMatchObject({ receipt: { inputSubmitted: { harness: "antigravity", sessionId: "native-1" } } });
+      }
+      expect(submitted).toEqual(["antigravity"]);
+    } finally { await rm(directory, { recursive: true, force: true }); }
+  });
+
+  test("blocks Antigravity replies when waiting, oversized-written, or unreadable, and allows expired markers", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "scout-session-antigravity-guard-"));
+    const recordsDir = await mkdtemp(join(tmpdir(), "scout-agy-guard-records-"));
+    const previousDir = process.env.OPENSCOUT_ANTIGRAVITY_SESSIONS_DIR;
+    process.env.OPENSCOUT_ANTIGRAVITY_SESSIONS_DIR = recordsDir;
+    const sessionId = "5c314a48-8459-68e6-ca42-837436a0aecc";
+    try {
+      const { ANTIGRAVITY_WAITING_TTL_MS, writeAntigravitySessionRecord } = await import("./antigravity-session-records.js");
+      let submits = 0;
+      const makeHarness = () => createHarness({
+        requestReceipts: new BrokerRequestReceipts(directory),
+        submitSessionInput: async () => { submits += 1; return { ok: true, via: "herdr", location: "pane1" }; },
+      });
+
+      // 1. Oversized ask_question written via production writer stays bounded and blocks input.
+      await writeAntigravitySessionRecord({
+        sessionId,
+        cwd: "/tmp/project",
+        transcriptPath: null,
+        status: "waiting",
+        waitingFor: "Waiting on ask_question",
+        statusUpdatedAt: Date.now(),
+        toolCall: { id: "toolu_big", name: "ask_question", args: { prompt: "x".repeat(70_000) } },
+      }, { directory: recordsDir });
+      const blockedBig = await makeHarness().service.accept({
+        ...payload,
+        requestId: "agy-guard-big",
+        target: { kind: "session_id", sessionId, harness: "antigravity" },
+      });
+      expect(blockedBig).toMatchObject({ kind: "rejected", rejection: { sessionWakeReason: "session_blocked" } });
+      expect(submits).toBe(0);
+
+      // 2. Corrupted/unreadable record fails closed as session_blocked.
+      const { writeFileSync } = await import("node:fs");
+      writeFileSync(join(recordsDir, `${sessionId}.json`), "{corrupt");
+      const blockedCorrupt = await makeHarness().service.accept({
+        ...payload,
+        requestId: "agy-guard-corrupt",
+        target: { kind: "session_id", sessionId, harness: "antigravity" },
+      });
+      expect(blockedCorrupt).toMatchObject({ kind: "rejected", rejection: { sessionWakeReason: "session_blocked" } });
+      expect(submits).toBe(0);
+
+      // 3. Expired waiting marker permits submission.
+      await writeAntigravitySessionRecord({
+        sessionId,
+        cwd: "/tmp/project",
+        transcriptPath: null,
+        status: "waiting",
+        waitingFor: "Old question",
+        statusUpdatedAt: Date.now() - ANTIGRAVITY_WAITING_TTL_MS - 10_000,
+        toolCall: null,
+      }, { directory: recordsDir });
+      const allowed = await makeHarness().service.accept({
+        ...payload,
+        requestId: "agy-guard-expired",
+        target: { kind: "session_id", sessionId, harness: "antigravity" },
+      });
+      expect(allowed).toMatchObject({ kind: "delivery", accepted: true });
+      expect(submits).toBe(1);
+    } finally {
+      if (previousDir === undefined) delete process.env.OPENSCOUT_ANTIGRAVITY_SESSIONS_DIR;
+      else process.env.OPENSCOUT_ANTIGRAVITY_SESSIONS_DIR = previousDir;
+      await rm(directory, { recursive: true, force: true });
+      await rm(recordsDir, { recursive: true, force: true });
+    }
+  });
+
   test("accepts the attribution and request id the broker router stamps on a reply", async () => {
     const directory = await mkdtemp(join(tmpdir(), "scout-session-attribution-"));
     try {

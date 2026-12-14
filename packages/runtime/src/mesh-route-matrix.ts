@@ -310,6 +310,7 @@ const MESH_ROUTE_MATRIX: Record<string, MeshRouteTier> = {
   "GET /v1/repo-watch/warm": "local",
   // Receipt recovery exposes requester results and may persist recovered state.
   "GET /v1/request-receipts/:id": "local",
+  "POST /v1/request-receipts/:id/close-unaccepted": "local",
   "GET /v1/roles/assignments": "local",
   "GET /v1/roles/catalog": "local",
   "GET /v1/roles/slots": "local",

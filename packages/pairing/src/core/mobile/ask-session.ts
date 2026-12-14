@@ -1,19 +1,30 @@
-import { scoutSessionReplyTarget, validateScoutSessionReplyResult } from "@openscout/runtime/client";
+import { basename } from "node:path";
+import { isSessionReplyHarness, scoutSessionReplyTarget, validateScoutSessionReplyResult } from "@openscout/runtime/client";
+import { sessionAttachmentReference } from "../pairing/runtime/bridge/fileserver.ts";
 // Reply from the phone to a harness session Scout did not start (seen in the
 // transcript tail: session id, harness, cwd). A session open somewhere gets
 // the words where it runs — its Herdr pane, its Orca terminal, its tmux pane, or its terminal tab
 // (see @openscout/runtime/harnesses). Only a session nothing holds is resumed, as an
 // exact-session ask. Replies never split off into a fork or a background copy.
 
-import type { ScoutSessionInputReceipt } from "@openscout/protocol";
+import type { ScoutDeliverResponse, ScoutSessionInputReceipt } from "@openscout/protocol";
 
-import type { ScoutAskResult, askScoutQuestion } from "../broker/service.ts";
+import type { ScoutAskResult, askScoutQuestion, lookupScoutAskReceipt } from "../broker/service.ts";
+
+/**
+ * Immutable requester namespace for attachment-bearing mobile session replies.
+ * Never derive this from the configurable operator display name: renaming the
+ * operator before a 6-hour attachment expiry must not shift receipt lookup into
+ * a different requester namespace.
+ */
+export const MOBILE_ATTACHMENT_SESSION_SENDER_ID = "operator";
 
 export type MobileAskSessionInput = {
   sessionId: string;
   harness?: string | null;
   cwd?: string | null;
   body: string;
+  attachmentIds?: string[];
   clientMessageId?: string | null;
 };
 
@@ -40,10 +51,11 @@ export type MobileAskSessionResult =
       flightId?: string;
       messageId?: string;
     }
-  | { ok: false; code: string; message: string };
+  | { ok: false; code: string; message: string; requestProvenUnaccepted?: boolean };
 
 export type MobileAskSessionDeps = {
   ask: typeof askScoutQuestion;
+  lookupReceipt?: typeof lookupScoutAskReceipt;
   senderId: string;
   /** Sender context when the phone sends no cwd. */
   fallbackCurrentDirectory?: string;
@@ -52,6 +64,7 @@ export type MobileAskSessionDeps = {
 };
 
 const REFUSAL_MESSAGES: Record<string, string> = {
+  attachment_unavailable: "An upload expired or is missing on this host. Check the thread before attaching the file again.",
   empty_body: "Type a reply before sending.",
   request_id_required: "Update the app on this device before sending this reply.",
   session_input_unsupported: "Update Scout on this Mac before sending replies into open sessions.",
@@ -75,45 +88,23 @@ const REFUSAL_MESSAGES: Record<string, string> = {
   delivery_failed: "Scout couldn't deliver this reply.",
 };
 
-export function mobileAskSessionRefusal(code: string): { ok: false; code: string; message: string } {
-  return { ok: false, code, message: REFUSAL_MESSAGES[code] ?? REFUSAL_MESSAGES.delivery_failed! };
+export function mobileAskSessionRefusal(
+  code: string,
+  options?: { requestProvenUnaccepted?: boolean },
+): { ok: false; code: string; message: string; requestProvenUnaccepted?: boolean } {
+  return {
+    ok: false,
+    code,
+    message: REFUSAL_MESSAGES[code] ?? REFUSAL_MESSAGES.delivery_failed!,
+    ...(options?.requestProvenUnaccepted ? { requestProvenUnaccepted: true } : {}),
+  };
 }
 
-export async function askMobileHarnessSession(
-  input: MobileAskSessionInput,
-  deps: MobileAskSessionDeps,
-): Promise<MobileAskSessionResult> {
-  const sessionId = input.sessionId.trim();
-  const harness = input.harness?.trim() ?? "";
-  const body = input.body.trim();
-  if (!body) return mobileAskSessionRefusal("empty_body");
-  if (!sessionId) return mobileAskSessionRefusal("session_unknown");
-
-  if (!input.clientMessageId?.trim()) return mobileAskSessionRefusal("request_id_required");
-  if (harness !== "claude" && harness !== "codex") return mobileAskSessionRefusal("session_not_resumable");
-
-  // The broker reserves one durable command before typing or resuming.
-  const cwd = input.cwd?.trim() || undefined;
-  let result: ScoutAskResult;
-  try {
-    result = await deps.ask({
-      senderId: deps.senderId,
-      target: scoutSessionReplyTarget(sessionId, harness),
-      body,
-      sessionDelivery: "in_place_or_resume",
-      clientMessageId: input.clientMessageId ?? null,
-      // Sender-context only: the broker wakes the session in the cwd recorded
-      // in its own transcript, not this directory.
-      currentDirectory: cwd ?? deps.fallbackCurrentDirectory,
-      source: deps.source ?? "scout-mobile",
-    });
-  } catch (error) {
-    const detail = error instanceof Error ? error.message : String(error);
-    const code = ["request_id_required", "session_input_unsupported", "request_outcome_unknown"]
-      .find(candidate => detail.includes(candidate));
-    return mobileAskSessionRefusal(code ?? "delivery_unconfirmed");
-  }
-
+function sessionReplyResultFromAsk(
+  expected: { sessionId: string; harness: ScoutSessionInputReceipt["harness"] },
+  result: ScoutAskResult,
+): MobileAskSessionResult {
+  const { sessionId, harness } = expected;
   if (!result.usedBroker) return mobileAskSessionRefusal("broker_unavailable");
   if (!result.conversationId || result.unresolvedTarget !== undefined) {
     const diagnostic = result.targetDiagnostic;
@@ -142,4 +133,156 @@ export async function askMobileHarnessSession(
     ...(result.flight?.id ? { flightId: result.flight.id } : {}),
     ...(result.messageId ? { messageId: result.messageId } : {}),
   };
+}
+
+const inFlightSessionReplies = new Map<string, number>();
+
+function matchesExpiredAttachmentDelivery(
+  expected: {
+    sessionId: string;
+    harness: ScoutSessionInputReceipt["harness"];
+    body: string;
+    attachmentIds: string[];
+    clientMessageId: string;
+  },
+  delivery: Extract<ScoutDeliverResponse, { kind: "delivery" }>,
+): boolean {
+  const messageBody = delivery.message?.body;
+  if (typeof messageBody !== "string") return false;
+  const recordedClientMessageId = delivery.message?.metadata?.clientMessageId;
+  if (typeof recordedClientMessageId === "string" && recordedClientMessageId !== expected.clientMessageId) {
+    return false;
+  }
+  const expectedPrefix = `${expected.body || "Review the attached files."}\nAttached files on this host:\n`;
+  if (!messageBody.startsWith(expectedPrefix)) return false;
+  const refLines = messageBody.slice(expectedPrefix.length).split("\n");
+  if (refLines.length !== expected.attachmentIds.length) return false;
+  for (let i = 0; i < expected.attachmentIds.length; i++) {
+    const id = expected.attachmentIds[i]!;
+    if (!/^att-[a-f0-9-]{36}$/.test(id)) return false;
+    let parsed: unknown;
+    try { parsed = JSON.parse(refLines[i]!); } catch { return false; }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return false;
+    const path = (parsed as { path?: unknown }).path;
+    if (typeof path !== "string" || basename(path) !== id) return false;
+  }
+  const inputSubmitted = delivery.receipt?.inputSubmitted;
+  if (inputSubmitted) {
+    return inputSubmitted.sessionId === expected.sessionId && inputSubmitted.harness === expected.harness;
+  }
+  const recordedSessionId = delivery.message?.metadata?.targetSessionId;
+  const sessionMatches = delivery.receipt?.targetLabel === `session:${expected.sessionId}`
+    || delivery.targetSessionId === expected.sessionId
+    || recordedSessionId === expected.sessionId;
+  if (!sessionMatches) return false;
+  const flatSuffix = `-${expected.sessionId}`;
+  const flatHarness = typeof delivery.targetAgentId === "string"
+    && delivery.targetAgentId.startsWith("flat-")
+    && delivery.targetAgentId.endsWith(flatSuffix)
+    ? delivery.targetAgentId.slice("flat-".length, -flatSuffix.length)
+    : undefined;
+  const recordedHarness = typeof delivery.flight?.metadata?.harness === "string"
+    ? delivery.flight.metadata.harness
+    : typeof delivery.message?.metadata?.targetHarness === "string"
+    ? delivery.message.metadata.targetHarness
+    : flatHarness;
+  // Require positive harness evidence; never replay when harness provenance is absent.
+  if (!recordedHarness || recordedHarness !== expected.harness) return false;
+  return true;
+}
+
+export async function askMobileHarnessSession(
+  input: MobileAskSessionInput,
+  deps: MobileAskSessionDeps,
+): Promise<MobileAskSessionResult> {
+  const sessionId = input.sessionId.trim();
+  const harness = input.harness?.trim() ?? "";
+  const originalBody = input.body.trim();
+  let body = originalBody;
+  if (!body && !input.attachmentIds?.length) return mobileAskSessionRefusal("empty_body");
+  if (!sessionId) return mobileAskSessionRefusal("session_unknown");
+
+  const clientMessageId = input.clientMessageId?.trim();
+  if (!clientMessageId) return mobileAskSessionRefusal("request_id_required");
+  if (!isSessionReplyHarness(harness)) return mobileAskSessionRefusal("session_not_resumable");
+  const cwd = input.cwd?.trim() || undefined;
+  const target = scoutSessionReplyTarget(sessionId, harness);
+  const inFlightKey = `${deps.senderId}\0${clientMessageId}`;
+  if (input.attachmentIds?.length) {
+    const references = input.attachmentIds.map(sessionAttachmentReference);
+    if (references.includes(null)) {
+      if ((inFlightSessionReplies.get(inFlightKey) ?? 0) > 0) {
+        return mobileAskSessionRefusal("request_outcome_unknown");
+      }
+      if (deps.lookupReceipt) {
+        let lookup;
+        try {
+          lookup = await deps.lookupReceipt({
+            senderId: deps.senderId,
+            clientMessageId,
+            target,
+            currentDirectory: cwd ?? deps.fallbackCurrentDirectory,
+          });
+        } catch (error) {
+          const detail = error instanceof Error ? error.message : String(error);
+          const code = ["request_id_required", "session_input_unsupported", "request_outcome_unknown"]
+            .find(candidate => detail.includes(candidate));
+          return mobileAskSessionRefusal(code ?? "delivery_unconfirmed");
+        }
+        if (!lookup.usedBroker) return mobileAskSessionRefusal("broker_unavailable");
+        if (lookup.state !== "done") {
+          if (lookup.state === "failed") {
+            return mobileAskSessionRefusal("attachment_unavailable", { requestProvenUnaccepted: true });
+          }
+          return mobileAskSessionRefusal("request_outcome_unknown");
+        }
+        if (lookup.delivery.kind !== "delivery") {
+          return mobileAskSessionRefusal("attachment_unavailable", { requestProvenUnaccepted: true });
+        }
+        if (!matchesExpiredAttachmentDelivery({
+          sessionId,
+          harness,
+          body: originalBody,
+          attachmentIds: input.attachmentIds,
+          clientMessageId,
+        }, lookup.delivery)) {
+          return mobileAskSessionRefusal("request_outcome_unknown");
+        }
+        return sessionReplyResultFromAsk({ sessionId, harness }, lookup.result);
+      }
+      return mobileAskSessionRefusal("attachment_unavailable");
+    }
+    body = [body || "Review the attached files.", "Attached files on this host:", ...references].join("\n");
+  }
+
+  // The broker reserves one durable command before typing or resuming.
+  let result: ScoutAskResult;
+  inFlightSessionReplies.set(inFlightKey, (inFlightSessionReplies.get(inFlightKey) ?? 0) + 1);
+  try {
+    result = await deps.ask({
+      senderId: deps.senderId,
+      target,
+      body,
+      sessionDelivery: "in_place_or_resume",
+      clientMessageId,
+      // Preserve legacy text-only request fingerprints across upgrades; only the
+      // new attachment-bearing path records targetHarness for resumed replay verification.
+      ...(input.attachmentIds?.length ? { messageMetadata: { targetHarness: harness } } : {}),
+      // Sender-context only: the broker wakes the session in the cwd recorded
+      // in its own transcript, not this directory.
+      currentDirectory: cwd ?? deps.fallbackCurrentDirectory,
+      source: deps.source ?? "scout-mobile",
+    });
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error);
+    const code = ["request_id_required", "session_input_unsupported", "request_outcome_unknown"]
+      .find(candidate => detail.includes(candidate));
+    return mobileAskSessionRefusal(code ?? "delivery_unconfirmed");
+  } finally {
+    const remaining = (inFlightSessionReplies.get(inFlightKey) ?? 1) - 1;
+    if (remaining <= 0) inFlightSessionReplies.delete(inFlightKey);
+    else inFlightSessionReplies.set(inFlightKey, remaining);
+  }
+
+  return sessionReplyResultFromAsk({ sessionId, harness }, result);
 }

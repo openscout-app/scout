@@ -5141,6 +5141,62 @@ export function createBrokerHttpRouter(
     return;
   }
 
+  const closeReceiptMatch = method === "POST"
+    ? url.pathname.match(/^\/v1\/request-receipts\/([^/]+)\/close-unaccepted$/)
+    : null;
+  if (closeReceiptMatch) {
+    if (request.transportContext?.guest) { json(response, 403, { error: "access_denied" }); return; }
+    if (access.restricted()) { json(response, 403, { error: "forbidden" }); return; }
+    try {
+      const key = decodeURIComponent(closeReceiptMatch[1]!);
+      const body = await readRequestBody<{
+        requesterId?: string;
+        operation?: string;
+        code?: string;
+        message?: string;
+        evidence?: string;
+      }>(request);
+      const operation = typeof body?.operation === "string" && body.operation.trim() ? body.operation.trim() : "deliver";
+      const code = typeof body?.code === "string" && body.code.trim() ? body.code.trim() : "attachment_unavailable";
+      const message = typeof body?.message === "string" && body.message.trim() ? body.message.trim() : code;
+      const evidence = typeof body?.evidence === "string" && body.evidence.trim() ? body.evidence.trim() : "closed_unaccepted";
+      const snapshot = currentAttributionSnapshot();
+      const attribution = brokerAttributionFor({
+        claimedActorId: typeof body?.requesterId === "string" ? body.requesterId : undefined,
+        context: request.transportContext,
+        personActorIds: brokerPersonActorIds(snapshot),
+      });
+      const requesterId = attribution.actorId;
+      const reconcile = async (): Promise<unknown | null> => {
+        const snap = currentAttributionSnapshot();
+        if (operation === "deliver") {
+          const recovered = await deliveryAcceptanceService.recoverReceipt?.(requesterId, key);
+          if (recovered) return recovered;
+          const messageRec = Object.values(snap.messages ?? {}).find(m => m.actorId === requesterId && m.metadata?.requestId === key);
+          const invocation = messageRec && Object.values(snap.invocations ?? {}).find(i => i.messageId === messageRec.id);
+          const flight = invocation && runtime.flightForInvocation(invocation.id);
+          const conversation = messageRec && snap.conversations[messageRec.conversationId];
+          if (messageRec && conversation && (flight || messageRec.metadata?.requestIntent === "tell")) {
+            return {
+              kind: "delivery", accepted: true, conversation, message: messageRec,
+              ...(flight ? { flight, targetAgentId: flight.targetAgentId } : {}),
+            };
+          }
+        } else if (operation === "invoke") {
+          const invocation = Object.values(snap.invocations ?? {}).find(i => i.requesterId === requesterId && i.requestId === key);
+          const flight = invocation && runtime.flightForInvocation(invocation.id);
+          if (invocation && flight) {
+            return { accepted: true, invocationId: invocation.id, flightId: flight.id, targetAgentId: flight.targetAgentId, state: flight.state, flight };
+          }
+        }
+        return null;
+      };
+      const receipt = await requestReceipts.closeIfAbsent(requesterId, key, operation, { message, code, evidence }, reconcile);
+      json(response, 200, { receipt });
+    } catch (error) { badRequest(response, error); }
+    return;
+  }
+
   if (method === "GET" && url.pathname.startsWith("/v1/request-receipts/")) {
     try {
       const key = decodeURIComponent(url.pathname.slice("/v1/request-receipts/".length));

@@ -257,6 +257,18 @@ describe("BrokerOperatorAttentionService", () => {
     expect(JSON.stringify(alert)).not.toContain("customer-data");
   });
 
+  test("a native question retains the harness and session without a registered agent", async () => {
+    const harness = createHarness({});
+    await harness.service.sendNativeQuestionAlert({
+      itemId: "native-question-1", agentId: "native:antigravity:s1", requesterNodeId: "node-1",
+      agentHarness: "antigravity", sessionId: "s1", view: { view: "turn.question.open", question: "Which folder?" },
+    });
+    expect(harness.alerts[0]).toMatchObject({
+      payload: { kind: "native_question", sessionId: "s1" },
+      notification: { sender: { harness: "antigravity" }, route: { open: "inbox", sessionId: "s1" } },
+    });
+  });
+
   test("a permission dialog pushes as an active permission request named for the agent, opened in the inbox", async () => {
     const harness = createHarness({
       agentDisplayName: (actorId) => actorId === "session-abc123" ? "web-schumann-15" : undefined,

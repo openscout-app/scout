@@ -1,5 +1,12 @@
 import { expect, test } from "bun:test";
-import { mobileTranscriptEvents, mobileTranscriptRefs } from "./session-transcript.ts";
+import { mobilePatchPaths, mobileTranscriptEvents, mobileTranscriptRefs } from "./session-transcript.ts";
+
+test("wrapped patch paths survive compacting long tool input without treating code as a path", () => {
+  const source = "store('sample', 'some code')\n".repeat(90);
+  expect(mobilePatchPaths("exec", source)).toEqual([]);
+  expect(mobilePatchPaths("exec", source + "await tools.apply_patch(\n*** Begin Patch\n*** Update File: src/A B.swift\n*** Add File: src/B.swift\n*** End Patch\n)"))
+    .toEqual(["src/A B.swift", "src/B.swift"]);
+});
 
 test("mobile keeps a permission transcript scoped to the requested harness", () => {
   expect(mobileTranscriptRefs("shared", "antigravity")).toEqual(["session:antigravity:shared"]);

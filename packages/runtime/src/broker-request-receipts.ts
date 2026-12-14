@@ -121,6 +121,66 @@ export class BrokerRequestReceipts {
     try { return await this.read(this.path(requesterId, requestId, operation), lease); }
     finally { lease.release(); }
   }
+  /**
+   * Authoritatively resolve or fence a request key without executing it.
+   * - If an operation for this key is currently in flight, returns `unknown` immediately.
+   * - If a durable receipt exists (`done`, `failed`, or unrecoverable `unknown`), returns it.
+   * - If `absent` or `retryable`, durably fences the key as `failed` so no delayed or
+   *   overlapping retry with the same key can subsequently execute.
+   */
+  async closeIfAbsent(
+    requesterId: string,
+    requestId: string,
+    operation: string,
+    failure: NonNullable<RequestReceipt["failure"]>,
+    reconcile?: () => Promise<unknown | null>,
+  ): Promise<RequestReceipt> {
+    if (!requesterId || !requestId.trim() || requestId.length > 256 || !operation.trim()) {
+      throw new Error("invalid requester/request id");
+    }
+    if (!failure.code.trim() || !failure.evidence.trim()) {
+      throw new TypeError("proven failures require a code and evidence");
+    }
+    const key = this.path(requesterId, requestId, operation);
+    const active = this.running.get(key);
+    if (active) {
+      return { requesterId, requestId, operation, fingerprint: active.fingerprint ?? "", state: "unknown" };
+    }
+    const lease = this.reserve(0);
+    const pending = Promise.resolve().then(async (): Promise<RequestReceipt> => {
+      const prior = await this.read(key, lease);
+      if (prior) {
+        if (prior.state === "done") return prior;
+        if (prior.state === "failed") {
+          // A prior save() may have renamed the failed receipt before failing its
+          // directory sync. Re-confirm directory durability before certifying the fence.
+          await this.ensureDirectory(prior);
+          await this.syncDirectory(prior);
+          return prior;
+        }
+        if (prior.state === "unknown") {
+          const recovered = await reconcile?.();
+          if (recovered !== undefined && recovered !== null) {
+            const done: RequestReceipt = { ...prior, state: "done", result: recovered };
+            await this.save(done, lease);
+            return done;
+          }
+          return prior;
+        }
+        const fenced: RequestReceipt = { ...prior, state: "failed", failure };
+        await this.save(fenced, lease);
+        return fenced;
+      }
+      const fingerprint = createHash("sha256")
+        .update(canonicalRequest({ closedUnaccepted: true, requesterId, requestId, operation, code: failure.code, evidence: failure.evidence }))
+        .digest("hex");
+      const fenced: RequestReceipt = { requesterId, requestId, operation, fingerprint, state: "failed", failure };
+      await this.save(fenced, lease);
+      return fenced;
+    }).finally(() => { this.running.delete(key); lease.release(); });
+    this.running.set(key, { promise: pending });
+    return pending;
+  }
   private ensureDirectory(record: Readonly<RequestReceipt>): Promise<void> {
     if (!this.directoryReady) {
       this.directoryReady = (async () => {
@@ -151,6 +211,12 @@ export class BrokerRequestReceipts {
     }
     return this.directoryReady;
   }
+  private async syncDirectory(record: Readonly<RequestReceipt>): Promise<void> {
+    const directory = await open(this.directory, "r");
+    try {
+      if (this.options.sync) await this.options.sync(directory, "directory", record); else await directory.sync();
+    } finally { await directory.close(); }
+  }
   private async save(record: RequestReceipt, lease: ReceiptLease): Promise<void> {
     const payload = JSON.stringify(record);
     lease.resize(Buffer.byteLength(payload));
@@ -164,10 +230,7 @@ export class BrokerRequestReceipts {
         if (this.options.sync) await this.options.sync(file, "file", record); else await file.sync();
       } finally { await file.close(); }
       await rename(temporary, path);
-      const directory = await open(this.directory, "r");
-      try {
-        if (this.options.sync) await this.options.sync(directory, "directory", record); else await directory.sync();
-      } finally { await directory.close(); }
+      await this.syncDirectory(record);
     } catch (error) {
       // A failed directory sync may leave an unknown reservation. Preserve it:
       // absence of a successful receipt never authorizes another execution.
@@ -199,6 +262,9 @@ export class BrokerRequestReceipts {
     if (receipt.state === "failed") {
       const failure = receipt.failure!;
       throw new ProvenRequestFailure(failure.message, failure.code, failure.evidence);
+    }
+    if (receipt.state !== "done") {
+      throw new Error("request_outcome_unknown: reconcile this request; do not replace it");
     }
     return receipt.result as T;
   }
