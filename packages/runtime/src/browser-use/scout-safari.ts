@@ -7,11 +7,12 @@
 import { spawn } from "node:child_process";
 import { access } from "node:fs/promises";
 import { constants } from "node:fs";
-import type {
-  BrowserActionRequest,
-  BrowserAdapterHealth,
-  BrowserLease,
-  BrowserReceipt,
+import {
+  validateBrowserTabId,
+  type BrowserActionRequest,
+  type BrowserAdapterHealth,
+  type BrowserLease,
+  type BrowserReceipt,
 } from "@openscout/protocol";
 import type { BrowserAdapter } from "./adapter.js";
 
@@ -97,6 +98,47 @@ export function createScoutSafariAdapter(options: ScoutSafariAdapterOptions = {}
 
     async execute(request: BrowserActionRequest, lease?: BrowserLease): Promise<BrowserReceipt> {
       const at = Date.now();
+      if (request.tabId !== undefined) {
+        const validatedTabId = validateBrowserTabId(request.tabId);
+        if (!validatedTabId.ok) {
+          return {
+            ok: false,
+            action: request.action,
+            adapter: "scout-safari",
+            mode: request.mode ?? lease?.mode ?? "managed",
+            leaseId: lease?.leaseId,
+            url: request.url,
+            controlAvailable: false,
+            error: validatedTabId.error,
+            data: { code: "invalid_tab_id" },
+            at,
+          };
+        }
+      }
+      if (
+        request.action === "close"
+        && request.scope === "browser"
+        && (request.mode === "regular"
+          || lease?.mode === "regular"
+          || request.mode === "companion"
+          || lease?.mode === "companion"
+          || request.profileScope === "scout-scoped"
+          || request.profileScope === "personal"
+          || lease?.profileScope === "scout-scoped"
+          || lease?.profileScope === "personal")
+      ) {
+        return {
+          ok: false,
+          action: "close",
+          adapter: "scout-safari",
+          mode: "regular",
+          leaseId: lease?.leaseId,
+          controlAvailable: false,
+          error: "Refusing to close the user's regular Safari window; close individual tabs or quit Safari directly.",
+          data: { code: "regular_browser_close_refused" },
+          at,
+        };
+      }
       const status = await this.health();
       if (!status.available) {
         return {
@@ -243,6 +285,29 @@ end run`;
         }
 
         if (request.action === "close") {
+          if (
+            request.scope === "browser"
+            && (request.mode === "regular"
+              || lease?.mode === "regular"
+              || request.mode === "companion"
+              || lease?.mode === "companion"
+              || request.profileScope === "scout-scoped"
+              || request.profileScope === "personal"
+              || lease?.profileScope === "scout-scoped"
+              || lease?.profileScope === "personal")
+          ) {
+            return {
+              ok: false,
+              action: "close",
+              adapter: "scout-safari",
+              mode: "regular",
+              leaseId: lease?.leaseId,
+              controlAvailable: false,
+              error: "Refusing to close the user's regular Safari window; close individual tabs or quit Safari directly.",
+              data: { code: "regular_browser_close_refused" },
+              at,
+            };
+          }
           const script = request.scope === "browser"
             ? `tell application "Safari" to close front window`
             : `tell application "Safari" to close current tab of front window`;

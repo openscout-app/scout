@@ -139,6 +139,8 @@ describe("Browser Use virtual agent space & supervision", () => {
     expect(resolveBrowserScreenSpace({ action: "open", driverId: "a" }, "scout-native", {})).toBe("agent");
     expect(resolveBrowserScreenSpace({ action: "open", driverId: "a", screen: "live" }, "scout-native", {})).toBe("live");
     expect(resolveBrowserScreenSpace({ action: "open", driverId: "a", mode: "regular" }, "scout-native", {})).toBe("live");
+    expect(resolveBrowserScreenSpace({ action: "open", driverId: "a", profileScope: "scout-scoped" }, "scout-native", {})).toBe("live");
+    expect(resolveBrowserScreenSpace({ action: "open", driverId: "a", profileScope: "personal" }, "scout-native", {})).toBe("live");
     expect(resolveBrowserScreenSpace({ action: "open", driverId: "a" }, "scout-companion", {})).toBe("live");
     expect(resolveBrowserScreenSpace({ action: "open", driverId: "a" }, "scout-native", { SCOUT_BROWSER_SCREEN: "live" })).toBe("live");
     expect(resolveBrowserScreenSpace({ action: "open", driverId: "a" }, "scout-native", { SCOUT_BROWSER_SCREEN: "direct" })).toBe("live");

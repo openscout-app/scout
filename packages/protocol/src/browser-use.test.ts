@@ -5,6 +5,8 @@ import {
   isSecretCutoffOrigin,
   normalizeOrigin,
   pickBrowserAdapter,
+  validateBrowserTabId,
+  validateBrowserUrl,
   type BrowserAdapterHealth,
 } from "./browser-use.js";
 
@@ -28,6 +30,28 @@ describe("browser-use protocol helpers", () => {
     const policy = { secretCutoffOrigins: ["https://console.example.com"] };
     expect(isSecretCutoffOrigin("https://console.example.com/api-keys", policy)).toBe(true);
     expect(isSecretCutoffOrigin("https://docs.example.com/", policy)).toBe(false);
+  });
+
+  test("validateBrowserUrl rejects switch-shaped inputs and disallowed schemes", () => {
+    expect(validateBrowserUrl("https://openscout.app/docs")).toEqual({ ok: true, url: "https://openscout.app/docs" });
+    expect(validateBrowserUrl("http://127.0.0.1:43120/")).toEqual({ ok: true, url: "http://127.0.0.1:43120/" });
+    expect(validateBrowserUrl("about:blank")).toEqual({ ok: true, url: "about:blank" });
+    expect(validateBrowserUrl("file:///tmp/demo.html")).toEqual({ ok: true, url: "file:///tmp/demo.html" });
+
+    expect(validateBrowserUrl("--user-data-dir=/foreign").ok).toBe(false);
+    expect(validateBrowserUrl("-v").ok).toBe(false);
+    expect(validateBrowserUrl("javascript:alert(1)").ok).toBe(false);
+    expect(validateBrowserUrl("data:text/html,hi").ok).toBe(false);
+    expect(validateBrowserUrl("https://example.com/\x00evil").ok).toBe(false);
+    expect(validateBrowserUrl("   ").ok).toBe(false);
+  });
+
+  test("validateBrowserTabId accepts valid non-empty IDs and rejects blank or control-character IDs", () => {
+    expect(validateBrowserTabId("tab-1")).toEqual({ ok: true, tabId: "tab-1" });
+    expect(validateBrowserTabId("  tab-2  ")).toEqual({ ok: true, tabId: "tab-2" });
+    expect(validateBrowserTabId("").ok).toBe(false);
+    expect(validateBrowserTabId("   \t\n").ok).toBe(false);
+    expect(validateBrowserTabId("tab\x001").ok).toBe(false);
   });
 
   test("pickBrowserAdapter prefers Scout companion, then Scout native, then external", () => {
