@@ -83,6 +83,14 @@ export type VerifyShadowOptions = {
   maxDivergenceSamples?: number;
   /** Optional IDs evicted from legacy RAM by history.rotate but intentionally retained in Spine. */
   retainedHistoricalIds?: Partial<Record<SpineCollection, ReadonlySet<string>>>;
+  /**
+   * Optional composite member IDs (`memberCompositeId(conversationId, actorId)`) whose
+   * historical read cursor was purged when Spine deleted the removed participant row.
+   * If that actor is later re-added without a new `conversation.read_cursor.upsert`, Spine
+   * starts the re-added member with a fresh `[0, 0, null]` cursor while legacy
+   * `FileBackedBrokerJournal` still retains the pre-removal cursor in `snapshot.readCursors`.
+   */
+  purgedMemberCursors?: ReadonlySet<string>;
 };
 
 /**
@@ -581,12 +589,14 @@ export class SpineShadowMirror implements BrokerCommittedEntryPublisher {
       const entry = entries[idx]!;
       validateBrokerJournalEntry(entry);
       let subIndex = 0;
+      const entryNum = options.startEntryIndex + idx;
       const makeIdem = (kind: string, id: string): string => {
-        const key = `${options.idemPrefix}:${options.startEntryIndex + idx}:${subIndex}:${kind}:${id}`;
+        const key = `${options.idemPrefix}:${entryNum}:${subIndex}:${kind}:${id}`;
         subIndex += 1;
         return key;
       };
-      const mapped = this.translateEntry(entry, makeIdem, accessors);
+      const peekPrimaryIdem = (kind: string, id: string): string => `${options.idemPrefix}:${entryNum}:0:${kind}:${id}`;
+      const mapped = this.translateEntry(entry, makeIdem, accessors, peekPrimaryIdem);
       if (mapped.length === 0) {
         ignoredEntries += 1;
         continue;
@@ -612,9 +622,10 @@ export class SpineShadowMirror implements BrokerCommittedEntryPublisher {
   ): void {
     if (commands.length > 0) {
       const results = this.writer.commitBatch(commands, options);
-      const last = results[results.length - 1];
-      if (last) {
-        this.stats.lastSeq = last.seq;
+      for (const res of results) {
+        if (res.seq > this.stats.lastSeq) {
+          this.stats.lastSeq = res.seq;
+        }
       }
     } else if (options?.journalSyncJson !== undefined || options?.beforeCommitInTx) {
       this.writer.commitBatch([], options);
@@ -753,7 +764,10 @@ export class SpineShadowMirror implements BrokerCommittedEntryPublisher {
         }
         return this.nextIdem(prefix, kind, id);
       };
-      const mapped = this.translateEntry(entry, makeIdem, accessors);
+      const peekPrimaryIdem = deterministicBase !== undefined
+        ? (kind: string, id: string): string => `${prefix}:${deterministicBase + idx}:0:${kind}:${id}`
+        : undefined;
+      const mapped = this.translateEntry(entry, makeIdem, accessors, peekPrimaryIdem);
       if (mapped.length === 0) {
         this.stats.ignoredEntries += 1;
         continue;
@@ -767,9 +781,10 @@ export class SpineShadowMirror implements BrokerCommittedEntryPublisher {
         journalSyncJson: options?.journalSyncJson,
         beforeCommitInTx: options?.beforeCommitInTx,
       });
-      const last = results[results.length - 1];
-      if (last) {
-        this.stats.lastSeq = last.seq;
+      for (const res of results) {
+        if (res.seq > this.stats.lastSeq) {
+          this.stats.lastSeq = res.seq;
+        }
       }
     } else if (options?.journalSyncJson !== undefined || options?.beforeCommitInTx) {
       this.writer.commitBatch([], {
@@ -803,6 +818,7 @@ export class SpineShadowMirror implements BrokerCommittedEntryPublisher {
       setMember: (conversationId: string, actorId: string, record: SpineMemberRecord | null) => void;
       listMemberActorIdsForConversation: (conversationId: string) => Set<string>;
     },
+    peekPrimaryIdem?: (kind: string, id: string) => string,
   ): SpineCommand[] {
     switch (entry.kind) {
       case "node.upsert": {
@@ -849,6 +865,15 @@ export class SpineShadowMirror implements BrokerCommittedEntryPublisher {
       }
 
       case "agent.delete": {
+        if (
+          peekPrimaryIdem
+          && (
+            this.reader.hasReceipt("actor.put", peekPrimaryIdem(entry.kind, `${entry.agentId}:strip`))
+            || this.reader.hasReceipt("actor.del", peekPrimaryIdem(entry.kind, entry.agentId))
+          )
+        ) {
+          return [];
+        }
         const cmds: SpineCommand[] = [];
         const existing = overlay.readActor(entry.agentId);
         const existingActor = existing?._legacyActor as RuntimeActorIdentity | undefined;
@@ -927,11 +952,19 @@ export class SpineShadowMirror implements BrokerCommittedEntryPublisher {
       case "conversation.upsert": {
         const conv = entry.conversation;
         const record: SpineConversationRecord = { ...conv };
-        const cmds: SpineCommand[] = [{
+        const primaryIdem = makeIdem(entry.kind, conv.id);
+        const primaryCmd: SpineCommand = {
           op: "conversation.put",
-          idem: makeIdem(entry.kind, conv.id),
+          idem: primaryIdem,
           record,
-        }];
+        };
+        // Committed-replay guard: if this exact journal entry's primary command is already
+        // in request_receipt, skip recomputing state-dependent member diffs against later DB
+        // state (which would otherwise emit bogus member.del commands against newer members).
+        if (peekPrimaryIdem && this.reader.hasReceipt("conversation.put", primaryIdem)) {
+          return [primaryCmd];
+        }
+        const cmds: SpineCommand[] = [primaryCmd];
 
         const currentMembers = overlay.listMemberActorIdsForConversation(conv.id);
         const nextParticipants = new Set<string>();
@@ -978,6 +1011,10 @@ export class SpineShadowMirror implements BrokerCommittedEntryPublisher {
 
       case "conversation.read_cursor.upsert": {
         const cur = entry.cursor;
+        const primaryIdem = makeIdem(entry.kind, memberCompositeId(cur.conversationId, cur.actorId));
+        if (peekPrimaryIdem && this.reader.hasReceipt("member.put", primaryIdem)) {
+          return [];
+        }
         const existing = overlay.readMember(cur.conversationId, cur.actorId);
         const preservedMembership: Record<string, unknown> = {};
         if (existing) {
@@ -1008,7 +1045,7 @@ export class SpineShadowMirror implements BrokerCommittedEntryPublisher {
         overlay.setMember(cur.conversationId, cur.actorId, record);
         return [{
           op: "member.put",
-          idem: makeIdem(entry.kind, memberCompositeId(cur.conversationId, cur.actorId)),
+          idem: primaryIdem,
           record,
         }];
       }
@@ -1127,6 +1164,7 @@ export function applyEntriesToLegacyState(
     snapshot: RuntimeRegistrySnapshot;
     deliveries: Map<string, DeliveryIntent>;
     evictedIds?: Record<SpineCollection, Set<string>>;
+    purgedMemberCursors?: Set<string>;
   },
   entries: readonly BrokerJournalEntry[],
 ): void {
@@ -1170,13 +1208,16 @@ export function applyEntriesToLegacyState(
         delete state.snapshot.actors[entry.actorId];
         break;
       case "conversation.upsert": {
+        // Keep `state.snapshot` 100% identical to `FileBackedBrokerJournal.apply()` (never mutate readCursors).
         state.snapshot.conversations[entry.conversation.id] = entry.conversation;
-        const nextParticipants = new Set(
-          (entry.conversation.participantIds ?? []).filter((id) => id.trim().length > 0),
-        );
-        for (const [key, cur] of Object.entries(state.snapshot.readCursors)) {
-          if (cur.conversationId === entry.conversation.id && !nextParticipants.has(cur.actorId)) {
-            delete state.snapshot.readCursors[key];
+        if (state.purgedMemberCursors) {
+          const nextParticipants = new Set(
+            (entry.conversation.participantIds ?? []).filter((id) => id.trim().length > 0),
+          );
+          for (const cur of Object.values(state.snapshot.readCursors)) {
+            if (cur.conversationId === entry.conversation.id && !nextParticipants.has(cur.actorId)) {
+              state.purgedMemberCursors.add(memberCompositeId(cur.conversationId, cur.actorId));
+            }
           }
         }
         break;
@@ -1187,9 +1228,11 @@ export function applyEntriesToLegacyState(
       case "message.record":
         state.snapshot.messages[entry.message.id] = entry.message;
         break;
-      case "conversation.read_cursor.upsert":
-        state.snapshot.readCursors[memberCompositeId(entry.cursor.conversationId, entry.cursor.actorId)] = entry.cursor;
+      case "conversation.read_cursor.upsert": {
+        state.snapshot.readCursors[`${entry.cursor.conversationId}\u0000${entry.cursor.actorId}`] = entry.cursor;
+        state.purgedMemberCursors?.delete(memberCompositeId(entry.cursor.conversationId, entry.cursor.actorId));
         break;
+      }
       case "invocation.record":
         state.snapshot.invocations[entry.invocation.id] = {
           ...entry.invocation,
@@ -1250,10 +1293,12 @@ export function createEmptyLegacyReplayState(): {
   snapshot: RuntimeRegistrySnapshot;
   deliveries: Map<string, DeliveryIntent>;
   evictedIds: Record<SpineCollection, Set<string>>;
+  purgedMemberCursors: Set<string>;
 } {
   return {
     snapshot: createRuntimeRegistrySnapshot(),
     deliveries: new Map(),
+    purgedMemberCursors: new Set(),
     evictedIds: {
       node: new Set(),
       actor: new Set(),
@@ -1490,28 +1535,39 @@ export function verifyShadowEquivalence(
     retained?.conversation,
   );
 
-  // 5. Members (authoritative union of conversation.participantIds and live read cursors)
+  // 5. Members (authoritative Spine membership contract over unmodified legacy state):
+  //    - Every active `(conv.id, actorId)` in `conversations[id].participantIds`, enriched
+  //      with `readCursors[key]` unless that cursor was purged by an earlier participant
+  //      removal (`options.purgedMemberCursors`) before a later re-add without a fresh cursor.
+  //    - Any standalone `readCursor` whose `conversationId` has no `conversations[id]` entry.
+  //    - Pruned `readCursors` for actors no longer in `conversations[id].participantIds` are
+  //      intentionally ignored because Spine deletes removed participants via `member.del`.
+  const purgedMemberCursors = options.purgedMemberCursors;
   const legacyReadCursors = new Map<string, ConversationReadCursor>();
   for (const cur of Object.values(legacyState.snapshot.readCursors)) {
     legacyReadCursors.set(memberCompositeId(cur.conversationId, cur.actorId), cur);
   }
   const legacyMembers = new Map<string, unknown>();
+  const activeLegacyCursorKeys = new Set<string>();
   for (const conv of Object.values(legacyState.snapshot.conversations)) {
     for (const actorId of conv.participantIds ?? []) {
       if (actorId.trim().length === 0) continue;
       const key = memberCompositeId(conv.id, actorId);
-      legacyMembers.set(key, projectExpectedMemberFields(conv.id, actorId, legacyReadCursors.get(key)));
+      const cur = purgedMemberCursors?.has(key) ? undefined : legacyReadCursors.get(key);
+      if (cur) activeLegacyCursorKeys.add(key);
+      legacyMembers.set(key, projectExpectedMemberFields(conv.id, actorId, cur));
     }
   }
   for (const [key, cur] of legacyReadCursors) {
-    if (!legacyMembers.has(key)) {
+    if (!legacyState.snapshot.conversations[cur.conversationId]) {
+      activeLegacyCursorKeys.add(key);
       legacyMembers.set(key, projectExpectedMemberFields(cur.conversationId, cur.actorId, cur));
     }
   }
   const spineMembers = new Map<string, unknown>();
   for (const row of drainAllPages(spineReader, "member")) {
     const key = memberCompositeId(row.conversationId as string, row.actorId as string);
-    spineMembers.set(key, projectSpineMemberFields(row, legacyReadCursors.has(key)));
+    spineMembers.set(key, projectSpineMemberFields(row, activeLegacyCursorKeys.has(key)));
   }
   counts.members = compareCollection("members", legacyMembers, spineMembers, divergences, maxSamples, retained?.member);
 

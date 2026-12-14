@@ -1130,8 +1130,10 @@ describe("Spine Hard Kernel — schema, writer, reader & invariants", () => {
       kernel.writer.getJournalSyncJson();
       kernel.writer.setJournalSyncJson(null);
 
-      // Exercise head, get across ALL 13 collections, changes, and every indexed list filter on page 1 + cursor page 2.
+      // Exercise head, hasReceipt, get across ALL 13 collections, changes, and every indexed list filter on page 1 + cursor page 2.
       kernel.reader.head();
+      expect(kernel.reader.hasReceipt("node.put", "p_n1")).toBe(true);
+      expect(kernel.reader.hasReceipt("node.put", "missing_idem")).toBe(false);
       for (const coll of SPINE_COLLECTIONS) {
         const id = coll === "member" ? memberCompositeId("c1", "a1") : "x1";
         kernel.reader.get(coll, id);

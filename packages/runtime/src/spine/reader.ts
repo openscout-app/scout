@@ -14,6 +14,7 @@ import {
   type SpineChangesOptions,
   type SpineChangesResult,
   type SpineCollection,
+  type SpineCommand,
   type SpineHead,
   type SpineListOptions,
   type SpineListResult,
@@ -26,6 +27,8 @@ const MAX_SAFE_SQLITE_INT = 9007199254740991;
 const DEFAULT_POOL_SIZE = 2;
 
 export const SPINE_CHANGES_LOG_SQL = "SELECT seq, ts, coll, id, rev, op FROM log WHERE seq > ?1 ORDER BY seq ASC LIMIT ?2";
+export const SPINE_HAS_RECEIPT_SQL =
+  "SELECT 1 AS found FROM request_receipt WHERE requester_id = ?1 AND operation = ?2 AND request_id = ?3 LIMIT 1";
 export const SPINE_POINT_MESSAGE_SQL = "SELECT body_ref_only, body_blob_sha256, body_bytes, data_json FROM message WHERE id = ?1";
 export const SPINE_POINT_MEMBER_SQL = "SELECT data_json FROM member WHERE conversation_id = ?1 AND actor_id = ?2";
 export const SPINE_POINT_CONVERSATION_SQL =
@@ -478,6 +481,15 @@ export class SpineReaderPool {
 
   head(): SpineHead {
     return this.withReadTx((db) => readSpineHead(db));
+  }
+
+  hasReceipt(operation: SpineCommand["op"], idem: string, requesterId?: string): boolean {
+    const receiptRequester = requesterId !== undefined ? `r:${requesterId.trim()}` : "anon";
+    const idemKey = idem.trim();
+    return this.withReadTx((db) => {
+      const row = db.query<{ found: number }>(SPINE_HAS_RECEIPT_SQL).get(receiptRequester, operation, idemKey);
+      return row !== null && row !== undefined;
+    });
   }
 
   get(collection: SpineCollection, id: string, options: { hydrateBlob?: boolean } = {}): SpinePointResult {

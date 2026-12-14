@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { BrokerJournalEntry } from "../broker-journal.js";
+import { FileBackedBrokerJournal, type BrokerJournalEntry } from "../broker-journal.js";
 import { encodeJournalEntries, encodeJournalGeneration } from "../broker-journal-framing.js";
 import { openRuntimeSqliteDatabase } from "../sqlite-adapter.js";
 import {
@@ -419,7 +419,7 @@ describe("Spine Shadow Mirror & Real-History Replay CLI", () => {
       expect(reportStep3.divergences).toEqual([]);
       expect(reportStep3.counts.members!.matched).toBe(1);
 
-      // Step 4: re-adding "operator" creates a fresh default member row.
+      // Step 4: re-adding "operator" creates a fresh default member row (Spine purged old cursor on removal).
       applyEntriesToLegacyState(legacy, [step4ReaddOperator]);
       mirror.mirrorEntries([step4ReaddOperator]);
       const afterStep4 = kernelMulti.reader.list("member", { conversationId: convId }).items;
@@ -428,9 +428,31 @@ describe("Spine Shadow Mirror & Real-History Replay CLI", () => {
       expect(opAfterReadd.readSeq).toBe(0);
       expect(opAfterReadd.lastReadAt).toBe(0);
       expect(opAfterReadd.lastReadMessageId).toBeNull();
-      const reportStep4 = verifyShadowEquivalence(legacy, kernelMulti.reader);
+      // Legacy snapshot.readCursors stays unmodified (identical to FileBackedBrokerJournal.apply()).
+      expect(legacy.snapshot.readCursors[`${convId}\u0000operator`]).toBeDefined();
+      const reportStep4 = verifyShadowEquivalence(legacy, kernelMulti.reader, {
+        purgedMemberCursors: legacy.purgedMemberCursors,
+      });
       expect(reportStep4.ok).toBe(true);
       expect(reportStep4.counts.members!.matched).toBe(2);
+
+      // Step 5: a fresh cursor written after re-add clears the purge and passes even without purgedMemberCursors.
+      const step5FreshCursor: BrokerJournalEntry = {
+        kind: "conversation.read_cursor.upsert",
+        cursor: {
+          conversationId: convId,
+          actorId: "operator",
+          lastReadMessageId: "msg_12",
+          lastReadSeq: 12,
+          lastReadAt: 4000,
+          updatedAt: 4000,
+        },
+      };
+      applyEntriesToLegacyState(legacy, [step5FreshCursor]);
+      mirror.mirrorEntries([step5FreshCursor]);
+      const reportStep5 = verifyShadowEquivalence(legacy, kernelMulti.reader);
+      expect(reportStep5.ok).toBe(true);
+      expect(reportStep5.counts.members!.matched).toBe(2);
     } finally {
       kernelMulti.close();
     }
@@ -497,6 +519,155 @@ describe("Spine Shadow Mirror & Real-History Replay CLI", () => {
       expect(report.counts.members!.matched).toBe(1);
     } finally {
       kernelFrames.close();
+    }
+  });
+
+  test("committed replay with deterministic idemPrefix/startEntryIndex is strictly idempotent and never emits bogus member.del", () => {
+    const conv = (participantIds: string[]): BrokerJournalEntry => ({
+      kind: "conversation.upsert",
+      conversation: {
+        id: "c",
+        kind: "direct",
+        title: "Retry Room",
+        visibility: "private",
+        shareMode: "local",
+        authorityNodeId: "node_alpha",
+        participantIds,
+        createdAt: 1000,
+      },
+    });
+    const cursorA: BrokerJournalEntry = {
+      kind: "conversation.read_cursor.upsert",
+      cursor: {
+        conversationId: "c",
+        actorId: "a",
+        lastReadSeq: 7,
+        lastReadAt: 22,
+        lastReadMessageId: "m",
+        updatedAt: 22,
+      },
+    };
+
+    const dir = makeTempDir("scout-spine-committed-retry-");
+    const kernel = openSpineKernel({ dbPath: join(dir, "spine.sqlite"), nodeId: "node_alpha" });
+    try {
+      const mirror = kernel.createShadowMirror();
+      const batch: BrokerJournalEntry[] = [conv(["b"]), conv(["a", "b"]), cursorA];
+
+      // Run 1: commits conv("b") + member(b) + conv("a","b") + member(a) + cursor(a) = seq 5.
+      mirror.mirrorEntries(batch, { idemPrefix: "p", startEntryIndex: 0 });
+      expect(kernel.reader.head().seq).toBe(5);
+      expect(kernel.reader.list("member", { conversationId: "c" }).items.map((m) => m.actorId)).toEqual(["a", "b"]);
+      const aRun1 = kernel.reader.get("member", memberCompositeId("c", "a")).record!;
+      expect([aRun1.readSeq, aRun1.lastReadAt, aRun1.lastReadMessageId]).toEqual([7, 22, "m"]);
+
+      // Run 2 (committed replay): MUST stay at seq 5 with ["a", "b"] and a's cursor [7, 22, "m"] untouched!
+      mirror.mirrorEntries(batch, { idemPrefix: "p", startEntryIndex: 0 });
+      expect(kernel.reader.head().seq).toBe(5);
+      expect(kernel.reader.list("member", { conversationId: "c" }).items.map((m) => m.actorId)).toEqual(["a", "b"]);
+      const aRun2 = kernel.reader.get("member", memberCompositeId("c", "a")).record!;
+      expect([aRun2.readSeq, aRun2.lastReadAt, aRun2.lastReadMessageId]).toEqual([7, 22, "m"]);
+
+      // Partial-overlap replay: entries 0..2 already committed, entry 3 removes "b" and preserves "a" + cursor.
+      mirror.mirrorEntries([...batch, conv(["a"])], { idemPrefix: "p", startEntryIndex: 0 });
+      expect(kernel.reader.list("member", { conversationId: "c" }).items.map((m) => m.actorId)).toEqual(["a"]);
+      const aRun3 = kernel.reader.get("member", memberCompositeId("c", "a")).record!;
+      expect([aRun3.readSeq, aRun3.lastReadAt, aRun3.lastReadMessageId]).toEqual([7, 22, "m"]);
+    } finally {
+      kernel.close();
+    }
+
+    // Also verify committed replay of [conv(["a"]), cursor(a), conv([])] produces 0 idempotency conflicts and 0 seq advance.
+    const dirRemoved = makeTempDir("scout-spine-committed-retry-removed-");
+    const kernelRemoved = openSpineKernel({ dbPath: join(dirRemoved, "spine.sqlite"), nodeId: "node_alpha" });
+    try {
+      const mirror = kernelRemoved.createShadowMirror();
+      const batch: BrokerJournalEntry[] = [conv(["a"]), cursorA, conv([])];
+      mirror.mirrorEntries(batch, { idemPrefix: "q", startEntryIndex: 0 });
+      const seqAfterRun1 = kernelRemoved.reader.head().seq;
+      expect(kernelRemoved.reader.list("member", { conversationId: "c" }).items).toEqual([]);
+
+      mirror.mirrorEntries(batch, { idemPrefix: "q", startEntryIndex: 0 });
+      expect(kernelRemoved.reader.head().seq).toBe(seqAfterRun1);
+      expect(kernelRemoved.reader.list("member", { conversationId: "c" }).items).toEqual([]);
+    } finally {
+      kernelRemoved.close();
+    }
+  });
+
+  test("verifyShadowEquivalence matches unmodified FileBackedBrokerJournal.apply() state after participant removal", async () => {
+    const dir = makeTempDir("scout-spine-real-journal-parity-");
+    const journalPath = join(dir, "broker-journal.jsonl");
+    const convId = "conv_real_journal";
+    const entries: BrokerJournalEntry[] = [
+      {
+        kind: "conversation.upsert",
+        conversation: {
+          id: convId,
+          kind: "direct",
+          title: "Real Journal Room",
+          visibility: "private",
+          shareMode: "local",
+          authorityNodeId: "node_alpha",
+          participantIds: ["agent-1", "operator"],
+          createdAt: 1000,
+        },
+      },
+      {
+        kind: "conversation.read_cursor.upsert",
+        cursor: {
+          conversationId: convId,
+          actorId: "operator",
+          lastReadSeq: 4,
+          lastReadAt: 1500,
+          lastReadMessageId: "msg_4",
+          updatedAt: 1500,
+        },
+      },
+      {
+        kind: "conversation.upsert",
+        conversation: {
+          id: convId,
+          kind: "direct",
+          title: "Real Journal Room",
+          visibility: "private",
+          shareMode: "local",
+          authorityNodeId: "node_alpha",
+          participantIds: ["agent-1"],
+          createdAt: 1000,
+        },
+      },
+    ];
+    writeFileSync(journalPath, encodeJournalGeneration() + encodeJournalEntries(entries), "utf8");
+
+    // Load through real FileBackedBrokerJournal (invokes real FileBackedBrokerJournal.prototype.apply).
+    const journal = new FileBackedBrokerJournal(journalPath);
+    await journal.load();
+    const realSnapshot = journal.snapshot();
+
+    // Real FileBackedBrokerJournal retains historical readCursors for removed participants.
+    expect(realSnapshot.readCursors[`${convId}\u0000operator`]).toBeDefined();
+
+    // Pure applyEntriesToLegacyState() produces the exact same snapshot as FileBackedBrokerJournal.apply().
+    const legacy = createEmptyLegacyReplayState();
+    applyEntriesToLegacyState(legacy, entries);
+    expect(legacy.snapshot.readCursors).toEqual(realSnapshot.readCursors);
+    expect(legacy.snapshot.conversations).toEqual(realSnapshot.conversations);
+
+    const kernel = openSpineKernel({ dbPath: join(dir, "spine.sqlite"), nodeId: "node_alpha" });
+    try {
+      const mirror = kernel.createShadowMirror();
+      mirror.mirrorEntries(entries, { idemPrefix: "real", startEntryIndex: 0 });
+
+      expect(kernel.reader.list("member", { conversationId: convId }).items.map((m) => m.actorId)).toEqual(["agent-1"]);
+
+      // verifyShadowEquivalence() against the raw FileBackedBrokerJournal snapshot passes with 0 divergences.
+      const report = verifyShadowEquivalence({ snapshot: realSnapshot }, kernel.reader);
+      expect(report.ok).toBe(true);
+      expect(report.divergences).toEqual([]);
+      expect(report.counts.members!.matched).toBe(1);
+    } finally {
+      kernel.close();
     }
   });
 

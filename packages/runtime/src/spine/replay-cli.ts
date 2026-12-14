@@ -23,6 +23,7 @@ import {
   buildIndexedListQuery,
   encodeSpineCursorForAudit,
   SPINE_CHANGES_LOG_SQL,
+  SPINE_HAS_RECEIPT_SQL,
   SPINE_POINT_CONVERSATION_SQL,
   SPINE_POINT_MEMBER_SQL,
   SPINE_POINT_MESSAGE_SQL,
@@ -300,6 +301,7 @@ export function buildSpineLiveSqlInventory(
     { name: "store_meta", sql: SPINE_STORE_META_SQL, params: [] },
     { name: "head", sql: SPINE_HEAD_LOG_SQL, params: [] },
     { name: "changes.catchup", sql: SPINE_CHANGES_LOG_SQL, params: [0, 500] },
+    { name: "reader.has_receipt", sql: SPINE_HAS_RECEIPT_SQL, params: ["anon", "conversation.put", "idem_probe"] },
     { name: "point.message", sql: SPINE_POINT_MESSAGE_SQL, params: ["msg_probe"] },
     { name: "point.member", sql: SPINE_POINT_MEMBER_SQL, params: [convId, "actor_probe"] },
     { name: "point.conversation", sql: SPINE_POINT_CONVERSATION_SQL, params: [convId] },
@@ -470,6 +472,7 @@ export async function runSpineReplay(options: SpineReplayOptions): Promise<Spine
     // 1. Projected-field record-level hash equivalence audit.
     const verification = verifyShadowEquivalence(legacyState, coldReader, {
       retainedHistoricalIds: legacyState.evictedIds,
+      purgedMemberCursors: legacyState.purgedMemberCursors,
     });
 
     const totalRetainedHistorical = Object.values(verification.counts)
