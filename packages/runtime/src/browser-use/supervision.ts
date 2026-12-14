@@ -53,6 +53,9 @@ export function resolveBrowserScreenSpace(
   if (request.mode === "regular" || request.mode === "companion") {
     return "live";
   }
+  if (request.profileScope === "scout-scoped" || request.profileScope === "personal") {
+    return "live";
+  }
   const envDefault = env.SCOUT_BROWSER_SCREEN?.trim().toLowerCase();
   if (envDefault === "live" || envDefault === "direct") {
     return "live";

@@ -1,8 +1,11 @@
 import {
   BROWSER_ADAPTER_IDS,
+  validateBrowserTabId,
+  validateBrowserUrl,
   type BrowserActionKind,
   type BrowserActionRequest,
   type BrowserAdapterId,
+  type BrowserProfileScope,
   type BrowserScreenSpace,
   type BrowserSurfaceMode,
 } from "@openscout/protocol";
@@ -15,7 +18,7 @@ const BROWSER_HELP = `scout browser — Scout Computer's real non-headless brows
 Usage:
   scout browser status [--json]
   scout browser profiles [--json]
-  scout browser open <url> [--direct | --screen <agent|live>] [--no-pip] [--profile <name>] [--adapter <id>] [--mode <companion|managed|regular|remote>] [--new-tab] [--background] [--allow-origin <origin>] [--json]
+  scout browser open <url> [--direct | --screen <agent|live>] [--no-pip] [--profile <name>] [--profile-scope <scout-scoped|personal|managed>] [--allow-personal-profile] [--adapter <id>] [--mode <companion|managed|regular|remote>] [--new-tab] [--background] [--allow-origin <origin>] [--json]
   scout browser tabs [--profile <name>] [--adapter <id>] [--json]
   scout browser snapshot [--profile <name>] [--tab <id>] [--adapter <id>] [--url <url>] [--json]
   scout browser click <selector-or-label> [--label <text>] [--profile <name>] [--adapter <id>] [--json]
@@ -27,13 +30,13 @@ Usage:
 
 Adapters (default order: scout-companion -> scout-desktop -> scout-native -> scout-safari -> browser-use):
   scout-desktop     Browser tabs in Scout Desktop, over the app's local relay (the person sees and can take over).
-  scout-native      Real non-headless Chrome over CDP (--mode managed for isolated persistent profiles; --mode regular for open-only). Supports screenshot, resize, profiles, and label-based click/fill.
+  scout-native      Normal Chrome (--mode regular: default Scout-scoped --profile-directory=Scout, or permitted personal profile with --allow-personal-profile; supports opt-in chrome://inspect/#remote-debugging) and isolated managed CDP on distinct non-personal Chromium bundles (Canary/Chromium/Brave).
   scout-companion   Scout Browser Companion MV3 extension on signed-in Chrome/Safari tabs (CSS selectors only; active tab).
   scout-safari      Direct macOS Safari tab control and DOM inspection (CSS selectors only; requires Safari Developer > Allow JavaScript from Apple Events).
   browser-use       External browser-use CLI behind Scout's lease and origin policy.
 
 Profiles:
-  \`scout browser profiles\` lists managed Chrome profiles under Scout/ChromeProfiles and Action/ChromeProfiles (default: agent-browser; never regular Chrome profiles). Passing \`--mode managed\` routes directly to \`scout-native\`.
+  \`scout browser profiles\` lists normal Chrome profiles (classified as scout-scoped vs personal) alongside any isolated managed Chrome profiles. Normal Chrome defaults to the Scout-scoped profile ('Scout') and requires \`--allow-personal-profile\` (or a personal-profile lease) for personal profiles.
 
 Screen / direct mode:
   Managed Chrome defaults to Scout Computer's off-screen Virtual Agent Space (\`--screen agent\`) when connected, and degrades to direct CDP when Scout Computer is offline.
@@ -47,6 +50,10 @@ function isSurfaceMode(value: string): value is BrowserSurfaceMode {
   return value === "companion" || value === "managed" || value === "regular" || value === "remote";
 }
 
+function isProfileScope(value: string): value is BrowserProfileScope {
+  return value === "scout-scoped" || value === "personal" || value === "managed";
+}
+
 function parseFlags(args: string[]): {
   positional: string[];
   adapter?: BrowserAdapterId;
@@ -54,6 +61,8 @@ function parseFlags(args: string[]): {
   screen?: BrowserScreenSpace;
   pip?: boolean;
   profile?: string;
+  profileScope?: BrowserProfileScope;
+  allowPersonalProfile?: boolean;
   url?: string;
   tabId?: string;
   label?: string;
@@ -76,6 +85,8 @@ function parseFlags(args: string[]): {
   let direct: boolean | undefined;
   let pip: boolean | undefined;
   let profile: string | undefined;
+  let profileScope: BrowserProfileScope | undefined;
+  let allowPersonalProfile: boolean | undefined;
   let url: string | undefined;
   let tabId: string | undefined;
   let label: string | undefined;
@@ -109,6 +120,14 @@ function parseFlags(args: string[]): {
     if (arg === "--no-pip") { pip = false; continue; }
     if (arg === "--pip") { pip = true; continue; }
     if (arg === "--direct") { direct = true; continue; }
+    if (arg === "--allow-personal-profile") { allowPersonalProfile = true; continue; }
+    if (arg === "--profile-scope" || arg.startsWith("--profile-scope=")) {
+      const [val, next] = takeValue(i, "--profile-scope");
+      i = next;
+      if (!isProfileScope(val)) throw new ScoutCliError(`unknown profile scope: ${val} (expected scout-scoped|personal|managed)`);
+      profileScope = val;
+      continue;
+    }
     if (arg === "--screen" || arg.startsWith("--screen=")) {
       const [val, next] = takeValue(i, "--screen");
       i = next;
@@ -145,7 +164,9 @@ function parseFlags(args: string[]): {
     if (arg === "--tab" || arg.startsWith("--tab=")) {
       const [val, next] = takeValue(i, "--tab");
       i = next;
-      tabId = val;
+      const validatedTabId = validateBrowserTabId(val);
+      if (!validatedTabId.ok) throw new ScoutCliError(validatedTabId.error);
+      tabId = validatedTabId.tabId;
       continue;
     }
     if (arg === "--label" || arg.startsWith("--label=")) {
@@ -194,7 +215,7 @@ function parseFlags(args: string[]): {
     }
     screen = "live";
   }
-  return { positional, adapter, mode, screen, pip, profile, url, tabId, label, outputPath, width, height, mobile, reset, background, newTab, scope, allowOrigins, help };
+  return { positional, adapter, mode, screen, pip, profile, profileScope, allowPersonalProfile, url, tabId, label, outputPath, width, height, mobile, reset, background, newTab, scope, allowOrigins, help };
 }
 
 export async function runBrowserCommand(
@@ -242,12 +263,14 @@ export async function runBrowserCommand(
     });
     context.output.writeValue(receipt, () => {
       const profiles = (receipt.data as {
-        profiles?: Array<{ name: string; source: string; mode?: string; directory?: string; active?: boolean; cdpPort?: number }>;
+        profiles?: Array<{ name: string; source: string; mode?: string; profileScope?: string; directory?: string; active?: boolean; cdpPort?: number }>;
       } | undefined)?.profiles ?? [];
       return profiles.length
         ? profiles.map((p) => {
+            const modeTag = p.mode ?? "managed";
             const tags = [
-              p.mode ?? "managed",
+              modeTag,
+              p.profileScope && p.profileScope !== modeTag ? p.profileScope : null,
               p.source,
               p.directory && p.directory !== p.name ? `dir=${p.directory}` : null,
               p.active ? (p.cdpPort ? `active:${p.cdpPort}` : "last-used") : null,
@@ -283,6 +306,8 @@ export async function runBrowserCommand(
     screen: parsed.screen,
     pip: parsed.pip,
     profile: parsed.profile,
+    profileScope: parsed.profileScope,
+    allowPersonalProfile: parsed.allowPersonalProfile,
     url: parsed.url,
     tabId: parsed.tabId,
     label: parsed.label,
@@ -300,8 +325,15 @@ export async function runBrowserCommand(
   if (action === "open") {
     const url = parsed.positional[0] ?? parsed.url;
     if (!url) throw new ScoutCliError("scout browser open requires a <url>");
-    request.url = url;
-  } else if (action === "click") {
+    const validated = validateBrowserUrl(url);
+    if (!validated.ok) throw new ScoutCliError(validated.error);
+    request.url = validated.url;
+  } else if (request.url) {
+    const validated = validateBrowserUrl(request.url);
+    if (!validated.ok) throw new ScoutCliError(validated.error);
+    request.url = validated.url;
+  }
+  if (action === "click") {
     const selector = parsed.positional[0];
     if (!selector && !parsed.label) throw new ScoutCliError("scout browser click requires a <selector> or --label");
     request.selector = selector;
@@ -320,6 +352,7 @@ export async function runBrowserCommand(
   const receipt = await router.execute(request);
   if (context.output.mode === "json") {
     context.output.writeValue(receipt, () => "");
+    if (!receipt.ok) process.exitCode = 1;
   } else if (receipt.ok) {
     const detail = [receipt.adapter, receipt.url, receipt.title, receipt.artifactPath].filter(Boolean).join(" · ");
     context.output.writeText(`${receipt.action}: ok${detail ? ` (${detail})` : ""}`);

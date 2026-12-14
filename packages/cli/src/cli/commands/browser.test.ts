@@ -90,4 +90,82 @@ describe("scout browser CLI", () => {
       runBrowserCommand(badRun.context, ["open", "https://example.com", "--direct", "--screen", "agent"], router),
     ).rejects.toThrow("--direct cannot be combined with --screen agent");
   });
+
+  test("passes --profile-scope and --allow-personal-profile and formats scout-scoped vs personal profiles", async () => {
+    const seen: BrowserActionRequest[] = [];
+    const adapter: BrowserAdapter = {
+      id: "scout-native",
+      async health() { return { id: "scout-native", available: true, mode: "regular" }; },
+      async execute(request) {
+        seen.push(request);
+        if (request.action === "profiles") {
+          return {
+            ok: true,
+            action: "profiles",
+            adapter: "scout-native",
+            mode: "regular",
+            controlAvailable: true,
+            data: {
+              profiles: [
+                { name: "Scout", source: "chrome", mode: "regular", profileScope: "scout-scoped", directory: "Scout" },
+                { name: "Personal", source: "chrome", mode: "regular", profileScope: "personal", directory: "Default" },
+              ],
+            },
+            at: 1000,
+          };
+        }
+        return { ok: true, action: request.action, adapter: "scout-native", mode: "regular", url: request.url, controlAvailable: false, at: 1000 };
+      },
+    };
+    const router = new BrowserRouter([adapter]);
+
+    const profilesRun = makeContext("plain");
+    await runBrowserCommand(profilesRun.context, ["profiles"], router);
+    expect(profilesRun.lines[0]).toBe("Scout (regular, scout-scoped, chrome)\nPersonal (regular, personal, chrome, dir=Default)");
+
+    const openRun = makeContext("plain");
+    await runBrowserCommand(
+      openRun.context,
+      ["open", "https://example.com", "--mode", "regular", "--profile", "Personal", "--profile-scope", "personal", "--allow-personal-profile"],
+      router,
+    );
+    expect(seen[1]).toMatchObject({
+      mode: "regular",
+      profile: "Personal",
+      profileScope: "personal",
+      allowPersonalProfile: true,
+    });
+
+    // B2: switch-shaped --url argument is rejected before reaching the router
+    const switchUrlRun = makeContext("plain");
+    await expect(
+      runBrowserCommand(switchUrlRun.context, ["open", "--url=--user-data-dir=/foreign"], router),
+    ).rejects.toThrow("must not start with '-'");
+
+    // Bonus hygiene: --json mode sets non-zero exit code on failed receipts
+    const prevExit = process.exitCode;
+    process.exitCode = 0;
+    try {
+      const jsonFailRun = makeContext("json");
+      await runBrowserCommand(
+        jsonFailRun.context,
+        ["close", "--mode", "regular", "--scope", "browser", "--json"],
+        router,
+      );
+      expect(JSON.parse(jsonFailRun.lines[0]!).ok).toBe(false);
+      expect(process.exitCode).toBe(1);
+    } finally {
+      process.exitCode = prevExit ?? 0;
+    }
+
+    // Round 3 B7: CLI rejects empty and whitespace --tab values before dispatch
+    const blankTabEq = makeContext();
+    await expect(
+      runBrowserCommand(blankTabEq.context, ["close", "--tab="], router),
+    ).rejects.toThrow("Invalid tabId");
+    const blankTabArg = makeContext();
+    await expect(
+      runBrowserCommand(blankTabArg.context, ["close", "--tab", "   "], router),
+    ).rejects.toThrow("Invalid tabId");
+  });
 });

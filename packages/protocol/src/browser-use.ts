@@ -35,6 +35,14 @@ export const DEFAULT_BROWSER_ADAPTER_ORDER: readonly BrowserAdapterId[] = [
 export type BrowserSurfaceMode = "companion" | "managed" | "regular" | "remote";
 
 /**
+ * Trust/ownership boundary of a Chrome profile:
+ * - "scout-scoped": dedicated Scout profile inside normal Chrome (--profile-directory=Scout). Default for normal Chrome.
+ * - "personal": user's real personal profile inside normal Chrome (--profile-directory=Default|Profile N). Requires explicit permission or lease.
+ * - "managed": isolated CDP profile directory under Scout/ChromeProfiles or Action/ChromeProfiles (distinct non-personal browser bundles only).
+ */
+export type BrowserProfileScope = "scout-scoped" | "personal" | "managed";
+
+/**
  * Where browser automation runs:
  * - "agent" (default for managed Chrome): Scout Computer's virtual agent screen
  *   with a live PiP preview and floating supervision HUD so the operator's
@@ -88,11 +96,13 @@ export type BrowserProfileInfo = {
   source: "scout" | "action" | "chrome";
   /** Surface mode this profile runs in: managed (CDP) or regular (installed Chrome). */
   mode?: "managed" | "regular";
-  /** Chrome profile directory name (e.g. "Default", "Profile 1") for regular Chrome profiles. */
+  /** Trust/ownership scope of this profile: scout-scoped (normal Chrome default), personal (explicit permission), or managed (isolated CDP). */
+  profileScope?: BrowserProfileScope;
+  /** Chrome profile directory name (e.g. "Scout", "Default", "Profile 1") for regular Chrome profiles. */
   directory?: string;
   /** True when this managed profile currently has a live CDP port (or is regular Chrome's last_used profile). */
   active?: boolean;
-  /** Live CDP port when this managed profile is active. */
+  /** Live CDP port when this profile currently exposes an active DevTools endpoint. */
   cdpPort?: number;
 };
 
@@ -119,6 +129,11 @@ export type BrowserLease = {
   mode: BrowserSurfaceMode;
   screen?: BrowserScreenSpace;
   profile?: string;
+  /** Canonical profile directory bound to this lease when applicable. */
+  profileDirectory?: string;
+  profileScope?: BrowserProfileScope;
+  /** True when the operator explicitly permitted this lease to target a real personal Chrome profile. */
+  personalProfilePermitted?: boolean;
   acquiredAt: number;
   expiresAt: number;
 };
@@ -134,6 +149,10 @@ export type BrowserActionRequest = {
   /** Show live PiP preview of the virtual agent screen when screen is "agent" (default true). */
   pip?: boolean;
   profile?: string;
+  /** Profile scope inside normal Chrome ("scout-scoped" default vs "personal" real user) or "managed". */
+  profileScope?: BrowserProfileScope;
+  /** Explicit permission to target a real personal Chrome profile (Mode 2). */
+  allowPersonalProfile?: boolean;
   url?: string;
   tabId?: string;
   selector?: string;
@@ -169,6 +188,50 @@ export type BrowserReceipt = {
   error?: string;
   at: number;
 };
+
+const ALLOWED_BROWSER_URL_SCHEMES = new Set(["http:", "https:", "about:", "file:"]);
+
+/**
+ * Validates a browser navigation URL before dispatching to a browser binary or adapter.
+ * Rejects switch-shaped inputs (leading '-'), control characters, and disallowed schemes.
+ */
+export function validateBrowserUrl(input: string): { ok: true; url: string } | { ok: false; error: string } {
+  const trimmed = input.trim();
+  if (!trimmed) {
+    return { ok: false, error: "Browser URL must not be empty." };
+  }
+  if (trimmed.startsWith("-")) {
+    return { ok: false, error: `Invalid browser URL '${trimmed}': URLs must not start with '-'.` };
+  }
+  if (/[\x00-\x1f\x7f]/.test(trimmed)) {
+    return { ok: false, error: "Invalid browser URL: control characters are not permitted." };
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return { ok: false, error: `Invalid browser URL '${trimmed}'.` };
+  }
+  if (!ALLOWED_BROWSER_URL_SCHEMES.has(parsed.protocol.toLowerCase())) {
+    return {
+      ok: false,
+      error: `Disallowed browser URL scheme '${parsed.protocol}' (allowed: http:, https:, about:, file:).`,
+    };
+  }
+  return { ok: true, url: trimmed };
+}
+
+/** Validates an explicit browser tabId selector (rejects empty/whitespace and control chars). */
+export function validateBrowserTabId(input: string): { ok: true; tabId: string } | { ok: false; error: string } {
+  const trimmed = input.trim();
+  if (!trimmed) {
+    return { ok: false, error: "Invalid tabId: must be a non-empty string." };
+  }
+  if (/[\x00-\x1f\x7f]/.test(trimmed)) {
+    return { ok: false, error: "Invalid tabId: control characters are not permitted." };
+  }
+  return { ok: true, tabId: trimmed };
+}
 
 /** Normalize a URL or origin string to its canonical origin (scheme + host + port), or null if invalid. */
 export function normalizeOrigin(input: string): string | null {

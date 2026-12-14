@@ -104,6 +104,60 @@ describe("MCP browser tools", () => {
       });
       expect(openRes.isError).toBe(false);
       expect(seen[0]?.screen).toBe("live");
+
+      const regularPersonalRes = await client.callTool({
+        name: "scua_browser_open",
+        arguments: {
+          url: "https://example.com",
+          mode: "regular",
+          profile: "Work",
+          profileScope: "personal",
+          allowPersonalProfile: true,
+        },
+      });
+      expect(regularPersonalRes.isError).toBe(false);
+      expect(seen[1]).toMatchObject({
+        mode: "regular",
+        profile: "Work",
+        profileScope: "personal",
+        allowPersonalProfile: true,
+      });
+
+      // B8: verify all action tools forward mode, profile, profileScope, and allowPersonalProfile
+      const authArgs = {
+        mode: "regular" as const,
+        profile: "Work",
+        profileScope: "personal" as const,
+        allowPersonalProfile: true,
+      };
+      const calls: Array<{ name: string; args: Record<string, unknown> }> = [
+        { name: "scua_browser_tabs", args: authArgs },
+        { name: "scua_browser_snapshot", args: authArgs },
+        { name: "scua_browser_click", args: { ...authArgs, selector: "button" } },
+        { name: "scua_browser_fill", args: { ...authArgs, selector: "input", text: "hi" } },
+        { name: "scua_browser_resize", args: { ...authArgs, width: 800, height: 600 } },
+        { name: "scua_browser_screenshot", args: authArgs },
+        { name: "scua_browser_close", args: { ...authArgs, scope: "tab" } },
+      ];
+      for (const item of calls) {
+        const res = await client.callTool({ name: item.name, arguments: item.args });
+        expect(res.isError).toBe(false);
+        expect(seen.at(-1)).toMatchObject(authArgs);
+      }
+
+      // B8: regular browser close is rejected through MCP too
+      const badClose = await client.callTool({
+        name: "scua_browser_close",
+        arguments: { ...authArgs, scope: "browser" },
+      });
+      expect(badClose.isError).toBe(true);
+
+      // Round 2 #8: empty/whitespace explicit tabId rejected by MCP schema
+      const emptyTabRes = await client.callTool({
+        name: "scua_browser_close",
+        arguments: { ...authArgs, scope: "tab", tabId: "   " },
+      });
+      expect(emptyTabRes.isError).toBe(true);
     } finally {
       await Promise.all([client.close(), server.close()]);
     }

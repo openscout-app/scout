@@ -1,7 +1,12 @@
 import { describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type { BrowserActionRequest, BrowserAdapterHealth, BrowserReceipt } from "@openscout/protocol";
 import { BrowserRouter, type BrowserAdapter } from "./adapter.js";
 import { createBrowserUseAdapter } from "./browser-use.js";
+import { createScoutCompanionAdapter } from "./scout-companion.js";
+import { createScoutNativeBrowserAdapter } from "./scout-native.js";
 import { createScoutSafariAdapter } from "./scout-safari.js";
 
 function fakeAdapter(
@@ -135,5 +140,448 @@ describe("BrowserRouter", () => {
     const snap = await adapter.execute({ action: "snapshot", driverId: "a" });
     expect(snap.ok).toBe(true);
     expect(snap.title).toBe("Example");
+  });
+
+  test("prefers scout-companion and scout-desktop over scout-native on macOS without Chrome for Testing", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "scout-router-native-"));
+    try {
+      const onlyPersonalAndCft = (p: string) =>
+        p === "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+        || p === "/Applications/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing";
+      const realNative = createScoutNativeBrowserAdapter({
+        supportDir: dir,
+        platform: "darwin",
+        existsSyncImpl: onlyPersonalAndCft,
+        env: {},
+        fetchImpl: (async () => { throw new Error("ECONNREFUSED"); }) as typeof fetch,
+      });
+
+      // Companion online -> routes to scout-companion
+      const withCompanion = new BrowserRouter([
+        fakeAdapter("scout-companion", true, "companion"),
+        fakeAdapter("scout-desktop", true, "managed"),
+        realNative,
+      ]);
+      const companionRes = await withCompanion.execute({ action: "open", driverId: "agent-1", url: "https://openscout.app" });
+      expect(companionRes.ok).toBe(true);
+      expect(companionRes.adapter).toBe("scout-companion");
+
+      // Companion offline, Scout Desktop online -> routes to scout-desktop cleanly (both default and mode='managed')
+      const withDesktop = new BrowserRouter([
+        fakeAdapter("scout-companion", false, "companion"),
+        fakeAdapter("scout-desktop", true, "managed"),
+        realNative,
+      ]);
+      const desktopDefault = await withDesktop.execute({ action: "open", driverId: "agent-1", url: "https://openscout.app" });
+      expect(desktopDefault.ok).toBe(true);
+      expect(desktopDefault.adapter).toBe("scout-desktop");
+
+      const desktopManaged = await withDesktop.execute({ action: "open", driverId: "agent-1", mode: "managed", url: "https://openscout.app" });
+      expect(desktopManaged.ok).toBe(true);
+      expect(desktopManaged.adapter).toBe("scout-desktop");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("enforces Mode 2 personal-profile permission gate on router leases and execution", async () => {
+    const router = new BrowserRouter([
+      fakeAdapter("scout-companion", true, "companion"),
+      fakeAdapter("scout-native", false, "regular"),
+    ], { now: () => 10_000 });
+
+    // Refuses acquiring a personal-profile lease without allowPersonalProfile
+    const deniedLease = await router.acquireLease({
+      driverId: "agent-1",
+      profile: "Work",
+      profileScope: "personal",
+    });
+    expect(deniedLease.ok).toBe(false);
+
+    // Refuses executing with profileScope='personal' without explicit permission or lease
+    const deniedExec = await router.execute({
+      action: "open",
+      driverId: "agent-1",
+      mode: "regular",
+      profile: "Work",
+      profileScope: "personal",
+      url: "https://example.com",
+    });
+    expect(deniedExec.ok).toBe(false);
+    expect((deniedExec.data as { code?: string }).code).toBe("personal_profile_permission_required");
+
+    // Acquiring a personal-profile lease with allowPersonalProfile=true permits subsequent execution
+    const grantedLease = await router.acquireLease({
+      driverId: "agent-1",
+      mode: "regular",
+      profile: "Work",
+      profileScope: "personal",
+      allowPersonalProfile: true,
+    });
+    expect(grantedLease.ok).toBe(true);
+    if (grantedLease.ok) {
+      expect(grantedLease.lease.personalProfilePermitted).toBe(true);
+      expect(grantedLease.lease.profileScope).toBe("personal");
+    }
+
+    const allowedExec = await router.execute({
+      action: "open",
+      driverId: "agent-1",
+      mode: "regular",
+      profile: "Work",
+      profileScope: "personal",
+      url: "https://example.com",
+    });
+    expect(allowedExec.ok).toBe(true);
+  });
+
+  test("scout-companion forwards profileScope and allowPersonalProfile to the bridge", async () => {
+    let sentBody: Record<string, unknown> | null = null;
+    const companion = createScoutCompanionAdapter({
+      bridgeUrl: "http://127.0.0.1:4321",
+      fetchImpl: (async (_url: string | URL | Request, init?: RequestInit) => {
+        sentBody = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+        return Response.json({ ok: true, url: "https://openscout.app", title: "OpenScout" });
+      }) as typeof fetch,
+    });
+
+    const receipt = await companion.execute({
+      action: "open",
+      driverId: "agent-1",
+      url: "https://openscout.app",
+      profile: "Scout",
+      profileScope: "scout-scoped",
+      allowPersonalProfile: false,
+    });
+    expect(receipt.ok).toBe(true);
+    expect(sentBody).toMatchObject({
+      action: "open",
+      profile: "Scout",
+      profileScope: "scout-scoped",
+      allowPersonalProfile: false,
+    });
+  });
+
+  test("B2, B7, B8: router rejects switch URLs, blocks lease profile/adapter escalation, enforces adapter/mode compatibility, and refuses regular browser close", async () => {
+    const router = new BrowserRouter([
+      fakeAdapter("scout-companion", true, "companion"),
+      fakeAdapter("scout-desktop", true, "managed"),
+      fakeAdapter("scout-native", false, "regular"),
+      fakeAdapter("scout-safari", true, "managed"),
+    ], { now: () => 10_000 });
+
+    // B2: switch-shaped URL rejected before reaching any adapter
+    const badUrl = await router.execute({
+      action: "open",
+      driverId: "agent-1",
+      mode: "regular",
+      url: "--user-data-dir=/foreign",
+    });
+    expect(badUrl.ok).toBe(false);
+    expect((badUrl.data as { code?: string }).code).toBe("invalid_browser_url");
+
+    // B7: wildcard personal lease (missing profile) is refused
+    const wildcardLease = await router.acquireLease({
+      driverId: "agent-1",
+      mode: "regular",
+      profileScope: "personal",
+      allowPersonalProfile: true,
+    });
+    expect(wildcardLease.ok).toBe(false);
+
+    // Acquire bound lease on Default
+    const defaultLease = await router.acquireLease({
+      driverId: "agent-1",
+      mode: "regular",
+      profile: "Default",
+      profileScope: "personal",
+      allowPersonalProfile: true,
+    });
+    expect(defaultLease.ok).toBe(true);
+    if (defaultLease.ok) {
+      expect(defaultLease.lease.adapter).toBe("scout-native");
+      expect(defaultLease.lease.profile).toBe("Default");
+      expect(defaultLease.lease.personalProfilePermitted).toBe(true);
+    }
+
+    // B7: reacquiring same driver with a DIFFERENT profile (Profile 1) without fresh allowPersonalProfile is REFUSED
+    const escalated = await router.acquireLease({
+      driverId: "agent-1",
+      mode: "regular",
+      profile: "Profile 1",
+      profileScope: "personal",
+    });
+    expect(escalated.ok).toBe(false);
+
+    // B7: executing on Profile 1 while lease is bound to Default is REFUSED
+    const crossProfile = await router.execute({
+      action: "open",
+      driverId: "agent-1",
+      mode: "regular",
+      profile: "Profile 1",
+      profileScope: "personal",
+      url: "https://example.com",
+    });
+    expect(crossProfile.ok).toBe(false);
+    expect((crossProfile.data as { code?: string }).code).toBe("personal_profile_permission_required");
+
+    // B7: switching lease to scout-scoped clears personalProfilePermitted
+    const downgraded = await router.acquireLease({
+      driverId: "agent-1",
+      mode: "regular",
+      profile: "Scout",
+      profileScope: "scout-scoped",
+    });
+    expect(downgraded.ok).toBe(true);
+    if (downgraded.ok) {
+      expect(downgraded.lease.personalProfilePermitted).toBeUndefined();
+    }
+
+    // B8: incompatible adapter + mode combinations are rejected centrally
+    const badCombo1 = await router.execute({
+      action: "open",
+      driverId: "agent-1",
+      adapter: "scout-desktop",
+      mode: "regular",
+      url: "https://example.com",
+    });
+    expect(badCombo1.ok).toBe(false);
+    expect((badCombo1.data as { code?: string }).code).toBe("incompatible_adapter_mode");
+
+    const badCombo2 = await router.execute({
+      action: "open",
+      driverId: "agent-1",
+      adapter: "scout-native",
+      mode: "companion",
+      url: "https://example.com",
+    });
+    expect(badCombo2.ok).toBe(false);
+    expect((badCombo2.data as { code?: string }).code).toBe("incompatible_adapter_mode");
+
+    // B8: router centrally refuses close scope='browser' on regular, companion, and scout-scoped/personal
+    for (const req of [
+      { action: "close" as const, driverId: "agent-1", mode: "regular" as const, scope: "browser" as const },
+      { action: "close" as const, driverId: "agent-1", adapter: "scout-companion" as const, scope: "browser" as const },
+      { action: "close" as const, driverId: "agent-1", adapter: "scout-safari" as const, mode: "regular" as const, scope: "browser" as const },
+    ]) {
+      const closed = await router.execute(req);
+      expect(closed.ok).toBe(false);
+      expect((closed.data as { code?: string }).code).toBe("regular_browser_close_refused");
+    }
+
+    // B8 defense-in-depth: scout-companion and scout-safari refuse regular browser close directly
+    const companion = createScoutCompanionAdapter({
+      bridgeUrl: "http://127.0.0.1:4321",
+      fetchImpl: (async () => { throw new Error("bridge must not be called"); }) as typeof fetch,
+    });
+    const compClose = await companion.execute({ action: "close", driverId: "agent-1", scope: "browser" });
+    expect(compClose.ok).toBe(false);
+    expect((compClose.data as { code?: string }).code).toBe("regular_browser_close_refused");
+
+    let safariRan = false;
+    const safari = createScoutSafariAdapter({
+      platform: "darwin",
+      safariExists: async () => true,
+      runScript: async () => {
+        safariRan = true;
+        return { code: 0, stdout: "", stderr: "" };
+      },
+    });
+    const safariClose = await safari.execute({ action: "close", driverId: "agent-1", mode: "regular", scope: "browser" });
+    expect(safariClose.ok).toBe(false);
+    expect((safariClose.data as { code?: string }).code).toBe("regular_browser_close_refused");
+    expect(safariRan).toBe(false);
+
+    // Round 2 #5: Regular Safari lease with omitted mode on close scope='browser' MUST be refused at router AND forward effective mode
+    let safariCalledWithLease = false;
+    const safariRouter = new BrowserRouter([
+      createScoutSafariAdapter({
+        platform: "darwin",
+        safariExists: async () => true,
+        runScript: async () => {
+          safariCalledWithLease = true;
+          return { code: 0, stdout: "", stderr: "" };
+        },
+      }),
+    ], { now: () => 10_000 });
+    const safariLease = await safariRouter.acquireLease({
+      driverId: "agent-safari",
+      prefer: "scout-safari",
+      mode: "regular",
+    });
+    expect(safariLease.ok).toBe(true);
+    const omittedModeClose = await safariRouter.execute({
+      action: "close",
+      driverId: "agent-safari",
+      scope: "browser",
+    });
+    expect(omittedModeClose.ok).toBe(false);
+    expect((omittedModeClose.data as { code?: string }).code).toBe("regular_browser_close_refused");
+    expect(safariCalledWithLease).toBe(false);
+
+    // Round 3 B5: mode: "managed" override under an active regular lease MUST be refused at router AND directly at Safari adapter
+    const managedOverrideAtRouter = await safariRouter.execute({
+      action: "close",
+      driverId: "agent-safari",
+      mode: "managed",
+      scope: "browser",
+    });
+    expect(managedOverrideAtRouter.ok).toBe(false);
+    expect((managedOverrideAtRouter.data as { code?: string }).code).toBe("lease_mode_downgrade_refused");
+    expect(safariCalledWithLease).toBe(false);
+
+    const directSafariRegularLease = safariLease.ok ? safariLease.lease : undefined;
+    const directSafariManagedOverride = await safari.execute(
+      { action: "close", driverId: "agent-safari", mode: "managed", scope: "browser" },
+      directSafariRegularLease,
+    );
+    expect(directSafariManagedOverride.ok).toBe(false);
+    expect((directSafariManagedOverride.data as { code?: string }).code).toBe("regular_browser_close_refused");
+    expect(safariRan).toBe(false);
+
+    const directSafariOmittedMode = await safari.execute(
+      { action: "close", driverId: "agent-safari", scope: "browser" },
+      directSafariRegularLease,
+    );
+    expect(directSafariOmittedMode.ok).toBe(false);
+    expect((directSafariOmittedMode.data as { code?: string }).code).toBe("regular_browser_close_refused");
+    expect(safariRan).toBe(false);
+
+    // Round 3 B7: direct Safari & Companion adapters reject blank/whitespace tabId
+    const directSafariBlankTab = await safari.execute({
+      action: "close",
+      driverId: "agent-safari",
+      tabId: "   ",
+    });
+    expect(directSafariBlankTab.ok).toBe(false);
+    expect((directSafariBlankTab.data as { code?: string }).code).toBe("invalid_tab_id");
+    expect(safariRan).toBe(false);
+
+    const directCompanionBlankTab = await companion.execute({
+      action: "close",
+      driverId: "agent-1",
+      tabId: "",
+    });
+    expect(directCompanionBlankTab.ok).toBe(false);
+    expect((directCompanionBlankTab.data as { code?: string }).code).toBe("invalid_tab_id");
+
+    // Round 3 B4: BrowserRouter freezes canonical profileDirectory at acquireLease and blocks post-mutation display-name swap
+    let workDirectory = "Profile 1";
+    const dynamicNative: BrowserAdapter = {
+      id: "scout-native",
+      async health() {
+        return { id: "scout-native", available: true, mode: "regular" };
+      },
+      async resolveProfileDirectory(profile: string) {
+        if (profile.toLowerCase() === "work") return workDirectory;
+        if (profile.toLowerCase() === "profile 1") return "Profile 1";
+        if (profile.toLowerCase() === "profile 2") return "Profile 2";
+        return null;
+      },
+      async execute(request: BrowserActionRequest) {
+        return {
+          ok: true,
+          action: request.action,
+          adapter: "scout-native",
+          mode: "regular",
+          url: request.url,
+          controlAvailable: true,
+          at: 10_000,
+        };
+      },
+    };
+    const driftRouter = new BrowserRouter([dynamicNative], { now: () => 10_000 });
+    const workLeaseRes = await driftRouter.acquireLease({
+      driverId: "agent-drift",
+      mode: "regular",
+      profile: "Work",
+      profileScope: "personal",
+      allowPersonalProfile: true,
+    });
+    expect(workLeaseRes.ok).toBe(true);
+    if (workLeaseRes.ok) {
+      expect(workLeaseRes.lease.profileDirectory).toBe("Profile 1");
+    }
+    // Before mutation: "Work" resolves to Profile 1 -> allowed
+    const beforeMutation = await driftRouter.execute({
+      action: "open",
+      driverId: "agent-drift",
+      mode: "regular",
+      profile: "Work",
+      url: "https://example.com",
+    });
+    expect(beforeMutation.ok).toBe(true);
+
+    // Mutate inventory so "Work" now points to Profile 2 -> MUST be refused!
+    workDirectory = "Profile 2";
+    const afterMutation = await driftRouter.execute({
+      action: "open",
+      driverId: "agent-drift",
+      mode: "regular",
+      profile: "Work",
+      url: "https://example.com",
+    });
+    expect(afterMutation.ok).toBe(false);
+    expect((afterMutation.data as { code?: string }).code).toBe("personal_profile_permission_required");
+
+    // Round 4 B4: On Linux (case-sensitive), BrowserRouter lease bound to "Work" refuses "work"
+    const linuxAdapter: BrowserAdapter = {
+      id: "scout-native",
+      platform: "linux",
+      async health() {
+        return { id: "scout-native", available: true, mode: "regular" };
+      },
+      async resolveProfileDirectory(profile: string) {
+        if (profile === "Work" || profile === "work") return profile;
+        return null;
+      },
+      async execute(request: BrowserActionRequest) {
+        return {
+          ok: true,
+          action: request.action,
+          adapter: "scout-native",
+          mode: "regular",
+          url: request.url,
+          controlAvailable: true,
+          at: 10_000,
+        };
+      },
+    };
+    const linuxRouter = new BrowserRouter([linuxAdapter], { now: () => 10_000, platform: "linux" });
+    const linuxLease = await linuxRouter.acquireLease({
+      driverId: "agent-linux",
+      mode: "regular",
+      profile: "Work",
+      profileScope: "personal",
+      allowPersonalProfile: true,
+    });
+    expect(linuxLease.ok).toBe(true);
+    const linuxSameCase = await linuxRouter.execute({
+      action: "open",
+      driverId: "agent-linux",
+      mode: "regular",
+      profile: "Work",
+      url: "https://example.com",
+    });
+    expect(linuxSameCase.ok).toBe(true);
+    const linuxLowerCase = await linuxRouter.execute({
+      action: "open",
+      driverId: "agent-linux",
+      mode: "regular",
+      profile: "work",
+      url: "https://example.com",
+    });
+    expect(linuxLowerCase.ok).toBe(false);
+    expect((linuxLowerCase.data as { code?: string }).code).toBe("personal_profile_permission_required");
+
+    // Round 2 #8: Empty/whitespace tabId rejected centrally by BrowserRouter
+    const emptyTabId = await router.execute({
+      action: "close",
+      driverId: "agent-1",
+      mode: "managed",
+      tabId: "  ",
+    });
+    expect(emptyTabId.ok).toBe(false);
+    expect((emptyTabId.data as { code?: string }).code).toBe("invalid_tab_id");
   });
 });
