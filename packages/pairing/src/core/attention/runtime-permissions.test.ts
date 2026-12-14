@@ -255,14 +255,13 @@ describe("queryPermissionInboxItems", () => {
     try {
       invalidateScoutBrokerContextCache(testBrokerUrl);
 
-      // Poll 1: populates the 30s snapshot cache with permission A.
-      const poll1 = await queryPermissionInboxItems();
-      expect(poll1.map((item) => item.id)).toEqual(["perm-A"]);
-      expect(snapshotFetches).toBe(1);
-
-      // Steady-state poll while A is unchanged reuses the cached snapshot.
-      const poll1Steady = await queryPermissionInboxItems();
-      expect(poll1Steady.map((item) => item.id)).toEqual(["perm-A"]);
+      // Poll 1: concurrent inbox readers coalesce onto one fresh snapshot fetch.
+      const [poll1a, poll1b] = await Promise.all([
+        queryPermissionInboxItems(),
+        queryPermissionInboxItems(),
+      ]);
+      expect(poll1a.map((item) => item.id)).toEqual(["perm-A"]);
+      expect(poll1b.map((item) => item.id)).toEqual(["perm-A"]);
       expect(snapshotFetches).toBe(1);
 
       // Poll 2 (immediately within the 30s cache window): A is closed and B opens.
@@ -276,6 +275,71 @@ describe("queryPermissionInboxItems", () => {
         context: { text: "Task B", source: "task" },
       });
       expect(snapshotFetches).toBe(2);
+    } finally {
+      invalidateScoutBrokerContextCache(testBrokerUrl);
+      globalThis.fetch = originalFetch;
+      if (originalBrokerUrl === undefined) delete process.env.OPENSCOUT_BROKER_URL;
+      else process.env.OPENSCOUT_BROKER_URL = originalBrokerUrl;
+      if (originalBrokerInternalUrl === undefined) delete process.env.OPENSCOUT_BROKER_INTERNAL_URL;
+      else process.env.OPENSCOUT_BROKER_INTERNAL_URL = originalBrokerInternalUrl;
+      if (originalSocketPath === undefined) delete process.env.OPENSCOUT_BROKER_SOCKET_PATH;
+      else process.env.OPENSCOUT_BROKER_SOCKET_PATH = originalSocketPath;
+    }
+  });
+
+  test("never unions stale cached permissions when non-exhaustive refresh fails", async () => {
+    const originalFetch = globalThis.fetch;
+    const originalBrokerUrl = process.env.OPENSCOUT_BROKER_URL;
+    const originalBrokerInternalUrl = process.env.OPENSCOUT_BROKER_INTERNAL_URL;
+    const originalSocketPath = process.env.OPENSCOUT_BROKER_SOCKET_PATH;
+
+    const testBrokerUrl = `http://perm-nonexhaustive-${Date.now()}.test:43110`;
+    process.env.OPENSCOUT_BROKER_INTERNAL_URL = testBrokerUrl;
+    process.env.OPENSCOUT_BROKER_URL = testBrokerUrl;
+    process.env.OPENSCOUT_BROKER_SOCKET_PATH = join(tmpdir(), `missing-perm-nonex-${Date.now()}.sock`);
+
+    const stalePerm = permissionRecord("perm-stale-A", { createdAt: 1_000 });
+    const freshBatch = Array.from({ length: 200 }, (_, index) =>
+      permissionRecord(`perm-fresh-${index}`, { createdAt: 2_000 + index }),
+    );
+    let failSnapshot = false;
+    let fastRecords: ReturnType<typeof permissionRecord>[] = [stalePerm];
+
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = new URL(input instanceof Request ? input.url : String(input));
+      if (url.pathname === "/health") {
+        return Response.json({ ok: true, nodeId: "node-1", meshId: "mesh-1" });
+      }
+      if (url.pathname === "/v1/node") {
+        return Response.json({ id: "node-1" });
+      }
+      if (url.pathname === "/v1/collaboration/records") {
+        return Response.json(fastRecords);
+      }
+      if (url.pathname === "/v1/snapshot") {
+        if (failSnapshot) {
+          return Response.json({ error: "broker busy" }, { status: 503 });
+        }
+        return Response.json(snapshot([stalePerm]));
+      }
+      return Response.json({ error: `unexpected ${url.pathname}` }, 404);
+    }) as typeof fetch;
+
+    try {
+      invalidateScoutBrokerContextCache(testBrokerUrl);
+
+      // Poll 1 warms the cache with perm-stale-A.
+      const poll1 = await queryPermissionInboxItems();
+      expect(poll1.map((item) => item.id)).toEqual(["perm-stale-A"]);
+
+      // Poll 2 returns a non-exhaustive (>= 200) fresh page while /v1/snapshot fails.
+      // Must return only the verified fresh records and never resurrect perm-stale-A.
+      fastRecords = freshBatch;
+      failSnapshot = true;
+      const poll2 = await queryPermissionInboxItems();
+      expect(poll2).toHaveLength(200);
+      expect(poll2.some((item) => item.id === "perm-stale-A")).toBe(false);
+      expect(poll2[0]?.id).toBe("perm-fresh-199");
     } finally {
       invalidateScoutBrokerContextCache(testBrokerUrl);
       globalThis.fetch = originalFetch;

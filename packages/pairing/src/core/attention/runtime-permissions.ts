@@ -82,19 +82,18 @@ async function readOpenPermissionRecords(
   }
 }
 
-function defaultLoadBroker(options: { baseUrl?: string; force?: boolean } = {}): Promise<RuntimeBroker | null> {
-  return loadScoutBrokerContext(options.baseUrl, {
+function defaultLoadBroker(baseUrl?: string): Promise<RuntimeBroker | null> {
+  return loadScoutBrokerContext(baseUrl, {
     scope: "conversations",
-    force: options.force,
     signal: AbortSignal.timeout(READ_TIMEOUT_MS),
   });
 }
 
 async function readBroker(
   deps: RuntimePermissionDeps,
-  options: { baseUrl?: string; force?: boolean } = {},
+  baseUrl?: string,
 ): Promise<RuntimeBroker | null> {
-  return (deps.loadBroker ?? (() => defaultLoadBroker(options)))().catch(() => null);
+  return (deps.loadBroker ?? (() => defaultLoadBroker(baseUrl)))().catch(() => null);
 }
 
 type OpenPermission = {
@@ -273,26 +272,6 @@ const EMPTY_SNAPSHOT = {
   invocations: {},
 } as unknown as ScoutBrokerSnapshot;
 
-function snapshotMatchesOpenPermissions(
-  snapshot: ScoutBrokerSnapshot,
-  fastPermissions: readonly OpenPermission[],
-  exhaustive: boolean,
-): boolean {
-  if (!exhaustive) return false;
-  const cachedById = new Map<string, OpenPermission>();
-  for (const record of Object.values(snapshot.collaborationRecords ?? {})) {
-    const parsed = openPermission(record);
-    if (parsed) cachedById.set(parsed.record.id, parsed);
-  }
-  if (cachedById.size !== fastPermissions.length) return false;
-  for (const fresh of fastPermissions) {
-    const cached = cachedById.get(fresh.record.id);
-    if (!cached || cached.version !== fresh.version) return false;
-    if (fresh.invocationId && !snapshot.invocations?.[fresh.invocationId]) return false;
-  }
-  return true;
-}
-
 /**
  * One item per open permission request. Best-effort: an unreachable runtime
  * adds nothing rather than failing the rest of the inbox.
@@ -321,8 +300,10 @@ export async function queryPermissionInboxItems(deps: RuntimePermissionDeps = {}
     return [];
   }
 
+  // Signal-bearing loadScoutBrokerContext coalesces with any active in-flight
+  // inbox snapshot read and always starts fresh when none is in flight.
+  const broker = await readBroker(deps, baseUrl);
   if (!fast) {
-    const broker = await readBroker(deps, { baseUrl, force: true });
     if (!broker) return [];
     const { snapshot } = broker;
     return Object.values(snapshot.collaborationRecords ?? {})
@@ -332,21 +313,14 @@ export async function queryPermissionInboxItems(deps: RuntimePermissionDeps = {}
       .sort((left, right) => right.createdAt - left.createdAt || left.id.localeCompare(right.id));
   }
 
-  // Reuse the 30s cached snapshot for steady-state metadata enrichment, but
-  // force-refresh whenever the live open permission set diverges from cache.
-  let broker = await readBroker(deps, { baseUrl });
-  if (!broker || !snapshotMatchesOpenPermissions(broker.snapshot, fastPermissions!, fast.exhaustive)) {
-    const refreshed = await readBroker(deps, { baseUrl, force: true });
-    if (refreshed) broker = refreshed;
-  }
-
   const snapshot = broker?.snapshot ?? EMPTY_SNAPSHOT;
-  // Keep fresh open collaboration records authoritative so a cached snapshot
-  // can never hide a newly opened permission or resurrect a closed one.
-  const authoritativePermissions = fast.exhaustive
+  // When the fast query was exhaustive (or when the fresh snapshot read failed
+  // on a non-exhaustive page), project only the verified fresh records so stale
+  // data can never be unioned into the inbox.
+  const authoritativePermissions = fast.exhaustive || !broker
     ? fastPermissions!
     : Object.values({
-        ...(snapshot.collaborationRecords ?? {}),
+        ...(broker.snapshot.collaborationRecords ?? {}),
         ...Object.fromEntries(fast.records.map((record) => [record.id, record])),
       })
         .map(openPermission)
@@ -411,7 +385,7 @@ export async function decideMobilePermission(
     }
   }
   if (!baseUrl) {
-    const broker = await readBroker(deps, deps.loadBroker ? {} : { baseUrl: resolveScoutBrokerUrl(), force: true });
+    const broker = await readBroker(deps);
     if (!broker) return failure("unreachable");
     baseUrl = broker.baseUrl;
     record = broker.snapshot.collaborationRecords?.[input.requestId];

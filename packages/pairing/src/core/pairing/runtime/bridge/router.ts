@@ -1153,27 +1153,22 @@ const mobileRouter = t.router({
 
   inbox: procedure
     .query(async ({ ctx }) => {
-      const [needs, permissions, herdr] = await Promise.all([
+      const [needs, permissions, herdr, broker] = await Promise.all([
         queryOperatorNeedInboxItems(),
         queryPermissionInboxItems(),
         queryHerdrInboxItems(),
+        loadScoutBrokerContext(undefined, { scope: "conversations", signal: AbortSignal.timeout(2_000) }).catch(() => null),
       ]);
       // A session the runtime holds a permission request for is answered
       // there; its Herdr pane would only repeat the same prompt.
       const permissionSessions = new Set(permissions.map((item) => item.sessionId));
-      const rawItems = [
-        ...needs,
-        ...permissions,
-        ...herdr.filter((item) => !permissionSessions.has(item.sessionId)),
-        ...queryMobileInboxItems(ctx.bridge),
-      ];
-      // Look up conversation ids after permissions settle so any cache refresh
-      // triggered by newly opened permissions is already visible here.
-      const broker = rawItems.some((item) => !item.conversationId && item.sessionId)
-        ? await loadScoutBrokerContext(undefined, { scope: "conversations", signal: AbortSignal.timeout(2_000) }).catch(() => null)
-        : null;
       return {
-        items: rawItems.map(item => ({
+        items: [
+          ...needs,
+          ...permissions,
+          ...herdr.filter((item) => !permissionSessions.has(item.sessionId)),
+          ...queryMobileInboxItems(ctx.bridge),
+        ].map(item => ({
           ...item,
           conversationId: item.conversationId ?? (broker ? conversationIdForSession(broker.snapshot, item.sessionId) : null),
         })),

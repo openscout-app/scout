@@ -1519,9 +1519,9 @@ export async function loadScoutBrokerContext(
     }
   };
 
-  const refresh = (entry: ScoutBrokerContextCacheEntry, delayMs = 0) => {
+  const refresh = (entry: ScoutBrokerContextCacheEntry, delayMs = 0, ignoreFailureBackoff = false) => {
     if (entry.inFlight) return entry.inFlight;
-    if (entry.lastFailureAt !== null && entry.expiresAt > Date.now()) return Promise.resolve(null);
+    if (!ignoreFailureBackoff && entry.lastFailureAt !== null && entry.expiresAt > Date.now()) return Promise.resolve(null);
     const attempt = (delayMs > 0
       ? new Promise<void>((resolve) => setTimeout(resolve, delayMs))
       : Promise.resolve())
@@ -1553,6 +1553,12 @@ export async function loadScoutBrokerContext(
 
   const cached = scoutBrokerContextCache.get(cacheKey);
   if (cached) {
+    if (options.signal && options.waitForInitial !== false) {
+      // Signal-bearing callers coalesce onto any active in-flight read with
+      // independent per-waiter cancellation, but never return an already-completed
+      // 30s/90s cached snapshot so fresh inbox/permission polls stay live.
+      return awaitWithAbortSignal(refresh(cached, 0, true), options.signal);
+    }
     if (cached.hasValue) {
       if (cached.expiresAt <= now && !cached.inFlight) {
         // Stale-while-revalidate: broker writes explicitly invalidate this

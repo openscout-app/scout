@@ -683,9 +683,10 @@ describe("broker status resilience", () => {
     expect((await loadScoutBrokerContext(undefined, { since: 991 }))?.freshness).toMatchObject({ lastSuccessAt: now, stale: false, lastFailureAt: null });
   });
 
-  test("coalesces callers with AbortSignals and isolates individual caller aborts from shared fetches", async () => {
+  test("coalesces concurrent AbortSignal reads with abort isolation, and starts fresh after completion", async () => {
     useIsolatedOpenScoutHome();
     let snapshotRequests = 0;
+    let advertiseScope: "local" | "mesh" = "local";
     let underlyingAborted = false;
     let releaseSnapshot: (() => void) | null = null;
     const snapshotStarted = new Promise<void>((resolve) => {
@@ -700,16 +701,31 @@ describe("broker status resilience", () => {
         return jsonResponse({ ok: true, nodeId: "node-1", meshId: "mesh-1" });
       }
       if (url.pathname === "/v1/node") {
-        return jsonResponse({ id: "node-1" });
+        return jsonResponse({ id: "node-1", advertiseScope });
       }
       if (url.pathname === "/v1/snapshot") {
         snapshotRequests += 1;
-        init?.signal?.addEventListener("abort", () => {
-          underlyingAborted = true;
-        }, { once: true });
-        releaseSnapshot?.();
-        return new Promise<Response>((resolve) => {
-          resolveSnapshotFetch = resolve;
+        if (snapshotRequests === 1) {
+          init?.signal?.addEventListener("abort", () => {
+            underlyingAborted = true;
+          }, { once: true });
+          releaseSnapshot?.();
+          return new Promise<Response>((resolve) => {
+            resolveSnapshotFetch = resolve;
+          });
+        }
+        return jsonResponse({
+          nodes: {},
+          actors: {},
+          agents: {},
+          endpoints: {},
+          conversations: {},
+          bindings: {},
+          messages: {},
+          readCursors: {},
+          invocations: {},
+          flights: {},
+          collaborationRecords: {},
         });
       }
       return jsonResponse({ error: "unexpected request" }, 404);
@@ -745,13 +761,101 @@ describe("broker status resilience", () => {
 
     const resultB = await pendingB;
     expect(resultB?.node.id).toBe("node-1");
+    expect(resultB?.node.advertiseScope).toBe("local");
     expect(snapshotRequests).toBe(1);
 
-    // A third caller passing its own signal hits the populated 30s cache.
+    // An unsignaled caller still hits the populated 30s cache.
+    const cachedUnsignaled = await loadScoutBrokerContext(undefined, { since: 7777 });
+    expect(cachedUnsignaled?.node.advertiseScope).toBe("local");
+    expect(snapshotRequests).toBe(1);
+
+    // A subsequent signaled poll (e.g. next inbox or operator-need poll) starts
+    // a fresh fetch rather than returning the completed 30s cached snapshot.
+    advertiseScope = "mesh";
     const controllerC = new AbortController();
     const resultC = await loadScoutBrokerContext(undefined, { since: 7777, signal: controllerC.signal });
-    expect(resultC?.node.id).toBe("node-1");
+    expect(resultC?.node.advertiseScope).toBe("mesh");
+    expect(snapshotRequests).toBe(2);
+  });
+
+  test("serves fresh conversation messages on consecutive signaled inbox polls while coalescing concurrent callers", async () => {
+    useIsolatedOpenScoutHome();
+    let snapshotRequests = 0;
+    let activeMessageId = "need-A";
+    let releaseFirstPoll: (() => void) | null = null;
+    const firstPollStarted = new Promise<void>((resolve) => {
+      releaseFirstPoll = resolve;
+    });
+    let resolveFirstSnapshot: ((response: Response) => void) | null = null;
+
+    globalThis.fetch = (async (input, init) => {
+      const request = input instanceof Request ? input : new Request(input, init);
+      const url = new URL(request.url);
+      if (url.pathname === "/health") return jsonResponse({ ok: true, nodeId: "node-1", meshId: "mesh-1" });
+      if (url.pathname === "/v1/node") return jsonResponse({ id: "node-1" });
+      if (url.pathname === "/v1/snapshot") {
+        snapshotRequests += 1;
+        const payload = {
+          nodes: {},
+          actors: {},
+          agents: {},
+          endpoints: {},
+          conversations: {},
+          bindings: {},
+          messages: {
+            [activeMessageId]: {
+              id: activeMessageId,
+              conversationId: "chn-1",
+              actorId: "agent-1",
+              body: `Need ${activeMessageId}`,
+              createdAt: snapshotRequests * 1_000,
+            },
+          },
+          readCursors: {},
+          invocations: {},
+          flights: {},
+          collaborationRecords: {},
+        };
+        if (snapshotRequests === 1) {
+          releaseFirstPoll?.();
+          return new Promise<Response>((resolve) => {
+            resolveFirstSnapshot = resolve;
+          });
+        }
+        return jsonResponse(payload);
+      }
+      return jsonResponse({ error: "unexpected request" }, 404);
+    }) as unknown as typeof fetch;
+
+    // Poll 1: concurrent inbox readers (e.g. operator-needs + inbox conversation lookup) coalesce.
+    const poll1A = loadScoutBrokerContext(undefined, { scope: "conversations", signal: new AbortController().signal });
+    const poll1B = loadScoutBrokerContext(undefined, { scope: "conversations", signal: new AbortController().signal });
+    await firstPollStarted;
+    resolveFirstSnapshot!(jsonResponse({
+      nodes: {},
+      actors: {},
+      agents: {},
+      endpoints: {},
+      conversations: {},
+      bindings: {},
+      messages: {
+        "need-A": { id: "need-A", conversationId: "chn-1", actorId: "agent-1", body: "Need A", createdAt: 1_000 },
+      },
+      readCursors: {},
+      invocations: {},
+      flights: {},
+      collaborationRecords: {},
+    }));
+    const [ctx1A, ctx1B] = await Promise.all([poll1A, poll1B]);
+    expect(Object.keys(ctx1A?.snapshot.messages ?? {})).toEqual(["need-A"]);
+    expect(Object.keys(ctx1B?.snapshot.messages ?? {})).toEqual(["need-A"]);
     expect(snapshotRequests).toBe(1);
+
+    // Poll 2 (immediately within 30s): need-A is answered and need-B arrives; must read fresh.
+    activeMessageId = "need-B";
+    const ctx2 = await loadScoutBrokerContext(undefined, { scope: "conversations", signal: new AbortController().signal });
+    expect(Object.keys(ctx2?.snapshot.messages ?? {})).toEqual(["need-B"]);
+    expect(snapshotRequests).toBe(2);
   });
 
   test("does not allow an invalidated in-flight context read to repopulate stale cache entries", async () => {
