@@ -116,11 +116,17 @@ export function parseTmuxPermission(text: string, projectRoot?: string): ParsedT
     const start = rule >= 0 && header >= rule && !/^(?:Bash command|Edit file|Write file)[ \t]*$/im.test(prefix.slice(header))
       ? rule : Math.max(header, rule);
     const cancel = matchEscCancel(clean, question);
+    // When a long heredoc scrolls the top rule and tool header off the captured
+    // pane, fall back to the closing dashed fence or a dialog safety notice
+    // (such as "Parser aborted (...)") right above "Do you want to proceed?".
+    // That stays strictly inside the live dialog box, never hashing scrollback
+    // or blinking spinners above it.
+    const bound = start >= 0 ? start : Math.max(lastDashedRuleLine(prefix), lastDialogNoticeLine(prefix));
     // Fail closed if we cannot bound the live dialog cleanly: never fall back
     // to hashing the entire pane scrollback, where a blinking spinner above the
     // box would invalidate `version` on every poll and trigger an approval storm.
-    if (start < 0 || !cancel) return null;
-    clean = clean.slice(start, cancel.end).trim();
+    if (bound < 0 || !cancel) return null;
+    clean = clean.slice(bound, cancel.end).trim();
   }
   let keys: Partial<Record<PermissionDecision, string[]>> = {};
   if (/Yes,\s*I\s*trust\s*this\s*folder/i.test(clean)) {
@@ -162,6 +168,22 @@ function lastRuleLine(text: string): number {
   const rule = /^[ \t]*─{20,}[ \t]*$/gmu;
   let at = -1;
   for (let match = rule.exec(text); match; match = rule.exec(text)) at = match.index;
+  return at;
+}
+
+/** Where the last dashed fence line (a boxed command's closing border) starts in `text`; -1 when there is none. */
+function lastDashedRuleLine(text: string): number {
+  const rule = /^[ \t]*╌{20,}[ \t]*$/gmu;
+  let at = -1;
+  for (let match = rule.exec(text); match; match = rule.exec(text)) at = match.index;
+  return at;
+}
+
+/** Where the last Claude dialog safety/permission notice line starts in `text`; -1 when there is none. */
+function lastDialogNoticeLine(text: string): number {
+  const notice = /^[ \t]*(?:(?:Command\s+)?parser aborted(?:\s*\([^)]*\))?|Permission rule .+? requires confirmation.*|This command requires approval|Confirm the command is safe to run outside of the sandbox|(?:This command (?:is |was )?)?flagged as potentially unsafe|(?:A variable in )?this command can['’]t be checked before it runs|Command contains .+ that can['’]t be checked)[.!]?[ \t]*$/gimu;
+  let at = -1;
+  for (let match = notice.exec(text); match; match = notice.exec(text)) at = match.index;
   return at;
 }
 

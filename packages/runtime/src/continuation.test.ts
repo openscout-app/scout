@@ -193,6 +193,57 @@ describe("parseContinuationDialog", () => {
     expect(literal.command).toContain("rm -rf ./dist");
     expect(literal.commandExact).toBe(false);
   });
+
+  test("never extracts Claude's Parser aborted notice as the command when a long heredoc aborts the bash safety parser", () => {
+    const fencedAborted = [
+      "──────────────────────────────────────────────────────────────────",
+      " Bash command",
+      " Run inline python script",
+      "╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌",
+      " │ python3 - <<'EOF'",
+      " │ import json, sys",
+      " │ print(json.dumps({'ok': True}))",
+      " │ EOF",
+      "╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌",
+      "",
+      " Parser aborted (timeout, resource limit, or over-length)",
+      "",
+      " Do you want to proceed?",
+      " ❯ 1. Yes",
+      "   2. No",
+      "",
+      " Esc to cancel · Tab to amend",
+    ].join("\n");
+    const parsedFenced = parseContinuationDialog(fencedAborted);
+    expect(parsedFenced.live).toBe(true);
+    expect(parsedFenced.kind).toBe("permission");
+    expect(parsedFenced.action).toBe("bash");
+    expect(parsedFenced.command).toContain("python3 - <<'EOF'");
+    expect(parsedFenced.command).not.toContain("Parser aborted");
+    expect(parsedFenced.options.map((o) => o.kind)).toEqual(["allow", "deny"]);
+
+    const scrolledAborted = [
+      " │   for row in rows:",
+      " │     print(row)",
+      " │ EOF",
+      "╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌",
+      "",
+      " Parser aborted (timeout, resource limit, or over-length)",
+      "",
+      " Do you want to proceed?",
+      " ❯ 1. Yes",
+      "   2. No",
+      "",
+      " Esc to cancel · Tab to amend",
+    ].join("\n");
+    const parsedScrolled = parseContinuationDialog(scrolledAborted);
+    expect(parsedScrolled.live).toBe(true);
+    expect(parsedScrolled.kind).toBe("permission");
+    expect(parsedScrolled.command).toBe("EOF");
+    expect(parsedScrolled.command).not.toContain("Parser aborted");
+    expect(parsedScrolled.command).not.toContain("╌");
+    expect(parsedScrolled.options.map((o) => o.kind)).toEqual(["allow", "deny"]);
+  });
 });
 
 describe("classifyContinuationRisk", () => {
