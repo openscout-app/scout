@@ -234,8 +234,7 @@ export class SpineSyncEngine {
       if (signal.aborted || gen !== this.runGeneration) throw new SpineTransportError("SpineSyncEngine stopped", { aborted: true });
 
       const epochChanged = this.storeEpochValue !== null && this.storeEpochValue !== validStore;
-      if (resync || epochChanged || this.opts.mounted.length > 0) this.store.replaceAll(staged);
-      else for (const entry of staged.entries()) this.store.apply(entry);
+      this.store.replaceAll(staged);
       this.seqValue = baselineSeq;
       this.storeEpochValue = validStore;
       const info: SyncBaselineInfo = { seq: baselineSeq, storeEpoch: validStore, resync: resync || epochChanged };

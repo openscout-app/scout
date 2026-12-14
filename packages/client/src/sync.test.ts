@@ -683,6 +683,23 @@ describe("SpineSyncEngine 3-step loop & resync recovery", () => {
       await sameEpochEngine.stop();
     }
 
+    // 3b. Restarting an empty-mounted (`mounted: []`) engine against a new head clears stale pre-stop records.
+    const emptyMounted = createSyncEngine({ client: liveClient, mounted: [] });
+    await emptyMounted.start();
+    server.commit({ collection: "messages", id: "live-before-stop", record: { id: "live-before-stop", conversationId: "c1", body: "temp" } });
+    await emptyMounted.waitForSeq(server.seq);
+    expect(emptyMounted.store.get<MockRecord>("messages", "live-before-stop")?.body).toBe("temp");
+    await emptyMounted.stop();
+
+    server.commit({ collection: "messages", id: "live-before-stop", op: "delete" });
+    try {
+      await emptyMounted.start();
+      expect(emptyMounted.store.get("messages", "live-before-stop")).toBeUndefined();
+      expect(emptyMounted.store.size).toBe(0);
+    } finally {
+      await emptyMounted.stop();
+    }
+
     // 4. Generation-scoped hydration guard & waitForSeq isolation across rapid stop + restart.
     let releaseOldGet!: () => void;
     let oldGetStartedResolve!: () => void;

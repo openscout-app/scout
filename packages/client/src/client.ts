@@ -72,7 +72,7 @@ function parseEventIdStrict(rawId: string | undefined, meta: SpineMeta): { store
 }
 
 function assertSafeRawJsonSeq(raw: string, meta: SpineMeta): void {
-  let depth = 0, i = 0;
+  let depth = 0, i = 0, seqKeyCount = 0;
   while (i < raw.length) {
     const ch = raw[i]!;
     if (ch === '"') {
@@ -88,6 +88,10 @@ function assertSafeRawJsonSeq(raw: string, meta: SpineMeta): void {
           let decoded: unknown;
           try { decoded = JSON.parse(rawKey); } catch { decoded = undefined; }
           if (decoded === "seq") {
+            seqKeyCount += 1;
+            if (seqKeyCount > 1) {
+              throw new SpineTransportError("Duplicate spine seq key in JSON payload", { meta, retryable: false });
+            }
             j += 1;
             while (j < raw.length && /\s/.test(raw[j]!)) j += 1;
             const valStart = j;
@@ -227,14 +231,23 @@ export class SpineClient {
       if (typeof rawSeq !== "number" || !Number.isSafeInteger(rawSeq) || rawSeq < 0) {
         throw new SpineTransportError(`Invalid spine /v1/head seq: ${String(rawSeq)}`, { meta, retryable: false });
       }
+      if (meta.seq !== null && meta.seq !== rawSeq) {
+        throw new SpineTransportError(`Contradictory /v1/head seq: header ${meta.seq} !== body ${rawSeq}`, { meta, retryable: false });
+      }
       seq = rawSeq;
     } else if (meta.seq !== null) {
       seq = meta.seq;
     } else {
       throw new SpineTransportError("Spine /v1/head response is missing a valid seq", { meta, retryable: false });
     }
-    const storeId = (typeof data.storeId === "string" ? data.storeId.trim() : "") || (meta.store ?? "");
-    const storeEpoch = (typeof data.storeEpoch === "string" ? data.storeEpoch.trim() : "") || (meta.store ?? "") || storeId;
+    const bodyStoreId = typeof data.storeId === "string" ? data.storeId.trim() : "";
+    const bodyStoreEpoch = typeof data.storeEpoch === "string" ? data.storeEpoch.trim() : "";
+    const declaredStore = bodyStoreEpoch || bodyStoreId;
+    if (declaredStore && meta.store && meta.store !== declaredStore) {
+      throw new SpineTransportError(`Contradictory /v1/head storeEpoch: header ${meta.store} !== body ${declaredStore}`, { meta, retryable: false });
+    }
+    const storeId = bodyStoreId || (meta.store ?? "");
+    const storeEpoch = bodyStoreEpoch || (meta.store ?? "") || storeId;
     const head: SpineHead = {
       nodeId: String(data.nodeId ?? ""), storeId, storeEpoch, seq,
       minSeq: typeof data.minSeq === "number" && Number.isSafeInteger(data.minSeq) && data.minSeq >= 0 ? data.minSeq : 0,

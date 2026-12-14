@@ -505,11 +505,15 @@ describe("@openscout/client transport & six wire shapes", () => {
       expect(() => readSpineMeta(new Headers({ "Scout-Seq": badHeader, "Scout-Store": "ep" }))).toThrow(SpineTransportError);
     }
 
-    // /v1/head rejects malformed Scout-Seq header AND fractional JSON seq before IEEE-754 rounding.
+    // /v1/head rejects malformed Scout-Seq header, fractional JSON seq, duplicate seq keys, and contradictory header/body metadata.
     for (const badHead of [
       { body: '{"nodeId":"n","storeId":"ep","storeEpoch":"ep","seq":1.00000000000000001}', headers: { "Scout-Seq": "1", "Scout-Store": "ep" } },
       { body: '{"nodeId":"n","storeId":"ep","storeEpoch":"ep","seq":9007199254740990.9}', headers: { "Scout-Seq": "1", "Scout-Store": "ep" } },
       { body: '{"nodeId":"n","storeId":"ep","storeEpoch":"ep","seq":1}', headers: { "Scout-Seq": "wat", "Scout-Store": "ep" } },
+      { body: '{"nodeId":"n","storeId":"ep","storeEpoch":"ep","seq":6,"seq":9}', headers: { "Scout-Seq": "9", "Scout-Store": "ep" } },
+      { body: '{"nodeId":"n","storeId":"ep","storeEpoch":"ep","seq":6,"s\\u0065q":9}', headers: { "Scout-Seq": "9", "Scout-Store": "ep" } },
+      { body: '{"nodeId":"n","storeId":"B","storeEpoch":"B","seq":5}', headers: { "Scout-Seq": "5", "Scout-Store": "A" } },
+      { body: '{"nodeId":"n","storeId":"A","storeEpoch":"A","seq":9}', headers: { "Scout-Seq": "5", "Scout-Store": "A" } },
     ]) {
       const badHeadClient = createSpineClient({
         baseUrl: "http://localhost",
@@ -548,6 +552,8 @@ describe("@openscout/client transport & six wire shapes", () => {
       `{"seq":1e2,"coll":"messages","id":"m1","op":"upsert","record":{"id":"m1"}}`,
       `{"s\\u0065q":1.00000000000000001,"coll":"messages","id":"m1","op":"upsert","record":{"id":"m1"}}`,
       `{"seq":1,"seq":2.00000000000000001,"coll":"messages","id":"m1","op":"upsert","record":{"id":"m1"}}`,
+      `{"seq":6,"seq":9,"coll":"messages","id":"m1","op":"upsert","record":{"id":"m1"}}`,
+      `{"seq":6,"s\\u0065q":9,"coll":"messages","id":"m1","op":"upsert","record":{"id":"m1"}}`,
     ]) {
       let retries = 0;
       await expect((async () => {
