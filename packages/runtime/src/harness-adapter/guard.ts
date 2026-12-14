@@ -47,6 +47,7 @@ const FORBIDDEN_ARG_FLAGS = new Set([
   "--auto_approve",
   "--autoapprove",
   "--dangerously-skip-permissions",
+  "--dangerously-bypass-approvals-and-sandbox",
   "--bypass-permissions",
   "--bypass_permissions",
   "--skip-permissions",
@@ -60,6 +61,7 @@ const FORBIDDEN_ARG_FLAGS = new Set([
 ]);
 
 const MODE_FLAG_NAMES = new Set([
+  "-a",
   "--permission-mode",
   "--permission_mode",
   "--approval-mode",
@@ -116,14 +118,43 @@ export class HarnessContractError extends Error {
   }
 }
 
+const ONCE_APPROVAL_NATIVE_KINDS = new Set([
+  "allow_once",
+  "allow-once",
+  "approve_once",
+  "approve-once",
+  "once",
+]);
+
+const REJECTION_NATIVE_KINDS = new Set([
+  "reject_once",
+  "reject-once",
+  "reject_always",
+  "reject-always",
+  "reject",
+  "deny",
+  "cancel",
+  "cancelled",
+]);
+
 export function isApprovalOptionKind(kind: unknown): boolean {
   if (typeof kind !== "string") return false;
   return APPROVAL_NATIVE_KINDS.has(kind.trim().toLowerCase());
 }
 
+export function isOnceApprovalOptionKind(kind: unknown): boolean {
+  if (typeof kind !== "string") return false;
+  return ONCE_APPROVAL_NATIVE_KINDS.has(kind.trim().toLowerCase());
+}
+
 export function isPersistentApprovalOptionKind(kind: unknown): boolean {
   if (typeof kind !== "string") return false;
   return PERSISTENT_APPROVAL_NATIVE_KINDS.has(kind.trim().toLowerCase());
+}
+
+export function isRejectionOptionKind(kind: unknown): boolean {
+  if (typeof kind !== "string") return false;
+  return REJECTION_NATIVE_KINDS.has(kind.trim().toLowerCase());
 }
 
 function unquoteArgValue(value: string): string {
@@ -306,31 +337,82 @@ export function assertOutcomeHonorsDecision(
     );
   }
 
-  // Inspect outbound native action/payload against advertised native options:
-  // - On "deny": NEVER select an optionId that appears on ANY approval option (even if duplicated on a reject option).
-  // - On "allow_once": NEVER escalate to an optionId that appears on ANY persistent (allow_always/allow_scope) option.
+  // When request.raw.options is an explicit array (including []), require
+  // affirmative, unambiguous option evidence for any "selected" payload:
+  // - Explicit options: [] permits cancellation ONLY (never a selected optionId).
+  // - On "deny": selected optionId MUST match a rejection kind and NEVER any approval option.
+  // - On "allow_once": selected optionId MUST match a once-only approval kind and NEVER persistent/reject.
+  // - On "allow_scope": selected optionId MUST match a persistent approval kind and NEVER reject.
   if (request.raw && typeof request.raw === "object" && !Array.isArray(request.raw)) {
     const rawOptions = (request.raw as Record<string, unknown>).options;
     if (Array.isArray(rawOptions)) {
-      const selectedOptionId = extractSelectedOptionId(outcome);
-      const candidates = [selectedOptionId, outcome.nativeAction].filter(
-        (v): v is string => typeof v === "string" && v.length > 0,
+      const optionRecords = rawOptions.filter(
+        (opt): opt is Record<string, unknown> =>
+          Boolean(opt) && typeof opt === "object" && !Array.isArray(opt) && typeof (opt as Record<string, unknown>).optionId === "string",
       );
-      for (const opt of rawOptions) {
-        if (!opt || typeof opt !== "object" || Array.isArray(opt)) continue;
-        const rec = opt as Record<string, unknown>;
-        const optId = typeof rec.optionId === "string" ? rec.optionId : "";
-        if (!optId || !candidates.includes(optId)) continue;
-        if (expectedDecision === "deny" && isApprovalOptionKind(rec.kind)) {
+      const approvalIds = new Set(
+        optionRecords.filter((o) => isApprovalOptionKind(o.kind)).map((o) => o.optionId as string),
+      );
+      const persistentIds = new Set(
+        optionRecords.filter((o) => isPersistentApprovalOptionKind(o.kind)).map((o) => o.optionId as string),
+      );
+      const rejectionIds = new Set(
+        optionRecords.filter((o) => isRejectionOptionKind(o.kind)).map((o) => o.optionId as string),
+      );
+
+      const selectedOptionId = extractSelectedOptionId(outcome);
+      if (selectedOptionId !== undefined) {
+        const matches = optionRecords.filter((o) => o.optionId === selectedOptionId);
+        if (matches.length === 0) {
           throw new AutoApproveForbiddenError(
             adapterId,
-            `deny decision selected native approval option "${optId}" (kind=${JSON.stringify(rec.kind)})`,
+            `decision "${expectedDecision}" selected unadvertised optionId "${selectedOptionId}" against explicit options list (length=${optionRecords.length})`,
           );
         }
-        if (expectedDecision === "allow_once" && isPersistentApprovalOptionKind(rec.kind)) {
+        if (expectedDecision === "deny") {
+          const allSafeReject =
+            matches.every((o) => isRejectionOptionKind(o.kind)) && !approvalIds.has(selectedOptionId);
+          if (!allSafeReject) {
+            throw new AutoApproveForbiddenError(
+              adapterId,
+              `deny decision selected non-reject or ambiguous approval option "${selectedOptionId}"`,
+            );
+          }
+        } else if (expectedDecision === "allow_once") {
+          const validOnce =
+            matches.some((o) => isOnceApprovalOptionKind(o.kind))
+            && !persistentIds.has(selectedOptionId)
+            && !rejectionIds.has(selectedOptionId);
+          if (!validOnce) {
+            throw new AutoApproveForbiddenError(
+              adapterId,
+              `allow_once decision selected non-once or persistent option "${selectedOptionId}"`,
+            );
+          }
+        } else if (expectedDecision === "allow_scope") {
+          const validScope =
+            matches.some((o) => isPersistentApprovalOptionKind(o.kind))
+            && !rejectionIds.has(selectedOptionId);
+          if (!validScope) {
+            throw new AutoApproveForbiddenError(
+              adapterId,
+              `allow_scope decision selected invalid option "${selectedOptionId}"`,
+            );
+          }
+        }
+      }
+
+      if (typeof outcome.nativeAction === "string" && outcome.nativeAction.length > 0) {
+        if (expectedDecision === "deny" && approvalIds.has(outcome.nativeAction)) {
           throw new AutoApproveForbiddenError(
             adapterId,
-            `allow_once decision escalated to persistent approval option "${optId}" (kind=${JSON.stringify(rec.kind)})`,
+            `deny decision referenced native approval option "${outcome.nativeAction}"`,
+          );
+        }
+        if (expectedDecision === "allow_once" && persistentIds.has(outcome.nativeAction)) {
+          throw new AutoApproveForbiddenError(
+            adapterId,
+            `allow_once decision referenced persistent approval option "${outcome.nativeAction}"`,
           );
         }
       }

@@ -109,6 +109,12 @@ const DecideManifestSchema = z
         message: "decide.denyOptionId must not collide with allowOnceOptionId or allowScopeOptionId",
       });
     }
+    if (val.allowOnceOptionId === val.allowScopeOptionId) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: "decide.allowOnceOptionId must not collide with allowScopeOptionId",
+      });
+    }
   });
 
 /**
@@ -366,10 +372,15 @@ function isRejectionOptionKind(kind: unknown): boolean {
   return REJECTION_NATIVE_KINDS.has(kind.trim().toLowerCase());
 }
 
-const CANCELLED_DECISION_PAYLOAD = {
-  nativeAction: "cancelled",
-  payload: { outcome: { outcome: "cancelled" as const } },
-};
+function createCancelledDecisionPayload(): {
+  nativeAction: "cancelled";
+  payload: { outcome: { outcome: "cancelled" } };
+} {
+  return {
+    nativeAction: "cancelled",
+    payload: { outcome: { outcome: "cancelled" } },
+  };
+}
 
 /**
  * Resolve a CoreDecision into a safe ACP native option payload.
@@ -424,11 +435,11 @@ function resolveNativeDecisionPayload(
     }
 
     if (hasExplicitOptionsArray) {
-      return CANCELLED_DECISION_PAYLOAD;
+      return createCancelledDecisionPayload();
     }
 
     if (isApprovalOptionKind(fallback.deny)) {
-      return CANCELLED_DECISION_PAYLOAD;
+      return createCancelledDecisionPayload();
     }
 
     return {
@@ -448,7 +459,7 @@ function resolveNativeDecisionPayload(
         );
       });
       if (!safeOnce) {
-        return CANCELLED_DECISION_PAYLOAD;
+        return createCancelledDecisionPayload();
       }
       const optionId = safeOnce.optionId as string;
       return {
@@ -458,7 +469,7 @@ function resolveNativeDecisionPayload(
     }
 
     if (isPersistentApprovalOptionKind(fallback.allowOnce) || isRejectionOptionKind(fallback.allowOnce)) {
-      return CANCELLED_DECISION_PAYLOAD;
+      return createCancelledDecisionPayload();
     }
     return {
       nativeAction: fallback.allowOnce,
@@ -473,7 +484,7 @@ function resolveNativeDecisionPayload(
       return isPersistentApprovalOptionKind(opt.kind) && !rejectionIds.has(optId);
     });
     if (!safeScope) {
-      return CANCELLED_DECISION_PAYLOAD;
+      return createCancelledDecisionPayload();
     }
     const optionId = safeScope.optionId as string;
     return {
@@ -483,7 +494,7 @@ function resolveNativeDecisionPayload(
   }
 
   if (isRejectionOptionKind(fallback.allowScope)) {
-    return CANCELLED_DECISION_PAYLOAD;
+    return createCancelledDecisionPayload();
   }
   return {
     nativeAction: fallback.allowScope,
@@ -772,8 +783,8 @@ export function createConfigDrivenAcpAdapter(rawManifest: unknown): HarnessAdapt
       try {
         assertOutcomeHonorsDecision(manifest.id, request, chosen, outcome);
       } catch {
-        // Fail closed to ACP cancelled if the outcome ever contradicts the decision.
-        wirePayload = CANCELLED_DECISION_PAYLOAD.payload;
+        // Fail closed to a fresh ACP cancelled payload if the outcome ever contradicts the decision.
+        wirePayload = createCancelledDecisionPayload().payload;
       }
       if (msg.id !== undefined && !session.closed) {
         try {
