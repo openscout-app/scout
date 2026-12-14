@@ -4401,7 +4401,19 @@ const brokerService = createBrokerCoreService({
   readProjectionStatus: () => projection.statusSnapshot(),
   readMemoryStatus: () => ({ storage: storageMonitor.status(), stateBudget: stateStorageBudget.status(), admission: commandAdmission.status(), requestReceipts: requestReceipts.status(), storageMaintenance: storageMaintenance.status(), spine: spineBridge.status() }),
   readStartupStatus: () => startupTrafficGate.snapshot(),
-  readStorageStatus: () => ({ spine: spineBridge.status() }),
+  readStorageStatus: () => {
+    const spine = spineBridge.status();
+    return {
+      spine,
+      legacyMigration: {
+        status: spine.migration.status,
+        error: spine.migration.error,
+        attempted: spine.migration.attempted,
+        migrated: spine.migration.migrated,
+        renamedTo: spine.migration.renamedTo,
+      },
+    };
+  },
   budget: query => projection.budget(query),
   readHome: () => homeService.read(),
   readConversation: readDurableConversation,

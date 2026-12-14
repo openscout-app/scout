@@ -96,6 +96,14 @@ export type ScoutBrokerProjectionStatus = {
 
 export type ScoutBrokerStartupStatus = import("./broker-startup-traffic-gate.js").BrokerStartupTrafficGateSnapshot;
 
+export type ScoutBrokerLegacyMigrationHealth = {
+  status: "ok" | "skipped" | "failed";
+  error: string | null;
+  attempted: boolean;
+  migrated: boolean;
+  renamedTo: string | null;
+};
+
 /** Whether the broker can write. `ok` on health stays liveness; this says if writes land. */
 export type ScoutBrokerStorageStatus = {
   journal?:
@@ -109,6 +117,7 @@ export type ScoutBrokerStorageStatus = {
         error: string;
       };
   spine?: unknown;
+  legacyMigration?: ScoutBrokerLegacyMigrationHealth;
 };
 
 export type ScoutBrokerHealthPayload = {
@@ -120,6 +129,7 @@ export type ScoutBrokerHealthPayload = {
   projection?: ScoutBrokerProjectionStatus;
   startup?: ScoutBrokerStartupStatus;
   storage?: ScoutBrokerStorageStatus;
+  legacyMigration?: ScoutBrokerLegacyMigrationHealth;
   counts: {
     nodes: number;
     actors: number;

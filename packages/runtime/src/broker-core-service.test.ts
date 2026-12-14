@@ -257,6 +257,56 @@ describe("createBrokerCoreService", () => {
 
     expect(health.ok).toBe(true);
     expect(health.storage).toEqual(storage);
+    expect(health.legacyMigration).toBeUndefined();
+  });
+
+  test("surfaces failed legacy journal migration on /health while keeping ok true", async () => {
+    const failedMigration = {
+      status: "failed" as const,
+      error: 'Unsupported legacy journal entry kind "future.unknown".',
+      attempted: true,
+      migrated: false,
+      renamedTo: null,
+    };
+    const storage = {
+      spine: {
+        mode: "primary",
+        migration: failedMigration,
+        migrationReport: failedMigration,
+        migrationError: failedMigration.error,
+      },
+      legacyMigration: failedMigration,
+    } satisfies ScoutBrokerStorageStatus;
+
+    const health = await createReadOnlyBrokerCoreService(
+      createRuntimeRegistrySnapshot(),
+      undefined,
+      undefined,
+      undefined,
+      storage,
+    ).readHealth();
+
+    expect(health.ok).toBe(true);
+    expect(health.legacyMigration).toEqual(failedMigration);
+    expect(health.storage?.legacyMigration).toEqual(failedMigration);
+
+    const skippedHealth = await createReadOnlyBrokerCoreService(
+      createRuntimeRegistrySnapshot(),
+      undefined,
+      undefined,
+      undefined,
+      {
+        legacyMigration: {
+          status: "skipped",
+          error: null,
+          attempted: false,
+          migrated: false,
+          renamedTo: null,
+        },
+      },
+    ).readHealth();
+    expect(skippedHealth.ok).toBe(true);
+    expect(skippedHealth.legacyMigration).toBeUndefined();
   });
 
   test("builds broker reads around runtime state and delegates writes", async () => {

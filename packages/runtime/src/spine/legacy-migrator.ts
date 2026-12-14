@@ -247,7 +247,11 @@ export function isAuxBrokerEntry(entry: BrokerJournalEntry): boolean {
   }
 }
 
+export type LegacyJournalMigrationStatus = "ok" | "skipped" | "failed";
+
 export type LegacyJournalMigrationReport = {
+  status: LegacyJournalMigrationStatus;
+  error: string | null;
   attempted: boolean;
   migrated: boolean;
   renamedTo: string | null;
@@ -546,6 +550,8 @@ export function migrateLegacyJournalOnce(input: {
     lstatSync(journalPath);
   } catch {
     return {
+      status: "skipped",
+      error: null,
       attempted: false,
       migrated: false,
       renamedTo: null,
@@ -570,6 +576,8 @@ export function migrateLegacyJournalOnce(input: {
       log?.(`[openscout-runtime] spine migration already complete; archived legacy journal to ${renamedTo}`);
     }
     return {
+      status: "skipped",
+      error: null,
       attempted: false,
       migrated: false,
       renamedTo,
@@ -797,6 +805,8 @@ export function migrateLegacyJournalOnce(input: {
   );
 
   return {
+    status: "ok",
+    error: null,
     attempted: true,
     migrated: true,
     renamedTo,
