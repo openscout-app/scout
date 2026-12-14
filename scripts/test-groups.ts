@@ -54,6 +54,7 @@ export const GROUPS: TestGroup[] = [
   { name: "cli-happy", summary: "CLI launcher and package tests (Node)", steps: [["bun", "run", "test:cli"]], package: "packages/cli", always: true },
   { name: "test-groups", summary: "This runner's own tests", steps: [["bun", "test", "scripts/test-groups.test.ts"]], always: true, entries: () => ["scripts/test-groups.test.ts"] },
   { name: "protocol", summary: "@openscout/protocol", steps: pkgTest("packages/protocol"), package: "packages/protocol", always: true },
+  { name: "client", summary: "@openscout/client", steps: pkgTest("packages/client"), package: "packages/client" },
   { name: "agent-sessions", summary: "@openscout/agent-sessions", steps: pkgTest("packages/agent-sessions"), package: "packages/agent-sessions" },
   { name: "runtime", summary: "@openscout/runtime, scenarios included, live tests excluded", steps: pkgTest("packages/runtime"), package: "packages/runtime" },
   { name: "pairing", summary: "@openscout/pairing (isolated)", steps: pkgTest("packages/pairing"), package: "packages/pairing" },

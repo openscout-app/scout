@@ -1,0 +1,284 @@
+import {
+  CursorExpiredError, SpineError, SpineTransport, SpineTransportError, StoreEpochMismatchError, createSpineStatusError,
+} from "./transport.js";
+import type {
+  SpineChangeEvent, SpineChangeOp, SpineChangesParams, SpineChangesResponse, SpineClientConfig, SpineCollection,
+  SpineCommandInput, SpineCommandOptions, SpineCommandResponse, SpineCommandRetryOptions, SpineGetResponse,
+  SpineHead, SpineHeadResponse, SpineListParams, SpineListResponse, SpineMeta, SpineRequestOptions, SpineStreamChangesParams,
+} from "./types.js";
+
+const DEFAULT_CMD_RETRY: Required<SpineCommandRetryOptions> = {
+  maxAttempts: 3, initialDelayMs: 50, maxDelayMs: 1_000, backoffFactor: 2,
+};
+
+/** Generates an RFC 9562 UUIDv7 string for `POST /v1/commands` `idem` keys. */
+export function createIdempotencyKey(): string {
+  const bytes = new Uint8Array(16);
+  crypto.getRandomValues(bytes);
+  const now = BigInt(Date.now());
+  for (let i = 0; i < 6; i += 1) bytes[i] = Number((now >> BigInt(40 - i * 8)) & 0xffn);
+  bytes[6] = ((bytes[6] ?? 0) & 0x0f) | 0x70;
+  bytes[8] = ((bytes[8] ?? 0) & 0x3f) | 0x80;
+  const h = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+  return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`;
+}
+
+/** Opt-in helper that populates `idem` via `createIdempotencyKey()` when omitted. */
+export const withIdempotencyKey = <TPayload>(
+  input: Omit<SpineCommandInput<TPayload>, "idem"> & { idem?: string },
+): SpineCommandInput<TPayload> => ({ ...input, idem: input.idem?.trim() || createIdempotencyKey() });
+
+function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+  if (ms <= 0) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) return reject(new SpineTransportError("Operation aborted by caller", { aborted: true }));
+    const onAbort = () => { clearTimeout(timer); reject(new SpineTransportError("Operation aborted by caller", { aborted: true })); };
+    const timer = setTimeout(() => { signal?.removeEventListener("abort", onAbort); resolve(); }, ms);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+function assertStoreEpoch(expected: string | undefined, actual: string | null | undefined, after: number, meta: SpineMeta, headSeq?: number): void {
+  if (expected && actual && actual !== expected) {
+    throw new StoreEpochMismatchError(`Spine store epoch mismatch: expected ${expected}, got ${actual}`, {
+      expectedStore: expected, actualStore: actual, after, headSeq: headSeq ?? meta.seq ?? undefined, meta,
+    });
+  }
+}
+
+/** Parses SSE `id:` of the form `<storeEpoch>:<seq>` or `<seq>`. */
+export function parseEventId(rawId: string | undefined): { storeEpoch?: string; seq?: number } {
+  const trimmed = rawId?.trim();
+  if (!trimmed) return {};
+  const sep = trimmed.lastIndexOf(":");
+  if (sep > 0) {
+    const seqStr = trimmed.slice(sep + 1);
+    if (/^\d+$/.test(seqStr)) return { storeEpoch: trimmed.slice(0, sep), seq: Number(seqStr) };
+  }
+  return /^\d+$/.test(trimmed) ? { seq: Number(trimmed) } : {};
+}
+
+export const formatEventId = (storeEpoch: string | undefined, seq: number): string =>
+  storeEpoch ? `${storeEpoch}:${seq}` : String(seq);
+
+function normalizeChangeEvent<T>(
+  raw: Record<string, unknown>, fallbackStore: string, parsedId?: { storeEpoch?: string; seq?: number },
+): SpineChangeEvent<T> {
+  const seq = typeof raw.seq === "number" && Number.isFinite(raw.seq) ? raw.seq : (parsedId?.seq ?? 0);
+  const storeEpoch = (typeof raw.storeEpoch === "string" && raw.storeEpoch) || parsedId?.storeEpoch || fallbackStore;
+  const op: SpineChangeOp = raw.op === "delete" || raw.op === "remove" || raw.op === "tombstone"
+    ? "delete" : raw.op === "invalidate" ? "invalidate" : "upsert";
+  const refOnly = Boolean(raw.refOnly);
+  return {
+    seq, storeEpoch, eventId: formatEventId(storeEpoch || undefined, seq),
+    collection: String(raw.collection ?? raw.coll ?? "") as SpineCollection,
+    id: String(raw.id ?? raw.recordId ?? ""),
+    rev: typeof raw.rev === "number" && Number.isFinite(raw.rev) ? raw.rev : seq,
+    op, ts: typeof raw.ts === "number" ? raw.ts : undefined, idem: typeof raw.idem === "string" ? raw.idem : undefined,
+    refOnly, record: refOnly || op === "delete" ? undefined : (raw.record as T | undefined),
+  };
+}
+
+interface RawSseFrame { event: string; id?: string; data: string; retryMs?: number; }
+
+async function* parseSseFrames(body: ReadableStream<Uint8Array>, signal?: AbortSignal): AsyncGenerator<RawSseFrame> {
+  const reader = body.getReader();
+  const decoder = new TextDecoder("utf-8");
+  let buf = "", event = "message", id: string | undefined, data: string[] = [], retryMs: number | undefined;
+  const applyLine = (line: string) => {
+    if (!line || line.startsWith(":")) return;
+    const colon = line.indexOf(":");
+    const field = colon === -1 ? line : line.slice(0, colon);
+    let val = colon === -1 ? "" : line.slice(colon + 1);
+    if (val.startsWith(" ")) val = val.slice(1);
+    if (field === "data") data.push(val);
+    else if (field === "id" && !val.includes("\0")) id = val;
+    else if (field === "event") event = val;
+    else if (field === "retry" && /^\d+$/.test(val)) retryMs = Number(val);
+  };
+  const flush = (): RawSseFrame | undefined => {
+    if (data.length === 0 && id === undefined && event === "message") { retryMs = undefined; return undefined; }
+    const frame: RawSseFrame = { event: event || "message", id, data: data.join("\n"), retryMs };
+    event = "message"; id = undefined; data = []; retryMs = undefined;
+    return frame;
+  };
+  try {
+    while (!signal?.aborted) {
+      const { value, done } = await reader.read();
+      if (done) { buf += decoder.decode(); break; }
+      buf += decoder.decode(value, { stream: true });
+      for (let idx = buf.search(/\r\n|\n|\r/); idx !== -1; idx = buf.search(/\r\n|\n|\r/)) {
+        const line = buf.slice(0, idx);
+        buf = buf.slice(idx + (buf[idx] === "\r" && buf[idx + 1] === "\n" ? 2 : 1));
+        if (line.length === 0) { const f = flush(); if (f) yield f; } else applyLine(line);
+      }
+    }
+    if (buf.length > 0) applyLine(buf);
+    const trailing = flush();
+    if (trailing && trailing.data.length > 0) yield trailing;
+  } finally {
+    await reader.cancel().catch(() => {});
+  }
+}
+
+export class SpineClient {
+  readonly transport: SpineTransport;
+  private readonly commandRetry: Required<SpineCommandRetryOptions>;
+
+  constructor(config: SpineClientConfig) {
+    this.transport = new SpineTransport(config);
+    this.commandRetry = { ...DEFAULT_CMD_RETRY, ...config.commandRetry };
+  }
+
+  /** R1: `GET /v1/head` */
+  async head(options?: SpineRequestOptions): Promise<SpineHeadResponse> {
+    const { data, meta } = await this.transport.requestJson<Record<string, unknown>>("GET", "/v1/head", { request: options });
+    const storeId = String(data.storeId ?? meta.store ?? "");
+    const head: SpineHead = {
+      nodeId: String(data.nodeId ?? ""), storeId, storeEpoch: String(data.storeEpoch ?? meta.store ?? storeId),
+      seq: typeof data.seq === "number" ? data.seq : (meta.seq ?? 0),
+      minSeq: typeof data.minSeq === "number" ? data.minSeq : 0,
+      schema: typeof data.schema === "number" || typeof data.schema === "string" ? data.schema : 1,
+    };
+    return { head, meta };
+  }
+
+  /** R2: `GET /v1/<collection>?<indexed-filter>&before=&limit=` */
+  async list<T = unknown>(collection: SpineCollection, params: SpineListParams = {}, options?: SpineRequestOptions): Promise<SpineListResponse<T>> {
+    const query = new URLSearchParams();
+    if (params.filter) for (const [k, v] of Object.entries(params.filter)) if (v !== undefined && v !== null) query.set(k, String(v));
+    if (params.before !== undefined) query.set("before", String(params.before));
+    if (params.limit !== undefined) query.set("limit", String(params.limit));
+    const qs = query.toString();
+    const { data, meta } = await this.transport.requestJson<Record<string, unknown>>(
+      "GET", `/v1/${encodeURIComponent(collection)}${qs ? `?${qs}` : ""}`,
+      { request: options, context: { collection, expectIndexedFilter: true } },
+    );
+    const items = Array.isArray(data.items) ? (data.items as T[]) : Array.isArray(data) ? (data as T[]) : [];
+    const nextBefore = typeof data.nextBefore === "string" ? data.nextBefore : typeof data.nextBefore === "number" ? String(data.nextBefore) : undefined;
+    return { items, nextBefore, hasMore: typeof data.hasMore === "boolean" ? data.hasMore : nextBefore !== undefined, meta };
+  }
+
+  /** R3: `GET /v1/<collection>/<id>` */
+  async get<T = unknown>(collection: SpineCollection, id: string, options?: SpineRequestOptions): Promise<SpineGetResponse<T>> {
+    const { data, meta } = await this.transport.requestJson<unknown>(
+      "GET", `/v1/${encodeURIComponent(collection)}/${encodeURIComponent(id)}`, { request: options, context: { collection } },
+    );
+    const record = data && typeof data === "object" && !Array.isArray(data) && "record" in data ? (data as { record: T }).record : (data as T);
+    return { record, meta };
+  }
+
+  /** R4: `GET /v1/changes?after=<seq>&limit=` */
+  async changes<T = unknown>(params: SpineChangesParams, options?: SpineRequestOptions): Promise<SpineChangesResponse<T>> {
+    const query = new URLSearchParams({ after: String(params.after) });
+    if (params.limit !== undefined) query.set("limit", String(params.limit));
+    const headers = params.storeEpoch ? { ...options?.headers, "Scout-Store": params.storeEpoch } : options?.headers;
+    const { data, meta } = await this.transport.requestJson<Record<string, unknown>>("GET", `/v1/changes?${query.toString()}`, {
+      request: { ...options, headers }, context: { after: params.after, expectedStore: params.storeEpoch },
+    });
+    assertStoreEpoch(params.storeEpoch, meta.store, params.after, meta);
+    const fallbackStore = meta.store ?? params.storeEpoch ?? "";
+    const rawList = Array.isArray(data.changes) ? data.changes : Array.isArray(data.items) ? data.items : [];
+    const changes = rawList
+      .filter((row): row is Record<string, unknown> => Boolean(row && typeof row === "object"))
+      .map((row) => normalizeChangeEvent<T>(row, fallbackStore));
+    const lastSeq = changes.length > 0 ? changes[changes.length - 1]!.seq : undefined;
+    return { changes, nextAfter: typeof data.nextAfter === "number" ? data.nextAfter : lastSeq, hasMore: Boolean(data.hasMore), meta };
+  }
+
+  /** R5: `GET /v1/changes/stream?after=<seq>` with `Last-Event-ID` reconnect and `410`/`409` surfacing. */
+  async *streamChanges<T = unknown>(params: SpineStreamChangesParams): AsyncIterable<SpineChangeEvent<T>> {
+    const reconnect = params.reconnect ?? true;
+    const initialRetryMs = params.initialRetryMs ?? 100;
+    const maxRetryMs = params.maxRetryMs ?? 5_000;
+    const maxAttempts = params.maxReconnectAttempts ?? Number.POSITIVE_INFINITY;
+    const jitterRatio = Math.min(1, Math.max(0, params.jitterRatio ?? 0.2));
+    let cursorSeq = params.after, currentStore = params.storeEpoch, connectedOnce = false, attempts = 0, serverRetryMs: number | undefined;
+
+    while (!params.signal?.aborted) {
+      const headers: Record<string, string> = {};
+      if (connectedOnce || currentStore) headers["Last-Event-ID"] = formatEventId(currentStore, cursorSeq);
+      if (currentStore) headers["Scout-Store"] = currentStore;
+      let cleanup: (() => void) | undefined, reconnectError: Error | undefined;
+      try {
+        const stream = await this.transport.openStream(`/v1/changes/stream?after=${encodeURIComponent(String(cursorSeq))}`, {
+          request: { signal: params.signal, headers }, context: { after: cursorSeq, expectedStore: currentStore },
+        });
+        cleanup = stream.cleanup;
+        assertStoreEpoch(currentStore, stream.meta.store, cursorSeq, stream.meta);
+        currentStore ??= stream.meta.store ?? undefined;
+        connectedOnce = true;
+        attempts = 0;
+
+        for await (const frame of parseSseFrames(stream.response.body!, params.signal)) {
+          if (frame.retryMs !== undefined) serverRetryMs = frame.retryMs;
+          if (frame.event === "reset" || frame.event === "error") {
+            let body: Record<string, unknown> = { message: frame.data || `Spine stream ${frame.event}` };
+            try { const v = JSON.parse(frame.data); if (v && typeof v === "object") body = v as Record<string, unknown>; } catch {}
+            throw createSpineStatusError(typeof body.status === "number" ? body.status : undefined, body, stream.meta, { after: cursorSeq, expectedStore: currentStore });
+          }
+          if (!frame.data) continue;
+          let parsed: unknown;
+          try { parsed = JSON.parse(frame.data); } catch (cause) {
+            throw new SpineTransportError("Malformed JSON in Spine SSE frame", { meta: stream.meta, retryable: true, cause });
+          }
+          if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) continue;
+          const event = normalizeChangeEvent<T>(parsed as Record<string, unknown>, currentStore ?? stream.meta.store ?? "", parseEventId(frame.id));
+          assertStoreEpoch(currentStore, event.storeEpoch, cursorSeq, stream.meta, event.seq);
+          if (!currentStore && event.storeEpoch) currentStore = event.storeEpoch;
+          if (event.seq <= cursorSeq) continue;
+          cursorSeq = event.seq;
+          yield event;
+        }
+        if (params.signal?.aborted || !reconnect) return;
+      } catch (error) {
+        const fatal = error instanceof CursorExpiredError || error instanceof StoreEpochMismatchError
+          || (error instanceof SpineTransportError && (!error.retryable || error.aborted))
+          || (error instanceof SpineError && !(error instanceof SpineTransportError))
+          || params.signal?.aborted || !reconnect;
+        if (fatal) throw error;
+        reconnectError = error instanceof Error ? error : new Error(String(error));
+      } finally { cleanup?.(); }
+
+      attempts += 1;
+      if (attempts > maxAttempts) { if (reconnectError) throw reconnectError; return; }
+      const base = serverRetryMs !== undefined ? Math.min(maxRetryMs, serverRetryMs) : Math.min(maxRetryMs, initialRetryMs * 2 ** (attempts - 1));
+      const delayMs = Math.round(base + base * jitterRatio * Math.random());
+      params.onReconnect?.({ attempt: attempts, delayMs, after: cursorSeq, storeEpoch: currentStore, error: reconnectError });
+      await sleep(delayMs, params.signal);
+    }
+  }
+
+  /** W1: `POST /v1/commands` with mandatory `idem` and safe retry on transient network/5xx failure. */
+  async command<TResult = unknown, TPayload = unknown>(
+    input: SpineCommandInput<TPayload>, options?: SpineCommandOptions,
+  ): Promise<SpineCommandResponse<TResult>> {
+    const idem = input.idem?.trim();
+    if (!idem) throw new SpineTransportError("POST /v1/commands requires a non-empty idempotency key (idem)");
+    const retry = { ...this.commandRetry, ...options?.retry };
+    const maxAttempts = Math.max(1, retry.maxAttempts);
+    const body = { operation: input.operation, payload: input.payload, idem, ...(input.requesterId !== undefined ? { requesterId: input.requesterId } : {}) };
+    const headers = { ...options?.headers, "Idempotency-Key": idem };
+
+    let lastError: unknown;
+    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+      try {
+        const { data, meta } = await this.transport.requestJson<Record<string, unknown>>("POST", "/v1/commands", { body, request: { ...options, headers } });
+        return {
+          seq: typeof data.seq === "number" ? data.seq : (meta.seq ?? 0),
+          record: data.record as TResult,
+          deduplicated: typeof data.deduplicated === "boolean" ? data.deduplicated : undefined,
+          meta,
+        };
+      } catch (error) {
+        lastError = error;
+        const canRetry = attempt < maxAttempts && error instanceof SpineTransportError && error.retryable && !error.aborted && !options?.signal?.aborted;
+        if (!canRetry) throw error;
+        await sleep(Math.min(retry.maxDelayMs, Math.round(retry.initialDelayMs * retry.backoffFactor ** (attempt - 1))), options?.signal);
+      }
+    }
+    throw lastError;
+  }
+}
+
+export const createSpineClient = (config: SpineClientConfig): SpineClient => new SpineClient(config);

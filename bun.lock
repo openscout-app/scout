@@ -74,6 +74,13 @@
         "@openscout/scoutd-darwin-arm64": "0.1.0",
       },
     },
+    "packages/client": {
+      "name": "@openscout/client",
+      "version": "0.9.0",
+      "devDependencies": {
+        "typescript": "^5.9.3",
+      },
+    },
     "packages/mesh-extension": {
       "name": "@openscout/mesh-extension",
       "version": "0.3.9",
@@ -424,6 +431,8 @@
     "@openscout/agent-sessions": ["@openscout/agent-sessions@workspace:packages/agent-sessions"],
 
     "@openscout/board-app": ["@openscout/board-app@workspace:packages/board-app"],
+
+    "@openscout/client": ["@openscout/client@workspace:packages/client"],
 
     "@openscout/mesh-extension": ["@openscout/mesh-extension@workspace:packages/mesh-extension"],
 
