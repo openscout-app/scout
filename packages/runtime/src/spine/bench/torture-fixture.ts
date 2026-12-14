@@ -13,15 +13,16 @@
 import type { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
 import { mkdirSync } from "node:fs";
-import type {
-  ActorIdentity,
-  AgentDefinition,
-  AgentEndpoint,
-  ConversationDefinition,
-  FlightRecord,
-  InvocationRequest,
-  MessageRecord,
-  NodeDefinition,
+import {
+  AGENT_HARNESSES,
+  type ActorIdentity,
+  type AgentDefinition,
+  type AgentEndpoint,
+  type ConversationDefinition,
+  type FlightRecord,
+  type InvocationRequest,
+  type MessageRecord,
+  type NodeDefinition,
 } from "@openscout/protocol";
 import { InMemoryControlRuntime } from "../../broker.js";
 import { buildDeterministicBlobBuffer, buildDeterministicBody, SeededPrng } from "./prng.js";
@@ -209,7 +210,7 @@ export interface TortureFixtureManifest {
   digestSha256: string;
 }
 
-const HARNESS_NAMES = ["codex", "claude", "opencode", "antigravity", "kimi", "pi"] as const;
+const HARNESS_NAMES = ["adapter-a", "adapter-b", "adapter-c", "adapter-d", "adapter-e", "adapter-f"] as const;
 const TRANSPORTS = ["structured", "terminal", "poll"] as const;
 const MESSAGE_CLASSES = ["agent", "status", "system", "log"] as const;
 const FLIGHT_STATES = ["queued", "waking", "running", "waiting", "completed", "failed"] as const;
@@ -933,7 +934,7 @@ export function buildLegacySmokeRuntime(seed = DEFAULT_BENCH_SEED): LegacySmokeF
       id,
       agentId,
       nodeId,
-      harness: "codex",
+      harness: AGENT_HARNESSES[0],
       transport: "local_socket",
       state: isExpired ? "offline" : "idle",
       metadata: {

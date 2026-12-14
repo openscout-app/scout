@@ -68,7 +68,7 @@ export class SeededPrng {
 const CORPUS_TOKENS = [
   "handoff",
   "receipt",
-  "cursor",
+  "marker",
   "flight",
   "lease",
   "index",

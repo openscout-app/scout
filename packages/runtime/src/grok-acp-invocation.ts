@@ -28,6 +28,6 @@ export async function invokeGrokAcpAgent(
     adapterType: "grok-acp",
     label: "Grok ACP",
     // Interactive. A session/request_permission is raised to the operator and
-    // answered with the ACP result. Devin passes auto_approve instead.
+    // answered with the ACP result.
   });
 }
