@@ -1040,6 +1040,18 @@ function reconcileJournalWithCheckpoint(options: {
   }
 }
 
+const SPINE_NODE_COLLECTION_QUERY_PARAMS = ["limit", "before", "after", "id", "meshId", "scope", "maxBytes"] as const;
+
+function hasSpineClientHeader(headers: RuntimeHttpRequestLike["headers"] | undefined): boolean {
+  if (!headers) return false;
+  for (const [key, value] of Object.entries(headers)) {
+    if (key.toLowerCase() !== "x-openscout-spine") continue;
+    if (Array.isArray(value)) return value.some((item) => item.trim() === "1");
+    if (typeof value === "string" && value.trim() === "1") return true;
+  }
+  return false;
+}
+
 function withRewrittenRequestUrl(req: RuntimeHttpRequestLike, nextUrl: string): RuntimeHttpRequestLike {
   if (req.url === nextUrl) return req;
   return Object.create(req, {
@@ -1197,6 +1209,27 @@ export async function createSpineDaemonBridge(
         return false;
       }
 
+      const method = (req.method ?? "GET").toUpperCase();
+      const cleanPath = parsedUrl.pathname.replace(/\/+$/, "") || "/";
+      const isPrefixed = cleanPath.startsWith("/spine/v1/") || cleanPath.startsWith("/v1/spine/");
+      if (mode === "primary" && !isPrefixed && match.kind === "spine") {
+        // Spine only handles POST on /v1/commands; non-GET/HEAD requests on unprefixed
+        // collection paths (e.g. POST /v1/messages, POST /v1/invocations, DELETE /v1/endpoints/:id)
+        // must fall through to legacy broker-http-router.ts while Wave 2 writes stay active.
+        if (match.rewrittenPath !== "/v1/commands" && method !== "GET" && method !== "HEAD") {
+          return false;
+        }
+        // Bare GET /v1/node belongs to legacy broker-http-router.ts (local NodeDefinition)
+        // unless the caller identifies itself as a Spine client or passes Spine collection query params.
+        if (
+          match.rewrittenPath === "/v1/node"
+          && !hasSpineClientHeader(req.headers)
+          && !SPINE_NODE_COLLECTION_QUERY_PARAMS.some((param) => parsedUrl.searchParams.has(param))
+        ) {
+          return false;
+        }
+      }
+
       if (options.startupGate) {
         const gateTarget = canonicalizeGateTarget(rawUrl);
         if (!options.startupGate.admits(req.method, gateTarget)) {
@@ -1219,7 +1252,6 @@ export async function createSpineDaemonBridge(
         }
       }
 
-      const method = (req.method ?? "GET").toUpperCase();
       if (match.kind === "status") {
         if (method !== "GET" && method !== "HEAD") {
           const head = kernel.reader.head();
@@ -1277,8 +1309,21 @@ export async function createSpineDaemonBridge(
       canonicalizeGateTarget,
       reconcileJournal,
       notifyCommitted(entries: BrokerJournalEntry[]) {
-        if (closed || mode !== "shadow") return;
-        // When backed by a live broker-journal.jsonl file, reconcile directly from the
+        if (closed) return;
+        if (mode === "primary") {
+          // During Wave 2, legacy broker write routes still commit through broker-journal.ts.
+          // Mirror committed entries straight into spine.sqlite so live writes advance head().seq
+          // and stream over Spine SSE without rewriting the complete journal checkpoint.
+          if (entries.length === 0) return;
+          const beforeErr = mirror.getStats().errorCount;
+          mirror.notifyCommitted(entries);
+          if (mirror.getStats().errorCount > beforeErr) {
+            shadowErrorCount += 1;
+            shadowLastError = mirror.getStats().lastError;
+          }
+          return;
+        }
+        // When backed by a live broker-journal.jsonl file in shadow mode, reconcile directly from the
         // persisted byte offset so live mirroring stays atomically checkpointed and any
         // prior mirror error self-heals in exact journal order on the next commit.
         if (safeJournalPath && lstatExists(safeJournalPath)) {
