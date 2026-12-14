@@ -72,7 +72,8 @@ function parseEventIdStrict(rawId: string | undefined, meta: SpineMeta): { store
 }
 
 function assertSafeRawJsonSeq(raw: string, meta: SpineMeta): void {
-  let depth = 0, i = 0, seqKeyCount = 0;
+  let depth = 0, i = 0;
+  const seen = new Set<string>();
   while (i < raw.length) {
     const ch = raw[i]!;
     if (ch === '"') {
@@ -87,20 +88,22 @@ function assertSafeRawJsonSeq(raw: string, meta: SpineMeta): void {
         if (raw[j] === ":") {
           let decoded: unknown;
           try { decoded = JSON.parse(rawKey); } catch { decoded = undefined; }
-          if (decoded === "seq") {
-            seqKeyCount += 1;
-            if (seqKeyCount > 1) {
-              throw new SpineTransportError("Duplicate spine seq key in JSON payload", { meta, retryable: false });
+          if (decoded === "seq" || decoded === "storeEpoch" || decoded === "storeId") {
+            if (seen.has(decoded)) {
+              throw new SpineTransportError(`Duplicate spine ${decoded} key in JSON payload`, { meta, retryable: false });
             }
-            j += 1;
-            while (j < raw.length && /\s/.test(raw[j]!)) j += 1;
-            const valStart = j;
-            while (j < raw.length && !/[\s,}\]]/.test(raw[j]!)) j += 1;
-            const token = raw.slice(valStart, j);
-            if (!/^(?:0|[1-9]\d*)$/.test(token) || parseSafeSeq(token) === undefined) {
-              throw new SpineTransportError(`Invalid or unsafe spine seq token: ${token}`, { meta, retryable: false });
+            seen.add(decoded);
+            if (decoded === "seq") {
+              j += 1;
+              while (j < raw.length && /\s/.test(raw[j]!)) j += 1;
+              const valStart = j;
+              while (j < raw.length && !/[\s,}\]]/.test(raw[j]!)) j += 1;
+              const token = raw.slice(valStart, j);
+              if (!/^(?:0|[1-9]\d*)$/.test(token) || parseSafeSeq(token) === undefined) {
+                throw new SpineTransportError(`Invalid or unsafe spine seq token: ${token}`, { meta, retryable: false });
+              }
+              i = j;
             }
-            i = j;
           }
         }
       }
@@ -129,7 +132,14 @@ function normalizeChangeEvent<T>(
   } else {
     throw new SpineTransportError("Spine change event is missing a valid sequence number", { meta, retryable: false });
   }
-  const storeEpoch = (typeof raw.storeEpoch === "string" && raw.storeEpoch) || parsedId?.storeEpoch || fallbackStore;
+  if (parsedId?.seq !== undefined && raw.seq !== undefined && parsedId.seq !== seq) {
+    throw new SpineTransportError(`Contradictory SSE id seq (${parsedId.seq}) and body seq (${seq})`, { meta, retryable: false });
+  }
+  const bodyEpoch = typeof raw.storeEpoch === "string" && raw.storeEpoch.trim().length > 0 ? raw.storeEpoch.trim() : undefined;
+  if (parsedId?.storeEpoch && bodyEpoch && parsedId.storeEpoch !== bodyEpoch) {
+    throw new SpineTransportError(`Contradictory SSE id storeEpoch (${parsedId.storeEpoch}) and body storeEpoch (${bodyEpoch})`, { meta, retryable: false });
+  }
+  const storeEpoch = bodyEpoch || parsedId?.storeEpoch || fallbackStore;
   const op: SpineChangeOp = raw.op === "delete" || raw.op === "remove" || raw.op === "tombstone"
     ? "delete" : raw.op === "invalidate" ? "invalidate" : "upsert";
   const refOnly = Boolean(raw.refOnly);

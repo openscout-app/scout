@@ -512,6 +512,8 @@ describe("@openscout/client transport & six wire shapes", () => {
       { body: '{"nodeId":"n","storeId":"ep","storeEpoch":"ep","seq":1}', headers: { "Scout-Seq": "wat", "Scout-Store": "ep" } },
       { body: '{"nodeId":"n","storeId":"ep","storeEpoch":"ep","seq":6,"seq":9}', headers: { "Scout-Seq": "9", "Scout-Store": "ep" } },
       { body: '{"nodeId":"n","storeId":"ep","storeEpoch":"ep","seq":6,"s\\u0065q":9}', headers: { "Scout-Seq": "9", "Scout-Store": "ep" } },
+      { body: '{"nodeId":"n","storeId":"ep","storeEpoch":"A","store\\u0045poch":"ep","seq":5}', headers: { "Scout-Seq": "5", "Scout-Store": "ep" } },
+      { body: '{"nodeId":"n","storeId":"A","store\\u0049d":"ep","seq":5}', headers: { "Scout-Seq": "5", "Scout-Store": "ep" } },
       { body: '{"nodeId":"n","storeId":"B","storeEpoch":"B","seq":5}', headers: { "Scout-Seq": "5", "Scout-Store": "A" } },
       { body: '{"nodeId":"n","storeId":"A","storeEpoch":"A","seq":9}', headers: { "Scout-Seq": "5", "Scout-Store": "A" } },
     ]) {
@@ -554,6 +556,7 @@ describe("@openscout/client transport & six wire shapes", () => {
       `{"seq":1,"seq":2.00000000000000001,"coll":"messages","id":"m1","op":"upsert","record":{"id":"m1"}}`,
       `{"seq":6,"seq":9,"coll":"messages","id":"m1","op":"upsert","record":{"id":"m1"}}`,
       `{"seq":6,"s\\u0065q":9,"coll":"messages","id":"m1","op":"upsert","record":{"id":"m1"}}`,
+      `{"seq":6,"storeEpoch":"A","store\\u0045poch":"ep","coll":"messages","id":"m1","op":"upsert","record":{"id":"m1"}}`,
     ]) {
       let retries = 0;
       await expect((async () => {
@@ -563,6 +566,25 @@ describe("@openscout/client transport & six wire shapes", () => {
         })) { /* unreachable */ }
       })()).rejects.toBeInstanceOf(SpineTransportError);
       expect(retries).toBe(0);
+    }
+
+    // B12: contradictory SSE id vs JSON body seq or storeEpoch rejects without yielding or retrying.
+    for (const contradictorySse of [
+      'id: ep:6\ndata: {"seq":9,"storeEpoch":"ep","coll":"messages","id":"m1","op":"upsert","record":{"id":"m1"}}\n\n',
+      'id: ep:9\ndata: {"seq":9,"storeEpoch":"other","coll":"messages","id":"m1","op":"upsert","record":{"id":"m1"}}\n\n',
+    ]) {
+      let retries = 0;
+      const yielded: SpineChangeEvent[] = [];
+      await expect((async () => {
+        for await (const ev of mkSseClient(contradictorySse).streamChanges({
+          after: 0,
+          onReconnect: () => { retries += 1; },
+        })) {
+          yielded.push(ev);
+        }
+      })()).rejects.toBeInstanceOf(SpineTransportError);
+      expect(retries).toBe(0);
+      expect(yielded).toHaveLength(0);
     }
 
     // Valid top-level seq with `"seq": 1.5` inside nested record string body must NOT false-positive.
