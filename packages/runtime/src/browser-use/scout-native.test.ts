@@ -2358,5 +2358,34 @@ describe("two-mode normal-Chrome profile architecture & macOS com.google.Chrome 
         env: { SCOUT_ALLOW_CHROME_FOREIGN_USER_DATA_DIR: "1" },
       }).chromeBin,
     ).toBeNull();
+
+    // Round 9: double UTF-8 BOM (EF BB BF EF BB BF) MUST fail closed (TextDecoder strips only one BOM)
+    const doubleBomXmlPlist = Buffer.concat([
+      Buffer.from([0xef, 0xbb, 0xbf, 0xef, 0xbb, 0xbf]),
+      Buffer.from('<?xml version="1.0"?><plist version="1.0"><dict><key>CFBundleIdentifier</key><string>org.chromium.Chromium</string></dict></plist>', "utf8"),
+    ]);
+    expect(parseXmlPlistBundleId(doubleBomXmlPlist)).toBeNull();
+    expect(
+      classifyMacOsAppBundle(chromiumBin, "darwin", { readFileSync: () => doubleBomXmlPlist }).state,
+    ).toBe("unknown");
+    expect(
+      resolveManagedChromeBinary({
+        explicit: chromiumBin,
+        platform: "darwin",
+        exists: (p) => p === chromiumBin,
+        readFileSync: () => doubleBomXmlPlist,
+        allowPersonalChromeForeignDataDir: false,
+      }).chromeBin,
+    ).toBeNull();
+    expect(
+      resolveManagedChromeBinary({
+        explicit: chromiumBin,
+        platform: "darwin",
+        exists: (p) => p === chromiumBin,
+        readFileSync: () => doubleBomXmlPlist,
+        allowPersonalChromeForeignDataDir: true,
+        env: { SCOUT_ALLOW_CHROME_FOREIGN_USER_DATA_DIR: "1" },
+      }).chromeBin,
+    ).toBeNull();
   });
 });

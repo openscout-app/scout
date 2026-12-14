@@ -553,7 +553,6 @@ export function parseXmlPlistBundleId(buf: Buffer): string | null {
   } catch {
     return null;
   }
-  if (text.startsWith("\uFEFF")) text = text.slice(1);
   const len = text.length;
   let pos = 0;
 
