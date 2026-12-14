@@ -210,6 +210,7 @@ import type { BrokerMeshHttpService } from "./broker-mesh-http-service.js";
 import { brokerActorDisplayName } from "./broker-conversation-helpers.js";
 import { parseTailRecentFilters, type BrokerRepoTailService } from "./broker-repo-tail-service.js";
 import type { BrokerRendezvousService } from "./broker-rendezvous-service.js";
+import { announcementInput } from "./announcement.js";
 import type { BrokerWebControlService } from "./broker-web-control-service.js";
 import { buildCollaborationInvocation } from "./collaboration-invocations.js";
 import type { DiscoverySnapshot, TailDiscoveryOptions, TailDiscoveryScope } from "./tail/types.js";
@@ -2667,6 +2668,21 @@ export function createBrokerHttpRouter(
           ? await forwardHostWebRequest({ ...input, nodeId: input.nodeId })
           : { status: 400, body: { error: "Exact destination node is required" } };
       json(response, 200, result);
+    } catch (error) { badRequest(response, error); }
+    return;
+  }
+
+  if (method === "POST" && url.pathname === "/v1/announce") {
+    try {
+      const parsed = announcementInput.safeParse(await readRequestBody<unknown>(request, {
+        maxBytes: 16 * 1024, requireJsonContentType: true,
+      }));
+      if (!parsed.success) {
+        const issue = parsed.error.issues[0]!;
+        json(response, 400, { error: "invalid_announcement", detail: `${issue.path.join(".") || "body"}: ${issue.message}` });
+        return;
+      }
+      json(response, 200, await webControl.announce(parsed.data));
     } catch (error) { badRequest(response, error); }
     return;
   }

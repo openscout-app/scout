@@ -5,6 +5,7 @@
 export const scoutBrokerPaths = {
   health: "/health",
   v1: {
+    announce: "/v1/announce",
     home: "/v1/home",
     node: "/v1/node",
     notificationRouting: "/v1/notification-routing",

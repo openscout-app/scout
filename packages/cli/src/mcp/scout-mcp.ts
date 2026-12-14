@@ -145,6 +145,8 @@ import {
 } from "@openscout/runtime";
 import { resolveHost, resolveOperatorName, resolveWebPort } from "@openscout/runtime/config";
 import { hostname } from "node:os";
+import { announcementInput, announcementResult } from "@openscout/runtime/client";
+import { sendAnnouncement } from "../lib/announce.ts";
 import * as z from "zod/v4";
 
 import {
@@ -5091,6 +5093,17 @@ export function createScoutMcpServer(options: {
       },
     };
   };
+
+  server.registerTool("announce", {
+    title: "Voice Announcement",
+    description: "Speak a short milestone to the local operator. Use sparingly when they are away from the keyboard: a release shipped, a long build finished, or approval is needed. Never speak secrets.",
+    inputSchema: announcementInput,
+    outputSchema: announcementResult,
+    annotations: { readOnlyHint: false, idempotentHint: false, destructiveHint: false, openWorldHint: false },
+  }, async input => {
+    const result = await sendAnnouncement(deps.resolveBrokerUrl(), input);
+    return { content: [{ type: "text", text: JSON.stringify(result) }], structuredContent: result };
+  });
 
   server.registerTool("show", {
     title: "Show Your Work",

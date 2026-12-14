@@ -18,6 +18,7 @@ function createTestDurableStore(onEntries?: (entries: BrokerJournalEntry[]) => v
 }
 
 import { realpathSync } from "node:fs";
+import { BrokerWebControlService } from "./broker-web-control-service.js";
 import { BrokerAssistantClaims, protectAssistantService, ASSISTANT_CLAIM_HEADER } from "./broker-assistant-claims.js";
 import { meshApprovalsConfigPath, readMeshApprovalsConfig, writeMeshApprovalsConfig } from "./mesh-approvals.js";
 import { PermissionDeliveryUnconfirmedError, PermissionRequestEndedError } from "./broker-permission-service.js";
@@ -304,6 +305,49 @@ async function requestRouter(
 }
 
 describe("createBrokerHttpRouter", () => {
+  test("announcements validate before forwarding and keep web authorization local", async () => {
+    const token = crypto.randomUUID();
+    const calls: Request[] = [];
+    let reply = () => Response.json({ ok: true, status: "spoken", id: "announcement", extra: token });
+    const webControl = new BrokerWebControlService({
+      brokerControlUrl: "", env: { OPENSCOUT_WEB_AUTH_TOKEN: token }, resolveWebPort: () => 24410,
+      fetch: (async (url: URL, init: RequestInit) => {
+        calls.push(new Request(url, init));
+        return reply();
+      }) as typeof fetch,
+    });
+    const harness = createHarness({ webControl });
+    const post = (body: unknown) => requestRouter(harness, "POST", "/v1/announce", {
+      body, headers: { "content-type": "application/json" },
+    });
+    for (const invalid of [{ text: " " }, { text: "x".repeat(401) }, { cue: "bad" },
+      { priority: "high" }, { source: "x".repeat(81) }, { voiceId: 1 }]) {
+      expect((await post({ text: "Ready", ...invalid })).response.status).toBe(400);
+    }
+    expect(calls).toHaveLength(0);
+    expect((await post({ text: " Ready " })).body).toEqual({ ok: true, status: "spoken", id: "announcement" });
+    const request = calls[0]!;
+    expect(request.url).toBe(new URL("/api/voice/announce", webControl.url()).href);
+    expect(request.method).toBe("POST");
+    expect(request.headers.get("authorization")).toBe(`Bearer ${token}`);
+    expect(await request.json()).toEqual({ text: "Ready", cue: "chime", priority: "normal" });
+
+    const muted = { ok: false, status: "muted", detail: "Quiet hours" };
+    reply = () => Response.json(muted);
+    expect((await post({ text: "Ready" })).body).toEqual(muted);
+    for (const failure of [
+      () => { throw new Error(token); },
+      () => new Response(token, { status: 404 }),
+      () => Response.json({ ...muted, detail: token }, { status: 503 }),
+      () => Response.json({ ...muted, detail: token }),
+    ]) {
+      reply = failure;
+      const result = await post({ text: "Ready" });
+      expect(result.body).toMatchObject({ ok: false, status: "unavailable" });
+      expect(result.rawBody).not.toContain(token);
+    }
+  });
+
   test("meters API calls atomically and rolls up deduplicated usage independently of list limits", async () => {
     const dir = mkdtempSync(join(tmpdir(), "broker-budget-"));
     const store = new SQLiteControlPlaneStore(join(dir, "runtime.sqlite"), { auxOnly: true });

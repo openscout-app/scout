@@ -99,6 +99,7 @@ export const SCOUT_COMMANDS: ScoutCommandRegistration[] = [
   { name: "ask", summary: "Create or follow up on a task; return on acceptance" },
   { name: "reply", summary: "Answer a task or send task progress" },
 
+  { name: "announce", summary: "Speak a short milestone to the local operator" },
   { name: "show", summary: "Show a screenshot, recording, or finished file on the project canvas" },
   { name: "post", summary: "Post a short update, with an optional file or links, to the operator's Feed" },
   { name: "track", summary: "Track a long-running CI run, PR, npm publish, or URL and call back when it settles" },

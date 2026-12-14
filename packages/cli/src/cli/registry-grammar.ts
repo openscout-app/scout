@@ -226,6 +226,7 @@ export const SCOUT_COMMAND_GRAMMAR: Record<string, ScoutCommandGrammar> = {
   "run": node("--project= --harness= --on= --request-id= --dry-run"),
   "ask": node("--a2a-issuer= --a2a-token= --attach-diff --attach-file= --callback= --skill= --operator --fyi --cancel --continue= --default-action= --window= --option= --because= --permission --image= --decision= --subject= --alias-host= --alias-project= --as= --background --body-file= --channel= --completion= --context-root= --continue-for= --effort= --execution-mode= --foreground --harness= --host= --join-to= --label= --labels= --model= --new --no-direct-fallback --no-wait --notify --on= --placement= --profile= --project= --prompt-file= --reasoning-effort= --ref= --reply-mode= --request-id= --role= --runtime= --sandbox= --session= --timeout= --to= --workload="),
   "roster": node("--dry-run --reset", { "list": node(), "ls": node(), "project": node(), "import": node(), "resolve": node() }),
+  "announce": node("--cue= --priority= --source= --voice="),
   "show": node("--caption="),
   "room": node("", {
     "convene": node("-m= -p= -v= --board= --channel-id= --created-by-actor-id= --input-file= --join-timeout-seconds= --message= --on-missing= --origin= --participant= --participants= --route-origin= --timeout= --title= --topic= --venue="),

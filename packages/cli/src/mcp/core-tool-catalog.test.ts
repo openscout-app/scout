@@ -15,6 +15,8 @@ import {
   COORDINATION_PROFILE_TOOLS,
   LOCAL_MCP_TOOL_GROUPS,
 } from "./local-tool-profile.ts";
+import { createScoutCommandContext } from "../cli/context.ts";
+import { loadScoutCommandHandler } from "../cli/commands/index.ts";
 import { parseMcpCommandOptions } from "../cli/commands/mcp.ts";
 import { SCOUT_READ_ONLY_TOOLS } from "../lib/core/setup/agent-guide.ts";
 import { createScoutMcpServer } from "./scout-mcp.ts";
@@ -44,6 +46,39 @@ const hosted = {
   env: { OPENSCOUT_MCP_PROFILE: "not-a-local-profile" }, // Ignored by the hosted filter.
   toolFilter: (name: string) => (SCOUT_MCP_CORE_TOOLS as readonly string[]).includes(name),
 };
+
+test("CLI and MCP announce send the same options and report broker status", async () => {
+  const calls: unknown[] = [];
+  const result = { ok: true, status: "queued", coalesced: 2 };
+  const broker = Bun.serve({
+    hostname: "127.0.0.1", port: 0,
+    async fetch(request) {
+      calls.push([request.method, new URL(request.url).pathname, await request.json()]);
+      return Response.json(result);
+    },
+  });
+  try {
+    const env = { OPENSCOUT_BROKER_URL: broker.url.href };
+    const lines: string[] = [];
+    const context = createScoutCommandContext({ env, stdout: line => lines.push(line) });
+    const run = await loadScoutCommandHandler("announce");
+    await run(context, ["--help"]);
+    expect(lines.pop()).toContain("scout announce");
+    await expect(run(context, ["Ready", "--cue", "bad"])).rejects.toThrow("cue");
+    await run(context, [" Ready ", "--cue", "done", "--priority", "urgent", "--source", "build", "--voice", "one", "--json"]);
+    expect(JSON.parse(lines.pop()!)).toEqual(result);
+    const input = { text: "Ready", cue: "done", priority: "urgent", source: "build", voiceId: "one" };
+    await withClient({ env }, async client => {
+      const response = await client.callTool({ name: "announce", arguments: input });
+      expect(response.structuredContent).toEqual(result);
+    });
+    await run(context, ["Done"]);
+    expect(lines).toEqual(["Announcement: queued"]);
+    expect(calls).toEqual([input, input, { text: "Done" }].map(body => ["POST", "/v1/announce", body]));
+  } finally {
+    broker.stop(true);
+  }
+});
 
 test("mcp:core catalog matches the tools the hosted bridge registers", () =>
   withClient(hosted, async client => {
@@ -235,7 +270,7 @@ test("default, additive groups and full partition the actual local registrations
   const names = (env: NodeJS.ProcessEnv) => withClient({ env }, async c => (await c.listTools()).tools.map(t => t.name).sort());
   const defaults = await names({});
   expect(defaults).toEqual([
-    "agents_resolve", "agents_search", "ask", "attachments_read", "broker_feed",
+    "agents_resolve", "agents_search", "announce", "ask", "attachments_read", "broker_feed",
     "connections_status", "current_reply_context", "feedback_send",
     "hosts_list", "hub_hooks_preview", "hub_propose_change", "hub_status", "invocations_get", "invocations_wait", "messages_channel", "messages_inbox", "providers", "reply",
     "rooms_convene", "rooms_convene_status", "rooms_read", "rooms_say",
