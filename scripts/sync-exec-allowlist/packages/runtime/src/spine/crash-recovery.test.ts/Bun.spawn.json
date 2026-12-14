@@ -1,0 +1,7 @@
+{
+  "path": "packages/runtime/src/spine/crash-recovery.test.ts",
+  "symbol": "Bun.spawn",
+  "category": "test",
+  "reason": "SIGKILL crash-recovery test spawns a worker subprocess to verify zero lost committed seqs after kill -9",
+  "owner": "tests"
+}

@@ -1,0 +1,646 @@
+import { createHash } from "node:crypto";
+import { openRuntimeSqliteDatabase, type ControlPlaneSqliteDatabase } from "../sqlite-adapter.js";
+import type { SpineBlobStore } from "./blobs.js";
+import { applySpineReaderPragmas, readSpineHead } from "./schema.js";
+import {
+  SPINE_DEFAULT_LIMIT,
+  SPINE_DEFAULT_PAGE_BYTES,
+  SPINE_INLINE_BODY_LIMIT_BYTES,
+  SPINE_MAX_LIMIT,
+  SPINE_MAX_PAGE_BYTES,
+  SpineError,
+  splitMemberCompositeId,
+  type SpineBlobRef,
+  type SpineChangeEntry,
+  type SpineChangesOptions,
+  type SpineChangesResult,
+  type SpineCollection,
+  type SpineHead,
+  type SpineListOptions,
+  type SpineListResult,
+  type SpineLogOp,
+  type SpinePointResult,
+  type SpineRecordObject,
+} from "./types.js";
+
+const MAX_SAFE_SQLITE_INT = 9007199254740991;
+const DEFAULT_POOL_SIZE = 2;
+
+export const SPINE_CHANGES_LOG_SQL = "SELECT seq, ts, coll, id, rev, op FROM log WHERE seq > ?1 ORDER BY seq ASC LIMIT ?2";
+export const SPINE_POINT_MESSAGE_SQL = "SELECT body_ref_only, body_blob_sha256, body_bytes, data_json FROM message WHERE id = ?1";
+export const SPINE_POINT_MEMBER_SQL = "SELECT data_json FROM member WHERE conversation_id = ?1 AND actor_id = ?2";
+
+export type SpineReaderPoolOptions = {
+  dbPath: string;
+  blobs: SpineBlobStore;
+  poolSize?: number;
+  inlineBodyLimitBytes?: number;
+  sharedMemoryDb?: ControlPlaneSqliteDatabase;
+};
+
+export type SpineExplainRow = { id: number; parent: number; notused: number; detail: string };
+type CursorTuple = (string | number)[];
+type BuiltQuery = {
+  sql: string;
+  params: (string | number)[];
+  cursorTuple: (row: Record<string, unknown>) => CursorTuple;
+  hydrateRow: (row: Record<string, unknown>) => SpineRecordObject;
+};
+
+function encodeCursor(tuple: CursorTuple): string {
+  return Buffer.from(JSON.stringify(tuple), "utf8").toString("base64url");
+}
+
+function decodeCursor(raw: string, expectedLength: number): CursorTuple {
+  try {
+    const parsed = JSON.parse(Buffer.from(raw, "base64url").toString("utf8")) as unknown;
+    if (!Array.isArray(parsed) || parsed.length !== expectedLength) throw new Error("len");
+    for (const item of parsed) {
+      if (typeof item !== "string" && typeof item !== "number") throw new Error("type");
+    }
+    return parsed as CursorTuple;
+  } catch {
+    throw new SpineError(400, "invalid_cursor", "Malformed keyset pagination cursor.");
+  }
+}
+
+function clampLimit(limit?: number): number {
+  if (limit === undefined) return SPINE_DEFAULT_LIMIT;
+  if (!Number.isInteger(limit) || limit < 1) throw new SpineError(400, "invalid_cursor", "limit must be a positive integer.");
+  return Math.min(limit, SPINE_MAX_LIMIT);
+}
+
+function clampMaxBytes(maxBytes?: number): number {
+  if (maxBytes === undefined) return SPINE_DEFAULT_PAGE_BYTES;
+  if (!Number.isFinite(maxBytes) || maxBytes < 1024) throw new SpineError(400, "invalid_cursor", "maxBytes must be at least 1024.");
+  return Math.min(Math.floor(maxBytes), SPINE_MAX_PAGE_BYTES);
+}
+
+function cleanFilter(filter: Record<string, unknown> = {}): Record<string, string | number | boolean> {
+  const out: Record<string, string | number | boolean> = {};
+  for (const [key, value] of Object.entries(filter)) {
+    if (value === undefined || value === null || value === "") continue;
+    if (typeof value === "string" || typeof value === "number" || typeof value === "boolean") out[key] = value;
+    else throw new SpineError(400, "unindexed_filter", `Unsupported filter value for "${key}".`, { filterKey: key });
+  }
+  return out;
+}
+
+function assertAllowed(collection: SpineCollection, filter: Record<string, unknown>, allowed: readonly string[]): void {
+  const set = new Set(allowed);
+  for (const key of Object.keys(filter)) {
+    if (!set.has(key)) {
+      throw new SpineError(400, "unindexed_filter", `Filter "${key}" is not indexed on "${collection}".`, {
+        collection, filterKey: key, allowedFilters: allowed,
+      });
+    }
+  }
+}
+
+const parseDataJson = (row: Record<string, unknown>): SpineRecordObject => JSON.parse(row.data_json as string) as SpineRecordObject;
+
+function hydrateConversationRow(row: Record<string, unknown>): SpineRecordObject {
+  return {
+    ...parseDataJson(row),
+    lastSeq: row.last_seq as number,
+    lastMessageId: (row.last_message_id as string | null) ?? null,
+    lastMessageAt: row.last_message_at as number,
+    messageCount: row.message_count as number,
+    previewText: (row.preview_text as string | null) ?? null,
+  };
+}
+
+/** Indexed ascending keyset query on `id` with optional leading equality filters. */
+function ascIdQuery(
+  table: string,
+  eqCols: readonly string[],
+  eqVals: readonly (string | number)[],
+  before: string | null | undefined,
+  fetchLimit: number,
+): BuiltQuery {
+  const afterId = before ? (decodeCursor(before, 1) as [string])[0] : null;
+  const clauses = eqCols.map((c, i) => `${c} = ?${i + 1}`);
+  const params: (string | number)[] = [...eqVals];
+  if (afterId !== null) {
+    params.push(afterId);
+    clauses.push(`id > ?${params.length}`);
+  } else {
+    clauses.push(`id >= ''`);
+  }
+  params.push(fetchLimit);
+  return {
+    sql: `SELECT id, data_json FROM ${table} WHERE ${clauses.join(" AND ")} ORDER BY id ASC LIMIT ?${params.length}`,
+    params,
+    cursorTuple: (r) => [r.id as string],
+    hydrateRow: parseDataJson,
+  };
+}
+
+/** Indexed descending keyset query on `(sortCol DESC, id DESC)` with optional leading equality filters. */
+function descTupleQuery(
+  table: string,
+  selectCols: string,
+  sortCol: string,
+  eqCols: readonly string[],
+  eqVals: readonly (string | number)[],
+  before: string | null | undefined,
+  fetchLimit: number,
+  hydrateRow: (row: Record<string, unknown>) => SpineRecordObject = parseDataJson,
+): BuiltQuery {
+  const cursor = before ? (decodeCursor(before, 2) as [number, string]) : null;
+  const clauses = eqCols.map((c, i) => `${c} = ?${i + 1}`);
+  const params: (string | number)[] = [...eqVals];
+  if (cursor) {
+    params.push(cursor[0], cursor[1]);
+    clauses.push(`(${sortCol}, id) < (?${params.length - 1}, ?${params.length})`);
+  } else {
+    clauses.push(`${sortCol} <= ${MAX_SAFE_SQLITE_INT}`);
+  }
+  params.push(fetchLimit);
+  return {
+    sql: `SELECT ${selectCols} FROM ${table} WHERE ${clauses.join(" AND ")} ORDER BY ${sortCol} DESC, id DESC LIMIT ?${params.length}`,
+    params,
+    cursorTuple: (r) => [(r[sortCol] as number | null) ?? 0, r.id as string],
+    hydrateRow,
+  };
+}
+
+/**
+ * Builds an index-backed SQL query for R2 list reads.
+ * Every query uses a bounded index predicate so EXPLAIN QUERY PLAN reports SEARCH (0 full-table SCANs).
+ */
+export function buildIndexedListQuery(
+  collection: SpineCollection,
+  rawFilter: Record<string, unknown>,
+  before: string | null | undefined,
+  fetchLimit: number,
+): BuiltQuery {
+  const f = cleanFilter(rawFilter);
+  const keys = Object.keys(f);
+
+  switch (collection) {
+    case "node":
+      assertAllowed(collection, f, []);
+      return ascIdQuery("node", [], [], before, fetchLimit);
+
+    case "actor": {
+      assertAllowed(collection, f, ["kind", "handle", "authorityNodeId"]);
+      if (keys.length > 1) throw new SpineError(400, "unindexed_filter", "actor supports at most one indexed filter key.");
+      const colMap: Record<string, string> = { kind: "kind", handle: "handle", authorityNodeId: "authority_node_id" };
+      const k = keys[0];
+      return k
+        ? ascIdQuery("actor", [colMap[k]!], [String(f[k])], before, fetchLimit)
+        : ascIdQuery("actor", [], [], before, fetchLimit);
+    }
+
+    case "endpoint": {
+      assertAllowed(collection, f, ["actorId", "nodeId", "state", "expiredBefore"]);
+      if (keys.length > 1) throw new SpineError(400, "unindexed_filter", "endpoint supports at most one indexed filter key.");
+      if (f.expiredBefore !== undefined) {
+        const cutoff = Number(f.expiredBefore);
+        if (!Number.isFinite(cutoff)) throw new SpineError(400, "invalid_cursor", "expiredBefore must be finite.");
+        const cur = before ? (decodeCursor(before, 2) as [number, string]) : null;
+        return {
+          sql: cur
+            ? "SELECT id, lease_until, data_json FROM endpoint WHERE lease_until IS NOT NULL AND lease_until <= ?1 AND (lease_until, id) > (?2, ?3) ORDER BY lease_until ASC, id ASC LIMIT ?4"
+            : "SELECT id, lease_until, data_json FROM endpoint WHERE lease_until IS NOT NULL AND lease_until <= ?1 ORDER BY lease_until ASC, id ASC LIMIT ?2",
+          params: cur ? [cutoff, cur[0], cur[1], fetchLimit] : [cutoff, fetchLimit],
+          cursorTuple: (r) => [r.lease_until as number, r.id as string],
+          hydrateRow: parseDataJson,
+        };
+      }
+      const colMap: Record<string, string> = { actorId: "actor_id", nodeId: "node_id", state: "state" };
+      const k = keys[0];
+      return k
+        ? ascIdQuery("endpoint", [colMap[k]!], [String(f[k])], before, fetchLimit)
+        : ascIdQuery("endpoint", [], [], before, fetchLimit);
+    }
+
+    case "conversation": {
+      assertAllowed(collection, f, ["kind"]);
+      const cols = "id, last_seq, last_message_id, last_message_at, message_count, preview_text, data_json";
+      return f.kind !== undefined
+        ? descTupleQuery("conversation", cols, "last_seq", ["kind"], [String(f.kind)], before, fetchLimit, hydrateConversationRow)
+        : descTupleQuery("conversation", cols, "last_seq", [], [], before, fetchLimit, hydrateConversationRow);
+    }
+
+    case "member": {
+      assertAllowed(collection, f, ["conversationId", "actorId"]);
+      if (f.conversationId !== undefined && f.actorId !== undefined) {
+        return {
+          sql: "SELECT conversation_id, actor_id, data_json FROM member WHERE conversation_id = ?1 AND actor_id = ?2 LIMIT 1",
+          params: [String(f.conversationId), String(f.actorId)],
+          cursorTuple: (r) => [r.conversation_id as string, r.actor_id as string],
+          hydrateRow: parseDataJson,
+        };
+      }
+      if (f.conversationId !== undefined || f.actorId !== undefined) {
+        const byConv = f.conversationId !== undefined;
+        const eqCol = byConv ? "conversation_id" : "actor_id";
+        const ordCol = byConv ? "actor_id" : "conversation_id";
+        const after = before ? (decodeCursor(before, 1) as [string])[0] : null;
+        return {
+          sql: after !== null
+            ? `SELECT conversation_id, actor_id, data_json FROM member WHERE ${eqCol} = ?1 AND ${ordCol} > ?2 ORDER BY ${ordCol} ASC LIMIT ?3`
+            : `SELECT conversation_id, actor_id, data_json FROM member WHERE ${eqCol} = ?1 AND ${ordCol} >= '' ORDER BY ${ordCol} ASC LIMIT ?2`,
+          params: after !== null
+            ? [String(byConv ? f.conversationId : f.actorId), after, fetchLimit]
+            : [String(byConv ? f.conversationId : f.actorId), fetchLimit],
+          cursorTuple: (r) => [r[ordCol] as string],
+          hydrateRow: parseDataJson,
+        };
+      }
+      const cur = before ? (decodeCursor(before, 2) as [string, string]) : null;
+      return {
+        sql: cur
+          ? "SELECT conversation_id, actor_id, data_json FROM member WHERE (conversation_id, actor_id) > (?1, ?2) ORDER BY conversation_id ASC, actor_id ASC LIMIT ?3"
+          : "SELECT conversation_id, actor_id, data_json FROM member WHERE conversation_id >= '' ORDER BY conversation_id ASC, actor_id ASC LIMIT ?1",
+        params: cur ? [cur[0], cur[1], fetchLimit] : [fetchLimit],
+        cursorTuple: (r) => [r.conversation_id as string, r.actor_id as string],
+        hydrateRow: parseDataJson,
+      };
+    }
+
+    case "message": {
+      assertAllowed(collection, f, ["conversationId", "actorId"]);
+      if (f.conversationId !== undefined && f.actorId !== undefined) {
+        throw new SpineError(400, "unindexed_filter", "message accepts either conversationId or actorId, not both.");
+      }
+      if (f.conversationId !== undefined || f.actorId !== undefined) {
+        const col = f.conversationId !== undefined ? "conversation_id" : "actor_id";
+        const val = String(f.conversationId ?? f.actorId);
+        const cur = before ? (decodeCursor(before, 1) as [number])[0] : null;
+        return {
+          sql: cur !== null
+            ? `SELECT seq, data_json FROM message WHERE ${col} = ?1 AND seq < ?2 ORDER BY seq DESC LIMIT ?3`
+            : `SELECT seq, data_json FROM message WHERE ${col} = ?1 AND seq <= ${MAX_SAFE_SQLITE_INT} ORDER BY seq DESC LIMIT ?2`,
+          params: cur !== null ? [val, cur, fetchLimit] : [val, fetchLimit],
+          cursorTuple: (r) => [r.seq as number],
+          hydrateRow: parseDataJson,
+        };
+      }
+      const cur = before ? (decodeCursor(before, 2) as [string, number]) : null;
+      return {
+        sql: cur
+          ? "SELECT conversation_id, seq, data_json FROM message WHERE (conversation_id, seq) > (?1, ?2) ORDER BY conversation_id ASC, seq ASC LIMIT ?3"
+          : "SELECT conversation_id, seq, data_json FROM message WHERE conversation_id >= '' ORDER BY conversation_id ASC, seq ASC LIMIT ?1",
+        params: cur ? [cur[0], cur[1], fetchLimit] : [fetchLimit],
+        cursorTuple: (r) => [r.conversation_id as string, r.seq as number],
+        hydrateRow: parseDataJson,
+      };
+    }
+
+    case "invocation": {
+      assertAllowed(collection, f, ["requesterId", "targetActorId", "parentId", "conversationId"]);
+      if (keys.length > 1) throw new SpineError(400, "unindexed_filter", "invocation supports at most one indexed filter key.");
+      const colMap: Record<string, string> = {
+        requesterId: "requester_id", targetActorId: "target_actor_id", parentId: "parent_id", conversationId: "conversation_id",
+      };
+      const k = keys[0];
+      return descTupleQuery(
+        "invocation", "id, created_at, data_json", "created_at",
+        k ? [colMap[k]!] : [], k ? [String(f[k])] : [], before, fetchLimit,
+      );
+    }
+
+    case "flight": {
+      assertAllowed(collection, f, ["invocationId", "state", "targetActorId"]);
+      if (f.invocationId !== undefined) {
+        if (keys.length > 1) throw new SpineError(400, "unindexed_filter", "invocationId cannot be combined with other flight filters.");
+        return descTupleQuery("flight", "id, generation, data_json", "generation", ["invocation_id"], [String(f.invocationId)], before, fetchLimit);
+      }
+      const eqCols: string[] = [];
+      const eqVals: string[] = [];
+      if (f.targetActorId !== undefined) { eqCols.push("target_actor_id"); eqVals.push(String(f.targetActorId)); }
+      if (f.state !== undefined) { eqCols.push("state"); eqVals.push(String(f.state)); }
+      return descTupleQuery("flight", "id, updated_at, data_json", "updated_at", eqCols, eqVals, before, fetchLimit);
+    }
+
+    case "delivery": {
+      assertAllowed(collection, f, ["targetId", "status", "invocationId", "messageId"]);
+      if (f.invocationId !== undefined) return ascIdQuery("delivery", ["invocation_id"], [String(f.invocationId)], before, fetchLimit);
+      if (f.messageId !== undefined) return ascIdQuery("delivery", ["message_id"], [String(f.messageId)], before, fetchLimit);
+      const eqCols: string[] = [];
+      const eqVals: string[] = [];
+      if (f.targetId !== undefined) { eqCols.push("target_id"); eqVals.push(String(f.targetId)); }
+      if (f.status !== undefined) { eqCols.push("status"); eqVals.push(String(f.status)); }
+      return descTupleQuery("delivery", "id, updated_at, data_json", "updated_at", eqCols, eqVals, before, fetchLimit);
+    }
+
+    case "decision": {
+      assertAllowed(collection, f, ["status", "flightId", "decidedWithoutOperator"]);
+      if (keys.length > 1) throw new SpineError(400, "unindexed_filter", "decision supports at most one indexed filter key.");
+      if (f.decidedWithoutOperator !== undefined) {
+        const flag = f.decidedWithoutOperator === true || f.decidedWithoutOperator === "true" || f.decidedWithoutOperator === "1" || f.decidedWithoutOperator === 1 ? 1 : 0;
+        return descTupleQuery("decision", "id, decided_at, data_json", "decided_at", ["decided_without_operator"], [flag], before, fetchLimit);
+      }
+      const colMap: Record<string, string> = { status: "status", flightId: "flight_id" };
+      const k = keys[0];
+      return descTupleQuery(
+        "decision", "id, created_at, data_json", "created_at",
+        k ? [colMap[k]!] : [], k ? [String(f[k])] : [], before, fetchLimit,
+      );
+    }
+
+    case "grant": {
+      assertAllowed(collection, f, ["subjectId", "kind", "status"]);
+      if (f.subjectId !== undefined && f.status !== undefined) return ascIdQuery("grant", ["subject_id", "status"], [String(f.subjectId), String(f.status)], before, fetchLimit);
+      if (f.kind !== undefined && f.status !== undefined) return ascIdQuery("grant", ["kind", "status"], [String(f.kind), String(f.status)], before, fetchLimit);
+      if (f.subjectId !== undefined) return ascIdQuery("grant", ["subject_id"], [String(f.subjectId)], before, fetchLimit);
+      if (f.status !== undefined) return ascIdQuery("grant", ["status"], [String(f.status)], before, fetchLimit);
+      return ascIdQuery("grant", [], [], before, fetchLimit);
+    }
+
+    case "show":
+      assertAllowed(collection, f, ["conversationId"]);
+      return descTupleQuery(
+        "show", "id, created_at, data_json", "created_at",
+        f.conversationId !== undefined ? ["conversation_id"] : [],
+        f.conversationId !== undefined ? [String(f.conversationId)] : [],
+        before, fetchLimit,
+      );
+
+    case "quota_observation":
+      assertAllowed(collection, f, ["providerId"]);
+      return descTupleQuery(
+        "quota_observation", "id, observed_at, data_json", "observed_at",
+        f.providerId !== undefined ? ["provider_id"] : [],
+        f.providerId !== undefined ? [String(f.providerId)] : [],
+        before, fetchLimit,
+      );
+  }
+}
+
+/**
+ * Pooled query_only=ON indexed readers implementing R1–R4.
+ * Every read captures head (Scout-Seq, Scout-Store) and data in the same SQLite read transaction.
+ */
+export class SpineReaderPool {
+  private readonly readers: ControlPlaneSqliteDatabase[];
+  private readonly ownsHandles: boolean;
+  private readonly inlineBodyLimitBytes: number;
+  readonly blobs: SpineBlobStore;
+  private nextIndex = 0;
+  private closed = false;
+
+  constructor(options: SpineReaderPoolOptions) {
+    this.blobs = options.blobs;
+    this.inlineBodyLimitBytes = options.inlineBodyLimitBytes ?? SPINE_INLINE_BODY_LIMIT_BYTES;
+
+    if (options.dbPath === ":memory:" && options.sharedMemoryDb) {
+      this.readers = [options.sharedMemoryDb];
+      this.ownsHandles = false;
+      return;
+    }
+
+    const size = Math.max(1, options.poolSize ?? DEFAULT_POOL_SIZE);
+    this.readers = Array.from({ length: size }, () => {
+      const db = openRuntimeSqliteDatabase(options.dbPath, { readonly: true });
+      applySpineReaderPragmas(db);
+      return db;
+    });
+    this.ownsHandles = true;
+  }
+
+  head(): SpineHead {
+    return this.withReadTx((db) => readSpineHead(db));
+  }
+
+  get(collection: SpineCollection, id: string, options: { hydrateBlob?: boolean } = {}): SpinePointResult {
+    return this.withReadTx((db) => ({
+      head: readSpineHead(db),
+      collection,
+      id,
+      record: this.fetchPointInTx(db, collection, id, options.hydrateBlob === true),
+    }));
+  }
+
+  list(collection: SpineCollection, filter: Record<string, unknown> = {}, options: SpineListOptions = {}): SpineListResult {
+    const limit = clampLimit(options.limit);
+    const maxBytes = clampMaxBytes(options.maxBytes);
+    const built = buildIndexedListQuery(collection, filter, options.before, limit + 1);
+
+    return this.withReadTx((db) => {
+      const head = readSpineHead(db);
+      const rows = db.query<Record<string, unknown>>(built.sql).all(...built.params);
+      const hasExtraRow = rows.length > limit;
+      const candidates = hasExtraRow ? rows.slice(0, limit) : rows;
+
+      const items: SpineRecordObject[] = [];
+      const baseEnvelopeBytes = Buffer.byteLength(
+        JSON.stringify({ collection, items: [], nextCursor: null, hasMore: true, head }),
+        "utf8",
+      );
+      let totalBytes = baseEnvelopeBytes;
+      let truncatedByBytes = false;
+      let lastRow: Record<string, unknown> | null = null;
+
+      for (const row of candidates) {
+        const item = built.hydrateRow(row);
+        const itemBytes = Buffer.byteLength(JSON.stringify(item), "utf8") + (items.length > 0 ? 1 : 0);
+        const candidateCursor = encodeCursor(built.cursorTuple(row));
+        const cursorExtraBytes = Buffer.byteLength(JSON.stringify(candidateCursor), "utf8");
+        if (items.length > 0 && totalBytes + itemBytes + cursorExtraBytes > maxBytes) {
+          truncatedByBytes = true;
+          break;
+        }
+        items.push(item);
+        totalBytes += itemBytes;
+        lastRow = row;
+      }
+
+      const hasMore = hasExtraRow || truncatedByBytes;
+      const nextCursor = hasMore && lastRow ? encodeCursor(built.cursorTuple(lastRow)) : null;
+      const actualEnvelopeBytes = Buffer.byteLength(
+        JSON.stringify({ collection, items, nextCursor, hasMore, head }),
+        "utf8",
+      );
+      return {
+        head,
+        collection,
+        items,
+        nextCursor,
+        hasMore,
+        bytes: actualEnvelopeBytes,
+      };
+    });
+  }
+
+  changes(options: SpineChangesOptions): SpineChangesResult {
+    if (!Number.isInteger(options.after) || options.after < 0) {
+      throw new SpineError(400, "invalid_cursor", "after must be a non-negative integer.");
+    }
+    const limit = clampLimit(options.limit);
+    const maxBytes = clampMaxBytes(options.maxBytes);
+
+    return this.withReadTx((db) => {
+      const head = readSpineHead(db);
+      if (options.storeEpoch !== undefined && options.storeEpoch !== head.storeEpoch) {
+        throw new SpineError(409, "store_mismatch", "Store epoch mismatch; client must reset and re-page.", {
+          expectedStoreEpoch: options.storeEpoch, actualStoreEpoch: head.storeEpoch, storeId: head.storeId,
+        });
+      }
+      if (options.storeId !== undefined && options.storeId !== head.storeId) {
+        throw new SpineError(409, "store_mismatch", "Store id mismatch; client must reset and re-page.", {
+          expectedStoreId: options.storeId, actualStoreId: head.storeId,
+        });
+      }
+      if (options.after < head.minSeq) {
+        throw new SpineError(410, "cursor_compacted", "Cursor falls below min_retained_seq; client must re-page.", {
+          after: options.after, minSeq: head.minSeq, seq: head.seq,
+        });
+      }
+      if (options.after > head.seq) {
+        throw new SpineError(409, "cursor_ahead", "Cursor is ahead of store head; client must reset.", {
+          after: options.after, seq: head.seq, storeId: head.storeId,
+        });
+      }
+
+      const rawRows = db.query<{ seq: number; ts: number; coll: SpineCollection; id: string; rev: number; op: SpineLogOp }>(
+        SPINE_CHANGES_LOG_SQL,
+      ).all(options.after, limit + 1);
+
+      const hasExtraRow = rawRows.length > limit;
+      const windowRows = hasExtraRow ? rawRows.slice(0, limit) : rawRows;
+
+      // Collapse repeated (coll, id) mutations strictly in ascending seq order so
+      // truncating by byte cap never skips any intermediate seq on the next page.
+      const latestByKey = new Map<string, (typeof windowRows)[number]>();
+      for (const row of windowRows) {
+        const key = `${row.coll}\u0000${row.id}`;
+        latestByKey.delete(key);
+        latestByKey.set(key, row);
+      }
+      const collapsed = [...latestByKey.values()];
+
+      const changes: SpineChangeEntry[] = [];
+      const baseEnvelopeBytes = Buffer.byteLength(
+        JSON.stringify({ changes: [], lastSeq: head.seq, hasMore: true, head }),
+        "utf8",
+      );
+      let totalBytes = baseEnvelopeBytes;
+      let truncatedByBytes = false;
+      let lastIncludedSeq = options.after;
+
+      for (const row of collapsed) {
+        const joined = row.op === "put" ? this.joinChangeRecordInTx(db, row.coll, row.id) : undefined;
+        const entry: SpineChangeEntry = {
+          seq: row.seq, ts: row.ts, coll: row.coll, id: row.id, rev: row.rev, op: row.op,
+          ...(joined !== undefined ? { record: joined } : {}),
+        };
+        const entryBytes = Buffer.byteLength(JSON.stringify(entry), "utf8") + (changes.length > 0 ? 1 : 0);
+        if (changes.length > 0 && totalBytes + entryBytes > maxBytes) {
+          truncatedByBytes = true;
+          break;
+        }
+        changes.push(entry);
+        totalBytes += entryBytes;
+        lastIncludedSeq = row.seq;
+      }
+
+      const lastSeq = truncatedByBytes
+        ? lastIncludedSeq
+        : (windowRows.length > 0 ? windowRows[windowRows.length - 1]!.seq : options.after);
+      const hasMore = hasExtraRow || truncatedByBytes;
+      const actualEnvelopeBytes = Buffer.byteLength(
+        JSON.stringify({ changes, lastSeq, hasMore, head }),
+        "utf8",
+      );
+
+      return { head, changes, lastSeq, hasMore, bytes: actualEnvelopeBytes };
+    });
+  }
+
+  readBlob(sha256: string): string | null {
+    return this.blobs.readUtf8(sha256);
+  }
+
+  explainQueryPlan(sql: string, params: readonly (string | number)[] = []): SpineExplainRow[] {
+    return this.pickReader().query<SpineExplainRow>(`EXPLAIN QUERY PLAN ${sql}`).all(...params);
+  }
+
+  explainListPlan(collection: SpineCollection, filter: Record<string, unknown> = {}, before?: string | null, limit = 50): SpineExplainRow[] {
+    const built = buildIndexedListQuery(collection, filter, before, limit + 1);
+    return this.explainQueryPlan(built.sql, built.params);
+  }
+
+  close(): void {
+    if (this.closed) return;
+    this.closed = true;
+    if (!this.ownsHandles) return;
+    for (const db of this.readers) db.close?.();
+  }
+
+  private pickReader(): ControlPlaneSqliteDatabase {
+    if (this.closed) throw new Error("SpineReaderPool is closed.");
+    return this.readers[this.nextIndex++ % this.readers.length]!;
+  }
+
+  private withReadTx<T>(fn: (db: ControlPlaneSqliteDatabase) => T): T {
+    const db = this.pickReader();
+    db.exec("BEGIN DEFERRED;");
+    try {
+      const value = fn(db);
+      db.exec("COMMIT;");
+      return value;
+    } catch (error) {
+      try { db.exec("ROLLBACK;"); } catch {}
+      throw error;
+    }
+  }
+
+  private fetchPointInTx(db: ControlPlaneSqliteDatabase, collection: SpineCollection, id: string, hydrateBlob: boolean): SpineRecordObject | null {
+    if (collection === "member") {
+      const pair = splitMemberCompositeId(id);
+      if (!pair) return null;
+      const row = db.query<{ data_json: string }>(SPINE_POINT_MEMBER_SQL)
+        .get(pair.conversationId, pair.actorId);
+      return row ? (JSON.parse(row.data_json) as SpineRecordObject) : null;
+    }
+    if (collection === "conversation") {
+      const row = db.query<Record<string, unknown>>(
+        "SELECT id, last_seq, last_message_id, last_message_at, message_count, preview_text, data_json FROM conversation WHERE id = ?1",
+      ).get(id);
+      return row ? hydrateConversationRow(row) : null;
+    }
+    if (collection === "message") {
+      const row = db.query<{ body_ref_only: number; body_blob_sha256: string | null; body_bytes: number; data_json: string }>(
+        SPINE_POINT_MESSAGE_SQL,
+      ).get(id);
+      if (!row) return null;
+      const record = JSON.parse(row.data_json) as SpineRecordObject;
+      if (hydrateBlob && row.body_ref_only === 1 && row.body_blob_sha256) {
+        const body = this.blobs.readUtf8(row.body_blob_sha256);
+        if (body !== null) return { ...record, body };
+      }
+      return record;
+    }
+    const row = db.query<{ data_json: string }>(`SELECT data_json FROM ${collection} WHERE id = ?1`).get(id);
+    return row ? (JSON.parse(row.data_json) as SpineRecordObject) : null;
+  }
+
+  private joinChangeRecordInTx(db: ControlPlaneSqliteDatabase, collection: SpineCollection, id: string): SpineRecordObject | SpineBlobRef | undefined {
+    if (collection === "message") {
+      const row = db.query<{ body_ref_only: number; body_blob_sha256: string | null; body_bytes: number; data_json: string }>(
+        SPINE_POINT_MESSAGE_SQL,
+      ).get(id);
+      if (!row) return undefined;
+      if (row.body_ref_only === 1 && row.body_blob_sha256) {
+        return { refOnly: true, bytes: row.body_bytes, sha256: row.body_blob_sha256 };
+      }
+      const bytes = Buffer.byteLength(row.data_json, "utf8");
+      if (bytes >= this.inlineBodyLimitBytes) {
+        return { refOnly: true, bytes, sha256: createHash("sha256").update(row.data_json, "utf8").digest("hex") };
+      }
+      return JSON.parse(row.data_json) as SpineRecordObject;
+    }
+    const record = this.fetchPointInTx(db, collection, id, false);
+    if (!record) return undefined;
+    const raw = JSON.stringify(record);
+    const bytes = Buffer.byteLength(raw, "utf8");
+    if (bytes >= this.inlineBodyLimitBytes) {
+      return { refOnly: true, bytes, sha256: createHash("sha256").update(raw, "utf8").digest("hex") };
+    }
+    return record;
+  }
+}
