@@ -1129,9 +1129,28 @@ describe("Spine Hard Kernel — schema, writer, reader & invariants", () => {
       kernel.writer.compactLog(2);
       kernel.writer.getJournalSyncJson();
       kernel.writer.setJournalSyncJson(null);
+      const auditMirror = kernel.createShadowMirror();
+      const auditBatch = auditMirror.beginBatch({ idemPrefix: "audit_wm", startEntryIndex: 0 });
+      auditBatch.appendFrame([{
+        kind: "binding.upsert",
+        binding: {
+          id: "b_audit",
+          conversationId: "c1",
+          platform: "local",
+          mode: "bidirectional",
+          externalChannelId: "ch1",
+        },
+      }]);
+      auditMirror.commitBatch(auditBatch);
 
-      // Exercise head, get across ALL 13 collections, changes, and every indexed list filter on page 1 + cursor page 2.
+      // Exercise head, hasReceipt, getShadowWatermark, get across ALL 13 collections, changes, and every indexed list filter on page 1 + cursor page 2.
       kernel.reader.head();
+      expect(kernel.reader.hasReceipt("node.put", "p_n1")).toBe(true);
+      expect(kernel.reader.hasReceipt("node.put", "missing_idem")).toBe(false);
+      expect(kernel.reader.getShadowWatermark("audit_wm")).toBe(1);
+      expect(kernel.reader.getShadowWatermark("missing_wm")).toBeNull();
+      expect(kernel.reader.listConversationParticipantsPage("", 500).length).toBeGreaterThanOrEqual(2);
+      expect(kernel.reader.listMemberActorIdsPage("c1", "", 500)).toEqual(["a1"]);
       for (const coll of SPINE_COLLECTIONS) {
         const id = coll === "member" ? memberCompositeId("c1", "a1") : "x1";
         kernel.reader.get(coll, id);

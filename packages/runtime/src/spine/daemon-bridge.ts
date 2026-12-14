@@ -23,13 +23,11 @@ import {
   openRegularFileNoFollow,
 } from "./path-safety.js";
 import {
-  createSpineShadowBatchOverlay,
   JournalEntryValidationError,
-  type SpineShadowBatchOverlay,
   type SpineShadowMirror,
   type SpineShadowStats,
 } from "./shadow.js";
-import { SpineError, type SpineCommand, type SpineHead, type SpineSynchronousMode } from "./types.js";
+import { SpineError, type SpineHead, type SpineSynchronousMode } from "./types.js";
 
 export type SpineDaemonMode = "off" | "shadow" | "primary";
 
@@ -529,8 +527,13 @@ function reconcileJournalWithCheckpoint(options: {
     ...overrides,
   });
 
-  // Already completed primary migration: boot directly from spine.sqlite without reading legacy journal.
+  // Already completed primary migration: boot directly from spine.sqlite without reading legacy journal,
+  // but still seed the legacy shadow watermark + reconcile pre-member-sync rows once on upgrade.
   if (mode === "primary" && existing?.status === "complete") {
+    const idemPrefix = `journal:${existing.generationId}`;
+    if (existing.entryIndex > 0 && kernel.reader.getShadowWatermark(idemPrefix) === null) {
+      kernel.createShadowMirror().seedLegacyWatermark(idemPrefix, existing.entryIndex);
+    }
     return buildReport({}, existing);
   }
 
@@ -810,30 +813,9 @@ function reconcileJournalWithCheckpoint(options: {
     };
 
     const idemPrefix = `journal:${generationId}`;
-    const utf8Decoder = new TextDecoder("utf-8", { fatal: true });
-    let pendingOverlay: SpineShadowBatchOverlay = createSpineShadowBatchOverlay();
-    let pendingCommands: SpineCommand[] = [];
-    let pendingMirroredEntries = 0;
-    let pendingIgnoredEntries = 0;
-    let pendingEntryCount = 0;
-    let lastCommittedOffset = startOffset;
-
-    const flushInProgress = (): SpineJournalSyncState => {
-      const nextState = makeSyncState("in_progress");
-      const nextJson = JSON.stringify(nextState);
-      mirror.commitPretranslatedBatch(
-        pendingCommands,
-        { mirroredEntries: pendingMirroredEntries, ignoredEntries: pendingIgnoredEntries },
-        { journalSyncJson: nextJson },
-      );
-      pendingCommands = [];
-      pendingOverlay = createSpineShadowBatchOverlay();
-      pendingMirroredEntries = 0;
-      pendingIgnoredEntries = 0;
-      pendingEntryCount = 0;
-      lastCommittedOffset = cursorOffset;
-      return nextState;
-    };
+    if (existing && existing.entryIndex > 0 && kernel.reader.getShadowWatermark(idemPrefix) === null) {
+      mirror.seedLegacyWatermark(idemPrefix, existing.entryIndex);
+    }
 
     // Fast path for non-primary shadow when already caught up at EOF.
     if (!markCompleteAtEof && targetFileSize === startOffset) {
@@ -844,6 +826,19 @@ function reconcileJournalWithCheckpoint(options: {
         existing,
       );
     }
+
+    const utf8Decoder = new TextDecoder("utf-8", { fatal: true });
+    let pendingBatch = mirror.beginBatch({ idemPrefix, startEntryIndex: cursorEntryIndex });
+    let lastCommittedOffset = startOffset;
+
+    const flushInProgress = (): SpineJournalSyncState => {
+      const nextState = makeSyncState("in_progress");
+      const nextJson = JSON.stringify(nextState);
+      mirror.commitBatch(pendingBatch, { journalSyncJson: nextJson });
+      pendingBatch = mirror.beginBatch({ idemPrefix, startEntryIndex: cursorEntryIndex });
+      lastCommittedOffset = cursorOffset;
+      return nextState;
+    };
 
     // Main drain + two-phase atomic seal loop.
     let passStartOffset = startOffset;
@@ -905,13 +900,8 @@ function reconcileJournalWithCheckpoint(options: {
 
           // Step 2b: Single-pass child-overlay translation + validateSpineCommand() parity.
           // Narrow catch ONLY for recognized validation errors; operational errors propagate!
-          let translated;
           try {
-            translated = mirror.translateValidatedFrame(decoded, {
-              idemPrefix,
-              startEntryIndex: cursorEntryIndex,
-              overlay: pendingOverlay,
-            });
+            pendingBatch.appendFrame(decoded);
           } catch (error) {
             const isValidationError = error instanceof JournalEntryValidationError
               || (error instanceof SpineError && error.code === "invalid_command");
@@ -927,23 +917,16 @@ function reconcileJournalWithCheckpoint(options: {
             continue;
           }
 
-          // Frame succeeded: promote child overlay & advance cursor + continuity atomically in memory.
+          // Frame succeeded: batch overlay & commands already promoted atomically.
           deltaLinesRead += 1;
           totalLinesRead += 1;
           cursorOffset += line.bytes;
           continuity.appendConsumedBytes(line.frameBytes);
-          pendingOverlay = translated.nextOverlay;
-          if (translated.commands.length > 0) {
-            pendingCommands.push(...translated.commands);
-          }
-          pendingMirroredEntries += translated.mirroredEntries;
-          pendingIgnoredEntries += translated.ignoredEntries;
           deltaEntriesDecoded += decoded.length;
-          pendingEntryCount += decoded.length;
           cursorEntryIndex += decoded.length;
 
           // Step 3: Threshold batch commit — ALWAYS status = "in_progress" (never bundled with seal!).
-          if (pendingEntryCount >= JOURNAL_FLUSH_BATCH_ENTRIES) {
+          if (pendingBatch.summary().entryCount >= JOURNAL_FLUSH_BATCH_ENTRIES) {
             flushInProgress();
           }
         }
@@ -963,7 +946,7 @@ function reconcileJournalWithCheckpoint(options: {
       }
       if (markCompleteAtEof && liveSize > cursorOffset) {
         // Flush any newly decoded entries as in_progress before checking retry ceiling so progress isn't lost.
-        if (pendingEntryCount > 0 || pendingCommands.length > 0 || cursorOffset > lastCommittedOffset) {
+        if (pendingBatch.summary().entryCount > 0 || cursorOffset > lastCommittedOffset) {
           flushInProgress();
         }
         consumeSealRetry();
@@ -973,7 +956,7 @@ function reconcileJournalWithCheckpoint(options: {
       }
 
       // Phase 1 final flush: commit any remaining records/offset strictly as `in_progress`.
-      if (pendingEntryCount > 0 || pendingCommands.length > 0 || cursorOffset > lastCommittedOffset) {
+      if (pendingBatch.summary().entryCount > 0 || cursorOffset > lastCommittedOffset) {
         flushInProgress();
       }
 
@@ -1007,7 +990,7 @@ function reconcileJournalWithCheckpoint(options: {
     // - In `primary` mode, FAIL CLOSED (never mark `complete` while trailing bytes remain unresolved!).
     // - In `shadow` mode, hold cleanly at `cursorOffset` so appending the remaining bytes self-heals on next catch-up.
     if (tornTrailingBytes > 0) {
-      const heldState = cursorOffset > lastCommittedOffset || pendingEntryCount > 0 || pendingCommands.length > 0
+      const heldState = cursorOffset > lastCommittedOffset || pendingBatch.summary().entryCount > 0
         ? flushInProgress()
         : (parseJournalSyncState(kernel.writer.getJournalSyncJson()) ?? existing);
       if (markCompleteAtEof) {

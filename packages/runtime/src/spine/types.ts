@@ -381,6 +381,8 @@ export type SpineErrorCode =
   | "immutable_record"
   | "immutable_conversation"
   | "idempotency_conflict"
+  | "shadow_watermark_gap"
+  | "stale_batch"
   | "missing_blob"
   | "record_too_large"
   | "payload_too_large";
@@ -403,6 +405,63 @@ export class SpineError extends Error {
       ...(this.details ? { details: this.details } : {}),
     };
   }
+}
+
+export type SpineShadowWatermark = {
+  idemPrefix: string;
+  startEntryIndex: number;
+  committedEndExclusive: number;
+};
+
+export type ParsedDeterministicShadowIdem = {
+  idemPrefix: string;
+  entryIndex: number;
+  subIndex: number;
+  kind: string;
+  id: string;
+};
+
+export function parseDeterministicShadowIdem(idem: string): ParsedDeterministicShadowIdem | null {
+  if (!idem.startsWith("[")) return null;
+  try {
+    const parsed = JSON.parse(idem) as unknown;
+    if (
+      Array.isArray(parsed)
+      && parsed.length === 6
+      && parsed[0] === "det"
+      && typeof parsed[1] === "string"
+      && typeof parsed[2] === "number"
+      && Number.isSafeInteger(parsed[2])
+      && parsed[2] >= 0
+      && typeof parsed[3] === "number"
+      && Number.isSafeInteger(parsed[3])
+      && parsed[3] >= 0
+      && typeof parsed[4] === "string"
+      && typeof parsed[5] === "string"
+    ) {
+      return {
+        idemPrefix: parsed[1],
+        entryIndex: parsed[2],
+        subIndex: parsed[3],
+        kind: parsed[4],
+        id: parsed[5],
+      };
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+export function assertCanonicalIdemPrefix(prefix: string, field = "idemPrefix"): string {
+  if (typeof prefix !== "string" || prefix.length === 0 || prefix.trim() !== prefix) {
+    throw new SpineError(
+      400,
+      "invalid_command",
+      `${field} must be a non-empty string with no leading or trailing whitespace.`,
+    );
+  }
+  return prefix;
 }
 
 export function memberCompositeId(conversationId: string, actorId: string): string {

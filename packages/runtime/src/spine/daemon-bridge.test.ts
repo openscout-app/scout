@@ -162,9 +162,10 @@ describe("Spine daemon bridge (OPENSCOUT_SPINE_MODE=off|shadow|primary)", () => 
     bridge!.notifyCommitted(entries);
 
     // Read via @openscout/client pointed at `/spine` prefix AND via top-level `/v1/head` + `/v1/spine/...`.
+    // conversation.upsert emits 1 conversation.put + 2 member.put commands ("operator", "worker"), plus 1 message.post = seq 4.
     const client = createSpineClient({ baseUrl: `${baseUrl}/spine` });
     const head = await client.head();
-    expect(head.head.seq).toBe(2);
+    expect(head.head.seq).toBe(4);
     expect(head.head.nodeId).toBe("node_shadow");
 
     const listed = await client.list<{ id: string; body: string }>("messages", {
@@ -175,7 +176,7 @@ describe("Spine daemon bridge (OPENSCOUT_SPINE_MODE=off|shadow|primary)", () => 
 
     const directHead = await fetch(`${baseUrl}/v1/head`);
     expect(directHead.status).toBe(200);
-    expect(((await directHead.json()) as { seq: number }).seq).toBe(2);
+    expect(((await directHead.json()) as { seq: number }).seq).toBe(4);
 
     const prefixedGet = await fetch(`${baseUrl}/v1/spine/messages/msg_shadow_1`);
     expect(prefixedGet.status).toBe(200);
@@ -199,7 +200,7 @@ describe("Spine daemon bridge (OPENSCOUT_SPINE_MODE=off|shadow|primary)", () => 
       shadow: { mirroredEntries: number; errorCount: number };
     };
     expect(statusJson.mode).toBe("shadow");
-    expect(statusJson.head.seq).toBe(2);
+    expect(statusJson.head.seq).toBe(4);
     expect(statusJson.shadow.mirroredEntries).toBe(2);
     expect(statusJson.shadow.errorCount).toBe(0);
   });
@@ -254,7 +255,8 @@ describe("Spine daemon bridge (OPENSCOUT_SPINE_MODE=off|shadow|primary)", () => 
     expect(bridge1!.migration.attempted).toBe(true);
     expect(bridge1!.migration.migrated).toBe(true);
     expect(bridge1!.migration.journalEntriesDecoded).toBe(3);
-    expect(bridge1!.migration.resultingSeq).toBe(3);
+    // actor.put + conversation.put + member.put("op_1") + message.post = seq 4.
+    expect(bridge1!.migration.resultingSeq).toBe(4);
 
     const { baseUrl, server, fallbackHits } = await mountOnNodeHttp(bridge1!);
     const client = createSpineClient({ baseUrl });
@@ -275,7 +277,7 @@ describe("Spine daemon bridge (OPENSCOUT_SPINE_MODE=off|shadow|primary)", () => 
         leaseUntil: 1000,
       },
     });
-    expect(liveWrite.seq).toBe(4);
+    expect(liveWrite.seq).toBe(5);
 
     // Non-spine route still falls through to legacy router.
     const nonSpine = await fetch(`${baseUrl}/health`);
@@ -305,7 +307,7 @@ describe("Spine daemon bridge (OPENSCOUT_SPINE_MODE=off|shadow|primary)", () => 
     expect(bridge2!.migration.attempted).toBe(false);
     expect(bridge2!.migration.migrated).toBe(false);
     expect(bridge2!.migration.status).toBe("complete");
-    expect(bridge2!.kernel.reader.head().seq).toBe(5);
+    expect(bridge2!.kernel.reader.head().seq).toBe(6);
     expect(bridge2!.status().endpointGc.enabled).toBe(true);
   });
 

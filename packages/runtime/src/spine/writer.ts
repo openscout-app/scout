@@ -6,15 +6,21 @@ import {
 } from "../sqlite-adapter.js";
 import { SpineBlobStore } from "./blobs.js";
 import { assertSafeSpineStoragePaths } from "./path-safety.js";
+import { verifyShadowCommitSeal, type SpineShadowCommitSeal } from "./shadow-seal.js";
 import {
   applySpineWriterPragmas,
   initializeSpineSchema,
   readSpineHead,
   SPINE_JOURNAL_SYNC_READ_SQL,
   SPINE_JOURNAL_SYNC_WRITE_SQL,
+  SPINE_SHADOW_WATERMARK_OP,
+  SPINE_SHADOW_WATERMARK_READ_SQL,
+  SPINE_SHADOW_WATERMARK_REQUESTER,
 } from "./schema.js";
 import {
+  assertCanonicalIdemPrefix,
   memberCompositeId,
+  parseDeterministicShadowIdem,
   SPINE_COLLECTIONS,
   SPINE_DEFAULT_PREVIEW_CHARS,
   SPINE_INLINE_BODY_LIMIT_BYTES,
@@ -31,6 +37,7 @@ import {
   type SpineMessageRecord,
   type SpineOpenOptions,
   type SpineRecordObject,
+  type SpineShadowWatermark,
 } from "./types.js";
 
 export const SPINE_ENDPOINT_GC_SQL =
@@ -45,6 +52,8 @@ export const SPINE_INSERT_LOG_CMD_SQL = "INSERT INTO log (ts, coll, id, rev, op,
 export const SPINE_INSERT_LOG_GC_SQL = "INSERT INTO log (ts, coll, id, rev, op, idem) VALUES (?1, 'endpoint', ?2, ?3, 'del', NULL)";
 export const SPINE_INSERT_RECEIPT_SQL =
   "INSERT INTO request_receipt (requester_id, operation, request_id, payload_hash, seq, coll, record_id, rev, result_json, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)";
+export const SPINE_SHADOW_WATERMARK_WRITE_SQL =
+  "INSERT INTO request_receipt (requester_id, operation, request_id, payload_hash, seq, coll, record_id, rev, result_json, created_at) VALUES (?1, ?2, ?3, '', ?4, 'shadow_watermark', ?3, 1, NULL, ?5) ON CONFLICT(requester_id, operation, request_id) DO UPDATE SET seq = CASE WHEN excluded.seq > request_receipt.seq THEN excluded.seq ELSE request_receipt.seq END, created_at = excluded.created_at";
 export const SPINE_DELETE_NODE_SQL = "DELETE FROM node WHERE id = ?1";
 export const SPINE_DELETE_ACTOR_SQL = "DELETE FROM actor WHERE id = ?1";
 export const SPINE_DELETE_ENDPOINT_SQL = "DELETE FROM endpoint WHERE id = ?1";
@@ -161,6 +170,7 @@ export function buildSpineWriterAuditQueries(): SpineAuditQueryEntry[] {
     { name: "writer.insert_log_cmd", sql: SPINE_INSERT_LOG_CMD_SQL, params: [100, "node", "n1", 1, "put", '["a","node.put","k"]'] },
     { name: "writer.insert_log_gc", sql: SPINE_INSERT_LOG_GC_SQL, params: [100, "e1", 2] },
     { name: "writer.insert_receipt", sql: SPINE_INSERT_RECEIPT_SQL, params: ["anon", "node.put", "k", "h", 1, "node", "n1", 1, "{}", 100] },
+    { name: "writer.shadow_watermark_write", sql: SPINE_SHADOW_WATERMARK_WRITE_SQL, params: [SPINE_SHADOW_WATERMARK_REQUESTER, SPINE_SHADOW_WATERMARK_OP, "idem_probe", 1, 100] },
     { name: "writer.delete_node", sql: SPINE_DELETE_NODE_SQL, params: ["n1"] },
     { name: "writer.delete_actor", sql: SPINE_DELETE_ACTOR_SQL, params: ["a1"] },
     { name: "writer.delete_endpoint", sql: SPINE_DELETE_ENDPOINT_SQL, params: ["e1"] },
@@ -684,6 +694,65 @@ export class SpineWriter {
     this.db.query(SPINE_JOURNAL_SYNC_WRITE_SQL).run(nextJson);
   }
 
+  private writeShadowWatermarkInTx(watermark: SpineShadowWatermark, seedOnlyWhenAbsent: boolean): void {
+    const key = assertCanonicalIdemPrefix(watermark.idemPrefix, "shadowWatermark.idemPrefix");
+    if (!Number.isSafeInteger(watermark.startEntryIndex) || watermark.startEntryIndex < 0) {
+      throw new SpineError(400, "invalid_command", "shadowWatermark.startEntryIndex must be a non-negative integer.");
+    }
+    if (
+      !Number.isSafeInteger(watermark.committedEndExclusive)
+      || watermark.committedEndExclusive < watermark.startEntryIndex
+    ) {
+      throw new SpineError(
+        400,
+        "invalid_command",
+        "shadowWatermark.committedEndExclusive must be an integer >= startEntryIndex.",
+      );
+    }
+    const existing = this.db.query<{ seq: number }>(SPINE_SHADOW_WATERMARK_READ_SQL).get(
+      SPINE_SHADOW_WATERMARK_REQUESTER,
+      SPINE_SHADOW_WATERMARK_OP,
+      key,
+    );
+    if (seedOnlyWhenAbsent) {
+      if (existing !== null && existing !== undefined) {
+        return;
+      }
+      this.db.query(SPINE_SHADOW_WATERMARK_WRITE_SQL).run(
+        SPINE_SHADOW_WATERMARK_REQUESTER,
+        SPINE_SHADOW_WATERMARK_OP,
+        key,
+        watermark.committedEndExclusive,
+        Date.now(),
+      );
+      return;
+    }
+    const current = existing ? existing.seq : 0;
+    if (watermark.startEntryIndex > current) {
+      throw new SpineError(
+        409,
+        "shadow_watermark_gap",
+        `Refusing to advance shadow watermark for "${key}" across uncommitted gap (${current} -> ${watermark.startEntryIndex}).`,
+        {
+          idemPrefix: key,
+          committedEndExclusive: current,
+          startEntryIndex: watermark.startEntryIndex,
+          requestedEndExclusive: watermark.committedEndExclusive,
+        },
+      );
+    }
+    if (watermark.committedEndExclusive <= current && existing !== null && existing !== undefined) {
+      return;
+    }
+    this.db.query(SPINE_SHADOW_WATERMARK_WRITE_SQL).run(
+      SPINE_SHADOW_WATERMARK_REQUESTER,
+      SPINE_SHADOW_WATERMARK_OP,
+      key,
+      Math.max(current, watermark.committedEndExclusive),
+      Date.now(),
+    );
+  }
+
   subscribeHead(listener: SpineHeadListener): () => void {
     this.listeners.add(listener);
     return () => { this.listeners.delete(listener); };
@@ -695,15 +764,105 @@ export class SpineWriter {
 
   commitBatch(
     commands: readonly SpineCommand[],
-    options?: { journalSyncJson?: string; beforeCommitInTx?: () => void },
+    options?: {
+      journalSyncJson?: string;
+      beforeCommitInTx?: () => void;
+      shadowWatermark?: SpineShadowWatermark;
+      shadowWatermarkSeal?: SpineShadowCommitSeal;
+    },
   ): SpineCommitResult[] {
     if (this.closed) throw new Error("SpineWriter is closed.");
+
+    let verifiedWatermark: {
+      watermark: Readonly<SpineShadowWatermark>;
+      expectedBaseSeq?: number;
+      expectedBaseWatermark?: number;
+      writeWatermark: boolean;
+      seedOnlyWhenAbsent: boolean;
+    } | null = null;
+    if (options?.shadowWatermark !== undefined || options?.shadowWatermarkSeal !== undefined) {
+      if (!options.shadowWatermark) {
+        throw new SpineError(400, "invalid_command", "shadowWatermarkSeal requires shadowWatermark.");
+      }
+      const verified = verifyShadowCommitSeal(options.shadowWatermarkSeal, this, commands, options.shadowWatermark);
+      if (!verified) {
+        throw new SpineError(
+          400,
+          "invalid_command",
+          "shadowWatermark commits require a valid SpineShadowMirror batch seal.",
+        );
+      }
+      assertCanonicalIdemPrefix(verified.watermark.idemPrefix, "shadowWatermark.idemPrefix");
+      if (!Number.isSafeInteger(verified.watermark.startEntryIndex) || verified.watermark.startEntryIndex < 0) {
+        throw new SpineError(400, "invalid_command", "shadowWatermark.startEntryIndex must be a non-negative integer.");
+      }
+      if (
+        !Number.isSafeInteger(verified.watermark.committedEndExclusive)
+        || verified.watermark.committedEndExclusive < verified.watermark.startEntryIndex
+      ) {
+        throw new SpineError(
+          400,
+          "invalid_command",
+          "shadowWatermark.committedEndExclusive must be an integer >= startEntryIndex.",
+        );
+      }
+      verifiedWatermark = {
+        watermark: verified.watermark,
+        ...(verified.expectedBaseSeq !== undefined ? { expectedBaseSeq: verified.expectedBaseSeq } : {}),
+        ...(verified.expectedBaseWatermark !== undefined ? { expectedBaseWatermark: verified.expectedBaseWatermark } : {}),
+        writeWatermark: verified.writeWatermark,
+        seedOnlyWhenAbsent: verified.seedOnlyWhenAbsent,
+      };
+    }
+
+    const assertExpectedBaseSeqInTx = (): void => {
+      if (!verifiedWatermark) return;
+      if (verifiedWatermark.expectedBaseSeq !== undefined) {
+        const currentHeadSeq = readSpineHead(this.db).seq;
+        if (currentHeadSeq !== verifiedWatermark.expectedBaseSeq) {
+          throw new SpineError(
+            409,
+            "stale_batch",
+            `Shadow batch base sequence ${verifiedWatermark.expectedBaseSeq} is stale (current head seq ${currentHeadSeq}).`,
+            { expectedBaseSeq: verifiedWatermark.expectedBaseSeq, actualHeadSeq: currentHeadSeq },
+          );
+        }
+      }
+      if (verifiedWatermark.expectedBaseWatermark !== undefined) {
+        const existingWm = this.db.query<{ seq: number }>(SPINE_SHADOW_WATERMARK_READ_SQL).get(
+          SPINE_SHADOW_WATERMARK_REQUESTER,
+          SPINE_SHADOW_WATERMARK_OP,
+          verifiedWatermark.watermark.idemPrefix,
+        );
+        const currentWatermark = existingWm ? existingWm.seq : 0;
+        if (
+          currentWatermark !== verifiedWatermark.expectedBaseWatermark
+          || (verifiedWatermark.seedOnlyWhenAbsent && existingWm !== null && existingWm !== undefined)
+        ) {
+          throw new SpineError(
+            409,
+            "stale_batch",
+            `Shadow batch base watermark ${verifiedWatermark.expectedBaseWatermark} is stale (current watermark ${currentWatermark}).`,
+            {
+              idemPrefix: verifiedWatermark.watermark.idemPrefix,
+              expectedBaseWatermark: verifiedWatermark.expectedBaseWatermark,
+              actualWatermark: currentWatermark,
+            },
+          );
+        }
+      }
+    };
+
     if (commands.length === 0) {
-      if (options?.journalSyncJson !== undefined || options?.beforeCommitInTx) {
+      if (options?.journalSyncJson !== undefined || options?.beforeCommitInTx || verifiedWatermark) {
         this.inImmediateTx(() => {
-          options.beforeCommitInTx?.();
-          if (options.journalSyncJson !== undefined) {
+          assertExpectedBaseSeqInTx();
+          options?.beforeCommitInTx?.();
+          if (options?.journalSyncJson !== undefined) {
             this.writeJournalSyncJsonInTx(options.journalSyncJson);
+          }
+          if (verifiedWatermark && verifiedWatermark.writeWatermark) {
+            this.writeShadowWatermarkInTx(verifiedWatermark.watermark, verifiedWatermark.seedOnlyWhenAbsent);
           }
         });
       }
@@ -715,9 +874,33 @@ export class SpineWriter {
     const newlyCreatedBlobs: string[] = [];
 
     try {
+      const wm = verifiedWatermark?.watermark ?? null;
       for (let i = 0; i < commands.length; i += 1) {
         const cmd = commands[i];
         validateSpineCommand(cmd);
+        const normalizedIdem = typeof cmd.idem === "string" ? cmd.idem.trim() : "";
+        const parsed = parseDeterministicShadowIdem(normalizedIdem);
+        if (parsed) {
+          if (!wm) {
+            throw new SpineError(
+              400,
+              "invalid_command",
+              "Deterministic shadow commands require a sealed SpineShadowBatch commit.",
+            );
+          }
+          if (
+            parsed.idemPrefix !== wm.idemPrefix
+            || parsed.entryIndex < wm.startEntryIndex
+            || parsed.entryIndex >= wm.committedEndExclusive
+          ) {
+            throw new SpineError(
+              400,
+              "invalid_command",
+              `Deterministic command (${parsed.idemPrefix}:${parsed.entryIndex}) falls outside shadowWatermark [${wm.startEntryIndex}, ${wm.committedEndExclusive}) for "${wm.idemPrefix}".`,
+              { command: parsed, shadowWatermark: wm },
+            );
+          }
+        }
         if (cmd.op === "message.post") {
           const prepared = this.prepareMessageOutsideTx(cmd.record);
           preparedMessages.set(i, prepared);
@@ -734,6 +917,7 @@ export class SpineWriter {
     let highestNewSeq: number | null = null;
     try {
       this.inImmediateTx(() => {
+        assertExpectedBaseSeqInTx();
         for (let i = 0; i < commands.length; i += 1) {
           const res = this.applyCommandInTx(commands[i]!, preparedMessages.get(i));
           results.push(res);
@@ -742,6 +926,9 @@ export class SpineWriter {
         options?.beforeCommitInTx?.();
         if (options?.journalSyncJson !== undefined) {
           this.writeJournalSyncJsonInTx(options.journalSyncJson);
+        }
+        if (verifiedWatermark && verifiedWatermark.writeWatermark) {
+          this.writeShadowWatermarkInTx(verifiedWatermark.watermark, verifiedWatermark.seedOnlyWhenAbsent);
         }
       });
     } catch (error) {

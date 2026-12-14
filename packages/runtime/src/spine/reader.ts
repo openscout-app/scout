@@ -1,7 +1,14 @@
 import { openRuntimeSqliteDatabase, type ControlPlaneSqliteDatabase } from "../sqlite-adapter.js";
 import type { SpineBlobStore } from "./blobs.js";
-import { applySpineReaderPragmas, readSpineHead } from "./schema.js";
 import {
+  applySpineReaderPragmas,
+  readSpineHead,
+  SPINE_SHADOW_WATERMARK_OP,
+  SPINE_SHADOW_WATERMARK_READ_SQL,
+  SPINE_SHADOW_WATERMARK_REQUESTER,
+} from "./schema.js";
+import {
+  assertCanonicalIdemPrefix,
   SPINE_DEFAULT_LIMIT,
   SPINE_DEFAULT_PAGE_BYTES,
   SPINE_INLINE_BODY_LIMIT_BYTES,
@@ -14,6 +21,7 @@ import {
   type SpineChangesOptions,
   type SpineChangesResult,
   type SpineCollection,
+  type SpineCommand,
   type SpineHead,
   type SpineListOptions,
   type SpineListResult,
@@ -26,6 +34,13 @@ const MAX_SAFE_SQLITE_INT = 9007199254740991;
 const DEFAULT_POOL_SIZE = 2;
 
 export const SPINE_CHANGES_LOG_SQL = "SELECT seq, ts, coll, id, rev, op FROM log WHERE seq > ?1 ORDER BY seq ASC LIMIT ?2";
+export const SPINE_HAS_RECEIPT_SQL =
+  "SELECT 1 AS found FROM request_receipt WHERE requester_id = ?1 AND operation = ?2 AND request_id = ?3 LIMIT 1";
+export const SPINE_CONVERSATION_PARTICIPANTS_PAGE_SQL =
+  "SELECT id, created_at, updated_at, json_extract(data_json, '$.participantIds') AS participant_ids_json FROM conversation WHERE id > ?1 ORDER BY id ASC LIMIT ?2";
+export const SPINE_MEMBER_ACTORS_BY_CONV_PAGE_SQL =
+  "SELECT actor_id FROM member WHERE conversation_id = ?1 AND actor_id > ?2 ORDER BY actor_id ASC LIMIT ?3";
+export { SPINE_SHADOW_WATERMARK_READ_SQL };
 export const SPINE_POINT_MESSAGE_SQL = "SELECT body_ref_only, body_blob_sha256, body_bytes, data_json FROM message WHERE id = ?1";
 export const SPINE_POINT_MEMBER_SQL = "SELECT data_json FROM member WHERE conversation_id = ?1 AND actor_id = ?2";
 export const SPINE_POINT_CONVERSATION_SQL =
@@ -478,6 +493,88 @@ export class SpineReaderPool {
 
   head(): SpineHead {
     return this.withReadTx((db) => readSpineHead(db));
+  }
+
+  hasReceipt(operation: SpineCommand["op"], idem: string, requesterId?: string): boolean {
+    const receiptRequester = requesterId !== undefined ? `r:${requesterId.trim()}` : "anon";
+    const idemKey = idem.trim();
+    return this.withReadTx((db) => {
+      const row = db.query<{ found: number }>(SPINE_HAS_RECEIPT_SQL).get(receiptRequester, operation, idemKey);
+      return row !== null && row !== undefined;
+    });
+  }
+
+  getShadowWatermark(idemPrefix: string): number | null {
+    const key = assertCanonicalIdemPrefix(idemPrefix, "idemPrefix");
+    return this.withReadTx((db) => {
+      const row = db.query<{ seq: number }>(SPINE_SHADOW_WATERMARK_READ_SQL).get(
+        SPINE_SHADOW_WATERMARK_REQUESTER,
+        SPINE_SHADOW_WATERMARK_OP,
+        key,
+      );
+      return row ? row.seq : null;
+    });
+  }
+
+  /**
+   * @internal PK-indexed keyset page of minimal conversation participant metadata for internal
+   * shadow reconciliation. Bypasses the public HTTP wire byte cap so >128 KiB legacy records
+   * never block startup or replay reconciliation.
+   */
+  listConversationParticipantsPage(
+    afterId = "",
+    limit = SPINE_MAX_LIMIT,
+  ): Array<{ id: string; createdAt: number; updatedAt: number; participantIds: string[] }> {
+    const pageLimit = clampLimit(limit);
+    return this.withReadTx((db) => {
+      const rows = db.query<{
+        id: string;
+        created_at: number;
+        updated_at: number;
+        participant_ids_json: string | null;
+      }>(SPINE_CONVERSATION_PARTICIPANTS_PAGE_SQL).all(afterId, pageLimit);
+      return rows.map((row) => {
+        const participantIds: string[] = [];
+        if (typeof row.participant_ids_json === "string") {
+          try {
+            const parsed = JSON.parse(row.participant_ids_json) as unknown;
+            if (Array.isArray(parsed)) {
+              for (const item of parsed) {
+                if (typeof item === "string" && item.trim().length > 0) {
+                  participantIds.push(item);
+                }
+              }
+            }
+          } catch {}
+        }
+        return {
+          id: row.id,
+          createdAt: row.created_at,
+          updatedAt: row.updated_at,
+          participantIds,
+        };
+      });
+    });
+  }
+
+  /**
+   * @internal PK-indexed covering keyset page of member `actor_id`s for one conversation.
+   * Bypasses the public HTTP wire byte cap for internal shadow membership diffing.
+   */
+  listMemberActorIdsPage(
+    conversationId: string,
+    afterActorId = "",
+    limit = SPINE_MAX_LIMIT,
+  ): string[] {
+    const pageLimit = clampLimit(limit);
+    return this.withReadTx((db) => {
+      const rows = db.query<{ actor_id: string }>(SPINE_MEMBER_ACTORS_BY_CONV_PAGE_SQL).all(
+        conversationId,
+        afterActorId,
+        pageLimit,
+      );
+      return rows.map((row) => row.actor_id);
+    });
   }
 
   get(collection: SpineCollection, id: string, options: { hydrateBlob?: boolean } = {}): SpinePointResult {

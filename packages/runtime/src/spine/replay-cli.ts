@@ -23,13 +23,23 @@ import {
   buildIndexedListQuery,
   encodeSpineCursorForAudit,
   SPINE_CHANGES_LOG_SQL,
+  SPINE_CONVERSATION_PARTICIPANTS_PAGE_SQL,
+  SPINE_HAS_RECEIPT_SQL,
+  SPINE_MEMBER_ACTORS_BY_CONV_PAGE_SQL,
   SPINE_POINT_CONVERSATION_SQL,
   SPINE_POINT_MEMBER_SQL,
   SPINE_POINT_MESSAGE_SQL,
+  SPINE_SHADOW_WATERMARK_READ_SQL,
   spinePointByIdSql,
   SpineReaderPool,
 } from "./reader.js";
-import { applySpineReaderPragmas, SPINE_HEAD_LOG_SQL, SPINE_STORE_META_SQL } from "./schema.js";
+import {
+  applySpineReaderPragmas,
+  SPINE_HEAD_LOG_SQL,
+  SPINE_SHADOW_WATERMARK_OP,
+  SPINE_SHADOW_WATERMARK_REQUESTER,
+  SPINE_STORE_META_SQL,
+} from "./schema.js";
 import { SPINE_COLLECTIONS, type SpineCollection } from "./types.js";
 import {
   applyEntriesToLegacyState,
@@ -300,6 +310,10 @@ export function buildSpineLiveSqlInventory(
     { name: "store_meta", sql: SPINE_STORE_META_SQL, params: [] },
     { name: "head", sql: SPINE_HEAD_LOG_SQL, params: [] },
     { name: "changes.catchup", sql: SPINE_CHANGES_LOG_SQL, params: [0, 500] },
+    { name: "reader.has_receipt", sql: SPINE_HAS_RECEIPT_SQL, params: ["anon", "conversation.put", "idem_probe"] },
+    { name: "reader.shadow_watermark", sql: SPINE_SHADOW_WATERMARK_READ_SQL, params: [SPINE_SHADOW_WATERMARK_REQUESTER, SPINE_SHADOW_WATERMARK_OP, "idem_probe"] },
+    { name: "reader.conversation_participants_page", sql: SPINE_CONVERSATION_PARTICIPANTS_PAGE_SQL, params: ["", 500] },
+    { name: "reader.member_actors_by_conv_page", sql: SPINE_MEMBER_ACTORS_BY_CONV_PAGE_SQL, params: [convId, "", 500] },
     { name: "point.message", sql: SPINE_POINT_MESSAGE_SQL, params: ["msg_probe"] },
     { name: "point.member", sql: SPINE_POINT_MEMBER_SQL, params: [convId, "actor_probe"] },
     { name: "point.conversation", sql: SPINE_POINT_CONVERSATION_SQL, params: [convId] },
@@ -470,6 +484,7 @@ export async function runSpineReplay(options: SpineReplayOptions): Promise<Spine
     // 1. Projected-field record-level hash equivalence audit.
     const verification = verifyShadowEquivalence(legacyState, coldReader, {
       retainedHistoricalIds: legacyState.evictedIds,
+      purgedMemberCursors: legacyState.purgedMemberCursors,
     });
 
     const totalRetainedHistorical = Object.values(verification.counts)
