@@ -9,7 +9,9 @@ import { assertSafeJournalPath, openRegularFileNoFollow } from "./path-safety.js
 import { memberCompositeId } from "./types.js";
 
 export const LEGACY_JOURNAL_BATCH_KIND = "journal.batch.v1";
+export const LEGACY_JOURNAL_FRAMED_BATCH_KIND = "journal.batch";
 export const LEGACY_JOURNAL_GENERATION_KIND = "journal.generation.v1";
+export const LEGACY_JOURNAL_FRAMED_GENERATION_KIND = "journal.generation";
 const MAX_LEGACY_LINE_BYTES = 16 * 1024 * 1024;
 const MAX_LEGACY_BATCH_ENTRIES = 10_000;
 const READ_CHUNK_BYTES = 256 * 1024;
@@ -77,19 +79,39 @@ export function decodeLegacyJournalLine(line: string): BrokerJournalEntry[] {
     throw new Error("Legacy journal line must be a JSON object.");
   }
   const record = parsed as Record<string, unknown>;
-  if (record.kind === LEGACY_JOURNAL_GENERATION_KIND) {
+  if (
+    record.kind === LEGACY_JOURNAL_GENERATION_KIND
+    || record.kind === LEGACY_JOURNAL_FRAMED_GENERATION_KIND
+  ) {
     return [];
   }
-  if (record.kind === LEGACY_JOURNAL_BATCH_KIND) {
-    if (!Array.isArray(record.entries)) {
-      throw new UnsupportedLegacyJournalFrameError("Malformed journal.batch.v1 frame.");
+  if (
+    record.kind === LEGACY_JOURNAL_BATCH_KIND
+    || record.kind === LEGACY_JOURNAL_FRAMED_BATCH_KIND
+  ) {
+    let rawEntries: unknown;
+    if (record.kind === LEGACY_JOURNAL_BATCH_KIND) {
+      rawEntries = record.entries;
+    } else if (typeof record.payload === "string") {
+      if (typeof record.sha256 === "string" && record.sha256.length > 0) {
+        const digest = createHash("sha256").update(record.payload, "utf8").digest("hex");
+        if (digest !== record.sha256) {
+          throw new UnsupportedLegacyJournalFrameError("Corrupt journal.batch frame: sha256 mismatch.");
+        }
+      }
+      rawEntries = JSON.parse(record.payload) as unknown;
+    } else if (Array.isArray(record.entries)) {
+      rawEntries = record.entries;
     }
-    if (record.entries.length > MAX_LEGACY_BATCH_ENTRIES) {
+    if (!Array.isArray(rawEntries)) {
+      throw new UnsupportedLegacyJournalFrameError(`Malformed ${record.kind} frame.`);
+    }
+    if (rawEntries.length > MAX_LEGACY_BATCH_ENTRIES) {
       throw new LegacyJournalFrameLimitError("Legacy journal batch exceeds entry limit.");
     }
     const out: BrokerJournalEntry[] = [];
-    for (let i = 0; i < record.entries.length; i += 1) {
-      const item = record.entries[i];
+    for (let i = 0; i < rawEntries.length; i += 1) {
+      const item = rawEntries[i];
       if (
         !item
         || typeof item !== "object"
@@ -98,13 +120,13 @@ export function decodeLegacyJournalLine(line: string): BrokerJournalEntry[] {
         || (item as { kind: string }).kind.trim().length === 0
       ) {
         throw new UnsupportedLegacyJournalFrameError(
-          `Malformed entry at index ${i} inside journal.batch.v1 frame.`,
+          `Malformed entry at index ${i} inside ${record.kind} frame.`,
         );
       }
       const itemKind = (item as { kind: string }).kind;
       if (!SUPPORTED_LEGACY_JOURNAL_KINDS.has(itemKind)) {
         throw new UnsupportedLegacyJournalFrameError(
-          `Unsupported legacy journal entry kind "${itemKind}" at index ${i} inside journal.batch.v1 frame.`,
+          `Unsupported legacy journal entry kind "${itemKind}" at index ${i} inside ${record.kind} frame.`,
         );
       }
       out.push(item as BrokerJournalEntry);

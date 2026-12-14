@@ -1647,4 +1647,29 @@ describe("Spine daemon bridge (unconditional primary + one-shot migration)", () 
       auxStore.close();
     }
   });
+
+  test("decodes framed journal.generation and journal.batch (version 1 payload+sha256) lines", async () => {
+    const dir = makeTempDir("scout-spine-v1-frames-");
+    const journalPath = join(dir, "broker-journal.jsonl");
+    const bridge = await createSpineDaemonBridge({ controlHome: dir, nodeId: "node_v1f", endpointGcIntervalMs: 0 });
+    openBridges.push(bridge);
+
+    const payload = JSON.stringify([
+      { kind: "actor.upsert", actor: { id: "actor_framed", kind: "person", displayName: "Framed", createdAt: 100 } },
+    ]);
+    const { createHash } = await import("node:crypto");
+    const sha256 = createHash("sha256").update(payload, "utf8").digest("hex");
+    writeFileSync(
+      journalPath,
+      [
+        JSON.stringify({ kind: "journal.generation", version: 1, id: "gen-v1-test" }),
+        JSON.stringify({ kind: "journal.batch", version: 1, count: 1, sha256, payload }),
+      ].join("\n") + "\n",
+      "utf8",
+    );
+
+    const report = migrateLegacyJournalOnce({ kernel: bridge.kernel, journalPath });
+    expect(report.migrated).toBe(true);
+    expect(bridge.kernel.reader.get("actor", "actor_framed").record?.displayName).toBe("Framed");
+  });
 });
