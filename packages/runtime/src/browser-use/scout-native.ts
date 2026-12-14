@@ -272,15 +272,44 @@ function readUIntBEBounded(buf: Buffer, offset: number, byteSize: number): numbe
   return null;
 }
 
+const APPLE_BUNDLE_ID_RE = /^[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*$/;
+
+function isValidAppleBundleId(value: string): boolean {
+  return value.length > 0 && APPLE_BUNDLE_ID_RE.test(value);
+}
+
+function hasBinaryPlistMagic(buf: Buffer): boolean {
+  return (
+    buf.length >= 8
+    && buf[0] === 0x62
+    && buf[1] === 0x70
+    && buf[2] === 0x6c
+    && buf[3] === 0x69
+    && buf[4] === 0x73
+    && buf[5] === 0x74
+    && buf[6] === 0x30
+    && buf[7] === 0x30
+  );
+}
+
+function isStrictSevenBitAscii(buf: Buffer, start: number, count: number): boolean {
+  const end = start + count;
+  for (let i = start; i < end; i += 1) {
+    if (buf[i]! >= 0x80) return false;
+  }
+  return true;
+}
+
 /**
  * Pure zero-dependency Apple `bplist00` binary plist reader for root-level
- * `CFBundleIdentifier`. Validates the entire reachable binary plist object graph
+ * `CFBundleIdentifier`. Validates exact magic bytes, exact trailer adjacency,
+ * strict 7-bit ASCII strings, and the entire reachable binary plist object graph
  * (bounds, types, non-cyclic references, and string keys) before returning.
  * Returns null on any malformed or non-matching plist.
  */
 export function parseBinaryPlistBundleId(buf: Buffer): string | null {
   if (buf.length < 40) return null;
-  if (buf.subarray(0, 8).toString("ascii") !== "bplist00") return null;
+  if (!hasBinaryPlistMagic(buf)) return null;
 
   const trailerOffset = buf.length - 32;
   const offsetIntSize = buf[trailerOffset + 6]!;
@@ -298,7 +327,7 @@ export function parseBinaryPlistBundleId(buf: Buffer): string | null {
     || numObjects <= 0
     || topObject >= numObjects
     || offsetTableOffset < 8
-    || offsetTableOffset + numObjects * offsetIntSize > trailerOffset
+    || offsetTableOffset + numObjects * offsetIntSize !== trailerOffset
   ) {
     return null;
   }
@@ -335,6 +364,7 @@ export function parseBinaryPlistBundleId(buf: Buffer): string | null {
     if (!header) return null;
     if (type === 0x5) {
       if (header.dataStart + header.count > offsetTableOffset) return null;
+      if (!isStrictSevenBitAscii(buf, header.dataStart, header.count)) return null;
       return buf.subarray(header.dataStart, header.dataStart + header.count).toString("latin1");
     }
     const byteLen = header.count * 2;
@@ -363,7 +393,8 @@ export function parseBinaryPlistBundleId(buf: Buffer): string | null {
     let ok = false;
 
     if (hi === 0x0) {
-      ok = lo === 0x0 || lo === 0x8 || lo === 0x9 || lo === 0xf;
+      // Fill byte (0x0F) is NOT a valid reachable object value
+      ok = lo === 0x0 || lo === 0x8 || lo === 0x9;
     } else if (hi === 0x1) {
       if (lo <= 4) {
         const byteLen = 1 << lo;
@@ -376,9 +407,16 @@ export function parseBinaryPlistBundleId(buf: Buffer): string | null {
       }
     } else if (hi === 0x3) {
       ok = lo === 3 && pos + 9 <= offsetTableOffset;
-    } else if (hi === 0x4 || hi === 0x5) {
+    } else if (hi === 0x4) {
       const header = readCountAndStart(pos);
       ok = Boolean(header && header.dataStart + header.count <= offsetTableOffset);
+    } else if (hi === 0x5) {
+      const header = readCountAndStart(pos);
+      ok = Boolean(
+        header
+        && header.dataStart + header.count <= offsetTableOffset
+        && isStrictSevenBitAscii(buf, header.dataStart, header.count),
+      );
     } else if (hi === 0x6) {
       const header = readCountAndStart(pos);
       ok = Boolean(header && header.dataStart + header.count * 2 <= offsetTableOffset);
@@ -446,7 +484,7 @@ export function parseBinaryPlistBundleId(buf: Buffer): string | null {
       const valRef = readUIntBEBounded(buf, keysEnd + i * objectRefSize, objectRefSize);
       if (valRef === null) return null;
       const val = readStringObject(valRef)?.trim() ?? "";
-      if (!val || /[\s\x00-\x1f\x7f]/.test(val)) return null;
+      if (!isValidAppleBundleId(val)) return null;
       foundBundleId = val;
     }
   }
@@ -526,7 +564,7 @@ export function parseXmlPlistBundleId(buf: Buffer): string | null {
 
   type OpenTag = { name: string; selfClosing: boolean };
 
-  const readOpenTag = (): OpenTag | null => {
+  const readOpenTag = (allowVersionAttr = false): OpenTag | null => {
     if (pos >= len || text[pos] !== "<") return null;
     if (text[pos + 1] === "/" || text[pos + 1] === "!" || text[pos + 1] === "?") return null;
     const gt = text.indexOf(">", pos + 1);
@@ -537,8 +575,44 @@ export function parseXmlPlistBundleId(buf: Buffer): string | null {
     const trimmed = (selfClosing ? inside.slice(0, -1) : inside).trim();
     const match = trimmed.match(/^([A-Za-z][A-Za-z0-9_-]*)(?:\s+([\s\S]*))?$/);
     if (!match) return null;
+    const name = match[1]!;
+    const attrs = match[2]?.trim() ?? "";
+    if (attrs) {
+      if (!allowVersionAttr || name !== "plist") return null;
+      if (!/^version\s*=\s*(?:"1\.0"|'1\.0')$/.test(attrs)) return null;
+    }
     pos = gt + 1;
-    return { name: match[1]!, selfClosing };
+    return { name, selfClosing };
+  };
+
+  const isValidIsoDate = (raw: string): boolean => {
+    const m = raw.match(/^\s*(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})Z\s*$/);
+    if (!m) return false;
+    const year = Number(m[1]);
+    const month = Number(m[2]);
+    const day = Number(m[3]);
+    const hour = Number(m[4]);
+    const minute = Number(m[5]);
+    const second = Number(m[6]);
+    if (month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || minute > 59 || second > 59) {
+      return false;
+    }
+    const d = new Date(Date.UTC(year, month - 1, day, hour, minute, second));
+    return (
+      d.getUTCFullYear() === year
+      && d.getUTCMonth() === month - 1
+      && d.getUTCDate() === day
+      && d.getUTCHours() === hour
+      && d.getUTCMinutes() === minute
+      && d.getUTCSeconds() === second
+    );
+  };
+
+  const isValidBase64Data = (raw: string): boolean => {
+    const compact = raw.replace(/\s+/g, "");
+    if (compact.length === 0) return true;
+    if (compact.length % 4 !== 0) return false;
+    return /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(compact);
   };
 
   const readCloseTag = (expectedName: string): boolean => {
@@ -635,10 +709,15 @@ export function parseXmlPlistBundleId(buf: Buffer): string | null {
         if (value === null || value.trim().length > 0) return null;
         return { kind: "other" };
       }
-      case "data":
+      case "data": {
+        const value = readLeafText("data", tag.selfClosing);
+        if (value === null || !isValidBase64Data(value)) return null;
+        return { kind: "other" };
+      }
       case "date": {
-        const value = readLeafText(tag.name, tag.selfClosing);
-        return value === null ? null : { kind: "other" };
+        const value = readLeafText("date", tag.selfClosing);
+        if (value === null || !isValidIsoDate(value)) return null;
+        return { kind: "other" };
       }
       default:
         return null;
@@ -646,7 +725,7 @@ export function parseXmlPlistBundleId(buf: Buffer): string | null {
   };
 
   if (!skipPrologue()) return null;
-  const plistTag = readOpenTag();
+  const plistTag = readOpenTag(true);
   if (!plistTag || plistTag.name !== "plist" || plistTag.selfClosing) return null;
   const root = parseValue(0);
   if (!root || root.kind !== "dict") return null;
@@ -658,7 +737,7 @@ export function parseXmlPlistBundleId(buf: Buffer): string | null {
   const bundleEntry = root.entries.get("CFBundleIdentifier");
   if (!bundleEntry || bundleEntry.kind !== "string") return null;
   const bundleId = bundleEntry.value.trim();
-  if (!bundleId || /[\s\x00-\x1f\x7f]/.test(bundleId)) return null;
+  if (!isValidAppleBundleId(bundleId)) return null;
   return bundleId;
 }
 
@@ -693,7 +772,7 @@ function readEnclosingAppBundleInfo(
     return { hasAppBundle: true, appBundle, plistPresent: false, bundleId: null };
   }
   const buf = Buffer.isBuffer(raw) ? raw : Buffer.from(raw, "utf8");
-  if (buf.length >= 8 && buf.subarray(0, 8).toString("ascii") === "bplist00") {
+  if (hasBinaryPlistMagic(buf)) {
     return {
       hasAppBundle: true,
       appBundle,

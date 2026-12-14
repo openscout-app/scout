@@ -2134,4 +2134,119 @@ describe("two-mode normal-Chrome profile architecture & macOS com.google.Chrome 
     });
     expect(overrideOnVerifiedPersonal.chromeBin).toBe(renamedBin);
   });
+
+  test("Round 6 B6.1 & B6.2: rejects malformed XML attributes/dates/data/bundleIds and invalid bplist00 header/fill/ASCII/trailer-gap bytes", () => {
+    // B6.1a: malformed attribute on non-plist tag (<dict broken=>)
+    expect(
+      parseXmlPlistBundleId(
+        Buffer.from('<?xml version="1.0"?><plist version="1.0"><dict broken=><key>CFBundleIdentifier</key><string>org.chromium.Chromium</string></dict></plist>'),
+      ),
+    ).toBeNull();
+
+    // B6.1b: invalid <date> value
+    expect(
+      parseXmlPlistBundleId(
+        Buffer.from('<?xml version="1.0"?><plist version="1.0"><dict><key>CFBundleIdentifier</key><string>org.chromium.Chromium</string><key>D</key><date>wrong</date></dict></plist>'),
+      ),
+    ).toBeNull();
+    expect(
+      parseXmlPlistBundleId(
+        Buffer.from('<?xml version="1.0"?><plist version="1.0"><dict><key>CFBundleIdentifier</key><string>org.chromium.Chromium</string><key>D</key><date>2026-02-30T00:00:00Z</date></dict></plist>'),
+      ),
+    ).toBeNull();
+
+    // B6.1c: invalid <data> base64 value
+    expect(
+      parseXmlPlistBundleId(
+        Buffer.from('<?xml version="1.0"?><plist version="1.0"><dict><key>CFBundleIdentifier</key><string>org.chromium.Chromium</string><key>Raw</key><data>not!base64</data></dict></plist>'),
+      ),
+    ).toBeNull();
+
+    // B6.1d: non-Apple bundle ID grammar ("???")
+    expect(
+      parseXmlPlistBundleId(
+        Buffer.from('<?xml version="1.0"?><plist version="1.0"><dict><key>CFBundleIdentifier</key><string>???</string></dict></plist>'),
+      ),
+    ).toBeNull();
+
+    // Helper for building clean bplist00 fixtures to mutate
+    function buildBinaryPlist(objects: Buffer[], extraGapBeforeTrailer: Buffer = Buffer.alloc(0)): Buffer {
+      const header = Buffer.from("bplist00", "ascii");
+      const offsets: number[] = [];
+      let cursor = header.length;
+      for (const obj of objects) {
+        offsets.push(cursor);
+        cursor += obj.length;
+      }
+      const offsetTableOffset = cursor;
+      const offsetTable = Buffer.from(offsets);
+      const trailer = Buffer.alloc(32);
+      trailer[6] = 1;
+      trailer[7] = 1;
+      trailer.writeBigUInt64BE(BigInt(objects.length), 8);
+      trailer.writeBigUInt64BE(0n, 16);
+      trailer.writeBigUInt64BE(BigInt(offsetTableOffset), 24);
+      return Buffer.concat([header, ...objects, offsetTable, extraGapBeforeTrailer, trailer]);
+    }
+    const encodeAscii = (raw: Buffer): Buffer =>
+      raw.length < 15
+        ? Buffer.concat([Buffer.from([0x50 | raw.length]), raw])
+        : Buffer.concat([Buffer.from([0x5f, 0x10, raw.length]), raw]);
+
+    const validBase = buildBinaryPlist([
+      Buffer.from([0xd1, 1, 2]),
+      encodeAscii(Buffer.from("CFBundleIdentifier", "ascii")),
+      encodeAscii(Buffer.from("org.chromium.Chromium", "ascii")),
+    ]);
+    expect(parseBinaryPlistBundleId(validBase)).toBe("org.chromium.Chromium");
+
+    // B6.2a: header byte 0xE2 ('b' | 0x80) MUST be rejected (no 7-bit ascii masking!)
+    const badHeader = Buffer.from(validBase);
+    badHeader[0] = 0xe2;
+    expect(parseBinaryPlistBundleId(badHeader)).toBeNull();
+    expect(
+      classifyMacOsAppBundle("/Applications/Chromium.app/Contents/MacOS/Chromium", "darwin", {
+        readFileSync: () => badHeader,
+      }).state,
+    ).toBe("unknown");
+
+    // B6.2b: fill byte marker 0x0F as a reachable object value MUST be rejected
+    const withFillMarker = buildBinaryPlist([
+      Buffer.from([0xd2, 1, 3, 2, 4]),
+      encodeAscii(Buffer.from("CFBundleIdentifier", "ascii")),
+      encodeAscii(Buffer.from("org.chromium.Chromium", "ascii")),
+      encodeAscii(Buffer.from("Pad", "ascii")),
+      Buffer.from([0x0f]),
+    ]);
+    expect(parseBinaryPlistBundleId(withFillMarker)).toBeNull();
+
+    // B6.2c: ASCII string marker 0x5* containing byte 0xFF (>= 0x80) MUST be rejected
+    const withHighBitAscii = buildBinaryPlist([
+      Buffer.from([0xd2, 1, 3, 2, 4]),
+      encodeAscii(Buffer.from("CFBundleIdentifier", "ascii")),
+      encodeAscii(Buffer.from("org.chromium.Chromium", "ascii")),
+      encodeAscii(Buffer.from("Note", "ascii")),
+      encodeAscii(Buffer.from([0x41, 0xff])),
+    ]);
+    expect(parseBinaryPlistBundleId(withHighBitAscii)).toBeNull();
+
+    // B6.2d: extra 0xFF gap byte between offset table and 32-byte trailer MUST be rejected
+    const withTrailingGap = buildBinaryPlist(
+      [
+        Buffer.from([0xd1, 1, 2]),
+        encodeAscii(Buffer.from("CFBundleIdentifier", "ascii")),
+        encodeAscii(Buffer.from("org.chromium.Chromium", "ascii")),
+      ],
+      Buffer.from([0xff]),
+    );
+    expect(parseBinaryPlistBundleId(withTrailingGap)).toBeNull();
+
+    // B6.2e: invalid bundle ID grammar ("???") in binary plist MUST be rejected
+    const withInvalidBundleId = buildBinaryPlist([
+      Buffer.from([0xd1, 1, 2]),
+      encodeAscii(Buffer.from("CFBundleIdentifier", "ascii")),
+      encodeAscii(Buffer.from("???", "ascii")),
+    ]);
+    expect(parseBinaryPlistBundleId(withInvalidBundleId)).toBeNull();
+  });
 });
