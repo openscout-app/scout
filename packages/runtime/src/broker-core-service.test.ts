@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 
 import type { ScoutBrokerProjectionStatus, ScoutBrokerStorageStatus } from "./broker-api.js";
 import { createBrokerCoreService } from "./broker-core-service.js";
+import type { ConversationDefinition } from "@openscout/protocol";
 import { createRuntimeRegistrySnapshot, type RuntimeRegistrySnapshot } from "./registry.js";
 import type { ActivityItem } from "./sqlite-store.js";
 
@@ -20,6 +21,7 @@ function createReadOnlyBrokerCoreService(
   startupStatus?: { state: "restoring" | "ready"; mutationsAdmitted: boolean; historyReady?: boolean },
   runtimeCalls?: string[],
   storageStatus?: ScoutBrokerStorageStatus,
+  readConversation?: (id: string) => Promise<ConversationDefinition | undefined>,
 ) {
   return createBrokerCoreService({
     baseUrl: "http://broker.test",
@@ -95,9 +97,29 @@ function createReadOnlyBrokerCoreService(
     ...(storageStatus
       ? { readStorageStatus: () => storageStatus }
       : {}),
+    ...(readConversation ? { readConversation } : {}),
     executeCommand: async () => ({ ok: true }),
   });
 }
+
+test("conversation lookup by id finds conversations only the durable store holds", async () => {
+  const live: ConversationDefinition = {
+    id: "chn-live", kind: "channel", title: "live", visibility: "workspace",
+    shareMode: "local", authorityNodeId: "node-1", participantIds: ["operator"],
+  };
+  const stored: ConversationDefinition = { ...live, id: "chn-stored", title: "stored" };
+  const snapshot = createRuntimeRegistrySnapshot({ conversations: { [live.id]: live } });
+  const durable = new Map([[stored.id, stored]]);
+  const service = createReadOnlyBrokerCoreService(
+    snapshot, undefined, undefined, undefined, undefined,
+    async (id) => (Object.hasOwn(snapshot.conversations, id) ? snapshot.conversations[id] : undefined) ?? durable.get(id),
+  );
+
+  expect(await service.readConversationById!("chn-live")).toEqual(live);
+  expect(await service.readConversationById!("chn-stored")).toEqual(stored);
+  expect(await service.readConversationById!("chn-unknown")).toBeNull();
+  expect(await service.readConversationById!("constructor")).toBeNull();
+});
 
 describe("createBrokerCoreService", () => {
   test("serves only current locally authoritative agents without cloning the full registry", async () => {

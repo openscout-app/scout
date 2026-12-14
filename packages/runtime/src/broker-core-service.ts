@@ -10,6 +10,7 @@ import type {
   AgentBrokerFeedSeverity,
   AgentDefinition,
   CollaborationRecord,
+  ConversationDefinition,
   ConversationProjectionSnapshot,
   ControlCommand,
   DeliveryAttempt,
@@ -142,6 +143,12 @@ export type BrokerCoreServiceDeps = {
   budget?: ActiveScoutBrokerService["budget"];
   readHome?: () => Promise<unknown>;
   readMeshNodeState?: (query?: import("./mesh-node-state.js").MeshNodeStateQuery) => Promise<unknown> | unknown;
+  /**
+   * One conversation by id from the runtime registry or the durable store.
+   * The registry is rebuilt from the journal and misses older conversations.
+   * Without it, lookups read the registry only.
+   */
+  readConversation?: (id: string) => Promise<ConversationDefinition | undefined>;
   readCapabilities?: (
     query?: ScoutBrokerCapabilitiesQuery,
   ) => Promise<ScoutCapabilityMatrixSnapshot>;
@@ -930,6 +937,7 @@ export function createBrokerCoreService(
       };
     },
     readConversationById: async (id) => {
+      if (deps.readConversation) return (await deps.readConversation(id)) ?? null;
       const conversations = deps.runtime.peek().conversations;
       return Object.hasOwn(conversations, id) ? conversations[id]! : null;
     },

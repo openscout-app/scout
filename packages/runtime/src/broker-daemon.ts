@@ -808,7 +808,8 @@ const readDurableMessage = async (id: string): Promise<MessageRecord | undefined
  * journal, which no longer holds older conversations; SQLite does. One row
  * read, never the full snapshot.
  */
-const readDurableConversation = async (id: string): Promise<ConversationDefinition | undefined> => runtime.conversation(id)
+const readDurableConversation = async (id: string): Promise<ConversationDefinition | undefined> =>
+  (Object.hasOwn(runtime.peek().conversations, id) ? runtime.conversation(id) : undefined)
   ?? sharedControlPlaneStore?.get().getConversation(id) ?? undefined;
 let observedSessionReducer: ObservedSessionReducer | null = null;
 let unsubscribeObservedSessionReducer: (() => void) | null = null;
@@ -4744,6 +4745,7 @@ const brokerService = createBrokerCoreService({
   readStorageStatus: () => ({ journal: journal.writeStatus() }),
   budget: query => projection.budget(query),
   readHome: () => homeService.read(),
+  readConversation: readDurableConversation,
   // Observe-tier twin of the home feed: bounded, scoped to agents homed here,
   // and readable by a signed peer where /v1/home never is (mesh trust cone §4).
   readMeshNodeState: (query) => readMeshNodeState({
