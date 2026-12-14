@@ -1184,6 +1184,7 @@ export async function waitForSpineFlight(
   let trackedGeneration = 0;
   let hasObservedGeneration = false;
   let observedGenerationFloor = 0;
+  const supersededFlightIds = new Set<string>();
   let hasTrackedFlight = false;
   let spineObserved = false;
   let handedOffFromFlightId: string | undefined;
@@ -1370,6 +1371,9 @@ export async function waitForSpineFlight(
     candidateGeneration: number,
     explicitlySuperseded = false,
   ): boolean => {
+    if (!exactFlight && supersededFlightIds.has(candidate.id)) {
+      return false;
+    }
     if (hasObservedGeneration && candidateGeneration < observedGenerationFloor) {
       return false;
     }
@@ -1386,9 +1390,13 @@ export async function waitForSpineFlight(
       return true;
     }
     // Equal generation: allow handoff when the current flight was explicitly
-    // superseded (either on the incoming event or already recorded on lastFlight),
-    // or when both flights have unset default generation 0.
-    if (explicitlySuperseded || (lastFlight && supersededReplacementFlightId(lastFlight) !== null)) {
+    // superseded (either on the incoming event, recorded in supersededFlightIds,
+    // or already recorded on lastFlight), or when both flights have unset default generation 0.
+    if (
+      explicitlySuperseded
+      || (currentFlightId && supersededFlightIds.has(currentFlightId))
+      || (lastFlight && supersededReplacementFlightId(lastFlight) !== null)
+    ) {
       return true;
     }
     return trackedGeneration === 0;
@@ -1469,13 +1477,19 @@ export async function waitForSpineFlight(
   const findLatestInvocationFlight = async (
     invId: string,
     signal: AbortSignal,
-  ): Promise<{ flight: ScoutFlightRecord | null; generation: number; meta: { seq: number | null; store: string | null } }> => {
+  ): Promise<{
+    flight: ScoutFlightRecord | null;
+    generation: number;
+    sawSuperseded: boolean;
+    meta: { seq: number | null; store: string | null };
+  }> => {
     const page = await client.list<Record<string, unknown>>(
       "flight",
       { filter: { invocationId: invId }, limit: 20 },
       { signal },
     );
     spineObserved = true;
+    let sawSuperseded = false;
     const ranked: Array<{
       flight: ScoutFlightRecord;
       generation: number;
@@ -1490,7 +1504,15 @@ export async function waitForSpineFlight(
       if (!candidate || candidate.invocationId !== invId) continue;
       const generation = readRawFlightGeneration(raw);
       recordObservedGeneration(generation);
-      if (supersededReplacementFlightId(candidate)) continue;
+      if (supersededReplacementFlightId(candidate) !== null) {
+        supersededFlightIds.add(candidate.id);
+        sawSuperseded = true;
+        continue;
+      }
+      if (supersededFlightIds.has(candidate.id)) {
+        sawSuperseded = true;
+        continue;
+      }
       const timestamp =
         typeof candidate.completedAt === "number" && Number.isFinite(candidate.completedAt)
           ? candidate.completedAt
@@ -1514,37 +1536,76 @@ export async function waitForSpineFlight(
         if (right.timestamp !== left.timestamp) return right.timestamp - left.timestamp;
         return left.index - right.index;
       });
-      return { flight: ranked[0]!.flight, generation: ranked[0]!.generation, meta: page.meta };
+      return {
+        flight: ranked[0]!.flight,
+        generation: ranked[0]!.generation,
+        sawSuperseded,
+        meta: page.meta,
+      };
     }
-    if (page.items.length > 0 && isPlainRecord(page.items[0])) {
-      const fallbackCandidate = normalizeFlightRecord(page.items[0]);
-      if (fallbackCandidate && fallbackCandidate.invocationId === invId) {
-        return {
-          flight: fallbackCandidate,
-          generation: readRawFlightGeneration(page.items[0]),
-          meta: page.meta,
-        };
-      }
-    }
-    return { flight: null, generation: 0, meta: page.meta };
+    return {
+      flight: null,
+      generation: Math.max(observedGenerationFloor, trackedGeneration),
+      sawSuperseded,
+      meta: page.meta,
+    };
   };
 
   const reconcileInvocationFlight = async (
     candidate: ScoutFlightRecord,
     candidateGeneration: number,
     signal: AbortSignal,
+    alreadyFromList = false,
   ): Promise<{ flight: ScoutFlightRecord | null; generation: number; meta?: { seq: number | null; store: string | null } }> => {
     const invId = trackedInvocationId || candidate.invocationId;
+    const candidateSuperseded = !exactFlight && supersededReplacementFlightId(candidate) !== null;
+    if (candidateSuperseded) {
+      supersededFlightIds.add(candidate.id);
+    }
+
+    const belowFloor =
+      (hasObservedGeneration && candidateGeneration < observedGenerationFloor)
+      || (hasTrackedFlight && candidateGeneration < trackedGeneration);
+
+    if (candidateSuperseded) {
+      if (!belowFloor && (!hasTrackedFlight || candidate.id === currentFlightId || candidateGeneration > trackedGeneration)) {
+        recordObservedGeneration(candidateGeneration);
+        if (candidate.id === currentFlightId) {
+          lastFlight = candidate;
+        }
+      }
+      if (alreadyFromList || !invId) {
+        return { flight: null, generation: Math.max(observedGenerationFloor, trackedGeneration) };
+      }
+      const listed = await findLatestInvocationFlight(invId, signal);
+      const currentFloor = Math.max(observedGenerationFloor, trackedGeneration);
+      if (
+        listed.flight
+        && listed.flight.id !== candidate.id
+        && listed.flight.invocationId === invId
+        && !supersededFlightIds.has(listed.flight.id)
+        && listed.generation >= currentFloor
+        && canAdoptReplacementFlight(listed.flight, listed.generation, true)
+      ) {
+        return { flight: listed.flight, generation: listed.generation, meta: listed.meta };
+      }
+      return { flight: null, generation: currentFloor, meta: listed.meta };
+    }
+
     if (!canAdoptReplacementFlight(candidate, candidateGeneration)) {
-      if (!exactFlight && invId) {
+      if (!exactFlight && !alreadyFromList && invId) {
         const listed = await findLatestInvocationFlight(invId, signal);
         const currentFloor = Math.max(observedGenerationFloor, trackedGeneration);
         if (
           listed.flight
           && listed.flight.invocationId === invId
-          && !supersededReplacementFlightId(listed.flight)
+          && !supersededFlightIds.has(listed.flight.id)
           && listed.generation >= currentFloor
-          && canAdoptReplacementFlight(listed.flight, listed.generation)
+          && canAdoptReplacementFlight(
+            listed.flight,
+            listed.generation,
+            Boolean(currentFlightId && supersededFlightIds.has(currentFlightId)),
+          )
         ) {
           return { flight: listed.flight, generation: listed.generation, meta: listed.meta };
         }
@@ -1552,74 +1613,41 @@ export async function waitForSpineFlight(
       }
       return { flight: null, generation: Math.max(observedGenerationFloor, trackedGeneration) };
     }
-    recordObservedGeneration(candidateGeneration);
-    if (exactFlight) return { flight: candidate, generation: candidateGeneration };
 
-    const replacementId = supersededReplacementFlightId(candidate);
-    if (replacementId) {
-      if (!invId) return { flight: null, generation: candidateGeneration };
-      try {
-        const got = await client.get<Record<string, unknown>>("flight", replacementId, { signal });
-        spineObserved = true;
-        const parsedRep = parseSpineFlightOrThrow(got.record, `GET /v1/flight/${replacementId}`, got.meta);
-        if (parsedRep.flight.id === replacementId && parsedRep.flight.invocationId === invId) {
-          recordObservedGeneration(parsedRep.generation);
-          const currentFloor = Math.max(observedGenerationFloor, trackedGeneration, candidateGeneration);
-          if (
-            !supersededReplacementFlightId(parsedRep.flight)
-            && parsedRep.generation >= currentFloor
-            && (parsedRep.flight.id === candidate.id || canAdoptReplacementFlight(parsedRep.flight, parsedRep.generation, true))
-          ) {
-            return { flight: parsedRep.flight, generation: parsedRep.generation, meta: got.meta };
-          }
-        }
-      } catch (error) {
-        if (!(error instanceof SpineError && error.status === 404 && !isSpineRouteNotFoundError(error))) {
-          throw error;
-        }
-        spineObserved = true;
+    recordObservedGeneration(candidateGeneration);
+    if (exactFlight || alreadyFromList || !invId) {
+      const currentFloor = Math.max(observedGenerationFloor, trackedGeneration);
+      if (candidateGeneration < currentFloor || (!exactFlight && supersededFlightIds.has(candidate.id))) {
+        return { flight: null, generation: currentFloor };
       }
-      const listed = await findLatestInvocationFlight(invId, signal);
-      const currentFloor = Math.max(observedGenerationFloor, trackedGeneration, candidateGeneration);
-      if (
-        listed.flight
-        && listed.flight.id !== candidate.id
-        && listed.flight.invocationId === invId
-        && !supersededReplacementFlightId(listed.flight)
-        && listed.generation >= currentFloor
-        && canAdoptReplacementFlight(listed.flight, listed.generation, true)
-      ) {
-        return { flight: listed.flight, generation: listed.generation, meta: listed.meta };
-      }
-      if (candidate.id === currentFlightId) {
-        lastFlight = candidate;
-      }
+      return { flight: candidate, generation: candidateGeneration };
+    }
+
+    // For non-exact waits with a known invocationId, reconcile via the single
+    // authoritative indexed `list("flight", { invocationId })` lookup so newer
+    // peers and GET-to-list supersessions are always honored before settling.
+    const listed = await findLatestInvocationFlight(invId, signal);
+    const currentFloor = Math.max(observedGenerationFloor, trackedGeneration, candidateGeneration);
+    if (
+      listed.flight
+      && listed.flight.invocationId === invId
+      && !supersededFlightIds.has(listed.flight.id)
+      && listed.generation >= currentFloor
+      && (
+        listed.flight.id === candidate.id
+        || canAdoptReplacementFlight(
+          listed.flight,
+          listed.generation,
+          Boolean(currentFlightId && supersededFlightIds.has(currentFlightId)),
+        )
+      )
+    ) {
+      return { flight: listed.flight, generation: listed.generation, meta: listed.meta };
+    }
+    if (supersededFlightIds.has(candidate.id) || candidateGeneration < currentFloor) {
       return { flight: null, generation: currentFloor, meta: listed.meta };
     }
-
-    // For non-exact waits with a known invocationId, reconcile both non-terminal
-    // AND terminal candidates via indexed `list("flight", { invocationId })` so an
-    // already-committed newer peer handoff flight (e.g. gen 2 completed or running
-    // while gen 1 is terminal) is discovered before firing callbacks or settling.
-    if (invId) {
-      const listed = await findLatestInvocationFlight(invId, signal);
-      const currentFloor = Math.max(observedGenerationFloor, trackedGeneration, candidateGeneration);
-      if (
-        listed.flight
-        && listed.flight.invocationId === invId
-        && !supersededReplacementFlightId(listed.flight)
-        && listed.generation >= currentFloor
-        && (listed.flight.id === candidate.id || canAdoptReplacementFlight(listed.flight, listed.generation))
-      ) {
-        return { flight: listed.flight, generation: listed.generation, meta: listed.meta };
-      }
-      if (candidateGeneration < currentFloor) {
-        return { flight: null, generation: currentFloor, meta: listed.meta };
-      }
-      return { flight: candidate, generation: candidateGeneration, meta: listed.meta };
-    }
-
-    return { flight: candidate, generation: candidateGeneration };
+    return { flight: candidate, generation: candidateGeneration, meta: listed.meta };
   };
 
   const explicitPollIntervalMs =
@@ -1640,6 +1668,7 @@ export async function waitForSpineFlight(
     // 1. Point GET for the current flight (or invocation list when started with inv-...).
     let fetchedFlight: ScoutFlightRecord | null = null;
     let fetchedGeneration = 0;
+    let fetchedFromList = false;
     let pointMeta: { seq: number | null; store: string | null } = { seq: null, store: null };
 
     try {
@@ -1649,8 +1678,9 @@ export async function waitForSpineFlight(
         );
         fetchedFlight = listed.flight;
         fetchedGeneration = listed.generation;
+        fetchedFromList = true;
         pointMeta = listed.meta;
-        if (!fetchedFlight) {
+        if (!fetchedFlight && !listed.sawSuperseded) {
           throw makeUnavailableError();
         }
       } else {
@@ -1699,11 +1729,12 @@ export async function waitForSpineFlight(
           const listed = await runWithBudget((signal) =>
             findLatestInvocationFlight(trackedInvocationId!, signal),
           );
+          fetchedFromList = true;
+          pointMeta = listed.meta;
           if (listed.flight && canAdoptReplacementFlight(listed.flight, listed.generation)) {
             fetchedFlight = listed.flight;
             fetchedGeneration = listed.generation;
-            pointMeta = listed.meta;
-          } else {
+          } else if (!listed.sawSuperseded) {
             throw makeUnavailableError();
           }
         } else {
@@ -1722,7 +1753,9 @@ export async function waitForSpineFlight(
     }
 
     const reconciled = fetchedFlight
-      ? await runWithBudget((signal) => reconcileInvocationFlight(fetchedFlight!, fetchedGeneration, signal))
+      ? await runWithBudget((signal) =>
+        reconcileInvocationFlight(fetchedFlight!, fetchedGeneration, signal, fetchedFromList),
+      )
       : { flight: null, generation: 0 };
     if (reconciled.meta && reconciled.meta.seq !== null) {
       pointMeta = reconciled.meta;
@@ -1811,6 +1844,9 @@ export async function waitForSpineFlight(
                   if (deadline !== null && Date.now() > deadline) throw makeTimeoutError();
                   return settled;
                 }
+                continue;
+              }
+              if (listed.sawSuperseded) {
                 continue;
               }
             }

@@ -3960,4 +3960,261 @@ describe("Wave 2c CLI & MCP Spine cutover", () => {
       }
     }
   });
+
+  test("R11-B1 regression: superseded flight reconciles via invocation list to newest peer instead of short-circuiting on stale replacement GET", async () => {
+    isolateOpenScoutEnv();
+
+    for (const mode of ["primary", "shadow"] as const) {
+      for (const useStream of [true, false]) {
+        const prefix = mode === "primary" ? "/v1" : "/spine/v1";
+        const nodeId = `node_r11b1_${mode}_${useStream ? "sse" : "poll"}`;
+        const live = startLiveSpineServer({ nodeId, mountMode: mode });
+        live.kernel.writer.commitBatch([
+          {
+            op: "flight.put",
+            idem: `r11b1:${mode}:${useStream}:local`,
+            record: {
+              id: "flight-local",
+              invocationId: "inv-task",
+              generation: 1,
+              requesterId: "operator",
+              targetActorId: "agent-local",
+              targetAgentId: "agent-local",
+              state: "running",
+              startedAt: 1_710_000_000_100,
+              metadata: {
+                supersededByFlightId: "flight-mid",
+              },
+            },
+          },
+          {
+            op: "flight.put",
+            idem: `r11b1:${mode}:${useStream}:mid`,
+            record: {
+              id: "flight-mid",
+              invocationId: "inv-task",
+              generation: 2,
+              requesterId: "operator",
+              targetActorId: "agent-mid",
+              targetAgentId: "agent-mid",
+              state: "completed",
+              output: "STALE",
+              completedAt: 1_710_000_000_200,
+            },
+          },
+          {
+            op: "flight.put",
+            idem: `r11b1:${mode}:${useStream}:home`,
+            record: {
+              id: "flight-home",
+              invocationId: "inv-task",
+              generation: 3,
+              requesterId: "operator",
+              targetActorId: "agent-home",
+              targetAgentId: "agent-home",
+              state: "completed",
+              output: "DONE3",
+              completedAt: 1_710_000_000_300,
+            },
+          },
+        ]);
+
+        process.env.OPENSCOUT_SPINE_MODE = mode;
+
+        // Non-exact flight-ID wait MUST resolve flight-home (DONE3), never leaking STALE!
+        live.seenPaths.length = 0;
+        const updates: string[] = [];
+        const handoffs: string[] = [];
+        const res = await waitForScoutFlight(live.baseUrl, "flight-local", {
+          useStream,
+          timeoutSeconds: 2,
+          pollIntervalMs: 20,
+          onHandoff: (ev) => handoffs.push(`${ev.fromFlightId}->${ev.toFlightId}`),
+          onUpdate: (f) => updates.push(`${f.id}:${f.output ?? ""}`),
+        });
+        expect(res.id).toBe("flight-home");
+        expect(res.output).toBe("DONE3");
+        expect(handoffs).toEqual(["flight-local->flight-home"]);
+        expect(updates.some((u) => u.includes("STALE"))).toBe(false);
+        expect(live.seenPaths.filter((p) => p.startsWith(`GET ${prefix}/flight?`)).length).toBe(1);
+        expect(live.seenPaths.some((p) => p.includes("/changes/stream") || p.includes("/v1/snapshot"))).toBe(false);
+
+        // Invocation-ID control agrees on DONE3 with exactly list === 1!
+        live.seenPaths.length = 0;
+        const invRes = await waitForScoutFlight(live.baseUrl, "inv-task", {
+          useStream,
+          timeoutSeconds: 2,
+          pollIntervalMs: 20,
+        });
+        expect(invRes.id).toBe("flight-home");
+        expect(invRes.output).toBe("DONE3");
+        expect(live.seenPaths.filter((p) => p.startsWith(`GET ${prefix}/flight?`)).length).toBe(1);
+        expect(live.seenPaths.some((p) => p.includes("/changes/stream") || p.includes("/v1/snapshot"))).toBe(false);
+      }
+    }
+  });
+
+  test("R11-B2 regression: GET-to-list equal-generation supersession race never resurrects stale pre-list GET candidate", async () => {
+    isolateOpenScoutEnv();
+
+    for (const mode of ["primary", "shadow"] as const) {
+      for (const useStream of [true, false]) {
+        for (const overwriteState of ["running", "completed"] as const) {
+          const prefix = mode === "primary" ? "/v1" : "/spine/v1";
+          const nodeId = `node_r11b2_${mode}_${useStream ? "sse" : "poll"}_${overwriteState}`;
+          let overwroteBeforeList = false;
+          const timers: ReturnType<typeof setTimeout>[] = [];
+
+          const live = startLiveSpineServer({
+            nodeId,
+            mountMode: mode,
+            extraHandler: (_req, url) => {
+              if (
+                !overwroteBeforeList
+                && url.pathname === `${prefix}/flight`
+                && url.searchParams.get("invocationId") === "inv-task"
+              ) {
+                overwroteBeforeList = true;
+                // Overwrite flight-local at SAME gen 1 with supersededByFlightId=flight-home right before list executes!
+                live.kernel.writer.commit({
+                  op: "flight.put",
+                  idem: `r11b2:${mode}:${useStream}:${overwriteState}:superseded`,
+                  record: {
+                    id: "flight-local",
+                    invocationId: "inv-task",
+                    generation: 1,
+                    requesterId: "operator",
+                    targetActorId: "agent-local",
+                    targetAgentId: "agent-local",
+                    state: overwriteState,
+                    ...(overwriteState === "completed" ? { output: "STALE", completedAt: 1_710_000_000_150 } : { startedAt: 1_710_000_000_150 }),
+                    metadata: {
+                      supersededByFlightId: "flight-home",
+                    },
+                  },
+                });
+                timers.push(setTimeout(() => {
+                  live.kernel.writer.commit({
+                    op: "flight.put",
+                    idem: `r11b2:${mode}:${useStream}:${overwriteState}:home_done`,
+                    record: {
+                      id: "flight-home",
+                      invocationId: "inv-task",
+                      generation: 2,
+                      requesterId: "operator",
+                      targetActorId: "agent-home",
+                      targetAgentId: "agent-home",
+                      state: "completed",
+                      output: "DONE2",
+                      completedAt: 1_710_000_000_300,
+                    },
+                  });
+                }, 45));
+              }
+              return null;
+            },
+          });
+
+          // Initial state: flight-local gen 1 completed "STALE" (read by initial point GET!)
+          live.kernel.writer.commit({
+            op: "flight.put",
+            idem: `r11b2:${mode}:${useStream}:${overwriteState}:local_stale`,
+            record: {
+              id: "flight-local",
+              invocationId: "inv-task",
+              generation: 1,
+              requesterId: "operator",
+              targetActorId: "agent-local",
+              targetAgentId: "agent-local",
+              state: "completed",
+              output: "STALE",
+              completedAt: 1_710_000_000_100,
+            },
+          });
+
+          process.env.OPENSCOUT_SPINE_MODE = mode;
+          live.seenPaths.length = 0;
+
+          const updates: string[] = [];
+          const handoffs: string[] = [];
+          let result;
+          try {
+            result = await waitForScoutFlight(live.baseUrl, "flight-local", {
+              useStream,
+              timeoutSeconds: 2,
+              pollIntervalMs: 20,
+              onHandoff: (ev) => handoffs.push(`${ev.fromFlightId}->${ev.toFlightId}`),
+              onUpdate: (f) => updates.push(`${f.id}:${f.state}:${f.output ?? ""}`),
+            });
+          } finally {
+            for (const t of timers) clearTimeout(t);
+          }
+
+          expect(overwroteBeforeList).toBe(true);
+          expect(result.id).toBe("flight-home");
+          expect(result.state).toBe("completed");
+          expect(result.output).toBe("DONE2");
+          expect(handoffs).toEqual(["flight-local->flight-home"]);
+          expect(updates.some((u) => u.includes("STALE"))).toBe(false);
+          expect(live.seenPaths.some((p) => p.includes("/v1/snapshot"))).toBe(false);
+        }
+      }
+    }
+  });
+
+  test("R11-B3 regression: invocation-ID terminal wait issues exactly one list call (never a duplicate 2nd list)", async () => {
+    isolateOpenScoutEnv();
+
+    for (const mode of ["primary", "shadow"] as const) {
+      for (const useStream of [true, false]) {
+        const prefix = mode === "primary" ? "/v1" : "/spine/v1";
+        const nodeId = `node_r11b3_${mode}_${useStream ? "sse" : "poll"}`;
+        let listCalls = 0;
+
+        const live = startLiveSpineServer({
+          nodeId,
+          mountMode: mode,
+          extraHandler: (_req, url) => {
+            if (url.pathname === `${prefix}/flight` && url.searchParams.get("invocationId") === "inv-task") {
+              listCalls += 1;
+              if (listCalls >= 2) {
+                return jsonResponse({ error: "internal_error", message: "duplicate list not allowed" }, 500);
+              }
+            }
+            return null;
+          },
+        });
+
+        live.kernel.writer.commit({
+          op: "flight.put",
+          idem: `r11b3:${mode}:${useStream}:done`,
+          record: {
+            id: "flight-home",
+            invocationId: "inv-task",
+            generation: 2,
+            requesterId: "operator",
+            targetActorId: "agent-home",
+            targetAgentId: "agent-home",
+            state: "completed",
+            output: "DONE2",
+            completedAt: 1_710_000_000_200,
+          },
+        });
+
+        process.env.OPENSCOUT_SPINE_MODE = mode;
+        live.seenPaths.length = 0;
+
+        const res = await waitForScoutFlight(live.baseUrl, "inv-task", {
+          useStream,
+          timeoutSeconds: 2,
+          pollIntervalMs: 20,
+        });
+
+        expect(res.id).toBe("flight-home");
+        expect(res.output).toBe("DONE2");
+        expect(listCalls).toBe(1);
+        expect(live.seenPaths.some((p) => p.includes("/changes/stream") || p.includes("/v1/snapshot"))).toBe(false);
+      }
+    }
+  });
 });
