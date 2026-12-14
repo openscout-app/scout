@@ -1532,6 +1532,253 @@ describe("Spine Shadow Mirror & Real-History Replay CLI", () => {
         } finally {
           kernelStaleEmpty.close();
         }
+
+        // (p) Cross-version upgrade: pre-member-sync DB with conversation(participantIds) and 0 member rows
+        //     must (1) backfill missing members & prune stale members atomically during seedLegacyWatermark,
+        //     (2) honor subsequent participant read cursors while rejecting outsiders and removed participants,
+        //     (3) remain idempotent on retry, and (4) honor valid participant cursors even without seedLegacyWatermark.
+        const dirUpgrade = makeTempDir("scout-spine-r13-legacy-upgrade-");
+        const upgradeDbPath = join(dirUpgrade, "spine.sqlite");
+        const kernelPrePr = openSpineKernel({ dbPath: upgradeDbPath, nodeId: "node_alpha" });
+        try {
+          // Simulate pre-member-sync Spine state: conversation "c" has participantIds ["a", "b"] with 0 member rows,
+          // and conversation "c2" has participantIds ["x"] with valid cursor for "x" (readSeq 12) + stale member "removed".
+          kernelPrePr.writer.commitBatch([
+            {
+              op: "conversation.put",
+              idem: "legacy-pre-pr:conv:c",
+              record: {
+                id: "c",
+                kind: "direct",
+                title: "Legacy Direct",
+                visibility: "private",
+                shareMode: "local",
+                authorityNodeId: "node_alpha",
+                participantIds: ["a", "b"],
+                createdAt: 100,
+                updatedAt: 100,
+              },
+            },
+            {
+              op: "conversation.put",
+              idem: "legacy-pre-pr:conv:c2",
+              record: {
+                id: "c2",
+                kind: "direct",
+                title: "Legacy Stale Member",
+                visibility: "private",
+                shareMode: "local",
+                authorityNodeId: "node_alpha",
+                participantIds: ["x"],
+                createdAt: 100,
+                updatedAt: 100,
+              },
+            },
+            {
+              op: "member.put",
+              idem: "legacy-pre-pr:member:c2:x",
+              record: {
+                conversationId: "c2",
+                actorId: "x",
+                role: "member",
+                readSeq: 12,
+                lastReadMessageId: "m12",
+                lastReadAt: 500,
+                updatedAt: 500,
+              },
+            },
+            {
+              op: "member.put",
+              idem: "legacy-pre-pr:member:c2:removed",
+              record: {
+                conversationId: "c2",
+                actorId: "removed",
+                role: "member",
+                readSeq: 5,
+                lastReadMessageId: "m5",
+                lastReadAt: 400,
+                updatedAt: 400,
+              },
+            },
+          ]);
+          expect(kernelPrePr.reader.list("member", { conversationId: "c" }).items).toEqual([]);
+        } finally {
+          kernelPrePr.close();
+        }
+
+        const kernelUpgraded = openSpineKernel({ dbPath: upgradeDbPath, nodeId: "node_alpha" });
+        try {
+          const upgradedMirror = kernelUpgraded.createShadowMirror();
+          upgradedMirror.seedLegacyWatermark("journal:g", 1);
+          expect(kernelUpgraded.reader.getShadowWatermark("journal:g")).toBe(1);
+
+          // Missing participants for "c" are immediately backfilled; "c2" keeps "x" (readSeq 12) and prunes "removed".
+          expect(
+            kernelUpgraded.reader.list("member", { conversationId: "c" }).items.map((m) => m.actorId).sort(),
+          ).toEqual(["a", "b"]);
+          const c2Members = kernelUpgraded.reader.list("member", { conversationId: "c2" }).items;
+          expect(c2Members.map((m) => m.actorId)).toEqual(["x"]);
+          expect(c2Members[0]?.readSeq).toBe(12);
+          expect(c2Members[0]?.lastReadMessageId).toBe("m12");
+
+          // Subsequent cursor for participant "a" updates member("c", "a") to readSeq 7.
+          const cursorA: BrokerJournalEntry = {
+            kind: "conversation.read_cursor.upsert",
+            cursor: {
+              conversationId: "c",
+              actorId: "a",
+              readerNodeId: "node_alpha",
+              lastReadSeq: 7,
+              lastReadMessageId: "m7",
+              lastReadAt: 700,
+              updatedAt: 700,
+            },
+          };
+          const b1 = upgradedMirror.beginBatch({ idemPrefix: "journal:g", startEntryIndex: 1 });
+          const f1 = b1.appendFrame([cursorA]);
+          expect(f1.mirroredEntries).toBe(1);
+          expect(f1.ignoredEntries).toBe(0);
+          expect(f1.commandCount).toBe(1);
+          upgradedMirror.commitBatch(b1);
+          expect(kernelUpgraded.reader.getShadowWatermark("journal:g")).toBe(2);
+          const memberA = kernelUpgraded.reader.get("member", memberCompositeId("c", "a")).record;
+          expect(memberA).not.toBeNull();
+          expect(memberA?.readSeq).toBe(7);
+          expect(memberA?.role).toBe("member");
+
+          // Retry of cursorA at startEntryIndex 1 is an idempotent no-op.
+          const seqAfterCursorA = kernelUpgraded.reader.head().seq;
+          const b1Retry = upgradedMirror.beginBatch({ idemPrefix: "journal:g", startEntryIndex: 1 });
+          expect(b1Retry.appendFrame([cursorA]).commandCount).toBe(0);
+          upgradedMirror.commitBatch(b1Retry);
+          expect(kernelUpgraded.reader.head().seq).toBe(seqAfterCursorA);
+          expect(kernelUpgraded.reader.get("member", memberCompositeId("c", "a")).record?.readSeq).toBe(7);
+
+          // Outsider cursor is still ignored and never fabricates a member row.
+          const cursorOutsider: BrokerJournalEntry = {
+            kind: "conversation.read_cursor.upsert",
+            cursor: {
+              conversationId: "c",
+              actorId: "outsider",
+              readerNodeId: "node_alpha",
+              lastReadSeq: 9,
+              lastReadMessageId: "m9",
+              lastReadAt: 900,
+              updatedAt: 900,
+            },
+          };
+          const b2 = upgradedMirror.beginBatch({ idemPrefix: "journal:g", startEntryIndex: 2 });
+          const f2 = b2.appendFrame([cursorOutsider]);
+          expect(f2.mirroredEntries).toBe(0);
+          expect(f2.ignoredEntries).toBe(1);
+          expect(f2.commandCount).toBe(0);
+          upgradedMirror.commitBatch(b2);
+          expect(kernelUpgraded.reader.getShadowWatermark("journal:g")).toBe(3);
+          expect(kernelUpgraded.reader.get("member", memberCompositeId("c", "outsider")).record).toBeNull();
+
+          // Removing "a" via conversation.upsert(["b"]) + late cursor for "a" in the same batch deletes "a" and ignores late cursor.
+          const cursorALate: BrokerJournalEntry = {
+            kind: "conversation.read_cursor.upsert",
+            cursor: {
+              conversationId: "c",
+              actorId: "a",
+              readerNodeId: "node_alpha",
+              lastReadSeq: 11,
+              lastReadMessageId: "m11",
+              lastReadAt: 1100,
+              updatedAt: 1100,
+            },
+          };
+          const b3 = upgradedMirror.beginBatch({ idemPrefix: "journal:g", startEntryIndex: 3 });
+          b3.appendFrame([conv(["b"]), cursorALate]);
+          upgradedMirror.commitBatch(b3);
+          expect(kernelUpgraded.reader.getShadowWatermark("journal:g")).toBe(5);
+          expect(kernelUpgraded.reader.list("member", { conversationId: "c" }).items.map((m) => m.actorId)).toEqual(["b"]);
+          expect(kernelUpgraded.reader.get("member", memberCompositeId("c", "a")).record).toBeNull();
+        } finally {
+          kernelUpgraded.close();
+        }
+
+        // Un-backfilled legacy DB continuation (without seedLegacyWatermark): participant cursor materializes
+        // member("c", "a"), while outsider and stale non-participant cursors are rejected.
+        const dirUnbackfilled = makeTempDir("scout-spine-r13-unbackfilled-");
+        const kernelUnbackfilled = openSpineKernel({ dbPath: join(dirUnbackfilled, "spine.sqlite"), nodeId: "node_alpha" });
+        try {
+          kernelUnbackfilled.writer.commitBatch([
+            {
+              op: "conversation.put",
+              idem: "unbackfilled:conv:c",
+              record: {
+                id: "c",
+                kind: "direct",
+                title: "Unbackfilled Direct",
+                visibility: "private",
+                shareMode: "local",
+                authorityNodeId: "node_alpha",
+                participantIds: ["a", "b"],
+              },
+            },
+            {
+              op: "member.put",
+              idem: "unbackfilled:stale:removed",
+              record: {
+                conversationId: "c",
+                actorId: "stale_removed",
+                role: "member",
+                readSeq: 3,
+                lastReadMessageId: "m3",
+                lastReadAt: 300,
+                updatedAt: 300,
+              },
+            },
+          ]);
+          const liveMirror = kernelUnbackfilled.createShadowMirror();
+          expect(liveMirror.mirrorEntries([{
+            kind: "conversation.read_cursor.upsert",
+            cursor: {
+              conversationId: "c",
+              actorId: "a",
+              readerNodeId: "node_alpha",
+              lastReadSeq: 7,
+              lastReadMessageId: "m7",
+              lastReadAt: 700,
+              updatedAt: 700,
+            },
+          }])).toBe(1);
+          const materializedA = kernelUnbackfilled.reader.get("member", memberCompositeId("c", "a")).record;
+          expect(materializedA?.readSeq).toBe(7);
+          expect(materializedA?.role).toBe("member");
+
+          expect(liveMirror.mirrorEntries([{
+            kind: "conversation.read_cursor.upsert",
+            cursor: {
+              conversationId: "c",
+              actorId: "outsider",
+              readerNodeId: "node_alpha",
+              lastReadSeq: 8,
+              lastReadMessageId: "m8",
+              lastReadAt: 800,
+              updatedAt: 800,
+            },
+          }])).toBe(0);
+          expect(kernelUnbackfilled.reader.get("member", memberCompositeId("c", "outsider")).record).toBeNull();
+
+          expect(liveMirror.mirrorEntries([{
+            kind: "conversation.read_cursor.upsert",
+            cursor: {
+              conversationId: "c",
+              actorId: "stale_removed",
+              readerNodeId: "node_alpha",
+              lastReadSeq: 99,
+              lastReadMessageId: "m99",
+              lastReadAt: 9900,
+              updatedAt: 9900,
+            },
+          }])).toBe(0);
+          expect(kernelUnbackfilled.reader.get("member", memberCompositeId("c", "stale_removed")).record?.readSeq).toBe(3);
+        } finally {
+          kernelUnbackfilled.close();
+        }
       } finally {
         kernel.close();
       }

@@ -518,8 +518,8 @@ type SpineShadowBatchOverlay = {
   endpointOwnerById: Map<string, string | null>;
   /** Authoritative latest member record per (conversationId, actorId) (`null` = deleted tombstone). */
   membersByConversation: Map<string, Map<string, SpineMemberRecord | null>>;
-  /** Conversation IDs created or upserted in earlier uncommitted frames of this batch. */
-  existingConversations: Set<string>;
+  /** Authoritative latest conversation record per conversation id staged in this batch. */
+  conversationsById: Map<string, SpineConversationRecord>;
   /** Deterministic source entry keys already translated in this uncommitted batch. */
   seenSourceEntries: Set<string>;
 };
@@ -530,7 +530,7 @@ function createSpineShadowBatchOverlay(): SpineShadowBatchOverlay {
     deliveries: new Map(),
     endpointOwnerById: new Map(),
     membersByConversation: new Map(),
-    existingConversations: new Set(),
+    conversationsById: new Map(),
     seenSourceEntries: new Set(),
   };
 }
@@ -545,7 +545,7 @@ function cloneSpineShadowBatchOverlay(parent: SpineShadowBatchOverlay): SpineSha
     deliveries: new Map(parent.deliveries),
     endpointOwnerById: new Map(parent.endpointOwnerById),
     membersByConversation,
-    existingConversations: new Set(parent.existingConversations),
+    conversationsById: new Map(parent.conversationsById),
     seenSourceEntries: new Set(parent.seenSourceEntries),
   };
 }
@@ -716,7 +716,11 @@ export class SpineShadowMirror implements BrokerCommittedEntryPublisher {
   }
 
   /**
-   * Seeds an initial watermark for an upgraded pre-watermark `in_progress` checkpoint.
+   * Seeds an initial watermark for an upgraded pre-watermark checkpoint and atomically
+   * reconciles legacy conversation `participantIds` with `member` rows (backfilling
+   * missing participants and pruning stale non-participants while preserving existing
+   * read cursors for valid participants).
+   *
    * No-op if a watermark already exists for `idemPrefix` (never overwrites existing watermarks).
    */
   seedLegacyWatermark(idemPrefix: string, entryIndex: number): void {
@@ -727,7 +731,67 @@ export class SpineShadowMirror implements BrokerCommittedEntryPublisher {
     if (entryIndex === 0 || this.reader.getShadowWatermark(prefix) !== null) {
       return;
     }
-    const emptyCommands: readonly SpineCommand[] = [];
+    const baseSeq = this.reader.head().seq;
+    const reconcileCommands: SpineCommand[] = [];
+    let subIndex = 0;
+    let convCursor: string | null = null;
+    do {
+      const convPage = this.reader.list("conversation", {}, { before: convCursor, limit: 500 });
+      for (const rawConv of convPage.items) {
+        const conv = rawConv as SpineConversationRecord;
+        const expectedParticipants = new Set<string>();
+        if (Array.isArray(conv.participantIds)) {
+          for (const participantId of conv.participantIds) {
+            if (typeof participantId === "string" && participantId.trim().length > 0) {
+              expectedParticipants.add(participantId);
+            }
+          }
+        }
+        const currentMembers = new Set<string>();
+        let memberCursor: string | null = null;
+        do {
+          const memberPage = this.reader.list("member", { conversationId: conv.id }, { before: memberCursor, limit: 500 });
+          for (const rawMember of memberPage.items) {
+            const actorId = rawMember.actorId;
+            if (typeof actorId === "string" && actorId.length > 0) {
+              currentMembers.add(actorId);
+            }
+          }
+          memberCursor = memberPage.nextCursor;
+        } while (memberCursor);
+
+        const memberUpdatedAt = conv.updatedAt ?? conv.createdAt ?? 0;
+        const toAdd = [...expectedParticipants].filter((actorId) => !currentMembers.has(actorId)).sort();
+        const toDelete = [...currentMembers].filter((actorId) => !expectedParticipants.has(actorId)).sort();
+
+        for (const actorId of toAdd) {
+          const memberRecord: SpineMemberRecord = {
+            conversationId: conv.id,
+            actorId,
+            role: "member",
+            readSeq: 0,
+            lastReadMessageId: null,
+            lastReadAt: 0,
+            updatedAt: memberUpdatedAt,
+          };
+          reconcileCommands.push({
+            op: "member.put",
+            idem: makeDeterministicShadowIdem(prefix, 0, subIndex++, "legacy.member.sync", `${conv.id}:add:${actorId}`),
+            record: memberRecord,
+          });
+        }
+        for (const actorId of toDelete) {
+          reconcileCommands.push({
+            op: "member.del",
+            idem: makeDeterministicShadowIdem(prefix, 0, subIndex++, "legacy.member.sync", `${conv.id}:del:${actorId}`),
+            conversationId: conv.id,
+            actorId,
+          });
+        }
+      }
+      convCursor = convPage.nextCursor;
+    } while (convCursor);
+
     const watermark: Readonly<SpineShadowWatermark> = Object.freeze({
       idemPrefix: prefix,
       startEntryIndex: 0,
@@ -735,14 +799,21 @@ export class SpineShadowMirror implements BrokerCommittedEntryPublisher {
     });
     const seal = createShadowCommitSeal({
       writer: this.writer,
-      commands: emptyCommands,
+      commands: reconcileCommands,
       watermark,
+      expectedBaseSeq: baseSeq,
+      expectedBaseWatermark: 0,
       seedOnlyWhenAbsent: true,
     });
-    this.writer.commitBatch(emptyCommands, {
+    const results = this.writer.commitBatch(reconcileCommands, {
       shadowWatermark: watermark,
       shadowWatermarkSeal: seal,
     });
+    for (const res of results) {
+      if (res.seq > this.stats.lastSeq) {
+        this.stats.lastSeq = res.seq;
+      }
+    }
   }
 
   /**
@@ -978,12 +1049,14 @@ export class SpineShadowMirror implements BrokerCommittedEntryPublisher {
       readMember,
       setMember,
       listMemberActorIdsForConversation,
-      hasConversation: (conversationId: string): boolean => (
-        overlay.existingConversations.has(conversationId)
-        || this.reader.get("conversation", conversationId).record !== null
-      ),
-      markConversationExists: (conversationId: string): void => {
-        overlay.existingConversations.add(conversationId);
+      readConversation: (conversationId: string): SpineConversationRecord | null => {
+        if (overlay.conversationsById.has(conversationId)) {
+          return overlay.conversationsById.get(conversationId)!;
+        }
+        return this.reader.get("conversation", conversationId).record as SpineConversationRecord | null;
+      },
+      setConversation: (conversationId: string, record: SpineConversationRecord): void => {
+        overlay.conversationsById.set(conversationId, record);
       },
     };
   }
@@ -1154,8 +1227,8 @@ export class SpineShadowMirror implements BrokerCommittedEntryPublisher {
       readMember: (conversationId: string, actorId: string) => SpineMemberRecord | null;
       setMember: (conversationId: string, actorId: string, record: SpineMemberRecord | null) => void;
       listMemberActorIdsForConversation: (conversationId: string) => Set<string>;
-      hasConversation: (conversationId: string) => boolean;
-      markConversationExists: (conversationId: string) => void;
+      readConversation: (conversationId: string) => SpineConversationRecord | null;
+      setConversation: (conversationId: string, record: SpineConversationRecord) => void;
     },
   ): SpineCommand[] {
     switch (entry.kind) {
@@ -1281,7 +1354,7 @@ export class SpineShadowMirror implements BrokerCommittedEntryPublisher {
       case "conversation.upsert": {
         const conv = entry.conversation;
         const record: SpineConversationRecord = { ...conv };
-        overlay.markConversationExists(conv.id);
+        overlay.setConversation(conv.id, record);
         const cmds: SpineCommand[] = [{
           op: "conversation.put",
           idem: makeIdem(entry.kind, conv.id),
@@ -1334,9 +1407,14 @@ export class SpineShadowMirror implements BrokerCommittedEntryPublisher {
       case "conversation.read_cursor.upsert": {
         const cur = entry.cursor;
         const existing = overlay.readMember(cur.conversationId, cur.actorId);
-        // Never allow a late or non-member read cursor to fabricate or resurrect a
-        // removed/unauthorized participant row once the conversation exists.
-        if (!existing && overlay.hasConversation(cur.conversationId)) {
+        const conversation = overlay.readConversation(cur.conversationId);
+        const isParticipant = Array.isArray(conversation?.participantIds)
+          && conversation.participantIds.includes(cur.actorId);
+        // Never allow a late or non-member read cursor to fabricate, resurrect, or
+        // extend a removed/unauthorized participant row once the conversation exists.
+        // On upgraded pre-member-sync DBs where a conversation row exists without
+        // backfilled member rows yet, authoritative participants are still honored.
+        if (conversation !== null && !isParticipant) {
           return [];
         }
         const preservedMembership: Record<string, unknown> = {};
@@ -1358,6 +1436,7 @@ export class SpineShadowMirror implements BrokerCommittedEntryPublisher {
           }
         }
         const record: SpineMemberRecord = {
+          ...(!existing && isParticipant ? { role: "member" } : {}),
           ...preservedMembership,
           ...cur,
           readSeq: cur.lastReadSeq ?? 0,

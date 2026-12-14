@@ -835,7 +835,10 @@ export class SpineWriter {
           verifiedWatermark.watermark.idemPrefix,
         );
         const currentWatermark = existingWm ? existingWm.seq : 0;
-        if (currentWatermark !== verifiedWatermark.expectedBaseWatermark) {
+        if (
+          currentWatermark !== verifiedWatermark.expectedBaseWatermark
+          || (verifiedWatermark.seedOnlyWhenAbsent && existingWm !== null && existingWm !== undefined)
+        ) {
           throw new SpineError(
             409,
             "stale_batch",

@@ -527,8 +527,13 @@ function reconcileJournalWithCheckpoint(options: {
     ...overrides,
   });
 
-  // Already completed primary migration: boot directly from spine.sqlite without reading legacy journal.
+  // Already completed primary migration: boot directly from spine.sqlite without reading legacy journal,
+  // but still seed the legacy shadow watermark + reconcile pre-member-sync rows once on upgrade.
   if (mode === "primary" && existing?.status === "complete") {
+    const idemPrefix = `journal:${existing.generationId}`;
+    if (existing.entryIndex > 0 && kernel.reader.getShadowWatermark(idemPrefix) === null) {
+      kernel.createShadowMirror().seedLegacyWatermark(idemPrefix, existing.entryIndex);
+    }
     return buildReport({}, existing);
   }
 
@@ -807,6 +812,11 @@ function reconcileJournalWithCheckpoint(options: {
       }
     };
 
+    const idemPrefix = `journal:${generationId}`;
+    if (existing && existing.entryIndex > 0 && kernel.reader.getShadowWatermark(idemPrefix) === null) {
+      mirror.seedLegacyWatermark(idemPrefix, existing.entryIndex);
+    }
+
     // Fast path for non-primary shadow when already caught up at EOF.
     if (!markCompleteAtEof && targetFileSize === startOffset) {
       return buildReport(
@@ -817,11 +827,7 @@ function reconcileJournalWithCheckpoint(options: {
       );
     }
 
-    const idemPrefix = `journal:${generationId}`;
     const utf8Decoder = new TextDecoder("utf-8", { fatal: true });
-    if (existing && existing.entryIndex > 0 && kernel.reader.getShadowWatermark(idemPrefix) === null) {
-      mirror.seedLegacyWatermark(idemPrefix, existing.entryIndex);
-    }
     let pendingBatch = mirror.beginBatch({ idemPrefix, startEntryIndex: cursorEntryIndex });
     let lastCommittedOffset = startOffset;
 
