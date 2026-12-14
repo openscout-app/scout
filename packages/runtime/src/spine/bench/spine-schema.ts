@@ -1,0 +1,861 @@
+/**
+ * Hard Kernel reference schema and indexed read/write primitives for Wave 0
+ * benchmarking and invariant verification.
+ *
+ * Implements the single-store WAL SQLite layout:
+ * - Zero-payload monotonic `log` table + join-on-read (< 64 KiB inline cap)
+ * - `WITHOUT ROWID` clustered `message(conversation_id, seq)` thread layout
+ * - Content-addressed external blobs for bodies > 64 KiB (`body_ref_only = 1`)
+ * - Atomic `BEGIN IMMEDIATE` single-writer append with `request_receipt` idempotency
+ * - Hard response page cap (<= 256 KiB) on bounded collection reads
+ */
+import { Database } from "bun:sqlite";
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import type { ExplainedQuery } from "./query-plan.js";
+
+export const SPINE_SCHEMA_VERSION = 1;
+export const INLINE_BODY_MAX_BYTES = 64 * 1024; // 64 KiB inline threshold
+export const MAX_PAGE_RESPONSE_BYTES = 256 * 1024; // 256 KiB hard wire cap
+export const BODY_PREVIEW_MAX_BYTES = 180;
+
+export type SpineSyncMode = "NORMAL" | "FULL";
+
+export interface SpineOpenOptions {
+  readonly?: boolean;
+  syncMode?: SpineSyncMode;
+}
+
+export const SPINE_DDL = `
+CREATE TABLE IF NOT EXISTS store_meta (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  store_id TEXT NOT NULL,
+  store_epoch INTEGER NOT NULL,
+  schema_version INTEGER NOT NULL,
+  min_retained_seq INTEGER NOT NULL,
+  node_id TEXT NOT NULL,
+  created_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS log (
+  seq INTEGER PRIMARY KEY,
+  ts INTEGER NOT NULL,
+  coll TEXT NOT NULL,
+  id TEXT NOT NULL,
+  rev INTEGER NOT NULL,
+  op TEXT NOT NULL,
+  idem TEXT
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_log_idem ON log(idem) WHERE idem IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_log_coll_id ON log(coll, id, seq DESC);
+
+CREATE TABLE IF NOT EXISTS node (
+  id TEXT PRIMARY KEY,
+  mesh_id TEXT NOT NULL,
+  name TEXT NOT NULL,
+  host_name TEXT,
+  pubkey_ed25519 TEXT,
+  advertise_scope TEXT NOT NULL,
+  capabilities_json TEXT NOT NULL,
+  last_seen_at INTEGER,
+  registered_at INTEGER NOT NULL,
+  rev INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS actor (
+  id TEXT PRIMARY KEY,
+  kind TEXT NOT NULL,
+  display_name TEXT NOT NULL,
+  handle TEXT,
+  agent_class TEXT,
+  wake_policy TEXT,
+  home_node_id TEXT,
+  authority_node_id TEXT,
+  owner_id TEXT,
+  metadata_json TEXT,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  rev INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_actor_kind_updated ON actor(kind, updated_at DESC, id);
+
+CREATE TABLE IF NOT EXISTS endpoint (
+  id TEXT PRIMARY KEY,
+  actor_id TEXT NOT NULL,
+  node_id TEXT NOT NULL,
+  harness TEXT NOT NULL,
+  transport TEXT NOT NULL,
+  state TEXT NOT NULL,
+  session_id TEXT,
+  cwd TEXT,
+  capabilities_json TEXT NOT NULL,
+  lease_until INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  rev INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_endpoint_actor_lease ON endpoint(actor_id, lease_until DESC);
+CREATE INDEX IF NOT EXISTS idx_endpoint_lease ON endpoint(lease_until);
+
+CREATE TABLE IF NOT EXISTS conversation (
+  id TEXT PRIMARY KEY,
+  kind TEXT NOT NULL,
+  title TEXT NOT NULL,
+  visibility TEXT NOT NULL,
+  share_mode TEXT NOT NULL,
+  authority_node_id TEXT NOT NULL,
+  last_seq INTEGER NOT NULL,
+  last_message_id TEXT,
+  last_message_at INTEGER NOT NULL,
+  message_count INTEGER NOT NULL,
+  preview_text TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  rev INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_conversation_recent ON conversation(last_seq DESC, id);
+
+CREATE TABLE IF NOT EXISTS member (
+  conversation_id TEXT NOT NULL,
+  actor_id TEXT NOT NULL,
+  role TEXT NOT NULL,
+  read_seq INTEGER NOT NULL,
+  joined_at INTEGER NOT NULL,
+  PRIMARY KEY (conversation_id, actor_id)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_member_actor ON member(actor_id, conversation_id);
+
+CREATE TABLE IF NOT EXISTS message (
+  conversation_id TEXT NOT NULL,
+  seq INTEGER NOT NULL,
+  id TEXT NOT NULL,
+  actor_id TEXT NOT NULL,
+  origin_node_id TEXT NOT NULL,
+  class TEXT NOT NULL,
+  body TEXT,
+  body_bytes INTEGER NOT NULL,
+  body_sha256 TEXT,
+  body_ref_only INTEGER NOT NULL DEFAULT 0,
+  reply_to_message_id TEXT,
+  created_at INTEGER NOT NULL,
+  rev INTEGER NOT NULL,
+  PRIMARY KEY (conversation_id, seq)
+) WITHOUT ROWID;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_message_id ON message(id);
+
+CREATE TABLE IF NOT EXISTS invocation (
+  id TEXT PRIMARY KEY,
+  parent_id TEXT,
+  requester_id TEXT NOT NULL,
+  requester_node_id TEXT NOT NULL,
+  target_actor_id TEXT NOT NULL,
+  conversation_id TEXT,
+  message_id TEXT,
+  action TEXT NOT NULL,
+  task TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  rev INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_invocation_parent ON invocation(parent_id) WHERE parent_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_invocation_target_created ON invocation(target_actor_id, created_at DESC, id);
+
+CREATE TABLE IF NOT EXISTS flight (
+  id TEXT PRIMARY KEY,
+  invocation_id TEXT NOT NULL,
+  generation INTEGER NOT NULL,
+  requester_id TEXT NOT NULL,
+  target_actor_id TEXT NOT NULL,
+  state TEXT NOT NULL,
+  next_move_owner TEXT,
+  summary TEXT,
+  execution_resolution_json TEXT,
+  started_at INTEGER,
+  updated_at INTEGER NOT NULL,
+  completed_at INTEGER,
+  rev INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_flight_invocation_gen ON flight(invocation_id, generation DESC);
+CREATE INDEX IF NOT EXISTS idx_flight_state_updated ON flight(state, updated_at DESC, id);
+
+CREATE TABLE IF NOT EXISTS delivery (
+  id TEXT PRIMARY KEY,
+  target_actor_id TEXT NOT NULL,
+  message_id TEXT,
+  invocation_id TEXT,
+  transport TEXT NOT NULL,
+  state TEXT NOT NULL,
+  lease_owner TEXT,
+  lease_generation INTEGER NOT NULL,
+  lease_until INTEGER NOT NULL,
+  attempt INTEGER NOT NULL,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  rev INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_delivery_target_state ON delivery(target_actor_id, state, lease_until, id);
+
+CREATE TABLE IF NOT EXISTS decision (
+  id TEXT PRIMARY KEY,
+  flight_id TEXT,
+  requester_id TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  prompt TEXT NOT NULL,
+  options_json TEXT NOT NULL,
+  default_action TEXT,
+  status TEXT NOT NULL,
+  decided_by TEXT,
+  decided_action TEXT,
+  decided_at INTEGER,
+  created_at INTEGER NOT NULL,
+  rev INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_decision_status_created ON decision(status, created_at DESC, id);
+
+CREATE TABLE IF NOT EXISTS grant (
+  id TEXT PRIMARY KEY,
+  subject_id TEXT NOT NULL,
+  scope_kind TEXT NOT NULL,
+  scope_json TEXT NOT NULL,
+  granted_by TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  expires_at INTEGER,
+  revoked_at INTEGER,
+  rev INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_grant_subject_active ON grant(subject_id, revoked_at, expires_at);
+
+CREATE TABLE IF NOT EXISTS request_receipt (
+  requester_id TEXT NOT NULL,
+  operation TEXT NOT NULL,
+  request_id TEXT NOT NULL,
+  seq INTEGER NOT NULL,
+  record_id TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  PRIMARY KEY (requester_id, operation, request_id)
+) WITHOUT ROWID;
+`;
+
+export function openSpineBenchDb(dbPath: string, options: SpineOpenOptions = {}): Database {
+  const readonly = options.readonly === true;
+  const db = readonly ? new Database(dbPath, { readonly: true }) : new Database(dbPath, { create: true });
+
+  if (readonly) {
+    db.exec("PRAGMA query_only = ON; PRAGMA busy_timeout = 5000; PRAGMA mmap_size = 268435456; PRAGMA temp_store = MEMORY;");
+    return db;
+  }
+
+  const syncMode = options.syncMode ?? "NORMAL";
+  db.exec(`
+    PRAGMA page_size = 8192;
+    PRAGMA journal_mode = WAL;
+    PRAGMA synchronous = ${syncMode};
+    PRAGMA foreign_keys = ON;
+    PRAGMA busy_timeout = 5000;
+    PRAGMA mmap_size = 268435456;
+    PRAGMA temp_store = MEMORY;
+  `);
+  return db;
+}
+
+export function initSpineBenchSchema(
+  db: Database,
+  meta: {
+    storeId: string;
+    storeEpoch: number;
+    nodeId: string;
+    createdAt: number;
+  },
+): void {
+  db.exec(SPINE_DDL);
+  db.query(
+    `INSERT OR IGNORE INTO store_meta (id, store_id, store_epoch, schema_version, min_retained_seq, node_id, created_at)
+     VALUES (1, ?, ?, ?, 1, ?, ?)`,
+  ).run(meta.storeId, meta.storeEpoch, SPINE_SCHEMA_VERSION, meta.nodeId, meta.createdAt);
+}
+
+/**
+ * Write a content-addressed blob under `<blobDir>/<sha256[0..2]>/<sha256>`.
+ * Returns the hex sha256 and exact byte length written.
+ */
+export function writeContentAddressedBlob(blobDir: string, content: Buffer): { sha256: string; bytes: number; path: string } {
+  const sha256 = createHash("sha256").update(content).digest("hex");
+  const shardDir = join(blobDir, sha256.slice(0, 2));
+  const blobPath = join(shardDir, sha256);
+  if (!existsSync(blobPath)) {
+    mkdirSync(shardDir, { recursive: true });
+    writeFileSync(blobPath, content);
+  }
+  return { sha256, bytes: content.byteLength, path: blobPath };
+}
+
+export interface SpineHead {
+  storeId: string;
+  storeEpoch: number;
+  schemaVersion: number;
+  minRetainedSeq: number;
+  nodeId: string;
+  seq: number;
+}
+
+export interface SpineMessageRow {
+  conversation_id: string;
+  seq: number;
+  id: string;
+  actor_id: string;
+  origin_node_id: string;
+  class: string;
+  body: string | null;
+  body_bytes: number;
+  body_sha256: string | null;
+  body_ref_only: number;
+  reply_to_message_id: string | null;
+  created_at: number;
+  rev: number;
+}
+
+export interface SpineConversationRow {
+  id: string;
+  kind: string;
+  title: string;
+  visibility: string;
+  share_mode: string;
+  authority_node_id: string;
+  last_seq: number;
+  last_message_id: string | null;
+  last_message_at: number;
+  message_count: number;
+  preview_text: string;
+  created_at: number;
+  rev: number;
+}
+
+export interface SpineLogRow {
+  seq: number;
+  ts: number;
+  coll: string;
+  id: string;
+  rev: number;
+  op: string;
+  idem: string | null;
+}
+
+export interface SpineChangeEnvelope {
+  seq: number;
+  ts: number;
+  coll: string;
+  id: string;
+  rev: number;
+  op: string;
+  refOnly: boolean;
+  record?: unknown;
+}
+
+export interface SpineAppendMessageInput {
+  requesterId: string;
+  requestId: string;
+  conversationId: string;
+  messageId: string;
+  actorId: string;
+  originNodeId: string;
+  messageClass: string;
+  body: string;
+  createdAt: number;
+  commitTs: number;
+}
+
+export interface SpineAppendMessageResult {
+  seq: number;
+  recordId: string;
+  deduplicated: boolean;
+}
+
+/**
+ * Prepared read/write queries representing the Hard Kernel's six wire shapes.
+ * All reads run over declared indexes with zero full-table scans.
+ */
+export class SpineBenchQueries {
+  private readonly headStmt;
+  private readonly messageByIdStmt;
+  private readonly actorByIdStmt;
+  private readonly flightByIdStmt;
+  private readonly threadPageStmt;
+  private readonly threadDeepCursorStmt;
+  private readonly recentConversationsStmt;
+  private readonly changesAfterStmt;
+  private readonly activeEndpointsByActorStmt;
+  private readonly receiptLookupStmt;
+  private readonly logByIdemStmt;
+  private readonly insertLogStmt;
+  private readonly insertMessageStmt;
+  private readonly updateConversationHeadStmt;
+  private readonly insertReceiptStmt;
+
+  constructor(private readonly db: Database) {
+    this.headStmt = db.query<{
+      store_id: string;
+      store_epoch: number;
+      schema_version: number;
+      min_retained_seq: number;
+      node_id: string;
+      seq: number;
+    }>(
+      `SELECT m.store_id, m.store_epoch, m.schema_version, m.min_retained_seq, m.node_id,
+              COALESCE((SELECT seq FROM log WHERE seq > 0 ORDER BY seq DESC LIMIT 1), 0) AS seq
+       FROM store_meta m WHERE m.id = 1`,
+    );
+
+    this.messageByIdStmt = db.query<SpineMessageRow>(
+      `SELECT conversation_id, seq, id, actor_id, origin_node_id, class,
+              body, body_bytes, body_sha256, body_ref_only, reply_to_message_id, created_at, rev
+       FROM message WHERE id = ?`,
+    );
+
+    this.actorByIdStmt = db.query<Record<string, unknown>>(
+      `SELECT id, kind, display_name, handle, agent_class, wake_policy,
+              home_node_id, authority_node_id, owner_id, created_at, updated_at, rev
+       FROM actor WHERE id = ?`,
+    );
+
+    this.flightByIdStmt = db.query<Record<string, unknown>>(
+      `SELECT id, invocation_id, generation, requester_id, target_actor_id, state,
+              next_move_owner, summary, started_at, updated_at, completed_at, rev
+       FROM flight WHERE id = ?`,
+    );
+
+    this.threadPageStmt = db.query<SpineMessageRow>(
+      `SELECT conversation_id, seq, id, actor_id, origin_node_id, class,
+              body, body_bytes, body_sha256, body_ref_only, reply_to_message_id, created_at, rev
+       FROM message
+       WHERE conversation_id = ? AND seq < ?
+       ORDER BY seq DESC
+       LIMIT ?`,
+    );
+
+    this.threadDeepCursorStmt = db.query<{ seq: number }>(
+      `SELECT seq FROM message
+       WHERE conversation_id = ?
+       ORDER BY seq DESC
+       LIMIT 1 OFFSET ?`,
+    );
+
+    this.recentConversationsStmt = db.query<SpineConversationRow>(
+      `SELECT id, kind, title, visibility, share_mode, authority_node_id,
+              last_seq, last_message_id, last_message_at, message_count, preview_text, created_at, rev
+       FROM conversation
+       ORDER BY last_seq DESC, id ASC
+       LIMIT ?`,
+    );
+
+    this.changesAfterStmt = db.query<SpineLogRow>(
+      `SELECT seq, ts, coll, id, rev, op, idem
+       FROM log
+       WHERE seq > ?
+       ORDER BY seq ASC
+       LIMIT ?`,
+    );
+
+    this.activeEndpointsByActorStmt = db.query<Record<string, unknown>>(
+      `SELECT id, actor_id, node_id, harness, transport, state, session_id, cwd,
+              capabilities_json, lease_until, updated_at, rev
+       FROM endpoint
+       WHERE actor_id = ? AND lease_until > ?
+       ORDER BY lease_until DESC
+       LIMIT ?`,
+    );
+
+    this.receiptLookupStmt = db.query<{ seq: number; record_id: string }>(
+      `SELECT seq, record_id
+       FROM request_receipt
+       WHERE requester_id = ? AND operation = ? AND request_id = ?`,
+    );
+
+    this.logByIdemStmt = db.query<{ seq: number; id: string }>(
+      `SELECT seq, id FROM log WHERE idem = ?`,
+    );
+
+    this.insertLogStmt = db.query(
+      `INSERT INTO log (ts, coll, id, rev, op, idem) VALUES (?, ?, ?, ?, ?, ?)`,
+    );
+
+    this.insertMessageStmt = db.query(
+      `INSERT INTO message (
+         conversation_id, seq, id, actor_id, origin_node_id, class,
+         body, body_bytes, body_sha256, body_ref_only, reply_to_message_id, created_at, rev
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, 1)`,
+    );
+
+    this.updateConversationHeadStmt = db.query(
+      `UPDATE conversation
+       SET last_seq = ?, last_message_id = ?, last_message_at = ?,
+           message_count = message_count + 1, preview_text = ?, rev = rev + 1
+       WHERE id = ?`,
+    );
+
+    this.insertReceiptStmt = db.query(
+      `INSERT INTO request_receipt (requester_id, operation, request_id, seq, record_id, created_at)
+       VALUES (?, ?, ?, ?, ?, ?)`,
+    );
+  }
+
+  readHead(): SpineHead {
+    const row = this.headStmt.get();
+    if (!row) {
+      throw new Error("store_meta row missing");
+    }
+    return {
+      storeId: row.store_id,
+      storeEpoch: row.store_epoch,
+      schemaVersion: row.schema_version,
+      minRetainedSeq: row.min_retained_seq,
+      nodeId: row.node_id,
+      seq: row.seq,
+    };
+  }
+
+  readMessageById(id: string): SpineMessageRow | null {
+    return this.messageByIdStmt.get(id);
+  }
+
+  readActorById(id: string): Record<string, unknown> | null {
+    return this.actorByIdStmt.get(id);
+  }
+
+  readFlightById(id: string): Record<string, unknown> | null {
+    return this.flightByIdStmt.get(id);
+  }
+
+  /**
+   * Keyset-paginated thread read enforcing the <= 256 KiB response payload cap.
+   * Oversized bodies (> 64 KiB) are already stored as `body_ref_only = 1` with
+   * content-addressed blob refs, and accumulated JSON size is bounded per page.
+   */
+  readThreadPageJson(
+    conversationId: string,
+    beforeSeq = Number.MAX_SAFE_INTEGER,
+    limit = 50,
+    maxBytes = MAX_PAGE_RESPONSE_BYTES,
+  ): { json: string; bytes: number; count: number; nextBeforeSeq: number | null } {
+    const rows = this.threadPageStmt.all(conversationId, beforeSeq, limit);
+    const items: SpineMessageRow[] = [];
+    let approxBytes = 96; // envelope overhead
+
+    for (let i = 0; i < rows.length; i += 1) {
+      const row = rows[i]!;
+      const bodyLen = row.body_ref_only ? 0 : (row.body ? Buffer.byteLength(row.body, "utf8") : 0);
+      const rowCost = 220 + bodyLen;
+      if (items.length > 0 && approxBytes + rowCost > maxBytes) {
+        break;
+      }
+      items.push(row);
+      approxBytes += rowCost;
+    }
+
+    const nextBeforeSeq = items.length > 0 ? items[items.length - 1]!.seq : null;
+    const json = JSON.stringify({
+      conversationId,
+      items,
+      nextBeforeSeq,
+    });
+    return {
+      json,
+      bytes: Buffer.byteLength(json, "utf8"),
+      count: items.length,
+      nextBeforeSeq,
+    };
+  }
+
+  findThreadDeepCursor(conversationId: string, offset: number): number | null {
+    const row = this.threadDeepCursorStmt.get(conversationId, offset);
+    return row ? row.seq : null;
+  }
+
+  readRecentConversationsJson(limit = 100): { json: string; bytes: number; count: number } {
+    const items = this.recentConversationsStmt.all(limit);
+    const json = JSON.stringify({ items });
+    return {
+      json,
+      bytes: Buffer.byteLength(json, "utf8"),
+      count: items.length,
+    };
+  }
+
+  /**
+   * Bounded changes catch-up: reads zero-payload `log` rows after `afterSeq`,
+   * collapses repeated `(coll, id)` entries, joins current records inline when
+   * < 64 KiB (`refOnly: true` above), and stops before exceeding `maxBytes`
+   * so every wire page stays strictly <= 256 KiB.
+   */
+  readChangesJson(
+    afterSeq: number,
+    limit = 500,
+    maxBytes = MAX_PAGE_RESPONSE_BYTES,
+  ): { json: string; bytes: number; logRows: number; emitted: number; lastSeq: number; hasMore: boolean } {
+    const rows = this.changesAfterStmt.all(afterSeq, limit);
+    // Keep only the latest log entry per (coll, id) within the catch-up window.
+    const latestByKey = new Map<string, SpineLogRow>();
+    for (let i = 0; i < rows.length; i += 1) {
+      const row = rows[i]!;
+      latestByKey.set(`${row.coll}\u0000${row.id}`, row);
+    }
+
+    const changes: SpineChangeEnvelope[] = [];
+    let approxBytes = 128;
+    let lastSeq = afterSeq;
+    let truncatedByBytes = false;
+
+    for (const row of latestByKey.values()) {
+      let refOnly = false;
+      let record: unknown;
+      let entryBytes = 150;
+
+      if (row.op !== "delete") {
+        if (row.coll === "message") {
+          const msg = this.messageByIdStmt.get(row.id);
+          if (msg) {
+            if (msg.body_ref_only === 1 || msg.body_bytes > INLINE_BODY_MAX_BYTES) {
+              refOnly = true;
+              record = {
+                id: msg.id,
+                conversationId: msg.conversation_id,
+                seq: msg.seq,
+                bodyBytes: msg.body_bytes,
+                bodySha256: msg.body_sha256,
+              };
+              entryBytes += 220;
+            } else {
+              record = msg;
+              entryBytes += 240 + msg.body_bytes;
+            }
+          }
+        } else if (row.coll === "actor") {
+          record = this.actorByIdStmt.get(row.id) ?? undefined;
+          entryBytes += 260;
+        } else if (row.coll === "flight") {
+          record = this.flightByIdStmt.get(row.id) ?? undefined;
+          entryBytes += 260;
+        }
+      }
+
+      if (changes.length > 0 && approxBytes + entryBytes > maxBytes) {
+        // Downgrade large inline records to refOnly first; if even the refOnly
+        // descriptor would exceed the page cap, stop and advance cursor here.
+        refOnly = true;
+        record = undefined;
+        entryBytes = 150;
+        if (approxBytes + entryBytes > maxBytes) {
+          truncatedByBytes = true;
+          break;
+        }
+      }
+
+      changes.push({
+        seq: row.seq,
+        ts: row.ts,
+        coll: row.coll,
+        id: row.id,
+        rev: row.rev,
+        op: row.op,
+        refOnly,
+        ...(record !== undefined ? { record } : {}),
+      });
+      approxBytes += entryBytes;
+      if (row.seq > lastSeq) {
+        lastSeq = row.seq;
+      }
+    }
+
+    const hasMore = truncatedByBytes || rows.length === limit;
+    const json = JSON.stringify({ afterSeq, lastSeq, hasMore, changes });
+    return {
+      json,
+      bytes: Buffer.byteLength(json, "utf8"),
+      logRows: rows.length,
+      emitted: changes.length,
+      lastSeq,
+      hasMore,
+    };
+  }
+
+  readActiveEndpointsForActor(actorId: string, nowMs: number, limit = 20): Record<string, unknown>[] {
+    return this.activeEndpointsByActorStmt.all(actorId, nowMs, limit);
+  }
+
+  lookupReceipt(requesterId: string, operation: string, requestId: string): { seq: number; record_id: string } | null {
+    return this.receiptLookupStmt.get(requesterId, operation, requestId);
+  }
+
+  lookupLogByIdem(idem: string): { seq: number; id: string } | null {
+    return this.logByIdemStmt.get(idem);
+  }
+
+  /**
+   * Single-writer atomic append transaction (`BEGIN IMMEDIATE`):
+   * 1. Check `request_receipt` for idempotent retry
+   * 2. Append zero-payload `log` row -> monotonic `seq`
+   * 3. Insert `message` row
+   * 4. Update `conversation` head (`last_seq`, `last_message_id`, `message_count`, `preview_text`)
+   * 5. Insert `request_receipt` row
+   */
+  appendMessageImmediate(input: SpineAppendMessageInput): SpineAppendMessageResult {
+    const operation = "message.post";
+    const idem = `${input.requesterId}:${operation}:${input.requestId}`;
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const existing = this.receiptLookupStmt.get(input.requesterId, operation, input.requestId);
+      if (existing) {
+        this.db.exec("COMMIT");
+        return {
+          seq: existing.seq,
+          recordId: existing.record_id,
+          deduplicated: true,
+        };
+      }
+
+      const bodyBytes = Buffer.byteLength(input.body, "utf8");
+      const preview = input.body.slice(0, BODY_PREVIEW_MAX_BYTES);
+      const logResult = this.insertLogStmt.run(
+        input.commitTs,
+        "message",
+        input.messageId,
+        1,
+        "upsert",
+        idem,
+      ) as { lastInsertRowid: number | bigint };
+      const seq = Number(logResult.lastInsertRowid);
+
+      this.insertMessageStmt.run(
+        input.conversationId,
+        seq,
+        input.messageId,
+        input.actorId,
+        input.originNodeId,
+        input.messageClass,
+        input.body,
+        bodyBytes,
+        null,
+        0,
+        input.createdAt,
+      );
+
+      this.updateConversationHeadStmt.run(
+        seq,
+        input.messageId,
+        input.createdAt,
+        preview,
+        input.conversationId,
+      );
+
+      this.insertReceiptStmt.run(
+        input.requesterId,
+        operation,
+        input.requestId,
+        seq,
+        input.messageId,
+        input.commitTs,
+      );
+
+      this.db.exec("COMMIT");
+      return {
+        seq,
+        recordId: input.messageId,
+        deduplicated: false,
+      };
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
+  /**
+   * Return the full catalog of indexed read queries for EXPLAIN QUERY PLAN verification.
+   */
+  indexedReadQueries(sample: {
+    conversationId: string;
+    messageId: string;
+    actorId: string;
+    flightId: string;
+    invocationId: string;
+    requesterId: string;
+    requestId: string;
+    idem: string;
+    afterSeq: number;
+    nowMs: number;
+  }): ExplainedQuery[] {
+    return [
+      {
+        name: "head_meta",
+        sql: "SELECT store_id, store_epoch, schema_version, min_retained_seq, node_id FROM store_meta WHERE id = 1",
+        params: [],
+      },
+      {
+        name: "head_max_seq",
+        sql: "SELECT seq FROM log WHERE seq > 0 ORDER BY seq DESC LIMIT 1",
+        params: [],
+      },
+      {
+        name: "point_read_message_by_id",
+        sql: "SELECT conversation_id, seq, id, actor_id, body, body_bytes, body_ref_only FROM message WHERE id = ?",
+        params: [sample.messageId],
+      },
+      {
+        name: "point_read_actor_by_id",
+        sql: "SELECT id, kind, display_name, agent_class FROM actor WHERE id = ?",
+        params: [sample.actorId],
+      },
+      {
+        name: "point_read_flight_by_id",
+        sql: "SELECT id, invocation_id, generation, state FROM flight WHERE id = ?",
+        params: [sample.flightId],
+      },
+      {
+        name: "thread_keyset_page_50",
+        sql: "SELECT conversation_id, seq, id, actor_id, body, body_bytes, body_ref_only FROM message WHERE conversation_id = ? AND seq < ? ORDER BY seq DESC LIMIT 50",
+        params: [sample.conversationId, Number.MAX_SAFE_INTEGER],
+      },
+      {
+        name: "conversation_list_recent_100",
+        sql: "SELECT id, title, last_seq, last_message_at, message_count, preview_text FROM conversation ORDER BY last_seq DESC, id ASC LIMIT 100",
+        params: [],
+      },
+      {
+        name: "changes_catchup_500",
+        sql: "SELECT seq, ts, coll, id, rev, op, idem FROM log WHERE seq > ? ORDER BY seq ASC LIMIT 500",
+        params: [sample.afterSeq],
+      },
+      {
+        name: "active_endpoints_for_actor",
+        sql: "SELECT id, actor_id, harness, state, lease_until FROM endpoint WHERE actor_id = ? AND lease_until > ? ORDER BY lease_until DESC LIMIT 20",
+        params: [sample.actorId, sample.nowMs],
+      },
+      {
+        name: "expired_endpoint_lease_gc",
+        sql: "SELECT id FROM endpoint WHERE lease_until <= ? ORDER BY lease_until ASC LIMIT 200",
+        params: [sample.nowMs],
+      },
+      {
+        name: "flights_for_invocation_generation_desc",
+        sql: "SELECT id, generation, state FROM flight WHERE invocation_id = ? ORDER BY generation DESC LIMIT 20",
+        params: [sample.invocationId],
+      },
+      {
+        name: "pending_deliveries_for_target",
+        sql: "SELECT id, state, lease_until FROM delivery WHERE target_actor_id = ? AND state = 'pending' AND lease_until <= ? LIMIT 50",
+        params: [sample.actorId, sample.nowMs],
+      },
+      {
+        name: "open_decisions_recent",
+        sql: "SELECT id, status, created_at FROM decision WHERE status = 'open' ORDER BY created_at DESC, id ASC LIMIT 50",
+        params: [],
+      },
+      {
+        name: "idempotency_request_receipt_lookup",
+        sql: "SELECT seq, record_id FROM request_receipt WHERE requester_id = ? AND operation = 'message.post' AND request_id = ?",
+        params: [sample.requesterId, sample.requestId],
+      },
+      {
+        name: "idempotency_log_idem_lookup",
+        sql: "SELECT seq, id FROM log WHERE idem = ?",
+        params: [sample.idem],
+      },
+    ];
+  }
+}
