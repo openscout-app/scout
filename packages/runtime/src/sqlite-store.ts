@@ -1671,7 +1671,7 @@ export class SQLiteControlPlaneStore {
         );
         if (existing && !isOwned(key)) return false;
         this.upsertBinding(entry.binding);
-        if (!existing) markOwned(key);
+        markOwned(key);
         return true;
       }
       case "collaboration.record": {
@@ -1687,7 +1687,7 @@ export class SQLiteControlPlaneStore {
           if (owned && existing.updated_at > entry.record.updatedAt) return false;
         }
         this.recordCollaborationRecord(entry.record);
-        if (!existing) markOwned(key);
+        markOwned(key);
         return true;
       }
       case "collaboration.event.record": {
@@ -1699,7 +1699,7 @@ export class SQLiteControlPlaneStore {
         );
         if (existing && !isOwned(key)) return false;
         this.recordCollaborationEvent(entry.event);
-        if (!existing) markOwned(key);
+        markOwned(key);
         return true;
       }
       case "delivery.attempt.record": {
@@ -1711,7 +1711,7 @@ export class SQLiteControlPlaneStore {
         );
         if (existing && !isOwned(key)) return false;
         this.recordDeliveryAttempt(entry.attempt);
-        if (!existing) markOwned(key);
+        markOwned(key);
         return true;
       }
       case "durable.action.record": {
@@ -1730,7 +1730,7 @@ export class SQLiteControlPlaneStore {
           if (owned && existing.updated_at > entry.action.updatedAt) return false;
         }
         this.recordDurableAction(entry.action);
-        if (!existing) markOwned(key);
+        markOwned(key);
         return true;
       }
       case "durable.action.heartbeat": {
@@ -1763,7 +1763,7 @@ export class SQLiteControlPlaneStore {
         );
         if (existing && !isOwned(key)) return false;
         this.recordDurableAttempt(entry.attempt);
-        if (!existing) markOwned(key);
+        markOwned(key);
         return true;
       }
       case "durable.checkpoint.record": {
@@ -1776,7 +1776,7 @@ export class SQLiteControlPlaneStore {
         );
         if (existing && !isOwned(key)) return false;
         this.commitDurableCheckpoint(entry.checkpoint);
-        if (!existing) markOwned(key);
+        markOwned(key);
         return true;
       }
       case "durable.signal.record": {
@@ -1789,7 +1789,7 @@ export class SQLiteControlPlaneStore {
         );
         if (existing && !isOwned(key)) return false;
         this.emitDurableSignal(entry.signal);
-        if (!existing) markOwned(key);
+        markOwned(key);
         return true;
       }
       case "invocation.dispatch_job.record": {
@@ -1809,7 +1809,7 @@ export class SQLiteControlPlaneStore {
           if (owned && existing.updated_at > incomingUpdatedAt) return false;
         }
         this.upsertInvocationDispatchJob(entry.job);
-        if (!existing) markOwned(key);
+        markOwned(key);
         return true;
       }
       case "scout.dispatch.record": {
@@ -1821,7 +1821,7 @@ export class SQLiteControlPlaneStore {
         );
         if (existing && !isOwned(key)) return false;
         this.recordScoutDispatch(entry.dispatch);
-        if (!existing) markOwned(key);
+        markOwned(key);
         return true;
       }
       default:

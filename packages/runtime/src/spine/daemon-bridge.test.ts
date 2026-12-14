@@ -1530,4 +1530,82 @@ describe("Spine daemon bridge (unconditional primary + one-shot migration)", () 
     expect(ep?.state).toBe("active");
     expect(ep?.address).toBe("addr-v2-recreated");
   });
+
+  test("Round 5: accepted updates to preexisting pending durable actions and dispatch jobs claim ownership for subsequent equal-timestamp updates", async () => {
+    const dir = makeTempDir("scout-spine-r5-eqts-");
+    const journalPath = join(dir, "broker-journal.jsonl");
+    const auxStore = new SQLiteControlPlaneStore(join(dir, "control-plane.sqlite"), { auxOnly: true });
+    const bridge = await createSpineDaemonBridge({ controlHome: dir, nodeId: "node_r5", auxStore, endpointGcIntervalMs: 0 });
+    openBridges.push(bridge);
+
+    try {
+      // Preexisting pending durable action & queued dispatch job at updatedAt=100.
+      auxStore.recordDurableAction({
+        id: "act_eq",
+        kind: "dispatch",
+        subjectId: "inv_eq",
+        authorityCellId: "node_r5",
+        state: "pending",
+        leaseGeneration: 0,
+        createdAt: 100,
+        updatedAt: 100,
+      });
+      auxStore.upsertInvocationDispatchJob({
+        id: "job_eq",
+        invocationId: "inv_eq",
+        state: "queued",
+        createdAt: 100,
+        updatedAt: 100,
+      } as never);
+
+      // Two ordered journal updates at equal timestamp 200: running@200 -> completed@200.
+      writeFileSync(
+        journalPath,
+        encodeLegacyEntries([
+          {
+            kind: "durable.action.record",
+            action: {
+              id: "act_eq",
+              kind: "dispatch",
+              subjectId: "inv_eq",
+              authorityCellId: "node_r5",
+              state: "running",
+              leaseGeneration: 1,
+              createdAt: 100,
+              updatedAt: 200,
+            },
+          },
+          {
+            kind: "durable.action.record",
+            action: {
+              id: "act_eq",
+              kind: "dispatch",
+              subjectId: "inv_eq",
+              authorityCellId: "node_r5",
+              state: "completed",
+              leaseGeneration: 1,
+              createdAt: 100,
+              updatedAt: 200,
+            },
+          },
+          {
+            kind: "invocation.dispatch_job.record",
+            job: { id: "job_eq", invocationId: "inv_eq", state: "running", createdAt: 100, updatedAt: 200 } as never,
+          },
+          {
+            kind: "invocation.dispatch_job.record",
+            job: { id: "job_eq", invocationId: "inv_eq", state: "completed", createdAt: 100, updatedAt: 200 } as never,
+          },
+        ]),
+        "utf8",
+      );
+
+      const report = migrateLegacyJournalOnce({ kernel: bridge.kernel, journalPath, auxStore });
+      expect(report.migrated).toBe(true);
+      expect(auxStore.getDurableAction("act_eq")?.state).toBe("completed");
+      expect(auxStore.getInvocationDispatchJob("job_eq")?.state).toBe("completed");
+    } finally {
+      auxStore.close();
+    }
+  });
 });
