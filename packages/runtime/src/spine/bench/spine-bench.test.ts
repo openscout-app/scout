@@ -543,6 +543,59 @@ describe("Wave 0 spine torture fixture and gate:spine harness", () => {
         expect(spoofedReverseScan.passed).toBe(false);
         expect(spoofedReverseScan.violations.some((v) => v.kind === "full_table_scan")).toBe(true);
 
+        // Multi-DB schema-aware VDBE checks: sqlite_master, temp DB, and attached aux DB aliased as "constant row".
+        db.exec("CREATE TEMP TABLE c (id INTEGER PRIMARY KEY, x TEXT);");
+        db.exec('ATTACH DATABASE ":memory:" AS aux; CREATE TABLE aux.c (id INTEGER PRIMARY KEY, x TEXT);');
+
+        const sqliteMasterSpoof = inspectQueryPlan(db, {
+          name: "sqlite_master_constant_row",
+          sql: 'SELECT * FROM sqlite_master AS "constant row"',
+          params: [],
+        });
+        expect(sqliteMasterSpoof.passed).toBe(false);
+        expect(sqliteMasterSpoof.violations.some((v) => v.kind === "full_table_scan")).toBe(true);
+
+        const tempDbSpoof = inspectQueryPlan(db, {
+          name: "temp_table_constant_row",
+          sql: 'SELECT * FROM temp.c AS "constant row" WHERE x = ?',
+          params: ["a"],
+        });
+        expect(tempDbSpoof.passed).toBe(false);
+        expect(tempDbSpoof.violations.some((v) => v.kind === "full_table_scan")).toBe(true);
+
+        const auxDbSpoof = inspectQueryPlan(db, {
+          name: "aux_table_constant_row",
+          sql: 'SELECT * FROM aux.c AS "constant row" WHERE x = ?',
+          params: ["a"],
+        });
+        expect(auxDbSpoof.passed).toBe(false);
+        expect(auxDbSpoof.violations.some((v) => v.kind === "full_table_scan")).toBe(true);
+
+        // O(log N) single-row Last lookup passes natively without upper-bound workarounds,
+        // and reads max 64-bit SQLite integer primary key (9223372036854775807).
+        const singleRowLast = inspectQueryPlan(db, {
+          name: "single_row_last_head_seq",
+          sql: "SELECT seq FROM log WHERE seq > 0 ORDER BY seq DESC LIMIT 1",
+          params: [],
+        });
+        expect(singleRowLast.passed).toBe(true);
+        expect(singleRowLast.violations).toEqual([]);
+
+        db.exec(
+          "INSERT INTO log (seq, ts, coll, id, rev, op, idem) VALUES (9223372036854775807, 1, 'message', 'msg-max-i64', 1, 'upsert', 'idem-max-i64')",
+        );
+        const maxSeqRow = db
+          .query<{ seq: string }>(
+            "SELECT CAST(COALESCE((SELECT seq FROM log WHERE seq > 0 ORDER BY seq DESC LIMIT 1), 0) AS TEXT) AS seq",
+          )
+          .get()!;
+        expect(maxSeqRow.seq).toBe("9223372036854775807");
+
+        // Invalid afterSeq values (NaN / Infinity / negative) must throw RangeError instead of producing invalid JSON.
+        expect(() => queries.readChangesJson(Number.NaN, 10)).toThrow(RangeError);
+        expect(() => queries.readChangesJson(Number.POSITIVE_INFINITY, 10)).toThrow(RangeError);
+        expect(() => queries.readChangesJson(-1, 10)).toThrow(RangeError);
+
         // Canonical query catalog shares SPINE_READ_SQL directly and includes thread_deep_cursor.
         const catalog = queries.indexedReadQueries({
           conversationId: "conv-0",

@@ -431,7 +431,7 @@ export interface SpineBenchQueriesOptions {
  */
 export const SPINE_READ_SQL = {
   head: `SELECT m.store_id, m.store_epoch, m.schema_version, m.min_retained_seq, m.node_id,
-              COALESCE((SELECT seq FROM log WHERE seq > 0 AND seq < 9223372036854775807 ORDER BY seq DESC LIMIT 1), 0) AS seq
+              COALESCE((SELECT seq FROM log WHERE seq > 0 ORDER BY seq DESC LIMIT 1), 0) AS seq
        FROM store_meta m WHERE m.id = 1`,
   pointReadMessageById: `SELECT conversation_id, seq, id, actor_id, origin_node_id, class,
               body, body_bytes, body_sha256, body_ref_only, reply_to_message_id, created_at, rev
@@ -744,6 +744,9 @@ export class SpineBenchQueries {
     limit = 500,
     maxBytes = MAX_PAGE_RESPONSE_BYTES,
   ): { json: string; bytes: number; logRows: number; emitted: number; lastSeq: number; hasMore: boolean } {
+    if (!Number.isSafeInteger(afterSeq) || afterSeq < 0) {
+      throw new RangeError(`afterSeq must be a finite non-negative safe integer, got ${String(afterSeq)}`);
+    }
     const effectiveMaxBytes = clampWireMaxBytes(maxBytes);
     const envelopeBaseBytes = Buffer.byteLength(
       JSON.stringify({
