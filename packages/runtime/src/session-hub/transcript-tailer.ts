@@ -4,6 +4,11 @@ import { open, stat } from "node:fs/promises";
 import { classifyHarnessPrompt } from "@openscout/agent-sessions";
 import type { HubEventInput, HubHookHarness } from "@openscout/protocol";
 
+import {
+  CLAUDE_TRANSCRIPT_FORMAT,
+  CODEX_TRANSCRIPT_FORMAT,
+  usesCodexTranscriptFormat,
+} from "../harness-adapter/transcript-descriptors.js";
 import { extractCandidatePathsFromToolData, redactHookText } from "./hook-normalizer.js";
 
 export interface TranscriptTailOptions {
@@ -116,7 +121,7 @@ function parseClaudeLine(
     const text = extractTextFromContent(content);
     if (text) {
       events.push({
-        eventId: deterministicEventId([options.sessionId, "claude", baseKey, "turn.assistant"]),
+        eventId: deterministicEventId([options.sessionId, CLAUDE_TRANSCRIPT_FORMAT.eventSource, baseKey, "turn.assistant"]),
         kind: "turn.assistant",
         turnId,
         payload: {
@@ -137,7 +142,7 @@ function parseClaudeLine(
         const touched = extractCandidatePathsFromToolData(block.input, options.projectRoot);
         candidatePaths.push(...touched);
         events.push({
-          eventId: deterministicEventId([options.sessionId, "claude", baseKey, "tool.start", toolUseId]),
+          eventId: deterministicEventId([options.sessionId, CLAUDE_TRANSCRIPT_FORMAT.eventSource, baseKey, "tool.start", toolUseId]),
           kind: "tool.start",
           turnId,
           payload: {
@@ -168,7 +173,7 @@ function parseClaudeLine(
         const touched = extractCandidatePathsFromToolData(block.content, options.projectRoot);
         candidatePaths.push(...touched);
         events.push({
-          eventId: deterministicEventId([options.sessionId, "claude", baseKey, "tool.end", toolUseId]),
+          eventId: deterministicEventId([options.sessionId, CLAUDE_TRANSCRIPT_FORMAT.eventSource, baseKey, "tool.end", toolUseId]),
           kind: "tool.end",
           turnId,
           payload: {
@@ -185,7 +190,7 @@ function parseClaudeLine(
         const text = extractTextFromContent(content);
         if (text) {
           events.push({
-            eventId: deterministicEventId([options.sessionId, "claude", baseKey, "turn.user"]),
+            eventId: deterministicEventId([options.sessionId, CLAUDE_TRANSCRIPT_FORMAT.eventSource, baseKey, "turn.user"]),
             kind: "turn.user",
             turnId,
             payload: { text: truncateText(text, MAX_TEXT_CHARS) },
@@ -197,7 +202,7 @@ function parseClaudeLine(
       const text = extractTextFromContent(content);
       if (text) {
         events.push({
-          eventId: deterministicEventId([options.sessionId, "claude", baseKey, "turn.user"]),
+          eventId: deterministicEventId([options.sessionId, CLAUDE_TRANSCRIPT_FORMAT.eventSource, baseKey, "turn.user"]),
           kind: "turn.user",
           turnId,
           payload: { text: truncateText(text, MAX_TEXT_CHARS) },
@@ -216,7 +221,7 @@ function consumeCodexUserMessage(
   rawText: string,
   nativeId: string | null,
 ): string | null {
-  const classified = classifyHarnessPrompt("codex", rawText);
+  const classified = classifyHarnessPrompt(CODEX_TRANSCRIPT_FORMAT.promptHarness, rawText);
   if (classified?.harnessOnly) return null;
   const text = (classified?.words ?? rawText).trim();
   if (!text) return null;
@@ -277,7 +282,7 @@ function parseCodexLine(
       if (text && role === "assistant") {
         state.codexPendingUserPairs = [];
         events.push({
-          eventId: deterministicEventId([options.sessionId, "codex", lineKey, "turn.assistant"]),
+          eventId: deterministicEventId([options.sessionId, CODEX_TRANSCRIPT_FORMAT.eventSource, lineKey, "turn.assistant"]),
           kind: "turn.assistant",
           turnId,
           payload: { text: truncateText(text, MAX_TEXT_CHARS) },
@@ -288,7 +293,7 @@ function parseCodexLine(
         const operatorText = consumeCodexUserMessage(state, "response_item", text, nativeId);
         if (operatorText) {
           events.push({
-            eventId: deterministicEventId([options.sessionId, "codex", lineKey, "turn.user"]),
+            eventId: deterministicEventId([options.sessionId, CODEX_TRANSCRIPT_FORMAT.eventSource, lineKey, "turn.user"]),
             kind: "turn.user",
             turnId,
             payload: { text: truncateText(operatorText, MAX_TEXT_CHARS) },
@@ -303,7 +308,7 @@ function parseCodexLine(
       const touched = extractCandidatePathsFromToolData(parsedArgs, options.projectRoot);
       candidatePaths.push(...touched);
       events.push({
-        eventId: deterministicEventId([options.sessionId, "codex", lineKey, "tool.start", toolUseId]),
+        eventId: deterministicEventId([options.sessionId, CODEX_TRANSCRIPT_FORMAT.eventSource, lineKey, "tool.start", toolUseId]),
         kind: "tool.start",
         turnId,
         payload: {
@@ -322,7 +327,7 @@ function parseCodexLine(
       const touched = extractCandidatePathsFromToolData(parsedOutput, options.projectRoot);
       candidatePaths.push(...touched);
       events.push({
-        eventId: deterministicEventId([options.sessionId, "codex", lineKey, "tool.end", toolUseId]),
+        eventId: deterministicEventId([options.sessionId, CODEX_TRANSCRIPT_FORMAT.eventSource, lineKey, "tool.end", toolUseId]),
         kind: "tool.end",
         turnId,
         payload: {
@@ -344,7 +349,7 @@ function parseCodexLine(
     } else if (payloadType === "agent_message" && typeof payload.message === "string" && payload.message.trim()) {
       state.codexPendingUserPairs = [];
       events.push({
-        eventId: deterministicEventId([options.sessionId, "codex", lineKey, "turn.assistant"]),
+        eventId: deterministicEventId([options.sessionId, CODEX_TRANSCRIPT_FORMAT.eventSource, lineKey, "turn.assistant"]),
         kind: "turn.assistant",
         turnId,
         payload: { text: truncateText(payload.message.trim(), MAX_TEXT_CHARS) },
@@ -359,7 +364,7 @@ function parseCodexLine(
       const operatorText = consumeCodexUserMessage(state, "event_msg", payload.message, nativeId);
       if (operatorText) {
         events.push({
-          eventId: deterministicEventId([options.sessionId, "codex", lineKey, "turn.user"]),
+          eventId: deterministicEventId([options.sessionId, CODEX_TRANSCRIPT_FORMAT.eventSource, lineKey, "turn.user"]),
           kind: "turn.user",
           turnId,
           payload: { text: truncateText(operatorText, MAX_TEXT_CHARS) },
@@ -370,7 +375,7 @@ function parseCodexLine(
       state.codexSeenNativeUserIds.clear();
       state.codexPendingUserPairs = [];
       events.push({
-        eventId: deterministicEventId([options.sessionId, "codex", lineKey, "turn.done"]),
+        eventId: deterministicEventId([options.sessionId, CODEX_TRANSCRIPT_FORMAT.eventSource, lineKey, "turn.done"]),
         kind: "turn.done",
         turnId,
         payload: { reason: payloadType },
@@ -478,7 +483,7 @@ export class TranscriptTailer {
       }
       if (!isRecord(parsed)) continue;
 
-      const extracted = options.harness === "codex"
+      const extracted = usesCodexTranscriptFormat(options.harness)
         ? parseCodexLine(parsed, lineKey, options, now, state)
         : parseClaudeLine(parsed, lineKey, options, now);
 

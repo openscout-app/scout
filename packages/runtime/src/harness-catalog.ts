@@ -6,9 +6,14 @@ import { homedir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
 
 import { resolveCodexExecutableCandidateInputs, resolveCodexExecutableInventory, resolveCodexExecutableInventoryAsync, type CodexExecutableCandidate, type CodexExecutableInventory } from "@openscout/agent-sessions/codex-executable";
-import { harnessAuthModel } from "@openscout/agent-sessions/auth";
 import type { AgentCapability, AgentHarness } from "@openscout/protocol";
 
+import {
+  BUILT_IN_HARNESS_CATALOG,
+  CODEX_EXECUTABLE_BINARY_NAME,
+  DEFAULT_HARNESS_CATALOG_SUPPORT,
+  usesCustomCodexExecutableInventory,
+} from "./harness-adapter/catalog-descriptors.js";
 import { resolveOpenScoutSupportPaths } from "./support-paths.js";
 
 export const HARNESS_CATALOG_VERSION = 1;
@@ -166,453 +171,6 @@ export type HarnessCatalogAsyncLoadOptions = Omit<HarnessCatalogLoadOptions, "wh
   runCommand?: (command: string, context?: { signal?: AbortSignal }) => boolean | Promise<boolean>;
   signal?: AbortSignal;
 };
-
-const DEFAULT_SUPPORT: HarnessCatalogSupport = {
-  install: true,
-  workspace: false,
-  collaboration: false,
-  browser: false,
-  files: false,
-  tunnels: false,
-  onboarding: true,
-};
-
-/**
- * Derive a readiness config from the harness auth model
- * (`@openscout/agent-sessions/auth`), so credentials are declared once and
- * both readiness and redaction read the same list.
- *
- * Hand-written `anyOf` arrays drifted from what the harnesses actually read:
- * Claude's omitted `CLAUDE_CODE_OAUTH_TOKEN`, so a machine authenticated via
- * `claude setup-token` — the portable, subscription-billed path — reported as
- * not authenticated. Deriving keeps the two in step.
- *
- * `helper` credentials (Claude Code's `apiKeyHelper`) are skipped: they name a
- * command that returns a key rather than something whose presence is testable
- * here. Values that are not readiness signals on their own (refresh tokens)
- * are skipped too, while remaining subject to redaction.
- */
-function readinessFromAuthModel(harness: string): HarnessReadinessConfig | undefined {
-  const model = harnessAuthModel(harness);
-  if (!model) return undefined;
-
-  const anyOf: HarnessRequirement[] = [];
-  for (const credential of model.credentials) {
-    if (credential.kind === "env") {
-      if (credential.readinessSignal === false) continue;
-      anyOf.push({ kind: "env", key: credential.key });
-    } else if (credential.kind === "file") {
-      anyOf.push({
-        kind: "file",
-        path: credential.path,
-        label: credential.label ?? credential.path,
-        ...(credential.fileType ? { fileType: credential.fileType } : {}),
-      });
-    }
-  }
-  if (anyOf.length === 0) return undefined;
-
-  return {
-    anyOf,
-    ...(model.login ? { loginCommand: model.login.command } : {}),
-    ...(model.notReadyMessage ? { notReadyMessage: model.notReadyMessage } : {}),
-  };
-}
-
-const BUILT_IN_HARNESS_CATALOG: HarnessCatalogEntry[] = [
-  {
-    name: "claude",
-    harness: "claude",
-    label: "Claude Code",
-    description: "Anthropic's CLI coding agent",
-    homepage: "https://claude.ai/claude-code",
-    tags: ["coding", "cli", "anthropic"],
-    featured: true,
-    order: 1,
-    support: {
-      ...DEFAULT_SUPPORT,
-      workspace: true,
-      collaboration: true,
-    },
-    install: {
-      binary: "claude",
-      requires: ["node"],
-      macos: "npm install -g @anthropic-ai/claude-code",
-      linux: "npm install -g @anthropic-ai/claude-code",
-      windows: "npm install -g @anthropic-ai/claude-code",
-    },
-    readiness: readinessFromAuthModel("claude"),
-    resume: {
-      command: "claude",
-      sessionFlag: "--resume",
-    },
-    sessionDefaults: {
-      defaultTransport: "tmux",
-      fallbackTransports: ["claude_stream_json"],
-    },
-    capabilities: ["chat", "invoke", "deliver", "summarize", "review"],
-  },
-  {
-    name: "grok",
-    harness: "grok",
-    label: "Grok CLI",
-    description: "xAI's interactive Grok CLI coding agent",
-    homepage: "https://grok.com",
-    tags: ["coding", "cli", "xai", "grok"],
-    featured: true,
-    order: 2,
-    support: {
-      ...DEFAULT_SUPPORT,
-      workspace: true,
-      collaboration: true,
-    },
-    install: {
-      binary: "grok",
-      requires: ["curl"],
-      macos: "curl -fsSL https://grok.com/install.sh | bash",
-      linux: "curl -fsSL https://grok.com/install.sh | bash",
-    },
-    readiness: readinessFromAuthModel("grok"),
-    resume: {
-      command: "grok",
-      sessionFlag: "--resume",
-    },
-    sessionDefaults: {
-      defaultHarness: "grok-acp",
-      defaultTransport: "grok_acp",
-    },
-    capabilities: ["chat", "invoke", "deliver", "summarize", "review"],
-    metadata: {
-      invocationModel: "tmux_interactive",
-    },
-  },
-  {
-    name: "codex",
-    harness: "codex",
-    label: "Codex",
-    description: "OpenAI's CLI coding agent",
-    homepage: "https://github.com/openai/codex",
-    tags: ["coding", "cli", "openai"],
-    featured: true,
-    order: 3,
-    support: {
-      ...DEFAULT_SUPPORT,
-      workspace: true,
-      collaboration: true,
-    },
-    install: {
-      binary: "codex",
-      requires: ["node"],
-      macos: "npm install -g @openai/codex",
-      linux: "npm install -g @openai/codex",
-      windows: "npm install -g @openai/codex",
-    },
-    readiness: {
-      anyOf: [
-        { kind: "env", key: "OPENAI_API_KEY" },
-        { kind: "file", path: "~/.codex/auth.json", label: "~/.codex/auth.json", fileType: "file" },
-      ],
-      loginCommand: "codex login",
-      notReadyMessage: "Codex is installed but not authenticated yet.",
-    },
-    resume: {
-      command: "codex",
-      sessionFlag: "resume",
-      cwdFlag: "-C",
-    },
-    sessionDefaults: {
-      defaultTransport: "codex_app_server",
-    },
-    capabilities: ["chat", "invoke", "deliver", "review", "execute"],
-  },
-  {
-    name: "grok-acp",
-    harness: "grok-acp",
-    label: "Grok ACP",
-    description: "xAI's Grok CLI coding agent over ACP",
-    homepage: "https://docs.x.ai/build/overview",
-    tags: ["coding", "cli", "xai", "acp"],
-    featured: true,
-    order: 3,
-    support: {
-      ...DEFAULT_SUPPORT,
-      workspace: true,
-      collaboration: true,
-      files: true,
-    },
-    install: {
-      binary: "grok",
-      macos: "curl -fsSL https://x.ai/cli/install.sh | bash",
-      linux: "curl -fsSL https://x.ai/cli/install.sh | bash",
-      windows: "irm https://x.ai/cli/install.ps1 | iex",
-    },
-    readiness: readinessFromAuthModel("grok-acp"),
-    sessionDefaults: {
-      defaultTransport: "grok_acp",
-    },
-    capabilities: ["chat", "invoke", "deliver", "review", "execute"],
-    metadata: {
-      adapterType: "grok-acp",
-      transport: "acp_stdio",
-    },
-  },
-  {
-    name: "kimi",
-    harness: "kimi",
-    label: "Kimi Code",
-    description: "Kimi Code CLI coding agent over ACP",
-    homepage: "https://www.kimi.com/code/docs/en/",
-    tags: ["coding", "cli", "kimi", "moonshot", "acp"],
-    featured: true,
-    order: 4,
-    support: {
-      ...DEFAULT_SUPPORT,
-      workspace: true,
-      collaboration: true,
-      files: true,
-    },
-    install: {
-      binary: "kimi",
-      requires: ["curl"],
-      macos: "curl -fsSL https://code.kimi.com/kimi-code/install.sh | bash",
-      linux: "curl -fsSL https://code.kimi.com/kimi-code/install.sh | bash",
-      windows: "irm https://code.kimi.com/kimi-code/install.ps1 | iex",
-    },
-    readiness: {
-      anyOf: [
-        { kind: "file", path: "~/.kimi-code/credentials", label: "~/.kimi-code/credentials", fileType: "directory" },
-      ],
-      loginCommand: "kimi login",
-      notReadyMessage: "Kimi Code is installed but still needs a cached login from kimi login.",
-    },
-    sessionDefaults: {
-      defaultTransport: "kimi_acp",
-    },
-    capabilities: ["chat", "invoke", "deliver", "review", "execute"],
-    metadata: {
-      adapterType: "kimi-acp",
-      transport: "acp_stdio",
-    },
-  },
-  {
-    name: "opencode",
-    harness: "opencode",
-    // `oc` is a short handle for this harness. `opencode2` is deliberately NOT
-    // an alias: product-V2 is a breaking /api + SSE integration (separate
-    // `opencode-v2` adapter against the registered `opencode2` service), not a
-    // spelling of V1-over-ACP. A route asking for it must fail closed until V2
-    // is a distinct, routable harness.
-    aliases: ["oc"],
-    label: "OpenCode",
-    description: "OpenCode's coding agent over ACP, fronting many model vendors via OpenCode Zen",
-    homepage: "https://opencode.ai/docs/",
-    tags: ["coding", "cli", "opencode", "acp"],
-    featured: true,
-    order: 4,
-    support: {
-      ...DEFAULT_SUPPORT,
-      workspace: true,
-      collaboration: true,
-      files: true,
-    },
-    install: {
-      binary: "opencode",
-      requires: ["curl"],
-      macos: "curl -fsSL https://opencode.ai/install | bash",
-      linux: "curl -fsSL https://opencode.ai/install | bash",
-      windows: "irm https://opencode.ai/install.ps1 | iex",
-    },
-    readiness: readinessFromAuthModel("opencode"),
-    resume: {
-      command: "opencode",
-      sessionFlag: "--session",
-    },
-    sessionDefaults: {
-      defaultTransport: "opencode_acp",
-    },
-    capabilities: ["chat", "invoke", "deliver", "review", "execute"],
-    metadata: {
-      adapterType: "opencode-acp",
-      transport: "acp_stdio",
-    },
-  },
-  {
-    name: "cursor",
-    harness: "cursor",
-    label: "Cursor CLI",
-    description: "Cursor's coding agent over its official ACP stdio interface",
-    homepage: "https://cursor.com/docs/cli/acp",
-    tags: ["coding", "cli", "cursor", "acp"],
-    featured: true,
-    order: 4,
-    support: {
-      ...DEFAULT_SUPPORT,
-      workspace: true,
-      collaboration: true,
-      files: true,
-    },
-    install: {
-      binary: "cursor-agent",
-      requires: ["curl"],
-      macos: "curl -fsSL https://cursor.com/install | bash",
-      linux: "curl -fsSL https://cursor.com/install | bash",
-      windows: "irm 'https://cursor.com/install?win32=true' | iex",
-      verify: "cursor-agent --version >/dev/null 2>&1",
-    },
-    readiness: {
-      healthcheckCommand: "cursor-agent status >/dev/null 2>&1",
-      loginCommand: "cursor-agent login",
-      notReadyMessage: "Cursor CLI is installed but still needs cursor-agent login or CURSOR_API_KEY.",
-    },
-    sessionDefaults: {
-      defaultTransport: "cursor_acp",
-    },
-    capabilities: ["chat", "invoke", "deliver", "review", "execute"],
-    metadata: {
-      adapterType: "cursor-acp",
-      transport: "acp_stdio",
-    },
-  },
-  {
-    name: "antigravity",
-    harness: "antigravity",
-    aliases: ["agy", "antigravity-acp"],
-    label: "Google Antigravity",
-    description: "Google's Antigravity CLI over the Agent Client Protocol",
-    homepage: "https://antigravity.google/docs/ide/extensions/acp",
-    tags: ["coding", "cli", "google", "gemini", "acp"],
-    featured: true,
-    order: 4,
-    support: { ...DEFAULT_SUPPORT, workspace: true, collaboration: true, files: true },
-    install: {
-      binary: "agy",
-      macos: "curl -fsSL https://antigravity.google/cli/install.sh | bash",
-      linux: "curl -fsSL https://antigravity.google/cli/install.sh | bash",
-    },
-    readiness: {
-      loginCommand: "agy acp --login",
-      healthcheckCommand: "agy models",
-    },
-    resume: {
-      command: "agy",
-      sessionFlag: "--resume",
-    },
-    // ACP is the primary blessed transport for Antigravity; tmux stays available on request.
-    sessionDefaults: { defaultTransport: "antigravity_acp", fallbackTransports: ["tmux"] },
-    capabilities: ["chat", "invoke", "deliver", "execute"],
-    metadata: { adapterType: "antigravity-acp", transport: "acp_stdio" },
-  },
-  {
-    name: "devin",
-    harness: "devin",
-    label: "Devin",
-    description: "Cognition's Devin CLI coding agent over ACP",
-    homepage: "https://docs.devin.ai/cli",
-    tags: ["coding", "cli", "devin", "cognition", "acp"],
-    featured: true,
-    order: 4,
-    support: {
-      ...DEFAULT_SUPPORT,
-      workspace: true,
-      collaboration: true,
-      files: true,
-    },
-    install: {
-      binary: "devin",
-      requires: ["curl"],
-      macos: "brew install --cask devin-cli",
-      linux: "curl -fsSL https://cli.devin.ai/install.sh | bash",
-      windows: "irm https://cli.devin.ai/install.ps1 | iex",
-      verify: "devin --version >/dev/null 2>&1",
-    },
-    readiness: readinessFromAuthModel("devin"),
-    sessionDefaults: {
-      defaultTransport: "devin_acp",
-    },
-    capabilities: ["chat", "invoke", "deliver", "review", "execute"],
-    metadata: {
-      adapterType: "devin-acp",
-      transport: "acp_stdio",
-    },
-  },
-  {
-    name: "flue",
-    harness: "flue",
-    label: "Flue",
-    description: "Agentic runtime and execution harness from the Astro ecosystem",
-    tags: ["agent-runtime", "cli", "orchestration"],
-    featured: true,
-    order: 5,
-    support: {
-      ...DEFAULT_SUPPORT,
-      workspace: true,
-      collaboration: true,
-      files: true,
-    },
-    install: {
-      binary: "flue",
-      requires: ["bun"],
-    },
-    readiness: {
-      anyOf: [
-        { kind: "env", key: "MINIMAX_API_KEY" },
-        { kind: "env", key: "ANTHROPIC_API_KEY" },
-        { kind: "env", key: "OPENAI_API_KEY" },
-        { kind: "env", key: "OPENROUTER_API_KEY" },
-      ],
-      notReadyMessage: "Flue is installed but no provider API key is configured yet.",
-    },
-    capabilities: ["chat", "invoke", "deliver", "review", "execute"],
-    metadata: {
-      invocationModel: "runtime_managed",
-    },
-  },
-  {
-    name: "pi",
-    harness: "pi",
-    label: "Pi",
-    description: "pi.dev's CLI coding agent with provider and extension support",
-    homepage: "https://pi.dev/docs/latest/quickstart",
-    tags: ["coding", "cli", "pi"],
-    featured: true,
-    order: 6,
-    support: {
-      ...DEFAULT_SUPPORT,
-      workspace: true,
-      collaboration: true,
-      files: true,
-    },
-    install: {
-      binary: "pi",
-      requires: ["node"],
-      macos: "npm install -g @earendil-works/pi-coding-agent",
-      linux: "npm install -g @earendil-works/pi-coding-agent",
-      windows: "npm install -g @earendil-works/pi-coding-agent",
-    },
-    readiness: {
-      anyOf: [
-        { kind: "file", path: "~/.pi/agent/auth.json", label: "~/.pi/agent/auth.json", fileType: "file" },
-        { kind: "env", key: "ANTHROPIC_API_KEY" },
-        { kind: "env", key: "OPENAI_API_KEY" },
-        { kind: "env", key: "OPENROUTER_API_KEY" },
-        { kind: "env", key: "XAI_API_KEY" },
-        { kind: "env", key: "SCOUT_XAI_API_KEY" },
-        { kind: "env", key: "MINIMAX_API_KEY" },
-        { kind: "env", key: "GEMINI_API_KEY" },
-      ],
-      loginCommand: "pi /login",
-      notReadyMessage: "Configure Pi with pi /login, a provider API key, or a provider extension; verify pi -p before retrying scout ask --harness pi.",
-    },
-    sessionDefaults: {
-      defaultTransport: "pi_rpc",
-    },
-    resume: {
-      command: "pi",
-      sessionFlag: "--resume",
-    },
-    capabilities: ["chat", "invoke", "deliver", "review", "execute"],
-  },
-];
 
 function expandHomePath(value: string): string {
   const home = process.env.HOME?.trim() || homedir();
@@ -945,7 +503,7 @@ export function mergeHarnessCatalogEntries(
       tags: [...override.tags],
       featured: override.featured,
       order: override.order,
-      support: mergeSupport(DEFAULT_SUPPORT, override.support),
+      support: mergeSupport(DEFAULT_HARNESS_CATALOG_SUPPORT, override.support),
       install: mergeInstall(undefined, override.install),
       readiness: mergeReadiness(undefined, override.readiness),
       launch: mergeLaunch(undefined, override.launch),
@@ -1073,21 +631,22 @@ export function evaluateHarnessReadiness(
   const { platform, env, whichBinary, requirementExists, executableExists, systemDirectories } = readinessInputs(options);
   const runCommand = options.runCommand ?? ((command: string) => defaultRunCommand(command, platform));
   const binary = entry.install?.binary;
-  const codexInventory = entry.name === "codex" && !options.whichBinary && !options.localOnly
+  const useCustomCodexInventory = usesCustomCodexExecutableInventory(entry.name);
+  const codexInventory = useCustomCodexInventory && !options.whichBinary && !options.localOnly
     ? resolveCodexExecutableInventory(env)
     : null;
   // Presence is not execution resolution: onboarding never version-ranks or
   // starts Codex. The task-launch resolver retains its existing policy.
-  const localCodex = entry.name === "codex" && !options.whichBinary && options.localOnly
-    ? [...resolveCodexExecutableCandidateInputs(env), ...systemDirectories.map((directory) => ({ path: join(directory, "codex"), source: "path" as const }))].find((candidate) =>
-      candidate.source !== "fallback" && candidate.path !== "codex" && executableExists(candidate.path))
+  const localCodex = useCustomCodexInventory && !options.whichBinary && options.localOnly
+    ? [...resolveCodexExecutableCandidateInputs(env), ...systemDirectories.map((directory) => ({ path: join(directory, CODEX_EXECUTABLE_BINARY_NAME), source: "path" as const }))].find((candidate) =>
+      candidate.source !== "fallback" && candidate.path !== CODEX_EXECUTABLE_BINARY_NAME && executableExists(candidate.path))
     : null;
-  const windowsCodexPath = !localCodex && entry.name === "codex" && !options.whichBinary && options.localOnly && platform === "win32"
-    ? localBinaryPath("codex", env, platform, executableExists, systemDirectories) : null;
+  const windowsCodexPath = !localCodex && useCustomCodexInventory && !options.whichBinary && options.localOnly && platform === "win32"
+    ? localBinaryPath(CODEX_EXECUTABLE_BINARY_NAME, env, platform, executableExists, systemDirectories) : null;
   const binaryPath = codexInventory
     ? (codexInventory.selected && (codexInventory.selected.source !== "fallback" || codexInventory.selected.versionRaw)
       ? codexInventory.selectedPath : null)
-    : entry.name === "codex" && !options.whichBinary && options.localOnly
+    : useCustomCodexInventory && !options.whichBinary && options.localOnly
       ? localCodex?.path ?? windowsCodexPath
       : (binary ? whichBinary(binary) : null);
   const verifyCommand = options.localOnly
@@ -1164,19 +723,20 @@ async function evaluateReadinessAsync(
   const runCommand = options.runCommand ?? (async (command: string) =>
     (await execCatalogFile(platform === "win32" ? "cmd.exe" : "sh",
       platform === "win32" ? ["/d", "/s", "/c", command] : ["-lc", command], commandEnv, false, signal)) !== null);
-  const codexInventory = entry.name === "codex" && !options.whichBinary && !options.localOnly
+  const useCustomCodexInventory = usesCustomCodexExecutableInventory(entry.name);
+  const codexInventory = useCustomCodexInventory && !options.whichBinary && !options.localOnly
     ? await resolveCodexExecutableInventoryAsync(env, { signal }) : null;
   signal?.throwIfAborted();
-  const localCodex = entry.name === "codex" && !options.whichBinary && options.localOnly
-    ? [...resolveCodexExecutableCandidateInputs(env), ...systemDirectories.map((directory) => ({ path: join(directory, "codex"), source: "path" as const }))].find((candidate) =>
-      candidate.source !== "fallback" && candidate.path !== "codex" && executableExists(candidate.path)) : null;
-  const windowsCodexPath = !localCodex && entry.name === "codex" && !options.whichBinary && options.localOnly && platform === "win32"
-    ? localBinaryPath("codex", env, platform, executableExists, systemDirectories) : null;
+  const localCodex = useCustomCodexInventory && !options.whichBinary && options.localOnly
+    ? [...resolveCodexExecutableCandidateInputs(env), ...systemDirectories.map((directory) => ({ path: join(directory, CODEX_EXECUTABLE_BINARY_NAME), source: "path" as const }))].find((candidate) =>
+      candidate.source !== "fallback" && candidate.path !== CODEX_EXECUTABLE_BINARY_NAME && executableExists(candidate.path)) : null;
+  const windowsCodexPath = !localCodex && useCustomCodexInventory && !options.whichBinary && options.localOnly && platform === "win32"
+    ? localBinaryPath(CODEX_EXECUTABLE_BINARY_NAME, env, platform, executableExists, systemDirectories) : null;
   const binary = entry.install?.binary;
   const binaryPath = codexInventory
     ? (codexInventory.selected && (codexInventory.selected.source !== "fallback" || codexInventory.selected.versionRaw)
       ? codexInventory.selectedPath : null)
-    : entry.name === "codex" && !options.whichBinary && options.localOnly
+    : useCustomCodexInventory && !options.whichBinary && options.localOnly
       ? localCodex?.path ?? windowsCodexPath : (binary ? await whichBinary(binary, { signal }) : null);
   signal?.throwIfAborted();
   const verifyCommand = options.localOnly ? undefined

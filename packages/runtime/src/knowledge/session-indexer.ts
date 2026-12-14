@@ -1,5 +1,14 @@
 import { Database } from "bun:sqlite";
 import { claudeProjectForPath, claudeProjectRoots } from "../claude-projects.js";
+import {
+  INDEXED_SESSION_HARNESSES,
+  discoverIndexedSessionRoots,
+  dispatchIndexedSessionHarness,
+  indexedSessionSidecarKind,
+  indexedSessionUsesClaudeProjectMirror,
+  isIndexedSessionTranscriptFile,
+  type IndexedSessionHarness,
+} from "../harness-adapter/transcript-descriptors.js";
 import { stripHarnessBoilerplate, stripHarnessValue } from "./boilerplate.js";
 import { knowledgeIndexEnabled, KNOWLEDGE_INDEX_OFF } from "./settings.js";
 import { createHash } from "node:crypto";
@@ -75,7 +84,7 @@ export interface IndexRecentSessionKnowledgeResult {
   sessions: IndexedSessionKnowledgeSummary[];
 }
 
-type Harness = "codex" | "claude" | "kimi" | "antigravity";
+type Harness = IndexedSessionHarness;
 
 type SessionFile = {
   harness: Harness;
@@ -131,7 +140,7 @@ const EVENT_WINDOW_RECORDS = 350;
 const EVENT_CHUNK_RECORDS = 50;
 const DEFAULT_DAYS = 3;
 const DEFAULT_LIMIT = 220;
-const KNOWN_HARNESSES: readonly Harness[] = ["codex", "claude", "kimi", "antigravity"];
+const KNOWN_HARNESSES: readonly Harness[] = INDEXED_SESSION_HARNESSES;
 
 function clampPositiveInt(value: number | undefined, fallback: number, max: number): number {
   if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) return fallback;
@@ -174,18 +183,11 @@ function normalizeHarnessFilter(value: string | string[] | undefined): Set<Harne
 
 function sessionRoots(harnessFilter: Set<Harness> | null): Array<{ harness: Harness; root: string }> {
   const home = homedir();
-  const kimiHome = process.env.KIMI_CODE_HOME?.trim() || join(home, ".kimi-code");
-  const antigravityConfigured = process.env.OPENSCOUT_TAIL_ANTIGRAVITY_ROOT?.trim();
-  const antigravityRoots = antigravityConfigured
-    ? [join(antigravityConfigured, "brain")]
-    : [join(home, ".gemini", "antigravity-cli", "brain"), join(home, ".gemini", "antigravity", "brain")];
-  const roots: Array<{ harness: Harness; root: string }> = [
-    { harness: "codex", root: process.env.OPENSCOUT_TAIL_CODEX_SESSIONS_ROOT ?? join(home, ".codex", "sessions") },
-    { harness: "codex", root: join(home, ".openai-codex", "sessions") },
-    ...claudeProjectRoots(home).map(({ root }) => ({ harness: "claude" as const, root })),
-    { harness: "kimi", root: process.env.OPENSCOUT_TAIL_KIMI_SESSIONS_ROOT ?? join(kimiHome, "sessions") },
-    ...antigravityRoots.map((root) => ({ harness: "antigravity" as const, root })),
-  ];
+  const roots = discoverIndexedSessionRoots({
+    homeDir: home,
+    env: process.env,
+    claudeProjectRoots: claudeProjectRoots(home),
+  });
   return roots.filter((entry, index, entries) =>
     existsSync(entry.root)
     && (harnessFilter == null || harnessFilter.has(entry.harness))
@@ -194,11 +196,7 @@ function sessionRoots(harnessFilter: Set<Harness> | null): Array<{ harness: Harn
 }
 
 function isHarnessTranscriptFile(harness: Harness, entry: string): boolean {
-  // Kimi stores many JSONL-adjacent artifacts; only wire.jsonl is the transcript spine.
-  if (harness === "kimi") return entry === "wire.jsonl";
-  // Antigravity stores both transcript.jsonl (compact) and transcript_full.jsonl; index the compact spine once.
-  if (harness === "antigravity") return entry === "transcript.jsonl";
-  return entry.endsWith(".jsonl");
+  return isIndexedSessionTranscriptFile(harness, entry);
 }
 
 function resolveLookbackMs(input: IndexRecentSessionKnowledgeInput): { cutoffMs: number; days: number; hours?: number } {
@@ -267,11 +265,12 @@ async function parseJsonl(file: SessionFile): Promise<ParseResult> {
   let cwd: string | null = null;
   let sessionId: string | null = null;
 
-  if (file.harness === "kimi") {
+  const sidecarKind = indexedSessionSidecarKind(file.harness);
+  if (sidecarKind === "wire_state") {
     const state = readKimiSessionState(file.path);
     cwd = state.cwd;
     sessionId = state.sessionId;
-  } else if (file.harness === "antigravity") {
+  } else if (sidecarKind === "brain_state") {
     const state = readAntigravitySessionState(file.path);
     cwd = state.cwd;
     sessionId = state.sessionId;
@@ -340,10 +339,12 @@ function normalizeRecord(
   sourceOffset: number,
   harness: Harness,
 ): NormalizedRecord {
-  if (harness === "codex") return normalizeCodex(obj, i, sourceOffset);
-  if (harness === "claude") return normalizeClaude(obj, i, sourceOffset);
-  if (harness === "antigravity") return normalizeAntigravity(obj, i, sourceOffset);
-  return normalizeKimi(obj, i, sourceOffset);
+  return dispatchIndexedSessionHarness(harness, {
+    codex: () => normalizeCodex(obj, i, sourceOffset),
+    claude: () => normalizeClaude(obj, i, sourceOffset),
+    kimi: () => normalizeKimi(obj, i, sourceOffset),
+    antigravity: () => normalizeAntigravity(obj, i, sourceOffset),
+  });
 }
 
 function normalizeCodex(
@@ -711,10 +712,11 @@ function inferCwd(record: NormalizedRecord): string | null {
 }
 
 function inferSessionId(record: NormalizedRecord, file: SessionFile): string | null {
-  if (file.harness === "kimi") {
+  const sidecarKind = indexedSessionSidecarKind(file.harness);
+  if (sidecarKind === "wire_state") {
     return readKimiSessionState(file.path).sessionId;
   }
-  if (file.harness === "antigravity") {
+  if (sidecarKind === "brain_state") {
     return readAntigravitySessionState(file.path).sessionId;
   }
   return record.refs?.sessionId
@@ -806,10 +808,10 @@ function sourceRefWithRecordRange(ref: KnowledgeSourceRef, range: [number, numbe
 }
 
 function projectName(cwd: string | null, file: SessionFile): string {
-  const claude = file.harness === "claude" ? claudeProjectForPath(file.path) : undefined;
+  const claude = indexedSessionUsesClaudeProjectMirror(file.harness) ? claudeProjectForPath(file.path) : undefined;
   if (claude?.mirror) return claude.folder;
   if (cwd) return basename(cwd);
-  if (claude) return claude.folder.replace(/^-/, "").split("-").filter(Boolean).pop() || "claude";
+  if (claude) return claude.folder.replace(/^-/, "").split("-").filter(Boolean).pop() || file.harness;
   return basename(file.path).replace(/\.jsonl$/u, "");
 }
 
@@ -822,13 +824,14 @@ function titleFor(file: SessionFile, parse: ParseResult, project: string): strin
   });
   // Kimi (and any future harness) may expose a durable session title in state;
   // prefer it over reconstructing from the first user turn.
-  if (file.harness === "kimi") {
+  const sidecarKind = indexedSessionSidecarKind(file.harness);
+  if (sidecarKind === "wire_state") {
     const stateTitle = readKimiSessionState(file.path).title;
     if (stateTitle) {
       return `${capitalize(file.harness)} ${project} ${date} - ${trimOneLine(stripHarnessBoilerplate(stateTitle), 82)}`;
     }
   }
-  if (file.harness === "antigravity") {
+  if (sidecarKind === "brain_state") {
     const stateTitle = readAntigravitySessionState(file.path).title;
     if (stateTitle) {
       return `${capitalize(file.harness)} ${project} ${date} - ${trimOneLine(stripHarnessBoilerplate(stateTitle), 82)}`;
@@ -1687,10 +1690,11 @@ async function transcriptHead(file: SessionFile): Promise<{ cwd: string | null; 
   let cwd: string | null = null;
   const kimiAgent = basename(dirname(file.path));
   const kimiSession = basename(dirname(dirname(dirname(file.path))));
-  let sessionId: string | null = file.harness === "kimi"
+  const sidecarKind = indexedSessionSidecarKind(file.harness);
+  let sessionId: string | null = sidecarKind === "wire_state"
     ? (kimiAgent === "main" ? kimiSession : `${kimiSession}:${kimiAgent}`)
     : null;
-  if (file.harness === "antigravity") {
+  if (sidecarKind === "brain_state") {
     const state = readAntigravitySessionState(file.path);
     cwd = state.cwd;
     sessionId = state.sessionId;
