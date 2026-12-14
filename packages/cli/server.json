@@ -22,5 +22,11 @@
       ],
       "transport": { "type": "stdio" }
     }
+  ],
+  "remotes": [
+    {
+      "type": "streamable-http",
+      "url": "https://mcp.openscout.app"
+    }
   ]
 }
