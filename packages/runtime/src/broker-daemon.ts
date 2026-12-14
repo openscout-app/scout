@@ -392,6 +392,7 @@ import { BrokerControlStreamService } from "./broker-control-stream-service.js";
 import { json } from "./broker-http-helpers.js";
 import { targetSkills } from "./broker-skills.js";
 import { createBrokerHttpRouter, type BrokerHttpRouterDeps } from "./broker-http-router.js";
+import { createSpineDaemonBridge } from "./spine/daemon-bridge.js";
 import { BrokerRequestReceipts, ProvenRequestFailure, RetryablePreEffectFailure } from "./broker-request-receipts.js";
 import { resolveSessionWorkspace } from "./agent-workspace.js";
 import { WorktreeRetirementService } from "./agent-workspace-retirement.js";
@@ -1066,6 +1067,13 @@ const mcpEvents = process.env.OPENSCOUT_MCP_EVENTS === "1" && sharedControlPlane
       channel: (id) => runtime.conversation(id),
     }, { permits: (principal, target) => operatorHub.permits(principal, { ...target, host: nodeId }) })
   : undefined;
+const spineBridge = await createSpineDaemonBridge({
+  controlHome,
+  journalPath,
+  nodeId,
+  env: process.env,
+  log: (message) => console.log(message),
+});
 const durableStore = new BrokerDurableStore({
   memoryMaintenance,
   deferProjection: () => deferStartupProjection,
@@ -1075,7 +1083,10 @@ const durableStore = new BrokerDurableStore({
   threadEvents,
   eventPublisher: { notifyCommitted(entries) {
     try { jetStreamService?.notifyCommitted(entries); }
-    finally { mcpEvents?.capture(entries); }
+    finally {
+      try { mcpEvents?.capture(entries); }
+      finally { spineBridge?.notifyCommitted(entries); }
+    }
   } },
 });
 // Before the broker admits a single write: a first-enable `now` boundary has
@@ -5688,6 +5699,9 @@ async function routeBrokerHttpRequest(
   request: RuntimeHttpRequestLike,
   response: RuntimeHttpResponseLike,
 ): Promise<void> {
+  if (spineBridge && await spineBridge.handleNodeRequest(request, response)) {
+    return;
+  }
   if (!startupTrafficGate.admits(request.method, request.url ?? "/")) {
     const startup = startupTrafficGate.snapshot();
     json(response, 503, {
@@ -6428,6 +6442,7 @@ async function shutdownBroker(exitCode = 0): Promise<void> {
   sharedControlPlaneStore?.close();
   historicalReader.close();
   await Promise.all([closeServer(socketServer), closeServer(server)]);
+  spineBridge?.close();
   await journal.close();
   await unlink(brokerSocketPath).catch(() => undefined);
   await unlink(resolveOpenScoutSupportPaths().hostInfoPath).catch(() => undefined);

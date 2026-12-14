@@ -13,28 +13,45 @@ const DEFAULT_MAX_PENDING_FRAMES = 32;
 export type ParsedStreamCursor = {
   after: number;
   storeEpoch?: number;
+  storeId?: string;
 };
 
 /**
  * Parses SSE `Last-Event-ID` or query cursor.
- * Accepts `<storeEpoch>:<seq>` or bare `<seq>`.
+ * Accepts `<storeId>:<storeEpoch>:<seq>`, `<storeEpoch>:<seq>`, or bare `<seq>`.
  */
 export function parseStreamCursor(raw: string): ParsedStreamCursor {
   const trimmed = raw.trim();
   if (!trimmed) {
     throw new SpineError(400, "invalid_cursor", "Empty stream cursor.");
   }
-  const colon = trimmed.indexOf(":");
-  if (colon >= 0) {
-    const epochStr = trimmed.slice(0, colon);
-    const seqStr = trimmed.slice(colon + 1);
-    if (!/^\d+$/.test(epochStr) || !/^\d+$/.test(seqStr)) {
+  const lastColon = trimmed.lastIndexOf(":");
+  if (lastColon >= 0) {
+    const seqStr = trimmed.slice(lastColon + 1);
+    const prefix = trimmed.slice(0, lastColon);
+    if (!/^\d+$/.test(seqStr) || prefix.length === 0) {
       throw new SpineError(400, "invalid_cursor", `Invalid stream cursor "${raw}".`);
     }
-    return {
-      storeEpoch: Number.parseInt(epochStr, 10),
-      after: Number.parseInt(seqStr, 10),
-    };
+    const after = Number.parseInt(seqStr, 10);
+    if (/^\d+$/.test(prefix)) {
+      return {
+        storeEpoch: Number.parseInt(prefix, 10),
+        after,
+      };
+    }
+    const prevColon = prefix.lastIndexOf(":");
+    if (prevColon > 0) {
+      const storeId = prefix.slice(0, prevColon);
+      const epochStr = prefix.slice(prevColon + 1);
+      if (storeId.length > 0 && /^\d+$/.test(epochStr)) {
+        return {
+          storeId,
+          storeEpoch: Number.parseInt(epochStr, 10),
+          after,
+        };
+      }
+    }
+    throw new SpineError(400, "invalid_cursor", `Invalid stream cursor "${raw}".`);
   }
   if (!/^\d+$/.test(trimmed)) {
     throw new SpineError(400, "invalid_cursor", `Invalid stream cursor "${raw}".`);
@@ -215,6 +232,10 @@ export function openSpineChangeStream(options: SpineChangeStreamOptions): SpineC
             cleanup();
             try { controller.close(); } catch {}
           }, { once: true });
+        }
+        // Flush HTTP 200 SSE headers immediately when the client connects caught up at head.
+        if (pendingChanges.length === 0) {
+          controller.enqueue(encoder.encode(`: connected ${initial.head.storeEpoch}:${cursor}\n\n`));
         }
       },
       async pull(controller) {

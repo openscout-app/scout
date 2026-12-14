@@ -157,16 +157,18 @@ export function createSpineHttpHandler(deps: SpineHttpDeps): (request: Request) 
 
         let after = 0;
         let storeEpoch = parseOptionalInt(url.searchParams.get("storeEpoch"), "storeEpoch") ?? headerStore.storeEpoch;
-        const storeId = url.searchParams.get("storeId") ?? headerStore.storeId;
+        let storeId = url.searchParams.get("storeId") ?? headerStore.storeId;
 
         if (lastEventId && lastEventId.trim()) {
           const parsed = parseStreamCursor(lastEventId);
           after = parsed.after;
           if (parsed.storeEpoch !== undefined) storeEpoch = parsed.storeEpoch;
+          if (parsed.storeId !== undefined) storeId = parsed.storeId;
         } else if (afterParam !== null && afterParam.trim()) {
           const parsed = parseStreamCursor(afterParam);
           after = parsed.after;
           if (parsed.storeEpoch !== undefined) storeEpoch = parsed.storeEpoch;
+          if (parsed.storeId !== undefined) storeId = parsed.storeId;
         }
 
         const batchLimit = parseOptionalInt(url.searchParams.get("limit"), "limit");
@@ -203,7 +205,7 @@ export function createSpineHttpHandler(deps: SpineHttpDeps): (request: Request) 
         } catch {
           throw new SpineError(400, "invalid_command", "Request body must be valid JSON.");
         }
-        const result = deps.writer.commit(payload as SpineCommand);
+        const result = deps.writer.commit(normalizeIncomingCommand(payload));
         const head = deps.reader.head();
         return jsonResponse(result.replayed ? 200 : 201, result, head);
       }
@@ -277,7 +279,37 @@ function safeReadHead(reader: SpineReaderPool): SpineHead {
   }
 }
 
-function isSpineRoutePath(pathname: string): boolean {
+function normalizeIncomingCommand(raw: unknown): SpineCommand {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return raw as SpineCommand;
+  }
+  const obj = raw as Record<string, unknown>;
+  if (typeof obj.op === "string" || typeof obj.operation !== "string") {
+    return raw as SpineCommand;
+  }
+  const base: Record<string, unknown> = {
+    op: obj.operation,
+    idem: obj.idem,
+    ...(obj.requesterId !== undefined ? { requesterId: obj.requesterId } : {}),
+    ...(obj.requestId !== undefined ? { requestId: obj.requestId } : {}),
+    ...(obj.ts !== undefined ? { ts: obj.ts } : {}),
+  };
+  const payload = obj.payload;
+  if (payload && typeof payload === "object" && !Array.isArray(payload)) {
+    const p = payload as Record<string, unknown>;
+    const wrapsRecord = obj.operation.endsWith(".put")
+      || obj.operation === "message.post"
+      || obj.operation === "invocation.create"
+      || obj.operation === "quota.record";
+    if (wrapsRecord && !("record" in p)) {
+      return { ...base, record: p } as unknown as SpineCommand;
+    }
+    return { ...base, ...p } as unknown as SpineCommand;
+  }
+  return base as unknown as SpineCommand;
+}
+
+export function isSpineRoutePath(pathname: string): boolean {
   const clean = pathname.replace(/\/+$/, "") || "/";
   if (clean === "/v1/head" || clean === "/v1/changes" || clean === "/v1/changes/stream" || clean === "/v1/commands") {
     return true;

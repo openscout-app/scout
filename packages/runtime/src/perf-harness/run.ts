@@ -12,7 +12,7 @@ export const profiles = {
   soak: { duration: 60, writers: 4, readers: 4, subscribers: 20, slow: 3, kills: 1 },
   torture: { duration: 120, writers: 8, readers: 8, subscribers: 100, slow: 10, kills: 3 },
 };
-type Config = typeof profiles.smoke & { module?: string };
+type Config = typeof profiles.smoke & { module?: string; targetName?: string };
 type Ack = {
   kind: Kind;
   id: string;
@@ -252,9 +252,9 @@ export async function run(config: Config, random = Math.random, signal?: AbortSi
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
-  const { module, ...workload } = config;
+  const { module, targetName, ...workload } = config;
   return {
-    target: kernel ? "kernel" : "broker",
+    target: targetName ?? (kernel ? "kernel" : "broker"),
     workload,
     elapsedMs: performance.now() - start,
     restarts,
