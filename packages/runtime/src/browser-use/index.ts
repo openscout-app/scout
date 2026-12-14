@@ -7,7 +7,22 @@ export {
   type ScoutDesktopRelayInfo,
   type ScoutDesktopTarget,
 } from "./scout-desktop.js";
-export { createScoutNativeBrowserAdapter, type ScoutNativeBrowserOptions } from "./scout-native.js";
+export {
+  DEFAULT_SCOUT_CHROME_PROFILE_DIRECTORY,
+  classifyRegularChromeProfileScope,
+  createScoutNativeBrowserAdapter,
+  ensureScoutChromeProfile,
+  isForeignUserDataDir,
+  isPersonalGoogleChromeBundle,
+  readDevToolsActivePortInfo,
+  readRegularChromeProfiles,
+  resolveChromeBinary,
+  resolveManagedChromeBinary,
+  type EnsureScoutChromeProfileOptions,
+  type EnsuredScoutChromeProfile,
+  type ManagedChromeBinaryResolution,
+  type ScoutNativeBrowserOptions,
+} from "./scout-native.js";
 export { createScoutSafariAdapter, type ScoutSafariAdapterOptions } from "./scout-safari.js";
 export { createBrowserUseAdapter, type BrowserUseAdapterOptions } from "./browser-use.js";
 export {

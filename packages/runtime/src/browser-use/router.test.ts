@@ -1,7 +1,12 @@
 import { describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type { BrowserActionRequest, BrowserAdapterHealth, BrowserReceipt } from "@openscout/protocol";
 import { BrowserRouter, type BrowserAdapter } from "./adapter.js";
 import { createBrowserUseAdapter } from "./browser-use.js";
+import { createScoutCompanionAdapter } from "./scout-companion.js";
+import { createScoutNativeBrowserAdapter } from "./scout-native.js";
 import { createScoutSafariAdapter } from "./scout-safari.js";
 
 function fakeAdapter(
@@ -135,5 +140,125 @@ describe("BrowserRouter", () => {
     const snap = await adapter.execute({ action: "snapshot", driverId: "a" });
     expect(snap.ok).toBe(true);
     expect(snap.title).toBe("Example");
+  });
+
+  test("prefers scout-companion and scout-desktop over scout-native on macOS without Chrome for Testing", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "scout-router-native-"));
+    try {
+      const onlyPersonalAndCft = (p: string) =>
+        p === "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+        || p === "/Applications/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing";
+      const realNative = createScoutNativeBrowserAdapter({
+        supportDir: dir,
+        platform: "darwin",
+        existsSyncImpl: onlyPersonalAndCft,
+        env: {},
+        fetchImpl: (async () => { throw new Error("ECONNREFUSED"); }) as typeof fetch,
+      });
+
+      // Companion online -> routes to scout-companion
+      const withCompanion = new BrowserRouter([
+        fakeAdapter("scout-companion", true, "companion"),
+        fakeAdapter("scout-desktop", true, "managed"),
+        realNative,
+      ]);
+      const companionRes = await withCompanion.execute({ action: "open", driverId: "agent-1", url: "https://openscout.app" });
+      expect(companionRes.ok).toBe(true);
+      expect(companionRes.adapter).toBe("scout-companion");
+
+      // Companion offline, Scout Desktop online -> routes to scout-desktop cleanly (both default and mode='managed')
+      const withDesktop = new BrowserRouter([
+        fakeAdapter("scout-companion", false, "companion"),
+        fakeAdapter("scout-desktop", true, "managed"),
+        realNative,
+      ]);
+      const desktopDefault = await withDesktop.execute({ action: "open", driverId: "agent-1", url: "https://openscout.app" });
+      expect(desktopDefault.ok).toBe(true);
+      expect(desktopDefault.adapter).toBe("scout-desktop");
+
+      const desktopManaged = await withDesktop.execute({ action: "open", driverId: "agent-1", mode: "managed", url: "https://openscout.app" });
+      expect(desktopManaged.ok).toBe(true);
+      expect(desktopManaged.adapter).toBe("scout-desktop");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("enforces Mode 2 personal-profile permission gate on router leases and execution", async () => {
+    const router = new BrowserRouter([
+      fakeAdapter("scout-companion", true, "companion"),
+      fakeAdapter("scout-native", false, "regular"),
+    ], { now: () => 10_000 });
+
+    // Refuses acquiring a personal-profile lease without allowPersonalProfile
+    const deniedLease = await router.acquireLease({
+      driverId: "agent-1",
+      profile: "Work",
+      profileScope: "personal",
+    });
+    expect(deniedLease.ok).toBe(false);
+
+    // Refuses executing with profileScope='personal' without explicit permission or lease
+    const deniedExec = await router.execute({
+      action: "open",
+      driverId: "agent-1",
+      mode: "regular",
+      profile: "Work",
+      profileScope: "personal",
+      url: "https://example.com",
+    });
+    expect(deniedExec.ok).toBe(false);
+    expect((deniedExec.data as { code?: string }).code).toBe("personal_profile_permission_required");
+
+    // Acquiring a personal-profile lease with allowPersonalProfile=true permits subsequent execution
+    const grantedLease = await router.acquireLease({
+      driverId: "agent-1",
+      mode: "regular",
+      profile: "Work",
+      profileScope: "personal",
+      allowPersonalProfile: true,
+    });
+    expect(grantedLease.ok).toBe(true);
+    if (grantedLease.ok) {
+      expect(grantedLease.lease.personalProfilePermitted).toBe(true);
+      expect(grantedLease.lease.profileScope).toBe("personal");
+    }
+
+    const allowedExec = await router.execute({
+      action: "open",
+      driverId: "agent-1",
+      mode: "regular",
+      profile: "Work",
+      profileScope: "personal",
+      url: "https://example.com",
+    });
+    expect(allowedExec.ok).toBe(true);
+  });
+
+  test("scout-companion forwards profileScope and allowPersonalProfile to the bridge", async () => {
+    let sentBody: Record<string, unknown> | null = null;
+    const companion = createScoutCompanionAdapter({
+      bridgeUrl: "http://127.0.0.1:4321",
+      fetchImpl: (async (_url: string | URL | Request, init?: RequestInit) => {
+        sentBody = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+        return Response.json({ ok: true, url: "https://openscout.app", title: "OpenScout" });
+      }) as typeof fetch,
+    });
+
+    const receipt = await companion.execute({
+      action: "open",
+      driverId: "agent-1",
+      url: "https://openscout.app",
+      profile: "Scout",
+      profileScope: "scout-scoped",
+      allowPersonalProfile: false,
+    });
+    expect(receipt.ok).toBe(true);
+    expect(sentBody).toMatchObject({
+      action: "open",
+      profile: "Scout",
+      profileScope: "scout-scoped",
+      allowPersonalProfile: false,
+    });
   });
 });

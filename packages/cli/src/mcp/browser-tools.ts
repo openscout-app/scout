@@ -5,6 +5,7 @@ import { createDefaultBrowserRouter, type BrowserRouter } from "@openscout/runti
 
 const adapterSchema = z.enum(BROWSER_ADAPTER_IDS).optional();
 const modeSchema = z.enum(["companion", "managed", "regular", "remote"]).optional();
+const profileScopeSchema = z.enum(["scout-scoped", "personal", "managed"]).optional();
 
 function formatReceipt(receipt: BrowserReceipt) {
   return {
@@ -41,7 +42,7 @@ export function registerBrowserTools(
   server.registerTool(
     "scua_browser_profiles",
     {
-      description: "List persistent Chrome profiles available to Scout: both managed Chrome profiles (Scout/Action CDP) with live active state, and regular Chrome profiles (name + directory from Local State).",
+      description: "List Chrome profiles available to Scout: normal Chrome profiles split into Scout-scoped profiles (Mode 1 default, e.g. 'Scout') and personal profiles (Mode 2, requires explicit permission), plus any isolated managed CDP profiles.",
       inputSchema: {},
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },
     },
@@ -58,13 +59,15 @@ export function registerBrowserTools(
   server.registerTool(
     "scua_browser_open",
     {
-      description: "Open a URL in a real non-headless browser through Scout. Managed Chrome defaults to Scout Computer's off-screen virtual agent screen with live PiP preview and supervision HUD when Scout Computer is connected; pass direct=true (or screen='live') to drive Chrome directly over CDP without Scout Computer, or set SCOUT_BROWSER_SCREEN=live. Pass mode='regular' + profile (display name or directory, e.g. 'Work' or 'Profile 1') to target an exact regular Chrome profile, or mode='managed' + profile for a persistent CDP profile (defaults to the active running managed profile).",
+      description: "Open a URL in a real non-headless browser through Scout. Normal Chrome supports two explicit modes without hijacking com.google.Chrome: (1) Scout-scoped profile (mode='regular', default profile='Scout' via --profile-directory=Scout, paired with Scout Browser Companion or chrome://inspect/#remote-debugging) and (2) personal Chrome profile (mode='regular' + profile + allowPersonalProfile=true or a personal-profile lease). Managed Chrome on distinct Chromium bundles defaults to Virtual Agent Space (pass direct=true or screen='live' for direct CDP).",
       inputSchema: {
         url: z.string().url(),
         direct: z.boolean().optional(),
         screen: z.enum(["agent", "live"]).optional(),
         pip: z.boolean().optional(),
         profile: z.string().optional(),
+        profileScope: profileScopeSchema,
+        allowPersonalProfile: z.boolean().optional(),
         adapter: adapterSchema,
         mode: modeSchema,
         newTab: z.boolean().optional(),
@@ -91,6 +94,8 @@ export function registerBrowserTools(
         screen: args.screen ?? (args.direct ? "live" : undefined),
         pip: args.pip,
         profile: args.profile,
+        profileScope: args.profileScope,
+        allowPersonalProfile: args.allowPersonalProfile,
         adapter: args.adapter,
         mode: args.mode,
         newTab: args.newTab,

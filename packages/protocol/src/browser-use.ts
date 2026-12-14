@@ -35,6 +35,14 @@ export const DEFAULT_BROWSER_ADAPTER_ORDER: readonly BrowserAdapterId[] = [
 export type BrowserSurfaceMode = "companion" | "managed" | "regular" | "remote";
 
 /**
+ * Trust/ownership boundary of a Chrome profile:
+ * - "scout-scoped": dedicated Scout profile inside normal Chrome (--profile-directory=Scout). Default for normal Chrome.
+ * - "personal": user's real personal profile inside normal Chrome (--profile-directory=Default|Profile N). Requires explicit permission or lease.
+ * - "managed": isolated CDP profile directory under Scout/ChromeProfiles or Action/ChromeProfiles (distinct non-personal browser bundles only).
+ */
+export type BrowserProfileScope = "scout-scoped" | "personal" | "managed";
+
+/**
  * Where browser automation runs:
  * - "agent" (default for managed Chrome): Scout Computer's virtual agent screen
  *   with a live PiP preview and floating supervision HUD so the operator's
@@ -88,11 +96,13 @@ export type BrowserProfileInfo = {
   source: "scout" | "action" | "chrome";
   /** Surface mode this profile runs in: managed (CDP) or regular (installed Chrome). */
   mode?: "managed" | "regular";
-  /** Chrome profile directory name (e.g. "Default", "Profile 1") for regular Chrome profiles. */
+  /** Trust/ownership scope of this profile: scout-scoped (normal Chrome default), personal (explicit permission), or managed (isolated CDP). */
+  profileScope?: BrowserProfileScope;
+  /** Chrome profile directory name (e.g. "Scout", "Default", "Profile 1") for regular Chrome profiles. */
   directory?: string;
   /** True when this managed profile currently has a live CDP port (or is regular Chrome's last_used profile). */
   active?: boolean;
-  /** Live CDP port when this managed profile is active. */
+  /** Live CDP port when this profile currently exposes an active DevTools endpoint. */
   cdpPort?: number;
 };
 
@@ -119,6 +129,9 @@ export type BrowserLease = {
   mode: BrowserSurfaceMode;
   screen?: BrowserScreenSpace;
   profile?: string;
+  profileScope?: BrowserProfileScope;
+  /** True when the operator explicitly permitted this lease to target a real personal Chrome profile. */
+  personalProfilePermitted?: boolean;
   acquiredAt: number;
   expiresAt: number;
 };
@@ -134,6 +147,10 @@ export type BrowserActionRequest = {
   /** Show live PiP preview of the virtual agent screen when screen is "agent" (default true). */
   pip?: boolean;
   profile?: string;
+  /** Profile scope inside normal Chrome ("scout-scoped" default vs "personal" real user) or "managed". */
+  profileScope?: BrowserProfileScope;
+  /** Explicit permission to target a real personal Chrome profile (Mode 2). */
+  allowPersonalProfile?: boolean;
   url?: string;
   tabId?: string;
   selector?: string;

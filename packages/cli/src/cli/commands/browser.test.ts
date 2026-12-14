@@ -90,4 +90,50 @@ describe("scout browser CLI", () => {
       runBrowserCommand(badRun.context, ["open", "https://example.com", "--direct", "--screen", "agent"], router),
     ).rejects.toThrow("--direct cannot be combined with --screen agent");
   });
+
+  test("passes --profile-scope and --allow-personal-profile and formats scout-scoped vs personal profiles", async () => {
+    const seen: BrowserActionRequest[] = [];
+    const adapter: BrowserAdapter = {
+      id: "scout-native",
+      async health() { return { id: "scout-native", available: true, mode: "regular" }; },
+      async execute(request) {
+        seen.push(request);
+        if (request.action === "profiles") {
+          return {
+            ok: true,
+            action: "profiles",
+            adapter: "scout-native",
+            mode: "regular",
+            controlAvailable: true,
+            data: {
+              profiles: [
+                { name: "Scout", source: "chrome", mode: "regular", profileScope: "scout-scoped", directory: "Scout" },
+                { name: "Personal", source: "chrome", mode: "regular", profileScope: "personal", directory: "Default" },
+              ],
+            },
+            at: 1000,
+          };
+        }
+        return { ok: true, action: request.action, adapter: "scout-native", mode: "regular", url: request.url, controlAvailable: false, at: 1000 };
+      },
+    };
+    const router = new BrowserRouter([adapter]);
+
+    const profilesRun = makeContext("plain");
+    await runBrowserCommand(profilesRun.context, ["profiles"], router);
+    expect(profilesRun.lines[0]).toBe("Scout (regular, scout-scoped, chrome)\nPersonal (regular, personal, chrome, dir=Default)");
+
+    const openRun = makeContext("plain");
+    await runBrowserCommand(
+      openRun.context,
+      ["open", "https://example.com", "--mode", "regular", "--profile", "Personal", "--profile-scope", "personal", "--allow-personal-profile"],
+      router,
+    );
+    expect(seen[1]).toMatchObject({
+      mode: "regular",
+      profile: "Personal",
+      profileScope: "personal",
+      allowPersonalProfile: true,
+    });
+  });
 });

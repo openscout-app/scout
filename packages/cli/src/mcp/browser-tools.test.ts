@@ -104,6 +104,24 @@ describe("MCP browser tools", () => {
       });
       expect(openRes.isError).toBe(false);
       expect(seen[0]?.screen).toBe("live");
+
+      const regularPersonalRes = await client.callTool({
+        name: "scua_browser_open",
+        arguments: {
+          url: "https://example.com",
+          mode: "regular",
+          profile: "Work",
+          profileScope: "personal",
+          allowPersonalProfile: true,
+        },
+      });
+      expect(regularPersonalRes.isError).toBe(false);
+      expect(seen[1]).toMatchObject({
+        mode: "regular",
+        profile: "Work",
+        profileScope: "personal",
+        allowPersonalProfile: true,
+      });
     } finally {
       await Promise.all([client.close(), server.close()]);
     }

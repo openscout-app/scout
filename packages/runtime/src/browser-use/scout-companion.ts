@@ -86,6 +86,8 @@ export function createScoutCompanionAdapter(options: CompanionAdapterOptions = {
             text: request.text,
             viewport: request.viewport,
             profile: request.profile,
+            profileScope: request.profileScope,
+            allowPersonalProfile: request.allowPersonalProfile,
             newTab: request.newTab,
             scope: request.scope,
           }),
