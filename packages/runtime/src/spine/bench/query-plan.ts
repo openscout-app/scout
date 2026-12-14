@@ -39,23 +39,112 @@ interface ExplainRow {
   detail: string;
 }
 
+interface VdbeRow {
+  addr: number;
+  opcode: string;
+  p1: number;
+  p2: number;
+  p3: number;
+  p4: string | null;
+}
+
+interface SchemaRootRow {
+  type: "table" | "index";
+  name: string;
+  tbl_name: string;
+  rootpage: number;
+}
+
+interface SchemaCatalog {
+  rootsByPage: Map<number, SchemaRootRow>;
+  indexNames: Set<string>;
+}
+
+function loadSchemaCatalog(db: Database): SchemaCatalog {
+  const rows = db
+    .query<SchemaRootRow>(
+      "SELECT type, name, tbl_name, rootpage FROM sqlite_master WHERE type IN ('table', 'index') AND rootpage > 0",
+    )
+    .all();
+  const rootsByPage = new Map<number, SchemaRootRow>();
+  const indexNames = new Set<string>();
+  for (const row of rows) {
+    rootsByPage.set(row.rootpage, row);
+    if (row.type === "index") {
+      indexNames.add(row.name.toLowerCase());
+    }
+  }
+  return { rootsByPage, indexNames };
+}
+
+const INDEXED_SEEK_OPCODES = new Set(["SeekGE", "SeekLE", "SeekGT", "SeekLT", "SeekRowid"]);
+
+/**
+ * Inspect SQLite VDBE bytecode (`EXPLAIN <sql>`) to catch full table scans
+ * regardless of quoted table aliases (e.g. `AS "constant row"` or
+ * `AS "m USING INDEX fake"`).
+ *
+ * Any `OpenRead` on a base table rootpage (`sqlite_master.type = 'table'`)
+ * driven by `Rewind` or `Last` without an indexed seek opcode on that cursor
+ * is a genuine full table scan.
+ */
+function detectVdbeTableScans(
+  db: Database,
+  query: ExplainedQuery,
+  catalog: SchemaCatalog,
+): QueryPlanViolation[] {
+  const rows = db.query<VdbeRow>(`EXPLAIN ${query.sql}`).all(...query.params);
+  const cursorRoot = new Map<number, SchemaRootRow>();
+  const soughtCursors = new Set<number>();
+  const scannedCursors = new Map<number, string>();
+
+  for (const row of rows) {
+    if (row.opcode === "OpenRead") {
+      const schemaEntry = catalog.rootsByPage.get(row.p2);
+      if (schemaEntry) {
+        cursorRoot.set(row.p1, schemaEntry);
+      }
+    } else if (INDEXED_SEEK_OPCODES.has(row.opcode)) {
+      soughtCursors.add(row.p1);
+    } else if (row.opcode === "Rewind" || row.opcode === "Last") {
+      if (!scannedCursors.has(row.p1)) {
+        scannedCursors.set(row.p1, row.opcode);
+      }
+    }
+  }
+
+  const violations: QueryPlanViolation[] = [];
+  for (const [cursor, opcode] of scannedCursors) {
+    const entry = cursorRoot.get(cursor);
+    if (entry && entry.type === "table" && !soughtCursors.has(cursor)) {
+      violations.push({
+        kind: "full_table_scan",
+        detail: `VDBE ${opcode} on table '${entry.name}' (rootpage ${entry.rootpage}) without indexed seek`,
+      });
+    }
+  }
+  return violations;
+}
+
 /**
  * Classify a single SQLite EXPLAIN QUERY PLAN `detail` string.
  *
  * Allowed indexed patterns:
- * - `SEARCH <table> USING INDEX ...`
- * - `SEARCH <table> USING COVERING INDEX ...`
+ * - `SEARCH <table> USING INDEX <realIndex> ...`
+ * - `SEARCH <table> USING COVERING INDEX <realIndex> ...`
  * - `SEARCH <table> USING PRIMARY KEY ...`
  * - `SEARCH <table> USING INTEGER PRIMARY KEY ...`
- * - `SCAN <table> USING INDEX ...` / `USING COVERING INDEX ...` / `USING PRIMARY KEY`
- *   (used by SQLite for index-ordered `ORDER BY ... LIMIT N` without sorting)
+ * - `SCAN <table> USING [COVERING] INDEX <realIndex>` (verified against `sqlite_master` + VDBE)
  *
  * Forbidden patterns:
- * - Bare `SCAN <table>` (with no `USING ... INDEX` or `USING ... PRIMARY KEY`)
+ * - Bare `SCAN <table>` (with no real index or primary key)
  * - `USE TEMP B-TREE FOR ORDER BY` / `USE TEMP B-TREE FOR GROUP BY`
  * - `AUTOMATIC COVERING INDEX` / `AUTOMATIC PARTIAL COVERING INDEX` (unindexed lookup)
  */
-export function detectQueryPlanViolations(detail: string): QueryPlanViolation[] {
+export function detectQueryPlanViolations(
+  detail: string,
+  knownIndexNames?: ReadonlySet<string>,
+): QueryPlanViolation[] {
   const violations: QueryPlanViolation[] = [];
   const trimmed = detail.trim();
 
@@ -73,15 +162,15 @@ export function detectQueryPlanViolations(detail: string): QueryPlanViolation[] 
     });
   }
 
-  // Detect table scans that do not traverse a declared index or primary key.
-  // Only allow explicit declared index/PK scans or SQLite's exact scalar
-  // `SCAN CONSTANT ROW` (never table aliases such as `AS constant` or `AS subquery`).
+  // Detect table scans that do not traverse a real declared index or primary key.
   if (/^SCAN\s+/i.test(trimmed)) {
-    const usesDeclaredIndex =
-      /\bUSING\s+(?:COVERING\s+)?INDEX\b/i.test(trimmed)
-      || /\bUSING\s+(?:INTEGER\s+)?PRIMARY\s+KEY\b/i.test(trimmed);
+    const indexMatch = /\bUSING\s+(?:COVERING\s+)?INDEX\s+([^\s(]+)/i.exec(trimmed);
+    const hasRealIndex =
+      indexMatch !== null
+      && (knownIndexNames === undefined || knownIndexNames.has(indexMatch[1]!.toLowerCase()));
+    const usesPrimaryKey = /\bUSING\s+(?:INTEGER\s+)?PRIMARY\s+KEY\b/i.test(trimmed);
     const isExactConstantRow = /^SCAN\s+CONSTANT\s+ROW$/i.test(trimmed);
-    if (!usesDeclaredIndex && !isExactConstantRow) {
+    if (!hasRealIndex && !usesPrimaryKey && !isExactConstantRow) {
       violations.push({
         kind: "full_table_scan",
         detail: trimmed,
@@ -93,10 +182,15 @@ export function detectQueryPlanViolations(detail: string): QueryPlanViolation[] 
 }
 
 export function inspectQueryPlan(db: Database, query: ExplainedQuery): QueryPlanInspection {
+  const catalog = loadSchemaCatalog(db);
   const stmt = db.query<ExplainRow>(`EXPLAIN QUERY PLAN ${query.sql}`);
   const rows = stmt.all(...query.params);
   const details = rows.map((row) => String(row.detail));
-  const violations = details.flatMap((detail) => detectQueryPlanViolations(detail));
+  const eqpViolations = details.flatMap((detail) =>
+    detectQueryPlanViolations(detail, catalog.indexNames),
+  );
+  const vdbeViolations = detectVdbeTableScans(db, query, catalog);
+  const violations = [...eqpViolations, ...vdbeViolations];
   return {
     name: query.name,
     sql: query.sql,

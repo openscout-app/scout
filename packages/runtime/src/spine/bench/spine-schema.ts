@@ -20,6 +20,41 @@ export const INLINE_BODY_MAX_BYTES = 64 * 1024; // 64 KiB inline threshold
 export const MAX_PAGE_RESPONSE_BYTES = 256 * 1024; // 256 KiB hard wire cap
 export const BODY_PREVIEW_MAX_BYTES = 180;
 
+/**
+ * Thrown when a bounded wire response cannot fit within the Hard Kernel's
+ * 256 KiB hard ceiling (e.g. an oversized envelope or un-externalized single item).
+ */
+export class WireBudgetExceededError extends Error {
+  readonly actualBytes: number;
+  readonly maxBytes: number;
+
+  constructor(message: string, actualBytes: number, maxBytes: number) {
+    super(message);
+    this.name = "WireBudgetExceededError";
+    this.actualBytes = actualBytes;
+    this.maxBytes = maxBytes;
+  }
+}
+
+function clampWireMaxBytes(requested: number): number {
+  if (!Number.isFinite(requested)) {
+    return MAX_PAGE_RESPONSE_BYTES;
+  }
+  return Math.min(Math.floor(requested), MAX_PAGE_RESPONSE_BYTES);
+}
+
+function assertWithinWireBudget(label: string, json: string, maxBytes: number): number {
+  const bytes = Buffer.byteLength(json, "utf8");
+  if (bytes > maxBytes) {
+    throw new WireBudgetExceededError(
+      `${label} serialized payload (${bytes} bytes) exceeds hard wire cap (${maxBytes} bytes)`,
+      bytes,
+      maxBytes,
+    );
+  }
+  return bytes;
+}
+
 export type SpineSyncMode = "NORMAL" | "FULL";
 
 export interface SpineOpenOptions {
@@ -396,7 +431,7 @@ export interface SpineBenchQueriesOptions {
  */
 export const SPINE_READ_SQL = {
   head: `SELECT m.store_id, m.store_epoch, m.schema_version, m.min_retained_seq, m.node_id,
-              COALESCE((SELECT seq FROM log WHERE seq > 0 ORDER BY seq DESC LIMIT 1), 0) AS seq
+              COALESCE((SELECT seq FROM log WHERE seq > 0 AND seq < 9223372036854775807 ORDER BY seq DESC LIMIT 1), 0) AS seq
        FROM store_meta m WHERE m.id = 1`,
   pointReadMessageById: `SELECT conversation_id, seq, id, actor_id, origin_node_id, class,
               body, body_bytes, body_sha256, body_ref_only, reply_to_message_id, created_at, rev
@@ -550,8 +585,10 @@ export class SpineBenchQueries {
   }
 
   /**
-   * Keyset-paginated thread read enforcing the <= 256 KiB hard wire cap using
-   * exact serialized UTF-8 JSON byte lengths (accounting for JSON escaping).
+   * Keyset-paginated thread read enforcing the absolute <= 256 KiB hard wire
+   * ceiling using exact serialized UTF-8 JSON byte lengths. Never exempts the
+   * envelope or first item; throws `WireBudgetExceededError` if even the empty
+   * envelope or minimal refOnly first item cannot fit within `effectiveMaxBytes`.
    */
   readThreadPageJson(
     conversationId: string,
@@ -559,7 +596,7 @@ export class SpineBenchQueries {
     limit = 50,
     maxBytes = MAX_PAGE_RESPONSE_BYTES,
   ): { json: string; bytes: number; count: number; nextBeforeSeq: number | null; hasMore: boolean } {
-    const rows = this.threadPageStmt.all(conversationId, beforeSeq, limit);
+    const effectiveMaxBytes = clampWireMaxBytes(maxBytes);
     const envelopeBaseBytes = Buffer.byteLength(
       JSON.stringify({
         conversationId,
@@ -569,7 +606,15 @@ export class SpineBenchQueries {
       }),
       "utf8",
     );
+    if (envelopeBaseBytes > effectiveMaxBytes) {
+      throw new WireBudgetExceededError(
+        `thread page envelope (${envelopeBaseBytes} bytes) exceeds hard wire cap (${effectiveMaxBytes} bytes)`,
+        envelopeBaseBytes,
+        effectiveMaxBytes,
+      );
+    }
 
+    const rows = this.threadPageStmt.all(conversationId, beforeSeq, limit);
     const itemJsons: string[] = [];
     let itemsBytes = 0;
     let nextBeforeSeq: number | null = null;
@@ -581,15 +626,21 @@ export class SpineBenchQueries {
       let itemBytes = Buffer.byteLength(itemJson, "utf8");
       const sep = itemJsons.length > 0 ? 1 : 0;
 
-      if (envelopeBaseBytes + itemsBytes + sep + itemBytes > maxBytes) {
+      if (envelopeBaseBytes + itemsBytes + sep + itemBytes > effectiveMaxBytes) {
         if (itemJsons.length > 0) {
           truncatedByBytes = true;
           break;
         }
-        // Single item exceeds page budget (e.g. heavy JSON escaping); emit refOnly metadata
-        // so the cursor still makes forward progress without violating the wire cap.
+        // Single item exceeds page budget (e.g. heavy JSON escaping); try refOnly metadata first.
         itemJson = JSON.stringify({ ...row, body: null, body_ref_only: 1 });
         itemBytes = Buffer.byteLength(itemJson, "utf8");
+        if (envelopeBaseBytes + itemBytes > effectiveMaxBytes) {
+          throw new WireBudgetExceededError(
+            `thread page single item (${envelopeBaseBytes + itemBytes} bytes) exceeds hard wire cap (${effectiveMaxBytes} bytes)`,
+            envelopeBaseBytes + itemBytes,
+            effectiveMaxBytes,
+          );
+        }
       }
 
       itemJsons.push(itemJson);
@@ -599,9 +650,10 @@ export class SpineBenchQueries {
 
     const hasMore = truncatedByBytes || rows.length === limit;
     const json = `{"conversationId":${JSON.stringify(conversationId)},"items":[${itemJsons.join(",")}],"nextBeforeSeq":${nextBeforeSeq === null ? "null" : String(nextBeforeSeq)},"hasMore":${hasMore ? "true" : "false"}}`;
+    const bytes = assertWithinWireBudget("thread page", json, effectiveMaxBytes);
     return {
       json,
-      bytes: Buffer.byteLength(json, "utf8"),
+      bytes,
       count: itemJsons.length,
       nextBeforeSeq,
       hasMore,
@@ -614,14 +666,15 @@ export class SpineBenchQueries {
   }
 
   /**
-   * Recent conversations page enforcing the <= 256 KiB hard wire cap using
-   * exact serialized UTF-8 JSON byte lengths.
+   * Recent conversations page enforcing the absolute <= 256 KiB hard wire
+   * ceiling using exact serialized UTF-8 JSON byte lengths. Throws
+   * `WireBudgetExceededError` if even the envelope or first item cannot fit.
    */
   readRecentConversationsJson(
     limit = 100,
     maxBytes = MAX_PAGE_RESPONSE_BYTES,
   ): { json: string; bytes: number; count: number; nextBeforeSeq: number | null; hasMore: boolean } {
-    const rows = this.recentConversationsStmt.all(limit);
+    const effectiveMaxBytes = clampWireMaxBytes(maxBytes);
     const envelopeBaseBytes = Buffer.byteLength(
       JSON.stringify({
         items: [],
@@ -630,7 +683,15 @@ export class SpineBenchQueries {
       }),
       "utf8",
     );
+    if (envelopeBaseBytes > effectiveMaxBytes) {
+      throw new WireBudgetExceededError(
+        `conversation list envelope (${envelopeBaseBytes} bytes) exceeds hard wire cap (${effectiveMaxBytes} bytes)`,
+        envelopeBaseBytes,
+        effectiveMaxBytes,
+      );
+    }
 
+    const rows = this.recentConversationsStmt.all(limit);
     const itemJsons: string[] = [];
     let itemsBytes = 0;
     let nextBeforeSeq: number | null = null;
@@ -642,9 +703,16 @@ export class SpineBenchQueries {
       const itemBytes = Buffer.byteLength(itemJson, "utf8");
       const sep = itemJsons.length > 0 ? 1 : 0;
 
-      if (itemJsons.length > 0 && envelopeBaseBytes + itemsBytes + sep + itemBytes > maxBytes) {
-        truncatedByBytes = true;
-        break;
+      if (envelopeBaseBytes + itemsBytes + sep + itemBytes > effectiveMaxBytes) {
+        if (itemJsons.length > 0) {
+          truncatedByBytes = true;
+          break;
+        }
+        throw new WireBudgetExceededError(
+          `conversation list single item (${envelopeBaseBytes + itemBytes} bytes) exceeds hard wire cap (${effectiveMaxBytes} bytes)`,
+          envelopeBaseBytes + itemBytes,
+          effectiveMaxBytes,
+        );
       }
 
       itemJsons.push(itemJson);
@@ -654,9 +722,10 @@ export class SpineBenchQueries {
 
     const hasMore = truncatedByBytes || rows.length === limit;
     const json = `{"items":[${itemJsons.join(",")}],"nextBeforeSeq":${nextBeforeSeq === null ? "null" : String(nextBeforeSeq)},"hasMore":${hasMore ? "true" : "false"}}`;
+    const bytes = assertWithinWireBudget("conversation list", json, effectiveMaxBytes);
     return {
       json,
-      bytes: Buffer.byteLength(json, "utf8"),
+      bytes,
       count: itemJsons.length,
       nextBeforeSeq,
       hasMore,
@@ -667,15 +736,15 @@ export class SpineBenchQueries {
    * Bounded changes catch-up: walks `log` rows strictly in ascending `seq`
    * order, collapses repeated `(coll, id)` entries by delete-then-reinsert so
    * emitted entries remain strictly monotonic in `seq`, enforces exact
-   * serialized UTF-8 JSON bytes <= `maxBytes`, and advances `lastSeq` strictly
-   * to the contiguous high-water `seq` consumed so no sequence is ever skipped.
+   * serialized UTF-8 JSON bytes <= clamped 256 KiB hard ceiling, and advances
+   * `lastSeq` strictly to the contiguous high-water `seq` consumed.
    */
   readChangesJson(
     afterSeq: number,
     limit = 500,
     maxBytes = MAX_PAGE_RESPONSE_BYTES,
   ): { json: string; bytes: number; logRows: number; emitted: number; lastSeq: number; hasMore: boolean } {
-    const rows = this.changesAfterStmt.all(afterSeq, limit);
+    const effectiveMaxBytes = clampWireMaxBytes(maxBytes);
     const envelopeBaseBytes = Buffer.byteLength(
       JSON.stringify({
         afterSeq,
@@ -685,7 +754,15 @@ export class SpineBenchQueries {
       }),
       "utf8",
     );
+    if (envelopeBaseBytes > effectiveMaxBytes) {
+      throw new WireBudgetExceededError(
+        `changes catch-up envelope (${envelopeBaseBytes} bytes) exceeds hard wire cap (${effectiveMaxBytes} bytes)`,
+        envelopeBaseBytes,
+        effectiveMaxBytes,
+      );
+    }
 
+    const rows = this.changesAfterStmt.all(afterSeq, limit);
     const included = new Map<string, { seq: number; json: string; bytes: number }>();
     let itemsBytes = 0;
     let lastSeq = afterSeq;
@@ -745,16 +822,23 @@ export class SpineBenchQueries {
 
       let candidateItemsBytes = computeCandidateBytes(entryBytes);
 
-      if (envelopeBaseBytes + candidateItemsBytes > maxBytes) {
+      if (envelopeBaseBytes + candidateItemsBytes > effectiveMaxBytes) {
         // First downgrade oversized/escaped inline record to minimal refOnly descriptor.
         entryJson = JSON.stringify(buildEnvelope(true, undefined));
         entryBytes = Buffer.byteLength(entryJson, "utf8");
         candidateItemsBytes = computeCandidateBytes(entryBytes);
 
-        if (included.size > 0 && envelopeBaseBytes + candidateItemsBytes > maxBytes) {
-          // Stop BEFORE consuming `row.seq` so `lastSeq` stays a contiguous high-water mark.
-          truncatedByBytes = true;
-          break;
+        if (envelopeBaseBytes + candidateItemsBytes > effectiveMaxBytes) {
+          if (included.size > 0) {
+            // Stop BEFORE consuming `row.seq` so `lastSeq` stays a contiguous high-water mark.
+            truncatedByBytes = true;
+            break;
+          }
+          throw new WireBudgetExceededError(
+            `changes catch-up single entry (${envelopeBaseBytes + candidateItemsBytes} bytes) exceeds hard wire cap (${effectiveMaxBytes} bytes)`,
+            envelopeBaseBytes + candidateItemsBytes,
+            effectiveMaxBytes,
+          );
         }
       }
 
@@ -774,9 +858,10 @@ export class SpineBenchQueries {
 
     const hasMore = truncatedByBytes || rows.length === limit;
     const json = `{"afterSeq":${String(afterSeq)},"lastSeq":${String(lastSeq)},"hasMore":${hasMore ? "true" : "false"},"changes":[${entryJsons.join(",")}]}`;
+    const bytes = assertWithinWireBudget("changes catch-up", json, effectiveMaxBytes);
     return {
       json,
-      bytes: Buffer.byteLength(json, "utf8"),
+      bytes,
       logRows: rows.length,
       emitted: entryJsons.length,
       lastSeq,

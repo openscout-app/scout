@@ -17,6 +17,7 @@ import {
   SPINE_BENCH_PRESETS,
   SPINE_READ_SQL,
   SpineBenchQueries,
+  WireBudgetExceededError,
 } from "./index.js";
 
 function withTempDir<T>(prefix: string, fn: (dir: string) => T): T {
@@ -332,6 +333,60 @@ describe("Wave 0 spine torture fixture and gate:spine harness", () => {
         expect(convPage.hasMore).toBe(true);
         expect(convPage.count).toBeGreaterThan(0);
         expect(convPage.count).toBeLessThan(61);
+
+        // Caller maxBytes > 256 KiB (e.g. 500_000) must be clamped to hard 256 KiB ceiling.
+        expect(queries.readThreadPageJson("conv-b1", Number.MAX_SAFE_INTEGER, 50, 500_000).bytes).toBeLessThanOrEqual(
+          MAX_PAGE_RESPONSE_BYTES,
+        );
+        expect(queries.readRecentConversationsJson(100, 500_000).bytes).toBeLessThanOrEqual(
+          MAX_PAGE_RESPONSE_BYTES,
+        );
+        expect(queries.readChangesJson(0, 500, 500_000).bytes).toBeLessThanOrEqual(
+          MAX_PAGE_RESPONSE_BYTES,
+        );
+
+        // Oversized 270k-char conversationId envelope must throw WireBudgetExceededError.
+        const hugeId = "x".repeat(270_000);
+        expect(() => queries.readThreadPageJson(hugeId, Number.MAX_SAFE_INTEGER, 50, 500_000)).toThrow(
+          WireBudgetExceededError,
+        );
+
+        // Oversized 270k-char actor/message IDs on first item must throw WireBudgetExceededError.
+        db.query(
+          `INSERT INTO conversation (id, kind, title, visibility, share_mode, authority_node_id, last_seq, last_message_id, last_message_at, message_count, preview_text, created_at, rev)
+           VALUES ('conv-b1-huge-item', 'channel', 'Normal Title', 'workspace', 'local', 'node-000', 100, NULL, ?, 1, '', ?, 1)`,
+        ).run(BENCH_ANCHOR_NOW_MS, BENCH_ANCHOR_NOW_MS);
+        queries.appendMessageImmediate({
+          requesterId: "actor-operator",
+          requestId: "b1-huge-actor",
+          conversationId: "conv-b1-huge-item",
+          messageId: hugeId,
+          actorId: hugeId,
+          originNodeId: "node-000",
+          messageClass: "agent",
+          body: "short",
+          createdAt: BENCH_ANCHOR_NOW_MS + 100,
+          commitTs: BENCH_ANCHOR_NOW_MS + 100,
+        });
+        expect(() =>
+          queries.readThreadPageJson("conv-b1-huge-item", Number.MAX_SAFE_INTEGER, 50, 500_000),
+        ).toThrow(WireBudgetExceededError);
+        const hugeLogSeq = db
+          .query<{ seq: number }>("SELECT seq FROM log WHERE id = ?")
+          .get(hugeId)!.seq;
+        expect(() => queries.readChangesJson(hugeLogSeq - 1, 50, 500_000)).toThrow(
+          WireBudgetExceededError,
+        );
+
+        // Oversized 140k-newline conversation title (280k+ escaped JSON bytes) as first item must throw WireBudgetExceededError.
+        const hugeNewlineTitle = "\n".repeat(140_000);
+        db.query(
+          `INSERT INTO conversation (id, kind, title, visibility, share_mode, authority_node_id, last_seq, last_message_id, last_message_at, message_count, preview_text, created_at, rev)
+           VALUES ('conv-b1-huge-title', 'channel', ?, 'workspace', 'local', 'node-000', 99999999, NULL, ?, 1, '', ?, 1)`,
+        ).run(hugeNewlineTitle, BENCH_ANCHOR_NOW_MS, BENCH_ANCHOR_NOW_MS);
+        expect(() => queries.readRecentConversationsJson(100, 500_000)).toThrow(
+          WireBudgetExceededError,
+        );
       } finally {
         db.close();
       }
@@ -454,6 +509,39 @@ describe("Wave 0 spine torture fixture and gate:spine harness", () => {
         });
         expect(wrappedSubquery.passed).toBe(false);
         expect(wrappedSubquery.violations.some((v) => v.kind === "full_table_scan")).toBe(true);
+
+        // Quoted spoofed aliases attempting to impersonate `SCAN CONSTANT ROW` or `USING INDEX ...`.
+        const spoofedConstantRow = inspectQueryPlan(db, {
+          name: "spoofed_quoted_constant_row",
+          sql: 'SELECT * FROM message AS "constant row" WHERE actor_id = ?',
+          params: ["1"],
+        });
+        expect(spoofedConstantRow.passed).toBe(false);
+        expect(spoofedConstantRow.violations.some((v) => v.kind === "full_table_scan")).toBe(true);
+
+        const spoofedFakeIndex = inspectQueryPlan(db, {
+          name: "spoofed_quoted_fake_index",
+          sql: 'SELECT * FROM message AS "m USING INDEX fake" WHERE actor_id = ?',
+          params: ["1"],
+        });
+        expect(spoofedFakeIndex.passed).toBe(false);
+        expect(spoofedFakeIndex.violations.some((v) => v.kind === "full_table_scan")).toBe(true);
+
+        const spoofedRealIndex = inspectQueryPlan(db, {
+          name: "spoofed_quoted_real_index",
+          sql: 'SELECT * FROM message AS "m USING INDEX idx_message_id" WHERE actor_id = ?',
+          params: ["1"],
+        });
+        expect(spoofedRealIndex.passed).toBe(false);
+        expect(spoofedRealIndex.violations.some((v) => v.kind === "full_table_scan")).toBe(true);
+
+        const spoofedReverseScan = inspectQueryPlan(db, {
+          name: "spoofed_quoted_real_index_reverse",
+          sql: 'SELECT * FROM message AS "m USING INDEX idx_message_id" WHERE actor_id = ? ORDER BY conversation_id DESC, seq DESC',
+          params: ["1"],
+        });
+        expect(spoofedReverseScan.passed).toBe(false);
+        expect(spoofedReverseScan.violations.some((v) => v.kind === "full_table_scan")).toBe(true);
 
         // Canonical query catalog shares SPINE_READ_SQL directly and includes thread_deep_cursor.
         const catalog = queries.indexedReadQueries({

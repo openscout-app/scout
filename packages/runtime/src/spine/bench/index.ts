@@ -33,6 +33,7 @@ export {
   SPINE_READ_SQL,
   SPINE_SCHEMA_VERSION,
   SpineBenchQueries,
+  WireBudgetExceededError,
   writeContentAddressedBlob,
   type SpineAppendMessageInput,
   type SpineAppendMessageResult,
