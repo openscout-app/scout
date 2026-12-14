@@ -2,6 +2,8 @@ import {
   prepareScoutDelivery,
   deliverScoutRequest,
   normalizeOutgoingAttachments,
+  requireScoutSessionInputSupport,
+  scoutDeliveryRequestId,
   type OutgoingAttachmentInput,
   requestScoutBrokerJson,
   ScoutBrokerHttpError,
@@ -3490,6 +3492,13 @@ export async function askScoutQuestion(input: {
     },
   }));
 
+  return scoutAskResultFromDelivery(delivery, renderedTarget);
+}
+
+function scoutAskResultFromDelivery(
+  delivery: ScoutDeliverResponse,
+  renderedTarget: string,
+): ScoutAskResult {
   if (delivery.kind !== "delivery") {
     return {
       usedBroker: true,
@@ -3508,6 +3517,79 @@ export async function askScoutQuestion(input: {
     targetSessionId: delivery.targetSessionId,
     targetLabel: delivery.receipt?.targetLabel ?? renderedTarget,
   };
+}
+
+export type ScoutDeliverReceiptLookup =
+  | { usedBroker: false }
+  | { usedBroker: true; state: "missing" | "unknown" | "retryable" | "failed" }
+  | { usedBroker: true; state: "done"; delivery: ScoutDeliverResponse; result: ScoutAskResult };
+
+export async function lookupScoutAskReceipt(input: {
+  senderId: string;
+  clientMessageId: string;
+  target?: ScoutRouteTarget;
+  targetLabel?: string;
+  currentDirectory?: string;
+}): Promise<ScoutDeliverReceiptLookup> {
+  const key = input.clientMessageId.trim();
+  if (!key) {
+    throw new Error("request_id_required: receipt lookup requires a stable client message id");
+  }
+  const renderedTarget = input.targetLabel?.trim()
+    || (input.target ? renderedScoutAskTarget(input.target) : "")
+    || "";
+  const broker = await loadScoutBrokerContext();
+  if (!broker) {
+    return { usedBroker: false };
+  }
+  await requireScoutSessionInputSupport({
+    baseUrl: broker.baseUrl,
+    expectedNodeId: broker.node.id,
+    socketPath: resolveBrokerSocketPathForBaseUrl(broker.baseUrl),
+  });
+  const currentDirectory = input.currentDirectory ?? process.cwd();
+  const senderId = await resolveConversationActorId(
+    broker.baseUrl,
+    broker.snapshot,
+    broker.node.id,
+    input.senderId,
+    currentDirectory,
+  );
+  const requestId = scoutDeliveryRequestId(key);
+  const response = await brokerReadJson<{
+    receipt?: { state?: unknown; result?: unknown } | null;
+  }>(
+    broker.baseUrl,
+    `/v1/request-receipts/${encodeURIComponent(requestId)}?requesterId=${encodeURIComponent(senderId)}&operation=deliver`,
+  );
+  if (!response || response.receipt === undefined) {
+    throw new Error("delivery_unconfirmed: broker receipt response was malformed");
+  }
+  const receipt = response.receipt;
+  if (receipt === null) {
+    return { usedBroker: true, state: "missing" };
+  }
+  if (receipt.state === "unknown" || receipt.state === "retryable" || receipt.state === "failed") {
+    return { usedBroker: true, state: receipt.state };
+  }
+  if (receipt.state === "done") {
+    const result = receipt.result;
+    if (
+      !result
+      || typeof result !== "object"
+      || !["delivery", "question", "rejected"].includes((result as { kind?: string }).kind ?? "")
+    ) {
+      throw new Error("request_outcome_unknown: stored delivery receipt payload was malformed");
+    }
+    const delivery = result as ScoutDeliverResponse;
+    return {
+      usedBroker: true,
+      state: "done",
+      delivery,
+      result: scoutAskResultFromDelivery(delivery, renderedTarget),
+    };
+  }
+  throw new Error("request_outcome_unknown: broker returned an unknown request receipt state");
 }
 
 // The control-plane database can be absent on a fresh install — a durable

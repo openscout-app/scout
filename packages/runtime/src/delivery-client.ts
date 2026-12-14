@@ -56,12 +56,19 @@ export type PrepareScoutDeliveryInput = {
   };
 };
 
+/** Deterministic broker request id for a caller's clientMessageId. */
+export function scoutDeliveryRequestId(clientMessageId: string): string {
+  const key = clientMessageId.trim();
+  if (!key) throw new Error("request_id_required: client message id cannot be empty");
+  return `deliver-client-${createHash("sha256").update(key).digest("hex").slice(0, 32)}`;
+}
+
 /** No side effects. Unkeyed ordinary sends deliberately reserve no receipt. */
 export function prepareScoutDelivery(input: PrepareScoutDeliveryInput): ScoutDeliverRequest {
   const key = input.clientMessageId?.trim();
   const now = input.createdAtMs ?? input.now ?? (key ? 0 : Date.now());
   const id = key
-    ? `deliver-client-${createHash("sha256").update(key).digest("hex").slice(0, 32)}`
+    ? scoutDeliveryRequestId(key)
     : `deliver-${now.toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
   return { ...input.command, id, ...(key ? { requestId: id,
       ...(input.createdAtMs !== undefined ? { createdAt: input.createdAtMs } : {}) } : { createdAt: now }),

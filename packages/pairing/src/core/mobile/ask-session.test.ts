@@ -150,4 +150,105 @@ describe("mobile.askSession", () => {
         .toMatchObject({ ok: false, code: "delivery_unconfirmed" });
     }
   });
+
+  test("expired attachment retry replays a matching durable delivery receipt before refusing", async () => {
+    const expiredId = "att-11111111-1111-4111-8111-111111111111";
+    const { ask, calls } = fakeAsk({ usedBroker: true });
+    const storedBody = [
+      "check this",
+      "Attached files on this host:",
+      JSON.stringify({ name: "notes.txt", type: "text/plain", path: `/tmp/attachments/${expiredId}` }),
+    ].join("\n");
+    const inputSubmitted = { kind: "in_place" as const, state: "submitted" as const, sessionId: SOURCE, harness: "claude" as const, via: "herdr" as const, location: "pane1" };
+    const delivery = {
+      kind: "delivery" as const,
+      accepted: true as const,
+      routeKind: "dm" as const,
+      conversation: { id: "dm.1" } as never,
+      message: { id: "msg.1", body: storedBody, metadata: { clientMessageId: "c-expired" } } as never,
+      targetAgentId: `flat-claude-${SOURCE}`,
+      targetSessionId: SOURCE,
+      receipt: { targetLabel: `session:${SOURCE}`, inputSubmitted } as never,
+    };
+    const lookupReceipt = (async () => ({
+      usedBroker: true as const,
+      state: "done" as const,
+      delivery,
+      result: { usedBroker: true, conversationId: "dm.1", messageId: "msg.1", targetSessionId: SOURCE, inputSubmitted },
+    })) as NonNullable<Parameters<typeof askMobileHarnessSession>[1]["lookupReceipt"]>;
+
+    const replayed = await askMobileHarnessSession(
+      { sessionId: SOURCE, harness: "claude", body: "check this", attachmentIds: [expiredId], clientMessageId: "c-expired" },
+      { ask, lookupReceipt, senderId: "operator" },
+    );
+    expect(replayed).toEqual({
+      ok: true, mode: "resumed", delivery: "in_place", via: "herdr", location: "pane1",
+      sessionId: SOURCE, sourceSessionId: SOURCE, conversationId: "dm.1", messageId: "msg.1",
+    });
+    expect(calls).toHaveLength(0);
+
+    // Payload mismatch (changed body, wrong attachment id, or wrong harness) must never replay ok or prove non-acceptance.
+    for (const mismatched of [
+      { sessionId: SOURCE, harness: "claude", body: "different text", attachmentIds: [expiredId], clientMessageId: "c-expired" },
+      { sessionId: SOURCE, harness: "claude", body: "check this", attachmentIds: ["att-22222222-2222-4222-8222-222222222222"], clientMessageId: "c-expired" },
+      { sessionId: SOURCE, harness: "codex", body: "check this", attachmentIds: [expiredId], clientMessageId: "c-expired" },
+    ]) {
+      const result = await askMobileHarnessSession(mismatched, { ask, lookupReceipt, senderId: "operator" });
+      expect(result).toMatchObject({ ok: false, code: "request_outcome_unknown" });
+      if (!result.ok) expect(result.requestProvenUnaccepted).toBeUndefined();
+    }
+  });
+
+  test("expired attachment retry marks non-acceptance only when durable receipts prove it", async () => {
+    const expiredId = "att-33333333-3333-4333-8333-333333333333";
+    const { ask, calls } = fakeAsk({ usedBroker: true });
+    const input = { sessionId: SOURCE, harness: "antigravity", body: "", attachmentIds: [expiredId], clientMessageId: "c-expired-2" };
+
+    for (const state of ["missing", "retryable", "failed"] as const) {
+      const result = await askMobileHarnessSession(input, {
+        ask,
+        lookupReceipt: (async () => ({ usedBroker: true as const, state })) as NonNullable<Parameters<typeof askMobileHarnessSession>[1]["lookupReceipt"]>,
+        senderId: "operator",
+      });
+      expect(result).toMatchObject({ ok: false, code: "attachment_unavailable", requestProvenUnaccepted: true });
+    }
+
+    const rejected = await askMobileHarnessSession(input, {
+      ask,
+      lookupReceipt: (async () => ({
+        usedBroker: true as const,
+        state: "done" as const,
+        delivery: { kind: "rejected" as const, accepted: false as const, reason: "invalid_target" as const, rejection: {} as never },
+        result: { usedBroker: true, unresolvedTarget: `session:${SOURCE}` },
+      })) as NonNullable<Parameters<typeof askMobileHarnessSession>[1]["lookupReceipt"]>,
+      senderId: "operator",
+    });
+    expect(rejected).toMatchObject({ ok: false, code: "attachment_unavailable", requestProvenUnaccepted: true });
+
+    const unknown = await askMobileHarnessSession(input, {
+      ask,
+      lookupReceipt: (async () => ({ usedBroker: true as const, state: "unknown" as const })) as NonNullable<Parameters<typeof askMobileHarnessSession>[1]["lookupReceipt"]>,
+      senderId: "operator",
+    });
+    expect(unknown).toMatchObject({ ok: false, code: "request_outcome_unknown" });
+    if (!unknown.ok) expect(unknown.requestProvenUnaccepted).toBeUndefined();
+
+    const offline = await askMobileHarnessSession(input, {
+      ask,
+      lookupReceipt: (async () => ({ usedBroker: false as const })) as NonNullable<Parameters<typeof askMobileHarnessSession>[1]["lookupReceipt"]>,
+      senderId: "operator",
+    });
+    expect(offline).toMatchObject({ ok: false, code: "broker_unavailable" });
+    if (!offline.ok) expect(offline.requestProvenUnaccepted).toBeUndefined();
+
+    const failedLookup = await askMobileHarnessSession(input, {
+      ask,
+      lookupReceipt: (async () => { throw new Error("socket closed"); }) as NonNullable<Parameters<typeof askMobileHarnessSession>[1]["lookupReceipt"]>,
+      senderId: "operator",
+    });
+    expect(failedLookup).toMatchObject({ ok: false, code: "delivery_unconfirmed" });
+    if (!failedLookup.ok) expect(failedLookup.requestProvenUnaccepted).toBeUndefined();
+
+    expect(calls).toHaveLength(0);
+  });
 });

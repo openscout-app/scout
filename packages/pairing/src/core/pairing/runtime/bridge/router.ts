@@ -81,7 +81,7 @@ import {
   sendScoutMobileComms,
   sendScoutMobileMessage,
 } from "../../../mobile/service.ts";
-import { askScoutQuestion, loadScoutBrokerContext, readPermissionHistory, savePermissionHistoryRule, readScoutBrokerTailRecent } from "../../../broker/service.ts";
+import { askScoutQuestion, loadScoutBrokerContext, lookupScoutAskReceipt, readPermissionHistory, savePermissionHistoryRule, readScoutBrokerTailRecent } from "../../../broker/service.ts";
 import { askMobileHarnessSession } from "../../../mobile/ask-session.ts";
 import { mobilePatchPaths, mobileTranscriptEvents, mobileTranscriptRefs } from "../../../mobile/session-transcript.ts";
 import { loadSessionRefObservePayload } from "../../../observe/service.ts";
@@ -1754,6 +1754,7 @@ const mobileRouter = t.router({
     }))
     .mutation(({ input }) => askMobileHarnessSession(input, {
       ask: askScoutQuestion,
+      lookupReceipt: lookupScoutAskReceipt,
       senderId: resolveOperatorName().trim() || "operator",
       fallbackCurrentDirectory: resolveMobileCurrentDirectory(),
     })),
