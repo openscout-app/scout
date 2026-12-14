@@ -502,8 +502,9 @@ function normalizeReadCursorRecord(raw: Record<string, unknown>): { key: string;
     typeof raw.lastReadMessageId === "string" && raw.lastReadMessageId.length > 0
       ? raw.lastReadMessageId
       : undefined;
-  // Membership-only rows synchronized from conversation participants have no read cursor yet.
-  if (lastReadAt === 0 && updatedAt === 0 && lastReadSeq === undefined && !lastReadMessageId) {
+  // Membership-only rows synchronized from conversation participants have no read cursor yet
+  // (even when updatedAt is stamped from conversation.updatedAt).
+  if (lastReadAt === 0 && lastReadSeq === undefined && !lastReadMessageId) {
     return null;
   }
   const cursor: ConversationReadCursor = {
@@ -801,8 +802,13 @@ export async function loadSpineScopedContext(
     const globalPageSize = Math.max(pageSize, SPINE_GLOBAL_LIST_PAGE_SIZE);
     const useGlobalConversationLists = conversationIds.length > SPINE_GLOBAL_LIST_THRESHOLD;
 
+    const perConvMessageLimit =
+      typeof options.messageLimit === "number" && Number.isFinite(options.messageLimit)
+        ? Math.max(0, Math.floor(options.messageLimit))
+        : undefined;
+
     const loadMessages = async (): Promise<Record<string, unknown>[]> => {
-      if (conversationIds.length === 0) return [];
+      if (conversationIds.length === 0 || perConvMessageLimit === 0) return [];
       let allRawMessages: Record<string, unknown>[];
       if (useGlobalConversationLists) {
         const globalMessages = await listSpineCollectionPaginated<Record<string, unknown>>(client, "message", {
@@ -815,12 +821,8 @@ export async function loadSpineScopedContext(
             && typeof raw.conversationId === "string"
             && conversationIdSet.has(raw.conversationId),
         );
-        if (
-          typeof options.messageLimit === "number"
-          && Number.isFinite(options.messageLimit)
-          && options.messageLimit >= 0
-        ) {
-          const perConvCap = Math.floor(options.messageLimit);
+        if (perConvMessageLimit !== undefined) {
+          const perConvCap = perConvMessageLimit;
           const byConv = new Map<string, Record<string, unknown>[]>();
           for (const raw of filtered) {
             const convId = raw.conversationId as string;

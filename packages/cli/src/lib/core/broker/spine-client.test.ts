@@ -6120,4 +6120,168 @@ describe("Wave 2c CLI & MCP Spine cutover", () => {
       expect(live.seenPaths.length).toBeLessThan(30);
     }
   });
+
+  test("unread timestamped participant member rows stay excluded from readCursors while explicit read cursors are preserved", async () => {
+    isolateOpenScoutEnv();
+
+    const nodeId = "node_unread_ts_members";
+    const live = startLiveSpineServer({ nodeId, mountMode: "primary" });
+    const mirror = live.kernel.createShadowMirror({ idemPrefix: "unread-ts-members" });
+
+    const ts = Date.now() - 500;
+    const entries: BrokerJournalEntry[] = [
+      {
+        kind: "node.upsert",
+        node: {
+          id: nodeId,
+          meshId: "mesh-unread",
+          name: "unread-box",
+          advertiseScope: "local",
+          registeredAt: ts,
+        },
+      },
+      {
+        kind: "actor.upsert",
+        actor: {
+          id: "operator",
+          kind: "person",
+          displayName: "Operator",
+          handle: "operator",
+        },
+      },
+      {
+        kind: "agent.upsert",
+        agent: {
+          id: "agent-alpha",
+          kind: "agent",
+          displayName: "Agent Alpha",
+          handle: "alpha",
+          definitionId: "alpha",
+          agentClass: "general",
+          capabilities: ["chat"],
+          wakePolicy: "on_demand",
+          homeNodeId: nodeId,
+          authorityNodeId: nodeId,
+          advertiseScope: "local",
+        },
+      },
+      // Timestamped conversation causes shadow.ts to stamp updatedAt onto unread member rows!
+      {
+        kind: "conversation.upsert",
+        conversation: {
+          id: "conv-ts-unread",
+          kind: "direct",
+          title: "Unread Timestamped",
+          visibility: "workspace",
+          shareMode: "local",
+          authorityNodeId: nodeId,
+          participantIds: ["operator", "agent-alpha"],
+          updatedAt: ts,
+        } as BrokerJournalEntry extends { kind: "conversation.upsert"; conversation: infer C } ? C : never,
+      },
+    ];
+    mirror.mirrorEntries(entries);
+
+    process.env.OPENSCOUT_SPINE_MODE = "primary";
+    const res1 = await loadScoutBrokerContextResult(live.baseUrl, { scope: "conversations" });
+    expect(res1.ok).toBe(true);
+    if (res1.ok) {
+      expect(res1.context.snapshot.conversations["conv-ts-unread"]).toBeDefined();
+      expect(res1.context.snapshot.readCursors).toEqual({});
+    }
+
+    // Explicit read cursor with lastReadAt > 0 and lastReadSeq: 0 MUST still be preserved.
+    mirror.mirrorEntries([
+      {
+        kind: "conversation.read_cursor.upsert",
+        cursor: {
+          conversationId: "conv-ts-unread",
+          actorId: "operator",
+          lastReadAt: ts + 10,
+          lastReadSeq: 0,
+          updatedAt: ts + 10,
+        },
+      },
+    ]);
+    const res2 = await loadScoutBrokerContextResult(live.baseUrl, { scope: "conversations" });
+    expect(res2.ok).toBe(true);
+    if (res2.ok) {
+      expect(Object.keys(res2.context.snapshot.readCursors)).toEqual(["conv-ts-unread\u0000operator"]);
+      expect(res2.context.snapshot.readCursors["conv-ts-unread\u0000operator"]?.lastReadAt).toBe(ts + 10);
+      expect(res2.context.snapshot.readCursors["conv-ts-unread\u0000operator"]?.lastReadSeq).toBe(0);
+    }
+  });
+
+  test("messageLimit: 0 returns immediately with 0 message list calls even on >16 conversations", async () => {
+    isolateOpenScoutEnv();
+
+    const nodeId = "node_msg_limit_zero";
+    const live = startLiveSpineServer({ nodeId, mountMode: "primary" });
+    const now = Date.now();
+    const batch: Array<Parameters<typeof live.kernel.writer.commit>[0]> = [
+      {
+        op: "node.put",
+        idem: "mlz:node",
+        record: {
+          id: nodeId,
+          meshId: "mesh-mlz",
+          name: "mlz-box",
+          advertiseScope: "local",
+          registeredAt: now - 10_000,
+        },
+      },
+      {
+        op: "actor.put",
+        idem: "mlz:op",
+        record: {
+          id: "operator",
+          kind: "person",
+          displayName: "Operator",
+          handle: "operator",
+        },
+      },
+    ];
+    for (let i = 1; i <= 17; i += 1) {
+      const convId = `conv-mlz-${String(i).padStart(2, "0")}`;
+      batch.push({
+        op: "conversation.put",
+        idem: `mlz:conv:${i}`,
+        record: {
+          id: convId,
+          kind: "direct",
+          title: `MLZ ${i}`,
+          visibility: "workspace",
+          shareMode: "local",
+          authorityNodeId: nodeId,
+          participantIds: ["operator"],
+          updatedAt: now - 100 + i,
+        },
+      });
+      batch.push({
+        op: "message.post",
+        idem: `mlz:msg:${i}`,
+        record: {
+          id: `msg-mlz-${i}`,
+          conversationId: convId,
+          actorId: "operator",
+          originNodeId: nodeId,
+          class: "agent",
+          body: `Body ${i}`,
+          visibility: "workspace",
+          policy: "durable",
+          createdAt: now - 50 + i,
+        },
+      });
+    }
+    live.kernel.writer.commitBatch(batch);
+
+    const client = createSpineClient({ baseUrl: live.baseUrl });
+    for (const scope of ["conversations", undefined] as const) {
+      live.seenPaths.length = 0;
+      const ctx = await loadSpineScopedContext(client, scope, { messageLimit: 0 });
+      expect(Object.keys(ctx.snapshot.conversations)).toHaveLength(17);
+      expect(Object.keys(ctx.snapshot.messages)).toHaveLength(0);
+      expect(live.seenPaths.some((p) => p.includes("/v1/message"))).toBe(false);
+    }
+  });
 });
