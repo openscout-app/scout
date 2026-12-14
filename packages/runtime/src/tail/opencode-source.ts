@@ -1,6 +1,6 @@
-import { closeSync, openSync, readdirSync, readFileSync, readSync, statSync } from "node:fs";
+import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, join, sep } from "node:path";
+import { basename, dirname, join, sep } from "node:path";
 
 import { discoveryDirectoryEntries } from "./discovery-directory.js";
 import {
@@ -12,6 +12,19 @@ import {
   readCwd,
   type RawProcess,
 } from "./discover.js";
+import {
+  findOpenCodeStoreSession,
+  isOpenCodeDbPath,
+  listOpenCodeStoreSessions,
+  opencodeDbPaths,
+  opencodeDbWatchPath,
+  readOpenCodeStoreFingerprint,
+  readOpenCodeStoreTurns,
+  type OpenCodeStoreSession,
+  type OpenCodeV2Row,
+} from "./opencode-store.js";
+import { formatToolCall, formatToolResult } from "./tool-format.js";
+import { resolveTailThinkingMode } from "../user-config.js";
 import type {
   DiscoveredProcess,
   DiscoveredTranscript,
@@ -20,6 +33,7 @@ import type {
   TailEvent,
   TailEventKind,
   TranscriptSource,
+  TranscriptStoreState,
 } from "./types.js";
 
 const SOURCE_NAME = "opencode";
@@ -31,6 +45,8 @@ const DEFAULT_HOT_DISCOVERY_LIMIT = 32;
 const DEFAULT_SHALLOW_DISCOVERY_LIMIT = 80;
 const DEFAULT_DEEP_DISCOVERY_LIMIT = 80;
 const DEFAULT_MESSAGES_PER_SESSION = 50;
+/** SQLite reads are indexed by session, so a store-backed session replays a longer history. */
+const DEFAULT_STORE_ROWS_PER_SESSION = 500;
 const HEAD_READ_BYTES = 128 * 1024;
 
 type TranscriptFileStat = { path: string; mtimeMs: number; size: number };
@@ -76,10 +92,21 @@ function messagesPerSession(): number {
   return readPositiveIntEnv(["OPENSCOUT_TAIL_OPENCODE_MESSAGES_PER_SESSION"], DEFAULT_MESSAGES_PER_SESSION);
 }
 
+function storeRowsPerSession(): number {
+  return readPositiveIntEnv(["OPENSCOUT_TAIL_OPENCODE_STORE_ROWS_PER_SESSION"], DEFAULT_STORE_ROWS_PER_SESSION);
+}
+
 function opencodeStorageRoots(): string[] {
   const explicit = process.env.OPENSCOUT_TAIL_OPENCODE_STORAGE_ROOT;
   if (explicit?.trim()) return [explicit.trim()];
-  return [join(homedir(), ".local", "share", "opencode", "storage")];
+  return [join(opencodeDataDir(), "storage")];
+}
+
+/** OpenCode's data directory holds the SQLite store next to the older JSON `storage/` tree. */
+function opencodeDataDir(): string {
+  const explicit = process.env.OPENSCOUT_TAIL_OPENCODE_STORAGE_ROOT?.trim();
+  if (explicit) return dirname(explicit);
+  return join(homedir(), ".local", "share", "opencode");
 }
 
 function isOpenCodeProcess(command: string): boolean {
@@ -291,7 +318,77 @@ function storageRootFromSessionPath(filePath: string): string | null {
   return opencodeStorageRoots()[0] ?? null;
 }
 
+function storeTranscript(session: OpenCodeStoreSession): DiscoveredTranscript {
+  return {
+    source: SOURCE_NAME,
+    // Every session shares this path; the session id is the watcher and
+    // replay key (see sessionRegistryKey), and readStoreState fingerprints it.
+    transcriptPath: session.dbPath,
+    sessionId: session.id,
+    parentSessionId: session.parentId,
+    title: session.title,
+    cwd: session.directory,
+    project: session.directory ? basename(session.directory) : session.title ?? "OpenCode",
+    harness: "unattributed",
+    lastEventAt: session.timeUpdated || null,
+    mtimeMs: session.timeUpdated,
+    size: session.rows,
+  };
+}
+
+let lastDiscoveryAvailability: "available" | "unavailable" = "available";
+
+function discoverOpenCodeStoreTranscripts(scope: TailDiscoveryScope): {
+  transcripts: DiscoveredTranscript[];
+  unavailable: boolean;
+} {
+  const since = Date.now() - discoveryWindowMs(scope);
+  const limit = discoveryLimit(scope);
+  const transcripts: DiscoveredTranscript[] = [];
+  let unavailable = false;
+  for (const dbPath of opencodeDbPaths(opencodeDataDir())) {
+    const sessions = listOpenCodeStoreSessions(dbPath, since, limit);
+    if (sessions === null) {
+      unavailable = true;
+      continue;
+    }
+    for (const session of sessions) {
+      transcripts.push(storeTranscript(session));
+    }
+  }
+  return { transcripts, unavailable };
+}
+
 function discoverOpenCodeTranscripts(scope: TailDiscoveryScope): DiscoveredTranscript[] {
+  lastDiscoveryAvailability = "available";
+  // The SQLite store is current; the JSON tree is what older installs wrote.
+  // A session migrated from JSON into SQLite is read from SQLite.
+  const bySession = new Map<string, DiscoveredTranscript>();
+  try {
+    const store = discoverOpenCodeStoreTranscripts(scope);
+    if (store.unavailable) lastDiscoveryAvailability = "unavailable";
+    for (const transcript of store.transcripts) {
+      const existing = bySession.get(transcript.sessionId!);
+      if (!existing || transcript.mtimeMs > existing.mtimeMs) bySession.set(transcript.sessionId!, transcript);
+    }
+    // Avoid falling back to stale JSON copies of migrated sessions while a
+    // SQLite store is transiently unavailable; existing watchers are retained.
+    if (!store.unavailable) {
+      for (const transcript of discoverOpenCodeJsonTranscripts(scope)) {
+        if (transcript.sessionId && bySession.has(transcript.sessionId)) continue;
+        bySession.set(transcript.sessionId ?? transcript.transcriptPath, transcript);
+      }
+    }
+  } catch (error) {
+    lastDiscoveryAvailability = "unavailable";
+    throw error;
+  }
+  return [...bySession.values()]
+    .sort((a, b) => b.mtimeMs - a.mtimeMs)
+    .slice(0, discoveryLimit(scope));
+}
+
+function discoverOpenCodeJsonTranscripts(scope: TailDiscoveryScope): DiscoveredTranscript[] {
   const byPath = new Map<string, TranscriptFileStat>();
   for (const root of opencodeStorageRoots()) {
     for (const file of [
@@ -509,8 +606,321 @@ function parseOpenCodeSession(text: string, ctx: TailContext): TailEvent[] {
   }];
 }
 
+// ---------------------------------------------------------------------------
+// SQLite store (OpenCode 2 `session_message`, OpenCode 1.x `message` + `part`)
+// ---------------------------------------------------------------------------
+
+type StoreEventInput = {
+  id: string;
+  ts: number;
+  kind: TailEventKind;
+  summary: string;
+  raw: unknown;
+  model?: string | null;
+};
+
+function storeEvent(ctx: TailContext, sessionId: string, cwd: string, input: StoreEventInput): TailEvent {
+  return {
+    id: input.id,
+    ts: input.ts || Date.now(),
+    source: SOURCE_NAME,
+    sessionId,
+    pid: ctx.process.pid,
+    parentPid: ctx.process.ppid || null,
+    project: cwd ? basename(cwd) : ctx.transcript.project,
+    cwd,
+    harness: ctx.process.harness,
+    kind: input.kind,
+    summary: input.summary,
+    ...(input.model ? { model: input.model } : {}),
+    raw: input.raw,
+  };
+}
+
+function thinkingSummary(text: string | null): string | null {
+  const trimmed = text?.trim();
+  if (trimmed) return clip(`[thinking] ${trimmed}`);
+  if (resolveTailThinkingMode() === "tag") return "[thinking]";
+  return null;
+}
+
+function toolResultContent(state: JsonRecord | null): unknown {
+  const content = state?.content;
+  if (Array.isArray(content) && content.length > 0) return content;
+  const metadata = nestedRecord(state, "metadata");
+  return stringValue(metadata, "output") ?? "";
+}
+
+/**
+ * One OpenCode 2 turn row to tail events. Assistant rows carry an ordered
+ * `content` list of text, reasoning and tool items. The tail keeps the first
+ * copy of each event id, so an item is emitted only once it is final: text and
+ * reasoning once completed, a tool call once it runs, its result once it ends.
+ */
+function eventsFromV2Row(row: OpenCodeV2Row, ctx: TailContext, sessionId: string, cwd: string): TailEvent[] {
+  const data = row.data;
+  if (!data) return [];
+  const base = `${SOURCE_NAME}:${sessionId}:${row.id}`;
+  const ts = numberValue(nestedRecord(data, "time"), "created") ?? row.timeCreated;
+
+  switch (row.type) {
+    case "user": {
+      const text = stringValue(data, "text");
+      const files = Array.isArray(data.files) ? data.files.length : 0;
+      const summary = text ? clip(text) : files > 0 ? `[${files} file${files === 1 ? "" : "s"}]` : null;
+      if (!summary) return [];
+      return [storeEvent(ctx, sessionId, cwd, {
+        id: base,
+        ts,
+        kind: "user",
+        summary,
+        raw: { message_id: row.id, type: row.type, text: text ?? "", files },
+      })];
+    }
+    case "system":
+    case "synthetic": {
+      const text = stringValue(data, "text") ?? stringValue(data, "description");
+      if (!text) return [];
+      return [storeEvent(ctx, sessionId, cwd, {
+        id: base,
+        ts,
+        kind: "system",
+        summary: clip(text),
+        raw: { message_id: row.id, type: row.type, text },
+      })];
+    }
+    case "compaction": {
+      const status = stringValue(data, "status");
+      return [storeEvent(ctx, sessionId, cwd, {
+        id: `${base}:${status ?? "compaction"}`,
+        ts,
+        kind: "system",
+        summary: clip(`compaction${status ? ` ${status}` : ""}`),
+        raw: { message_id: row.id, type: row.type, status },
+      })];
+    }
+    case "assistant":
+      return eventsFromV2Assistant(row, data, ctx, sessionId, cwd);
+    default:
+      // `idle` and other lifecycle markers carry no transcript content.
+      return [];
+  }
+}
+
+function eventsFromV2Assistant(
+  row: OpenCodeV2Row,
+  data: JsonRecord,
+  ctx: TailContext,
+  sessionId: string,
+  cwd: string,
+): TailEvent[] {
+  const base = `${SOURCE_NAME}:${sessionId}:${row.id}`;
+  const messageTime = nestedRecord(data, "time");
+  const messageDone = numberValue(messageTime, "completed") != null
+    || Boolean(stringValue(data, "finish"))
+    || Boolean(nestedRecord(data, "error"));
+  const model = stringValue(nestedRecord(data, "model"), "id");
+  const fallbackTs = numberValue(messageTime, "created") ?? row.timeCreated;
+  const content = Array.isArray(data.content) ? data.content : [];
+  const events: TailEvent[] = [];
+
+  for (const [index, rawItem] of content.entries()) {
+    const item = metadataRecord(rawItem);
+    if (!item) continue;
+    const type = stringValue(item, "type");
+    const itemId = stringValue(item, "id") ?? `item-${index}`;
+    const time = nestedRecord(item, "time");
+    const completedAt = numberValue(time, "completed");
+    const itemTs = completedAt ?? numberValue(time, "created") ?? fallbackTs;
+    const final = completedAt != null || messageDone;
+
+    if (type === "text") {
+      const text = stringValue(item, "text");
+      if (!text || !final) continue;
+      events.push(storeEvent(ctx, sessionId, cwd, {
+        id: `${base}:${itemId}`,
+        ts: itemTs,
+        kind: "assistant",
+        summary: clip(text),
+        model,
+        raw: { message_id: row.id, item_id: itemId, type: "text", text },
+      }));
+      continue;
+    }
+
+    if (type === "reasoning") {
+      if (!final) continue;
+      const summary = thinkingSummary(stringValue(item, "text"));
+      if (!summary) continue;
+      events.push(storeEvent(ctx, sessionId, cwd, {
+        id: `${base}:${itemId}:thinking`,
+        ts: itemTs,
+        kind: "system",
+        summary,
+        model,
+        raw: { message_id: row.id, item_id: itemId, type: "reasoning", text: stringValue(item, "text") ?? "" },
+      }));
+      continue;
+    }
+
+    if (type === "tool") {
+      const name = stringValue(item, "name") ?? "tool";
+      const state = nestedRecord(item, "state");
+      const status = stringValue(state, "status");
+      const input = state?.input;
+      const ended = status === "completed" || status === "error";
+      const started = ended || status === "running" || numberValue(time, "ran") != null || messageDone;
+      if (!started) continue;
+      const callSummary = clip(formatToolCall(name, input));
+      events.push(storeEvent(ctx, sessionId, cwd, {
+        id: `${base}:${itemId}:call`,
+        ts: numberValue(time, "created") ?? fallbackTs,
+        kind: "tool",
+        summary: callSummary,
+        model,
+        raw: { message_id: row.id, tool_name: name, tool_use_id: itemId, input },
+      }));
+      if (!ended) continue;
+      const error = nestedRecord(state, "error");
+      const errorMessage = stringValue(error, "message");
+      const output = status === "error" && errorMessage ? errorMessage : toolResultContent(state);
+      events.push(storeEvent(ctx, sessionId, cwd, {
+        id: `${base}:${itemId}:result`,
+        ts: itemTs,
+        kind: "tool-result",
+        summary: clip(formatToolResult(output, callSummary)),
+        model,
+        raw: {
+          message_id: row.id,
+          tool_name: name,
+          tool_use_id: itemId,
+          status,
+          output,
+          ...(errorMessage ? { error: errorMessage } : {}),
+        },
+      }));
+    }
+  }
+
+  const error = nestedRecord(data, "error");
+  const errorMessage = stringValue(error, "message");
+  if (errorMessage) {
+    events.push(storeEvent(ctx, sessionId, cwd, {
+      id: `${base}:error`,
+      ts: numberValue(messageTime, "completed") ?? fallbackTs,
+      kind: "system",
+      summary: clip(`error: ${errorMessage}`),
+      model,
+      raw: { message_id: row.id, type: "error", error_type: stringValue(error, "type"), message: errorMessage },
+    }));
+  }
+  return events;
+}
+
+function parseOpenCodeStoreSession(ctx: TailContext): TailEvent[] | null {
+  const sessionId = ctx.transcript.sessionId?.trim();
+  if (!sessionId) return [];
+  const dbPath = ctx.transcriptPath;
+  const cwd = ctx.transcript.cwd ?? ctx.process.cwd ?? "";
+  const limit = storeRowsPerSession();
+
+  const turns = readOpenCodeStoreTurns(dbPath, sessionId, limit);
+  if (turns === null) return null;
+  if (turns.schema === "missing") return [];
+  if (turns.schema === "v2") {
+    return turns.rows.flatMap((row) => eventsFromV2Row(row, ctx, sessionId, cwd));
+  }
+
+  // OpenCode 1.x SQLite rows hold the same message and part records that the
+  // JSON tree held, without their ids; map them with the JSON reader.
+  return turns.messages.map((message, index) => {
+    const record: OpenCodeMessage = {
+      ...message.data,
+      id: message.id,
+      sessionID: sessionId,
+      __filePath: dbPath,
+      __mtimeMs: message.timeUpdated,
+    };
+    const parts: OpenCodePart[] = message.parts.map((part) => ({
+      ...part.data,
+      id: part.id,
+      messageID: message.id,
+      __filePath: dbPath,
+      __mtimeMs: part.timeUpdated,
+    }));
+    return openCodeEventFromMessage(record, parts, ctx, cwd, index);
+  });
+}
+
+function parseOpenCodeTranscript(text: string, ctx: TailContext): TailEvent[] | null {
+  if (isOpenCodeDbPath(ctx.transcriptPath)) return parseOpenCodeStoreSession(ctx);
+  return parseOpenCodeSession(text, ctx);
+}
+
+function findOpenCodeJsonTranscript(sessionId: string): DiscoveredTranscript | null {
+  if (!/^[\w-]+$/u.test(sessionId)) return null;
+  for (const root of opencodeStorageRoots()) {
+    const sessionRoot = join(root, "session");
+    for (const project of discoveryDirectoryEntries(sessionRoot)) {
+      const path = join(sessionRoot, project, `${sessionId}.json`);
+      if (!existsSync(path)) continue;
+      let stats;
+      try {
+        stats = statSync(path);
+      } catch {
+        continue;
+      }
+      if (!stats.isFile()) continue;
+      const session = readJsonFile(path);
+      const cwd = stringValue(session, "directory");
+      const title = stringValue(session, "title");
+      return {
+        source: SOURCE_NAME,
+        transcriptPath: path,
+        sessionId: stringValue(session, "id") ?? sessionId,
+        cwd,
+        project: cwd ? basename(cwd) : title ?? "OpenCode",
+        harness: "unattributed",
+        mtimeMs: stats.mtimeMs,
+        size: stats.size,
+      };
+    }
+  }
+  return null;
+}
+
+function findOpenCodeTranscript(sessionRef: string): DiscoveredTranscript | null {
+  const sessionId = sessionRef.trim();
+  if (!sessionId) return null;
+  try {
+    for (const dbPath of opencodeDbPaths(opencodeDataDir())) {
+      const session = findOpenCodeStoreSession(dbPath, sessionId);
+      if (session) return storeTranscript(session);
+    }
+  } catch {
+    // Fall through to JSON lookup if the data directory is unreadable.
+  }
+  return findOpenCodeJsonTranscript(sessionId);
+}
+
+function readOpenCodeStoreState(transcript: DiscoveredTranscript): TranscriptStoreState | null | undefined {
+  if (!isOpenCodeDbPath(transcript.transcriptPath)) return undefined;
+  const sessionId = transcript.sessionId?.trim();
+  if (!sessionId) return null;
+  const fingerprint = readOpenCodeStoreFingerprint(transcript.transcriptPath, sessionId);
+  if (!fingerprint) return null;
+  return {
+    size: fingerprint.rows,
+    mtimeMs: fingerprint.updatedAt,
+    watchPath: opencodeDbWatchPath(transcript.transcriptPath),
+  };
+}
+
 export const OpenCodeSource: TranscriptSource = {
   name: SOURCE_NAME,
+  discoveryAvailability(): "available" | "unavailable" {
+    return lastDiscoveryAvailability;
+  },
   discoverProcesses(): Promise<DiscoveredProcess[]> {
     return discoverOpenCodeProcesses();
   },
@@ -518,9 +928,11 @@ export const OpenCodeSource: TranscriptSource = {
     return discoverOpenCodeTranscripts(scope);
   },
   parseLine(line: string, ctx: TailContext): TailEvent | null {
-    return parseOpenCodeSession(line, ctx)[0] ?? null;
+    return parseOpenCodeTranscript(line, ctx)?.[0] ?? null;
   },
-  parseFile(text: string, ctx: TailContext): TailEvent[] {
-    return parseOpenCodeSession(text, ctx);
+  parseFile(text: string, ctx: TailContext): TailEvent[] | null {
+    return parseOpenCodeTranscript(text, ctx);
   },
+  findTranscript: findOpenCodeTranscript,
+  readStoreState: readOpenCodeStoreState,
 };

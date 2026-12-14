@@ -225,6 +225,7 @@ type Watcher = {
   emittedEventIds: Set<string>;
   state: Record<string, unknown>;
   lastPumpAt: number;
+  lastAttemptAt: number;
   lastObservedChangeAt: number;
   lastKnownSize: number;
   lastKnownMtimeMs: number;
@@ -236,6 +237,10 @@ type Watcher = {
   pumpInFlight: Promise<void> | null;
   fsWatcher: FSWatcher | null;
   fsDebounceTimer: ReturnType<typeof setTimeout> | null;
+  /** Set for a store-backed session: the file to watch in place of the transcript path. */
+  storeWatchPath?: string | null;
+  /** Set when initial internal reconciliation failed transiently and must retry as internal-only. */
+  pendingInternalReconcile?: boolean;
 };
 
 // Each source's events carry the model its session runs (see session-model.ts).
@@ -299,7 +304,7 @@ function attachWatcherFsWatch(watcher: Watcher): void {
   if (!TAIL_FS_WATCH_ENABLED || watcher.fsWatcher) return;
   if (activeFsWatcherCount >= TAIL_MAX_FS_WATCHERS) return;
   try {
-    const handle = fsWatch(watcher.transcriptPath, { persistent: false }, (eventType) => {
+    const handle = fsWatch(watcher.storeWatchPath ?? watcher.transcriptPath, { persistent: false }, (eventType) => {
       if (eventType === "rename") {
         // Atomic replace or rotation: close the old inode handle so the next
         // pump or discovery pass can re-attach cleanly to the new file.
@@ -790,13 +795,90 @@ async function readTranscriptText(path: string, maxBytes = RECENT_TRANSCRIPT_REA
   }
 }
 
+type TranscriptStatus = { size: number; mtimeMs: number; store: boolean; watchPath: string | null };
+
+/**
+ * Size and mtime for change detection. A store-backed session (one SQLite
+ * file for every session) reports its own rows, so one session's write does
+ * not look like another's and a WAL write is seen before a checkpoint. Null
+ * when the store cannot be read now; a missing file throws, as stat does.
+ */
+async function transcriptStatus(
+  source: TranscriptSource,
+  transcript: DiscoveredTranscript,
+  transcriptPath: string,
+): Promise<TranscriptStatus | null> {
+  const store = source.readStoreState?.({ ...transcript, transcriptPath });
+  if (store === null) return null;
+  if (store) return { size: store.size, mtimeMs: store.mtimeMs, store: true, watchPath: store.watchPath ?? null };
+  const stats = await stat(transcriptPath);
+  return { size: stats.size, mtimeMs: stats.mtimeMs, store: false, watchPath: null };
+}
+
+/** Text for a whole-file parser; a store-backed source reads its own rows. */
+async function wholeFileText(
+  source: TranscriptSource,
+  transcript: DiscoveredTranscript,
+  transcriptPath: string,
+  maxBytes: number,
+): Promise<string | null> {
+  const store = source.readStoreState?.({ ...transcript, transcriptPath });
+  if (store === null) return null;
+  if (store) return "";
+  const text = await readTranscriptText(transcriptPath, maxBytes);
+  return text || null;
+}
+
 async function runWatcherPump(watcher: Watcher, observedAt: number): Promise<void> {
   let handle: FileHandle | null = null;
-  watcher.lastPumpAt = observedAt;
+  watcher.lastAttemptAt = observedAt;
   try {
-    const stats = await stat(watcher.transcriptPath);
+    const stats = await transcriptStatus(watcher.source, watcher.transcript, watcher.transcriptPath);
+    // A busy or locked store: skip this tick and keep the last fingerprint and
+    // lastPumpAt so cold retries are not deferred by the idle cadence window.
+    if (!stats) return;
     const changed = stats.size !== watcher.lastKnownSize
       || stats.mtimeMs !== watcher.lastKnownMtimeMs;
+    if (stats.store && watcher.source.parseFile) {
+      watcher.storeWatchPath = stats.watchPath;
+      // Rows can be rewritten in place (a streaming turn), so any change to
+      // the fingerprint reparses; offset 0 is a pending forced reparse.
+      if (!changed && watcher.offset > 0) {
+        watcher.lastPumpAt = observedAt;
+        observeWatcherStaleness(watcher, observedAt);
+        return;
+      }
+      const raw = watcher.source.parseFile("", {
+        process: watcher.process,
+        transcript: watcher.transcript,
+        transcriptPath: watcher.transcriptPath,
+        lineOffset: watcher.lineCounter,
+        state: watcher.state,
+      });
+      if (raw === null) {
+        // Store read failed transiently: leave fingerprint, offset, and
+        // lastPumpAt untouched so the next tick retries without waiting.
+        return;
+      }
+      const events = parsedEventsToArray(raw);
+      watcher.lastPumpAt = observedAt;
+      watcher.lastKnownSize = stats.size;
+      watcher.lastKnownMtimeMs = stats.mtimeMs;
+      if (changed) {
+        watcher.lastObservedChangeAt = observedAt;
+        watcher.staleObservations = 0;
+        watcher.lifecycleNotification = "none";
+      }
+      watcher.offset = Math.max(1, stats.size);
+      watcher.lineCounter += Math.max(1, events.length);
+      const delivery = watcher.pendingInternalReconcile ? "internal" : "all";
+      watcher.pendingInternalReconcile = false;
+      for (const event of events) {
+        rememberWatcherEvent(watcher, event, delivery);
+      }
+      return;
+    }
+    watcher.lastPumpAt = observedAt;
     watcher.lastKnownSize = stats.size;
     watcher.lastKnownMtimeMs = stats.mtimeMs;
     if (changed) {
@@ -919,7 +1001,10 @@ function selectWatchersForCurrentDemand(now = Date.now()): Watcher[] {
       coldDue.push(watcher);
     }
   }
-  coldDue.sort((left, right) => left.lastPumpAt - right.lastPumpAt);
+  coldDue.sort((left, right) => (
+    left.lastAttemptAt - right.lastAttemptAt
+    || left.lastPumpAt - right.lastPumpAt
+  ));
   return [...hot, ...coldDue.slice(0, INTERNAL_IDLE_WATCHER_BATCH_SIZE)];
 }
 
@@ -936,34 +1021,89 @@ async function seedTail(
   // Seed the offset to the current end of the file so we don't replay a giant
   // historical transcript to public clients. Internal materialization may
   // replay only the bounded newest tail requested by the caller.
-  let stats: Stats;
+  let stats: TranscriptStatus | null;
   try {
-    stats = await stat(watcher.transcriptPath);
+    stats = await transcriptStatus(watcher.source, watcher.transcript, watcher.transcriptPath);
   } catch {
+    stats = null;
+  }
+  if (!stats) {
     watcher.offset = 0;
+    watcher.lastKnownSize = -1;
+    watcher.lastKnownMtimeMs = 0;
+    if (options.reconcileInternal) watcher.pendingInternalReconcile = true;
     return;
   }
+  if (stats.store) watcher.storeWatchPath = stats.watchPath;
 
   const seededAt = Date.now();
-  watcher.offset = options.reconcileInternal || !watcher.source.parseFile
-    ? stats.size
-    : 0;
-  watcher.lastPumpAt = seededAt;
-  watcher.lastKnownSize = stats.size;
-  watcher.lastKnownMtimeMs = stats.mtimeMs;
   watcher.lastObservedChangeAt = Math.max(
     watcher.transcript.lastEventAt ?? 0,
     watcher.transcript.mtimeMs,
     stats.mtimeMs,
   );
 
+  if (stats.store && watcher.source.parseFile) {
+    if (!options.reconcileInternal) {
+      watcher.offset = 0;
+      watcher.lastPumpAt = seededAt;
+      watcher.lastAttemptAt = seededAt;
+      watcher.lastKnownSize = stats.size;
+      watcher.lastKnownMtimeMs = stats.mtimeMs;
+      return;
+    }
+    try {
+      const raw = watcher.source.parseFile("", {
+        process: watcher.process,
+        transcript: watcher.transcript,
+        transcriptPath: watcher.transcriptPath,
+        lineOffset: 0,
+        state: watcher.state,
+      });
+      if (raw === null) {
+        // Transient store contention during initial reconciliation: keep offset
+        // and fingerprint uncommitted so the next pump retries as internal-only.
+        watcher.offset = 0;
+        watcher.lastKnownSize = -1;
+        watcher.lastKnownMtimeMs = 0;
+        watcher.pendingInternalReconcile = true;
+        return;
+      }
+      const events = parsedEventsToArray(raw);
+      watcher.pendingInternalReconcile = false;
+      watcher.offset = Math.max(1, stats.size);
+      watcher.lastPumpAt = seededAt;
+      watcher.lastAttemptAt = seededAt;
+      watcher.lastKnownSize = stats.size;
+      watcher.lastKnownMtimeMs = stats.mtimeMs;
+      watcher.lineCounter = Math.max(1, events.length);
+      for (const event of events) rememberWatcherEvent(watcher, event, "internal");
+    } catch {
+      watcher.offset = 0;
+      watcher.lastKnownSize = -1;
+      watcher.lastKnownMtimeMs = 0;
+      watcher.pendingInternalReconcile = true;
+    }
+    return;
+  }
+
+  watcher.offset = options.reconcileInternal || !watcher.source.parseFile
+    ? stats.size
+    : 0;
+  watcher.lastPumpAt = seededAt;
+  watcher.lastAttemptAt = seededAt;
+  watcher.lastKnownSize = stats.size;
+  watcher.lastKnownMtimeMs = stats.mtimeMs;
+
   try {
     if (options.reconcileInternal && watcher.source.parseFile) {
-      const text = await readTranscriptText(
+      const text = await wholeFileText(
+        watcher.source,
+        watcher.transcript,
         watcher.transcriptPath,
         INTERNAL_RECONCILE_READ_BYTES,
       );
-      if (!text) return;
+      if (text === null) return;
       const events = parsedEventsToArray(watcher.source.parseFile(text, {
         process: watcher.process,
         transcript: watcher.transcript,
@@ -1310,6 +1450,7 @@ async function refreshDiscoveryPass(
           emittedEventIds: new Set(),
           state: {},
           lastPumpAt: 0,
+          lastAttemptAt: 0,
           lastObservedChangeAt: Math.max(transcript.lastEventAt ?? 0, transcript.mtimeMs),
           lastKnownSize: transcript.size,
           lastKnownMtimeMs: transcript.mtimeMs,
@@ -1686,6 +1827,7 @@ async function installWatcherForTest(input: {
     emittedEventIds: new Set(),
     state: {},
     lastPumpAt: 0,
+    lastAttemptAt: 0,
     lastObservedChangeAt: Math.max(
       input.transcript.lastEventAt ?? 0,
       input.transcript.mtimeMs,
@@ -1712,7 +1854,11 @@ async function installWatcherForTest(input: {
 export const __testing = {
   redactTailEvent,
   resetDiscovery: () => { lastDiscovery = null; },
-  refreshDiscovery: (testSources: readonly TranscriptSource[]) => refreshDiscovery("hot", { pruneMissing: false }, testSources),
+  refreshDiscovery: (
+    testSources: readonly TranscriptSource[],
+    scope: TailDiscoveryScope = "hot",
+    options: { pruneMissing: boolean } = { pruneMissing: false },
+  ) => refreshDiscovery(scope, options, testSources),
   quietTailEventKey,
   resetQuietTailCoalescer: () => quietEventLastSeen.clear(),
   shouldCoalesceQuietTailEvent,
@@ -1754,10 +1900,14 @@ export const __testing = {
   },
   setWatcherCadence: (
     sessionKey: string,
-    cadence: Partial<Pick<Watcher, "lastPumpAt" | "lastObservedChangeAt">>,
+    cadence: Partial<Pick<Watcher, "lastPumpAt" | "lastAttemptAt" | "lastObservedChangeAt">>,
   ) => {
     const watcher = watchers.get(sessionKey);
-    if (watcher) Object.assign(watcher, cadence);
+    if (!watcher) return;
+    Object.assign(watcher, cadence);
+    if (cadence.lastPumpAt !== undefined && cadence.lastAttemptAt === undefined) {
+      watcher.lastAttemptAt = cadence.lastPumpAt;
+    }
   },
   pumpWatchersForCurrentDemand,
   selectWatchersForCurrentDemand: (now?: number) => (
@@ -1928,7 +2078,7 @@ function rememberTranscriptEvent(
 async function memoizedTranscriptReplay(
   transcriptPath: string,
   variant: string,
-  load: () => Promise<TailEvent[]>,
+  load: () => Promise<TailEvent[] | null>,
   dependency?: TranscriptReplayDependencyFingerprint,
 ): Promise<TailEvent[]> {
   const cacheKey = `${transcriptPath}\u0000${variant}`;
@@ -1963,6 +2113,11 @@ async function memoizedTranscriptReplay(
   }
   const promise = (async () => {
     const events = await load();
+    if (events === null) {
+      // Never cache an unavailable read against this fingerprint; serve prior
+      // cached events if available so a transient store lock self-heals next read.
+      return cached ? [...cached.events] : [];
+    }
     transcriptReplayMemo.delete(cacheKey);
     transcriptReplayMemo.set(cacheKey, {
       events: [...events],
@@ -2001,21 +2156,27 @@ async function appendWatcherTranscriptEvents(
     const readBytes = options?.kinds?.size
       ? RECENT_TRANSCRIPT_KIND_SCAN_READ_BYTES
       : RECENT_TRANSCRIPT_READ_BYTES;
+    const store = source.readStoreState?.(transcript);
+    if (store === null) return;
     const parsed = await memoizedTranscriptReplay(
       transcriptPath,
       `recent:file:${source.name}:${replayContextKey(transcript, process)}:${readBytes}:${[...(options?.kinds ?? [])].sort().join(",")}`,
       async () => {
-        const text = await readTranscriptText(transcriptPath, readBytes);
-        if (!text) return [];
-        return parsedEventsToArray(source.parseFile!(text, {
+        const text = store !== undefined
+          ? ""
+          : await wholeFileText(source, transcript, transcriptPath, readBytes);
+        if (text === null) return null;
+        const raw = source.parseFile!(text, {
           process,
           transcript,
           transcriptPath,
           lineOffset: 0,
           state: {},
-        }));
+        });
+        if (raw === null) return null;
+        return parsedEventsToArray(raw);
       },
-      { size: transcript.size, mtimeMs: transcript.mtimeMs },
+      store ?? { size: transcript.size, mtimeMs: transcript.mtimeMs },
     );
     for (const event of parsed) {
       if (options?.kinds?.size && !options.kinds.has(event.kind)) continue;
@@ -2084,7 +2245,7 @@ export async function readRecentTranscriptEvents(
   }
   const events: TailEvent[] = [];
   const seenEvents = new Set<string>();
-  const seenTranscriptPaths = new Set<string>();
+  const seenSessionKeys = new Set<string>();
 
   const transcriptReadLimit = Math.min(RECENT_TRANSCRIPT_MAX_FILES, Math.max(12, limit));
   const lineLimit = options?.perTranscriptLineLimit ?? RECENT_TRANSCRIPT_LINES_PER_FILE;
@@ -2093,20 +2254,20 @@ export async function readRecentTranscriptEvents(
     ? Math.max(1, options?.perTranscriptKindLimit ?? limit)
     : undefined;
   const sourceFilter = normalizedFilterSet(options?.sources);
-  const allowedPaths = options?.discovery?.transcripts
-    ? new Set(options.discovery.transcripts.map((transcript) => transcript.transcriptPath))
+  const allowedSessionKeys = options?.discovery?.transcripts
+    ? new Set(options.discovery.transcripts.map((transcript) => sessionRegistryKey(transcript)))
     : null;
   const activeWatchers = [...watchers.values()]
     .filter((watcher) => (
       (!sourceFilter || sourceFilter.has(watcher.source.name))
-      && (!allowedPaths || allowedPaths.has(watcher.transcriptPath))
+      && (!allowedSessionKeys || allowedSessionKeys.has(sessionRegistryKey(watcher.transcript)))
       && (options?.since === undefined || watcher.transcript.mtimeMs >= options.since)
     ))
     .sort((left, right) => right.transcript.mtimeMs - left.transcript.mtimeMs)
     .slice(0, transcriptReadLimit);
 
   for (const watcher of activeWatchers) {
-    seenTranscriptPaths.add(watcher.transcriptPath);
+    seenSessionKeys.add(sessionRegistryKey(watcher.transcript));
     await appendWatcherTranscriptEvents(events, seenEvents, watcher, {
       perTranscriptLineLimit: lineLimit,
       kinds,
@@ -2120,13 +2281,16 @@ export async function readRecentTranscriptEvents(
     const discoveryTranscripts = [...options.discovery.transcripts]
       .filter((transcript) => (
         (!sourceFilter || sourceFilter.has(transcript.source))
-        && !seenTranscriptPaths.has(transcript.transcriptPath)
+        && !seenSessionKeys.has(sessionRegistryKey(transcript))
         && (options.since === undefined || transcript.mtimeMs >= options.since)
       ))
       .sort((left, right) => right.mtimeMs - left.mtimeMs)
       .slice(0, Math.max(0, transcriptReadLimit - activeWatchers.length));
 
     for (const transcript of discoveryTranscripts) {
+      const sessionKey = sessionRegistryKey(transcript);
+      if (seenSessionKeys.has(sessionKey)) continue;
+      seenSessionKeys.add(sessionKey);
       const parsed = await parseTranscriptSessionEvents(
         transcript,
         options.discovery.processes,
@@ -2141,7 +2305,6 @@ export async function readRecentTranscriptEvents(
       for (const event of parsed) {
         rememberTranscriptEvent(events, seenEvents, event);
       }
-      seenTranscriptPaths.add(transcript.transcriptPath);
     }
   }
 
@@ -2222,11 +2385,17 @@ async function parseTranscriptSessionEvents(
     ? `session:file:${source.name}:${replayContextKey(transcript, process)}:${maxReadBytes}:${kindKey}`
     : `session:lines:${source.name}:${replayContextKey(transcript, process)}:${lineBudget}:${maxReadBytes}:${kindKey}:${options?.kindQuota ?? ""}`;
 
+  const store = source.parseFile ? source.readStoreState?.(transcript) : undefined;
+  if (store === null) return [];
   const parsed = await memoizedTranscriptReplay(transcript.transcriptPath, replayVariant, async () => {
     if (source.parseFile) {
-      const text = await readTranscriptText(transcript.transcriptPath, maxReadBytes);
-      if (!text) return [];
-      return parsedEventsToArray(source.parseFile(text, ctxBase))
+      const text = store !== undefined
+        ? ""
+        : await wholeFileText(source, transcript, transcript.transcriptPath, maxReadBytes);
+      if (text === null) return null;
+      const raw = source.parseFile(text, ctxBase);
+      if (raw === null) return null;
+      return parsedEventsToArray(raw)
         .map(redactTailEvent);
     }
     return parseRecentTranscriptLineEvents({
@@ -2239,7 +2408,7 @@ async function parseTranscriptSessionEvents(
       kinds: options?.kinds,
       kindQuota: options?.kindQuota,
     });
-  }, source.parseFile ? { size: transcript.size, mtimeMs: transcript.mtimeMs } : undefined);
+  }, source.parseFile ? store ?? { size: transcript.size, mtimeMs: transcript.mtimeMs } : undefined);
 
   return parsed
     .filter((event) => (!options?.kinds?.size || options.kinds.has(event.kind)) && (!options?.accepts || options.accepts(event)))
@@ -2276,11 +2445,10 @@ export async function readTailEventsForSession(
   const limit = options?.limit ?? 2_000;
   const sessionId = transcript.sessionId?.trim() || normalizedRef;
   const buffered = snapshotSessionEvents(sessionId, transcript.source, limit, options?.accepts);
-  // A line watcher seeds at the end of its file, so its buffer holds only what
-  // it saw after attaching: a task discovered mid-run would lose its opening.
-  // Whole-file sources seed from the start and their buffer is the history.
-  const wholeFile = Boolean(sources.find((source) => source.name === transcript.source)?.parseFile);
-  if (buffered.length >= limit || (buffered.length > 0 && wholeFile)) {
+  // A line watcher seeds at EOF, and internal reconciliation marks earlier
+  // whole-file/store turns emitted without populating the public session buffer,
+  // so a partial live buffer must always merge with a bounded transcript replay.
+  if (buffered.length >= limit) {
     return { transcript, events: buffered };
   }
   const replayed = await parseTranscriptSessionEvents(transcript, discovery.processes, limit, { accepts: options?.accepts });
