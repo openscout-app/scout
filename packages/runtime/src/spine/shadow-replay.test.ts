@@ -1440,6 +1440,38 @@ describe("Spine Shadow Mirror & Real-History Replay CLI", () => {
         } finally {
           kernelOcc.close();
         }
+
+        // (n) Round 11 OCC check: intervening zero-command batch advancing watermark (0 -> 1)
+        //     without advancing head.seq (stays 0) still rejects stale staged batch with 409 stale_batch.
+        const dirWmOcc = makeTempDir("scout-spine-r11-stale-wm-");
+        const kernelWmOcc = openSpineKernel({ dbPath: join(dirWmOcc, "spine.sqlite"), nodeId: "node_alpha" });
+        try {
+          const wmMirror = kernelWmOcc.createShadowMirror();
+          const b = wmMirror.beginBatch({ idemPrefix: "wm_occ", startEntryIndex: 0 });
+          b.appendFrame([conv(["a"])]);
+
+          const w = wmMirror.beginBatch({ idemPrefix: "wm_occ", startEntryIndex: 0 });
+          w.appendFrame([deleteAgentA]);
+          wmMirror.commitBatch(w);
+          expect(kernelWmOcc.reader.head().seq).toBe(0);
+          expect(kernelWmOcc.reader.getShadowWatermark("wm_occ")).toBe(1);
+
+          let staleWmErr: unknown;
+          try {
+            wmMirror.commitBatch(b);
+          } catch (err) {
+            staleWmErr = err;
+          }
+          expect(staleWmErr).toBeInstanceOf(SpineError);
+          expect((staleWmErr as SpineError).status).toBe(409);
+          expect((staleWmErr as SpineError).code).toBe("stale_batch");
+          expect(kernelWmOcc.reader.head().seq).toBe(0);
+          expect(kernelWmOcc.reader.getShadowWatermark("wm_occ")).toBe(1);
+          expect(kernelWmOcc.reader.get("conversation", "c").record).toBeNull();
+          expect(kernelWmOcc.reader.list("member", { conversationId: "c" }).items).toEqual([]);
+        } finally {
+          kernelWmOcc.close();
+        }
       } finally {
         kernel.close();
       }

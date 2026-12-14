@@ -776,6 +776,7 @@ export class SpineWriter {
     let verifiedWatermark: {
       watermark: Readonly<SpineShadowWatermark>;
       expectedBaseSeq?: number;
+      expectedBaseWatermark?: number;
       seedOnlyWhenAbsent: boolean;
     } | null = null;
     if (options?.shadowWatermark !== undefined || options?.shadowWatermarkSeal !== undefined) {
@@ -807,20 +808,43 @@ export class SpineWriter {
       verifiedWatermark = {
         watermark: verified.watermark,
         ...(verified.expectedBaseSeq !== undefined ? { expectedBaseSeq: verified.expectedBaseSeq } : {}),
+        ...(verified.expectedBaseWatermark !== undefined ? { expectedBaseWatermark: verified.expectedBaseWatermark } : {}),
         seedOnlyWhenAbsent: verified.seedOnlyWhenAbsent,
       };
     }
 
     const assertExpectedBaseSeqInTx = (): void => {
-      if (verifiedWatermark?.expectedBaseSeq === undefined) return;
-      const currentHeadSeq = readSpineHead(this.db).seq;
-      if (currentHeadSeq !== verifiedWatermark.expectedBaseSeq) {
-        throw new SpineError(
-          409,
-          "stale_batch",
-          `Shadow batch base sequence ${verifiedWatermark.expectedBaseSeq} is stale (current head seq ${currentHeadSeq}).`,
-          { expectedBaseSeq: verifiedWatermark.expectedBaseSeq, actualHeadSeq: currentHeadSeq },
+      if (!verifiedWatermark) return;
+      if (verifiedWatermark.expectedBaseSeq !== undefined) {
+        const currentHeadSeq = readSpineHead(this.db).seq;
+        if (currentHeadSeq !== verifiedWatermark.expectedBaseSeq) {
+          throw new SpineError(
+            409,
+            "stale_batch",
+            `Shadow batch base sequence ${verifiedWatermark.expectedBaseSeq} is stale (current head seq ${currentHeadSeq}).`,
+            { expectedBaseSeq: verifiedWatermark.expectedBaseSeq, actualHeadSeq: currentHeadSeq },
+          );
+        }
+      }
+      if (verifiedWatermark.expectedBaseWatermark !== undefined) {
+        const existingWm = this.db.query<{ seq: number }>(SPINE_SHADOW_WATERMARK_READ_SQL).get(
+          SPINE_SHADOW_WATERMARK_REQUESTER,
+          SPINE_SHADOW_WATERMARK_OP,
+          verifiedWatermark.watermark.idemPrefix,
         );
+        const currentWatermark = existingWm ? existingWm.seq : 0;
+        if (currentWatermark !== verifiedWatermark.expectedBaseWatermark) {
+          throw new SpineError(
+            409,
+            "stale_batch",
+            `Shadow batch base watermark ${verifiedWatermark.expectedBaseWatermark} is stale (current watermark ${currentWatermark}).`,
+            {
+              idemPrefix: verifiedWatermark.watermark.idemPrefix,
+              expectedBaseWatermark: verifiedWatermark.expectedBaseWatermark,
+              actualWatermark: currentWatermark,
+            },
+          );
+        }
       }
     };
 

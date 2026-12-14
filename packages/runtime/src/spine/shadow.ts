@@ -573,6 +573,7 @@ type InternalShadowBatchState = {
   readonly idemPrefix: string;
   readonly startEntryIndex: number;
   readonly baseSeq: number;
+  readonly baseWatermark: number;
   nextEntryIndex: number;
   readonly commands: SpineCommand[];
   overlay: SpineShadowBatchOverlay;
@@ -703,6 +704,7 @@ export class SpineShadowMirror implements BrokerCommittedEntryPublisher {
       idemPrefix,
       startEntryIndex,
       baseSeq,
+      baseWatermark: committedWatermark,
       nextEntryIndex: startEntryIndex,
       commands: [],
       overlay: createSpineShadowBatchOverlay(),
@@ -780,12 +782,20 @@ export class SpineShadowMirror implements BrokerCommittedEntryPublisher {
       if (watermark) {
         const committedWatermark = this.reader.getShadowWatermark(state.idemPrefix) ?? 0;
         const needsWatermarkWrite = state.nextEntryIndex > committedWatermark;
-        if (state.commands.length > 0 || needsWatermarkWrite || options?.journalSyncJson !== undefined || options?.beforeCommitInTx) {
+        const watermarkChanged = committedWatermark !== state.baseWatermark;
+        if (
+          state.commands.length > 0
+          || needsWatermarkWrite
+          || watermarkChanged
+          || options?.journalSyncJson !== undefined
+          || options?.beforeCommitInTx
+        ) {
           const seal = createShadowCommitSeal({
             writer: this.writer,
             commands: state.commands,
             watermark,
             expectedBaseSeq: state.baseSeq,
+            expectedBaseWatermark: state.baseWatermark,
           });
           const results = this.writer.commitBatch(state.commands, {
             journalSyncJson: options?.journalSyncJson,
