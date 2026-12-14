@@ -316,6 +316,7 @@ export interface ScoutBeforeAfterPair {
 export interface ScoutMcpAppsDependencies {
   getFlight: (flightId: string) => Promise<ScoutMcpAppFlightSummary | null>;
   readFlightTail: (input: { sessionId?: string | null; flightId: string; limit: number }) => Promise<ScoutMcpAppTailEvent[]>;
+  openWork?: (workId: string, origin: string) => Promise<boolean>;
   readWorkSnapshot?: (input: {
     workId?: string | null;
     flightId?: string | null;
@@ -1224,6 +1225,29 @@ export function registerScoutMcpApps(
           },
         ],
         structuredContent: fallbackSnapshot as unknown as Record<string, unknown>,
+      };
+    },
+  );
+
+  // Local Work pages may not be reachable through a host's external-link bridge.
+  server.registerTool(
+    "scout_work_open",
+    {
+      title: "Open Scout Work in the browser",
+      description: "Open one Work page on this Scout instance in the local default browser.",
+      inputSchema: z.object({
+        workId: z.string().max(200).regex(/^[a-zA-Z0-9_-][a-zA-Z0-9_.-]*$/),
+        origin: z.string().max(256),
+      }).strict(),
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+      _meta: SCOUT_APP_ONLY_TOOL_META,
+    },
+    async ({ workId, origin }) => {
+      const opened = await deps.openWork?.(workId, origin) ?? false;
+      return {
+        isError: !opened,
+        content: [{ type: "text" as const, text: opened ? "Opened Scout Work." : "Could not open this local Scout Work page." }],
+        structuredContent: { opened },
       };
     },
   );

@@ -101,7 +101,7 @@ test("offline check passes on current checkout and reports shipped 0.8.4 drift s
   expect(report.checkout.plugins.ok).toBe(true);
   expect(report.checkout.plugins.hostedChatUrl).toBe(HOSTED_CHAT_MCP_URL);
   expect(report.checkout.plugins.entries.length).toBe(10);
-  expect(report.checkout.defaultToolCount).toBe(74);
+  expect(report.checkout.defaultToolCount).toBe(75);
   expect(report.checkout.uiResourceCount).toBe(8);
 
   // Shipped compatibility stays separate and never claims unpublished options are live.

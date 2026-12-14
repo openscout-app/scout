@@ -17,7 +17,8 @@ import { isRemoteA2AUrl } from "../lib/core/a2a/outbound.ts";
 import { claimedSessionHarness, claimedSessionId, directoryAgentSenderId, isOperatorSenderId } from "../lib/core/broker/sender.js";
 import { createHash, randomUUID } from "node:crypto";
 import { CHECKPOINT_SHOW_MEDIA_TYPE, parseRosterAddress, projectFlightBriefSummary, REPLY_POINTS_CAPABILITY, REPLY_POINT_LIMITS, REPLY_POINT_STANCES, resolveRuntimeProfileFromTo, validateTaskAsk, validateTaskReply, WORK_PLAN_MODES, type AgentRosterTag, type ScoutTaskReply, type WorkPlanSpec, type WorkRunSummary, type WorkStartResponse } from "@openscout/protocol";
-import { formatScoutBrokerUnreachableMessage, requestScoutBrokerJson, ScoutBrokerHttpError, type BrokerBriefPayload } from "@openscout/runtime/client";
+import { execSystemFile } from "@openscout/runtime/setup";
+import { formatScoutBrokerUnreachableMessage, isLoopbackProofOrigin, requestScoutBrokerJson, ScoutBrokerHttpError, type BrokerBriefPayload } from "@openscout/runtime/client";
 import { resolveBrokerSocketPathForBaseUrl } from "@openscout/runtime/daemon";
 import { readTaskImage } from "../cli/task-image.ts";
 import { prepareDecision, readDecisionFile } from "../cli/decision-file.ts";
@@ -585,6 +586,7 @@ type InternalAgentDirectoryEntry = {
 };
 
 type ScoutMcpDependencies = {
+  openWorkPage: (url: string) => Promise<boolean>;
   replyTask: (input: ScoutTaskReply) => Promise<unknown>;
   /** Files a note with the OpenScout team (local copy first, then upload). */
   submitFeedback: (options: DiagnosticOptions) => Promise<DiagnosticReceipt>;
@@ -3508,6 +3510,13 @@ function defaultScoutMcpDependencies(
   env: NodeJS.ProcessEnv,
 ): ScoutMcpDependencies {
   return {
+    openWorkPage: async (url) => {
+      const opener = process.platform === "darwin" ? "/usr/bin/open"
+        : process.platform === "linux" && (env.DISPLAY || env.WAYLAND_DISPLAY) ? "xdg-open" : null;
+      if (!opener) return false;
+      const result = await execSystemFile(opener, [url], { timeoutMs: 5_000 });
+      return result.exitCode === 0;
+    },
     replyTask: replyToScoutTask,
     submitFeedback: (feedback) => submitDiagnosticReport(feedback),
     resolveSenderId: async (senderId, currentDirectory, scopedEnv) => {
@@ -4255,6 +4264,13 @@ export function createScoutMcpServer(options: {
 
   registerScoutMcpApps(server, {
     frameDomains: extraFrameDomains,
+    openWork: async (workId, origin) => {
+      // Never pass an iframe-supplied URL to the OS or silently switch instances.
+      const web = new URL(resolveScoutWebOrigin(env));
+      if (!isLoopbackProofOrigin(web) || web.origin !== origin || web.href !== web.origin + "/") return false;
+      const url = buildScoutPath(web.origin, `/work/${encodeURIComponent(workId)}`);
+      return deps.openWorkPage(url).catch(() => false);
+    },
     allowedPreviewRoots: resolveAllowedPreviewRoots,
     getFlight: async (flightId) => {
       const brokerUrl = deps.resolveBrokerUrl();
