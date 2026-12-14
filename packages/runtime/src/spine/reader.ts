@@ -4,6 +4,7 @@ import {
   applySpineReaderPragmas,
   readSpineHead,
   SPINE_SHADOW_WATERMARK_OP,
+  SPINE_SHADOW_WATERMARK_READ_SQL,
   SPINE_SHADOW_WATERMARK_REQUESTER,
 } from "./schema.js";
 import {
@@ -35,8 +36,7 @@ const DEFAULT_POOL_SIZE = 2;
 export const SPINE_CHANGES_LOG_SQL = "SELECT seq, ts, coll, id, rev, op FROM log WHERE seq > ?1 ORDER BY seq ASC LIMIT ?2";
 export const SPINE_HAS_RECEIPT_SQL =
   "SELECT 1 AS found FROM request_receipt WHERE requester_id = ?1 AND operation = ?2 AND request_id = ?3 LIMIT 1";
-export const SPINE_SHADOW_WATERMARK_READ_SQL =
-  "SELECT seq FROM request_receipt WHERE requester_id = ?1 AND operation = ?2 AND request_id = ?3 LIMIT 1";
+export { SPINE_SHADOW_WATERMARK_READ_SQL };
 export const SPINE_POINT_MESSAGE_SQL = "SELECT body_ref_only, body_blob_sha256, body_bytes, data_json FROM message WHERE id = ?1";
 export const SPINE_POINT_MEMBER_SQL = "SELECT data_json FROM member WHERE conversation_id = ?1 AND actor_id = ?2";
 export const SPINE_POINT_CONVERSATION_SQL =

@@ -812,13 +812,17 @@ function reconcileJournalWithCheckpoint(options: {
     const idemPrefix = `journal:${generationId}`;
     const utf8Decoder = new TextDecoder("utf-8", { fatal: true });
     let pendingOverlay: SpineShadowBatchOverlay = createSpineShadowBatchOverlay();
-    if (existing && existing.entryIndex > 0 && kernel.reader.getShadowWatermark(idemPrefix) === null) {
+    const needsLegacyWatermarkSeed = Boolean(
+      existing && existing.entryIndex > 0 && kernel.reader.getShadowWatermark(idemPrefix) === null,
+    );
+    if (needsLegacyWatermarkSeed && existing) {
       pendingOverlay.pendingEndExclusiveByPrefix.set(idemPrefix, existing.entryIndex);
     }
     let pendingCommands: SpineCommand[] = [];
     let pendingMirroredEntries = 0;
     let pendingIgnoredEntries = 0;
     let pendingEntryCount = 0;
+    let batchStartEntryIndex = needsLegacyWatermarkSeed ? 0 : cursorEntryIndex;
     let lastCommittedOffset = startOffset;
 
     const flushInProgress = (): SpineJournalSyncState => {
@@ -829,7 +833,11 @@ function reconcileJournalWithCheckpoint(options: {
         { mirroredEntries: pendingMirroredEntries, ignoredEntries: pendingIgnoredEntries },
         {
           journalSyncJson: nextJson,
-          shadowWatermark: { idemPrefix, committedEndExclusive: cursorEntryIndex },
+          shadowWatermark: {
+            idemPrefix,
+            startEntryIndex: batchStartEntryIndex,
+            committedEndExclusive: cursorEntryIndex,
+          },
         },
       );
       pendingCommands = [];
@@ -837,6 +845,7 @@ function reconcileJournalWithCheckpoint(options: {
       pendingMirroredEntries = 0;
       pendingIgnoredEntries = 0;
       pendingEntryCount = 0;
+      batchStartEntryIndex = cursorEntryIndex;
       lastCommittedOffset = cursorOffset;
       return nextState;
     };

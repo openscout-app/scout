@@ -36,6 +36,7 @@ import {
   type SpineMessageRecord,
   type SpineNodeRecord,
   type SpineRecordObject,
+  type SpineShadowWatermark,
 } from "./types.js";
 import { validateSpineCommand, type SpineWriter } from "./writer.js";
 
@@ -491,10 +492,43 @@ export type SpineMirrorBatchOptions = {
   beforeCommitInTx?: () => void;
 };
 
-export type SpineShadowWatermark = {
-  idemPrefix: string;
-  committedEndExclusive: number;
-};
+export type { SpineShadowWatermark };
+
+function makeDeterministicShadowIdem(
+  idemPrefix: string,
+  entryIndex: number,
+  subIndex: number,
+  kind: string,
+  id: string,
+): string {
+  return JSON.stringify([idemPrefix, entryIndex, subIndex, kind, id]);
+}
+
+function makeSourceEntryKey(idemPrefix: string, entryIndex: number): string {
+  return JSON.stringify([idemPrefix, entryIndex]);
+}
+
+function isDeterministicShadowIdem(idem: string): boolean {
+  if (!idem.startsWith("[")) return false;
+  try {
+    const parsed = JSON.parse(idem) as unknown;
+    return (
+      Array.isArray(parsed)
+      && parsed.length === 5
+      && typeof parsed[0] === "string"
+      && typeof parsed[1] === "number"
+      && Number.isSafeInteger(parsed[1])
+      && parsed[1] >= 0
+      && typeof parsed[2] === "number"
+      && Number.isSafeInteger(parsed[2])
+      && parsed[2] >= 0
+      && typeof parsed[3] === "string"
+      && typeof parsed[4] === "string"
+    );
+  } catch {
+    return false;
+  }
+}
 
 export type SpineShadowBatchOverlay = {
   actors: Map<string, SpineRecordObject | null>;
@@ -633,14 +667,14 @@ export class SpineShadowMirror implements BrokerCommittedEntryPublisher {
     for (let idx = 0; idx < entries.length; idx += 1) {
       const entry = entries[idx]!;
       const entryNum = options.startEntryIndex + idx;
-      const entryKey = `${idemPrefix}:${entryNum}`;
+      const entryKey = makeSourceEntryKey(idemPrefix, entryNum);
       if (entryNum < committedWatermark || idx <= lastCommittedIdx || child.seenSourceEntries.has(entryKey)) {
         child.seenSourceEntries.add(entryKey);
         continue;
       }
       let subIndex = 0;
       const makeIdem = (kind: string, id: string): string => {
-        const key = `${idemPrefix}:${entryNum}:${subIndex}:${kind}:${id}`;
+        const key = makeDeterministicShadowIdem(idemPrefix, entryNum, subIndex, kind, id);
         subIndex += 1;
         return key;
       };
@@ -657,15 +691,19 @@ export class SpineShadowMirror implements BrokerCommittedEntryPublisher {
       mirroredEntries += 1;
     }
 
-    const nextEndExclusive = Math.max(allowedStart, options.startEntryIndex + entries.length);
-    child.pendingEndExclusiveByPrefix.set(idemPrefix, nextEndExclusive);
+    const frameEndExclusive = options.startEntryIndex + entries.length;
+    child.pendingEndExclusiveByPrefix.set(idemPrefix, Math.max(allowedStart, frameEndExclusive));
 
     return {
       commands,
       mirroredEntries,
       ignoredEntries,
       nextOverlay: child,
-      shadowWatermark: { idemPrefix, committedEndExclusive: nextEndExclusive },
+      shadowWatermark: {
+        idemPrefix,
+        startEntryIndex: options.startEntryIndex,
+        committedEndExclusive: frameEndExclusive,
+      },
     };
   }
 
@@ -687,6 +725,13 @@ export class SpineShadowMirror implements BrokerCommittedEntryPublisher {
     },
   ): void {
     const effectiveWatermark = options?.shadowWatermark ?? statsDelta.shadowWatermark;
+    if (!effectiveWatermark && commands.some((cmd) => isDeterministicShadowIdem(cmd.idem))) {
+      throw new SpineError(
+        400,
+        "invalid_command",
+        "Deterministic pretranslated batch commits require shadowWatermark.",
+      );
+    }
     const commitOptions = effectiveWatermark
       ? { ...options, shadowWatermark: effectiveWatermark }
       : options;
@@ -853,7 +898,7 @@ export class SpineShadowMirror implements BrokerCommittedEntryPublisher {
     for (let idx = 0; idx < entries.length; idx += 1) {
       const entry = entries[idx]!;
       const entryNum = deterministicBase !== undefined ? deterministicBase + idx : null;
-      const entryKey = entryNum !== null ? `${prefix}:${entryNum}` : null;
+      const entryKey = entryNum !== null ? makeSourceEntryKey(prefix, entryNum) : null;
       if (
         (entryNum !== null && entryNum < committedWatermark)
         || idx <= lastCommittedIdx
@@ -865,7 +910,7 @@ export class SpineShadowMirror implements BrokerCommittedEntryPublisher {
       let subIndex = 0;
       const makeIdem = (kind: string, id: string): string => {
         if (entryNum !== null) {
-          const key = `${prefix}:${entryNum}:${subIndex}:${kind}:${id}`;
+          const key = makeDeterministicShadowIdem(prefix, entryNum, subIndex, kind, id);
           subIndex += 1;
           return key;
         }
@@ -882,8 +927,10 @@ export class SpineShadowMirror implements BrokerCommittedEntryPublisher {
     }
 
     const nextEndExclusive = deterministicBase !== undefined ? deterministicBase + entries.length : null;
-    const shadowWatermark = nextEndExclusive !== null && nextEndExclusive > committedWatermark
-      ? { idemPrefix: prefix, committedEndExclusive: nextEndExclusive }
+    const shadowWatermark: SpineShadowWatermark | undefined = deterministicBase !== undefined
+      && nextEndExclusive !== null
+      && nextEndExclusive > committedWatermark
+      ? { idemPrefix: prefix, startEntryIndex: deterministicBase, committedEndExclusive: nextEndExclusive }
       : undefined;
 
     if (commands.length > 0) {
@@ -917,47 +964,48 @@ export class SpineShadowMirror implements BrokerCommittedEntryPublisher {
 
   private entryHasCommittedReceipt(
     entry: BrokerJournalEntry,
-    peekPrimaryIdem: (kind: string, id: string) => string,
+    hasPrimaryReceipt: (op: SpineCommand["op"], kind: string, id: string) => boolean,
   ): boolean {
     switch (entry.kind) {
       case "node.upsert":
-        return this.reader.hasReceipt("node.put", peekPrimaryIdem(entry.kind, entry.node.id));
+        return hasPrimaryReceipt("node.put", entry.kind, entry.node.id);
       case "actor.upsert":
-        return this.reader.hasReceipt("actor.put", peekPrimaryIdem(entry.kind, entry.actor.id));
+        return hasPrimaryReceipt("actor.put", entry.kind, entry.actor.id);
       case "agent.upsert":
-        return this.reader.hasReceipt("actor.put", peekPrimaryIdem(entry.kind, entry.agent.id));
+        return hasPrimaryReceipt("actor.put", entry.kind, entry.agent.id);
       case "agent.delete":
         return (
-          this.reader.hasReceipt("actor.put", peekPrimaryIdem(entry.kind, `${entry.agentId}:strip`))
-          || this.reader.hasReceipt("actor.del", peekPrimaryIdem(entry.kind, entry.agentId))
+          hasPrimaryReceipt("actor.put", entry.kind, `${entry.agentId}:strip`)
+          || hasPrimaryReceipt("actor.del", entry.kind, entry.agentId)
         );
       case "actor.delete":
         return (
-          this.reader.hasReceipt("actor.put", peekPrimaryIdem(entry.kind, `${entry.actorId}:strip`))
-          || this.reader.hasReceipt("actor.del", peekPrimaryIdem(entry.kind, entry.actorId))
+          hasPrimaryReceipt("actor.put", entry.kind, `${entry.actorId}:strip`)
+          || hasPrimaryReceipt("actor.del", entry.kind, entry.actorId)
         );
       case "agent.endpoint.upsert":
-        return this.reader.hasReceipt("endpoint.put", peekPrimaryIdem(entry.kind, entry.endpoint.id));
+        return hasPrimaryReceipt("endpoint.put", entry.kind, entry.endpoint.id);
       case "agent.endpoint.delete":
-        return this.reader.hasReceipt("endpoint.del", peekPrimaryIdem(entry.kind, entry.endpointId));
+        return hasPrimaryReceipt("endpoint.del", entry.kind, entry.endpointId);
       case "conversation.upsert":
-        return this.reader.hasReceipt("conversation.put", peekPrimaryIdem(entry.kind, entry.conversation.id));
+        return hasPrimaryReceipt("conversation.put", entry.kind, entry.conversation.id);
       case "conversation.read_cursor.upsert":
-        return this.reader.hasReceipt(
+        return hasPrimaryReceipt(
           "member.put",
-          peekPrimaryIdem(entry.kind, memberCompositeId(entry.cursor.conversationId, entry.cursor.actorId)),
+          entry.kind,
+          memberCompositeId(entry.cursor.conversationId, entry.cursor.actorId),
         );
       case "message.record":
-        return this.reader.hasReceipt("message.post", peekPrimaryIdem(entry.kind, entry.message.id));
+        return hasPrimaryReceipt("message.post", entry.kind, entry.message.id);
       case "invocation.record":
-        return this.reader.hasReceipt("invocation.create", peekPrimaryIdem(entry.kind, entry.invocation.id));
+        return hasPrimaryReceipt("invocation.create", entry.kind, entry.invocation.id);
       case "flight.record":
-        return this.reader.hasReceipt("flight.put", peekPrimaryIdem(entry.kind, entry.flight.id));
+        return hasPrimaryReceipt("flight.put", entry.kind, entry.flight.id);
       case "deliveries.record":
         return entry.deliveries.length > 0
-          && this.reader.hasReceipt("delivery.put", peekPrimaryIdem(entry.kind, entry.deliveries[0]!.id));
+          && hasPrimaryReceipt("delivery.put", entry.kind, entry.deliveries[0]!.id);
       case "delivery.status.update":
-        return this.reader.hasReceipt("delivery.put", peekPrimaryIdem(entry.kind, entry.deliveryId));
+        return hasPrimaryReceipt("delivery.put", entry.kind, entry.deliveryId);
       default:
         return false;
     }
@@ -977,8 +1025,11 @@ export class SpineShadowMirror implements BrokerCommittedEntryPublisher {
   ): number {
     for (let idx = entries.length - 1; idx >= 0; idx -= 1) {
       const entryNum = startEntryIndex + idx;
-      const peekPrimaryIdem = (kind: string, id: string): string => `${idemPrefix}:${entryNum}:0:${kind}:${id}`;
-      if (this.entryHasCommittedReceipt(entries[idx]!, peekPrimaryIdem)) {
+      const hasPrimaryReceipt = (op: SpineCommand["op"], kind: string, id: string): boolean => (
+        this.reader.hasReceipt(op, makeDeterministicShadowIdem(idemPrefix, entryNum, 0, kind, id))
+        || this.reader.hasReceipt(op, `${idemPrefix}:${entryNum}:0:${kind}:${id}`)
+      );
+      if (this.entryHasCommittedReceipt(entries[idx]!, hasPrimaryReceipt)) {
         return idx;
       }
     }

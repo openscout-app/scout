@@ -13,6 +13,7 @@ import {
   SPINE_JOURNAL_SYNC_READ_SQL,
   SPINE_JOURNAL_SYNC_WRITE_SQL,
   SPINE_SHADOW_WATERMARK_OP,
+  SPINE_SHADOW_WATERMARK_READ_SQL,
   SPINE_SHADOW_WATERMARK_REQUESTER,
 } from "./schema.js";
 import {
@@ -34,6 +35,7 @@ import {
   type SpineMessageRecord,
   type SpineOpenOptions,
   type SpineRecordObject,
+  type SpineShadowWatermark,
 } from "./types.js";
 
 export const SPINE_ENDPOINT_GC_SQL =
@@ -690,16 +692,48 @@ export class SpineWriter {
     this.db.query(SPINE_JOURNAL_SYNC_WRITE_SQL).run(nextJson);
   }
 
-  private writeShadowWatermarkInTx(watermark: { idemPrefix: string; committedEndExclusive: number }): void {
+  private writeShadowWatermarkInTx(watermark: SpineShadowWatermark): void {
     const key = assertCanonicalIdemPrefix(watermark.idemPrefix, "shadowWatermark.idemPrefix");
-    if (!Number.isSafeInteger(watermark.committedEndExclusive) || watermark.committedEndExclusive < 0) {
-      throw new SpineError(400, "invalid_command", "shadowWatermark.committedEndExclusive must be a non-negative integer.");
+    if (!Number.isSafeInteger(watermark.startEntryIndex) || watermark.startEntryIndex < 0) {
+      throw new SpineError(400, "invalid_command", "shadowWatermark.startEntryIndex must be a non-negative integer.");
+    }
+    if (
+      !Number.isSafeInteger(watermark.committedEndExclusive)
+      || watermark.committedEndExclusive < watermark.startEntryIndex
+    ) {
+      throw new SpineError(
+        400,
+        "invalid_command",
+        "shadowWatermark.committedEndExclusive must be an integer >= startEntryIndex.",
+      );
+    }
+    const existing = this.db.query<{ seq: number }>(SPINE_SHADOW_WATERMARK_READ_SQL).get(
+      SPINE_SHADOW_WATERMARK_REQUESTER,
+      SPINE_SHADOW_WATERMARK_OP,
+      key,
+    );
+    const current = existing ? existing.seq : 0;
+    if (watermark.startEntryIndex > current) {
+      throw new SpineError(
+        409,
+        "shadow_watermark_gap",
+        `Refusing to advance shadow watermark for "${key}" across uncommitted gap (${current} -> ${watermark.startEntryIndex}).`,
+        {
+          idemPrefix: key,
+          committedEndExclusive: current,
+          startEntryIndex: watermark.startEntryIndex,
+          requestedEndExclusive: watermark.committedEndExclusive,
+        },
+      );
+    }
+    if (watermark.committedEndExclusive <= current && existing !== null && existing !== undefined) {
+      return;
     }
     this.db.query(SPINE_SHADOW_WATERMARK_WRITE_SQL).run(
       SPINE_SHADOW_WATERMARK_REQUESTER,
       SPINE_SHADOW_WATERMARK_OP,
       key,
-      watermark.committedEndExclusive,
+      Math.max(current, watermark.committedEndExclusive),
       Date.now(),
     );
   }
@@ -718,7 +752,7 @@ export class SpineWriter {
     options?: {
       journalSyncJson?: string;
       beforeCommitInTx?: () => void;
-      shadowWatermark?: { idemPrefix: string; committedEndExclusive: number };
+      shadowWatermark?: SpineShadowWatermark;
     },
   ): SpineCommitResult[] {
     if (this.closed) throw new Error("SpineWriter is closed.");

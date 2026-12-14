@@ -1129,7 +1129,7 @@ describe("Spine Hard Kernel — schema, writer, reader & invariants", () => {
       kernel.writer.compactLog(2);
       kernel.writer.getJournalSyncJson();
       kernel.writer.setJournalSyncJson(null);
-      kernel.writer.commitBatch([], { shadowWatermark: { idemPrefix: "audit_wm", committedEndExclusive: 1 } });
+      kernel.writer.commitBatch([], { shadowWatermark: { idemPrefix: "audit_wm", startEntryIndex: 0, committedEndExclusive: 1 } });
 
       // Exercise head, hasReceipt, getShadowWatermark, get across ALL 13 collections, changes, and every indexed list filter on page 1 + cursor page 2.
       kernel.reader.head();

@@ -406,6 +406,12 @@ export class SpineError extends Error {
   }
 }
 
+export type SpineShadowWatermark = {
+  idemPrefix: string;
+  startEntryIndex: number;
+  committedEndExclusive: number;
+};
+
 export function assertCanonicalIdemPrefix(prefix: string, field = "idemPrefix"): string {
   if (typeof prefix !== "string" || prefix.length === 0 || prefix.trim() !== prefix) {
     throw new SpineError(
