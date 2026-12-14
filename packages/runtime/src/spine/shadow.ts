@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
   projectFlightRecord,
   type AgentDefinition,
@@ -646,6 +646,7 @@ export class SpineShadowBatch {
  */
 export class SpineShadowMirror implements BrokerCommittedEntryPublisher {
   private counter = 0;
+  private readonly defaultLiveIdemPrefix: string;
   private stats: SpineShadowStats = {
     mirroredBatches: 0,
     mirroredEntries: 0,
@@ -661,7 +662,9 @@ export class SpineShadowMirror implements BrokerCommittedEntryPublisher {
     private readonly options: { idemPrefix?: string } = {},
   ) {
     if (options.idemPrefix !== undefined) {
-      assertCanonicalIdemPrefix(options.idemPrefix, "idemPrefix");
+      this.defaultLiveIdemPrefix = assertCanonicalIdemPrefix(options.idemPrefix, "idemPrefix");
+    } else {
+      this.defaultLiveIdemPrefix = `live:${randomUUID()}`;
     }
   }
 
@@ -734,31 +737,24 @@ export class SpineShadowMirror implements BrokerCommittedEntryPublisher {
     const baseSeq = this.reader.head().seq;
     const reconcileCommands: SpineCommand[] = [];
     let subIndex = 0;
-    let convCursor: string | null = null;
-    do {
-      const convPage = this.reader.list("conversation", {}, { before: convCursor, limit: 500 });
-      for (const rawConv of convPage.items) {
-        const conv = rawConv as SpineConversationRecord;
-        const expectedParticipants = new Set<string>();
-        if (Array.isArray(conv.participantIds)) {
-          for (const participantId of conv.participantIds) {
-            if (typeof participantId === "string" && participantId.trim().length > 0) {
-              expectedParticipants.add(participantId);
-            }
-          }
-        }
+    const pageLimit = 500;
+    let afterConvId = "";
+    while (true) {
+      const convPage = this.reader.listConversationParticipantsPage(afterConvId, pageLimit);
+      for (const conv of convPage) {
+        const expectedParticipants = new Set<string>(conv.participantIds);
         const currentMembers = new Set<string>();
-        let memberCursor: string | null = null;
-        do {
-          const memberPage = this.reader.list("member", { conversationId: conv.id }, { before: memberCursor, limit: 500 });
-          for (const rawMember of memberPage.items) {
-            const actorId = rawMember.actorId;
-            if (typeof actorId === "string" && actorId.length > 0) {
+        let afterActorId = "";
+        while (true) {
+          const memberActorIds = this.reader.listMemberActorIdsPage(conv.id, afterActorId, pageLimit);
+          for (const actorId of memberActorIds) {
+            if (actorId.length > 0) {
               currentMembers.add(actorId);
             }
           }
-          memberCursor = memberPage.nextCursor;
-        } while (memberCursor);
+          if (memberActorIds.length < pageLimit) break;
+          afterActorId = memberActorIds[memberActorIds.length - 1]!;
+        }
 
         const memberUpdatedAt = conv.updatedAt ?? conv.createdAt ?? 0;
         const toAdd = [...expectedParticipants].filter((actorId) => !currentMembers.has(actorId)).sort();
@@ -789,8 +785,9 @@ export class SpineShadowMirror implements BrokerCommittedEntryPublisher {
           });
         }
       }
-      convCursor = convPage.nextCursor;
-    } while (convCursor);
+      if (convPage.length < pageLimit) break;
+      afterConvId = convPage[convPage.length - 1]!.id;
+    }
 
     const watermark: Readonly<SpineShadowWatermark> = Object.freeze({
       idemPrefix: prefix,
@@ -1009,11 +1006,11 @@ export class SpineShadowMirror implements BrokerCommittedEntryPublisher {
     const listMemberActorIdsForConversation = (conversationId: string): Set<string> => {
       const convOverlay = overlay.membersByConversation.get(conversationId);
       const actorIds = new Set<string>();
-      let cursor: string | null = null;
-      do {
-        const page = this.reader.list("member", { conversationId }, { before: cursor, limit: 500 });
-        for (const member of page.items) {
-          const actorId = member.actorId as string;
+      const pageLimit = 500;
+      let afterActorId = "";
+      while (true) {
+        const page = this.reader.listMemberActorIdsPage(conversationId, afterActorId, pageLimit);
+        for (const actorId of page) {
           if (convOverlay?.has(actorId)) {
             if (convOverlay.get(actorId) !== null) {
               actorIds.add(actorId);
@@ -1022,8 +1019,9 @@ export class SpineShadowMirror implements BrokerCommittedEntryPublisher {
             actorIds.add(actorId);
           }
         }
-        cursor = page.nextCursor;
-      } while (cursor);
+        if (page.length < pageLimit) break;
+        afterActorId = page[page.length - 1]!;
+      }
       if (convOverlay) {
         for (const [actorId, rec] of convOverlay) {
           if (rec !== null) {
@@ -1062,8 +1060,8 @@ export class SpineShadowMirror implements BrokerCommittedEntryPublisher {
   }
 
   mirrorEntries(entries: readonly BrokerJournalEntry[], options?: SpineMirrorBatchOptions): number {
-    const prefix = assertCanonicalIdemPrefix(options?.idemPrefix ?? this.options.idemPrefix ?? "shadow", "idemPrefix");
     if (options?.startEntryIndex !== undefined) {
+      const prefix = assertCanonicalIdemPrefix(options.idemPrefix ?? this.options.idemPrefix ?? "shadow", "idemPrefix");
       const batch = this.beginBatch({ idemPrefix: prefix, startEntryIndex: options.startEntryIndex });
       if (entries.length === 0) {
         if (options.journalSyncJson !== undefined || options.beforeCommitInTx) {
@@ -1081,6 +1079,8 @@ export class SpineShadowMirror implements BrokerCommittedEntryPublisher {
       });
       return appended.mirroredEntries;
     }
+
+    const prefix = assertCanonicalIdemPrefix(options?.idemPrefix ?? this.defaultLiveIdemPrefix, "idemPrefix");
 
     if (entries.length === 0) {
       if (options?.journalSyncJson !== undefined || options?.beforeCommitInTx) {

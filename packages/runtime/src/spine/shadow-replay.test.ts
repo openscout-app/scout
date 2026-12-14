@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
@@ -10,6 +10,7 @@ import { openRuntimeSqliteDatabase } from "../sqlite-adapter.js";
 import {
   applyEntriesToLegacyState,
   createEmptyLegacyReplayState,
+  createSpineDaemonBridge,
   formatReplayScorecard,
   memberCompositeId,
   openSpineKernel,
@@ -1929,5 +1930,204 @@ describe("Spine Shadow Mirror & Real-History Replay CLI", () => {
     expect(dbOnlyCard.verification.matched).toBe(0);
     expect(dbOnlyCard.verification.ok).toBe(false);
     expect(dbOnlyCard.verification.divergences.some((d) => d.id === "no_verified_records")).toBe(true);
+  });
+
+  test("reconciles >128 KiB legacy conversations across primary and shadow upgrade paths and diffs >128 KiB members without hitting wire cap", async () => {
+    const bigTitle = "T".repeat(270 * 1024);
+    const bigConvEntry: BrokerJournalEntry = {
+      kind: "conversation.upsert",
+      conversation: {
+        id: "c_big",
+        kind: "direct",
+        title: bigTitle,
+        visibility: "private",
+        shareMode: "local",
+        authorityNodeId: "node_alpha",
+        participantIds: ["a", "b"],
+      },
+    };
+    const cursorAEntry: BrokerJournalEntry = {
+      kind: "conversation.read_cursor.upsert",
+      cursor: {
+        conversationId: "c_big",
+        actorId: "a",
+        readerNodeId: "node_alpha",
+        lastReadSeq: 7,
+        lastReadMessageId: "m7",
+        lastReadAt: 700,
+        updatedAt: 700,
+      },
+    };
+
+    // (1) Primary mode upgrade with pre-member-sync `complete` checkpoint and 270 KB conversation.
+    const primaryDir = makeTempDir("scout-spine-r14-primary-big-");
+    const primaryDbPath = join(primaryDir, "spine.sqlite");
+    const primaryJournalPath = join(primaryDir, "journal.jsonl");
+    writeFileSync(primaryJournalPath, encodeJournalEntries([bigConvEntry]), "utf8");
+
+    const seedPrimary = await createSpineDaemonBridge({
+      mode: "primary",
+      controlHome: primaryDir,
+      dbPath: primaryDbPath,
+      journalPath: primaryJournalPath,
+      nodeId: "node_alpha",
+    });
+    expect(seedPrimary).not.toBeNull();
+    const primaryGenId = seedPrimary!.status().journalSync!.generationId;
+    seedPrimary!.close();
+
+    // Strip member rows and shadow watermark to reproduce pre-member-sync DB state.
+    const rawPrimaryDb = openRuntimeSqliteDatabase(primaryDbPath);
+    rawPrimaryDb.exec("DELETE FROM member; DELETE FROM request_receipt WHERE operation = 'shadow.watermark';");
+    rawPrimaryDb.close?.();
+
+    // Confirm the 270 KB conversation genuinely exceeds the public 128 KiB wire list cap.
+    const probeKernel = openSpineKernel({ dbPath: primaryDbPath, nodeId: "node_alpha" });
+    try {
+      expect(() => probeKernel.reader.list("conversation")).toThrow(/record_too_large|exceeds/i);
+      expect(probeKernel.reader.list("member", { conversationId: "c_big" }).items).toEqual([]);
+    } finally {
+      probeKernel.close();
+    }
+
+    const upgradedPrimary = await createSpineDaemonBridge({
+      mode: "primary",
+      controlHome: primaryDir,
+      dbPath: primaryDbPath,
+      journalPath: primaryJournalPath,
+      nodeId: "node_alpha",
+    });
+    expect(upgradedPrimary).not.toBeNull();
+    try {
+      const k = upgradedPrimary!.kernel;
+      expect(k.reader.getShadowWatermark(`journal:${primaryGenId}`)).toBe(1);
+      expect(k.reader.list("member", { conversationId: "c_big" }).items.map((m) => m.actorId).sort()).toEqual(["a", "b"]);
+
+      const m = k.createShadowMirror();
+      expect(m.mirrorEntries([cursorAEntry])).toBe(1);
+      expect(k.reader.get("member", memberCompositeId("c_big", "a")).record?.readSeq).toBe(7);
+    } finally {
+      upgradedPrimary!.close();
+    }
+
+    // (2) Shadow mode upgrade with pre-member-sync `in_progress` checkpoint at EOF and 270 KB conversation.
+    const shadowDir = makeTempDir("scout-spine-r14-shadow-big-");
+    const shadowDbPath = join(shadowDir, "spine.sqlite");
+    const shadowJournalPath = join(shadowDir, "journal.jsonl");
+    writeFileSync(shadowJournalPath, encodeJournalEntries([bigConvEntry]), "utf8");
+
+    const seedShadow = await createSpineDaemonBridge({
+      mode: "shadow",
+      controlHome: shadowDir,
+      dbPath: shadowDbPath,
+      journalPath: shadowJournalPath,
+      nodeId: "node_alpha",
+    });
+    expect(seedShadow).not.toBeNull();
+    const shadowGenId = seedShadow!.status().journalSync!.generationId;
+    seedShadow!.close();
+
+    const rawShadowDb = openRuntimeSqliteDatabase(shadowDbPath);
+    rawShadowDb.exec("DELETE FROM member; DELETE FROM request_receipt WHERE operation = 'shadow.watermark';");
+    rawShadowDb.close?.();
+
+    const upgradedShadow = await createSpineDaemonBridge({
+      mode: "shadow",
+      controlHome: shadowDir,
+      dbPath: shadowDbPath,
+      journalPath: shadowJournalPath,
+      nodeId: "node_alpha",
+    });
+    expect(upgradedShadow).not.toBeNull();
+    try {
+      const k = upgradedShadow!.kernel;
+      expect(k.reader.getShadowWatermark(`journal:${shadowGenId}`)).toBe(1);
+      expect(k.reader.list("member", { conversationId: "c_big" }).items.map((m) => m.actorId).sort()).toEqual(["a", "b"]);
+
+      // Appending a subsequent read cursor frame updates "a" cleanly via shadow reconciliation.
+      appendFileSync(shadowJournalPath, encodeJournalEntries([cursorAEntry]), "utf8");
+      const nextReport = upgradedShadow!.reconcileJournal();
+      expect(nextReport.entryIndex).toBe(2);
+      expect(k.reader.getShadowWatermark(`journal:${shadowGenId}`)).toBe(2);
+      expect(k.reader.get("member", memberCompositeId("c_big", "a")).record?.readSeq).toBe(7);
+
+      // (3) Oversized >128 KiB member row metadata never blocks conversation.upsert membership diffing.
+      k.writer.commit({
+        op: "member.put",
+        idem: "oversized-member-a",
+        record: {
+          conversationId: "c_big",
+          actorId: "a",
+          role: "member",
+          readSeq: 7,
+          lastReadAt: 700,
+          metadata: { pad: "M".repeat(150 * 1024) },
+        },
+      });
+      expect(() => k.reader.list("member", { conversationId: "c_big" })).toThrow(/record_too_large|exceeds/i);
+      const liveMirror = k.createShadowMirror();
+      expect(liveMirror.mirrorEntries([{
+        kind: "conversation.upsert",
+        conversation: {
+          id: "c_big",
+          kind: "direct",
+          title: bigTitle,
+          visibility: "private",
+          shareMode: "local",
+          authorityNodeId: "node_alpha",
+          participantIds: ["b"],
+        },
+      }])).toBe(1);
+      expect(k.reader.listMemberActorIdsPage("c_big", "", 500)).toEqual(["b"]);
+      expect(k.reader.get("member", memberCompositeId("c_big", "a")).record).toBeNull();
+      expect(k.writer.db.query<{ integrity_check: string }>("PRAGMA integrity_check;").all()).toEqual([
+        { integrity_check: "ok" },
+      ]);
+      expect(k.writer.db.query("PRAGMA foreign_key_check;").all()).toEqual([]);
+    } finally {
+      upgradedShadow!.close();
+    }
+  });
+
+  test("default createShadowMirror() uses a fresh live receipt prefix across DB reopens", () => {
+    const dir = makeTempDir("scout-spine-r14-live-reopen-");
+    const dbPath = join(dir, "spine.sqlite");
+    const conv = (participantIds: string[]): BrokerJournalEntry => ({
+      kind: "conversation.upsert",
+      conversation: {
+        id: "c_reopen",
+        kind: "direct",
+        title: "Reopen Direct",
+        visibility: "private",
+        shareMode: "local",
+        authorityNodeId: "node_alpha",
+        participantIds,
+      },
+    });
+
+    const k1 = openSpineKernel({ dbPath, nodeId: "node_alpha" });
+    try {
+      const m1 = k1.createShadowMirror();
+      m1.notifyCommitted([conv(["a", "b"])]);
+      m1.notifyCommitted([conv(["b"])]);
+      expect(m1.getStats().errorCount).toBe(0);
+      expect(m1.getStats().lastError).toBeNull();
+      expect(k1.reader.get("conversation", "c_reopen").record?.participantIds).toEqual(["b"]);
+      expect(k1.reader.list("member", { conversationId: "c_reopen" }).items.map((m) => m.actorId)).toEqual(["b"]);
+    } finally {
+      k1.close();
+    }
+
+    const k2 = openSpineKernel({ dbPath, nodeId: "node_alpha" });
+    try {
+      const m2 = k2.createShadowMirror();
+      m2.notifyCommitted([conv(["a", "b"])]);
+      expect(m2.getStats().errorCount).toBe(0);
+      expect(m2.getStats().lastError).toBeNull();
+      expect(k2.reader.get("conversation", "c_reopen").record?.participantIds).toEqual(["a", "b"]);
+      expect(k2.reader.list("member", { conversationId: "c_reopen" }).items.map((m) => m.actorId).sort()).toEqual(["a", "b"]);
+    } finally {
+      k2.close();
+    }
   });
 });

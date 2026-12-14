@@ -1149,6 +1149,8 @@ describe("Spine Hard Kernel — schema, writer, reader & invariants", () => {
       expect(kernel.reader.hasReceipt("node.put", "missing_idem")).toBe(false);
       expect(kernel.reader.getShadowWatermark("audit_wm")).toBe(1);
       expect(kernel.reader.getShadowWatermark("missing_wm")).toBeNull();
+      expect(kernel.reader.listConversationParticipantsPage("", 500).length).toBeGreaterThanOrEqual(2);
+      expect(kernel.reader.listMemberActorIdsPage("c1", "", 500)).toEqual(["a1"]);
       for (const coll of SPINE_COLLECTIONS) {
         const id = coll === "member" ? memberCompositeId("c1", "a1") : "x1";
         kernel.reader.get(coll, id);
