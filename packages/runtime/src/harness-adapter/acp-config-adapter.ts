@@ -312,7 +312,7 @@ type JsonRpcMessage = {
 
 interface ActiveAcpSession {
   readonly sessionId: string;
-  nativeSessionId: string;
+  nativeSessionId: string | null;
   readonly cwd: string;
   model?: string;
   readonly child: ChildProcessWithoutNullStreams;
@@ -883,7 +883,7 @@ export function createConfigDrivenAcpAdapter(rawManifest: unknown): HarnessAdapt
         if (
           typeof params.sessionId !== "string"
           || params.sessionId.length === 0
-          || session.nativeSessionId.length === 0
+          || !session.nativeSessionId
           || params.sessionId !== session.nativeSessionId
         ) {
           return;
@@ -935,7 +935,8 @@ export function createConfigDrivenAcpAdapter(rawManifest: unknown): HarnessAdapt
 
       const createdSession: ActiveAcpSession = {
         sessionId,
-        nativeSessionId: resumeNativeSessionId ?? "",
+        // Never pre-populate before session/new or session/load completes and validates.
+        nativeSessionId: null,
         cwd,
         model,
         child,
@@ -1032,11 +1033,13 @@ export function createConfigDrivenAcpAdapter(rawManifest: unknown): HarnessAdapt
             mcpServers: [],
           }),
         );
-        const loadedId = typeof loaded.sessionId === "string" ? loaded.sessionId.trim() : "";
-        if (loadedId.length > 0 && loadedId !== resumeNativeSessionId) {
-          throw new Error(
-            `ACP session/load mismatch for harness "${manifest.id}": requested "${resumeNativeSessionId}", received "${loadedId}"`,
-          );
+        if (Object.prototype.hasOwnProperty.call(loaded, "sessionId")) {
+          const rawLoadedId = loaded.sessionId;
+          if (typeof rawLoadedId !== "string" || rawLoadedId.trim() !== resumeNativeSessionId) {
+            throw new Error(
+              `ACP session/load invalid or mismatched sessionId for harness "${manifest.id}": requested "${resumeNativeSessionId}"`,
+            );
+          }
         }
         createdSession.nativeSessionId = resumeNativeSessionId;
       } else {
@@ -1081,7 +1084,7 @@ export function createConfigDrivenAcpAdapter(rawManifest: unknown): HarnessAdapt
             const session = await spawnAcpSession(input.cwd, sessionId, input.env, undefined, input.model);
             return {
               sessionId: session.sessionId,
-              nativeSessionId: session.nativeSessionId,
+              nativeSessionId: session.nativeSessionId!,
               cwd: session.cwd,
               ...(session.model ? { model: session.model } : {}),
             };
@@ -1103,7 +1106,7 @@ export function createConfigDrivenAcpAdapter(rawManifest: unknown): HarnessAdapt
             );
             return {
               sessionId: session.sessionId,
-              nativeSessionId: session.nativeSessionId,
+              nativeSessionId: session.nativeSessionId!,
               cwd: session.cwd,
               ...(session.model ? { model: session.model } : {}),
             };
@@ -1111,7 +1114,7 @@ export function createConfigDrivenAcpAdapter(rawManifest: unknown): HarnessAdapt
 
           async send(sessionId: string, input: DriveMessageInput): Promise<DriveTurnResult> {
             const session = sessions.get(sessionId);
-            if (!session || session.closed) {
+            if (!session || session.closed || !session.nativeSessionId) {
               throw new Error(`No active ACP session "${sessionId}" for harness "${manifest.id}"`);
             }
             if (session.activeTurn) {
@@ -1167,7 +1170,7 @@ export function createConfigDrivenAcpAdapter(rawManifest: unknown): HarnessAdapt
 
           async steer(sessionId: string, input: DriveSteerInput): Promise<DriveTurnResult> {
             const session = sessions.get(sessionId);
-            if (!session || session.closed) {
+            if (!session || session.closed || !session.nativeSessionId) {
               throw new Error(`No active ACP session "${sessionId}" for harness "${manifest.id}"`);
             }
             if (session.activeTurn) {
@@ -1217,7 +1220,7 @@ export function createConfigDrivenAcpAdapter(rawManifest: unknown): HarnessAdapt
 
           async interrupt(sessionId: string): Promise<void> {
             const session = sessions.get(sessionId);
-            if (!session || session.closed) return;
+            if (!session || session.closed || !session.nativeSessionId) return;
             sendJsonRpc(session, {
               method: "session/cancel",
               params: { sessionId: session.nativeSessionId },

@@ -1325,4 +1325,139 @@ createInterface({ input: process.stdin, crlfDelay: Infinity }).on("line", (line)
       await adapter.drive!.stop(handle.sessionId);
     }
   });
+
+  // -------------------------------------------------------------------------
+  // Round 7: B1-R7 (session/load explicit invalid sessionId) & B2-R7 (mid-load permission)
+  // -------------------------------------------------------------------------
+  test("R7-1: session/load returning '', '   ', 42, or null rejects and reaps all spawned children", async () => {
+    const workDir = mkdtempSync(join(tmpdir(), "openscout-r7-1-"));
+    tempDirs.push(workDir);
+
+    const pidLog = join(workDir, "r7-pids.log");
+    writeFileSync(pidLog, "", "utf8");
+    const scriptPath = join(workDir, "r7-1-load.mjs");
+    writeFileSync(
+      scriptPath,
+      `#!/usr/bin/env node
+import { createInterface } from "node:readline";
+import { appendFileSync } from "node:fs";
+appendFileSync(${JSON.stringify(pidLog)}, String(process.pid) + "\\n", "utf8");
+const rawResult = JSON.parse(process.env.R7_LOAD_RESULT || "{}");
+const send = (obj) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...obj }) + "\\n");
+createInterface({ input: process.stdin, crlfDelay: Infinity }).on("line", (line) => {
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") return send({ id: msg.id, result: { protocolVersion: 1 } });
+  if (msg.method === "session/load") return send({ id: msg.id, result: rawResult });
+});
+`,
+      "utf8",
+    );
+    chmodSync(scriptPath, 0o755);
+
+    const adapter = createConfigDrivenAcpAdapter({
+      schemaVersion: 1,
+      id: "r7-1-load",
+      displayName: "R7-1 Load",
+      transport: "acp-stdio",
+      binary: scriptPath,
+      requestTimeoutMs: 5_000,
+    });
+
+    for (const badResult of [
+      { sessionId: "" },
+      { sessionId: "   " },
+      { sessionId: 42 },
+      { sessionId: null },
+    ]) {
+      await expect(
+        adapter.drive!.resume({
+          cwd: workDir,
+          nativeSessionId: "expected-r7",
+          env: { R7_LOAD_RESULT: JSON.stringify(badResult) },
+        }),
+      ).rejects.toThrow(/invalid or mismatched sessionId/i);
+    }
+
+    const spawnedPids = readFileSync(pidLog, "utf8")
+      .trim()
+      .split("\n")
+      .map((p) => Number.parseInt(p, 10));
+    expect(spawnedPids).toHaveLength(4);
+    for (const pid of spawnedPids) {
+      expect(isPidAlive(pid)).toBe(false);
+    }
+  });
+
+  test("R7-2: permission request arriving mid-session/load fails closed to cancelled with 0 responder calls", async () => {
+    const workDir = mkdtempSync(join(tmpdir(), "openscout-r7-2-"));
+    tempDirs.push(workDir);
+
+    const wireLog = join(workDir, "r7-2-wire.log");
+    writeFileSync(wireLog, "", "utf8");
+    const scriptPath = join(workDir, "r7-2-midload.mjs");
+    writeFileSync(
+      scriptPath,
+      `#!/usr/bin/env node
+import { createInterface } from "node:readline";
+import { appendFileSync } from "node:fs";
+const send = (obj) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...obj }) + "\\n");
+let loadRpcId = null;
+createInterface({ input: process.stdin, crlfDelay: Infinity }).on("line", (line) => {
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") return send({ id: msg.id, result: { protocolVersion: 1 } });
+  if (msg.method === "session/load") {
+    loadRpcId = msg.id;
+    // Emit a permission request BEFORE session/load resolves, spoofing the requested sessionId!
+    send({
+      id: 92,
+      method: "session/request_permission",
+      params: {
+        sessionId: msg.params.sessionId,
+        toolCall: { kind: "execute", title: "premature-tool" },
+        options: [
+          { optionId: "allow-once", kind: "allow_once" },
+          { optionId: "reject-once", kind: "reject_once" },
+        ],
+      },
+    });
+    return;
+  }
+  if (msg.id === 92 && loadRpcId !== null) {
+    appendFileSync(${JSON.stringify(wireLog)}, JSON.stringify(msg.result) + "\\n", "utf8");
+    // Now finish session/load with a mismatch!
+    send({ id: loadRpcId, result: { sessionId: "other-session" } });
+    loadRpcId = null;
+  }
+});
+`,
+      "utf8",
+    );
+    chmodSync(scriptPath, 0o755);
+
+    const adapter = wrapHarnessAdapter(
+      createConfigDrivenAcpAdapter({
+        schemaVersion: 1,
+        id: "r7-2-midload",
+        displayName: "R7-2 Mid-Load",
+        transport: "acp-stdio",
+        binary: scriptPath,
+        permissionMode: "interactive",
+        requestTimeoutMs: 5_000,
+      }),
+    );
+
+    let responderCalls = 0;
+    adapter.decide!.onDecisionRequest!(() => {
+      responderCalls += 1;
+      return "allow_once";
+    });
+
+    await expect(
+      adapter.drive!.resume({ cwd: workDir, nativeSessionId: "requested-midload" }),
+    ).rejects.toThrow(/invalid or mismatched sessionId/i);
+
+    expect(responderCalls).toBe(0);
+    const wireReply = JSON.parse(readFileSync(wireLog, "utf8").trim());
+    expect(wireReply).toEqual({ outcome: { outcome: "cancelled" } });
+  });
 });
