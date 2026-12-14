@@ -382,6 +382,7 @@ export type SpineErrorCode =
   | "immutable_conversation"
   | "idempotency_conflict"
   | "shadow_watermark_gap"
+  | "stale_batch"
   | "missing_blob"
   | "record_too_large"
   | "payload_too_large";

@@ -773,7 +773,11 @@ export class SpineWriter {
   ): SpineCommitResult[] {
     if (this.closed) throw new Error("SpineWriter is closed.");
 
-    let verifiedWatermark: { watermark: Readonly<SpineShadowWatermark>; seedOnlyWhenAbsent: boolean } | null = null;
+    let verifiedWatermark: {
+      watermark: Readonly<SpineShadowWatermark>;
+      expectedBaseSeq?: number;
+      seedOnlyWhenAbsent: boolean;
+    } | null = null;
     if (options?.shadowWatermark !== undefined || options?.shadowWatermarkSeal !== undefined) {
       if (!options.shadowWatermark) {
         throw new SpineError(400, "invalid_command", "shadowWatermarkSeal requires shadowWatermark.");
@@ -802,13 +806,28 @@ export class SpineWriter {
       }
       verifiedWatermark = {
         watermark: verified.watermark,
+        ...(verified.expectedBaseSeq !== undefined ? { expectedBaseSeq: verified.expectedBaseSeq } : {}),
         seedOnlyWhenAbsent: verified.seedOnlyWhenAbsent,
       };
     }
 
+    const assertExpectedBaseSeqInTx = (): void => {
+      if (verifiedWatermark?.expectedBaseSeq === undefined) return;
+      const currentHeadSeq = readSpineHead(this.db).seq;
+      if (currentHeadSeq !== verifiedWatermark.expectedBaseSeq) {
+        throw new SpineError(
+          409,
+          "stale_batch",
+          `Shadow batch base sequence ${verifiedWatermark.expectedBaseSeq} is stale (current head seq ${currentHeadSeq}).`,
+          { expectedBaseSeq: verifiedWatermark.expectedBaseSeq, actualHeadSeq: currentHeadSeq },
+        );
+      }
+    };
+
     if (commands.length === 0) {
       if (options?.journalSyncJson !== undefined || options?.beforeCommitInTx || verifiedWatermark) {
         this.inImmediateTx(() => {
+          assertExpectedBaseSeqInTx();
           options?.beforeCommitInTx?.();
           if (options?.journalSyncJson !== undefined) {
             this.writeJournalSyncJsonInTx(options.journalSyncJson);
@@ -869,6 +888,7 @@ export class SpineWriter {
     let highestNewSeq: number | null = null;
     try {
       this.inImmediateTx(() => {
+        assertExpectedBaseSeqInTx();
         for (let i = 0; i < commands.length; i += 1) {
           const res = this.applyCommandInTx(commands[i]!, preparedMessages.get(i));
           results.push(res);

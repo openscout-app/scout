@@ -1402,6 +1402,44 @@ describe("Spine Shadow Mirror & Real-History Replay CLI", () => {
         expect(retriedSummary.entryCount).toBe(1);
         expect(kernel.reader.getShadowWatermark("reentrant")).toBe(1);
         expect(kernel.reader.list("member", { conversationId: "c_reent" }).items.map((m) => m.actorId)).toEqual(["a"]);
+
+        // (m) Round 10 OCC check: intervening write between beginBatch/appendFrame and commitBatch
+        //     throws 409 stale_batch and rolls back cleanly; re-staging from new head succeeds cleanly.
+        const dirOcc = makeTempDir("scout-spine-r10-stale-batch-");
+        const kernelOcc = openSpineKernel({ dbPath: join(dirOcc, "spine.sqlite"), nodeId: "node_alpha" });
+        try {
+          const occMirror = kernelOcc.createShadowMirror();
+          const staleBatch = occMirror.beginBatch({ idemPrefix: "occ", startEntryIndex: 0 });
+          staleBatch.appendFrame([conv(["a"])]);
+
+          // Intervening live write advances head.seq from 0 -> 2 (conversation.put + member.put("b")).
+          occMirror.mirrorEntries([conv(["b"])]);
+          expect(kernelOcc.reader.head().seq).toBe(2);
+
+          let staleErr: unknown;
+          try {
+            occMirror.commitBatch(staleBatch);
+          } catch (err) {
+            staleErr = err;
+          }
+          expect(staleErr).toBeInstanceOf(SpineError);
+          expect((staleErr as SpineError).status).toBe(409);
+          expect((staleErr as SpineError).code).toBe("stale_batch");
+          expect(kernelOcc.reader.head().seq).toBe(2);
+          expect(kernelOcc.reader.getShadowWatermark("occ")).toBeNull();
+          expect(kernelOcc.reader.get("conversation", "c").record?.participantIds).toEqual(["b"]);
+          expect(kernelOcc.reader.list("member", { conversationId: "c" }).items.map((m) => m.actorId)).toEqual(["b"]);
+
+          // Re-staging a fresh batch from the new head computes the accurate diff (adds "a", deletes "b").
+          const freshBatch = occMirror.beginBatch({ idemPrefix: "occ", startEntryIndex: 0 });
+          freshBatch.appendFrame([conv(["a"])]);
+          occMirror.commitBatch(freshBatch);
+          expect(kernelOcc.reader.getShadowWatermark("occ")).toBe(1);
+          expect(kernelOcc.reader.get("conversation", "c").record?.participantIds).toEqual(["a"]);
+          expect(kernelOcc.reader.list("member", { conversationId: "c" }).items.map((m) => m.actorId)).toEqual(["a"]);
+        } finally {
+          kernelOcc.close();
+        }
       } finally {
         kernel.close();
       }

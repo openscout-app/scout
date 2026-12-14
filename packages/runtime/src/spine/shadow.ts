@@ -572,6 +572,7 @@ type InternalShadowBatchState = {
   readonly mirror: SpineShadowMirror;
   readonly idemPrefix: string;
   readonly startEntryIndex: number;
+  readonly baseSeq: number;
   nextEntryIndex: number;
   readonly commands: SpineCommand[];
   overlay: SpineShadowBatchOverlay;
@@ -695,11 +696,13 @@ export class SpineShadowMirror implements BrokerCommittedEntryPublisher {
         { idemPrefix, committedEndExclusive: committedWatermark, startEntryIndex },
       );
     }
+    const baseSeq = this.reader.head().seq;
     const batch = new SpineShadowBatch(INTERNAL_BATCH_CONSTRUCT);
     shadowBatchStates.set(batch, {
       mirror: this,
       idemPrefix,
       startEntryIndex,
+      baseSeq,
       nextEntryIndex: startEntryIndex,
       commands: [],
       overlay: createSpineShadowBatchOverlay(),
@@ -782,6 +785,7 @@ export class SpineShadowMirror implements BrokerCommittedEntryPublisher {
             writer: this.writer,
             commands: state.commands,
             watermark,
+            expectedBaseSeq: state.baseSeq,
           });
           const results = this.writer.commitBatch(state.commands, {
             journalSyncJson: options?.journalSyncJson,
