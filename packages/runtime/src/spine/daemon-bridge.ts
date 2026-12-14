@@ -8,6 +8,7 @@ import {
   decodeJournalLine,
   JOURNAL_FRAME_LIMITS,
   JournalFrameLimitError,
+  UnsupportedJournalFrameError,
 } from "../broker-journal-framing.js";
 import type { BrokerStartupTrafficGateSnapshot } from "../broker-startup-traffic-gate.js";
 import type { RuntimeHttpRequestLike, RuntimeHttpResponseLike } from "../portable-types.js";
@@ -30,10 +31,16 @@ export type SpineDaemonMode = "off" | "shadow" | "primary";
 export type SpineJournalSyncStatus = "in_progress" | "complete";
 
 export type SpineJournalSyncState = {
-  version: 1;
+  version: 2;
   status: SpineJournalSyncStatus;
-  prefixSha256: string;
-  prefixBytes: number;
+  /** Immutable identity for deterministic source-derived idempotency keys. */
+  generationId: string;
+  /** Count of complete 64 KiB blocks hashed into fullBlocksChainSha256. */
+  fullBlocks: number;
+  /** Rolling SHA-256 chain over every complete 64 KiB block in [0, fullBlocks * 65536). */
+  fullBlocksChainSha256: string;
+  /** SHA-256 of the partial trailing block [fullBlocks * 65536, byteOffset). */
+  tailSha256: string;
   byteOffset: number;
   entryIndex: number;
   linesRead: number;
@@ -46,7 +53,8 @@ export type SpineJournalReconcileErrorCode =
   | "journal_truncated"
   | "journal_generation_mismatch"
   | "journal_missing"
-  | "journal_corrupt_checkpoint";
+  | "journal_corrupt_checkpoint"
+  | "torn_trailing_frame";
 
 export class SpineJournalReconcileError extends Error {
   constructor(
@@ -66,6 +74,7 @@ export type SpineDaemonMigrationReport = {
   journalEntriesDecoded: number;
   malformedLinesSkipped: number;
   malformedEntriesSkipped: number;
+  tornTrailingBytes: number;
   byteOffset: number;
   entryIndex: number;
   durationMs: number;
@@ -125,7 +134,7 @@ export type SpineDaemonBridge = BrokerCommittedEntryPublisher & {
 };
 
 const DEFAULT_ENDPOINT_GC_INTERVAL_MS = 60_000;
-const JOURNAL_PREFIX_HASH_BYTES = 4096;
+const CONTINUITY_BLOCK_BYTES = 65_536;
 const JOURNAL_READ_CHUNK_BYTES = 256 * 1024;
 const JOURNAL_FLUSH_BATCH_ENTRIES = 256;
 const SHADOW_TOP_LEVEL_READ_PATHS = new Set(["/v1/head", "/v1/changes", "/v1/changes/stream"]);
@@ -155,6 +164,11 @@ function resolveGcIntervalMs(
  * Resolves whether an incoming HTTP path should be handled by the Spine bridge
  * in the active mode and rewrites `/spine/v1/...` or `/v1/spine/...` prefixes
  * onto the canonical `/v1/...` wire path.
+ *
+ * Percent-encoded structural route segments (e.g. `/v1/%63ommands`,
+ * `/v%31/commands`) are intentionally NOT decoded here: they remain rejected
+ * (`503` while restoring, `404`/`400` after admission) and never dispatch
+ * mutations.
  *
  * - In `shadow` mode, colliding top-level legacy routes (`/v1/messages`,
  *   `/v1/conversations`, `/v1/flights`, `/v1/endpoints`, `/v1/deliveries`,
@@ -233,15 +247,14 @@ function parseJournalSyncState(raw: string | null): SpineJournalSyncState | null
   }
   const obj = parsed as Record<string, unknown>;
   if (
-    obj.version !== 1
+    obj.version !== 2
     || (obj.status !== "in_progress" && obj.status !== "complete")
-    || typeof obj.prefixSha256 !== "string"
-    || typeof obj.prefixBytes !== "number"
-    || !Number.isSafeInteger(obj.prefixBytes) || obj.prefixBytes < 0
-    || typeof obj.byteOffset !== "number"
-    || !Number.isSafeInteger(obj.byteOffset) || obj.byteOffset < 0
-    || typeof obj.entryIndex !== "number"
-    || !Number.isSafeInteger(obj.entryIndex) || obj.entryIndex < 0
+    || typeof obj.generationId !== "string" || obj.generationId.length === 0
+    || typeof obj.fullBlocks !== "number" || !Number.isSafeInteger(obj.fullBlocks) || obj.fullBlocks < 0
+    || typeof obj.fullBlocksChainSha256 !== "string"
+    || typeof obj.tailSha256 !== "string"
+    || typeof obj.byteOffset !== "number" || !Number.isSafeInteger(obj.byteOffset) || obj.byteOffset < 0
+    || typeof obj.entryIndex !== "number" || !Number.isSafeInteger(obj.entryIndex) || obj.entryIndex < 0
   ) {
     throw new SpineJournalReconcileError(
       "journal_corrupt_checkpoint",
@@ -249,10 +262,12 @@ function parseJournalSyncState(raw: string | null): SpineJournalSyncState | null
     );
   }
   return {
-    version: 1,
+    version: 2,
     status: obj.status,
-    prefixSha256: obj.prefixSha256,
-    prefixBytes: obj.prefixBytes,
+    generationId: obj.generationId,
+    fullBlocks: obj.fullBlocks,
+    fullBlocksChainSha256: obj.fullBlocksChainSha256,
+    tailSha256: obj.tailSha256,
     byteOffset: obj.byteOffset,
     entryIndex: obj.entryIndex,
     linesRead: typeof obj.linesRead === "number" && Number.isSafeInteger(obj.linesRead) ? obj.linesRead : 0,
@@ -276,23 +291,88 @@ function lstatExists(filePath: string): boolean {
   }
 }
 
-function hashFilePrefix(fd: number, bytesToRead: number): string {
-  if (bytesToRead <= 0) return "";
-  const buf = Buffer.allocUnsafe(bytesToRead);
-  let offset = 0;
-  while (offset < bytesToRead) {
-    const n = readSync(fd, buf, offset, bytesToRead - offset, offset);
-    if (n <= 0) break;
-    offset += n;
+function sha256Buf(buf: Buffer): string {
+  return createHash("sha256").update(buf).digest("hex");
+}
+
+function sha256Text(text: string): string {
+  return createHash("sha256").update(text, "utf8").digest("hex");
+}
+
+function readExactAt(fd: number, offset: number, length: number): Buffer {
+  if (length <= 0) return Buffer.alloc(0);
+  const buf = Buffer.allocUnsafe(length);
+  let total = 0;
+  while (total < length) {
+    const n = readSync(fd, buf, total, length - total, offset + total);
+    if (n <= 0) {
+      throw new SpineJournalReconcileError(
+        "journal_truncated",
+        `Unexpected EOF while reading journal continuity block at offset ${offset + total}.`,
+      );
+    }
+    total += n;
   }
-  return createHash("sha256").update(buf.subarray(0, offset)).digest("hex");
+  return buf;
+}
+
+type ContinuityChain = {
+  fullBlocks: number;
+  fullBlocksChainSha256: string;
+  tailSha256: string;
+};
+
+/**
+ * Computes the exact 64 KiB fixed-block rolling SHA-256 chain across `[0, byteOffset)`.
+ * Single O(N) pass used on startup, promotion, and explicit reconciliation to detect
+ * ANY 1-byte mutation anywhere inside already-consumed journal history.
+ */
+function computeContinuityChain(fd: number, byteOffset: number): ContinuityChain {
+  const fullBlocks = Math.floor(byteOffset / CONTINUITY_BLOCK_BYTES);
+  let chain = "";
+  for (let b = 0; b < fullBlocks; b += 1) {
+    const blockHash = sha256Buf(readExactAt(fd, b * CONTINUITY_BLOCK_BYTES, CONTINUITY_BLOCK_BYTES));
+    chain = sha256Text(`${chain}:${blockHash}`);
+  }
+  const tailLen = byteOffset - fullBlocks * CONTINUITY_BLOCK_BYTES;
+  const tailSha256 = tailLen > 0
+    ? sha256Buf(readExactAt(fd, fullBlocks * CONTINUITY_BLOCK_BYTES, tailLen))
+    : "";
+  return { fullBlocks, fullBlocksChainSha256: chain, tailSha256 };
+}
+
+/**
+ * Advances the 64 KiB fixed-block rolling chain in O(delta) bytes from `prev` to `nextByteOffset`.
+ * Never re-reads already-finalized 64 KiB blocks.
+ */
+function advanceContinuityChain(
+  fd: number,
+  prev: ContinuityChain,
+  nextByteOffset: number,
+): ContinuityChain {
+  let fullBlocks = prev.fullBlocks;
+  let chain = prev.fullBlocksChainSha256;
+  const targetFullBlocks = Math.floor(nextByteOffset / CONTINUITY_BLOCK_BYTES);
+
+  while (fullBlocks < targetFullBlocks) {
+    const blockHash = sha256Buf(readExactAt(fd, fullBlocks * CONTINUITY_BLOCK_BYTES, CONTINUITY_BLOCK_BYTES));
+    chain = sha256Text(`${chain}:${blockHash}`);
+    fullBlocks += 1;
+  }
+
+  const tailLen = nextByteOffset - fullBlocks * CONTINUITY_BLOCK_BYTES;
+  const tailSha256 = tailLen > 0
+    ? sha256Buf(readExactAt(fd, fullBlocks * CONTINUITY_BLOCK_BYTES, tailLen))
+    : "";
+
+  return { fullBlocks, fullBlocksChainSha256: chain, tailSha256 };
 }
 
 function* readJournalLinesFromFdSync(
   fd: number,
   startOffset: number,
   fileSize: number,
-): Generator<{ raw: Buffer; bytes: number }> {
+): Generator<{ raw: Buffer; bytes: number; hasNewline: boolean }> {
   const chunkBuf = Buffer.allocUnsafe(JOURNAL_READ_CHUNK_BYTES);
   let filePos = startOffset;
   let parts: Buffer[] = [];
@@ -322,7 +402,7 @@ function* readJournalLinesFromFdSync(
         : parts.length === 1
           ? parts[0]!
           : Buffer.concat(parts, lineLength);
-      yield { raw, bytes: lineLength + 1 };
+      yield { raw, bytes: lineLength + 1, hasNewline: true };
       parts = [];
       lineLength = 0;
       cursor = nl + 1;
@@ -331,7 +411,7 @@ function* readJournalLinesFromFdSync(
 
   if (lineLength > 0) {
     const raw = parts.length === 1 ? parts[0]! : Buffer.concat(parts, lineLength);
-    yield { raw, bytes: lineLength };
+    yield { raw, bytes: lineLength, hasNewline: false };
   }
 }
 
@@ -342,12 +422,16 @@ function* readJournalLinesFromFdSync(
  * Guarantees:
  * - Never infers completion from `head.seq > 0`; relies strictly on persisted
  *   checkpoint status (`in_progress` vs `complete`).
- * - Verifies journal continuity (size >= byteOffset and prefix SHA-256 match);
- *   fails closed on truncation, rotation, or missing journal.
- * - Opens journal with `O_NOFOLLOW` + regular-file verification (0 TOCTOU).
- * - Validates every decoded logical entry before translation (no uncaught TypeError).
- * - Strictly separates decode/validation counts from commit errors: commit
- *   errors and `JournalFrameLimitError` fail closed without marking `complete`.
+ * - Verifies cryptographic continuity over the ENTIRE consumed byte range
+ *   `[0, byteOffset)` via a 64 KiB fixed-block rolling SHA-256 chain; fails
+ *   closed on truncation, prefix/mid-file rewrite, or missing journal.
+ * - Opens journal with `O_NOFOLLOW | O_NONBLOCK` + regular-file verification.
+ * - Decodes frames with fatal UTF-8 validation and refuses to advance past an
+ *   incomplete/torn trailing non-LF EOF fragment (holds at last complete frame
+ *   in `shadow`, fails closed without marking `complete` in `primary`).
+ * - Preserves physical `journal.batch` atomicity: if ANY entry inside a batch
+ *   fails domain validation, the entire physical batch is quarantined (0 entries
+ *   applied); unsupported batch versions always fail closed.
  * - Atomically commits each 256-entry batch AND final EOF flush with the
  *   updated `store_meta.journal_sync_json` in the same SQLite transaction.
  */
@@ -356,9 +440,9 @@ function reconcileJournalWithCheckpoint(options: {
   mirror: SpineShadowMirror;
   mode: Exclude<SpineDaemonMode, "off">;
   journalPath: string | undefined;
-  controlHome: string;
+  verifyFullContinuity: boolean;
 }): SpineDaemonMigrationReport {
-  const { kernel, mirror, mode, journalPath, controlHome } = options;
+  const { kernel, mirror, mode, journalPath, verifyFullContinuity } = options;
   const markCompleteAtEof = mode === "primary";
   const existing = parseJournalSyncState(kernel.writer.getJournalSyncJson());
   const headBefore = kernel.reader.head();
@@ -374,6 +458,7 @@ function reconcileJournalWithCheckpoint(options: {
     journalEntriesDecoded: 0,
     malformedLinesSkipped: 0,
     malformedEntriesSkipped: 0,
+    tornTrailingBytes: 0,
     byteOffset: syncState?.byteOffset ?? 0,
     entryIndex: syncState?.entryIndex ?? 0,
     durationMs: 0,
@@ -406,10 +491,12 @@ function reconcileJournalWithCheckpoint(options: {
     }
     if (markCompleteAtEof) {
       const doneState: SpineJournalSyncState = {
-        version: 1,
+        version: 2,
         status: "complete",
-        prefixSha256: "",
-        prefixBytes: 0,
+        generationId: randomBytes(8).toString("hex"),
+        fullBlocks: 0,
+        fullBlocksChainSha256: "",
+        tailSha256: "",
         byteOffset: 0,
         entryIndex: 0,
         linesRead: 0,
@@ -424,12 +511,18 @@ function reconcileJournalWithCheckpoint(options: {
   }
 
   const start = performance.now();
-  const opened = openRegularFileNoFollow(journalPath, "broker journal", controlHome);
+  const opened = openRegularFileNoFollow(journalPath, "broker journal");
 
   try {
     const fileSize = opened.size;
-    let prefixBytes = existing?.prefixBytes ?? 0;
-    let prefixSha256 = existing?.prefixSha256 ?? "";
+    const generationId = existing?.generationId ?? randomBytes(8).toString("hex");
+    let continuity: ContinuityChain = existing
+      ? {
+          fullBlocks: existing.fullBlocks,
+          fullBlocksChainSha256: existing.fullBlocksChainSha256,
+          tailSha256: existing.tailSha256,
+        }
+      : { fullBlocks: 0, fullBlocksChainSha256: "", tailSha256: "" };
 
     // Continuity verification against persisted checkpoint.
     if (existing) {
@@ -439,27 +532,32 @@ function reconcileJournalWithCheckpoint(options: {
           `Journal truncated: persisted offset ${existing.byteOffset} exceeds current size ${fileSize}; rebuild spine.sqlite.`,
         );
       }
-      if (existing.prefixBytes > 0) {
-        if (fileSize < existing.prefixBytes) {
-          throw new SpineJournalReconcileError(
-            "journal_truncated",
-            `Journal truncated below persisted prefix (${fileSize} < ${existing.prefixBytes}); rebuild spine.sqlite.`,
-          );
-        }
-        const actualPrefixHash = hashFilePrefix(opened.fd, existing.prefixBytes);
-        if (actualPrefixHash !== existing.prefixSha256) {
-          throw new SpineJournalReconcileError(
-            "journal_generation_mismatch",
-            "Journal generation mismatch: file prefix changed since persisted checkpoint; rebuild spine.sqlite.",
-          );
+      if (existing.byteOffset > 0) {
+        if (verifyFullContinuity) {
+          const actual = computeContinuityChain(opened.fd, existing.byteOffset);
+          if (
+            actual.fullBlocks !== existing.fullBlocks
+            || actual.fullBlocksChainSha256 !== existing.fullBlocksChainSha256
+            || actual.tailSha256 !== existing.tailSha256
+          ) {
+            throw new SpineJournalReconcileError(
+              "journal_generation_mismatch",
+              "Journal continuity check failed: consumed bytes changed since persisted checkpoint; rebuild spine.sqlite.",
+            );
+          }
+        } else {
+          // Fast-path tail verification during live incremental notifyCommitted().
+          const tailStart = existing.fullBlocks * CONTINUITY_BLOCK_BYTES;
+          const tailLen = existing.byteOffset - tailStart;
+          const actualTail = tailLen > 0 ? sha256Buf(readExactAt(opened.fd, tailStart, tailLen)) : "";
+          if (actualTail !== existing.tailSha256) {
+            throw new SpineJournalReconcileError(
+              "journal_generation_mismatch",
+              "Journal continuity check failed: trailing consumed block changed since persisted checkpoint; rebuild spine.sqlite.",
+            );
+          }
         }
       }
-    }
-
-    // Establish prefix identity if this is the first non-empty observation of the journal.
-    if (prefixBytes === 0 && fileSize > 0) {
-      prefixBytes = Math.min(fileSize, JOURNAL_PREFIX_HASH_BYTES);
-      prefixSha256 = hashFilePrefix(opened.fd, prefixBytes);
     }
 
     const startOffset = existing?.byteOffset ?? 0;
@@ -473,19 +571,25 @@ function reconcileJournalWithCheckpoint(options: {
     let deltaEntriesDecoded = 0;
     let deltaMalformedLines = 0;
     let deltaMalformedEntries = 0;
+    let tornTrailingBytes = 0;
 
-    const makeSyncState = (status: SpineJournalSyncStatus): SpineJournalSyncState => ({
-      version: 1,
-      status,
-      prefixSha256,
-      prefixBytes,
-      byteOffset: cursorOffset,
-      entryIndex: cursorEntryIndex,
-      linesRead: totalLinesRead,
-      malformedLinesSkipped: totalMalformedLines,
-      malformedEntriesSkipped: totalMalformedEntries,
-      updatedAt: Date.now(),
-    });
+    const makeSyncState = (status: SpineJournalSyncStatus): SpineJournalSyncState => {
+      continuity = advanceContinuityChain(opened.fd, continuity, cursorOffset);
+      return {
+        version: 2,
+        status,
+        generationId,
+        fullBlocks: continuity.fullBlocks,
+        fullBlocksChainSha256: continuity.fullBlocksChainSha256,
+        tailSha256: continuity.tailSha256,
+        byteOffset: cursorOffset,
+        entryIndex: cursorEntryIndex,
+        linesRead: totalLinesRead,
+        malformedLinesSkipped: totalMalformedLines,
+        malformedEntriesSkipped: totalMalformedEntries,
+        updatedAt: Date.now(),
+      };
+    };
 
     // Empty journal or already caught up to EOF.
     if (fileSize === startOffset) {
@@ -510,7 +614,8 @@ function reconcileJournalWithCheckpoint(options: {
       );
     }
 
-    const idemPrefix = `journal:${prefixSha256.slice(0, 16) || "empty"}`;
+    const idemPrefix = `journal:${generationId}`;
+    const utf8Decoder = new TextDecoder("utf-8", { fatal: true });
     const pendingEntries: BrokerJournalEntry[] = [];
     let batchStartEntryIndex = cursorEntryIndex;
 
@@ -528,29 +633,54 @@ function reconcileJournalWithCheckpoint(options: {
     };
 
     for (const line of readJournalLinesFromFdSync(opened.fd, startOffset, fileSize)) {
-      deltaLinesRead += 1;
-      totalLinesRead += 1;
-      cursorOffset += line.bytes;
-
-      // Step 1: Frame decode — isolated from commit errors.
+      // Step 1: Strict UTF-8 + frame decode — isolated from commit errors.
       let decoded: BrokerJournalEntry[];
       try {
-        decoded = decodeJournalLine(line.raw.toString("utf8"));
-      } catch {
+        const text = utf8Decoder.decode(line.raw);
+        decoded = decodeJournalLine(text);
+      } catch (error) {
+        // Unsupported journal.batch / generation framing versions always fail closed.
+        if (error instanceof UnsupportedJournalFrameError) {
+          throw error;
+        }
+        // An unterminated trailing EOF fragment with invalid UTF-8 or incomplete JSON
+        // is a torn/in-flight write: NEVER advance byteOffset past the last complete frame!
+        if (!line.hasNewline) {
+          tornTrailingBytes = line.bytes;
+          break;
+        }
+        deltaLinesRead += 1;
+        totalLinesRead += 1;
+        cursorOffset += line.bytes;
         deltaMalformedLines += 1;
         totalMalformedLines += 1;
         continue;
       }
 
-      // Step 2: Logical domain validation — isolated from commit errors (never TypeError).
+      // Line parsed cleanly as a complete frame — advance offset & line counter.
+      deltaLinesRead += 1;
+      totalLinesRead += 1;
+      cursorOffset += line.bytes;
+
+      // Step 2: Atomic physical-batch logical domain validation.
+      // Matches legacy broker-journal.ts: if ANY entry inside a physical batch
+      // fails validation, quarantine the ENTIRE physical batch (0 entries applied).
+      let batchValid = true;
       for (const entry of decoded) {
         try {
           validateBrokerJournalEntry(entry);
         } catch {
-          deltaMalformedEntries += 1;
-          totalMalformedEntries += 1;
-          continue;
+          batchValid = false;
+          break;
         }
+      }
+      if (!batchValid) {
+        deltaMalformedEntries += decoded.length;
+        totalMalformedEntries += decoded.length;
+        continue;
+      }
+
+      for (const entry of decoded) {
         deltaEntriesDecoded += 1;
         pendingEntries.push(entry);
         cursorEntryIndex += 1;
@@ -560,6 +690,38 @@ function reconcileJournalWithCheckpoint(options: {
       if (pendingEntries.length >= JOURNAL_FLUSH_BATCH_ENTRIES) {
         flushPending("in_progress");
       }
+    }
+
+    // If a torn trailing non-LF frame was encountered at EOF:
+    // - Persist all complete frames decoded BEFORE the torn fragment at `cursorOffset` (`status: "in_progress"`).
+    // - In `primary` mode, FAIL CLOSED (never mark `complete` while trailing bytes remain unresolved!).
+    // - In `shadow` mode, hold cleanly at `cursorOffset` so appending the remaining bytes self-heals on next catch-up.
+    if (tornTrailingBytes > 0) {
+      const heldState = cursorOffset > startOffset || pendingEntries.length > 0
+        ? flushPending("in_progress")
+        : existing;
+      if (markCompleteAtEof) {
+        throw new SpineJournalReconcileError(
+          "torn_trailing_frame",
+          `Incomplete trailing journal frame (${tornTrailingBytes} bytes at offset ${cursorOffset}); repair or finish writing the journal before primary cutover.`,
+        );
+      }
+      const seqAfter = kernel.reader.head().seq;
+      return buildReport(
+        {
+          attempted: true,
+          migrated: seqAfter > headBefore.seq || deltaEntriesDecoded > 0,
+          status: heldState?.status ?? "in_progress",
+          journalLinesRead: deltaLinesRead,
+          journalEntriesDecoded: deltaEntriesDecoded,
+          malformedLinesSkipped: deltaMalformedLines,
+          malformedEntriesSkipped: deltaMalformedEntries,
+          tornTrailingBytes,
+          durationMs: Number((performance.now() - start).toFixed(2)),
+          resultingSeq: seqAfter,
+        },
+        heldState,
+      );
     }
 
     // Final EOF commit — OUTSIDE decode/validation try/catch; only marks `complete` after EOF + commit succeed.
@@ -575,6 +737,7 @@ function reconcileJournalWithCheckpoint(options: {
         journalEntriesDecoded: deltaEntriesDecoded,
         malformedLinesSkipped: deltaMalformedLines,
         malformedEntriesSkipped: deltaMalformedEntries,
+        tornTrailingBytes: 0,
         durationMs: Number((performance.now() - start).toFixed(2)),
         resultingSeq: seqAfter,
       },
@@ -606,10 +769,10 @@ export async function createSpineDaemonBridge(
     return null;
   }
 
-  assertNoSymlinkPath(options.controlHome, "controlHome");
+  assertNoSymlinkPath(options.controlHome, "controlHome", "dir");
   const dbPath = options.dbPath ?? env.OPENSCOUT_SPINE_DB_PATH?.trim() ?? join(options.controlHome, "spine.sqlite");
   const resolvedBlobsDir = options.blobsDir ?? (dbPath === ":memory:" ? undefined : join(dirname(dbPath), "blobs"));
-  assertSafeSpineStoragePaths(dbPath, resolvedBlobsDir, options.controlHome);
+  assertSafeSpineStoragePaths(dbPath, resolvedBlobsDir);
 
   mkdirSync(dirname(dbPath), { recursive: true });
 
@@ -625,12 +788,19 @@ export async function createSpineDaemonBridge(
     const bootToken = `${Date.now().toString(36)}_${randomBytes(4).toString("hex")}`;
     const mirror = kernel.createShadowMirror({ idemPrefix: `shadow_${bootToken}` });
 
+    let closed = false;
+    let reconciling = false;
+    let reconcilePending = false;
+    let reconcileNeeded = false;
+    let shadowErrorCount = 0;
+    let shadowLastError: string | null = null;
+
     let latestMigration = reconcileJournalWithCheckpoint({
       kernel,
       mirror,
       mode,
       journalPath: options.journalPath,
-      controlHome: options.controlHome,
+      verifyFullContinuity: true,
     });
 
     const gcIntervalMs = mode === "primary" ? resolveGcIntervalMs(options.endpointGcIntervalMs, env) : 0;
@@ -642,11 +812,6 @@ export async function createSpineDaemonBridge(
       lastRunAt: null,
       lastDeleted: 0,
     };
-
-    let closed = false;
-    let reconcileNeeded = false;
-    let shadowErrorCount = 0;
-    let shadowLastError: string | null = null;
 
     const runEndpointGc = (now: number = Date.now()) => {
       if (closed) return { deleted: 0, deletedIds: [], seq: null };
@@ -669,21 +834,38 @@ export async function createSpineDaemonBridge(
       gcTimer.unref?.();
     }
 
-    const reconcileJournal = (): SpineDaemonMigrationReport => {
+    const runSerializedReconcile = (verifyFullContinuity: boolean): SpineDaemonMigrationReport => {
       if (closed) {
         throw new Error("SpineDaemonBridge is closed.");
       }
-      const report = reconcileJournalWithCheckpoint({
-        kernel,
-        mirror,
-        mode,
-        journalPath: options.journalPath,
-        controlHome: options.controlHome,
-      });
-      latestMigration = report;
-      reconcileNeeded = false;
-      return report;
+      if (reconciling) {
+        reconcilePending = true;
+        return latestMigration;
+      }
+      reconciling = true;
+      try {
+        let report = latestMigration;
+        let fullCheck = verifyFullContinuity;
+        do {
+          reconcilePending = false;
+          report = reconcileJournalWithCheckpoint({
+            kernel,
+            mirror,
+            mode,
+            journalPath: options.journalPath,
+            verifyFullContinuity: fullCheck,
+          });
+          latestMigration = report;
+          reconcileNeeded = false;
+          fullCheck = false;
+        } while (reconcilePending && !closed);
+        return report;
+      } finally {
+        reconciling = false;
+      }
     };
+
+    const reconcileJournal = (): SpineDaemonMigrationReport => runSerializedReconcile(true);
 
     const canonicalizeGateTarget = (rawUrl: string): string => canonicalizeSpineGateTarget(rawUrl, mode);
 
@@ -804,7 +986,7 @@ export async function createSpineDaemonBridge(
         // prior mirror error self-heals in exact journal order on the next commit.
         if (options.journalPath && lstatExists(options.journalPath)) {
           try {
-            reconcileJournal();
+            runSerializedReconcile(reconcileNeeded);
             return;
           } catch (error) {
             reconcileNeeded = true;

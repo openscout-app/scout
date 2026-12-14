@@ -4,9 +4,9 @@ import {
   fstatSync,
   lstatSync,
   openSync,
-  realpathSync,
+  readlinkSync,
 } from "node:fs";
-import { dirname, join, relative, resolve, sep } from "node:path";
+import { parse, resolve, sep } from "node:path";
 
 export type SafeOpenedFile = {
   fd: number;
@@ -14,6 +14,14 @@ export type SafeOpenedFile = {
   dev: number;
   ino: number;
 };
+
+export type ExpectedPathKind = "file" | "dir" | "any";
+
+const MACOS_ROOT_SYSTEM_SYMLINKS = new Map<string, string>([
+  ["/var", "private/var"],
+  ["/tmp", "private/tmp"],
+  ["/etc", "private/etc"],
+]);
 
 function lstatIfPresent(targetPath: string) {
   try {
@@ -26,109 +34,112 @@ function lstatIfPresent(targetPath: string) {
   }
 }
 
+function isAllowedOsSystemSymlink(pathSoFar: string, depth: number): boolean {
+  if (process.platform !== "darwin" || depth !== 1) return false;
+  const expectedTarget = MACOS_ROOT_SYSTEM_SYMLINKS.get(pathSoFar);
+  if (!expectedTarget) return false;
+  try {
+    const linkTarget = readlinkSync(pathSoFar);
+    return linkTarget === expectedTarget || linkTarget === `/${expectedTarget}`;
+  } catch {
+    return false;
+  }
+}
+
 /**
- * Rejects symlinks on `targetPath` itself and on any path component at or below
- * `boundaryRoot` (when `targetPath` resides inside `boundaryRoot`).
+ * Walks EVERY ancestor component from filesystem root down to `targetPath`,
+ * rejecting symlinks at any depth (except verified macOS root-level OS
+ * directory symlinks `/var`, `/tmp`, `/etc`).
  *
- * Checking from `boundaryRoot` downward prevents false positives on OS-managed
- * top-level directory symlinks (such as `/var` -> `/private/var` in temp roots)
- * while still rejecting symlinks at `boundaryRoot`, inside `boundaryRoot`, or
- * at `targetPath` itself (including broken symlinks).
+ * Also validates existing leaf file type when `expectedKind` is `"file"` or
+ * `"dir"`, rejecting FIFOs, sockets, devices, or mismatched node types before
+ * any descriptor is opened or created.
  */
 export function assertNoSymlinkPath(
   targetPath: string,
   label: string,
-  boundaryRoot?: string,
+  expectedKind: ExpectedPathKind = "any",
 ): void {
   const absTarget = resolve(targetPath);
+  const parsed = parse(absTarget);
+  const root = parsed.root || sep;
+  const remainder = absTarget.slice(root.length);
+  const segments = remainder.split(sep).filter(Boolean);
 
-  const leafStat = lstatIfPresent(absTarget);
-  if (leafStat?.isSymbolicLink()) {
-    throw new Error(`Refusing to follow symlink at ${label} (${targetPath}).`);
-  }
-
-  // Also check immediate parent directory even when no boundaryRoot is given.
-  const parentDir = dirname(absTarget);
-  if (parentDir && parentDir !== absTarget) {
-    const parentStat = lstatIfPresent(parentDir);
-    if (parentStat?.isSymbolicLink()) {
-      throw new Error(`Refusing to follow symlinked parent directory for ${label} (${parentDir}).`);
-    }
-  }
-
-  if (!boundaryRoot) return;
-
-  const absBoundary = resolve(boundaryRoot);
-  const boundaryStat = lstatIfPresent(absBoundary);
-  if (boundaryStat?.isSymbolicLink()) {
-    throw new Error(`Refusing to use symlinked storage root for ${label} (${boundaryRoot}).`);
-  }
-
-  // Resolve realpath of existing boundary ancestor so relative() works cleanly across /var vs /private/var.
-  let effectiveBoundary = absBoundary;
-  let effectiveTarget = absTarget;
-  if (boundaryStat) {
-    try {
-      const realBoundary = realpathSync(absBoundary);
-      if (absTarget === absBoundary || absTarget.startsWith(`${absBoundary}${sep}`)) {
-        effectiveBoundary = realBoundary;
-        effectiveTarget = join(realBoundary, relative(absBoundary, absTarget));
-      }
-    } catch {
-      // Fall back to lexical paths.
-    }
-  }
-
-  const rel = relative(effectiveBoundary, effectiveTarget);
-  if (rel === "" || rel.startsWith("..") || rel.startsWith(sep)) {
-    return;
-  }
-
-  const segments = rel.split(sep).filter(Boolean);
-  let cursor = effectiveBoundary;
-  for (const segment of segments) {
-    cursor = join(cursor, segment);
+  let cursor = root;
+  for (let i = 0; i < segments.length; i += 1) {
+    const seg = segments[i]!;
+    cursor = cursor === root ? `${root}${seg}` : `${cursor}${sep}${seg}`;
+    const isLeaf = i === segments.length - 1;
     const st = lstatIfPresent(cursor);
-    if (!st) break;
+    if (!st) {
+      // Non-existent intermediate/leaf path — nothing further down can exist.
+      return;
+    }
     if (st.isSymbolicLink()) {
-      throw new Error(`Refusing to follow symlink component in ${label} (${cursor}).`);
+      if (!isLeaf && isAllowedOsSystemSymlink(cursor, i + 1)) {
+        continue;
+      }
+      throw new Error(`Refusing to follow symlink at ${label} (${cursor}).`);
+    }
+    if (!isLeaf) {
+      if (!st.isDirectory()) {
+        throw new Error(`Refusing to traverse non-directory ancestor for ${label} (${cursor}).`);
+      }
+      continue;
+    }
+    // Leaf exists and is not a symlink — enforce expected file/directory type.
+    if (expectedKind === "file" && !st.isFile()) {
+      throw new Error(`Refusing to use non-regular file at ${label} (${cursor}).`);
+    }
+    if (expectedKind === "dir" && !st.isDirectory()) {
+      throw new Error(`Refusing to use non-directory at ${label} (${cursor}).`);
     }
   }
+}
+
+/**
+ * Validates that a broker journal path and all of its ancestors contain no
+ * symlinks and that an existing journal is a regular file (never a FIFO/device).
+ */
+export function assertSafeJournalPath(journalPath: string): void {
+  assertNoSymlinkPath(journalPath, "broker journal", "file");
 }
 
 /**
  * Validates that a Spine SQLite database path, its `-wal`/`-shm` sidecars,
- * and its content-addressed blobs directory contain no symlinks before any
- * file descriptor or directory is opened or created.
+ * and its content-addressed blobs directory contain no ancestor or leaf
+ * symlinks and no non-regular files (e.g. FIFOs) before opening or creating.
  */
 export function assertSafeSpineStoragePaths(
   dbPath: string,
   blobsDir?: string | null,
-  boundaryRoot?: string,
 ): void {
   if (dbPath === ":memory:") return;
-  const root = boundaryRoot ?? dirname(resolve(dbPath));
-  assertNoSymlinkPath(dbPath, "spine database", root);
-  assertNoSymlinkPath(`${dbPath}-wal`, "spine WAL sidecar", root);
-  assertNoSymlinkPath(`${dbPath}-shm`, "spine SHM sidecar", root);
+  assertNoSymlinkPath(dbPath, "spine database", "file");
+  assertNoSymlinkPath(`${dbPath}-wal`, "spine WAL sidecar", "file");
+  assertNoSymlinkPath(`${dbPath}-shm`, "spine SHM sidecar", "file");
   if (blobsDir) {
-    assertNoSymlinkPath(blobsDir, "spine blobs directory", root);
+    assertNoSymlinkPath(blobsDir, "spine blobs directory", "dir");
   }
 }
 
 /**
- * Opens an existing file read-only with `O_NOFOLLOW` and verifies via `fstat`
- * that it is a regular file (rejecting symlinks, directories, FIFOs, sockets,
- * and devices with zero TOCTOU window).
+ * Opens an existing file read-only with `O_NOFOLLOW | O_NONBLOCK` (so a FIFO
+ * never hangs `open()`) and verifies via `fstat` that it is a regular file
+ * (rejecting symlinks, directories, FIFOs, sockets, and devices with zero
+ * TOCTOU window).
  */
 export function openRegularFileNoFollow(
   filePath: string,
   label: string,
-  boundaryRoot?: string,
 ): SafeOpenedFile {
-  assertNoSymlinkPath(filePath, label, boundaryRoot);
+  assertNoSymlinkPath(filePath, label, "file");
 
-  const flags = constants.O_RDONLY | (typeof constants.O_NOFOLLOW === "number" ? constants.O_NOFOLLOW : 0);
+  const flags = constants.O_RDONLY
+    | (typeof constants.O_NOFOLLOW === "number" ? constants.O_NOFOLLOW : 0)
+    | (typeof constants.O_NONBLOCK === "number" ? constants.O_NONBLOCK : 0);
+
   let fd: number;
   try {
     fd = openSync(filePath, flags);

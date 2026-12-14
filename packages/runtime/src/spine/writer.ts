@@ -619,9 +619,16 @@ export class SpineWriter {
     const blobsDir = options.blobsDir ?? (options.dbPath === ":memory:" ? null : join(dirname(options.dbPath), "blobs"));
     assertSafeSpineStoragePaths(options.dbPath, blobsDir);
     this.blobs = new SpineBlobStore(blobsDir);
-    this.db = openRuntimeSqliteDatabase(options.dbPath, { create: true });
-    applySpineWriterPragmas(this.db, options.synchronous ?? "NORMAL");
-    const head = initializeSpineSchema(this.db, { nodeId: options.nodeId });
+    const db = openRuntimeSqliteDatabase(options.dbPath, { create: true });
+    let head: SpineHead;
+    try {
+      applySpineWriterPragmas(db, options.synchronous ?? "NORMAL");
+      head = initializeSpineSchema(db, { nodeId: options.nodeId });
+    } catch (error) {
+      try { db.close?.(); } catch {}
+      throw error;
+    }
+    this.db = db;
     this.storeId = head.storeId;
     this.storeEpoch = head.storeEpoch;
   }
@@ -639,8 +646,42 @@ export class SpineWriter {
   setJournalSyncJson(json: string | null): void {
     if (this.closed) throw new Error("SpineWriter is closed.");
     this.inImmediateTx(() => {
-      this.db.query(SPINE_JOURNAL_SYNC_WRITE_SQL).run(json);
+      this.writeJournalSyncJsonInTx(json);
     });
+  }
+
+  private writeJournalSyncJsonInTx(nextJson: string | null): void {
+    if (nextJson !== null) {
+      const currentRaw = this.db.query<{ journal_sync_json: string | null }>(SPINE_JOURNAL_SYNC_READ_SQL).get()?.journal_sync_json ?? null;
+      if (currentRaw) {
+        try {
+          const cur = JSON.parse(currentRaw) as { byteOffset?: unknown; entryIndex?: unknown; status?: unknown };
+          const nxt = JSON.parse(nextJson) as { byteOffset?: unknown; entryIndex?: unknown; status?: unknown };
+          if (
+            typeof cur.byteOffset === "number" && typeof nxt.byteOffset === "number"
+            && typeof cur.entryIndex === "number" && typeof nxt.entryIndex === "number"
+          ) {
+            if (nxt.byteOffset < cur.byteOffset || nxt.entryIndex < cur.entryIndex) {
+              throw new SpineError(
+                409,
+                "invalid_command",
+                `Refusing to regress journal checkpoint from (${cur.byteOffset}, ${cur.entryIndex}) to (${nxt.byteOffset}, ${nxt.entryIndex}).`,
+              );
+            }
+            if (cur.status === "complete" && nxt.status !== "complete") {
+              throw new SpineError(
+                409,
+                "invalid_command",
+                "Refusing to regress journal checkpoint status from complete to in_progress.",
+              );
+            }
+          }
+        } catch (error) {
+          if (error instanceof SpineError) throw error;
+        }
+      }
+    }
+    this.db.query(SPINE_JOURNAL_SYNC_WRITE_SQL).run(nextJson);
   }
 
   subscribeHead(listener: SpineHeadListener): () => void {
@@ -694,7 +735,7 @@ export class SpineWriter {
           if (!res.replayed) highestNewSeq = res.seq;
         }
         if (options?.journalSyncJson !== undefined) {
-          this.db.query(SPINE_JOURNAL_SYNC_WRITE_SQL).run(options.journalSyncJson);
+          this.writeJournalSyncJsonInTx(options.journalSyncJson);
         }
       });
     } catch (error) {

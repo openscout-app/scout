@@ -392,7 +392,8 @@ import { BrokerControlStreamService } from "./broker-control-stream-service.js";
 import { json } from "./broker-http-helpers.js";
 import { targetSkills } from "./broker-skills.js";
 import { createBrokerHttpRouter, type BrokerHttpRouterDeps } from "./broker-http-router.js";
-import { createSpineDaemonBridge } from "./spine/daemon-bridge.js";
+import { createSpineDaemonBridge, resolveSpineMode } from "./spine/daemon-bridge.js";
+import { assertSafeJournalPath } from "./spine/path-safety.js";
 import { BrokerRequestReceipts, ProvenRequestFailure, RetryablePreEffectFailure } from "./broker-request-receipts.js";
 import { resolveSessionWorkspace } from "./agent-workspace.js";
 import { WorktreeRetirementService } from "./agent-workspace-retirement.js";
@@ -769,6 +770,9 @@ const historyCount=(value:string|undefined,fallback:number)=>{const n=Number(val
 const messageHistory=process.env.OPENSCOUT_BROKER_DISK_HISTORY !== "1" ? undefined : await BrokerMessageHistory.create(journalPath,{snapshotReaders:historyCount(process.env.OPENSCOUT_BROKER_HISTORY_SNAPSHOT_READERS,2),coldReaders:historyCount(process.env.OPENSCOUT_BROKER_HISTORY_COLD_READERS,4)});
 if (messageHistory && retentionDays > 0) {
   console.warn("[openscout-runtime] history rotation: message eviction is not implemented under OPENSCOUT_BROKER_DISK_HISTORY; messages are retained until that lands");
+}
+if (resolveSpineMode(process.env) !== "off") {
+  assertSafeJournalPath(journalPath);
 }
 const journal = new FileBackedBrokerJournal(journalPath, {
   dispatchJobHistory: historicalReader,

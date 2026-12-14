@@ -1,8 +1,12 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import { createServer, type Server } from "node:http";
 import {
   appendFileSync,
+  mkdirSync,
   mkdtempSync,
+  readdirSync,
+  readFileSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -11,7 +15,13 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { BrokerJournalEntry } from "../broker-journal.js";
-import { encodeJournalEntries, JOURNAL_FRAME_LIMITS, JournalFrameLimitError } from "../broker-journal-framing.js";
+import {
+  encodeJournalEntries,
+  JOURNAL_BATCH_KIND,
+  JOURNAL_FRAME_LIMITS,
+  JournalFrameLimitError,
+  UnsupportedJournalFrameError,
+} from "../broker-journal-framing.js";
 import { BrokerStartupTrafficGate } from "../broker-startup-traffic-gate.js";
 import { createSpineClient } from "../../../client/src/index.js";
 import {
@@ -679,5 +689,351 @@ describe("Spine daemon bridge (OPENSCOUT_SPINE_MODE=off|shadow|primary)", () => 
       expect(ok.status).toBe(201);
     }
     expect(bridge!.kernel.reader.head().seq).toBe(3);
+
+    // Percent-encoded structural route aliases never dispatch mutations.
+    expect(resolveMountedSpinePath("/v1/%63ommands", "primary")).toBeNull();
+    expect(resolveMountedSpinePath("/v%31/commands", "primary")).toBeNull();
+  });
+
+  test("R2-1: torn trailing UTF-8 EOF frame holds byteOffset in shadow, fails closed in primary, and imports cleanly once completed", async () => {
+    const dir = makeTempDir();
+    const journalPath = join(dir, "broker-journal.jsonl");
+
+    const actor1: BrokerJournalEntry = { kind: "actor.upsert", actor: { id: "a_utf8_1", kind: "person", displayName: "One" } };
+    const actor2: BrokerJournalEntry = { kind: "actor.upsert", actor: { id: "a_utf8_2", kind: "person", displayName: "René" } };
+
+    const line1Buf = Buffer.from(encodeJournalEntries([actor1]), "utf8");
+    const line2Buf = Buffer.from(encodeJournalEntries([actor2]), "utf8");
+    // Cut line 2 right in the middle of the 2-byte UTF-8 sequence for "é" (0xc3 0xa9).
+    const eLeadIdx = line2Buf.indexOf(0xc3);
+    expect(eLeadIdx).toBeGreaterThan(0);
+    const tornPrefix = line2Buf.subarray(0, eLeadIdx + 1);
+    const remainingSuffix = line2Buf.subarray(eLeadIdx + 1);
+
+    writeFileSync(journalPath, Buffer.concat([line1Buf, tornPrefix]));
+
+    // 1. Shadow mode holds cleanly at line 1 boundary (does NOT advance byteOffset past torn trailing bytes).
+    const shadow = await createSpineDaemonBridge({
+      controlHome: dir,
+      journalPath,
+      nodeId: "node_r2_1",
+      mode: "shadow",
+    });
+    expect(shadow!.migration.tornTrailingBytes).toBe(tornPrefix.length);
+    expect(shadow!.status().journalSync?.byteOffset).toBe(line1Buf.length);
+    expect(shadow!.kernel.reader.get("actor", "a_utf8_1").record?.displayName).toBe("One");
+    expect(shadow!.kernel.reader.get("actor", "a_utf8_2").record).toBeNull();
+    shadow!.close();
+
+    // 2. Primary mode FAILS CLOSED (never marks complete while torn trailing bytes exist).
+    let primaryErr: unknown;
+    try {
+      await createSpineDaemonBridge({
+        controlHome: dir,
+        journalPath,
+        nodeId: "node_r2_1",
+        mode: "primary",
+        endpointGcIntervalMs: 0,
+      });
+    } catch (err) {
+      primaryErr = err;
+    }
+    expect(primaryErr).toBeInstanceOf(SpineJournalReconcileError);
+    expect((primaryErr as SpineJournalReconcileError).code).toBe("torn_trailing_frame");
+
+    // 3. Append the remaining UTF-8 bytes of actor 2 -> primary promotion imports actor 2 cleanly and marks complete!
+    appendFileSync(journalPath, remainingSuffix);
+    const promoted = await createSpineDaemonBridge({
+      controlHome: dir,
+      journalPath,
+      nodeId: "node_r2_1",
+      mode: "primary",
+      endpointGcIntervalMs: 0,
+    });
+    openBridges.push(promoted!);
+    expect(promoted!.migration.status).toBe("complete");
+    expect(promoted!.migration.tornTrailingBytes).toBe(0);
+    expect(promoted!.kernel.reader.get("actor", "a_utf8_2").record?.displayName).toBe("René");
+  });
+
+  test("R2-2: 64 KiB fixed-block rolling continuity hash detects same-length mid-file rewrites beyond initial short prefix", async () => {
+    const dir = makeTempDir();
+    const journalPath = join(dir, "broker-journal.jsonl");
+
+    // Start shadow on a short ~80-byte journal.
+    const actor0: BrokerJournalEntry = { kind: "actor.upsert", actor: { id: "a_0", kind: "agent", displayName: "N0" } };
+    writeFileSync(journalPath, encodeJournalEntries([actor0]), "utf8");
+    expect(statSync(journalPath).size).toBeLessThan(120);
+
+    const s1 = await createSpineDaemonBridge({
+      controlHome: dir,
+      journalPath,
+      nodeId: "node_r2_2",
+      mode: "shadow",
+    });
+    expect(s1!.kernel.reader.head().seq).toBe(1);
+
+    // Grow journal well past 4,096 bytes (~10 KiB) and reconcile shadow.
+    const bulk: BrokerJournalEntry[] = Array.from({ length: 120 }, (_, i) => ({
+      kind: "actor.upsert",
+      actor: { id: `a_${i + 1}`, kind: "agent", displayName: `N${i + 1}` },
+    }));
+    appendFileSync(journalPath, bulk.map((e) => encodeJournalEntries([e])).join(""), "utf8");
+    s1!.reconcileJournal();
+    expect(statSync(journalPath).size).toBeGreaterThan(4096);
+    expect(s1!.kernel.reader.head().seq).toBe(121);
+    s1!.close();
+
+    // Rewrite a single byte beyond byte 79 ("N50" -> "Q50") keeping exact file length identical, then append actor 257.
+    const content = readFileSync(journalPath, "utf8");
+    const idx = content.indexOf('"N50"');
+    expect(idx).toBeGreaterThan(100);
+    const tampered = `${content.slice(0, idx)}"Q50"${content.slice(idx + 5)}`;
+    expect(Buffer.byteLength(tampered, "utf8")).toBe(Buffer.byteLength(content, "utf8"));
+    const actor257: BrokerJournalEntry = { kind: "actor.upsert", actor: { id: "a_257", kind: "agent", displayName: "N257" } };
+    writeFileSync(journalPath, tampered + encodeJournalEntries([actor257]), "utf8");
+
+    // Promotion to primary MUST fail closed with journal_generation_mismatch!
+    let mismatchErr: unknown;
+    try {
+      await createSpineDaemonBridge({
+        controlHome: dir,
+        journalPath,
+        nodeId: "node_r2_2",
+        mode: "primary",
+        endpointGcIntervalMs: 0,
+      });
+    } catch (err) {
+      mismatchErr = err;
+    }
+    expect(mismatchErr).toBeInstanceOf(SpineJournalReconcileError);
+    expect((mismatchErr as SpineJournalReconcileError).code).toBe("journal_generation_mismatch");
+  });
+
+  test("R2-3: synchronous reentrant notifyCommitted() inside writer head subscriber never regresses checkpoint", async () => {
+    const dir = makeTempDir();
+    const journalPath = join(dir, "broker-journal.jsonl");
+    writeFileSync(journalPath, "", "utf8");
+
+    const bridge = await createSpineDaemonBridge({
+      controlHome: dir,
+      journalPath,
+      nodeId: "node_r2_3",
+      mode: "shadow",
+    });
+    openBridges.push(bridge!);
+
+    const actor = (idx: number): BrokerJournalEntry => ({
+      kind: "actor.upsert",
+      actor: { id: `reent_${idx}`, kind: "agent", displayName: `R${idx}` },
+    });
+
+    // Write 256 actors to journal so reconcileJournal() triggers a 256-entry threshold flush.
+    writeFileSync(
+      journalPath,
+      Array.from({ length: 256 }, (_, i) => encodeJournalEntries([actor(i + 1)])).join(""),
+      "utf8",
+    );
+
+    // Subscribe to writer head notifications and synchronously append actor 257 + call notifyCommitted() mid-reconciliation!
+    let triggered = false;
+    const unsub = bridge!.kernel.writer.subscribeHead(() => {
+      if (triggered) return;
+      triggered = true;
+      const a257 = actor(257);
+      appendFileSync(journalPath, encodeJournalEntries([a257]), "utf8");
+      bridge!.notifyCommitted([a257]);
+    });
+
+    try {
+      bridge!.reconcileJournal();
+    } finally {
+      unsub();
+    }
+
+    expect(triggered).toBe(true);
+    const sync = bridge!.status().journalSync!;
+    expect(sync.entryIndex).toBe(257);
+    expect(sync.byteOffset).toBe(statSync(journalPath).size);
+    expect(bridge!.kernel.reader.head().seq).toBe(257);
+    expect(bridge!.kernel.reader.get("actor", "reent_257").record?.displayName).toBe("R257");
+  });
+
+  test("R2-4: physical journal.batch is atomic (malformed member quarantines entire batch) and unsupported batch version fails closed", async () => {
+    const dir = makeTempDir();
+    const journalPath = join(dir, "broker-journal.jsonl");
+
+    const batchPayload = JSON.stringify([
+      { kind: "actor.upsert", actor: { id: "a_batch_partial", kind: "agent", displayName: "ShouldNotCommit" } },
+      { kind: "actor.upsert" },
+    ]);
+    const physicalBatchLine = `${JSON.stringify({
+      kind: JOURNAL_BATCH_KIND,
+      version: 1,
+      count: 2,
+      sha256: createHash("sha256").update(batchPayload, "utf8").digest("hex"),
+      payload: batchPayload,
+    })}\n`;
+    const standaloneValid = encodeJournalEntries([
+      { kind: "actor.upsert", actor: { id: "a_standalone_ok", kind: "agent", displayName: "StandaloneOk" } },
+    ]);
+
+    writeFileSync(journalPath, physicalBatchLine + standaloneValid, "utf8");
+
+    const bridge = await createSpineDaemonBridge({
+      controlHome: dir,
+      journalPath,
+      nodeId: "node_r2_4",
+      mode: "primary",
+      endpointGcIntervalMs: 0,
+    });
+    openBridges.push(bridge!);
+
+    expect(bridge!.migration.status).toBe("complete");
+    expect(bridge!.migration.journalEntriesDecoded).toBe(1);
+    expect(bridge!.migration.malformedEntriesSkipped).toBe(2);
+    expect(bridge!.kernel.reader.get("actor", "a_batch_partial").record).toBeNull();
+    expect(bridge!.kernel.reader.get("actor", "a_standalone_ok").record?.displayName).toBe("StandaloneOk");
+
+    // Unsupported journal.batch version MUST fail closed (never swallowed or marked complete).
+    const unsupDir = makeTempDir();
+    const unsupJournal = join(unsupDir, "broker-journal.jsonl");
+    writeFileSync(
+      unsupJournal,
+      `${JSON.stringify({ kind: JOURNAL_BATCH_KIND, version: 99, count: 1, sha256: "0".repeat(64), payload: "[]" })}\n`,
+      "utf8",
+    );
+    await expect(
+      createSpineDaemonBridge({
+        controlHome: unsupDir,
+        journalPath: unsupJournal,
+        nodeId: "node_r2_4u",
+        mode: "primary",
+        endpointGcIntervalMs: 0,
+      }),
+    ).rejects.toThrow(UnsupportedJournalFrameError);
+  });
+
+  test("R2-5: invalid optional domain fields (e.g. handle: 42) are quarantined cleanly and failed opens leak 0 file descriptors", async () => {
+    const dir = makeTempDir();
+    const journalPath = join(dir, "broker-journal.jsonl");
+
+    const badOptional = `${JSON.stringify({
+      kind: "actor.upsert",
+      actor: { id: "a_bad_handle", kind: "agent", displayName: "BadHandle", handle: 42 },
+    })}\n`;
+    const goodActor = encodeJournalEntries([
+      { kind: "actor.upsert", actor: { id: "a_good", kind: "agent", displayName: "Good" } },
+    ]);
+    writeFileSync(journalPath, badOptional + goodActor, "utf8");
+
+    const bridge = await createSpineDaemonBridge({
+      controlHome: dir,
+      journalPath,
+      nodeId: "node_r2_5",
+      mode: "primary",
+      endpointGcIntervalMs: 0,
+    });
+    openBridges.push(bridge!);
+    expect(bridge!.migration.status).toBe("complete");
+    expect(bridge!.migration.malformedEntriesSkipped).toBe(1);
+    expect(bridge!.kernel.reader.get("actor", "a_bad_handle").record).toBeNull();
+    expect(bridge!.kernel.reader.get("actor", "a_good").record?.displayName).toBe("Good");
+
+    // 4 consecutive failed opens against a non-SQLite corrupt file must leak 0 file descriptors.
+    const corruptDir = makeTempDir();
+    writeFileSync(join(corruptDir, "spine.sqlite"), "not-a-valid-sqlite-database-header", "utf8");
+    const fdDir = process.platform === "linux" ? "/proc/self/fd" : "/dev/fd";
+    const countFds = () => readdirSync(fdDir).length;
+    // Warm up one failed call to stabilize any one-time runtime/Bun internals, then measure 4 consecutive attempts.
+    try {
+      await createSpineDaemonBridge({ controlHome: corruptDir, nodeId: "node_r2_5f", mode: "primary", endpointGcIntervalMs: 0 });
+    } catch {}
+    const beforeFds = countFds();
+    for (let i = 0; i < 4; i += 1) {
+      await expect(
+        createSpineDaemonBridge({ controlHome: corruptDir, nodeId: "node_r2_5f", mode: "primary", endpointGcIntervalMs: 0 }),
+      ).rejects.toThrow();
+    }
+    const afterFds = countFds();
+    expect(afterFds).toBeLessThanOrEqual(beforeFds);
+  });
+
+  test("R2-6: rejects ancestor symlinks at any depth and rejects journal/db/wal/shm/blobs FIFOs immediately without hanging", async () => {
+    const root = makeTempDir();
+    const realTarget = join(root, "real-target");
+    mkdirSync(realTarget, { recursive: true });
+
+    // 1. Ancestor symlink 2 levels above controlHome.
+    const linkParent = join(root, "sym-ancestor");
+    symlinkSync(realTarget, linkParent);
+    const nestedControlHome = join(linkParent, "level1", "control-home");
+    mkdirSync(nestedControlHome, { recursive: true });
+    await expect(
+      createSpineDaemonBridge({
+        controlHome: nestedControlHome,
+        nodeId: "node_r2_6",
+        mode: "primary",
+        endpointGcIntervalMs: 0,
+      }),
+    ).rejects.toThrow(/symlink/i);
+    expect(readdirSync(nestedControlHome)).toEqual([]);
+
+    // 2. Ancestor symlink on external dbPath override.
+    const safeHome = join(root, "safe-home");
+    mkdirSync(safeHome, { recursive: true });
+    const overrideDb = join(linkParent, "override", "spine.sqlite");
+    mkdirSync(join(linkParent, "override"), { recursive: true });
+    await expect(
+      createSpineDaemonBridge({
+        controlHome: safeHome,
+        dbPath: overrideDb,
+        nodeId: "node_r2_6",
+        mode: "primary",
+        endpointGcIntervalMs: 0,
+      }),
+    ).rejects.toThrow(/symlink/i);
+    expect(readdirSync(join(linkParent, "override"))).toEqual([]);
+
+    // Helper to create a FIFO asynchronously (compliant with sync-exec fence).
+    const mkfifo = async (fifoPath: string) => {
+      const proc = Bun.spawn(["mkfifo", fifoPath], { stdout: "ignore", stderr: "ignore" });
+      expect(await proc.exited).toBe(0);
+    };
+
+    // 3. Journal FIFO -> rejected immediately (< 500 ms), never hangs!
+    const jFifoDir = makeTempDir();
+    const jFifo = join(jFifoDir, "broker-journal.jsonl");
+    await mkfifo(jFifo);
+    const startMs = performance.now();
+    await expect(
+      createSpineDaemonBridge({
+        controlHome: jFifoDir,
+        journalPath: jFifo,
+        nodeId: "node_r2_6j",
+        mode: "primary",
+        endpointGcIntervalMs: 0,
+      }),
+    ).rejects.toThrow(/non-regular/i);
+    expect(performance.now() - startMs).toBeLessThan(500);
+
+    // 4. DB FIFO, WAL FIFO, SHM FIFO, and blobs FIFO -> all rejected before opening.
+    for (const [label, fileName] of [
+      ["db", "spine.sqlite"],
+      ["wal", "spine.sqlite-wal"],
+      ["shm", "spine.sqlite-shm"],
+      ["blobs", "blobs"],
+    ] as const) {
+      const fDir = makeTempDir();
+      await mkfifo(join(fDir, fileName));
+      await expect(
+        createSpineDaemonBridge({
+          controlHome: fDir,
+          nodeId: `node_r2_6_${label}`,
+          mode: "primary",
+          endpointGcIntervalMs: 0,
+        }),
+      ).rejects.toThrow(/non-regular|non-directory/i);
+    }
   });
 });

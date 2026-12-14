@@ -454,11 +454,25 @@ export class SpineReaderPool {
     }
 
     const size = Math.max(1, options.poolSize ?? DEFAULT_POOL_SIZE);
-    this.readers = Array.from({ length: size }, () => {
-      const db = openRuntimeSqliteDatabase(options.dbPath, { readonly: true });
-      applySpineReaderPragmas(db);
-      return db;
-    });
+    const opened: ControlPlaneSqliteDatabase[] = [];
+    try {
+      for (let i = 0; i < size; i += 1) {
+        const db = openRuntimeSqliteDatabase(options.dbPath, { readonly: true });
+        try {
+          applySpineReaderPragmas(db);
+        } catch (error) {
+          try { db.close?.(); } catch {}
+          throw error;
+        }
+        opened.push(db);
+      }
+    } catch (error) {
+      for (const db of opened) {
+        try { db.close?.(); } catch {}
+      }
+      throw error;
+    }
+    this.readers = opened;
     this.ownsHandles = true;
   }
 

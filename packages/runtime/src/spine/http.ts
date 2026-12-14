@@ -286,6 +286,7 @@ const RESERVED_WRAPPED_ENVELOPE_KEYS = new Set([
   "requesterId",
   "requestId",
   "ts",
+  "now",
 ]);
 
 function normalizeIncomingCommand(raw: unknown): SpineCommand {
@@ -302,6 +303,7 @@ function normalizeIncomingCommand(raw: unknown): SpineCommand {
     ...(obj.requesterId !== undefined ? { requesterId: obj.requesterId } : {}),
     ...(obj.requestId !== undefined ? { requestId: obj.requestId } : {}),
     ...(obj.ts !== undefined ? { ts: obj.ts } : {}),
+    ...(obj.now !== undefined ? { now: obj.now } : {}),
   };
   const payload = obj.payload;
   if (payload && typeof payload === "object" && !Array.isArray(payload)) {
@@ -326,7 +328,7 @@ function normalizeIncomingCommand(raw: unknown): SpineCommand {
         projected[key] = value;
       }
     }
-    // Always place authoritative outer envelope fields LAST so payload can never override op/idem/requesterId/requestId/ts.
+    // Always place authoritative outer envelope fields LAST so payload can never override op/idem/requesterId/requestId/ts/now.
     return { ...projected, ...base } as unknown as SpineCommand;
   }
   return base as unknown as SpineCommand;

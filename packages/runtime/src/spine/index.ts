@@ -38,13 +38,19 @@ export function openSpineKernel(
   },
 ): SpineKernel {
   const writer = new SpineWriter(options);
-  const reader = new SpineReaderPool({
-    dbPath: options.dbPath,
-    blobs: writer.blobs,
-    poolSize: options.readerPoolSize,
-    inlineBodyLimitBytes: options.inlineBodyLimitBytes,
-    sharedMemoryDb: options.dbPath === ":memory:" ? writer.db : undefined,
-  });
+  let reader: SpineReaderPool;
+  try {
+    reader = new SpineReaderPool({
+      dbPath: options.dbPath,
+      blobs: writer.blobs,
+      poolSize: options.readerPoolSize,
+      inlineBodyLimitBytes: options.inlineBodyLimitBytes,
+      sharedMemoryDb: options.dbPath === ":memory:" ? writer.db : undefined,
+    });
+  } catch (error) {
+    writer.close();
+    throw error;
+  }
 
   const httpDeps: SpineHttpDeps = {
     writer,

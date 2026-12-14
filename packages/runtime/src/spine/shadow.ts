@@ -234,10 +234,56 @@ function assertNestedObject(value: unknown, kind: string, field: string): Record
   return value;
 }
 
+function assertOptionalStr(value: unknown, kind: string, field: string): void {
+  if (value !== undefined && typeof value !== "string") {
+    throw new JournalEntryValidationError(kind, `Journal entry "${kind}" requires string "${field}".`);
+  }
+}
+
+function assertOptionalNullableStr(value: unknown, kind: string, field: string): void {
+  if (value !== undefined && value !== null && typeof value !== "string") {
+    throw new JournalEntryValidationError(kind, `Journal entry "${kind}" requires string or null "${field}".`);
+  }
+}
+
+function assertOptionalFiniteNum(value: unknown, kind: string, field: string): void {
+  if (value !== undefined && (typeof value !== "number" || !Number.isFinite(value))) {
+    throw new JournalEntryValidationError(kind, `Journal entry "${kind}" requires finite number "${field}".`);
+  }
+}
+
+function assertOptionalNullableFiniteNum(value: unknown, kind: string, field: string): void {
+  if (value !== undefined && value !== null && (typeof value !== "number" || !Number.isFinite(value))) {
+    throw new JournalEntryValidationError(kind, `Journal entry "${kind}" requires finite number or null "${field}".`);
+  }
+}
+
+function assertOptionalStrArray(value: unknown, kind: string, field: string): void {
+  if (value !== undefined && (!Array.isArray(value) || !value.every((item) => typeof item === "string"))) {
+    throw new JournalEntryValidationError(kind, `Journal entry "${kind}" requires string[] "${field}".`);
+  }
+}
+
+function assertOptionalObj(value: unknown, kind: string, field: string): void {
+  if (value !== undefined && !isRecordObject(value)) {
+    throw new JournalEntryValidationError(kind, `Journal entry "${kind}" requires plain object "${field}".`);
+  }
+}
+
+function assertOptionalNullableObj(value: unknown, kind: string, field: string): void {
+  if (value !== undefined && value !== null && !isRecordObject(value)) {
+    throw new JournalEntryValidationError(kind, `Journal entry "${kind}" requires plain object or null "${field}".`);
+  }
+}
+
+const VALID_SHA256_HEX_RE = /^[0-9a-f]{64}$/;
+
 /**
- * Validates required domain fields on a decoded legacy journal entry BEFORE
- * translation touches nested properties (prevents uncaught TypeError on
- * syntactically valid JSON with missing domain fields).
+ * Validates required AND optional projected domain fields on a decoded legacy
+ * journal entry BEFORE translation touches nested properties or SpineWriter
+ * runs `validateCommand()`. Ensures schema-corrupt entries are cleanly
+ * classified as domain validation failures rather than uncaught TypeError or
+ * fatal storage aborts.
  */
 export function validateBrokerJournalEntry(entry: unknown): asserts entry is BrokerJournalEntry {
   if (!isRecordObject(entry) || typeof entry.kind !== "string" || entry.kind.trim().length === 0) {
@@ -251,6 +297,12 @@ export function validateBrokerJournalEntry(entry: unknown): asserts entry is Bro
       assertNonEmptyStr(n.meshId, kind, "node.meshId");
       assertNonEmptyStr(n.name, kind, "node.name");
       assertNonEmptyStr(n.advertiseScope, kind, "node.advertiseScope");
+      assertOptionalStr(n.hostName, kind, "node.hostName");
+      assertOptionalStr(n.brokerUrl, kind, "node.brokerUrl");
+      assertOptionalStr(n.webUrl, kind, "node.webUrl");
+      assertOptionalStr(n.publicKey, kind, "node.publicKey");
+      assertOptionalStr(n.trustTier, kind, "node.trustTier");
+      assertOptionalFiniteNum(n.updatedAt, kind, "node.updatedAt");
       break;
     }
     case "actor.upsert": {
@@ -258,6 +310,13 @@ export function validateBrokerJournalEntry(entry: unknown): asserts entry is Bro
       assertNonEmptyStr(a.id, kind, "actor.id");
       assertNonEmptyStr(a.kind, kind, "actor.kind");
       assertNonEmptyStr(a.displayName, kind, "actor.displayName");
+      assertOptionalStr(a.handle, kind, "actor.handle");
+      assertOptionalStr(a.agentClass, kind, "actor.agentClass");
+      assertOptionalStr(a.authorityNodeId, kind, "actor.authorityNodeId");
+      assertOptionalStr(a.ownerId, kind, "actor.ownerId");
+      assertOptionalStr(a.homeNodeId, kind, "actor.homeNodeId");
+      assertOptionalFiniteNum(a.createdAt, kind, "actor.createdAt");
+      assertOptionalFiniteNum(a.updatedAt, kind, "actor.updatedAt");
       break;
     }
     case "agent.upsert": {
@@ -265,6 +324,13 @@ export function validateBrokerJournalEntry(entry: unknown): asserts entry is Bro
       assertNonEmptyStr(a.id, kind, "agent.id");
       assertNonEmptyStr(a.kind, kind, "agent.kind");
       assertNonEmptyStr(a.displayName, kind, "agent.displayName");
+      assertOptionalStr(a.handle, kind, "agent.handle");
+      assertOptionalStr(a.agentClass, kind, "agent.agentClass");
+      assertOptionalStr(a.authorityNodeId, kind, "agent.authorityNodeId");
+      assertOptionalStr(a.ownerId, kind, "agent.ownerId");
+      assertOptionalStr(a.homeNodeId, kind, "agent.homeNodeId");
+      assertOptionalFiniteNum(a.createdAt, kind, "agent.createdAt");
+      assertOptionalFiniteNum(a.updatedAt, kind, "agent.updatedAt");
       break;
     }
     case "agent.delete":
@@ -280,6 +346,7 @@ export function validateBrokerJournalEntry(entry: unknown): asserts entry is Bro
       assertNonEmptyStr(ep.nodeId, kind, "endpoint.nodeId");
       assertNonEmptyStr(ep.transport, kind, "endpoint.transport");
       assertNonEmptyStr(ep.state, kind, "endpoint.state");
+      assertOptionalFiniteNum(ep.updatedAt, kind, "endpoint.updatedAt");
       break;
     }
     case "agent.endpoint.delete":
@@ -293,6 +360,14 @@ export function validateBrokerJournalEntry(entry: unknown): asserts entry is Bro
       assertNonEmptyStr(c.visibility, kind, "conversation.visibility");
       assertNonEmptyStr(c.shareMode, kind, "conversation.shareMode");
       assertNonEmptyStr(c.authorityNodeId, kind, "conversation.authorityNodeId");
+      assertOptionalStrArray(c.participantIds, kind, "conversation.participantIds");
+      assertOptionalFiniteNum(c.lastSeq, kind, "conversation.lastSeq");
+      assertOptionalNullableStr(c.lastMessageId, kind, "conversation.lastMessageId");
+      assertOptionalFiniteNum(c.lastMessageAt, kind, "conversation.lastMessageAt");
+      assertOptionalFiniteNum(c.messageCount, kind, "conversation.messageCount");
+      assertOptionalNullableStr(c.previewText, kind, "conversation.previewText");
+      assertOptionalFiniteNum(c.createdAt, kind, "conversation.createdAt");
+      assertOptionalFiniteNum(c.updatedAt, kind, "conversation.updatedAt");
       break;
     }
     case "conversation.read_cursor.upsert": {
@@ -300,6 +375,9 @@ export function validateBrokerJournalEntry(entry: unknown): asserts entry is Bro
       assertNonEmptyStr(cur.conversationId, kind, "cursor.conversationId");
       assertNonEmptyStr(cur.actorId, kind, "cursor.actorId");
       assertFiniteNum(cur.lastReadAt, kind, "cursor.lastReadAt");
+      assertOptionalFiniteNum(cur.lastReadSeq, kind, "cursor.lastReadSeq");
+      assertOptionalNullableStr(cur.lastReadMessageId, kind, "cursor.lastReadMessageId");
+      assertOptionalFiniteNum(cur.updatedAt, kind, "cursor.updatedAt");
       break;
     }
     case "message.record": {
@@ -312,7 +390,20 @@ export function validateBrokerJournalEntry(entry: unknown): asserts entry is Bro
       assertNonEmptyStr(m.visibility, kind, "message.visibility");
       assertNonEmptyStr(m.policy, kind, "message.policy");
       assertFiniteNum(m.createdAt, kind, "message.createdAt");
-      if (typeof m.body !== "string" && m.body !== null) {
+      assertOptionalStr(m.replyToMessageId, kind, "message.replyToMessageId");
+      assertOptionalFiniteNum(m.seq, kind, "message.seq");
+      assertOptionalFiniteNum(m.bodyBytes, kind, "message.bodyBytes");
+      if (typeof m.body === "string") {
+        if (m.bodyRef !== undefined) {
+          throw new JournalEntryValidationError(kind, `Journal entry "${kind}" with string body must not include bodyRef.`);
+        }
+      } else if (m.body === null) {
+        const ref = assertNestedObject(m.bodyRef, kind, "message.bodyRef");
+        if (ref.refOnly !== true || typeof ref.sha256 !== "string" || !VALID_SHA256_HEX_RE.test(ref.sha256)
+          || typeof ref.bytes !== "number" || !Number.isInteger(ref.bytes) || ref.bytes < 0) {
+          throw new JournalEntryValidationError(kind, `Journal entry "${kind}" with body=null requires valid bodyRef.`);
+        }
+      } else {
         throw new JournalEntryValidationError(kind, `Journal entry "${kind}" requires string or null "message.body".`);
       }
       break;
@@ -328,6 +419,10 @@ export function validateBrokerJournalEntry(entry: unknown): asserts entry is Bro
         throw new JournalEntryValidationError(kind, `Journal entry "${kind}" requires string "invocation.task".`);
       }
       assertFiniteNum(inv.createdAt, kind, "invocation.createdAt");
+      assertOptionalStr(inv.targetNodeId, kind, "invocation.targetNodeId");
+      assertOptionalStr(inv.parentId, kind, "invocation.parentId");
+      assertOptionalStr(inv.conversationId, kind, "invocation.conversationId");
+      assertOptionalStr(inv.messageId, kind, "invocation.messageId");
       break;
     }
     case "flight.record": {
@@ -337,6 +432,11 @@ export function validateBrokerJournalEntry(entry: unknown): asserts entry is Bro
       assertNonEmptyStr(flt.requesterId, kind, "flight.requesterId");
       assertNonEmptyStr(flt.targetAgentId, kind, "flight.targetAgentId");
       assertNonEmptyStr(flt.state, kind, "flight.state");
+      assertOptionalFiniteNum(flt.generation, kind, "flight.generation");
+      assertOptionalNullableObj(flt.executionResolution, kind, "flight.executionResolution");
+      assertOptionalFiniteNum(flt.startedAt, kind, "flight.startedAt");
+      assertOptionalFiniteNum(flt.completedAt, kind, "flight.completedAt");
+      assertOptionalFiniteNum(flt.updatedAt, kind, "flight.updatedAt");
       break;
     }
     case "deliveries.record": {
@@ -349,12 +449,22 @@ export function validateBrokerJournalEntry(entry: unknown): asserts entry is Bro
         assertNonEmptyStr(d.targetId, kind, "deliveries[].targetId");
         assertNonEmptyStr(d.transport, kind, "deliveries[].transport");
         assertNonEmptyStr(d.status, kind, "deliveries[].status");
+        assertOptionalStr(d.messageId, kind, "deliveries[].messageId");
+        assertOptionalStr(d.invocationId, kind, "deliveries[].invocationId");
+        assertOptionalStr(d.targetNodeId, kind, "deliveries[].targetNodeId");
+        assertOptionalNullableStr(d.leaseOwner, kind, "deliveries[].leaseOwner");
+        assertOptionalNullableFiniteNum(d.leaseExpiresAt, kind, "deliveries[].leaseExpiresAt");
+        assertOptionalFiniteNum(d.updatedAt, kind, "deliveries[].updatedAt");
+        assertOptionalObj(d.metadata, kind, "deliveries[].metadata");
       }
       break;
     }
     case "delivery.status.update":
       assertNonEmptyStr(entry.deliveryId, kind, "deliveryId");
       assertNonEmptyStr(entry.status, kind, "status");
+      assertOptionalNullableStr(entry.leaseOwner, kind, "leaseOwner");
+      assertOptionalNullableFiniteNum(entry.leaseExpiresAt, kind, "leaseExpiresAt");
+      assertOptionalObj(entry.metadata, kind, "metadata");
       break;
     default:
       break;
