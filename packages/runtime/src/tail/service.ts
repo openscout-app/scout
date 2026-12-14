@@ -236,6 +236,8 @@ type Watcher = {
   pumpInFlight: Promise<void> | null;
   fsWatcher: FSWatcher | null;
   fsDebounceTimer: ReturnType<typeof setTimeout> | null;
+  /** Set for a store-backed session: the file to watch in place of the transcript path. */
+  storeWatchPath?: string | null;
 };
 
 // Each source's events carry the model its session runs (see session-model.ts).
@@ -299,7 +301,7 @@ function attachWatcherFsWatch(watcher: Watcher): void {
   if (!TAIL_FS_WATCH_ENABLED || watcher.fsWatcher) return;
   if (activeFsWatcherCount >= TAIL_MAX_FS_WATCHERS) return;
   try {
-    const handle = fsWatch(watcher.transcriptPath, { persistent: false }, (eventType) => {
+    const handle = fsWatch(watcher.storeWatchPath ?? watcher.transcriptPath, { persistent: false }, (eventType) => {
       if (eventType === "rename") {
         // Atomic replace or rotation: close the old inode handle so the next
         // pump or discovery pass can re-attach cleanly to the new file.
@@ -790,11 +792,47 @@ async function readTranscriptText(path: string, maxBytes = RECENT_TRANSCRIPT_REA
   }
 }
 
+type TranscriptStatus = { size: number; mtimeMs: number; store: boolean; watchPath: string | null };
+
+/**
+ * Size and mtime for change detection. A store-backed session (one SQLite
+ * file for every session) reports its own rows, so one session's write does
+ * not look like another's and a WAL write is seen before a checkpoint. Null
+ * when the store cannot be read now; a missing file throws, as stat does.
+ */
+async function transcriptStatus(
+  source: TranscriptSource,
+  transcript: DiscoveredTranscript,
+  transcriptPath: string,
+): Promise<TranscriptStatus | null> {
+  const store = source.readStoreState?.({ ...transcript, transcriptPath });
+  if (store === null) return null;
+  if (store) return { size: store.size, mtimeMs: store.mtimeMs, store: true, watchPath: store.watchPath ?? null };
+  const stats = await stat(transcriptPath);
+  return { size: stats.size, mtimeMs: stats.mtimeMs, store: false, watchPath: null };
+}
+
+/** Text for a whole-file parser; a store-backed source reads its own rows. */
+async function wholeFileText(
+  source: TranscriptSource,
+  transcript: DiscoveredTranscript,
+  transcriptPath: string,
+  maxBytes: number,
+): Promise<string | null> {
+  const store = source.readStoreState?.({ ...transcript, transcriptPath });
+  if (store === null) return null;
+  if (store) return "";
+  const text = await readTranscriptText(transcriptPath, maxBytes);
+  return text || null;
+}
+
 async function runWatcherPump(watcher: Watcher, observedAt: number): Promise<void> {
   let handle: FileHandle | null = null;
   watcher.lastPumpAt = observedAt;
   try {
-    const stats = await stat(watcher.transcriptPath);
+    const stats = await transcriptStatus(watcher.source, watcher.transcript, watcher.transcriptPath);
+    // A busy or locked store: skip this tick and keep the last fingerprint.
+    if (!stats) return;
     const changed = stats.size !== watcher.lastKnownSize
       || stats.mtimeMs !== watcher.lastKnownMtimeMs;
     watcher.lastKnownSize = stats.size;
@@ -803,6 +841,33 @@ async function runWatcherPump(watcher: Watcher, observedAt: number): Promise<voi
       watcher.lastObservedChangeAt = observedAt;
       watcher.staleObservations = 0;
       watcher.lifecycleNotification = "none";
+    }
+    if (stats.store && watcher.source.parseFile) {
+      watcher.storeWatchPath = stats.watchPath;
+      // Rows can be rewritten in place (a streaming turn), so any change to
+      // the fingerprint reparses; offset 0 is a pending forced reparse.
+      if (!changed && watcher.offset > 0) {
+        observeWatcherStaleness(watcher, observedAt);
+        return;
+      }
+      const events = parsedEventsToArray(watcher.source.parseFile("", {
+        process: watcher.process,
+        transcript: watcher.transcript,
+        transcriptPath: watcher.transcriptPath,
+        lineOffset: watcher.lineCounter,
+        state: watcher.state,
+      }));
+      if (events.length === 0 && stats.size > 0) {
+        // Rows exist but none read (a busy store mid-read): retry next tick.
+        watcher.lastKnownSize = -1;
+        return;
+      }
+      watcher.offset = Math.max(1, stats.size);
+      watcher.lineCounter += Math.max(1, events.length);
+      for (const event of events) {
+        rememberWatcherEvent(watcher, event, "all");
+      }
+      return;
     }
     if (stats.size < watcher.offset) {
       // File was rotated/truncated; reset.
@@ -936,13 +1001,17 @@ async function seedTail(
   // Seed the offset to the current end of the file so we don't replay a giant
   // historical transcript to public clients. Internal materialization may
   // replay only the bounded newest tail requested by the caller.
-  let stats: Stats;
+  let stats: TranscriptStatus | null;
   try {
-    stats = await stat(watcher.transcriptPath);
+    stats = await transcriptStatus(watcher.source, watcher.transcript, watcher.transcriptPath);
   } catch {
+    stats = null;
+  }
+  if (!stats) {
     watcher.offset = 0;
     return;
   }
+  if (stats.store) watcher.storeWatchPath = stats.watchPath;
 
   const seededAt = Date.now();
   watcher.offset = options.reconcileInternal || !watcher.source.parseFile
@@ -959,11 +1028,13 @@ async function seedTail(
 
   try {
     if (options.reconcileInternal && watcher.source.parseFile) {
-      const text = await readTranscriptText(
+      const text = await wholeFileText(
+        watcher.source,
+        watcher.transcript,
         watcher.transcriptPath,
         INTERNAL_RECONCILE_READ_BYTES,
       );
-      if (!text) return;
+      if (text === null) return;
       const events = parsedEventsToArray(watcher.source.parseFile(text, {
         process: watcher.process,
         transcript: watcher.transcript,
@@ -2001,12 +2072,14 @@ async function appendWatcherTranscriptEvents(
     const readBytes = options?.kinds?.size
       ? RECENT_TRANSCRIPT_KIND_SCAN_READ_BYTES
       : RECENT_TRANSCRIPT_READ_BYTES;
+    const store = source.readStoreState?.(transcript);
+    if (store === null) return;
     const parsed = await memoizedTranscriptReplay(
       transcriptPath,
       `recent:file:${source.name}:${replayContextKey(transcript, process)}:${readBytes}:${[...(options?.kinds ?? [])].sort().join(",")}`,
       async () => {
-        const text = await readTranscriptText(transcriptPath, readBytes);
-        if (!text) return [];
+        const text = await wholeFileText(source, transcript, transcriptPath, readBytes);
+        if (text === null) return [];
         return parsedEventsToArray(source.parseFile!(text, {
           process,
           transcript,
@@ -2015,7 +2088,7 @@ async function appendWatcherTranscriptEvents(
           state: {},
         }));
       },
-      { size: transcript.size, mtimeMs: transcript.mtimeMs },
+      store ?? { size: transcript.size, mtimeMs: transcript.mtimeMs },
     );
     for (const event of parsed) {
       if (options?.kinds?.size && !options.kinds.has(event.kind)) continue;
@@ -2222,10 +2295,12 @@ async function parseTranscriptSessionEvents(
     ? `session:file:${source.name}:${replayContextKey(transcript, process)}:${maxReadBytes}:${kindKey}`
     : `session:lines:${source.name}:${replayContextKey(transcript, process)}:${lineBudget}:${maxReadBytes}:${kindKey}:${options?.kindQuota ?? ""}`;
 
+  const store = source.parseFile ? source.readStoreState?.(transcript) : undefined;
+  if (store === null) return [];
   const parsed = await memoizedTranscriptReplay(transcript.transcriptPath, replayVariant, async () => {
     if (source.parseFile) {
-      const text = await readTranscriptText(transcript.transcriptPath, maxReadBytes);
-      if (!text) return [];
+      const text = await wholeFileText(source, transcript, transcript.transcriptPath, maxReadBytes);
+      if (text === null) return [];
       return parsedEventsToArray(source.parseFile(text, ctxBase))
         .map(redactTailEvent);
     }
@@ -2239,7 +2314,7 @@ async function parseTranscriptSessionEvents(
       kinds: options?.kinds,
       kindQuota: options?.kindQuota,
     });
-  }, source.parseFile ? { size: transcript.size, mtimeMs: transcript.mtimeMs } : undefined);
+  }, source.parseFile ? store ?? { size: transcript.size, mtimeMs: transcript.mtimeMs } : undefined);
 
   return parsed
     .filter((event) => (!options?.kinds?.size || options.kinds.has(event.kind)) && (!options?.accepts || options.accepts(event)))

@@ -199,6 +199,19 @@ export function parsedEventsToArray(events: ParsedTailEvents): TailEvent[] {
 
 export type AnyTranscriptSource = TranscriptSource<ParsedTailEvents>;
 
+/**
+ * The change fingerprint of one session that lives in a store shared by many
+ * sessions (OpenCode's SQLite database) instead of a file of its own.
+ */
+export type TranscriptStoreState = {
+  /** Records the session holds; not bytes. */
+  size: number;
+  /** The session's newest write. */
+  mtimeMs: number;
+  /** A file whose writes signal a change to the store, such as its SQLite WAL. */
+  watchPath?: string | null;
+};
+
 export interface TranscriptSource<LineEvents extends ParsedTailEvents = TailEvent | null> {
   readonly name: string;
   /** Override the status of a completed scan. Throw for an unreadable source; an empty result is otherwise covered. */
@@ -212,4 +225,12 @@ export interface TranscriptSource<LineEvents extends ParsedTailEvents = TailEven
   parseFile?(text: string, ctx: TailContext): TailEvent | TailEvent[] | null;
   /** Locate one exact session outside the discovery activity window. */
   findTranscript?(sessionRef: string): DiscoveredTranscript | null;
+  /**
+   * For a transcript whose path is a store shared by many sessions. Return
+   * undefined for an ordinary transcript file, and null when the store cannot
+   * be read right now (locked or busy), which skips that read. The tail uses
+   * this state in place of the file's size and mtime, and calls `parseFile`
+   * with empty text: the source reads the session's own rows.
+   */
+  readStoreState?(transcript: DiscoveredTranscript): TranscriptStoreState | null | undefined;
 }
