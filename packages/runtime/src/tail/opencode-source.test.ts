@@ -5,7 +5,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { OpenCodeSource } from "./opencode-source.js";
-import { __testing as tail, readTailEventsForSession } from "./service.js";
+import {
+  __testing as tail,
+  INTERNAL_TAIL_SESSION_OFFLINE_SUMMARY,
+  readRecentTranscriptEvents,
+  readTailEventsForSession,
+} from "./service.js";
 import type { DiscoveredTranscript, TailContext, TailEvent } from "./types.js";
 
 const ENV_KEYS = [
@@ -30,6 +35,8 @@ beforeEach(() => {
 
 afterEach(() => {
   tail.clearWatchers();
+  tail.resetDiscovery();
+  tail.resetTranscriptReplayMemo();
   tail.resetTailEventBuffers();
   rmSync(dataDir, { recursive: true, force: true });
   for (const key of ENV_KEYS) {
@@ -260,15 +267,167 @@ describe("OpenCode SQLite store", () => {
     expect(parse(transcripts[0]!)[0]?.summary).toBe("From SQLite");
   });
 
-  test("an unreadable store yields nothing instead of throwing", () => {
+  test("an unreadable store reports unavailable instead of throwing", () => {
     writeFileSync(dbPath, "not a database");
     expect(OpenCodeSource.discoverTranscripts([])).toEqual([]);
+    expect(OpenCodeSource.discoveryAvailability?.()).toBe("unavailable");
     expect(OpenCodeSource.findTranscript!("ses_any")).toBeNull();
     const transcript: DiscoveredTranscript = {
       source: "opencode", transcriptPath: dbPath, sessionId: "ses_any", cwd: null, project: "", harness: "unattributed", mtimeMs: 0, size: 0,
     };
     expect(OpenCodeSource.readStoreState?.(transcript)).toBeNull();
     expect(parse(transcript)).toEqual([]);
+  });
+
+  test("mixed-schema stores preserve v1-only sessions while preferring v2 for migrated ones", () => {
+    const now = Date.now();
+    const db = createV2Store(dbPath);
+    db.exec(`CREATE TABLE session (id text PRIMARY KEY, project_id text NOT NULL, parent_id text, slug text NOT NULL,
+      directory text NOT NULL, title text NOT NULL, version text NOT NULL, time_created integer NOT NULL, time_updated integer NOT NULL)`);
+    db.exec("CREATE TABLE message (id text PRIMARY KEY, session_id text NOT NULL, time_created integer NOT NULL, time_updated integer NOT NULL, data text NOT NULL)");
+    db.exec("CREATE TABLE part (id text PRIMARY KEY, message_id text NOT NULL, session_id text NOT NULL, time_created integer NOT NULL, time_updated integer NOT NULL, data text NOT NULL)");
+
+    // v2-only session
+    addSession(db, "ses_v2_only", "/fixture/v2", "V2 only", now - 1_000);
+    addRow(db, "ses_v2_only", "msg_v2", 1, "user", { text: "Hello from v2", time: { created: now - 1_000 } }, now - 1_000);
+
+    // Migrated session present in both v2 and v1 tables (v2 should win)
+    addSession(db, "ses_migrated", "/fixture/migrated", "Migrated v2 title", now - 2_000);
+    addRow(db, "ses_migrated", "msg_mig_v2", 1, "user", { text: "Migrated v2 turn", time: { created: now - 2_000 } }, now - 2_000);
+    db.query("INSERT INTO session VALUES ('ses_migrated', 'prj', NULL, 'mig', '/fixture/migrated', 'Old v1 title', '1.0.0', ?, ?)").run(now - 3_000, now - 2_500);
+    db.query("INSERT INTO message VALUES ('msg_mig_v1', 'ses_migrated', ?, ?, ?)").run(now - 2_500, now - 2_500, JSON.stringify({ role: "user", time: { created: now - 2_500 } }));
+    db.query("INSERT INTO part VALUES ('prt_mig_v1', 'msg_mig_v1', 'ses_migrated', ?, ?, ?)").run(now - 2_500, now - 2_500, JSON.stringify({ type: "text", text: "Stale v1 turn" }));
+
+    // v1-only active session
+    db.query("INSERT INTO session VALUES ('ses_v1_only', 'prj', NULL, 'v1', '/fixture/v1', 'V1 only title', '1.0.0', ?, ?)").run(now - 4_000, now - 3_000);
+    db.query("INSERT INTO message VALUES ('msg_v1', 'ses_v1_only', ?, ?, ?)").run(now - 3_000, now - 3_000, JSON.stringify({ role: "user", time: { created: now - 3_000 } }));
+    db.query("INSERT INTO part VALUES ('prt_v1', 'msg_v1', 'ses_v1_only', ?, ?, ?)").run(now - 3_000, now - 3_000, JSON.stringify({ type: "text", text: "Preserved v1 turn" }));
+
+    // v1-only archived session outside the discovery window
+    const archivedAt = now - 10 * 24 * 60 * 60 * 1000;
+    db.query("INSERT INTO session VALUES ('ses_v1_archive', 'prj', NULL, 'v1a', '/fixture/v1-archive', 'V1 archive', '1.0.0', ?, ?)").run(archivedAt - 1_000, archivedAt);
+    db.query("INSERT INTO message VALUES ('msg_v1a', 'ses_v1_archive', ?, ?, ?)").run(archivedAt, archivedAt, JSON.stringify({ role: "user", time: { created: archivedAt } }));
+    db.query("INSERT INTO part VALUES ('prt_v1a', 'msg_v1a', 'ses_v1_archive', ?, ?, ?)").run(archivedAt, archivedAt, JSON.stringify({ type: "text", text: "Archived v1 turn" }));
+    db.close();
+
+    const transcripts = OpenCodeSource.discoverTranscripts([]) as DiscoveredTranscript[];
+    expect(transcripts.map((transcript) => transcript.sessionId)).toEqual(["ses_v2_only", "ses_migrated", "ses_v1_only"]);
+    expect(OpenCodeSource.discoveryAvailability?.()).toBe("available");
+
+    const migrated = transcripts.find((transcript) => transcript.sessionId === "ses_migrated")!;
+    const v1Only = transcripts.find((transcript) => transcript.sessionId === "ses_v1_only")!;
+    expect(migrated).toMatchObject({ title: "Migrated v2 title", size: 1 });
+    expect(v1Only).toMatchObject({ title: "V1 only title", size: 2 });
+
+    expect(parse(migrated).map((event) => event.summary)).toEqual(["Migrated v2 turn"]);
+    expect(parse(v1Only).map((event) => event.summary)).toEqual(["Preserved v1 turn"]);
+    expect(OpenCodeSource.readStoreState?.(v1Only)).toMatchObject({ size: 2 });
+
+    const foundV1 = OpenCodeSource.findTranscript!("ses_v1_archive");
+    expect(foundV1).toMatchObject({ sessionId: "ses_v1_archive", title: "V1 archive", size: 2 });
+    expect(parse(foundV1!).map((event) => event.summary)).toEqual(["Archived v1 turn"]);
+    expect(OpenCodeSource.findTranscript!("ses_migrated")).toMatchObject({ title: "Migrated v2 title", size: 1 });
+  });
+
+  test("recent event replay isolates sessions that share one SQLite store path", async () => {
+    const now = Date.now();
+    const db = createV2Store(dbPath);
+    addSession(db, "ses_alpha", "/fixture/alpha", "Alpha fixture", now - 1_000);
+    addSession(db, "ses_beta", "/fixture/beta", "Beta fixture", now - 2_000);
+    addRow(db, "ses_alpha", "msg_a1", 1, "user", { text: "Alpha only message", time: { created: now - 1_000 } }, now - 1_000);
+    addRow(db, "ses_beta", "msg_b1", 1, "user", { text: "Beta only message", time: { created: now - 2_000 } }, now - 2_000);
+    db.close();
+
+    const discovered = OpenCodeSource.discoverTranscripts([]) as DiscoveredTranscript[];
+    const alpha = discovered.find((transcript) => transcript.sessionId === "ses_alpha")!;
+    const beta = discovered.find((transcript) => transcript.sessionId === "ses_beta")!;
+    expect(alpha.transcriptPath).toBe(beta.transcriptPath);
+
+    // Install an active watcher ONLY for Alpha.
+    await tail.installWatcher({ source: OpenCodeSource, process: context(alpha).process, transcript: alpha });
+
+    // Requesting replay scoped to Beta must return Beta, never Alpha.
+    const betaOnly = await readRecentTranscriptEvents(50, {
+      discovery: {
+        generatedAt: now,
+        processes: [],
+        transcripts: [beta],
+        totals: { total: 0, scoutManaged: 0, hudsonManaged: 0, unattributed: 0, transcripts: 1 },
+      },
+    });
+    expect(betaOnly.map((event) => [event.sessionId, event.summary])).toEqual([
+      ["ses_beta", "Beta only message"],
+    ]);
+
+    // Requesting replay for both Alpha (watched) and Beta (unwatched) must return both.
+    const both = await readRecentTranscriptEvents(50, {
+      discovery: {
+        generatedAt: now,
+        processes: [],
+        transcripts: [alpha, beta],
+        totals: { total: 0, scoutManaged: 0, hudsonManaged: 0, unattributed: 0, transcripts: 2 },
+      },
+    });
+    expect(both.map((event) => [event.sessionId, event.summary])).toEqual([
+      ["ses_alpha", "Alpha only message"],
+      ["ses_beta", "Beta only message"],
+    ]);
+  });
+
+  test("transient store read failure does not retire active watchers across authoritative passes", async () => {
+    const now = Date.now();
+    const db = new Database(dbPath, { create: true });
+    db.exec("PRAGMA journal_mode = DELETE");
+    db.exec(`CREATE TABLE session_v2 (
+      id text PRIMARY KEY, project_id text NOT NULL, parent_id text, slug text NOT NULL,
+      directory text NOT NULL, title text, version text NOT NULL,
+      time_created integer NOT NULL, time_updated integer NOT NULL, time_archived integer)`);
+    db.exec(`CREATE TABLE session_message (
+      id text PRIMARY KEY, session_id text NOT NULL, type text NOT NULL, seq integer NOT NULL,
+      time_created integer NOT NULL, time_updated integer NOT NULL, data text NOT NULL)`);
+    addSession(db, "ses_keep", "/fixture/keep", "Keep fixture", now);
+    addRow(db, "ses_keep", "msg_k1", 1, "user", { text: "Stay alive", time: { created: now } }, now);
+
+    const testSource = { ...OpenCodeSource, discoverProcesses: () => [] };
+    const internalEvents: TailEvent[] = [];
+    const removeInternal = tail.addInternalSubscriberWithoutLoop((event) => internalEvents.push(event));
+
+    try {
+      const initial = await tail.refreshDiscovery([testSource], "shallow", { pruneMissing: true });
+      expect(initial.readStatus?.sources[0]?.availability).toBe("available");
+      expect(tail.watcherCount()).toBe(1);
+
+      // Hold an exclusive lock so store reads fail transiently with SQLITE_BUSY.
+      db.exec("BEGIN EXCLUSIVE");
+      try {
+        const failedPass1 = await tail.refreshDiscovery([testSource], "shallow", { pruneMissing: true });
+        expect(failedPass1.readStatus?.sources[0]?.availability).toBe("unavailable");
+        expect(tail.watcherCount()).toBe(1);
+
+        const failedPass2 = await tail.refreshDiscovery([testSource], "shallow", { pruneMissing: true });
+        expect(failedPass2.readStatus?.sources[0]?.availability).toBe("unavailable");
+        expect(tail.watcherCount()).toBe(1);
+        expect(internalEvents.some((event) => event.summary === INTERNAL_TAIL_SESSION_OFFLINE_SUMMARY)).toBe(false);
+      } finally {
+        db.exec("ROLLBACK");
+      }
+
+      // Once the lock clears, discovery recovers and keeps the watcher healthy.
+      const recovered = await tail.refreshDiscovery([testSource], "shallow", { pruneMissing: true });
+      expect(recovered.readStatus?.sources[0]?.availability).toBe("available");
+      expect(tail.watcherCount()).toBe(1);
+
+      // A genuine deletion on a healthy store still retires the watcher after two authoritative passes.
+      db.query("DELETE FROM session_message WHERE session_id = ?").run("ses_keep");
+      db.query("DELETE FROM session_v2 WHERE id = ?").run("ses_keep");
+      await tail.refreshDiscovery([testSource], "shallow", { pruneMissing: true });
+      expect(tail.watcherCount()).toBe(1);
+      await tail.refreshDiscovery([testSource], "shallow", { pruneMissing: true });
+      expect(tail.watcherCount()).toBe(0);
+    } finally {
+      removeInternal();
+      db.close();
+    }
   });
 
   test("the tail watches each session in the shared file by its own rows", async () => {

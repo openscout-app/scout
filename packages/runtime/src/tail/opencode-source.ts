@@ -19,8 +19,7 @@ import {
   opencodeDbPaths,
   opencodeDbWatchPath,
   readOpenCodeStoreFingerprint,
-  readOpenCodeV1Messages,
-  readOpenCodeV2Rows,
+  readOpenCodeStoreTurns,
   type OpenCodeStoreSession,
   type OpenCodeV2Row,
 } from "./opencode-store.js";
@@ -337,25 +336,52 @@ function storeTranscript(session: OpenCodeStoreSession): DiscoveredTranscript {
   };
 }
 
-function discoverOpenCodeStoreTranscripts(scope: TailDiscoveryScope): DiscoveredTranscript[] {
+let lastDiscoveryAvailability: "available" | "unavailable" = "available";
+
+function discoverOpenCodeStoreTranscripts(scope: TailDiscoveryScope): {
+  transcripts: DiscoveredTranscript[];
+  unavailable: boolean;
+} {
   const since = Date.now() - discoveryWindowMs(scope);
   const limit = discoveryLimit(scope);
-  return opencodeDbPaths(opencodeDataDir())
-    .flatMap((dbPath) => listOpenCodeStoreSessions(dbPath, since, limit))
-    .map(storeTranscript);
+  const transcripts: DiscoveredTranscript[] = [];
+  let unavailable = false;
+  for (const dbPath of opencodeDbPaths(opencodeDataDir())) {
+    const sessions = listOpenCodeStoreSessions(dbPath, since, limit);
+    if (sessions === null) {
+      unavailable = true;
+      continue;
+    }
+    for (const session of sessions) {
+      transcripts.push(storeTranscript(session));
+    }
+  }
+  return { transcripts, unavailable };
 }
 
 function discoverOpenCodeTranscripts(scope: TailDiscoveryScope): DiscoveredTranscript[] {
+  lastDiscoveryAvailability = "available";
   // The SQLite store is current; the JSON tree is what older installs wrote.
   // A session migrated from JSON into SQLite is read from SQLite.
   const bySession = new Map<string, DiscoveredTranscript>();
-  for (const transcript of discoverOpenCodeStoreTranscripts(scope)) {
-    const existing = bySession.get(transcript.sessionId!);
-    if (!existing || transcript.mtimeMs > existing.mtimeMs) bySession.set(transcript.sessionId!, transcript);
-  }
-  for (const transcript of discoverOpenCodeJsonTranscripts(scope)) {
-    if (transcript.sessionId && bySession.has(transcript.sessionId)) continue;
-    bySession.set(transcript.sessionId ?? transcript.transcriptPath, transcript);
+  try {
+    const store = discoverOpenCodeStoreTranscripts(scope);
+    if (store.unavailable) lastDiscoveryAvailability = "unavailable";
+    for (const transcript of store.transcripts) {
+      const existing = bySession.get(transcript.sessionId!);
+      if (!existing || transcript.mtimeMs > existing.mtimeMs) bySession.set(transcript.sessionId!, transcript);
+    }
+    // Avoid falling back to stale JSON copies of migrated sessions while a
+    // SQLite store is transiently unavailable; existing watchers are retained.
+    if (!store.unavailable) {
+      for (const transcript of discoverOpenCodeJsonTranscripts(scope)) {
+        if (transcript.sessionId && bySession.has(transcript.sessionId)) continue;
+        bySession.set(transcript.sessionId ?? transcript.transcriptPath, transcript);
+      }
+    }
+  } catch (error) {
+    lastDiscoveryAvailability = "unavailable";
+    throw error;
   }
   return [...bySession.values()]
     .sort((a, b) => b.mtimeMs - a.mtimeMs)
@@ -798,15 +824,15 @@ function parseOpenCodeStoreSession(ctx: TailContext): TailEvent[] {
   const cwd = ctx.transcript.cwd ?? ctx.process.cwd ?? "";
   const limit = storeRowsPerSession();
 
-  const v2 = readOpenCodeV2Rows(dbPath, sessionId, limit);
-  if (v2 && v2.length > 0) {
-    return v2.flatMap((row) => eventsFromV2Row(row, ctx, sessionId, cwd));
+  const turns = readOpenCodeStoreTurns(dbPath, sessionId, limit);
+  if (!turns) return [];
+  if (turns.schema === "v2") {
+    return turns.rows.flatMap((row) => eventsFromV2Row(row, ctx, sessionId, cwd));
   }
 
   // OpenCode 1.x SQLite rows hold the same message and part records that the
   // JSON tree held, without their ids; map them with the JSON reader.
-  const v1 = readOpenCodeV1Messages(dbPath, sessionId, limit) ?? [];
-  return v1.map((message, index) => {
+  return turns.messages.map((message, index) => {
     const record: OpenCodeMessage = {
       ...message.data,
       id: message.id,
@@ -865,9 +891,13 @@ function findOpenCodeJsonTranscript(sessionId: string): DiscoveredTranscript | n
 function findOpenCodeTranscript(sessionRef: string): DiscoveredTranscript | null {
   const sessionId = sessionRef.trim();
   if (!sessionId) return null;
-  for (const dbPath of opencodeDbPaths(opencodeDataDir())) {
-    const session = findOpenCodeStoreSession(dbPath, sessionId);
-    if (session) return storeTranscript(session);
+  try {
+    for (const dbPath of opencodeDbPaths(opencodeDataDir())) {
+      const session = findOpenCodeStoreSession(dbPath, sessionId);
+      if (session) return storeTranscript(session);
+    }
+  } catch {
+    // Fall through to JSON lookup if the data directory is unreadable.
   }
   return findOpenCodeJsonTranscript(sessionId);
 }
@@ -887,6 +917,9 @@ function readOpenCodeStoreState(transcript: DiscoveredTranscript): TranscriptSto
 
 export const OpenCodeSource: TranscriptSource = {
   name: SOURCE_NAME,
+  discoveryAvailability(): "available" | "unavailable" {
+    return lastDiscoveryAvailability;
+  },
   discoverProcesses(): Promise<DiscoveredProcess[]> {
     return discoverOpenCodeProcesses();
   },

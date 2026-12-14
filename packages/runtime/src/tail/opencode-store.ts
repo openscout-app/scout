@@ -1,8 +1,10 @@
 import type { Database } from "bun:sqlite";
 import { createRequire } from "node:module";
-import { existsSync, readdirSync } from "node:fs";
+import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
+
+import { discoveryDirectoryEntries } from "./discovery-directory.js";
 
 /**
  * Read-only access to OpenCode's SQLite store (`opencode.db`).
@@ -59,16 +61,15 @@ export type OpenCodeV1Message = {
   parts: Array<{ id: string; timeCreated: number; timeUpdated: number; data: Record<string, unknown> }>;
 };
 
+export type OpenCodeStoreTurns =
+  | { schema: "v2"; rows: OpenCodeV2Row[] }
+  | { schema: "v1"; messages: OpenCodeV1Message[] };
+
 /** `opencode.db`, plus any per-channel `opencode-<channel>.db`, in OpenCode's data directory. */
 export function opencodeDbPaths(dataDir: string): string[] {
   const explicit = process.env.OPENSCOUT_TAIL_OPENCODE_DB?.trim();
   if (explicit) return existsSync(explicit) ? [explicit] : [];
-  let entries: string[];
-  try {
-    entries = readdirSync(dataDir);
-  } catch {
-    return [];
-  }
+  const entries = discoveryDirectoryEntries(dataDir);
   return entries
     .filter((entry) => entry === "opencode.db" || /^opencode-[\w.-]+\.db$/u.test(entry))
     .sort((left, right) => (left === "opencode.db" ? -1 : right === "opencode.db" ? 1 : left.localeCompare(right)))
@@ -77,6 +78,16 @@ export function opencodeDbPaths(dataDir: string): string[] {
 
 export function isOpenCodeDbPath(path: string): boolean {
   return path.endsWith(".db");
+}
+
+function isSqliteLockError(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  const code = (error as { code?: unknown }).code;
+  if (code === "SQLITE_BUSY" || code === "SQLITE_LOCKED") return true;
+  const errno = (error as { errno?: unknown }).errno;
+  if (errno === 5 || errno === 6) return true;
+  const message = (error as { message?: unknown }).message;
+  return typeof message === "string" && /\b(?:database is locked|database table is locked|SQLITE_BUSY|SQLITE_LOCKED)\b/iu.test(message);
 }
 
 /**
@@ -97,9 +108,11 @@ function withDb<T>(dbPath: string, read: (db: Database) => T): T | null {
         /* Older builds without the pragma still read. */
       }
       return read(db);
-    } catch {
-      // SQLITE_BUSY, SQLITE_LOCKED, a missing table or an unreadable file:
-      // try the next open mode, then report nothing for this pass.
+    } catch (error) {
+      // Never bypass an active lock with immutable mode, which ignores locking.
+      if (isSqliteLockError(error)) return null;
+      // A missing sidecar, missing table, or unreadable file: try the next
+      // open mode, then report null for this pass.
     } finally {
       try {
         db?.close();
@@ -111,14 +124,17 @@ function withDb<T>(dbPath: string, read: (db: Database) => T): T | null {
   return null;
 }
 
-function schemaOf(db: Database): OpenCodeStoreSchema | null {
+type AvailableSchemas = { v2: boolean; v1: boolean };
+
+function availableSchemas(db: Database): AvailableSchemas {
   const tables = new Set(
     (db.query("SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('session_v2', 'session_message', 'session', 'message', 'part')").all() as Array<{ name: string }>)
       .map((row) => row.name),
   );
-  if (tables.has("session_v2") && tables.has("session_message")) return "v2";
-  if (tables.has("session") && tables.has("message") && tables.has("part")) return "v1";
-  return null;
+  return {
+    v2: tables.has("session_v2") && tables.has("session_message"),
+    v1: tables.has("session") && tables.has("message") && tables.has("part"),
+  };
 }
 
 function text(value: unknown): string | null {
@@ -180,38 +196,60 @@ const V1_SESSION_COLUMNS = `
     coalesce((SELECT max(p.time_updated) FROM part p WHERE p.session_id = s.id), 0)
   ) AS rows_updated`;
 
-/** Sessions touched since `since`, newest first. */
-export function listOpenCodeStoreSessions(dbPath: string, since: number, limit: number): OpenCodeStoreSession[] {
+/**
+ * Sessions touched since `since`, newest first; null when the store cannot be
+ * read right now so callers never treat a transient error as an empty store.
+ */
+export function listOpenCodeStoreSessions(dbPath: string, since: number, limit: number): OpenCodeStoreSession[] | null {
   return withDb(dbPath, (db) => {
-    const schema = schemaOf(db);
-    if (!schema) return [];
+    const schemas = availableSchemas(db);
+    if (!schemas.v2 && !schemas.v1) return [];
+    const sessions: OpenCodeStoreSession[] = [];
     // A session's own time_updated moves with each turn; a turn row newer than
     // the session covers a writer that has not touched the session row yet.
-    const rows = schema === "v2"
-      ? db.query(`SELECT ${V2_SESSION_COLUMNS} FROM session_v2 s
+    if (schemas.v2) {
+      const rows = db.query(`SELECT ${V2_SESSION_COLUMNS} FROM session_v2 s
           WHERE s.time_updated >= ?1
-             OR s.id IN (SELECT session_id FROM session_message WHERE time_created >= ?1)
-          ORDER BY s.time_updated DESC LIMIT ?2`).all(since, limit) as SessionRow[]
-      : db.query(`SELECT ${V1_SESSION_COLUMNS} FROM session s
-          WHERE s.time_updated >= ?1
-             OR s.id IN (SELECT session_id FROM message WHERE time_created >= ?1)
+             OR s.id IN (SELECT session_id FROM session_message WHERE time_created >= ?1 OR time_updated >= ?1)
           ORDER BY s.time_updated DESC LIMIT ?2`).all(since, limit) as SessionRow[];
-    return rows
-      .map((row) => toSession(dbPath, schema, row))
-      .filter((session): session is OpenCodeStoreSession => Boolean(session))
-      .filter((session) => session.timeUpdated >= since);
-  }) ?? [];
+      for (const row of rows) {
+        const session = toSession(dbPath, "v2", row);
+        if (session && session.timeUpdated >= since) sessions.push(session);
+      }
+    }
+    if (schemas.v1) {
+      const excludeV2 = schemas.v2 ? " AND NOT EXISTS (SELECT 1 FROM session_v2 v2 WHERE v2.id = s.id)" : "";
+      const rows = db.query(`SELECT ${V1_SESSION_COLUMNS} FROM session s
+          WHERE (s.time_updated >= ?1
+             OR s.id IN (SELECT session_id FROM message WHERE time_created >= ?1 OR time_updated >= ?1)
+             OR s.id IN (SELECT session_id FROM part WHERE time_created >= ?1 OR time_updated >= ?1))${excludeV2}
+          ORDER BY s.time_updated DESC LIMIT ?2`).all(since, limit) as SessionRow[];
+      for (const row of rows) {
+        const session = toSession(dbPath, "v1", row);
+        if (session && session.timeUpdated >= since) sessions.push(session);
+      }
+    }
+    return sessions
+      .sort((left, right) => right.timeUpdated - left.timeUpdated)
+      .slice(0, limit);
+  });
 }
 
-/** One exact session, regardless of age. */
+/** One exact session, regardless of age, resolving v2 before v1 per session. */
 export function findOpenCodeStoreSession(dbPath: string, sessionId: string): OpenCodeStoreSession | null {
   return withDb(dbPath, (db) => {
-    const schema = schemaOf(db);
-    if (!schema) return null;
-    const row = schema === "v2"
-      ? db.query(`SELECT ${V2_SESSION_COLUMNS} FROM session_v2 s WHERE s.id = ?`).get(sessionId) as SessionRow | null
-      : db.query(`SELECT ${V1_SESSION_COLUMNS} FROM session s WHERE s.id = ?`).get(sessionId) as SessionRow | null;
-    return row ? toSession(dbPath, schema, row) : null;
+    const schemas = availableSchemas(db);
+    if (schemas.v2) {
+      const row = db.query(`SELECT ${V2_SESSION_COLUMNS} FROM session_v2 s WHERE s.id = ?`).get(sessionId) as SessionRow | null;
+      const session = row ? toSession(dbPath, "v2", row) : null;
+      if (session) return session;
+    }
+    if (schemas.v1) {
+      const row = db.query(`SELECT ${V1_SESSION_COLUMNS} FROM session s WHERE s.id = ?`).get(sessionId) as SessionRow | null;
+      const session = row ? toSession(dbPath, "v1", row) : null;
+      if (session) return session;
+    }
+    return null;
   });
 }
 
@@ -221,48 +259,66 @@ export function readOpenCodeStoreFingerprint(dbPath: string, sessionId: string):
   return session ? { rows: session.rows, updatedAt: session.timeUpdated } : null;
 }
 
+function readV2RowsFromDb(db: Database, sessionId: string, limit: number): OpenCodeV2Row[] {
+  const rows = db.query(`SELECT id, type, seq, time_created, time_updated, data FROM session_message
+      WHERE session_id = ? ORDER BY seq DESC LIMIT ?`).all(sessionId, limit) as Array<Record<string, unknown>>;
+  return rows.reverse().flatMap((row): OpenCodeV2Row[] => {
+    const id = text(row.id);
+    const type = text(row.type);
+    if (!id || !type) return [];
+    return [{
+      id,
+      type,
+      seq: int(row.seq) ?? 0,
+      timeCreated: int(row.time_created) ?? 0,
+      timeUpdated: int(row.time_updated) ?? 0,
+      data: parseData(row.data),
+    }];
+  });
+}
+
+function readV1MessagesFromDb(db: Database, sessionId: string, limit: number): OpenCodeV1Message[] {
+  const messages = (db.query(`SELECT id, time_created, time_updated, data FROM message
+      WHERE session_id = ? ORDER BY time_created DESC, id DESC LIMIT ?`).all(sessionId, limit) as Array<Record<string, unknown>>)
+    .reverse();
+  const partsQuery = db.query("SELECT id, time_created, time_updated, data FROM part WHERE message_id = ? ORDER BY id");
+  return messages.flatMap((row): OpenCodeV1Message[] => {
+    const id = text(row.id);
+    const data = parseData(row.data);
+    if (!id || !data) return [];
+    const parts = (partsQuery.all(id) as Array<Record<string, unknown>>).flatMap((part) => {
+      const partId = text(part.id);
+      const partData = parseData(part.data);
+      return partId && partData
+        ? [{ id: partId, timeCreated: int(part.time_created) ?? 0, timeUpdated: int(part.time_updated) ?? 0, data: partData }]
+        : [];
+    });
+    return [{ id, timeCreated: int(row.time_created) ?? 0, timeUpdated: int(row.time_updated) ?? 0, data, parts }];
+  });
+}
+
+/** Read turns for one session using its own schema (preferring v2 when present in session_v2). */
+export function readOpenCodeStoreTurns(dbPath: string, sessionId: string, limit: number): OpenCodeStoreTurns | null {
+  return withDb(dbPath, (db) => {
+    const schemas = availableSchemas(db);
+    if (schemas.v2 && db.query("SELECT 1 FROM session_v2 WHERE id = ? LIMIT 1").get(sessionId)) {
+      return { schema: "v2", rows: readV2RowsFromDb(db, sessionId, limit) };
+    }
+    if (schemas.v1 && db.query("SELECT 1 FROM session WHERE id = ? LIMIT 1").get(sessionId)) {
+      return { schema: "v1", messages: readV1MessagesFromDb(db, sessionId, limit) };
+    }
+    return null;
+  });
+}
+
 /** The newest `limit` turns of one OpenCode 2 session, oldest first; null when unreadable. */
 export function readOpenCodeV2Rows(dbPath: string, sessionId: string, limit: number): OpenCodeV2Row[] | null {
-  return withDb(dbPath, (db) => {
-    const rows = db.query(`SELECT id, type, seq, time_created, time_updated, data FROM session_message
-      WHERE session_id = ? ORDER BY seq DESC LIMIT ?`).all(sessionId, limit) as Array<Record<string, unknown>>;
-    return rows.reverse().flatMap((row): OpenCodeV2Row[] => {
-      const id = text(row.id);
-      const type = text(row.type);
-      if (!id || !type) return [];
-      return [{
-        id,
-        type,
-        seq: int(row.seq) ?? 0,
-        timeCreated: int(row.time_created) ?? 0,
-        timeUpdated: int(row.time_updated) ?? 0,
-        data: parseData(row.data),
-      }];
-    });
-  });
+  return withDb(dbPath, (db) => readV2RowsFromDb(db, sessionId, limit));
 }
 
 /** The newest `limit` messages of one OpenCode 1.x session with their parts, oldest first. */
 export function readOpenCodeV1Messages(dbPath: string, sessionId: string, limit: number): OpenCodeV1Message[] | null {
-  return withDb(dbPath, (db) => {
-    const messages = (db.query(`SELECT id, time_created, time_updated, data FROM message
-      WHERE session_id = ? ORDER BY time_created DESC, id DESC LIMIT ?`).all(sessionId, limit) as Array<Record<string, unknown>>)
-      .reverse();
-    const partsQuery = db.query("SELECT id, time_created, time_updated, data FROM part WHERE message_id = ? ORDER BY id");
-    return messages.flatMap((row): OpenCodeV1Message[] => {
-      const id = text(row.id);
-      const data = parseData(row.data);
-      if (!id || !data) return [];
-      const parts = (partsQuery.all(id) as Array<Record<string, unknown>>).flatMap((part) => {
-        const partId = text(part.id);
-        const partData = parseData(part.data);
-        return partId && partData
-          ? [{ id: partId, timeCreated: int(part.time_created) ?? 0, timeUpdated: int(part.time_updated) ?? 0, data: partData }]
-          : [];
-      });
-      return [{ id, timeCreated: int(row.time_created) ?? 0, timeUpdated: int(row.time_updated) ?? 0, data, parts }];
-    });
-  });
+  return withDb(dbPath, (db) => readV1MessagesFromDb(db, sessionId, limit));
 }
 
 /** The WAL that a live writer appends to; it changes before the main file does. */

@@ -1783,7 +1783,11 @@ async function installWatcherForTest(input: {
 export const __testing = {
   redactTailEvent,
   resetDiscovery: () => { lastDiscovery = null; },
-  refreshDiscovery: (testSources: readonly TranscriptSource[]) => refreshDiscovery("hot", { pruneMissing: false }, testSources),
+  refreshDiscovery: (
+    testSources: readonly TranscriptSource[],
+    scope: TailDiscoveryScope = "hot",
+    options: { pruneMissing: boolean } = { pruneMissing: false },
+  ) => refreshDiscovery(scope, options, testSources),
   quietTailEventKey,
   resetQuietTailCoalescer: () => quietEventLastSeen.clear(),
   shouldCoalesceQuietTailEvent,
@@ -2157,7 +2161,7 @@ export async function readRecentTranscriptEvents(
   }
   const events: TailEvent[] = [];
   const seenEvents = new Set<string>();
-  const seenTranscriptPaths = new Set<string>();
+  const seenSessionKeys = new Set<string>();
 
   const transcriptReadLimit = Math.min(RECENT_TRANSCRIPT_MAX_FILES, Math.max(12, limit));
   const lineLimit = options?.perTranscriptLineLimit ?? RECENT_TRANSCRIPT_LINES_PER_FILE;
@@ -2166,20 +2170,20 @@ export async function readRecentTranscriptEvents(
     ? Math.max(1, options?.perTranscriptKindLimit ?? limit)
     : undefined;
   const sourceFilter = normalizedFilterSet(options?.sources);
-  const allowedPaths = options?.discovery?.transcripts
-    ? new Set(options.discovery.transcripts.map((transcript) => transcript.transcriptPath))
+  const allowedSessionKeys = options?.discovery?.transcripts
+    ? new Set(options.discovery.transcripts.map((transcript) => sessionRegistryKey(transcript)))
     : null;
   const activeWatchers = [...watchers.values()]
     .filter((watcher) => (
       (!sourceFilter || sourceFilter.has(watcher.source.name))
-      && (!allowedPaths || allowedPaths.has(watcher.transcriptPath))
+      && (!allowedSessionKeys || allowedSessionKeys.has(sessionRegistryKey(watcher.transcript)))
       && (options?.since === undefined || watcher.transcript.mtimeMs >= options.since)
     ))
     .sort((left, right) => right.transcript.mtimeMs - left.transcript.mtimeMs)
     .slice(0, transcriptReadLimit);
 
   for (const watcher of activeWatchers) {
-    seenTranscriptPaths.add(watcher.transcriptPath);
+    seenSessionKeys.add(sessionRegistryKey(watcher.transcript));
     await appendWatcherTranscriptEvents(events, seenEvents, watcher, {
       perTranscriptLineLimit: lineLimit,
       kinds,
@@ -2193,13 +2197,16 @@ export async function readRecentTranscriptEvents(
     const discoveryTranscripts = [...options.discovery.transcripts]
       .filter((transcript) => (
         (!sourceFilter || sourceFilter.has(transcript.source))
-        && !seenTranscriptPaths.has(transcript.transcriptPath)
+        && !seenSessionKeys.has(sessionRegistryKey(transcript))
         && (options.since === undefined || transcript.mtimeMs >= options.since)
       ))
       .sort((left, right) => right.mtimeMs - left.mtimeMs)
       .slice(0, Math.max(0, transcriptReadLimit - activeWatchers.length));
 
     for (const transcript of discoveryTranscripts) {
+      const sessionKey = sessionRegistryKey(transcript);
+      if (seenSessionKeys.has(sessionKey)) continue;
+      seenSessionKeys.add(sessionKey);
       const parsed = await parseTranscriptSessionEvents(
         transcript,
         options.discovery.processes,
@@ -2214,7 +2221,6 @@ export async function readRecentTranscriptEvents(
       for (const event of parsed) {
         rememberTranscriptEvent(events, seenEvents, event);
       }
-      seenTranscriptPaths.add(transcript.transcriptPath);
     }
   }
 
