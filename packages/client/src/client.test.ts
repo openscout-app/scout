@@ -693,4 +693,49 @@ describe("@openscout/client transport & six wire shapes", () => {
     expect(sentBodies[1]).toContain('"original"');
     expect(sentBodies[1]).not.toContain("mutated-after-send");
   });
+
+  test("sends x-openscout-spine: 1 on every HTTP and SSE request", async () => {
+    const seenHeaders: Array<{ url: string; method: string; spineHeader: string | null }> = [];
+    const client = createSpineClient({
+      baseUrl: "http://localhost",
+      fetch: async (url, init) => {
+        const headers = new Headers(init?.headers as HeadersInit | undefined);
+        seenHeaders.push({
+          url: String(url),
+          method: init?.method ?? "GET",
+          spineHeader: headers.get("x-openscout-spine"),
+        });
+        if (String(url).includes("/v1/changes/stream")) {
+          const stream = new ReadableStream({
+            start(controller) {
+              controller.enqueue(new TextEncoder().encode("id: ep:1\ndata: {\"seq\":1,\"collection\":\"messages\",\"id\":\"m1\"}\n\n"));
+              controller.close();
+            },
+          });
+          return new Response(stream, {
+            status: 200,
+            headers: { "content-type": "text/event-stream", "Scout-Seq": "1", "Scout-Store": "ep" },
+          });
+        }
+        return new Response(JSON.stringify({ items: [], nextCursor: null, hasMore: false, seq: 1, storeEpoch: "ep" }), {
+          status: 200,
+          headers: { "content-type": "application/json", "Scout-Seq": "1", "Scout-Store": "ep" },
+        });
+      },
+    });
+
+    await client.head();
+    await client.list("node");
+    await client.command({ operation: "actor.put", payload: { id: "a1" }, idem: "idem-hdr-1" });
+    const ac = new AbortController();
+    for await (const _ of client.streamChanges({ after: 0, signal: ac.signal })) {
+      ac.abort();
+      break;
+    }
+
+    expect(seenHeaders).toHaveLength(4);
+    for (const entry of seenHeaders) {
+      expect(entry.spineHeader).toBe("1");
+    }
+  });
 });

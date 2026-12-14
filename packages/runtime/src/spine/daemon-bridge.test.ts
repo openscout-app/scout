@@ -2013,4 +2013,144 @@ describe("Spine daemon bridge (OPENSCOUT_SPINE_MODE=off|shadow|primary)", () => 
       probe.close();
     }
   });
+
+  test("primary mode preserves legacy GET /v1/node and non-GET collection writes while routing Spine clients and mirroring live commits to SSE", async () => {
+    const dir = makeTempDir();
+    const journalPath = join(dir, "broker-journal.jsonl");
+    writeFileSync(
+      journalPath,
+      encodeJournalEntries([
+        {
+          kind: "node.upsert",
+          node: { id: "node_primary_live", meshId: "mesh_live", name: "Primary Node", advertiseScope: "local", registeredAt: 10 },
+        },
+        {
+          kind: "conversation.upsert",
+          conversation: {
+            id: "conv_live",
+            kind: "channel",
+            title: "Live Room",
+            visibility: "workspace",
+            shareMode: "local",
+            authorityNodeId: "node_primary_live",
+            participantIds: ["operator", "worker"],
+          },
+        },
+      ]),
+      "utf8",
+    );
+
+    const bridge = await createSpineDaemonBridge({
+      controlHome: dir,
+      journalPath,
+      nodeId: "node_primary_live",
+      mode: "primary",
+      endpointGcIntervalMs: 0,
+    });
+    expect(bridge).not.toBeNull();
+    openBridges.push(bridge!);
+    expect(bridge!.migration.status).toBe("complete");
+
+    const { baseUrl, fallbackHits } = await mountOnNodeHttp(bridge!);
+    const client = createSpineClient({ baseUrl });
+
+    // 1. Bare GET /v1/node falls through to legacy broker-http-router.ts (local NodeDefinition).
+    const bareNodeRes = await fetch(`${baseUrl}/v1/node`);
+    expect(bareNodeRes.status).toBe(200);
+    expect(await bareNodeRes.json()).toEqual({ legacy: true, pathname: "/v1/node" });
+    expect(fallbackHits).toContain("GET /v1/node");
+
+    // 2. Spine client GET /v1/node (x-openscout-spine: 1), GET /v1/node?limit=10, GET /v1/node/<id>,
+    //    and GET /spine/v1/node all route cleanly to Spine.
+    const spineList = await client.list<{ id: string }>("node");
+    expect(spineList.items.map((n) => n.id)).toEqual(["node_primary_live"]);
+
+    const queryNodeRes = await fetch(`${baseUrl}/v1/node?limit=10`);
+    expect(queryNodeRes.status).toBe(200);
+    const queryNodeJson = (await queryNodeRes.json()) as { collection: string; items: Array<{ id: string }> };
+    expect(queryNodeJson.collection).toBe("node");
+    expect(queryNodeJson.items.map((n) => n.id)).toEqual(["node_primary_live"]);
+
+    const pointNodeRes = await fetch(`${baseUrl}/v1/node/node_primary_live`);
+    expect(pointNodeRes.status).toBe(200);
+    const pointNodeJson = (await pointNodeRes.json()) as { collection: string; record: { id: string } };
+    expect(pointNodeJson.collection).toBe("node");
+    expect(pointNodeJson.record.id).toBe("node_primary_live");
+
+    const prefixedNodeRes = await fetch(`${baseUrl}/spine/v1/node`);
+    expect(prefixedNodeRes.status).toBe(200);
+    const prefixedNodeJson = (await prefixedNodeRes.json()) as { collection: string; items: Array<{ id: string }> };
+    expect(prefixedNodeJson.collection).toBe("node");
+    expect(prefixedNodeJson.items.map((n) => n.id)).toEqual(["node_primary_live"]);
+
+    // 3. Non-GET unprefixed collection writes (e.g. POST /v1/messages) fall through to legacy router.
+    const legacyPostRes = await fetch(`${baseUrl}/v1/messages`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ id: "msg_legacy_post" }),
+    });
+    expect(legacyPostRes.status).toBe(200);
+    expect(await legacyPostRes.json()).toEqual({ legacy: true, pathname: "/v1/messages" });
+    expect(fallbackHits).toContain("POST /v1/messages");
+
+    // 4. In primary mode, notifyCommitted() mirrors live legacy writes into spine.sqlite,
+    //    advances head().seq, preserves the complete checkpoint, and streams immediately over SSE!
+    const seqBefore = bridge!.kernel.reader.head().seq;
+    const checkpointBefore = bridge!.kernel.writer.getJournalSyncJson();
+
+    const ac = new AbortController();
+    const streamed: Array<{ collection: string; id: string; seq: number }> = [];
+    const streamTask = (async () => {
+      for await (const ev of client.streamChanges({ after: seqBefore, signal: ac.signal })) {
+        streamed.push({ collection: ev.collection, id: ev.id, seq: ev.seq });
+        if (streamed.length >= 2) {
+          ac.abort();
+          break;
+        }
+      }
+    })();
+
+    // Give SSE stream a brief tick to attach before committing live entries.
+    await new Promise((resolve) => setTimeout(resolve, 25));
+
+    bridge!.notifyCommitted([
+      {
+        kind: "message.record",
+        message: {
+          id: "msg_primary_live_1",
+          conversationId: "conv_live",
+          actorId: "operator",
+          originNodeId: "node_primary_live",
+          class: "agent",
+          body: "live mirrored in primary mode",
+          visibility: "workspace",
+          policy: "durable",
+          createdAt: 1_000,
+        },
+      },
+      {
+        kind: "flight.record",
+        flight: {
+          id: "flt_primary_live_1",
+          invocationId: "inv_primary_live_1",
+          requesterId: "operator",
+          targetAgentId: "worker",
+          state: "running",
+          summary: "active work",
+          startedAt: 1_001,
+        },
+      },
+    ]);
+
+    await streamTask;
+
+    expect(bridge!.kernel.reader.head().seq).toBeGreaterThan(seqBefore);
+    expect(bridge!.kernel.writer.getJournalSyncJson()).toBe(checkpointBefore);
+    expect(bridge!.kernel.reader.get("message", "msg_primary_live_1").record?.body).toBe("live mirrored in primary mode");
+    expect(bridge!.kernel.reader.get("flight", "flt_primary_live_1").record?.state).toBe("running");
+    expect(streamed.map((e) => `${e.collection}:${e.id}`)).toEqual([
+      "message:msg_primary_live_1",
+      "flight:flt_primary_live_1",
+    ]);
+  });
 });
