@@ -596,13 +596,14 @@ export class SpineShadowMirror implements BrokerCommittedEntryPublisher {
     for (let idx = 0; idx < entries.length; idx += 1) {
       validateBrokerJournalEntry(entries[idx]);
     }
+    const committedWatermark = this.reader.getShadowWatermark(options.idemPrefix) ?? 0;
     const lastCommittedIdx = this.findLastCommittedEntryIndex(entries, options.idemPrefix, options.startEntryIndex);
 
     for (let idx = 0; idx < entries.length; idx += 1) {
       const entry = entries[idx]!;
       const entryNum = options.startEntryIndex + idx;
       const entryKey = `${options.idemPrefix}:${entryNum}`;
-      if (idx <= lastCommittedIdx || child.seenSourceEntries.has(entryKey)) {
+      if (entryNum < committedWatermark || idx <= lastCommittedIdx || child.seenSourceEntries.has(entryKey)) {
         child.seenSourceEntries.add(entryKey);
         continue;
       }
@@ -635,7 +636,11 @@ export class SpineShadowMirror implements BrokerCommittedEntryPublisher {
   commitPretranslatedBatch(
     commands: readonly SpineCommand[],
     statsDelta: { mirroredEntries: number; ignoredEntries: number },
-    options?: { journalSyncJson?: string; beforeCommitInTx?: () => void },
+    options?: {
+      journalSyncJson?: string;
+      beforeCommitInTx?: () => void;
+      shadowWatermark?: { idemPrefix: string; committedEndExclusive: number };
+    },
   ): void {
     if (commands.length > 0) {
       const results = this.writer.commitBatch(commands, options);
@@ -644,7 +649,7 @@ export class SpineShadowMirror implements BrokerCommittedEntryPublisher {
           this.stats.lastSeq = res.seq;
         }
       }
-    } else if (options?.journalSyncJson !== undefined || options?.beforeCommitInTx) {
+    } else if (options?.journalSyncJson !== undefined || options?.beforeCommitInTx || options?.shadowWatermark) {
       this.writer.commitBatch([], options);
     }
 
@@ -779,21 +784,29 @@ export class SpineShadowMirror implements BrokerCommittedEntryPublisher {
     for (let idx = 0; idx < entries.length; idx += 1) {
       validateBrokerJournalEntry(entries[idx]);
     }
+    const committedWatermark = deterministicBase !== undefined
+      ? (this.reader.getShadowWatermark(prefix) ?? 0)
+      : 0;
     const lastCommittedIdx = deterministicBase !== undefined
       ? this.findLastCommittedEntryIndex(entries, prefix, deterministicBase)
       : -1;
 
     for (let idx = 0; idx < entries.length; idx += 1) {
       const entry = entries[idx]!;
-      const entryKey = deterministicBase !== undefined ? `${prefix}:${deterministicBase + idx}` : null;
-      if (idx <= lastCommittedIdx || (entryKey !== null && overlay.seenSourceEntries.has(entryKey))) {
+      const entryNum = deterministicBase !== undefined ? deterministicBase + idx : null;
+      const entryKey = entryNum !== null ? `${prefix}:${entryNum}` : null;
+      if (
+        (entryNum !== null && entryNum < committedWatermark)
+        || idx <= lastCommittedIdx
+        || (entryKey !== null && overlay.seenSourceEntries.has(entryKey))
+      ) {
         if (entryKey !== null) overlay.seenSourceEntries.add(entryKey);
         continue;
       }
       let subIndex = 0;
       const makeIdem = (kind: string, id: string): string => {
-        if (deterministicBase !== undefined) {
-          const key = `${prefix}:${deterministicBase + idx}:${subIndex}:${kind}:${id}`;
+        if (entryNum !== null) {
+          const key = `${prefix}:${entryNum}:${subIndex}:${kind}:${id}`;
           subIndex += 1;
           return key;
         }
@@ -809,20 +822,27 @@ export class SpineShadowMirror implements BrokerCommittedEntryPublisher {
       mirrored += 1;
     }
 
+    const nextEndExclusive = deterministicBase !== undefined ? deterministicBase + entries.length : null;
+    const shadowWatermark = nextEndExclusive !== null && nextEndExclusive > committedWatermark
+      ? { idemPrefix: prefix, committedEndExclusive: nextEndExclusive }
+      : undefined;
+
     if (commands.length > 0) {
       const results = this.writer.commitBatch(commands, {
         journalSyncJson: options?.journalSyncJson,
         beforeCommitInTx: options?.beforeCommitInTx,
+        shadowWatermark,
       });
       for (const res of results) {
         if (res.seq > this.stats.lastSeq) {
           this.stats.lastSeq = res.seq;
         }
       }
-    } else if (options?.journalSyncJson !== undefined || options?.beforeCommitInTx) {
+    } else if (options?.journalSyncJson !== undefined || options?.beforeCommitInTx || shadowWatermark) {
       this.writer.commitBatch([], {
-        journalSyncJson: options.journalSyncJson,
-        beforeCommitInTx: options.beforeCommitInTx,
+        journalSyncJson: options?.journalSyncJson,
+        beforeCommitInTx: options?.beforeCommitInTx,
+        shadowWatermark,
       });
     }
 

@@ -35,6 +35,8 @@ export const SPINE_JOURNAL_SYNC_READ_SQL =
   "SELECT journal_sync_json FROM store_meta WHERE singleton = 1";
 export const SPINE_JOURNAL_SYNC_WRITE_SQL =
   "UPDATE store_meta SET journal_sync_json = ?1 WHERE singleton = 1";
+export const SPINE_SHADOW_WATERMARK_REQUESTER = "spine-shadow-watermark";
+export const SPINE_SHADOW_WATERMARK_OP = "shadow.watermark";
 export const SPINE_HEAD_LOG_SQL = "SELECT seq FROM log WHERE seq >= 0 ORDER BY seq DESC LIMIT 1";
 
 export const SPINE_SCHEMA_DDL = `

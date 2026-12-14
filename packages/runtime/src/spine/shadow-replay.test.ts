@@ -859,6 +859,196 @@ describe("Spine Shadow Mirror & Real-History Replay CLI", () => {
     }
   });
 
+  test("per-idemPrefix durable shadow watermark guards earlier zero-command slice retries and rolls back atomically on tx failure", () => {
+    const agentA: BrokerJournalEntry = {
+      kind: "agent.upsert",
+      agent: {
+        id: "a",
+        kind: "agent",
+        definitionId: "def_a",
+        displayName: "Agent A",
+        agentClass: "general",
+        capabilities: ["chat"],
+        wakePolicy: "manual",
+        homeNodeId: "node_alpha",
+        authorityNodeId: "node_alpha",
+        advertiseScope: "local",
+      },
+    };
+    const deleteAgentA: BrokerJournalEntry = { kind: "agent.delete", agentId: "a" };
+    const conv = (participantIds: string[]): BrokerJournalEntry => ({
+      kind: "conversation.upsert",
+      conversation: {
+        id: "c",
+        kind: "direct",
+        title: "Watermark Room",
+        visibility: "private",
+        shareMode: "local",
+        authorityNodeId: "node_alpha",
+        participantIds,
+        createdAt: 1000,
+      },
+    });
+    const cursorA: BrokerJournalEntry = {
+      kind: "conversation.read_cursor.upsert",
+      cursor: {
+        conversationId: "c",
+        actorId: "a",
+        lastReadSeq: 7,
+        lastReadAt: 22,
+        lastReadMessageId: "m",
+        updatedAt: 22,
+      },
+    };
+    const statusUpdateD1: BrokerJournalEntry = {
+      kind: "delivery.status.update",
+      deliveryId: "d1",
+      status: "delivered",
+    };
+    const deliveryRecordD1: BrokerJournalEntry = {
+      kind: "deliveries.record",
+      deliveries: [{
+        id: "d1",
+        targetId: "a",
+        targetKind: "agent",
+        transport: "local_socket",
+        reason: "invocation",
+        policy: "durable",
+        status: "queued",
+      }],
+    };
+
+    // 1a. Split-slice retry: [D] (start 0) -> [A, C("a","b")] (start 1) -> retry [D] alone (start 0).
+    {
+      const dir = makeTempDir("scout-spine-r3-wm-d-split-");
+      const kernel = openSpineKernel({ dbPath: join(dir, "spine.sqlite"), nodeId: "node_alpha" });
+      try {
+        const mirror = kernel.createShadowMirror();
+        const legacy = createEmptyLegacyReplayState();
+        applyEntriesToLegacyState(legacy, [deleteAgentA, agentA, conv(["a", "b"])]);
+
+        mirror.mirrorEntries([deleteAgentA], { idemPrefix: "p1", startEntryIndex: 0 });
+        expect(kernel.reader.head().seq).toBe(0);
+        expect(kernel.reader.getShadowWatermark("p1")).toBe(1);
+
+        mirror.mirrorEntries([agentA, conv(["a", "b"])], { idemPrefix: "p1", startEntryIndex: 1 });
+        expect(kernel.reader.head().seq).toBe(4);
+        expect(kernel.reader.getShadowWatermark("p1")).toBe(3);
+
+        // Retry [D] alone at startEntryIndex 0 -> MUST NOT delete agent "a"!
+        mirror.mirrorEntries([deleteAgentA], { idemPrefix: "p1", startEntryIndex: 0 });
+        expect(kernel.reader.head().seq).toBe(4);
+        expect(kernel.reader.getShadowWatermark("p1")).toBe(3);
+        expect((kernel.reader.get("actor", "a").record?._legacyAgent as { id?: string } | undefined)?.id).toBe("a");
+        expect(verifyShadowEquivalence(legacy, kernel.reader).ok).toBe(true);
+      } finally {
+        kernel.close();
+      }
+    }
+
+    // 1b. Single-call then prefix retry: [D, A, C("a","b")] (start 0) -> retry [D] alone (start 0).
+    {
+      const dir = makeTempDir("scout-spine-r3-wm-d-prefix-");
+      const kernel = openSpineKernel({ dbPath: join(dir, "spine.sqlite"), nodeId: "node_alpha" });
+      try {
+        const mirror = kernel.createShadowMirror();
+        const legacy = createEmptyLegacyReplayState();
+        applyEntriesToLegacyState(legacy, [deleteAgentA, agentA, conv(["a", "b"])]);
+
+        mirror.mirrorEntries([deleteAgentA, agentA, conv(["a", "b"])], { idemPrefix: "p1b", startEntryIndex: 0 });
+        expect(kernel.reader.head().seq).toBe(4);
+        mirror.mirrorEntries([deleteAgentA], { idemPrefix: "p1b", startEntryIndex: 0 });
+        expect(kernel.reader.head().seq).toBe(4);
+        expect((kernel.reader.get("actor", "a").record?._legacyAgent as { id?: string } | undefined)?.id).toBe("a");
+        expect(verifyShadowEquivalence(legacy, kernel.reader).ok).toBe(true);
+      } finally {
+        kernel.close();
+      }
+    }
+
+    // 2. Non-member cursor slice retry: [C("b"), R("a")] (start 0) -> [C("a","b")] (start 2) -> retry [C("b"), R("a")] (start 0).
+    {
+      const dir = makeTempDir("scout-spine-r3-wm-r-");
+      const kernel = openSpineKernel({ dbPath: join(dir, "spine.sqlite"), nodeId: "node_alpha" });
+      try {
+        const mirror = kernel.createShadowMirror();
+        const legacy = createEmptyLegacyReplayState();
+        applyEntriesToLegacyState(legacy, [conv(["b"]), cursorA, conv(["a", "b"])]);
+
+        mirror.mirrorEntries([conv(["b"]), cursorA], { idemPrefix: "p2", startEntryIndex: 0 });
+        expect(kernel.reader.head().seq).toBe(2);
+        expect(kernel.reader.getShadowWatermark("p2")).toBe(2);
+
+        mirror.mirrorEntries([conv(["a", "b"])], { idemPrefix: "p2", startEntryIndex: 2 });
+        expect(kernel.reader.head().seq).toBe(4);
+        expect(kernel.reader.getShadowWatermark("p2")).toBe(3);
+
+        // Retry [C("b"), R("a")] alone -> MUST NOT apply stale R("a") onto newly added member "a"!
+        mirror.mirrorEntries([conv(["b"]), cursorA], { idemPrefix: "p2", startEntryIndex: 0 });
+        expect(kernel.reader.head().seq).toBe(4);
+        expect(kernel.reader.list("member", { conversationId: "c" }).items.map((m) => m.actorId)).toEqual(["a", "b"]);
+        expect(kernel.reader.get("member", memberCompositeId("c", "a")).record?.readSeq).toBe(0);
+        expect(verifyShadowEquivalence(legacy, kernel.reader, { purgedMemberCursors: legacy.purgedMemberCursors }).ok).toBe(true);
+      } finally {
+        kernel.close();
+      }
+    }
+
+    // 3. Delivery status update slice retry: [S] (start 0) -> [T] (start 1) -> retry [S] alone (start 0).
+    {
+      const dir = makeTempDir("scout-spine-r3-wm-s-");
+      const kernel = openSpineKernel({ dbPath: join(dir, "spine.sqlite"), nodeId: "node_alpha" });
+      try {
+        const mirror = kernel.createShadowMirror();
+        const legacy = createEmptyLegacyReplayState();
+        applyEntriesToLegacyState(legacy, [statusUpdateD1, deliveryRecordD1]);
+
+        mirror.mirrorEntries([statusUpdateD1], { idemPrefix: "p3", startEntryIndex: 0 });
+        expect(kernel.reader.head().seq).toBe(0);
+        expect(kernel.reader.getShadowWatermark("p3")).toBe(1);
+
+        mirror.mirrorEntries([deliveryRecordD1], { idemPrefix: "p3", startEntryIndex: 1 });
+        expect(kernel.reader.head().seq).toBe(1);
+        expect(kernel.reader.get("delivery", "d1").record?.status).toBe("queued");
+
+        // Retry [S] alone -> MUST NOT mutate newly created delivery "d1" to "delivered"!
+        mirror.mirrorEntries([statusUpdateD1], { idemPrefix: "p3", startEntryIndex: 0 });
+        expect(kernel.reader.head().seq).toBe(1);
+        expect(kernel.reader.get("delivery", "d1").record?.status).toBe("queued");
+        expect(verifyShadowEquivalence(legacy, kernel.reader).ok).toBe(true);
+      } finally {
+        kernel.close();
+      }
+    }
+
+    // 4. Atomic rollback: if beforeCommitInTx throws, the watermark rolls back cleanly in the same tx.
+    {
+      const dir = makeTempDir("scout-spine-r3-wm-rollback-");
+      const kernel = openSpineKernel({ dbPath: join(dir, "spine.sqlite"), nodeId: "node_alpha" });
+      try {
+        const mirror = kernel.createShadowMirror();
+        expect(() => {
+          mirror.mirrorEntries([deleteAgentA], {
+            idemPrefix: "p_rb",
+            startEntryIndex: 0,
+            beforeCommitInTx: () => {
+              throw new Error("simulated abort");
+            },
+          });
+        }).toThrow("simulated abort");
+
+        expect(kernel.reader.getShadowWatermark("p_rb")).toBeNull();
+        expect(kernel.reader.head().seq).toBe(0);
+
+        // Retrying after rollback commits cleanly and advances watermark to 1.
+        mirror.mirrorEntries([deleteAgentA], { idemPrefix: "p_rb", startEntryIndex: 0 });
+        expect(kernel.reader.getShadowWatermark("p_rb")).toBe(1);
+      } finally {
+        kernel.close();
+      }
+    }
+  });
+
   test("runSpineReplay replays framed journal + read-only legacy DB and produces passing scorecard", async () => {
     const dir = makeTempDir("scout-spine-replay-fixture-");
     const journalPath = join(dir, "legacy-journal.jsonl");

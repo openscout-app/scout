@@ -824,7 +824,10 @@ function reconcileJournalWithCheckpoint(options: {
       mirror.commitPretranslatedBatch(
         pendingCommands,
         { mirroredEntries: pendingMirroredEntries, ignoredEntries: pendingIgnoredEntries },
-        { journalSyncJson: nextJson },
+        {
+          journalSyncJson: nextJson,
+          shadowWatermark: { idemPrefix, committedEndExclusive: cursorEntryIndex },
+        },
       );
       pendingCommands = [];
       pendingOverlay = createSpineShadowBatchOverlay();

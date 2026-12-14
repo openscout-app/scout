@@ -12,6 +12,8 @@ import {
   readSpineHead,
   SPINE_JOURNAL_SYNC_READ_SQL,
   SPINE_JOURNAL_SYNC_WRITE_SQL,
+  SPINE_SHADOW_WATERMARK_OP,
+  SPINE_SHADOW_WATERMARK_REQUESTER,
 } from "./schema.js";
 import {
   memberCompositeId,
@@ -45,6 +47,8 @@ export const SPINE_INSERT_LOG_CMD_SQL = "INSERT INTO log (ts, coll, id, rev, op,
 export const SPINE_INSERT_LOG_GC_SQL = "INSERT INTO log (ts, coll, id, rev, op, idem) VALUES (?1, 'endpoint', ?2, ?3, 'del', NULL)";
 export const SPINE_INSERT_RECEIPT_SQL =
   "INSERT INTO request_receipt (requester_id, operation, request_id, payload_hash, seq, coll, record_id, rev, result_json, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)";
+export const SPINE_SHADOW_WATERMARK_WRITE_SQL =
+  "INSERT INTO request_receipt (requester_id, operation, request_id, payload_hash, seq, coll, record_id, rev, result_json, created_at) VALUES (?1, ?2, ?3, '', ?4, 'shadow_watermark', ?3, 1, NULL, ?5) ON CONFLICT(requester_id, operation, request_id) DO UPDATE SET seq = CASE WHEN excluded.seq > request_receipt.seq THEN excluded.seq ELSE request_receipt.seq END, created_at = excluded.created_at";
 export const SPINE_DELETE_NODE_SQL = "DELETE FROM node WHERE id = ?1";
 export const SPINE_DELETE_ACTOR_SQL = "DELETE FROM actor WHERE id = ?1";
 export const SPINE_DELETE_ENDPOINT_SQL = "DELETE FROM endpoint WHERE id = ?1";
@@ -161,6 +165,7 @@ export function buildSpineWriterAuditQueries(): SpineAuditQueryEntry[] {
     { name: "writer.insert_log_cmd", sql: SPINE_INSERT_LOG_CMD_SQL, params: [100, "node", "n1", 1, "put", '["a","node.put","k"]'] },
     { name: "writer.insert_log_gc", sql: SPINE_INSERT_LOG_GC_SQL, params: [100, "e1", 2] },
     { name: "writer.insert_receipt", sql: SPINE_INSERT_RECEIPT_SQL, params: ["anon", "node.put", "k", "h", 1, "node", "n1", 1, "{}", 100] },
+    { name: "writer.shadow_watermark_write", sql: SPINE_SHADOW_WATERMARK_WRITE_SQL, params: [SPINE_SHADOW_WATERMARK_REQUESTER, SPINE_SHADOW_WATERMARK_OP, "idem_probe", 1, 100] },
     { name: "writer.delete_node", sql: SPINE_DELETE_NODE_SQL, params: ["n1"] },
     { name: "writer.delete_actor", sql: SPINE_DELETE_ACTOR_SQL, params: ["a1"] },
     { name: "writer.delete_endpoint", sql: SPINE_DELETE_ENDPOINT_SQL, params: ["e1"] },
@@ -684,6 +689,23 @@ export class SpineWriter {
     this.db.query(SPINE_JOURNAL_SYNC_WRITE_SQL).run(nextJson);
   }
 
+  private writeShadowWatermarkInTx(watermark: { idemPrefix: string; committedEndExclusive: number }): void {
+    const key = watermark.idemPrefix.trim();
+    if (!key) {
+      throw new SpineError(400, "invalid_command", "shadowWatermark.idemPrefix must be a non-empty string.");
+    }
+    if (!Number.isSafeInteger(watermark.committedEndExclusive) || watermark.committedEndExclusive < 0) {
+      throw new SpineError(400, "invalid_command", "shadowWatermark.committedEndExclusive must be a non-negative integer.");
+    }
+    this.db.query(SPINE_SHADOW_WATERMARK_WRITE_SQL).run(
+      SPINE_SHADOW_WATERMARK_REQUESTER,
+      SPINE_SHADOW_WATERMARK_OP,
+      key,
+      watermark.committedEndExclusive,
+      Date.now(),
+    );
+  }
+
   subscribeHead(listener: SpineHeadListener): () => void {
     this.listeners.add(listener);
     return () => { this.listeners.delete(listener); };
@@ -695,15 +717,22 @@ export class SpineWriter {
 
   commitBatch(
     commands: readonly SpineCommand[],
-    options?: { journalSyncJson?: string; beforeCommitInTx?: () => void },
+    options?: {
+      journalSyncJson?: string;
+      beforeCommitInTx?: () => void;
+      shadowWatermark?: { idemPrefix: string; committedEndExclusive: number };
+    },
   ): SpineCommitResult[] {
     if (this.closed) throw new Error("SpineWriter is closed.");
     if (commands.length === 0) {
-      if (options?.journalSyncJson !== undefined || options?.beforeCommitInTx) {
+      if (options?.journalSyncJson !== undefined || options?.beforeCommitInTx || options?.shadowWatermark) {
         this.inImmediateTx(() => {
           options.beforeCommitInTx?.();
           if (options.journalSyncJson !== undefined) {
             this.writeJournalSyncJsonInTx(options.journalSyncJson);
+          }
+          if (options.shadowWatermark) {
+            this.writeShadowWatermarkInTx(options.shadowWatermark);
           }
         });
       }
@@ -742,6 +771,9 @@ export class SpineWriter {
         options?.beforeCommitInTx?.();
         if (options?.journalSyncJson !== undefined) {
           this.writeJournalSyncJsonInTx(options.journalSyncJson);
+        }
+        if (options?.shadowWatermark) {
+          this.writeShadowWatermarkInTx(options.shadowWatermark);
         }
       });
     } catch (error) {
