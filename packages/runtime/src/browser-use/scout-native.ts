@@ -300,6 +300,22 @@ function isStrictSevenBitAscii(buf: Buffer, start: number, count: number): boole
   return true;
 }
 
+function isValidUtf16Be(buf: Buffer, start: number, charCount: number): boolean {
+  const end = start + charCount * 2;
+  for (let i = start; i < end; i += 2) {
+    const unit = buf.readUInt16BE(i);
+    if (unit >= 0xd800 && unit <= 0xdbff) {
+      if (i + 2 >= end) return false;
+      const next = buf.readUInt16BE(i + 2);
+      if (next < 0xdc00 || next > 0xdfff) return false;
+      i += 2;
+    } else if (unit >= 0xdc00 && unit <= 0xdfff) {
+      return false;
+    }
+  }
+  return true;
+}
+
 /**
  * Pure zero-dependency Apple `bplist00` binary plist reader for root-level
  * `CFBundleIdentifier`. Validates exact magic bytes, exact trailer adjacency,
@@ -369,6 +385,7 @@ export function parseBinaryPlistBundleId(buf: Buffer): string | null {
     }
     const byteLen = header.count * 2;
     if (header.dataStart + byteLen > offsetTableOffset) return null;
+    if (!isValidUtf16Be(buf, header.dataStart, header.count)) return null;
     let out = "";
     for (let i = 0; i < byteLen; i += 2) {
       out += String.fromCharCode(buf.readUInt16BE(header.dataStart + i));
@@ -419,7 +436,11 @@ export function parseBinaryPlistBundleId(buf: Buffer): string | null {
       );
     } else if (hi === 0x6) {
       const header = readCountAndStart(pos);
-      ok = Boolean(header && header.dataStart + header.count * 2 <= offsetTableOffset);
+      ok = Boolean(
+        header
+        && header.dataStart + header.count * 2 <= offsetTableOffset
+        && isValidUtf16Be(buf, header.dataStart, header.count),
+      );
     } else if (hi === 0x8) {
       const byteLen = lo + 1;
       ok = pos + 1 + byteLen <= offsetTableOffset;
@@ -500,7 +521,14 @@ function decodeXmlEntities(text: string): string | null {
     if (ent === "quot") return '"';
     if (ent === "apos") return "'";
     const codePoint = ent.startsWith("#x") ? Number.parseInt(ent.slice(2), 16) : Number.parseInt(ent.slice(1), 10);
-    if (!Number.isInteger(codePoint) || codePoint <= 0 || codePoint > 0x10ffff) {
+    const isValidXmlChar =
+      codePoint === 0x9
+      || codePoint === 0xa
+      || codePoint === 0xd
+      || (codePoint >= 0x20 && codePoint <= 0xd7ff)
+      || (codePoint >= 0xe000 && codePoint <= 0xfffd)
+      || (codePoint >= 0x10000 && codePoint <= 0x10ffff);
+    if (!Number.isInteger(codePoint) || !isValidXmlChar) {
       valid = false;
       return "";
     }
@@ -547,6 +575,14 @@ export function parseXmlPlistBundleId(buf: Buffer): string | null {
     if (text.startsWith("<?xml", pos)) {
       const end = text.indexOf("?>", pos + 5);
       if (end < 0) return false;
+      const decl = text.slice(pos, end + 2);
+      if (
+        !/^<\?xml\s+version\s*=\s*(?:"1\.0"|'1\.0')(?:\s+encoding\s*=\s*(?:"[A-Za-z][A-Za-z0-9._-]*"|'[A-Za-z][A-Za-z0-9._-]*'))?(?:\s+standalone\s*=\s*(?:"(?:yes|no)"|'(?:yes|no)'))?\s*\?>$/.test(
+          decl,
+        )
+      ) {
+        return false;
+      }
       pos = end + 2;
       if (!skipWsAndComments()) return false;
     }
@@ -572,8 +608,9 @@ export function parseXmlPlistBundleId(buf: Buffer): string | null {
     const inside = text.slice(pos + 1, gt);
     if (inside.includes("<")) return null;
     const selfClosing = inside.endsWith("/");
-    const trimmed = (selfClosing ? inside.slice(0, -1) : inside).trim();
-    const match = trimmed.match(/^([A-Za-z][A-Za-z0-9_-]*)(?:\s+([\s\S]*))?$/);
+    // Do NOT trim leading whitespace: XML forbids whitespace immediately after '<' (e.g. '< dict>')
+    const body = selfClosing ? inside.slice(0, -1) : inside;
+    const match = body.match(/^([A-Za-z][A-Za-z0-9_-]*)(?:\s+([\s\S]*))?$/);
     if (!match) return null;
     const name = match[1]!;
     const attrs = match[2]?.trim() ?? "";
@@ -619,8 +656,9 @@ export function parseXmlPlistBundleId(buf: Buffer): string | null {
     if (!text.startsWith("</", pos)) return false;
     const gt = text.indexOf(">", pos + 2);
     if (gt < 0) return false;
-    const name = text.slice(pos + 2, gt).trim();
-    if (name !== expectedName) return false;
+    const body = text.slice(pos + 2, gt);
+    const match = body.match(/^([A-Za-z][A-Za-z0-9_-]*)\s*$/);
+    if (!match || match[1] !== expectedName) return false;
     pos = gt + 1;
     return true;
   };
@@ -693,7 +731,12 @@ export function parseXmlPlistBundleId(buf: Buffer): string | null {
       }
       case "integer": {
         const value = readLeafText("integer", tag.selfClosing);
-        if (value === null || !/^\s*[+-]?(?:0x[0-9a-fA-F]+|[0-9]+)\s*$/.test(value)) return null;
+        if (value === null) return null;
+        const intMatch = value.match(/^\s*([+-])?(0x[0-9a-fA-F]+|[0-9]+)\s*$/);
+        if (!intMatch) return null;
+        let parsedInt = BigInt(intMatch[2]!);
+        if (intMatch[1] === "-") parsedInt = -parsedInt;
+        if (parsedInt < -9223372036854775808n || parsedInt > 9223372036854775807n) return null;
         return { kind: "other" };
       }
       case "real": {

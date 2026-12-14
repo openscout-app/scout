@@ -2249,4 +2249,83 @@ describe("two-mode normal-Chrome profile architecture & macOS com.google.Chrome 
     ]);
     expect(parseBinaryPlistBundleId(withInvalidBundleId)).toBeNull();
   });
+
+  test("Round 7 B6.1 & B6.2: rejects leading-space tags, malformed XML declarations, XML surrogate char refs, >int64 integers, and unpaired bplist00 UTF-16BE surrogates", () => {
+    // B6.1a: whitespace immediately after '<' (< dict>, < plist>)
+    expect(
+      parseXmlPlistBundleId(
+        Buffer.from('<?xml version="1.0"?><plist version="1.0">< dict><key>CFBundleIdentifier</key><string>org.chromium.Chromium</string></dict></plist>'),
+      ),
+    ).toBeNull();
+    expect(
+      parseXmlPlistBundleId(
+        Buffer.from('<?xml version="1.0"?>< plist version="1.0"><dict><key>CFBundleIdentifier</key><string>org.chromium.Chromium</string></dict></plist>'),
+      ),
+    ).toBeNull();
+
+    // B6.1b: malformed XML declaration (<?xml broken=?>)
+    expect(
+      parseXmlPlistBundleId(
+        Buffer.from('<?xml broken=?><plist version="1.0"><dict><key>CFBundleIdentifier</key><string>org.chromium.Chromium</string></dict></plist>'),
+      ),
+    ).toBeNull();
+
+    // B6.1c: surrogate code point in numeric XML character reference (&#xD800;)
+    expect(
+      parseXmlPlistBundleId(
+        Buffer.from('<?xml version="1.0"?><plist version="1.0"><dict><key>CFBundleIdentifier</key><string>org.chromium.Chromium</string><key>Bad</key><string>&#xD800;</string></dict></plist>'),
+      ),
+    ).toBeNull();
+
+    // B6.1d: <integer> overflowing signed 64-bit integer range
+    expect(
+      parseXmlPlistBundleId(
+        Buffer.from('<?xml version="1.0"?><plist version="1.0"><dict><key>CFBundleIdentifier</key><string>org.chromium.Chromium</string><key>Big</key><integer>999999999999999999999999999999999</integer></dict></plist>'),
+      ),
+    ).toBeNull();
+    // Valid signed 64-bit bounds still pass
+    expect(
+      parseXmlPlistBundleId(
+        Buffer.from('<?xml version="1.0"?><plist version="1.0"><dict><key>CFBundleIdentifier</key><string>org.chromium.Chromium</string><key>Min</key><integer>-9223372036854775808</integer><key>Max</key><integer>9223372036854775807</integer></dict></plist>'),
+      ),
+    ).toBe("org.chromium.Chromium");
+
+    // B6.2: UTF-16BE surrogate pair validation on reachable 0x6* strings
+    function buildBplistWithUtf16Sibling(utf16Object: Buffer): Buffer {
+      const encodeAscii = (raw: Buffer): Buffer =>
+        raw.length < 15
+          ? Buffer.concat([Buffer.from([0x50 | raw.length]), raw])
+          : Buffer.concat([Buffer.from([0x5f, 0x10, raw.length]), raw]);
+      const objects = [
+        Buffer.from([0xd2, 1, 3, 2, 4]),
+        encodeAscii(Buffer.from("CFBundleIdentifier", "ascii")),
+        encodeAscii(Buffer.from("org.chromium.Chromium", "ascii")),
+        encodeAscii(Buffer.from("Note", "ascii")),
+        utf16Object,
+      ];
+      const header = Buffer.from("bplist00", "ascii");
+      const offsets: number[] = [];
+      let cursor = header.length;
+      for (const obj of objects) {
+        offsets.push(cursor);
+        cursor += obj.length;
+      }
+      const offsetTableOffset = cursor;
+      const offsetTable = Buffer.from(offsets);
+      const trailer = Buffer.alloc(32);
+      trailer[6] = 1;
+      trailer[7] = 1;
+      trailer.writeBigUInt64BE(BigInt(objects.length), 8);
+      trailer.writeBigUInt64BE(0n, 16);
+      trailer.writeBigUInt64BE(BigInt(offsetTableOffset), 24);
+      return Buffer.concat([header, ...objects, offsetTable, trailer]);
+    }
+
+    // Unpaired high surrogate (61 D8 00) -> rejected
+    expect(parseBinaryPlistBundleId(buildBplistWithUtf16Sibling(Buffer.from([0x61, 0xd8, 0x00])))).toBeNull();
+    // Unpaired low surrogate (61 DC 00) -> rejected
+    expect(parseBinaryPlistBundleId(buildBplistWithUtf16Sibling(Buffer.from([0x61, 0xdc, 0x00])))).toBeNull();
+    // Valid surrogate pair (62 D8 00 DC 00) -> accepted
+    expect(parseBinaryPlistBundleId(buildBplistWithUtf16Sibling(Buffer.from([0x62, 0xd8, 0x00, 0xdc, 0x00])))).toBe("org.chromium.Chromium");
+  });
 });
