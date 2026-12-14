@@ -10,11 +10,21 @@ import type {
 } from "@openscout/protocol";
 import { validateScoutSessionHandleForWrite } from "@openscout/protocol";
 
-import type { ManagedLocalSessionTransport } from "./broker-managed-session-helpers.js";
 import { isStaleLocalEndpoint } from "./broker-endpoint-selection.js";
 import { isAntigravityFolderTrusted } from "./antigravity-folder-trust.js";
 import { antigravityVersionSupportsTmux, readAntigravityVersion } from "./antigravity-cli.js";
 import { isClaudeFolderTrusted } from "./claude-folder-trust.js";
+import {
+  DEFAULT_CARDLESS_SESSION_HARNESS,
+  foregroundNativeSurfaceForHarness,
+  harnessSupportsForegroundPlacement,
+  isCardlessSessionSpawnTransport,
+  resolveCardlessHarnessTrustFallback,
+  selectCardlessTransportOverride,
+  transportUsesThreadId,
+  type CardlessSessionSpawnTransport,
+  type CardlessSessionTransport,
+} from "./harness-adapter/runtime-descriptors.js";
 import { findHarnessEntry, resolveHarnessSessionDefaults } from "./harness-catalog.js";
 import type { RuntimeRegistrySnapshot } from "./registry.js";
 import { expandHomePath } from "./tool-resolution.js";
@@ -32,17 +42,7 @@ import { expandHomePath } from "./tool-resolution.js";
 
 export const CARDLESS_SESSION_SOURCE = "scout-cardless-session";
 
-export type CardlessSessionSpawnTransport =
-  | "claude_stream_json"
-  | "codex_app_server"
-  | "grok_acp"
-  | "kimi_acp"
-  | "cursor_acp"
-  | "opencode_acp"
-  | "pi_rpc"
-  | "antigravity_acp"
-  | "devin_acp"
-  | "tmux";
+export type { CardlessSessionSpawnTransport };
 
 /**
  * Harness/transport policy for broker-created sessions that have no agent card.
@@ -70,40 +70,28 @@ export function resolveCardlessSessionSpawnTarget(
     antigravityVersion?: () => string | null;
   } = {},
 ): { harness: AgentHarness; transport: CardlessSessionSpawnTransport } {
-  const antigravity = findHarnessEntry(requestedHarness ?? "claude")?.harness === "antigravity";
-  const override = antigravity ? options.antigravityTransport : options.claudeTransport;
-  const defaults = resolveHarnessSessionDefaults(requestedHarness ?? "claude", {
+  const targetHarness = requestedHarness ?? DEFAULT_CARDLESS_SESSION_HARNESS;
+  const resolvedHarness = findHarnessEntry(targetHarness)?.harness;
+  const override = selectCardlessTransportOverride(resolvedHarness, options);
+  const defaults = resolveHarnessSessionDefaults(targetHarness, {
     transportOverride: override,
   });
   if (defaults && isCardlessSessionSpawnTransport(defaults.transport)) {
-    const overridden = Boolean(override?.trim());
-    if (
-      antigravity
-      && defaults.transport === "tmux"
-      && !overridden
-      && options.cwd
-      && defaults.fallbackTransports.includes("antigravity_acp")
-      && (
-        !(options.isAntigravityFolderTrusted ?? isAntigravityFolderTrusted)(options.cwd)
-        || !antigravityVersionSupportsTmux((options.antigravityVersion ?? (() => readAntigravityVersion()))())
-      )
-    ) {
-      return { harness: "antigravity", transport: "antigravity_acp" };
-    }
-    if (
-      defaults.harness === "claude"
-      && defaults.transport === "tmux"
-      && !overridden
-      && options.cwd
-      && defaults.fallbackTransports.includes("claude_stream_json")
-      && !(options.isClaudeFolderTrusted ?? isClaudeFolderTrusted)(options.cwd)
-    ) {
-      return { harness: "claude", transport: "claude_stream_json" };
-    }
-    return {
-      harness: defaults.harness as AgentHarness,
-      transport: defaults.transport,
-    };
+    return resolveCardlessHarnessTrustFallback(
+      {
+        harness: defaults.harness,
+        transport: defaults.transport,
+        fallbackTransports: defaults.fallbackTransports,
+      },
+      {
+        overridden: Boolean(override?.trim()),
+        cwd: options.cwd,
+        isClaudeFolderTrusted: options.isClaudeFolderTrusted ?? isClaudeFolderTrusted,
+        isAntigravityFolderTrusted: options.isAntigravityFolderTrusted ?? isAntigravityFolderTrusted,
+        antigravityVersion: options.antigravityVersion ?? (() => readAntigravityVersion()),
+        antigravityVersionSupportsTmux,
+      },
+    );
   }
   throw new Error(
     `cannot auto-spawn a session for harness "${requestedHarness}"; `
@@ -112,26 +100,13 @@ export function resolveCardlessSessionSpawnTarget(
   );
 }
 
-function isCardlessSessionSpawnTransport(value: string): value is CardlessSessionSpawnTransport {
-  return value === "claude_stream_json"
-    || value === "codex_app_server"
-    || value === "grok_acp"
-    || value === "kimi_acp"
-    || value === "cursor_acp"
-    || value === "opencode_acp"
-    || value === "pi_rpc"
-    || value === "antigravity_acp"
-    || value === "devin_acp"
-    || value === "tmux";
-}
-
 export interface CardlessSessionInput {
   workspaceOwnership?: AgentWorktreeOwnership;
   /** Scout's broker-local session marker. Provider ids are attached later. */
   sessionId: string;
   /** Human-addressable handle for this session actor. */
   handle?: string;
-  transport: ManagedLocalSessionTransport | "pi_rpc" | "pairing_bridge" | "grok_acp" | "kimi_acp" | "cursor_acp" | "opencode_acp" | "antigravity_acp" | "devin_acp" | "tmux";
+  transport: CardlessSessionTransport;
   harness: AgentHarness;
   cwd: string;
   projectRoot?: string;
@@ -161,7 +136,7 @@ export function resolveSessionPlacement(
   requested: SessionPlacement | undefined,
 ): SessionPlacement {
   const placement = requested ?? "background";
-  if ((placement === "foreground" || placement === "attached") && harness !== "codex") {
+  if ((placement === "foreground" || placement === "attached") && !harnessSupportsForegroundPlacement(harness)) {
     throw new Error(
       `session_placement_unsupported: ${harness} supports background placement only; Codex supports foreground and attached`,
     );
@@ -271,6 +246,7 @@ export function buildCardlessSessionEndpoint(input: CardlessSessionInput): Agent
     : undefined);
   const flatDispatch = input.flatDispatch === true;
   const placement = resolveSessionPlacement(input.harness, input.placement);
+  const foregroundNativeSurface = foregroundNativeSurfaceForHarness(input.harness);
   return {
     id: `endpoint.${input.sessionId}.${input.nodeId}.${input.transport}`,
     agentId: input.sessionId,
@@ -286,8 +262,8 @@ export function buildCardlessSessionEndpoint(input: CardlessSessionInput): Agent
       sessionBacked: true,
       cardless: true,
       placement,
-      ...(placement === "foreground" && input.harness === "codex" ? {
-        nativeSurface: "codex_app",
+      ...(placement === "foreground" && foregroundNativeSurface ? {
+        nativeSurface: foregroundNativeSurface,
         configurationScope: "operator_inherited",
       } : placement === "attached" ? {
         // Scout connects to a Codex app-server someone else launched; its
@@ -307,7 +283,7 @@ export function buildCardlessSessionEndpoint(input: CardlessSessionInput): Agent
       ...(!externalSessionId ? { pendingExternalSessionAt: startedAt } : {}),
       ...(externalSessionId ? {
         externalSessionId,
-        ...(input.transport === "codex_app_server" ? { threadId: externalSessionId } : {}),
+        ...(transportUsesThreadId(input.transport) ? { threadId: externalSessionId } : {}),
       } : {}),
       ...(nativeSessionId ? { nativeSessionId } : {}),
       ...(input.pairingSessionId?.trim() ? {

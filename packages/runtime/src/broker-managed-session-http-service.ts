@@ -12,6 +12,11 @@ import {
 import type { RuntimeSnapshot } from "./scout-dispatcher.js";
 import type { ManagedLocalSessionTransport } from "./broker-managed-session-helpers.js";
 import type { BrokerManagedSessionService } from "./broker-managed-session-service.js";
+import {
+  DEFAULT_ATTACH_LOCAL_SESSION_TRANSPORT,
+  isManagedLocalSessionTransport,
+  transportUsesThreadId,
+} from "./harness-adapter/runtime-descriptors.js";
 import type { RexStartInput } from "./rex-terminal.js";
 import type { LiveTerminalSession } from "./live-terminal-session.js";
 
@@ -117,7 +122,7 @@ export class BrokerManagedSessionHttpService {
   ): Promise<{ ok: true; agentId: string; selector: string | null; endpointId: string; sessionId: string }> => {
     const result = await this.deps.attachManagedLocalSession({
       externalSessionId: String(input.externalSessionId ?? ""),
-      transport: input.transport ?? "codex_app_server",
+      transport: input.transport ?? DEFAULT_ATTACH_LOCAL_SESSION_TRANSPORT,
       cwd: String(input.cwd ?? this.deps.processCwd()),
       projectRoot: input.projectRoot,
       agentId: input.agentId,
@@ -137,13 +142,13 @@ export class BrokerManagedSessionHttpService {
       : Object.values(snapshot.endpoints).find((candidate) => (
         candidate.agentId === input.agentId?.trim()
         && candidate.nodeId === this.deps.nodeId
-        && (candidate.transport === "codex_app_server" || candidate.transport === "claude_stream_json" || candidate.transport === "antigravity_acp")
+        && isManagedLocalSessionTransport(candidate.transport)
         && candidate.state !== "offline"
       ));
     if (!endpoint) {
       throw new Error("local session endpoint not found");
     }
-    if (endpoint.transport !== "codex_app_server" && endpoint.transport !== "claude_stream_json" && endpoint.transport !== "antigravity_acp") {
+    if (!isManagedLocalSessionTransport(endpoint.transport)) {
       throw new Error(`endpoint ${endpoint.id} does not use a local session transport`);
     }
 
@@ -156,7 +161,7 @@ export class BrokerManagedSessionHttpService {
         ...clearEndpointFailureMetadata(endpoint.metadata),
         ...(externalSessionId ? {
           externalSessionId,
-          threadId: endpoint.transport === "codex_app_server" ? externalSessionId : endpoint.metadata?.threadId,
+          threadId: transportUsesThreadId(endpoint.transport) ? externalSessionId : endpoint.metadata?.threadId,
         } : {}),
       },
     };

@@ -2,6 +2,7 @@ import {
   invokeAcpAgent,
   type AcpAgentInvocationResult,
 } from "./acp-agent-invocation.js";
+import { DEVIN_ACP_DESCRIPTOR } from "./harness-adapter/runtime-descriptors.js";
 
 export interface DevinAcpInvocationOptions {
   sessionId: string;
@@ -25,8 +26,8 @@ export async function invokeDevinAcpAgent(
 ): Promise<DevinAcpInvocationResult> {
   return await invokeAcpAgent({
     ...options,
-    adapterType: "devin-acp",
-    label: "Devin ACP",
+    adapterType: DEVIN_ACP_DESCRIPTOR.adapterType,
+    label: DEVIN_ACP_DESCRIPTOR.label,
     adapterOptions: {
       // Interactive, matching Kimi and Grok ACP: each session/request_permission
       // routes through Scout's permission supervisor instead of auto-approving.

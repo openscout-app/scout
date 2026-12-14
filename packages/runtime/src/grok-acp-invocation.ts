@@ -2,6 +2,7 @@ import {
   invokeAcpAgent,
   type AcpAgentInvocationResult,
 } from "./acp-agent-invocation.js";
+import { GROK_ACP_DESCRIPTOR } from "./harness-adapter/runtime-descriptors.js";
 
 export interface GrokAcpInvocationOptions {
   sessionId: string;
@@ -25,8 +26,8 @@ export async function invokeGrokAcpAgent(
 ): Promise<GrokAcpInvocationResult> {
   return await invokeAcpAgent({
     ...options,
-    adapterType: "grok-acp",
-    label: "Grok ACP",
+    adapterType: GROK_ACP_DESCRIPTOR.adapterType,
+    label: GROK_ACP_DESCRIPTOR.label,
     // Interactive. A session/request_permission is raised to the operator and
     // answered with the ACP result.
   });

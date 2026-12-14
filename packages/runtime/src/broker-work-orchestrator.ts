@@ -28,21 +28,11 @@ import {
 } from "@openscout/protocol";
 
 import type { BrokerWorkSweepService } from "./broker-work-sweeps.js";
+import { PROFILE_DEFAULT_HARNESS } from "./harness-adapter/coding-agent-descriptors.js";
 import type { DesignSweepParams } from "./vercel-board/design-sweep.js";
 import type { WorkRunStore, WorkRunRecord, WorkRunState } from "./work-evidence.js";
 
 const WORK_PLAN_LIFECYCLE_PREFIX = "scout.work.";
-const PROFILE_DEFAULT_HARNESS: Record<string, string> = {
-  opus: "claude",
-  fable: "claude",
-  kimi: "kimi",
-  grok: "grok",
-  carbon: "antigravity",
-  neon: "antigravity",
-  antigravity: "antigravity",
-  opencode: "opencode",
-  oc: "opencode",
-};
 
 const gitWorktreeTimeoutMs = 30_000;
 
