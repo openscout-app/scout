@@ -141,7 +141,10 @@ describe("control-plane managed migrations", () => {
     expect(fullChainLedger.every((row) => reconciledHashes.has(row.hash))).toBe(true);
     expect(
       db.query("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'context_blocks'").get(),
-    ).toEqual({ name: "context_blocks" });
+    ).toBeNull();
+    expect(
+      db.query("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'context_packs'").get(),
+    ).toBeNull();
     expect(
       db.query("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'route_alias_bindings'").get(),
     ).toEqual({ name: "route_alias_bindings" });
