@@ -309,6 +309,13 @@ function eventIdentity(record: Record<string, unknown>, lineOffset: number): str
   return `${type}:${typeof stable === "string" ? stable : `${String(record.time ?? "na")}:${lineOffset}`}`;
 }
 
+/** Kimi `turn.ended` reasons: completed, cancelled, failed. */
+function turnEndSummary(reason: unknown): string {
+  if (reason === "cancelled") return "turn cancelled";
+  if (reason === "failed") return "turn failed";
+  return "turn complete";
+}
+
 function summarizeKimiRecord(
   record: Record<string, unknown>,
   ctx: TailContext,
@@ -324,6 +331,12 @@ function summarizeKimiRecord(
   }
   if (type === "turn.cancel") {
     return { kind: "system", summary: "turn cancelled" };
+  }
+  // `turn.ended` closes every turn, cancelled ones included. The
+  // `prompt.completed` that may follow it is not mapped: it is absent on
+  // cancelled and steered prompts and would only repeat the end.
+  if (type === "turn.ended") {
+    return { kind: "system", summary: turnEndSummary(record.reason) };
   }
   if (type === "permission.record_approval_result") {
     const result = recordValue(record.result);

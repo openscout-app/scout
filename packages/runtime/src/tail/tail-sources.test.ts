@@ -16,7 +16,7 @@ import { KimiSource } from "./kimi-source.js";
 import { OpenCodeSource } from "./opencode-source.js";
 import { PiSource } from "./pi-source.js";
 import { __testing as tail } from "./service.js";
-import type { DiscoveredProcess, DiscoveredTranscript, TailContext } from "./types.js";
+import { parsedEventsToArray, type DiscoveredProcess, type DiscoveredTranscript, type TailContext } from "./types.js";
 
 const originalClaudeRoot = process.env.OPENSCOUT_TAIL_CLAUDE_PROJECTS_ROOT;
 const originalCodexRoot = process.env.OPENSCOUT_TAIL_CODEX_SESSIONS_ROOT;
@@ -576,6 +576,50 @@ describe("tail transcript sources", () => {
     ]);
   });
 
+  test("ends Kimi turns from turn.ended and ignores the prompt.completed that follows", () => {
+    const transcript: DiscoveredTranscript = {
+      source: "kimi",
+      transcriptPath: "/tmp/kimi/session_1/agents/main/wire.jsonl",
+      sessionId: "session_1",
+      cwd: "/Users/guest/dev/openscout",
+      project: "openscout",
+      harness: "unattributed",
+      mtimeMs: Date.now(),
+      size: 100,
+    };
+    const T = Date.parse("2026-04-27T15:00:00.000Z");
+    const records = [
+      { type: "turn.prompt", agentId: "main", turnId: 0, promptId: "p1", input: [{ type: "text", text: "Say hi." }], time: T + 1_000 },
+      { type: "step.begin", agentId: "main", turnId: 0, time: T + 1_100 },
+      { type: "step.end", agentId: "main", turnId: 0, time: T + 1_900 },
+      { type: "turn.ended", agentId: "main", turnId: 0, reason: "completed", durationMs: 1_000, time: T + 2_000 },
+      { type: "prompt.completed", agentId: "main", promptId: "p1", reason: "completed", time: T + 2_010 },
+      { type: "turn.prompt", agentId: "main", turnId: 1, promptId: "p2", input: [{ type: "text", text: "Again." }], time: T + 3_000 },
+      { type: "turn.ended", agentId: "main", turnId: 1, reason: "cancelled", durationMs: 500, time: T + 3_500 },
+      { type: "turn.prompt", agentId: "main", turnId: 2, promptId: "p3", input: [{ type: "text", text: "Once more." }], time: T + 4_000 },
+      { type: "turn.ended", agentId: "main", turnId: 2, reason: "failed", durationMs: 500, time: T + 4_500 },
+      { type: "prompt.completed", agentId: "main", promptId: "p3", reason: "failed", time: T + 4_510 },
+    ];
+    const events = records.map((record, index) => KimiSource.parseLine(
+      JSON.stringify(record),
+      { ...makeContext("kimi", transcript), lineOffset: index },
+    ));
+    expect(events.map((event) => event && [event.kind, event.summary])).toEqual([
+      ["user", "Say hi."],
+      null,
+      null,
+      ["system", "turn complete"],
+      null,
+      ["user", "Again."],
+      ["system", "turn cancelled"],
+      ["user", "Once more."],
+      ["system", "turn failed"],
+      null,
+    ]);
+    expect(events[3]!.ts).toBe(T + 2_000);
+    expect(new Set(events.filter(Boolean).map((event) => event!.id)).size).toBe(6);
+  });
+
   test("discovers and parses Codex rollout files without process discovery", () => {
     const sessionDir = join(process.env.OPENSCOUT_TAIL_CODEX_SESSIONS_ROOT!, "2026", "04", "27");
     mkdirSync(sessionDir, { recursive: true });
@@ -892,13 +936,50 @@ describe("tail transcript sources", () => {
     const transcript = GrokSource.discoverTranscripts([]).find((entry) => entry.sessionId === sessionId);
     expect(transcript).toBeDefined();
     const ctx = makeContext("grok", transcript!);
-    const events = lines.map((line, lineOffset) => GrokSource.parseLine(line, { ...ctx, lineOffset }));
+    const events = lines.flatMap((line, lineOffset) => parsedEventsToArray(GrokSource.parseLine(line, { ...ctx, lineOffset })));
 
-    expect(events.map((event) => [event?.kind, event?.summary])).toEqual([
+    expect(events.map((event) => [event.kind, event.summary])).toEqual([
       ["system", "turn 0 · grok-4.7"],
       ["user", "Reply with exactly: ok"],
       ["assistant", "ok"],
+      ["system", "turn complete"],
     ]);
+    const [reply, ended] = events.slice(2);
+    expect(ended!.id).not.toBe(reply!.id);
+    expect(ended!.ts).toBe(reply!.ts);
+  });
+
+  test("ends Grok turns with a turn-complete event for each outcome", () => {
+    const transcript: DiscoveredTranscript = {
+      source: "grok",
+      transcriptPath: "/tmp/grok-turn-end/session-1/events.jsonl",
+      sessionId: "session-1",
+      cwd: "/Users/guest/dev/openscout",
+      project: "openscout",
+      harness: "unattributed",
+      mtimeMs: Date.now(),
+      size: 100,
+    };
+    const lines = [
+      { ts: "2026-04-27T15:00:01.000Z", type: "turn_started", session_id: "session-1", turn_number: 0, model_id: "grok-4.7" },
+      { ts: "2026-04-27T15:00:02.000Z", type: "turn_ended", outcome: "completed" },
+      { ts: "2026-04-27T15:00:03.000Z", type: "turn_started", session_id: "session-1", turn_number: 1, model_id: "grok-4.7" },
+      { ts: "2026-04-27T15:00:04.000Z", type: "turn_ended", outcome: "cancelled", cancellation_category: "mid_turn_abort" },
+      { ts: "2026-04-27T15:00:05.000Z", type: "turn_started", session_id: "session-1", turn_number: 2, model_id: "grok-4.7" },
+      { ts: "2026-04-27T15:00:06.000Z", type: "turn_ended", outcome: "error" },
+    ].map((line) => JSON.stringify(line));
+    const ctx = makeContext("grok", transcript);
+    const events = lines.flatMap((line, lineOffset) => parsedEventsToArray(GrokSource.parseLine(line, { ...ctx, lineOffset })));
+
+    expect(events.map((event) => [event.kind, event.summary])).toEqual([
+      ["system", "turn 0 · grok-4.7"],
+      ["system", "turn complete"],
+      ["system", "turn 1 · grok-4.7"],
+      ["system", "turn cancelled"],
+      ["system", "turn 2 · grok-4.7"],
+      ["system", "turn failed"],
+    ]);
+    expect(events[1]!.ts).toBe(Date.parse("2026-04-27T15:00:02.000Z"));
   });
 
   test("enriches Grok shell tool events with commands from updates.jsonl", () => {
