@@ -259,7 +259,6 @@ type ParsedMigrationCheckpoint = {
   sourceEntryIndex: number;
   baselineSeq: number | null;
   migratedSpineKeys: string[];
-  migratedAuxKeys: string[];
 };
 
 function parseStringArray(value: unknown): string[] {
@@ -290,7 +289,6 @@ function parseMigrationCheckpoint(raw: string | null): ParsedMigrationCheckpoint
       sourceEntryIndex,
       baselineSeq,
       migratedSpineKeys: parseStringArray(parsed.migratedSpineKeys),
-      migratedAuxKeys: parseStringArray(parsed.migratedAuxKeys),
     };
   } catch {
     return null;
@@ -407,7 +405,6 @@ function filterCoreEntryOverExistingSpine(
     case "actor.delete": {
       const key = `actor:${entry.actorId}`;
       if (migratedSpineKeys.has(key)) {
-        migratedSpineKeys.delete(key);
         return entry;
       }
       return kernel.reader.get("actor", entry.actorId).record !== null ? null : entry;
@@ -415,7 +412,6 @@ function filterCoreEntryOverExistingSpine(
     case "agent.endpoint.delete": {
       const key = `endpoint:${entry.endpointId}`;
       if (migratedSpineKeys.has(key)) {
-        migratedSpineKeys.delete(key);
         return entry;
       }
       return kernel.reader.get("endpoint", entry.endpointId).record !== null ? null : entry;
@@ -580,7 +576,6 @@ export function migrateLegacyJournalOnce(input: {
       ? existingCheckpoint.sourceEntryIndex
       : 0;
   const migratedSpineKeys = new Set<string>(isResumingSameGen ? existingCheckpoint.migratedSpineKeys : []);
-  const migratedAuxKeys = new Set<string>(isResumingSameGen ? existingCheckpoint.migratedAuxKeys : []);
   const emptySha = createHash("sha256").digest("hex");
 
   let linesRead = 0;
@@ -604,7 +599,6 @@ export function migrateLegacyJournalOnce(input: {
       generationId,
       baselineSeq,
       migratedSpineKeys: [...migratedSpineKeys],
-      migratedAuxKeys: [...migratedAuxKeys],
       fullBlocks: existingCheckpoint?.raw.fullBlocks ?? 0,
       fullBlocksChainSha256: existingCheckpoint?.raw.fullBlocksChainSha256 ?? emptySha,
       tailSha256: existingCheckpoint?.raw.tailSha256 ?? emptySha,
@@ -618,8 +612,9 @@ export function migrateLegacyJournalOnce(input: {
     });
 
   const flushBatch = (): void => {
-    // 1. Apply pending aux entries first so any missing auxStore or SQLite failure
-    //    aborts before advancing Spine state or the persisted source-entry checkpoint.
+    // 1. Apply pending aux entries first; ownership is persisted atomically inside
+    //    control-plane.sqlite in the same transaction so there is zero crash window
+    //    between aux commits and Spine checkpoint updates.
     if (pendingAux.length > 0) {
       if (!auxStore) {
         throw new Error(
@@ -629,9 +624,10 @@ export function migrateLegacyJournalOnce(input: {
       const auxBatch = pendingAux;
       pendingAux = [];
       auxStore.enableAuxMode();
+      auxStore.ensureLegacyMigrationAuxOwnershipTable();
       auxStore.runReplayTransaction(() => {
         for (const entry of auxBatch) {
-          if (auxStore.applyMigratedAuxEntry(entry, migratedAuxKeys)) {
+          if (auxStore.applyMigratedAuxEntry(entry, generationId)) {
             auxEntriesApplied += 1;
           }
         }
@@ -751,7 +747,6 @@ export function migrateLegacyJournalOnce(input: {
     generationId,
     baselineSeq,
     migratedSpineKeys: [],
-    migratedAuxKeys: [],
     fullBlocks: existingCheckpoint?.raw.fullBlocks ?? 0,
     fullBlocksChainSha256: existingCheckpoint?.raw.fullBlocksChainSha256 ?? emptySha,
     tailSha256: existingCheckpoint?.raw.tailSha256 ?? emptySha,
@@ -764,6 +759,7 @@ export function migrateLegacyJournalOnce(input: {
     updatedAt: Date.now(),
   });
   kernel.writer.commitBatch([], { journalSyncJson: completeCheckpoint });
+  auxStore?.clearLegacyMigrationAuxOwnership(generationId);
 
   const renamedTo = renameMigratedJournal(journalPath);
   const durationMs = Math.round((performance.now() - startedAt) * 100) / 100;

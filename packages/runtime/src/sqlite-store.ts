@@ -1610,15 +1610,57 @@ export class SQLiteControlPlaneStore {
   }
 
   /**
+   * Ensure the internal generation-scoped ownership table exists so aux
+   * migration records ownership atomically inside the same SQLite transaction
+   * as every migrated aux write (zero crash window between aux and Spine).
+   */
+  ensureLegacyMigrationAuxOwnershipTable(): void {
+    if (this.closed) return;
+    this.db.exec(
+      `CREATE TABLE IF NOT EXISTS _legacy_migration_aux_ownership (
+        generation_id TEXT NOT NULL,
+        aux_key TEXT NOT NULL,
+        PRIMARY KEY (generation_id, aux_key)
+      );`,
+    );
+  }
+
+  clearLegacyMigrationAuxOwnership(generationId: string): void {
+    if (this.closed) return;
+    this.ensureLegacyMigrationAuxOwnershipTable();
+    this.db.query("DELETE FROM _legacy_migration_aux_ownership WHERE generation_id = ?1").run(generationId);
+  }
+
+  /**
    * Apply a legacy journal aux entry during one-shot migration without ever
    * downgrading newer or terminal live rows that preexisted before this migration
-   * run, while allowing ordered subsequent journal updates to rows created during
-   * the current migration run.
-   * Returns true if a write occurred, false if skipped because live state was newer/protected.
+   * generation, while allowing ordered subsequent journal updates to rows owned
+   * by this generation (persisted atomically in `_legacy_migration_aux_ownership`
+   * within the same SQLite transaction).
    */
-  applyMigratedAuxEntry(entry: BrokerJournalEntry, migratedKeys: Set<string> = new Set()): boolean {
+  applyMigratedAuxEntry(entry: BrokerJournalEntry, generationId?: string): boolean {
     const TERMINAL_DISPATCH_STATES = new Set(["completed", "failed", "cancelled", "abandoned"]);
     const TERMINAL_ACTION_STATES = new Set(["completed", "failed", "cancelled"]);
+
+    const isOwned = (auxKey: string): boolean => {
+      if (!generationId) return false;
+      return Boolean(
+        queryGet<{ ok: number }, [string, string]>(
+          this.db,
+          "SELECT 1 AS ok FROM _legacy_migration_aux_ownership WHERE generation_id = ?1 AND aux_key = ?2",
+          generationId,
+          auxKey,
+        ),
+      );
+    };
+
+    const markOwned = (auxKey: string): void => {
+      if (!generationId) return;
+      this.db.query(
+        "INSERT OR IGNORE INTO _legacy_migration_aux_ownership (generation_id, aux_key) VALUES (?1, ?2)",
+      ).run(generationId, auxKey);
+    };
+
     switch (entry.kind) {
       case "binding.upsert": {
         const key = `binding:${entry.binding.id}`;
@@ -1627,9 +1669,9 @@ export class SQLiteControlPlaneStore {
           "SELECT id FROM bindings WHERE id = ?1",
           entry.binding.id,
         );
-        if (existing && !migratedKeys.has(key)) return false;
+        if (existing && !isOwned(key)) return false;
         this.upsertBinding(entry.binding);
-        migratedKeys.add(key);
+        if (!existing) markOwned(key);
         return true;
       }
       case "collaboration.record": {
@@ -1640,12 +1682,12 @@ export class SQLiteControlPlaneStore {
           entry.record.id,
         );
         if (existing) {
-          const isMigratedInRun = migratedKeys.has(key);
-          if (!isMigratedInRun && existing.updated_at >= entry.record.updatedAt) return false;
-          if (isMigratedInRun && existing.updated_at > entry.record.updatedAt) return false;
+          const owned = isOwned(key);
+          if (!owned && existing.updated_at >= entry.record.updatedAt) return false;
+          if (owned && existing.updated_at > entry.record.updatedAt) return false;
         }
         this.recordCollaborationRecord(entry.record);
-        migratedKeys.add(key);
+        if (!existing) markOwned(key);
         return true;
       }
       case "collaboration.event.record": {
@@ -1655,9 +1697,9 @@ export class SQLiteControlPlaneStore {
           "SELECT id FROM collaboration_events WHERE id = ?1",
           entry.event.id,
         );
-        if (existing && !migratedKeys.has(key)) return false;
+        if (existing && !isOwned(key)) return false;
         this.recordCollaborationEvent(entry.event);
-        migratedKeys.add(key);
+        if (!existing) markOwned(key);
         return true;
       }
       case "delivery.attempt.record": {
@@ -1667,9 +1709,9 @@ export class SQLiteControlPlaneStore {
           "SELECT id FROM delivery_attempts WHERE id = ?1",
           entry.attempt.id,
         );
-        if (existing && !migratedKeys.has(key)) return false;
+        if (existing && !isOwned(key)) return false;
         this.recordDeliveryAttempt(entry.attempt);
-        migratedKeys.add(key);
+        if (!existing) markOwned(key);
         return true;
       }
       case "durable.action.record": {
@@ -1680,15 +1722,15 @@ export class SQLiteControlPlaneStore {
           entry.action.id,
         );
         if (existing) {
-          const isMigratedInRun = migratedKeys.has(key);
+          const owned = isOwned(key);
           if (TERMINAL_ACTION_STATES.has(existing.state) && !TERMINAL_ACTION_STATES.has(entry.action.state)) {
             return false;
           }
-          if (!isMigratedInRun && existing.updated_at >= entry.action.updatedAt) return false;
-          if (isMigratedInRun && existing.updated_at > entry.action.updatedAt) return false;
+          if (!owned && existing.updated_at >= entry.action.updatedAt) return false;
+          if (owned && existing.updated_at > entry.action.updatedAt) return false;
         }
         this.recordDurableAction(entry.action);
-        migratedKeys.add(key);
+        if (!existing) markOwned(key);
         return true;
       }
       case "durable.action.heartbeat": {
@@ -1705,11 +1747,11 @@ export class SQLiteControlPlaneStore {
         const incomingExpiresAt = entry.input.heartbeatAt + entry.input.leaseMs;
         if (TERMINAL_ACTION_STATES.has(existing.state)) return false;
         if (existing.lease_generation > entry.input.generation) return false;
-        const isMigratedInRun = migratedKeys.has(key);
+        const owned = isOwned(key);
         if (existing.updated_at > entry.input.heartbeatAt) return false;
-        if (!isMigratedInRun && existing.updated_at === entry.input.heartbeatAt) return false;
+        if (!owned && existing.updated_at === entry.input.heartbeatAt) return false;
         if (existing.lease_expires_at !== null && existing.lease_expires_at > incomingExpiresAt) return false;
-        if (!isMigratedInRun && existing.lease_expires_at !== null && existing.lease_expires_at >= incomingExpiresAt) return false;
+        if (!owned && existing.lease_expires_at !== null && existing.lease_expires_at >= incomingExpiresAt) return false;
         return this.heartbeatDurableAction(entry.input) !== null;
       }
       case "durable.attempt.record": {
@@ -1719,9 +1761,9 @@ export class SQLiteControlPlaneStore {
           "SELECT id FROM durable_attempts WHERE id = ?1",
           entry.attempt.id,
         );
-        if (existing && !migratedKeys.has(key)) return false;
+        if (existing && !isOwned(key)) return false;
         this.recordDurableAttempt(entry.attempt);
-        migratedKeys.add(key);
+        if (!existing) markOwned(key);
         return true;
       }
       case "durable.checkpoint.record": {
@@ -1732,9 +1774,9 @@ export class SQLiteControlPlaneStore {
           entry.checkpoint.actionId,
           entry.checkpoint.name,
         );
-        if (existing && !migratedKeys.has(key)) return false;
+        if (existing && !isOwned(key)) return false;
         this.commitDurableCheckpoint(entry.checkpoint);
-        migratedKeys.add(key);
+        if (!existing) markOwned(key);
         return true;
       }
       case "durable.signal.record": {
@@ -1745,9 +1787,9 @@ export class SQLiteControlPlaneStore {
           entry.signal.actionId,
           entry.signal.name,
         );
-        if (existing && !migratedKeys.has(key)) return false;
+        if (existing && !isOwned(key)) return false;
         this.emitDurableSignal(entry.signal);
-        migratedKeys.add(key);
+        if (!existing) markOwned(key);
         return true;
       }
       case "invocation.dispatch_job.record": {
@@ -1759,15 +1801,15 @@ export class SQLiteControlPlaneStore {
         );
         const incomingUpdatedAt = entry.job.updatedAt ?? entry.job.createdAt ?? 0;
         if (existing) {
-          const isMigratedInRun = migratedKeys.has(key);
+          const owned = isOwned(key);
           if (TERMINAL_DISPATCH_STATES.has(existing.status) && !TERMINAL_DISPATCH_STATES.has(entry.job.state)) {
             return false;
           }
-          if (!isMigratedInRun && existing.updated_at >= incomingUpdatedAt) return false;
-          if (isMigratedInRun && existing.updated_at > incomingUpdatedAt) return false;
+          if (!owned && existing.updated_at >= incomingUpdatedAt) return false;
+          if (owned && existing.updated_at > incomingUpdatedAt) return false;
         }
         this.upsertInvocationDispatchJob(entry.job);
-        migratedKeys.add(key);
+        if (!existing) markOwned(key);
         return true;
       }
       case "scout.dispatch.record": {
@@ -1777,9 +1819,9 @@ export class SQLiteControlPlaneStore {
           "SELECT id FROM scout_dispatches WHERE id = ?1",
           entry.dispatch.id,
         );
-        if (existing && !migratedKeys.has(key)) return false;
+        if (existing && !isOwned(key)) return false;
         this.recordScoutDispatch(entry.dispatch);
-        migratedKeys.add(key);
+        if (!existing) markOwned(key);
         return true;
       }
       default:

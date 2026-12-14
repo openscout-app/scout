@@ -1321,37 +1321,33 @@ describe("Spine daemon bridge (unconditional primary + one-shot migration)", () 
     expect(bridge.kernel.reader.get("delivery", "del_live_done").record?.status).toBe("completed");
   });
 
-  test("Round 3 F2: durable migratedAuxKeys across crash/resume updates migrated bindings while protecting preexisting live ones", async () => {
-    const dir = makeTempDir("scout-spine-r3-f2-");
+  test("Round 3 F2 & Round 4 F2: atomic generation-scoped aux ownership survives crash between aux commit and Spine checkpoint", async () => {
+    const dir = makeTempDir("scout-spine-r4-f2-");
     const journalPath = join(dir, "broker-journal.jsonl");
     const auxStore = new SQLiteControlPlaneStore(join(dir, "control-plane.sqlite"), { auxOnly: true });
-    const bridge = await createSpineDaemonBridge({ controlHome: dir, nodeId: "node_r3f2", auxStore, endpointGcIntervalMs: 0 });
+    const bridge = await createSpineDaemonBridge({ controlHome: dir, nodeId: "node_r4f2", auxStore, endpointGcIntervalMs: 0 });
     openBridges.push(bridge);
 
     try {
-      // Preexisting live binding + binding already inserted before simulated crash.
+      // Preexisting live binding P present before migration starts.
       auxStore.upsertBinding({ id: "bind_live", conversationId: "c1", platform: "slack", mode: "bridge", externalChannelId: "live-chan" });
-      auxStore.upsertBinding({ id: "bind_resume", conversationId: "c1", platform: "slack", mode: "bridge", externalChannelId: "v1" });
 
-      // Simulated in_progress checkpoint after entry 0 persisted migratedAuxKeys.
-      bridge.kernel.writer.commitBatch([], {
-        journalSyncJson: JSON.stringify({
-          version: 2,
-          status: "in_progress",
-          auxMigrated: false,
-          generationId: "gen-aux-resume",
-          baselineSeq: 0,
-          sourceEntryIndex: 1,
-          entryIndex: 0,
-          migratedSpineKeys: [],
-          migratedAuxKeys: ["binding:bind_resume"],
-        }),
+      // Simulate a crash AFTER control-plane.sqlite committed binding A (v1) + ownership
+      // in the same SQLite transaction, BEFORE spine.sqlite wrote any journal_sync_json!
+      auxStore.enableAuxMode();
+      auxStore.ensureLegacyMigrationAuxOwnershipTable();
+      auxStore.runReplayTransaction(() => {
+        auxStore.applyMigratedAuxEntry(
+          { kind: "binding.upsert", binding: { id: "bind_resume", conversationId: "c1", platform: "slack", mode: "bridge", externalChannelId: "v1" } },
+          "gen-aux-crash",
+        );
       });
+      expect(bridge.kernel.writer.getJournalSyncJson()).toBeNull();
 
       writeFileSync(
         journalPath,
         [
-          `${JSON.stringify({ kind: "journal.generation.v1", generationId: "gen-aux-resume", createdAt: 900 })}\n`,
+          `${JSON.stringify({ kind: "journal.generation.v1", generationId: "gen-aux-crash", createdAt: 900 })}\n`,
           encodeLegacyEntries([
             { kind: "binding.upsert", binding: { id: "bind_resume", conversationId: "c1", platform: "slack", mode: "bridge", externalChannelId: "v1" } },
             { kind: "binding.upsert", binding: { id: "bind_resume", conversationId: "c1", platform: "slack", mode: "bridge", externalChannelId: "v2" } },
@@ -1478,5 +1474,60 @@ describe("Spine daemon bridge (unconditional primary + one-shot migration)", () 
 
     const top5 = store.listMessages({ limit: 5 });
     expect(top5.map((m) => m.id)).toEqual(["msg_reg_1", "msg_reg_2", "msg_reg_3", "msg_reg_4", "msg_hi_ooo"]);
+  });
+
+  test("Round 4 F1: monotonic migratedSpineKeys lets a migrated endpoint be deleted and recreated in the same subsequent batch", async () => {
+    const dir = makeTempDir("scout-spine-r4-f1-");
+    const journalPath = join(dir, "broker-journal.jsonl");
+    const bridge = await createSpineDaemonBridge({ controlHome: dir, nodeId: "node_r4f1", endpointGcIntervalMs: 0 });
+    openBridges.push(bridge);
+
+    // Preexisting live state (`baselineSeq > 0`).
+    bridge.kernel.writer.commitBatch([
+      { op: "actor.put", idem: "live-actor", record: { id: "agent_live", kind: "agent", displayName: "Live", updatedAt: 5000 } },
+    ]);
+
+    const entries: BrokerJournalEntry[] = [
+      {
+        kind: "agent.endpoint.upsert",
+        endpoint: {
+          id: "ep_recreate",
+          agentId: "agent_live",
+          nodeId: "node_r4f1",
+          harness: "native",
+          transport: "local_socket",
+          state: "idle",
+          address: "addr-v1",
+          metadata: { leaseUntil: 9_000 },
+        },
+      },
+    ];
+    // Push >256 entries so delete + recreate land together in batch 2!
+    for (let i = 0; i < 260; i += 1) {
+      entries.push({ kind: "actor.upsert", actor: { id: `pad_ep_${i}`, kind: "person", displayName: `Pad ${i}`, createdAt: 1000 + i } });
+    }
+    entries.push(
+      { kind: "agent.endpoint.delete", endpointId: "ep_recreate" },
+      {
+        kind: "agent.endpoint.upsert",
+        endpoint: {
+          id: "ep_recreate",
+          agentId: "agent_live",
+          nodeId: "node_r4f1",
+          harness: "native",
+          transport: "local_socket",
+          state: "active",
+          address: "addr-v2-recreated",
+          metadata: { leaseUntil: 1_000 },
+        },
+      },
+    );
+    writeFileSync(journalPath, encodeLegacyEntries(entries), "utf8");
+
+    const report = migrateLegacyJournalOnce({ kernel: bridge.kernel, journalPath });
+    expect(report.migrated).toBe(true);
+    const ep = bridge.kernel.reader.get("endpoint", "ep_recreate").record;
+    expect(ep?.state).toBe("active");
+    expect(ep?.address).toBe("addr-v2-recreated");
   });
 });
