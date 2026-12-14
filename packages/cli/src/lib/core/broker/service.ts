@@ -2013,7 +2013,7 @@ export async function readScoutBrokerNode(
 ): Promise<ScoutBrokerNodeRecord | null> {
   try {
     const node = await brokerReadJson<ScoutBrokerNodeRecord>(baseUrl, scoutBrokerPaths.v1.node, options.signal);
-    return node?.id ? node : null;
+    return typeof node?.id === "string" && node.id.trim().length > 0 ? node : null;
   } catch {
     return null;
   }

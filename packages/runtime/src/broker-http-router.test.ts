@@ -794,8 +794,9 @@ describe("createBrokerHttpRouter", () => {
     }
     expect(warnings).toEqual([]);
 
-    // Bare /v1/snapshot remains 200 (backwards compatible) and warns once within the throttle window.
-    const bare1 = await requestRouter(harness, "GET", "/v1/snapshot");
+    // Bare /v1/snapshot remains 200 (backwards compatible), warns once within the
+    // throttle window, and whitelists only { scope, since, full } in warning metadata.
+    const bare1 = await requestRouter(harness, "GET", "/v1/snapshot?secret=do-not-log");
     const bare2 = await requestRouter(harness, "GET", "/v1/snapshot");
     expect(bare1.response.status).toBe(200);
     expect(bare2.response.status).toBe(200);
@@ -804,19 +805,36 @@ describe("createBrokerHttpRouter", () => {
       event: "broker.snapshot.unbounded",
       reason: "bare_snapshot",
       path: "/v1/snapshot",
+      query: { scope: null, since: null, full: null },
       scope: null,
     });
+    expect(JSON.stringify(warnings[0])).not.toContain("do-not-log");
 
     // Unwindowed scope=conversations remains 200 and emits its own warning.
-    const conv = await requestRouter(harness, "GET", "/v1/snapshot?scope=conversations");
+    const conv = await requestRouter(harness, "GET", "/v1/snapshot?scope=conversations&token=omit-me");
     expect(conv.response.status).toBe(200);
     expect(warnings).toHaveLength(2);
     expect(warnings[1]).toMatchObject({
       event: "broker.snapshot.unbounded",
       reason: "unwindowed_conversations",
-      path: "/v1/snapshot?scope=conversations",
+      path: "/v1/snapshot",
+      query: { scope: "conversations", since: null, full: null },
       scope: "conversations",
     });
+    expect(JSON.stringify(warnings[1])).not.toContain("omit-me");
+
+    // A throwing warning callback must never break /v1/snapshot responses.
+    const throwingHarness = createHarness({
+      onUnboundedSnapshotWarning: () => {
+        throw new Error("telemetry sink boom");
+      },
+      brokerService: {
+        ...createHarness().deps.brokerService,
+        readSnapshot: async () => ({ nodes: {} }) as never,
+      },
+    });
+    const safeRes = await requestRouter(throwingHarness, "GET", "/v1/snapshot");
+    expect(safeRes.response.status).toBe(200);
 
     // Verify suppressed count is reported once the throttle interval elapses.
     const fastWarnings: UnboundedSnapshotWarningEvent[] = [];

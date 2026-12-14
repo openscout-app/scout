@@ -393,7 +393,7 @@ export async function withLiveBrokerInternalUrl(env: NodeJS.ProcessEnv): Promise
   }
 
   const node = await readScoutBrokerNode().catch(() => null);
-  const brokerUrl = node?.brokerUrl?.trim();
+  const brokerUrl = typeof node?.brokerUrl === "string" ? node.brokerUrl.trim() : "";
   if (!brokerUrl) {
     return env;
   }

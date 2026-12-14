@@ -272,6 +272,11 @@ export type UnboundedSnapshotWarningEvent = {
   event: "broker.snapshot.unbounded";
   reason: "bare_snapshot" | "unwindowed_conversations";
   path: string;
+  query: {
+    scope: string | null;
+    since: string | null;
+    full: string | null;
+  };
   scope: string | null;
   userAgent: string | null;
   transport: string;
@@ -788,6 +793,11 @@ export function createBrokerHttpRouter(
   const warnUnboundedSnapshot = (input: {
     reason: "bare_snapshot" | "unwindowed_conversations";
     path: string;
+    query: {
+      scope: string | null;
+      since: string | null;
+      full: string | null;
+    };
     scope: string | null;
     userAgent: string | null;
     transport: string;
@@ -810,6 +820,7 @@ export function createBrokerHttpRouter(
       event: "broker.snapshot.unbounded",
       reason: input.reason,
       path: input.path,
+      query: input.query,
       scope: input.scope,
       userAgent: input.userAgent,
       transport: input.transport,
@@ -819,7 +830,11 @@ export function createBrokerHttpRouter(
         : "pass ?since=<ms> with scope=conversations",
     };
     if (deps.onUnboundedSnapshotWarning) {
-      deps.onUnboundedSnapshotWarning(event);
+      try {
+        deps.onUnboundedSnapshotWarning(event);
+      } catch {
+        /* ignore */
+      }
       return;
     }
     try {
@@ -3133,10 +3148,16 @@ export function createBrokerHttpRouter(
       if (reason) {
         const rawUserAgent = request.headers?.["user-agent"];
         const userAgent = (Array.isArray(rawUserAgent) ? rawUserAgent[0] : rawUserAgent)?.trim().slice(0, 120) || null;
+        const normalizedScope = requestedScope?.trim().slice(0, 64) || null;
         warnUnboundedSnapshot({
           reason,
-          path: url.pathname + url.search,
-          scope: requestedScope?.trim() || null,
+          path: url.pathname,
+          query: {
+            scope: normalizedScope,
+            since: url.searchParams.get("since")?.trim().slice(0, 64) || null,
+            full: url.searchParams.get("full")?.trim().slice(0, 32) || null,
+          },
+          scope: normalizedScope,
           userAgent,
           transport: request.transportContext?.transport ?? "unknown",
         });

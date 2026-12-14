@@ -82,15 +82,19 @@ async function readOpenPermissionRecords(
   }
 }
 
-function defaultLoadBroker(): Promise<RuntimeBroker | null> {
-  return loadScoutBrokerContext(undefined, {
+function defaultLoadBroker(options: { baseUrl?: string; force?: boolean } = {}): Promise<RuntimeBroker | null> {
+  return loadScoutBrokerContext(options.baseUrl, {
     scope: "conversations",
+    force: options.force,
     signal: AbortSignal.timeout(READ_TIMEOUT_MS),
   });
 }
 
-async function readBroker(deps: RuntimePermissionDeps): Promise<RuntimeBroker | null> {
-  return (deps.loadBroker ?? defaultLoadBroker)().catch(() => null);
+async function readBroker(
+  deps: RuntimePermissionDeps,
+  options: { baseUrl?: string; force?: boolean } = {},
+): Promise<RuntimeBroker | null> {
+  return (deps.loadBroker ?? (() => defaultLoadBroker(options)))().catch(() => null);
 }
 
 type OpenPermission = {
@@ -261,25 +265,94 @@ function permissionInboxItem(snapshot: ScoutBrokerSnapshot, permission: OpenPerm
   };
 }
 
+const EMPTY_SNAPSHOT = {
+  collaborationRecords: {},
+  agents: {},
+  actors: {},
+  endpoints: {},
+  invocations: {},
+} as unknown as ScoutBrokerSnapshot;
+
+function snapshotMatchesOpenPermissions(
+  snapshot: ScoutBrokerSnapshot,
+  fastPermissions: readonly OpenPermission[],
+  exhaustive: boolean,
+): boolean {
+  if (!exhaustive) return false;
+  const cachedById = new Map<string, OpenPermission>();
+  for (const record of Object.values(snapshot.collaborationRecords ?? {})) {
+    const parsed = openPermission(record);
+    if (parsed) cachedById.set(parsed.record.id, parsed);
+  }
+  if (cachedById.size !== fastPermissions.length) return false;
+  for (const fresh of fastPermissions) {
+    const cached = cachedById.get(fresh.record.id);
+    if (!cached || cached.version !== fresh.version) return false;
+    if (fresh.invocationId && !snapshot.invocations?.[fresh.invocationId]) return false;
+  }
+  return true;
+}
+
 /**
  * One item per open permission request. Best-effort: an unreachable runtime
  * adds nothing rather than failing the rest of the inbox.
  */
 export async function queryPermissionInboxItems(deps: RuntimePermissionDeps = {}): Promise<MobileInboxItem[]> {
-  if (!deps.loadBroker) {
-    const baseUrl = resolveScoutBrokerUrl();
-    const fast = await readOpenPermissionRecords(baseUrl, AbortSignal.timeout(READ_TIMEOUT_MS));
-    // Only conclude the inbox is empty when the bounded query was exhaustive.
-    if (fast && fast.exhaustive && !fast.records.some((record) => openPermission(record) !== null)) {
-      return [];
-    }
+  if (deps.loadBroker) {
+    const broker = await readBroker(deps);
+    if (!broker) return [];
+    const { snapshot } = broker;
+    return Object.values(snapshot.collaborationRecords ?? {})
+      .map(openPermission)
+      .filter((permission): permission is OpenPermission => permission !== null)
+      .map((permission) => permissionInboxItem(snapshot, permission))
+      .sort((left, right) => right.createdAt - left.createdAt || left.id.localeCompare(right.id));
   }
-  const broker = await readBroker(deps);
-  if (!broker) return [];
-  const { snapshot } = broker;
-  return Object.values(snapshot.collaborationRecords ?? {})
-    .map(openPermission)
-    .filter((permission): permission is OpenPermission => permission !== null)
+
+  const baseUrl = resolveScoutBrokerUrl();
+  const fast = await readOpenPermissionRecords(baseUrl, AbortSignal.timeout(READ_TIMEOUT_MS));
+  const fastPermissions = fast
+    ? fast.records
+        .map(openPermission)
+        .filter((permission): permission is OpenPermission => permission !== null)
+    : null;
+  // Only conclude the inbox is empty when the bounded query was exhaustive.
+  if (fast && fast.exhaustive && fastPermissions!.length === 0) {
+    return [];
+  }
+
+  if (!fast) {
+    const broker = await readBroker(deps, { baseUrl, force: true });
+    if (!broker) return [];
+    const { snapshot } = broker;
+    return Object.values(snapshot.collaborationRecords ?? {})
+      .map(openPermission)
+      .filter((permission): permission is OpenPermission => permission !== null)
+      .map((permission) => permissionInboxItem(snapshot, permission))
+      .sort((left, right) => right.createdAt - left.createdAt || left.id.localeCompare(right.id));
+  }
+
+  // Reuse the 30s cached snapshot for steady-state metadata enrichment, but
+  // force-refresh whenever the live open permission set diverges from cache.
+  let broker = await readBroker(deps, { baseUrl });
+  if (!broker || !snapshotMatchesOpenPermissions(broker.snapshot, fastPermissions!, fast.exhaustive)) {
+    const refreshed = await readBroker(deps, { baseUrl, force: true });
+    if (refreshed) broker = refreshed;
+  }
+
+  const snapshot = broker?.snapshot ?? EMPTY_SNAPSHOT;
+  // Keep fresh open collaboration records authoritative so a cached snapshot
+  // can never hide a newly opened permission or resurrect a closed one.
+  const authoritativePermissions = fast.exhaustive
+    ? fastPermissions!
+    : Object.values({
+        ...(snapshot.collaborationRecords ?? {}),
+        ...Object.fromEntries(fast.records.map((record) => [record.id, record])),
+      })
+        .map(openPermission)
+        .filter((permission): permission is OpenPermission => permission !== null);
+
+  return authoritativePermissions
     .map((permission) => permissionInboxItem(snapshot, permission))
     .sort((left, right) => right.createdAt - left.createdAt || left.id.localeCompare(right.id));
 }
@@ -338,7 +411,7 @@ export async function decideMobilePermission(
     }
   }
   if (!baseUrl) {
-    const broker = await readBroker(deps);
+    const broker = await readBroker(deps, deps.loadBroker ? {} : { baseUrl: resolveScoutBrokerUrl(), force: true });
     if (!broker) return failure("unreachable");
     baseUrl = broker.baseUrl;
     record = broker.snapshot.collaborationRecords?.[input.requestId];

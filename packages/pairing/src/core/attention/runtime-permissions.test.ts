@@ -1,6 +1,8 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
-import type { ScoutBrokerSnapshot } from "../broker/service.ts";
+import { invalidateScoutBrokerContextCache, type ScoutBrokerSnapshot } from "../broker/service.ts";
 import { decideMobilePermission, queryPermissionInboxItems } from "./runtime-permissions.ts";
 
 function permissionRecord(id: string, overrides: {
@@ -187,6 +189,103 @@ describe("queryPermissionInboxItems", () => {
   test("returns nothing when the runtime is missing or fails", async () => {
     expect(await queryPermissionInboxItems({ loadBroker: async () => null })).toEqual([]);
     expect(await queryPermissionInboxItems({ loadBroker: async () => { throw new Error("down"); } })).toEqual([]);
+  });
+
+  test("returns newly opened permission B on consecutive polls instead of stale cached permission A", async () => {
+    const originalFetch = globalThis.fetch;
+    const originalBrokerUrl = process.env.OPENSCOUT_BROKER_URL;
+    const originalBrokerInternalUrl = process.env.OPENSCOUT_BROKER_INTERNAL_URL;
+    const originalSocketPath = process.env.OPENSCOUT_BROKER_SOCKET_PATH;
+
+    const testBrokerUrl = `http://perm-cache-${Date.now()}.test:43110`;
+    process.env.OPENSCOUT_BROKER_INTERNAL_URL = testBrokerUrl;
+    process.env.OPENSCOUT_BROKER_URL = testBrokerUrl;
+    process.env.OPENSCOUT_BROKER_SOCKET_PATH = join(tmpdir(), `missing-perm-cache-${Date.now()}.sock`);
+
+    const permA = permissionRecord("perm-A", {
+      createdAt: 1_000,
+      summary: "Run command A",
+      permissionRequest: {
+        sessionId: "sess-A",
+        invocationId: "inv-A",
+        version: "v-A",
+        decisions: ["once", "deny"],
+        native: { harness: "claude", display: { action: "Action A" } },
+      },
+    });
+    const permB = permissionRecord("perm-B", {
+      createdAt: 2_000,
+      summary: "Run command B",
+      permissionRequest: {
+        sessionId: "sess-B",
+        invocationId: "inv-B",
+        version: "v-B",
+        decisions: ["once", "deny"],
+        native: { harness: "codex", display: { action: "Action B" } },
+      },
+    });
+
+    let activeRecord = permA;
+    let snapshotFetches = 0;
+
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = new URL(input instanceof Request ? input.url : String(input));
+      if (url.pathname === "/health") {
+        return Response.json({ ok: true, nodeId: "node-1", meshId: "mesh-1" });
+      }
+      if (url.pathname === "/v1/node") {
+        return Response.json({ id: "node-1" });
+      }
+      if (url.pathname === "/v1/collaboration/records") {
+        return Response.json([activeRecord]);
+      }
+      if (url.pathname === "/v1/snapshot") {
+        snapshotFetches += 1;
+        return Response.json(snapshot([activeRecord], {
+          invocations: {
+            [activeRecord.id === "perm-A" ? "inv-A" : "inv-B"]: {
+              task: activeRecord.id === "perm-A" ? "Task A" : "Task B",
+            },
+          },
+        }));
+      }
+      return Response.json({ error: `unexpected ${url.pathname}` }, 404);
+    }) as typeof fetch;
+
+    try {
+      invalidateScoutBrokerContextCache(testBrokerUrl);
+
+      // Poll 1: populates the 30s snapshot cache with permission A.
+      const poll1 = await queryPermissionInboxItems();
+      expect(poll1.map((item) => item.id)).toEqual(["perm-A"]);
+      expect(snapshotFetches).toBe(1);
+
+      // Steady-state poll while A is unchanged reuses the cached snapshot.
+      const poll1Steady = await queryPermissionInboxItems();
+      expect(poll1Steady.map((item) => item.id)).toEqual(["perm-A"]);
+      expect(snapshotFetches).toBe(1);
+
+      // Poll 2 (immediately within the 30s cache window): A is closed and B opens.
+      activeRecord = permB;
+      const poll2 = await queryPermissionInboxItems();
+      expect(poll2.map((item) => item.id)).toEqual(["perm-B"]);
+      expect(poll2[0]).toMatchObject({
+        id: "perm-B",
+        title: "Action B",
+        harness: "codex",
+        context: { text: "Task B", source: "task" },
+      });
+      expect(snapshotFetches).toBe(2);
+    } finally {
+      invalidateScoutBrokerContextCache(testBrokerUrl);
+      globalThis.fetch = originalFetch;
+      if (originalBrokerUrl === undefined) delete process.env.OPENSCOUT_BROKER_URL;
+      else process.env.OPENSCOUT_BROKER_URL = originalBrokerUrl;
+      if (originalBrokerInternalUrl === undefined) delete process.env.OPENSCOUT_BROKER_INTERNAL_URL;
+      else process.env.OPENSCOUT_BROKER_INTERNAL_URL = originalBrokerInternalUrl;
+      if (originalSocketPath === undefined) delete process.env.OPENSCOUT_BROKER_SOCKET_PATH;
+      else process.env.OPENSCOUT_BROKER_SOCKET_PATH = originalSocketPath;
+    }
   });
 });
 
