@@ -835,13 +835,6 @@ async function runWatcherPump(watcher: Watcher, observedAt: number): Promise<voi
     if (!stats) return;
     const changed = stats.size !== watcher.lastKnownSize
       || stats.mtimeMs !== watcher.lastKnownMtimeMs;
-    watcher.lastKnownSize = stats.size;
-    watcher.lastKnownMtimeMs = stats.mtimeMs;
-    if (changed) {
-      watcher.lastObservedChangeAt = observedAt;
-      watcher.staleObservations = 0;
-      watcher.lifecycleNotification = "none";
-    }
     if (stats.store && watcher.source.parseFile) {
       watcher.storeWatchPath = stats.watchPath;
       // Rows can be rewritten in place (a streaming turn), so any change to
@@ -850,17 +843,25 @@ async function runWatcherPump(watcher: Watcher, observedAt: number): Promise<voi
         observeWatcherStaleness(watcher, observedAt);
         return;
       }
-      const events = parsedEventsToArray(watcher.source.parseFile("", {
+      const raw = watcher.source.parseFile("", {
         process: watcher.process,
         transcript: watcher.transcript,
         transcriptPath: watcher.transcriptPath,
         lineOffset: watcher.lineCounter,
         state: watcher.state,
-      }));
-      if (events.length === 0 && stats.size > 0) {
-        // Rows exist but none read (a busy store mid-read): retry next tick.
-        watcher.lastKnownSize = -1;
+      });
+      if (raw === null) {
+        // Store read failed transiently: leave fingerprint and offset untouched
+        // so the next tick retries without waiting for another DB write.
         return;
+      }
+      const events = parsedEventsToArray(raw);
+      watcher.lastKnownSize = stats.size;
+      watcher.lastKnownMtimeMs = stats.mtimeMs;
+      if (changed) {
+        watcher.lastObservedChangeAt = observedAt;
+        watcher.staleObservations = 0;
+        watcher.lifecycleNotification = "none";
       }
       watcher.offset = Math.max(1, stats.size);
       watcher.lineCounter += Math.max(1, events.length);
@@ -868,6 +869,13 @@ async function runWatcherPump(watcher: Watcher, observedAt: number): Promise<voi
         rememberWatcherEvent(watcher, event, "all");
       }
       return;
+    }
+    watcher.lastKnownSize = stats.size;
+    watcher.lastKnownMtimeMs = stats.mtimeMs;
+    if (changed) {
+      watcher.lastObservedChangeAt = observedAt;
+      watcher.staleObservations = 0;
+      watcher.lifecycleNotification = "none";
     }
     if (stats.size < watcher.offset) {
       // File was rotated/truncated; reset.
@@ -1009,22 +1017,64 @@ async function seedTail(
   }
   if (!stats) {
     watcher.offset = 0;
+    watcher.lastKnownSize = -1;
+    watcher.lastKnownMtimeMs = 0;
     return;
   }
   if (stats.store) watcher.storeWatchPath = stats.watchPath;
 
   const seededAt = Date.now();
+  watcher.lastObservedChangeAt = Math.max(
+    watcher.transcript.lastEventAt ?? 0,
+    watcher.transcript.mtimeMs,
+    stats.mtimeMs,
+  );
+
+  if (stats.store && watcher.source.parseFile) {
+    if (!options.reconcileInternal) {
+      watcher.offset = 0;
+      watcher.lastPumpAt = seededAt;
+      watcher.lastKnownSize = stats.size;
+      watcher.lastKnownMtimeMs = stats.mtimeMs;
+      return;
+    }
+    try {
+      const raw = watcher.source.parseFile("", {
+        process: watcher.process,
+        transcript: watcher.transcript,
+        transcriptPath: watcher.transcriptPath,
+        lineOffset: 0,
+        state: watcher.state,
+      });
+      if (raw === null) {
+        // Transient store contention during initial reconciliation: keep offset
+        // and fingerprint uncommitted so the next pump retries without another write.
+        watcher.offset = 0;
+        watcher.lastKnownSize = -1;
+        watcher.lastKnownMtimeMs = 0;
+        return;
+      }
+      const events = parsedEventsToArray(raw);
+      watcher.offset = Math.max(1, stats.size);
+      watcher.lastPumpAt = seededAt;
+      watcher.lastKnownSize = stats.size;
+      watcher.lastKnownMtimeMs = stats.mtimeMs;
+      watcher.lineCounter = Math.max(1, events.length);
+      for (const event of events) rememberWatcherEvent(watcher, event, "internal");
+    } catch {
+      watcher.offset = 0;
+      watcher.lastKnownSize = -1;
+      watcher.lastKnownMtimeMs = 0;
+    }
+    return;
+  }
+
   watcher.offset = options.reconcileInternal || !watcher.source.parseFile
     ? stats.size
     : 0;
   watcher.lastPumpAt = seededAt;
   watcher.lastKnownSize = stats.size;
   watcher.lastKnownMtimeMs = stats.mtimeMs;
-  watcher.lastObservedChangeAt = Math.max(
-    watcher.transcript.lastEventAt ?? 0,
-    watcher.transcript.mtimeMs,
-    stats.mtimeMs,
-  );
 
   try {
     if (options.reconcileInternal && watcher.source.parseFile) {
@@ -2003,7 +2053,7 @@ function rememberTranscriptEvent(
 async function memoizedTranscriptReplay(
   transcriptPath: string,
   variant: string,
-  load: () => Promise<TailEvent[]>,
+  load: () => Promise<TailEvent[] | null>,
   dependency?: TranscriptReplayDependencyFingerprint,
 ): Promise<TailEvent[]> {
   const cacheKey = `${transcriptPath}\u0000${variant}`;
@@ -2038,6 +2088,11 @@ async function memoizedTranscriptReplay(
   }
   const promise = (async () => {
     const events = await load();
+    if (events === null) {
+      // Never cache an unavailable read against this fingerprint; serve prior
+      // cached events if available so a transient store lock self-heals next read.
+      return cached ? [...cached.events] : [];
+    }
     transcriptReplayMemo.delete(cacheKey);
     transcriptReplayMemo.set(cacheKey, {
       events: [...events],
@@ -2082,15 +2137,19 @@ async function appendWatcherTranscriptEvents(
       transcriptPath,
       `recent:file:${source.name}:${replayContextKey(transcript, process)}:${readBytes}:${[...(options?.kinds ?? [])].sort().join(",")}`,
       async () => {
-        const text = await wholeFileText(source, transcript, transcriptPath, readBytes);
-        if (text === null) return [];
-        return parsedEventsToArray(source.parseFile!(text, {
+        const text = store !== undefined
+          ? ""
+          : await wholeFileText(source, transcript, transcriptPath, readBytes);
+        if (text === null) return null;
+        const raw = source.parseFile!(text, {
           process,
           transcript,
           transcriptPath,
           lineOffset: 0,
           state: {},
-        }));
+        });
+        if (raw === null) return null;
+        return parsedEventsToArray(raw);
       },
       store ?? { size: transcript.size, mtimeMs: transcript.mtimeMs },
     );
@@ -2305,9 +2364,13 @@ async function parseTranscriptSessionEvents(
   if (store === null) return [];
   const parsed = await memoizedTranscriptReplay(transcript.transcriptPath, replayVariant, async () => {
     if (source.parseFile) {
-      const text = await wholeFileText(source, transcript, transcript.transcriptPath, maxReadBytes);
-      if (text === null) return [];
-      return parsedEventsToArray(source.parseFile(text, ctxBase))
+      const text = store !== undefined
+        ? ""
+        : await wholeFileText(source, transcript, transcript.transcriptPath, maxReadBytes);
+      if (text === null) return null;
+      const raw = source.parseFile(text, ctxBase);
+      if (raw === null) return null;
+      return parsedEventsToArray(raw)
         .map(redactTailEvent);
     }
     return parseRecentTranscriptLineEvents({

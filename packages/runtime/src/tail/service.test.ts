@@ -932,6 +932,44 @@ describe("tail transcript replay memo", () => {
     });
     expect(loads).toBe(258);
   });
+
+  test("does not cache an unavailable (null) replay load against the current fingerprint", async () => {
+    const path = await transcriptFile();
+    const dep = { size: 3, mtimeMs: Date.now() - 20_000 };
+    let loads = 0;
+
+    // Cold unavailable read returns [] without populating the memo.
+    const unavailable = await __testing.memoizedTranscriptReplay(path, "store:unavailable", async () => {
+      loads++;
+      return null;
+    }, dep);
+    expect(unavailable).toEqual([]);
+    expect(__testing.transcriptReplayMemoSize()).toBe(0);
+
+    // Same fingerprint retries and populates the memo once available.
+    const recovered = await __testing.memoizedTranscriptReplay(path, "store:unavailable", async () => {
+      loads++;
+      return [event({ id: "recovered" })];
+    }, dep);
+    expect(recovered.map((item) => item.id)).toEqual(["recovered"]);
+    expect(__testing.transcriptReplayMemoSize()).toBe(1);
+    expect(loads).toBe(2);
+
+    // A later fingerprint whose read is unavailable preserves prior cached events without caching [].
+    const nextDep = { size: 4, mtimeMs: Date.now() - 10_000 };
+    const staleFallback = await __testing.memoizedTranscriptReplay(path, "store:unavailable", async () => {
+      loads++;
+      return null;
+    }, nextDep);
+    expect(staleFallback.map((item) => item.id)).toEqual(["recovered"]);
+
+    const updated = await __testing.memoizedTranscriptReplay(path, "store:unavailable", async () => {
+      loads++;
+      return [event({ id: "updated" })];
+    }, nextDep);
+    expect(updated.map((item) => item.id)).toEqual(["updated"]);
+    expect(loads).toBe(4);
+  });
 });
 
 test("discovery joins the newest registry status by native id, and clears missing records", () => {

@@ -817,7 +817,7 @@ function eventsFromV2Assistant(
   return events;
 }
 
-function parseOpenCodeStoreSession(ctx: TailContext): TailEvent[] {
+function parseOpenCodeStoreSession(ctx: TailContext): TailEvent[] | null {
   const sessionId = ctx.transcript.sessionId?.trim();
   if (!sessionId) return [];
   const dbPath = ctx.transcriptPath;
@@ -825,7 +825,8 @@ function parseOpenCodeStoreSession(ctx: TailContext): TailEvent[] {
   const limit = storeRowsPerSession();
 
   const turns = readOpenCodeStoreTurns(dbPath, sessionId, limit);
-  if (!turns) return [];
+  if (turns === null) return null;
+  if (turns.schema === "missing") return [];
   if (turns.schema === "v2") {
     return turns.rows.flatMap((row) => eventsFromV2Row(row, ctx, sessionId, cwd));
   }
@@ -851,7 +852,7 @@ function parseOpenCodeStoreSession(ctx: TailContext): TailEvent[] {
   });
 }
 
-function parseOpenCodeTranscript(text: string, ctx: TailContext): TailEvent[] {
+function parseOpenCodeTranscript(text: string, ctx: TailContext): TailEvent[] | null {
   if (isOpenCodeDbPath(ctx.transcriptPath)) return parseOpenCodeStoreSession(ctx);
   return parseOpenCodeSession(text, ctx);
 }
@@ -927,9 +928,9 @@ export const OpenCodeSource: TranscriptSource = {
     return discoverOpenCodeTranscripts(scope);
   },
   parseLine(line: string, ctx: TailContext): TailEvent | null {
-    return parseOpenCodeTranscript(line, ctx)[0] ?? null;
+    return parseOpenCodeTranscript(line, ctx)?.[0] ?? null;
   },
-  parseFile(text: string, ctx: TailContext): TailEvent[] {
+  parseFile(text: string, ctx: TailContext): TailEvent[] | null {
     return parseOpenCodeTranscript(text, ctx);
   },
   findTranscript: findOpenCodeTranscript,

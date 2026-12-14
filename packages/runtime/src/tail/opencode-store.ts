@@ -63,7 +63,8 @@ export type OpenCodeV1Message = {
 
 export type OpenCodeStoreTurns =
   | { schema: "v2"; rows: OpenCodeV2Row[] }
-  | { schema: "v1"; messages: OpenCodeV1Message[] };
+  | { schema: "v1"; messages: OpenCodeV1Message[] }
+  | { schema: "missing" };
 
 /** `opencode.db`, plus any per-channel `opencode-<channel>.db`, in OpenCode's data directory. */
 export function opencodeDbPaths(dataDir: string): string[] {
@@ -297,7 +298,10 @@ function readV1MessagesFromDb(db: Database, sessionId: string, limit: number): O
   });
 }
 
-/** Read turns for one session using its own schema (preferring v2 when present in session_v2). */
+/**
+ * Read turns for one session using its own schema (preferring v2 when present
+ * in session_v2). Returns null when the store cannot be read right now.
+ */
 export function readOpenCodeStoreTurns(dbPath: string, sessionId: string, limit: number): OpenCodeStoreTurns | null {
   return withDb(dbPath, (db) => {
     const schemas = availableSchemas(db);
@@ -307,7 +311,7 @@ export function readOpenCodeStoreTurns(dbPath: string, sessionId: string, limit:
     if (schemas.v1 && db.query("SELECT 1 FROM session WHERE id = ? LIMIT 1").get(sessionId)) {
       return { schema: "v1", messages: readV1MessagesFromDb(db, sessionId, limit) };
     }
-    return null;
+    return { schema: "missing" };
   });
 }
 

@@ -276,6 +276,7 @@ describe("OpenCode SQLite store", () => {
       source: "opencode", transcriptPath: dbPath, sessionId: "ses_any", cwd: null, project: "", harness: "unattributed", mtimeMs: 0, size: 0,
     };
     expect(OpenCodeSource.readStoreState?.(transcript)).toBeNull();
+    expect(OpenCodeSource.parseFile?.("", context(transcript))).toBeNull();
     expect(parse(transcript)).toEqual([]);
   });
 
@@ -424,6 +425,168 @@ describe("OpenCode SQLite store", () => {
       expect(tail.watcherCount()).toBe(1);
       await tail.refreshDiscovery([testSource], "shallow", { pruneMissing: true });
       expect(tail.watcherCount()).toBe(0);
+    } finally {
+      removeInternal();
+      db.close();
+    }
+  });
+
+  test("transient SQLite contention after fingerprint does not poison the replay memo", async () => {
+    const now = Date.now();
+    const db = new Database(dbPath, { create: true });
+    db.exec("PRAGMA journal_mode = DELETE");
+    db.exec(`CREATE TABLE session_v2 (
+      id text PRIMARY KEY, project_id text NOT NULL, parent_id text, slug text NOT NULL,
+      directory text NOT NULL, title text, version text NOT NULL,
+      time_created integer NOT NULL, time_updated integer NOT NULL, time_archived integer)`);
+    db.exec(`CREATE TABLE session_message (
+      id text PRIMARY KEY, session_id text NOT NULL, type text NOT NULL, seq integer NOT NULL,
+      time_created integer NOT NULL, time_updated integer NOT NULL, data text NOT NULL)`);
+    addSession(db, "ses_memo", "/fixture/memo", "Memo fixture", now);
+    addRow(db, "ses_memo", "msg_m1", 1, "user", { text: "Memo survives contention", time: { created: now } }, now);
+
+    try {
+      const transcript = (OpenCodeSource.discoverTranscripts([]) as DiscoveredTranscript[])[0]!;
+      let parseCalls = 0;
+      const contentiousSource = {
+        ...OpenCodeSource,
+        parseFile(text: string, ctx: TailContext) {
+          parseCalls++;
+          if (parseCalls === 1) {
+            // Fingerprint already succeeded; hold an exclusive lock during the turn read.
+            db.exec("BEGIN EXCLUSIVE");
+            try {
+              return OpenCodeSource.parseFile!(text, ctx);
+            } finally {
+              db.exec("ROLLBACK");
+            }
+          }
+          return OpenCodeSource.parseFile!(text, ctx);
+        },
+      };
+
+      await tail.installWatcher({
+        source: contentiousSource,
+        process: context(transcript).process,
+        transcript,
+      });
+
+      const discovery = {
+        generatedAt: now,
+        processes: [],
+        transcripts: [transcript],
+        totals: { total: 0, scoutManaged: 0, hudsonManaged: 0, unattributed: 0, transcripts: 1 },
+      };
+
+      // First replay hits SQLITE_BUSY after fingerprint succeeded: returns [] without poisoning memo.
+      const duringLock = await readRecentTranscriptEvents(50, { discovery });
+      expect(duringLock).toEqual([]);
+      expect(tail.transcriptReplayMemoSize()).toBe(0);
+
+      // Lock is released and no DB write occurred (same fingerprint): next replay succeeds without manual reset.
+      const afterUnlock = await readRecentTranscriptEvents(50, { discovery });
+      expect(afterUnlock.map((event) => [event.sessionId, event.summary])).toEqual([
+        ["ses_memo", "Memo survives contention"],
+      ]);
+      expect(tail.transcriptReplayMemoSize()).toBe(1);
+      expect(parseCalls).toBe(2);
+
+      // A third replay hits the populated memo without re-reading SQLite.
+      const fromMemo = await readRecentTranscriptEvents(50, { discovery });
+      expect(fromMemo.map((event) => event.summary)).toEqual(["Memo survives contention"]);
+      expect(parseCalls).toBe(2);
+    } finally {
+      db.close();
+    }
+  });
+
+  test("initial watcher reconciliation retries on next pump after SQLite contention", async () => {
+    const now = Date.now();
+    const db = new Database(dbPath, { create: true });
+    db.exec("PRAGMA journal_mode = DELETE");
+    db.exec(`CREATE TABLE session_v2 (
+      id text PRIMARY KEY, project_id text NOT NULL, parent_id text, slug text NOT NULL,
+      directory text NOT NULL, title text, version text NOT NULL,
+      time_created integer NOT NULL, time_updated integer NOT NULL, time_archived integer)`);
+    db.exec(`CREATE TABLE session_message (
+      id text PRIMARY KEY, session_id text NOT NULL, type text NOT NULL, seq integer NOT NULL,
+      time_created integer NOT NULL, time_updated integer NOT NULL, data text NOT NULL)`);
+    addSession(db, "ses_reconcile_a", "/fixture/reconcile-a", "Reconcile A", now);
+    addRow(db, "ses_reconcile_a", "msg_ra1", 1, "user", { text: "Materialized after turn lock", time: { created: now } }, now);
+    addSession(db, "ses_reconcile_b", "/fixture/reconcile-b", "Reconcile B", now);
+    addRow(db, "ses_reconcile_b", "msg_rb1", 1, "user", { text: "Materialized after stat lock", time: { created: now } }, now);
+
+    const internalEvents: TailEvent[] = [];
+    const removeInternal = tail.addInternalSubscriberWithoutLoop((event) => internalEvents.push(event));
+
+    try {
+      const discovered = OpenCodeSource.discoverTranscripts([]) as DiscoveredTranscript[];
+      const transcriptA = discovered.find((transcript) => transcript.sessionId === "ses_reconcile_a")!;
+      const transcriptB = discovered.find((transcript) => transcript.sessionId === "ses_reconcile_b")!;
+
+      // Case 1: fingerprint succeeds during seedTail, then turn read hits SQLITE_BUSY.
+      let parseCallsA = 0;
+      const contentiousSource = {
+        ...OpenCodeSource,
+        parseFile(text: string, ctx: TailContext) {
+          parseCallsA++;
+          if (parseCallsA === 1) {
+            db.exec("BEGIN EXCLUSIVE");
+            try {
+              return OpenCodeSource.parseFile!(text, ctx);
+            } finally {
+              db.exec("ROLLBACK");
+            }
+          }
+          return OpenCodeSource.parseFile!(text, ctx);
+        },
+      };
+
+      const keyA = await tail.installWatcher({
+        source: contentiousSource,
+        process: context(transcriptA).process,
+        transcript: transcriptA,
+        reconcileInternal: true,
+      });
+      expect(tail.watcherOffset(keyA)).toBe(0);
+      expect(internalEvents.filter((event) => event.sessionId === "ses_reconcile_a")).toEqual([]);
+
+      // Without any further DB writes, the next pump retries and materializes the turns.
+      await tail.pumpWatcher(keyA);
+      expect(tail.watcherOffset(keyA)).toBe(1);
+      expect(internalEvents.filter((event) => event.sessionId === "ses_reconcile_a").map((event) => event.summary)).toEqual([
+        "Materialized after turn lock",
+      ]);
+      expect(tail.snapshotSessionEvents("ses_reconcile_a", "opencode", 50).map((event) => event.summary)).toEqual([
+        "Materialized after turn lock",
+      ]);
+      expect(parseCallsA).toBe(2);
+
+      // Once reconciled, an unchanged pump does not re-parse.
+      await tail.pumpWatcher(keyA);
+      expect(parseCallsA).toBe(2);
+
+      // Case 2: exclusive lock held across the entire initial seedTail (fingerprint also fails).
+      db.exec("BEGIN EXCLUSIVE");
+      let keyB = "";
+      try {
+        keyB = await tail.installWatcher({
+          source: OpenCodeSource,
+          process: context(transcriptB).process,
+          transcript: transcriptB,
+          reconcileInternal: true,
+        });
+      } finally {
+        db.exec("ROLLBACK");
+      }
+      expect(tail.watcherOffset(keyB)).toBe(0);
+      expect(internalEvents.filter((event) => event.sessionId === "ses_reconcile_b")).toEqual([]);
+
+      await tail.pumpWatcher(keyB);
+      expect(tail.watcherOffset(keyB)).toBe(1);
+      expect(internalEvents.filter((event) => event.sessionId === "ses_reconcile_b").map((event) => event.summary)).toEqual([
+        "Materialized after stat lock",
+      ]);
     } finally {
       removeInternal();
       db.close();
