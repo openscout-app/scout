@@ -517,7 +517,9 @@ describe("OpenCode SQLite store", () => {
     addRow(db, "ses_reconcile_b", "msg_rb1", 1, "user", { text: "Materialized after stat lock", time: { created: now } }, now);
 
     const internalEvents: TailEvent[] = [];
+    const publicEvents: TailEvent[] = [];
     const removeInternal = tail.addInternalSubscriberWithoutLoop((event) => internalEvents.push(event));
+    const removePublic = tail.addPublicSubscriberWithoutLoop((event) => publicEvents.push(event));
 
     try {
       const discovered = OpenCodeSource.discoverTranscripts([]) as DiscoveredTranscript[];
@@ -549,22 +551,42 @@ describe("OpenCode SQLite store", () => {
         reconcileInternal: true,
       });
       expect(tail.watcherOffset(keyA)).toBe(0);
+      expect(tail.watcherLastPumpAt(keyA)).toBe(0);
       expect(internalEvents.filter((event) => event.sessionId === "ses_reconcile_a")).toEqual([]);
+      expect(publicEvents.filter((event) => event.sessionId === "ses_reconcile_a")).toEqual([]);
 
-      // Without any further DB writes, the next pump retries and materializes the turns.
-      await tail.pumpWatcher(keyA);
+      // A failed pump while locked does not advance lastPumpAt (cold retries stay immediately due).
+      db.exec("BEGIN EXCLUSIVE");
+      try {
+        await tail.pumpWatcher(keyA, now + 10);
+      } finally {
+        db.exec("ROLLBACK");
+      }
+      expect(tail.watcherLastPumpAt(keyA)).toBe(0);
+
+      // Without any further DB writes, the next pump retries as internal-only (no public broadcast).
+      await tail.pumpWatcher(keyA, now + 20);
       expect(tail.watcherOffset(keyA)).toBe(1);
+      expect(tail.watcherLastPumpAt(keyA)).toBe(now + 20);
       expect(internalEvents.filter((event) => event.sessionId === "ses_reconcile_a").map((event) => event.summary)).toEqual([
         "Materialized after turn lock",
       ]);
-      expect(tail.snapshotSessionEvents("ses_reconcile_a", "opencode", 50).map((event) => event.summary)).toEqual([
-        "Materialized after turn lock",
-      ]);
+      expect(publicEvents.filter((event) => event.sessionId === "ses_reconcile_a")).toEqual([]);
       expect(parseCallsA).toBe(2);
 
       // Once reconciled, an unchanged pump does not re-parse.
-      await tail.pumpWatcher(keyA);
+      await tail.pumpWatcher(keyA, now + 30);
       expect(parseCallsA).toBe(2);
+
+      // A subsequent live turn publishes to both internal and public subscribers without re-sending history.
+      addRow(db, "ses_reconcile_a", "msg_ra2", 2, "assistant", {
+        content: [{ type: "text", id: "prt_ra2", text: "Live reply after recovery", time: { created: now + 40, completed: now + 41 } }],
+        time: { created: now + 40, completed: now + 41 },
+      }, now + 41);
+      await tail.pumpWatcher(keyA, now + 50);
+      expect(publicEvents.filter((event) => event.sessionId === "ses_reconcile_a").map((event) => event.summary)).toEqual([
+        "Live reply after recovery",
+      ]);
 
       // Case 2: exclusive lock held across the entire initial seedTail (fingerprint also fails).
       db.exec("BEGIN EXCLUSIVE");
@@ -582,13 +604,59 @@ describe("OpenCode SQLite store", () => {
       expect(tail.watcherOffset(keyB)).toBe(0);
       expect(internalEvents.filter((event) => event.sessionId === "ses_reconcile_b")).toEqual([]);
 
-      await tail.pumpWatcher(keyB);
+      await tail.pumpWatcher(keyB, now + 60);
       expect(tail.watcherOffset(keyB)).toBe(1);
       expect(internalEvents.filter((event) => event.sessionId === "ses_reconcile_b").map((event) => event.summary)).toEqual([
         "Materialized after stat lock",
       ]);
+      expect(publicEvents.filter((event) => event.sessionId === "ses_reconcile_b")).toEqual([]);
     } finally {
+      removePublic();
       removeInternal();
+      db.close();
+    }
+  });
+
+  test("session history retains turns reconciled internally before a later live write", async () => {
+    const now = Date.now();
+    const db = createV2Store(dbPath);
+    addSession(db, "ses_hist_merge", "/fixture/hist-merge", "History merge", now);
+    addRow(db, "ses_hist_merge", "msg_hm1", 1, "user", { text: "Opening turn", time: { created: now } }, now);
+
+    try {
+      const transcript = (OpenCodeSource.discoverTranscripts([]) as DiscoveredTranscript[])[0]!;
+      const key = await tail.installWatcher({
+        source: OpenCodeSource,
+        process: context(transcript).process,
+        transcript,
+        reconcileInternal: true,
+      });
+
+      // Write a second turn and pump live: only turn 2 enters the public session buffer.
+      addRow(db, "ses_hist_merge", "msg_hm2", 2, "assistant", {
+        content: [{ type: "text", id: "prt_hm2", text: "Live follow-up", time: { created: now + 10, completed: now + 20 } }],
+        time: { created: now + 10, completed: now + 20 },
+      }, now + 20);
+      await tail.pumpWatcher(key, now + 30);
+
+      expect(tail.snapshotSessionEvents("ses_hist_merge", "opencode", 50).map((event) => event.summary)).toEqual([
+        "Live follow-up",
+      ]);
+
+      const history = await readTailEventsForSession("ses_hist_merge", {
+        discovery: {
+          generatedAt: now + 30,
+          processes: [],
+          transcripts: [transcript],
+          totals: { total: 0, scoutManaged: 0, hudsonManaged: 0, unattributed: 0, transcripts: 1 },
+        },
+        includeAllSources: true,
+      });
+      expect(history?.events.map((event) => event.summary)).toEqual([
+        "Opening turn",
+        "Live follow-up",
+      ]);
+    } finally {
       db.close();
     }
   });

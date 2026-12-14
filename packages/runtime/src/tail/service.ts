@@ -238,6 +238,8 @@ type Watcher = {
   fsDebounceTimer: ReturnType<typeof setTimeout> | null;
   /** Set for a store-backed session: the file to watch in place of the transcript path. */
   storeWatchPath?: string | null;
+  /** Set when initial internal reconciliation failed transiently and must retry as internal-only. */
+  pendingInternalReconcile?: boolean;
 };
 
 // Each source's events carry the model its session runs (see session-model.ts).
@@ -828,10 +830,10 @@ async function wholeFileText(
 
 async function runWatcherPump(watcher: Watcher, observedAt: number): Promise<void> {
   let handle: FileHandle | null = null;
-  watcher.lastPumpAt = observedAt;
   try {
     const stats = await transcriptStatus(watcher.source, watcher.transcript, watcher.transcriptPath);
-    // A busy or locked store: skip this tick and keep the last fingerprint.
+    // A busy or locked store: skip this tick and keep the last fingerprint and
+    // lastPumpAt so cold retries are not deferred by the idle cadence window.
     if (!stats) return;
     const changed = stats.size !== watcher.lastKnownSize
       || stats.mtimeMs !== watcher.lastKnownMtimeMs;
@@ -840,6 +842,7 @@ async function runWatcherPump(watcher: Watcher, observedAt: number): Promise<voi
       // Rows can be rewritten in place (a streaming turn), so any change to
       // the fingerprint reparses; offset 0 is a pending forced reparse.
       if (!changed && watcher.offset > 0) {
+        watcher.lastPumpAt = observedAt;
         observeWatcherStaleness(watcher, observedAt);
         return;
       }
@@ -851,11 +854,12 @@ async function runWatcherPump(watcher: Watcher, observedAt: number): Promise<voi
         state: watcher.state,
       });
       if (raw === null) {
-        // Store read failed transiently: leave fingerprint and offset untouched
-        // so the next tick retries without waiting for another DB write.
+        // Store read failed transiently: leave fingerprint, offset, and
+        // lastPumpAt untouched so the next tick retries without waiting.
         return;
       }
       const events = parsedEventsToArray(raw);
+      watcher.lastPumpAt = observedAt;
       watcher.lastKnownSize = stats.size;
       watcher.lastKnownMtimeMs = stats.mtimeMs;
       if (changed) {
@@ -865,11 +869,14 @@ async function runWatcherPump(watcher: Watcher, observedAt: number): Promise<voi
       }
       watcher.offset = Math.max(1, stats.size);
       watcher.lineCounter += Math.max(1, events.length);
+      const delivery = watcher.pendingInternalReconcile ? "internal" : "all";
+      watcher.pendingInternalReconcile = false;
       for (const event of events) {
-        rememberWatcherEvent(watcher, event, "all");
+        rememberWatcherEvent(watcher, event, delivery);
       }
       return;
     }
+    watcher.lastPumpAt = observedAt;
     watcher.lastKnownSize = stats.size;
     watcher.lastKnownMtimeMs = stats.mtimeMs;
     if (changed) {
@@ -1019,6 +1026,7 @@ async function seedTail(
     watcher.offset = 0;
     watcher.lastKnownSize = -1;
     watcher.lastKnownMtimeMs = 0;
+    if (options.reconcileInternal) watcher.pendingInternalReconcile = true;
     return;
   }
   if (stats.store) watcher.storeWatchPath = stats.watchPath;
@@ -1048,13 +1056,15 @@ async function seedTail(
       });
       if (raw === null) {
         // Transient store contention during initial reconciliation: keep offset
-        // and fingerprint uncommitted so the next pump retries without another write.
+        // and fingerprint uncommitted so the next pump retries as internal-only.
         watcher.offset = 0;
         watcher.lastKnownSize = -1;
         watcher.lastKnownMtimeMs = 0;
+        watcher.pendingInternalReconcile = true;
         return;
       }
       const events = parsedEventsToArray(raw);
+      watcher.pendingInternalReconcile = false;
       watcher.offset = Math.max(1, stats.size);
       watcher.lastPumpAt = seededAt;
       watcher.lastKnownSize = stats.size;
@@ -1065,6 +1075,7 @@ async function seedTail(
       watcher.offset = 0;
       watcher.lastKnownSize = -1;
       watcher.lastKnownMtimeMs = 0;
+      watcher.pendingInternalReconcile = true;
     }
     return;
   }
@@ -2420,11 +2431,10 @@ export async function readTailEventsForSession(
   const limit = options?.limit ?? 2_000;
   const sessionId = transcript.sessionId?.trim() || normalizedRef;
   const buffered = snapshotSessionEvents(sessionId, transcript.source, limit, options?.accepts);
-  // A line watcher seeds at the end of its file, so its buffer holds only what
-  // it saw after attaching: a task discovered mid-run would lose its opening.
-  // Whole-file sources seed from the start and their buffer is the history.
-  const wholeFile = Boolean(sources.find((source) => source.name === transcript.source)?.parseFile);
-  if (buffered.length >= limit || (buffered.length > 0 && wholeFile)) {
+  // A line watcher seeds at EOF, and internal reconciliation marks earlier
+  // whole-file/store turns emitted without populating the public session buffer,
+  // so a partial live buffer must always merge with a bounded transcript replay.
+  if (buffered.length >= limit) {
     return { transcript, events: buffered };
   }
   const replayed = await parseTranscriptSessionEvents(transcript, discovery.processes, limit, { accepts: options?.accepts });
