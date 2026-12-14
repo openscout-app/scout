@@ -1304,6 +1304,142 @@ describe("Spine Shadow Mirror & Real-History Replay CLI", () => {
         kernel.close();
       }
     }
+
+    // 11. Disjoint ["live", ...] vs ["det", ...] namespaces: live non-deterministic receipts never collide with deterministic replays.
+    {
+      const dir = makeTempDir("scout-spine-r6-live-det-");
+      const kernel = openSpineKernel({ dbPath: join(dir, "spine.sqlite"), nodeId: "node_alpha" });
+      try {
+        const mirror = kernel.createShadowMirror();
+        const agentB: BrokerJournalEntry = {
+          kind: "agent.upsert",
+          agent: {
+            id: "x:0:0:agent.upsert:a",
+            kind: "agent",
+            definitionId: "def_b",
+            displayName: "Agent B",
+            agentClass: "general",
+            capabilities: ["chat"],
+            wakePolicy: "manual",
+            homeNodeId: "node_alpha",
+            authorityNodeId: "node_alpha",
+            advertiseScope: "local",
+          },
+        };
+        const liveMirrored = mirror.mirrorEntries([agentB], { idemPrefix: "p" });
+        expect(liveMirrored).toBe(1);
+
+        const detMirrored = mirror.mirrorEntries([agentA], {
+          idemPrefix: "p:1:agent.upsert:x",
+          startEntryIndex: 0,
+        });
+        expect(detMirrored).toBe(1);
+        expect(kernel.reader.head().seq).toBe(2);
+        expect(kernel.reader.get("actor", "x:0:0:agent.upsert:a").record).not.toBeNull();
+        expect(kernel.reader.get("actor", "a").record).not.toBeNull();
+      } finally {
+        kernel.close();
+      }
+    }
+
+    // 12. WeakMap frame provenance + writer bounds + zero-command deterministic frame watermark guard:
+    //     - commitPretranslatedBatch(y.commands, x) -> 400 invalid_command
+    //     - commitPretranslatedBatch(y.commands, ..., { shadowWatermark: [0,2) }) -> 400 invalid_command
+    //     - writer.commitBatch([...y.commands], { shadowWatermark: x.shadowWatermark }) -> 400 invalid_command
+    //     - zero-command frame z omitting watermark -> 400 invalid_command; committing z with z persists watermark 1.
+    {
+      const dir = makeTempDir("scout-spine-r6-provenance-");
+      const kernel = openSpineKernel({ dbPath: join(dir, "spine.sqlite"), nodeId: "node_alpha" });
+      try {
+        const mirror = kernel.createShadowMirror();
+        const x = mirror.translateValidatedFrame([agentA], {
+          idemPrefix: "prov",
+          startEntryIndex: 0,
+          overlay: createSpineShadowBatchOverlay(),
+        });
+        const y = mirror.translateValidatedFrame([deliveryRecordD1], {
+          idemPrefix: "prov",
+          startEntryIndex: 1,
+          overlay: x.nextOverlay,
+        });
+
+        let mismatchWithX: unknown;
+        try {
+          mirror.commitPretranslatedBatch(y.commands, x);
+        } catch (err) {
+          mismatchWithX = err;
+        }
+        expect(mismatchWithX).toBeInstanceOf(SpineError);
+        expect((mismatchWithX as SpineError).status).toBe(400);
+        expect((mismatchWithX as SpineError).code).toBe("invalid_command");
+        expect(kernel.reader.head().seq).toBe(0);
+        expect(kernel.reader.getShadowWatermark("prov")).toBeNull();
+
+        let mismatchWithSpan: unknown;
+        try {
+          mirror.commitPretranslatedBatch(
+            y.commands,
+            { mirroredEntries: 1, ignoredEntries: 0 },
+            { shadowWatermark: { idemPrefix: "prov", startEntryIndex: 0, committedEndExclusive: 2 } },
+          );
+        } catch (err) {
+          mismatchWithSpan = err;
+        }
+        expect(mismatchWithSpan).toBeInstanceOf(SpineError);
+        expect((mismatchWithSpan as SpineError).status).toBe(400);
+        expect((mismatchWithSpan as SpineError).code).toBe("invalid_command");
+        expect(kernel.reader.head().seq).toBe(0);
+        expect(kernel.reader.getShadowWatermark("prov")).toBeNull();
+
+        // Defense-in-depth inside SpineWriter.commitBatch even for copied command arrays.
+        let writerBoundsErr: unknown;
+        try {
+          kernel.writer.commitBatch([...y.commands], { shadowWatermark: x.shadowWatermark });
+        } catch (err) {
+          writerBoundsErr = err;
+        }
+        expect(writerBoundsErr).toBeInstanceOf(SpineError);
+        expect((writerBoundsErr as SpineError).status).toBe(400);
+        expect((writerBoundsErr as SpineError).code).toBe("invalid_command");
+        expect(kernel.reader.head().seq).toBe(0);
+        expect(kernel.reader.getShadowWatermark("prov")).toBeNull();
+
+        // Zero-command deterministic frame z (commands = []) omitting shadowWatermark is rejected.
+        const z = mirror.translateValidatedFrame([statusUpdateD1], {
+          idemPrefix: "zero_frame",
+          startEntryIndex: 0,
+          overlay: createSpineShadowBatchOverlay(),
+        });
+        expect(z.commands).toEqual([]);
+        let zeroMissingWmErr: unknown;
+        try {
+          mirror.commitPretranslatedBatch(z.commands, { mirroredEntries: 0, ignoredEntries: 1 });
+        } catch (err) {
+          zeroMissingWmErr = err;
+        }
+        expect(zeroMissingWmErr).toBeInstanceOf(SpineError);
+        expect((zeroMissingWmErr as SpineError).status).toBe(400);
+        expect((zeroMissingWmErr as SpineError).code).toBe("invalid_command");
+        expect(kernel.reader.getShadowWatermark("zero_frame")).toBeNull();
+
+        // Committing z with its own frame result persists watermark 1 so later retry leaves delivery queued.
+        mirror.commitPretranslatedBatch(z.commands, z);
+        expect(kernel.reader.getShadowWatermark("zero_frame")).toBe(1);
+
+        mirror.mirrorEntries([deliveryRecordD1], { idemPrefix: "zero_frame", startEntryIndex: 1 });
+        expect(kernel.reader.get("delivery", "d1").record?.status).toBe("queued");
+
+        const retryZ = mirror.translateValidatedFrame([statusUpdateD1], {
+          idemPrefix: "zero_frame",
+          startEntryIndex: 0,
+          overlay: createSpineShadowBatchOverlay(),
+        });
+        expect(retryZ.commands).toEqual([]);
+        expect(kernel.reader.get("delivery", "d1").record?.status).toBe("queued");
+      } finally {
+        kernel.close();
+      }
+    }
   });
 
   test("runSpineReplay replays framed journal + read-only legacy DB and produces passing scorecard", async () => {

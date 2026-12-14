@@ -22,6 +22,7 @@ import type { SpineReaderPool } from "./reader.js";
 import {
   assertCanonicalIdemPrefix,
   memberCompositeId,
+  parseDeterministicShadowIdem,
   SpineError,
   type SpineActorRecord,
   type SpineBlobRef,
@@ -494,6 +495,8 @@ export type SpineMirrorBatchOptions = {
 
 export type { SpineShadowWatermark };
 
+const frameCommandProvenance = new WeakMap<readonly SpineCommand[], SpineShadowWatermark>();
+
 function makeDeterministicShadowIdem(
   idemPrefix: string,
   entryIndex: number,
@@ -501,33 +504,11 @@ function makeDeterministicShadowIdem(
   kind: string,
   id: string,
 ): string {
-  return JSON.stringify([idemPrefix, entryIndex, subIndex, kind, id]);
+  return JSON.stringify(["det", idemPrefix, entryIndex, subIndex, kind, id]);
 }
 
 function makeSourceEntryKey(idemPrefix: string, entryIndex: number): string {
   return JSON.stringify([idemPrefix, entryIndex]);
-}
-
-function isDeterministicShadowIdem(idem: string): boolean {
-  if (!idem.startsWith("[")) return false;
-  try {
-    const parsed = JSON.parse(idem) as unknown;
-    return (
-      Array.isArray(parsed)
-      && parsed.length === 5
-      && typeof parsed[0] === "string"
-      && typeof parsed[1] === "number"
-      && Number.isSafeInteger(parsed[1])
-      && parsed[1] >= 0
-      && typeof parsed[2] === "number"
-      && Number.isSafeInteger(parsed[2])
-      && parsed[2] >= 0
-      && typeof parsed[3] === "string"
-      && typeof parsed[4] === "string"
-    );
-  } catch {
-    return false;
-  }
 }
 
 export type SpineShadowBatchOverlay = {
@@ -693,17 +674,19 @@ export class SpineShadowMirror implements BrokerCommittedEntryPublisher {
 
     const frameEndExclusive = options.startEntryIndex + entries.length;
     child.pendingEndExclusiveByPrefix.set(idemPrefix, Math.max(allowedStart, frameEndExclusive));
+    const shadowWatermark: SpineShadowWatermark = {
+      idemPrefix,
+      startEntryIndex: options.startEntryIndex,
+      committedEndExclusive: frameEndExclusive,
+    };
+    frameCommandProvenance.set(commands, shadowWatermark);
 
     return {
       commands,
       mirroredEntries,
       ignoredEntries,
       nextOverlay: child,
-      shadowWatermark: {
-        idemPrefix,
-        startEntryIndex: options.startEntryIndex,
-        committedEndExclusive: frameEndExclusive,
-      },
+      shadowWatermark,
     };
   }
 
@@ -724,12 +707,30 @@ export class SpineShadowMirror implements BrokerCommittedEntryPublisher {
       shadowWatermark?: SpineShadowWatermark;
     },
   ): void {
+    const provenance = frameCommandProvenance.get(commands);
     const effectiveWatermark = options?.shadowWatermark ?? statsDelta.shadowWatermark;
-    if (!effectiveWatermark && commands.some((cmd) => isDeterministicShadowIdem(cmd.idem))) {
+    const isDeterministic = provenance !== undefined || commands.some((cmd) => parseDeterministicShadowIdem(cmd.idem) !== null);
+    if (isDeterministic && !effectiveWatermark) {
       throw new SpineError(
         400,
         "invalid_command",
         "Deterministic pretranslated batch commits require shadowWatermark.",
+      );
+    }
+    if (
+      provenance !== undefined
+      && effectiveWatermark !== undefined
+      && (
+        effectiveWatermark.idemPrefix !== provenance.idemPrefix
+        || effectiveWatermark.startEntryIndex !== provenance.startEntryIndex
+        || effectiveWatermark.committedEndExclusive !== provenance.committedEndExclusive
+      )
+    ) {
+      throw new SpineError(
+        400,
+        "invalid_command",
+        "Pretranslated batch watermark does not match translated frame provenance.",
+        { expected: provenance, actual: effectiveWatermark },
       );
     }
     const commitOptions = effectiveWatermark
@@ -959,7 +960,7 @@ export class SpineShadowMirror implements BrokerCommittedEntryPublisher {
 
   private nextIdem(prefix: string, kind: string, id: string): string {
     this.counter += 1;
-    return `${prefix}:${this.counter}:${kind}:${id}`;
+    return JSON.stringify(["live", prefix, this.counter, kind, id]);
   }
 
   private entryHasCommittedReceipt(
@@ -1027,7 +1028,6 @@ export class SpineShadowMirror implements BrokerCommittedEntryPublisher {
       const entryNum = startEntryIndex + idx;
       const hasPrimaryReceipt = (op: SpineCommand["op"], kind: string, id: string): boolean => (
         this.reader.hasReceipt(op, makeDeterministicShadowIdem(idemPrefix, entryNum, 0, kind, id))
-        || this.reader.hasReceipt(op, `${idemPrefix}:${entryNum}:0:${kind}:${id}`)
       );
       if (this.entryHasCommittedReceipt(entries[idx]!, hasPrimaryReceipt)) {
         return idx;

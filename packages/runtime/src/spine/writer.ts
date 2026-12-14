@@ -19,6 +19,7 @@ import {
 import {
   assertCanonicalIdemPrefix,
   memberCompositeId,
+  parseDeterministicShadowIdem,
   SPINE_COLLECTIONS,
   SPINE_DEFAULT_PREVIEW_CHARS,
   SPINE_INLINE_BODY_LIMIT_BYTES,
@@ -776,9 +777,42 @@ export class SpineWriter {
     const newlyCreatedBlobs: string[] = [];
 
     try {
+      const wm = options?.shadowWatermark;
+      let wmPrefix: string | null = null;
+      if (wm) {
+        wmPrefix = assertCanonicalIdemPrefix(wm.idemPrefix, "shadowWatermark.idemPrefix");
+        if (!Number.isSafeInteger(wm.startEntryIndex) || wm.startEntryIndex < 0) {
+          throw new SpineError(400, "invalid_command", "shadowWatermark.startEntryIndex must be a non-negative integer.");
+        }
+        if (!Number.isSafeInteger(wm.committedEndExclusive) || wm.committedEndExclusive < wm.startEntryIndex) {
+          throw new SpineError(
+            400,
+            "invalid_command",
+            "shadowWatermark.committedEndExclusive must be an integer >= startEntryIndex.",
+          );
+        }
+      }
       for (let i = 0; i < commands.length; i += 1) {
         const cmd = commands[i];
         validateSpineCommand(cmd);
+        if (wm && wmPrefix !== null) {
+          const parsed = parseDeterministicShadowIdem(cmd.idem);
+          if (
+            parsed
+            && (
+              parsed.idemPrefix !== wmPrefix
+              || parsed.entryIndex < wm.startEntryIndex
+              || parsed.entryIndex >= wm.committedEndExclusive
+            )
+          ) {
+            throw new SpineError(
+              400,
+              "invalid_command",
+              `Deterministic command (${parsed.idemPrefix}:${parsed.entryIndex}) falls outside shadowWatermark [${wm.startEntryIndex}, ${wm.committedEndExclusive}) for "${wmPrefix}".`,
+              { command: parsed, shadowWatermark: wm },
+            );
+          }
+        }
         if (cmd.op === "message.post") {
           const prepared = this.prepareMessageOutsideTx(cmd.record);
           preparedMessages.set(i, prepared);
