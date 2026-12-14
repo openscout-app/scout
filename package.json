@@ -20,6 +20,7 @@
     "jimp": "1.6.1"
   },
   "scripts": {
+    "perf:soak": "bun packages/runtime/src/perf-harness/cli.ts",
     "dev": "bun run cli:dev",
     "scout:tui": "bun packages/cli/src/main.ts tui",
     "build": "bun run cli:build",
