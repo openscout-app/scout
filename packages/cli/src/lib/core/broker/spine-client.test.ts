@@ -957,6 +957,25 @@ describe("Wave 2c CLI & MCP Spine cutover", () => {
           { "Scout-Seq": "2", "Scout-Store": "store_b:2" },
         );
       }
+      if (url.pathname === "/v1/flight") {
+        return jsonResponse(
+          {
+            items: [
+              {
+                id: "flt-409",
+                invocationId: "inv-409",
+                requesterId: "operator",
+                targetActorId: "agent-1",
+                state: getCount <= 1 ? "running" : "completed",
+                ...(getCount > 1 ? { output: "recovered-after-409" } : {}),
+              },
+            ],
+            hasMore: false,
+          },
+          200,
+          { "Scout-Seq": getCount <= 1 ? "10" : "2", "Scout-Store": getCount <= 1 ? "store_a:1" : "store_b:2" },
+        );
+      }
       if (url.pathname === "/v1/changes/stream") {
         streamCount += 1;
         return jsonResponse(
@@ -993,6 +1012,24 @@ describe("Wave 2c CLI & MCP Spine cutover", () => {
               targetActorId: "agent-1",
               state: "running",
             },
+          },
+          200,
+          { "Scout-Seq": "5", "Scout-Store": "store_c:1" },
+        );
+      }
+      if (url.pathname === "/v1/flight") {
+        return jsonResponse(
+          {
+            items: [
+              {
+                id: "flt-410",
+                invocationId: "inv-410",
+                requesterId: "operator",
+                targetActorId: "agent-1",
+                state: "running",
+              },
+            ],
+            hasMore: false,
           },
           200,
           { "Scout-Seq": "5", "Scout-Store": "store_c:1" },
@@ -1229,6 +1266,24 @@ describe("Wave 2c CLI & MCP Spine cutover", () => {
                 targetActorId: "agent-1",
                 state: "running",
               },
+            },
+            200,
+            { "Scout-Seq": "3", "Scout-Store": "store_1:1" },
+          );
+        }
+        if (url.pathname === "/v1/flight") {
+          return jsonResponse(
+            {
+              items: [
+                {
+                  id: "flt-500-sse",
+                  invocationId: "inv-500-sse",
+                  requesterId: "operator",
+                  targetActorId: "agent-1",
+                  state: "running",
+                },
+              ],
+              hasMore: false,
             },
             200,
             { "Scout-Seq": "3", "Scout-Store": "store_1:1" },
@@ -3086,6 +3141,411 @@ describe("Wave 2c CLI & MCP Spine cutover", () => {
           expect(updates.some((u) => u.includes("STALE"))).toBe(false);
           expect(live.seenPaths.some((p) => p.includes("/v1/snapshot"))).toBe(false);
         }
+      }
+    }
+  });
+
+  test("R9-B1 regression: unresolved superseded flight marks Spine observed so subsequent 404 fails closed without legacy fallback", async () => {
+    isolateOpenScoutEnv();
+
+    for (const mode of ["primary", "shadow"] as const) {
+      for (const useStream of [true, false]) {
+        const nodeId = `node_r9b1_${mode}_${useStream ? "sse" : "poll"}`;
+        const prefix = mode === "primary" ? "/v1" : "/spine/v1";
+        let initialGetDone = false;
+        let listCount = 0;
+        const legacyCalls: string[] = [];
+
+        const live = startLiveSpineServer({
+          nodeId,
+          mountMode: mode,
+          extraHandler: (req, url) => {
+            if (
+              url.pathname.startsWith("/v1/flights/")
+              || url.pathname.startsWith("/v1/invocations/")
+              || url.pathname === "/v1/snapshot"
+            ) {
+              legacyCalls.push(`${req.method} ${url.pathname}${url.search}`);
+              return jsonResponse({
+                id: "flight-local",
+                invocationId: "inv-task",
+                requesterId: "operator",
+                targetAgentId: "agent-local",
+                state: "completed",
+                output: "STALE_LEGACY",
+              });
+            }
+            if (url.pathname === `${prefix}/flight/flight-local`) {
+              if (!initialGetDone) {
+                initialGetDone = true;
+                return null;
+              }
+              return jsonResponse({ error: "not_found" }, 404);
+            }
+            if (url.pathname === `${prefix}/flight` && url.searchParams.get("invocationId") === "inv-task") {
+              listCount += 1;
+              if (listCount === 1) return null;
+              return jsonResponse({ error: "not_found" }, 404);
+            }
+            if (initialGetDone && url.pathname === `${prefix}/changes/stream`) {
+              return jsonResponse({ error: "not_found" }, 404);
+            }
+            return null;
+          },
+        });
+
+        // Commit only flight-local superseded by absent flight-home so hasTrackedFlight stays false!
+        live.kernel.writer.commit({
+          op: "flight.put",
+          idem: `r9b1:${mode}:${useStream}:local:superseded`,
+          record: {
+            id: "flight-local",
+            invocationId: "inv-task",
+            generation: 1,
+            requesterId: "operator",
+            targetActorId: "agent-local",
+            targetAgentId: "agent-local",
+            state: "running",
+            startedAt: 1_710_000_000_100,
+            metadata: {
+              supersededByFlightId: "flight-home",
+            },
+          },
+        });
+
+        process.env.OPENSCOUT_SPINE_MODE = mode;
+        live.seenPaths.length = 0;
+
+        let err: unknown;
+        try {
+          await waitForScoutFlight(live.baseUrl, "flight-local", {
+            useStream,
+            timeoutSeconds: 1,
+            pollIntervalMs: 20,
+          });
+        } catch (caught) {
+          err = caught;
+        }
+
+        expect(initialGetDone).toBe(true);
+        expect(err).toBeInstanceOf(SpineTransportError);
+        expect((err as SpineTransportError).status).toBe(404);
+        expect(legacyCalls).toEqual([]);
+        expect(live.seenPaths.some((p) => p.includes("/v1/flights/") || p.includes("/v1/snapshot"))).toBe(false);
+      }
+    }
+  });
+
+  test("R9-B2 regression: reconcileInvocationFlight enforces Math.max(trackedGeneration, candidateGeneration) floor during GET-to-list races", async () => {
+    isolateOpenScoutEnv();
+
+    for (const mode of ["primary", "shadow"] as const) {
+      for (const useStream of [true, false]) {
+        const prefix = mode === "primary" ? "/v1" : "/spine/v1";
+
+        // Case 1: Initial GET returns flight-home gen 2 running -> right before list, commit gen 1 completed "STALE", then gen 2 completed "peer finished".
+        {
+          const nodeId = `node_r9b2_c1_${mode}_${useStream ? "sse" : "poll"}`;
+          let injectedStale = false;
+          const timers: ReturnType<typeof setTimeout>[] = [];
+          const live = startLiveSpineServer({
+            nodeId,
+            mountMode: mode,
+            extraHandler: (_req, url) => {
+              if (!injectedStale && url.pathname === `${prefix}/flight` && url.searchParams.get("invocationId") === "inv-task") {
+                injectedStale = true;
+                live.kernel.writer.commit({
+                  op: "flight.put",
+                  idem: `r9b2:c1:${mode}:${useStream}:g1stale`,
+                  record: {
+                    id: "flight-home",
+                    invocationId: "inv-task",
+                    generation: 1,
+                    requesterId: "operator",
+                    targetActorId: "agent-home",
+                    targetAgentId: "agent-home",
+                    state: "completed",
+                    output: "STALE",
+                    completedAt: 1_710_000_000_250,
+                  },
+                });
+                timers.push(setTimeout(() => {
+                  live.kernel.writer.commit({
+                    op: "flight.put",
+                    idem: `r9b2:c1:${mode}:${useStream}:g2done`,
+                    record: {
+                      id: "flight-home",
+                      invocationId: "inv-task",
+                      generation: 2,
+                      requesterId: "operator",
+                      targetActorId: "agent-home",
+                      targetAgentId: "agent-home",
+                      state: "completed",
+                      output: "peer finished",
+                      completedAt: 1_710_000_000_300,
+                    },
+                  });
+                }, 40));
+              }
+              return null;
+            },
+          });
+
+          live.kernel.writer.commit({
+            op: "flight.put",
+            idem: `r9b2:c1:${mode}:${useStream}:g2run`,
+            record: {
+              id: "flight-home",
+              invocationId: "inv-task",
+              generation: 2,
+              requesterId: "operator",
+              targetActorId: "agent-home",
+              targetAgentId: "agent-home",
+              state: "running",
+              startedAt: 1_710_000_000_200,
+            },
+          });
+
+          process.env.OPENSCOUT_SPINE_MODE = mode;
+          live.seenPaths.length = 0;
+
+          const updates: string[] = [];
+          let result;
+          try {
+            result = await waitForScoutFlight(live.baseUrl, "flight-home", {
+              useStream,
+              timeoutSeconds: 2,
+              pollIntervalMs: 20,
+              onUpdate: (f) => updates.push(`${f.id}:${f.state}:${f.output ?? ""}`),
+            });
+          } finally {
+            for (const t of timers) clearTimeout(t);
+          }
+
+          expect(injectedStale).toBe(true);
+          expect(result.id).toBe("flight-home");
+          expect(result.state).toBe("completed");
+          expect(result.output).toBe("peer finished");
+          expect(updates.some((u) => u.includes("STALE"))).toBe(false);
+          expect(live.seenPaths.some((p) => p.includes("/v1/snapshot"))).toBe(false);
+        }
+
+        // Case 2: Adopt gen 2 running -> commit gen 3 running at 30ms -> during its list, commit gen 2 completed "STALE", then gen 3 completed "gen3 done".
+        {
+          const nodeId = `node_r9b2_c2_${mode}_${useStream ? "sse" : "poll"}`;
+          let gen3Committed = false;
+          let injectedGen2Stale = false;
+          const timers: ReturnType<typeof setTimeout>[] = [];
+          const live = startLiveSpineServer({
+            nodeId,
+            mountMode: mode,
+            extraHandler: (_req, url) => {
+              if (
+                gen3Committed
+                && !injectedGen2Stale
+                && url.pathname === `${prefix}/flight`
+                && url.searchParams.get("invocationId") === "inv-task"
+              ) {
+                injectedGen2Stale = true;
+                live.kernel.writer.commit({
+                  op: "flight.put",
+                  idem: `r9b2:c2:${mode}:${useStream}:g2stale`,
+                  record: {
+                    id: "flight-home",
+                    invocationId: "inv-task",
+                    generation: 2,
+                    requesterId: "operator",
+                    targetActorId: "agent-home",
+                    targetAgentId: "agent-home",
+                    state: "completed",
+                    output: "STALE",
+                    completedAt: 1_710_000_000_350,
+                  },
+                });
+                timers.push(setTimeout(() => {
+                  live.kernel.writer.commit({
+                    op: "flight.put",
+                    idem: `r9b2:c2:${mode}:${useStream}:g3done`,
+                    record: {
+                      id: "flight-home",
+                      invocationId: "inv-task",
+                      generation: 3,
+                      requesterId: "operator",
+                      targetActorId: "agent-home",
+                      targetAgentId: "agent-home",
+                      state: "completed",
+                      output: "gen3 done",
+                      completedAt: 1_710_000_000_400,
+                    },
+                  });
+                }, 40));
+              }
+              return null;
+            },
+          });
+
+          live.kernel.writer.commit({
+            op: "flight.put",
+            idem: `r9b2:c2:${mode}:${useStream}:g2run`,
+            record: {
+              id: "flight-home",
+              invocationId: "inv-task",
+              generation: 2,
+              requesterId: "operator",
+              targetActorId: "agent-home",
+              targetAgentId: "agent-home",
+              state: "running",
+              startedAt: 1_710_000_000_200,
+            },
+          });
+
+          process.env.OPENSCOUT_SPINE_MODE = mode;
+          live.seenPaths.length = 0;
+
+          const updates: string[] = [];
+          const waitPromise = waitForScoutFlight(live.baseUrl, "flight-home", {
+            useStream,
+            timeoutSeconds: 2,
+            pollIntervalMs: 20,
+            onUpdate: (f) => updates.push(`${f.id}:${f.state}:${f.output ?? ""}`),
+          });
+
+          timers.push(setTimeout(() => {
+            gen3Committed = true;
+            live.kernel.writer.commit({
+              op: "flight.put",
+              idem: `r9b2:c2:${mode}:${useStream}:g3run`,
+              record: {
+                id: "flight-home",
+                invocationId: "inv-task",
+                generation: 3,
+                requesterId: "operator",
+                targetActorId: "agent-home",
+                targetAgentId: "agent-home",
+                state: "running",
+                summary: "gen3-running",
+                startedAt: 1_710_000_000_300,
+              },
+            });
+          }, 30));
+
+          let result;
+          try {
+            result = await waitPromise;
+          } finally {
+            for (const t of timers) clearTimeout(t);
+          }
+
+          expect(injectedGen2Stale).toBe(true);
+          expect(result.id).toBe("flight-home");
+          expect(result.state).toBe("completed");
+          expect(result.output).toBe("gen3 done");
+          expect(updates.some((u) => u.includes("STALE"))).toBe(false);
+          expect(live.seenPaths.some((p) => p.includes("/v1/snapshot"))).toBe(false);
+        }
+      }
+    }
+  });
+
+  test("R9-B3 regression: mid-wait provenance-free 404 on reconcileInvocationFlight list propagates SpineTransportError(404) with 0 legacy calls", async () => {
+    isolateOpenScoutEnv();
+
+    for (const mode of ["primary", "shadow"] as const) {
+      for (const useStream of [true, false]) {
+        const nodeId = `node_r9b3_${mode}_${useStream ? "sse" : "poll"}`;
+        const prefix = mode === "primary" ? "/v1" : "/spine/v1";
+        let listCalls = 0;
+        const legacyCalls: string[] = [];
+        const timers: ReturnType<typeof setTimeout>[] = [];
+
+        const live = startLiveSpineServer({
+          nodeId,
+          mountMode: mode,
+          extraHandler: (req, url) => {
+            if (
+              url.pathname.startsWith("/v1/flights/")
+              || url.pathname.startsWith("/v1/invocations/")
+              || url.pathname === "/v1/snapshot"
+            ) {
+              legacyCalls.push(`${req.method} ${url.pathname}${url.search}`);
+              return jsonResponse({
+                id: "flight-home",
+                invocationId: "inv-task",
+                requesterId: "operator",
+                targetAgentId: "agent-home",
+                state: "completed",
+                output: "STALE_LEGACY",
+              });
+            }
+            if (url.pathname === `${prefix}/flight` && url.searchParams.get("invocationId") === "inv-task") {
+              listCalls += 1;
+              if (listCalls >= 2) {
+                return jsonResponse({ error: "not_found" }, 404);
+              }
+            }
+            return null;
+          },
+        });
+
+        live.kernel.writer.commit({
+          op: "flight.put",
+          idem: `r9b3:${mode}:${useStream}:g2run`,
+          record: {
+            id: "flight-home",
+            invocationId: "inv-task",
+            generation: 2,
+            requesterId: "operator",
+            targetActorId: "agent-home",
+            targetAgentId: "agent-home",
+            state: "running",
+            startedAt: 1_710_000_000_200,
+          },
+        });
+
+        process.env.OPENSCOUT_SPINE_MODE = mode;
+        live.seenPaths.length = 0;
+
+        const waitPromise = waitForScoutFlight(live.baseUrl, "flight-home", {
+          useStream,
+          timeoutSeconds: 2,
+          pollIntervalMs: 20,
+        });
+
+        if (useStream) {
+          // Trigger a second non-terminal SSE event so reconcileInvocationFlight calls list("flight", ...) a 2nd time!
+          timers.push(setTimeout(() => {
+            live.kernel.writer.commit({
+              op: "flight.put",
+              idem: `r9b3:${mode}:${useStream}:g2progress`,
+              record: {
+                id: "flight-home",
+                invocationId: "inv-task",
+                generation: 2,
+                requesterId: "operator",
+                targetActorId: "agent-home",
+                targetAgentId: "agent-home",
+                state: "running",
+                summary: "still-working",
+                startedAt: 1_710_000_000_200,
+              },
+            });
+          }, 30));
+        }
+
+        let err: unknown;
+        try {
+          await waitPromise;
+        } catch (caught) {
+          err = caught;
+        } finally {
+          for (const t of timers) clearTimeout(t);
+        }
+
+        expect(listCalls).toBeGreaterThanOrEqual(2);
+        expect(err).toBeInstanceOf(SpineTransportError);
+        expect((err as SpineTransportError).status).toBe(404);
+        expect(legacyCalls).toEqual([]);
+        expect(live.seenPaths.some((p) => p.includes("/v1/flights/") || p.includes("/v1/snapshot"))).toBe(false);
       }
     }
   });

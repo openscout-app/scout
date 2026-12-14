@@ -1183,6 +1183,7 @@ export async function waitForSpineFlight(
   let currentFlightId = startedWithInvocationId ? "" : flightId;
   let trackedGeneration = 0;
   let hasTrackedFlight = false;
+  let spineObserved = false;
   let handedOffFromFlightId: string | undefined;
   let lastFlight: ScoutFlightRecord | null = null;
   let lastFlightId = "";
@@ -1459,6 +1460,7 @@ export async function waitForSpineFlight(
       { filter: { invocationId: invId }, limit: 20 },
       { signal },
     );
+    spineObserved = true;
     const ranked: Array<{
       flight: ScoutFlightRecord;
       generation: number;
@@ -1519,6 +1521,7 @@ export async function waitForSpineFlight(
     if (!canAdoptReplacementFlight(candidate, candidateGeneration)) {
       return { flight: null, generation: trackedGeneration };
     }
+    const floorGeneration = Math.max(trackedGeneration, candidateGeneration);
     if (exactFlight) return { flight: candidate, generation: candidateGeneration };
 
     const invId = trackedInvocationId || candidate.invocationId;
@@ -1527,19 +1530,22 @@ export async function waitForSpineFlight(
       if (!invId) return { flight: null, generation: candidateGeneration };
       try {
         const got = await client.get<Record<string, unknown>>("flight", replacementId, { signal });
+        spineObserved = true;
         const parsedRep = parseSpineFlightOrThrow(got.record, `GET /v1/flight/${replacementId}`, got.meta);
         if (
           parsedRep.flight.id === replacementId
           && parsedRep.flight.invocationId === invId
           && !supersededReplacementFlightId(parsedRep.flight)
-          && canAdoptReplacementFlight(parsedRep.flight, parsedRep.generation, true)
+          && parsedRep.generation >= floorGeneration
+          && (parsedRep.flight.id === candidate.id || canAdoptReplacementFlight(parsedRep.flight, parsedRep.generation, true))
         ) {
           return { flight: parsedRep.flight, generation: parsedRep.generation, meta: got.meta };
         }
       } catch (error) {
-        if (!(error instanceof SpineError && error.status === 404)) {
+        if (!(error instanceof SpineError && error.status === 404 && !isSpineRouteNotFoundError(error))) {
           throw error;
         }
+        spineObserved = true;
       }
       const listed = await findLatestInvocationFlight(invId, signal);
       if (
@@ -1547,6 +1553,7 @@ export async function waitForSpineFlight(
         && listed.flight.id !== candidate.id
         && listed.flight.invocationId === invId
         && !supersededReplacementFlightId(listed.flight)
+        && listed.generation >= floorGeneration
         && canAdoptReplacementFlight(listed.flight, listed.generation, true)
       ) {
         return { flight: listed.flight, generation: listed.generation, meta: listed.meta };
@@ -1562,23 +1569,17 @@ export async function waitForSpineFlight(
     // handoff flight (e.g. gen 2 completed before wait started or during resync)
     // is discovered immediately without missing it in SSE `after=headSeq`.
     if (!isTerminalFlightState(candidate.state) && invId) {
-      try {
-        const listed = await findLatestInvocationFlight(invId, signal);
-        if (
-          listed.flight
-          && listed.flight.invocationId === invId
-          && !supersededReplacementFlightId(listed.flight)
-          && canAdoptReplacementFlight(listed.flight, listed.generation)
-        ) {
-          return { flight: listed.flight, generation: listed.generation, meta: listed.meta };
-        }
-        return { flight: candidate, generation: candidateGeneration, meta: listed.meta };
-      } catch (error) {
-        if (isSpineRouteNotFoundError(error)) {
-          return { flight: candidate, generation: candidateGeneration };
-        }
-        throw error;
+      const listed = await findLatestInvocationFlight(invId, signal);
+      if (
+        listed.flight
+        && listed.flight.invocationId === invId
+        && !supersededReplacementFlightId(listed.flight)
+        && listed.generation >= floorGeneration
+        && (listed.flight.id === candidate.id || canAdoptReplacementFlight(listed.flight, listed.generation))
+      ) {
+        return { flight: listed.flight, generation: listed.generation, meta: listed.meta };
       }
+      return { flight: candidate, generation: candidateGeneration, meta: listed.meta };
     }
 
     return { flight: candidate, generation: candidateGeneration };
@@ -1619,6 +1620,7 @@ export async function waitForSpineFlight(
         const got = await runWithBudget((signal) =>
           client.get<Record<string, unknown>>("flight", currentFlightId, { signal }),
         );
+        spineObserved = true;
         pointMeta = got.meta;
         const parsed = parseSpineFlightOrThrow(got.record, `GET /v1/flight/${currentFlightId}`, got.meta);
         if (parsed.flight.id !== currentFlightId) {
@@ -1648,12 +1650,13 @@ export async function waitForSpineFlight(
         throw toAbortError(options.signal.reason, error);
       }
       if (isSpineRouteNotFoundError(error)) {
-        if (!hasTrackedFlight && options.legacyFallback) {
+        if (!spineObserved && options.legacyFallback) {
           return await runLegacyFallback(options.legacyFallback);
         }
         throw error;
       }
       if (error instanceof SpineError && error.status === 404) {
+        spineObserved = true;
         // Spine IS mounted, and the specific flight record was not found.
         if (!exactFlight && trackedInvocationId) {
           const listed = await runWithBudget((signal) =>
@@ -1720,10 +1723,11 @@ export async function waitForSpineFlight(
     if (afterSeq === null) {
       try {
         const headRes = await runWithBudget((signal) => client.head({ signal }));
+        spineObserved = true;
         afterSeq = headRes.head.seq;
         storeEpoch ??= headRes.meta.store ?? (headRes.head.storeEpoch || undefined);
       } catch (error) {
-        if (isSpineRouteNotFoundError(error) && !hasTrackedFlight && options.legacyFallback) {
+        if (isSpineRouteNotFoundError(error) && !spineObserved && options.legacyFallback) {
           return await runLegacyFallback(options.legacyFallback);
         }
         throw error;
@@ -1746,6 +1750,7 @@ export async function waitForSpineFlight(
         signal: streamLinked.signal,
         reconnect: false,
       })) {
+        spineObserved = true;
         consecutiveResyncs = 0;
 
         if (options.signal?.aborted) {
@@ -1866,7 +1871,7 @@ export async function waitForSpineFlight(
         throw makeTimeoutError();
       }
       if (isSpineRouteNotFoundError(error)) {
-        if (!hasTrackedFlight && options.legacyFallback) {
+        if (!spineObserved && options.legacyFallback) {
           return await runLegacyFallback(options.legacyFallback);
         }
         throw error;
