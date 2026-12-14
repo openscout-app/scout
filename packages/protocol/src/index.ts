@@ -135,6 +135,7 @@ export { isSkillFolderName } from "./skills.js";
 export type { ScoutSkillSummary, ScoutSkillTarget, ScoutSkillRunRequest, ScoutSkillRunResult } from "./skills.js";
 export * from "./session-hub.js";
 export * from "./checkpoint.js";
+export * from "./checkpoint-review.js";
 export * from "./scope-taxonomy.js";
 export * from "./scope.js";
 export * from "./role-stage.js";
