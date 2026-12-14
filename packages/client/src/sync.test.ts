@@ -592,13 +592,16 @@ describe("SpineSyncEngine 3-step loop & resync recovery", () => {
       }
     }
 
-    // 8. B12: contradictory Wave 1 composite SSE body (storeId:"store-1", storeEpoch:2 OR storeId:"other", storeEpoch:1) leaves sync state untouched.
+    // 8. B12/B13/B14: contradictory or malformed SSE body / header-vs-event contradiction fails closed with 0 resync loop and untouched state.
     for (const badFrame of [
       'id: store-1:1:9\ndata: {"seq":9,"storeId":"store-1","storeEpoch":2,"coll":"messages","id":"poison","op":"upsert","record":{"id":"poison","seq":9,"rev":1}}\n\n',
       'id: store-1:1:9\ndata: {"seq":9,"storeId":"other","storeEpoch":1,"coll":"messages","id":"poison","op":"upsert","record":{"id":"poison","seq":9,"rev":1}}\n\n',
+      'id: store-1:1:9\ndata: {"seq":9,"storeId":42,"storeEpoch":"store-1:1","coll":"messages","id":"poison","op":"upsert","record":{"id":"poison","seq":9,"rev":1}}\n\n',
+      'id: store-1:2:9\ndata: {"seq":9,"storeId":"store-1","storeEpoch":2,"coll":"messages","id":"poison","op":"upsert","record":{"id":"poison","seq":9,"rev":1}}\n\n',
     ]) {
       let errResolve!: (e: Error) => void;
       const errPromise = new Promise<Error>((r) => { errResolve = r; });
+      let resyncCount = 0;
       const b12Client = createSpineClient({
         baseUrl: "http://localhost",
         fetch: async (url) => {
@@ -618,11 +621,13 @@ describe("SpineSyncEngine 3-step loop & resync recovery", () => {
       const b12Engine = createSyncEngine({
         client: b12Client,
         mounted: [{ collection: "messages" }],
+        onResync: () => { resyncCount += 1; },
         onError: (e) => { errResolve(e); },
       });
       try {
         await b12Engine.start();
         await errPromise;
+        expect(resyncCount).toBe(0);
         expect(b12Engine.storeEpoch).toBe("store-1:1");
         expect(b12Engine.seq).toBe(5);
         expect(b12Engine.store.get<{ body: string }>("messages", "seed-1")?.body).toBe("intact");

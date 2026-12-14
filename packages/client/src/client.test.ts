@@ -519,6 +519,11 @@ describe("@openscout/client transport & six wire shapes", () => {
       { body: '{"nodeId":"n","storeId":"A","storeEpoch":"B","seq":9}', headers: { "Scout-Seq": "9", "Scout-Store": "B" } },
       { body: '{"nodeId":"n","storeEpoch":"B","storeId":"A","seq":9}', headers: { "Scout-Seq": "9", "Scout-Store": "B" } },
       { body: '{"nodeId":"n","storeId":"store-1","storeEpoch":1,"seq":9}', headers: { "Scout-Seq": "9", "Scout-Store": "store-1:2" } },
+      { body: '{"nodeId":"n","storeId":42,"storeEpoch":"ep","seq":9}', headers: { "Scout-Seq": "9", "Scout-Store": "ep" } },
+      { body: '{"nodeId":"n","storeId":"   ","storeEpoch":"ep","seq":9}', headers: { "Scout-Seq": "9", "Scout-Store": "ep" } },
+      { body: '{"nodeId":"n","storeId":null,"storeEpoch":"ep","seq":9}', headers: { "Scout-Seq": "9", "Scout-Store": "ep" } },
+      { body: '{"nodeId":"n","storeId":"ep","storeEpoch":"   ","seq":9}', headers: { "Scout-Seq": "9", "Scout-Store": "ep" } },
+      { body: '{"nodeId":"n","storeId":"ep","storeEpoch":null,"seq":9}', headers: { "Scout-Seq": "9", "Scout-Store": "ep" } },
     ]) {
       const badHeadClient = createSpineClient({
         baseUrl: "http://localhost",
@@ -602,6 +607,9 @@ describe("@openscout/client transport & six wire shapes", () => {
       [mkSseClient, 'id: ep:9\ndata: {"seq":9,"storeEpoch":"other","coll":"messages","id":"m1","op":"upsert","record":{"id":"m1"}}\n\n'],
       [mkWave1SseClient, 'id: store-1:1:9\ndata: {"seq":9,"storeId":"store-1","storeEpoch":2,"coll":"messages","id":"m1","op":"upsert","record":{"id":"m1"}}\n\n'],
       [mkWave1SseClient, 'id: store-1:1:9\ndata: {"seq":9,"storeId":"other","storeEpoch":1,"coll":"messages","id":"m1","op":"upsert","record":{"id":"m1"}}\n\n'],
+      [mkWave1SseClient, 'id: store-1:1:9\ndata: {"seq":9,"storeId":42,"storeEpoch":"store-1:1","coll":"messages","id":"m1","op":"upsert","record":{"id":"m1"}}\n\n'],
+      [mkWave1SseClient, 'id: store-1:1:9\ndata: {"seq":9,"storeId":" ","storeEpoch":"store-1:1","coll":"messages","id":"m1","op":"upsert","record":{"id":"m1"}}\n\n'],
+      [mkWave1SseClient, 'id: store-1:2:9\ndata: {"seq":9,"storeId":"store-1","storeEpoch":2,"coll":"messages","id":"m1","op":"upsert","record":{"id":"m1"}}\n\n'],
     ] as const) {
       let retries = 0;
       const yielded: SpineChangeEvent[] = [];

@@ -127,18 +127,29 @@ function resolveStoreProvenance(
   label: string,
 ): { storeId: string; storeEpoch: string } {
   const expected = expectedStore?.trim() || "";
-  const bodyStoreId = typeof raw.storeId === "string" ? raw.storeId.trim() : "";
+  let bodyStoreId = "";
+  if (raw.storeId !== undefined) {
+    if (typeof raw.storeId !== "string" || raw.storeId.trim().length === 0) {
+      throw new SpineTransportError(`Invalid spine ${label} storeId`, { meta, retryable: false });
+    }
+    bodyStoreId = raw.storeId.trim();
+  }
   let bodyStoreEpoch = "";
   const numericEpoch = typeof raw.storeEpoch === "number";
-  if (typeof raw.storeEpoch === "string") {
-    bodyStoreEpoch = raw.storeEpoch.trim();
-  } else if (numericEpoch) {
-    if (!Number.isSafeInteger(raw.storeEpoch as number) || (raw.storeEpoch as number) < 0) {
-      throw new SpineTransportError(`Invalid spine ${label} storeEpoch: ${String(raw.storeEpoch)}`, { meta, retryable: false });
+  if (raw.storeEpoch !== undefined) {
+    if (typeof raw.storeEpoch === "string") {
+      if (raw.storeEpoch.trim().length === 0) {
+        throw new SpineTransportError(`Invalid spine ${label} storeEpoch`, { meta, retryable: false });
+      }
+      bodyStoreEpoch = raw.storeEpoch.trim();
+    } else if (numericEpoch) {
+      if (!Number.isSafeInteger(raw.storeEpoch as number) || (raw.storeEpoch as number) < 0) {
+        throw new SpineTransportError(`Invalid spine ${label} storeEpoch: ${String(raw.storeEpoch)}`, { meta, retryable: false });
+      }
+      bodyStoreEpoch = String(raw.storeEpoch);
+    } else {
+      throw new SpineTransportError(`Invalid spine ${label} storeEpoch type`, { meta, retryable: false });
     }
-    bodyStoreEpoch = String(raw.storeEpoch);
-  } else if (raw.storeEpoch !== undefined && raw.storeEpoch !== null) {
-    throw new SpineTransportError(`Invalid spine ${label} storeEpoch type`, { meta, retryable: false });
   }
 
   let storeEpoch: string;
@@ -397,6 +408,12 @@ export class SpineClient {
           if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) continue;
           const parsedId = parseEventIdStrict(frame.id, stream.meta);
           const event = normalizeChangeEvent<T>(parsed as Record<string, unknown>, currentStore ?? stream.meta.store ?? "", parsedId, stream.meta);
+          if (stream.meta.store && event.storeEpoch && event.storeEpoch !== stream.meta.store) {
+            throw new SpineTransportError(
+              `Contradictory SSE response: header Scout-Store (${stream.meta.store}) !== event storeEpoch (${event.storeEpoch})`,
+              { meta: stream.meta, retryable: false },
+            );
+          }
           assertStoreEpoch(currentStore, event.storeEpoch, cursorSeq, stream.meta, event.seq);
           if (!currentStore && event.storeEpoch) currentStore = event.storeEpoch;
           if (event.seq <= cursorSeq) continue;
