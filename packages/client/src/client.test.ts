@@ -694,13 +694,13 @@ describe("@openscout/client transport & six wire shapes", () => {
     expect(sentBodies[1]).not.toContain("mutated-after-send");
   });
 
-  test("sends x-openscout-spine: 1 on every HTTP and SSE request", async () => {
-    const seenHeaders: Array<{ url: string; method: string; spineHeader: string | null }> = [];
+  test("routes list('node') to /v1/nodes without sending any custom x-openscout-spine header", async () => {
+    const seen: Array<{ url: string; method: string; spineHeader: string | null }> = [];
     const client = createSpineClient({
       baseUrl: "http://localhost",
       fetch: async (url, init) => {
         const headers = new Headers(init?.headers as HeadersInit | undefined);
-        seenHeaders.push({
+        seen.push({
           url: String(url),
           method: init?.method ?? "GET",
           spineHeader: headers.get("x-openscout-spine"),
@@ -708,7 +708,7 @@ describe("@openscout/client transport & six wire shapes", () => {
         if (String(url).includes("/v1/changes/stream")) {
           const stream = new ReadableStream({
             start(controller) {
-              controller.enqueue(new TextEncoder().encode("id: ep:1\ndata: {\"seq\":1,\"collection\":\"messages\",\"id\":\"m1\"}\n\n"));
+              controller.enqueue(new TextEncoder().encode("id: ep:1\ndata: {\"seq\":1,\"collection\":\"message\",\"id\":\"m1\"}\n\n"));
               controller.close();
             },
           });
@@ -726,6 +726,7 @@ describe("@openscout/client transport & six wire shapes", () => {
 
     await client.head();
     await client.list("node");
+    await client.get("node", "node-1");
     await client.command({ operation: "actor.put", payload: { id: "a1" }, idem: "idem-hdr-1" });
     const ac = new AbortController();
     for await (const _ of client.streamChanges({ after: 0, signal: ac.signal })) {
@@ -733,9 +734,13 @@ describe("@openscout/client transport & six wire shapes", () => {
       break;
     }
 
-    expect(seenHeaders).toHaveLength(4);
-    for (const entry of seenHeaders) {
-      expect(entry.spineHeader).toBe("1");
-    }
+    expect(seen.map((entry) => `${entry.method} ${new URL(entry.url).pathname}`)).toEqual([
+      "GET /v1/head",
+      "GET /v1/nodes",
+      "GET /v1/node/node-1",
+      "POST /v1/commands",
+      "GET /v1/changes/stream",
+    ]);
+    expect(seen.every((entry) => entry.spineHeader === null)).toBe(true);
   });
 });

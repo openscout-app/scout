@@ -1,8 +1,7 @@
 import { homedir } from "node:os";
 import { resolve } from "node:path";
 
-import { scoutBrokerPaths, type AgentEndpoint, type NodeDefinition } from "@openscout/protocol";
-import { requestScoutBrokerJson } from "@openscout/runtime/client";
+import type { AgentEndpoint } from "@openscout/protocol";
 import { resolveBrokerControlUrl } from "@openscout/runtime/config";
 import {
   gcScoutWorktrees,
@@ -10,6 +9,8 @@ import {
   type ScoutWorktreeGcReport,
   type ScoutWorktreeList,
 } from "@openscout/runtime/harnesses";
+
+import { createCliSpineClient, loadSpineLiveSessionContext } from "../../lib/core/broker/spine-client.ts";
 
 import { defaultScoutContextDirectory, type ScoutCommandContext } from "../context.ts";
 import { ScoutCliError } from "../errors.ts";
@@ -92,17 +93,14 @@ async function readActivePaths(context: ScoutCommandContext): Promise<ReadonlySe
   const paths = new Set([context.cwd]);
   try {
     const baseUrl = context.env.OPENSCOUT_BROKER_URL?.trim() || resolveBrokerControlUrl();
-    const options = {
+    const client = createCliSpineClient(baseUrl, {
       socketPath: context.env.OPENSCOUT_BROKER_SOCKET_PATH?.trim() || undefined,
+    });
+    const live = await loadSpineLiveSessionContext(client, {
       signal: AbortSignal.timeout(2_000),
-    };
-    const [{ endpoints }, node] = await Promise.all([
-      requestScoutBrokerJson<{ endpoints: AgentEndpoint[] }>(baseUrl, scoutBrokerPaths.v1.endpoints, options),
-      // If the node read fails, keep matching paths from any returned endpoint.
-      requestScoutBrokerJson<Pick<NodeDefinition, "id">>(baseUrl, scoutBrokerPaths.v1.node, options).catch(() => null),
-    ]);
-    for (const endpoint of endpoints) {
-      if (node?.id && endpoint.nodeId !== node.id) continue;
+    });
+    for (const endpoint of Object.values(live.endpoints)) {
+      if (live.nodeId && endpoint.nodeId !== live.nodeId) continue;
       if (INACTIVE_STATES.has(endpoint.state)) continue;
       const cwd = endpoint.cwd || endpoint.metadata?.cwd;
       if (typeof cwd === "string" && cwd) paths.add(cwd);

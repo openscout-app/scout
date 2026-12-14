@@ -58,7 +58,7 @@ test("exact and reference handles resolve and ambiguous bindings fail closed", (
   expect(() => selectWorkStatuses([...rows, { ...rows[0]!, id: "another" }], parseStatusCommandOptions(["ref:binding"]))).toThrow("ambiguous");
 });
 
-test("a /v1/snapshot read failure reports the endpoint and unknown work status", async () => {
+test("a Spine read failure reports the failure and unknown work status", async () => {
   process.env.OPENSCOUT_BROKER_URL = "http://broker.test";
   process.env.OPENSCOUT_BROKER_SOCKET_PATH = "/nonexistent/openscout-status-test.sock";
   const requested: string[] = [];
@@ -66,8 +66,8 @@ test("a /v1/snapshot read failure reports the endpoint and unknown work status",
     const request = input instanceof Request ? input : new Request(input, init);
     const url = new URL(request.url);
     requested.push(`${request.method} ${url.pathname}`);
-    if (url.pathname === "/v1/snapshot") {
-      return new Response(JSON.stringify({ error: "snapshot exploded" }), {
+    if (url.pathname === "/v1/head") {
+      return new Response(JSON.stringify({ error: "spine exploded" }), {
         status: 500,
         headers: { "content-type": "application/json" },
       });
@@ -87,11 +87,12 @@ test("a /v1/snapshot read failure reports the endpoint and unknown work status",
 
   await expect(runStatusCommand(context, ["--all"]))
     .rejects
-    .toThrow("/v1/snapshot read failed");
+    .toThrow("Spine read failed");
   await expect(runStatusCommand(context, ["--all"]))
     .rejects
     .toThrow("work status is unknown");
-  expect(requested).toContain("GET /v1/snapshot");
+  expect(requested).toContain("GET /v1/head");
+  expect(requested).not.toContain("GET /v1/snapshot");
 });
 
 test("operator question resolves only on an exact operator reply, never an unrelated message", () => {

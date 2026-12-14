@@ -15,7 +15,6 @@ import {
   type ScoutAskResult,
   type ScoutFlightRecord,
 } from "./service.ts";
-import { resolveCliSpineMode } from "./spine-client.ts";
 import type {
   ScoutAskCommand,
   ScoutAskError,
@@ -234,17 +233,7 @@ export function buildScoutAskReceipt(input: {
   if (!input.result.usedBroker) {
     const failure = input.result.preflightFailure;
     if (failure && failure.reason !== "health_failed") {
-      let spineMode: "off" | "shadow" | "primary" = "off";
-      try {
-        spineMode = resolveCliSpineMode();
-      } catch {
-        spineMode = "off";
-      }
-      const endpoint = failure.reason === "node_read_failed"
-        ? "/v1/node"
-        : spineMode !== "off" && !failure.detail.includes("/v1/snapshot")
-          ? (spineMode === "shadow" ? "/spine/v1" : "/v1")
-          : "/v1/snapshot";
+      const endpoint = failure.reason === "node_read_failed" ? "/v1/node" : "/v1";
       return {
         ok: false,
         state: "failed",

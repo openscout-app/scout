@@ -85,9 +85,9 @@ afterEach(async () => {
 });
 
 describe("Spine daemon bridge (OPENSCOUT_SPINE_MODE=off|shadow|primary)", () => {
-  test("resolveSpineMode defaults to off and rejects unknown modes", async () => {
-    expect(resolveSpineMode({})).toBe("off");
-    expect(resolveSpineMode({ OPENSCOUT_SPINE_MODE: "" })).toBe("off");
+  test("resolveSpineMode defaults to primary and supports explicit off/shadow/primary", async () => {
+    expect(resolveSpineMode({})).toBe("primary");
+    expect(resolveSpineMode({ OPENSCOUT_SPINE_MODE: "" })).toBe("primary");
     expect(resolveSpineMode({ OPENSCOUT_SPINE_MODE: "off" })).toBe("off");
     expect(resolveSpineMode({ OPENSCOUT_SPINE_MODE: "shadow" })).toBe("shadow");
     expect(resolveSpineMode({ OPENSCOUT_SPINE_MODE: "PRIMARY" })).toBe("primary");
@@ -97,7 +97,7 @@ describe("Spine daemon bridge (OPENSCOUT_SPINE_MODE=off|shadow|primary)", () => 
     const bridge = await createSpineDaemonBridge({
       controlHome: dir,
       nodeId: "node_off",
-      env: {},
+      env: { OPENSCOUT_SPINE_MODE: "off" },
     });
     expect(bridge).toBeNull();
   });
@@ -112,15 +112,16 @@ describe("Spine daemon bridge (OPENSCOUT_SPINE_MODE=off|shadow|primary)", () => 
     expect(bridge).not.toBeNull();
     openBridges.push(bridge!);
 
-    // Route collision matrix verification.
+    // Route collision matrix verification (canonical singular paths + /v1/nodes; legacy plural paths untouched).
     expect(resolveMountedSpinePath("/v1/messages", "shadow")).toBeNull();
     expect(resolveMountedSpinePath("/v1/flights", "shadow")).toBeNull();
+    expect(resolveMountedSpinePath("/v1/message", "shadow")).toBeNull();
     expect(resolveMountedSpinePath("/v1/commands", "shadow")).toBeNull();
     expect(resolveMountedSpinePath("/v1/head", "shadow")).toEqual({ kind: "spine", rewrittenPath: "/v1/head" });
     expect(resolveMountedSpinePath("/v1/changes", "shadow")).toEqual({ kind: "spine", rewrittenPath: "/v1/changes" });
     expect(resolveMountedSpinePath("/v1/changes/stream", "shadow")).toEqual({ kind: "spine", rewrittenPath: "/v1/changes/stream" });
-    expect(resolveMountedSpinePath("/spine/v1/messages", "shadow")).toEqual({ kind: "spine", rewrittenPath: "/v1/messages" });
-    expect(resolveMountedSpinePath("/v1/spine/messages", "shadow")).toEqual({ kind: "spine", rewrittenPath: "/v1/messages" });
+    expect(resolveMountedSpinePath("/spine/v1/message", "shadow")).toEqual({ kind: "spine", rewrittenPath: "/v1/message" });
+    expect(resolveMountedSpinePath("/v1/spine/message", "shadow")).toEqual({ kind: "spine", rewrittenPath: "/v1/message" });
 
     const { baseUrl, fallbackHits } = await mountOnNodeHttp(bridge!);
 
@@ -168,7 +169,7 @@ describe("Spine daemon bridge (OPENSCOUT_SPINE_MODE=off|shadow|primary)", () => 
     expect(head.head.seq).toBe(4);
     expect(head.head.nodeId).toBe("node_shadow");
 
-    const listed = await client.list<{ id: string; body: string }>("messages", {
+    const listed = await client.list<{ id: string; body: string }>("message", {
       filter: { conversationId: "conv_shadow_1" },
     });
     expect(listed.items.map((m) => m.id)).toEqual(["msg_shadow_1"]);
@@ -178,7 +179,7 @@ describe("Spine daemon bridge (OPENSCOUT_SPINE_MODE=off|shadow|primary)", () => 
     expect(directHead.status).toBe(200);
     expect(((await directHead.json()) as { seq: number }).seq).toBe(4);
 
-    const prefixedGet = await fetch(`${baseUrl}/v1/spine/messages/msg_shadow_1`);
+    const prefixedGet = await fetch(`${baseUrl}/v1/spine/message/msg_shadow_1`);
     expect(prefixedGet.status).toBe(200);
     expect(((await prefixedGet.json()) as { record: { body: string } }).record.body).toBe("hello from legacy journal");
 
@@ -261,7 +262,7 @@ describe("Spine daemon bridge (OPENSCOUT_SPINE_MODE=off|shadow|primary)", () => 
     const { baseUrl, server, fallbackHits } = await mountOnNodeHttp(bridge1!);
     const client = createSpineClient({ baseUrl });
 
-    const migratedMsg = await client.get<{ id: string; body: string }>("messages", "msg_mig_1");
+    const migratedMsg = await client.get<{ id: string; body: string }>("message", "msg_mig_1");
     expect(migratedMsg.record.body).toBe("migrated once");
 
     // Submit a live write via @openscout/client POST /v1/commands + an expired endpoint.
@@ -2054,18 +2055,18 @@ describe("Spine daemon bridge (OPENSCOUT_SPINE_MODE=off|shadow|primary)", () => 
     const { baseUrl, fallbackHits } = await mountOnNodeHttp(bridge!);
     const client = createSpineClient({ baseUrl });
 
-    // 1. Bare GET /v1/node falls through to legacy broker-http-router.ts (local NodeDefinition).
+    // 1. Bare GET /v1/node (even with query params) falls through to legacy broker-http-router.ts (public signed node card).
     const bareNodeRes = await fetch(`${baseUrl}/v1/node`);
     expect(bareNodeRes.status).toBe(200);
     expect(await bareNodeRes.json()).toEqual({ legacy: true, pathname: "/v1/node" });
     expect(fallbackHits).toContain("GET /v1/node");
 
-    // 2. Spine client GET /v1/node (x-openscout-spine: 1), GET /v1/node?limit=10, GET /v1/node/<id>,
-    //    and GET /spine/v1/node all route cleanly to Spine.
+    // 2. Spine client list("node") -> GET /v1/nodes, GET /v1/nodes?limit=10, GET /v1/node/<id>,
+    //    and GET /v1/nodes/<id> all route cleanly to Spine with zero custom headers!
     const spineList = await client.list<{ id: string }>("node");
     expect(spineList.items.map((n) => n.id)).toEqual(["node_primary_live"]);
 
-    const queryNodeRes = await fetch(`${baseUrl}/v1/node?limit=10`);
+    const queryNodeRes = await fetch(`${baseUrl}/v1/nodes?limit=10`);
     expect(queryNodeRes.status).toBe(200);
     const queryNodeJson = (await queryNodeRes.json()) as { collection: string; items: Array<{ id: string }> };
     expect(queryNodeJson.collection).toBe("node");
@@ -2077,13 +2078,13 @@ describe("Spine daemon bridge (OPENSCOUT_SPINE_MODE=off|shadow|primary)", () => 
     expect(pointNodeJson.collection).toBe("node");
     expect(pointNodeJson.record.id).toBe("node_primary_live");
 
-    const prefixedNodeRes = await fetch(`${baseUrl}/spine/v1/node`);
+    const prefixedNodeRes = await fetch(`${baseUrl}/spine/v1/nodes`);
     expect(prefixedNodeRes.status).toBe(200);
     const prefixedNodeJson = (await prefixedNodeRes.json()) as { collection: string; items: Array<{ id: string }> };
     expect(prefixedNodeJson.collection).toBe("node");
     expect(prefixedNodeJson.items.map((n) => n.id)).toEqual(["node_primary_live"]);
 
-    // 3. Non-GET unprefixed collection writes (e.g. POST /v1/messages) fall through to legacy router.
+    // 3. Legacy plural broker routes (GET/POST /v1/messages, GET /v1/flights, etc.) fall through untouched.
     const legacyPostRes = await fetch(`${baseUrl}/v1/messages`, {
       method: "POST",
       headers: { "content-type": "application/json" },

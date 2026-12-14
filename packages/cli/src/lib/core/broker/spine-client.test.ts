@@ -21,9 +21,7 @@ import {
 } from "@openscout/runtime/routing";
 import {
   createCliSpineClient,
-  isSpineRouteNotFoundError,
   loadSpineScopedContext,
-  resolveCliSpineMode,
   SPINE_RESYNC_BACKOFF_MS,
   waitForSpineFlight,
   type SpineResyncBackoffInfo,
@@ -356,76 +354,7 @@ afterEach(async () => {
   }
 });
 
-describe("Wave 2c CLI & MCP Spine cutover", () => {
-  test("resolveCliSpineMode defaults to off and parses shadow/primary strictly", () => {
-    expect(resolveCliSpineMode({})).toBe("off");
-    expect(resolveCliSpineMode({ OPENSCOUT_SPINE_MODE: "" })).toBe("off");
-    expect(resolveCliSpineMode({ OPENSCOUT_SPINE_MODE: "off" })).toBe("off");
-    expect(resolveCliSpineMode({ OPENSCOUT_SPINE_MODE: "0" })).toBe("off");
-    expect(resolveCliSpineMode({ OPENSCOUT_SPINE_MODE: "false" })).toBe("off");
-    expect(resolveCliSpineMode({ OPENSCOUT_SPINE_MODE: "shadow" })).toBe("shadow");
-    expect(resolveCliSpineMode({ OPENSCOUT_SPINE_MODE: "PRIMARY" })).toBe("primary");
-    expect(() => resolveCliSpineMode({ OPENSCOUT_SPINE_MODE: "invalid-mode" })).toThrow(
-      /Invalid OPENSCOUT_SPINE_MODE/,
-    );
-  });
-
-  test("OPENSCOUT_SPINE_MODE=off makes 0 Spine calls and preserves 100% legacy behavior", async () => {
-    isolateOpenScoutEnv();
-    process.env.OPENSCOUT_SPINE_MODE = "off";
-
-    const seen: string[] = [];
-    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
-      const req = input instanceof Request ? input : new Request(input, init);
-      const url = new URL(req.url);
-      seen.push(`${req.method} ${url.pathname}${url.search}`);
-      if (url.pathname === "/health") {
-        return jsonResponse({ ok: true, nodeId: "node-legacy", meshId: "mesh-1" });
-      }
-      if (url.pathname === "/v1/node") {
-        return jsonResponse({ id: "node-legacy", meshId: "mesh-1", name: "legacy", advertiseScope: "local", registeredAt: 1 });
-      }
-      if (url.pathname === "/v1/snapshot") {
-        return jsonResponse({
-          nodes: { "node-legacy": { id: "node-legacy", meshId: "mesh-1", name: "legacy", advertiseScope: "local", registeredAt: 1 } },
-          actors: {},
-          agents: {},
-          endpoints: {},
-          conversations: {},
-          bindings: {},
-          messages: {},
-          readCursors: {},
-          invocations: {},
-          flights: {},
-          collaborationRecords: {},
-        });
-      }
-      if (url.pathname === "/v1/flights/flt-legacy") {
-        return jsonResponse({
-          flight: {
-            id: "flt-legacy",
-            invocationId: "inv-legacy",
-            requesterId: "operator",
-            targetAgentId: "agent-1",
-            state: "completed",
-            output: "done",
-          },
-        });
-      }
-      return jsonResponse({ error: "not_found" }, 404);
-    }) as unknown as typeof fetch;
-
-    const ctx = await loadScoutBrokerContextResult("http://127.0.0.1:49991", { scope: "identity" });
-    expect(ctx.ok).toBe(true);
-    expect(seen).toContain("GET /v1/snapshot?scope=identity");
-    expect(seen.some((p) => p.includes("/v1/head") || p.includes("/spine/v1/") || p.includes("/v1/flight/"))).toBe(false);
-
-    const flight = await waitForScoutFlight("http://127.0.0.1:49991", "flt-legacy", { exactFlight: true });
-    expect(flight.state).toBe("completed");
-    expect(seen).toContain("GET /v1/flights/flt-legacy");
-    expect(seen.some((p) => p.includes("/v1/flight/") || p.includes("/v1/changes/stream"))).toBe(false);
-  });
-
+describe("Wave 3 CLI & MCP Spine primary", () => {
   test("primary mode (HTTP & UDS) loads scoped contexts with 0 /v1/snapshot calls and exact collection filtering", async () => {
     isolateOpenScoutEnv();
     const live = startLiveSpineServer({ nodeId: "node_primary_1", mountMode: "primary" });
@@ -500,68 +429,6 @@ describe("Wave 2c CLI & MCP Spine cutover", () => {
     expect(live.seenPaths.some((p) => p.includes("/v1/snapshot"))).toBe(false);
   });
 
-  test("shadow mode routes over /spine/v1/... (HTTP & UDS) with 0 /v1/snapshot calls", async () => {
-    isolateOpenScoutEnv();
-    const live = startLiveSpineServer({ nodeId: "node_shadow_1", mountMode: "shadow" });
-    seedFixtureTopology(live.kernel, "node_shadow_1");
-    process.env.OPENSCOUT_SPINE_MODE = "shadow";
-
-    // HTTP shadow
-    live.seenPaths.length = 0;
-    live.seenTransports.length = 0;
-    const httpRes = await loadScoutBrokerContextResult(live.baseUrl, { scope: "identity" });
-    expect(httpRes.ok).toBe(true);
-    if (httpRes.ok) {
-      expect(httpRes.context.node.id).toBe("node_shadow_1");
-      expect(httpRes.context.snapshot.agents["agent-alpha"]?.displayName).toBe("Agent Alpha");
-    }
-    expect(live.seenPaths.some((p) => p.includes("/v1/snapshot"))).toBe(false);
-    expect(live.seenPaths.every((p) => p.startsWith("GET /spine/v1/"))).toBe(true);
-    expect(live.seenTransports.every((t) => t === "http")).toBe(true);
-
-    // UDS shadow: configure local daemon port + socketPath
-    process.env.OPENSCOUT_BROKER_PORT = String(live.port);
-    process.env.OPENSCOUT_BROKER_SOCKET_PATH = live.socketPath;
-    live.seenPaths.length = 0;
-    live.seenTransports.length = 0;
-    const udsRes = await loadScoutBrokerContextResult(live.baseUrl, { scope: "conversations" });
-    expect(udsRes.ok).toBe(true);
-    expect(live.seenPaths.some((p) => p.includes("/v1/snapshot"))).toBe(false);
-    expect(live.seenPaths.every((p) => p.startsWith("GET /spine/v1/"))).toBe(true);
-    expect(live.seenTransports.every((t) => t === "uds")).toBe(true);
-
-    // waitForScoutFlight in shadow mode over UDS
-    live.seenPaths.length = 0;
-    const waitPromise = waitForScoutFlight(live.baseUrl, "flt-1", { timeoutSeconds: 3 });
-    const shadowTimer = setTimeout(() => {
-      live.kernel.writer.commit({
-        op: "flight.put",
-        idem: "shadow:complete:1",
-        record: {
-          id: "flt-1",
-          invocationId: "inv-1",
-          requesterId: "operator",
-          targetActorId: "agent-alpha",
-          targetAgentId: "agent-alpha",
-          state: "completed",
-          output: "shadow-done",
-          completedAt: Date.now(),
-        },
-      });
-    }, 25);
-    let done;
-    try {
-      done = await waitPromise;
-    } finally {
-      clearTimeout(shadowTimer);
-    }
-    expect(done.state).toBe("completed");
-    expect(done.output).toBe("shadow-done");
-    expect(live.seenPaths.some((p) => p.includes("/v1/snapshot"))).toBe(false);
-    expect(live.seenPaths.some((p) => p.startsWith("GET /spine/v1/flight/flt-1"))).toBe(true);
-    expect(live.seenPaths.some((p) => p.startsWith("GET /spine/v1/changes/stream"))).toBe(true);
-  });
-
   test("default bounded context caps history reads instead of pulling unwindowed history", async () => {
     isolateOpenScoutEnv();
     const live = startLiveSpineServer({ nodeId: "node_bounded", mountMode: "primary" });
@@ -585,7 +452,7 @@ describe("Wave 2c CLI & MCP Spine cutover", () => {
       });
     }
 
-    const client = createCliSpineClient(live.baseUrl, { mode: "primary", socketPath: null });
+    const client = createCliSpineClient(live.baseUrl, { socketPath: null });
     const ctx = await loadSpineScopedContext(client, undefined, {
       baseUrl: live.baseUrl,
       pageSize: 3,
@@ -595,42 +462,16 @@ describe("Wave 2c CLI & MCP Spine cutover", () => {
     expect(live.seenPaths.some((p) => p.includes("/v1/snapshot"))).toBe(false);
   });
 
-  test("mesh trust-service resolves peers via Spine with 0 /v1/snapshot calls and falls back cleanly on 404", async () => {
+  test("mesh trust-service resolves peers via Spine with 0 /v1/snapshot calls", async () => {
     isolateOpenScoutEnv();
     const live = startLiveSpineServer({ nodeId: "node_mesh_1", mountMode: "primary" });
     seedFixtureTopology(live.kernel, "node_mesh_1");
-    process.env.OPENSCOUT_SPINE_MODE = "primary";
 
     live.seenPaths.length = 0;
     const urls = await resolveMeshEnrollPeerUrls(live.baseUrl, "studio-box", fetch, "node_mesh_1");
     expect(urls).toEqual(["https://198.51.100.12:43110"]);
     expect(live.seenPaths.some((p) => p.includes("/v1/snapshot"))).toBe(false);
-    expect(live.seenPaths.some((p) => p.startsWith("GET /v1/node"))).toBe(true);
-
-    // 404 fallback to older broker without Spine
-    const legacySeen: string[] = [];
-    const olderBrokerFetch = (async (input: RequestInfo | URL) => {
-      const url = String(input);
-      legacySeen.push(url);
-      if (url.endsWith("/v1/snapshot?scope=identity")) {
-        return jsonResponse({
-          nodes: {
-            "peer-old": {
-              id: "peer-old",
-              name: "old-box",
-              hostName: "old-box.example.test",
-              brokerUrl: "https://198.51.100.22:43110",
-            },
-          },
-        });
-      }
-      return jsonResponse({ error: "not_found" }, 404);
-    }) as MeshTrustFetch;
-
-    const fallbackUrls = await resolveMeshEnrollPeerUrls("http://127.0.0.1:49992", "old-box", olderBrokerFetch, "self-node");
-    expect(fallbackUrls).toEqual(["https://198.51.100.22:43110"]);
-    expect(legacySeen.some((u) => u.endsWith("/v1/head"))).toBe(true);
-    expect(legacySeen.some((u) => u.endsWith("/v1/snapshot?scope=identity"))).toBe(true);
+    expect(live.seenPaths.some((p) => p.startsWith("GET /v1/nodes"))).toBe(true);
   });
 
   test("mesh service loadMeshStatus reads nodes from Spine with 0 /v1/snapshot calls", async () => {
@@ -657,33 +498,25 @@ describe("Wave 2c CLI & MCP Spine cutover", () => {
     expect(live.seenPaths.some((p) => p.startsWith("GET /v1/node"))).toBe(true);
   });
 
-  test("loadScoutBrokerContextResult falls back on 404 route-not-mounted but propagates HTTP 500 without calling /v1/snapshot", async () => {
+  test("loadScoutBrokerContextResult fails closed on 404 and 500 without calling /v1/snapshot", async () => {
     isolateOpenScoutEnv();
-    process.env.OPENSCOUT_SPINE_MODE = "primary";
 
-    // 1. 404 on /v1/head -> falls back cleanly to legacy /v1/node + /v1/snapshot
+    // 1. 404 on /v1/head -> fails closed as snapshot_read_failed and NEVER calls /v1/snapshot
     const seen404: string[] = [];
     globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
       const req = input instanceof Request ? input : new Request(input, init);
       const url = new URL(req.url);
       seen404.push(`${req.method} ${url.pathname}${url.search}`);
-      if (url.pathname === "/v1/head") return jsonResponse({ error: "not_found" }, 404);
-      if (url.pathname === "/health") return jsonResponse({ ok: true, nodeId: "node-old", meshId: "mesh-1" });
-      if (url.pathname === "/v1/node") return jsonResponse({ id: "node-old", meshId: "mesh-1", name: "old", advertiseScope: "local", registeredAt: 1 });
-      if (url.pathname === "/v1/snapshot") {
-        return jsonResponse({
-          nodes: { "node-old": { id: "node-old", meshId: "mesh-1", name: "old", advertiseScope: "local", registeredAt: 1 } },
-          actors: {}, agents: {}, endpoints: {}, conversations: {}, bindings: {}, messages: {},
-          readCursors: {}, invocations: {}, flights: {}, collaborationRecords: {},
-        });
-      }
       return jsonResponse({ error: "not_found" }, 404);
     }) as unknown as typeof fetch;
 
-    const fallbackCtx = await loadScoutBrokerContextResult("http://127.0.0.1:49994", { scope: "identity" });
-    expect(fallbackCtx.ok).toBe(true);
+    const err404Ctx = await loadScoutBrokerContextResult("http://127.0.0.1:49994", { scope: "identity" });
+    expect(err404Ctx.ok).toBe(false);
+    if (!err404Ctx.ok) {
+      expect(err404Ctx.reason).toBe("snapshot_read_failed");
+    }
     expect(seen404).toContain("GET /v1/head");
-    expect(seen404).toContain("GET /v1/snapshot?scope=identity");
+    expect(seen404.some((p) => p.includes("/v1/snapshot"))).toBe(false);
 
     // 2. HTTP 500 on /v1/head -> returns snapshot_read_failed and NEVER calls /v1/snapshot
     const seen500: string[] = [];
@@ -812,7 +645,7 @@ describe("Wave 2c CLI & MCP Spine cutover", () => {
       return response;
     };
 
-    const client = createCliSpineClient(live.baseUrl, { mode: "primary", socketPath: null, fetch: raceFetch });
+    const client = createCliSpineClient(live.baseUrl, { socketPath: null, fetch: raceFetch });
     const result = await waitForSpineFlight(client, "flt-race", { timeoutSeconds: 2 });
     expect(result.state).toBe("completed");
     expect(result.output).toBe("race-safe");
@@ -1085,103 +918,7 @@ describe("Wave 2c CLI & MCP Spine cutover", () => {
     expect(elapsedMs).toBeGreaterThanOrEqual(350);
   });
 
-  test("waitForScoutFlight honors shared deadline and AbortSignal across 404 legacy fallback", async () => {
-    isolateOpenScoutEnv();
-    process.env.OPENSCOUT_SPINE_MODE = "primary";
-
-    // Case 1: 90ms deadline + 160ms legacy delay -> MUST reject with timeout before returning legacy result!
-    let legacyInvocations = 0;
-    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
-      const req = input instanceof Request ? input : new Request(input, init);
-      const url = new URL(req.url);
-      if (url.pathname === "/v1/flight/flt-fb-timeout") {
-        // Older daemon without Spine route (404 without Scout-Seq/Scout-Store)
-        return jsonResponse({ error: "not_found" }, 404);
-      }
-      if (url.pathname === "/v1/flights/flt-fb-timeout") {
-        legacyInvocations += 1;
-        await new Promise((resolve) => setTimeout(resolve, 160));
-        return jsonResponse({
-          flight: {
-            id: "flt-fb-timeout",
-            invocationId: "inv-fb-timeout",
-            requesterId: "operator",
-            targetAgentId: "agent-1",
-            state: "completed",
-            output: "too-late",
-          },
-        });
-      }
-      return jsonResponse({ error: "not_found" }, 404);
-    }) as unknown as typeof fetch;
-
-    const startTimeout = Date.now();
-    let timeoutErr: unknown;
-    try {
-      await waitForScoutFlight("http://127.0.0.1:49993", "flt-fb-timeout", {
-        exactFlight: true,
-        timeoutSeconds: 0.09,
-      });
-    } catch (err) {
-      timeoutErr = err;
-    }
-    const elapsedTimeout = Date.now() - startTimeout;
-    expect(timeoutErr).toBeInstanceOf(ScoutFlightWaitError);
-    expect((timeoutErr as ScoutFlightWaitError).kind).toBe("timeout");
-    expect(legacyInvocations).toBe(1);
-    expect(elapsedTimeout).toBeLessThan(155);
-
-    // Case 2: 25ms AbortSignal abort during 160ms legacy delay -> MUST reject immediately!
-    const controller = new AbortController();
-    setTimeout(() => controller.abort(new Error("caller-cancelled")), 25);
-    const startAbort = Date.now();
-    let abortErr: unknown;
-    try {
-      await waitForScoutFlight("http://127.0.0.1:49993", "flt-fb-timeout", {
-        exactFlight: true,
-        timeoutSeconds: 2,
-        signal: controller.signal,
-      });
-    } catch (err) {
-      abortErr = err;
-    }
-    const elapsedAbort = Date.now() - startAbort;
-    expect(abortErr).toBeInstanceOf(Error);
-    expect((abortErr as Error).message).toContain("caller-cancelled");
-    expect(elapsedAbort).toBeLessThan(120);
-
-    // Case 3: Legacy fallback responds cleanly within deadline -> returns flight.
-    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
-      const req = input instanceof Request ? input : new Request(input, init);
-      const url = new URL(req.url);
-      if (url.pathname === "/v1/flight/flt-fb-ok") {
-        return jsonResponse({ error: "not_found" }, 404);
-      }
-      if (url.pathname === "/v1/flights/flt-fb-ok") {
-        return jsonResponse({
-          flight: {
-            id: "flt-fb-ok",
-            invocationId: "inv-fb-ok",
-            requesterId: "operator",
-            targetAgentId: "agent-1",
-            state: "completed",
-            output: "legacy-ok",
-          },
-        });
-      }
-      return jsonResponse({ error: "not_found" }, 404);
-    }) as unknown as typeof fetch;
-
-    const okFallback = await waitForScoutFlight("http://127.0.0.1:49993", "flt-fb-ok", {
-      exactFlight: true,
-      timeoutSeconds: 2,
-    });
-    expect(okFallback.output).toBe("legacy-ok");
-  });
-
-  test("waitForSpineFlight validates flight.id and invocationId and propagates non-404 HTTP 500 without fallback", async () => {
-    let fallbackCalled = 0;
-
+  test("waitForSpineFlight validates flight.id and invocationId and propagates HTTP 500 cleanly", async () => {
     // 1. Mismatched flight.id
     const badIdClient = createSpineClient({
       baseUrl: "http://spine.test",
@@ -1201,14 +938,8 @@ describe("Wave 2c CLI & MCP Spine cutover", () => {
         ),
     });
     await expect(
-      waitForSpineFlight(badIdClient, "flt-expected", {
-        legacyFallback: async () => {
-          fallbackCalled += 1;
-          throw new Error("should not fallback");
-        },
-      }),
+      waitForSpineFlight(badIdClient, "flt-expected"),
     ).rejects.toThrow(/mismatched flight id/i);
-    expect(fallbackCalled).toBe(0);
 
     // 2. Mismatched invocationId
     const badInvClient = createSpineClient({
@@ -1231,15 +962,10 @@ describe("Wave 2c CLI & MCP Spine cutover", () => {
     await expect(
       waitForSpineFlight(badInvClient, "flt-expected", {
         invocationId: "inv-expected",
-        legacyFallback: async () => {
-          fallbackCalled += 1;
-          throw new Error("should not fallback");
-        },
       }),
     ).rejects.toThrow(/invocationId.*does not match/i);
-    expect(fallbackCalled).toBe(0);
 
-    // 3. HTTP 500 on point GET propagates cleanly (no silent fallback)
+    // 3. HTTP 500 on point GET propagates cleanly
     const err500GetClient = createSpineClient({
       baseUrl: "http://spine.test",
       fetch: async () =>
@@ -1251,20 +977,14 @@ describe("Wave 2c CLI & MCP Spine cutover", () => {
     });
     let err500Get: unknown;
     try {
-      await waitForSpineFlight(err500GetClient, "flt-500", {
-        legacyFallback: async () => {
-          fallbackCalled += 1;
-          throw new Error("should not fallback on 500");
-        },
-      });
+      await waitForSpineFlight(err500GetClient, "flt-500");
     } catch (err) {
       err500Get = err;
     }
     expect(err500Get).toBeInstanceOf(SpineTransportError);
     expect((err500Get as SpineTransportError).status).toBe(500);
-    expect(fallbackCalled).toBe(0);
 
-    // 4. HTTP 500 on SSE stream propagates cleanly (no silent fallback or retry loop)
+    // 4. HTTP 500 on SSE stream propagates cleanly
     const err500StreamClient = createSpineClient({
       baseUrl: "http://spine.test",
       fetch: async (input) => {
@@ -1309,30 +1029,12 @@ describe("Wave 2c CLI & MCP Spine cutover", () => {
     try {
       await waitForSpineFlight(err500StreamClient, "flt-500-sse", {
         timeoutSeconds: 2,
-        legacyFallback: async () => {
-          fallbackCalled += 1;
-          throw new Error("should not fallback on 500");
-        },
       });
     } catch (err) {
       err500Stream = err;
     }
     expect(err500Stream).toBeInstanceOf(SpineTransportError);
     expect((err500Stream as SpineTransportError).status).toBe(500);
-    expect(fallbackCalled).toBe(0);
-
-    // 5. Spine record-not-found 404 (with Scout-Seq/Scout-Store) is NOT treated as route-not-mounted.
-    const spineRecordNotFound = new SpineTransportError("flight/flt-gone not found.", {
-      status: 404,
-      code: "not_found",
-      meta: { seq: 12, store: "store_1:1" },
-    });
-    expect(isSpineRouteNotFoundError(spineRecordNotFound)).toBe(false);
-    const legacyRouteNotFound = new SpineTransportError("Not found", {
-      status: 404,
-      meta: { seq: null, store: null },
-    });
-    expect(isSpineRouteNotFoundError(legacyRouteNotFound)).toBe(true);
   });
 
   test("loadSpineScopedContext rejects malformed hasMore=true with missing, empty, or repeating cursors", async () => {
@@ -1444,7 +1146,7 @@ describe("Wave 2c CLI & MCP Spine cutover", () => {
     expect(Object.keys(pagedCtx.snapshot.agents).sort()).toEqual(["a1", "a2", "a3"]);
   });
 
-  test("ask preflight error diagnostic reports Spine endpoint in shadow/primary mode and /v1/snapshot in off mode", () => {
+  test("ask preflight error diagnostic reports Spine /v1 endpoint", () => {
     isolateOpenScoutEnv();
     const baseInput = {
       target: { target: { kind: "agent_label" as const, label: "alpha" }, display: "alpha" },
@@ -1455,289 +1157,86 @@ describe("Wave 2c CLI & MCP Spine cutover", () => {
       currentDirectory: "/tmp",
     };
 
-    process.env.OPENSCOUT_SPINE_MODE = "off";
-    expect(buildScoutAskReceipt(baseInput).error?.message).toContain("/v1/snapshot");
-
-    process.env.OPENSCOUT_SPINE_MODE = "shadow";
-    expect(buildScoutAskReceipt(baseInput).error?.message).toContain("/spine/v1");
-
-    process.env.OPENSCOUT_SPINE_MODE = "primary";
     expect(buildScoutAskReceipt(baseInput).error?.message).toContain("/v1 read failed");
   });
 
-  test("B1 regression: explicit remote or custom-port OPENSCOUT_BROKER_URL never redirects Spine, 404 fallback, or /health onto OPENSCOUT_BROKER_SOCKET_PATH", async () => {
+  test("B1 regression: explicit remote or custom-port OPENSCOUT_BROKER_URL never redirects Spine or /health onto OPENSCOUT_BROKER_SOCKET_PATH", async () => {
     isolateOpenScoutEnv();
     const livePrimary = startLiveSpineServer({ nodeId: "node_b1_primary", mountMode: "primary" });
-    const liveShadow = startLiveSpineServer({ nodeId: "node_b1_shadow", mountMode: "shadow" });
     seedFixtureTopology(livePrimary.kernel, "node_b1_primary");
-    seedFixtureTopology(liveShadow.kernel, "node_b1_shadow");
 
-    // A separate legacy-only HTTP server on an ephemeral port (no Spine routes -> 404 fallback)
-    const legacySeenPaths: string[] = [];
-    const legacyHttpOnly = Bun.serve({
-      hostname: "127.0.0.1",
-      port: 0,
-      fetch(req) {
-        const url = new URL(req.url);
-        legacySeenPaths.push(`${req.method} ${url.pathname}${url.search}`);
-        if (url.pathname === "/health") {
-          return jsonResponse({ ok: true, nodeId: "node-legacy-http", meshId: "mesh-1" });
-        }
-        if (url.pathname === "/v1/node") {
-          return jsonResponse({ id: "node-legacy-http", meshId: "mesh-1", name: "legacy-http", advertiseScope: "local", registeredAt: 1 });
-        }
-        if (url.pathname === "/v1/snapshot") {
-          return jsonResponse({
-            nodes: { "node-legacy-http": { id: "node-legacy-http", meshId: "mesh-1", name: "legacy-http", advertiseScope: "local", registeredAt: 1 } },
-            actors: {}, agents: {}, endpoints: {}, conversations: {}, bindings: {}, messages: {},
-            readCursors: {}, invocations: {}, flights: {}, collaborationRecords: {},
-          });
-        }
-        if (url.pathname === "/v1/flights/flt-legacy-b1") {
-          return jsonResponse({
-            flight: {
-              id: "flt-legacy-b1",
-              invocationId: "inv-legacy-b1",
-              requesterId: "operator",
-              targetAgentId: "agent-1",
-              state: "completed",
-              output: "http-only-ok",
-            },
-          });
-        }
-        return jsonResponse({ error: "not_found" }, 404);
-      },
-    });
-    const legacyBaseUrl = `http://127.0.0.1:${legacyHttpOnly.port}`;
+    // 1. Remote HTTPS OPENSCOUT_BROKER_URL + live local OPENSCOUT_BROKER_SOCKET_PATH -> MUST stay on HTTP
+    process.env.OPENSCOUT_BROKER_SOCKET_PATH = livePrimary.socketPath;
+    process.env.OPENSCOUT_BROKER_URL = "https://remote.example.test";
+    delete process.env.OPENSCOUT_BROKER_PORT;
 
-    try {
-      // 1. Remote HTTPS OPENSCOUT_BROKER_URL + live local OPENSCOUT_BROKER_SOCKET_PATH -> MUST stay on HTTP across Spine, 404 fallback, and /health
-      for (const mode of ["primary", "shadow"] as const) {
-        process.env.OPENSCOUT_SPINE_MODE = mode;
-        process.env.OPENSCOUT_BROKER_SOCKET_PATH = livePrimary.socketPath;
-        process.env.OPENSCOUT_BROKER_URL = "https://remote.example.test";
-        delete process.env.OPENSCOUT_BROKER_PORT;
+    livePrimary.seenTransports.length = 0;
+    const remoteClient = createCliSpineClient("https://remote.example.test");
+    expect(remoteClient.transport.socketPath).toBeUndefined();
+    expect(remoteClient.transport.baseUrl).toBe("https://remote.example.test");
 
-        livePrimary.seenTransports.length = 0;
-        const remoteClient = createCliSpineClient("https://remote.example.test", { mode });
-        expect(remoteClient.transport.socketPath).toBeUndefined();
-        expect(remoteClient.transport.baseUrl).toBe(
-          mode === "shadow" ? "https://remote.example.test/spine" : "https://remote.example.test",
-        );
-
-        const remoteSeen: string[] = [];
-        globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
-          const req = input instanceof Request ? input : new Request(input, init);
-          const url = new URL(req.url);
-          expect((init as { unix?: string } | undefined)?.unix).toBeUndefined();
-          remoteSeen.push(`${req.method} ${url.origin}${url.pathname}${url.search}`);
-          if (url.pathname === "/health") return jsonResponse({ ok: true, nodeId: "remote-node", meshId: "mesh-r" });
-          if (url.pathname === "/v1/node") return jsonResponse({ id: "remote-node", meshId: "mesh-r", name: "remote", advertiseScope: "mesh", registeredAt: 1 });
-          if (url.pathname === "/v1/snapshot") {
-            return jsonResponse({
-              nodes: { "remote-node": { id: "remote-node", meshId: "mesh-r", name: "remote", advertiseScope: "mesh", registeredAt: 1 } },
-              actors: {}, agents: {}, endpoints: {}, conversations: {}, bindings: {}, messages: {},
-              readCursors: {}, invocations: {}, flights: {}, collaborationRecords: {},
-            });
-          }
-          if (url.pathname === "/v1/flights/flt-remote") {
-            return jsonResponse({
-              flight: { id: "flt-remote", invocationId: "inv-remote", requesterId: "operator", targetAgentId: "agent-1", state: "completed", output: "remote-ok" },
-            });
-          }
-          return jsonResponse({ error: "not_found" }, 404);
-        }) as unknown as typeof fetch;
-
-        const remoteHealth = await readScoutBrokerHealth("https://remote.example.test");
-        expect(remoteHealth.ok).toBe(true);
-        expect(remoteHealth.transport).not.toBe("unix");
-
-        const remoteCtx = await loadScoutBrokerContextResult("https://remote.example.test", { scope: "identity" });
-        expect(remoteCtx.ok).toBe(true);
-
-        const remoteFlight = await waitForScoutFlight("https://remote.example.test", "flt-remote", { exactFlight: true, timeoutSeconds: 2 });
-        expect(remoteFlight.output).toBe("remote-ok");
-
-        expect(livePrimary.seenTransports).toHaveLength(0);
-        expect(remoteSeen.some((u) => u.startsWith("GET https://remote.example.test/health"))).toBe(true);
-        globalThis.fetch = originalFetch;
-      }
-
-      // 2. Custom ephemeral-port loopback OPENSCOUT_BROKER_URL + live local OPENSCOUT_BROKER_SOCKET_PATH ->
-      //    Spine reads, 404 legacy fallback (context + waitForScoutFlight), AND /health ALL stay strictly on HTTP (0 UDS hits)!
-      for (const { mode, server } of [
-        { mode: "primary" as const, server: livePrimary },
-        { mode: "shadow" as const, server: liveShadow },
-      ]) {
-        process.env.OPENSCOUT_SPINE_MODE = mode;
-        process.env.OPENSCOUT_BROKER_SOCKET_PATH = server.socketPath;
-        process.env.OPENSCOUT_BROKER_URL = server.baseUrl;
-        delete process.env.OPENSCOUT_BROKER_PORT;
-
-        server.seenTransports.length = 0;
-        const client = createCliSpineClient(server.baseUrl, { mode });
-        expect(client.transport.socketPath).toBeUndefined();
-
-        const res = await loadScoutBrokerContextResult(server.baseUrl, { scope: "identity" });
-        expect(res.ok).toBe(true);
-        expect(server.seenTransports.length).toBeGreaterThan(0);
-        expect(server.seenTransports.every((t) => t === "http")).toBe(true);
-
-        // Now point OPENSCOUT_BROKER_URL at the ephemeral legacy-only HTTP server while keeping live local UDS socket set!
-        process.env.OPENSCOUT_BROKER_URL = legacyBaseUrl;
-        server.seenTransports.length = 0;
-        legacySeenPaths.length = 0;
-
-        const health = await readScoutBrokerHealth(legacyBaseUrl);
-        expect(health.ok).toBe(true);
-        expect(health.nodeId).toBe("node-legacy-http");
-        expect(health.transport).toBe("http");
-
-        const fallbackCtx = await loadScoutBrokerContextResult(legacyBaseUrl, { scope: "identity" });
-        expect(fallbackCtx.ok).toBe(true);
-        if (fallbackCtx.ok) expect(fallbackCtx.context.node.id).toBe("node-legacy-http");
-
-        const fallbackFlight = await waitForScoutFlight(legacyBaseUrl, "flt-legacy-b1", {
-          exactFlight: true,
-          invocationId: "inv-legacy-b1",
-          timeoutSeconds: 2,
-        });
-        expect(fallbackFlight.output).toBe("http-only-ok");
-        // ZERO traffic hit the local UDS daemon!
-        expect(server.seenTransports).toHaveLength(0);
-        expect(legacySeenPaths.length).toBeGreaterThan(0);
-      }
-
-      // 3. Default local daemon port (matching OPENSCOUT_BROKER_PORT) + OPENSCOUT_BROKER_SOCKET_PATH -> DOES use UDS!
-      delete process.env.OPENSCOUT_BROKER_URL;
-      process.env.OPENSCOUT_SPINE_MODE = "primary";
-      process.env.OPENSCOUT_BROKER_PORT = String(livePrimary.port);
-      process.env.OPENSCOUT_BROKER_SOCKET_PATH = livePrimary.socketPath;
-      livePrimary.seenTransports.length = 0;
-      const localUdsRes = await loadScoutBrokerContextResult(livePrimary.baseUrl, { scope: "identity" });
-      expect(localUdsRes.ok).toBe(true);
-      expect(livePrimary.seenTransports.length).toBeGreaterThan(0);
-      expect(livePrimary.seenTransports.every((t) => t === "uds")).toBe(true);
-    } finally {
-      legacyHttpOnly.stop(true);
-    }
-  });
-
-  test("B2 regression: exactFlight + invocationId validates BEFORE onUpdate and BEFORE exposing error.flight on 404 legacy fallback", async () => {
-    isolateOpenScoutEnv();
-    process.env.OPENSCOUT_SPINE_MODE = "primary";
-
-    // Case 1: wrong-invocation completed flight emits 0 onUpdate calls and rejects with invocation mismatch
-    const completedUpdates: string[] = [];
+    const remoteSeen: string[] = [];
     globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
       const req = input instanceof Request ? input : new Request(input, init);
       const url = new URL(req.url);
-      if (url.pathname === "/v1/flight/flt-x") {
-        return jsonResponse({ error: "not_found" }, 404);
-      }
-      if (url.pathname === "/v1/flights/flt-x") {
+      expect((init as { unix?: string } | undefined)?.unix).toBeUndefined();
+      remoteSeen.push(`${req.method} ${url.origin}${url.pathname}${url.search}`);
+      if (url.pathname === "/health") return jsonResponse({ ok: true, nodeId: "remote-node", meshId: "mesh-r" });
+      if (url.pathname === "/v1/head") return jsonResponse({ nodeId: "remote-node", seq: 1, storeEpoch: "r:1" });
+      if (url.pathname === "/v1/nodes") {
         return jsonResponse({
-          flight: {
-            id: "flt-x",
-            invocationId: "other",
-            requesterId: "operator",
-            targetAgentId: "agent-1",
-            state: "completed",
-            summary: "unrelated summary",
-            output: "wrong-invocation",
-          },
+          items: [{ id: "remote-node", meshId: "mesh-r", name: "remote", advertiseScope: "mesh", registeredAt: 1 }],
+          hasMore: false,
         });
+      }
+      if (url.pathname === "/v1/actor" || url.pathname === "/v1/endpoint") {
+        return jsonResponse({ items: [], hasMore: false });
+      }
+      if (url.pathname === "/v1/flight/flt-remote") {
+        return jsonResponse({
+          record: { id: "flt-remote", invocationId: "inv-remote", requesterId: "operator", targetAgentId: "agent-1", state: "completed", output: "remote-ok" },
+        }, 200, { "Scout-Seq": "1", "Scout-Store": "r:1" });
       }
       return jsonResponse({ error: "not_found" }, 404);
     }) as unknown as typeof fetch;
 
-    await expect(
-      waitForScoutFlight("http://127.0.0.1:49995", "flt-x", {
-        exactFlight: true,
-        invocationId: "inv-x",
-        timeoutSeconds: 2,
-        onUpdate: (flight) => completedUpdates.push(`${flight.id}:${flight.invocationId}`),
-      }),
-    ).rejects.toThrow(/invocationId.*does not match/i);
-    expect(completedUpdates).toHaveLength(0);
+    const remoteHealth = await readScoutBrokerHealth("https://remote.example.test");
+    expect(remoteHealth.ok).toBe(true);
+    expect(remoteHealth.transport).not.toBe("unix");
 
-    // Case 2: wrong-invocation FAILED flight emits 0 onUpdate calls AND throws invocation mismatch
-    // (NOT "OTHER FAILURE" and NOT exposing unrelated error.flight.invocationId === "other")!
-    const failedUpdates: string[] = [];
-    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
-      const req = input instanceof Request ? input : new Request(input, init);
-      const url = new URL(req.url);
-      if (url.pathname === "/v1/flight/flt-x-fail") {
-        return jsonResponse({ error: "not_found" }, 404);
-      }
-      if (url.pathname === "/v1/flights/flt-x-fail") {
-        return jsonResponse({
-          flight: {
-            id: "flt-x-fail",
-            invocationId: "other",
-            requesterId: "operator",
-            targetAgentId: "agent-1",
-            state: "failed",
-            error: "OTHER FAILURE",
-          },
-        });
-      }
-      return jsonResponse({ error: "not_found" }, 404);
-    }) as unknown as typeof fetch;
+    const remoteCtx = await loadScoutBrokerContextResult("https://remote.example.test", { scope: "identity" });
+    expect(remoteCtx.ok).toBe(true);
 
-    let failMismatchErr: unknown;
-    try {
-      await waitForScoutFlight("http://127.0.0.1:49995", "flt-x-fail", {
-        exactFlight: true,
-        invocationId: "inv-x",
-        timeoutSeconds: 2,
-        onUpdate: (flight) => failedUpdates.push(`${flight.id}:${flight.invocationId}`),
-      });
-    } catch (err) {
-      failMismatchErr = err;
-    }
-    expect(failedUpdates).toHaveLength(0);
-    expect(failMismatchErr).toBeInstanceOf(SpineTransportError);
-    expect((failMismatchErr as Error).message).toMatch(/invocationId.*does not match/i);
-    expect((failMismatchErr as Error).message).not.toContain("OTHER FAILURE");
-    expect((failMismatchErr as { flight?: unknown }).flight).toBeUndefined();
+    const remoteFlight = await waitForScoutFlight("https://remote.example.test", "flt-remote", { exactFlight: true, timeoutSeconds: 2 });
+    expect(remoteFlight.output).toBe("remote-ok");
 
-    // Case 3: non-exact handoff over 404 legacy fallback with matching invocationId -> succeeds and emits onUpdate/onHandoff!
-    const handoffUpdates: string[] = [];
-    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
-      const req = input instanceof Request ? input : new Request(input, init);
-      const url = new URL(req.url);
-      if (url.pathname === "/v1/flight/flt-h1") {
-        return jsonResponse({ error: "not_found" }, 404);
-      }
-      if (url.pathname === "/v1/invocations/inv-h/stream") {
-        return jsonResponse({ error: "not_found" }, 404);
-      }
-      if (url.pathname === "/v1/invocations/inv-h") {
-        return jsonResponse({
-          invocationId: "inv-h",
-          flight: {
-            id: "flt-h2",
-            invocationId: "inv-h",
-            requesterId: "operator",
-            targetAgentId: "agent-2",
-            state: "completed",
-            output: "legacy-handoff-ok",
-          },
-        });
-      }
-      return jsonResponse({ error: "not_found" }, 404);
-    }) as unknown as typeof fetch;
+    expect(livePrimary.seenTransports).toHaveLength(0);
+    expect(remoteSeen.some((u) => u.startsWith("GET https://remote.example.test/health"))).toBe(true);
+    globalThis.fetch = originalFetch;
 
-    const handedOff = await waitForScoutFlight("http://127.0.0.1:49995", "flt-h1", {
-      invocationId: "inv-h",
-      timeoutSeconds: 2,
-      onUpdate: (flight) => handoffUpdates.push(flight.id),
-    });
-    expect(handedOff.id).toBe("flt-h2");
-    expect(handedOff.invocationId).toBe("inv-h");
-    expect(handedOff.output).toBe("legacy-handoff-ok");
-    expect(handoffUpdates).toEqual(["flt-h2"]);
+    // 2. Custom ephemeral-port loopback OPENSCOUT_BROKER_URL + live local OPENSCOUT_BROKER_SOCKET_PATH -> stays on HTTP
+    process.env.OPENSCOUT_BROKER_SOCKET_PATH = livePrimary.socketPath;
+    process.env.OPENSCOUT_BROKER_URL = livePrimary.baseUrl;
+    delete process.env.OPENSCOUT_BROKER_PORT;
+
+    livePrimary.seenTransports.length = 0;
+    const client = createCliSpineClient(livePrimary.baseUrl);
+    expect(client.transport.socketPath).toBeUndefined();
+
+    const res = await loadScoutBrokerContextResult(livePrimary.baseUrl, { scope: "identity" });
+    expect(res.ok).toBe(true);
+    expect(livePrimary.seenTransports.length).toBeGreaterThan(0);
+    expect(livePrimary.seenTransports.every((t) => t === "http")).toBe(true);
+
+    // 3. Default local daemon port (matching OPENSCOUT_BROKER_PORT) + OPENSCOUT_BROKER_SOCKET_PATH -> DOES use UDS!
+    delete process.env.OPENSCOUT_BROKER_URL;
+    process.env.OPENSCOUT_BROKER_PORT = String(livePrimary.port);
+    process.env.OPENSCOUT_BROKER_SOCKET_PATH = livePrimary.socketPath;
+    livePrimary.seenTransports.length = 0;
+    const localUdsRes = await loadScoutBrokerContextResult(livePrimary.baseUrl, { scope: "identity" });
+    expect(localUdsRes.ok).toBe(true);
+    expect(livePrimary.seenTransports.length).toBeGreaterThan(0);
+    expect(livePrimary.seenTransports.every((t) => t === "uds")).toBe(true);
   });
 
   test("B3 regression: full independent parity across identity, agents, conversations, and default scopes via SpineShadowMirror vs applyEntriesToLegacyState", async () => {
@@ -2010,7 +1509,7 @@ describe("Wave 2c CLI & MCP Spine cutover", () => {
     );
     legacy.snapshot.readCursors = legacyJournalReadCursors;
 
-    const client = createCliSpineClient(live.baseUrl, { mode: "primary", socketPath: null });
+    const client = createCliSpineClient(live.baseUrl, { socketPath: null });
     live.seenPaths.length = 0;
 
     // 1. identity scope parity
@@ -2209,7 +1708,7 @@ describe("Wave 2c CLI & MCP Spine cutover", () => {
     isolateOpenScoutEnv();
     const baseTs = 1_710_000_000_000;
 
-    for (const mode of ["primary", "shadow"] as const) {
+    for (const mode of ["primary"] as const) {
       const nodeId = `node_r4b1_${mode}`;
       const live = startLiveSpineServer({ nodeId, mountMode: mode });
       const mirror = live.kernel.createShadowMirror({ idemPrefix: `r4b1-${mode}` });
@@ -2328,7 +1827,7 @@ describe("Wave 2c CLI & MCP Spine cutover", () => {
       }
 
       // Bounded `since` stops paging early and returns only messages >= since
-      const client = createCliSpineClient(live.baseUrl, { mode, socketPath: null });
+      const client = createCliSpineClient(live.baseUrl, { socketPath: null });
       const sinceCtx = await loadSpineScopedContext(client, "conversations", {
         baseUrl: live.baseUrl,
         since: baseTs + 301,
@@ -2343,8 +1842,8 @@ describe("Wave 2c CLI & MCP Spine cutover", () => {
   test("R4-B2 regression: mismatched record.id on HTTP 200 message hydration or invocation backfill returns snapshot_read_failed with 0 /v1/snapshot calls", async () => {
     isolateOpenScoutEnv();
 
-    for (const mode of ["primary", "shadow"] as const) {
-      const prefix = mode === "shadow" ? "/spine/v1" : "/v1";
+    for (const mode of ["primary"] as const) {
+      const prefix = "/v1";
       process.env.OPENSCOUT_SPINE_MODE = mode;
 
       // Case 1: HTTP 200 on /message/msg-huge?hydrate=1 returning wrong record id "quiet" -> MUST reject!
@@ -2480,7 +1979,7 @@ describe("Wave 2c CLI & MCP Spine cutover", () => {
     isolateOpenScoutEnv();
     const sameTs = 1_710_000_500_000;
 
-    for (const mode of ["primary", "shadow"] as const) {
+    for (const mode of ["primary"] as const) {
       const nodeId = `node_r4b3_${mode}`;
       const live = startLiveSpineServer({ nodeId, mountMode: mode });
       const mirror = live.kernel.createShadowMirror({ idemPrefix: `r4b3-${mode}` });
@@ -2585,7 +2084,7 @@ describe("Wave 2c CLI & MCP Spine cutover", () => {
     isolateOpenScoutEnv();
     const sinceTs = 1_710_000_500_000;
 
-    for (const mode of ["primary", "shadow"] as const) {
+    for (const mode of ["primary"] as const) {
       const nodeId = `node_r5b1_${mode}`;
       const live = startLiveSpineServer({ nodeId, mountMode: mode });
       const mirror = live.kernel.createShadowMirror({ idemPrefix: `r5b1-${mode}` });
@@ -2670,7 +2169,7 @@ describe("Wave 2c CLI & MCP Spine cutover", () => {
 
       mirror.mirrorEntries(entries);
 
-      const client = createCliSpineClient(live.baseUrl, { mode, socketPath: null });
+      const client = createCliSpineClient(live.baseUrl, { socketPath: null });
       live.seenPaths.length = 0;
 
       // Test both pageSize: 5 and default pageSize: 250
@@ -2691,7 +2190,7 @@ describe("Wave 2c CLI & MCP Spine cutover", () => {
   test("R6-B1 regression: already-committed peer handoff flight resolves immediately across primary/shadow, SSE/polling, with/without invocationId, while exactFlight stays locked", async () => {
     isolateOpenScoutEnv();
 
-    for (const mode of ["primary", "shadow"] as const) {
+    for (const mode of ["primary"] as const) {
       const nodeId = `node_r6b1_${mode}`;
       const live = startLiveSpineServer({ nodeId, mountMode: mode });
       live.kernel.writer.commitBatch([
@@ -2782,7 +2281,7 @@ describe("Wave 2c CLI & MCP Spine cutover", () => {
   test("R7-B1 regression: stale older-generation completion never reverses a handoff across SSE and polling in primary and shadow", async () => {
     isolateOpenScoutEnv();
 
-    for (const mode of ["primary", "shadow"] as const) {
+    for (const mode of ["primary"] as const) {
       for (const useStream of [true, false]) {
         const nodeId = `node_r7b1_${mode}_${useStream ? "sse" : "poll"}`;
         const live = startLiveSpineServer({ nodeId, mountMode: mode });
@@ -2890,7 +2389,7 @@ describe("Wave 2c CLI & MCP Spine cutover", () => {
   test("R7-B2 regression: inferred trackedInvocationId rejects drifted flight invocationId across polling and SSE in primary and shadow", async () => {
     isolateOpenScoutEnv();
 
-    for (const mode of ["primary", "shadow"] as const) {
+    for (const mode of ["primary"] as const) {
       for (const useStream of [true, false]) {
         const nodeId = `node_r7b2_${mode}_${useStream ? "sse" : "poll"}`;
         const live = startLiveSpineServer({ nodeId, mountMode: mode });
@@ -2974,7 +2473,7 @@ describe("Wave 2c CLI & MCP Spine cutover", () => {
   test("R8-B1 regression: mid-wait provenance-free 404 fails closed after Spine handoff without falling back to legacy", async () => {
     isolateOpenScoutEnv();
 
-    for (const mode of ["primary", "shadow"] as const) {
+    for (const mode of ["primary"] as const) {
       for (const useStream of [true, false]) {
         const nodeId = `node_r8b1_${mode}_${useStream ? "sse" : "poll"}`;
         let inject404 = false;
@@ -3069,7 +2568,7 @@ describe("Wave 2c CLI & MCP Spine cutover", () => {
   test("R8-B2 regression: same-ID lower-generation flight records are ignored across SSE and polling in primary and shadow", async () => {
     isolateOpenScoutEnv();
 
-    for (const mode of ["primary", "shadow"] as const) {
+    for (const mode of ["primary"] as const) {
       for (const useStream of [true, false]) {
         for (const exactFlight of [false, true]) {
           const nodeId = `node_r8b2_${mode}_${useStream ? "sse" : "poll"}_${exactFlight ? "exact" : "flex"}`;
@@ -3161,7 +2660,7 @@ describe("Wave 2c CLI & MCP Spine cutover", () => {
   test("R9-B1 regression: unresolved superseded flight marks Spine observed so subsequent 404 fails closed without legacy fallback", async () => {
     isolateOpenScoutEnv();
 
-    for (const mode of ["primary", "shadow"] as const) {
+    for (const mode of ["primary"] as const) {
       for (const useStream of [true, false]) {
         const nodeId = `node_r9b1_${mode}_${useStream ? "sse" : "poll"}`;
         const prefix = mode === "primary" ? "/v1" : "/spine/v1";
@@ -3252,7 +2751,7 @@ describe("Wave 2c CLI & MCP Spine cutover", () => {
   test("R9-B2 regression: reconcileInvocationFlight enforces Math.max(trackedGeneration, candidateGeneration) floor during GET-to-list races", async () => {
     isolateOpenScoutEnv();
 
-    for (const mode of ["primary", "shadow"] as const) {
+    for (const mode of ["primary"] as const) {
       for (const useStream of [true, false]) {
         const prefix = mode === "primary" ? "/v1" : "/spine/v1";
 
@@ -3463,7 +2962,7 @@ describe("Wave 2c CLI & MCP Spine cutover", () => {
   test("R9-B3 regression: mid-wait provenance-free 404 on reconcileInvocationFlight list propagates SpineTransportError(404) with 0 legacy calls", async () => {
     isolateOpenScoutEnv();
 
-    for (const mode of ["primary", "shadow"] as const) {
+    for (const mode of ["primary"] as const) {
       for (const useStream of [true, false]) {
         const nodeId = `node_r9b3_${mode}_${useStream ? "sse" : "poll"}`;
         const prefix = mode === "primary" ? "/v1" : "/spine/v1";
@@ -3566,7 +3065,7 @@ describe("Wave 2c CLI & MCP Spine cutover", () => {
   test("R10-B1 regression: unresolved supersession persists observed generation floor so subsequent lower-generation completions are ignored", async () => {
     isolateOpenScoutEnv();
 
-    for (const mode of ["primary", "shadow"] as const) {
+    for (const mode of ["primary"] as const) {
       for (const useStream of [true, false]) {
         const prefix = mode === "primary" ? "/v1" : "/spine/v1";
 
@@ -3787,7 +3286,7 @@ describe("Wave 2c CLI & MCP Spine cutover", () => {
   test("R10-B2 regression: non-exact wait reconciles terminal point GET against already-committed newer peer (completed or running), while exactFlight stays on original", async () => {
     isolateOpenScoutEnv();
 
-    for (const mode of ["primary", "shadow"] as const) {
+    for (const mode of ["primary"] as const) {
       for (const useStream of [true, false]) {
         const prefix = mode === "primary" ? "/v1" : "/spine/v1";
 
@@ -3964,7 +3463,7 @@ describe("Wave 2c CLI & MCP Spine cutover", () => {
   test("R11-B1 regression: superseded flight reconciles via invocation list to newest peer instead of short-circuiting on stale replacement GET", async () => {
     isolateOpenScoutEnv();
 
-    for (const mode of ["primary", "shadow"] as const) {
+    for (const mode of ["primary"] as const) {
       for (const useStream of [true, false]) {
         const prefix = mode === "primary" ? "/v1" : "/spine/v1";
         const nodeId = `node_r11b1_${mode}_${useStream ? "sse" : "poll"}`;
@@ -4057,7 +3556,7 @@ describe("Wave 2c CLI & MCP Spine cutover", () => {
   test("R11-B2 regression: GET-to-list equal-generation supersession race never resurrects stale pre-list GET candidate", async () => {
     isolateOpenScoutEnv();
 
-    for (const mode of ["primary", "shadow"] as const) {
+    for (const mode of ["primary"] as const) {
       for (const useStream of [true, false]) {
         for (const overwriteState of ["running", "completed"] as const) {
           const prefix = mode === "primary" ? "/v1" : "/spine/v1";
@@ -4165,7 +3664,7 @@ describe("Wave 2c CLI & MCP Spine cutover", () => {
   test("R11-B3 regression: invocation-ID terminal wait issues exactly one list call (never a duplicate 2nd list)", async () => {
     isolateOpenScoutEnv();
 
-    for (const mode of ["primary", "shadow"] as const) {
+    for (const mode of ["primary"] as const) {
       for (const useStream of [true, false]) {
         const prefix = mode === "primary" ? "/v1" : "/spine/v1";
         const nodeId = `node_r11b3_${mode}_${useStream ? "sse" : "poll"}`;
@@ -4221,7 +3720,7 @@ describe("Wave 2c CLI & MCP Spine cutover", () => {
   test("R12-B1 regression: below-floor supersession never poisons supersession state for higher-generation completions", async () => {
     isolateOpenScoutEnv();
 
-    for (const mode of ["primary", "shadow"] as const) {
+    for (const mode of ["primary"] as const) {
       for (const useStream of [true, false]) {
         const nodeId = `node_r12b1_${mode}_${useStream ? "sse" : "poll"}`;
         const live = startLiveSpineServer({ nodeId, mountMode: mode });
@@ -4308,7 +3807,7 @@ describe("Wave 2c CLI & MCP Spine cutover", () => {
   test("R12-B2 regression: explicit same-generation supersession target beats unrelated stale terminal flight", async () => {
     isolateOpenScoutEnv();
 
-    for (const mode of ["primary", "shadow"] as const) {
+    for (const mode of ["primary"] as const) {
       for (const useStream of [true, false]) {
         const nodeId = `node_r12b2_${mode}_${useStream ? "sse" : "poll"}`;
         const live = startLiveSpineServer({ nodeId, mountMode: mode });
@@ -4422,7 +3921,7 @@ describe("Wave 2c CLI & MCP Spine cutover", () => {
   test("R12-B3 regression: invocation drift between GET and list never resurrects stale pre-list GET candidate", async () => {
     isolateOpenScoutEnv();
 
-    for (const mode of ["primary", "shadow"] as const) {
+    for (const mode of ["primary"] as const) {
       for (const useStream of [true, false]) {
         const prefix = mode === "primary" ? "/v1" : "/spine/v1";
         const nodeId = `node_r12b3_${mode}_${useStream ? "sse" : "poll"}`;
@@ -4601,7 +4100,7 @@ describe("Wave 2c CLI & MCP Spine cutover", () => {
   test("R13-B1 regression: preferredIds follows only the requested successor chain, not unrelated supersession chains", async () => {
     isolateOpenScoutEnv();
 
-    for (const mode of ["primary", "shadow"] as const) {
+    for (const mode of ["primary"] as const) {
       for (const useStream of [true, false]) {
         const nodeId = `node_r13b1_${mode}_${useStream ? "sse" : "poll"}`;
         const live = startLiveSpineServer({ nodeId, mountMode: mode });
@@ -4723,7 +4222,7 @@ describe("Wave 2c CLI & MCP Spine cutover", () => {
   test("R13-B2 regression: awaiting an uncommitted explicit successor never substitutes an unrelated equal-generation terminal flight", async () => {
     isolateOpenScoutEnv();
 
-    for (const mode of ["primary", "shadow"] as const) {
+    for (const mode of ["primary"] as const) {
       for (const useStream of [true, false]) {
         const nodeId = `node_r13b2_${mode}_${useStream ? "sse" : "poll"}`;
         const live = startLiveSpineServer({ nodeId, mountMode: mode });
@@ -4835,7 +4334,7 @@ describe("Wave 2c CLI & MCP Spine cutover", () => {
   test("R13-B3 regression: findLatestInvocationFlight paginates across hasMore/nextBefore when target flight sits on page 2", async () => {
     isolateOpenScoutEnv();
 
-    for (const mode of ["primary", "shadow"] as const) {
+    for (const mode of ["primary"] as const) {
       for (const useStream of [true, false]) {
         const prefix = mode === "primary" ? "/v1" : "/spine/v1";
         const nodeId = `node_r13b3_${mode}_${useStream ? "sse" : "poll"}`;
@@ -4939,7 +4438,7 @@ describe("Wave 2c CLI & MCP Spine cutover", () => {
   test("R14-B1 regression: adopted flight stays preferred at equal generation even when an unrelated flight has a later completedAt", async () => {
     isolateOpenScoutEnv();
 
-    for (const mode of ["primary", "shadow"] as const) {
+    for (const mode of ["primary"] as const) {
       for (const useStream of [true, false]) {
         const nodeId = `node_r14b1_${mode}_${useStream ? "sse" : "poll"}`;
         const live = startLiveSpineServer({ nodeId, mountMode: mode });
@@ -5063,7 +4562,7 @@ describe("Wave 2c CLI & MCP Spine cutover", () => {
   test("R14-B2 regression: authoritative list successor mapping overrides stale pre-list GET supersession target", async () => {
     isolateOpenScoutEnv();
 
-    for (const mode of ["primary", "shadow"] as const) {
+    for (const mode of ["primary"] as const) {
       for (const useStream of [true, false]) {
         const prefix = mode === "primary" ? "/v1" : "/spine/v1";
         const nodeId = `node_r14b2_${mode}_${useStream ? "sse" : "poll"}`;
@@ -5179,7 +4678,7 @@ describe("Wave 2c CLI & MCP Spine cutover", () => {
   test("R14-B3 regression: multi-page invocation list restarts on concurrent seq drift so SSE never skips updates and never settles torn page-1 stale records", async () => {
     isolateOpenScoutEnv();
 
-    for (const mode of ["primary", "shadow"] as const) {
+    for (const mode of ["primary"] as const) {
       for (const useStream of [true, false]) {
         const prefix = mode === "primary" ? "/v1" : "/spine/v1";
 
@@ -5361,7 +4860,7 @@ describe("Wave 2c CLI & MCP Spine cutover", () => {
   test("R15-B1 regression: multi-page snapshot exhaustion schedules backoff re-reconciliation in bootstrap and SSE (never parks SSE forever)", async () => {
     isolateOpenScoutEnv();
 
-    for (const mode of ["primary", "shadow"] as const) {
+    for (const mode of ["primary"] as const) {
       const prefix = mode === "primary" ? "/v1" : "/spine/v1";
 
       for (const useStream of [true, false]) {
@@ -5672,7 +5171,7 @@ describe("Wave 2c CLI & MCP Spine cutover", () => {
   test("R15-B2 regression: generation-aware same-ID acceptance adopts gen-2 completion replacing gen-1 superseded GET", async () => {
     isolateOpenScoutEnv();
 
-    for (const mode of ["primary", "shadow"] as const) {
+    for (const mode of ["primary"] as const) {
       for (const useStream of [true, false]) {
         const prefix = mode === "primary" ? "/v1" : "/spine/v1";
         const nodeId = `node_r15b2_${mode}_${useStream ? "sse" : "poll"}`;
@@ -5768,7 +5267,7 @@ describe("Wave 2c CLI & MCP Spine cutover", () => {
   test("R16-B1 regression: obsolete lower-generation preferredTarget is discarded once currentFloor advances", async () => {
     isolateOpenScoutEnv();
 
-    for (const mode of ["primary", "shadow"] as const) {
+    for (const mode of ["primary"] as const) {
       for (const useStream of [true, false]) {
         const prefix = mode === "primary" ? "/v1" : "/spine/v1";
         const nodeId = `node_r16b1_${mode}_${useStream ? "sse" : "poll"}`;
@@ -5864,7 +5363,7 @@ describe("Wave 2c CLI & MCP Spine cutover", () => {
   test("R16-B2 regression: SSE retargeting of an intermediate flight on the awaited supersession chain triggers reconciliation", async () => {
     isolateOpenScoutEnv();
 
-    for (const mode of ["primary", "shadow"] as const) {
+    for (const mode of ["primary"] as const) {
       const nodeId = `node_r16b2_${mode}`;
       const live = startLiveSpineServer({ nodeId, mountMode: mode });
       live.kernel.writer.commitBatch([
@@ -5973,7 +5472,7 @@ describe("Wave 2c CLI & MCP Spine cutover", () => {
     const conversationCount = 320;
     const now = Date.now();
 
-    for (const mode of ["primary", "shadow"] as const) {
+    for (const mode of ["primary"] as const) {
       const nodeId = `node_scale_uds_${mode}`;
       const live = startLiveSpineServer({ nodeId, mountMode: mode });
 

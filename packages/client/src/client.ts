@@ -341,15 +341,16 @@ export class SpineClient {
     return { head, meta };
   }
 
-  /** R2: `GET /v1/<collection>?<indexed-filter>&before=&limit=` */
+  /** R2: `GET /v1/<collection>?<indexed-filter>&before=&limit=` (`node` list routes to `/v1/nodes`) */
   async list<T = unknown>(collection: SpineCollection, params: SpineListParams = {}, options?: SpineRequestOptions): Promise<SpineListResponse<T>> {
     const query = new URLSearchParams();
     if (params.filter) for (const [k, v] of Object.entries(params.filter)) if (v !== undefined && v !== null) query.set(k, String(v));
     if (params.before !== undefined) query.set("before", String(params.before));
     if (params.limit !== undefined) query.set("limit", String(params.limit));
     const qs = query.toString();
+    const listSegment = collection === "node" ? "nodes" : collection;
     const { data, meta } = await this.transport.requestJson<Record<string, unknown>>(
-      "GET", `/v1/${encodeURIComponent(collection)}${qs ? `?${qs}` : ""}`,
+      "GET", `/v1/${encodeURIComponent(listSegment)}${qs ? `?${qs}` : ""}`,
       { request: options, context: { collection, expectIndexedFilter: true } },
     );
     const items = Array.isArray(data.items) ? (data.items as T[]) : Array.isArray(data) ? (data as T[]) : [];

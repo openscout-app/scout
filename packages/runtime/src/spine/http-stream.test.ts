@@ -133,14 +133,14 @@ describe("Spine HTTP 6-shape router & unified replay-into-live SSE stream", () =
       expect(replayBody.seq).toBe(1);
 
       // 2. GET /v1/<collection>
-      const listRes = await kernel.httpHandler(new Request("http://spine.local/v1/conversations?kind=direct&limit=10"));
+      const listRes = await kernel.httpHandler(new Request("http://spine.local/v1/conversation?kind=direct&limit=10"));
       expect(listRes.status).toBe(200);
       expect(listRes.headers.get("scout-seq")).toBe("1");
       const listBody = await listRes.json() as { items: Array<{ id: string }> };
       expect(listBody.items.map((c) => c.id)).toEqual(["conv_http"]);
 
       // Unindexed filter returns 400 with Scout-Seq + Scout-Store headers.
-      const badFilterRes = await kernel.httpHandler(new Request("http://spine.local/v1/conversations?title=HTTP"));
+      const badFilterRes = await kernel.httpHandler(new Request("http://spine.local/v1/conversation?title=HTTP"));
       expect(badFilterRes.status).toBe(400);
       expect(badFilterRes.headers.get("scout-seq")).toBe("1");
       expect(badFilterRes.headers.get("scout-store")).toBe(storeHeader);
@@ -444,11 +444,11 @@ describe("Spine HTTP 6-shape router & unified replay-into-live SSE stream", () =
       expect(tooBig.status).toBe(413);
 
       // Unsupported filter combination on HTTP route -> 400 unindexed_filter.
-      const badGrantFilter = await kernel.httpHandler(new Request("http://spine.local/v1/grants?kind=two"));
+      const badGrantFilter = await kernel.httpHandler(new Request("http://spine.local/v1/grant?kind=two"));
       expect(badGrantFilter.status).toBe(400);
 
       // Malformed percent-encoding in path -> 400 invalid_path (never 500!).
-      const badPct = await kernel.httpHandler(new Request("http://spine.local/v1/members/%"));
+      const badPct = await kernel.httpHandler(new Request("http://spine.local/v1/member/%"));
       expect(badPct.status).toBe(400);
       expect((await badPct.json() as { error: string }).error).toBe("invalid_path");
 
@@ -458,7 +458,7 @@ describe("Spine HTTP 6-shape router & unified replay-into-live SSE stream", () =
         idem: "http_mem_nul",
         record: { conversationId: "a\u0000b", actorId: "c", readSeq: 1, lastReadAt: 100 },
       });
-      const nulColonMember = await kernel.httpHandler(new Request("http://spine.local/v1/members/a%00b:c"));
+      const nulColonMember = await kernel.httpHandler(new Request("http://spine.local/v1/member/a%00b:c"));
       expect(nulColonMember.status).toBe(404);
 
       // Node writable backpressure: res.write() returns false without emitting drain -> sheds cleanly on timeout!

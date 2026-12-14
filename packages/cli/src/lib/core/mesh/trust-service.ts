@@ -23,9 +23,7 @@ import { httpMeshUrlsForNode, orderMeshDialUrls } from "@openscout/runtime/mesh"
 import type { PinnedHttpsClient } from "@openscout/runtime/mesh/pinned-https-client";
 import {
   createCliSpineClient,
-  isSpineRouteNotFoundError,
   loadSpineScopedContext,
-  resolveCliSpineMode,
 } from "../broker/spine-client.ts";
 
 /**
@@ -137,44 +135,19 @@ export async function resolveMeshEnrollPeerUrls(
 
   const wanted = normalizeNodeLookupName(trimmed);
   let nodes: NodeDefinition[] = [];
-  let useLegacyLookup = true;
-  const spineMode = resolveCliSpineMode();
-  if (spineMode !== "off") {
-    try {
-      const client = createCliSpineClient(brokerUrl, {
-        mode: spineMode,
-        fetch: (input, init) => fetchImpl(input, init),
-        socketPath: fetchImpl === fetch ? undefined : null,
-      });
-      const spineContext = await loadSpineScopedContext(client, "identity", {
-        baseUrl: brokerUrl,
-      });
-      nodes = Object.values(spineContext.snapshot.nodes).filter(
-        (node) => !localNodeId || node.id !== localNodeId,
-      );
-      useLegacyLookup = false;
-    } catch (error) {
-      if (!isSpineRouteNotFoundError(error)) {
-        // Spine is mounted but failed/unreachable; match best-effort contract without calling /v1/snapshot.
-        useLegacyLookup = false;
-      }
-    }
-  }
-
-  if (useLegacyLookup) {
-    try {
-      const rawNodes = await requestJson(fetchImpl, brokerUrlFor(brokerUrl, "/v1/mesh/nodes")) as Record<string, NodeDefinition> | null;
-      nodes = Object.values(rawNodes ?? {}).filter((node) => !localNodeId || node.id !== localNodeId);
-    } catch {
-      try {
-        const snapshot = await requestJson(fetchImpl, brokerUrlFor(brokerUrl, "/v1/snapshot?scope=identity")) as {
-          nodes?: Record<string, NodeDefinition>;
-        };
-        nodes = Object.values(snapshot?.nodes ?? {}).filter((node) => !localNodeId || node.id !== localNodeId);
-      } catch {
-        // Node lookup is best-effort; callers without a mesh nodes route still dial directly.
-      }
-    }
+  try {
+    const client = createCliSpineClient(brokerUrl, {
+      fetch: (input, init) => fetchImpl(input, init),
+      socketPath: fetchImpl === fetch ? undefined : null,
+    });
+    const spineContext = await loadSpineScopedContext(client, "identity", {
+      baseUrl: brokerUrl,
+    });
+    nodes = Object.values(spineContext.snapshot.nodes).filter(
+      (node) => !localNodeId || node.id !== localNodeId,
+    );
+  } catch {
+    // Node lookup is best-effort; callers without a reachable Spine daemon still dial directly.
   }
 
   const exactMatches = nodes.filter((node) => {

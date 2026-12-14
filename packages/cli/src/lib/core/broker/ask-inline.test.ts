@@ -46,21 +46,56 @@ describe("waitInlineForAskReceipt with real waitForScoutFlight", () => {
   };
 
   test("follows a peer handoff through the real waiter and surfaces the handed-off flight", async () => {
-    let invocationPolls = 0;
+    let listCalls = 0;
     globalThis.fetch = (async (input: RequestInfo | URL) => {
-      const path = new URL(input instanceof Request ? input.url : String(input)).pathname;
-      expect(path).toBe("/v1/invocations/inv-task");
-      invocationPolls += 1;
-      return jsonResponse({
-        invocationId: "inv-task",
-        flight: {
-          id: invocationPolls === 1 ? "flight-local" : "flight-home",
-          invocationId: "inv-task",
-          requesterId: "operator",
-          targetAgentId: "worker.peer",
-          state: invocationPolls === 1 ? "queued" : "running",
-        },
-      });
+      const url = new URL(input instanceof Request ? input.url : String(input));
+      if (url.pathname === "/v1/flight/flight-local") {
+        return jsonResponse({
+          record: {
+            id: "flight-local",
+            invocationId: "inv-task",
+            requesterId: "operator",
+            targetAgentId: "worker.peer",
+            state: "queued",
+            generation: 1,
+          },
+        });
+      }
+      if (url.pathname === "/v1/flight") {
+        expect(url.searchParams.get("invocationId")).toBe("inv-task");
+        listCalls += 1;
+        return jsonResponse({
+          items: listCalls === 1
+            ? [{
+                id: "flight-local",
+                invocationId: "inv-task",
+                requesterId: "operator",
+                targetAgentId: "worker.peer",
+                state: "queued",
+                generation: 1,
+              }]
+            : [
+                {
+                  id: "flight-local",
+                  invocationId: "inv-task",
+                  requesterId: "operator",
+                  targetAgentId: "worker.peer",
+                  state: "queued",
+                  generation: 1,
+                },
+                {
+                  id: "flight-home",
+                  invocationId: "inv-task",
+                  requesterId: "operator",
+                  targetAgentId: "worker.peer",
+                  state: "running",
+                  generation: 2,
+                },
+              ],
+          hasMore: false,
+        });
+      }
+      return jsonResponse({ error: `unexpected ${url.pathname}` }, 404);
     }) as typeof fetch;
 
     const result = await waitInlineForAskReceipt({
@@ -69,6 +104,7 @@ describe("waitInlineForAskReceipt with real waitForScoutFlight", () => {
       timeoutSeconds: 2,
       waitForFlight: (baseUrl, flightId, options) => waitForScoutFlight(baseUrl, flightId, {
         ...options,
+        useStream: false,
         pollIntervalMs: 5,
       }),
       getFlight: loadScoutFlight,
@@ -95,16 +131,20 @@ describe("waitInlineForAskReceipt with real waitForScoutFlight", () => {
 
   test("distinguishes timeout, terminal failure, and HTTP 503 transport failure", async () => {
     // 1. Timeout
-    globalThis.fetch = (async () => jsonResponse({
+    const queuedFlight = {
+      id: "flight-local",
       invocationId: "inv-task",
-      flight: {
-        id: "flight-local",
-        invocationId: "inv-task",
-        requesterId: "operator",
-        targetAgentId: "worker.peer",
-        state: "queued",
-      },
-    })) as unknown as typeof fetch;
+      requesterId: "operator",
+      targetAgentId: "worker.peer",
+      state: "queued",
+      generation: 1,
+    };
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = new URL(input instanceof Request ? input.url : String(input));
+      if (url.pathname === "/v1/flight/flight-local") return jsonResponse({ record: queuedFlight });
+      if (url.pathname === "/v1/flight") return jsonResponse({ items: [queuedFlight], hasMore: false });
+      return jsonResponse({ error: "not_found" }, 404);
+    }) as unknown as typeof fetch;
 
     const timedOut = await waitInlineForAskReceipt({
       receipt: acceptedReceipt,
@@ -112,6 +152,7 @@ describe("waitInlineForAskReceipt with real waitForScoutFlight", () => {
       timeoutSeconds: 0.02,
       waitForFlight: (baseUrl, flightId, options) => waitForScoutFlight(baseUrl, flightId, {
         ...options,
+        useStream: false,
         pollIntervalMs: 5,
       }),
       getFlight: loadScoutFlight,
@@ -126,17 +167,21 @@ describe("waitInlineForAskReceipt with real waitForScoutFlight", () => {
     expect(timedOut.receipt.error).toBeUndefined();
 
     // 2. Terminal failure
-    globalThis.fetch = (async () => jsonResponse({
+    const failedPeerFlight = {
+      id: "flight-home",
       invocationId: "inv-task",
-      flight: {
-        id: "flight-home",
-        invocationId: "inv-task",
-        requesterId: "operator",
-        targetAgentId: "worker.peer",
-        state: "failed",
-        error: "Harness exited: no session",
-      },
-    })) as unknown as typeof fetch;
+      requesterId: "operator",
+      targetAgentId: "worker.peer",
+      state: "failed",
+      error: "Harness exited: no session",
+      generation: 2,
+    };
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = new URL(input instanceof Request ? input.url : String(input));
+      if (url.pathname === "/v1/flight/flight-local") return jsonResponse({ record: queuedFlight });
+      if (url.pathname === "/v1/flight") return jsonResponse({ items: [queuedFlight, failedPeerFlight], hasMore: false });
+      return jsonResponse({ error: "not_found" }, 404);
+    }) as unknown as typeof fetch;
 
     const failed = await waitInlineForAskReceipt({
       receipt: acceptedReceipt,
@@ -144,6 +189,7 @@ describe("waitInlineForAskReceipt with real waitForScoutFlight", () => {
       timeoutSeconds: 2,
       waitForFlight: (baseUrl, flightId, options) => waitForScoutFlight(baseUrl, flightId, {
         ...options,
+        useStream: false,
         pollIntervalMs: 5,
       }),
       getFlight: loadScoutFlight,
@@ -176,6 +222,7 @@ describe("waitInlineForAskReceipt with real waitForScoutFlight", () => {
       timeoutSeconds: 2,
       waitForFlight: (baseUrl, flightId, options) => waitForScoutFlight(baseUrl, flightId, {
         ...options,
+        useStream: false,
         pollIntervalMs: 5,
       }),
       getFlight: loadScoutFlight,

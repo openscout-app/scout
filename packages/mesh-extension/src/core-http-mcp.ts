@@ -79,7 +79,24 @@ export class CoreHttpAdapter {
     if (a.senderId !== undefined && a.senderId !== senderId) throw new CoreToolUserError(`sender identity is pinned to the relay principal (@${senderId}); use identity_rename to change your Scout handle`);
     const currentDirectory = a.currentDirectory ?? this.options.currentDirectory ?? '/';
     const request = (path: string, body?: unknown) => this.options.client.request(path, body, signal);
-    const snapshot = () => request('/v1/snapshot');
+    const listSpine = async (collection: string, params: Record<string, string> = {}): Promise<any[]> => {
+      const segment = collection === 'node' ? 'nodes' : collection;
+      const items: any[] = [];
+      let before: string | undefined;
+      const seenCursors = new Set<string>();
+      for (let pageIndex = 0; pageIndex < 200; pageIndex += 1) {
+        const page = await request(query(`/v1/${segment}`, { limit: '250', ...params, ...(before ? { before } : {}) }));
+        if (Array.isArray(page?.items)) {
+          items.push(...page.items);
+        }
+        if (!page?.hasMore) break;
+        const nextCursor = typeof page.nextBefore === 'string' ? page.nextBefore.trim() : '';
+        if (!nextCursor || nextCursor === before || seenCursors.has(nextCursor)) break;
+        seenCursors.add(nextCursor);
+        before = nextCursor;
+      }
+      return items;
+    };
     const context = { currentDirectory, brokerUrl: this.options.client.origin, senderId };
     if (name.startsWith('sessions_')) return request(`/v1/external-sessions/${name.slice(9)}`, { ...a, ownerId: senderId });
     if (name === 'whoami') return { ...context, defaultSenderId: senderId };
@@ -99,20 +116,23 @@ export class CoreHttpAdapter {
       return { ...context, ...filter, limit: a.limit ?? 20, since: a.since ?? null, messages };
     }
     if (name === 'agents_search' || name === 'agents_resolve') {
-      // Discovery must not download conversation history to find an agent.
-      const [s, nodes] = await Promise.all([
-        request('/v1/snapshot?scope=agents'),
-        name === 'agents_search' ? request('/v1/mesh/nodes') : Promise.resolve({}),
+      // Discovery reads only Spine actor, endpoint, and (for search) node collections.
+      const [rawActors, rawEndpoints, nodes] = await Promise.all([
+        listSpine('actor'),
+        listSpine('endpoint'),
+        name === 'agents_search' ? listSpine('node') : Promise.resolve([]),
       ]);
       const endpointsByAgent = new Map<string, any[]>();
-      for (const ep of values(s.endpoints)) {
-        const owner = typeof ep?.agentId === 'string' ? ep.agentId : undefined;
+      for (const ep of rawEndpoints) {
+        const owner = typeof ep?.agentId === 'string' ? ep.agentId : (typeof ep?.actorId === 'string' ? ep.actorId : undefined);
         if (!owner) continue;
         const list = endpointsByAgent.get(owner) ?? [];
         list.push(ep);
         endpointsByAgent.set(owner, list);
       }
-      const agents = values(s.agents).map(agent => sanitizeAgentRecord(agent, endpointsByAgent));
+      const agents = rawActors
+        .filter(actor => actor && actor.kind === 'agent')
+        .map(agent => sanitizeAgentRecord(agent, endpointsByAgent));
       const term = String(a.query ?? a.label ?? '').trim().replace(/^@/, '').toLowerCase();
       let candidates = agents.filter(v => [v.id,v.name,v.label,v.displayName,v.handle,v.selector].some(s => typeof s === 'string' && (name === 'agents_resolve' ? s.replace(/^@/,'').toLowerCase() === term : s.toLowerCase().includes(term))));
       let kind = candidates.length === 1 ? 'resolved' : candidates.length ? 'ambiguous' : 'unresolved';
@@ -160,7 +180,18 @@ export class CoreHttpAdapter {
         waitStatus: name === 'invocations_get' ? 'not_requested' : terminal ? 'completed' : 'timed_out' };
     }
     if (name === 'labels_brief' || name === 'labels_feed') {
-      const s = await snapshot();
+      const [collaborationRecords, flights, invocations, messages] = await Promise.all([
+        request('/v1/collaboration/records'),
+        listSpine('flight'),
+        listSpine('invocation'),
+        name === 'labels_feed' ? listSpine('message') : Promise.resolve([]),
+      ]);
+      const s = {
+        collaborationRecords,
+        flights: Object.fromEntries(flights.filter(f => f?.id).map(f => [f.id, f])),
+        invocations: Object.fromEntries(invocations.filter(i => i?.id).map(i => [i.id, i])),
+        messages: Object.fromEntries(messages.filter(m => m?.id).map(m => [m.id, m])),
+      };
       if (name === 'labels_brief') return { ...context, ...labelBrief(s,a.label) };
       const ids = matchingLabelWorks(s,a.label).map(v => v.id).slice(0,128);
       const events = [];

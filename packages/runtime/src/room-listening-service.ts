@@ -27,19 +27,43 @@ export function createRoomListeningService(options: {
     if (typeof health.nodeId !== "string" || !health.nodeId) throw new ChatListeningError("source_unavailable");
     return health.nodeId;
   }
-  async function registry(): Promise<any> {
-    const response = await (options.fetcher ?? fetch)(new URL("/v1/snapshot?scope=agents", broker), { redirect: "error", signal: AbortSignal.timeout(3000) });
+  async function readActor(id: string): Promise<any | null> {
+    const response = await (options.fetcher ?? fetch)(new URL(`/v1/actor/${encodeURIComponent(id)}`, broker), { redirect: "error", signal: AbortSignal.timeout(3000) });
+    if (response.status === 404) return null;
     if (!response.ok) throw new ChatListeningError("identity_unavailable");
-    return response.json();
+    const payload = await response.json() as { record?: unknown };
+    return payload?.record ?? null;
   }
   async function endpoints(endpointId?: string): Promise<import("@openscout/protocol").AgentEndpoint[]> {
-    const url = new URL("/v1/endpoints", broker);
-    if (endpointId) url.searchParams.set("endpointId", endpointId);
-    const response = await (options.fetcher ?? fetch)(url, { redirect: "error", signal: AbortSignal.timeout(3000) });
-    if (!response.ok) throw new ChatListeningError("identity_unavailable");
-    const value = await response.json() as { endpoints?: unknown };
-    if (!Array.isArray(value.endpoints)) throw new ChatListeningError("identity_unavailable");
-    return value.endpoints;
+    if (endpointId) {
+      const response = await (options.fetcher ?? fetch)(new URL(`/v1/endpoint/${encodeURIComponent(endpointId)}`, broker), { redirect: "error", signal: AbortSignal.timeout(3000) });
+      if (response.status === 404) return [];
+      if (!response.ok) throw new ChatListeningError("identity_unavailable");
+      const payload = await response.json() as { record?: unknown };
+      if (!payload?.record || typeof payload.record !== "object") throw new ChatListeningError("identity_unavailable");
+      return [payload.record as import("@openscout/protocol").AgentEndpoint];
+    }
+    const items: import("@openscout/protocol").AgentEndpoint[] = [];
+    let before: string | undefined;
+    const seenCursors = new Set<string>();
+    for (let page = 0; page < 100; page += 1) {
+      const url = new URL("/v1/endpoint", broker);
+      url.searchParams.set("limit", "250");
+      if (before) url.searchParams.set("before", before);
+      const response = await (options.fetcher ?? fetch)(url, { redirect: "error", signal: AbortSignal.timeout(3000) });
+      if (!response.ok) throw new ChatListeningError("identity_unavailable");
+      const value = await response.json() as { items?: unknown; hasMore?: boolean; nextBefore?: string };
+      if (!Array.isArray(value.items)) throw new ChatListeningError("identity_unavailable");
+      for (const item of value.items) {
+        if (item && typeof item === "object") items.push(item as import("@openscout/protocol").AgentEndpoint);
+      }
+      if (!value.hasMore) break;
+      const next = typeof value.nextBefore === "string" ? value.nextBefore.trim() : "";
+      if (!next || next === before || seenCursors.has(next)) throw new ChatListeningError("identity_unavailable");
+      seenCursors.add(next);
+      before = next;
+    }
+    return items;
   }
   async function nativeRequest(body: unknown): Promise<any> {
     const response = await (options.fetcher ?? fetch)(new URL("/v1/native-session-attention", broker), {
@@ -55,8 +79,8 @@ export function createRoomListeningService(options: {
     now: options.now,
     isDurableAgent: async id => {
       try {
-        const state = await registry();
-        return state.agents?.[id]?.kind === "agent" && state.agents?.[id]?.metadata?.cardless !== true && !id.startsWith("session-");
+        const actor = await readActor(id);
+        return actor?.kind === "agent" && actor?.metadata?.cardless !== true && !id.startsWith("session-");
       } catch { return undefined; } // Unknown liveness never ends delegated room ingestion.
     },
     deriveFacing: async id => {

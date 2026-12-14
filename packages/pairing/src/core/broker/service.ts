@@ -85,11 +85,14 @@ import {
   SUPPORTED_SCOUT_HARNESSES,
   type LocalAgentBinding,
 } from "@openscout/runtime/harnesses";
-import type { RuntimeRegistrySnapshot } from "@openscout/runtime/routing";
+import {
+  configuredOperatorActorIds,
+  createRuntimeRegistrySnapshot,
+  queryRuntimeRegistrySnapshot,
+  type RuntimeRegistrySnapshot,
+} from "@openscout/runtime/routing";
 import type { DiscoverySnapshot } from "@openscout/runtime/harnesses";
 import { resolveOpenScoutSupportPaths, resolveOperatorName } from "@openscout/runtime/config";
-
-import { configuredOperatorActorIds } from "@openscout/runtime/routing";
 
 import {
   openAiAudioSpeechUrl,
@@ -1319,39 +1322,230 @@ export async function readScoutBrokerTailDiscovery(
   }
 }
 
+type PairingSpinePage<T> = {
+  items?: T[];
+  hasMore?: boolean;
+  nextBefore?: string;
+};
+
+async function listPairingSpineCollection<T extends Record<string, unknown>>(
+  baseUrl: string,
+  collection: string,
+  options: { signal?: AbortSignal; limit?: number; params?: Record<string, string> } = {},
+): Promise<T[]> {
+  const segment = collection === "node" ? "nodes" : collection;
+  const pageLimit = options.limit ?? 250;
+  const out: T[] = [];
+  let before: string | undefined;
+  const seenCursors = new Set<string>();
+
+  for (let pageIndex = 0; pageIndex < 200; pageIndex += 1) {
+    const query = new URLSearchParams({ limit: String(pageLimit), ...(options.params ?? {}) });
+    if (before) query.set("before", before);
+    const page = await brokerReadJson<PairingSpinePage<T>>(
+      baseUrl,
+      `/v1/${segment}?${query.toString()}`,
+      { signal: options.signal },
+    );
+    if (!page || !Array.isArray(page.items)) {
+      throw new Error(`Spine /v1/${segment} returned invalid page payload`);
+    }
+    for (const item of page.items) {
+      if (item && typeof item === "object") out.push(item);
+    }
+    if (!page.hasMore) break;
+    const nextCursor = typeof page.nextBefore === "string" ? page.nextBefore.trim() : "";
+    if (!nextCursor || nextCursor === before || seenCursors.has(nextCursor)) {
+      throw new Error(`Spine /v1/${segment} returned hasMore=true with invalid cursor`);
+    }
+    seenCursors.add(nextCursor);
+    before = nextCursor;
+  }
+
+  return out;
+}
+
+async function readPairingSpineContext(
+  baseUrl: string,
+  options: { signal?: AbortSignal; since?: number; scope?: "conversations" | "agents" } = {},
+): Promise<{ node: ScoutBrokerNodeRecord; snapshot: ScoutBrokerSnapshot }> {
+  const signal = options.signal;
+  const head = await brokerReadJson<{ nodeId?: string }>(baseUrl, "/v1/head", { signal });
+  const localNodeId = typeof head?.nodeId === "string" ? head.nodeId.trim() : "";
+  if (!localNodeId) {
+    throw new Error("broker /v1/head returned no nodeId");
+  }
+  const [rawNodes, rawActors, rawEndpoints] = await Promise.all([
+    listPairingSpineCollection<Record<string, unknown>>(baseUrl, "node", { signal }),
+    listPairingSpineCollection<Record<string, unknown>>(baseUrl, "actor", { signal }),
+    listPairingSpineCollection<Record<string, unknown>>(baseUrl, "endpoint", { signal }),
+  ]);
+
+  const nodes: Record<string, NodeDefinition> = {};
+  for (const raw of rawNodes) {
+    if (typeof raw.id === "string" && raw.id) {
+      nodes[raw.id] = raw as unknown as NodeDefinition;
+    }
+  }
+  const localNode: ScoutBrokerNodeRecord = nodes[localNodeId] ?? {
+    id: localNodeId,
+    meshId: "local",
+    name: localNodeId,
+    advertiseScope: "local",
+  };
+  nodes[localNode.id] = localNode;
+
+  const actors: Record<string, ActorIdentity> = {};
+  const agents: Record<string, AgentDefinition> = {};
+  for (const raw of rawActors) {
+    if (typeof raw.id !== "string" || !raw.id) continue;
+    actors[raw.id] = raw as unknown as ActorIdentity;
+    if (raw.kind === "agent") {
+      agents[raw.id] = raw as unknown as AgentDefinition;
+    }
+  }
+
+  const endpoints: Record<string, AgentEndpoint> = {};
+  for (const raw of rawEndpoints) {
+    if (typeof raw.id !== "string" || !raw.id) continue;
+    const ep = raw as unknown as AgentEndpoint & { actorId?: string };
+    const agentId = ep.agentId ?? ep.actorId;
+    if (!agentId) continue;
+    endpoints[ep.id] = {
+      ...ep,
+      agentId,
+      nodeId: ep.nodeId || localNodeId,
+    };
+  }
+
+  if (options.scope === "agents") {
+    const rawSnapshot = createRuntimeRegistrySnapshot({ nodes, actors, agents, endpoints });
+    return {
+      node: localNode,
+      snapshot: queryRuntimeRegistrySnapshot(rawSnapshot, { scope: "agents" }),
+    };
+  }
+
+  const [rawConversations, rawMembers, rawMessages, rawInvocations, rawFlights] = await Promise.all([
+    listPairingSpineCollection<Record<string, unknown>>(baseUrl, "conversation", { signal }),
+    listPairingSpineCollection<Record<string, unknown>>(baseUrl, "member", { signal }),
+    listPairingSpineCollection<Record<string, unknown>>(baseUrl, "message", { signal, limit: 500 }),
+    listPairingSpineCollection<Record<string, unknown>>(baseUrl, "invocation", { signal, limit: 500 }),
+    listPairingSpineCollection<Record<string, unknown>>(baseUrl, "flight", { signal, limit: 500 }),
+  ]);
+
+  const conversations: Record<string, ConversationDefinition> = {};
+  for (const raw of rawConversations) {
+    if (typeof raw.id === "string" && raw.id) {
+      conversations[raw.id] = raw as unknown as ConversationDefinition;
+    }
+  }
+
+  const readCursors: Record<string, ConversationReadCursor> = {};
+  for (const raw of rawMembers) {
+    const conversationId = typeof raw.conversationId === "string" ? raw.conversationId : "";
+    const actorId = typeof raw.actorId === "string" ? raw.actorId : "";
+    if (!conversationId || !actorId) continue;
+    const lastReadAt = typeof raw.lastReadAt === "number" ? raw.lastReadAt : 0;
+    const lastReadSeq = typeof raw.readSeq === "number"
+      ? raw.readSeq
+      : (typeof raw.lastReadSeq === "number" ? raw.lastReadSeq : undefined);
+    const lastReadMessageId = typeof raw.lastReadMessageId === "string" ? raw.lastReadMessageId : undefined;
+    if (lastReadAt === 0 && lastReadSeq === undefined && !lastReadMessageId) continue;
+    readCursors[`${conversationId}\u0000${actorId}`] = {
+      conversationId,
+      actorId,
+      lastReadAt,
+      ...(lastReadSeq !== undefined ? { lastReadSeq } : {}),
+      ...(lastReadMessageId ? { lastReadMessageId } : {}),
+      updatedAt: typeof raw.updatedAt === "number" ? raw.updatedAt : lastReadAt,
+    };
+  }
+
+  const sinceMs = typeof options.since === "number" && Number.isFinite(options.since) && options.since > 0
+    ? Math.trunc(options.since)
+    : undefined;
+  const messages: Record<string, MessageRecord> = {};
+  for (const raw of rawMessages) {
+    if (typeof raw.id !== "string" || !raw.id) continue;
+    const createdAt = typeof raw.createdAt === "number" ? raw.createdAt : 0;
+    if (sinceMs !== undefined && (epochMs(createdAt) ?? 0) < sinceMs) continue;
+    let record = raw as unknown as MessageRecord & { refOnly?: boolean };
+    if (record.refOnly) {
+      const hydrated = await brokerReadJson<{ record?: MessageRecord }>(
+        baseUrl,
+        `/v1/message/${encodeURIComponent(record.id)}?hydrate=1`,
+        { signal },
+      ).catch(() => null);
+      if (hydrated?.record?.id === record.id) {
+        record = hydrated.record;
+      }
+    }
+    messages[record.id] = record;
+  }
+
+  const invocations: Record<string, InvocationRequest> = {};
+  for (const raw of rawInvocations) {
+    if (typeof raw.id === "string" && raw.id) {
+      invocations[raw.id] = raw as unknown as InvocationRequest;
+    }
+  }
+
+  const flights: Record<string, FlightRecord> = {};
+  for (const raw of rawFlights) {
+    if (typeof raw.id === "string" && raw.id) {
+      flights[raw.id] = raw as unknown as FlightRecord;
+    }
+  }
+
+  const rawSnapshot = createRuntimeRegistrySnapshot({
+    nodes,
+    actors,
+    agents,
+    endpoints,
+    conversations,
+    readCursors,
+    messages,
+    invocations,
+    flights,
+  });
+  return {
+    node: localNode,
+    snapshot: options.scope === "conversations"
+      ? queryRuntimeRegistrySnapshot(rawSnapshot, { scope: "conversations" })
+      : rawSnapshot,
+  };
+}
+
 export async function readScoutBrokerSnapshot(
   baseUrl = resolveScoutBrokerUrl(),
   options: { signal?: AbortSignal; since?: number; scope?: "conversations" | "agents" } = {},
 ): Promise<ScoutBrokerSnapshot | null> {
   try {
-    const query = new URLSearchParams();
-    if (options.since !== undefined) query.set("since", String(options.since));
-    if (options.scope) query.set("scope", options.scope);
-    const path = scoutBrokerPaths.v1.snapshot + (query.size ? `?${query}` : "");
-    return await brokerReadJson<ScoutBrokerSnapshot>(baseUrl, path, { signal: options.signal });
+    const context = await readPairingSpineContext(baseUrl, options);
+    return context.snapshot;
   } catch {
     return null;
   }
 }
 
 /**
- * This node's broker identity from `/v1/node` alone — a read of a few hundred
+ * This node's broker identity from `/v1/head` alone — a read of a few dozen
  * bytes. Callers that only need to know which node THIS machine is (terminal
- * workspace reconciliation, for one) must not pay for `loadScoutBrokerContext`,
- * whose registry snapshot can run to tens of megabytes on a long-running
- * broker. A success is held for 30s — a broker's node id does not change while
- * it runs — and a failure is never cached, so a broker coming up is seen on
- * the next request while concurrent callers still share one in-flight read.
+ * workspace reconciliation, for one) must not pay for `loadScoutBrokerContext`.
+ * A success is held for 30s — a broker's node id does not change while it runs
+ * — and a failure is never cached, so a broker coming up is seen on the next
+ * request while concurrent callers still share one in-flight read.
  */
 const readScoutBrokerNodeIdCoalesced = coalesce(async (): Promise<string> => {
-  const node = await brokerReadJson<ScoutBrokerNodeRecord>(
+  const head = await brokerReadJson<{ nodeId?: string }>(
     resolveScoutBrokerUrl(),
-    scoutBrokerPaths.v1.node,
+    "/v1/head",
   );
-  if (!node?.id) {
-    throw new Error("broker /v1/node returned no node id");
+  if (!head?.nodeId) {
+    throw new Error("broker /v1/head returned no nodeId");
   }
-  return node.id;
+  return head.nodeId;
 }, 30_000);
 
 export async function readScoutBrokerNodeId(): Promise<string | null> {
@@ -1488,29 +1682,16 @@ export async function loadScoutBrokerContext(
   }
 
   const readContext = async (): Promise<ScoutBrokerContext | null> => {
-    // One deadline covers health + node + snapshot, including transport fallback.
-    // Never bind a single caller's AbortSignal to the shared coalesced read,
-    // or one short timeout cancels every other waiter.
+    // One deadline covers the scoped Spine reads. Never bind a single caller's
+    // AbortSignal to the shared coalesced read, or one short timeout cancels
+    // every other waiter.
     const signal = boundedBrokerSignal(undefined, BROKER_CONTEXT_TIMEOUT_MS);
-    const health = await readScoutBrokerHealth(baseUrl, { signal });
-    if (!health.reachable || !health.ok) {
-      return null;
-    }
-    const snapshotQuery = new URLSearchParams();
-    if (since && since > 0) snapshotQuery.set("since", String(Math.trunc(since)));
-    if (options.scope) snapshotQuery.set("scope", options.scope);
-    const queryString = snapshotQuery.toString();
-    const snapshotPath = queryString
-      ? `${scoutBrokerPaths.v1.snapshot}?${queryString}`
-      : scoutBrokerPaths.v1.snapshot;
     try {
-      const [node, snapshot] = await Promise.all([
-        brokerReadJson<ScoutBrokerNodeRecord>(baseUrl, scoutBrokerPaths.v1.node, { signal }),
-        brokerReadJson<ScoutBrokerSnapshot>(baseUrl, snapshotPath, { signal }),
-      ]);
-      if (!node.id || !snapshot) {
-        return null;
-      }
+      const { node, snapshot } = await readPairingSpineContext(baseUrl, {
+        signal,
+        since: since && since > 0 ? Math.trunc(since) : undefined,
+        scope: options.scope,
+      });
       return { baseUrl, node, snapshot, freshness: {
         lastSuccessAt: Date.now(), ageMs: 0, stale: false, refreshing: false, lastFailureAt: null,
       } };

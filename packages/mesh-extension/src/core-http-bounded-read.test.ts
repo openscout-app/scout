@@ -7,24 +7,31 @@ const principal = { kind: 'agent_token' as const, id: 'token', ownerKey: 'owner'
 test('discovery excludes large history, exposes bounded machine compatibility, and reports incomplete coverage', async () => {
   const paths: string[] = [];
   const client = new RuntimeHttpClient({ brokerUrl: 'http://localhost', fetch: (async (input: any) => {
-    const url = new URL(input); paths.push(url.pathname + url.search);
-    if (url.pathname === '/v1/mesh/nodes') return Response.json({
-      first: { id: 'peer-current', name: 'Current peer', capabilities: ['ask-reply/1'], lastSeenAt: 100, privateField: 'do-not-return' },
-      second: { id: 'peer-older', name: 'Older peer', capabilities: [], lastSeenAt: 50 },
+    const url = new URL(input); paths.push(url.pathname);
+    if (url.pathname === '/v1/nodes') return Response.json({
+      items: [
+        { id: 'peer-current', name: 'Current peer', capabilities: ['ask-reply/1'], lastSeenAt: 100, privateField: 'do-not-return' },
+        { id: 'peer-older', name: 'Older peer', capabilities: [], lastSeenAt: 50 },
+      ],
+      hasMore: false,
     });
-    if (url.searchParams.get('scope') === 'agents') return Response.json({ agents: { a: { id: 'a' }, b: { id: 'b' } } });
+    if (url.pathname === '/v1/actor') return Response.json({
+      items: [{ id: 'a', kind: 'agent' }, { id: 'b', kind: 'agent' }],
+      hasMore: false,
+    });
+    if (url.pathname === '/v1/endpoint') return Response.json({ items: [], hasMore: false });
     return Response.json({ agents: {}, history: 'x'.repeat(9 * 1024 * 1024) });
   }) as typeof fetch });
   const adapter = new CoreHttpAdapter({ client, principal });
   const result = await adapter.call('agents_search', { limit: 1 });
-  expect(paths.sort()).toEqual(['/v1/mesh/nodes', '/v1/snapshot?scope=agents']);
+  expect(paths.sort()).toEqual(['/v1/actor', '/v1/endpoint', '/v1/nodes']);
   expect(result.candidates).toHaveLength(1);
   expect(result.machines).toEqual([{ nodeId: 'peer-current', name: 'Current peer', lastSeenAt: 100, supportsTasks: true }]);
   expect(result.coverage).toMatchObject({ liveReachabilityChecked: false, candidatesTotal: 2, candidatesTruncated: true, machinesTotal: 2, machinesTruncated: true });
   expect(JSON.stringify(result)).not.toContain('do-not-return');
   paths.length = 0;
   expect((await adapter.call('agents_resolve', { label: 'b' })).candidate.agentId).toBe('b');
-  expect(paths).toEqual(['/v1/snapshot?scope=agents']);
+  expect(paths.sort()).toEqual(['/v1/actor', '/v1/endpoint']);
 });
 
 test('task polling uses exact flight reads and returns the terminal reply without a full snapshot', async () => {

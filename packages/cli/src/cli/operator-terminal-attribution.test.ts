@@ -66,7 +66,7 @@ describe("OPERATOR_TERMINAL_SIGNED_ROUTES", () => {
     for (const route of OPERATOR_TERMINAL_SIGNED_ROUTES) {
       expect(route).not.toMatch(/ \/v1\/(permissions|decisions|tasks\/ready|operator-requests|hub|actors|workspace|conversations|commands|mesh)\b/);
     }
-    expect(OPERATOR_TERMINAL_SIGNED_ROUTES).toContain("GET /v1/node");
+    expect(OPERATOR_TERMINAL_SIGNED_ROUTES).toContain("GET /v1/head");
     expect(OPERATOR_TERMINAL_SIGNED_ROUTES).toContain("POST /v1/deliver");
     expect(OPERATOR_TERMINAL_SIGNED_ROUTES).toContain("POST /v1/work/plan");
     expect(OPERATOR_TERMINAL_SIGNED_ROUTES).toContain("POST /v1/work/checkpoint");

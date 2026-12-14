@@ -265,7 +265,7 @@ export async function runStatusCommand(context: ScoutCommandContext, args: strin
 
 export async function readWorkStatuses(options: StatusOptions): Promise<WorkStatus[]> {
   const snapshotResult = await readScoutBrokerSnapshotResult();
-  if (!snapshotResult.ok) throw new ScoutCliError(`broker snapshot unavailable — /v1/snapshot read failed: ${snapshotResult.detail}; work status is unknown (not an empty result)`);
+  if (!snapshotResult.ok) throw new ScoutCliError(`broker state unavailable — Spine read failed: ${snapshotResult.detail}; work status is unknown (not an empty result)`);
   const snapshot = snapshotResult.snapshot;
   return selectWorkStatuses(buildWorkStatuses(snapshot), options);
 }
