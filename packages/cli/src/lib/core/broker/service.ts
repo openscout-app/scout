@@ -1,4 +1,31 @@
 import { DEFAULT_BOARD_ID, scoutBrokerBoardPath, type BoardListResponse, type BoardRead, type BoardReadQuery, CHANNEL_ID_PREFIX, EMPTY_SESSION_TASK_LINK, REPLY_POINTS_CAPABILITY, SCOUT_TASKS_CAPABILITY,agentRosterTag, resolveSessionTaskLink, type SessionTaskLink, flightSessionTrace, workRevisionOf, type AgentRosterListResult, type AgentRosterTag, type ScoutTaskReply, type AttachmentUpload, type WorkClaimConflict, type WorkClaimRequest, type WorkClaimResponse, type WorkUpdateConflict, type WorkUpdateRequest, type WorkUpdateResponse } from "@openscout/protocol";
+import {
+  assertBrokerNodeCapability,
+  assertNodeRecordSupportsCapability,
+  BrokerTransientError,
+  BrokerVersionSkewError,
+  classifyAskReceiptErrorOrigin,
+  classifyErrorOrigin,
+  formatCallerInputError,
+  formatTargetHarnessError,
+  isBrokerTransientFailure,
+  SCOUT_ERROR_ORIGINS,
+  type ScoutErrorOrigin,
+} from "./broker-capability.ts";
+
+export {
+  assertBrokerNodeCapability,
+  assertNodeRecordSupportsCapability,
+  BrokerTransientError,
+  BrokerVersionSkewError,
+  classifyAskReceiptErrorOrigin,
+  classifyErrorOrigin,
+  formatCallerInputError,
+  formatTargetHarnessError,
+  isBrokerTransientFailure,
+  SCOUT_ERROR_ORIGINS,
+  type ScoutErrorOrigin,
+};
 import type {
   WorkSwarmPlanRequest,
   WorkSwarmPlanResponse,
@@ -3798,8 +3825,14 @@ export async function replyToScoutMessage(input: {
     return { usedBroker: false, notifiedActorIds: [] };
   }
 
-  if (input.completion && !broker.node.capabilities?.includes(SCOUT_COMPLETION_CAPABILITY)) {
-    throw new Error("Broker does not support explicit-completion/1; upgrade the broker before replying.");
+  if (input.completion) {
+    assertNodeRecordSupportsCapability({
+      baseUrl: resolveScoutBrokerUrl(),
+      node: broker.node,
+      capability: SCOUT_COMPLETION_CAPABILITY,
+      actionLabel: "replying",
+      missingMessage: "Broker does not support explicit-completion/1; upgrade the broker before replying.",
+    });
   }
 
   const conversationId = input.conversationId.trim();
@@ -4488,8 +4521,12 @@ export async function deliverScoutAsk(input: {
   const renderedTarget = input.targetLabel?.trim() || renderedScoutAskTarget(input.target);
   const brokerBaseUrl = resolveScoutBrokerUrl();
   if (input.task) {
-    const node = await brokerReadJson<ScoutBrokerNodeRecord>(brokerBaseUrl, scoutBrokerPaths.v1.node);
-    if (!node.capabilities?.includes(SCOUT_TASKS_CAPABILITY)) throw new Error(`Broker requires ${SCOUT_TASKS_CAPABILITY}; upgrade the runtime before asking`);
+    await assertBrokerNodeCapability<ScoutBrokerNodeRecord>({
+      baseUrl: brokerBaseUrl,
+      readNode: () => brokerReadJson<ScoutBrokerNodeRecord>(brokerBaseUrl, scoutBrokerPaths.v1.node),
+      capability: SCOUT_TASKS_CAPABILITY,
+      actionLabel: "asking",
+    });
   }
   if (input.completion || input.relation) {
     if ((!directAgentIdForAskTarget(input.target) && !directSessionIdForAskTarget(input.target) && !input.targetSessionId)
@@ -4498,10 +4535,13 @@ export async function deliverScoutAsk(input: {
       throw new Error("Explicit completion requires an exact local agent or session without launch options.");
     }
     if (!input.requestId?.trim()) throw new Error("Explicit completion asks require a stable requestId.");
-    const node = await brokerReadJson<ScoutBrokerNodeRecord>(brokerBaseUrl, scoutBrokerPaths.v1.node);
-    if (!node.capabilities?.includes(SCOUT_COMPLETION_CAPABILITY)) {
-      throw new Error("Broker does not support explicit-completion/1; upgrade the broker before asking.");
-    }
+    await assertBrokerNodeCapability<ScoutBrokerNodeRecord>({
+      baseUrl: brokerBaseUrl,
+      readNode: () => brokerReadJson<ScoutBrokerNodeRecord>(brokerBaseUrl, scoutBrokerPaths.v1.node),
+      capability: SCOUT_COMPLETION_CAPABILITY,
+      actionLabel: "asking",
+      missingMessage: "Broker does not support explicit-completion/1; upgrade the broker before asking.",
+    });
   }
   let brokerNodeId: string | undefined;
   let senderId = input.senderId.trim() || OPERATOR_ID;
@@ -6011,11 +6051,21 @@ export async function readScoutWorkLifecycles(workId?: string): Promise<{
 /** Resolve task handles on the runtime, then use its existing typed completion writer. */
 export async function replyToScoutTask(input: ScoutTaskReply): Promise<unknown> {
   const baseUrl = resolveScoutBrokerUrl();
-  const node = await brokerReadJson<ScoutBrokerNodeRecord>(baseUrl, scoutBrokerPaths.v1.node);
-  if (!node.capabilities?.includes(SCOUT_TASKS_CAPABILITY)) throw new Error(`Broker requires ${SCOUT_TASKS_CAPABILITY}; upgrade the runtime before replying`);
+  const node = await assertBrokerNodeCapability<ScoutBrokerNodeRecord>({
+    baseUrl,
+    readNode: () => brokerReadJson<ScoutBrokerNodeRecord>(baseUrl, scoutBrokerPaths.v1.node),
+    capability: SCOUT_TASKS_CAPABILITY,
+    actionLabel: "replying",
+  });
   // An older runtime accepts the reply but drops points it does not know.
-  if (input.points?.length && !node.capabilities.includes(REPLY_POINTS_CAPABILITY)) {
-    throw new Error(`Broker does not advertise ${REPLY_POINTS_CAPABILITY}; send the reply without points or upgrade the runtime`);
+  if (input.points?.length) {
+    assertNodeRecordSupportsCapability<ScoutBrokerNodeRecord>({
+      baseUrl,
+      node,
+      capability: REPLY_POINTS_CAPABILITY,
+      actionLabel: "replying",
+      missingMessage: `Broker does not advertise ${REPLY_POINTS_CAPABILITY}; send the reply without points or upgrade the runtime`,
+    });
   }
   return brokerPostJson(baseUrl, "/v1/messages/reply", input);
 }

@@ -111,6 +111,8 @@ export type ScoutAskCommandOptions = ContextRootOptions & {
   a2aToken?: string;
   /** Explicit WAG issuer URL for outbound `https://...` A2A asks. */
   a2aIssuer?: string;
+  /** Disable transparent direct local harness CLI fallback when the local broker is unavailable. */
+  noDirectFallback?: boolean;
 };
 
 export type ScoutImplicitAskCommandOptions = ScoutAskCommandOptions;
@@ -975,6 +977,7 @@ export function parseAskCommandOptions(
   let aliasHost: string | undefined;
   let a2aToken: string | undefined;
   let a2aIssuer: string | undefined;
+  let noDirectFallback = false;
   const labels: string[] = [];
   const messageParts: string[] = [];
   const remoteFlags = new Set(["--to", "--as", "--request-id", "--prompt-file", "--body-file",
@@ -1271,6 +1274,10 @@ export function parseAskCommandOptions(
       attachDiff = true;
       continue;
     }
+    if (current === "--no-direct-fallback") {
+      noDirectFallback = true;
+      continue;
+    }
     if (current.startsWith("--attach-diff=")) {
       if (attachDiff !== undefined) throw new ScoutCliError("--attach-diff may appear only once");
       const rev = current.slice("--attach-diff=".length).trim();
@@ -1480,6 +1487,7 @@ export function parseAskCommandOptions(
     ...(onHost ? { onHost } : {}),
     ...(a2aToken ? { a2aToken } : {}),
     ...(a2aIssuer ? { a2aIssuer } : {}),
+    ...(noDirectFallback ? { noDirectFallback: true } : {}),
   };
 }
 

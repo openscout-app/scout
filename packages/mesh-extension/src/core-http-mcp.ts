@@ -175,9 +175,14 @@ export class CoreHttpAdapter {
       if (returned && typeof returned.output === 'string' && returned.output.length > 0 && returned.output === output) {
         const { output: _duplicate, ...rest } = returned; returned = rest;
       }
+      const waitCommand = !terminal ? `scout wait ${a.flightId} --timeout 1800` : undefined;
+      const waitHint = waitCommand
+        ? `For waits >90s without polling loops, run \`${waitCommand}\` in the background (run_command / bash background) so your harness wakes you reactively on completion, or call invocations_wait again.`
+        : undefined;
       return { ...context, flightId: a.flightId, found: !!flight, flight: returned, lifecycle: lifecycle ?? null,
         terminal, output, error: flight?.error ?? null,
-        waitStatus: name === 'invocations_get' ? 'not_requested' : terminal ? 'completed' : 'timed_out' };
+        waitStatus: name === 'invocations_get' ? 'not_requested' : terminal ? 'completed' : 'timed_out',
+        ...(waitCommand ? { waitCommand, waitHint } : {}) };
     }
     if (name === 'labels_brief' || name === 'labels_feed') {
       const [collaborationRecords, flights, invocations, messages] = await Promise.all([
@@ -234,6 +239,8 @@ export class CoreHttpAdapter {
       };
     }
     if (name === 'reply') {
+      if (a.promptFile) throw new Error('promptFile paths are host-local; pass inline body over remote MCP or run through a local Scout client');
+      if (typeof a.body !== 'string' || !a.body.trim()) throw new CoreToolUserError('reply requires body');
       try { validateTaskReply(a); } catch (error) { throw new CoreToolUserError((error as Error).message); }
       if (a.sessionId || a.deliveryId || a.replyToken) {
         // The external mailbox contract has no blocked state; refuse before HTTP, as the local MCP does.
@@ -257,6 +264,8 @@ export class CoreHttpAdapter {
       if (a.decision) throw new Error('decision cards read local pictures; send the ask through a local Scout client');
       if (a.attachDiff !== undefined && a.attachDiff !== false) throw new Error('attachDiff is host-local; send the ask through a local Scout client');
       if (Array.isArray(a.attachFiles) && a.attachFiles.length > 0) throw new Error('attachFiles paths are host-local; send the ask through a local Scout client');
+      if (a.promptFile) throw new Error('promptFile paths are host-local; pass inline body over remote MCP or run through a local Scout client');
+      if (typeof a.body !== 'string' || !a.body.trim()) throw new CoreToolUserError('ask requires body');
       if (a.role && !a.to && !a.targetSessionId && !a.targetAgentId && !a.targetLabel && !a.runtime && !a.harness && !a.profile && !operator && !a.ref && !a.continue && !a.channel) {
         throw new Error('crew.json role bindings are host-local; pass an explicit runtime or target, or send the ask through a local Scout client');
       }
@@ -316,7 +325,12 @@ export class CoreHttpAdapter {
       }
       const flightId = result.flight?.id ?? result.flightId;
       const inline = isAsk && (a.wait || a.replyMode === 'inline') && flightId ? await this.call('invocations_wait', { flightId, timeoutSeconds: a.timeoutSeconds ?? 30 }, signal) : undefined;
+      const waitCommand = isAsk && flightId && (!inline || !inline.terminal) ? `scout wait ${flightId} --timeout 1800` : undefined;
+      const waitHint = waitCommand
+        ? `For waits >90s without polling loops, run \`${waitCommand}\` in the background (run_command / bash background) so your harness wakes you reactively on completion, or call invocations_wait again.`
+        : undefined;
       return { ...context, ...result, ...(inline ? { flight: inline.flight, waitStatus: inline.waitStatus } : {}), flightId,
+        ...(waitCommand ? { waitCommand, waitHint } : {}),
         ids: { flightId, invocationId: result.flight?.invocationId ?? result.invocationId, messageId: result.message?.id ?? result.messageId, conversationId: result.conversation?.id ?? result.conversationId }, usedBroker: true };
     }
     throw new Error(`unsupported bridge tool: ${name}`);

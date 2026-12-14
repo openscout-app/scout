@@ -23,7 +23,20 @@ import { resolveBrokerSocketPathForBaseUrl } from "@openscout/runtime/daemon";
 import { readTaskImage } from "../cli/task-image.ts";
 import { prepareDecision, readDecisionFile } from "../cli/decision-file.ts";
 import { readBrokerDecisions, renderDecisionView } from "../cli/commands/decision.ts";
-import { readTaskCallbackFile } from "../cli/input-file.ts";
+import { readTaskCallbackFile, resolveMcpPromptBody } from "../cli/input-file.ts";
+import {
+  assertBrokerNodeCapability,
+  BrokerTransientError,
+  classifyAskReceiptErrorOrigin,
+  formatTargetHarnessError,
+  isBrokerTransientFailure,
+  SCOUT_ERROR_ORIGINS,
+} from "../lib/core/broker/broker-capability.ts";
+import {
+  executeDirectHarnessFallback,
+  resolveDirectHarnessFallbackPlan,
+  type DirectHarnessRunner,
+} from "../lib/core/broker/direct-fallback.ts";
 import { replyToScoutTask } from "../lib/core/broker/service.ts";
 import { skillClient, skillAskReceipt } from "../lib/core/broker/skill-client.ts";
 import { registerFlightCancelTool } from "./flight-cancel.ts";
@@ -817,6 +830,8 @@ type ScoutMcpDependencies = {
     role: string,
     options: { currentDirectory: string; env: NodeJS.ProcessEnv },
   ) => Promise<CrewRoleAskResolution>;
+  directFallbackRunner?: DirectHarnessRunner;
+  progressHeartbeatMs?: number;
   loadCrewSummary?: (options: {
     currentDirectory: string;
     env: NodeJS.ProcessEnv;
@@ -1469,6 +1484,8 @@ const sendResultSchema = z.object({
   ids: followIdsSchema.optional(),
   links: followLinksSchema.optional(),
   followUrl: z.string().nullable().optional(),
+  waitCommand: z.string().optional(),
+  waitHint: z.string().optional(),
 });
 
 const operatorSignalResultSchema = z.object({
@@ -1682,6 +1699,18 @@ const askReceiptSchema = z.object({
       ),
     })
     .optional(),
+  waitCommand: z.string().optional(),
+  waitHint: z.string().optional(),
+  mode: z.literal("direct_fallback").optional(),
+  fallbackReason: z.string().optional(),
+  reply: z.string().optional(),
+  stdout: z.string().optional(),
+  stderr: z.string().optional(),
+  exitCode: z.number().int().optional(),
+  harness: z.string().optional(),
+  model: z.string().optional(),
+  projectPath: z.string().optional(),
+  receiptPath: z.string().optional(),
   next: z
     .object({
       tool: z.enum(["agents_resolve", "agents_search", "agents_start"]),
@@ -1689,11 +1718,15 @@ const askReceiptSchema = z.object({
       reason: z.string(),
     })
     .optional(),
+  errorOrigin: z.enum(SCOUT_ERROR_ORIGINS).optional(),
+  retryable: z.boolean().optional(),
   error: z
     .object({
       code: z.enum(ASK_ERROR_CODES),
       message: z.string(),
       reason: z.string().optional(),
+      errorOrigin: z.enum(SCOUT_ERROR_ORIGINS).optional(),
+      retryable: z.boolean().optional(),
     })
     .optional(),
 });
@@ -1708,9 +1741,13 @@ const invocationLookupResultSchema = z.object({
   lifecycle: invocationLifecycleSchema.nullable().optional(),
   output: z.string().nullable(),
   error: z.string().nullable(),
+  errorOrigin: z.enum(SCOUT_ERROR_ORIGINS).optional(),
+  retryable: z.boolean().optional(),
   ids: followIdsSchema.optional(),
   links: followLinksSchema.optional(),
   followUrl: z.string().nullable().optional(),
+  waitCommand: z.string().optional(),
+  waitHint: z.string().optional(),
 });
 
 const workUpdateResultSchema = z.object({
@@ -2005,7 +2042,29 @@ function renderMcpAskSummary(result: {
   return `Ask sent to ${target}${detailText}.${followText}`;
 }
 
+const DEFAULT_REACTIVE_WAIT_TIMEOUT_SECONDS = 1800;
+
+function buildReactiveWaitGuidance(flightId: string): {
+  waitCommand: string;
+  waitHint: string;
+} {
+  const waitCommand = `scout wait ${flightId} --timeout ${DEFAULT_REACTIVE_WAIT_TIMEOUT_SECONDS}`;
+  return {
+    waitCommand,
+    waitHint: `For waits >90s without polling loops, run \`${waitCommand}\` in the background (run_command / bash background) so your harness wakes you reactively on completion, or call invocations_wait again.`,
+  };
+}
+
 function renderMcpAskPrimitiveSummary(receipt: ScoutAskReceipt): string {
+  if (receipt.mode === "direct_fallback") {
+    if (receipt.reply?.trim()) {
+      return receipt.reply.trim();
+    }
+    if (receipt.stderr?.trim()) {
+      return receipt.stderr.trim();
+    }
+    return `Direct local ${receipt.harness ?? "harness"} fallback ${receipt.ok ? "completed" : `exited with code ${receipt.exitCode ?? 1}`}.`;
+  }
   const target = receipt.ids.targetAgentId
     ? ` to ${receipt.ids.targetAgentId}`
     : "";
@@ -2029,9 +2088,9 @@ function renderMcpAskPrimitiveSummary(receipt: ScoutAskReceipt): string {
       case "timed_out":
         return `Ask accepted; inline wait timed out after ${receipt.wait.timeoutSeconds}s${stateDetail}${target}${flight}${handoff}${work}.${workPage} Task remains open;${followHint || " follow by task handle."}`;
       case "terminal_failure":
-        return `Ask failed after acceptance${stateDetail}${target}${flight}${handoff}${work}: ${receipt.wait.error ?? receipt.error?.message ?? "flight failed"}.${workPage}`;
+        return `Ask failed after acceptance${stateDetail}${target}${flight}${handoff}${work}: ${formatTargetHarnessError(receipt.wait.error ?? receipt.error?.message ?? "flight failed")}.${workPage}`;
       case "transport_error":
-        return `Ask accepted, but inline wait failed due to transport error${stateDetail}${target}${flight}${handoff}${work}: ${receipt.wait.error ?? receipt.error?.message ?? "wait failed"}.${workPage} Task may still be open;${followHint || " inspect before retrying."}`;
+        return `Ask accepted, but inline wait failed due to transport error${stateDetail}${target}${flight}${handoff}${work}: ${receipt.wait.error ?? receipt.error?.message ?? "wait failed"} [origin=scout_transport; retryable=true].${workPage} Task may still be open;${followHint || " inspect before retrying."}`;
     }
   }
 
@@ -2058,7 +2117,18 @@ function renderMcpAskPrimitiveSummary(receipt: ScoutAskReceipt): string {
     return `Ask was not sent: ${receipt.next.reason}`;
   }
   if (receipt.error) {
-    return `Ask was not sent: ${receipt.error.message}`;
+    const origin = receipt.errorOrigin ?? receipt.error.errorOrigin ?? classifyAskReceiptErrorOrigin(receipt.error.code).errorOrigin;
+    const suffix = origin === "caller_input"
+      ? " [origin=caller_input; Scout broker is healthy]"
+      : origin === "scout_transport"
+        ? " [origin=scout_transport; retryable=true]"
+        : origin === "target_harness"
+          ? " [origin=target_harness; Scout routing succeeded]"
+          : "";
+    const msg = receipt.error.message.includes("[origin=")
+      ? receipt.error.message
+      : `${receipt.error.message}${suffix}`;
+    return `Ask was not sent: ${msg}`;
   }
   return "Ask was not sent.";
 }
@@ -2334,6 +2404,15 @@ function buildInvocationLookupContent(input: {
     const { output: _duplicate, ...rest } = flight;
     flight = rest;
   }
+  const reactiveWait = !terminal && input.flightId
+    ? buildReactiveWaitGuidance(input.flightId)
+    : undefined;
+  const isTargetFailure = input.flight?.state === "failed" || input.flight?.state === "cancelled";
+  const lookupErrorOrigin = isTargetFailure
+    ? { errorOrigin: "target_harness" as const, retryable: false }
+    : !input.flight
+      ? { errorOrigin: "caller_input" as const, retryable: false }
+      : undefined;
   return {
     currentDirectory: input.currentDirectory,
     flightId: input.flightId,
@@ -2345,9 +2424,11 @@ function buildInvocationLookupContent(input: {
     output,
     error: input.flight?.error
       ?? null,
+    ...(lookupErrorOrigin ? lookupErrorOrigin : {}),
     ids: followArtifacts.ids,
     links: followArtifacts.links,
     followUrl: followArtifacts.followUrl,
+    ...(reactiveWait ? reactiveWait : {}),
   };
 }
 
@@ -2360,19 +2441,21 @@ function renderInvocationLookupSummary(result: {
   error: string | null;
   followUrl?: string | null;
   links?: ScoutFollowLinks;
+  waitHint?: string;
 }): string {
   if (!result.found || !result.flight) {
-    return `Flight ${result.flightId} was not found.`;
+    return `Flight ${result.flightId} was not found. [origin=caller_input; Scout broker is healthy]`;
   }
   if (result.flight.state === "completed" && result.output) {
     return result.output;
   }
   if ((result.flight.state === "failed" || result.flight.state === "cancelled") && result.error) {
-    return result.error;
+    return formatTargetHarnessError(result.error);
   }
   const followText = renderFollowLinkText(result);
   if (result.waitStatus === "pending") {
-    return `Flight ${result.flightId} is still ${result.flight.state}.${followText}`;
+    const hintText = result.waitHint ? ` ${result.waitHint}` : "";
+    return `Flight ${result.flightId} is still ${result.flight.state}.${followText}${hintText}`;
   }
   return `Flight ${result.flightId} is ${result.flight.state}.${followText}`;
 }
@@ -5773,22 +5856,27 @@ export function createScoutMcpServer(options: {
         re: z.string().min(1).max(REPLY_POINT_LIMITS.re).optional().describe("Point id this answers."),
         about: z.string().min(1).max(REPLY_POINT_LIMITS.about).optional().describe("Short lowercase topic key."),
       }).strict()).max(REPLY_POINT_LIMITS.count).optional().describe("Typed stance points; returns point ids."),
-      body: z.string().trim().min(1),
+      body: z.string().trim().min(1).optional().describe("Inline reply text (omit when passing promptFile)."),
+      promptFile: z.string().min(1).max(1024).optional().describe("Absolute path to a local UTF-8 reply file (<= 512 KiB, regular non-symlink file; local clients only)."),
       senderId: z.string().optional(), currentDirectory: z.string().optional(),
       image: z.string().optional().describe("Local image path."), attachments: attachmentsInputSchema,
     }).strict(),
     annotations: { readOnlyHint: false, idempotentHint: true, destructiveHint: false, openWorldHint: false },
-  }, async ({ requestId, ref, to, progress, failed, waitingOn, points, body, senderId, currentDirectory, image, attachments, sessionId, deliveryId, replyToken }) => {
+  }, async ({ requestId, ref, to, progress, failed, waitingOn, points, body: rawBody, promptFile, senderId, currentDirectory, image, attachments, sessionId, deliveryId, replyToken }) => {
+    const body = (await resolveMcpPromptBody({ body: rawBody, promptFile }, "reply")).trim();
     validateTaskReply({ ref, to, progress, failed, waitingOn, points });
     if (sessionId || deliveryId || replyToken) {
       if (waitingOn) throw new Error("waitingOn is not available on external mailbox replies");
       if (!ref || !sessionId || !deliveryId)
         throw new Error("external reply requires the task ref and its exact sessionId/deliveryId return address");
       if (points?.length) {
-        const node = await aliasBrokerRequest<{ capabilities?: string[] }>("/v1/node");
-        if (!node.capabilities?.includes(REPLY_POINTS_CAPABILITY)) {
-          throw new Error(`Broker does not advertise ${REPLY_POINTS_CAPABILITY}; send the reply without points or upgrade the runtime`);
-        }
+        await assertBrokerNodeCapability({
+          baseUrl: deps.resolveBrokerUrl(),
+          readNode: () => aliasBrokerRequest<{ id?: string; nodeId?: string; capabilities?: string[] }>("/v1/node"),
+          capability: REPLY_POINTS_CAPABILITY,
+          actionLabel: "replying",
+          missingMessage: `Broker does not advertise ${REPLY_POINTS_CAPABILITY}; send the reply without points or upgrade the runtime`,
+        });
       }
       const ownerId = await resolveMcpSenderId(deps, undefined, options.defaultCurrentDirectory, env);
       const result = await aliasBrokerRequest("/v1/external-sessions/reply", {
@@ -6241,7 +6329,13 @@ export function createScoutMcpServer(options: {
           .describe("Mesh machine name, e.g. build-host (requires `projectPath` on that host; list via `hosts_list`)."),
         aliasProject: z.string().optional().describe("Project root for `to=alias:<name>`."),
         aliasHost: z.string().optional().describe("Authority node for `to=alias:<name>`."),
-        body: z.string().min(1),
+        body: z.string().min(1).optional().describe("Inline prompt text (omit when passing promptFile)."),
+        promptFile: z
+          .string()
+          .min(1)
+          .max(1024)
+          .optional()
+          .describe("Absolute path to a local UTF-8 brief/markdown file (<= 512 KiB, regular non-symlink file; allows scratch/tmp/repo paths; local clients only)."),
         attachDiff: z
           .union([z.boolean(), z.string().min(1).max(200)])
           .optional()
@@ -6353,6 +6447,7 @@ export function createScoutMcpServer(options: {
       aliasProject,
       aliasHost,
       body: rawBody,
+      promptFile,
       attachDiff,
       attachFiles,
       currentDirectory,
@@ -6529,8 +6624,11 @@ export function createScoutMcpServer(options: {
             : (error instanceof Error ? error.message : String(error));
         }
       }
-      const body = appendContextSpliceToBody(rawBody, contextSplice);
-      let structuredContent: ScoutAskReceipt = contextSpliceError
+      const resolvedPromptBody = await resolveMcpPromptBody({ body: rawBody, promptFile }, "prompt");
+      const body = appendContextSpliceToBody(resolvedPromptBody, contextSplice);
+      const effectiveRequestId = requestId ?? `ask-${randomUUID()}`;
+      let askDispatchError: unknown = null;
+      let structuredContent: ScoutAskReceipt | null = contextSpliceError
         ? {
             ok: false,
             state: "failed" as const,
@@ -6581,8 +6679,12 @@ export function createScoutMcpServer(options: {
               message: "provide either to or projectPath, not both",
             },
           }
-        : await deps.scoutAskHandler({
-            requestId: requestId ?? `ask-${randomUUID()}`,
+        : null;
+
+      if (!structuredContent) {
+        try {
+          structuredContent = await deps.scoutAskHandler({
+            requestId: effectiveRequestId,
             task,
             ...(taskImage ? { image: taskImage } : {}),
             ...(taskDecision?.images.length ? { decisionImages: taskDecision.images } : {}),
@@ -6638,6 +6740,83 @@ export function createScoutMcpServer(options: {
               ...(aliasHost ? { nodeId: aliasHost } : {}),
             } : undefined,
           });
+        } catch (error) {
+          askDispatchError = error;
+        }
+      }
+
+      const transientFallbackTrigger = askDispatchError
+        ?? (structuredContent && !structuredContent.ok && structuredContent.error?.code === "broker_unreachable"
+          ? new BrokerTransientError(structuredContent.error.message, {
+              baseUrl: deps.resolveBrokerUrl(),
+              reason: "unreachable",
+            })
+          : null);
+      if (transientFallbackTrigger) {
+        const fallbackPlan = resolveDirectHarnessFallbackPlan({
+          error: transientFallbackTrigger,
+          host: effectiveOnHost,
+          task,
+          channel,
+          completion,
+          relation,
+          env,
+          harness: resolvedHarness,
+          model: resolvedModel,
+          runtimeProfile: effectiveProfile,
+          projectPath: targetProjectPath,
+          currentDirectory: resolvedCurrentDirectory,
+        });
+        if (fallbackPlan) {
+          const fallback = await executeDirectHarnessFallback({
+            plan: fallbackPlan,
+            prompt: body,
+            requestId: effectiveRequestId,
+            env,
+            runner: deps.directFallbackRunner,
+          });
+          structuredContent = {
+            ok: fallback.ok,
+            state: fallback.ok ? "completed" : "failed",
+            ids: {},
+            delivery: "inline",
+            mode: fallback.mode,
+            fallbackReason: fallback.fallbackReason,
+            reply: fallback.reply,
+            stdout: fallback.stdout,
+            stderr: fallback.stderr,
+            exitCode: fallback.exitCode,
+            harness: fallback.harness,
+            ...(fallback.model ? { model: fallback.model } : {}),
+            projectPath: fallback.projectPath,
+            ...(fallback.receiptPath ? { receiptPath: fallback.receiptPath } : {}),
+            ...(!fallback.ok
+              ? {
+                  errorOrigin: "target_harness" as const,
+                  retryable: false,
+                  error: {
+                    code: "flight_failed" as const,
+                    message: fallback.error ?? formatTargetHarnessError(fallback.stderr.trim() || `exited with code ${fallback.exitCode}`, fallback.harness),
+                    errorOrigin: "target_harness" as const,
+                    retryable: false,
+                  },
+                }
+              : {}),
+          };
+        } else if (askDispatchError) {
+          if (isBrokerTransientFailure(askDispatchError) && !(askDispatchError instanceof BrokerTransientError)) {
+            const detail = askDispatchError instanceof Error ? askDispatchError.message : String(askDispatchError);
+            throw new BrokerTransientError(
+              `Broker temporarily unavailable at ${deps.resolveBrokerUrl()} (retryable: runtime may be starting or restarting — retry in a few seconds): ${detail}`,
+              { baseUrl: deps.resolveBrokerUrl(), reason: "unreachable", cause: askDispatchError },
+            );
+          }
+          throw askDispatchError;
+        }
+      }
+      if (!structuredContent) {
+        throw new Error("Ask did not produce a receipt.");
+      }
       if (contextSplice) {
         structuredContent = {
           ...structuredContent,
@@ -6751,12 +6930,40 @@ export function createScoutMcpServer(options: {
       targetSessionId: targetSession ?? null,
       swarmId: context.swarmId ?? null,
     }, env, context.followUrl);
+    if (!structuredContent.ok || structuredContent.error || structuredContent.wait?.status === "terminal_failure" || structuredContent.wait?.status === "transport_error") {
+      const classified = classifyAskReceiptErrorOrigin(structuredContent.error?.code, structuredContent.wait?.status);
+      const errorOrigin = structuredContent.errorOrigin ?? structuredContent.error?.errorOrigin ?? classified.errorOrigin;
+      const retryable = structuredContent.retryable ?? structuredContent.error?.retryable ?? classified.retryable;
+      structuredContent = {
+        ...structuredContent,
+        errorOrigin,
+        retryable,
+        ...(structuredContent.error
+          ? {
+              error: {
+                ...structuredContent.error,
+                errorOrigin: structuredContent.error.errorOrigin ?? errorOrigin,
+                retryable: structuredContent.error.retryable ?? retryable,
+              },
+            }
+          : {}),
+      };
+    }
+
+    const reactiveWait = structuredContent.ok
+      && structuredContent.ids.flightId
+      && structuredContent.state !== "completed"
+      && structuredContent.wait?.status !== "completed"
+      && structuredContent.wait?.status !== "terminal_failure"
+      ? buildReactiveWaitGuidance(structuredContent.ids.flightId)
+      : undefined;
     return {
       content: createPlainTextContent(
         renderMcpAskPrimitiveSummary(structuredContent) + (context.followUrl ? ` Follow the task: ${context.followUrl}${renderSwarmLinkText(followArtifacts.links)}` : renderFollowLinkText(followArtifacts)),
       ),
       structuredContent: {
         ...structuredContent,
+        ...(reactiveWait ? reactiveWait : {}),
         links: followArtifacts.links,
         followUrl: followArtifacts.followUrl,
       },
@@ -7441,7 +7648,22 @@ export function createScoutMcpServer(options: {
       .default(30)
       .describe("Caller wait budget in seconds; elapsed time returns the latest state and does not cancel or fail the ask."),
   });
-  async function handleInvocationsWait({ currentDirectory, flightId, timeoutSeconds }: z.infer<typeof invocationsWaitInputSchema>) {
+  async function handleInvocationsWait(
+    { currentDirectory, flightId, timeoutSeconds }: z.infer<typeof invocationsWaitInputSchema>,
+    extra?: {
+      signal?: AbortSignal;
+      _meta?: { progressToken?: string | number };
+      sendNotification?: (notification: {
+        method: "notifications/progress";
+        params: {
+          progressToken: string | number;
+          progress: number;
+          total?: number;
+          message?: string;
+        };
+      }) => Promise<void>;
+    },
+  ) {
     const resolvedCurrentDirectory = resolveToolCurrentDirectory(
       currentDirectory,
       options.defaultCurrentDirectory,
@@ -7456,6 +7678,29 @@ export function createScoutMcpServer(options: {
     let flight: ScoutFlightRecord | null = null;
     let waitStatus: "completed" | "terminal" | "pending" = "pending";
 
+    // Emit periodic MCP progress notifications (~15s) when the client supplied
+    // `_meta.progressToken` so clients honoring progress keep single waits alive.
+    const progressToken = extra?._meta?.progressToken;
+    const sendNotification = extra?.sendNotification;
+    const waitStartedAt = Date.now();
+    const progressHeartbeatMs = deps.progressHeartbeatMs ?? 15_000;
+    let progressTimer: ReturnType<typeof setInterval> | null = null;
+    if (progressToken !== undefined && typeof sendNotification === "function" && progressHeartbeatMs > 0) {
+      progressTimer = setInterval(() => {
+        const elapsedSeconds = Math.max(1, Math.round((Date.now() - waitStartedAt) / 1000));
+        void sendNotification({
+          method: "notifications/progress",
+          params: {
+            progressToken,
+            progress: Math.min(elapsedSeconds, timeoutSeconds),
+            total: timeoutSeconds,
+            message: `Waiting for flight ${trimmedFlightId} (${elapsedSeconds}s / ${timeoutSeconds}s)`,
+          },
+        }).catch(() => {});
+      }, progressHeartbeatMs);
+      progressTimer.unref?.();
+    }
+
     try {
       flight = await deps.waitForFlight(
         brokerUrl,
@@ -7463,6 +7708,7 @@ export function createScoutMcpServer(options: {
         {
           timeoutSeconds,
           ...(requestedInvocationId ? { invocationId: requestedInvocationId } : {}),
+          ...(extra?.signal ? { signal: extra.signal } : {}),
         },
       );
       waitStatus = "completed";
@@ -7479,6 +7725,10 @@ export function createScoutMcpServer(options: {
         waitStatus = "terminal";
       } else if (!isScoutFlightWaitTimeoutError(error)) {
         throw error;
+      }
+    } finally {
+      if (progressTimer) {
+        clearInterval(progressTimer);
       }
     }
     const lifecycle = await loadInvocationLifecycleForFlight({
