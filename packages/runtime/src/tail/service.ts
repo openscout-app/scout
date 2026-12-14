@@ -225,6 +225,7 @@ type Watcher = {
   emittedEventIds: Set<string>;
   state: Record<string, unknown>;
   lastPumpAt: number;
+  lastAttemptAt: number;
   lastObservedChangeAt: number;
   lastKnownSize: number;
   lastKnownMtimeMs: number;
@@ -830,6 +831,7 @@ async function wholeFileText(
 
 async function runWatcherPump(watcher: Watcher, observedAt: number): Promise<void> {
   let handle: FileHandle | null = null;
+  watcher.lastAttemptAt = observedAt;
   try {
     const stats = await transcriptStatus(watcher.source, watcher.transcript, watcher.transcriptPath);
     // A busy or locked store: skip this tick and keep the last fingerprint and
@@ -999,7 +1001,10 @@ function selectWatchersForCurrentDemand(now = Date.now()): Watcher[] {
       coldDue.push(watcher);
     }
   }
-  coldDue.sort((left, right) => left.lastPumpAt - right.lastPumpAt);
+  coldDue.sort((left, right) => (
+    left.lastAttemptAt - right.lastAttemptAt
+    || left.lastPumpAt - right.lastPumpAt
+  ));
   return [...hot, ...coldDue.slice(0, INTERNAL_IDLE_WATCHER_BATCH_SIZE)];
 }
 
@@ -1042,6 +1047,7 @@ async function seedTail(
     if (!options.reconcileInternal) {
       watcher.offset = 0;
       watcher.lastPumpAt = seededAt;
+      watcher.lastAttemptAt = seededAt;
       watcher.lastKnownSize = stats.size;
       watcher.lastKnownMtimeMs = stats.mtimeMs;
       return;
@@ -1067,6 +1073,7 @@ async function seedTail(
       watcher.pendingInternalReconcile = false;
       watcher.offset = Math.max(1, stats.size);
       watcher.lastPumpAt = seededAt;
+      watcher.lastAttemptAt = seededAt;
       watcher.lastKnownSize = stats.size;
       watcher.lastKnownMtimeMs = stats.mtimeMs;
       watcher.lineCounter = Math.max(1, events.length);
@@ -1084,6 +1091,7 @@ async function seedTail(
     ? stats.size
     : 0;
   watcher.lastPumpAt = seededAt;
+  watcher.lastAttemptAt = seededAt;
   watcher.lastKnownSize = stats.size;
   watcher.lastKnownMtimeMs = stats.mtimeMs;
 
@@ -1442,6 +1450,7 @@ async function refreshDiscoveryPass(
           emittedEventIds: new Set(),
           state: {},
           lastPumpAt: 0,
+          lastAttemptAt: 0,
           lastObservedChangeAt: Math.max(transcript.lastEventAt ?? 0, transcript.mtimeMs),
           lastKnownSize: transcript.size,
           lastKnownMtimeMs: transcript.mtimeMs,
@@ -1818,6 +1827,7 @@ async function installWatcherForTest(input: {
     emittedEventIds: new Set(),
     state: {},
     lastPumpAt: 0,
+    lastAttemptAt: 0,
     lastObservedChangeAt: Math.max(
       input.transcript.lastEventAt ?? 0,
       input.transcript.mtimeMs,
@@ -1890,10 +1900,14 @@ export const __testing = {
   },
   setWatcherCadence: (
     sessionKey: string,
-    cadence: Partial<Pick<Watcher, "lastPumpAt" | "lastObservedChangeAt">>,
+    cadence: Partial<Pick<Watcher, "lastPumpAt" | "lastAttemptAt" | "lastObservedChangeAt">>,
   ) => {
     const watcher = watchers.get(sessionKey);
-    if (watcher) Object.assign(watcher, cadence);
+    if (!watcher) return;
+    Object.assign(watcher, cadence);
+    if (cadence.lastPumpAt !== undefined && cadence.lastAttemptAt === undefined) {
+      watcher.lastAttemptAt = cadence.lastPumpAt;
+    }
   },
   pumpWatchersForCurrentDemand,
   selectWatchersForCurrentDemand: (now?: number) => (
