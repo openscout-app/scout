@@ -28,6 +28,16 @@ const DEFAULT_POOL_SIZE = 2;
 export const SPINE_CHANGES_LOG_SQL = "SELECT seq, ts, coll, id, rev, op FROM log WHERE seq > ?1 ORDER BY seq ASC LIMIT ?2";
 export const SPINE_POINT_MESSAGE_SQL = "SELECT body_ref_only, body_blob_sha256, body_bytes, data_json FROM message WHERE id = ?1";
 export const SPINE_POINT_MEMBER_SQL = "SELECT data_json FROM member WHERE conversation_id = ?1 AND actor_id = ?2";
+export const SPINE_POINT_CONVERSATION_SQL =
+  "SELECT id, last_seq, last_message_id, last_message_at, message_count, preview_text, data_json FROM conversation WHERE id = ?1";
+
+export function spinePointByIdSql(collection: Exclude<SpineCollection, "member" | "conversation" | "message">): string {
+  return `SELECT data_json FROM ${collection} WHERE id = ?1`;
+}
+
+export function encodeSpineCursorForAudit(tuple: readonly (string | number)[]): string {
+  return encodeCursor([...tuple]);
+}
 
 export type SpineReaderPoolOptions = {
   dbPath: string;
@@ -708,9 +718,7 @@ export class SpineReaderPool {
       return row ? (JSON.parse(row.data_json) as SpineRecordObject) : null;
     }
     if (collection === "conversation") {
-      const row = db.query<Record<string, unknown>>(
-        "SELECT id, last_seq, last_message_id, last_message_at, message_count, preview_text, data_json FROM conversation WHERE id = ?1",
-      ).get(id);
+      const row = db.query<Record<string, unknown>>(SPINE_POINT_CONVERSATION_SQL).get(id);
       return row ? hydrateConversationRow(row) : null;
     }
     if (collection === "message") {
@@ -725,7 +733,7 @@ export class SpineReaderPool {
       }
       return record;
     }
-    const row = db.query<{ data_json: string }>(`SELECT data_json FROM ${collection} WHERE id = ?1`).get(id);
+    const row = db.query<{ data_json: string }>(spinePointByIdSql(collection)).get(id);
     return row ? (JSON.parse(row.data_json) as SpineRecordObject) : null;
   }
 

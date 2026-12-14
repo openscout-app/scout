@@ -468,15 +468,51 @@ describe("Spine Hard Kernel — schema, writer, reader & invariants", () => {
         { op: "node.put", idem: "opt_1", requesterId: 42, record: { id: "n", meshId: "m", name: "N", advertiseScope: "local" } },
         { op: "node.put", idem: "opt_2", requestId: 42, record: { id: "n", meshId: "m", name: "N", advertiseScope: "local" } },
         { op: "message.post", idem: "opt_3", allowExistingId: "false", record: { id: "m", conversationId: "conv_idem", actorId: "a", originNodeId: "n", class: "agent", body: "x", visibility: "private", policy: "durable", createdAt: 1 } },
+        { op: "node.put", idem: "opt_4", record: { id: "n", meshId: "m", name: "N", advertiseScope: "local", updatedAt: "bad" } },
+        { op: "endpoint.put", idem: "opt_5", record: { id: "e", actorId: "a", nodeId: "n", transport: "structured", state: "active", leaseUntil: "bad" } },
+        { op: "delivery.claim", idem: "opt_6", id: "d1", leaseOwner: "w1", leaseExpiresAt: 500, now: "bad" },
+        { op: "delivery.settle", idem: "opt_7", id: "d1", expectedGeneration: 1, status: "delivered", metadata: "xyz" },
+        { op: "delivery.settle", idem: "opt_8", id: "d1", expectedGeneration: 1, status: "delivered", metadata: ["a"] },
+        { op: "decision.put", idem: "opt_9", record: { id: "dec", kind: "permission", status: "pending", decidedWithoutOperator: "yes" } },
       ]) {
         try {
           kernel.writer.commit(badCmd as never);
-          expect.unreachable("invalid optional command field must throw 400");
+          expect.unreachable("invalid optional command/record field must throw 400");
         } catch (err) {
           expect((err as SpineError).status).toBe(400);
           expect((err as SpineError).code).toBe("invalid_command");
         }
       }
+
+      // Unambiguous tuple encoding: omitted requesterId vs literal "_idem" AND embedded NUL bytes never collide!
+      const anonCommit = kernel.writer.commit({
+        op: "node.put",
+        idem: "k_anon_vs_lit",
+        record: { id: "node_anon", meshId: "m", name: "Anon", advertiseScope: "local" },
+      });
+      const literalIdemCommit = kernel.writer.commit({
+        op: "node.put",
+        idem: "k_anon_vs_lit",
+        requesterId: "_idem",
+        record: { id: "node_lit", meshId: "m", name: "Literal _idem", advertiseScope: "local" },
+      });
+      expect(literalIdemCommit.replayed).toBe(false);
+      expect(literalIdemCommit.seq).toBeGreaterThan(anonCommit.seq);
+
+      const nulA = kernel.writer.commit({
+        op: "node.put",
+        requesterId: "a",
+        idem: "b\u0000node.put\u0000c",
+        record: { id: "node_nul_a", meshId: "m", name: "Nul A", advertiseScope: "local" },
+      });
+      const nulB = kernel.writer.commit({
+        op: "node.put",
+        requesterId: "a\u0000node.put\u0000b",
+        idem: "c",
+        record: { id: "node_nul_b", meshId: "m", name: "Nul B", advertiseScope: "local" },
+      });
+      expect(nulB.replayed).toBe(false);
+      expect(nulB.seq).toBeGreaterThan(nulA.seq);
 
       // Different requesters AND different operations sharing the exact same idem string do NOT collide!
       const reqA = kernel.writer.commit({
@@ -569,11 +605,16 @@ describe("Spine Hard Kernel — schema, writer, reader & invariants", () => {
       });
       expect(kernel.reader.get("conversation", "conv_a").record?.previewText).toBe("refreshed preview text");
 
-      // SQLite CHECK constraint rejects non-hex 64-char sha256 on body_ref_only = 1 AND NULL body on body_ref_only = 0.
+      // SQLite CHECK constraint rejects non-hex 64-char sha256, embedded-NUL sha256, AND NULL inline body.
       expect(() => {
         kernel.writer.db.query(
           "INSERT INTO message (conversation_id, seq, id, actor_id, origin_node_id, msg_class, body, body_ref_only, body_blob_sha256, body_bytes, visibility, policy, created_at, rev, data_json) VALUES ('conv_a', 999, 'bad_chk', 'a1', 'n1', 'agent', NULL, 1, ?1, 10, 'private', 'durable', 1, 1, '{}')",
         ).run("z".repeat(64));
+      }).toThrow();
+      expect(() => {
+        kernel.writer.db.query(
+          "INSERT INTO message (conversation_id, seq, id, actor_id, origin_node_id, msg_class, body, body_ref_only, body_blob_sha256, body_bytes, visibility, policy, created_at, rev, data_json) VALUES ('conv_a', 1001, 'bad_nul_sha', 'a1', 'n1', 'agent', NULL, 1, ?1, 10, 'private', 'durable', 1, 1, '{}')",
+        ).run(`${"a".repeat(64)}\u0000z`);
       }).toThrow();
       expect(() => {
         kernel.writer.db.query(

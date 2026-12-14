@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { BrokerJournalEntry } from "../broker-journal.js";
@@ -362,7 +362,8 @@ describe("Spine Shadow Mirror & Real-History Replay CLI", () => {
     expect(scorecard.verification.counts.messages!.retainedHistorical).toBe(1);
     expect(scorecard.explainAudit.passed).toBe(true);
     expect(scorecard.explainAudit.violationsCount).toBe(0);
-    expect(scorecard.explainAudit.checks.length).toBeGreaterThanOrEqual(50);
+    // Exhaustive live SQL audit inventory: head + changes + point reads + writer queries + page 1 & before page 2 lists.
+    expect(scorecard.explainAudit.checks.length).toBeGreaterThanOrEqual(120);
     expect(scorecard.endpointGcDryRun.totalEndpoints).toBe(2);
     expect(scorecard.endpointGcDryRun.expiredLeases).toBe(1);
     expect(scorecard.diskBytes.spineBlobsBytes).toBeGreaterThan(SPINE_INLINE_BODY_LIMIT_BYTES);
@@ -398,6 +399,17 @@ describe("Spine Shadow Mirror & Real-History Replay CLI", () => {
     mkdirSync(existingOut, { recursive: true });
     writeFileSync(join(existingOut, "spine.sqlite"), "preexisting", "utf8");
     await expect(runSpineReplay({ journalPath, outDir: existingOut })).rejects.toThrow(/overwrite existing/i);
+
+    // 1c. Dangling symlinks at spine.sqlite-wal or blobs are caught by lstatSync (never clobbered).
+    const danglingWalOut = join(dir, "out-dangling-wal");
+    mkdirSync(danglingWalOut, { recursive: true });
+    symlinkSync(join(dir, "nonexistent-legacy-wal"), join(danglingWalOut, "spine.sqlite-wal"));
+    await expect(runSpineReplay({ journalPath, outDir: danglingWalOut })).rejects.toThrow(/symlink|overwrite/i);
+
+    const danglingBlobsOut = join(dir, "out-dangling-blobs");
+    mkdirSync(danglingBlobsOut, { recursive: true });
+    symlinkSync(join(dir, "nonexistent-blobs-target"), join(danglingBlobsOut, "blobs"));
+    await expect(runSpineReplay({ journalPath, outDir: danglingBlobsOut })).rejects.toThrow(/symlink|overwrite/i);
 
     // 2. Malformed journal line forces verification.ok === false.
     const badCard = await runSpineReplay({

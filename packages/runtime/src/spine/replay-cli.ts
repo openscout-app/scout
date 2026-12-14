@@ -3,6 +3,7 @@ import {
   copyFileSync,
   createReadStream,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
@@ -19,14 +20,17 @@ import type { BrokerJournalEntry } from "../broker-journal.js";
 import { openRuntimeSqliteDatabase } from "../sqlite-adapter.js";
 import { SpineBlobStore } from "./blobs.js";
 import {
+  encodeSpineCursorForAudit,
   SPINE_CHANGES_LOG_SQL,
+  SPINE_POINT_CONVERSATION_SQL,
   SPINE_POINT_MEMBER_SQL,
   SPINE_POINT_MESSAGE_SQL,
+  spinePointByIdSql,
   SpineReaderPool,
   type ExplainAuditFinding,
 } from "./reader.js";
 import { applySpineReaderPragmas, SPINE_HEAD_LOG_SQL } from "./schema.js";
-import type { SpineCollection } from "./types.js";
+import { SPINE_COLLECTIONS, type SpineCollection } from "./types.js";
 import {
   applyEntriesToLegacyState,
   createEmptyLegacyReplayState,
@@ -34,7 +38,7 @@ import {
   verifyShadowEquivalence,
   type ShadowVerificationReport,
 } from "./shadow.js";
-import { SPINE_ENDPOINT_GC_SQL, SpineWriter } from "./writer.js";
+import { SPINE_WRITER_AUDIT_QUERIES, SpineWriter } from "./writer.js";
 
 export type SpineReplayOptions = {
   journalPath?: string;
@@ -194,11 +198,23 @@ function assertNoSourceOutputCollision(
   }
 }
 
-function assertFreshSpineOutput(spineDbPath: string): void {
-  for (const candidate of [spineDbPath, `${spineDbPath}-wal`, `${spineDbPath}-shm`]) {
-    if (existsSync(candidate)) {
+function pathExistsOrIsSymlink(targetPath: string): boolean {
+  try {
+    lstatSync(targetPath);
+    return true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+      return false;
+    }
+    throw error;
+  }
+}
+
+function assertFreshSpineOutput(spineDbPath: string, blobsDir: string): void {
+  for (const candidate of [spineDbPath, `${spineDbPath}-wal`, `${spineDbPath}-shm`, blobsDir]) {
+    if (pathExistsOrIsSymlink(candidate)) {
       throw new Error(
-        `Refusing to overwrite existing Spine output file (${candidate}); pass a fresh --out directory.`,
+        `Refusing to overwrite existing Spine output path or symlink (${candidate}); pass a fresh --out directory.`,
       );
     }
   }
@@ -290,7 +306,7 @@ export async function runSpineReplay(options: SpineReplayOptions): Promise<Spine
   // Enforce strict source/output separation & fresh output BEFORE creating or opening any writer.
   assertNoSourceOutputCollision(options.journalPath, "--journal", outDir, spineDbPath);
   assertNoSourceOutputCollision(options.legacyDbPath, "--legacy-db", outDir, spineDbPath);
-  assertFreshSpineOutput(spineDbPath);
+  assertFreshSpineOutput(spineDbPath, blobsDir);
 
   mkdirSync(outDir, { recursive: true });
 
@@ -429,68 +445,91 @@ export async function runSpineReplay(options: SpineReplayOptions): Promise<Spine
       }
     }
 
-    // 4. Complete EQP + VDBE gate across ALL Spine indexed read/write queries.
+    // 4. Exhaustive EQP + VDBE gate across ALL live Spine reader and writer SQL statements
+    // (including both page 1 and cursor-bearing `before` pagination variants).
     const explainChecks: ExplainAuditEntry[] = [];
     const recordAudit = (name: string, finding: ExplainAuditFinding) => {
       explainChecks.push({ name, passed: finding.passed, violations: finding.violations, details: finding.details });
     };
 
     recordAudit("head", coldReader.auditQuery(SPINE_HEAD_LOG_SQL));
+    recordAudit("changes.catchup", coldReader.auditQuery(SPINE_CHANGES_LOG_SQL, [0, 500]));
     recordAudit("point.message", coldReader.auditQuery(SPINE_POINT_MESSAGE_SQL, ["msg_probe"]));
     recordAudit("point.member", coldReader.auditQuery(SPINE_POINT_MEMBER_SQL, ["conv_probe", "actor_probe"]));
-    recordAudit("changes.catchup", coldReader.auditQuery(SPINE_CHANGES_LOG_SQL, [0, 500]));
-    recordAudit("endpoint.gc.writer", coldReader.auditQuery(SPINE_ENDPOINT_GC_SQL, [now, 500]));
+    recordAudit("point.conversation", coldReader.auditQuery(SPINE_POINT_CONVERSATION_SQL, ["conv_probe"]));
 
-    const listAudits: Array<[string, SpineCollection, Record<string, unknown>]> = [
-      ["node.list", "node", {}],
-      ["actor.list", "actor", {}],
-      ["actor.by_kind", "actor", { kind: "agent" }],
-      ["actor.by_handle", "actor", { handle: "probe" }],
-      ["actor.by_authority", "actor", { authorityNodeId: "node_probe" }],
-      ["endpoint.list", "endpoint", {}],
-      ["endpoint.by_actor", "endpoint", { actorId: "actor_probe" }],
-      ["endpoint.by_node", "endpoint", { nodeId: "node_probe" }],
-      ["endpoint.by_state", "endpoint", { state: "active" }],
-      ["endpoint.expired", "endpoint", { expiredBefore: now }],
-      ["conversation.list", "conversation", {}],
-      ["conversation.by_kind", "conversation", { kind: "direct" }],
-      ["member.list", "member", {}],
-      ["member.by_conv", "member", { conversationId: hottestConversationId ?? "conv_probe" }],
-      ["member.by_actor", "member", { actorId: "actor_probe" }],
-      ["message.list", "message", {}],
-      ["message.thread", "message", { conversationId: hottestConversationId ?? "conv_probe" }],
-      ["message.by_actor", "message", { actorId: "actor_probe" }],
-      ["invocation.list", "invocation", {}],
-      ["invocation.by_requester", "invocation", { requesterId: "actor_probe" }],
-      ["invocation.by_target", "invocation", { targetActorId: "actor_probe" }],
-      ["invocation.by_parent", "invocation", { parentId: "inv_probe" }],
-      ["invocation.by_conv", "invocation", { conversationId: hottestConversationId ?? "conv_probe" }],
-      ["flight.list", "flight", {}],
-      ["flight.by_invocation", "flight", { invocationId: "inv_probe" }],
-      ["flight.by_state", "flight", { state: "running" }],
-      ["flight.by_target", "flight", { targetActorId: "actor_probe" }],
-      ["flight.by_target_state", "flight", { targetActorId: "actor_probe", state: "running" }],
-      ["delivery.list", "delivery", {}],
-      ["delivery.by_status", "delivery", { status: "queued" }],
-      ["delivery.by_target_status", "delivery", { targetId: "actor_probe", status: "queued" }],
-      ["delivery.by_invocation", "delivery", { invocationId: "inv_probe" }],
-      ["delivery.by_message", "delivery", { messageId: "msg_probe" }],
-      ["decision.list", "decision", {}],
-      ["decision.by_status", "decision", { status: "pending" }],
-      ["decision.by_flight", "decision", { flightId: "flt_probe" }],
-      ["decision.without_op", "decision", { decidedWithoutOperator: true }],
-      ["grant.list", "grant", {}],
-      ["grant.by_subject", "grant", { subjectId: "actor_probe" }],
-      ["grant.by_status", "grant", { status: "active" }],
-      ["grant.by_subject_status", "grant", { subjectId: "actor_probe", status: "active" }],
-      ["grant.by_kind_status", "grant", { kind: "workload", status: "active" }],
-      ["show.list", "show", {}],
-      ["show.by_conv", "show", { conversationId: hottestConversationId ?? "conv_probe" }],
-      ["quota.list", "quota_observation", {}],
-      ["quota.by_provider", "quota_observation", { providerId: "provider_probe" }],
+    for (const coll of SPINE_COLLECTIONS) {
+      if (coll !== "member" && coll !== "conversation" && coll !== "message") {
+        recordAudit(`point.${coll}`, coldReader.auditQuery(spinePointByIdSql(coll), ["id_probe"]));
+      }
+      if (coll !== "member") {
+        recordAudit(`writer.rev.${coll}`, coldReader.auditQuery(`SELECT rev FROM ${coll} WHERE id = ?1`, ["id_probe"]));
+      }
+    }
+    for (const wq of SPINE_WRITER_AUDIT_QUERIES) {
+      recordAudit(wq.name, coldReader.auditQuery(wq.sql, wq.params));
+    }
+
+    const curId = encodeSpineCursorForAudit(["id_cursor"]);
+    const curTupleNumId = encodeSpineCursorForAudit([1000, "id_cursor"]);
+    const curMemberPair = encodeSpineCursorForAudit(["conv_cursor", "actor_cursor"]);
+    const curMsgSeq = encodeSpineCursorForAudit([1000]);
+    const curMsgGlobal = encodeSpineCursorForAudit(["conv_cursor", 1000]);
+
+    const listAudits: Array<[string, SpineCollection, Record<string, unknown>, string | null]> = [
+      ["node.list", "node", {}, curId],
+      ["actor.list", "actor", {}, curId],
+      ["actor.by_kind", "actor", { kind: "agent" }, curId],
+      ["actor.by_handle", "actor", { handle: "probe" }, curId],
+      ["actor.by_authority", "actor", { authorityNodeId: "node_probe" }, curId],
+      ["endpoint.list", "endpoint", {}, curId],
+      ["endpoint.by_actor", "endpoint", { actorId: "actor_probe" }, curId],
+      ["endpoint.by_node", "endpoint", { nodeId: "node_probe" }, curId],
+      ["endpoint.by_state", "endpoint", { state: "active" }, curId],
+      ["endpoint.expired", "endpoint", { expiredBefore: now }, curTupleNumId],
+      ["conversation.list", "conversation", {}, curTupleNumId],
+      ["conversation.by_kind", "conversation", { kind: "direct" }, curTupleNumId],
+      ["member.list", "member", {}, curMemberPair],
+      ["member.by_conv", "member", { conversationId: hottestConversationId ?? "conv_probe" }, curId],
+      ["member.by_actor", "member", { actorId: "actor_probe" }, curId],
+      ["member.by_conv_actor", "member", { conversationId: hottestConversationId ?? "conv_probe", actorId: "actor_probe" }, null],
+      ["message.list", "message", {}, curMsgGlobal],
+      ["message.thread", "message", { conversationId: hottestConversationId ?? "conv_probe" }, curMsgSeq],
+      ["message.by_actor", "message", { actorId: "actor_probe" }, curMsgSeq],
+      ["invocation.list", "invocation", {}, curTupleNumId],
+      ["invocation.by_requester", "invocation", { requesterId: "actor_probe" }, curTupleNumId],
+      ["invocation.by_target", "invocation", { targetActorId: "actor_probe" }, curTupleNumId],
+      ["invocation.by_parent", "invocation", { parentId: "inv_probe" }, curTupleNumId],
+      ["invocation.by_conv", "invocation", { conversationId: hottestConversationId ?? "conv_probe" }, curTupleNumId],
+      ["flight.list", "flight", {}, curTupleNumId],
+      ["flight.by_invocation", "flight", { invocationId: "inv_probe" }, curTupleNumId],
+      ["flight.by_state", "flight", { state: "running" }, curTupleNumId],
+      ["flight.by_target", "flight", { targetActorId: "actor_probe" }, curTupleNumId],
+      ["flight.by_target_state", "flight", { targetActorId: "actor_probe", state: "running" }, curTupleNumId],
+      ["delivery.list", "delivery", {}, curTupleNumId],
+      ["delivery.by_status", "delivery", { status: "queued" }, curTupleNumId],
+      ["delivery.by_target_status", "delivery", { targetId: "actor_probe", status: "queued" }, curTupleNumId],
+      ["delivery.by_invocation", "delivery", { invocationId: "inv_probe" }, curId],
+      ["delivery.by_message", "delivery", { messageId: "msg_probe" }, curId],
+      ["decision.list", "decision", {}, curTupleNumId],
+      ["decision.by_status", "decision", { status: "pending" }, curTupleNumId],
+      ["decision.by_flight", "decision", { flightId: "flt_probe" }, curTupleNumId],
+      ["decision.without_op", "decision", { decidedWithoutOperator: true }, curTupleNumId],
+      ["grant.list", "grant", {}, curId],
+      ["grant.by_subject", "grant", { subjectId: "actor_probe" }, curId],
+      ["grant.by_status", "grant", { status: "active" }, curId],
+      ["grant.by_subject_status", "grant", { subjectId: "actor_probe", status: "active" }, curId],
+      ["grant.by_kind_status", "grant", { kind: "workload", status: "active" }, curId],
+      ["show.list", "show", {}, curTupleNumId],
+      ["show.by_conv", "show", { conversationId: hottestConversationId ?? "conv_probe" }, curTupleNumId],
+      ["quota.list", "quota_observation", {}, curTupleNumId],
+      ["quota.by_provider", "quota_observation", { providerId: "provider_probe" }, curTupleNumId],
     ];
-    for (const [label, coll, filter] of listAudits) {
+    for (const [label, coll, filter, page2Cursor] of listAudits) {
       recordAudit(label, coldReader.auditListQuery(coll, filter, null, 50));
+      if (page2Cursor) {
+        recordAudit(`${label}.before`, coldReader.auditListQuery(coll, filter, page2Cursor, 50));
+      }
     }
 
     const violationsCount = explainChecks.reduce((acc, c) => acc + c.violations.length, 0);
