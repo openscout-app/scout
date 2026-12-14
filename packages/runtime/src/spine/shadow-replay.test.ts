@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { FileBackedBrokerJournal, type BrokerJournalEntry } from "../broker-journal.js";
 import { encodeJournalEntries, encodeJournalGeneration } from "../broker-journal-framing.js";
 import { openRuntimeSqliteDatabase } from "../sqlite-adapter.js";
@@ -668,6 +669,193 @@ describe("Spine Shadow Mirror & Real-History Replay CLI", () => {
       expect(report.counts.members!.matched).toBe(1);
     } finally {
       kernel.close();
+    }
+  });
+
+  test("handles committed prefix replays, zero-command predecessors, overlapping uncommitted frames, and late/non-member read cursors", async () => {
+    const agentA: BrokerJournalEntry = {
+      kind: "agent.upsert",
+      agent: {
+        id: "a",
+        kind: "agent",
+        definitionId: "def_a",
+        displayName: "Agent A",
+        agentClass: "general",
+        capabilities: ["chat"],
+        wakePolicy: "manual",
+        homeNodeId: "node_alpha",
+        authorityNodeId: "node_alpha",
+        advertiseScope: "local",
+      },
+    };
+    const deleteAgentA: BrokerJournalEntry = { kind: "agent.delete", agentId: "a" };
+    const deleteActorA: BrokerJournalEntry = { kind: "actor.delete", actorId: "a" };
+    const conv = (participantIds: string[]): BrokerJournalEntry => ({
+      kind: "conversation.upsert",
+      conversation: {
+        id: "c",
+        kind: "direct",
+        title: "Room C",
+        visibility: "private",
+        shareMode: "local",
+        authorityNodeId: "node_alpha",
+        participantIds,
+        createdAt: 1000,
+      },
+    });
+    const cursorA = (seq = 7, at = 22, msg = "m"): BrokerJournalEntry => ({
+      kind: "conversation.read_cursor.upsert",
+      cursor: {
+        conversationId: "c",
+        actorId: "a",
+        lastReadSeq: seq,
+        lastReadAt: at,
+        lastReadMessageId: msg,
+        updatedAt: at,
+      },
+    });
+
+    // 1. Committed replay & partial overlap across [A, C("a","b"), D, actor.delete]:
+    //    seq stays 6, actor "a" remains deleted, zero phantom actor.put.
+    {
+      const dir = makeTempDir("scout-spine-r2-b1-");
+      const kernel = openSpineKernel({ dbPath: join(dir, "spine.sqlite"), nodeId: "node_alpha" });
+      try {
+        const mirror = kernel.createShadowMirror();
+        const entries: BrokerJournalEntry[] = [agentA, conv(["a", "b"]), deleteAgentA, deleteActorA];
+        const legacy = createEmptyLegacyReplayState();
+        applyEntriesToLegacyState(legacy, entries);
+
+        mirror.mirrorEntries(entries, { idemPrefix: "b1", startEntryIndex: 0 });
+        expect(kernel.reader.head().seq).toBe(6);
+        expect(kernel.reader.get("actor", "a").record).toBeNull();
+        expect(verifyShadowEquivalence(legacy, kernel.reader).ok).toBe(true);
+
+        // Full replay of committed batch -> no-op.
+        mirror.mirrorEntries(entries, { idemPrefix: "b1", startEntryIndex: 0 });
+        expect(kernel.reader.head().seq).toBe(6);
+        expect(kernel.reader.get("actor", "a").record).toBeNull();
+        expect(verifyShadowEquivalence(legacy, kernel.reader).ok).toBe(true);
+      } finally {
+        kernel.close();
+      }
+
+      // Partial overlap: [0..2] committed first, then [0..3] replayed.
+      const dirOverlap = makeTempDir("scout-spine-r2-b1-overlap-");
+      const kernelOverlap = openSpineKernel({ dbPath: join(dirOverlap, "spine.sqlite"), nodeId: "node_alpha" });
+      try {
+        const mirror = kernelOverlap.createShadowMirror();
+        const entries: BrokerJournalEntry[] = [agentA, conv(["a", "b"]), deleteAgentA, deleteActorA];
+        const legacy = createEmptyLegacyReplayState();
+        applyEntriesToLegacyState(legacy, entries);
+
+        mirror.mirrorEntries(entries.slice(0, 3), { idemPrefix: "b1o", startEntryIndex: 0 });
+        expect(kernelOverlap.reader.head().seq).toBe(5);
+        mirror.mirrorEntries(entries, { idemPrefix: "b1o", startEntryIndex: 0 });
+        expect(kernelOverlap.reader.head().seq).toBe(6);
+        expect(kernelOverlap.reader.get("actor", "a").record).toBeNull();
+        expect(verifyShadowEquivalence(legacy, kernelOverlap.reader).ok).toBe(true);
+      } finally {
+        kernelOverlap.close();
+      }
+    }
+
+    // 2. Zero-command predecessor before committed entries: [D, A, C("a","b")] replayed twice ->
+    //    seq stays 4, _legacyAgent.id === "a", equivalence === true.
+    {
+      const dir = makeTempDir("scout-spine-r2-b2-");
+      const kernel = openSpineKernel({ dbPath: join(dir, "spine.sqlite"), nodeId: "node_alpha" });
+      try {
+        const mirror = kernel.createShadowMirror();
+        const entries: BrokerJournalEntry[] = [deleteAgentA, agentA, conv(["a", "b"])];
+        const legacy = createEmptyLegacyReplayState();
+        applyEntriesToLegacyState(legacy, entries);
+
+        mirror.mirrorEntries(entries, { idemPrefix: "b2", startEntryIndex: 0 });
+        expect(kernel.reader.head().seq).toBe(4);
+        expect((kernel.reader.get("actor", "a").record?._legacyAgent as { id?: string } | undefined)?.id).toBe("a");
+        expect(verifyShadowEquivalence(legacy, kernel.reader).ok).toBe(true);
+
+        mirror.mirrorEntries(entries, { idemPrefix: "b2", startEntryIndex: 0 });
+        expect(kernel.reader.head().seq).toBe(4);
+        expect((kernel.reader.get("actor", "a").record?._legacyAgent as { id?: string } | undefined)?.id).toBe("a");
+        expect(verifyShadowEquivalence(legacy, kernel.reader).ok).toBe(true);
+      } finally {
+        kernel.close();
+      }
+    }
+
+    // 3. Overlapping uncommitted translateValidatedFrame() calls in one batch ->
+    //    seenSourceEntries skips duplicates; seq === 6, members === ["a","b","d"], equivalence === true.
+    {
+      const dir = makeTempDir("scout-spine-r2-m1-");
+      const kernel = openSpineKernel({ dbPath: join(dir, "spine.sqlite"), nodeId: "node_alpha" });
+      try {
+        const mirror = kernel.createShadowMirror();
+        const frame1Entries: BrokerJournalEntry[] = [conv(["b"]), conv(["a", "b"])];
+        const frame2Entries: BrokerJournalEntry[] = [conv(["b"]), conv(["a", "b"]), conv(["a", "b", "d"])];
+
+        const first = mirror.translateValidatedFrame(frame1Entries, {
+          idemPrefix: "m1",
+          startEntryIndex: 0,
+          overlay: createSpineShadowBatchOverlay(),
+        });
+        const second = mirror.translateValidatedFrame(frame2Entries, {
+          idemPrefix: "m1",
+          startEntryIndex: 0,
+          overlay: first.nextOverlay,
+        });
+        mirror.commitPretranslatedBatch(
+          [...first.commands, ...second.commands],
+          {
+            mirroredEntries: first.mirroredEntries + second.mirroredEntries,
+            ignoredEntries: first.ignoredEntries + second.ignoredEntries,
+          },
+        );
+
+        const legacy = createEmptyLegacyReplayState();
+        applyEntriesToLegacyState(legacy, frame2Entries);
+
+        expect(kernel.reader.head().seq).toBe(6);
+        expect(kernel.reader.list("member", { conversationId: "c" }).items.map((m) => m.actorId)).toEqual(["a", "b", "d"]);
+        expect(verifyShadowEquivalence(legacy, kernel.reader).ok).toBe(true);
+      } finally {
+        kernel.close();
+      }
+    }
+
+    // 4. Late and non-member read cursors never fabricate or resurrect removed participants,
+    //    while cursor-before-conversation and standalone cursors continue to work, verified against
+    //    real FileBackedBrokerJournal.load() with strict deep equality on snapshot.
+    for (const [label, entries, expectedMembers] of [
+      ["non-member cursor", [agentA, conv(["b"]), cursorA()], ["b"]],
+      ["late cursor after removal", [agentA, conv(["a", "b"]), cursorA(5, 10, "m1"), conv(["b"]), cursorA(7, 22, "m2")], ["b"]],
+      ["cursor before conversation", [cursorA(7, 22, "m"), conv(["a", "b"])], ["a", "b"]],
+      ["standalone cursor", [cursorA(7, 22, "m")], ["a"]],
+    ] as const) {
+      const dir = makeTempDir(`scout-spine-r2-m2-${label.replaceAll(" ", "-")}-`);
+      const journalPath = join(dir, "broker-journal.jsonl");
+      writeFileSync(journalPath, encodeJournalGeneration() + encodeJournalEntries(entries), "utf8");
+
+      const journal = new FileBackedBrokerJournal(journalPath);
+      await journal.load();
+      const realSnapshot = journal.snapshot();
+
+      const legacy = createEmptyLegacyReplayState();
+      applyEntriesToLegacyState(legacy, entries);
+      expect(isDeepStrictEqual(realSnapshot, legacy.snapshot)).toBe(true);
+
+      const kernel = openSpineKernel({ dbPath: join(dir, "spine.sqlite"), nodeId: "node_alpha" });
+      try {
+        const mirror = kernel.createShadowMirror();
+        mirror.mirrorEntries(entries, { idemPrefix: "m2", startEntryIndex: 0 });
+        expect(kernel.reader.list("member", { conversationId: "c" }).items.map((m) => m.actorId)).toEqual([...expectedMembers]);
+        const report = verifyShadowEquivalence({ snapshot: realSnapshot }, kernel.reader);
+        expect(report.ok).toBe(true);
+        expect(report.divergences).toEqual([]);
+      } finally {
+        kernel.close();
+      }
     }
   });
 

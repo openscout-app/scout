@@ -496,6 +496,10 @@ export type SpineShadowBatchOverlay = {
   endpointOwnerById: Map<string, string | null>;
   /** Authoritative latest member record per (conversationId, actorId) (`null` = deleted tombstone). */
   membersByConversation: Map<string, Map<string, SpineMemberRecord | null>>;
+  /** Conversation IDs created or upserted in earlier uncommitted frames of this batch. */
+  existingConversations: Set<string>;
+  /** Deterministic source entry keys (`${idemPrefix}:${entryIndex}`) already translated in this uncommitted batch. */
+  seenSourceEntries: Set<string>;
 };
 
 export function createSpineShadowBatchOverlay(): SpineShadowBatchOverlay {
@@ -504,6 +508,8 @@ export function createSpineShadowBatchOverlay(): SpineShadowBatchOverlay {
     deliveries: new Map(),
     endpointOwnerById: new Map(),
     membersByConversation: new Map(),
+    existingConversations: new Set(),
+    seenSourceEntries: new Set(),
   };
 }
 
@@ -517,6 +523,8 @@ export function cloneSpineShadowBatchOverlay(parent: SpineShadowBatchOverlay): S
     deliveries: new Map(parent.deliveries),
     endpointOwnerById: new Map(parent.endpointOwnerById),
     membersByConversation,
+    existingConversations: new Set(parent.existingConversations),
+    seenSourceEntries: new Set(parent.seenSourceEntries),
   };
 }
 
@@ -586,17 +594,26 @@ export class SpineShadowMirror implements BrokerCommittedEntryPublisher {
     let ignoredEntries = 0;
 
     for (let idx = 0; idx < entries.length; idx += 1) {
+      validateBrokerJournalEntry(entries[idx]);
+    }
+    const lastCommittedIdx = this.findLastCommittedEntryIndex(entries, options.idemPrefix, options.startEntryIndex);
+
+    for (let idx = 0; idx < entries.length; idx += 1) {
       const entry = entries[idx]!;
-      validateBrokerJournalEntry(entry);
-      let subIndex = 0;
       const entryNum = options.startEntryIndex + idx;
+      const entryKey = `${options.idemPrefix}:${entryNum}`;
+      if (idx <= lastCommittedIdx || child.seenSourceEntries.has(entryKey)) {
+        child.seenSourceEntries.add(entryKey);
+        continue;
+      }
+      let subIndex = 0;
       const makeIdem = (kind: string, id: string): string => {
         const key = `${options.idemPrefix}:${entryNum}:${subIndex}:${kind}:${id}`;
         subIndex += 1;
         return key;
       };
-      const peekPrimaryIdem = (kind: string, id: string): string => `${options.idemPrefix}:${entryNum}:0:${kind}:${id}`;
-      const mapped = this.translateEntry(entry, makeIdem, accessors, peekPrimaryIdem);
+      const mapped = this.translateEntry(entry, makeIdem, accessors);
+      child.seenSourceEntries.add(entryKey);
       if (mapped.length === 0) {
         ignoredEntries += 1;
         continue;
@@ -732,6 +749,13 @@ export class SpineShadowMirror implements BrokerCommittedEntryPublisher {
       readMember,
       setMember,
       listMemberActorIdsForConversation,
+      hasConversation: (conversationId: string): boolean => (
+        overlay.existingConversations.has(conversationId)
+        || this.reader.get("conversation", conversationId).record !== null
+      ),
+      markConversationExists: (conversationId: string): void => {
+        overlay.existingConversations.add(conversationId);
+      },
     };
   }
 
@@ -753,8 +777,19 @@ export class SpineShadowMirror implements BrokerCommittedEntryPublisher {
     let mirrored = 0;
 
     for (let idx = 0; idx < entries.length; idx += 1) {
+      validateBrokerJournalEntry(entries[idx]);
+    }
+    const lastCommittedIdx = deterministicBase !== undefined
+      ? this.findLastCommittedEntryIndex(entries, prefix, deterministicBase)
+      : -1;
+
+    for (let idx = 0; idx < entries.length; idx += 1) {
       const entry = entries[idx]!;
-      validateBrokerJournalEntry(entry);
+      const entryKey = deterministicBase !== undefined ? `${prefix}:${deterministicBase + idx}` : null;
+      if (idx <= lastCommittedIdx || (entryKey !== null && overlay.seenSourceEntries.has(entryKey))) {
+        if (entryKey !== null) overlay.seenSourceEntries.add(entryKey);
+        continue;
+      }
       let subIndex = 0;
       const makeIdem = (kind: string, id: string): string => {
         if (deterministicBase !== undefined) {
@@ -764,10 +799,8 @@ export class SpineShadowMirror implements BrokerCommittedEntryPublisher {
         }
         return this.nextIdem(prefix, kind, id);
       };
-      const peekPrimaryIdem = deterministicBase !== undefined
-        ? (kind: string, id: string): string => `${prefix}:${deterministicBase + idx}:0:${kind}:${id}`
-        : undefined;
-      const mapped = this.translateEntry(entry, makeIdem, accessors, peekPrimaryIdem);
+      const mapped = this.translateEntry(entry, makeIdem, accessors);
+      if (entryKey !== null) overlay.seenSourceEntries.add(entryKey);
       if (mapped.length === 0) {
         this.stats.ignoredEntries += 1;
         continue;
@@ -803,6 +836,76 @@ export class SpineShadowMirror implements BrokerCommittedEntryPublisher {
     return `${prefix}:${this.counter}:${kind}:${id}`;
   }
 
+  private entryHasCommittedReceipt(
+    entry: BrokerJournalEntry,
+    peekPrimaryIdem: (kind: string, id: string) => string,
+  ): boolean {
+    switch (entry.kind) {
+      case "node.upsert":
+        return this.reader.hasReceipt("node.put", peekPrimaryIdem(entry.kind, entry.node.id));
+      case "actor.upsert":
+        return this.reader.hasReceipt("actor.put", peekPrimaryIdem(entry.kind, entry.actor.id));
+      case "agent.upsert":
+        return this.reader.hasReceipt("actor.put", peekPrimaryIdem(entry.kind, entry.agent.id));
+      case "agent.delete":
+        return (
+          this.reader.hasReceipt("actor.put", peekPrimaryIdem(entry.kind, `${entry.agentId}:strip`))
+          || this.reader.hasReceipt("actor.del", peekPrimaryIdem(entry.kind, entry.agentId))
+        );
+      case "actor.delete":
+        return (
+          this.reader.hasReceipt("actor.put", peekPrimaryIdem(entry.kind, `${entry.actorId}:strip`))
+          || this.reader.hasReceipt("actor.del", peekPrimaryIdem(entry.kind, entry.actorId))
+        );
+      case "agent.endpoint.upsert":
+        return this.reader.hasReceipt("endpoint.put", peekPrimaryIdem(entry.kind, entry.endpoint.id));
+      case "agent.endpoint.delete":
+        return this.reader.hasReceipt("endpoint.del", peekPrimaryIdem(entry.kind, entry.endpointId));
+      case "conversation.upsert":
+        return this.reader.hasReceipt("conversation.put", peekPrimaryIdem(entry.kind, entry.conversation.id));
+      case "conversation.read_cursor.upsert":
+        return this.reader.hasReceipt(
+          "member.put",
+          peekPrimaryIdem(entry.kind, memberCompositeId(entry.cursor.conversationId, entry.cursor.actorId)),
+        );
+      case "message.record":
+        return this.reader.hasReceipt("message.post", peekPrimaryIdem(entry.kind, entry.message.id));
+      case "invocation.record":
+        return this.reader.hasReceipt("invocation.create", peekPrimaryIdem(entry.kind, entry.invocation.id));
+      case "flight.record":
+        return this.reader.hasReceipt("flight.put", peekPrimaryIdem(entry.kind, entry.flight.id));
+      case "deliveries.record":
+        return entry.deliveries.length > 0
+          && this.reader.hasReceipt("delivery.put", peekPrimaryIdem(entry.kind, entry.deliveries[0]!.id));
+      case "delivery.status.update":
+        return this.reader.hasReceipt("delivery.put", peekPrimaryIdem(entry.kind, entry.deliveryId));
+      default:
+        return false;
+    }
+  }
+
+  /**
+   * Scans a deterministic replay slice backward to find the highest entry index that
+   * already has a committed receipt in `request_receipt`. Treating `0..lastCommittedIdx`
+   * as already committed ensures committed entries AND zero-command predecessors (such as
+   * an earlier no-op `agent.delete` before a committed `agent.upsert`) never re-run against
+   * newer committed DB state.
+   */
+  private findLastCommittedEntryIndex(
+    entries: readonly BrokerJournalEntry[],
+    idemPrefix: string,
+    startEntryIndex: number,
+  ): number {
+    for (let idx = entries.length - 1; idx >= 0; idx -= 1) {
+      const entryNum = startEntryIndex + idx;
+      const peekPrimaryIdem = (kind: string, id: string): string => `${idemPrefix}:${entryNum}:0:${kind}:${id}`;
+      if (this.entryHasCommittedReceipt(entries[idx]!, peekPrimaryIdem)) {
+        return idx;
+      }
+    }
+    return -1;
+  }
+
   private translateEntry(
     entry: BrokerJournalEntry,
     makeIdem: (kind: string, id: string) => string,
@@ -817,8 +920,9 @@ export class SpineShadowMirror implements BrokerCommittedEntryPublisher {
       readMember: (conversationId: string, actorId: string) => SpineMemberRecord | null;
       setMember: (conversationId: string, actorId: string, record: SpineMemberRecord | null) => void;
       listMemberActorIdsForConversation: (conversationId: string) => Set<string>;
+      hasConversation: (conversationId: string) => boolean;
+      markConversationExists: (conversationId: string) => void;
     },
-    peekPrimaryIdem?: (kind: string, id: string) => string,
   ): SpineCommand[] {
     switch (entry.kind) {
       case "node.upsert": {
@@ -865,15 +969,6 @@ export class SpineShadowMirror implements BrokerCommittedEntryPublisher {
       }
 
       case "agent.delete": {
-        if (
-          peekPrimaryIdem
-          && (
-            this.reader.hasReceipt("actor.put", peekPrimaryIdem(entry.kind, `${entry.agentId}:strip`))
-            || this.reader.hasReceipt("actor.del", peekPrimaryIdem(entry.kind, entry.agentId))
-          )
-        ) {
-          return [];
-        }
         const cmds: SpineCommand[] = [];
         const existing = overlay.readActor(entry.agentId);
         const existingActor = existing?._legacyActor as RuntimeActorIdentity | undefined;
@@ -952,19 +1047,12 @@ export class SpineShadowMirror implements BrokerCommittedEntryPublisher {
       case "conversation.upsert": {
         const conv = entry.conversation;
         const record: SpineConversationRecord = { ...conv };
-        const primaryIdem = makeIdem(entry.kind, conv.id);
-        const primaryCmd: SpineCommand = {
+        overlay.markConversationExists(conv.id);
+        const cmds: SpineCommand[] = [{
           op: "conversation.put",
-          idem: primaryIdem,
+          idem: makeIdem(entry.kind, conv.id),
           record,
-        };
-        // Committed-replay guard: if this exact journal entry's primary command is already
-        // in request_receipt, skip recomputing state-dependent member diffs against later DB
-        // state (which would otherwise emit bogus member.del commands against newer members).
-        if (peekPrimaryIdem && this.reader.hasReceipt("conversation.put", primaryIdem)) {
-          return [primaryCmd];
-        }
-        const cmds: SpineCommand[] = [primaryCmd];
+        }];
 
         const currentMembers = overlay.listMemberActorIdsForConversation(conv.id);
         const nextParticipants = new Set<string>();
@@ -1011,11 +1099,12 @@ export class SpineShadowMirror implements BrokerCommittedEntryPublisher {
 
       case "conversation.read_cursor.upsert": {
         const cur = entry.cursor;
-        const primaryIdem = makeIdem(entry.kind, memberCompositeId(cur.conversationId, cur.actorId));
-        if (peekPrimaryIdem && this.reader.hasReceipt("member.put", primaryIdem)) {
+        const existing = overlay.readMember(cur.conversationId, cur.actorId);
+        // Never allow a late or non-member read cursor to fabricate or resurrect a
+        // removed/unauthorized participant row once the conversation exists.
+        if (!existing && overlay.hasConversation(cur.conversationId)) {
           return [];
         }
-        const existing = overlay.readMember(cur.conversationId, cur.actorId);
         const preservedMembership: Record<string, unknown> = {};
         if (existing) {
           for (const [k, v] of Object.entries(existing)) {
@@ -1045,7 +1134,7 @@ export class SpineShadowMirror implements BrokerCommittedEntryPublisher {
         overlay.setMember(cur.conversationId, cur.actorId, record);
         return [{
           op: "member.put",
-          idem: primaryIdem,
+          idem: makeIdem(entry.kind, memberCompositeId(cur.conversationId, cur.actorId)),
           record,
         }];
       }
@@ -1182,11 +1271,11 @@ export function applyEntriesToLegacyState(
           state.snapshot.actors[entry.agent.id] = {
             id: entry.agent.id,
             kind: entry.agent.kind,
-            ...(entry.agent.createdAt !== undefined ? { createdAt: entry.agent.createdAt } : {}),
+            createdAt: entry.agent.createdAt,
             displayName: entry.agent.displayName,
-            ...(entry.agent.handle !== undefined ? { handle: entry.agent.handle } : {}),
-            ...(entry.agent.labels !== undefined ? { labels: entry.agent.labels } : {}),
-            ...(entry.agent.metadata !== undefined ? { metadata: entry.agent.metadata } : {}),
+            handle: entry.agent.handle,
+            labels: entry.agent.labels,
+            metadata: entry.agent.metadata,
           };
         }
         break;
@@ -1230,7 +1319,15 @@ export function applyEntriesToLegacyState(
         break;
       case "conversation.read_cursor.upsert": {
         state.snapshot.readCursors[`${entry.cursor.conversationId}\u0000${entry.cursor.actorId}`] = entry.cursor;
-        state.purgedMemberCursors?.delete(memberCompositeId(entry.cursor.conversationId, entry.cursor.actorId));
+        if (state.purgedMemberCursors) {
+          const key = memberCompositeId(entry.cursor.conversationId, entry.cursor.actorId);
+          const conv = state.snapshot.conversations[entry.cursor.conversationId];
+          if (conv && !(conv.participantIds ?? []).includes(entry.cursor.actorId)) {
+            state.purgedMemberCursors.add(key);
+          } else {
+            state.purgedMemberCursors.delete(key);
+          }
+        }
         break;
       }
       case "invocation.record":
