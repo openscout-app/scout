@@ -1672,4 +1672,46 @@ describe("Spine daemon bridge (unconditional primary + one-shot migration)", () 
     expect(report.migrated).toBe(true);
     expect(bridge.kernel.reader.get("actor", "actor_framed").record?.displayName).toBe("Framed");
   });
+
+  test("preserves monotonic byteOffset and entryIndex across multi-batch aux-only migration when core checkpoint is already complete", async () => {
+    const dir = makeTempDir("scout-spine-aux-monotonic-");
+    const journalPath = join(dir, "broker-journal.jsonl");
+    const auxStore = new SQLiteControlPlaneStore(join(dir, "control-plane.sqlite"), { auxOnly: true });
+    const bridge = await createSpineDaemonBridge({ controlHome: dir, nodeId: "node_auxm", auxStore, endpointGcIntervalMs: 0 });
+    openBridges.push(bridge);
+
+    try {
+      // Simulate pre-Wave-3C complete core checkpoint with large byteOffset & entryIndex.
+      bridge.kernel.writer.commitBatch([], {
+        journalSyncJson: JSON.stringify({
+          version: 2,
+          status: "complete",
+          generationId: "gen-pre-wave3c",
+          fullBlocks: 100,
+          fullBlocksChainSha256: "a".repeat(64),
+          tailSha256: "b".repeat(64),
+          byteOffset: 250_000_000,
+          entryIndex: 135_000,
+          updatedAt: Date.now(),
+        }),
+      });
+
+      // >256 aux entries so intermediate flushBatch() runs during aux-only pass!
+      const entries: BrokerJournalEntry[] = [];
+      for (let i = 0; i < 300; i += 1) {
+        entries.push({
+          kind: "invocation.dispatch_job.record",
+          job: { id: `job_m_${i}`, invocationId: `inv_m_${i}`, state: "completed", createdAt: 100 + i, updatedAt: 200 + i } as never,
+        });
+      }
+      writeFileSync(journalPath, encodeLegacyEntries(entries), "utf8");
+
+      const report = migrateLegacyJournalOnce({ kernel: bridge.kernel, journalPath, auxStore });
+      expect(report.migrated).toBe(true);
+      expect(report.auxEntriesApplied).toBe(300);
+      expect(existsSync(`${journalPath}.migrated`)).toBe(true);
+    } finally {
+      auxStore.close();
+    }
+  });
 });

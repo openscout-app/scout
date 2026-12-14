@@ -611,6 +611,12 @@ export function migrateLegacyJournalOnce(input: {
   let sourceEntryCursor = 0;
   let lastCheckpointedSourceEntryIndex = resumedSourceEntryIndex;
   let batchStartEntryIndex = resumedCoreWatermark;
+  const priorByteOffset = typeof existingCheckpoint?.raw.byteOffset === "number" && Number.isFinite(existingCheckpoint.raw.byteOffset)
+    ? existingCheckpoint.raw.byteOffset
+    : 0;
+  const priorEntryIndex = typeof existingCheckpoint?.raw.entryIndex === "number" && Number.isFinite(existingCheckpoint.raw.entryIndex)
+    ? existingCheckpoint.raw.entryIndex
+    : 0;
 
   const buildInProgressCheckpoint = (entryIndexOverride?: number): string =>
     JSON.stringify({
@@ -624,9 +630,9 @@ export function migrateLegacyJournalOnce(input: {
       fullBlocks: existingCheckpoint?.raw.fullBlocks ?? 0,
       fullBlocksChainSha256: existingCheckpoint?.raw.fullBlocksChainSha256 ?? emptySha,
       tailSha256: existingCheckpoint?.raw.tailSha256 ?? emptySha,
-      byteOffset: totalBytes,
+      byteOffset: Math.max(priorByteOffset, totalBytes),
       sourceEntryIndex: sourceEntryCursor,
-      entryIndex: entryIndexOverride ?? batchStartEntryIndex,
+      entryIndex: Math.max(priorEntryIndex, entryIndexOverride ?? batchStartEntryIndex),
       linesRead,
       malformedLinesSkipped,
       malformedEntriesSkipped: 0,
@@ -772,9 +778,9 @@ export function migrateLegacyJournalOnce(input: {
     fullBlocks: existingCheckpoint?.raw.fullBlocks ?? 0,
     fullBlocksChainSha256: existingCheckpoint?.raw.fullBlocksChainSha256 ?? emptySha,
     tailSha256: existingCheckpoint?.raw.tailSha256 ?? emptySha,
-    byteOffset: totalBytes,
+    byteOffset: Math.max(priorByteOffset, totalBytes),
     sourceEntryIndex: sourceEntryCursor,
-    entryIndex: coreAlreadyComplete ? (existingCheckpoint?.raw.entryIndex ?? 0) : batchStartEntryIndex,
+    entryIndex: Math.max(priorEntryIndex, batchStartEntryIndex),
     linesRead,
     malformedLinesSkipped,
     malformedEntriesSkipped: 0,
