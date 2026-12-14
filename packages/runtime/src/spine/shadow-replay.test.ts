@@ -16,6 +16,7 @@ import {
   openSpineKernel,
   runSpineReplay,
   SPINE_INLINE_BODY_LIMIT_BYTES,
+  SpineError,
   verifyShadowEquivalence,
 } from "./index.js";
 
@@ -1043,6 +1044,130 @@ describe("Spine Shadow Mirror & Real-History Replay CLI", () => {
         // Retrying after rollback commits cleanly and advances watermark to 1.
         mirror.mirrorEntries([deleteAgentA], { idemPrefix: "p_rb", startEntryIndex: 0 });
         expect(kernel.reader.getShadowWatermark("p_rb")).toBe(1);
+      } finally {
+        kernel.close();
+      }
+    }
+
+    // 5. Contiguous watermark enforcement: skipping index 1 throws 409 shadow_watermark_gap without
+    //    advancing watermark, then contiguous indices 1 and 2 succeed cleanly.
+    {
+      const dir = makeTempDir("scout-spine-r4-wm-gap-");
+      const kernel = openSpineKernel({ dbPath: join(dir, "spine.sqlite"), nodeId: "node_alpha" });
+      try {
+        const mirror = kernel.createShadowMirror();
+        mirror.mirrorEntries([deleteAgentA], { idemPrefix: "gap", startEntryIndex: 0 });
+        expect(kernel.reader.getShadowWatermark("gap")).toBe(1);
+
+        let gapErr: unknown;
+        try {
+          mirror.mirrorEntries([statusUpdateD1], { idemPrefix: "gap", startEntryIndex: 2 });
+        } catch (err) {
+          gapErr = err;
+        }
+        expect(gapErr).toBeInstanceOf(SpineError);
+        expect((gapErr as SpineError).status).toBe(409);
+        expect((gapErr as SpineError).code).toBe("shadow_watermark_gap");
+        expect(kernel.reader.getShadowWatermark("gap")).toBe(1);
+
+        // Filling index 1 then index 2 succeeds cleanly.
+        mirror.mirrorEntries([agentA], { idemPrefix: "gap", startEntryIndex: 1 });
+        expect(kernel.reader.head().seq).toBe(1);
+        expect(kernel.reader.get("actor", "a").record).not.toBeNull();
+        expect(kernel.reader.getShadowWatermark("gap")).toBe(2);
+
+        mirror.mirrorEntries([statusUpdateD1], { idemPrefix: "gap", startEntryIndex: 2 });
+        expect(kernel.reader.getShadowWatermark("gap")).toBe(3);
+
+        // Same gap guardrail applies to translateValidatedFrame().
+        let frameGapErr: unknown;
+        try {
+          mirror.translateValidatedFrame([statusUpdateD1], {
+            idemPrefix: "gap",
+            startEntryIndex: 5,
+            overlay: createSpineShadowBatchOverlay(),
+          });
+        } catch (err) {
+          frameGapErr = err;
+        }
+        expect(frameGapErr).toBeInstanceOf(SpineError);
+        expect((frameGapErr as SpineError).code).toBe("shadow_watermark_gap");
+      } finally {
+        kernel.close();
+      }
+    }
+
+    // 6. translateValidatedFrame() carries shadowWatermark by construction into commitPretranslatedBatch().
+    {
+      const dir = makeTempDir("scout-spine-r4-frame-wm-");
+      const kernel = openSpineKernel({ dbPath: join(dir, "spine.sqlite"), nodeId: "node_alpha" });
+      try {
+        const mirror = kernel.createShadowMirror();
+        const first = mirror.translateValidatedFrame([statusUpdateD1, deliveryRecordD1], {
+          idemPrefix: "pf",
+          startEntryIndex: 0,
+          overlay: createSpineShadowBatchOverlay(),
+        });
+        expect(first.shadowWatermark).toEqual({ idemPrefix: "pf", committedEndExclusive: 2 });
+
+        // Passing `first` as statsDelta automatically persists `first.shadowWatermark`!
+        mirror.commitPretranslatedBatch(first.commands, first);
+        expect(kernel.reader.getShadowWatermark("pf")).toBe(2);
+        expect(kernel.reader.head().seq).toBe(1);
+        expect(kernel.reader.get("delivery", "d1").record?.status).toBe("queued");
+
+        // Retrying [S] via translateValidatedFrame() sees watermark 2 -> 0 commands, delivery stays queued.
+        const retry = mirror.translateValidatedFrame([statusUpdateD1], {
+          idemPrefix: "pf",
+          startEntryIndex: 0,
+          overlay: createSpineShadowBatchOverlay(),
+        });
+        expect(retry.commands).toEqual([]);
+        expect(kernel.reader.head().seq).toBe(1);
+        expect(kernel.reader.get("delivery", "d1").record?.status).toBe("queued");
+      } finally {
+        kernel.close();
+      }
+    }
+
+    // 7. Canonical idemPrefix contract: "p" and "q" stay isolated, and non-canonical "p " / "" are rejected with 400 invalid_command.
+    {
+      const dir = makeTempDir("scout-spine-r4-canonical-prefix-");
+      const kernel = openSpineKernel({ dbPath: join(dir, "spine.sqlite"), nodeId: "node_alpha" });
+      try {
+        const mirror = kernel.createShadowMirror();
+        mirror.mirrorEntries([deleteAgentA], { idemPrefix: "p", startEntryIndex: 0 });
+        expect(kernel.reader.getShadowWatermark("p")).toBe(1);
+        expect(kernel.reader.getShadowWatermark("q")).toBeNull();
+
+        for (const badPrefix of ["p ", " p", "", "   "]) {
+          let mirrorErr: unknown;
+          try {
+            mirror.mirrorEntries([deleteAgentA], { idemPrefix: badPrefix, startEntryIndex: 0 });
+          } catch (err) {
+            mirrorErr = err;
+          }
+          expect(mirrorErr).toBeInstanceOf(SpineError);
+          expect((mirrorErr as SpineError).code).toBe("invalid_command");
+
+          let readerErr: unknown;
+          try {
+            kernel.reader.getShadowWatermark(badPrefix);
+          } catch (err) {
+            readerErr = err;
+          }
+          expect(readerErr).toBeInstanceOf(SpineError);
+          expect((readerErr as SpineError).code).toBe("invalid_command");
+
+          let writerErr: unknown;
+          try {
+            kernel.writer.commitBatch([], { shadowWatermark: { idemPrefix: badPrefix, committedEndExclusive: 1 } });
+          } catch (err) {
+            writerErr = err;
+          }
+          expect(writerErr).toBeInstanceOf(SpineError);
+          expect((writerErr as SpineError).code).toBe("invalid_command");
+        }
       } finally {
         kernel.close();
       }

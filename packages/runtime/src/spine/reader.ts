@@ -7,6 +7,7 @@ import {
   SPINE_SHADOW_WATERMARK_REQUESTER,
 } from "./schema.js";
 import {
+  assertCanonicalIdemPrefix,
   SPINE_DEFAULT_LIMIT,
   SPINE_DEFAULT_PAGE_BYTES,
   SPINE_INLINE_BODY_LIMIT_BYTES,
@@ -500,7 +501,7 @@ export class SpineReaderPool {
   }
 
   getShadowWatermark(idemPrefix: string): number | null {
-    const key = idemPrefix.trim();
+    const key = assertCanonicalIdemPrefix(idemPrefix, "idemPrefix");
     return this.withReadTx((db) => {
       const row = db.query<{ seq: number }>(SPINE_SHADOW_WATERMARK_READ_SQL).get(
         SPINE_SHADOW_WATERMARK_REQUESTER,

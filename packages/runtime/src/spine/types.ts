@@ -381,6 +381,7 @@ export type SpineErrorCode =
   | "immutable_record"
   | "immutable_conversation"
   | "idempotency_conflict"
+  | "shadow_watermark_gap"
   | "missing_blob"
   | "record_too_large"
   | "payload_too_large";
@@ -403,6 +404,17 @@ export class SpineError extends Error {
       ...(this.details ? { details: this.details } : {}),
     };
   }
+}
+
+export function assertCanonicalIdemPrefix(prefix: string, field = "idemPrefix"): string {
+  if (typeof prefix !== "string" || prefix.length === 0 || prefix.trim() !== prefix) {
+    throw new SpineError(
+      400,
+      "invalid_command",
+      `${field} must be a non-empty string with no leading or trailing whitespace.`,
+    );
+  }
+  return prefix;
 }
 
 export function memberCompositeId(conversationId: string, actorId: string): string {

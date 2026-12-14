@@ -16,6 +16,7 @@ import {
   SPINE_SHADOW_WATERMARK_REQUESTER,
 } from "./schema.js";
 import {
+  assertCanonicalIdemPrefix,
   memberCompositeId,
   SPINE_COLLECTIONS,
   SPINE_DEFAULT_PREVIEW_CHARS,
@@ -690,10 +691,7 @@ export class SpineWriter {
   }
 
   private writeShadowWatermarkInTx(watermark: { idemPrefix: string; committedEndExclusive: number }): void {
-    const key = watermark.idemPrefix.trim();
-    if (!key) {
-      throw new SpineError(400, "invalid_command", "shadowWatermark.idemPrefix must be a non-empty string.");
-    }
+    const key = assertCanonicalIdemPrefix(watermark.idemPrefix, "shadowWatermark.idemPrefix");
     if (!Number.isSafeInteger(watermark.committedEndExclusive) || watermark.committedEndExclusive < 0) {
       throw new SpineError(400, "invalid_command", "shadowWatermark.committedEndExclusive must be a non-negative integer.");
     }

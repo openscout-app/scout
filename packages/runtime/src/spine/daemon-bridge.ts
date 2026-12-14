@@ -812,6 +812,9 @@ function reconcileJournalWithCheckpoint(options: {
     const idemPrefix = `journal:${generationId}`;
     const utf8Decoder = new TextDecoder("utf-8", { fatal: true });
     let pendingOverlay: SpineShadowBatchOverlay = createSpineShadowBatchOverlay();
+    if (existing && existing.entryIndex > 0 && kernel.reader.getShadowWatermark(idemPrefix) === null) {
+      pendingOverlay.pendingEndExclusiveByPrefix.set(idemPrefix, existing.entryIndex);
+    }
     let pendingCommands: SpineCommand[] = [];
     let pendingMirroredEntries = 0;
     let pendingIgnoredEntries = 0;
