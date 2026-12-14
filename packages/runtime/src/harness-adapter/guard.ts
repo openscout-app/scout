@@ -204,6 +204,18 @@ function inspectArgsArray(args: readonly unknown[], adapterId: string, path: str
           `${path}[${i}..${i + 1}] sets forbidden auto-approve mode ${JSON.stringify(next)}`,
         );
       }
+    } else if (!lowered.startsWith("--") && lowered.length > 2) {
+      // Handle attached short-option values like "-anever" or "-aNEVER"
+      const shortFlag = lowered.slice(0, 2);
+      if (MODE_FLAG_NAMES.has(shortFlag)) {
+        const attachedVal = unquoteArgValue(lowered.slice(2));
+        if (FORBIDDEN_PERMISSION_MODE_VALUES.has(attachedVal)) {
+          throw new AutoApproveForbiddenError(
+            adapterId,
+            `${path}[${i}]=${JSON.stringify(trimmed)} sets forbidden auto-approve mode`,
+          );
+        }
+      }
     }
   }
 }

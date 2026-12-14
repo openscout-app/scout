@@ -103,13 +103,16 @@ const DecideManifestSchema = z
     denyLabel: z.string().min(1).default("Deny"),
   })
   .superRefine((val, ctx) => {
-    if (val.denyOptionId === val.allowOnceOptionId || val.denyOptionId === val.allowScopeOptionId) {
+    const denyNorm = val.denyOptionId.trim().toLowerCase();
+    const onceNorm = val.allowOnceOptionId.trim().toLowerCase();
+    const scopeNorm = val.allowScopeOptionId.trim().toLowerCase();
+    if (denyNorm === onceNorm || denyNorm === scopeNorm) {
       ctx.addIssue({
         code: z.ZodIssueCode.custom,
         message: "decide.denyOptionId must not collide with allowOnceOptionId or allowScopeOptionId",
       });
     }
-    if (val.allowOnceOptionId === val.allowScopeOptionId) {
+    if (onceNorm === scopeNorm) {
       ctx.addIssue({
         code: z.ZodIssueCode.custom,
         message: "decide.allowOnceOptionId must not collide with allowScopeOptionId",

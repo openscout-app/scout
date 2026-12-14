@@ -1112,12 +1112,15 @@ createInterface({ input: process.stdin, crlfDelay: Infinity }).on("line", (line)
     ).rejects.toThrow(AutoApproveForbiddenError);
   });
 
-  test("R3-2: rejects --dangerously-bypass-approvals-and-sandbox, -a never, and -a=never", () => {
+  test("R3-2: rejects --dangerously-bypass-approvals-and-sandbox, -a never, -a=never, and attached -anever/-aNEVER while allowing -a on-request", () => {
     for (const badArgs of [
       ["--dangerously-bypass-approvals-and-sandbox"],
       ["--dangerously-bypass-approvals-and-sandbox=true"],
       ["-a", "never"],
       ["-a=never"],
+      ["-anever"],
+      ["-aNEVER"],
+      ["-aauto_approve"],
       ["-a", "auto_approve"],
     ]) {
       expect(() =>
@@ -1130,5 +1133,32 @@ createInterface({ input: process.stdin, crlfDelay: Infinity }).on("line", (line)
         }),
       ).toThrow(AutoApproveForbiddenError);
     }
+
+    // Valid interactive approval flags must still be permitted
+    for (const goodArgs of [["-a", "on-request"], ["-aon-request"]]) {
+      const parsed = parseAcpHarnessManifest({
+        schemaVersion: 1,
+        id: "r3-2-good-flag",
+        displayName: "R3-2 Good Flag",
+        binary: "fake-bin",
+        args: goodArgs,
+      });
+      expect(parsed.args).toEqual(goodArgs);
+    }
+
+    // Whitespace/case-insensitive optionId collision in manifest decide config is rejected
+    expect(() =>
+      parseAcpHarnessManifest({
+        schemaVersion: 1,
+        id: "r3-2-case-collide",
+        displayName: "R3-2 Case Collide",
+        transport: "observe-only",
+        decide: {
+          allowOnceOptionId: "go",
+          allowScopeOptionId: " GO ",
+          denyOptionId: "stop",
+        },
+      }),
+    ).toThrow(/allowOnceOptionId must not collide with allowScopeOptionId/i);
   });
 });
