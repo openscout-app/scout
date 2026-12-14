@@ -19,12 +19,14 @@ import type { BrokerJournalEntry } from "../broker-journal.js";
 import { openRuntimeSqliteDatabase } from "../sqlite-adapter.js";
 import { SpineBlobStore } from "./blobs.js";
 import {
-  auditExplainPlan,
   SPINE_CHANGES_LOG_SQL,
+  SPINE_POINT_MEMBER_SQL,
+  SPINE_POINT_MESSAGE_SQL,
   SpineReaderPool,
-  type SpineExplainRow,
+  type ExplainAuditFinding,
 } from "./reader.js";
 import { applySpineReaderPragmas, SPINE_HEAD_LOG_SQL } from "./schema.js";
+import type { SpineCollection } from "./types.js";
 import {
   applyEntriesToLegacyState,
   createEmptyLegacyReplayState,
@@ -146,6 +148,17 @@ function isSameOrInside(candidate: string, container: string): boolean {
   return rel === "" || (!rel.startsWith("..") && !rel.startsWith("/"));
 }
 
+function sameInode(pathA: string, pathB: string): boolean {
+  if (!existsSync(pathA) || !existsSync(pathB)) return false;
+  try {
+    const a = statSync(pathA);
+    const b = statSync(pathB);
+    return a.dev === b.dev && a.ino === b.ino;
+  } catch {
+    return false;
+  }
+}
+
 function assertNoSourceOutputCollision(
   sourcePath: string | undefined,
   label: string,
@@ -162,11 +175,30 @@ function assertNoSourceOutputCollision(
       `Refusing to replay: ${label} (${sourcePath}) collides with or resides inside --out (${outDir}).`,
     );
   }
-  for (const suffix of ["-wal", "-shm"]) {
-    const sidecar = canonicalPath(`${sourcePath}${suffix}`);
-    if (sidecar === canonSpine || isSameOrInside(sidecar, canonOut)) {
+  const sourceFamily = [sourcePath, `${sourcePath}-wal`, `${sourcePath}-shm`];
+  const outputFamily = [spineDbPath, `${spineDbPath}-wal`, `${spineDbPath}-shm`];
+  for (const src of sourceFamily) {
+    const canonSrc = canonicalPath(src);
+    if (canonSrc === canonSpine || isSameOrInside(canonSrc, canonOut)) {
       throw new Error(
-        `Refusing to replay: ${label}${suffix} collides with or resides inside --out (${outDir}).`,
+        `Refusing to replay: ${src} collides with or resides inside --out (${outDir}).`,
+      );
+    }
+    for (const dst of outputFamily) {
+      if (sameInode(src, dst)) {
+        throw new Error(
+          `Refusing to replay: ${src} shares the same inode (hard link) as output path ${dst}.`,
+        );
+      }
+    }
+  }
+}
+
+function assertFreshSpineOutput(spineDbPath: string): void {
+  for (const candidate of [spineDbPath, `${spineDbPath}-wal`, `${spineDbPath}-shm`]) {
+    if (existsSync(candidate)) {
+      throw new Error(
+        `Refusing to overwrite existing Spine output file (${candidate}); pass a fresh --out directory.`,
       );
     }
   }
@@ -174,10 +206,14 @@ function assertNoSourceOutputCollision(
 
 /**
  * Inspects a legacy SQLite DB by copying it (plus any existing -wal/-shm sidecars) into
- * an isolated private scratch directory first — guaranteeing zero mutation of source DB
- * or sidecar files and clean opening of checkpointed WAL databases without sidecars.
+ * an isolated private scratch directory first — opening the scratch copy read-write so
+ * SQLite can create scratch -shm sidecars for sidecar-free checkpointed WAL DBs while
+ * enforcing PRAGMA query_only = ON and guaranteeing 100% source immutability.
  */
-function inspectLegacyDbIsolatedCopy(legacyDbPath: string, outDir: string): { tableCount: number } {
+function inspectLegacyDbIsolatedCopy(
+  legacyDbPath: string,
+  outDir: string,
+): { tableCount: number; nonEmptyTables: number } {
   const scratchDir = join(outDir, `.legacy-inspect-${process.pid}-${randomBytes(6).toString("hex")}`);
   mkdirSync(scratchDir, { recursive: true });
   const copyDbPath = join(scratchDir, "legacy-copy.sqlite");
@@ -189,13 +225,19 @@ function inspectLegacyDbIsolatedCopy(legacyDbPath: string, outDir: string): { ta
         copyFileSync(srcSidecar, `${copyDbPath}${suffix}`);
       }
     }
-    const db = openRuntimeSqliteDatabase(copyDbPath, { readonly: true });
+    const db = openRuntimeSqliteDatabase(copyDbPath, { create: false });
     try {
       applySpineReaderPragmas(db);
-      const row = db.query<{ count: number }>(
-        "SELECT COUNT(*) AS count FROM sqlite_master WHERE type = 'table'",
-      ).get();
-      return { tableCount: row?.count ?? 0 };
+      const tables = db.query<{ name: string }>(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
+      ).all();
+      let nonEmptyTables = 0;
+      for (const t of tables) {
+        const escaped = t.name.replaceAll('"', '""');
+        const hasRow = db.query<{ one: number }>(`SELECT 1 AS one FROM "${escaped}" LIMIT 1`).get();
+        if (hasRow) nonEmptyTables += 1;
+      }
+      return { tableCount: tables.length, nonEmptyTables };
     } finally {
       db.close?.();
     }
@@ -245,9 +287,10 @@ export async function runSpineReplay(options: SpineReplayOptions): Promise<Spine
   const spineDbPath = join(outDir, "spine.sqlite");
   const blobsDir = join(outDir, "blobs");
 
-  // Enforce strict source/output separation BEFORE creating or opening any writer.
+  // Enforce strict source/output separation & fresh output BEFORE creating or opening any writer.
   assertNoSourceOutputCollision(options.journalPath, "--journal", outDir, spineDbPath);
   assertNoSourceOutputCollision(options.legacyDbPath, "--legacy-db", outDir, spineDbPath);
+  assertFreshSpineOutput(spineDbPath);
 
   mkdirSync(outDir, { recursive: true });
 
@@ -257,9 +300,9 @@ export async function runSpineReplay(options: SpineReplayOptions): Promise<Spine
   const legacyJournalBytes = safeFileSize(options.journalPath);
   const legacyDbBytes = sqliteFamilyBytes(options.legacyDbPath);
 
-  if (options.legacyDbPath) {
-    inspectLegacyDbIsolatedCopy(options.legacyDbPath, outDir);
-  }
+  const legacyDbInspection = options.legacyDbPath
+    ? inspectLegacyDbIsolatedCopy(options.legacyDbPath, outDir)
+    : null;
 
   let journalLinesRead = 0;
   let journalEntriesDecoded = 0;
@@ -331,13 +374,21 @@ export async function runSpineReplay(options: SpineReplayOptions): Promise<Spine
         legacyRecord: { malformedLinesSkipped },
       });
     }
-    if (options.journalPath && legacyJournalBytes > 0 && verification.matched === 0 && totalRetainedHistorical === 0) {
+    const hasNonEmptyLegacySource = (options.journalPath && legacyJournalBytes > 0)
+      || (legacyDbInspection !== null && legacyDbInspection.nonEmptyTables > 0)
+      || (!options.journalPath && options.legacyDbPath !== undefined);
+    if (hasNonEmptyLegacySource && verification.matched === 0 && totalRetainedHistorical === 0) {
       verification.ok = false;
       verification.divergences.push({
-        collection: "journal",
-        id: "empty_verified_replay",
+        collection: options.journalPath ? "journal" : "legacy_db",
+        id: "no_verified_records",
         kind: "missing_in_spine",
-        legacyRecord: { legacyJournalBytes, journalLinesRead, journalEntriesDecoded },
+        legacyRecord: {
+          legacyJournalBytes,
+          journalLinesRead,
+          journalEntriesDecoded,
+          legacyDbNonEmptyTables: legacyDbInspection?.nonEmptyTables ?? 0,
+        },
       });
     }
 
@@ -378,18 +429,69 @@ export async function runSpineReplay(options: SpineReplayOptions): Promise<Spine
       }
     }
 
-    // 4. Complete EQP gate against exact live SQL constants (0 SCAN, 0 USE TEMP B-TREE, 0 AUTOMATIC INDEX).
+    // 4. Complete EQP + VDBE gate across ALL Spine indexed read/write queries.
     const explainChecks: ExplainAuditEntry[] = [];
-    const auditPlan = (name: string, rows: SpineExplainRow[]) => {
-      const finding = auditExplainPlan(rows);
+    const recordAudit = (name: string, finding: ExplainAuditFinding) => {
       explainChecks.push({ name, passed: finding.passed, violations: finding.violations, details: finding.details });
     };
 
-    auditPlan("head", coldReader.explainQueryPlan(SPINE_HEAD_LOG_SQL));
-    auditPlan("conversation.list", coldReader.explainListPlan("conversation", {}, null, 50));
-    auditPlan("message.thread", coldReader.explainListPlan("message", { conversationId: hottestConversationId ?? "conv_none" }, null, 50));
-    auditPlan("changes.catchup", coldReader.explainQueryPlan(SPINE_CHANGES_LOG_SQL, [0, 500]));
-    auditPlan("endpoint.gc.writer", coldReader.explainQueryPlan(SPINE_ENDPOINT_GC_SQL, [now, 500]));
+    recordAudit("head", coldReader.auditQuery(SPINE_HEAD_LOG_SQL));
+    recordAudit("point.message", coldReader.auditQuery(SPINE_POINT_MESSAGE_SQL, ["msg_probe"]));
+    recordAudit("point.member", coldReader.auditQuery(SPINE_POINT_MEMBER_SQL, ["conv_probe", "actor_probe"]));
+    recordAudit("changes.catchup", coldReader.auditQuery(SPINE_CHANGES_LOG_SQL, [0, 500]));
+    recordAudit("endpoint.gc.writer", coldReader.auditQuery(SPINE_ENDPOINT_GC_SQL, [now, 500]));
+
+    const listAudits: Array<[string, SpineCollection, Record<string, unknown>]> = [
+      ["node.list", "node", {}],
+      ["actor.list", "actor", {}],
+      ["actor.by_kind", "actor", { kind: "agent" }],
+      ["actor.by_handle", "actor", { handle: "probe" }],
+      ["actor.by_authority", "actor", { authorityNodeId: "node_probe" }],
+      ["endpoint.list", "endpoint", {}],
+      ["endpoint.by_actor", "endpoint", { actorId: "actor_probe" }],
+      ["endpoint.by_node", "endpoint", { nodeId: "node_probe" }],
+      ["endpoint.by_state", "endpoint", { state: "active" }],
+      ["endpoint.expired", "endpoint", { expiredBefore: now }],
+      ["conversation.list", "conversation", {}],
+      ["conversation.by_kind", "conversation", { kind: "direct" }],
+      ["member.list", "member", {}],
+      ["member.by_conv", "member", { conversationId: hottestConversationId ?? "conv_probe" }],
+      ["member.by_actor", "member", { actorId: "actor_probe" }],
+      ["message.list", "message", {}],
+      ["message.thread", "message", { conversationId: hottestConversationId ?? "conv_probe" }],
+      ["message.by_actor", "message", { actorId: "actor_probe" }],
+      ["invocation.list", "invocation", {}],
+      ["invocation.by_requester", "invocation", { requesterId: "actor_probe" }],
+      ["invocation.by_target", "invocation", { targetActorId: "actor_probe" }],
+      ["invocation.by_parent", "invocation", { parentId: "inv_probe" }],
+      ["invocation.by_conv", "invocation", { conversationId: hottestConversationId ?? "conv_probe" }],
+      ["flight.list", "flight", {}],
+      ["flight.by_invocation", "flight", { invocationId: "inv_probe" }],
+      ["flight.by_state", "flight", { state: "running" }],
+      ["flight.by_target", "flight", { targetActorId: "actor_probe" }],
+      ["flight.by_target_state", "flight", { targetActorId: "actor_probe", state: "running" }],
+      ["delivery.list", "delivery", {}],
+      ["delivery.by_status", "delivery", { status: "queued" }],
+      ["delivery.by_target_status", "delivery", { targetId: "actor_probe", status: "queued" }],
+      ["delivery.by_invocation", "delivery", { invocationId: "inv_probe" }],
+      ["delivery.by_message", "delivery", { messageId: "msg_probe" }],
+      ["decision.list", "decision", {}],
+      ["decision.by_status", "decision", { status: "pending" }],
+      ["decision.by_flight", "decision", { flightId: "flt_probe" }],
+      ["decision.without_op", "decision", { decidedWithoutOperator: true }],
+      ["grant.list", "grant", {}],
+      ["grant.by_subject", "grant", { subjectId: "actor_probe" }],
+      ["grant.by_status", "grant", { status: "active" }],
+      ["grant.by_subject_status", "grant", { subjectId: "actor_probe", status: "active" }],
+      ["grant.by_kind_status", "grant", { kind: "workload", status: "active" }],
+      ["show.list", "show", {}],
+      ["show.by_conv", "show", { conversationId: hottestConversationId ?? "conv_probe" }],
+      ["quota.list", "quota_observation", {}],
+      ["quota.by_provider", "quota_observation", { providerId: "provider_probe" }],
+    ];
+    for (const [label, coll, filter] of listAudits) {
+      recordAudit(label, coldReader.auditListQuery(coll, filter, null, 50));
+    }
 
     const violationsCount = explainChecks.reduce((acc, c) => acc + c.violations.length, 0);
 

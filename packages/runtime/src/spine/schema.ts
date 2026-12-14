@@ -152,8 +152,10 @@ CREATE TABLE IF NOT EXISTS message (
   created_at INTEGER NOT NULL,
   rev INTEGER NOT NULL,
   data_json TEXT NOT NULL,
-  CHECK (body_ref_only = 0 OR (body IS NULL AND body_blob_sha256 IS NOT NULL AND length(body_blob_sha256) = 64 AND body_blob_sha256 NOT GLOB '*[^0-9a-f]*')),
-  CHECK (body_ref_only = 1 OR body_blob_sha256 IS NULL),
+  CHECK (
+    (body_ref_only = 0 AND body IS NOT NULL AND body_blob_sha256 IS NULL)
+    OR (body_ref_only = 1 AND body IS NULL AND body_blob_sha256 IS NOT NULL AND length(body_blob_sha256) = 64 AND body_blob_sha256 NOT GLOB '*[^0-9a-f]*')
+  ),
   PRIMARY KEY (conversation_id, seq)
 ) WITHOUT ROWID;
 CREATE UNIQUE INDEX IF NOT EXISTS idx_message_id ON message(id);

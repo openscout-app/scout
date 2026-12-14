@@ -38,6 +38,7 @@ export type SpineReaderPoolOptions = {
 };
 
 export type SpineExplainRow = { id: number; parent: number; notused: number; detail: string };
+export type SpineVdbeRow = { addr: number; opcode: string; p1?: number; p2?: number; p3?: number; p4?: string; p5?: number };
 
 export type ExplainAuditFinding = {
   passed: boolean;
@@ -46,14 +47,25 @@ export type ExplainAuditFinding = {
 };
 
 /**
- * Audits an EXPLAIN QUERY PLAN result with zero exemptions:
- * rejects bare/indexed SCAN, USE TEMP B-TREE, and AUTOMATIC INDEX.
+ * Audits an EXPLAIN QUERY PLAN result with optional VDBE bytecode verification:
+ * rejects SCAN (allowing exact `SCAN CONSTANT ROW` ONLY when VDBE `EXPLAIN` proves
+ * 0 `OpenRead` opcodes, so spoofed table aliases like `AS "constant row"` fail),
+ * USE TEMP B-TREE, and AUTOMATIC ... INDEX.
  */
-export function auditExplainPlan(rows: readonly SpineExplainRow[]): ExplainAuditFinding {
+export function auditExplainPlan(
+  rows: readonly SpineExplainRow[],
+  vdbeRows?: readonly SpineVdbeRow[],
+): ExplainAuditFinding {
   const details = rows.map((r) => r.detail);
   const violations: string[] = [];
+  const hasOpenRead = vdbeRows ? vdbeRows.some((op) => op.opcode === "OpenRead") : true;
   for (const detail of details) {
-    if (/\bSCAN\b/i.test(detail)) violations.push(`forbidden SCAN: ${detail}`);
+    if (/\bSCAN\b/i.test(detail)) {
+      const isPureConstantRow = /^SCAN CONSTANT ROW$/i.test(detail.trim()) && vdbeRows !== undefined && !hasOpenRead;
+      if (!isPureConstantRow) {
+        violations.push(`forbidden SCAN: ${detail}`);
+      }
+    }
     if (/\bUSE TEMP B-TREE\b/i.test(detail)) violations.push(`forbidden USE TEMP B-TREE: ${detail}`);
     if (/\bAUTOMATIC\b.*\bINDEX\b/i.test(detail)) violations.push(`forbidden AUTOMATIC INDEX: ${detail}`);
   }
@@ -644,9 +656,22 @@ export class SpineReaderPool {
     return this.pickReader().query<SpineExplainRow>(`EXPLAIN QUERY PLAN ${sql}`).all(...params);
   }
 
+  explainVdbe(sql: string, params: readonly (string | number)[] = []): SpineVdbeRow[] {
+    return this.pickReader().query<SpineVdbeRow>(`EXPLAIN ${sql}`).all(...params);
+  }
+
+  auditQuery(sql: string, params: readonly (string | number)[] = []): ExplainAuditFinding {
+    return auditExplainPlan(this.explainQueryPlan(sql, params), this.explainVdbe(sql, params));
+  }
+
   explainListPlan(collection: SpineCollection, filter: Record<string, unknown> = {}, before?: string | null, limit = 50): SpineExplainRow[] {
     const built = buildIndexedListQuery(collection, filter, before, limit + 1);
     return this.explainQueryPlan(built.sql, built.params);
+  }
+
+  auditListQuery(collection: SpineCollection, filter: Record<string, unknown> = {}, before?: string | null, limit = 50): ExplainAuditFinding {
+    const built = buildIndexedListQuery(collection, filter, before, limit + 1);
+    return this.auditQuery(built.sql, built.params);
   }
 
   close(): void {

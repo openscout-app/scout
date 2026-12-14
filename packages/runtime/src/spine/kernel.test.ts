@@ -181,11 +181,13 @@ describe("Spine Hard Kernel — schema, writer, reader & invariants", () => {
         expect(audit.passed).toBe(true);
       }
 
-      // Verify auditExplainPlan rejects ALL 3 forbidden plan categories (no SCAN exemptions).
+      // Verify auditExplainPlan + VDBE rejects spoofed constant-row alias while allowing true 0-OpenRead scalars.
       expect(auditExplainPlan([{ id: 1, parent: 0, notused: 0, detail: "SCAN constant" }]).passed).toBe(false);
       expect(auditExplainPlan([{ id: 1, parent: 0, notused: 0, detail: "SCAN subquery 1" }]).passed).toBe(false);
       expect(auditExplainPlan([{ id: 1, parent: 0, notused: 0, detail: "USE TEMP B-TREE FOR ORDER BY" }]).passed).toBe(false);
       expect(auditExplainPlan([{ id: 1, parent: 0, notused: 0, detail: "SEARCH t USING AUTOMATIC COVERING INDEX (x=?)" }]).passed).toBe(false);
+      expect(kernel.reader.auditQuery("SELECT last_insert_rowid() AS seq").passed).toBe(true);
+      expect(kernel.reader.auditQuery('SELECT id FROM message AS "constant row"').passed).toBe(false);
     } finally {
       kernel.close();
     }
@@ -390,10 +392,10 @@ describe("Spine Hard Kernel — schema, writer, reader & invariants", () => {
       });
       expect(first.replayed).toBe(false);
 
-      // Replay with same (requesterId, operation, requestId) returns original seq & original result.
-      const replayByReceipt = kernel.writer.commit({
+      // Replay with exact same (requesterId, operation, idem) and payload returns original seq & record.
+      const replayExact = kernel.writer.commit({
         op: "message.post",
-        idem: "idem_key_different",
+        idem: "idem_key_1",
         requesterId: "req_actor_1",
         requestId: "req_1",
         record: {
@@ -408,14 +410,39 @@ describe("Spine Hard Kernel — schema, writer, reader & invariants", () => {
           createdAt: 5000,
         },
       });
-      expect(replayByReceipt.replayed).toBe(true);
-      expect(replayByReceipt.seq).toBe(first.seq);
+      expect(replayExact.replayed).toBe(true);
+      expect(replayExact.seq).toBe(first.seq);
 
-      // Replay with different payload under same (requesterId, operation, requestId) -> 409 idempotency_conflict.
+      // Same (requesterId, operation, idem) with a changed requestId MUST return 409 idempotency_conflict (requestId never bypasses idem).
       try {
         kernel.writer.commit({
           op: "message.post",
-          idem: "idem_key_conflict",
+          idem: "idem_key_1",
+          requesterId: "req_actor_1",
+          requestId: "req_different",
+          record: {
+            id: "msg_idem_1",
+            conversationId: "conv_idem",
+            actorId: "req_actor_1",
+            originNodeId: "node_1",
+            class: "agent",
+            body: "hello atomic world",
+            visibility: "private",
+            policy: "best_effort",
+            createdAt: 5000,
+          },
+        });
+        expect.unreachable("same idem with changed requestId should throw 409");
+      } catch (err) {
+        expect((err as SpineError).status).toBe(409);
+        expect((err as SpineError).code).toBe("idempotency_conflict");
+      }
+
+      // Replay with different payload under same (requesterId, operation, idem) -> 409 idempotency_conflict.
+      try {
+        kernel.writer.commit({
+          op: "message.post",
+          idem: "idem_key_1",
           requesterId: "req_actor_1",
           requestId: "req_1",
           record: {
@@ -434,6 +461,21 @@ describe("Spine Hard Kernel — schema, writer, reader & invariants", () => {
       } catch (err) {
         expect((err as SpineError).status).toBe(409);
         expect((err as SpineError).code).toBe("idempotency_conflict");
+      }
+
+      // Optional fields requesterId / requestId / allowExistingId validate types strictly (400 invalid_command, never 500 or truthy coercion).
+      for (const badCmd of [
+        { op: "node.put", idem: "opt_1", requesterId: 42, record: { id: "n", meshId: "m", name: "N", advertiseScope: "local" } },
+        { op: "node.put", idem: "opt_2", requestId: 42, record: { id: "n", meshId: "m", name: "N", advertiseScope: "local" } },
+        { op: "message.post", idem: "opt_3", allowExistingId: "false", record: { id: "m", conversationId: "conv_idem", actorId: "a", originNodeId: "n", class: "agent", body: "x", visibility: "private", policy: "durable", createdAt: 1 } },
+      ]) {
+        try {
+          kernel.writer.commit(badCmd as never);
+          expect.unreachable("invalid optional command field must throw 400");
+        } catch (err) {
+          expect((err as SpineError).status).toBe(400);
+          expect((err as SpineError).code).toBe("invalid_command");
+        }
       }
 
       // Different requesters AND different operations sharing the exact same idem string do NOT collide!
@@ -527,12 +569,35 @@ describe("Spine Hard Kernel — schema, writer, reader & invariants", () => {
       });
       expect(kernel.reader.get("conversation", "conv_a").record?.previewText).toBe("refreshed preview text");
 
-      // SQLite CHECK constraint rejects non-hex 64-char sha256 on body_ref_only = 1.
+      // SQLite CHECK constraint rejects non-hex 64-char sha256 on body_ref_only = 1 AND NULL body on body_ref_only = 0.
       expect(() => {
         kernel.writer.db.query(
           "INSERT INTO message (conversation_id, seq, id, actor_id, origin_node_id, msg_class, body, body_ref_only, body_blob_sha256, body_bytes, visibility, policy, created_at, rev, data_json) VALUES ('conv_a', 999, 'bad_chk', 'a1', 'n1', 'agent', NULL, 1, ?1, 10, 'private', 'durable', 1, 1, '{}')",
         ).run("z".repeat(64));
       }).toThrow();
+      expect(() => {
+        kernel.writer.db.query(
+          "INSERT INTO message (conversation_id, seq, id, actor_id, origin_node_id, msg_class, body, body_ref_only, body_blob_sha256, body_bytes, visibility, policy, created_at, rev, data_json) VALUES ('conv_a', 1000, 'bad_inline_null', 'a1', 'n1', 'agent', NULL, 0, NULL, 0, 'private', 'durable', 1, 1, '{}')",
+        ).run();
+      }).toThrow();
+
+      // Valid stored blob referenced with mismatched bodyRef.bytes -> 400 invalid_command.
+      const storedBlob = kernel.blobs.writeUtf8("exact-blob-content");
+      try {
+        kernel.writer.commit({
+          op: "message.post",
+          idem: "m_bad_blob_size",
+          record: {
+            id: "msg_bad_blob_size", conversationId: "conv_a", actorId: "a1", originNodeId: "node_1",
+            class: "agent", body: null, bodyRef: { refOnly: true, bytes: storedBlob.bytes + 99, sha256: storedBlob.sha256 },
+            visibility: "private", policy: "durable", createdAt: 199,
+          },
+        });
+        expect.unreachable("mismatched bodyRef.bytes must be rejected");
+      } catch (err) {
+        expect((err as SpineError).status).toBe(400);
+        expect((err as SpineError).code).toBe("invalid_command");
+      }
 
       // Missing blob reference (valid 64-hex sha256 that does not exist on disk) -> 400 missing_blob.
       try {

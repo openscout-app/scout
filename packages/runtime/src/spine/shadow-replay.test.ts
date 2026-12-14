@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { BrokerJournalEntry } from "../broker-journal.js";
@@ -327,15 +327,19 @@ describe("Spine Shadow Mirror & Real-History Replay CLI", () => {
     ];
     writeFileSync(journalPath, lines.join(""), "utf8");
 
-    // Create a WAL-mode legacy SQLite DB, checkpoint it cleanly, and verify bit-for-bit source immutability.
+    // Create a checkpointed WAL-mode legacy SQLite DB with NO -wal/-shm sidecars on disk and verify
+    // replay inspects it cleanly without SQLITE_CANTOPEN and leaves source bit-for-bit untouched.
     const legacyDb = openRuntimeSqliteDatabase(legacyDbPath, { create: true });
-    legacyDb.exec("PRAGMA journal_mode = WAL; CREATE TABLE legacy_meta (id INTEGER PRIMARY KEY); INSERT INTO legacy_meta VALUES (1);");
+    legacyDb.exec("PRAGMA journal_mode = WAL; CREATE TABLE legacy_meta (id INTEGER PRIMARY KEY); INSERT INTO legacy_meta VALUES (1); PRAGMA wal_checkpoint(TRUNCATE);");
     legacyDb.close?.();
+    for (const suffix of ["-wal", "-shm"]) {
+      if (existsSync(`${legacyDbPath}${suffix}`)) unlinkSync(`${legacyDbPath}${suffix}`);
+    }
+    expect(existsSync(`${legacyDbPath}-wal`)).toBe(false);
+    expect(existsSync(`${legacyDbPath}-shm`)).toBe(false);
     const shaFile = (p: string) => createHash("sha256").update(readFileSync(p)).digest("hex");
     const beforeStat = statSync(legacyDbPath);
     const beforeHash = shaFile(legacyDbPath);
-    const hadWalBefore = existsSync(`${legacyDbPath}-wal`);
-    const hadShmBefore = existsSync(`${legacyDbPath}-shm`);
 
     const scorecard = await runSpineReplay({
       journalPath,
@@ -350,14 +354,15 @@ describe("Spine Shadow Mirror & Real-History Replay CLI", () => {
     expect(afterStat.size).toBe(beforeStat.size);
     expect(afterStat.mtimeMs).toBe(beforeStat.mtimeMs);
     expect(shaFile(legacyDbPath)).toBe(beforeHash);
-    expect(existsSync(`${legacyDbPath}-wal`)).toBe(hadWalBefore);
-    expect(existsSync(`${legacyDbPath}-shm`)).toBe(hadShmBefore);
+    expect(existsSync(`${legacyDbPath}-wal`)).toBe(false);
+    expect(existsSync(`${legacyDbPath}-shm`)).toBe(false);
 
     expect(scorecard.verification.ok).toBe(true);
     expect(scorecard.verification.divergences).toEqual([]);
     expect(scorecard.verification.counts.messages!.retainedHistorical).toBe(1);
     expect(scorecard.explainAudit.passed).toBe(true);
     expect(scorecard.explainAudit.violationsCount).toBe(0);
+    expect(scorecard.explainAudit.checks.length).toBeGreaterThanOrEqual(50);
     expect(scorecard.endpointGcDryRun.totalEndpoints).toBe(2);
     expect(scorecard.endpointGcDryRun.expiredLeases).toBe(1);
     expect(scorecard.diskBytes.spineBlobsBytes).toBeGreaterThan(SPINE_INLINE_BODY_LIMIT_BYTES);
@@ -383,6 +388,17 @@ describe("Spine Shadow Mirror & Real-History Replay CLI", () => {
     await expect(runSpineReplay({ legacyDbPath, outDir: dir })).rejects.toThrow(/collides|resides inside/i);
     await expect(runSpineReplay({ journalPath, outDir: dir })).rejects.toThrow(/collides|resides inside/i);
 
+    // 1b. Hard-linked legacy DB at outDir/spine.sqlite AND existing outDir/spine.sqlite are refused!
+    const hardlinkOut = join(dir, "out-hardlink");
+    mkdirSync(hardlinkOut, { recursive: true });
+    linkSync(legacyDbPath, join(hardlinkOut, "spine.sqlite"));
+    await expect(runSpineReplay({ legacyDbPath, outDir: hardlinkOut })).rejects.toThrow(/hard link|overwrite/i);
+
+    const existingOut = join(dir, "out-existing");
+    mkdirSync(existingOut, { recursive: true });
+    writeFileSync(join(existingOut, "spine.sqlite"), "preexisting", "utf8");
+    await expect(runSpineReplay({ journalPath, outDir: existingOut })).rejects.toThrow(/overwrite existing/i);
+
     // 2. Malformed journal line forces verification.ok === false.
     const badCard = await runSpineReplay({
       journalPath,
@@ -402,5 +418,19 @@ describe("Spine Shadow Mirror & Real-History Replay CLI", () => {
     });
     expect(emptyCard.verification.matched).toBe(0);
     expect(emptyCard.verification.ok).toBe(false);
+
+    // 4. Legacy DB-only replay (no journal) fails verification rather than returning vacuous ok=true, matched=0.
+    const populatedLegacyDb = join(dir, "populated-legacy.sqlite");
+    const popDb = openRuntimeSqliteDatabase(populatedLegacyDb, { create: true });
+    popDb.exec("CREATE TABLE legacy_rows (id INTEGER PRIMARY KEY); INSERT INTO legacy_rows VALUES (1);");
+    popDb.close?.();
+    const dbOnlyCard = await runSpineReplay({
+      legacyDbPath: populatedLegacyDb,
+      outDir: join(dir, "out-db-only"),
+      benchmarkIterations: 5,
+    });
+    expect(dbOnlyCard.verification.matched).toBe(0);
+    expect(dbOnlyCard.verification.ok).toBe(false);
+    expect(dbOnlyCard.verification.divergences.some((d) => d.id === "no_verified_records")).toBe(true);
   });
 });

@@ -7,6 +7,7 @@ import {
   openSync,
   readFileSync,
   renameSync,
+  statSync,
   unlinkSync,
   writeSync,
 } from "node:fs";
@@ -105,12 +106,25 @@ export class SpineBlobStore {
   }
 
   has(sha256: string): boolean {
+    return this.sizeBytes(sha256) !== null;
+  }
+
+  sizeBytes(sha256: string): number | null {
     if (!SHA256_HEX_RE.test(sha256)) {
-      return false;
+      return null;
     }
     if (this.memoryFallback) {
-      return this.memoryFallback.has(sha256);
+      const value = this.memoryFallback.get(sha256);
+      return value === undefined ? null : Buffer.byteLength(value, "utf8");
     }
-    return existsSync(join(this.blobsDir!, sha256));
+    const targetPath = join(this.blobsDir!, sha256);
+    if (!existsSync(targetPath)) {
+      return null;
+    }
+    try {
+      return statSync(targetPath).size;
+    } catch {
+      return null;
+    }
   }
 }

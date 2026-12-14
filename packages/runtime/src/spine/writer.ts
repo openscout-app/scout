@@ -100,7 +100,8 @@ function canonicalPayloadJson(value: unknown): string {
 }
 
 function computeCommandPayloadHash(cmd: SpineCommand): string {
-  const { idem: _i, requesterId: _r, requestId: _q, ts: _t, ...semantic } = cmd as Record<string, unknown>;
+  // Keep requestId inside the semantic hash so changing requestId on the same (requesterId, op, idem) triggers 409 conflict.
+  const { idem: _i, requesterId: _r, ts: _t, ...semantic } = cmd as Record<string, unknown>;
   return createHash("sha256").update(canonicalPayloadJson(semantic), "utf8").digest("hex");
 }
 
@@ -137,6 +138,18 @@ function validateCommand(cmd: unknown): asserts cmd is SpineCommand {
     throw new SpineError(400, "invalid_command", `Unsupported command op "${String(op)}".`);
   }
   assertNonEmptyString(cmd.idem, "idem");
+  if (cmd.requesterId !== undefined) {
+    assertNonEmptyString(cmd.requesterId, "requesterId");
+  }
+  if (cmd.requestId !== undefined) {
+    assertNonEmptyString(cmd.requestId, "requestId");
+  }
+  if (cmd.ts !== undefined) {
+    assertFiniteNumber(cmd.ts, "ts");
+  }
+  if ("allowExistingId" in cmd && cmd.allowExistingId !== undefined && typeof cmd.allowExistingId !== "boolean") {
+    throw new SpineError(400, "invalid_command", "allowExistingId must be a boolean.");
+  }
 
   const requireRecord = (): Record<string, unknown> => {
     if (!isPlainObject(cmd.record)) {
@@ -460,16 +473,25 @@ export class SpineWriter {
   private prepareMessageOutsideTx(record: SpineMessageRecord): PrePreparedMessage {
     if (record.body === null && record.bodyRef) {
       const sha = record.bodyRef.sha256!;
-      if (!this.blobs.has(sha)) {
+      const actualBytes = this.blobs.sizeBytes(sha);
+      if (actualBytes === null) {
         throw new SpineError(400, "missing_blob", `Referenced blob ${sha} does not exist in blob store.`, { sha256: sha });
+      }
+      if (actualBytes !== record.bodyRef.bytes) {
+        throw new SpineError(
+          400,
+          "invalid_command",
+          `bodyRef.bytes (${record.bodyRef.bytes}) does not match stored blob size (${actualBytes}).`,
+          { sha256: sha, expectedBytes: actualBytes, suppliedBytes: record.bodyRef.bytes },
+        );
       }
       const existingContent = this.blobs.readUtf8(sha) ?? "";
       return {
         bodyInline: null,
         bodyBlobSha256: sha,
-        bodyBytes: record.bodyRef.bytes,
+        bodyBytes: actualBytes,
         previewText: makePreview(existingContent),
-        storedRecord: { ...record, body: null, bodyRef: { refOnly: true, bytes: record.bodyRef.bytes, sha256: sha }, bodyBytes: record.bodyRef.bytes },
+        storedRecord: { ...record, body: null, bodyRef: { refOnly: true, bytes: actualBytes, sha256: sha }, bodyBytes: actualBytes },
         createdBlobSha256: null,
       };
     }
@@ -500,24 +522,24 @@ export class SpineWriter {
   }
 
   private applyCommandInTx(cmd: SpineCommand, preparedMessage?: PrePreparedMessage): SpineCommitResult {
-    const requesterId = cmd.requesterId?.trim() || "_idem";
-    const requestId = cmd.requestId?.trim() || cmd.idem;
+    const requesterId = cmd.requesterId ? cmd.requesterId.trim() : "_idem";
+    const idemKey = cmd.idem.trim();
     const now = cmd.ts ?? Date.now();
     const payloadHash = computeCommandPayloadHash(cmd);
-    const scopedIdem = `${requesterId}\u0000${cmd.op}\u0000${requestId}`;
+    const scopedIdem = `${requesterId}\u0000${cmd.op}\u0000${idemKey}`;
 
-    // Scoped idempotency lookup by (requester_id, operation, request_id).
+    // Strict scoped idempotency lookup by (requester_id, operation, idem).
     const receipt = this.db.query<ReceiptRow>(
       "SELECT payload_hash, seq, coll, record_id, rev, result_json FROM request_receipt WHERE requester_id = ?1 AND operation = ?2 AND request_id = ?3",
-    ).get(requesterId, cmd.op, requestId);
+    ).get(requesterId, cmd.op, idemKey);
 
     if (receipt) {
       if (receipt.payload_hash !== payloadHash) {
         throw new SpineError(
           409,
           "idempotency_conflict",
-          `Idempotency key "${requestId}" was already committed for (${requesterId}, ${cmd.op}) with a different payload.`,
-          { requesterId, operation: cmd.op, requestId, seq: receipt.seq },
+          `Idempotency key "${idemKey}" was already committed for (${requesterId}, ${cmd.op}) with a different payload.`,
+          { requesterId, operation: cmd.op, idem: idemKey, seq: receipt.seq },
         );
       }
       return {
@@ -574,7 +596,7 @@ export class SpineWriter {
 
     this.db.query(
       "INSERT INTO request_receipt (requester_id, operation, request_id, payload_hash, seq, coll, record_id, rev, result_json, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-    ).run(requesterId, cmd.op, requestId, payloadHash, seq, coll, id, nextRev, resultJson, now);
+    ).run(requesterId, cmd.op, idemKey, payloadHash, seq, coll, id, nextRev, resultJson, now);
 
     return { seq, storeId: this.storeId, storeEpoch: this.storeEpoch, replayed: false, coll, id, rev: nextRev, record: committedRecord };
   }
