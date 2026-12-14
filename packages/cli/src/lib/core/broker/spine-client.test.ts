@@ -5357,4 +5357,411 @@ describe("Wave 2c CLI & MCP Spine cutover", () => {
       }
     }
   });
+
+  test("R15-B1 regression: multi-page snapshot exhaustion schedules backoff re-reconciliation in bootstrap and SSE (never parks SSE forever)", async () => {
+    isolateOpenScoutEnv();
+
+    for (const mode of ["primary", "shadow"] as const) {
+      const prefix = mode === "primary" ? "/v1" : "/spine/v1";
+
+      for (const useStream of [true, false]) {
+        // Repro A (early): commit DONE2 on attempt 1 + 4 unrelated writes on attempts 2..5, then stop -> resolves DONE2!
+        {
+          const nodeId = `node_r15b1_a_${mode}_${useStream ? "sse" : "poll"}`;
+          let page2Calls = 0;
+          const live = startLiveSpineServer({
+            nodeId,
+            mountMode: mode,
+            extraHandler: (_req, url) => {
+              if (
+                url.pathname === `${prefix}/flight`
+                && url.searchParams.get("invocationId") === "inv-task"
+                && url.searchParams.has("before")
+              ) {
+                page2Calls += 1;
+                if (page2Calls === 1) {
+                  live.kernel.writer.commit({
+                    op: "flight.put",
+                    idem: `r15b1:a:${mode}:${useStream}:home_done2`,
+                    record: {
+                      id: "flight-zz-home",
+                      invocationId: "inv-task",
+                      generation: 2,
+                      requesterId: "operator",
+                      targetActorId: "agent-home",
+                      targetAgentId: "agent-home",
+                      state: "completed",
+                      output: "DONE2",
+                      completedAt: 1_710_000_000_900,
+                    },
+                  });
+                } else if (page2Calls <= 5) {
+                  live.kernel.writer.commit({
+                    op: "flight.put",
+                    idem: `r15b1:a:${mode}:${useStream}:noise:${page2Calls}`,
+                    record: {
+                      id: `flight-noise-${page2Calls}`,
+                      invocationId: `inv-noise-${page2Calls}`,
+                      generation: 1,
+                      requesterId: "operator",
+                      targetActorId: "agent-noise",
+                      targetAgentId: "agent-noise",
+                      state: "running",
+                      startedAt: 1_710_000_001_000 + page2Calls,
+                    },
+                  });
+                }
+              }
+              return null;
+            },
+          });
+
+          const batch: Array<Parameters<typeof live.kernel.writer.commit>[0]> = [];
+          for (let i = 1; i <= 22; i += 1) {
+            batch.push({
+              op: "flight.put",
+              idem: `r15b1:a:${mode}:${useStream}:pad:${i}`,
+              record: {
+                id: `flight-aa-${String(i).padStart(2, "0")}`,
+                invocationId: "inv-task",
+                generation: 1,
+                requesterId: "operator",
+                targetActorId: "agent-pad",
+                targetAgentId: "agent-pad",
+                state: "running",
+                startedAt: 1_710_000_000_000 + i,
+              },
+            });
+          }
+          batch.push({
+            op: "flight.put",
+            idem: `r15b1:a:${mode}:${useStream}:home_run`,
+            record: {
+              id: "flight-zz-home",
+              invocationId: "inv-task",
+              generation: 1,
+              requesterId: "operator",
+              targetActorId: "agent-home",
+              targetAgentId: "agent-home",
+              state: "running",
+              startedAt: 1_710_000_000_500,
+            },
+          });
+          live.kernel.writer.commitBatch(batch);
+
+          process.env.OPENSCOUT_SPINE_MODE = mode;
+          live.seenPaths.length = 0;
+
+          const result = await waitForScoutFlight(live.baseUrl, "flight-zz-home", {
+            useStream,
+            timeoutSeconds: 2,
+            pollIntervalMs: 20,
+          });
+
+          expect(page2Calls).toBeGreaterThanOrEqual(6);
+          expect(result.id).toBe("flight-zz-home");
+          expect(result.state).toBe("completed");
+          expect(result.output).toBe("DONE2");
+          expect(live.seenPaths.some((p) => p.includes("/v1/snapshot"))).toBe(false);
+        }
+
+        // Repro B (idle): already-terminal DONE1 + 5 unrelated writes on attempts 1..5, then stop -> resolves DONE1!
+        {
+          const nodeId = `node_r15b1_b_${mode}_${useStream ? "sse" : "poll"}`;
+          let page2Calls = 0;
+          const live = startLiveSpineServer({
+            nodeId,
+            mountMode: mode,
+            extraHandler: (_req, url) => {
+              if (
+                url.pathname === `${prefix}/flight`
+                && url.searchParams.get("invocationId") === "inv-task"
+                && url.searchParams.has("before")
+              ) {
+                page2Calls += 1;
+                if (page2Calls <= 5) {
+                  live.kernel.writer.commit({
+                    op: "flight.put",
+                    idem: `r15b1:b:${mode}:${useStream}:noise:${page2Calls}`,
+                    record: {
+                      id: `flight-noise-${page2Calls}`,
+                      invocationId: `inv-noise-${page2Calls}`,
+                      generation: 1,
+                      requesterId: "operator",
+                      targetActorId: "agent-noise",
+                      targetAgentId: "agent-noise",
+                      state: "running",
+                      startedAt: 1_710_000_001_000 + page2Calls,
+                    },
+                  });
+                }
+              }
+              return null;
+            },
+          });
+
+          const batch: Array<Parameters<typeof live.kernel.writer.commit>[0]> = [];
+          for (let i = 1; i <= 22; i += 1) {
+            batch.push({
+              op: "flight.put",
+              idem: `r15b1:b:${mode}:${useStream}:pad:${i}`,
+              record: {
+                id: `flight-aa-${String(i).padStart(2, "0")}`,
+                invocationId: "inv-task",
+                generation: 1,
+                requesterId: "operator",
+                targetActorId: "agent-pad",
+                targetAgentId: "agent-pad",
+                state: "running",
+                startedAt: 1_710_000_000_000 + i,
+              },
+            });
+          }
+          batch.push({
+            op: "flight.put",
+            idem: `r15b1:b:${mode}:${useStream}:home_done1`,
+            record: {
+              id: "flight-zz-home",
+              invocationId: "inv-task",
+              generation: 1,
+              requesterId: "operator",
+              targetActorId: "agent-home",
+              targetAgentId: "agent-home",
+              state: "completed",
+              output: "DONE1",
+              completedAt: 1_710_000_000_500,
+            },
+          });
+          live.kernel.writer.commitBatch(batch);
+
+          process.env.OPENSCOUT_SPINE_MODE = mode;
+          live.seenPaths.length = 0;
+
+          const result = await waitForScoutFlight(live.baseUrl, "flight-zz-home", {
+            useStream,
+            timeoutSeconds: 2,
+            pollIntervalMs: 20,
+          });
+
+          expect(page2Calls).toBeGreaterThanOrEqual(6);
+          expect(result.id).toBe("flight-zz-home");
+          expect(result.state).toBe("completed");
+          expect(result.output).toBe("DONE1");
+          expect(live.seenPaths.some((p) => p.includes("/changes/stream") || p.includes("/v1/snapshot"))).toBe(false);
+        }
+      }
+
+      // Repro C (SSE exhaustion): bootstrap succeeds -> SSE receives DONE1 -> 5 unrelated writes exhaust SSE reconciliation -> backoff re-reconciliation resolves DONE1!
+      {
+        const nodeId = `node_r15b1_c_${mode}`;
+        let sseEntered = false;
+        let ssePage2Calls = 0;
+        const timers: ReturnType<typeof setTimeout>[] = [];
+        const live = startLiveSpineServer({
+          nodeId,
+          mountMode: mode,
+          extraHandler: (_req, url) => {
+            if (url.pathname === `${prefix}/changes/stream`) {
+              sseEntered = true;
+            }
+            if (
+              sseEntered
+              && url.pathname === `${prefix}/flight`
+              && url.searchParams.get("invocationId") === "inv-task"
+              && url.searchParams.has("before")
+            ) {
+              ssePage2Calls += 1;
+              if (ssePage2Calls <= 5) {
+                live.kernel.writer.commit({
+                  op: "flight.put",
+                  idem: `r15b1:c:${mode}:noise:${ssePage2Calls}`,
+                  record: {
+                    id: `flight-noise-${ssePage2Calls}`,
+                    invocationId: `inv-noise-${ssePage2Calls}`,
+                    generation: 1,
+                    requesterId: "operator",
+                    targetActorId: "agent-noise",
+                    targetAgentId: "agent-noise",
+                    state: "running",
+                    startedAt: 1_710_000_002_000 + ssePage2Calls,
+                  },
+                });
+              }
+            }
+            return null;
+          },
+        });
+
+        const batch: Array<Parameters<typeof live.kernel.writer.commit>[0]> = [];
+        for (let i = 1; i <= 22; i += 1) {
+          batch.push({
+            op: "flight.put",
+            idem: `r15b1:c:${mode}:pad:${i}`,
+            record: {
+              id: `flight-aa-${String(i).padStart(2, "0")}`,
+              invocationId: "inv-task",
+              generation: 1,
+              requesterId: "operator",
+              targetActorId: "agent-pad",
+              targetAgentId: "agent-pad",
+              state: "running",
+              startedAt: 1_710_000_000_000 + i,
+            },
+          });
+        }
+        batch.push({
+          op: "flight.put",
+          idem: `r15b1:c:${mode}:home_run`,
+          record: {
+            id: "flight-zz-home",
+            invocationId: "inv-task",
+            generation: 1,
+            requesterId: "operator",
+            targetActorId: "agent-home",
+            targetAgentId: "agent-home",
+            state: "running",
+            startedAt: 1_710_000_000_500,
+          },
+        });
+        live.kernel.writer.commitBatch(batch);
+
+        process.env.OPENSCOUT_SPINE_MODE = mode;
+        live.seenPaths.length = 0;
+
+        const waitPromise = waitForScoutFlight(live.baseUrl, "flight-zz-home", {
+          useStream: true,
+          timeoutSeconds: 2,
+          pollIntervalMs: 20,
+        });
+
+        timers.push(setTimeout(() => {
+          live.kernel.writer.commit({
+            op: "flight.put",
+            idem: `r15b1:c:${mode}:home_done1`,
+            record: {
+              id: "flight-zz-home",
+              invocationId: "inv-task",
+              generation: 1,
+              requesterId: "operator",
+              targetActorId: "agent-home",
+              targetAgentId: "agent-home",
+              state: "completed",
+              output: "DONE1",
+              completedAt: 1_710_000_000_900,
+            },
+          });
+        }, 30));
+
+        let result;
+        try {
+          result = await waitPromise;
+        } finally {
+          for (const t of timers) clearTimeout(t);
+        }
+
+        expect(sseEntered).toBe(true);
+        expect(ssePage2Calls).toBeGreaterThanOrEqual(6);
+        expect(result.id).toBe("flight-zz-home");
+        expect(result.state).toBe("completed");
+        expect(result.output).toBe("DONE1");
+        expect(live.seenPaths.some((p) => p.includes("/v1/snapshot"))).toBe(false);
+      }
+    }
+  });
+
+  test("R15-B2 regression: generation-aware same-ID acceptance adopts gen-2 completion replacing gen-1 superseded GET", async () => {
+    isolateOpenScoutEnv();
+
+    for (const mode of ["primary", "shadow"] as const) {
+      for (const useStream of [true, false]) {
+        const prefix = mode === "primary" ? "/v1" : "/spine/v1";
+        const nodeId = `node_r15b2_${mode}_${useStream ? "sse" : "poll"}`;
+        let upgradedBeforeList = false;
+
+        const live = startLiveSpineServer({
+          nodeId,
+          mountMode: mode,
+          extraHandler: (_req, url) => {
+            if (
+              !upgradedBeforeList
+              && url.pathname === `${prefix}/flight`
+              && url.searchParams.get("invocationId") === "inv-task"
+            ) {
+              upgradedBeforeList = true;
+              // Replace gen-1 superseded flight-local with gen-2 completed DONE2 (no supersession metadata)!
+              live.kernel.writer.commit({
+                op: "flight.put",
+                idem: `r15b2:${mode}:${useStream}:g2done`,
+                record: {
+                  id: "flight-local",
+                  invocationId: "inv-task",
+                  generation: 2,
+                  requesterId: "operator",
+                  targetActorId: "agent-local",
+                  targetAgentId: "agent-local",
+                  state: "completed",
+                  output: "DONE2",
+                  completedAt: 1_710_000_000_300,
+                },
+              });
+            }
+            return null;
+          },
+        });
+
+        live.kernel.writer.commitBatch([
+          {
+            op: "flight.put",
+            idem: `r15b2:${mode}:${useStream}:old`,
+            record: {
+              id: "flight-old",
+              invocationId: "inv-task",
+              generation: 1,
+              requesterId: "operator",
+              targetActorId: "agent-old",
+              targetAgentId: "agent-old",
+              state: "completed",
+              output: "STALE",
+              completedAt: 1_710_000_000_100,
+            },
+          },
+          {
+            op: "flight.put",
+            idem: `r15b2:${mode}:${useStream}:local_g1sup`,
+            record: {
+              id: "flight-local",
+              invocationId: "inv-task",
+              generation: 1,
+              requesterId: "operator",
+              targetActorId: "agent-local",
+              targetAgentId: "agent-local",
+              state: "running",
+              startedAt: 1_710_000_000_150,
+              metadata: {
+                supersededByFlightId: "flight-old",
+              },
+            },
+          },
+        ]);
+
+        process.env.OPENSCOUT_SPINE_MODE = mode;
+        live.seenPaths.length = 0;
+
+        const updates: string[] = [];
+        const result = await waitForScoutFlight(live.baseUrl, "flight-local", {
+          useStream,
+          timeoutSeconds: 2,
+          pollIntervalMs: 20,
+          onUpdate: (f) => updates.push(`${f.id}:${f.output ?? ""}`),
+        });
+
+        expect(upgradedBeforeList).toBe(true);
+        expect(result.id).toBe("flight-local");
+        expect(result.state).toBe("completed");
+        expect(result.output).toBe("DONE2");
+        expect(updates.some((u) => u.includes("STALE"))).toBe(false);
+        expect(live.seenPaths.some((p) => p.includes("/v1/snapshot"))).toBe(false);
+      }
+    }
+  });
 });

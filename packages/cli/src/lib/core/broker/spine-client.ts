@@ -1229,6 +1229,16 @@ export async function waitForSpineFlight(
   let lastState = "";
   let lastSummary = "";
   let consecutiveResyncs = 0;
+  let consecutiveSnapshotExhaustions = 0;
+  const SNAPSHOT_EXHAUSTION_BACKOFF_MS = [25, 50, 100, 250] as const;
+
+  const sleepSnapshotExhaustionBackoff = async (): Promise<void> => {
+    const delayMs = SNAPSHOT_EXHAUSTION_BACKOFF_MS[
+      Math.min(consecutiveSnapshotExhaustions, SNAPSHOT_EXHAUSTION_BACKOFF_MS.length - 1)
+    ]!;
+    consecutiveSnapshotExhaustions += 1;
+    await sleepWithDeadline(delayMs, options.signal, deadline, makeTimeoutError);
+  };
 
   const makeTimeoutError = (): ScoutFlightWaitError<ScoutFlightRecord> => {
     const reportedFlightId = lastFlight?.id || currentFlightId || flightId;
@@ -1519,9 +1529,11 @@ export async function waitForSpineFlight(
     flight: ScoutFlightRecord | null;
     generation: number;
     sawSuperseded: boolean;
+    snapshotExhausted: boolean;
     meta: { seq: number | null; store: string | null };
   }> => {
     let allRawItems: unknown[] = [];
+    let initialMeta: { seq: number | null; store: string | null } | null = null;
     let snapshotMeta: { seq: number | null; store: string | null } = { seq: null, store: null };
     let snapshotConsistent = false;
 
@@ -1540,6 +1552,9 @@ export async function waitForSpineFlight(
           { signal },
         );
         spineObserved = true;
+        if (initialMeta === null) {
+          initialMeta = page.meta;
+        }
         if (firstMeta === null) {
           firstMeta = page.meta;
         } else if (
@@ -1570,30 +1585,30 @@ export async function waitForSpineFlight(
       }
 
       if (drifted) {
-        snapshotMeta = firstMeta ?? { seq: null, store: null };
         continue;
       }
       if (!exhausted) {
         throw new SpineTransportError(
           `Spine list("flight", { invocationId: "${invId}" }) exceeded ${MAX_INVOCATION_FLIGHT_PAGES} pages`,
-          { meta: firstMeta ?? { seq: null, store: null }, retryable: false },
+          { meta: firstMeta ?? initialMeta ?? { seq: null, store: null }, retryable: false },
         );
       }
       allRawItems = pageItems;
-      snapshotMeta = firstMeta ?? { seq: null, store: null };
+      snapshotMeta = firstMeta ?? initialMeta ?? { seq: null, store: null };
       snapshotConsistent = true;
       break;
     }
 
     if (!snapshotConsistent) {
       // Bounded snapshot retries exhausted under continuous concurrent writes:
-      // do NOT settle a torn read and return the earlier `firstMeta` cursor so
-      // SSE/polling resumes without skipping intervening commits.
+      // do NOT settle a torn read, preserve attempt-1 `initialMeta`, and signal
+      // the caller to schedule deadline-aware backoff re-reconciliation.
       return {
         flight: null,
         generation: Math.max(observedGenerationFloor, trackedGeneration),
         sawSuperseded: true,
-        meta: snapshotMeta,
+        snapshotExhausted: true,
+        meta: initialMeta ?? { seq: null, store: null },
       };
     }
 
@@ -1738,6 +1753,7 @@ export async function waitForSpineFlight(
           flight: candidates[0]!.flight,
           generation: candidates[0]!.generation,
           sawSuperseded,
+          snapshotExhausted: false,
           meta: snapshotMeta,
         };
       }
@@ -1746,6 +1762,7 @@ export async function waitForSpineFlight(
       flight: null,
       generation: currentFloor,
       sawSuperseded,
+      snapshotExhausted: false,
       meta: snapshotMeta,
     };
   };
@@ -1755,7 +1772,12 @@ export async function waitForSpineFlight(
     candidateGeneration: number,
     signal: AbortSignal,
     alreadyFromList = false,
-  ): Promise<{ flight: ScoutFlightRecord | null; generation: number; meta?: { seq: number | null; store: string | null } }> => {
+  ): Promise<{
+    flight: ScoutFlightRecord | null;
+    generation: number;
+    snapshotExhausted?: boolean;
+    meta?: { seq: number | null; store: string | null };
+  }> => {
     const invId = trackedInvocationId || candidate.invocationId;
     const belowFloor =
       (hasObservedGeneration && candidateGeneration < observedGenerationFloor)
@@ -1782,7 +1804,7 @@ export async function waitForSpineFlight(
       const currentFloor = Math.max(observedGenerationFloor, trackedGeneration);
       if (
         listed.flight
-        && listed.flight.id !== candidate.id
+        && (listed.flight.id !== candidate.id || listed.generation > candidateGeneration)
         && listed.flight.invocationId === invId
         && !isFlightSupersededAt(listed.flight.id, listed.generation)
         && listed.generation >= currentFloor
@@ -1790,7 +1812,12 @@ export async function waitForSpineFlight(
       ) {
         return { flight: listed.flight, generation: listed.generation, meta: listed.meta };
       }
-      return { flight: null, generation: currentFloor, meta: listed.meta };
+      return {
+        flight: null,
+        generation: currentFloor,
+        snapshotExhausted: listed.snapshotExhausted,
+        meta: listed.meta,
+      };
     }
 
     if (!canAdoptReplacementFlight(candidate, candidateGeneration)) {
@@ -1806,7 +1833,12 @@ export async function waitForSpineFlight(
         ) {
           return { flight: listed.flight, generation: listed.generation, meta: listed.meta };
         }
-        return { flight: null, generation: currentFloor, meta: listed.meta };
+        return {
+          flight: null,
+          generation: currentFloor,
+          snapshotExhausted: listed.snapshotExhausted,
+          meta: listed.meta,
+        };
       }
       return { flight: null, generation: Math.max(observedGenerationFloor, trackedGeneration) };
     }
@@ -1837,7 +1869,12 @@ export async function waitForSpineFlight(
     ) {
       return { flight: listed.flight, generation: listed.generation, meta: listed.meta };
     }
-    return { flight: null, generation: currentFloor, meta: listed.meta };
+    return {
+      flight: null,
+      generation: currentFloor,
+      snapshotExhausted: listed.snapshotExhausted,
+      meta: listed.meta,
+    };
   };
 
   const explicitPollIntervalMs =
@@ -1859,6 +1896,7 @@ export async function waitForSpineFlight(
     let fetchedFlight: ScoutFlightRecord | null = null;
     let fetchedGeneration = 0;
     let fetchedFromList = false;
+    let stepSnapshotExhausted = false;
     let pointMeta: { seq: number | null; store: string | null } = { seq: null, store: null };
 
     try {
@@ -1869,8 +1907,9 @@ export async function waitForSpineFlight(
         fetchedFlight = listed.flight;
         fetchedGeneration = listed.generation;
         fetchedFromList = true;
+        stepSnapshotExhausted = listed.snapshotExhausted;
         pointMeta = listed.meta;
-        if (!fetchedFlight && !listed.sawSuperseded) {
+        if (!fetchedFlight && !listed.sawSuperseded && !listed.snapshotExhausted) {
           throw makeUnavailableError();
         }
       } else {
@@ -1920,11 +1959,12 @@ export async function waitForSpineFlight(
             findLatestInvocationFlight(trackedInvocationId!, signal),
           );
           fetchedFromList = true;
+          stepSnapshotExhausted = listed.snapshotExhausted;
           pointMeta = listed.meta;
           if (listed.flight && canAdoptReplacementFlight(listed.flight, listed.generation)) {
             fetchedFlight = listed.flight;
             fetchedGeneration = listed.generation;
-          } else if (!listed.sawSuperseded) {
+          } else if (!listed.sawSuperseded && !listed.snapshotExhausted) {
             throw makeUnavailableError();
           }
         } else {
@@ -1946,10 +1986,18 @@ export async function waitForSpineFlight(
       ? await runWithBudget((signal) =>
         reconcileInvocationFlight(fetchedFlight!, fetchedGeneration, signal, fetchedFromList),
       )
-      : { flight: null, generation: 0 };
+      : { flight: null, generation: 0, snapshotExhausted: stepSnapshotExhausted };
+    if (reconciled.snapshotExhausted) {
+      stepSnapshotExhausted = true;
+    }
     if (reconciled.meta && reconciled.meta.seq !== null) {
       pointMeta = reconciled.meta;
     }
+    if (stepSnapshotExhausted) {
+      await sleepSnapshotExhaustionBackoff();
+      continue;
+    }
+    consecutiveSnapshotExhaustions = 0;
     const authoritative = reconciled.flight;
 
     if (authoritative) {
@@ -2002,6 +2050,7 @@ export async function waitForSpineFlight(
     }
     const streamLinked = createDeadlineLinkedSignal(options.signal, rem);
     let resyncReason: SpineResyncBackoffInfo["reason"] | null = null;
+    let needsSnapshotRetry = false;
 
     try {
       for await (const event of client.streamChanges<Record<string, unknown>>({
@@ -2028,6 +2077,11 @@ export async function waitForSpineFlight(
           if (event.id === currentFlightId) {
             if (!exactFlight && trackedInvocationId) {
               const listed = await findLatestInvocationFlight(trackedInvocationId, streamLinked.signal);
+              if (listed.snapshotExhausted) {
+                needsSnapshotRetry = true;
+                break;
+              }
+              consecutiveSnapshotExhaustions = 0;
               if (listed.flight && canAdoptReplacementFlight(listed.flight, listed.generation)) {
                 const settled = evaluateFlight(listed.flight, listed.generation);
                 if (settled) {
@@ -2098,6 +2152,11 @@ export async function waitForSpineFlight(
           candidateGeneration,
           streamLinked.signal,
         );
+        if (nextReconciled.snapshotExhausted) {
+          needsSnapshotRetry = true;
+          break;
+        }
+        consecutiveSnapshotExhaustions = 0;
         const nextAuthoritative = nextReconciled.flight;
         if (!nextAuthoritative) {
           continue;
@@ -2121,8 +2180,10 @@ export async function waitForSpineFlight(
         }
       }
 
-      // Stream ended cleanly (EOF) before terminal state; reconcile via point GET.
-      resyncReason = "stream_eof";
+      if (!needsSnapshotRetry) {
+        // Stream ended cleanly (EOF) before terminal state; reconcile via point GET.
+        resyncReason = "stream_eof";
+      }
     } catch (error) {
       if (error instanceof ScoutFlightWaitError) {
         throw error;
@@ -2155,6 +2216,11 @@ export async function waitForSpineFlight(
       }
     } finally {
       streamLinked.cleanup();
+    }
+
+    if (needsSnapshotRetry) {
+      await sleepSnapshotExhaustionBackoff();
+      continue;
     }
 
     if (resyncReason !== null) {
