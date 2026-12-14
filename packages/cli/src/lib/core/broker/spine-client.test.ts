@@ -2710,4 +2710,196 @@ describe("Wave 2c CLI & MCP Spine cutover", () => {
       expect(live.seenPaths.some((p) => p.includes("/v1/snapshot"))).toBe(false);
     }
   });
+
+  test("R7-B1 regression: stale older-generation completion never reverses a handoff across SSE and polling in primary and shadow", async () => {
+    isolateOpenScoutEnv();
+
+    for (const mode of ["primary", "shadow"] as const) {
+      for (const useStream of [true, false]) {
+        const nodeId = `node_r7b1_${mode}_${useStream ? "sse" : "poll"}`;
+        const live = startLiveSpineServer({ nodeId, mountMode: mode });
+        live.kernel.writer.commitBatch([
+          {
+            op: "flight.put",
+            idem: `r7b1:${mode}:${useStream}:local:run`,
+            record: {
+              id: "flight-local",
+              invocationId: "inv-task",
+              generation: 1,
+              requesterId: "operator",
+              targetActorId: "agent-local",
+              targetAgentId: "agent-local",
+              state: "running",
+              summary: "local running",
+              startedAt: 1_710_000_000_100,
+            },
+          },
+          {
+            op: "flight.put",
+            idem: `r7b1:${mode}:${useStream}:home:run`,
+            record: {
+              id: "flight-home",
+              invocationId: "inv-task",
+              generation: 2,
+              requesterId: "operator",
+              targetActorId: "agent-home",
+              targetAgentId: "agent-home",
+              state: "running",
+              summary: "peer running",
+              startedAt: 1_710_000_000_200,
+            },
+          },
+        ]);
+
+        process.env.OPENSCOUT_SPINE_MODE = mode;
+        live.seenPaths.length = 0;
+
+        const handoffs: string[] = [];
+        const updates: string[] = [];
+        const timers: ReturnType<typeof setTimeout>[] = [];
+
+        const waitPromise = waitForScoutFlight(live.baseUrl, "flight-local", {
+          useStream,
+          timeoutSeconds: 3,
+          pollIntervalMs: 20,
+          onHandoff: (e) => handoffs.push(e.toFlightId),
+          onUpdate: (f) => updates.push(`${f.id}:${f.state}:${f.output ?? ""}`),
+        });
+
+        timers.push(setTimeout(() => {
+          live.kernel.writer.commit({
+            op: "flight.put",
+            idem: `r7b1:${mode}:${useStream}:local:stale`,
+            record: {
+              id: "flight-local",
+              invocationId: "inv-task",
+              generation: 1,
+              requesterId: "operator",
+              targetActorId: "agent-local",
+              targetAgentId: "agent-local",
+              state: "completed",
+              output: "STALE",
+              completedAt: 1_710_000_000_250,
+            },
+          });
+        }, 45));
+
+        timers.push(setTimeout(() => {
+          live.kernel.writer.commit({
+            op: "flight.put",
+            idem: `r7b1:${mode}:${useStream}:home:done`,
+            record: {
+              id: "flight-home",
+              invocationId: "inv-task",
+              generation: 2,
+              requesterId: "operator",
+              targetActorId: "agent-home",
+              targetAgentId: "agent-home",
+              state: "completed",
+              output: "peer finished",
+              completedAt: 1_710_000_000_300,
+            },
+          });
+        }, 95));
+
+        let result;
+        try {
+          result = await waitPromise;
+        } finally {
+          for (const t of timers) clearTimeout(t);
+        }
+
+        expect(result.id).toBe("flight-home");
+        expect(result.state).toBe("completed");
+        expect(result.output).toBe("peer finished");
+        expect(handoffs).toEqual(["flight-home"]);
+        expect(updates.some((u) => u.includes("STALE"))).toBe(false);
+        expect(live.seenPaths.some((p) => p.includes("/v1/snapshot"))).toBe(false);
+      }
+    }
+  });
+
+  test("R7-B2 regression: inferred trackedInvocationId rejects drifted flight invocationId across polling and SSE in primary and shadow", async () => {
+    isolateOpenScoutEnv();
+
+    for (const mode of ["primary", "shadow"] as const) {
+      for (const useStream of [true, false]) {
+        const nodeId = `node_r7b2_${mode}_${useStream ? "sse" : "poll"}`;
+        const live = startLiveSpineServer({ nodeId, mountMode: mode });
+        live.kernel.writer.commitBatch([
+          {
+            op: "flight.put",
+            idem: `r7b2:${mode}:${useStream}:local:run`,
+            record: {
+              id: "flight-local",
+              invocationId: "inv-task",
+              generation: 1,
+              requesterId: "operator",
+              targetActorId: "agent-local",
+              targetAgentId: "agent-local",
+              state: "running",
+              startedAt: 1_710_000_000_100,
+            },
+          },
+          {
+            op: "flight.put",
+            idem: `r7b2:${mode}:${useStream}:home:run`,
+            record: {
+              id: "flight-home",
+              invocationId: "inv-task",
+              generation: 2,
+              requesterId: "operator",
+              targetActorId: "agent-home",
+              targetAgentId: "agent-home",
+              state: "running",
+              startedAt: 1_710_000_000_200,
+            },
+          },
+        ]);
+
+        process.env.OPENSCOUT_SPINE_MODE = mode;
+        live.seenPaths.length = 0;
+
+        let drifted = false;
+        const updates: string[] = [];
+        let err: unknown;
+        try {
+          await waitForScoutFlight(live.baseUrl, "flight-local", {
+            useStream,
+            timeoutSeconds: 1,
+            pollIntervalMs: 20,
+            onHandoff: () => {
+              if (drifted) return;
+              drifted = true;
+              // Overwrite flight-home to completed under an unrelated invocationId ("inv-other")!
+              live.kernel.writer.commit({
+                op: "flight.put",
+                idem: `r7b2:${mode}:${useStream}:home:drift`,
+                record: {
+                  id: "flight-home",
+                  invocationId: "inv-other",
+                  generation: 2,
+                  requesterId: "operator",
+                  targetActorId: "agent-home",
+                  targetAgentId: "agent-home",
+                  state: "completed",
+                  output: "WRONG",
+                  completedAt: 1_710_000_000_300,
+                },
+              });
+            },
+            onUpdate: (f) => updates.push(`${f.id}:${f.invocationId}:${f.output ?? ""}`),
+          });
+        } catch (caught) {
+          err = caught;
+        }
+
+        expect(drifted).toBe(true);
+        expect(err).toBeInstanceOf(SpineTransportError);
+        expect((err as Error).message).toMatch(/invocationId.*inv-other.*does not match.*inv-task/i);
+        expect(updates.some((u) => u.includes("WRONG") || u.includes("inv-other"))).toBe(false);
+        expect(live.seenPaths.some((p) => p.includes("/v1/snapshot"))).toBe(false);
+      }
+    }
+  });
 });
