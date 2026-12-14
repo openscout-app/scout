@@ -13,6 +13,12 @@ import {
 } from "@openscout/protocol";
 import * as z from "zod/v4";
 import SCOUT_MCP_APP_HTML_SHA256 from "./apps/html/manifest.json";
+import {
+  checkpointReviewToolResult,
+  checkpointReviewUnavailableToolResult,
+  readClientA2UIOffer,
+  type ScoutCheckpointReviewRecord,
+} from "./checkpoint-review.ts";
 
 export type ScoutMcpAppHtmlFile = keyof typeof SCOUT_MCP_APP_HTML_SHA256;
 
@@ -328,6 +334,10 @@ export interface ScoutMcpAppsDependencies {
   readDecisions?: (input: { all?: boolean }) => Promise<Record<string, unknown>>;
   /** One Scout board, as `scout_board_read` returns it. */
   readBoard?: (input: { boardId?: string }) => Promise<Record<string, unknown>>;
+  /** Optional read-only loader for validated checkpoint reviews (`scout_checkpoint_review`). */
+  readCheckpointReview?: (input: { showId: string }) => Promise<ScoutCheckpointReviewRecord | null>;
+  /** Optional host override for resolving this call's renderer offer. */
+  readA2UIClientOffer?: (capabilities: unknown, requestMeta?: unknown) => unknown;
   frameDomains?: readonly string[];
   /** Directories authorized for `scout_artifact_preview` reads after symlink resolution. */
   allowedPreviewRoots?: readonly string[] | (() => readonly string[]);
@@ -1583,4 +1593,46 @@ export function registerScoutMcpApps(
       };
     },
   );
+
+  // 10. Optional read-only checkpoint review tool (registered only when supplied)
+  if (deps.readCheckpointReview) {
+    const readCheckpointReview = deps.readCheckpointReview;
+    const readOffer = deps.readA2UIClientOffer ?? readClientA2UIOffer;
+    server.registerTool(
+      "scout_checkpoint_review",
+      {
+        title: "Scout Checkpoint Review",
+        description:
+          "Read a validated checkpoint review in plain text, structured JSON, and optional A2UI messages when negotiated.",
+        inputSchema: z.object({
+          showId: z.string().trim().max(200).regex(/^[a-zA-Z0-9][\w.:-]*$/),
+        }),
+        annotations: {
+          readOnlyHint: true,
+          idempotentHint: true,
+          destructiveHint: false,
+          openWorldHint: false,
+        },
+      },
+      async ({ showId }, extra) => {
+        // The SDK otherwise sends a thrown error's message to the caller.
+        let record: ScoutCheckpointReviewRecord | null;
+        try {
+          record = await readCheckpointReview({ showId });
+        } catch {
+          return checkpointReviewUnavailableToolResult();
+        }
+        if (!record) return checkpointReviewUnavailableToolResult();
+
+        let rendererOffer: unknown;
+        try {
+          rendererOffer = await readOffer(server.server.getClientCapabilities(), extra._meta);
+        } catch {
+          // Rendering is optional; never lose the authorized text or expose host diagnostics.
+          rendererOffer = undefined;
+        }
+        return checkpointReviewToolResult(record.checkpoint, record.review, rendererOffer);
+      },
+    );
+  }
 }
