@@ -202,17 +202,18 @@ function clampPositiveInt(value: number | undefined, fallback: number, max: numb
   return Math.min(Math.floor(value), max);
 }
 
-type PaginatedListOptions = {
+type PaginatedListOptions<T = Record<string, unknown>> = {
   filter?: Record<string, SpineFilterValue>;
   pageSize?: number;
   maxItems?: number;
+  stopAfterPage?: (pageItems: readonly T[]) => boolean;
   signal?: AbortSignal;
 };
 
 async function listSpineCollectionPaginated<T = Record<string, unknown>>(
   client: SpineClient,
   collection: SpineCollection,
-  options: PaginatedListOptions = {},
+  options: PaginatedListOptions<T> = {},
 ): Promise<T[]> {
   const pageSize = clampPositiveInt(options.pageSize, DEFAULT_SPINE_PAGE_SIZE, 500);
   const maxItems =
@@ -263,7 +264,7 @@ async function listSpineCollectionPaginated<T = Record<string, unknown>>(
       );
     }
 
-    if (items.length >= maxItems) {
+    if (items.length >= maxItems || options.stopAfterPage?.(page.items) === true) {
       return items;
     }
 
@@ -551,6 +552,7 @@ function normalizeInvocationRecord(raw: Record<string, unknown>): InvocationRequ
 export type LoadSpineScopedContextOptions = {
   baseUrl?: string;
   signal?: AbortSignal;
+  since?: number | null;
   pageSize?: number;
   messageLimit?: number;
   flightLimit?: number;
@@ -600,7 +602,6 @@ export async function loadSpineScopedContext(
   const fetchConversations = scope === "conversations" || scope === undefined;
   const fetchMembers = scope === "conversations" || scope === undefined;
   const fetchFlights = scope === "conversations" || scope === undefined;
-  const fetchMessages = scope === "conversations" || scope === undefined;
   const fetchDefaultInvocations = scope === undefined;
 
   const [
@@ -611,7 +612,6 @@ export async function loadSpineScopedContext(
     rawMembers,
     rawFlights,
     rawActiveFlightBuckets,
-    rawMessages,
     rawDefaultInvocations,
   ] = await Promise.all([
     fetchNodes
@@ -659,13 +659,6 @@ export async function loadSpineScopedContext(
             }),
           ),
         )
-      : Promise.resolve([]),
-    fetchMessages
-      ? listSpineCollectionPaginated<Record<string, unknown>>(client, "message", {
-          pageSize,
-          maxItems: options.messageLimit ?? DEFAULT_BOUNDED_MESSAGE_LIMIT,
-          signal: options.signal,
-        })
       : Promise.resolve([]),
     fetchDefaultInvocations
       ? listSpineCollectionPaginated<Record<string, unknown>>(client, "invocation", {
@@ -758,8 +751,40 @@ export async function loadSpineScopedContext(
       }
     }
 
-    // Hydrate bounded refOnly messages (64 KiB .. 2 MiB) so large bodies match legacy parity.
-    // Fail closed on hydration errors (including 404) rather than silently returning body: "".
+    // Fetch messages per conversation using Spine's indexed (conversation_id, seq DESC)
+    // query so busy conversations never starve quiet ones and newest messages are never dropped.
+    const sinceCutoff =
+      typeof options.since === "number" && Number.isFinite(options.since) && options.since > 0
+        ? options.since
+        : null;
+    const conversationIds = Object.keys(conversations);
+    const perConvMessageBuckets = await Promise.all(
+      conversationIds.map((conversationId) =>
+        listSpineCollectionPaginated<Record<string, unknown>>(client, "message", {
+          filter: { conversationId },
+          pageSize,
+          maxItems: options.messageLimit,
+          stopAfterPage: sinceCutoff !== null
+            ? (pageItems) =>
+                pageItems.length > 0
+                && pageItems.every(
+                  (item) =>
+                    isPlainRecord(item)
+                    && typeof item.createdAt === "number"
+                    && item.createdAt < sinceCutoff,
+                )
+            : undefined,
+          signal: options.signal,
+        }),
+      ),
+    );
+    const rawMessages = perConvMessageBuckets.flat().filter((raw) => {
+      if (sinceCutoff === null || !isPlainRecord(raw)) return true;
+      return typeof raw.createdAt === "number" && raw.createdAt >= sinceCutoff;
+    });
+
+    // Hydrate refOnly messages (64 KiB .. 2 MiB) so large bodies match legacy parity.
+    // Fail closed on hydration errors (including 404 or mismatched record.id) rather than returning body: "".
     const hydratedMessages = await Promise.all(
       rawMessages.map(async (raw) => {
         if (!isPlainRecord(raw)) return raw;
@@ -786,6 +811,12 @@ export async function loadSpineScopedContext(
                 throw new SpineTransportError(
                   `Spine failed to hydrate refOnly message "${raw.id}": response missing string body`,
                   { code: "message_hydrate_failed", meta: point.meta, retryable: false },
+                );
+              }
+              if (point.record.id !== raw.id) {
+                throw new SpineTransportError(
+                  `Spine hydration for message "${raw.id}" returned mismatched id "${String(point.record.id ?? "")}"`,
+                  { code: "message_hydrate_id_mismatch", meta: point.meta, retryable: false },
                 );
               }
               return { ...raw, body: point.record.body };
@@ -816,7 +847,6 @@ export async function loadSpineScopedContext(
       // Match queryRuntimeRegistrySnapshot({ scope: "conversations" }) exactly:
       // fetch the newest 12 invocations per conversation via indexed conversationId filter
       // so quiet conversations are never starved by noisy ones.
-      const conversationIds = Object.keys(conversations);
       const perConvInvocationBuckets = await Promise.all(
         conversationIds.map((conversationId) =>
           listSpineCollectionPaginated<Record<string, unknown>>(client, "invocation", {
@@ -843,7 +873,7 @@ export async function loadSpineScopedContext(
     }
 
     // Backfill invocations referenced by active flights that fell outside the fetched window.
-    // Fail closed on 404 rather than silently dropping a live active flight.
+    // Fail closed on 404 or mismatched record.id rather than silently dropping a live active flight.
     const missingActiveInvocationIds = new Set<string>();
     for (const flight of Object.values(flights)) {
       if (
@@ -866,6 +896,12 @@ export async function loadSpineScopedContext(
               throw new SpineTransportError(
                 `Spine failed to backfill active-flight invocation "${invId}": malformed invocation payload`,
                 { code: "invocation_backfill_failed", meta: point.meta, retryable: false },
+              );
+            }
+            if (normalized.id !== invId) {
+              throw new SpineTransportError(
+                `Spine backfill for invocation "${invId}" returned mismatched id "${normalized.id}"`,
+                { code: "invocation_backfill_id_mismatch", meta: point.meta, retryable: false },
               );
             }
             return normalized;

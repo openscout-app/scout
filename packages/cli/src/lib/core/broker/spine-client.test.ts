@@ -2136,4 +2136,373 @@ describe("Wave 2c CLI & MCP Spine cutover", () => {
       expect(receipt.error?.message).toMatch(/missing or empty cursor/i);
     }
   });
+
+  test("R4-B1 regression: per-conversation message reads preserve 204/204 messages across busy and quiet conversations in primary and shadow", async () => {
+    isolateOpenScoutEnv();
+    const baseTs = 1_710_000_000_000;
+
+    for (const mode of ["primary", "shadow"] as const) {
+      const nodeId = `node_r4b1_${mode}`;
+      const live = startLiveSpineServer({ nodeId, mountMode: mode });
+      const mirror = live.kernel.createShadowMirror({ idemPrefix: `r4b1-${mode}` });
+      const legacy = createEmptyLegacyReplayState();
+
+      const entries: BrokerJournalEntry[] = [
+        {
+          kind: "node.upsert",
+          node: {
+            id: nodeId,
+            meshId: "mesh-r4",
+            name: "local-box",
+            advertiseScope: "local",
+            registeredAt: baseTs,
+          },
+        },
+        {
+          kind: "actor.upsert",
+          actor: { id: "operator", kind: "person", displayName: "Operator" },
+        },
+        {
+          kind: "conversation.upsert",
+          conversation: {
+            id: "conv-a",
+            kind: "channel",
+            title: "Busy Channel A",
+            visibility: "workspace",
+            shareMode: "local",
+            authorityNodeId: nodeId,
+            participantIds: ["operator"],
+          },
+        },
+        {
+          kind: "conversation.upsert",
+          conversation: {
+            id: "conv-z",
+            kind: "channel",
+            title: "Quiet Channel Z",
+            visibility: "workspace",
+            shareMode: "local",
+            authorityNodeId: nodeId,
+            participantIds: ["operator"],
+          },
+        },
+        {
+          kind: "message.record",
+          message: {
+            id: "quiet",
+            conversationId: "conv-z",
+            actorId: "operator",
+            originNodeId: nodeId,
+            class: "agent",
+            body: "quiet message in conv-z",
+            visibility: "workspace",
+            policy: "durable",
+            createdAt: baseTs + 5,
+          },
+        },
+      ];
+
+      // 203 messages in conv-a (busy001..busy202 + latest) + 1 in conv-z ("quiet") = 204 messages total.
+      for (let i = 1; i <= 202; i += 1) {
+        entries.push({
+          kind: "message.record",
+          message: {
+            id: `busy${String(i).padStart(3, "0")}`,
+            conversationId: "conv-a",
+            actorId: "operator",
+            originNodeId: nodeId,
+            class: "agent",
+            body: `busy message ${i}`,
+            visibility: "workspace",
+            policy: "durable",
+            createdAt: baseTs + 100 + i,
+          },
+        });
+      }
+      entries.push({
+        kind: "message.record",
+        message: {
+          id: "latest",
+          conversationId: "conv-a",
+          actorId: "operator",
+          originNodeId: nodeId,
+          class: "agent",
+          body: "latest message in conv-a",
+          visibility: "workspace",
+          policy: "durable",
+          createdAt: baseTs + 999,
+        },
+      });
+
+      mirror.mirrorEntries(entries);
+      applyEntriesToLegacyState(legacy, entries);
+
+      process.env.OPENSCOUT_SPINE_MODE = mode;
+      live.seenPaths.length = 0;
+
+      const convCtx = await loadScoutBrokerContextResult(live.baseUrl, { scope: "conversations" });
+      expect(convCtx.ok).toBe(true);
+      if (convCtx.ok) {
+        const expectedConv = queryRuntimeRegistrySnapshot(legacy.snapshot, { scope: "conversations" });
+        expect(Object.keys(convCtx.context.snapshot.messages)).toHaveLength(204);
+        expect(convCtx.context.snapshot.messages.quiet?.body).toBe("quiet message in conv-z");
+        expect(convCtx.context.snapshot.messages.busy199?.body).toBe("busy message 199");
+        expect(convCtx.context.snapshot.messages.busy200?.body).toBe("busy message 200");
+        expect(convCtx.context.snapshot.messages.latest?.body).toBe("latest message in conv-a");
+        expect(convCtx.context.snapshot).toEqual(expectedConv);
+      }
+
+      const defaultCtx = await loadScoutBrokerContextResult(live.baseUrl);
+      expect(defaultCtx.ok).toBe(true);
+      if (defaultCtx.ok) {
+        expect(Object.keys(defaultCtx.context.snapshot.messages)).toHaveLength(204);
+        expect(defaultCtx.context.snapshot).toEqual(legacy.snapshot);
+      }
+
+      // Bounded `since` stops paging early and returns only messages >= since
+      const client = createCliSpineClient(live.baseUrl, { mode, socketPath: null });
+      const sinceCtx = await loadSpineScopedContext(client, "conversations", {
+        baseUrl: live.baseUrl,
+        since: baseTs + 301,
+        pageSize: 5,
+      });
+      expect(Object.keys(sinceCtx.snapshot.messages).sort()).toEqual(["busy201", "busy202", "latest"]);
+
+      expect(live.seenPaths.some((p) => p.includes("/v1/snapshot"))).toBe(false);
+    }
+  });
+
+  test("R4-B2 regression: mismatched record.id on HTTP 200 message hydration or invocation backfill returns snapshot_read_failed with 0 /v1/snapshot calls", async () => {
+    isolateOpenScoutEnv();
+
+    for (const mode of ["primary", "shadow"] as const) {
+      const prefix = mode === "shadow" ? "/spine/v1" : "/v1";
+      process.env.OPENSCOUT_SPINE_MODE = mode;
+
+      // Case 1: HTTP 200 on /message/msg-huge?hydrate=1 returning wrong record id "quiet" -> MUST reject!
+      const nodeId1 = `node_r4b2_msg_${mode}`;
+      const liveHydrate = startLiveSpineServer({
+        nodeId: nodeId1,
+        mountMode: mode,
+        extraHandler: (_req, url) => {
+          if (url.pathname === `${prefix}/message/msg-huge` && url.searchParams.get("hydrate") === "1") {
+            return jsonResponse(
+              {
+                collection: "message",
+                id: "quiet",
+                record: {
+                  id: "quiet",
+                  conversationId: "conv-1",
+                  actorId: "operator",
+                  originNodeId: nodeId1,
+                  class: "agent",
+                  body: "wrong message body",
+                  visibility: "private",
+                  policy: "durable",
+                  createdAt: 1_710_000_000_001,
+                },
+              },
+              200,
+              { "Scout-Seq": "15", "Scout-Store": "store_r4b2:1" },
+            );
+          }
+          return null;
+        },
+      });
+      seedFixtureTopology(liveHydrate.kernel, nodeId1);
+      liveHydrate.kernel.writer.commit({
+        op: "message.post",
+        idem: `r4b2:msg:${mode}`,
+        record: {
+          id: "msg-huge",
+          conversationId: "conv-1",
+          actorId: "agent-alpha",
+          originNodeId: nodeId1,
+          class: "agent",
+          body: "M".repeat(67_584),
+          visibility: "private",
+          policy: "durable",
+          createdAt: 1_710_000_001_000,
+        },
+      });
+
+      liveHydrate.seenPaths.length = 0;
+      const hydrateRes = await loadScoutBrokerContextResult(liveHydrate.baseUrl, { scope: "conversations" });
+      expect(hydrateRes.ok).toBe(false);
+      if (!hydrateRes.ok) {
+        expect(hydrateRes.reason).toBe("snapshot_read_failed");
+        expect(hydrateRes.detail).toMatch(/mismatched id.*quiet/i);
+      }
+      expect(liveHydrate.seenPaths.some((p) => p.includes("/v1/snapshot"))).toBe(false);
+
+      // Case 2: HTTP 200 on /invocation/inv_1 backfill returning wrong record id "inv_2" -> MUST reject!
+      const nodeId2 = `node_r4b2_inv_${mode}`;
+      const liveBackfill = startLiveSpineServer({
+        nodeId: nodeId2,
+        mountMode: mode,
+        extraHandler: (_req, url) => {
+          if (url.pathname === `${prefix}/invocation/inv_1`) {
+            return jsonResponse(
+              {
+                collection: "invocation",
+                id: "inv_2",
+                record: {
+                  id: "inv_2",
+                  requesterId: "operator",
+                  requesterNodeId: nodeId2,
+                  targetActorId: "agent-alpha",
+                  targetAgentId: "agent-alpha",
+                  conversationId: "conv-1",
+                  action: "consult",
+                  task: "Wrong invocation",
+                  createdAt: 1_710_000_010_002,
+                },
+              },
+              200,
+              { "Scout-Seq": "50", "Scout-Store": "store_r4b2:1" },
+            );
+          }
+          return null;
+        },
+      });
+      seedFixtureTopology(liveBackfill.kernel, nodeId2);
+      for (let i = 1; i <= 16; i += 1) {
+        liveBackfill.kernel.writer.commit({
+          op: "invocation.create",
+          idem: `r4b2:inv:${mode}:${i}`,
+          record: {
+            id: `inv_${i}`,
+            requesterId: "operator",
+            requesterNodeId: nodeId2,
+            targetActorId: "agent-alpha",
+            targetAgentId: "agent-alpha",
+            conversationId: "conv-1",
+            action: "consult",
+            task: `Task ${i}`,
+            createdAt: 1_710_000_010_000 + i,
+          },
+        });
+      }
+      liveBackfill.kernel.writer.commit({
+        op: "flight.put",
+        idem: `r4b2:flt:${mode}`,
+        record: {
+          id: "flt_active_r4b2",
+          invocationId: "inv_1",
+          requesterId: "operator",
+          targetActorId: "agent-alpha",
+          targetAgentId: "agent-alpha",
+          state: "running",
+          startedAt: 1_710_000_010_001,
+        },
+      });
+
+      liveBackfill.seenPaths.length = 0;
+      const backfillRes = await loadScoutBrokerContextResult(liveBackfill.baseUrl, { scope: "conversations" });
+      expect(backfillRes.ok).toBe(false);
+      if (!backfillRes.ok) {
+        expect(backfillRes.reason).toBe("snapshot_read_failed");
+        expect(backfillRes.detail).toMatch(/mismatched id.*inv_2/i);
+      }
+      expect(liveBackfill.seenPaths.some((p) => p.includes("/v1/snapshot"))).toBe(false);
+    }
+  });
+
+  test("R4-B3 regression: equal-timestamp invocation tie-breaking matches between legacy queryRuntimeRegistrySnapshot and Spine in primary and shadow", async () => {
+    isolateOpenScoutEnv();
+    const sameTs = 1_710_000_500_000;
+
+    for (const mode of ["primary", "shadow"] as const) {
+      const nodeId = `node_r4b3_${mode}`;
+      const live = startLiveSpineServer({ nodeId, mountMode: mode });
+      const mirror = live.kernel.createShadowMirror({ idemPrefix: `r4b3-${mode}` });
+      const legacy = createEmptyLegacyReplayState();
+
+      const entries: BrokerJournalEntry[] = [
+        {
+          kind: "node.upsert",
+          node: {
+            id: nodeId,
+            meshId: "mesh-r4b3",
+            name: "tie-box",
+            advertiseScope: "local",
+            registeredAt: sameTs,
+          },
+        },
+        {
+          kind: "actor.upsert",
+          actor: { id: "operator", kind: "person", displayName: "Operator" },
+        },
+        {
+          kind: "agent.upsert",
+          agent: {
+            id: "agent-alpha",
+            kind: "agent",
+            displayName: "Agent Alpha",
+            definitionId: "alpha",
+            agentClass: "general",
+            capabilities: ["chat"],
+            wakePolicy: "on_demand",
+            homeNodeId: nodeId,
+            authorityNodeId: nodeId,
+            advertiseScope: "local",
+          },
+        },
+        {
+          kind: "conversation.upsert",
+          conversation: {
+            id: "conv-ties",
+            kind: "direct",
+            title: "Ties",
+            visibility: "private",
+            shareMode: "local",
+            authorityNodeId: nodeId,
+            participantIds: ["operator", "agent-alpha"],
+          },
+        },
+      ];
+
+      // Insert 13 invocations inv_300..inv_312 with IDENTICAL createdAt in ascending order.
+      // Both SQLite (created_at DESC, id DESC) and queryRuntimeRegistrySnapshot MUST retain inv_301..inv_312!
+      for (let i = 300; i <= 312; i += 1) {
+        entries.push({
+          kind: "invocation.record",
+          invocation: {
+            id: `inv_${i}`,
+            origin: { source: "verified" },
+            requesterId: "operator",
+            requesterNodeId: nodeId,
+            targetAgentId: "agent-alpha",
+            conversationId: "conv-ties",
+            action: "consult",
+            task: `Tie task ${i}`,
+            ensureAwake: true,
+            stream: true,
+            createdAt: sameTs,
+          },
+        });
+      }
+
+      mirror.mirrorEntries(entries);
+      applyEntriesToLegacyState(legacy, entries);
+
+      process.env.OPENSCOUT_SPINE_MODE = mode;
+      live.seenPaths.length = 0;
+
+      const spineRes = await loadScoutBrokerContextResult(live.baseUrl, { scope: "conversations" });
+      expect(spineRes.ok).toBe(true);
+      if (spineRes.ok) {
+        const expected = queryRuntimeRegistrySnapshot(legacy.snapshot, { scope: "conversations" });
+        const expectedIds = Object.keys(expected.invocations).sort();
+        const actualIds = Object.keys(spineRes.context.snapshot.invocations).sort();
+        expect(actualIds).toEqual(expectedIds);
+        expect(actualIds).toHaveLength(12);
+        expect(actualIds).not.toContain("inv_300");
+        expect(actualIds).toContain("inv_301");
+        expect(actualIds).toContain("inv_312");
+        expect(spineRes.context.snapshot).toEqual(expected);
+      }
+      expect(live.seenPaths.some((p) => p.includes("/v1/snapshot"))).toBe(false);
+    }
+  });
 });
