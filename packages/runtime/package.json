@@ -673,6 +673,12 @@
       "types": "./dist/task-callback-sandbox.d.ts",
       "import": "./dist/task-callback-sandbox.js",
       "default": "./dist/task-callback-sandbox.js"
+    },
+    "./spine": {
+      "bun": "./src/spine/index.ts",
+      "types": "./dist/spine/index.d.ts",
+      "import": "./dist/spine/index.js",
+      "default": "./dist/spine/index.js"
     }
   },
   "types": "./dist/index.d.ts",
