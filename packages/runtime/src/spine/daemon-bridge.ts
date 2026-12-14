@@ -1,24 +1,73 @@
-import { randomBytes } from "node:crypto";
-import { createReadStream, existsSync, mkdirSync, statSync } from "node:fs";
+import { createHash, randomBytes } from "node:crypto";
+import { closeSync, lstatSync, mkdirSync, readSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { performance } from "node:perf_hooks";
 import type { BrokerCommittedEntryPublisher } from "../broker-durable-store.js";
 import type { BrokerJournalEntry } from "../broker-journal.js";
-import { decodeJournalLine, journalLines } from "../broker-journal-framing.js";
+import {
+  decodeJournalLine,
+  JOURNAL_FRAME_LIMITS,
+  JournalFrameLimitError,
+} from "../broker-journal-framing.js";
+import type { BrokerStartupTrafficGateSnapshot } from "../broker-startup-traffic-gate.js";
 import type { RuntimeHttpRequestLike, RuntimeHttpResponseLike } from "../portable-types.js";
 import { isSpineRoutePath, spineResponseHeaders } from "./http.js";
 import { openSpineKernel, type SpineKernel } from "./index.js";
-import type { SpineShadowMirror, SpineShadowStats } from "./shadow.js";
+import {
+  assertNoSymlinkPath,
+  assertSafeSpineStoragePaths,
+  openRegularFileNoFollow,
+} from "./path-safety.js";
+import {
+  validateBrokerJournalEntry,
+  type SpineShadowMirror,
+  type SpineShadowStats,
+} from "./shadow.js";
 import type { SpineHead, SpineSynchronousMode } from "./types.js";
 
 export type SpineDaemonMode = "off" | "shadow" | "primary";
 
+export type SpineJournalSyncStatus = "in_progress" | "complete";
+
+export type SpineJournalSyncState = {
+  version: 1;
+  status: SpineJournalSyncStatus;
+  prefixSha256: string;
+  prefixBytes: number;
+  byteOffset: number;
+  entryIndex: number;
+  linesRead: number;
+  malformedLinesSkipped: number;
+  malformedEntriesSkipped: number;
+  updatedAt: number;
+};
+
+export type SpineJournalReconcileErrorCode =
+  | "journal_truncated"
+  | "journal_generation_mismatch"
+  | "journal_missing"
+  | "journal_corrupt_checkpoint";
+
+export class SpineJournalReconcileError extends Error {
+  constructor(
+    readonly code: SpineJournalReconcileErrorCode,
+    message: string,
+  ) {
+    super(message);
+    this.name = "SpineJournalReconcileError";
+  }
+}
+
 export type SpineDaemonMigrationReport = {
   attempted: boolean;
   migrated: boolean;
+  status: SpineJournalSyncStatus | "not_started";
   journalLinesRead: number;
   journalEntriesDecoded: number;
   malformedLinesSkipped: number;
+  malformedEntriesSkipped: number;
+  byteOffset: number;
+  entryIndex: number;
   durationMs: number;
   resultingSeq: number;
 };
@@ -36,9 +85,15 @@ export type SpineDaemonStatus = {
   mode: Exclude<SpineDaemonMode, "off">;
   dbName: string;
   head: SpineHead;
-  shadow: SpineShadowStats | null;
+  shadow: (SpineShadowStats & { reconcileNeeded: boolean }) | null;
   migration: SpineDaemonMigrationReport;
+  journalSync: SpineJournalSyncState | null;
   endpointGc: SpineEndpointGcStats;
+};
+
+export type SpineStartupGateLike = {
+  admits(method: string | undefined, requestTarget?: string): boolean;
+  snapshot(): BrokerStartupTrafficGateSnapshot;
 };
 
 export type SpineDaemonBridgeOptions = {
@@ -50,6 +105,7 @@ export type SpineDaemonBridgeOptions = {
   blobsDir?: string;
   synchronous?: SpineSynchronousMode;
   endpointGcIntervalMs?: number;
+  startupGate?: SpineStartupGateLike;
   env?: Record<string, string | undefined>;
   log?: (message: string) => void;
 };
@@ -60,6 +116,8 @@ export type SpineDaemonBridge = BrokerCommittedEntryPublisher & {
   readonly kernel: SpineKernel;
   readonly mirror: SpineShadowMirror | null;
   readonly migration: SpineDaemonMigrationReport;
+  canonicalizeGateTarget: (rawUrl: string) => string;
+  reconcileJournal: () => SpineDaemonMigrationReport;
   handleNodeRequest: (req: RuntimeHttpRequestLike, res: RuntimeHttpResponseLike) => Promise<boolean>;
   runEndpointGc: (now?: number) => { deleted: number; deletedIds: string[]; seq: number | null };
   status: () => SpineDaemonStatus;
@@ -67,6 +125,9 @@ export type SpineDaemonBridge = BrokerCommittedEntryPublisher & {
 };
 
 const DEFAULT_ENDPOINT_GC_INTERVAL_MS = 60_000;
+const JOURNAL_PREFIX_HASH_BYTES = 4096;
+const JOURNAL_READ_CHUNK_BYTES = 256 * 1024;
+const JOURNAL_FLUSH_BATCH_ENTRIES = 256;
 const SHADOW_TOP_LEVEL_READ_PATHS = new Set(["/v1/head", "/v1/changes", "/v1/changes/stream"]);
 
 export function resolveSpineMode(env: Record<string, string | undefined> = process.env): SpineDaemonMode {
@@ -136,73 +197,392 @@ export function resolveMountedSpinePath(
   return { kind: "spine", rewrittenPath: candidate };
 }
 
-async function runOneShotJournalMigration(
-  kernel: SpineKernel,
-  journalPath: string | undefined,
-): Promise<SpineDaemonMigrationReport> {
+/**
+ * Canonicalizes mounted Spine URL prefixes (`/spine/v1/...`, `/v1/spine/...`)
+ * onto `/v1/...` (and `/spine/v1/status` onto `/v1/spine/status`) before
+ * checking `BrokerStartupTrafficGate.admits()`, preventing prefixed aliases
+ * from bypassing startup admission control.
+ */
+export function canonicalizeSpineGateTarget(
+  rawUrl: string,
+  mode: Exclude<SpineDaemonMode, "off">,
+): string {
+  const parsed = new URL(rawUrl || "/", "http://localhost");
+  const match = resolveMountedSpinePath(parsed.pathname, mode);
+  if (!match) return rawUrl || "/";
+  if (match.kind === "status") return `/v1/spine/status${parsed.search}`;
+  return `${match.rewrittenPath}${parsed.search}`;
+}
+
+function parseJournalSyncState(raw: string | null): SpineJournalSyncState | null {
+  if (!raw) return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw new SpineJournalReconcileError(
+      "journal_corrupt_checkpoint",
+      "Persisted journal_sync_json in spine store_meta is corrupt; rebuild spine.sqlite.",
+    );
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new SpineJournalReconcileError(
+      "journal_corrupt_checkpoint",
+      "Persisted journal_sync_json in spine store_meta is not an object; rebuild spine.sqlite.",
+    );
+  }
+  const obj = parsed as Record<string, unknown>;
+  if (
+    obj.version !== 1
+    || (obj.status !== "in_progress" && obj.status !== "complete")
+    || typeof obj.prefixSha256 !== "string"
+    || typeof obj.prefixBytes !== "number"
+    || !Number.isSafeInteger(obj.prefixBytes) || obj.prefixBytes < 0
+    || typeof obj.byteOffset !== "number"
+    || !Number.isSafeInteger(obj.byteOffset) || obj.byteOffset < 0
+    || typeof obj.entryIndex !== "number"
+    || !Number.isSafeInteger(obj.entryIndex) || obj.entryIndex < 0
+  ) {
+    throw new SpineJournalReconcileError(
+      "journal_corrupt_checkpoint",
+      "Persisted journal_sync_json in spine store_meta has invalid fields; rebuild spine.sqlite.",
+    );
+  }
+  return {
+    version: 1,
+    status: obj.status,
+    prefixSha256: obj.prefixSha256,
+    prefixBytes: obj.prefixBytes,
+    byteOffset: obj.byteOffset,
+    entryIndex: obj.entryIndex,
+    linesRead: typeof obj.linesRead === "number" && Number.isSafeInteger(obj.linesRead) ? obj.linesRead : 0,
+    malformedLinesSkipped: typeof obj.malformedLinesSkipped === "number" && Number.isSafeInteger(obj.malformedLinesSkipped)
+      ? obj.malformedLinesSkipped : 0,
+    malformedEntriesSkipped: typeof obj.malformedEntriesSkipped === "number" && Number.isSafeInteger(obj.malformedEntriesSkipped)
+      ? obj.malformedEntriesSkipped : 0,
+    updatedAt: typeof obj.updatedAt === "number" && Number.isFinite(obj.updatedAt) ? obj.updatedAt : 0,
+  };
+}
+
+function lstatExists(filePath: string): boolean {
+  try {
+    lstatSync(filePath);
+    return true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+      return false;
+    }
+    throw error;
+  }
+}
+
+function hashFilePrefix(fd: number, bytesToRead: number): string {
+  if (bytesToRead <= 0) return "";
+  const buf = Buffer.allocUnsafe(bytesToRead);
+  let offset = 0;
+  while (offset < bytesToRead) {
+    const n = readSync(fd, buf, offset, bytesToRead - offset, offset);
+    if (n <= 0) break;
+    offset += n;
+  }
+  return createHash("sha256").update(buf.subarray(0, offset)).digest("hex");
+}
+
+function* readJournalLinesFromFdSync(
+  fd: number,
+  startOffset: number,
+  fileSize: number,
+): Generator<{ raw: Buffer; bytes: number }> {
+  const chunkBuf = Buffer.allocUnsafe(JOURNAL_READ_CHUNK_BYTES);
+  let filePos = startOffset;
+  let parts: Buffer[] = [];
+  let lineLength = 0;
+
+  while (filePos < fileSize) {
+    const toRead = Math.min(JOURNAL_READ_CHUNK_BYTES, fileSize - filePos);
+    const n = readSync(fd, chunkBuf, 0, toRead, filePos);
+    if (n <= 0) break;
+    filePos += n;
+
+    let cursor = 0;
+    while (cursor < n) {
+      const nl = chunkBuf.indexOf(10, cursor);
+      const end = nl < 0 || nl >= n ? n : nl;
+      const sliceLen = end - cursor;
+      lineLength += sliceLen;
+      if (lineLength > JOURNAL_FRAME_LIMITS.bytes) {
+        throw new JournalFrameLimitError("journal_frame_byte_limit");
+      }
+      if (sliceLen > 0) {
+        parts.push(Buffer.from(chunkBuf.subarray(cursor, end)));
+      }
+      if (nl < 0 || nl >= n) break;
+      const raw = parts.length === 0
+        ? Buffer.alloc(0)
+        : parts.length === 1
+          ? parts[0]!
+          : Buffer.concat(parts, lineLength);
+      yield { raw, bytes: lineLength + 1 };
+      parts = [];
+      lineLength = 0;
+      cursor = nl + 1;
+    }
+  }
+
+  if (lineLength > 0) {
+    const raw = parts.length === 1 ? parts[0]! : Buffer.concat(parts, lineLength);
+    yield { raw, bytes: lineLength };
+  }
+}
+
+/**
+ * Synchronously reconciles Spine against `broker-journal.jsonl` from the
+ * persisted `store_meta.journal_sync_json` byte offset through current EOF.
+ *
+ * Guarantees:
+ * - Never infers completion from `head.seq > 0`; relies strictly on persisted
+ *   checkpoint status (`in_progress` vs `complete`).
+ * - Verifies journal continuity (size >= byteOffset and prefix SHA-256 match);
+ *   fails closed on truncation, rotation, or missing journal.
+ * - Opens journal with `O_NOFOLLOW` + regular-file verification (0 TOCTOU).
+ * - Validates every decoded logical entry before translation (no uncaught TypeError).
+ * - Strictly separates decode/validation counts from commit errors: commit
+ *   errors and `JournalFrameLimitError` fail closed without marking `complete`.
+ * - Atomically commits each 256-entry batch AND final EOF flush with the
+ *   updated `store_meta.journal_sync_json` in the same SQLite transaction.
+ */
+function reconcileJournalWithCheckpoint(options: {
+  kernel: SpineKernel;
+  mirror: SpineShadowMirror;
+  mode: Exclude<SpineDaemonMode, "off">;
+  journalPath: string | undefined;
+  controlHome: string;
+}): SpineDaemonMigrationReport {
+  const { kernel, mirror, mode, journalPath, controlHome } = options;
+  const markCompleteAtEof = mode === "primary";
+  const existing = parseJournalSyncState(kernel.writer.getJournalSyncJson());
   const headBefore = kernel.reader.head();
-  const base: SpineDaemonMigrationReport = {
+
+  const buildReport = (
+    overrides: Partial<SpineDaemonMigrationReport>,
+    syncState: SpineJournalSyncState | null,
+  ): SpineDaemonMigrationReport => ({
     attempted: false,
     migrated: false,
+    status: syncState?.status ?? "not_started",
     journalLinesRead: 0,
     journalEntriesDecoded: 0,
     malformedLinesSkipped: 0,
+    malformedEntriesSkipped: 0,
+    byteOffset: syncState?.byteOffset ?? 0,
+    entryIndex: syncState?.entryIndex ?? 0,
     durationMs: 0,
-    resultingSeq: headBefore.seq,
-  };
+    resultingSeq: kernel.reader.head().seq,
+    ...overrides,
+  });
 
-  if (headBefore.seq > 0 || !journalPath || !existsSync(journalPath)) {
-    return base;
+  // Already completed primary migration: boot directly from spine.sqlite without reading legacy journal.
+  if (mode === "primary" && existing?.status === "complete") {
+    return buildReport({}, existing);
   }
-  let size = 0;
-  try {
-    size = statSync(journalPath).size;
-  } catch {
-    return base;
+
+  if (!journalPath) {
+    if (existing && (existing.status === "in_progress" || existing.byteOffset > 0)) {
+      throw new SpineJournalReconcileError(
+        "journal_missing",
+        "Cannot resume incomplete journal sync without journalPath; rebuild spine.sqlite.",
+      );
+    }
+    return buildReport({}, existing);
   }
-  if (size <= 0) {
-    return base;
+
+  // Use lstat-based existence check so broken symlinks are caught and rejected rather than treated as missing.
+  if (!lstatExists(journalPath)) {
+    if (existing && (existing.status === "in_progress" || existing.byteOffset > 0)) {
+      throw new SpineJournalReconcileError(
+        "journal_missing",
+        `Cannot resume journal sync: journal file is missing (${journalPath}) while checkpoint is at byte ${existing.byteOffset}.`,
+      );
+    }
+    if (markCompleteAtEof) {
+      const doneState: SpineJournalSyncState = {
+        version: 1,
+        status: "complete",
+        prefixSha256: "",
+        prefixBytes: 0,
+        byteOffset: 0,
+        entryIndex: 0,
+        linesRead: 0,
+        malformedLinesSkipped: 0,
+        malformedEntriesSkipped: 0,
+        updatedAt: Date.now(),
+      };
+      kernel.writer.setJournalSyncJson(JSON.stringify(doneState));
+      return buildReport({ status: "complete" }, doneState);
+    }
+    return buildReport({}, existing);
   }
 
   const start = performance.now();
-  const migrationMirror = kernel.createShadowMirror({ idemPrefix: "migrate" });
-  const batch: BrokerJournalEntry[] = [];
-  let linesRead = 0;
-  let entriesDecoded = 0;
-  let malformed = 0;
+  const opened = openRegularFileNoFollow(journalPath, "broker journal", controlHome);
 
-  const flush = () => {
-    if (batch.length === 0) return;
-    migrationMirror.mirrorEntries(batch);
-    batch.length = 0;
-  };
+  try {
+    const fileSize = opened.size;
+    let prefixBytes = existing?.prefixBytes ?? 0;
+    let prefixSha256 = existing?.prefixSha256 ?? "";
 
-  const stream = createReadStream(journalPath);
-  for await (const line of journalLines(stream)) {
-    linesRead += 1;
-    try {
-      const decoded = decodeJournalLine(line.raw.toString("utf8"));
-      if (decoded.length > 0) {
-        entriesDecoded += decoded.length;
-        batch.push(...decoded);
-        if (batch.length >= 256) flush();
+    // Continuity verification against persisted checkpoint.
+    if (existing) {
+      if (fileSize < existing.byteOffset) {
+        throw new SpineJournalReconcileError(
+          "journal_truncated",
+          `Journal truncated: persisted offset ${existing.byteOffset} exceeds current size ${fileSize}; rebuild spine.sqlite.`,
+        );
       }
-    } catch {
-      malformed += 1;
+      if (existing.prefixBytes > 0) {
+        if (fileSize < existing.prefixBytes) {
+          throw new SpineJournalReconcileError(
+            "journal_truncated",
+            `Journal truncated below persisted prefix (${fileSize} < ${existing.prefixBytes}); rebuild spine.sqlite.`,
+          );
+        }
+        const actualPrefixHash = hashFilePrefix(opened.fd, existing.prefixBytes);
+        if (actualPrefixHash !== existing.prefixSha256) {
+          throw new SpineJournalReconcileError(
+            "journal_generation_mismatch",
+            "Journal generation mismatch: file prefix changed since persisted checkpoint; rebuild spine.sqlite.",
+          );
+        }
+      }
     }
-  }
-  flush();
 
-  const resultingSeq = kernel.reader.head().seq;
-  return {
-    attempted: true,
-    migrated: resultingSeq > 0,
-    journalLinesRead: linesRead,
-    journalEntriesDecoded: entriesDecoded,
-    malformedLinesSkipped: malformed,
-    durationMs: Number((performance.now() - start).toFixed(2)),
-    resultingSeq,
-  };
+    // Establish prefix identity if this is the first non-empty observation of the journal.
+    if (prefixBytes === 0 && fileSize > 0) {
+      prefixBytes = Math.min(fileSize, JOURNAL_PREFIX_HASH_BYTES);
+      prefixSha256 = hashFilePrefix(opened.fd, prefixBytes);
+    }
+
+    const startOffset = existing?.byteOffset ?? 0;
+    let cursorOffset = startOffset;
+    let cursorEntryIndex = existing?.entryIndex ?? 0;
+    let totalLinesRead = existing?.linesRead ?? 0;
+    let totalMalformedLines = existing?.malformedLinesSkipped ?? 0;
+    let totalMalformedEntries = existing?.malformedEntriesSkipped ?? 0;
+
+    let deltaLinesRead = 0;
+    let deltaEntriesDecoded = 0;
+    let deltaMalformedLines = 0;
+    let deltaMalformedEntries = 0;
+
+    const makeSyncState = (status: SpineJournalSyncStatus): SpineJournalSyncState => ({
+      version: 1,
+      status,
+      prefixSha256,
+      prefixBytes,
+      byteOffset: cursorOffset,
+      entryIndex: cursorEntryIndex,
+      linesRead: totalLinesRead,
+      malformedLinesSkipped: totalMalformedLines,
+      malformedEntriesSkipped: totalMalformedEntries,
+      updatedAt: Date.now(),
+    });
+
+    // Empty journal or already caught up to EOF.
+    if (fileSize === startOffset) {
+      if (markCompleteAtEof && existing?.status !== "complete") {
+        const doneState = makeSyncState("complete");
+        kernel.writer.setJournalSyncJson(JSON.stringify(doneState));
+        return buildReport(
+          {
+            attempted: fileSize > 0 || existing !== null,
+            migrated: false,
+            status: "complete",
+            durationMs: Number((performance.now() - start).toFixed(2)),
+          },
+          doneState,
+        );
+      }
+      return buildReport(
+        {
+          durationMs: Number((performance.now() - start).toFixed(2)),
+        },
+        existing,
+      );
+    }
+
+    const idemPrefix = `journal:${prefixSha256.slice(0, 16) || "empty"}`;
+    const pendingEntries: BrokerJournalEntry[] = [];
+    let batchStartEntryIndex = cursorEntryIndex;
+
+    const flushPending = (status: SpineJournalSyncStatus): SpineJournalSyncState => {
+      const nextState = makeSyncState(status);
+      const nextJson = JSON.stringify(nextState);
+      mirror.mirrorEntries(pendingEntries, {
+        idemPrefix,
+        startEntryIndex: batchStartEntryIndex,
+        journalSyncJson: nextJson,
+      });
+      pendingEntries.length = 0;
+      batchStartEntryIndex = cursorEntryIndex;
+      return nextState;
+    };
+
+    for (const line of readJournalLinesFromFdSync(opened.fd, startOffset, fileSize)) {
+      deltaLinesRead += 1;
+      totalLinesRead += 1;
+      cursorOffset += line.bytes;
+
+      // Step 1: Frame decode — isolated from commit errors.
+      let decoded: BrokerJournalEntry[];
+      try {
+        decoded = decodeJournalLine(line.raw.toString("utf8"));
+      } catch {
+        deltaMalformedLines += 1;
+        totalMalformedLines += 1;
+        continue;
+      }
+
+      // Step 2: Logical domain validation — isolated from commit errors (never TypeError).
+      for (const entry of decoded) {
+        try {
+          validateBrokerJournalEntry(entry);
+        } catch {
+          deltaMalformedEntries += 1;
+          totalMalformedEntries += 1;
+          continue;
+        }
+        deltaEntriesDecoded += 1;
+        pendingEntries.push(entry);
+        cursorEntryIndex += 1;
+      }
+
+      // Step 3: Threshold batch commit — OUTSIDE decode/validation try/catch so commit errors always fail closed.
+      if (pendingEntries.length >= JOURNAL_FLUSH_BATCH_ENTRIES) {
+        flushPending("in_progress");
+      }
+    }
+
+    // Final EOF commit — OUTSIDE decode/validation try/catch; only marks `complete` after EOF + commit succeed.
+    const finalState = flushPending(markCompleteAtEof ? "complete" : "in_progress");
+    const seqAfter = kernel.reader.head().seq;
+
+    return buildReport(
+      {
+        attempted: true,
+        migrated: seqAfter > headBefore.seq || deltaEntriesDecoded > 0,
+        status: finalState.status,
+        journalLinesRead: deltaLinesRead,
+        journalEntriesDecoded: deltaEntriesDecoded,
+        malformedLinesSkipped: deltaMalformedLines,
+        malformedEntriesSkipped: deltaMalformedEntries,
+        durationMs: Number((performance.now() - start).toFixed(2)),
+        resultingSeq: seqAfter,
+      },
+      finalState,
+    );
+  } finally {
+    try { closeSync(opened.fd); } catch {}
+  }
 }
 
 function withRewrittenRequestUrl(req: RuntimeHttpRequestLike, nextUrl: string): RuntimeHttpRequestLike {
@@ -226,143 +606,238 @@ export async function createSpineDaemonBridge(
     return null;
   }
 
+  assertNoSymlinkPath(options.controlHome, "controlHome");
   const dbPath = options.dbPath ?? env.OPENSCOUT_SPINE_DB_PATH?.trim() ?? join(options.controlHome, "spine.sqlite");
+  const resolvedBlobsDir = options.blobsDir ?? (dbPath === ":memory:" ? undefined : join(dirname(dbPath), "blobs"));
+  assertSafeSpineStoragePaths(dbPath, resolvedBlobsDir, options.controlHome);
+
   mkdirSync(dirname(dbPath), { recursive: true });
 
   const kernel = openSpineKernel({
     dbPath,
-    blobsDir: options.blobsDir,
+    blobsDir: resolvedBlobsDir,
     nodeId: options.nodeId,
     synchronous: options.synchronous ?? "NORMAL",
   });
 
-  const migration = await runOneShotJournalMigration(kernel, options.journalPath);
-
-  const bootToken = `${Date.now().toString(36)}_${randomBytes(4).toString("hex")}`;
-  const mirror = mode === "shadow"
-    ? kernel.createShadowMirror({ idemPrefix: `shadow_${bootToken}` })
-    : null;
-
-  const gcIntervalMs = mode === "primary" ? resolveGcIntervalMs(options.endpointGcIntervalMs, env) : 0;
-  const gcStats: SpineEndpointGcStats = {
-    enabled: mode === "primary" && gcIntervalMs > 0,
-    intervalMs: gcIntervalMs,
-    runs: 0,
-    deletedTotal: 0,
-    lastRunAt: null,
-    lastDeleted: 0,
-  };
-
-  let closed = false;
-
-  const runEndpointGc = (now: number = Date.now()) => {
-    if (closed) return { deleted: 0, deletedIds: [], seq: null };
-    const result = kernel.writer.gcExpiredEndpoints(now);
-    gcStats.runs += 1;
-    gcStats.deletedTotal += result.deleted;
-    gcStats.lastRunAt = now;
-    gcStats.lastDeleted = result.deleted;
-    return result;
-  };
-
   let gcTimer: ReturnType<typeof setInterval> | null = null;
-  if (gcStats.enabled) {
-    gcTimer = setInterval(() => {
-      try {
-        runEndpointGc(Date.now());
-      } catch (error) {
-        options.log?.(`[openscout-runtime] spine endpoint GC failed: ${error instanceof Error ? error.message : String(error)}`);
-      }
-    }, gcIntervalMs);
-    gcTimer.unref?.();
-  }
+  try {
+    const bootToken = `${Date.now().toString(36)}_${randomBytes(4).toString("hex")}`;
+    const mirror = kernel.createShadowMirror({ idemPrefix: `shadow_${bootToken}` });
 
-  const status = (): SpineDaemonStatus => ({
-    mode,
-    dbName: basename(dbPath),
-    head: kernel.reader.head(),
-    shadow: mirror?.getStats() ?? null,
-    migration: { ...migration },
-    endpointGc: { ...gcStats },
-  });
+    let latestMigration = reconcileJournalWithCheckpoint({
+      kernel,
+      mirror,
+      mode,
+      journalPath: options.journalPath,
+      controlHome: options.controlHome,
+    });
 
-  const handleNodeRequest = async (
-    req: RuntimeHttpRequestLike,
-    res: RuntimeHttpResponseLike,
-  ): Promise<boolean> => {
-    const rawUrl = req.url ?? "/";
-    const parsedUrl = new URL(rawUrl, "http://localhost");
-    const match = resolveMountedSpinePath(parsedUrl.pathname, mode);
-    if (!match) {
-      return false;
+    const gcIntervalMs = mode === "primary" ? resolveGcIntervalMs(options.endpointGcIntervalMs, env) : 0;
+    const gcStats: SpineEndpointGcStats = {
+      enabled: mode === "primary" && gcIntervalMs > 0,
+      intervalMs: gcIntervalMs,
+      runs: 0,
+      deletedTotal: 0,
+      lastRunAt: null,
+      lastDeleted: 0,
+    };
+
+    let closed = false;
+    let reconcileNeeded = false;
+    let shadowErrorCount = 0;
+    let shadowLastError: string | null = null;
+
+    const runEndpointGc = (now: number = Date.now()) => {
+      if (closed) return { deleted: 0, deletedIds: [], seq: null };
+      const result = kernel.writer.gcExpiredEndpoints(now);
+      gcStats.runs += 1;
+      gcStats.deletedTotal += result.deleted;
+      gcStats.lastRunAt = now;
+      gcStats.lastDeleted = result.deleted;
+      return result;
+    };
+
+    if (gcStats.enabled) {
+      gcTimer = setInterval(() => {
+        try {
+          runEndpointGc(Date.now());
+        } catch (error) {
+          options.log?.(`[openscout-runtime] spine endpoint GC failed: ${error instanceof Error ? error.message : String(error)}`);
+        }
+      }, gcIntervalMs);
+      gcTimer.unref?.();
     }
 
-    const method = (req.method ?? "GET").toUpperCase();
-    if (match.kind === "status") {
-      if (method !== "GET" && method !== "HEAD") {
+    const reconcileJournal = (): SpineDaemonMigrationReport => {
+      if (closed) {
+        throw new Error("SpineDaemonBridge is closed.");
+      }
+      const report = reconcileJournalWithCheckpoint({
+        kernel,
+        mirror,
+        mode,
+        journalPath: options.journalPath,
+        controlHome: options.controlHome,
+      });
+      latestMigration = report;
+      reconcileNeeded = false;
+      return report;
+    };
+
+    const canonicalizeGateTarget = (rawUrl: string): string => canonicalizeSpineGateTarget(rawUrl, mode);
+
+    const status = (): SpineDaemonStatus => {
+      const mirrorStats = mode === "shadow" ? mirror.getStats() : null;
+      return {
+        mode,
+        dbName: basename(dbPath),
+        head: kernel.reader.head(),
+        shadow: mirrorStats
+          ? {
+              ...mirrorStats,
+              errorCount: mirrorStats.errorCount + shadowErrorCount,
+              lastError: shadowLastError ?? mirrorStats.lastError,
+              reconcileNeeded,
+            }
+          : null,
+        migration: { ...latestMigration },
+        journalSync: parseJournalSyncState(kernel.writer.getJournalSyncJson()),
+        endpointGc: { ...gcStats },
+      };
+    };
+
+    const handleNodeRequest = async (
+      req: RuntimeHttpRequestLike,
+      res: RuntimeHttpResponseLike,
+    ): Promise<boolean> => {
+      const rawUrl = req.url ?? "/";
+      const parsedUrl = new URL(rawUrl, "http://localhost");
+      const match = resolveMountedSpinePath(parsedUrl.pathname, mode);
+      if (!match) {
+        return false;
+      }
+
+      if (options.startupGate) {
+        const gateTarget = canonicalizeGateTarget(rawUrl);
+        if (!options.startupGate.admits(req.method, gateTarget)) {
+          const startup = options.startupGate.snapshot();
+          const head = kernel.reader.head();
+          res.writeHead(503, {
+            "Content-Type": "application/json; charset=utf-8",
+            "Cache-Control": "no-store",
+            ...spineResponseHeaders(head),
+          });
+          res.end(JSON.stringify({
+            error: "broker_restoring",
+            detail: startup.nextRetryAt !== undefined
+              ? "Dispatch is paused while SQLite recovers. Scout retries automatically. Retry the same request ID once mutationsAdmitted is true."
+              : "This route requires context that is still restoring. Registration and covered reads are available as reported by startup capabilities.",
+            startup,
+            retryable: true,
+          }));
+          return true;
+        }
+      }
+
+      const method = (req.method ?? "GET").toUpperCase();
+      if (match.kind === "status") {
+        if (method !== "GET" && method !== "HEAD") {
+          const head = kernel.reader.head();
+          res.writeHead(405, {
+            "Content-Type": "application/json; charset=utf-8",
+            Allow: "GET, HEAD",
+            ...spineResponseHeaders(head),
+          });
+          res.end(JSON.stringify({ error: "method_not_allowed", message: "GET required for spine status." }));
+          return true;
+        }
+        const snapshot = status();
+        res.writeHead(200, {
+          "Content-Type": "application/json; charset=utf-8",
+          "Cache-Control": "no-store",
+          ...spineResponseHeaders(snapshot.head),
+        });
+        res.end(method === "HEAD" ? undefined : JSON.stringify(snapshot));
+        return true;
+      }
+
+      if (mode === "shadow" && method !== "GET" && method !== "HEAD") {
         const head = kernel.reader.head();
         res.writeHead(405, {
           "Content-Type": "application/json; charset=utf-8",
           Allow: "GET, HEAD",
           ...spineResponseHeaders(head),
         });
-        res.end(JSON.stringify({ error: "method_not_allowed", message: "GET required for spine status." }));
+        res.end(JSON.stringify({
+          error: "read_only_shadow",
+          message: "Spine is in read-only shadow mode; submit mutations to the legacy broker routes.",
+        }));
         return true;
       }
-      const snapshot = status();
-      res.writeHead(200, {
-        "Content-Type": "application/json; charset=utf-8",
-        "Cache-Control": "no-store",
-        ...spineResponseHeaders(snapshot.head),
-      });
-      res.end(method === "HEAD" ? undefined : JSON.stringify(snapshot));
-      return true;
+
+      const rewrittenUrl = `${match.rewrittenPath}${parsedUrl.search}`;
+      return kernel.handleNodeRequest(withRewrittenRequestUrl(req, rewrittenUrl), res);
+    };
+
+    options.log?.(
+      `[openscout-runtime] spine mode=${mode} seq=${kernel.reader.head().seq}`
+      + (latestMigration.migrated
+        ? ` migrated=${latestMigration.journalEntriesDecoded} status=${latestMigration.status} (${latestMigration.durationMs}ms)`
+        : ""),
+    );
+
+    return {
+      mode,
+      dbPath,
+      kernel,
+      mirror: mode === "shadow" ? mirror : null,
+      get migration() {
+        return latestMigration;
+      },
+      canonicalizeGateTarget,
+      reconcileJournal,
+      notifyCommitted(entries: BrokerJournalEntry[]) {
+        if (closed || mode !== "shadow") return;
+        // When backed by a live broker-journal.jsonl file, reconcile directly from the
+        // persisted byte offset so live mirroring stays atomically checkpointed and any
+        // prior mirror error self-heals in exact journal order on the next commit.
+        if (options.journalPath && lstatExists(options.journalPath)) {
+          try {
+            reconcileJournal();
+            return;
+          } catch (error) {
+            reconcileNeeded = true;
+            shadowErrorCount += 1;
+            shadowLastError = error instanceof Error ? error.message : String(error);
+            return;
+          }
+        }
+        const beforeErr = mirror.getStats().errorCount;
+        mirror.notifyCommitted(entries);
+        if (mirror.getStats().errorCount > beforeErr) {
+          reconcileNeeded = true;
+        }
+      },
+      handleNodeRequest,
+      runEndpointGc,
+      status,
+      close() {
+        if (closed) return;
+        closed = true;
+        if (gcTimer) {
+          clearInterval(gcTimer);
+          gcTimer = null;
+        }
+        kernel.close();
+      },
+    };
+  } catch (error) {
+    if (gcTimer) {
+      clearInterval(gcTimer);
+      gcTimer = null;
     }
-
-    if (mode === "shadow" && method !== "GET" && method !== "HEAD") {
-      const head = kernel.reader.head();
-      res.writeHead(405, {
-        "Content-Type": "application/json; charset=utf-8",
-        Allow: "GET, HEAD",
-        ...spineResponseHeaders(head),
-      });
-      res.end(JSON.stringify({
-        error: "read_only_shadow",
-        message: "Spine is in read-only shadow mode; submit mutations to the legacy broker routes.",
-      }));
-      return true;
-    }
-
-    const rewrittenUrl = `${match.rewrittenPath}${parsedUrl.search}`;
-    return kernel.handleNodeRequest(withRewrittenRequestUrl(req, rewrittenUrl), res);
-  };
-
-  options.log?.(
-    `[openscout-runtime] spine mode=${mode} seq=${kernel.reader.head().seq}`
-    + (migration.migrated ? ` migrated=${migration.journalEntriesDecoded} (${migration.durationMs}ms)` : ""),
-  );
-
-  return {
-    mode,
-    dbPath,
-    kernel,
-    mirror,
-    migration,
-    notifyCommitted(entries: BrokerJournalEntry[]) {
-      if (closed || !mirror) return;
-      mirror.notifyCommitted(entries);
-    },
-    handleNodeRequest,
-    runEndpointGc,
-    status,
-    close() {
-      if (closed) return;
-      closed = true;
-      if (gcTimer) {
-        clearInterval(gcTimer);
-        gcTimer = null;
-      }
-      kernel.close();
-    },
-  };
+    kernel.close();
+    throw error;
+  }
 }

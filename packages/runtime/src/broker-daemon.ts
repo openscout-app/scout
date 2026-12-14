@@ -5699,10 +5699,9 @@ async function routeBrokerHttpRequest(
   request: RuntimeHttpRequestLike,
   response: RuntimeHttpResponseLike,
 ): Promise<void> {
-  if (spineBridge && await spineBridge.handleNodeRequest(request, response)) {
-    return;
-  }
-  if (!startupTrafficGate.admits(request.method, request.url ?? "/")) {
+  const rawUrl = request.url ?? "/";
+  const gateTarget = spineBridge?.canonicalizeGateTarget(rawUrl) ?? rawUrl;
+  if (!startupTrafficGate.admits(request.method, gateTarget)) {
     const startup = startupTrafficGate.snapshot();
     json(response, 503, {
       error: "broker_restoring",
@@ -5712,6 +5711,9 @@ async function routeBrokerHttpRequest(
       startup,
       retryable: true,
     });
+    return;
+  }
+  if (spineBridge && await spineBridge.handleNodeRequest(request, response)) {
     return;
   }
   await routeRequest(request, response).catch((error) => {

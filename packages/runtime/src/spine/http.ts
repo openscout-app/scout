@@ -279,6 +279,15 @@ function safeReadHead(reader: SpineReaderPool): SpineHead {
   }
 }
 
+const RESERVED_WRAPPED_ENVELOPE_KEYS = new Set([
+  "op",
+  "operation",
+  "idem",
+  "requesterId",
+  "requestId",
+  "ts",
+]);
+
 function normalizeIncomingCommand(raw: unknown): SpineCommand {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
     return raw as SpineCommand;
@@ -297,14 +306,28 @@ function normalizeIncomingCommand(raw: unknown): SpineCommand {
   const payload = obj.payload;
   if (payload && typeof payload === "object" && !Array.isArray(payload)) {
     const p = payload as Record<string, unknown>;
+    if ("op" in p || "operation" in p) {
+      throw new SpineError(
+        400,
+        "invalid_command",
+        "Wrapped command payload must not include reserved envelope field op or operation.",
+      );
+    }
     const wrapsRecord = obj.operation.endsWith(".put")
       || obj.operation === "message.post"
       || obj.operation === "invocation.create"
       || obj.operation === "quota.record";
     if (wrapsRecord && !("record" in p)) {
-      return { ...base, record: p } as unknown as SpineCommand;
+      return { record: p, ...base } as unknown as SpineCommand;
     }
-    return { ...base, ...p } as unknown as SpineCommand;
+    const projected: Record<string, unknown> = {};
+    for (const [key, value] of Object.entries(p)) {
+      if (!RESERVED_WRAPPED_ENVELOPE_KEYS.has(key)) {
+        projected[key] = value;
+      }
+    }
+    // Always place authoritative outer envelope fields LAST so payload can never override op/idem/requesterId/requestId/ts.
+    return { ...projected, ...base } as unknown as SpineCommand;
   }
   return base as unknown as SpineCommand;
 }

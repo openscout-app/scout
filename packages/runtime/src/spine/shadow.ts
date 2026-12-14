@@ -201,6 +201,174 @@ function buildUnifiedActorRecord(
   return base;
 }
 
+export class JournalEntryValidationError extends Error {
+  constructor(
+    readonly entryKind: string,
+    message: string,
+  ) {
+    super(message);
+    this.name = "JournalEntryValidationError";
+  }
+}
+
+function isRecordObject(value: unknown): value is Record<string, unknown> {
+  return Boolean(value && typeof value === "object" && !Array.isArray(value));
+}
+
+function assertNonEmptyStr(value: unknown, kind: string, field: string): void {
+  if (typeof value !== "string" || value.trim().length === 0) {
+    throw new JournalEntryValidationError(kind, `Journal entry "${kind}" missing required non-empty string "${field}".`);
+  }
+}
+
+function assertFiniteNum(value: unknown, kind: string, field: string): void {
+  if (typeof value !== "number" || !Number.isFinite(value)) {
+    throw new JournalEntryValidationError(kind, `Journal entry "${kind}" missing required finite number "${field}".`);
+  }
+}
+
+function assertNestedObject(value: unknown, kind: string, field: string): Record<string, unknown> {
+  if (!isRecordObject(value)) {
+    throw new JournalEntryValidationError(kind, `Journal entry "${kind}" missing required object "${field}".`);
+  }
+  return value;
+}
+
+/**
+ * Validates required domain fields on a decoded legacy journal entry BEFORE
+ * translation touches nested properties (prevents uncaught TypeError on
+ * syntactically valid JSON with missing domain fields).
+ */
+export function validateBrokerJournalEntry(entry: unknown): asserts entry is BrokerJournalEntry {
+  if (!isRecordObject(entry) || typeof entry.kind !== "string" || entry.kind.trim().length === 0) {
+    throw new JournalEntryValidationError("unknown", "Journal entry must be an object with a non-empty string kind.");
+  }
+  const kind = entry.kind;
+  switch (kind) {
+    case "node.upsert": {
+      const n = assertNestedObject(entry.node, kind, "node");
+      assertNonEmptyStr(n.id, kind, "node.id");
+      assertNonEmptyStr(n.meshId, kind, "node.meshId");
+      assertNonEmptyStr(n.name, kind, "node.name");
+      assertNonEmptyStr(n.advertiseScope, kind, "node.advertiseScope");
+      break;
+    }
+    case "actor.upsert": {
+      const a = assertNestedObject(entry.actor, kind, "actor");
+      assertNonEmptyStr(a.id, kind, "actor.id");
+      assertNonEmptyStr(a.kind, kind, "actor.kind");
+      assertNonEmptyStr(a.displayName, kind, "actor.displayName");
+      break;
+    }
+    case "agent.upsert": {
+      const a = assertNestedObject(entry.agent, kind, "agent");
+      assertNonEmptyStr(a.id, kind, "agent.id");
+      assertNonEmptyStr(a.kind, kind, "agent.kind");
+      assertNonEmptyStr(a.displayName, kind, "agent.displayName");
+      break;
+    }
+    case "agent.delete":
+      assertNonEmptyStr(entry.agentId, kind, "agentId");
+      break;
+    case "actor.delete":
+      assertNonEmptyStr(entry.actorId, kind, "actorId");
+      break;
+    case "agent.endpoint.upsert": {
+      const ep = assertNestedObject(entry.endpoint, kind, "endpoint");
+      assertNonEmptyStr(ep.id, kind, "endpoint.id");
+      assertNonEmptyStr(ep.agentId, kind, "endpoint.agentId");
+      assertNonEmptyStr(ep.nodeId, kind, "endpoint.nodeId");
+      assertNonEmptyStr(ep.transport, kind, "endpoint.transport");
+      assertNonEmptyStr(ep.state, kind, "endpoint.state");
+      break;
+    }
+    case "agent.endpoint.delete":
+      assertNonEmptyStr(entry.endpointId, kind, "endpointId");
+      break;
+    case "conversation.upsert": {
+      const c = assertNestedObject(entry.conversation, kind, "conversation");
+      assertNonEmptyStr(c.id, kind, "conversation.id");
+      assertNonEmptyStr(c.kind, kind, "conversation.kind");
+      assertNonEmptyStr(c.title, kind, "conversation.title");
+      assertNonEmptyStr(c.visibility, kind, "conversation.visibility");
+      assertNonEmptyStr(c.shareMode, kind, "conversation.shareMode");
+      assertNonEmptyStr(c.authorityNodeId, kind, "conversation.authorityNodeId");
+      break;
+    }
+    case "conversation.read_cursor.upsert": {
+      const cur = assertNestedObject(entry.cursor, kind, "cursor");
+      assertNonEmptyStr(cur.conversationId, kind, "cursor.conversationId");
+      assertNonEmptyStr(cur.actorId, kind, "cursor.actorId");
+      assertFiniteNum(cur.lastReadAt, kind, "cursor.lastReadAt");
+      break;
+    }
+    case "message.record": {
+      const m = assertNestedObject(entry.message, kind, "message");
+      assertNonEmptyStr(m.id, kind, "message.id");
+      assertNonEmptyStr(m.conversationId, kind, "message.conversationId");
+      assertNonEmptyStr(m.actorId, kind, "message.actorId");
+      assertNonEmptyStr(m.originNodeId, kind, "message.originNodeId");
+      assertNonEmptyStr(m.class, kind, "message.class");
+      assertNonEmptyStr(m.visibility, kind, "message.visibility");
+      assertNonEmptyStr(m.policy, kind, "message.policy");
+      assertFiniteNum(m.createdAt, kind, "message.createdAt");
+      if (typeof m.body !== "string" && m.body !== null) {
+        throw new JournalEntryValidationError(kind, `Journal entry "${kind}" requires string or null "message.body".`);
+      }
+      break;
+    }
+    case "invocation.record": {
+      const inv = assertNestedObject(entry.invocation, kind, "invocation");
+      assertNonEmptyStr(inv.id, kind, "invocation.id");
+      assertNonEmptyStr(inv.requesterId, kind, "invocation.requesterId");
+      assertNonEmptyStr(inv.requesterNodeId, kind, "invocation.requesterNodeId");
+      assertNonEmptyStr(inv.targetAgentId, kind, "invocation.targetAgentId");
+      assertNonEmptyStr(inv.action, kind, "invocation.action");
+      if (typeof inv.task !== "string") {
+        throw new JournalEntryValidationError(kind, `Journal entry "${kind}" requires string "invocation.task".`);
+      }
+      assertFiniteNum(inv.createdAt, kind, "invocation.createdAt");
+      break;
+    }
+    case "flight.record": {
+      const flt = assertNestedObject(entry.flight, kind, "flight");
+      assertNonEmptyStr(flt.id, kind, "flight.id");
+      assertNonEmptyStr(flt.invocationId, kind, "flight.invocationId");
+      assertNonEmptyStr(flt.requesterId, kind, "flight.requesterId");
+      assertNonEmptyStr(flt.targetAgentId, kind, "flight.targetAgentId");
+      assertNonEmptyStr(flt.state, kind, "flight.state");
+      break;
+    }
+    case "deliveries.record": {
+      if (!Array.isArray(entry.deliveries)) {
+        throw new JournalEntryValidationError(kind, `Journal entry "${kind}" requires array "deliveries".`);
+      }
+      for (const del of entry.deliveries) {
+        const d = assertNestedObject(del, kind, "deliveries[]");
+        assertNonEmptyStr(d.id, kind, "deliveries[].id");
+        assertNonEmptyStr(d.targetId, kind, "deliveries[].targetId");
+        assertNonEmptyStr(d.transport, kind, "deliveries[].transport");
+        assertNonEmptyStr(d.status, kind, "deliveries[].status");
+      }
+      break;
+    }
+    case "delivery.status.update":
+      assertNonEmptyStr(entry.deliveryId, kind, "deliveryId");
+      assertNonEmptyStr(entry.status, kind, "status");
+      break;
+    default:
+      break;
+  }
+}
+
+export type SpineMirrorBatchOptions = {
+  idemPrefix?: string;
+  /** Optional 0-based journal entry index for deterministic source-derived idempotency keys. */
+  startEntryIndex?: number;
+  /** Optional JSON string written atomically to `store_meta.journal_sync_json` in the same SQLite transaction. */
+  journalSyncJson?: string;
+};
+
 /**
  * Opt-in Wave 1 shadow mirror. Implements `BrokerCommittedEntryPublisher` so the
  * legacy commit path can mirror every committed journal batch into Spine without
@@ -236,9 +404,15 @@ export class SpineShadowMirror implements BrokerCommittedEntryPublisher {
     }
   }
 
-  mirrorEntries(entries: readonly BrokerJournalEntry[]): number {
-    if (entries.length === 0) return 0;
-    const prefix = this.options.idemPrefix ?? "shadow";
+  mirrorEntries(entries: readonly BrokerJournalEntry[], options?: SpineMirrorBatchOptions): number {
+    if (entries.length === 0) {
+      if (options?.journalSyncJson !== undefined) {
+        this.writer.setJournalSyncJson(options.journalSyncJson);
+      }
+      return 0;
+    }
+    const prefix = options?.idemPrefix ?? this.options.idemPrefix ?? "shadow";
+    const deterministicBase = options?.startEntryIndex;
     const commands: SpineCommand[] = [];
     let mirrored = 0;
 
@@ -280,8 +454,19 @@ export class SpineShadowMirror implements BrokerCommittedEntryPublisher {
       return [...ids];
     };
 
-    for (const entry of entries) {
-      const mapped = this.translateEntry(entry, prefix, {
+    for (let idx = 0; idx < entries.length; idx += 1) {
+      const entry = entries[idx]!;
+      validateBrokerJournalEntry(entry);
+      let subIndex = 0;
+      const makeIdem = (kind: string, id: string): string => {
+        if (deterministicBase !== undefined) {
+          const key = `${prefix}:${deterministicBase + idx}:${subIndex}:${kind}:${id}`;
+          subIndex += 1;
+          return key;
+        }
+        return this.nextIdem(prefix, kind, id);
+      };
+      const mapped = this.translateEntry(entry, makeIdem, {
         readActor,
         setActor: (id, rec) => batchActors.set(id, rec),
         readDelivery,
@@ -309,11 +494,15 @@ export class SpineShadowMirror implements BrokerCommittedEntryPublisher {
     }
 
     if (commands.length > 0) {
-      const results = this.writer.commitBatch(commands);
+      const results = this.writer.commitBatch(commands, {
+        journalSyncJson: options?.journalSyncJson,
+      });
       const last = results[results.length - 1];
       if (last) {
         this.stats.lastSeq = last.seq;
       }
+    } else if (options?.journalSyncJson !== undefined) {
+      this.writer.setJournalSyncJson(options.journalSyncJson);
     }
 
     this.stats.mirroredBatches += 1;
@@ -328,7 +517,7 @@ export class SpineShadowMirror implements BrokerCommittedEntryPublisher {
 
   private translateEntry(
     entry: BrokerJournalEntry,
-    prefix: string,
+    makeIdem: (kind: string, id: string) => string,
     overlay: {
       readActor: (id: string) => SpineRecordObject | null;
       setActor: (id: string, record: SpineRecordObject | null) => void;
@@ -345,7 +534,7 @@ export class SpineShadowMirror implements BrokerCommittedEntryPublisher {
         const record: SpineNodeRecord = { ...node };
         return [{
           op: "node.put",
-          idem: this.nextIdem(prefix, entry.kind, node.id),
+          idem: makeIdem(entry.kind, node.id),
           record,
         }];
       }
@@ -357,7 +546,7 @@ export class SpineShadowMirror implements BrokerCommittedEntryPublisher {
         overlay.setActor(entry.actor.id, record);
         return [{
           op: "actor.put",
-          idem: this.nextIdem(prefix, entry.kind, entry.actor.id),
+          idem: makeIdem(entry.kind, entry.actor.id),
           record,
         }];
       }
@@ -378,7 +567,7 @@ export class SpineShadowMirror implements BrokerCommittedEntryPublisher {
         overlay.setActor(entry.agent.id, record);
         return [{
           op: "actor.put",
-          idem: this.nextIdem(prefix, entry.kind, entry.agent.id),
+          idem: makeIdem(entry.kind, entry.agent.id),
           record,
         }];
       }
@@ -392,14 +581,14 @@ export class SpineShadowMirror implements BrokerCommittedEntryPublisher {
           overlay.setActor(entry.agentId, stripped);
           cmds.push({
             op: "actor.put",
-            idem: this.nextIdem(prefix, entry.kind, `${entry.agentId}:strip`),
+            idem: makeIdem(entry.kind, `${entry.agentId}:strip`),
             record: stripped,
           });
         } else if (existing) {
           overlay.setActor(entry.agentId, null);
           cmds.push({
             op: "actor.del",
-            idem: this.nextIdem(prefix, entry.kind, entry.agentId),
+            idem: makeIdem(entry.kind, entry.agentId),
             id: entry.agentId,
           });
         }
@@ -408,7 +597,7 @@ export class SpineShadowMirror implements BrokerCommittedEntryPublisher {
           overlay.trackEndpointDelete(epId);
           cmds.push({
             op: "endpoint.del",
-            idem: this.nextIdem(prefix, "agent.delete.ep", epId),
+            idem: makeIdem("agent.delete.ep", epId),
             id: epId,
           });
         }
@@ -423,14 +612,14 @@ export class SpineShadowMirror implements BrokerCommittedEntryPublisher {
           overlay.setActor(entry.actorId, stripped);
           return [{
             op: "actor.put",
-            idem: this.nextIdem(prefix, entry.kind, `${entry.actorId}:strip`),
+            idem: makeIdem(entry.kind, `${entry.actorId}:strip`),
             record: stripped,
           }];
         }
         overlay.setActor(entry.actorId, null);
         return [{
           op: "actor.del",
-          idem: this.nextIdem(prefix, entry.kind, entry.actorId),
+          idem: makeIdem(entry.kind, entry.actorId),
           id: entry.actorId,
         }];
       }
@@ -446,7 +635,7 @@ export class SpineShadowMirror implements BrokerCommittedEntryPublisher {
         overlay.trackEndpointUpsert(ep.agentId, ep.id);
         return [{
           op: "endpoint.put",
-          idem: this.nextIdem(prefix, entry.kind, ep.id),
+          idem: makeIdem(entry.kind, ep.id),
           record,
         }];
       }
@@ -455,7 +644,7 @@ export class SpineShadowMirror implements BrokerCommittedEntryPublisher {
         overlay.trackEndpointDelete(entry.endpointId);
         return [{
           op: "endpoint.del",
-          idem: this.nextIdem(prefix, entry.kind, entry.endpointId),
+          idem: makeIdem(entry.kind, entry.endpointId),
           id: entry.endpointId,
         }];
 
@@ -464,7 +653,7 @@ export class SpineShadowMirror implements BrokerCommittedEntryPublisher {
         const record: SpineConversationRecord = { ...conv };
         return [{
           op: "conversation.put",
-          idem: this.nextIdem(prefix, entry.kind, conv.id),
+          idem: makeIdem(entry.kind, conv.id),
           record,
         }];
       }
@@ -480,7 +669,7 @@ export class SpineShadowMirror implements BrokerCommittedEntryPublisher {
         };
         return [{
           op: "member.put",
-          idem: this.nextIdem(prefix, entry.kind, memberCompositeId(cur.conversationId, cur.actorId)),
+          idem: makeIdem(entry.kind, memberCompositeId(cur.conversationId, cur.actorId)),
           record,
         }];
       }
@@ -490,7 +679,7 @@ export class SpineShadowMirror implements BrokerCommittedEntryPublisher {
         const record: SpineMessageRecord = { ...msg };
         return [{
           op: "message.post",
-          idem: this.nextIdem(prefix, entry.kind, msg.id),
+          idem: makeIdem(entry.kind, msg.id),
           allowExistingId: true,
           record,
           ts: msg.createdAt,
@@ -508,7 +697,7 @@ export class SpineShadowMirror implements BrokerCommittedEntryPublisher {
         };
         return [{
           op: "invocation.create",
-          idem: this.nextIdem(prefix, entry.kind, inv.id),
+          idem: makeIdem(entry.kind, inv.id),
           allowExistingId: true,
           record,
           ts: inv.createdAt,
@@ -527,7 +716,7 @@ export class SpineShadowMirror implements BrokerCommittedEntryPublisher {
         };
         return [{
           op: "flight.put",
-          idem: this.nextIdem(prefix, entry.kind, projected.id),
+          idem: makeIdem(entry.kind, projected.id),
           record,
         }];
       }
@@ -548,7 +737,7 @@ export class SpineShadowMirror implements BrokerCommittedEntryPublisher {
           overlay.setDelivery(del.id, record);
           return {
             op: "delivery.put" as const,
-            idem: this.nextIdem(prefix, entry.kind, del.id),
+            idem: makeIdem(entry.kind, del.id),
             record,
           };
         });
@@ -579,7 +768,7 @@ export class SpineShadowMirror implements BrokerCommittedEntryPublisher {
         overlay.setDelivery(entry.deliveryId, next);
         return [{
           op: "delivery.put",
-          idem: this.nextIdem(prefix, entry.kind, entry.deliveryId),
+          idem: makeIdem(entry.kind, entry.deliveryId),
           record: next,
         }];
       }

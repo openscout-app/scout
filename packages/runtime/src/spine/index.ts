@@ -7,6 +7,7 @@ import type { SpineOpenOptions } from "./types.js";
 import { SpineWriter } from "./writer.js";
 
 export * from "./types.js";
+export * from "./path-safety.js";
 export * from "./schema.js";
 export * from "./blobs.js";
 export * from "./writer.js";

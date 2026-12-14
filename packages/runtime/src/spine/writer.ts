@@ -5,7 +5,14 @@ import {
   type ControlPlaneSqliteDatabase,
 } from "../sqlite-adapter.js";
 import { SpineBlobStore } from "./blobs.js";
-import { applySpineWriterPragmas, initializeSpineSchema, readSpineHead } from "./schema.js";
+import { assertSafeSpineStoragePaths } from "./path-safety.js";
+import {
+  applySpineWriterPragmas,
+  initializeSpineSchema,
+  readSpineHead,
+  SPINE_JOURNAL_SYNC_READ_SQL,
+  SPINE_JOURNAL_SYNC_WRITE_SQL,
+} from "./schema.js";
 import {
   memberCompositeId,
   SPINE_COLLECTIONS,
@@ -149,6 +156,8 @@ export function buildSpineWriterAuditQueries(): SpineAuditQueryEntry[] {
     { name: "writer.compact_log_count", sql: SPINE_COMPACT_LOG_COUNT_SQL, params: [10] },
     { name: "writer.compact_log_delete", sql: SPINE_COMPACT_LOG_DELETE_SQL, params: [10] },
     { name: "writer.update_min_retained_seq", sql: SPINE_UPDATE_MIN_RETAINED_SEQ_SQL, params: [10] },
+    { name: "writer.journal_sync_read", sql: SPINE_JOURNAL_SYNC_READ_SQL, params: [] },
+    { name: "writer.journal_sync_write", sql: SPINE_JOURNAL_SYNC_WRITE_SQL, params: ["{}"] },
     { name: "writer.insert_log_cmd", sql: SPINE_INSERT_LOG_CMD_SQL, params: [100, "node", "n1", 1, "put", '["a","node.put","k"]'] },
     { name: "writer.insert_log_gc", sql: SPINE_INSERT_LOG_GC_SQL, params: [100, "e1", 2] },
     { name: "writer.insert_receipt", sql: SPINE_INSERT_RECEIPT_SQL, params: ["anon", "node.put", "k", "h", 1, "node", "n1", 1, "{}", 100] },
@@ -608,6 +617,7 @@ export class SpineWriter {
     this.dbPath = options.dbPath;
     this.inlineBodyLimitBytes = options.inlineBodyLimitBytes ?? SPINE_INLINE_BODY_LIMIT_BYTES;
     const blobsDir = options.blobsDir ?? (options.dbPath === ":memory:" ? null : join(dirname(options.dbPath), "blobs"));
+    assertSafeSpineStoragePaths(options.dbPath, blobsDir);
     this.blobs = new SpineBlobStore(blobsDir);
     this.db = openRuntimeSqliteDatabase(options.dbPath, { create: true });
     applySpineWriterPragmas(this.db, options.synchronous ?? "NORMAL");
@@ -620,6 +630,19 @@ export class SpineWriter {
     return readSpineHead(this.db);
   }
 
+  getJournalSyncJson(): string | null {
+    if (this.closed) throw new Error("SpineWriter is closed.");
+    const row = this.db.query<{ journal_sync_json: string | null }>(SPINE_JOURNAL_SYNC_READ_SQL).get();
+    return row?.journal_sync_json ?? null;
+  }
+
+  setJournalSyncJson(json: string | null): void {
+    if (this.closed) throw new Error("SpineWriter is closed.");
+    this.inImmediateTx(() => {
+      this.db.query(SPINE_JOURNAL_SYNC_WRITE_SQL).run(json);
+    });
+  }
+
   subscribeHead(listener: SpineHeadListener): () => void {
     this.listeners.add(listener);
     return () => { this.listeners.delete(listener); };
@@ -629,9 +652,17 @@ export class SpineWriter {
     return this.commitBatch([command])[0]!;
   }
 
-  commitBatch(commands: readonly SpineCommand[]): SpineCommitResult[] {
+  commitBatch(
+    commands: readonly SpineCommand[],
+    options?: { journalSyncJson?: string },
+  ): SpineCommitResult[] {
     if (this.closed) throw new Error("SpineWriter is closed.");
-    if (commands.length === 0) return [];
+    if (commands.length === 0) {
+      if (options?.journalSyncJson !== undefined) {
+        this.setJournalSyncJson(options.journalSyncJson);
+      }
+      return [];
+    }
 
     // Phase 1 (outside SQLite tx): validate & offload bodies > inlineBodyLimitBytes to blobs/.
     const preparedMessages = new Map<number, PrePreparedMessage>();
@@ -661,6 +692,9 @@ export class SpineWriter {
           const res = this.applyCommandInTx(commands[i]!, preparedMessages.get(i));
           results.push(res);
           if (!res.replayed) highestNewSeq = res.seq;
+        }
+        if (options?.journalSyncJson !== undefined) {
+          this.db.query(SPINE_JOURNAL_SYNC_WRITE_SQL).run(options.journalSyncJson);
         }
       });
     } catch (error) {

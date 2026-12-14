@@ -329,6 +329,54 @@ describe("Spine HTTP 6-shape router & unified replay-into-live SSE stream", () =
       }));
       expect(missingRec.status).toBe(400);
 
+      // B5: Wrapped client command payload cannot override outer operation/op.
+      const opOverrideRes = await kernel.httpHandler(new Request("http://spine.local/v1/commands", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          operation: "actor.put",
+          idem: "b5_op_override",
+          payload: {
+            op: "node.put",
+            record: { id: "n_spoof", meshId: "m", name: "Spoof", advertiseScope: "local" },
+          },
+        }),
+      }));
+      expect(opOverrideRes.status).toBe(400);
+      expect(kernel.reader.get("node", "n_spoof").record).toBeNull();
+      expect(kernel.reader.get("actor", "n_spoof").record).toBeNull();
+
+      // B5: Wrapped client command payload cannot override outer idem (shared outer idem -> 409 idempotency_conflict).
+      const idemFirstRes = await kernel.httpHandler(new Request("http://spine.local/v1/commands", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          operation: "actor.put",
+          idem: "outer",
+          payload: {
+            record: { id: "a_b5", kind: "agent", displayName: "One" },
+          },
+        }),
+      }));
+      expect(idemFirstRes.status).toBe(201);
+
+      const idemConflictRes = await kernel.httpHandler(new Request("http://spine.local/v1/commands", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          operation: "actor.put",
+          idem: "outer",
+          payload: {
+            idem: "inner",
+            record: { id: "a_b5", kind: "agent", displayName: "Two" },
+          },
+        }),
+      }));
+      expect(idemConflictRes.status).toBe(409);
+      const idemConflictBody = (await idemConflictRes.json()) as { error: string };
+      expect(idemConflictBody.error).toBe("idempotency_conflict");
+      expect(kernel.reader.get("actor", "a_b5").record?.displayName).toBe("One");
+
       // Non-string message body (123) -> 400 (never silently coerced to "").
       const badBody = await kernel.httpHandler(new Request("http://spine.local/v1/commands", {
         method: "POST",
