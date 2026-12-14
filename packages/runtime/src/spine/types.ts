@@ -24,33 +24,26 @@ export const SPINE_COLLECTIONS = [
 
 export type SpineCollection = (typeof SPINE_COLLECTIONS)[number];
 
+// Canonical singular Spine collection names plus `nodes` for node list queries.
+// Bare `GET /v1/node` is reserved for the legacy public signed node card, and
+// legacy plural broker routes (`/v1/messages`, `/v1/flights`, `/v1/endpoints`,
+// `/v1/conversations`, `/v1/deliveries`, `/v1/decisions`, `/v1/invocations`)
+// stay non-colliding with zero header shims.
 const COLLECTION_ALIASES: Record<string, SpineCollection> = {
   node: "node",
   nodes: "node",
   actor: "actor",
-  actors: "actor",
   endpoint: "endpoint",
-  endpoints: "endpoint",
   conversation: "conversation",
-  conversations: "conversation",
   member: "member",
-  members: "member",
   message: "message",
-  messages: "message",
   invocation: "invocation",
-  invocations: "invocation",
   flight: "flight",
-  flights: "flight",
   delivery: "delivery",
-  deliveries: "delivery",
   decision: "decision",
-  decisions: "decision",
   grant: "grant",
-  grants: "grant",
   show: "show",
-  shows: "show",
   quota_observation: "quota_observation",
-  quota_observations: "quota_observation",
 };
 
 export function resolveSpineCollection(raw: string): SpineCollection | null {

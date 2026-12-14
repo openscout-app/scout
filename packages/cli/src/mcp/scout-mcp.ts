@@ -30,6 +30,7 @@ import { registerFlightCancelTool } from "./flight-cancel.ts";
 import { registerVercelBoardDispatcherTool, registerVercelBoardPlanTool } from "./vercel-board-plan.ts";
 import { readBoardForTool, registerBoardTools, type BoardToolDeps } from "./board-tools.ts";
 import { cancelScoutFlight } from "../lib/core/broker/service.ts";
+import { createCliSpineClient } from "../lib/core/broker/spine-client.ts";
 import { registerIntegrationTools } from "./integrations.ts";
 import { registerDiffTools } from "./diff-tools.ts";
 import { registerBrowserTools } from "./browser-tools.ts";
@@ -3787,10 +3788,23 @@ function defaultScoutMcpDependencies(
       };
     },
     getLocalNode: async (baseUrl) => {
-      const response = await fetch(new URL("/v1/node", baseUrl), { headers: { accept: "application/json" } });
-      if (!response.ok) return null;
-      const node = await response.json() as { id?: string; name?: string; hostName?: string };
-      return { id: node.id ?? null, name: node.name ?? null, hostName: node.hostName ?? null };
+      try {
+        const client = createCliSpineClient(baseUrl);
+        const { head } = await client.head();
+        if (!head.nodeId) return null;
+        try {
+          const { record } = await client.get<{ id?: string; name?: string; hostName?: string }>("node", head.nodeId);
+          return {
+            id: record.id ?? head.nodeId,
+            name: record.name ?? null,
+            hostName: record.hostName ?? null,
+          };
+        } catch {
+          return { id: head.nodeId, name: null, hostName: null };
+        }
+      } catch {
+        return null;
+      }
     },
     readLabelBrief: (label, baseUrl) => readScoutLabelBrief(label, baseUrl),
     readLabelCancelTargets: (label, requesterId, baseUrl) => readScoutLabelCancelTargets(label, requesterId, baseUrl),
@@ -4050,13 +4064,13 @@ export function createScoutMcpServer(options: {
           `/v1/messages/${encodeURIComponent(id)}`,
           { socketPath, signal: AbortSignal.timeout(5_000) },
         ).catch(() => null),
-        requestScoutBrokerJson<{ id?: string }>(
+        requestScoutBrokerJson<{ nodeId?: string }>(
           baseUrl,
-          "/v1/node",
+          "/v1/head",
           { socketPath, signal: AbortSignal.timeout(5_000) },
         ).catch(() => null),
       ]);
-      return { message: msgPayload?.message ?? null, localNodeId: nodePayload?.id ?? null };
+      return { message: msgPayload?.message ?? null, localNodeId: nodePayload?.nodeId ?? null };
     },
     brokerUrl: deps.resolveBrokerUrl(),
     env,

@@ -197,7 +197,7 @@ export class SpineTransport {
     this.baseUrl = config.baseUrl?.trim().replace(/\/+$/, "") || undefined;
     if (!this.socketPath && !this.baseUrl) throw new SpineTransportError("SpineTransport requires either socketPath or baseUrl");
     this.timeoutMs = config.timeoutMs ?? DEFAULT_TIMEOUT_MS;
-    this.defaultHeaders = { "x-openscout-spine": "1", ...config.headers };
+    this.defaultHeaders = { ...config.headers };
     this.fetchImpl = config.fetch ?? ((input, init) => globalThis.fetch(input, init));
   }
 

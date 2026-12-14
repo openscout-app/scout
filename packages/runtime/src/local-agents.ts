@@ -3440,31 +3440,57 @@ export async function readBrokerReplySnapshot(input?: {
 
   const flight = invocationPayload?.flight ?? null;
 
-  // If a targeted page hit the 500-message ceiling, fall back to a bounded
-  // conversation snapshot so no valid reply is silently truncated, while
-  // always preserving the directly retrieved invocation flight even if the
-  // fallback snapshot omits older completed flights or fails. Always pass a
-  // positive `since` timestamp so the fallback never pulls a lifetime snapshot.
+  // If a targeted page hit the 500-message ceiling, paginate Spine's `/v1/message`
+  // collection cleanly so no valid reply is silently truncated, while preserving
+  // the directly retrieved invocation flight and bounding by `fallbackSinceMs`.
   if (messagePages.some((page) => Array.isArray(page) && page.length >= MESSAGE_PAGE_LIMIT)) {
     const fallbackSinceMs = sinceMs !== undefined && sinceMs > 0
       ? sinceMs
       : Math.max(1, Date.now() - REPLY_SNAPSHOT_FALLBACK_WINDOW_MS);
-    const fallbackQuery = `/v1/snapshot?scope=conversations&since=${fallbackSinceMs}`;
-    const fallbackSnapshot = await requestScoutBrokerJson<BrokerSnapshot>(
-      baseUrl,
-      fallbackQuery,
-      { socketPath },
-    ).catch(() => null);
-    if (fallbackSnapshot) {
-      if (!flight) return fallbackSnapshot;
-      const existingFlights = (fallbackSnapshot as { flights?: Record<string, FlightRecord> }).flights;
+    try {
+      const spineMessages: Record<string, MessageRecord> = {};
+      let before: string | undefined;
+      const seenCursors = new Set<string>();
+      for (let pageIndex = 0; pageIndex < 100; pageIndex += 1) {
+        const query = new URLSearchParams({ limit: String(MESSAGE_PAGE_LIMIT) });
+        if (convId) query.set("conversationId", convId);
+        if (before) query.set("before", before);
+        const page = await requestScoutBrokerJson<{
+          items?: Array<MessageRecord & { refOnly?: boolean }>;
+          hasMore?: boolean;
+          nextBefore?: string;
+        }>(baseUrl, `/v1/message?${query.toString()}`, { socketPath });
+        const items = Array.isArray(page?.items) ? page.items : [];
+        for (const raw of items) {
+          if (!raw?.id) continue;
+          if ((epochMs(raw.createdAt) ?? 0) < fallbackSinceMs) continue;
+          let message: MessageRecord = raw;
+          if (raw.refOnly) {
+            const hydrated = await requestScoutBrokerJson<{ record?: MessageRecord }>(
+              baseUrl,
+              `/v1/message/${encodeURIComponent(raw.id)}?hydrate=1`,
+              { socketPath },
+            ).catch(() => null);
+            if (hydrated?.record?.id === raw.id) {
+              message = hydrated.record;
+            }
+          }
+          spineMessages[message.id] = message;
+        }
+        if (!page?.hasMore) break;
+        const nextCursor = typeof page.nextBefore === "string" ? page.nextBefore.trim() : "";
+        if (!nextCursor || nextCursor === before || seenCursors.has(nextCursor)) break;
+        seenCursors.add(nextCursor);
+        before = nextCursor;
+      }
       return {
-        ...fallbackSnapshot,
-        flights: { ...(existingFlights ?? {}), [flight.id]: flight },
+        messages: spineMessages,
+        ...(flight ? { flights: { [flight.id]: flight } } : {}),
       } as unknown as BrokerSnapshot;
-    }
-    if (!flight) {
-      throw new Error("Bounded broker reply fallback snapshot failed.");
+    } catch {
+      if (!flight) {
+        throw new Error("Bounded broker reply fallback read failed.");
+      }
     }
   }
 

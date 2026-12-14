@@ -1,3 +1,4 @@
+import { SpineError } from "@openscout/client";
 import { ScoutBrokerHttpError } from "@openscout/runtime/client";
 
 import type { ScoutAskReceipt, ScoutAskWaitSummary } from "./ask-types.ts";
@@ -58,7 +59,7 @@ function mergeAcceptedIds(
 }
 
 function isLikelyTransportError(error: unknown): boolean {
-  if (error instanceof ScoutBrokerHttpError) return true;
+  if (error instanceof ScoutBrokerHttpError || error instanceof SpineError) return true;
   if (!(error instanceof Error)) return false;
   if (error.name === "TypeError" || error.name === "AbortError") return true;
   const rawCode = (error as { code?: unknown }).code;
@@ -357,9 +358,12 @@ export async function waitInlineForAskReceipt(input: {
 
     const message = error instanceof Error ? error.message : String(error);
     if (isLikelyTransportError(error)) {
+      const httpStatus = error instanceof ScoutBrokerHttpError
+        ? error.status
+        : (error instanceof SpineError ? error.status : undefined);
       return buildTransportErrorOutcome(input.receipt, null, timeoutSeconds, message, {
         handedOffFromFlightId,
-        reason: error instanceof ScoutBrokerHttpError ? `http_${error.status}` : undefined,
+        reason: typeof httpStatus === "number" ? `http_${httpStatus}` : undefined,
       });
     }
 

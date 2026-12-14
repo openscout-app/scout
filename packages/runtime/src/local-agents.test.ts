@@ -1623,16 +1623,18 @@ describe("local agent broker snapshots", () => {
     const originalFetch = globalThis.fetch;
     const originalBrokerUrl = process.env.OPENSCOUT_BROKER_URL;
     const originalSocketPath = process.env.OPENSCOUT_BROKER_SOCKET_PATH;
-    const snapshotQueries: string[] = [];
+    const spineMessageQueries: string[] = [];
+    const seenSnapshotPaths: string[] = [];
     process.env.OPENSCOUT_BROKER_URL = "http://broker.test:43110";
     process.env.OPENSCOUT_BROKER_SOCKET_PATH = join(tmpdir(), `missing-local-agents-${Date.now()}.sock`);
 
+    const nowMs = Date.now();
     const fullPage = Array.from({ length: 500 }, (_, index) => ({
       id: `msg-${index}`,
       conversationId: "chn-1",
       actorId: "agent-1",
       body: `line ${index}`,
-      createdAt: Date.now(),
+      createdAt: nowMs,
     }));
 
     globalThis.fetch = (async (input: RequestInfo | URL) => {
@@ -1642,29 +1644,36 @@ describe("local agent broker snapshots", () => {
           headers: { "content-type": "application/json" },
         });
       }
-      if (url.pathname === "/v1/snapshot") {
-        snapshotQueries.push(url.search);
-        return new Response(JSON.stringify({ messages: {} }), {
+      if (url.pathname === "/v1/message") {
+        spineMessageQueries.push(url.search);
+        return new Response(JSON.stringify({
+          items: [
+            { id: "msg-old", conversationId: "chn-1", actorId: "agent-1", body: "stale", createdAt: 1_700_000_000_000 },
+            { id: "msg-window", conversationId: "chn-1", actorId: "agent-1", body: "at-1700", createdAt: 1_700_000_009_500 },
+            { id: "msg-fresh", conversationId: "chn-1", actorId: "agent-1", body: "recent", createdAt: nowMs },
+          ],
+          hasMore: false,
+        }), {
           headers: { "content-type": "application/json" },
         });
+      }
+      if (url.pathname === "/v1/snapshot") {
+        seenSnapshotPaths.push(url.pathname + url.search);
       }
       return new Response(JSON.stringify({ error: "unexpected" }), { status: 500 });
     }) as typeof fetch;
 
     try {
-      const before = Date.now();
-      await readBrokerReplySnapshot({ agentRuntimeId: "agent-1" });
-      expect(snapshotQueries).toHaveLength(1);
-      const params = new URLSearchParams(snapshotQueries[0]!);
-      expect(params.get("scope")).toBe("conversations");
-      const since = Number(params.get("since"));
-      expect(Number.isFinite(since)).toBe(true);
-      expect(since).toBeGreaterThanOrEqual(before - 24 * 60 * 60 * 1_000 - 1_000);
-      expect(since).toBeLessThanOrEqual(Date.now());
+      const snap1 = await readBrokerReplySnapshot({ agentRuntimeId: "agent-1" });
+      expect(seenSnapshotPaths).toEqual([]);
+      expect(spineMessageQueries).toHaveLength(1);
+      expect(Object.keys((snap1 as { messages?: Record<string, unknown> }).messages ?? {})).toEqual(["msg-fresh"]);
 
-      // When askedAt is supplied in epoch seconds, preserve the exact askedAtMs - 1000 window.
-      await readBrokerReplySnapshot({ agentRuntimeId: "agent-1", askedAt: 1_700_000_010 });
-      expect(snapshotQueries[1]).toBe("?scope=conversations&since=1700000009000");
+      // When askedAt is supplied in epoch seconds, retain messages from askedAtMs - 1000 onward.
+      const snap2 = await readBrokerReplySnapshot({ agentRuntimeId: "agent-1", askedAt: 1_700_000_010 });
+      expect(seenSnapshotPaths).toEqual([]);
+      expect(spineMessageQueries).toHaveLength(2);
+      expect(Object.keys((snap2 as { messages?: Record<string, unknown> }).messages ?? {}).sort()).toEqual(["msg-fresh", "msg-window"]);
     } finally {
       globalThis.fetch = originalFetch;
       if (originalBrokerUrl === undefined) delete process.env.OPENSCOUT_BROKER_URL;

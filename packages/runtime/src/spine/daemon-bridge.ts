@@ -147,9 +147,9 @@ const SHADOW_TOP_LEVEL_READ_PATHS = new Set(["/v1/head", "/v1/changes", "/v1/cha
 
 export function resolveSpineMode(env: Record<string, string | undefined> = process.env): SpineDaemonMode {
   const raw = env.OPENSCOUT_SPINE_MODE?.trim().toLowerCase();
-  if (!raw || raw === "off" || raw === "0" || raw === "false") return "off";
+  if (!raw || raw === "primary") return "primary";
+  if (raw === "off" || raw === "0" || raw === "false") return "off";
   if (raw === "shadow") return "shadow";
-  if (raw === "primary") return "primary";
   throw new Error(
     `Invalid OPENSCOUT_SPINE_MODE "${env.OPENSCOUT_SPINE_MODE}". Expected one of: off, shadow, primary.`,
   );
@@ -1040,18 +1040,6 @@ function reconcileJournalWithCheckpoint(options: {
   }
 }
 
-const SPINE_NODE_COLLECTION_QUERY_PARAMS = ["limit", "before", "after", "id", "meshId", "scope", "maxBytes"] as const;
-
-function hasSpineClientHeader(headers: RuntimeHttpRequestLike["headers"] | undefined): boolean {
-  if (!headers) return false;
-  for (const [key, value] of Object.entries(headers)) {
-    if (key.toLowerCase() !== "x-openscout-spine") continue;
-    if (Array.isArray(value)) return value.some((item) => item.trim() === "1");
-    if (typeof value === "string" && value.trim() === "1") return true;
-  }
-  return false;
-}
-
 function withRewrittenRequestUrl(req: RuntimeHttpRequestLike, nextUrl: string): RuntimeHttpRequestLike {
   if (req.url === nextUrl) return req;
   return Object.create(req, {
@@ -1060,9 +1048,7 @@ function withRewrittenRequestUrl(req: RuntimeHttpRequestLike, nextUrl: string): 
 }
 
 /**
- * Flag-controlled Wave 2 Spine bridge for `broker-daemon.ts`.
- * Returns `null` when `OPENSCOUT_SPINE_MODE` is unset or `off` so existing
- * broker behavior and tests stay 100% untouched.
+ * Spine daemon bridge for `broker-daemon.ts` (defaults to `primary` mode).
  */
 export async function createSpineDaemonBridge(
   options: SpineDaemonBridgeOptions,
@@ -1214,18 +1200,8 @@ export async function createSpineDaemonBridge(
       const isPrefixed = cleanPath.startsWith("/spine/v1/") || cleanPath.startsWith("/v1/spine/");
       if (mode === "primary" && !isPrefixed && match.kind === "spine") {
         // Spine only handles POST on /v1/commands; non-GET/HEAD requests on unprefixed
-        // collection paths (e.g. POST /v1/messages, POST /v1/invocations, DELETE /v1/endpoints/:id)
-        // must fall through to legacy broker-http-router.ts while Wave 2 writes stay active.
+        // collection paths fall through to legacy broker-http-router.ts.
         if (match.rewrittenPath !== "/v1/commands" && method !== "GET" && method !== "HEAD") {
-          return false;
-        }
-        // Bare GET /v1/node belongs to legacy broker-http-router.ts (local NodeDefinition)
-        // unless the caller identifies itself as a Spine client or passes Spine collection query params.
-        if (
-          match.rewrittenPath === "/v1/node"
-          && !hasSpineClientHeader(req.headers)
-          && !SPINE_NODE_COLLECTION_QUERY_PARAMS.some((param) => parsedUrl.searchParams.has(param))
-        ) {
           return false;
         }
       }

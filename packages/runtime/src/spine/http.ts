@@ -211,10 +211,15 @@ export function createSpineHttpHandler(deps: SpineHttpDeps): (request: Request) 
       }
 
       // 2 & 3. GET /v1/<collection> and GET /v1/<collection>/<id>
+      // Bare GET /v1/node is reserved for the public signed node card; Spine node
+      // lists live at GET /v1/nodes and point-gets live at GET /v1/node/:id or /v1/nodes/:id.
       if (method === "GET" && pathname.startsWith("/v1/")) {
         const segments = pathname.slice("/v1/".length).split("/").filter(Boolean);
         if (segments.length === 1 || segments.length === 2) {
-          const collection = resolveSpineCollection(decodePathSegment(segments[0]!));
+          const collectionSegment = decodePathSegment(segments[0]!);
+          const collection = (segments.length === 1 && collectionSegment === "node")
+            ? null
+            : resolveSpineCollection(collectionSegment);
           if (collection) {
             if (segments.length === 2) {
               const id = decodePathSegment(segments[1]!);
@@ -343,7 +348,10 @@ export function isSpineRoutePath(pathname: string): boolean {
   const segments = clean.slice("/v1/".length).split("/").filter(Boolean);
   if (segments.length < 1 || segments.length > 2) return false;
   try {
-    return resolveSpineCollection(decodeURIComponent(segments[0]!)) !== null;
+    const first = decodeURIComponent(segments[0]!);
+    // Reserve bare `/v1/node` for the public signed node card in broker-http-router.ts.
+    if (segments.length === 1 && first === "node") return false;
+    return resolveSpineCollection(first) !== null;
   } catch {
     return true;
   }

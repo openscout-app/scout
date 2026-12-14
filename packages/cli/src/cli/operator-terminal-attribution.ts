@@ -25,10 +25,10 @@ import { directoryAgentSenderId, isOperatorSenderId, resolveHerdrAgentName } fro
  * opt out of a required sandbox, replace an agent's pinned profile, or pick any
  * workload on an unpinned WAG profile. OPERATOR_TERMINAL_UNSIGNED_BODY_KEYS
  * keeps those asks unsigned, so a terminal never gains that right.
- * `GET /v1/node` stays so the adoption probe tests the key.
+ * `GET /v1/head` stays so the adoption probe tests the key.
  */
 export const OPERATOR_TERMINAL_SIGNED_ROUTES: readonly string[] = [
-  "GET /v1/node",
+  "GET /v1/head",
   "POST /v1/deliver",
   "POST /v1/skills/run",
   "POST /v1/messages",
@@ -154,7 +154,7 @@ export async function adoptOperatorTerminalKey(
   }
   const socketPath = (deps.socketPath ?? resolveLocalBrokerSocketPathForBaseUrl)(baseUrl);
   try {
-    await (deps.probe ?? ((url, socket) => requestScoutBrokerJson(url, "/v1/node", { socketPath: socket, signal: AbortSignal.timeout(5_000) })))(baseUrl, socketPath);
+    await (deps.probe ?? ((url, socket) => requestScoutBrokerJson(url, "/v1/head", { socketPath: socket, signal: AbortSignal.timeout(5_000) })))(baseUrl, socketPath);
     return "adopted";
   } catch {
     forget();

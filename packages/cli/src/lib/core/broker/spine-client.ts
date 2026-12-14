@@ -39,8 +39,6 @@ import {
 } from "@openscout/runtime/routing";
 import type { ScoutFlightRecord } from "./service.ts";
 
-export type CliSpineMode = "off" | "shadow" | "primary";
-export type ActiveCliSpineMode = Exclude<CliSpineMode, "off">;
 export type SpineBrokerContextScope = "identity" | "agents" | "conversations";
 
 export const SPINE_RESYNC_BACKOFF_MS = [100, 200, 400, 1000] as const;
@@ -83,24 +81,6 @@ async function mapWithConcurrency<T, R>(
 
   await Promise.all(Array.from({ length: limit }, () => worker()));
   return results;
-}
-
-export function resolveCliSpineMode(
-  env: Record<string, string | undefined> = process.env,
-): CliSpineMode {
-  const raw = env.OPENSCOUT_SPINE_MODE?.trim().toLowerCase();
-  if (!raw || raw === "off" || raw === "0" || raw === "false") {
-    return "off";
-  }
-  if (raw === "shadow") {
-    return "shadow";
-  }
-  if (raw === "primary") {
-    return "primary";
-  }
-  throw new Error(
-    `Invalid OPENSCOUT_SPINE_MODE "${env.OPENSCOUT_SPINE_MODE}". Expected one of: off, shadow, primary.`,
-  );
 }
 
 function isLiveUnixSocket(path: string | null | undefined): path is string {
@@ -150,7 +130,6 @@ function resolveAutoCliSpineSocketPath(baseUrl: string): string | null {
 }
 
 export type CreateCliSpineClientOptions = {
-  mode?: ActiveCliSpineMode;
   socketPath?: string | null;
   timeoutMs?: number;
   headers?: Record<string, string>;
@@ -159,14 +138,12 @@ export type CreateCliSpineClientOptions = {
 
 /**
  * Builds a `@openscout/client` `SpineClient` targeting the local UDS socket
- * when present, falling back to HTTP `baseUrl`, and applying `/spine/v1/...`
- * routing in `shadow` mode vs `/v1/...` in `primary` mode.
+ * when present, falling back to HTTP `baseUrl` on canonical `/v1/...` routes.
  */
 export function createCliSpineClient(
   baseUrl: string,
   options: CreateCliSpineClientOptions = {},
 ): SpineClient {
-  const mode: ActiveCliSpineMode = options.mode ?? "primary";
   const normalizedBaseUrl = baseUrl.trim().replace(/\/+$/, "");
   const resolvedSocket = options.socketPath === undefined
     ? resolveAutoCliSpineSocketPath(normalizedBaseUrl)
@@ -177,50 +154,30 @@ export function createCliSpineClient(
     options.fetch ?? ((input, init) => globalThis.fetch(input, init));
 
   if (useSocket) {
-    const fetchImpl: SpineFetchLike = mode === "shadow"
-      ? (input, init) => {
-          const url = new URL(input);
-          if (url.pathname === "/v1" || url.pathname.startsWith("/v1/")) {
-            url.pathname = `/spine${url.pathname}`;
-          }
-          return baseFetch(url.toString(), init);
-        }
-      : baseFetch;
     return createSpineClient({
       socketPath: resolvedSocket,
       timeoutMs: options.timeoutMs,
       headers: options.headers,
-      fetch: fetchImpl,
+      fetch: baseFetch,
     });
   }
 
-  const effectiveBaseUrl = mode === "shadow" && !normalizedBaseUrl.endsWith("/spine")
-    ? `${normalizedBaseUrl}/spine`
-    : normalizedBaseUrl;
   return createSpineClient({
-    baseUrl: effectiveBaseUrl,
+    baseUrl: normalizedBaseUrl,
     timeoutMs: options.timeoutMs,
     headers: options.headers,
     fetch: baseFetch,
   });
 }
 
-/**
- * Distinguishes a route-not-mounted 404 (older daemon without Spine routes,
- * or unmounted `/spine/v1/...` prefix) from a Spine record-not-found 404
- * (which carries `Scout-Seq` / `Scout-Store` response provenance).
- */
-export function isSpineRouteNotFoundError(error: unknown): boolean {
-  if (!(error instanceof SpineError) || error.status !== 404) {
+function hasSpineProvenance(error: SpineError): boolean {
+  if (/^Unknown spine route:/i.test(error.message)) {
     return false;
   }
-  if (/^Unknown spine route:/i.test(error.message)) {
-    return true;
-  }
-  const hasSpineProvenance =
+  return (
     (error.meta?.seq !== null && error.meta?.seq !== undefined)
-    || Boolean(error.meta?.store);
-  return !hasSpineProvenance;
+    || Boolean(error.meta?.store)
+  );
 }
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
@@ -1118,15 +1075,58 @@ export async function loadSpineScopedContext(
   };
 }
 
-/* ── Spine Flight Wait (Point GET + SSE Push, 0 /v1/snapshot) ── */
+export async function loadSpineLiveSessionContext(
+  client: SpineClient,
+  options: { signal?: AbortSignal; pageSize?: number } = {},
+): Promise<{
+  nodeId: string;
+  endpoints: Record<string, AgentEndpoint>;
+  flights: Record<string, FlightRecord>;
+}> {
+  const pageSize = clampPositiveInt(options.pageSize, DEFAULT_SPINE_PAGE_SIZE, 1000);
+  const [headRes, rawEndpoints, ...activeFlightBuckets] = await Promise.all([
+    client.head({ signal: options.signal }),
+    listSpineCollectionPaginated<Record<string, unknown>>(client, "endpoint", {
+      pageSize,
+      signal: options.signal,
+    }),
+    ...ACTIVE_FLIGHT_STATES.map((state) =>
+      listSpineCollectionPaginated<Record<string, unknown>>(client, "flight", {
+        filter: { state },
+        pageSize,
+        signal: options.signal,
+      }),
+    ),
+  ]);
 
-export type SpineLegacyFlightFallback = (input: {
-  timeoutSeconds?: number;
-  signal?: AbortSignal;
-  deadline: number | null;
-  onUpdate?: (flight: ScoutFlightRecord, detail: string) => void;
-  onHandoff?: (event: ScoutFlightHandoffEvent<ScoutFlightRecord>) => void;
-}) => Promise<ScoutFlightRecord>;
+  const nodeId = headRes.head.nodeId?.trim();
+  if (!nodeId) {
+    throw new SpineTransportError("Spine /v1/head returned no nodeId", {
+      meta: headRes.meta,
+      retryable: false,
+    });
+  }
+
+  const endpoints: Record<string, AgentEndpoint> = {};
+  for (const raw of rawEndpoints) {
+    if (!isPlainRecord(raw)) continue;
+    const ep = normalizeEndpointRecord(raw);
+    if (ep) endpoints[ep.id] = ep;
+  }
+
+  const flights: Record<string, FlightRecord> = {};
+  for (const bucket of activeFlightBuckets) {
+    for (const raw of bucket) {
+      if (!isPlainRecord(raw)) continue;
+      const flight = normalizeFlightRecord(raw);
+      if (flight) flights[flight.id] = flight;
+    }
+  }
+
+  return { nodeId, endpoints, flights };
+}
+
+/* ── Spine Flight Wait (Point GET + SSE Push, 0 /v1/snapshot) ── */
 
 export type SpineResyncBackoffInfo = {
   attempt: number;
@@ -1145,7 +1145,6 @@ export type WaitForSpineFlightOptions = {
   onHandoff?: (event: ScoutFlightHandoffEvent<ScoutFlightRecord>) => void;
   onUpdate?: (flight: ScoutFlightRecord, detail: string) => void;
   onResyncBackoff?: (info: SpineResyncBackoffInfo) => void;
-  legacyFallback?: SpineLegacyFlightFallback;
 };
 
 function isTerminalFlightState(state: string | null | undefined): boolean {
@@ -1218,29 +1217,6 @@ function createDeadlineLinkedSignal(
   };
 }
 
-function raceWithLinkedSignal<T>(
-  promise: Promise<T>,
-  linkedSignal: AbortSignal,
-): Promise<T> {
-  if (linkedSignal.aborted) {
-    return Promise.reject(toAbortError(linkedSignal.reason));
-  }
-  return new Promise<T>((resolve, reject) => {
-    const onAbort = () => reject(toAbortError(linkedSignal.reason));
-    linkedSignal.addEventListener("abort", onAbort, { once: true });
-    promise.then(
-      (value) => {
-        linkedSignal.removeEventListener("abort", onAbort);
-        resolve(value);
-      },
-      (error) => {
-        linkedSignal.removeEventListener("abort", onAbort);
-        reject(error);
-      },
-    );
-  });
-}
-
 async function sleepWithDeadline(
   ms: number,
   externalSignal: AbortSignal | undefined,
@@ -1311,12 +1287,10 @@ function parseSpineFlightOrThrow(
 
 /**
  * Waits for a flight to reach terminal (or acknowledged) state using Spine
- * point GET (`GET /v1/flight/:id`) + SSE change push (`GET /v1/changes/stream`),
- * with 0 `/v1/snapshot` calls.
+ * point GET (`GET /v1/flight/:id`) + SSE change push (`GET /v1/changes/stream`).
  *
- * Honors a single shared `deadline` and caller `AbortSignal` across Spine reads,
- * `409`/`410` exponential resync backoff (`100ms → 200ms → 400ms → 1000ms`),
- * and any `404` route-not-mounted legacy fallback.
+ * Honors a single shared `deadline` and caller `AbortSignal` across Spine reads
+ * and `409`/`410` exponential resync backoff (`100ms → 200ms → 400ms → 1000ms`).
  */
 export async function waitForSpineFlight(
   client: SpineClient,
@@ -1346,7 +1320,6 @@ export async function waitForSpineFlight(
   const supersededAtGeneration = new Map<string, number>();
   let awaitedReplacement: { flightId: string; generation: number; chainIds: Set<string> } | null = null;
   let hasTrackedFlight = false;
-  let spineObserved = false;
   let handedOffFromFlightId: string | undefined;
 
   const recordObservedGeneration = (generation: number): void => {
@@ -1447,117 +1420,6 @@ export async function waitForSpineFlight(
       }
       throw error;
     } finally {
-      linked.cleanup();
-    }
-  };
-
-  const validateFallbackFlight = (
-    candidate: ScoutFlightRecord | null | undefined,
-  ): SpineTransportError | null => {
-    if (!candidate) return null;
-    if (exactFlight && candidate.id !== flightId) {
-      return new SpineTransportError(
-        `Legacy fallback returned mismatched flight id "${candidate.id}" for requested flight "${flightId}"`,
-        { retryable: false },
-      );
-    }
-    if (expectedInvocationId && candidate.invocationId !== expectedInvocationId) {
-      return new SpineTransportError(
-        `Legacy fallback flight "${candidate.id}" invocationId "${candidate.invocationId}" does not match expected "${expectedInvocationId}"`,
-        { retryable: false },
-      );
-    }
-    return null;
-  };
-
-  const runLegacyFallback = async (
-    fallback: SpineLegacyFlightFallback,
-  ): Promise<ScoutFlightRecord> => {
-    if (options.signal?.aborted) {
-      throw toAbortError(options.signal.reason);
-    }
-    const rem = remainingMs();
-    if (rem !== null && rem <= 0) {
-      throw makeTimeoutError();
-    }
-    const linked = createDeadlineLinkedSignal(options.signal, rem);
-    const fallbackController = new AbortController();
-    let validationFailure: SpineTransportError | null = null;
-    const onLinkedAbort = () => fallbackController.abort(linked.signal.reason);
-    if (linked.signal.aborted) {
-      fallbackController.abort(linked.signal.reason);
-    } else {
-      linked.signal.addEventListener("abort", onLinkedAbort, { once: true });
-    }
-
-    const guardedOnUpdate = (flight: ScoutFlightRecord, detail: string): void => {
-      const mismatch = validateFallbackFlight(flight);
-      if (mismatch) {
-        validationFailure ??= mismatch;
-        fallbackController.abort(mismatch);
-        return;
-      }
-      options.onUpdate?.(flight, detail);
-    };
-
-    const guardedOnHandoff = (event: ScoutFlightHandoffEvent<ScoutFlightRecord>): void => {
-      const mismatch = validateFallbackFlight(event.flight);
-      if (mismatch) {
-        validationFailure ??= mismatch;
-        fallbackController.abort(mismatch);
-        return;
-      }
-      options.onHandoff?.(event);
-    };
-
-    try {
-      const result = await raceWithLinkedSignal(
-        fallback({
-          timeoutSeconds: rem !== null ? rem / 1000 : undefined,
-          signal: fallbackController.signal,
-          deadline,
-          onUpdate: guardedOnUpdate,
-          onHandoff: guardedOnHandoff,
-        }),
-        fallbackController.signal,
-      );
-      if (validationFailure) {
-        throw validationFailure;
-      }
-      if (options.signal?.aborted) {
-        throw toAbortError(options.signal.reason);
-      }
-      if (deadline !== null && Date.now() > deadline) {
-        throw makeTimeoutError();
-      }
-      const resultMismatch = validateFallbackFlight(result);
-      if (resultMismatch) {
-        throw resultMismatch;
-      }
-      return result;
-    } catch (error) {
-      if (validationFailure) {
-        throw validationFailure;
-      }
-      const errorFlight = error && typeof error === "object" && "flight" in error
-        ? (error as { flight?: ScoutFlightRecord | null }).flight
-        : null;
-      const errorMismatch = validateFallbackFlight(errorFlight);
-      if (errorMismatch) {
-        throw errorMismatch;
-      }
-      if (error instanceof ScoutFlightWaitError) {
-        throw error;
-      }
-      if (options.signal?.aborted) {
-        throw toAbortError(options.signal.reason, error);
-      }
-      if (linked.timedOut() || (deadline !== null && Date.now() > deadline)) {
-        throw makeTimeoutError();
-      }
-      throw error;
-    } finally {
-      linked.signal.removeEventListener("abort", onLinkedAbort);
       linked.cleanup();
     }
   };
@@ -1710,7 +1572,6 @@ export async function waitForSpineFlight(
           { filter: { invocationId: invId }, limit: 20, ...(before ? { before } : {}) },
           { signal },
         );
-        spineObserved = true;
         if (initialMeta === null) {
           initialMeta = page.meta;
         }
@@ -2091,7 +1952,6 @@ export async function waitForSpineFlight(
         const got = await runWithBudget((signal) =>
           client.get<Record<string, unknown>>("flight", currentFlightId, { signal }),
         );
-        spineObserved = true;
         pointMeta = got.meta;
         const parsed = parseSpineFlightOrThrow(got.record, `GET /v1/flight/${currentFlightId}`, got.meta);
         if (parsed.flight.id !== currentFlightId) {
@@ -2120,15 +1980,11 @@ export async function waitForSpineFlight(
       if (options.signal?.aborted) {
         throw toAbortError(options.signal.reason, error);
       }
-      if (isSpineRouteNotFoundError(error)) {
-        if (!spineObserved && options.legacyFallback) {
-          return await runLegacyFallback(options.legacyFallback);
-        }
-        throw error;
-      }
       if (error instanceof SpineError && error.status === 404) {
-        spineObserved = true;
-        // Spine IS mounted, and the specific flight record was not found.
+        if (!hasSpineProvenance(error)) {
+          throw error;
+        }
+        // Authoritative Spine record-not-found 404 for this flight ID.
         if (!exactFlight && trackedInvocationId) {
           const listed = await runWithBudget((signal) =>
             findLatestInvocationFlight(trackedInvocationId!, signal),
@@ -2204,17 +2060,9 @@ export async function waitForSpineFlight(
     let afterSeq = pointMeta.seq;
     let storeEpoch = pointMeta.store ?? undefined;
     if (afterSeq === null) {
-      try {
-        const headRes = await runWithBudget((signal) => client.head({ signal }));
-        spineObserved = true;
-        afterSeq = headRes.head.seq;
-        storeEpoch ??= headRes.meta.store ?? (headRes.head.storeEpoch || undefined);
-      } catch (error) {
-        if (isSpineRouteNotFoundError(error) && !spineObserved && options.legacyFallback) {
-          return await runLegacyFallback(options.legacyFallback);
-        }
-        throw error;
-      }
+      const headRes = await runWithBudget((signal) => client.head({ signal }));
+      afterSeq = headRes.head.seq;
+      storeEpoch ??= headRes.meta.store ?? (headRes.head.storeEpoch || undefined);
     }
 
     // 3. Stream live Spine change events from `afterSeq` (reconnect handled here
@@ -2234,7 +2082,6 @@ export async function waitForSpineFlight(
         signal: streamLinked.signal,
         reconnect: false,
       })) {
-        spineObserved = true;
         consecutiveResyncs = 0;
 
         if (options.signal?.aborted) {
@@ -2373,12 +2220,6 @@ export async function waitForSpineFlight(
       }
       if (streamLinked.timedOut() || deadlineExceeded()) {
         throw makeTimeoutError();
-      }
-      if (isSpineRouteNotFoundError(error)) {
-        if (!spineObserved && options.legacyFallback) {
-          return await runLegacyFallback(options.legacyFallback);
-        }
-        throw error;
       }
       if (error instanceof CursorExpiredError) {
         resyncReason = "cursor_expired";

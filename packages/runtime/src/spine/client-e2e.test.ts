@@ -208,7 +208,7 @@ describe("Real @openscout/client <-> live Wave 1 spine/ end-to-end (HTTP + UDS)"
     let before: string | undefined;
     let pages = 0;
     while (true) {
-      const page = await udsClient.list<{ id: string; seq: number; body: string }>("messages", {
+      const page = await udsClient.list<{ id: string; seq: number; body: string }>("message", {
         filter: { conversationId: "conv_e2e_1" },
         before,
         limit: 4,
@@ -229,7 +229,7 @@ describe("Real @openscout/client <-> live Wave 1 spine/ end-to-end (HTTP + UDS)"
     // Unindexed filter throws typed UnindexedFilterError (400).
     let unindexedErr: unknown;
     try {
-      await httpClient.list("messages", { filter: { body: "message body 1" } });
+      await httpClient.list("message", { filter: { body: "message body 1" } });
     } catch (err) {
       unindexedErr = err;
     }
@@ -238,8 +238,8 @@ describe("Real @openscout/client <-> live Wave 1 spine/ end-to-end (HTTP + UDS)"
     expect((unindexedErr as UnindexedFilterError).filter).toBe("body");
 
     // 4. Point get() over both HTTP and UDS.
-    const gotHttp = await httpClient.get<{ id: string; body: string }>("messages", "msg_07");
-    const gotUds = await udsClient.get<{ id: string; body: string }>("messages", "msg_07");
+    const gotHttp = await httpClient.get<{ id: string; body: string }>("message", "msg_07");
+    const gotUds = await udsClient.get<{ id: string; body: string }>("message", "msg_07");
     expect(gotHttp.record.body).toBe("message body 7");
     expect(gotUds.record).toEqual(gotHttp.record);
 
@@ -389,8 +389,8 @@ describe("Real @openscout/client <-> live Wave 1 spine/ end-to-end (HTTP + UDS)"
     const engine = createSyncEngine({
       client,
       mounted: [
-        { collection: "actors", params: { limit: 50 } },
-        { collection: "messages", params: { filter: { conversationId: "conv_sync" }, limit: 50 } },
+        { collection: "actor", params: { limit: 50 } },
+        { collection: "message", params: { filter: { conversationId: "conv_sync" }, limit: 50 } },
       ],
       initialRetryMs: 10,
       maxRetryMs: 40,
@@ -406,8 +406,8 @@ describe("Real @openscout/client <-> live Wave 1 spine/ end-to-end (HTTP + UDS)"
     try {
       const baseline = await engine.start();
       expect(baseline.seq).toBe(3);
-      expect(engine.store.get<{ body: string }>("messages", "msg_seed")?.body).toBe("seed message");
-      expect(engine.store.get<{ displayName: string }>("actors", "actor_1")?.displayName).toBe("Worker 1");
+      expect(engine.store.get<{ body: string }>("message", "msg_seed")?.body).toBe("seed message");
+      expect(engine.store.get<{ displayName: string }>("actor", "actor_1")?.displayName).toBe("Worker 1");
 
       // 1. Commit a > 64 KiB message -> Spine offloads body to blob store & emits refOnly change -> SyncEngine lazily hydrates full body via GET ?hydrate=1!
       const hugeBody = "B".repeat(72 * 1024);
@@ -438,17 +438,17 @@ describe("Real @openscout/client <-> live Wave 1 spine/ end-to-end (HTTP + UDS)"
 
       // Confirm refOnly was observed on the wire AND the store lazily hydrated the full 72 KiB body!
       expect(seenChangeRefOnly).toContain(true);
-      const hydrated = engine.store.get<{ id: string; body: string }>("messages", "msg_huge");
+      const hydrated = engine.store.get<{ id: string; body: string }>("message", "msg_huge");
       expect(hydrated?.body).toBe(hugeBody);
       expect(hydrated?.body.length).toBe(72 * 1024);
       // Confirm live op:"del" removed actor_1 from the store.
-      expect(engine.store.get("actors", "actor_1")).toBeUndefined();
+      expect(engine.store.get("actor", "actor_1")).toBeUndefined();
 
       // Also verify direct client.get() without vs with hydrate flag.
-      const compactGet = await client.get<{ body: string | null; bodyRef?: { refOnly: boolean; bytes: number } }>("messages", "msg_huge");
+      const compactGet = await client.get<{ body: string | null; bodyRef?: { refOnly: boolean; bytes: number } }>("message", "msg_huge");
       expect(compactGet.record.body).toBeNull();
       expect(compactGet.record.bodyRef?.refOnly).toBe(true);
-      const hydratedGet = await client.get<{ body: string }>("messages", "msg_huge", { hydrate: true });
+      const hydratedGet = await client.get<{ body: string }>("message", "msg_huge", { hydrate: true });
       expect(hydratedGet.record.body).toBe(hugeBody);
 
       // 2. 410 compacted cursor resync:
@@ -504,8 +504,8 @@ describe("Real @openscout/client <-> live Wave 1 spine/ end-to-end (HTTP + UDS)"
 
       await engine.waitForSeq(latestBeforeCompact.seq);
       expect(resyncs.some((r) => r.reason === "cursor_expired" && r.error instanceof CursorExpiredError)).toBe(true);
-      expect(engine.store.get<{ displayName: string }>("actors", "actor_3")?.displayName).toBe("Worker 3");
-      expect(engine.store.get<{ body: string }>("messages", "msg_compacted_head")?.body).toBe("head after compact");
+      expect(engine.store.get<{ displayName: string }>("actor", "actor_3")?.displayName).toBe("Worker 3");
+      expect(engine.store.get<{ body: string }>("message", "msg_compacted_head")?.body).toBe("head after compact");
 
       // 3. 409 store epoch switch resync:
       // Swap backing spine.sqlite to a fresh kernel (new storeId/storeEpoch) with fresh records.
@@ -558,10 +558,10 @@ describe("Real @openscout/client <-> live Wave 1 spine/ end-to-end (HTTP + UDS)"
 
       expect(resyncs.some((r) => r.reason === "store_epoch_mismatch" && r.error instanceof StoreEpochMismatchError)).toBe(true);
       // Old epoch records are gone; new epoch records are present!
-      expect(engine.store.get("actors", "actor_3")).toBeUndefined();
-      expect(engine.store.get("messages", "msg_seed")).toBeUndefined();
-      expect(engine.store.get<{ displayName: string }>("actors", "actor_v2")?.displayName).toBe("Fresh Epoch Worker");
-      expect(engine.store.get<{ body: string }>("messages", "msg_v2")?.body).toBe("from new store epoch");
+      expect(engine.store.get("actor", "actor_3")).toBeUndefined();
+      expect(engine.store.get("message", "msg_seed")).toBeUndefined();
+      expect(engine.store.get<{ displayName: string }>("actor", "actor_v2")?.displayName).toBe("Fresh Epoch Worker");
+      expect(engine.store.get<{ body: string }>("message", "msg_v2")?.body).toBe("from new store epoch");
 
       // Commit a live message on the new epoch to prove live tailing resumed seamlessly!
       const liveV2 = await client.command(withIdempotencyKey({
@@ -579,7 +579,7 @@ describe("Real @openscout/client <-> live Wave 1 spine/ end-to-end (HTTP + UDS)"
         },
       }));
       await engine.waitForSeq(liveV2.seq);
-      expect(engine.store.get<{ body: string }>("messages", "msg_v2_live")?.body).toBe("live on epoch 2");
+      expect(engine.store.get<{ body: string }>("message", "msg_v2_live")?.body).toBe("live on epoch 2");
     } finally {
       await engine.stop();
     }

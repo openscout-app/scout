@@ -96,8 +96,11 @@ test("durable-agent ingestion survives unavailable local identity API without tr
   const h = await fixture(); let online = true;
   const service = createRoomListeningService({ ...h.options, fetcher: (async (url: any) => {
     if (!online) throw Error("offline");
-    return Response.json(String(url).includes("/health") ? { nodeId: "node" }
-      : String(url).includes("/v1/endpoints") ? { endpoints: [] } : { agents: { durable: { kind: "agent" } }, actors: { durable: { kind: "agent" } }, endpoints: {} });
+    const u = new URL(url);
+    if (u.pathname === "/health") return Response.json({ nodeId: "node" });
+    if (u.pathname === "/v1/endpoint") return Response.json({ items: [], hasMore: false });
+    if (u.pathname === "/v1/actor/durable") return Response.json({ record: { id: "durable", kind: "agent" } });
+    return new Response(null, { status: 404 });
   }) as typeof fetch });
   try {
     await service.load(); const sub = await service.enroll("durable", h.member, "operator");
@@ -175,14 +178,15 @@ test("session proof reads endpoint inventory, not the agents-only discovery snap
   const service = createRoomListeningService({ ...h.options, fetcher: (async (url: any) => {
     const u = new URL(url); calls.push(u.pathname + u.search);
     if (u.pathname === "/health") return Response.json({ nodeId: "node" });
-    if (u.pathname === "/v1/endpoints") return Response.json({ endpoints: [{ id: "proof", agentId: "session-native", nodeId: "node", sessionId: "native", harness: "claude", transport: "claude_stream_json", state }] });
+    if (u.pathname === "/v1/endpoint/proof") return Response.json({ record: { id: "proof", agentId: "session-native", nodeId: "node", sessionId: "native", harness: "claude", transport: "claude_stream_json", state } });
+    if (u.pathname === "/v1/endpoint") return Response.json({ items: [{ id: "proof", agentId: "session-native", nodeId: "node", sessionId: "native", harness: "claude", transport: "claude_stream_json", state }], hasMore: false });
     throw Error("No full/agents snapshot is a live endpoint proof");
   }) as typeof fetch });
   try {
     await service.load();
     const sub = await service.enroll("session:native", h.member, "operator", { mode: "session", sessionId: "native", endpointId: "proof", harness: "claude" });
     expect(sub.binding).toMatchObject({ mode: "session", facing: "background", endpointId: "proof", state: "active" });
-    expect(calls).toContain("/v1/endpoints?endpointId=proof");
+    expect(calls).toContain("/v1/endpoint/proof");
     state = "stopped"; await service.tick();
     expect(service.status("session:native")[0]?.binding.state).toBe("ended");
     expect(calls.some(path => path.includes("snapshot"))).toBe(false);
@@ -193,8 +197,12 @@ test("session proof reads endpoint inventory, not the agents-only discovery snap
 test("R3: confirmed broker supersession ends binding; plain offline stays unknown and retired enrollment is refused", async () => {
   const h = await fixture();
   const endpoint: any = { id: "proof", agentId: "session-native", nodeId: "node", sessionId: "native", harness: "claude", transport: "claude_stream_json", state: "idle", metadata: {} };
-  const service = createRoomListeningService({ ...h.options, fetcher: (async (url: any) =>
-    Response.json(new URL(url).pathname === "/health" ? { nodeId: "node" } : { endpoints: [endpoint] })) as typeof fetch });
+  const service = createRoomListeningService({ ...h.options, fetcher: (async (url: any) => {
+    const u = new URL(url);
+    if (u.pathname === "/health") return Response.json({ nodeId: "node" });
+    if (u.pathname === "/v1/endpoint/proof") return Response.json({ record: endpoint });
+    return Response.json({ items: [endpoint], hasMore: false });
+  }) as typeof fetch });
   const binding = { mode: "session" as const, sessionId: "native", endpointId: "proof", harness: "claude" };
   try {
     await service.load(); await service.enroll("session:native", h.member, "operator", binding);
@@ -217,10 +225,10 @@ test("agent binding requires a unique background native owner, not an idle inven
       if (input.action) { submits++; return Response.json({ accepted: true, evidence: "fake_native" }); }
       return Response.json({ state, sessionId: "native", token: "native:0", steer: false });
     }
-    if (String(url).includes("/v1/endpoints")) return Response.json({ endpoints: Array.from({ length: count }, (_, i) => ({
+    if (String(url).includes("/v1/endpoint")) return Response.json({ items: Array.from({ length: count }, (_, i) => ({
       id: `endpoint-${i}`, agentId: "durable", nodeId: "node", sessionId: "native", state: "idle", transport: "claude_stream_json", metadata: { placement },
-    })) });
-    return Response.json({ agents: { durable: { kind: "agent" } } });
+    })), hasMore: false });
+    return Response.json({ record: { id: "durable", kind: "agent" } });
   }) as typeof fetch });
   try {
     await service.load(); const s = await service.enroll("durable", h.member, "operator");
