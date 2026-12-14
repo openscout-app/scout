@@ -370,19 +370,45 @@ export function resolveScoutBrokerControlUrl(
   return resolveBrokerControlUrl();
 }
 
+function isLoopbackBrokerHostname(hostname: string): boolean {
+  const normalized = hostname.trim().toLowerCase();
+  return normalized === "127.0.0.1"
+    || normalized === "localhost"
+    || normalized === "::1"
+    || normalized === "[::1]";
+}
+
+function isLoopbackBrokerUrlForPort(rawUrl: string, localPort: number): boolean {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== "http:" || !isLoopbackBrokerHostname(parsed.hostname)) {
+    return false;
+  }
+  if (parsed.pathname && parsed.pathname !== "/") {
+    return false;
+  }
+  const targetPort = parsed.port || "80";
+  return targetPort === String(localPort);
+}
+
 export function resolveBrokerSocketPathForBaseUrl(
   baseUrl: string,
   config: BrokerServiceConfig = resolveBrokerServiceConfig(),
 ): string | null {
   const normalized = normalizeBrokerUrl(baseUrl);
-  const explicitSocket = Boolean(process.env.OPENSCOUT_BROKER_SOCKET_PATH?.trim());
   const explicitUrl = process.env.OPENSCOUT_BROKER_URL?.trim();
-  if (explicitUrl && !explicitSocket) {
-    const defaultLocalUrls = new Set([
-      normalizeBrokerUrl(buildDefaultBrokerUrl(config.brokerHost, config.brokerPort)),
-      normalizeBrokerUrl(buildLocalBrokerControlUrl(config.brokerHost, config.brokerPort)),
-    ]);
-    return defaultLocalUrls.has(normalized) ? config.brokerSocketPath : null;
+  if (isLoopbackBrokerUrlForPort(normalized, config.brokerPort)) {
+    return config.brokerSocketPath;
+  }
+  if (explicitUrl) {
+    // An explicit OPENSCOUT_BROKER_URL targeting a remote host, HTTPS endpoint,
+    // or non-daemon port must NEVER silently redirect onto the local UDS socket,
+    // even when OPENSCOUT_BROKER_SOCKET_PATH is also set.
+    return null;
   }
   if (
     normalized === normalizeBrokerUrl(config.brokerUrl)

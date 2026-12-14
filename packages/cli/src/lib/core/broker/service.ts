@@ -5073,11 +5073,13 @@ export async function waitForScoutFlight(
     const client = createCliSpineClient(baseUrl, { mode: spineMode });
     return waitForSpineFlight(client, flightId, {
       ...options,
-      legacyFallback: ({ timeoutSeconds, signal }) =>
+      legacyFallback: ({ timeoutSeconds, signal, onUpdate, onHandoff }) =>
         waitForBrokerFlight<ScoutFlightRecord>(baseUrl, flightId, {
           ...options,
           timeoutSeconds,
           signal,
+          onUpdate,
+          onHandoff,
         }),
     });
   }

@@ -16,6 +16,7 @@ import {
   type AgentDefinition,
   type AgentEndpoint,
   type ConversationDefinition,
+  type ConversationReadCursor,
   type FlightRecord,
   type InvocationRequest,
   type MessageRecord,
@@ -47,6 +48,9 @@ export const DEFAULT_SPINE_PAGE_SIZE = 250;
 export const DEFAULT_BOUNDED_MESSAGE_LIMIT = 200;
 export const DEFAULT_BOUNDED_FLIGHT_LIMIT = 200;
 export const DEFAULT_BOUNDED_INVOCATION_LIMIT = 200;
+const MAX_SPINE_HYDRATE_MESSAGE_BYTES = 2 * 1024 * 1024;
+const ACTIVE_FLIGHT_STATES = ["queued", "waking", "running", "waiting"] as const;
+const ACTIVE_FLIGHT_STATE_SET = new Set<string>(ACTIVE_FLIGHT_STATES);
 const MAX_SPINE_PAGES = 10_000;
 
 export function resolveCliSpineMode(
@@ -110,7 +114,7 @@ function resolveAutoCliSpineSocketPath(baseUrl: string): string | null {
   if (targetPort !== String(config.brokerPort)) {
     return null;
   }
-  return resolveBrokerSocketPathForBaseUrl(baseUrl, config) ?? config.brokerSocketPath;
+  return resolveBrokerSocketPathForBaseUrl(baseUrl, config);
 }
 
 export type CreateCliSpineClientOptions = {
@@ -368,6 +372,31 @@ function mapSpineActorRecord(
   return { actor, agent };
 }
 
+function stripKeys(
+  raw: Record<string, unknown>,
+  excluded: ReadonlySet<string>,
+): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(raw)) {
+    if (excluded.has(key)) continue;
+    out[key] = value;
+  }
+  return out;
+}
+
+const SPINE_ENDPOINT_INTERNAL_KEYS = new Set(["actorId", "leaseUntil", "capabilities"]);
+const SPINE_CONVERSATION_INTERNAL_KEYS = new Set([
+  "lastSeq",
+  "lastMessageId",
+  "lastMessageAt",
+  "messageCount",
+  "previewText",
+]);
+const SPINE_FLIGHT_INTERNAL_KEYS = new Set(["targetActorId", "generation", "nextMoveOwner"]);
+const SPINE_MESSAGE_INTERNAL_KEYS = new Set(["bodyRef", "bodyBytes", "seq"]);
+const SPINE_INVOCATION_INTERNAL_KEYS = new Set(["targetActorId"]);
+const SPINE_MEMBER_INTERNAL_KEYS = new Set(["readSeq"]);
+
 function normalizeEndpointRecord(raw: Record<string, unknown>): AgentEndpoint | null {
   if (typeof raw.id !== "string" || !raw.id.trim()) return null;
   const agentId =
@@ -377,8 +406,9 @@ function normalizeEndpointRecord(raw: Record<string, unknown>): AgentEndpoint | 
         ? raw.actorId
         : "";
   if (!agentId) return null;
+  const cleaned = stripKeys(raw, SPINE_ENDPOINT_INTERNAL_KEYS);
   return {
-    ...(raw as unknown as AgentEndpoint),
+    ...(cleaned as unknown as AgentEndpoint),
     id: raw.id,
     agentId,
     nodeId: typeof raw.nodeId === "string" ? raw.nodeId : "",
@@ -392,8 +422,9 @@ function normalizeEndpointRecord(raw: Record<string, unknown>): AgentEndpoint | 
 
 function normalizeConversationRecord(raw: Record<string, unknown>): ConversationDefinition | null {
   if (typeof raw.id !== "string" || !raw.id.trim()) return null;
+  const cleaned = stripKeys(raw, SPINE_CONVERSATION_INTERNAL_KEYS);
   return {
-    ...(raw as unknown as ConversationDefinition),
+    ...(cleaned as unknown as ConversationDefinition),
     id: raw.id,
     kind: (typeof raw.kind === "string" ? raw.kind : "channel") as ConversationDefinition["kind"],
     title: typeof raw.title === "string" ? raw.title : raw.id,
@@ -410,6 +441,48 @@ function normalizeConversationRecord(raw: Record<string, unknown>): Conversation
   };
 }
 
+function normalizeReadCursorRecord(raw: Record<string, unknown>): { key: string; cursor: ConversationReadCursor } | null {
+  if (
+    typeof raw.conversationId !== "string"
+    || !raw.conversationId.trim()
+    || typeof raw.actorId !== "string"
+    || !raw.actorId.trim()
+  ) {
+    return null;
+  }
+  const lastReadAt = typeof raw.lastReadAt === "number" && Number.isFinite(raw.lastReadAt)
+    ? raw.lastReadAt
+    : 0;
+  const updatedAt = typeof raw.updatedAt === "number" && Number.isFinite(raw.updatedAt)
+    ? raw.updatedAt
+    : lastReadAt;
+  const cleaned = stripKeys(raw, SPINE_MEMBER_INTERNAL_KEYS);
+  if (cleaned.lastReadMessageId === null) {
+    delete cleaned.lastReadMessageId;
+  }
+  const lastReadSeq =
+    typeof raw.lastReadSeq === "number" && Number.isFinite(raw.lastReadSeq)
+      ? raw.lastReadSeq
+      : typeof raw.readSeq === "number" && Number.isFinite(raw.readSeq) && raw.readSeq > 0
+        ? raw.readSeq
+        : undefined;
+  const cursor: ConversationReadCursor = {
+    ...(cleaned as unknown as ConversationReadCursor),
+    conversationId: raw.conversationId,
+    actorId: raw.actorId,
+    lastReadAt,
+    updatedAt,
+    ...(typeof raw.lastReadMessageId === "string" && raw.lastReadMessageId.length > 0
+      ? { lastReadMessageId: raw.lastReadMessageId }
+      : {}),
+    ...(lastReadSeq !== undefined ? { lastReadSeq } : {}),
+  };
+  return {
+    key: `${cursor.conversationId}\u0000${cursor.actorId}`,
+    cursor,
+  };
+}
+
 function normalizeFlightRecord(raw: Record<string, unknown>): FlightRecord | null {
   if (typeof raw.id !== "string" || !raw.id.trim()) return null;
   const targetAgentId =
@@ -418,8 +491,9 @@ function normalizeFlightRecord(raw: Record<string, unknown>): FlightRecord | nul
       : typeof raw.targetActorId === "string" && raw.targetActorId.trim()
         ? raw.targetActorId
         : "";
+  const cleaned = stripKeys(raw, SPINE_FLIGHT_INTERNAL_KEYS);
   const base: FlightRecord = {
-    ...(raw as unknown as FlightRecord),
+    ...(cleaned as unknown as FlightRecord),
     id: raw.id,
     invocationId: typeof raw.invocationId === "string" ? raw.invocationId : "",
     requesterId: typeof raw.requesterId === "string" ? raw.requesterId : "",
@@ -431,8 +505,9 @@ function normalizeFlightRecord(raw: Record<string, unknown>): FlightRecord | nul
 
 function normalizeMessageRecord(raw: Record<string, unknown>): MessageRecord | null {
   if (typeof raw.id !== "string" || !raw.id.trim()) return null;
+  const cleaned = stripKeys(raw, SPINE_MESSAGE_INTERNAL_KEYS);
   return {
-    ...(raw as unknown as MessageRecord),
+    ...(cleaned as unknown as MessageRecord),
     id: raw.id,
     conversationId: typeof raw.conversationId === "string" ? raw.conversationId : "",
     actorId: typeof raw.actorId === "string" ? raw.actorId : "",
@@ -455,8 +530,9 @@ function normalizeInvocationRecord(raw: Record<string, unknown>): InvocationRequ
       : typeof raw.targetActorId === "string" && raw.targetActorId.trim()
         ? raw.targetActorId
         : "";
+  const cleaned = stripKeys(raw, SPINE_INVOCATION_INTERNAL_KEYS);
   return {
-    ...(raw as unknown as InvocationRequest),
+    ...(cleaned as unknown as InvocationRequest),
     id: raw.id,
     origin: (isPlainRecord(raw.origin) && typeof raw.origin.source === "string"
       ? (raw.origin as unknown as InvocationRequest["origin"])
@@ -517,8 +593,10 @@ export async function loadSpineScopedContext(
 
   const { head } = await client.head(options.signal ? { signal: options.signal } : undefined);
 
+  const fetchNodes = scope !== "agents";
   const fetchEndpoints = scope === "conversations" || scope === undefined;
   const fetchConversations = scope === "conversations" || scope === undefined;
+  const fetchMembers = scope === "conversations" || scope === undefined;
   const fetchFlights = scope === "conversations" || scope === undefined;
   const fetchMessages = scope === "conversations" || scope === undefined;
   const fetchInvocations = scope === "conversations" || scope === undefined;
@@ -528,14 +606,18 @@ export async function loadSpineScopedContext(
     rawActors,
     rawEndpoints,
     rawConversations,
+    rawMembers,
     rawFlights,
+    rawActiveFlightBuckets,
     rawMessages,
     rawInvocations,
   ] = await Promise.all([
-    listSpineCollectionPaginated<Record<string, unknown>>(client, "node", {
-      pageSize,
-      signal: options.signal,
-    }),
+    fetchNodes
+      ? listSpineCollectionPaginated<Record<string, unknown>>(client, "node", {
+          pageSize,
+          signal: options.signal,
+        })
+      : Promise.resolve([]),
     listSpineCollectionPaginated<Record<string, unknown>>(client, "actor", {
       pageSize,
       signal: options.signal,
@@ -552,12 +634,29 @@ export async function loadSpineScopedContext(
           signal: options.signal,
         })
       : Promise.resolve([]),
+    fetchMembers
+      ? listSpineCollectionPaginated<Record<string, unknown>>(client, "member", {
+          pageSize,
+          signal: options.signal,
+        })
+      : Promise.resolve([]),
     fetchFlights
       ? listSpineCollectionPaginated<Record<string, unknown>>(client, "flight", {
           pageSize,
           maxItems: options.flightLimit ?? DEFAULT_BOUNDED_FLIGHT_LIMIT,
           signal: options.signal,
         })
+      : Promise.resolve([]),
+    fetchFlights
+      ? Promise.all(
+          ACTIVE_FLIGHT_STATES.map((state) =>
+            listSpineCollectionPaginated<Record<string, unknown>>(client, "flight", {
+              filter: { state },
+              pageSize,
+              signal: options.signal,
+            }),
+          ),
+        )
       : Promise.resolve([]),
     fetchMessages
       ? listSpineCollectionPaginated<Record<string, unknown>>(client, "message", {
@@ -595,7 +694,9 @@ export async function loadSpineScopedContext(
         advertiseScope: "local",
         registeredAt: 0,
       };
-      nodes[localNode.id] = localNode;
+      if (fetchNodes) {
+        nodes[localNode.id] = localNode;
+      }
     } else {
       throw new SpineTransportError("Spine /v1/head returned no nodeId and node collection is empty", {
         retryable: false,
@@ -634,15 +735,66 @@ export async function loadSpineScopedContext(
       if (conversation) conversations[conversation.id] = conversation;
     }
 
+    const readCursors: Record<string, ConversationReadCursor> = {};
+    for (const raw of rawMembers) {
+      if (!isPlainRecord(raw)) continue;
+      const normalized = normalizeReadCursorRecord(raw);
+      if (normalized) readCursors[normalized.key] = normalized.cursor;
+    }
+
     const flights: Record<string, FlightRecord> = {};
     for (const raw of rawFlights) {
       if (!isPlainRecord(raw)) continue;
       const flight = normalizeFlightRecord(raw);
       if (flight) flights[flight.id] = flight;
     }
+    for (const bucket of rawActiveFlightBuckets) {
+      for (const raw of bucket) {
+        if (!isPlainRecord(raw)) continue;
+        const flight = normalizeFlightRecord(raw);
+        if (flight) flights[flight.id] = flight;
+      }
+    }
+
+    // Hydrate bounded refOnly messages (64 KiB .. 2 MiB) so large bodies match legacy parity.
+    const hydratedMessages = await Promise.all(
+      rawMessages.map(async (raw) => {
+        if (!isPlainRecord(raw)) return raw;
+        if (
+          raw.body === null
+          && typeof raw.id === "string"
+          && raw.id.trim().length > 0
+          && isPlainRecord(raw.bodyRef)
+          && raw.bodyRef.refOnly === true
+        ) {
+          const refBytes =
+            typeof raw.bodyRef.bytes === "number" && Number.isFinite(raw.bodyRef.bytes)
+              ? raw.bodyRef.bytes
+              : typeof raw.bodyBytes === "number" && Number.isFinite(raw.bodyBytes)
+                ? raw.bodyBytes
+                : 0;
+          if (refBytes <= MAX_SPINE_HYDRATE_MESSAGE_BYTES) {
+            try {
+              const point = await client.get<Record<string, unknown>>("message", raw.id, {
+                hydrate: true,
+                ...(options.signal ? { signal: options.signal } : {}),
+              });
+              if (isPlainRecord(point.record) && typeof point.record.body === "string") {
+                return { ...raw, body: point.record.body };
+              }
+            } catch (error) {
+              if (!(error instanceof SpineError && error.status === 404)) {
+                throw error;
+              }
+            }
+          }
+        }
+        return raw;
+      }),
+    );
 
     const messages: Record<string, MessageRecord> = {};
-    for (const raw of rawMessages) {
+    for (const raw of hydratedMessages) {
       if (!isPlainRecord(raw)) continue;
       const message = normalizeMessageRecord(raw);
       if (message) messages[message.id] = message;
@@ -655,12 +807,45 @@ export async function loadSpineScopedContext(
       if (invocation) invocations[invocation.id] = invocation;
     }
 
+    // Backfill invocations referenced by active flights that fell outside the bounded invocation window.
+    const missingActiveInvocationIds = new Set<string>();
+    for (const flight of Object.values(flights)) {
+      if (
+        ACTIVE_FLIGHT_STATE_SET.has(flight.state)
+        && flight.invocationId
+        && !Object.hasOwn(invocations, flight.invocationId)
+      ) {
+        missingActiveInvocationIds.add(flight.invocationId);
+      }
+    }
+    if (missingActiveInvocationIds.size > 0) {
+      const backfilled = await Promise.all(
+        [...missingActiveInvocationIds].map(async (invId) => {
+          try {
+            const point = await client.get<Record<string, unknown>>("invocation", invId, {
+              ...(options.signal ? { signal: options.signal } : {}),
+            });
+            return isPlainRecord(point.record) ? normalizeInvocationRecord(point.record) : null;
+          } catch (error) {
+            if (error instanceof SpineError && error.status === 404) {
+              return null;
+            }
+            throw error;
+          }
+        }),
+      );
+      for (const invocation of backfilled) {
+        if (invocation) invocations[invocation.id] = invocation;
+      }
+    }
+
     const rawSnapshot = createRuntimeRegistrySnapshot({
       nodes,
       actors,
       agents,
       endpoints,
       conversations,
+      readCursors,
       flights,
       messages,
       invocations,
@@ -684,6 +869,8 @@ export type SpineLegacyFlightFallback = (input: {
   timeoutSeconds?: number;
   signal?: AbortSignal;
   deadline: number | null;
+  onUpdate?: (flight: ScoutFlightRecord, detail: string) => void;
+  onHandoff?: (event: ScoutFlightHandoffEvent<ScoutFlightRecord>) => void;
 }) => Promise<ScoutFlightRecord>;
 
 export type SpineResyncBackoffInfo = {
@@ -946,6 +1133,25 @@ export async function waitForSpineFlight(
     }
   };
 
+  const validateFallbackFlight = (
+    candidate: ScoutFlightRecord | null | undefined,
+  ): SpineTransportError | null => {
+    if (!candidate) return null;
+    if (exactFlight && candidate.id !== flightId) {
+      return new SpineTransportError(
+        `Legacy fallback returned mismatched flight id "${candidate.id}" for requested flight "${flightId}"`,
+        { retryable: false },
+      );
+    }
+    if (expectedInvocationId && candidate.invocationId !== expectedInvocationId) {
+      return new SpineTransportError(
+        `Legacy fallback flight "${candidate.id}" invocationId "${candidate.invocationId}" does not match expected "${expectedInvocationId}"`,
+        { retryable: false },
+      );
+    }
+    return null;
+  };
+
   const runLegacyFallback = async (
     fallback: SpineLegacyFlightFallback,
   ): Promise<ScoutFlightRecord> => {
@@ -957,35 +1163,71 @@ export async function waitForSpineFlight(
       throw makeTimeoutError();
     }
     const linked = createDeadlineLinkedSignal(options.signal, rem);
+    const fallbackController = new AbortController();
+    let validationFailure: SpineTransportError | null = null;
+    const onLinkedAbort = () => fallbackController.abort(linked.signal.reason);
+    if (linked.signal.aborted) {
+      fallbackController.abort(linked.signal.reason);
+    } else {
+      linked.signal.addEventListener("abort", onLinkedAbort, { once: true });
+    }
+
+    const guardedOnUpdate = (flight: ScoutFlightRecord, detail: string): void => {
+      const mismatch = validateFallbackFlight(flight);
+      if (mismatch) {
+        validationFailure ??= mismatch;
+        fallbackController.abort(mismatch);
+        return;
+      }
+      options.onUpdate?.(flight, detail);
+    };
+
+    const guardedOnHandoff = (event: ScoutFlightHandoffEvent<ScoutFlightRecord>): void => {
+      const mismatch = validateFallbackFlight(event.flight);
+      if (mismatch) {
+        validationFailure ??= mismatch;
+        fallbackController.abort(mismatch);
+        return;
+      }
+      options.onHandoff?.(event);
+    };
+
     try {
       const result = await raceWithLinkedSignal(
         fallback({
           timeoutSeconds: rem !== null ? rem / 1000 : undefined,
-          signal: linked.signal,
+          signal: fallbackController.signal,
           deadline,
+          onUpdate: guardedOnUpdate,
+          onHandoff: guardedOnHandoff,
         }),
-        linked.signal,
+        fallbackController.signal,
       );
+      if (validationFailure) {
+        throw validationFailure;
+      }
       if (options.signal?.aborted) {
         throw toAbortError(options.signal.reason);
       }
       if (deadline !== null && Date.now() > deadline) {
         throw makeTimeoutError();
       }
-      if (exactFlight && result.id !== flightId) {
-        throw new SpineTransportError(
-          `Legacy fallback returned mismatched flight id "${result.id}" for requested flight "${flightId}"`,
-          { retryable: false },
-        );
-      }
-      if (expectedInvocationId && result.invocationId !== expectedInvocationId) {
-        throw new SpineTransportError(
-          `Legacy fallback flight "${result.id}" invocationId "${result.invocationId}" does not match expected "${expectedInvocationId}"`,
-          { retryable: false },
-        );
+      const resultMismatch = validateFallbackFlight(result);
+      if (resultMismatch) {
+        throw resultMismatch;
       }
       return result;
     } catch (error) {
+      if (validationFailure) {
+        throw validationFailure;
+      }
+      const errorFlight = error && typeof error === "object" && "flight" in error
+        ? (error as { flight?: ScoutFlightRecord | null }).flight
+        : null;
+      const errorMismatch = validateFallbackFlight(errorFlight);
+      if (errorMismatch) {
+        throw errorMismatch;
+      }
       if (error instanceof ScoutFlightWaitError) {
         throw error;
       }
@@ -997,6 +1239,7 @@ export async function waitForSpineFlight(
       }
       throw error;
     } finally {
+      linked.signal.removeEventListener("abort", onLinkedAbort);
       linked.cleanup();
     }
   };
