@@ -17,7 +17,7 @@ test("direct input finds a managed tmux endpoint by native and Scout session id"
     state: "active", sessionId: session, pane: "%17",
     metadata: { cardless: true, tmuxSession: session, externalSessionId: native },
   });
-  const snapshot = await broker.getJson<RuntimeRegistrySnapshot>(baseUrl, "/v1/snapshot");
+  const snapshot = await broker.readSnapshot<RuntimeRegistrySnapshot>(baseUrl);
   const prompts: string[] = [];
   const deps = {
     findHerdrPane: async () => null,

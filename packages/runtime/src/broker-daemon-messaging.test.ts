@@ -19,7 +19,7 @@ describe("broker daemon messaging routes", () => {
       shareMode: "shared", authorityNodeId: harness.nodeId, participantIds: ["operator", "fabric"],
       metadata: { channel: "shared", naturalKey: namedChannelNaturalKey("shared") },
     });
-    const before = await broker.getJson<{ conversations: Record<string, ConversationDefinition> }>(harness.baseUrl, "/v1/snapshot");
+    const before = await broker.readSnapshot<{ conversations: Record<string, ConversationDefinition> }>(harness.baseUrl);
     const endpoint = {
       id: "fabric-broadcast", agentId: "fabric", nodeId: harness.nodeId,
       harness: "claude", transport: "pairing_bridge", state: "active",
@@ -37,7 +37,7 @@ describe("broker daemon messaging routes", () => {
     });
     expect(second.conversation.id).toBe(first.conversation.id);
     expect(second.conversation.participantIds).not.toContain("fabric");
-    const after = await broker.getJson<{ conversations: Record<string, ConversationDefinition> }>(harness.baseUrl, "/v1/snapshot");
+    const after = await broker.readSnapshot<{ conversations: Record<string, ConversationDefinition> }>(harness.baseUrl);
     expect(after.conversations[oldId]).toEqual(before.conversations[oldId]);
     expect(after.conversations["channel.shared"]).toEqual(before.conversations["channel.shared"]);
   }, 15_000);
@@ -71,9 +71,9 @@ describe("broker daemon messaging routes", () => {
     expect(response.ok).toBe(true);
     expect(response.message.id).toBe("msg-test-1");
 
-    const snapshot = await broker.getJson<{
+    const snapshot = await broker.readSnapshot<{
       messages: Record<string, { id: string; audience?: { invoke?: string[]; notify?: string[] } }>;
-    }>(harness.baseUrl, "/v1/snapshot");
+    }>(harness.baseUrl);
 
     expect(snapshot.messages["msg-test-1"]).toBeDefined();
     expect(snapshot.messages["msg-test-1"]?.audience?.notify).toEqual(["fabric"]);
@@ -186,7 +186,7 @@ describe("broker daemon messaging routes", () => {
       metadata: {},
     });
 
-    const snapshot = await broker.getJson<{
+    const snapshot = await broker.readSnapshot<{
       flights: Record<string, {
         state: string;
         summary?: string;
@@ -194,7 +194,7 @@ describe("broker daemon messaging routes", () => {
         completedAt?: number;
         metadata?: Record<string, unknown>;
       }>;
-    }>(harness.baseUrl, "/v1/snapshot");
+    }>(harness.baseUrl);
     const flight = snapshot.flights["flight-terminal-downgrade-1"];
 
     expect(flight?.state).toBe("completed");
@@ -273,7 +273,7 @@ describe("broker daemon messaging routes", () => {
       },
     });
 
-    const snapshot = await broker.getJson<{
+    const snapshot = await broker.readSnapshot<{
       flights: Record<string, {
         state: string;
         summary?: string;
@@ -281,7 +281,7 @@ describe("broker daemon messaging routes", () => {
         completedAt?: number;
         metadata?: Record<string, unknown>;
       }>;
-    }>(harness.baseUrl, "/v1/snapshot");
+    }>(harness.baseUrl);
     const flight = snapshot.flights[request.flight!.id];
 
     expect(flight?.state).toBe("completed");
@@ -460,7 +460,7 @@ describe("broker daemon messaging routes", () => {
     // Startup maintenance rotates the message out once SQLite holds it.
     const second = await broker.startBroker({ controlHome: first.controlHome });
     const live = await broker.waitFor(
-      () => broker.getJson<{ messages?: Record<string, unknown> }>(second.baseUrl, "/v1/snapshot"),
+      () => broker.readSnapshot<{ messages?: Record<string, unknown> }>(second.baseUrl),
       (snapshot) => !snapshot.messages?.["m-client-rotated-read"],
       { attempts: 100 },
     );

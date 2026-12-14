@@ -278,10 +278,7 @@ describe("broker daemon thread and mesh routes", () => {
     );
     expect(authorityMessages.some((message) => message.id === "msg-remote-1")).toBe(true);
 
-    const remoteSnapshot = await broker.getJson<{ messages: Record<string, { id: string }> }>(
-      remote.baseUrl,
-      "/v1/snapshot",
-    );
+    const remoteSnapshot = await broker.readSnapshot<{ messages: Record<string, { id: string }> }>(remote.baseUrl);
     expect(remoteSnapshot.messages["msg-remote-1"]).toBeUndefined();
   }, 40_000);
 
@@ -344,9 +341,9 @@ describe("broker daemon thread and mesh routes", () => {
 
     await broker.postJson(local.baseUrl, "/v1/mesh/discover", { seeds: [] });
 
-    const snapshot = await broker.getJson<{
+    const snapshot = await broker.readSnapshot<{
       agents: Record<string, { homeNodeId: string; authorityNodeId: string }>;
-    }>(local.baseUrl, "/v1/snapshot");
+    }>(local.baseUrl);
     expect(snapshot.agents.scoutbot?.homeNodeId).toBe(local.nodeId);
     expect(snapshot.agents.scoutbot?.authorityNodeId).toBe(local.nodeId);
     expect(snapshot.agents["peer-worker"]?.homeNodeId).toBe(peer.nodeId);

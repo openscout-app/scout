@@ -26,6 +26,7 @@ import type {
   VisibilityScope,
 } from "@openscout/protocol";
 import { DEFAULT_BROKER_HOST, buildDefaultBrokerUrl } from "../broker-process-manager";
+import { readTestSnapshot } from "./broker-daemon-harness.test";
 
 const runtimeDir = join(import.meta.dir, "..", "..");
 const scenarioAttributionAudiences = new Map<string, string>();
@@ -607,7 +608,7 @@ export class RuntimeScenarioHarness {
   }
 
   async snapshot<T extends Record<string, unknown>>(broker: ScenarioBroker): Promise<T> {
-    return this.get<T>(broker, "/v1/snapshot");
+    return readTestSnapshot<T>(broker.baseUrl, (path) => this.get(broker, path));
   }
 
   async listMessages(broker: ScenarioBroker, conversationId: string): Promise<MessageRecord[]> {

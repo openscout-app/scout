@@ -94,7 +94,7 @@ for (const signal of ["SIGTERM", "SIGKILL"] as const) {
       expect(restored.completedAt).toBeUndefined();
       expect(restored.error).toBeUndefined();
       expect(readFileSync(log, "utf8").split("\n").filter(line => line.startsWith("paste-buffer"))).toHaveLength(1);
-      const endpoint = (await broker.getJson<{ endpoints: Record<string, AgentEndpoint> }>(runtime.baseUrl, "/v1/snapshot")).endpoints["restart-worker-endpoint"];
+      const endpoint = (await broker.readSnapshot<{ endpoints: Record<string, AgentEndpoint> }>(runtime.baseUrl)).endpoints["restart-worker-endpoint"];
       expect(endpoint?.state).toBe("active");
       expect(runtime.baseUrl).toBe(baseUrl);
       writeFileSync(gate, JSON.stringify({

@@ -28,7 +28,6 @@ import type {
   ControlCommand,
   ConversationBinding,
   ConversationDefinition,
-  ConversationProjectionSnapshot,
   InvocationRequest,
   MessageReactionRecord,
   MessageRecord,
@@ -184,10 +183,6 @@ export type ScoutBrokerActivityQuery = {
   agentId?: string;
   actorId?: string;
   conversationId?: string;
-  limit?: number;
-};
-
-export type ScoutBrokerConversationProjectionQuery = {
   limit?: number;
 };
 
@@ -444,9 +439,6 @@ export type ActiveScoutBrokerService = {
   withSnapshot?: <T>(query:RuntimeRegistrySnapshotQuery,consume:(snapshot:RuntimeRegistrySnapshot)=>Promise<T>,options?:{signal?:AbortSignal})=>Promise<T>;
   readConversations?: (query?: ScoutBrokerConversationsQuery) => Promise<ScoutBrokerConversationsResponse>;
   readConversationById?: (id: string) => Promise<ConversationDefinition | null>;
-  readConversationProjection?: (
-    query: ScoutBrokerConversationProjectionQuery,
-  ) => Promise<ConversationProjectionSnapshot | null>;
   readCapabilities?: (
     query?: ScoutBrokerCapabilitiesQuery,
   ) => Promise<ScoutCapabilityMatrixSnapshot>;
