@@ -36,7 +36,7 @@ does not invent cursors for it.
 ## Kernel adapter
 
 Pass `--target <module.ts>` to load a trusted local module. See
-[kernel.fixture.ts](kernel.fixture.ts) for a live SQLite example. Export a
+[test-fixtures/kernel.ts](test-fixtures/kernel.ts) for a live SQLite example. Export a
 default [KernelTarget](target.ts); module initialization must be side-effect
 free because the driver imports it too. Only the child calls
 `start({root,port})`. Start the server in that process on IPv4 loopback,

@@ -49,7 +49,7 @@ test("live kernel sheds a paused socket, resets expired and foreign cursors, res
   const score = await run(
     {
       ...profiles.smoke,
-      module: join(import.meta.dir, "kernel.fixture.ts"),
+      module: join(import.meta.dir, "test-fixtures/kernel.ts"),
       duration: 2,
       kills: 1,
       subscribers: 2,

@@ -1,7 +1,7 @@
 // Live wire fixture: replay is deliberately expired twice, then resumable.
 import { Database } from "bun:sqlite";
 import { join } from "node:path";
-import type { KernelTarget, Row } from "./target.js";
+import type { KernelTarget, Row } from "../target.js";
 
 export default {
   start({ root, port }) {
