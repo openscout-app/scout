@@ -1063,6 +1063,12 @@ export function createConfigDrivenAcpAdapter(rawManifest: unknown): HarnessAdapt
         createdSession.nativeSessionId = createdId;
       }
 
+      if (createdSession.closed || createdSession.exited) {
+        throw new Error(
+          `ACP process for harness "${manifest.id}" exited during session initialization`,
+        );
+      }
+
       sessions.set(sessionId, createdSession);
       return createdSession;
     } catch (error) {

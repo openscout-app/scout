@@ -1526,4 +1526,82 @@ createInterface({ input: process.stdin, crlfDelay: Infinity }).on("line", (line)
       expect(isPidAlive(pid)).toBe(false);
     }
   });
+
+  // -------------------------------------------------------------------------
+  // Round 9: B1-R9 (child exiting right after EOF-flushed init response must not publish dead session)
+  // -------------------------------------------------------------------------
+  test("R9-1: start and resume reject when child exits right after newline-less response and immediately allow reusing sessionId", async () => {
+    const workDir = mkdtempSync(join(tmpdir(), "openscout-r9-1-"));
+    tempDirs.push(workDir);
+
+    const scriptPath = join(workDir, "r9-1-eof-exit.mjs");
+    writeFileSync(
+      scriptPath,
+      `#!/usr/bin/env node
+import { createInterface } from "node:readline";
+const exitOnInit = process.env.R9_EXIT_ON_INIT === "1";
+const sendLine = (obj) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...obj }) + "\\n");
+const sendNoNewlineAndExit = (obj) => {
+  process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...obj }), () => process.exit(0));
+};
+createInterface({ input: process.stdin, crlfDelay: Infinity }).on("line", (line) => {
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") return sendLine({ id: msg.id, result: { protocolVersion: 1 } });
+  if (msg.method === "session/new") {
+    if (exitOnInit) return sendNoNewlineAndExit({ id: msg.id, result: { sessionId: "dead-new-1" } });
+    return sendLine({ id: msg.id, result: { sessionId: "live-new-1" } });
+  }
+  if (msg.method === "session/load") {
+    if (exitOnInit) return sendNoNewlineAndExit({ id: msg.id, result: { sessionId: msg.params.sessionId } });
+    return sendLine({ id: msg.id, result: { sessionId: msg.params.sessionId } });
+  }
+});
+`,
+      "utf8",
+    );
+    chmodSync(scriptPath, 0o755);
+
+    const adapter = createConfigDrivenAcpAdapter({
+      schemaVersion: 1,
+      id: "r9-1-eof",
+      displayName: "R9-1 EOF",
+      transport: "acp-stdio",
+      binary: scriptPath,
+      requestTimeoutMs: 5_000,
+    });
+
+    // 1. start(): child emits newline-less session/new result and exits -> rejects, sessionId not poisoned
+    await expect(
+      adapter.drive!.start({ cwd: workDir, sessionId: "reusable-start", env: { R9_EXIT_ON_INIT: "1" } }),
+    ).rejects.toThrow(/exited during session initialization/i);
+
+    // Same sessionId can be immediately reused for a healthy start
+    const liveStart = await adapter.drive!.start({
+      cwd: workDir,
+      sessionId: "reusable-start",
+      env: { R9_EXIT_ON_INIT: "0" },
+    });
+    expect(liveStart.nativeSessionId).toBe("live-new-1");
+    await adapter.drive!.stop(liveStart.sessionId);
+
+    // 2. resume(): child emits newline-less session/load result and exits -> rejects, sessionId not poisoned
+    await expect(
+      adapter.drive!.resume({
+        cwd: workDir,
+        sessionId: "reusable-resume",
+        nativeSessionId: "nat-r9",
+        env: { R9_EXIT_ON_INIT: "1" },
+      }),
+    ).rejects.toThrow(/exited during session initialization/i);
+
+    // Same sessionId can be immediately reused for a healthy resume
+    const liveResume = await adapter.drive!.resume({
+      cwd: workDir,
+      sessionId: "reusable-resume",
+      nativeSessionId: "nat-r9",
+      env: { R9_EXIT_ON_INIT: "0" },
+    });
+    expect(liveResume.nativeSessionId).toBe("nat-r9");
+    await adapter.drive!.stop(liveResume.sessionId);
+  });
 });
