@@ -1,15 +1,13 @@
 import type { RuntimeEnv, RuntimeSignal } from "./portable-types.js";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 
-import type {
-  McpServerCapabilities,
-  McpToolDefinition,
-  McpToolsListResult,
-  ScoutCapabilityScope,
-} from "@openscout/protocol";
+import type { ScoutCapabilityScope } from "@openscout/protocol";
 
 import { redactSecrets } from "@openscout/agent-sessions/secret-redaction";
-import type { RuntimeCapabilityMatrixInput } from "./capability-matrix.js";
+import type { RuntimeCapabilityMatrixInput, RuntimeMcpServerDiscoveryInput } from "./capability-matrix.js";
+import {
+  clientCapabilities, isObject, limit, modernMeta, readAdvertisement, readInventory, reason, text,
+} from "./mcp-discovery-inventory.js";
 
 export type RuntimeMcpServerConfig = {
   id: string;
@@ -38,6 +36,11 @@ export type DiscoverMcpServersOptions = {
     version: string;
   };
   maxToolListPages?: number;
+  maxPagesPerMethod?: number;
+  maxItemsPerMethod?: number;
+  maxItemsPerServer?: number;
+  maxMessageBytes?: number;
+  maxSchemaBytes?: number;
   createTransport?: (server: RuntimeMcpServerConfig) => McpDiscoveryJsonRpcTransport;
 };
 
@@ -46,15 +49,12 @@ export type DiscoverMcpServersResult = {
   warnings: string[];
 };
 
-type McpInitializeResult = {
-  protocolVersion?: string;
-  capabilities?: McpServerCapabilities;
-  serverInfo?: {
-    name?: string;
-    title?: string;
-    version?: string;
-  };
-};
+export class McpDiscoveryRpcError extends Error {
+  constructor(readonly code: number | undefined, message: string, readonly data?: unknown) {
+    super(reason(message));
+    this.name = "McpDiscoveryRpcError";
+  }
+}
 
 type JsonRpcRequest = {
   jsonrpc: "2.0";
@@ -67,17 +67,6 @@ type JsonRpcNotification = {
   jsonrpc: "2.0";
   method: string;
   params?: unknown;
-};
-
-type JsonRpcResponse = {
-  jsonrpc: "2.0";
-  id: number;
-  result?: unknown;
-  error?: {
-    code?: number;
-    message?: string;
-    data?: unknown;
-  };
 };
 
 type PendingRequest = {
@@ -101,21 +90,14 @@ export async function discoverConfiguredMcpServers(
 
     let transport: McpDiscoveryJsonRpcTransport | null = null;
     try {
-      transport = options.createTransport?.(server) ?? createStdioMcpDiscoveryTransport(server);
-      const discovered = await discoverOneMcpServer({
-        server,
-        transport,
-        scope: options.scope,
-        capturedAt: now(),
-        requestedProtocolVersion: options.requestedProtocolVersion,
-        clientInfo: options.clientInfo,
-        maxToolListPages: options.maxToolListPages,
-      });
-      inputs.push(discovered);
+      transport = options.createTransport?.(server) ??
+        createStdioMcpDiscoveryTransport(server, { maxMessageBytes: options.maxMessageBytes });
+      inputs.push(await discoverOneMcpServer(server, transport, options, now(), warnings));
     } catch (error) {
-      const reason = errorMessage(error);
-      warnings.push(`MCP server ${server.id} discovery failed: ${reason}`);
-      inputs.push(buildMcpProbeInput(server, now(), "failed", reason));
+      if (error instanceof Error && error.name === "AbortError") throw error;
+      const detail = reason(error);
+      warnings.push(redactSecrets(`MCP server ${server.id} discovery failed: ${detail}`));
+      inputs.push(buildMcpProbeInput(server, now(), "failed", detail));
     } finally {
       await transport?.close().catch(() => undefined);
     }
@@ -126,7 +108,7 @@ export async function discoverConfiguredMcpServers(
 
 export function createStdioMcpDiscoveryTransport(
   server: RuntimeMcpServerConfig,
-  options: { requestTimeoutMs?: number; env?: RuntimeEnv } = {},
+  options: { requestTimeoutMs?: number; maxMessageBytes?: number; env?: RuntimeEnv } = {},
 ): McpDiscoveryJsonRpcTransport {
   const child = spawn(server.command, server.args ?? [], {
     cwd: server.cwd,
@@ -136,77 +118,88 @@ export function createStdioMcpDiscoveryTransport(
     },
     stdio: "pipe",
   });
-  return new StdioJsonRpcTransport(child, options.requestTimeoutMs ?? 10_000);
+  return new StdioJsonRpcTransport(child, options.requestTimeoutMs ?? 10_000, limit(options.maxMessageBytes, 1_048_576));
 }
 
-async function discoverOneMcpServer(options: {
-  server: RuntimeMcpServerConfig;
-  transport: McpDiscoveryJsonRpcTransport;
-  scope?: ScoutCapabilityScope;
-  capturedAt: number;
-  requestedProtocolVersion?: string;
-  clientInfo?: DiscoverMcpServersOptions["clientInfo"];
-  maxToolListPages?: number;
-}): Promise<RuntimeCapabilityMatrixInput> {
-  const initialize = await options.transport.request<McpInitializeResult>("initialize", {
-    protocolVersion: options.requestedProtocolVersion ?? "2025-11-25",
-    capabilities: {},
-    clientInfo: options.clientInfo ?? {
-      name: "openscout-runtime",
-      title: "OpenScout Runtime",
-      version: "0.0.0",
-    },
-  });
-  await options.transport.notify("notifications/initialized");
+const MODERN_VERSION = "2026-07-28";
+const LEGACY_VERSION = "2025-11-25";
 
-  const tools = await listMcpTools(options.transport, options.maxToolListPages ?? 20);
-  return {
-    kind: "mcp_tools",
-    serverId: options.server.id,
-    serverName: options.server.name ?? initialize.serverInfo?.title ?? initialize.serverInfo?.name,
-    protocolVersion: initialize.protocolVersion ?? options.requestedProtocolVersion,
-    capturedAt: options.capturedAt,
-    scope: options.scope,
-    serverCapabilities: initialize.capabilities,
-    tools,
-    enabled: true,
-    readiness: {
-      state: "ready",
-      detail: "MCP server responded to initialize and tools/list.",
-      checkedAt: options.capturedAt,
-      evidence: [{
-        kind: "runtime_probe",
-        ref: `mcp:${options.server.id}:initialize+tools/list`,
-        sourceId: options.server.id,
-        observedAt: options.capturedAt,
-        protocol: "mcp",
-        protocolVersion: initialize.protocolVersion ?? options.requestedProtocolVersion,
-        trust: "observed",
-      }],
-    },
-  };
+function supportsLegacyFallback(error: unknown): boolean {
+  if (error instanceof McpDiscoveryRpcError) {
+    return error.code === -32601 || error.code === -32022 || error.code === -32600;
+  }
+  // In-memory transports may not expose a JSON-RPC code. Never negotiate
+  // again after a failed connection, timeout or cancellation.
+  return error instanceof Error && error.name !== "AbortError" &&
+    !/transport.*closed|timed out|timeout|server exited|invalid MCP|frame/i.test(error.message) &&
+    /\b(method not found|unknown method|unexpected method|no method|unsupported protocol)\b/i.test(error.message);
 }
 
-async function listMcpTools(
-  transport: McpDiscoveryJsonRpcTransport,
-  maxPages: number,
-): Promise<McpToolsListResult> {
-  const tools: McpToolDefinition[] = [];
-  let cursor: string | undefined;
-
-  for (let page = 0; page < maxPages; page += 1) {
-    const result = await transport.request<McpToolsListResult>(
-      "tools/list",
-      cursor ? { cursor } : undefined,
-    );
-    tools.push(...(result.tools ?? []));
-    cursor = result.nextCursor;
-    if (!cursor) {
-      return { ...result, tools };
+async function negotiate(transport: McpDiscoveryJsonRpcTransport, options: DiscoverMcpServersOptions) {
+  const requested = options.requestedProtocolVersion;
+  if (!requested || /^2026-/.test(requested)) {
+    const version = requested ?? MODERN_VERSION;
+    try {
+      const result = await transport.request("server/discover", { _meta: modernMeta(version) });
+      if (!isObject(result)) throw new Error("Invalid MCP server/discover result.");
+      const first = Array.isArray(result.supportedVersions) ? result.supportedVersions[0] : undefined;
+      return {
+        handshakeMethod: "server/discover" as const,
+        protocolVersion: text(first, 64) || version,
+        result,
+      };
+    } catch (error) {
+      if (requested || !supportsLegacyFallback(error)) throw error;
     }
   }
 
-  return { tools, nextCursor: cursor };
+  const result = await transport.request("initialize", {
+    protocolVersion: requested ?? LEGACY_VERSION,
+    capabilities: clientCapabilities,
+    clientInfo: options.clientInfo ?? { name: "openscout-runtime", title: "OpenScout Runtime", version: "0.0.0" },
+  });
+  if (!isObject(result)) throw new Error("Invalid MCP initialize result.");
+  await transport.notify("notifications/initialized");
+  return {
+    handshakeMethod: "initialize" as const,
+    protocolVersion: text(result.protocolVersion, 64) || requested || LEGACY_VERSION,
+    result,
+  };
+}
+
+async function discoverOneMcpServer(
+  server: RuntimeMcpServerConfig, transport: McpDiscoveryJsonRpcTransport,
+  options: DiscoverMcpServersOptions, capturedAt: number, warnings: string[],
+): Promise<RuntimeMcpServerDiscoveryInput> {
+  const { result, handshakeMethod, protocolVersion } = await negotiate(transport, options);
+  const info = isObject(result.serverInfo)
+    ? result.serverInfo
+    : isObject(result._meta) ? result._meta["io.modelcontextprotocol/serverInfo"] : undefined;
+  const serverInfo = isObject(info) ? {
+    name: text(info.name, 256), title: text(info.title, 256), version: text(info.version, 256),
+  } : undefined;
+  const input: RuntimeMcpServerDiscoveryInput = {
+    kind: "mcp_server",
+    serverId: server.id,
+    serverName: server.name ?? serverInfo?.title ?? serverInfo?.name,
+    serverInfo, protocolVersion, capturedAt, scope: options.scope, enabled: true,
+    ...readAdvertisement(result.capabilities),
+    supportedMethods: [], methodOutcomes: {},
+    tools: { tools: [] }, resources: [], prompts: [], verifiedEvents: [],
+    reconnect: {
+      transportMode: "ephemeral_stdio_probe", handshakeMethod,
+      resumableSession: false, catalogRefreshStrategy: "explicit_rediscovery",
+    },
+    readiness: {
+      state: "ready", detail: `MCP server responded to ${handshakeMethod}.`, checkedAt: capturedAt,
+      evidence: [{
+        kind: "runtime_probe", ref: `mcp:${server.id}:${handshakeMethod}`, sourceId: server.id,
+        observedAt: capturedAt, protocol: "mcp", protocolVersion, trust: "observed",
+      }],
+    },
+  };
+  await readInventory(input, transport, options, warnings);
+  return input;
 }
 
 function buildMcpProbeInput(
@@ -232,13 +225,16 @@ function buildMcpProbeInput(
 class StdioJsonRpcTransport implements McpDiscoveryJsonRpcTransport {
   private nextId = 1;
   private buffer = "";
+  private bufferedBytes = 0;
   private stderr = "";
   private pending = new Map<number, PendingRequest>();
   private closed = false;
+  private fatalError: Error | null = null;
 
   constructor(
     private readonly child: ChildProcessWithoutNullStreams,
     private readonly requestTimeoutMs: number,
+    private readonly maxMessageBytes: number,
   ) {
     child.stdout.setEncoding("utf8");
     child.stdout.on("data", (chunk: string) => this.handleStdout(chunk));
@@ -249,18 +245,23 @@ class StdioJsonRpcTransport implements McpDiscoveryJsonRpcTransport {
         this.stderr = this.stderr.slice(-4_000);
       }
     });
-    child.once("error", (error) => this.rejectAll(error));
+    child.stdin.on("error", (error) => this.rejectAll(new Error(reason(error))));
+    child.once("error", (error) => {
+      this.closed = true;
+      this.fatalError = new Error(reason(error));
+      this.rejectAll(this.fatalError);
+    });
     child.once("exit", (code, signal) => {
       this.closed = true;
       if (this.pending.size > 0) {
-        this.rejectAll(new Error(`MCP server exited before replying (${formatExit(code, signal)}).${this.formatStderr()}`));
+        this.rejectAll(new Error(reason(`MCP server exited before replying (${formatExit(code, signal)}).${this.formatStderr()}`)));
       }
     });
   }
 
   async request<TResult = unknown>(method: string, params?: unknown): Promise<TResult> {
     if (this.closed) {
-      throw new Error("MCP transport is closed.");
+      throw this.fatalError ?? new Error("MCP transport is closed.");
     }
 
     const id = this.nextId;
@@ -275,7 +276,7 @@ class StdioJsonRpcTransport implements McpDiscoveryJsonRpcTransport {
     return new Promise<TResult>((resolve, reject) => {
       const timeout = setTimeout(() => {
         this.pending.delete(id);
-        reject(new Error(`MCP request timed out: ${method}.${this.formatStderr()}`));
+        reject(new Error(reason(`MCP request timed out: ${method}.${this.formatStderr()}`)));
       }, this.requestTimeoutMs);
 
       this.pending.set(id, {
@@ -293,7 +294,7 @@ class StdioJsonRpcTransport implements McpDiscoveryJsonRpcTransport {
 
   async notify(method: string, params?: unknown): Promise<void> {
     if (this.closed) {
-      return;
+      throw this.fatalError ?? new Error("MCP transport is closed.");
     }
     const message: JsonRpcNotification = {
       jsonrpc: "2.0",
@@ -304,39 +305,49 @@ class StdioJsonRpcTransport implements McpDiscoveryJsonRpcTransport {
   }
 
   async close(): Promise<void> {
+    if (this.closed) return;
     this.closed = true;
-    this.rejectAll(new Error("MCP transport closed."));
+    this.rejectAll(new DOMException("MCP transport closed.", "AbortError"));
     if (!this.child.killed) {
       this.child.kill();
     }
   }
 
   private handleStdout(chunk: string): void {
-    this.buffer += chunk;
-    while (true) {
-      const newline = this.buffer.indexOf("\n");
-      if (newline === -1) {
+    // Bound a single frame, not a stream chunk (which can span many lines).
+    let offset = 0;
+    while (!this.closed && offset < chunk.length) {
+      const newline = chunk.indexOf("\n", offset);
+      const part = chunk.slice(offset, newline < 0 ? chunk.length : newline);
+      this.bufferedBytes += Buffer.byteLength(part);
+      if (this.bufferedBytes > this.maxMessageBytes) {
+        this.rejectAll(new Error(`MCP response exceeds ${this.maxMessageBytes} bytes.`));
+        void this.close();
         return;
       }
-      const line = this.buffer.slice(0, newline).replace(/\r$/, "");
-      this.buffer = this.buffer.slice(newline + 1);
-      if (!line.trim()) {
-        continue;
-      }
-      this.handleMessage(line);
+      this.buffer += part;
+      if (newline < 0) return;
+      const line = this.buffer;
+      this.buffer = "";
+      this.bufferedBytes = 0;
+      offset = newline + 1;
+      if (line.trim()) this.handleMessage(line);
     }
   }
 
   private handleMessage(line: string): void {
-    let response: JsonRpcResponse;
+    let response: unknown;
     try {
-      response = JSON.parse(line) as JsonRpcResponse;
-    } catch (error) {
-      this.rejectAll(new Error(`Invalid MCP JSON-RPC response: ${errorMessage(error)}`));
+      response = JSON.parse(line);
+    } catch {
+      // Treat malformed frames as transport failures, not negotiation errors.
+    }
+    if (!isObject(response) || response.jsonrpc !== "2.0") {
+      this.rejectAll(new Error("Invalid MCP JSON-RPC response."));
+      void this.close();
       return;
     }
-
-    if (typeof response.id !== "number") {
+    if ("method" in response || typeof response.id !== "number") {
       return;
     }
     const pending = this.pending.get(response.id);
@@ -346,7 +357,11 @@ class StdioJsonRpcTransport implements McpDiscoveryJsonRpcTransport {
     this.pending.delete(response.id);
     clearTimeout(pending.timeout);
     if (response.error) {
-      pending.reject(new Error(response.error.message ?? `MCP request failed with code ${String(response.error.code)}`));
+      const { code, message, data } = isObject(response.error) ? response.error : {};
+      pending.reject(new McpDiscoveryRpcError(
+        typeof code === "number" ? code : undefined,
+        typeof message === "string" ? message : "MCP request failed.", data,
+      ));
       return;
     }
     pending.resolve(response.result);
@@ -387,8 +402,4 @@ function formatExit(code: number | null, signal: RuntimeSignal | null): string {
     return `signal ${signal}`;
   }
   return "unknown exit";
-}
-
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
 }

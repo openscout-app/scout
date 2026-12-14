@@ -51,6 +51,17 @@ describe("runtime MCP server catalog", () => {
     expect(result).toEqual({ servers: [], warnings: [] });
   });
 
+  test("resolves duplicate IDs before probing, including a final disabled override", () => {
+    const result = normalizeRuntimeMcpServerCatalogFile({
+      servers: [
+        { id: "feed", command: "first" },
+        { id: " feed ", command: "last", disabled: true },
+      ],
+    });
+    expect(result.servers).toMatchObject([{ id: "feed", command: "last", disabled: true }]);
+    expect(result.warnings).toEqual([expect.stringContaining('Duplicate MCP server id "feed" at entry 1')]);
+  });
+
   test("returns warnings for malformed catalog files", async () => {
     const directory = mkdtempSync(join(tmpdir(), "openscout-mcp-server-catalog-"));
     const path = join(directory, "mcp-servers.json");
