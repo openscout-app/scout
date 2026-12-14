@@ -2327,5 +2327,36 @@ describe("two-mode normal-Chrome profile architecture & macOS com.google.Chrome 
     expect(parseBinaryPlistBundleId(buildBplistWithUtf16Sibling(Buffer.from([0x61, 0xdc, 0x00])))).toBeNull();
     // Valid surrogate pair (62 D8 00 DC 00) -> accepted
     expect(parseBinaryPlistBundleId(buildBplistWithUtf16Sibling(Buffer.from([0x62, 0xd8, 0x00, 0xdc, 0x00])))).toBe("org.chromium.Chromium");
+
+    // Round 8 P1: invalid UTF-8 byte (0xFF) inside XML plist <string> MUST fail closed as unknown (never overridable)
+    const invalidUtf8XmlPlist = Buffer.concat([
+      Buffer.from('<?xml version="1.0"?><plist version="1.0"><dict><key>CFBundleIdentifier</key><string>org.chromium.Chromium</string><key>Bad</key><string>', "utf8"),
+      Buffer.from([0xff]),
+      Buffer.from("</string></dict></plist>", "utf8"),
+    ]);
+    expect(parseXmlPlistBundleId(invalidUtf8XmlPlist)).toBeNull();
+    const chromiumBin = "/Applications/Chromium.app/Contents/MacOS/Chromium";
+    expect(
+      classifyMacOsAppBundle(chromiumBin, "darwin", { readFileSync: () => invalidUtf8XmlPlist }).state,
+    ).toBe("unknown");
+    expect(
+      resolveManagedChromeBinary({
+        explicit: chromiumBin,
+        platform: "darwin",
+        exists: (p) => p === chromiumBin,
+        readFileSync: () => invalidUtf8XmlPlist,
+        allowPersonalChromeForeignDataDir: false,
+      }).chromeBin,
+    ).toBeNull();
+    expect(
+      resolveManagedChromeBinary({
+        explicit: chromiumBin,
+        platform: "darwin",
+        exists: (p) => p === chromiumBin,
+        readFileSync: () => invalidUtf8XmlPlist,
+        allowPersonalChromeForeignDataDir: true,
+        env: { SCOUT_ALLOW_CHROME_FOREIGN_USER_DATA_DIR: "1" },
+      }).chromeBin,
+    ).toBeNull();
   });
 });

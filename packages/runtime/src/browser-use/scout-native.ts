@@ -547,7 +547,12 @@ function decodeXmlEntities(text: string): string | null {
  */
 export function parseXmlPlistBundleId(buf: Buffer): string | null {
   if (buf.includes(0)) return null;
-  let text = buf.toString("utf8");
+  let text: string;
+  try {
+    text = new TextDecoder("utf-8", { fatal: true }).decode(buf);
+  } catch {
+    return null;
+  }
   if (text.startsWith("\uFEFF")) text = text.slice(1);
   const len = text.length;
   let pos = 0;
