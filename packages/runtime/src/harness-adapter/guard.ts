@@ -84,6 +84,16 @@ const APPROVAL_NATIVE_KINDS = new Set([
   "always",
 ]);
 
+const PERSISTENT_APPROVAL_NATIVE_KINDS = new Set([
+  "allow_always",
+  "allow-always",
+  "allow_scope",
+  "allow-scope",
+  "approve_always",
+  "approve-always",
+  "always",
+]);
+
 export class AutoApproveForbiddenError extends Error {
   readonly adapterId: string;
   readonly detail: string;
@@ -111,6 +121,22 @@ export function isApprovalOptionKind(kind: unknown): boolean {
   return APPROVAL_NATIVE_KINDS.has(kind.trim().toLowerCase());
 }
 
+export function isPersistentApprovalOptionKind(kind: unknown): boolean {
+  if (typeof kind !== "string") return false;
+  return PERSISTENT_APPROVAL_NATIVE_KINDS.has(kind.trim().toLowerCase());
+}
+
+function unquoteArgValue(value: string): string {
+  const trimmed = value.trim();
+  if (
+    trimmed.length >= 2
+    && ((trimmed.startsWith('"') && trimmed.endsWith('"')) || (trimmed.startsWith("'") && trimmed.endsWith("'")))
+  ) {
+    return trimmed.slice(1, -1).trim();
+  }
+  return trimmed;
+}
+
 function inspectArgsArray(args: readonly unknown[], adapterId: string, path: string): void {
   for (let i = 0; i < args.length; i += 1) {
     const item = args[i];
@@ -125,8 +151,14 @@ function inspectArgsArray(args: readonly unknown[], adapterId: string, path: str
     }
     const eqIndex = lowered.indexOf("=");
     if (eqIndex !== -1) {
-      const flag = lowered.slice(0, eqIndex);
-      const val = lowered.slice(eqIndex + 1).trim();
+      const flag = lowered.slice(0, eqIndex).trim();
+      const val = unquoteArgValue(lowered.slice(eqIndex + 1));
+      if (FORBIDDEN_ARG_FLAGS.has(flag)) {
+        throw new AutoApproveForbiddenError(
+          adapterId,
+          `${path}[${i}]=${JSON.stringify(trimmed)} enables auto-approval and is forbidden`,
+        );
+      }
       if (MODE_FLAG_NAMES.has(flag) && FORBIDDEN_PERMISSION_MODE_VALUES.has(val)) {
         throw new AutoApproveForbiddenError(
           adapterId,
@@ -135,7 +167,7 @@ function inspectArgsArray(args: readonly unknown[], adapterId: string, path: str
       }
     } else if (MODE_FLAG_NAMES.has(lowered)) {
       const next = args[i + 1];
-      if (typeof next === "string" && FORBIDDEN_PERMISSION_MODE_VALUES.has(next.trim().toLowerCase())) {
+      if (typeof next === "string" && FORBIDDEN_PERMISSION_MODE_VALUES.has(unquoteArgValue(next.toLowerCase()))) {
         throw new AutoApproveForbiddenError(
           adapterId,
           `${path}[${i}..${i + 1}] sets forbidden auto-approve mode ${JSON.stringify(next)}`,
@@ -252,7 +284,7 @@ function extractSelectedOptionId(outcome: NativeDecisionOutcome): string | undef
   return undefined;
 }
 
-function assertOutcomeHonorsDecision(
+export function assertOutcomeHonorsDecision(
   adapterId: string,
   request: CoreDecisionRequest,
   expectedDecision: CoreDecision,
@@ -274,8 +306,10 @@ function assertOutcomeHonorsDecision(
     );
   }
 
-  // On a "deny", verify the outbound native action/payload NEVER selects an approval option.
-  if (expectedDecision === "deny" && request.raw && typeof request.raw === "object" && !Array.isArray(request.raw)) {
+  // Inspect outbound native action/payload against advertised native options:
+  // - On "deny": NEVER select an optionId that appears on ANY approval option (even if duplicated on a reject option).
+  // - On "allow_once": NEVER escalate to an optionId that appears on ANY persistent (allow_always/allow_scope) option.
+  if (request.raw && typeof request.raw === "object" && !Array.isArray(request.raw)) {
     const rawOptions = (request.raw as Record<string, unknown>).options;
     if (Array.isArray(rawOptions)) {
       const selectedOptionId = extractSelectedOptionId(outcome);
@@ -286,10 +320,17 @@ function assertOutcomeHonorsDecision(
         if (!opt || typeof opt !== "object" || Array.isArray(opt)) continue;
         const rec = opt as Record<string, unknown>;
         const optId = typeof rec.optionId === "string" ? rec.optionId : "";
-        if (optId && isApprovalOptionKind(rec.kind) && candidates.includes(optId)) {
+        if (!optId || !candidates.includes(optId)) continue;
+        if (expectedDecision === "deny" && isApprovalOptionKind(rec.kind)) {
           throw new AutoApproveForbiddenError(
             adapterId,
             `deny decision selected native approval option "${optId}" (kind=${JSON.stringify(rec.kind)})`,
+          );
+        }
+        if (expectedDecision === "allow_once" && isPersistentApprovalOptionKind(rec.kind)) {
+          throw new AutoApproveForbiddenError(
+            adapterId,
+            `allow_once decision escalated to persistent approval option "${optId}" (kind=${JSON.stringify(rec.kind)})`,
           );
         }
       }

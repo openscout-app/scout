@@ -32,6 +32,7 @@ const log = (entry) => {
 const send = (obj) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...obj }) + "\\n");
 
 let pendingPromptId = null;
+let pendingSessionId = null;
 let sessionCounter = 0;
 
 const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
@@ -62,6 +63,7 @@ rl.on("line", (line) => {
     const text = msg.params?.prompt?.[0]?.text ?? "";
     if (text.includes("ASK_PERMISSION")) {
       pendingPromptId = msg.id;
+      pendingSessionId = msg.params.sessionId;
       send({
         id: 9001,
         method: "session/request_permission",
@@ -95,10 +97,13 @@ rl.on("line", (line) => {
   if (msg.id === 9001 && pendingPromptId !== null) {
     const optionId = msg.result?.outcome?.optionId ?? "unknown";
     const promptId = pendingPromptId;
+    const sessionId = pendingSessionId;
     pendingPromptId = null;
+    pendingSessionId = null;
     send({
       method: "session/update",
       params: {
+        sessionId,
         update: {
           sessionUpdate: "agent_message_chunk",
           content: { type: "text", text: "permission:" + optionId },

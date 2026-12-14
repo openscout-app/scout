@@ -9,8 +9,10 @@ import { StringDecoder } from "node:string_decoder";
 import { z } from "zod";
 import {
   assertNoAutoApproveConfig,
+  assertOutcomeHonorsDecision,
   AutoApproveForbiddenError,
   isApprovalOptionKind,
+  isPersistentApprovalOptionKind,
 } from "./guard.js";
 import { createJsonlObservePort } from "./jsonl-observer.js";
 import type {
@@ -346,34 +348,66 @@ function asRecord(value: unknown): Record<string, unknown> {
     : {};
 }
 
+const ONCE_APPROVAL_NATIVE_KINDS = new Set([
+  "allow_once",
+  "allow-once",
+  "approve_once",
+  "approve-once",
+  "once",
+]);
+
+function isOnceApprovalOptionKind(kind: unknown): boolean {
+  if (typeof kind !== "string") return false;
+  return ONCE_APPROVAL_NATIVE_KINDS.has(kind.trim().toLowerCase());
+}
+
 function isRejectionOptionKind(kind: unknown): boolean {
   if (typeof kind !== "string") return false;
   return REJECTION_NATIVE_KINDS.has(kind.trim().toLowerCase());
 }
 
+const CANCELLED_DECISION_PAYLOAD = {
+  nativeAction: "cancelled",
+  payload: { outcome: { outcome: "cancelled" as const } },
+};
+
 /**
  * Resolve a CoreDecision into a safe ACP native option payload.
  *
- * Security invariant (B1): a `"deny"` decision can NEVER select an option
- * whose native `kind` is an approval. If no explicit safe rejection option
- * exists in `options`, or if `fallback.deny` collides with any approval option,
- * we emit ACP's canonical `{ outcome: { outcome: "cancelled" } }` instead.
+ * Security invariants:
+ * - On `"deny"`: NEVER select an optionId that appears on ANY approval option
+ *   (even if duplicated on a reject option). Emit ACP `cancelled` if no unambiguous
+ *   safe rejection option exists.
+ * - On `"allow_once"`: NEVER escalate to a persistent (`allow_always`/`allow_scope`)
+ *   option. If `rawOptions` is an array and contains no unambiguous `allow_once`
+ *   option (including `[]`), emit ACP `cancelled`.
  */
 function resolveNativeDecisionPayload(
   rawOptions: unknown,
   decision: CoreDecision,
   fallback: { allowOnce: string; allowScope: string; deny: string },
 ): { nativeAction: string; payload: { outcome: { outcome: "selected"; optionId: string } | { outcome: "cancelled" } } } {
-  const options = Array.isArray(rawOptions)
+  const hasExplicitOptionsArray = Array.isArray(rawOptions);
+  const options = hasExplicitOptionsArray
     ? rawOptions.map((item) => asRecord(item)).filter((rec) => typeof rec.optionId === "string" && rec.optionId.length > 0)
     : [];
 
+  const approvalIds = new Set(
+    options.filter((opt) => isApprovalOptionKind(opt.kind)).map((opt) => opt.optionId as string),
+  );
+  const persistentApprovalIds = new Set(
+    options.filter((opt) => isPersistentApprovalOptionKind(opt.kind)).map((opt) => opt.optionId as string),
+  );
+  const rejectionIds = new Set(
+    options.filter((opt) => isRejectionOptionKind(opt.kind)).map((opt) => opt.optionId as string),
+  );
+
   if (decision === "deny") {
-    const approvalIds = new Set(
-      options.filter((opt) => isApprovalOptionKind(opt.kind)).map((opt) => opt.optionId as string),
-    );
     const safeRejectOptions = options.filter(
-      (opt) => isRejectionOptionKind(opt.kind) && !isApprovalOptionKind(opt.kind),
+      (opt) =>
+        isRejectionOptionKind(opt.kind)
+        && !isApprovalOptionKind(opt.kind)
+        && !approvalIds.has(opt.optionId as string),
     );
     const preferredReject =
       safeRejectOptions.find((opt) => {
@@ -389,28 +423,12 @@ function resolveNativeDecisionPayload(
       };
     }
 
-    // When the harness advertised options, never blindly select a fallback ID
-    // unless it is explicitly declared as non-approval and matches a listed option,
-    // and never select ANY option ID that appears in approvalIds.
-    if (options.length > 0) {
-      if (approvalIds.has(fallback.deny)) {
-        return {
-          nativeAction: "cancelled",
-          payload: { outcome: { outcome: "cancelled" } },
-        };
-      }
-      // No rejection option was advertised at all -> cancel safely.
-      return {
-        nativeAction: "cancelled",
-        payload: { outcome: { outcome: "cancelled" } },
-      };
+    if (hasExplicitOptionsArray) {
+      return CANCELLED_DECISION_PAYLOAD;
     }
 
     if (isApprovalOptionKind(fallback.deny)) {
-      return {
-        nativeAction: "cancelled",
-        payload: { outcome: { outcome: "cancelled" } },
-      };
+      return CANCELLED_DECISION_PAYLOAD;
     }
 
     return {
@@ -419,29 +437,57 @@ function resolveNativeDecisionPayload(
     };
   }
 
-  const wantedKinds =
-    decision === "allow_once"
-      ? ["allow_once", "allow-once", "once"]
-      : ["allow_always", "allow-always", "allow_scope", "allow-scope", "always"];
+  if (decision === "allow_once") {
+    if (hasExplicitOptionsArray) {
+      const safeOnce = options.find((opt) => {
+        const optId = opt.optionId as string;
+        return (
+          isOnceApprovalOptionKind(opt.kind)
+          && !persistentApprovalIds.has(optId)
+          && !rejectionIds.has(optId)
+        );
+      });
+      if (!safeOnce) {
+        return CANCELLED_DECISION_PAYLOAD;
+      }
+      const optionId = safeOnce.optionId as string;
+      return {
+        nativeAction: optionId,
+        payload: { outcome: { outcome: "selected", optionId } },
+      };
+    }
 
-  const matched = options.find((opt) => {
-    const kind = typeof opt.kind === "string" ? opt.kind.trim().toLowerCase() : "";
-    const id = (opt.optionId as string).trim().toLowerCase();
-    return !isRejectionOptionKind(kind) && (wantedKinds.includes(kind) || wantedKinds.includes(id));
-  });
+    if (isPersistentApprovalOptionKind(fallback.allowOnce) || isRejectionOptionKind(fallback.allowOnce)) {
+      return CANCELLED_DECISION_PAYLOAD;
+    }
+    return {
+      nativeAction: fallback.allowOnce,
+      payload: { outcome: { outcome: "selected", optionId: fallback.allowOnce } },
+    };
+  }
 
-  if (matched) {
-    const optionId = matched.optionId as string;
+  // decision === "allow_scope"
+  if (hasExplicitOptionsArray) {
+    const safeScope = options.find((opt) => {
+      const optId = opt.optionId as string;
+      return isPersistentApprovalOptionKind(opt.kind) && !rejectionIds.has(optId);
+    });
+    if (!safeScope) {
+      return CANCELLED_DECISION_PAYLOAD;
+    }
+    const optionId = safeScope.optionId as string;
     return {
       nativeAction: optionId,
       payload: { outcome: { outcome: "selected", optionId } },
     };
   }
 
-  const fallbackId = decision === "allow_once" ? fallback.allowOnce : fallback.allowScope;
+  if (isRejectionOptionKind(fallback.allowScope)) {
+    return CANCELLED_DECISION_PAYLOAD;
+  }
   return {
-    nativeAction: fallbackId,
-    payload: { outcome: { outcome: "selected", optionId: fallbackId } },
+    nativeAction: fallback.allowScope,
+    payload: { outcome: { outcome: "selected", optionId: fallback.allowScope } },
   };
 }
 
@@ -509,17 +555,34 @@ export function createConfigDrivenAcpAdapter(rawManifest: unknown): HarnessAdapt
         (typeof toolCall.kind === "string" && toolCall.kind)
         || (typeof rec.toolName === "string" && rec.toolName)
         || undefined;
-      const options = Array.isArray(rec.options) ? rec.options : [];
+      const hasExplicitOptions = Array.isArray(rec.options);
+      const optionRecords = hasExplicitOptions
+        ? (rec.options as unknown[]).map((o) => asRecord(o)).filter((o) => typeof o.optionId === "string" && o.optionId.length > 0)
+        : [];
+      const persistentIds = new Set(
+        optionRecords.filter((o) => isPersistentApprovalOptionKind(o.kind)).map((o) => o.optionId as string),
+      );
+      const rejectIds = new Set(
+        optionRecords.filter((o) => isRejectionOptionKind(o.kind)).map((o) => o.optionId as string),
+      );
+      const hasOnceOption =
+        !hasExplicitOptions
+        || optionRecords.some(
+          (o) =>
+            isOnceApprovalOptionKind(o.kind)
+            && !persistentIds.has(o.optionId as string)
+            && !rejectIds.has(o.optionId as string),
+        );
       const hasScopeOption =
-        options.length === 0
-        || options.some((opt) => {
-          const kind = typeof asRecord(opt).kind === "string" ? String(asRecord(opt).kind).toLowerCase() : "";
-          const id = typeof asRecord(opt).optionId === "string" ? String(asRecord(opt).optionId).toLowerCase() : "";
-          return kind.includes("always") || kind.includes("scope") || id.includes("always") || id.includes("scope");
-        });
-      const allowedDecisions: CoreDecision[] = hasScopeOption
-        ? ["allow_once", "allow_scope", "deny"]
-        : ["allow_once", "deny"];
+        !hasExplicitOptions
+        || optionRecords.some(
+          (o) => isPersistentApprovalOptionKind(o.kind) && !rejectIds.has(o.optionId as string),
+        );
+      const allowedDecisions: CoreDecision[] = [
+        ...(hasOnceOption ? (["allow_once"] as const) : []),
+        ...(hasScopeOption ? (["allow_scope"] as const) : []),
+        "deny",
+      ];
 
       return {
         requestId,
@@ -595,6 +658,16 @@ export function createConfigDrivenAcpAdapter(rawManifest: unknown): HarnessAdapt
       } catch {
         // ignore decoder flush errors
       }
+      try {
+        session.child.stdout.destroy();
+      } catch {
+        // ignore stdout destroy errors
+      }
+      try {
+        session.child.stderr.destroy();
+      } catch {
+        // ignore stderr destroy errors
+      }
       if (!session.exited) {
         try {
           if (!session.child.stdin.destroyed) {
@@ -608,28 +681,25 @@ export function createConfigDrivenAcpAdapter(rawManifest: unknown): HarnessAdapt
         } catch {
           // ignore kill errors
         }
+        // Always schedule SIGTERM -> grace -> SIGKILL escalation so a SIGTERM-ignoring
+        // child is killed cleanly even on background teardowns (e.g. oversized frame).
+        const graceMs = opts.graceMs ?? DEFAULT_STOP_GRACE_MS;
+        const killTimer = setTimeout(() => {
+          if (!session.exited) {
+            try {
+              session.child.kill("SIGKILL");
+            } catch {
+              // ignore
+            }
+          }
+        }, graceMs);
+        killTimer.unref?.();
+        void session.exitPromise.then(() => {
+          clearTimeout(killTimer);
+        });
       }
       if (opts.waitForExit && !session.exited) {
-        const graceMs = opts.graceMs ?? DEFAULT_STOP_GRACE_MS;
-        let killTimer: ReturnType<typeof setTimeout> | null = null;
-        const escalated = new Promise<void>((resolve) => {
-          killTimer = setTimeout(() => {
-            if (!session.exited) {
-              try {
-                session.child.kill("SIGKILL");
-              } catch {
-                // ignore
-              }
-            }
-            resolve();
-          }, graceMs);
-          killTimer.unref?.();
-        });
-        await Promise.race([session.exitPromise, escalated]);
-        if (killTimer) clearTimeout(killTimer);
-        if (!session.exited) {
-          await session.exitPromise;
-        }
+        await session.exitPromise;
       }
     };
 
@@ -698,9 +768,16 @@ export function createConfigDrivenAcpAdapter(rawManifest: unknown): HarnessAdapt
         }
       }
       const outcome = await decidePort.applyDecision(request, chosen);
+      let wirePayload = outcome.payload;
+      try {
+        assertOutcomeHonorsDecision(manifest.id, request, chosen, outcome);
+      } catch {
+        // Fail closed to ACP cancelled if the outcome ever contradicts the decision.
+        wirePayload = CANCELLED_DECISION_PAYLOAD.payload;
+      }
       if (msg.id !== undefined && !session.closed) {
         try {
-          sendJsonRpc(session, { id: msg.id, result: outcome.payload });
+          sendJsonRpc(session, { id: msg.id, result: wirePayload });
         } catch {
           // session may have closed while awaiting responder
         }
@@ -733,50 +810,67 @@ export function createConfigDrivenAcpAdapter(rawManifest: unknown): HarnessAdapt
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
       return;
     }
-    const msg = parsed as JsonRpcMessage;
+    try {
+      const msg = parsed as JsonRpcMessage;
 
-    // Response to an outgoing RPC call (strict numeric ID match — no string coercion).
-    if (msg.id !== undefined && msg.method === undefined) {
-      if (typeof msg.id !== "number" || !Number.isSafeInteger(msg.id)) {
+      // Response to an outgoing RPC call (strict numeric ID match — no string coercion).
+      if (msg.id !== undefined && msg.method === undefined) {
+        if (typeof msg.id !== "number" || !Number.isSafeInteger(msg.id)) {
+          return;
+        }
+        const pending = session.pending.get(msg.id);
+        if (pending) {
+          clearTimeout(pending.timer);
+          session.pending.delete(msg.id);
+          const hasError = Object.prototype.hasOwnProperty.call(msg, "error") && msg.error !== undefined;
+          const hasResult = Object.prototype.hasOwnProperty.call(msg, "result");
+          if (hasError) {
+            const errObj =
+              msg.error && typeof msg.error === "object" && !Array.isArray(msg.error)
+                ? (msg.error as Record<string, unknown>)
+                : null;
+            const errCode = typeof errObj?.code === "number" && Number.isFinite(errObj.code) ? errObj.code : -1;
+            const errMsg =
+              typeof errObj?.message === "string" && errObj.message.length > 0
+                ? errObj.message
+                : `ACP RPC error (${errCode})`;
+            pending.reject(new Error(errMsg));
+          } else if (hasResult) {
+            pending.resolve(msg.result);
+          } else {
+            pending.reject(new Error("Malformed ACP JSON-RPC response: missing result or error"));
+          }
+        }
         return;
       }
-      const pending = session.pending.get(msg.id);
-      if (pending) {
-        clearTimeout(pending.timer);
-        session.pending.delete(msg.id);
-        if (msg.error && typeof msg.error === "object") {
-          pending.reject(new Error(msg.error.message ?? `ACP RPC error (${msg.error.code ?? -1})`));
-        } else {
-          pending.resolve(msg.result);
-        }
-      }
-      return;
-    }
 
-    // Server -> client request (e.g. session/request_permission).
-    if (typeof msg.method === "string" && msg.id !== undefined) {
-      void handleIncomingRequest(session, msg);
-      return;
-    }
-
-    // Server -> client notification (streamed text chunks scoped to this session & active turn).
-    if (msg.method === "session/update") {
-      const params = asRecord(msg.params);
-      if (
-        typeof params.sessionId === "string"
-        && params.sessionId.length > 0
-        && session.nativeSessionId.length > 0
-        && params.sessionId !== session.nativeSessionId
-      ) {
+      // Server -> client request (e.g. session/request_permission).
+      if (typeof msg.method === "string" && msg.id !== undefined) {
+        void handleIncomingRequest(session, msg);
         return;
       }
-      const update = asRecord(params.update);
-      if (update.sessionUpdate === "agent_message_chunk" && session.activeTurn) {
-        const content = asRecord(update.content);
-        if (typeof content.text === "string") {
-          session.activeTurn.chunks.push(content.text);
+
+      // Server -> client notification: strictly require matching sessionId!
+      if (msg.method === "session/update") {
+        const params = asRecord(msg.params);
+        if (
+          typeof params.sessionId !== "string"
+          || params.sessionId.length === 0
+          || session.nativeSessionId.length === 0
+          || params.sessionId !== session.nativeSessionId
+        ) {
+          return;
+        }
+        const update = asRecord(params.update);
+        if (update.sessionUpdate === "agent_message_chunk" && session.activeTurn) {
+          const content = asRecord(update.content);
+          if (typeof content.text === "string") {
+            session.activeTurn.chunks.push(content.text);
+          }
         }
       }
+    } catch {
+      // Never allow a hostile child JSON-RPC frame to throw uncaught into the host event loop.
     }
   }
 
@@ -1003,6 +1097,28 @@ export function createConfigDrivenAcpAdapter(rawManifest: unknown): HarnessAdapt
                 status: "completed",
                 ...(session.model ? { model: session.model } : {}),
               };
+            } catch (error) {
+              if (session.activeTurn === turnState) {
+                session.activeTurn = null;
+              }
+              if (error instanceof Error && /timed out/i.test(error.message)) {
+                // Send session/cancel and invalidate/tear down the timed-out session so late
+                // chunks from the timed-out turn can never contaminate a subsequent prompt.
+                try {
+                  sendJsonRpc(session, {
+                    method: "session/cancel",
+                    params: { sessionId: session.nativeSessionId },
+                  });
+                } catch {
+                  // ignore if stdin closed
+                }
+                await cleanupSession(session, {
+                  waitForExit: true,
+                  graceMs: 250,
+                  reason: error.message,
+                });
+              }
+              throw error;
             } finally {
               if (session.activeTurn === turnState) {
                 session.activeTurn = null;
@@ -1033,6 +1149,26 @@ export function createConfigDrivenAcpAdapter(rawManifest: unknown): HarnessAdapt
                 status: "steered",
                 ...(session.model ? { model: session.model } : {}),
               };
+            } catch (error) {
+              if (session.activeTurn === turnState) {
+                session.activeTurn = null;
+              }
+              if (error instanceof Error && /timed out/i.test(error.message)) {
+                try {
+                  sendJsonRpc(session, {
+                    method: "session/cancel",
+                    params: { sessionId: session.nativeSessionId },
+                  });
+                } catch {
+                  // ignore
+                }
+                await cleanupSession(session, {
+                  waitForExit: true,
+                  graceMs: 250,
+                  reason: error.message,
+                });
+              }
+              throw error;
             } finally {
               if (session.activeTurn === turnState) {
                 session.activeTurn = null;
