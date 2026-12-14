@@ -1,4 +1,4 @@
-import { existsSync, lstatSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 
@@ -14,14 +14,12 @@ export const SCOUT_BLOCK_END = "<!-- scout:end -->";
 export const SCOUT_BLOCK_BODY = [
   "## Scout",
   "",
-  "- Ask another agent, a launch profile (`fable`, `opus`, `kimi`, `grok`), or another machine: `scout ask` (MCP `ask`).",
-  "- An ask creates a task; use `--fyi` only for news. Answer with `scout reply --ref <task>`; `--progress` keeps it open. A harness final is already an answer: do not reply twice.",
-  "- Another machine: `scout ask --on <host> --project <path on that host> --harness <claude|codex>`; `scout hosts` lists machines and their projects. Don't ssh in to launch agents.",
-  "- Check what is waiting or running across every machine in one read: `scout radar --all-hosts` (MCP `sessions_radar` with `allHosts: true`).",
-  "- Real browsers first (never headless by default): `scout browser` (MCP `scua_browser_open` with `mode: \"managed\"`, Companion, or Safari).",
-  "- Native macOS apps on the off-screen Agent Screen: `scua_drive_begin` (`targets: [\"agent-screen\", \"<bundleId>\"]`) + `scua_layer_open` / `scua_layer_snapshot` / `scua_act`. Scout Computer starts automatically on demand; `scout wm` (`scua_wm_*`) tiles windows with no lease.",
-  "- Show visual work, architecture diagrams (`*.arc.json` with `nodeData.<id>.source.path`), or paired before/after captures: `scout show <path...>` (MCP `show`); live guide at `GET http://127.0.0.1:43120/show/agent.md`.",
-  "- Syntax: `scout ask --help`, `scout help --detail`. Added by `scout setup agents-md`; `scout setup agents-md --remove` takes it out.",
+  "- Ask an agent, launch profile (`opus`, `fable`, `kimi`, `grok`), repo (`--project` + `--harness`), or mesh host (`--on <host>`): `scout ask` (MCP `ask`, supports `promptFile` / `--prompt-file` for long briefs). Answer with `scout reply --ref <task>` (a harness final turn is already an answer); use `--fyi` only for news.",
+  "- Another machine: `scout ask --on <host> --project <path on that host> --harness <claude|codex>`; `scout hosts` lists machines. Don't ssh in to launch agents.",
+  "- Long waits (>90s): run `scout wait <id> --timeout 1800` in the background for zero-polling reactive wakeup (or MCP `invocations_wait` for short waits).",
+  "- Past sessions & live work across hosts: `scout search`, `scout radar --all-hosts` (MCP `sessions_radar` / `session_peek`).",
+  "- Visuals & real browsers/apps: `scout show <path...>` (MCP `show`; guide at `http://127.0.0.1:43120/show/agent.md`); real browsers & macOS apps via `scout browser` / `scua_browser_*` / `scua_drive_*` / `scua_wm_*`.",
+  "- Skill index (when your host hides `SKILL.md` descriptions): `scout/SKILL.md` (routing, profiles, replies, waits), `scout-computer/SKILL.md` (real browsers & macOS apps), `scout-deck/SKILL.md` (slides), `scout-skills/SKILL.md` (catalog). Syntax: `scout ask --help`; remove with `scout setup agents-md --remove`.",
 ].join("\n");
 
 export function scoutBlock(): string {
@@ -108,6 +106,37 @@ export function runAgentGuide(options: {
   const outcome = options.remove ? removeScoutBlock(current) : applyScoutBlock(current);
   const changed = outcome.change === "added" || outcome.change === "updated" || outcome.change === "removed";
   if (changed && !options.dryRun) writeFileSync(path, outcome.text);
+  return { path, change: outcome.change, dryRun: Boolean(options.dryRun), preview: outcome.text };
+}
+
+/**
+ * Add, refresh, or remove the managed Scout block inside Codex's global
+ * `~/.codex/AGENTS.md` so Codex sessions always see Scout's capabilities and
+ * skill-name index even when Codex strips `SKILL.md` descriptions.
+ */
+export function runCodexAgentGuide(options: {
+  homeDirectory?: string;
+  remove?: boolean;
+  dryRun?: boolean;
+} = {}): AgentGuideResult {
+  const home = resolve(options.homeDirectory ?? homedir());
+  const codexDir = join(home, ".codex");
+  const path = join(codexDir, "AGENTS.md");
+  const dirEntry = pathEntry(codexDir);
+  if (dirEntry && !dirEntry.isDirectory()) {
+    throw new Error(`refusing to edit ${path}: ${codexDir} is a symlink or not a directory.`);
+  }
+  const fileEntry = pathEntry(path);
+  if (fileEntry && !fileEntry.isFile()) {
+    throw new Error(`refusing to edit ${path}: it is a symlink or not a regular file.`);
+  }
+  const current = existsSync(path) ? readFileSync(path, "utf8") : "";
+  const outcome = options.remove ? removeScoutBlock(current) : applyScoutBlock(current);
+  const changed = outcome.change === "added" || outcome.change === "updated" || outcome.change === "removed";
+  if (changed && !options.dryRun) {
+    mkdirSync(codexDir, { recursive: true });
+    writeFileSync(path, outcome.text);
+  }
   return { path, change: outcome.change, dryRun: Boolean(options.dryRun), preview: outcome.text };
 }
 

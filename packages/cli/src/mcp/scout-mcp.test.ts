@@ -1026,6 +1026,11 @@ describe("createScoutMcpServer", () => {
     const instructions = client.getInstructions() ?? "";
     expect(instructions).toContain("`on`");
     expect(instructions).toContain("ssh");
+    expect(instructions).toContain("`promptFile`");
+    expect(instructions).toContain("scout wait <flightId> --timeout 1800");
+    expect(instructions).toContain("`sessions_radar`");
+    expect(instructions).toContain("`scout/SKILL.md`");
+    expect(instructions).toContain("`scout-computer/SKILL.md`");
     const { tools } = await client.listTools();
     const ask = tools.find((tool) => tool.name === "ask");
     expect(ask?.description).toContain("another mesh machine");

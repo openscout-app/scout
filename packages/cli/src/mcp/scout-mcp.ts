@@ -3915,14 +3915,16 @@ function resolveToolCurrentDirectory(
  */
 export const SCOUT_MCP_INSTRUCTIONS = [
   "Scout carries work between agents on this machine and on the operator's other mesh machines.",
-  "- Ask another agent: `ask` (owned work, returns a receipt). Target a launch profile directly (`to: \"fable\"`, `\"opus\"`, `\"kimi\"`, `\"grok\"`, or `profile`), a `projectPath` + `harness`, or an existing agent/session. Use fyi=true for news only.",
+  "- Ask another agent: `ask` (owned work, returns a receipt). Target a launch profile (`to: \"fable\"`, `\"opus\"`, `\"kimi\"`, `\"grok\"`, or `profile`), fresh repo work (`projectPath` + `harness`), or an existing agent/session. Pass `promptFile` for long briefs instead of escaping huge inline JSON; use fyi=true for news only.",
   "- Only look up recipients (`agents_search`, `hosts_list`) when the target is ambiguous or you are continuing prior work; if you already know the target or launch profile, call `ask` directly.",
   "- Work on another machine: `ask` with `on` (e.g. build-host), `projectPath` (folder on that machine), and `runtime` or `harness`. Do not ssh in to launch agents.",
-  "- Follow up on an ask with `invocations_wait` / `invocations_get`. Reach the operator with `ask` (operator=true). Answer an assigned task with `reply` by task ref (the harness final turn is already an answer).",
+  "- Long waits (>90s): run `scout wait <flightId> --timeout 1800` in the background for zero-polling reactive wakeup (or use `invocations_wait` / `invocations_get` for short waits and progress keepalives). Reach the operator with `ask` (operator=true). Answer an assigned task with `reply` by task ref (the harness final turn is already an answer).",
+  "- Past sessions & live work: use `sessions_radar`, `session_peek`, and `scout search` instead of grepping raw `~/.claude` or `~/.codex` logs.",
   "- Web pages (real browsers first, never headless Playwright/Puppeteer): `scua_browser_open` (`mode: \"managed\"` for screenshots/resize/clean profiles, or Companion/Safari) then `scua_browser_snapshot` / `scua_browser_click` / `scua_browser_fill` / `scua_browser_screenshot`. No `scua_drive_begin` needed.",
   "- Native macOS apps on the off-screen Agent Screen: `scua_drive_begin` (`targets: [\"agent-screen\", \"<bundleId>\"]`, `tiers: [\"read\", \"act\"]`) then `scua_layer_open` / `scua_layer_snapshot` / `scua_act` / `scua_drive_release`. Scout Computer starts automatically on demand; errors return `retryable` and `next`.",
   "- Window layout: `scua_wm_*` (`scua_wm_windows`, `scua_wm_place`, `scua_wm_stage`, `scua_wm_distribute`, `scua_wm_undo`) needs no lease.",
   "- Visual progress, before/after captures, or diagrams: publish with `show`.",
+  "- Deeper guides (when your host hides SKILL.md descriptions): read `scout/SKILL.md` (routing, profiles, replies, waits), `scout-computer/SKILL.md` (real browser & macOS apps), `scout-deck/SKILL.md` (slides), `scout-skills/SKILL.md` (skill catalog).",
   "- When Scout cannot do what you need, say which call failed and how, instead of working around it silently.",
 ].join("\n");
 
@@ -3953,7 +3955,9 @@ export function buildScoutMcpInstructions(
   const hasAsk = toolFilter("ask");
   const hasReply = toolFilter("reply");
   const waitTools = ["invocations_wait", "invocations_get"].filter(toolFilter);
+  const hasWait = toolFilter("invocations_wait");
   const lookupTools = ["agents_search", "hosts_list"].filter(toolFilter);
+  const radarTools = ["sessions_radar", "session_peek"].filter(toolFilter);
   const hasShow = toolFilter("show");
   const hasBrowser = toolFilter("scua_browser_open");
   const browserFollow = [
@@ -4002,7 +4006,7 @@ export function buildScoutMcpInstructions(
 
   if (hasAsk) {
     lines.push(
-      "- Ask another agent: `ask` (owned work, returns a receipt). Target a launch profile directly (`to: \"fable\"`, `\"opus\"`, `\"kimi\"`, `\"grok\"`, or `profile`), a `projectPath` + `harness`, or an existing agent/session. Use fyi=true for news only.",
+      "- Ask another agent: `ask` (owned work, returns a receipt). Target a launch profile (`to: \"fable\"`, `\"opus\"`, `\"kimi\"`, `\"grok\"`, or `profile`), fresh repo work (`projectPath` + `harness`), or an existing agent/session. Pass `promptFile` for long briefs instead of escaping huge inline JSON; use fyi=true for news only.",
     );
     if (lookupTools.length > 0) {
       lines.push(
@@ -4015,12 +4019,21 @@ export function buildScoutMcpInstructions(
   }
   if (waitTools.length > 0 || hasAsk || hasReply) {
     const followParts: string[] = [];
-    if (waitTools.length > 0) {
+    if (hasWait) {
+      followParts.push(
+        `Long waits (>90s): run \`scout wait <flightId> --timeout 1800\` in the background for zero-polling reactive wakeup (or use ${waitTools.map((t) => `\`${t}\``).join(" / ")} for short waits and progress keepalives).`,
+      );
+    } else if (waitTools.length > 0) {
       followParts.push(`Follow up on an ask with ${waitTools.map((t) => `\`${t}\``).join(" / ")}.`);
     }
     if (hasAsk) followParts.push("Reach the operator with `ask` (operator=true).");
     if (hasReply) followParts.push("Answer an assigned task with `reply` by task ref (the harness final turn is already an answer).");
     if (followParts.length > 0) lines.push(`- ${followParts.join(" ")}`);
+  }
+  if (radarTools.length > 0) {
+    lines.push(
+      `- Past sessions & live work: use ${radarTools.map((t) => `\`${t}\``).join(", ")}, and \`scout search\` instead of grepping raw \`~/.claude\` or \`~/.codex\` logs.`,
+    );
   }
   if (hasBrowser) {
     const followSuffix = browserFollow.length > 0
@@ -4067,6 +4080,15 @@ export function buildScoutMcpInstructions(
   if (hasBoardInline) {
     const extra = boardInstructions(options.env);
     if (extra) lines.push(extra);
+  }
+  if (hasCoord) {
+    const guides = [
+      "`scout/SKILL.md` (routing, profiles, replies, waits)",
+      ...(hasComputer ? ["`scout-computer/SKILL.md` (real browser & macOS apps)"] : []),
+      "`scout-deck/SKILL.md` (slides)",
+      "`scout-skills/SKILL.md` (skill catalog)",
+    ];
+    lines.push(`- Deeper guides (when your host hides SKILL.md descriptions): read ${guides.join(", ")}.`);
   }
   lines.push("- When Scout cannot do what you need, say which call failed and how, instead of working around it silently.");
   return lines.join("\n");
