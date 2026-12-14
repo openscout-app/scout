@@ -19,10 +19,10 @@ import {
   type RuntimeRegistrySnapshot,
 } from "../registry.js";
 import type { SpineReaderPool } from "./reader.js";
+import { createShadowCommitSeal } from "./shadow-seal.js";
 import {
   assertCanonicalIdemPrefix,
   memberCompositeId,
-  parseDeterministicShadowIdem,
   SpineError,
   type SpineActorRecord,
   type SpineBlobRef,
@@ -495,8 +495,7 @@ export type SpineMirrorBatchOptions = {
 
 export type { SpineShadowWatermark };
 
-const frameCommandProvenance = new WeakMap<readonly SpineCommand[], Readonly<SpineShadowWatermark>>();
-const commandFrameProvenance = new WeakMap<SpineCommand, Readonly<SpineShadowWatermark>>();
+const INTERNAL_BATCH_CONSTRUCT = Symbol("SpineShadowBatch.construct");
 
 function makeDeterministicShadowIdem(
   idemPrefix: string,
@@ -512,7 +511,7 @@ function makeSourceEntryKey(idemPrefix: string, entryIndex: number): string {
   return JSON.stringify([idemPrefix, entryIndex]);
 }
 
-export type SpineShadowBatchOverlay = {
+type SpineShadowBatchOverlay = {
   actors: Map<string, SpineRecordObject | null>;
   deliveries: Map<string, SpineDeliveryRecord | null>;
   /** Authoritative latest owner actorId per endpoint id (`null` = deleted tombstone). */
@@ -521,13 +520,11 @@ export type SpineShadowBatchOverlay = {
   membersByConversation: Map<string, Map<string, SpineMemberRecord | null>>;
   /** Conversation IDs created or upserted in earlier uncommitted frames of this batch. */
   existingConversations: Set<string>;
-  /** Deterministic source entry keys (`${idemPrefix}:${entryIndex}`) already translated in this uncommitted batch. */
+  /** Deterministic source entry keys already translated in this uncommitted batch. */
   seenSourceEntries: Set<string>;
-  /** Uncommitted contiguous end-exclusive entry index per `idemPrefix` for multi-frame batches. */
-  pendingEndExclusiveByPrefix: Map<string, number>;
 };
 
-export function createSpineShadowBatchOverlay(): SpineShadowBatchOverlay {
+function createSpineShadowBatchOverlay(): SpineShadowBatchOverlay {
   return {
     actors: new Map(),
     deliveries: new Map(),
@@ -535,11 +532,10 @@ export function createSpineShadowBatchOverlay(): SpineShadowBatchOverlay {
     membersByConversation: new Map(),
     existingConversations: new Set(),
     seenSourceEntries: new Set(),
-    pendingEndExclusiveByPrefix: new Map(),
   };
 }
 
-export function cloneSpineShadowBatchOverlay(parent: SpineShadowBatchOverlay): SpineShadowBatchOverlay {
+function cloneSpineShadowBatchOverlay(parent: SpineShadowBatchOverlay): SpineShadowBatchOverlay {
   const membersByConversation = new Map<string, Map<string, SpineMemberRecord | null>>();
   for (const [conversationId, members] of parent.membersByConversation) {
     membersByConversation.set(conversationId, new Map(members));
@@ -551,17 +547,88 @@ export function cloneSpineShadowBatchOverlay(parent: SpineShadowBatchOverlay): S
     membersByConversation,
     existingConversations: new Set(parent.existingConversations),
     seenSourceEntries: new Set(parent.seenSourceEntries),
-    pendingEndExclusiveByPrefix: new Map(parent.pendingEndExclusiveByPrefix),
   };
 }
 
-export type SpineTranslatedFrameResult = {
-  commands: SpineCommand[];
+export type SpineShadowFrameAppendResult = {
+  readonly mirroredEntries: number;
+  readonly ignoredEntries: number;
+  readonly commandCount: number;
+  readonly nextEntryIndex: number;
+};
+
+export type SpineShadowBatchSummary = {
+  readonly idemPrefix: string;
+  readonly startEntryIndex: number;
+  readonly nextEntryIndex: number;
+  readonly entryCount: number;
+  readonly mirroredEntries: number;
+  readonly ignoredEntries: number;
+  readonly commandCount: number;
+  readonly committed: boolean;
+};
+
+type InternalShadowBatchState = {
+  readonly mirror: SpineShadowMirror;
+  readonly idemPrefix: string;
+  readonly startEntryIndex: number;
+  nextEntryIndex: number;
+  readonly commands: SpineCommand[];
+  overlay: SpineShadowBatchOverlay;
   mirroredEntries: number;
   ignoredEntries: number;
-  nextOverlay: SpineShadowBatchOverlay;
-  readonly shadowWatermark: Readonly<SpineShadowWatermark>;
+  committed: boolean;
 };
+
+const shadowBatchStates = new WeakMap<SpineShadowBatch, InternalShadowBatchState>();
+
+/**
+ * Sealed, unforgeable shadow batch capability returned by `SpineShadowMirror.beginBatch()`.
+ *
+ * Keeps the translated `SpineCommand[]`, overlay state, and contiguous entry bounds inside
+ * a module-private `WeakMap` so callers cannot slice, reorder, mutate, or forge commands
+ * between frame translation and atomic `mirror.commitBatch(batch)` persistence.
+ */
+export class SpineShadowBatch {
+  constructor(seal: symbol) {
+    if (seal !== INTERNAL_BATCH_CONSTRUCT) {
+      throw new SpineError(400, "invalid_command", "SpineShadowBatch must be created via SpineShadowMirror.beginBatch().");
+    }
+  }
+
+  /**
+   * Atomically validates and translates one physical journal frame against a cloned child
+   * overlay. If any entry or translated command fails validation, this batch remains
+   * completely untouched.
+   */
+  appendFrame(entries: readonly BrokerJournalEntry[]): SpineShadowFrameAppendResult {
+    const state = shadowBatchStates.get(this);
+    if (!state) {
+      throw new SpineError(400, "invalid_command", "Invalid SpineShadowBatch handle.");
+    }
+    if (state.committed) {
+      throw new SpineError(400, "invalid_command", "Cannot append frames to an already-committed SpineShadowBatch.");
+    }
+    return state.mirror.appendFrameToBatch(state, entries);
+  }
+
+  summary(): SpineShadowBatchSummary {
+    const state = shadowBatchStates.get(this);
+    if (!state) {
+      throw new SpineError(400, "invalid_command", "Invalid SpineShadowBatch handle.");
+    }
+    return Object.freeze({
+      idemPrefix: state.idemPrefix,
+      startEntryIndex: state.startEntryIndex,
+      nextEntryIndex: state.nextEntryIndex,
+      entryCount: state.nextEntryIndex - state.startEntryIndex,
+      mirroredEntries: state.mirroredEntries,
+      ignoredEntries: state.ignoredEntries,
+      commandCount: state.commands.length,
+      committed: state.committed,
+    });
+  }
+}
 
 /**
  * Opt-in Wave 1 shadow mirror. Implements `BrokerCommittedEntryPublisher` so the
@@ -570,7 +637,6 @@ export type SpineTranslatedFrameResult = {
  */
 export class SpineShadowMirror implements BrokerCommittedEntryPublisher {
   private counter = 0;
-  private readonly emittedCommandEntriesByPrefix = new Map<string, Set<number>>();
   private stats: SpineShadowStats = {
     mirroredBatches: 0,
     mirroredEntries: 0,
@@ -604,66 +670,160 @@ export class SpineShadowMirror implements BrokerCommittedEntryPublisher {
   }
 
   /**
-   * Single-pass transactional translation + validation for one physical journal frame.
-   *
-   * Operates on a cloned child of `options.overlay` (which tracks earlier uncommitted
-   * frames in the current batch), runs `validateBrokerJournalEntry()` + `translateEntry()`
-   * + `validateSpineCommand()` ONCE per entry, and returns the exact `SpineCommand[]`
-   * to commit plus the promoted child overlay. If any entry fails validation, the parent
-   * `options.overlay` remains completely untouched.
+   * Starts a sealed deterministic shadow batch bound to this mirror, its writer, and
+   * a contiguous `startEntryIndex <= committedWatermark`.
    */
-  translateValidatedFrame(
-    entries: readonly BrokerJournalEntry[],
-    options: {
-      idemPrefix: string;
-      startEntryIndex: number;
-      overlay: SpineShadowBatchOverlay;
-    },
-  ): SpineTranslatedFrameResult {
+  beginBatch(options: { idemPrefix: string; startEntryIndex?: number }): SpineShadowBatch {
     const idemPrefix = assertCanonicalIdemPrefix(options.idemPrefix, "idemPrefix");
-    if (!Number.isSafeInteger(options.startEntryIndex) || options.startEntryIndex < 0) {
+    const committedWatermark = this.reader.getShadowWatermark(idemPrefix) ?? 0;
+    const startEntryIndex = options.startEntryIndex ?? committedWatermark;
+    if (!Number.isSafeInteger(startEntryIndex) || startEntryIndex < 0) {
       throw new SpineError(400, "invalid_command", "startEntryIndex must be a non-negative integer.");
     }
-    const child = cloneSpineShadowBatchOverlay(options.overlay);
-    const committedWatermark = this.reader.getShadowWatermark(idemPrefix) ?? 0;
-    const pendingEndExclusive = child.pendingEndExclusiveByPrefix.get(idemPrefix) ?? 0;
-    const allowedStart = Math.max(committedWatermark, pendingEndExclusive);
-    if (options.startEntryIndex > allowedStart) {
+    if (startEntryIndex > committedWatermark) {
       throw new SpineError(
         409,
         "shadow_watermark_gap",
-        `Refusing to translate frame for "${idemPrefix}" across uncommitted gap (${allowedStart} -> ${options.startEntryIndex}).`,
-        { idemPrefix, committedEndExclusive: allowedStart, startEntryIndex: options.startEntryIndex },
+        `Refusing to start shadow batch for "${idemPrefix}" across uncommitted gap (${committedWatermark} -> ${startEntryIndex}).`,
+        { idemPrefix, committedEndExclusive: committedWatermark, startEntryIndex },
       );
     }
+    const batch = new SpineShadowBatch(INTERNAL_BATCH_CONSTRUCT);
+    shadowBatchStates.set(batch, {
+      mirror: this,
+      idemPrefix,
+      startEntryIndex,
+      nextEntryIndex: startEntryIndex,
+      commands: [],
+      overlay: createSpineShadowBatchOverlay(),
+      mirroredEntries: 0,
+      ignoredEntries: 0,
+      committed: false,
+    });
+    return batch;
+  }
 
-    const accessors = this.buildOverlayAccessors(child);
-    const commands: SpineCommand[] = [];
-    const newlyEmittedEntryIndices: number[] = [];
-    let mirroredEntries = 0;
-    let ignoredEntries = 0;
-    let lastUncommittedSkippedEntryNum = -1;
+  /**
+   * Seeds an initial watermark for an upgraded pre-watermark `in_progress` checkpoint.
+   * No-op if a watermark already exists for `idemPrefix` (never overwrites existing watermarks).
+   */
+  seedLegacyWatermark(idemPrefix: string, entryIndex: number): void {
+    const prefix = assertCanonicalIdemPrefix(idemPrefix, "idemPrefix");
+    if (!Number.isSafeInteger(entryIndex) || entryIndex < 0) {
+      throw new SpineError(400, "invalid_command", "entryIndex must be a non-negative integer.");
+    }
+    if (entryIndex === 0 || this.reader.getShadowWatermark(prefix) !== null) {
+      return;
+    }
+    const emptyCommands: readonly SpineCommand[] = [];
+    const watermark: Readonly<SpineShadowWatermark> = Object.freeze({
+      idemPrefix: prefix,
+      startEntryIndex: 0,
+      committedEndExclusive: entryIndex,
+    });
+    const seal = createShadowCommitSeal({
+      writer: this.writer,
+      commands: emptyCommands,
+      watermark,
+      seedOnlyWhenAbsent: true,
+    });
+    this.writer.commitBatch(emptyCommands, {
+      shadowWatermark: watermark,
+      shadowWatermarkSeal: seal,
+    });
+  }
 
+  /**
+   * Atomically commits all translated commands and advances the durable per-`idemPrefix`
+   * shadow watermark for a sealed `SpineShadowBatch` owned by this mirror.
+   */
+  commitBatch(
+    batch: SpineShadowBatch,
+    options?: {
+      journalSyncJson?: string;
+      beforeCommitInTx?: () => void;
+    },
+  ): SpineShadowBatchSummary {
+    const state = shadowBatchStates.get(batch);
+    if (!state || state.mirror !== this) {
+      throw new SpineError(400, "invalid_command", "Invalid or foreign SpineShadowBatch handle.");
+    }
+    if (state.committed) {
+      throw new SpineError(400, "invalid_command", "SpineShadowBatch has already been committed.");
+    }
+
+    const hasEntries = state.nextEntryIndex > state.startEntryIndex;
+    const watermark: Readonly<SpineShadowWatermark> | undefined = hasEntries || state.commands.length > 0
+      ? Object.freeze({
+          idemPrefix: state.idemPrefix,
+          startEntryIndex: state.startEntryIndex,
+          committedEndExclusive: state.nextEntryIndex,
+        })
+      : undefined;
+
+    if (watermark) {
+      const committedWatermark = this.reader.getShadowWatermark(state.idemPrefix) ?? 0;
+      const needsWatermarkWrite = state.nextEntryIndex > committedWatermark;
+      if (state.commands.length > 0 || needsWatermarkWrite || options?.journalSyncJson !== undefined || options?.beforeCommitInTx) {
+        const seal = createShadowCommitSeal({
+          writer: this.writer,
+          commands: state.commands,
+          watermark,
+        });
+        const results = this.writer.commitBatch(state.commands, {
+          journalSyncJson: options?.journalSyncJson,
+          beforeCommitInTx: options?.beforeCommitInTx,
+          shadowWatermark: watermark,
+          shadowWatermarkSeal: seal,
+        });
+        for (const res of results) {
+          if (res.seq > this.stats.lastSeq) {
+            this.stats.lastSeq = res.seq;
+          }
+        }
+      }
+    } else if (options?.journalSyncJson !== undefined || options?.beforeCommitInTx) {
+      this.writer.commitBatch([], {
+        journalSyncJson: options.journalSyncJson,
+        beforeCommitInTx: options.beforeCommitInTx,
+      });
+    }
+
+    state.committed = true;
+    this.stats.mirroredBatches += 1;
+    this.stats.mirroredEntries += state.mirroredEntries;
+    this.stats.ignoredEntries += state.ignoredEntries;
+    return batch.summary();
+  }
+
+  /** @internal Called exclusively by `SpineShadowBatch.appendFrame()`. */
+  appendFrameToBatch(
+    state: InternalShadowBatchState,
+    entries: readonly BrokerJournalEntry[],
+  ): SpineShadowFrameAppendResult {
     for (let idx = 0; idx < entries.length; idx += 1) {
       validateBrokerJournalEntry(entries[idx]);
     }
-    const lastCommittedIdx = this.findLastCommittedEntryIndex(entries, idemPrefix, options.startEntryIndex);
+
+    const child = cloneSpineShadowBatchOverlay(state.overlay);
+    const accessors = this.buildOverlayAccessors(child);
+    const committedWatermark = this.reader.getShadowWatermark(state.idemPrefix) ?? 0;
+    const lastCommittedIdx = this.findLastCommittedEntryIndex(entries, state.idemPrefix, state.nextEntryIndex);
+    const frameCommands: SpineCommand[] = [];
+    let mirroredEntries = 0;
+    let ignoredEntries = 0;
 
     for (let idx = 0; idx < entries.length; idx += 1) {
       const entry = entries[idx]!;
-      const entryNum = options.startEntryIndex + idx;
-      const entryKey = makeSourceEntryKey(idemPrefix, entryNum);
-      if (entryNum < committedWatermark || idx <= lastCommittedIdx) {
+      const entryNum = state.nextEntryIndex + idx;
+      const entryKey = makeSourceEntryKey(state.idemPrefix, entryNum);
+      if (entryNum < committedWatermark || idx <= lastCommittedIdx || child.seenSourceEntries.has(entryKey)) {
         child.seenSourceEntries.add(entryKey);
-        continue;
-      }
-      if (child.seenSourceEntries.has(entryKey)) {
-        lastUncommittedSkippedEntryNum = Math.max(lastUncommittedSkippedEntryNum, entryNum);
         continue;
       }
       let subIndex = 0;
       const makeIdem = (kind: string, id: string): string => {
-        const key = makeDeterministicShadowIdem(idemPrefix, entryNum, subIndex, kind, id);
+        const key = makeDeterministicShadowIdem(state.idemPrefix, entryNum, subIndex, kind, id);
         subIndex += 1;
         return key;
       };
@@ -676,236 +836,24 @@ export class SpineShadowMirror implements BrokerCommittedEntryPublisher {
       for (const cmd of mapped) {
         validateSpineCommand(cmd);
       }
-      commands.push(...mapped);
-      newlyEmittedEntryIndices.push(entryNum);
+      frameCommands.push(...mapped);
       mirroredEntries += 1;
     }
 
-    const frameEndExclusive = options.startEntryIndex + entries.length;
-    const effectiveStartEntryIndex = lastUncommittedSkippedEntryNum >= 0
-      ? Math.max(options.startEntryIndex, lastUncommittedSkippedEntryNum + 1)
-      : options.startEntryIndex;
-    child.pendingEndExclusiveByPrefix.set(idemPrefix, Math.max(allowedStart, frameEndExclusive));
-
-    const internalWatermark: Readonly<SpineShadowWatermark> = Object.freeze({
-      idemPrefix,
-      startEntryIndex: effectiveStartEntryIndex,
-      committedEndExclusive: frameEndExclusive,
-    });
-    const returnedWatermark: Readonly<SpineShadowWatermark> = Object.freeze({ ...internalWatermark });
-    frameCommandProvenance.set(commands, internalWatermark);
-    for (const cmd of commands) {
-      commandFrameProvenance.set(cmd, internalWatermark);
+    state.overlay = child;
+    if (frameCommands.length > 0) {
+      state.commands.push(...frameCommands);
     }
-    if (newlyEmittedEntryIndices.length > 0) {
-      let emitted = this.emittedCommandEntriesByPrefix.get(idemPrefix);
-      if (!emitted) {
-        emitted = new Set();
-        this.emittedCommandEntriesByPrefix.set(idemPrefix, emitted);
-      }
-      for (const entryNum of newlyEmittedEntryIndices) {
-        emitted.add(entryNum);
-      }
-    }
+    state.nextEntryIndex += entries.length;
+    state.mirroredEntries += mirroredEntries;
+    state.ignoredEntries += ignoredEntries;
 
-    return {
-      commands,
+    return Object.freeze({
       mirroredEntries,
       ignoredEntries,
-      nextOverlay: child,
-      shadowWatermark: returnedWatermark,
-    };
-  }
-
-  private pruneEmittedCommandEntries(idemPrefix: string, committedEndExclusive: number): void {
-    const emitted = this.emittedCommandEntriesByPrefix.get(idemPrefix);
-    if (!emitted) return;
-    for (const idx of emitted) {
-      if (idx < committedEndExclusive) {
-        emitted.delete(idx);
-      }
-    }
-    if (emitted.size === 0) {
-      this.emittedCommandEntriesByPrefix.delete(idemPrefix);
-    }
-  }
-
-  /**
-   * Commits an already-translated, already-validated batch of `SpineCommand[]`
-   * produced by `translateValidatedFrame()`, avoiding any second translation pass.
-   */
-  commitPretranslatedBatch(
-    commands: readonly SpineCommand[],
-    statsDelta: {
-      mirroredEntries: number;
-      ignoredEntries: number;
-      shadowWatermark?: Readonly<SpineShadowWatermark>;
-    },
-    options?: {
-      journalSyncJson?: string;
-      beforeCommitInTx?: () => void;
-      shadowWatermark?: Readonly<SpineShadowWatermark>;
-      nonDeterministic?: boolean;
-    },
-  ): void {
-    if (
-      statsDelta.shadowWatermark
-      && options?.shadowWatermark
-      && (
-        statsDelta.shadowWatermark.idemPrefix !== options.shadowWatermark.idemPrefix
-        || statsDelta.shadowWatermark.startEntryIndex !== options.shadowWatermark.startEntryIndex
-        || statsDelta.shadowWatermark.committedEndExclusive !== options.shadowWatermark.committedEndExclusive
-      )
-    ) {
-      throw new SpineError(
-        400,
-        "invalid_command",
-        "Conflicting shadowWatermark supplied in statsDelta and options.",
-        { statsWatermark: statsDelta.shadowWatermark, optionsWatermark: options.shadowWatermark },
-      );
-    }
-
-    const provenance = frameCommandProvenance.get(commands);
-    const effectiveWatermark = options?.shadowWatermark ?? statsDelta.shadowWatermark;
-    const hasDeterministicProvenance = provenance !== undefined
-      || commands.some((cmd) => parseDeterministicShadowIdem(cmd.idem) !== null || commandFrameProvenance.has(cmd));
-
-    if (options?.nonDeterministic === true) {
-      if (hasDeterministicProvenance || effectiveWatermark !== undefined) {
-        throw new SpineError(
-          400,
-          "invalid_command",
-          "nonDeterministic cannot be set for deterministic pretranslated batches or when shadowWatermark is supplied.",
-        );
-      }
-    } else if (!effectiveWatermark) {
-      throw new SpineError(
-        400,
-        "invalid_command",
-        "Pretranslated batch commits require shadowWatermark (or explicit nonDeterministic: true for non-deterministic batches).",
-      );
-    }
-
-    if (
-      provenance !== undefined
-      && effectiveWatermark !== undefined
-      && (
-        effectiveWatermark.idemPrefix !== provenance.idemPrefix
-        || effectiveWatermark.startEntryIndex !== provenance.startEntryIndex
-        || effectiveWatermark.committedEndExclusive !== provenance.committedEndExclusive
-      )
-    ) {
-      throw new SpineError(
-        400,
-        "invalid_command",
-        "Pretranslated batch watermark does not match translated frame provenance.",
-        { expected: provenance, actual: effectiveWatermark },
-      );
-    }
-
-    if (effectiveWatermark !== undefined) {
-      const wmPrefix = assertCanonicalIdemPrefix(effectiveWatermark.idemPrefix, "shadowWatermark.idemPrefix");
-      if (!Number.isSafeInteger(effectiveWatermark.startEntryIndex) || effectiveWatermark.startEntryIndex < 0) {
-        throw new SpineError(400, "invalid_command", "shadowWatermark.startEntryIndex must be a non-negative integer.");
-      }
-      if (
-        !Number.isSafeInteger(effectiveWatermark.committedEndExclusive)
-        || effectiveWatermark.committedEndExclusive < effectiveWatermark.startEntryIndex
-      ) {
-        throw new SpineError(
-          400,
-          "invalid_command",
-          "shadowWatermark.committedEndExclusive must be an integer >= startEntryIndex.",
-        );
-      }
-
-      const presentEntryIndices = new Set<number>();
-      for (const cmd of commands) {
-        const parsed = parseDeterministicShadowIdem(cmd.idem);
-        if (parsed) {
-          if (
-            parsed.idemPrefix !== wmPrefix
-            || parsed.entryIndex < effectiveWatermark.startEntryIndex
-            || parsed.entryIndex >= effectiveWatermark.committedEndExclusive
-          ) {
-            throw new SpineError(
-              400,
-              "invalid_command",
-              `Deterministic command (${parsed.idemPrefix}:${parsed.entryIndex}) falls outside shadowWatermark [${effectiveWatermark.startEntryIndex}, ${effectiveWatermark.committedEndExclusive}) for "${wmPrefix}".`,
-            );
-          }
-          presentEntryIndices.add(parsed.entryIndex);
-        }
-        const cmdProv = commandFrameProvenance.get(cmd);
-        if (
-          cmdProv
-          && (
-            cmdProv.idemPrefix !== wmPrefix
-            || cmdProv.startEntryIndex < effectiveWatermark.startEntryIndex
-            || cmdProv.committedEndExclusive > effectiveWatermark.committedEndExclusive
-          )
-        ) {
-          throw new SpineError(
-            400,
-            "invalid_command",
-            "Pretranslated command provenance falls outside supplied shadowWatermark.",
-            { commandProvenance: cmdProv, shadowWatermark: effectiveWatermark },
-          );
-        }
-      }
-
-      const emittedEntries = this.emittedCommandEntriesByPrefix.get(wmPrefix);
-      if (emittedEntries && emittedEntries.size > 0) {
-        const currentWatermark = this.reader.getShadowWatermark(wmPrefix) ?? 0;
-        for (const idx of emittedEntries) {
-          if (idx < currentWatermark) {
-            emittedEntries.delete(idx);
-            continue;
-          }
-          if (
-            idx >= effectiveWatermark.startEntryIndex
-            && idx < effectiveWatermark.committedEndExclusive
-            && !presentEntryIndices.has(idx)
-          ) {
-            throw new SpineError(
-              400,
-              "invalid_command",
-              `Pretranslated batch omits translated commands for entry index ${idx} of "${wmPrefix}".`,
-              { idemPrefix: wmPrefix, missingEntryIndex: idx, shadowWatermark: effectiveWatermark },
-            );
-          }
-        }
-      }
-    }
-
-    const commitOptions = effectiveWatermark
-      ? {
-          journalSyncJson: options?.journalSyncJson,
-          beforeCommitInTx: options?.beforeCommitInTx,
-          shadowWatermark: effectiveWatermark,
-        }
-      : {
-          journalSyncJson: options?.journalSyncJson,
-          beforeCommitInTx: options?.beforeCommitInTx,
-        };
-    if (commands.length > 0) {
-      const results = this.writer.commitBatch(commands, commitOptions);
-      for (const res of results) {
-        if (res.seq > this.stats.lastSeq) {
-          this.stats.lastSeq = res.seq;
-        }
-      }
-    } else if (commitOptions.journalSyncJson !== undefined || commitOptions.beforeCommitInTx || commitOptions.shadowWatermark) {
-      this.writer.commitBatch([], commitOptions);
-    }
-
-    if (effectiveWatermark !== undefined) {
-      this.pruneEmittedCommandEntries(effectiveWatermark.idemPrefix, effectiveWatermark.committedEndExclusive);
-    }
-
-    this.stats.mirroredBatches += 1;
-    this.stats.mirroredEntries += statsDelta.mirroredEntries;
-    this.stats.ignoredEntries += statsDelta.ignoredEntries;
+      commandCount: frameCommands.length,
+      nextEntryIndex: state.nextEntryIndex,
+    });
   }
 
   private buildOverlayAccessors(overlay: SpineShadowBatchOverlay) {
@@ -1016,21 +964,25 @@ export class SpineShadowMirror implements BrokerCommittedEntryPublisher {
 
   mirrorEntries(entries: readonly BrokerJournalEntry[], options?: SpineMirrorBatchOptions): number {
     const prefix = assertCanonicalIdemPrefix(options?.idemPrefix ?? this.options.idemPrefix ?? "shadow", "idemPrefix");
-    const deterministicBase = options?.startEntryIndex;
-    if (deterministicBase !== undefined && (!Number.isSafeInteger(deterministicBase) || deterministicBase < 0)) {
-      throw new SpineError(400, "invalid_command", "startEntryIndex must be a non-negative integer.");
+    if (options?.startEntryIndex !== undefined) {
+      const batch = this.beginBatch({ idemPrefix: prefix, startEntryIndex: options.startEntryIndex });
+      if (entries.length === 0) {
+        if (options.journalSyncJson !== undefined || options.beforeCommitInTx) {
+          this.commitBatch(batch, {
+            journalSyncJson: options.journalSyncJson,
+            beforeCommitInTx: options.beforeCommitInTx,
+          });
+        }
+        return 0;
+      }
+      const appended = batch.appendFrame(entries);
+      this.commitBatch(batch, {
+        journalSyncJson: options.journalSyncJson,
+        beforeCommitInTx: options.beforeCommitInTx,
+      });
+      return appended.mirroredEntries;
     }
-    const committedWatermark = deterministicBase !== undefined
-      ? (this.reader.getShadowWatermark(prefix) ?? 0)
-      : 0;
-    if (deterministicBase !== undefined && deterministicBase > committedWatermark) {
-      throw new SpineError(
-        409,
-        "shadow_watermark_gap",
-        `Refusing to advance shadow watermark for "${prefix}" across uncommitted gap (${committedWatermark} -> ${deterministicBase}).`,
-        { idemPrefix: prefix, committedEndExclusive: committedWatermark, startEntryIndex: deterministicBase },
-      );
-    }
+
     if (entries.length === 0) {
       if (options?.journalSyncJson !== undefined || options?.beforeCommitInTx) {
         this.writer.commitBatch([], {
@@ -1040,6 +992,7 @@ export class SpineShadowMirror implements BrokerCommittedEntryPublisher {
       }
       return 0;
     }
+
     const overlay = createSpineShadowBatchOverlay();
     const accessors = this.buildOverlayAccessors(overlay);
     const commands: SpineCommand[] = [];
@@ -1048,33 +1001,11 @@ export class SpineShadowMirror implements BrokerCommittedEntryPublisher {
     for (let idx = 0; idx < entries.length; idx += 1) {
       validateBrokerJournalEntry(entries[idx]);
     }
-    const lastCommittedIdx = deterministicBase !== undefined
-      ? this.findLastCommittedEntryIndex(entries, prefix, deterministicBase)
-      : -1;
 
     for (let idx = 0; idx < entries.length; idx += 1) {
       const entry = entries[idx]!;
-      const entryNum = deterministicBase !== undefined ? deterministicBase + idx : null;
-      const entryKey = entryNum !== null ? makeSourceEntryKey(prefix, entryNum) : null;
-      if (
-        (entryNum !== null && entryNum < committedWatermark)
-        || idx <= lastCommittedIdx
-        || (entryKey !== null && overlay.seenSourceEntries.has(entryKey))
-      ) {
-        if (entryKey !== null) overlay.seenSourceEntries.add(entryKey);
-        continue;
-      }
-      let subIndex = 0;
-      const makeIdem = (kind: string, id: string): string => {
-        if (entryNum !== null) {
-          const key = makeDeterministicShadowIdem(prefix, entryNum, subIndex, kind, id);
-          subIndex += 1;
-          return key;
-        }
-        return this.nextIdem(prefix, kind, id);
-      };
+      const makeIdem = (kind: string, id: string): string => this.nextIdem(prefix, kind, id);
       const mapped = this.translateEntry(entry, makeIdem, accessors);
-      if (entryKey !== null) overlay.seenSourceEntries.add(entryKey);
       if (mapped.length === 0) {
         this.stats.ignoredEntries += 1;
         continue;
@@ -1083,34 +1014,21 @@ export class SpineShadowMirror implements BrokerCommittedEntryPublisher {
       mirrored += 1;
     }
 
-    const nextEndExclusive = deterministicBase !== undefined ? deterministicBase + entries.length : null;
-    const shadowWatermark: SpineShadowWatermark | undefined = deterministicBase !== undefined
-      && nextEndExclusive !== null
-      && nextEndExclusive > committedWatermark
-      ? { idemPrefix: prefix, startEntryIndex: deterministicBase, committedEndExclusive: nextEndExclusive }
-      : undefined;
-
     if (commands.length > 0) {
       const results = this.writer.commitBatch(commands, {
         journalSyncJson: options?.journalSyncJson,
         beforeCommitInTx: options?.beforeCommitInTx,
-        shadowWatermark,
       });
       for (const res of results) {
         if (res.seq > this.stats.lastSeq) {
           this.stats.lastSeq = res.seq;
         }
       }
-    } else if (options?.journalSyncJson !== undefined || options?.beforeCommitInTx || shadowWatermark) {
+    } else if (options?.journalSyncJson !== undefined || options?.beforeCommitInTx) {
       this.writer.commitBatch([], {
-        journalSyncJson: options?.journalSyncJson,
-        beforeCommitInTx: options?.beforeCommitInTx,
-        shadowWatermark,
+        journalSyncJson: options.journalSyncJson,
+        beforeCommitInTx: options.beforeCommitInTx,
       });
-    }
-
-    if (shadowWatermark !== undefined) {
-      this.pruneEmittedCommandEntries(shadowWatermark.idemPrefix, shadowWatermark.committedEndExclusive);
     }
 
     this.stats.mirroredBatches += 1;

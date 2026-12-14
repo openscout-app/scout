@@ -6,6 +6,7 @@ import {
 } from "../sqlite-adapter.js";
 import { SpineBlobStore } from "./blobs.js";
 import { assertSafeSpineStoragePaths } from "./path-safety.js";
+import { verifyShadowCommitSeal, type SpineShadowCommitSeal } from "./shadow-seal.js";
 import {
   applySpineWriterPragmas,
   initializeSpineSchema,
@@ -693,7 +694,7 @@ export class SpineWriter {
     this.db.query(SPINE_JOURNAL_SYNC_WRITE_SQL).run(nextJson);
   }
 
-  private writeShadowWatermarkInTx(watermark: SpineShadowWatermark): void {
+  private writeShadowWatermarkInTx(watermark: SpineShadowWatermark, seedOnlyWhenAbsent: boolean): void {
     const key = assertCanonicalIdemPrefix(watermark.idemPrefix, "shadowWatermark.idemPrefix");
     if (!Number.isSafeInteger(watermark.startEntryIndex) || watermark.startEntryIndex < 0) {
       throw new SpineError(400, "invalid_command", "shadowWatermark.startEntryIndex must be a non-negative integer.");
@@ -713,6 +714,19 @@ export class SpineWriter {
       SPINE_SHADOW_WATERMARK_OP,
       key,
     );
+    if (seedOnlyWhenAbsent) {
+      if (existing !== null && existing !== undefined) {
+        return;
+      }
+      this.db.query(SPINE_SHADOW_WATERMARK_WRITE_SQL).run(
+        SPINE_SHADOW_WATERMARK_REQUESTER,
+        SPINE_SHADOW_WATERMARK_OP,
+        key,
+        watermark.committedEndExclusive,
+        Date.now(),
+      );
+      return;
+    }
     const current = existing ? existing.seq : 0;
     if (watermark.startEntryIndex > current) {
       throw new SpineError(
@@ -754,18 +768,53 @@ export class SpineWriter {
       journalSyncJson?: string;
       beforeCommitInTx?: () => void;
       shadowWatermark?: SpineShadowWatermark;
+      shadowWatermarkSeal?: SpineShadowCommitSeal;
     },
   ): SpineCommitResult[] {
     if (this.closed) throw new Error("SpineWriter is closed.");
+
+    let verifiedWatermark: { watermark: Readonly<SpineShadowWatermark>; seedOnlyWhenAbsent: boolean } | null = null;
+    if (options?.shadowWatermark !== undefined || options?.shadowWatermarkSeal !== undefined) {
+      if (!options.shadowWatermark) {
+        throw new SpineError(400, "invalid_command", "shadowWatermarkSeal requires shadowWatermark.");
+      }
+      const verified = verifyShadowCommitSeal(options.shadowWatermarkSeal, this, commands, options.shadowWatermark);
+      if (!verified) {
+        throw new SpineError(
+          400,
+          "invalid_command",
+          "shadowWatermark commits require a valid SpineShadowMirror batch seal.",
+        );
+      }
+      assertCanonicalIdemPrefix(verified.watermark.idemPrefix, "shadowWatermark.idemPrefix");
+      if (!Number.isSafeInteger(verified.watermark.startEntryIndex) || verified.watermark.startEntryIndex < 0) {
+        throw new SpineError(400, "invalid_command", "shadowWatermark.startEntryIndex must be a non-negative integer.");
+      }
+      if (
+        !Number.isSafeInteger(verified.watermark.committedEndExclusive)
+        || verified.watermark.committedEndExclusive < verified.watermark.startEntryIndex
+      ) {
+        throw new SpineError(
+          400,
+          "invalid_command",
+          "shadowWatermark.committedEndExclusive must be an integer >= startEntryIndex.",
+        );
+      }
+      verifiedWatermark = {
+        watermark: verified.watermark,
+        seedOnlyWhenAbsent: verified.seedOnlyWhenAbsent,
+      };
+    }
+
     if (commands.length === 0) {
-      if (options?.journalSyncJson !== undefined || options?.beforeCommitInTx || options?.shadowWatermark) {
+      if (options?.journalSyncJson !== undefined || options?.beforeCommitInTx || verifiedWatermark) {
         this.inImmediateTx(() => {
-          options.beforeCommitInTx?.();
-          if (options.journalSyncJson !== undefined) {
+          options?.beforeCommitInTx?.();
+          if (options?.journalSyncJson !== undefined) {
             this.writeJournalSyncJsonInTx(options.journalSyncJson);
           }
-          if (options.shadowWatermark) {
-            this.writeShadowWatermarkInTx(options.shadowWatermark);
+          if (verifiedWatermark) {
+            this.writeShadowWatermarkInTx(verifiedWatermark.watermark, verifiedWatermark.seedOnlyWhenAbsent);
           }
         });
       }
@@ -777,38 +826,28 @@ export class SpineWriter {
     const newlyCreatedBlobs: string[] = [];
 
     try {
-      const wm = options?.shadowWatermark;
-      let wmPrefix: string | null = null;
-      if (wm) {
-        wmPrefix = assertCanonicalIdemPrefix(wm.idemPrefix, "shadowWatermark.idemPrefix");
-        if (!Number.isSafeInteger(wm.startEntryIndex) || wm.startEntryIndex < 0) {
-          throw new SpineError(400, "invalid_command", "shadowWatermark.startEntryIndex must be a non-negative integer.");
-        }
-        if (!Number.isSafeInteger(wm.committedEndExclusive) || wm.committedEndExclusive < wm.startEntryIndex) {
-          throw new SpineError(
-            400,
-            "invalid_command",
-            "shadowWatermark.committedEndExclusive must be an integer >= startEntryIndex.",
-          );
-        }
-      }
+      const wm = verifiedWatermark?.watermark ?? null;
       for (let i = 0; i < commands.length; i += 1) {
         const cmd = commands[i];
         validateSpineCommand(cmd);
-        if (wm && wmPrefix !== null) {
-          const parsed = parseDeterministicShadowIdem(cmd.idem);
+        const parsed = parseDeterministicShadowIdem(cmd.idem);
+        if (parsed) {
+          if (!wm) {
+            throw new SpineError(
+              400,
+              "invalid_command",
+              "Deterministic shadow commands require a sealed SpineShadowBatch commit.",
+            );
+          }
           if (
-            parsed
-            && (
-              parsed.idemPrefix !== wmPrefix
-              || parsed.entryIndex < wm.startEntryIndex
-              || parsed.entryIndex >= wm.committedEndExclusive
-            )
+            parsed.idemPrefix !== wm.idemPrefix
+            || parsed.entryIndex < wm.startEntryIndex
+            || parsed.entryIndex >= wm.committedEndExclusive
           ) {
             throw new SpineError(
               400,
               "invalid_command",
-              `Deterministic command (${parsed.idemPrefix}:${parsed.entryIndex}) falls outside shadowWatermark [${wm.startEntryIndex}, ${wm.committedEndExclusive}) for "${wmPrefix}".`,
+              `Deterministic command (${parsed.idemPrefix}:${parsed.entryIndex}) falls outside shadowWatermark [${wm.startEntryIndex}, ${wm.committedEndExclusive}) for "${wm.idemPrefix}".`,
               { command: parsed, shadowWatermark: wm },
             );
           }
@@ -838,8 +877,8 @@ export class SpineWriter {
         if (options?.journalSyncJson !== undefined) {
           this.writeJournalSyncJsonInTx(options.journalSyncJson);
         }
-        if (options?.shadowWatermark) {
-          this.writeShadowWatermarkInTx(options.shadowWatermark);
+        if (verifiedWatermark) {
+          this.writeShadowWatermarkInTx(verifiedWatermark.watermark, verifiedWatermark.seedOnlyWhenAbsent);
         }
       });
     } catch (error) {

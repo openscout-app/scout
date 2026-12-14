@@ -10,13 +10,13 @@ import { openRuntimeSqliteDatabase } from "../sqlite-adapter.js";
 import {
   applyEntriesToLegacyState,
   createEmptyLegacyReplayState,
-  createSpineShadowBatchOverlay,
   formatReplayScorecard,
   memberCompositeId,
   openSpineKernel,
   runSpineReplay,
   SPINE_INLINE_BODY_LIMIT_BYTES,
   SpineError,
+  SpineShadowBatch,
   verifyShadowEquivalence,
 } from "./index.js";
 
@@ -480,7 +480,7 @@ describe("Spine Shadow Mirror & Real-History Replay CLI", () => {
       kernelSingle.close();
     }
 
-    // 3. Multi-frame uncommitted overlay (translateValidatedFrame + commitPretranslatedBatch).
+    // 3. Multi-frame sealed SpineShadowBatch (beginBatch + appendFrame + commitBatch).
     const dirFrames = makeTempDir("scout-spine-member-frames-");
     const kernelFrames = openSpineKernel({ dbPath: join(dirFrames, "spine.sqlite"), nodeId: "node_alpha" });
     try {
@@ -492,29 +492,12 @@ describe("Spine Shadow Mirror & Real-History Replay CLI", () => {
         [step2bUnchangedParticipants],
         [step3RemoveOperator],
       ];
-      let overlay = createSpineShadowBatchOverlay();
-      const commands = [];
-      let mirroredEntries = 0;
-      let ignoredEntries = 0;
-      let entryIndex = 0;
+      const batch = mirror.beginBatch({ idemPrefix: "frames", startEntryIndex: 0 });
       for (const frame of frames) {
         applyEntriesToLegacyState(legacy, frame);
-        const translated = mirror.translateValidatedFrame(frame, {
-          idemPrefix: "frames",
-          startEntryIndex: entryIndex,
-          overlay,
-        });
-        overlay = translated.nextOverlay;
-        commands.push(...translated.commands);
-        mirroredEntries += translated.mirroredEntries;
-        ignoredEntries += translated.ignoredEntries;
-        entryIndex += frame.length;
+        batch.appendFrame(frame);
       }
-      mirror.commitPretranslatedBatch(
-        commands,
-        { mirroredEntries, ignoredEntries },
-        { shadowWatermark: { idemPrefix: "frames", startEntryIndex: 0, committedEndExclusive: entryIndex } },
-      );
+      mirror.commitBatch(batch);
 
       const members = kernelFrames.reader.list("member", { conversationId: convId }).items;
       expect(members.map((m) => m.actorId)).toEqual(["agent-1"]);
@@ -790,8 +773,8 @@ describe("Spine Shadow Mirror & Real-History Replay CLI", () => {
       }
     }
 
-    // 3. Overlapping uncommitted translateValidatedFrame() calls in one batch ->
-    //    seenSourceEntries skips duplicates; seq === 6, members === ["a","b","d"], equivalence === true.
+    // 3. Multi-frame sealed batch + overlapping retry commit ->
+    //    seq === 6, members === ["a","b","d"], equivalence === true.
     {
       const dir = makeTempDir("scout-spine-r2-m1-");
       const kernel = openSpineKernel({ dbPath: join(dir, "spine.sqlite"), nodeId: "node_alpha" });
@@ -800,24 +783,13 @@ describe("Spine Shadow Mirror & Real-History Replay CLI", () => {
         const frame1Entries: BrokerJournalEntry[] = [conv(["b"]), conv(["a", "b"])];
         const frame2Entries: BrokerJournalEntry[] = [conv(["b"]), conv(["a", "b"]), conv(["a", "b", "d"])];
 
-        const first = mirror.translateValidatedFrame(frame1Entries, {
-          idemPrefix: "m1",
-          startEntryIndex: 0,
-          overlay: createSpineShadowBatchOverlay(),
-        });
-        const second = mirror.translateValidatedFrame(frame2Entries, {
-          idemPrefix: "m1",
-          startEntryIndex: 0,
-          overlay: first.nextOverlay,
-        });
-        mirror.commitPretranslatedBatch(
-          [...first.commands, ...second.commands],
-          {
-            mirroredEntries: first.mirroredEntries + second.mirroredEntries,
-            ignoredEntries: first.ignoredEntries + second.ignoredEntries,
-          },
-          { shadowWatermark: { idemPrefix: "m1", startEntryIndex: 0, committedEndExclusive: frame2Entries.length } },
-        );
+        const firstBatch = mirror.beginBatch({ idemPrefix: "m1", startEntryIndex: 0 });
+        firstBatch.appendFrame(frame1Entries);
+        mirror.commitBatch(firstBatch);
+
+        const secondBatch = mirror.beginBatch({ idemPrefix: "m1", startEntryIndex: 0 });
+        secondBatch.appendFrame(frame2Entries);
+        mirror.commitBatch(secondBatch);
 
         const legacy = createEmptyLegacyReplayState();
         applyEntriesToLegacyState(legacy, frame2Entries);
@@ -1084,50 +1056,42 @@ describe("Spine Shadow Mirror & Real-History Replay CLI", () => {
         mirror.mirrorEntries([statusUpdateD1], { idemPrefix: "gap", startEntryIndex: 2 });
         expect(kernel.reader.getShadowWatermark("gap")).toBe(3);
 
-        // Same gap guardrail applies to translateValidatedFrame().
-        let frameGapErr: unknown;
+        // Same gap guardrail applies to beginBatch().
+        let batchGapErr: unknown;
         try {
-          mirror.translateValidatedFrame([statusUpdateD1], {
-            idemPrefix: "gap",
-            startEntryIndex: 5,
-            overlay: createSpineShadowBatchOverlay(),
-          });
+          mirror.beginBatch({ idemPrefix: "gap", startEntryIndex: 5 });
         } catch (err) {
-          frameGapErr = err;
+          batchGapErr = err;
         }
-        expect(frameGapErr).toBeInstanceOf(SpineError);
-        expect((frameGapErr as SpineError).code).toBe("shadow_watermark_gap");
+        expect(batchGapErr).toBeInstanceOf(SpineError);
+        expect((batchGapErr as SpineError).status).toBe(409);
+        expect((batchGapErr as SpineError).code).toBe("shadow_watermark_gap");
       } finally {
         kernel.close();
       }
     }
 
-    // 6. translateValidatedFrame() carries shadowWatermark by construction into commitPretranslatedBatch().
+    // 6. Sealed SpineShadowBatch persists watermark atomically and guards zero-command retries.
     {
       const dir = makeTempDir("scout-spine-r4-frame-wm-");
       const kernel = openSpineKernel({ dbPath: join(dir, "spine.sqlite"), nodeId: "node_alpha" });
       try {
         const mirror = kernel.createShadowMirror();
-        const first = mirror.translateValidatedFrame([statusUpdateD1, deliveryRecordD1], {
-          idemPrefix: "pf",
-          startEntryIndex: 0,
-          overlay: createSpineShadowBatchOverlay(),
-        });
-        expect(first.shadowWatermark).toEqual({ idemPrefix: "pf", startEntryIndex: 0, committedEndExclusive: 2 });
+        const batch = mirror.beginBatch({ idemPrefix: "pf", startEntryIndex: 0 });
+        const appended = batch.appendFrame([statusUpdateD1, deliveryRecordD1]);
+        expect(appended).toEqual({ mirroredEntries: 1, ignoredEntries: 1, commandCount: 1, nextEntryIndex: 2 });
 
-        // Passing `first` as statsDelta automatically persists `first.shadowWatermark`!
-        mirror.commitPretranslatedBatch(first.commands, first);
+        const committed = mirror.commitBatch(batch);
+        expect(committed.committed).toBe(true);
         expect(kernel.reader.getShadowWatermark("pf")).toBe(2);
         expect(kernel.reader.head().seq).toBe(1);
         expect(kernel.reader.get("delivery", "d1").record?.status).toBe("queued");
 
-        // Retrying [S] via translateValidatedFrame() sees watermark 2 -> 0 commands, delivery stays queued.
-        const retry = mirror.translateValidatedFrame([statusUpdateD1], {
-          idemPrefix: "pf",
-          startEntryIndex: 0,
-          overlay: createSpineShadowBatchOverlay(),
-        });
-        expect(retry.commands).toEqual([]);
+        // Retrying [S] via a new batch sees watermark 2 -> 0 commands, delivery stays queued.
+        const retryBatch = mirror.beginBatch({ idemPrefix: "pf", startEntryIndex: 0 });
+        const retryAppended = retryBatch.appendFrame([statusUpdateD1]);
+        expect(retryAppended.commandCount).toBe(0);
+        mirror.commitBatch(retryBatch);
         expect(kernel.reader.head().seq).toBe(1);
         expect(kernel.reader.get("delivery", "d1").record?.status).toBe("queued");
       } finally {
@@ -1164,82 +1128,22 @@ describe("Spine Shadow Mirror & Real-History Replay CLI", () => {
           expect(readerErr).toBeInstanceOf(SpineError);
           expect((readerErr as SpineError).code).toBe("invalid_command");
 
-          let writerErr: unknown;
+          let batchErr: unknown;
           try {
-            kernel.writer.commitBatch([], { shadowWatermark: { idemPrefix: badPrefix, startEntryIndex: 0, committedEndExclusive: 1 } });
+            mirror.beginBatch({ idemPrefix: badPrefix, startEntryIndex: 0 });
           } catch (err) {
-            writerErr = err;
+            batchErr = err;
           }
-          expect(writerErr).toBeInstanceOf(SpineError);
-          expect((writerErr as SpineError).code).toBe("invalid_command");
+          expect(batchErr).toBeInstanceOf(SpineError);
+          expect((batchErr as SpineError).code).toBe("invalid_command");
         }
       } finally {
         kernel.close();
       }
     }
 
-    // 8. Transactional commit-boundary contiguity:
-    //    (a) committing child frame y (start 1) without parent frame x (start 0) rolls back with 409 shadow_watermark_gap;
-    //    (b) direct writer.commitBatch with gapped shadowWatermark throws 409 shadow_watermark_gap.
-    {
-      const dir = makeTempDir("scout-spine-r5-tx-contiguity-");
-      const kernel = openSpineKernel({ dbPath: join(dir, "spine.sqlite"), nodeId: "node_alpha" });
-      try {
-        const mirror = kernel.createShadowMirror();
-        const x = mirror.translateValidatedFrame([agentA], {
-          idemPrefix: "txgap",
-          startEntryIndex: 0,
-          overlay: createSpineShadowBatchOverlay(),
-        });
-        const y = mirror.translateValidatedFrame([deliveryRecordD1], {
-          idemPrefix: "txgap",
-          startEntryIndex: 1,
-          overlay: x.nextOverlay,
-        });
-
-        let skipParentErr: unknown;
-        try {
-          mirror.commitPretranslatedBatch(y.commands, y);
-        } catch (err) {
-          skipParentErr = err;
-        }
-        expect(skipParentErr).toBeInstanceOf(SpineError);
-        expect((skipParentErr as SpineError).status).toBe(409);
-        expect((skipParentErr as SpineError).code).toBe("shadow_watermark_gap");
-        expect(kernel.reader.getShadowWatermark("txgap")).toBeNull();
-        expect(kernel.reader.head().seq).toBe(0);
-        expect(kernel.reader.get("delivery", "d1").record).toBeNull();
-
-        // Frame x at index 0 still translates and commits cleanly.
-        const retryX = mirror.translateValidatedFrame([agentA], {
-          idemPrefix: "txgap",
-          startEntryIndex: 0,
-          overlay: createSpineShadowBatchOverlay(),
-        });
-        expect(retryX.commands).toHaveLength(1);
-        mirror.commitPretranslatedBatch(retryX.commands, retryX);
-        expect(kernel.reader.head().seq).toBe(1);
-        expect(kernel.reader.getShadowWatermark("txgap")).toBe(1);
-
-        // Direct writer.commitBatch with gapped startEntryIndex: 2 > current: 1 throws 409 shadow_watermark_gap.
-        let directGapErr: unknown;
-        try {
-          kernel.writer.commitBatch([], {
-            shadowWatermark: { idemPrefix: "txgap", startEntryIndex: 2, committedEndExclusive: 3 },
-          });
-        } catch (err) {
-          directGapErr = err;
-        }
-        expect(directGapErr).toBeInstanceOf(SpineError);
-        expect((directGapErr as SpineError).status).toBe(409);
-        expect((directGapErr as SpineError).code).toBe("shadow_watermark_gap");
-        expect(kernel.reader.getShadowWatermark("txgap")).toBe(1);
-      } finally {
-        kernel.close();
-      }
-    }
-
-    // 9. JSON-tuple deterministic receipt keys never collide across prefixes/ids containing colons.
+    // 8. JSON-tuple deterministic receipt keys never collide across prefixes/ids containing colons,
+    //    and ["live", ...] vs ["det", ...] namespaces remain strictly disjoint.
     {
       const dir = makeTempDir("scout-spine-r5-tuple-keys-");
       const kernel = openSpineKernel({ dbPath: join(dir, "spine.sqlite"), nodeId: "node_alpha" });
@@ -1272,45 +1176,11 @@ describe("Spine Shadow Mirror & Real-History Replay CLI", () => {
       } finally {
         kernel.close();
       }
-    }
 
-    // 10. Deterministic commitPretranslatedBatch() calls omitting shadowWatermark fail closed with 400 invalid_command.
-    {
-      const dir = makeTempDir("scout-spine-r5-require-wm-");
-      const kernel = openSpineKernel({ dbPath: join(dir, "spine.sqlite"), nodeId: "node_alpha" });
+      const dirLiveDet = makeTempDir("scout-spine-r6-live-det-");
+      const kernelLiveDet = openSpineKernel({ dbPath: join(dirLiveDet, "spine.sqlite"), nodeId: "node_alpha" });
       try {
-        const mirror = kernel.createShadowMirror();
-        const first = mirror.translateValidatedFrame([statusUpdateD1, deliveryRecordD1], {
-          idemPrefix: "no_wm",
-          startEntryIndex: 0,
-          overlay: createSpineShadowBatchOverlay(),
-        });
-
-        let missingWmErr: unknown;
-        try {
-          mirror.commitPretranslatedBatch(first.commands, {
-            mirroredEntries: first.mirroredEntries,
-            ignoredEntries: first.ignoredEntries,
-          });
-        } catch (err) {
-          missingWmErr = err;
-        }
-        expect(missingWmErr).toBeInstanceOf(SpineError);
-        expect((missingWmErr as SpineError).status).toBe(400);
-        expect((missingWmErr as SpineError).code).toBe("invalid_command");
-        expect(kernel.reader.head().seq).toBe(0);
-        expect(kernel.reader.getShadowWatermark("no_wm")).toBeNull();
-      } finally {
-        kernel.close();
-      }
-    }
-
-    // 11. Disjoint ["live", ...] vs ["det", ...] namespaces: live non-deterministic receipts never collide with deterministic replays.
-    {
-      const dir = makeTempDir("scout-spine-r6-live-det-");
-      const kernel = openSpineKernel({ dbPath: join(dir, "spine.sqlite"), nodeId: "node_alpha" });
-      try {
-        const mirror = kernel.createShadowMirror();
+        const mirror = kernelLiveDet.createShadowMirror();
         const agentB: BrokerJournalEntry = {
           kind: "agent.upsert",
           agent: {
@@ -1334,239 +1204,114 @@ describe("Spine Shadow Mirror & Real-History Replay CLI", () => {
           startEntryIndex: 0,
         });
         expect(detMirrored).toBe(1);
-        expect(kernel.reader.head().seq).toBe(2);
-        expect(kernel.reader.get("actor", "x:0:0:agent.upsert:a").record).not.toBeNull();
-        expect(kernel.reader.get("actor", "a").record).not.toBeNull();
+        expect(kernelLiveDet.reader.head().seq).toBe(2);
+        expect(kernelLiveDet.reader.get("actor", "x:0:0:agent.upsert:a").record).not.toBeNull();
+        expect(kernelLiveDet.reader.get("actor", "a").record).not.toBeNull();
       } finally {
-        kernel.close();
+        kernelLiveDet.close();
       }
     }
 
-    // 12. WeakMap frame provenance + writer bounds + zero-command deterministic frame watermark guard:
-    //     - commitPretranslatedBatch(y.commands, x) -> 400 invalid_command
-    //     - commitPretranslatedBatch(y.commands, ..., { shadowWatermark: [0,2) }) -> 400 invalid_command
-    //     - writer.commitBatch([...y.commands], { shadowWatermark: x.shadowWatermark }) -> 400 invalid_command
-    //     - zero-command frame z omitting watermark -> 400 invalid_command; committing z with z persists watermark 1.
+    // 9. Sealed SpineShadowBatch capability invariants (unforgeable, non-transferable, single-commit,
+    //    ordered subcommands, atomic zero-command watermark, and direct writer unsealed rejection).
     {
-      const dir = makeTempDir("scout-spine-r6-provenance-");
+      const dir = makeTempDir("scout-spine-r8-sealed-batch-");
       const kernel = openSpineKernel({ dbPath: join(dir, "spine.sqlite"), nodeId: "node_alpha" });
       try {
         const mirror = kernel.createShadowMirror();
-        const x = mirror.translateValidatedFrame([agentA], {
-          idemPrefix: "prov",
-          startEntryIndex: 0,
-          overlay: createSpineShadowBatchOverlay(),
-        });
-        const y = mirror.translateValidatedFrame([deliveryRecordD1], {
-          idemPrefix: "prov",
-          startEntryIndex: 1,
-          overlay: x.nextOverlay,
-        });
+        const otherMirror = kernel.createShadowMirror();
 
-        let mismatchWithX: unknown;
+        // (a) Direct writer.commitBatch with shadowWatermark (without internal seal) -> 400 invalid_command.
+        let unsealedWriterErr: unknown;
         try {
-          mirror.commitPretranslatedBatch(y.commands, x);
-        } catch (err) {
-          mismatchWithX = err;
-        }
-        expect(mismatchWithX).toBeInstanceOf(SpineError);
-        expect((mismatchWithX as SpineError).status).toBe(400);
-        expect((mismatchWithX as SpineError).code).toBe("invalid_command");
-        expect(kernel.reader.head().seq).toBe(0);
-        expect(kernel.reader.getShadowWatermark("prov")).toBeNull();
-
-        let mismatchWithSpan: unknown;
-        try {
-          mirror.commitPretranslatedBatch(
-            y.commands,
-            { mirroredEntries: 1, ignoredEntries: 0 },
-            { shadowWatermark: { idemPrefix: "prov", startEntryIndex: 0, committedEndExclusive: 2 } },
-          );
-        } catch (err) {
-          mismatchWithSpan = err;
-        }
-        expect(mismatchWithSpan).toBeInstanceOf(SpineError);
-        expect((mismatchWithSpan as SpineError).status).toBe(400);
-        expect((mismatchWithSpan as SpineError).code).toBe("invalid_command");
-        expect(kernel.reader.head().seq).toBe(0);
-        expect(kernel.reader.getShadowWatermark("prov")).toBeNull();
-
-        // Defense-in-depth inside SpineWriter.commitBatch even for copied command arrays.
-        let writerBoundsErr: unknown;
-        try {
-          kernel.writer.commitBatch([...y.commands], { shadowWatermark: x.shadowWatermark });
-        } catch (err) {
-          writerBoundsErr = err;
-        }
-        expect(writerBoundsErr).toBeInstanceOf(SpineError);
-        expect((writerBoundsErr as SpineError).status).toBe(400);
-        expect((writerBoundsErr as SpineError).code).toBe("invalid_command");
-        expect(kernel.reader.head().seq).toBe(0);
-        expect(kernel.reader.getShadowWatermark("prov")).toBeNull();
-
-        // Zero-command deterministic frame z (commands = []) omitting shadowWatermark is rejected.
-        const z = mirror.translateValidatedFrame([statusUpdateD1], {
-          idemPrefix: "zero_frame",
-          startEntryIndex: 0,
-          overlay: createSpineShadowBatchOverlay(),
-        });
-        expect(z.commands).toEqual([]);
-        let zeroMissingWmErr: unknown;
-        try {
-          mirror.commitPretranslatedBatch(z.commands, { mirroredEntries: 0, ignoredEntries: 1 });
-        } catch (err) {
-          zeroMissingWmErr = err;
-        }
-        expect(zeroMissingWmErr).toBeInstanceOf(SpineError);
-        expect((zeroMissingWmErr as SpineError).status).toBe(400);
-        expect((zeroMissingWmErr as SpineError).code).toBe("invalid_command");
-        expect(kernel.reader.getShadowWatermark("zero_frame")).toBeNull();
-
-        // Committing z with its own frame result persists watermark 1 so later retry leaves delivery queued.
-        mirror.commitPretranslatedBatch(z.commands, z);
-        expect(kernel.reader.getShadowWatermark("zero_frame")).toBe(1);
-
-        mirror.mirrorEntries([deliveryRecordD1], { idemPrefix: "zero_frame", startEntryIndex: 1 });
-        expect(kernel.reader.get("delivery", "d1").record?.status).toBe("queued");
-
-        const retryZ = mirror.translateValidatedFrame([statusUpdateD1], {
-          idemPrefix: "zero_frame",
-          startEntryIndex: 0,
-          overlay: createSpineShadowBatchOverlay(),
-        });
-        expect(retryZ.commands).toEqual([]);
-        expect(kernel.reader.get("delivery", "d1").record?.status).toBe("queued");
-      } finally {
-        kernel.close();
-      }
-    }
-
-    // 13. Round 7 provenance & overlap hardening:
-    //     - Probe A: shallow-copying y.commands with [0,2) watermark (both with y stats and manual stats) -> 400 invalid_command
-    //     - Probe B: mutating frozen y.shadowWatermark throws TypeError and cannot corrupt internal provenance
-    //     - Blocker 2: overlapping uncommitted predecessor t = frame([A, T], 0, x.nextOverlay) sets startEntryIndex = 1,
-    //       so committing t alone throws 409 shadow_watermark_gap, while combining [...x.commands, ...t.commands] succeeds
-    //     - Major 1: shallow-copying empty deterministic frame [...z.commands] without shadowWatermark -> 400 invalid_command.
-    {
-      const dir = makeTempDir("scout-spine-r7-provenance-");
-      const kernel = openSpineKernel({ dbPath: join(dir, "spine.sqlite"), nodeId: "node_alpha" });
-      try {
-        const mirror = kernel.createShadowMirror();
-        const x = mirror.translateValidatedFrame([agentA], {
-          idemPrefix: "r7",
-          startEntryIndex: 0,
-          overlay: createSpineShadowBatchOverlay(),
-        });
-        const y = mirror.translateValidatedFrame([deliveryRecordD1], {
-          idemPrefix: "r7",
-          startEntryIndex: 1,
-          overlay: x.nextOverlay,
-        });
-
-        // Probe B: shadowWatermark is frozen (mutation throws TypeError).
-        expect(() => {
-          (y.shadowWatermark as { startEntryIndex: number }).startEntryIndex = 0;
-        }).toThrow(TypeError);
-        expect(y.shadowWatermark.startEntryIndex).toBe(1);
-
-        // Probe A1: shallow-copied [...y.commands] with conflicting statsDelta + options watermark -> 400 invalid_command.
-        let probeA1Err: unknown;
-        try {
-          mirror.commitPretranslatedBatch([...y.commands], y, {
-            shadowWatermark: { idemPrefix: "r7", startEntryIndex: 0, committedEndExclusive: 2 },
+          kernel.writer.commitBatch([], {
+            shadowWatermark: { idemPrefix: "unsealed", startEntryIndex: 0, committedEndExclusive: 1 },
           });
         } catch (err) {
-          probeA1Err = err;
+          unsealedWriterErr = err;
         }
-        expect(probeA1Err).toBeInstanceOf(SpineError);
-        expect((probeA1Err as SpineError).status).toBe(400);
-        expect((probeA1Err as SpineError).code).toBe("invalid_command");
-        expect(kernel.reader.head().seq).toBe(0);
-        expect(kernel.reader.getShadowWatermark("r7")).toBeNull();
+        expect(unsealedWriterErr).toBeInstanceOf(SpineError);
+        expect((unsealedWriterErr as SpineError).status).toBe(400);
+        expect((unsealedWriterErr as SpineError).code).toBe("invalid_command");
+        expect(kernel.reader.getShadowWatermark("unsealed")).toBeNull();
 
-        // Probe A2: shallow-copied [...y.commands] with manual stats omitting x's emitted entry 0 -> 400 invalid_command.
-        let probeA2Err: unknown;
+        // (b) Direct writer.commitBatch with unsealed deterministic ["det", ...] command -> 400 invalid_command.
+        let unsealedDetCmdErr: unknown;
         try {
-          mirror.commitPretranslatedBatch(
-            [...y.commands],
-            { mirroredEntries: 1, ignoredEntries: 0 },
-            { shadowWatermark: { idemPrefix: "r7", startEntryIndex: 0, committedEndExclusive: 2 } },
-          );
+          kernel.writer.commitBatch([{
+            op: "actor.put",
+            idem: JSON.stringify(["det", "unsealed", 0, 0, "actor.upsert", "a"]),
+            record: { id: "a", kind: "agent", displayName: "A" },
+          }]);
         } catch (err) {
-          probeA2Err = err;
+          unsealedDetCmdErr = err;
         }
-        expect(probeA2Err).toBeInstanceOf(SpineError);
-        expect((probeA2Err as SpineError).status).toBe(400);
-        expect((probeA2Err as SpineError).code).toBe("invalid_command");
+        expect(unsealedDetCmdErr).toBeInstanceOf(SpineError);
+        expect((unsealedDetCmdErr as SpineError).status).toBe(400);
+        expect((unsealedDetCmdErr as SpineError).code).toBe("invalid_command");
         expect(kernel.reader.head().seq).toBe(0);
-        expect(kernel.reader.getShadowWatermark("r7")).toBeNull();
 
-        // Blocker 2: overlapping uncommitted predecessor t = frame([A, T], 0, x.nextOverlay) sets startEntryIndex = 1.
-        const t = mirror.translateValidatedFrame([agentA, deliveryRecordD1], {
-          idemPrefix: "r7_overlap",
-          startEntryIndex: 0,
-          overlay: mirror.translateValidatedFrame([agentA], {
-            idemPrefix: "r7_overlap",
-            startEntryIndex: 0,
-            overlay: createSpineShadowBatchOverlay(),
-          }).nextOverlay,
-        });
-        expect(t.shadowWatermark).toEqual({ idemPrefix: "r7_overlap", startEntryIndex: 1, committedEndExclusive: 2 });
+        // (c) Direct SpineShadowBatch construction & forged handles -> 400 invalid_command.
+        expect(() => new SpineShadowBatch(Symbol("fake"))).toThrow(SpineError);
+        expect(() => mirror.commitBatch({} as unknown as SpineShadowBatch)).toThrow(SpineError);
 
-        let overlapAloneErr: unknown;
+        // (d) Cross-mirror commit rejection: batch from mirror cannot be committed by otherMirror.
+        const batch = mirror.beginBatch({ idemPrefix: "sealed", startEntryIndex: 0 });
+        batch.appendFrame([conv(["a"]), conv([])]);
+        let crossMirrorErr: unknown;
         try {
-          mirror.commitPretranslatedBatch(t.commands, t);
+          otherMirror.commitBatch(batch);
         } catch (err) {
-          overlapAloneErr = err;
+          crossMirrorErr = err;
         }
-        expect(overlapAloneErr).toBeInstanceOf(SpineError);
-        expect((overlapAloneErr as SpineError).status).toBe(409);
-        expect((overlapAloneErr as SpineError).code).toBe("shadow_watermark_gap");
+        expect(crossMirrorErr).toBeInstanceOf(SpineError);
+        expect((crossMirrorErr as SpineError).status).toBe(400);
+        expect((crossMirrorErr as SpineError).code).toBe("invalid_command");
         expect(kernel.reader.head().seq).toBe(0);
-        expect(kernel.reader.getShadowWatermark("r7_overlap")).toBeNull();
+        expect(kernel.reader.getShadowWatermark("sealed")).toBeNull();
 
-        // Combining parent x2 + overlapping t2 commits cleanly with [0, 2).
-        const x2 = mirror.translateValidatedFrame([agentA], {
-          idemPrefix: "r7_ok",
-          startEntryIndex: 0,
-          overlay: createSpineShadowBatchOverlay(),
-        });
-        const t2 = mirror.translateValidatedFrame([agentA, deliveryRecordD1], {
-          idemPrefix: "r7_ok",
-          startEntryIndex: 0,
-          overlay: x2.nextOverlay,
-        });
-        expect(t2.shadowWatermark).toEqual({ idemPrefix: "r7_ok", startEntryIndex: 1, committedEndExclusive: 2 });
-        mirror.commitPretranslatedBatch(
-          [...x2.commands, ...t2.commands],
-          { mirroredEntries: x2.mirroredEntries + t2.mirroredEntries, ignoredEntries: x2.ignoredEntries + t2.ignoredEntries },
-          { shadowWatermark: { idemPrefix: "r7_ok", startEntryIndex: 0, committedEndExclusive: 2 } },
-        );
-        expect(kernel.reader.head().seq).toBe(2);
-        expect(kernel.reader.getShadowWatermark("r7_ok")).toBe(2);
-        expect(kernel.reader.get("actor", "a").record).not.toBeNull();
-        expect(kernel.reader.get("delivery", "d1").record).not.toBeNull();
+        // (e) Committing sealed batch preserves exact ordered subcommands (conv.put, member.put, conv.put, member.del).
+        const committed = mirror.commitBatch(batch);
+        expect(committed.committed).toBe(true);
+        expect(committed.commandCount).toBe(4);
+        expect(kernel.reader.head().seq).toBe(4);
+        expect(kernel.reader.getShadowWatermark("sealed")).toBe(2);
+        expect(kernel.reader.list("member", { conversationId: "c" }).items).toEqual([]);
+        expect(kernel.reader.get("conversation", "c").record?.participantIds).toEqual([]);
 
-        // Major 1: shallow-copied empty deterministic frame [...z.commands] without shadowWatermark -> 400 invalid_command.
-        const z = mirror.translateValidatedFrame([statusUpdateD1], {
-          idemPrefix: "r7_zero",
-          startEntryIndex: 0,
-          overlay: createSpineShadowBatchOverlay(),
-        });
-        let emptyCopyErr: unknown;
-        try {
-          mirror.commitPretranslatedBatch([...z.commands], { mirroredEntries: 0, ignoredEntries: 1 });
-        } catch (err) {
-          emptyCopyErr = err;
-        }
-        expect(emptyCopyErr).toBeInstanceOf(SpineError);
-        expect((emptyCopyErr as SpineError).status).toBe(400);
-        expect((emptyCopyErr as SpineError).code).toBe("invalid_command");
-        expect(kernel.reader.getShadowWatermark("r7_zero")).toBeNull();
+        // (f) Re-committing or appending to an already-committed batch fails closed with 400 invalid_command.
+        expect(() => mirror.commitBatch(batch)).toThrow(SpineError);
+        expect(() => batch.appendFrame([agentA])).toThrow(SpineError);
 
-        // Committing z with z persists watermark 1 cleanly.
-        mirror.commitPretranslatedBatch(z.commands, z);
-        expect(kernel.reader.getShadowWatermark("r7_zero")).toBe(1);
+        // (g) Zero-command sealed batch persists watermark 1 so subsequent delivery stays queued on retry.
+        const zeroBatch = mirror.beginBatch({ idemPrefix: "sealed_zero", startEntryIndex: 0 });
+        expect(zeroBatch.appendFrame([statusUpdateD1]).commandCount).toBe(0);
+        mirror.commitBatch(zeroBatch);
+        expect(kernel.reader.getShadowWatermark("sealed_zero")).toBe(1);
+
+        mirror.mirrorEntries([deliveryRecordD1], { idemPrefix: "sealed_zero", startEntryIndex: 1 });
+        expect(kernel.reader.get("delivery", "d1").record?.status).toBe("queued");
+
+        const retryZero = mirror.beginBatch({ idemPrefix: "sealed_zero", startEntryIndex: 0 });
+        expect(retryZero.appendFrame([statusUpdateD1]).commandCount).toBe(0);
+        mirror.commitBatch(retryZero);
+        expect(kernel.reader.get("delivery", "d1").record?.status).toBe("queued");
+
+        // (h) Validation failure inside appendFrame() leaves sealed batch state completely untouched.
+        const atomicBatch = mirror.beginBatch({ idemPrefix: "atomic_frame", startEntryIndex: 0 });
+        atomicBatch.appendFrame([agentA]);
+        expect(atomicBatch.summary().entryCount).toBe(1);
+        expect(() => atomicBatch.appendFrame([{ kind: "actor.upsert", actor: { id: "" } } as unknown as BrokerJournalEntry])).toThrow();
+        expect(atomicBatch.summary().entryCount).toBe(1);
+        expect(atomicBatch.summary().commandCount).toBe(1);
+        mirror.commitBatch(atomicBatch);
+        expect(kernel.reader.getShadowWatermark("atomic_frame")).toBe(1);
+
+        // (i) seedLegacyWatermark seeds only when absent and never overwrites an existing watermark.
+        mirror.seedLegacyWatermark("legacy_seed", 42);
+        expect(kernel.reader.getShadowWatermark("legacy_seed")).toBe(42);
+        mirror.seedLegacyWatermark("legacy_seed", 99);
+        expect(kernel.reader.getShadowWatermark("legacy_seed")).toBe(42);
       } finally {
         kernel.close();
       }
