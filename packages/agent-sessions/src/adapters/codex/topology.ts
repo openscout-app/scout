@@ -9,6 +9,14 @@ import type {
   ObservedHarnessTask,
   ObservedHarnessTopology,
 } from "../../protocol/primitives.js";
+import {
+  BoundedFileCache,
+  extractJsonStringProperty,
+  hasAnyBuffer,
+  hasUnescapedToken,
+  scanJsonHeaderFields,
+  streamJsonlLines,
+} from "../jsonl-stream.js";
 
 export type CodexObservedTopologyOptions = {
   cwd?: string;
@@ -522,6 +530,8 @@ export class CodexObservedTopologyTracker {
 type CodexRolloutFile = {
   path: string;
   mtimeMs: number;
+  size: number;
+  ino: number;
 };
 
 type CodexParsedSpawn = {
@@ -534,6 +544,46 @@ type CodexParsedSpawn = {
   childThreadId?: string;
   status: "running" | "completed" | "failed";
 };
+
+type RolloutInfo = {
+  threadId: string;
+  path: string;
+  cwd?: string;
+  model?: string;
+  parentThreadId?: string;
+  subagentNickname?: string;
+  subagentRole?: string;
+  taskStatus?: CodexParsedSpawn["status"];
+  spawns: CodexParsedSpawn[];
+};
+
+const CODEX_ROLLOUT_CACHE_MAX_ENTRIES = 256;
+const CODEX_ROLLOUT_MAX_LINE_BYTES = 512 * 1024;
+
+const BUF_SESSION_META = Buffer.from('"session_meta"');
+const BUF_SESSION_START = Buffer.from('"session_start"');
+const BUF_TURN_CONTEXT = Buffer.from('"turn_context"');
+const BUF_TASK_STARTED = Buffer.from('"task_started"');
+const BUF_TASK_COMPLETE = Buffer.from('"task_complete');
+const BUF_TASK_FAILED = Buffer.from('"task_failed"');
+const BUF_TURN_ABORTED = Buffer.from('"turn_aborted"');
+const BUF_SUBAGENT = Buffer.from('"subagent"');
+const BUF_COLLAB_TOOL_CALL = Buffer.from('"collabToolCall"');
+const BUF_SPAWN_AGENT = Buffer.from('"spawn_agent"');
+const BUF_CLOSE_AGENT = Buffer.from('"close_agent"');
+const BUF_FUNCTION_CALL_OUTPUT = Buffer.from('"function_call_output"');
+const BUF_GUARDIAN_REVIEW = Buffer.from('"guardian_review"');
+const BUF_KEY_CWD = Buffer.from('"cwd"');
+const BUF_KEY_MODEL = Buffer.from('"model"');
+
+const codexRolloutCache = new BoundedFileCache<RolloutInfo | null>(CODEX_ROLLOUT_CACHE_MAX_ENTRIES);
+
+function cloneRolloutInfo(info: RolloutInfo): RolloutInfo {
+  return {
+    ...info,
+    spawns: info.spawns.map((spawn) => ({ ...spawn })),
+  };
+}
 
 function collectRecentCodexRollouts(root: string, maxFiles: number): CodexRolloutFile[] {
   if (!existsSync(root) || !statIsDirectory(root)) return [];
@@ -553,7 +603,12 @@ function collectRecentCodexRollouts(root: string, maxFiles: number): CodexRollou
         try {
           const stat = statSync(fullPath);
           if (stat.isFile()) {
-            results.push({ path: fullPath, mtimeMs: stat.mtimeMs });
+            results.push({
+              path: fullPath,
+              mtimeMs: stat.mtimeMs,
+              size: stat.size,
+              ino: stat.ino,
+            });
           }
         } catch {
           /* ignore transient file disappearance */
@@ -566,6 +621,293 @@ function collectRecentCodexRollouts(root: string, maxFiles: number): CodexRollou
   walk(root, 0);
   results.sort((left, right) => right.mtimeMs - left.mtimeMs);
   return results.slice(0, maxFiles);
+}
+
+function matchesRelevantCodexLine(buf: Buffer, pendingCallIdBuffers: readonly Buffer[]): boolean {
+  if (
+    hasUnescapedToken(buf, BUF_SESSION_META)
+    || hasUnescapedToken(buf, BUF_SESSION_START)
+    || hasUnescapedToken(buf, BUF_TURN_CONTEXT)
+    || hasUnescapedToken(buf, BUF_TASK_STARTED)
+    || hasUnescapedToken(buf, BUF_TASK_COMPLETE)
+    || hasUnescapedToken(buf, BUF_TASK_FAILED)
+    || hasUnescapedToken(buf, BUF_TURN_ABORTED)
+    || hasUnescapedToken(buf, BUF_SUBAGENT)
+    || hasUnescapedToken(buf, BUF_COLLAB_TOOL_CALL)
+    || hasUnescapedToken(buf, BUF_SPAWN_AGENT)
+    || hasUnescapedToken(buf, BUF_CLOSE_AGENT)
+  ) {
+    return true;
+  }
+  return pendingCallIdBuffers.length > 0
+    && hasUnescapedToken(buf, BUF_FUNCTION_CALL_OUTPUT)
+    && hasAnyBuffer(buf, pendingCallIdBuffers);
+}
+
+function readCodexRolloutSummary(file: CodexRolloutFile): RolloutInfo | null {
+  const cached = codexRolloutCache.get(file.path, file);
+  if (cached !== undefined) {
+    return cached ? cloneRolloutInfo(cached) : null;
+  }
+
+  if (file.size === 0) {
+    codexRolloutCache.set(file.path, file, null);
+    return null;
+  }
+
+  const uuidFromFilename = /([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i.exec(basename(file.path))?.[1];
+  let threadId = uuidFromFilename ?? basename(file.path, ".jsonl");
+  let cwd: string | undefined;
+  let model: string | undefined;
+  let parentThreadId: string | undefined;
+  let subagentNickname: string | undefined;
+  let subagentRole: string | undefined;
+  let guardian = false;
+  let sawNonEmptyLine = false;
+  let taskStatus: RolloutInfo["taskStatus"];
+  const spawnsByCallId = new Map<string, CodexParsedSpawn>();
+  const pendingCallIdBuffers: Buffer[] = [];
+  const closedAgentIds = new Set<string>();
+
+  const trackCallId = (callId: string): void => {
+    if (!spawnsByCallId.has(callId)) {
+      pendingCallIdBuffers.push(Buffer.from(JSON.stringify(callId).slice(1, -1)));
+    }
+  };
+
+  const streamed = streamJsonlLines(
+    file.path,
+    {
+      onLine(lineBuf) {
+        sawNonEmptyLine = true;
+        if (lineBuf[0] !== 0x7b) return true;
+
+        // Fast O(1) prefix skip for high-volume irrelevant Codex rollout records
+        // (reasoning blobs, messages, shell function calls/outputs, token counts, compacted blobs).
+        const header = scanJsonHeaderFields(lineBuf, {
+          maxScanBytes: 512,
+          wantTimestamp: false,
+          wantCwd: false,
+          wantPayload: true,
+        });
+        if (
+          header.type === "compacted"
+          || header.type === "token_usage_record"
+          || header.type === "world_state"
+        ) {
+          return true;
+        }
+        if (header.type === "response_item" && header.payloadType !== undefined) {
+          const pType = header.payloadType;
+          if (
+            pType === "reasoning"
+            || pType === "message"
+            || pType === "custom_tool_call"
+            || pType === "custom_tool_call_output"
+            || pType === "web_search_call"
+          ) {
+            return true;
+          }
+          if (pType === "function_call_output") {
+            if (pendingCallIdBuffers.length === 0 || !hasAnyBuffer(lineBuf, pendingCallIdBuffers)) {
+              return true;
+            }
+          } else if (
+            pType === "function_call"
+            && header.payloadName !== undefined
+            && header.payloadName !== "spawn_agent"
+            && header.payloadName !== "close_agent"
+          ) {
+            return true;
+          }
+        } else if (header.type === "event_msg" && header.payloadType !== undefined) {
+          const pType = header.payloadType;
+          if (
+            pType !== "task_started"
+            && pType !== "task_complete"
+            && pType !== "task_completed"
+            && pType !== "task_failed"
+            && pType !== "turn_aborted"
+            && pType !== "subagent"
+            && pType !== "collabToolCall"
+            && pType !== "function_call"
+            && pType !== "function_call_output"
+          ) {
+            return true;
+          }
+        } else if (!matchesRelevantCodexLine(lineBuf, pendingCallIdBuffers)) {
+          return true;
+        }
+
+        let record: unknown;
+        try {
+          record = JSON.parse(lineBuf.toString("utf8"));
+        } catch {
+          return true;
+        }
+        if (!isObject(record)) return true;
+        const type = stringValue(record.type);
+        const payload = isObject(record.payload) ? record.payload : record;
+
+        if (type === "session_meta" || type === "session_start") {
+          if (isCodexGuardianReview(payload)) {
+            guardian = true;
+            return false;
+          }
+          threadId = firstString(payload, ["id", "thread_id", "threadId", "session_id", "sessionId"]) ?? threadId;
+          cwd = firstString(payload, ["cwd"]) ?? cwd;
+          model = firstString(payload, ["model"]) ?? model;
+          parentThreadId = firstString(payload, ["parent_thread_id", "parentThreadId"]) ?? parentThreadId;
+          subagentNickname = firstString(payload, ["agent_nickname", "agentNickname"]) ?? subagentNickname;
+          subagentRole = firstString(payload, ["agent_role", "agentRole"]) ?? subagentRole;
+          const source = isObject(payload.source) ? payload.source : null;
+          const subSource = source ? (source.subagent ?? source.sub_agent) : null;
+          if (isObject(subSource)) {
+            const threadSpawn = isObject(subSource.thread_spawn) ? subSource.thread_spawn : subSource;
+            parentThreadId = firstString(threadSpawn, ["parent_thread_id", "parentThreadId"]) ?? parentThreadId;
+            subagentNickname = firstString(threadSpawn, ["agent_nickname", "agentNickname"]) ?? subagentNickname;
+            subagentRole = firstString(threadSpawn, ["agent_role", "agentRole"]) ?? subagentRole;
+          }
+          return true;
+        }
+
+        if (type === "turn_context") {
+          cwd = firstString(payload, ["cwd"]) ?? cwd;
+          model = firstString(payload, ["model"]) ?? model;
+          return true;
+        }
+
+        if (type === "event_msg") {
+          switch (payload.type) {
+            case "task_started": taskStatus = "running"; break;
+            case "task_complete":
+            case "task_completed": taskStatus = "completed"; break;
+            case "task_failed":
+            case "turn_aborted": taskStatus = "failed"; break;
+          }
+        }
+
+        // Direct app-server item format (`subagent` / `collabToolCall`) persisted in rollout logs
+        const itemCandidate = type === "subagent" || type === "collabToolCall"
+          ? record
+          : (payload.type === "subagent" || payload.type === "collabToolCall" ? payload : null);
+        if (itemCandidate) {
+          const itemType = stringValue(itemCandidate.type);
+          const callId = firstString(itemCandidate, ["id", "call_id", "callId"]) ?? `item-${spawnsByCallId.size + 1}`;
+          const tool = firstString(itemCandidate, ["tool"]) ?? itemType ?? "subagent";
+          if (itemType === "subagent" || tool === "spawn_agent") {
+            const rawStatus = taskStateFromStatus(itemCandidate.status ?? itemCandidate.agentStatus, "completed");
+            trackCallId(callId);
+            spawnsByCallId.set(callId, {
+              callId,
+              toolName: tool,
+              role: firstString(itemCandidate, ["agentName", "agent_name", "name", "role"]) ?? `subagent-${spawnsByCallId.size + 1}`,
+              agentType: firstString(itemCandidate, ["agentType", "agent_type"]) ?? "subagent",
+              prompt: firstString(itemCandidate, ["prompt", "description", "message"]),
+              model: firstString(itemCandidate, ["model"]) ?? model,
+              childThreadId: firstString(itemCandidate, ["receiverThreadId", "receiver_thread_id", "newThreadId", "new_thread_id", "threadId", "agentId", "agent_id"]),
+              status: rawStatus === "failed" || rawStatus === "error" ? "failed" : rawStatus === "running" || rawStatus === "in_progress" ? "running" : "completed",
+            });
+          }
+          return true;
+        }
+
+        // Codex responses API function_call / function_call_output rollout entries
+        const payloadType = stringValue(payload.type);
+        if (payloadType === "function_call") {
+          const fnName = stringValue(payload.name);
+          const callId = firstString(payload, ["call_id", "id"]);
+          if (fnName === "spawn_agent" && callId) {
+            const args = parseJsonObject(payload.arguments) ?? {};
+            const agentType = firstString(args, ["agent_type", "role", "type"]) ?? "default";
+            const nickname = firstString(args, ["name", "agent_name", "nickname"]);
+            trackCallId(callId);
+            spawnsByCallId.set(callId, {
+              callId,
+              toolName: "spawn_agent",
+              role: nickname ?? (agentType !== "default" ? agentType : `subagent-${spawnsByCallId.size + 1}`),
+              agentType,
+              prompt: firstString(args, ["message", "prompt", "task"]),
+              model: firstString(args, ["model"]) ?? model,
+              status: "running",
+            });
+          } else if (fnName === "close_agent") {
+            const args = parseJsonObject(payload.arguments) ?? {};
+            const target = firstString(args, ["id", "agent_id", "thread_id"]);
+            if (target) closedAgentIds.add(target);
+          }
+        } else if (payloadType === "function_call_output") {
+          const callId = firstString(payload, ["call_id", "id"]);
+          const spawn = callId ? spawnsByCallId.get(callId) : undefined;
+          if (spawn) {
+            const outObj = parseJsonObject(payload.output);
+            const childId = outObj
+              ? firstString(outObj, ["agent_id", "thread_id", "id"])
+              : /([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i.exec(String(payload.output ?? ""))?.[1];
+            if (childId) {
+              // The call finished spawning, not executing the child's task.
+              spawn.childThreadId = childId;
+            } else if (/error|failed/i.test(String(payload.output ?? ""))) {
+              spawn.status = "failed";
+            }
+          }
+        }
+        return true;
+      },
+      onOversizedLine(prefix, tail) {
+        sawNonEmptyLine = true;
+        if (prefix.length === 0 || prefix[0] !== 0x7b) return true;
+        const header = scanJsonHeaderFields(prefix, 2048);
+        if (header.type === "session_meta" || header.type === "session_start") {
+          if (hasUnescapedToken(prefix, BUF_GUARDIAN_REVIEW)) {
+            guardian = true;
+            return false;
+          }
+          cwd = extractJsonStringProperty(prefix, BUF_KEY_CWD) ?? extractJsonStringProperty(tail, BUF_KEY_CWD) ?? cwd;
+          model = extractJsonStringProperty(prefix, BUF_KEY_MODEL) ?? extractJsonStringProperty(tail, BUF_KEY_MODEL) ?? model;
+        } else if (header.type === "turn_context") {
+          cwd = extractJsonStringProperty(prefix, BUF_KEY_CWD) ?? extractJsonStringProperty(tail, BUF_KEY_CWD) ?? cwd;
+          model = extractJsonStringProperty(prefix, BUF_KEY_MODEL) ?? extractJsonStringProperty(tail, BUF_KEY_MODEL) ?? model;
+        } else if (header.type === "event_msg") {
+          switch (header.payloadType) {
+            case "task_started": taskStatus = "running"; break;
+            case "task_complete":
+            case "task_completed": taskStatus = "completed"; break;
+            case "task_failed":
+            case "turn_aborted": taskStatus = "failed"; break;
+          }
+        }
+        return true;
+      },
+    },
+    { maxLineBytes: CODEX_ROLLOUT_MAX_LINE_BYTES },
+  );
+
+  if (!streamed) return null;
+  if (!sawNonEmptyLine || guardian) {
+    codexRolloutCache.set(file.path, file, null);
+    return null;
+  }
+
+  for (const spawn of spawnsByCallId.values()) {
+    if (spawn.childThreadId && closedAgentIds.has(spawn.childThreadId)) {
+      spawn.status = "completed";
+    }
+  }
+
+  const info: RolloutInfo = {
+    threadId,
+    path: file.path,
+    cwd,
+    model,
+    parentThreadId,
+    subagentNickname,
+    subagentRole,
+    taskStatus,
+    spawns: [...spawnsByCallId.values()],
+  };
+  codexRolloutCache.set(file.path, file, info);
+  return cloneRolloutInfo(info);
 }
 
 function parseJsonObject(raw: unknown): Record<string, unknown> | null {
@@ -621,175 +963,12 @@ export function readCodexSubagentTopology(
     (baseTopology?.sourceRefs ?? []).map((ref) => [ref.id, ref]),
   );
 
-  type RolloutInfo = {
-    threadId: string;
-    path: string;
-    cwd?: string;
-    model?: string;
-    parentThreadId?: string;
-    subagentNickname?: string;
-    subagentRole?: string;
-    taskStatus?: CodexParsedSpawn["status"];
-    spawns: CodexParsedSpawn[];
-  };
-
   const parsedRollouts = new Map<string, RolloutInfo>();
 
   for (const file of rollouts) {
-    let raw: string;
-    try {
-      raw = readFileSync(file.path, "utf8");
-    } catch {
-      continue;
-    }
-    if (!raw.trim()) continue;
-
-    const uuidFromFilename = /([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i.exec(basename(file.path))?.[1];
-    let threadId = uuidFromFilename ?? basename(file.path, ".jsonl");
-    let cwd: string | undefined;
-    let model: string | undefined;
-    let parentThreadId: string | undefined;
-    let subagentNickname: string | undefined;
-    let subagentRole: string | undefined;
-    let guardian = false;
-    let taskStatus: RolloutInfo["taskStatus"];
-    const spawnsByCallId = new Map<string, CodexParsedSpawn>();
-    const closedAgentIds = new Set<string>();
-
-    for (const line of raw.split("\n")) {
-      const trimmed = line.trim();
-      if (!trimmed) continue;
-      let record: unknown;
-      try {
-        record = JSON.parse(trimmed);
-      } catch {
-        continue;
-      }
-      if (!isObject(record)) continue;
-      const type = stringValue(record.type);
-      const payload = isObject(record.payload) ? record.payload : record;
-
-      if (type === "session_meta" || type === "session_start") {
-        if (isCodexGuardianReview(payload)) {
-          guardian = true;
-          break;
-        }
-        threadId = firstString(payload, ["id", "thread_id", "threadId", "session_id", "sessionId"]) ?? threadId;
-        cwd = firstString(payload, ["cwd"]) ?? cwd;
-        model = firstString(payload, ["model"]) ?? model;
-        parentThreadId = firstString(payload, ["parent_thread_id", "parentThreadId"]) ?? parentThreadId;
-        subagentNickname = firstString(payload, ["agent_nickname", "agentNickname"]) ?? subagentNickname;
-        subagentRole = firstString(payload, ["agent_role", "agentRole"]) ?? subagentRole;
-        const source = isObject(payload.source) ? payload.source : null;
-        const subSource = source ? (source.subagent ?? source.sub_agent) : null;
-        if (isObject(subSource)) {
-          const threadSpawn = isObject(subSource.thread_spawn) ? subSource.thread_spawn : subSource;
-          parentThreadId = firstString(threadSpawn, ["parent_thread_id", "parentThreadId"]) ?? parentThreadId;
-          subagentNickname = firstString(threadSpawn, ["agent_nickname", "agentNickname"]) ?? subagentNickname;
-          subagentRole = firstString(threadSpawn, ["agent_role", "agentRole"]) ?? subagentRole;
-        }
-        continue;
-      }
-
-      if (type === "turn_context") {
-        cwd = firstString(payload, ["cwd"]) ?? cwd;
-        model = firstString(payload, ["model"]) ?? model;
-        continue;
-      }
-
-      if (type === "event_msg") {
-        switch (payload.type) {
-          case "task_started": taskStatus = "running"; break;
-          case "task_complete":
-          case "task_completed": taskStatus = "completed"; break;
-          case "task_failed":
-          case "turn_aborted": taskStatus = "failed"; break;
-        }
-      }
-
-      // Direct app-server item format (`subagent` / `collabToolCall`) persisted in rollout logs
-      const itemCandidate = type === "subagent" || type === "collabToolCall"
-        ? record
-        : (payload.type === "subagent" || payload.type === "collabToolCall" ? payload : null);
-      if (itemCandidate) {
-        const itemType = stringValue(itemCandidate.type);
-        const callId = firstString(itemCandidate, ["id", "call_id", "callId"]) ?? `item-${spawnsByCallId.size + 1}`;
-        const tool = firstString(itemCandidate, ["tool"]) ?? itemType ?? "subagent";
-        if (itemType === "subagent" || tool === "spawn_agent") {
-          const rawStatus = taskStateFromStatus(itemCandidate.status ?? itemCandidate.agentStatus, "completed");
-          spawnsByCallId.set(callId, {
-            callId,
-            toolName: tool,
-            role: firstString(itemCandidate, ["agentName", "agent_name", "name", "role"]) ?? `subagent-${spawnsByCallId.size + 1}`,
-            agentType: firstString(itemCandidate, ["agentType", "agent_type"]) ?? "subagent",
-            prompt: firstString(itemCandidate, ["prompt", "description", "message"]),
-            model: firstString(itemCandidate, ["model"]) ?? model,
-            childThreadId: firstString(itemCandidate, ["receiverThreadId", "receiver_thread_id", "newThreadId", "new_thread_id", "threadId", "agentId", "agent_id"]),
-            status: rawStatus === "failed" || rawStatus === "error" ? "failed" : rawStatus === "running" || rawStatus === "in_progress" ? "running" : "completed",
-          });
-        }
-        continue;
-      }
-
-      // Codex responses API function_call / function_call_output rollout entries
-      const payloadType = stringValue(payload.type);
-      if (payloadType === "function_call") {
-        const fnName = stringValue(payload.name);
-        const callId = firstString(payload, ["call_id", "id"]);
-        if (fnName === "spawn_agent" && callId) {
-          const args = parseJsonObject(payload.arguments) ?? {};
-          const agentType = firstString(args, ["agent_type", "role", "type"]) ?? "default";
-          const nickname = firstString(args, ["name", "agent_name", "nickname"]);
-          spawnsByCallId.set(callId, {
-            callId,
-            toolName: "spawn_agent",
-            role: nickname ?? (agentType !== "default" ? agentType : `subagent-${spawnsByCallId.size + 1}`),
-            agentType,
-            prompt: firstString(args, ["message", "prompt", "task"]),
-            model: firstString(args, ["model"]) ?? model,
-            status: "running",
-          });
-        } else if (fnName === "close_agent") {
-          const args = parseJsonObject(payload.arguments) ?? {};
-          const target = firstString(args, ["id", "agent_id", "thread_id"]);
-          if (target) closedAgentIds.add(target);
-        }
-      } else if (payloadType === "function_call_output") {
-        const callId = firstString(payload, ["call_id", "id"]);
-        const spawn = callId ? spawnsByCallId.get(callId) : undefined;
-        if (spawn) {
-          const outObj = parseJsonObject(payload.output);
-          const childId = outObj
-            ? firstString(outObj, ["agent_id", "thread_id", "id"])
-            : /([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i.exec(String(payload.output ?? ""))?.[1];
-          if (childId) {
-            // The call finished spawning, not executing the child's task.
-            spawn.childThreadId = childId;
-          } else if (/error|failed/i.test(String(payload.output ?? ""))) {
-            spawn.status = "failed";
-          }
-        }
-      }
-    }
-
-    if (guardian) continue;
-    for (const spawn of spawnsByCallId.values()) {
-      if (spawn.childThreadId && closedAgentIds.has(spawn.childThreadId)) {
-        spawn.status = "completed";
-      }
-    }
-
-    parsedRollouts.set(threadId, {
-      threadId,
-      path: file.path,
-      cwd,
-      model,
-      parentThreadId,
-      subagentNickname,
-      subagentRole,
-      taskStatus,
-      spawns: [...spawnsByCallId.values()],
-    });
+    const info = readCodexRolloutSummary(file);
+    if (!info) continue;
+    parsedRollouts.set(info.threadId, info);
   }
 
   // Correlate child rollouts that declared `parentThreadId` even when parent rollout wasn't in window or had no output UUID
