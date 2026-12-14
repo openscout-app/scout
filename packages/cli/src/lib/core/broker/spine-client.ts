@@ -202,18 +202,17 @@ function clampPositiveInt(value: number | undefined, fallback: number, max: numb
   return Math.min(Math.floor(value), max);
 }
 
-type PaginatedListOptions<T = Record<string, unknown>> = {
+type PaginatedListOptions = {
   filter?: Record<string, SpineFilterValue>;
   pageSize?: number;
   maxItems?: number;
-  stopAfterPage?: (pageItems: readonly T[]) => boolean;
   signal?: AbortSignal;
 };
 
 async function listSpineCollectionPaginated<T = Record<string, unknown>>(
   client: SpineClient,
   collection: SpineCollection,
-  options: PaginatedListOptions<T> = {},
+  options: PaginatedListOptions = {},
 ): Promise<T[]> {
   const pageSize = clampPositiveInt(options.pageSize, DEFAULT_SPINE_PAGE_SIZE, 500);
   const maxItems =
@@ -264,7 +263,7 @@ async function listSpineCollectionPaginated<T = Record<string, unknown>>(
       );
     }
 
-    if (items.length >= maxItems || options.stopAfterPage?.(page.items) === true) {
+    if (items.length >= maxItems) {
       return items;
     }
 
@@ -752,7 +751,8 @@ export async function loadSpineScopedContext(
     }
 
     // Fetch messages per conversation using Spine's indexed (conversation_id, seq DESC)
-    // query so busy conversations never starve quiet ones and newest messages are never dropped.
+    // query so busy conversations never starve quiet ones and clock-skewed messages are never
+    // dropped by premature early stopping on `createdAt`.
     const sinceCutoff =
       typeof options.since === "number" && Number.isFinite(options.since) && options.since > 0
         ? options.since
@@ -764,16 +764,6 @@ export async function loadSpineScopedContext(
           filter: { conversationId },
           pageSize,
           maxItems: options.messageLimit,
-          stopAfterPage: sinceCutoff !== null
-            ? (pageItems) =>
-                pageItems.length > 0
-                && pageItems.every(
-                  (item) =>
-                    isPlainRecord(item)
-                    && typeof item.createdAt === "number"
-                    && item.createdAt < sinceCutoff,
-                )
-            : undefined,
           signal: options.signal,
         }),
       ),

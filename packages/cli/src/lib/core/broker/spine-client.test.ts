@@ -2462,20 +2462,26 @@ describe("Wave 2c CLI & MCP Spine cutover", () => {
         },
       ];
 
-      // Insert 13 invocations inv_300..inv_312 with IDENTICAL createdAt in ascending order.
-      // Both SQLite (created_at DESC, id DESC) and queryRuntimeRegistrySnapshot MUST retain inv_301..inv_312!
-      for (let i = 300; i <= 312; i += 1) {
+      // Insert 13 invocations inv_300..inv_312 plus non-BMP vs BMP Unicode tie-breakers (inv_😀 vs inv_Ｚ)
+      // with IDENTICAL createdAt. In UTF-8 byte order (SQLite BINARY), 0xF0 (😀) > 0xEF (Ｚ) > 0x33 (3),
+      // whereas in UTF-16 code units 0xD83D < 0xFF3A. Both legacy and Spine MUST select the exact same 12!
+      const tieIds = [
+        ...Array.from({ length: 13 }, (_, idx) => `inv_${300 + idx}`),
+        "inv_\uFF3A", // Ｚ (UTF-8: EF BC BA, UTF-16: FF3A)
+        "inv_\u{1F600}", // 😀 (UTF-8: F0 9F 98 80, UTF-16: D83D DE00)
+      ];
+      for (const invId of tieIds) {
         entries.push({
           kind: "invocation.record",
           invocation: {
-            id: `inv_${i}`,
+            id: invId,
             origin: { source: "verified" },
             requesterId: "operator",
             requesterNodeId: nodeId,
             targetAgentId: "agent-alpha",
             conversationId: "conv-ties",
             action: "consult",
-            task: `Tie task ${i}`,
+            task: `Tie task ${invId}`,
             ensureAwake: true,
             stream: true,
             createdAt: sameTs,
@@ -2497,10 +2503,118 @@ describe("Wave 2c CLI & MCP Spine cutover", () => {
         const actualIds = Object.keys(spineRes.context.snapshot.invocations).sort();
         expect(actualIds).toEqual(expectedIds);
         expect(actualIds).toHaveLength(12);
-        expect(actualIds).not.toContain("inv_300");
-        expect(actualIds).toContain("inv_301");
+        expect(actualIds).toContain("inv_\u{1F600}");
+        expect(actualIds).toContain("inv_\uFF3A");
         expect(actualIds).toContain("inv_312");
+        expect(actualIds).not.toContain("inv_300");
         expect(spineRes.context.snapshot).toEqual(expected);
+      }
+      expect(live.seenPaths.some((p) => p.includes("/v1/snapshot"))).toBe(false);
+    }
+  });
+
+  test("R5-B1 regression: options.since preserves clock-skewed earlier-seq messages behind 500 older-timestamp messages in primary and shadow", async () => {
+    isolateOpenScoutEnv();
+    const sinceTs = 1_710_000_500_000;
+
+    for (const mode of ["primary", "shadow"] as const) {
+      const nodeId = `node_r5b1_${mode}`;
+      const live = startLiveSpineServer({ nodeId, mountMode: mode });
+      const mirror = live.kernel.createShadowMirror({ idemPrefix: `r5b1-${mode}` });
+
+      const entries: BrokerJournalEntry[] = [
+        {
+          kind: "node.upsert",
+          node: {
+            id: nodeId,
+            meshId: "mesh-r5",
+            name: "skew-box",
+            advertiseScope: "local",
+            registeredAt: sinceTs,
+          },
+        },
+        {
+          kind: "actor.upsert",
+          actor: { id: "operator", kind: "person", displayName: "Operator" },
+        },
+        {
+          kind: "conversation.upsert",
+          conversation: {
+            id: "conv-skew",
+            kind: "channel",
+            title: "Clock Skew",
+            visibility: "workspace",
+            shareMode: "local",
+            authorityNodeId: nodeId,
+            participantIds: ["operator"],
+          },
+        },
+        // Early seq with createdAt === sinceTs (must survive behind 500 older-timestamp messages!)
+        {
+          kind: "message.record",
+          message: {
+            id: "newEarly",
+            conversationId: "conv-skew",
+            actorId: "operator",
+            originNodeId: nodeId,
+            class: "agent",
+            body: "early seq at cutoff",
+            visibility: "workspace",
+            policy: "durable",
+            createdAt: sinceTs,
+          },
+        },
+      ];
+
+      // 500 later-seq messages with older timestamps (< sinceTs)
+      for (let i = 1; i <= 500; i += 1) {
+        entries.push({
+          kind: "message.record",
+          message: {
+            id: `skew_${String(i).padStart(3, "0")}`,
+            conversationId: "conv-skew",
+            actorId: "operator",
+            originNodeId: nodeId,
+            class: "agent",
+            body: `clock-skewed older message ${i}`,
+            visibility: "workspace",
+            policy: "durable",
+            createdAt: sinceTs - 10_000 - i,
+          },
+        });
+      }
+
+      // Final seq with createdAt > sinceTs
+      entries.push({
+        kind: "message.record",
+        message: {
+          id: "newLast",
+          conversationId: "conv-skew",
+          actorId: "operator",
+          originNodeId: nodeId,
+          class: "agent",
+          body: "latest seq above cutoff",
+          visibility: "workspace",
+          policy: "durable",
+          createdAt: sinceTs + 1_000,
+        },
+      });
+
+      mirror.mirrorEntries(entries);
+
+      const client = createCliSpineClient(live.baseUrl, { mode, socketPath: null });
+      live.seenPaths.length = 0;
+
+      // Test both pageSize: 5 and default pageSize: 250
+      for (const pageSize of [5, 250]) {
+        const res = await loadSpineScopedContext(client, "conversations", {
+          baseUrl: live.baseUrl,
+          since: sinceTs,
+          pageSize,
+        });
+        expect(Object.keys(res.snapshot.messages).sort()).toEqual(["newEarly", "newLast"]);
+        expect(res.snapshot.messages.newEarly?.body).toBe("early seq at cutoff");
+        expect(res.snapshot.messages.newLast?.body).toBe("latest seq above cutoff");
       }
       expect(live.seenPaths.some((p) => p.includes("/v1/snapshot"))).toBe(false);
     }

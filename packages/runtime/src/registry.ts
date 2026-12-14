@@ -291,7 +291,7 @@ function finishRegistryQuery(snapshot:RuntimeRegistrySnapshot,query:RuntimeRegis
     scopedInvocations = [...newestByConversation.values()].flatMap((bucket) => {
       const sorted = bucket.sort((left, right) => {
         if (right.createdAt !== left.createdAt) return right.createdAt - left.createdAt;
-        return right.id > left.id ? 1 : right.id < left.id ? -1 : 0;
+        return Buffer.compare(Buffer.from(right.id, "utf8"), Buffer.from(left.id, "utf8"));
       });
       const selected = sorted.slice(0, 12);
       const selectedIds = new Set(selected.map((invocation) => invocation.id));
