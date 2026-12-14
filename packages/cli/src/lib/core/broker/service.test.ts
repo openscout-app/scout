@@ -25,6 +25,7 @@ import { createRuntimeRegistrySnapshot } from "@openscout/runtime/routing";
 import { SUPPORTED_LOCAL_AGENT_HARNESSES } from "@openscout/runtime/harnesses";
 
 import {
+  attachScoutManagedLocalSession,
   cancelScoutFlight,
   askScoutAgentById,
   askScoutQuestion,
@@ -39,6 +40,7 @@ import {
   loadScoutBrokerContext,
   loadScoutBrokerContextResult,
   loadScoutFlight,
+  markScoutConversationRead,
   parseScoutHarness,
   parseScoutLocalHarness,
   readScoutCapabilityMatrix,
@@ -49,6 +51,7 @@ import {
   resolveScoutSenderId,
   scoutBrokerAgentRegistrationFromConfig,
   scoutConversationIdForChannel,
+  sendScoutDirectMessage,
   sendScoutMessage,
   sendScoutMessageToAgentIds,
   updateScoutWorkItem,
@@ -5029,5 +5032,72 @@ describe("reply points capability", () => {
     const requested = brokerWith(["ask-reply/1", "reply-points/1"]);
     await replyToScoutTask(reply);
     expect(requested).toEqual(["GET /v1/node", "POST /v1/messages/reply"]);
+  });
+});
+
+describe("snapshot-free broker writes", () => {
+  test("attachScoutManagedLocalSession, sendScoutDirectMessage, and markScoutConversationRead never pull /v1/snapshot", async () => {
+    useIsolatedOpenScoutHome();
+    const requested: string[] = [];
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const request = new Request(input, init);
+      const url = new URL(request.url);
+      requested.push(`${request.method} ${url.pathname}`);
+      if (url.pathname === "/v1/node") {
+        return jsonResponse({ id: "node-local" });
+      }
+      if (url.pathname === "/v1/local-sessions/attach") {
+        return jsonResponse({
+          attached: true,
+          agentId: "agent-local",
+          endpointId: "ep-1",
+          externalSessionId: "ext-1",
+          transport: "codex_app_server",
+        });
+      }
+      if (url.pathname === "/v1/deliver") {
+        const body = await request.json() as { caller?: { nodeId?: string } };
+        expect(body.caller?.nodeId).toBe("node-local");
+        return jsonResponse({
+          kind: "delivery",
+          conversation: { id: "dm.operator.agent-local" },
+          message: { id: "msg-1" },
+          flight: { id: "flt-1", state: "queued" },
+        });
+      }
+      if (url.pathname === "/v1/conversations/chn-direct/read-cursors") {
+        const body = await request.json() as { readerNodeId?: string };
+        expect(body.readerNodeId).toBe("node-local");
+        return jsonResponse({
+          ok: true,
+          cursor: { conversationId: "chn-direct", readerNodeId: "node-local" },
+          acknowledgedDeliveries: 0,
+        });
+      }
+      return jsonResponse({ error: `unexpected ${url.pathname}` }, 500);
+    }) as unknown as typeof fetch;
+
+    await attachScoutManagedLocalSession({
+      externalSessionId: "ext-1",
+      transport: "codex_app_server",
+      currentDirectory: "/tmp/work",
+    });
+    await sendScoutDirectMessage({
+      agentId: "agent-local",
+      body: "hello",
+    });
+    await markScoutConversationRead({
+      conversationId: "chn-direct",
+      lastReadMessageId: "msg-1",
+    });
+
+    expect(requested.some((entry) => entry.includes("/v1/snapshot"))).toBe(false);
+    expect(requested).toEqual([
+      "POST /v1/local-sessions/attach",
+      "GET /v1/node",
+      "POST /v1/deliver",
+      "GET /v1/node",
+      "POST /v1/conversations/chn-direct/read-cursors",
+    ]);
   });
 });

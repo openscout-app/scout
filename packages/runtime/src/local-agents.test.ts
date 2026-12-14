@@ -26,6 +26,7 @@ import {
   areHarnessBinariesAvailable,
   brokerSnapshotMessages,
   localAgentReplyFromSnapshot,
+  readBrokerReplySnapshot,
   getLocalAgentConfig,
   invokeLocalAgentEndpoint,
   listArchivedLocalAgentIds,
@@ -1616,6 +1617,61 @@ describe("local agent broker snapshots", () => {
         createdAt: 123,
       },
     ]);
+  });
+
+  test("bounds scope=conversations fallback with a positive since window when askedAt is omitted", async () => {
+    const originalFetch = globalThis.fetch;
+    const originalBrokerUrl = process.env.OPENSCOUT_BROKER_URL;
+    const originalSocketPath = process.env.OPENSCOUT_BROKER_SOCKET_PATH;
+    const snapshotQueries: string[] = [];
+    process.env.OPENSCOUT_BROKER_URL = "http://broker.test:43110";
+    process.env.OPENSCOUT_BROKER_SOCKET_PATH = join(tmpdir(), `missing-local-agents-${Date.now()}.sock`);
+
+    const fullPage = Array.from({ length: 500 }, (_, index) => ({
+      id: `msg-${index}`,
+      conversationId: "chn-1",
+      actorId: "agent-1",
+      body: `line ${index}`,
+      createdAt: Date.now(),
+    }));
+
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = new URL(input instanceof Request ? input.url : String(input));
+      if (url.pathname === "/v1/messages") {
+        return new Response(JSON.stringify(fullPage), {
+          headers: { "content-type": "application/json" },
+        });
+      }
+      if (url.pathname === "/v1/snapshot") {
+        snapshotQueries.push(url.search);
+        return new Response(JSON.stringify({ messages: {} }), {
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return new Response(JSON.stringify({ error: "unexpected" }), { status: 500 });
+    }) as typeof fetch;
+
+    try {
+      const before = Date.now();
+      await readBrokerReplySnapshot({ agentRuntimeId: "agent-1" });
+      expect(snapshotQueries).toHaveLength(1);
+      const params = new URLSearchParams(snapshotQueries[0]!);
+      expect(params.get("scope")).toBe("conversations");
+      const since = Number(params.get("since"));
+      expect(Number.isFinite(since)).toBe(true);
+      expect(since).toBeGreaterThanOrEqual(before - 24 * 60 * 60 * 1_000 - 1_000);
+      expect(since).toBeLessThanOrEqual(Date.now());
+
+      // When askedAt is supplied in epoch seconds, preserve the exact askedAtMs - 1000 window.
+      await readBrokerReplySnapshot({ agentRuntimeId: "agent-1", askedAt: 1_700_000_010 });
+      expect(snapshotQueries[1]).toBe("?scope=conversations&since=1700000009000");
+    } finally {
+      globalThis.fetch = originalFetch;
+      if (originalBrokerUrl === undefined) delete process.env.OPENSCOUT_BROKER_URL;
+      else process.env.OPENSCOUT_BROKER_URL = originalBrokerUrl;
+      if (originalSocketPath === undefined) delete process.env.OPENSCOUT_BROKER_SOCKET_PATH;
+      else process.env.OPENSCOUT_BROKER_SOCKET_PATH = originalSocketPath;
+    }
   });
 });
 
