@@ -15,6 +15,40 @@ const MAX_LEGACY_BATCH_ENTRIES = 10_000;
 const READ_CHUNK_BYTES = 256 * 1024;
 const FLUSH_BATCH_ENTRIES = 256;
 
+export const SUPPORTED_LEGACY_JOURNAL_KINDS: ReadonlySet<string> = new Set([
+  // Core Spine entities
+  "node.upsert",
+  "actor.upsert",
+  "agent.upsert",
+  "agent.delete",
+  "actor.delete",
+  "agent.endpoint.upsert",
+  "agent.endpoint.delete",
+  "conversation.upsert",
+  "conversation.read_cursor.upsert",
+  "message.record",
+  "invocation.record",
+  "flight.record",
+  "deliveries.record",
+  "delivery.status.update",
+  // Aux SQLite operational tables
+  "binding.upsert",
+  "collaboration.record",
+  "collaboration.event.record",
+  "delivery.attempt.record",
+  "durable.action.record",
+  "durable.action.heartbeat",
+  "durable.attempt.record",
+  "durable.checkpoint.record",
+  "durable.signal.record",
+  "invocation.dispatch_job.record",
+  "scout.dispatch.record",
+  // Recognized legacy control/marker entries
+  "control.event.record",
+  "journal.replay_barrier",
+  "history.rotate",
+]);
+
 export class LegacyJournalFrameLimitError extends Error {
   constructor(message: string) {
     super(message);
@@ -67,12 +101,21 @@ export function decodeLegacyJournalLine(line: string): BrokerJournalEntry[] {
           `Malformed entry at index ${i} inside journal.batch.v1 frame.`,
         );
       }
+      const itemKind = (item as { kind: string }).kind;
+      if (!SUPPORTED_LEGACY_JOURNAL_KINDS.has(itemKind)) {
+        throw new UnsupportedLegacyJournalFrameError(
+          `Unsupported legacy journal entry kind "${itemKind}" at index ${i} inside journal.batch.v1 frame.`,
+        );
+      }
       out.push(item as BrokerJournalEntry);
     }
     return out;
   }
-  if (typeof record.kind !== "string") {
-    throw new Error("Legacy journal entry missing string kind.");
+  if (typeof record.kind !== "string" || record.kind.trim().length === 0) {
+    throw new UnsupportedLegacyJournalFrameError("Legacy journal entry missing string kind.");
+  }
+  if (!SUPPORTED_LEGACY_JOURNAL_KINDS.has(record.kind)) {
+    throw new UnsupportedLegacyJournalFrameError(`Unsupported legacy journal entry kind "${record.kind}".`);
   }
   return [record as BrokerJournalEntry];
 }
@@ -214,7 +257,15 @@ type ParsedMigrationCheckpoint = {
   auxMigrated: boolean;
   generationId: string | null;
   sourceEntryIndex: number;
+  baselineSeq: number | null;
+  migratedSpineKeys: string[];
+  migratedAuxKeys: string[];
 };
+
+function parseStringArray(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  return value.filter((item): item is string => typeof item === "string" && item.length > 0);
+}
 
 function parseMigrationCheckpoint(raw: string | null): ParsedMigrationCheckpoint | null {
   if (!raw) return null;
@@ -226,12 +277,20 @@ function parseMigrationCheckpoint(raw: string | null): ParsedMigrationCheckpoint
       typeof rawSourceIdx === "number" && Number.isSafeInteger(rawSourceIdx) && rawSourceIdx >= 0
         ? rawSourceIdx
         : 0;
+    const rawBaselineSeq = parsed.baselineSeq;
+    const baselineSeq =
+      typeof rawBaselineSeq === "number" && Number.isSafeInteger(rawBaselineSeq) && rawBaselineSeq >= 0
+        ? rawBaselineSeq
+        : null;
     return {
       raw: parsed,
       coreComplete: parsed.status === "complete",
       auxMigrated: parsed.auxMigrated === true,
       generationId: typeof parsed.generationId === "string" && parsed.generationId.trim() ? parsed.generationId.trim() : null,
       sourceEntryIndex,
+      baselineSeq,
+      migratedSpineKeys: parseStringArray(parsed.migratedSpineKeys),
+      migratedAuxKeys: parseStringArray(parsed.migratedAuxKeys),
     };
   } catch {
     return null;
@@ -276,64 +335,112 @@ function numericField(record: Record<string, unknown> | null, key: string): numb
 }
 
 /**
- * When migrating into a pre-populated Spine DB without a completed checkpoint,
- * never allow an older journal record or historical delete to overwrite or wipe
- * newer or terminal live state. Returns the filtered entry to apply, or null
- * if the entry should be skipped completely.
+ * When migrating into a pre-populated Spine DB (`baselineSeq > 0`) without a
+ * completed checkpoint, never allow an older journal record or historical delete
+ * to overwrite or wipe preexisting live state (`seq <= baselineSeq`). Rows created
+ * by this migration run (`migratedSpineKeys`) remain freely updatable/deletable
+ * across batches and crash/resume cycles.
  */
 function filterCoreEntryOverExistingSpine(
   kernel: SpineKernel,
   entry: BrokerJournalEntry,
+  migratedSpineKeys: Set<string>,
 ): BrokerJournalEntry | null {
   switch (entry.kind) {
     case "node.upsert": {
+      const key = `node:${entry.node.id}`;
+      if (migratedSpineKeys.has(key)) return entry;
       const existing = kernel.reader.get("node", entry.node.id).record;
-      if (!existing) return entry;
+      if (!existing) {
+        migratedSpineKeys.add(key);
+        return entry;
+      }
       const incomingAt = Math.max(entry.node.lastSeenAt ?? 0, entry.node.registeredAt ?? 0);
       const existingAt = Math.max(numericField(existing, "lastSeenAt"), numericField(existing, "registeredAt"), numericField(existing, "updatedAt"));
       return existingAt > 0 && existingAt >= incomingAt ? null : entry;
     }
     case "actor.upsert": {
+      const key = `actor:${entry.actor.id}`;
+      if (migratedSpineKeys.has(key)) return entry;
       const existing = kernel.reader.get("actor", entry.actor.id).record;
-      if (!existing) return entry;
+      if (!existing) {
+        migratedSpineKeys.add(key);
+        return entry;
+      }
       const incomingAt = entry.actor.createdAt ?? 0;
       const existingAt = Math.max(numericField(existing, "updatedAt"), numericField(existing, "createdAt"));
       return existingAt > 0 && existingAt >= incomingAt ? null : entry;
     }
     case "agent.upsert": {
+      const key = `actor:${entry.agent.id}`;
+      if (migratedSpineKeys.has(key)) return entry;
       const existing = kernel.reader.get("actor", entry.agent.id).record;
-      if (!existing) return entry;
+      if (!existing) {
+        migratedSpineKeys.add(key);
+        return entry;
+      }
       const incomingAt = entry.agent.createdAt ?? 0;
       const existingAt = Math.max(numericField(existing, "updatedAt"), numericField(existing, "createdAt"));
       return existingAt > 0 && existingAt >= incomingAt ? null : entry;
     }
     case "agent.endpoint.upsert": {
+      const key = `endpoint:${entry.endpoint.id}`;
+      if (migratedSpineKeys.has(key)) return entry;
       const existing = kernel.reader.get("endpoint", entry.endpoint.id).record;
-      if (!existing) return entry;
+      if (!existing) {
+        migratedSpineKeys.add(key);
+        return entry;
+      }
       const incomingAt = typeof entry.endpoint.metadata?.leaseUntil === "number" ? entry.endpoint.metadata.leaseUntil : 0;
       const existingAt = Math.max(numericField(existing, "leaseUntil"), numericField(existing, "updatedAt"));
       return existingAt > 0 && existingAt >= incomingAt ? null : entry;
     }
     case "agent.delete": {
-      // Never wipe a live agent/actor already present in a pre-populated Spine DB.
+      const key = `actor:${entry.agentId}`;
+      if (migratedSpineKeys.has(key)) {
+        // Keep `key` tracked until `actor.delete` removes the remaining `_legacyActor` half.
+        return entry;
+      }
+      // Never wipe a preexisting live agent/actor (`seq <= baselineSeq`).
       return kernel.reader.get("actor", entry.agentId).record !== null ? null : entry;
     }
     case "actor.delete": {
+      const key = `actor:${entry.actorId}`;
+      if (migratedSpineKeys.has(key)) {
+        migratedSpineKeys.delete(key);
+        return entry;
+      }
       return kernel.reader.get("actor", entry.actorId).record !== null ? null : entry;
     }
     case "agent.endpoint.delete": {
+      const key = `endpoint:${entry.endpointId}`;
+      if (migratedSpineKeys.has(key)) {
+        migratedSpineKeys.delete(key);
+        return entry;
+      }
       return kernel.reader.get("endpoint", entry.endpointId).record !== null ? null : entry;
     }
     case "conversation.upsert": {
+      const key = `conversation:${entry.conversation.id}`;
+      if (migratedSpineKeys.has(key)) return entry;
       const existing = kernel.reader.get("conversation", entry.conversation.id).record;
-      if (!existing) return entry;
+      if (!existing) {
+        migratedSpineKeys.add(key);
+        return entry;
+      }
       const incomingAt = entry.conversation.createdAt ?? 0;
       const existingAt = Math.max(numericField(existing, "updatedAt"), numericField(existing, "createdAt"));
       return existingAt > 0 && existingAt >= incomingAt ? null : entry;
     }
     case "conversation.read_cursor.upsert": {
-      const existing = kernel.reader.get("member", memberCompositeId(entry.cursor.conversationId, entry.cursor.actorId)).record;
-      if (!existing) return entry;
+      const compositeId = memberCompositeId(entry.cursor.conversationId, entry.cursor.actorId);
+      const key = `member:${compositeId}`;
+      if (migratedSpineKeys.has(key)) return entry;
+      const existing = kernel.reader.get("member", compositeId).record;
+      if (!existing) {
+        migratedSpineKeys.add(key);
+        return entry;
+      }
       const existingReadSeq = numericField(existing, "readSeq");
       const incomingReadSeq = entry.cursor.lastReadSeq ?? 0;
       if (existingReadSeq > incomingReadSeq) return null;
@@ -341,15 +448,30 @@ function filterCoreEntryOverExistingSpine(
       const incomingAt = Math.max(entry.cursor.lastReadAt ?? 0, entry.cursor.updatedAt ?? 0);
       return existingAt > 0 && existingAt >= incomingAt ? null : entry;
     }
-    case "message.record":
-      return kernel.reader.get("message", entry.message.id).record !== null ? null : entry;
-    case "invocation.record":
-      return kernel.reader.get("invocation", entry.invocation.id).record !== null ? null : entry;
+    case "message.record": {
+      const key = `message:${entry.message.id}`;
+      if (migratedSpineKeys.has(key)) return entry;
+      if (kernel.reader.get("message", entry.message.id).record !== null) return null;
+      migratedSpineKeys.add(key);
+      return entry;
+    }
+    case "invocation.record": {
+      const key = `invocation:${entry.invocation.id}`;
+      if (migratedSpineKeys.has(key)) return entry;
+      if (kernel.reader.get("invocation", entry.invocation.id).record !== null) return null;
+      migratedSpineKeys.add(key);
+      return entry;
+    }
     case "flight.record": {
+      const key = `flight:${entry.flight.id}`;
+      if (migratedSpineKeys.has(key)) return entry;
       const existing = kernel.reader.get("flight", entry.flight.id).record;
-      if (!existing) return entry;
+      if (!existing) {
+        migratedSpineKeys.add(key);
+        return entry;
+      }
       const existingState = typeof existing.state === "string" ? existing.state : "";
-      if (TERMINAL_SPINE_FLIGHT_STATES.has(existingState) && !TERMINAL_SPINE_FLIGHT_STATES.has(entry.flight.state)) {
+      if (TERMINAL_SPINE_FLIGHT_STATES.has(existingState)) {
         return null;
       }
       const existingAt = Math.max(numericField(existing, "completedAt"), numericField(existing, "startedAt"), numericField(existing, "updatedAt"));
@@ -357,18 +479,25 @@ function filterCoreEntryOverExistingSpine(
       return existingAt > 0 && existingAt >= incomingAt ? null : entry;
     }
     case "delivery.status.update": {
+      const key = `delivery:${entry.deliveryId}`;
+      if (migratedSpineKeys.has(key)) return entry;
       const existing = kernel.reader.get("delivery", entry.deliveryId).record;
       if (!existing) return entry;
       const existingStatus = typeof existing.status === "string" ? existing.status : "";
-      return TERMINAL_SPINE_DELIVERY_STATUSES.has(existingStatus) && !TERMINAL_SPINE_DELIVERY_STATUSES.has(entry.status)
-        ? null
-        : entry;
+      // Never overwrite a preexisting terminal delivery with ANY historical status.
+      return TERMINAL_SPINE_DELIVERY_STATUSES.has(existingStatus) ? null : entry;
     }
     case "deliveries.record": {
       const kept = entry.deliveries.filter((del) => {
+        const key = `delivery:${del.id}`;
+        if (migratedSpineKeys.has(key)) return true;
         const existing = kernel.reader.get("delivery", del.id).record;
-        if (!existing) return true;
+        if (!existing) {
+          migratedSpineKeys.add(key);
+          return true;
+        }
         const existingStatus = typeof existing.status === "string" ? existing.status : "";
+        // Never overwrite a preexisting terminal delivery (even with another terminal status).
         return !TERMINAL_SPINE_DELIVERY_STATUSES.has(existingStatus) && existingStatus !== del.status;
       });
       if (kept.length === 0) return null;
@@ -439,14 +568,19 @@ export function migrateLegacyJournalOnce(input: {
   const generationId = existingCheckpoint?.generationId ?? deriveDeterministicJournalId(opened.fd);
   const idemPrefix = `legacy_migrate:${generationId}`;
   const initialHeadSeq = kernel.reader.head().seq;
-  const protectExistingSpineRows = !coreAlreadyComplete && initialHeadSeq > 0;
+  const isResumingSameGen = existingCheckpoint?.generationId === generationId;
+  const baselineSeq = isResumingSameGen && existingCheckpoint?.baselineSeq !== null
+    ? existingCheckpoint.baselineSeq
+    : initialHeadSeq;
+  const protectExistingSpineRows = !coreAlreadyComplete && baselineSeq > 0;
   const mirror = coreAlreadyComplete ? null : kernel.createShadowMirror();
   const resumedCoreWatermark = coreAlreadyComplete ? 0 : (kernel.reader.getShadowWatermark(idemPrefix) ?? 0);
   const resumedSourceEntryIndex =
-    !coreAlreadyComplete && existingCheckpoint?.generationId === generationId
+    !coreAlreadyComplete && isResumingSameGen
       ? existingCheckpoint.sourceEntryIndex
       : 0;
-  const migratedAuxKeys = new Set<string>();
+  const migratedSpineKeys = new Set<string>(isResumingSameGen ? existingCheckpoint.migratedSpineKeys : []);
+  const migratedAuxKeys = new Set<string>(isResumingSameGen ? existingCheckpoint.migratedAuxKeys : []);
   const emptySha = createHash("sha256").digest("hex");
 
   let linesRead = 0;
@@ -461,19 +595,22 @@ export function migrateLegacyJournalOnce(input: {
   let lastCheckpointedSourceEntryIndex = resumedSourceEntryIndex;
   let batchStartEntryIndex = resumedCoreWatermark;
 
-  const buildInProgressCheckpoint = (): string =>
+  const buildInProgressCheckpoint = (entryIndexOverride?: number): string =>
     JSON.stringify({
       ...(existingCheckpoint?.raw ?? {}),
       version: 2,
       status: coreAlreadyComplete ? "complete" : "in_progress",
       auxMigrated: auxAlreadyComplete,
       generationId,
+      baselineSeq,
+      migratedSpineKeys: [...migratedSpineKeys],
+      migratedAuxKeys: [...migratedAuxKeys],
       fullBlocks: existingCheckpoint?.raw.fullBlocks ?? 0,
       fullBlocksChainSha256: existingCheckpoint?.raw.fullBlocksChainSha256 ?? emptySha,
       tailSha256: existingCheckpoint?.raw.tailSha256 ?? emptySha,
       byteOffset: totalBytes,
       sourceEntryIndex: sourceEntryCursor,
-      entryIndex: batchStartEntryIndex,
+      entryIndex: entryIndexOverride ?? batchStartEntryIndex,
       linesRead,
       malformedLinesSkipped,
       malformedEntriesSkipped: 0,
@@ -501,8 +638,9 @@ export function migrateLegacyJournalOnce(input: {
       });
     }
 
-    // 2. Apply pending core Spine entries and persist consumed sourceEntryIndex atomically.
-    const shouldAdvanceCheckpoint = !coreAlreadyComplete && sourceEntryCursor > lastCheckpointedSourceEntryIndex;
+    // 2. Apply pending core Spine entries and persist consumed sourceEntryIndex +
+    //    baselineSeq + migratedSpineKeys + migratedAuxKeys atomically.
+    const shouldAdvanceCheckpoint = sourceEntryCursor > lastCheckpointedSourceEntryIndex;
     if (!coreAlreadyComplete && mirror && pendingSpine.length > 0) {
       const spineBatch = pendingSpine;
       pendingSpine = [];
@@ -510,7 +648,7 @@ export function migrateLegacyJournalOnce(input: {
       let appendedInBatch = 0;
       for (const entry of spineBatch) {
         const effectiveEntry = protectExistingSpineRows
-          ? filterCoreEntryOverExistingSpine(kernel, entry)
+          ? filterCoreEntryOverExistingSpine(kernel, entry, migratedSpineKeys)
           : entry;
         if (!effectiveEntry) {
           continue;
@@ -520,24 +658,7 @@ export function migrateLegacyJournalOnce(input: {
       }
       if (appendedInBatch > 0) {
         const nextEntryIndex = batchStartEntryIndex + appendedInBatch;
-        const progressJson = JSON.stringify({
-          ...(existingCheckpoint?.raw ?? {}),
-          version: 2,
-          status: "in_progress",
-          auxMigrated: auxAlreadyComplete,
-          generationId,
-          fullBlocks: existingCheckpoint?.raw.fullBlocks ?? 0,
-          fullBlocksChainSha256: existingCheckpoint?.raw.fullBlocksChainSha256 ?? emptySha,
-          tailSha256: existingCheckpoint?.raw.tailSha256 ?? emptySha,
-          byteOffset: totalBytes,
-          sourceEntryIndex: sourceEntryCursor,
-          entryIndex: nextEntryIndex,
-          linesRead,
-          malformedLinesSkipped,
-          malformedEntriesSkipped: 0,
-          updatedAt: Date.now(),
-        });
-        mirror.commitBatch(batch, { journalSyncJson: progressJson });
+        mirror.commitBatch(batch, { journalSyncJson: buildInProgressCheckpoint(nextEntryIndex) });
         batchStartEntryIndex = nextEntryIndex;
         lastCheckpointedSourceEntryIndex = sourceEntryCursor;
       } else if (shouldAdvanceCheckpoint) {
@@ -628,6 +749,9 @@ export function migrateLegacyJournalOnce(input: {
     status: "complete",
     auxMigrated: true,
     generationId,
+    baselineSeq,
+    migratedSpineKeys: [],
+    migratedAuxKeys: [],
     fullBlocks: existingCheckpoint?.raw.fullBlocks ?? 0,
     fullBlocksChainSha256: existingCheckpoint?.raw.fullBlocksChainSha256 ?? emptySha,
     tailSha256: existingCheckpoint?.raw.tailSha256 ?? emptySha,

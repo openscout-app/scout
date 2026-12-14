@@ -706,21 +706,31 @@ export class SpineBrokerStore {
     };
 
     const byId = new Map<string, { row: SpineRecordObject; msg: MessageRecord }>();
-    const collect = (rows: SpineRecordObject[]): void => {
+    const collect = (rows: SpineRecordObject[]): number => {
+      let accepted = 0;
       for (const row of rows) {
         const msg = spineRecordToMessage(row);
         if (byId.has(msg.id)) continue;
         if (typeof msg.body === "string" && isBrokerRequesterWaitTimeoutStatusMessage(msg)) continue;
         if (since !== undefined && msg.createdAt < since) continue;
         if (!matchesParticipant(msg)) continue;
+        // For blob-backed status messages, hydrate before accepting so timeout status messages are filtered accurately.
+        if (msg.class === "status" && typeof msg.body !== "string") {
+          const hydrated = this.hydrateMessageRow(row);
+          if (isBrokerRequesterWaitTimeoutStatusMessage(hydrated)) continue;
+          byId.set(hydrated.id, { row, msg: hydrated });
+          accepted += 1;
+          continue;
+        }
         byId.set(msg.id, { row, msg });
+        accepted += 1;
       }
+      return accepted;
     };
 
     if (conversationIds) {
-      const perConvBudget = Math.max(limit * 2, limit + 50);
       for (const convId of conversationIds) {
-        collect(this.listCollectionPages("message", { conversationId: convId }, perConvBudget));
+        collect(this.listCollectionPages("message", { conversationId: convId }));
       }
     } else if (participantId) {
       const memberConvIds = new Set<string>();
@@ -733,15 +743,15 @@ export class SpineBrokerStore {
           if (conv.participantIds.includes(participantId)) memberConvIds.add(conv.id);
         }
       }
-      const perConvBudget = Math.max(limit * 2, limit + 50);
       for (const cid of memberConvIds) {
-        collect(this.listCollectionPages("message", { conversationId: cid }, perConvBudget));
+        collect(this.listCollectionPages("message", { conversationId: cid }));
       }
-      collect(this.listCollectionPages("message", { actorId: participantId }, Math.max(limit * 2, 100)));
+      collect(this.listCollectionPages("message", { actorId: participantId }));
     } else {
-      // Enumerate conversations in indexed activity order and pull up to `limit` newest
-      // messages from each candidate conversation, pruning conversations whose latest
-      // timestamp is strictly older than our current global top-N cutoff.
+      // Enumerate conversations in indexed activity order. `conversation.lastMessageAt`
+      // tracks exact `MAX(created_at)` of all messages in the conversation, so pruning
+      // conversations strictly older than our current global top-N cutoff is exact even
+      // under out-of-order ingestion or filtered broker-timeout status messages.
       let cutoffCreatedAt = Number.NEGATIVE_INFINITY;
       const refreshCutoff = (): void => {
         if (byId.size < limit) return;
@@ -755,7 +765,6 @@ export class SpineBrokerStore {
         }
       };
 
-      const perConvBudget = Math.max(limit + 20, limit);
       for (const conv of this.listCollectionPages("conversation", {})) {
         const cid = typeof conv.id === "string" ? conv.id : "";
         if (!cid) continue;
@@ -766,16 +775,25 @@ export class SpineBrokerStore {
           if (since !== undefined && lastMessageAt < since) continue;
           if (cutoffCreatedAt > Number.NEGATIVE_INFINITY && lastMessageAt < cutoffCreatedAt) continue;
         }
-        collect(this.listCollectionPages("message", { conversationId: cid }, perConvBudget));
-        refreshCutoff();
+        let before: string | undefined;
+        while (true) {
+          const page = this.options.kernel.reader.listInternal("message", { conversationId: cid }, {
+            limit: SPINE_MAX_LIMIT,
+            before,
+          });
+          if (page.items.length === 0) break;
+          collect(page.items);
+          refreshCutoff();
+          if (!page.hasMore || !page.nextCursor) break;
+          before = page.nextCursor;
+        }
       }
     }
 
     return [...byId.values()]
       .sort((lhs, rhs) => rhs.msg.createdAt - lhs.msg.createdAt)
       .slice(0, limit)
-      .map(({ row }) => this.hydrateMessageRow(row))
-      .filter((msg) => !isBrokerRequesterWaitTimeoutStatusMessage(msg))
+      .map(({ row, msg }) => (typeof msg.body === "string" && typeof row.bodyRef !== "string" ? msg : this.hydrateMessageRow(row)))
       .reverse();
   }
 
