@@ -1071,7 +1071,7 @@ export function createBrokerHttpRouter(
   });
   deps.onRoleStageController?.(roleStageRoutes);
 
-  const currentAttributionSnapshot = () => deps.attributionSnapshot?.() ?? runtime.snapshot() as RuntimeSnapshot;
+  const currentAttributionSnapshot = () => deps.attributionSnapshot?.() ?? (runtime.peek ? runtime.peek() : runtime.snapshot()) as RuntimeSnapshot;
   const approvePeerEnrollment = (enrollmentId: string, tier: "observe" | "control") => {
     if (!meshTrust) throw new Error("Mesh trust is unavailable");
     const grant = meshTrust.enrollment.approve({ enrollmentId, tier });
@@ -1955,7 +1955,7 @@ export function createBrokerHttpRouter(
   if (forwardedNodeId) {
     const forwardedMeshHeader = request.headers["x-openscout-mesh-id"];
     const forwardedMeshId = Array.isArray(forwardedMeshHeader) ? forwardedMeshHeader[0] : forwardedMeshHeader;
-    const origin = runtime.snapshot().nodes[forwardedNodeId];
+    const origin = (runtime.peek ? runtime.peek() : runtime.snapshot()).nodes?.[forwardedNodeId];
     if (forwardedMeshId !== meshId || !origin || origin.meshId !== meshId) {
       json(response, 403, { error: "not_authorized", detail: "forwarded broker request failed owner-realm authentication" });
       return;

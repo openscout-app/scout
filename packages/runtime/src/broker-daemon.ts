@@ -4224,7 +4224,7 @@ function decisionCardWhere(actorId: string | undefined, sessionId: string | unde
 }
 
 const workRetry = new BrokerWorkRetryService({
-  nodeId, snapshot: () => runtime.snapshot(), record: id => journal.getCollaborationRecord(id), durableStore,
+  nodeId, snapshot: () => runtime.peek(), record: id => journal.getCollaborationRecord(id), durableStore,
   apply: record => runtime.upsertCollaboration(record), appendEvent: event => runtime.appendCollaborationEvent(event),
   accept: request => deliveryAcceptanceService.accept(request),
   place: (before, after, context) => placeRuntimeChange(workLifecycleRegistry.forRecord(before), before, after, context),
@@ -4233,7 +4233,7 @@ const workRetry = new BrokerWorkRetryService({
 const taskReadyService = new BrokerTaskReadyService({
   nodeId, operatorActorId,
   resolve: ref => taskService.resolve(ref),
-  flight: id => journal.getFlight(id) ?? runtime.snapshot().flights[id],
+  flight: id => journal.getFlight(id) ?? runtime.peek().flights[id],
   recordFlight: flight => persistFlight(flight),
   workItem: (invocation) => {
     const workId = workItemStore.workIdForInvocation(invocation);
@@ -4260,7 +4260,7 @@ const operatorTaskExpiryTimer = setInterval(() => {
 operatorTaskExpiryTimer.unref();
 
 const forwardOwnerRequest: NonNullable<BrokerHttpRouterDeps["forwardRouteAliasRequest"]> = async ({ nodeSelector, path, method, body }) => {
-  const matches = Object.values(runtime.snapshot().nodes).filter((candidate) =>
+  const matches = Object.values(runtime.peek().nodes).filter((candidate) =>
     candidate.id === nodeSelector || candidate.name === nodeSelector || candidate.hostName === nodeSelector
   );
   if (matches.length !== 1) {
@@ -4419,7 +4419,7 @@ const brokerService = createBrokerCoreService({
   journal,
   threadEvents,
   readMessage: readDurableMessage,
-  readMessages: (query) => journal.listMessages(query, runtime.snapshot().conversations),
+  readMessages: (query) => journal.listMessages(query, runtime.peek().conversations),
   readDurableCounts: () => journal.readDurableCounts(),
   isReconciledStaleFlightActivityItem,
   readChildServices: () => ({
@@ -4557,18 +4557,24 @@ async function forwardAttachmentHostRead(input: import("./host-web-request.js").
 
 const showStore = new BrokerShowStore(join(supportDirectory, "shows"), nodeId);
 /** The operator's name for the session wins; else the agent's display name. */
-const postAuthorName: PostAuthorNamer = ({ agentId, harness, sessionId, endpoint }) => {
-  if (sessionNameService) {
-    if (harness && sessionId) {
-      const resolved = sessionNameService.resolver()(harness, sessionId, null);
-      if (resolved.source === "operator" && resolved.name) return resolved.name;
+function createPostAuthorNamer(): PostAuthorNamer {
+  const resolve = sessionNameService?.resolver();
+  const endpointNamer = resolve ? sessionNameService!.endpointNamer(resolve) : undefined;
+  const snapshot = runtime.peek();
+  return ({ agentId, harness, sessionId, endpoint }) => {
+    if (resolve && endpointNamer) {
+      if (harness && sessionId) {
+        const resolved = resolve(harness, sessionId, null);
+        if (resolved.source === "operator" && resolved.name) return resolved.name;
+      }
+      const named = endpoint ? endpointNamer(endpoint) : null;
+      if (named) return named;
     }
-    const named = endpoint ? sessionNameService.endpointNamer()(endpoint) : null;
-    if (named) return named;
-  }
-  const display = brokerActorDisplayName(runtime.snapshot(), agentId);
-  return display && display !== agentId ? display : undefined;
-};
+    const display = brokerActorDisplayName(snapshot, agentId);
+    return display && display !== agentId ? display : undefined;
+  };
+}
+const postAuthorName: PostAuthorNamer = (input) => createPostAuthorNamer()(input);
 
 // The feed's read of work items, on its own read-only connection so a long
 // read never holds the projection's writer. Opened on first use; a database
@@ -5079,7 +5085,7 @@ const routeRequest = createBrokerHttpRouter({
   workRetry,
   derivedRecords,
   tasks: taskService,
-  shows: { store: showStore, snapshot: () => runtime.snapshot() },
+  shows: { store: showStore, snapshot: () => runtime.peek() },
   onRoleStageController: (controller) => { roleStageController = controller; },
   verifyTurnCredential: verifyTurnCredentialHere,
   workloadGrantDiscovery: {
@@ -5088,7 +5094,7 @@ const routeRequest = createBrokerHttpRouter({
     allowLoopbackHttp: true,
   },
   searchSessionKnowledge: searchLocalSessionKnowledge,
-  posts: { store: postStore, shows: showStore, snapshot: () => runtime.snapshot(), authorName: postAuthorName },
+  posts: { store: postStore, shows: showStore, snapshot: () => runtime.peek(), authorName: postAuthorName, createAuthorName: createPostAuthorNamer },
   routines: { runner: routineRunner },
   trackers: { runner: trackerRunner },
   desk: { store: deskStore, onChanged: notifyDeskChanged },
@@ -5171,7 +5177,7 @@ const routeRequest = createBrokerHttpRouter({
   meshId,
   operatorActorId,
   runtime,
-  attributionSnapshot: () => runtime.snapshot(),
+  attributionSnapshot: () => runtime.peek(),
   journal,
   knownInvocations,
   brokerService,
