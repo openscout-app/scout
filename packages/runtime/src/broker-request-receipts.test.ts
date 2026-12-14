@@ -275,3 +275,46 @@ for (const operation of ["deliver", "invoke"]) {
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 }
+
+test("closeIfAbsent observes in-flight run operations and durably fences absent keys", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "scout-close-unaccepted-"));
+  try {
+    const ledger = new BrokerRequestReceipts(dir);
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const inFlight = ledger.run("operator", "in-flight-key", "deliver", { body: "first" }, async () => {
+      await gate;
+      return { accepted: true };
+    });
+
+    // While run() is in flight (even before disk save completes), closeIfAbsent() MUST observe unknown, never failed.
+    expect((await ledger.closeIfAbsent("operator", "in-flight-key", "deliver", {
+      code: "attachment_unavailable",
+      message: "expired",
+      evidence: "attachment_expired_before_acceptance",
+    })).state).toBe("unknown");
+
+    release();
+    expect(await inFlight).toEqual({ accepted: true });
+    expect((await ledger.closeIfAbsent("operator", "in-flight-key", "deliver", {
+      code: "attachment_unavailable",
+      message: "expired",
+      evidence: "attachment_expired_before_acceptance",
+    })).state).toBe("done");
+
+    // Absent key: closeIfAbsent durably fences it as failed so a delayed run() can never execute.
+    const fenced = await ledger.closeIfAbsent("operator", "absent-key", "deliver", {
+      code: "attachment_unavailable",
+      message: "expired",
+      evidence: "attachment_expired_before_acceptance",
+    });
+    expect(fenced.state).toBe("failed");
+    let delayedExecutions = 0;
+    await expect(ledger.run("operator", "absent-key", "deliver", { body: "late" }, async () => {
+      delayedExecutions++;
+      return { accepted: true };
+    })).rejects.toThrow("different content");
+    expect(delayedExecutions).toBe(0);
+    expect((await new BrokerRequestReceipts(dir).get("operator", "absent-key", "deliver"))?.state).toBe("failed");
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});

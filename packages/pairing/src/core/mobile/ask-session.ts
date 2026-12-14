@@ -127,6 +127,8 @@ function sessionReplyResultFromAsk(
   };
 }
 
+const inFlightSessionReplies = new Map<string, number>();
+
 function matchesExpiredAttachmentDelivery(
   expected: {
     sessionId: string;
@@ -176,7 +178,8 @@ function matchesExpiredAttachmentDelivery(
     : typeof delivery.message?.metadata?.targetHarness === "string"
     ? delivery.message.metadata.targetHarness
     : flatHarness;
-  if (recordedHarness && recordedHarness !== expected.harness) return false;
+  // Require positive harness evidence; never replay when harness provenance is absent.
+  if (!recordedHarness || recordedHarness !== expected.harness) return false;
   return true;
 }
 
@@ -196,9 +199,13 @@ export async function askMobileHarnessSession(
   if (!isSessionReplyHarness(harness)) return mobileAskSessionRefusal("session_not_resumable");
   const cwd = input.cwd?.trim() || undefined;
   const target = scoutSessionReplyTarget(sessionId, harness);
+  const inFlightKey = `${deps.senderId}\0${clientMessageId}`;
   if (input.attachmentIds?.length) {
     const references = input.attachmentIds.map(sessionAttachmentReference);
     if (references.includes(null)) {
+      if ((inFlightSessionReplies.get(inFlightKey) ?? 0) > 0) {
+        return mobileAskSessionRefusal("request_outcome_unknown");
+      }
       if (deps.lookupReceipt) {
         let lookup;
         try {
@@ -216,8 +223,10 @@ export async function askMobileHarnessSession(
         }
         if (!lookup.usedBroker) return mobileAskSessionRefusal("broker_unavailable");
         if (lookup.state !== "done") {
-          if (lookup.state === "unknown") return mobileAskSessionRefusal("request_outcome_unknown");
-          return mobileAskSessionRefusal("attachment_unavailable", { requestProvenUnaccepted: true });
+          if (lookup.state === "failed") {
+            return mobileAskSessionRefusal("attachment_unavailable", { requestProvenUnaccepted: true });
+          }
+          return mobileAskSessionRefusal("request_outcome_unknown");
         }
         if (lookup.delivery.kind !== "delivery") {
           return mobileAskSessionRefusal("attachment_unavailable", { requestProvenUnaccepted: true });
@@ -240,6 +249,7 @@ export async function askMobileHarnessSession(
 
   // The broker reserves one durable command before typing or resuming.
   let result: ScoutAskResult;
+  inFlightSessionReplies.set(inFlightKey, (inFlightSessionReplies.get(inFlightKey) ?? 0) + 1);
   try {
     result = await deps.ask({
       senderId: deps.senderId,
@@ -257,6 +267,10 @@ export async function askMobileHarnessSession(
     const code = ["request_id_required", "session_input_unsupported", "request_outcome_unknown"]
       .find(candidate => detail.includes(candidate));
     return mobileAskSessionRefusal(code ?? "delivery_unconfirmed");
+  } finally {
+    const remaining = (inFlightSessionReplies.get(inFlightKey) ?? 1) - 1;
+    if (remaining <= 0) inFlightSessionReplies.delete(inFlightKey);
+    else inFlightSessionReplies.set(inFlightKey, remaining);
   }
 
   return sessionReplyResultFromAsk({ sessionId, harness }, result);

@@ -121,6 +121,59 @@ export class BrokerRequestReceipts {
     try { return await this.read(this.path(requesterId, requestId, operation), lease); }
     finally { lease.release(); }
   }
+  /**
+   * Authoritatively resolve or fence a request key without executing it.
+   * - If an operation for this key is currently in flight, returns `unknown` immediately.
+   * - If a durable receipt exists (`done`, `failed`, or unrecoverable `unknown`), returns it.
+   * - If `absent` or `retryable`, durably fences the key as `failed` so no delayed or
+   *   overlapping retry with the same key can subsequently execute.
+   */
+  async closeIfAbsent(
+    requesterId: string,
+    requestId: string,
+    operation: string,
+    failure: NonNullable<RequestReceipt["failure"]>,
+    reconcile?: () => Promise<unknown | null>,
+  ): Promise<RequestReceipt> {
+    if (!requesterId || !requestId.trim() || requestId.length > 256 || !operation.trim()) {
+      throw new Error("invalid requester/request id");
+    }
+    if (!failure.code.trim() || !failure.evidence.trim()) {
+      throw new TypeError("proven failures require a code and evidence");
+    }
+    const key = this.path(requesterId, requestId, operation);
+    const active = this.running.get(key);
+    if (active) {
+      return { requesterId, requestId, operation, fingerprint: active.fingerprint ?? "", state: "unknown" };
+    }
+    const lease = this.reserve(0);
+    const pending = Promise.resolve().then(async (): Promise<RequestReceipt> => {
+      const prior = await this.read(key, lease);
+      if (prior) {
+        if (prior.state === "done" || prior.state === "failed") return prior;
+        if (prior.state === "unknown") {
+          const recovered = await reconcile?.();
+          if (recovered !== undefined && recovered !== null) {
+            const done: RequestReceipt = { ...prior, state: "done", result: recovered };
+            await this.save(done, lease);
+            return done;
+          }
+          return prior;
+        }
+        const fenced: RequestReceipt = { ...prior, state: "failed", failure };
+        await this.save(fenced, lease);
+        return fenced;
+      }
+      const fingerprint = createHash("sha256")
+        .update(canonicalRequest({ closedUnaccepted: true, requesterId, requestId, operation, code: failure.code, evidence: failure.evidence }))
+        .digest("hex");
+      const fenced: RequestReceipt = { requesterId, requestId, operation, fingerprint, state: "failed", failure };
+      await this.save(fenced, lease);
+      return fenced;
+    }).finally(() => { this.running.delete(key); lease.release(); });
+    this.running.set(key, { promise: pending });
+    return pending;
+  }
   private ensureDirectory(record: Readonly<RequestReceipt>): Promise<void> {
     if (!this.directoryReady) {
       this.directoryReady = (async () => {

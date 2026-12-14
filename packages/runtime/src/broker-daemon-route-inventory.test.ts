@@ -378,6 +378,7 @@ const expectedRouteInventory = [
   "POST /v1/quarantine/:id/retry",
   "POST /v1/rendezvous/match",
   "POST /v1/repo-watch/warm",
+  "POST /v1/request-receipts/:id/close-unaccepted",
   "POST /v1/roles/:id/materialize",
   "POST /v1/roles/:id/memory",
   "POST /v1/roles/:id/publish",

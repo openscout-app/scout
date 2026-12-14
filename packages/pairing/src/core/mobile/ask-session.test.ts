@@ -199,19 +199,78 @@ describe("mobile.askSession", () => {
     }
   });
 
+  test("expired attachment retry requires positive harness evidence on resumed deliveries", async () => {
+    const expiredId = "att-44444444-4444-4444-8444-444444444444";
+    const { ask, calls } = fakeAsk({ usedBroker: true });
+    const storedBody = [
+      "check this",
+      "Attached files on this host:",
+      JSON.stringify({ name: "notes.txt", type: "text/plain", path: `/tmp/attachments/${expiredId}` }),
+    ].join("\n");
+
+    // Without harness metadata and with a non-flat agent id, neither claude nor codex may replay ok.
+    const unverifiedDelivery = {
+      kind: "delivery" as const,
+      accepted: true as const,
+      routeKind: "dm" as const,
+      conversation: { id: "dm.1" } as never,
+      message: { id: "msg.1", body: storedBody, metadata: { clientMessageId: "c-resumed" } } as never,
+      targetAgentId: "agent-1",
+      targetSessionId: SOURCE,
+      flight: { id: "flt.1" } as never,
+      receipt: { targetLabel: `session:${SOURCE}` } as never,
+    };
+    const unverifiedLookup = (async () => ({
+      usedBroker: true as const,
+      state: "done" as const,
+      delivery: unverifiedDelivery,
+      result: { usedBroker: true, conversationId: "dm.1", messageId: "msg.1", targetSessionId: SOURCE, flight: { id: "flt.1" } as never },
+    })) as NonNullable<Parameters<typeof askMobileHarnessSession>[1]["lookupReceipt"]>;
+
+    for (const harness of ["claude", "codex"] as const) {
+      const result = await askMobileHarnessSession(
+        { sessionId: SOURCE, harness, body: "check this", attachmentIds: [expiredId], clientMessageId: "c-resumed" },
+        { ask, lookupReceipt: unverifiedLookup, senderId: "operator" },
+      );
+      expect(result).toMatchObject({ ok: false, code: "request_outcome_unknown" });
+      if (!result.ok) expect(result.requestProvenUnaccepted).toBeUndefined();
+    }
+
+    // With explicit targetHarness metadata, only the matching harness replays ok.
+    const verifiedDelivery = {
+      ...unverifiedDelivery,
+      message: { id: "msg.1", body: storedBody, metadata: { clientMessageId: "c-resumed", targetHarness: "codex" } } as never,
+    };
+    const verifiedLookup = (async () => ({
+      usedBroker: true as const,
+      state: "done" as const,
+      delivery: verifiedDelivery,
+      result: { usedBroker: true, conversationId: "dm.1", messageId: "msg.1", targetSessionId: SOURCE, flight: { id: "flt.1" } as never },
+    })) as NonNullable<Parameters<typeof askMobileHarnessSession>[1]["lookupReceipt"]>;
+
+    expect(await askMobileHarnessSession(
+      { sessionId: SOURCE, harness: "codex", body: "check this", attachmentIds: [expiredId], clientMessageId: "c-resumed" },
+      { ask, lookupReceipt: verifiedLookup, senderId: "operator" },
+    )).toMatchObject({ ok: true, mode: "resumed", delivery: "resumed", sessionId: SOURCE, flightId: "flt.1" });
+
+    expect(await askMobileHarnessSession(
+      { sessionId: SOURCE, harness: "claude", body: "check this", attachmentIds: [expiredId], clientMessageId: "c-resumed" },
+      { ask, lookupReceipt: verifiedLookup, senderId: "operator" },
+    )).toMatchObject({ ok: false, code: "request_outcome_unknown" });
+    expect(calls).toHaveLength(0);
+  });
+
   test("expired attachment retry marks non-acceptance only when durable receipts prove it", async () => {
     const expiredId = "att-33333333-3333-4333-8333-333333333333";
     const { ask, calls } = fakeAsk({ usedBroker: true });
     const input = { sessionId: SOURCE, harness: "antigravity", body: "", attachmentIds: [expiredId], clientMessageId: "c-expired-2" };
 
-    for (const state of ["missing", "retryable", "failed"] as const) {
-      const result = await askMobileHarnessSession(input, {
-        ask,
-        lookupReceipt: (async () => ({ usedBroker: true as const, state })) as NonNullable<Parameters<typeof askMobileHarnessSession>[1]["lookupReceipt"]>,
-        senderId: "operator",
-      });
-      expect(result).toMatchObject({ ok: false, code: "attachment_unavailable", requestProvenUnaccepted: true });
-    }
+    const fenced = await askMobileHarnessSession(input, {
+      ask,
+      lookupReceipt: (async () => ({ usedBroker: true as const, state: "failed" as const })) as NonNullable<Parameters<typeof askMobileHarnessSession>[1]["lookupReceipt"]>,
+      senderId: "operator",
+    });
+    expect(fenced).toMatchObject({ ok: false, code: "attachment_unavailable", requestProvenUnaccepted: true });
 
     const rejected = await askMobileHarnessSession(input, {
       ask,
@@ -250,5 +309,36 @@ describe("mobile.askSession", () => {
     if (!failedLookup.ok) expect(failedLookup.requestProvenUnaccepted).toBeUndefined();
 
     expect(calls).toHaveLength(0);
+  });
+
+  test("overlapping expired-attachment retry while initial ask is in flight fails closed as unknown", async () => {
+    const upload = storePairingAttachmentBlob({ data: "aGk=", mediaType: "text/plain", fileName: "notes.txt" }, { port: 1 });
+    const path = join(resolveOpenScoutPairingHome(), "attachments", upload.id);
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    let lookupCalls = 0;
+    const ask = (async () => {
+      await gate;
+      return { usedBroker: true, conversationId: "dm.1", targetSessionId: SOURCE, flight: { id: "flt.1" } as never };
+    }) as typeof import("../broker/service.ts").askScoutQuestion;
+    const lookupReceipt = (async () => {
+      lookupCalls++;
+      return { usedBroker: true as const, state: "failed" as const };
+    }) as NonNullable<Parameters<typeof askMobileHarnessSession>[1]["lookupReceipt"]>;
+    try {
+      const input = { sessionId: SOURCE, harness: "antigravity", clientMessageId: "c-overlap", body: "", attachmentIds: [upload.id] };
+      const first = askMobileHarnessSession(input, { ask, lookupReceipt, senderId: "operator" });
+      rmSync(path, { force: true });
+      rmSync(path + ".json", { force: true });
+      const overlap = await askMobileHarnessSession(input, { ask, lookupReceipt, senderId: "operator" });
+      expect(overlap).toMatchObject({ ok: false, code: "request_outcome_unknown" });
+      if (!overlap.ok) expect(overlap.requestProvenUnaccepted).toBeUndefined();
+      expect(lookupCalls).toBe(0);
+      release();
+      expect(await first).toMatchObject({ ok: true, sessionId: SOURCE });
+    } finally {
+      rmSync(path, { force: true });
+      rmSync(path + ".json", { force: true });
+    }
   });
 });

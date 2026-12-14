@@ -82,5 +82,16 @@ describe("antigravity session records", () => {
     // Malformed JSON on disk fails closed as unreadable.
     writeFileSync(join(directory, `${sessionId}.json`), "{not-json");
     expect(await readAntigravitySessionWaitingState(sessionId, { directory, now })).toEqual({ state: "unreadable" });
+
+    // Missing, invalid, or nonpositive statusUpdatedAt on a waiting marker fails closed as unreadable (never expired).
+    for (const malformed of [
+      { sessionId, status: "waiting", toolCall: { name: "ask_question" } },
+      { sessionId, status: "waiting", statusUpdatedAt: 0 },
+      { sessionId, status: "waiting", statusUpdatedAt: -100 },
+      { sessionId, status: "waiting", statusUpdatedAt: "not-a-timestamp" },
+    ]) {
+      writeFileSync(join(directory, `${sessionId}.json`), JSON.stringify(malformed));
+      expect(await readAntigravitySessionWaitingState(sessionId, { directory, now })).toEqual({ state: "unreadable" });
+    }
   });
 });

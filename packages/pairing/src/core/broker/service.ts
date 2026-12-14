@@ -3483,6 +3483,9 @@ export async function askScoutQuestion(input: {
       messageMetadata: {
         source,
         ...clientMessageMetadata(input.clientMessageId),
+        ...(input.sessionDelivery && input.target?.kind === "session_id" && input.target.harness
+          ? { targetHarness: input.target.harness }
+          : {}),
         ...(input.messageMetadata ?? {}),
       },
       invocationMetadata: {
@@ -3521,7 +3524,7 @@ function scoutAskResultFromDelivery(
 
 export type ScoutDeliverReceiptLookup =
   | { usedBroker: false }
-  | { usedBroker: true; state: "missing" | "unknown" | "retryable" | "failed" }
+  | { usedBroker: true; state: "unknown" | "failed" }
   | { usedBroker: true; state: "done"; delivery: ScoutDeliverResponse; result: ScoutAskResult };
 
 export async function lookupScoutAskReceipt(input: {
@@ -3556,20 +3559,24 @@ export async function lookupScoutAskReceipt(input: {
     currentDirectory,
   );
   const requestId = scoutDeliveryRequestId(key);
-  const response = await brokerReadJson<{
+  const response = await brokerPostJson<{
     receipt?: { state?: unknown; result?: unknown } | null;
   }>(
     broker.baseUrl,
-    `/v1/request-receipts/${encodeURIComponent(requestId)}?requesterId=${encodeURIComponent(senderId)}&operation=deliver`,
+    `/v1/request-receipts/${encodeURIComponent(requestId)}/close-unaccepted`,
+    {
+      requesterId: senderId,
+      operation: "deliver",
+      code: "attachment_unavailable",
+      message: "An upload expired before this request was accepted.",
+      evidence: "attachment_expired_before_acceptance",
+    },
   );
-  if (!response || response.receipt === undefined) {
+  if (!response || !response.receipt) {
     throw new Error("delivery_unconfirmed: broker receipt response was malformed");
   }
   const receipt = response.receipt;
-  if (receipt === null) {
-    return { usedBroker: true, state: "missing" };
-  }
-  if (receipt.state === "unknown" || receipt.state === "retryable" || receipt.state === "failed") {
+  if (receipt.state === "unknown" || receipt.state === "failed") {
     return { usedBroker: true, state: receipt.state };
   }
   if (receipt.state === "done") {

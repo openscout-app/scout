@@ -1,4 +1,4 @@
-import { mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { mkdir, open, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
 import { resolveOpenScoutSupportPaths } from "./support-paths.js";
@@ -150,14 +150,30 @@ export async function readAntigravitySessionWaitingState(
   const recordPath = join(directory, `${normalizedId}.json`);
   let raw: string;
   try {
-    raw = await readFile(recordPath, "utf8");
+    const handle = await open(recordPath, "r");
+    try {
+      const stat = await handle.stat();
+      if (stat.size <= 0 || stat.size > MAX_RECORD_BYTES) {
+        return { state: "unreadable" };
+      }
+      const buffer = Buffer.allocUnsafe(MAX_RECORD_BYTES + 1);
+      let offset = 0;
+      while (offset < buffer.length) {
+        const { bytesRead } = await handle.read(buffer, offset, buffer.length - offset, offset);
+        if (bytesRead === 0) break;
+        offset += bytesRead;
+      }
+      if (offset === 0 || offset > MAX_RECORD_BYTES) {
+        return { state: "unreadable" };
+      }
+      raw = buffer.subarray(0, offset).toString("utf8");
+    } finally {
+      await handle.close();
+    }
   } catch (error) {
     if ((error as NodeJS.ErrnoException | null)?.code === "ENOENT") {
       return { state: "absent" };
     }
-    return { state: "unreadable" };
-  }
-  if (!raw || Buffer.byteLength(raw, "utf8") > MAX_RECORD_BYTES) {
     return { state: "unreadable" };
   }
   let parsed: unknown;
@@ -179,10 +195,10 @@ export async function readAntigravitySessionWaitingState(
     : null;
   if (!status) return { state: "unreadable" };
   if (status === "waiting") {
-    const statusUpdatedAt = typeof obj.statusUpdatedAt === "number" && Number.isFinite(obj.statusUpdatedAt)
-      ? obj.statusUpdatedAt
-      : 0;
-    if (statusUpdatedAt <= 0 || now - statusUpdatedAt > ANTIGRAVITY_WAITING_TTL_MS) {
+    if (typeof obj.statusUpdatedAt !== "number" || !Number.isFinite(obj.statusUpdatedAt) || obj.statusUpdatedAt <= 0) {
+      return { state: "unreadable" };
+    }
+    if (now - obj.statusUpdatedAt > ANTIGRAVITY_WAITING_TTL_MS) {
       return { state: "expired" };
     }
   }

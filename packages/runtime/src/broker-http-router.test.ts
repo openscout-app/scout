@@ -425,6 +425,42 @@ describe("createBrokerHttpRouter", () => {
     } finally { rmSync(directory, { recursive: true, force: true }); }
   });
 
+  test("POST /v1/request-receipts/:id/close-unaccepted fences absent keys, preserves done receipts, and refuses guests", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "broker-close-unaccepted-"));
+    try {
+      const harness = createHarness({ requestReceipts: new BrokerRequestReceipts(directory) });
+      const guest = await requestRouter(harness, "POST", "/v1/request-receipts/absent-key/close-unaccepted", {
+        transportContext: { guest: { keyId: "gk_1", principalId: "guest-1", label: "guest" } } as never,
+        body: { requesterId: "scoutbot", operation: "deliver" },
+      });
+      expect(guest.response.status).toBe(403);
+
+      const closed = await requestRouter(harness, "POST", "/v1/request-receipts/absent-key/close-unaccepted", {
+        body: { requesterId: "scoutbot", operation: "deliver", code: "attachment_unavailable", evidence: "expired" },
+      });
+      expect(closed.response.status).toBe(200);
+      expect(closed.body).toMatchObject({ receipt: { state: "failed", requesterId: "scoutbot" } });
+
+      // A delayed deliver with the fenced key is permanently rejected.
+      const late = await requestRouter(harness, "POST", "/v1/deliver", {
+        body: { requestId: "absent-key", caller: { actorId: "scoutbot", nodeId: "node-1" }, body: "late", intent: "consult" },
+      });
+      expect(late.response.status).toBe(400);
+      expect(harness.deliverCalls).toHaveLength(0);
+
+      // An already accepted key returns its done receipt untouched.
+      const first = await requestRouter(harness, "POST", "/v1/deliver", {
+        body: { requestId: "done-key", caller: { actorId: "scoutbot", nodeId: "node-1" }, body: "ok", intent: "consult" },
+      });
+      expect(first.response.status).toBe(202);
+      const preserved = await requestRouter(harness, "POST", "/v1/request-receipts/done-key/close-unaccepted", {
+        body: { requesterId: "scoutbot", operation: "deliver", code: "attachment_unavailable", evidence: "expired" },
+      });
+      expect(preserved.response.status).toBe(200);
+      expect(preserved.body).toMatchObject({ receipt: { state: "done", requesterId: "scoutbot", result: first.body } });
+    } finally { rmSync(directory, { recursive: true, force: true }); }
+  });
+
   test("question response route preserves version conflicts and rejects malformed identity", async () => {
     const calls: unknown[] = [];
     const harness = createHarness({ respondToChatQuestion: async (...args) => {
