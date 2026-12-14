@@ -5764,4 +5764,206 @@ describe("Wave 2c CLI & MCP Spine cutover", () => {
       }
     }
   });
+
+  test("R16-B1 regression: obsolete lower-generation preferredTarget is discarded once currentFloor advances", async () => {
+    isolateOpenScoutEnv();
+
+    for (const mode of ["primary", "shadow"] as const) {
+      for (const useStream of [true, false]) {
+        const prefix = mode === "primary" ? "/v1" : "/spine/v1";
+        const nodeId = `node_r16b1_${mode}_${useStream ? "sse" : "poll"}`;
+        let upgradedBeforeList = false;
+
+        const live = startLiveSpineServer({
+          nodeId,
+          mountMode: mode,
+          extraHandler: (_req, url) => {
+            if (
+              !upgradedBeforeList
+              && url.pathname === `${prefix}/flight`
+              && url.searchParams.get("invocationId") === "inv-task"
+            ) {
+              upgradedBeforeList = true;
+              // Advance both flight-old (stale gen-2 with later completedAt) and flight-local (gen-2 DONE2) before list!
+              live.kernel.writer.commitBatch([
+                {
+                  op: "flight.put",
+                  idem: `r16b1:${mode}:${useStream}:old_g2stale`,
+                  record: {
+                    id: "flight-old",
+                    invocationId: "inv-task",
+                    generation: 2,
+                    requesterId: "operator",
+                    targetActorId: "agent-old",
+                    targetAgentId: "agent-old",
+                    state: "completed",
+                    output: "STALE",
+                    completedAt: 1_710_000_999_999,
+                  },
+                },
+                {
+                  op: "flight.put",
+                  idem: `r16b1:${mode}:${useStream}:local_g2done`,
+                  record: {
+                    id: "flight-local",
+                    invocationId: "inv-task",
+                    generation: 2,
+                    requesterId: "operator",
+                    targetActorId: "agent-local",
+                    targetAgentId: "agent-local",
+                    state: "completed",
+                    output: "DONE2",
+                    completedAt: 1_710_000_000_300,
+                  },
+                },
+              ]);
+            }
+            return null;
+          },
+        });
+
+        live.kernel.writer.commit({
+          op: "flight.put",
+          idem: `r16b1:${mode}:${useStream}:local_g1sup`,
+          record: {
+            id: "flight-local",
+            invocationId: "inv-task",
+            generation: 1,
+            requesterId: "operator",
+            targetActorId: "agent-local",
+            targetAgentId: "agent-local",
+            state: "running",
+            startedAt: 1_710_000_000_100,
+            metadata: {
+              supersededByFlightId: "flight-old",
+            },
+          },
+        });
+
+        process.env.OPENSCOUT_SPINE_MODE = mode;
+        live.seenPaths.length = 0;
+
+        const updates: string[] = [];
+        const result = await waitForScoutFlight(live.baseUrl, "flight-local", {
+          useStream,
+          timeoutSeconds: 2,
+          pollIntervalMs: 20,
+          onUpdate: (f) => updates.push(`${f.id}:${f.output ?? ""}`),
+        });
+
+        expect(upgradedBeforeList).toBe(true);
+        expect(result.id).toBe("flight-local");
+        expect(result.state).toBe("completed");
+        expect(result.output).toBe("DONE2");
+        expect(updates.some((u) => u.includes("STALE"))).toBe(false);
+        expect(live.seenPaths.some((p) => p.includes("/v1/snapshot"))).toBe(false);
+      }
+    }
+  });
+
+  test("R16-B2 regression: SSE retargeting of an intermediate flight on the awaited supersession chain triggers reconciliation", async () => {
+    isolateOpenScoutEnv();
+
+    for (const mode of ["primary", "shadow"] as const) {
+      const nodeId = `node_r16b2_${mode}`;
+      const live = startLiveSpineServer({ nodeId, mountMode: mode });
+      live.kernel.writer.commitBatch([
+        {
+          op: "flight.put",
+          idem: `r16b2:${mode}:local`,
+          record: {
+            id: "flight-local",
+            invocationId: "inv-task",
+            generation: 1,
+            requesterId: "operator",
+            targetActorId: "agent-local",
+            targetAgentId: "agent-local",
+            state: "running",
+            startedAt: 1_710_000_000_100,
+            metadata: {
+              supersededByFlightId: "flight-mid",
+            },
+          },
+        },
+        {
+          op: "flight.put",
+          idem: `r16b2:${mode}:mid_missing`,
+          record: {
+            id: "flight-mid",
+            invocationId: "inv-task",
+            generation: 1,
+            requesterId: "operator",
+            targetActorId: "agent-mid",
+            targetAgentId: "agent-mid",
+            state: "running",
+            startedAt: 1_710_000_000_150,
+            metadata: {
+              supersededByFlightId: "flight-missing",
+            },
+          },
+        },
+        {
+          op: "flight.put",
+          idem: `r16b2:${mode}:new_done`,
+          record: {
+            id: "flight-new",
+            invocationId: "inv-task",
+            generation: 1,
+            requesterId: "operator",
+            targetActorId: "agent-new",
+            targetAgentId: "agent-new",
+            state: "completed",
+            output: "DONE1",
+            completedAt: 1_710_000_000_200,
+          },
+        },
+      ]);
+
+      process.env.OPENSCOUT_SPINE_MODE = mode;
+      live.seenPaths.length = 0;
+
+      const handoffs: string[] = [];
+      const timers: ReturnType<typeof setTimeout>[] = [];
+      const waitPromise = waitForScoutFlight(live.baseUrl, "flight-local", {
+        useStream: true,
+        timeoutSeconds: 2,
+        pollIntervalMs: 20,
+        onHandoff: (ev) => handoffs.push(`${ev.fromFlightId}->${ev.toFlightId}`),
+      });
+
+      // At 35ms: retarget intermediate flight-mid from flight-missing -> flight-new over SSE!
+      timers.push(setTimeout(() => {
+        live.kernel.writer.commit({
+          op: "flight.put",
+          idem: `r16b2:${mode}:mid_retarget`,
+          record: {
+            id: "flight-mid",
+            invocationId: "inv-task",
+            generation: 1,
+            requesterId: "operator",
+            targetActorId: "agent-mid",
+            targetAgentId: "agent-mid",
+            state: "running",
+            startedAt: 1_710_000_000_250,
+            metadata: {
+              supersededByFlightId: "flight-new",
+            },
+          },
+        });
+      }, 35));
+
+      let result;
+      try {
+        result = await waitPromise;
+      } finally {
+        for (const t of timers) clearTimeout(t);
+      }
+
+      expect(result.id).toBe("flight-new");
+      expect(result.state).toBe("completed");
+      expect(result.output).toBe("DONE1");
+      expect(handoffs).toEqual(["flight-local->flight-new"]);
+      expect(live.seenPaths.some((p) => p.includes("/v1/snapshot"))).toBe(false);
+    }
+  });
 });

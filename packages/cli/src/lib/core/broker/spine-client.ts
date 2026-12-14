@@ -1185,7 +1185,7 @@ export async function waitForSpineFlight(
   let hasObservedGeneration = false;
   let observedGenerationFloor = 0;
   const supersededAtGeneration = new Map<string, number>();
-  let awaitedReplacement: { flightId: string; generation: number } | null = null;
+  let awaitedReplacement: { flightId: string; generation: number; chainIds: Set<string> } | null = null;
   let hasTrackedFlight = false;
   let spineObserved = false;
   let handedOffFromFlightId: string | undefined;
@@ -1681,38 +1681,50 @@ export async function waitForSpineFlight(
       });
     }
 
-    const followChainTerminal = (startId: string): string => {
+    const followChain = (startId: string, initialId?: string | null): { terminalId: string; chainIds: Set<string> } => {
       let cursorId = startId.trim();
+      const chainIds = new Set<string>();
+      if (initialId?.trim()) {
+        chainIds.add(initialId.trim());
+      }
       const visited = new Set<string>();
       while (cursorId && !visited.has(cursorId)) {
         visited.add(cursorId);
+        chainIds.add(cursorId);
         const next = supersededTargets.get(cursorId);
         if (!next) {
-          return cursorId;
+          return { terminalId: cursorId, chainIds };
         }
         cursorId = next;
       }
-      return cursorId;
+      return { terminalId: cursorId, chainIds };
     };
 
-    // Authoritative list supersession mapping overrides any stale pre-list GET target!
+    // Authoritative list supersession mapping overrides any stale pre-list GET target,
+    // and obsolete lower-generation targets are discarded once currentFloor advances!
     const sourceId = preferredTarget?.sourceFlightId || currentFlightId;
-    const explicitTarget =
+    const rawExplicitTarget =
       (sourceId && supersededTargets.has(sourceId)
         ? { flightId: supersededTargets.get(sourceId)!, generation: currentFloor }
         : null)
       ?? preferredTarget
       ?? awaitedReplacement;
+    const explicitTarget =
+      rawExplicitTarget && rawExplicitTarget.generation >= currentFloor
+        ? rawExplicitTarget
+        : null;
 
     const preferredIds = new Set<string>();
-    let strictEqualGenTarget: { flightId: string; generation: number } | null = null;
+    let strictEqualGenTarget: { flightId: string; generation: number; chainIds: Set<string> } | null = null;
     if (explicitTarget) {
-      const resolvedTargetId = followChainTerminal(explicitTarget.flightId);
+      const { terminalId: resolvedTargetId, chainIds } = followChain(explicitTarget.flightId, sourceId);
       if (resolvedTargetId) {
         preferredIds.add(resolvedTargetId);
-      }
-      if (currentFloor <= explicitTarget.generation && resolvedTargetId) {
-        strictEqualGenTarget = { flightId: resolvedTargetId, generation: explicitTarget.generation };
+        strictEqualGenTarget = {
+          flightId: resolvedTargetId,
+          generation: explicitTarget.generation,
+          chainIds,
+        };
         awaitedReplacement = strictEqualGenTarget;
         sawSuperseded = true;
       }
@@ -1724,7 +1736,7 @@ export async function waitForSpineFlight(
       // Pure invocation-ID wait with no explicit flight-ID successor: soft-prefer
       // forward supersession chain endpoints on equal-generation ties.
       for (const targetId of supersededTargets.values()) {
-        const resolved = followChainTerminal(targetId);
+        const { terminalId: resolved } = followChain(targetId);
         if (resolved) preferredIds.add(resolved);
       }
     }
@@ -1786,11 +1798,15 @@ export async function waitForSpineFlight(
 
     if (replacementId !== null) {
       let targetForList: { sourceFlightId?: string; flightId: string; generation: number } | null = null;
-      if (!hasTrackedFlight || candidate.id === currentFlightId || candidateGeneration > trackedGeneration) {
+      const onAwaitedChain = Boolean(awaitedReplacement && awaitedReplacement.chainIds.has(candidate.id));
+      if (!hasTrackedFlight || candidate.id === currentFlightId || candidateGeneration > trackedGeneration || onAwaitedChain) {
         recordObservedGeneration(candidateGeneration);
         recordFlightSupersededAt(candidate.id, candidateGeneration);
         if (!awaitedReplacement || candidateGeneration >= awaitedReplacement.generation) {
-          awaitedReplacement = { flightId: replacementId, generation: candidateGeneration };
+          const nextChainIds = new Set<string>(awaitedReplacement?.chainIds);
+          nextChainIds.add(candidate.id);
+          nextChainIds.add(replacementId);
+          awaitedReplacement = { flightId: replacementId, generation: candidateGeneration, chainIds: nextChainIds };
         }
         targetForList = { sourceFlightId: candidate.id, flightId: replacementId, generation: candidateGeneration };
         if (candidate.id === currentFlightId) {
@@ -2139,8 +2155,13 @@ export async function waitForSpineFlight(
             );
           }
         } else if (trackedInvocationId && candidate.invocationId === trackedInvocationId) {
-          // Only accept a handoff to a different flight if generation is monotonic (never reverse to older gen!).
-          if (!canAdoptReplacementFlight(candidate, candidateGeneration)) {
+          const isAwaitedChainUpdate =
+            Boolean(awaitedReplacement)
+            && candidateGeneration >= observedGenerationFloor
+            && awaitedReplacement!.chainIds.has(candidate.id);
+          // Only accept a handoff to a different flight if generation is monotonic
+          // (or an intermediate flight on the awaited supersession chain was updated/retargeted).
+          if (!isAwaitedChainUpdate && !canAdoptReplacementFlight(candidate, candidateGeneration)) {
             continue;
           }
         } else {
