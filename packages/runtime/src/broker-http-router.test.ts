@@ -3875,8 +3875,10 @@ test("GET /v1/collaboration/events paginates 505 events across both cursors and 
     expect(new Set(ascIds).size).toBe(505);
     expect([...ascIds].reverse()).toEqual(descIds);
 
-    // 3. Fractional stored timestamps (e.g. at: 3.5) and orderByCreatedAt=1/0 paginate seamlessly over HTTP.
+    // 3. Fractional stored timestamps (including ±0.0000001 and canonical ±1e-7) and orderByCreatedAt=1/0 paginate seamlessly over HTTP.
     await journal.appendEntries([
+      { kind: "collaboration.event.record", event: { id: "frac-neg", recordId: "rec-frac", recordKind: "work_item", kind: "progressed", actorId: "agent-1", at: -0.0000001 } },
+      { kind: "collaboration.event.record", event: { id: "frac-tiny", recordId: "rec-frac", recordKind: "work_item", kind: "progressed", actorId: "agent-1", at: 0.0000001 } },
       { kind: "collaboration.event.record", event: { id: "frac-1", recordId: "rec-frac", recordKind: "work_item", kind: "progressed", actorId: "agent-1", at: 3.5 } },
       { kind: "collaboration.event.record", event: { id: "frac-2", recordId: "rec-frac", recordKind: "work_item", kind: "progressed", actorId: "agent-1", at: 3.5 } },
       { kind: "collaboration.event.record", event: { id: "frac-3", recordId: "rec-frac", recordKind: "work_item", kind: "progressed", actorId: "agent-1", at: 4.25 } },
@@ -3886,7 +3888,25 @@ test("GET /v1/collaboration/events paginates 505 events across both cursors and 
     expect((fracAsc.body as Array<{ id: string }>).map((e) => e.id)).toEqual(["frac-2", "frac-3"]);
     const fracDesc = await requestRouter(harness, "GET", "/v1/collaboration/events?recordId=rec-frac&orderByCreatedAt=0&beforeCreatedAt=3.5&beforeId=frac-2");
     expect(fracDesc.response.status).toBe(200);
-    expect((fracDesc.body as Array<{ id: string }>).map((e) => e.id)).toEqual(["frac-1"]);
+    expect((fracDesc.body as Array<{ id: string }>).map((e) => e.id)).toEqual(["frac-1", "frac-tiny", "frac-neg"]);
+
+    for (const [qs, expectedIds] of [
+      ["recordId=rec-frac&orderByCreatedAt=1&afterCreatedAt=-1e-7&afterId=frac-neg", ["frac-tiny", "frac-1", "frac-2", "frac-3"]],
+      ["recordId=rec-frac&orderByCreatedAt=1&afterCreatedAt=-0.0000001&afterId=frac-neg", ["frac-tiny", "frac-1", "frac-2", "frac-3"]],
+      ["recordId=rec-frac&orderByCreatedAt=1&afterCreatedAt=1e-7&afterId=frac-tiny", ["frac-1", "frac-2", "frac-3"]],
+      ["recordId=rec-frac&orderByCreatedAt=1&afterCreatedAt=0.0000001&afterId=frac-tiny", ["frac-1", "frac-2", "frac-3"]],
+      ["recordId=rec-frac&beforeCreatedAt=1e-7&beforeId=frac-tiny", ["frac-neg"]],
+      ["recordId=rec-frac&beforeCreatedAt=0.0000001&beforeId=frac-tiny", ["frac-neg"]],
+      ["recordId=rec-frac&beforeCreatedAt=-1e-7&beforeId=frac-neg", []],
+      ["recordId=rec-frac&beforeCreatedAt=-0.0000001&beforeId=frac-neg", []],
+    ] as const) {
+      const res = await requestRouter(harness, "GET", `/v1/collaboration/events?${qs}`);
+      expect({ qs, status: res.response.status, ids: (res.body as Array<{ id: string }>).map((e) => e.id) }).toEqual({
+        qs,
+        status: 200,
+        ids: [...expectedIds],
+      });
+    }
 
     // 4. Invalid cursor combinations and malformed numeric/boolean literals fail closed with HTTP 400.
     for (const badQuery of [
@@ -3896,6 +3916,9 @@ test("GET /v1/collaboration/events paginates 505 events across both cursors and 
       "beforeCreatedAt=abc&beforeId=evt-0001",
       "beforeCreatedAt=0x10&beforeId=evt-0001",
       "beforeCreatedAt=1e2&beforeId=evt-0001",
+      "beforeCreatedAt=1e-2&beforeId=evt-0001",
+      "beforeCreatedAt=1e21&beforeId=evt-0001",
+      "beforeCreatedAt=1e%2B21&beforeId=evt-0001",
       "beforeCreatedAt=%2B1&beforeId=evt-0001",
       "beforeCreatedAt=01&beforeId=evt-0001",
       "beforeCreatedAt=1.00000000000000001&beforeId=evt-0001",
@@ -3913,6 +3936,7 @@ test("GET /v1/collaboration/events paginates 505 events across both cursors and 
       "orderByCreatedAt=true&afterCreatedAt=&afterId=evt-0001",
       "orderByCreatedAt=true&afterCreatedAt=0x10&afterId=evt-0001",
       "orderByCreatedAt=true&afterCreatedAt=1e2&afterId=evt-0001",
+      "orderByCreatedAt=true&afterCreatedAt=1e21&afterId=evt-0001",
       "orderByCreatedAt=true&afterCreatedAt=1.00000000000000001&afterId=evt-0001",
       "orderByCreatedAt=true&afterCreatedAt=9007199254740993&afterId=evt-0001",
       "orderByCreatedAt=true&afterCreatedAt=100&afterId=%20",

@@ -3430,7 +3430,7 @@ test("collaboration event keyset pagination in SQLite enumerates 505 events with
     expect(() => store.listCollaborationEvents({ beforeCreatedAt: Infinity, beforeId: "evt-0001" })).toThrow();
     expect(() => store.listCollaborationEvents({ afterCreatedAt: 100, afterId: "evt-0001" })).toThrow();
 
-    // Fractional stored timestamps (e.g. at: 3.5) paginate cleanly in SQLite.
+    // Fractional stored timestamps (including ±1e-7) paginate cleanly in SQLite.
     store.recordCollaborationRecord({
       id: "rec-frac",
       kind: "work_item",
@@ -3441,10 +3441,14 @@ test("collaboration event keyset pagination in SQLite enumerates 505 events with
       createdAt: 1,
       updatedAt: 1,
     });
+    store.recordCollaborationEvent({ id: "frac-neg", recordId: "rec-frac", recordKind: "work_item", kind: "progressed", actorId: "agent-1", at: -0.0000001 });
+    store.recordCollaborationEvent({ id: "frac-tiny", recordId: "rec-frac", recordKind: "work_item", kind: "progressed", actorId: "agent-1", at: 0.0000001 });
     store.recordCollaborationEvent({ id: "frac-1", recordId: "rec-frac", recordKind: "work_item", kind: "progressed", actorId: "agent-1", at: 3.5 });
     store.recordCollaborationEvent({ id: "frac-2", recordId: "rec-frac", recordKind: "work_item", kind: "progressed", actorId: "agent-1", at: 3.5 });
     store.recordCollaborationEvent({ id: "frac-3", recordId: "rec-frac", recordKind: "work_item", kind: "progressed", actorId: "agent-1", at: 4.25 });
-    expect(store.listCollaborationEvents({ recordId: "rec-frac", beforeCreatedAt: 3.5, beforeId: "frac-2" }).map((e) => e.id)).toEqual(["frac-1"]);
+    expect(store.listCollaborationEvents({ recordId: "rec-frac", beforeCreatedAt: 3.5, beforeId: "frac-2" }).map((e) => e.id)).toEqual(["frac-1", "frac-tiny", "frac-neg"]);
+    expect(store.listCollaborationEvents({ recordId: "rec-frac", beforeCreatedAt: 1e-7, beforeId: "frac-tiny" }).map((e) => e.id)).toEqual(["frac-neg"]);
+    expect(store.listCollaborationEvents({ recordId: "rec-frac", orderByCreatedAt: true, afterCreatedAt: -1e-7, afterId: "frac-neg" }).map((e) => e.id)).toEqual(["frac-tiny", "frac-1", "frac-2", "frac-3"]);
     expect(store.listCollaborationEvents({ recordId: "rec-frac", orderByCreatedAt: true, afterCreatedAt: 3.5, afterId: "frac-1" }).map((e) => e.id)).toEqual(["frac-2", "frac-3"]);
 
     // Duplicate event.id replaces prior row (matching journal parity on limit=1 unfiltered + filtered reads).

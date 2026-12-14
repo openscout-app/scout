@@ -194,7 +194,8 @@ export type ScoutBrokerCollaborationEventQuery = {
   limit?: number;
 };
 
-const STRICT_CURSOR_DECIMAL_PATTERN = /^-?(?:0|[1-9]\d*)(?:\.\d+)?$/;
+const STRICT_CURSOR_NUMBER_PATTERN = /^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:e[+-]\d+)?$/;
+const STRICT_CURSOR_DECIMAL_PATTERN = /^-?(?:0|[1-9]\d*)\.\d+$/;
 
 function normalizeDecimalLiteral(raw: string): string {
   const negative = raw.startsWith("-");
@@ -211,16 +212,39 @@ function normalizeDecimalLiteral(raw: string): string {
   return negative ? `-${intPart}.${fracPart}` : `${intPart}.${fracPart}`;
 }
 
+function expandCanonicalJsNumberString(canonical: string): string {
+  const match = canonical.match(/^(-?)(\d+)(?:\.(\d+))?e([+-]\d+)$/);
+  if (!match) return canonical;
+  const [, sign, intPart, fracPart = "", expStr] = match;
+  const exp = Number(expStr);
+  const digits = `${intPart}${fracPart}`;
+  const decimalPos = intPart!.length + exp;
+  if (decimalPos <= 0) {
+    return `${sign}0.${"0".repeat(-decimalPos)}${digits}`;
+  }
+  if (decimalPos >= digits.length) {
+    return `${sign}${digits}${"0".repeat(decimalPos - digits.length)}`;
+  }
+  return `${sign}${digits.slice(0, decimalPos)}.${digits.slice(decimalPos)}`;
+}
+
 function parseStrictCursorTimestamp(raw: string | null): number | undefined {
   if (raw === null) return undefined;
-  if (!STRICT_CURSOR_DECIMAL_PATTERN.test(raw)) return Number.NaN;
+  if (!STRICT_CURSOR_NUMBER_PATTERN.test(raw)) return Number.NaN;
   const parsed = Number(raw);
-  if (!Number.isFinite(parsed)) return Number.NaN;
-  if (!raw.includes(".")) {
-    return Number.isSafeInteger(parsed) ? (parsed === 0 ? 0 : parsed) : Number.NaN;
+  if (!Number.isFinite(parsed) || Math.abs(parsed) > Number.MAX_SAFE_INTEGER) return Number.NaN;
+  const normalizedZero = parsed === 0 ? 0 : parsed;
+  const canonical = String(normalizedZero);
+  if (canonical === raw) {
+    return normalizedZero;
   }
-  const normalized = normalizeDecimalLiteral(raw);
-  return String(parsed) === normalized ? (parsed === 0 ? 0 : parsed) : Number.NaN;
+  if (STRICT_CURSOR_DECIMAL_PATTERN.test(raw)) {
+    const normalized = normalizeDecimalLiteral(raw);
+    if (expandCanonicalJsNumberString(canonical) === normalized) {
+      return normalizedZero;
+    }
+  }
+  return Number.NaN;
 }
 
 function parseStrictOrderByCreatedAt(raw: string | null): boolean {

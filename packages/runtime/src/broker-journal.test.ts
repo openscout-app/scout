@@ -1682,13 +1682,17 @@ test("collaboration event keyset pagination enumerates 505 events with tie-break
   expect(() => journal.listCollaborationEvents({ beforeCreatedAt: 9007199254740992, beforeId: "evt-0001" })).toThrow();
   expect(() => journal.listCollaborationEvents({ beforeCreatedAt: Infinity, beforeId: "evt-0001" })).toThrow();
 
-  // Fractional stored timestamps (e.g. at: 3.5) paginate cleanly in both directions.
+  // Fractional stored timestamps (including scientific-stringified small floats ±1e-7) paginate cleanly in both directions.
   await journal.appendEntries([
+    { kind: "collaboration.event.record", event: { id: "frac-neg", recordId: "rec-frac", recordKind: "work_item", kind: "progressed", actorId: "agent-1", at: -0.0000001 } },
+    { kind: "collaboration.event.record", event: { id: "frac-tiny", recordId: "rec-frac", recordKind: "work_item", kind: "progressed", actorId: "agent-1", at: 0.0000001 } },
     { kind: "collaboration.event.record", event: { id: "frac-1", recordId: "rec-frac", recordKind: "work_item", kind: "progressed", actorId: "agent-1", at: 3.5 } },
     { kind: "collaboration.event.record", event: { id: "frac-2", recordId: "rec-frac", recordKind: "work_item", kind: "progressed", actorId: "agent-1", at: 3.5 } },
     { kind: "collaboration.event.record", event: { id: "frac-3", recordId: "rec-frac", recordKind: "work_item", kind: "progressed", actorId: "agent-1", at: 4.25 } },
   ]);
-  expect(journal.listCollaborationEvents({ recordId: "rec-frac", beforeCreatedAt: 3.5, beforeId: "frac-2" }).map((e) => e.id)).toEqual(["frac-1"]);
+  expect(journal.listCollaborationEvents({ recordId: "rec-frac", beforeCreatedAt: 3.5, beforeId: "frac-2" }).map((e) => e.id)).toEqual(["frac-1", "frac-tiny", "frac-neg"]);
+  expect(journal.listCollaborationEvents({ recordId: "rec-frac", beforeCreatedAt: 1e-7, beforeId: "frac-tiny" }).map((e) => e.id)).toEqual(["frac-neg"]);
+  expect(journal.listCollaborationEvents({ recordId: "rec-frac", orderByCreatedAt: true, afterCreatedAt: -1e-7, afterId: "frac-neg" }).map((e) => e.id)).toEqual(["frac-tiny", "frac-1", "frac-2", "frac-3"]);
   expect(journal.listCollaborationEvents({ recordId: "rec-frac", orderByCreatedAt: true, afterCreatedAt: 3.5, afterId: "frac-1" }).map((e) => e.id)).toEqual(["frac-2", "frac-3"]);
 
   // Duplicate event.id upserts in place (matching SQLite PRIMARY KEY(id) INSERT OR REPLACE semantics).

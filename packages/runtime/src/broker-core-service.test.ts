@@ -970,7 +970,10 @@ test("collaboration event queries validate both before and after keyset cursors"
   }
   expect(await service.readCollaborationEvents!({ beforeCreatedAt: 10, beforeId: "e1" })).toEqual([]);
   expect(await service.readCollaborationEvents!({ beforeCreatedAt: 3.5, beforeId: "e1" })).toEqual([]);
+  expect(await service.readCollaborationEvents!({ beforeCreatedAt: 1e-7, beforeId: "e1" })).toEqual([]);
+  expect(await service.readCollaborationEvents!({ beforeCreatedAt: -1e-7, beforeId: "e1" })).toEqual([]);
   expect(await service.readCollaborationEvents!({ afterCreatedAt: 3.5, afterId: "e1", orderByCreatedAt: true })).toEqual([]);
+  expect(await service.readCollaborationEvents!({ afterCreatedAt: -1e-7, afterId: "e1", orderByCreatedAt: true })).toEqual([]);
 
   // Active broker service URL shortcut (broker-api.ts) enforces identical strict parsing.
   const baseUrl = "http://127.0.0.1:43999";
@@ -979,6 +982,9 @@ test("collaboration event queries validate both before and after keyset cursors"
     for (const badQs of [
       "beforeCreatedAt=0x10&beforeId=e1",
       "beforeCreatedAt=1e2&beforeId=e1",
+      "beforeCreatedAt=1e-2&beforeId=e1",
+      "beforeCreatedAt=1e21&beforeId=e1",
+      "beforeCreatedAt=1e%2B21&beforeId=e1",
       "beforeCreatedAt=1.00000000000000001&beforeId=e1",
       "beforeCreatedAt=9007199254740993&beforeId=e1",
       "orderByCreatedAt=bad",
@@ -989,12 +995,22 @@ test("collaboration event queries validate both before and after keyset cursors"
         maybeReadJsonFromActiveScoutBrokerService(baseUrl, `/v1/collaboration/events?${badQs}`),
       ).rejects.toThrow();
     }
-    expect(
-      await maybeReadJsonFromActiveScoutBrokerService(baseUrl, "/v1/collaboration/events?orderByCreatedAt=1&afterCreatedAt=3.5&afterId=e1"),
-    ).toEqual({ handled: true, value: [] });
-    expect(
-      await maybeReadJsonFromActiveScoutBrokerService(baseUrl, "/v1/collaboration/events?orderByCreatedAt=0&beforeCreatedAt=3.5&beforeId=e1"),
-    ).toEqual({ handled: true, value: [] });
+    for (const goodQs of [
+      "orderByCreatedAt=1&afterCreatedAt=3.5&afterId=e1",
+      "orderByCreatedAt=1&afterCreatedAt=1e-7&afterId=e1",
+      "orderByCreatedAt=1&afterCreatedAt=-1e-7&afterId=e1",
+      "orderByCreatedAt=1&afterCreatedAt=0.0000001&afterId=e1",
+      "orderByCreatedAt=1&afterCreatedAt=-0.0000001&afterId=e1",
+      "orderByCreatedAt=0&beforeCreatedAt=3.5&beforeId=e1",
+      "orderByCreatedAt=0&beforeCreatedAt=1e-7&beforeId=e1",
+      "orderByCreatedAt=0&beforeCreatedAt=-1e-7&beforeId=e1",
+      "orderByCreatedAt=0&beforeCreatedAt=0.0000001&beforeId=e1",
+      "orderByCreatedAt=0&beforeCreatedAt=-0.0000001&beforeId=e1",
+    ]) {
+      expect(
+        await maybeReadJsonFromActiveScoutBrokerService(baseUrl, `/v1/collaboration/events?${goodQs}`),
+      ).toEqual({ handled: true, value: [] });
+    }
   } finally {
     unregisterActiveScoutBrokerService(baseUrl);
   }
