@@ -48,10 +48,21 @@ import {
 import type { ActivityItem, SQLiteControlPlaneStore } from "./sqlite-store.js";
 
 const ACTIVE_FLIGHT_STATES = ["queued", "waking", "running", "waiting"] as const;
+const ACTIVE_WORK_ITEM_STATES = ["open", "working", "waiting", "review"] as const;
+const ACTIVE_QUESTION_STATES = ["open", "answered"] as const;
 const PENDING_DELIVERY_STATUSES = ["pending", "accepted", "deferred", "leased", "peer_acked"] as const;
 const MAX_HYDRATED_CONVERSATIONS = 2_000;
 const MAX_HYDRATED_RECENT_FLIGHTS = 200;
 const MAX_HYDRATED_RECENT_INVOCATIONS = 200;
+const COLLABORATION_HYDRATION_PAGE_SIZE = 500;
+const MAX_HYDRATED_RECENT_COLLABORATION_RECORDS = 500;
+
+export type SpineBrokerDurableCounts = {
+  conversations: number;
+  messages: number;
+  flights: number;
+  collaborationRecords: number;
+};
 
 function isRecordObject(value: unknown): value is Record<string, unknown> {
   return Boolean(value && typeof value === "object" && !Array.isArray(value));
@@ -219,7 +230,8 @@ export class SpineBrokerStore {
   /**
    * Hydrate only the small live working set needed for fast in-process routing
    * (nodes, actors/agents, endpoints, bindings, recent conversations + their read cursors,
-   * active/recent flights & invocations) with ZERO historical messages in RAM.
+   * active/recent flights & invocations, and active/recent collaboration records) with
+   * ZERO historical messages in RAM.
    */
   hydrateWorkingSnapshot(): RuntimeRegistrySnapshot {
     const snapshot = createRuntimeRegistrySnapshot();
@@ -286,7 +298,80 @@ export class SpineBrokerStore {
       }
     }
 
+    if (this.options.aux) {
+      const aux = this.options.aux;
+      const hydrateCollaborationState = (kind: CollaborationRecord["kind"], state: string): void => {
+        let afterUpdatedAt: number | undefined;
+        let afterId: string | undefined;
+        while (true) {
+          const page = aux.listCollaborationRecords({
+            kind,
+            state,
+            orderByUpdatedAt: true,
+            ...(afterUpdatedAt !== undefined && afterId !== undefined ? { afterUpdatedAt, afterId } : {}),
+            limit: COLLABORATION_HYDRATION_PAGE_SIZE,
+          });
+          if (page.length === 0) break;
+          for (const record of page) {
+            if (record.id) snapshot.collaborationRecords[record.id] = record;
+          }
+          if (page.length < COLLABORATION_HYDRATION_PAGE_SIZE) break;
+          const last = page[page.length - 1]!;
+          if (!Number.isSafeInteger(last.updatedAt) || !last.id) break;
+          afterUpdatedAt = last.updatedAt;
+          afterId = last.id;
+        }
+      };
+
+      for (const state of ACTIVE_WORK_ITEM_STATES) {
+        hydrateCollaborationState("work_item", state);
+      }
+      for (const state of ACTIVE_QUESTION_STATES) {
+        hydrateCollaborationState("question", state);
+      }
+      for (const record of aux.listCollaborationRecords({ limit: MAX_HYDRATED_RECENT_COLLABORATION_RECORDS })) {
+        if (record.id && !snapshot.collaborationRecords[record.id]) {
+          snapshot.collaborationRecords[record.id] = record;
+        }
+      }
+
+      const pendingParentIds = new Set<string>();
+      for (const record of Object.values(snapshot.collaborationRecords)) {
+        if (record.parentId && !snapshot.collaborationRecords[record.parentId]) {
+          pendingParentIds.add(record.parentId);
+        }
+      }
+      while (pendingParentIds.size > 0) {
+        const nextBatch = [...pendingParentIds];
+        pendingParentIds.clear();
+        for (const parentId of nextBatch) {
+          if (snapshot.collaborationRecords[parentId]) continue;
+          const parent = aux.getCollaborationRecord(parentId);
+          if (!parent?.id) continue;
+          snapshot.collaborationRecords[parent.id] = parent;
+          if (parent.parentId && !snapshot.collaborationRecords[parent.parentId]) {
+            pendingParentIds.add(parent.parentId);
+          }
+        }
+      }
+    }
+
     return snapshot;
+  }
+
+  /**
+   * Fast durable record counts across Spine and aux SQLite for `/health`,
+   * avoiding historical message hydration into RAM.
+   */
+  readDurableCounts(): SpineBrokerDurableCounts {
+    const spineCounts = this.options.kernel.reader.countCoreCollections();
+    const collaborationRecords = this.options.aux?.countCollaborationRecords() ?? 0;
+    return {
+      conversations: spineCounts.conversations,
+      messages: spineCounts.messages,
+      flights: spineCounts.flights,
+      collaborationRecords,
+    };
   }
 
   readonly runWrite = <T>(work: () => Promise<T>): Promise<T> => {

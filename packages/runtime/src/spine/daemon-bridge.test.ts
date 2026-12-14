@@ -421,12 +421,13 @@ describe("Spine daemon bridge (unconditional primary + one-shot migration)", () 
       // Zero legacy broker-journal.jsonl file created on disk.
       expect(existsSync(join(dir, "broker-journal.jsonl"))).toBe(false);
 
-      // Working snapshot omits historical messages from RAM while keeping nodes/actors/conversations.
+      // Working snapshot omits historical messages from RAM while keeping nodes/actors/conversations/collaborationRecords.
       const working = store.hydrateWorkingSnapshot();
       expect(Object.keys(working.nodes)).toEqual(["node_store"]);
       expect(Object.keys(working.actors)).toEqual(["operator"]);
       expect(Object.keys(working.conversations)).toEqual(["conv_direct"]);
       expect(Object.keys(working.messages)).toEqual([]);
+      expect(working.collaborationRecords["rec_direct_1"]?.title).toBe("Ready?");
 
       // Direct Spine reads return messages and bounded activity items cleanly.
       expect([...store.readMessages(["msg_direct_1"]).keys()]).toEqual(["msg_direct_1"]);

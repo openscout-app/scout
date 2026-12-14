@@ -4639,6 +4639,14 @@ export class SQLiteControlPlaneStore {
     return rows.map(buildCollaborationRecord);
   }
 
+  countCollaborationRecords(): number {
+    const row = queryGet<{ count: number }>(
+      this.readDb,
+      "SELECT COUNT(*) AS count FROM collaboration_records",
+    );
+    return row?.count ?? 0;
+  }
+
   listCollaborationEvents(options: {
     limit?: number;
     recordId?: string;

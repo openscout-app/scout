@@ -1,0 +1,552 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+import type { CollaborationRecord, QuestionRecord, WorkItemRecord } from "@openscout/protocol";
+
+import { createInMemoryControlRuntime } from "./broker.js";
+import { createBrokerCoreService } from "./broker-core-service.js";
+import { createSpineDaemonBridge, type SpineDaemonBridge } from "./spine/daemon-bridge.js";
+import { SpineBrokerStore } from "./spine-broker-store.js";
+import { SQLiteControlPlaneStore } from "./sqlite-store.js";
+
+const tempDirs: string[] = [];
+const openBridges: SpineDaemonBridge[] = [];
+
+function makeTempDir(prefix: string): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(() => {
+  while (openBridges.length > 0) {
+    try { openBridges.pop()!.close(); } catch {}
+  }
+  while (tempDirs.length > 0) {
+    rmSync(tempDirs.pop()!, { recursive: true, force: true });
+  }
+});
+
+function makeWorkItem(overrides: Partial<WorkItemRecord> & { id: string }): WorkItemRecord {
+  const { id, ...rest } = overrides;
+  const state = rest.state ?? "open";
+  const terminal = state === "done" || state === "cancelled";
+  return {
+    id,
+    kind: "work_item",
+    title: `Work ${id}`,
+    state,
+    acceptanceState: "none",
+    createdById: "operator",
+    requestedById: "operator",
+    ...(terminal ? {} : { ownerId: "agent_1", nextMoveOwnerId: "agent_1" }),
+    createdAt: 1_000,
+    updatedAt: 1_000,
+    ...rest,
+  };
+}
+
+function makeQuestion(overrides: Partial<QuestionRecord> & { id: string }): QuestionRecord {
+  const { id, ...rest } = overrides;
+  return {
+    id,
+    kind: "question",
+    title: `Question ${id}`,
+    state: "open",
+    acceptanceState: "none",
+    createdById: "operator",
+    askedById: "operator",
+    askedOfId: "agent_1",
+    nextMoveOwnerId: "agent_1",
+    createdAt: 1_000,
+    updatedAt: 1_000,
+    ...rest,
+  };
+}
+
+describe("SpineBrokerStore restart hydration and durable health counts", () => {
+  test("hydrates collaboration records across restart, keeps historical messages out of RAM, and reports exact durable counts on /health", async () => {
+    const dir = makeTempDir("scout-spine-hydration-");
+    const auxPath = join(dir, "control-plane.sqlite");
+
+    // Boot 1: persist conversations, messages, invocations, flights, and open + closed collaboration records.
+    {
+      const aux1 = new SQLiteControlPlaneStore(auxPath, { auxOnly: true });
+      const bridge1 = await createSpineDaemonBridge({
+        controlHome: dir,
+        nodeId: "node_restart",
+        auxStore: aux1,
+        endpointGcIntervalMs: 0,
+      });
+      try {
+        const store1 = new SpineBrokerStore({ kernel: bridge1.kernel, aux: aux1 });
+
+        const openWork = makeWorkItem({
+          id: "work_open",
+          state: "working",
+          ownerId: "agent_1",
+          nextMoveOwnerId: "agent_1",
+          conversationId: "conv_1",
+          createdAt: 1_100,
+          updatedAt: 1_200,
+        });
+        const openQuestion = makeQuestion({
+          id: "q_open",
+          state: "open",
+          conversationId: "conv_1",
+          createdAt: 1_150,
+          updatedAt: 1_250,
+        });
+        const answeredQuestion = makeQuestion({
+          id: "q_answered",
+          state: "answered",
+          answer: "Use Spine counts",
+          answeredAt: 1_260,
+          conversationId: "conv_1",
+          createdAt: 1_160,
+          updatedAt: 1_260,
+        });
+        const closedWork = makeWorkItem({
+          id: "work_done",
+          state: "done",
+          acceptanceState: "accepted",
+          completedAt: 1_300,
+          conversationId: "conv_2",
+          createdAt: 1_050,
+          updatedAt: 1_300,
+        });
+
+        await store1.commitEntries(
+          [
+            {
+              kind: "node.upsert",
+              node: { id: "node_restart", meshId: "mesh_1", name: "Restart Node", advertiseScope: "local" },
+            },
+            {
+              kind: "actor.upsert",
+              actor: { id: "operator", kind: "person", displayName: "Operator", handle: "operator", createdAt: 1_000 },
+            },
+            {
+              kind: "agent.upsert",
+              agent: {
+                id: "agent_1",
+                kind: "agent",
+                displayName: "Agent One",
+                handle: "agent_1",
+                agentClass: "general",
+                capabilities: ["chat"],
+                wakePolicy: "on_demand",
+                homeNodeId: "node_restart",
+                authorityNodeId: "node_restart",
+                advertiseScope: "local",
+                createdAt: 1_000,
+              },
+            },
+            {
+              kind: "conversation.upsert",
+              conversation: {
+                id: "conv_1",
+                kind: "direct",
+                title: "Direct 1",
+                visibility: "private",
+                shareMode: "local",
+                authorityNodeId: "node_restart",
+                participantIds: ["operator", "agent_1"],
+                createdAt: 1_000,
+              },
+            },
+            {
+              kind: "conversation.upsert",
+              conversation: {
+                id: "conv_2",
+                kind: "direct",
+                title: "Direct 2",
+                visibility: "private",
+                shareMode: "local",
+                authorityNodeId: "node_restart",
+                participantIds: ["operator", "agent_1"],
+                createdAt: 1_001,
+              },
+            },
+            {
+              kind: "message.record",
+              message: {
+                id: "msg_1",
+                conversationId: "conv_1",
+                actorId: "operator",
+                originNodeId: "node_restart",
+                class: "agent",
+                body: "First durable message",
+                visibility: "private",
+                policy: "durable",
+                createdAt: 1_010,
+              },
+            },
+            {
+              kind: "message.record",
+              message: {
+                id: "msg_2",
+                conversationId: "conv_1",
+                actorId: "agent_1",
+                originNodeId: "node_restart",
+                class: "agent",
+                body: "Second durable message",
+                visibility: "private",
+                policy: "durable",
+                createdAt: 1_020,
+              },
+            },
+            {
+              kind: "message.record",
+              message: {
+                id: "msg_3",
+                conversationId: "conv_2",
+                actorId: "operator",
+                originNodeId: "node_restart",
+                class: "agent",
+                body: "Third durable message",
+                visibility: "private",
+                policy: "durable",
+                createdAt: 1_030,
+              },
+            },
+            {
+              kind: "invocation.record",
+              invocation: {
+                id: "inv_1",
+                requesterId: "operator",
+                requesterNodeId: "node_restart",
+                targetAgentId: "agent_1",
+                targetNodeId: "node_restart",
+                action: "consult",
+                task: "Check restart",
+                conversationId: "conv_1",
+                messageId: "msg_1",
+                collaborationRecordId: "work_open",
+                ensureAwake: true,
+                stream: false,
+                createdAt: 1_040,
+              },
+            },
+            {
+              kind: "flight.record",
+              flight: {
+                id: "flt_1",
+                invocationId: "inv_1",
+                requesterId: "operator",
+                targetAgentId: "agent_1",
+                state: "completed",
+                summary: "Done",
+                startedAt: 1_045,
+                completedAt: 1_090,
+              },
+            },
+            {
+              kind: "flight.record",
+              flight: {
+                id: "flt_2",
+                invocationId: "inv_1",
+                requesterId: "operator",
+                targetAgentId: "agent_1",
+                state: "running",
+                summary: "Follow-up running",
+                startedAt: 1_100,
+              },
+            },
+            { kind: "collaboration.record", record: openWork },
+            { kind: "collaboration.record", record: openQuestion },
+            { kind: "collaboration.record", record: answeredQuestion },
+            { kind: "collaboration.record", record: closedWork },
+          ],
+          async () => {},
+        );
+      } finally {
+        bridge1.close();
+        aux1.close();
+      }
+    }
+
+    // Boot 2: fresh Spine + aux + SpineBrokerStore simulating a broker daemon restart.
+    const aux2 = new SQLiteControlPlaneStore(auxPath, { auxOnly: true });
+    const bridge2 = await createSpineDaemonBridge({
+      controlHome: dir,
+      nodeId: "node_restart",
+      auxStore: aux2,
+      endpointGcIntervalMs: 0,
+    });
+    openBridges.push(bridge2);
+
+    try {
+      const store2 = new SpineBrokerStore({ kernel: bridge2.kernel, aux: aux2 });
+      const working = store2.hydrateWorkingSnapshot();
+
+      // 1. Persisted collaboration records (open work item, open/answered questions, closed work item) are hydrated.
+      expect(Object.keys(working.collaborationRecords).sort()).toEqual([
+        "q_answered",
+        "q_open",
+        "work_done",
+        "work_open",
+      ]);
+      expect(working.collaborationRecords.work_open?.state).toBe("working");
+      expect(working.collaborationRecords.q_open?.state).toBe("open");
+      expect(working.collaborationRecords.q_answered?.state).toBe("answered");
+      expect(working.collaborationRecords.work_done?.state).toBe("done");
+
+      // 2. Historical messages are NOT loaded into RAM.
+      expect(Object.keys(working.messages)).toEqual([]);
+
+      // 3. Direct durable counts reflect the exact totals on disk.
+      expect(store2.readDurableCounts()).toEqual({
+        conversations: 2,
+        messages: 3,
+        flights: 2,
+        collaborationRecords: 4,
+      });
+
+      // 4. Wiring into runtime + brokerCoreService reports exact durable counts on /health while RAM messages stay empty.
+      const runtime2 = createInMemoryControlRuntime(working, { localNodeId: "node_restart" });
+      const service = createBrokerCoreService({
+        baseUrl: "http://127.0.0.1:43998",
+        nodeId: "node_restart",
+        meshId: "mesh_1",
+        localNode: working.nodes.node_restart!,
+        runtime: runtime2,
+        projection: store2,
+        journal: store2,
+        readDurableCounts: () => store2.readDurableCounts(),
+        threadEvents: {
+          replay: async () => [],
+          snapshot: async (conversationId) => ({
+            conversation: working.conversations[conversationId]!,
+            latestSeq: 0,
+            messages: [],
+            collaboration: [],
+            activeFlights: [],
+          }),
+          openWatch: async (req) => ({
+            watchId: `${req.watcherId}-w`,
+            conversationId: req.conversationId,
+            authorityNodeId: "node_restart",
+            acceptedAfterSeq: 0,
+            latestSeq: 0,
+            leaseExpiresAt: 9_999,
+            mode: "snapshot_then_stream",
+          }),
+          renewWatch: async (req) => ({ watchId: req.watchId, leaseExpiresAt: 9_999 }),
+          closeWatch: async () => {},
+        },
+        isReconciledStaleFlightActivityItem: () => false,
+        executeCommand: async () => ({ ok: true }),
+      });
+
+      const health = await service.readHealth();
+      expect(health.counts).toMatchObject({
+        conversations: 2,
+        messages: 3,
+        flights: 2,
+        collaborationRecords: 4,
+      });
+      expect(Object.keys(runtime2.peek().messages)).toEqual([]);
+
+      // 5. Post-restart collaboration event and live collaboration update work seamlessly on hydrated records.
+      await runtime2.appendCollaborationEvent({
+        id: "evt_post_restart",
+        recordId: "work_open",
+        recordKind: "work_item",
+        kind: "progressed",
+        actorId: "agent_1",
+        at: 2_000,
+        summary: "Resumed after restart",
+      });
+
+      const newWork = makeWorkItem({
+        id: "work_post_restart",
+        state: "open",
+        ownerId: "agent_1",
+        nextMoveOwnerId: "agent_1",
+        createdAt: 2_100,
+        updatedAt: 2_100,
+      });
+      await store2.commitEntries({ kind: "collaboration.record", record: newWork }, async () => {
+        await runtime2.upsertCollaboration(newWork);
+      });
+
+      expect(runtime2.peek().collaborationRecords.work_post_restart?.title).toBe("Work work_post_restart");
+      expect((await service.readHealth()).counts?.collaborationRecords).toBe(5);
+    } finally {
+      aux2.close();
+    }
+  });
+
+  test("paginates all open collaboration records beyond default SQLite page limit without truncating open work items or parent chains", async () => {
+    const dir = makeTempDir("scout-spine-collab-paging-");
+    const auxPath = join(dir, "control-plane.sqlite");
+
+    const openWorkCount = 240; // Exceeds SQLiteControlPlaneStore's default listCollaborationRecords limit (200).
+    const openQuestionCount = 20;
+    const closedWorkCount = 520; // Exceeds MAX_HYDRATED_RECENT_COLLABORATION_RECORDS (500) so older closed records are bounded.
+
+    {
+      const aux1 = new SQLiteControlPlaneStore(auxPath, { auxOnly: true });
+      const bridge1 = await createSpineDaemonBridge({
+        controlHome: dir,
+        nodeId: "node_page",
+        auxStore: aux1,
+        endpointGcIntervalMs: 0,
+      });
+      try {
+        const store1 = new SpineBrokerStore({ kernel: bridge1.kernel, aux: aux1 });
+        const entries: Array<{ kind: "collaboration.record"; record: CollaborationRecord }> = [];
+
+        // Create an old closed parent record that an open child points to.
+        entries.push({
+          kind: "collaboration.record",
+          record: makeWorkItem({
+            id: "work_closed_parent",
+            state: "done",
+            acceptanceState: "accepted",
+            completedAt: 100,
+            createdAt: 50,
+            updatedAt: 100,
+          }),
+        });
+
+        // Create older open work items (timestamps 1000..1239) including one referencing the old closed parent.
+        for (let i = 0; i < openWorkCount; i++) {
+          entries.push({
+            kind: "collaboration.record",
+            record: makeWorkItem({
+              id: `work_open_${String(i).padStart(3, "0")}`,
+              state: i % 2 === 0 ? "open" : "waiting",
+              ...(i === 0 ? { parentId: "work_closed_parent" } : {}),
+              ...(i % 2 === 1 ? { waitingOn: { kind: "actor", label: "operator" }, nextMoveOwnerId: "operator" } : {}),
+              createdAt: 1_000 + i,
+              updatedAt: 1_000 + i,
+            }),
+          });
+        }
+
+        // Create open questions.
+        for (let i = 0; i < openQuestionCount; i++) {
+          entries.push({
+            kind: "collaboration.record",
+            record: makeQuestion({
+              id: `q_open_${String(i).padStart(3, "0")}`,
+              state: i % 2 === 0 ? "open" : "answered",
+              ...(i % 2 === 1 ? { answer: "answered", answeredAt: 2_000 + i } : {}),
+              createdAt: 2_000 + i,
+              updatedAt: 2_000 + i,
+            }),
+          });
+        }
+
+        // Create 520 NEWER closed records (timestamps 10000..10519) so a naive "recent 500" query would push out every open record.
+        for (let i = 0; i < closedWorkCount; i++) {
+          entries.push({
+            kind: "collaboration.record",
+            record: makeWorkItem({
+              id: `work_closed_${String(i).padStart(3, "0")}`,
+              state: "done",
+              acceptanceState: "accepted",
+              completedAt: 10_000 + i,
+              createdAt: 10_000 + i,
+              updatedAt: 10_000 + i,
+            }),
+          });
+        }
+
+        await store1.commitEntries(entries, async () => {});
+      } finally {
+        bridge1.close();
+        aux1.close();
+      }
+    }
+
+    const aux2 = new SQLiteControlPlaneStore(auxPath, { auxOnly: true });
+    const bridge2 = await createSpineDaemonBridge({
+      controlHome: dir,
+      nodeId: "node_page",
+      auxStore: aux2,
+      endpointGcIntervalMs: 0,
+    });
+    openBridges.push(bridge2);
+
+    try {
+      const store2 = new SpineBrokerStore({ kernel: bridge2.kernel, aux: aux2 });
+      const working = store2.hydrateWorkingSnapshot();
+
+      // Every single open work item and open/answered question must be hydrated despite >500 newer closed records.
+      for (let i = 0; i < openWorkCount; i++) {
+        expect(working.collaborationRecords[`work_open_${String(i).padStart(3, "0")}`]).toBeDefined();
+      }
+      for (let i = 0; i < openQuestionCount; i++) {
+        expect(working.collaborationRecords[`q_open_${String(i).padStart(3, "0")}`]).toBeDefined();
+      }
+      // The old closed parent referenced by work_open_000 is also hydrated.
+      expect(working.collaborationRecords.work_closed_parent?.state).toBe("done");
+
+      // Durable count reports the exact full table count across all open + closed records.
+      const expectedTotal = 1 + openWorkCount + openQuestionCount + closedWorkCount;
+      expect(store2.readDurableCounts().collaborationRecords).toBe(expectedTotal);
+    } finally {
+      aux2.close();
+    }
+  });
+
+  test("handles aux=null gracefully for hydrateWorkingSnapshot and readDurableCounts", async () => {
+    const dir = makeTempDir("scout-spine-no-aux-");
+    const bridge = await createSpineDaemonBridge({
+      controlHome: dir,
+      nodeId: "node_no_aux",
+      auxStore: null,
+      endpointGcIntervalMs: 0,
+    });
+    openBridges.push(bridge);
+
+    const store = new SpineBrokerStore({ kernel: bridge.kernel, aux: null });
+    await store.commitEntries(
+      [
+        {
+          kind: "conversation.upsert",
+          conversation: {
+            id: "conv_no_aux",
+            kind: "direct",
+            title: "No Aux",
+            visibility: "private",
+            shareMode: "local",
+            authorityNodeId: "node_no_aux",
+            participantIds: ["operator"],
+            createdAt: 1_000,
+          },
+        },
+        {
+          kind: "message.record",
+          message: {
+            id: "msg_no_aux",
+            conversationId: "conv_no_aux",
+            actorId: "operator",
+            originNodeId: "node_no_aux",
+            class: "agent",
+            body: "No aux SQLite",
+            visibility: "private",
+            policy: "durable",
+            createdAt: 1_010,
+          },
+        },
+      ],
+      async () => {},
+    );
+
+    const working = store.hydrateWorkingSnapshot();
+    expect(working.collaborationRecords).toEqual({});
+    expect(working.messages).toEqual({});
+    expect(store.readDurableCounts()).toEqual({
+      conversations: 1,
+      messages: 1,
+      flights: 0,
+      collaborationRecords: 0,
+    });
+  });
+});
