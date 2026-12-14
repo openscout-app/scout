@@ -1752,7 +1752,9 @@ export class SQLiteControlPlaneStore {
         if (!owned && existing.updated_at === entry.input.heartbeatAt) return false;
         if (existing.lease_expires_at !== null && existing.lease_expires_at > incomingExpiresAt) return false;
         if (!owned && existing.lease_expires_at !== null && existing.lease_expires_at >= incomingExpiresAt) return false;
-        return this.heartbeatDurableAction(entry.input) !== null;
+        const updated = this.heartbeatDurableAction(entry.input) !== null;
+        if (updated) markOwned(key);
+        return updated;
       }
       case "durable.attempt.record": {
         const key = `durable_attempt:${entry.attempt.id}`;

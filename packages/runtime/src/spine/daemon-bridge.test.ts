@@ -1550,6 +1550,18 @@ describe("Spine daemon bridge (unconditional primary + one-shot migration)", () 
         createdAt: 100,
         updatedAt: 100,
       });
+      auxStore.recordDurableAction({
+        id: "act_hb_eq",
+        kind: "dispatch",
+        subjectId: "inv_hb_eq",
+        authorityCellId: "node_r5",
+        state: "running",
+        leaseGeneration: 1,
+        leaseOwner: "worker_1",
+        leaseExpiresAt: 150,
+        createdAt: 100,
+        updatedAt: 100,
+      });
       auxStore.upsertInvocationDispatchJob({
         id: "job_eq",
         invocationId: "inv_eq",
@@ -1558,7 +1570,8 @@ describe("Spine daemon bridge (unconditional primary + one-shot migration)", () 
         updatedAt: 100,
       } as never);
 
-      // Two ordered journal updates at equal timestamp 200: running@200 -> completed@200.
+      // Ordered journal updates at equal timestamp 200: running@200 -> completed@200,
+      // and preexisting running@100 -> heartbeat@200 -> completed@200.
       writeFileSync(
         journalPath,
         encodeLegacyEntries([
@@ -1589,6 +1602,31 @@ describe("Spine daemon bridge (unconditional primary + one-shot migration)", () 
             },
           },
           {
+            kind: "durable.action.heartbeat",
+            input: {
+              actionId: "act_hb_eq",
+              generation: 1,
+              owner: "worker_1",
+              heartbeatAt: 200,
+              leaseMs: 100,
+            },
+          },
+          {
+            kind: "durable.action.record",
+            action: {
+              id: "act_hb_eq",
+              kind: "dispatch",
+              subjectId: "inv_hb_eq",
+              authorityCellId: "node_r5",
+              state: "completed",
+              leaseGeneration: 1,
+              leaseOwner: "worker_1",
+              leaseExpiresAt: 300,
+              createdAt: 100,
+              updatedAt: 200,
+            },
+          },
+          {
             kind: "invocation.dispatch_job.record",
             job: { id: "job_eq", invocationId: "inv_eq", state: "running", createdAt: 100, updatedAt: 200 } as never,
           },
@@ -1603,6 +1641,7 @@ describe("Spine daemon bridge (unconditional primary + one-shot migration)", () 
       const report = migrateLegacyJournalOnce({ kernel: bridge.kernel, journalPath, auxStore });
       expect(report.migrated).toBe(true);
       expect(auxStore.getDurableAction("act_eq")?.state).toBe("completed");
+      expect(auxStore.getDurableAction("act_hb_eq")?.state).toBe("completed");
       expect(auxStore.getInvocationDispatchJob("job_eq")?.state).toBe("completed");
     } finally {
       auxStore.close();
