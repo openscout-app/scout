@@ -408,7 +408,6 @@ const MESH_ROUTE_MATRIX: Record<string, MeshRouteTier> = {
   "POST /v1/integrations/rex/start": "local",
   "POST /v1/integrations/rex/status": "local",
   "POST /v1/integrations/setup": "local",
-  "POST /v1/integrations/t3/:id": "local",
   "POST /v1/invocations": "local",
   "POST /v1/local-sessions/attach": "local",
   "POST /v1/local-sessions/detach": "local",

@@ -61,7 +61,6 @@ import { markAttachmentReferences } from "./attachment-retention.js";
 import { iterateMessageRecordsAsync, readMessageRecord } from "./broker-message-records.js";
 import { BrokerDecisionCardService } from "./broker-decision-cards.js";
 import { sessionActorAlias } from "./session-alias.js";
-import { createDecisionModel } from "./decision-synthesis-model.js";
 import { createTailscaleListenerGuard, isRuntimeLoopbackTcpSocket, type LocalListenerKind } from "./mesh-tailscale-listener-guard.js";
 import { MeshFeedback } from "./mesh-feedback.js";
 import { MeshBridgeManagement } from "./mesh-bridge-management.js";
@@ -104,7 +103,6 @@ import { verifySlackWorkerCredentials } from "./slack-worker-process.js";
 import { BrokerIntegrationSetupService } from "./broker-integration-setup.js";
 import { GuestGrantStore } from "./guest-access.js";
 import { BrokerExternalSessionService } from "./broker-external-session-service.js";
-import { BrokerT3Service } from "./t3/broker-service.js";
 import { externalSessionConnections, devinSessionTransport } from "./external-session-transport.js";
 import { BrokerMessageHistory } from "./broker-message-history.js";
 import { startBrokerOtlpReceiver } from "./otlp/broker-lifecycle.js";
@@ -1187,7 +1185,7 @@ const durableRecords: BrokerDurableRecordStore = new BrokerDurableRecordStore({
   completionCurrentFlight: id => journal.getCurrentFlightForInvocation(id),
   completionFlight: id => journal.getFlight(id),
   completionInvocation: id => journal.getInvocation(id),
-  authorizeReplyCompletion: (invocation, reply): boolean => externalSessionService.authorizesReplyCompletion(invocation, reply) && t3Service.authorizesReplyCompletion(invocation, reply),
+  authorizeReplyCompletion: (invocation, reply): boolean => externalSessionService.authorizesReplyCompletion(invocation, reply),
   runtime,
   durableStore,
   knownInvocations,
@@ -2024,11 +2022,8 @@ const flightLifecycleService = new BrokerFlightLifecycleService({
   sessionActivity: () => observedSessionReducer?.lastActivityBySession() ?? new Map(),
   isInvocationActive: (invocationId) => flightCompletion(runtime.flightForInvocation(invocationId))?.awaitingFinal === true
     || replyCompletionRecovery.isPending(invocationId)
-    || localInvocationService.hasActiveInvocation(invocationId) || externalSessionService.hasPendingInvocation(invocationId)
-    || t3Service.hasPendingInvocation(invocationId),
+    || localInvocationService.hasActiveInvocation(invocationId) || externalSessionService.hasPendingInvocation(invocationId),
   onTerminalFlight: async ({ flight, invocation }) => {
-    if (invocation && flight.state === "cancelled") void t3Service.cancel(invocation)
-      .catch(error => console.error("[openscout-runtime] T3 cancellation unconfirmed", error));
     if (invocation) void externalSessionService.forwardResult(invocation, flight)
       .catch((error) => console.error("[openscout-runtime] external result delivery failed", error));
     // `ask --callback`: the asker's sandboxed function, run only on the
@@ -2189,12 +2184,12 @@ async function expireDeferredDispatch(invocation: InvocationRequest, flight: Fli
   return true;
 }
 
-/** Any executor holds this invocation: a local launch, an external session, T3, or reply recovery. */
+/** Any executor holds this invocation: a local launch, an external session, or reply recovery. */
 function isInvocationDispatchActive(invocationId: string, includeQueuedLaunch = true): boolean {
   return flightCompletion(runtime.flightForInvocation(invocationId))?.awaitingFinal === true
     || replyCompletionRecovery.isPending(invocationId)
     || (includeQueuedLaunch ? localInvocationService.hasActiveInvocation(invocationId) : localInvocationService.hasExecutingInvocation(invocationId))
-    || externalSessionService.hasPendingInvocation(invocationId) || t3Service.hasPendingInvocation(invocationId);
+    || externalSessionService.hasPendingInvocation(invocationId);
 }
 
 /**
@@ -2729,8 +2724,7 @@ const messageService = new BrokerMessageService({
     const current = runtime.flightForInvocation(invocation.id);
     if (!current || !isWorkingFlightState(current.state)
       || !isFinalReplyForInvocation(receipt.message, invocation)
-      || !externalSessionService.authorizesReplyCompletion(invocation, receipt.message)
-      || !t3Service.authorizesReplyCompletion(invocation, receipt.message)) return;
+      || !externalSessionService.authorizesReplyCompletion(invocation, receipt.message)) return;
     if (current.metadata?.acceptedReply !== undefined) return;
     // Store only the authority acknowledgement, not a local message or delivery.
     // Its exact reply survives a subsequent completion-write failure/restart.
@@ -2739,7 +2733,7 @@ const messageService = new BrokerMessageService({
   }),
   completionCurrentFlight: id => journal.getCurrentFlightForInvocation(id),
   completionFlight: id => journal.getFlight(id),
-  authorizeReplyCompletion: (invocation, reply): boolean => externalSessionService.authorizesReplyCompletion(invocation, reply) && t3Service.authorizesReplyCompletion(invocation, reply),
+  authorizeReplyCompletion: (invocation, reply): boolean => externalSessionService.authorizesReplyCompletion(invocation, reply),
   activeLocalEndpointForAgent: (agentId) => localEndpointResolver.activeLocalEndpointForAgent(agentId),
 });
 
@@ -2847,24 +2841,6 @@ const externalSessionService = new BrokerExternalSessionService({
   flight: (id) => runtime.flightForInvocation(id),
   recordFlight: recordFlightDurably,
   postMessage: postConversationMessage,
-});
-
-const t3Service = new BrokerT3Service({
-  nodeId,
-  endpoints: () => Object.values(runtime.snapshot().endpoints),
-  persistEndpoint,
-  persistActor: upsertActorDurably,
-  recordWork: recordCollaborationDurably,
-  work: id => runtime.collaborationRecord(id),
-  delivery: id => journal.getDelivery(id),
-  recordDelivery: recordDeliveryDurably,
-  mutateDelivery: deliveryStore.mutateDelivery,
-  flight: id => runtime.flightForInvocation(id),
-  recordFlight: recordFlightDurably,
-  postMessage: postConversationMessage,
-  deliver: request => deliveryAcceptanceService.accept(request),
-  hostWorkloadPolicy,
-  warn: (message) => console.warn(message),
 });
 
 async function interruptFlightSession(invocation: InvocationRequest, flight: FlightRecord): Promise<boolean> {
@@ -3907,14 +3883,6 @@ const invocationDispatchService = new BrokerInvocationDispatchService({
     await peerDelivery.enqueue(invocation, authorityNode);
   },
   launchLocalInvocation: (invocation) => {
-    const t3Endpoint = t3Service.endpointFor(invocation);
-    if (t3Endpoint) {
-      void t3Service.dispatch(invocation, t3Endpoint).catch(async error => {
-        const code = error instanceof Error && /^t3_[a-zA-Z0-9_]+$/.test(error.message) ? error.message : "t3_dispatch_rejected";
-        await transitionInvocation(invocation.id, { state: "failed", error: code, completedAt: Date.now() });
-      }).catch(error => console.error("[openscout-runtime] T3 dispatch failed", error));
-      return;
-    }
     const endpoint = externalSessionService.endpointFor(invocation);
     if (!endpoint) { localInvocationService.launch(invocation); return; }
     void externalSessionService.dispatch(invocation, endpoint).catch(async (error) => {
@@ -4520,7 +4488,6 @@ const taskService = new BrokerTaskService({
     return response.json();
   },
 });
-const decisionModel = createDecisionModel();
 decisionCardService = new BrokerDecisionCardService({
   operatorActorId,
   record: id => { const record = runtime.collaborationRecord(id); return record?.kind === "question" ? record : undefined; },
@@ -4532,8 +4499,6 @@ decisionCardService = new BrokerDecisionCardService({
   where: ({ actorId, sessionId }) => decisionCardWhere(actorId, sessionId),
   reply: (input, extra) => taskService.reply(input, extra),
   decidePermission: (id, version, decision) => permissionService.decide(id, version, decision),
-  model: decisionModel,
-  attentionClassifier: decisionModel,
   log: (message, detail) => console.warn(message, detail),
 });
 
@@ -5555,7 +5520,6 @@ const routeRequest = createBrokerHttpRouter({
   deliveryAcceptanceService,
   rendezvousService,
   externalSessionService,
-  t3Service,
   vercelBoardService,
   observerSupervisor,
   roomConveneService,
@@ -6186,10 +6150,7 @@ function recoverStartupWork(): void {
     .then((failed) => { if (failed.length) console.error("[openscout-runtime] external session recovery incomplete", failed); })
     .catch((error) => console.error("[openscout-runtime] external session recovery failed", error));
   replyCompletionRecovery.recover()
-    .then(() => {
-      t3Service.recover(knownInvocations.values());
-      return bootstrapRegisteredLocalAgents();
-    })
+    .then(() => bootstrapRegisteredLocalAgents())
     .then(() => dispatchRecoveryService.recoverQueuedFlights({ reason: "startup" }))
     .catch((error) => {
       console.error("[openscout-runtime] local agent bootstrap or dispatch recovery failed:", error);

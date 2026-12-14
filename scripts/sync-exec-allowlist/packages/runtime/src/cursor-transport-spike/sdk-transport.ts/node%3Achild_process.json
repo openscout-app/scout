@@ -1,7 +1,0 @@
-{
-  "path": "packages/runtime/src/cursor-transport-spike/sdk-transport.ts",
-  "symbol": "node:child_process",
-  "category": "process-lifecycle",
-  "reason": "cursor transport spike owns experimental child process lifecycle",
-  "owner": "runtime"
-}

@@ -12,8 +12,6 @@ import type {
 
 import { BrokerDecisionCardService, DecisionAnswerError } from "./broker-decision-cards.js";
 import { bindDecisionCard, decisionPictureAttachmentId, imagePixelSize } from "./decision-card-binding.js";
-import type { run } from "@openscout/agent-sessions/local";
-import { DECISION_SYNTHESIS_MODEL, createDecisionModel, decisionSynthesisConfigured, parseHarnessJson } from "./decision-synthesis-model.js";
 import {
   cardFromModelOutput,
   costOfWaitFor,
@@ -164,52 +162,6 @@ describe("synthesis plumbing", () => {
     }
     expect(decisionModelOutputProblems(MERGE_OUTPUT)).toEqual([]);
     expect(decisionModelOutputProblems({ ...MERGE_OUTPUT, pick: null })).toEqual([]);
-  });
-
-  test("SCOUT_DECISION_SYNTHESIS=0 or off turns synthesis off", () => {
-    const fake = (async () => ({ text: "{}", harness: "claude", tools: "none", durationMs: 1 })) as unknown as typeof run;
-    expect(createDecisionModel({ SCOUT_DECISION_SYNTHESIS: "0" }, { run: fake })).toBeUndefined();
-    expect(createDecisionModel({ SCOUT_DECISION_SYNTHESIS: "off" }, { run: fake })).toBeUndefined();
-    expect(createDecisionModel({}, { run: fake })).toBeDefined();
-    expect(decisionSynthesisConfigured({ SCOUT_DECISION_SYNTHESIS: "0" })).toBe(false);
-    expect(decisionSynthesisConfigured({ SCOUT_DECISION_SYNTHESIS: "off" })).toBe(false);
-  });
-
-  test("one Claude run() per card: small model, low effort, no tools, the shape in the system prompt", async () => {
-    const calls: Array<Parameters<typeof run>[0]> = [];
-    const fake = (async (options: Parameters<typeof run>[0]) => {
-      calls.push(options);
-      return { text: "```json\n" + JSON.stringify(MERGE_OUTPUT) + "\n```", harness: "claude", tools: "none", durationMs: 1 };
-    }) as unknown as typeof run;
-    const model = createDecisionModel({ SCOUT_DECISION_SYNTHESIS_MODEL: "claude-haiku-5-5" }, { run: fake })!;
-    expect(model.model).toBe("claude-haiku-5-5");
-    expect(model.via).toBe("claude-cli");
-    const result = await synthesizeDecisionCard(MERGE_ASK, model);
-    expect(result.outcome).toBe("card");
-    expect(calls).toHaveLength(1);
-    expect(calls[0]).toMatchObject({ harness: "claude", model: "claude-haiku-5-5", effort: "low", tools: "none" });
-    // The model sees the shape and the field rules, not a raw schema it could echo back.
-    const systemPrompt = String(calls[0]!.systemPrompt);
-    expect(systemPrompt).toContain("\"isChoice\": true | false");
-    expect(systemPrompt).toContain("\"pick\": null or {");
-    expect(systemPrompt).toContain("- options[].quote: The exact words");
-    expect(systemPrompt).not.toContain("additionalProperties");
-    expect(createDecisionModel({}, { run: fake })!.model).toBe(DECISION_SYNTHESIS_MODEL);
-  });
-
-  test("a failed harness turn leaves the plain ask", async () => {
-    const fake = (async () => { throw new Error("claude exited with code 1: not signed in"); }) as unknown as typeof run;
-    const model = createDecisionModel({}, { run: fake })!;
-    const result = await synthesizeDecisionCard(MERGE_ASK, model);
-    expect(result).toMatchObject({ outcome: "failed", error: "claude exited with code 1: not signed in" });
-  });
-
-  test("reads the one JSON object out of the harness's reply", () => {
-    expect(parseHarnessJson("{\"a\":1}")).toEqual({ a: 1 });
-    expect(parseHarnessJson("```json\n{\"a\":1}\n```")).toEqual({ a: 1 });
-    expect(parseHarnessJson("Here it is: {\"a\":1}")).toEqual({ a: 1 });
-    expect(parseHarnessJson("no json")).toBeNull();
-    expect(parseHarnessJson("{broken")).toBeNull();
   });
 });
 

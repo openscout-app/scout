@@ -1,8 +1,8 @@
 {
   "schemaVersion": 1,
   "description": "Ratchet baseline of legacy hardcoded harness/model literals in packages/protocol/src and packages/runtime/src (excluding harness-adapter/, tail/, and tests). Counts may only decrease toward 0.",
-  "totalFiles": 133,
-  "totalHits": 1356,
+  "totalFiles": 132,
+  "totalHits": 1355,
   "files": {
     "packages/protocol/src/actors.ts": 17,
     "packages/protocol/src/agent-identity.ts": 2,
@@ -67,7 +67,6 @@
     "packages/runtime/src/conversation-projection-store.ts": 16,
     "packages/runtime/src/conversation-thread-artifact.ts": 1,
     "packages/runtime/src/cursor-acp-invocation.ts": 1,
-    "packages/runtime/src/decision-synthesis-model.ts": 1,
     "packages/runtime/src/deck-lanes.ts": 6,
     "packages/runtime/src/delivery-client.ts": 4,
     "packages/runtime/src/devin-acp-invocation.ts": 1,
