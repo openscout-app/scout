@@ -9,6 +9,73 @@ import { runStatusCommand } from "../../../cli/commands/status.ts";
 import { runWaitCommand } from "../../../cli/commands/wait.ts";
 import { saveRemoteTask } from "./receipts.ts";
 
+function respondFakeSpineBroker(
+  url: URL,
+  data: {
+    flights?: Record<string, Record<string, unknown>>;
+    invocations?: Record<string, Record<string, unknown>>;
+  } = {},
+): Response | null {
+  const head = {
+    nodeId: "local-node",
+    storeId: "store-test",
+    storeEpoch: 1,
+    seq: 1,
+    minSeq: 1,
+    schemaVersion: 1,
+  };
+  const headers = {
+    "Content-Type": "application/json; charset=utf-8",
+    "Scout-Seq": String(head.seq),
+    "Scout-Store": `${head.storeId}:${head.storeEpoch}`,
+  };
+  const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers });
+  const flights = Object.values(data.flights ?? {});
+  const invocations = Object.values(data.invocations ?? {});
+
+  if (url.pathname === "/v1/head") return json(head);
+  if (url.pathname === "/v1/nodes") {
+    return json({
+      collection: "node",
+      items: [{ id: head.nodeId, meshId: "mesh-test", name: "local", advertiseScope: "local", registeredAt: 1 }],
+      nextCursor: null,
+      hasMore: false,
+      head,
+    });
+  }
+  if (url.pathname === "/v1/flight") {
+    const state = url.searchParams.get("state");
+    const items = state ? flights.filter((item) => item.state === state) : flights;
+    return json({ collection: "flight", items, nextCursor: null, hasMore: false, head });
+  }
+  if (url.pathname.startsWith("/v1/flight/")) {
+    const id = decodeURIComponent(url.pathname.slice("/v1/flight/".length));
+    const record = data.flights?.[id];
+    return record
+      ? json({ collection: "flight", id, record, head })
+      : json({ error: "not_found", message: `flight/${id} not found.` }, 404);
+  }
+  if (url.pathname === "/v1/invocation") {
+    return json({ collection: "invocation", items: invocations, nextCursor: null, hasMore: false, head });
+  }
+  if (url.pathname.startsWith("/v1/invocation/")) {
+    const id = decodeURIComponent(url.pathname.slice("/v1/invocation/".length));
+    const record = data.invocations?.[id];
+    return record
+      ? json({ collection: "invocation", id, record, head })
+      : json({ error: "not_found", message: `invocation/${id} not found.` }, 404);
+  }
+  const emptyCollections = new Set(["/v1/actor", "/v1/endpoint", "/v1/conversation", "/v1/member", "/v1/message"]);
+  if (emptyCollections.has(url.pathname)) {
+    const collection = url.pathname.slice("/v1/".length);
+    return json({ collection, items: [], nextCursor: null, hasMore: false, head });
+  }
+  if (url.pathname === "/v1/collaboration/records") {
+    return Response.json([]);
+  }
+  return null;
+}
+
 test("remote ask → status → wait uses one send and an instance-local credential-free receipt", async () => {
   const dir = mkdtempSync(join(tmpdir(), "scout-remote-receipts-"));
   const path = join(dir, "a2a-remote-tasks.json");
@@ -31,12 +98,8 @@ test("remote ask → status → wait uses one send and an instance-local credent
     hostname: "127.0.0.1", port: 0,
     fetch(request) {
       const url = new URL(request.url);
-      if (url.pathname === "/v1/snapshot") {
-        return Response.json({
-          actors: {}, agents: {}, endpoints: {}, conversations: {}, messages: {},
-          flights: {}, invocations: {}, bindings: {},
-        });
-      }
+      const spine = respondFakeSpineBroker(url);
+      if (spine) return spine;
       return new Response("not found", { status: 404 });
     },
   });
@@ -136,38 +199,41 @@ test("local broker handles take priority over bare remote task IDs while a2a: ro
       return Response.json({ result: rpc.method === "SendMessage" ? { task } : task });
     },
   });
+  const localFlight = {
+    id: "shared-42",
+    invocationId: "inv-local-42",
+    requesterId: "operator",
+    targetAgentId: "local-agent",
+    state: "completed",
+    summary: "local flight wins",
+    startedAt: 1000,
+    completedAt: 2000,
+  };
+  const localInvocation = {
+    id: "inv-local-42",
+    requesterId: "operator",
+    requesterNodeId: "local-node",
+    targetAgentId: "local-agent",
+    action: "consult",
+    task: "local task",
+    ensureAwake: true,
+    stream: false,
+    createdAt: 1000,
+  };
   const fakeBroker = Bun.serve({
     hostname: "127.0.0.1", port: 0,
     async fetch(request) {
       const url = new URL(request.url);
       brokerCalls.push(url.pathname);
-      if (url.pathname === "/v1/snapshot") {
-        return Response.json({
-          actors: {},
-          agents: {},
-          endpoints: {},
-          conversations: {},
-          messages: {},
-          flights: {
-            "shared-42": {
-              id: "shared-42",
-              invocationId: "inv-local-42",
-              requesterId: "operator",
-              targetAgentId: "local-agent",
-              state: "completed",
-              summary: "local flight wins",
-              startedAt: 1000,
-              completedAt: 2000,
-            },
-          },
-          invocations: {},
-          bindings: {},
-        });
-      }
+      const spine = respondFakeSpineBroker(url, {
+        flights: { "shared-42": localFlight },
+        invocations: { "inv-local-42": localInvocation },
+      });
+      if (spine) return spine;
       if (url.pathname === "/v1/invocations/inv-local-42") {
         return Response.json({
-          invocation: { id: "inv-local-42", requesterId: "operator", targetAgentId: "local-agent", action: "consult", task: "local task" },
-          flight: { id: "shared-42", invocationId: "inv-local-42", requesterId: "operator", targetAgentId: "local-agent", state: "completed", summary: "local wait wins", startedAt: 1000, completedAt: 2000 },
+          invocation: localInvocation,
+          flight: { ...localFlight, summary: "local wait wins" },
         });
       }
       return new Response("not found", { status: 404 });
@@ -217,11 +283,12 @@ test("local broker handles take priority over bare remote task IDs while a2a: ro
     expect(localWait.found).toBe(true);
     expect(localWait.invocationId).toBe("inv-local-42");
     expect(remoteCalls).toEqual(["SendMessage", "GetTask"]);
-    expect(brokerCalls).toContain("/v1/snapshot");
+    expect(brokerCalls).toContain("/v1/head");
+    expect(brokerCalls).not.toContain("/v1/snapshot");
 
     // When the local broker is unavailable, bare refs MUST fail closed rather than falling back to remote.
     fakeBroker.stop(true);
-    await expect(runStatusCommand(context("json"), ["shared-42"])).rejects.toThrow(/broker snapshot unavailable/);
+    await expect(runStatusCommand(context("json"), ["shared-42"])).rejects.toThrow(/broker state unavailable/);
     await expect(runWaitCommand(context("json"), ["shared-42"])).rejects.toThrow();
     expect(remoteCalls).toEqual(["SendMessage", "GetTask"]);
 
@@ -290,12 +357,8 @@ test("bare scout wait fails closed on non-404 /v1/work/runs errors without falli
     hostname: "127.0.0.1", port: 0,
     fetch(request) {
       const url = new URL(request.url);
-      if (url.pathname === "/v1/snapshot") {
-        return Response.json({
-          actors: {}, agents: {}, endpoints: {}, conversations: {}, messages: {},
-          flights: {}, invocations: {}, bindings: {},
-        });
-      }
+      const spine = respondFakeSpineBroker(url);
+      if (spine) return spine;
       if (url.pathname === "/v1/work/runs/work-42") {
         return workRunResponseMode === "503"
           ? new Response("service unavailable", { status: 503 })

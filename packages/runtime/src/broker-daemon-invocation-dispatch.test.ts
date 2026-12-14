@@ -58,7 +58,7 @@ describe("broker daemon invocation dispatch", () => {
     expect(response.accepted).toBe(true); // The routing decision itself is recorded.
     expect(response.flightId).toBeUndefined();
     expect(response.dispatch).toMatchObject({ kind: "unavailable", target: { agentId: "ghost" } });
-    const snapshot = await broker.getJson<{ flights: Record<string, unknown> }>(harness.baseUrl, "/v1/snapshot");
+    const snapshot = await broker.readSnapshot<{ flights: Record<string, unknown> }>(harness.baseUrl);
     expect(Object.keys(snapshot.flights)).toHaveLength(0);
   }, 15_000);
 
@@ -116,9 +116,9 @@ describe("broker daemon invocation dispatch", () => {
 
     expect(response.accepted).toBe(true);
     await broker.waitFor(
-      () => broker.getJson<{
+      () => broker.readSnapshot<{
         flights: Record<string, { state: string }>;
-      }>(harness.baseUrl, "/v1/snapshot"),
+      }>(harness.baseUrl),
       (snapshot) => snapshot.flights[response.flightId]?.state === "queued",
     );
 
@@ -134,9 +134,9 @@ describe("broker daemon invocation dispatch", () => {
     });
 
     const drained = await broker.waitFor(
-      () => broker.getJson<{
+      () => broker.readSnapshot<{
         flights: Record<string, { state: string; summary?: string; metadata?: Record<string, unknown> }>;
-      }>(harness.baseUrl, "/v1/snapshot"),
+      }>(harness.baseUrl),
       (snapshot) => {
         const flight = snapshot.flights[response.flightId];
         const dispatchAck = flight?.metadata?.dispatchAck as { endpointId?: string } | undefined;
@@ -242,9 +242,9 @@ describe("broker daemon invocation dispatch", () => {
     expect(response.accepted).toBe(true);
 
     const snapshot = await broker.waitFor(
-      () => broker.getJson<{
+      () => broker.readSnapshot<{
         flights: Record<string, { state: string; summary?: string; metadata?: Record<string, unknown> }>;
-      }>(harness.baseUrl, "/v1/snapshot"),
+      }>(harness.baseUrl),
       (value) => value.flights[response.flightId]?.state === "completed",
     );
     const flight = snapshot.flights[response.flightId];
@@ -520,12 +520,12 @@ describe("broker daemon invocation dispatch", () => {
     expect(response.receipt?.targetSessionId).toBe("codex-thread-reviewer");
     expect(response.message?.metadata?.targetSessionId).toBe("codex-thread-reviewer");
 
-    const snapshot = await broker.getJson<{
+    const snapshot = await broker.readSnapshot<{
       invocations: Record<string, {
         execution?: { session?: string; targetSessionId?: string };
         metadata?: Record<string, unknown>;
       }>;
-    }>(harness.baseUrl, "/v1/snapshot");
+    }>(harness.baseUrl);
     const invocation = Object.values(snapshot.invocations).find(
       (value) => value.metadata?.targetSessionId === "codex-thread-reviewer",
     );

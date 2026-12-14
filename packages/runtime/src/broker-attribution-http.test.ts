@@ -19,7 +19,7 @@ async function post(baseUrl: string, path: string, body: unknown): Promise<{ sta
 }
 
 async function snapshot(baseUrl: string): Promise<RuntimeSnapshot> {
-  return (await fetch(`${baseUrl}/v1/snapshot`)).json() as Promise<RuntimeSnapshot>;
+  return broker.readSnapshot<RuntimeSnapshot>(baseUrl);
 }
 
 function delivery(actorId: string, extra: Record<string, unknown> = {}) {

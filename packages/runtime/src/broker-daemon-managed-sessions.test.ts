@@ -50,7 +50,7 @@ describe("broker daemon managed sessions", () => {
     expect(attached.ok).toBe(true);
     expect(attached.selector).toBe("@newell");
 
-    const attachedSnapshot = await broker.getJson<{
+    const attachedSnapshot = await broker.readSnapshot<{
       agents: Record<string, {
         id: string;
         displayName: string;
@@ -63,7 +63,7 @@ describe("broker daemon managed sessions", () => {
         sessionId?: string;
         metadata?: Record<string, unknown>;
       }>;
-    }>(harness.baseUrl, "/v1/snapshot");
+    }>(harness.baseUrl);
 
     expect(attachedSnapshot.agents[attached.agentId]?.displayName).toBe("Newell");
     expect(attachedSnapshot.agents[attached.agentId]?.selector).toBe("@newell");
@@ -82,7 +82,7 @@ describe("broker daemon managed sessions", () => {
     expect(detached.ok).toBe(true);
     expect(detached.detached).toBe(true);
 
-    const detachedSnapshot = await broker.getJson<{
+    const detachedSnapshot = await broker.readSnapshot<{
       agents: Record<string, {
         id: string;
         selector?: string;
@@ -92,7 +92,7 @@ describe("broker daemon managed sessions", () => {
         state: string;
         sessionId?: string;
       }>;
-    }>(harness.baseUrl, "/v1/snapshot");
+    }>(harness.baseUrl);
 
     expect(detachedSnapshot.agents[attached.agentId]?.selector).toBe("@newell");
     expect(detachedSnapshot.endpoints[attached.endpointId]?.state).toBe("offline");
@@ -128,7 +128,7 @@ describe("broker daemon managed sessions", () => {
     expect(attached.selector).toBe("@codex-here");
     expect(attached.sessionId).toBe("pairing-019d9762");
 
-    const snapshot = await broker.getJson<{
+    const snapshot = await broker.readSnapshot<{
       agents: Record<string, {
         id: string;
         displayName: string;
@@ -142,7 +142,7 @@ describe("broker daemon managed sessions", () => {
         sessionId?: string;
         metadata?: Record<string, unknown>;
       }>;
-    }>(harness.baseUrl, "/v1/snapshot");
+    }>(harness.baseUrl);
 
     expect(snapshot.agents[attached.agentId]?.displayName).toBe("Codex Here");
     expect(snapshot.agents[attached.agentId]?.selector).toBe("@codex-here");
@@ -170,7 +170,7 @@ describe("broker daemon managed sessions", () => {
       detached: true,
     });
 
-    const detachedSnapshot = await broker.getJson<{
+    const detachedSnapshot = await broker.readSnapshot<{
       agents: Record<string, {
         id: string;
         selector?: string;
@@ -180,7 +180,7 @@ describe("broker daemon managed sessions", () => {
         state: string;
         metadata?: Record<string, unknown>;
       }>;
-    }>(harness.baseUrl, "/v1/snapshot");
+    }>(harness.baseUrl);
     expect(detachedSnapshot.agents[attached.agentId]?.selector).toBe("@codex-here");
     expect(detachedSnapshot.endpoints[attached.endpointId]?.state).toBe("offline");
     expect(detachedSnapshot.endpoints[attached.endpointId]?.metadata).toEqual(expect.objectContaining({
@@ -240,14 +240,14 @@ describe("broker daemon managed sessions", () => {
     expect(delivered.receipt?.targetLabel).toBe("@codex-ready");
 
     const completed = await broker.waitFor(
-      () => broker.getJson<{
+      () => broker.readSnapshot<{
         flights: Record<string, {
           state: string;
           output?: string;
           summary?: string;
           metadata?: Record<string, unknown>;
         }>;
-      }>(harness.baseUrl, "/v1/snapshot"),
+      }>(harness.baseUrl),
       (snapshot) => snapshot.flights[delivered.flight?.id ?? ""]?.state === "completed",
     );
     const flight = completed.flights[delivered.flight!.id];

@@ -13,7 +13,7 @@ test("a host refusal remains retryable with the same request content across rest
   const send = (baseUrl: string, body = payload) => broker.requestJson(baseUrl, "/v1/deliver", {
     method: "POST", body: JSON.stringify(body),
   });
-  const before = await broker.getJson<any>(first.baseUrl, "/v1/snapshot");
+  const before = await broker.readSnapshot<any>(first.baseUrl);
   for (let index = 0; index < 2; index += 1) {
     const refused = await send(first.baseUrl);
     expect(refused.ok).toBe(false);
@@ -21,7 +21,7 @@ test("a host refusal remains retryable with the same request content across rest
     expect(JSON.stringify(refused.body)).toContain("scout mesh enroll unknown-example-host");
     expect(JSON.stringify(refused.body)).not.toContain("request_outcome_unknown");
   }
-  const after = await broker.getJson<any>(first.baseUrl, "/v1/snapshot");
+  const after = await broker.readSnapshot<any>(first.baseUrl);
   for (const key of ["messages", "invocations", "flights", "endpoints"]) {
     expect(after[key]).toEqual(before[key]);
   }

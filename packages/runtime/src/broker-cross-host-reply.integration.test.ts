@@ -83,7 +83,7 @@ test("cardless tmux reply resolves the remote request anchor, settles both broke
   expect(result.message.replyToMessageId).toBe(message.id);
   const originMessages = await broker.getJson<MessageRecord[]>(origin.baseUrl, `/v1/messages?conversationId=${conversation.id}`);
   expect(originMessages.filter(row => row.body === "0.3.6-dev.3 mini")).toHaveLength(1);
-  const state = async (baseUrl: string) => await broker.getJson<{ flights: Record<string, FlightRecord>; endpoints: Record<string, AgentEndpoint> }>(baseUrl, "/v1/snapshot");
+  const state = async (baseUrl: string) => await broker.readSnapshot<{ flights: Record<string, FlightRecord>; endpoints: Record<string, AgentEndpoint> }>(baseUrl);
   for (let i = 0; i < 50; i++) {
     const snapshot = await state(executor.baseUrl);
     if (snapshot.endpoints[endpoint.id]?.state === "idle") break;
@@ -169,7 +169,7 @@ test("mesh executor rejects replacement anchors on duplicate invocations but rep
   const messages = await broker.getJson<MessageRecord[]>(executor.baseUrl, `/v1/messages?conversationId=${fixture.conversation.id}`);
   expect(messages).toHaveLength(1);
   expect(messages[0]).toMatchObject(fixture.request);
-  const snapshot = await broker.getJson<{ flights: Record<string, FlightRecord> }>(executor.baseUrl, "/v1/snapshot");
+  const snapshot = await broker.readSnapshot<{ flights: Record<string, FlightRecord> }>(executor.baseUrl);
   expect(snapshot.flights[fixture.flight.id]).toMatchObject({ state: "running" });
   const journal = readFileSync(join(executor.controlHome, "broker-journal.jsonl"), "utf8");
   expect(journal).not.toContain('"kind":"invocation.dispatch_job.record"');
@@ -184,7 +184,7 @@ test("a question to the operator from another host can be dismissed here, and an
     ...fixture.request, id, actorId: asker!.id, body: text,
     metadata: { operatorSignal: { kind: "need", blocking: true, replyExpectation: "required", question: text, options: ["Yes", "No"] } },
   });
-  const records = async () => (await broker.getJson<{ collaborationRecords: Record<string, { state: string; answer?: string }> }>(authority.baseUrl, "/v1/snapshot")).collaborationRecords;
+  const records = async () => (await broker.readSnapshot<{ collaborationRecords: Record<string, { state: string; answer?: string }> }>(authority.baseUrl)).collaborationRecords;
 
   const dismissed = question("msg-peer-question-dismissed", "Which window can you give me?");
   const answered = question("msg-peer-question-answered", "Ship it?");

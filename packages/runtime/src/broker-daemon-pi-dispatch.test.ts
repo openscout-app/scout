@@ -60,7 +60,7 @@ rl.on("line", line => {
       expect(receipt.accepted).toBe(true);
       expect(receipt.flight?.id).toBeTruthy();
       const snapshot = await broker.waitFor(
-        () => broker.getJson<any>(harness.baseUrl, "/v1/snapshot"),
+        () => broker.readSnapshot<any>(harness.baseUrl),
         value => ["completed", "failed"].includes(value.flights[receipt.flight.id]?.state),
       );
       const flight = snapshot.flights[receipt.flight.id];
@@ -88,14 +88,14 @@ rl.on("line", line => {
         });
         expect(continued.accepted).toBe(true);
         expect(continued.flight.id).not.toBe(receipt.flight.id);
-        const resumed = await broker.waitFor(() => broker.getJson<any>(harness.baseUrl, "/v1/snapshot"),
+        const resumed = await broker.waitFor(() => broker.readSnapshot<any>(harness.baseUrl),
           value => ["completed", "failed"].includes(value.flights[continued.flight.id]?.state));
         expect(resumed.flights[continued.flight.id].state).toBe("completed");
         expect(continued.targetAgentId).toBe(receipt.targetAgentId);
         // The reply message can land just after its flight reads completed, so wait for it.
         const isReply = (m: any) => m.body === flight.output && m.actorId === receipt.targetAgentId
           && m.metadata?.flightId === receipt.flight.id;
-        const replied = await broker.waitFor(() => broker.getJson<any>(harness.baseUrl, "/v1/snapshot"),
+        const replied = await broker.waitFor(() => broker.readSnapshot<any>(harness.baseUrl),
           value => (Object.values(value.messages) as any[]).some(isReply));
         expect((Object.values(replied.messages) as any[]).some(isReply)).toBe(true);
         const args = JSON.parse(readFileSync(argvLog, "utf8"));

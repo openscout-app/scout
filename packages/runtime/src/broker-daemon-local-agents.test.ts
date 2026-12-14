@@ -66,7 +66,7 @@ describe("broker daemon local agent routing", () => {
     expect(response.flight?.targetAgentId).toBe(response.targetAgentId);
     expect(response.flight?.state).toBe("queued");
 
-    const snapshot = await broker.getJson<{
+    const snapshot = await broker.readSnapshot<{
       actors: Record<string, { kind: string; displayName?: string; handle?: string; metadata?: Record<string, unknown> }>;
       agents: Record<string, unknown>;
       endpoints: Record<string, {
@@ -76,7 +76,7 @@ describe("broker daemon local agent routing", () => {
         projectRoot?: string;
         metadata?: Record<string, unknown>;
       }>;
-    }>(harness.baseUrl, "/v1/snapshot");
+    }>(harness.baseUrl);
     expect(snapshot.actors[response.targetAgentId!]?.handle).toMatch(/^project-/);
     expect(snapshot.actors[response.targetAgentId!]?.displayName).toMatch(/^implicit-project-/);
     expect(snapshot.actors[response.targetAgentId!]).toEqual(expect.objectContaining({
@@ -132,7 +132,7 @@ describe("broker daemon local agent routing", () => {
 
     const isolated = await ask("write-workspace", true);
     expect(isolated.accepted).toBe(true);
-    const snapshot = await broker.getJson<RuntimeRegistrySnapshot>(harness.baseUrl, "/v1/snapshot");
+    const snapshot = await broker.readSnapshot<RuntimeRegistrySnapshot>(harness.baseUrl);
     const endpoints = Object.values(snapshot.endpoints);
     expect(endpoints.find((endpoint) => endpoint.agentId === shared.targetAgentId)?.cwd).toBe(project);
     const worker = endpoints.find((endpoint) => endpoint.agentId === isolated.targetAgentId);
@@ -150,7 +150,7 @@ describe("broker daemon local agent routing", () => {
       targetAgentId: isolated.targetAgentId, requesterId: "operator", startedAt: Date.now(),
     };
     await broker.postJson(harness.baseUrl, "/v1/flights", { ...second, state: "running" });
-    expect((await broker.getJson<RuntimeRegistrySnapshot>(harness.baseUrl, "/v1/snapshot"))
+    expect((await broker.readSnapshot<RuntimeRegistrySnapshot>(harness.baseUrl))
       .flights[second.id]?.state).toBe("running");
     await broker.postJson(harness.baseUrl, "/v1/flights", {
       ...isolated.flight, targetAgentId: isolated.targetAgentId, requesterId: "operator",
@@ -182,10 +182,10 @@ describe("broker daemon local agent routing", () => {
       intent: "consult", ensureAwake: false, body: "Read the project.",
     });
     const actorId = ask.targetAgentId;
-    const snapshot = await broker.getJson<{
+    const snapshot = await broker.readSnapshot<{
       agents: Record<string, unknown>;
       endpoints: Record<string, { id: string; agentId: string }>;
-    }>(harness.baseUrl, "/v1/snapshot");
+    }>(harness.baseUrl);
     expect(snapshot.agents[actorId]).toBeUndefined();
     const endpoint = Object.values(snapshot.endpoints).find(endpoint => endpoint.agentId === actorId)!;
     const cardPath = `/v1/agent-cards?agentId=${encodeURIComponent(actorId)}`;
@@ -195,9 +195,7 @@ describe("broker daemon local agent routing", () => {
     expect(initial.cards[0]?.metadata.model).toBeUndefined();
 
     await broker.waitFor(
-      () => broker.getJson<{ flights: Record<string, { metadata?: { dispatchOutcome?: { status?: string } } }> }>(
-        harness.baseUrl, "/v1/snapshot",
-      ),
+      () => broker.readSnapshot<{ flights: Record<string, { metadata?: { dispatchOutcome?: { status?: string } } }> }>(harness.baseUrl),
       snapshot => snapshot.flights[ask.flight.id]?.metadata?.dispatchOutcome?.status === "queued_until_online",
     );
     await broker.postJson(harness.baseUrl, "/v1/flights", {
@@ -238,9 +236,7 @@ describe("broker daemon local agent routing", () => {
       requestId: "launch-other", target: { kind: "project_path", projectPath: otherRoot },
       execution: { harness: "claude", session: "new" }, intent: "consult", ensureAwake: false, body: "Wait.",
     });
-    const otherSnapshot = await broker.getJson<{ endpoints: Record<string, { agentId: string; sessionId?: string }> }>(
-      harness.baseUrl, "/v1/snapshot",
-    );
+    const otherSnapshot = await broker.readSnapshot<{ endpoints: Record<string, { agentId: string; sessionId?: string }> }>(harness.baseUrl);
     const otherSessionId = Object.values(otherSnapshot.endpoints)
       .find(endpoint => endpoint.agentId === other.targetAgentId)?.sessionId;
     expect(otherSessionId).toEqual(expect.any(String));
@@ -338,14 +334,14 @@ describe("broker daemon local agent routing", () => {
 
     expect(response.accepted).toBe(true);
     expect(response.targetAgentId).toMatch(/^session-/);
-    const snapshot = await broker.getJson<{
+    const snapshot = await broker.readSnapshot<{
       endpoints: Record<string, {
         agentId: string;
         harness?: string;
         projectRoot?: string;
         metadata?: Record<string, unknown>;
       }>;
-    }>(harness.baseUrl, "/v1/snapshot");
+    }>(harness.baseUrl);
     expect(Object.values(snapshot.endpoints)).toEqual(expect.arrayContaining([
       expect.objectContaining({
         agentId: response.targetAgentId,
@@ -409,9 +405,9 @@ describe("broker daemon local agent routing", () => {
       }));
     }
 
-    const snapshot = await broker.getJson<{
+    const snapshot = await broker.readSnapshot<{
       endpoints: Record<string, { metadata?: Record<string, unknown> }>;
-    }>(harness.baseUrl, "/v1/snapshot");
+    }>(harness.baseUrl);
     expect(Object.values(snapshot.endpoints).filter((endpoint) =>
       endpoint.metadata?.cardless === true
     )).toHaveLength(0);
@@ -456,9 +452,9 @@ describe("broker daemon local agent routing", () => {
     });
 
     expect(response.accepted).toBe(true);
-    const snapshot = await broker.getJson<{
+    const snapshot = await broker.readSnapshot<{
       endpoints: Record<string, { agentId: string; harness?: string; transport?: string }>;
-    }>(harness.baseUrl, "/v1/snapshot");
+    }>(harness.baseUrl);
     expect(Object.values(snapshot.endpoints)).toEqual(expect.arrayContaining([
       expect.objectContaining({
         agentId: response.targetAgentId,
@@ -597,7 +593,7 @@ for await (const line of rl) {
     expect(response.flight?.targetAgentId).toBe(response.targetAgentId);
 
     const completed = await broker.waitFor(
-      () => broker.getJson<{
+      () => broker.readSnapshot<{
         endpoints: Record<string, {
         agentId: string;
         harness?: string;
@@ -606,7 +602,7 @@ for await (const line of rl) {
           metadata?: Record<string, unknown>;
         }>;
         flights: Record<string, { state: string; summary?: string; metadata?: Record<string, unknown> }>;
-      }>(harness.baseUrl, "/v1/snapshot"),
+      }>(harness.baseUrl),
       (snapshot) => Object.values(snapshot.endpoints).some((endpoint) =>
         endpoint.agentId === response.targetAgentId
         && endpoint.harness === "grok-acp"
@@ -684,7 +680,7 @@ for await (const line of createInterface({ input: process.stdin })) {
       execution: { model: "gemini-4-neon" }, body: "Report the configured runtime.", intent: "consult",
     });
     const { flights, endpoints } = await broker.waitFor(
-      () => broker.getJson<RuntimeRegistrySnapshot>(baseUrl, "/v1/snapshot"),
+      () => broker.readSnapshot<RuntimeRegistrySnapshot>(baseUrl),
       value => ["completed", "failed"].includes(value.flights[flight.id]?.state),
     );
     expect(flights[flight.id]).toMatchObject({ state: "completed", output: `${projectPath} gemini-4-neon high` });
@@ -767,7 +763,7 @@ for await (const line of rl) {
     expect(response.accepted).toBe(true);
     expect(response.targetAgentId).toMatch(/^session-/);
     const completed = await broker.waitFor(
-      () => broker.getJson<{
+      () => broker.readSnapshot<{
         endpoints: Record<string, {
           agentId: string;
           harness?: string;
@@ -775,7 +771,7 @@ for await (const line of rl) {
           metadata?: Record<string, unknown>;
         }>;
         flights: Record<string, { state: string; output?: string; metadata?: Record<string, unknown> }>;
-      }>(harness.baseUrl, "/v1/snapshot"),
+      }>(harness.baseUrl),
       (snapshot) => Object.values(snapshot.endpoints).some((endpoint) =>
         endpoint.agentId === response.targetAgentId
         && endpoint.harness === "kimi"
@@ -873,10 +869,10 @@ for await (const line of rl) {
     expect(response.flight?.targetAgentId).toBe(response.targetAgentId);
     expect(response.flight?.state).toBe("queued");
 
-    const snapshot = await broker.getJson<{
+    const snapshot = await broker.readSnapshot<{
       agents: Record<string, unknown>;
       endpoints: Record<string, { agentId: string; metadata?: Record<string, unknown> }>;
-    }>(harness.baseUrl, "/v1/snapshot");
+    }>(harness.baseUrl);
     expect(snapshot.agents[response.targetAgentId!]).toBeUndefined();
     expect(snapshot.agents["fresh-route.test-node"]).toBeDefined();
     expect(Object.values(snapshot.endpoints)).toEqual(expect.arrayContaining([
@@ -974,10 +970,10 @@ for await (const line of rl) {
     expect(response.flight?.targetAgentId).toBe(response.targetAgentId);
     expect(response.flight?.state).toBe("queued");
 
-    const snapshot = await broker.getJson<{
+    const snapshot = await broker.readSnapshot<{
       agents: Record<string, unknown>;
       endpoints: Record<string, { agentId: string; metadata?: Record<string, unknown> }>;
-    }>(harness.baseUrl, "/v1/snapshot");
+    }>(harness.baseUrl);
     expect(snapshot.agents[response.targetAgentId!]).toBeUndefined();
     expect(snapshot.agents["ambiguous-one.test-node"]).toBeDefined();
     expect(snapshot.agents["ambiguous-two.test-node"]).toBeDefined();
@@ -1151,9 +1147,9 @@ for await (const line of rl) {
     expect(response.targetAgentId).toBe("hudson.test-node");
     expect(response.receipt?.targetAgentId).toBe("hudson.test-node");
 
-    const snapshot = await broker.getJson<{
+    const snapshot = await broker.readSnapshot<{
       invocations: Record<string, { execution?: { harness?: string } }>;
-    }>(harness.baseUrl, "/v1/snapshot");
+    }>(harness.baseUrl);
     const invocation = snapshot.invocations[response.flight!.invocationId];
     expect(invocation?.execution?.harness).toBe("codex");
   }, 15_000);
@@ -1224,7 +1220,7 @@ for await (const line of rl) {
     expect(accepted.flight?.targetAgentId).toBe("hudson.main.mini");
     const flightId = accepted.flight!.id;
     await broker.waitFor(
-      () => broker.getJson<{ flights: Record<string, { state: string }> }>(harness.baseUrl, "/v1/snapshot"),
+      () => broker.readSnapshot<{ flights: Record<string, { state: string }> }>(harness.baseUrl),
       (snapshot) => snapshot.flights[flightId]?.state === "queued",
     );
 
@@ -1264,11 +1260,11 @@ for await (const line of rl) {
     });
 
     const reconciled = await broker.waitFor(
-      () => broker.getJson<{
+      () => broker.readSnapshot<{
         agents: Record<string, { metadata?: Record<string, unknown> }>;
         endpoints: Record<string, { agentId: string; metadata?: Record<string, unknown> }>;
         flights: Record<string, { state: string; error?: string; metadata?: Record<string, unknown> }>;
-      }>(harness.baseUrl, "/v1/snapshot"),
+      }>(harness.baseUrl),
       (snapshot) => Boolean(
         snapshot.agents["hudson.test-node"]
         && snapshot.flights[flightId]?.state === "queued",
@@ -1380,10 +1376,10 @@ for await (const line of rl) {
     });
 
     const snapshot = await broker.waitFor(
-      () => broker.getJson<{
+      () => broker.readSnapshot<{
         agents: Record<string, { metadata?: Record<string, unknown> }>;
         endpoints: Record<string, { state?: string; metadata?: Record<string, unknown> }>;
-      }>(harness.baseUrl, "/v1/snapshot"),
+      }>(harness.baseUrl),
       (value) => value.agents["talkie.test-node"]?.metadata?.staleLocalRegistration === true,
     );
 

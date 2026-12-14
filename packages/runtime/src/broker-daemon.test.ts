@@ -115,9 +115,9 @@ describe("broker daemon core routes", () => {
     });
     expect(response.endpoint).toBeUndefined();
 
-    const snapshot = await broker.getJson<{
+    const snapshot = await broker.readSnapshot<{
       endpoints: Record<string, { agentId: string; nodeId: string; transport: string; state: string }>;
-    }>(harness.baseUrl, "/v1/snapshot");
+    }>(harness.baseUrl);
 
     expect(snapshot.endpoints["endpoint-route-agent-http"]).toEqual(expect.objectContaining({
       agentId: "route-agent",

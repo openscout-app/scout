@@ -277,7 +277,7 @@ describe("Muse → MacBook direct Tailscale journey gate", () => {
       task: "Confirm direct journey before restart.",
     });
     expect(askOne.status).toBe(202);
-    const snapOne = await broker.getJson<{ invocations: Record<string, InvocationRequest> }>(h.baseUrl, "/v1/snapshot");
+    const snapOne = await broker.readSnapshot<{ invocations: Record<string, InvocationRequest> }>(h.baseUrl);
     const invOne = snapOne.invocations[askOne.body.invocationId]!;
     await broker.postJson(h.baseUrl, "/v1/messages", {
       id: "reply-before-restart",
@@ -322,10 +322,10 @@ describe("Muse → MacBook direct Tailscale journey gate", () => {
       task: "Confirm direct journey survives daemon restart.",
     });
     expect(askTwo.status).toBe(202);
-    const snapTwo = await broker.getJson<{
+    const snapTwo = await broker.readSnapshot<{
       invocations: Record<string, InvocationRequest>;
       messages: Record<string, MessageRecord>;
-    }>(h.baseUrl, "/v1/snapshot");
+    }>(h.baseUrl);
     const invTwo = snapTwo.invocations[askTwo.body.invocationId]!;
     await broker.postJson(h.baseUrl, "/v1/messages", {
       id: "reply-after-restart",

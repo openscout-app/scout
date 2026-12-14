@@ -14,12 +14,12 @@ test("scoped signed daemon roundtrip: no discovery leaks, no message wake, owned
   await broker.seedBasicConversation(h);
   const node = await broker.getJson<{ card: { keyId: string; capabilities: string[] } }>(h.baseUrl, "/v1/node");
   expect(node.card.capabilities).toContain("scout-access/1");
-  const relayed = await fetch(h.baseUrl + "/v1/snapshot", { headers: { "x-forwarded-for": "127.0.0.1", "x-openscout-local-admin": "wrong" } });
+  const relayed = await fetch(h.baseUrl + "/v1/head", { headers: { "x-forwarded-for": "127.0.0.1", "x-openscout-local-admin": "wrong" } });
   expect(relayed.status).toBe(403);
   expect(await relayed.json()).toMatchObject({ error: "loopback_proxy_refused" });
   // Preserve the original malformed-admin-proof denial independently of the
   // proxy rule, which now takes precedence when forwarding evidence exists.
-  const invalidAdmin = await fetch(h.baseUrl + "/v1/snapshot", { headers: { "x-openscout-local-admin": "wrong" } });
+  const invalidAdmin = await fetch(h.baseUrl + "/v1/head", { headers: { "x-openscout-local-admin": "wrong" } });
   expect(invalidAdmin.status).toBe(401);
   const legacyProxy = await fetch(h.baseUrl + "/v1/mesh/web-request", { method: "POST", body: "{}" });
   expect(legacyProxy.status).toBe(401);
@@ -47,7 +47,7 @@ test("scoped signed daemon roundtrip: no discovery leaks, no message wake, owned
   const message = { operation: "message", requestId: "message-01", target: "fabric", body: "FYI @secret do not dispatch this as work" };
   const sent = await rpc(message); expect(sent.status).toBe(202);
   const retried = await rpc(message); expect(retried.status).toBe(202); expect(retried.body.duplicate).toBe(true);
-  const snapshot = await broker.getJson<any>(h.baseUrl, "/v1/snapshot");
+  const snapshot = await broker.readSnapshot<any>(h.baseUrl);
   expect(Object.values(snapshot.invocations).filter((i: any) => i.metadata?.source === "scout-access/1")).toHaveLength(0);
   const recorded = snapshot.messages[sent.body.messageId];
   expect(recorded.audience.delivery).toBe("none"); expect(recorded.metadata.wake).toBe("never"); expect(recorded.mentions).toEqual([]);
@@ -56,7 +56,7 @@ test("scoped signed daemon roundtrip: no discovery leaks, no message wake, owned
   await broker.seedHangingReceiver(h, "fabric");
   const accepted = await rpc({ operation: "request", requestId: "request-01", target: "fabric", body: "Inspect this input" });
   expect(accepted.status).toBe(202);
-  const withWork = await broker.getJson<any>(h.baseUrl, "/v1/snapshot");
+  const withWork = await broker.readSnapshot<any>(h.baseUrl);
   const invocation = withWork.invocations[accepted.body.invocationId];
   expect(invocation.requesterId).toBe(`principal.${f.subject.id}`);
   await broker.postJson(h.baseUrl, "/v1/messages", { id: "scoped-reply", conversationId: invocation.conversationId,
@@ -65,7 +65,7 @@ test("scoped signed daemon roundtrip: no discovery leaks, no message wake, owned
   const result = await rpc({ operation: "result", requestId: "request-01" });
   expect(result.status).toBe(200); expect(result.body.output).toBe("Result from allowed work");
   expect((await rpc({ operation: "result", requestId: "unowned-01" })).status).toBe(404);
-  for (const path of ["/v1/snapshot", "/v1/mesh/snapshot", "/v1/mesh/web-request", "/v1/mesh/sessions/wake", "/v1/guest/agents", "/trpc"]) {
+  for (const path of ["/v1/head", "/v1/mesh/snapshot", "/v1/mesh/web-request", "/v1/mesh/sessions/wake", "/v1/guest/agents", "/trpc"]) {
     const method = path.endsWith("web-request") || path.endsWith("wake") ? "POST" : "GET";
     const response = await fetch(h.baseUrl + path, { method, headers: signPeerRequest(f.device, { method, path, destinationKeyId: node.card.keyId }) });
     expect(response.status).toBe(403);
@@ -113,7 +113,7 @@ test("protected broker with unavailable access persistence advertises no scoped 
   const h = await broker.startBroker({ protectedLocal: true, env: { OPENSCOUT_DISABLE_SQLITE: "1", OPENSCOUT_MESH_GATE: "verify-warn" } });
   const node = await broker.getJson<any>(h.baseUrl, "/v1/node");
   expect(node.card.capabilities).not.toContain("scout-access/1");
-  expect((await fetch(h.baseUrl + "/v1/snapshot")).status).toBe(403);
+  expect((await fetch(h.baseUrl + "/v1/head")).status).toBe(403);
   expect((await broker.postJsonStatus(h.baseUrl, "/v1/access/admin", { operation: "status" })).status).toBe(503);
 }, 15_000);
 

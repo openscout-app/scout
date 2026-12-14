@@ -30,7 +30,7 @@ async function brokerWithPeer() {
     } });
     return { status: response.status, body: await response.json() as any };
   };
-  const snapshot = () => broker.getJson<RuntimeSnapshot>(h.baseUrl, "/v1/snapshot");
+  const snapshot = () => broker.readSnapshot<RuntimeSnapshot>(h.baseUrl);
   return { h, keyId, asPeer, snapshot };
 }
 
@@ -100,7 +100,7 @@ test("a mesh request with no verified signature records no machine, whatever its
   const h = await broker.startBroker();
   await broker.seedBasicConversation(h);
   await broker.seedHangingReceiver(h, "fabric");
-  const snapshot = () => broker.getJson<RuntimeSnapshot>(h.baseUrl, "/v1/snapshot");
+  const snapshot = () => broker.readSnapshot<RuntimeSnapshot>(h.baseUrl);
   const bundle = await askBundle({ h, snapshot } as never, "unsigned");
   await broker.postJson(h.baseUrl, "/v1/mesh/invocations", bundle);
   const state = await snapshot();

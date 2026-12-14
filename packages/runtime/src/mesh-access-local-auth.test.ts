@@ -36,23 +36,23 @@ test("protected gate authenticates TCP, Unix and upgrades even in verify-warn; r
     tcp.listen(0, "127.0.0.1"); unix.listen(join(dir, "broker.sock"));
     await Promise.all([once(tcp, "listening"), once(unix, "listening")]);
     const base = `http://127.0.0.1:${(tcp.address() as { port: number }).port}`;
-    expect((await fetch(base + "/v1/snapshot", { headers: { "x-forwarded-for": "127.0.0.1", "forwarded": "for=127.0.0.1" } })).status).toBe(403);
-    expect((await fetch(base + "/v1/snapshot", { headers: signLocalAdminRequest(secret, { method: "GET", path: "/v1/snapshot", destinationKeyId: "a".repeat(64) }) })).status).toBe(200);
+    expect((await fetch(base + "/v1/head", { headers: { "x-forwarded-for": "127.0.0.1", "forwarded": "for=127.0.0.1" } })).status).toBe(403);
+    expect((await fetch(base + "/v1/head", { headers: signLocalAdminRequest(secret, { method: "GET", path: "/v1/head", destinationKeyId: "a".repeat(64) }) })).status).toBe(200);
     const throughUnix = (headers: Record<string, string>) => new Promise<number>((resolve, reject) => {
-      const req = httpRequest({ socketPath: join(dir, "broker.sock"), path: "/v1/snapshot", headers }, (res) => { res.resume(); resolve(res.statusCode!); }); req.on("error", reject); req.end();
+      const req = httpRequest({ socketPath: join(dir, "broker.sock"), path: "/v1/head", headers }, (res) => { res.resume(); resolve(res.statusCode!); }); req.on("error", reject); req.end();
     });
-    expect(await throughUnix({})).toBe(403); expect(await throughUnix(signLocalAdminRequest(secret, { method: "GET", path: "/v1/snapshot", destinationKeyId: "a".repeat(64) }))).toBe(200);
+    expect(await throughUnix({})).toBe(403); expect(await throughUnix(signLocalAdminRequest(secret, { method: "GET", path: "/v1/head", destinationKeyId: "a".repeat(64) }))).toBe(200);
     let destroyed = false;
     const socket = { remoteAddress: "127.0.0.1", write() {}, destroy() { destroyed = true; } };
     expect(gate.gateUpgrade({ method: "GET", url: "/trpc", headers: {} } as IncomingMessage, socket as any)).toBe(false);
     expect(destroyed).toBe(true);
     expect(gate.gateUpgrade({ method: "GET", url: "/trpc", headers: signLocalAdminRequest(secret, { method: "GET", path: "/trpc", destinationKeyId: "a".repeat(64) }) } as IncomingMessage, socket as any)).toBe(false);
-    const captured = signLocalAdminRequest(secret, { method: "GET", path: "/v1/snapshot", destinationKeyId: "a".repeat(64) });
-    expect((await fetch(base + "/v1/snapshot", { headers: captured })).status).toBe(200);
-    expect((await fetch(base + "/v1/snapshot", { headers: captured })).status).toBe(401);
+    const captured = signLocalAdminRequest(secret, { method: "GET", path: "/v1/head", destinationKeyId: "a".repeat(64) });
+    expect((await fetch(base + "/v1/head", { headers: captured })).status).toBe(200);
+    expect((await fetch(base + "/v1/head", { headers: captured })).status).toBe(401);
     const relayedPeer = signPeerRequest(peer, { method: "GET", path: "/v1/mesh/nodes", destinationKeyId: "a".repeat(64) });
     expect((await fetch(base + "/v1/mesh/nodes", { headers: relayedPeer })).status).toBe(200);
-    expect((await fetch(base + "/v1/snapshot", { headers: signPeerRequest(peer, { method: "GET", path: "/v1/snapshot", destinationKeyId: "a".repeat(64) }) })).status).toBe(403);
+    expect((await fetch(base + "/v1/head", { headers: signPeerRequest(peer, { method: "GET", path: "/v1/head", destinationKeyId: "a".repeat(64) }) })).status).toBe(403);
     expect(executed).toBe(4);
   } finally { await Promise.all([new Promise((resolve) => tcp.close(resolve)), new Promise((resolve) => unix.close(resolve))]); rmSync(dir, { recursive: true, force: true }); }
 });

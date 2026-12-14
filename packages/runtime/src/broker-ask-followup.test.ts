@@ -96,9 +96,9 @@ describe("ask follow-up handles", () => {
     expect(asked.workItem?.id).toBe(workId);
     const invocationId = asked.flight!.invocationId;
 
-    const stored = await broker.getJson<{
+    const stored = await broker.readSnapshot<{
       endpoints: Record<string, { metadata?: { externalSessionId?: string } }>;
-    }>(harness.baseUrl, "/v1/snapshot");
+    }>(harness.baseUrl);
     const storedNative = stored.endpoints["endpoint-followup-live"]?.metadata?.externalSessionId;
     expect(storedNative).toBe(nativeId);
 
@@ -134,7 +134,7 @@ describe("ask follow-up handles", () => {
       expect(detail, name).not.toContain(storedNative!);
     }
 
-    const afterRefs = await broker.getJson<{ invocations: Record<string, { id: string }> }>(harness.baseUrl, "/v1/snapshot");
+    const afterRefs = await broker.readSnapshot<{ invocations: Record<string, { id: string }> }>(harness.baseUrl);
     expect(Object.keys(afterRefs.invocations)).toEqual([invocationId]);
 
     const continued = await broker.postJson<{

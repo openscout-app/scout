@@ -37,7 +37,7 @@ test("a task marked notify becomes Ready for the operator; Hold keeps it; Contin
   });
   const pastes = () => readFileSync(log, "utf8").split("\n").filter(line => line.startsWith("paste-buffer")).length;
   const flightOf = (invocationId: string) => broker.getJson<{ flight: FlightRecord }>(url, `/v1/invocations/${invocationId}`).then(value => value.flight);
-  const work = async (id: string) => (await broker.getJson<{ collaborationRecords: Record<string, CollaborationRecord> }>(url, "/v1/snapshot")).collaborationRecords[id];
+  const work = async (id: string) => (await broker.readSnapshot<{ collaborationRecords: Record<string, CollaborationRecord> }>(url)).collaborationRecords[id];
   const ask = (requestId: string, body: string, notify: boolean) => broker.postJson<Receipt>(url, "/v1/deliver", {
     requestId, caller: { actorId: "ready-requester", nodeId: runtime.nodeId }, target: { kind: "session_id", sessionId: "ready-worker-session" },
     intent: "task_ask", body, task: { version: 1, ...(notify ? { notify: true } : {}) },

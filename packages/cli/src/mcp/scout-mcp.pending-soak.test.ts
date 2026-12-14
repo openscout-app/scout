@@ -86,7 +86,7 @@ setInterval(()=>{if(process.ppid!==owner)process.exit(0);if(fs.existsSync(${JSON
       await client.connect(transport);
       const boot = await call("ask", { projectPath: project, harness: "pi", model: "fixture/fixture-model", reasoningEffort: "none", body: "bootstrap", senderId: "operator", replyMode: "notify" });
       await call("invocations_wait", { flightId: boot.ids.flightId, timeoutSeconds: 10 });
-      const topology = await broker.getJson(h.baseUrl, "/v1/snapshot");
+      const topology = await broker.readSnapshot(h.baseUrl);
       const endpoint = Object.values(topology.endpoints).find((value: any) => value.transport === "pi_rpc") as any;
       expect(endpoint).toBeDefined(); const target = `session:${endpoint.sessionId}`;
       writeFileSync(hold, "hold owned fake turn"); await sample("empty");

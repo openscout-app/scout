@@ -95,9 +95,9 @@ describe("broker daemon reconciliation", () => {
     );
 
     const secondHarness = await broker.startBroker({ controlHome });
-    const snapshot = await broker.waitFor(async () => broker.getJson<{
+    const snapshot = await broker.waitFor(async () => broker.readSnapshot<{
       flights: Record<string, { state: string; error?: string; completedAt?: number; metadata?: Record<string, unknown> }>;
-    }>(secondHarness.baseUrl, "/v1/snapshot"), (next) => next.flights["flt-stale-arc"]?.state === "failed");
+    }>(secondHarness.baseUrl), (next) => next.flights["flt-stale-arc"]?.state === "failed");
     const flight = snapshot.flights["flt-stale-arc"];
 
     expect(flight).toBeDefined();
@@ -215,9 +215,9 @@ describe("broker daemon reconciliation", () => {
 
     const secondHarness = await broker.startBroker({ controlHome });
     await Bun.sleep(300);
-    const snapshot = await broker.getJson<{
+    const snapshot = await broker.readSnapshot<{
       flights: Record<string, { state: string; error?: string; completedAt?: number; metadata?: Record<string, unknown> }>;
-    }>(secondHarness.baseUrl, "/v1/snapshot");
+    }>(secondHarness.baseUrl);
     const flight = snapshot.flights["flt-arc-claude"];
 
     expect(flight).toBeDefined();
@@ -315,9 +315,9 @@ describe("broker daemon reconciliation", () => {
     expect(accepted.dispatch?.target?.detail).toContain("superseded local registration");
     expect(accepted.dispatch?.target?.detail).toContain("replacement agent is ranger.feature.test-node");
 
-    const snapshot = await broker.getJson<{
+    const snapshot = await broker.readSnapshot<{
       flights: Record<string, unknown>;
-    }>(harness.baseUrl, "/v1/snapshot");
+    }>(harness.baseUrl);
     expect(
       Object.values(snapshot.flights).some((flight) =>
         (flight as { invocationId?: string }).invocationId === "inv-ranger-stale"
@@ -426,9 +426,9 @@ describe("broker daemon reconciliation", () => {
     });
 
     const snapshot = await broker.waitFor(
-      () => broker.getJson<{
+      () => broker.readSnapshot<{
         flights: Record<string, { state: string; error?: string; metadata?: Record<string, unknown> }>;
-      }>(secondHarness.baseUrl, "/v1/snapshot"),
+      }>(secondHarness.baseUrl),
       (value) => value.flights["flt-ranger-already-queued"]?.state === "failed",
     );
     const flight = snapshot.flights["flt-ranger-already-queued"];
@@ -656,12 +656,12 @@ describe("broker daemon reconciliation", () => {
     );
 
     const secondHarness = await broker.startBroker({ controlHome });
-    await broker.waitFor(async () => broker.getJson<{
+    await broker.waitFor(async () => broker.readSnapshot<{
       flights: Record<string, { state: string }>;
-    }>(secondHarness.baseUrl, "/v1/snapshot"), (next) => Boolean(next.flights["flt-same-arc"]));
-    const snapshot = await broker.waitFor(async () => broker.getJson<{
+    }>(secondHarness.baseUrl), (next) => Boolean(next.flights["flt-same-arc"]));
+    const snapshot = await broker.waitFor(async () => broker.readSnapshot<{
       flights: Record<string, { state: string; error?: string; completedAt?: number; metadata?: Record<string, unknown> }>;
-    }>(secondHarness.baseUrl, "/v1/snapshot"), (next) => next.flights["flt-same-arc"]?.state === "failed");
+    }>(secondHarness.baseUrl), (next) => next.flights["flt-same-arc"]?.state === "failed");
 
     // claude_stream_json runs as a child of the runtime, so it died with it.
     expect(snapshot.flights["flt-same-arc"]?.state).toBe("failed");
@@ -718,10 +718,10 @@ describe("broker daemon reconciliation", () => {
     );
 
     const secondHarness = await broker.startBroker({ controlHome });
-    const snapshot = await broker.waitFor(async () => broker.getJson<{
+    const snapshot = await broker.waitFor(async () => broker.readSnapshot<{
       flights: Record<string, { state: string; metadata?: Record<string, unknown> }>;
       messages: Record<string, { body: string }>;
-    }>(secondHarness.baseUrl, "/v1/snapshot"), (next) => next.flights["flt-placeholder"]?.state === "completed"
+    }>(secondHarness.baseUrl), (next) => next.flights["flt-placeholder"]?.state === "completed"
       && (next.flights["flt-twin"]?.metadata?.resultReply as { status?: string } | undefined)?.status === "delivered",
     // Boot reconciliation waits for reply recovery; allow for a loaded host.
     { attempts: 200 });
@@ -767,9 +767,9 @@ describe("broker daemon reconciliation", () => {
     );
 
     const secondHarness = await broker.startBroker({ controlHome });
-    const snapshot = await broker.waitFor(async () => broker.getJson<{
+    const snapshot = await broker.waitFor(async () => broker.readSnapshot<{
       flights: Record<string, { state: string; error?: string; metadata?: Record<string, unknown> }>;
-    }>(secondHarness.baseUrl, "/v1/snapshot"), (next) => next.flights["flt-explicit-placeholder"]?.state === "failed",
+    }>(secondHarness.baseUrl), (next) => next.flights["flt-explicit-placeholder"]?.state === "failed",
       { attempts: 200 });
 
     expect(snapshot.flights["flt-explicit-placeholder"]).toMatchObject({
@@ -811,9 +811,9 @@ describe("broker daemon reconciliation", () => {
     );
 
     const secondHarness = await broker.startBroker({ controlHome });
-    const snapshot = await broker.waitFor(async () => broker.getJson<{
+    const snapshot = await broker.waitFor(async () => broker.readSnapshot<{
       flights: Record<string, { state: string; error?: string; output?: string }>;
-    }>(secondHarness.baseUrl, "/v1/snapshot"), (next) => next.flights["flt-awaiting-final"]?.state === "failed",
+    }>(secondHarness.baseUrl), (next) => next.flights["flt-awaiting-final"]?.state === "failed",
       { attempts: 200 });
 
     expect(snapshot.flights["flt-awaiting-final"]).toMatchObject({
