@@ -3875,20 +3875,46 @@ test("GET /v1/collaboration/events paginates 505 events across both cursors and 
     expect(new Set(ascIds).size).toBe(505);
     expect([...ascIds].reverse()).toEqual(descIds);
 
-    // 3. Invalid cursor combinations fail closed with HTTP 400.
+    // 3. Fractional stored timestamps (e.g. at: 3.5) and orderByCreatedAt=1/0 paginate seamlessly over HTTP.
+    await journal.appendEntries([
+      { kind: "collaboration.event.record", event: { id: "frac-1", recordId: "rec-frac", recordKind: "work_item", kind: "progressed", actorId: "agent-1", at: 3.5 } },
+      { kind: "collaboration.event.record", event: { id: "frac-2", recordId: "rec-frac", recordKind: "work_item", kind: "progressed", actorId: "agent-1", at: 3.5 } },
+      { kind: "collaboration.event.record", event: { id: "frac-3", recordId: "rec-frac", recordKind: "work_item", kind: "progressed", actorId: "agent-1", at: 4.25 } },
+    ]);
+    const fracAsc = await requestRouter(harness, "GET", "/v1/collaboration/events?recordId=rec-frac&orderByCreatedAt=1&afterCreatedAt=3.5&afterId=frac-1");
+    expect(fracAsc.response.status).toBe(200);
+    expect((fracAsc.body as Array<{ id: string }>).map((e) => e.id)).toEqual(["frac-2", "frac-3"]);
+    const fracDesc = await requestRouter(harness, "GET", "/v1/collaboration/events?recordId=rec-frac&orderByCreatedAt=0&beforeCreatedAt=3.5&beforeId=frac-2");
+    expect(fracDesc.response.status).toBe(200);
+    expect((fracDesc.body as Array<{ id: string }>).map((e) => e.id)).toEqual(["frac-1"]);
+
+    // 4. Invalid cursor combinations and malformed numeric/boolean literals fail closed with HTTP 400.
     for (const badQuery of [
       "beforeCreatedAt=100",
       "beforeId=evt-0001",
       "beforeCreatedAt=&beforeId=evt-0001",
       "beforeCreatedAt=abc&beforeId=evt-0001",
-      "beforeCreatedAt=1.5&beforeId=evt-0001",
+      "beforeCreatedAt=0x10&beforeId=evt-0001",
+      "beforeCreatedAt=1e2&beforeId=evt-0001",
+      "beforeCreatedAt=%2B1&beforeId=evt-0001",
+      "beforeCreatedAt=01&beforeId=evt-0001",
+      "beforeCreatedAt=1.00000000000000001&beforeId=evt-0001",
+      "beforeCreatedAt=9007199254740993&beforeId=evt-0001",
       "beforeCreatedAt=100&beforeId=",
       "beforeCreatedAt=100&beforeId=%20",
       "beforeCreatedAt=100&beforeId=evt-0001&orderByCreatedAt=true",
+      "beforeCreatedAt=100&beforeId=evt-0001&orderByCreatedAt=1",
+      "orderByCreatedAt=bad",
+      "orderByCreatedAt=",
       "afterCreatedAt=100&afterId=evt-0001",
+      "orderByCreatedAt=0&afterCreatedAt=100&afterId=evt-0001",
       "orderByCreatedAt=true&afterCreatedAt=100",
       "orderByCreatedAt=true&afterId=evt-0001",
       "orderByCreatedAt=true&afterCreatedAt=&afterId=evt-0001",
+      "orderByCreatedAt=true&afterCreatedAt=0x10&afterId=evt-0001",
+      "orderByCreatedAt=true&afterCreatedAt=1e2&afterId=evt-0001",
+      "orderByCreatedAt=true&afterCreatedAt=1.00000000000000001&afterId=evt-0001",
+      "orderByCreatedAt=true&afterCreatedAt=9007199254740993&afterId=evt-0001",
       "orderByCreatedAt=true&afterCreatedAt=100&afterId=%20",
       "orderByCreatedAt=true&afterCreatedAt=100&afterId=evt-0001&beforeCreatedAt=200&beforeId=evt-0002",
     ]) {

@@ -194,6 +194,83 @@ export type ScoutBrokerCollaborationEventQuery = {
   limit?: number;
 };
 
+const STRICT_CURSOR_DECIMAL_PATTERN = /^-?(?:0|[1-9]\d*)(?:\.\d+)?$/;
+
+function normalizeDecimalLiteral(raw: string): string {
+  const negative = raw.startsWith("-");
+  const unsigned = negative ? raw.slice(1) : raw;
+  const dotIndex = unsigned.indexOf(".");
+  if (dotIndex === -1) {
+    return unsigned === "0" ? "0" : (negative ? `-${unsigned}` : unsigned);
+  }
+  const intPart = unsigned.slice(0, dotIndex);
+  const fracPart = unsigned.slice(dotIndex + 1).replace(/0+$/, "");
+  if (fracPart.length === 0) {
+    return intPart === "0" ? "0" : (negative ? `-${intPart}` : intPart);
+  }
+  return negative ? `-${intPart}.${fracPart}` : `${intPart}.${fracPart}`;
+}
+
+function parseStrictCursorTimestamp(raw: string | null): number | undefined {
+  if (raw === null) return undefined;
+  if (!STRICT_CURSOR_DECIMAL_PATTERN.test(raw)) return Number.NaN;
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed)) return Number.NaN;
+  if (!raw.includes(".")) {
+    return Number.isSafeInteger(parsed) ? (parsed === 0 ? 0 : parsed) : Number.NaN;
+  }
+  const normalized = normalizeDecimalLiteral(raw);
+  return String(parsed) === normalized ? (parsed === 0 ? 0 : parsed) : Number.NaN;
+}
+
+function parseStrictOrderByCreatedAt(raw: string | null): boolean {
+  if (raw === null) return false;
+  if (raw === "true" || raw === "1") return true;
+  if (raw === "false" || raw === "0") return false;
+  throw new Error(`Invalid orderByCreatedAt value "${raw}". Expected true, false, 1, or 0.`);
+}
+
+export function isValidCollaborationEventCursorTimestamp(value: unknown): value is number {
+  if (typeof value !== "number" || !Number.isFinite(value)) return false;
+  if (Number.isInteger(value) && !Number.isSafeInteger(value)) return false;
+  return true;
+}
+
+export function assertValidCollaborationEventCursor(query: {
+  orderByCreatedAt?: boolean;
+  afterCreatedAt?: number;
+  afterId?: string;
+  beforeCreatedAt?: number;
+  beforeId?: string;
+}): void {
+  const hasAfter = query.afterCreatedAt != null || query.afterId != null;
+  const hasBefore = query.beforeCreatedAt != null || query.beforeId != null;
+  if (hasAfter && hasBefore) {
+    throw new Error("Collaboration event pagination cannot combine after and before cursors.");
+  }
+  if (hasBefore && query.orderByCreatedAt) {
+    throw new Error("A descending before cursor cannot be combined with orderByCreatedAt=true.");
+  }
+  if (hasAfter && (!isValidCollaborationEventCursorTimestamp(query.afterCreatedAt) || !query.orderByCreatedAt || !query.afterId?.trim())) {
+    throw new Error("A creation-order cursor requires orderByCreatedAt=true, a valid timestamp, and an event ID.");
+  }
+  if (hasBefore && (!isValidCollaborationEventCursorTimestamp(query.beforeCreatedAt) || !query.beforeId?.trim())) {
+    throw new Error("A descending before cursor requires a valid timestamp and an event ID.");
+  }
+}
+
+export function parseCollaborationEventCursorParams(
+  searchParams: URLSearchParams,
+): Pick<ScoutBrokerCollaborationEventQuery, "orderByCreatedAt" | "afterCreatedAt" | "afterId" | "beforeCreatedAt" | "beforeId"> {
+  return {
+    orderByCreatedAt: parseStrictOrderByCreatedAt(searchParams.get("orderByCreatedAt")),
+    afterCreatedAt: parseStrictCursorTimestamp(searchParams.get("afterCreatedAt")),
+    afterId: searchParams.has("afterId") ? (searchParams.get("afterId") ?? "") : undefined,
+    beforeCreatedAt: parseStrictCursorTimestamp(searchParams.get("beforeCreatedAt")),
+    beforeId: searchParams.has("beforeId") ? (searchParams.get("beforeId") ?? "") : undefined,
+  };
+}
+
 export type ScoutBrokerThreadEventQuery = {
   conversationId: string;
   afterSeq?: number;
@@ -1410,18 +1487,9 @@ export async function maybeReadJsonFromActiveScoutBrokerService<T>(
     if (!service.readCollaborationEvents) {
       return unhandled();
     }
-    const parseCursorTimestamp = (name: string): number | undefined => {
-      if (!url.searchParams.has(name)) return undefined;
-      const raw = url.searchParams.get(name)?.trim() ?? "";
-      return raw ? Number(raw) : Number.NaN;
-    };
     return handled(await service.readCollaborationEvents({
       recordId: trimOrUndefined(url.searchParams.get("recordId")),
-      orderByCreatedAt: url.searchParams.get("orderByCreatedAt") === "true",
-      afterCreatedAt: parseCursorTimestamp("afterCreatedAt"),
-      afterId: url.searchParams.has("afterId") ? (url.searchParams.get("afterId") ?? "") : undefined,
-      beforeCreatedAt: parseCursorTimestamp("beforeCreatedAt"),
-      beforeId: url.searchParams.has("beforeId") ? (url.searchParams.get("beforeId") ?? "") : undefined,
+      ...parseCollaborationEventCursorParams(url.searchParams),
       limit: parseLimit(url.searchParams.get("limit")),
     }) as T);
   }

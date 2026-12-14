@@ -3426,7 +3426,57 @@ test("collaboration event keyset pagination in SQLite enumerates 505 events with
     expect(() => store.listCollaborationEvents({ beforeCreatedAt: 100, beforeId: "evt-0001", orderByCreatedAt: true })).toThrow();
     expect(() => store.listCollaborationEvents({ beforeCreatedAt: 100, beforeId: "evt-0001", afterCreatedAt: 50, afterId: "evt-0000", orderByCreatedAt: true })).toThrow();
     expect(() => store.listCollaborationEvents({ beforeCreatedAt: NaN, beforeId: "evt-0001" })).toThrow();
+    expect(() => store.listCollaborationEvents({ beforeCreatedAt: 9007199254740992, beforeId: "evt-0001" })).toThrow();
+    expect(() => store.listCollaborationEvents({ beforeCreatedAt: Infinity, beforeId: "evt-0001" })).toThrow();
     expect(() => store.listCollaborationEvents({ afterCreatedAt: 100, afterId: "evt-0001" })).toThrow();
+
+    // Fractional stored timestamps (e.g. at: 3.5) paginate cleanly in SQLite.
+    store.recordCollaborationRecord({
+      id: "rec-frac",
+      kind: "work_item",
+      title: "Fractional ts work item",
+      createdById: "agent-1",
+      state: "open",
+      acceptanceState: "none",
+      createdAt: 1,
+      updatedAt: 1,
+    });
+    store.recordCollaborationEvent({ id: "frac-1", recordId: "rec-frac", recordKind: "work_item", kind: "progressed", actorId: "agent-1", at: 3.5 });
+    store.recordCollaborationEvent({ id: "frac-2", recordId: "rec-frac", recordKind: "work_item", kind: "progressed", actorId: "agent-1", at: 3.5 });
+    store.recordCollaborationEvent({ id: "frac-3", recordId: "rec-frac", recordKind: "work_item", kind: "progressed", actorId: "agent-1", at: 4.25 });
+    expect(store.listCollaborationEvents({ recordId: "rec-frac", beforeCreatedAt: 3.5, beforeId: "frac-2" }).map((e) => e.id)).toEqual(["frac-1"]);
+    expect(store.listCollaborationEvents({ recordId: "rec-frac", orderByCreatedAt: true, afterCreatedAt: 3.5, afterId: "frac-1" }).map((e) => e.id)).toEqual(["frac-2", "frac-3"]);
+
+    // Duplicate event.id replaces prior row (matching journal parity on limit=1 unfiltered + filtered reads).
+    const dupStore = createStore();
+    try {
+      dupStore.upsertNode({ id: "node", meshId: "mesh", name: "Test", advertiseScope: "local", registeredAt: 1 });
+      dupStore.upsertActor({ id: "agent-1", kind: "agent", displayName: "Agent 1" });
+      for (const id of ["rec-1", "rec-2"]) {
+        dupStore.recordCollaborationRecord({
+          id,
+          kind: "work_item",
+          title: id,
+          createdById: "agent-1",
+          state: "open",
+          acceptanceState: "none",
+          createdAt: 1,
+          updatedAt: 1,
+        });
+      }
+      dupStore.recordCollaborationEvent({ id: "dup-id", recordId: "rec-1", recordKind: "work_item", kind: "progressed", actorId: "agent-1", at: 10 });
+      dupStore.recordCollaborationEvent({ id: "other-id", recordId: "rec-1", recordKind: "work_item", kind: "progressed", actorId: "agent-1", at: 15 });
+      dupStore.recordCollaborationEvent({ id: "dup-id", recordId: "rec-2", recordKind: "work_item", kind: "progressed", actorId: "agent-1", at: 20 });
+      expect(dupStore.listCollaborationEvents({ recordId: "rec-1" }).map((e) => e.id)).toEqual(["other-id"]);
+      expect(dupStore.listCollaborationEvents({ recordId: "rec-2" }).map((e) => e.id)).toEqual(["dup-id"]);
+      const p1 = dupStore.listCollaborationEvents({ limit: 1 });
+      expect(p1.map((e) => [e.id, e.recordId, e.at])).toEqual([["dup-id", "rec-2", 20]]);
+      const p2 = dupStore.listCollaborationEvents({ limit: 1, beforeCreatedAt: p1[0]!.at, beforeId: p1[0]!.id });
+      expect(p2.map((e) => [e.id, e.recordId, e.at])).toEqual([["other-id", "rec-1", 15]]);
+      expect(dupStore.listCollaborationEvents({ limit: 1, beforeCreatedAt: p2[0]!.at, beforeId: p2[0]!.id })).toEqual([]);
+    } finally {
+      dupStore.close();
+    }
   } finally {
     store.close();
   }

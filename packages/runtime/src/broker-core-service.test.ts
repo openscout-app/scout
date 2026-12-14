@@ -944,15 +944,22 @@ test("collaboration history rejects partial or unstable cursors", async () => {
 });
 
 test("collaboration event queries validate both before and after keyset cursors", async () => {
+  const {
+    maybeReadJsonFromActiveScoutBrokerService,
+    registerActiveScoutBrokerService,
+    unregisterActiveScoutBrokerService,
+  } = await import("./broker-api.js");
   const service = createReadOnlyBrokerCoreService(createRuntimeRegistrySnapshot());
   for (const query of [
     { afterCreatedAt: NaN, afterId: "e1", orderByCreatedAt: true },
-    { afterCreatedAt: 1.5, afterId: "e1", orderByCreatedAt: true },
+    { afterCreatedAt: Infinity, afterId: "e1", orderByCreatedAt: true },
+    { afterCreatedAt: 9007199254740992, afterId: "e1", orderByCreatedAt: true },
     { afterCreatedAt: 1, afterId: "e1" },
     { afterId: "e1", orderByCreatedAt: true },
     { afterCreatedAt: 1, afterId: " ", orderByCreatedAt: true },
     { beforeCreatedAt: NaN, beforeId: "e1" },
-    { beforeCreatedAt: 1.5, beforeId: "e1" },
+    { beforeCreatedAt: -Infinity, beforeId: "e1" },
+    { beforeCreatedAt: 9007199254740992, beforeId: "e1" },
     { beforeCreatedAt: 1 },
     { beforeId: "e1" },
     { beforeCreatedAt: 1, beforeId: " " },
@@ -962,7 +969,35 @@ test("collaboration event queries validate both before and after keyset cursors"
     await expect(service.readCollaborationEvents!(query)).rejects.toThrow();
   }
   expect(await service.readCollaborationEvents!({ beforeCreatedAt: 10, beforeId: "e1" })).toEqual([]);
-  expect(await service.readCollaborationEvents!({ afterCreatedAt: 10, afterId: "e1", orderByCreatedAt: true })).toEqual([]);
+  expect(await service.readCollaborationEvents!({ beforeCreatedAt: 3.5, beforeId: "e1" })).toEqual([]);
+  expect(await service.readCollaborationEvents!({ afterCreatedAt: 3.5, afterId: "e1", orderByCreatedAt: true })).toEqual([]);
+
+  // Active broker service URL shortcut (broker-api.ts) enforces identical strict parsing.
+  const baseUrl = "http://127.0.0.1:43999";
+  registerActiveScoutBrokerService({ ...service, baseUrl });
+  try {
+    for (const badQs of [
+      "beforeCreatedAt=0x10&beforeId=e1",
+      "beforeCreatedAt=1e2&beforeId=e1",
+      "beforeCreatedAt=1.00000000000000001&beforeId=e1",
+      "beforeCreatedAt=9007199254740993&beforeId=e1",
+      "orderByCreatedAt=bad",
+      "orderByCreatedAt=1&beforeCreatedAt=10&beforeId=e1",
+      "orderByCreatedAt=0&afterCreatedAt=10&afterId=e1",
+    ]) {
+      await expect(
+        maybeReadJsonFromActiveScoutBrokerService(baseUrl, `/v1/collaboration/events?${badQs}`),
+      ).rejects.toThrow();
+    }
+    expect(
+      await maybeReadJsonFromActiveScoutBrokerService(baseUrl, "/v1/collaboration/events?orderByCreatedAt=1&afterCreatedAt=3.5&afterId=e1"),
+    ).toEqual({ handled: true, value: [] });
+    expect(
+      await maybeReadJsonFromActiveScoutBrokerService(baseUrl, "/v1/collaboration/events?orderByCreatedAt=0&beforeCreatedAt=3.5&beforeId=e1"),
+    ).toEqual({ handled: true, value: [] });
+  } finally {
+    unregisterActiveScoutBrokerService(baseUrl);
+  }
 });
 
 

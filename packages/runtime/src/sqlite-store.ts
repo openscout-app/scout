@@ -4288,6 +4288,9 @@ export class SQLiteControlPlaneStore {
     beforeCreatedAt?: number;
     beforeId?: string;
   } = {}): CollaborationEvent[] {
+    const isValidTs = (value: unknown): value is number => (
+      typeof value === "number" && Number.isFinite(value) && (!Number.isInteger(value) || Number.isSafeInteger(value))
+    );
     const hasAfter = options.afterCreatedAt != null || options.afterId != null;
     const hasBefore = options.beforeCreatedAt != null || options.beforeId != null;
     if (hasAfter && hasBefore) {
@@ -4296,10 +4299,10 @@ export class SQLiteControlPlaneStore {
     if (hasBefore && options.orderByCreatedAt) {
       throw new Error("A descending before cursor cannot be combined with orderByCreatedAt=true.");
     }
-    if (hasAfter && (!Number.isSafeInteger(options.afterCreatedAt) || !options.orderByCreatedAt || !options.afterId?.trim())) {
+    if (hasAfter && (!isValidTs(options.afterCreatedAt) || !options.orderByCreatedAt || !options.afterId?.trim())) {
       throw new Error("A creation-order cursor requires orderByCreatedAt=true, a valid timestamp, and an event ID.");
     }
-    if (hasBefore && (!Number.isSafeInteger(options.beforeCreatedAt) || !options.beforeId?.trim())) {
+    if (hasBefore && (!isValidTs(options.beforeCreatedAt) || !options.beforeId?.trim())) {
       throw new Error("A descending before cursor requires a valid timestamp and an event ID.");
     }
 
