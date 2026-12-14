@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, rmSync, statSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -14,8 +14,9 @@ import {
   openSpineBenchDb,
   runSpineGate,
   seedTortureFixture,
-  SpineBenchQueries,
   SPINE_BENCH_PRESETS,
+  SPINE_READ_SQL,
+  SpineBenchQueries,
 } from "./index.js";
 
 function withTempDir<T>(prefix: string, fn: (dir: string) => T): T {
@@ -254,5 +255,322 @@ describe("Wave 0 spine torture fixture and gate:spine harness", () => {
     expect(formatted).toContain("EXPLAIN QUERY PLAN Audit");
     expect(formatted).toContain("Legacy InMemoryControlRuntime");
     expect(formatted).toContain("Hard Kernel Exit Gates:");
+  });
+
+  test("B1 regression: JSON-escaping expansion stays strictly <= 256 KiB across thread, conversation, and changes pages", () => {
+    withTempDir("scout-spine-b1-", (dir) => {
+      const db = openSpineBenchDb(join(dir, "spine.sqlite"));
+      const blobDir = join(dir, "blobs");
+      try {
+        initSpineBenchSchema(db, {
+          storeId: "store-b1",
+          storeEpoch: 1,
+          nodeId: "node-000",
+          createdAt: BENCH_ANCHOR_NOW_MS,
+        });
+        db.query(
+          `INSERT INTO conversation (id, kind, title, visibility, share_mode, authority_node_id, last_seq, last_message_id, last_message_at, message_count, preview_text, created_at, rev)
+           VALUES ('conv-b1', 'channel', 'Escaping Thread', 'workspace', 'local', 'node-000', 0, NULL, ?, 0, '', ?, 1)`,
+        ).run(BENCH_ANCHOR_NOW_MS, BENCH_ANCHOR_NOW_MS);
+
+        const queries = new SpineBenchQueries(db, { blobDir });
+        // Exact Codex counterexample: 63,000 UTF-8 bytes each, expanding to ~84 KiB when `\n` is JSON-escaped.
+        const escapedBody = "é\n".repeat(21_000);
+        expect(Buffer.byteLength(escapedBody, "utf8")).toBe(63_000);
+        expect(Buffer.byteLength(escapedBody, "utf8")).toBeLessThanOrEqual(INLINE_BODY_MAX_BYTES);
+
+        for (let i = 1; i <= 4; i += 1) {
+          queries.appendMessageImmediate({
+            requesterId: "actor-operator",
+            requestId: `b1-req-${i}`,
+            conversationId: "conv-b1",
+            messageId: `msg-b1-${i}`,
+            actorId: "actor-operator",
+            originNodeId: "node-000",
+            messageClass: "agent",
+            body: escapedBody,
+            createdAt: BENCH_ANCHOR_NOW_MS + i,
+            commitTs: BENCH_ANCHOR_NOW_MS + i,
+          });
+        }
+
+        // Thread page pagination must strictly obey <= 256 KiB and walk all 4 messages.
+        const seenThreadIds: string[] = [];
+        let beforeSeq = Number.MAX_SAFE_INTEGER;
+        let pages = 0;
+        while (pages < 10) {
+          pages += 1;
+          const page = queries.readThreadPageJson("conv-b1", beforeSeq, 50, MAX_PAGE_RESPONSE_BYTES);
+          expect(page.bytes).toBe(Buffer.byteLength(page.json, "utf8"));
+          expect(page.bytes).toBeLessThanOrEqual(MAX_PAGE_RESPONSE_BYTES);
+          const parsed = JSON.parse(page.json) as { items: Array<{ id: string }>; nextBeforeSeq: number | null; hasMore: boolean };
+          for (const item of parsed.items) {
+            seenThreadIds.push(item.id);
+          }
+          if (!parsed.hasMore || parsed.nextBeforeSeq === null) break;
+          beforeSeq = parsed.nextBeforeSeq;
+        }
+        expect(seenThreadIds).toEqual(["msg-b1-4", "msg-b1-3", "msg-b1-2", "msg-b1-1"]);
+
+        // Changes catch-up must also strictly obey <= 256 KiB.
+        const changesPage = queries.readChangesJson(0, 500, MAX_PAGE_RESPONSE_BYTES);
+        expect(changesPage.bytes).toBe(Buffer.byteLength(changesPage.json, "utf8"));
+        expect(changesPage.bytes).toBeLessThanOrEqual(MAX_PAGE_RESPONSE_BYTES);
+        expect(() => JSON.parse(changesPage.json)).not.toThrow();
+
+        // Conversation list must also enforce exact serialized UTF-8 byte cap.
+        const escapedTitle = '"\n'.repeat(2_000);
+        for (let i = 0; i < 60; i += 1) {
+          db.query(
+            `INSERT INTO conversation (id, kind, title, visibility, share_mode, authority_node_id, last_seq, last_message_id, last_message_at, message_count, preview_text, created_at, rev)
+             VALUES (?, 'channel', ?, 'workspace', 'local', 'node-000', ?, NULL, ?, 1, ?, ?, 1)`,
+          ).run(`conv-cap-${i}`, escapedTitle, 1_000 + i, BENCH_ANCHOR_NOW_MS, escapedTitle, BENCH_ANCHOR_NOW_MS);
+        }
+        const convPage = queries.readRecentConversationsJson(100, MAX_PAGE_RESPONSE_BYTES);
+        expect(convPage.bytes).toBe(Buffer.byteLength(convPage.json, "utf8"));
+        expect(convPage.bytes).toBeLessThanOrEqual(MAX_PAGE_RESPONSE_BYTES);
+        expect(convPage.hasMore).toBe(true);
+        expect(convPage.count).toBeGreaterThan(0);
+        expect(convPage.count).toBeLessThan(61);
+      } finally {
+        db.close();
+      }
+    });
+  });
+
+  test("B2 regression: oversized UTF-8 append (> 64 KiB) externalizes to content-addressed blob before commit", () => {
+    withTempDir("scout-spine-b2-", (dir) => {
+      const db = openSpineBenchDb(join(dir, "spine.sqlite"));
+      const blobDir = join(dir, "blobs");
+      try {
+        initSpineBenchSchema(db, {
+          storeId: "store-b2",
+          storeEpoch: 1,
+          nodeId: "node-000",
+          createdAt: BENCH_ANCHOR_NOW_MS,
+        });
+        db.query(
+          `INSERT INTO conversation (id, kind, title, visibility, share_mode, authority_node_id, last_seq, last_message_id, last_message_at, message_count, preview_text, created_at, rev)
+           VALUES ('conv-b2', 'channel', 'Blob Boundary', 'workspace', 'local', 'node-000', 0, NULL, ?, 0, '', ?, 1)`,
+        ).run(BENCH_ANCHOR_NOW_MS, BENCH_ANCHOR_NOW_MS);
+
+        // Exact Codex counterexample: 32,768 'é' (2 bytes each) + 'x' = 65,537 UTF-8 bytes (> 65,536).
+        const oversizedUtf8 = "é".repeat(32_768) + "x";
+        expect(Buffer.byteLength(oversizedUtf8, "utf8")).toBe(65_537);
+
+        // Appending oversized body without blobDir must fail explicitly rather than corrupting state.
+        const queriesWithoutBlobDir = new SpineBenchQueries(db);
+        expect(() =>
+          queriesWithoutBlobDir.appendMessageImmediate({
+            requesterId: "actor-operator",
+            requestId: "b2-no-blob-dir",
+            conversationId: "conv-b2",
+            messageId: "msg-b2-fail",
+            actorId: "actor-operator",
+            originNodeId: "node-000",
+            messageClass: "agent",
+            body: oversizedUtf8,
+            createdAt: BENCH_ANCHOR_NOW_MS,
+            commitTs: BENCH_ANCHOR_NOW_MS,
+          }),
+        ).toThrow(/blobDir/i);
+
+        const queries = new SpineBenchQueries(db, { blobDir });
+        const appended = queries.appendMessageImmediate({
+          requesterId: "actor-operator",
+          requestId: "b2-req-1",
+          conversationId: "conv-b2",
+          messageId: "msg-b2-1",
+          actorId: "actor-operator",
+          originNodeId: "node-000",
+          messageClass: "agent",
+          body: oversizedUtf8,
+          createdAt: BENCH_ANCHOR_NOW_MS,
+          commitTs: BENCH_ANCHOR_NOW_MS,
+        });
+
+        expect(appended.deduplicated).toBe(false);
+        expect(appended.bodyRefOnly).toBe(true);
+        expect(appended.bodyBytes).toBe(65_537);
+        expect(appended.bodySha256).toMatch(/^[0-9a-f]{64}$/);
+
+        const stored = queries.readMessageById("msg-b2-1")!;
+        expect(stored.body).toBeNull();
+        expect(stored.body_ref_only).toBe(1);
+        expect(stored.body_bytes).toBe(65_537);
+        expect(stored.body_sha256).toBe(appended.bodySha256);
+
+        const blobPath = join(blobDir, appended.bodySha256!.slice(0, 2), appended.bodySha256!);
+        expect(existsSync(blobPath)).toBe(true);
+        expect(readFileSync(blobPath, "utf8")).toBe(oversizedUtf8);
+
+        // Changes catch-up emits refOnly: true with matching bodySha256.
+        const changes = JSON.parse(queries.readChangesJson(0, 50).json) as {
+          changes: Array<{ id: string; refOnly: boolean; record?: { bodySha256?: string; bodyBytes?: number } }>;
+        };
+        const entry = changes.changes.find((c) => c.id === "msg-b2-1")!;
+        expect(entry.refOnly).toBe(true);
+        expect(entry.record?.bodySha256).toBe(appended.bodySha256);
+        expect(entry.record?.bodyBytes).toBe(65_537);
+      } finally {
+        db.close();
+      }
+    });
+  });
+
+  test("B3 regression: EQP rejects aliased AS constant / AS subquery scans and audits canonical SPINE_READ_SQL including deep cursor", () => {
+    withTempDir("scout-spine-b3-", (dir) => {
+      const db = openSpineBenchDb(join(dir, "spine.sqlite"));
+      try {
+        initSpineBenchSchema(db, {
+          storeId: "store-b3",
+          storeEpoch: 1,
+          nodeId: "node-000",
+          createdAt: BENCH_ANCHOR_NOW_MS,
+        });
+        const queries = new SpineBenchQueries(db);
+
+        // Exact Codex counterexamples: table aliases named `constant` or `subquery`.
+        const aliasConstant = inspectQueryPlan(db, {
+          name: "alias_constant_scan",
+          sql: "SELECT * FROM message AS constant WHERE actor_id = ?",
+          params: ["1"],
+        });
+        expect(aliasConstant.passed).toBe(false);
+        expect(aliasConstant.violations.some((v) => v.kind === "full_table_scan")).toBe(true);
+
+        const aliasSubquery = inspectQueryPlan(db, {
+          name: "alias_subquery_scan",
+          sql: "SELECT * FROM message AS subquery WHERE actor_id = ?",
+          params: ["1"],
+        });
+        expect(aliasSubquery.passed).toBe(false);
+        expect(aliasSubquery.violations.some((v) => v.kind === "full_table_scan")).toBe(true);
+
+        const wrappedSubquery = inspectQueryPlan(db, {
+          name: "wrapped_subquery_scan",
+          sql: "SELECT * FROM (SELECT id, actor_id FROM message) AS subquery WHERE actor_id = ?",
+          params: ["1"],
+        });
+        expect(wrappedSubquery.passed).toBe(false);
+        expect(wrappedSubquery.violations.some((v) => v.kind === "full_table_scan")).toBe(true);
+
+        // Canonical query catalog shares SPINE_READ_SQL directly and includes thread_deep_cursor.
+        const catalog = queries.indexedReadQueries({
+          conversationId: "conv-0",
+          messageId: "msg-0",
+          actorId: "actor-0",
+          flightId: "flt-0",
+          invocationId: "inv-0",
+          requesterId: "actor-0",
+          requestId: "req-0",
+          idem: "idem-0",
+          afterSeq: 0,
+          nowMs: BENCH_ANCHOR_NOW_MS,
+        });
+        const deepCursorQuery = catalog.find((q) => q.name === "thread_deep_cursor");
+        expect(deepCursorQuery).toBeDefined();
+        expect(deepCursorQuery!.sql).toBe(SPINE_READ_SQL.threadDeepCursor);
+        expect(new Set(catalog.map((q) => q.sql))).toEqual(new Set(Object.values(SPINE_READ_SQL)));
+
+        const report = assertZeroFullScans(db, catalog);
+        expect(report.passed).toBe(true);
+      } finally {
+        db.close();
+      }
+    });
+  });
+
+  test("B4 regression: changes pagination preserves ascending seq and never skips seq 5 when collapsing repeated (coll, id)", () => {
+    withTempDir("scout-spine-b4-", (dir) => {
+      const db = openSpineBenchDb(join(dir, "spine.sqlite"));
+      const blobDir = join(dir, "blobs");
+      try {
+        initSpineBenchSchema(db, {
+          storeId: "store-b4",
+          storeEpoch: 1,
+          nodeId: "node-000",
+          createdAt: BENCH_ANCHOR_NOW_MS,
+        });
+        db.query(
+          `INSERT INTO conversation (id, kind, title, visibility, share_mode, authority_node_id, last_seq, last_message_id, last_message_at, message_count, preview_text, created_at, rev)
+           VALUES ('conv-b4', 'channel', 'Collapse Pagination', 'workspace', 'local', 'node-000', 0, NULL, ?, 0, '', ?, 1)`,
+        ).run(BENCH_ANCHOR_NOW_MS, BENCH_ANCHOR_NOW_MS);
+
+        const queries = new SpineBenchQueries(db, { blobDir });
+        // Exact Codex repro: 5 messages of 65,080 bytes each (seq 1..5) + 6th log entry updating msg-1.
+        const body65080 = "a".repeat(65_080);
+        for (let i = 1; i <= 5; i += 1) {
+          const res = queries.appendMessageImmediate({
+            requesterId: "actor-operator",
+            requestId: `b4-req-${i}`,
+            conversationId: "conv-b4",
+            messageId: `msg-b4-${i}`,
+            actorId: "actor-operator",
+            originNodeId: "node-000",
+            messageClass: "agent",
+            body: body65080,
+            createdAt: BENCH_ANCHOR_NOW_MS + i,
+            commitTs: BENCH_ANCHOR_NOW_MS + i,
+          });
+          expect(res.seq).toBe(i);
+        }
+
+        // 6th log entry updates msg-b4-1 (same (coll, id) as seq 1).
+        const logRes = db
+          .query(`INSERT INTO log (ts, coll, id, rev, op, idem) VALUES (?, 'message', 'msg-b4-1', 2, 'upsert', 'b4-update-1')`)
+          .run(BENCH_ANCHOR_NOW_MS + 6) as { lastInsertRowid: number | bigint };
+        expect(Number(logRes.lastInsertRowid)).toBe(6);
+
+        // Verify pagination across default 256 KiB cap, tight byte caps, and multi-page splits.
+        for (const maxBytes of [MAX_PAGE_RESPONSE_BYTES, 260_000, 140_000, 350]) {
+          const seenById = new Map<string, number>();
+          let cursor = 0;
+          let pageCount = 0;
+
+          while (pageCount < 20) {
+            pageCount += 1;
+            const page = queries.readChangesJson(cursor, 500, maxBytes);
+            expect(page.bytes).toBe(Buffer.byteLength(page.json, "utf8"));
+            expect(page.bytes).toBeLessThanOrEqual(maxBytes);
+
+            const parsed = JSON.parse(page.json) as {
+              afterSeq: number;
+              lastSeq: number;
+              hasMore: boolean;
+              changes: Array<{ seq: number; id: string }>;
+            };
+
+            // Every emitted page must have strictly ascending seq <= lastSeq and > afterSeq.
+            let prevSeq = parsed.afterSeq;
+            for (const change of parsed.changes) {
+              expect(change.seq).toBeGreaterThan(prevSeq);
+              expect(change.seq).toBeLessThanOrEqual(parsed.lastSeq);
+              prevSeq = change.seq;
+              seenById.set(change.id, change.seq);
+            }
+
+            const stalled = parsed.lastSeq === cursor;
+            cursor = parsed.lastSeq;
+            if (!parsed.hasMore || stalled) {
+              break;
+            }
+          }
+
+          if (maxBytes <= 350) {
+            expect(pageCount).toBeGreaterThan(1);
+          }
+          expect(cursor).toBe(6);
+          // Every message 1..5 must be observed with its latest seq (msg-b4-5 at seq 5 MUST NOT be skipped!).
+          expect(seenById.get("msg-b4-1")).toBe(6);
+          expect(seenById.get("msg-b4-2")).toBe(2);
+          expect(seenById.get("msg-b4-3")).toBe(3);
+          expect(seenById.get("msg-b4-4")).toBe(4);
+          expect(seenById.get("msg-b4-5")).toBe(5);
+        }
+      } finally {
+        db.close();
+      }
+    });
   });
 });

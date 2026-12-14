@@ -178,8 +178,8 @@ export function runSpineGate(options: RunSpineGateOptions = {}): SpineGateReport
     const coldOpenStart = performance.now();
     const readerDb = openSpineBenchDb(dbPath, { readonly: true });
     const writerDb = openSpineBenchDb(dbPath, { syncMode });
-    const readerQueries = new SpineBenchQueries(readerDb);
-    const writerQueries = new SpineBenchQueries(writerDb);
+    const readerQueries = new SpineBenchQueries(readerDb, { blobDir });
+    const writerQueries = new SpineBenchQueries(writerDb, { blobDir });
     const head = readerQueries.readHead();
     const coldOpenMs = round3(performance.now() - coldOpenStart);
     if (head.seq !== manifest.finalSeq) {
@@ -337,6 +337,13 @@ export function runSpineGate(options: RunSpineGateOptions = {}): SpineGateReport
         measured: formatMs(conversationList100.p99Ms),
         target: "< 10.000 ms",
         passed: conversationList100.p99Ms < 10,
+      },
+      {
+        id: "conversation_list_bytes",
+        label: "Conversation list max payload",
+        measured: formatBytes(conversationList100MaxBytes),
+        target: `<= ${formatBytes(MAX_PAGE_RESPONSE_BYTES)}`,
+        passed: conversationList100MaxBytes <= MAX_PAGE_RESPONSE_BYTES,
       },
       {
         id: "changes_catchup_p99",

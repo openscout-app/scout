@@ -74,12 +74,14 @@ export function detectQueryPlanViolations(detail: string): QueryPlanViolation[] 
   }
 
   // Detect table scans that do not traverse a declared index or primary key.
+  // Only allow explicit declared index/PK scans or SQLite's exact scalar
+  // `SCAN CONSTANT ROW` (never table aliases such as `AS constant` or `AS subquery`).
   if (/^SCAN\s+/i.test(trimmed)) {
     const usesDeclaredIndex =
       /\bUSING\s+(?:COVERING\s+)?INDEX\b/i.test(trimmed)
       || /\bUSING\s+(?:INTEGER\s+)?PRIMARY\s+KEY\b/i.test(trimmed);
-    const isSubqueryOrCte = /^SCAN\s+(?:SUBQUERY|CONSTANT|MATERIALIZE|CO-ROUTINE)\b/i.test(trimmed);
-    if (!usesDeclaredIndex && !isSubqueryOrCte) {
+    const isExactConstantRow = /^SCAN\s+CONSTANT\s+ROW$/i.test(trimmed);
+    if (!usesDeclaredIndex && !isExactConstantRow) {
       violations.push({
         kind: "full_table_scan",
         detail: trimmed,

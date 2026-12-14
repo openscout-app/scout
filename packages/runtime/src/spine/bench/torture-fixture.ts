@@ -768,7 +768,7 @@ export function seedTortureFixture(
   });
 
   // 4. Verify idempotent duplicate command replay adds zero rows and returns original seq.
-  const queries = new SpineBenchQueries(db);
+  const queries = new SpineBenchQueries(db, { blobDir });
   const logCountBefore = (db.query<{ c: number }>("SELECT COUNT(*) AS c FROM log").get()?.c) ?? 0;
   let duplicateReplaysChecked = 0;
   for (let i = 0; i < sampleReceipts.length; i += 1) {
