@@ -9,7 +9,9 @@ import { openRuntimeSqliteDatabase } from "../sqlite-adapter.js";
 import {
   applyEntriesToLegacyState,
   createEmptyLegacyReplayState,
+  createSpineShadowBatchOverlay,
   formatReplayScorecard,
+  memberCompositeId,
   openSpineKernel,
   runSpineReplay,
   SPINE_INLINE_BODY_LIMIT_BYTES,
@@ -273,7 +275,7 @@ describe("Spine Shadow Mirror & Real-History Replay CLI", () => {
       expect(report.counts.actors!.matched).toBe(2);
       expect(report.counts.endpoints!.matched).toBe(2);
       expect(report.counts.conversations!.matched).toBe(1);
-      expect(report.counts.members!.matched).toBe(1);
+      expect(report.counts.members!.matched).toBe(2);
       expect(report.counts.messages!.matched).toBe(2);
       expect(report.counts.invocations!.matched).toBe(1);
       expect(report.counts.flights!.matched).toBe(1);
@@ -297,6 +299,204 @@ describe("Spine Shadow Mirror & Real-History Replay CLI", () => {
       expect(actorDrift.divergences.some((d) => d.collection === "actors" && d.id === "actor_op" && d.kind === "hash_mismatch")).toBe(true);
     } finally {
       kernel.close();
+    }
+  });
+
+  test("keeps Spine member collection authoritative on conversation.upsert add/remove and preserves read cursors (single batch, multi-commit, and multi-frame overlay)", () => {
+    const convId = "conv_member_sync";
+    const step1AddBoth: BrokerJournalEntry = {
+      kind: "conversation.upsert",
+      conversation: {
+        id: convId,
+        kind: "direct",
+        title: "Sync Room",
+        visibility: "private",
+        shareMode: "local",
+        authorityNodeId: "node_alpha",
+        participantIds: ["agent-1", "operator"],
+        createdAt: 1000,
+      },
+    };
+    const step2ReadCursor: BrokerJournalEntry = {
+      kind: "conversation.read_cursor.upsert",
+      cursor: {
+        conversationId: convId,
+        actorId: "operator",
+        lastReadMessageId: "msg_7",
+        lastReadSeq: 7,
+        lastReadAt: 2500,
+        updatedAt: 2500,
+      },
+    };
+    const step2bUnchangedParticipants: BrokerJournalEntry = {
+      kind: "conversation.upsert",
+      conversation: {
+        id: convId,
+        kind: "direct",
+        title: "Sync Room Renamed",
+        visibility: "private",
+        shareMode: "local",
+        authorityNodeId: "node_alpha",
+        participantIds: ["agent-1", "operator"],
+        createdAt: 1000,
+      },
+    };
+    const step3RemoveOperator: BrokerJournalEntry = {
+      kind: "conversation.upsert",
+      conversation: {
+        id: convId,
+        kind: "direct",
+        title: "Sync Room Renamed",
+        visibility: "private",
+        shareMode: "local",
+        authorityNodeId: "node_alpha",
+        participantIds: ["agent-1"],
+        createdAt: 1000,
+      },
+    };
+    const step4ReaddOperator: BrokerJournalEntry = {
+      kind: "conversation.upsert",
+      conversation: {
+        id: convId,
+        kind: "direct",
+        title: "Sync Room Renamed",
+        visibility: "private",
+        shareMode: "local",
+        authorityNodeId: "node_alpha",
+        participantIds: ["agent-1", "operator"],
+        createdAt: 1000,
+      },
+    };
+
+    // 1. Across separate commits (step-by-step assertions + cursor preservation + removal + re-add).
+    const dirMulti = makeTempDir("scout-spine-member-multi-");
+    const kernelMulti = openSpineKernel({ dbPath: join(dirMulti, "spine.sqlite"), nodeId: "node_alpha" });
+    try {
+      const mirror = kernelMulti.createShadowMirror();
+      const legacy = createEmptyLegacyReplayState();
+
+      // Step 1: conversation.upsert(["agent-1", "operator"]) -> both members materialized.
+      applyEntriesToLegacyState(legacy, [step1AddBoth]);
+      mirror.mirrorEntries([step1AddBoth]);
+      const afterStep1 = kernelMulti.reader.list("member", { conversationId: convId }).items;
+      expect(afterStep1.map((m) => m.actorId)).toEqual(["agent-1", "operator"]);
+      expect(verifyShadowEquivalence(legacy, kernelMulti.reader).ok).toBe(true);
+
+      // Step 2: conversation.read_cursor.upsert("operator") -> preserves both members + cursor fields.
+      applyEntriesToLegacyState(legacy, [step2ReadCursor]);
+      mirror.mirrorEntries([step2ReadCursor]);
+      const afterStep2 = kernelMulti.reader.list("member", { conversationId: convId }).items;
+      expect(afterStep2.map((m) => m.actorId)).toEqual(["agent-1", "operator"]);
+      const opAfterStep2 = kernelMulti.reader.get("member", memberCompositeId(convId, "operator")).record!;
+      expect(opAfterStep2.readSeq).toBe(7);
+      expect(opAfterStep2.lastReadSeq).toBe(7);
+      expect(opAfterStep2.lastReadAt).toBe(2500);
+      expect(opAfterStep2.lastReadMessageId).toBe("msg_7");
+      expect(opAfterStep2.updatedAt).toBe(2500);
+      expect(verifyShadowEquivalence(legacy, kernelMulti.reader).ok).toBe(true);
+
+      // Step 2b: re-upsert unchanged participantIds -> does NOT overwrite operator read cursor or emit extra member.put.
+      const seqBeforeReupsert = kernelMulti.reader.head().seq;
+      applyEntriesToLegacyState(legacy, [step2bUnchangedParticipants]);
+      mirror.mirrorEntries([step2bUnchangedParticipants]);
+      expect(kernelMulti.reader.head().seq).toBe(seqBeforeReupsert + 1);
+      const opAfterReupsert = kernelMulti.reader.get("member", memberCompositeId(convId, "operator")).record!;
+      expect(opAfterReupsert.readSeq).toBe(7);
+      expect(opAfterReupsert.lastReadSeq).toBe(7);
+      expect(opAfterReupsert.lastReadAt).toBe(2500);
+      expect(opAfterReupsert.lastReadMessageId).toBe("msg_7");
+      expect(opAfterReupsert.updatedAt).toBe(2500);
+      expect(verifyShadowEquivalence(legacy, kernelMulti.reader).ok).toBe(true);
+
+      // Step 3: conversation.upsert(["agent-1"]) -> deletes stale "operator" member row.
+      applyEntriesToLegacyState(legacy, [step3RemoveOperator]);
+      mirror.mirrorEntries([step3RemoveOperator]);
+      const afterStep3 = kernelMulti.reader.list("member", { conversationId: convId }).items;
+      expect(afterStep3.map((m) => m.actorId)).toEqual(["agent-1"]);
+      expect(kernelMulti.reader.get("member", memberCompositeId(convId, "operator")).record).toBeNull();
+      const reportStep3 = verifyShadowEquivalence(legacy, kernelMulti.reader);
+      expect(reportStep3.ok).toBe(true);
+      expect(reportStep3.divergences).toEqual([]);
+      expect(reportStep3.counts.members!.matched).toBe(1);
+
+      // Step 4: re-adding "operator" creates a fresh default member row.
+      applyEntriesToLegacyState(legacy, [step4ReaddOperator]);
+      mirror.mirrorEntries([step4ReaddOperator]);
+      const afterStep4 = kernelMulti.reader.list("member", { conversationId: convId }).items;
+      expect(afterStep4.map((m) => m.actorId)).toEqual(["agent-1", "operator"]);
+      const opAfterReadd = kernelMulti.reader.get("member", memberCompositeId(convId, "operator")).record!;
+      expect(opAfterReadd.readSeq).toBe(0);
+      expect(opAfterReadd.lastReadAt).toBe(0);
+      expect(opAfterReadd.lastReadMessageId).toBeNull();
+      const reportStep4 = verifyShadowEquivalence(legacy, kernelMulti.reader);
+      expect(reportStep4.ok).toBe(true);
+      expect(reportStep4.counts.members!.matched).toBe(2);
+    } finally {
+      kernelMulti.close();
+    }
+
+    // 2. Within ONE single mirrorEntries() batch: must produce identical final member set.
+    const dirSingle = makeTempDir("scout-spine-member-single-");
+    const kernelSingle = openSpineKernel({ dbPath: join(dirSingle, "spine.sqlite"), nodeId: "node_alpha" });
+    try {
+      const mirror = kernelSingle.createShadowMirror();
+      const legacy = createEmptyLegacyReplayState();
+      const entries = [step1AddBoth, step2ReadCursor, step2bUnchangedParticipants, step3RemoveOperator];
+      applyEntriesToLegacyState(legacy, entries);
+      mirror.mirrorEntries(entries);
+
+      const members = kernelSingle.reader.list("member", { conversationId: convId }).items;
+      expect(members.map((m) => m.actorId)).toEqual(["agent-1"]);
+      expect(kernelSingle.reader.get("member", memberCompositeId(convId, "operator")).record).toBeNull();
+      const report = verifyShadowEquivalence(legacy, kernelSingle.reader);
+      expect(report.ok).toBe(true);
+      expect(report.divergences).toEqual([]);
+      expect(report.counts.members!.matched).toBe(1);
+    } finally {
+      kernelSingle.close();
+    }
+
+    // 3. Multi-frame uncommitted overlay (translateValidatedFrame + commitPretranslatedBatch).
+    const dirFrames = makeTempDir("scout-spine-member-frames-");
+    const kernelFrames = openSpineKernel({ dbPath: join(dirFrames, "spine.sqlite"), nodeId: "node_alpha" });
+    try {
+      const mirror = kernelFrames.createShadowMirror();
+      const legacy = createEmptyLegacyReplayState();
+      const frames: BrokerJournalEntry[][] = [
+        [step1AddBoth],
+        [step2ReadCursor],
+        [step2bUnchangedParticipants],
+        [step3RemoveOperator],
+      ];
+      let overlay = createSpineShadowBatchOverlay();
+      const commands = [];
+      let mirroredEntries = 0;
+      let ignoredEntries = 0;
+      let entryIndex = 0;
+      for (const frame of frames) {
+        applyEntriesToLegacyState(legacy, frame);
+        const translated = mirror.translateValidatedFrame(frame, {
+          idemPrefix: "frames",
+          startEntryIndex: entryIndex,
+          overlay,
+        });
+        overlay = translated.nextOverlay;
+        commands.push(...translated.commands);
+        mirroredEntries += translated.mirroredEntries;
+        ignoredEntries += translated.ignoredEntries;
+        entryIndex += frame.length;
+      }
+      mirror.commitPretranslatedBatch(commands, { mirroredEntries, ignoredEntries });
+
+      const members = kernelFrames.reader.list("member", { conversationId: convId }).items;
+      expect(members.map((m) => m.actorId)).toEqual(["agent-1"]);
+      expect(kernelFrames.reader.get("member", memberCompositeId(convId, "operator")).record).toBeNull();
+      const report = verifyShadowEquivalence(legacy, kernelFrames.reader);
+      expect(report.ok).toBe(true);
+      expect(report.divergences).toEqual([]);
+      expect(report.counts.members!.matched).toBe(1);
+    } finally {
+      kernelFrames.close();
     }
   });
 

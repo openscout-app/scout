@@ -486,6 +486,8 @@ export type SpineShadowBatchOverlay = {
   deliveries: Map<string, SpineDeliveryRecord | null>;
   /** Authoritative latest owner actorId per endpoint id (`null` = deleted tombstone). */
   endpointOwnerById: Map<string, string | null>;
+  /** Authoritative latest member record per (conversationId, actorId) (`null` = deleted tombstone). */
+  membersByConversation: Map<string, Map<string, SpineMemberRecord | null>>;
 };
 
 export function createSpineShadowBatchOverlay(): SpineShadowBatchOverlay {
@@ -493,14 +495,20 @@ export function createSpineShadowBatchOverlay(): SpineShadowBatchOverlay {
     actors: new Map(),
     deliveries: new Map(),
     endpointOwnerById: new Map(),
+    membersByConversation: new Map(),
   };
 }
 
 export function cloneSpineShadowBatchOverlay(parent: SpineShadowBatchOverlay): SpineShadowBatchOverlay {
+  const membersByConversation = new Map<string, Map<string, SpineMemberRecord | null>>();
+  for (const [conversationId, members] of parent.membersByConversation) {
+    membersByConversation.set(conversationId, new Map(members));
+  }
   return {
     actors: new Map(parent.actors),
     deliveries: new Map(parent.deliveries),
     endpointOwnerById: new Map(parent.endpointOwnerById),
+    membersByConversation,
   };
 }
 
@@ -653,6 +661,51 @@ export class SpineShadowMirror implements BrokerCommittedEntryPublisher {
       return [...ids];
     };
 
+    const readMember = (conversationId: string, actorId: string): SpineMemberRecord | null => {
+      const convOverlay = overlay.membersByConversation.get(conversationId);
+      if (convOverlay?.has(actorId)) {
+        return convOverlay.get(actorId)!;
+      }
+      return this.reader.get("member", memberCompositeId(conversationId, actorId)).record as SpineMemberRecord | null;
+    };
+
+    const setMember = (conversationId: string, actorId: string, record: SpineMemberRecord | null): void => {
+      let convOverlay = overlay.membersByConversation.get(conversationId);
+      if (!convOverlay) {
+        convOverlay = new Map();
+        overlay.membersByConversation.set(conversationId, convOverlay);
+      }
+      convOverlay.set(actorId, record);
+    };
+
+    const listMemberActorIdsForConversation = (conversationId: string): Set<string> => {
+      const convOverlay = overlay.membersByConversation.get(conversationId);
+      const actorIds = new Set<string>();
+      let cursor: string | null = null;
+      do {
+        const page = this.reader.list("member", { conversationId }, { before: cursor, limit: 500 });
+        for (const member of page.items) {
+          const actorId = member.actorId as string;
+          if (convOverlay?.has(actorId)) {
+            if (convOverlay.get(actorId) !== null) {
+              actorIds.add(actorId);
+            }
+          } else {
+            actorIds.add(actorId);
+          }
+        }
+        cursor = page.nextCursor;
+      } while (cursor);
+      if (convOverlay) {
+        for (const [actorId, rec] of convOverlay) {
+          if (rec !== null) {
+            actorIds.add(actorId);
+          }
+        }
+      }
+      return actorIds;
+    };
+
     return {
       readActor,
       setActor: (id: string, rec: SpineRecordObject | null) => overlay.actors.set(id, rec),
@@ -665,6 +718,9 @@ export class SpineShadowMirror implements BrokerCommittedEntryPublisher {
         overlay.endpointOwnerById.set(epId, null);
       },
       listEndpointIdsForActor,
+      readMember,
+      setMember,
+      listMemberActorIdsForConversation,
     };
   }
 
@@ -743,6 +799,9 @@ export class SpineShadowMirror implements BrokerCommittedEntryPublisher {
       trackEndpointUpsert: (actorId: string, epId: string) => void;
       trackEndpointDelete: (epId: string) => void;
       listEndpointIdsForActor: (actorId: string) => string[];
+      readMember: (conversationId: string, actorId: string) => SpineMemberRecord | null;
+      setMember: (conversationId: string, actorId: string, record: SpineMemberRecord | null) => void;
+      listMemberActorIdsForConversation: (conversationId: string) => Set<string>;
     },
   ): SpineCommand[] {
     switch (entry.kind) {
@@ -868,22 +927,85 @@ export class SpineShadowMirror implements BrokerCommittedEntryPublisher {
       case "conversation.upsert": {
         const conv = entry.conversation;
         const record: SpineConversationRecord = { ...conv };
-        return [{
+        const cmds: SpineCommand[] = [{
           op: "conversation.put",
           idem: makeIdem(entry.kind, conv.id),
           record,
         }];
+
+        const currentMembers = overlay.listMemberActorIdsForConversation(conv.id);
+        const nextParticipants = new Set<string>();
+        for (const participantId of conv.participantIds ?? []) {
+          if (participantId.trim().length > 0) {
+            nextParticipants.add(participantId);
+          }
+        }
+
+        const memberUpdatedAt = record.updatedAt ?? record.createdAt ?? 0;
+        const toAdd = [...nextParticipants].filter((actorId) => !currentMembers.has(actorId)).sort();
+        const toDelete = [...currentMembers].filter((actorId) => !nextParticipants.has(actorId)).sort();
+
+        for (const actorId of toAdd) {
+          const memberRecord: SpineMemberRecord = {
+            conversationId: conv.id,
+            actorId,
+            role: "member",
+            readSeq: 0,
+            lastReadMessageId: null,
+            lastReadAt: 0,
+            updatedAt: memberUpdatedAt,
+          };
+          overlay.setMember(conv.id, actorId, memberRecord);
+          cmds.push({
+            op: "member.put",
+            idem: makeIdem(entry.kind, `${conv.id}:add:${actorId}`),
+            record: memberRecord,
+          });
+        }
+
+        for (const actorId of toDelete) {
+          overlay.setMember(conv.id, actorId, null);
+          cmds.push({
+            op: "member.del",
+            idem: makeIdem(entry.kind, `${conv.id}:del:${actorId}`),
+            conversationId: conv.id,
+            actorId,
+          });
+        }
+
+        return cmds;
       }
 
       case "conversation.read_cursor.upsert": {
         const cur = entry.cursor;
+        const existing = overlay.readMember(cur.conversationId, cur.actorId);
+        const preservedMembership: Record<string, unknown> = {};
+        if (existing) {
+          for (const [k, v] of Object.entries(existing)) {
+            if (
+              k !== "conversationId"
+              && k !== "actorId"
+              && k !== "readerNodeId"
+              && k !== "lastReadMessageId"
+              && k !== "lastReadSeq"
+              && k !== "readSeq"
+              && k !== "lastReadAt"
+              && k !== "updatedAt"
+              && k !== "metadata"
+            ) {
+              preservedMembership[k] = v;
+            }
+          }
+        }
         const record: SpineMemberRecord = {
+          ...preservedMembership,
           ...cur,
           readSeq: cur.lastReadSeq ?? 0,
           lastReadMessageId: cur.lastReadMessageId ?? null,
           lastReadAt: cur.lastReadAt,
-          updatedAt: cur.updatedAt,
+          ...(cur.updatedAt !== undefined ? { updatedAt: cur.updatedAt } : {}),
         };
+        overlay.setMember(cur.conversationId, cur.actorId, record);
         return [{
           op: "member.put",
           idem: makeIdem(entry.kind, memberCompositeId(cur.conversationId, cur.actorId)),
@@ -1047,9 +1169,18 @@ export function applyEntriesToLegacyState(
       case "actor.delete":
         delete state.snapshot.actors[entry.actorId];
         break;
-      case "conversation.upsert":
+      case "conversation.upsert": {
         state.snapshot.conversations[entry.conversation.id] = entry.conversation;
+        const nextParticipants = new Set(
+          (entry.conversation.participantIds ?? []).filter((id) => id.trim().length > 0),
+        );
+        for (const [key, cur] of Object.entries(state.snapshot.readCursors)) {
+          if (cur.conversationId === entry.conversation.id && !nextParticipants.has(cur.actorId)) {
+            delete state.snapshot.readCursors[key];
+          }
+        }
         break;
+      }
       case "binding.upsert":
         state.snapshot.bindings[entry.binding.id] = entry.binding;
         break;
@@ -1162,10 +1293,39 @@ function normalizeSpineEndpoint(record: SpineRecordObject): Record<string, unkno
   return rest;
 }
 
-function normalizeSpineMember(record: SpineRecordObject): Record<string, unknown> {
-  const { readSeq: _rs, ...rest } = record;
-  if (rest.lastReadMessageId === null) delete rest.lastReadMessageId;
-  return rest;
+function projectExpectedMemberFields(
+  conversationId: string,
+  actorId: string,
+  cursor: ConversationReadCursor | undefined,
+): Record<string, unknown> {
+  return {
+    conversationId,
+    actorId,
+    readerNodeId: cursor?.readerNodeId ?? null,
+    lastReadMessageId: cursor?.lastReadMessageId ?? null,
+    lastReadSeq: cursor?.lastReadSeq ?? null,
+    readSeq: cursor?.lastReadSeq ?? 0,
+    lastReadAt: cursor?.lastReadAt ?? 0,
+    ...(cursor ? { updatedAt: cursor.updatedAt ?? null } : {}),
+    metadata: cursor?.metadata ?? null,
+  };
+}
+
+function projectSpineMemberFields(
+  row: SpineRecordObject,
+  includeUpdatedAt: boolean,
+): Record<string, unknown> {
+  return {
+    conversationId: row.conversationId ?? null,
+    actorId: row.actorId ?? null,
+    readerNodeId: row.readerNodeId ?? null,
+    lastReadMessageId: row.lastReadMessageId ?? null,
+    lastReadSeq: row.lastReadSeq ?? null,
+    readSeq: row.readSeq ?? 0,
+    lastReadAt: row.lastReadAt ?? 0,
+    ...(includeUpdatedAt ? { updatedAt: row.updatedAt ?? null } : {}),
+    metadata: row.metadata ?? null,
+  };
 }
 
 function normalizeSpineMessage(record: SpineRecordObject, reader: SpineReaderPool): Record<string, unknown> {
@@ -1330,17 +1490,29 @@ export function verifyShadowEquivalence(
     retained?.conversation,
   );
 
-  // 5. Members (read cursors)
-  const legacyMembers = new Map<string, ConversationReadCursor>();
+  // 5. Members (authoritative union of conversation.participantIds and live read cursors)
+  const legacyReadCursors = new Map<string, ConversationReadCursor>();
   for (const cur of Object.values(legacyState.snapshot.readCursors)) {
-    legacyMembers.set(memberCompositeId(cur.conversationId, cur.actorId), cur);
+    legacyReadCursors.set(memberCompositeId(cur.conversationId, cur.actorId), cur);
   }
-  const spineMembers = new Map<string, unknown>(
-    drainAllPages(spineReader, "member").map((r) => [
-      memberCompositeId(r.conversationId as string, r.actorId as string),
-      normalizeSpineMember(r),
-    ]),
-  );
+  const legacyMembers = new Map<string, unknown>();
+  for (const conv of Object.values(legacyState.snapshot.conversations)) {
+    for (const actorId of conv.participantIds ?? []) {
+      if (actorId.trim().length === 0) continue;
+      const key = memberCompositeId(conv.id, actorId);
+      legacyMembers.set(key, projectExpectedMemberFields(conv.id, actorId, legacyReadCursors.get(key)));
+    }
+  }
+  for (const [key, cur] of legacyReadCursors) {
+    if (!legacyMembers.has(key)) {
+      legacyMembers.set(key, projectExpectedMemberFields(cur.conversationId, cur.actorId, cur));
+    }
+  }
+  const spineMembers = new Map<string, unknown>();
+  for (const row of drainAllPages(spineReader, "member")) {
+    const key = memberCompositeId(row.conversationId as string, row.actorId as string);
+    spineMembers.set(key, projectSpineMemberFields(row, legacyReadCursors.has(key)));
+  }
   counts.members = compareCollection("members", legacyMembers, spineMembers, divergences, maxSamples, retained?.member);
 
   // 6. Messages (hydrates >64 KiB offloaded blobs for full bit-for-bit verification)
