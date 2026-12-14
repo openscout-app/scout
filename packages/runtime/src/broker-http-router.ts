@@ -115,7 +115,12 @@ import type {
   TrustedPeerRecord,
 } from "@openscout/protocol";
 
-import { parseCollaborationEventCursorParams, type ActiveScoutBrokerService } from "./broker-api.js";
+import {
+  assertValidCollaborationRecordCursor,
+  parseCollaborationEventCursorParams,
+  parseCollaborationRecordCursorParams,
+  type ActiveScoutBrokerService,
+} from "./broker-api.js";
 import { a2aJsonRpcError, type BrokerA2AService } from "./broker-a2a-service.js";
 import type { BrokerA2AApprovalStore } from "./broker-a2a-approvals.js";
 import { isValidA2AApprovalDecision, type A2AApprovalDecideRequest, type A2AApprovalStatus } from "@openscout/protocol";
@@ -3776,18 +3781,22 @@ export function createBrokerHttpRouter(
   }
 
   if (method === "GET" && url.pathname === "/v1/collaboration/records") {
-    json(response, 200, await brokerService.readCollaborationRecords?.({
-      conversationId: url.searchParams.get("conversationId") ?? undefined,
-      includeThreads: url.searchParams.get("includeThreads") === "true",
-      orderByCreatedAt: url.searchParams.get("orderByCreatedAt") === "true",
-      afterCreatedAt: url.searchParams.has("afterCreatedAt") ? Number(url.searchParams.get("afterCreatedAt")) : undefined,
-      afterId: url.searchParams.get("afterId") ?? undefined,
-      limit: parseLimit(url),
-      kind: url.searchParams.get("kind") ?? undefined,
-      state: url.searchParams.get("state") ?? undefined,
-      ownerId: url.searchParams.get("ownerId") ?? undefined,
-      nextMoveOwnerId: url.searchParams.get("nextMoveOwnerId") ?? undefined,
-    }));
+    try {
+      const cursor = parseCollaborationRecordCursorParams(url.searchParams);
+      assertValidCollaborationRecordCursor(cursor);
+      json(response, 200, await brokerService.readCollaborationRecords?.({
+        conversationId: url.searchParams.get("conversationId") ?? undefined,
+        includeThreads: url.searchParams.get("includeThreads") === "true",
+        ...cursor,
+        limit: parseLimit(url),
+        kind: url.searchParams.get("kind") ?? undefined,
+        state: url.searchParams.get("state") ?? undefined,
+        ownerId: url.searchParams.get("ownerId") ?? undefined,
+        nextMoveOwnerId: url.searchParams.get("nextMoveOwnerId") ?? undefined,
+      }));
+    } catch (error) {
+      badRequest(response, error);
+    }
     return;
   }
 

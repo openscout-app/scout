@@ -991,6 +991,26 @@ test("collaboration history rejects partial or unstable cursors", async () => {
     { afterCreatedAt: 1, afterId: " ", orderByCreatedAt: true },
   ]) await expect(service.readCollaborationRecords!(query)).rejects.toThrow("creation-order cursor");
   expect(await service.readCollaborationRecords!({ afterCreatedAt: 1, afterId: "q", orderByCreatedAt: true })).toEqual([]);
+
+  for (const query of [
+    { orderByCreatedAt: true, orderByUpdatedAt: true },
+    { afterUpdatedAt: NaN, afterId: "q", orderByUpdatedAt: true },
+    { afterUpdatedAt: Infinity, afterId: "q", orderByUpdatedAt: true },
+    { afterUpdatedAt: 1.5, afterId: "q", orderByUpdatedAt: true },
+    { afterUpdatedAt: 9007199254740992, afterId: "q", orderByUpdatedAt: true },
+    { afterUpdatedAt: 1, afterId: "q" },
+    { afterId: "q", orderByUpdatedAt: true },
+    { afterUpdatedAt: 1, afterId: " ", orderByUpdatedAt: true },
+    { afterCreatedAt: 1, afterUpdatedAt: 2, afterId: "q", orderByUpdatedAt: true },
+    { updatedAfter: NaN },
+    { updatedAfter: 1.5 },
+    { updatedAfter: 9007199254740992 },
+  ]) {
+    await expect(service.readCollaborationRecords!(query)).rejects.toThrow();
+  }
+  expect(await service.readCollaborationRecords!({ afterUpdatedAt: 1, afterId: "q", orderByUpdatedAt: true })).toEqual([]);
+  expect(await service.readCollaborationRecords!({ updatedAfter: 100 })).toEqual([]);
+  expect(await service.readCollaborationRecords!({ updatedAfter: 100, orderByUpdatedAt: true })).toEqual([]);
 });
 
 test("collaboration event queries validate both before and after keyset cursors", async () => {
