@@ -1972,7 +1972,12 @@ export async function loadScoutBrokerContextResult(
       };
     } catch (error) {
       if (!isSpineRouteNotFoundError(error)) {
-        if (error instanceof SpineTransportError && error.status === undefined && !error.aborted) {
+        if (
+          error instanceof SpineTransportError
+          && error.status === undefined
+          && error.retryable
+          && !error.aborted
+        ) {
           return {
             ok: false,
             reason: "health_failed",

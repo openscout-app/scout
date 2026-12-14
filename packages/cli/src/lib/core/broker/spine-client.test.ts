@@ -13,6 +13,10 @@ import {
   type SpineKernel,
 } from "@openscout/runtime/spine";
 import {
+  queryRuntimeIdentitySnapshot,
+  queryRuntimeRegistrySnapshot,
+} from "@openscout/runtime/routing";
+import {
   createCliSpineClient,
   isSpineRouteNotFoundError,
   loadSpineScopedContext,
@@ -35,6 +39,7 @@ type BunServer = ReturnType<typeof Bun.serve>;
 
 type LiveSpineServer = {
   dir: string;
+  port: number;
   baseUrl: string;
   socketPath: string;
   kernel: SpineKernel;
@@ -54,6 +59,7 @@ const originalEnv = {
   OPENSCOUT_SUPPORT_DIRECTORY: process.env.OPENSCOUT_SUPPORT_DIRECTORY,
   OPENSCOUT_CONTROL_HOME: process.env.OPENSCOUT_CONTROL_HOME,
   OPENSCOUT_BROKER_URL: process.env.OPENSCOUT_BROKER_URL,
+  OPENSCOUT_BROKER_PORT: process.env.OPENSCOUT_BROKER_PORT,
   OPENSCOUT_BROKER_SOCKET_PATH: process.env.OPENSCOUT_BROKER_SOCKET_PATH,
 };
 const originalFetch = globalThis.fetch;
@@ -71,6 +77,7 @@ function isolateOpenScoutEnv(): string {
   process.env.OPENSCOUT_SUPPORT_DIRECTORY = dir;
   process.env.OPENSCOUT_CONTROL_HOME = dir;
   delete process.env.OPENSCOUT_BROKER_URL;
+  delete process.env.OPENSCOUT_BROKER_PORT;
   delete process.env.OPENSCOUT_BROKER_SOCKET_PATH;
   delete process.env.OPENSCOUT_SPINE_MODE;
   return dir;
@@ -167,6 +174,7 @@ function startLiveSpineServer(options: {
 
   const server: LiveSpineServer = {
     dir,
+    port: tcpServer.port!,
     baseUrl: `http://127.0.0.1:${tcpServer.port}`,
     socketPath,
     get kernel() {
@@ -420,7 +428,7 @@ describe("Wave 2c CLI & MCP Spine cutover", () => {
     seedFixtureTopology(live.kernel, "node_primary_1");
     process.env.OPENSCOUT_SPINE_MODE = "primary";
 
-    // 1. HTTP: scope="identity" -> only head, node, actor, endpoint.
+    // 1. HTTP: scope="identity" -> only head, node, actor (matches queryRuntimeIdentitySnapshot).
     live.seenPaths.length = 0;
     const identityRes = await loadScoutBrokerContextResult(live.baseUrl, { scope: "identity" });
     expect(identityRes.ok).toBe(true);
@@ -429,41 +437,44 @@ describe("Wave 2c CLI & MCP Spine cutover", () => {
       expect(Object.keys(identityRes.context.snapshot.nodes).sort()).toEqual(["node_peer_2", "node_primary_1"]);
       expect(identityRes.context.snapshot.actors.operator?.displayName).toBe("Operator");
       expect(identityRes.context.snapshot.agents["agent-alpha"]?.displayName).toBe("Agent Alpha");
-      expect(identityRes.context.snapshot.endpoints["ep-alpha-1"]?.agentId).toBe("agent-alpha");
+      expect(Object.keys(identityRes.context.snapshot.endpoints)).toHaveLength(0);
       expect(Object.keys(identityRes.context.snapshot.conversations)).toHaveLength(0);
       expect(Object.keys(identityRes.context.snapshot.flights)).toHaveLength(0);
       expect(Object.keys(identityRes.context.snapshot.messages)).toHaveLength(0);
     }
     expect(live.seenPaths.some((p) => p.includes("/v1/snapshot"))).toBe(false);
+    expect(live.seenPaths.some((p) => p.includes("/v1/endpoint"))).toBe(false);
     expect(live.seenPaths.some((p) => p.includes("/v1/conversation"))).toBe(false);
     expect(live.seenPaths.some((p) => p.includes("/v1/flight"))).toBe(false);
     expect(live.seenPaths.some((p) => p.includes("/v1/message"))).toBe(false);
     expect(live.seenPaths.some((p) => p.includes("/v1/invocation"))).toBe(false);
 
-    // 2. HTTP: scope="agents" -> only head, node, actor, endpoint.
+    // 2. HTTP: scope="agents" -> only head, node, actor (current local agents only).
     live.seenPaths.length = 0;
     const agentsRes = await loadScoutBrokerContextResult(live.baseUrl, { scope: "agents" });
     expect(agentsRes.ok).toBe(true);
+    if (agentsRes.ok) {
+      expect(Object.keys(agentsRes.context.snapshot.agents)).toEqual(["agent-alpha"]);
+    }
     expect(live.seenPaths.some((p) => p.includes("/v1/snapshot"))).toBe(false);
     expect(live.seenPaths.some((p) => p.includes("/v1/conversation"))).toBe(false);
     expect(live.seenPaths.some((p) => p.includes("/v1/message"))).toBe(false);
 
-    // 3. HTTP: scope="conversations" -> head, node, actor, endpoint, conversation, flight (no message/invocation).
+    // 3. HTTP: scope="conversations" -> retains conversations, bounded messages, invocations, flights, and referenced endpoints.
     live.seenPaths.length = 0;
     const convRes = await loadScoutBrokerContextResult(live.baseUrl, { scope: "conversations" });
     expect(convRes.ok).toBe(true);
     if (convRes.ok) {
       expect(convRes.context.snapshot.conversations["conv-1"]?.title).toBe("Operator <> Alpha");
       expect(convRes.context.snapshot.flights["flt-1"]?.targetAgentId).toBe("agent-alpha");
-      expect(Object.keys(convRes.context.snapshot.messages)).toHaveLength(0);
-      expect(Object.keys(convRes.context.snapshot.invocations)).toHaveLength(0);
+      expect(convRes.context.snapshot.messages["msg-1"]?.body).toBe("Hello Alpha");
+      expect(convRes.context.snapshot.invocations["inv-1"]?.targetAgentId).toBe("agent-alpha");
+      expect(convRes.context.snapshot.endpoints["ep-alpha-1"]?.agentId).toBe("agent-alpha");
     }
     expect(live.seenPaths.some((p) => p.includes("/v1/snapshot"))).toBe(false);
-    expect(live.seenPaths.some((p) => p.includes("/v1/message"))).toBe(false);
-    expect(live.seenPaths.some((p) => p.includes("/v1/invocation"))).toBe(false);
 
-    // 4. UDS: point OPENSCOUT_BROKER_URL + OPENSCOUT_BROKER_SOCKET_PATH to live UDS server.
-    process.env.OPENSCOUT_BROKER_URL = live.baseUrl;
+    // 4. UDS: configure local daemon port + socketPath so default local URL routes over UDS.
+    process.env.OPENSCOUT_BROKER_PORT = String(live.port);
     process.env.OPENSCOUT_BROKER_SOCKET_PATH = live.socketPath;
     live.seenPaths.length = 0;
     live.seenTransports.length = 0;
@@ -503,8 +514,8 @@ describe("Wave 2c CLI & MCP Spine cutover", () => {
     expect(live.seenPaths.every((p) => p.startsWith("GET /spine/v1/"))).toBe(true);
     expect(live.seenTransports.every((t) => t === "http")).toBe(true);
 
-    // UDS shadow
-    process.env.OPENSCOUT_BROKER_URL = live.baseUrl;
+    // UDS shadow: configure local daemon port + socketPath
+    process.env.OPENSCOUT_BROKER_PORT = String(live.port);
     process.env.OPENSCOUT_BROKER_SOCKET_PATH = live.socketPath;
     live.seenPaths.length = 0;
     live.seenTransports.length = 0;
@@ -1379,5 +1390,292 @@ describe("Wave 2c CLI & MCP Spine cutover", () => {
 
     process.env.OPENSCOUT_SPINE_MODE = "primary";
     expect(buildScoutAskReceipt(baseInput).error?.message).toContain("/v1 read failed");
+  });
+
+  test("B1 regression: explicit remote or custom-port OPENSCOUT_BROKER_URL never redirects onto OPENSCOUT_BROKER_SOCKET_PATH", async () => {
+    isolateOpenScoutEnv();
+    const livePrimary = startLiveSpineServer({ nodeId: "node_b1_primary", mountMode: "primary" });
+    const liveShadow = startLiveSpineServer({ nodeId: "node_b1_shadow", mountMode: "shadow" });
+    seedFixtureTopology(livePrimary.kernel, "node_b1_primary");
+    seedFixtureTopology(liveShadow.kernel, "node_b1_shadow");
+
+    // 1. Remote HTTPS OPENSCOUT_BROKER_URL + live local OPENSCOUT_BROKER_SOCKET_PATH -> MUST stay on HTTP (never UDS)
+    for (const mode of ["primary", "shadow"] as const) {
+      process.env.OPENSCOUT_SPINE_MODE = mode;
+      process.env.OPENSCOUT_BROKER_SOCKET_PATH = livePrimary.socketPath;
+      process.env.OPENSCOUT_BROKER_URL = "https://remote.example.test";
+      delete process.env.OPENSCOUT_BROKER_PORT;
+
+      const remoteClient = createCliSpineClient("https://remote.example.test", { mode });
+      expect(remoteClient.transport.socketPath).toBeUndefined();
+      expect(remoteClient.transport.baseUrl).toBe(
+        mode === "shadow" ? "https://remote.example.test/spine" : "https://remote.example.test",
+      );
+    }
+
+    // 2. Custom ephemeral-port loopback OPENSCOUT_BROKER_URL + live local OPENSCOUT_BROKER_SOCKET_PATH
+    //    (while local daemon brokerPort remains default 43110) -> MUST use HTTP, NOT UDS!
+    for (const { mode, server } of [
+      { mode: "primary" as const, server: livePrimary },
+      { mode: "shadow" as const, server: liveShadow },
+    ]) {
+      process.env.OPENSCOUT_SPINE_MODE = mode;
+      process.env.OPENSCOUT_BROKER_SOCKET_PATH = server.socketPath;
+      process.env.OPENSCOUT_BROKER_URL = server.baseUrl;
+      delete process.env.OPENSCOUT_BROKER_PORT;
+
+      server.seenTransports.length = 0;
+      const client = createCliSpineClient(server.baseUrl, { mode });
+      expect(client.transport.socketPath).toBeUndefined();
+
+      const res = await loadScoutBrokerContextResult(server.baseUrl, { scope: "identity" });
+      expect(res.ok).toBe(true);
+      expect(server.seenTransports.length).toBeGreaterThan(0);
+      expect(server.seenTransports.every((t) => t === "http")).toBe(true);
+    }
+
+    // 3. Default local daemon port (matching OPENSCOUT_BROKER_PORT) + OPENSCOUT_BROKER_SOCKET_PATH -> DOES use UDS!
+    delete process.env.OPENSCOUT_BROKER_URL;
+    process.env.OPENSCOUT_SPINE_MODE = "primary";
+    process.env.OPENSCOUT_BROKER_PORT = String(livePrimary.port);
+    process.env.OPENSCOUT_BROKER_SOCKET_PATH = livePrimary.socketPath;
+    livePrimary.seenTransports.length = 0;
+    const localUdsRes = await loadScoutBrokerContextResult(livePrimary.baseUrl, { scope: "identity" });
+    expect(localUdsRes.ok).toBe(true);
+    expect(livePrimary.seenTransports.length).toBeGreaterThan(0);
+    expect(livePrimary.seenTransports.every((t) => t === "uds")).toBe(true);
+  });
+
+  test("B2 regression: exactFlight + invocationId revalidates invocationId on 404 legacy fallback while keeping non-exact handoff", async () => {
+    isolateOpenScoutEnv();
+    process.env.OPENSCOUT_SPINE_MODE = "primary";
+
+    // Case 1: exactFlight: true + invocationId: "inv-x", Spine 404 -> legacy returns mismatched invocationId "other" -> MUST reject!
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const req = input instanceof Request ? input : new Request(input, init);
+      const url = new URL(req.url);
+      if (url.pathname === "/v1/flight/flt-x") {
+        return jsonResponse({ error: "not_found" }, 404);
+      }
+      if (url.pathname === "/v1/flights/flt-x") {
+        return jsonResponse({
+          flight: {
+            id: "flt-x",
+            invocationId: "other",
+            requesterId: "operator",
+            targetAgentId: "agent-1",
+            state: "completed",
+            output: "wrong-invocation",
+          },
+        });
+      }
+      return jsonResponse({ error: "not_found" }, 404);
+    }) as unknown as typeof fetch;
+
+    await expect(
+      waitForScoutFlight("http://127.0.0.1:49995", "flt-x", {
+        exactFlight: true,
+        invocationId: "inv-x",
+        timeoutSeconds: 2,
+      }),
+    ).rejects.toThrow(/invocationId.*does not match/i);
+
+    // Case 2: non-exact handoff over 404 legacy fallback with matching invocationId -> succeeds!
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const req = input instanceof Request ? input : new Request(input, init);
+      const url = new URL(req.url);
+      if (url.pathname === "/v1/flight/flt-h1") {
+        return jsonResponse({ error: "not_found" }, 404);
+      }
+      if (url.pathname === "/v1/invocations/inv-h/stream") {
+        return jsonResponse({ error: "not_found" }, 404);
+      }
+      if (url.pathname === "/v1/invocations/inv-h") {
+        return jsonResponse({
+          invocationId: "inv-h",
+          flight: {
+            id: "flt-h2",
+            invocationId: "inv-h",
+            requesterId: "operator",
+            targetAgentId: "agent-2",
+            state: "completed",
+            output: "legacy-handoff-ok",
+          },
+        });
+      }
+      return jsonResponse({ error: "not_found" }, 404);
+    }) as unknown as typeof fetch;
+
+    const handedOff = await waitForScoutFlight("http://127.0.0.1:49995", "flt-h1", {
+      invocationId: "inv-h",
+      timeoutSeconds: 2,
+    });
+    expect(handedOff.id).toBe("flt-h2");
+    expect(handedOff.invocationId).toBe("inv-h");
+    expect(handedOff.output).toBe("legacy-handoff-ok");
+  });
+
+  test("B3 regression: identity, agents, and conversations scopes match legacy runtime projections identically", async () => {
+    isolateOpenScoutEnv();
+    const nodeId = "node_b3_local";
+    const live = startLiveSpineServer({ nodeId, mountMode: "primary" });
+    seedFixtureTopology(live.kernel, nodeId);
+
+    const now = 1_710_000_000_000;
+    live.kernel.writer.commitBatch([
+      {
+        op: "actor.put",
+        idem: "b3:remote",
+        record: {
+          id: "agent-remote",
+          kind: "agent",
+          displayName: "Remote Agent",
+          definitionId: "remote",
+          agentClass: "general",
+          capabilities: ["chat"],
+          wakePolicy: "on_demand",
+          homeNodeId: "node_peer_2",
+          authorityNodeId: "node_peer_2",
+          advertiseScope: "mesh",
+        },
+      },
+      {
+        op: "actor.put",
+        idem: "b3:retired",
+        record: {
+          id: "agent-retired",
+          kind: "agent",
+          displayName: "Retired Agent",
+          definitionId: "retired",
+          agentClass: "general",
+          capabilities: ["chat"],
+          wakePolicy: "manual",
+          homeNodeId: nodeId,
+          authorityNodeId: nodeId,
+          advertiseScope: "local",
+          metadata: { retiredFromFleet: true },
+        },
+      },
+      {
+        op: "actor.put",
+        idem: "b3:stale",
+        record: {
+          id: "agent-stale",
+          kind: "agent",
+          displayName: "Stale Agent",
+          definitionId: "stale",
+          agentClass: "general",
+          capabilities: ["chat"],
+          wakePolicy: "manual",
+          homeNodeId: nodeId,
+          authorityNodeId: nodeId,
+          advertiseScope: "local",
+          metadata: { staleLocalRegistration: true },
+        },
+      },
+      {
+        op: "endpoint.put",
+        idem: "b3:ep:stale",
+        record: {
+          id: "ep-stale-1",
+          actorId: "agent-stale",
+          agentId: "agent-stale",
+          nodeId,
+          harness: "claude",
+          transport: "local_socket",
+          state: "offline",
+          metadata: { staleLocalRegistration: true },
+          updatedAt: now,
+        },
+      },
+    ]);
+
+    const client = createCliSpineClient(live.baseUrl, { mode: "primary", socketPath: null });
+    const full = await loadSpineScopedContext(client, undefined, { baseUrl: live.baseUrl });
+
+    // 1. identity scope parity against queryRuntimeIdentitySnapshot
+    const spineIdentity = await loadSpineScopedContext(client, "identity", { baseUrl: live.baseUrl });
+    const expectedIdentity = queryRuntimeIdentitySnapshot(full.snapshot);
+    expect(Object.keys(spineIdentity.snapshot.nodes).sort()).toEqual(Object.keys(expectedIdentity.nodes).sort());
+    expect(Object.keys(spineIdentity.snapshot.agents).sort()).toEqual(Object.keys(expectedIdentity.agents).sort());
+    expect(Object.keys(spineIdentity.snapshot.agents).sort()).toEqual(["agent-alpha", "agent-remote"]);
+    expect(Object.keys(spineIdentity.snapshot.actors).sort()).toEqual(Object.keys(expectedIdentity.actors).sort());
+    expect(Object.keys(spineIdentity.snapshot.actors).sort()).toEqual(["agent-alpha", "agent-remote", "operator"]);
+    expect(Object.keys(spineIdentity.snapshot.endpoints)).toEqual([]);
+
+    // 2. agents scope parity against legacy currentLocalAgentRecords (local, non-stale, non-retired only)
+    const spineAgents = await loadSpineScopedContext(client, "agents", { baseUrl: live.baseUrl });
+    expect(Object.keys(spineAgents.snapshot.agents)).toEqual(["agent-alpha"]);
+    expect(Object.keys(spineAgents.snapshot.nodes)).toEqual([]);
+    expect(Object.keys(spineAgents.snapshot.actors)).toEqual([]);
+    expect(Object.keys(spineAgents.snapshot.endpoints)).toEqual([]);
+
+    // 3. conversations scope parity against queryRuntimeRegistrySnapshot(full, { scope: "conversations" })
+    const spineConversations = await loadSpineScopedContext(client, "conversations", { baseUrl: live.baseUrl });
+    const expectedConversations = queryRuntimeRegistrySnapshot(full.snapshot, { scope: "conversations" });
+    expect(Object.keys(spineConversations.snapshot.conversations).sort()).toEqual(
+      Object.keys(expectedConversations.conversations).sort(),
+    );
+    expect(Object.keys(spineConversations.snapshot.messages).sort()).toEqual(
+      Object.keys(expectedConversations.messages).sort(),
+    );
+    expect(Object.keys(spineConversations.snapshot.invocations).sort()).toEqual(
+      Object.keys(expectedConversations.invocations).sort(),
+    );
+    expect(Object.keys(spineConversations.snapshot.flights).sort()).toEqual(
+      Object.keys(expectedConversations.flights).sort(),
+    );
+    expect(Object.keys(spineConversations.snapshot.endpoints).sort()).toEqual(
+      Object.keys(expectedConversations.endpoints).sort(),
+    );
+    expect(Object.keys(spineConversations.snapshot.agents).sort()).toEqual(
+      Object.keys(expectedConversations.agents).sort(),
+    );
+    expect(Object.keys(spineConversations.snapshot.actors).sort()).toEqual(
+      Object.keys(expectedConversations.actors).sort(),
+    );
+    expect(spineConversations.snapshot.messages["msg-1"]?.body).toBe("Hello Alpha");
+    expect(spineConversations.snapshot.invocations["inv-1"]?.id).toBe("inv-1");
+    expect(live.seenPaths.some((p) => p.includes("/v1/snapshot"))).toBe(false);
+  });
+
+  test("N1 regression: malformed pagination response classifies as snapshot_read_failed (preflight_failed), not broker_unreachable", async () => {
+    isolateOpenScoutEnv();
+    process.env.OPENSCOUT_SPINE_MODE = "primary";
+
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const req = input instanceof Request ? input : new Request(input, init);
+      const url = new URL(req.url);
+      if (url.pathname === "/v1/head") {
+        return jsonResponse(
+          { nodeId: "node-1", storeId: "store_1", storeEpoch: 1, seq: 1, minSeq: 0, schemaVersion: 1 },
+          200,
+          { "Scout-Seq": "1", "Scout-Store": "store_1:1" },
+        );
+      }
+      if (url.pathname === "/v1/actor") {
+        return jsonResponse(
+          { items: [{ id: "a1", kind: "agent", displayName: "A1" }], hasMore: true, nextCursor: null },
+          200,
+          { "Scout-Seq": "1", "Scout-Store": "store_1:1" },
+        );
+      }
+      return jsonResponse({ items: [], hasMore: false }, 200, { "Scout-Seq": "1", "Scout-Store": "store_1:1" });
+    }) as unknown as typeof fetch;
+
+    const ctxResult = await loadScoutBrokerContextResult("http://127.0.0.1:49996", { scope: "identity" });
+    expect(ctxResult.ok).toBe(false);
+    if (!ctxResult.ok) {
+      expect(ctxResult.reason).toBe("snapshot_read_failed");
+      expect(ctxResult.detail).toMatch(/missing or empty cursor/i);
+
+      const receipt = buildScoutAskReceipt({
+        target: { target: { kind: "agent_label", label: "alpha" }, display: "alpha" },
+        result: { usedBroker: false, preflightFailure: { reason: ctxResult.reason, detail: ctxResult.detail } },
+        currentDirectory: "/tmp",
+      });
+      expect(receipt.error?.code).toBe("preflight_failed");
+      expect(receipt.error?.message).toMatch(/missing or empty cursor/i);
+    }
   });
 });

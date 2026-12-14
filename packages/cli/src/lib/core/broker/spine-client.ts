@@ -25,9 +25,14 @@ import {
   ScoutFlightWaitError,
   type ScoutFlightHandoffEvent,
 } from "@openscout/runtime/client";
-import { resolveBrokerSocketPathForBaseUrl } from "@openscout/runtime/daemon";
+import {
+  resolveBrokerServiceConfig,
+  resolveBrokerSocketPathForBaseUrl,
+} from "@openscout/runtime/daemon";
 import {
   createRuntimeRegistrySnapshot,
+  queryRuntimeIdentitySnapshot,
+  queryRuntimeRegistrySnapshot,
   type RuntimeActorIdentity,
   type RuntimeRegistrySnapshot,
 } from "@openscout/runtime/routing";
@@ -72,6 +77,42 @@ function isLiveUnixSocket(path: string | null | undefined): path is string {
   }
 }
 
+function isLoopbackHost(hostname: string): boolean {
+  const normalized = hostname.trim().toLowerCase();
+  return normalized === "127.0.0.1"
+    || normalized === "localhost"
+    || normalized === "::1"
+    || normalized === "[::1]";
+}
+
+/**
+ * Resolves the local daemon's UDS socket path ONLY when `baseUrl` explicitly
+ * targets `http:` on a loopback host at the local daemon's own configured
+ * `brokerPort`. Explicit remote URLs (`https://...`, non-loopback hosts) and
+ * custom/ephemeral loopback ports (`OPENSCOUT_BROKER_URL=http://127.0.0.1:<port>`)
+ * NEVER silently redirect onto `OPENSCOUT_BROKER_SOCKET_PATH`.
+ */
+function resolveAutoCliSpineSocketPath(baseUrl: string): string | null {
+  let parsed: URL;
+  try {
+    parsed = new URL(baseUrl);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== "http:" || !isLoopbackHost(parsed.hostname)) {
+    return null;
+  }
+  if (parsed.pathname && parsed.pathname !== "/") {
+    return null;
+  }
+  const config = resolveBrokerServiceConfig();
+  const targetPort = parsed.port || "80";
+  if (targetPort !== String(config.brokerPort)) {
+    return null;
+  }
+  return resolveBrokerSocketPathForBaseUrl(baseUrl, config) ?? config.brokerSocketPath;
+}
+
 export type CreateCliSpineClientOptions = {
   mode?: ActiveCliSpineMode;
   socketPath?: string | null;
@@ -92,7 +133,7 @@ export function createCliSpineClient(
   const mode: ActiveCliSpineMode = options.mode ?? "primary";
   const normalizedBaseUrl = baseUrl.trim().replace(/\/+$/, "");
   const resolvedSocket = options.socketPath === undefined
-    ? resolveBrokerSocketPathForBaseUrl(normalizedBaseUrl)
+    ? resolveAutoCliSpineSocketPath(normalizedBaseUrl)
     : options.socketPath;
   const useSocket = isLiveUnixSocket(resolvedSocket);
 
@@ -447,10 +488,24 @@ export type SpineScopedContext = {
   head: SpineHead;
 };
 
+function currentLocalAgentRecords(
+  agents: Readonly<Record<string, AgentDefinition>>,
+  localNodeId: string,
+): Record<string, AgentDefinition> {
+  return Object.fromEntries(
+    Object.entries(agents).filter(([, agent]) => (
+      (agent.homeNodeId === localNodeId || agent.authorityNodeId === localNodeId)
+      && agent.metadata?.staleLocalRegistration !== true
+      && agent.metadata?.retiredFromFleet !== true
+    )),
+  );
+}
+
 /**
  * Loads only the Spine collections required for the requested scope, validating
- * pagination cursors on every page and keeping default history reads strictly
- * bounded (never fetching unwindowed lifetime history).
+ * pagination cursors on every page, preserving exact legacy scope-selection
+ * projections (`identity`, `agents`, `conversations`), and keeping history
+ * reads strictly bounded (never fetching unwindowed lifetime history).
  */
 export async function loadSpineScopedContext(
   client: SpineClient,
@@ -462,10 +517,11 @@ export async function loadSpineScopedContext(
 
   const { head } = await client.head(options.signal ? { signal: options.signal } : undefined);
 
+  const fetchEndpoints = scope === "conversations" || scope === undefined;
   const fetchConversations = scope === "conversations" || scope === undefined;
   const fetchFlights = scope === "conversations" || scope === undefined;
-  const fetchMessages = scope === undefined;
-  const fetchInvocations = scope === undefined;
+  const fetchMessages = scope === "conversations" || scope === undefined;
+  const fetchInvocations = scope === "conversations" || scope === undefined;
 
   const [
     rawNodes,
@@ -484,10 +540,12 @@ export async function loadSpineScopedContext(
       pageSize,
       signal: options.signal,
     }),
-    listSpineCollectionPaginated<Record<string, unknown>>(client, "endpoint", {
-      pageSize,
-      signal: options.signal,
-    }),
+    fetchEndpoints
+      ? listSpineCollectionPaginated<Record<string, unknown>>(client, "endpoint", {
+          pageSize,
+          signal: options.signal,
+        })
+      : Promise.resolve([]),
     fetchConversations
       ? listSpineCollectionPaginated<Record<string, unknown>>(client, "conversation", {
           pageSize,
@@ -554,51 +612,63 @@ export async function loadSpineScopedContext(
     if (mapped.agent) agents[mapped.agent.id] = mapped.agent;
   }
 
-  const endpoints: Record<string, AgentEndpoint> = {};
-  for (const raw of rawEndpoints) {
-    if (!isPlainRecord(raw)) continue;
-    const endpoint = normalizeEndpointRecord(raw);
-    if (endpoint) endpoints[endpoint.id] = endpoint;
-  }
+  let snapshot: RuntimeRegistrySnapshot;
+  if (scope === "identity") {
+    snapshot = queryRuntimeIdentitySnapshot({ nodes, actors, agents });
+  } else if (scope === "agents") {
+    snapshot = createRuntimeRegistrySnapshot({
+      agents: currentLocalAgentRecords(agents, localNode.id),
+    });
+  } else {
+    const endpoints: Record<string, AgentEndpoint> = {};
+    for (const raw of rawEndpoints) {
+      if (!isPlainRecord(raw)) continue;
+      const endpoint = normalizeEndpointRecord(raw);
+      if (endpoint) endpoints[endpoint.id] = endpoint;
+    }
 
-  const conversations: Record<string, ConversationDefinition> = {};
-  for (const raw of rawConversations) {
-    if (!isPlainRecord(raw)) continue;
-    const conversation = normalizeConversationRecord(raw);
-    if (conversation) conversations[conversation.id] = conversation;
-  }
+    const conversations: Record<string, ConversationDefinition> = {};
+    for (const raw of rawConversations) {
+      if (!isPlainRecord(raw)) continue;
+      const conversation = normalizeConversationRecord(raw);
+      if (conversation) conversations[conversation.id] = conversation;
+    }
 
-  const flights: Record<string, FlightRecord> = {};
-  for (const raw of rawFlights) {
-    if (!isPlainRecord(raw)) continue;
-    const flight = normalizeFlightRecord(raw);
-    if (flight) flights[flight.id] = flight;
-  }
+    const flights: Record<string, FlightRecord> = {};
+    for (const raw of rawFlights) {
+      if (!isPlainRecord(raw)) continue;
+      const flight = normalizeFlightRecord(raw);
+      if (flight) flights[flight.id] = flight;
+    }
 
-  const messages: Record<string, MessageRecord> = {};
-  for (const raw of rawMessages) {
-    if (!isPlainRecord(raw)) continue;
-    const message = normalizeMessageRecord(raw);
-    if (message) messages[message.id] = message;
-  }
+    const messages: Record<string, MessageRecord> = {};
+    for (const raw of rawMessages) {
+      if (!isPlainRecord(raw)) continue;
+      const message = normalizeMessageRecord(raw);
+      if (message) messages[message.id] = message;
+    }
 
-  const invocations: Record<string, InvocationRequest> = {};
-  for (const raw of rawInvocations) {
-    if (!isPlainRecord(raw)) continue;
-    const invocation = normalizeInvocationRecord(raw);
-    if (invocation) invocations[invocation.id] = invocation;
-  }
+    const invocations: Record<string, InvocationRequest> = {};
+    for (const raw of rawInvocations) {
+      if (!isPlainRecord(raw)) continue;
+      const invocation = normalizeInvocationRecord(raw);
+      if (invocation) invocations[invocation.id] = invocation;
+    }
 
-  const snapshot = createRuntimeRegistrySnapshot({
-    nodes,
-    actors,
-    agents,
-    endpoints,
-    conversations,
-    flights,
-    messages,
-    invocations,
-  });
+    const rawSnapshot = createRuntimeRegistrySnapshot({
+      nodes,
+      actors,
+      agents,
+      endpoints,
+      conversations,
+      flights,
+      messages,
+      invocations,
+    });
+    snapshot = scope === "conversations"
+      ? queryRuntimeRegistrySnapshot(rawSnapshot, { scope: "conversations" })
+      : rawSnapshot;
+  }
 
   return {
     baseUrl: options.baseUrl ?? client.transport.baseUrl ?? "",
@@ -901,6 +971,18 @@ export async function waitForSpineFlight(
       }
       if (deadline !== null && Date.now() > deadline) {
         throw makeTimeoutError();
+      }
+      if (exactFlight && result.id !== flightId) {
+        throw new SpineTransportError(
+          `Legacy fallback returned mismatched flight id "${result.id}" for requested flight "${flightId}"`,
+          { retryable: false },
+        );
+      }
+      if (expectedInvocationId && result.invocationId !== expectedInvocationId) {
+        throw new SpineTransportError(
+          `Legacy fallback flight "${result.id}" invocationId "${result.invocationId}" does not match expected "${expectedInvocationId}"`,
+          { retryable: false },
+        );
       }
       return result;
     } catch (error) {
