@@ -3769,3 +3769,133 @@ test("A2A approval endpoints enforce machine-local operator fences and single-sh
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("GET /v1/collaboration/events paginates 505 events across both cursors and returns 400 on invalid cursors", async () => {
+  const { createBrokerCoreService } = await import("./broker-core-service.js");
+  const { createRuntimeRegistrySnapshot } = await import("./registry.js");
+  const dir = mkdtempSync(join(tmpdir(), "scout-router-collab-events-"));
+  const journalPath = join(dir, "journal.jsonl");
+  try {
+    const journal = new FileBackedBrokerJournal(journalPath);
+    await journal.load();
+    const entries: Array<{ kind: "collaboration.event.record"; event: { id: string; recordId: string; recordKind: "work_item"; kind: "progressed"; actorId: string; at: number } }> = [];
+    for (let i = 0; i < 505; i += 1) {
+      const at = i >= 497 && i <= 503
+        ? 5000
+        : i >= 1 && i <= 7
+          ? 100
+          : 1000 + i;
+      entries.push({
+        kind: "collaboration.event.record",
+        event: { id: `evt-${String(i).padStart(4, "0")}`, recordId: "rec-505", recordKind: "work_item", kind: "progressed", actorId: "agent-1", at },
+      });
+    }
+    entries.push({
+      kind: "collaboration.event.record",
+      event: { id: "evt-other", recordId: "rec-other", recordKind: "work_item", kind: "progressed", actorId: "agent-1", at: 5000 },
+    });
+    await journal.appendEntries(entries);
+
+    const snapshot = createRuntimeRegistrySnapshot();
+    const coreService = createBrokerCoreService({
+      baseUrl: "http://127.0.0.1:43110",
+      nodeId: "node-test",
+      meshId: "mesh-test",
+      localNode: { id: "node-test", meshId: "mesh-test", name: "Test", advertiseScope: "local", registeredAt: 1 },
+      runtime: { peek: () => snapshot, snapshot: async () => snapshot },
+      projection: {
+        listMessages: async () => [],
+        listFlights: async () => [],
+        listActivityItems: async () => [],
+      },
+      journal: {
+        listCollaborationRecords: (options) => journal.listCollaborationRecords(options),
+        listCollaborationEvents: (options) => journal.listCollaborationEvents(options),
+        listDeliveries: () => [],
+        listDeliveryAttempts: () => [],
+        listScoutDispatches: () => [],
+      },
+      threadEvents: {
+        replay: async () => [],
+        snapshot: async (conversationId) => ({ conversationId, latestSeq: 0, messages: [], flights: [], collaborationRecords: [], collaborationEvents: [] }),
+        openWatch: async () => { throw new Error("unused"); },
+        renewWatch: async () => { throw new Error("unused"); },
+        closeWatch: async () => {},
+      },
+      isReconciledStaleFlightActivityItem: () => false,
+      executeCommand: async () => ({ ok: true }),
+    });
+
+    const harness = createHarness();
+    harness.deps.brokerService.readCollaborationEvents = coreService.readCollaborationEvents;
+
+    // 1. Descending keyset pagination via beforeCreatedAt + beforeId.
+    const descIds: string[] = [];
+    let beforeCreatedAt: number | undefined;
+    let beforeId: string | undefined;
+    while (true) {
+      const qs = new URLSearchParams({ recordId: "rec-505", limit: "500" });
+      if (beforeCreatedAt !== undefined && beforeId !== undefined) {
+        qs.set("beforeCreatedAt", String(beforeCreatedAt));
+        qs.set("beforeId", beforeId);
+      }
+      const res = await requestRouter(harness, "GET", `/v1/collaboration/events?${qs.toString()}`);
+      expect(res.response.status).toBe(200);
+      const page = res.body as Array<{ id: string; at: number }>;
+      for (const item of page) descIds.push(item.id);
+      if (page.length < 500) break;
+      const last = page[page.length - 1]!;
+      beforeCreatedAt = last.at;
+      beforeId = last.id;
+    }
+    expect(descIds).toHaveLength(505);
+    expect(new Set(descIds).size).toBe(505);
+    expect(descIds).not.toContain("evt-other");
+
+    // 2. Ascending keyset pagination via orderByCreatedAt=true + afterCreatedAt + afterId.
+    const ascIds: string[] = [];
+    let afterCreatedAt: number | undefined;
+    let afterId: string | undefined;
+    while (true) {
+      const qs = new URLSearchParams({ recordId: "rec-505", orderByCreatedAt: "true", limit: "500" });
+      if (afterCreatedAt !== undefined && afterId !== undefined) {
+        qs.set("afterCreatedAt", String(afterCreatedAt));
+        qs.set("afterId", afterId);
+      }
+      const res = await requestRouter(harness, "GET", `/v1/collaboration/events?${qs.toString()}`);
+      expect(res.response.status).toBe(200);
+      const page = res.body as Array<{ id: string; at: number }>;
+      for (const item of page) ascIds.push(item.id);
+      if (page.length < 500) break;
+      const last = page[page.length - 1]!;
+      afterCreatedAt = last.at;
+      afterId = last.id;
+    }
+    expect(ascIds).toHaveLength(505);
+    expect(new Set(ascIds).size).toBe(505);
+    expect([...ascIds].reverse()).toEqual(descIds);
+
+    // 3. Invalid cursor combinations fail closed with HTTP 400.
+    for (const badQuery of [
+      "beforeCreatedAt=100",
+      "beforeId=evt-0001",
+      "beforeCreatedAt=&beforeId=evt-0001",
+      "beforeCreatedAt=abc&beforeId=evt-0001",
+      "beforeCreatedAt=1.5&beforeId=evt-0001",
+      "beforeCreatedAt=100&beforeId=",
+      "beforeCreatedAt=100&beforeId=%20",
+      "beforeCreatedAt=100&beforeId=evt-0001&orderByCreatedAt=true",
+      "afterCreatedAt=100&afterId=evt-0001",
+      "orderByCreatedAt=true&afterCreatedAt=100",
+      "orderByCreatedAt=true&afterId=evt-0001",
+      "orderByCreatedAt=true&afterCreatedAt=&afterId=evt-0001",
+      "orderByCreatedAt=true&afterCreatedAt=100&afterId=%20",
+      "orderByCreatedAt=true&afterCreatedAt=100&afterId=evt-0001&beforeCreatedAt=200&beforeId=evt-0002",
+    ]) {
+      const bad = await requestRouter(harness, "GET", `/v1/collaboration/events?${badQuery}`);
+      expect({ badQuery, status: bad.response.status }).toEqual({ badQuery, status: 400 });
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

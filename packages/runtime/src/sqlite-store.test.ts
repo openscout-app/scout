@@ -3333,3 +3333,101 @@ test("ask origin and trace survive SQLite restart; legacy rows stay unknown and 
     expect(db.query("SELECT origin_json,trace_json FROM invocations WHERE id=?1").get(ask.id)).toEqual({ origin_json: null, trace_json: null });
   } finally { reopened.close(); }
 });
+
+test("collaboration event keyset pagination in SQLite enumerates 505 events with tie-breaks across 500-item boundaries", () => {
+  const store = createStore();
+  try {
+    store.upsertNode({ id: "node", meshId: "mesh", name: "Test", advertiseScope: "local", registeredAt: 1 });
+    store.upsertActor({ id: "agent-1", kind: "agent", displayName: "Agent 1" });
+    store.recordCollaborationRecord({
+      id: "rec-505",
+      kind: "work_item",
+      title: "Large history work item",
+      createdById: "agent-1",
+      state: "open",
+      acceptanceState: "none",
+      createdAt: 1,
+      updatedAt: 1,
+    });
+    store.recordCollaborationRecord({
+      id: "rec-other",
+      kind: "work_item",
+      title: "Other work item",
+      createdById: "agent-1",
+      state: "open",
+      acceptanceState: "none",
+      createdAt: 1,
+      updatedAt: 1,
+    });
+
+    for (let i = 0; i < 505; i += 1) {
+      const at = i >= 497 && i <= 503
+        ? 5000
+        : i >= 1 && i <= 7
+          ? 100
+          : 1000 + i;
+      store.recordCollaborationEvent({
+        id: `evt-${String(i).padStart(4, "0")}`,
+        recordId: "rec-505",
+        recordKind: "work_item",
+        kind: "progressed",
+        actorId: "agent-1",
+        at,
+      });
+    }
+    store.recordCollaborationEvent({
+      id: "evt-other",
+      recordId: "rec-other",
+      recordKind: "work_item",
+      kind: "progressed",
+      actorId: "agent-1",
+      at: 5000,
+    });
+
+    const descIds: string[] = [];
+    let beforeCreatedAt: number | undefined;
+    let beforeId: string | undefined;
+    while (true) {
+      const page = store.listCollaborationEvents({
+        recordId: "rec-505",
+        limit: 500,
+        ...(beforeCreatedAt !== undefined ? { beforeCreatedAt, beforeId } : {}),
+      });
+      for (const item of page) descIds.push(item.id);
+      if (page.length < 500) break;
+      const last = page[page.length - 1]!;
+      beforeCreatedAt = last.at;
+      beforeId = last.id;
+    }
+    expect(descIds).toHaveLength(505);
+    expect(new Set(descIds).size).toBe(505);
+    expect(descIds).not.toContain("evt-other");
+
+    const ascIds: string[] = [];
+    let afterCreatedAt: number | undefined;
+    let afterId: string | undefined;
+    while (true) {
+      const page = store.listCollaborationEvents({
+        recordId: "rec-505",
+        orderByCreatedAt: true,
+        limit: 500,
+        ...(afterCreatedAt !== undefined ? { afterCreatedAt, afterId } : {}),
+      });
+      for (const item of page) ascIds.push(item.id);
+      if (page.length < 500) break;
+      const last = page[page.length - 1]!;
+      afterCreatedAt = last.at;
+      afterId = last.id;
+    }
+    expect(ascIds).toHaveLength(505);
+    expect(new Set(ascIds).size).toBe(505);
+    expect([...ascIds].reverse()).toEqual(descIds);
+
+    expect(() => store.listCollaborationEvents({ beforeCreatedAt: 100, beforeId: "evt-0001", orderByCreatedAt: true })).toThrow();
+    expect(() => store.listCollaborationEvents({ beforeCreatedAt: 100, beforeId: "evt-0001", afterCreatedAt: 50, afterId: "evt-0000", orderByCreatedAt: true })).toThrow();
+    expect(() => store.listCollaborationEvents({ beforeCreatedAt: NaN, beforeId: "evt-0001" })).toThrow();
+    expect(() => store.listCollaborationEvents({ afterCreatedAt: 100, afterId: "evt-0001" })).toThrow();
+  } finally {
+    store.close();
+  }
+});

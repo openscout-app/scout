@@ -1385,11 +1385,45 @@ export class FileBackedBrokerJournal {
       .slice(0, limit);
   }
 
-  listCollaborationEvents(options: { limit?: number; recordId?: string } = {}): CollaborationEvent[] {
+  listCollaborationEvents(options: {
+    limit?: number;
+    recordId?: string;
+    orderByCreatedAt?: boolean;
+    afterCreatedAt?: number;
+    afterId?: string;
+    beforeCreatedAt?: number;
+    beforeId?: string;
+  } = {}): CollaborationEvent[] {
+    const hasAfter = options.afterCreatedAt != null || options.afterId != null;
+    const hasBefore = options.beforeCreatedAt != null || options.beforeId != null;
+    if (hasAfter && hasBefore) {
+      throw new Error("Collaboration event pagination cannot combine after and before cursors.");
+    }
+    if (hasBefore && options.orderByCreatedAt) {
+      throw new Error("A descending before cursor cannot be combined with orderByCreatedAt=true.");
+    }
+    if (hasAfter && (!Number.isSafeInteger(options.afterCreatedAt) || !options.orderByCreatedAt || !options.afterId?.trim())) {
+      throw new Error("A creation-order cursor requires orderByCreatedAt=true, a valid timestamp, and an event ID.");
+    }
+    if (hasBefore && (!Number.isSafeInteger(options.beforeCreatedAt) || !options.beforeId?.trim())) {
+      throw new Error("A descending before cursor requires a valid timestamp and an event ID.");
+    }
+
+    const compareUtf8Bytes = (left: string, right: string): number => (
+      left === right ? 0 : Buffer.compare(Buffer.from(left, "utf8"), Buffer.from(right, "utf8"))
+    );
     const limit = options.limit ?? 200;
     return [...this.state.collaborationEvents]
       .filter((event) => !options.recordId || event.recordId === options.recordId)
-      .sort((left, right) => right.at - left.at)
+      .filter((event) => options.afterCreatedAt == null
+        || event.at > options.afterCreatedAt
+        || (event.at === options.afterCreatedAt && compareUtf8Bytes(event.id, options.afterId!) > 0))
+      .filter((event) => options.beforeCreatedAt == null
+        || event.at < options.beforeCreatedAt
+        || (event.at === options.beforeCreatedAt && compareUtf8Bytes(event.id, options.beforeId!) < 0))
+      .sort((left, right) => options.orderByCreatedAt
+        ? left.at - right.at || compareUtf8Bytes(left.id, right.id)
+        : right.at - left.at || compareUtf8Bytes(right.id, left.id))
       .slice(0, limit);
   }
 

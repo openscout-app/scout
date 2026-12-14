@@ -186,6 +186,11 @@ export type ScoutBrokerCollaborationRecordQuery = {
 
 export type ScoutBrokerCollaborationEventQuery = {
   recordId?: string;
+  orderByCreatedAt?: boolean;
+  afterCreatedAt?: number;
+  afterId?: string;
+  beforeCreatedAt?: number;
+  beforeId?: string;
   limit?: number;
 };
 
@@ -1405,8 +1410,18 @@ export async function maybeReadJsonFromActiveScoutBrokerService<T>(
     if (!service.readCollaborationEvents) {
       return unhandled();
     }
+    const parseCursorTimestamp = (name: string): number | undefined => {
+      if (!url.searchParams.has(name)) return undefined;
+      const raw = url.searchParams.get(name)?.trim() ?? "";
+      return raw ? Number(raw) : Number.NaN;
+    };
     return handled(await service.readCollaborationEvents({
       recordId: trimOrUndefined(url.searchParams.get("recordId")),
+      orderByCreatedAt: url.searchParams.get("orderByCreatedAt") === "true",
+      afterCreatedAt: parseCursorTimestamp("afterCreatedAt"),
+      afterId: url.searchParams.has("afterId") ? (url.searchParams.get("afterId") ?? "") : undefined,
+      beforeCreatedAt: parseCursorTimestamp("beforeCreatedAt"),
+      beforeId: url.searchParams.has("beforeId") ? (url.searchParams.get("beforeId") ?? "") : undefined,
       limit: parseLimit(url.searchParams.get("limit")),
     }) as T);
   }

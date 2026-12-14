@@ -943,6 +943,28 @@ test("collaboration history rejects partial or unstable cursors", async () => {
   expect(await service.readCollaborationRecords!({ afterCreatedAt: 1, afterId: "q", orderByCreatedAt: true })).toEqual([]);
 });
 
+test("collaboration event queries validate both before and after keyset cursors", async () => {
+  const service = createReadOnlyBrokerCoreService(createRuntimeRegistrySnapshot());
+  for (const query of [
+    { afterCreatedAt: NaN, afterId: "e1", orderByCreatedAt: true },
+    { afterCreatedAt: 1.5, afterId: "e1", orderByCreatedAt: true },
+    { afterCreatedAt: 1, afterId: "e1" },
+    { afterId: "e1", orderByCreatedAt: true },
+    { afterCreatedAt: 1, afterId: " ", orderByCreatedAt: true },
+    { beforeCreatedAt: NaN, beforeId: "e1" },
+    { beforeCreatedAt: 1.5, beforeId: "e1" },
+    { beforeCreatedAt: 1 },
+    { beforeId: "e1" },
+    { beforeCreatedAt: 1, beforeId: " " },
+    { beforeCreatedAt: 1, beforeId: "e1", orderByCreatedAt: true },
+    { beforeCreatedAt: 2, beforeId: "e2", afterCreatedAt: 1, afterId: "e1", orderByCreatedAt: true },
+  ]) {
+    await expect(service.readCollaborationEvents!(query)).rejects.toThrow();
+  }
+  expect(await service.readCollaborationEvents!({ beforeCreatedAt: 10, beforeId: "e1" })).toEqual([]);
+  expect(await service.readCollaborationEvents!({ afterCreatedAt: 10, afterId: "e1", orderByCreatedAt: true })).toEqual([]);
+});
+
 
 test("core composition enforces the assistant claim before any client write", async () => {
   const service = createReadOnlyBrokerCoreService(createRuntimeRegistrySnapshot());

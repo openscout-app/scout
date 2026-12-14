@@ -95,6 +95,11 @@ type BrokerCoreJournal = {
   listCollaborationEvents: (options?: {
     limit?: number;
     recordId?: string;
+    orderByCreatedAt?: boolean;
+    afterCreatedAt?: number;
+    afterId?: string;
+    beforeCreatedAt?: number;
+    beforeId?: string;
   }) => unknown;
   listDeliveries: (options?: {
     transport?: DeliveryIntent["transport"];
@@ -229,9 +234,28 @@ function listBrokerCollaborationEvents(
   journal: BrokerCoreJournal,
   input: ScoutBrokerCollaborationEventQuery,
 ) {
+  const hasAfter = input.afterCreatedAt != null || input.afterId != null;
+  const hasBefore = input.beforeCreatedAt != null || input.beforeId != null;
+  if (hasAfter && hasBefore) {
+    throw new Error("Collaboration event pagination cannot combine after and before cursors.");
+  }
+  if (hasBefore && input.orderByCreatedAt) {
+    throw new Error("A descending before cursor cannot be combined with orderByCreatedAt=true.");
+  }
+  if (hasAfter && (!Number.isSafeInteger(input.afterCreatedAt) || !input.orderByCreatedAt || !input.afterId?.trim())) {
+    throw new Error("A creation-order cursor requires orderByCreatedAt=true, a valid timestamp, and an event ID.");
+  }
+  if (hasBefore && (!Number.isSafeInteger(input.beforeCreatedAt) || !input.beforeId?.trim())) {
+    throw new Error("A descending before cursor requires a valid timestamp and an event ID.");
+  }
   return journal.listCollaborationEvents({
     limit: normalizeLimit(input.limit),
     recordId: input.recordId,
+    orderByCreatedAt: input.orderByCreatedAt,
+    afterCreatedAt: input.afterCreatedAt,
+    afterId: input.afterId,
+    beforeCreatedAt: input.beforeCreatedAt,
+    beforeId: input.beforeId,
   });
 }
 

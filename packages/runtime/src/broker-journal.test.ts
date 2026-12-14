@@ -1607,3 +1607,76 @@ test("latest collaboration events name the newest event of each asked record", a
   expect([...latest.entries()].map(([recordId, e]) => [recordId, e.id]).sort()).toEqual([["rec-a", "a-3"], ["rec-b", "b-tie"]]);
   expect(journal.latestCollaborationEvents(new Set()).size).toBe(0);
 });
+
+test("collaboration event keyset pagination enumerates 505 events with tie-breaks across the 500-item boundary", async () => {
+  const { journal } = createJournal();
+  await journal.load();
+
+  const entries: Array<{ kind: "collaboration.event.record"; event: { id: string; recordId: string; recordKind: "work_item"; kind: "progressed"; actorId: string; at: number } }> = [];
+  for (let i = 0; i < 505; i += 1) {
+    // Cluster duplicate timestamps across both the 500-item ASC boundary (i=497..503) and DESC boundary (i=1..7).
+    const at = i >= 497 && i <= 503
+      ? 5000
+      : i >= 1 && i <= 7
+        ? 100
+        : 1000 + i;
+    const id = `evt-${String(i).padStart(4, "0")}`;
+    entries.push({
+      kind: "collaboration.event.record",
+      event: { id, recordId: "rec-505", recordKind: "work_item", kind: "progressed", actorId: "agent-1", at },
+    });
+  }
+  entries.push({
+    kind: "collaboration.event.record",
+    event: { id: "evt-other", recordId: "rec-other", recordKind: "work_item", kind: "progressed", actorId: "agent-1", at: 5000 },
+  });
+  await journal.appendEntries(entries);
+
+  // Descending keyset pagination (default created_at DESC, id DESC) with limit 500.
+  const descIds: string[] = [];
+  let beforeCreatedAt: number | undefined;
+  let beforeId: string | undefined;
+  while (true) {
+    const page = journal.listCollaborationEvents({
+      recordId: "rec-505",
+      limit: 500,
+      ...(beforeCreatedAt !== undefined ? { beforeCreatedAt, beforeId } : {}),
+    });
+    for (const item of page) descIds.push(item.id);
+    if (page.length < 500) break;
+    const last = page[page.length - 1]!;
+    beforeCreatedAt = last.at;
+    beforeId = last.id;
+  }
+  expect(descIds).toHaveLength(505);
+  expect(new Set(descIds).size).toBe(505);
+  expect(descIds).not.toContain("evt-other");
+
+  // Ascending keyset pagination (orderByCreatedAt: true -> created_at ASC, id ASC) with limit 500.
+  const ascIds: string[] = [];
+  let afterCreatedAt: number | undefined;
+  let afterId: string | undefined;
+  while (true) {
+    const page = journal.listCollaborationEvents({
+      recordId: "rec-505",
+      orderByCreatedAt: true,
+      limit: 500,
+      ...(afterCreatedAt !== undefined ? { afterCreatedAt, afterId } : {}),
+    });
+    for (const item of page) ascIds.push(item.id);
+    if (page.length < 500) break;
+    const last = page[page.length - 1]!;
+    afterCreatedAt = last.at;
+    afterId = last.id;
+  }
+  expect(ascIds).toHaveLength(505);
+  expect(new Set(ascIds).size).toBe(505);
+  expect([...ascIds].reverse()).toEqual(descIds);
+
+  // Invalid cursor combinations reject loudly.
+  expect(() => journal.listCollaborationEvents({ beforeCreatedAt: 100, beforeId: "evt-0001", orderByCreatedAt: true })).toThrow();
+  expect(() => journal.listCollaborationEvents({ beforeCreatedAt: 100, beforeId: "evt-0001", afterCreatedAt: 50, afterId: "evt-0000", orderByCreatedAt: true })).toThrow();
+  expect(() => journal.listCollaborationEvents({ beforeCreatedAt: 100 })).toThrow();
+  expect(() => journal.listCollaborationEvents({ beforeId: "evt-0001" })).toThrow();
+  expect(() => journal.listCollaborationEvents({ afterCreatedAt: 100, afterId: "evt-0001" })).toThrow();
+});

@@ -3949,10 +3949,24 @@ export function createBrokerHttpRouter(
   }
 
   if (method === "GET" && url.pathname === "/v1/collaboration/events") {
-    json(response, 200, await brokerService.readCollaborationEvents?.({
-      limit: parseLimit(url),
-      recordId: url.searchParams.get("recordId") ?? undefined,
-    }));
+    try {
+      const parseCursorTimestamp = (name: string): number | undefined => {
+        if (!url.searchParams.has(name)) return undefined;
+        const raw = url.searchParams.get(name)?.trim() ?? "";
+        return raw ? Number(raw) : Number.NaN;
+      };
+      json(response, 200, await brokerService.readCollaborationEvents?.({
+        limit: parseLimit(url),
+        recordId: url.searchParams.get("recordId") ?? undefined,
+        orderByCreatedAt: url.searchParams.get("orderByCreatedAt") === "true",
+        afterCreatedAt: parseCursorTimestamp("afterCreatedAt"),
+        afterId: url.searchParams.has("afterId") ? (url.searchParams.get("afterId") ?? "") : undefined,
+        beforeCreatedAt: parseCursorTimestamp("beforeCreatedAt"),
+        beforeId: url.searchParams.has("beforeId") ? (url.searchParams.get("beforeId") ?? "") : undefined,
+      }));
+    } catch (error) {
+      badRequest(response, error);
+    }
     return;
   }
 
