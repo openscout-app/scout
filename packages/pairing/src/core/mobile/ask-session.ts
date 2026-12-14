@@ -11,6 +11,14 @@ import type { ScoutDeliverResponse, ScoutSessionInputReceipt } from "@openscout/
 
 import type { ScoutAskResult, askScoutQuestion, lookupScoutAskReceipt } from "../broker/service.ts";
 
+/**
+ * Immutable requester namespace for attachment-bearing mobile session replies.
+ * Never derive this from the configurable operator display name: renaming the
+ * operator before a 6-hour attachment expiry must not shift receipt lookup into
+ * a different requester namespace.
+ */
+export const MOBILE_ATTACHMENT_SESSION_SENDER_ID = "operator";
+
 export type MobileAskSessionInput = {
   sessionId: string;
   harness?: string | null;
@@ -257,6 +265,9 @@ export async function askMobileHarnessSession(
       body,
       sessionDelivery: "in_place_or_resume",
       clientMessageId,
+      // Preserve legacy text-only request fingerprints across upgrades; only the
+      // new attachment-bearing path records targetHarness for resumed replay verification.
+      ...(input.attachmentIds?.length ? { messageMetadata: { targetHarness: harness } } : {}),
       // Sender-context only: the broker wakes the session in the cwd recorded
       // in its own transcript, not this directory.
       currentDirectory: cwd ?? deps.fallbackCurrentDirectory,

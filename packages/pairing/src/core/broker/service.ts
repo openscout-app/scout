@@ -3483,9 +3483,6 @@ export async function askScoutQuestion(input: {
       messageMetadata: {
         source,
         ...clientMessageMetadata(input.clientMessageId),
-        ...(input.sessionDelivery && input.target?.kind === "session_id" && input.target.harness
-          ? { targetHarness: input.target.harness }
-          : {}),
         ...(input.messageMetadata ?? {}),
       },
       invocationMetadata: {
