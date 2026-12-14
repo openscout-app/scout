@@ -1838,4 +1838,55 @@ createInterface({ input: process.stdin, crlfDelay: Infinity }).on("line", (line)
       await adapter.drive!.stop(handle.sessionId);
     }
   });
+
+  // -------------------------------------------------------------------------
+  // Round 13: B1-R13 (non-object prompt results & explicit { stopReason: null } -> failed)
+  // -------------------------------------------------------------------------
+  test("R13-1: malformed prompt results ({ stopReason: null }, null, 42, false, 'bad', []) return failed on both send() and steer()", async () => {
+    const workDir = mkdtempSync(join(tmpdir(), "openscout-r13-1-"));
+    tempDirs.push(workDir);
+
+    const scriptPath = join(workDir, "r13-1-prompt-result.mjs");
+    writeFileSync(
+      scriptPath,
+      `#!/usr/bin/env node
+import { createInterface } from "node:readline";
+const send = (obj) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...obj }) + "\\n");
+createInterface({ input: process.stdin, crlfDelay: Infinity }).on("line", (line) => {
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") return send({ id: msg.id, result: { protocolVersion: 1 } });
+  if (msg.method === "session/new") return send({ id: msg.id, result: { sessionId: "r13-sess" } });
+  if (msg.method === "session/prompt") {
+    const payload = JSON.parse(msg.params?.prompt?.[0]?.text ?? "null");
+    return send({ id: msg.id, result: payload });
+  }
+});
+`,
+      "utf8",
+    );
+    chmodSync(scriptPath, 0o755);
+
+    const adapter = createConfigDrivenAcpAdapter({
+      schemaVersion: 1,
+      id: "r13-1-result",
+      displayName: "R13-1 Result",
+      transport: "acp-stdio",
+      binary: scriptPath,
+      requestTimeoutMs: 5_000,
+    });
+
+    const handle = await adapter.drive!.start({ cwd: workDir });
+    try {
+      for (const badResult of [{ stopReason: null }, null, 42, false, "bad", []]) {
+        const serialized = JSON.stringify(badResult);
+        const sendRes = await adapter.drive!.send(handle.sessionId, { prompt: serialized });
+        expect(sendRes.status).toBe("failed");
+
+        const steerRes = await adapter.drive!.steer!(handle.sessionId, { instruction: serialized });
+        expect(steerRes?.status).toBe("failed");
+      }
+    } finally {
+      await adapter.drive!.stop(handle.sessionId);
+    }
+  });
 });

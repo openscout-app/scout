@@ -517,14 +517,20 @@ function extractTextFromPromptResult(result: unknown, streamedChunks: string[]):
 }
 
 function mapStopReasonToTurnStatus(
-  result: unknown,
+  rawResult: unknown,
   successStatus: "completed" | "steered",
 ): DriveTurnResult["status"] {
-  const stopReason = asRecord(result).stopReason;
-  if (stopReason === undefined || stopReason === null || stopReason === "end_turn") {
+  if (rawResult === null || typeof rawResult !== "object" || Array.isArray(rawResult)) {
+    return "failed";
+  }
+  const record = rawResult as Record<string, unknown>;
+  if (!Object.prototype.hasOwnProperty.call(record, "stopReason")) {
     return successStatus;
   }
-  if (stopReason === "cancelled") {
+  if (record.stopReason === "end_turn") {
+    return successStatus;
+  }
+  if (record.stopReason === "cancelled") {
     return "interrupted";
   }
   return "failed";
