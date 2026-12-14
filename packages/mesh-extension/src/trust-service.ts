@@ -12,8 +12,6 @@ import {
   enrollViaSsh,
   formatSas,
   grantFromVerifiedCard,
-  httpMeshUrlsForNode,
-  orderMeshDialUrls,
   nodeCardPostQuantumRefusal,
   verifySignedNodeCard,
   type EnrollmentSessionSummary,
@@ -21,7 +19,11 @@ import {
   type SshExec,
   type SshEnrollResult,
   type TrustedPeerGrant,
-} from "@openscout/runtime/mesh";
+} from "@openscout/runtime/mesh/client-wire";
+import {
+  httpMeshUrlsForNode,
+  orderMeshDialUrls,
+} from "@openscout/runtime/mesh-dial-order";
 import type { PinnedHttpsClient } from "@openscout/runtime/mesh/pinned-https-client";
 
 /**

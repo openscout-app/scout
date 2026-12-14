@@ -2,7 +2,7 @@ import "./bun-bootstrap.js";
 import type { RuntimeEnv, RuntimePlatform } from "./portable-types.js";
 import { spawn, spawnSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
-import { homedir, networkInterfaces, type NetworkInterfaceInfo } from "node:os";
+import { homedir, networkInterfaces, tmpdir, type NetworkInterfaceInfo } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -81,9 +81,13 @@ import {
   type RuntimeServiceAdapterKind,
 } from "./runtime-adapters.js";
 
-/** True for paths under /tmp or /private/tmp — transient remote-install dirs. */
+/** True for paths under /tmp, /private/tmp, or os.tmpdir() — transient dirs. */
 function isTmpPath(p: string): boolean {
-  return /^\/(?:private\/)?tmp\//.test(p);
+  if (/^\/(?:private\/)?tmp(?:\/|$)/.test(p)) return true;
+  const sysTmp = tmpdir().replace(/\/+$/, "");
+  if (!sysTmp) return false;
+  const privateSysTmp = sysTmp.startsWith("/private/") ? sysTmp.slice("/private".length) : `/private${sysTmp}`;
+  return p === sysTmp || p.startsWith(`${sysTmp}/`) || p === privateSysTmp || p.startsWith(`${privateSysTmp}/`);
 }
 
 export type BrokerServiceMode = "dev" | "prod" | "custom";
@@ -371,6 +375,15 @@ export function resolveBrokerSocketPathForBaseUrl(
   config: BrokerServiceConfig = resolveBrokerServiceConfig(),
 ): string | null {
   const normalized = normalizeBrokerUrl(baseUrl);
+  const explicitSocket = Boolean(process.env.OPENSCOUT_BROKER_SOCKET_PATH?.trim());
+  const explicitUrl = process.env.OPENSCOUT_BROKER_URL?.trim();
+  if (explicitUrl && !explicitSocket) {
+    const defaultLocalUrls = new Set([
+      normalizeBrokerUrl(buildDefaultBrokerUrl(config.brokerHost, config.brokerPort)),
+      normalizeBrokerUrl(buildLocalBrokerControlUrl(config.brokerHost, config.brokerPort)),
+    ]);
+    return defaultLocalUrls.has(normalized) ? config.brokerSocketPath : null;
+  }
   if (
     normalized === normalizeBrokerUrl(config.brokerUrl)
     || normalized === normalizeBrokerUrl(resolveScoutBrokerControlUrl(config))
