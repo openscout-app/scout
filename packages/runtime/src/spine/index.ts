@@ -15,6 +15,7 @@ export * from "./reader.js";
 export * from "./stream.js";
 export * from "./http.js";
 export * from "./shadow.js";
+export * from "./legacy-migrator.js";
 export * from "./replay-cli.js";
 export * from "./daemon-bridge.js";
 export * from "./flight-machine.js";

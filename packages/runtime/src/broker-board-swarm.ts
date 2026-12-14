@@ -46,7 +46,7 @@ import {
   type WorkTaskCheckpointStatus,
 } from "@openscout/protocol";
 
-import type { BrokerJournalEntry } from "./broker-journal.js";
+import type { BrokerJournalEntry } from "./broker-mutations.js";
 import {
   WORK_CLAIM_GENERATION_METADATA_KEY,
   holdsWorkClaim,

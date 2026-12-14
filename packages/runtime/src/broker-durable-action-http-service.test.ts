@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 
 import type { DurableAction, DurableActionHeartbeatInput } from "@openscout/protocol";
 
-import type { BrokerJournalEntry } from "./broker-journal.js";
+import type { BrokerJournalEntry } from "./broker-mutations.js";
 import { BrokerDurableActionHttpService } from "./broker-durable-action-http-service.js";
 
 function action(input: Partial<DurableAction> = {}): DurableAction {

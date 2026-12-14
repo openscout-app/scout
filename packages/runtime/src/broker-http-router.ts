@@ -61,8 +61,6 @@ import { NativePermissionAskError, type NativePermissionAsk, type NativePermissi
 import { HarnessHooksError, type HarnessHooks } from "./harness-hooks.js";
 import { BrokerBusyError } from "./broker-storage-pressure.js";
 import { brokerAttributionFor, brokerAttributionFromMetadata, brokerAttributionParentForRef, brokerAttributionRequiresOperator, brokerPersonActorIds, SenderUnverifiedError } from "./broker-attribution.js";
-import { handleBrokerHistoryRoute, type BrokerHistoryQueries } from "./broker-history-http-service.js";
-import { handleBrokerQuarantineRoute, type BrokerQuarantineQueries } from "./broker-quarantine-http-service.js";
 import { createHash } from "node:crypto";
 import { BrokerRequestReceipts, ProvenRequestFailure } from "./broker-request-receipts.js";
 import { hasRetiredEndpointRegistration } from "./broker-endpoint-selection.js";
@@ -80,7 +78,6 @@ import { ChatQuestionError } from "./chat-question-transition.js";
 import { ChatMessageCorrectionError, TurnCredentialError, isManualReviewBoardScope, type TurnCredentialClaims, type WorkloadGrantJwks } from "@openscout/protocol";
 import { workloadIssuerMetadata } from "./workload-grant.js";
 import type { BrokerExternalSessionService } from "./broker-external-session-service.js";
-import { writeBrokerSnapshot } from "./broker-snapshot-response.js";
 import type { RuntimeHttpRequestLike, RuntimeHttpResponseLike } from "./portable-types.js";
 import { performance } from "node:perf_hooks";
 
@@ -394,12 +391,6 @@ export type BrokerHttpRouterDeps = {
   hostAgentTerminals?: HostAgentTerminalsDeps;
   /** Computer use through the Scout Computer agent (/v1/host-agent/computer/*). */
   hostAgentComputer?: HostAgentComputer;
-  encodedSnapshotBodies?: boolean;
-  onSnapshotFlushedBytes?: (bytes: number) => void;
-  /** Optional telemetry sink for throttled warnings on unbounded `/v1/snapshot` reads. */
-  onUnboundedSnapshotWarning?: (event: UnboundedSnapshotWarningEvent) => void;
-  /** Override throttle interval (ms) for unbounded `/v1/snapshot` telemetry warnings. */
-  unboundedSnapshotWarnIntervalMs?: number;
   host: string;
   port: number;
   nodeId: string;
@@ -409,8 +400,6 @@ export type BrokerHttpRouterDeps = {
   runtime: BrokerHttpRuntime;
   attributionSnapshot?: () => RuntimeSnapshot;
   requestReceipts?: BrokerRequestReceipts;
-  historyQueries?: BrokerHistoryQueries;
-  quarantineQueries?: BrokerQuarantineQueries;
   readFlight?: (id: string) => Promise<FlightRecord | undefined>;
   readMessage?: (id: string) => Promise<MessageRecord | undefined>;
   readHistoricalInvocationSnapshot?: (id: string) => Promise<{ invocation: InvocationRequest | null; flight: FlightRecord | null; deliveries: DeliveryIntent[] }>;
@@ -786,60 +775,6 @@ export function createBrokerHttpRouter(
   } = deps;
 
   const requestReceipts = deps.requestReceipts ?? new BrokerRequestReceipts();
-  const unboundedSnapshotWarnState = new Map<string, { lastWarnedAt: number; suppressed: number }>();
-  const warnUnboundedSnapshot = (input: {
-    reason: "bare_snapshot" | "unwindowed_conversations";
-    path: string;
-    query: {
-      scope: string | null;
-      since: string | null;
-      full: string | null;
-    };
-    scope: string | null;
-    userAgent: string | null;
-    transport: string;
-  }): void => {
-    const now = Date.now();
-    const key = `${input.reason}\u0000${input.userAgent ?? ""}\u0000${input.transport}`;
-    const existing = unboundedSnapshotWarnState.get(key);
-    const intervalMs = deps.unboundedSnapshotWarnIntervalMs ?? UNBOUNDED_SNAPSHOT_WARN_INTERVAL_MS;
-    if (existing && now - existing.lastWarnedAt < intervalMs) {
-      existing.suppressed += 1;
-      return;
-    }
-    const suppressed = existing?.suppressed ?? 0;
-    if (!existing && unboundedSnapshotWarnState.size >= UNBOUNDED_SNAPSHOT_WARN_MAX_KEYS) {
-      const oldestKey = unboundedSnapshotWarnState.keys().next().value;
-      if (oldestKey !== undefined) unboundedSnapshotWarnState.delete(oldestKey);
-    }
-    unboundedSnapshotWarnState.set(key, { lastWarnedAt: now, suppressed: 0 });
-    const event: UnboundedSnapshotWarningEvent = {
-      event: "broker.snapshot.unbounded",
-      reason: input.reason,
-      path: input.path,
-      query: input.query,
-      scope: input.scope,
-      userAgent: input.userAgent,
-      transport: input.transport,
-      ...(suppressed > 0 ? { suppressed } : {}),
-      hint: input.reason === "bare_snapshot"
-        ? "pass ?since=<ms>, ?scope=agents|identity, or ?full=1"
-        : "pass ?since=<ms> with scope=conversations",
-    };
-    if (deps.onUnboundedSnapshotWarning) {
-      try {
-        deps.onUnboundedSnapshotWarning(event);
-      } catch {
-        /* ignore */
-      }
-      return;
-    }
-    try {
-      console.warn("[broker] unbounded /v1/snapshot request", JSON.stringify(event));
-    } catch {
-      /* ignore */
-    }
-  };
   const readRepoDiff = createRepoDiffReadHandler(deps.readRepoDiff);
   const readSessionMaterials = createSessionMaterialsRead({ nodeId, readCache: deps.readObservedSessionCache,
     readEndpoints: runtime.peek ? () => runtime.peek!().endpoints : undefined });
@@ -3090,60 +3025,13 @@ export function createBrokerHttpRouter(
     return;
   }
 
-  // /v1/mesh/snapshot is the remote-tier twin (mesh trust cone §4): peer
-  // discovery (fetchPeerAgents) reads it in enforce mode; the local-tier
-  // route stays loopback-only and is never widened. Keep the remote route
-  // agents-only even for older callers that omit or send an unsupported scope:
-  // exporting a full registry here turns routine mesh discovery into an
-  // unbounded serialization and transfer of local conversation history.
-  if (method === "GET" && (url.pathname === "/v1/snapshot" || url.pathname === "/v1/mesh/snapshot")) {
-    const requestedScope = url.searchParams.get("scope");
-    const scope = url.pathname === "/v1/mesh/snapshot"
-      ? "agents"
-      : requestedScope === "conversations" || requestedScope === "agents" || requestedScope === "identity"
-        ? requestedScope
-        : undefined;
+  // /v1/mesh/snapshot is the narrow remote-tier discovery endpoint (mesh trust
+  // cone §4): peer discovery (fetchPeerAgents) reads agents & endpoints only.
+  // Unbounded local /v1/snapshot is retired; local callers read Spine collections.
+  if (method === "GET" && url.pathname === "/v1/mesh/snapshot") {
     const since = parseSince(url);
-    const full = parseBooleanQueryParam(url.searchParams.get("full")) === true;
-    if (url.pathname === "/v1/snapshot" && since === null) {
-      const reason = scope === "conversations"
-        ? "unwindowed_conversations"
-        : scope === undefined && !full
-          ? "bare_snapshot"
-          : null;
-      if (reason) {
-        const rawUserAgent = request.headers?.["user-agent"];
-        const userAgent = (Array.isArray(rawUserAgent) ? rawUserAgent[0] : rawUserAgent)?.trim().slice(0, 120) || null;
-        const normalizedScope = requestedScope?.trim().slice(0, 64) || null;
-        warnUnboundedSnapshot({
-          reason,
-          path: url.pathname,
-          query: {
-            scope: normalizedScope,
-            since: url.searchParams.get("since")?.trim().slice(0, 64) || null,
-            full: url.searchParams.get("full")?.trim().slice(0, 32) || null,
-          },
-          scope: normalizedScope,
-          userAgent,
-          transport: request.transportContext?.transport ?? "unknown",
-        });
-      }
-    }
-    // Local agent records carry their roster tag (OS-003). The mesh twin
-    // leaves it out: a roster number names an agent only on this runtime.
-    // Both strip a `roster` field a record carries without a current tag.
-    let rosterTags: ReturnType<AgentRosterService["tags"]> = new Map();
-    if (url.pathname === "/v1/snapshot" && agentRosterService) {
-      try { rosterTags = agentRosterService.tags(); } catch { rosterTags = new Map(); }
-    }
-    const tagged=<T extends Parameters<typeof writeBrokerSnapshot>[1]>(snapshot:T):T=>withRosterTags(snapshot,rosterTags);
-    const controller=new AbortController();const abort=()=>controller.abort(new Error('Snapshot request closed'));
-    response.on('close',abort);response.on('error',abort);request.on('aborted',abort);
-    try{
-      const query={since,scope:scope as "agents"|"conversations"|"identity"|undefined};
-      if(brokerService.withSnapshot)await brokerService.withSnapshot(query,snapshot=>writeBrokerSnapshot(response,tagged(snapshot),{encodedBodies:deps.encodedSnapshotBodies,onFlushedBytes:deps.onSnapshotFlushedBytes,signal:controller.signal}),{signal:controller.signal});
-      else await writeBrokerSnapshot(response,tagged(await brokerService.readSnapshot(query)),{encodedBodies:deps.encodedSnapshotBodies,onFlushedBytes:deps.onSnapshotFlushedBytes});
-    }finally{response.off?.('close',abort);response.off?.('error',abort);}
+    const snapshot = await brokerService.readSnapshot({ since, scope: "agents" });
+    json(response, 200, withRosterTags(snapshot, new Map()));
     return;
   }
 
@@ -3187,17 +3075,6 @@ export function createBrokerHttpRouter(
       json(response, error instanceof TypeError || error instanceof URIError ? 400 : 503,
         { error: "conversation_read_unavailable", detail: error instanceof Error ? error.message : String(error) });
     }
-    return;
-  }
-
-  if (method === "GET" && url.pathname === "/v1/conversation-projection") {
-    if (!brokerService.readConversationProjection) {
-      notFound(response);
-      return;
-    }
-    json(response, 200, await brokerService.readConversationProjection({
-      limit: parseLimit(url),
-    }));
     return;
   }
 
@@ -4618,9 +4495,6 @@ export function createBrokerHttpRouter(
     }
     return;
   }
-
-  if (await handleBrokerHistoryRoute(request, response, url, deps.historyQueries, json)) return;
-  if (await handleBrokerQuarantineRoute(request, response, url, deps.quarantineQueries, json)) return;
 
   async function readInvocationSnapshot(invocationId: string) {
     const invocation = knownInvocations.get(invocationId);

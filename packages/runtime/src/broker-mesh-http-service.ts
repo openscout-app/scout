@@ -13,12 +13,12 @@ import type {
   MessageRecord,
 } from "@openscout/protocol";
 
-import type { BrokerDurableCommitOptions } from "./broker-durable-store.js";
+import type { BrokerDurableCommitOptions } from "./broker-mutations.js";
 import {
   createInvocationDispatchJob,
   type BrokerInvocationDispatchJob,
 } from "./broker-dispatch-job.js";
-import type { BrokerJournalEntry } from "./broker-journal.js";
+import type { BrokerJournalEntry } from "./broker-mutations.js";
 import type {
   MeshCollaborationEventBundle,
   MeshCollaborationRecordBundle,

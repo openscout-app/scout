@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { CollaborationRecord, ConversationDefinition, FlightRecord, McpEventPrincipal } from "@openscout/protocol";
 import { BrokerMcpEvents } from "./broker-mcp-events.js";
-import type { BrokerJournalEntry } from "./broker-journal.js";
+import type { BrokerJournalEntry } from "./broker-mutations.js";
 import type { WebhookPost } from "./mcp-event-webhook.js";
 
 const p: McpEventPrincipal = { kind: "oauth", id: "grant-a", ownerKey: "owner:a", node: "default", agentId: "agent:a", userId: "github:1" };

@@ -3,7 +3,6 @@ import { existsSync, mkdirSync, mkdtempSync, readlinkSync, realpathSync, renameS
 import { tmpdir } from "node:os";
 import { dirname, join, relative } from "node:path";
 import { describeDependencyLinkReport, describeRuntimeFault, inspectDependencyLinks, resolveRuntimeCheckoutRoot } from "./dependency-links.js";
-import { projectionRetryDelayMs } from "./sqlite-projection-worker.js";
 
 const scratch: string[] = [];
 afterEach(() => { for (const directory of scratch.splice(0)) rmSync(directory, { recursive: true, force: true }); });
@@ -101,11 +100,5 @@ describe("dependency links", () => {
     expect(describeRuntimeFault('ENOENT reading "/x/node_modules/.bun/@scope+pkg@1/node_modules/@scope/pkg/a.js"', null))
       .toStartWith("Runtime code is missing: @scope/pkg resolved to");
     expect(describeRuntimeFault("sqlite projection worker exited (1)", "/work/core")).toBe("sqlite projection worker exited (1)");
-  });
-});
-
-describe("projection retry", () => {
-  test("backs off from one second to one minute", () => {
-    expect([0, 1, 2, 3, 6, 7, 50].map(projectionRetryDelayMs)).toEqual([1_000, 1_000, 2_000, 4_000, 32_000, 60_000, 60_000]);
   });
 });

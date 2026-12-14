@@ -12,10 +12,7 @@ export function bundleRuntimeEntrypoints(repoRoot, outputDirectory) {
     ["broker", "broker-daemon.ts", "broker-daemon.mjs"],
     ["service", "broker-process-manager.ts", "broker-process-manager.mjs"],
     ["discover", "mesh-discover.ts", "mesh-discover.mjs"],
-    // WorkerSQLiteProjection resolves this exact sibling name from the broker
-    // bundle. Source .ts loading and tsc output do not cover the npm dist tree.
-    ["sqlite projection worker", "sqlite-projection-worker-entry.ts", "sqlite-projection-worker-entry.js"],
-    // BrokerHealthResponder resolves this sibling name the same way.
+    // BrokerHealthResponder resolves this sibling name from the broker bundle.
     ["health responder worker", "broker-health-responder-worker-entry.ts", "broker-health-responder-worker-entry.js"],
     // runSandboxedFunction resolves this sibling name the same way.
     ["callback sandbox worker", "task-callback-sandbox-worker-entry.ts", "task-callback-sandbox-worker-entry.js"],

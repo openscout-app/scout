@@ -491,6 +491,87 @@ function scoutTargetDiagnosticFromDeliveryFailure(
   return undefined;
 }
 
+type SpineCollectionPage = {
+  items?: Array<Record<string, unknown>>;
+  hasMore?: boolean;
+  nextCursor?: string | null;
+};
+
+async function readSpineCollectionPages(
+  baseUrl: string,
+  collectionPath: string,
+  maxPages = 50,
+): Promise<Array<Record<string, unknown>>> {
+  const out: Array<Record<string, unknown>> = [];
+  let before: string | undefined;
+  for (let page = 0; page < maxPages; page += 1) {
+    const params = new URLSearchParams({ limit: "200" });
+    if (before) params.set("before", before);
+    const res = await brokerReadJson<SpineCollectionPage>(baseUrl, `${collectionPath}?${params.toString()}`);
+    if (!res || !Array.isArray(res.items)) {
+      throw new Error(`Invalid Spine collection page from ${collectionPath}`);
+    }
+    out.push(...res.items);
+    if (!res.hasMore || !res.nextCursor) break;
+    before = res.nextCursor;
+  }
+  return out;
+}
+
+async function loadScoutBrokerSnapshotViaSpine(baseUrl: string): Promise<ScoutBrokerSnapshot> {
+  const [actorRows, endpointRows, conversationRows, messageList] = await Promise.all([
+    readSpineCollectionPages(baseUrl, "/v1/actor"),
+    readSpineCollectionPages(baseUrl, "/v1/endpoint"),
+    readSpineCollectionPages(baseUrl, "/v1/conversation", 25),
+    brokerReadJson<ScoutBrokerMessageRecord[]>(baseUrl, "/v1/messages?limit=200"),
+  ]);
+
+  const actors: Record<string, ScoutBrokerActorRecord> = {};
+  const agents: Record<string, ScoutBrokerAgentRecord> = {};
+  for (const row of actorRows) {
+    const legacyActor = row._legacyActor && typeof row._legacyActor === "object" && !Array.isArray(row._legacyActor)
+      ? (row._legacyActor as ScoutBrokerActorRecord)
+      : null;
+    const legacyAgent = row._legacyAgent && typeof row._legacyAgent === "object" && !Array.isArray(row._legacyAgent)
+      ? (row._legacyAgent as ScoutBrokerAgentRecord)
+      : null;
+    if (legacyActor?.id) actors[legacyActor.id] = legacyActor;
+    if (legacyAgent?.id) agents[legacyAgent.id] = legacyAgent;
+    if (!legacyActor && !legacyAgent && typeof row.id === "string" && row.id) {
+      if (row.kind === "agent") {
+        agents[row.id] = row as unknown as ScoutBrokerAgentRecord;
+        actors[row.id] = row as unknown as ScoutBrokerActorRecord;
+      } else {
+        actors[row.id] = row as unknown as ScoutBrokerActorRecord;
+      }
+    }
+  }
+
+  const endpoints: Record<string, ScoutBrokerEndpointRecord> = {};
+  for (const row of endpointRows) {
+    if (typeof row.id === "string" && row.id) {
+      const agentId = typeof row.agentId === "string" ? row.agentId : (typeof row.actorId === "string" ? row.actorId : "");
+      endpoints[row.id] = { ...(row as unknown as ScoutBrokerEndpointRecord), agentId };
+    }
+  }
+
+  const conversations: Record<string, ScoutBrokerConversationRecord> = {};
+  for (const row of conversationRows) {
+    if (typeof row.id === "string" && row.id) {
+      conversations[row.id] = row as unknown as ScoutBrokerConversationRecord;
+    }
+  }
+
+  const messages: Record<string, ScoutBrokerMessageRecord> = {};
+  if (Array.isArray(messageList)) {
+    for (const msg of messageList) {
+      if (msg?.id) messages[msg.id] = msg;
+    }
+  }
+
+  return { actors, agents, endpoints, conversations, messages };
+}
+
 export async function loadScoutBrokerContext(baseUrl = resolveScoutBrokerUrl()): Promise<ScoutBrokerContext | null> {
   try {
     const health = await brokerReadJson<{ ok?: boolean }>(baseUrl, "/health");
@@ -500,7 +581,7 @@ export async function loadScoutBrokerContext(baseUrl = resolveScoutBrokerUrl()):
 
     const [node, snapshot] = await Promise.all([
       brokerReadJson<ScoutBrokerNodeRecord>(baseUrl, "/v1/node"),
-      brokerReadJson<ScoutBrokerSnapshot>(baseUrl, "/v1/snapshot"),
+      loadScoutBrokerSnapshotViaSpine(baseUrl),
     ]);
 
     if (!node.id) {

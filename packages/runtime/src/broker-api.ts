@@ -98,7 +98,17 @@ export type ScoutBrokerStartupStatus = import("./broker-startup-traffic-gate.js"
 
 /** Whether the broker can write. `ok` on health stays liveness; this says if writes land. */
 export type ScoutBrokerStorageStatus = {
-  journal: import("./broker-journal.js").BrokerJournalWriteStatus;
+  journal?:
+    | { state: "ok" }
+    | {
+        state: "failing";
+        since: number;
+        lastFailedAt: number;
+        failures: number;
+        code?: string | null;
+        error: string;
+      };
+  spine?: unknown;
 };
 
 export type ScoutBrokerHealthPayload = {
@@ -1366,16 +1376,6 @@ export async function maybeReadJsonFromActiveScoutBrokerService<T>(
     return handled(await service.readNode() as T);
   }
 
-  if (url.pathname === "/v1/snapshot") {
-    const requestedScope = url.searchParams.get("scope");
-    return handled(await service.readSnapshot({
-      since: parsePositiveInt(url.searchParams.get("since")) ?? null,
-      scope: requestedScope === "conversations" || requestedScope === "agents" || requestedScope === "identity"
-        ? requestedScope
-        : undefined,
-    }) as T);
-  }
-
   if (url.pathname === "/v1/notification-routing") {
     if (!service.readNotificationRouting) return unhandled();
     return handled(await service.readNotificationRouting() as T);
@@ -1397,15 +1397,6 @@ export async function maybeReadJsonFromActiveScoutBrokerService<T>(
     const conversation = await service.readConversationById(id);
     if (!conversation) throw new Error(`HTTP 404: conversation_not_found`);
     return handled({ conversation } as T);
-  }
-
-  if (url.pathname === "/v1/conversation-projection") {
-    if (!service.readConversationProjection) {
-      return unhandled();
-    }
-    return handled(await service.readConversationProjection({
-      limit: parseLimit(url.searchParams.get("limit")),
-    }) as T);
   }
 
   if (url.pathname === "/v1/capabilities") {

@@ -2,10 +2,9 @@ import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { redactSecrets } from "@openscout/agent-sessions/secret-redaction";
 import type { FlightRecord, MessageRecord, InvocationRequest, ConversationDefinition } from "@openscout/protocol";
-import type { BrokerJournalEntry } from "./broker-journal.js";
+import type { BrokerJournalEntry } from "./broker-mutations.js";
 import { messageVisibilityForConversation } from "./broker-conversation-helpers.js";
 import { shouldNotifyInvocationRequester } from "./broker-local-invocation-helpers.js";
-import type { QuarantineMetadata } from "./broker-quarantine.js";
 
 /** Saved atomically with terminal output; delivery never invokes an executor. */
 export type TerminalReportIntent = {
@@ -95,7 +94,7 @@ export type BrokerTerminalReportDeliveryServiceOptions = {
   /** Compare the current pending intent with expected inside the durable writer. */
   markDelivered: (flightId: string, expected: TerminalReportIntent) => Promise<boolean>;
   /** Preserve complete malformed intent evidence; acknowledgement never retries an executor. */
-  quarantineRecord?: (entry: BrokerJournalEntry, reason: string) => QuarantineMetadata | Promise<QuarantineMetadata>;
+  quarantineRecord?: (entry: BrokerJournalEntry, reason: string) => unknown | Promise<unknown>;
   maxPending?: number;
   concurrency?: number;
   warn?: (message: string, error: unknown) => void;

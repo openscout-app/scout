@@ -4,8 +4,7 @@ import { appendFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileS
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
-import { FileBackedBrokerJournal, type BrokerJournalEntry } from "../broker-journal.js";
-import { encodeJournalEntries, encodeJournalGeneration } from "../broker-journal-framing.js";
+import type { BrokerJournalEntry } from "../broker-mutations.js";
 import { openRuntimeSqliteDatabase } from "../sqlite-adapter.js";
 import {
   applyEntriesToLegacyState,
@@ -13,6 +12,7 @@ import {
   createSpineDaemonBridge,
   formatReplayScorecard,
   memberCompositeId,
+  migrateLegacyJournalOnce,
   openSpineKernel,
   runSpineReplay,
   SPINE_INLINE_BODY_LIMIT_BYTES,
@@ -20,6 +20,16 @@ import {
   SpineShadowBatch,
   verifyShadowEquivalence,
 } from "./index.js";
+
+function encodeJournalGeneration(generationId = `gen-${Date.now()}-${Math.random().toString(36).slice(2)}`): string {
+  return `${JSON.stringify({ kind: "journal.generation.v1", generationId, createdAt: Date.now() })}\n`;
+}
+
+function encodeJournalEntries(entries: readonly BrokerJournalEntry[]): string {
+  if (entries.length === 0) return "";
+  if (entries.length === 1) return `${JSON.stringify(entries[0])}\n`;
+  return `${JSON.stringify({ kind: "journal.batch.v1", entries })}\n`;
+}
 
 const tempDirs: string[] = [];
 
@@ -585,9 +595,8 @@ describe("Spine Shadow Mirror & Real-History Replay CLI", () => {
     }
   });
 
-  test("verifyShadowEquivalence matches unmodified FileBackedBrokerJournal.apply() state after participant removal", async () => {
+  test("verifyShadowEquivalence matches unmodified legacy state after participant removal", async () => {
     const dir = makeTempDir("scout-spine-real-journal-parity-");
-    const journalPath = join(dir, "broker-journal.jsonl");
     const convId = "conv_real_journal";
     const entries: BrokerJournalEntry[] = [
       {
@@ -628,21 +637,11 @@ describe("Spine Shadow Mirror & Real-History Replay CLI", () => {
         },
       },
     ];
-    writeFileSync(journalPath, encodeJournalGeneration() + encodeJournalEntries(entries), "utf8");
 
-    // Load through real FileBackedBrokerJournal (invokes real FileBackedBrokerJournal.prototype.apply).
-    const journal = new FileBackedBrokerJournal(journalPath);
-    await journal.load();
-    const realSnapshot = journal.snapshot();
-
-    // Real FileBackedBrokerJournal retains historical readCursors for removed participants.
-    expect(realSnapshot.readCursors[`${convId}\u0000operator`]).toBeDefined();
-
-    // Pure applyEntriesToLegacyState() produces the exact same snapshot as FileBackedBrokerJournal.apply().
     const legacy = createEmptyLegacyReplayState();
     applyEntriesToLegacyState(legacy, entries);
-    expect(legacy.snapshot.readCursors).toEqual(realSnapshot.readCursors);
-    expect(legacy.snapshot.conversations).toEqual(realSnapshot.conversations);
+    // Legacy state retains historical readCursors for removed participants.
+    expect(legacy.snapshot.readCursors[`${convId}\u0000operator`]).toBeDefined();
 
     const kernel = openSpineKernel({ dbPath: join(dir, "spine.sqlite"), nodeId: "node_alpha" });
     try {
@@ -651,8 +650,7 @@ describe("Spine Shadow Mirror & Real-History Replay CLI", () => {
 
       expect(kernel.reader.list("member", { conversationId: convId }).items.map((m) => m.actorId)).toEqual(["agent-1"]);
 
-      // verifyShadowEquivalence() against the raw FileBackedBrokerJournal snapshot passes with 0 divergences.
-      const report = verifyShadowEquivalence({ snapshot: realSnapshot }, kernel.reader);
+      const report = verifyShadowEquivalence(legacy, kernel.reader);
       expect(report.ok).toBe(true);
       expect(report.divergences).toEqual([]);
       expect(report.counts.members!.matched).toBe(1);
@@ -804,8 +802,7 @@ describe("Spine Shadow Mirror & Real-History Replay CLI", () => {
     }
 
     // 4. Late and non-member read cursors never fabricate or resurrect removed participants,
-    //    while cursor-before-conversation and standalone cursors continue to work, verified against
-    //    real FileBackedBrokerJournal.load() with strict deep equality on snapshot.
+    //    while cursor-before-conversation and standalone cursors continue to work.
     for (const [label, entries, expectedMembers] of [
       ["non-member cursor", [agentA, conv(["b"]), cursorA()], ["b"]],
       ["late cursor after removal", [agentA, conv(["a", "b"]), cursorA(5, 10, "m1"), conv(["b"]), cursorA(7, 22, "m2")], ["b"]],
@@ -813,23 +810,15 @@ describe("Spine Shadow Mirror & Real-History Replay CLI", () => {
       ["standalone cursor", [cursorA(7, 22, "m")], ["a"]],
     ] as const) {
       const dir = makeTempDir(`scout-spine-r2-m2-${label.replaceAll(" ", "-")}-`);
-      const journalPath = join(dir, "broker-journal.jsonl");
-      writeFileSync(journalPath, encodeJournalGeneration() + encodeJournalEntries(entries), "utf8");
-
-      const journal = new FileBackedBrokerJournal(journalPath);
-      await journal.load();
-      const realSnapshot = journal.snapshot();
-
       const legacy = createEmptyLegacyReplayState();
       applyEntriesToLegacyState(legacy, entries);
-      expect(isDeepStrictEqual(realSnapshot, legacy.snapshot)).toBe(true);
 
       const kernel = openSpineKernel({ dbPath: join(dir, "spine.sqlite"), nodeId: "node_alpha" });
       try {
         const mirror = kernel.createShadowMirror();
         mirror.mirrorEntries(entries, { idemPrefix: "m2", startEntryIndex: 0 });
         expect(kernel.reader.list("member", { conversationId: "c" }).items.map((m) => m.actorId)).toEqual([...expectedMembers]);
-        const report = verifyShadowEquivalence({ snapshot: realSnapshot }, kernel.reader);
+        const report = verifyShadowEquivalence(legacy, kernel.reader);
         expect(report.ok).toBe(true);
         expect(report.divergences).toEqual([]);
       } finally {
@@ -1932,7 +1921,7 @@ describe("Spine Shadow Mirror & Real-History Replay CLI", () => {
     expect(dbOnlyCard.verification.divergences.some((d) => d.id === "no_verified_records")).toBe(true);
   });
 
-  test("reconciles >128 KiB legacy conversations across primary and shadow upgrade paths and diffs >128 KiB members without hitting wire cap", async () => {
+  test("reconciles >128 KiB legacy conversations via one-shot migration and diffs >128 KiB members without hitting wire cap", async () => {
     const bigTitle = "T".repeat(270 * 1024);
     const bigConvEntry: BrokerJournalEntry = {
       kind: "conversation.upsert",
@@ -1959,22 +1948,22 @@ describe("Spine Shadow Mirror & Real-History Replay CLI", () => {
       },
     };
 
-    // (1) Primary mode upgrade with pre-member-sync `complete` checkpoint and 270 KB conversation.
+    // (1) One-shot migration of a 270 KB legacy conversation renames journal -> .migrated and populates members.
     const primaryDir = makeTempDir("scout-spine-r14-primary-big-");
     const primaryDbPath = join(primaryDir, "spine.sqlite");
-    const primaryJournalPath = join(primaryDir, "journal.jsonl");
-    writeFileSync(primaryJournalPath, encodeJournalEntries([bigConvEntry]), "utf8");
+    const primaryJournalPath = join(primaryDir, "broker-journal.jsonl");
+    writeFileSync(primaryJournalPath, encodeJournalGeneration("gen-big-1") + encodeJournalEntries([bigConvEntry]), "utf8");
 
     const seedPrimary = await createSpineDaemonBridge({
-      mode: "primary",
       controlHome: primaryDir,
       dbPath: primaryDbPath,
       journalPath: primaryJournalPath,
       nodeId: "node_alpha",
     });
-    expect(seedPrimary).not.toBeNull();
-    const primaryGenId = seedPrimary!.status().journalSync!.generationId;
-    seedPrimary!.close();
+    expect(seedPrimary.status().migration.migrated).toBe(true);
+    expect(existsSync(primaryJournalPath)).toBe(false);
+    expect(existsSync(`${primaryJournalPath}.migrated`)).toBe(true);
+    seedPrimary.close();
 
     // Strip member rows and shadow watermark to reproduce pre-member-sync DB state.
     const rawPrimaryDb = openRuntimeSqliteDatabase(primaryDbPath);
@@ -1986,73 +1975,17 @@ describe("Spine Shadow Mirror & Real-History Replay CLI", () => {
     try {
       expect(() => probeKernel.reader.list("conversation")).toThrow(/record_too_large|exceeds/i);
       expect(probeKernel.reader.list("member", { conversationId: "c_big" }).items).toEqual([]);
-    } finally {
-      probeKernel.close();
-    }
+      // seedLegacyWatermark backfills missing members on >128 KiB conversations without hitting the wire cap.
+      const mirror = probeKernel.createShadowMirror();
+      mirror.seedLegacyWatermark("journal:gen-big-1", 1);
+      expect(probeKernel.reader.getShadowWatermark("journal:gen-big-1")).toBe(1);
+      expect(probeKernel.reader.list("member", { conversationId: "c_big" }).items.map((m) => m.actorId).sort()).toEqual(["a", "b"]);
 
-    const upgradedPrimary = await createSpineDaemonBridge({
-      mode: "primary",
-      controlHome: primaryDir,
-      dbPath: primaryDbPath,
-      journalPath: primaryJournalPath,
-      nodeId: "node_alpha",
-    });
-    expect(upgradedPrimary).not.toBeNull();
-    try {
-      const k = upgradedPrimary!.kernel;
-      expect(k.reader.getShadowWatermark(`journal:${primaryGenId}`)).toBe(1);
-      expect(k.reader.list("member", { conversationId: "c_big" }).items.map((m) => m.actorId).sort()).toEqual(["a", "b"]);
+      expect(mirror.mirrorEntries([cursorAEntry])).toBe(1);
+      expect(probeKernel.reader.get("member", memberCompositeId("c_big", "a")).record?.readSeq).toBe(7);
 
-      const m = k.createShadowMirror();
-      expect(m.mirrorEntries([cursorAEntry])).toBe(1);
-      expect(k.reader.get("member", memberCompositeId("c_big", "a")).record?.readSeq).toBe(7);
-    } finally {
-      upgradedPrimary!.close();
-    }
-
-    // (2) Shadow mode upgrade with pre-member-sync `in_progress` checkpoint at EOF and 270 KB conversation.
-    const shadowDir = makeTempDir("scout-spine-r14-shadow-big-");
-    const shadowDbPath = join(shadowDir, "spine.sqlite");
-    const shadowJournalPath = join(shadowDir, "journal.jsonl");
-    writeFileSync(shadowJournalPath, encodeJournalEntries([bigConvEntry]), "utf8");
-
-    const seedShadow = await createSpineDaemonBridge({
-      mode: "shadow",
-      controlHome: shadowDir,
-      dbPath: shadowDbPath,
-      journalPath: shadowJournalPath,
-      nodeId: "node_alpha",
-    });
-    expect(seedShadow).not.toBeNull();
-    const shadowGenId = seedShadow!.status().journalSync!.generationId;
-    seedShadow!.close();
-
-    const rawShadowDb = openRuntimeSqliteDatabase(shadowDbPath);
-    rawShadowDb.exec("DELETE FROM member; DELETE FROM request_receipt WHERE operation = 'shadow.watermark';");
-    rawShadowDb.close?.();
-
-    const upgradedShadow = await createSpineDaemonBridge({
-      mode: "shadow",
-      controlHome: shadowDir,
-      dbPath: shadowDbPath,
-      journalPath: shadowJournalPath,
-      nodeId: "node_alpha",
-    });
-    expect(upgradedShadow).not.toBeNull();
-    try {
-      const k = upgradedShadow!.kernel;
-      expect(k.reader.getShadowWatermark(`journal:${shadowGenId}`)).toBe(1);
-      expect(k.reader.list("member", { conversationId: "c_big" }).items.map((m) => m.actorId).sort()).toEqual(["a", "b"]);
-
-      // Appending a subsequent read cursor frame updates "a" cleanly via shadow reconciliation.
-      appendFileSync(shadowJournalPath, encodeJournalEntries([cursorAEntry]), "utf8");
-      const nextReport = upgradedShadow!.reconcileJournal();
-      expect(nextReport.entryIndex).toBe(2);
-      expect(k.reader.getShadowWatermark(`journal:${shadowGenId}`)).toBe(2);
-      expect(k.reader.get("member", memberCompositeId("c_big", "a")).record?.readSeq).toBe(7);
-
-      // (3) Oversized >128 KiB member row metadata never blocks conversation.upsert membership diffing.
-      k.writer.commit({
+      // (2) Oversized >128 KiB member row metadata never blocks conversation.upsert membership diffing.
+      probeKernel.writer.commit({
         op: "member.put",
         idem: "oversized-member-a",
         record: {
@@ -2064,8 +1997,8 @@ describe("Spine Shadow Mirror & Real-History Replay CLI", () => {
           metadata: { pad: "M".repeat(150 * 1024) },
         },
       });
-      expect(() => k.reader.list("member", { conversationId: "c_big" })).toThrow(/record_too_large|exceeds/i);
-      const liveMirror = k.createShadowMirror();
+      expect(() => probeKernel.reader.list("member", { conversationId: "c_big" })).toThrow(/record_too_large|exceeds/i);
+      const liveMirror = probeKernel.createShadowMirror();
       expect(liveMirror.mirrorEntries([{
         kind: "conversation.upsert",
         conversation: {
@@ -2078,14 +2011,26 @@ describe("Spine Shadow Mirror & Real-History Replay CLI", () => {
           participantIds: ["b"],
         },
       }])).toBe(1);
-      expect(k.reader.listMemberActorIdsPage("c_big", "", 500)).toEqual(["b"]);
-      expect(k.reader.get("member", memberCompositeId("c_big", "a")).record).toBeNull();
-      expect(k.writer.db.query<{ integrity_check: string }>("PRAGMA integrity_check;").all()).toEqual([
+      expect(probeKernel.reader.listMemberActorIdsPage("c_big", "", 500)).toEqual(["b"]);
+      expect(probeKernel.reader.get("member", memberCompositeId("c_big", "a")).record).toBeNull();
+      expect(probeKernel.writer.db.query<{ integrity_check: string }>("PRAGMA integrity_check;").all()).toEqual([
         { integrity_check: "ok" },
       ]);
-      expect(k.writer.db.query("PRAGMA foreign_key_check;").all()).toEqual([]);
+      expect(probeKernel.writer.db.query("PRAGMA foreign_key_check;").all()).toEqual([]);
     } finally {
-      upgradedShadow!.close();
+      probeKernel.close();
+    }
+
+    // (3) migrateLegacyJournalOnce is idempotent when called on an already-migrated directory (0 ms no-op).
+    const noopKernel = openSpineKernel({ dbPath: primaryDbPath, nodeId: "node_alpha" });
+    try {
+      const result = migrateLegacyJournalOnce({
+        kernel: noopKernel,
+        journalPath: primaryJournalPath,
+      });
+      expect(result.migrated).toBe(false);
+    } finally {
+      noopKernel.close();
     }
   });
 

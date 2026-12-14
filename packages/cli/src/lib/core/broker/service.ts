@@ -133,6 +133,7 @@ import {
   formatScoutBrokerUnreachableMessage,
   isScoutFlightWaitTimeoutError,
   maybePostJsonToActiveScoutBrokerService,
+  getActiveScoutBrokerService,
   maybeReadJsonFromActiveScoutBrokerService,
   openScoutBrokerEventStream,
   requestScoutBrokerJson,
@@ -1406,12 +1407,9 @@ export async function readScoutBrokerSnapshotResult(
   baseUrl = resolveScoutBrokerUrl(),
 ): Promise<ScoutBrokerSnapshotResult> {
   try {
-    const direct = await maybeReadJsonFromActiveScoutBrokerService<ScoutBrokerSnapshot>(
-      baseUrl,
-      scoutBrokerPaths.v1.snapshot,
-    );
-    if (direct.handled) {
-      return { ok: true, snapshot: direct.value };
+    const activeService = getActiveScoutBrokerService(baseUrl);
+    if (activeService?.readSnapshot) {
+      return { ok: true, snapshot: await activeService.readSnapshot() as ScoutBrokerSnapshot };
     }
     const client = createCliSpineClient(baseUrl);
     const spineContext = await loadSpineScopedContext(client, undefined, { baseUrl });
@@ -1966,22 +1964,18 @@ export async function loadScoutBrokerContextResult(
   options: { scope?: "agents" | "conversations" | "identity"; signal?: AbortSignal } = {},
 ): Promise<ScoutBrokerContextResult> {
   try {
-    const directNode = await maybeReadJsonFromActiveScoutBrokerService<ScoutBrokerNodeRecord>(
-      baseUrl,
-      scoutBrokerPaths.v1.node,
-    );
-    if (directNode.handled) {
-      const snapshotPath = options.scope
-        ? `${scoutBrokerPaths.v1.snapshot}?scope=${options.scope}`
-        : scoutBrokerPaths.v1.snapshot;
-      const directSnapshot = await maybeReadJsonFromActiveScoutBrokerService<ScoutBrokerSnapshot>(
-        baseUrl,
-        snapshotPath,
-      );
-      if (directSnapshot.handled && directNode.value?.id) {
+    const activeService = getActiveScoutBrokerService(baseUrl);
+    if (activeService) {
+      const node = await activeService.readNode();
+      const snapshot = await activeService.readSnapshot({ scope: options.scope });
+      if (node?.id) {
         return {
           ok: true,
-          context: { baseUrl, node: directNode.value, snapshot: directSnapshot.value },
+          context: {
+            baseUrl,
+            node: node as ScoutBrokerNodeRecord,
+            snapshot: snapshot as ScoutBrokerSnapshot,
+          },
         };
       }
     }

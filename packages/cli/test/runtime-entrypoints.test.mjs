@@ -6,25 +6,26 @@ import { test } from "node:test";
 import { getOpenScoutRepoRoot, REFLECT_METADATA_BANNER } from "../../../scripts/bundle-core.mjs";
 import { bundleRuntimeEntrypoints } from "../scripts/runtime-entrypoints.mjs";
 
-test("installed runtime bundles start their sibling SQLite worker and preserve replayed records", () => {
+test("installed runtime bundles emit Spine-native entrypoints and preserve migrated and live records across restart", () => {
   const repo = getOpenScoutRepoRoot();
-  // Normal package dependencies remain resolvable, but neither the worker nor
-  // its caller has a source-tree sibling to mask a missing packaged entrypoint.
   const root = mkdtempSync(join(repo, "packages/cli/node_modules/.runtime-bundle-test-"));
   const runtime = join(root, "dist/runtime");
   const runnerSource = join(root, "smoke.ts");
   const runner = join(runtime, "smoke.mjs");
   try {
     assert.equal(bundleRuntimeEntrypoints(repo, runtime), true);
-    assert.equal(existsSync(join(runtime, "sqlite-projection-worker-entry.js")), true);
+    assert.equal(existsSync(join(runtime, "broker-daemon.mjs")), true);
+    assert.equal(existsSync(join(runtime, "sqlite-projection-worker-entry.js")), false);
     assert.equal(existsSync(join(runtime, "sqlite-projection-worker-entry.ts")), false);
     cpSync(join(repo, "packages/runtime/drizzle"), join(root, "dist/drizzle"), { recursive: true });
     const sourceImport = (name) => JSON.stringify(join(repo, "packages/runtime/src", name));
     writeFileSync(runnerSource, `
 import assert from "node:assert/strict";
+import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { FileBackedBrokerJournal } from ${sourceImport("broker-journal.ts")};
-import { WorkerSQLiteProjection } from ${sourceImport("sqlite-projection-worker.ts")};
+import { createSpineDaemonBridge } from ${sourceImport("spine/daemon-bridge.ts")};
+import { SpineBrokerStore } from ${sourceImport("spine-broker-store.ts")};
+import { SQLiteControlPlaneStore } from ${sourceImport("sqlite-store.ts")};
 import { resolveVercelBoardWorkerScript, VercelBoardWorkerSupervisor, VercelBoardWorkerTransport } from ${sourceImport("vercel-board/worker.ts")};
 assert.equal(resolveVercelBoardWorkerScript(), join(import.meta.dir, "vercel-board-worker.mjs"));
 const board = new VercelBoardWorkerSupervisor({
@@ -32,48 +33,47 @@ const board = new VercelBoardWorkerSupervisor({
 });
 try {
   const transport = new VercelBoardWorkerTransport(board);
-  // Either answer proves the bundle started its sibling worker: only worker.mjs
-  // sends the refusal, on a Node whose SQLite cannot bind numbered parameters.
   try { assert.ok((await transport.me()).principal); }
   catch (error) { assert.match(String(error?.message), /cannot bind numbered SQLite parameters/); }
 } finally { board.stop(); }
-const comparable = value => JSON.parse(JSON.stringify(value));
 const control = process.argv[2];
-const journalPath = join(control, "journal.jsonl");
-const dbPath = join(control, "control.sqlite");
-const journal = new FileBackedBrokerJournal(journalPath);
-await journal.load();
+mkdirSync(control, { recursive: true });
+const journalPath = join(control, "broker-journal.jsonl");
+const dbPath = join(control, "control-plane.sqlite");
 const message = id => ({kind: "message.record", message: {
   id, actorId: "actor", conversationId: "conversation", originNodeId: "node",
   createdAt: 1700000000000, body: "body-" + id, visibility: "workspace",
   class: "agent", policy: "durable", metadata: { context: ["preserved"] },
 }});
-await journal.appendEntries([
-  {kind: "node.upsert", node: {id: "node", name: "Node", meshId: "mesh", advertiseScope: "local", registeredAt: 1}},
-  {kind: "actor.upsert", actor: {id: "actor", kind: "agent", displayName: "Actor", createdAt: 1700000000000, metadata: {}}},
-  {kind: "conversation.upsert", conversation: {id: "conversation", kind: "channel", title: "Conversation", visibility: "workspace", shareMode: "local", authorityNodeId: "node", participantIds: ["actor"], createdAt: 1700000000000, metadata: {}}},
-  message("startup"),
-]);
-let projection;
+writeFileSync(journalPath, [
+  JSON.stringify({kind: "node.upsert", node: {id: "node", name: "Node", meshId: "mesh", advertiseScope: "local", registeredAt: 1}}),
+  JSON.stringify({kind: "actor.upsert", actor: {id: "actor", kind: "agent", displayName: "Actor", createdAt: 1700000000000, metadata: {}}}),
+  JSON.stringify({kind: "conversation.upsert", conversation: {id: "conversation", kind: "channel", title: "Conversation", visibility: "workspace", shareMode: "local", authorityNodeId: "node", participantIds: ["actor"], createdAt: 1700000000000, metadata: {}}}),
+  JSON.stringify(message("startup")),
+].join("\\n") + "\\n", "utf8");
+let bridge;
+let aux;
 try {
-  projection = new WorkerSQLiteProjection(dbPath, journalPath, journal);
-  await projection.warm(); await projection.flush();
-  assert.equal(projection.statusSnapshot().state, "ready");
-  assert.deepEqual(comparable((await projection.readMessages(["startup"])).get("startup")), message("startup").message);
-  await journal.appendEntries(message("suffix"));
-  projection.notifyCommitted(); await projection.flush();
-  assert.deepEqual(comparable((await projection.readMessages(["suffix"])).get("suffix")), message("suffix").message);
-  projection.close();
-  projection = new WorkerSQLiteProjection(dbPath, journalPath, journal);
-  await projection.warm(); await projection.flush();
-  const restored = await projection.readMessages(["startup", "suffix"]);
+  aux = new SQLiteControlPlaneStore(dbPath, { auxOnly: true });
+  bridge = await createSpineDaemonBridge({ controlHome: control, journalPath, nodeId: "node", auxStore: aux, endpointGcIntervalMs: 0 });
+  assert.equal(bridge.migration.migrated, true);
+  assert.equal(existsSync(journalPath), false);
+  assert.equal(existsSync(journalPath + ".migrated"), true);
+  const store = new SpineBrokerStore({ kernel: bridge.kernel, aux });
+  assert.equal(store.getMessage("startup")?.body, "body-startup");
+  await store.commitEntries(message("suffix"));
+  assert.equal(store.getMessage("suffix")?.body, "body-suffix");
+  bridge.close();
+  aux.close();
+  aux = new SQLiteControlPlaneStore(dbPath, { auxOnly: true });
+  bridge = await createSpineDaemonBridge({ controlHome: control, journalPath, nodeId: "node", auxStore: aux, endpointGcIntervalMs: 0 });
+  assert.equal(bridge.migration.attempted, false);
+  const restored = new SpineBrokerStore({ kernel: bridge.kernel, aux }).readMessages(["startup", "suffix"]);
   assert.deepEqual([...restored.keys()].sort(), ["startup", "suffix"]);
-  assert.deepEqual(comparable(restored.get("startup")), message("startup").message);
-  assert.deepEqual(comparable(restored.get("suffix")), message("suffix").message);
   console.log(JSON.stringify({ready: true, startup: true, suffix: true, restart: true}));
 } finally {
-  projection?.close();
-  await journal.close();
+  bridge?.close();
+  aux?.close();
 }
 `);
     const build = spawnSync("bun", ["build", runnerSource, "--target=bun", "--format=esm", "--outfile", runner, REFLECT_METADATA_BANNER], {

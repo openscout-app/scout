@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { shareLoadedRecordStrings } from "./broker-record-strings.js";
-import type { BrokerJournalEntry } from "./broker-journal.js";
+import type { BrokerJournalEntry } from "./broker-mutations.js";
 
 test("sharing parsed record strings preserves exact keys, values, Unicode and unknown fields", () => {
   const inputs = [

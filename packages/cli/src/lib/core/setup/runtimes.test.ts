@@ -5,7 +5,6 @@ import { join } from "node:path";
 import { execSystemFile } from "@openscout/runtime/setup";
 import { SCOUT_RUNTIME_CATALOG } from "@openscout/protocol";
 import type { ScoutBrokerHealthPayload } from "@openscout/runtime/client";
-import { FileBackedBrokerJournal } from "../../../../../runtime/src/broker-journal.ts";
 import { coreRuntimeHealth, loadScoutRuntimesReport } from "./runtimes.ts";
 import { renderScoutRuntimesReport } from "../../ui/terminal/runtimes.ts";
 
@@ -64,11 +63,9 @@ test("HTTP refusals preserve status while fallback catalog remains explicitly no
   const report = await loadScoutRuntimesReport(root, { PATH: "", OPENSCOUT_BROKER_URL: f.url });
   expect(report).toMatchObject({ brokerReads: { catalog: { availability: "unavailable", status: 503 }, capabilities: { availability: "unavailable", status: 503 } }, coreHealth: { state: "impaired" } });
 });
-test("a real failed durable journal append remains impaired in JSON and human output", async () => {
-  const root = state(), path = join(root, "journal.jsonl"); const journal = new FileBackedBrokerJournal(path);
-  cleanups.push(() => journal.close()); await journal.load(); mkdirSync(path);
-  await expect(journal.appendEntries({ kind: "actor.upsert", actor: { id: "operator", kind: "person", displayName: "Operator" } })).rejects.toThrow();
-  const status = journal.writeStatus(); expect(status.state).toBe("failing");
+test("failing storage status remains impaired in JSON and human output", async () => {
+  const root = state();
+  const status = { state: "failing" as const, since: 1, lastFailedAt: 2, failures: 1, error: "write failed" };
   const f = broker(health({ storage: { journal: status } }), true);
   const report = await loadScoutRuntimesReport(root, { PATH: "", OPENSCOUT_BROKER_URL: f.url });
   expect(report.coreHealth.state).toBe("impaired");

@@ -9,7 +9,7 @@ import type {
   BrokerJournalReplayBarrier,
   BrokerJournalReplayBoundary,
   BrokerJournalReplayOptions,
-} from "../broker-journal.js";
+} from "../broker-mutations.js";
 import type { JetStreamRuntimeConfig } from "./config.js";
 import type { ScoutJetStreamConnection } from "./connection.js";
 import {

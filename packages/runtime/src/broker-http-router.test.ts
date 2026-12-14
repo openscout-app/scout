@@ -1,6 +1,21 @@
-import { WorkerSQLiteProjection } from "./sqlite-projection-worker.js";
-import { FileBackedBrokerJournal } from "./broker-journal.js";
+import { SQLiteControlPlaneStore } from "./sqlite-store.js";
+import { normalizeBrokerJournalEntries, type BrokerDurableStoreLike, type BrokerJournalEntry } from "./broker-mutations.js";
 import { OperatorHubStore } from "./operator-hub.js";
+
+function createTestDurableStore(onEntries?: (entries: BrokerJournalEntry[]) => void): BrokerDurableStoreLike {
+  return {
+    async runWrite<T>(work: () => Promise<T>): Promise<T> {
+      return await work();
+    },
+    async commitEntries(entriesInput, applyRuntime) {
+      const entries = normalizeBrokerJournalEntries(entriesInput);
+      onEntries?.(entries);
+      if (applyRuntime) await applyRuntime(entries);
+      return entries;
+    },
+    async applyProjectedEntries() {},
+  };
+}
 
 import { realpathSync } from "node:fs";
 import { BrokerAssistantClaims, protectAssistantService, ASSISTANT_CLAIM_HEADER } from "./broker-assistant-claims.js";
@@ -27,7 +42,6 @@ import { agentRosterTag, type ConversationDefinition, type TrustedPeerRecord } f
 import {
   createBrokerHttpRouter,
   type BrokerHttpRouterDeps,
-  type UnboundedSnapshotWarningEvent,
 } from "./broker-http-router.js";
 import { RolePassError } from "./role-pass-scheduler.js";
 import { migrateControlPlaneDatabaseSchema } from "./control-plane-migrations.js";
@@ -292,12 +306,8 @@ async function requestRouter(
 describe("createBrokerHttpRouter", () => {
   test("meters API calls atomically and rolls up deduplicated usage independently of list limits", async () => {
     const dir = mkdtempSync(join(tmpdir(), "broker-budget-"));
-    const journalPath = join(dir, "journal.jsonl");
-    const journal = new FileBackedBrokerJournal(journalPath);
-    await journal.load();
-    const store = new WorkerSQLiteProjection(join(dir, "runtime.sqlite"), journalPath, journal);
+    const store = new SQLiteControlPlaneStore(join(dir, "runtime.sqlite"), { auxOnly: true });
     try {
-      await store.warm();
       const harness = createHarness();
       harness.deps.brokerService.budget = async query => store.budget(query);
       const post = (body: unknown) => requestRouter(harness, "POST", "/v1/budget/usage", { body });
@@ -675,29 +685,7 @@ describe("createBrokerHttpRouter", () => {
   });
 
 
-  test("passes snapshot cutoffs to the broker service", async () => {
-    const queries: unknown[] = [];
-    const harness = createHarness({
-      brokerService: {
-        ...createHarness().deps.brokerService,
-        readSnapshot: async (query) => {
-          queries.push(query);
-          return { nodes: {} } as never;
-        },
-      },
-    });
-
-    const result = await requestRouter(
-      harness,
-      "GET",
-      "/v1/snapshot?since=1234&scope=conversations",
-    );
-
-    expect(result.response.status).toBe(200);
-    expect(queries).toEqual([{ since: 1234, scope: "conversations" }]);
-  });
-
-  test("forces mesh snapshot reads to the agents-only scope", async () => {
+  test("retires GET /v1/snapshot with 404 and forces mesh snapshot reads to the agents-only scope", async () => {
     const queries: unknown[] = [];
     const harness = createHarness({
       brokerService: {
@@ -708,6 +696,11 @@ describe("createBrokerHttpRouter", () => {
         },
       },
     });
+
+    const retired = await requestRouter(harness, "GET", "/v1/snapshot");
+    expect(retired.response.status).toBe(404);
+    const retiredWithQuery = await requestRouter(harness, "GET", "/v1/snapshot?since=1234&scope=conversations");
+    expect(retiredWithQuery.response.status).toBe(404);
 
     const results = await Promise.all([
       requestRouter(harness, "GET", "/v1/mesh/snapshot?scope=agents"),
@@ -723,137 +716,17 @@ describe("createBrokerHttpRouter", () => {
     ]);
   });
 
-  test("local snapshot agents carry their roster tags; the mesh snapshot leaves them out", async () => {
+  test("mesh snapshot omits roster tags and drops stale roster fields", async () => {
     const tag = agentRosterTag({ number: 3, projectCode: "OS" });
     const brokerService = {
       ...createHarness().deps.brokerService,
-      readSnapshot: async () => ({ agents: { "agent-a": { id: "agent-a" }, "agent-b": { id: "agent-b" } } }) as never,
+      readSnapshot: async () => ({ agents: { "agent-a": { id: "agent-a", roster: tag }, "agent-b": { id: "agent-b" } } }) as never,
     };
     const harness = createHarness({ brokerService, agentRosterService: { tags: () => new Map([["agent-a", tag]]) } as never });
 
-    const local = await requestRouter(harness, "GET", "/v1/snapshot?scope=agents");
-    expect(local.body).toEqual({ agents: { "agent-a": { id: "agent-a", roster: tag }, "agent-b": { id: "agent-b" } } });
     const mesh = await requestRouter(harness, "GET", "/v1/mesh/snapshot");
+    expect(mesh.response.status).toBe(200);
     expect(mesh.body).toEqual({ agents: { "agent-a": { id: "agent-a" }, "agent-b": { id: "agent-b" } } });
-
-    // A roster that cannot be read leaves the snapshot untagged, never unserved.
-    const failing = createHarness({
-      brokerService,
-      agentRosterService: { tags: () => { throw new Error("database is locked"); } } as never,
-    });
-    const untagged = await requestRouter(failing, "GET", "/v1/snapshot");
-    expect(untagged.response.status).toBe(200);
-    expect(untagged.body).toEqual({ agents: { "agent-a": { id: "agent-a" }, "agent-b": { id: "agent-b" } } });
-  });
-
-  test("both snapshots drop a roster field that a record carries without a current tag", async () => {
-    const stale = agentRosterTag({ number: 3, projectCode: "OS" });
-    const brokerService = {
-      ...createHarness().deps.brokerService,
-      readSnapshot: async () => ({ agents: { "agent-a": { id: "agent-a", roster: stale } } }) as never,
-    };
-    const services = [
-      { tags: () => new Map() },
-      { tags: () => { throw new Error("database is locked"); } },
-      undefined,
-    ];
-    for (const agentRosterService of services) {
-      const harness = createHarness({ brokerService, agentRosterService: agentRosterService as never });
-      for (const path of ["/v1/snapshot", "/v1/mesh/snapshot"]) {
-        expect((await requestRouter(harness, "GET", path)).body).toEqual({ agents: { "agent-a": { id: "agent-a" } } });
-      }
-    }
-  });
-
-  test("accepts explicit ?full=1 opt-in and emits throttled telemetry warnings for bare and unwindowed snapshots", async () => {
-    const warnings: UnboundedSnapshotWarningEvent[] = [];
-    const queries: unknown[] = [];
-    const harness = createHarness({
-      unboundedSnapshotWarnIntervalMs: 60_000,
-      onUnboundedSnapshotWarning: (event) => warnings.push(event),
-      brokerService: {
-        ...createHarness().deps.brokerService,
-        readSnapshot: async (query) => {
-          queries.push(query);
-          return { nodes: {} } as never;
-        },
-      },
-    });
-
-    // Bounded, scoped, or explicit ?full=1 requests emit no warning.
-    for (const path of [
-      "/v1/snapshot?full=1",
-      "/v1/snapshot?since=1234",
-      "/v1/snapshot?scope=agents",
-      "/v1/snapshot?scope=identity",
-      "/v1/snapshot?scope=conversations&since=1234",
-      "/v1/mesh/snapshot",
-    ]) {
-      const res = await requestRouter(harness, "GET", path);
-      expect(res.response.status).toBe(200);
-    }
-    expect(warnings).toEqual([]);
-
-    // Bare /v1/snapshot remains 200 (backwards compatible), warns once within the
-    // throttle window, and whitelists only { scope, since, full } in warning metadata.
-    const bare1 = await requestRouter(harness, "GET", "/v1/snapshot?secret=do-not-log");
-    const bare2 = await requestRouter(harness, "GET", "/v1/snapshot");
-    expect(bare1.response.status).toBe(200);
-    expect(bare2.response.status).toBe(200);
-    expect(warnings).toHaveLength(1);
-    expect(warnings[0]).toMatchObject({
-      event: "broker.snapshot.unbounded",
-      reason: "bare_snapshot",
-      path: "/v1/snapshot",
-      query: { scope: null, since: null, full: null },
-      scope: null,
-    });
-    expect(JSON.stringify(warnings[0])).not.toContain("do-not-log");
-
-    // Unwindowed scope=conversations remains 200 and emits its own warning.
-    const conv = await requestRouter(harness, "GET", "/v1/snapshot?scope=conversations&token=omit-me");
-    expect(conv.response.status).toBe(200);
-    expect(warnings).toHaveLength(2);
-    expect(warnings[1]).toMatchObject({
-      event: "broker.snapshot.unbounded",
-      reason: "unwindowed_conversations",
-      path: "/v1/snapshot",
-      query: { scope: "conversations", since: null, full: null },
-      scope: "conversations",
-    });
-    expect(JSON.stringify(warnings[1])).not.toContain("omit-me");
-
-    // A throwing warning callback must never break /v1/snapshot responses.
-    const throwingHarness = createHarness({
-      onUnboundedSnapshotWarning: () => {
-        throw new Error("telemetry sink boom");
-      },
-      brokerService: {
-        ...createHarness().deps.brokerService,
-        readSnapshot: async () => ({ nodes: {} }) as never,
-      },
-    });
-    const safeRes = await requestRouter(throwingHarness, "GET", "/v1/snapshot");
-    expect(safeRes.response.status).toBe(200);
-
-    // Verify suppressed count is reported once the throttle interval elapses.
-    const fastWarnings: UnboundedSnapshotWarningEvent[] = [];
-    const fastHarness = createHarness({
-      unboundedSnapshotWarnIntervalMs: 10,
-      onUnboundedSnapshotWarning: (event) => fastWarnings.push(event),
-      brokerService: {
-        ...createHarness().deps.brokerService,
-        readSnapshot: async () => ({ nodes: {} }) as never,
-      },
-    });
-    await requestRouter(fastHarness, "GET", "/v1/snapshot");
-    await requestRouter(fastHarness, "GET", "/v1/snapshot");
-    await requestRouter(fastHarness, "GET", "/v1/snapshot");
-    expect(fastWarnings).toHaveLength(1);
-    await Bun.sleep(15);
-    await requestRouter(fastHarness, "GET", "/v1/snapshot");
-    expect(fastWarnings).toHaveLength(2);
-    expect(fastWarnings[1]?.suppressed).toBe(2);
   });
 
   test("roster routes refuse remote, guest and scoped callers even when ingress only warns", async () => {
@@ -1032,38 +905,14 @@ describe("createBrokerHttpRouter", () => {
     expect(older.response.status).toBe(404);
   });
 
-  test("serves the bounded conversation projection without reading the registry snapshot", async () => {
-    const queries: unknown[] = [];
-    const harness = createHarness({
-      brokerService: {
-        ...createHarness().deps.brokerService,
-        readConversationProjection: async (query) => {
-          queries.push(query);
-          return {
-            projectionId: "projection-1",
-            projectionVersion: 1,
-            sequence: 7,
-            generatedAt: 10,
-            sourceFreshAt: null,
-            items: [],
-            total: 0,
-            hasMore: false,
-            engagedFeedId: null,
-            identityRedirects: [],
-          };
-        },
-      },
-    });
-
+  test("retires GET /v1/conversation-projection with 404", async () => {
     const result = await requestRouter(
-      harness,
+      createHarness(),
       "GET",
       "/v1/conversation-projection?limit=160",
     );
 
-    expect(result.response.status).toBe(200);
-    expect(queries).toEqual([{ limit: 160 }]);
-    expect(result.body).toMatchObject({ projectionId: "projection-1", sequence: 7 });
+    expect(result.response.status).toBe(404);
   });
 
   test("serves lightweight /v1/conversations and /v1/conversations/:id locally and refuses remote callers", async () => {
@@ -1941,7 +1790,7 @@ describe("createBrokerHttpRouter", () => {
       expect(meshed.body).toEqual({ agents: {} });
 
       const local = await requestRouter(harness, "GET", "/v1/snapshot");
-      expect(local.body).toEqual({ nodes: { "node-1": { id: "node-1" } } });
+      expect(local.response.status).toBe(404);
     });
 
     test("GET /v1/mesh/invocations/:id/stream reuses the invocation stream logic", async () => {
@@ -2947,7 +2796,6 @@ test("work retry HTTP delegates to the runtime and retains actionable conflict d
 describe("derived record routes", () => {
   test("read, write against a version, refuse a stale write, and list pending", async () => {
     const { createInMemoryControlRuntime } = await import("./broker.js");
-    const { BrokerDurableStore } = await import("./broker-durable-store.js");
     const { BrokerDerivedRecordService } = await import("./broker-derived-records.js");
     const { DEFAULT_WORK_LIFECYCLE, compileWorkLifecycle } = await import("@openscout/protocol");
     const runtime = createInMemoryControlRuntime({}, { localNodeId: "node-1" });
@@ -2961,11 +2809,7 @@ describe("derived record routes", () => {
     });
     const derivedRecords = new BrokerDerivedRecordService({
       registry: { forRecord: () => machine },
-      durableStore: new BrokerDurableStore({
-        journal: { async appendEntries(entries) { return entries; } },
-        projection: { async applyEntries() { return []; } },
-        threadEvents: { publish() {} },
-      }),
+      durableStore: createTestDurableStore(),
       runtime,
       listWorkItems: () => Object.values(runtime.peek().collaborationRecords) as never,
       producerActorId: "scout.deriver",
@@ -3088,7 +2932,7 @@ test("a manual review dispatch is local only, starts one ask as the attributed c
   const stores = {
     authorityCellId: "node-local",
     runDurableWrite: <T>(work: () => Promise<T>) => work(),
-    commitEntries: async (entries: import("./broker-journal.js").BrokerJournalEntry | import("./broker-journal.js").BrokerJournalEntry[]) => {
+    commitEntries: async (entries: BrokerJournalEntry | BrokerJournalEntry[]) => {
       const committed = Array.isArray(entries) ? entries : [entries];
       for (const entry of committed) if (entry.kind === "durable.action.record") actions.set(entry.action.id, entry.action);
       return committed;
@@ -3196,7 +3040,7 @@ test("Board review routes serve only the verified operator on this machine, and 
   const stores = {
     authorityCellId: "node-local",
     runDurableWrite: <T>(work: () => Promise<T>) => work(),
-    commitEntries: async (entries: import("./broker-journal.js").BrokerJournalEntry | import("./broker-journal.js").BrokerJournalEntry[]) => {
+    commitEntries: async (entries: BrokerJournalEntry | BrokerJournalEntry[]) => {
       const committed = Array.isArray(entries) ? entries : [entries];
       for (const entry of committed) if (entry.kind === "durable.action.record") actions.set(entry.action.id, entry.action);
       return committed;
@@ -3407,7 +3251,6 @@ test("broker HTTP router extracts inbound W3C traceparent and records a SERVER s
 
 test("POST /v1/work/update applies atomic updates, enforces revision/task/claim conflicts, and honors requestId idempotency", async () => {
   const { BrokerWorkLifecycleService, WorkLifecycleRegistry } = await import("./broker-work-lifecycles.js");
-  const { BrokerDurableStore } = await import("./broker-durable-store.js");
   const { createInMemoryControlRuntime } = await import("./broker.js");
   const { BrokerRequestReceipts } = await import("./broker-request-receipts.js");
   const { mkdtempSync, rmSync } = await import("node:fs");
@@ -3446,17 +3289,10 @@ test("POST /v1/work/update applies atomic updates, enforces revision/task/claim 
     });
 
     const events: import("@openscout/protocol").CollaborationEvent[] = [];
-    const durableStore = new BrokerDurableStore({
-      journal: {
-        async appendEntries(entries) {
-          for (const entry of entries) {
-            if (entry.kind === "collaboration.event.record") events.push(entry.event);
-          }
-          return entries;
-        },
-      },
-      projection: { async applyEntries() { return []; } },
-      threadEvents: { publish() {} },
+    const durableStore = createTestDurableStore((entries) => {
+      for (const entry of entries) {
+        if (entry.kind === "collaboration.event.record") events.push(entry.event);
+      }
     });
     let seq = 0;
     const workLifecycles = new BrokerWorkLifecycleService({
@@ -3774,27 +3610,33 @@ test("GET /v1/collaboration/events paginates 505 events across both cursors and 
   const { createBrokerCoreService } = await import("./broker-core-service.js");
   const { createRuntimeRegistrySnapshot } = await import("./registry.js");
   const dir = mkdtempSync(join(tmpdir(), "scout-router-collab-events-"));
-  const journalPath = join(dir, "journal.jsonl");
+  const sqliteStore = new SQLiteControlPlaneStore(join(dir, "runtime.sqlite"), { auxOnly: true });
   try {
-    const journal = new FileBackedBrokerJournal(journalPath);
-    await journal.load();
-    const entries: Array<{ kind: "collaboration.event.record"; event: { id: string; recordId: string; recordKind: "work_item"; kind: "progressed"; actorId: string; at: number } }> = [];
-    for (let i = 0; i < 505; i += 1) {
-      const at = i >= 497 && i <= 503
-        ? 5000
-        : i >= 1 && i <= 7
-          ? 100
-          : 1000 + i;
-      entries.push({
-        kind: "collaboration.event.record",
-        event: { id: `evt-${String(i).padStart(4, "0")}`, recordId: "rec-505", recordKind: "work_item", kind: "progressed", actorId: "agent-1", at },
+    sqliteStore.runReplayTransaction(() => {
+      for (let i = 0; i < 505; i += 1) {
+        const at = i >= 497 && i <= 503
+          ? 5000
+          : i >= 1 && i <= 7
+            ? 100
+            : 1000 + i;
+        sqliteStore.recordCollaborationEvent({
+          id: `evt-${String(i).padStart(4, "0")}`,
+          recordId: "rec-505",
+          recordKind: "work_item",
+          kind: "progressed",
+          actorId: "agent-1",
+          at,
+        });
+      }
+      sqliteStore.recordCollaborationEvent({
+        id: "evt-other",
+        recordId: "rec-other",
+        recordKind: "work_item",
+        kind: "progressed",
+        actorId: "agent-1",
+        at: 5000,
       });
-    }
-    entries.push({
-      kind: "collaboration.event.record",
-      event: { id: "evt-other", recordId: "rec-other", recordKind: "work_item", kind: "progressed", actorId: "agent-1", at: 5000 },
     });
-    await journal.appendEntries(entries);
 
     const snapshot = createRuntimeRegistrySnapshot();
     const coreService = createBrokerCoreService({
@@ -3809,8 +3651,8 @@ test("GET /v1/collaboration/events paginates 505 events across both cursors and 
         listActivityItems: async () => [],
       },
       journal: {
-        listCollaborationRecords: (options) => journal.listCollaborationRecords(options),
-        listCollaborationEvents: (options) => journal.listCollaborationEvents(options),
+        listCollaborationRecords: (options) => sqliteStore.listCollaborationRecords(options),
+        listCollaborationEvents: (options) => sqliteStore.listCollaborationEvents(options),
         listDeliveries: () => [],
         listDeliveryAttempts: () => [],
         listScoutDispatches: () => [],
@@ -3876,13 +3718,17 @@ test("GET /v1/collaboration/events paginates 505 events across both cursors and 
     expect([...ascIds].reverse()).toEqual(descIds);
 
     // 3. Fractional stored timestamps (including ±0.0000001 and canonical ±1e-7) and orderByCreatedAt=1/0 paginate seamlessly over HTTP.
-    await journal.appendEntries([
-      { kind: "collaboration.event.record", event: { id: "frac-neg", recordId: "rec-frac", recordKind: "work_item", kind: "progressed", actorId: "agent-1", at: -0.0000001 } },
-      { kind: "collaboration.event.record", event: { id: "frac-tiny", recordId: "rec-frac", recordKind: "work_item", kind: "progressed", actorId: "agent-1", at: 0.0000001 } },
-      { kind: "collaboration.event.record", event: { id: "frac-1", recordId: "rec-frac", recordKind: "work_item", kind: "progressed", actorId: "agent-1", at: 3.5 } },
-      { kind: "collaboration.event.record", event: { id: "frac-2", recordId: "rec-frac", recordKind: "work_item", kind: "progressed", actorId: "agent-1", at: 3.5 } },
-      { kind: "collaboration.event.record", event: { id: "frac-3", recordId: "rec-frac", recordKind: "work_item", kind: "progressed", actorId: "agent-1", at: 4.25 } },
-    ]);
+    sqliteStore.runReplayTransaction(() => {
+      for (const event of [
+        { id: "frac-neg", recordId: "rec-frac", recordKind: "work_item" as const, kind: "progressed" as const, actorId: "agent-1", at: -0.0000001 },
+        { id: "frac-tiny", recordId: "rec-frac", recordKind: "work_item" as const, kind: "progressed" as const, actorId: "agent-1", at: 0.0000001 },
+        { id: "frac-1", recordId: "rec-frac", recordKind: "work_item" as const, kind: "progressed" as const, actorId: "agent-1", at: 3.5 },
+        { id: "frac-2", recordId: "rec-frac", recordKind: "work_item" as const, kind: "progressed" as const, actorId: "agent-1", at: 3.5 },
+        { id: "frac-3", recordId: "rec-frac", recordKind: "work_item" as const, kind: "progressed" as const, actorId: "agent-1", at: 4.25 },
+      ]) {
+        sqliteStore.recordCollaborationEvent(event);
+      }
+    });
     const fracAsc = await requestRouter(harness, "GET", "/v1/collaboration/events?recordId=rec-frac&orderByCreatedAt=1&afterCreatedAt=3.5&afterId=frac-1");
     expect(fracAsc.response.status).toBe(200);
     expect((fracAsc.body as Array<{ id: string }>).map((e) => e.id)).toEqual(["frac-2", "frac-3"]);
@@ -3946,6 +3792,7 @@ test("GET /v1/collaboration/events paginates 505 events across both cursors and 
       expect({ badQuery, status: bad.response.status }).toEqual({ badQuery, status: 400 });
     }
   } finally {
+    sqliteStore.close();
     rmSync(dir, { recursive: true, force: true });
   }
 });
