@@ -24,6 +24,7 @@ import { isDedicatedScoutDirectoryName, validateChromeProfileDirectory } from ".
 
 export interface BrowserAdapter {
   readonly id: BrowserAdapterId;
+  readonly platform?: NodeJS.Platform;
   health(): Promise<BrowserAdapterHealth>;
   resolveProfileDirectory?(profile: string): Promise<string | null>;
   execute(request: BrowserActionRequest, lease?: BrowserLease): Promise<BrowserReceipt>;
@@ -44,15 +45,20 @@ function isAdapterCompatibleWithMode(adapterId: BrowserAdapterId, mode: BrowserS
   return SUPPORTED_MODES_BY_ADAPTER[adapterId].includes(mode);
 }
 
-function normalizeProfileKey(value: string | undefined): string | null {
-  const trimmed = value?.trim().toLowerCase();
-  return trimmed || null;
+function normalizeProfileDirectoryKey(
+  value: string | undefined,
+  platform: NodeJS.Platform = process.platform,
+): string | null {
+  const trimmed = value?.trim();
+  if (!trimmed) return null;
+  return platform === "darwin" || platform === "win32" ? trimmed.toLowerCase() : trimmed;
 }
 
 export class BrowserRouter {
   private readonly adapters: Map<BrowserAdapterId, BrowserAdapter>;
   private readonly order: readonly BrowserAdapterId[];
   private readonly now: () => number;
+  private readonly platform: NodeJS.Platform;
   private readonly supervision?: BrowserSupervisionController;
   private lease: BrowserLease | null = null;
 
@@ -61,12 +67,14 @@ export class BrowserRouter {
     options: {
       order?: readonly BrowserAdapterId[];
       now?: () => number;
+      platform?: NodeJS.Platform;
       supervision?: BrowserSupervisionController;
     } = {},
   ) {
     this.adapters = new Map(adapters.map((adapter) => [adapter.id, adapter]));
     this.order = options.order ?? DEFAULT_BROWSER_ADAPTER_ORDER;
     this.now = options.now ?? (() => Date.now());
+    this.platform = options.platform ?? process.platform;
     this.supervision = options.supervision;
   }
 
@@ -194,14 +202,16 @@ export class BrowserRouter {
       }
     }
 
+    const effectivePlatform = chosenAdapter?.platform ?? this.platform;
     const samePermissionTuple = Boolean(
       isSameDriver
       && active.personalProfilePermitted === true
       && active.adapter === nextAdapter
       && active.mode === nextMode
       && active.profileScope === nextScope
-      && normalizeProfileKey(active.profileDirectory) !== null
-      && normalizeProfileKey(active.profileDirectory) === normalizeProfileKey(nextProfileDirectory),
+      && normalizeProfileDirectoryKey(active.profileDirectory, effectivePlatform) !== null
+      && normalizeProfileDirectoryKey(active.profileDirectory, effectivePlatform)
+        === normalizeProfileDirectoryKey(nextProfileDirectory, effectivePlatform),
     );
 
     let personalProfilePermitted: boolean | undefined;
@@ -429,12 +439,13 @@ export class BrowserRouter {
       };
     }
 
-    const reqProfileKey = normalizeProfileKey(request.profile);
+    const effectivePlatform = adapter.platform ?? this.platform;
+    const reqProfileKey = normalizeProfileDirectoryKey(request.profile, effectivePlatform);
     const resolvedReqProfileDir =
       request.profile && adapter.resolveProfileDirectory
         ? await adapter.resolveProfileDirectory(request.profile)
         : request.profile;
-    const resolvedReqDirKey = normalizeProfileKey(resolvedReqProfileDir ?? undefined);
+    const resolvedReqDirKey = normalizeProfileDirectoryKey(resolvedReqProfileDir ?? undefined, effectivePlatform);
     const targetingPersonalProfile =
       effectiveProfileScope === "personal"
       || (effectiveMode === "regular"
@@ -443,7 +454,7 @@ export class BrowserRouter {
         && !isDedicatedScoutDirectoryName(resolvedReqProfileDir ?? request.profile));
 
     if (targetingPersonalProfile) {
-      const leaseCanonicalDirKey = normalizeProfileKey(active?.profileDirectory);
+      const leaseCanonicalDirKey = normalizeProfileDirectoryKey(active?.profileDirectory, effectivePlatform);
       const leaseMatchesTuple = Boolean(
         active?.personalProfilePermitted === true
         && active.driverId === request.driverId

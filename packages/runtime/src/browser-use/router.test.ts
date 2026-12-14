@@ -524,6 +524,56 @@ describe("BrowserRouter", () => {
     expect(afterMutation.ok).toBe(false);
     expect((afterMutation.data as { code?: string }).code).toBe("personal_profile_permission_required");
 
+    // Round 4 B4: On Linux (case-sensitive), BrowserRouter lease bound to "Work" refuses "work"
+    const linuxAdapter: BrowserAdapter = {
+      id: "scout-native",
+      platform: "linux",
+      async health() {
+        return { id: "scout-native", available: true, mode: "regular" };
+      },
+      async resolveProfileDirectory(profile: string) {
+        if (profile === "Work" || profile === "work") return profile;
+        return null;
+      },
+      async execute(request: BrowserActionRequest) {
+        return {
+          ok: true,
+          action: request.action,
+          adapter: "scout-native",
+          mode: "regular",
+          url: request.url,
+          controlAvailable: true,
+          at: 10_000,
+        };
+      },
+    };
+    const linuxRouter = new BrowserRouter([linuxAdapter], { now: () => 10_000, platform: "linux" });
+    const linuxLease = await linuxRouter.acquireLease({
+      driverId: "agent-linux",
+      mode: "regular",
+      profile: "Work",
+      profileScope: "personal",
+      allowPersonalProfile: true,
+    });
+    expect(linuxLease.ok).toBe(true);
+    const linuxSameCase = await linuxRouter.execute({
+      action: "open",
+      driverId: "agent-linux",
+      mode: "regular",
+      profile: "Work",
+      url: "https://example.com",
+    });
+    expect(linuxSameCase.ok).toBe(true);
+    const linuxLowerCase = await linuxRouter.execute({
+      action: "open",
+      driverId: "agent-linux",
+      mode: "regular",
+      profile: "work",
+      url: "https://example.com",
+    });
+    expect(linuxLowerCase.ok).toBe(false);
+    expect((linuxLowerCase.data as { code?: string }).code).toBe("personal_profile_permission_required");
+
     // Round 2 #8: Empty/whitespace tabId rejected centrally by BrowserRouter
     const emptyTabId = await router.execute({
       action: "close",

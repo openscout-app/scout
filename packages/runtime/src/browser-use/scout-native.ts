@@ -81,6 +81,8 @@ export type ScoutNativeBrowserOptions = {
   interactionRetryMs?: number;
   /** Optional override for click/fill retry poll interval (defaults to 150ms). */
   interactionRetryPollMs?: number;
+  /** Optional override for filesystem rm in cold-launch DevToolsActivePort tests. */
+  rmImpl?: typeof rm;
   /** Override clock for deterministic lease expiration tests. */
   now?: () => number;
   /** Optional injection for opening a URL in the user's regular Chrome. */
@@ -363,11 +365,20 @@ export function parseBinaryPlistBundleId(buf: Buffer): string | null {
   return null;
 }
 
-const KNOWN_DISTINCT_MACOS_APP_BUNDLES = new Set([
-  "google chrome canary.app",
-  "chromium.app",
-  "brave browser.app",
-]);
+function parseXmlPlistBundleId(buf: Buffer): string | null {
+  if (buf.includes(0)) return null;
+  const text = buf.toString("utf8");
+  const plistMatch = text.match(/<plist\b[^>]*>([\s\S]*?)<\/plist>/i);
+  if (!plistMatch?.[1]) return null;
+  const dictMatch = plistMatch[1].match(/<dict\b[^>]*>([\s\S]*?)<\/dict>/i);
+  if (!dictMatch?.[1]) return null;
+  const dictBody = dictMatch[1].replace(/<!--[\s\S]*?-->/g, "");
+  const matches = [...dictBody.matchAll(/<key>\s*CFBundleIdentifier\s*<\/key>\s*<string>\s*([^<\r\n]+?)\s*<\/string>/gi)];
+  if (matches.length !== 1) return null;
+  const bundleId = matches[0]?.[1]?.trim() ?? "";
+  if (!bundleId || /[\s\x00-\x1f\x7f]/.test(bundleId)) return null;
+  return bundleId;
+}
 
 function enclosingAppBundlePath(binPath: string): string | null {
   const trimmed = binPath.trim();
@@ -408,13 +419,11 @@ function readEnclosingAppBundleInfo(
       bundleId: parseBinaryPlistBundleId(buf),
     };
   }
-  const text = Buffer.isBuffer(raw) ? raw.toString("utf8") : raw;
-  const match = text.match(/<key>\s*CFBundleIdentifier\s*<\/key>\s*<string>\s*([^<]+?)\s*<\/string>/i);
   return {
     hasAppBundle: true,
     appBundle,
     plistPresent: true,
-    bundleId: match?.[1]?.trim() || null,
+    bundleId: parseXmlPlistBundleId(buf),
   };
 }
 
@@ -479,15 +488,12 @@ export function isPersonalGoogleChromeBundle(
     }
     const info = readEnclosingAppBundleInfo(candidate, options.readFileSync);
     if (info.hasAppBundle) {
-      if (info.bundleId === "com.google.Chrome") {
+      // Fail closed for ALL macOS .app bundles unless Info.plist is present, structurally valid,
+      // and positively identifies a non-personal CFBundleIdentifier.
+      if (!info.plistPresent || !info.bundleId) {
         return true;
       }
-      if (info.plistPresent && info.bundleId === null) {
-        // Unparseable or corrupted Info.plist on an enclosing .app bundle: fail closed.
-        return true;
-      }
-      if (!info.plistPresent && info.appBundle && !KNOWN_DISTINCT_MACOS_APP_BUNDLES.has(basename(info.appBundle).toLowerCase())) {
-        // Unknown macOS .app bundle without an identifiable Info.plist: fail closed.
+      if (info.bundleId.toLowerCase() === "com.google.chrome") {
         return true;
       }
     }
@@ -1413,6 +1419,13 @@ export function createScoutNativeBrowserAdapter(options: ScoutNativeBrowserOptio
   const defaultProfile = options.defaultProfile ?? env.SCOUT_BROWSER_PROFILE ?? DEFAULT_PROFILE_NAME;
   const fetchImpl = options.fetchImpl ?? fetch;
   const now = options.now ?? (() => Date.now());
+  const rmImpl = options.rmImpl ?? rm;
+  const isCaseInsensitive = platform === "darwin" || platform === "win32";
+  const normalizeDirKey = (value: string | undefined): string | null => {
+    const trimmed = value?.trim();
+    if (!trimmed) return null;
+    return isCaseInsensitive ? trimmed.toLowerCase() : trimmed;
+  };
   const verifiedManagedPorts = new Map<number, { profile: string; profileDir: string; wsPath: string }>();
 
   async function verifyManagedEndpointOwnership(
@@ -1696,10 +1709,25 @@ export function createScoutNativeBrowserAdapter(options: ScoutNativeBrowserOptio
       if (!checked.ok) throw new Error(checked.error);
       validatedUrl = checked.url;
     }
-    // Remove any stale pre-launch DevToolsActivePort (we already verified no live browser owns it)
-    // and launch with --remote-debugging-port=0 so Chromium allocates an ephemeral port and writes
-    // a fresh DevToolsActivePort (port + wsPath) inside the managed profile directory.
-    await rm(join(profileDir, "DevToolsActivePort"), { force: true }).catch(() => {});
+    // Fail-closed cleanup of any stale pre-launch DevToolsActivePort (allow ONLY ENOENT),
+    // verify the file is absent prior to spawning, and launch with --remote-debugging-port=0
+    // so Chromium allocates an ephemeral port and writes a fresh DevToolsActivePort post-launch.
+    const activePortPath = join(profileDir, "DevToolsActivePort");
+    try {
+      await rmImpl(activePortPath, { force: false });
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException | undefined)?.code;
+      if (code !== "ENOENT") {
+        throw new Error(
+          `Refusing managed Chrome launch because stale DevToolsActivePort at ${activePortPath} could not be removed: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
+    }
+    if (existsSync(activePortPath)) {
+      throw new Error(
+        `Refusing managed Chrome launch because stale DevToolsActivePort at ${activePortPath} still exists before spawn.`,
+      );
+    }
     const launcher = options.launchChrome ?? defaultLaunchChrome;
     await launcher({
       chromeBin: managedBinary.chromeBin,
@@ -1712,13 +1740,22 @@ export function createScoutNativeBrowserAdapter(options: ScoutNativeBrowserOptio
 
     const deadline = Date.now() + CHROME_LAUNCH_TIMEOUT_MS;
     while (Date.now() < deadline) {
-      const verified = await verifyManagedEndpointOwnership(safeName, profileDir);
-      if (verified) {
-        return verified;
+      if (existsSync(activePortPath)) {
+        const verified = await verifyManagedEndpointOwnership(safeName, profileDir);
+        if (verified) {
+          return verified;
+        }
       }
       await new Promise((resolve) => setTimeout(resolve, 200));
     }
     throw new Error(`Managed Chrome launched with profile '${safeName}' (--remote-debugging-port=0) but verified DevToolsActivePort (port + wsPath) did not respond.`);
+  }
+
+  function expectedPageWsPathForTargetId(targetId: string | undefined): string | null {
+    if (typeof targetId !== "string") return null;
+    const id = targetId.trim();
+    if (!id || id !== targetId || /[\s/?#\\\x00-\x1f\x7f]/.test(id)) return null;
+    return `/devtools/page/${id}`;
   }
 
   async function listPageTargets(port: number): Promise<CdpTarget[]> {
@@ -1730,16 +1767,12 @@ export function createScoutNativeBrowserAdapter(options: ScoutNativeBrowserOptio
     const verified: CdpTarget[] = [];
     for (const t of targets) {
       if (t.type !== "page" || !t.webSocketDebuggerUrl) continue;
-      let parsed: URL;
-      try {
-        parsed = new URL(t.webSocketDebuggerUrl);
-      } catch {
-        continue;
-      }
-      if (!wsUrlMatchesEndpoint(t.webSocketDebuggerUrl, port, parsed.pathname)) continue;
+      const expectedWsPath = expectedPageWsPathForTargetId(t.id);
+      if (!expectedWsPath) continue;
+      if (!wsUrlMatchesEndpoint(t.webSocketDebuggerUrl, port, expectedWsPath)) continue;
       verified.push({
         ...t,
-        webSocketDebuggerUrl: buildVerifiedLoopbackWsUrl(port, parsed.pathname),
+        webSocketDebuggerUrl: buildVerifiedLoopbackWsUrl(port, expectedWsPath),
       });
     }
     return verified;
@@ -1793,16 +1826,9 @@ export function createScoutNativeBrowserAdapter(options: ScoutNativeBrowserOptio
         });
         if (res.ok) {
           const target = (await res.json()) as CdpTarget;
-          if (target.webSocketDebuggerUrl) {
-            let pathname = "";
-            try {
-              pathname = new URL(target.webSocketDebuggerUrl).pathname;
-            } catch {
-              pathname = "";
-            }
-            if (wsUrlMatchesEndpoint(target.webSocketDebuggerUrl, port, pathname)) {
-              return { ...target, webSocketDebuggerUrl: buildVerifiedLoopbackWsUrl(port, pathname) };
-            }
+          const expectedWsPath = expectedPageWsPathForTargetId(target.id);
+          if (expectedWsPath && wsUrlMatchesEndpoint(target.webSocketDebuggerUrl, port, expectedWsPath)) {
+            return { ...target, webSocketDebuggerUrl: buildVerifiedLoopbackWsUrl(port, expectedWsPath) };
           }
         }
       } catch {
@@ -1874,10 +1900,11 @@ export function createScoutNativeBrowserAdapter(options: ScoutNativeBrowserOptio
       const lastUsed = regularProfiles.find((p) => p.active) ?? regularProfiles[0] ?? null;
       return { match: lastUsed };
     }
-    const needle = requested.trim().toLowerCase();
-    const byDir = regularProfiles.find((p) => p.directory?.toLowerCase() === needle);
+    const dirNeedle = normalizeDirKey(requested);
+    const byDir = dirNeedle ? regularProfiles.find((p) => normalizeDirKey(p.directory) === dirNeedle) : undefined;
     if (byDir) return { match: byDir };
-    const byName = regularProfiles.find((p) => p.name.toLowerCase() === needle);
+    const nameNeedle = requested.trim().toLowerCase();
+    const byName = regularProfiles.find((p) => p.name.toLowerCase() === nameNeedle);
     if (byName) return { match: byName };
     if (regularProfiles.length > 0) {
       const choices = regularProfiles
@@ -1993,16 +2020,16 @@ export function createScoutNativeBrowserAdapter(options: ScoutNativeBrowserOptio
   }
 
   function resolveFrozenLeaseDirectory(lease: BrowserLease): string | null {
-    // Prefer the canonical directory frozen at lease acquisition time.
+    // Prefer the canonical directory frozen at lease acquisition time (case-sensitive on Linux/POSIX).
     if (lease.profileDirectory?.trim()) {
-      return lease.profileDirectory.trim().toLowerCase();
+      return normalizeDirKey(lease.profileDirectory);
     }
     // Never reinterpret a mutable display name against a potentially mutated Local State:
     // accept lease.profile without profileDirectory ONLY if it is already a canonical Chrome directory.
     const raw = lease.profile?.trim();
     if (!raw) return null;
     if (isPersonalChromeDirectoryName(raw) || isDedicatedScoutDirectoryName(raw)) {
-      return raw.toLowerCase();
+      return normalizeDirKey(raw);
     }
     return null;
   }
@@ -2023,7 +2050,7 @@ export function createScoutNativeBrowserAdapter(options: ScoutNativeBrowserOptio
       && lease.mode === "regular"
       && lease.profileScope === "personal"
     ) {
-      const resolvedDir = resolved.directory?.trim().toLowerCase();
+      const resolvedDir = normalizeDirKey(resolved.directory);
       if (!resolvedDir) return false;
       const frozenLeaseDir = resolveFrozenLeaseDirectory(lease);
       if (!frozenLeaseDir) return false;
@@ -2302,6 +2329,7 @@ export function createScoutNativeBrowserAdapter(options: ScoutNativeBrowserOptio
 
   return {
     id: "scout-native",
+    platform,
 
     async health(): Promise<BrowserAdapterHealth> {
       const [discovered, live, regularCdp] = await Promise.all([
@@ -2373,11 +2401,12 @@ export function createScoutNativeBrowserAdapter(options: ScoutNativeBrowserOptio
 
     async resolveProfileDirectory(profile: string): Promise<string | null> {
       const regularProfiles = await readRegularChromeProfiles(chromeUserDataDir, { scoutProfileDirectory, platform });
-      const needle = profile.trim().toLowerCase();
-      if (!needle) return null;
-      const byDir = regularProfiles.find((p) => p.directory?.toLowerCase() === needle);
+      const dirNeedle = normalizeDirKey(profile);
+      if (!dirNeedle) return null;
+      const byDir = regularProfiles.find((p) => normalizeDirKey(p.directory) === dirNeedle);
       if (byDir?.directory) return byDir.directory;
-      const byNameMatches = regularProfiles.filter((p) => p.name.toLowerCase() === needle && p.directory);
+      const nameNeedle = profile.trim().toLowerCase();
+      const byNameMatches = regularProfiles.filter((p) => p.name.toLowerCase() === nameNeedle && p.directory);
       if (byNameMatches.length === 1 && byNameMatches[0]?.directory) {
         return byNameMatches[0].directory;
       }

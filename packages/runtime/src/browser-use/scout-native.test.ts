@@ -611,10 +611,21 @@ describe("two-mode normal-Chrome profile architecture & macOS com.google.Chrome 
     const { dir, cleanup } = makeSupportDir();
     try {
       const personalChrome = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
+      const plistFor = (bundleId: string) =>
+        `<?xml version="1.0"?><plist version="1.0"><dict><key>CFBundleIdentifier</key><string>${bundleId}</string></dict></plist>`;
+      const distinctPlists: Record<string, string> = {
+        "/Applications/Google Chrome Canary.app/Contents/Info.plist": plistFor("com.google.Chrome.canary"),
+        "/Applications/Chromium.app/Contents/Info.plist": plistFor("org.chromium.Chromium"),
+        "/Applications/Brave Browser.app/Contents/Info.plist": plistFor("com.brave.Browser"),
+      };
+      const readDistinctPlist = (p: string) => {
+        if (p in distinctPlists) return distinctPlists[p]!;
+        throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+      };
       expect(isPersonalGoogleChromeBundle(personalChrome, "darwin")).toBe(true);
-      expect(isPersonalGoogleChromeBundle("/Applications/Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary", "darwin")).toBe(false);
-      expect(isPersonalGoogleChromeBundle("/Applications/Chromium.app/Contents/MacOS/Chromium", "darwin")).toBe(false);
-      expect(isPersonalGoogleChromeBundle("/Applications/Brave Browser.app/Contents/MacOS/Brave Browser", "darwin")).toBe(false);
+      expect(isPersonalGoogleChromeBundle("/Applications/Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary", "darwin", { readFileSync: readDistinctPlist })).toBe(false);
+      expect(isPersonalGoogleChromeBundle("/Applications/Chromium.app/Contents/MacOS/Chromium", "darwin", { readFileSync: readDistinctPlist })).toBe(false);
+      expect(isPersonalGoogleChromeBundle("/Applications/Brave Browser.app/Contents/MacOS/Brave Browser", "darwin", { readFileSync: readDistinctPlist })).toBe(false);
       expect(isPersonalGoogleChromeBundle(personalChrome, "linux")).toBe(false);
       expect(isForeignUserDataDir(join(dir, "Scout/ChromeProfiles/agent-browser"), join(dir, "Google/Chrome"))).toBe(true);
       expect(isForeignUserDataDir(join(dir, "Google/Chrome"), join(dir, "Google/Chrome"))).toBe(false);
@@ -702,20 +713,28 @@ describe("two-mode normal-Chrome profile architecture & macOS com.google.Chrome 
     const canary = "/Applications/Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary";
     const brave = "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser";
     const chromeForTesting = "/Applications/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing";
+    const xmlPlist = (bundleId: string) =>
+      `<?xml version="1.0"?><plist version="1.0"><dict><key>CFBundleIdentifier</key><string>${bundleId}</string></dict></plist>`;
+    const mockPlist = (p: string) => {
+      if (p === "/Applications/Google Chrome Canary.app/Contents/Info.plist") return xmlPlist("com.google.Chrome.canary");
+      if (p === "/Applications/Brave Browser.app/Contents/Info.plist") return xmlPlist("com.brave.Browser");
+      if (p === "/Applications/Google Chrome.app/Contents/Info.plist") return xmlPlist("com.google.Chrome");
+      throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+    };
 
     const withCanary = (p: string) => p === personalChrome || p === canary || p === chromeForTesting;
-    expect(resolveManagedChromeBinary({ platform: "darwin", exists: withCanary, env: {} })).toEqual({
+    expect(resolveManagedChromeBinary({ platform: "darwin", exists: withCanary, readFileSync: mockPlist, env: {} })).toEqual({
       chromeBin: canary,
     });
 
     const withBraveOnly = (p: string) => p === personalChrome || p === brave || p === chromeForTesting;
-    expect(resolveManagedChromeBinary({ platform: "darwin", exists: withBraveOnly, env: {} })).toEqual({
+    expect(resolveManagedChromeBinary({ platform: "darwin", exists: withBraveOnly, readFileSync: mockPlist, env: {} })).toEqual({
       chromeBin: brave,
     });
 
     const withOnlyChromeForTesting = (p: string) => p === chromeForTesting;
     expect(resolveChromeBinary(undefined, { platform: "darwin", exists: withOnlyChromeForTesting, env: {} })).toBeNull();
-    expect(resolveManagedChromeBinary({ platform: "darwin", exists: withOnlyChromeForTesting, env: {} }).chromeBin).toBeNull();
+    expect(resolveManagedChromeBinary({ platform: "darwin", exists: withOnlyChromeForTesting, readFileSync: mockPlist, env: {} }).chromeBin).toBeNull();
   });
 
   test("ensures Scout-scoped profile inside normal Chrome without touching Local State or personal profiles", async () => {
@@ -1795,6 +1814,150 @@ describe("two-mode normal-Chrome profile architecture & macOS com.google.Chrome 
       writeFileSync(corruptBin, "#!/bin/sh\n");
       writeFileSync(join(corruptApp, "Contents", "Info.plist"), Buffer.from("bplist00broken"));
       expect(isPersonalGoogleChromeBundle(corruptBin, "darwin")).toBe(true);
+    } finally {
+      cleanup();
+    }
+  });
+
+  test("Round 4 B2, B3, B4, B6: enforces independent page WS paths, fail-closed stale DevToolsActivePort cleanup, Linux case-sensitive leases, and strict macOS plist verification", async () => {
+    const { dir, cleanup } = makeSupportDir();
+    try {
+      // B2: /json/list and /json/new MUST validate pathname independently as /devtools/page/${target.id}
+      const managedDir = join(dir, "Scout", "ChromeProfiles", "agent-browser");
+      writeFileSync(join(managedDir, "DevToolsActivePort"), "9433\n/devtools/browser/live-b2\n");
+      const b2Adapter = createScoutNativeBrowserAdapter({
+        supportDir: dir,
+        chromeBin: process.execPath,
+        fetchImpl: (async (input: string | URL | Request) => {
+          const url = String(input);
+          if (url === "http://127.0.0.1:9433/json/version") {
+            return Response.json({ webSocketDebuggerUrl: "ws://127.0.0.1:9433/devtools/browser/live-b2" });
+          }
+          if (url === "http://127.0.0.1:9433/json/list") {
+            return Response.json([
+              // Mismatched pathname pointing at browser WS or another page ID MUST be dropped!
+              { id: "tab-spoof-browser", type: "page", title: "Spoof1", url: "https://spoof1.example", webSocketDebuggerUrl: "ws://127.0.0.1:9433/devtools/browser/live-b2" },
+              { id: "tab-spoof-other", type: "page", title: "Spoof2", url: "https://spoof2.example", webSocketDebuggerUrl: "ws://127.0.0.1:9433/devtools/page/other-tab" },
+              { id: "", type: "page", title: "EmptyId", url: "https://empty.example", webSocketDebuggerUrl: "ws://127.0.0.1:9433/devtools/page/" },
+              { id: "tab-legit", type: "page", title: "Legit", url: "https://legit.example", webSocketDebuggerUrl: "ws://127.0.0.1:9433/devtools/page/tab-legit" },
+            ]);
+          }
+          return new Response("not found", { status: 404 });
+        }) as typeof fetch,
+      });
+      const b2Tabs = await b2Adapter.execute({ action: "tabs", driverId: "agent-1", mode: "managed" });
+      expect(b2Tabs.ok).toBe(true);
+      expect(((b2Tabs.data as { tabs: Array<{ id: string }> }).tabs).map((t) => t.id)).toEqual(["tab-legit"]);
+
+      // B3: rm EACCES on stale DevToolsActivePort MUST fail closed BEFORE spawning launchChrome
+      const staleDir = join(dir, "Scout", "ChromeProfiles", "stale-profile");
+      mkdirSync(staleDir, { recursive: true });
+      writeFileSync(join(staleDir, "DevToolsActivePort"), "9444\n/devtools/browser/dead\n");
+      let spawnCalled = false;
+      const eaccesAdapter = createScoutNativeBrowserAdapter({
+        supportDir: dir,
+        chromeBin: process.execPath,
+        rmImpl: (async () => {
+          throw Object.assign(new Error("EACCES: permission denied"), { code: "EACCES" });
+        }) as unknown as typeof import("node:fs/promises").rm,
+        fetchImpl: (async () => { throw new Error("ECONNREFUSED"); }) as typeof fetch,
+        launchChrome: async () => {
+          spawnCalled = true;
+        },
+      });
+      const eaccesOpen = await eaccesAdapter.execute({
+        action: "open",
+        driverId: "agent-1",
+        mode: "managed",
+        profile: "stale-profile",
+        url: "https://example.com",
+      });
+      expect(eaccesOpen.ok).toBe(false);
+      expect(eaccesOpen.error).toContain("stale DevToolsActivePort");
+      expect(spawnCalled).toBe(false);
+
+      // B4: On Linux (case-sensitive), a personal lease bound to "Work" allows "Work" and REFUSES "work"
+      const linuxChromeDir = join(dir, "linux-chrome");
+      mkdirSync(join(linuxChromeDir, "Work"), { recursive: true });
+      mkdirSync(join(linuxChromeDir, "work"), { recursive: true });
+      writeFileSync(
+        join(linuxChromeDir, "Local State"),
+        JSON.stringify({
+          profile: {
+            last_used: "Work",
+            info_cache: {
+              Work: { name: "CorpWork" },
+              work: { name: "SideWork" },
+            },
+          },
+        }),
+      );
+      const linuxOpened: string[] = [];
+      const linuxAdapter = createScoutNativeBrowserAdapter({
+        supportDir: dir,
+        chromeUserDataDir: linuxChromeDir,
+        platform: "linux",
+        now: () => 50_000,
+        fetchImpl: (async () => { throw new Error("ECONNREFUSED"); }) as typeof fetch,
+        openRegularUrl: async (_url, opts) => {
+          linuxOpened.push(opts?.profileDirectory ?? "");
+        },
+      });
+      const linuxWorkLease = {
+        leaseId: "blease_linux_work",
+        driverId: "agent-linux",
+        adapter: "scout-native" as const,
+        mode: "regular" as const,
+        profile: "Work",
+        profileDirectory: "Work",
+        profileScope: "personal" as const,
+        personalProfilePermitted: true,
+        acquiredAt: 1,
+        expiresAt: 100_000,
+      };
+      const linuxExactOk = await linuxAdapter.execute(
+        { action: "open", driverId: "agent-linux", mode: "regular", profile: "Work", url: "https://example.com" },
+        linuxWorkLease,
+      );
+      expect(linuxExactOk.ok).toBe(true);
+      expect(linuxOpened).toEqual(["Work"]);
+
+      const linuxWrongCase = await linuxAdapter.execute(
+        { action: "open", driverId: "agent-linux", mode: "regular", profile: "work", url: "https://example.com" },
+        linuxWorkLease,
+      );
+      expect(linuxWrongCase.ok).toBe(false);
+      expect((linuxWrongCase.data as { code?: string }).code).toBe("personal_profile_permission_required");
+      expect(linuxOpened).toEqual(["Work"]);
+
+      // B6: Chromium.app with unreadable/missing, NUL-containing, or fragment-only Info.plist MUST fail closed
+      const chromiumBin = "/Applications/Chromium.app/Contents/MacOS/Chromium";
+      // Missing/unreadable Info.plist -> fail closed (even for Chromium.app!)
+      expect(
+        isPersonalGoogleChromeBundle(chromiumBin, "darwin", {
+          readFileSync: () => { throw Object.assign(new Error("ENOENT"), { code: "ENOENT" }); },
+        }),
+      ).toBe(true);
+      // Fragment-only Info.plist (no <plist><dict>...</dict></plist>) -> fail closed!
+      expect(
+        isPersonalGoogleChromeBundle(chromiumBin, "darwin", {
+          readFileSync: () => "<key>CFBundleIdentifier</key><string>org.chromium.Chromium</string>",
+        }),
+      ).toBe(true);
+      // NUL-byte injected Info.plist -> fail closed!
+      expect(
+        isPersonalGoogleChromeBundle(chromiumBin, "darwin", {
+          readFileSync: () => Buffer.from("<?xml version=\"1.0\"?><plist><dict><key>CFBundleIdentifier</key><string>org.chromium.Chromium</string>\0</dict></plist>"),
+        }),
+      ).toBe(true);
+      // resolveManagedChromeBinary skips Chromium.app when its Info.plist is unreadable
+      const unverifiedChromiumRes = resolveManagedChromeBinary({
+        platform: "darwin",
+        exists: (p) => p === chromiumBin,
+        readFileSync: () => { throw Object.assign(new Error("EACCES"), { code: "EACCES" }); },
+        env: {},
+      });
+      expect(unverifiedChromiumRes.chromeBin).toBeNull();
     } finally {
       cleanup();
     }
