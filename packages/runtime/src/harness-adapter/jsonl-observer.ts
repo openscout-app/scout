@@ -1,5 +1,5 @@
-import { open, readFile, stat } from "node:fs/promises";
-import { extname } from "node:path";
+import { open, realpath } from "node:fs/promises";
+import { dirname, extname, isAbsolute, relative, resolve, sep } from "node:path";
 import { clampSummaryBytes, DriftMeter, sha256Hex } from "./drift-meter.js";
 import {
   MAX_OBSERVED_SUMMARY_BYTES,
@@ -14,8 +14,19 @@ import {
   type RawRefResolution,
 } from "./types.js";
 
+/** Hard ceiling on a single rawRef byte read (16 MiB) to prevent unbounded allocation. */
+export const MAX_RAW_REF_BYTES = 16 * 1024 * 1024;
+
 export interface JsonlObserverSpec {
   readonly adapterId: string;
+  /**
+   * Allowed root directories for file observation and `resolveRawRef`.
+   * Paths escaping these roots (via `..` traversal or symlinks) are rejected
+   * with `{ ok: false, reason: "forbidden" }` before opening.
+   * When omitted, only files within directories explicitly observed via
+   * `observe({ path })` on this observer instance are permitted.
+   */
+  readonly allowedRoots?: readonly string[];
   /** File extensions matched during directory sweeps (defaults to [".jsonl", ".ndjson"]). */
   readonly extensions?: readonly string[];
   /** Dotted field paths searched in order to extract the native record type. */
@@ -198,8 +209,29 @@ function numberField(record: Record<string, unknown>, keys: readonly string[]): 
   return undefined;
 }
 
-function generationForStat(fileStat: { mtimeMs: number; size: number }): string {
-  return `${Math.trunc(fileStat.mtimeMs)}:${fileStat.size}`;
+function generationForStat(fileStat: { dev: number; ino: number; mtimeMs: number; size: number }): string {
+  return `${fileStat.dev}:${fileStat.ino}:${Math.trunc(fileStat.mtimeMs)}:${fileStat.size}`;
+}
+
+function isPathWithinRoot(canonicalTarget: string, canonicalRoot: string): boolean {
+  const rel = relative(canonicalRoot, canonicalTarget);
+  if (rel === "") return true;
+  if (rel === ".." || rel.startsWith(`..${sep}`) || rel.startsWith("../")) return false;
+  if (isAbsolute(rel)) return false;
+  return true;
+}
+
+async function canonicalizeRoots(roots: readonly string[]): Promise<string[]> {
+  const resolved: string[] = [];
+  for (const root of roots) {
+    if (!root || !root.trim()) continue;
+    try {
+      resolved.push(await realpath(resolve(root)));
+    } catch {
+      // Non-existent root cannot contain any existing file.
+    }
+  }
+  return resolved;
 }
 
 function resolveNativeType(record: unknown, typeFields: readonly string[]): string {
@@ -241,9 +273,12 @@ function extractSummary(
 }
 
 /**
- * Create a completely data-driven, read-only JSONL observe port with exact
- * byte-offset `rawRef` pointers, SHA-256 + file-generation stale detection,
- * and automatic `kind: "other"` drift classification for unknown native types.
+ * Create a completely data-driven, read-only JSONL observe port with:
+ * - Strict canonical-root confinement (rejects `..` traversal & escaping symlinks)
+ * - Single-descriptor `open()` + `fstat()` with `dev:ino:mtimeMs:size` generation
+ * - Exact byte-offset `rawRef` pointers + bounded read length + SHA-256 verification
+ * - Zero digest leaks in error/stale diagnostics
+ * - Automatic `kind: "other"` drift classification for unknown native types
  */
 export function createJsonlObservePort(spec: JsonlObserverSpec): HarnessObservePort {
   const extensions = new Set(
@@ -259,6 +294,42 @@ export function createJsonlObservePort(spec: JsonlObserverSpec): HarnessObserveP
     ...(spec.kindMap ?? {}),
   };
 
+  const configuredRoots = spec.allowedRoots ? [...spec.allowedRoots] : null;
+  // When allowedRoots is not explicitly configured, only exact canonical files
+  // previously observed through `observe()` on this instance may be resolved.
+  const observedCanonicalFiles = new Set<string>();
+
+  async function authorizePathForResolve(
+    rawPath: string,
+  ): Promise<{ ok: true; canonicalPath: string } | { ok: false; reason: "not_found" | "forbidden"; detail: string }> {
+    if (!rawPath || rawPath.includes("\0")) {
+      return { ok: false, reason: "forbidden", detail: "invalid rawRef path" };
+    }
+    let canonicalTarget: string;
+    try {
+      canonicalTarget = await realpath(rawPath);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === "ENOENT" || code === "ENOTDIR") {
+        return { ok: false, reason: "not_found", detail: "backing file not found" };
+      }
+      return { ok: false, reason: "forbidden", detail: "unable to access backing file" };
+    }
+
+    if (configuredRoots !== null) {
+      const canonicalRoots = await canonicalizeRoots(configuredRoots);
+      if (!canonicalRoots.some((root) => isPathWithinRoot(canonicalTarget, root))) {
+        return { ok: false, reason: "forbidden", detail: "rawRef path escapes allowed roots" };
+      }
+      return { ok: true, canonicalPath: canonicalTarget };
+    }
+
+    if (!observedCanonicalFiles.has(canonicalTarget)) {
+      return { ok: false, reason: "forbidden", detail: "rawRef path was not observed within allowed roots" };
+    }
+    return { ok: true, canonicalPath: canonicalTarget };
+  }
+
   return {
     supportsFile(filePath: string): boolean {
       return extensions.has(extname(filePath).toLowerCase());
@@ -272,8 +343,29 @@ export function createJsonlObservePort(spec: JsonlObserverSpec): HarnessObserveP
           drift: new DriftMeter().snapshot(),
         };
       }
-      const filePath = target.path;
-      const [fileStat, buffer] = await Promise.all([stat(filePath), readFile(filePath)]);
+      const canonicalPath = await realpath(target.path);
+      if (configuredRoots !== null) {
+        const canonicalRoots = await canonicalizeRoots(configuredRoots);
+        if (!canonicalRoots.some((root) => isPathWithinRoot(canonicalPath, root))) {
+          throw new Error(`Observe path escapes allowed roots: ${dirname(target.path)}`);
+        }
+      }
+      observedCanonicalFiles.add(canonicalPath);
+
+      const handle = await open(canonicalPath, "r");
+      let fileStat: { dev: number; ino: number; mtimeMs: number; size: number };
+      let buffer: Buffer;
+      try {
+        const st = await handle.stat();
+        if (!st.isFile()) {
+          throw new Error("observe target is not a regular file");
+        }
+        fileStat = st;
+        buffer = await handle.readFile();
+      } finally {
+        await handle.close();
+      }
+
       const generation = generationForStat(fileStat);
       const startByteOffset = target.cursor ? Math.max(0, Number.parseInt(target.cursor, 10) || 0) : 0;
       const limit = target.limit && target.limit > 0 ? target.limit : Number.POSITIVE_INFINITY;
@@ -284,7 +376,6 @@ export function createJsonlObservePort(spec: JsonlObserverSpec): HarnessObserveP
 
       let offset = startByteOffset;
       let lineNumber = 1;
-      // Count skipped lines if resuming from a byte cursor.
       for (let i = 0; i < Math.min(startByteOffset, buffer.length); i += 1) {
         if (buffer[i] === 0x0a) lineNumber += 1;
       }
@@ -315,7 +406,7 @@ export function createJsonlObservePort(spec: JsonlObserverSpec): HarnessObserveP
                 adapterId: spec.adapterId,
                 kind: "jsonl",
                 locator: {
-                  path: filePath,
+                  path: canonicalPath,
                   byteOffset: offset,
                   byteLength,
                   line: lineNumber,
@@ -337,7 +428,7 @@ export function createJsonlObservePort(spec: JsonlObserverSpec): HarnessObserveP
               drift.record(event);
             } catch (error) {
               parseErrors.push({
-                source: filePath,
+                source: canonicalPath,
                 line: lineNumber,
                 offset,
                 message: error instanceof Error ? error.message : String(error),
@@ -363,60 +454,83 @@ export function createJsonlObservePort(spec: JsonlObserverSpec): HarnessObserveP
         return {
           ok: false,
           reason: "adapter_mismatch",
-          detail: `expected adapterId "${spec.adapterId}", received "${ref.adapterId}"`,
+          detail: "rawRef belongs to a different adapter",
         };
       }
-      const filePath = typeof ref.locator.path === "string" ? ref.locator.path : "";
-      const byteOffset = typeof ref.locator.byteOffset === "number" ? ref.locator.byteOffset : -1;
-      const byteLength = typeof ref.locator.byteLength === "number" ? ref.locator.byteLength : -1;
-      if (!filePath || byteOffset < 0 || byteLength <= 0) {
+      const rawPath = typeof ref.locator.path === "string" ? ref.locator.path : "";
+      const byteOffset = ref.locator.byteOffset;
+      const byteLength = ref.locator.byteLength;
+      if (
+        !rawPath
+        || typeof byteOffset !== "number"
+        || typeof byteLength !== "number"
+        || !Number.isSafeInteger(byteOffset)
+        || !Number.isSafeInteger(byteLength)
+        || byteOffset < 0
+        || byteLength <= 0
+        || byteLength > MAX_RAW_REF_BYTES
+      ) {
         return {
           ok: false,
           reason: "not_found",
-          detail: "invalid jsonl rawRef locator",
+          detail: "invalid jsonl rawRef locator or bounds",
         };
       }
 
-      let fileStat: { mtimeMs: number; size: number };
-      try {
-        fileStat = await stat(filePath);
-      } catch {
-        return { ok: false, reason: "not_found", detail: `file not found: ${filePath}` };
+      const authorized = await authorizePathForResolve(rawPath);
+      if (!authorized.ok) {
+        return authorized;
       }
 
-      const currentGeneration = generationForStat(fileStat);
-      if (ref.generation !== undefined && String(ref.generation) !== currentGeneration) {
+      let handle;
+      try {
+        handle = await open(authorized.canonicalPath, "r");
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
         return {
           ok: false,
-          reason: "stale",
-          detail: `file generation changed (${String(ref.generation)} -> ${currentGeneration})`,
-        };
-      }
-      if (byteOffset + byteLength > fileStat.size) {
-        return {
-          ok: false,
-          reason: "stale",
-          detail: `byte range [${byteOffset}, ${byteOffset + byteLength}) exceeds file size ${fileStat.size}`,
+          reason: code === "ENOENT" ? "not_found" : "forbidden",
+          detail: code === "ENOENT" ? "backing file not found" : "unable to open backing file",
         };
       }
 
-      const handle = await open(filePath, "r");
       try {
+        const fileStat = await handle.stat();
+        if (!fileStat.isFile()) {
+          return { ok: false, reason: "forbidden", detail: "rawRef target is not a regular file" };
+        }
+        const currentGeneration = generationForStat(fileStat);
+        if (ref.generation !== undefined && String(ref.generation) !== currentGeneration) {
+          return {
+            ok: false,
+            reason: "stale",
+            detail: "backing file generation changed",
+          };
+        }
+        if (byteOffset + byteLength > fileStat.size) {
+          return {
+            ok: false,
+            reason: "stale",
+            detail: "requested byte range exceeds current file size",
+          };
+        }
+
         const buf = Buffer.alloc(byteLength);
         const { bytesRead } = await handle.read(buf, 0, byteLength, byteOffset);
         if (bytesRead !== byteLength) {
           return {
             ok: false,
             reason: "stale",
-            detail: `short read (${bytesRead}/${byteLength} bytes)`,
+            detail: "short read on backing file",
           };
         }
         const actualSha256 = sha256Hex(buf);
         if (actualSha256 !== ref.sha256) {
+          // Security: never disclose the computed file digest on mismatch.
           return {
             ok: false,
             reason: "stale",
-            detail: `sha256 mismatch (${ref.sha256} != ${actualSha256})`,
+            detail: "record digest mismatch",
           };
         }
         const rawText = buf.toString("utf8");

@@ -23,6 +23,8 @@ const HARNESS_LITERAL_PATTERN =
 const MODEL_LITERAL_PATTERN =
   /^(?:claude-(?:opus|sonnet|haiku|3|4|5)[a-z0-9._-]*|gpt-(?:4|5|6|o)[a-z0-9._-]*|o[134](?:-mini|-pro|-preview)?|gemini-[a-z0-9._-]+|grok-[a-z0-9._-]+|kimi-[a-z0-9._-]+|deepseek-[a-z0-9._-]+)$/iu;
 
+const PROVIDER_PREFIX_PATTERN = /^[a-z0-9._-]+(?:\/[a-z0-9._-]+)*\/([^/\s]+)$/iu;
+
 export interface HarnessFenceHit {
   readonly file: string;
   readonly line: number;
@@ -78,6 +80,10 @@ export function classifyHarnessOrModelLiteral(text: string): "harness" | "model"
   if (!trimmed || trimmed.length > 80) return null;
   if (HARNESS_LITERAL_PATTERN.test(trimmed)) return "harness";
   if (MODEL_LITERAL_PATTERN.test(trimmed)) return "model";
+  const providerMatch = PROVIDER_PREFIX_PATTERN.exec(trimmed);
+  if (providerMatch?.[1] && MODEL_LITERAL_PATTERN.test(providerMatch[1])) {
+    return "model";
+  }
   return null;
 }
 

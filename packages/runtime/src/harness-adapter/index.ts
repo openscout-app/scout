@@ -36,11 +36,13 @@ export {
   AutoApproveForbiddenError,
   HarnessContractError,
   assertNoAutoApproveConfig,
+  isApprovalOptionKind,
   wrapHarnessAdapter,
   type WrapHarnessAdapterOptions,
 } from "./guard.js";
 
 export {
+  MAX_RAW_REF_BYTES,
   createJsonlObservePort,
   type JsonlObserverSpec,
 } from "./jsonl-observer.js";

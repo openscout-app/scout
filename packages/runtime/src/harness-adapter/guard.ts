@@ -29,6 +29,8 @@ const FORBIDDEN_PERMISSION_MODE_VALUES = new Set([
   "allow_all",
   "allow-all",
   "yolo",
+  "dontask",
+  "never",
 ]);
 
 const FORBIDDEN_BOOLEAN_KEYS = new Set([
@@ -38,6 +40,48 @@ const FORBIDDEN_BOOLEAN_KEYS = new Set([
   "bypass_permissions",
   "skipPermissions",
   "skip_permissions",
+]);
+
+const FORBIDDEN_ARG_FLAGS = new Set([
+  "--auto-approve",
+  "--auto_approve",
+  "--autoapprove",
+  "--dangerously-skip-permissions",
+  "--bypass-permissions",
+  "--bypass_permissions",
+  "--skip-permissions",
+  "--skip_permissions",
+  "--allow-all",
+  "--allow_all",
+  "--approve-all",
+  "--approve_all",
+  "--full-auto",
+  "--yolo",
+]);
+
+const MODE_FLAG_NAMES = new Set([
+  "--permission-mode",
+  "--permission_mode",
+  "--approval-mode",
+  "--approval_mode",
+  "--ask-for-approval",
+]);
+
+const APPROVAL_NATIVE_KINDS = new Set([
+  "allow",
+  "allow_once",
+  "allow-once",
+  "allow_always",
+  "allow-always",
+  "allow_scope",
+  "allow-scope",
+  "approve",
+  "approve_once",
+  "approve-once",
+  "approve_always",
+  "approve-always",
+  "once",
+  "always",
 ]);
 
 export class AutoApproveForbiddenError extends Error {
@@ -62,25 +106,72 @@ export class HarnessContractError extends Error {
   }
 }
 
+export function isApprovalOptionKind(kind: unknown): boolean {
+  if (typeof kind !== "string") return false;
+  return APPROVAL_NATIVE_KINDS.has(kind.trim().toLowerCase());
+}
+
+function inspectArgsArray(args: readonly unknown[], adapterId: string, path: string): void {
+  for (let i = 0; i < args.length; i += 1) {
+    const item = args[i];
+    if (typeof item !== "string") continue;
+    const trimmed = item.trim();
+    const lowered = trimmed.toLowerCase();
+    if (FORBIDDEN_ARG_FLAGS.has(lowered)) {
+      throw new AutoApproveForbiddenError(
+        adapterId,
+        `${path}[${i}]=${JSON.stringify(trimmed)} enables auto-approval and is forbidden`,
+      );
+    }
+    const eqIndex = lowered.indexOf("=");
+    if (eqIndex !== -1) {
+      const flag = lowered.slice(0, eqIndex);
+      const val = lowered.slice(eqIndex + 1).trim();
+      if (MODE_FLAG_NAMES.has(flag) && FORBIDDEN_PERMISSION_MODE_VALUES.has(val)) {
+        throw new AutoApproveForbiddenError(
+          adapterId,
+          `${path}[${i}]=${JSON.stringify(trimmed)} enables auto-approval and is forbidden`,
+        );
+      }
+    } else if (MODE_FLAG_NAMES.has(lowered)) {
+      const next = args[i + 1];
+      if (typeof next === "string" && FORBIDDEN_PERMISSION_MODE_VALUES.has(next.trim().toLowerCase())) {
+        throw new AutoApproveForbiddenError(
+          adapterId,
+          `${path}[${i}..${i + 1}] sets forbidden auto-approve mode ${JSON.stringify(next)}`,
+        );
+      }
+    }
+  }
+}
+
 /**
  * Recursively inspect a manifest, adapter config, or port object for any
- * setting that enables adapter-level auto-approval.
+ * setting or CLI argument flag that enables adapter-level auto-approval.
+ * Uses a WeakSet for cycle detection rather than an arbitrary depth cutoff.
  */
 export function assertNoAutoApproveConfig(
   value: unknown,
   adapterId: string,
   path: string = "config",
-  depth: number = 0,
+  seen: WeakSet<object> = new WeakSet<object>(),
 ): void {
-  if (depth > 8 || value === null || value === undefined || typeof value !== "object") {
+  if (value === null || value === undefined || typeof value !== "object") {
     return;
   }
+  if (seen.has(value)) {
+    return;
+  }
+  seen.add(value);
+
   if (Array.isArray(value)) {
+    inspectArgsArray(value, adapterId, path);
     for (let i = 0; i < value.length; i += 1) {
-      assertNoAutoApproveConfig(value[i], adapterId, `${path}[${i}]`, depth + 1);
+      assertNoAutoApproveConfig(value[i], adapterId, `${path}[${i}]`, seen);
     }
     return;
   }
+
   for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
     const nextPath = `${path}.${key}`;
     if (FORBIDDEN_BOOLEAN_KEYS.has(key) && entry === true) {
@@ -97,7 +188,7 @@ export function assertNoAutoApproveConfig(
       );
     }
     if (entry && typeof entry === "object") {
-      assertNoAutoApproveConfig(entry, adapterId, nextPath, depth + 1);
+      assertNoAutoApproveConfig(entry, adapterId, nextPath, seen);
     }
   }
 }
@@ -144,6 +235,68 @@ function normalizeDecision(
   return decision;
 }
 
+function extractSelectedOptionId(outcome: NativeDecisionOutcome): string | undefined {
+  if (outcome.payload && typeof outcome.payload === "object" && !Array.isArray(outcome.payload)) {
+    const outer = outcome.payload as Record<string, unknown>;
+    const inner =
+      outer.outcome && typeof outer.outcome === "object" && !Array.isArray(outer.outcome)
+        ? (outer.outcome as Record<string, unknown>)
+        : outer;
+    if (inner.outcome === "selected" && typeof inner.optionId === "string") {
+      return inner.optionId;
+    }
+    if (typeof inner.optionId === "string" && inner.outcome !== "cancelled") {
+      return inner.optionId;
+    }
+  }
+  return undefined;
+}
+
+function assertOutcomeHonorsDecision(
+  adapterId: string,
+  request: CoreDecisionRequest,
+  expectedDecision: CoreDecision,
+  outcome: NativeDecisionOutcome,
+): void {
+  if (!outcome || typeof outcome !== "object") {
+    throw new HarnessContractError(adapterId, "decide.applyDecision returned a non-object outcome");
+  }
+  if (outcome.decision !== expectedDecision) {
+    if (expectedDecision === "deny") {
+      throw new AutoApproveForbiddenError(
+        adapterId,
+        `decide.applyDecision escalated "deny" to ${JSON.stringify(outcome.decision)}`,
+      );
+    }
+    throw new HarnessContractError(
+      adapterId,
+      `decide.applyDecision returned contradictory decision ${JSON.stringify(outcome.decision)} for expected ${JSON.stringify(expectedDecision)}`,
+    );
+  }
+
+  // On a "deny", verify the outbound native action/payload NEVER selects an approval option.
+  if (expectedDecision === "deny" && request.raw && typeof request.raw === "object" && !Array.isArray(request.raw)) {
+    const rawOptions = (request.raw as Record<string, unknown>).options;
+    if (Array.isArray(rawOptions)) {
+      const selectedOptionId = extractSelectedOptionId(outcome);
+      const candidates = [selectedOptionId, outcome.nativeAction].filter(
+        (v): v is string => typeof v === "string" && v.length > 0,
+      );
+      for (const opt of rawOptions) {
+        if (!opt || typeof opt !== "object" || Array.isArray(opt)) continue;
+        const rec = opt as Record<string, unknown>;
+        const optId = typeof rec.optionId === "string" ? rec.optionId : "";
+        if (optId && isApprovalOptionKind(rec.kind) && candidates.includes(optId)) {
+          throw new AutoApproveForbiddenError(
+            adapterId,
+            `deny decision selected native approval option "${optId}" (kind=${JSON.stringify(rec.kind)})`,
+          );
+        }
+      }
+    }
+  }
+}
+
 export interface WrapHarnessAdapterOptions {
   readonly defaultResponder?: DecisionResponder;
   readonly driftMeter?: DriftMeter;
@@ -151,9 +304,9 @@ export interface WrapHarnessAdapterOptions {
 
 /**
  * Wrap any HarnessAdapter with Scout's mandatory boundary invariants:
- * - Enforces no-auto-approve on config, port metadata, and live decision callbacks
+ * - Enforces no-auto-approve on config, CLI args, port metadata, live callbacks, and applyDecision outcomes
  * - Bounds observed event summaries to <= 512 UTF-8 bytes
- * - Validates rawRef adapterId and SHA-256 format, and enforces stale checks on resolve
+ * - Validates rawRef adapterId and SHA-256 format, enforces stale checks without leaking digests
  * - Feeds every observed event into a live DriftMeter (`kind: "other"` by nativeType)
  */
 export function wrapHarnessAdapter(
@@ -174,7 +327,7 @@ export function wrapHarnessAdapter(
       return {
         ok: false,
         reason: "adapter_mismatch",
-        detail: `rawRef belongs to "${ref?.adapterId ?? "<missing>"}", not "${adapter.id}"`,
+        detail: "rawRef belongs to a different adapter",
       };
     }
     const resolver = adapter.resolveRawRef?.bind(adapter) ?? adapter.observe?.resolveRawRef?.bind(adapter.observe);
@@ -188,10 +341,11 @@ export function wrapHarnessAdapter(
     const result = await resolver(ref);
     if (result.ok) {
       if (result.sha256 !== ref.sha256) {
+        // Never leak the resolved sha256 digest in error diagnostics.
         return {
           ok: false,
           reason: "stale",
-          detail: `sha256 mismatch: expected ${ref.sha256}, resolved ${result.sha256}`,
+          detail: "rawRef digest mismatch",
         };
       }
       if (
@@ -202,7 +356,7 @@ export function wrapHarnessAdapter(
         return {
           ok: false,
           reason: "stale",
-          detail: `generation mismatch: expected ${String(ref.generation)}, resolved ${String(result.generation)}`,
+          detail: "rawRef generation mismatch",
         };
       }
     }
@@ -260,7 +414,9 @@ export function wrapHarnessAdapter(
           decision: CoreDecision,
         ): Promise<NativeDecisionOutcome> {
           const safeDecision = normalizeDecision(decision, request.allowedDecisions);
-          return await adapter.decide!.applyDecision(request, safeDecision);
+          const outcome = await adapter.decide!.applyDecision(request, safeDecision);
+          assertOutcomeHonorsDecision(adapter.id, request, safeDecision, outcome);
+          return outcome;
         },
         ...(adapter.decide.onDecisionRequest
           ? {

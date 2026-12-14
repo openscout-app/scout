@@ -3,10 +3,15 @@ import {
   type ChildProcessByStdio,
   type ChildProcessWithoutNullStreams,
 } from "node:child_process";
-import type { Readable } from "node:stream";
 import { readFile } from "node:fs/promises";
+import type { Readable } from "node:stream";
+import { StringDecoder } from "node:string_decoder";
 import { z } from "zod";
-import { assertNoAutoApproveConfig, AutoApproveForbiddenError } from "./guard.js";
+import {
+  assertNoAutoApproveConfig,
+  AutoApproveForbiddenError,
+  isApprovalOptionKind,
+} from "./guard.js";
 import { createJsonlObservePort } from "./jsonl-observer.js";
 import type {
   CoreDecision,
@@ -29,6 +34,21 @@ import type {
 } from "./types.js";
 
 const HARNESS_ID_REGEX = /^[a-z0-9][a-z0-9._-]{0,63}$/u;
+const MAX_PROBE_OUTPUT_BYTES = 1024 * 1024;
+const MAX_ACP_LINE_BYTES = 4 * 1024 * 1024;
+const MAX_STDERR_RING_BYTES = 16 * 1024;
+const DEFAULT_STOP_GRACE_MS = 500;
+
+const REJECTION_NATIVE_KINDS = new Set([
+  "reject_once",
+  "reject-once",
+  "reject_always",
+  "reject-always",
+  "reject",
+  "deny",
+  "cancel",
+  "cancelled",
+]);
 
 const ObservedEventKindSchema = z.enum([
   "user",
@@ -61,6 +81,7 @@ const ModelDescriptorSchema = z.object({
 
 const ObserveManifestSchema = z.object({
   format: z.enum(["jsonl"]).default("jsonl"),
+  allowedRoots: z.array(z.string().min(1)).optional(),
   extensions: z.array(z.string().min(1)).optional(),
   typeFields: z.array(z.string().min(1)).optional(),
   timestampFields: z.array(z.string().min(1)).optional(),
@@ -70,20 +91,29 @@ const ObserveManifestSchema = z.object({
   kindMap: z.record(z.string(), ObservedEventKindSchema).optional(),
 });
 
-const DecideManifestSchema = z.object({
-  allowOnceOptionId: z.string().min(1).default("allow-once"),
-  allowScopeOptionId: z.string().min(1).default("allow-always"),
-  denyOptionId: z.string().min(1).default("reject-once"),
-  allowOnceLabel: z.string().min(1).default("Allow once"),
-  allowScopeLabel: z.string().min(1).default("Allow scope"),
-  denyLabel: z.string().min(1).default("Deny"),
-});
+const DecideManifestSchema = z
+  .object({
+    allowOnceOptionId: z.string().min(1).default("allow-once"),
+    allowScopeOptionId: z.string().min(1).default("allow-always"),
+    denyOptionId: z.string().min(1).default("reject-once"),
+    allowOnceLabel: z.string().min(1).default("Allow once"),
+    allowScopeLabel: z.string().min(1).default("Allow scope"),
+    denyLabel: z.string().min(1).default("Deny"),
+  })
+  .superRefine((val, ctx) => {
+    if (val.denyOptionId === val.allowOnceOptionId || val.denyOptionId === val.allowScopeOptionId) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: "decide.denyOptionId must not collide with allowOnceOptionId or allowScopeOptionId",
+      });
+    }
+  });
 
 /**
  * Validated JSON manifest schema for `~/.openscout/harnesses/<id>.json`.
  *
- * Notice that `permissionMode` strictly forbids `"auto_approve"` — every
- * config-driven adapter routes approvals through a core DecisionResponder.
+ * `permissionMode` is canonicalized (trimmed + lowercased) and strictly limited
+ * to `"interactive"` or `"safe_reject"` — no adapter may auto-approve.
  */
 export const AcpHarnessManifestSchema = z.object({
   schemaVersion: z.literal(1).default(1),
@@ -93,15 +123,15 @@ export const AcpHarnessManifestSchema = z.object({
   binary: z.string().min(1).optional(),
   args: z.array(z.string()).default([]),
   env: z.record(z.string(), z.string()).optional(),
-  permissionMode: z.string().default("interactive").superRefine((value, ctx) => {
-    const normalized = value.trim().toLowerCase();
-    if (normalized !== "interactive" && normalized !== "safe_reject") {
-      ctx.addIssue({
-        code: z.ZodIssueCode.custom,
-        message: `permissionMode "${value}" is forbidden; only "interactive" or "safe_reject" is permitted (no adapter may auto-approve)`,
-      });
-    }
-  }),
+  permissionMode: z
+    .string()
+    .default("interactive")
+    .transform((value) => value.trim().toLowerCase())
+    .pipe(
+      z.enum(["interactive", "safe_reject"], {
+        error: 'permissionMode must be "interactive" or "safe_reject" (no adapter may auto-approve)',
+      }),
+    ),
   capabilities: z.array(z.string().min(1)).optional(),
   versionProbe: ProbeSpecSchema.optional(),
   modelProbe: ModelProbeSpecSchema.optional(),
@@ -118,9 +148,11 @@ export function parseAcpHarnessManifest(raw: unknown): AcpHarnessManifest {
     raw && typeof raw === "object" && typeof (raw as Record<string, unknown>).id === "string"
       ? ((raw as Record<string, unknown>).id as string)
       : "<manifest>";
-  // Reject any forbidden auto-approve flags up front with a dedicated error type.
+  // Reject any forbidden auto-approve flags, modes, or CLI arguments up front.
   assertNoAutoApproveConfig(raw, tentativeId, "manifest");
-  return AcpHarnessManifestSchema.parse(raw);
+  const parsed = AcpHarnessManifestSchema.parse(raw);
+  assertNoAutoApproveConfig(parsed, parsed.id, "manifest");
+  return parsed;
 }
 
 export async function loadAcpHarnessManifestFile(filePath: string): Promise<AcpHarnessManifest> {
@@ -145,12 +177,18 @@ async function runAsyncProbe(
   return await new Promise<ProbeExecutionResult>((resolve) => {
     let stdout = "";
     let stderr = "";
+    let stdoutBytes = 0;
+    let stderrBytes = 0;
     let settled = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
 
     const finish = (result: ProbeExecutionResult) => {
       if (settled) return;
       settled = true;
-      clearTimeout(timer);
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
       resolve(result);
     };
 
@@ -170,7 +208,7 @@ async function runAsyncProbe(
       return;
     }
 
-    const timer = setTimeout(() => {
+    timer = setTimeout(() => {
       try {
         child.kill("SIGKILL");
       } catch {
@@ -181,14 +219,37 @@ async function runAsyncProbe(
     timer.unref?.();
 
     child.stdout.on("data", (chunk: Buffer) => {
+      stdoutBytes += chunk.length;
+      if (stdoutBytes > MAX_PROBE_OUTPUT_BYTES) {
+        try {
+          child.kill("SIGKILL");
+        } catch {
+          // ignore
+        }
+        finish({ ok: false, stdout, stderr: "probe stdout exceeded size limit", exitCode: null });
+        return;
+      }
       stdout += chunk.toString("utf8");
     });
+
     child.stderr.on("data", (chunk: Buffer) => {
+      stderrBytes += chunk.length;
+      if (stderrBytes > MAX_PROBE_OUTPUT_BYTES) {
+        try {
+          child.kill("SIGKILL");
+        } catch {
+          // ignore
+        }
+        finish({ ok: false, stdout, stderr: "probe stderr exceeded size limit", exitCode: null });
+        return;
+      }
       stderr += chunk.toString("utf8");
     });
+
     child.on("error", (error) => {
       finish({ ok: false, stdout, stderr: error.message, exitCode: null });
     });
+
     child.on("close", (code) => {
       finish({ ok: code === 0, stdout, stderr, exitCode: code });
     });
@@ -244,11 +305,16 @@ interface ActiveAcpSession {
   readonly cwd: string;
   model?: string;
   readonly child: ChildProcessWithoutNullStreams;
+  readonly decoder: StringDecoder;
+  readonly exitPromise: Promise<void>;
+  exited: boolean;
   nextRpcId: number;
   readonly pending: Map<number, { resolve: (v: unknown) => void; reject: (e: Error) => void; timer: ReturnType<typeof setTimeout> }>;
   buffer: string;
-  textChunks: string[];
+  stderrTail: string;
+  activeTurn: { chunks: string[] } | null;
   closed: boolean;
+  cleanupPromise: Promise<void> | null;
 }
 
 function defaultCapabilitiesForManifest(manifest: AcpHarnessManifest): HarnessCapability[] {
@@ -280,30 +346,103 @@ function asRecord(value: unknown): Record<string, unknown> {
     : {};
 }
 
-function extractAcpOptionId(
-  options: unknown,
+function isRejectionOptionKind(kind: unknown): boolean {
+  if (typeof kind !== "string") return false;
+  return REJECTION_NATIVE_KINDS.has(kind.trim().toLowerCase());
+}
+
+/**
+ * Resolve a CoreDecision into a safe ACP native option payload.
+ *
+ * Security invariant (B1): a `"deny"` decision can NEVER select an option
+ * whose native `kind` is an approval. If no explicit safe rejection option
+ * exists in `options`, or if `fallback.deny` collides with any approval option,
+ * we emit ACP's canonical `{ outcome: { outcome: "cancelled" } }` instead.
+ */
+function resolveNativeDecisionPayload(
+  rawOptions: unknown,
   decision: CoreDecision,
   fallback: { allowOnce: string; allowScope: string; deny: string },
-): string {
-  if (Array.isArray(options)) {
-    const wantedKinds =
-      decision === "allow_once"
-        ? ["allow_once", "allow-once", "once"]
-        : decision === "allow_scope"
-          ? ["allow_always", "allow-always", "allow_scope", "always"]
-          : ["reject_once", "reject-once", "deny", "reject_always"];
-    for (const opt of options) {
-      const rec = asRecord(opt);
-      const kind = typeof rec.kind === "string" ? rec.kind.toLowerCase() : "";
-      const id = typeof rec.optionId === "string" ? rec.optionId : "";
-      if (id && (wantedKinds.includes(kind) || wantedKinds.includes(id.toLowerCase()))) {
-        return id;
-      }
+): { nativeAction: string; payload: { outcome: { outcome: "selected"; optionId: string } | { outcome: "cancelled" } } } {
+  const options = Array.isArray(rawOptions)
+    ? rawOptions.map((item) => asRecord(item)).filter((rec) => typeof rec.optionId === "string" && rec.optionId.length > 0)
+    : [];
+
+  if (decision === "deny") {
+    const approvalIds = new Set(
+      options.filter((opt) => isApprovalOptionKind(opt.kind)).map((opt) => opt.optionId as string),
+    );
+    const safeRejectOptions = options.filter(
+      (opt) => isRejectionOptionKind(opt.kind) && !isApprovalOptionKind(opt.kind),
+    );
+    const preferredReject =
+      safeRejectOptions.find((opt) => {
+        const k = String(opt.kind).toLowerCase();
+        return k === "reject_once" || k === "reject-once" || k === "deny";
+      }) ?? safeRejectOptions[0];
+
+    if (preferredReject) {
+      const optionId = preferredReject.optionId as string;
+      return {
+        nativeAction: optionId,
+        payload: { outcome: { outcome: "selected", optionId } },
+      };
     }
+
+    // When the harness advertised options, never blindly select a fallback ID
+    // unless it is explicitly declared as non-approval and matches a listed option,
+    // and never select ANY option ID that appears in approvalIds.
+    if (options.length > 0) {
+      if (approvalIds.has(fallback.deny)) {
+        return {
+          nativeAction: "cancelled",
+          payload: { outcome: { outcome: "cancelled" } },
+        };
+      }
+      // No rejection option was advertised at all -> cancel safely.
+      return {
+        nativeAction: "cancelled",
+        payload: { outcome: { outcome: "cancelled" } },
+      };
+    }
+
+    if (isApprovalOptionKind(fallback.deny)) {
+      return {
+        nativeAction: "cancelled",
+        payload: { outcome: { outcome: "cancelled" } },
+      };
+    }
+
+    return {
+      nativeAction: fallback.deny,
+      payload: { outcome: { outcome: "selected", optionId: fallback.deny } },
+    };
   }
-  if (decision === "allow_once") return fallback.allowOnce;
-  if (decision === "allow_scope") return fallback.allowScope;
-  return fallback.deny;
+
+  const wantedKinds =
+    decision === "allow_once"
+      ? ["allow_once", "allow-once", "once"]
+      : ["allow_always", "allow-always", "allow_scope", "allow-scope", "always"];
+
+  const matched = options.find((opt) => {
+    const kind = typeof opt.kind === "string" ? opt.kind.trim().toLowerCase() : "";
+    const id = (opt.optionId as string).trim().toLowerCase();
+    return !isRejectionOptionKind(kind) && (wantedKinds.includes(kind) || wantedKinds.includes(id));
+  });
+
+  if (matched) {
+    const optionId = matched.optionId as string;
+    return {
+      nativeAction: optionId,
+      payload: { outcome: { outcome: "selected", optionId } },
+    };
+  }
+
+  const fallbackId = decision === "allow_once" ? fallback.allowOnce : fallback.allowScope;
+  return {
+    nativeAction: fallbackId,
+    payload: { outcome: { outcome: "selected", optionId: fallbackId } },
+  };
 }
 
 function extractTextFromPromptResult(result: unknown, streamedChunks: string[]): string {
@@ -324,18 +463,20 @@ function extractTextFromPromptResult(result: unknown, streamedChunks: string[]):
  */
 export function createConfigDrivenAcpAdapter(rawManifest: unknown): HarnessAdapter {
   const manifest = parseAcpHarnessManifest(rawManifest);
-  if (manifest.permissionMode.trim().toLowerCase() === "auto_approve") {
-    throw new AutoApproveForbiddenError(manifest.id, 'permissionMode="auto_approve" is forbidden');
+  if (manifest.permissionMode !== "interactive" && manifest.permissionMode !== "safe_reject") {
+    throw new AutoApproveForbiddenError(manifest.id, `permissionMode="${String(manifest.permissionMode)}" is forbidden`);
   }
 
   const decideSpec = manifest.decide ?? DecideManifestSchema.parse({});
   const decisionResponders = new Set<DecisionResponder>();
   const sessions = new Map<string, ActiveAcpSession>();
+  const startingSessions = new Set<string>();
   let localSessionCounter = 0;
 
   const observePort = manifest.observe
     ? createJsonlObservePort({
         adapterId: manifest.id,
+        allowedRoots: manifest.observe.allowedRoots,
         extensions: manifest.observe.extensions,
         typeFields: manifest.observe.typeFields,
         timestampFields: manifest.observe.timestampFields,
@@ -402,7 +543,7 @@ export function createConfigDrivenAcpAdapter(rawManifest: unknown): HarnessAdapt
       decision: CoreDecision,
     ): NativeDecisionOutcome {
       const nativeOptions = asRecord(request.raw).options;
-      const optionId = extractAcpOptionId(nativeOptions, decision, {
+      const resolved = resolveNativeDecisionPayload(nativeOptions, decision, {
         allowOnce: decideSpec.allowOnceOptionId,
         allowScope: decideSpec.allowScopeOptionId,
         deny: decideSpec.denyOptionId,
@@ -410,13 +551,8 @@ export function createConfigDrivenAcpAdapter(rawManifest: unknown): HarnessAdapt
       return {
         requestId: request.requestId,
         decision,
-        nativeAction: optionId,
-        payload: {
-          outcome: {
-            outcome: "selected",
-            optionId,
-          },
-        },
+        nativeAction: resolved.nativeAction,
+        payload: resolved.payload,
       };
     },
 
@@ -428,8 +564,81 @@ export function createConfigDrivenAcpAdapter(rawManifest: unknown): HarnessAdapt
     },
   };
 
+  function rejectPendingRpcs(session: ActiveAcpSession, reason: Error): void {
+    for (const pending of session.pending.values()) {
+      clearTimeout(pending.timer);
+      pending.reject(reason);
+    }
+    session.pending.clear();
+  }
+
+  function cleanupSession(
+    session: ActiveAcpSession,
+    opts: { waitForExit: boolean; graceMs?: number; reason?: string } = { waitForExit: true },
+  ): Promise<void> {
+    if (session.cleanupPromise) {
+      return session.cleanupPromise;
+    }
+    session.closed = true;
+    session.activeTurn = null;
+    if (sessions.get(session.sessionId) === session) {
+      sessions.delete(session.sessionId);
+    }
+    rejectPendingRpcs(
+      session,
+      new Error(opts.reason ?? `ACP session "${session.sessionId}" closed`),
+    );
+
+    const run = async (): Promise<void> => {
+      try {
+        session.decoder.end();
+      } catch {
+        // ignore decoder flush errors
+      }
+      if (!session.exited) {
+        try {
+          if (!session.child.stdin.destroyed) {
+            session.child.stdin.end();
+          }
+        } catch {
+          // ignore stdin close errors
+        }
+        try {
+          session.child.kill("SIGTERM");
+        } catch {
+          // ignore kill errors
+        }
+      }
+      if (opts.waitForExit && !session.exited) {
+        const graceMs = opts.graceMs ?? DEFAULT_STOP_GRACE_MS;
+        let killTimer: ReturnType<typeof setTimeout> | null = null;
+        const escalated = new Promise<void>((resolve) => {
+          killTimer = setTimeout(() => {
+            if (!session.exited) {
+              try {
+                session.child.kill("SIGKILL");
+              } catch {
+                // ignore
+              }
+            }
+            resolve();
+          }, graceMs);
+          killTimer.unref?.();
+        });
+        await Promise.race([session.exitPromise, escalated]);
+        if (killTimer) clearTimeout(killTimer);
+        if (!session.exited) {
+          await session.exitPromise;
+        }
+      }
+    };
+
+    session.cleanupPromise = run();
+    return session.cleanupPromise;
+  }
+
   function sendJsonRpc(session: ActiveAcpSession, payload: Record<string, unknown>): void {
-    if (session.closed || !session.child.stdin.writable) {
+    if (session.closed || session.exited || session.child.stdin.destroyed || !session.child.stdin.writable) {
       throw new Error(`ACP session "${session.sessionId}" stdin is closed`);
     }
     session.child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", ...payload })}\n`);
@@ -462,10 +671,11 @@ export function createConfigDrivenAcpAdapter(rawManifest: unknown): HarnessAdapt
 
   async function handleIncomingRequest(session: ActiveAcpSession, msg: JsonRpcMessage): Promise<void> {
     if (msg.method === "session/request_permission") {
+      const params = asRecord(msg.params);
       const nativePrompt = {
-        ...(msg.params ?? {}),
+        ...params,
         id: msg.id,
-        sessionId: (msg.params?.sessionId as string | undefined) ?? session.nativeSessionId,
+        sessionId: (typeof params.sessionId === "string" && params.sessionId) || session.nativeSessionId,
       };
       const request = decidePort.translatePrompt(nativePrompt);
       // Invariant: NEVER auto-approve. In safe_reject mode or when no responder
@@ -489,37 +699,52 @@ export function createConfigDrivenAcpAdapter(rawManifest: unknown): HarnessAdapt
       }
       const outcome = await decidePort.applyDecision(request, chosen);
       if (msg.id !== undefined && !session.closed) {
-        sendJsonRpc(session, { id: msg.id, result: outcome.payload });
+        try {
+          sendJsonRpc(session, { id: msg.id, result: outcome.payload });
+        } catch {
+          // session may have closed while awaiting responder
+        }
       }
       return;
     }
 
     if (msg.id !== undefined && !session.closed) {
-      sendJsonRpc(session, {
-        id: msg.id,
-        error: { code: -32601, message: `Unsupported client RPC method: ${msg.method ?? "<unknown>"}` },
-      });
+      try {
+        sendJsonRpc(session, {
+          id: msg.id,
+          error: { code: -32601, message: `Unsupported client RPC method: ${msg.method ?? "<unknown>"}` },
+        });
+      } catch {
+        // ignore if closed
+      }
     }
   }
 
   function handleIncomingLine(session: ActiveAcpSession, line: string): void {
     const trimmed = line.trim();
     if (!trimmed) return;
-    let msg: JsonRpcMessage;
+    let parsed: unknown;
     try {
-      msg = JSON.parse(trimmed) as JsonRpcMessage;
+      parsed = JSON.parse(trimmed);
     } catch {
       return;
     }
+    // Guard against JSON primitives, arrays, and null frames (B5).
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return;
+    }
+    const msg = parsed as JsonRpcMessage;
 
-    // Response to an outgoing RPC call.
+    // Response to an outgoing RPC call (strict numeric ID match — no string coercion).
     if (msg.id !== undefined && msg.method === undefined) {
-      const numericId = typeof msg.id === "number" ? msg.id : Number(msg.id);
-      const pending = session.pending.get(numericId);
+      if (typeof msg.id !== "number" || !Number.isSafeInteger(msg.id)) {
+        return;
+      }
+      const pending = session.pending.get(msg.id);
       if (pending) {
         clearTimeout(pending.timer);
-        session.pending.delete(numericId);
-        if (msg.error) {
+        session.pending.delete(msg.id);
+        if (msg.error && typeof msg.error === "object") {
           pending.reject(new Error(msg.error.message ?? `ACP RPC error (${msg.error.code ?? -1})`));
         } else {
           pending.resolve(msg.result);
@@ -529,18 +754,27 @@ export function createConfigDrivenAcpAdapter(rawManifest: unknown): HarnessAdapt
     }
 
     // Server -> client request (e.g. session/request_permission).
-    if (msg.method && msg.id !== undefined) {
+    if (typeof msg.method === "string" && msg.id !== undefined) {
       void handleIncomingRequest(session, msg);
       return;
     }
 
-    // Server -> client notification (streamed text chunks).
+    // Server -> client notification (streamed text chunks scoped to this session & active turn).
     if (msg.method === "session/update") {
-      const update = asRecord(msg.params?.update);
-      if (update.sessionUpdate === "agent_message_chunk") {
+      const params = asRecord(msg.params);
+      if (
+        typeof params.sessionId === "string"
+        && params.sessionId.length > 0
+        && session.nativeSessionId.length > 0
+        && params.sessionId !== session.nativeSessionId
+      ) {
+        return;
+      }
+      const update = asRecord(params.update);
+      if (update.sessionUpdate === "agent_message_chunk" && session.activeTurn) {
         const content = asRecord(update.content);
         if (typeof content.text === "string") {
-          session.textChunks.push(content.text);
+          session.activeTurn.chunks.push(content.text);
         }
       }
     }
@@ -556,81 +790,157 @@ export function createConfigDrivenAcpAdapter(rawManifest: unknown): HarnessAdapt
     if (!manifest.binary) {
       throw new Error(`Harness "${manifest.id}" manifest has no binary configured for ACP drive`);
     }
-    const child = spawn(manifest.binary, [...manifest.args], {
-      cwd,
-      stdio: ["pipe", "pipe", "pipe"],
-      env: {
-        ...process.env,
-        ...(manifest.env ?? {}),
-        ...(extraEnv ?? {}),
-      },
-    }) as ChildProcessWithoutNullStreams;
-
-    const session: ActiveAcpSession = {
-      sessionId,
-      nativeSessionId: resumeNativeSessionId ?? "",
-      cwd,
-      model,
-      child,
-      nextRpcId: 1,
-      pending: new Map(),
-      buffer: "",
-      textChunks: [],
-      closed: false,
-    };
-
-    child.stdout.on("data", (chunk: Buffer) => {
-      session.buffer += chunk.toString("utf8");
-      let idx = session.buffer.indexOf("\n");
-      while (idx !== -1) {
-        const line = session.buffer.slice(0, idx);
-        session.buffer = session.buffer.slice(idx + 1);
-        handleIncomingLine(session, line);
-        idx = session.buffer.indexOf("\n");
-      }
-    });
-
-    child.on("close", () => {
-      session.closed = true;
-      for (const pending of session.pending.values()) {
-        clearTimeout(pending.timer);
-        pending.reject(new Error(`ACP process for "${manifest.id}" exited unexpectedly`));
-      }
-      session.pending.clear();
-    });
-
-    await callRpc(session, "initialize", {
-      protocolVersion: 1,
-      clientCapabilities: { fs: { readTextFile: false, writeTextFile: false } },
-      clientInfo: { name: "openscout", version: "1.0.0" },
-    });
-
-    if (resumeNativeSessionId) {
-      const loaded = asRecord(
-        await callRpc(session, "session/load", {
-          sessionId: resumeNativeSessionId,
-          cwd,
-          mcpServers: [],
-        }),
-      );
-      session.nativeSessionId =
-        (typeof loaded.sessionId === "string" && loaded.sessionId)
-        || resumeNativeSessionId;
-    } else {
-      const created = asRecord(
-        await callRpc(session, "session/new", {
-          cwd,
-          mcpServers: [],
-          ...(model ? { model } : {}),
-        }),
-      );
-      session.nativeSessionId =
-        (typeof created.sessionId === "string" && created.sessionId)
-        || sessionId;
+    if (sessions.has(sessionId) || startingSessions.has(sessionId)) {
+      throw new Error(`ACP session "${sessionId}" is already active for harness "${manifest.id}"`);
     }
+    startingSessions.add(sessionId);
 
-    sessions.set(sessionId, session);
-    return session;
+    let session: ActiveAcpSession | null = null;
+    try {
+      const child = spawn(manifest.binary, [...manifest.args], {
+        cwd,
+        stdio: ["pipe", "pipe", "pipe"],
+        env: {
+          ...process.env,
+          ...(manifest.env ?? {}),
+          ...(extraEnv ?? {}),
+        },
+      }) as ChildProcessWithoutNullStreams;
+
+      let resolveExit!: () => void;
+      const exitPromise = new Promise<void>((resolve) => {
+        resolveExit = resolve;
+      });
+
+      const createdSession: ActiveAcpSession = {
+        sessionId,
+        nativeSessionId: resumeNativeSessionId ?? "",
+        cwd,
+        model,
+        child,
+        decoder: new StringDecoder("utf8"),
+        exitPromise,
+        exited: false,
+        nextRpcId: 1,
+        pending: new Map(),
+        buffer: "",
+        stderrTail: "",
+        activeTurn: null,
+        closed: false,
+        cleanupPromise: null,
+      };
+      session = createdSession;
+
+      // Swallow EPIPE/broken-pipe errors on stdin during shutdown/unexpected exit.
+      child.stdin.on("error", () => undefined);
+
+      // Drain stderr into a bounded ring buffer so noisy harnesses cannot stall on full pipes.
+      child.stderr.on("data", (chunk: Buffer) => {
+        const next = createdSession.stderrTail + chunk.toString("utf8");
+        createdSession.stderrTail =
+          next.length > MAX_STDERR_RING_BYTES ? next.slice(next.length - MAX_STDERR_RING_BYTES) : next;
+      });
+
+      child.stdout.on("data", (chunk: Buffer) => {
+        if (createdSession.closed) return;
+        createdSession.buffer += createdSession.decoder.write(chunk);
+        let idx = createdSession.buffer.indexOf("\n");
+        while (idx !== -1) {
+          const line = createdSession.buffer.slice(0, idx);
+          createdSession.buffer = createdSession.buffer.slice(idx + 1);
+          if (Buffer.byteLength(line, "utf8") > MAX_ACP_LINE_BYTES) {
+            void cleanupSession(createdSession, {
+              waitForExit: false,
+              reason: `ACP frame exceeded ${MAX_ACP_LINE_BYTES} byte limit`,
+            });
+            return;
+          }
+          handleIncomingLine(createdSession, line);
+          idx = createdSession.buffer.indexOf("\n");
+        }
+        if (Buffer.byteLength(createdSession.buffer, "utf8") > MAX_ACP_LINE_BYTES) {
+          void cleanupSession(createdSession, {
+            waitForExit: false,
+            reason: `ACP line buffer exceeded ${MAX_ACP_LINE_BYTES} byte limit without newline`,
+          });
+        }
+      });
+
+      child.on("error", (error) => {
+        createdSession.exited = true;
+        resolveExit();
+        void cleanupSession(createdSession, {
+          waitForExit: false,
+          reason: `ACP process error for "${manifest.id}": ${error.message}`,
+        });
+      });
+
+      child.on("close", (code, signal) => {
+        createdSession.exited = true;
+        resolveExit();
+        // Flush any trailing complete line decoded before EOF.
+        const tail = createdSession.buffer + createdSession.decoder.end();
+        createdSession.buffer = "";
+        if (!createdSession.closed && tail.trim().length > 0 && Buffer.byteLength(tail, "utf8") <= MAX_ACP_LINE_BYTES) {
+          handleIncomingLine(createdSession, tail);
+        }
+        if (sessions.get(createdSession.sessionId) === createdSession) {
+          sessions.delete(createdSession.sessionId);
+        }
+        createdSession.closed = true;
+        createdSession.activeTurn = null;
+        rejectPendingRpcs(
+          createdSession,
+          new Error(
+            `ACP process for "${manifest.id}" exited unexpectedly (code=${String(code)}, signal=${String(signal)})`,
+          ),
+        );
+      });
+
+      await callRpc(createdSession, "initialize", {
+        protocolVersion: 1,
+        clientCapabilities: { fs: { readTextFile: false, writeTextFile: false } },
+        clientInfo: { name: "openscout", version: "1.0.0" },
+      });
+
+      if (resumeNativeSessionId) {
+        const loaded = asRecord(
+          await callRpc(createdSession, "session/load", {
+            sessionId: resumeNativeSessionId,
+            cwd,
+            mcpServers: [],
+          }),
+        );
+        createdSession.nativeSessionId =
+          (typeof loaded.sessionId === "string" && loaded.sessionId)
+          || resumeNativeSessionId;
+      } else {
+        const created = asRecord(
+          await callRpc(createdSession, "session/new", {
+            cwd,
+            mcpServers: [],
+            ...(model ? { model } : {}),
+          }),
+        );
+        createdSession.nativeSessionId =
+          (typeof created.sessionId === "string" && created.sessionId)
+          || sessionId;
+      }
+
+      sessions.set(sessionId, createdSession);
+      return createdSession;
+    } catch (error) {
+      if (session) {
+        await cleanupSession(session, {
+          waitForExit: true,
+          graceMs: 250,
+          reason: error instanceof Error ? error.message : String(error),
+        });
+      }
+      throw error;
+    } finally {
+      startingSessions.delete(sessionId);
+    }
   }
 
   const drivePort: HarnessDrivePort | undefined =
@@ -671,23 +981,33 @@ export function createConfigDrivenAcpAdapter(rawManifest: unknown): HarnessAdapt
             if (!session || session.closed) {
               throw new Error(`No active ACP session "${sessionId}" for harness "${manifest.id}"`);
             }
-            session.textChunks = [];
-            const result = await callRpc(
-              session,
-              "session/prompt",
-              {
-                sessionId: session.nativeSessionId,
-                prompt: [{ type: "text", text: input.prompt }],
-              },
-              input.timeoutMs ?? manifest.requestTimeoutMs,
-            );
-            return {
-              sessionId: session.sessionId,
-              nativeSessionId: session.nativeSessionId,
-              output: extractTextFromPromptResult(result, session.textChunks),
-              status: "completed",
-              ...(session.model ? { model: session.model } : {}),
-            };
+            if (session.activeTurn) {
+              throw new Error(`ACP session "${sessionId}" already has an in-flight turn`);
+            }
+            const turnState = { chunks: [] as string[] };
+            session.activeTurn = turnState;
+            try {
+              const result = await callRpc(
+                session,
+                "session/prompt",
+                {
+                  sessionId: session.nativeSessionId,
+                  prompt: [{ type: "text", text: input.prompt }],
+                },
+                input.timeoutMs ?? manifest.requestTimeoutMs,
+              );
+              return {
+                sessionId: session.sessionId,
+                nativeSessionId: session.nativeSessionId,
+                output: extractTextFromPromptResult(result, turnState.chunks),
+                status: "completed",
+                ...(session.model ? { model: session.model } : {}),
+              };
+            } finally {
+              if (session.activeTurn === turnState) {
+                session.activeTurn = null;
+              }
+            }
           },
 
           async steer(sessionId: string, input: DriveSteerInput): Promise<DriveTurnResult> {
@@ -695,19 +1015,29 @@ export function createConfigDrivenAcpAdapter(rawManifest: unknown): HarnessAdapt
             if (!session || session.closed) {
               throw new Error(`No active ACP session "${sessionId}" for harness "${manifest.id}"`);
             }
-            session.textChunks = [];
-            const result = await callRpc(session, "session/prompt", {
-              sessionId: session.nativeSessionId,
-              prompt: [{ type: "text", text: input.instruction }],
-              steer: true,
-            });
-            return {
-              sessionId: session.sessionId,
-              nativeSessionId: session.nativeSessionId,
-              output: extractTextFromPromptResult(result, session.textChunks),
-              status: "steered",
-              ...(session.model ? { model: session.model } : {}),
-            };
+            if (session.activeTurn) {
+              throw new Error(`ACP session "${sessionId}" already has an in-flight turn`);
+            }
+            const turnState = { chunks: [] as string[] };
+            session.activeTurn = turnState;
+            try {
+              const result = await callRpc(session, "session/prompt", {
+                sessionId: session.nativeSessionId,
+                prompt: [{ type: "text", text: input.instruction }],
+                steer: true,
+              });
+              return {
+                sessionId: session.sessionId,
+                nativeSessionId: session.nativeSessionId,
+                output: extractTextFromPromptResult(result, turnState.chunks),
+                status: "steered",
+                ...(session.model ? { model: session.model } : {}),
+              };
+            } finally {
+              if (session.activeTurn === turnState) {
+                session.activeTurn = null;
+              }
+            }
           },
 
           async interrupt(sessionId: string): Promise<void> {
@@ -722,19 +1052,11 @@ export function createConfigDrivenAcpAdapter(rawManifest: unknown): HarnessAdapt
           async stop(sessionId: string): Promise<void> {
             const session = sessions.get(sessionId);
             if (!session) return;
-            sessions.delete(sessionId);
-            session.closed = true;
-            for (const pending of session.pending.values()) {
-              clearTimeout(pending.timer);
-              pending.reject(new Error(`ACP session "${sessionId}" stopped`));
-            }
-            session.pending.clear();
-            try {
-              session.child.stdin.end();
-              session.child.kill("SIGTERM");
-            } catch {
-              // ignore shutdown error
-            }
+            await cleanupSession(session, {
+              waitForExit: true,
+              graceMs: DEFAULT_STOP_GRACE_MS,
+              reason: `ACP session "${sessionId}" stopped`,
+            });
           },
         }
       : undefined;
@@ -745,6 +1067,7 @@ export function createConfigDrivenAcpAdapter(rawManifest: unknown): HarnessAdapt
       schemaVersion: manifest.schemaVersion,
       transport: manifest.transport,
       permissionMode: manifest.permissionMode,
+      args: [...manifest.args],
     },
     async describe(): Promise<HarnessDescription> {
       let version: string | null = null;

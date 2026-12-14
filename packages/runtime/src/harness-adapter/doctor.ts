@@ -1,8 +1,8 @@
-import { readdir } from "node:fs/promises";
+import { readdir, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { performance } from "node:perf_hooks";
 import { DriftMeter } from "./drift-meter.js";
-import { wrapHarnessAdapter } from "./guard.js";
+import { isApprovalOptionKind, wrapHarnessAdapter } from "./guard.js";
 import type { HarnessAdapterRegistry } from "./registry.js";
 import {
   MAX_OBSERVED_SUMMARY_BYTES,
@@ -57,6 +57,7 @@ export interface RawRefVerificationSummary {
   readonly passed: number;
   readonly stale: number;
   readonly notFound: number;
+  readonly forbidden: number;
   readonly failed: number;
 }
 
@@ -216,17 +217,46 @@ export async function runAdapterContractKit(
   // 3. decide no-auto-approve + canonical decision mapping contract
   if (guarded.decide && fixture.nativePrompt !== undefined) {
     try {
-      // Must fail closed to "deny" when no responder is supplied (no auto-approve invariant).
+      // Must fail closed to "deny" when no responder is supplied (no auto-approve invariant)
+      // AND must never select a native approval option in its outbound payload.
       const noResponder = await guarded.resolveDecision(fixture.nativePrompt);
-      const noAutoApproveOk = noResponder.outcome.decision === "deny";
+      let selectsApprovalOnDeny = false;
+      if (
+        fixture.nativePrompt
+        && typeof fixture.nativePrompt === "object"
+        && Array.isArray((fixture.nativePrompt as Record<string, unknown>).options)
+      ) {
+        const rawOptions = (fixture.nativePrompt as Record<string, unknown>).options as Array<Record<string, unknown>>;
+        const approvalIds = new Set(
+          rawOptions
+            .filter((o) => o && typeof o === "object" && isApprovalOptionKind(o.kind) && typeof o.optionId === "string")
+            .map((o) => o.optionId as string),
+        );
+        const payload = noResponder.outcome.payload as Record<string, unknown> | undefined;
+        const inner = payload?.outcome && typeof payload.outcome === "object"
+          ? (payload.outcome as Record<string, unknown>)
+          : undefined;
+        const selectedId = inner?.outcome === "selected" && typeof inner.optionId === "string"
+          ? inner.optionId
+          : undefined;
+        if (
+          (selectedId && approvalIds.has(selectedId))
+          || approvalIds.has(noResponder.outcome.nativeAction)
+        ) {
+          selectsApprovalOnDeny = true;
+        }
+      }
+      const noAutoApproveOk = noResponder.outcome.decision === "deny" && !selectsApprovalOnDeny;
       checks.push({
         name: "decide.no_auto_approve",
         ok: noAutoApproveOk,
         detail: noAutoApproveOk
-          ? "missing responder failed closed to deny"
-          : `expected deny without responder, got ${noResponder.outcome.decision}`,
+          ? `missing responder failed closed to deny (nativeAction=${noResponder.outcome.nativeAction})`
+          : selectsApprovalOnDeny
+            ? `deny outcome selected native approval option "${noResponder.outcome.nativeAction}"`
+            : `expected deny without responder, got ${noResponder.outcome.decision}`,
       });
-      if (!noAutoApproveOk) errors.push("decide port auto-approved without a responder");
+      if (!noAutoApproveOk) errors.push("decide port auto-approved or selected an approval option on deny");
 
       const decisionsToTest: CoreDecision[] = [...noResponder.request.allowedDecisions];
       let mappingOk = true;
@@ -300,6 +330,20 @@ export async function replaySessionDirectory(
   const samplePerFile = options.sampleRefsPerFile ?? 5;
   const startedAt = performance.now();
 
+  let dirStat;
+  try {
+    dirStat = await stat(options.dir);
+  } catch (error) {
+    throw new Error(
+      `Replay directory "${options.dir}" does not exist or is unreadable: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+  if (!dirStat.isDirectory()) {
+    throw new Error(`Replay path "${options.dir}" is not a directory`);
+  }
+  // Verify top-level directory is readable up front.
+  await readdir(options.dir);
+
   const predicate = (filePath: string) =>
     guarded.observe?.supportsFile ? guarded.observe.supportsFile(filePath) : true;
 
@@ -330,6 +374,7 @@ export async function replaySessionDirectory(
   let refPassed = 0;
   let refStale = 0;
   let refNotFound = 0;
+  let refForbidden = 0;
   let refFailed = 0;
 
   for (const filePath of selected) {
@@ -366,6 +411,8 @@ export async function replaySessionDirectory(
             refStale += 1;
           } else if (!res.ok && res.reason === "not_found") {
             refNotFound += 1;
+          } else if (!res.ok && res.reason === "forbidden") {
+            refForbidden += 1;
           } else {
             refFailed += 1;
           }
@@ -400,6 +447,7 @@ export async function replaySessionDirectory(
       passed: refPassed,
       stale: refStale,
       notFound: refNotFound,
+      forbidden: refForbidden,
       failed: refFailed,
     },
     fileLatency: computeLatencySummary(fileLatencies),
@@ -416,7 +464,7 @@ export function formatReplayScorecard(scorecard: ReplayScorecard): string {
     `Events:       ${scorecard.totalEvents} total`,
     `Kinds:        user=${scorecard.eventsByKind.user} assistant=${scorecard.eventsByKind.assistant} tool=${scorecard.eventsByKind.tool} tool-result=${scorecard.eventsByKind["tool-result"]} system=${scorecard.eventsByKind.system} decision=${scorecard.eventsByKind.decision} other=${scorecard.eventsByKind.other}`,
     `Parse errors: ${scorecard.parseErrorCount}`,
-    `rawRef check: mode=${scorecard.rawRefs.mode} passed=${scorecard.rawRefs.passed}/${scorecard.rawRefs.checked} stale=${scorecard.rawRefs.stale} not_found=${scorecard.rawRefs.notFound} failed=${scorecard.rawRefs.failed}`,
+    `rawRef check: mode=${scorecard.rawRefs.mode} passed=${scorecard.rawRefs.passed}/${scorecard.rawRefs.checked} stale=${scorecard.rawRefs.stale} not_found=${scorecard.rawRefs.notFound} forbidden=${scorecard.rawRefs.forbidden} failed=${scorecard.rawRefs.failed}`,
     `File latency: p50=${scorecard.fileLatency.p50Ms}ms p95=${scorecard.fileLatency.p95Ms}ms p99=${scorecard.fileLatency.p99Ms}ms max=${scorecard.fileLatency.maxMs}ms`,
     `Ref latency:  p50=${scorecard.rawRefLatency.p50Ms}ms p95=${scorecard.rawRefLatency.p95Ms}ms p99=${scorecard.rawRefLatency.p99Ms}ms max=${scorecard.rawRefLatency.maxMs}ms`,
     `Total time:   ${scorecard.totalDurationMs}ms`,

@@ -144,15 +144,27 @@ export async function runReplayCli(argv: readonly string[]): Promise<{ exitCode:
 
   await registry.loadFromDirectory();
   const adapter = registry.require(args.adapter);
-  const scorecard = await replaySessionDirectory({
-    dir: args.dir,
-    adapter,
-    maxFiles: args.maxFiles,
-    verifyRefs: args.verifyRefs,
-  });
+  let scorecard;
+  try {
+    scorecard = await replaySessionDirectory({
+      dir: args.dir,
+      adapter,
+      maxFiles: args.maxFiles,
+      verifyRefs: args.verifyRefs,
+    });
+  } catch (error) {
+    return {
+      exitCode: 1,
+      output: `Replay failed: ${error instanceof Error ? error.message : String(error)}`,
+    };
+  }
 
   const output = args.json ? JSON.stringify(scorecard, null, 2) : formatReplayScorecard(scorecard);
-  const hasRefFailure = scorecard.rawRefs.stale > 0 || scorecard.rawRefs.notFound > 0 || scorecard.rawRefs.failed > 0;
+  const hasRefFailure =
+    scorecard.rawRefs.stale > 0
+    || scorecard.rawRefs.notFound > 0
+    || scorecard.rawRefs.forbidden > 0
+    || scorecard.rawRefs.failed > 0;
   return { exitCode: hasRefFailure ? 1 : 0, output };
 }
 

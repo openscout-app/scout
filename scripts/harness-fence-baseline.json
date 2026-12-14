@@ -1,8 +1,8 @@
 {
   "schemaVersion": 1,
   "description": "Ratchet baseline of legacy hardcoded harness/model literals in packages/protocol/src and packages/runtime/src (excluding harness-adapter/, tail/, and tests). Counts may only decrease toward 0.",
-  "totalFiles": 132,
-  "totalHits": 1349,
+  "totalFiles": 133,
+  "totalHits": 1356,
   "files": {
     "packages/protocol/src/actors.ts": 17,
     "packages/protocol/src/agent-identity.ts": 2,
@@ -18,7 +18,7 @@
     "packages/protocol/src/orchestration-provider-map.ts": 1,
     "packages/protocol/src/provider-advice.ts": 10,
     "packages/protocol/src/runtime-catalog-contract.ts": 13,
-    "packages/protocol/src/runtime-catalog.generated.ts": 56,
+    "packages/protocol/src/runtime-catalog.generated.ts": 61,
     "packages/protocol/src/runtime-execution.ts": 7,
     "packages/protocol/src/runtime-profiles.ts": 4,
     "packages/protocol/src/scout-baseline-runtime.ts": 13,
@@ -60,7 +60,7 @@
     "packages/runtime/src/claude-stream-json.ts": 2,
     "packages/runtime/src/codex-app-server.ts": 3,
     "packages/runtime/src/coding-agent-host.ts": 62,
-    "packages/runtime/src/continuation/classifier-credentials.ts": 3,
+    "packages/runtime/src/continuation/classifier-credentials.ts": 4,
     "packages/runtime/src/continuation/model.ts": 1,
     "packages/runtime/src/continuation/permission-advisor.ts": 2,
     "packages/runtime/src/continuation/permission-classifier.ts": 1,
@@ -135,6 +135,7 @@
     "packages/runtime/src/trace-rotation/types.ts": 2,
     "packages/runtime/src/user-project-hints.ts": 4,
     "packages/runtime/src/vercel-board/store.ts": 1,
-    "packages/runtime/src/vercel-board/worker.ts": 1
+    "packages/runtime/src/vercel-board/worker.ts": 1,
+    "packages/runtime/src/workspace-suggestions/engine.ts": 1
   }
 }

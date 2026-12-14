@@ -156,5 +156,16 @@ describe("adapter doctor & read-only session replay CLI", () => {
     expect(doctorRun.exitCode).toBe(0);
     expect(doctorRun.output).toContain("Harness Adapter Doctor");
     expect(doctorRun.output).toContain("generic-jsonl");
+
+    // Nonexistent --dir must fail loudly with non-zero exit code (not empty 0-file success)
+    const missingDir = join(workDir, "does-not-exist");
+    const missingRun = await runReplayCli([
+      "--dir",
+      missingDir,
+      "--config-dir",
+      join(workDir, "harnesses"),
+    ]);
+    expect(missingRun.exitCode).toBe(1);
+    expect(missingRun.output).toContain("does not exist");
   });
 });

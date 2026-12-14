@@ -67,7 +67,7 @@ export type RawRefResolution =
     }
   | {
       readonly ok: false;
-      readonly reason: "stale" | "not_found" | "adapter_mismatch";
+      readonly reason: "stale" | "not_found" | "adapter_mismatch" | "forbidden";
       readonly detail?: string;
     };
 

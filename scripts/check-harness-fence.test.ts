@@ -14,6 +14,9 @@ describe("check-harness-fence", () => {
     expect(classifyHarnessOrModelLiteral("kimi-acp")).toBe("harness");
     expect(classifyHarnessOrModelLiteral("claude-sonnet-4-5")).toBe("model");
     expect(classifyHarnessOrModelLiteral("gpt-5.1-codex")).toBe("model");
+    expect(classifyHarnessOrModelLiteral("openai/gpt-5")).toBe("model");
+    expect(classifyHarnessOrModelLiteral("anthropic/claude-opus-4-5")).toBe("model");
+    expect(classifyHarnessOrModelLiteral("google/gemini-2.5-pro")).toBe("model");
     expect(classifyHarnessOrModelLiteral("gemini-2.5-pro")).toBe("model");
     expect(classifyHarnessOrModelLiteral("grok-4.3")).toBe("model");
     expect(classifyHarnessOrModelLiteral("generic-jsonl")).toBeNull();
