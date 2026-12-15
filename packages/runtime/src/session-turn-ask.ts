@@ -20,7 +20,7 @@ const TAIL_LINES = 14;
 const FENCE_RE = /```[\s\S]*?(?:```|$)|~~~[\s\S]*?(?:~~~|$)/gu;
 const INLINE_CODE_RE = /`[^`\n]*`/gu;
 const BLOCKER_LINE_RE = /^\s*(?:[-*•]\s+)?(?:#{1,6}\s*)?(?:\*\*|__)?\s*(?:blockers?|blocked(?:\s+on)?)\s*(?:\*\*|__)?\s*[:：]\s*(?:\*\*|__)?\s*(.+?)\s*$/iu;
-const EMPTY_BLOCKER_RE = /^(?:none|n\/?a|nothing|no\b|not\s+blocked|-+|—|\.)/iu;
+const EMPTY_BLOCKER_RE = /^(?:none|n\/?a|nothing|no(?:\s+blockers?(?:\s+(?:remaining|left))?)?|not\s+blocked|-+|—|\.)[.!]?$/iu;
 const ENUMERATED_RE = /^\s*(?:\(?(\d{1,2}|[a-hA-H])[.)]|option\s+(\d{1,2}|[a-hA-H])\s*[:.)-])\s+(.+?)\s*$/iu;
 const BULLET_RE = /^\s*[-*•]\s+(.+?)\s*$/u;
 const CHOICE_CUE_RE = /\b(?:which|either|prefer|choose|pick|option|options|or)\b/iu;
@@ -41,13 +41,11 @@ function endsWithQuestion(text: string): boolean {
 
 function lastQuestionSentence(paragraph: string): string | null {
   const flat = paragraph.replace(/\s+/gu, " ").trim();
-  if (!flat.includes("?")) return null;
-  const sentences = flat.match(/[^.!?]+[.!?]+["')”’]*|[^.!?]+$/gu) ?? [flat];
-  for (let index = sentences.length - 1; index >= 0; index -= 1) {
-    const sentence = sentences[index]!.trim();
-    if (endsWithQuestion(sentence)) return sentence;
-  }
-  return null;
+  // A trailing contingency ("Otherwise I will stop here") still leaves
+  // the decision open. A subsequent answer or explanation does not.
+  const prompt = flat.replace(/(\?["')”’]*)\s+otherwise\b[^?]*$/iu, "$1");
+  if (!endsWithQuestion(prompt)) return null;
+  return prompt.match(/[^.!?]+\?+["')”’]*$/u)?.[0].trim() || null;
 }
 
 function prepare(reply: string): string[] {

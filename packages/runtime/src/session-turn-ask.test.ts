@@ -13,6 +13,14 @@ describe("detectEndOfTurnAsk", () => {
     expect(ask).toEqual({ kind: "question", text: "Should I also port the Codex reader?" });
   });
 
+  test("an answer after a question resolves it, but a new final question still counts", () => {
+    expect(detectEndOfTurnAsk("Is it fixed? Yes, all tests pass.")).toBeNull();
+    expect(detectEndOfTurnAsk("Why did it fail? The cache was stale.")).toBeNull();
+    expect(detectEndOfTurnAsk("Is it fixed? Yes. Should I merge?")).toEqual({
+      kind: "question", text: "Should I merge?",
+    });
+  });
+
   test("reads numbered options after a question as a choice", () => {
     const ask = detectEndOfTurnAsk([
       "Two ways to store the cursor.",
@@ -47,7 +55,17 @@ describe("detectEndOfTurnAsk", () => {
     expect(formatEndOfTurnAsk(ask!)).toEqual(["Blocker: the signing key is missing from the keychain."]);
   });
 
+  test("No access is a blocker, not a report of no blockers", () => {
+    expect(detectEndOfTurnAsk("Blocker: No access to the repo.")).toEqual({
+      kind: "stated_blocker",
+      text: "No access to the repo.",
+      blockers: ["No access to the repo."],
+    });
+  });
+
   test("ignores empty blocker lines", () => {
+    expect(detectEndOfTurnAsk("Blocker: No.")).toBeNull();
+    expect(detectEndOfTurnAsk("Blockers: No blockers remaining.")).toBeNull();
     expect(detectEndOfTurnAsk("Shipped.\n\nBlockers: none")).toBeNull();
     expect(detectEndOfTurnAsk("- Blocked on: n/a\nAll green.")).toBeNull();
   });

@@ -38,6 +38,7 @@ export interface TestGroup {
 const RELEASE_SCRIPT_TESTS = [
   "scripts/ship-release.test.mjs",
   "scripts/bump-version.test.mjs",
+  "scripts/publish-npm.test.mjs",
   "scripts/production-workflows.test.mjs",
   "scripts/release-notes.test.mjs",
   "scripts/bundle-core.test.mjs",
