@@ -216,10 +216,11 @@ if ((result.status ?? 1) !== 0) {
 }
 
 // Standalone tiny worker entries stay isolated so they do not pull runtime
-// chunks into worker threads. QuickJS callback sandbox (1.37 MB WASM) is
-// optional and resolved from checkout / extension / OPENSCOUT_CALLBACK_SANDBOX_WORKER.
+// chunks into worker threads. The lean profile serves scout_query out of
+// the box, so its isolated QuickJS worker must also ship in a clean install.
 mkdirSync(runtimeOutputDirectory, { recursive: true });
 for (const [label, source, output] of [
+  ["read-only query sandbox", "task-callback-sandbox-worker-entry.ts", "task-callback-sandbox-worker-entry.js"],
   ["health responder worker", "broker-health-responder-worker-entry.ts", "broker-health-responder-worker-entry.js"],
 ]) {
   const workerEntry = resolve(repoRoot, "packages", "runtime", "src", source);
