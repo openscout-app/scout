@@ -450,6 +450,7 @@ const MESH_ROUTE_MATRIX: Record<string, MeshRouteTier> = {
   "POST /v1/trust/grant": "local",
   "POST /v1/trust/revoke": "local",
   "POST /v1/web/restart": "local",
+  "POST /v1/announce": "local",
   "POST /v1/web/start": "local",
 
   // Delegated handlers were already default-local; make that policy explicit.

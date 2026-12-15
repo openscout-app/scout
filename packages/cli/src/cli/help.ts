@@ -30,7 +30,7 @@ const DETAIL_COMMAND_GROUPS: ReadonlyArray<{ title: string; commands: readonly s
   },
   {
     title: "Communication & Artifacts",
-    commands: ["show", "post", "chat", "room", "channel", "inbox", "match", "desk", "memory", "checkpoint", "voice"],
+    commands: ["announce", "show", "post", "chat", "room", "channel", "inbox", "match", "desk", "memory", "checkpoint", "voice"],
   },
   {
     title: "Crew, Sessions & Worktrees",

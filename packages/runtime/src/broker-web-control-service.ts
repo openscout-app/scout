@@ -1,3 +1,4 @@
+import { announcementResult, type AnnouncementInput, type AnnouncementResult } from "./announcement.js";
 import { OPERATOR_ATTRIBUTION_HANDOFF_ENV } from "./mesh-access-local-auth.js";
 import { WEB_START_HOST_HEADER, WEB_START_SCHEME_HEADER } from "./web-start-context.js";
 import { isAllowedHostWebRequest, type HostWebRequest, type HostWebResponse } from "./host-web-request.js";
@@ -400,6 +401,30 @@ export class BrokerWebControlService {
   /** Execute only on this broker's own web process using its local credential. */
   async requestForHost(input: HostWebRequest): Promise<HostWebResponse> {
     if (!isAllowedHostWebRequest(input)) return { status: 400, body: { error: "unsupported_host_operation" } };
+    return this.requestLocalWeb(input);
+  }
+
+  // Keep announcements out of the cross-host request allowlist.
+  async announce(input: AnnouncementInput): Promise<AnnouncementResult> {
+    const { status, body } = await this.requestLocalWeb({
+      method: "POST", path: "/api/voice/announce",
+      body: { cue: "chime", priority: "normal", ...input },
+    });
+    const result = announcementResult.safeParse(body);
+    const unavailable: AnnouncementResult = {
+      ok: false, status: "unavailable", detail: "Voice announcements are unavailable.",
+    };
+    if (!result.success || status === 404 || status === 503) return unavailable;
+    const data = result.data;
+    if (status >= 300 && data.status !== "busy" && data.status !== "muted") return unavailable;
+    // Never echo credentials, even if the service copied a header into its reply.
+    if (Object.values(data).some(value => typeof value === "string" && value.includes(this.webAuthToken))) {
+      return unavailable;
+    }
+    return data;
+  }
+
+  private async requestLocalWeb(input: HostWebRequest): Promise<HostWebResponse> {
     try {
       const response = await this.fetchImpl(new URL(input.path, this.url()), {
         method: input.method,
