@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { mkdir, mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { listSkills, registeredSkill, skillBrief } from "./skills.js";
+import { listSkills, readSkillDescription, registeredSkill, skillBrief } from "./skills.js";
 
 test("only named Scout registrations can run; optional discovery is read-only", async () => {
   const home = await mkdtemp(join(tmpdir(), "scout-skills-"));
@@ -43,4 +43,25 @@ test("only named Scout registrations can run; optional discovery is read-only", 
     expect(ask).toContain(JSON.stringify(skill.path)); expect(ask).toContain(JSON.stringify(skill.directory));
     expect(ask).toEndWith(brief); expect(ask).not.toContain("PRIVATE-BODY"); expect(ask).not.toContain("native-only");
   } finally { await rm(home, { recursive: true, force: true }); }
+});
+
+test("readSkillDescription parses plain, quoted, block, and comment frontmatter and rejects malformed YAML", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "scout-skills-fm-"));
+  const writeAndRead = async (name: string, content: string) => {
+    const file = join(dir, name);
+    await writeFile(file, content);
+    return readSkillDescription(file);
+  };
+  try {
+    expect(await writeAndRead("plain.md", "---\nname: demo # inline comment\ndescription: Simple description # trailing\n---\nbody\n")).toBe("Simple description");
+    expect(await writeAndRead("double.md", '---\nname: "demo"\ndescription: "Inspect \\"notes\\": ready"\n---\n')).toBe('Inspect "notes": ready');
+    expect(await writeAndRead("single.md", "---\nname: 'demo'\ndescription: 'It''s ready: ok'\n---\n")).toBe("It's ready: ok");
+    expect(await writeAndRead("literal.md", "---\nname: demo\nmetadata:\n  nested: value\ndescription: |-\n  Line one\n  Line two\n---\n")).toBe("Line one Line two");
+    expect(await writeAndRead("folded.md", "---\nname: demo\ndescription: >-\n  First part\n  second part.\n---\n")).toBe("First part second part.");
+    expect(await writeAndRead("invalid.md", '---\nname: "unclosed\ndescription: nope\n---\n')).toBeUndefined();
+    expect(await writeAndRead("list.md", "---\n- not\n- a\n- mapping\n---\n")).toBeUndefined();
+    expect(await writeAndRead("missing.md", "---\nname: demo\ndescription: null\n---\n")).toBeUndefined();
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });

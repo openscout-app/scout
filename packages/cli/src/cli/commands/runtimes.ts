@@ -1,6 +1,6 @@
 import type { ScoutCommandContext } from "../context.ts";
 import { defaultScoutContextDirectory } from "../context.ts";
-import { parseContextRootCommandOptions } from "../options.ts";
+import { parseContextRootCommandOptions } from "../context-root-option.ts";
 import { loadScoutRuntimesReport } from "../../lib/core/setup/runtimes.ts";
 import { renderScoutRuntimesReport } from "../../lib/ui/terminal/runtimes.ts";
 

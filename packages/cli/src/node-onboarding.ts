@@ -3,7 +3,7 @@ import { parseSetupCommandOptions, parseScoutArgv, preflightLifecycle, QUICK_LIN
 import {
   brokerServiceStatus,
   type BrokerServiceStatus,
-} from "@openscout/runtime/daemon";
+} from "@openscout/runtime/broker-process-manager";
 import { loadHarnessCatalogSnapshot } from "@openscout/runtime/harness-catalog";
 import {
   DEFAULT_LOCAL_CONFIG,
@@ -12,15 +12,15 @@ import {
   localConfigPath,
   writeLocalConfig,
   type LocalConfig,
-  resolveOpenScoutSupportPaths,
-  resolveOperatorName,
-} from "@openscout/runtime/config";
+} from "@openscout/runtime/local-config";
+import { resolveOpenScoutSupportPaths } from "@openscout/runtime/support-paths";
+import { resolveOperatorName } from "@openscout/runtime/user-config";
 import {
   loadOpenScoutOnboardingState,
   markOpenScoutOnboardingCommand,
   runOpenScoutOnboardingSetup,
   saveOpenScoutOnboardingIdentity,
-} from "@openscout/runtime/setup";
+} from "@openscout/runtime/onboarding";
 import {
   SCOUT_RUNTIME_CATALOG,
   parseScoutRuntimeCatalog,

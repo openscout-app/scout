@@ -344,7 +344,7 @@ import {
 } from "./local-config.js";
 import { BrokerWebControlService } from "./broker-web-control-service.js";
 import { BrokerScoutbotService, SCOUTBOT_PROCESS_ENV } from "./broker-scoutbot-service.js";
-import { BrokerJetStreamService, resolveJetStreamConfig } from "./jetstream/index.js";
+import type { BrokerJetStreamService } from "./jetstream/service.js";
 import { BrokerA2AService } from "./broker-a2a-service.js";
 import { createCachedA2AExposureReader } from "./a2a-exposure-store.js";
 import { inspectAgentA2APostureCapabilities, resolveA2APostureExecution } from "./broker-a2a-posture.js";
