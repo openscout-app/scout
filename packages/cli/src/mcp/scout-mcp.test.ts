@@ -352,6 +352,45 @@ describe("createScoutMcpServer", () => {
     });
   });
 
+  test("says which channel a rewritten channel name was read as", async () => {
+    const { client } = await connectTestServer({
+      loadMessages: async () => [],
+    });
+
+    const result = await client.callTool({
+      name: "messages_channel",
+      arguments: { channel: "work/example-build" },
+    });
+
+    expect(result.structuredContent).toMatchObject({
+      channel: "work/example-build",
+      readAs: "work-example-build",
+      nameRewritten: true,
+      messages: [],
+    });
+  });
+
+  test("rooms snapshot reports a failed channel read instead of an empty channel", async () => {
+    const { client } = await connectTestServer({
+      loadMessages: async () => {
+        throw new Error("broker unreachable");
+      },
+    });
+
+    const result = await client.callTool({
+      name: "scout_rooms_snapshot",
+      arguments: { view: "channel", channel: "homepage-polish" },
+    });
+
+    expect(result.structuredContent).toMatchObject({
+      view: "channel",
+      channel: "homepage-polish",
+      ok: false,
+      messages: [],
+      detail: "Could not read #homepage-polish: broker unreachable",
+    });
+  });
+
   test("validates the protocol broker feed without an invented unblock count through MCP", async () => {
     let receivedInput:
       | {

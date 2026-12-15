@@ -212,6 +212,7 @@ import {
   type ScoutWorkItemInput,
   type ScoutStructuredMessagePostResult,
   type ScoutWhoEntry,
+  describeScoutChannelRead,
 } from "../lib/core/broker/service.ts";
 import {
   readScoutTailEvents,
@@ -1276,6 +1277,9 @@ const messagesChannelResultSchema = z.object({
   channel: z.string(),
   limit: z.number(),
   since: z.number().nullable(),
+  readAs: z.string().optional(),
+  nameRewritten: z.boolean().optional(),
+  conversationId: z.string().optional(),
   messages: z.array(brokerMessageSchema),
 });
 
@@ -4902,13 +4906,30 @@ export function createScoutMcpServer(options: {
         return { view: "room", roomId, senderId: resolvedSenderId, ...roomData };
       }
       if (view === "channel") {
-        const resolvedChannel = channel?.trim() || "shared";
-        const messages = await deps.loadMessages({
-          channel: resolvedChannel,
-          limit: cap,
-          baseUrl: brokerUrl,
-        }).catch(() => []);
-        return { view: "channel", channel: resolvedChannel, senderId: resolvedSenderId, messages };
+        const target = describeScoutChannelRead(channel);
+        const base = {
+          view: "channel",
+          channel: target.requested,
+          readAs: target.readAs,
+          nameRewritten: target.nameRewritten,
+          conversationId: target.conversationId,
+          senderId: resolvedSenderId,
+        };
+        try {
+          const messages = await deps.loadMessages({
+            channel: target.requested,
+            limit: cap,
+            baseUrl: brokerUrl,
+          });
+          return { ...base, ok: true, messages };
+        } catch (error) {
+          return {
+            ...base,
+            ok: false,
+            messages: [],
+            detail: `Could not read #${target.requested}: ${error instanceof Error ? error.message : String(error)}`,
+          };
+        }
       }
       if (view === "feed") {
         const feed = await deps.readBrokerFeed({
@@ -5636,7 +5657,8 @@ export function createScoutMcpServer(options: {
         options.defaultCurrentDirectory,
       );
       const brokerUrl = deps.resolveBrokerUrl();
-      const resolvedChannel = channel?.trim() || "shared";
+      const target = describeScoutChannelRead(channel);
+      const resolvedChannel = target.requested;
       const resolvedLimit = limit ?? 20;
       const messages = await deps.loadMessages({
         channel: resolvedChannel,
@@ -5650,6 +5672,9 @@ export function createScoutMcpServer(options: {
         channel: resolvedChannel,
         limit: resolvedLimit,
         since: since ?? null,
+        readAs: target.readAs,
+        nameRewritten: target.nameRewritten,
+        conversationId: target.conversationId,
         messages,
       };
       return {

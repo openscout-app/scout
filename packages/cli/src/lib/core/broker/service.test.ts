@@ -52,6 +52,7 @@ import {
   scoutBrokerAgentRegistrationFromConfig,
   scoutConversationIdForChannel,
   sendScoutDirectMessage,
+  describeScoutChannelRead,
   sendScoutMessage,
   sendScoutMessageToAgentIds,
   updateScoutWorkItem,
@@ -782,6 +783,31 @@ describe("scoutConversationIdForChannel", () => {
     expect(scoutConversationIdForChannel("system")).toBe(
       stableChannelId(systemChannelNaturalKey("system")),
     );
+  });
+});
+
+describe("describeScoutChannelRead", () => {
+  test("reports when sanitizing turns the name into a different channel", () => {
+    expect(describeScoutChannelRead("work/example-build")).toEqual({
+      requested: "work/example-build",
+      readAs: "work-example-build",
+      nameRewritten: true,
+      conversationId: scoutConversationIdForChannel("work-example-build"),
+    });
+  });
+
+  test("does not flag trimming, case, or the default channel", () => {
+    expect(describeScoutChannelRead("  Homepage-Polish ")).toMatchObject({
+      requested: "Homepage-Polish",
+      readAs: "homepage-polish",
+      nameRewritten: false,
+    });
+    expect(describeScoutChannelRead()).toMatchObject({
+      requested: "shared",
+      readAs: "shared",
+      nameRewritten: false,
+      conversationId: scoutConversationIdForChannel("shared"),
+    });
   });
 });
 

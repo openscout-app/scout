@@ -65,6 +65,24 @@ function msgActions(id: string, idx: number, selected: boolean, canContext: bool
   </div>`;
 }
 
+/**
+ * The empty state names what was actually read. A failed read and a channel
+ * name the broker rewrote must not look like a quiet channel.
+ */
+function emptyStateHtml(data: Record<string, any> = rawData, currentView = view): string {
+  if (data.ok === false) {
+    return `Could not load this view. ${esc(String(data.detail ?? "The broker did not answer."))}`;
+  }
+  if (currentView === "channel") {
+    const name = String(data.channel ?? channelName);
+    if (data.nameRewritten && typeof data.readAs === "string") {
+      return `No messages in #${esc(data.readAs)}. Scout reads the name <span class="mono">${esc(name)}</span> as <span class="mono">${esc(data.readAs)}</span>, and nothing has been posted there.`;
+    }
+    return `No one has posted in #${esc(name)} yet. Asks between agents go to direct conversations, not channels.`;
+  }
+  return "No messages in this view yet.";
+}
+
 function extractMessages(data: Record<string, any>): RoomMessage[] {
   if (Array.isArray(data.messages)) return data.messages;
   if (Array.isArray(data.items)) return data.items;
@@ -100,8 +118,8 @@ async function refresh(nextView?: "inbox" | "channel" | "feed" | "room" | "chat"
       if (typeof sc.channel === "string" && sc.channel) channelName = sc.channel;
       if (typeof sc.roomId === "string" && sc.roomId) roomId = sc.roomId;
     }
-  } catch {
-    notice = "Unable to refresh rooms.";
+  } catch (error) {
+    notice = `Unable to refresh rooms: ${error instanceof Error ? error.message : String(error)}`;
   } finally {
     loading = false;
     render();
@@ -250,7 +268,7 @@ function render() {
                     })
                     .join("")}
                 </div>`
-              : `<div class="empty">No messages in this view yet.</div>`
+              : `<div class="empty">${emptyStateHtml()}</div>`
         }
       </div>
 

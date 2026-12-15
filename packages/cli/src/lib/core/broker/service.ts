@@ -2082,6 +2082,32 @@ export function scoutConversationIdForChannel(channel?: string): string {
   return stableChannelId(scoutChannelNaturalKey(channelName));
 }
 
+export type ScoutChannelReadTarget = {
+  /** The channel name the caller asked for, trimmed. */
+  requested: string;
+  /** The channel name the broker reads after sanitizing. */
+  readAs: string;
+  /**
+   * Sanitizing changed the name in a way that names a different channel
+   * (more than trimming and lowercasing), e.g. `work/example-build` is read as
+   * `work-example-build`.
+   */
+  nameRewritten: boolean;
+  conversationId: string;
+};
+
+/** Describe which channel a read for `channel` actually resolves to. */
+export function describeScoutChannelRead(channel?: string): ScoutChannelReadTarget {
+  const requested = channel?.trim() || "shared";
+  const readAs = sanitizeConversationSegment(requested);
+  return {
+    requested,
+    readAs,
+    nameRewritten: readAs !== requested.toLowerCase(),
+    conversationId: scoutConversationIdForChannel(requested),
+  };
+}
+
 function scoutChannelName(channel?: string): string {
   const sanitized = sanitizeConversationSegment(channel?.trim() || "shared");
   const name = sanitized.startsWith("channel.")
