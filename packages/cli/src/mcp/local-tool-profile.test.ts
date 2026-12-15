@@ -25,7 +25,7 @@ describe("local MCP profiles", () => {
     for (const tool of ["scua_act", "scua_drive_begin", "scua_browser_open", "scua_wm_place"]) {
       expect(profile.includes(tool)).toBe(true);
     }
-    for (const tool of ["ask", "whoami", "agents_search", "where", "chat_post", "scout_flight_tail"]) {
+    for (const tool of ["ask", "whoami", "agent_search", "where", "chat_post", "scout_flight_tail"]) {
       expect(profile.includes(tool)).toBe(false);
     }
   });
@@ -40,26 +40,26 @@ describe("local MCP profiles", () => {
     for (const tool of SCOUT_MCP_LOCAL_COORDINATION_TOOLS) expect(profile.includes(tool)).toBe(true);
     for (const tool of SCOUT_MCP_APP_BACKING_TOOLS) expect(profile.includes(tool)).toBe(true);
     for (const tool of SCOUT_MCP_LOCAL_COMPUTER_TOOLS) expect(profile.includes(tool)).toBe(false);
-    expect(profile.includes("scout_query")).toBe(false);
+    expect(profile.includes("query")).toBe(false);
   });
 
   test("computer composes cleanly with coordination, default, and optional groups", () => {
     const coordComp = resolveLocalMcpProfile("computer,coordination");
     expect(coordComp.name).toBe("coordination,computer");
     for (const tool of SCOUT_MCP_LOCAL_DEFAULT_TOOLS) expect(coordComp.includes(tool)).toBe(true);
-    expect(coordComp.includes("scout_query")).toBe(false);
+    expect(coordComp.includes("query")).toBe(false);
 
     const coordQuery = resolveLocalMcpProfile("coordination,query,git");
     expect(coordQuery.name).toBe("coordination,git,query");
     expect(coordQuery.includes("ask")).toBe(true);
-    expect(coordQuery.includes("scout_query")).toBe(true);
+    expect(coordQuery.includes("query")).toBe(true);
     expect(coordQuery.includes("diff_read")).toBe(true);
     expect(coordQuery.includes("scua_act")).toBe(false);
 
     const compQuery = resolveLocalMcpProfile("computer,query");
     expect(compQuery.name).toBe("computer,query");
     expect(compQuery.includes("scua_act")).toBe(true);
-    expect(compQuery.includes("scout_query")).toBe(true);
+    expect(compQuery.includes("query")).toBe(true);
     expect(compQuery.includes("ask")).toBe(false);
 
     const defaultComp = resolveLocalMcpProfile("default,computer");
@@ -84,7 +84,7 @@ describe("local MCP profiles", () => {
     const bareQuery = resolveLocalMcpProfile("query");
     expect(bareQuery.name).toBe("query");
     expect(bareQuery.includes("ask")).toBe(true);
-    expect(bareQuery.includes("scout_query")).toBe(true);
+    expect(bareQuery.includes("query")).toBe(true);
     expect(bareQuery.includes("scua_act")).toBe(true);
   });
 
@@ -92,9 +92,9 @@ describe("local MCP profiles", () => {
     const lean = resolveLocalMcpProfile("lean");
     expect(lean.name).toBe("lean");
     expect(LEAN_PROFILE_TOOLS).toEqual([...SCOUT_MCP_LOCAL_LEAN_TOOLS]);
-    expect(LEAN_PROFILE_TOOLS).toEqual(["ask", "reply", "invocations_wait", "show", "scout_query"]);
+    expect(LEAN_PROFILE_TOOLS).toEqual(["ask", "reply", "wait", "show", "query"]);
     for (const tool of LEAN_PROFILE_TOOLS) expect(lean.includes(tool)).toBe(true);
-    for (const hidden of ["whoami", "agents_search", "sessions_radar", "invocations_get", "providers", "scua_act"]) {
+    for (const hidden of ["whoami", "agent_search", "session_radar", "flight_get", "providers", "scua_act"]) {
       expect(lean.includes(hidden)).toBe(false);
     }
     for (const grant of ["whoami", "agents", "sessions", "flights", "providers", "address"] as const) {
@@ -111,7 +111,7 @@ describe("local MCP profiles", () => {
     expect(leanComp.name).toBe("lean,computer");
     expect(leanComp.includes("ask")).toBe(true);
     expect(leanComp.includes("scua_act")).toBe(true);
-    expect(leanComp.includes("agents_search")).toBe(false);
+    expect(leanComp.includes("agent_search")).toBe(false);
 
     expect(() => resolveLocalMcpProfile("lean,default")).toThrow(/Cannot combine lean/);
     expect(() => resolveLocalMcpProfile("lean,coordination")).toThrow(/Cannot combine lean/);
@@ -141,15 +141,15 @@ describe("local MCP profiles", () => {
   test("tasks compositions include app-only scout_board_snapshot while standalone lean stays at 5 tools", () => {
     const lean = describeLocalMcpProfile("lean", {});
     expect(lean.toolCount).toBe(5);
-    expect(lean.tools).toEqual(["ask", "invocations_wait", "reply", "scout_query", "show"]);
+    expect(lean.tools).toEqual(["ask", "query", "reply", "show", "wait"]);
     expect(lean.tools).not.toContain("scout_board_snapshot");
 
     for (const profileName of ["lean,tasks", "lean,apps,tasks", "lean,board,tasks"]) {
       const resolved = resolveLocalMcpProfile(profileName);
-      expect(resolved.includes("scout_board_read")).toBe(true);
+      expect(resolved.includes("board_read")).toBe(true);
       expect(resolved.includes("scout_board_snapshot")).toBe(true);
       const described = describeLocalMcpProfile(profileName, {});
-      expect(described.tools).toContain("scout_board_read");
+      expect(described.tools).toContain("board_read");
       expect(described.tools).toContain("scout_board_snapshot");
     }
   });

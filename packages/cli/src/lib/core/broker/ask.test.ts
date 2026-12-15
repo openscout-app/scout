@@ -202,7 +202,7 @@ describe("buildScoutAskReceipt", () => {
         },
       },
     });
-    expect(receipt.next?.tool).toBe("agents_search");
+    expect(receipt.next?.tool).toBe("agent_search");
     expect(receipt.error).toEqual({ code: "target_unroutable", message: "no agent matches @nobody" });
   });
 

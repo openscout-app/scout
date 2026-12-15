@@ -1713,7 +1713,7 @@ describe("scoutAskHandler", () => {
         { selector: "vox.harness:claude", agentId: "vox.claude", label: "@vox.harness:claude" },
       ],
       next: {
-        tool: "agents_resolve",
+        tool: "agent_resolve",
         arguments: {
           label: "vox",
           currentDirectory: process.cwd(),

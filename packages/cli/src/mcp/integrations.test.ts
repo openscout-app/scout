@@ -16,18 +16,18 @@ test("local MCP tools delegate setup and status but reject authority and token i
   const [a, b] = InMemoryTransport.createLinkedPair();
   try {
     await Promise.all([client.connect(a), server.connect(b)]);
-    await client.callTool({ name: "integrations_setup", arguments: { provider: "slack", mode: "project_agent", projectPath: "/work/alpha" } });
-    await client.callTool({ name: "integrations_get", arguments: { operationId: "a/b" } });
+    await client.callTool({ name: "integration_setup", arguments: { provider: "slack", mode: "project_agent", projectPath: "/work/alpha" } });
+    await client.callTool({ name: "integration_get", arguments: { operationId: "a/b" } });
     expect(calls).toEqual([
       { path: "/v1/integrations/setup", body: { provider: "slack", mode: "project_agent", projectPath: "/work/alpha" } },
       { path: "/v1/integrations/setup/a%2Fb" },
     ]);
-    const authority = await client.callTool({ name: "integrations_resume", arguments: { operationId: "op", action: "confirm_authority", expectedRevision: 1 } });
+    const authority = await client.callTool({ name: "integration_resume", arguments: { operationId: "op", action: "confirm_authority", expectedRevision: 1 } });
     expect(authority.isError).toBe(true);
-    const tokens = await client.callTool({ name: "integrations_setup", arguments: { provider: "slack", mode: "project_agent", projectPath: "/work/alpha", token: "secret" } });
+    const tokens = await client.callTool({ name: "integration_setup", arguments: { provider: "slack", mode: "project_agent", projectPath: "/work/alpha", token: "secret" } });
     expect(tokens.isError).toBe(true);
     expect(calls).toHaveLength(2);
-    await client.callTool({ name: "integrations_verify", arguments: { operationId: "op", expectedRevision: 5 } });
+    await client.callTool({ name: "integration_verify", arguments: { operationId: "op", expectedRevision: 5 } });
     expect(calls.at(-1)).toEqual({ path: "/v1/integrations/setup/op/verify", body: { expectedRevision: 5 } });
     for (const { name } of (await client.listTools()).tools) expect(SCOUT_MCP_CORE_TOOL_NAMES as readonly string[]).not.toContain(name);
   } finally { await client.close(); await server.close(); }

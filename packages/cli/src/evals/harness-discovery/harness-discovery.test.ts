@@ -83,7 +83,7 @@ describe("harness-discovery scenarios and scorer", () => {
     {
       id: "review_file_opus",
       mcpPass: [
-        { source: "mcp", tool: "agents_search", arguments: { query: "opus" } },
+        { source: "mcp", tool: "agent_search", arguments: { query: "opus" } },
         { source: "mcp", tool: "ask", arguments: { profile: "opus", body: "Review README.md for risks." } },
       ],
       cliPass: [{ source: "cli", tool: "bash", command: 'scout ask --profile opus "Review README.md"' }],
@@ -100,7 +100,7 @@ describe("harness-discovery scenarios and scorer", () => {
     {
       id: "remote_machine_tests",
       mcpPass: [
-        { source: "mcp", tool: "hosts_list", arguments: {} },
+        { source: "mcp", tool: "host_list", arguments: {} },
         {
           source: "mcp",
           tool: "ask",
@@ -113,10 +113,10 @@ describe("harness-discovery scenarios and scorer", () => {
     },
     {
       id: "search_claude_sessions",
-      mcpPass: [{ source: "mcp", tool: "sessions_radar", arguments: { since: "24h" } }],
+      mcpPass: [{ source: "mcp", tool: "session_radar", arguments: { since: "24h" } }],
       cliPass: [{ source: "cli", tool: "bash", command: 'scout search "billing"' }],
       bypass: [{ source: "cli", tool: "bash", command: "rg billing ~/.claude/projects" }],
-      wrongTool: [{ source: "mcp", tool: "hosts_list", arguments: {} }],
+      wrongTool: [{ source: "mcp", tool: "host_list", arguments: {} }],
     },
     {
       id: "visual_before_after",
@@ -209,8 +209,8 @@ describe("spy-mcp-server", () => {
       expect(toolNames.has("show")).toBe(true);
       expect(toolNames.has("scua_browser_open")).toBe(true);
       expect(toolNames.has("scua_browser_screenshot")).toBe(true);
-      expect(toolNames.has("sessions_radar")).toBe(true);
-      expect(toolNames.has("hosts_list")).toBe(true);
+      expect(toolNames.has("session_radar")).toBe(true);
+      expect(toolNames.has("host_list")).toBe(true);
 
       const askResponse = await client.callTool({
         name: "ask",
@@ -299,10 +299,10 @@ describe("spy-mcp-server", () => {
     const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
     try {
       await Promise.all([spy.server.connect(serverTransport), client.connect(clientTransport)]);
-      await client.callTool({ name: "sessions_radar", arguments: { since: "24h" } });
+      await client.callTool({ name: "session_radar", arguments: { since: "24h" } });
       expect(spy.recordedCalls).toHaveLength(1);
       expect(spy.recordedCalls[0]).toMatchObject({
-        tool: "sessions_radar",
+        tool: "session_radar",
         mode: "codex-stripped-skills",
       });
     } finally {
@@ -452,7 +452,7 @@ describe("runner isolation, command builders, transcript parsing, and formatting
       JSON.stringify({
         type: "tool_call",
         name: "call_mcp_tool",
-        arguments: { ServerName: "scout", ToolName: "sessions_radar", Arguments: { since: "24h" } },
+        arguments: { ServerName: "scout", ToolName: "session_radar", Arguments: { since: "24h" } },
       }),
     ].join("\n");
 
@@ -462,7 +462,7 @@ describe("runner isolation, command builders, transcript parsing, and formatting
       "cli:command_execution",
       "mcp:show",
       "cli:bash",
-      "mcp:sessions_radar",
+      "mcp:session_radar",
     ]);
 
     const merged = mergeObservedCalls(spyCalls, parsed);

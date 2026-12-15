@@ -74,7 +74,7 @@ example, not an installed skill. Register it with
 
 ## Surfaces
 
-CLI and MCP (`skills_list`, `skills_run`) use `GET /v1/skills` and
+CLI and MCP (`skill_list`, `skill_run`) use `GET /v1/skills` and
 `POST /v1/skills/run`. Listing returns names, descriptions, source types,
 instruction paths and resource directories. Running takes a name, brief and
 optional target and returns `{receipt, followUrl}`. The ordinary delivery API

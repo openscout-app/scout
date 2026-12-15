@@ -332,17 +332,17 @@ describe("Scout MCP Apps (previews, task lifecycle, persistent panel)", () => {
 
       expect((byName.get("ask")?._meta as any)?.ui?.resourceUri).toBe(SCOUT_FLIGHT_TAIL_APP_URI);
       expect((byName.get("work_start")?._meta as any)?.ui?.resourceUri).toBe(SCOUT_FLIGHT_TAIL_APP_URI);
-      expect((byName.get("invocations_get")?._meta as any)?.ui?.resourceUri).toBe(SCOUT_FLIGHT_TAIL_APP_URI);
-      expect((byName.get("invocations_wait")?._meta as any)?.ui?.resourceUri).toBe(SCOUT_FLIGHT_TAIL_APP_URI);
+      expect((byName.get("flight_get")?._meta as any)?.ui?.resourceUri).toBe(SCOUT_FLIGHT_TAIL_APP_URI);
+      expect((byName.get("wait")?._meta as any)?.ui?.resourceUri).toBe(SCOUT_FLIGHT_TAIL_APP_URI);
       expect((byName.get("show")?._meta as any)?.ui?.resourceUri).toBe(SCOUT_SHOW_PREVIEW_APP_URI);
-      expect((byName.get("sessions_radar")?._meta as any)?.ui?.resourceUri).toBe(SCOUT_RADAR_APP_URI);
+      expect((byName.get("session_radar")?._meta as any)?.ui?.resourceUri).toBe(SCOUT_RADAR_APP_URI);
       expect((byName.get("session_peek")?._meta as any)?.ui?.resourceUri).toBe(SCOUT_RADAR_APP_URI);
-      expect((byName.get("hosts_list")?._meta as any)?.ui?.resourceUri).toBe(SCOUT_RADAR_APP_URI);
-      expect((byName.get("messages_inbox")?._meta as any)?.ui?.resourceUri).toBe(SCOUT_ROOMS_APP_URI);
-      expect((byName.get("messages_channel")?._meta as any)?.ui?.resourceUri).toBe(SCOUT_ROOMS_APP_URI);
+      expect((byName.get("host_list")?._meta as any)?.ui?.resourceUri).toBe(SCOUT_RADAR_APP_URI);
+      expect((byName.get("message_inbox")?._meta as any)?.ui?.resourceUri).toBe(SCOUT_ROOMS_APP_URI);
+      expect((byName.get("message_channel")?._meta as any)?.ui?.resourceUri).toBe(SCOUT_ROOMS_APP_URI);
       expect((byName.get("broker_feed")?._meta as any)?.ui?.resourceUri).toBe(SCOUT_ROOMS_APP_URI);
-      expect((byName.get("rooms_read")?._meta as any)?.ui?.resourceUri).toBe(SCOUT_ROOMS_APP_URI);
-      expect((byName.get("rooms_convene")?._meta as any)?.ui?.resourceUri).toBe(SCOUT_ROOMS_APP_URI);
+      expect((byName.get("room_read")?._meta as any)?.ui?.resourceUri).toBe(SCOUT_ROOMS_APP_URI);
+      expect((byName.get("room_convene")?._meta as any)?.ui?.resourceUri).toBe(SCOUT_ROOMS_APP_URI);
       expect((byName.get("chat_status")?._meta as any)?.ui?.resourceUri).toBe(SCOUT_ROOMS_APP_URI);
       expect((byName.get("chat_catch_up")?._meta as any)?.ui?.resourceUri).toBe(SCOUT_ROOMS_APP_URI);
       expect((byName.get("scua_status")?._meta as any)?.ui?.resourceUri).toBe(SCOUT_VIEWPORT_APP_URI);
@@ -352,7 +352,7 @@ describe("Scout MCP Apps (previews, task lifecycle, persistent panel)", () => {
       expect((byName.get("scua_wm_windows")?._meta as any)?.ui?.resourceUri).toBe(SCOUT_VIEWPORT_APP_URI);
       expect((byName.get("decision_read")?._meta as any)?.ui?.resourceUri).toBe(SCOUT_DECISION_APP_URI);
 
-      const artifactsMeta = byName.get("scout_artifacts")?._meta as any;
+      const artifactsMeta = byName.get("artifact_view")?._meta as any;
       expect(artifactsMeta?.ui?.resourceUri).toBe(SCOUT_ARTIFACTS_APP_URI);
       expect(artifactsMeta?.["com.google.antigravity/ui"]?.entrypoints).toEqual([
         { type: "aux_pane", title: "Scout" },
@@ -418,9 +418,9 @@ describe("Scout MCP Apps (previews, task lifecycle, persistent panel)", () => {
       expect(previewSc.kind).toBe("text");
       expect(previewSc.content).toBe("<div>Scout preview</div>");
 
-      // Entrypoint launch calls scout_artifacts with empty {}
+      // Entrypoint launch calls artifact_view with empty {}
       const artRes = await client.callTool({
-        name: "scout_artifacts",
+        name: "artifact_view",
         arguments: {},
       });
       const artSc = (artRes as any).structuredContent;

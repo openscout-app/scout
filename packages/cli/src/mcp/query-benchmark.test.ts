@@ -5,7 +5,7 @@ import {
   runScoutQueryBenchmark,
 } from "./query-benchmark.ts";
 
-describe("scout_query benchmark harness and kill criterion", () => {
+describe("query benchmark harness and kill criterion", () => {
   test("runs all fixture scenarios end-to-end with 100% semantic equivalence and measurable join savings", async () => {
     const report = await runScoutQueryBenchmark({ mode: "fixture" });
 
@@ -34,7 +34,7 @@ describe("scout_query benchmark harness and kill criterion", () => {
     expect(report.killCriterion.verdict).toBe("keep");
 
     const rendered = formatScoutQueryBenchmarkReport(report);
-    expect(rendered).toContain("scout_query benchmark (fixture)");
+    expect(rendered).toContain("query benchmark (fixture)");
     expect(rendered).toContain("Verdict: KEEP");
   });
 

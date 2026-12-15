@@ -223,7 +223,7 @@ describe("Part 2: Transient broker unavailability vs genuine version skew", () =
 });
 
 describe("Part 3: Zero-polling reactive wakeup ergonomics & MCP progress notifications", () => {
-  test("ask and pending invocations_wait return waitCommand + waitHint, and invocations_wait emits MCP notifications/progress", async () => {
+  test("ask and pending wait return waitCommand + waitHint, and wait emits MCP notifications/progress", async () => {
     const progressEvents: Array<{ progressToken: unknown; progress: number; total?: number; message?: string }> = [];
 
     const { client, close } = await connectMcp({
@@ -273,7 +273,7 @@ describe("Part 3: Zero-polling reactive wakeup ergonomics & MCP progress notific
 
       const waitRes = await client.callTool(
         {
-          name: "invocations_wait",
+          name: "wait",
           arguments: { flightId: "flt-long-1", timeoutSeconds: 1 },
         },
         undefined,

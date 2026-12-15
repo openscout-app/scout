@@ -75,7 +75,7 @@ describe("build-plugins multi-ADE generator", () => {
       expect(profile.split(",")).not.toContain("board");
     }
     const codexBoardSkill = readFileSync(join(REPO_ROOT, "plugins/codex/skills/board/SKILL.md"), "utf8");
-    expect(codexBoardSkill).toContain("scout_board_read");
+    expect(codexBoardSkill).toContain("board_read");
     expect(codexBoardSkill).not.toContain("vb_task_");
     const marketplace = JSON.parse(readFileSync(join(REPO_ROOT, ".agents/plugins/marketplace.json"), "utf8"));
     expect(marketplace.plugins[0].source).toEqual({ source: "local", path: "./plugins/codex" });

@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { createModernScoutHandler, eventBrokerClient, startMcpEventDeliveryWorker } from "./mcp-events.ts";
 import { mcpEventPrincipalSchema } from "@openscout/runtime/client";
 import type { McpEventPrincipal } from "@openscout/protocol";
-import { SCOUT_MCP_CORE_TOOL_NAMES } from "@openscout/protocol";
+import { SCOUT_MCP_CORE_TOOL_NAMES, resolveCanonicalMcpToolName } from "@openscout/protocol";
 import { resolveScoutBrokerUrl } from "../lib/core/broker/service.ts";
 
 import { createScoutMcpServer } from "./scout-mcp.ts";
@@ -278,7 +278,7 @@ export async function startScoutMeshMcpBridge(
   options: ScoutMeshMcpBridgeOptions,
 ): Promise<ScoutMeshMcpBridgeHandle> {
   const log = options.log ?? (() => {});
-  const allowedTools = new Set(options.toolNames);
+  const allowedTools = new Set(options.toolNames.map(name => resolveCanonicalMcpToolName(name)));
 
   let socket: WebSocket | null = null;
   let closed = false;

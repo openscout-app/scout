@@ -44,7 +44,7 @@ describe("formatScoutAskReceiptError", () => {
       ok: false,
       state: "failed",
       ids: {},
-      next: { tool: "agents_search", arguments: {}, reason: "No agent matches @nobody. Find a routable target, then retry the ask." },
+      next: { tool: "agent_search", arguments: {}, reason: "No agent matches @nobody. Find a routable target, then retry the ask." },
       error: { code: "target_unroutable", message: "no agent matches @nobody" },
     }, "@nobody");
     expect(rendered.match(/o agent matches @nobody/gu)).toHaveLength(1);

@@ -1378,7 +1378,7 @@ test("the isolated retained Scout candidate is normalized and passes the exact a
     assert.equal(packedManifest.status, 0, packedManifest.stderr);
     assert.doesNotMatch(packedManifest.stdout, /workspace:/);
 
-    // Both the lean scout_query sandbox and background indexing require standalone worker entries.
+    // Both the lean query sandbox and background indexing require standalone worker entries.
     rmSync(sandboxWorkerPath);
     rmSync(knowledgeIndexChildPath);
     const missingChildPack = spawnSync("npm", ["pack", "--ignore-scripts", "--pack-destination", fixture], {

@@ -216,7 +216,7 @@ if ((result.status ?? 1) !== 0) {
 }
 
 // Standalone tiny worker entries stay isolated so they do not pull runtime
-// chunks into worker threads. The lean profile serves scout_query out of
+// chunks into worker threads. The lean profile serves query out of
 // the box, so its isolated QuickJS worker must also ship in a clean install.
 mkdirSync(runtimeOutputDirectory, { recursive: true });
 for (const [label, source, output] of [

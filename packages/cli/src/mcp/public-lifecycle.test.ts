@@ -89,7 +89,8 @@ for (const mode of ["mcp", "channel"] as const) for (const shutdown of ["EOF", "
       send(child, { jsonrpc: "2.0", method: "notifications/initialized" });
       send(child, { jsonrpc: "2.0", id: 2, method: "tools/list" });
       const tools = (await response(2)).result.tools;
-      expect(tools.some((t: any) => t.name === (mode === "mcp" ? "current_reply_context" : "scout_send"))).toBe(true);
+      expect(tools.some((t: any) => t.name === (mode === "mcp" ? "current_reply_context" : "send"))).toBe(true);
+      // The channel server still answers its legacy name scout_send.
       send(child, { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: mode === "mcp" ? "current_reply_context" : "scout_send", arguments: {} } });
       const called = (await response(3)).result;
       expect(called.isError === true).toBe(mode === "channel"); // channel validates the request, without sending a message

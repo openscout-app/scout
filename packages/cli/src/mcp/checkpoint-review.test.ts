@@ -80,7 +80,7 @@ function makeFixtureCheckpoint(overrides: Partial<ScoutCheckpoint> = {}): ScoutC
   };
 }
 
-const TOOL = "scout_checkpoint_review";
+const TOOL = "checkpoint_review";
 const REVIEW = { id: "sample-review", outcome: "completed" } as const;
 const OTHER_CATALOG = { "1.0": { supportedCatalogIds: ["https://example.invalid/other"] } };
 const legacyOffer = (rendererCapabilities: unknown) => ({ a2ui: { rendererCapabilities } });

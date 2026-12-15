@@ -48,7 +48,7 @@ describe("operation CLI & MCP projections", () => {
     expect(help).toContain("scout room convene <title> [options]");
     expect(help).toContain("--join-timeout-seconds");
     expect(help).toContain("API: POST /v1/rooms/convene");
-    expect(help).toContain("MCP: rooms_convene");
+    expect(help).toContain("MCP: room_convene");
   });
 
   test("projects DEFINED_OPERATIONS into MCP tools and calls the broker HTTP endpoints", async () => {
@@ -65,22 +65,22 @@ describe("operation CLI & MCP projections", () => {
       await Promise.all([server.connect(b), client.connect(a)]);
       const { tools } = await client.listTools();
       const names = tools.map((t) => t.name).sort();
-      expect(names).toEqual(["rooms_convene", "rooms_convene_status", "rooms_read", "rooms_say"]);
+      expect(names).toEqual(["room_convene", "room_convene_status", "room_read", "room_say"]);
 
       await client.callTool({
-        name: "rooms_convene",
+        name: "room_convene",
         arguments: { title: "demo", participants: ["operator"] },
       });
       await client.callTool({
-        name: "rooms_convene_status",
+        name: "room_convene_status",
         arguments: { id: "cnv-123", reconcile: true },
       });
       await client.callTool({
-        name: "rooms_read",
+        name: "room_read",
         arguments: { room: "demo", limit: 10 },
       });
       await client.callTool({
-        name: "rooms_say",
+        name: "room_say",
         arguments: { room: "demo", body: "hi there" },
       });
 

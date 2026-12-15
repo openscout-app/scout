@@ -630,7 +630,7 @@ export class VercelBoardRoomRouter {
         `Latest message [${latest.id}] from ${sender}:`,
         ...quoteLines(latest.text),
         "",
-        `Reply in this thread with \`rooms_say\` (or \`scout room say\`) using room "${roomRef}" and replyToMessageId "${lane.threadRootId}" (as "${lane.agentId}").`,
+        `Reply in this thread with \`room_say\` (or \`scout room say\`) using room "${roomRef}" and replyToMessageId "${lane.threadRootId}" (as "${lane.agentId}").`,
       );
 
       const response = await this.deps.deliver({

@@ -340,7 +340,7 @@ function hydrate(result: any) {
   rawData = sc;
   if (typeof sc.channel === "string" && sc.channel) channelName = sc.channel;
   if (typeof sc.roomId === "string" && sc.roomId) roomId = sc.roomId;
-  if (sc._operation === "rooms_read" || sc._operation === "rooms_convene" || sc.room || sc.roomId) {
+  if (sc._operation === "room_read" || sc._operation === "room_convene" || sc.room || sc.roomId) {
     view = "room";
   } else if (sc.view === "chat_status" || sc.view === "chat_catch_up" || Array.isArray(sc.subscriptions)) {
     view = Array.isArray(sc.messages) ? "inbox" : "chat";

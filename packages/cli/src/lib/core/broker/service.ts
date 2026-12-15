@@ -399,7 +399,7 @@ export type ScoutFlightRecord = {
 /**
  * Minimal compatibility shape returned by `GET /v1/invocations/:id/lifecycle`.
  * The rich `ScoutInvocationLifecycle` projection was removed in the ask-overbuild
- * simplification (Phase 2); the invocations_get/wait tools read the flight first
+ * simplification (Phase 2); the flight_get/wait tools read the flight first
  * and only used this as a fallback (targetAgentId). Mirror of the broker's
  * `InvocationLifecycleSummary`.
  */

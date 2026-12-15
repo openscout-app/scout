@@ -236,7 +236,7 @@ export interface FlightBriefSummary {
 
 /**
  * Canonical compact flight projection shared by runtime `/v1/brief` and MCP
- * `scout_query` so both surfaces derive `waitingOnKind` and `labels` identically.
+ * `query` so both surfaces derive `waitingOnKind` and `labels` identically.
  */
 export function projectFlightBriefSummary(
   flight: Pick<FlightRecord, "id" | "invocationId" | "requesterId" | "targetAgentId"> & {

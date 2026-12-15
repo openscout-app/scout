@@ -8,35 +8,36 @@ import { RuntimeHttpClient } from "./http-client.ts";
 
 // Same valid request for both SDK surfaces. No tool may silently disappear.
 const cases: Record<string, Record<string, unknown>> = {
-  sessions_attach: { nativeSessionId: "native" }, sessions_get: { sessionId: "s" }, sessions_poll: { sessionId: "s" },
-  sessions_ack: { sessionId: "s", deliveryId: "d" },
-  whoami: {}, feedback_send: { note: "note", localOnly: true }, messages_inbox: {}, messages_channel: { channel: "room" },
+  session_attach: { nativeSessionId: "native" }, session_get: { sessionId: "s" }, session_poll: { sessionId: "s" },
+  session_ack: { sessionId: "s", deliveryId: "d" },
+  whoami: {}, feedback_send: { note: "note", localOnly: true }, message_inbox: {}, message_channel: { channel: "room" },
   broker_feed: {}, tail_events: {}, current_reply_context: {}, reply: { body: "reply", to: "m" },
-  agents_search: { query: "target" }, agents_resolve: { label: "target" }, ask: { to: "id:target", body: "work" },
-  invocations_get: { flightId: "f" },
-  invocations_wait: { flightId: "f", timeoutSeconds: 1 }, labels_brief: { label: "label" }, labels_feed: { label: "label" },
+  agent_search: { query: "target" }, agent_resolve: { label: "target" }, ask: { to: "id:target", body: "work" },
+  flight_get: { flightId: "f" },
+  wait: { flightId: "f", timeoutSeconds: 1 }, label_brief: { label: "label" }, label_feed: { label: "label" },
   work_update: { work: { workId: "w", state: "working" } },
   work_move: { workId: "w", to: "doing" }, work_review: { workId: "w", moveId: "mv", revision: 1, verdict: "confirm" },
   work_retry: { workId: "w", attempt: 1 },
   work_lifecycle: { workId: "w" },
 };
-const actorTools = new Set(["sessions_attach", "sessions_get", "sessions_poll", "sessions_ack", "whoami",
-  "feedback_send", "messages_inbox", "broker_feed", "reply", "ask", "work_update", "work_move", "work_review"]);
+const EXTERNAL_SESSION_TOOLS = new Set(["session_attach", "session_get", "session_poll", "session_ack"]);
+const actorTools = new Set(["session_attach", "session_get", "session_poll", "session_ack", "whoami",
+  "feedback_send", "message_inbox", "broker_feed", "reply", "ask", "work_update", "work_move", "work_review"]);
 function stdioIdentity(name: string, calls: any[], result: any): unknown {
   if (name === "whoami") return result.structuredContent?.defaultSenderId;
   const input = calls[0];
-  if (name.startsWith("sessions_")) return input?.ownerId;
+  if (EXTERNAL_SESSION_TOOLS.has(name)) return input?.ownerId;
   if (name === "feedback_send") return input?.reporter?.agentId;
-  if (name === "messages_inbox") return input?.participantId;
+  if (name === "message_inbox") return input?.participantId;
   if (name === "broker_feed") return input?.agentId;
   if (name === "work_update" || name === "work_move" || name === "work_review") return input?.actorId;
   return input?.senderId;
 }
 function httpIdentity(name: string, calls: any[], result: any): unknown {
   if (name === "whoami") return result.structuredContent?.defaultSenderId;
-  if (name.startsWith("sessions_")) return calls[0]?.body?.ownerId;
+  if (EXTERNAL_SESSION_TOOLS.has(name)) return calls[0]?.body?.ownerId;
   if (name === "feedback_send") return calls[0]?.body?.principal?.agentId;
-  if (name === "messages_inbox") return calls[0]?.query?.participantId;
+  if (name === "message_inbox") return calls[0]?.query?.participantId;
   if (name === "broker_feed") return calls[0]?.query?.agentId;
   if (name === "work_update" || name === "work_move" || name === "work_review") return calls.find(c => c.path.startsWith("/v1/work/"))?.body?.actorId;
   if (name === "reply") return calls.find(c => c.path === "/v1/messages/reply")?.body?.senderId;

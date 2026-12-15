@@ -224,7 +224,7 @@ trusted clients. Use MCP `tools/list` to read tool names and input schemas.
 
 For delegated work, call `ask` with `currentDirectory`, `projectPath`, a task
 `body`, and the `harness`. With `replyMode: "notify"`, keep `ids.flightId` and
-follow it with `invocations_get` or a bounded `invocations_wait`. If
+follow it with `flight_get` or a bounded `wait`. If
 `notification.status` is `not_scheduled`, follow the flight yourself. Add context
 with `ref` and the returned task handle, or start a new task with `targetSessionId`
 and an exact session that Scout supplied. Agent-card targets start fresh
