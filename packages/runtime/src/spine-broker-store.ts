@@ -189,6 +189,24 @@ export type SpineBrokerStoreOptions = {
  * `WorkerSQLiteProjection` background replay.
  */
 export class SpineBrokerStore {
+  eventRecoveryPage(after: number) {
+    const { changes, lastSeq, hasMore } = this.options.kernel.reader.changes({ after });
+    const entries: BrokerJournalEntry[] = [];
+    for (const change of changes) {
+      if (change.op !== "put") continue;
+      if (change.coll === "flight") {
+        const flight = this.getFlight(change.id);
+        if (flight) entries.push({ kind: "flight.record", flight });
+      } else if (change.coll === "message") {
+        const message = this.getMessage(change.id);
+        if (message) entries.push({ kind: "message.record", message });
+      } else if (change.coll === "endpoint" && change.record && !("refOnly" in change.record)) {
+        entries.push({ kind: "agent.endpoint.upsert", endpoint: spineRecordToEndpoint(change.record) });
+      }
+    }
+    return { entries, lastSeq, hasMore };
+  }
+
   private readonly mirror;
   private durableWriteQueue = Promise.resolve();
 

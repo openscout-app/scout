@@ -785,6 +785,7 @@ export function createBrokerHttpRouter(
   const readSessionMaterials = createSessionMaterialsRead({ nodeId, readCache: deps.readObservedSessionCache,
     readEndpoints: runtime.peek ? () => runtime.peek!().endpoints : undefined });
   const sessionBriefDeps: SessionBriefReadDeps = {
+    onActivity: (harness, sessionId, state) => deps.mcpEvents?.observeSession({ host: nodeId, harness, sessionId, state }),
     nodeId,
     readCache: deps.readObservedSessionCache,
     readEndpoints: runtime.peek ? () => runtime.peek!().endpoints : undefined,

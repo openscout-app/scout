@@ -315,7 +315,8 @@ import {
 import { clearGitBranchCache, readRelayAgentOverrides, resolveRuntimeScoutCliInvocation, writeRelayAgentOverrides } from "./setup.js";
 import { HarnessHooks, resolveClaudeSettingsPath } from "./harness-hooks.js";
 import { LIFECYCLE_HOOK_WRAPPER, LifecycleHooks } from "./lifecycle/install.js";
-import { onLifecycle } from "./lifecycle/index.js";
+import { lifecycleObservation } from "./broker-session-lifecycle-events.js";
+import { onLifecycle, observeLifecycle } from "./lifecycle/index.js";
 import { resolveRawLifecycle } from "./lifecycle/raw.js";
 import { replayLifecycleSpool } from "./lifecycle/spool.js";
 import { recordScoutFlight } from "./lifecycle/scout-flights.js";
@@ -1041,12 +1042,26 @@ const jetStreamService: BrokerJetStreamService | null = null;
 const operatorHub = new OperatorHubStore(join(supportDirectory, "operator-hub.json"));
 const mcpEvents = process.env.OPENSCOUT_MCP_EVENTS === "1" && sharedControlPlaneStore
   ? new BrokerMcpEvents(sharedControlPlaneStore.routeAliasDatabase, {
-      flight: (id) => runtime.flight(id),
+      spine: { head: () => spineBridge.kernel.reader.head(), page: after => durableStore.eventRecoveryPage(after) },
+      ownsSession: (p, id) => runtime.endpointsForAgent(p.agentId, { nodeId, includeOffline: true }).some(e => e.sessionId === id),
+      wake: async (p, sessionId, notice) => {
+        const endpoint = runtime.endpointsForAgent(p.agentId, { nodeId }).find(e => e.sessionId === sessionId);
+        if (!endpoint) return false;
+        // Do not turn untrusted summaries or message text into prompts.
+        const { subject, seq, ts, state, flightId } = notice;
+        return (await deliverInPlace({ sessionId, harness: endpoint.harness, requireExactHarness: true,
+          body: "Scout event: " + JSON.stringify({ subject, seq, ts, state, flightId }) })).ok;
+      },
+      flight: (id) => runtime.flight(id) ?? durableStore.getFlight(id),
       work: (id) => runtime.collaborationRecord(id),
       channel: (id) => runtime.conversation(id),
     }, { permits: (principal, target) => operatorHub.permits(principal, { ...target, host: nodeId }) })
   : undefined;
 mcpEventsRef = mcpEvents;
+if (mcpEvents) observeLifecycle(event => {
+  const observation = lifecycleObservation(event);
+  if (observation) mcpEvents.observeSession(observation);
+});
 const runDurableWrite = durableStore.runWrite;
 const commitDurableEntries = durableStore.commitEntries;
 const applyProjectedEntries = durableStore.applyProjectedEntries;
@@ -3735,6 +3750,8 @@ const permissionService = new BrokerPermissionService({
   // and rings as a permission request, and a tap opens the request.
   notify: (invocation, record, prompt) => {
     const flightId = runtime.flightForInvocation(invocation.id)?.id;
+    if (prompt.sessionId && prompt.harness) mcpEvents?.observeSession({ host: nodeId, harness: prompt.harness,
+      sessionId: prompt.sessionId, state: "waiting_for_approval", flightId });
     const context = shapeAttentionContext(invocation.task, "task");
     let view = prompt.view ?? permissionDialogView(prompt.text);
     if (!prompt.view && context) {
@@ -3834,6 +3851,8 @@ const nativePermissions = new NativePermissionRequests({
   // Structured Claude PermissionRequest hooks own Scout-launched Claude sessions too
   // (superseding tmux pane scraping); never skip them as `scout_managed`.
   notify: ({ requestId, prompt, actorId, view }) => {
+    if (prompt.sessionId && prompt.harness) mcpEvents?.observeSession({ host: nodeId, harness: prompt.harness,
+      sessionId: prompt.sessionId, state: "waiting_for_approval" });
     const verdict = runtime.collaborationRecord(requestId)?.metadata?.permissionVerdict as Record<string, unknown> | undefined;
     operatorAttentionService.queuePermissionRequest({
       requestId, text: prompt.text, view: withSignalLine(view, verdict), agentId: actorId, requesterNodeId: nodeId,
@@ -3843,6 +3862,7 @@ const nativePermissions = new NativePermissionRequests({
     });
   },
   notifyQuestion: ({ itemId, ask, actorId, view }) => {
+    mcpEvents?.observeSession({ host: nodeId, harness: ask.harness, sessionId: ask.sessionId, state: "waiting_for_approval" });
     operatorAttentionService.queueNativeQuestion({
       itemId,
       view,
@@ -3999,6 +4019,8 @@ function auditPermissionDecision(entry: PermissionDecisionLog): void {
     rule: ruleName,
   });
   if (entry.decision === "answered" || entry.decision === "denied" || entry.decision === "closed") {
+    if (request?.sessionId && request.native?.harness) mcpEvents?.observeSession({ host: nodeId,
+      harness: request.native.harness, sessionId: request.sessionId, state: "working" });
     operatorAttentionService.queuePermissionResolvedNotice({
       requestId: entry.requestId,
       ...(request?.sessionId ? { sessionId: request.sessionId } : {}),
