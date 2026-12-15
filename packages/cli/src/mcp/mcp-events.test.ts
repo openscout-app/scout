@@ -95,3 +95,28 @@ test("event lifecycle crosses the SDK facade, durable broker and signed delivery
     expect(service.claim(principal.ownerKey, principal.node)).toBeNull();
   } finally { await handler.close(); db.close(); }
 });
+
+test("subject subscriptions use authenticated poll and SSE pages", async () => {
+  const { BrokerMcpEvents } = await import("@openscout/runtime/client");
+  const { Database } = await import("bun:sqlite");
+  const db = new Database(":memory:");
+  const flight = { id: "f", requesterId: principal.agentId, targetAgentId: "b", invocationId: "i", state: "completed" as const };
+  const service = new BrokerMcpEvents(db, { flight: () => flight, work: () => undefined, channel: () => undefined });
+  const handler = await createModernScoutHandler(principal, new McpServer({ name: "scout", version: "test" }), async body => {
+    expect(body.principal).toBe(principal);
+    if (body.method === "events/subscribe") return service.subscribe(principal, body.params);
+    if (body.method === "events/list") return service.list();
+    const { subscriptionId } = body.params as { subscriptionId: string };
+    return body.method === "events/poll" ? service.poll(principal, subscriptionId) : service.stream(principal, subscriptionId);
+  });
+  try {
+    const sub = await handler.fetch(modernRequest("events/subscribe", { subject: "flight.*.completed", once: true, delivery: { mode: "poll" } }));
+    const { result: { id: subscriptionId } } = await sub.json() as { result: { id: string } };
+    const page = await handler.fetch(modernRequest("events/poll", { subscriptionId }));
+    expect(await page.json()).toMatchObject({ result: { events: [] } });
+    service.capture([{ kind: "flight.record", flight }]);
+    const stream = await handler.fetch(modernRequest("events/stream", { subscriptionId }));
+    expect(stream.headers.get("content-type")).toContain("text/event-stream");
+    expect(await stream.text()).toContain("flight.f.completed");
+  } finally { await handler.close(); db.close(); }
+});

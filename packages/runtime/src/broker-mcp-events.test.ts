@@ -23,11 +23,14 @@ function fixture(post?: WebhookPost, permits?: NonNullable<ConstructorParameters
   const channel = { id: "channel:a", kind: "channel", participantIds: [p.agentId] } as ConversationDefinition;
   const flights = new Map<string, FlightRecord>();
   const work = new Map<string, CollaborationRecord>();
-  const resources = { channel: (id: string) => id === channel.id ? channel : undefined, flight: (id: string) => flights.get(id), work: (id: string) => work.get(id) };
+  const notices: string[] = [];
+  const resources = { ownsSession: (who: McpEventPrincipal, id: string) => who.agentId === p.agentId && id === "s1",
+    wake: async (_who: McpEventPrincipal, _id: string, event: { subject: string }) => { notices.push(event.subject); return true; },
+    channel: (id: string) => id === channel.id ? channel : undefined, flight: (id: string) => flights.get(id), work: (id: string) => work.get(id) };
   const options = { permits, now: () => now, post: post ?? (async (_url: string, body: string) => { verified++; return { status: 200, body: JSON.stringify({ challenge: JSON.parse(body).challenge }) }; }) };
   let service = new BrokerMcpEvents(db, resources, options);
   cleanup.push(() => { db.close(); rmSync(dir, { recursive: true, force: true }); });
-  return { get service() { return service; }, get db() { return db; }, get now() { return now; }, get verified() { return verified; }, channel, flights, work,
+  return { notices, resources, get service() { return service; }, get db() { return db; }, get now() { return now; }, get verified() { return verified; }, channel, flights, work,
     advance: (ms: number) => { now += ms; }, restart: () => { db.close(); db = new Database(join(dir, "events.sqlite")); service = new BrokerMcpEvents(db, resources, options); } };
 }
 
@@ -207,4 +210,95 @@ test("principal destination policy precedes verification and is rechecked before
   allowed = false;
   expect(f.service.prepare(job.id, job.lease)).toBeNull();
   expect(f.service.isActive(job.id, job.lease)).toBe(false);
+});
+
+const poll = { mode: "poll" };
+const session = { host: "host", harness: "codex", sessionId: "s1" };
+test("subject poll resumes after the last read across restart, filtering foreign flights and duplicate commits", async () => {
+  const f = fixture();
+  const { id } = await f.service.subscribe(p, { subject: "flight.>", delivery: poll });
+  for (const state of ["failed", "cancelled", "completed"] as const) {
+    const flight = { id: state, invocationId: "i", requesterId: state === "failed" ? "other" : p.agentId, targetAgentId: "b", state };
+    f.flights.set(state, flight);
+    f.service.capture([{ kind: "flight.record", flight }, { kind: "flight.record", flight }]);
+    if (state === "cancelled") expect(f.service.poll(p, id)).toMatchObject({ events: [{ subject: "flight.cancelled.cancelled" }], cursor: "1" });
+  }
+  f.restart();
+  expect(() => f.service.poll({ ...p, id: "foreign" }, id)).toThrow();
+  expect(f.service.claim(p.ownerKey, p.node)).toBeNull();
+  expect(f.service.poll(p, id)).toMatchObject({ events: [{ subject: "flight.completed.completed", seq: 2, flightId: "completed" }], cursor: "2" });
+  expect(f.service.poll(p, id)).toMatchObject({ events: [], cursor: "2" });
+  await f.service.unsubscribe(p, { subscriptionId: id });
+  expect(() => f.service.poll(p, id)).toThrow();
+});
+
+test("session stream wakes on transitions, not repeated observations; once expires on read", async () => {
+  const f = fixture();
+  const { id } = await f.service.subscribe(p, { subject: "session.*.*.*.idle", once: true, delivery: poll });
+  const pending = f.service.stream(p, id);
+  const all = await f.service.subscribe(p, { subject: "session.>", delivery: poll });
+  for (const state of ["idle", "working", "working", "idle", "idle"]) f.service.observeSession({ ...session, state });
+  expect(await pending).toMatchObject({ done: true, events: [{ subject: "session.host.codex.s1.idle" }] });
+  expect(() => f.service.poll(p, id)).toThrow();
+  expect(f.service.poll(p, all.id).events.map(e => e.state)).toEqual(["working", "idle"]);
+});
+
+test("session delivery binds the target to the principal and removes once after success", async () => {
+  const f = fixture();
+  const input = { subject: "session.*.*.*.waiting_for_approval", once: true, delivery: { mode: "session", targetSessionId: "s1" } };
+  await expect(f.service.subscribe({ ...p, agentId: "other" }, input)).rejects.toThrow();
+  const { id } = await f.service.subscribe(p, input);
+  for (const state of ["waiting_for_approval", "working", "waiting_for_approval"]) f.service.observeSession({ ...session, state });
+  await new Promise<void>(resolve => setImmediate(resolve));
+  expect(f.notices).toEqual(["session.host.codex.s1.waiting_for_approval"]);
+  await expect(f.service.unsubscribe(p, { subscriptionId: id })).rejects.toThrow();
+});
+
+test("subject delivery rechecks policy, enforces TTL and settles webhook once only on success", async () => {
+  let allowed = true;
+  const f = fixture(undefined, (_, target) => allowed || target.resourceId !== "s1");
+  const { id } = await f.service.subscribe(p, { subject: "session.>", delivery: poll, ttlMs: 100 });
+  const webhook = await f.service.subscribe(p, { subject: "session.>", once: true, delivery: subscribe().delivery });
+  f.service.observeSession({ ...session, state: "working" });
+  allowed = false;
+  expect(() => f.service.poll(p, id)).toThrow("revoked");
+  allowed = true;
+  const job = f.service.claim(p.ownerKey, p.node)!;
+  expect(JSON.parse(job.body).state).toBe("working");
+  f.service.settle(job.id, job.lease, 200);
+  await expect(f.service.unsubscribe(p, { subscriptionId: webhook.id })).rejects.toThrow();
+  f.advance(101);
+  expect(() => f.service.poll(p, id)).toThrow();
+});
+
+test("startup reconciles a Spine commit missed before outbox capture", async () => {
+  const f = fixture();
+  let seq = 3;
+  const flight: FlightRecord = { id: "f1", requesterId: p.agentId, targetAgentId: "b", invocationId: "i", state: "completed" };
+  f.flights.set("f1", flight);
+  const resources = { ...f.resources, spine: { head: () => ({ storeId: "store", storeEpoch: 1, seq }),
+    page: (after: number) => {
+      expect(after).toBe(3);
+      return { entries: [{ kind: "flight.record" as const, flight }], lastSeq: seq, hasMore: false };
+    } } };
+  const start = () => new BrokerMcpEvents(f.db, resources, { now: () => f.now });
+  const { id } = await start().subscribe(p, { subject: "flight.f1.completed", delivery: poll });
+  seq++;
+  expect(start().poll(p, id).events).toMatchObject([{ flightId: "f1" }]);
+  expect(start().poll(p, id).events).toEqual([]);
+});
+
+test("custom sources cannot forge reserved subjects and scoped work transitions retain state", async () => {
+  const f = fixture();
+  const { id } = await f.service.subscribe(p, { subject: ">", delivery: poll });
+  expect(() => f.service.publishCustom("flight.f.completed")).toThrow();
+  f.service.publishCustom("ext.ci.built");
+  f.service.publishCustom("custom.deploy");
+  for (const state of ["working", "waiting", "waiting", "done"]) {
+    const record = { id: "w", kind: "work_item", title: "task", createdById: p.agentId, state, updatedAt: f.now } as CollaborationRecord;
+    f.work.set(record.id, record);
+    f.service.capture([{ kind: "collaboration.record", record }]);
+    f.advance(61_000);
+  }
+  expect(f.service.poll(p, id).events.map(e => e.subject)).toEqual(["ext.ci.built", "custom.deploy", "work.w.waiting", "work.w.completed"]);
 });

@@ -51,7 +51,14 @@ export async function createModernScoutHandler(principal: McpEventPrincipal, leg
     if (rpc?.method === method && typeof rpc.params?.name === "string" && request.headers.get("mcp-name") !== rpc.params.name) {
       return Response.json({ jsonrpc: "2.0", id: rpc.id ?? null, error: { code: -32020, message: "Mcp-Name must match the event name" } }, { status: 400 });
     }
-    return handler.fetch(request, { parsedBody: rpc });
+    const response = await handler.fetch(request, { parsedBody: rpc });
+    // A bounded SSE page uses the same authenticated SDK path as a poll.
+    // Reconnect with the subscription id; the broker owns the read cursor.
+    if (method !== "events/stream" || !request.headers.get("accept")?.includes("text/event-stream") || !response.ok) return response;
+    const data = JSON.stringify(await response.json());
+    return new Response("event: message\ndata: " + data + "\n\n", {
+      headers: { "content-type": "text/event-stream", "cache-control": "no-store" },
+    });
   }
   return { fetch: fetchEventRequest, async close() { await handler.close(); await client.close(); await legacy.close(); } };
 }
