@@ -5,7 +5,14 @@
  * Two supervision trees make up a running OpenScout:
  *
  *   launchd        -> scoutd -> base/probes -> pairing/broker/edge -> web
- *   LaunchServices -> Scout  -> embedded ScoutMenu
+ *   LaunchServices -> Scout.app (Scout Desktop) -> ScoutDesk menu helper
+ *
+ * Scout Desktop also carries ScoutComputer.app, whose agent runs under its own
+ * launch agent (app.openscout.scout.computer). It is filed in the `computer`
+ * layer for reporting and is neither stopped nor required here: `scout
+ * computer` owns it. The retired Swift Scout.app embedded ScoutMenu instead of
+ * ScoutDesk; it is still managed when it is the bundle in use, and a ScoutMenu
+ * left running beside Scout Desktop is reported as retired.
  *
  * They tear down differently and the difference is load-bearing. The launchd
  * tree is *supervised*: killing a child directly only makes its owner start a
@@ -27,6 +34,16 @@ import { existsSync, statSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
 
 import { classifyScoutBridgeCommand } from "@openscout/runtime/routing";
+
+import {
+  classifyScoutBundleId,
+  classifyScoutProcessCommand,
+  RETIRED_SCOUT_MENU_EXECUTABLE_NAME,
+  RETIRED_SCOUT_MENU_HELPER_RELATIVE,
+  SCOUT_DESK_EXECUTABLE_NAME,
+  SCOUT_DESKTOP_LEGACY_APP_NAME,
+  scoutDesktopHelperPaths,
+} from "../lib/host/app-identity.ts";
 
 export type ProcessRecord = {
   pid: number;
@@ -53,7 +70,8 @@ export type LifecycleLayerName =
   | "app"
   | "menu"
   | "pairing"
-  | "bridge";
+  | "bridge"
+  | "computer";
 
 /** Leaf-first. The launchd tree is bootout'd as a unit before its sweep. */
 export const SUPERVISED_LAYERS: LifecycleLayerName[] = ["bridge", "pairing", "web", "edge", "broker", "probes", "base", "scoutd"];
@@ -63,6 +81,8 @@ export const OPTIONAL_SUPERVISED_LAYERS: LifecycleLayerName[] = ["bridge"];
 export const REQUIRED_SUPERVISED_LAYERS: LifecycleLayerName[] = SUPERVISED_LAYERS
   .filter((layer) => !OPTIONAL_SUPERVISED_LAYERS.includes(layer));
 export const LAUNCH_SERVICES_LAYERS: LifecycleLayerName[] = ["menu", "app"];
+/** Reported, never stopped or required: Scout Computer belongs to `scout computer`. */
+export const REPORTED_LAYERS: LifecycleLayerName[] = ["computer"];
 
 export const SCOUT_LAUNCHD_LABEL = "app.openscout";
 
@@ -84,12 +104,22 @@ export function resolveLaunchdLabel(env: NodeJS.ProcessEnv = process.env): strin
   return mode === "custom" ? "app.openscout.custom" : SCOUT_LAUNCHD_LABEL;
 }
 
+/** Scout Desktop (Electron), or the retired Swift Scout.app. */
+export type AppBundleKind = "desktop" | "retired-swift-app";
+
 export type AppBundlePaths = {
+  /** Which app this bundle is. Omitted in older fixtures: the Swift layout. */
+  kind?: AppBundleKind;
   appBundlePath: string;
+  /** ScoutDesk.app in Scout Desktop; ScoutMenu.app in the retired Swift app. */
   menuBundlePath: string;
   /** Absolute path to the app binary. Resolved, never assumed from the bundle name. */
   appExecutable: string;
   menuExecutable: string;
+  /** Every executable path the menu helper may run from (older helper names included). */
+  menuExecutables?: string[];
+  /** ScoutComputer.app inside Scout Desktop, or null when the bundle has none. */
+  computerBundlePath?: string | null;
   /**
    * The checkout whose `packages/cli/bin/scoutd` this suite supervises, or null
    * for an installed bundle that owns no checkout.
@@ -102,11 +132,12 @@ export type AppBundlePaths = {
    */
   serviceRoot: string | null;
   /**
-   * True for legacy Scout.app bundles that embed Contents/Library/LoginItems/ScoutMenu.app.
-   * False for Electron Scout Desktop.app, which owns its menu bar item in-process.
+   * Whether a started app must have its menu helper running. The Swift app
+   * always runs its embedded ScoutMenu. Scout Desktop carries ScoutDesk but
+   * starts it on demand (and as a login item), so its absence is healthy.
    * Defaults to true when omitted in test fixtures.
    */
-  hasEmbeddedMenu?: boolean;
+  menuRequired?: boolean;
 };
 
 export type LifecycleProcess = ProcessRecord & {
@@ -125,6 +156,11 @@ export type LifecycleTree = {
   layers: Record<LifecycleLayerName, LifecycleProcess[]>;
   /** Matched a layer by name but not by path. Reported, never killed. */
   foreign: LifecycleProcess[];
+  /**
+   * Retired Scout helpers (ScoutMenu) running beside Scout Desktop. They draw a
+   * second menu bar icon. Reported, never killed.
+   */
+  retired: LifecycleProcess[];
   expected: AppBundlePaths;
 };
 
@@ -139,6 +175,7 @@ const EMPTY_LAYERS = (): Record<LifecycleLayerName, LifecycleProcess[]> => ({
   menu: [],
   pairing: [],
   bridge: [],
+  computer: [],
 });
 
 /**
@@ -171,17 +208,80 @@ export function serviceRootForBundle(appBundlePath: string): string | null {
   return existsSync(scoutdPathForRoot(root)) ? root : null;
 }
 
-export function resolveAppBundlePaths(appBundlePath: string): AppBundlePaths {
-  const menuBundlePath = join(appBundlePath, "Contents", "Library", "LoginItems", "ScoutMenu.app");
-  const hasEmbeddedMenu = existsSync(menuBundlePath);
+export function readBundleIdentifier(bundlePath: string): string | null {
+  const result = spawnSync(
+    "/usr/libexec/PlistBuddy",
+    ["-c", "Print :CFBundleIdentifier", join(bundlePath, "Contents", "Info.plist")],
+    { encoding: "utf8" },
+  );
+  const id = (result.stdout ?? "").trim();
+  return (result.status ?? 1) === 0 && id.length > 0 ? id : null;
+}
+
+/**
+ * Which app a bundle is: by bundle id, and by its helper layout when the id
+ * cannot be read (a checkout build mid-write, a test fixture).
+ */
+export function appBundleKind(
+  appBundlePath: string,
+  options: { bundleId?: string | null; pathExists?: (path: string) => boolean } = {},
+): AppBundleKind {
+  const bundleId = options.bundleId === undefined ? readBundleIdentifier(appBundlePath) : options.bundleId;
+  const byId = classifyScoutBundleId(bundleId);
+  if (byId === "desktop") return "desktop";
+  if (byId === "retired-swift-app") return "retired-swift-app";
+  const pathExists = options.pathExists ?? existsSync;
+  if (pathExists(join(appBundlePath, RETIRED_SCOUT_MENU_HELPER_RELATIVE))) return "retired-swift-app";
+  const helpers = scoutDesktopHelperPaths(appBundlePath);
+  if (basename(appBundlePath) === SCOUT_DESKTOP_LEGACY_APP_NAME
+    || helpers.deskCandidates.some(pathExists)
+    || pathExists(helpers.computer)) {
+    return "desktop";
+  }
+  return "retired-swift-app";
+}
+
+export function resolveAppBundlePaths(
+  appBundlePath: string,
+  options: { bundleId?: string | null; pathExists?: (path: string) => boolean } = {},
+): AppBundlePaths {
+  const pathExists = options.pathExists ?? existsSync;
+  const kind = appBundleKind(appBundlePath, options);
   const fallbackExecutable = basename(appBundlePath, ".app") || "Scout";
+  const appExecutable = join(appBundlePath, "Contents", "MacOS", readBundleExecutableName(appBundlePath, fallbackExecutable));
+  const serviceRoot = serviceRootForBundle(appBundlePath);
+
+  if (kind === "desktop") {
+    const helpers = scoutDesktopHelperPaths(appBundlePath);
+    const menuBundlePath = helpers.deskCandidates.find(pathExists) ?? helpers.desk;
+    const menuExecutable = join(
+      menuBundlePath, "Contents", "MacOS", readBundleExecutableName(menuBundlePath, SCOUT_DESK_EXECUTABLE_NAME),
+    );
+    return {
+      kind,
+      appBundlePath,
+      menuBundlePath,
+      appExecutable,
+      menuExecutable,
+      menuExecutables: [...new Set([menuExecutable, ...helpers.deskExecutables])],
+      computerBundlePath: helpers.computer,
+      serviceRoot,
+      menuRequired: false,
+    };
+  }
+
+  const menuBundlePath = join(appBundlePath, RETIRED_SCOUT_MENU_HELPER_RELATIVE);
   return {
+    kind,
     appBundlePath,
     menuBundlePath,
-    appExecutable: join(appBundlePath, "Contents", "MacOS", readBundleExecutableName(appBundlePath, fallbackExecutable)),
-    menuExecutable: join(menuBundlePath, "Contents", "MacOS", readBundleExecutableName(menuBundlePath, "ScoutMenu")),
-    serviceRoot: serviceRootForBundle(appBundlePath),
-    hasEmbeddedMenu,
+    appExecutable,
+    menuExecutable: join(
+      menuBundlePath, "Contents", "MacOS", readBundleExecutableName(menuBundlePath, RETIRED_SCOUT_MENU_EXECUTABLE_NAME),
+    ),
+    computerBundlePath: null,
+    serviceRoot,
+    menuRequired: pathExists(menuBundlePath),
   };
 }
 
@@ -368,6 +468,8 @@ export function classifyProcesses(
 ): LifecycleTree {
   const layers = EMPTY_LAYERS();
   const foreign: LifecycleProcess[] = [];
+  const retired: LifecycleProcess[] = [];
+  const isDesktop = expected.kind === "desktop";
 
   const push = (
     record: ProcessRecord,
@@ -388,6 +490,9 @@ export function classifyProcesses(
 
   const expectedApp = expected.appExecutable;
   const expectedMenu = expected.menuExecutable;
+  const expectedMenus = [...new Set([expectedMenu, ...(expected.menuExecutables ?? [])])].filter(Boolean);
+  const isOurMenu = (record: ProcessRecord) => expectedMenus.some((menu) => argvZeroIs(record, menu));
+  const computerPrefix = expected.computerBundlePath ? `${expected.computerBundlePath}/` : null;
 
   // Ownership of the supervised tree is decided once, from its roots, before any
   // process is filed. Deciding it per-process is what let a sibling checkout's
@@ -401,7 +506,7 @@ export function classifyProcesses(
   const appRoots = new Set<number>();
   for (const record of records) {
     if (isSimulatorProcess(record)) continue;
-    if (argvZeroIs(record, expectedApp) || argvZeroIs(record, expectedMenu)) appRoots.add(record.pid);
+    if (argvZeroIs(record, expectedApp) || isOurMenu(record)) appRoots.add(record.pid);
   }
   const ourApps = descendantPids(records, appRoots);
 
@@ -412,8 +517,23 @@ export function classifyProcesses(
     // dispatch, because name matching reads argv[0] up to the first space and a
     // checkout under `/Users/First Last/…` therefore matches no name at all —
     // the app would not even reach its own branch.
-    if (argvZeroIs(record, expectedMenu)) {
-      push(record, "menu", true, expectedMenu);
+    if (isOurMenu(record)) {
+      push(record, "menu", true, expectedMenus.find((menu) => argvZeroIs(record, menu)) ?? expectedMenu);
+      continue;
+    }
+    // Scout Computer, from this bundle or another. Reported, never stopped.
+    if (computerPrefix && record.args.startsWith(computerPrefix)) {
+      push(record, "computer", true);
+      continue;
+    }
+    const helperKind = classifyScoutProcessCommand(record.args);
+    if (helperKind === "computer" || helperKind === "computer-agent") {
+      push(record, "computer", false);
+      continue;
+    }
+    if (helperKind === "desk") {
+      // A ScoutDesk from another bundle (a dev build): not ours.
+      push(record, "menu", false);
       continue;
     }
     if (argvZeroIs(record, expectedApp)) {
@@ -458,7 +578,12 @@ export function classifyProcesses(
     }
     // The bundled apps are named by a path we control, so they are decided
     // directly rather than by descent.
-    if (matchesName(record, "ScoutMenu")) {
+    if (matchesName(record, RETIRED_SCOUT_MENU_EXECUTABLE_NAME) || helperKind === "retired-menu") {
+      if (isDesktop) {
+        // The retired Swift menu bar item beside Scout Desktop.
+        retired.push({ ...record, layer: "menu", canonical: false, superseded: false });
+        continue;
+      }
       push(record, "menu", argvZeroIs(record, expectedMenu), expectedMenu);
       continue;
     }
@@ -485,7 +610,7 @@ export function classifyProcesses(
     }
   }
 
-  return { layers, foreign, expected };
+  return { layers, foreign, retired, expected };
 }
 
 export function readLifecycleTree(expected: AppBundlePaths): LifecycleTree {
@@ -829,7 +954,9 @@ export function verifyTree(tree: LifecycleTree): VerifyProblem[] {
   ownedBy(web, broker, "web");
 
   const app = single("app");
-  const menu = tree.expected.hasEmbeddedMenu === false ? null : single("menu");
+  // A helper that is optional is not counted: ScoutDesk runs as a parent with
+  // its own workers, all from the one bundle path.
+  const menu = tree.expected.menuRequired === false ? null : single("menu");
 
   const pairing = single("pairing");
   // Pairing normally belongs to the canonical base process. A direct

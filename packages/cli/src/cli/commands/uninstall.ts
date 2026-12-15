@@ -24,7 +24,14 @@ import type { ManagedInstallRecord } from "../../../../runtime/src/managed-insta
 
 import type { ScoutCommandContext } from "../context.ts";
 import { ScoutCliError } from "../errors.ts";
-import { LEGACY_APP_BUNDLE_NAMES, OPENSCOUT_APP_BUNDLE_ID, OPENSCOUT_APP_NAME, processIdsForInstalledApp } from "./install.ts";
+import {
+  classifyScoutBundleId,
+  isRemovableScoutAppBundleId,
+  isRetiredScoutLaunchdLabel,
+  SCOUT_COMPUTER_LAUNCHD_LABEL,
+  scoutAppUninstallCandidates,
+} from "../../lib/host/app-identity.ts";
+import { processIdsForInstalledApp } from "./install.ts";
 import { resolveExecutableFromSearchPath } from "./mcp-install.ts";
 import { planZedScoutContextServerRemoval, readZedScoutContextServer, zedSettingsPath } from "./zed-settings.ts";
 
@@ -87,6 +94,8 @@ export type UninstallDependencies = {
   scriptPath: string;
   appCandidates: string[];
   sleep: (ms: number) => void;
+  /** The login session's uid, for `launchctl bootout gui/<uid>/…`. */
+  uid?: number;
 };
 
 const PACKAGE_NAME = "@openscout/scout";
@@ -97,7 +106,9 @@ export function renderUninstallHelp(): string {
     "Usage: scout uninstall [--dry-run] [--yes] [--delete-data] [--json]",
     "",
     "Take Scout off this machine. In order:",
-    "  1. quit the Scout Mac app, stop and remove the runtime service, remove the app",
+    "  1. unload Scout Computer's launch agent (and retired dev.openscout ones), quit",
+    "     the Scout Mac app, stop and remove the runtime service, remove the app",
+    "     (Scout Desktop, and the retired Swift Scout.app, OpenScout.app, ScoutMenu.app)",
     "  2. take Scout's entries out of harness settings: Claude statusline (restoring the",
     "     one it replaced), Claude permission hook, MCP registrations (Claude, Codex, Zed),",
     "     and the Scout skill files",
@@ -497,26 +508,105 @@ function quitApp(deps: UninstallDependencies, appPath: string): StepOutcome {
   throw new Error(`could not quit ${appPath} (still running: ${pids.join(", ")})`);
 }
 
+function appTitle(id: string | null): string {
+  switch (classifyScoutBundleId(id)) {
+    case "desktop": return "Scout Mac app (Scout Desktop)";
+    case "retired-swift-app": return "Retired Scout Mac app (Swift Scout.app)";
+    case "retired-menu": return "Retired Scout menu bar app (ScoutMenu.app)";
+    default: return "Scout Mac app";
+  }
+}
+
+/**
+ * Scout Desktop, and the retired Scout bundles. A bundle counts as Scout's only
+ * by its CFBundleIdentifier: anything else at one of these paths, whatever its
+ * name, is reported and left alone.
+ */
 function appSteps(deps: UninstallDependencies): { quit: UninstallStep[]; remove: UninstallStep[] } {
   const quit: UninstallStep[] = [];
   const remove: UninstallStep[] = [];
-  for (const appPath of deps.appCandidates) {
+  for (const appPath of [...new Set(deps.appCandidates)]) {
     if (!existsSync(appPath)) {
       remove.push({ id: `app:${appPath}`, category: "app", title: "Scout Mac app", path: appPath, state: "missing" });
       continue;
     }
     const id = bundleId(deps, appPath);
-    if (id !== OPENSCOUT_APP_BUNDLE_ID) {
-      remove.push({ id: `app:${appPath}`, category: "app", title: "Scout Mac app", path: appPath, state: "skipped", detail: `Bundle id is ${id ?? "(none)"}, not ${OPENSCOUT_APP_BUNDLE_ID}; left alone.` });
+    if (!isRemovableScoutAppBundleId(id)) {
+      remove.push({ id: `app:${appPath}`, category: "app", title: "Scout Mac app", path: appPath, state: "skipped", detail: `Bundle id is ${id ?? "(none)"}, not a Scout app; left alone.` });
       continue;
     }
-    quit.push({ id: `app-quit:${appPath}`, category: "app", title: "Quit the Scout Mac app", path: appPath, state: "present", run: () => quitApp(deps, appPath) });
+    const title = appTitle(id);
+    quit.push({ id: `app-quit:${appPath}`, category: "app", title: `Quit ${title}`, path: appPath, state: "present", detail: `Bundle id ${id}.`, run: () => quitApp(deps, appPath) });
     remove.push({
-      id: `app:${appPath}`, category: "app", title: "Scout Mac app", path: appPath, state: "present",
+      id: `app:${appPath}`, category: "app", title, path: appPath, state: "present", detail: `Bundle id ${id}.`,
       run: () => { rmSync(appPath, { recursive: true, force: true }); return { status: "removed" }; },
     });
   }
   return { quit, remove };
+}
+
+/** A launch agent plist's `Label`, or null when it cannot be read. */
+function launchAgentLabel(deps: UninstallDependencies, plistPath: string): string | null {
+  const result = deps.run("plutil", ["-extract", "Label", "raw", "-o", "-", plistPath]);
+  return result.status === 0 ? result.stdout.trim() || null : null;
+}
+
+function isScoutLaunchAgentLabel(label: string): boolean {
+  return label === SCOUT_COMPUTER_LAUNCHD_LABEL || isRetiredScoutLaunchdLabel(label);
+}
+
+/**
+ * Scout's own launch agents besides the runtime service: Scout Computer's
+ * (app.openscout.scout.computer, which runs ScoutComputerAgent from inside
+ * Scout.app), and retired `dev.openscout*` ones. Each is unloaded before the
+ * app quits, so launchd does not start the agent again from a bundle that is
+ * about to go, and its plist is removed.
+ *
+ * A file name only nominates a plist. Ownership is its `Label`: a plist whose
+ * Label is not Scout's, or cannot be read, is left alone, and launchctl is
+ * given the Label it declares. Disabled or backup copies are not nominated.
+ */
+function launchAgentSteps(deps: UninstallDependencies): UninstallStep[] {
+  const directory = join(deps.home, "Library", "LaunchAgents");
+  const steps: UninstallStep[] = [];
+  for (const name of listDir(directory)) {
+    if (!name.endsWith(".plist")) continue;
+    if (!isScoutLaunchAgentLabel(name.slice(0, -".plist".length))) continue;
+    const path = join(directory, name);
+    const label = launchAgentLabel(deps, path);
+    if (!label || !isScoutLaunchAgentLabel(label)) {
+      steps.push({
+        id: `launch-agent:${name}`,
+        category: "service",
+        title: `Launch agent ${name}`,
+        path,
+        state: "skipped",
+        detail: label
+          ? `Its Label is ${label}, not a Scout launch agent; left alone.`
+          : "Its Label cannot be read; left alone.",
+      });
+      continue;
+    }
+    const isComputer = label === SCOUT_COMPUTER_LAUNCHD_LABEL;
+    steps.push({
+      id: `launch-agent:${label}`,
+      category: "service",
+      title: isComputer ? `Scout Computer launch agent ${label}` : `Retired Scout launch agent ${label}`,
+      path,
+      state: "present",
+      run: () => {
+        const uid = deps.uid ?? process.getuid?.() ?? 0;
+        const bootout = deps.run("launchctl", ["bootout", `gui/${uid}/${label}`]);
+        const output = `${bootout.stdout}${bootout.stderr}`.trim();
+        rmSync(path, { force: true });
+        if (bootout.error || (bootout.status !== 0 && !/no such process|could not find|not loaded/iu.test(output))) {
+          return { status: "removed", detail: `Removed the plist; launchctl bootout reported: ${output || bootout.error?.message || `exit ${bootout.status}`}` };
+        }
+        return { status: "removed", detail: bootout.status === 0 ? "Unloaded and removed." : "Was not loaded; removed." };
+      },
+    });
+  }
+  return steps;
 }
 
 function serviceStep(deps: UninstallDependencies, layout: ReturnType<typeof deriveOpenScoutInstanceLayout>): UninstallStep {
@@ -604,6 +694,7 @@ export function buildUninstallPlan(deps: UninstallDependencies, options: { delet
   // global package are one per login and belong to the main instance. A dev
   // instance's uninstall leaves them to it.
   const apps = isProd && deps.platform === "darwin" ? appSteps(deps) : { quit: [], remove: [] };
+  if (isProd && deps.platform === "darwin") steps.push(...launchAgentSteps(deps));
   steps.push(...apps.quit);
   steps.push(serviceStep(deps, layout));
   steps.push(...apps.remove);
@@ -807,11 +898,7 @@ export function defaultUninstallDependencies(env: NodeJS.ProcessEnv = process.en
     },
     removeClaudeHooks: ({ settingsPath, wrapperPath }) => new HarnessHooks({ settingsPath, wrapperPath }).remove(),
     scriptPath: process.argv[1] ?? "",
-    appCandidates: [
-      join("/Applications", OPENSCOUT_APP_NAME),
-      ...LEGACY_APP_BUNDLE_NAMES.map((name) => join("/Applications", name)),
-      join(home, "Applications", OPENSCOUT_APP_NAME),
-    ],
+    appCandidates: scoutAppUninstallCandidates(home),
     sleep: (ms) => { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms); },
   };
 }
