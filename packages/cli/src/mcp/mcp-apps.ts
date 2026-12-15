@@ -380,9 +380,9 @@ export interface ScoutMcpAppsDependencies {
   readViewport?: (input: { path?: string; includeWindows?: boolean }) => Promise<Record<string, unknown>>;
   controlViewport?: (input: { action: "pip" | "release" | "undo_wm"; leaseId?: string; screenId?: string; summary?: string }) => Promise<Record<string, unknown>>;
   readDecisions?: (input: { all?: boolean }) => Promise<Record<string, unknown>>;
-  /** One Scout board, as `scout_board_read` returns it. */
+  /** One Scout board, as `board_read` returns it. */
   readBoard?: (input: { boardId?: string }) => Promise<Record<string, unknown>>;
-  /** Optional read-only loader for validated checkpoint reviews (`scout_checkpoint_review`). */
+  /** Optional read-only loader for validated checkpoint reviews (`checkpoint_review`). */
   readCheckpointReview?: (input: { showId: string }) => Promise<ScoutCheckpointReviewRecord | null>;
   /** Optional host override for resolving this call's renderer offer. */
   readA2UIClientOffer?: (capabilities: unknown, requestMeta?: unknown) => unknown;
@@ -1591,7 +1591,7 @@ export function registerScoutMcpApps(
 
   // 9. Entrypoint tool for persistent Scout Control Plane panel (aux_pane + global)
   server.registerTool(
-    "scout_artifacts",
+    "artifact_view",
     {
       title: "Scout",
       description:
@@ -1670,7 +1670,7 @@ export function registerScoutMcpApps(
     const readCheckpointReview = deps.readCheckpointReview;
     const readOffer = deps.readA2UIClientOffer ?? readClientA2UIOffer;
     server.registerTool(
-      "scout_checkpoint_review",
+      "checkpoint_review",
       {
         title: "Scout Checkpoint Review",
         description:

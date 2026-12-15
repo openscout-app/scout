@@ -446,7 +446,7 @@ async function refresh() {
   let changed = false;
   try {
     const res = await app.callServerTool({
-      name: "scout_artifacts",
+      name: "artifact_view",
       arguments: { limit: 25 },
     });
     const sc = ((res as any)?.structuredContent ?? {}) as ArtifactsPayload;

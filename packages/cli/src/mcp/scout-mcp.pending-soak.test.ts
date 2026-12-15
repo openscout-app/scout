@@ -85,7 +85,7 @@ setInterval(()=>{if(process.ppid!==owner)process.exit(0);if(fs.existsSync(${JSON
     try {
       await client.connect(transport);
       const boot = await call("ask", { projectPath: project, harness: "pi", model: "fixture/fixture-model", reasoningEffort: "none", body: "bootstrap", senderId: "operator", replyMode: "notify" });
-      await call("invocations_wait", { flightId: boot.ids.flightId, timeoutSeconds: 10 });
+      await call("wait", { flightId: boot.ids.flightId, timeoutSeconds: 10 });
       const topology = await broker.readSnapshot(h.baseUrl);
       const endpoint = Object.values(topology.endpoints).find((value: any) => value.transport === "pi_rpc") as any;
       expect(endpoint).toBeDefined(); const target = `session:${endpoint.sessionId}`;
@@ -97,8 +97,8 @@ setInterval(()=>{if(process.ppid!==owner)process.exit(0);if(fs.existsSync(${JSON
       await sample("retried"); const start = Date.now(); let next = 60000;
       do {
         diskGuard(root);
-        const result = await call("invocations_wait", { flightId: pending[0].flightId, timeoutSeconds: 1 }); expect(result.waitStatus).toBe("pending"); waits++;
-        const normal = await call("ask", { to: "id:fast", body: `normal ${waits}`, senderId: "operator", replyMode: "notify" }); await call("invocations_wait", { flightId: normal.ids.flightId, timeoutSeconds: 5 });
+        const result = await call("wait", { flightId: pending[0].flightId, timeoutSeconds: 1 }); expect(result.waitStatus).toBe("pending"); waits++;
+        const normal = await call("ask", { to: "id:fast", body: `normal ${waits}`, senderId: "operator", replyMode: "notify" }); await call("wait", { flightId: normal.ids.flightId, timeoutSeconds: 5 });
         if (Date.now() - start >= next) { await sample(`hold-${Math.floor((Date.now() - start) / 1000)}`); next += 60000; }
       } while (Date.now() - start < seconds * 1000);
       await sample("before-release"); writeFileSync(release, "complete owned fake turn");

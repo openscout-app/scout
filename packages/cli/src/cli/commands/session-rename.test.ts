@@ -53,7 +53,7 @@ describe("scout session rename", () => {
   });
 });
 
-describe("sessions_rename MCP tool", () => {
+describe("session_rename MCP tool", () => {
   const cleanups: Array<() => Promise<void>> = [];
   afterEach(async () => { for (const cleanup of cleanups.splice(0)) await cleanup(); });
 
@@ -73,16 +73,16 @@ describe("sessions_rename MCP tool", () => {
 
   test("posts the selector and name, or the session it runs in", async () => {
     const { client, calls } = await clientWith({ CODEX_THREAD_ID: "thread-1" });
-    const named = await client.callTool({ name: "sessions_rename", arguments: { selector: "abc", name: "Session names" } });
+    const named = await client.callTool({ name: "session_rename", arguments: { selector: "abc", name: "Session names" } });
     expect(named.structuredContent).toMatchObject({ action: "set", resolution: { source: "operator" } });
-    await client.callTool({ name: "sessions_rename", arguments: { self: true, name: null } });
-    await client.callTool({ name: "sessions_names", arguments: {} });
+    await client.callTool({ name: "session_rename", arguments: { self: true, name: null } });
+    await client.callTool({ name: "session_names", arguments: {} });
     expect(calls.map((call) => [call.path, call.init?.method ?? "GET", call.init?.body ? JSON.parse(String(call.init.body)) : null])).toEqual([
       ["/v1/session-names", "POST", { selector: "abc", name: "Session names" }],
       ["/v1/session-names", "POST", { harness: "codex", nativeSessionId: "thread-1", name: null }],
       ["/v1/session-names", "GET", null],
     ]);
-    const missing = await client.callTool({ name: "sessions_rename", arguments: { name: "x" } });
+    const missing = await client.callTool({ name: "session_rename", arguments: { name: "x" } });
     expect(missing.isError).toBe(true);
   });
 });

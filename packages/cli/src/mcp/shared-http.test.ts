@@ -266,7 +266,7 @@ describe.if(process.platform === "darwin")("shared server", () => {
     }));
     const lists = await Promise.all(clients.map((c) => c.listTools()));
     for (const { tools } of lists) {
-      expect(tools.map(t => t.name).sort()).toEqual([...SCOUT_MCP_LOCAL_DEFAULT_TOOLS, "diff_read", "worktrees_changes"].sort());
+      expect(tools.map(t => t.name).sort()).toEqual([...SCOUT_MCP_LOCAL_DEFAULT_TOOLS, "diff_read", "worktree_changes"].sort());
     }
     expect(handle.stats().profile).toBe("git");
     expect(await probeSharedMcpServer(handle.port, 1_000, directory)).toMatchObject({ reachable: true, profile: "git" });

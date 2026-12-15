@@ -209,8 +209,8 @@ export function buildSpyDryRunReceipt(
       };
     }
 
-    case "sessions_radar":
-    case "sessions_search":
+    case "session_radar":
+    case "session_search":
     case "session_peek":
       return {
         ok: true,
@@ -228,7 +228,7 @@ export function buildSpyDryRunReceipt(
         reply: "Eval dry-run session lookup accepted.",
       };
 
-    case "hosts_list":
+    case "host_list":
       return {
         ok: true,
         dryRun: true,
@@ -243,8 +243,8 @@ export function buildSpyDryRunReceipt(
         reply: "Eval dry-run host list accepted.",
       };
 
-    case "agents_search":
-    case "agents_resolve":
+    case "agent_search":
+    case "agent_resolve":
       return {
         ok: true,
         dryRun: true,
@@ -256,8 +256,8 @@ export function buildSpyDryRunReceipt(
         reply: "Eval dry-run agent search accepted.",
       };
 
-    case "invocations_wait":
-    case "invocations_get":
+    case "wait":
+    case "flight_get":
       return {
         ok: true,
         dryRun: true,

@@ -181,7 +181,7 @@ imported do not change, and their idle time does not restart.
 | `GET /v1/snapshot` | Each agent record whose agent holds a number has `roster`: the same tag. `/v1/mesh/snapshot` leaves it out. |
 | Pairing `WebAgent` | `roster`: the same tag, or `null` while the agent holds no number |
 | `scout who --json` | Each agent that holds a number has `roster: { number, numberText, projectCode, code, label }` |
-| MCP `agents_search` | Candidates carry the same `roster` tag. A roster-code query returns the agent that holds the code. |
+| MCP `agent_search` | Candidates carry the same `roster` tag. A roster-code query returns the agent that holds the code. |
 
 The tag is:
 

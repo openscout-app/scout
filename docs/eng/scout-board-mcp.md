@@ -12,11 +12,11 @@ serves at `/v1/boards`. No part of it depends on `@vercel/board`.
 
 - A board card carries `claim`: the holder, the holder's name, the lease
   generation, the expiry time and `active` or `expired`.
-- `scout_board_read` returns a board, its cards and the list of boards.
-- `scout_task_claim`, `scout_task_renew` and `scout_task_release` take, keep
+- `board_read` returns a board, its cards and the list of boards.
+- `task_claim`, `task_renew` and `task_release` take, keep
   and give back a work item under a lease. A refused call is a tool error. Its
   text carries the conflict code, the holder, `retryAfterMs` and the hint.
-- `ui://scout/board.html` opens on `scout_board_read` and refreshes through
+- `ui://scout/board.html` opens on `board_read` and refreshes through
   `scout_board_snapshot`. The page is read-only.
 - The four tools form the `tasks` profile group. Every generated plugin loads
   it, so `/board` reads Scout's board on every host.
@@ -46,10 +46,10 @@ card.
 
 | Name | Does | Replaces |
 | --- | --- | --- |
-| `scout_board_read` | Reads one board: columns, cards, claims, paging. Opens the board page on MCP Apps hosts. | `board_read` |
-| `scout_task_claim` | Takes a card under a lease. | `work_claim` with `action: "claim"` |
-| `scout_task_renew` | Extends the caller's lease. | `work_claim` with `action: "renew"` |
-| `scout_task_release` | Gives the card back. | `work_claim` with `action: "release"` |
+| `board_read` | Reads one board: columns, cards, claims, paging. Opens the board page on MCP Apps hosts. | `board_read` |
+| `task_claim` | Takes a card under a lease. | `work_claim` with `action: "claim"` |
+| `task_renew` | Extends the caller's lease. | `work_claim` with `action: "renew"` |
+| `task_release` | Gives the card back. | `work_claim` with `action: "release"` |
 | `scout_board_snapshot` | App-only. The board page's refresh. Not shown to the model. | unchanged |
 
 - The old names were never released, so no aliases are kept.
@@ -156,7 +156,7 @@ claim: {
 `joinBoard` fills it from `workClaimOf(record)`. The field is `null` for an
 unclaimed item. The change is additive. `sessionAddress` stays off the card.
 
-### 2. Add `board_read` (built as `scout_board_read`)
+### 2. Add `board_read` (built as `board_read`)
 
 A read-only tool in the `work` group. Built in the `tasks` group.
 
@@ -269,7 +269,7 @@ Each slice lands on its own.
 2. **Who owns the word "board"?** Settled. `/board` is Scout's board in
    every generated plugin. The Vercel Board skill is `/vercel-board`. The
    `board` tool group and `scout board` keep their names and stay Vercel Board.
-3. **Does `scout_board_read` belong in the default profile?** Settled. It is
+3. **Does `board_read` belong in the default profile?** Settled. It is
    in the opt-in `tasks` group, and every generated plugin loads that group.
 4. **Does the web app read `/v1/boards`?** The apps repository has its own
    board model and three adapters. I did not check whether its Scout work

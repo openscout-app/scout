@@ -183,7 +183,7 @@ export const boardReadInputSchema = z.object({
   limit: z.number().int().positive().optional().describe("Most cards to return when not paging. Defaults to 100."),
 });
 
-/** The read both `scout_board_read` and the board page's snapshot return. */
+/** The read both `board_read` and the board page's snapshot return. */
 export async function readBoardForTool(
   deps: Pick<BoardToolDeps, "readBoard" | "resolveWorkUrl">,
   input: z.infer<typeof boardReadInputSchema>,
@@ -225,7 +225,7 @@ const requestIdField = z.string().min(1).optional().describe("Stable idempotency
 
 export function registerBoardTools(server: McpServer, deps: BoardToolDeps): void {
   server.registerTool(
-    "scout_board_read",
+    "board_read",
     {
       title: "Read the Scout Board",
       description:
@@ -234,7 +234,7 @@ export function registerBoardTools(server: McpServer, deps: BoardToolDeps): void
         + "and `claim`: who holds the item's lease, until when, and whether the lease has run out. "
         + "Swarm cards include readiness, unmet needs, upstream context, attempts and the lane head for checkpoints. "
         + "`boards` lists every board; pass one of its ids as boardId to read another. "
-        + "To take, renew or give back a card, use scout_task_claim, scout_task_renew and scout_task_release. "
+        + "To take, renew or give back a card, use task_claim, task_renew and task_release. "
         + "Moving a card is a separate work tool. Read-only.",
       inputSchema: boardReadInputSchema,
       outputSchema: boardReadOutputSchema,
@@ -256,7 +256,7 @@ export function registerBoardTools(server: McpServer, deps: BoardToolDeps): void
     renewed: z.boolean(),
   });
   const callerFields = { currentDirectory: z.string().optional(), senderId: z.string().optional() };
-  const workIdField = z.string().describe("A card's `workId` from scout_board_read.");
+  const workIdField = z.string().describe("A card's `workId` from board_read.");
   const leaseMsField = z.number().int().min(WORK_CLAIM_MIN_LEASE_MS).max(WORK_CLAIM_MAX_LEASE_MS).optional()
     .describe("Lease length in milliseconds. Defaults to 15 minutes.");
   const leaseGenerationField = z.number().int().optional()
@@ -271,7 +271,7 @@ export function registerBoardTools(server: McpServer, deps: BoardToolDeps): void
   };
 
   server.registerTool(
-    "scout_board_plan",
+    "board_plan",
     {
       title: "Plan a Scout Board Swarm",
       description:
@@ -327,7 +327,7 @@ export function registerBoardTools(server: McpServer, deps: BoardToolDeps): void
   );
 
   server.registerTool(
-    "scout_task_checkpoint",
+    "task_checkpoint",
     {
       title: "Publish a Scout Task Checkpoint",
       description:
@@ -418,12 +418,12 @@ export function registerBoardTools(server: McpServer, deps: BoardToolDeps): void
   };
 
   server.registerTool(
-    "scout_task_claim",
+    "task_claim",
     {
       title: "Claim a Scout Task",
       description:
         "Take a task (a card on Scout's board) under a lease. One actor holds a task at a time, and the holder becomes its owner. "
-        + "Returns `leaseGeneration`: pass it to scout_task_checkpoint, scout_task_renew and scout_task_release. "
+        + "Returns `leaseGeneration`: pass it to task_checkpoint, task_renew and task_release. "
         + "Renew before `leaseExpiresAt`; an expired lease frees the task for the next claim. "
         + conflictNote,
       inputSchema: z.object({
@@ -441,7 +441,7 @@ export function registerBoardTools(server: McpServer, deps: BoardToolDeps): void
   );
 
   server.registerTool(
-    "scout_task_renew",
+    "task_renew",
     {
       title: "Renew a Scout Task Claim",
       description:
@@ -455,7 +455,7 @@ export function registerBoardTools(server: McpServer, deps: BoardToolDeps): void
   );
 
   server.registerTool(
-    "scout_task_release",
+    "task_release",
     {
       title: "Release a Scout Task",
       description:

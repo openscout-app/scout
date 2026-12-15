@@ -29,7 +29,7 @@ export const BOARD_HELP = [
   "Show a live snapshot of your most recently engaged connected board (active leases,",
   "#work tasks, recent #general activity, and a footer listing other connected boards).",
   "",
-  "Read or post in a board channel with the room commands (rooms_read and rooms_say over MCP):",
+  "Read or post in a board channel with the room commands (room_read and room_say over MCP):",
   "  scout room read board:<id>:<channel>",
   "  scout room say board:<id>:<channel> \"<message>\"",
   "",

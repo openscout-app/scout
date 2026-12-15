@@ -580,13 +580,13 @@ const BENCHMARK_SCENARIOS: ScenarioSpec[] = [
       const started = performance.now();
       const [advise, agents, radar] = await Promise.all([
         callToolTimed(client, "providers", { role: "code_review", bias: "quota" }),
-        callToolTimed(client, "agents_search", { limit: 20 }),
-        callToolTimed(client, "sessions_radar", { mode: "sessions", activeOnly: true, limit: 20 }),
+        callToolTimed(client, "agent_search", { limit: 20 }),
+        callToolTimed(client, "session_radar", { mode: "sessions", activeOnly: true, limit: 20 }),
       ]);
       const latencyMs = performance.now() - started;
       assertTypedOk("providers", advise);
-      assertTypedOk("agents_search", agents);
-      assertTypedOk("sessions_radar", radar);
+      assertTypedOk("agent_search", agents);
+      assertTypedOk("session_radar", radar);
       const adviseObj = (advise.parsed ?? {}) as Record<string, any>;
       const agentsObj = (agents.parsed ?? {}) as Record<string, any>;
       const radarObj = (radar.parsed ?? {}) as Record<string, any>;
@@ -648,12 +648,12 @@ const BENCHMARK_SCENARIOS: ScenarioSpec[] = [
       const started = performance.now();
       const [me, radar, quota] = await Promise.all([
         callToolTimed(client, "whoami", {}),
-        callToolTimed(client, "sessions_radar", { mode: "sessions", activeOnly: true, limit: 20 }),
+        callToolTimed(client, "session_radar", { mode: "sessions", activeOnly: true, limit: 20 }),
         callToolTimed(client, "providers", {}),
       ]);
       const latencyMs = performance.now() - started;
       assertTypedOk("whoami", me);
-      assertTypedOk("sessions_radar", radar);
+      assertTypedOk("session_radar", radar);
       assertTypedOk("providers", quota);
       const meObj = (me.parsed ?? {}) as Record<string, any>;
       const radarObj = (radar.parsed ?? {}) as Record<string, any>;
@@ -710,14 +710,14 @@ const BENCHMARK_SCENARIOS: ScenarioSpec[] = [
       const started = performance.now();
       const [me, agents, radar, quota] = await Promise.all([
         callToolTimed(client, "whoami", {}),
-        callToolTimed(client, "agents_search", { limit: 25 }),
-        callToolTimed(client, "sessions_radar", { mode: "sessions", limit: 25 }),
+        callToolTimed(client, "agent_search", { limit: 25 }),
+        callToolTimed(client, "session_radar", { mode: "sessions", limit: 25 }),
         callToolTimed(client, "providers", {}),
       ]);
       const latencyMs = performance.now() - started;
       assertTypedOk("whoami", me);
-      assertTypedOk("agents_search", agents);
-      assertTypedOk("sessions_radar", radar);
+      assertTypedOk("agent_search", agents);
+      assertTypedOk("session_radar", radar);
       assertTypedOk("providers", quota);
       const meObj = (me.parsed ?? {}) as Record<string, any>;
       const agentsObj = (agents.parsed ?? {}) as Record<string, any>;
@@ -792,14 +792,14 @@ export function evaluateScoutQueryKillCriterion(input: {
   const rules: KillCriterionRule[] = [
     {
       id: "correctness_100pct",
-      description: "All benchmark scenarios produce semantically identical results across typed and scout_query arms.",
+      description: "All benchmark scenarios produce semantically identical results across typed and query arms.",
       passed: aggregates.totalCount > 0 && aggregates.correctCount === aggregates.totalCount,
       observed: `${aggregates.correctCount}/${aggregates.totalCount} scenarios correct`,
       threshold: "100% correct",
     },
     {
       id: "join_call_reduction",
-      description: "Warm scout_query cuts MCP tool calls by at least 50% on comparable multi-source joins (and cold does not exceed typed).",
+      description: "Warm query cuts MCP tool calls by at least 50% on comparable multi-source joins (and cold does not exceed typed).",
       passed:
         aggregates.comparableJoinCount > 0
         && aggregates.warmJoinCallReductionPct >= 50
@@ -809,21 +809,21 @@ export function evaluateScoutQueryKillCriterion(input: {
     },
     {
       id: "join_payload_reduction",
-      description: "Warm scout_query reduces returned model-context payload bytes by at least 35% on multi-source joins.",
+      description: "Warm query reduces returned model-context payload bytes by at least 35% on multi-source joins.",
       passed: aggregates.comparableJoinCount > 0 && aggregates.warmJoinPayloadReductionPct >= 35,
       observed: `${round1(aggregates.warmJoinPayloadReductionPct)}% warm payload reduction (${aggregates.typedJoinPayloadBytes} B -> ${aggregates.queryWarmJoinPayloadBytes} B)`,
       threshold: ">= 35% warm payload reduction",
     },
     {
       id: "schema_overhead_bounded",
-      description: "Adding scout_query to the coordination profile adds at most 2,048 bytes of visible MCP tool schema.",
+      description: "Adding query to the coordination profile adds at most 2,048 bytes of visible MCP tool schema.",
       passed: profiles.querySchemaDeltaBytes <= 2048,
       observed: `+${profiles.querySchemaDeltaBytes} B`,
       threshold: "<= 2048 B",
     },
     {
       id: "warm_latency_acceptable",
-      description: "Median warm scout_query latency overhead vs typed tool calls stays within 150 ms.",
+      description: "Median warm query latency overhead vs typed tool calls stays within 150 ms.",
       passed: aggregates.medianWarmLatencyDeltaMs <= 150,
       observed: `${aggregates.medianWarmLatencyDeltaMs >= 0 ? "+" : ""}${round1(aggregates.medianWarmLatencyDeltaMs)} ms`,
       threshold: "<= +150 ms",
@@ -839,13 +839,13 @@ export function evaluateScoutQueryKillCriterion(input: {
   let summary: string;
   if (!correctnessPassed || (!callsPassed && !payloadPassed)) {
     verdict = "delete";
-    summary = "Failed kill criterion: scout_query did not prove reliable correctness or meaningful join savings over typed MCP tools.";
+    summary = "Failed kill criterion: query did not prove reliable correctness or meaningful join savings over typed MCP tools.";
   } else if (allPassed) {
     verdict = "keep";
-    summary = "Passed all kill-criterion gates: scout_query beats typed reads on multi-source join calls and context payload within bounded schema and latency budgets.";
+    summary = "Passed all kill-criterion gates: query beats typed reads on multi-source join calls and context payload within bounded schema and latency budgets.";
   } else {
     verdict = "keep_opt_in";
-    summary = "Partial win: keep scout_query opt-in in the query group until remaining latency, schema, or payload gates clear.";
+    summary = "Partial win: keep query opt-in in the query group until remaining latency, schema, or payload gates clear.";
   }
 
   return { verdict, summary, rules };
@@ -909,10 +909,10 @@ export async function runScoutQueryBenchmark(
         }
 
         // Cold query arm: describe(section) + code execution
-        const describeCall = await callToolTimed(queryConn.client, "scout_query", {
+        const describeCall = await callToolTimed(queryConn.client, "query", {
           describe: spec.describeSection,
         });
-        const coldExec = await callToolTimed(queryConn.client, "scout_query", {
+        const coldExec = await callToolTimed(queryConn.client, "query", {
           code: spec.queryCode,
         });
         const coldStruct = (coldExec.parsed ?? {}) as { ok?: boolean; value?: unknown };
@@ -925,7 +925,7 @@ export async function runScoutQueryBenchmark(
             : (spec.validateQueryAnswer ? spec.validateQueryAnswer(coldValue, mode) : true));
 
         // Warm query arm: single code execution (schema already known)
-        const warmExec = await callToolTimed(queryConn.client, "scout_query", {
+        const warmExec = await callToolTimed(queryConn.client, "query", {
           code: spec.queryCode,
         });
         const warmStruct = (warmExec.parsed ?? {}) as { ok?: boolean; value?: unknown };
@@ -1035,7 +1035,7 @@ export async function runScoutQueryBenchmark(
 
 export function formatScoutQueryBenchmarkReport(report: ScoutQueryBenchmarkReport): string {
   const lines: string[] = [
-    `scout_query benchmark (${report.mode}) — verdict: ${report.killCriterion.verdict.toUpperCase()}`,
+    `query benchmark (${report.mode}) — verdict: ${report.killCriterion.verdict.toUpperCase()}`,
     "",
     "Visible MCP schema footprint:",
     `  default:            ${report.profiles.default.visibleTools} visible (+${report.profiles.default.appOnlyTools} app-only)  ${report.profiles.default.visibleSchemaBytes} B (~${report.profiles.default.estimatedSchemaTokens} tok)`,

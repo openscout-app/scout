@@ -58,7 +58,7 @@ const DIFF = {
   diagnostics: [{ level: "warning", kind: "patch_truncated", message: "Patch truncated", path: null }],
 };
 
-describe("worktrees_changes", () => {
+describe("worktree_changes", () => {
   test("lists only worktrees with changes or unpushed commits, most recently touched first", () => {
     const rows = changedWorktrees(WATCH);
     expect(rows.map((row) => row.path)).toEqual(["/work/scout-apps-b", "/work/scout-apps-a", "/work/scout"]);
@@ -132,7 +132,7 @@ test("the tools read the runtime's Repo Watch and diff routes and are not offere
   const [a, b] = InMemoryTransport.createLinkedPair();
   try {
     await Promise.all([client.connect(a), server.connect(b)]);
-    const listed = await client.callTool({ name: "worktrees_changes", arguments: { project: "scout-apps" } });
+    const listed = await client.callTool({ name: "worktree_changes", arguments: { project: "scout-apps" } });
     expect((listed.structuredContent as { total: number }).total).toBe(2);
     const read = await client.callTool({
       name: "diff_read",

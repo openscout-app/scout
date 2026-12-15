@@ -16,8 +16,8 @@ export const SCOUT_BLOCK_BODY = [
   "",
   "- Ask an agent, launch profile (`opus`, `fable`, `kimi`, `grok`), repo (`--project` + `--harness`), or mesh host (`--on <host>`): `scout ask` (MCP `ask`, supports `promptFile` / `--prompt-file` for long briefs). Answer with `scout reply --ref <task>` (a harness final turn is already an answer); use `--fyi` only for news.",
   "- Another machine: `scout ask --on <host> --project <path on that host> --harness <claude|codex>`; `scout hosts` lists machines. Don't ssh in to launch agents.",
-  "- Long waits (>90s): run `scout wait <id> --timeout 1800` in the background for zero-polling reactive wakeup (or MCP `invocations_wait` for short waits).",
-  "- Past sessions & live work across hosts: `scout search`, `scout radar --all-hosts` (MCP `sessions_radar` / `session_peek`).",
+  "- Long waits (>90s): run `scout wait <id> --timeout 1800` in the background for zero-polling reactive wakeup (or MCP `wait` for short waits).",
+  "- Past sessions & live work across hosts: `scout search`, `scout radar --all-hosts` (MCP `session_radar` / `session_peek`).",
   "- Visuals & real browsers/apps: `scout show <path...>` (MCP `show`; guide at `http://127.0.0.1:43120/show/agent.md`); real browsers & macOS apps via `scout browser` / `scua_browser_*` / `scua_drive_*` / `scua_wm_*`.",
   "- Skill index (when your host hides `SKILL.md` descriptions): `scout/SKILL.md` (routing, profiles, replies, waits), `scout-computer/SKILL.md` (real browsers & macOS apps), `scout-deck/SKILL.md` (slides), `scout-skills/SKILL.md` (catalog). Syntax: `scout ask --help`; remove with `scout setup agents-md --remove`.",
 ].join("\n");
@@ -146,15 +146,15 @@ export function runCodexAgentGuide(options: {
  * harness's normal approval on purpose.
  */
 export const SCOUT_READ_ONLY_TOOLS = [
-  "connections_status",
+  "connection_status",
   "hub_status",
   "hub_hooks_preview",
   "whoami",
-  "hosts_list",
-  "agents_search",
-  "agents_resolve",
-  "invocations_get",
-  "invocations_wait",
+  "host_list",
+  "agent_search",
+  "agent_resolve",
+  "flight_get",
+  "wait",
   "scua_status",
   "scua_drive_status",
   "scua_windows",

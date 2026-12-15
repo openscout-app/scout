@@ -62,7 +62,7 @@ export function registerOperatorHubTools(server: McpServer, request: (path: stri
     return { content: [{ type: "text" as const, text: JSON.stringify(payload) }] };
   };
   const annotations = { readOnlyHint: true, idempotentHint: true, destructiveHint: false, openWorldHint: false };
-  server.registerTool("connections_status", {
+  server.registerTool("connection_status", {
     title: "Read Scout Connections status",
     description: "Inspect this machine's identity and transport readiness, known machines, connected assistants with targets/expiry/last contact, pending access proposals, and optional advanced networking status.",
     inputSchema: z.object({}).strict(),

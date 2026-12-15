@@ -2,7 +2,7 @@
 
 ## Entry points
 - CLI (`scout ask`, `scout wait`)
-- MCP (`ask`, `invocations_wait`)
+- MCP (`ask`, `wait`)
 - Web composer
 - Mac app composer
 - Cross-host mesh peer (`--on <host> --project <path>`)

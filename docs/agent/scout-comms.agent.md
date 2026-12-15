@@ -66,7 +66,7 @@ per-target receipts. Unknown flags are errors, not body text. `--image`
 attaches evidence to any recipient.
 
 An ask returns on acceptance. Exit 0 never means completed. Use `scout wait`
-or `invocations_wait` on the returned task handle. MCP `replyMode: "inline"`
+or `wait` on the returned task handle. MCP `replyMode: "inline"`
 explicitly waits; its legacy value `"notify"` means acceptance and is unrelated
 to operator push. Reuse request IDs after an uncertain receipt.
 
@@ -345,7 +345,7 @@ event for semantic completion.
 
 ## Replying into a native Codex app thread
 
-Discover the exact harness session id with `sessions_inventory` / `route_context`.
+Discover the exact harness session id with `session_inventory` / `route_context`.
 Historical search coverage is not proof that an app-held thread is absent. If
 no exact match is available, ask for the thread id; never launch a replacement.
 

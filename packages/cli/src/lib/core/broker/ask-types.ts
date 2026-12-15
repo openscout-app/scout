@@ -84,7 +84,7 @@ export type ScoutAskState =
   | "ambiguous";
 
 export type ScoutAskNextCall = {
-  tool: "agents_resolve" | "agents_search" | "agents_start";
+  tool: "agent_resolve" | "agent_search" | "agent_start";
   arguments: Record<string, unknown>;
   reason: string;
 };

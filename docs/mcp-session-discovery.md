@@ -1,6 +1,6 @@
 # Runtime session discovery in MCP
 
-`sessions_inventory` reads the local runtime's cached observed-harness inventory
+`session_inventory` reads the local runtime's cached observed-harness inventory
 with `GET /v1/observed-sessions?limit=200`. It does not query the web API,
 bootstrap a web cookie, scan sources, read transcripts or start a service.
 The optional native-app reachability read still uses the existing public
@@ -61,7 +61,7 @@ does not prove a transcript exists. Use the exact identity from
 
 ## Indexed history is still indexed history
 
-`sessions_search` keeps its existing read-only lexical index, query limits,
+`session_search` keeps its existing read-only lexical index, query limits,
 source coordinates, title/snippet bounds, warm coverage, staleness, explicit
 warm-up suggestions and narrowed-to-warmed-window behavior. It does not use
 `/v1/observed-sessions/materials` as a substitute for lexical search and never

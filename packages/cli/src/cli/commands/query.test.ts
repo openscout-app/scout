@@ -186,7 +186,7 @@ describe("scout query tools CLI", () => {
     });
   });
 
-  test("exposes read-only scout.tools.query and scout.tools.summary in scout_query code-mode", async () => {
+  test("exposes read-only scout.tools.query and scout.tools.summary in query code-mode", async () => {
     await withSyntheticSessions(async ({ indexPath, env }) => {
       const operations = createToolUseQueryOperations({ env, indexPath });
       const dts = describeScoutQueryApi("tools", operations);

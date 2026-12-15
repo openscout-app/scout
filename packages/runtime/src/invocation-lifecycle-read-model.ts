@@ -8,8 +8,8 @@ import type { RuntimeRegistrySnapshot } from "./registry.js";
  * The former `ScoutInvocationLifecycle` projection (a ~500-line invocation+flight
  * re-merge that also remapped the flight state vocabulary and derived
  * deliveries/waitingOn/terminal) was removed in the ask-overbuild simplification
- * (Phase 2). Its only production consumers — the `invocations_get` /
- * `invocations_wait` MCP tools — read the flight record first and only ever used
+ * (Phase 2). Its only production consumers — the `flight_get` /
+ * `wait` MCP tools — read the flight record first and only ever used
  * this endpoint as a fallback. We keep the route for one release returning this
  * flat subset, built directly from the invocation + its latest flight, so any
  * out-of-tree HTTP client degrades instead of 404-ing mid-release.

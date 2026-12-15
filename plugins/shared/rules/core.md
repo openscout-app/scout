@@ -21,13 +21,13 @@ Do **not** keep the main coordinator model stuck in a channel polling loop:
 ## Inline & Persistent Scout MCP Apps (SEP-1865)
 
 On MCP Apps-capable hosts (Antigravity, Claude, Cursor, Scout Desktop), calling standard `scout-local` tools renders live interactive cards automatically (CLI hosts ignore `_meta.ui` and receive plain text + `structuredContent`):
-- **Flights**: `ask`, `invocations_get`, `invocations_wait` (`ui://scout/flight-tail.html`)
-- **Radar & Mesh**: `sessions_radar`, `session_peek`, `hosts_list` (`ui://scout/radar.html`)
-- **Rooms & Inbox**: `messages_inbox`, `messages_channel`, `broker_feed`, `rooms_read`, `rooms_convene`, `chat_status`, `chat_catch_up` (`ui://scout/rooms.html`)
+- **Flights**: `ask`, `flight_get`, `wait` (`ui://scout/flight-tail.html`)
+- **Radar & Mesh**: `session_radar`, `session_peek`, `host_list` (`ui://scout/radar.html`)
+- **Rooms & Inbox**: `message_inbox`, `message_channel`, `broker_feed`, `room_read`, `room_convene`, `chat_status`, `chat_catch_up` (`ui://scout/rooms.html`)
 - **Computer Viewport & Window Stage**: `scua_status`, `scua_drive_status`, `scua_screenshot`, `scua_layer_snapshot`, `scua_wm_windows` (`ui://scout/viewport.html`)
 - **Operator Decisions**: `decision_read` (`ui://scout/decision.html`)
 - **Show Previews (Atlas & Before/After)**: `show` (`ui://scout/show-preview.html`)
-- **Persistent Control Plane**: `scout_artifacts` opens the side pane / sidebar with `Overview`, `Radar`, `Flights`, `Rooms`, `Decisions`, `Previews`, and `Desktop`.
+- **Persistent Control Plane**: `artifact_view` opens the side pane / sidebar with `Overview`, `Radar`, `Flights`, `Rooms`, `Decisions`, `Previews`, and `Desktop`.
 
 ## Trust & Credential Hygiene
 

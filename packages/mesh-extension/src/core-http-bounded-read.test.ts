@@ -23,14 +23,14 @@ test('discovery excludes large history, exposes bounded machine compatibility, a
     return Response.json({ agents: {}, history: 'x'.repeat(9 * 1024 * 1024) });
   }) as typeof fetch });
   const adapter = new CoreHttpAdapter({ client, principal });
-  const result = await adapter.call('agents_search', { limit: 1 });
+  const result = await adapter.call('agent_search', { limit: 1 });
   expect(paths.sort()).toEqual(['/v1/actor', '/v1/endpoint', '/v1/nodes']);
   expect(result.candidates).toHaveLength(1);
   expect(result.machines).toEqual([{ nodeId: 'peer-current', name: 'Current peer', lastSeenAt: 100, supportsTasks: true }]);
   expect(result.coverage).toMatchObject({ liveReachabilityChecked: false, candidatesTotal: 2, candidatesTruncated: true, machinesTotal: 2, machinesTruncated: true });
   expect(JSON.stringify(result)).not.toContain('do-not-return');
   paths.length = 0;
-  expect((await adapter.call('agents_resolve', { label: 'b' })).candidate.agentId).toBe('b');
+  expect((await adapter.call('agent_resolve', { label: 'b' })).candidate.agentId).toBe('b');
   expect(paths.sort()).toEqual(['/v1/actor', '/v1/endpoint']);
 });
 
@@ -43,7 +43,7 @@ test('task polling uses exact flight reads and returns the terminal reply withou
     if (path === '/v1/invocations/invocation/lifecycle') return Response.json({ state: 'completed' });
     return Response.json({ history: 'x'.repeat(9 * 1024 * 1024) });
   }) as typeof fetch });
-  const result = await new CoreHttpAdapter({ client, principal }).call('invocations_wait', { flightId: 'task/one', timeoutSeconds: 2 });
+  const result = await new CoreHttpAdapter({ client, principal }).call('wait', { flightId: 'task/one', timeoutSeconds: 2 });
   expect(result).toMatchObject({ found: true, terminal: true, output: 'PONG fixture', waitStatus: 'completed' });
   expect(paths).toEqual(['/v1/flights/task%2Fone', '/v1/flights/task%2Fone', '/v1/invocations/invocation/lifecycle']);
 });
@@ -52,8 +52,8 @@ test('only an exact-read 404 is absence; unavailable state fails without exposin
   let status = 404;
   const client = new RuntimeHttpClient({ brokerUrl: 'http://localhost', fetch: (async () => Response.json({ detail: 'private-runtime-detail' }, { status })) as typeof fetch });
   const adapter = new CoreHttpAdapter({ client, principal });
-  expect(await adapter.call('invocations_get', { flightId: 'missing' })).toMatchObject({ found: false, terminal: false, flight: null });
+  expect(await adapter.call('flight_get', { flightId: 'missing' })).toMatchObject({ found: false, terminal: false, flight: null });
   status = 503;
-  try { await adapter.call('invocations_get', { flightId: 'missing' }); throw new Error('expected refusal'); }
+  try { await adapter.call('flight_get', { flightId: 'missing' }); throw new Error('expected refusal'); }
   catch (error) { expect(error).toBeInstanceOf(RuntimeHttpError); expect((error as RuntimeHttpError).status).toBe(503); expect(String(error)).not.toContain('private-runtime-detail'); }
 });
