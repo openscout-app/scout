@@ -87,6 +87,7 @@
     "ship:release": "node scripts/ship-release.mjs",
     "ship": "node scripts/ship-release.mjs",
     "publish:npm": "node scripts/publish-npm.mjs",
+    "smoke:vm": "bun scripts/vm-smoke-release.ts",
     "bump": "node scripts/bump-version.mjs",
     "scout:tui:check": "bash scripts/cargo.sh check --manifest-path crates/scout-tui/Cargo.toml",
     "scout:tui:build": "bash scripts/cargo.sh build --release --manifest-path crates/scout-tui/Cargo.toml",
