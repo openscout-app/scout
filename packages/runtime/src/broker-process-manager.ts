@@ -1634,6 +1634,8 @@ export function isBrokerServiceEntrypoint(moduleUrl: string, argvEntry: string |
       .includes(basename(modulePath));
 }
 
+export { main as runBrokerServiceMain };
+
 if (isBrokerServiceEntrypoint(import.meta.url, process.argv[1])) {
   main().catch((error) => {
     console.error(error instanceof Error ? error.message : String(error));

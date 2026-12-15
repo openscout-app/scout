@@ -14,15 +14,14 @@ import {
   rmSync,
 } from "node:fs";
 import { createHash } from "node:crypto";
+import { gzipSync } from "node:zlib";
 import { spawnSync } from "node:child_process";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { stageExtensionChannel } from "../../runtime/scripts/stage-extension-channel.mjs";
 import { stageScoutd } from "./stage-scoutd.mjs";
-import { bundleRuntimeEntrypoints } from "./runtime-entrypoints.mjs";
 
 import {
-  bundleScoutKnowledgeIndexChildBun,
   getOpenScoutRepoRoot,
   REFLECT_METADATA_BANNER,
   verifyBundleStaticChecks,
@@ -39,6 +38,7 @@ const statuslineEntryFile = resolve(packageDirectory, "src/statusline.ts");
 // the live `scout` binary or hooks missing dist/main.mjs.
 const finalOutputDirectory = resolve(packageDirectory, "dist");
 const outputDirectory = resolve(packageDirectory, `.dist-staging-${process.pid}`);
+const entrypointsStagingDirectory = resolve(packageDirectory, `.entrypoints-staging-${process.pid}`);
 const backupOutputDirectory = resolve(packageDirectory, `.dist-old-${process.pid}`);
 const outputFile = resolve(outputDirectory, "main.mjs");
 const nodeOutputDirectory = resolve(outputDirectory, "node");
@@ -103,12 +103,16 @@ const scoutdSignScript = resolve(repoRoot, "scripts", "sign-scoutd.sh");
 // while any existing dist/ stays live until the atomic swap at the end.
 let swappedIntoPlace = false;
 process.on("exit", () => {
+  rmSync(entrypointsStagingDirectory, { recursive: true, force: true });
   if (!swappedIntoPlace) {
     rmSync(outputDirectory, { recursive: true, force: true });
   }
 });
 rmSync(outputDirectory, { recursive: true, force: true });
+rmSync(entrypointsStagingDirectory, { recursive: true, force: true });
 mkdirSync(outputDirectory, { recursive: true });
+mkdirSync(resolve(entrypointsStagingDirectory, "bun", "runtime"), { recursive: true });
+mkdirSync(resolve(entrypointsStagingDirectory, "node", "runtime"), { recursive: true });
 stageExtensionChannel(outputDirectory, true);
 rmSync(buildManifestOutput, { force: true });
 
@@ -129,22 +133,75 @@ const pairingBuild = spawnSync("bun", ["run", "--cwd", resolve(repoRoot, "packag
 });
 if ((pairingBuild.status ?? 1) !== 0) process.exit(pairingBuild.status ?? 1);
 
-const chatResult = spawnSync("bun", ["build", resolve(packageDirectory, "src/chat-main.ts"), "--target=node", "--format=esm", "--outfile", resolve(outputDirectory, "chat.mjs")], { cwd: packageDirectory, stdio: "inherit" });
-if ((chatResult.status ?? 1) !== 0) process.exit(chatResult.status ?? 1);
+// Build all Bun-targeted CLI, pairing, indexing, and daemon entrypoints in ONE
+// shared `--splitting --minify` graph so @openscout/runtime, agent-sessions,
+// protocol, pairing, zod, and shared deps are emitted once instead of 5+ times.
+// Keep chunks flat in dist/ so sibling relative assets (./mcp-apps/*,
+// ./board-view.html, ./board-app.mjs, ./drizzle, ./mobile-read-worker-entry.js)
+// resolve identically from any chunk.
+const bunStageRoot = resolve(entrypointsStagingDirectory, "bun");
+const bunStagedEntries = [
+  ["main.ts", `export * from ${JSON.stringify(entryFile)};\n`],
+  ["statusline.ts", `export * from ${JSON.stringify(statuslineEntryFile)};\n`],
+  [
+    "pairing-runtime-controller.ts",
+    `export * from ${JSON.stringify(resolve(repoRoot, "packages/pairing/src/pairing-runtime-controller.ts"))};\n`,
+  ],
+  [
+    "mobile-read-worker-entry.ts",
+    `export * from ${JSON.stringify(resolve(repoRoot, "packages/pairing/src/db/mobile-read-worker-entry.ts"))};\n`,
+  ],
+  [
+    "knowledge-index-child.ts",
+    `export * from ${JSON.stringify(resolve(repoRoot, "packages/runtime/src/knowledge-index-child.ts"))};\n`,
+  ],
+  [
+    "runtime/base-daemon.ts",
+    `export * from ${JSON.stringify(resolve(repoRoot, "packages/runtime/src/base-daemon.ts"))};\n`,
+  ],
+  [
+    "runtime/broker-daemon.ts",
+    `export * from ${JSON.stringify(resolve(repoRoot, "packages/runtime/src/broker-daemon.ts"))};\n`,
+  ],
+  [
+    "runtime/broker-process-manager.ts",
+    [
+      `export * from ${JSON.stringify(resolve(repoRoot, "packages/runtime/src/broker-process-manager.ts"))};`,
+      `import { isBrokerServiceEntrypoint, runBrokerServiceMain } from ${JSON.stringify(resolve(repoRoot, "packages/runtime/src/broker-process-manager.ts"))};`,
+      `if (isBrokerServiceEntrypoint(import.meta.url, process.argv[1])) {`,
+      `  runBrokerServiceMain().catch((error) => {`,
+      `    console.error(error instanceof Error ? error.message : String(error));`,
+      `    process.exit(1);`,
+      `  });`,
+      `}`,
+      "",
+    ].join("\n"),
+  ],
+  [
+    "runtime/mesh-discover.ts",
+    `export * from ${JSON.stringify(resolve(repoRoot, "packages/runtime/src/mesh-discover.ts"))};\n`,
+  ],
+];
+const bunEntryPaths = [];
+for (const [relPath, source] of bunStagedEntries) {
+  const fullPath = resolve(bunStageRoot, relPath);
+  mkdirSync(dirname(fullPath), { recursive: true });
+  writeFileSync(fullPath, source, "utf8");
+  bunEntryPaths.push(fullPath);
+}
 
-// Use --outdir with --splitting --format=esm so cold paths (--help, brief, ask,
-// hook ingest) only parse their own chunk instead of the entire CLI + MCP graph.
-// Keep chunks flat in dist/ so sibling relative assets (./mcp-apps/*, ./board-view.html,
-// ./board-app.mjs, ./drizzle, ./mobile-read-worker-entry.js) resolve identically from any chunk.
 const result = spawnSync(
   "bun",
   [
     "build",
-    entryFile,
+    ...bunEntryPaths,
+    "--root",
+    bunStageRoot,
     "--target=bun",
     "--format=esm",
     "--splitting",
-    "--entry-naming=[name].mjs",
+    "--minify",
+    "--entry-naming=[dir]/[name].mjs",
     "--chunk-naming=chunk-[name]-[hash].mjs",
     "--outdir",
     outputDirectory,
@@ -155,6 +212,26 @@ const result = spawnSync(
 
 if ((result.status ?? 1) !== 0) {
   process.exit(result.status ?? 1);
+}
+
+// Standalone tiny/WASM worker entries stay isolated so neither pulls runtime
+// chunks into worker threads.
+mkdirSync(runtimeOutputDirectory, { recursive: true });
+for (const [label, source, output] of [
+  ["health responder worker", "broker-health-responder-worker-entry.ts", "broker-health-responder-worker-entry.js"],
+  ["callback sandbox worker", "task-callback-sandbox-worker-entry.ts", "task-callback-sandbox-worker-entry.js"],
+]) {
+  const workerEntry = resolve(repoRoot, "packages", "runtime", "src", source);
+  const workerOut = resolve(runtimeOutputDirectory, output);
+  const workerResult = spawnSync(
+    "bun",
+    ["build", workerEntry, "--target=bun", "--format=esm", "--minify", "--outfile", workerOut, REFLECT_METADATA_BANNER],
+    { cwd: repoRoot, stdio: "inherit" },
+  );
+  if ((workerResult.status ?? 1) !== 0 || !verifyBundleStaticChecks(workerOut)) {
+    process.exit(workerResult.status || 1);
+  }
+  console.log(`  bundled runtime ${label} -> ${workerOut}`);
 }
 
 // Stage the externalized Scout MCP Apps HTML assets beside dist/main.mjs so
@@ -182,41 +259,33 @@ for (const [fileName, expectedSha256] of expectedMcpAppHtmlFiles) {
     console.error("  Run: bun packages/cli/src/mcp/apps/build-apps.ts");
     process.exit(1);
   }
-  const actualSha256 = createHash("sha256").update(readFileSync(srcFile, "utf8"), "utf8").digest("hex");
+  const rawHtml = readFileSync(srcFile, "utf8");
+  const actualSha256 = createHash("sha256").update(rawHtml, "utf8").digest("hex");
   if (actualSha256 !== expectedSha256) {
     console.error(`  ERROR: Scout MCP App HTML asset "${fileName}" digest mismatch (expected ${expectedSha256}, got ${actualSha256}).`);
     console.error("  Run: bun packages/cli/src/mcp/apps/build-apps.ts");
     process.exit(1);
   }
-  copyFileSync(srcFile, resolve(mcpAppsHtmlOutputDir, fileName));
+  writeFileSync(resolve(mcpAppsHtmlOutputDir, `${fileName}.gz`), gzipSync(Buffer.from(rawHtml, "utf8"), { level: 9 }));
 }
-console.log(`  copied and verified ${expectedMcpAppHtmlFiles.length} MCP App HTML assets -> ${mcpAppsHtmlOutputDir}`);
+console.log(`  compressed and verified ${expectedMcpAppHtmlFiles.length} MCP App HTML assets -> ${mcpAppsHtmlOutputDir}`);
 
-// Like the other MCP Apps, the board resource must work from the packed CLI.
-await import("../../board-app/build.mjs");
-const boardHtml = resolve(repoRoot, "packages/board-app/dist/board-view.html");
-copyFileSync(boardHtml, resolve(outputDirectory, "board-view.html"));
-const boardBackend = resolve(outputDirectory, "board-app.mjs");
-// Keep the SDK out of the CLI entrypoint: default MCP and unrelated commands
-// should not parse or initialize it.
-const boardResult = spawnSync("bun", [
-  "build", resolve(repoRoot, "packages/board-app/lib/app-server.mjs"),
-  "--target=node", "--outfile", boardBackend,
-], { cwd: packageDirectory, stdio: "inherit" });
-if ((boardResult.status ?? 1) !== 0) process.exit(boardResult.status ?? 1);
-copyFileSync(resolve(repoRoot, "packages/board-app/LICENSE"), resolve(outputDirectory, "board-app.LICENSE"));
-copyFileSync(resolve(repoRoot, "packages/board-app/src/assets/OFL.txt"), resolve(outputDirectory, "board-app-fonts.OFL.txt"));
-
-const statuslineResult = spawnSync(
+const chatResult = spawnSync(
   "bun",
-  ["build", statuslineEntryFile, "--target=bun", "--format=esm", "--outfile", statuslineOutput, REFLECT_METADATA_BANNER],
+  [
+    "build",
+    resolve(packageDirectory, "src/chat-main.ts"),
+    "--target=node",
+    "--format=esm",
+    "--minify",
+    "--outfile",
+    resolve(outputDirectory, "chat.mjs"),
+  ],
   { cwd: packageDirectory, stdio: "inherit" },
 );
-
-if ((statuslineResult.status ?? 1) !== 0) {
-  process.exit(statuslineResult.status ?? 1);
+if ((chatResult.status ?? 1) !== 0) {
+  process.exit(chatResult.status ?? 1);
 }
-
 
 rmSync(nodeOutputDirectory, { recursive: true, force: true });
 mkdirSync(nodeOutputDirectory, { recursive: true });
@@ -228,6 +297,7 @@ const nodeResult = spawnSync(
     "--target=node",
     "--format=esm",
     "--splitting",
+    "--minify",
     "--entry-naming=main.mjs",
     "--chunk-naming=chunk-[name]-[hash].mjs",
     "--outdir",
@@ -245,29 +315,25 @@ if (!buildAndPackageScoutd()) {
   process.exit(1);
 }
 
-// Package the standalone session-indexing worker beside the CLI.
-if (!bundleScoutKnowledgeIndexChildBun(repoRoot, knowledgeIndexChildOutput)) {
-  process.exit(1);
-}
-
-if (!bundleRuntimeEntrypoints(repoRoot, runtimeOutputDirectory)) {
-  process.exit(1);
-}
-
-// Ship the drizzle managed-migration folder (baseline + journal) with the
-// package. resolveControlPlaneDrizzleMigrationsFolder() probes ../drizzle and
-// ./drizzle around each bundle, so this one dist/drizzle copy serves both
-// dist/main.mjs and the dist/runtime/*.mjs daemon bundles; without it the
-// packaged CLI silently skips managed migrations.
+// Ship only runtime-needed drizzle migrations (*.sql + meta/_journal.json).
+// Skip dev-only drizzle-kit meta/*_snapshot.json (~6.1 MB) and README.md.
 const drizzleSourceDirectory = resolve(repoRoot, "packages", "runtime", "drizzle");
 const drizzleOutputDirectory = resolve(outputDirectory, "drizzle");
 rmSync(drizzleOutputDirectory, { recursive: true, force: true });
-cpSync(drizzleSourceDirectory, drizzleOutputDirectory, { recursive: true });
+mkdirSync(resolve(drizzleOutputDirectory, "meta"), { recursive: true });
+for (const entry of readdirSync(drizzleSourceDirectory)) {
+  if (!entry.endsWith(".sql")) continue;
+  copyFileSync(resolve(drizzleSourceDirectory, entry), resolve(drizzleOutputDirectory, entry));
+}
+copyFileSync(
+  resolve(drizzleSourceDirectory, "meta", "_journal.json"),
+  resolve(drizzleOutputDirectory, "meta", "_journal.json"),
+);
 if (!existsSync(resolve(drizzleOutputDirectory, "meta", "_journal.json"))) {
   console.error("  ERROR: dist/drizzle copy is missing meta/_journal.json.");
   process.exit(1);
 }
-console.log(`  copied managed migrations -> ${drizzleOutputDirectory}`);
+console.log(`  copied managed migrations (sql + journal only) -> ${drizzleOutputDirectory}`);
 
 // Published npm installs receive scoutd via the platform optionalDependency
 // (@openscout/scoutd-darwin-arm64), so npm pack / publish builds do not require
@@ -397,28 +463,11 @@ function buildAndPackageScoutd() {
   return true;
 }
 
-const pairingRuntimeControllerEntry = resolve(repoRoot, "packages", "pairing", "src", "pairing-runtime-controller.ts");
-const pairingRuntimeControllerResult = spawnSync(
-  "bun",
-  ["build", pairingRuntimeControllerEntry, "--target=bun", "--format=esm", "--outfile", pairingRuntimeControllerOutput, REFLECT_METADATA_BANNER],
-  { cwd: packageDirectory, stdio: "inherit" },
-);
-
-if ((pairingRuntimeControllerResult.status ?? 1) !== 0) {
-  process.exit(pairingRuntimeControllerResult.status ?? 1);
-}
-
-// The mobile reader is a sibling of each bundle that can serve phone reads.
-for (const directory of [outputDirectory, nodeOutputDirectory]) {
-  const result = spawnSync("bun", ["build",
-    resolve(repoRoot, "packages/pairing/src/db/mobile-read-worker-entry.ts"),
-    "--target=bun", "--format=esm", "--outfile",
-    resolve(directory, "mobile-read-worker-entry.js"), REFLECT_METADATA_BANNER,
-  ], { cwd: packageDirectory, stdio: "inherit" });
-  if ((result.status ?? 1) !== 0 || !verifyBundleStaticChecks(resolve(directory, "mobile-read-worker-entry.js"))) {
-    process.exit(result.status || 1);
-  }
-}
+// The mobile reader worker resolves sibling `./mobile-read-worker-entry.js` from
+// both dist/ and dist/node/. Point both shims at the single code-split Bun entry
+// built above so the pairing + runtime graph is never duplicated.
+writeFileSync(resolve(outputDirectory, "mobile-read-worker-entry.js"), 'import "./mobile-read-worker-entry.mjs";\n', "utf8");
+writeFileSync(resolve(nodeOutputDirectory, "mobile-read-worker-entry.js"), 'import "../mobile-read-worker-entry.mjs";\n', "utf8");
 
 // bun names the node entry after its source file (node-main.mjs); rename to main.mjs
 const bunOutput = resolve(outputDirectory, "main.js");
@@ -456,16 +505,19 @@ normalizeBunExecutable(outputFile);
 normalizeBunExecutable(statuslineOutput);
 normalizeNodeExecutable(nodeOutputFile);
 
-const chunkBundles = [
+const builtModules = [
   ...readdirSync(outputDirectory)
-    .filter((name) => name.startsWith("chunk-") && name.endsWith(".mjs"))
+    .filter((name) => name.endsWith(".mjs"))
     .map((name) => resolve(outputDirectory, name)),
+  ...readdirSync(runtimeOutputDirectory)
+    .filter((name) => name.endsWith(".mjs"))
+    .map((name) => resolve(runtimeOutputDirectory, name)),
   ...readdirSync(nodeOutputDirectory)
-    .filter((name) => name.startsWith("chunk-") && name.endsWith(".mjs"))
+    .filter((name) => name.endsWith(".mjs"))
     .map((name) => resolve(nodeOutputDirectory, name)),
 ];
 
-for (const built of [outputFile, statuslineOutput, nodeOutputFile, pairingRuntimeControllerOutput, ...chunkBundles]) {
+for (const built of builtModules) {
   if (!verifyBundleStaticChecks(built)) {
     process.exit(1);
   }

@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs";
 import { Worker } from "node:worker_threads";
 import { basename, dirname, join } from "node:path";
 import type { BrokerStartupTrafficGateSnapshot } from "./broker-startup-traffic-gate.js";
@@ -69,8 +70,18 @@ export class BrokerHealthResponder {
       this.#postStartup();
     }, this.options.beatMs ?? 250);
     this.#beatTimer.unref();
-    const url = this.options.workerUrl ?? new URL(import.meta.url.endsWith(".ts")
-      ? "./broker-health-responder-worker-entry.ts" : "./broker-health-responder-worker-entry.js", import.meta.url);
+    let url = this.options.workerUrl;
+    if (!url) {
+      if (import.meta.url.endsWith(".ts")) {
+        url = new URL("./broker-health-responder-worker-entry.ts", import.meta.url);
+      } else {
+        const candidates = [
+          new URL("./broker-health-responder-worker-entry.js", import.meta.url),
+          new URL("./runtime/broker-health-responder-worker-entry.js", import.meta.url),
+        ];
+        url = candidates.find((candidate) => existsSync(candidate)) ?? candidates[0]!;
+      }
+    }
     const workerData: BrokerHealthResponderWorkerData = {
       socketPath: this.options.socketPath,
       beat: this.#beat.buffer as SharedArrayBuffer,

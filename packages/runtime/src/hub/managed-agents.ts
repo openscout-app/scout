@@ -24,9 +24,112 @@
 import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
-import Anthropic from "@anthropic-ai/sdk";
-
 import { resolveHubHome, resolveManagedAgentsMirrorRoot, type ManagedAgentsSessionMeta } from "./state.js";
+
+const DEFAULT_ANTHROPIC_BASE_URL = "https://api.anthropic.com";
+const ANTHROPIC_VERSION = "2023-06-01";
+const MANAGED_AGENTS_BETA = "managed-agents-2026-04-01";
+
+class AnthropicApiError extends Error {
+  constructor(readonly status: number, message: string) {
+    super(message);
+    this.name = "AnthropicApiError";
+  }
+}
+
+export type ManagedAgentsClient = {
+  beta: {
+    sessions: {
+      list(query: Record<string, string | number | boolean | undefined>): AsyncIterable<SessionLike>;
+      events: {
+        list(sessionId: string, query: Record<string, string | number | boolean | undefined>): AsyncIterable<EventLike>;
+      };
+    };
+  };
+};
+
+type PageResponse<T> = { data?: T[]; next_page?: string | null };
+
+function createManagedAgentsFetchClient(options: {
+  apiKey: string;
+  baseURL?: string;
+  maxRetries?: number;
+  timeoutMs?: number;
+  fetchImpl?: typeof fetch;
+}): ManagedAgentsClient {
+  const baseUrl = (options.baseURL || DEFAULT_ANTHROPIC_BASE_URL).replace(/\/+$/u, "");
+  const maxRetries = Math.max(0, options.maxRetries ?? 2);
+  const timeoutMs = options.timeoutMs ?? 60_000;
+  const fetchImpl = options.fetchImpl ?? fetch;
+
+  async function getPage<T>(path: string, params: Record<string, string | number | boolean | undefined>): Promise<PageResponse<T>> {
+    const url = new URL(`${baseUrl}${path}`);
+    for (const [key, value] of Object.entries(params)) {
+      if (value !== undefined) url.searchParams.set(key, String(value));
+    }
+    let lastError: unknown;
+    for (let attempt = 0; attempt <= maxRetries; attempt++) {
+      try {
+        const response = await fetchImpl(url.toString(), {
+          method: "GET",
+          headers: {
+            "x-api-key": options.apiKey,
+            "anthropic-version": ANTHROPIC_VERSION,
+            "anthropic-beta": MANAGED_AGENTS_BETA,
+            accept: "application/json",
+          },
+          signal: AbortSignal.timeout(timeoutMs),
+        });
+        if (response.ok) {
+          return (await response.json()) as PageResponse<T>;
+        }
+        const text = await response.text().catch(() => "");
+        let message = text.trim() || response.statusText || `HTTP ${response.status}`;
+        try {
+          const parsed = JSON.parse(text) as { error?: { message?: string } };
+          if (parsed?.error?.message) message = parsed.error.message;
+        } catch { /* plain text */ }
+        const err = new AnthropicApiError(response.status, message);
+        const retryable = response.status === 429 || response.status >= 500;
+        if (!retryable || attempt >= maxRetries) throw err;
+        lastError = err;
+      } catch (error) {
+        if (error instanceof AnthropicApiError) {
+          const retryable = error.status === 429 || error.status >= 500;
+          if (!retryable || attempt >= maxRetries) throw error;
+          lastError = error;
+        } else if (attempt >= maxRetries) {
+          throw error;
+        } else {
+          lastError = error;
+        }
+      }
+      await new Promise((resolve) => setTimeout(resolve, 250 * (attempt + 1)));
+    }
+    throw lastError;
+  }
+
+  async function* paginate<T>(path: string, query: Record<string, string | number | boolean | undefined>): AsyncIterable<T> {
+    let page: string | undefined;
+    while (true) {
+      const result = await getPage<T>(path, page ? { ...query, page } : query);
+      for (const item of result.data ?? []) yield item;
+      if (!result.next_page) break;
+      page = result.next_page;
+    }
+  }
+
+  return {
+    beta: {
+      sessions: {
+        list: (query) => paginate<SessionLike>("/v1/sessions", query),
+        events: {
+          list: (sessionId, query) => paginate<EventLike>(`/v1/sessions/${encodeURIComponent(sessionId)}/events`, query),
+        },
+      },
+    },
+  };
+}
 
 export { resolveManagedAgentsMirrorRoot, type ManagedAgentsSessionMeta };
 
@@ -157,7 +260,9 @@ export type ManagedAgentsPullerOptions = {
   /** Upper bound on sessions listed per pass. */
   maxSessions?: number;
   /** Builds the client; tests pass one pointed at a fake server. */
-  client?: (config: ManagedAgentsConfig) => Anthropic;
+  client?: (config: ManagedAgentsConfig) => ManagedAgentsClient;
+  /** Retry count for transient 429/5xx API errors (default 2). */
+  maxRetries?: number;
   log?: (message: string) => void;
   now?: () => number;
 };
@@ -242,7 +347,7 @@ export class ManagedAgentsPuller {
     }
   }
 
-  private async pull(client: Anthropic, config: ManagedAgentsConfig, now: number, summary: ManagedAgentsPullSummary): Promise<void> {
+  private async pull(client: ManagedAgentsClient, config: ManagedAgentsConfig, now: number, summary: ManagedAgentsPullSummary): Promise<void> {
     const statePath = join(this.home, STATE_FILE);
     const state = readJson<ProgressState>(statePath) ?? { v: 1, sessions: {} };
     const since = new Date(now - Math.max(1, config.lookbackDays) * 86_400_000).toISOString();
@@ -269,7 +374,7 @@ export class ManagedAgentsPuller {
     }
   }
 
-  private async pullSession(client: Anthropic, config: ManagedAgentsConfig, session: SessionLike, state: ProgressState): Promise<number> {
+  private async pullSession(client: ManagedAgentsClient, config: ManagedAgentsConfig, session: SessionLike, state: ProgressState): Promise<number> {
     const paths = managedAgentsSessionPaths(this.mirrorRoot, config.label, session.id)!;
     mkdirSync(join(this.mirrorRoot, config.label), { recursive: true, mode: 0o700 });
     const previous = state.sessions[session.id];
@@ -329,9 +434,14 @@ export class ManagedAgentsPuller {
   }
 }
 
-function managedAgentsClient(config: ManagedAgentsConfig, options: ManagedAgentsPullerOptions): Anthropic {
+function managedAgentsClient(config: ManagedAgentsConfig, options: ManagedAgentsPullerOptions): ManagedAgentsClient {
   return options.client?.(config)
-    ?? new Anthropic({ apiKey: config.apiKey, ...(config.baseURL ? { baseURL: config.baseURL } : {}), maxRetries: 2, timeout: 60_000 });
+    ?? createManagedAgentsFetchClient({
+      apiKey: config.apiKey,
+      ...(config.baseURL ? { baseURL: config.baseURL } : {}),
+      maxRetries: options.maxRetries ?? 2,
+      timeoutMs: 60_000,
+    });
 }
 
 export type ManagedAgentsConnectResult =
@@ -374,7 +484,9 @@ export async function connectManagedAgents(config: ManagedAgentsConfig, options:
     if (!summary.error && summary.busy) {
       // The pass in progress may still be using the previous key: check this one directly.
       try {
-        await managedAgentsClient(config, options).beta.sessions.list({ limit: 1 });
+        for await (const _session of managedAgentsClient(config, options).beta.sessions.list({ limit: 1 })) {
+          break;
+        }
       } catch (error) {
         summary = { ...summary, error: describeError(error) };
       }
@@ -392,10 +504,12 @@ export async function connectManagedAgents(config: ManagedAgentsConfig, options:
 }
 
 function describeError(error: unknown): string {
-  if (error instanceof Anthropic.AuthenticationError) return "the API key was rejected (401)";
-  if (error instanceof Anthropic.PermissionDeniedError) return "the API key cannot read Managed Agents sessions (403)";
-  if (error instanceof Anthropic.NotFoundError) return "the Managed Agents endpoints were not found (404); check the base URL";
-  if (error instanceof Anthropic.RateLimitError) return "rate limited (429); the next pass retries";
-  if (error instanceof Anthropic.APIError) return `Anthropic API ${error.status ?? "error"}: ${error.message}`;
+  if (error instanceof AnthropicApiError) {
+    if (error.status === 401) return "the API key was rejected (401)";
+    if (error.status === 403) return "the API key cannot read Managed Agents sessions (403)";
+    if (error.status === 404) return "the Managed Agents endpoints were not found (404); check the base URL";
+    if (error.status === 429) return "rate limited (429); the next pass retries";
+    return `Anthropic API ${error.status}: ${error.message}`;
+  }
   return error instanceof Error ? error.message : String(error);
 }

@@ -15,7 +15,7 @@ async function readBoardHtml(): Promise<string> {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
     }
   }
-  throw new Error("Board MCP App HTML is missing. In a source checkout, run bun run --cwd packages/board-app build.");
+  throw new Error("The optional Vercel Board MCP App is not bundled in core Scout. Run from a Scout checkout with packages/board-app built, or install @openscout/board-app.");
 }
 
 /**
@@ -73,6 +73,10 @@ export function registerBoardApp(
         .then(module => module.createConfiguredAppServer(env))
         .catch(error => {
           app = undefined;
+          const code = (error as NodeJS.ErrnoException)?.code;
+          if (code === "ERR_MODULE_NOT_FOUND" || code === "ENOENT") {
+            throw new Error("The optional Vercel Board backend is not bundled in core Scout. Use Scout's native board (`scout board`) or run from a checkout with packages/board-app.");
+          }
           throw error;
         });
       const instance = await app;

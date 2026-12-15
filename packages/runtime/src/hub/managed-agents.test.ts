@@ -3,8 +3,6 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync } fr
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import Anthropic from "@anthropic-ai/sdk";
-
 import { ManagedAgentsSource } from "../tail/managed-agents-source.js";
 import type { DiscoveredTranscript, TailContext } from "../tail/types.js";
 import { connectManagedAgents, loadManagedAgentsConfig, ManagedAgentsPuller, saveManagedAgentsConfig, type ManagedAgentsConfig } from "./managed-agents.js";
@@ -84,8 +82,7 @@ function setup(apiKey = KEY) {
   const config: ManagedAgentsConfig = { v: 1, label: "acme", apiKey, baseURL: server.url.origin, lookbackDays: 7, createdAt: "" };
   saveManagedAgentsConfig(config, home);
   const puller = new ManagedAgentsPuller({
-    home, mirrorRoot: mirror, now: () => NOW,
-    client: (c) => new Anthropic({ apiKey: c.apiKey, baseURL: c.baseURL, maxRetries: 0 }),
+    home, mirrorRoot: mirror, now: () => NOW, maxRetries: 0,
   });
   return { home, mirror, puller };
 }
@@ -172,8 +169,7 @@ describe("Managed Agents puller", () => {
 
 describe("Managed Agents connect", () => {
   const options = (home: string, mirror: string) => ({
-    home, mirrorRoot: mirror, now: () => NOW,
-    client: (c: ManagedAgentsConfig) => new Anthropic({ apiKey: c.apiKey, baseURL: c.baseURL, maxRetries: 0 }),
+    home, mirrorRoot: mirror, now: () => NOW, maxRetries: 0,
   });
   const withKey = (apiKey: string, label = "acme"): ManagedAgentsConfig =>
     ({ v: 1, label, apiKey, baseURL: server.url.origin, lookbackDays: 7, createdAt: "" });
