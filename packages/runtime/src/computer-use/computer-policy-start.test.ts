@@ -241,7 +241,94 @@ describe("Scout Computer Unix NDJSON transport, on-demand launcher, and policy",
     }
   });
 
-  test("drive/begin and permission codes surface scout-computer://setup, coalesce concurrent prompts, ignore prose, and handle launch failure", async () => {
+  test("permission-shaped drive errors never offer setup without an operation", async () => {
+    const opened: string[] = [];
+    const service = createHostAgentComputer({
+      openSetupUrl: (url) => { opened.push(url); },
+      call: async (method) => method === "ping"
+        ? { ok: true, result: { methods: "drive.begin,drive.status,input.text" } }
+        : { ok: false, error: "[accessibility_denied] Access denied" },
+    });
+    for (const route of ["POST /v1/host-agent/computer/drive/begin", "GET /v1/host-agent/computer/drive/status"]) {
+      const answer = await service.handle(route, { task: "Type", targets: ["com.example.Editor"], tiers: ["act"] });
+      expect(answer).toMatchObject({ status: 403, body: { error: "accessibility_denied" } });
+      expect(answer.body).not.toHaveProperty("setupUrl");
+    }
+    expect(opened).toEqual([]);
+  });
+
+  test("only an active operation denial opens setup; lease upgrades and refusals stay independent", async () => {
+    const opened: string[] = [];
+    const leases: { leaseId: string; status: string; consent: string }[] = [];
+    let snapshots = 0;
+    let statusAvailable = true;
+    let error = "[screen_recording_denied] Pixels unavailable";
+    const service = createHostAgentComputer({
+      openSetupUrl: (url) => { opened.push(url); },
+      call: async (method) => {
+        if (method === "ping") return { ok: true, result: { methods: "drive.begin,drive.status,permissions.snapshot,windows.list,capture.screenshotAppWindow,input.text" } };
+        if (method === "permissions.snapshot") {
+          snapshots++;
+          return { ok: true, result: { accessibility: "denied", screenRecording: "denied" } };
+        }
+        if (method === "drive.begin") {
+          const lease = { leaseId: "lease-" + leases.length, status: "pending", consent: "pending" };
+          leases.push(lease);
+          return { ok: true, result: { consent: lease.consent, leaseSecret: SECRET, lease: JSON.stringify(lease) } };
+        }
+        if (method === "drive.status") return statusAvailable
+          ? { ok: true, result: { snapshot: JSON.stringify({ leases }) } }
+          : { ok: false, failure: "timeout" };
+        if (method === "windows.list") return { ok: true, result: { windows: "[]" } };
+        if (method === "input.text") return { ok: false, error: "[accessibility_denied] Cannot type" };
+        if (error === "offline") return { ok: false, failure: "unreachable" };
+        return { ok: false, error };
+      },
+    });
+    const post = (path: string, input: object) => service.handle("POST /v1/host-agent/computer/" + path, input);
+    const bundleId = "com.example.Editor";
+    async function begin(agent: string, tiers: string[]) {
+      const answer = await post("drive/begin", { task: "Read document", targets: [bundleId], agent, tiers });
+      expect(answer.body).toMatchObject({ consent: "pending" });
+      expect(answer.body).not.toHaveProperty("setupUrl");
+      const { leaseId, driveToken } = answer.body as { leaseId: string; driveToken: string };
+      return { leaseId, driveToken, bundleId };
+    }
+    const read = await begin("reader", ["read"]);
+    const upgrade = await begin("reader", ["read", "act"]);
+    const other = await begin("another", ["read"]);
+    expect(new Set([read.driveToken, upgrade.driveToken, other.driveToken]).size).toBe(3);
+    expect(snapshots).toBe(0);
+    expect((await post("screenshot", read)).body).not.toHaveProperty("setupUrl");
+    Object.assign(leases[0]!, { status: "driving", consent: "active" });
+    expect((await post("windows/list", read)).status).toBe(200);
+    statusAvailable = false;
+    expect((await post("screenshot", read)).body).not.toHaveProperty("setupUrl");
+    statusAvailable = true;
+    Object.assign(leases[2]!, { status: "stopped", consent: "active" });
+    expect((await post("screenshot", other)).body).not.toHaveProperty("setupUrl");
+    expect((await post("text", { ...upgrade, text: "x" })).body).not.toHaveProperty("setupUrl");
+    Object.assign(leases[2]!, { status: "stopped", consent: "refused" });
+    expect((await post("screenshot", other)).body).not.toHaveProperty("setupUrl");
+    error = "[lease_refused] No";
+    expect((await post("screenshot", other)).body).toMatchObject({ error: "lease_refused" });
+    expect(service.heldLeaseIds()).toEqual([read.leaseId, upgrade.leaseId]);
+    for (const [message, code] of [["offline", "host_agent_unavailable"], ["[future_code] Unknown", "future_code"]] as const) {
+      error = message;
+      expect((await post("screenshot", read)).body).toMatchObject({ error: code });
+    }
+    expect(opened).toEqual([]);
+    error = "[screen_recording_denied] Pixels unavailable";
+    expect(await post("screenshot", read)).toMatchObject({
+      status: 403, body: { error: "screen_recording_denied", missingPermissions: ["screen_recording"], setupPrompted: true },
+    });
+    Object.assign(leases[1]!, { status: "driving", consent: "active" });
+    expect((await post("screenshot", upgrade)).body).toMatchObject({ setupPrompted: false, missingPermissions: ["screen_recording"] });
+    expect((await post("text", { ...upgrade, text: "x" })).body).toMatchObject({ setupPrompted: true, missingPermissions: ["accessibility"] });
+    expect(opened).toEqual(["scout-computer://setup?need=screen_recording", "scout-computer://setup?need=accessibility"]);
+  });
+
+  test("a failed launch can retry and concurrent permission denials share one setup launch", async () => {
     const opened: string[] = [];
     let shouldFailOpen = true;
     const service = createHostAgentComputer({
@@ -253,7 +340,7 @@ describe("Scout Computer Unix NDJSON transport, on-demand launcher, and policy",
       setupPromptCooldownMs: 60_000,
       call: async (method) => {
         if (method === "ping") return { ok: true, result: { methods: "drive.begin,permissions.snapshot,input.text,input.key,windows.order" } };
-        if (method === "permissions.snapshot") return { ok: true, result: { accessibility: "denied", screenRecording: "granted" } };
+        if (method === "drive.status") return { ok: true, result: { snapshot: JSON.stringify({ leases: [{ leaseId: "lease-setup-1", status: "driving" }] }) } };
         if (method === "drive.begin") {
           return {
             ok: true,
@@ -277,7 +364,6 @@ describe("Scout Computer Unix NDJSON transport, on-demand launcher, and policy",
       },
     });
 
-    // First attempt fails to launch open(): reports setupPrompted: false and does NOT burn cooldown.
     const begun = await service.handle("POST /v1/host-agent/computer/drive/begin", {
       task: "Type into Claude Desktop",
       targets: ["com.anthropic.claudefordesktop"],
@@ -285,26 +371,17 @@ describe("Scout Computer Unix NDJSON transport, on-demand launcher, and policy",
       screen: "agent",
     });
     expect(begun.status).toBe(200);
-    expect(begun.body).toMatchObject({
-      missingPermissions: ["accessibility"],
-      setupPrompted: false,
-    });
-    expect(String((begun.body as { setupUrl?: string }).setupUrl)).toContain("scout-computer://setup?need=accessibility");
-    expect(opened).toHaveLength(0);
-
-    // Concurrent failures coalesce into a single setup launch (no duplicate prompts).
-    shouldFailOpen = false;
+    expect(begun.body).not.toHaveProperty("setupUrl");
     const driveToken = (begun.body as { driveToken: string }).driveToken;
-    const concurrent = await Promise.all(
-      Array.from({ length: 4 }, () =>
-        service.handle("POST /v1/host-agent/computer/text", {
-          leaseId: "lease-setup-1",
-          driveToken,
-          bundleId: "com.anthropic.claudefordesktop",
-          text: "hello",
-        }),
-      ),
-    );
+    const type = () => service.handle("POST /v1/host-agent/computer/text", {
+      leaseId: "lease-setup-1", driveToken, bundleId: "com.anthropic.claudefordesktop", text: "hello",
+    });
+    expect(await type()).toMatchObject({
+      status: 403, body: { missingPermissions: ["accessibility"], setupPrompted: false, setupUrl: "scout-computer://setup?need=accessibility" },
+    });
+    expect(opened).toHaveLength(0);
+    shouldFailOpen = false;
+    const concurrent = await Promise.all(Array.from({ length: 4 }, type));
     expect(opened).toHaveLength(1);
     expect(concurrent.filter((res) => (res.body as { setupPrompted?: boolean }).setupPrompted === true)).toHaveLength(1);
     expect(concurrent.every((res) => (res.body as { error?: string }).error === "accessibility_denied")).toBe(true);
@@ -318,8 +395,9 @@ describe("Scout Computer Unix NDJSON transport, on-demand launcher, and policy",
     });
     expect(proseOnly.body).toMatchObject({ error: "helper_failed" });
     expect((proseOnly.body as { setupUrl?: string }).setupUrl).toBeUndefined();
+  });
 
-    // Client status() also surfaces missing permissions + setupUrl when denied.
+  test("client status surfaces missing permissions and a setup link", async () => {
     const client = createScoutComputerClient({
       runtimeRequestImpl: async (method, path) => {
         if (method === "GET" && path === "/capabilities") return { status: 200, body: { reachable: true, leased: true, methods: ["drive.begin"] } };
