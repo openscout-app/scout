@@ -290,7 +290,7 @@ export const NODE_DOCTOR_HELP = [
 ].join("\n");
 
 export const DOCTOR_HELP = [
-    "Usage: scout doctor [--detail | --json] [--context-root <path>] [--fix [--yes]]",
+    "Usage: scout doctor [--detail | --json] [--context-root <path>] [--fix [--dry-run] [--yes] [--force]]",
     "       scout doctor --host [--json]",
     "", "Bun CLI:", "Default: concise checks as they finish, with a 6-second deadline per check.",
     "FAIL means observed impairment; ? means inconclusive, not confirmed failure.",
@@ -298,8 +298,11 @@ export const DOCTOR_HELP = [
     "--detail  Full core report, including project inventory and internal paths.",
     "--json    Core-only scout.doctor.core/v1 NDJSON stream; ends with phase complete.",
     "Detailed output retains the full-scan wait behavior. Private app readiness is not checked.",
-    "--fix     Explicit native core-daemon repair request; never installs app artifacts.",
-    "--yes     Non-interactive confirmation for --fix.",
+    "--fix     Repair identified host remnants and stale helpers; never installs apps.",
+    "          With --json, one scout.host.repair/v1 object. Retired apps go to Trash.",
+    "--dry-run Preview --fix steps, holds and proposals without changing anything.",
+    "--force   With --yes, confirm the proposed support-directory plist edit (no restart).",
+    "--yes     Also confirm native daemon cleanup with --fix.",
     "--host    Read-only inventory of every Scout part on this host: CLI, runtime,",
     "          Scout Desktop and its helpers, web, pairing, retired remnants and the",
     "          ownership ledger. With --json, one scout.host.inventory/v1 object.",

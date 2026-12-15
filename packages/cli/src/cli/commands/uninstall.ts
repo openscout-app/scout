@@ -1,7 +1,7 @@
 import { spawnSync } from "node:child_process";
 import { existsSync, lstatSync, readdirSync, readlinkSync, readFileSync, realpathSync, rmdirSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, userInfo } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 import { createInterface } from "node:readline/promises";
 
 import {
@@ -456,11 +456,11 @@ function zedMcpStep(deps: UninstallDependencies): UninstallStep {
 /**
  * Ledger entries no other step owns: handled by their recorded strategy. App
  * bundles and launch agents are owned by the app and service steps, which quit
- * and unload before removing; their ledger rows are provenance, not steps.
+ * and unload before removing. Never run a raw delete strategy for these rows.
  */
 function otherLedgerSteps(ledger: ManagedInstallRecord[]): UninstallStep[] {
   return ledger
-    .filter((entry) => entry.owner === "openscout" && !isStatuslineLedgerEntry(entry) && !["skill", "hook", "app", "launch-agent"].includes(entry.kind))
+    .filter((entry) => entry.owner === "openscout" && !isStatuslineLedgerEntry(entry) && !["skill", "hook"].includes(entry.kind))
     .map((entry): UninstallStep => {
       const base = { id: `integration:ledger:${entry.id}`, category: "integration" as const, title: entry.title || entry.name, path: entry.targetPath };
       const strategy = entry.uninstall?.strategy;
@@ -521,29 +521,53 @@ function appTitle(id: string | null): string {
   }
 }
 
+/** Route host rows only through identity-checked steps, never a recorded raw delete. */
+function partitionLedger(ledger: ManagedInstallRecord[]) {
+  const apps = new Map<string, string | null>();
+  const agents = new Map<string, string | null>();
+  const integrations: ManagedInstallRecord[] = [];
+  for (const row of ledger) {
+    if (row.kind !== "app" && row.kind !== "launch-agent") {
+      integrations.push(row);
+      continue;
+    }
+    if (row.owner !== "openscout" || typeof row.targetPath !== "string" || !isAbsolute(row.targetPath)) continue;
+    const path = resolve(row.targetPath);
+    const targets = row.kind === "app" ? apps : agents;
+    const identity = row.kind === "app" ? (row.source === "checkout" ? null : row.bundleId) : row.launchdLabel;
+    targets.set(path, targets.has(path) && targets.get(path) !== identity ? null : identity ?? null);
+  }
+  return { apps, agents, integrations };
+}
+
 /**
  * Scout Desktop, and the retired Scout bundles. A bundle counts as Scout's only
  * by its CFBundleIdentifier: anything else at one of these paths, whatever its
  * name, is reported and left alone.
  */
-function appSteps(deps: UninstallDependencies): { quit: UninstallStep[]; remove: UninstallStep[] } {
+function appSteps(deps: UninstallDependencies, recorded: Map<string, string | null>): { quit: UninstallStep[]; remove: UninstallStep[] } {
   const quit: UninstallStep[] = [];
   const remove: UninstallStep[] = [];
-  for (const appPath of [...new Set(deps.appCandidates)]) {
+  for (const appPath of new Set([...deps.appCandidates.map((p) => resolve(p)), ...recorded.keys()])) {
+    if (!appPath.endsWith(".app") || appPath.includes("/dist/") || appPath.includes("/Contents/")) continue;
     if (!existsSync(appPath)) {
       remove.push({ id: `app:${appPath}`, category: "app", title: "Scout Mac app", path: appPath, state: "missing" });
       continue;
     }
     const id = bundleId(deps, appPath);
-    if (!isRemovableScoutAppBundleId(id)) {
+    if (!isRemovableScoutAppBundleId(id) || !lstatSync(appPath).isDirectory() || realpathSync(appPath).includes("/dist/")
+      || (recorded.has(appPath) && recorded.get(appPath) !== id)) {
       remove.push({ id: `app:${appPath}`, category: "app", title: "Scout Mac app", path: appPath, state: "skipped", detail: `Bundle id is ${id ?? "(none)"}, not a Scout app; left alone.` });
       continue;
     }
+    const verify = () => {
+      if (!lstatSync(appPath).isDirectory() || bundleId(deps, appPath) !== id) throw new Error("Bundle identity changed");
+    };
     const title = appTitle(id);
-    quit.push({ id: `app-quit:${appPath}`, category: "app", title: `Quit ${title}`, path: appPath, state: "present", detail: `Bundle id ${id}.`, run: () => quitApp(deps, appPath) });
+    quit.push({ id: `app-quit:${appPath}`, category: "app", title: `Quit ${title}`, path: appPath, state: "present", detail: `Bundle id ${id}.`, run: () => { verify(); return quitApp(deps, appPath); } });
     remove.push({
       id: `app:${appPath}`, category: "app", title, path: appPath, state: "present", detail: `Bundle id ${id}.`,
-      run: () => { rmSync(appPath, { recursive: true, force: true }); return { status: "removed" }; },
+      run: () => { verify(); rmSync(appPath, { recursive: true, force: true }); return { status: "removed" }; },
     });
   }
   return { quit, remove };
@@ -570,15 +594,22 @@ function isScoutLaunchAgentLabel(label: string): boolean {
  * Label is not Scout's, or cannot be read, is left alone, and launchctl is
  * given the Label it declares. Disabled or backup copies are not nominated.
  */
-function launchAgentSteps(deps: UninstallDependencies): UninstallStep[] {
+function launchAgentSteps(deps: UninstallDependencies, recorded: Map<string, string | null>, runtimeLabel: string): UninstallStep[] {
   const directory = join(deps.home, "Library", "LaunchAgents");
   const steps: UninstallStep[] = [];
-  for (const name of listDir(directory)) {
-    if (!name.endsWith(".plist")) continue;
-    if (!isScoutLaunchAgentLabel(name.slice(0, -".plist".length))) continue;
-    const path = join(directory, name);
+  const runtimePath = resolve(directory, runtimeLabel + ".plist");
+  const candidates = listDir(directory)
+    .filter((name) => name.endsWith(".plist") && isScoutLaunchAgentLabel(name.slice(0, -6)))
+    .map((name) => resolve(directory, name));
+  const seen = new Set<string>();
+  for (const path of new Set([...candidates, ...recorded.keys()])) {
+    if (!path.endsWith(".plist") || !existsSync(path) || path.includes("/dist/")) continue;
+    const name = path.slice(path.lastIndexOf("/") + 1);
     const label = launchAgentLabel(deps, path);
-    if (!label || !isScoutLaunchAgentLabel(label)) {
+    if (path === runtimePath) continue; // serviceStep
+    const recordedRuntime = label === runtimeLabel && recorded.get(path) === runtimeLabel && !existsSync(runtimePath);
+    if (!label || (!isScoutLaunchAgentLabel(label) && !recordedRuntime) || !lstatSync(path).isFile()
+      || (recorded.has(path) && recorded.get(path) !== label)) {
       steps.push({
         id: `launch-agent:${name}`,
         category: "service",
@@ -591,17 +622,21 @@ function launchAgentSteps(deps: UninstallDependencies): UninstallStep[] {
       });
       continue;
     }
+    if (seen.has(label)) continue;
+    seen.add(label);
     const isComputer = label === SCOUT_COMPUTER_LAUNCHD_LABEL;
     steps.push({
       id: `launch-agent:${label}`,
       category: "service",
-      title: isComputer ? `Scout Computer launch agent ${label}` : `Retired Scout launch agent ${label}`,
+      title: recordedRuntime ? `Runtime launch agent ${label}` : isComputer ? `Scout Computer launch agent ${label}` : `Retired Scout launch agent ${label}`,
       path,
       state: "present",
       run: () => {
+        if (!lstatSync(path).isFile() || launchAgentLabel(deps, path) !== label) throw new Error("Launch agent Label changed");
         const uid = deps.uid ?? process.getuid?.() ?? 0;
         const bootout = deps.run("launchctl", ["bootout", `gui/${uid}/${label}`]);
         const output = `${bootout.stdout}${bootout.stderr}`.trim();
+        if (launchAgentLabel(deps, path) !== label) throw new Error("Launch agent Label changed");
         rmSync(path, { force: true });
         if (bootout.error || (bootout.status !== 0 && !/no such process|could not find|not loaded/iu.test(output))) {
           return { status: "removed", detail: `Removed the plist; launchctl bootout reported: ${output || bootout.error?.message || `exit ${bootout.status}`}` };
@@ -613,7 +648,7 @@ function launchAgentSteps(deps: UninstallDependencies): UninstallStep[] {
   return steps;
 }
 
-function serviceStep(deps: UninstallDependencies, layout: ReturnType<typeof deriveOpenScoutInstanceLayout>): UninstallStep {
+function serviceStep(deps: UninstallDependencies, layout: ReturnType<typeof deriveOpenScoutInstanceLayout>, recorded: Map<string, string | null>): UninstallStep {
   const definition = deps.platform === "darwin"
     ? join(deps.home, "Library", "LaunchAgents", `${layout.serviceLabel}.plist`)
     : deps.platform === "linux"
@@ -621,10 +656,15 @@ function serviceStep(deps: UninstallDependencies, layout: ReturnType<typeof deri
       : null;
   const base = { id: "service", category: "service" as const, title: `Runtime service ${layout.serviceLabel}`, ...(definition ? { path: definition } : {}) };
   if (!definition || !existsSync(definition)) return { ...base, state: "missing" };
+  const owned = () => deps.platform !== "darwin" || (lstatSync(definition).isFile()
+    && (!recorded.has(definition) || recorded.get(definition) === layout.serviceLabel)
+    && launchAgentLabel(deps, definition) === layout.serviceLabel);
+  if (!owned()) return { ...base, state: "skipped", detail: "Runtime plist Label not confirmed." };
   return {
     ...base,
     state: "present",
     run: async () => {
+      if (!owned()) throw new Error("Runtime plist Label changed");
       await deps.uninstallService();
       return { status: "removed", detail: "Stopped and removed (openscout-runtime service uninstall)." };
     },
@@ -690,17 +730,17 @@ function launcherLinkStep(deps: UninstallDependencies): UninstallStep {
 export function buildUninstallPlan(deps: UninstallDependencies, options: { deleteData: boolean }): UninstallPlan {
   const { layout, roots } = resolveRoots(deps);
   const isProd = layout.isProd;
-  const ledger = readLedger(roots.supportDirectory);
+  const { apps: bundles, agents, integrations: ledger } = partitionLedger(readLedger(roots.supportDirectory));
   const steps: UninstallStep[] = [];
   const data: string[] = [];
 
   // The Claude settings file, the skills, the MCP names, the app and the
   // global package are one per login and belong to the main instance. A dev
   // instance's uninstall leaves them to it.
-  const apps = isProd && deps.platform === "darwin" ? appSteps(deps) : { quit: [], remove: [] };
-  if (isProd && deps.platform === "darwin") steps.push(...launchAgentSteps(deps));
+  const apps = isProd && deps.platform === "darwin" ? appSteps(deps, bundles) : { quit: [], remove: [] };
+  if (isProd && deps.platform === "darwin") steps.push(...launchAgentSteps(deps, agents, layout.serviceLabel));
   steps.push(...apps.quit);
-  steps.push(serviceStep(deps, layout));
+  steps.push(serviceStep(deps, layout, agents));
   steps.push(...apps.remove);
 
   const runtimeDirectory = join(roots.supportDirectory, "runtime");

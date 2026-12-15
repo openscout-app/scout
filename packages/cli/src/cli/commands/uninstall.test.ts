@@ -55,6 +55,7 @@ function deps(overrides: Partial<UninstallDependencies> = {}): UninstallDependen
     run: (command, args) => {
       calls.push([command, ...args]);
       const ok = (stdout = "") => ({ status: 0, stdout, stderr: "" });
+      if (command === "plutil" && args[1] === "Label") return ok("app.openscout");
       if (command === "plutil") return ok("app.openscout.scout\n");
       if (command === "ps") return ok("");
       if (command.endsWith("claude") && args[1] === "get") return ok(CLAUDE_MCP_GET);
@@ -348,6 +349,31 @@ describe("scout uninstall", () => {
         ...overrides,
       });
     }
+
+    test("ledger nominates additional paths once, never overrides identity, and keeps data", async () => {
+      const app = bundle("Custom.app", "app.openscout.desktop");
+      const foreign = bundle("Other.app", "com.example.other");
+      const agent = join(home, "Library/LaunchAgents/custom.plist");
+      const mismatch = join(home, "Library/LaunchAgents/wrong.plist");
+      write(agent, "label:dev.openscout.custom");
+      write(mismatch, "label:dev.openscout.other");
+      const data = join(support, "control-plane/messages.sqlite");
+      write(data, "data");
+      const installs = [
+        { kind: "app", targetPath: app, bundleId: "app.openscout.desktop" },
+        { kind: "app", targetPath: app.replace("Custom", "./Custom"), bundleId: "app.openscout.desktop" },
+        { kind: "app", targetPath: foreign, bundleId: "app.openscout.desktop" },
+        { kind: "launch-agent", targetPath: agent, launchdLabel: "dev.openscout.custom" },
+        { kind: "launch-agent", targetPath: mismatch, launchdLabel: "dev.openscout.wrong" },
+      ].map((row, i) => ({ ...row, id: String(i), owner: "openscout", name: row.kind }));
+      write(join(support, "managed-installs.json"), JSON.stringify({ version: 1, installs }));
+      const d = appDeps();
+      const results = await executeUninstallPlan(buildUninstallPlan(d, { deleteData: false }), d);
+      expect(results.filter((row) => row.id === "app:" + app)).toHaveLength(1);
+      expect(calls.filter(([cmd]) => cmd === "launchctl")).toEqual([["launchctl", "bootout", "gui/501/dev.openscout.custom"]]);
+      expect([app, agent].some((p) => existsSync(p))).toBe(false);
+      expect([foreign, mismatch, data].every((p) => existsSync(p))).toBe(true);
+    });
 
     test("removes Scout Desktop at Scout.app and the retired Swift and ScoutMenu apps", async () => {
       const desktop = bundle("Scout.app", "app.openscout.desktop");
