@@ -1,3 +1,4 @@
+import { respondSpineSnapshot } from "../broker/spine-fixture.ts";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -239,17 +240,11 @@ describe("queryPermissionInboxItems", () => {
       if (url.pathname === "/v1/collaboration/records") {
         return Response.json([activeRecord]);
       }
-      if (url.pathname === "/v1/snapshot") {
-        snapshotFetches += 1;
-        return Response.json(snapshot([activeRecord], {
-          invocations: {
-            [activeRecord.id === "perm-A" ? "inv-A" : "inv-B"]: {
-              task: activeRecord.id === "perm-A" ? "Task A" : "Task B",
-            },
-          },
-        }));
-      }
-      return Response.json({ error: `unexpected ${url.pathname}` }, 404);
+      if (url.pathname === "/v1/head") snapshotFetches++;
+      const id = activeRecord.id === "perm-A" ? "inv-A" : "inv-B";
+      return respondSpineSnapshot(url, snapshot([activeRecord], {
+        invocations: { [id]: { id, conversationId: "test", createdAt: Date.now(), task: activeRecord.id === "perm-A" ? "Task A" : "Task B" } },
+      })) ?? Response.json({ error: `unexpected ${url.pathname}` }, { status: 404 });
     }) as typeof fetch;
 
     try {
