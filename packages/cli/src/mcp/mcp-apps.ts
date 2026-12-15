@@ -1134,6 +1134,7 @@ export function registerScoutMcpApps(
       const topology = flight?.topology ?? buildSoloTopologyFromFlight(flight, lifecycle);
       const structuredContent = {
         flightId: flight?.id ?? trimmed,
+        title: flight?.title ?? null,
         invocationId: flight?.invocationId ?? null,
         workId: flight?.workId ?? null,
         requesterId: flight?.requesterId ?? null,

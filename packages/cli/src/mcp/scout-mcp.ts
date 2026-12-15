@@ -4339,6 +4339,7 @@ export function createScoutMcpServer(options: {
       id: flight.id,
       invocationId: flight.invocationId,
       workId: runtimeMeta.workId,
+      title: metadataStringValue(flight.metadata, "title"),
       requesterId: flight.requesterId ?? null,
       targetAgentId: flight.targetAgentId,
       sessionId: runtimeMeta.sessionId,
