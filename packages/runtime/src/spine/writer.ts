@@ -1207,7 +1207,11 @@ export class SpineWriter {
       case "flight.put": {
         const r = cmd.record;
         const existing = this.db.query<{ generation: number }>(SPINE_FLIGHT_GEN_SQL).get(r.id);
-        const generation = r.generation ?? existing?.generation ?? 1;
+        // Broker writes may omit a generation. Give a new sibling a stable position
+        // in the same transaction. Later updates to an older flight retain its rank.
+        const generation = r.generation ?? existing?.generation ?? (cmd.preserveCurrent ? 0 : (
+          this.db.query<{ next: number }>("SELECT COALESCE(MAX(generation), 0) + 1 AS next FROM flight WHERE invocation_id = ?1").get(r.invocationId)?.next ?? 1
+        ));
         const persisted: SpineFlightRecord = { ...r, generation };
         this.upsert("flight", ["id"], {
           id: r.id, invocation_id: r.invocationId, generation, requester_id: r.requesterId,

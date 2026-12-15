@@ -350,6 +350,7 @@ export function taskHomeAskPayload(payload: ScoutDeliverRequest, invocationId: s
 }
 
 export type BrokerTaskServiceOptions = {
+  durableMessage?: (id: string) => MessageRecord | undefined;
   nodeId: string;
   operatorActorId: string;
   snapshot: () => RuntimeRegistrySnapshot;
@@ -539,7 +540,7 @@ export class BrokerTaskService {
     const messageId = taskMessageId(actor, payload.requestId!);
     // A follow-up's reason travels in the text the worker reads.
     const body = request.because ? `${payload.body}\n\nBecause: ${request.because}` : payload.body;
-    const existing = await readMessageRecord(this.options.snapshot().messages, messageId);
+    const existing = await readMessageRecord(this.options.snapshot().messages, messageId) ?? this.options.durableMessage?.(messageId);
     const retry = existing?.metadata?.taskFollowup as { invocationId?: string; cancel?: boolean; flightId?: string } | undefined;
     if (existing) {
       if (retry?.invocationId !== invocation.id || Boolean(retry.cancel) !== Boolean(request.cancel)
@@ -610,7 +611,7 @@ export class BrokerTaskService {
         messageId: message.id, flightId: flight.id, acceptedAt: message.createdAt } };
   }
   async recoverFollowup(actor: string, requestId: string): Promise<ScoutDeliverResponse | null> {
-    const message = await readMessageRecord(this.options.snapshot().messages, taskMessageId(actor, requestId));
+    const message = await readMessageRecord(this.options.snapshot().messages, taskMessageId(actor, requestId)) ?? this.options.durableMessage?.(taskMessageId(actor, requestId));
     const ref = (message?.metadata?.taskFollowup as { invocationId?: string } | undefined)?.invocationId;
     return message && ref ? this.followupReceipt(message, await this.resolve(ref)) : null;
   }

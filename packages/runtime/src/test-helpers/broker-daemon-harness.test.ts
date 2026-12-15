@@ -1208,6 +1208,7 @@ export function createBrokerDaemonTestHarness() {
     expectOpaqueNamedConversation,
     getJson,
     harnesses,
+    adminHeaders,
     postJson,
     postJsonStatus,
     readInvocationStreamSnapshot,

@@ -1,3 +1,4 @@
+import { normalizeSpineInvocation, normalizeSpineFlight, normalizeSpineDelivery } from "./spine/shadow.js";
 import {
   conversationNaturalKey,
   conversationsWithNaturalKey,
@@ -123,15 +124,15 @@ function spineRecordToMessage(record: SpineRecordObject): MessageRecord {
 }
 
 function spineRecordToInvocation(record: SpineRecordObject): InvocationRequest {
-  return record as unknown as InvocationRequest;
+  return normalizeSpineInvocation(record) as unknown as InvocationRequest;
 }
 
 function spineRecordToFlight(record: SpineRecordObject): FlightRecord {
-  return record as unknown as FlightRecord;
+  return normalizeSpineFlight(record) as unknown as FlightRecord;
 }
 
 function spineRecordToDelivery(record: SpineRecordObject): DeliveryIntent {
-  return record as unknown as DeliveryIntent;
+  return normalizeSpineDelivery(record) as unknown as DeliveryIntent;
 }
 
 function spineRecordToReadCursor(record: SpineRecordObject): ConversationReadCursor | null {
@@ -303,6 +304,21 @@ export class SpineBrokerStore {
         snapshot.flights[flight.id] = flight;
         if (flight.invocationId) hydratedInvocationIds.add(flight.invocationId);
       }
+    }
+
+    // The runtime indexes the last sibling inserted for each invocation.
+    // Loading by state or last update alone can make an older sibling current.
+    const siblings = new Set<string>();
+    const seen = new Set<string>();
+    for (const flight of Object.values(snapshot.flights)) {
+      if (seen.has(flight.invocationId)) siblings.add(flight.invocationId);
+      seen.add(flight.invocationId);
+    }
+    for (const id of siblings) {
+      const current = this.getCurrentFlightForInvocation(id);
+      if (!current) continue;
+      delete snapshot.flights[current.id];
+      snapshot.flights[current.id] = current;
     }
 
     for (const invId of hydratedInvocationIds) {
@@ -645,35 +661,60 @@ export class SpineBrokerStore {
     }
   }
 
+  // Retain one id per queue, never the historical results. Rotate even when
+  // the first page consists entirely of leased or repeatedly failing work.
+  private readonly lastVisited = new Map<string, string>();
+  private recoveryPage<T extends { id: string }>(key: string, rows: T[], requested: number, max: number): T[] {
+    const count = Math.min(rows.length, max, Math.max(0, Math.floor(requested)));
+    if (!count) return [];
+    const last = this.lastVisited.get(key);
+    const start = last ? rows.findIndex(row => row.id === last) + 1 : 0;
+    const page = Array.from({ length: count }, (_, i) => rows[(start + i) % rows.length]!);
+    this.lastVisited.set(key, page[page.length - 1]!.id);
+    return page;
+  }
+
   listPendingPeerForwardDeliveries(options?: { limit?: number }): DeliveryIntent[] {
-    const limit = options?.limit ?? Number.POSITIVE_INFINITY;
-    const out: DeliveryIntent[] = [];
-    for (const status of ["accepted", "deferred", "pending"] as const) {
-      for (const row of this.listCollectionPages("delivery", { status })) {
-        const delivery = spineRecordToDelivery(row);
-        if (delivery.transport === "peer_broker") {
-          out.push(delivery);
-          if (out.length >= limit) return out;
-        }
-      }
-    }
-    return out;
+    const rows = ["accepted", "deferred", "pending"].flatMap(status =>
+      this.listCollectionPages("delivery", { status }).reverse().map(spineRecordToDelivery)
+        .filter(d => d.transport === "peer_broker"));
+    return this.recoveryPage("forward", rows, options?.limit ?? 500, 5000);
   }
 
   listPendingPeerMirrorDeliveries(options?: { limit?: number }): DeliveryIntent[] {
-    const limit = options?.limit ?? Number.POSITIVE_INFINITY;
-    const out: DeliveryIntent[] = [];
-    for (const row of this.listCollectionPages("delivery", { status: "peer_acked" })) {
-      const delivery = spineRecordToDelivery(row);
-      if (delivery.transport === "peer_broker") {
-        out.push(delivery);
-        if (out.length >= limit) return out;
+    const rows: DeliveryIntent[] = [];
+    for (const status of ["peer_acked", "sent"]) {
+      for (const row of this.listCollectionPages("delivery", { status }).reverse()) {
+        const delivery = spineRecordToDelivery(row);
+        if (delivery.transport !== "peer_broker" || !delivery.invocationId) continue;
+        const submission = delivery.metadata?.peerSubmission;
+        if (status === "sent" && !(isRecordObject(submission) && submission.version === 1 && submission.status === "unknown")) continue;
+        const id = delivery.metadata?.peerFlightId;
+        const flight = typeof id === "string" ? this.getFlight(id) : undefined;
+        if (flight && flight.invocationId === delivery.invocationId && flight.targetAgentId === delivery.targetId
+          && ["completed", "failed", "cancelled"].includes(flight.state)
+          && !(status === "peer_acked" && delivery.metadata?.peerAcknowledgement)) {
+          const invocation = this.getInvocation(delivery.invocationId);
+          if (!invocation || invocation.requesterId === flight.requesterId) continue;
+        }
+        rows.push(delivery);
       }
     }
-    return out;
+    return this.recoveryPage("mirror", rows, options?.limit ?? 500, 5000);
   }
 
-  listPendingWorkPromotionFlights(): FlightRecord[] {
+  *repliesTo(conversationId: string, requestId: string): IterableIterator<MessageRecord> {
+    let before: string | undefined;
+    do {
+      const page = this.options.kernel.reader.listInternal("message", { conversationId }, { before, limit: SPINE_MAX_LIMIT });
+      for (const row of page.items) {
+        if (row.replyToMessageId === requestId) yield this.hydrateMessageRow(row);
+      }
+      before = page.nextCursor ?? undefined;
+    } while (before);
+  }
+
+  listPendingWorkPromotionFlights(limit = 256): FlightRecord[] {
     const out: FlightRecord[] = [];
     for (const state of ["completed", "failed", "cancelled"] as const) {
       for (const row of this.listCollectionPages("flight", { state })) {
@@ -686,7 +727,7 @@ export class SpineBrokerStore {
         }
       }
     }
-    return out;
+    return this.recoveryPage("promotion", out.reverse(), limit, 256);
   }
 
   pendingTerminalReports(): IterableIterator<FlightRecord> {

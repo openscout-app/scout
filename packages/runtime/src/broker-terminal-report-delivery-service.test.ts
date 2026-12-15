@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { FlightRecord, InvocationRequest, MessageRecord } from "@openscout/protocol";
 import { createInMemoryControlRuntime } from "./broker.js";
-import { FileBackedBrokerJournal, type BrokerJournalEntry } from "./broker-journal.js";
+import { SpineFixture, type BrokerJournalEntry } from "./test-helpers/spine-fixture.js";
 import { BrokerFlightLifecycleService } from "./broker-flight-lifecycle-service.js";
 import { isIdempotentMessageRetry } from "./broker-message-idempotency.js";
 import { pendingInvocationResultReply } from "./broker-invocation-result-delivery-service.js";
@@ -28,7 +28,7 @@ const context = { nodeId: "node", systemActorId: "system", now: () => 3,
 async function fixture() {
   const directory = await mkdtemp(join(tmpdir(), "terminal-report-")); roots.push(directory);
   const path = join(directory, "journal.jsonl");
-  let journal = new FileBackedBrokerJournal(path); await journal.load();
+  let journal = new SpineFixture(path);
   let runtime = createInMemoryControlRuntime();
   let serial = Promise.resolve();
   const runWrite = <T>(work: () => Promise<T>): Promise<T> => {
@@ -74,7 +74,7 @@ async function fixture() {
     failPost: (value: boolean) => { postFails = value; }, failAck: (value: boolean) => { ackFails = value; },
     failBookkeeping: () => { bookkeepingFails = true; },
     async reopen() {
-      journal = new FileBackedBrokerJournal(path); await journal.load();
+      journal = new SpineFixture(path);
       runtime = createInMemoryControlRuntime();
       for (const flight of Object.values(journal.snapshot().flights)) await runtime.upsertFlight(flight);
       resetOutbox();

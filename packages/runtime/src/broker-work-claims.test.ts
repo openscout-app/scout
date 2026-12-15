@@ -3,8 +3,8 @@ import { describe, expect, test } from "bun:test";
 import { workClaimOf, type CollaborationEvent, type CollaborationRecord, type WorkItemRecord } from "@openscout/protocol";
 
 import { createInMemoryControlRuntime } from "./broker.js";
-import type { BrokerJournalEntry } from "./broker-journal.js";
-import { BrokerDurableStore } from "./broker-durable-store.js";
+import type { BrokerJournalEntry } from "./test-helpers/spine-fixture.js";
+import { TestWriter } from "./test-helpers/spine-fixture.js";
 import { WorkClaimConflictError, reconcileWorkClaimOnWrite } from "./broker-work-claims.js";
 import { BrokerWorkLifecycleService, WorkLifecycleRegistry } from "./broker-work-lifecycles.js";
 
@@ -19,7 +19,7 @@ async function setup(records: CollaborationRecord[] = [workItem()]) {
   const runtime = createInMemoryControlRuntime({}, { localNodeId: "node-1" });
   for (const record of records) await runtime.upsertCollaboration(record);
   const events: CollaborationEvent[] = [];
-  const durableStore = new BrokerDurableStore({
+  const durableStore = new TestWriter({
     journal: { async appendEntries(entries: BrokerJournalEntry[]) {
       // Yield like a real journal write, so unserialized writers would interleave.
       await new Promise((resolve) => setTimeout(resolve, 1));

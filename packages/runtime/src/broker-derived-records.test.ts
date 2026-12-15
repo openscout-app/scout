@@ -15,9 +15,9 @@ import {
 } from "@openscout/protocol";
 
 import { createInMemoryControlRuntime } from "./broker.js";
-import type { BrokerJournalEntry } from "./broker-journal.js";
+import type { BrokerJournalEntry } from "./test-helpers/spine-fixture.js";
 import { BrokerDerivedRecordService, DerivedRecordError, derivedRequestId } from "./broker-derived-records.js";
-import { BrokerDurableStore } from "./broker-durable-store.js";
+import { TestWriter } from "./test-helpers/spine-fixture.js";
 
 const lifecycle: WorkLifecycle = {
   ...DEFAULT_WORK_LIFECYCLE,
@@ -44,7 +44,7 @@ async function setup(records: CollaborationRecord[] = [workItem()], options: { m
   const runtime = createInMemoryControlRuntime({}, { localNodeId: "node-1" });
   for (const record of records) await runtime.upsertCollaboration(record);
   const journal: BrokerJournalEntry[] = [];
-  const durableStore = new BrokerDurableStore({
+  const durableStore = new TestWriter({
     journal: { async appendEntries(entries: BrokerJournalEntry[]) { journal.push(...entries); return entries; } },
     projection: { async applyEntries() { return []; } },
     threadEvents: { publish() {} },

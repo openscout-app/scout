@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ActorIdentity, AgentEndpoint, ConversationDefinition, FlightRecord, InvocationRequest, MessageRecord, NodeDefinition } from "@openscout/protocol";
 import { createBrokerDaemonTestHarness } from "./test-helpers/broker-daemon-harness.test";
-import { decodeJournalLine } from "./broker-journal-framing.js";
+import { readBrokerRows } from "./test-helpers/read-broker-rows.js";
 
 const broker = createBrokerDaemonTestHarness();
 
@@ -32,9 +32,9 @@ test("a journal-only executor accepts a fresh mesh ask and returns its original 
   expect(retry.flight.id).toBe(first.flight.id);
   const messages = await broker.getJson<MessageRecord[]>(executor.baseUrl, `/v1/messages?conversationId=${fixture.conversation.id}`);
   expect(messages.filter(row => row.id === fixture.request.id)).toHaveLength(1);
-  const entries = readFileSync(join(home, "broker-journal.jsonl"), "utf8").trim().split("\n").flatMap(line => decodeJournalLine(line));
-  expect(entries.filter(entry => entry.kind === "invocation.record" && entry.invocation.id === fixture.invocation.id)).toHaveLength(1);
-  expect(entries.filter(entry => entry.kind === "invocation.dispatch_job.record" && entry.job.invocationId === fixture.invocation.id && entry.job.state === "pending")).toHaveLength(1);
+  expect(readBrokerRows(home,"spine","SELECT seq FROM log WHERE coll='invocation' AND id=?",fixture.invocation.id)).toHaveLength(1);
+  expect(readBrokerRows(home,"spine","SELECT id FROM flight WHERE invocation_id=?",fixture.invocation.id)).toHaveLength(1);
+
 }, 20_000);
 
 test("cardless tmux reply resolves the remote request anchor, settles both brokers, and releases the waiter", async () => {
@@ -94,8 +94,7 @@ test("cardless tmux reply resolves the remote request anchor, settles both broke
   expect(Object.values(executorState.flights).find(row => row.invocationId === invocation.id)).toMatchObject({ state: "completed", output: "0.3.6-dev.3 mini" });
   expect(originState.flight).toMatchObject({ state: "completed", output: "0.3.6-dev.3 mini" });
   expect(executorState.endpoints[endpoint.id]?.state).toBe("idle");
-  const journal = readFileSync(join(executorHome, "broker-journal.jsonl"), "utf8");
-  expect(journal.split("\n").filter(line => line.includes('"kind":"message.record"') && line.includes(message.id))).toHaveLength(1);
+  expect(readBrokerRows(executorHome,"spine","SELECT seq FROM log WHERE coll='message' AND id=?",message.id)).toHaveLength(1);
   // No real harness launch and no second execution on a retry.
   await broker.postJson(executor.baseUrl, "/v1/mesh/invocations", bundle);
   const commands = readFileSync(join(fakeBin, "tmux.log"), "utf8");
@@ -171,9 +170,8 @@ test("mesh executor rejects replacement anchors on duplicate invocations but rep
   expect(messages[0]).toMatchObject(fixture.request);
   const snapshot = await broker.readSnapshot<{ flights: Record<string, FlightRecord> }>(executor.baseUrl);
   expect(snapshot.flights[fixture.flight.id]).toMatchObject({ state: "running" });
-  const journal = readFileSync(join(executor.controlHome, "broker-journal.jsonl"), "utf8");
-  expect(journal).not.toContain('"kind":"invocation.dispatch_job.record"');
-  expect(journal).not.toContain("msg-other");
+  expect(readBrokerRows(executor.controlHome,"control-plane","SELECT id FROM invocation_dispatch_jobs")).toHaveLength(0);
+  expect(readBrokerRows(executor.controlHome,"spine","SELECT id FROM message WHERE id='msg-other'")).toHaveLength(0);
 }, 20_000);
 
 test("a question to the operator from another host can be dismissed here, and an answer from another host settles it", async () => {

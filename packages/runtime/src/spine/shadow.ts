@@ -1494,6 +1494,7 @@ export class SpineShadowMirror implements BrokerCommittedEntryPublisher {
         return [{
           op: "flight.put",
           idem: makeIdem(entry.kind, projected.id),
+          ...(entry.preserveCurrent ? { preserveCurrent: true } : {}),
           record,
         }];
       }
@@ -1798,17 +1799,17 @@ function normalizeSpineMessage(record: SpineRecordObject, reader: SpineReaderPoo
   return rest;
 }
 
-function normalizeSpineInvocation(record: SpineRecordObject): Record<string, unknown> {
+export function normalizeSpineInvocation(record: SpineRecordObject): Record<string, unknown> {
   const { targetActorId: _t, ...rest } = record;
   return rest;
 }
 
-function normalizeSpineFlight(record: SpineRecordObject): Record<string, unknown> {
+export function normalizeSpineFlight(record: SpineRecordObject): Record<string, unknown> {
   const { targetActorId: _t, generation: _g, nextMoveOwner: _n, ...rest } = record;
   return rest;
 }
 
-function normalizeSpineDelivery(record: SpineRecordObject): Record<string, unknown> {
+export function normalizeSpineDelivery(record: SpineRecordObject): Record<string, unknown> {
   const { leaseGeneration: _lg, nextAttemptAt: _na, ...rest } = record;
   if (rest.leaseOwner === null) delete rest.leaseOwner;
   if (rest.leaseExpiresAt === null) delete rest.leaseExpiresAt;

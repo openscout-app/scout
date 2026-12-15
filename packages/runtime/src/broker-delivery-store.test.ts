@@ -7,9 +7,9 @@ import type {
   DurableAction,
 } from "@openscout/protocol";
 
-import type { BrokerJournalEntry } from "./broker-journal.js";
+import type { BrokerJournalEntry } from "./test-helpers/spine-fixture.js";
 import { BrokerDeliveryStore, isDeliveryClaimable } from "./broker-delivery-store.js";
-import { BrokerDurableStore } from "./broker-durable-store.js";
+import { TestWriter } from "./test-helpers/spine-fixture.js";
 
 class TestDeliveryJournal {
   readonly appended: BrokerJournalEntry[][] = [];
@@ -84,7 +84,7 @@ class TestDeliveryJournal {
 function createTestDeliveryStore() {
   const journal = new TestDeliveryJournal();
   const events: ControlEvent[] = [];
-  const durableStore = new BrokerDurableStore({
+  const durableStore = new TestWriter({
     journal,
     projection: {
       async applyEntries() {

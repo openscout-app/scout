@@ -2451,6 +2451,7 @@ const localEndpointResolver = new BrokerLocalEndpointResolver({
 });
 
 const messageService = new BrokerMessageService({
+  durableReplies: (conversation, request) => journal.repliesTo(conversation, request),
   nodeId,
   systemActorId: systemActor.id,
   runtime,
@@ -4274,6 +4275,7 @@ const unavailableTargetService = new BrokerUnavailableTargetService({
 const requestReceipts = new BrokerRequestReceipts();
 const taskService = new BrokerTaskService({
   nodeId, operatorActorId, snapshot: () => runtime.peek(),
+  durableMessage: id => journal.getMessage(id),
   openOperatorTasks: () => journal.openOperatorTasks(),
   invocation: id => knownInvocations.get(id) ?? journal.getInvocation(id),
   flight: id => journal.getFlight(id), currentFlight: id => journal.getCurrentFlightForInvocation(id),
@@ -4336,6 +4338,7 @@ function decisionCardWhere(actorId: string | undefined, sessionId: string | unde
 }
 
 const workRetry = new BrokerWorkRetryService({
+  durableMessage: id => journal.getMessage(id),
   nodeId, snapshot: () => runtime.peek(), record: id => journal.getCollaborationRecord(id), durableStore,
   apply: record => runtime.upsertCollaboration(record), appendEvent: event => runtime.appendCollaborationEvent(event),
   accept: request => deliveryAcceptanceService.accept(request),
@@ -4479,7 +4482,7 @@ const deliveryAcceptanceService: BrokerDeliveryAcceptanceService = new BrokerDel
   syncRegisteredLocalAgentsIfChanged,
   metadataStringValue,
   messageRefCandidateForRouteTarget,
-  resolveBrokerMessageRef: resolveBrokerMessageRefAsync,
+  resolveBrokerMessageRef: async (snapshot, ref) => durableStore.getMessage(ref) ?? resolveBrokerMessageRefAsync(snapshot, ref),
   ensureBrokerActorForDelivery,
   ensureBrokerDeliveryConversation,
   brokerRouteKind,
