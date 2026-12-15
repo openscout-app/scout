@@ -22,6 +22,7 @@ import {
   SCOUT_DESKTOP_BUNDLE_ID as IDENTITY_SCOUT_DESKTOP_BUNDLE_ID,
   SCOUT_DESKTOP_LEGACY_APP_NAME,
   SCOUT_DESKTOP_RELEASE_FEED_URL,
+  SCOUT_LOGIN_ITEMS_RELATIVE,
 } from "../../lib/host/app-identity.ts";
 import type { ScoutCommandContext } from "../context.ts";
 import { ScoutCliError } from "../errors.ts";
@@ -89,8 +90,8 @@ export type ScoutAppTarget = {
   replaceableBundleIds: readonly string[];
   /**
    * Whether stale ScoutMenu helpers outside the bundle block the install. Only
-   * the retired Swift app embeds ScoutMenu; Scout Desktop's helpers (ScoutDesk,
-   * ScoutComputer) live inside its bundle and stop with it, by path.
+   * the retired Swift app embeds ScoutMenu. Desktop updates must defer to a
+   * running login item until its owner confirms it is safe to stop.
    */
   reapsMenuHelpers: boolean;
 };
@@ -893,6 +894,7 @@ function recoverIncompleteInstall(deps: ResolvedInstallDependencies): void {
   const backupPath = backupPathFor(deps.appPath);
   const destExists = deps.existsSync(deps.appPath);
   const backupExists = deps.existsSync(backupPath);
+  if (backupExists && deps.app.name === "desktop") inspectInstallProcessIds(deps);
   if (!destExists && backupExists) {
     verifyStagedOpenScoutApp(backupPath, deps);
     deps.renameSync(backupPath, deps.appPath);
@@ -1034,16 +1036,45 @@ export function processIdsForMenuOutsideApp(psOutput: string, appPath: string): 
   return pids;
 }
 
+// Only the desktop updater can negotiate an idle quit. Never send process
+// signals to embedded helpers or move a bundle they still use. Check every
+// process snapshot, including retries and retirement of a previous filename.
+function desktopInstallPids(deps: ResolvedInstallDependencies, appPath: string): number[] {
+  // comm gives us the executable path, including spaces, without its arguments.
+  const result = deps.run("ps", ["-axww", "-o", "pid=,comm="]);
+  requireSuccess(result, "could not inspect running Scout processes");
+  const previous = deps.app.previousBundleNames.map(name => join(dirname(deps.appPath), name));
+  const roots = [deps.appPath, backupPathFor(deps.appPath), ...previous]
+    .map(path => ({ path, helpers: join(path, SCOUT_LOGIN_ITEMS_RELATIVE) + "/" }));
+  const installed: number[] = [];
+  for (const line of result.stdout.split("\n")) {
+    const match = /^\s*(\d+)\s+(.+)$/.exec(line);
+    if (!match || Number(match[1]) <= 1) continue;
+    const executable = match[2];
+    const owner = roots.find(root => executable.startsWith(root.helpers));
+    if (owner) {
+      // An unrelated app at the previous filename is never retired.
+      if (owner.path !== appPath && previous.includes(owner.path)
+        && !isReplaceableBy(deps.app, readBundleId(deps, owner.path) ?? "")) continue;
+      throw new ScoutCliError(
+        "A Scout helper is running. Finish any recording or Computer session, then use the desktop updater or quit the helper and retry.",
+      );
+    }
+    if (executableIsInsideApp(executable, appPath)) installed.push(Number(match[1]));
+  }
+  return installed;
+}
+
 function inspectInstallProcessIds(
   deps: ResolvedInstallDependencies,
+  appPath = deps.appPath,
 ): { installed: number[]; staleMenus: number[] } {
+  if (deps.app.name === "desktop") return { installed: desktopInstallPids(deps, appPath), staleMenus: [] };
   const result = deps.run("ps", ["-axo", "pid=,args="]);
   requireSuccess(result, "could not inspect running Scout processes");
   return {
-    installed: processIdsForInstalledApp(result.stdout, deps.appPath),
-    // Scout Desktop's own helpers run from inside its bundle and are in
-    // `installed`. ScoutMenu outside the bundle matters only to the Swift app.
-    staleMenus: deps.app.reapsMenuHelpers ? processIdsForMenuOutsideApp(result.stdout, deps.appPath) : [],
+    installed: processIdsForInstalledApp(result.stdout, appPath),
+    staleMenus: deps.app.reapsMenuHelpers ? processIdsForMenuOutsideApp(result.stdout, appPath) : [],
   };
 }
 
@@ -1090,11 +1121,7 @@ function stopRunningApp(deps: ResolvedInstallDependencies): boolean {
  * the rename the still-running pre-rename app is invisible to it.
  */
 function stopAppAtPath(appPath: string, deps: ResolvedInstallDependencies): boolean {
-  const scan = (): number[] => {
-    const result = deps.run("ps", ["-axo", "pid=,args="]);
-    requireSuccess(result, "could not inspect running Scout processes");
-    return processIdsForInstalledApp(result.stdout, appPath);
-  };
+  const scan = () => inspectInstallProcessIds(deps, appPath).installed;
 
   if (scan().length === 0) return false;
   for (const pid of scan()) deps.run("kill", [String(pid)]);
@@ -1274,6 +1301,9 @@ async function installAppFromRelease(
       }
     }
 
+    // Avoid downloading a disk image when a helper is already using the app.
+    // stopRunningApp checks again after staging and before sending any signal.
+    if (app.name === "desktop") inspectInstallProcessIds(deps);
     const asset = findAppDmgAsset(release, app, deps.arch);
     const workDir = deps.mkdtempSync(join(deps.tmpdir(), "scout-install-"));
     const dmgPath = join(workDir, asset.name);
