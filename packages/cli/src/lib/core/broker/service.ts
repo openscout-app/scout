@@ -5718,6 +5718,18 @@ export async function requireScoutDirectory(baseUrl = resolveScoutBrokerUrl(), s
   return result.context;
 }
 
+// CLI who also shows historical senders, counts and task links. Give that
+// enrichment a short budget; MCP passes an already scoped directory instead.
+async function loadWhoContext(baseUrl?: string, signal?: AbortSignal) {
+  const budget = AbortSignal.timeout(1_000);
+  const history = await loadScoutBrokerContextResult(baseUrl, {
+    signal: signal ? AbortSignal.any([signal, budget]) : budget,
+  });
+  if (history.ok) return history.context;
+  signal?.throwIfAborted();
+  return requireScoutDirectory(baseUrl, signal);
+}
+
 export async function listScoutAgents(
   options: {
     currentDirectory?: string;
@@ -5732,7 +5744,7 @@ export async function listScoutAgents(
   if (options.signal?.aborted) {
     throw options.signal.reason instanceof Error ? options.signal.reason : new Error("Aborted");
   }
-  const broker = options.broker ?? await requireScoutDirectory(options.brokerUrl, options.signal);
+  const broker = options.broker ?? await loadWhoContext(options.brokerUrl, options.signal);
   if (options.signal?.aborted) {
     throw options.signal.reason instanceof Error ? options.signal.reason : new Error("Aborted");
   }

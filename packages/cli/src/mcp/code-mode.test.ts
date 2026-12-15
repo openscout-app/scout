@@ -1431,42 +1431,16 @@ describe("providers and scout_query MCP tools", () => {
       fetch(req) {
         const url = new URL(req.url);
         seen.push(`${url.pathname}${url.search}`);
-        if (url.pathname === "/health") {
-          return Response.json({ ok: true, nodeId, counts: { nodes: 1, actors: 1, agents: 1, conversations: 0, messages: 0, flights: 0, collaborationRecords: 0 } });
-        }
-        if (url.pathname === "/v1/node") {
-          return Response.json({ id: nodeId, name: nodeId, hostName: nodeId });
-        }
-        if (url.pathname === "/v1/snapshot") {
-          return Response.json({
-            nodes: { [nodeId]: { id: nodeId, name: nodeId, hostName: nodeId } },
-            actors: {},
-            agents: {
-              [agentId]: {
-                id: agentId,
-                definitionId: agentId,
-                displayName: `Agent ${agentId}`,
-                handle: agentId,
-                selector: `@${agentId}`,
-                defaultSelector: `@${agentId}`,
-              },
-            },
-            endpoints: {
-              [`ep-${agentId}`]: {
-                id: `ep-${agentId}`,
-                agentId,
-                nodeId,
-                harness: "codex",
-                state: "idle",
-              },
-            },
-            conversations: {},
-            messages: {},
-            flights: {},
-            invocations: {},
-            collaborationRecords: {},
-          });
-        }
+        const head = { nodeId, storeId: "store", storeEpoch: 1, seq: 1, minSeq: 0, schemaVersion: 1 };
+        if (url.pathname === "/v1/head") return Response.json(head);
+        const page = (item: unknown) => Response.json({ items: [item], hasMore: false, nextCursor: null, head });
+        if (url.pathname === "/v1/nodes") return page({ id: nodeId, name: nodeId, hostName: nodeId });
+        if (url.pathname === "/v1/actor") return page({
+          id: agentId, kind: "agent", displayName: `Agent ${agentId}`, handle: agentId, authorityNodeId: nodeId,
+        });
+        if (url.pathname === "/v1/endpoint") return page({
+          id: `ep-${agentId}`, actorId: agentId, nodeId, harness: "codex", state: "idle",
+        });
         if (url.pathname === "/v1/roster") {
           return Response.json({ agents: [] });
         }
@@ -1500,8 +1474,8 @@ describe("providers and scout_query MCP tools", () => {
       expect(results.some((entry) => entry.agentId === "agent-a")).toBe(false);
       // Zero requests leaked to process-default broker A.
       expect(seenA).toEqual([]);
-      // Explicit broker B saw at most 1 snapshot and 1 roster read.
-      expect(seenB.filter((path) => path.startsWith("/v1/snapshot")).length).toBeLessThanOrEqual(1);
+      expect(seenB.filter(path => path.startsWith("/v1/actor"))).toHaveLength(1);
+      expect(seenB.some(path => /^\/v1\/(snapshot|message|flight|invocation)/.test(path))).toBe(false);
       expect(seenB.filter((path) => path.startsWith("/v1/roster")).length).toBeLessThanOrEqual(1);
     } finally {
       if (prevBrokerUrl === undefined) delete process.env.OPENSCOUT_BROKER_URL;
