@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { gunzipSync } from "node:zlib";
 import { closeSync, constants, fstatSync, openSync, readSync, realpathSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
@@ -68,11 +69,20 @@ export function readScoutMcpAppHtml(
       html = await readFile(assetUrl, "utf8");
     } catch (error) {
       if ((error as NodeJS.ErrnoException)?.code === "ENOENT") {
-        throw new Error(
-          `Scout MCP App HTML "${fileName}" is missing. In a source checkout, run: bun packages/cli/src/mcp/apps/build-apps.ts`,
-        );
+        try {
+          const compressed = await readFile(new URL(`${assetUrl.href}.gz`));
+          html = gunzipSync(compressed).toString("utf8");
+        } catch (gzError) {
+          if ((gzError as NodeJS.ErrnoException)?.code === "ENOENT") {
+            throw new Error(
+              `Scout MCP App HTML "${fileName}" is missing. In a source checkout, run: bun packages/cli/src/mcp/apps/build-apps.ts`,
+            );
+          }
+          throw gzError;
+        }
+      } else {
+        throw error;
       }
-      throw error;
     }
     const actualSha256 = createHash("sha256").update(html, "utf8").digest("hex");
     if (actualSha256 !== expectedSha256) {

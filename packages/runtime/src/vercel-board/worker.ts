@@ -49,15 +49,24 @@ const READ_TIMEOUT_MS = 30_000;
 const WRITE_TIMEOUT_MS = 45_000;
 const WRITES = new Set(["ensureChannel", "post", "edit", "createTask", "createBatch", "claim", "renew", "complete", "fail", "release", "labels", "createSchema"]);
 
-/** Resolve only the worker shipped with this runtime, never a command from a caller. */
+/** Resolve only an explicitly installed or workspace Vercel Board worker. */
 export function resolveVercelBoardWorkerScript(): string {
-  const bundled = fileURLToPath(new URL("./vercel-board-worker.mjs", import.meta.url));
-  if (existsSync(bundled)) return bundled;
-  const script = fileURLToPath(new URL("../../../vercel-board-worker/src/worker.mjs", import.meta.url));
-  if (!existsSync(script)) {
-    throw new VercelBoardWorkerError("worker_unavailable", "The Board worker is missing from this runtime.", "Reinstall Scout or rebuild the CLI from a checkout");
+  const explicit = process.env.OPENSCOUT_VERCEL_BOARD_WORKER?.trim();
+  if (explicit && existsSync(explicit)) return explicit;
+  for (const relative of [
+    "./vercel-board-worker.mjs",
+    "./runtime/vercel-board-worker.mjs",
+    "../runtime/vercel-board-worker.mjs",
+    "../../../vercel-board-worker/src/worker.mjs",
+  ]) {
+    const candidate = fileURLToPath(new URL(relative, import.meta.url));
+    if (existsSync(candidate)) return candidate;
   }
-  return script;
+  throw new VercelBoardWorkerError(
+    "worker_unavailable",
+    "The optional Vercel Board worker is not installed in core Scout.",
+    "Use a local HTTP board (--local), set OPENSCOUT_VERCEL_BOARD_WORKER, or run from a Scout checkout with packages/vercel-board-worker.",
+  );
 }
 
 function childEnv(base: NodeJS.ProcessEnv, token?: string): NodeJS.ProcessEnv {

@@ -15,6 +15,7 @@ test("installed runtime bundles emit Spine-native entrypoints and preserve migra
   try {
     assert.equal(bundleRuntimeEntrypoints(repo, runtime), true);
     assert.equal(existsSync(join(runtime, "broker-daemon.mjs")), true);
+    assert.equal(existsSync(join(runtime, "vercel-board-worker.mjs")), false);
     assert.equal(existsSync(join(runtime, "sqlite-projection-worker-entry.js")), false);
     assert.equal(existsSync(join(runtime, "sqlite-projection-worker-entry.ts")), false);
     cpSync(join(repo, "packages/runtime/drizzle"), join(root, "dist/drizzle"), { recursive: true });
@@ -26,16 +27,11 @@ import { join } from "node:path";
 import { createSpineDaemonBridge } from ${sourceImport("spine/daemon-bridge.ts")};
 import { SpineBrokerStore } from ${sourceImport("spine-broker-store.ts")};
 import { SQLiteControlPlaneStore } from ${sourceImport("sqlite-store.ts")};
-import { resolveVercelBoardWorkerScript, VercelBoardWorkerSupervisor, VercelBoardWorkerTransport } from ${sourceImport("vercel-board/worker.ts")};
-assert.equal(resolveVercelBoardWorkerScript(), join(import.meta.dir, "vercel-board-worker.mjs"));
-const board = new VercelBoardWorkerSupervisor({
-  target: {kind: "memory"}, profile: "scout", can: "work=read,post,react,label", credential: null,
-});
-try {
-  const transport = new VercelBoardWorkerTransport(board);
-  try { assert.ok((await transport.me()).principal); }
-  catch (error) { assert.match(String(error?.message), /cannot bind numbered SQLite parameters/); }
-} finally { board.stop(); }
+import { resolveVercelBoardWorkerScript } from ${sourceImport("vercel-board/worker.ts")};
+assert.throws(
+  () => resolveVercelBoardWorkerScript(),
+  /optional Vercel Board worker is not installed in core Scout/,
+);
 const control = process.argv[2];
 mkdirSync(control, { recursive: true });
 const journalPath = join(control, "broker-journal.jsonl");
