@@ -445,7 +445,7 @@ export function registerComputerTools(
         "Act on an app under a scoped lease: click, type, key, scroll, drag, ax_press, ax_set, or ocr (read the text in the app's window). " +
         "Pass the leaseId from scua_drive_begin, or leave it out to use the last one this session began. The host checks each act against the lease, " +
         "and it answers lease_pending until the operator decides. type, key, ax_press, ax_set and ocr need a target app (bundleId or pid, plus optional windowId from scua_windows to target one exact window), and click, scroll and drag need a point. " +
-        "For click, x and y default to global CG display coordinates (frame.x + relX, frame.y + relY); pass coordinateSpace: \"windowLocal\" with windowId to use window-local coordinates. " +
+        "For click and scroll, x and y default to global CG display coordinates (frame.x + relX, frame.y + relY); pass coordinateSpace: \"windowLocal\" with windowId to use window-local coordinates. " +
         "Without a lease the act is refused (scoped_lease_required), an act the lease cannot carry is refused, and once the operator stops or refuses the lease every act is refused until a new drive begin.",
       inputSchema: inputs({
         kind: z.enum(["click", "type", "key", "scroll", "drag", "ax_press", "ax_set", "ocr"]),

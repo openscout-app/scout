@@ -1,49 +1,17 @@
 import { App, applyDocumentTheme, applyHostStyleVariables } from "@modelcontextprotocol/ext-apps/app-with-deps";
 import { z } from "zod";
+import {
+  extractRadarSessions,
+  formatRadarAge,
+  pathBasename,
+  sessionHeadline,
+  sessionLabel,
+  sessionRef,
+  sessionState,
+  type MeshMachine,
+  type RadarSession,
+} from "./radar-normalize";
 import { avatar, branchTag, dot, esc, hostTag, refreshButton, segRail } from "./ui-kit";
-
-type RadarSession = {
-  id?: string;
-  ref?: string;
-  sessionId?: string;
-  nativeSessionId?: string;
-  linkedAgentId?: string;
-  agentId?: string;
-  harness?: string;
-  host?: string;
-  nodeId?: string;
-  machine?: string;
-  state?: string;
-  activity?: string;
-  status?: string;
-  repo?: string;
-  project?: string;
-  branch?: string;
-  headline?: string;
-  summary?: string;
-  goal?: string;
-  latestIntent?: string;
-  blockers?: string[];
-  changedFiles?: string[];
-  touchedFiles?: string[];
-  updatedAt?: number;
-  lastActivityAt?: number;
-};
-
-type MeshMachine = {
-  id?: string;
-  nodeId?: string;
-  name?: string;
-  hostName?: string;
-  reachable?: boolean;
-  online?: boolean;
-  local?: boolean;
-  isLocal?: boolean;
-  status?: string;
-  reason?: string;
-  activeCount?: number;
-  projects?: Array<string | { name?: string; path?: string }>;
-};
 
 type SessionBrief = {
   ref?: string;
@@ -114,29 +82,6 @@ let loading = false;
 let notice: string | null = null;
 let nudgeDraft = "";
 
-function relAge(ts?: number): string {
-  if (!ts) return "—";
-  const ms = ts > 1e12 ? ts : ts * 1000;
-  const sec = Math.max(0, Math.round((Date.now() - ms) / 1000));
-  if (sec < 60) return `${sec}s`;
-  if (sec < 3600) return `${Math.floor(sec / 60)}m`;
-  if (sec < 86400 * 3) return `${Math.floor(sec / 3600)}h`;
-  return `${Math.floor(sec / 86400)}d`;
-}
-
-function basename(path: string): string {
-  const parts = path.split("/").filter(Boolean);
-  return parts[parts.length - 1] ?? path;
-}
-
-function sessionRef(s: RadarSession): string {
-  return s.ref || s.id || s.sessionId || s.linkedAgentId || s.nativeSessionId || "session";
-}
-
-function sessionState(s: RadarSession): string {
-  return String(s.state || s.activity || s.status || "idle").toLowerCase();
-}
-
 function toneForState(state: string): "ok" | "run" | "warn" | "err" | "muted" {
   const s = state.toLowerCase();
   if (s.includes("wait") || s.includes("block") || s.includes("approval") || s.includes("need")) return "warn";
@@ -144,38 +89,6 @@ function toneForState(state: string): "ok" | "run" | "warn" | "err" | "muted" {
   if (s.includes("fail") || s.includes("err") || s.includes("offline") || s.includes("unreach")) return "err";
   if (s.includes("done") || s.includes("complete") || s.includes("online") || s.includes("ready")) return "ok";
   return "muted";
-}
-
-function extractSessions(data: Record<string, any>): { waiting: RadarSession[]; working: RadarSession[]; recent: RadarSession[] } {
-  const waiting: RadarSession[] = [];
-  const working: RadarSession[] = [];
-  const recent: RadarSession[] = [];
-
-  if (Array.isArray(data.waitingOnOperator) || Array.isArray(data.workingNow) || Array.isArray(data.recentlyFinished)) {
-    if (Array.isArray(data.waitingOnOperator)) waiting.push(...data.waitingOnOperator);
-    if (Array.isArray(data.workingNow)) working.push(...data.workingNow);
-    if (Array.isArray(data.recentlyFinished)) recent.push(...data.recentlyFinished);
-    return { waiting, working, recent };
-  }
-
-  const list: RadarSession[] = Array.isArray(data.sessions)
-    ? data.sessions
-    : Array.isArray(data.items)
-      ? data.items
-      : [];
-
-  for (const s of list) {
-    const st = sessionState(s);
-    const hasBlocker = Array.isArray(s.blockers) && s.blockers.length > 0;
-    if (hasBlocker || st.includes("wait") || st.includes("block") || st.includes("approval")) {
-      waiting.push(s);
-    } else if (st.includes("work") || st.includes("run") || st.includes("active")) {
-      working.push(s);
-    } else {
-      recent.push(s);
-    }
-  }
-  return { waiting, working, recent };
 }
 
 function extractMachines(data: Record<string, any>): MeshMachine[] {
@@ -261,7 +174,7 @@ function renderBriefBlock(brief: SessionBrief, canContext: boolean, canMessage: 
   const blockers = brief.blockers ?? [];
   const actions = brief.recentActions ?? [];
   const ref = brief.ref || "session";
-  const repo = brief.repo ? basename(brief.repo) : "";
+  const repo = brief.repo ? pathBasename(brief.repo) : "";
   return `
     <div class="inspector brief">
       <div class="kv-grid">
@@ -275,7 +188,7 @@ function renderBriefBlock(brief: SessionBrief, canContext: boolean, canMessage: 
       ${
         files.length
           ? `<div class="files">
-              ${files.slice(0, 8).map((f) => `<button class="pill" data-open-file="${esc(f)}" type="button" title="${esc(f)}">${esc(basename(f))}</button>`).join("")}
+              ${files.slice(0, 8).map((f) => `<button class="pill" data-open-file="${esc(f)}" type="button" title="${esc(f)}">${esc(pathBasename(f))}</button>`).join("")}
               ${files.length > 8 ? `<span class="muted-dim">+${files.length - 8}</span>` : ""}
             </div>`
           : ""
@@ -320,9 +233,9 @@ function renderSessionRows(title: string, list: RadarSession[], canContext: bool
           const ref = sessionRef(s);
           const st = sessionState(s);
           const tone = toneForState(st);
-          const label = s.linkedAgentId || s.agentId || s.harness || ref.slice(0, 14);
+          const label = sessionLabel(s);
           const host = s.machine || s.host || s.nodeId || "";
-          const headline = s.headline || s.goal || s.latestIntent || s.summary || (s.repo ? `${basename(s.repo)}${s.branch ? ` (${s.branch})` : ""}` : "—");
+          const headline = sessionHeadline(s);
           const isOpen = expandedRef === ref;
           const brief = peekCache.get(ref);
           const live = tone === "run";
@@ -335,9 +248,9 @@ function renderSessionRows(title: string, list: RadarSession[], canContext: bool
               </div>
               <div class="radar-row-main">
                 <span class="row-sub" title="${esc(headline)}">${esc(headline)}</span>
-                ${host || s.branch ? `<span class="tag-row">${hostTag(host)}${branchTag(s.branch)}</span>` : ""}
+                ${host || s.branch ? `<span class="tag-row">${hostTag(host)}${branchTag(s.branch ?? undefined)}</span>` : ""}
               </div>
-              <span class="muted-dim col-r" title="${live ? "active" : "last activity"}">${esc(relAge(s.updatedAt ?? s.lastActivityAt))}</span>
+              <span class="muted-dim col-r" title="${live ? "active" : "last activity"}">${esc(formatRadarAge(s.updatedAt ?? s.lastActivityAt, s.ageSeconds))}</span>
             </div>
             ${
               isOpen
@@ -349,9 +262,9 @@ function renderSessionRows(title: string, list: RadarSession[], canContext: bool
                         harness: s.harness,
                         nodeId: host || undefined,
                         repo: s.repo || s.project,
-                        branch: s.branch,
-                        goal: s.goal || s.headline,
-                        latestIntent: s.latestIntent,
+                        branch: s.branch ?? undefined,
+                        goal: (s.goal || s.headline || s.title) ?? undefined,
+                        latestIntent: s.latestIntent ?? undefined,
                         blockers: s.blockers,
                         touchedFiles: s.touchedFiles || s.changedFiles,
                       },
@@ -377,8 +290,8 @@ function renderMachines(machines: MeshMachine[], canContext: boolean, canMessage
       <div class="ledger-rule"></div>
       ${machines
         .map((m) => {
-          const name = m.name || m.hostName || m.nodeId || m.id || "host";
-          const online = m.reachable !== false && m.online !== false && !m.reason;
+          const name = m.host || m.name || m.hostName || m.nodeId || m.id || "host";
+          const online = m.reachable !== false && m.online !== false && m.status !== "unavailable" && !m.reason;
           const tone = online ? "ok" : "err";
           const projects = (m.projects ?? []).slice(0, 6);
           return `
@@ -401,7 +314,7 @@ function renderMachines(machines: MeshMachine[], canContext: boolean, canMessage
                       ${projects
                         .map((p) => {
                           const path = typeof p === "string" ? p : (p.path || p.name || "");
-                          const label = typeof p === "string" ? basename(p) : (p.name || basename(path));
+                          const label = typeof p === "string" ? pathBasename(p) : (p.name || pathBasename(path));
                           return `<button class="pill" data-attach-path="${esc(path)}" type="button" title="${esc(path)}">${esc(label)}</button>`;
                         })
                         .join("")}
@@ -425,7 +338,7 @@ function render() {
   const canMessage = Boolean(caps?.message);
 
   const isSingleBrief = mode === "brief";
-  const { waiting, working, recent } = extractSessions(rawData);
+  const { waiting, working, recent } = extractRadarSessions(rawData);
   const machines = extractMachines(rawData);
   const totalSessions = waiting.length + working.length + recent.length;
 
@@ -543,7 +456,7 @@ function render() {
   root.querySelectorAll<HTMLElement>("[data-attach-path]").forEach((btn) => {
     btn.addEventListener("click", () => {
       const p = btn.dataset.attachPath ?? "";
-      attachContext(`Project path: ${p}`, `Attached ${basename(p)}.`);
+      attachContext(`Project path: ${p}`, `Attached ${pathBasename(p)}.`);
     });
   });
 

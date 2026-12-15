@@ -570,6 +570,13 @@ const OPERATIONS: Readonly<Record<string, Operation>> = Object.freeze({
       const params: Record<string, string> = {};
       put(params, "x", point(input, "x"));
       put(params, "y", point(input, "y"));
+      const coordinateSpace = choice(input, "coordinateSpace", ["global", "windowLocal"]);
+      const windowId = number(input, "windowId", { min: 1, max: 4_294_967_295, integer: true });
+      if (coordinateSpace === "windowLocal" && windowId === undefined) {
+        throw new InvalidInput("windowId is required when coordinateSpace is windowLocal.");
+      }
+      put(params, "coordinateSpace", coordinateSpace);
+      put(params, "windowId", windowId);
       put(params, "deltaX", point(input, "deltaX", false));
       put(params, "deltaY", point(input, "deltaY", false));
       return params;
