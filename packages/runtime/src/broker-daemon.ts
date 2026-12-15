@@ -80,7 +80,8 @@ import {
   permissionPromptTool,
   type PermissionSupervisorVerdict,
 } from "./permission-supervisor.js";
-import { appendContinuationAudit, continuationPolicyPath, DEFAULT_AUTO_APPLY_DELAY_MS, loadContinuationPolicy, type ContinuationAuditEntry } from "./continuation/grants.js";
+import { appendContinuationAudit, continuationPolicyPath, DEFAULT_AUTO_APPLY_DELAY_MS, loadContinuationPolicy, type ContinuationAuditEntry, type ContinuationPolicyFile } from "./continuation/grants.js";
+import { agentsForSession, chainMembers, findChainGrant, type ChainGrant, type ChainGrantMatch, type ChainView } from "./continuation/chain-grants.js";
 import { PermissionClassifier } from "./continuation/permission-classifier.js";
 import { HOOK_ALLOW_CACHE_DEFAULT_TTL_SECONDS, isFastPathEligiblePolicy } from "./hook-allow-cache.js";
 import { FirstSeenPermissionTracker } from "./continuation/first-seen.js";
@@ -3725,7 +3726,11 @@ const permissionService = new BrokerPermissionService({
   operatorId: operatorActorId,
   nodeId,
   createId: () => createRuntimeId("permission"),
-  supervisor: (prompt) => decidePermissionSupervisor(prompt, undefined, permissionSignals),
+  supervisor: (prompt, invocation) => {
+    const policy = loadContinuationPolicy();
+    return decidePermissionSupervisor(prompt, policy, permissionSignals,
+      invocation ? chainGrantForAgents(policy, [invocation.targetAgentId]) : undefined);
+  },
   consultDeputy: input => consultLiveDeputy(input, {
     runtime, nodeId,
     isLive: endpoint => localEndpointCanReceive(endpoint, isLocalAgentEndpointAlive),
@@ -3787,20 +3792,27 @@ const nativePermissions = new NativePermissionRequests({
     if (tool !== "read_file" && tool !== "view_file") return undefined;
     return isFastPathEligiblePolicy(loadContinuationPolicy()) ? HOOK_ALLOW_CACHE_DEFAULT_TTL_SECONDS : undefined;
   },
-  supervisor: (ask) => decideNativeToolSupervisor({
-    projectRoot: ask.cwd,
-    cwd: ask.cwd,
-    toolName: ask.toolName,
-    toolInput: ask.toolInput,
-    sessionId: `native:${ask.harness}:${ask.sessionId}`,
-  }, undefined, permissionSignals),
-  recheckAutoAllow: (ask) => decideNativeToolSupervisor({
-    projectRoot: ask.cwd,
-    cwd: ask.cwd,
-    toolName: ask.toolName,
-    toolInput: ask.toolInput,
-    sessionId: `native:${ask.harness}:${ask.sessionId}`,
-  })?.act === "continue",
+  supervisor: (ask) => {
+    const policy = loadContinuationPolicy();
+    return decideNativeToolSupervisor({
+      projectRoot: ask.cwd,
+      cwd: ask.cwd,
+      toolName: ask.toolName,
+      toolInput: ask.toolInput,
+      sessionId: `native:${ask.harness}:${ask.sessionId}`,
+    }, policy, permissionSignals, chainGrantForSession(policy, ask.sessionId));
+  },
+  // Re-read before a delayed approval applies: a chain grant revoked meanwhile no longer covers it.
+  recheckAutoAllow: (ask) => {
+    const policy = loadContinuationPolicy();
+    return decideNativeToolSupervisor({
+      projectRoot: ask.cwd,
+      cwd: ask.cwd,
+      toolName: ask.toolName,
+      toolInput: ask.toolInput,
+      sessionId: `native:${ask.harness}:${ask.sessionId}`,
+    }, policy, undefined, chainGrantForSession(policy, ask.sessionId))?.act === "continue";
+  },
   reviewAutoContinue: async (ask, verdict) => {
     const policy = loadContinuationPolicy();
     const delayMs = policy.autoApplyDelayMs ?? 0;
@@ -3895,6 +3907,81 @@ function writeAudit(entry: ContinuationAuditEntry): void {
 }
 
 /** The signal a call raised: its name, its line, its untrusted source, and whether it caused the ask. */
+/** The operator who made the chain grant behind a decision, and the chain it came through. */
+function auditChain(verdict: { chain?: unknown; grantedBy?: unknown } | undefined): Partial<ContinuationAuditEntry> {
+  const chain = verdict?.chain;
+  if (chain && typeof chain === "object" && !Array.isArray(chain)) {
+    const value = chain as { grantedBy?: unknown; path?: unknown };
+    if (typeof value.grantedBy !== "string" || !Array.isArray(value.path)) return {};
+    return { grantedBy: value.grantedBy, chain: value.path.filter((item): item is string => typeof item === "string") };
+  }
+  // A verdict kept on the record holds the chain as one line.
+  if (typeof chain === "string" && typeof verdict?.grantedBy === "string") return { grantedBy: verdict.grantedBy, chain: chain.split(" > ") };
+  return {};
+}
+
+/** Live delegation state for chain grants: read at each request, never cached. */
+function chainView(): ChainView {
+  const view = runtime.peek();
+  return { flights: Object.values(view.flights), endpoints: Object.values(view.endpoints) };
+}
+
+/** The chain grant covering a request from any of these agents: the shortest chain wins. */
+function chainGrantForAgents(policy: ContinuationPolicyFile, agentIds: readonly string[], view: ChainView = chainView()): ChainGrantMatch | undefined {
+  if (!policy.chains?.length) return undefined;
+  const now = Date.now();
+  let best: ChainGrantMatch | undefined;
+  for (const agentId of agentIds) {
+    const match = findChainGrant(policy.chains, view, agentId, now);
+    if (match && (!best || match.path.length < best.path.length)) best = match;
+  }
+  return best;
+}
+
+/**
+ * The orchestrator a chain grant names: an agent id, a unique handle or name,
+ * or a session id it runs in. The grant ends with the session found here.
+ */
+function resolveChainAgent(reference: string): { agentId: string; sessionId?: string } | null {
+  const view = runtime.peek();
+  const endpoints = Object.values(view.endpoints);
+  const liveSessions = (agentId: string) => [...new Set(endpoints
+    .filter(endpoint => endpoint.agentId === agentId && endpoint.state !== "offline" && endpoint.sessionId)
+    .map(endpoint => endpoint.sessionId!))];
+  const withSession = (agentId: string) => {
+    const sessions = liveSessions(agentId);
+    return sessions.length === 1 ? { agentId, sessionId: sessions[0]! } : { agentId };
+  };
+  if (view.agents[reference] || endpoints.some(endpoint => endpoint.agentId === reference)) return withSession(reference);
+  const bySession = agentsForSession(chainView(), reference);
+  if (bySession.length === 1) return { agentId: bySession[0]!, sessionId: reference };
+  const name = reference.replace(/^@/, "").toLowerCase();
+  const named = Object.values(view.agents).filter(agent =>
+    [agent.handle, agent.selector, agent.displayName].some(value => typeof value === "string" && value.replace(/^@/, "").toLowerCase() === name));
+  return named.length === 1 ? withSession(named[0]!.id) : null;
+}
+
+/** Stops a chain: cancels the active flights its agents run for each other, and interrupts their sessions. */
+async function stopPermissionChain(grant: ChainGrant): Promise<{ cancelled: string[]; failed: string[] }> {
+  const members = new Set(chainMembers(grant, chainView()));
+  const flights = Object.values(runtime.peek().flights).filter(flight => !isTerminalFlightState(flight.state)
+    && members.has(flight.targetAgentId) && (members.has(flight.requesterId) || flight.targetAgentId === grant.agentId));
+  const cancelled: string[] = [];
+  const failed: string[] = [];
+  for (const flight of flights) {
+    const ok = await cancelWorkPlanFlight(flight.id, `The operator stopped the chain of ${grant.agentId}.`).catch(() => false);
+    (ok ? cancelled : failed).push(flight.id);
+  }
+  return { cancelled, failed };
+}
+
+/** A native hook knows only its harness session: the agents registered on that session ask through it. */
+function chainGrantForSession(policy: ContinuationPolicyFile, sessionId: string): ChainGrantMatch | undefined {
+  if (!policy.chains?.length) return undefined;
+  const view = chainView();
+  return chainGrantForAgents(policy, agentsForSession(view, sessionId), view);
+}
+
 function auditSignal(verdict: { signal?: unknown; signalLine?: unknown; signalSource?: unknown; held?: unknown } | undefined): Partial<ContinuationAuditEntry> {
   if (typeof verdict?.signal !== "string") return {};
   return {
@@ -3958,7 +4045,7 @@ function compactAuditClassifier(raw: unknown): { provider: string; model: string
 function auditPermissionDecision(entry: PermissionDecisionLog): void {
   const request = entry.record.metadata?.permissionRequest as { sessionId?: string; projectRoot?: string; decisions?: string[]; decisionLabels?: Record<string, string>; native?: { harness?: string; tool?: string; display?: unknown }; classifier?: unknown } | undefined;
   const classifierAudit = compactAuditClassifier(request?.classifier);
-  const kept = entry.record.metadata?.permissionVerdict as Partial<Record<"rule" | "list" | "ruleScope" | "overrides" | "risk" | "grant" | "reason" | "signal" | "signalLine" | "signalSource" | "held", string>> | undefined;
+  const kept = entry.record.metadata?.permissionVerdict as Partial<Record<"rule" | "list" | "ruleScope" | "overrides" | "risk" | "grant" | "reason" | "signal" | "signalLine" | "signalSource" | "held" | "grantedBy" | "chain", string>> | undefined;
   const verdict = entry.verdict;
   const native = request?.native;
   const prompt = entry.prompt?.text ?? entry.record.summary ?? "";
@@ -3992,6 +4079,7 @@ function auditPermissionDecision(entry: PermissionDecisionLog): void {
     ...((verdict?.ruleScope ?? kept?.ruleScope) ? { ruleScope: verdict?.ruleScope ?? kept?.ruleScope } : {}),
     ...(entry.decision === "answered" ? {} : auditOverrides(verdict?.overrides ?? kept?.overrides?.split(", "))),
     ...auditSignal(verdict ?? kept),
+    ...(entry.decision === "answered" ? {} : auditChain(verdict ?? kept)),
     ...(classifierAudit ? { classifier: classifierAudit } : {}),
     ...auditAgent(entry.record.askedById ?? entry.record.createdById),
     level: verdict?.level ?? "ask", grant: verdict?.grant ?? kept?.grant ?? "default",
@@ -4083,6 +4171,7 @@ function auditSupervisorAnswer(input: {
     ...(input.verdict.list ? { list: input.verdict.list } : {}),
     ...(input.verdict.ruleScope ? { ruleScope: input.verdict.ruleScope } : {}),
     ...auditOverrides(input.verdict.overrides),
+    ...auditChain(input.verdict),
     ...auditSignal(input.verdict),
     ...(observed?.firstSeen ? { firstSeen: true } : {}),
     ...(classifierAudit ? { classifier: classifierAudit } : {}),
@@ -5163,6 +5252,7 @@ const routeRequest = createBrokerHttpRouter({
   }),
   permissionService,
   permissionClassifier,
+  permissionChains: { view: chainView, resolveAgent: resolveChainAgent, stop: stopPermissionChain },
   decisionCards: decisionCardService,
   taskReady: taskReadyService,
   nativePermissions,

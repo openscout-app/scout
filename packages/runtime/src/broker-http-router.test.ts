@@ -2351,6 +2351,57 @@ test("permission mode: anyone local reads it, only the operator sets it, and eac
   }
 });
 
+test("chain grants: only the operator makes, lists, revokes and stops one", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "scout-permission-chains-"));
+  try {
+    const permissionFiles = { policyPath: join(dir, "continuation-policy.json"), auditPath: join(dir, "continuation-audit.jsonl") };
+    writeFileSync(permissionFiles.policyPath, JSON.stringify({ version: 1, allowModel: false, grants: [] }));
+    const stopped: string[] = [];
+    const permissionChains = {
+      view: () => ({
+        flights: [{ requesterId: "lead", targetAgentId: "builder", state: "running" }],
+        endpoints: [{ agentId: "lead", sessionId: "sess-1", state: "active" }],
+      }),
+      resolveAgent: (reference: string) => reference === "lead" ? { agentId: "lead", sessionId: "sess-1" } : null,
+      stop: async (grant: { id: string }) => { stopped.push(grant.id); return { cancelled: ["flight-1"], failed: [] }; },
+    };
+    const harness = createHarness({ permissionFiles, permissionChains });
+    const operator = { transportContext: { transport: "loopback", operator: true } as never };
+
+    for (const transportContext of [{ transport: "loopback" }, { transport: "unix-socket" }]) {
+      const agent = await requestRouter(harness, "POST", "/v1/permissions/chains", { body: { agent: "lead" }, transportContext: transportContext as never });
+      expect(agent.response.status).toBe(403);
+      expect(agent.body).toEqual({ error: "operator_attribution_required" });
+    }
+    const remote = await requestRouter(harness, "GET", "/v1/permissions/chains", { transportContext: { transport: "remote", operator: true } as never });
+    expect(remote.response.status).toBe(403);
+    expect((await requestRouter(harness, "POST", "/v1/permissions/chains", { body: { agent: "nobody" }, ...operator })).response.status).toBe(404);
+    expect((await requestRouter(harness, "POST", "/v1/permissions/chains", { body: { agent: "lead", level: "ask" }, ...operator })).response.status).toBe(400);
+
+    const granted = await requestRouter(harness, "POST", "/v1/permissions/chains", { body: { agent: "lead", level: "unattended" }, ...operator });
+    expect(granted.response.status).toBe(200);
+    const grant = (granted.body as { grant: { id: string } }).grant;
+    expect(grant).toMatchObject({ agentId: "lead", level: "unattended", grantedBy: "operator", sessionId: "sess-1" });
+    const listed = await requestRouter(harness, "GET", "/v1/permissions/chains", operator);
+    expect(listed.body).toMatchObject({ grants: [{ id: grant.id, active: true, members: ["lead", "builder"] }] });
+
+    const revoked = await requestRouter(harness, "POST", `/v1/permissions/chains/${grant.id}/revoke`, { body: {}, ...operator });
+    expect(revoked.response.status).toBe(200);
+    expect((await requestRouter(harness, "GET", "/v1/permissions/chains", operator)).body).toEqual({ grants: [] });
+    expect((await requestRouter(harness, "POST", `/v1/permissions/chains/${grant.id}/stop`, { body: {}, ...operator })).response.status).toBe(400);
+    expect(stopped).toEqual([]);
+
+    const again = (await requestRouter(harness, "POST", "/v1/permissions/chains", { body: { agent: "lead" }, ...operator })).body as { grant: { id: string } };
+    const stop = await requestRouter(harness, "POST", `/v1/permissions/chains/${again.grant.id}/stop`, { body: {}, ...operator });
+    expect(stop.body).toMatchObject({ grant: { id: again.grant.id }, cancelled: ["flight-1"], failed: [] });
+    expect(stopped).toEqual([again.grant.id]);
+    const outcomes = readFileSync(permissionFiles.auditPath, "utf8").trim().split("\n").map((line) => JSON.parse(line).outcome);
+    expect(outcomes).toEqual(["chain-granted", "chain-revoked", "chain-granted", "chain-stopped"]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("permission mode persists autoApplyDelayMs and jevClassifier and /v1/permissions/hold gates operator access", async () => {
   const dir = mkdtempSync(join(tmpdir(), "scout-permission-delay-"));
   try {

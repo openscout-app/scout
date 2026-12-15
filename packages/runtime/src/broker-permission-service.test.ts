@@ -584,6 +584,24 @@ describe("permission supervisor lifecycle", () => {
     });
   });
 
+  test("an approval under a chain grant is answered for by the operator who made the grant", async () => {
+    const h = harness({ supervisor: () => ({
+      act: "continue", level: "workspace", reason: "workspace continues workspace", risk: "workspace", grant: "chain:chain-1",
+      chain: { id: "chain-1", grantedBy: "art", path: ["lead", "builder"] },
+    }) });
+    const parent = { actorId: "lead", rootActorId: "lead", source: "unverified" as const };
+    await h.service.wait({ ...invocation, metadata: { attribution: parent } }, {
+      sessionId: "pane", projectRoot: "/work/app", text: "bun test", version: "v", decisions: ["once", "deny"],
+      isCurrent: async () => true, answer: async () => {},
+    });
+    const metadata = h.records.get("permission-1")?.metadata;
+    expect(metadata?.permissionActuation).toMatchObject({
+      via: "watcher", grant: "chain:chain-1", grantedBy: "art", chain: ["lead", "builder"],
+      attribution: { actorId: "permission-supervisor", rootActorId: "art", source: "system" },
+    });
+    expect(metadata?.permissionVerdict).toMatchObject({ grant: "chain:chain-1", grantedBy: "art", chain: "lead > builder" });
+  });
+
   test("an operator decision records the surface that answered it", async () => {
     const h = harness();
     const waiting = h.service.wait(invocation, {

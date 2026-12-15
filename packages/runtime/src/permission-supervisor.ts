@@ -31,6 +31,7 @@ import {
 } from "./continuation/rules.js";
 import { absolutePath, agentConfigTarget, autoProjectRoot, readFiles, scoutPolicyTarget, secretTarget, shellSegments, writtenFiles } from "./continuation/shell.js";
 import { AUDIT_ONLY_SIGNALS, type PermissionSignalName, type PermissionSignals } from "./continuation/signals.js";
+import type { ChainGrantMatch } from "./continuation/chain-grants.js";
 
 export const PERMISSION_SUPERVISOR_ACTOR_ID = "permission-supervisor";
 
@@ -58,6 +59,8 @@ export type PermissionSupervisorVerdict = {
   signalSource?: string;
   /** True when the signal turned an automatic approval into this ask. */
   held?: boolean;
+  /** The chain grant that let a `continue` through: the operator answers for it. */
+  chain?: { id: string; grantedBy: string; path: string[] };
 };
 
 /** The session a call comes from, and the signals that read its history. */
@@ -129,6 +132,36 @@ export function isOperatorPromptTool(toolName: string, toolInput?: unknown): boo
 }
 
 type Grant = ReturnType<typeof resolveContinuationGrant>;
+
+function levelRank(level: ContinuationLevel): number {
+  return level === "silent" ? 3 : level === "unattended" ? 2 : level === "workspace" ? 1 : 0;
+}
+
+/**
+ * The grant a request is judged under once a chain grant covers it: the
+ * chain's level when that is higher, with the project's own source, so the
+ * project's rule lists and path scope still apply. A conflict between grants,
+ * or a project grant that explicitly asks, keeps its say.
+ */
+function raisedByChain(resolved: Grant, chain: ChainGrantMatch | undefined): Grant {
+  if (!chain || resolved.source === "conflict") return resolved;
+  if (resolved.source !== "default" && resolved.level === "ask") return resolved;
+  return levelRank(chain.grant.level) > levelRank(resolved.level) ? { level: chain.grant.level, source: resolved.source } : resolved;
+}
+
+/**
+ * Credits a `continue` to the chain grant when the request would not have
+ * continued without it. `baseline` judges the request under the project's own
+ * grant, without the session's signals, so it records nothing.
+ */
+function creditChain(
+  verdict: PermissionSupervisorVerdict,
+  baseline: (() => PermissionSupervisorVerdict) | undefined,
+  chain: ChainGrantMatch | undefined,
+): PermissionSupervisorVerdict {
+  if (!baseline || !chain || verdict.act !== "continue" || baseline().act === "continue") return verdict;
+  return { ...verdict, grant: `chain:${chain.grant.id}`, chain: { id: chain.grant.id, grantedBy: chain.grant.grantedBy, path: [...chain.path] } };
+}
 
 /**
  * The grant a call is judged under. Only an explicit `defaultMode: "auto"`
@@ -336,22 +369,25 @@ export function decidePermissionSupervisor(
   prompt: Pick<ManagedPermissionPrompt, "projectRoot" | "cwd" | "text" | "decisions"> & { sessionId?: string },
   policy: ContinuationPolicyFile = loadContinuationPolicy(),
   signals?: PermissionSignals,
+  chain?: ChainGrantMatch,
 ): PermissionSupervisorVerdict {
   const codex = codexCommand(prompt.text);
   const commandCwd = codex && !("invalid" in codex) ? codex.cwd : prompt.cwd;
-  const resolved = resolveContinuationGrant(policy, {
+  const projectGrant = resolveContinuationGrant(policy, {
     herdrSession: "",
     paneId: "",
     cwd: prompt.projectRoot,
     foregroundCwd: commandCwd,
   });
+  const resolved = raisedByChain(projectGrant, chain);
+  const raised = resolved !== projectGrant;
   const dialog = codex ? null : parseContinuationDialog(prompt.text);
   const call = codex
     ? ("invalid" in codex ? null : { tool: "Bash", command: codex.command })
     : dialogCall(dialog!);
   const offered = { once: prompt.decisions.includes("once"), deny: prompt.decisions.includes("deny") };
   const context = signals ? { signals, ...(prompt.sessionId ? { sessionId: prompt.sessionId } : {}) } : undefined;
-  return withRules(policy, resolved, call, commandCwd ?? prompt.projectRoot, offered, (grant, turbo) => {
+  const run = (judged: Grant, signalContext?: PermissionSignalContext) => withRules(policy, judged, call, commandCwd ?? prompt.projectRoot, offered, (grant, turbo) => {
     const notify = (reason: string, risk: ContinuationRisk = "unknown"): PermissionSupervisorVerdict => ({
       act: "notify", reason, risk, grant: grant.source,
     });
@@ -384,7 +420,8 @@ export function decidePermissionSupervisor(
     if (verdict.act !== "continue" && !localizedOnly && !turboJudges) return notify(verdict.reason, verdict.risk);
     const risk = command ? classifyPermissionCommandRisk(dialog!.command, inProject, effectiveCwd) : verdict.risk;
     return allows(risk) ? passes(risk) : stops(risk);
-  }, context, prompt.projectRoot);
+  }, signalContext, prompt.projectRoot);
+  return creditChain(run(resolved, context), raised ? () => run(projectGrant) : undefined, chain);
 }
 
 /** The command or path a managed prompt asks about, for the record: Codex's command, or the dialog's exact one. */
@@ -441,6 +478,7 @@ export function decideNativeToolSupervisor(
   },
   policy: ContinuationPolicyFile = loadContinuationPolicy(),
   signals?: PermissionSignals,
+  chain?: ChainGrantMatch,
 ): PermissionSupervisorVerdict {
   const context = signals ? { signals, ...(input.sessionId ? { sessionId: input.sessionId } : {}) } : undefined;
   const effectiveCwd = input.cwd ?? input.projectRoot;
@@ -484,9 +522,12 @@ export function decideNativeToolSupervisor(
       }
     }
   }
+  const projectGrant = resolved;
+  resolved = raisedByChain(resolved, chain);
+  const raised = resolved !== projectGrant;
   const operatorOnly = isOperatorPromptTool(input.toolName, input.toolInput)
     ? `${input.toolName} requires operator approval` : undefined;
-  return withRules(policy, resolved, call, effectiveCwd, { once: true, deny: true, operatorOnly }, (grant, turbo) => {
+  const run = (judged: Grant, signalContext?: PermissionSignalContext) => withRules(policy, judged, call, effectiveCwd, { once: true, deny: true, operatorOnly }, (grant, turbo) => {
     const notify = (reason: string, risk: ContinuationRisk = "unknown"): PermissionSupervisorVerdict => ({
       act: "notify",
       reason,
@@ -534,7 +575,8 @@ export function decideNativeToolSupervisor(
     // Turbo passes any other tool; operator questions and plan gates returned above.
     if (turbo) return passes("unknown");
     return notify(`${input.toolName} requires operator approval`);
-  }, context, ruleProjectRoot);
+  }, signalContext, ruleProjectRoot);
+  return creditChain(run(resolved, context), raised ? () => run(projectGrant) : undefined, chain);
 }
 
 /** Answers whether an absolute path lies inside the project under the same grant that covers the request. */

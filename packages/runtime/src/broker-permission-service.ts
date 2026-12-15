@@ -166,7 +166,8 @@ export class BrokerPermissionService {
     reattach: (request: { sessionId: string; projectRoot: string; text: string; native?: Record<string, unknown> }) => Promise<PermissionReattachment>;
     transition: (invocationId: string, state: "waiting" | "running", requestId: string | null) => Promise<unknown>;
     notify: (invocation: InvocationRequest, record: QuestionRecord, prompt: ManagedPermissionPrompt) => void;
-    supervisor?: (prompt: ManagedPermissionPrompt) => PermissionSupervisorVerdict;
+    /** The watcher's verdict. `invocation` is the flight's, when there is one: a chain grant is found from it. */
+    supervisor?: (prompt: ManagedPermissionPrompt, invocation?: InvocationRequest) => PermissionSupervisorVerdict;
     /** Optional Tier 1 swarm deputy handler consulted before interrupting the human operator on non-red-line asks. */
     consultDeputy?: (input: DeputyConsultationInput) => Promise<DeputyPermissionDecision | null | undefined>;
     deputyTimeoutMs?: number;
@@ -254,7 +255,7 @@ export class BrokerPermissionService {
     // with the record and its card made as for any other ask.
     let automatic: PermissionSupervisorVerdict | null | undefined;
     try {
-      automatic = prompt.supervisorVerdict === undefined ? this.deps.supervisor?.(prompt) : prompt.supervisorVerdict;
+      automatic = prompt.supervisorVerdict === undefined ? this.deps.supervisor?.(prompt, invocation) : prompt.supervisorVerdict;
     } catch (error) {
       automatic = { act: "notify", reason: "watcher error", risk: "unknown", grant: "error" };
       this.deps.warn?.(`[openscout-runtime] permission watcher error: ${error instanceof Error ? error.message : String(error)}`);
@@ -701,8 +702,9 @@ export class BrokerPermissionService {
     try {
       if (!await pending.prompt.isCurrent()) throw new Error("Permission prompt is no longer present. Refresh.");
       const parent = brokerAttributionFromMetadata(record.metadata);
+      // Under a chain grant the operator who made the grant answers for the approval.
       const attribution: ScoutAttribution = automatic
-        ? { actorId: PERMISSION_SUPERVISOR_ACTOR_ID, rootActorId: parent?.rootActorId ?? PERMISSION_SUPERVISOR_ACTOR_ID, source: "system",
+        ? { actorId: PERMISSION_SUPERVISOR_ACTOR_ID, rootActorId: automatic.chain?.grantedBy ?? parent?.rootActorId ?? PERMISSION_SUPERVISOR_ACTOR_ID, source: "system",
           ...(parent?.rootPeerKeyId ? { rootPeerKeyId: parent.rootPeerKeyId } : {}) }
         : {
           actorId: operatorAttribution?.actorId ?? this.deps.operatorId,
@@ -719,6 +721,7 @@ export class BrokerPermissionService {
         // Which surface answered. `attribution.source` says how far the caller is trusted, not where it sat.
         ...(automatic ? { via: "watcher" } : via ? { via } : {}),
         ...(automatic ? { initiatedBy: PERMISSION_SUPERVISOR_ACTOR_ID, reason: automatic.reason, grant: automatic.grant, risk: automatic.risk } : {}),
+        ...(automatic?.chain ? { grantedBy: automatic.chain.grantedBy, chain: automatic.chain.path } : {}),
       } } });
       // An adopted prompt outlived its flight. The session itself is still waiting on it.
       const flight = pending.adopted ? undefined : this.deps.flight(pending.invocationId);
@@ -906,5 +909,6 @@ export function verdictSummary(verdict: PermissionSupervisorVerdict): Record<str
     ...(verdict.signalLine ? { signalLine: verdict.signalLine } : {}),
     ...(verdict.signalSource ? { signalSource: verdict.signalSource } : {}),
     ...(verdict.held ? { held: "true" } : {}),
+    ...(verdict.chain ? { grantedBy: verdict.chain.grantedBy, chain: verdict.chain.path.join(" > ") } : {}),
   };
 }
