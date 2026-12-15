@@ -24,7 +24,6 @@ import {
 import {
   SCOUT_RUNTIME_CATALOG,
   parseScoutRuntimeCatalog,
-  resolveScoutBrokerUrl,
   scoutBrokerPaths,
   scoutRuntimeDefaultHarness,
   scoutRuntimeDefaultModel,
@@ -34,7 +33,8 @@ import {
   scoutRuntimeModelCatalog,
   type ScoutOwnedRuntimeCatalog,
   type ScoutRuntimeCapabilityCatalog,
-} from "@openscout/runtime";
+} from "@openscout/protocol";
+import { resolveScoutBrokerUrl } from "./lib/core/broker/url.ts";
 import { SCOUT_APP_VERSION } from "./lib/shared/product.ts";
 import { resolve } from "node:path";
 
