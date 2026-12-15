@@ -11,6 +11,11 @@ import {
   DEFAULT_BOARD_ID,
   computeWorkCardSwarmView,
   flightSessionTrace,
+  isWorkItemTerminalState,
+  workCardReadiness,
+  workPlacementOf,
+  workSwarmRootOf,
+  type BoardFilter,
   workClaimOf,
   workClaimStatus,
   workSwarmNodeOf,
@@ -50,7 +55,7 @@ type AgentEndpointView = { agentId: string; harness: string; preferred?: boolean
 export interface BrokerBoardServiceOptions {
   work: {
     lifecycles(): WorkLifecycleSummary[];
-    board(query: BoardReadQuery & { lifecycleId?: string }): WorkBoard;
+    board(query: BoardReadQuery & { lifecycleId?: string }, matches?: (record: WorkItemRecord, station: string) => boolean): WorkBoard;
   };
   defaultLifecycleId: string;
   registry(): Readonly<BoardRegistryView>;
@@ -80,8 +85,38 @@ export class BrokerBoardService {
     const lifecycleId = id === DEFAULT_BOARD_ID && !this.options.work.lifecycles().some((s) => s.lifecycle.id === id)
       ? this.options.defaultLifecycleId
       : id;
-    const placed = this.options.work.board({ ...query, lifecycleId });
-    return joinBoard(placed, this.options.registry(), this.options.latestEvents, (this.options.now ?? Date.now)());
+    const registry = this.options.registry();
+    const now = (this.options.now ?? Date.now)();
+    const getBackEdges = swarmBackEdgesFor(registry.collaborationRecords);
+    const flights = flightsByWork(null, registry);
+    const filterCounts = { blocked: 0, ready: 0, claimed: 0 };
+    const matches = new Map<string, BoardFilter[]>();
+    const placed = this.options.work.board({ ...query, lifecycleId }, (record, station) => {
+      if (registry.collaborationRecords[record.id]?.kind !== "work_item") return false;
+      const filters: BoardFilter[] = [];
+      if (!isWorkItemTerminalState(record.state)) {
+        const node = workSwarmNodeOf(record);
+        const { readiness, unmetNeeds } = workCardReadiness(record, registry.collaborationRecords, now,
+          node ? getBackEdges(node.rootWorkId) : undefined);
+        const flight = activeFlight(flights.get(record.id) ?? []);
+        const placement = workPlacementOf(record);
+        const review = placement?.station === station && placement.reviewPending;
+        const held = workClaimStatus(workClaimOf(record), now) === "active";
+        if (held) filters.push("claimed");
+        if (record.state === "waiting" || record.waitingOn || unmetNeeds.length || flight?.state === "waiting") {
+          filters.push("blocked");
+        } else if (station === "ready" && record.state === "open" && readiness === "ready"
+          && !held && !flight && !review && !workSwarmRootOf(record)) {
+          filters.push("ready");
+        }
+      }
+      for (const filter of filters) filterCounts[filter]++;
+      matches.set(record.id, filters);
+      return !query.filter || filters.includes(query.filter);
+    });
+    const read = joinBoard(placed, registry, this.options.latestEvents, now, flights);
+    for (const card of read.cards) card.filters = matches.get(card.workId);
+    return { ...read, filterCounts, ...(query.filter && { filter: query.filter }) };
   };
 }
 
@@ -95,6 +130,7 @@ export function joinBoard(
   registry: Readonly<BoardRegistryView>,
   latestEvents: (recordIds: ReadonlySet<string>) => Map<string, CollaborationEvent>,
   now: number = Date.now(),
+  workFlightsById?: Map<string, FlightRecord[]>,
 ): BoardRead {
   const { lifecycle, hash } = placed.lifecycle;
   const records = new Map<string, WorkItemRecord>();
@@ -104,7 +140,7 @@ export function joinBoard(
   }
   const ids = new Set(records.keys());
   const events = latestEvents(ids);
-  const flights = flightsByWork(ids, registry);
+  const flights = workFlightsById ?? flightsByWork(ids, registry);
   const harnessOf = agentHarnesses(registry.endpoints);
   const harness = (actorId: string | undefined | null): string | null => (actorId ? harnessOf.get(actorId) ?? null : null);
   const name = (actorId: string | undefined): string | null => {
@@ -135,6 +171,7 @@ export function joinBoard(
       title: record.title,
       summary: record.summary ?? null,
       state: record.state,
+      ...(record.waitingOn && { waitingOn: record.waitingOn.label }),
       acceptanceState: record.acceptanceState,
       priority: record.priority ?? null,
       ownerId: record.ownerId ?? null,
@@ -166,13 +203,13 @@ export function joinBoard(
 }
 
 /** Each named work item's flights, through the invocations that carry its id. One pass over each map. */
-function flightsByWork(ids: ReadonlySet<string>, registry: Readonly<BoardRegistryView>): Map<string, FlightRecord[]> {
+function flightsByWork(ids: ReadonlySet<string> | null, registry: Readonly<BoardRegistryView>): Map<string, FlightRecord[]> {
   const byWork = new Map<string, FlightRecord[]>();
-  if (ids.size === 0) return byWork;
+  if (ids?.size === 0) return byWork;
   const workOfInvocation = new Map<string, string>();
   for (const invocation of Object.values(registry.invocations)) {
     const workId = invocationWorkId(invocation);
-    if (workId && ids.has(workId)) workOfInvocation.set(invocation.id, workId);
+    if (workId && (!ids || ids.has(workId))) workOfInvocation.set(invocation.id, workId);
   }
   for (const flight of Object.values(registry.flights)) {
     const workId = workOfInvocation.get(flight.invocationId);

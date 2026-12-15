@@ -3,7 +3,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { FlightRecord, InvocationRequest, NodeDefinition } from "@openscout/protocol";
-import { FileBackedBrokerJournal } from "./broker-journal.js";
+import { SpineFixture } from "./test-helpers/spine-fixture.js";
 import { PeerUnreachableError } from "./mesh-forwarding.js";
 import { createPeerDeliveryWorker, type PeerDeliveryDeps, type PeerDeliveryWorker } from "./peer-delivery.js";
 
@@ -20,8 +20,8 @@ async function fixture() {
   const root = await mkdtemp(join(tmpdir(), "scout-peer-ack-"));
   roots.push(root);
   const path = join(root, "journal.jsonl");
-  let journal = new FileBackedBrokerJournal(path);
-  await journal.load();
+  let journal = new SpineFixture(path);
+
   const invocation: InvocationRequest = {
     id: "inv-peer", requesterId: "requester", requesterNodeId: "origin", targetAgentId: "remote-agent",
     action: "execute", task: "test", ensureAwake: true, stream: false, createdAt: 0,
@@ -69,8 +69,8 @@ async function fixture() {
     counts: () => ({ forwards, failures, observations }),
     async reopen() {
       workers.splice(0).forEach(worker => worker.stop());
-      journal = new FileBackedBrokerJournal(path);
-      await journal.load();
+      journal = new SpineFixture(path);
+
       deps.journal = journal;
       now += 60_000;
     },

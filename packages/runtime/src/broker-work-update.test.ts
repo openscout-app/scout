@@ -15,8 +15,8 @@ import {
 } from "@openscout/protocol";
 
 import { createInMemoryControlRuntime } from "./broker.js";
-import type { BrokerJournalEntry } from "./broker-journal.js";
-import { BrokerDurableStore } from "./broker-durable-store.js";
+import type { BrokerJournalEntry } from "./test-helpers/spine-fixture.js";
+import { TestWriter } from "./test-helpers/spine-fixture.js";
 import { BrokerRequestReceipts } from "./broker-request-receipts.js";
 import { WorkClaimConflictError } from "./broker-work-claims.js";
 import { BrokerWorkLifecycleService, WorkLifecycleRegistry } from "./broker-work-lifecycles.js";
@@ -60,7 +60,7 @@ async function setup(options: {
   const batches: BrokerJournalEntry[][] = [];
   let failNextAppend = false;
 
-  const durableStore = new BrokerDurableStore({
+  const durableStore = new TestWriter({
     journal: {
       async appendEntries(entries: BrokerJournalEntry[]) {
         if (options.yieldOnCommit) {

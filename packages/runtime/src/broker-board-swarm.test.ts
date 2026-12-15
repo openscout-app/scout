@@ -8,9 +8,9 @@ import {
 
 import { createInMemoryControlRuntime } from "./broker.js";
 import { joinBoard } from "./broker-boards.js";
-import { BrokerDurableStore } from "./broker-durable-store.js";
+import { boardTestStore } from "./test-support/board-store.js";
 import { createBrokerHttpRouter } from "./broker-http-router.js";
-import type { BrokerJournalEntry } from "./broker-journal.js";
+import type { BrokerJournalEntry } from "./broker-mutations.js";
 import { BrokerWorkLifecycleService, WorkLifecycleRegistry } from "./broker-work-lifecycles.js";
 
 const paths = scoutBrokerPaths.v1;
@@ -25,18 +25,10 @@ const plan: WorkSwarmPlanRequest = {
 function setup() {
   const runtime = createInMemoryControlRuntime({}, { localNodeId: "test" });
   const batches: BrokerJournalEntry[][] = [];
-  const journal = {
-    fail: false,
-    async appendEntries(entries: BrokerJournalEntry[]) {
-      if (this.fail) throw new Error("journal refused batch");
-      batches.push(entries);
-      return entries;
-    },
-  };
-  const durableStore = new BrokerDurableStore({
-    journal,
-    projection: { async applyEntries() { return []; } },
-    threadEvents: { publish() {} },
+  const journal = { fail: false };
+  const durableStore = boardTestStore(entries => {
+    if (journal.fail) throw new Error("journal refused batch");
+    batches.push(entries);
   });
   let id = 0;
   const clock = { now: 100_000 };

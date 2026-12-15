@@ -42,6 +42,7 @@ import { requireScoutDirectory, replyToScoutTask } from "../lib/core/broker/serv
 import { skillClient, skillAskReceipt } from "../lib/core/broker/skill-client.ts";
 import { registerFlightCancelTool } from "./flight-cancel.ts";
 import { registerVercelBoardDispatcherTool, registerVercelBoardPlanTool } from "./vercel-board-plan.ts";
+import { registerCodexCanvas } from "./codex-canvas.ts";
 import { readBoardForTool, registerBoardTools, type BoardToolDeps } from "./board-tools.ts";
 import { cancelScoutFlight } from "../lib/core/broker/service.ts";
 import { createCliSpineClient } from "../lib/core/broker/spine-client.ts";
@@ -3933,7 +3934,7 @@ export const SCOUT_MCP_INSTRUCTIONS = [
 
 /** The line for Scout's own board, when the `tasks` group serves it. */
 export const SCOUT_BOARD_MCP_INSTRUCTIONS =
-  "- Scout's board (what `/board` means): `board_read` reads it and shows it inline on MCP Apps hosts; plan tasks and dependencies with `board_plan`. Take, renew or give back a card with `task_claim` / `task_renew` / `task_release`. Publish with `task_checkpoint` using the claim’s leaseGeneration and optionally the board’s laneHeadCommit as expectedHeadCommit.";
+  "- Scout's board (what `/board` means): `board_read` reads it and shows it inline on MCP Apps hosts. Filter by `blocked`, `ready` (available to claim) or `claimed`. Only claim when asked. Plan tasks and dependencies with `board_plan`. Take, renew or give back a card with `task_claim` / `task_renew` / `task_release`. Publish with `task_checkpoint` using the claim’s leaseGeneration and optionally the board’s laneHeadCommit as expectedHeadCommit.";
 
 /** Instructions for the computer-only profile, which serves no coordination tools. */
 export const SCOUT_COMPUTER_MCP_INSTRUCTIONS = [
@@ -4128,11 +4129,22 @@ export function createScoutMcpServer(options: {
     ? (grant: ScoutQueryGrant) => baseQueryGrantFilter(grant) && options.queryGrantFilter!(grant)
     : baseQueryGrantFilter;
 
+  const codex = resolvedProfile?.name === "codex";
   const server = new McpServer({
     name: "openscout",
     version: SCOUT_APP_VERSION,
   }, {
-    instructions: buildScoutMcpInstructions(toolFilter, {
+    instructions: codex ? [
+      "Scout works on one machine. Start with session_radar locally. Only query connected machines when requested. Pass a returned ref to session_peek for a read-only brief.",
+      SCOUT_BOARD_MCP_INSTRUCTIONS,
+      ...(toolFilter("ask") ? [
+        "Use query with {} for a read-only local brief, or describe all before running bounded metadata queries.",
+        "Only when asked to delegate, use ask with an explicit recipient or projectPath and harness codex. Follow the receipt with wait. Use reply only for an assigned task. Installing Scout authorizes no sends or launches.",
+      ] : []),
+      "An empty board is valid. Offer to draft a plan in chat first. Create or change tasks only on explicit request. A plan does not launch workers.",
+      "For Canvas review, call show with a title, content and review questions. This works even without a running Scout broker and publishes nothing.",
+      "Board and sessions require a compatible local Scout broker. If unavailable, explain how to run openscout-runtime broker with Bun and @openscout/scout. Never install or start services without permission.",
+    ].join("\n") : buildScoutMcpInstructions(toolFilter, {
       env,
       shared: Boolean(options.sessionScope),
     }),
@@ -4153,7 +4165,7 @@ export function createScoutMcpServer(options: {
     return registerTool(name, ...rest);
   }) as typeof server.registerTool;
 
-  if (!options.sessionScope) registerBoardApp(server, env, toolFilter);
+  if (!codex && !options.sessionScope) registerBoardApp(server, env, toolFilter);
 
   registerRoutingTools(server, routingToolDependencies(deps.resolveBrokerUrl()));
   registerRouteContext(server, routeContextDependencies({ brokerUrl: deps.resolveBrokerUrl() }),
@@ -4339,6 +4351,7 @@ export function createScoutMcpServer(options: {
       id: flight.id,
       invocationId: flight.invocationId,
       workId: runtimeMeta.workId,
+      title: metadataStringValue(flight.metadata, "title"),
       requesterId: flight.requesterId ?? null,
       targetAgentId: flight.targetAgentId,
       sessionId: runtimeMeta.sessionId,
@@ -4382,10 +4395,11 @@ export function createScoutMcpServer(options: {
   // The board read behind both `board_read` and the board page's snapshot.
   const boardReadDeps: Pick<BoardToolDeps, "readBoard" | "resolveWorkUrl"> = {
     readBoard: (boardId, query) => (deps.readBoard ?? readScoutBoard)(boardId, query, deps.resolveBrokerUrl()),
-    resolveWorkUrl: workId => buildScoutPath(resolveScoutWebOrigin(env), `/work/${encodeURIComponent(workId)}`),
+    resolveWorkUrl: codex ? undefined : workId => buildScoutPath(resolveScoutWebOrigin(env), `/work/${encodeURIComponent(workId)}`),
   };
 
   registerScoutMcpApps(server, {
+    codex,
     frameDomains: extraFrameDomains,
     openWork: async (workId, origin) => {
       // Never pass an iframe-supplied URL to the OS or silently switch instances.
@@ -4864,7 +4878,7 @@ export function createScoutMcpServer(options: {
       if (mode === "fleet") {
         const fleet = await (deps.readSessionFleetRadar ?? ((input) => readObservedSessionFleetRadar({ env }, input)))({
           limit: cap,
-        }).catch(() => null);
+        });
         const hosts = await (deps.loadMeshOverview ?? (() => loadScoutMeshOverview({})))().catch(() => null);
         return {
           mode: "fleet",
@@ -4875,7 +4889,7 @@ export function createScoutMcpServer(options: {
       const radar = await (deps.readSessionRadar ?? ((input) => readObservedSessionRadar({ env }, input)))({
         ...(on ? { on } : {}),
         limit: cap,
-      }).catch(() => null);
+      });
       const hosts = await (deps.loadMeshOverview ?? (() => loadScoutMeshOverview({})))().catch(() => null);
       return {
         mode: "local",
@@ -5104,7 +5118,8 @@ export function createScoutMcpServer(options: {
     return { content: [{ type: "text", text: JSON.stringify(result) }], structuredContent: result };
   });
 
-  server.registerTool("show", {
+  if (codex) registerCodexCanvas(server, options.defaultCurrentDirectory, env.HOME);
+  else server.registerTool("show", {
     title: "Show Your Work",
     description: "Publish a local screenshot, document, `*.arc.json`, paired `*-before.png`/`*-after.png`, HTML, or brief directory to a clickable Scout discussion URL. Re-showing creates a new version. Never show secrets or transcripts.",
     inputSchema: z.object({
@@ -6467,7 +6482,7 @@ export function createScoutMcpServer(options: {
         destructiveHint: false,
         openWorldHint: false,
       },
-      _meta: {
+      _meta: codex ? undefined : {
         ...createToolUiMeta({
           to: createAgentPickerFieldMeta({
             selection: "single",
@@ -7810,7 +7825,7 @@ export function createScoutMcpServer(options: {
         destructiveHint: false,
         openWorldHint: false,
       },
-      _meta: SCOUT_FLIGHT_TAIL_TOOL_META,
+      _meta: codex ? undefined : SCOUT_FLIGHT_TAIL_TOOL_META,
     },
     handleInvocationsWait,
   );

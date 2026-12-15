@@ -441,10 +441,7 @@ describe("broker daemon messaging routes", () => {
     )).toBe(true);
   }, 15_000);
 
-  // History rotation moves old messages out of the runtime into SQLite.
-  // Opening a room whose messages are all that old named one of them as the
-  // read position, and the runtime answered "not found".
-  test("a message rotated out of the live window can still be marked read", async () => {
+  test("a durable message outside the latest page can still be marked read after restart", async () => {
     const first = await broker.startBroker();
     await broker.seedBasicConversation(first);
     const createdAt = Date.now() - 30 * 24 * 60 * 60 * 1000;
@@ -457,15 +454,16 @@ describe("broker daemon messaging routes", () => {
     await first.child.exited;
     broker.harnesses.delete(first);
 
-    // Startup maintenance rotates the message out once SQLite holds it.
     const second = await broker.startBroker({ controlHome: first.controlHome });
-    const live = await broker.waitFor(
-      () => broker.readSnapshot<{ messages?: Record<string, unknown> }>(second.baseUrl),
-      (snapshot) => !snapshot.messages?.["m-client-rotated-read"],
-      { attempts: 100 },
-    );
-    expect(live.messages?.["m-client-rotated-read"]).toBeUndefined();
-    // The message is still durable: point reads fall back to SQLite.
+    // Spine serves durable history directly. Put a newer message on the
+    // first page and verify the read cursor still resolves the older ID.
+    await broker.postJson(second.baseUrl, "/v1/messages", {
+      id: "m-client-newer", conversationId: "channel.shared", actorId: "operator",
+      originNodeId: second.nodeId, class: "agent", body: "Newer room message",
+      audience: { delivery: "none" }, visibility: "workspace", policy: "durable", createdAt: Date.now(),
+    });
+    const latest = await broker.getJson<{ id: string }[]>(second.baseUrl, "/v1/messages?conversationId=channel.shared&limit=1");
+    expect(latest.map(message => message.id)).toEqual(["m-client-newer"]);
     expect((await broker.requestJson(second.baseUrl, "/v1/messages/m-client-rotated-read")).status).toBe(200);
 
     const marked = await broker.postJsonStatus(second.baseUrl, "/v1/conversations/channel.shared/read-cursors", {
@@ -694,7 +692,7 @@ describe("broker daemon messaging routes", () => {
 test("exact message reads include fresh canonical messages, not only rotated history", async () => {
   const h = await broker.startBroker();
   await broker.seedBasicConversation(h);
-  const record = { id: "exact-message", conversationId: "channel.shared", actorId: "operator", class: "human",
+  const record = { id: "exact-message", originNodeId: h.nodeId, visibility: "workspace", policy: "durable", conversationId: "channel.shared", actorId: "operator", class: "human",
     body: "a".repeat(65536), createdAt: Date.now(), metadata: { clientMessageId: "client-exact" } };
   await broker.postJson(h.baseUrl, "/v1/messages", record);
   const result = await broker.getJson<{ message: typeof record }>(h.baseUrl, "/v1/messages/exact-message");

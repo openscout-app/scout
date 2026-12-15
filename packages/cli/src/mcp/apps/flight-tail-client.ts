@@ -78,6 +78,7 @@ type FlightTailPayload = {
   invocationId?: string | null;
   workId?: string | null;
   title?: string | null;
+  targetDisplayName?: string | null;
   targetAgentId?: string | null;
   sessionId?: string | null;
   host?: string | null;
@@ -245,11 +246,12 @@ function extractFromToolResult(raw: unknown): FlightTailPayload {
     flightId,
     invocationId: sc.invocationId ?? ids.invocationId ?? flight.invocationId ?? currentData.invocationId ?? null,
     workId: sc.workId ?? ids.workId ?? flight.metadata?.workId ?? currentData.workId ?? null,
-    title: sc.title ?? currentData.title ?? null,
+    title: firstText(sc.title, flight.title, flight.metadata?.title, currentData.title),
+    targetDisplayName: firstText(sc.targetDisplayName, flight.metadata?.targetDisplayName, currentData.targetDisplayName),
     targetAgentId: targetAgentId ?? currentData.targetAgentId ?? null,
     sessionId: sc.sessionId ?? ids.targetSessionId ?? flight.sessionId ?? currentData.sessionId ?? null,
     host: host ?? currentData.host ?? null,
-    harness: sc.harness ?? flight.metadata?.harness ?? currentData.harness ?? null,
+    harness: sc.harness ?? flight.metadata?.dispatchAck?.harness ?? flight.metadata?.harness ?? currentData.harness ?? null,
     state,
     phase,
     terminal: typeof sc.terminal === "boolean" ? sc.terminal : isTerminal(state, phase),
@@ -262,7 +264,7 @@ function extractFromToolResult(raw: unknown): FlightTailPayload {
     completedAt: sc.completedAt ?? flight.completedAt ?? currentData.completedAt ?? null,
     followUrl: sc.followUrl ?? links.follow ?? links.work ?? currentData.followUrl ?? null,
     workUrl: links.work ?? sc.workUrl ?? currentData.workUrl ?? null,
-    prompt: pickPrompt(sc.prompt, sc.invocation?.task, flight.task, currentData.prompt),
+    prompt: firstText(sc.prompt, sc.invocation?.task, flight.task, currentData.prompt),
     hostIsLocal: typeof sc.hostIsLocal === "boolean" ? sc.hostIsLocal : currentData.hostIsLocal ?? null,
     hostName: sc.hostName ?? currentData.hostName ?? host ?? null,
     files: Array.isArray(sc.files) ? sc.files : currentData.files ?? [],
@@ -273,7 +275,7 @@ function extractFromToolResult(raw: unknown): FlightTailPayload {
   };
 }
 
-function pickPrompt(...candidates: unknown[]): string | null {
+function firstText(...candidates: unknown[]): string | null {
   for (const c of candidates) {
     if (typeof c === "string" && c.trim()) return c.trim();
   }
@@ -300,11 +302,11 @@ type HeadIdentity = {
 function headIdentity(agent: string): HeadIdentity {
   const split = splitAgentLabel(agent);
   const agentFull = currentData.targetAgentId ?? agent;
-  const agentText = /^session-/i.test(split.name)
-    ? `session ${shortIdTail(split.name)}`
-    : split.name.length > 28
-      ? `${split.name.slice(0, 26)}…`
-      : split.name;
+  // Keep the opaque id as the copy target. Never use the collapsed prompt as a label.
+  const generated = /^session-/i.test(split.name);
+  const agentText = generated || split.name === "scout agent"
+    ? currentData.title || currentData.targetDisplayName || (generated ? `session ${shortIdTail(split.name)}` : split.name)
+    : split.name;
   const suffixHost = split.host.replace(/^\./, "");
   const hostFull = currentData.hostName ?? currentData.host ?? suffixHost;
   if (currentData.hostIsLocal) {
@@ -411,8 +413,7 @@ function renderIdsRow(): string {
   const flightId = currentFlightId ?? currentData.flightId ?? "";
   if (flightId) chips.push(copyChipHtml({ label: "flight", value: shortIdTail(flightId), full: flightId }));
   const sessionId = currentData.sessionId ?? "";
-  const agentName = splitAgentLabel(currentData.targetAgentId ?? "").name;
-  const sessionDupesAgent = /^session-/i.test(agentName) && shortIdTail(agentName) === shortIdTail(sessionId);
+  const sessionDupesAgent = headIdentity(currentData.targetAgentId ?? "").agentText === `session ${shortIdTail(sessionId)}`;
   if (sessionId && !sessionDupesAgent) {
     chips.push(copyChipHtml({ label: "session", value: shortIdTail(sessionId), full: sessionId }));
   }
@@ -816,6 +817,8 @@ function stateSignature(): string {
     phase,
     currentData.state ?? "",
     currentData.targetAgentId ?? "",
+    currentData.title ?? "",
+    currentData.targetDisplayName ?? "",
     currentData.harness ?? "",
     Boolean(currentData.canCancel),
     currentData.summary ?? "",
@@ -1072,7 +1075,10 @@ function updateHeadInPlace(
     if (mark.getAttribute("class") !== nextCls) mark.setAttribute("class", nextCls);
   }
   const agentEl = headEl.querySelector<HTMLElement>("[data-head-agent]");
-  if (agentEl) patchCopyChip(agentEl, ident.agentText, ident.agentFull, `${ident.agentFull} · click to copy`);
+  if (agentEl) {
+    patchCopyChip(agentEl, ident.agentText, ident.agentFull, `${ident.agentText} · copy ${ident.agentFull}`);
+    agentEl.setAttribute("aria-label", `${ident.agentText} · copy ${ident.agentFull}`);
+  }
 
   const hostEl = headEl.querySelector<HTMLElement>("[data-head-host]");
   if (hostEl) {
@@ -1762,7 +1768,7 @@ app.ontoolinput = ({ arguments: args }) => {
   currentData = {
     ...currentData,
     targetAgentId: a.to ?? a.profile ?? a.harness ?? currentData.targetAgentId ?? "scout agent",
-    prompt: pickPrompt(a.body, currentData.prompt),
+    prompt: firstText(a.body, currentData.prompt),
     state: currentData.state ?? "waking",
     phase: currentData.phase ?? "waking",
     startedAt: currentData.startedAt ?? Date.now(),

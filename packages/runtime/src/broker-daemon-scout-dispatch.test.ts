@@ -1,4 +1,4 @@
-import { decodeJournalLine } from "./broker-journal-framing.js";
+import { readBrokerRows } from "./test-helpers/read-broker-rows.js";
 import { describe, expect, test } from "bun:test";
 import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -83,17 +83,10 @@ describe("broker daemon Scout dispatch", () => {
       "scoutie.mini.main",
     ]);
 
-    const journal = readFileSync(join(harness.controlHome, "broker-journal.jsonl"), "utf8")
-      .trim()
-      .split("\n")
-      .filter(Boolean)
-      .flatMap(decodeJournalLine).map((entry) => entry as {
-        kind: string;
-        dispatch?: { id: string; kind: string; askedLabel: string };
-        message?: { actorId: string; class: string; metadata?: { scoutDispatch?: { id: string } } };
-      });
-
-    const dispatchEntries = journal.filter((entry) => entry.kind === "scout.dispatch.record");
+    const dispatchEntries = readBrokerRows(harness.controlHome, "control-plane", "SELECT payload_json FROM scout_dispatches")
+      .map(row => ({ dispatch: JSON.parse(row.payload_json) }));
+    const journal = readBrokerRows(harness.controlHome, "spine", "SELECT data_json FROM message")
+      .map(row => ({ kind: "message.record", message: JSON.parse(row.data_json) }));
     expect(dispatchEntries).toHaveLength(1);
     expect(dispatchEntries[0].dispatch?.kind).toBe("ambiguous");
     expect(dispatchEntries[0].dispatch?.askedLabel).toBe("@scoutie");
@@ -129,16 +122,10 @@ describe("broker daemon Scout dispatch", () => {
     expect(response.accepted).toBe(true);
     expect(response.dispatch?.kind).toBe("unknown");
 
-    const journal = readFileSync(join(harness.controlHome, "broker-journal.jsonl"), "utf8")
-      .trim()
-      .split("\n")
-      .filter(Boolean)
-      .flatMap(decodeJournalLine).map((entry) => entry as {
-        kind: string;
-        message?: { actorId: string };
-      });
-
-    const dispatchEntries = journal.filter((entry) => entry.kind === "scout.dispatch.record");
+    const dispatchEntries = readBrokerRows(harness.controlHome, "control-plane", "SELECT payload_json FROM scout_dispatches")
+      .map(row => ({ dispatch: JSON.parse(row.payload_json) }));
+    const journal = readBrokerRows(harness.controlHome, "spine", "SELECT data_json FROM message")
+      .map(row => ({ kind: "message.record", message: JSON.parse(row.data_json) }));
     expect(dispatchEntries).toHaveLength(1);
 
     const scoutMessages = journal.filter(

@@ -19,6 +19,8 @@ export type SpineHttpDeps = {
   heartbeatMs?: number;
   maxPendingFrames?: number;
   maxCommandBytes?: number;
+  /** Optional broker compatibility handler. Return undefined for native Spine commands. */
+  brokerCommand?: (payload: unknown) => Promise<unknown> | undefined;
   drainTimeoutMs?: number;
   onStreamShed?: (reason: string) => void;
 };
@@ -205,6 +207,8 @@ export function createSpineHttpHandler(deps: SpineHttpDeps): (request: Request) 
         } catch {
           throw new SpineError(400, "invalid_command", "Request body must be valid JSON.");
         }
+        const brokerResult = deps.brokerCommand?.(payload);
+        if (brokerResult) return jsonResponse(200, await brokerResult, deps.reader.head());
         const result = deps.writer.commit(normalizeIncomingCommand(payload));
         const head = deps.reader.head();
         return jsonResponse(result.replayed ? 200 : 201, result, head);

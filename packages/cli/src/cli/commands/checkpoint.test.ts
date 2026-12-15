@@ -278,7 +278,7 @@ describe("scout checkpoint CLI", () => {
     });
 
     try {
-      process.env.OPENSCOUT_BROKER_URL = "https://192.0.2.10:43110";
+      process.env.OPENSCOUT_BROKER_URL = "http://127.0.0.1:43110";
       process.env.OPENSCOUT_BROKER_SOCKET_PATH = sockPath;
 
       const out: string[] = [];

@@ -18,8 +18,8 @@ import {
 } from "@openscout/protocol";
 
 import { BrokerDurableActionHttpService } from "./broker-durable-action-http-service.js";
-import { BrokerDurableStore } from "./broker-durable-store.js";
-import { FileBackedBrokerJournal } from "./broker-journal.js";
+import { TestWriter } from "./test-helpers/spine-fixture.js";
+import { SpineFixture } from "./test-helpers/spine-fixture.js";
 import { migrateControlPlaneDatabaseSchema } from "./control-plane-migrations.js";
 import { ManualReviewBoardService } from "./manual-review-board.js";
 import { ManualReviewBoardError, ManualReviewBoardRoutineStore, manualReviewBoardRoutineActionId } from "./manual-review-board-routines.js";
@@ -27,7 +27,6 @@ import { ManualReviewDispatchError, ManualReviewDispatchService, manualReviewAsk
 import { ManualReviewOccurrenceService, manualReviewOccurrenceId } from "./manual-review-occurrences.js";
 import { ManualReviewProjectError, canonicalManualReviewProject, readManualReviewProjectHead } from "./manual-review-project.js";
 import { openControlPlaneSqliteDatabase, type ControlPlaneSqliteTransactionalDatabase } from "./sqlite-adapter.js";
-import { RecoverableSQLiteProjection } from "./sqlite-projection.js";
 import { FakeVercelBoard } from "./test-support/fake-vercel-board.js";
 import { BrokerVercelBoardService } from "./vercel-board/service.js";
 
@@ -102,15 +101,9 @@ async function createWorld(channels = ["work", "ops"]): Promise<World> {
 
 /** The journal and writer as the broker wires them, in front of the real occurrence and dispatch services. */
 async function openRuntime(root: string, world: World) {
-  const journal = new FileBackedBrokerJournal(join(root, "broker-journal.jsonl"));
-  await journal.load();
-  const projection = new RecoverableSQLiteProjection(join(root, "control-plane.sqlite"), journal, {
-    conversationFeedPublishDelayMs: 0,
-    conversationThreadPublishDelayMs: 0,
-  });
-  await projection.warm();
-  await projection.flush();
-  const durable = new BrokerDurableStore({ journal, projection, threadEvents: { publish() {} } });
+  const journal = new SpineFixture(join(root, "broker-journal.jsonl"));
+
+  const durable = journal;
   const stores = {
     authorityCellId: NODE,
     runDurableWrite: durable.runWrite,
@@ -170,8 +163,6 @@ async function openRuntime(root: string, world: World) {
     occurrences,
     review,
     async close(): Promise<void> {
-      await durable.flushProjectedEntries();
-      projection.close();
       await journal.close();
     },
   };

@@ -23,8 +23,8 @@ import {
 import { BrokerDeliveryAcceptanceService } from "./broker-delivery-acceptance-service.js";
 import { deliveryRequestInvocationId, deliveryRequestMessageId, messageWithAcceptedFlight } from "./broker-delivery-receipt-recovery.js";
 import type { InvocationResolution } from "./broker-delivery-routing.js";
-import { BrokerDurableStore } from "./broker-durable-store.js";
-import { FileBackedBrokerJournal } from "./broker-journal.js";
+import { TestWriter } from "./test-helpers/spine-fixture.js";
+import { SpineFixture } from "./test-helpers/spine-fixture.js";
 import { BrokerRequestReceipts, type BrokerRequestReceiptOptions } from "./broker-request-receipts.js";
 import { BrokerCommandAdmission } from "./broker-storage-pressure.js";
 import {
@@ -36,7 +36,6 @@ import {
 } from "./manual-review-dispatch.js";
 import { ManualReviewOccurrenceService, manualReviewOccurrenceId } from "./manual-review-occurrences.js";
 import type { RuntimeSnapshot } from "./scout-dispatcher.js";
-import { RecoverableSQLiteProjection } from "./sqlite-projection.js";
 
 const NODE = "node-local";
 const HEAD = "1f2e3d4c5b6a79880123456789abcdef01234567";
@@ -122,15 +121,9 @@ type RuntimeOptions = {
  */
 async function openRuntime(root: string, world: AskWorld, options: RuntimeOptions = {}) {
   const now = options.now ?? (() => 1_000);
-  const journal = new FileBackedBrokerJournal(join(root, "broker-journal.jsonl"));
-  await journal.load();
-  const projection = new RecoverableSQLiteProjection(join(root, "control-plane.sqlite"), journal, {
-    conversationFeedPublishDelayMs: 0,
-    conversationThreadPublishDelayMs: 0,
-  });
-  await projection.warm();
-  await projection.flush();
-  const durable = new BrokerDurableStore({ journal, projection, threadEvents: { publish() {} } });
+  const journal = new SpineFixture(join(root, "broker-journal.jsonl"));
+
+  const durable = journal;
   const getDurableAction = (actionId: string) => journal.getDurableAction(actionId);
   const receipts = new BrokerRequestReceipts(join(root, "request-receipts"), options.receipts);
 
@@ -255,8 +248,6 @@ async function openRuntime(root: string, world: AskWorld, options: RuntimeOption
       readAskReceipt: (requesterId, requestId) => receipts.get(requesterId, requestId, "deliver"),
     }),
     async close(): Promise<void> {
-      await durable.flushProjectedEntries();
-      projection.close();
       await journal.close();
     },
   };
@@ -271,7 +262,7 @@ async function refusalOf(attempt: Promise<unknown>): Promise<ManualReviewDispatc
   return error as ManualReviewDispatchError;
 }
 
-async function journaledOccurrenceStates(journal: FileBackedBrokerJournal): Promise<string[]> {
+async function journaledOccurrenceStates(journal: SpineFixture): Promise<string[]> {
   const states: string[] = [];
   for (const entry of await journal.readEntries()) {
     if (entry.kind !== "durable.action.record") continue;

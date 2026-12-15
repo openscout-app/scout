@@ -67,6 +67,7 @@ export const SPINE_UPDATE_CONVERSATION_NEW_MSG_SQL =
 export const SPINE_UPDATE_CONVERSATION_PREVIEW_SQL =
   "UPDATE conversation SET preview_text = ?2, last_message_at = MAX(last_message_at, ?3), updated_at = ?4 WHERE id = ?1";
 export const SPINE_FLIGHT_GEN_SQL = "SELECT generation FROM flight WHERE id = ?1";
+export const SPINE_NEXT_FLIGHT_GEN_SQL = "SELECT generation + 1 AS next FROM flight WHERE invocation_id = ?1 ORDER BY generation DESC, id DESC LIMIT 1";
 export const SPINE_DELIVERY_CLAIM_LOOKUP_SQL =
   "SELECT status, lease_owner, lease_generation, lease_expires_at, data_json FROM delivery WHERE id = ?1";
 export const SPINE_DELIVERY_SETTLE_LOOKUP_SQL =
@@ -181,6 +182,7 @@ export function buildSpineWriterAuditQueries(): SpineAuditQueryEntry[] {
     { name: "writer.update_conv_new_msg", sql: SPINE_UPDATE_CONVERSATION_NEW_MSG_SQL, params: ["c1", 1, "m1", 100, "hi", 100] },
     { name: "writer.update_conv_preview", sql: SPINE_UPDATE_CONVERSATION_PREVIEW_SQL, params: ["c1", "hi", 100, 100] },
     { name: "writer.flight_gen", sql: SPINE_FLIGHT_GEN_SQL, params: ["flt_probe"] },
+    { name: "writer.next_flight_gen", sql: SPINE_NEXT_FLIGHT_GEN_SQL, params: ["inv_probe"] },
     { name: "writer.delivery_claim_lookup", sql: SPINE_DELIVERY_CLAIM_LOOKUP_SQL, params: ["del_probe"] },
     { name: "writer.delivery_settle_lookup", sql: SPINE_DELIVERY_SETTLE_LOOKUP_SQL, params: ["del_probe"] },
     { name: "writer.rev_member", sql: SPINE_REV_MEMBER_SQL, params: ["conv_probe", "actor_probe"] },
@@ -1207,7 +1209,11 @@ export class SpineWriter {
       case "flight.put": {
         const r = cmd.record;
         const existing = this.db.query<{ generation: number }>(SPINE_FLIGHT_GEN_SQL).get(r.id);
-        const generation = r.generation ?? existing?.generation ?? 1;
+        // Broker writes may omit a generation. Give a new sibling a stable position
+        // in the same transaction. Later updates to an older flight retain its rank.
+        const generation = r.generation ?? existing?.generation ?? (cmd.preserveCurrent ? 0 : (
+          this.db.query<{ next: number }>(SPINE_NEXT_FLIGHT_GEN_SQL).get(r.invocationId)?.next ?? 1
+        ));
         const persisted: SpineFlightRecord = { ...r, generation };
         this.upsert("flight", ["id"], {
           id: r.id, invocation_id: r.invocationId, generation, requester_id: r.requesterId,

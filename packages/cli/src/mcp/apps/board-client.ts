@@ -1,42 +1,16 @@
 import { App, applyDocumentTheme, applyHostStyleVariables } from "@modelcontextprotocol/ext-apps/app-with-deps";
 import { esc, harnessCoin, harnessKey, harnessName } from "./ui-kit";
 
-type BoardSummary = { id: string; name: string; isDefault?: boolean };
-type BoardColumn = { id: string; name: string; state?: string; purpose?: string | null };
-type BoardClaim = {
-  claimantId: string;
-  claimantName?: string | null;
-  claimantHarness?: string | null;
-  leaseExpiresAt: number;
-  status: "active" | "expired";
-};
-type BoardFlight = { id: string; state: string; harness?: string | null };
-type BoardCard = {
-  workId: string;
-  column: string;
-  title: string;
-  priority?: string | null;
-  ownerId?: string | null;
-  ownerName?: string | null;
-  ownerHarness?: string | null;
-  reviewPending?: boolean;
-  activeFlight?: BoardFlight | null;
-  claim?: BoardClaim | null;
-  source?: { adapterId: string } | null;
-  url?: string | null;
-};
-type BoardSnapshot = {
-  boards?: BoardSummary[];
-  board?: { id: string; name: string };
-  columns?: BoardColumn[];
-  cards?: BoardCard[];
-  page?: { totalCount?: number; columnCounts?: Record<string, number> };
-};
+import type { BoardRead, BoardFilter, BoardColumn, BoardSummary, BoardReadQuery, BoardCardClaim as BoardClaim } from "@openscout/protocol";
+
+type BoardCard = BoardRead["cards"][number] & { url?: string | null };
+type BoardSnapshot = BoardRead & { boards: BoardSummary[] };
+type View = "overview" | "all" | BoardFilter;
 
 const app = new App({ name: "Scout Board", version: "0.1.0" }, {});
 
 let snapshot: BoardSnapshot | null = null;
-let boardId: string | null = null;
+let view: View = "overview";
 let loading = false;
 let notice: string | null = null;
 
@@ -71,9 +45,6 @@ const glyph = (tone: Tone) => `<svg class="bd-glyph" viewBox="0 0 16 16" aria-hi
 const ICONS = {
   refresh: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13.2 8a5.2 5.2 0 1 1-1.6-3.75"/><path d="M13.4 2.6v3.2h-3.2"/></svg>`,
   board: `<svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><rect x="1.5" y="2" width="3.6" height="12" rx="1.3" fill="currentColor"/><rect x="6.2" y="2" width="3.6" height="8" rx="1.3" fill="currentColor" opacity=".6"/><rect x="10.9" y="2" width="3.6" height="5" rx="1.3" fill="currentColor" opacity=".35"/></svg>`,
-  warn: `<svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M8 1.8 14.6 13.4H1.4Z" fill="currentColor" opacity=".18" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/><path d="M8 6.2v3.2" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/><circle cx="8" cy="11.4" r=".9" fill="currentColor"/></svg>`,
-  high: `<svg viewBox="0 0 16 16" aria-hidden="true"><rect x="2" y="9" width="3" height="5" rx="1" fill="currentColor"/><rect x="6.5" y="5.5" width="3" height="8.5" rx="1" fill="currentColor"/><rect x="11" y="2" width="3" height="12" rx="1" fill="currentColor"/></svg>`,
-  urgent: `<svg viewBox="0 0 16 16" aria-hidden="true"><rect x="1.5" y="1.5" width="13" height="13" rx="3.5" fill="currentColor"/><path d="M8 4.6v4.2" stroke="var(--bd-card)" stroke-width="1.9" stroke-linecap="round"/><circle cx="8" cy="11.3" r="1.1" fill="var(--bd-card)"/></svg>`,
   clock: `<svg class="bd-ring" viewBox="0 0 12 12" aria-hidden="true"><circle cx="6" cy="6" r="4.6" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M6 3.6V6l1.6 1.1" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>`,
 };
 
@@ -100,12 +71,8 @@ function agentLabel(name: string | null | undefined, id: string, harness: string
   if (name && name !== id) return { name, detail: null };
   return { name: parts[0] ?? id, detail };
 }
-function displayName(name: string | null | undefined, id: string, harness: string | null): string {
-  return agentLabel(name, id, harness).name;
-}
-
 function harnessMark(harness: string | null, label: string, live: boolean): string {
-  return harnessCoin(harness, { shape: "plate", size: "lg", live, label });
+  return harnessCoin(harness, { shape: "plate", size: "sm", live, label });
 }
 
 function leaseLeft(expiresAt: number, now: number): string {
@@ -130,7 +97,7 @@ function renderAgent(card: BoardCard, now: number): string {
   const flight = card.activeFlight && LIVE_FLIGHT_STATES.has(card.activeFlight.state) ? card.activeFlight : null;
   const holding = card.claim && !claimLapsed(card.claim, now) ? card.claim : null;
   const id = holding?.claimantId ?? card.ownerId ?? null;
-  if (!id) return `<span class="bd-unowned">Unclaimed</span>`;
+  if (!id) return `<span class="bd-unowned">No owner</span>`;
   const harness = holding
     ? harnessFor(holding.claimantHarness ?? flight?.harness, id)
     : harnessFor(card.ownerHarness ?? flight?.harness, id);
@@ -138,61 +105,33 @@ function renderAgent(card: BoardCard, now: number): string {
   const harnessLabel = harness ? harnessName(harness) : detail;
   const sub = flight
     ? `<span class="bd-agent-sub bd-agent-sub-live">${esc(flight.state === "running" ? "Working" : flight.state[0]!.toUpperCase() + flight.state.slice(1))}${harnessLabel ? ` · ${esc(harnessLabel)}` : ""}</span>`
-    : harnessLabel ? `<span class="bd-agent-sub">${esc(harnessLabel)}</span>` : "";
+    : "";
   return `
     <span class="bd-agent" title="${esc(id)}">
       ${harnessMark(harness, name, Boolean(flight))}
-      <span class="bd-agent-text"><span class="bd-agent-name">${esc(name)}</span>${sub}</span>
+      <span class="bd-agent-text"><span class="bd-agent-name">${holding ? "Held by" : "Owner"} ${esc(name)}${!holding && detail ? " · " + esc(detail) : ""}</span>${sub}</span>
     </span>`;
 }
 
-function renderLease(card: BoardCard, now: number): string {
-  const claim = card.claim;
-  if (!claim) return "";
-  if (claimLapsed(claim, now)) {
-    const harness = harnessFor(claim.claimantHarness, claim.claimantId);
-    const holder = displayName(claim.claimantName, claim.claimantId, harness);
-    return `
-      <div class="bd-lapsed" role="status">
-        ${ICONS.warn}
-        <div><div class="bd-lapsed-title">Lease ran out</div><div class="bd-lapsed-detail">${esc(holder)} stopped renewing. Anyone can claim it.</div></div>
-      </div>`;
-  }
-  return "";
-}
-
-/** How long the holder's lease has left: quiet metadata, since the agent row already says who is on it. */
-function renderLeaseTime(card: BoardCard, now: number): string {
-  const claim = card.claim;
-  if (!claim || claimLapsed(claim, now)) return "";
-  const left = leaseLeft(claim.leaseExpiresAt, now);
-  return `<span class="bd-lease-time" title="Claim lease: ${esc(left)} left">${ICONS.clock}${esc(left)}</span>`;
-}
-
 function renderCard(card: BoardCard, canOpenLinks: boolean, now: number): string {
-  const priority = (card.priority ?? "").toLowerCase();
-  const claimState = card.claim && claimLapsed(card.claim, now) ? " bd-card-lapsed" : "";
   const title = card.url && canOpenLinks
     ? `<button class="bd-title bd-title-link" data-open-url="${esc(card.url)}" type="button">${esc(card.title)}</button>`
     : `<div class="bd-title">${esc(card.title)}</div>`;
-  const prio = priority === "urgent" || priority === "high"
-    ? `<span class="bd-prio bd-prio-${priority}">${ICONS[priority]}${priority === "urgent" ? "Urgent" : "High"}</span>`
-    : "";
-  return `
-    <article class="bd-card${claimState}">
-      <div class="bd-card-top">
-        <span class="bd-ref" title="${esc(card.workId)}">${esc(shortRef(card.workId))}</span>
-        ${prio}
-        ${card.reviewPending ? `<span class="bd-review">Review pending</span>` : ""}
-      </div>
+  const needs = card.swarm?.unmetNeeds.map(id =>
+    card.swarm?.upstreamContext.find(dep => dep.workId === id)?.title ?? id);
+  const reason = needs?.length ? "Needs " + needs.join(", ") : card.waitingOn;
+  const lease = card.claim && !claimLapsed(card.claim, now)
+    ? `<span class="bd-lease-time">${ICONS.clock}Claimed · ${leaseLeft(card.claim.leaseExpiresAt, now)}</span>`
+    : `<span class="status">${card.claim ? "Lease expired" : card.filters?.includes("ready") ? "Available" : "Unclaimed"}</span>`;
+  return `<article class="bd-card">
+    <div class="bd-card-top">
       ${title}
-      ${renderLease(card, now)}
-      <div class="bd-card-foot">
-        ${renderAgent(card, now)}
-        ${renderLeaseTime(card, now)}
-        ${card.source ? `<span class="bd-src">${esc(card.source.adapterId)}</span>` : ""}
-      </div>
-    </article>`;
+      <span class="bd-ref" title="${esc(card.workId)}">#${esc(shortRef(card.workId))}</span>
+    </div>
+    ${reason ? `<div class="reason">${esc(reason)}</div>` : ""}
+    ${card.reviewPending ? '<span class="bd-review">Review pending</span>' : ""}
+    <div class="bd-card-foot">${renderAgent(card, now)}${lease}</div>
+  </article>`;
 }
 
 function renderLane(column: BoardColumn, cards: BoardCard[], total: number, canOpenLinks: boolean, now: number): string {
@@ -211,155 +150,171 @@ function renderLane(column: BoardColumn, cards: BoardCard[], total: number, canO
     </section>`;
 }
 
-function renderSwitcher(boards: BoardSummary[], current: string | null): string {
-  if (boards.length < 2) return "";
-  return `<div class="bd-seg" role="tablist" aria-label="Boards">${boards
-    .map(b => `<button class="bd-seg-btn" data-board-id="${esc(b.id)}" role="tab" aria-selected="${b.id === current}" type="button">${esc(b.name)}</button>`)
-    .join("")}</div>`;
+function renderSwitcher(boards: BoardSummary[], current?: string): string {
+  if (boards.length < 2) return `<h1 class="bd-name">${esc(snapshot?.board.name ?? "Board")}</h1>`;
+  return `<select id="boards" class="bd-name" aria-label="Board">${boards.map(b =>
+    `<option value="${esc(b.id)}" ${b.id === current ? "selected" : ""}>${esc(b.name)}</option>`
+  ).join("")}</select>`;
 }
 
-function renderSummary(lanes: Array<{ column: BoardColumn; total: number }>, total: number, held: number, lapsed: number): string {
-  const filled = lanes.filter(lane => lane.total > 0);
-  const bar = filled.length
-    ? filled.map(lane => `<span class="bd-dist-seg" data-tone="${toneOf(lane.column)}" style="flex:${lane.total}" title="${esc(lane.column.name)}: ${lane.total}"></span>`).join("")
-    : `<span class="bd-dist-empty"></span>`;
-  return `
-    <div class="bd-summary">
-      <div class="bd-dist" role="img" aria-label="${filled.map(l => `${l.column.name} ${l.total}`).join(", ") || "No cards"}">${bar}</div>
-      <div class="bd-metrics">
-        <span class="bd-metric"><b>${total}</b>${total === 1 ? "card" : "cards"}</span>
-        ${held ? `<span class="bd-metric bd-metric-live"><span class="bd-pulse" aria-hidden="true"></span><b>${held}</b>claimed</span>` : ""}
-        ${lapsed ? `<span class="bd-metric bd-metric-err">${ICONS.warn}<b>${lapsed}</b>lapsed</span>` : ""}
-      </div>
-    </div>`;
+const labels = { overview: "Overview", blocked: "Blocked", ready: "Ready", claimed: "Claimed", all: "All" };
+const queues = ["blocked", "ready", "claimed"] as const;
+const empty = {
+  blocked: "No tasks are blocked.",
+  ready: "Nothing ready to pick up.",
+  claimed: "No active leases.",
+};
+
+function renderQueue(filter: BoardFilter, read: BoardSnapshot, links: boolean, now: number) {
+  const matches = read.cards.filter(c => c.filters?.includes(filter));
+  const total = read.filterCounts![filter];
+  const shown = view === "overview" ? matches.slice(0, 3) : matches;
+  const tone = { blocked: "waiting", ready: "ready", claimed: "doing" } as const;
+  return `<section class="bd-lane" data-tone="${tone[filter]}" aria-label="${labels[filter]}">
+    <header class="bd-lane-head">${glyph(tone[filter])}
+      <span class="bd-lane-name">${labels[filter]}</span>
+      <span class="bd-lane-count">${total}</span>
+    </header>
+    ${shown.map(card => renderCard(card, links, now)).join("")}
+    ${!total ? `<div class="quiet">${empty[filter]}</div>` : ""}
+    ${view === "overview" && total > shown.length
+      ? `<button class="more" data-view="${filter}">See all ${total} ${labels[filter].toLowerCase()}</button>` : ""}
+  </section>`;
 }
 
 function render() {
   const root = document.getElementById("app");
   if (!root) return;
-  const canOpenLinks = Boolean(app.getHostCapabilities()?.openLinks);
+  const links = Boolean(app.getHostCapabilities()?.openLinks);
   const now = Date.now();
-  const boards = snapshot?.boards ?? [];
-  const columns = snapshot?.columns ?? [];
-  const cards = snapshot?.cards ?? [];
-  const counts = snapshot?.page?.columnCounts ?? {};
-  const current = boardId ?? snapshot?.board?.id ?? null;
-  const total = snapshot?.page?.totalCount ?? cards.length;
-  const held = cards.filter(card => card.claim && !claimLapsed(card.claim, now)).length;
-  const lapsed = cards.filter(card => card.claim && claimLapsed(card.claim, now)).length;
-  const lanes = columns.map(column => {
-    const inColumn = cards.filter(card => card.column === column.id);
-    return { column, cards: inColumn, total: counts[column.id] ?? inColumn.length };
-  });
-  const busy = lanes.filter(lane => lane.total > 0);
-  const idle = lanes.filter(lane => lane.total === 0);
-
-  let body: string;
-  if (!snapshot) {
-    body = loading
-      ? `<div class="bd-lanes">${[0, 1, 2].map(() => `<div class="bd-lane" data-tone="backlog"><div class="bd-lane-cards" style="padding-top:38px"><div class="bd-skeleton"></div><div class="bd-skeleton"></div></div></div>`).join("")}</div>`
-      : `<div class="bd-empty">No board yet.</div>`;
-  } else if (!columns.length) {
-    body = `<div class="bd-empty">This board has no columns.</div>`;
-  } else if (!busy.length) {
-    body = `<div class="bd-empty">Nothing on this board yet.</div>`;
+  const read = snapshot;
+  const counts = read?.filterCounts;
+  let body = "";
+  if (!read) {
+    if (loading) body = '<div class="bd-skeleton"></div>';
+  } else if (view === "all" || !counts) {
+    const lanes = read.columns.map(column => {
+      const cards = read.cards.filter(card => card.column === column.id);
+      return cards.length ? renderLane(column, cards, read.page?.columnCounts[column.id] ?? cards.length, links, now) : "";
+    }).join("");
+    body = lanes ? `<div class="bd-lanes">${lanes}</div>` : '<div class="bd-empty">No tasks in this view.</div>';
+  } else if (view === "overview" && !read.cards.length && !queues.some(key => counts[key])) {
+    body = '<div class="bd-empty">No tasks yet. Ask Codex to plan work on this board.</div>';
   } else {
-    body = `<div class="bd-lanes">${busy.map(lane => renderLane(lane.column, lane.cards, lane.total, canOpenLinks, now)).join("")}</div>`;
+    const visible = view === "overview" ? queues : [view];
+    body = `<div class="queues ${view}">${visible.map(key => renderQueue(key, read, links, now)).join("")}</div>`;
+    if (view === "overview" && !queues.some(key => counts[key])) {
+      body += '<button class="more" data-view="all">View all tasks by station</button>';
+    }
   }
-  const tray = snapshot && busy.length && idle.length
-    ? `<div class="bd-tray"><span class="bd-tray-label">Empty</span>${idle
-        .map(lane => `<span class="bd-tray-item" data-tone="${toneOf(lane.column)}">${glyph(toneOf(lane.column))}${esc(lane.column.name)}</span>`)
-        .join("")}</div>`
-    : "";
-
-  root.innerHTML = `
-    <div class="bd">
-      <header class="bd-head">
-        <div class="bd-titles">
-          <div class="bd-eyebrow">${ICONS.board}Scout board</div>
-          <h1 class="bd-name">${esc(snapshot?.board?.name ?? "Board")}</h1>
-        </div>
-        <div class="bd-tools">
-          ${renderSwitcher(boards, current)}
-          <button class="bd-icon-btn" id="btn-refresh" type="button" aria-label="Refresh" aria-busy="${loading}">${ICONS.refresh}</button>
-        </div>
-      </header>
-      ${snapshot ? renderSummary(lanes, total, held, lapsed) : `<div class="bd-summary"><div class="bd-dist"><span class="bd-dist-empty"></span></div></div>`}
-      ${notice ? `<div class="bd-notice" role="status">${esc(notice)}</div>` : ""}
-      ${body}
-      ${tray}
-    </div>`;
-
-  root.querySelector("#btn-refresh")?.addEventListener("click", () => void refresh());
-  root.querySelectorAll<HTMLElement>("[data-board-id]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const next = btn.dataset.boardId;
-      if (!next || next === current) return;
-      boardId = next;
-      void refresh();
-    });
+  const filters = ["overview", ...queues, "all"] as const;
+  root.innerHTML = `<div class="bd" aria-busy="${loading}">
+    <header class="bd-head">
+      <div class="bd-titles"><div class="bd-eyebrow">${ICONS.board}Scout board</div>
+        ${renderSwitcher(read?.boards ?? [], read?.board.id)}
+      </div>
+      <button class="bd-icon-btn" id="btn-refresh" aria-label="Refresh" aria-busy="${loading}">${ICONS.refresh}</button>
+    </header>
+    ${counts ? `<nav aria-label="Task filters">${filters.map(key =>
+      `<button class="bd-seg-btn" data-view="${key}" aria-pressed="${view === key}">${labels[key]}${key === "all" || key === "overview" ? "" : ` <span>${counts[key]}</span>`}</button>`
+    ).join("")}</nav>` : ""}
+    ${notice ? `<div class="bd-notice" role="status">${esc(notice)}</div>` : ""}
+    ${body}
+    ${read && view !== "overview" ? read.columns.filter(c => read.page?.nextByColumn[c.id])
+      .map(c => `<button class="more" data-more="${esc(c.id)}">Load more · ${esc(c.name)}</button>`).join("") : ""}
+  </div>`;
+  root.querySelectorAll<HTMLButtonElement | HTMLSelectElement>("button, select").forEach(control => {
+    control.disabled = loading;
   });
-  root.querySelectorAll<HTMLElement>("[data-open-url]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const url = btn.dataset.openUrl;
-      if (url) void app.openLink({ url }).catch(() => {});
-    });
+  root.querySelector("#btn-refresh")?.addEventListener("click", () => void refresh());
+  root.querySelector("#boards")?.addEventListener("change", event => {
+    void refresh(view, (event.target as HTMLSelectElement).value);
+  });
+  root.querySelectorAll<HTMLElement>("[data-view]").forEach(btn => {
+    btn.onclick = () => void refresh(btn.dataset.view as View);
+  });
+  root.querySelectorAll<HTMLElement>("[data-more]").forEach(btn => {
+    btn.onclick = () => void refresh(view, read?.board.id, btn.dataset.more);
+  });
+  root.querySelectorAll<HTMLElement>("[data-open-url]").forEach(btn => {
+    btn.onclick = () => void app.openLink({ url: btn.dataset.openUrl! }).catch(() => {});
   });
 }
 
-/** Leases tick down while the page is open; redraw unless a control has focus. */
-setInterval(() => {
-  if (!snapshot?.cards?.some(card => card.claim?.status === "active")) return;
-  const root = document.getElementById("app");
-  const active = document.activeElement;
-  if (root && active && active !== document.body && root.contains(active)) return;
-  render();
-}, 30_000);
+function parseRead(result: any): BoardSnapshot {
+  let read = result.structuredContent;
+  if (!read) {
+    const json = result.content?.find((c: any) => c.type === "text" && c.text.trim().startsWith("{"));
+    if (json) read = JSON.parse(json.text);
+  }
+  if (result.isError || !read?.board || !Array.isArray(read.cards)) throw new Error("Missing board");
+  return read;
+}
 
-async function refresh() {
+let request = 0;
+let expanded = false;
+let input: BoardReadQuery & { boardId?: string } = {};
+
+async function refresh(next = view, boardId = snapshot?.board.id, more?: string, automatic = false) {
   if (loading) return;
+  const token = ++request;
+  const filter = next === "all" || next === "overview" ? undefined : next;
+  const query = { boardId, filter, perColumn: 8, closedSince: input.closedSince };
   loading = true;
-  notice = null;
-  render();
+  if (!automatic) render();
   try {
     const result = await app.callServerTool({
       name: "scout_board_snapshot",
-      arguments: boardId ? { boardId } : {},
+      arguments: more ? { ...query, column: more, cursor: snapshot?.page?.nextByColumn[more] } : query,
     });
-    if (result.isError) {
-      notice = "Scout could not read the board. Try again.";
-    } else {
-      hydrate(result);
+    if (token !== request) return;
+    const read = parseRead(result);
+    if (more && snapshot?.page && read.page) {
+      const prior = new Set(snapshot.cards.map(c => c.workId));
+      read.cards = [...snapshot.cards, ...read.cards.filter(c => !prior.has(c.workId))];
+      const cursors = { ...snapshot.page.nextByColumn };
+      delete cursors[more];
+      read.page.nextByColumn = { ...cursors, ...read.page.nextByColumn };
     }
+    expanded = Boolean(more);
+    snapshot = read;
+    view = next;
+    notice = null;
   } catch {
-    notice = "Scout could not read the board. Try again.";
+    notice = "Could not refresh the board. Try again.";
   } finally {
-    loading = false;
-    render();
-  }
-}
-
-function hydrate(result: any) {
-  let sc = result?.structuredContent;
-  if (!sc && Array.isArray(result?.content)) {
-    const first = result.content.find((c: any) => c?.type === "text")?.text;
-    if (typeof first === "string" && first.trim().startsWith("{")) {
-      try { sc = JSON.parse(first); } catch {}
+    if (token === request) {
+      loading = false;
+      render();
     }
   }
-  if (!sc || typeof sc !== "object" || !Array.isArray(sc.columns)) return;
-  snapshot = sc as BoardSnapshot;
-  boardId = snapshot.board?.id ?? boardId;
-  render();
 }
 
-app.ontoolinput = () => {
+setInterval(() => {
+  if (!snapshot || document.hidden || loading || document.getElementById("app")?.contains(document.activeElement)) return;
+  if (!expanded) void refresh(view, snapshot.board.id, undefined, true);
+  else render();
+}, 30_000);
+
+app.ontoolinput = ({ arguments: args }) => {
+  request++;
+  input = args ?? {};
   loading = true;
   render();
 };
-app.ontoolresult = (result) => {
+app.ontoolresult = result => {
+  request++;
   loading = false;
-  hydrate(result);
+  try {
+    snapshot = parseRead(result);
+    expanded = Boolean(input.cursor || input.column || input.limit);
+    view = snapshot.filter ?? (expanded || !snapshot.filterCounts ? "all" : "overview");
+    notice = null;
+  } catch {
+    snapshot = null;
+    notice = result.isError ? result.content?.find(c => c.type === "text")?.text?.slice(0, 240) ?? "Could not read the board." : "Could not read the board. Try again.";
+  }
+  render();
 };
 app.onhostcontextchanged = (ctx) => {
   if (ctx.theme) applyDocumentTheme(ctx.theme);

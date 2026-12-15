@@ -609,7 +609,7 @@ describe("installScoutMcpForHosts for Claude Desktop, T3 Code, Cursor, OpenCode,
     expect(readFileSync(hermesPath, "utf8")).toContain('command: "/other/scout"');
   });
 
-  test("defaults fresh codex and claude installs to lean while preserving legacy shared opt-in profiles", async () => {
+  test("adds native tasks to fresh Codex stdio installs only while preserving legacy shared opt-in profiles", async () => {
     const calls: Call[] = [];
     const outcomes = installScoutMcpForHosts({
       env: {},
@@ -623,7 +623,7 @@ describe("installScoutMcpForHosts for Claude Desktop, T3 Code, Cursor, OpenCode,
     expect(outcomes.map((o) => o.status)).toEqual(["installed", "installed"]);
     expect(calls).toContainEqual({
       command: "/tmp/codex",
-      args: ["mcp", "add", "scout", "--env", "OPENSCOUT_MCP_PROFILE=lean", "--", "/tmp/scout", "mcp"],
+      args: ["mcp", "add", "scout", "--env", "OPENSCOUT_MCP_PROFILE=codex", "--", "/tmp/scout", "mcp"],
     });
     expect(calls).toContainEqual({
       command: "/tmp/claude",

@@ -53,6 +53,7 @@ export type BrokerMessageMesh = {
 };
 
 export type BrokerMessageServiceDeps = {
+  durableReplies?: (conversationId: string, requestId: string) => Iterable<MessageRecord>;
   nodeId: string;
   systemActorId: string;
   runtime: BrokerMessageRuntime;
@@ -249,7 +250,12 @@ export class BrokerMessageService {
         && message.class === "agent"
         && message.createdAt >= since, {selection:{conversationIds:[invocation.conversationId],actorId:agentId,replyToMessageId:invocation.messageId,since,newestFirst:true}});
 
-    return replies[0] ?? null;
+    if (replies[0]) return replies[0];
+    for (const message of this.deps.durableReplies?.(invocation.conversationId, invocation.messageId) ?? []) {
+      if (message.actorId === agentId && message.class === "agent" && message.createdAt >= since
+        && this.authorizedFinalReply(invocation, message)) return message;
+    }
+    return null;
   };
 
   readonly completeInvocationForBrokerReply = async (

@@ -1,5 +1,5 @@
 import { fileURLToPath } from "node:url";
-import { resolve } from "node:path";
+import { basename, resolve } from "node:path";
 import { createHarnessAdapterRegistry } from "./registry.js";
 import { formatReplayScorecard, replaySessionDirectory, runAdapterDoctor } from "./doctor.js";
 
@@ -168,7 +168,12 @@ export async function runReplayCli(argv: readonly string[]): Promise<{ exitCode:
   return { exitCode: hasRefFailure ? 1 : 0, output };
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+// A single-file bundle gives every imported module the entry point URL.
+if (
+  process.argv[1]
+  && /^replay-cli\.(ts|mts|js|mjs|cjs)$/u.test(basename(fileURLToPath(import.meta.url)))
+  && resolve(process.argv[1]) === fileURLToPath(import.meta.url)
+) {
   runReplayCli(process.argv.slice(2))
     .then(({ exitCode, output }) => {
       if (output) console.log(output);

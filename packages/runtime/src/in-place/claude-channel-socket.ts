@@ -77,8 +77,11 @@ export function claudeChannelSocketDirectory(env: NodeJS.ProcessEnv = process.en
  */
 export function claudeChannelSocketPath(sessionId: string, env: NodeJS.ProcessEnv = process.env): string | null {
   if (!isClaudeChannelSessionId(sessionId)) return null;
-  const name = createHash("sha256").update(sessionId).digest("hex").slice(0, 16);
-  return join(claudeChannelSocketDirectory(env), `${name}.sock`);
+  const directory = claudeChannelSocketDirectory(env);
+  const digest = createHash("sha256").update(sessionId).digest().subarray(0, 8);
+  const path = join(directory, `${digest.toString("hex")}.sock`);
+  // Preserve existing paths where possible. Base64url retains all 64 bits.
+  return socketPathFits(path) ? path : join(directory, `${digest.toString("base64url")}.sock`);
 }
 
 function socketPathFits(path: string): boolean {

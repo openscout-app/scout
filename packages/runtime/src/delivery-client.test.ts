@@ -198,8 +198,11 @@ test("exported ordinary ask delegates retained keys while preserving unkeyed com
       const path = new URL(request.url).pathname;
       if (path === "/health") return Response.json({ ok: true });
       if (path === "/v1/node") return Response.json({ id: "node-1" });
-      if (path === "/v1/snapshot") return Response.json({ actors: { operator: { id: "operator", kind: "person" } },
-        agents: { kepler: { id: "kepler", kind: "agent", handle: "kepler", state: "idle" } }, endpoints: {}, conversations: {}, messages: {} });
+      if (path === "/v1/actor") return Response.json({ items: [
+        { id: "operator", kind: "person" }, { id: "kepler", kind: "agent", handle: "kepler", state: "idle" },
+      ], hasMore: false });
+      if (path === "/v1/endpoint" || path === "/v1/conversation") return Response.json({ items: [], hasMore: false });
+      if (path === "/v1/messages") return Response.json([]);
       if (path !== "/v1/deliver") throw new Error(`unexpected write: ${path}`);
       posts.push(await request.json() as ScoutDeliverRequest);
       return Response.json({ kind: "delivery", accepted: true, conversation: { id: "dm" }, message: { id: "m" }, receipt: {} });

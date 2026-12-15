@@ -1,4 +1,4 @@
-import { describe, expect, mock, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test";
 
 // This router fixture projects its supplied sessions, not the operator's live
 // native attention or installed-broker inbox.
@@ -310,6 +310,11 @@ describe("bridgeRouter terminal permission compatibility", () => {
 });
 
 describe("bridgeRouter runtime permission decisions", () => {
+  // Permission decisions also use the direct open-records endpoint.
+  const originalFetch = globalThis.fetch;
+  beforeEach(() => { globalThis.fetch = (async () => { throw new Error("runtime offline"); }) as unknown as typeof fetch; });
+  afterEach(() => { globalThis.fetch = originalFetch; });
+
   test("returns unreachable as a value when the runtime cannot be read", async () => {
     const caller = createCaller(createBridgeStub().bridge);
 

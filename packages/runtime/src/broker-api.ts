@@ -789,7 +789,7 @@ export function formatScoutBrokerUnreachableMessage(
   } catch {
     // Ignore unreadable instance ledgers.
   }
-  return `Broker is not reachable at ${sanitizedUrl} (instance: ${activeInstance}).${siblingHint} Run scout setup first (or scout doctor to inspect).`;
+  return `Broker is not reachable at ${sanitizedUrl} (instance: ${activeInstance}).${siblingHint} Check scout doctor. For a foreground runtime, run openscout-runtime broker.`;
 }
 
 function extractErrorCodes(error: unknown): string[] {

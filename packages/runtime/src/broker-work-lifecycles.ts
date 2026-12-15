@@ -113,10 +113,10 @@ function compareBoardId(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
 }
 
-function boardCursor(cursor: string, board: string, column?: string, closedSince?: number): { at: number; id: string } {
+function boardCursor(cursor: string, board: string, column?: string, closedSince?: number, filter?: string): { at: number; id: string } {
   try {
     const point: unknown = JSON.parse(Buffer.from(cursor, "base64url").toString());
-    if (Array.isArray(point) && point.length === 5 && point[0] === board && column !== undefined && point[1] === column
+    if (Array.isArray(point) && point.length === (filter ? 6 : 5) && point[5] === filter && point[0] === board && column !== undefined && point[1] === column
       && point[2] === (closedSince ?? null) && Number.isFinite(point[3]) && typeof point[4] === "string") {
       return { at: point[3], id: point[4] };
     }
@@ -578,31 +578,36 @@ export class BrokerWorkLifecycleService {
   readonly lifecycles = (): WorkLifecycleSummary[] => this.options.registry.list();
 
   /** Every item on one lifecycle, placed: open work plus work closed since `closedSince`. */
-  readonly board = (query: BoardReadQuery & { lifecycleId?: string }): WorkBoard => {
+  readonly board = (
+    query: BoardReadQuery & { lifecycleId?: string },
+    matches?: (record: WorkItemRecord, station: string) => boolean,
+  ): WorkBoard => {
     const lifecycleId = query.lifecycleId?.trim() || this.options.registry.defaultId;
     const summary = this.options.registry.list().find((entry) => entry.lifecycle.id === lifecycleId);
     if (!summary) throw new WorkLifecycleError(404, `No lifecycle ${lifecycleId}.`);
     const closedSince = query.closedSince ?? this.now() - 7 * 24 * 60 * 60 * 1000;
     const limit = Math.min(Math.max(query.limit ?? 500, 1), 2000);
     const paged = query.perColumn !== undefined;
+    const machine = this.options.registry.get(lifecycleId)!;
+    const stationOf = (record: WorkItemRecord) => currentWorkStation(machine, { ...record, placement: workPlacementOf(record) });
     const records = this.options.listWorkItems()
       .filter(record => this.options.registry.forRecord(record).id === lifecycleId)
       .filter(record => !isWorkItemTerminalState(record.state) || record.updatedAt >= closedSince)
+      .filter(record => !matches || matches(record, stationOf(record)))
       .sort((a, b) => b.updatedAt - a.updatedAt || (paged ? compareBoardId(a.id, b.id) : 0));
-    const machine = this.options.registry.get(lifecycleId)!;
     let page: BoardPage | undefined;
     let selected: WorkItemRecord[];
     if (paged) {
       const size = query.perColumn!;
       if (!Number.isSafeInteger(size) || size < 1 || size > 500) throw new WorkLifecycleError(400, "perColumn must be between 1 and 500.");
       if (query.column !== undefined && !machine.stations.has(query.column)) throw new WorkLifecycleError(400, "Unknown board column.");
-      const after = query.cursor === undefined ? null : boardCursor(query.cursor, lifecycleId, query.column, query.closedSince);
+      const after = query.cursor === undefined ? null : boardCursor(query.cursor, lifecycleId, query.column, query.closedSince, query.filter);
       const columns = new Map(summary.lifecycle.stations.map(({ id }) => [id, {
         count: 0, shown: 0, last: undefined as WorkItemRecord | undefined, next: null as string | null,
       }]));
       selected = [];
       for (const record of records) {
-        const station = currentWorkStation(machine, { ...record, placement: workPlacementOf(record) });
+        const station = stationOf(record);
         const column = columns.get(station)!;
         column.count++;
         if (query.column !== undefined && station !== query.column) continue;
@@ -613,7 +618,7 @@ export class BrokerWorkLifecycleService {
           column.last = record;
         } else if (!column.next) {
           const tail = column.last!;
-          column.next = Buffer.from(JSON.stringify([lifecycleId, station, query.closedSince ?? null, tail.updatedAt, tail.id])).toString("base64url");
+          column.next = Buffer.from(JSON.stringify([lifecycleId, station, query.closedSince ?? null, tail.updatedAt, tail.id, ...(query.filter ? [query.filter] : [])])).toString("base64url");
         }
       }
       page = {
