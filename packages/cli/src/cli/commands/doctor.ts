@@ -101,11 +101,12 @@ export async function runDoctorCommand(context: ScoutCommandContext, args: strin
     await runHostDoctor(context, outputJson);
     return;
   }
+  let repairFailed = false;
   if (options.fix) {
     const inventory = await loadHostInventory({ env: context.env });
     const plan = planHostRepair(inventory, options);
     const outcomes = options.dryRun ? [] : await executeHostRepair(plan, createHostInventoryDeps({ env: context.env }));
-    const native = options.dryRun ? null : await loadNativeScoutdDoctorReport({ fix: true, yes: options.yes, env: context.env });
+    const native = options.dryRun || !outputJson ? null : await loadNativeScoutdDoctorReport({ fix: true, yes: options.yes, env: context.env });
     const report = { schema: "scout.host.repair/v1", dryRun: options.dryRun, complete: inventory.complete,
       unknown: inventory.unknown, ledgerReadable: inventory.ledger.readable, ...plan, outcomes, native };
     if (outputJson) context.output.writeText(`${JSON.stringify(report)}\n`);
@@ -115,17 +116,19 @@ export async function runDoctorCommand(context: ScoutCommandContext, args: strin
       ...plan.steps.map((step, i) => `${outcomes[i]?.status ?? "planned"}: ${step.kind} ${step.target} — ${outcomes[i]?.error ?? step.reason}`),
       ...plan.holds.map((step) => `held: ${step.kind} ${step.target} — ${step.reason}`),
       ...plan.proposals.map((step) => `proposal: ${step.reason} Review before running: ${step.command}`),
-      ...(native ? [renderNativeScoutdDoctorSection(native)] : []),
     ].join("\n"));
-    const failed = outcomes.some((result) => result.status === "failed") || native?.fix.entries.some((entry) => entry.status === "failed");
-    process.exitCode = failed ? 1 : inventory.complete ? 0 : 2;
-    return;
+    repairFailed = outcomes.some((result) => result.status === "failed") || native?.fix.entries.some((entry) => entry.status === "failed") === true;
+    if (options.dryRun || outputJson) {
+      process.exitCode = repairFailed ? 1 : inventory.complete ? 0 : 2;
+      return;
+    }
+    // Plain --fix retains the detailed core assessment and native cleanup below.
   }
   const bun = doctorBunReport();
   if (!outputJson) {
     context.output.writeText(`${bun.supported ? "OK" : "FAIL"} Bun: ${bun.version ?? "not running"} (required >=${bun.minimum})${bun.supported ? "" : `; upgrade: ${bun.upgrade}`}`);
   }
-  if (!outputJson && !options.detail) {
+  if (!outputJson && !options.detail && !options.fix) {
     context.output.writeText("Scout doctor — checking core readiness (6s per check)…");
     context.output.writeText(renderDoctorInstanceLine());
     const checks = await Promise.all(DOCTOR_CHECK_NAMES.map(async name => {
@@ -172,6 +175,8 @@ export async function runDoctorCommand(context: ScoutCommandContext, args: strin
       },
     });
     const native = await loadNativeScoutdDoctorReport({
+      fix: options.fix,
+      yes: options.yes,
       env: context.env,
     });
     if (report.setup.projectInventory.length === 0) {
@@ -198,7 +203,7 @@ export async function runDoctorCommand(context: ScoutCommandContext, args: strin
       hostCheck,
       doctorNativeCheck(native),
     ], bun.supported);
-    process.exitCode = doctorExitCode(assessment);
+    process.exitCode = repairFailed || native.fix.entries.some((entry) => entry.status === "failed") ? 1 : doctorExitCode(assessment);
     return;
   }
 
