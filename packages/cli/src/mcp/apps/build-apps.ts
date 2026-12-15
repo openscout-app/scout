@@ -6,7 +6,7 @@
  * for `ui://scout/*` resources (loaded lazily on `resources/read`).
  */
 import { createHash } from "node:crypto";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import theme from "./scout-theme.json";
@@ -4031,14 +4031,14 @@ svg.chev { width: 10px; height: 10px; }
 }
 `;
 
-function wrapHtml(title: string, scriptCode: string): string {
+function wrapHtml(title: string, scriptCode: string, css = ""): string {
   return `<!doctype html>
 <html lang="en">
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <title>${title}</title>
-<style>${SHARED_CSS}</style>
+<style>${SHARED_CSS}${css}</style>
 </head>
 <body>
 <div id="app"></div>
@@ -4063,7 +4063,7 @@ const radarHtml = wrapHtml("Scout Radar & Mesh", radarJs);
 const roomsHtml = wrapHtml("Scout Rooms & Inbox", roomsJs);
 const viewportHtml = wrapHtml("Scout Computer Viewport", viewportJs);
 const decisionHtml = wrapHtml("Scout Operator Decisions", decisionJs);
-const boardHtml = wrapHtml("Scout Board", boardJs);
+const boardHtml = wrapHtml("Scout Board", boardJs, readFileSync(resolve(dir, "board.css"), "utf8"));
 
 const htmlDir = resolve(dir, "html");
 mkdirSync(htmlDir, { recursive: true });

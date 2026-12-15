@@ -4,7 +4,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import type { BoardCard, BoardListResponse, BoardRead, BoardReadQuery, WorkClaimConflict, WorkClaimRequest, WorkSwarmPlanResponse, WorkTaskCheckpoint } from "@openscout/protocol";
 import { readBoardForTool, registerBoardTools, type BoardToolDeps } from "./board-tools.ts";
-import { describeLocalMcpProfile } from "./local-tool-profile.ts";
+import { codexProfile, describeLocalMcpProfile } from "./local-tool-profile.ts";
 import { registerScoutMcpApps, SCOUT_BOARD_APP_URI } from "./mcp-apps.ts";
 import { createScoutMcpServer } from "./scout-mcp.ts";
 
@@ -253,7 +253,10 @@ test("the board page refreshes through an app-only snapshot that returns the sam
     readFlightTail: async () => [],
     listRecentFlights: async () => [],
     listShows: async () => [],
-    readBoard: input => readBoardForTool({ readBoard: async boardId => ({ ...board, board: { ...board.board, id: boardId } }) }, input),
+    readBoard: input => readBoardForTool({ readBoard: async (boardId, query) => {
+      expect(query).toEqual({ filter: "claimed", perColumn: 2, column: "doing", cursor: "next" });
+      return { ...board, filter: query.filter, board: { ...board.board, id: boardId } };
+    } }, input),
   });
   const client = new Client({ name: "test", version: "1" });
   const [a, b] = InMemoryTransport.createLinkedPair();
@@ -261,8 +264,8 @@ test("the board page refreshes through an app-only snapshot that returns the sam
   try {
     const tool = (await client.listTools()).tools.find(entry => entry.name === "scout_board_snapshot")!;
     expect((tool._meta as { ui?: { visibility?: string[] } } | undefined)?.ui?.visibility).toEqual(["app"]);
-    const result = await client.callTool({ name: "scout_board_snapshot", arguments: { boardId: "delivery" } });
-    expect(result.structuredContent).toMatchObject({ board: { id: "delivery" }, cards: [{ workId: "work-1", url: null }] });
+    const result = await client.callTool({ name: "scout_board_snapshot", arguments: { boardId: "delivery", filter: "claimed", perColumn: 2, column: "doing", cursor: "next" } });
+    expect(result.structuredContent).toMatchObject({ filter: "claimed", board: { id: "delivery" }, cards: [{ workId: "work-1", url: null }] });
   } finally { await client.close(); await server.close(); }
 });
 
@@ -323,5 +326,30 @@ test("lean+tasks compositions expose board_read, the board HTML resource, and ap
   } finally {
     await leanClient.close();
     await leanServer.close();
+  }
+});
+
+test("Codex keeps lean handoffs while the directory exposes only the local review and task tools", async () => {
+  for (const directory of [true, false]) {
+    const server = createScoutMcpServer({
+      defaultCurrentDirectory: "/tmp",
+      env: {},
+      profile: codexProfile(directory),
+      dependencies: { resolveBrokerUrl: () => "http://127.0.0.1:1" },
+    });
+    await withClient(server, async client => {
+      const names = (await client.listTools()).tools.map(t => t.name).sort();
+      const daily = describeLocalMcpProfile("codex", {}).tools;
+      const optional = ["query", "ask", "reply", "wait"];
+      for (const name of optional) expect(names.includes(name)).toBe(!directory);
+      expect(names).toEqual(directory ? daily.filter(name => !optional.includes(name)) : daily);
+      expect((await client.listResources()).resources.map(r => r.uri).sort()).toEqual([
+        "ui://scout/board.html", "ui://scout/radar.html", "ui://scout/show-preview.html",
+      ]);
+      const preview = await client.callTool({ name: "show", arguments: { title: "Review", content: "Draft plan" } });
+      expect(preview.structuredContent).toMatchObject({ initialPreview: { content: "Draft plan" } });
+      const ambiguous = await client.callTool({ name: "show", arguments: { title: "Review", path: "plan", content: "Draft" } });
+      expect(ambiguous.isError).toBe(true);
+    });
   }
 });

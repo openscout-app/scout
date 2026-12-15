@@ -25,7 +25,7 @@ test("scout mcp describe resolves flag/env/default profiles without starting a s
   const defaultParsed = JSON.parse(defaultOut.join("\n"));
   expect(defaultParsed).toMatchObject({ profile: "default", source: "default" });
   expect(defaultParsed.toolCount).toBe(defaultParsed.tools.length);
-  expect(defaultParsed.baseProfiles.map((p: { name: string }) => p.name)).toEqual(["default", "coordination", "lean", "computer", "full"]);
+  expect(defaultParsed.baseProfiles.map((p: { name: string }) => p.name)).toEqual(["default", "coordination", "lean", "codex", "computer", "full"]);
 
   const composedOut: string[] = [];
   await runMcpCommand(

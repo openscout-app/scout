@@ -158,12 +158,32 @@ export const COORDINATION_PROFILE_TOOLS: readonly string[] = [
  */
 export const COMPUTER_PROFILE_TOOLS: readonly string[] = [...SCOUT_MCP_LOCAL_COMPUTER_TOOLS];
 
+/** Directory reviewers get the same views and lease tools without routing or a JS sandbox. */
+export function codexProfile(directory = false): LocalMcpProfile {
+  const names = new Set<string>([
+    ...(directory ? [] : LEAN_PROFILE_TOOLS),
+    "session_radar", "session_peek", "show", "scout_radar_snapshot", "scout_session_peek",
+    ...LOCAL_MCP_TOOL_GROUPS.tasks, "scout_board_snapshot",
+  ]);
+  const includes = (tool: string) => names.has(tool);
+  return {
+    name: "codex",
+    includes,
+    queryGrants: directory ? () => false : grant => LEAN_PROFILE_QUERY_GRANTS.includes(grant),
+  };
+}
+
 export function resolveLocalMcpProfile(value = "default"): LocalMcpProfile {
   const rawParts = value.split(",").map(part => part.trim());
   if (rawParts.some(part => part.length === 0)) {
     throw new ScoutCliError(`Invalid MCP profile "${value}". Profile tokens must be non-empty.`);
   }
   const tokens = new Set(rawParts);
+
+  if (tokens.has("codex")) {
+    if (tokens.size !== 1) throw new ScoutCliError("Use the codex profile on its own.");
+    return codexProfile();
+  }
 
   if (tokens.has("full")) {
     if (tokens.size !== 1) throw new ScoutCliError(`Invalid MCP profile "${value}". Use full on its own.`);
@@ -194,7 +214,7 @@ export function resolveLocalMcpProfile(value = "default"): LocalMcpProfile {
   for (const name of optionalGroups) {
     if (!Object.hasOwn(LOCAL_MCP_TOOL_GROUPS, name)) {
       throw new ScoutCliError(
-        `Invalid MCP profile "${value}". Use default, coordination, lean, computer, full on its own, or comma-separated groups: ${Object.keys(LOCAL_MCP_TOOL_GROUPS).join(", ")}.`,
+        `Invalid MCP profile "${value}". Use default, coordination, lean, computer, codex or full on its own, or comma-separated groups: ${Object.keys(LOCAL_MCP_TOOL_GROUPS).join(", ")}.`,
       );
     }
   }
@@ -273,7 +293,7 @@ export interface LocalMcpProfileDescription {
   toolCount: number;
   tools: string[];
   baseProfiles: Array<{
-    name: "default" | "coordination" | "lean" | "computer" | "full";
+    name: "default" | "coordination" | "lean" | "codex" | "computer" | "full";
     summary: string;
     toolCount: number;
   }>;
@@ -338,7 +358,7 @@ export function describeLocalMcpProfile(
     };
   });
 
-  const countFor = (baseName: "default" | "coordination" | "lean" | "computer" | "full") => {
+  const countFor = (baseName: "default" | "coordination" | "lean" | "codex" | "computer" | "full") => {
     const profile = resolveLocalMcpProfile(baseName);
     return allTools.filter((tool) => profile.includes(tool)).length;
   };
@@ -364,6 +384,11 @@ export function describeLocalMcpProfile(
         name: "lean",
         summary: "Minimal 5-tool coordination profile (ask, reply, wait, show, query)",
         toolCount: countFor("lean"),
+      },
+      {
+        name: "codex",
+        summary: "Lean coordination and queries plus Board, Radar, Peek and inline Canvas review",
+        toolCount: countFor("codex"),
       },
       {
         name: "computer",

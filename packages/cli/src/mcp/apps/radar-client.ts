@@ -128,6 +128,10 @@ async function refresh(nextMode?: "local" | "fleet" | "hosts") {
       arguments: { mode: queryMode, limit: 20 },
     });
     const sc = (res as any)?.structuredContent;
+    if (res.isError || !sc) throw new Error("No radar data");
+    notice = null;
+    peekCache.clear();
+    expandedRef = null;
     if (sc && typeof sc === "object") {
       rawData = sc;
     }
@@ -372,7 +376,7 @@ function render() {
                 ${renderSessionRows("Waiting on Operator", waiting, canContext, canMessage)}
                 ${renderSessionRows("Working Now", working, canContext, canMessage)}
                 ${renderSessionRows("Recent Sessions", recent, canContext, canMessage)}
-                ${!totalSessions ? `<div class="empty">No active or recent sessions in this window.</div>` : ""}
+                ${!totalSessions && !loading && !notice ? `<div class="empty">No sessions in this window. Run a Codex task locally, then refresh. You can also review a plan in Scout Canvas.</div>` : ""}
                 ${machines.length > 0 && mode === "fleet" ? renderMachines(machines, canContext, canMessage) : ""}
               `
         }
@@ -381,7 +385,7 @@ function render() {
       ${
         canMessage
           ? `<form class="flight-dock" id="dock-form">
-              <input class="flight-dock-input" id="dock-input" type="text" value="${esc(nudgeDraft)}" placeholder="Ask or route work across Scout agents…" />
+              <input class="flight-dock-input" id="dock-input" type="text" value="${esc(nudgeDraft)}" placeholder="Ask about these sessions…" />
               <button class="flight-dock-btn ${nudgeDraft.trim() ? "" : "flight-dock-btn-idle"}" type="submit">Send</button>
             </form>`
           : ""

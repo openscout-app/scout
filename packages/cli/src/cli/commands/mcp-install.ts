@@ -65,6 +65,7 @@ const HOST_ALIASES: Record<string, ScoutMcpInstallHost> = {
 
 const UI_MCP_APPS_DEFAULT_PROFILE = "default,chat,routing,operator,apps";
 const CODING_AGENT_DEFAULT_PROFILE = "lean";
+const CODEX_DEFAULT_PROFILE = "codex";
 
 type ScoutMcpInstallOptions = {
   profile?: LocalMcpProfile;
@@ -280,7 +281,8 @@ export function renderMcpInstallHelp(): string {
     "T3 Code (`t3` / `t3-code`), Cursor, OpenCode, Hermes, and Zed safely merge",
     "into their user config files and save a `.scout-backup` copy first.",
     "",
-    "Coding-agent hosts (`codex`, `claude`, `antigravity`, `opencode`, `hermes`,",
+    "Codex stdio defaults to `codex` for Board, Radar, Peek and local Canvas review.",
+    "Other coding-agent hosts (`claude`, `antigravity`, `opencode`, `hermes`,",
     "`zed`, and `--shared`) default to the 5-tool `lean` profile (`query`,",
     "`ask`, `reply`, `wait`, `show`) unless `--profile` or",
     "`OPENSCOUT_MCP_PROFILE` is set (use `--profile default`, `lean,computer`,",
@@ -740,7 +742,7 @@ export function installScoutMcpForHosts(input: {
     return installThroughHostCli({
       host,
       executablePath,
-      transport: sharedUrl ? { kind: "http", url: sharedUrl } : { kind: "stdio", ...stdioLaunch(host), profile: codingAgentProfileName },
+      transport: sharedUrl ? { kind: "http", url: sharedUrl } : { kind: "stdio", ...stdioLaunch(host), profile: host === "codex" ? explicitProfileName ?? CODEX_DEFAULT_PROFILE : codingAgentProfileName },
       explicitProfile: Boolean(explicitProfileName),
       // A shared install always replaces the per-session entry.
       force: input.force || sharedUrl !== null,
@@ -931,6 +933,13 @@ export async function runMcpInstallCommand(
   });
 
   const lines = outcomes.map((outcome) => `[${outcome.host}] ${outcome.detail}`);
+  if (!options.dryRun && !options.profile && outcomes.some(o => o.host === "codex" && o.status === "installed")) {
+    lines.push(
+      "Open a new Codex session and try “Show this project’s plan in Scout Canvas and ask for feedback.”",
+      "For Board, Radar and Peek, run `openscout-runtime broker` in a terminal if Scout is offline. Then ask “Show my Scout board.”",
+      "Ask for a read-only Scout brief first. Delegating work with ask can launch an agent or contact a connected machine.",
+    );
+  }
   // --force puts the hosts back on their own server. The shared server
   // drains only once every detected Codex and Claude Code install was
   // switched back: sessions already using it keep it until they exit.
