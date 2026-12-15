@@ -169,6 +169,8 @@ export type ScoutDoctorCommandOptions = ContextRootOptions & {
   detail: boolean;
   json: boolean;
   fix: boolean;
+  force: boolean;
+  dryRun: boolean;
   yes: boolean;
   /** Read-only host inventory (`scout doctor --host`). */
   host: boolean;
@@ -648,6 +650,8 @@ export function parseDoctorCommandOptions(
   let detail = false;
   let json = false;
   let fix = false;
+  let force = false;
+  let dryRun = false;
   let yes = false;
   let host = false;
 
@@ -658,6 +662,8 @@ export function parseDoctorCommandOptions(
       json = true;
       continue;
     }
+    if (current === "--dry-run") { dryRun = true; continue; }
+    if (current === "--force") { force = true; continue; }
     if (current === "--fix") {
       fix = true;
       continue;
@@ -669,6 +675,8 @@ export function parseDoctorCommandOptions(
     unexpectedArgs("doctor", args);
   }
 
+  if (force && !fix) throw new ScoutCliError("--force requires --fix");
+  if (dryRun && !fix) throw new ScoutCliError("--dry-run requires --fix");
   if (yes && !fix) {
     throw new ScoutCliError("--yes requires --fix");
   }
@@ -682,6 +690,8 @@ export function parseDoctorCommandOptions(
     detail,
     json,
     fix,
+    force,
+    dryRun,
     yes,
     host,
   };

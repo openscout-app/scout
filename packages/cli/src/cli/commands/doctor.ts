@@ -32,7 +32,8 @@ import {
   renderScoutDoctorTailAfterStream,
 } from "../../lib/ui/terminal/setup.ts";
 import { deriveOpenScoutInstanceLayout, resolveBrokerControlUrl } from "@openscout/runtime/config";
-import { HOST_FACET_IDS, loadHostInventory, type HostInstallState, type HostInventory } from "../../lib/host/inventory.ts";
+import { executeHostRepair, planHostRepair } from "../../lib/host/repair.ts";
+import { createHostInventoryDeps, HOST_FACET_IDS, loadHostInventory, type HostInstallState, type HostInventory } from "../../lib/host/inventory.ts";
 
 const DOCTOR_JSON_SCHEMA = "scout.doctor.core/v1" as const;
 
@@ -100,11 +101,31 @@ export async function runDoctorCommand(context: ScoutCommandContext, args: strin
     await runHostDoctor(context, outputJson);
     return;
   }
+  if (options.fix) {
+    const inventory = await loadHostInventory({ env: context.env });
+    const plan = planHostRepair(inventory, options);
+    const outcomes = options.dryRun ? [] : await executeHostRepair(plan, createHostInventoryDeps({ env: context.env }));
+    const native = options.dryRun ? null : await loadNativeScoutdDoctorReport({ fix: true, yes: options.yes, env: context.env });
+    const report = { schema: "scout.host.repair/v1", dryRun: options.dryRun, complete: inventory.complete,
+      unknown: inventory.unknown, ledgerReadable: inventory.ledger.readable, ...plan, outcomes, native };
+    if (outputJson) context.output.writeText(`${JSON.stringify(report)}\n`);
+    else context.output.writeText([
+      options.dryRun ? "Host repair preview (no changes)" : "Host repair",
+      ...(!inventory.complete ? ["Incomplete inventory; unknown targets left alone."] : []),
+      ...plan.steps.map((step, i) => `${outcomes[i]?.status ?? "planned"}: ${step.kind} ${step.target} — ${outcomes[i]?.error ?? step.reason}`),
+      ...plan.holds.map((step) => `held: ${step.kind} ${step.target} — ${step.reason}`),
+      ...plan.proposals.map((step) => `proposal: ${step.reason} Review before running: ${step.command}`),
+      ...(native ? [renderNativeScoutdDoctorSection(native)] : []),
+    ].join("\n"));
+    const failed = outcomes.some((result) => result.status === "failed") || native?.fix.entries.some((entry) => entry.status === "failed");
+    process.exitCode = failed ? 1 : inventory.complete ? 0 : 2;
+    return;
+  }
   const bun = doctorBunReport();
   if (!outputJson) {
     context.output.writeText(`${bun.supported ? "OK" : "FAIL"} Bun: ${bun.version ?? "not running"} (required >=${bun.minimum})${bun.supported ? "" : `; upgrade: ${bun.upgrade}`}`);
   }
-  if (!outputJson && !options.detail && !options.fix) {
+  if (!outputJson && !options.detail) {
     context.output.writeText("Scout doctor — checking core readiness (6s per check)…");
     context.output.writeText(renderDoctorInstanceLine());
     const checks = await Promise.all(DOCTOR_CHECK_NAMES.map(async name => {
@@ -151,8 +172,6 @@ export async function runDoctorCommand(context: ScoutCommandContext, args: strin
       },
     });
     const native = await loadNativeScoutdDoctorReport({
-      fix: options.fix,
-      yes: options.yes,
       env: context.env,
     });
     if (report.setup.projectInventory.length === 0) {
@@ -186,7 +205,6 @@ export async function runDoctorCommand(context: ScoutCommandContext, args: strin
   writeDoctorJsonLine(context, { phase: "start", target: resolveScoutCoreReportTarget(context.env) });
   const catalog = await loadHarnessCatalogSnapshot({ localOnly: true });
   const report = await loadScoutCoreReport({ env: context.env, catalog });
-  const native = options.fix ? await loadNativeScoutdDoctorReport({ fix: true, yes: options.yes, env: context.env }) : null;
   const store = await collectDoctorCheck("store", context);
   const meshBridge = await collectDoctorCheck("mesh-bridge", context);
   const sharedMcp = await collectDoctorCheck("shared-mcp", context);
@@ -197,7 +215,6 @@ export async function runDoctorCommand(context: ScoutCommandContext, args: strin
     meshBridge,
     sharedMcp,
     host,
-    ...(native ? [doctorNativeCheck(native)] : []),
   ], bun.supported);
   writeDoctorJsonLine(context, {
     phase: "complete",
@@ -208,7 +225,6 @@ export async function runDoctorCommand(context: ScoutCommandContext, args: strin
     meshBridge,
     sharedMcp,
     host,
-    ...(native ? { nativeDaemon: native } : {}),
   });
   process.exitCode = doctorExitCode(assessment);
 }

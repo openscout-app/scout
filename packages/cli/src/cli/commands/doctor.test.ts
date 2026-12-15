@@ -93,6 +93,12 @@ mock.module(${JSON.stringify(tuiModule)}, () => ({
   scoutTuiNeedsDownload: () => false,
   SCOUT_TUI_INSTALL_OFFER: "",
 }));
+if (${JSON.stringify(args.includes("--fix"))}) {
+  mock.module(${JSON.stringify(resolve(import.meta.dir, "../scoutd.ts"))}, () => ({
+    loadNativeScoutdDoctorReport: async ({ yes }) => ({ yes, fix: { entries: [] } }),
+    renderNativeScoutdDoctorSection: () => "",
+  }));
+}
 const { runDoctorCommand } = await import(${JSON.stringify(doctorModule)});
 const { createScoutCommandContext } = await import(${JSON.stringify(contextModule)});
 const args = ${JSON.stringify(args)};
@@ -182,4 +188,16 @@ describe("scout doctor --host", () => {
     const complete = JSON.parse(result.stdout.trim().split("\n").filter(Boolean).at(-1)!) as Record<string, unknown>;
     expect((complete.host as { name: string }).name).toBe("host");
   });
+});
+
+test("doctor --fix previews without native cleanup and refuses an unidentified PID on apply", async () => {
+  for (const dryRun of [true, false]) {
+    const result = await runDoctorFixture("ready", ["--fix", "--yes", "--json", ...(dryRun ? ["--dry-run"] : [])], "retired-present");
+    expect(result.exitCode, result.stderr).toBe(0);
+    const report = JSON.parse(result.stdout);
+    expect(report.dryRun).toBe(dryRun);
+    expect(report.holds[0].target).toBe("pid:7");
+    expect(report.outcomes).toEqual([]);
+    expect(report.native).toEqual(dryRun ? null : { yes: true, fix: { entries: [] } });
+  }
 });

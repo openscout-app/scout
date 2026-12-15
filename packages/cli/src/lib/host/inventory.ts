@@ -102,6 +102,7 @@ export type HostAction = {
   path?: string;
   label?: string;
   pid?: number;
+  loaded?: boolean | null;
   /** A command an operator could run today, when one exists. */
   command?: string;
 };
@@ -834,7 +835,7 @@ function inspectComputer(deps: HostInventoryDeps, desktop: DesktopObservation, p
         verdict: "attention",
         message: `The ${SCOUT_COMPUTER_LAUNCHD_LABEL} launch agent runs ${program}, but no Scout Desktop is installed.`,
         actions: [
-          { kind: "unload-launch-agent", target: SCOUT_COMPUTER_LAUNCHD_LABEL, label: SCOUT_COMPUTER_LAUNCHD_LABEL },
+          { kind: "unload-launch-agent", target: SCOUT_COMPUTER_LAUNCHD_LABEL, label: SCOUT_COMPUTER_LAUNCHD_LABEL, path: plistPath },
           { kind: "reinstall", target: DEFAULT_SCOUT_DESKTOP_APP_PATH, path: DEFAULT_SCOUT_DESKTOP_APP_PATH, command: "scout desktop install" },
         ],
       });
@@ -980,8 +981,7 @@ function inspectRetired(deps: HostInventoryDeps, desktop: DesktopObservation, pr
       verdict: "retired-present",
       message: `${path} is a retired Scout launch agent (${label})${job?.loaded ? ", and it is loaded" : ""}.`,
       actions: [
-        ...(job?.loaded ? [{ kind: "unload-launch-agent" as const, target: label, label }] : []),
-        { kind: "remove-bundle" as const, target: path, path, command: "scout uninstall" },
+        { kind: "unload-launch-agent", target: label, label, path, loaded: job?.loaded ?? null },
       ],
     });
   }
@@ -1276,7 +1276,7 @@ export function createHostInventoryDeps(input: { env?: NodeJS.ProcessEnv; home?:
       return { executable: info.executable, realPath, version: info.version, commit: info.commit, checkout: info.source === "checkout" };
     },
     runtimeHealth: () => readRuntimeHealth(brokerUrl),
-    ledger: () => readManagedInstallsAt(support.managedInstallsPath),
+    ledger: () => readManagedInstallsAt(support.managedInstallsPath, true),
     ledgerPath: support.managedInstallsPath,
     expectedSupportDirectory: support.supportDirectory,
     serviceLabel: layout.serviceLabel,

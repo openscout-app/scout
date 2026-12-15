@@ -3,6 +3,8 @@ import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   existsSync as fsExistsSync,
+  lstatSync,
+  realpathSync,
   mkdirSync as fsMkdirSync,
   mkdtempSync as fsMkdtempSync,
   renameSync as fsRenameSync,
@@ -1260,18 +1262,35 @@ function fetchingMessage(options: ScoutInstallOptions, app: ScoutAppTarget): str
     : "Fetching the latest Scout release…";
 }
 
+/** Use the signed Desktop transaction, pinned to the feed version we planned. */
+export async function updateInstalledDesktop(context: ScoutCommandContext, path: string, version: string, force: boolean) {
+  // A coordinated update owns only this copy, not sibling or retired bundles.
+  const deps = resolveInstallDependencies({ app: { ...SCOUT_DESKTOP_APP, previousBundleNames: [] }, appPath: path });
+  const release = await fetchDesktopFeedRelease(deps);
+  if (normalizeReleaseVersion(release.tag_name) !== version) throw new ScoutCliError("Desktop release changed; check again.");
+  return installAppFromRelease(context, { check: false, force, version: null, restart: true }, release, deps, true);
+}
+
 /** Install one app from a release, verified, staged and rolled back on failure. */
 async function installAppFromRelease(
   context: ScoutCommandContext,
   options: ScoutInstallOptions,
   release: GithubRelease,
   deps: ResolvedInstallDependencies,
+  installedOnly = false,
 ): Promise<ScoutInstallResult> {
   const { app } = deps;
   const target = normalizeReleaseVersion(release.tag_name);
   const releaseInstallLock = acquireInstallLock(deps);
 
+  const confirmInstalled = () => {
+    if (installedOnly && (!lstatSync(deps.appPath).isDirectory() || realpathSync(deps.appPath).includes("/dist/")
+      || readBundleId(deps, deps.appPath) !== SCOUT_DESKTOP_BUNDLE_ID)) {
+      throw new ScoutCliError("Installed Desktop identity changed; check again.");
+    }
+  };
   try {
+    confirmInstalled();
     assertInstallPathReplaceable(deps, options.force);
     recoverIncompleteInstall(deps);
     const hadInstalledApp = deps.existsSync(deps.appPath);
@@ -1325,7 +1344,9 @@ async function installAppFromRelease(
       const source = requireMountedOpenScoutApp(mountPoint, deps);
       copyApp(source, stagedPath, deps);
       verifyStagedOpenScoutApp(stagedPath, deps, target);
+      confirmInstalled();
       wasRunning = stopRunningApp(deps);
+      confirmInstalled();
       installedAfter = replaceAppTransactionally(stagedPath, deps, target);
     } finally {
       if (mounted) unmountDmg(mountPoint, deps);
