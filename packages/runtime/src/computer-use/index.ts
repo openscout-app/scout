@@ -891,8 +891,13 @@ export function createScoutComputerClient(options: ScoutComputerOptions = {}): S
         }), leaseId);
       case "scroll":
         if (!pointed) return incomplete("scroll", leaseId, "pass x and y, the point to scroll at.");
+        if (opts.coordinateSpace === "windowLocal" && opts.windowId === undefined) {
+          return incomplete("scroll", leaseId, "pass windowId when coordinateSpace is windowLocal.");
+        }
         return underLease("scroll", "pointer.scroll", "/scroll", leaseId, {
           x, y,
+          ...(opts.coordinateSpace ? { coordinateSpace: opts.coordinateSpace } : {}),
+          ...(opts.windowId !== undefined ? { windowId: opts.windowId } : {}),
           ...(opts.deltaX !== undefined ? { deltaX: opts.deltaX } : {}),
           ...(opts.deltaY !== undefined ? { deltaY: opts.deltaY } : {}),
         });
