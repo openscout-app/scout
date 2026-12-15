@@ -1319,9 +1319,11 @@ test("the isolated retained Scout candidate is normalized and passes the exact a
     writeFileSync(join(fixture, "candidate/bin/scout"), "#!/bin/sh\n");
     writeFileSync(join(fixture, "candidate/dist/main.mjs"), "export {};\n");
     writeFileSync(join(fixture, "candidate/dist/pairing-runtime-controller.mjs"), "export {};\n");
+    const listenerPath = join(fixture, "candidate/dist/runtime/room-listening-daemon.mjs");
     const sandboxWorkerPath = join(fixture, "candidate/dist/runtime/task-callback-sandbox-worker-entry.js");
     mkdirSync(dirname(sandboxWorkerPath), { recursive: true });
     const knowledgeIndexChildPath = join(fixture, "candidate/dist/knowledge-index-child.mjs");
+    writeFileSync(listenerPath, "export {};\n");
     writeFileSync(sandboxWorkerPath, "export {};\n");
     writeFileSync(knowledgeIndexChildPath, "export {};\n");
     writeFileSync(join(fixture, "candidate/README.md"), "# Scout\n");
@@ -1378,7 +1380,8 @@ test("the isolated retained Scout candidate is normalized and passes the exact a
     assert.equal(packedManifest.status, 0, packedManifest.stderr);
     assert.doesNotMatch(packedManifest.stdout, /workspace:/);
 
-    // Both the lean scout_query sandbox and background indexing require standalone worker entries.
+    // Room listening, sandboxed queries and background indexing require their own entrypoints.
+    rmSync(listenerPath);
     rmSync(sandboxWorkerPath);
     rmSync(knowledgeIndexChildPath);
     const missingChildPack = spawnSync("npm", ["pack", "--ignore-scripts", "--pack-destination", fixture], {
@@ -1391,8 +1394,10 @@ test("the isolated retained Scout candidate is normalized and passes the exact a
     });
     assert.notEqual(missingChildAudit.status, 0);
     assert.match(missingChildAudit.stderr, /missing required packed files/);
+    assert.match(missingChildAudit.stderr, /room-listening-daemon\.mjs/);
     assert.match(missingChildAudit.stderr, /package\/dist\/runtime\/task-callback-sandbox-worker-entry\.js/);
     assert.match(missingChildAudit.stderr, /package\/dist\/knowledge-index-child\.mjs/);
+    writeFileSync(listenerPath, "export {};\n");
     writeFileSync(sandboxWorkerPath, "export {};\n");
     writeFileSync(knowledgeIndexChildPath, "export {};\n");
 
