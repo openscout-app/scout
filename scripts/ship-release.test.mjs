@@ -1319,7 +1319,10 @@ test("the isolated retained Scout candidate is normalized and passes the exact a
     writeFileSync(join(fixture, "candidate/bin/scout"), "#!/bin/sh\n");
     writeFileSync(join(fixture, "candidate/dist/main.mjs"), "export {};\n");
     writeFileSync(join(fixture, "candidate/dist/pairing-runtime-controller.mjs"), "export {};\n");
+    const sandboxWorkerPath = join(fixture, "candidate/dist/runtime/task-callback-sandbox-worker-entry.js");
+    mkdirSync(dirname(sandboxWorkerPath), { recursive: true });
     const knowledgeIndexChildPath = join(fixture, "candidate/dist/knowledge-index-child.mjs");
+    writeFileSync(sandboxWorkerPath, "export {};\n");
     writeFileSync(knowledgeIndexChildPath, "export {};\n");
     writeFileSync(join(fixture, "candidate/README.md"), "# Scout\n");
     const migrationSql = "CREATE TABLE retained (id INTEGER PRIMARY KEY);\n";
@@ -1375,7 +1378,8 @@ test("the isolated retained Scout candidate is normalized and passes the exact a
     assert.equal(packedManifest.status, 0, packedManifest.stderr);
     assert.doesNotMatch(packedManifest.stdout, /workspace:/);
 
-    // The core still requires its background indexing worker.
+    // Both the lean scout_query sandbox and background indexing require standalone worker entries.
+    rmSync(sandboxWorkerPath);
     rmSync(knowledgeIndexChildPath);
     const missingChildPack = spawnSync("npm", ["pack", "--ignore-scripts", "--pack-destination", fixture], {
       cwd: join(fixture, "candidate"), encoding: "utf8",
@@ -1387,7 +1391,9 @@ test("the isolated retained Scout candidate is normalized and passes the exact a
     });
     assert.notEqual(missingChildAudit.status, 0);
     assert.match(missingChildAudit.stderr, /missing required packed files/);
+    assert.match(missingChildAudit.stderr, /package\/dist\/runtime\/task-callback-sandbox-worker-entry\.js/);
     assert.match(missingChildAudit.stderr, /package\/dist\/knowledge-index-child\.mjs/);
+    writeFileSync(sandboxWorkerPath, "export {};\n");
     writeFileSync(knowledgeIndexChildPath, "export {};\n");
 
     const leakedCharacter = join(fixture, "candidate/dist/client/characters/sage/sage.glb");
