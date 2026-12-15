@@ -120,9 +120,10 @@ export function scoutBrokerConversationTitlePath(conversationId: string): string
 /** One board's columns and cards. `default` names the runtime's default lifecycle. */
 export function scoutBrokerBoardPath(
   boardId: string,
-  query: { closedSince?: number; limit?: number; perColumn?: number; column?: string; cursor?: string } = {},
+  query: import("./boards.js").BoardReadQuery = {},
 ): string {
   const search = new URLSearchParams();
+  if (query.filter) search.set("filter", query.filter);
   if (query.closedSince !== undefined) search.set("closedSince", String(query.closedSince));
   if (query.limit !== undefined) search.set("limit", String(query.limit));
   if (query.perColumn !== undefined) search.set("perColumn", String(query.perColumn));

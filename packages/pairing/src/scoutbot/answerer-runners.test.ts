@@ -1,3 +1,4 @@
+import { respondSpineSnapshot } from "../core/broker/spine-fixture.ts";
 import { expect, test } from "bun:test";
 import { createServer, request as httpRequest, type IncomingMessage, type ServerResponse } from "node:http";
 import { mkdtemp, rm } from "node:fs/promises";
@@ -47,7 +48,8 @@ async function fixture(legacy = false, leaseOptions: { ttlMs?: number; now?: () 
       if (request.method === "GET") {
         if (path === "/health" || path === "/healthz") { json({ ok: true, nodeId: node.id }); return; }
         if (path === "/v1/node") { json(node); return; }
-        if (path === "/v1/snapshot") { json(snapshot); return; }
+        const result = respondSpineSnapshot(new URL(request.url!, "http://localhost"), snapshot, node);
+        if (result) { json(await result.json()); return; }
       } else {
         const chunks: Buffer[] = []; for await (const chunk of request) chunks.push(Buffer.from(chunk));
         const body = JSON.parse(Buffer.concat(chunks).toString());

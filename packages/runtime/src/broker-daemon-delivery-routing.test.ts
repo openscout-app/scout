@@ -564,7 +564,9 @@ describe("broker daemon delivery routing", () => {
       `/v1/deliveries?messageId=${encodeURIComponent(response.message?.id ?? "")}&targetId=hudson`,
     );
     expect(plannedDeliveries.length).toBeGreaterThan(0);
-    expect(plannedDeliveries.every((delivery) => delivery.status === "pending")).toBe(true);
+    // The HTTP receiver hangs after accepting dispatch. It may already be
+    // running by the time the second GET completes, but cannot have finished.
+    expect(plannedDeliveries.every((delivery) => delivery.status === "pending" || delivery.status === "running")).toBe(true);
 
     const completedAt = Date.now();
     await broker.postJson(harness.baseUrl, "/v1/flights", {

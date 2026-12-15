@@ -7,6 +7,46 @@ import { deployPlugins, syncDirectoryIfParentExists } from "./deploy-plugins.ts"
 
 const REPO_ROOT = resolve(import.meta.dir, "..");
 
+test("the directory package builds one local server with the three native views", () => {
+  const root = mkdtempSync(join(tmpdir(), "scout-directory-"));
+  try {
+    const out = join(root, "scout");
+    const build = Bun.spawnSync([process.execPath, join(REPO_ROOT, "scripts/build-directory-plugin.ts"), out], {
+      cwd: root, env: { ...process.env, HOME: root, NODE_PATH: "" },
+    });
+    expect(build.exitCode, build.stderr.toString()).toBe(0);
+    const probe = Bun.spawnSync([process.execPath, "--no-install", join(out, "server/index.js")], {
+      cwd: out, env: { HOME: root, PATH: process.env.PATH, OPENSCOUT_BROKER_URL: "http://127.0.0.1:1" },
+      stdin: Buffer.from(JSON.stringify({
+        jsonrpc: "2.0", id: 1, method: "initialize",
+        params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "test", version: "1" } },
+      }) + "\n"),
+      timeout: 5000,
+    });
+    // A bundled CLI entry point must never write help text into the MCP transport.
+    expect(probe.exitCode, probe.stdout.toString().slice(0, 200)).toBe(0);
+    expect(JSON.parse(probe.stdout.toString())).toMatchObject({ jsonrpc: "2.0", id: 1, result: { serverInfo: {} } });
+    const config = JSON.parse(readFileSync(join(out, "mcp.json"), "utf8"));
+    expect(Object.keys(config.mcpServers)).toEqual(["scout"]);
+    expect(config.mcpServers.scout).toMatchObject({
+      type: "stdio", command: "bun", args: ["--no-install", "${PLUGIN_ROOT}/server/index.js"],
+    });
+    const plugin = JSON.parse(readFileSync(join(out, "plugin.json"), "utf8"));
+    const extension = plugin.extensions["com.openai"];
+    expect(extension.interface.logo).toBe("./assets/logo.svg");
+    expect(extension.interface.composerIcon).toBe(extension.interface.logo);
+    expect(extension.review.test_cases.positive.map((item: { tools_triggered: string }) => item.tools_triggered))
+      .toEqual(["show", "session_radar", "session_peek", "board_read", "task_claim"]);
+    expect(extension.review.test_cases.negative).toHaveLength(3);
+    for (const file of ["plugin.json", "assets/logo.svg", "skills/get-started/SKILL.md", "server/index.js",
+      ...["board", "radar", "show-preview"].map(name => `server/mcp-apps/${name}.html`)]) {
+      expect(existsSync(join(out, file)), file).toBe(true);
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 describe("build-plugins multi-ADE generator", () => {
   test("generates all 8 core ADE targets and manifest.index.json from plugins/shared", () => {
     const result = generateAllPlugins(REPO_ROOT);
@@ -63,7 +103,7 @@ describe("build-plugins multi-ADE generator", () => {
     expect(codexToml).not.toContain(",apps");
     const codexPlugin = JSON.parse(readFileSync(join(REPO_ROOT, "plugins/codex/.codex-plugin/plugin.json"), "utf8"));
     expect(codexPlugin).toMatchObject({ skills: "./skills/", mcpServers: "./.mcp.json" });
-    expect(codexPlugin.interface.defaultPrompt).toEqual(["Show my board", "Which tasks are free to pick up?", "Take the next free task"]);
+    expect(codexPlugin.interface.defaultPrompt).toEqual(shared.codex.defaultPrompt);
     expect(codexPlugin.interface).toMatchObject({ composerIcon: "./assets/logo.svg", logo: "./assets/logo.svg" });
     expect(existsSync(join(REPO_ROOT, "plugins/codex/assets/logo.svg"))).toBe(true);
     expect(existsSync(join(REPO_ROOT, "plugins/codex/skills/board/SKILL.md"))).toBe(true);

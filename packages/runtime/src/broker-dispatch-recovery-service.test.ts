@@ -387,6 +387,15 @@ describe("BrokerDispatchRecoveryService", () => {
     expect(harness.dispatched).toEqual([]);
   });
 
+  test("finds parked work even when the active job scan omits completed jobs", async () => {
+    const job = dispatchJob({ state: "completed", attempts: 1 });
+    const parked = deferredFlight("no_runnable_endpoint");
+    const harness = createService({ dispatchJobs: [], allDispatchJobs: [job], flights: { "flight-1": parked } });
+    await harness.service.recoverQueuedFlights({ reason: "endpoint_online" });
+    expect(harness.requeuedJobs).toEqual([{ job, invocation: invocation(), flight: parked }]);
+    expect(harness.dispatched).toEqual([]);
+  });
+
   test.each(["queued", "waking"] as const)("requeues a completed job whose %s flight was durably never submitted", async (state) => {
     const parked = flight({ state, metadata: { dispatchOutcome: { status: "not_submitted", checkedAt: 1_000 } } });
     const job = dispatchJob({ state: "completed", attempts: 1 });

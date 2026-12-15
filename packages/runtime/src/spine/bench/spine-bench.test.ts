@@ -235,15 +235,19 @@ describe("Wave 0 spine torture fixture and gate:spine harness", () => {
     });
   });
 
-  test("gate:spine passes cleanly at smoke scale and renders structured report with legacy comparison", () => {
-    const report = runSpineGate({
-      scale: "smoke",
-      seed: 20261213,
-      includeLegacyBaseline: true,
-      iterations: { reads: 120, writes: 60 },
-    });
-
-    expect(report.passed).toBe(true);
+  test("gate:spine passes cleanly at smoke scale and renders structured report with legacy comparison", async () => {
+    // The gate measures process RSS. Isolate it from the rest of the test runner.
+    const child = Bun.spawn([process.execPath, "-e", `
+      import { runSpineGate } from "./gate-spine.ts";
+      console.log(JSON.stringify(runSpineGate({
+        scale: "smoke", seed: 20261213, includeLegacyBaseline: true,
+        iterations: { reads: 120, writes: 60 },
+      })));
+    `], { cwd: import.meta.dir, stdout: "pipe", stderr: "pipe" });
+    const [code, output, errors] = await Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()]);
+    expect(code, errors).toBe(0);
+    const report: ReturnType<typeof runSpineGate> = JSON.parse(output);
+    expect(report.gates.filter(gate => !gate.passed)).toEqual([]);
     expect(report.queryPlans.passed).toBe(true);
     expect(report.metrics.threadPage50MaxBytes).toBeLessThanOrEqual(MAX_PAGE_RESPONSE_BYTES);
     expect(report.metrics.diskToPayloadRatio).toBeLessThanOrEqual(2.5);

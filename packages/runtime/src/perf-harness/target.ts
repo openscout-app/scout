@@ -103,12 +103,12 @@ export function connect(
       participantIds: ["operator", "worker"],
     });
     await request("", "/v1/commands", {
-      kind: "agent.invoke",
-      invocation: {
+      op: "invocation.create", idem: "perf-inv",
+      record: {
         id: "perf-inv",
         requesterId: "operator",
         requesterNodeId: "perf",
-        targetAgentId: "worker",
+        targetActorId: "worker", targetAgentId: "worker",
         action: "consult",
         task: "review",
         ensureAwake: false,

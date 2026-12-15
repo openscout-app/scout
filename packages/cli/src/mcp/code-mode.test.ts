@@ -2519,9 +2519,11 @@ describe("providers and query MCP tools", () => {
           if (u.pathname === "/v1/node") {
             return Response.json({ id: "node-slow", meshId: "mesh-slow", name: "slow", hostName: "slow", brokerUrl: "", capabilities: ["broker"], registeredAt: NOW, lastSeenAt: NOW });
           }
-          if (u.pathname === "/v1/snapshot") {
-            return Response.json({ actors: {}, agents: {}, endpoints: {}, conversations: {}, messages: {}, flights: {}, invocations: {}, bindings: {}, nodes: {} });
+          if (u.pathname === "/v1/head") return Response.json({ nodeId: "node-slow", seq: 1, storeEpoch: "test:1" });
+          if (["/v1/actor", "/v1/endpoint", "/v1/flight", "/v1/conversation", "/v1/invocation", "/v1/nodes"].includes(u.pathname)) {
+            return Response.json({ items: [], hasMore: false });
           }
+          if (u.pathname === "/v1/messages") return Response.json([]);
           if (u.pathname === "/v1/roster") {
             return Response.json({ agents: [] });
           }

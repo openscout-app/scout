@@ -5,9 +5,9 @@ import { join } from "node:path";
 import { FAILED_RUN_CAUSES, buildScoutReturnAddress, type AgentDefinition, type AgentEndpoint, type ConversationDefinition,
   type FlightRecord, type InvocationRequest, type ScoutDeliverRequest, type ScoutDeliverResponse, type WorkItemRecord } from "@openscout/protocol";
 import { BrokerDeliveryAcceptanceService } from "./broker-delivery-acceptance-service.js";
-import { BrokerDurableStore } from "./broker-durable-store.js";
+import { TestWriter } from "./test-helpers/spine-fixture.js";
 import { prepareCompletionAdmission } from "./broker-explicit-completion.js";
-import { FileBackedBrokerJournal } from "./broker-journal.js";
+import { SpineFixture } from "./test-helpers/spine-fixture.js";
 import { projectWorkFlight } from "./broker-failed-work.js";
 import { BrokerRequestReceipts, RetryablePreEffectFailure } from "./broker-request-receipts.js";
 import { BrokerWorkRetryService } from "./broker-work-retry.js";
@@ -18,7 +18,7 @@ afterEach(() => { for (const path of paths.splice(0)) rmSync(path, { recursive: 
 async function fixture(cause: string | null = "harness_start") {
   const directory = mkdtempSync(join(tmpdir(), "work-retry-test-")); paths.push(directory);
   const path = join(directory, "journal.ndjson");
-  let journal = new FileBackedBrokerJournal(path); await journal.load();
+  let journal = new SpineFixture(path);
   const original: InvocationRequest = { origin: { source: "unknown" }, id: "original-ask", requesterId: "operator", requesterNodeId: "node-1",
     targetAgentId: "agent-1", task: "Review this exact change", action: "consult", collaborationRecordId: "work-1",
     ensureAwake: true, stream: false, createdAt: 10,
@@ -27,15 +27,15 @@ async function fixture(cause: string | null = "harness_start") {
     startedAt: 10, completedAt: 20, state: "failed", error: "Deliberately unrelated error prose", ...(cause === null ? {} : { metadata: { failureCause: cause } }) };
   const work: WorkItemRecord = projectWorkFlight({ id: "work-1", kind: "work_item", state: "working", acceptanceState: "none",
     title: "Change", ownerId: "agent-1", createdById: "operator", requestedById: "operator", nextMoveOwnerId: "agent-1", createdAt: 10, updatedAt: 10 }, failed, 20);
-  await journal.appendEntries([{ kind: "agent.upsert", agent: { id: "agent-1" } as AgentDefinition },
+  await journal.appendEntries([{ kind: "agent.upsert", agent: { id: "agent-1", kind: "agent", displayName: "Worker" } as AgentDefinition },
     { kind: "invocation.record", invocation: original }, { kind: "flight.record", flight: failed }, { kind: "collaboration.record", record: work }]);
   const calls: ScoutDeliverRequest[] = [];
   let hideExecutions = false;
   let fail: "none" | "before" | "after" | "refuse" = "none";
-  const durableStore = new BrokerDurableStore({ journal: { appendEntries: entries => journal.appendEntries(entries) },
+  const durableStore = new TestWriter({ journal: { appendEntries: entries => journal.appendEntries(entries) },
     projection: { applyEntries: async () => [] }, threadEvents: { publish() {} } });
   function wire() {
-    return new BrokerWorkRetryService({ nodeId: "node-1", snapshot: () => hideExecutions ? { ...journal.snapshot(), invocations: {}, flights: {} } : journal.snapshot(), record: id => journal.getCollaborationRecord(id), durableStore,
+    return new BrokerWorkRetryService({ nodeId: "node-1", snapshot: () => hideExecutions ? { ...journal.snapshot(), invocations: {}, flights: {} } : journal.snapshot(), record: id => journal.getCollaborationRecord(id), durableMessage: id => journal.getMessage(id), durableStore,
       apply: async () => {}, appendEvent: async () => {},
       accept: async request => {
         calls.push(request);
@@ -52,7 +52,7 @@ async function fixture(cause: string | null = "harness_start") {
   }
   let service = wire();
   return { calls, original, failed, hideExecutions: () => { hideExecutions = true; }, journal: () => journal, service: () => service, setFailure: (value: typeof fail) => { fail = value; },
-    async reopen() { await durableStore.flushProjectedEntries(); await journal.close(); journal = new FileBackedBrokerJournal(path); await journal.load(); service = wire(); },
+    async reopen() { await durableStore.flushProjectedEntries(); await journal.close(); journal = new SpineFixture(path); service = wire(); },
     async edit(patch: Partial<WorkItemRecord>) { await journal.appendEntries({ kind: "collaboration.record", record: { ...journal.getCollaborationRecord("work-1"), ...patch } as WorkItemRecord }); },
     async sessionOnly(harness = "codex") {
       await journal.appendEntries([
@@ -258,8 +258,8 @@ async function cardlessAcceptanceFixture() {
   const directory = mkdtempSync(join(tmpdir(), "work-retry-acceptance-")); paths.push(directory);
   const journalPath = join(directory, "journal.ndjson");
   const receipts = new BrokerRequestReceipts(join(directory, "receipts"));
-  let journal = new FileBackedBrokerJournal(journalPath); await journal.load();
-  const durableStore = new BrokerDurableStore({ journal: { appendEntries: entries => journal.appendEntries(entries) },
+  let journal = new SpineFixture(journalPath);
+  const durableStore = new TestWriter({ journal: { appendEntries: entries => journal.appendEntries(entries) },
     projection: { applyEntries: async () => [] }, threadEvents: { publish() {} } });
   const dispatched: InvocationRequest[] = [];
   const createdSessions: Array<{ projectPath: string; host?: string; execution?: InvocationRequest["execution"] }> = [];
@@ -361,7 +361,7 @@ async function cardlessAcceptanceFixture() {
       queueOperatorSignal: () => {},
     });
     const retry = new BrokerWorkRetryService({
-      nodeId: "node-1", snapshot: () => journal.snapshot(), record: id => journal.getCollaborationRecord(id), durableStore,
+      nodeId: "node-1", snapshot: () => journal.snapshot(), record: id => journal.getCollaborationRecord(id), durableMessage: id => journal.getMessage(id), durableStore,
       apply: async () => {}, appendEvent: async () => {},
       accept: request => acceptance.accept(request),
     });
@@ -384,8 +384,8 @@ async function cardlessAcceptanceFixture() {
     async reopen() {
       await durableStore.flushProjectedEntries();
       await journal.close();
-      journal = new FileBackedBrokerJournal(journalPath);
-      await journal.load();
+      journal = new SpineFixture(journalPath);
+
       services = wire();
     },
     async close() { await durableStore.flushProjectedEntries(); await journal.close(); },

@@ -8,6 +8,7 @@ import {
   isDeadFlight,
   recordedFlightLiveness,
   type SupervisorDeadlines,
+  type MessageRecord,
 } from "@openscout/protocol";
 import { explicitReplyMatchesFlight } from "./broker-explicit-completion.js";
 import { isFinalReplyForInvocation } from "./broker-conversation-helpers.js";
@@ -54,6 +55,7 @@ type FlightLifecycleRuntime = {
 };
 
 type FlightLifecycleJournal = {
+  getMessage?: (id: string) => MessageRecord | undefined;
   getFlight?: (id: string) => FlightRecord | undefined;
   getCurrentFlightForInvocation?: (invocationId: string) => FlightRecord | undefined;
   visitDeliveries(visitor: (delivery: DeliveryIntent) => void | Promise<void>, options?: { activeOnly?: boolean }): Promise<void>;
@@ -355,7 +357,9 @@ export class BrokerFlightLifecycleService {
         if (flightToRecord.state === "completed" || (flightToRecord.state === "failed"
           && ["empty_reply", "empty_completed_output"].includes(String(flightToRecord.metadata?.failureStage)))) {
           const replyId = flightToRecord.metadata?.replyMessageId;
-          const reply = typeof replyId === "string" ? await readMessageRecord(this.options.runtime.snapshot().messages, replyId) : undefined;
+          const reply = typeof replyId === "string"
+            ? await readMessageRecord(this.options.runtime.snapshot().messages, replyId) ?? this.options.journal.getMessage?.(replyId)
+            : undefined;
           if (!reply || !isFinalReplyForInvocation(reply, invocation)
             || !explicitReplyMatchesFlight(reply, invocation, previous, this.options.runtime.snapshot().flights, this.options.journal.getFlight?.bind(this.options.journal))) {
             if (flightToRecord.metadata?.completedByBrokerReply === true) return;
@@ -554,9 +558,9 @@ export class BrokerFlightLifecycleService {
         },
         leaseOwner: null,
         leaseExpiresAt: null,
-      }, (current) => current === delivery
-        // Journal records are replaced, never mutated: rechecking identity under
-        // the writer rejects claims/completions that raced the stale read.
+      }, (current) => isDeepStrictEqual(current, delivery)
+        // Spine decodes each read separately. Compare all fields under the
+        // writer to reject a claim or completion that raced the stale read.
         && !(current.leaseOwner && typeof current.leaseExpiresAt === "number"
           && current.leaseExpiresAt > this.now()));
       if (changed) this.options.warn?.(`[openscout-runtime] reconciled stale local delivery ${delivery.id}: ${reason}`);

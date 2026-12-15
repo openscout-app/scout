@@ -263,3 +263,28 @@ export function formatRadarAge(ts?: number, ageSeconds?: number): string {
   if (sec < 86400 * 3) return `${Math.floor(sec / 3600)}h`;
   return `${Math.floor(sec / 86400)}d`;
 }
+
+type BriefAction = { kind: string; tool: string; text: string; status: string; count: number; detailed: boolean };
+
+/** Keep the broker's chronological order. Group only adjacent repetitions with the same outcome. */
+export function briefActionRows(actions: unknown[]): BriefAction[] {
+  const rows: BriefAction[] = [];
+  const clean = (value: unknown) => typeof value === "string" ? value.trim() : "";
+  for (const action of actions) {
+    const a = (action && typeof action === "object" ? action : {}) as Record<string, unknown>;
+    const kind = clean(a.kind) || "action";
+    const tool = clean(a.tool);
+    const summary = clean(action) || clean(a.summary);
+    const detail = (summary !== tool && summary) || clean(a.target);
+    const text = detail || tool || clean(a.kind);
+    if (!text) continue;
+    const status = clean(a.status);
+    const last = rows.at(-1);
+    if (last && last.kind === kind && last.tool === tool && last.text === text && last.status === status) {
+      last.count++;
+    } else {
+      rows.push({ kind, tool, text, status, count: 1, detailed: Boolean(detail) });
+    }
+  }
+  return rows;
+}

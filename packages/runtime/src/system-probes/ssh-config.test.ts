@@ -130,14 +130,14 @@ Host gitea
       `  Include ${join(ssh, "nested")}`,
       "Host mini arach-mini",
       "  HostName mini.example",
-      "  User arach",
+      "  User scout_fixture_user",
       `  IdentityFile ${join(root, "key")}`,
     ].join("\n"));
     const snapshot = await readSshConfig({ home: root, resolver: sshGResolver(join(ssh, "config"), root) });
     expect(snapshot.hosts.find((host) => host.alias === "box")?.hostName).toBe("actual.example");
     expect(snapshot.hosts.find((host) => host.alias === "mini")).toMatchObject({
       aliases: ["mini", "arach-mini"],
-      user: "arach",
+      user: "scout_fixture_user",
       identityFile: "~/key",
     });
   });

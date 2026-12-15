@@ -188,6 +188,7 @@ import type {
 import type { BrokerWorkOrchestrator } from "./broker-work-orchestrator.js";
 import type { BrokerBoardService } from "./broker-boards.js";
 import { WorkClaimConflictError } from "./broker-work-claims.js";
+import { BOARD_FILTERS } from "@openscout/protocol";
 import { WorkSwarmError } from "./broker-board-swarm.js";
 import { WorkUpdateConflictError } from "./broker-work-update.js";
 import type { DerivedWriteRequest, WorkClaimRequest, WorkLifecycle, WorkMoveRequest, WorkPlanMode, WorkPlanSpec, WorkReviewRequest, WorkSwarmPlanRequest, WorkTaskCheckpointRequest, WorkUpdateRequest } from "@openscout/protocol";
@@ -349,7 +350,7 @@ export type BrokerHttpJournal = {
  * whole-conversation upsert from a surface. These kinds are the crossing
  * point; nothing else is admitted here.
  */
-const CHANNEL_INVITE_COMMAND_KINDS = new Set<string>([
+export const CHANNEL_INVITE_COMMAND_KINDS = new Set<string>([
   "channel.member.remove",
   "channel.invite.create",
   "channel.invite.revoke",
@@ -3605,7 +3606,10 @@ export function createBrokerHttpRouter(
         return;
       }
       const closedSince = Number(url.searchParams.get("closedSince"));
+      const filter = BOARD_FILTERS.find(value => value === url.searchParams.get("filter"));
+      if (url.searchParams.has("filter") && !filter) throw new WorkLifecycleError(400, "Unknown board filter.");
       json(response, 200, deps.boards.read(decodeURIComponent(boardMatch[1]!), {
+        filter,
         closedSince: Number.isFinite(closedSince) && closedSince > 0 ? closedSince : undefined,
         ...(url.searchParams.has("perColumn") && { perColumn: Number(url.searchParams.get("perColumn")) }),
         ...(url.searchParams.has("column") && { column: url.searchParams.get("column")! }),

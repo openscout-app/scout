@@ -58,6 +58,7 @@ export type CollaborationWriteOptions = DurableCommitOptions & {
 };
 
 type DurableStore = {
+  getMessage?: (id: string) => MessageRecord | undefined;
   runWrite<T>(work: () => Promise<T>): Promise<T>;
   commitEntries(
     entries: BrokerJournalEntry | BrokerJournalEntry[],
@@ -698,7 +699,7 @@ export class BrokerDurableRecordStore {
   readonly correctMessage = async (channelId: string, messageId: string, actorId: string, canModerate: boolean, change: unknown): Promise<MessageRecord> =>
     this.options.durableStore.runWrite(async () => {
       const snapshot = this.options.runtime.peek();
-      const message = await readMessageRecord(snapshot.messages, messageId);
+      const message = await readMessageRecord(snapshot.messages, messageId) ?? this.options.durableStore.getMessage?.(messageId);
       const conversation = message ? snapshot.conversations[message.conversationId] : undefined;
       if (!message || (message.conversationId !== channelId && !(conversation?.kind === "thread" && conversation.parentConversationId === channelId))) {
         throw new ChatMessageCorrectionError(404, "Message is not available in this channel.");
@@ -742,7 +743,7 @@ export class BrokerDurableRecordStore {
       if (options.dedupeExisting) {
         const messages = this.options.runtime.peek().messages;
         if (!messages) throw new Error("Message history is unavailable for duplicate validation");
-        const existing = await readMessageRecord(messages, message.id);
+        const existing = await readMessageRecord(messages, message.id) ?? this.options.durableStore.getMessage?.(message.id);
         if (existing) {
           if (!isIdempotentMessageRetry(existing, message)) {
             throw new MessageIdConflictError(message.id);
@@ -897,7 +898,7 @@ export class BrokerDurableRecordStore {
         assertValidCollaborationEvent(work.event, work.record);
       }
       const message = options.message ? messageWithAcceptedFlight(options.message, flight) : undefined;
-      const existingMessage = message ? await readMessageRecord(snapshot.messages, message.id) : undefined;
+      const existingMessage = message ? await readMessageRecord(snapshot.messages, message.id) ?? this.options.durableStore.getMessage?.(message.id) : undefined;
       if (existingMessage && !isIdempotentMessageRetry(existingMessage, message!)) {
         throw new Error(`message id ${message!.id} is already assigned to a different record`);
       }

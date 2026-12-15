@@ -5,11 +5,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { FlightRecord, InvocationRequest, WorkItemRecord } from "@openscout/protocol";
 import { createInMemoryControlRuntime } from "./broker.js";
-import { BrokerDurableStore } from "./broker-durable-store.js";
+import { TestWriter } from "./test-helpers/spine-fixture.js";
 import { BrokerFlightLifecycleService } from "./broker-flight-lifecycle-service.js";
-import { FileBackedBrokerJournal, type BrokerJournalEntry } from "./broker-journal.js";
+import { SpineFixture, type BrokerJournalEntry } from "./test-helpers/spine-fixture.js";
 import { BrokerWorkItemStore } from "./broker-work-item-store.js";
-import { planHistoryRotation } from "./history-rotation.js";
 
 const directories: string[] = [];
 afterEach(() => { for (const path of directories.splice(0)) rmSync(path, { recursive: true, force: true }); });
@@ -28,8 +27,8 @@ async function fixture(followNewest = false) {
   const directory = mkdtempSync(join(tmpdir(), "scout-work-promotion-"));
   directories.push(directory);
   const path = join(directory, "journal.ndjson");
-  let journal = new FileBackedBrokerJournal(path);
-  await journal.load();
+  let journal = new SpineFixture(path);
+
   await journal.appendEntries({ kind: "invocation.record", invocation });
   let runtime = createInMemoryControlRuntime(journal.snapshot(), { localNodeId: "node-1" });
   let fault: "none" | "before" | "after" = "none";
@@ -37,11 +36,11 @@ async function fixture(followNewest = false) {
   let insideWriter = false;
   const warnings: unknown[] = [];
   const commits: BrokerJournalEntry[][] = [];
-  let durable: BrokerDurableStore;
+  let durable: TestWriter;
   let work: BrokerWorkItemStore;
   let lifecycle: BrokerFlightLifecycleService;
   function wire() {
-    durable = new BrokerDurableStore({
+    durable = new TestWriter({
       journal: { async appendEntries(entries) {
         const promotion = entries.some(entry => entry.kind === "collaboration.event.record" && entry.event.kind !== "created");
         if (promotion && fault === "before") throw new Error("injected promotion persistence failure");
@@ -50,7 +49,6 @@ async function fixture(followNewest = false) {
         if (promotion && fault === "after") throw new Error("injected failure after durable promotion");
         return retained;
       } },
-      projection: { async applyEntries() { expect(insideWriter).toBe(false); return []; } },
       threadEvents: { publish() {} },
     });
     work = new BrokerWorkItemStore({ runtime, durableStore: durable, durableFlight: id => journal.getFlight(id),
@@ -89,7 +87,7 @@ async function fixture(followNewest = false) {
     },
     async reopen() {
       await durable.flushProjectedEntries(); await journal.close();
-      journal = new FileBackedBrokerJournal(path); await journal.load();
+      journal = new SpineFixture(path);
       runtime = createInMemoryControlRuntime(journal.snapshot(), { localNodeId: "node-1" }); wire();
     },
     async close() { await durable.flushProjectedEntries(); await journal.close(); },
@@ -205,19 +203,16 @@ describe("durable terminal work promotion", () => {
     } finally { await f.close(); }
   });
 
-  test("terminal enrichment preserves the original intent and pending work pins history", async () => {
+  test("terminal enrichment preserves the original intent and recovery clears pending work", async () => {
     const f = await fixture();
     try {
       f.skip(true); await f.record(terminal());
       const original = f.runtime().flight("flight-1")?.metadata?.workPromotion;
       await f.record(terminal({ metadata: { newObservation: true, workPromotion: { status: "applied" } } }));
       expect(f.journal().getFlight("flight-1")?.metadata?.workPromotion).toEqual(original);
-      const plan = planHistoryRotation(f.journal().snapshot(), at + 1_000_000);
-      expect(plan.flightIds.has("flight-1")).toBe(false);
-      expect(plan.invocationIds.has(invocation.id)).toBe(false);
+      expect(f.journal().listPendingWorkPromotionFlights()).toHaveLength(1);
       await f.recover();
-      const settled = planHistoryRotation(f.journal().snapshot(), at + 1_000_000);
-      expect(settled.flightIds.has("flight-1")).toBe(true);
+      expect(f.journal().listPendingWorkPromotionFlights()).toHaveLength(0);
     } finally { await f.close(); }
   });
 });
@@ -287,7 +282,7 @@ describe("failed work follows its newest run", () => {
     try {
       await f.record(terminal({ state: "failed", output: undefined }));
       await seedSuccessor(f);
-      const manual = await f.editWork({ state: "waiting", waitingOn: { kind: "condition", label: "Human review of scope" } });
+      const manual = await f.editWork({ state: "waiting", nextMoveOwnerId: "operator", waitingOn: { kind: "condition", label: "Human review of scope" } });
       await f.work().reconcileFailedWorkItems([manual]);
       expect(f.runtime().collaborationRecord("work-1")).toEqual(manual);
       const done = await f.editWork({ state: "done", acceptanceState: "accepted" });

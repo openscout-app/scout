@@ -495,7 +495,9 @@ export function createBrokerDaemonTestHarness() {
         } : {}),
         ...input.env,
         ...(input.devInstance ? {
-          OPENSCOUT_INSTANCE: "dev-ask-restart-test",
+          // Darwin sockets are keyed by instance name even with an isolated root.
+          // Keep the name stable on restart and distinct across parallel runners.
+          OPENSCOUT_INSTANCE: `dev-test-${port}`,
           OPENSCOUT_INSTANCE_ROOT: root,
           OPENSCOUT_INSTANCE_REGISTRY: join(root, "instances"),
           OPENSCOUT_INSTANCE_PORT_BASE: String(port),
@@ -1208,6 +1210,7 @@ export function createBrokerDaemonTestHarness() {
     expectOpaqueNamedConversation,
     getJson,
     harnesses,
+    adminHeaders,
     postJson,
     postJsonStatus,
     readInvocationStreamSnapshot,

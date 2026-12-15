@@ -232,7 +232,7 @@ describe("Scout MCP Apps (previews, task lifecycle, persistent panel)", () => {
           state: "running",
           summary: `Editing ${sampleFile}`,
           startedAt: 1700000000000,
-          metadata: { sessionId: "sess-1", harness: "claude", workId: "work-abc123" },
+          metadata: { sessionId: "sess-1", harness: "claude", workId: "work-abc123", title: "Tracker polish" },
         }) as any,
         getInvocationContext: async (_brokerUrl, invocationId) =>
           invocationId === "inv-test-1" ? { prompt: "  Polish the tracker card.\nKeep it quiet.  ", targetNodeId: "node-local" } : null,
@@ -391,6 +391,7 @@ describe("Scout MCP Apps (previews, task lifecycle, persistent panel)", () => {
       expect(tailSc.topology?.kind).toBe("solo");
       expect(tailSc.topology?.isSwarm).toBe(false);
       expect(tailSc.files).toEqual([sampleFile]);
+      expect(tailSc.title).toBe("Tracker polish");
       expect(tailSc.prompt).toBe("Polish the tracker card.\nKeep it quiet.");
       expect(tailSc.hostIsLocal).toBe(true);
       expect(tailSc.hostName).toBe("air-local-openscout");
@@ -402,6 +403,7 @@ describe("Scout MCP Apps (previews, task lifecycle, persistent panel)", () => {
         arguments: { flightId: "flt-123", workId: "work-abc123", limit: 10 },
       });
       const workSc = (workRes as any).structuredContent;
+      expect(workSc.title).toBe("Tracker polish");
       expect(workSc.workId).toBe("work-abc123");
       expect(workSc.topology?.kind).toBe("solo");
       expect(workSc.topology?.isSwarm).toBe(false);

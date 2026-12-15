@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { resolveScoutBrokerUrl, watchScoutMessages } from "./service.ts";
@@ -18,11 +18,8 @@ beforeEach(() => {
   process.env.OPENSCOUT_BROKER_INTERNAL_URL = "http://watch-retention.test";
   process.env.OPENSCOUT_BROKER_URL = "http://watch-retention.test";
   process.env.OPENSCOUT_BROKER_SOCKET_PATH = join(fixtureHome, "absent.sock");
-  // Unix transport checks existence before connecting. Its only fallback is the
-  // fetch stub each test owns, never the developer's broker URL or live socket.
-  const socket = resolveBrokerSocketPathForBaseUrl(resolveScoutBrokerUrl());
-  expect(socket).toBe(join(fixtureHome, "absent.sock"));
-  expect(existsSync(socket!)).toBe(false);
+  // The fake remote URL must use the owned fetch stub, never a local socket.
+  expect(resolveBrokerSocketPathForBaseUrl(resolveScoutBrokerUrl())).toBeNull();
 });
 afterEach(() => {
   globalThis.fetch = originalFetch;

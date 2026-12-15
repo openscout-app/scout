@@ -17,7 +17,7 @@ import {
   type NodeDefinition,
 } from "@openscout/protocol";
 
-import type { BrokerJournalEntry } from "./broker-journal.js";
+import type { BrokerJournalEntry } from "./test-helpers/spine-fixture.js";
 import type { BrokerInvocationDispatchJob } from "./broker-dispatch-job.js";
 import {
   BrokerMeshHttpService,
@@ -25,8 +25,6 @@ import {
 } from "./broker-mesh-http-service.js";
 import { createInMemoryControlRuntime } from "./broker.js";
 import { SQLiteControlPlaneStore } from "./sqlite-store.js";
-import { ControlPlaneHistoryStore } from "./control-plane-history-store.js";
-import { emptyHistoryRotationPlan } from "./history-rotation.js";
 import type {
   MeshCollaborationEventBundle,
   MeshCollaborationRecordBundle,
@@ -351,9 +349,6 @@ function archivedFixture() {
   historyCleanups.push(() => rmSync(root, { recursive: true, force: true }));
   const store = new SQLiteControlPlaneStore(join(root, "control.sqlite"));
   historyCleanups.push(() => store.close());
-  const history = new ControlPlaneHistoryStore(join(root, "history"));
-  historyCleanups.push(() => history.close());
-  store.configureHistory(join(root, "history"));
   store.upsertNode(node());
   store.upsertNode(node({ id: "node-local" }));
   store.upsertActor(actor());
@@ -370,20 +365,8 @@ function archivedFixture() {
   store.recordMessage(request);
   store.recordInvocation(originalInvocation);
   store.recordFlight(originalFlight);
-  const runtime = createInMemoryControlRuntime(store.loadSnapshot());
   const expected = store.readInvocationSnapshot(originalInvocation.id);
   const expectedMessage = store.readMessages([request.id]).get(request.id);
-  const plan = emptyHistoryRotationPlan();
-  plan.messageIds.add(request.id); plan.invocationIds.add(originalInvocation.id); plan.flightIds.add(originalFlight.id);
-  const published = store.publishHistoryRotation(plan, history);
-  expect(published.publication).not.toBeNull();
-  const removed = store.removePublishedHistory(published.publication!, published.published, history);
-  expect(removed.blocked).toEqual([]);
-  runtime.applyHistoryRotation(removed.removed);
-  expect(runtime.flightForInvocation(originalInvocation.id)).toBeUndefined();
-  expect(runtime.message(request.id)).toBeUndefined();
-  expect(store.writerDb.query("SELECT 1 FROM flights WHERE id=?1").get(originalFlight.id)).toBeNull();
-  expect(store.writerDb.query<{ body: string }>("SELECT body FROM messages WHERE id=?1").get(request.id)?.body).toBe("");
   const harness = createHarness({
     invocationSnapshotFor: async id => {
       const snapshot = store.readInvocationSnapshot(id);
@@ -395,7 +378,7 @@ function archivedFixture() {
 }
 
 describe("BrokerMeshHttpService", () => {
-  test("an exact retry after physical history relocation returns the original terminal flight without dispatch or rehydration", async () => {
+  test("an exact retry with only durable storage populated returns the original terminal flight without dispatch or rehydration", async () => {
     const { harness, store, request, originalInvocation, expected, expectedMessage } = archivedFixture();
     const result = await harness.service.receiveInvocationBundle(invocationBundle({ invocation: originalInvocation, message: request }));
     expect(result).toEqual({ status: 200, body: { ok: true, duplicate: true, flight: expected.flight } });

@@ -102,7 +102,7 @@ export class BrokerMeshHttpService {
       if (bundle.conversation.authorityNodeId === this.deps.nodeId && bundle.message.attachments?.some(a => a.blob !== undefined)
         && (!existingMessage || !sameCanonicalMessage(existingMessage, bundle.message))) throw new Error("attachment_inline_write_required");
       if (bundle.conversation.authorityNodeId === this.deps.nodeId
-        && !this.deps.recordAuthorityMessage && existingMessage && !sameCanonicalMessage(existingMessage, bundle.message)) {
+        && existingMessage && !sameCanonicalMessage(existingMessage, bundle.message)) {
         throw new Error(`mesh message ${bundle.message.id} conflicts with existing record`);
       }
       const bundleEntries = await this.deps.applyMeshBundle(bundle, {

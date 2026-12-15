@@ -58,6 +58,7 @@ const ToggleAuxPaneResult = z.object({ isError: z.boolean().optional() }).passth
 const app = new App({ name: "Scout Show Preview", version: "0.4.0" }, {});
 
 let showData: ShowPayload = {};
+let feedback = "";
 let selectedPath: string | null = null;
 let preview: PreviewPayload | null = null;
 let loadingPreview = false;
@@ -568,16 +569,36 @@ function render() {
                     (q, idx) =>
                       `<div class="q-row">
                         <span class="q-text">${escapeHtml(q)}</span>
-                        ${canMessage ? `<button class="btn" data-q-idx="${idx}" type="button">Answer</button>` : ""}
+                        ${canMessage && showData.audience !== "Canvas" ? `<button class="btn" data-q-idx="${idx}" type="button">Answer</button>` : ""}
                       </div>`,
                   )
                   .join("")}
               </div>
+              ${showData.audience === "Canvas" && canMessage ? `<form class="flight-dock" id="feedback">
+                <input class="flight-dock-input" aria-label="Review feedback" maxlength="2000" required placeholder="Add feedback…" value="${escapeHtml(feedback)}" />
+                <button class="flight-dock-btn" type="submit">Send to chat</button>
+              </form>` : ""}
             </div>`
           : ""
       }
     </div>
   `;
+  const form = document.querySelector<HTMLFormElement>("#feedback");
+  form?.addEventListener("input", () => { feedback = form.querySelector("input")!.value; });
+  form?.addEventListener("submit", async event => {
+    event.preventDefault();
+    if (!feedback.trim()) return;
+    form.querySelector("button")!.disabled = true;
+    try {
+      const result = await app.sendMessage({ role: "user", content: [{ type: "text", text: `Feedback on ${displayTitle}: ${feedback.trim()}` }] });
+      if (result.isError) throw new Error();
+      feedback = "";
+      notice = "Feedback sent to chat.";
+    } catch {
+      notice = "Could not send. Copy your feedback into chat.";
+    }
+    render();
+  });
 
   document.getElementById("btn-url")?.addEventListener("click", () => {
     if (showData.url) void app.openLink({ url: showData.url });
@@ -699,6 +720,9 @@ app.ontoolinput = ({ arguments: args }) => {
     questions: Array.isArray(a.questions) ? a.questions : [],
     audience: typeof a.audience === "string" ? a.audience : undefined,
   };
+  feedback = "";
+  preview = null;
+  notice = null;
   selectedPath = paths[0] ?? null;
   render();
 };
@@ -707,7 +731,8 @@ app.ontoolresult = (result) => {
   const sc = ((result as any)?.structuredContent ?? {}) as ShowPayload;
   showData = { ...showData, ...sc };
   const first = showData.paths?.[0] ?? null;
-  selectedPath = selectedPath ?? first;
+  selectedPath = sc.audience === "Canvas" ? null : selectedPath ?? first;
+  if (result.isError) notice = "Could not preview this artifact. Try inline content or a workspace file.";
   if (sc.initialPreview) {
     preview = sc.initialPreview;
   }

@@ -74,6 +74,9 @@ const MIN_RUNAWAY_DELTA_BYTES = 25 * MIB;
  * store can be introduced without declaring its storage tier and budget owner.
  */
 export const REGISTERED_RUNTIME_SQLITE_STORES = Object.freeze({
+  "spine.sqlite": { tier: "hot", owner: "controlPlaneLive" },
+  "tool-use-index.sqlite": { tier: "cold", owner: "toolUseIndex" },
+  "legacy-copy.sqlite": { tier: "ephemeral", owner: "spineReplay" },
   "control-plane.sqlite": { tier: "hot", owner: "controlPlaneLive" },
   "catalog.sqlite": { tier: "hot", owner: "controlPlaneLive" },
   "quarantine.sqlite": { tier: "hot", owner: "controlPlaneLive" },

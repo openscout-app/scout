@@ -11,15 +11,14 @@ import {
 } from "@openscout/protocol";
 
 import { BrokerDurableActionHttpService } from "./broker-durable-action-http-service.js";
-import { BrokerDurableStore } from "./broker-durable-store.js";
-import { FileBackedBrokerJournal } from "./broker-journal.js";
+import { TestWriter } from "./test-helpers/spine-fixture.js";
+import { SpineFixture } from "./test-helpers/spine-fixture.js";
 import {
   ManualReviewOccurrenceError,
   ManualReviewOccurrenceService,
   manualReviewIdempotencyKey,
   manualReviewOccurrenceId,
 } from "./manual-review-occurrences.js";
-import { RecoverableSQLiteProjection } from "./sqlite-projection.js";
 import { SQLiteControlPlaneStore } from "./sqlite-store.js";
 
 const NODE = "node-local";
@@ -52,16 +51,10 @@ function reviewRequest(overrides: Partial<ManualReviewOccurrenceRequest> = {}): 
 
 /** The journal, the SQLite projection and the writer, wired as the broker wires them. */
 async function openRuntime(root: string, now: () => number = () => 1_000) {
-  const journal = new FileBackedBrokerJournal(join(root, "broker-journal.jsonl"));
-  await journal.load();
+  const journal = new SpineFixture(join(root, "broker-journal.jsonl"));
+
   const dbPath = join(root, "control-plane.sqlite");
-  const projection = new RecoverableSQLiteProjection(dbPath, journal, {
-    conversationFeedPublishDelayMs: 0,
-    conversationThreadPublishDelayMs: 0,
-  });
-  await projection.warm();
-  await projection.flush();
-  const durable = new BrokerDurableStore({ journal, projection, threadEvents: { publish() {} } });
+  const durable = journal;
   const getDurableAction = (actionId: string) => journal.getDurableAction(actionId);
   return {
     journal,
@@ -81,14 +74,12 @@ async function openRuntime(root: string, now: () => number = () => 1_000) {
       getDurableAction,
     }),
     async close(): Promise<void> {
-      await durable.flushProjectedEntries();
-      projection.close();
       await journal.close();
     },
   };
 }
 
-async function journaledActions(journal: FileBackedBrokerJournal): Promise<DurableAction[]> {
+async function journaledActions(journal: SpineFixture): Promise<DurableAction[]> {
   const actions: DurableAction[] = [];
   for (const entry of await journal.readEntries()) {
     if (entry.kind === "durable.action.record") actions.push(entry.action);
@@ -97,7 +88,7 @@ async function journaledActions(journal: FileBackedBrokerJournal): Promise<Durab
 }
 
 /** What was journaled, without the projection's own replay markers. */
-async function journaledKinds(journal: FileBackedBrokerJournal): Promise<string[]> {
+async function journaledKinds(journal: SpineFixture): Promise<string[]> {
   return (await journal.readEntries()).map((entry) => entry.kind).filter((kind) => kind !== "journal.replay_barrier");
 }
 
@@ -186,7 +177,8 @@ describe("manual review occurrences", () => {
     expect(replayed.occurrence).toEqual(recorded.occurrence);
     expect(replayed.occurrence.input.version).toBe("3");
     expect(replayed.occurrence.artifact.revision).toBe(HEAD_A);
-    expect(await journaledActions(reopened.journal)).toHaveLength(1);
+    expect(await journaledActions(reopened.journal)).toHaveLength(0);
+    expect(reopened.journal.listDurableActions()).toHaveLength(1);
 
     await reopened.close();
     const projected = readProjected(reopened.dbPath, (store) => store.getDurableActionByIdempotencyKey({
@@ -280,7 +272,8 @@ describe("manual review occurrences", () => {
       expect(refused.occurrence).toBeUndefined();
     }
 
-    expect(await journaledActions(runtime.journal)).toHaveLength(older.length + 1);
+    expect(await journaledActions(runtime.journal)).toHaveLength(1);
+    expect(runtime.journal.listDurableActions()).toHaveLength(older.length + 1);
     for (const action of older) expect(runtime.journal.getDurableAction(action.id)).toEqual(action);
 
     await runtime.close();

@@ -1,11 +1,7 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { registerSecretValue } from "@openscout/agent-sessions/secret-redaction";
 import type { FlightRecord, MessageRecord } from "@openscout/protocol";
 import { isIdempotentMessageRetry } from "./broker-message-idempotency.js";
-import { BrokerQuarantine } from "./broker-quarantine.js";
 import {
   BrokerInvocationResultDeliveryService,
   createInvocationResultReplyIntent,
@@ -86,18 +82,15 @@ function harness(options: {
 }
 
 describe("BrokerInvocationResultDeliveryService", () => {
-  test("malformed pending reply is durably quarantined without blocking another session or changing its source", async () => {
-    const directory = mkdtempSync(join(tmpdir(), "scout-result-quarantine-"));
-    const path = join(directory, "quarantine.sqlite");
-    let ledger = new BrokerQuarantine(path);
-    try {
+  test("malformed pending reply is handed to quarantine without blocking another session or changing its source", async () => {
+    const preserved: unknown[] = [];
+    {
       const original = resultFlight("bad");
       const malformed = { ...original, output: "canonical output differs from pending reply" };
       const stored = structuredClone(malformed);
       let preserves = 0;
       const h = harness({ flights: [malformed, resultFlight("good")], concurrency: 1,
-        quarantineRecord: (entry, reason) => { preserves++; return ledger.preserve({ kind: entry.kind, reason,
-          bytes: Buffer.from(JSON.stringify(entry)), source: { path: "fixture-broker.ndjson" }, entries: [entry] }); },
+        quarantineRecord: (entry, reason) => { preserves++; preserved.push(structuredClone(entry)); expect(reason).toBeTruthy(); },
       });
       const service = h.createService();
       expect(service.recover(h.flights.values()).scheduled).toBe(2);
@@ -108,23 +101,18 @@ describe("BrokerInvocationResultDeliveryService", () => {
       expect(h.flights.get("bad")).toEqual(stored);
       expect(h.postAttempts.map(message => message.metadata?.invocationId)).toEqual(["good"]);
       expect(h.warnings).toEqual([]);
-      const warning = ledger.list()[0]!;
-      expect(warning.scope.recordIds).toContain(malformed.id);
-      expect(warning.scope.invocationIds).toContain("bad");
-      expect(JSON.parse(Buffer.from(ledger.read(warning.id)!.payload, "base64").toString())).toEqual({ kind: "flight.record", flight: stored });
-      ledger.acknowledge(warning.id);
-      ledger.close();
-      ledger = new BrokerQuarantine(path);
+      expect(preserved).toEqual([{ kind: "flight.record", flight: stored }]);
+      // A new service has no in-memory suppression and must preserve the evidence again.
       expect(await h.createService().deliver("bad")).toBe("quarantined");
       expect(preserves).toBe(2);
-      expect(ledger.status()).toMatchObject({ openCount: 0, acknowledgedCount: 1 });
+      expect(preserved).toHaveLength(2);
       expect(h.postAttempts).toHaveLength(1);
       expect(h.flights.get("bad")).toEqual(stored);
       // A validated repair is a different record; acknowledgement alone above
       // neither modified the source nor authorized sending an invalid reply.
       h.flights.set("bad", original);
       expect(await service.deliver("bad")).toBe("delivered");
-    } finally { ledger.close(); rmSync(directory, { recursive: true, force: true }); }
+    }
   });
 
   test("failed quarantine persistence retains pending evidence and releases the worker for a valid reply", async () => {

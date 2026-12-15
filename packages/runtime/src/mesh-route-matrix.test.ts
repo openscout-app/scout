@@ -40,11 +40,23 @@ describe("mesh route matrix", () => {
   // previous policy with the same lookup algorithm, including parameter matching.
   const newlyRegistered = [
     "GET /v1/attachments/capability", "POST /v1/attachments/read",
-    "POST /v1/messages/with-attachments", "GET /v1/history/records",
+    "POST /v1/messages/with-attachments",
+  ];
+  const retired = [
+    "GET /v1/history/records",
     "GET /v1/history/records/:kind/:id", "GET /v1/quarantine",
     "GET /v1/quarantine/:id", "POST /v1/quarantine/:id/acknowledge",
     "POST /v1/quarantine/:id/defer", "POST /v1/quarantine/:id/retry",
   ];
+  for (const route of retired) {
+    test(`retired routes remain inaccessible to mesh peers: ${route}`, () => {
+      const [method, pattern] = route.split(" ");
+      const tier = meshRouteTierFor(method!, pattern!.replace(/:[^/]+/g, "sample"));
+      expect(meshRouteMatrixEntries()[route]).toBeUndefined();
+      expect(tier).toBe("local");
+      expect(grantSatisfiesRouteTier("control", tier)).toBe(false);
+    });
+  }
   for (const route of newlyRegistered) {
     test(`registration preserves the previous default-local tier: ${route}`, () => {
       const matrix = meshRouteMatrixEntries();

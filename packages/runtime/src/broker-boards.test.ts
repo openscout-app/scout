@@ -4,8 +4,7 @@ import type { CollaborationEvent, CollaborationRecord, FlightRecord, InvocationR
 
 import { createInMemoryControlRuntime } from "./broker.js";
 import { BrokerBoardService, type BoardRegistryView } from "./broker-boards.js";
-import { BrokerDurableStore } from "./broker-durable-store.js";
-import type { BrokerJournalEntry } from "./broker-journal.js";
+import { boardTestStore } from "./test-support/board-store.js";
 import { BrokerWorkLifecycleService, WorkLifecycleError, WorkLifecycleRegistry } from "./broker-work-lifecycles.js";
 
 function workItem(input: Partial<WorkItemRecord> = {}): WorkItemRecord {
@@ -25,11 +24,7 @@ function invocation(id: string, workId: string): InvocationRequest {
 async function setup(records: CollaborationRecord[]) {
   const runtime = createInMemoryControlRuntime({}, { localNodeId: "node-1" });
   for (const record of records) await runtime.upsertCollaboration(record);
-  const durableStore = new BrokerDurableStore({
-    journal: { async appendEntries(entries: BrokerJournalEntry[]) { return entries; } },
-    projection: { async applyEntries() { return []; } },
-    threadEvents: { publish() {} },
-  });
+  const durableStore = boardTestStore();
   const registry = new WorkLifecycleRegistry();
   const work = new BrokerWorkLifecycleService({
     registry, durableStore, runtime,
@@ -115,7 +110,7 @@ describe("boards", () => {
       createdAt: 100, updatedAt: 200, lastMeaningfulAt: 400, lastMeaningfulSummary: "Wrote the join",
       source: { adapterId: "vercel-board", instanceId: "team-1", workItemId: "task-9", url: "https://example.test/t/9" },
       activeFlight: { id: "flt-1", state: "running", harness: "claude", sessionId: "sess-1", startedAt: 300 },
-      claim: null,
+      claim: null, filters: [],
     });
     expect(read.cards[1]).toMatchObject({
       workId: "parent-1", column: "doing", parentId: null, parentTitle: null, summary: null, priority: null,
@@ -185,6 +180,33 @@ describe("boards", () => {
     expect(second.page?.nextByColumn).toEqual({});
     expect(() => boards.read("default", { ...query, column: "waiting", cursor })).toThrow("Invalid cursor");
     expect(() => boards.read("default", { ...query, column: "done", cursor: "bad" })).toThrow("Invalid cursor");
+  });
+
+  test("filters before paging, scopes cursors and separates station, lease and dependency state", async () => {
+    const placement = (station: string, reviewPending = false) => ({ workPlacement: { lifecycleId: "scout.default", station, reviewPending } });
+    const claim = (leaseExpiresAt: number) => ({ workClaim: { claimantId: "agent-1", leaseGeneration: 1, claimedAt: 1, renewedAt: 1, leaseExpiresAt } });
+    const { boards, view } = await setup([
+      workItem({ id: "backlog", metadata: placement("backlog") }),
+      workItem({ id: "pending", metadata: placement("ready", true) }),
+      workItem({ id: "held", metadata: claim(20_000) }),
+      workItem({ id: "flying" }),
+      workItem({ id: "review", state: "review" }),
+      workItem({ id: "done", state: "done" }),
+      workItem({ id: "expired", metadata: claim(9_999), updatedAt: 90, createdAt: 10 }),
+      workItem({ id: "open", updatedAt: 90, createdAt: 10 }),
+      workItem({ id: "wait", state: "waiting", waitingOn: { kind: "condition", label: "Approval" }, metadata: claim(20_000) }),
+    ]);
+    view.invocations = { i: invocation("i", "flying") };
+    view.flights = { f: { id: "f", invocationId: "i", state: "running" } as FlightRecord };
+    const first = boards.read("default", { filter: "ready", perColumn: 1 });
+    expect(first.filterCounts).toEqual({ ready: 2, blocked: 1, claimed: 2 });
+    expect(first.page).toMatchObject({ totalCount: 2, columnCounts: { ready: 2 } });
+    expect(first.cards.map(c => c.workId)).toEqual(["expired"]);
+    const next = { column: "ready", cursor: first.page!.nextByColumn.ready!, perColumn: 1 };
+    expect(boards.read("default", { ...next, filter: "ready" }).cards.map(c => c.workId)).toEqual(["open"]);
+    expect(() => boards.read("default", { ...next, filter: "claimed" })).toThrow("Invalid cursor");
+    expect(boards.read("default", { filter: "blocked" }).cards).toMatchObject([{ workId: "wait", waitingOn: "Approval" }]);
+    expect(boards.read("default", { filter: "ready", limit: 1 }).cards).toHaveLength(1);
   });
 
   test("an unknown board is a 404", async () => {
