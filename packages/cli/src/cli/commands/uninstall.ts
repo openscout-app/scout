@@ -545,23 +545,49 @@ function appSteps(deps: UninstallDependencies): { quit: UninstallStep[]; remove:
   return { quit, remove };
 }
 
+/** A launch agent plist's `Label`, or null when it cannot be read. */
+function launchAgentLabel(deps: UninstallDependencies, plistPath: string): string | null {
+  const result = deps.run("plutil", ["-extract", "Label", "raw", "-o", "-", plistPath]);
+  return result.status === 0 ? result.stdout.trim() || null : null;
+}
+
+function isScoutLaunchAgentLabel(label: string): boolean {
+  return label === SCOUT_COMPUTER_LAUNCHD_LABEL || isRetiredScoutLaunchdLabel(label);
+}
+
 /**
  * Scout's own launch agents besides the runtime service: Scout Computer's
  * (app.openscout.scout.computer, which runs ScoutComputerAgent from inside
  * Scout.app), and retired `dev.openscout*` ones. Each is unloaded before the
  * app quits, so launchd does not start the agent again from a bundle that is
- * about to go, and its plist is removed. Only exact `.plist` files whose label
- * is Scout's are touched; disabled or backup copies are left alone.
+ * about to go, and its plist is removed.
+ *
+ * A file name only nominates a plist. Ownership is its `Label`: a plist whose
+ * Label is not Scout's, or cannot be read, is left alone, and launchctl is
+ * given the Label it declares. Disabled or backup copies are not nominated.
  */
 function launchAgentSteps(deps: UninstallDependencies): UninstallStep[] {
   const directory = join(deps.home, "Library", "LaunchAgents");
   const steps: UninstallStep[] = [];
   for (const name of listDir(directory)) {
     if (!name.endsWith(".plist")) continue;
-    const label = name.slice(0, -".plist".length);
-    const isComputer = label === SCOUT_COMPUTER_LAUNCHD_LABEL;
-    if (!isComputer && !isRetiredScoutLaunchdLabel(label)) continue;
+    if (!isScoutLaunchAgentLabel(name.slice(0, -".plist".length))) continue;
     const path = join(directory, name);
+    const label = launchAgentLabel(deps, path);
+    if (!label || !isScoutLaunchAgentLabel(label)) {
+      steps.push({
+        id: `launch-agent:${name}`,
+        category: "service",
+        title: `Launch agent ${name}`,
+        path,
+        state: "skipped",
+        detail: label
+          ? `Its Label is ${label}, not a Scout launch agent; left alone.`
+          : "Its Label cannot be read; left alone.",
+      });
+      continue;
+    }
+    const isComputer = label === SCOUT_COMPUTER_LAUNCHD_LABEL;
     steps.push({
       id: `launch-agent:${label}`,
       category: "service",

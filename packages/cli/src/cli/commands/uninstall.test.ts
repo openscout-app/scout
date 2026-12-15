@@ -332,6 +332,10 @@ describe("scout uninstall", () => {
         appCandidates: ["Scout.app", "Scout Desktop.app", "OpenScout.app", "ScoutMenu.app"].map((name) => join(applications(), name)),
         run: (command, args) => {
           calls.push([command, ...args]);
+          if (command === "plutil" && args[1] === "Label") {
+            const label = /label:(\S+)/.exec(readFileSync(args.at(-1)!, "utf8"))?.[1];
+            return label ? { status: 0, stdout: `${label}\n`, stderr: "" } : { status: 1, stdout: "", stderr: "Could not extract value" };
+          }
           if (command === "plutil") {
             const id = /id:(\S+)/.exec(readFileSync(args.at(-1)!, "utf8"))?.[1] ?? "";
             return { status: 0, stdout: `${id}\n`, stderr: "" };
@@ -396,10 +400,10 @@ describe("scout uninstall", () => {
     test("unloads Scout Computer's launch agent and retired dev.openscout ones before quitting the app", async () => {
       bundle("Scout.app", "app.openscout.desktop");
       const agents = join(home, "Library", "LaunchAgents");
-      write(join(agents, "app.openscout.scout.computer.plist"));
-      write(join(agents, "dev.openscout.plist"));
-      write(join(agents, "dev.openscout.broker-fallback.plist.disabled-20260627"));
-      write(join(agents, "com.example.other.plist"));
+      write(join(agents, "app.openscout.scout.computer.plist"), "label:app.openscout.scout.computer");
+      write(join(agents, "dev.openscout.plist"), "label:dev.openscout");
+      write(join(agents, "dev.openscout.broker-fallback.plist.disabled-20260627"), "label:dev.openscout.broker-fallback");
+      write(join(agents, "com.example.other.plist"), "label:com.example.other");
       const d = appDeps();
       const plan = buildUninstallPlan(d, { deleteData: false });
       const order = plan.steps.map((step) => step.id);
@@ -417,9 +421,35 @@ describe("scout uninstall", () => {
       expect(results.some((row) => row.id === "launch-agent:com.example.other")).toBe(false);
     });
 
+    test("launch agent ownership is the plist's Label, not its file name", async () => {
+      const agents = join(home, "Library", "LaunchAgents");
+      const disguised = join(agents, "app.openscout.scout.computer.plist");
+      const unreadable = join(agents, "dev.openscout.plist");
+      const renamed = join(agents, "dev.openscout.old-name.plist");
+      write(disguised, "label:com.example.other");
+      write(unreadable, "no label here");
+      write(renamed, "label:dev.openscout.broker");
+      const d = appDeps();
+      const plan = buildUninstallPlan(d, { deleteData: false });
+      expect(plan.steps.find((step) => step.id === "launch-agent:app.openscout.scout.computer.plist")).toMatchObject({
+        state: "skipped", detail: "Its Label is com.example.other, not a Scout launch agent; left alone.",
+      });
+      expect(plan.steps.find((step) => step.id === "launch-agent:dev.openscout.plist")).toMatchObject({
+        state: "skipped", detail: "Its Label cannot be read; left alone.",
+      });
+      const results = await executeUninstallPlan(plan, d);
+      expect(byId(results, "launch-agent:dev.openscout.broker")?.status).toBe("removed");
+      // launchctl gets the Label the plist declares, not one derived from its name.
+      const bootouts = calls.filter((call) => call[0] === "launchctl").map((call) => call.slice(1));
+      expect(bootouts).toEqual([["bootout", "gui/501/dev.openscout.broker"]]);
+      expect(existsSync(disguised)).toBe(true);
+      expect(existsSync(unreadable)).toBe(true);
+      expect(existsSync(renamed)).toBe(false);
+    });
+
     test("a dev instance leaves the apps and launch agents alone", () => {
       bundle("Scout.app", "app.openscout.desktop");
-      write(join(home, "Library", "LaunchAgents", "app.openscout.scout.computer.plist"));
+      write(join(home, "Library", "LaunchAgents", "app.openscout.scout.computer.plist"), "label:app.openscout.scout.computer");
       const d = appDeps({ env: { HOME: home, OPENSCOUT_INSTANCE: "dev", OPENSCOUT_SUPPORT_DIRECTORY: support } });
       const plan = buildUninstallPlan(d, { deleteData: false });
       expect(plan.steps.some((step) => step.category === "app" || step.id.startsWith("launch-agent:"))).toBe(false);

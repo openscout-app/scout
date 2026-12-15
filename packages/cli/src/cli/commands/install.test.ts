@@ -1421,6 +1421,10 @@ function desktopHarness(
     run: (command, args) => {
       const target = args.at(-1) ?? "";
       const bundle = target.endsWith("/Contents/Info.plist") ? target.slice(0, -"/Contents/Info.plist".length) : target;
+      if (command === "plutil" && args[1] === "CFBundleIdentifier" && existsSync(target)
+        && readFileSync(target, "utf8").includes("id:unreadable")) {
+        return failed("Could not extract value");
+      }
       const id = (command === "plutil" && args[1] === "CFBundleIdentifier") || (command === "codesign" && args[0] === "-dvv")
         ? idFor(bundle)
         : null;
@@ -1563,6 +1567,38 @@ describe("Scout Desktop install target", () => {
     expect(downloaded(world)).toEqual([]);
   });
 
+  test("refuses to replace a Scout.app whose bundle id cannot be read", async () => {
+    for (const setup of [
+      (world: DesktopWorld) => mkdirSync(join(world.desktopPath, "Contents"), { recursive: true }),
+      (world: DesktopWorld) => installDesktop(world, "old id:unreadable"),
+    ]) {
+      const world = desktopWorld();
+      setup(world);
+      const { context } = captureContext();
+      await expect(runAppInstallCommand(context, [], desktopHarness(world))).rejects.toThrow(
+        `refusing to replace ${world.desktopPath}: its bundle id cannot be read, so it is not known to be Scout Desktop. `
+          + "Move it aside and retry, or rerun with --force to replace it.",
+      );
+      expect(existsSync(world.desktopPath)).toBe(true);
+      expect(downloaded(world)).toEqual([]);
+    }
+  });
+
+  test("--force replaces a bundle whose id cannot be read, but never a foreign one", async () => {
+    const world = desktopWorld();
+    installDesktop(world, "old id:unreadable");
+    const { context, stdout } = captureContext();
+    await runAppInstallCommand(context, ["--force"], desktopHarness(world));
+    expect(parseJsonOutput(stdout)).toMatchObject({ installed: "0.2.70", bundlePath: world.desktopPath });
+    expect(readFileSync(join(world.desktopPath, "Contents", "Info.plist"), "utf8")).toBe("new");
+
+    const foreign = desktopWorld();
+    installDesktop(foreign, "old id:com.example.other");
+    await expect(runAppInstallCommand(captureContext().context, ["--force"], desktopHarness(foreign)))
+      .rejects.toThrow(`refusing to replace ${foreign.desktopPath}: it is bundle id com.example.other, not Scout Desktop`);
+    expect(readFileSync(join(foreign.desktopPath, "Contents", "Info.plist"), "utf8")).toBe("old id:com.example.other");
+  });
+
   test("the retired Swift app never replaces Scout Desktop", async () => {
     const world = desktopWorld();
     installDesktop(world, "old");
@@ -1655,6 +1691,25 @@ describe("Scout Desktop release feed", () => {
       ghRelease: "fail",
     }))).rejects.toThrow("the release feed carries no sha256");
     expect(downloaded(world)).toEqual([]);
+  });
+
+  test("keeps the feed's sha256 when GitHub lists the asset without a digest", async () => {
+    const body = Buffer.from("signed-openscout-dmg");
+    const hex = createHash("sha256").update(body).digest("hex");
+    const undigested = () => [releaseAsset(DESKTOP_DMG, { size: body.length, digest: null })];
+
+    const tampered = desktopWorld({ assets: undigested() });
+    await expect(runAppInstallCommand(captureContext().context, [], desktopHarness(tampered, {
+      feed: feedFor("0.2.70", DESKTOP_DMG, { sha256: "0".repeat(64) }),
+    }))).rejects.toThrow(`download digest mismatch for ${DESKTOP_DMG}`);
+    expect(existsSync(tampered.desktopPath)).toBe(false);
+
+    const world = desktopWorld({ assets: undigested() });
+    const { context, stdout } = captureContext();
+    await runAppInstallCommand(context, [], desktopHarness(world, {
+      feed: feedFor("0.2.70", DESKTOP_DMG, { sha256: hex }),
+    }));
+    expect(parseJsonOutput(stdout)).toMatchObject({ status: "installed", installed: "0.2.70" });
   });
 
   test("a feed sha256 that disagrees with GitHub's digest fails the install", async () => {
@@ -1761,6 +1816,34 @@ describe("scout app update", () => {
     expect(result.apps.map((entry) => [entry.bundlePath, entry.status])).toEqual([[world.desktopPath, "installed"]]);
     expect(existsSync(world.desktopPath)).toBe(true);
     expect(existsSync(world.legacyDesktopPath)).toBe(false);
+  });
+
+  test("Scout Desktop under its earlier name and the Swift app at Scout.app: Desktop replaces it once", async () => {
+    const world = desktopWorld();
+    installDesktop(world, `old id:${OPENSCOUT_APP_BUNDLE_ID}`);
+    installDesktop(world, "old", world.legacyDesktopPath);
+    const harness = desktopHarness(world);
+    const shared = { ...harness, appPaths: { desktop: world.desktopPath, legacy: world.desktopPath } };
+    expect(findInstalledApps(shared).map((entry) => [entry.app, entry.bundlePath])).toEqual([
+      ["desktop", world.legacyDesktopPath],
+      ["legacy", world.desktopPath],
+    ]);
+
+    const checked = captureContext();
+    const check = await runAppUpdateCommand(checked.context, ["--check"], shared);
+    expect(check.apps.map((entry) => [entry.bundlePath, entry.status])).toEqual([
+      [world.legacyDesktopPath, "update-available"],
+    ]);
+
+    const { context, stderr } = captureContext();
+    const result = await runAppUpdateCommand(context, [], shared);
+    expect(result.apps.map((entry) => [entry.bundlePath, entry.status])).toEqual([[world.desktopPath, "updated"]]);
+    expect(stderr).toContain(
+      `Scout Desktop replaces the retired Scout.app at ${world.desktopPath}; it is not updated separately.`,
+    );
+    expect(readFileSync(join(world.desktopPath, "Contents", "Info.plist"), "utf8")).toBe("new");
+    expect(existsSync(world.legacyDesktopPath)).toBe(false);
+    expect(downloaded(world)).toEqual([DESKTOP_DMG]);
   });
 
   test("tells Scout Desktop and the retired Swift app apart by bundle id at the same path", async () => {

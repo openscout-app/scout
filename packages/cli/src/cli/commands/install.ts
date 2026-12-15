@@ -532,19 +532,29 @@ function readBundleId(deps: ResolvedInstallDependencies, appPath: string): strin
 }
 
 /** Whether a bundle with this id may be replaced or retired by `app`'s install. */
-function isReplaceableBy(app: ScoutAppTarget, bundleId: string | null): boolean {
-  // No readable id is a damaged bundle at our own install path: repair it.
-  return bundleId === null || bundleId === app.bundleId || app.replaceableBundleIds.includes(bundleId);
+function isReplaceableBy(app: ScoutAppTarget, bundleId: string): boolean {
+  return bundleId === app.bundleId || app.replaceableBundleIds.includes(bundleId);
 }
 
 /**
  * Refuse to replace a bundle at the install path that is not this app (or a
  * retired app it supersedes). /Applications/Scout.app has belonged to more
  * than one product, and it can hold something that is not Scout at all.
+ *
+ * A bundle whose id cannot be read is not shown to be Scout's, so it fails
+ * closed too: only `--force` replaces it. A bundle with another id is refused
+ * even then.
  */
-function assertInstallPathReplaceable(deps: ResolvedInstallDependencies): void {
+function assertInstallPathReplaceable(deps: ResolvedInstallDependencies, force: boolean): void {
   if (!deps.existsSync(deps.appPath)) return;
   const bundleId = readBundleId(deps, deps.appPath);
+  if (bundleId === null) {
+    if (force) return;
+    throw new ScoutCliError(
+      `refusing to replace ${deps.appPath}: its bundle id cannot be read, so it is not known to be ${deps.app.label}. `
+        + `Move it aside and retry, or rerun with --force to replace it.`,
+    );
+  }
   if (isReplaceableBy(deps.app, bundleId)) return;
   const owner = bundleId === SCOUT_DESKTOP_BUNDLE_ID ? "Scout Desktop" : `bundle id ${bundleId}`;
   throw new ScoutCliError(
@@ -646,7 +656,12 @@ export async function fetchDesktopFeedRelease(deps: Pick<ResolvedInstallDependen
         `the release feed's sha256 for ${feed.assetName} does not match GitHub's digest for release ${tag}`,
       );
     }
-    return { ...published, assets: listed ? published.assets : [feedAsset, ...(published.assets ?? [])] };
+    const assets = published.assets ?? [];
+    if (!listed) return { ...published, assets: [feedAsset, ...assets] };
+    if (listed.digest?.trim() || !feed.sha256) return published;
+    // GitHub lists the asset without a digest: keep the feed's sha256 so the
+    // download is checked against it as well as against GitHub's byte size.
+    return { ...published, assets: assets.map((asset) => asset === listed ? { ...listed, digest: feedAsset.digest } : asset) };
   }
   if (!feed.sha256) {
     throw new ScoutCliError(
@@ -1233,7 +1248,7 @@ async function installAppFromRelease(
 
   try {
     recoverIncompleteInstall(deps);
-    assertInstallPathReplaceable(deps);
+    assertInstallPathReplaceable(deps, options.force);
     const hadInstalledApp = deps.existsSync(deps.appPath);
     const installedBefore = getInstalledVersion(deps);
     let repairingInstalledApp = false;
@@ -1508,12 +1523,29 @@ export async function runAppUpdateCommand(
     return result;
   }
 
+  // Scout Desktop installs to the path the retired Swift app used: when both
+  // are installed there, Desktop's update replaces the Swift app, so the Swift
+  // app is not updated on its own over the bundle Desktop just installed.
+  const desktopPath = resolveInstallDependencies({ ...dependencies, app: SCOUT_DESKTOP_APP }).appPath;
+  const supersededLegacy = installed.some((entry) => entry.app === "desktop")
+    && resolveInstallDependencies({ ...dependencies, app: SCOUT_LEGACY_APP }).appPath === desktopPath
+    && SCOUT_DESKTOP_APP.replaceableBundleIds.includes(SCOUT_LEGACY_APP.bundleId);
+  const updating = installed.filter((entry) => {
+    if (!supersededLegacy || entry.app !== "legacy") return true;
+    context.stderr(`Scout Desktop replaces the retired ${SCOUT_LEGACY_APP.label} at ${desktopPath}; it is not updated separately.`);
+    return false;
+  });
+
   // Each app reads its own release source: Scout Desktop the Desktop feed,
   // the Swift app GitHub's latest release.
   const apps: ScoutInstallResult[] = [];
   let target: string | null = null;
-  for (const entry of installed) {
-    const deps = resolveInstallDependencies({ ...dependencies, app: SCOUT_APP_TARGETS[entry.app] });
+  for (const entry of updating) {
+    const app = SCOUT_APP_TARGETS[entry.app];
+    const deps = resolveInstallDependencies(options.check
+      // --check reports the bundle that is there, even under an earlier name.
+      ? { ...dependencies, app, appPaths: { ...dependencies.appPaths, [entry.app]: entry.bundlePath } }
+      : { ...dependencies, app });
     if (!options.check) context.stderr(fetchingMessage(options, deps.app));
     const release = await loadRelease(options, deps);
     target ??= normalizeReleaseVersion(release.tag_name);
