@@ -25,10 +25,10 @@ export {
   type SandboxRun,
 };
 
-function resolveDefaultSandboxWorkerUrl(): URL {
-  const explicit = process.env.OPENSCOUT_CALLBACK_SANDBOX_WORKER?.trim();
+export function resolveDefaultSandboxWorkerUrl(env: NodeJS.ProcessEnv = process.env): URL {
+  const explicit = env.OPENSCOUT_CALLBACK_SANDBOX_WORKER?.trim();
   if (explicit && existsSync(explicit)) return pathToFileURL(explicit);
-  for (const extRoot of scoutExtensionRoots()) {
+  for (const extRoot of scoutExtensionRoots(env)) {
     const extWorker = join(extRoot, "callback-sandbox", "task-callback-sandbox-worker-entry.js");
     if (existsSync(extWorker)) return pathToFileURL(extWorker);
   }

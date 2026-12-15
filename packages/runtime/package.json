@@ -764,6 +764,7 @@
   ],
   "scripts": {
     "build": "bun run --cwd ../agent-sessions build && rm -rf dist && node_modules/.bin/tsc -p tsconfig.json && node scripts/stage-extension-channel.mjs",
+    "build:callback-sandbox-extension": "bun scripts/build-callback-sandbox-extension.mjs",
     "broker": "bun ./bin/openscout-runtime.mjs broker",
     "service": "node ./bin/openscout-runtime.mjs service",
     "discover": "node ./bin/openscout-runtime.mjs discover",
