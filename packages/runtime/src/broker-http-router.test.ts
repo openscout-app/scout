@@ -32,7 +32,7 @@ import { BrokerIntegrationSetupService } from "./broker-integration-setup.js";
 import { ChatQuestionError } from "./chat-question-transition.js";
 import { clearOperatorTitle, markOperatorTitled } from "./conversation-title.js";
 import { EventEmitter } from "node:events";
-import { createHash, generateKeyPairSync } from "node:crypto";
+import { createHash, generateKeyPairSync, randomBytes } from "node:crypto";
 import { PassThrough } from "node:stream";
 
 import { describe, expect, test } from "bun:test";
@@ -47,7 +47,8 @@ import {
 import { RolePassError } from "./role-pass-scheduler.js";
 import { migrateControlPlaneDatabaseSchema } from "./control-plane-migrations.js";
 import { SessionNameService, SessionNameStore } from "./session-names.js";
-import { nodeFingerprint, nodeKeyId } from "./node-identity.js";
+import { createEnrollmentCommitment } from "./mesh-sas.js";
+import { buildSignedNodeCard, loadOrCreateNodeIdentity, nodeFingerprint, nodeKeyId } from "./node-identity.js";
 import { VercelBoardServiceError } from "./vercel-board/service.js";
 import { ManualReviewOccurrenceService } from "./manual-review-occurrences.js";
 import { ManualReviewDispatchService } from "./manual-review-dispatch.js";
@@ -1762,11 +1763,52 @@ describe("createBrokerHttpRouter", () => {
       expect(records.get(sshKeyId)?.tlsSpkiFingerprint).toBe(tlsPin);
     });
 
-    test("lists in-flight enrollment sessions for the responder-side operator", async () => {
-      const harness = trustHarness(memoryPeerStore().store);
-      const result = await requestRouter(harness, "GET", "/v1/trust/enroll/sessions");
-      expect(result.response.status).toBe(200);
-      expect(result.body).toEqual({ sessions: [] });
+    test("Hub attention requires SAS review and clears on approval, rejection and peer revocation", async () => {
+      const dir = mkdtempSync(join(tmpdir(), "enrollment-hub-"));
+      try {
+        const card = buildSignedNodeCard(loadOrCreateNodeIdentity(dir), {
+          nodeId: "peer", label: "Peer", version: "0.9.0", capabilities: ["observe"], endpoints: [],
+        });
+        const { store } = memoryPeerStore([peerFixture({ keyId: card.keyId })]);
+        const harness = trustHarness(store);
+        harness.deps.operatorHub = new OperatorHubStore(join(dir, "hub.json"));
+        const local = { transportContext: { transport: "loopback" as const, operator: true as const } };
+        const status = async () => (await requestRouter(harness, "GET", "/v1/hub/status", local)).body;
+        const enrollment = harness.deps.meshTrust!.enrollment;
+        for (const decision of ["approve", "reject", "revoke"]) {
+          const nonce = randomBytes(32);
+          const { enrollmentId } = enrollment.begin({ card, commitment: createEnrollmentCommitment(nonce, card.signature) });
+          expect(await status()).toMatchObject({ notifications: { attention: [] } });
+          const { sasWords } = enrollment.reveal({ enrollmentId, nonce: nonce.toString("base64") });
+          const hub = await status();
+          expect(hub).toMatchObject({ notifications: { attention: [{
+            enrollmentId, meshId: "mesh-1", remoteCard: { nodeId: "peer", fingerprint: card.fingerprint },
+            tierChoices: ["observe", "control"], action: { kind: "verify-sas", sessionsPath: "/v1/trust/enroll/sessions" },
+          }] } });
+          expect(JSON.stringify(hub)).not.toContain("sasWords");
+          const sessions = await requestRouter(harness, "GET", "/v1/trust/enroll/sessions", local);
+          expect(sessions.body).toMatchObject({ sessions: expect.arrayContaining([expect.objectContaining({ id: enrollmentId, sasWords })]) });
+          if (decision === "approve") {
+            const proposal = await requestRouter(harness, "POST", "/v1/hub/proposals", {
+              ...local, body: { change: { kind: "host-enroll", enrollmentId, tier: "observe" }, rationale: "Pair host" },
+            });
+            const path = `/v1/hub/proposals/${(proposal.body as { id: string }).id}/approve`;
+            expect((await requestRouter(harness, "POST", path, { ...local, body: {} })).response.status).toBe(409);
+            expect(enrollment.status(enrollmentId)).toBe("ready");
+            expect((await requestRouter(harness, "POST", path, { ...local, body: { sasWords } })).response.status).toBe(200);
+            expect(await status()).toMatchObject({ notifications: { attention: [] } });
+            continue;
+          }
+          const result = decision === "reject"
+            ? await requestRouter(harness, "POST", "/v1/trust/enroll/reject", { ...local, body: { enrollmentId } })
+            : await requestRouter(harness, "POST", "/v1/trust/revoke", { ...local, body: { keyId: card.keyId } });
+          expect(result.response.status).toBe(200);
+          expect(await status()).toMatchObject({ notifications: { attention: [] } });
+          expect(enrollment.status(enrollmentId)).toBe("rejected");
+        }
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
     });
 
     test("machine-local trust mutations refuse remote callers even in verify-warn gate mode", async () => {

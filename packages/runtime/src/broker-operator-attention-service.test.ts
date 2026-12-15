@@ -3,6 +3,7 @@ import { describe, expect, test } from "bun:test";
 import {
   collapseAgentNotification,
   type ConversationDefinition,
+  type ControlEvent,
   type MessageRecord,
 } from "@openscout/protocol";
 
@@ -65,9 +66,11 @@ function createHarness(input: {
   const ensuredActors: string[] = [];
   const conversationRequests: Array<{ requesterId: string; targetAgentId?: string; channel?: string }> = [];
   const messages: MessageRecord[] = [];
+  const events: ControlEvent[] = [];
   const alerts: MobilePushAlert[] = [];
   const warnings: string[] = [];
   const service = new BrokerOperatorAttentionService({
+    publishEphemeralEvent: event => events.push(event),
     nodeId: "node-1",
     systemActorId: "scout.system",
     operatorActorId: "operator",
@@ -100,6 +103,7 @@ function createHarness(input: {
   });
 
   return {
+    events,
     alerts,
     conversationRequests,
     ensuredActors,
@@ -110,6 +114,17 @@ function createHarness(input: {
 }
 
 describe("BrokerOperatorAttentionService", () => {
+  test("mesh signals invalidate the local Hub without posting trust details into conversations", () => {
+    const { service, events, messages } = createHarness();
+    service.notifyMeshEnrollment({ enrollmentId: "enr", state: "ready" });
+    service.notifyMeshEnrollment({ enrollmentId: "enr", state: "resolved" });
+    expect(events.map(event => event.payload)).toEqual([
+      { signal: "mesh.enrollment.ready", requestId: "enr", at: 10_000 },
+      { signal: "mesh.enrollment.resolved", requestId: "enr", at: 10_000 },
+    ]);
+    expect(messages).toEqual([]);
+  });
+
   test("records a system message and mobile alert for delivery issues", async () => {
     const harness = createHarness();
 

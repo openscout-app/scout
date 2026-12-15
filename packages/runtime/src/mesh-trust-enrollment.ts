@@ -109,12 +109,15 @@ export class TrustEnrollmentError extends Error {
   }
 }
 
+export type EnrollmentAttentionChange = { enrollmentId: string; state: "ready" | "resolved" };
+
 export class TrustEnrollmentService {
   private readonly sessions = new Map<string, EnrollmentSession>();
 
   constructor(
     private readonly local: EnrollmentLocalIdentity,
     private readonly ttlMs: number = ENROLLMENT_TTL_MS,
+    private readonly onAttention?: (change: EnrollmentAttentionChange) => void,
   ) {}
 
   /** Step 1 (responder side, public route): accept a begin, return our nonce. */
@@ -174,6 +177,13 @@ export class TrustEnrollmentService {
     }
     session.sasWords = this.sasFor(session, initiatorNonce);
     session.state = "ready";
+    // Only a verified reveal needs human input. Reads and status polls never open items.
+    if (this.onAttention) {
+      const timer = setTimeout(() => this.expire(session), session.expiresAt - now);
+      timer.unref();
+      this.expiryTimers.set(session.id, timer);
+      this.onAttention({ enrollmentId: session.id, state: "ready" });
+    }
     return { sasWords: session.sasWords };
   }
 
@@ -193,6 +203,7 @@ export class TrustEnrollmentService {
     }
     session.state = "approved";
     session.approvedTier = input.tier;
+    this.resolveAttention(session);
     return {
       keyId: session.remoteCard.keyId,
       publicKey: session.remoteCard.publicKey,
@@ -217,6 +228,16 @@ export class TrustEnrollmentService {
   reject(input: { enrollmentId: string; now?: number }): void {
     const session = this.requireSession(input.enrollmentId, input.now ?? Date.now());
     session.state = "rejected";
+    this.resolveAttention(session);
+  }
+
+  rejectForPeer(keyId: string): void {
+    for (const session of this.sessions.values()) {
+      if (session.remoteCard.keyId === keyId && (session.state === "pending" || session.state === "ready")) {
+        session.state = "rejected";
+        this.resolveAttention(session);
+      }
+    }
   }
 
   status(enrollmentId: string, now: number = Date.now()): EnrollmentSessionState {
@@ -289,16 +310,31 @@ export class TrustEnrollmentService {
       throw new TrustEnrollmentError("unknown-enrollment", "no such enrollment");
     }
     if (session.expiresAt <= now && session.state !== "approved" && session.state !== "rejected") {
-      this.sessions.delete(enrollmentId);
+      this.expire(session);
       throw new TrustEnrollmentError("expired", "enrollment expired");
     }
     return session;
   }
 
+  private readonly expiryTimers = new Map<string, ReturnType<typeof setTimeout>>();
+
+  private resolveAttention(session: EnrollmentSession): void {
+    const timer = this.expiryTimers.get(session.id);
+    if (!timer) return;
+    clearTimeout(timer);
+    this.expiryTimers.delete(session.id);
+    this.onAttention?.({ enrollmentId: session.id, state: "resolved" });
+  }
+
+  private expire(session: EnrollmentSession): void {
+    this.sessions.delete(session.id);
+    this.resolveAttention(session);
+  }
+
   private sweep(now: number): void {
-    for (const [id, session] of this.sessions) {
+    for (const session of this.sessions.values()) {
       if (session.expiresAt <= now) {
-        this.sessions.delete(id);
+        this.expire(session);
       }
     }
   }

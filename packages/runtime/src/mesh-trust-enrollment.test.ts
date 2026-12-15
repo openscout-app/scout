@@ -19,6 +19,7 @@ import {
   verifyEnrollmentCommitment,
 } from "./mesh-sas.js";
 import {
+  type EnrollmentAttentionChange,
   TrustEnrollmentError,
   TrustEnrollmentService,
   TrustEndpointRateLimiter,
@@ -113,7 +114,8 @@ describe("enrollment SAS", () => {
 });
 
 describe("trust enrollment service", () => {
-  function setup() {
+  function setup(ttlMs?: number) {
+    const changes: EnrollmentAttentionChange[] = [];
     const initiator = freshIdentity();
     const responder = freshIdentity();
     const service = new TrustEnrollmentService({
@@ -121,22 +123,27 @@ describe("trust enrollment service", () => {
       publicKey: responder.publicKey,
       nodeId: "responder-node",
       fingerprint: nodeFingerprint(responder.publicKey),
-    });
+    }, ttlMs, change => changes.push(change));
     const initiatorCard = cardFor(initiator, "air");
     const responderCard = cardFor(responder, "responder");
     const initiatorNonce = randomBytes(32);
     const commitment = createEnrollmentCommitment(initiatorNonce, initiatorCard.signature);
-    return { responder, service, initiatorCard, responderCard, initiatorNonce, commitment };
+    return { changes, responder, service, initiatorCard, responderCard, initiatorNonce, commitment };
   }
 
   test("happy path: begin → reveal → approve yields a grant keyed by key ID", () => {
-    const { service, responderCard, initiatorCard, initiatorNonce, commitment } = setup();
+    const { changes, service, responderCard, initiatorCard, initiatorNonce, commitment } = setup();
 
     const { enrollmentId, responderNonce } = service.begin({ card: initiatorCard, commitment });
     expect(service.status(enrollmentId)).toBe("pending");
+    expect(changes).toEqual([]);
 
     const { sasWords } = service.reveal({ enrollmentId, nonce: initiatorNonce.toString("base64") });
     expect(service.status(enrollmentId)).toBe("ready");
+
+    service.list();
+    expect(() => service.reveal({ enrollmentId, nonce: initiatorNonce.toString("base64") })).toThrow(/not pending/);
+    expect(changes).toEqual([{ enrollmentId, state: "ready" }]);
 
     const initiatorWords = TrustEnrollmentService.initiatorSas({
       challengeId: enrollmentId,
@@ -156,6 +163,17 @@ describe("trust enrollment service", () => {
     expect(grant.tier).toBe("control");
     expect(grant.grantedVia).toBe("sas");
     expect(service.status(enrollmentId)).toBe("approved");
+    expect(changes).toEqual([{ enrollmentId, state: "ready" }, { enrollmentId, state: "resolved" }]);
+  });
+
+  test("expiry resolves attention even without a poll", async () => {
+    const { service, changes, initiatorCard, initiatorNonce, commitment } = setup(20);
+    const now = Date.now();
+    const { enrollmentId } = service.begin({ card: initiatorCard, commitment, now });
+    service.reveal({ enrollmentId, nonce: initiatorNonce.toString("base64"), now });
+    await Bun.sleep(50);
+    expect(changes).toEqual([{ enrollmentId, state: "ready" }, { enrollmentId, state: "resolved" }]);
+    expect(service.list()).toEqual([]);
   });
 
   test("rejects an invalid card, self-enrollment, and commitment mismatch", () => {

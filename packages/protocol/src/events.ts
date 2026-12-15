@@ -146,6 +146,8 @@ export type MobileSignalKind =
   | "permission.auto_allowed"
   | "agent.state"
   | "post.published"
+  | "mesh.enrollment.ready"
+  | "mesh.enrollment.resolved"
   | "desk.updated";
 
 /**
