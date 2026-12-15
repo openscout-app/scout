@@ -31,7 +31,7 @@ for (const file of ["board.html", "radar.html", "show-preview.html"]) {
   copyFileSync(resolve(import.meta.dir, "../packages/cli/src/mcp/apps/html", file), resolve(out, "server/mcp-apps", file));
 }
 const result = await Bun.build({
-  entrypoints: [resolve(source, "server.ts")],
+  entrypoints: [resolve(import.meta.dir, "../packages/cli/src/mcp/directory-server.ts")],
   target: "bun", format: "esm", minify: true,
   outdir: resolve(out, "server"), naming: "index.js",
 });

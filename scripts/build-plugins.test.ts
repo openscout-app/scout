@@ -7,6 +7,28 @@ import { deployPlugins, syncDirectoryIfParentExists } from "./deploy-plugins.ts"
 
 const REPO_ROOT = resolve(import.meta.dir, "..");
 
+test("the directory package builds one local server with the three native views", () => {
+  const root = mkdtempSync(join(tmpdir(), "scout-directory-"));
+  try {
+    const out = join(root, "scout");
+    const build = Bun.spawnSync([process.execPath, join(REPO_ROOT, "scripts/build-directory-plugin.ts"), out], {
+      cwd: root, env: { ...process.env, HOME: root, NODE_PATH: "" },
+    });
+    expect(build.exitCode, build.stderr.toString()).toBe(0);
+    const config = JSON.parse(readFileSync(join(out, "mcp.json"), "utf8"));
+    expect(Object.keys(config.mcpServers)).toEqual(["scout"]);
+    expect(config.mcpServers.scout).toMatchObject({
+      type: "stdio", command: "bun", args: ["--no-install", "${PLUGIN_ROOT}/server/index.js"],
+    });
+    for (const file of ["plugin.json", "skills/get-started/SKILL.md", "server/index.js",
+      ...["board", "radar", "show-preview"].map(name => `server/mcp-apps/${name}.html`)]) {
+      expect(existsSync(join(out, file)), file).toBe(true);
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 describe("build-plugins multi-ADE generator", () => {
   test("generates all 8 core ADE targets and manifest.index.json from plugins/shared", () => {
     const result = generateAllPlugins(REPO_ROOT);
