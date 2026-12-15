@@ -83,6 +83,32 @@ to the instance's files, not against other code running as the same OS user.
 The hosted gateway uses its own `mcp:core` catalog. Local flags and environment
 settings do not change that contract.
 
+## Local Claude Code events
+
+Start a Scout broker with `OPENSCOUT_MCP_EVENTS=1` and its SQLite store. For
+an interactive Claude Code session, set `CLAUDE_CODE_EXPERIMENTAL_MCP_EVENTS=1`
+**before starting Claude**, not just in the MCP child. Scout-managed Claude
+launches default to this setting when the broker flag is on; set the Claude
+flag to `0` to opt out. Use either `scout mcp` or the shared loopback endpoint.
+If Claude cached an older server, retry with `MCP_PROTOCOL_NEGOTIATION=auto`.
+
+Ask Claude to subscribe to `flight.completed` and approve the prompt. See
+[Claude Code's beta requirements](https://code.claude.com/docs/en/mcp#subscribe-to-events-from-an-mcp-server)
+for supported accounts and modes. This is not a headless delivery path.
+Keep `scout channel` for directed messages and older clients. A subscription
+can start a turn with your current permissions; treat event data as untrusted.
+
+On revision `2026-07-28`, `server/discover` advertises
+`io.modelcontextprotocol/events`. Local `events/list` offers poll delivery
+for `flight.completed`, `work.waiting` and `message.created`. Claude starts
+with `events/poll` and a null cursor, then sends the returned cursor with
+the same name and arguments. Scout also accepts an explicit local
+`events/subscribe` with `delivery: { mode: "poll" }`; use its cursor for
+polling or its ID as `subscriptionId` for `events/unsubscribe`. Readers
+expire after five minutes without a poll. The broker checks the session,
+agent and resource access. Polling does not require a public webhook or a
+mesh bridge and does not replay records from before the subscription.
+
 ## Tool names
 
 Tool names follow one canon, defined in `@openscout/protocol`

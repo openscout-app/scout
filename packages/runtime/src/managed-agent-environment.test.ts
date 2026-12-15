@@ -80,3 +80,14 @@ describe("buildManagedAgentShellExports", () => {
     ]);
   });
 });
+
+test("Claude inherits the broker event opt-in across direct and multiplexer launches, with an explicit opt-out", () => {
+  const key = "CLAUDE_CODE_EXPERIMENTAL_MCP_EVENTS";
+  const baseEnv = { OPENSCOUT_MCP_EVENTS: "1" };
+  const options = { harness: "claude", agentName: "tester", currentDirectory: "/work", baseEnv };
+  expect(buildManagedAgentEnvironment(options)[key]).toBe("1");
+  expect(buildManagedAgentShellExports(options)).toContain(`export ${key}="1"`);
+  expect(buildManagedAgentEnvironment({ ...options, baseEnv: { ...baseEnv, [key]: "0" } })[key]).toBe("0");
+  expect(buildManagedAgentEnvironment({ ...options, baseEnv: {} })[key]).toBeUndefined();
+  expect(buildManagedAgentEnvironment({ ...options, harness: "codex" })[key]).toBeUndefined();
+});

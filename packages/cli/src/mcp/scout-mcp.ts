@@ -9834,6 +9834,13 @@ export function createScoutMcpServer(options: {
   return server;
 }
 
+/** Derive the local event reader exactly as a tool call with no sender override. */
+export async function localEventReader(env: NodeJS.ProcessEnv, directory: string, sessionId: string) {
+  const deps = defaultScoutMcpDependencies(env);
+  const agentId = await resolveMcpSenderId(deps, undefined, directory, env);
+  return { kind: "local_process" as const, transport: "loopback" as const, agentId, sessionId };
+}
+
 export async function runScoutMcpServer(options: {
   profile?: LocalMcpProfile;
   defaultCurrentDirectory: string;
@@ -9844,6 +9851,15 @@ export async function runScoutMcpServer(options: {
     env: options.env,
     profile: options.profile,
   });
+  const env = options.env ?? process.env;
+  if (env.CLAUDE_CODE_EXPERIMENTAL_MCP_EVENTS === "1" && env.OPENSCOUT_MCP_EVENTS !== "0") {
+    const { eventBrokerClient, serveEventStdio } = await import("./mcp-events.ts");
+    const { resolveOpenScoutStateDirectory } = await import("@openscout/runtime/config");
+    const sessionId = env.CLAUDE_CODE_SESSION_ID || env.CLAUDE_SESSION_ID || randomUUID();
+    const reader = await localEventReader(env, options.defaultCurrentDirectory, sessionId);
+    const broker = eventBrokerClient(env.OPENSCOUT_BROKER_URL?.trim() || resolveScoutBrokerUrl(), resolveOpenScoutStateDirectory(env));
+    if (await serveEventStdio(reader, server, broker)) return;
+  }
   const transport = new StdioServerTransport();
   await server.connect(transport);
   await waitForStdioServerClosure({ server, transport });

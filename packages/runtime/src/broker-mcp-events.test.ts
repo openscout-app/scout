@@ -302,3 +302,24 @@ test("custom sources cannot forge reserved subjects and scoped work transitions 
   }
   expect(f.service.poll(p, id).events.map(e => e.subject)).toEqual(["ext.ci.built", "custom.deploy", "work.w.waiting", "work.w.completed"]);
 });
+
+test("local cursors replay a lost page, bind session and filter, and recheck membership", async () => {
+  const f = fixture();
+  const reader = { kind: "local_process", transport: "loopback", agentId: p.agentId, sessionId: "s1" } as const;
+  const filter = { name: "message.created", arguments: { channel_id: f.channel.id }, maxEvents: 1 };
+  const initial = await f.service.localPoll(reader, { ...filter, cursor: null });
+  expect(initial.events).toEqual([]);
+  f.service.capture([message("private", f.now, { visibility: "private" }), message("a", f.now), message("b", f.now)]);
+  expect(f.service.claim(p.ownerKey, p.node)).toBeNull();
+  const request = { ...filter, cursor: initial.cursor };
+  await expect(f.service.localPoll({ ...reader, sessionId: "s2" }, request)).rejects.toMatchObject({ code: -32023 });
+  await expect(f.service.localPoll(reader, { ...request, arguments: { channel_id: "other" } })).rejects.toMatchObject({ code: -32602 });
+  const first = await f.service.localPoll(reader, request);
+  expect(first).toMatchObject({ hasMore: true, events: [{ data: { message_id: "a" } }] });
+  f.restart();
+  expect(await f.service.localPoll(reader, request)).toEqual(first);
+  const next = { ...filter, cursor: first.cursor };
+  expect(await f.service.localPoll(reader, next)).toMatchObject({ hasMore: false, events: [{ data: { message_id: "b" } }] });
+  f.channel.participantIds = [];
+  await expect(f.service.localPoll(reader, next)).rejects.toMatchObject({ code: -32024 });
+});

@@ -1,44 +1,100 @@
 import { SCOUT_APP_VERSION } from "../lib/shared/product.ts";
 import { resolveOpenScoutStateDirectory } from "@openscout/runtime/config";
-import { CallToolResultSchema, ListToolsResultSchema } from "@modelcontextprotocol/core";
+import { CallToolResultSchema, ListToolsResultSchema, GetPromptResultSchema, ListPromptsResultSchema,
+  ListResourcesResultSchema, ListResourceTemplatesResultSchema, ReadResourceResultSchema } from "@modelcontextprotocol/core";
 import { createMcpHandler, readRequestBody, Server, ProtocolError } from "@modelcontextprotocol/server";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import type { McpEventDelivery, McpEventPrincipal } from "@openscout/protocol";
-import { eventsKeyFile, isLoopbackProofOrigin, loopbackProofHeaders, readLoopbackKey, McpEventError, postWebhook, webhookHeaders, type WebhookPost } from "@openscout/runtime/client";
+import { StdioServerTransport, serveStdio } from "@modelcontextprotocol/server/stdio";
+import { waitForStdioServerClosure } from "./stdio-server-lifecycle.ts";
+import { MCP_EVENTS_PROTOCOL, type McpEventDelivery, type McpEventPrincipal } from "@openscout/protocol";
+import { eventsKeyFile, isLoopbackProofOrigin, loopbackProofHeaders, readLoopbackKey, McpEventError, postWebhook, webhookHeaders, type LocalEventPrincipal, type WebhookPost } from "@openscout/runtime/client";
 import * as z from "zod/v4";
 
 export type EventBrokerCall = (body: Record<string, unknown>) => Promise<unknown>;
 
-/** The SDK owns the modern wire protocol; existing Scout tools retain their tested implementation. */
-export async function createModernScoutHandler(principal: McpEventPrincipal, legacy: McpServer, broker: EventBrokerCall) {
+type Reader = McpEventPrincipal | LocalEventPrincipal;
+type ToolEndpoint = Pick<McpServer, "connect" | "close">;
+
+function eventCall(principal: Reader, broker: EventBrokerCall, method: string, params: unknown = {}) {
+  return broker({ operation: principal.kind === "local_process" ? "local" : "rpc", principal, method, params });
+}
+
+async function connectTools(legacy: ToolEndpoint) {
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
   const client = new Client({ name: "scout-mcp-compatibility", version: "1.0.0" });
   await legacy.connect(serverTransport);
   await client.connect(clientTransport);
-  const handler = createMcpHandler(async () => {
-    // Refuse discovery while the broker feature is unavailable instead of advertising partial support.
-    await broker({ operation: "rpc", principal, method: "events/list", params: {} });
-    // Keep the original webhook discovery key for clients using the earlier contract.
-    const capabilities = { tools: {}, events: {}, extensions: { "io.modelcontextprotocol/events": {} } };
-    const server = new Server({ name: "openscout", version: SCOUT_APP_VERSION }, {
-      capabilities,
-      supportedProtocolVersions: ["2026-07-28"],
+  return client;
+}
+
+/** Use the same v2 protocol adapter for stdio, local HTTP and the mesh
+ * bridge. Keep the local catalogs and instructions from the v1 endpoint. */
+function protocolServer(principal: Reader, client: Client, broker: EventBrokerCall, modern = true) {
+  const local = principal.kind === "local_process";
+  const catalog = local ? client.getServerCapabilities() : undefined;
+  const capabilities = {
+    tools: {},
+    ...(catalog?.resources ? { resources: {} } : {}),
+    ...(catalog?.prompts ? { prompts: {} } : {}),
+    ...(!local ? { events: {} } : {}),
+    ...(modern ? { extensions: { "io.modelcontextprotocol/events": {} } } : {}),
+  };
+  const server = new Server({ name: "openscout", version: SCOUT_APP_VERSION }, {
+    capabilities, instructions: local ? client.getInstructions() : undefined,
+    ...(modern ? { supportedProtocolVersions: [MCP_EVENTS_PROTOCOL] } : {}),
+  });
+  server.setRequestHandler("tools/list", async (request) => ListToolsResultSchema.parse(await client.listTools(request.params)));
+  server.setRequestHandler("tools/call", async (request, ctx) => CallToolResultSchema.parse(await client.callTool(
+    request.params, undefined, { signal: ctx.mcpReq.signal, ...(local ? { timeout: 3_600_000 } : {}) },
+  )));
+  if (catalog?.resources) {
+    server.setRequestHandler("resources/list", async r => ListResourcesResultSchema.parse(await client.listResources(r.params)));
+    server.setRequestHandler("resources/templates/list", async r => ListResourceTemplatesResultSchema.parse(await client.listResourceTemplates(r.params)));
+    server.setRequestHandler("resources/read", async r => ReadResourceResultSchema.parse(await client.readResource(r.params)));
+  }
+  if (catalog?.prompts) {
+    server.setRequestHandler("prompts/list", async r => ListPromptsResultSchema.parse(await client.listPrompts(r.params)));
+    server.setRequestHandler("prompts/get", async r => GetPromptResultSchema.parse(await client.getPrompt(r.params)));
+  }
+  if (!modern) return server;
+  const methods = ["events/list", "events/subscribe", "events/unsubscribe", "events/poll"];
+  if (!local) methods.push("events/stream");
+  for (const method of methods) {
+    server.setRequestHandler(method, { params: z.record(z.string(), z.unknown()) }, async (params) => {
+      try { return await eventCall(principal, broker, method, params) as Record<string, unknown>; }
+      catch (error) {
+        if (error instanceof McpEventError) throw new ProtocolError(error.code, error.message, error.data);
+        throw new ProtocolError(-32603, "Scout event service is unavailable");
+      }
     });
-    server.setRequestHandler("tools/list", async (request) => ListToolsResultSchema.parse(await client.listTools(request.params)));
-    server.setRequestHandler("tools/call", async (request) => CallToolResultSchema.parse(await client.callTool(request.params)));
-    for (const method of ["events/list", "events/subscribe", "events/unsubscribe", "events/poll", "events/stream"]) {
-      server.setRequestHandler(method, { params: z.record(z.string(), z.unknown()) }, async (params) => {
-        try { return await broker({ operation: "rpc", principal, method, params }) as Record<string, unknown>; }
-        catch (error) {
-          if (error instanceof McpEventError) throw new ProtocolError(error.code, error.message, error.data);
-          throw new ProtocolError(-32603, "Scout event service is unavailable");
-        }
-      });
+  }
+  return server;
+}
+
+export async function serveEventStdio(principal: LocalEventPrincipal, legacy: McpServer, broker: EventBrokerCall) {
+  // No key, disabled/older broker, or denied discovery: keep the original
+  // stdio server, including its legacy notifications, fully intact.
+  try { await eventCall(principal, broker, "events/list"); }
+  catch { return false; }
+  const client = await connectTools(legacy);
+  const transport = new StdioServerTransport();
+  const server = serveStdio(({ era }) => protocolServer(principal, client, broker, era === "modern"), { transport, maxSubscriptions: 0 });
+  try { await waitForStdioServerClosure({ server, transport }); }
+  finally { await server.close(); await client.close(); await legacy.close(); }
+  return true;
+}
+
+export async function createModernScoutHandler(principal: Reader, legacy: ToolEndpoint, broker: EventBrokerCall) {
+  const client = await connectTools(legacy);
+  const handler = createMcpHandler(async ({ requestInfo }) => {
+    // Refuse discovery while the broker feature is unavailable instead of advertising partial support.
+    if (principal.kind !== "local_process" || requestInfo?.headers.get("mcp-method") === "server/discover") {
+      await eventCall(principal, broker, "events/list");
     }
-    return server;
-  }, { legacy: "reject", responseMode: "json", maxSubscriptions: 0, maxRequestBodySize: 256 * 1024 });
+    return protocolServer(principal, client, broker);
+  }, { legacy: "reject", responseMode: principal.kind === "local_process" ? "auto" : "json", maxSubscriptions: 0, maxRequestBodySize: 256 * 1024 });
   // SDK 2.3 checks core routing headers. SEP-3415 also binds Mcp-Name to the event name.
   async function fetchEventRequest(request: Request) {
     const method = request.headers.get("mcp-method");
@@ -70,7 +126,7 @@ export function eventBrokerClient(brokerUrl: string, directory = resolveOpenScou
     const text = JSON.stringify(body);
     const proof = loopbackProofHeaders(readLoopbackKey(eventsKeyFile(directory)), "mcp-events", { method: "POST", path: url.pathname, body: text });
     const response = await fetch(url, {
-      method: "POST", redirect: "error", headers: { "content-type": "application/json", ...proof }, body: text, signal: AbortSignal.timeout(20_000),
+      method: "POST", redirect: "error", headers: { "content-type": "application/json", ...proof }, body: text, signal: AbortSignal.timeout(body.operation === "local" && body.method === "events/list" ? 1500 : 20_000),
     });
     const payload = await response.json() as { result?: unknown; error?: { code?: number; message?: string; data?: Record<string, unknown> } };
     if (!response.ok) throw new Error("Scout event service is unavailable");
