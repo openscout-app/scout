@@ -29,10 +29,8 @@ import { unknownScoutFlagMessage } from "./registry.ts";
 import { MAX_INLINE_ASK_TIMEOUT_SECONDS } from "../lib/core/broker/ask-types.ts";
 import { isRemoteA2AUrl, parseRemoteA2AUrl } from "../lib/core/a2a/outbound.ts";
 
-type ContextRootOptions = {
-  currentDirectory: string;
-  args: string[];
-};
+import { parseContextRootCommandOptions, parseContextRootPrefix, type ContextRootOptions } from "./context-root-option.ts";
+export { parseContextRootCommandOptions };
 
 type TargetableMessageOptions = ContextRootOptions & {
   agentName: string | null;
@@ -461,31 +459,6 @@ function rejectUnsupportedRuntimeProfileEffort(
   }
 }
 
-function parseContextRootPrefix(
-  args: string[],
-  defaultCurrentDirectory: string,
-): ContextRootOptions {
-  let currentDirectory = defaultCurrentDirectory;
-  const rest: string[] = [];
-
-  for (let index = 0; index < args.length; index += 1) {
-    const current = args[index] ?? "";
-    if (current === "--") {
-      rest.push(...args.slice(index));
-      break;
-    }
-    if (current === "--context-root" || current.startsWith("--context-root=")) {
-      const parsed = parseFlagValue(args, index, "--context-root");
-      currentDirectory = resolve(parsed.value);
-      index = parsed.nextIndex;
-      continue;
-    }
-    rest.push(current);
-  }
-
-  return { currentDirectory, args: rest };
-}
-
 const SCOUT_MENTION_PATTERN = /(^|[\s([{'"`])@([A-Za-z0-9][A-Za-z0-9._/:-]*(?:#[A-Za-z0-9][A-Za-z0-9._/:-]*)?(?:\?[A-Za-z0-9][A-Za-z0-9._/:-]*)?)(?=$|[\s)\]}",.!?:;'"`])/g;
 
 type MentionMatch = {
@@ -630,18 +603,6 @@ export function parseSetupCommandOptions(
 ): ScoutSetupCommandOptions {
   try { return parseLifecycleSetupOptions(args, defaultCurrentDirectory); }
   catch (error) { throw new ScoutCliError((error as Error).message); }
-}
-
-export function parseContextRootCommandOptions(
-  commandName: string,
-  args: string[],
-  defaultCurrentDirectory: string,
-): ContextRootOptions {
-  const parsed = parseContextRootPrefix(args, defaultCurrentDirectory);
-  if (parsed.args.length > 0) {
-    unexpectedArgs(commandName, args);
-  }
-  return parsed;
 }
 
 export function parseWhoCommandOptions(

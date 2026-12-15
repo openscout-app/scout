@@ -727,6 +727,26 @@ describe("Scout MCP Apps (previews, task lifecycle, persistent panel)", () => {
       const nestedBaseUrl = pathToFileURL(join(nestedDist, "main.mjs")).href;
       const nestedHtml = await readScoutMcpAppHtml("radar.html", { baseUrl: nestedBaseUrl });
       expect(nestedHtml.startsWith("<!doctype html>")).toBe(true);
+
+      // Brotli-packed bundle.json.br loads, verifies SHA-256, and rejects tampered entries without cache poisoning.
+      const { brotliCompressSync, constants: zlibConstants } = await import("node:zlib");
+      const { readFileSync } = await import("node:fs");
+      const brDist = join(pkgRoot, "br-dist");
+      const brApps = join(brDist, "mcp-apps");
+      mkdirSync(brApps, { recursive: true });
+      const brBaseUrl = pathToFileURL(join(brDist, "main.mjs")).href;
+      const brPath = join(brApps, "bundle.json.br");
+      const radarSource = readFileSync(validRadarPath, "utf8");
+      writeFileSync(brPath, brotliCompressSync(Buffer.from(JSON.stringify({ "radar.html": "tampered" }), "utf8")));
+      await expect(readScoutMcpAppHtml("radar.html", { baseUrl: brBaseUrl })).rejects.toThrow(/integrity verification/u);
+      writeFileSync(
+        brPath,
+        brotliCompressSync(Buffer.from(JSON.stringify({ "radar.html": radarSource }), "utf8"), {
+          params: { [zlibConstants.BROTLI_PARAM_QUALITY]: 4 },
+        }),
+      );
+      const brHtml = await readScoutMcpAppHtml("radar.html", { baseUrl: brBaseUrl });
+      expect(brHtml).toBe(radarSource);
     } finally {
       rmSync(pkgRoot, { recursive: true, force: true });
     }

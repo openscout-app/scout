@@ -50,7 +50,7 @@ async function main() {
   if (parsed.versionRequested) {
     if (parsed.helpRequested) {
       if (parsed.outputMode === "json") {
-        const version = buildVersionInfo().version;
+        const version = resolveFastVersion();
         const flags = [
           { name: "--help", takesValue: false },
           { name: "-h", takesValue: false },
@@ -92,17 +92,17 @@ async function main() {
       console.error(`error: ${error.message}`);
       process.exit(1);
     }
-    const info = buildVersionInfo();
     if (parsed.outputMode === "json") {
-      process.stdout.write(`${JSON.stringify(info)}\n`);
+      process.stdout.write(`${JSON.stringify(buildVersionInfo())}\n`);
     } else {
-      process.stdout.write(`${info.version}\n`);
+      process.stdout.write(`${resolveFastVersion()}\n`);
     }
     return;
   }
 
   // Chat is a standalone HTTP client: do not load broker/setup entrypoints.
-  if (command === "chat") {
+  // `scout chat connect` registers a hosted board with the local broker.
+  if (command === "chat" && parsed.args[0] !== "connect") {
     await import(pathToFileURL(resolve(binDir, "../dist/chat.mjs")).href);
     return;
   }
@@ -291,6 +291,15 @@ function readGitHeadCommit(startDirectory) {
     current = parent;
   }
   return null;
+}
+
+function resolveFastVersion() {
+  if (packageVersion) return packageVersion;
+  const manifest = readJsonFile(resolve(packageDir, "dist/build-manifest.json"));
+  const manifestVersion = typeof manifest?.version === "string" && manifest.version.trim()
+    ? manifest.version.trim()
+    : null;
+  return manifestVersion ?? "0.0.0";
 }
 
 function buildVersionInfo() {

@@ -6,7 +6,8 @@ import {
 } from "@openscout/protocol";
 import { loadHarnessCatalogSnapshot } from "@openscout/runtime/harness-catalog";
 import { resolveExecutableFromSearch } from "@openscout/runtime/tool-resolution";
-import { resolveBrokerControlUrl, resolveOpenScoutSupportPaths } from "@openscout/runtime/config";
+import { resolveBrokerControlUrl } from "@openscout/runtime/local-config";
+import { resolveOpenScoutSupportPaths } from "@openscout/runtime/support-paths";
 import { requestScoutBrokerJson, ScoutBrokerHttpError } from "@openscout/runtime/broker-api";
 import type { ScoutBrokerHealthPayload } from "@openscout/runtime/client";
 import { withScoutCoreCommandLock } from "./command-lock.ts";

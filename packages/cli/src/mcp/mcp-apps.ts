@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { gunzipSync } from "node:zlib";
+import { brotliDecompressSync, gunzipSync } from "node:zlib";
 import { closeSync, constants, fstatSync, openSync, readSync, realpathSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
@@ -29,6 +29,26 @@ export const SCOUT_MCP_APP_HTML_FILES = Object.keys(
 
 const SCOUT_MCP_APP_HTML_ALLOWLIST = new Set<string>(SCOUT_MCP_APP_HTML_FILES);
 const SCOUT_MCP_APP_HTML_CACHE = new Map<string, Promise<string>>();
+const SCOUT_MCP_APP_BUNDLE_CACHE = new Map<string, Promise<Record<string, unknown>>>();
+
+function readScoutMcpAppBundle(bundleUrl: URL): Promise<Record<string, unknown>> {
+  const key = bundleUrl.href;
+  const cached = SCOUT_MCP_APP_BUNDLE_CACHE.get(key);
+  if (cached) return cached;
+  const pending = (async () => {
+    const compressed = await readFile(bundleUrl);
+    const parsed = JSON.parse(brotliDecompressSync(compressed).toString("utf8")) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new Error("Scout MCP App bundle is malformed.");
+    }
+    return parsed as Record<string, unknown>;
+  })().catch((error) => {
+    SCOUT_MCP_APP_BUNDLE_CACHE.delete(key);
+    throw error;
+  });
+  SCOUT_MCP_APP_BUNDLE_CACHE.set(key, pending);
+  return pending;
+}
 
 function resolveScoutMcpAppHtmlUrl(fileName: ScoutMcpAppHtmlFile, baseUrl: string): URL {
   const filePath = fileURLToPath(baseUrl);
@@ -74,11 +94,27 @@ export function readScoutMcpAppHtml(
           html = gunzipSync(compressed).toString("utf8");
         } catch (gzError) {
           if ((gzError as NodeJS.ErrnoException)?.code === "ENOENT") {
-            throw new Error(
-              `Scout MCP App HTML "${fileName}" is missing. In a source checkout, run: bun packages/cli/src/mcp/apps/build-apps.ts`,
-            );
+            const bundleUrl = new URL("./bundle.json.br", assetUrl);
+            try {
+              const bundle = await readScoutMcpAppBundle(bundleUrl);
+              const entry = bundle[fileName];
+              if (typeof entry !== "string") {
+                throw new Error(
+                  `Scout MCP App HTML "${fileName}" is missing from bundle. In a source checkout, run: bun packages/cli/src/mcp/apps/build-apps.ts`,
+                );
+              }
+              html = entry;
+            } catch (bundleError) {
+              if ((bundleError as NodeJS.ErrnoException)?.code === "ENOENT") {
+                throw new Error(
+                  `Scout MCP App HTML "${fileName}" is missing. In a source checkout, run: bun packages/cli/src/mcp/apps/build-apps.ts`,
+                );
+              }
+              throw bundleError;
+            }
+          } else {
+            throw gzError;
           }
-          throw gzError;
         }
       } else {
         throw error;
@@ -93,6 +129,7 @@ export function readScoutMcpAppHtml(
     return html;
   })().catch((error) => {
     SCOUT_MCP_APP_HTML_CACHE.delete(cacheKey);
+    SCOUT_MCP_APP_BUNDLE_CACHE.delete(new URL("./bundle.json.br", assetUrl).href);
     throw error;
   });
 

@@ -49,10 +49,10 @@ import {
 } from "./local-edge.js";
 import { resolveScoutLanNetworks } from "./lan-network.js";
 import {
-  NatsJetStreamSidecar,
   resolveJetStreamConfig,
   type JetStreamRuntimeConfig,
-} from "./jetstream/index.js";
+} from "./jetstream/config.js";
+import { NatsJetStreamSidecar } from "./jetstream/sidecar.js";
 import {
   MESH_BRIDGE_EXIT_UNCONFIGURED,
   fenceRecordedMeshBridge,

@@ -14,7 +14,7 @@ import {
   rmSync,
 } from "node:fs";
 import { createHash } from "node:crypto";
-import { gzipSync } from "node:zlib";
+import { brotliCompressSync, constants as zlibConstants } from "node:zlib";
 import { spawnSync } from "node:child_process";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -253,6 +253,7 @@ if (expectedMcpAppHtmlFiles.length === 0) {
   process.exit(1);
 }
 mkdirSync(mcpAppsHtmlOutputDir, { recursive: true });
+const mcpAppBundleEntries = {};
 for (const [fileName, expectedSha256] of expectedMcpAppHtmlFiles) {
   const srcFile = resolve(mcpAppsHtmlSourceDir, fileName);
   if (!existsSync(srcFile) || statSync(srcFile).size === 0) {
@@ -267,9 +268,21 @@ for (const [fileName, expectedSha256] of expectedMcpAppHtmlFiles) {
     console.error("  Run: bun packages/cli/src/mcp/apps/build-apps.ts");
     process.exit(1);
   }
-  writeFileSync(resolve(mcpAppsHtmlOutputDir, `${fileName}.gz`), gzipSync(Buffer.from(rawHtml, "utf8"), { level: 9 }));
+  mcpAppBundleEntries[fileName] = rawHtml;
 }
-console.log(`  compressed and verified ${expectedMcpAppHtmlFiles.length} MCP App HTML assets -> ${mcpAppsHtmlOutputDir}`);
+// Pack all 8 HTML documents into one Brotli archive with a large window so the
+// shared MCP Apps client runtime and theme CSS deduplicate across apps (~320 KB vs ~1.25 MB).
+const mcpAppBundleBytes = brotliCompressSync(
+  Buffer.from(JSON.stringify(mcpAppBundleEntries), "utf8"),
+  {
+    params: {
+      [zlibConstants.BROTLI_PARAM_QUALITY]: 11,
+      [zlibConstants.BROTLI_PARAM_LGWIN]: 24,
+    },
+  },
+);
+writeFileSync(resolve(mcpAppsHtmlOutputDir, "bundle.json.br"), mcpAppBundleBytes);
+console.log(`  compressed and verified ${expectedMcpAppHtmlFiles.length} MCP App HTML assets -> ${resolve(mcpAppsHtmlOutputDir, "bundle.json.br")} (${(mcpAppBundleBytes.length / 1024).toFixed(1)} KB)`);
 
 const chatResult = spawnSync(
   "bun",

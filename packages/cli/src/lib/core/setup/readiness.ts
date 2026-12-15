@@ -1,10 +1,11 @@
 import {
   assessCoreSetupCompletion, buildCoreServiceReport, describeCoreHarnessPresence,
   type CoreHealthObservation, type CoreReportHealthPayload, type CoreServiceReport,
-} from "@openscout/runtime/setup";
+} from "@openscout/runtime/core-report";
 import { requestScoutBrokerJsonWithTrace, ScoutBrokerHttpError } from "@openscout/runtime/broker-api";
-import { resolveBrokerControlUrl, resolveOpenScoutInstanceName } from "@openscout/runtime/config";
-import type { HarnessCatalogSnapshot } from "@openscout/runtime/harnesses";
+import { resolveBrokerControlUrl } from "@openscout/runtime/local-config";
+import { resolveOpenScoutInstanceName } from "@openscout/runtime/instance";
+import type { HarnessCatalogSnapshot } from "@openscout/runtime/harness-catalog";
 
 export const APP_READINESS_UNCHECKED = Object.freeze({
   status: "not_checked" as const, reason: "private_app_scope" as const,

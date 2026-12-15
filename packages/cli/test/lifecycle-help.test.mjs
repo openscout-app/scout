@@ -90,3 +90,91 @@ for (const wrapper of ["packages/runtime/bin/openscout-runtime.mjs", "packages/c
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 }
+
+test("packages/cli/bin/scout.mjs: --version, -v, -V, and version never import dist/main.mjs or dist/node/main.mjs", () => {
+  const dir = mkdtempSync(join(tmpdir(), "scout-version-preflight-"));
+  try {
+    mkdirSync(join(dir, "bin"));
+    mkdirSync(join(dir, "home"));
+    mkdirSync(join(dir, "dist/node"), { recursive: true });
+    copyFileSync(join(root, "packages/cli/bin/scout.mjs"), join(dir, "bin/scout.mjs"));
+    copyFileSync(join(root, "packages/cli/bin/lifecycle-preflight.mjs"), join(dir, "bin/lifecycle-preflight.mjs"));
+    copyFileSync(join(root, "packages/cli/bin/bun-preflight.mjs"), join(dir, "bin/bun-preflight.mjs"));
+    writeFileSync(join(dir, "package.json"), JSON.stringify({ version: "1.2.3" }));
+    writeFileSync(join(dir, "dist/build-manifest.json"), JSON.stringify({
+      version: "1.2.3",
+      commit: "0123456789abcdef0123456789abcdef01234567",
+    }));
+    const marker = join(dir, "main-imported");
+    const poison = 'import { writeFileSync } from "node:fs"; writeFileSync(process.env.SCOUT_TEST_IMPORT_MARKER, "imported"); throw new Error("MAIN ENTRY IMPORTED");';
+    for (const entry of ["main.mjs", "node/main.mjs"]) writeFileSync(join(dir, "dist", entry), poison);
+
+    const run = (args, extraEnv = {}) => spawnSync(process.execPath, [join(dir, "bin/scout.mjs"), ...args], {
+      cwd: dir,
+      timeout: 3000,
+      encoding: "utf8",
+      env: {
+        ...process.env,
+        HOME: join(dir, "home"),
+        PATH: "",
+        OPENSCOUT_RUNTIME_HOST: "node",
+        SCOUT_TEST_IMPORT_MARKER: marker,
+        ...extraEnv,
+      },
+    });
+
+    for (const args of [["--version"], ["-v"], ["-V"], ["version"], ["--instance", "dev", "--version"]]) {
+      const result = run(args, { SCOUT_APP_VERSION: "9.9.9" });
+      assert.equal(result.status, 0, `${JSON.stringify(args)}: ${result.stderr}`);
+      assert.equal(result.stderr, "");
+      assert.equal(result.stdout, "1.2.3\n");
+      assert.equal(existsSync(marker), false, JSON.stringify(args));
+    }
+
+    for (const args of [
+      ["version", "--json"],
+      ["--version", "--json"],
+      ["--json", "--version"],
+      ["-v", "--json"],
+      ["-V", "--json"],
+    ]) {
+      const result = run(args, { SCOUT_APP_VERSION: "9.9.9" });
+      assert.equal(result.status, 0, `${JSON.stringify(args)}: ${result.stderr}`);
+      assert.equal(result.stderr, "");
+      const payload = JSON.parse(result.stdout);
+      assert.equal(payload.ok, true);
+      assert.equal(payload.schema, "scout.version/v1");
+      assert.equal(payload.version, "1.2.3");
+      assert.equal(payload.commit, "0123456789abcdef0123456789abcdef01234567");
+      assert.equal(payload.source, "package");
+      assert.equal(existsSync(marker), false, JSON.stringify(args));
+    }
+
+    const helpResult = run(["version", "--help"]);
+    assert.equal(helpResult.status, 0, helpResult.stderr);
+    assert.match(helpResult.stdout, /Usage: scout version \[--json\]/);
+    assert.equal(existsSync(marker), false);
+
+    const helpJsonResult = run(["version", "--help", "--json"]);
+    assert.equal(helpJsonResult.status, 0, helpJsonResult.stderr);
+    const helpPayload = JSON.parse(helpJsonResult.stdout);
+    assert.equal(helpPayload.schemaVersion, 1);
+    assert.equal(helpPayload.version, "1.2.3");
+    assert.equal(helpPayload.name, "version");
+    assert.equal(helpPayload.provider, "builtin");
+    assert.equal(existsSync(marker), false);
+
+    for (const args of [["version", "extra"], ["--version", "extra"]]) {
+      const result = run(args);
+      assert.equal(result.status, 1, JSON.stringify(args));
+      assert.equal(result.stdout, "");
+      assert.match(result.stderr, /unexpected arguments for version: extra/);
+      assert.doesNotMatch(result.stderr, /MAIN ENTRY IMPORTED/);
+      assert.equal(existsSync(marker), false, JSON.stringify(args));
+    }
+
+    assert.deepEqual(readdirSync(join(dir, "home")), []);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

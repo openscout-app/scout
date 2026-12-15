@@ -1,6 +1,5 @@
 import { lstat, mkdir, open, readdir, realpath, stat } from "node:fs/promises";
 import { isAbsolute, join, resolve } from "node:path";
-import { parse as parseYaml } from "yaml";
 import { isSkillFolderName, normalizeScoutLaunchableHarness, type ScoutSkillRunRequest, type ScoutSkillSummary } from "@openscout/protocol";
 
 const harnessRoots = [".agents", ".claude", ".codex", ".cursor"] as const;
@@ -11,6 +10,130 @@ export function skillHarness(value?: string) {
   const harness = normalizeScoutLaunchableHarness(value);
   if (!harness) throw new Error(`Unknown harness: ${value}. See scout runtimes.`);
   return harness;
+}
+
+function unquoteYamlDouble(raw: string): string | undefined {
+  if (raw.length < 2 || raw[0] !== '"' || raw[raw.length - 1] !== '"') return undefined;
+  let out = "";
+  for (let i = 1; i < raw.length - 1; i += 1) {
+    const ch = raw[i]!;
+    if (ch !== "\\") { out += ch; continue; }
+    if (i + 1 >= raw.length - 1) return undefined;
+    const next = raw[++i]!;
+    if (next === "n") out += "\n";
+    else if (next === "r") out += "\r";
+    else if (next === "t") out += "\t";
+    else if (next === "\\" || next === '"' || next === "/") out += next;
+    else if (next === "u" && i + 4 < raw.length - 1 && /^[0-9a-fA-F]{4}$/.test(raw.slice(i + 1, i + 5))) {
+      out += String.fromCharCode(Number.parseInt(raw.slice(i + 1, i + 5), 16));
+      i += 4;
+    } else return undefined;
+  }
+  return out;
+}
+
+function unquoteYamlSingle(raw: string): string | undefined {
+  if (raw.length < 2 || raw[0] !== "'" || raw[raw.length - 1] !== "'") return undefined;
+  const inner = raw.slice(1, -1);
+  // Single quotes inside a single-quoted YAML scalar must be doubled (`''`).
+  for (let i = 0; i < inner.length; i += 1) {
+    if (inner[i] === "'") {
+      if (inner[i + 1] !== "'") return undefined;
+      i += 1;
+    }
+  }
+  return inner.replaceAll("''", "'");
+}
+
+function stripYamlPlainComment(raw: string): string {
+  for (let i = 0; i < raw.length; i += 1) {
+    if (raw[i] === "#" && (i === 0 || /\s/.test(raw[i - 1]!))) {
+      return raw.slice(0, i).trimEnd();
+    }
+  }
+  return raw.trimEnd();
+}
+
+function parseSkillFrontmatter(text: string): Record<string, string> | undefined {
+  const lines = text.split(/\r?\n/);
+  const result: Record<string, string> = {};
+  let index = 0;
+
+  while (index < lines.length) {
+    const rawLine = lines[index]!;
+    if (!rawLine.trim() || /^\s*#/.test(rawLine)) {
+      index += 1;
+      continue;
+    }
+    // Top-level mapping entries must not be indented or sequence items.
+    if (/^\s/.test(rawLine) || rawLine.startsWith("-")) return undefined;
+
+    const match = /^([A-Za-z0-9_-]+)[ \t]*:(.*)$/.exec(rawLine);
+    if (!match) return undefined;
+    const key = match[1]!;
+    const remainder = match[2]!.trimStart();
+
+    if (/^[|>][+-]?\d*(?:[ \t]+#.*)?$/.test(remainder) || /^[|>]\d+[+-]?(?:[ \t]+#.*)?$/.test(remainder)) {
+      const style = remainder[0]!;
+      const blockLines: string[] = [];
+      index += 1;
+      let baseIndent: number | null = null;
+      while (index < lines.length) {
+        const line = lines[index]!;
+        if (!line.trim()) {
+          blockLines.push("");
+          index += 1;
+          continue;
+        }
+        const indentMatch = /^( +)/.exec(line);
+        if (!indentMatch) break;
+        const indent = indentMatch[1]!.length;
+        if (baseIndent === null) baseIndent = indent;
+        if (indent < baseIndent) break;
+        blockLines.push(line.slice(baseIndent));
+        index += 1;
+      }
+      while (blockLines.length > 0 && blockLines[blockLines.length - 1] === "") {
+        blockLines.pop();
+      }
+      result[key] = style === ">" ? blockLines.join(" ").trim() : blockLines.join("\n").trim();
+      continue;
+    }
+
+    if (remainder === "") {
+      // Skip nested mapping/sequence blocks for keys other than name/description.
+      index += 1;
+      while (index < lines.length && (!lines[index]!.trim() || /^[ \t]/.test(lines[index]!))) {
+        index += 1;
+      }
+      continue;
+    }
+
+    if (remainder[0] === '"') {
+      const endQuote = remainder.match(/^("(?:\\.|[^"\\])*")(?:[ \t]+#.*)?$/);
+      if (!endQuote) return undefined;
+      const decoded = unquoteYamlDouble(endQuote[1]!);
+      if (decoded === undefined) return undefined;
+      result[key] = decoded;
+    } else if (remainder[0] === "'") {
+      const endQuote = remainder.match(/^('(?:''|[^'])*')(?:[ \t]+#.*)?$/);
+      if (!endQuote) return undefined;
+      const decoded = unquoteYamlSingle(endQuote[1]!);
+      if (decoded === undefined) return undefined;
+      result[key] = decoded;
+    } else {
+      const plain = stripYamlPlainComment(remainder);
+      // Reject non-string flow collections or YAML booleans/nulls for name/description.
+      if (/^[\[{]/.test(plain) || /^(?:null|~|true|false)$/i.test(plain)) {
+        index += 1;
+        continue;
+      }
+      result[key] = plain;
+    }
+    index += 1;
+  }
+
+  return result;
 }
 
 // Parse only a bounded frontmatter prefix. Neither a listing nor an ask
@@ -24,10 +147,8 @@ export async function readSkillDescription(file: string): Promise<string | undef
     const { bytesRead } = await handle.read(buffer);
     const match = /^\uFEFF?---[ \t]*\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n|$)/.exec(buffer.toString("utf8", 0, bytesRead));
     if (!match) return;
-    let header: unknown;
-    try { header = parseYaml(match[1]!, { logLevel: "silent" }); } catch { return; }
-    if (!header || typeof header !== "object" || !("name" in header) || !("description" in header)
-      || typeof header.name !== "string" || typeof header.description !== "string") return;
+    const header = parseSkillFrontmatter(match[1]!);
+    if (!header || typeof header.name !== "string" || typeof header.description !== "string") return;
     // Frontmatter remains portable; the enclosing folder is the stable reference.
     if (header.name.trim()) return header.description.trim().replace(/\s+/g, " ") || undefined;
   } finally { await handle.close(); }
