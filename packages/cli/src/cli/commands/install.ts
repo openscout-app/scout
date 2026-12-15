@@ -1247,8 +1247,8 @@ async function installAppFromRelease(
   const releaseInstallLock = acquireInstallLock(deps);
 
   try {
-    recoverIncompleteInstall(deps);
     assertInstallPathReplaceable(deps, options.force);
+    recoverIncompleteInstall(deps);
     const hadInstalledApp = deps.existsSync(deps.appPath);
     const installedBefore = getInstalledVersion(deps);
     let repairingInstalledApp = false;

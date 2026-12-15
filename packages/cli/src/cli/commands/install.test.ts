@@ -1567,6 +1567,20 @@ describe("Scout Desktop install target", () => {
     expect(downloaded(world)).toEqual([]);
   });
 
+  test("refuses to overwrite a foreign Scout.app during incomplete-install recovery", async () => {
+    const world = desktopWorld();
+    installDesktop(world, "old id:com.example.other");
+    const backupPath = `${world.desktopPath}.openscout-previous`;
+    mkdirSync(join(backupPath, "Contents"), { recursive: true });
+    writeFileSync(join(backupPath, "Contents", "Info.plist"), "old");
+    const { context } = captureContext();
+    await expect(runAppInstallCommand(context, [], desktopHarness(world)))
+      .rejects.toThrow(`refusing to replace ${world.desktopPath}: it is bundle id com.example.other, not Scout Desktop`);
+    expect(readFileSync(join(world.desktopPath, "Contents", "Info.plist"), "utf8")).toBe("old id:com.example.other");
+    expect(existsSync(backupPath)).toBe(true);
+    expect(downloaded(world)).toEqual([]);
+  });
+
   test("refuses to replace a Scout.app whose bundle id cannot be read", async () => {
     for (const setup of [
       (world: DesktopWorld) => mkdirSync(join(world.desktopPath, "Contents"), { recursive: true }),
