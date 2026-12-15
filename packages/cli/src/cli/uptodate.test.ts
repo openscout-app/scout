@@ -54,6 +54,9 @@ describe("CLI broker update check", () => {
     expect(shouldEnsureBrokerUptodateForCommand("skills")).toBe(false);
     expect(shouldEnsureBrokerUptodateForCommand(null)).toBe(false);
     expect(shouldEnsureBrokerUptodateForCommand("doctor")).toBe(false);
+    // The read-only host inventory must never restart what it is observing.
+    expect(shouldEnsureBrokerUptodateForCommand("doctor", ["--host"])).toBe(false);
+    expect(shouldEnsureBrokerUptodateForCommand("doctor", ["--host", "--json"])).toBe(false);
     expect(shouldEnsureBrokerUptodateForCommand("ask", ["--help"])).toBe(false);
     expect(shouldEnsureBrokerUptodateForCommand("setup", ["-h"])).toBe(false);
     expect(shouldEnsureBrokerUptodateForCommand("mesh", ["bridge", "--config", "/tmp/x.json"])).toBe(false);

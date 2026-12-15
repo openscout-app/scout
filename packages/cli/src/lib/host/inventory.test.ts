@@ -1,0 +1,417 @@
+import { describe, expect, test } from "bun:test";
+
+import type { ManagedInstallRecord } from "@openscout/runtime/managed-installs";
+
+import { doctorHostCheck } from "../../cli/doctor-checks.ts";
+import type { ProcessRecord } from "../../cli/app-lifecycle.ts";
+import {
+  bundleExecutablePath,
+  HOST_FACET_IDS,
+  HOST_INVENTORY_SCHEMA,
+  inspectHostInventory,
+  parseLaunchctlPrint,
+  parseSystemdUnit,
+  worstHostVerdict,
+  type HostBundleInfo,
+  type HostInventory,
+  type HostInventoryDeps,
+  type HostLaunchdJob,
+  type HostRuntimeHealth,
+  type HostServiceDefinitionFile,
+} from "./inventory.ts";
+
+const HOME = "/Users/tester";
+const SUPPORT = `${HOME}/.openscout/state`;
+const APP = "/Applications/Scout.app";
+const LEGACY = "/Applications/Scout Desktop.app";
+const LOGIN = `${APP}/Contents/Library/LoginItems`;
+const DESK = `${LOGIN}/ScoutDesk.app`;
+const COMPUTER = `${LOGIN}/ScoutComputer.app`;
+const AGENT_EXE = `${COMPUTER}/Contents/Helpers/ScoutComputerAgent.app/Contents/MacOS/ScoutComputerAgent`;
+const RUNTIME_PLIST = `${HOME}/Library/LaunchAgents/app.openscout.plist`;
+const COMPUTER_PLIST = `${HOME}/Library/LaunchAgents/app.openscout.scout.computer.plist`;
+const SCOUTD = "/opt/scout/lib/node_modules/@openscout/scout/bin/scoutd";
+const NOW = 1_000_000_000;
+
+type World = {
+  platform?: NodeJS.Platform;
+  /** Paths that exist; a path maps to true, or null when it cannot be stat'd. */
+  paths: Record<string, boolean | null>;
+  bundles: Record<string, HostBundleInfo | null>;
+  definitions: Record<string, HostServiceDefinitionFile | null>;
+  jobs: Record<string, HostLaunchdJob | null>;
+  launchAgents?: string[] | null;
+  processes: ProcessRecord[] | null;
+  mtimes?: Record<string, number>;
+  health?: HostRuntimeHealth | "throw";
+  ledger?: ManagedInstallRecord[] | null;
+  cliVersion?: string;
+};
+
+function proc(pid: number, args: string, elapsedSeconds = 60, ppid = 1): ProcessRecord {
+  const head = args.split(/\s+/)[0] ?? "";
+  return { pid, ppid, args, command: head, executable: head, elapsedSeconds };
+}
+
+function bundle(bundleId: string, version = "0.10.1", build = "7374", executable: string | null = null): HostBundleInfo {
+  return { bundleId, version, build, executable };
+}
+
+function health(input: Partial<HostRuntimeHealth> = {}): HostRuntimeHealth {
+  return {
+    reachable: true, ok: true, nodeId: "node-a", version: "0.10.1", commit: null, mode: "production",
+    services: { web: { state: "running", pid: 42, healthy: true, url: "http://127.0.0.1:43120", expected: true } },
+    error: null,
+    ...input,
+  };
+}
+
+function deps(world: World): HostInventoryDeps {
+  const platform = world.platform ?? "darwin";
+  return {
+    platform,
+    arch: "arm64",
+    home: HOME,
+    now: () => NOW,
+    exists: (path) => (path in world.paths ? world.paths[path]! : false),
+    listDirectory: (path) => (path === `${HOME}/Library/LaunchAgents` ? (world.launchAgents === undefined ? [] : world.launchAgents) : []),
+    readBundle: (path) => world.bundles[path] ?? null,
+    readServiceDefinition: (path) => world.definitions[path] ?? null,
+    launchdJob: (label) => (label in world.jobs ? world.jobs[label]! : { loaded: false, pid: null, state: null }),
+    processes: () => world.processes,
+    fileModifiedAt: (path) => world.mtimes?.[path] ?? null,
+    cli: () => ({ executable: "/opt/scout/bin/scout", realPath: "/opt/scout/lib/node_modules/@openscout/scout/bin/scout.mjs", version: world.cliVersion ?? "0.10.1", commit: null, checkout: false }),
+    runtimeHealth: async () => {
+      if (world.health === "throw") throw new Error("connect ECONNREFUSED");
+      return world.health ?? health();
+    },
+    ledger: async () => (world.ledger === undefined ? [] : world.ledger),
+    ledgerPath: `${SUPPORT}/managed-installs.json`,
+    expectedSupportDirectory: SUPPORT,
+    serviceLabel: "app.openscout",
+    serviceDefinitionPath: platform === "darwin" ? RUNTIME_PLIST : platform === "linux" ? `${HOME}/.config/systemd/user/openscout.service` : null,
+    brokerUrl: "http://127.0.0.1:43110",
+  };
+}
+
+/** A healthy Electron host: Scout Desktop with its helpers, runtime service up, Scout Computer idle. */
+function healthyWorld(): World {
+  return {
+    paths: {
+      [APP]: true, [DESK]: true, [COMPUTER]: true, [RUNTIME_PLIST]: true, [COMPUTER_PLIST]: true, [SCOUTD]: true,
+    },
+    bundles: {
+      [APP]: bundle("app.openscout.desktop", "0.10.1", "7374", "Scout"),
+      [DESK]: bundle("app.openscout.desk", "0.10.1", "7374", "scout-desk"),
+      [COMPUTER]: bundle("app.openscout.scout.computer", "0.10.1", "7374", "ScoutComputer"),
+    },
+    definitions: {
+      [RUNTIME_PLIST]: { label: "app.openscout", programArguments: [SCOUTD, "supervise"], environment: { OPENSCOUT_SUPPORT_DIRECTORY: SUPPORT } },
+      [COMPUTER_PLIST]: { label: "app.openscout.scout.computer", programArguments: [AGENT_EXE, "agent", "--launchd"], environment: {} },
+    },
+    jobs: {
+      "app.openscout": { loaded: true, pid: 100, state: "running" },
+      // Socket-activated: loaded, no process until a client connects.
+      "app.openscout.scout.computer": { loaded: true, pid: null, state: "waiting" },
+    },
+    processes: [
+      proc(100, `${SCOUTD} supervise`),
+      proc(101, "scout-broker", 60, 100),
+      proc(102, "scout-web", 60, 100),
+      proc(103, "/opt/scout/bin/bun /opt/scout/lib/pairing-runtime-controller.mjs", 60, 100),
+      proc(200, `${APP}/Contents/MacOS/Scout`),
+      proc(201, `${APP}/Contents/Frameworks/Scout Helper.app/Contents/MacOS/Scout Helper --type=utility`, 60, 200),
+      proc(202, `${APP}/Contents/Frameworks/Scout Helper (Renderer).app/Contents/MacOS/Scout Helper (Renderer) --type=renderer`, 60, 200),
+      proc(210, `${DESK}/Contents/MacOS/scout-desk`),
+    ],
+  };
+}
+
+async function inventoryOf(world: World): Promise<HostInventory> {
+  return inspectHostInventory(deps(world));
+}
+
+function codes(inventory: HostInventory): string[] {
+  return inventory.findings.map((finding) => finding.code).sort();
+}
+
+describe("host inventory", () => {
+  test("healthy macOS Electron host, with an idle socket-activated Scout Computer agent", async () => {
+    const inventory = await inventoryOf(healthyWorld());
+    expect(inventory.schema).toBe(HOST_INVENTORY_SCHEMA);
+    expect(Object.keys(inventory.facets)).toEqual([...HOST_FACET_IDS]);
+    expect(inventory.verdict).toBe("ok");
+    expect(inventory.complete).toBe(true);
+    expect(inventory.findings).toEqual([]);
+
+    const { cli, runtime, desktop, desk, computer, web, pairing, retired } = inventory.facets;
+    expect(cli).toMatchObject({ install: "installed", source: "npm", version: "0.10.1" });
+    expect(runtime).toMatchObject({ install: "installed", run: "running", source: "npm", version: "0.10.1", verdict: "ok" });
+    expect(runtime.service).toMatchObject({ label: "app.openscout", supportDirectory: SUPPORT, loaded: true, pid: 100 });
+    expect(runtime.processes).toEqual([expect.objectContaining({ pid: 100, path: SCOUTD, fromInstalledCopy: true })]);
+    expect(runtime.details).toMatchObject({ nodeId: "node-a", reachable: true, versionMatchesCli: true });
+
+    expect(desktop).toMatchObject({ install: "installed", run: "running", version: "0.10.1", build: "7374", path: APP });
+    // Electron's helpers are not counted as copies of the app.
+    expect(desktop.processes.map((process) => process.pid)).toEqual([200]);
+    expect(desk).toMatchObject({ install: "installed", run: "running", path: DESK });
+    expect(computer).toMatchObject({ install: "installed", run: "idle", verdict: "ok" });
+    expect(computer.details).toMatchObject({ socketActivated: true });
+    expect(web).toMatchObject({ run: "running", details: { url: "http://127.0.0.1:43120" } });
+    expect(pairing).toMatchObject({ run: "running", details: { controllers: 1 } });
+    expect(retired).toMatchObject({ install: "missing", run: "stopped", verdict: "ok" });
+
+    expect(doctorHostCheck(inventory)).toMatchObject({ name: "host", state: "working" });
+    // Stable, serializable JSON.
+    expect(JSON.parse(JSON.stringify(inventory))).toEqual(inventory);
+  });
+
+  test("a Scout Computer agent and Scout Desk running from another copy are stale processes", async () => {
+    const world = healthyWorld();
+    const otherAgent = "/Users/tester/dev/apps/dist/Scout.app/Contents/Library/LoginItems/ScoutComputer.app/Contents/Helpers/ScoutComputerAgent.app/Contents/MacOS/ScoutComputerAgent";
+    const otherDesk = "/Users/tester/dev/apps/dist/Scout.app/Contents/Library/LoginItems/ScoutDesk.app/Contents/MacOS/scout-desk";
+    world.processes = [
+      ...world.processes!.filter((record) => record.pid !== 210),
+      proc(300, `${otherAgent} agent --launchd`),
+      proc(301, otherDesk),
+      // Same path as installed, but the bundle was replaced after it started.
+      proc(302, `${COMPUTER}/Contents/MacOS/ScoutComputer`, 3_600),
+    ];
+    world.paths[otherAgent] = true;
+    world.paths[`${COMPUTER}/Contents/MacOS/ScoutComputer`] = true;
+    world.mtimes = { [`${COMPUTER}/Contents/MacOS/ScoutComputer`]: NOW - 60_000 };
+    // launchd still names a pid that is gone.
+    world.jobs["app.openscout.scout.computer"] = { loaded: true, pid: 999, state: "running" };
+
+    const inventory = await inventoryOf(world);
+    expect(inventory.verdict).toBe("stale-process");
+    expect(codes(inventory)).toEqual(["computer.running-other-copy", "computer.stale-pid", "computer.superseded", "desk.running-other-copy"]);
+    expect(inventory.facets.computer.run).toBe("running");
+    const agent = inventory.facets.computer.processes.find((process) => process.pid === 300)!;
+    expect(agent).toMatchObject({ role: "computer-agent", path: otherAgent, fromInstalledCopy: false });
+    expect(inventory.actions).toEqual(expect.arrayContaining([
+      expect.objectContaining({ kind: "restart-process", facet: "computer", pid: 300, path: otherAgent }),
+      expect.objectContaining({ kind: "restart-process", facet: "desk", pid: 301 }),
+    ]));
+    expect(doctorHostCheck(inventory)).toMatchObject({ state: "impaired", next: "scout doctor --host" });
+  });
+
+  test("a helper running from a deleted copy is stale", async () => {
+    const world = healthyWorld();
+    world.jobs["app.openscout.scout.computer"] = { loaded: true, pid: 400, state: "running" };
+    world.processes = [...world.processes!, proc(400, `${AGENT_EXE} agent --launchd`)];
+    world.paths[AGENT_EXE] = false;
+    const inventory = await inventoryOf(world);
+    expect(codes(inventory)).toEqual(["computer.running-deleted-copy"]);
+  });
+
+  test("retired Swift Scout.app, ScoutMenu.app and a dev.openscout launch agent are retired-present", async () => {
+    const menuApp = "/Applications/ScoutMenu.app";
+    const retiredPlist = `${HOME}/Library/LaunchAgents/dev.openscout.broker.plist`;
+    const world: World = {
+      paths: { [APP]: true, [menuApp]: true, [retiredPlist]: true },
+      bundles: {
+        [APP]: bundle("app.openscout.scout", "0.6.0", "600", "Scout"),
+        [menuApp]: bundle("app.openscout.scout.menu", "0.6.0", "600", "ScoutMenu"),
+      },
+      definitions: { [retiredPlist]: { label: "dev.openscout.broker", programArguments: ["/usr/local/bin/broker"], environment: {} } },
+      jobs: { "dev.openscout.broker": { loaded: true, pid: null, state: "waiting" } },
+      launchAgents: ["dev.openscout.broker.plist", "com.example.other.plist"],
+      processes: [
+        proc(500, `${APP}/Contents/MacOS/Scout`),
+        proc(501, `${APP}/Contents/Library/LoginItems/ScoutMenu.app/Contents/MacOS/ScoutMenu`),
+      ],
+      health: health({ reachable: false, ok: null, version: null, nodeId: null, services: {}, error: "ECONNREFUSED" }),
+    };
+    const inventory = await inventoryOf(world);
+    expect(inventory.verdict).toBe("retired-present");
+    // The retired Swift app at Scout.app is not Scout Desktop.
+    expect(inventory.facets.desktop).toMatchObject({ install: "missing", run: "stopped", processes: [] });
+    expect(inventory.facets.desk.install).toBe("missing");
+    expect(inventory.facets.computer.install).toBe("missing");
+    const retired = inventory.facets.retired;
+    expect(retired).toMatchObject({ install: "installed", run: "running", verdict: "retired-present" });
+    expect(retired.bundles.map((entry) => entry.kind).sort()).toEqual(["retired-menu", "retired-swift-app"]);
+    expect(codes(inventory)).toEqual([
+      "retired.bundle-present", "retired.bundle-present", "retired.launch-agent-loaded",
+      "retired.process-running", "retired.process-running",
+    ]);
+    expect(inventory.actions).toEqual(expect.arrayContaining([
+      expect.objectContaining({ kind: "remove-bundle", target: APP }),
+      expect.objectContaining({ kind: "remove-bundle", target: menuApp }),
+      expect.objectContaining({ kind: "unload-launch-agent", label: "dev.openscout.broker" }),
+      expect.objectContaining({ kind: "quit-process", pid: 501 }),
+    ]));
+    expect(doctorHostCheck(inventory).state).toBe("impaired");
+  });
+
+  test("Scout.app and Scout Desktop.app both installed stay visible as drift", async () => {
+    const world = healthyWorld();
+    world.paths[LEGACY] = true;
+    world.bundles[LEGACY] = bundle("app.openscout.desktop", "0.9.0", "7000", "Scout");
+    const inventory = await inventoryOf(world);
+    const { desktop } = inventory.facets;
+    expect(desktop.bundles.map((entry) => [entry.path, entry.canonical, entry.legacyFilename])).toEqual([
+      [APP, true, false],
+      [LEGACY, false, true],
+    ]);
+    expect(desktop.path).toBe(APP);
+    expect(desktop.verdict).toBe("drift");
+    expect(codes(inventory)).toEqual(["desktop.duplicate-bundle"]);
+    expect(inventory.actions).toEqual([expect.objectContaining({ kind: "remove-bundle", target: LEGACY })]);
+    // Drift is reported but does not impair doctor.
+    expect(doctorHostCheck(inventory)).toMatchObject({ state: "working" });
+    expect(doctorHostCheck(inventory).detail).toContain("drift");
+  });
+
+  test("a dev checkout runtime on a different version is healthy, not drift", async () => {
+    const world = healthyWorld();
+    const checkoutScoutd = "/Users/tester/src/scout/packages/scoutd-darwin-arm64/bin/scoutd";
+    world.paths[checkoutScoutd] = true;
+    world.paths["/Users/tester/src/scout/.git"] = true;
+    world.definitions[RUNTIME_PLIST] = { label: "app.openscout", programArguments: [checkoutScoutd, "supervise"], environment: {} };
+    world.processes = world.processes!.map((record) => (record.pid === 100 ? proc(100, `${checkoutScoutd} supervise`) : record));
+    world.health = health({ version: "0.11.0-dev.3", mode: "dev" });
+    const inventory = await inventoryOf(world);
+    expect(inventory.facets.runtime).toMatchObject({ source: "checkout", version: "0.11.0-dev.3", verdict: "ok" });
+    expect(inventory.facets.runtime.details).toMatchObject({ versionMatchesCli: false });
+    expect(inventory.verdict).toBe("ok");
+  });
+
+  test("a service definition naming another support directory is drift", async () => {
+    const world = healthyWorld();
+    world.definitions[RUNTIME_PLIST] = {
+      label: "app.openscout", programArguments: [SCOUTD, "supervise"],
+      environment: { OPENSCOUT_SUPPORT_DIRECTORY: `${HOME}/Library/Application Support/OpenScout` },
+    };
+    const inventory = await inventoryOf(world);
+    expect(codes(inventory)).toEqual(["runtime.support-directory-drift"]);
+    expect(inventory.facets.runtime.verdict).toBe("drift");
+    expect(inventory.facets.runtime.findings[0]!.actions).toEqual([
+      expect.objectContaining({ kind: "rewrite-service-definition", path: RUNTIME_PLIST, label: "app.openscout" }),
+    ]);
+  });
+
+  test("broker down and process table unreadable: a partial inventory, never a throw", async () => {
+    const world = healthyWorld();
+    world.health = "throw";
+    world.processes = null;
+    world.jobs["app.openscout"] = { loaded: true, pid: null, state: "not running" };
+    const inventory = await inventoryOf(world);
+    expect(inventory.facets.runtime).toMatchObject({ install: "installed", run: "stopped", verdict: "attention" });
+    expect(inventory.facets.runtime.details).toMatchObject({ reachable: false, healthError: "connect ECONNREFUSED" });
+    expect(codes(inventory)).toEqual(["runtime.unreachable"]);
+    // Disk state is still read; process state is unknown, not "stopped".
+    expect(inventory.facets.desktop).toMatchObject({ install: "installed", run: "unknown" });
+    expect(inventory.facets.desk.run).toBe("unknown");
+    expect(inventory.facets.pairing.run).toBe("unknown");
+    expect(inventory.complete).toBe(false);
+    expect(inventory.unknown).toEqual(expect.arrayContaining(["desktop", "desk", "pairing", "web"]));
+  });
+
+  test("probes that throw outright still yield an inventory", async () => {
+    const base = deps(healthyWorld());
+    const inventory = await inspectHostInventory({
+      ...base,
+      processes: () => { throw new Error("ps failed"); },
+      readBundle: () => { throw new Error("plutil failed"); },
+      ledger: async () => { throw new Error("EACCES"); },
+      cli: () => { throw new Error("no package root"); },
+    });
+    expect(inventory.schema).toBe(HOST_INVENTORY_SCHEMA);
+    expect(inventory.facets.desktop.install).toBe("unknown");
+    expect(inventory.facets.cli.install).toBe("unknown");
+    expect(inventory.ledger.readable).toBe(false);
+    expect(inventory.complete).toBe(false);
+    expect(doctorHostCheck(inventory).state).toBe("inconclusive");
+  });
+
+  test("an unreadable install path is unknown, never missing", async () => {
+    const world = healthyWorld();
+    world.paths[APP] = null;
+    const inventory = await inventoryOf(world);
+    expect(inventory.facets.desktop.install).toBe("unknown");
+    expect(inventory.facets.desk.install).toBe("unknown");
+    expect(inventory.unknown).toContain("desktop");
+  });
+
+  test("Linux or headless: app bundles and launchd are not applicable", async () => {
+    const unit = `${HOME}/.config/systemd/user/openscout.service`;
+    const world: World = {
+      platform: "linux",
+      paths: { [unit]: true, "/usr/bin/scoutd": true },
+      bundles: {},
+      definitions: { [unit]: parseSystemdUnit(`[Service]\nExecStart=/usr/bin/scoutd supervise\nEnvironment="OPENSCOUT_SUPPORT_DIRECTORY=${SUPPORT}"\n`) },
+      jobs: {},
+      processes: [proc(10, "scout-web")],
+      health: health({ services: {} }),
+    };
+    const inventory = await inventoryOf(world);
+    for (const id of ["desktop", "desk", "computer", "retired"] as const) {
+      expect(inventory.facets[id]).toMatchObject({ install: "not-applicable", run: "not-applicable", verdict: "ok" });
+    }
+    expect(inventory.facets.runtime).toMatchObject({ install: "installed", run: "running", path: unit });
+    expect(inventory.facets.runtime.service).toMatchObject({ supportDirectory: SUPPORT, loaded: null });
+    expect(inventory.facets.web).toMatchObject({ run: "running", details: { observedBy: "process-table" } });
+    expect(inventory.verdict).toBe("ok");
+    expect(inventory.complete).toBe(true);
+  });
+
+  test("ledger app and launch-agent rows attach to their parts; a missing target is missing", async () => {
+    const world = healthyWorld();
+    world.ledger = [
+      {
+        id: "install.app", kind: "app", owner: "openscout", name: "scout-desktop", title: "Scout Desktop", status: "active",
+        targetPath: APP, bundleId: "app.openscout.desktop", source: "release", version: "0.10.1",
+        installedAt: 10, updatedAt: 10, uninstall: { strategy: "manual", command: "scout uninstall" },
+      },
+      {
+        id: "install.legacy", kind: "app", owner: "openscout", name: "scout-desktop", title: "Scout Desktop", status: "active",
+        targetPath: LEGACY, bundleId: "app.openscout.desktop", source: "release", installedAt: 5, updatedAt: 5,
+      },
+      {
+        id: "install.service", kind: "launch-agent", owner: "openscout", name: "runtime-service", title: "Runtime", status: "active",
+        targetPath: RUNTIME_PLIST, launchdLabel: "app.openscout", source: "npm", installedAt: 11, updatedAt: 11,
+      },
+      { id: "install.skill", kind: "skill", owner: "openscout", name: "scout", title: "Scout skill", status: "active", installedAt: 1, updatedAt: 1 },
+    ];
+    const inventory = await inventoryOf(world);
+    expect(inventory.ledger.rows.map((row) => [row.id, row.presence])).toEqual([
+      ["install.app", "installed"],
+      ["install.legacy", "missing"],
+      ["install.service", "installed"],
+      ["install.skill", "unknown"],
+    ]);
+    const { desktop, runtime } = inventory.facets;
+    expect(desktop.ownership.map((row) => row.id)).toEqual(["install.app", "install.legacy"]);
+    expect(desktop.source).toBe("release");
+    expect(runtime.ownership.map((row) => row.id)).toEqual(["install.service"]);
+    expect(codes(inventory)).toEqual(["desktop.ledger-target-missing"]);
+    expect(inventory.actions).toEqual([expect.objectContaining({ kind: "forget-ledger-row", target: "install.legacy" })]);
+  });
+});
+
+describe("host inventory helpers", () => {
+  test("bundle executable paths are exact with spaces, and helpers are not the app", () => {
+    expect(bundleExecutablePath(proc(1, "/Users/First Last/Scout.app/Contents/MacOS/Scout --flag"), "Scout"))
+      .toBe("/Users/First Last/Scout.app/Contents/MacOS/Scout");
+    expect(bundleExecutablePath(proc(1, "/A/Scout.app/Contents/Frameworks/Scout Helper.app/Contents/MacOS/Scout Helper --type=gpu"), "Scout"))
+      .toBe("/A/Scout.app/Contents/Frameworks/Scout Helper.app/Contents/MacOS/Scout");
+    expect(bundleExecutablePath(proc(1, "/A/Other.app/Contents/MacOS/Scoutish"), "Scout")).toBeNull();
+  });
+
+  test("launchctl print and systemd units are parsed", () => {
+    expect(parseLaunchctlPrint("gui/501/x = {\n\tstate = running\n\tpid = 72969\n}")).toEqual({ loaded: true, pid: 72969, state: "running" });
+    expect(parseLaunchctlPrint("gui/501/x = {\n\tstate = waiting\n}")).toEqual({ loaded: true, pid: null, state: "waiting" });
+    expect(parseSystemdUnit("ExecStart=/usr/bin/scoutd supervise\nEnvironment=OPENSCOUT_STATE_DIR=/srv/scout A=b\n")).toEqual({
+      label: null, programArguments: ["/usr/bin/scoutd", "supervise"], environment: { OPENSCOUT_STATE_DIR: "/srv/scout", A: "b" },
+    });
+  });
+
+  test("verdicts rank attention over stale processes over retired remnants over drift", () => {
+    expect(worstHostVerdict([])).toBe("ok");
+    expect(worstHostVerdict(["drift", "retired-present"])).toBe("retired-present");
+    expect(worstHostVerdict(["retired-present", "stale-process", "drift"])).toBe("stale-process");
+    expect(worstHostVerdict(["stale-process", "attention"])).toBe("attention");
+  });
+});

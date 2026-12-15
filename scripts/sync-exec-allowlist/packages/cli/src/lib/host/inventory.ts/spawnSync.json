@@ -1,0 +1,7 @@
+{
+  "path": "packages/cli/src/lib/host/inventory.ts",
+  "symbol": "spawnSync",
+  "category": "probe-exec",
+  "reason": "read-only host inventory reads Info.plist and launch agent plists with plutil and job state with launchctl print; each call has a 3-second timeout and bounded output, and nothing is started, stopped or written",
+  "owner": "cli"
+}

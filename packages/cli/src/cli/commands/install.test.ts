@@ -17,6 +17,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { createScoutCommandContext } from "../context.ts";
 import { ScoutCliError } from "../errors.ts";
 import { SCOUT_DESKTOP_RELEASE_FEED_URL } from "../../lib/host/app-identity.ts";
+import type { ManagedInstallInput } from "@openscout/runtime/managed-installs";
 import {
   DEFAULT_OPENSCOUT_APP_PATH,
   DEFAULT_SCOUT_DESKTOP_APP_PATH,
@@ -123,6 +124,8 @@ type World = {
   calls: Array<{ command: string; args: string[] }>;
   body: Buffer;
   release: GithubRelease;
+  /** Ownership rows the install recorded. */
+  recorded: ManagedInstallInput[];
 };
 
 function createWorld(input: {
@@ -157,6 +160,7 @@ function createWorld(input: {
   ];
 
   return {
+    recorded: [],
     fetched: [],
     root,
     workDir,
@@ -212,6 +216,7 @@ function createHarness(
   return {
     platform: "darwin",
     appPath: world.appPath,
+    recordInstall: async (row) => { world.recorded.push(row); },
     tmpdir: () => world.root,
     mkdtempSync: () => world.workDir,
     sleep: () => undefined,
@@ -724,6 +729,10 @@ describe("runInstallCommand", () => {
     const result = captureContext();
     await runInstallCommand(result.context, ["legacy", "--candidate", receipt, "--dmg", dmg], deps);
     expect(parseJsonOutput(result.stdout).installed).toBe("0.2.70");
+    // The bundle it wrote is ledgered as a local candidate, not a release.
+    expect(world.recorded).toEqual([expect.objectContaining({
+      kind: "app", owner: "openscout", targetPath: world.appPath, source: "local", version: "0.2.70",
+    })]);
     expect(world.calls.some(c => c.command === "codesign")).toBe(true);
     expect(world.calls.some(c => c.command === "spctl")).toBe(true);
     // The current repository name is accepted alongside the former one; any other is not.
@@ -889,6 +898,7 @@ describe("runInstallCommand", () => {
     await runInstallCommand(context, ["legacy"], createHarness(world, { fetchRelease: "fail" }));
     expect(world.calls.some((call) => call.command === "gh")).toBe(true);
     expect(parseJsonOutput(stdout).status).toBe("installed");
+    expect(world.recorded).toEqual([expect.objectContaining({ kind: "app", targetPath: world.appPath, source: "release" })]);
   });
 
   test("rejects a Gatekeeper-failed DMG before mounting", async () => {
