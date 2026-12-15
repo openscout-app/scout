@@ -295,6 +295,12 @@
       "import": "./dist/support-paths.js",
       "default": "./dist/support-paths.js"
     },
+    "./managed-installs": {
+      "bun": "./src/managed-installs.ts",
+      "types": "./dist/managed-installs.d.ts",
+      "import": "./dist/managed-installs.js",
+      "default": "./dist/managed-installs.js"
+    },
     "./pairing-security": {
       "bun": "./src/pairing-security/index.ts",
       "types": "./dist/pairing-security/index.d.ts",

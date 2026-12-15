@@ -32,7 +32,8 @@ function fixture() {
   return { root, marker, env };
 }
 test("the default assessment contains only core checks, never CA or private Web-PTY prerequisites", () => {
-  expect([...DOCTOR_CHECK_NAMES]).toEqual(["broker", "store", "native", "runtimes", "mesh-bridge", "mesh-identity", "shared-mcp", "probes", "post-quantum"]);
+  // `host` is Scout core's own read-only host inventory, not a private app prerequisite.
+  expect([...DOCTOR_CHECK_NAMES]).toEqual(["broker", "store", "native", "runtimes", "mesh-bridge", "mesh-identity", "shared-mcp", "probes", "post-quantum", "host"]);
 });
 test("real source setup is headless/core-only even with hostile private dependency executables on PATH", () => {
   const f = fixture();
@@ -87,6 +88,9 @@ mock.module(${JSON.stringify(source("../lib/app/host/runtime-service-client.ts")
 let fixes=[];
 const native=await import(${JSON.stringify(source("./scoutd.ts"))});
 mock.module(${JSON.stringify(source("./scoutd.ts"))},()=>({...native,loadNativeScoutdDoctorReport:async(input)=>{fixes.push(input.fix);return native.normalizeNativeScoutdDoctorReport({raw:{},scoutdPath:null,source:null,available:false});}}));
+// The host inventory reads /Applications and the process table, which a temp HOME does not isolate.
+const inventory=await import(${JSON.stringify(source("../lib/host/inventory.ts"))});
+mock.module(${JSON.stringify(source("../lib/host/inventory.ts"))},()=>({...inventory,loadHostInventory:async(input)=>inventory.inspectHostInventory({...inventory.createHostInventoryDeps(input),platform:"linux",processes:()=>[]})}));
 const {runDoctorCommand}=await import(${JSON.stringify(source("./commands/doctor.ts"))});
 const {createScoutCommandContext}=await import(${JSON.stringify(source("./context.ts"))});
 for(const args of [["--json"],["--detail"],["--fix","--yes"]]) {

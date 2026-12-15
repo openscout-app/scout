@@ -69,6 +69,7 @@ export {
   type PersistedAdvertiseScopeReader,
 };
 import { readTailscaleSelfWebHostsSync } from "./tailscale.js";
+import { managedInstallSourceForPath, managedLaunchAgentInstall, recordManagedInstall } from "./managed-installs.js";
 import { OPENSCOUT_PORTS, resolveBrokerControlUrl, resolveBrokerPort } from "./local-config.js";
 import {
   expandHomePath,
@@ -1519,7 +1520,33 @@ export async function brokerServiceStatus(config: BrokerServiceConfig = resolveB
 }
 
 export async function installBrokerService(config: BrokerServiceConfig = resolveBrokerServiceConfig()): Promise<BrokerServiceStatus> {
-  return runBrokerServiceCommand("install", config);
+  const status = await runBrokerServiceCommand("install", config);
+  await recordBrokerServiceOwnership(status, config);
+  return status;
+}
+
+/** A runtime package directory inside a git checkout (`<root>/packages/runtime`). */
+function runtimePackageIsCheckout(packageDirectory: string): boolean {
+  return existsSync(join(packageDirectory, "..", "..", ".git"));
+}
+
+/**
+ * Ledger the service definition `install` wrote. Best effort: the ledger
+ * records ownership, it never decides whether the install worked.
+ */
+async function recordBrokerServiceOwnership(status: BrokerServiceStatus, config: BrokerServiceConfig): Promise<void> {
+  if (!status.installed) return;
+  const definitionPath = status.launchAgentPath || config.launchAgentPath;
+  if (!definitionPath) return;
+  await recordManagedInstall(managedLaunchAgentInstall({
+    name: "runtime-service",
+    title: `Runtime service ${status.label || config.label}`,
+    label: status.label || config.label,
+    path: definitionPath,
+    source: managedInstallSourceForPath(config.runtimePackageDir, runtimePackageIsCheckout) ?? "local",
+    uninstallCommand: "openscout-runtime service uninstall",
+    metadata: { runtimePackageDir: config.runtimePackageDir, supportDirectory: config.supportDirectory },
+  }));
 }
 
 export async function startBrokerService(config: BrokerServiceConfig = resolveBrokerServiceConfig()): Promise<BrokerServiceStatus> {

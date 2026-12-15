@@ -11,6 +11,7 @@ import {
   buildSystemdUserUnitSpec,
   readOperatorUnitEnvironment,
   systemdUserLingerWarning,
+  readSystemdUnitServiceDefinition,
   renderSystemdUserUnit,
   resolveSystemdUserUnitName,
   writeSystemdUserUnit,
@@ -488,6 +489,20 @@ describe("review fixes: unit escaping", () => {
     expect(text).toContain('Environment="NOTE=x%%y \\"q\\" \\\\ end"');
     expect(text).toContain('ExecStart=/usr/bin/env "%h/My Projects/scout/bin/openscout-runtime.mjs" 50%% $$HOME "say \\"hi\\""');
     expect(text).toContain("Description=Scout broker (100%% test)");
+  });
+
+  test("a rendered unit reads back to the same ExecStart argv and environment", () => {
+    const read = readSystemdUnitServiceDefinition(renderSystemdUserUnit(spec, "/home/u"), "/home/u");
+    expect(read).toEqual({
+      execStart: spec.execStart,
+      environment: {
+        PATH: spec.path.join(":"),
+        OPENSCOUT_INSTANCE: "esc",
+        OPENSCOUT_INSTANCE_ROOT: "/home/u/Scout Data/esc",
+        NOTE: 'x%y "q" \\ end',
+      },
+    });
+    expect(readSystemdUnitServiceDefinition("ExecStart=%t/x", "/home/u")).toBeNull();
   });
 
   test("systemd-analyze accepts the rendered unit when available", () => {

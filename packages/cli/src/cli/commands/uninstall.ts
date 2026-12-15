@@ -453,10 +453,14 @@ function zedMcpStep(deps: UninstallDependencies): UninstallStep {
   };
 }
 
-/** Ledger entries no other step owns: handled by their recorded strategy. */
+/**
+ * Ledger entries no other step owns: handled by their recorded strategy. App
+ * bundles and launch agents are owned by the app and service steps, which quit
+ * and unload before removing; their ledger rows are provenance, not steps.
+ */
 function otherLedgerSteps(ledger: ManagedInstallRecord[]): UninstallStep[] {
   return ledger
-    .filter((entry) => entry.owner === "openscout" && !isStatuslineLedgerEntry(entry) && !["skill", "hook"].includes(entry.kind))
+    .filter((entry) => entry.owner === "openscout" && !isStatuslineLedgerEntry(entry) && !["skill", "hook", "app", "launch-agent"].includes(entry.kind))
     .map((entry): UninstallStep => {
       const base = { id: `integration:ledger:${entry.id}`, category: "integration" as const, title: entry.title || entry.name, path: entry.targetPath };
       const strategy = entry.uninstall?.strategy;

@@ -291,6 +291,7 @@ export const NODE_DOCTOR_HELP = [
 
 export const DOCTOR_HELP = [
     "Usage: scout doctor [--detail | --json] [--context-root <path>] [--fix [--yes]]",
+    "       scout doctor --host [--json]",
     "", "Bun CLI:", "Default: concise checks as they finish, with a 6-second deadline per check.",
     "FAIL means observed impairment; ? means inconclusive, not confirmed failure.",
     "Exit codes: 0 ready, 1 impaired, 2 inconclusive.",
@@ -299,6 +300,10 @@ export const DOCTOR_HELP = [
     "Detailed output retains the full-scan wait behavior. Private app readiness is not checked.",
     "--fix     Explicit native core-daemon repair request; never installs app artifacts.",
     "--yes     Non-interactive confirmation for --fix.",
+    "--host    Read-only inventory of every Scout part on this host: CLI, runtime,",
+    "          Scout Desktop and its helpers, web, pairing, retired remnants and the",
+    "          ownership ledger. With --json, one scout.host.inventory/v1 object.",
+    "          Works with the broker down; never repairs or restarts anything.",
     "--help    Show this help without checking or maintaining services.",
   ].join("\n") + "\n\n" + NODE_DOCTOR_HELP;
 

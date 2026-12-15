@@ -23,6 +23,7 @@ import {
   SCOUT_DESKTOP_LEGACY_APP_NAME,
   SCOUT_DESKTOP_RELEASE_FEED_URL,
 } from "../../lib/host/app-identity.ts";
+import { managedAppInstall, recordManagedInstall, type ManagedInstallInput } from "@openscout/runtime/managed-installs";
 import type { ScoutCommandContext } from "../context.ts";
 import { ScoutCliError } from "../errors.ts";
 import { runInstallAll, type InstallAllDependencies } from "./install-all.ts";
@@ -219,6 +220,8 @@ export type ScoutInstallDependencies = {
   appPaths?: Partial<Record<ScoutAppTargetName, string>>;
   /** Overrides for `--all`; the release lookup always comes from this module. */
   all?: Omit<InstallAllDependencies, "resolveTarget">;
+  /** Records the ownership row for an installed bundle. Never fails the install. */
+  recordInstall?: (input: ManagedInstallInput) => Promise<unknown>;
 };
 
 type ResolvedInstallDependencies = {
@@ -236,6 +239,7 @@ type ResolvedInstallDependencies = {
   arch: string;
   app: ScoutAppTarget;
   appPath: string;
+  recordInstall: (input: ManagedInstallInput) => Promise<unknown>;
 };
 
 export function renderInstallCommandHelp(): string {
@@ -414,7 +418,28 @@ function resolveInstallDependencies(
     arch: dependencies.arch ?? process.arch,
     app,
     appPath: dependencies.appPaths?.[app.name] ?? dependencies.appPath ?? defaultAppPath(app),
+    recordInstall: dependencies.recordInstall ?? ((input) => recordManagedInstall(input)),
   };
+}
+
+/** Ledger the bundle this install put (or found verified) at its path. */
+async function recordAppOwnership(
+  deps: ResolvedInstallDependencies,
+  options: ScoutInstallOptions,
+  version: string,
+): Promise<void> {
+  try {
+    await deps.recordInstall(managedAppInstall({
+      name: deps.app.name === "desktop" ? "scout-desktop" : "scout-legacy-app",
+      title: deps.app.label,
+      path: deps.appPath,
+      bundleId: deps.app.bundleId,
+      source: options.candidate ? "local" : "release",
+      version,
+    }));
+  } catch {
+    // The ledger records ownership; it never decides whether an install worked.
+  }
 }
 
 function requireSuccess(
@@ -1256,6 +1281,8 @@ async function installAppFromRelease(
     if (!options.force && installedBefore === target) {
       try {
         const verifiedVersion = verifyStagedOpenScoutApp(deps.appPath, deps, target);
+        // Nothing was written: an already-current copy may have been installed by
+        // hand, so this run claims no ownership and records no provenance for it.
         return {
           action: "install",
           status: "up-to-date",
@@ -1315,6 +1342,7 @@ async function installAppFromRelease(
       launchApp(deps);
     }
 
+    await recordAppOwnership(deps, options, installedAfter);
     const status: ScoutInstallStatus = hadInstalledApp ? "updated" : "installed";
     const relaunchNote = retirement.blocked
       ? " (legacy app cleanup incomplete; automatic relaunch skipped)"

@@ -8,7 +8,9 @@ afterEach(() => {
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 });
 
-async function runDoctorFixture(mode: "ready" | "impaired" | "inconclusive", args: string[]) {
+type HostFixture = "ok" | "retired-present" | "drift";
+
+async function runDoctorFixture(mode: "ready" | "impaired" | "inconclusive", args: string[], host: HostFixture = "ok") {
   const root = mkdtempSync(join(tmpdir(), `scout-doctor-exit-${mode}-`));
   roots.push(root);
   const script = join(root, "run.ts");
@@ -18,6 +20,7 @@ async function runDoctorFixture(mode: "ready" | "impaired" | "inconclusive", arg
   const contextModule = resolve(import.meta.dir, "../context.ts");
   const harnessesRuntime = Bun.resolveSync("@openscout/runtime/harnesses", import.meta.dir);
   const tuiModule = resolve(import.meta.dir, "./tui.ts");
+  const inventoryModule = resolve(import.meta.dir, "../../lib/host/inventory.ts");
 
   const brokerState = mode === "ready" ? "working" : mode;
   const checkState = mode === "ready" ? "working" : mode;
@@ -47,9 +50,30 @@ mock.module(${JSON.stringify(checksModule)}, () => ({
       : {}),
   }),
 }));
+import * as actualInventory from ${JSON.stringify(inventoryModule)};
+const hostVerdict = ${JSON.stringify(host)};
+mock.module(${JSON.stringify(inventoryModule)}, () => ({
+  ...actualInventory,
+  loadHostInventory: async () => {
+    const facet = (id) => ({ id, title: id, install: "installed", run: "running", verdict: "ok", source: null, version: "1.0.0",
+      build: null, path: null, bundles: [], processes: [], service: null, ownership: [], findings: [], summary: id + " ok", details: {} });
+    const facets = Object.fromEntries(actualInventory.HOST_FACET_IDS.map((id) => [id, facet(id)]));
+    const findings = hostVerdict === "ok" ? [] : [{
+      code: hostVerdict === "drift" ? "desktop.duplicate-bundle" : "retired.process-running",
+      facet: hostVerdict === "drift" ? "desktop" : "retired", verdict: hostVerdict, message: "Fixture finding.",
+      actions: [{ kind: hostVerdict === "drift" ? "remove-bundle" : "quit-process", facet: hostVerdict === "drift" ? "desktop" : "retired", target: "pid:7", pid: 7 }],
+    }];
+    for (const finding of findings) { facets[finding.facet].findings.push(finding); facets[finding.facet].verdict = finding.verdict; }
+    return { schema: actualInventory.HOST_INVENTORY_SCHEMA, observedAt: 1, platform: "darwin", arch: "arm64",
+      verdict: hostVerdict, complete: true, unknown: [], facets, findings, actions: findings.flatMap((finding) => finding.actions),
+      ledger: { path: "/support/managed-installs.json", readable: true, rows: [] } };
+  },
+}));
 mock.module(${JSON.stringify(readinessModule)}, () => ({
   resolveScoutCoreReportTarget: () => ({ instance: "prod", brokerUrl: "http://127.0.0.1:43110" }),
-  loadScoutCoreReport: async () => ({
+  loadScoutCoreReport: async () => {
+    if (${JSON.stringify(args.includes("--host"))}) throw new Error("--host must not load the core report");
+    return {
     schema: "scout.core-report/v1",
     observedAt: 1,
     target: { instance: "prod", brokerUrl: "http://127.0.0.1:43110" },
@@ -57,7 +81,8 @@ mock.module(${JSON.stringify(readinessModule)}, () => ({
     service: { state: ${JSON.stringify(brokerState)}, identity: "matched", checks: [], health: { target: { instance: "prod", brokerUrl: "http://127.0.0.1:43110" }, checkedAt: 1, state: "observed", payload: { ok: ${JSON.stringify(mode === "ready")} } } },
     optional: {},
     harnesses: [],
-  }),
+  };
+  },
 }));
 const harnesses = await import(${JSON.stringify(harnessesRuntime)});
 mock.module(${JSON.stringify(harnessesRuntime)}, () => ({
@@ -116,4 +141,45 @@ describe("scout doctor exit codes and output contract", () => {
       expect((complete.store as { name: string; state: string }).name).toBe("store");
     });
   }
+});
+
+describe("scout doctor --host", () => {
+  test("--host --json prints one scout.host.inventory/v1 object without loading the core report", async () => {
+    const result = await runDoctorFixture("ready", ["--host", "--json"]);
+    expect(result.exitCode, result.stderr).toBe(0);
+    const lines = result.stdout.trim().split("\n").filter(Boolean);
+    expect(lines).toHaveLength(1);
+    const inventory = JSON.parse(lines[0]!) as { schema: string; verdict: string; facets: Record<string, unknown> };
+    expect(inventory.schema).toBe("scout.host.inventory/v1");
+    expect(inventory.verdict).toBe("ok");
+    expect(Object.keys(inventory.facets)).toEqual(["cli", "runtime", "desktop", "desk", "computer", "web", "pairing", "retired"]);
+  });
+
+  test("--host exits 1 on retired remnants and prints findings with action hints", async () => {
+    const result = await runDoctorFixture("ready", ["--host"], "retired-present");
+    expect(result.exitCode, result.stderr).toBe(1);
+    expect(result.stdout).toContain("Host: retired-present");
+    expect(result.stdout).toContain("FAIL retired: retired ok");
+    expect(result.stdout).toContain("retired-present: Fixture finding.");
+    expect(result.stdout).toContain("→ quit-process pid:7");
+    expect(result.stdout).toContain("Read-only: nothing was changed.");
+  });
+
+  test("drift is reported but exits 0", async () => {
+    const result = await runDoctorFixture("ready", ["--host"], "drift");
+    expect(result.exitCode, result.stderr).toBe(0);
+    expect(result.stdout).toContain("~ desktop:");
+  });
+
+  test("--host refuses --fix", async () => {
+    const result = await runDoctorFixture("ready", ["--host", "--fix"]);
+    expect(result.exitCode).not.toBe(0);
+    expect(result.stderr).toContain("--host is a read-only inventory");
+  });
+
+  test("scout doctor --json carries the host check", async () => {
+    const result = await runDoctorFixture("ready", ["--json"]);
+    const complete = JSON.parse(result.stdout.trim().split("\n").filter(Boolean).at(-1)!) as Record<string, unknown>;
+    expect((complete.host as { name: string }).name).toBe("host");
+  });
 });
