@@ -1,6 +1,8 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { existsSync } from "node:fs";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { scoutExtensionRoots } from "../scout-extensions.js";
 import type { VercelBoardCredentialReference, VercelBoardPlanTask } from "@openscout/protocol";
 import { VercelBoardHttpError, VercelBoardUnknownOutcomeError, parseVercelBoardChannelRef, type VercelBoardBlockKind, type VercelBoardBoardRef, type VercelBoardChannelRef, type VercelBoardClaimGrant, type VercelBoardMe, type VercelBoardTransport } from "./client.js";
 import { boardResultExcerpt, parseVercelBoardEvent, parseVercelBoardMessage, parseVercelBoardMessagesPage, parseVercelBoardTaskSummary, type VercelBoardWireMessage } from "./wire.js";
@@ -49,10 +51,14 @@ const READ_TIMEOUT_MS = 30_000;
 const WRITE_TIMEOUT_MS = 45_000;
 const WRITES = new Set(["ensureChannel", "post", "edit", "createTask", "createBatch", "claim", "renew", "complete", "fail", "release", "labels", "createSchema"]);
 
-/** Resolve only an explicitly installed or workspace Vercel Board worker. */
+/** Resolve only an explicitly installed, extension-installed, or workspace Vercel Board worker. */
 export function resolveVercelBoardWorkerScript(): string {
   const explicit = process.env.OPENSCOUT_VERCEL_BOARD_WORKER?.trim();
   if (explicit && existsSync(explicit)) return explicit;
+  for (const extRoot of scoutExtensionRoots()) {
+    const extWorker = join(extRoot, "vercel-board", "vercel-board-worker.mjs");
+    if (existsSync(extWorker)) return extWorker;
+  }
   for (const relative of [
     "./vercel-board-worker.mjs",
     "./runtime/vercel-board-worker.mjs",
@@ -65,7 +71,7 @@ export function resolveVercelBoardWorkerScript(): string {
   throw new VercelBoardWorkerError(
     "worker_unavailable",
     "The optional Vercel Board worker is not installed in core Scout.",
-    "Use a local HTTP board (--local), set OPENSCOUT_VERCEL_BOARD_WORKER, or run from a Scout checkout with packages/vercel-board-worker.",
+    "Install the vercel-board extension (`scout extensions install vercel-board <dir>`), use a local HTTP board (--local), or set OPENSCOUT_VERCEL_BOARD_WORKER.",
   );
 }
 

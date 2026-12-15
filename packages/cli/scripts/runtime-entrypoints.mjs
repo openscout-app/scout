@@ -26,6 +26,7 @@ export function bundleRuntimeEntrypoints(repoRoot, outputDirectory) {
     "--format=esm",
     "--splitting",
     "--minify",
+    "--external=varlock",
     "--entry-naming=[name].mjs",
     "--chunk-naming=chunk-runtime-[name]-[hash].mjs",
     "--outdir",
@@ -42,8 +43,6 @@ export function bundleRuntimeEntrypoints(repoRoot, outputDirectory) {
   const standaloneWorkers = [
     // BrokerHealthResponder resolves this sibling name from the broker bundle.
     ["health responder worker", "broker-health-responder-worker-entry.ts", "broker-health-responder-worker-entry.js"],
-    // runSandboxedFunction resolves this sibling name the same way.
-    ["callback sandbox worker", "task-callback-sandbox-worker-entry.ts", "task-callback-sandbox-worker-entry.js"],
   ];
   for (const [label, source, output] of standaloneWorkers) {
     const entryFile = resolve(repoRoot, "packages", "runtime", "src", source);

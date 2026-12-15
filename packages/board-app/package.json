@@ -15,6 +15,7 @@
   },
   "scripts": {
     "build": "node build.mjs",
+    "build:extension": "node scripts/build-extension.mjs",
     "test": "node build.mjs && node --test --test-force-exit test/*.test.mjs"
   },
   "dependencies": {

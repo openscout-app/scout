@@ -201,6 +201,7 @@ const result = spawnSync(
     "--format=esm",
     "--splitting",
     "--minify",
+    "--external=varlock",
     "--entry-naming=[dir]/[name].mjs",
     "--chunk-naming=chunk-[name]-[hash].mjs",
     "--outdir",
@@ -214,12 +215,12 @@ if ((result.status ?? 1) !== 0) {
   process.exit(result.status ?? 1);
 }
 
-// Standalone tiny/WASM worker entries stay isolated so neither pulls runtime
-// chunks into worker threads.
+// Standalone tiny worker entries stay isolated so they do not pull runtime
+// chunks into worker threads. QuickJS callback sandbox (1.37 MB WASM) is
+// optional and resolved from checkout / extension / OPENSCOUT_CALLBACK_SANDBOX_WORKER.
 mkdirSync(runtimeOutputDirectory, { recursive: true });
 for (const [label, source, output] of [
   ["health responder worker", "broker-health-responder-worker-entry.ts", "broker-health-responder-worker-entry.js"],
-  ["callback sandbox worker", "task-callback-sandbox-worker-entry.ts", "task-callback-sandbox-worker-entry.js"],
 ]) {
   const workerEntry = resolve(repoRoot, "packages", "runtime", "src", source);
   const workerOut = resolve(runtimeOutputDirectory, output);
