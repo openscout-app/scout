@@ -554,9 +554,9 @@ export class BrokerFlightLifecycleService {
         },
         leaseOwner: null,
         leaseExpiresAt: null,
-      }, (current) => current === delivery
-        // Journal records are replaced, never mutated: rechecking identity under
-        // the writer rejects claims/completions that raced the stale read.
+      }, (current) => isDeepStrictEqual(current, delivery)
+        // Spine decodes each read separately. Compare all fields under the
+        // writer to reject a claim or completion that raced the stale read.
         && !(current.leaseOwner && typeof current.leaseExpiresAt === "number"
           && current.leaseExpiresAt > this.now()));
       if (changed) this.options.warn?.(`[openscout-runtime] reconciled stale local delivery ${delivery.id}: ${reason}`);

@@ -349,7 +349,7 @@ export type BrokerHttpJournal = {
  * whole-conversation upsert from a surface. These kinds are the crossing
  * point; nothing else is admitted here.
  */
-const CHANNEL_INVITE_COMMAND_KINDS = new Set<string>([
+export const CHANNEL_INVITE_COMMAND_KINDS = new Set<string>([
   "channel.member.remove",
   "channel.invite.create",
   "channel.invite.revoke",

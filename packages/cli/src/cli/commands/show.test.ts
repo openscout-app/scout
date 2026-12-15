@@ -12,8 +12,8 @@ let server: ReturnType<typeof Bun.serve> | undefined;
 beforeEach(() => {
   for (const key of ENV_KEYS) savedEnv.set(key, process.env[key]);
   dir = mkdtempSync(join(tmpdir(), "scout-show-"));
-  // A mesh-advertised https URL that must never be dialed: TLS to it would fail.
-  process.env.OPENSCOUT_BROKER_URL = "https://192.0.2.10:43110";
+  // Only a local daemon URL can select the local socket. Reject HTTP fallback.
+  process.env.OPENSCOUT_BROKER_URL = "http://127.0.0.1:43110";
   process.env.OPENSCOUT_BROKER_SOCKET_PATH = join(dir, "broker.sock");
   delete process.env.OPENSCOUT_BROKER_SOCKET_ONLY;
   globalThis.fetch = (() => { throw new Error("show must use the broker socket, not fetch the broker URL"); }) as unknown as typeof fetch;
@@ -27,7 +27,7 @@ afterEach(() => {
 function serveSocket(handler: (request: Request) => Response | Promise<Response>) {
   server = Bun.serve({ unix: process.env.OPENSCOUT_BROKER_SOCKET_PATH!, fetch: handler });
 }
-test("show posts path and caption over the local broker socket even when the broker URL is mesh https", async () => {
+test("show posts path and caption over the local broker socket for the local daemon", async () => {
   let body: unknown; let pathname: string | undefined;
   serveSocket(async request => { pathname = new URL(request.url).pathname; body = await request.json(); return Response.json({ show: { id: "version-one" } }, { status: 201 }); });
   const output: string[] = [];

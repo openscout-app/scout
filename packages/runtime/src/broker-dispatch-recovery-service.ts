@@ -244,11 +244,24 @@ export class BrokerDispatchRecoveryService {
     agentId?: string;
   }): Promise<BrokerDispatchRecoveryResult> {
     const now = this.deps.now?.() ?? Date.now();
-    const allJobs = this.deps.dispatchJobs();
+    const allJobs = [...this.deps.dispatchJobs()];
     // Ownership is independent of eligibility. In particular, an unexpired
     // running lease must not turn its queued flight into a legacy invocation.
     const jobInvocationIds = new Set(allJobs.map((job) => job.invocationId));
     const snapshot = this.deps.runtimeSnapshot();
+    // SQL scans exclude completed jobs. A parked delivery can still own
+    // one. Look up only flights with explicit pre-submission evidence and
+    // pass their jobs through the normal lease and deferral guards below.
+    if (this.deps.dispatchJobForInvocation) {
+      for (const flight of Object.values(snapshot.flights)) {
+        if ((input.agentId && flight.targetAgentId !== input.agentId)
+          || jobInvocationIds.has(flight.invocationId) || !isSafelyDeferredDispatchFlight(flight)) continue;
+        const job = this.deps.dispatchJobForInvocation(flight.invocationId);
+        if (!job || job.flightId !== flight.id || job.state !== "completed") continue;
+        allJobs.push(job);
+        jobInvocationIds.add(job.invocationId);
+      }
+    }
     for (const [invocationId, wait] of this.#endpointWaits) {
       if (!isAwaitingRunnableEndpoint(snapshot.flights[wait.flightId])) this.#endpointWaits.delete(invocationId);
     }

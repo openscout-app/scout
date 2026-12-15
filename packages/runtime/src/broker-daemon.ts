@@ -6,7 +6,7 @@ import { eventsKeyFile, publishLoopbackKey } from "./loopback-key-file.js";
 import { OperatorHubStore } from "./operator-hub.js";
 import { closeOwnedStdioProcessGroups } from "@openscout/agent-sessions/local";
 import { darwinSleepClocks, LiveTurnWindow, createTurnCredentialIssuer, installTurnCredentialIssuer, verifyTurnCredential } from "./turn-credentials.js";
-import { withMeshPeerKeyIds } from "./broker-attribution.js";
+import { brokerAttributionRequiresOperator, withMeshPeerKeyIds } from "./broker-attribution.js";
 import { BrokerWorkRetryService } from "./broker-work-retry.js";
 import { BrokerVercelBoardService } from "./vercel-board/service.js";
 import { vercelBoardAgentRoute } from "./vercel-board/agent-route.js";
@@ -380,7 +380,8 @@ import { findHarnessEntry } from "./harness-catalog.js";
 import { BrokerControlStreamService } from "./broker-control-stream-service.js";
 import { json } from "./broker-http-helpers.js";
 import { targetSkills } from "./broker-skills.js";
-import { createBrokerHttpRouter, type BrokerHttpRouterDeps } from "./broker-http-router.js";
+import { handleSpineNodeRequest } from "./spine/http.js";
+import { CHANNEL_INVITE_COMMAND_KINDS, createBrokerHttpRouter, type BrokerHttpRouterDeps } from "./broker-http-router.js";
 import { createSpineDaemonBridge } from "./spine/daemon-bridge.js";
 import { assertSafeJournalPath } from "./spine/path-safety.js";
 import { BrokerRequestReceipts, ProvenRequestFailure, RetryablePreEffectFailure } from "./broker-request-receipts.js";
@@ -5500,6 +5501,26 @@ async function routeBrokerHttpRequest(
       retryable: true,
     });
     return;
+  }
+  // The Spine mount handles command batches before the broker router. Apply
+  // the same operator check to the canonical path and its mounted aliases.
+  if (request.method?.toUpperCase() === "POST" && gateTarget.split("?")[0] === "/v1/commands") {
+    if (!brokerAttributionRequiresOperator(request.transportContext)) {
+      json(response, 403, { error: "operator_attribution_required" });
+      return;
+    }
+    if (new URL(rawUrl, "http://localhost").pathname === "/v1/commands") {
+      const { reader, writer } = spineBridge.kernel;
+      await handleSpineNodeRequest({
+        reader, writer,
+        brokerCommand(payload) {
+          if (!payload || typeof payload !== "object" || !("kind" in payload)
+            || typeof payload.kind !== "string" || !CHANNEL_INVITE_COMMAND_KINDS.has(payload.kind)) return;
+          return handleCommand(payload as ControlCommand);
+        },
+      }, request, response);
+      return;
+    }
   }
   if (spineBridge && await spineBridge.handleNodeRequest(request, response)) {
     return;

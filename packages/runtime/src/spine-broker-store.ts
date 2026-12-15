@@ -50,7 +50,7 @@ import type { ActivityItem, SQLiteControlPlaneStore } from "./sqlite-store.js";
 const ACTIVE_FLIGHT_STATES = ["queued", "waking", "running", "waiting"] as const;
 const ACTIVE_WORK_ITEM_STATES = ["open", "working", "waiting", "review"] as const;
 const ACTIVE_QUESTION_STATES = ["open", "answered"] as const;
-const PENDING_DELIVERY_STATUSES = ["pending", "accepted", "deferred", "leased", "peer_acked"] as const;
+const PENDING_DELIVERY_STATUSES = ["pending", "running", "accepted", "deferred", "leased", "peer_acked"] as const;
 const MAX_HYDRATED_CONVERSATIONS = 2_000;
 const MAX_HYDRATED_RECENT_FLIGHTS = 200;
 const MAX_HYDRATED_RECENT_INVOCATIONS = 200;
