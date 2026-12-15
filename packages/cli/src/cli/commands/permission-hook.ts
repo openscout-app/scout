@@ -31,8 +31,11 @@ import { hasHelpFlagBeforeSeparator } from "../help-flag.ts";
  * `scout permission-hook <claude|antigravity>`:
  *
  * - `claude`: Claude Code's `PermissionRequest` hook. Opens a native permission
- *   request on this machine's runtime and waits so the operator can answer it
- *   from Scout or in the terminal.
+ *   request on this machine's runtime and holds it open, so the operator can
+ *   answer it from Scout whenever they get to it, or in the terminal. The
+ *   decision is pushed to the hook's held request the moment it is made. The
+ *   hook keeps holding until a decision, the dialog leaving, or the timeout
+ *   Scout installed with it: a runtime restart only makes it reconnect.
  * - `antigravity`: Antigravity's `PreToolUse` / `PostToolUse` / `Stop` hook.
  *   Never pre-empts Antigravity's permission requests (no Scout card or
  *   blocking wait loop, no pre-emptive denial). On `PreToolUse`, routine calls
@@ -47,7 +50,14 @@ const OPEN_TIMEOUT_MS = 3_000;
 const QUESTION_NOTIFY_TIMEOUT_MS = 500;
 const WAIT_MS = 8_000;
 const WAIT_TIMEOUT_MS = WAIT_MS + 4_000;
-const MAX_FAILED_POLLS = 3;
+/** The longest pause between attempts to reach a runtime that went away. */
+const MAX_RETRY_DELAY_MS = 5_000;
+/**
+ * How long the hook keeps trying a runtime it cannot reach. A restart takes
+ * seconds; a runtime gone this long is not coming back for this dialog, which
+ * Claude Code still shows in the session.
+ */
+const MAX_UNREACHABLE_MS = 10 * 60_000;
 const DENIED_MESSAGE = "The operator denied this from Scout.";
 
 type HookInput = {
@@ -115,7 +125,7 @@ type Opened = { requestId?: string; skipped?: string; allowCacheSeconds?: number
 function ruleDeniedMessage(_opened: Opened): string {
   return "The operator's Scout permission rules deny this call.";
 }
-type Outcome = { state?: "open" | "decided" | "ended"; decision?: "allow" | "deny"; updatedPermissions?: unknown; reason?: string };
+type Outcome = { state?: "open" | "decided" | "ended"; decision?: "allow" | "deny"; updatedPermissions?: unknown; reason?: string; unknown?: boolean };
 
 export type PermissionHookDeps = {
   post?: <T>(path: string, body: unknown, timeoutMs: number) => Promise<T>;
@@ -124,6 +134,10 @@ export type PermissionHookDeps = {
   allowCacheDirectory?: string;
   now?: () => number;
   maxWaitMs?: number;
+  /** Pause between attempts to reach the runtime (tests shorten it). */
+  sleep?: (ms: number) => Promise<void>;
+  /** How long to keep trying a runtime that cannot be reached. */
+  maxUnreachableMs?: number;
   /** Sends the raw hook input to the runtime's lifecycle route. The CLI passes the real one; tests and other callers send nothing. */
   forwardLifecycle?: (point: string, raw: string) => Promise<void>;
   /** How long the hook waits for that send after answering. */
@@ -177,16 +191,18 @@ export async function handleClaudePermissionHook(raw: string, deps: PermissionHo
   if (typeof input.session_id !== "string" || typeof input.cwd !== "string" || typeof input.tool_name !== "string") return;
 
   const requestKey = claudeRequestKey(input as HookInput & { session_id: string });
+  const sleep = deps.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
+  const ask = {
+    harness: "claude", sessionId: input.session_id, cwd: input.cwd,
+    toolName: input.tool_name, toolInput: input.tool_input ?? null,
+    ...(requestKey ? { requestKey } : {}),
+    ...(typeof input.transcript_path === "string" ? { transcriptPath: input.transcript_path } : {}),
+    // The runtime keeps only the persistent allow rules among them, for "Allow always".
+    ...(Array.isArray(input.permission_suggestions) ? { suggestions: input.permission_suggestions } : {}),
+  };
   let opened: Opened;
   try {
-    opened = await post<Opened>(scoutBrokerPaths.v1.permissionsNative, {
-      harness: "claude", sessionId: input.session_id, cwd: input.cwd,
-      toolName: input.tool_name, toolInput: input.tool_input ?? null,
-      ...(requestKey ? { requestKey } : {}),
-      ...(typeof input.transcript_path === "string" ? { transcriptPath: input.transcript_path } : {}),
-      // The runtime keeps only the persistent allow rules among them, for "Allow always".
-      ...(Array.isArray(input.permission_suggestions) ? { suggestions: input.permission_suggestions } : {}),
-    }, OPEN_TIMEOUT_MS);
+    opened = await post<Opened>(scoutBrokerPaths.v1.permissionsNative, ask, OPEN_TIMEOUT_MS);
   } catch {
     return;
   }
@@ -198,20 +214,30 @@ export async function handleClaudePermissionHook(raw: string, deps: PermissionHo
     write(`${JSON.stringify({ hookSpecificOutput: { hookEventName: "PermissionRequest", decision: { behavior: "deny", message: ruleDeniedMessage(opened) } } })}\n`);
     return;
   }
-  const requestId = opened?.requestId;
+  let requestId = opened?.requestId;
   if (typeof requestId !== "string" || !requestId) return;
 
+  // Held until the operator decides, the dialog leaves, or Claude Code's hook timeout ends it.
+  const now = deps.now ?? Date.now;
   let failed = 0;
+  let unreachableSince: number | null = null;
+  /** Waits before the next attempt; false once the runtime has been away too long. */
+  const backOff = async (): Promise<boolean> => {
+    unreachableSince ??= now();
+    if (now() - unreachableSince >= (deps.maxUnreachableMs ?? MAX_UNREACHABLE_MS)) return false;
+    await sleep(Math.min(MAX_RETRY_DELAY_MS, 1_000 * 2 ** Math.min(failed++, 3)));
+    return true;
+  };
   for (;;) {
     let outcome: Outcome;
     try {
       outcome = await post<Outcome>(scoutBrokerPaths.v1.permissionsNativeWait, { requestId, waitMs: WAIT_MS }, WAIT_TIMEOUT_MS);
       failed = 0;
+      unreachableSince = null;
     } catch {
-      // The runtime went away or restarted: its request went with it.
-      if (++failed >= MAX_FAILED_POLLS) return;
-      await new Promise((resolve) => setTimeout(resolve, 1_000));
-      continue;
+      // The runtime is away (restarting, or stopped). Keep the dialog's place and reach it again.
+      if (await backOff()) continue;
+      return;
     }
     if (outcome?.state === "decided") {
       // "Allow always" comes back with the rules to keep: Claude Code writes them as its own "don't ask again".
@@ -221,7 +247,20 @@ export async function handleClaudePermissionHook(raw: string, deps: PermissionHo
       write(`${JSON.stringify({ hookSpecificOutput: { hookEventName: "PermissionRequest", decision } })}\n`);
       return;
     }
-    if (outcome?.state !== "open") return;
+    if (outcome?.state === "open") continue;
+    // A restarted runtime no longer knows the request. Open it again while the dialog still waits.
+    if (outcome?.state === "ended" && outcome.unknown) {
+      try {
+        const again = await post<Opened>(scoutBrokerPaths.v1.permissionsNative, { ...ask, reopen: true }, OPEN_TIMEOUT_MS);
+        if (typeof again?.requestId !== "string" || !again.requestId) return;
+        requestId = again.requestId;
+        continue;
+      } catch {
+        if (await backOff()) continue;
+        return;
+      }
+    }
+    return;
   }
 }
 
