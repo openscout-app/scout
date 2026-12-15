@@ -15,6 +15,17 @@ test("the directory package builds one local server with the three native views"
       cwd: root, env: { ...process.env, HOME: root, NODE_PATH: "" },
     });
     expect(build.exitCode, build.stderr.toString()).toBe(0);
+    const probe = Bun.spawnSync([process.execPath, "--no-install", join(out, "server/index.js")], {
+      cwd: out, env: { HOME: root, PATH: process.env.PATH, OPENSCOUT_BROKER_URL: "http://127.0.0.1:1" },
+      stdin: Buffer.from(JSON.stringify({
+        jsonrpc: "2.0", id: 1, method: "initialize",
+        params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "test", version: "1" } },
+      }) + "\n"),
+      timeout: 5000,
+    });
+    // A bundled CLI entry point must never write help text into the MCP transport.
+    expect(probe.exitCode, probe.stdout.toString().slice(0, 200)).toBe(0);
+    expect(JSON.parse(probe.stdout.toString())).toMatchObject({ jsonrpc: "2.0", id: 1, result: { serverInfo: {} } });
     const config = JSON.parse(readFileSync(join(out, "mcp.json"), "utf8"));
     expect(Object.keys(config.mcpServers)).toEqual(["scout"]);
     expect(config.mcpServers.scout).toMatchObject({
