@@ -107,7 +107,7 @@ describe("durable terminal work promotion", () => {
       expect(f.warnings).toHaveLength(1);
       f.setFault("none"); await f.reopen();
       await f.recover(); await f.recover(); await f.reopen(); await f.recover();
-      expect(f.runtime().collaborationRecord("work-1")?.state).toBe(state === "completed" ? "review" : state === "failed" ? "waiting" : "cancelled");
+      expect(f.runtime().collaborationRecord("work-1")?.state).toBe(state === "completed" ? "review" : "cancelled");
       expect(f.journal().getFlight("flight-1")?.metadata?.workPromotion).toMatchObject({ status: "applied" });
       const events = f.journal().listCollaborationEvents({ recordId: "work-1" }).filter(event => event.kind !== "created");
       expect(events).toHaveLength(1);
@@ -248,7 +248,7 @@ describe("failed work follows its newest run", () => {
     const f = await fixture(true);
     try {
       await f.record(terminal({ state: "failed", output: undefined, error: "Old untyped failure" }));
-      const legacy = { ...f.journal().getCollaborationRecord("work-1"), waitingOn: blocker === "actor"
+      const legacy = { ...f.journal().getCollaborationRecord("work-1"), state: "waiting", completedAt: undefined, waitingOn: blocker === "actor"
         ? { kind: "actor", label: "Decide whether to retry", metadata: { invocationId: invocation.id, flightId: "flight-1" } }
         : undefined, acceptanceState: "none" } as WorkItemRecord;
       if (blocker === "missing") { const { lastFlightState: _legacyMissing, ...metadata } = legacy.metadata ?? {}; legacy.metadata = metadata; }
@@ -268,8 +268,8 @@ describe("failed work follows its newest run", () => {
     try {
       await seedSuccessor(f, "failed");
       await f.record(terminal({ state: "failed", output: undefined, metadata: { failureCause: "superseded" } }));
-      expect(f.runtime().collaborationRecord("work-1")).toMatchObject({ state: "waiting",
-        waitingOn: { cause: "harness_error", flightId: "flight-2", retryable: false } });
+      expect(f.runtime().collaborationRecord("work-1")).toMatchObject({ state: "cancelled",
+        metadata: { failedRun: { cause: "harness_error", flightId: "flight-2", retryable: false } } });
     } finally { await f.close(); }
   });
 
@@ -278,7 +278,7 @@ describe("failed work follows its newest run", () => {
     try {
       await seedSuccessor(f, "completed", "other-work");
       await f.record(terminal({ state: "failed", output: undefined, metadata: { failureCause: "superseded" } }));
-      expect(f.runtime().collaborationRecord("work-1")).toMatchObject({ state: "waiting", waitingOn: { cause: "superseded" } });
+      expect(f.runtime().collaborationRecord("work-1")).toMatchObject({ state: "cancelled", metadata: { failedRun: { cause: "superseded" } } });
     } finally { await f.close(); }
   });
 
@@ -287,7 +287,7 @@ describe("failed work follows its newest run", () => {
     try {
       await f.record(terminal({ state: "failed", output: undefined }));
       await seedSuccessor(f);
-      const manual = await f.editWork({ waitingOn: { kind: "condition", label: "Human review of scope" } });
+      const manual = await f.editWork({ state: "waiting", waitingOn: { kind: "condition", label: "Human review of scope" } });
       await f.work().reconcileFailedWorkItems([manual]);
       expect(f.runtime().collaborationRecord("work-1")).toEqual(manual);
       const done = await f.editWork({ state: "done", acceptanceState: "accepted" });

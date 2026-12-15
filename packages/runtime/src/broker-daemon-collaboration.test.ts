@@ -508,7 +508,7 @@ test("failed work retry traverses HTTP acceptance once and keeps one work item",
     error: "Fixture disk failure", metadata: { failureCause: "disk_full" } });
   // The cause only sets the retryable hint; an explicit retry without an attempt takes the next one.
   const waiting = await broker.readSnapshot<import("./registry.js").RuntimeRegistrySnapshot>(h.baseUrl);
-  expect(waiting.collaborationRecords["retry-work"]).toMatchObject({ waitingOn: { kind: "failed_run", cause: "disk_full", retryable: false } });
+  expect(waiting.collaborationRecords["retry-work"]).toMatchObject({ state: "cancelled", metadata: { failedRun: { cause: "disk_full", retryable: false } } });
   const second = await broker.postJson<import("@openscout/protocol").WorkRetryResponse>(h.baseUrl, "/v1/work/retry", { workId: "retry-work" });
   expect(second).toMatchObject({ workId: "retry-work", attempt: 2 });
   expect(second.invocationId).not.toBe(retry.invocationId);
