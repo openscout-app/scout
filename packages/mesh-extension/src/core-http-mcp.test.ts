@@ -12,7 +12,9 @@ import { RuntimeHttpClient } from './http-client.ts';
 import { localAdminProof } from './local-admin-proof.ts';
 import { verifyLocalAdminRequest } from '../../runtime/src/mesh-access-local-auth.ts';
 import { createInMemoryControlRuntime } from '../../runtime/src/broker.ts';
-import { FileBackedBrokerJournal, type BrokerJournalEntry } from '../../runtime/src/broker-journal.ts';
+import type { BrokerJournalEntry } from '../../runtime/src/broker-mutations.ts';
+import { createSpineDaemonBridge } from '../../runtime/src/spine/daemon-bridge.ts';
+import { SpineBrokerStore } from '../../runtime/src/spine-broker-store.ts';
 import { BrokerDurableRecordStore } from '../../runtime/src/broker-durable-record-store.ts';
 import { BrokerFlightLifecycleService } from '../../runtime/src/broker-flight-lifecycle-service.ts';
 import { BrokerMessageService } from '../../runtime/src/broker-message-service.ts';
@@ -129,23 +131,23 @@ test('invalid or unsupported waiting replies fail before any HTTP call',async()=
 
 test('end-to-end portable MCP reply exercises waiting, resume, lost-reply recovery, conflicts, failure, denied callers, and permission holds', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'core-http-mcp-reply-e2e-'));
-  const journal = new FileBackedBrokerJournal(join(dir, 'journal.jsonl'));
-  await journal.load();
+  const bridge = await createSpineDaemonBridge({
+    controlHome: dir,
+    nodeId: 'node',
+    auxStore: null,
+    endpointGcIntervalMs: 0,
+  });
+  const journal = new SpineBrokerStore({ kernel: bridge.kernel, aux: null });
   const runtime = createInMemoryControlRuntime({}, { localNodeId: 'node' });
-  let serial = Promise.resolve();
-  const runWrite = <T>(work: () => Promise<T>): Promise<T> => {
-    const result = serial.then(work);
-    serial = result.then(() => {}, () => {});
-    return result;
-  };
   const frames: BrokerJournalEntry[][] = [];
   const durableStore = {
-    runWrite,
+    runWrite: <T>(work: () => Promise<T>): Promise<T> => journal.runWrite(work),
     commitEntries: async (entries: BrokerJournalEntry | BrokerJournalEntry[], apply: (entries: BrokerJournalEntry[]) => Promise<void>) => {
       const list = Array.isArray(entries) ? entries : [entries];
-      await journal.appendEntries(list);
-      frames.push(list);
-      await apply(list);
+      await journal.commitEntries(list, async (committed) => {
+        frames.push(committed);
+        await apply(committed);
+      });
       return list;
     },
     applyProjectedEntries: async () => {},
@@ -218,7 +220,7 @@ test('end-to-end portable MCP reply exercises waiting, resume, lost-reply recove
     participantIds: ['operator', 'worker'], authorityNodeId: 'node', visibility: 'private', shareMode: 'private',
   } as any;
   await runtime.upsertConversation(conversation);
-  await journal.appendEntries({ kind: 'conversation.upsert', conversation });
+  await journal.commitEntries({ kind: 'conversation.upsert', conversation }, async () => {});
 
   async function seedTask(id: string, flightPatch: Partial<FlightRecord> = {}) {
     const request: InvocationRequest = {
@@ -553,6 +555,7 @@ test('end-to-end portable MCP reply exercises waiting, resume, lost-reply recove
     expect(frames.length).toBe(framesAfterHold);
   } finally {
     await Promise.all([workerClient.close(), workerServer.close(), strangerClient.close(), strangerServer.close()]);
+    bridge.close();
     await rm(dir, { recursive: true, force: true });
   }
 });

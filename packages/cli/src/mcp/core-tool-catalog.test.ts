@@ -211,6 +211,7 @@ test("Scoutbot's configured stdio server reads a turn attachment from its own Sc
     async fetch(request) {
       switch (new URL(request.url).pathname) {
         case "/health": return Response.json({ ok: true });
+        case "/v1/head": return Response.json({ nodeId: "node-test", seq: 1, storeEpoch: "test:1" });
         case "/v1/node": return Response.json({ id: "node-test" });
         case "/v1/messages/msg-test": return Response.json({ message: {
           id: "msg-test", originNodeId: "node-test", actorId: "operator", conversationId: "c-test",

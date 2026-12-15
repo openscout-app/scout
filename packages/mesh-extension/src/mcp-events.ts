@@ -7,6 +7,7 @@ import { RuntimeHttpClient } from "./http-client.ts";
 import type { McpEventDelivery, McpEventPrincipal } from "@openscout/protocol";
 import { McpEventError, postWebhook, webhookHeaders, type WebhookPost } from "@openscout/runtime/mcp-event-webhook";
 import * as z from "zod/v4";
+import meshExtensionPackage from "../package.json";
 
 export type EventBrokerCall = (body: Record<string, unknown>) => Promise<unknown>;
 
@@ -21,7 +22,7 @@ export async function createModernScoutHandler(principal: McpEventPrincipal, leg
     await broker({ operation: "rpc", principal, method: "events/list", params: {} });
     // Keep the original webhook discovery key for clients using the earlier contract.
     const capabilities = { tools: {}, events: {}, extensions: { "io.modelcontextprotocol/events": {} } };
-    const server = new Server({ name: "openscout", version: "0.3.1" }, {
+    const server = new Server({ name: "openscout", version: meshExtensionPackage.version }, {
       capabilities,
       supportedProtocolVersions: ["2026-07-28"],
     });

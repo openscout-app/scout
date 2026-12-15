@@ -1,3 +1,4 @@
+import { SCOUT_APP_VERSION } from "../lib/shared/product.ts";
 import { resolveOpenScoutStateDirectory } from "@openscout/runtime/config";
 import { CallToolResultSchema, ListToolsResultSchema } from "@modelcontextprotocol/core";
 import { createMcpHandler, readRequestBody, Server, ProtocolError } from "@modelcontextprotocol/server";
@@ -21,7 +22,7 @@ export async function createModernScoutHandler(principal: McpEventPrincipal, leg
     await broker({ operation: "rpc", principal, method: "events/list", params: {} });
     // Keep the original webhook discovery key for clients using the earlier contract.
     const capabilities = { tools: {}, events: {}, extensions: { "io.modelcontextprotocol/events": {} } };
-    const server = new Server({ name: "openscout", version: "0.3.1" }, {
+    const server = new Server({ name: "openscout", version: SCOUT_APP_VERSION }, {
       capabilities,
       supportedProtocolVersions: ["2026-07-28"],
     });
