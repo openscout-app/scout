@@ -28,6 +28,9 @@ export function newestWorkFlight(workId: string, invocations: Iterable<Invocatio
 }
 
 export function isFailedWork(record: CollaborationRecord, flight?: FlightRecord): record is WorkItemRecord {
+  if (record.kind === "work_item" && record.state === "cancelled") {
+    return record.metadata?.lastFlightState === "failed" && Boolean(record.metadata.failedRun);
+  }
   return record.kind === "work_item" && record.state === "waiting"
     && (record.waitingOn?.kind === "failed_run"
       || (!record.waitingOn && (record.metadata?.lastFlightState === "failed" || Boolean(flight)))
@@ -41,7 +44,7 @@ export function projectWorkFlight(record: WorkItemRecord, flight: FlightRecord, 
   const ready = flight.state === "completed" && Boolean(taskReadyOf(flight)) && Boolean(options.operatorActorId);
   const review = flight.state === "completed" && (record.acceptanceState !== "none" || ready);
   const state = flight.state === "completed" ? review ? "review" : "done"
-    : flight.state === "failed" ? "waiting" : flight.state === "cancelled" ? "cancelled" : "working";
+    : flight.state === "failed" || flight.state === "cancelled" ? "cancelled" : "working";
   const cause = failedRunCause(flight);
   const detail = [flight.output, flight.error, flight.summary].map(value => value?.replace(/\s+/gu, " ").trim()).find(Boolean)
     ?? `${flight.targetAgentId}: ${flight.state}`;
@@ -51,15 +54,17 @@ export function projectWorkFlight(record: WorkItemRecord, flight: FlightRecord, 
     acceptanceState: review ? "pending" : record.acceptanceState,
     ...(review ? { requestedById: record.requestedById ?? record.createdById } : {}),
     nextMoveOwnerId: ready ? options.operatorActorId!
-      : review || flight.state === "failed" ? record.requestedById ?? record.createdById : flight.targetAgentId,
+      : flight.state === "failed" ? undefined : review ? record.requestedById ?? record.createdById : flight.targetAgentId,
     progress: { ...record.progress, summary,
       completedSteps: flight.state === "completed" ? 1 : record.progress?.completedSteps,
       totalSteps: flight.state === "completed" ? 1 : record.progress?.totalSteps },
     completedAt: state === "done" || state === "cancelled" ? record.completedAt ?? now : undefined,
     reviewRequestedAt: review ? now : record.reviewRequestedAt,
-    waitingOn: flight.state === "failed" ? { kind: "failed_run", cause, flightId: flight.id,
-      retryable: failedRunRetryable(cause), label: `${cause}: ${FAILED_RUN_ACTIONS[cause]}` } : undefined,
+    waitingOn: undefined,
     metadata: { ...record.metadata, ...(ready ? { [TASK_READY_PRIOR_ACCEPTANCE_KEY]: record.acceptanceState } : {}),
+      // Cancellation is the non-success terminal state. Keep retry details off the blocker.
+      failedRun: flight.state === "failed" ? { kind: "failed_run", cause, flightId: flight.id,
+        retryable: failedRunRetryable(cause), label: `${cause}: ${FAILED_RUN_ACTIONS[cause]}` } : undefined,
       lastInvocationId: flight.invocationId, lastFlightId: flight.id, lastFlightState: flight.state },
   };
 }

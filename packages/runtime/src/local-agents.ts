@@ -74,6 +74,7 @@ import {
   captureTmuxPane,
   execSystemFile,
   invalidateTmuxSessions,
+  tmuxSessionAbsent,
   readTmuxSessionExists,
   readTmuxSessionExistsSnapshot,
   tmuxSessionsProbe,
@@ -7544,15 +7545,28 @@ export async function invokeLocalAgentEndpoint(
         }
         : undefined,
     exitedError: onlineRecord.transport === "tmux" && onlineRecord.tmuxSession
-      ? async () => await isLocalAgentSessionAliveAsync(onlineRecord.tmuxSession)
-        ? null
-        : `tmux session ${onlineRecord.tmuxSession} exited before ${agentRuntimeId} replied.`
+      ? () => tmuxReplyExitError(onlineRecord.tmuxSession, agentRuntimeId,
+        join(relayAgentLogsDirectory(agentRuntimeId), "stdout.log"))
       : undefined,
     blockedError: onlineRecord.transport === "tmux" && onlineRecord.harness === "claude" && onlineRecord.tmuxSession
       ? async () => claudeLoginBlockedError(await captureTmuxPaneTail(onlineRecord.tmuxSession, 40).catch(() => ""))
       : undefined,
   });
   return { output, ...await observedSessionMetadata() };
+}
+
+export async function tmuxReplyExitError(session: string, agent: string, log: string,
+  absent = tmuxSessionAbsent): Promise<string | null> {
+  const activity = () => stat(log).then(info => ({ time: info.mtimeMs, size: info.size }),
+    error => error.code === "ENOENT" ? { time: 0, size: 0 } : null);
+  if (!await absent(session)) return null;
+  const before = await activity();
+  if (!before || Date.now() - before.time < TMUX_REPLY_LIVENESS_INTERVAL_MS) return null;
+  await sleep(300);
+  if (!await absent(session)) return null;
+  const after = await activity();
+  if (!after || before.time !== after.time || before.size !== after.size) return null;
+  return `tmux session ${session} exited before ${agent} replied.`;
 }
 
 function claudeLoginBlockedError(paneTail: string): DeliveryBlockedError | null {

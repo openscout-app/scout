@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import type { AgentEndpoint } from "@openscout/protocol";
 
 import {
+  tmuxReplyExitError,
   DEFAULT_CLAUDE_SCOUT_ALLOWED_TOOLS,
   claudeInstanceScoutMcpArgs,
   SCOUT_MESSAGE_ATTACHMENTS_CONTEXT_KEY,
@@ -1899,5 +1900,31 @@ describe("claudeInstanceScoutMcpArgs", () => {
     expect(claudeInstanceScoutMcpArgs(env, cli, ["--mcp-config=/tmp/mcp.json"])).toEqual([]);
     expect(claudeInstanceScoutMcpArgs(env, cli, ["--strict-mcp-config"])).toEqual([]);
     expect(claudeInstanceScoutMcpArgs(env, null)).toEqual([]);
+  });
+});
+
+describe("tmux reply exit confirmation", () => {
+  test("a timeout after a miss is not an exit; two confirmed misses are", async () => {
+    const { tmuxSessionAbsent } = await import("./system-probes/tmux.js");
+    const { ProbeCommandError } = await import("./system-probes/exec.js");
+    const missing = new ProbeCommandError("missing", { code: "exit", exitCode: 1, stderr: "can't find session: test" });
+    const timeout = new ProbeCommandError("timeout", { code: "timeout" });
+    const errors = [missing, timeout, missing, missing];
+    const check = () => tmuxReplyExitError("test", "worker", join(tmpdir(), crypto.randomUUID()),
+      name => tmuxSessionAbsent(name, async () => { throw errors.shift(); }));
+    expect(await check()).toBeNull();
+    expect(await check()).toBe("tmux session test exited before worker replied.");
+  });
+
+  test("new stdout during confirmation vetoes exit", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "reply-log-"));
+    const log = join(dir, "stdout.log");
+    let probes = 0;
+    try {
+      expect(await tmuxReplyExitError("test", "worker", log, async () => {
+        if (++probes === 2) writeFileSync(log, "progress");
+        return true;
+      })).toBeNull();
+    } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 });
