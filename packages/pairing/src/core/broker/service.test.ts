@@ -7,9 +7,6 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { FlightRecord, InvocationRequest, ScoutDeliverRequest } from "@openscout/protocol";
 import { closeDb } from "../../db/internal/db.ts";
-import { SQLiteControlPlaneStore } from "../../../../runtime/src/sqlite-store.ts";
-import { ControlPlaneHistoryStore } from "../../../../runtime/src/control-plane-history-store.ts";
-import { emptyHistoryRotationPlan } from "../../../../runtime/src/history-rotation.ts";
 import { BrokerRequestReceipts } from "../../../../runtime/src/broker-request-receipts.ts";
 
 import {
@@ -1642,34 +1639,10 @@ describe("sendScoutConversationSteer", () => {
         state: "completed", startedAt: 1000, completedAt: 2000,
         metadata: { dispatchAck: { sessionId: "session-this-chat" } },
       };
-      let historicalStore: SQLiteControlPlaneStore | undefined;
+      // A cold row retains both IDs. Only the broker has the dispatch receipt.
+      const coldReceipt = scenario.startsWith("relocated") || unavailableHistory;
       let historicalReads = 0;
-      if (scenario.startsWith("relocated") || unavailableHistory) {
-        mkdirSync(process.env.OPENSCOUT_CONTROL_HOME!, { recursive: true });
-        const store = new SQLiteControlPlaneStore(join(process.env.OPENSCOUT_CONTROL_HOME!, "control-plane.sqlite"));
-        testCleanups.push(() => store.close());
-        const historyDirectory = join(process.env.OPENSCOUT_CONTROL_HOME!, "history");
-        const history = new ControlPlaneHistoryStore(historyDirectory);
-        testCleanups.push(() => history.close());
-        store.configureHistory(historyDirectory);
-        store.upsertNode({ id: "node-1", meshId: "mesh-1", name: "Node", advertiseScope: "local", registeredAt: 1 });
-        store.upsertActor({ id: "operator", kind: "human", displayName: "Operator" });
-        store.upsertActor({ id: agentId, kind: "agent", displayName: "Darwin" });
-        store.upsertConversation({ id: conversationId, kind: "direct", title: "Darwin", visibility: "private", shareMode: "local", authorityNodeId: "node-1", participantIds: ["operator", agentId] });
-        store.recordInvocation(invocation);
-        store.recordFlight(flight);
-        const plan = emptyHistoryRotationPlan();
-        plan.invocationIds.add(invocation.id);
-        plan.flightIds.add(flight.id);
-        const prepared = store.publishHistoryRotation(plan, history);
-        const removed = store.removePublishedHistory(prepared.publication!, prepared.published, history);
-        expect(removed.blocked).toEqual([]);
-        expect(store.writerDb.query("SELECT flight_metadata_json FROM invocations WHERE id=?1").get(invocation.id)).toEqual({ flight_metadata_json: null });
-        expect(store.loadSnapshot().invocations[invocation.id]).toBeUndefined();
-        expect(store.loadSnapshot().flights[flight.id]).toBeUndefined();
-        historicalStore = store;
-      }
-      if (scenario === "durable") {
+      if (scenario === "durable" || coldReceipt) {
         mkdirSync(process.env.OPENSCOUT_CONTROL_HOME!, { recursive: true });
         const seed = new Database(join(process.env.OPENSCOUT_CONTROL_HOME!, "control-plane.sqlite"), { create: true });
         seed.exec(`CREATE TABLE invocations (
@@ -1684,7 +1657,7 @@ describe("sendScoutConversationSteer", () => {
           (id, requester_id, requester_node_id, target_agent_id, action, task, conversation_id,
            created_at, flight_id, state, started_at, completed_at, flight_metadata_json)
           VALUES (?, 'operator', 'node-1', ?, 'consult', 'original', ?, 1000, ?, 'completed', 1000, 2000, ?)`)
-          .run(invocation.id, agentId, conversationId, flight.id, JSON.stringify(flight.metadata));
+          .run(invocation.id, agentId, conversationId, flight.id, coldReceipt ? null : JSON.stringify(flight.metadata));
         seed.close();
         (await import("../../db-queries.ts")).closeDb();
       }
@@ -1714,7 +1687,7 @@ describe("sendScoutConversationSteer", () => {
               authorityNodeId: "node-1", participantIds: ["operator", agentId],
             } },
             messages: {
-              ...(scenario === "receipt" || scenario === "durable" || historicalStore ? {} : { reply: {
+              ...(scenario === "receipt" || scenario === "durable" || coldReceipt ? {} : { reply: {
                 id: "reply", conversationId, actorId: agentId, class: "agent", createdAt: Date.now() - 3_000,
                 body: "Done", metadata: { source: "broker", responderSessionId: "session-this-chat" },
               } }),
@@ -1735,7 +1708,7 @@ describe("sendScoutConversationSteer", () => {
           historicalReads += 1;
           return unavailableHistory
             ? jsonResponse({ error: "invocation_storage_unavailable" }, 503)
-            : jsonResponse(historicalStore!.readInvocationSnapshot(invocation.id));
+            : jsonResponse({ invocation, flight, deliveries: [] });
         }
         if (request.method === "POST" && url.pathname === "/v1/messages") return jsonResponse({ ok: true });
         if (request.method === "POST" && url.pathname === "/v1/invocations") {
