@@ -6,8 +6,7 @@ import { join } from "node:path";
 import { DEFAULT_WORK_LIFECYCLE, workPlacementOf, type CollaborationEvent, type CollaborationRecord, type WorkItemRecord } from "@openscout/protocol";
 
 import { createInMemoryControlRuntime } from "./broker.js";
-import type { BrokerJournalEntry } from "./broker-journal.js";
-import { BrokerDurableStore } from "./broker-durable-store.js";
+import { boardTestStore } from "./test-support/board-store.js";
 import { BrokerWorkLifecycleService, WorkLifecycleError, WorkLifecycleRegistry, placeRuntimeChange } from "./broker-work-lifecycles.js";
 
 function workItem(input: Partial<WorkItemRecord> = {}): WorkItemRecord {
@@ -21,13 +20,8 @@ async function setup(records: CollaborationRecord[] = [workItem()], directory?: 
   const runtime = createInMemoryControlRuntime({}, { localNodeId: "node-1" });
   for (const record of records) await runtime.upsertCollaboration(record);
   const events: CollaborationEvent[] = [];
-  const durableStore = new BrokerDurableStore({
-    journal: { async appendEntries(entries: BrokerJournalEntry[]) {
-      for (const e of entries) if (e.kind === "collaboration.event.record") events.push(e.event);
-      return entries;
-    } },
-    projection: { async applyEntries() { return []; } },
-    threadEvents: { publish() {} },
+  const durableStore = boardTestStore(entries => {
+    for (const e of entries) if (e.kind === "collaboration.event.record") events.push(e.event);
   });
   let id = 0;
   let clock = 1_000;

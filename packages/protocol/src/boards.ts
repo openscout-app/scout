@@ -78,7 +78,13 @@ export interface BoardCardFlight {
   startedAt: number | null;
 }
 
+export const BOARD_FILTERS = ["blocked", "ready", "claimed"] as const;
+export type BoardFilter = typeof BOARD_FILTERS[number];
+
 export interface BoardCard {
+  /** A waiting item can also have a live lease. */
+  filters?: BoardFilter[];
+  waitingOn?: string;
   workId: string;
   /** The column the item sits in. */
   column: WorkStationId;
@@ -142,6 +148,9 @@ export interface BoardPage {
 
 /** `GET /v1/boards/:id`. */
 export interface BoardRead {
+  filter?: BoardFilter;
+  /** All matches before filtering or paging, including overlapping claims. */
+  filterCounts?: Record<BoardFilter, number>;
   board: BoardHeader;
   columns: BoardColumn[];
   transitions: BoardTransition[];
@@ -151,6 +160,7 @@ export interface BoardRead {
 }
 
 export interface BoardReadQuery {
+  filter?: BoardFilter;
   /** Show items closed at or after this time (ms). Defaults to the last seven days. */
   closedSince?: number;
   /** At most this many cards. Defaults to 100, at most 500, as on `/v1/work/board`. */

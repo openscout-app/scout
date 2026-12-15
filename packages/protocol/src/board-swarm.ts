@@ -416,6 +416,39 @@ export function computeUnmetWorkNeeds(
   return { unmetNeeds, loopTargets: [...loopTargets] };
 }
 
+/** Board filters need the same readiness before paging, without expanding upstream context or lane history. */
+export function workCardReadiness(
+  record: WorkItemRecord,
+  allRecords: Readonly<Record<string, CollaborationRecord>>,
+  now: number,
+  precomputedBackEdges?: ReadonlySet<string>,
+) {
+  const claim = workClaimOf(record);
+  const claimActive = workClaimStatus(claim, now) === "active";
+  const latestCheckpoint = workTaskCheckpointsOf(record).at(-1);
+  const { unmetNeeds, loopTargets } = computeUnmetWorkNeeds(record, allRecords, precomputedBackEdges);
+
+  // A retry supersedes the previous failure, even after that retry releases or expires.
+  const failedCheckpoint = latestCheckpoint?.status === "failed"
+    && Math.max(claim?.leaseGeneration ?? 0, workTaskAttemptsOf(record).at(-1)?.leaseGeneration ?? 0) <= latestCheckpoint.leaseGeneration;
+  let readiness: BoardCardReadiness;
+  if (record.state === "done") {
+    readiness = "completed";
+  } else if (record.state === "cancelled" || record.waitingOn?.kind === "failed_run" || failedCheckpoint) {
+    readiness = "failed";
+  } else if (record.state === "review") {
+    readiness = "review";
+  } else if (claimActive || (!claim && record.state === "working")) {
+    readiness = "claimed";
+  } else if (unmetNeeds.length > 0) {
+    readiness = "waiting";
+  } else {
+    readiness = "ready";
+  }
+
+  return { readiness, unmetNeeds, loopTargets };
+}
+
 export function computeWorkCardSwarmView(
   record: WorkItemRecord,
   allRecords: Readonly<Record<string, CollaborationRecord>>,
@@ -444,27 +477,7 @@ export function computeWorkCardSwarmView(
 
   const latestCheckpoint = checkpoints.at(-1) ?? null;
   const laneHeadCommit = resolvePublishedLaneHeadCommit(record, node, checkpoints, allRecords);
-  const { unmetNeeds, loopTargets } = node
-    ? computeUnmetWorkNeeds(record, allRecords, precomputedBackEdges)
-    : { unmetNeeds: [], loopTargets: [] };
-
-  // A retry supersedes the previous failure, even after that retry releases or expires.
-  const failedCheckpoint = latestCheckpoint?.status === "failed"
-    && Math.max(claim?.leaseGeneration ?? 0, attempts.at(-1)?.leaseGeneration ?? 0) <= latestCheckpoint.leaseGeneration;
-  let readiness: BoardCardReadiness;
-  if (record.state === "done") {
-    readiness = "completed";
-  } else if (record.state === "cancelled" || record.waitingOn?.kind === "failed_run" || failedCheckpoint) {
-    readiness = "failed";
-  } else if (record.state === "review") {
-    readiness = "review";
-  } else if (claimActive || (!claim && record.state === "working")) {
-    readiness = "claimed";
-  } else if (unmetNeeds.length > 0) {
-    readiness = "waiting";
-  } else {
-    readiness = "ready";
-  }
+  const { readiness, unmetNeeds, loopTargets } = workCardReadiness(record, allRecords, now, precomputedBackEdges);
 
   const mergedPaths = new Set<string>([
     ...(node?.contextPaths ?? []),
