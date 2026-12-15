@@ -94,7 +94,7 @@ if [[ -n "${NPM_DIST_TAG_VERIFY_DELAY_SECONDS:-}" ]]; then
 fi
 NPM_DIST_TAG_VERIFY_ATTEMPTS="${NPM_DIST_TAG_VERIFY_ATTEMPTS:-120}"
 NPM_DIST_TAG_VERIFY_DELAY_SECONDS="${NPM_DIST_TAG_VERIFY_DELAY_SECONDS:-5}"
-NPM_REGISTRY_VERIFY_TIMEOUT_SECONDS="${NPM_REGISTRY_VERIFY_TIMEOUT_SECONDS:-900}"
+NPM_REGISTRY_VERIFY_TIMEOUT_SECONDS="${NPM_REGISTRY_VERIFY_TIMEOUT_SECONDS:-1800}"
 for setting in NPM_DIST_TAG_VERIFY_ATTEMPTS NPM_REGISTRY_VERIFY_TIMEOUT_SECONDS; do
   [[ "${!setting}" =~ ^[1-9][0-9]*$ ]] || { echo "ERROR: $setting must be a positive integer" >&2; exit 1; }
 done
@@ -812,10 +812,12 @@ propagation_poll_delay() {
   fi
   if ((attempt <= 12)); then
     printf '5'
-  elif ((attempt <= 36)); then
+  elif ((attempt <= 24)); then
     printf '10'
+  elif ((attempt <= 48)); then
+    printf '20'
   else
-    printf '15'
+    printf '30'
   fi
 }
 

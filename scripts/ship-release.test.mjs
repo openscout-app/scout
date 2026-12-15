@@ -2325,9 +2325,9 @@ test("batch upload publishes all tarballs before waiting for propagation in one 
   }
 });
 
-test("propagation backoff uses stepped delays by default, defaults to 900s timeout, and honors explicit delay override", () => {
+test("propagation backoff uses stepped delays by default, defaults to 1800s timeout, and honors explicit delay override", () => {
   const script = readFileSync(new URL("ship-npm.sh", import.meta.url), "utf8");
-  assert.match(script, /NPM_REGISTRY_VERIFY_TIMEOUT_SECONDS="\$\{NPM_REGISTRY_VERIFY_TIMEOUT_SECONDS:-900\}"/);
+  assert.match(script, /NPM_REGISTRY_VERIFY_TIMEOUT_SECONDS="\$\{NPM_REGISTRY_VERIFY_TIMEOUT_SECONDS:-1800\}"/);
   const helper = script.slice(
     script.indexOf("propagation_poll_delay()"),
     script.indexOf("}", script.indexOf("propagation_poll_delay()")) + 1,
@@ -2339,7 +2339,7 @@ test("propagation backoff uses stepped delays by default, defaults to 900s timeo
       `${helper}
 NPM_DIST_TAG_VERIFY_DELAY_EXPLICIT=0
 NPM_DIST_TAG_VERIFY_DELAY_SECONDS=5
-echo "$(propagation_poll_delay 1),$(propagation_poll_delay 12),$(propagation_poll_delay 13),$(propagation_poll_delay 36),$(propagation_poll_delay 37)"
+echo "$(propagation_poll_delay 1),$(propagation_poll_delay 12),$(propagation_poll_delay 13),$(propagation_poll_delay 24),$(propagation_poll_delay 25),$(propagation_poll_delay 48),$(propagation_poll_delay 49)"
 NPM_DIST_TAG_VERIFY_DELAY_EXPLICIT=1
 NPM_DIST_TAG_VERIFY_DELAY_SECONDS=2
 echo "$(propagation_poll_delay 1),$(propagation_poll_delay 20),$(propagation_poll_delay 50)"`,
@@ -2347,7 +2347,7 @@ echo "$(propagation_poll_delay 1),$(propagation_poll_delay 20),$(propagation_pol
     { encoding: "utf8" },
   );
   assert.equal(probe.status, 0, probe.stderr);
-  assert.deepEqual(probe.stdout.trim().split("\n"), ["5,5,10,10,15", "2,2,2"]);
+  assert.deepEqual(probe.stdout.trim().split("\n"), ["5,5,10,10,20,20,30", "2,2,2"]);
 });
 
 test("propagation recovery with stepped delay override succeeds without double-publishing", () => {
