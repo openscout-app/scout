@@ -260,8 +260,12 @@ import {
   readPermissionMode,
   setPermissionClassifierConfig,
   setPermissionMode,
+  grantChain,
+  readChainGrants,
+  revokeChain,
   type PermissionLogQuery,
 } from "./continuation/permission-log.js";
+import { chainGrantEndedReason, chainMembers, type ChainGrant, type ChainView } from "./continuation/chain-grants.js";
 import { advisePermissions } from "./continuation/permission-advisor.js";
 import type { PermissionList } from "./continuation/rules.js";
 
@@ -417,6 +421,14 @@ export type BrokerHttpRouterDeps = {
   /** Where the permission rules and their record live; defaults to the operator's own files. */
   permissionFiles?: { policyPath: string; auditPath: string; credentialsPath?: string };
   permissionClassifier?: PermissionClassifier;
+  /** Chain grants: the live view they are judged against, agent lookup, and stopping a chain's sessions. */
+  permissionChains?: {
+    view: () => ChainView;
+    /** An agent id, a unique handle, or a session id the agent runs in. The session is the one a grant ends with. */
+    resolveAgent: (reference: string) => { agentId: string; sessionId?: string } | null;
+    /** Cancels the active flights of the chain's agents and interrupts their sessions. */
+    stop: (grant: ChainGrant) => Promise<{ cancelled: string[]; failed: string[] }>;
+  };
   /** Decision cards on operator asks: reads and answers. */
   decisionCards?: BrokerDecisionCardService;
   /** Ready: set notify on a running task, and the operator's Continue or Hold. */
@@ -1687,6 +1699,60 @@ export function createBrokerHttpRouter(
         return;
       }
       json(response, 405, { error: "method_not_allowed" });
+    } catch (error) {
+      json(response, error instanceof PermissionRuleError ? 400 : 500, { error: error instanceof Error ? error.message : String(error) });
+    }
+    return;
+  }
+  const chainRevokeMatch = method === "POST" ? url.pathname.match(/^\/v1\/permissions\/chains\/([^/]+)\/revoke$/) : null;
+  const chainStopMatch = method === "POST" ? url.pathname.match(/^\/v1\/permissions\/chains\/([^/]+)\/stop$/) : null;
+  const chainActionMatch = chainRevokeMatch ?? chainStopMatch;
+  const chainList = method === "GET" && url.pathname === "/v1/permissions/chains";
+  const chainGrant = method === "POST" && url.pathname === "/v1/permissions/chains";
+  if (chainActionMatch || chainList || chainGrant) {
+    if (request.transportContext?.transport === "remote" || request.transportContext?.guest) {
+      json(response, 403, { error: "forbidden", detail: "route is machine-local" }); return;
+    }
+    // A chain grant answers for the operator: only the operator makes, reads or ends one.
+    if (!brokerAttributionRequiresOperator(request.transportContext)) { json(response, 403, { error: "operator_attribution_required" }); return; }
+    const chains = deps.permissionChains;
+    if (!chains) { json(response, 503, { error: "chain grants are not available on this runtime" }); return; }
+    const policyPath = deps.permissionFiles?.policyPath ?? continuationPolicyPath();
+    const auditPath = deps.permissionFiles?.auditPath ?? continuationAuditPath();
+    try {
+      if (chainList) {
+        const view = chains.view();
+        const now = Date.now();
+        json(response, 200, { grants: readChainGrants(policyPath).map((grant) => {
+          const ended = chainGrantEndedReason(grant, view, now);
+          return { ...grant, active: ended === null, ...(ended ? { endedReason: ended } : { members: chainMembers(grant, view) }) };
+        }) });
+        return;
+      }
+      if (chainGrant) {
+        const body = await readRequestBody<{ agent?: unknown; level?: unknown; forMs?: unknown; session?: unknown }>(request, { maxBytes: 2048 });
+        const reference = typeof body.agent === "string" ? body.agent.trim() : "";
+        if (!reference) throw new PermissionRuleError("agent is required");
+        const agent = chains.resolveAgent(reference);
+        if (!agent) { json(response, 404, { error: `no agent or session matches ${reference}` }); return; }
+        if (body.forMs !== undefined && (typeof body.forMs !== "number" || !Number.isFinite(body.forMs) || body.forMs <= 0)) {
+          throw new PermissionRuleError("forMs must be a positive number of milliseconds");
+        }
+        // Bound to the orchestrator's session unless the operator asks for the grant to outlive it.
+        const sessionId = body.session === false ? undefined : agent.sessionId;
+        json(response, 200, { grant: grantChain({
+          agentId: agent.agentId, level: body.level, grantedBy: operatorActorId,
+          ...(sessionId ? { sessionId } : {}),
+          ...(typeof body.forMs === "number" ? { expiresAt: Date.now() + body.forMs } : {}),
+        }, policyPath, auditPath) });
+        return;
+      }
+      const id = chainActionMatch![1]!;
+      const action = chainStopMatch ? "stop" : "revoke";
+      // Revoke first: nothing in the chain is approved automatically after this line.
+      const grant = revokeChain({ id: decodeURIComponent(id), revokedBy: operatorActorId, stopped: action === "stop" }, policyPath, auditPath);
+      if (action === "revoke") { json(response, 200, { grant }); return; }
+      json(response, 200, { grant, ...await chains.stop(grant) });
     } catch (error) {
       json(response, error instanceof PermissionRuleError ? 400 : 500, { error: error instanceof Error ? error.message : String(error) });
     }

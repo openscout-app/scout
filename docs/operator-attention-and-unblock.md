@@ -387,6 +387,46 @@ holds a call alone. The Antigravity post-tool hook forwards tool output to
 }
 ```
 
+### Chain grants
+
+A chain grant approves, ahead of time, the requests of one orchestrator and of
+every agent it asks, directly or through other agents. The operator answers for
+each approval made under it.
+
+- **Scope.** The runtime walks up from the agent that asked. Each step goes to
+  the requester of one of the agent's active flights. The walk looks at most 8
+  steps up. A flight that ended no longer links an agent to the chain. A native
+  hook request finds its agent through the endpoint that carries its session.
+- **Level.** The grant sets the level the request is judged at: `workspace` (the
+  default), `unattended` or `silent`. The grant only raises a level. The project's
+  own grant, rule lists and path scope still apply. A project grant that is
+  explicitly `ask`, or a conflict between grants, keeps its say.
+- **Limits.** Deny rules, ask rules and escalation signals still apply. The
+  grant never chooses a session-wide or persistent project rule.
+- **Accountability.** An approval that the request would not get without the
+  grant records `grant: chain:<id>`, `grantedBy` and `chain` (the agent ids from
+  the orchestrator to the agent that asked) in the decision record. The
+  request's actuation attribution has the grant's operator as `rootActorId`.
+- **End.** The grant is stored as `chains` in the policy file and read at every
+  request. It ends when the orchestrator's session ends (unless it was made
+  with `--outlive-session`), at its `--for` time, or when it is revoked. After
+  that, the chain's next request goes to the operator.
+- **Stop.** A stop revokes the grant first. Then it cancels the active flights
+  that the chain's agents run for each other, and interrupts their sessions.
+
+The routes are machine-local and need operator proof:
+
+- `GET /v1/permissions/chains`: each grant, whether it still applies, and the
+  chain's current members.
+- `POST /v1/permissions/chains {agent, level?, forMs?, session?}`: `agent` is an
+  agent id, a unique handle or a session id. `session: false` lets the grant
+  outlive the orchestrator's session.
+- `POST /v1/permissions/chains/:id/revoke` and `POST /v1/permissions/chains/:id/stop`.
+
+`scout permissions chain [list | grant <agent> | revoke <id> | stop <id>]` calls
+them. Each grant, revoke and stop writes a `chain-granted`, `chain-revoked` or
+`chain-stopped` line to the decision record.
+
 ### The decision record
 
 `$OPENSCOUT_HOME/logs/continuation-audit.jsonl` gets one line for each decision:
