@@ -151,7 +151,12 @@ export class BrokerOperatorAttentionService {
   private readonly permissionAlerts: PermissionAlerts;
 
   constructor(private readonly options: BrokerOperatorAttentionServiceOptions) {
-    this.permissionAlerts = new PermissionAlerts(options.permissionAlertState ?? (() => "urgent"), () => this.now());
+    this.permissionAlerts = new PermissionAlerts(
+      options.permissionAlertState ?? (() => "urgent"),
+      () => this.now(),
+      undefined,
+      (id, reason) => this.logPermissionPush(id, `skipped: ${reason}`),
+    );
   }
 
   reportPermissionDesktop(report: PermissionDesktopReport): void {
@@ -185,7 +190,7 @@ export class BrokerOperatorAttentionService {
   queuePermissionRequest(input: PermissionRequestInput): void {
     this.permissionAlerts.queue(input.requestId, async () => {
       try {
-        await this.sendPermissionRequestAlert(input);
+        return await this.sendPermissionRequestAlert(input);
       } catch (error) {
         const detail = error instanceof Error ? error.message : String(error);
         this.logPermissionPush(input.requestId, `failed: ${detail}`);
@@ -216,7 +221,7 @@ export class BrokerOperatorAttentionService {
   }
 
   queuePermissionResolvedNotice(input: PermissionResolvedNoticeInput): void {
-    this.permissionAlerts.finish(input.requestId);
+    this.permissionAlerts.finish(input.requestId, "resolved");
     void this.sendPermissionResolvedNotice(input).catch((error) => {
       this.options.warn?.(
         `[openscout-runtime] failed to send silent permission-resolved sync: ${
@@ -336,7 +341,7 @@ export class BrokerOperatorAttentionService {
     this.warnForBroadcastResult(result);
   }
 
-  async sendPermissionRequestAlert(input: PermissionRequestInput): Promise<void> {
+  async sendPermissionRequestAlert(input: PermissionRequestInput): Promise<boolean> {
     const startedAt = this.now();
     const notification = agentNotificationForPermissionRequest({
       requestId: input.requestId,
@@ -377,6 +382,9 @@ export class BrokerOperatorAttentionService {
 
     this.logPermissionPush(input.requestId, `${permissionPushOutcome(result)} in ${this.now() - startedAt}ms`);
     this.warnForBroadcastResult(result);
+    // A partial success must not alert the same phone again. An intentional
+    // skip (no devices or a preference) is final too.
+    return result.deliveredCount > 0 || (!result.rateLimited && result.failures.length === 0);
   }
 
   async sendNativeQuestionAlert(input: NativeQuestionInput): Promise<void> {

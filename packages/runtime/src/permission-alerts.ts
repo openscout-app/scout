@@ -27,7 +27,7 @@ function after(ms: number, fire: () => void) {
 }
 
 /** Delay routine alerts only while a local review surface is in the foreground.
- * A missed heartbeat reverts to immediate delivery. Never retain command text
+ * Stale activity reverts to immediate delivery. Never retain command text
  * once the delay is over. Duplicate signals cannot move the deadline. */
 export class PermissionAlerts {
   private activeUntil = 0;
@@ -38,6 +38,7 @@ export class PermissionAlerts {
     private readonly read: (id: string) => PermissionAlertState,
     private readonly now: () => number,
     private readonly schedule = after,
+    private readonly skipped?: (id: string, reason: string) => void,
   ) {}
 
   report({ active, seen }: PermissionDesktopReport): void {
@@ -46,21 +47,23 @@ export class PermissionAlerts {
       for (const entry of [...this.waiting.values()]) entry.escalate();
     } else if (seen && this.waiting.has(seen.requestId)) {
       const live = this.read(seen.requestId);
-      if (typeof live === "object" && live.version === seen.version) this.finish(seen.requestId);
+      if (typeof live === "object" && live.version === seen.version) this.finish(seen.requestId, "reviewed on desktop");
     }
   }
 
-  finish(id: string): void {
-    this.waiting.get(id)?.cancel();
+  finish(id: string, reason?: "resolved" | "held" | "closed" | "reviewed on desktop"): void {
+    const pending = this.waiting.get(id);
+    pending?.cancel();
     this.waiting.delete(id);
     this.handled.add(id);
     if (this.handled.size > LIMIT) this.handled.delete(this.handled.values().next().value!);
+    if (pending && reason) this.skipped?.(id, reason);
   }
 
-  queue(id: string, send: () => Promise<void>): void {
+  queue(id: string, send: () => Promise<boolean | void>): void {
     if (this.handled.has(id)) return;
     const state = this.read(id);
-    if (state === "closed" || state === "held") return this.finish(id);
+    if (state === "closed" || state === "held") return this.finish(id, state);
     const existing = this.waiting.get(id);
     if (existing) {
       if (state === "urgent") existing.escalate();
@@ -69,10 +72,13 @@ export class PermissionAlerts {
     const escalate = () => {
       if (this.handled.has(id)) return;
       const current = this.read(id);
+      if (current === "closed" || current === "held") return this.finish(id, current);
       this.finish(id);
-      if (current === "closed" || current === "held") return;
-      // An explicit requeue after a failed delivery is safe. No retry loop.
-      void send().catch(() => this.handled.delete(id));
+      // Requeue only on an explicit new signal after a total failure.
+      void send().then(
+        ok => { if (ok === false) this.handled.delete(id); },
+        () => this.handled.delete(id),
+      );
     };
     const delay = Math.min(GRACE_MS, this.activeUntil - this.now());
     if (state === "urgent" || delay <= 0 || this.waiting.size >= LIMIT) return escalate();
