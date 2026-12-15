@@ -40,12 +40,17 @@ describe("mesh route matrix", () => {
   // previous policy with the same lookup algorithm, including parameter matching.
   const newlyRegistered = [
     "GET /v1/attachments/capability", "POST /v1/attachments/read",
-    "POST /v1/messages/with-attachments", "GET /v1/history/records",
+    "POST /v1/messages/with-attachments", "POST /v1/operator/notify-with-attachment",
+  ];
+  // The primary store retired these handlers. Their former paths must still
+  // default to local, even if another route later matches a similar pattern.
+  const retired = [
+    "GET /v1/history/records",
     "GET /v1/history/records/:kind/:id", "GET /v1/quarantine",
     "GET /v1/quarantine/:id", "POST /v1/quarantine/:id/acknowledge",
     "POST /v1/quarantine/:id/defer", "POST /v1/quarantine/:id/retry",
   ];
-  for (const route of newlyRegistered) {
+  for (const route of [...newlyRegistered, ...retired]) {
     test(`registration preserves the previous default-local tier: ${route}`, () => {
       const matrix = meshRouteMatrixEntries();
       const previous = { ...matrix };
@@ -55,7 +60,8 @@ describe("mesh route matrix", () => {
       const path = pattern!.replace(/:[^/]+/g, "sample");
       expect(previous[route]).toBeUndefined();
       expect(before(method!, path)).toBe("local");
-      expect(matrix[route]).toBe("local");
+      if (retired.includes(route)) expect(matrix[route]).toBeUndefined();
+      else expect(matrix[route]).toBe("local");
       expect(meshRouteTierFor(method!, path)).toBe(before(method!, path));
       expect(grantSatisfiesRouteTier("control", meshRouteTierFor(method!, path))).toBe(false);
     });
