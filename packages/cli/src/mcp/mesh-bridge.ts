@@ -309,6 +309,7 @@ export async function startScoutMeshMcpBridge(
       sendRaw(envelope.kind === "mcp_notify" ? { ...envelope, agent } : envelope);
     });
     const server = createScoutMcpServer({
+      remotePrincipal: true,
       defaultCurrentDirectory: options.currentDirectory,
       env: {
         ...(options.env ?? process.env),
@@ -345,6 +346,7 @@ export async function startScoutMeshMcpBridge(
         return;
       }
       instance = createModernScoutHandler(principal, createScoutMcpServer({
+        remotePrincipal: true,
         defaultCurrentDirectory: options.currentDirectory,
         env: { ...(options.env ?? process.env), OPENSCOUT_MCP_ENABLE_NOTIFICATIONS: "0" },
         dependencies: { resolveSenderId: async () => agent },

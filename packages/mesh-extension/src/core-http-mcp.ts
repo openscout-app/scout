@@ -90,8 +90,9 @@ export class CoreHttpAdapter {
           items.push(...page.items);
         }
         if (!page?.hasMore) break;
-        const nextCursor = typeof page.nextBefore === 'string' ? page.nextBefore.trim() : '';
-        if (!nextCursor || nextCursor === before || seenCursors.has(nextCursor)) break;
+        const cursor = page.nextCursor ?? page.nextBefore;
+        const nextCursor = typeof cursor === 'string' ? cursor.trim() : '';
+        if (!nextCursor || nextCursor === before || seenCursors.has(nextCursor)) throw new CoreToolUserError(`Invalid runtime pagination for ${segment}`);
         seenCursors.add(nextCursor);
         before = nextCursor;
       }
@@ -99,7 +100,7 @@ export class CoreHttpAdapter {
     };
     const context = { currentDirectory, brokerUrl: this.options.client.origin, senderId };
     if (name.startsWith('sessions_')) return request(`/v1/external-sessions/${name.slice(9)}`, { ...a, ownerId: senderId });
-    if (name === 'whoami') return { ...context, defaultSenderId: senderId };
+    if (name === 'whoami') return { senderId, defaultSenderId: senderId };
     if (name === 'current_reply_context') return { active: !!this.options.replyContext, context: this.options.replyContext ?? null };
     if (name === 'feedback_send') {
       // Provenance is constructor state from the authenticated envelope, never a tool argument.
@@ -118,7 +119,7 @@ export class CoreHttpAdapter {
     if (name === 'agents_search' || name === 'agents_resolve') {
       // Discovery reads only Spine actor, endpoint, and (for search) node collections.
       const [rawActors, rawEndpoints, nodes] = await Promise.all([
-        listSpine('actor'),
+        listSpine('actor', { kind: 'agent' }),
         listSpine('endpoint'),
         name === 'agents_search' ? listSpine('node') : Promise.resolve([]),
       ]);
@@ -342,7 +343,10 @@ export class CoreHttpAdapter {
       try { const result = await this.call(request.params.name, request.params.arguments, extra.signal);
         return { content: [{ type: 'text', text: JSON.stringify(result) }], structuredContent: result && typeof result === 'object' && !Array.isArray(result) ? result : { result } }; }
       catch (error) { return { isError: true, content: [{ type: 'text', text: error instanceof TaskClosedError || error instanceof CoreToolUserError
-        ? error.message : `Scout tool ${request.params.name} failed; check arguments, consent and runtime availability.` }] }; }
+        ? error.message
+        : error instanceof RuntimeHttpError ? `Scout tool ${request.params.name}: ${error.message}`
+        : error instanceof Error && ['TimeoutError', 'AbortError'].includes(error.name) ? `Scout tool ${request.params.name}: runtime request timed out or was cancelled`
+        : `Scout tool ${request.params.name} failed; inspect the bridge logs for runtime transport errors.` }] }; }
     });
     return server;
   }
