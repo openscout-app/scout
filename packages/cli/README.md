@@ -194,7 +194,20 @@ scout mcp install --host codex
 scout mcp install --host zed
 ```
 
-Local servers register 14 coordination tools by default. Add groups with
+Fresh Codex stdio installs use the `codex` profile. Open a new local thread and
+ask “Review this plan in Scout Canvas and ask for feedback.” Supplied text works
+offline. To inspect sessions and board tasks, start `openscout-runtime broker`
+in a terminal if the runtime is offline. Ask “Show my Scout Radar” or “Show
+blocked and ready tasks.” No second machine is needed. A new board can be empty.
+Draft work in chat, then ask explicitly to create or claim a task.
+
+Ask for a read-only Scout brief before delegating. The daily profile includes
+`scout_query`, `ask`, `invocations_wait` and `reply`. Sending a request can
+start a worker or reach another machine. Existing configurations stay in place.
+See the [directory review guide](../../plugins/directory/README.md) for the
+separate local review package.
+
+To select groups explicitly, use
 `--profile git,work` or restore all tools with `--profile full`. See the
 [profile table](../../docs/mcp-api-posture.md#choose-a-local-tool-profile).
 

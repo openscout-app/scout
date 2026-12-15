@@ -1,0 +1,14 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/mcp.schema.json",
+  "mcpServers": {
+    "scout": {
+      "type": "stdio",
+      "command": "bun",
+      "args": [
+        "--no-install",
+        "${PLUGIN_ROOT}/server/index.js"
+      ],
+      "cwd": "${PLUGIN_ROOT}"
+    }
+  }
+}

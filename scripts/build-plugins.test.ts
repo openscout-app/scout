@@ -63,7 +63,7 @@ describe("build-plugins multi-ADE generator", () => {
     expect(codexToml).not.toContain(",apps");
     const codexPlugin = JSON.parse(readFileSync(join(REPO_ROOT, "plugins/codex/.codex-plugin/plugin.json"), "utf8"));
     expect(codexPlugin).toMatchObject({ skills: "./skills/", mcpServers: "./.mcp.json" });
-    expect(codexPlugin.interface.defaultPrompt).toEqual(["Show my board", "Which tasks are free to pick up?", "Take the next free task"]);
+    expect(codexPlugin.interface.defaultPrompt).toEqual(shared.codex.defaultPrompt);
     expect(codexPlugin.interface).toMatchObject({ composerIcon: "./assets/logo.svg", logo: "./assets/logo.svg" });
     expect(existsSync(join(REPO_ROOT, "plugins/codex/assets/logo.svg"))).toBe(true);
     expect(existsSync(join(REPO_ROOT, "plugins/codex/skills/board/SKILL.md"))).toBe(true);
