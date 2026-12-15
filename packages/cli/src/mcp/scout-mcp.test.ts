@@ -53,8 +53,10 @@ const HOST_HARNESS_SIGNALS_CLEARED: NodeJS.ProcessEnv = Object.fromEntries([
 async function connectTestServer(
   dependencies: Parameters<typeof createScoutMcpServer>[0]["dependencies"],
   envOverrides: NodeJS.ProcessEnv = {},
+  remotePrincipal = false,
 ) {
   const server = createScoutMcpServer({
+    remotePrincipal,
     defaultCurrentDirectory: "/tmp/openscout-test",
     env: {
       ...process.env,
@@ -1072,6 +1074,20 @@ describe("createScoutMcpServer", () => {
     expect(text).toContain("archie: quiet · projects: /home/guest/renders/arsenal-x");
     expect(text).toContain("hutch: no answer (no answer in 3s) · next: `scout mesh doctor`");
     expect(result.structuredContent).toMatchObject({ machines: [{ host: "arts-mini" }, { host: "archie" }, { host: "hutch", reach: "no_answer" }] });
+  });
+
+  test("both discovery tools use the MCP broker rather than the process default", async () => {
+    const seen: Array<string | undefined> = [];
+    const { client } = await connectTestServer({
+      searchAgents: async input => { seen.push(input.brokerUrl); return []; },
+      resolveAgent: async input => {
+        seen.push(input.brokerUrl);
+        return { kind: "unresolved", candidate: null, candidates: [] };
+      },
+    });
+    await client.callTool({ name: "agents_search", arguments: {} });
+    await client.callTool({ name: "agents_resolve", arguments: { label: "target" } });
+    expect(seen).toEqual(["http://broker.test", "http://broker.test"]);
   });
 
   test("agents_search names the machine when the query is a machine, even with every card offline", async () => {
@@ -3716,6 +3732,13 @@ describe("MCP crew role resolution and whoami summary", () => {
         message: expect.stringContaining("scout crew set advisor <runtime>"),
       },
     });
+  });
+
+  test("bridge whoami returns identity alone in both representations", async () => {
+    const { client } = await connectTestServer({ resolveSenderId: async () => "bridge-agent" }, {}, true);
+    const result = await client.callTool({ name: "whoami", arguments: {} });
+    expect(result.structuredContent).toEqual({ defaultSenderId: "bridge-agent" });
+    expect(JSON.stringify(result.content)).not.toMatch(/openscout-test|broker.test|stateDir/);
   });
 
   test("whoami surfaces compact crew summary with available roles and active seat posture", async () => {

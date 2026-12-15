@@ -18,7 +18,7 @@ import { claimedSessionHarness, claimedSessionId, directoryAgentSenderId, isOper
 import { createHash, randomUUID } from "node:crypto";
 import { CHECKPOINT_SHOW_MEDIA_TYPE, parseRosterAddress, projectFlightBriefSummary, REPLY_POINTS_CAPABILITY, REPLY_POINT_LIMITS, REPLY_POINT_STANCES, resolveRuntimeProfileFromTo, validateTaskAsk, validateTaskReply, WORK_PLAN_MODES, type AgentRosterTag, type ScoutTaskReply, type WorkPlanSpec, type WorkRunSummary, type WorkStartResponse } from "@openscout/protocol";
 import { execSystemFile } from "@openscout/runtime/setup";
-import { formatScoutBrokerUnreachableMessage, isLoopbackProofOrigin, requestScoutBrokerJson, ScoutBrokerHttpError, type BrokerBriefPayload } from "@openscout/runtime/client";
+import { isLoopbackProofOrigin, requestScoutBrokerJson, ScoutBrokerHttpError, type BrokerBriefPayload } from "@openscout/runtime/client";
 import { resolveBrokerSocketPathForBaseUrl } from "@openscout/runtime/daemon";
 import { readTaskImage } from "../cli/task-image.ts";
 import { prepareDecision, readDecisionFile } from "../cli/decision-file.ts";
@@ -37,7 +37,7 @@ import {
   resolveDirectHarnessFallbackPlan,
   type DirectHarnessRunner,
 } from "../lib/core/broker/direct-fallback.ts";
-import { replyToScoutTask } from "../lib/core/broker/service.ts";
+import { requireScoutDirectory, replyToScoutTask } from "../lib/core/broker/service.ts";
 import { skillClient, skillAskReceipt } from "../lib/core/broker/skill-client.ts";
 import { registerFlightCancelTool } from "./flight-cancel.ts";
 import { registerVercelBoardDispatcherTool, registerVercelBoardPlanTool } from "./vercel-board-plan.ts";
@@ -649,6 +649,7 @@ type ScoutMcpDependencies = {
     signal?: AbortSignal;
   }) => Promise<ScoutMcpAgentCandidate[]>;
   resolveAgent: (input: {
+    brokerUrl?: string;
     label: string;
     currentDirectory: string;
   }) => Promise<ScoutMcpResolveResult>;
@@ -3244,7 +3245,7 @@ async function loadScoutAgentDirectoryWithRoster(
   const effectiveBrokerUrl = brokerUrl ?? resolveScoutBrokerUrl();
   const includeRoster = options.includeRoster !== false;
   const [broker, setup, rosterTags] = await Promise.all([
-    loadScoutBrokerContext(effectiveBrokerUrl, options.signal ? { signal: options.signal } : {}),
+    requireScoutDirectory(effectiveBrokerUrl, options.signal),
     loadResolvedRelayAgents({
       currentDirectory,
       ...(process.env.HOME?.trim() ? { userLevelHintsHome: process.env.HOME.trim() } : {}),
@@ -3255,9 +3256,6 @@ async function loadScoutAgentDirectoryWithRoster(
   ]);
   if (options.signal?.aborted) {
     throw options.signal.reason instanceof Error ? options.signal.reason : new Error("Aborted");
-  }
-  if (!broker) {
-    throw new Error(formatScoutBrokerUnreachableMessage(effectiveBrokerUrl));
   }
 
   const whoEntries = await listScoutAgents({
@@ -3626,8 +3624,7 @@ function defaultScoutMcpDependencies(
     readTailEvents: (input) => readScoutTailEvents(input),
     searchAgents: ({ query, currentDirectory, limit, brokerUrl, signal }) =>
       searchScoutAgentsForMcp({ query, currentDirectory, limit, brokerUrl, signal }),
-    resolveAgent: ({ label, currentDirectory }) =>
-      resolveScoutAgentForMcp({ label, currentDirectory }),
+    resolveAgent: resolveScoutAgentForMcp,
     createAgentCard: ({
       projectPath,
       agentName,
@@ -4100,6 +4097,7 @@ export function buildScoutMcpInstructions(
 }
 
 export function createScoutMcpServer(options: {
+  remotePrincipal?: boolean;
   defaultCurrentDirectory: string;
   env?: NodeJS.ProcessEnv;
   dependencies?: Partial<ScoutMcpDependencies>;
@@ -5385,6 +5383,10 @@ export function createScoutMcpServer(options: {
       resolvedCurrentDirectory,
       env,
     );
+    if (options.remotePrincipal) {
+      const structuredContent = { defaultSenderId };
+      return { content: createTextContent(structuredContent), structuredContent };
+    }
     const crewSummary = await (deps.loadCrewSummary ?? ((input) => loadCliCrewWhoAmISummary({
       currentDirectory: input.currentDirectory,
       env: input.env,
@@ -5420,7 +5422,7 @@ export function createScoutMcpServer(options: {
       description:
         "Inspect the default Scout sender identity and broker URL for a working directory. Use this when host or workspace context is unclear; direct ask calls can route without a whoami preflight.",
       inputSchema: whoamiInputSchema,
-      outputSchema: whoAmISchema,
+      outputSchema: options.remotePrincipal ? whoAmISchema.pick({ defaultSenderId: true }) : whoAmISchema,
       annotations: {
         readOnlyHint: true,
         idempotentHint: true,
@@ -6255,6 +6257,7 @@ export function createScoutMcpServer(options: {
     const trimmedQuery = query?.trim() ?? "";
     const [candidates, machine] = await Promise.all([
       deps.searchAgents({
+        brokerUrl: deps.resolveBrokerUrl(),
         query,
         currentDirectory: resolvedCurrentDirectory,
         limit,
@@ -6320,6 +6323,7 @@ export function createScoutMcpServer(options: {
         options.defaultCurrentDirectory,
       );
       const resolution = await deps.resolveAgent({
+        brokerUrl: deps.resolveBrokerUrl(),
         label,
         currentDirectory: resolvedCurrentDirectory,
       });
@@ -8714,7 +8718,7 @@ export function createScoutMcpServer(options: {
     );
     const addressService = createAddressQueryService(deps.addressServiceDeps);
 
-    if (queryGrantFilter("whoami")) {
+    if (!options.remotePrincipal && queryGrantFilter("whoami")) {
       ops.push({
         id: "whoami",
         section: "core",

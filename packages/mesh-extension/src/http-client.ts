@@ -1,6 +1,8 @@
 import { TaskClosedError, taskClosedRefusal } from '@openscout/protocol';
 
 const SAFE_RUNTIME_ERROR_CODES = new Set([
+  'record_too_large',
+  'invalid_cursor',
   'target_unroutable',
   'agent_not_found',
   'ambiguous_target',

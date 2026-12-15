@@ -1967,13 +1967,13 @@ export type ScoutBrokerContextResult =
 
 export async function loadScoutBrokerContextResult(
   baseUrl = resolveScoutBrokerUrl(),
-  options: { scope?: "agents" | "conversations" | "identity"; signal?: AbortSignal } = {},
+  options: { scope?: "directory" | "agents" | "conversations" | "identity"; signal?: AbortSignal } = {},
 ): Promise<ScoutBrokerContextResult> {
   try {
     const activeService = getActiveScoutBrokerService(baseUrl);
     if (activeService) {
       const node = await activeService.readNode();
-      const snapshot = await activeService.readSnapshot({ scope: options.scope });
+      const snapshot = await activeService.readSnapshot({ scope: options.scope === "directory" ? undefined : options.scope });
       if (node?.id) {
         return {
           ok: true,
@@ -5708,6 +5708,28 @@ export async function loadScoutRosterTags(
   return tags;
 }
 
+/** Directory reads must not depend on message hydration or flight backfills. */
+export async function requireScoutDirectory(baseUrl = resolveScoutBrokerUrl(), signal?: AbortSignal) {
+  const result = await loadScoutBrokerContextResult(baseUrl, { scope: "directory", signal });
+  if (!result.ok) {
+    signal?.throwIfAborted();
+    throw new Error(`Scout directory read failed (${result.reason}): ${result.detail}`);
+  }
+  return result.context;
+}
+
+// CLI who also shows historical senders, counts and task links. Give that
+// enrichment a short budget; MCP passes an already scoped directory instead.
+async function loadWhoContext(baseUrl?: string, signal?: AbortSignal) {
+  const budget = AbortSignal.timeout(1_000);
+  const history = await loadScoutBrokerContextResult(baseUrl, {
+    signal: signal ? AbortSignal.any([signal, budget]) : budget,
+  });
+  if (history.ok) return history.context;
+  signal?.throwIfAborted();
+  return requireScoutDirectory(baseUrl, signal);
+}
+
 export async function listScoutAgents(
   options: {
     currentDirectory?: string;
@@ -5722,10 +5744,7 @@ export async function listScoutAgents(
   if (options.signal?.aborted) {
     throw options.signal.reason instanceof Error ? options.signal.reason : new Error("Aborted");
   }
-  const broker = options.broker ?? await requireScoutBrokerContext(
-    options.brokerUrl,
-    options.signal ? { signal: options.signal } : {},
-  );
+  const broker = options.broker ?? await loadWhoContext(options.brokerUrl, options.signal);
   if (options.signal?.aborted) {
     throw options.signal.reason instanceof Error ? options.signal.reason : new Error("Aborted");
   }

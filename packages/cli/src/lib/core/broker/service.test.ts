@@ -327,10 +327,12 @@ describe("listScoutAgents", () => {
       },
       messages: { orphan: { id: "orphan", conversationId: "conv-orphan", actorId: "unlocated-agent", originNodeId: mini.id, class: "agent", body: "hi", visibility: "private", policy: "durable", createdAt: 1_800_000_000_000 } },
     };
+    let failHistory = false;
     globalThis.fetch = (async (input, init) => {
       const request = input instanceof Request ? input : new Request(input, init);
       const url = new URL(request.url);
       const path = url.pathname;
+      if (failHistory && path === "/v1/message") return jsonResponse({ error: "record_too_large" }, 422);
       if (path === "/health") return jsonResponse({ ok: true, nodeId: mini.id });
       if (path === "/v1/node") return jsonResponse(mini);
       if (path === "/v1/aliases") return jsonResponse({ bindings: [] });
@@ -351,6 +353,10 @@ describe("listScoutAgents", () => {
     const configured = all.find((entry) => entry.registrationKind === "configured");
     expect(configured).toMatchObject({ nodeId: mini.id, projectRoot: "/configured/project" });
     expect(all.find((entry) => entry.agentId === "unlocated-agent")).toMatchObject({ nodeId: null, nodeName: null, projectRoot: null });
+    failHistory = true;
+    const directory = await listScoutAgents({ currentDirectory: home });
+    expect(directory.some(entry => entry.agentId === "unlocated-agent")).toBe(false);
+    expect(directory.some(entry => entry.agentId === "remote-agent")).toBe(true);
     const local = await listScoutAgents({ currentDirectory: home, machine: "mini" });
     expect(local.map((entry) => entry.agentId).sort()).toEqual([configured!.agentId, "local-agent", "other-mini-agent"].sort());
     expect((await listScoutAgents({ currentDirectory: home, machine: mini.id })).map((entry) => entry.agentId).sort()).toEqual([configured!.agentId, "local-agent"].sort());

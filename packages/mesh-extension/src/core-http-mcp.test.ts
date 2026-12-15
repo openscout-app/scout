@@ -58,6 +58,7 @@ test('unknown custom tools fail at startup by name, not silently skipped',()=>{
 });
 test('principal and owner IDs cannot be supplied or changed by a tool caller',async()=>{
   const f=fixture();
+  expect(await f.adapter.call('whoami')).toEqual({ senderId: 'sender', defaultSenderId: 'sender' });
   await expect(f.adapter.call('whoami',{senderId:'victim'})).rejects.toThrow('pinned');
   await expect(f.adapter.call('sessions_attach',{nativeSessionId:'n',ownerId:'victim'})).rejects.toThrow('invalid arguments');
   await expect(f.adapter.call('feedback_send',{note:'n',principal:{...principal,agentId:'victim'}})).rejects.toThrow('invalid arguments');
@@ -703,6 +704,18 @@ test('messages_channel treats #general and general as the same conversation', as
   expect(f.calls[0]!.url.searchParams.get('conversationId')).toBe(f.calls[1]!.url.searchParams.get('conversationId'));
 });
 
+test('discovery follows the runtime nextCursor wire key for both tools', async () => {
+  const client = new RuntimeHttpClient({ brokerUrl: 'http://localhost:1234', fetch: (async (input: URL) => {
+    if (input.pathname !== '/v1/actor') return Response.json({ items: [] });
+    return Response.json(input.searchParams.get('before') === 'second'
+      ? { items: [{ kind: 'agent', id: 'target', displayName: 'Target' }] }
+      : { items: [], hasMore: true, nextCursor: 'second' });
+  }) as typeof fetch });
+  const adapter = new CoreHttpAdapter({ client, principal });
+  expect((await adapter.call('agents_search', { query: 'target' })).candidates[0].id).toBe('target');
+  expect((await adapter.call('agents_resolve', { label: 'target' })).kind).toBe('resolved');
+});
+
 test('agents_search strips prompt fields and surfaces endpoint reachability', async () => {
   const f = fixture();
   f.snap.agents.scoutbot = {
@@ -756,7 +769,7 @@ test('MCP server surfaces safe caller-facing diagnostics while keeping untyped 5
     const opaque500 = await client.callTool({ name: 'messages_inbox', arguments: {} });
     expect(opaque500.isError).toBe(true);
     expect(JSON.stringify(opaque500.content)).not.toContain('private-500-detail');
-    expect(JSON.stringify(opaque500.content)).toContain('check arguments, consent and runtime availability');
+    expect(JSON.stringify(opaque500.content)).toContain('runtime request refused (500)');
   } finally {
     await client.close();
     await server.close();

@@ -39,7 +39,7 @@ import {
 } from "@openscout/runtime/routing";
 import type { ScoutFlightRecord } from "./service.ts";
 
-export type SpineBrokerContextScope = "identity" | "agents" | "conversations";
+export type SpineBrokerContextScope = "directory" | "identity" | "agents" | "conversations";
 
 export const SPINE_RESYNC_BACKOFF_MS = [100, 200, 400, 1000] as const;
 export const DEFAULT_SPINE_PAGE_SIZE = 250;
@@ -593,7 +593,7 @@ export async function loadSpineScopedContext(
   const { head } = await client.head(options.signal ? { signal: options.signal } : undefined);
 
   const fetchNodes = scope !== "agents";
-  const fetchEndpoints = scope === "conversations" || scope === undefined;
+  const fetchEndpoints = scope === "directory" || scope === "conversations" || scope === undefined;
   const fetchConversations = scope === "conversations" || scope === undefined;
   const fetchMembers = scope === "conversations" || scope === undefined;
   const fetchFlights = scope === "conversations" || scope === undefined;

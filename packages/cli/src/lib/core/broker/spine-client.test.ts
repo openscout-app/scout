@@ -28,6 +28,7 @@ import {
 } from "./spine-client.ts";
 import {
   loadScoutBrokerContextResult,
+  requireScoutDirectory,
   readScoutBrokerHealth,
   readScoutBrokerSnapshotResult,
   ScoutFlightWaitError,
@@ -393,6 +394,12 @@ describe("Wave 3 CLI & MCP Spine primary", () => {
     expect(live.seenPaths.some((p) => p.includes("/v1/node"))).toBe(false);
     expect(live.seenPaths.some((p) => p.includes("/v1/conversation"))).toBe(false);
     expect(live.seenPaths.some((p) => p.includes("/v1/message"))).toBe(false);
+
+    live.seenPaths.length = 0;
+    const directory = await loadScoutBrokerContextResult(live.baseUrl, { scope: "directory" });
+    expect(directory.ok).toBe(true);
+    expect([...new Set(live.seenPaths.map(path => path.split("?")[0]))].sort())
+      .toEqual(["GET /v1/actor", "GET /v1/endpoint", "GET /v1/head", "GET /v1/nodes"]);
 
     // 3. HTTP: scope="conversations" -> retains conversations, bounded messages, invocations, flights, and referenced endpoints.
     live.seenPaths.length = 0;
@@ -1693,6 +1700,7 @@ describe("Wave 3 CLI & MCP Spine primary", () => {
     if (!ctxResult.ok) {
       expect(ctxResult.reason).toBe("snapshot_read_failed");
       expect(ctxResult.detail).toMatch(/missing or empty cursor/i);
+      await expect(requireScoutDirectory("http://127.0.0.1:49996")).rejects.toThrow(/snapshot_read_failed.*missing or empty cursor/i);
 
       const receipt = buildScoutAskReceipt({
         target: { target: { kind: "agent_label", label: "alpha" }, display: "alpha" },
