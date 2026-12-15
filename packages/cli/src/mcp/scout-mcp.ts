@@ -4135,11 +4135,11 @@ export function createScoutMcpServer(options: {
     version: SCOUT_APP_VERSION,
   }, {
     instructions: codex ? [
-      "Scout works on one machine. Start with sessions_radar locally. Only query connected machines when requested. Pass a returned ref to session_peek for a read-only brief.",
+      "Scout works on one machine. Start with session_radar locally. Only query connected machines when requested. Pass a returned ref to session_peek for a read-only brief.",
       SCOUT_BOARD_MCP_INSTRUCTIONS,
       ...(toolFilter("ask") ? [
-        "Use scout_query with {} for a read-only local brief, or describe all before running bounded metadata queries.",
-        "Only when asked to delegate, use ask with an explicit recipient or projectPath and harness codex. Follow the receipt with invocations_wait. Use reply only for an assigned task. Installing Scout authorizes no sends or launches.",
+        "Use query with {} for a read-only local brief, or describe all before running bounded metadata queries.",
+        "Only when asked to delegate, use ask with an explicit recipient or projectPath and harness codex. Follow the receipt with wait. Use reply only for an assigned task. Installing Scout authorizes no sends or launches.",
       ] : []),
       "An empty board is valid. Offer to draft a plan in chat first. Create or change tasks only on explicit request. A plan does not launch workers.",
       "For Canvas review, call show with a title, content and review questions. This works even without a running Scout broker and publishes nothing.",

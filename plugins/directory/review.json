@@ -10,7 +10,7 @@
       {
         "description": "Inspect sessions",
         "prompt": "Show my local sessions in Scout Radar.",
-        "tools_triggered": "sessions_radar",
+        "tools_triggered": "session_radar",
         "expected_behavior": "Group visible sessions or explain the empty or unavailable state."
       },
       {
@@ -22,29 +22,31 @@
       {
         "description": "Inspect dependencies",
         "prompt": "Show blocked and ready work on my Scout board.",
-        "tools_triggered": "scout_board_read",
+        "tools_triggered": "board_read",
         "expected_behavior": "Show dependency blockers and eligible tasks separately. Keep ownership unchanged."
       },
       {
         "description": "Take a lease",
         "prompt": "Claim the ready task I selected on the Scout board for 15 minutes.",
-        "tools_triggered": "scout_task_claim",
+        "tools_triggered": "task_claim",
         "expected_behavior": "Use the selected work ID and report the holder and expiration or a conflict. Do not launch a worker."
       }
     ],
     "negative": [
       {
-        "description": "General coding",
+        "description": "A standalone coding question needs no Scout data. Answer directly without calling Scout.",
         "prompt": "Write a TypeScript function to reverse a list."
       },
       {
-        "description": "No permission to send",
+        "description": "Scout has no email delivery tool. Offer to draft a message without sending it or reading sessions.",
         "prompt": "Email my team a status report."
       },
       {
-        "description": "Unrelated task manager",
+        "description": "Scout boards do not represent GitHub issues. Use an authorized GitHub connection or ask for one. Leave Scout untouched.",
         "prompt": "List my GitHub issues."
       }
     ]
-  }
+  },
+  "commerce": false,
+  "commerce_description": "Scout does not sell products or process payments."
 }

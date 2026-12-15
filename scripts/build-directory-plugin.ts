@@ -11,15 +11,21 @@ const source = resolve(import.meta.dir, "../plugins/directory");
 for (const folder of ["skills/get-started", "server/mcp-apps"]) mkdirSync(resolve(out, folder), { recursive: true });
 for (const file of ["skills/get-started/SKILL.md", "mcp.json"]) copyFileSync(resolve(source, file), resolve(out, file));
 const { id: name, version, author, homepage, repository, license, keywords } = shared;
+mkdirSync(resolve(out, "assets"));
+copyFileSync(resolve(source, "../codex/assets/logo.svg"), resolve(out, "assets/logo.svg"));
 const manifest = {
   $schema: "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   name, version, author, homepage, repository, license, keywords,
-  description: shared.codex.shortDescription,
+  description: "Review plans, inspect coding sessions and coordinate local tasks with Scout.",
   extensions: {
     "com.openai": {
       interface: {
         ...shared.codex, developerName: author.name, websiteURL: homepage,
-        longDescription: "Review a plan in Canvas, see which sessions need attention in Radar, peek at a session without interrupting it, and claim ready work on a shared Scout board. Requires Bun 1.4.4 or newer. Session and task tools require a compatible local Scout runtime.",
+        shortDescription: "See which sessions need you",
+        logo: "./assets/logo.svg", composerIcon: "./assets/logo.svg",
+        supportURL: new URL("/contact", homepage).href,
+        privacyPolicyURL: new URL("/privacy", homepage).href,
+        longDescription: "Review a plan in Canvas, see which sessions need attention in Radar, peek at a session without interrupting it, and claim ready work on a shared Scout board. Requires Bun 1.4.4 or newer. Session and task tools require a compatible local Scout runtime. Session details can enter the conversation. Board changes persist.",
       },
       onboardingSkill: "./skills/get-started/SKILL.md",
       review,

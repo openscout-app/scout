@@ -20,7 +20,14 @@ test("the directory package builds one local server with the three native views"
     expect(config.mcpServers.scout).toMatchObject({
       type: "stdio", command: "bun", args: ["--no-install", "${PLUGIN_ROOT}/server/index.js"],
     });
-    for (const file of ["plugin.json", "skills/get-started/SKILL.md", "server/index.js",
+    const plugin = JSON.parse(readFileSync(join(out, "plugin.json"), "utf8"));
+    const extension = plugin.extensions["com.openai"];
+    expect(extension.interface.logo).toBe("./assets/logo.svg");
+    expect(extension.interface.composerIcon).toBe(extension.interface.logo);
+    expect(extension.review.test_cases.positive.map((item: { tools_triggered: string }) => item.tools_triggered))
+      .toEqual(["show", "session_radar", "session_peek", "board_read", "task_claim"]);
+    expect(extension.review.test_cases.negative).toHaveLength(3);
+    for (const file of ["plugin.json", "assets/logo.svg", "skills/get-started/SKILL.md", "server/index.js",
       ...["board", "radar", "show-preview"].map(name => `server/mcp-apps/${name}.html`)]) {
       expect(existsSync(join(out, file)), file).toBe(true);
     }

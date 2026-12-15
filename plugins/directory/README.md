@@ -1,6 +1,6 @@
 # Scout in a local Codex thread
 
-**Review candidate.** The public 0.10.1 release predates these changes. Use the CLI and runtime built together from this branch. The OpenAI listing requires a separate review and a compatible released runtime.
+**Review candidate.** The released CLI may predate these changes. Use the CLI and runtime built together from this branch. The OpenAI listing requires a separate review and a compatible released runtime.
 
 ## Two installation paths
 
@@ -36,7 +36,7 @@ The ZIP has root `plugin.json`, a single local stdio entry in `mcp.json`, one on
 4. **Board.** Ask “Show blocked and ready work on my Scout board.” With no tasks, expect an offer to plan. First draft in chat. Then explicitly ask “Create two Scout tasks, write the migration and verify it. Verification depends on writing. Do not launch agents.” Expect one ready task and one blocked task. Open both filters and verify ownership stays unchanged.
 5. **Coordination.** Ask “Claim the writing task for 15 minutes.” Verify the holder and expiry. Use the returned generation to renew, record a progress checkpoint and release only when requested. A second claimant should see a conflict. A held task can also be blocked. Review, backlog, active flights and unmet prerequisites exclude work from Ready.
 
-Daily Codex adds four tools to the directory set. Ask for a local brief with `scout_query({})` or inspect read-only metadata with `scout_query({code:"return Object.keys(scout).sort()"})`. Missing sources should be labeled partial. For an explicitly authorized handoff, identify the project and target first. `ask` can start a worker or contact a connected host. Track the receipt with `invocations_wait`. Use `reply` in an assigned task. The directory submission makes no agent-launch or code-execution claim.
+Daily Codex adds four tools to the directory set. Ask for a local brief with `query({})` or inspect read-only metadata with `query({code:"return Object.keys(scout).sort()"})`. Missing sources should be labeled partial. For an explicitly authorized handoff, identify the project and target first. `ask` can start a worker or contact a connected host. Track the receipt with `wait`. Use `reply` in an assigned task. The directory submission makes no agent-launch or code-execution claim.
 
 ## Data and permissions for review
 

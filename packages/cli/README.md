@@ -202,7 +202,7 @@ blocked and ready tasks.” No second machine is needed. A new board can be empt
 Draft work in chat, then ask explicitly to create or claim a task.
 
 Ask for a read-only Scout brief before delegating. The daily profile includes
-`scout_query`, `ask`, `invocations_wait` and `reply`. Sending a request can
+`query`, `ask`, `wait` and `reply`. Sending a request can
 start a worker or reach another machine. Existing configurations stay in place.
 See the [directory review guide](../../plugins/directory/README.md) for the
 separate local review package.
