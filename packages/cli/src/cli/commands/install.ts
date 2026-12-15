@@ -1281,7 +1281,8 @@ async function installAppFromRelease(
     if (!options.force && installedBefore === target) {
       try {
         const verifiedVersion = verifyStagedOpenScoutApp(deps.appPath, deps, target);
-        await recordAppOwnership(deps, options, verifiedVersion);
+        // Nothing was written: an already-current copy may have been installed by
+        // hand, so this run claims no ownership and records no provenance for it.
         return {
           action: "install",
           status: "up-to-date",

@@ -36,7 +36,7 @@ import {
   readManagedInstallsAt,
   type ManagedInstallRecord,
 } from "@openscout/runtime/managed-installs";
-import { resolveSystemdUserUnitName, systemdUserUnitDirectory } from "../../../../runtime/src/systemd-user-service.ts";
+import { readSystemdUnitServiceDefinition, resolveSystemdUserUnitName, systemdUserUnitDirectory } from "../../../../runtime/src/systemd-user-service.ts";
 
 import { argvZeroIs, readProcessTable, type ProcessRecord } from "../../cli/app-lifecycle.ts";
 import { resolveCliVersionInfo } from "../../cli/version.ts";
@@ -375,27 +375,41 @@ function supportDirectoryOf(definition: HostServiceDefinitionFile): string | nul
   return value ? value : null;
 }
 
+type ServiceDefinitionRead = {
+  state: HostInstallState;
+  definition: HostServiceDefinition | null;
+  /** launchd was asked and could not answer, so whether the job runs is unknown. */
+  launchdUnknown: boolean;
+};
+
+/**
+ * A service definition on disk and launchd's view of it. A definition that is
+ * present but cannot be read is `unknown`, never `installed` with no program:
+ * only what was read is judged.
+ */
 function readServiceDefinition(
   deps: HostInventoryDeps,
   path: string,
   label: string,
-): { state: HostInstallState; definition: HostServiceDefinition | null } {
+): ServiceDefinitionRead {
   const present = deps.exists(path);
-  if (present === null) return { state: "unknown", definition: null };
-  if (!present) return { state: "missing", definition: null };
+  if (present === null) return { state: "unknown", definition: null, launchdUnknown: false };
+  if (!present) return { state: "missing", definition: null, launchdUnknown: false };
   const file = deps.readServiceDefinition(path);
-  const job = deps.platform === "darwin" ? deps.launchdJob(file?.label ?? label) : null;
+  if (!file) return { state: "unknown", definition: null, launchdUnknown: false };
+  const job = deps.platform === "darwin" ? deps.launchdJob(file.label ?? label) : null;
   return {
     state: "installed",
     definition: {
       path,
-      label: file?.label ?? null,
-      programArguments: file?.programArguments ?? [],
-      supportDirectory: file ? supportDirectoryOf(file) : null,
+      label: file.label,
+      programArguments: file.programArguments,
+      supportDirectory: supportDirectoryOf(file),
       loaded: job?.loaded ?? null,
       pid: job?.pid ?? null,
       state: job?.state ?? null,
     },
+    launchdUnknown: deps.platform === "darwin" && job === null,
   };
 }
 
@@ -437,9 +451,9 @@ async function inspectRuntime(
 ): Promise<HostFacet> {
   const result = facet("runtime", "Runtime service (scoutd and broker)");
   const definitionPath = deps.serviceDefinitionPath;
-  const { state, definition } = definitionPath
+  const { state, definition, launchdUnknown } = definitionPath
     ? readServiceDefinition(deps, definitionPath, deps.serviceLabel)
-    : { state: "not-applicable" as HostInstallState, definition: null };
+    : { state: "not-applicable" as HostInstallState, definition: null, launchdUnknown: false };
   result.service = definition;
   result.path = definitionPath;
 
@@ -462,7 +476,10 @@ async function inspectRuntime(
       : { pid: launchdPid, role: "scoutd", path: null, elapsedSeconds: null, fromInstalledCopy: null, superseded: false });
   }
 
-  result.run = health.reachable || launchdPid !== null ? "running" : state === "unknown" ? "unknown" : "stopped";
+  // Stopped only when both the broker and launchd were heard from.
+  result.run = health.reachable || launchdPid !== null ? "running"
+    : state === "unknown" || launchdUnknown ? "unknown"
+    : "stopped";
 
   // Findings.
   if (definition?.supportDirectory && resolve(definition.supportDirectory) !== resolve(deps.expectedSupportDirectory)) {
@@ -771,7 +788,7 @@ function inspectComputer(deps: HostInventoryDeps, desktop: DesktopObservation, p
   }
 
   const plistPath = join(deps.home, "Library", "LaunchAgents", `${SCOUT_COMPUTER_LAUNCHD_LABEL}.plist`);
-  const { state: plistState, definition } = readServiceDefinition(deps, plistPath, SCOUT_COMPUTER_LAUNCHD_LABEL);
+  const { state: plistState, definition, launchdUnknown } = readServiceDefinition(deps, plistPath, SCOUT_COMPUTER_LAUNCHD_LABEL);
   result.service = definition;
 
   const installedExecutables = helpers ? [helpers.computerExecutable, helpers.computerAgentExecutable] : null;
@@ -784,9 +801,10 @@ function inspectComputer(deps: HostInventoryDeps, desktop: DesktopObservation, p
     }
   }
 
-  // Socket-activated: a loaded job with no pid is idle and healthy.
-  if (processes === null && definition?.loaded == null) result.run = "unknown";
-  else if (result.processes.length) result.run = "running";
+  // Socket-activated: a loaded job with no pid is idle and healthy. Stopped
+  // only when the process table, the definition and launchd all answered.
+  if (result.processes.length) result.run = "running";
+  else if (processes === null || plistState === "unknown" || launchdUnknown) result.run = "unknown";
   else if (definition?.loaded) result.run = "idle";
   else result.run = "stopped";
 
@@ -808,7 +826,9 @@ function inspectComputer(deps: HostInventoryDeps, desktop: DesktopObservation, p
         message: `The ${SCOUT_COMPUTER_LAUNCHD_LABEL} launch agent runs ${program}, outside the installed ${helpers.computer}.`,
         actions: [{ kind: "rewrite-service-definition", target: plistPath, path: plistPath, label: SCOUT_COMPUTER_LAUNCHD_LABEL, command: "scout computer start" }],
       });
-    } else if (program && !helpers) {
+    } else if (program && !helpers && desktop.desktop.install === "missing") {
+      // Orphaned only when Scout Desktop is confirmed absent; an unreadable
+      // bundle leaves the helper unknown, and nothing is recommended for it.
       addFinding(result, {
         code: "computer.plist-orphaned",
         verdict: "attention",
@@ -1107,23 +1127,14 @@ function readPlistJson(path: string): Record<string, unknown> | null {
 
 const str = (value: unknown): string | null => typeof value === "string" && value.trim() ? value.trim() : null;
 
-/** `systemd` unit text: Environment= pairs and ExecStart=. */
-export function parseSystemdUnit(text: string): HostServiceDefinitionFile {
-  const environment: Record<string, string> = {};
-  let programArguments: string[] = [];
-  for (const raw of text.split("\n")) {
-    const line = raw.trim();
-    if (line.startsWith("Environment=")) {
-      for (const match of line.slice("Environment=".length).matchAll(/"([^"=]+)=([^"]*)"|([^\s"=]+)=(\S*)/g)) {
-        const key = match[1] ?? match[3];
-        const value = match[2] ?? match[4] ?? "";
-        if (key) environment[key] = value;
-      }
-    } else if (line.startsWith("ExecStart=")) {
-      programArguments = line.slice("ExecStart=".length).trim().split(/\s+/).filter(Boolean);
-    }
-  }
-  return { label: null, programArguments, environment };
+/**
+ * `systemd` unit text: Environment= pairs and ExecStart=, quoting undone and
+ * `%h` resolved against `home` as systemd would. Null when the unit cannot be
+ * read that way, so its program is unknown rather than missing.
+ */
+export function parseSystemdUnit(text: string, home: string): HostServiceDefinitionFile | null {
+  const unit = readSystemdUnitServiceDefinition(text, home);
+  return unit ? { label: null, programArguments: unit.execStart, environment: unit.environment } : null;
 }
 
 /** `launchctl print` output: whether the job is loaded, its pid and state. */
@@ -1217,7 +1228,7 @@ export function createHostInventoryDeps(input: { env?: NodeJS.ProcessEnv; home?:
     readServiceDefinition: (path) => {
       if (!path.endsWith(".plist")) {
         try {
-          return parseSystemdUnit(readFileSync(path, "utf8"));
+          return parseSystemdUnit(readFileSync(path, "utf8"), home);
         } catch {
           return null;
         }

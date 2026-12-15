@@ -341,7 +341,7 @@ describe("host inventory", () => {
       platform: "linux",
       paths: { [unit]: true, "/usr/bin/scoutd": true },
       bundles: {},
-      definitions: { [unit]: parseSystemdUnit(`[Service]\nExecStart=/usr/bin/scoutd supervise\nEnvironment="OPENSCOUT_SUPPORT_DIRECTORY=${SUPPORT}"\n`) },
+      definitions: { [unit]: parseSystemdUnit(`[Service]\nExecStart=/usr/bin/scoutd supervise\nEnvironment="OPENSCOUT_SUPPORT_DIRECTORY=${SUPPORT}"\n`, HOME) },
       jobs: {},
       processes: [proc(10, "scout-web")],
       health: health({ services: {} }),
@@ -355,6 +355,70 @@ describe("host inventory", () => {
     expect(inventory.facets.web).toMatchObject({ run: "running", details: { observedBy: "process-table" } });
     expect(inventory.verdict).toBe("ok");
     expect(inventory.complete).toBe(true);
+  });
+
+  test("a healthy Linux unit rendered with %h and quoted arguments reports no missing program", async () => {
+    const unit = `${HOME}/.config/systemd/user/openscout.service`;
+    const scoutd = `${HOME}/.bun/install/global/node_modules/@openscout/scout/bin/scoutd`;
+    const world: World = {
+      platform: "linux",
+      paths: { [unit]: true, [scoutd]: true },
+      bundles: {},
+      definitions: {
+        [unit]: parseSystemdUnit(`[Service]\nEnvironment="OPENSCOUT_SUPPORT_DIRECTORY=%h/.openscout/state"\nExecStart="%h/.bun/install/global/node_modules/@openscout/scout/bin/scoutd" supervise\n`, HOME),
+      },
+      jobs: {},
+      processes: [proc(10, "scout-web")],
+      health: health({ services: {} }),
+    };
+    const inventory = await inventoryOf(world);
+    expect(codes(inventory)).toEqual([]);
+    expect(inventory.facets.runtime.service).toMatchObject({ programArguments: [scoutd, "supervise"], supportDirectory: SUPPORT });
+    expect(inventory.verdict).toBe("ok");
+    expect(doctorHostCheck(inventory).state).toBe("working");
+  });
+
+  test("an unreadable service definition is unknown, never installed with no program", async () => {
+    const world = healthyWorld();
+    world.definitions[RUNTIME_PLIST] = null;
+    world.definitions[COMPUTER_PLIST] = null;
+    world.health = health({ reachable: false, ok: null, version: null, mode: null, services: {}, error: "down" });
+    const inventory = await inventoryOf(world);
+    expect(inventory.facets.runtime).toMatchObject({ install: "unknown", run: "unknown", service: null });
+    expect(inventory.facets.computer.run).toBe("unknown");
+    expect(inventory.complete).toBe(false);
+    expect(inventory.unknown).toEqual(expect.arrayContaining(["runtime", "computer"]));
+    expect(doctorHostCheck(inventory).state).toBe("inconclusive");
+  });
+
+  test("a failed launchd probe leaves run state unknown, not stopped", async () => {
+    const world = healthyWorld();
+    world.jobs["app.openscout"] = null;
+    world.jobs["app.openscout.scout.computer"] = null;
+    world.health = health({ reachable: false, ok: null, version: null, mode: null, services: {}, error: "down" });
+    world.processes = world.processes!.filter((record) => record.pid !== 100);
+    const inventory = await inventoryOf(world);
+    expect(inventory.facets.runtime).toMatchObject({ install: "installed", run: "unknown" });
+    expect(inventory.facets.computer).toMatchObject({ install: "installed", run: "unknown" });
+    expect(inventory.complete).toBe(false);
+    expect(doctorHostCheck(inventory).state).toBe("inconclusive");
+  });
+
+  test("an unreadable Scout Desktop bundle leaves Scout Computer unknown, never orphaned", async () => {
+    const world = healthyWorld();
+    world.bundles[APP] = null;
+    const inventory = await inventoryOf(world);
+    expect(inventory.facets.desktop.install).toBe("unknown");
+    expect(inventory.facets.computer.install).toBe("unknown");
+    expect(codes(inventory)).not.toContain("computer.plist-orphaned");
+    expect(inventory.actions.some((action) => action.kind === "unload-launch-agent")).toBe(false);
+    expect(inventory.complete).toBe(false);
+    expect(doctorHostCheck(inventory).state).toBe("inconclusive");
+
+    // Confirmed absent: orphaned.
+    const absent = healthyWorld();
+    absent.paths[APP] = false;
+    expect(codes(await inventoryOf(absent))).toContain("computer.plist-orphaned");
   });
 
   test("ledger app and launch-agent rows attach to their parts; a missing target is missing", async () => {
@@ -403,9 +467,31 @@ describe("host inventory helpers", () => {
   test("launchctl print and systemd units are parsed", () => {
     expect(parseLaunchctlPrint("gui/501/x = {\n\tstate = running\n\tpid = 72969\n}")).toEqual({ loaded: true, pid: 72969, state: "running" });
     expect(parseLaunchctlPrint("gui/501/x = {\n\tstate = waiting\n}")).toEqual({ loaded: true, pid: null, state: "waiting" });
-    expect(parseSystemdUnit("ExecStart=/usr/bin/scoutd supervise\nEnvironment=OPENSCOUT_STATE_DIR=/srv/scout A=b\n")).toEqual({
+    expect(parseSystemdUnit("ExecStart=/usr/bin/scoutd supervise\nEnvironment=OPENSCOUT_STATE_DIR=/srv/scout A=b\n", HOME)).toEqual({
       label: null, programArguments: ["/usr/bin/scoutd", "supervise"], environment: { OPENSCOUT_STATE_DIR: "/srv/scout", A: "b" },
     });
+  });
+
+  test("systemd ExecStart: quoted arguments stay whole and %h resolves against home", () => {
+    const unit = [
+      "[Service]",
+      'Environment="PATH=%h/.bun/bin:/usr/bin" "OPENSCOUT_SUPPORT_DIRECTORY=%h/Scout Data/state"',
+      'ExecStart="%h/.bun/install/global/node_modules/@openscout/scout/bin/scoutd" supervise "--note=50%% \\"done\\"" $$HOME',
+    ].join("\n");
+    expect(parseSystemdUnit(unit, HOME)).toEqual({
+      label: null,
+      programArguments: [`${HOME}/.bun/install/global/node_modules/@openscout/scout/bin/scoutd`, "supervise", '--note=50% "done"', "$HOME"],
+      environment: { PATH: `${HOME}/.bun/bin:/usr/bin`, OPENSCOUT_SUPPORT_DIRECTORY: `${HOME}/Scout Data/state` },
+    });
+    // A path with a space under home, quoted by the renderer.
+    expect(parseSystemdUnit('ExecStart="%h/My Tools/scoutd" supervise', HOME)!.programArguments)
+      .toEqual([`${HOME}/My Tools/scoutd`, "supervise"]);
+    // An executable prefix is not part of the path.
+    expect(parseSystemdUnit("ExecStart=-/usr/bin/scoutd supervise", HOME)!.programArguments[0]).toBe("/usr/bin/scoutd");
+    // A specifier or variable only systemd can resolve, or an unbalanced quote: unreadable, not a program to look for.
+    expect(parseSystemdUnit("ExecStart=%t/scoutd supervise", HOME)).toBeNull();
+    expect(parseSystemdUnit("ExecStart=$SCOUTD supervise", HOME)).toBeNull();
+    expect(parseSystemdUnit('ExecStart="/usr/bin/scoutd supervise', HOME)).toBeNull();
   });
 
   test("verdicts rank attention over stale processes over retired remnants over drift", () => {

@@ -824,6 +824,26 @@ describe("runInstallCommand", () => {
       target: "0.2.70",
     });
     expect(world.calls.some((call) => call.command === "hdiutil")).toBe(false);
+    // An already-current copy may have been installed by hand: no ownership claimed.
+    expect(world.recorded).toEqual([]);
+  });
+
+  test("an up-to-date --candidate run claims no ownership and records no provenance", async () => {
+    const world = createWorld({ installed: true });
+    writeFileSync(join(world.appPath, "Contents", "Info.plist"), "new");
+    const dmg = join(world.root, "candidate.dmg");
+    const receipt = join(world.root, "receipt.json");
+    writeFileSync(dmg, world.body);
+    writeFileSync(receipt, JSON.stringify({
+      schema: "openscout-native-candidate-v1", version: "0.2.70",
+      source: { repository: "arach/openscout", commit: "a".repeat(40) },
+      verification: { release: true, team: OPENSCOUT_SIGNING_TEAM_ID },
+      artifact: { size: world.body.length, sha256: sha256(world.body).slice(7) },
+    }));
+    const { context, stdout } = captureContext();
+    await runInstallCommand(context, ["legacy", "--candidate", receipt, "--dmg", dmg], createHarness(world));
+    expect(parseJsonOutput(stdout).status).toBe("up-to-date");
+    expect(world.recorded).toEqual([]);
   });
 
   test("repairs rather than skipping an invalid current-version bundle", async () => {

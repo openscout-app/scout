@@ -116,6 +116,34 @@ describe("managed-installs app and launch-agent rows", () => {
     expect(row).toBeNull();
   });
 
+  test("recording skips the write when the existing ledger cannot be read or parsed, and creates one only when absent", async () => {
+    const row = () => managedAppInstall({
+      name: "scout-desktop", title: "Scout Desktop", path: "/Applications/Scout Desktop.app",
+      bundleId: "app.openscout.desktop", source: "release",
+    });
+    mkdirSync(join(root, "support"), { recursive: true });
+    for (const text of ["{ not json", "[]", "\"text\"", "{\"version\":1}"]) {
+      writeFileSync(ledgerPath, text);
+      expect(await recordManagedInstall(row(), 1, ledgerPath)).toBeNull();
+      expect(readFileSync(ledgerPath, "utf8")).toBe(text);
+    }
+    // Unreadable: a directory where the ledger should be.
+    const unreadable = join(root, "support", "dir-ledger.json");
+    mkdirSync(unreadable);
+    expect(await recordManagedInstall(row(), 1, unreadable)).toBeNull();
+
+    // A ledger with rows keeps them when a new row is recorded.
+    const prior = { version: 1, updatedAt: 1, installs: [{ id: "skill-x", kind: "skill", owner: "openscout", name: "x", title: "X", status: "active" }] };
+    writeFileSync(ledgerPath, JSON.stringify(prior));
+    expect(await recordManagedInstall(row(), 2, ledgerPath)).not.toBeNull();
+    expect((await readManagedInstallsAt(ledgerPath))!.map((entry) => entry.kind).sort()).toEqual(["app", "skill"]);
+
+    // Absent: created.
+    const fresh = join(root, "support", "fresh.json");
+    expect(await recordManagedInstall(row(), 3, fresh)).not.toBeNull();
+    expect((await readManagedInstallsAt(fresh))!.map((entry) => entry.kind)).toEqual(["app"]);
+  });
+
   test("source is read from the install path", () => {
     expect(managedInstallSourceForPath("/Users/a/.bun/install/global/node_modules/@openscout/scout/bin/scout.mjs")).toBe("bun");
     expect(managedInstallSourceForPath("/usr/local/lib/node_modules/@openscout/scout/bin/scout.mjs")).toBe("npm");

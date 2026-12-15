@@ -132,6 +132,26 @@ async function readManagedInstallsFile(path = resolveOpenScoutSupportPaths().man
   }
 }
 
+/**
+ * The ledger for a write that must not lose rows: a missing ledger starts
+ * empty, but one that cannot be read or does not parse as a ledger throws
+ * rather than being replaced.
+ */
+async function readManagedInstallsFileStrict(path = resolveOpenScoutSupportPaths().managedInstallsPath): Promise<ManagedInstallsFile> {
+  let text: string;
+  try {
+    text = await readFile(path, "utf8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException | undefined)?.code === "ENOENT") return emptyManagedInstallsFile();
+    throw error;
+  }
+  const value = JSON.parse(text) as unknown;
+  if (!value || typeof value !== "object" || Array.isArray(value) || !Array.isArray((value as { installs?: unknown }).installs)) {
+    throw new Error(`${path} is not a managed-installs ledger`);
+  }
+  return normalizeManagedInstallsFile(value);
+}
+
 async function writeManagedInstallsFile(file: ManagedInstallsFile, path = resolveOpenScoutSupportPaths().managedInstallsPath): Promise<void> {
   assertTestIsolatedUserData("write the managed-installs registry", "OPENSCOUT_SUPPORT_DIRECTORY");
   await mkdir(dirname(path), { recursive: true });
@@ -237,7 +257,15 @@ export async function upsertManagedInstall(
   now = Date.now(),
   path?: string,
 ): Promise<ManagedInstallRecord> {
-  const file = await readManagedInstallsFile(path);
+  return upsertInto(await readManagedInstallsFile(path), input, now, path);
+}
+
+async function upsertInto(
+  file: ManagedInstallsFile,
+  input: ManagedInstallInput,
+  now: number,
+  path?: string,
+): Promise<ManagedInstallRecord> {
   const id = input.id ?? stableInstallId(input);
   const existing = file.installs.find((entry) => entry.id === id);
   const next: ManagedInstallRecord = {
@@ -278,7 +306,9 @@ export async function removeManagedInstall(id: string, now = Date.now()): Promis
 
 /**
  * Record an ownership row without letting the ledger fail the install that
- * wrote the part. Returns null when the row could not be written.
+ * wrote the part. Returns null when the row could not be written. A ledger
+ * that exists but cannot be read or parsed is left as it is: the row is
+ * skipped rather than written over the rows already there.
  */
 export async function recordManagedInstall(
   input: ManagedInstallInput,
@@ -286,7 +316,7 @@ export async function recordManagedInstall(
   path?: string,
 ): Promise<ManagedInstallRecord | null> {
   try {
-    return await upsertManagedInstall(input, now, path);
+    return await upsertInto(await readManagedInstallsFileStrict(path), input, now, path);
   } catch {
     return null;
   }
