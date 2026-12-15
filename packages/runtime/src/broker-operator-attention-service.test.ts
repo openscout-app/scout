@@ -55,6 +55,7 @@ function issue(input: Partial<OperatorDeliveryIssueInput> = {}): OperatorDeliver
 }
 
 function createHarness(input: {
+  permissionAlertState?: (id: string) => import("./permission-alerts.js").PermissionAlertState;
   broadcastResult?: MobilePushBroadcastResult;
   conversation?: ConversationDefinition;
   originConversation?: ConversationDefinition;
@@ -68,6 +69,7 @@ function createHarness(input: {
   const alerts: MobilePushAlert[] = [];
   const warnings: string[] = [];
   const service = new BrokerOperatorAttentionService({
+    ...(input.permissionAlertState ? { permissionAlertState: input.permissionAlertState } : {}),
     nodeId: "node-1",
     systemActorId: "scout.system",
     operatorActorId: "operator",
@@ -110,6 +112,23 @@ function createHarness(input: {
 }
 
 describe("BrokerOperatorAttentionService", () => {
+  test("desktop review only defers its permission alert and leaves resolution sync intact", () => {
+    const { service, alerts } = createHarness({ permissionAlertState: () => ({ version: "v" }) });
+    const request = { requestId: "q1", agentId: "a", requesterNodeId: "n", text: "Open test fixture" };
+    service.reportPermissionDesktop({ active: true });
+    service.queuePermissionRequest(request);
+    service.queuePermissionRequest(request);
+    service.queuePermissionRequest({ ...request, requestId: "q2" });
+    service.queuePermissionRequest({ ...request, requestId: "q3" });
+    expect(alerts).toHaveLength(0);
+    service.reportPermissionDesktop({ active: true, seen: { requestId: "q1", version: "v" } });
+    service.queuePermissionResolvedNotice({ requestId: "q2" });
+    service.reportPermissionDesktop({ active: false });
+    expect(alerts.map(alert => [alert.payload?.kind, alert.payload?.requestId])).toEqual([
+      ["permission_resolved", "q2"], ["permission_request", "q3"],
+    ]);
+  });
+
   test("records a system message and mobile alert for delivery issues", async () => {
     const harness = createHarness();
 

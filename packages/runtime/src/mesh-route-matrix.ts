@@ -426,6 +426,7 @@ const MESH_ROUTE_MATRIX: Record<string, MeshRouteTier> = {
   "POST /v1/permissions/classifier": "local",
   "POST /v1/permissions/classifier/test": "local",
   "POST /v1/permissions/decide": "local",
+  "POST /v1/permissions/desktop": "local",
   "POST /v1/permissions/hold": "local",
   "POST /v1/permissions/native": "local",
   "POST /v1/permissions/native/output": "local",

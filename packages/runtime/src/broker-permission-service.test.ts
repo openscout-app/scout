@@ -750,7 +750,9 @@ describe("the decision record", () => {
       prompt: prompt(answers),
     });
     const version = (h.records.get(id)!.metadata!.permissionRequest as { version: string }).version;
+    expect(h.service.alertState(id)).toBe("urgent");
     const held = await h.service.hold(id, version);
+    expect(h.service.alertState(id)).toBe("held");
     expect(held.held).toBe(true);
     const afterHold = h.records.get(id)!.metadata!.permissionRequest as Record<string, unknown>;
     expect(afterHold.autoApplyAt).toBeUndefined();
@@ -759,6 +761,7 @@ describe("the decision record", () => {
     expect(answers).toEqual([]);
     expect(h.records.get(id)?.state).toBe("open");
     await h.service.decide(id, version, "deny");
+    expect(h.service.alertState(id)).toBe("closed");
     expect(answers).toEqual(["deny"]);
   });
 

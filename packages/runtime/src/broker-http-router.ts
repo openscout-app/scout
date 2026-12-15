@@ -56,6 +56,7 @@ import type { MeshDiagnostics } from "./mesh-diagnostics.js";
 import { TaskClosedError, isTaskReadyDecision, completionReply, type SessionNameListResult, type SessionNameSetRequest } from "@openscout/protocol";
 import { SessionNameTargetError, type SessionNameService } from "./session-names.js";
 import { PermissionDeliveryUnconfirmedError, PermissionRequestEndedError, permissionAnswerVia, type BrokerPermissionService } from "./broker-permission-service.js";
+import { parsePermissionDesktopReport, type PermissionDesktopReport } from "./permission-alerts.js";
 import { DecisionAnswerError, type BrokerDecisionCardService } from "./broker-decision-cards.js";
 import { NativePermissionAskError, type NativePermissionAsk, type NativePermissionRequests } from "./native-permission.js";
 import { HarnessHooksError, type HarnessHooks } from "./harness-hooks.js";
@@ -414,6 +415,7 @@ export type BrokerHttpRouterDeps = {
   /** Cross-machine approvals: share this machine's with chosen peers, watch theirs. */
   meshApprovals?: MeshApprovalsHttpDeps;
   permissionService?: BrokerPermissionService;
+  reportPermissionDesktop?: (report: PermissionDesktopReport) => void;
   /** Where the permission rules and their record live; defaults to the operator's own files. */
   permissionFiles?: { policyPath: string; auditPath: string; credentialsPath?: string };
   permissionClassifier?: PermissionClassifier;
@@ -1689,6 +1691,21 @@ export function createBrokerHttpRouter(
       json(response, 405, { error: "method_not_allowed" });
     } catch (error) {
       json(response, error instanceof PermissionRuleError ? 400 : 500, { error: error instanceof Error ? error.message : String(error) });
+    }
+    return;
+  }
+  if (method === "POST" && url.pathname === "/v1/permissions/desktop") {
+    if (request.transportContext?.transport === "remote") { json(response, 403, { error: "forbidden" }); return; }
+    if (!brokerAttributionRequiresOperator(request.transportContext)) { json(response, 403, { error: "operator_attribution_required" }); return; }
+    if (!deps.reportPermissionDesktop) { json(response, 503, { error: "unavailable" }); return; }
+    try {
+      const report = parsePermissionDesktopReport(await readRequestBody(request, { maxBytes: 2048 }));
+      if (!report) { json(response, 400, { error: "invalid_desktop_report" }); return; }
+      deps.reportPermissionDesktop(report);
+      json(response, 200, { ok: true });
+    } catch (error) {
+      if (senderUnverified(response, error)) return;
+      json(response, 400, { error: "invalid_desktop_report" });
     }
     return;
   }
