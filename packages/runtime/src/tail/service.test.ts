@@ -646,6 +646,91 @@ describe("internal tail subscribers", () => {
     }
   });
 
+  test("failing cold store watchers rotate fairly without starving healthy watchers", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "openscout-tail-cold-fairness-"));
+    testDirectories.add(directory);
+    const storePath = join(directory, "shared.db");
+    const healthyPath = join(directory, "healthy.jsonl");
+    await writeFile(storePath, "", "utf8");
+    const healthyEvent = event({
+      id: "healthy-cold-event",
+      source: "test",
+      sessionId: "healthy-cold",
+      summary: "healthy cold turn",
+    });
+    await writeFile(healthyPath, "", "utf8");
+
+    let storeUnavailable = true;
+    const storeSource: TranscriptSource = {
+      name: "store-test",
+      discoverProcesses: () => [],
+      discoverTranscripts: () => [],
+      parseLine: () => null,
+      readStoreState: () => (storeUnavailable ? null : { size: 1, mtimeMs: 10 }),
+      parseFile: (_text, ctx) => (storeUnavailable
+        ? null
+        : [event({
+            id: `recovered-${ctx.transcript.sessionId}`,
+            source: "store-test",
+            sessionId: ctx.transcript.sessionId ?? "unknown",
+            summary: `recovered ${ctx.transcript.sessionId}`,
+          })]),
+    };
+
+    const internalEvents: TailEvent[] = [];
+    const removeInternal = __testing.addInternalSubscriberWithoutLoop((entry) => internalEvents.push(entry));
+    const now = __testing.cadence.hotWindowMs + 50_000;
+    const failingKeys: string[] = [];
+
+    try {
+      for (let index = 0; index < __testing.cadence.idleBatchSize; index++) {
+        const key = await __testing.installWatcher({
+          source: storeSource,
+          process: { ...testProcess, source: "store-test" },
+          transcript: testTranscript(storePath, `failing-${index}`, {
+            source: "store-test",
+            mtimeMs: 1,
+          }),
+        });
+        __testing.setWatcherCadence(key, { lastObservedChangeAt: 1, lastPumpAt: now });
+        failingKeys.push(key);
+      }
+
+      const healthyKey = await __testing.installWatcher({
+        source: testSource(),
+        process: testProcess,
+        transcript: testTranscript(healthyPath, "healthy-cold", { mtimeMs: 1 }),
+      });
+      await appendFile(healthyPath, `${JSON.stringify(healthyEvent)}\n`, "utf8");
+      __testing.setWatcherCadence(healthyKey, { lastObservedChangeAt: 1, lastPumpAt: now });
+
+      // Tick 1 hits the 32 unavailable watchers; their lastPumpAt stays at `now`,
+      // while lastAttemptAt rotates them behind the untouched healthy watcher.
+      const tick1 = now + __testing.cadence.idleIntervalMs;
+      await __testing.pumpWatchersForCurrentDemand(tick1);
+      expect(__testing.watcherLastPumpAt(failingKeys[0]!)).toBe(now);
+
+      // Tick 2 must select and pump the healthy watcher instead of starving it.
+      const tick2 = tick1 + __testing.cadence.idleIntervalMs;
+      await __testing.pumpWatchersForCurrentDemand(tick2);
+      expect(__testing.watcherLastPumpAt(healthyKey)).toBe(tick2);
+      expect(internalEvents.some((entry) => entry.id === "healthy-cold-event")).toBe(true);
+
+      // Once the store recovers, all 32 previously failing watchers retry and materialize.
+      storeUnavailable = false;
+      const tick3 = tick2 + __testing.cadence.idleIntervalMs;
+      await __testing.pumpWatchersForCurrentDemand(tick3);
+      const tick4 = tick3 + __testing.cadence.idleIntervalMs;
+      await __testing.pumpWatchersForCurrentDemand(tick4);
+      const recoveredIds = new Set(
+        internalEvents.filter((entry) => entry.source === "store-test").map((entry) => entry.sessionId),
+      );
+      expect(recoveredIds.size).toBe(__testing.cadence.idleBatchSize);
+    } finally {
+      removeInternal();
+    }
+  });
+
   test("reads the recent ring without pumping transcript watchers", async () => {
     const directory = await mkdtemp(join(tmpdir(), "openscout-tail-snapshot-read-"));
     testDirectories.add(directory);
@@ -931,6 +1016,44 @@ describe("tail transcript replay memo", () => {
       return [event({ id: "reloaded" })];
     });
     expect(loads).toBe(258);
+  });
+
+  test("does not cache an unavailable (null) replay load against the current fingerprint", async () => {
+    const path = await transcriptFile();
+    const dep = { size: 3, mtimeMs: Date.now() - 20_000 };
+    let loads = 0;
+
+    // Cold unavailable read returns [] without populating the memo.
+    const unavailable = await __testing.memoizedTranscriptReplay(path, "store:unavailable", async () => {
+      loads++;
+      return null;
+    }, dep);
+    expect(unavailable).toEqual([]);
+    expect(__testing.transcriptReplayMemoSize()).toBe(0);
+
+    // Same fingerprint retries and populates the memo once available.
+    const recovered = await __testing.memoizedTranscriptReplay(path, "store:unavailable", async () => {
+      loads++;
+      return [event({ id: "recovered" })];
+    }, dep);
+    expect(recovered.map((item) => item.id)).toEqual(["recovered"]);
+    expect(__testing.transcriptReplayMemoSize()).toBe(1);
+    expect(loads).toBe(2);
+
+    // A later fingerprint whose read is unavailable preserves prior cached events without caching [].
+    const nextDep = { size: 4, mtimeMs: Date.now() - 10_000 };
+    const staleFallback = await __testing.memoizedTranscriptReplay(path, "store:unavailable", async () => {
+      loads++;
+      return null;
+    }, nextDep);
+    expect(staleFallback.map((item) => item.id)).toEqual(["recovered"]);
+
+    const updated = await __testing.memoizedTranscriptReplay(path, "store:unavailable", async () => {
+      loads++;
+      return [event({ id: "updated" })];
+    }, nextDep);
+    expect(updated.map((item) => item.id)).toEqual(["updated"]);
+    expect(loads).toBe(4);
   });
 });
 

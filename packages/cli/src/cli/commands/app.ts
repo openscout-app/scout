@@ -35,7 +35,9 @@ import {
   layerProcesses,
   ownedSweepSurvivorPids,
   planStop,
+  readBundleIdentifier,
   readProcessTable,
+  REPORTED_LAYERS,
   resolveAppBundlePaths,
   resolveLaunchdLabel,
   startLaunchdJob,
@@ -56,8 +58,13 @@ import { defaultScoutContextDirectory } from "../context.ts";
 import { ScoutCliError } from "../errors.ts";
 import { SCOUT_APP_VERSION } from "../../lib/shared/product.ts";
 import {
-  SCOUT_DESKTOP_APP_NAME,
+  classifyScoutBundleId,
+  RETIRED_SCOUT_SWIFT_APP_BUNDLE_ID,
+  RETIRED_SCOUT_SWIFT_APP_NAME,
+  SCOUT_DESKTOP_APP_NAMES,
   SCOUT_DESKTOP_BUNDLE_ID,
+} from "../../lib/host/app-identity.ts";
+import {
   runAppInstallCommand,
   runAppUpdateCommand,
   renderInstallCommandHelp,
@@ -67,10 +74,14 @@ import {
 export type ScoutAppAction = "open" | "status" | "stop" | "start" | "restart";
 
 const HELP_FLAGS = new Set(["help", "--help", "-h"]);
-const INSTALLED_APP_BUNDLE_ID = "app.openscout.scout";
-const INSTALLED_APP_BUNDLE_NAME = "Scout.app";
-/** Shipped as this through 0.2.105; still on every machine that installed one. */
-const LEGACY_INSTALLED_APP_BUNDLE_NAMES = ["OpenScout.app"] as const;
+/**
+ * Bundle names an installed Scout app may have. Scout Desktop
+ * (`app.openscout.desktop`) is Scout.app, or Scout Desktop.app from before its
+ * rename; the retired Swift app (`app.openscout.scout`) was Scout.app, or
+ * OpenScout.app through 0.2.105. The name finds a candidate; the bundle id
+ * decides what it is.
+ */
+const INSTALLED_APP_BUNDLE_NAMES: readonly string[] = [...SCOUT_DESKTOP_APP_NAMES, RETIRED_SCOUT_SWIFT_APP_NAME];
 const READY_TIMEOUT_MS = 30_000;
 // `scoutd start` historically waited this long for broker health before the
 // lifecycle command performed its final app/tree check. Opening Scout earlier
@@ -93,6 +104,8 @@ type ScoutAppResult = {
   running: boolean;
   layers: LayerReport[];
   foreign: Array<{ layer: LifecycleLayerName; pid: number; executable: string }>;
+  /** Retired Scout helpers (ScoutMenu) running beside Scout Desktop. */
+  retired: Array<{ layer: LifecycleLayerName; pid: number; executable: string }>;
   problems: string[];
   steps: string[];
   message: string;
@@ -121,6 +134,8 @@ export type InstalledAppSelectionOptions = {
   tmpdir?: string;
   /** Whether a path on a mounted volume can be written. A disk image mounts read-only. */
   isWritable?: (path: string) => boolean;
+  /** A bundle's CFBundleIdentifier, or null when it cannot be read. */
+  bundleIdOf?: (path: string) => string | null;
 };
 
 function isUnder(path: string, root: string): boolean {
@@ -171,13 +186,13 @@ export function selectInstalledAppBundle(
     ? { pathExists: pathExistsOrOptions }
     : pathExistsOrOptions;
   const pathExists = options.pathExists ?? existsSync;
-  // Prefer Scout Desktop.app (the default app), then legacy Scout.app / OpenScout.app,
-  // checking conventional install locations first.
-  const names = [SCOUT_DESKTOP_APP_NAME, INSTALLED_APP_BUNDLE_NAME, ...LEGACY_INSTALLED_APP_BUNDLE_NAMES];
+  const bundleIdOf = options.bundleIdOf ?? readBundleIdentifier;
+  const names = INSTALLED_APP_BUNDLE_NAMES;
+  const conventional: string[] = [];
   for (const name of names) {
     for (const root of ["/Applications", join(home, "Applications")]) {
       const candidate = join(root, name);
-      if (pathExists(candidate)) return candidate;
+      if (pathExists(candidate)) conventional.push(candidate);
     }
   }
 
@@ -191,11 +206,26 @@ export function selectInstalledAppBundle(
     .filter((candidate) => names.includes(basename(candidate)))
     .filter((candidate) => excludedAppLocation(candidate, home, options) === null)
     .filter(pathExists);
-  for (const name of names) {
-    const hit = eligible.find((candidate) => basename(candidate) === name);
-    if (hit) return hit;
+  const indexed = names.flatMap((name) => eligible.filter((candidate) => basename(candidate) === name));
+
+  // Scout Desktop first, then the retired Swift app, then a bundle whose id
+  // cannot be read; conventional locations before Spotlight within each.
+  // A bundle with any other id is not Scout, whatever its name.
+  const ordered = [...new Set([...conventional, ...indexed])];
+  const rank = (path: string): number => {
+    const bundleId = bundleIdOf(path);
+    if (bundleId === null) return 2;
+    const kind = classifyScoutBundleId(bundleId);
+    return kind === "desktop" ? 0 : kind === "retired-swift-app" ? 1 : -1;
+  };
+  let best: { path: string; rank: number } | null = null;
+  for (const path of ordered) {
+    const value = rank(path);
+    if (value < 0) continue;
+    if (!best || value < best.rank) best = { path, rank: value };
+    if (value === 0) break;
   }
-  return null;
+  return best?.path ?? null;
 }
 
 /** major.minor of a version string, or null when it has none. */
@@ -236,7 +266,7 @@ function findInstalledAppBundle(env: NodeJS.ProcessEnv): string | null {
     encoding: "utf8",
     env,
   });
-  const legacySpotlight = spawnSync("mdfind", [`kMDItemCFBundleIdentifier == '${INSTALLED_APP_BUNDLE_ID}'`], {
+  const legacySpotlight = spawnSync("mdfind", [`kMDItemCFBundleIdentifier == '${RETIRED_SCOUT_SWIFT_APP_BUNDLE_ID}'`], {
     encoding: "utf8",
     env,
   });
@@ -248,15 +278,16 @@ function findInstalledAppBundle(env: NodeJS.ProcessEnv): string | null {
 }
 
 /**
- * Resolve the Scout desktop app bundle to manage. Installed Scout Desktop.app
- * is the default app and wins over a legacy Swift checkout build; when Scout
- * Desktop is not installed, a repo checkout build or legacy Scout.app is used.
+ * Resolve the Scout desktop app bundle to manage. Installed Scout Desktop
+ * (bundle id app.openscout.desktop) wins over a Swift checkout build; when it
+ * is not installed, a repo checkout build or the retired Swift Scout.app is used.
  */
 function resolveBundlePaths(context: ScoutCommandContext): AppBundlePaths {
   const installed = findInstalledAppBundle(context.env);
-  if (installed && basename(installed) === SCOUT_DESKTOP_APP_NAME) {
+  const installedId = installed ? readBundleIdentifier(installed) : null;
+  if (installed && installedId === SCOUT_DESKTOP_BUNDLE_ID) {
     assertAppNotOlderThanCli(installed, readBundleVersion(installed), SCOUT_APP_VERSION);
-    return resolveAppBundlePaths(installed);
+    return resolveAppBundlePaths(installed, { bundleId: installedId });
   }
 
   const repoBundle = findRepoDistDirectory(defaultScoutContextDirectory(context));
@@ -277,7 +308,7 @@ function readTree(paths: AppBundlePaths): LifecycleTree {
 }
 
 function toLayerReports(tree: LifecycleTree): LayerReport[] {
-  return [...SUPERVISED_LAYERS].reverse().concat(LAUNCH_SERVICES_LAYERS).map((layer) => ({
+  return [...SUPERVISED_LAYERS].reverse().concat(LAUNCH_SERVICES_LAYERS, REPORTED_LAYERS).map((layer) => ({
     layer,
     pids: tree.layers[layer].map((entry) => entry.pid),
   }));
@@ -302,7 +333,7 @@ async function waitFor(
 }
 
 export function startTreeReady(tree: LifecycleTree, scope: StopScope): boolean {
-  const needsMenu = tree.expected.hasEmbeddedMenu !== false;
+  const needsMenu = tree.expected.menuRequired !== false;
   const appsReady = tree.layers.app.length > 0 && (!needsMenu || tree.layers.menu.length > 0);
   if (!appsReady || scope === "apps") {
     return appsReady;
@@ -405,13 +436,14 @@ async function startSuite(
     (candidate) => startTreeReady(candidate, scope),
     READY_TIMEOUT_MS,
   );
-  const needsMenu = paths.hasEmbeddedMenu !== false;
+  const needsMenu = paths.menuRequired !== false;
   const appsMissing = LAUNCH_SERVICES_LAYERS.filter(
     (layer) => layer !== "pairing" && (needsMenu || layer !== "menu") && tree.layers[layer].length === 0,
   );
-  steps.push(appsMissing.length === 0
-    ? (needsMenu ? "Scout and embedded ScoutMenu ready" : "Scout Desktop ready")
-    : `apps incomplete — missing ${appsMissing.join(", ")}`);
+  const ready = paths.kind === "desktop"
+    ? `Scout Desktop ready${tree.layers.menu.length > 0 ? " (ScoutDesk running)" : ""}`
+    : needsMenu ? "Scout and embedded ScoutMenu ready" : "Scout ready";
+  steps.push(appsMissing.length === 0 ? ready : `apps incomplete — missing ${appsMissing.join(", ")}`);
 
   return tree;
 }
@@ -547,6 +579,13 @@ function renderAppResult(result: ScoutAppResult): string {
     }
   }
 
+  if (result.retired.length > 0) {
+    lines.push("", "Retired Scout helpers still running (not touched; quit them or run `scout uninstall`):");
+    for (const stray of result.retired) {
+      lines.push(`  ${stray.layer.padEnd(8)} ${stray.pid}  ${stray.executable}`);
+    }
+  }
+
   if (result.problems.length > 0) {
     lines.push("", "Problems:");
     for (const problem of result.problems) lines.push(`  ${problem}`);
@@ -600,7 +639,7 @@ export async function runAppCommand(
         `failed to open ${paths.appBundlePath}: ${(opened.stderr ?? "").trim() || "unknown error"}`,
       );
     }
-    const label = basename(paths.appBundlePath, ".app") || "Scout Desktop";
+    const label = paths.kind === "desktop" ? "Scout Desktop" : basename(paths.appBundlePath, ".app") || "Scout";
     const message = `Opened ${label} (${paths.appBundlePath}).`;
     context.output.writeValue(
       {
@@ -630,6 +669,7 @@ export async function runAppCommand(
           running: false,
           layers: [],
           foreign: [],
+          retired: [],
           problems: [],
           steps: ["no app bundle found — nothing to stop"],
           message: "No OpenScout app bundle found; nothing to stop.",
@@ -677,6 +717,7 @@ export async function runAppCommand(
     running: isRunning(tree),
     layers: toLayerReports(tree),
     foreign: tree.foreign.map((stray) => ({ layer: stray.layer, pid: stray.pid, executable: stray.executable })),
+    retired: tree.retired.map((stray) => ({ layer: stray.layer, pid: stray.pid, executable: stray.executable })),
     problems,
     steps,
     message: summarize(command.action, command.scope, tree, problems),

@@ -71,11 +71,11 @@ describe("broker daemon collaboration routes", () => {
     }));
     expect(response.flight?.invocationId).toBeDefined();
 
-    const linkedSnapshot = await broker.getJson<{
+    const linkedSnapshot = await broker.readSnapshot<{
       messages: Record<string, { metadata?: Record<string, unknown> }>;
       invocations: Record<string, { collaborationRecordId?: string; metadata?: Record<string, unknown> }>;
       collaborationRecords: Record<string, { id: string; state: string; progress?: { summary?: string } }>;
-    }>(harness.baseUrl, "/v1/snapshot");
+    }>(harness.baseUrl);
     const invocation = linkedSnapshot.invocations[response.flight!.invocationId];
     const message = linkedSnapshot.messages[response.message!.id];
     expect(invocation?.collaborationRecordId).toBe("work-delivery-test-1");
@@ -95,9 +95,9 @@ describe("broker daemon collaboration routes", () => {
       completedAt: createdAt + 1000,
     });
 
-    const completedSnapshot = await broker.getJson<{
+    const completedSnapshot = await broker.readSnapshot<{
       collaborationRecords: Record<string, { state: string; acceptanceState: string; nextMoveOwnerId?: string; reviewRequestedAt?: number; progress?: { summary?: string; completedSteps?: number; totalSteps?: number } }>;
-    }>(harness.baseUrl, "/v1/snapshot");
+    }>(harness.baseUrl);
     expect(completedSnapshot.collaborationRecords["work-delivery-test-1"]).toEqual(expect.objectContaining({
       state: "review",
       acceptanceState: "pending",
@@ -178,10 +178,10 @@ describe("broker daemon collaboration routes", () => {
       title: "Retry-safe review",
     }));
 
-    const snapshot = await broker.getJson<{
+    const snapshot = await broker.readSnapshot<{
       invocations: Record<string, { collaborationRecordId?: string; metadata?: Record<string, unknown> }>;
       collaborationRecords: Record<string, { state: string; title: string; reviewRequestedAt?: number }>;
-    }>(harness.baseUrl, "/v1/snapshot");
+    }>(harness.baseUrl);
     expect(snapshot.collaborationRecords["work-delivery-idempotent-1"]).toEqual(expect.objectContaining({
       state: "review",
       title: "Retry-safe review",
@@ -276,7 +276,7 @@ describe("broker daemon collaboration routes", () => {
     expect(response.workItem).toBeUndefined();
     expect(response.message?.metadata?.collaborationRecordId).toBeUndefined();
 
-    const snapshot = await broker.getJson<{
+    const snapshot = await broker.readSnapshot<{
       invocations: Record<string, { collaborationRecordId?: string; metadata?: Record<string, unknown> }>;
       collaborationRecords: Record<string, {
         state: string;
@@ -286,7 +286,7 @@ describe("broker daemon collaboration routes", () => {
         priority?: string;
         labels?: string[];
       }>;
-    }>(harness.baseUrl, "/v1/snapshot");
+    }>(harness.baseUrl);
     expect(snapshot.invocations[response.flight!.invocationId]?.collaborationRecordId).toBeUndefined();
     expect(snapshot.invocations[response.flight!.invocationId]?.metadata?.collaborationRecordId).toBeUndefined();
     expect(snapshot.collaborationRecords["work-delivery-conflict-1"]).toEqual(expect.objectContaining({
@@ -332,9 +332,9 @@ describe("broker daemon collaboration routes", () => {
     expect(response.ok).toBe(true);
     expect(response.recordId).toBe("work-test-1");
 
-    const snapshot = await broker.getJson<{
+    const snapshot = await broker.readSnapshot<{
       collaborationRecords: Record<string, { id: string; ownerId?: string; nextMoveOwnerId?: string; state: string }>;
-    }>(harness.baseUrl, "/v1/snapshot");
+    }>(harness.baseUrl);
 
     expect(snapshot.collaborationRecords["work-test-1"]).toBeDefined();
     expect(snapshot.collaborationRecords["work-test-1"]?.ownerId).toBe("fabric");
@@ -498,7 +498,7 @@ test("failed work retry traverses HTTP acceptance once and keeps one work item",
   const retry = await broker.postJson<import("@openscout/protocol").WorkRetryResponse>(h.baseUrl, "/v1/work/retry", input);
   expect(retry.invocationId).not.toBe(first.flight.invocationId);
   expect(await broker.postJson(h.baseUrl, "/v1/work/retry", input)).toEqual(retry);
-  const snapshot = await broker.getJson<import("./registry.js").RuntimeRegistrySnapshot>(h.baseUrl, "/v1/snapshot");
+  const snapshot = await broker.readSnapshot<import("./registry.js").RuntimeRegistrySnapshot>(h.baseUrl);
   const invocation = snapshot.invocations[retry.invocationId]!;
   expect(invocation).toMatchObject({ task: "Review the retry fixture", targetAgentId: "fabric", collaborationRecordId: "retry-work", execution: { session: "new" } });
   expect(Object.values(snapshot.invocations).filter(item => item.requestId === retry.requestId)).toHaveLength(1);
@@ -507,12 +507,12 @@ test("failed work retry traverses HTTP acceptance once and keeps one work item",
   await broker.postJson(h.baseUrl, "/v1/flights", { ...snapshot.flights[retry.flightId], state: "failed", completedAt: Date.now(),
     error: "Fixture disk failure", metadata: { failureCause: "disk_full" } });
   // The cause only sets the retryable hint; an explicit retry without an attempt takes the next one.
-  const waiting = await broker.getJson<import("./registry.js").RuntimeRegistrySnapshot>(h.baseUrl, "/v1/snapshot");
-  expect(waiting.collaborationRecords["retry-work"]).toMatchObject({ waitingOn: { kind: "failed_run", cause: "disk_full", retryable: false } });
+  const waiting = await broker.readSnapshot<import("./registry.js").RuntimeRegistrySnapshot>(h.baseUrl);
+  expect(waiting.collaborationRecords["retry-work"]).toMatchObject({ state: "cancelled", metadata: { failedRun: { cause: "disk_full", retryable: false } } });
   const second = await broker.postJson<import("@openscout/protocol").WorkRetryResponse>(h.baseUrl, "/v1/work/retry", { workId: "retry-work" });
   expect(second).toMatchObject({ workId: "retry-work", attempt: 2 });
   expect(second.invocationId).not.toBe(retry.invocationId);
-  const after = await broker.getJson<import("./registry.js").RuntimeRegistrySnapshot>(h.baseUrl, "/v1/snapshot");
+  const after = await broker.readSnapshot<import("./registry.js").RuntimeRegistrySnapshot>(h.baseUrl);
   expect(after.collaborationRecords["retry-work"]?.metadata?.failedRunRetry).toEqual({ attempt: 2, sourceFlightId: retry.flightId });
   const skipped = await broker.postJsonStatus(h.baseUrl, "/v1/work/retry", { workId: "retry-work", attempt: 4 });
   expect(skipped.status).toBe(409);

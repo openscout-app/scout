@@ -3,8 +3,10 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, wr
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import type { AgentEndpoint } from "@openscout/protocol";
 
 import {
+  tmuxReplyExitError,
   DEFAULT_CLAUDE_SCOUT_ALLOWED_TOOLS,
   claudeInstanceScoutMcpArgs,
   SCOUT_MESSAGE_ATTACHMENTS_CONTEXT_KEY,
@@ -17,6 +19,7 @@ import {
   buildLocalAgentDirectInvocationPrompt,
   buildLocalAgentNudge,
   buildPlainAcpInvocationPrompt,
+  endpointInvocationPrompt,
   buildLocalAgentSystemPrompt,
   buildLocalAgentSystemPromptTemplate,
   clearEndpointFailureMetadata,
@@ -24,6 +27,7 @@ import {
   areHarnessBinariesAvailable,
   brokerSnapshotMessages,
   localAgentReplyFromSnapshot,
+  readBrokerReplySnapshot,
   getLocalAgentConfig,
   invokeLocalAgentEndpoint,
   listArchivedLocalAgentIds,
@@ -858,6 +862,92 @@ describe("local agent prompts", () => {
     expect(execute).not.toContain("Task:");
   });
 
+  test("session-backed ACP harnesses get the operator's text, not the relay envelope", () => {
+    const invocation = {
+      id: "inv-1",
+      requesterId: "operator",
+      requesterNodeId: "node-1",
+      targetAgentId: "grok",
+      action: "consult",
+      task: "What changed in the router?",
+      conversationId: "dm.operator.grok",
+      messageId: "msg-request-1",
+      ensureAwake: true,
+      stream: false,
+      createdAt: 1,
+    } as const;
+    for (const transport of ["grok_acp", "kimi_acp", "cursor_acp", "opencode_acp", "devin_acp", "antigravity_acp"] as const) {
+      for (const sessionBacked of [true, false]) {
+        const endpoint = {
+          id: `endpoint-${transport}`,
+          agentId: "grok",
+          nodeId: "node-1",
+          harness: "grok",
+          transport,
+          state: "idle",
+          metadata: { sessionBacked },
+        } as AgentEndpoint;
+        const prompt = endpointInvocationPrompt(endpoint, "grok", invocation);
+        expect(prompt).toBe("What changed in the router? (From operator through Scout.)");
+        expect(prompt).not.toContain("SCOUT BROKER REPLY MODE");
+      }
+    }
+  });
+
+  test("ACP asks that need explicit completion keep the reply instructions", () => {
+    const endpoint = {
+      id: "endpoint-grok",
+      agentId: "grok",
+      nodeId: "node-1",
+      harness: "grok",
+      transport: "grok_acp",
+      state: "idle",
+      metadata: { sessionBacked: true },
+    } as AgentEndpoint;
+    const prompt = endpointInvocationPrompt(endpoint, "grok", {
+      id: "inv-1",
+      requesterId: "operator",
+      requesterNodeId: "node-1",
+      targetAgentId: "grok",
+      action: "consult",
+      task: "Finish the migration.",
+      conversationId: "dm.operator.grok",
+      messageId: "msg-request-1",
+      ensureAwake: true,
+      stream: false,
+      createdAt: 1,
+      metadata: { completion: { mode: "explicit" }, completionFlightId: "flt-1" },
+    });
+    expect(prompt).toContain("SCOUT BROKER REPLY MODE");
+    expect(prompt).toContain("explicit completion");
+  });
+
+  test("session-backed non-ACP endpoints still get the attached-session prompt", () => {
+    const endpoint = {
+      id: "endpoint-codex",
+      agentId: "codex",
+      nodeId: "node-1",
+      harness: "codex",
+      transport: "codex_app_server",
+      state: "idle",
+      metadata: { sessionBacked: true },
+    } as AgentEndpoint;
+    const prompt = endpointInvocationPrompt(endpoint, "codex", {
+      id: "inv-1",
+      requesterId: "operator",
+      requesterNodeId: "node-1",
+      targetAgentId: "codex",
+      action: "consult",
+      task: "What changed in the router?",
+      conversationId: "dm.operator.codex",
+      messageId: "msg-request-1",
+      ensureAwake: true,
+      stream: false,
+      createdAt: 1,
+    });
+    expect(prompt).toContain("SCOUT BROKER REPLY MODE");
+  });
+
   test("wake nudge delivers direct messages without reply marker instructions", () => {
     const prompt = buildLocalAgentNudge(
       "shaper",
@@ -934,7 +1024,7 @@ describe("local agent prompts", () => {
     ]) {
       expect(prompt).toContain("- example.ts (text/plain): http://127.0.0.1:3200/api/blobs/blob-source");
       expect(prompt).toContain("attachmentId=att-source");
-      expect(prompt).toContain("Use attachments_read with attachmentId");
+      expect(prompt).toContain("Use attachment_read with attachmentId");
       expect(prompt).toContain("Binary/image inspection is unavailable");
       expect(prompt).not.toContain("Fetch/open the attachment URL");
     }
@@ -1529,6 +1619,70 @@ describe("local agent broker snapshots", () => {
       },
     ]);
   });
+
+  test("bounds scope=conversations fallback with a positive since window when askedAt is omitted", async () => {
+    const originalFetch = globalThis.fetch;
+    const originalBrokerUrl = process.env.OPENSCOUT_BROKER_URL;
+    const originalSocketPath = process.env.OPENSCOUT_BROKER_SOCKET_PATH;
+    const spineMessageQueries: string[] = [];
+    const seenSnapshotPaths: string[] = [];
+    process.env.OPENSCOUT_BROKER_URL = "http://broker.test:43110";
+    process.env.OPENSCOUT_BROKER_SOCKET_PATH = join(tmpdir(), `missing-local-agents-${Date.now()}.sock`);
+
+    const nowMs = Date.now();
+    const fullPage = Array.from({ length: 500 }, (_, index) => ({
+      id: `msg-${index}`,
+      conversationId: "chn-1",
+      actorId: "agent-1",
+      body: `line ${index}`,
+      createdAt: nowMs,
+    }));
+
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = new URL(input instanceof Request ? input.url : String(input));
+      if (url.pathname === "/v1/messages") {
+        return new Response(JSON.stringify(fullPage), {
+          headers: { "content-type": "application/json" },
+        });
+      }
+      if (url.pathname === "/v1/message") {
+        spineMessageQueries.push(url.search);
+        return new Response(JSON.stringify({
+          items: [
+            { id: "msg-old", conversationId: "chn-1", actorId: "agent-1", body: "stale", createdAt: 1_700_000_000_000 },
+            { id: "msg-window", conversationId: "chn-1", actorId: "agent-1", body: "at-1700", createdAt: 1_700_000_009_500 },
+            { id: "msg-fresh", conversationId: "chn-1", actorId: "agent-1", body: "recent", createdAt: nowMs },
+          ],
+          hasMore: false,
+        }), {
+          headers: { "content-type": "application/json" },
+        });
+      }
+      if (url.pathname === "/v1/snapshot") {
+        seenSnapshotPaths.push(url.pathname + url.search);
+      }
+      return new Response(JSON.stringify({ error: "unexpected" }), { status: 500 });
+    }) as typeof fetch;
+
+    try {
+      const snap1 = await readBrokerReplySnapshot({ agentRuntimeId: "agent-1" });
+      expect(seenSnapshotPaths).toEqual([]);
+      expect(spineMessageQueries).toHaveLength(1);
+      expect(Object.keys((snap1 as { messages?: Record<string, unknown> }).messages ?? {})).toEqual(["msg-fresh"]);
+
+      // When askedAt is supplied in epoch seconds, retain messages from askedAtMs - 1000 onward.
+      const snap2 = await readBrokerReplySnapshot({ agentRuntimeId: "agent-1", askedAt: 1_700_000_010 });
+      expect(seenSnapshotPaths).toEqual([]);
+      expect(spineMessageQueries).toHaveLength(2);
+      expect(Object.keys((snap2 as { messages?: Record<string, unknown> }).messages ?? {}).sort()).toEqual(["msg-fresh", "msg-window"]);
+    } finally {
+      globalThis.fetch = originalFetch;
+      if (originalBrokerUrl === undefined) delete process.env.OPENSCOUT_BROKER_URL;
+      else process.env.OPENSCOUT_BROKER_URL = originalBrokerUrl;
+      if (originalSocketPath === undefined) delete process.env.OPENSCOUT_BROKER_SOCKET_PATH;
+      else process.env.OPENSCOUT_BROKER_SOCKET_PATH = originalSocketPath;
+    }
+  });
 });
 
 describe("listArchivedLocalAgentIds", () => {
@@ -1686,7 +1840,7 @@ test("canonical task images expose authorized attachment reads instead of invent
     context: { scoutMessageAttachments: [{ id: "image", mediaType: "image/png", blob: { sha256: "a".repeat(64), mediaType: "image/png", byteSize: 8 },
       conversationId: "conversation", messageId: "msg-image" }] },
   }, "flight-image");
-  expect(prompt).toContain("attachments_read");
+  expect(prompt).toContain("attachment_read");
   expect(prompt).toContain('"messageId":"msg-image"');
   expect(prompt).toContain('"conversationId":"conversation"');
   expect(prompt).not.toContain("/api/blobs/");
@@ -1746,5 +1900,31 @@ describe("claudeInstanceScoutMcpArgs", () => {
     expect(claudeInstanceScoutMcpArgs(env, cli, ["--mcp-config=/tmp/mcp.json"])).toEqual([]);
     expect(claudeInstanceScoutMcpArgs(env, cli, ["--strict-mcp-config"])).toEqual([]);
     expect(claudeInstanceScoutMcpArgs(env, null)).toEqual([]);
+  });
+});
+
+describe("tmux reply exit confirmation", () => {
+  test("a timeout after a miss is not an exit; two confirmed misses are", async () => {
+    const { tmuxSessionAbsent } = await import("./system-probes/tmux.js");
+    const { ProbeCommandError } = await import("./system-probes/exec.js");
+    const missing = new ProbeCommandError("missing", { code: "exit", exitCode: 1, stderr: "can't find session: test" });
+    const timeout = new ProbeCommandError("timeout", { code: "timeout" });
+    const errors = [missing, timeout, missing, missing];
+    const check = () => tmuxReplyExitError("test", "worker", join(tmpdir(), crypto.randomUUID()),
+      name => tmuxSessionAbsent(name, async () => { throw errors.shift(); }));
+    expect(await check()).toBeNull();
+    expect(await check()).toBe("tmux session test exited before worker replied.");
+  });
+
+  test("new stdout during confirmation vetoes exit", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "reply-log-"));
+    const log = join(dir, "stdout.log");
+    let probes = 0;
+    try {
+      expect(await tmuxReplyExitError("test", "worker", log, async () => {
+        if (++probes === 2) writeFileSync(log, "progress");
+        return true;
+      })).toBeNull();
+    } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 });

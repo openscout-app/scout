@@ -1,6 +1,8 @@
 import { existsSync } from "node:fs";
-import { fileURLToPath } from "node:url";
+import { join } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { Worker } from "node:worker_threads";
+import { scoutExtensionRoots } from "./scout-extensions.js";
 import {
   DEFAULT_SANDBOX_LIMITS,
   DEFAULT_SANDBOX_RETURN_BYTES,
@@ -23,7 +25,13 @@ export {
   type SandboxRun,
 };
 
-function resolveDefaultSandboxWorkerUrl(): URL {
+export function resolveDefaultSandboxWorkerUrl(env: NodeJS.ProcessEnv = process.env): URL {
+  const explicit = env.OPENSCOUT_CALLBACK_SANDBOX_WORKER?.trim();
+  if (explicit && existsSync(explicit)) return pathToFileURL(explicit);
+  for (const extRoot of scoutExtensionRoots(env)) {
+    const extWorker = join(extRoot, "callback-sandbox", "task-callback-sandbox-worker-entry.js");
+    if (existsSync(extWorker)) return pathToFileURL(extWorker);
+  }
   const candidates = import.meta.url.endsWith(".ts")
     ? ["./task-callback-sandbox-worker-entry.ts", "./task-callback-sandbox-worker-entry.js"]
     : [

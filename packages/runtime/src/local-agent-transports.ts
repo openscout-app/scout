@@ -1,22 +1,9 @@
-export type DirectLocalAgentTransport = "codex_app_server" | "claude_stream_json" | "pi_rpc" | "grok_acp" | "kimi_acp" | "cursor_acp" | "opencode_acp" | "antigravity_acp" | "devin_acp";
+import {
+  isDirectLocalAgentTransport,
+  type DirectLocalAgentTransport,
+} from "./harness-adapter/catalog-descriptors.js";
 
-const directLocalAgentTransports = new Set<string>([
-  "codex_app_server",
-  "claude_stream_json",
-  "pi_rpc",
-  "grok_acp",
-  "kimi_acp",
-  "cursor_acp",
-  "opencode_acp",
-  "antigravity_acp",
-  "devin_acp",
-]);
-
-export function isDirectLocalAgentTransport(
-  transport: string | null | undefined,
-): transport is DirectLocalAgentTransport {
-  return typeof transport === "string" && directLocalAgentTransports.has(transport);
-}
+export { isDirectLocalAgentTransport, type DirectLocalAgentTransport };
 
 export function isBrokerRunnableLocalAgentTransport(
   transport: string | null | undefined,

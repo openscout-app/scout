@@ -28,7 +28,6 @@ import type {
   ControlCommand,
   ConversationBinding,
   ConversationDefinition,
-  ConversationProjectionSnapshot,
   InvocationRequest,
   MessageReactionRecord,
   MessageRecord,
@@ -96,9 +95,28 @@ export type ScoutBrokerProjectionStatus = {
 
 export type ScoutBrokerStartupStatus = import("./broker-startup-traffic-gate.js").BrokerStartupTrafficGateSnapshot;
 
+export type ScoutBrokerLegacyMigrationHealth = {
+  status: "ok" | "skipped" | "failed";
+  error: string | null;
+  attempted: boolean;
+  migrated: boolean;
+  renamedTo: string | null;
+};
+
 /** Whether the broker can write. `ok` on health stays liveness; this says if writes land. */
 export type ScoutBrokerStorageStatus = {
-  journal: import("./broker-journal.js").BrokerJournalWriteStatus;
+  journal?:
+    | { state: "ok" }
+    | {
+        state: "failing";
+        since: number;
+        lastFailedAt: number;
+        failures: number;
+        code?: string | null;
+        error: string;
+      };
+  spine?: unknown;
+  legacyMigration?: ScoutBrokerLegacyMigrationHealth;
 };
 
 export type ScoutBrokerHealthPayload = {
@@ -110,6 +128,7 @@ export type ScoutBrokerHealthPayload = {
   projection?: ScoutBrokerProjectionStatus;
   startup?: ScoutBrokerStartupStatus;
   storage?: ScoutBrokerStorageStatus;
+  legacyMigration?: ScoutBrokerLegacyMigrationHealth;
   counts: {
     nodes: number;
     actors: number;
@@ -167,16 +186,15 @@ export type ScoutBrokerActivityQuery = {
   limit?: number;
 };
 
-export type ScoutBrokerConversationProjectionQuery = {
-  limit?: number;
-};
-
 export type ScoutBrokerCollaborationRecordQuery = {
   conversationId?: string;
   includeThreads?: boolean;
   orderByCreatedAt?: boolean;
   afterCreatedAt?: number;
+  orderByUpdatedAt?: boolean;
+  afterUpdatedAt?: number;
   afterId?: string;
+  updatedAfter?: number;
   kind?: string;
   state?: string;
   ownerId?: string;
@@ -186,8 +204,193 @@ export type ScoutBrokerCollaborationRecordQuery = {
 
 export type ScoutBrokerCollaborationEventQuery = {
   recordId?: string;
+  orderByCreatedAt?: boolean;
+  afterCreatedAt?: number;
+  afterId?: string;
+  beforeCreatedAt?: number;
+  beforeId?: string;
   limit?: number;
 };
+
+const STRICT_CURSOR_NUMBER_PATTERN = /^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:e[+-]\d+)?$/;
+const STRICT_CURSOR_DECIMAL_PATTERN = /^-?(?:0|[1-9]\d*)\.\d+$/;
+const STRICT_CURSOR_INTEGER_PATTERN = /^(?:0|-?[1-9]\d*)$/;
+
+function normalizeDecimalLiteral(raw: string): string {
+  const negative = raw.startsWith("-");
+  const unsigned = negative ? raw.slice(1) : raw;
+  const dotIndex = unsigned.indexOf(".");
+  if (dotIndex === -1) {
+    return unsigned === "0" ? "0" : (negative ? `-${unsigned}` : unsigned);
+  }
+  const intPart = unsigned.slice(0, dotIndex);
+  const fracPart = unsigned.slice(dotIndex + 1).replace(/0+$/, "");
+  if (fracPart.length === 0) {
+    return intPart === "0" ? "0" : (negative ? `-${intPart}` : intPart);
+  }
+  return negative ? `-${intPart}.${fracPart}` : `${intPart}.${fracPart}`;
+}
+
+function expandCanonicalJsNumberString(canonical: string): string {
+  const match = canonical.match(/^(-?)(\d+)(?:\.(\d+))?e([+-]\d+)$/);
+  if (!match) return canonical;
+  const [, sign, intPart, fracPart = "", expStr] = match;
+  const exp = Number(expStr);
+  const digits = `${intPart}${fracPart}`;
+  const decimalPos = intPart!.length + exp;
+  if (decimalPos <= 0) {
+    return `${sign}0.${"0".repeat(-decimalPos)}${digits}`;
+  }
+  if (decimalPos >= digits.length) {
+    return `${sign}${digits}${"0".repeat(decimalPos - digits.length)}`;
+  }
+  return `${sign}${digits.slice(0, decimalPos)}.${digits.slice(decimalPos)}`;
+}
+
+function parseStrictCursorTimestamp(raw: string | null): number | undefined {
+  if (raw === null) return undefined;
+  if (!STRICT_CURSOR_NUMBER_PATTERN.test(raw)) return Number.NaN;
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed) || Math.abs(parsed) > Number.MAX_SAFE_INTEGER) return Number.NaN;
+  const normalizedZero = parsed === 0 ? 0 : parsed;
+  const canonical = String(normalizedZero);
+  if (canonical === raw) {
+    return normalizedZero;
+  }
+  if (STRICT_CURSOR_DECIMAL_PATTERN.test(raw)) {
+    const normalized = normalizeDecimalLiteral(raw);
+    if (expandCanonicalJsNumberString(canonical) === normalized) {
+      return normalizedZero;
+    }
+  }
+  return Number.NaN;
+}
+
+function parseStrictIntegerCursorTimestamp(raw: string | null): number | undefined {
+  if (raw === null) return undefined;
+  if (!STRICT_CURSOR_INTEGER_PATTERN.test(raw)) return Number.NaN;
+  const parsed = Number(raw);
+  if (!Number.isSafeInteger(parsed)) return Number.NaN;
+  return parsed === 0 ? 0 : parsed;
+}
+
+function parseStrictBooleanQueryParam(name: string, raw: string | null): boolean {
+  if (raw === null) return false;
+  if (raw === "true" || raw === "1") return true;
+  if (raw === "false" || raw === "0") return false;
+  throw new Error(`Invalid ${name} value "${raw}". Expected true, false, 1, or 0.`);
+}
+
+function parseStrictOrderByCreatedAt(raw: string | null): boolean {
+  return parseStrictBooleanQueryParam("orderByCreatedAt", raw);
+}
+
+export function isValidCollaborationRecordCursorTimestamp(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value);
+}
+
+export function assertValidCollaborationRecordCursor(query: {
+  orderByCreatedAt?: boolean;
+  afterCreatedAt?: number;
+  orderByUpdatedAt?: boolean;
+  afterUpdatedAt?: number;
+  afterId?: string;
+  updatedAfter?: number;
+}): void {
+  if (query.orderByCreatedAt && query.orderByUpdatedAt) {
+    throw new Error("Collaboration record pagination cannot combine orderByCreatedAt=true and orderByUpdatedAt=true.");
+  }
+  if (query.afterCreatedAt != null && query.afterUpdatedAt != null) {
+    throw new Error("Collaboration record pagination cannot combine afterCreatedAt and afterUpdatedAt cursors.");
+  }
+  if (query.updatedAfter != null && !isValidCollaborationRecordCursorTimestamp(query.updatedAfter)) {
+    throw new Error("updatedAfter must be a valid integer timestamp.");
+  }
+  if (query.afterCreatedAt != null) {
+    if (!isValidCollaborationRecordCursorTimestamp(query.afterCreatedAt) || !query.orderByCreatedAt || !query.afterId?.trim()) {
+      throw new Error("A creation-order cursor requires orderByCreatedAt=true, a valid integer timestamp, and a record ID.");
+    }
+    return;
+  }
+  if (query.afterUpdatedAt != null) {
+    if (!isValidCollaborationRecordCursorTimestamp(query.afterUpdatedAt) || !query.orderByUpdatedAt || !query.afterId?.trim()) {
+      throw new Error("An update-order cursor requires orderByUpdatedAt=true, a valid integer timestamp, and a record ID.");
+    }
+    return;
+  }
+  if (query.afterId != null) {
+    if (query.orderByUpdatedAt) {
+      throw new Error("An update-order cursor requires orderByUpdatedAt=true, a valid integer timestamp, and a record ID.");
+    }
+    throw new Error("A creation-order cursor requires orderByCreatedAt=true, a valid integer timestamp, and a record ID.");
+  }
+}
+
+export function parseCollaborationRecordCursorParams(
+  searchParams: URLSearchParams,
+): Pick<
+  ScoutBrokerCollaborationRecordQuery,
+  "orderByCreatedAt" | "afterCreatedAt" | "orderByUpdatedAt" | "afterUpdatedAt" | "afterId" | "updatedAfter"
+> {
+  const hasUpdatedAfter = searchParams.has("updatedAfter");
+  const hasUpdatedSince = searchParams.has("updatedSince");
+  if (hasUpdatedAfter && hasUpdatedSince) {
+    throw new Error("Collaboration record query cannot combine updatedAfter and updatedSince.");
+  }
+  return {
+    orderByCreatedAt: parseStrictBooleanQueryParam("orderByCreatedAt", searchParams.get("orderByCreatedAt")),
+    afterCreatedAt: parseStrictIntegerCursorTimestamp(searchParams.get("afterCreatedAt")),
+    orderByUpdatedAt: parseStrictBooleanQueryParam("orderByUpdatedAt", searchParams.get("orderByUpdatedAt")),
+    afterUpdatedAt: parseStrictIntegerCursorTimestamp(searchParams.get("afterUpdatedAt")),
+    afterId: searchParams.has("afterId") ? (searchParams.get("afterId") ?? "") : undefined,
+    updatedAfter: hasUpdatedAfter
+      ? parseStrictIntegerCursorTimestamp(searchParams.get("updatedAfter"))
+      : hasUpdatedSince
+        ? parseStrictIntegerCursorTimestamp(searchParams.get("updatedSince"))
+        : undefined,
+  };
+}
+
+export function isValidCollaborationEventCursorTimestamp(value: unknown): value is number {
+  if (typeof value !== "number" || !Number.isFinite(value)) return false;
+  if (Number.isInteger(value) && !Number.isSafeInteger(value)) return false;
+  return true;
+}
+
+export function assertValidCollaborationEventCursor(query: {
+  orderByCreatedAt?: boolean;
+  afterCreatedAt?: number;
+  afterId?: string;
+  beforeCreatedAt?: number;
+  beforeId?: string;
+}): void {
+  const hasAfter = query.afterCreatedAt != null || query.afterId != null;
+  const hasBefore = query.beforeCreatedAt != null || query.beforeId != null;
+  if (hasAfter && hasBefore) {
+    throw new Error("Collaboration event pagination cannot combine after and before cursors.");
+  }
+  if (hasBefore && query.orderByCreatedAt) {
+    throw new Error("A descending before cursor cannot be combined with orderByCreatedAt=true.");
+  }
+  if (hasAfter && (!isValidCollaborationEventCursorTimestamp(query.afterCreatedAt) || !query.orderByCreatedAt || !query.afterId?.trim())) {
+    throw new Error("A creation-order cursor requires orderByCreatedAt=true, a valid timestamp, and an event ID.");
+  }
+  if (hasBefore && (!isValidCollaborationEventCursorTimestamp(query.beforeCreatedAt) || !query.beforeId?.trim())) {
+    throw new Error("A descending before cursor requires a valid timestamp and an event ID.");
+  }
+}
+
+export function parseCollaborationEventCursorParams(
+  searchParams: URLSearchParams,
+): Pick<ScoutBrokerCollaborationEventQuery, "orderByCreatedAt" | "afterCreatedAt" | "afterId" | "beforeCreatedAt" | "beforeId"> {
+  return {
+    orderByCreatedAt: parseStrictOrderByCreatedAt(searchParams.get("orderByCreatedAt")),
+    afterCreatedAt: parseStrictCursorTimestamp(searchParams.get("afterCreatedAt")),
+    afterId: searchParams.has("afterId") ? (searchParams.get("afterId") ?? "") : undefined,
+    beforeCreatedAt: parseStrictCursorTimestamp(searchParams.get("beforeCreatedAt")),
+    beforeId: searchParams.has("beforeId") ? (searchParams.get("beforeId") ?? "") : undefined,
+  };
+}
 
 export type ScoutBrokerThreadEventQuery = {
   conversationId: string;
@@ -236,9 +439,6 @@ export type ActiveScoutBrokerService = {
   withSnapshot?: <T>(query:RuntimeRegistrySnapshotQuery,consume:(snapshot:RuntimeRegistrySnapshot)=>Promise<T>,options?:{signal?:AbortSignal})=>Promise<T>;
   readConversations?: (query?: ScoutBrokerConversationsQuery) => Promise<ScoutBrokerConversationsResponse>;
   readConversationById?: (id: string) => Promise<ConversationDefinition | null>;
-  readConversationProjection?: (
-    query: ScoutBrokerConversationProjectionQuery,
-  ) => Promise<ConversationProjectionSnapshot | null>;
   readCapabilities?: (
     query?: ScoutBrokerCapabilitiesQuery,
   ) => Promise<ScoutCapabilityMatrixSnapshot>;
@@ -1260,16 +1460,6 @@ export async function maybeReadJsonFromActiveScoutBrokerService<T>(
     return handled(await service.readNode() as T);
   }
 
-  if (url.pathname === "/v1/snapshot") {
-    const requestedScope = url.searchParams.get("scope");
-    return handled(await service.readSnapshot({
-      since: parsePositiveInt(url.searchParams.get("since")) ?? null,
-      scope: requestedScope === "conversations" || requestedScope === "agents" || requestedScope === "identity"
-        ? requestedScope
-        : undefined,
-    }) as T);
-  }
-
   if (url.pathname === "/v1/notification-routing") {
     if (!service.readNotificationRouting) return unhandled();
     return handled(await service.readNotificationRouting() as T);
@@ -1291,15 +1481,6 @@ export async function maybeReadJsonFromActiveScoutBrokerService<T>(
     const conversation = await service.readConversationById(id);
     if (!conversation) throw new Error(`HTTP 404: conversation_not_found`);
     return handled({ conversation } as T);
-  }
-
-  if (url.pathname === "/v1/conversation-projection") {
-    if (!service.readConversationProjection) {
-      return unhandled();
-    }
-    return handled(await service.readConversationProjection({
-      limit: parseLimit(url.searchParams.get("limit")),
-    }) as T);
   }
 
   if (url.pathname === "/v1/capabilities") {
@@ -1385,12 +1566,12 @@ export async function maybeReadJsonFromActiveScoutBrokerService<T>(
     if (!service.readCollaborationRecords) {
       return unhandled();
     }
+    const cursor = parseCollaborationRecordCursorParams(url.searchParams);
+    assertValidCollaborationRecordCursor(cursor);
     return handled(await service.readCollaborationRecords({
       conversationId: trimOrUndefined(url.searchParams.get("conversationId")),
       includeThreads: url.searchParams.get("includeThreads") === "true",
-      orderByCreatedAt: url.searchParams.get("orderByCreatedAt") === "true",
-      afterCreatedAt: url.searchParams.has("afterCreatedAt") ? Number(url.searchParams.get("afterCreatedAt")) : undefined,
-      afterId: trimOrUndefined(url.searchParams.get("afterId")),
+      ...cursor,
       kind: trimOrUndefined(url.searchParams.get("kind")),
       state: trimOrUndefined(url.searchParams.get("state")),
       ownerId: trimOrUndefined(url.searchParams.get("ownerId")),
@@ -1407,6 +1588,7 @@ export async function maybeReadJsonFromActiveScoutBrokerService<T>(
     }
     return handled(await service.readCollaborationEvents({
       recordId: trimOrUndefined(url.searchParams.get("recordId")),
+      ...parseCollaborationEventCursorParams(url.searchParams),
       limit: parseLimit(url.searchParams.get("limit")),
     }) as T);
   }

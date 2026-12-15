@@ -1,0 +1,7 @@
+{
+  "path": "packages/cli/src/lib/core/broker/direct-fallback.ts",
+  "symbol": "node:child_process",
+  "category": "imperative-fallback",
+  "reason": "spawns local harness CLI asynchronously when the local broker is unavailable on non-security failures",
+  "owner": "cli"
+}

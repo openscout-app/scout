@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, test } from "bun:test";
@@ -208,6 +208,7 @@ async function connectTestServer(options: {
   searchAgentsDelayMs?: number;
   onSearchAgentsBrokerUrl?: (brokerUrl: string | undefined) => void;
   addressServiceDeps?: AddressQueryServiceDeps;
+  toolUseQueryDeps?: NonNullable<Parameters<typeof createScoutMcpServer>[0]["dependencies"]>["toolUseQueryDeps"];
   onRefreshRequested?: () => void;
   onMeshOverviewCalled?: () => void;
   onCrewSummaryCalled?: () => void;
@@ -242,16 +243,17 @@ async function connectTestServer(options: {
       OPENSCOUT_MCP_ENABLE_NOTIFICATIONS: "1",
     },
     dependencies: {
+      ...(options.toolUseQueryDeps ? { toolUseQueryDeps: options.toolUseQueryDeps } : {}),
       resolveBrokerUrl: () => options.brokerUrl ?? "http://127.0.0.1:43110",
       resolveSenderId: async () => senderId,
       getLocalNode: async () => ({ id: "node-local", name: "local", hostName: "local" }),
       loadMeshOverview: async () => {
         options.onMeshOverviewCalled?.();
-        throw new Error("loadMeshOverview must never be called from scout_query");
+        throw new Error("loadMeshOverview must never be called from query");
       },
       loadCrewSummary: async () => {
         options.onCrewSummaryCalled?.();
-        throw new Error("loadCrewSummary must never be called from scout_query");
+        throw new Error("loadCrewSummary must never be called from query");
       },
       searchAgents: async (input) => {
         options.onSearchAgentsBrokerUrl?.(input.brokerUrl);
@@ -333,7 +335,7 @@ async function connectTestServer(options: {
       addressServiceDeps: options.addressServiceDeps,
       scoutAskHandler: options.askHandlerImpl ?? (async () => {
         options.onAskCalled?.();
-        throw new Error("scoutAskHandler must never be reachable from scout_query");
+        throw new Error("scoutAskHandler must never be reachable from query");
       }),
     },
   });
@@ -363,7 +365,7 @@ afterEach(() => {
   }
 });
 
-describe("providers and scout_query MCP tools", () => {
+describe("providers and query MCP tools", () => {
   test("providers tool reports self posture, peer headroom, advice, and watch lifecycle", async () => {
     const harness = await connectTestServer({ profile: "default", claudeRemaining: 12, codexRemaining: 86 });
     try {
@@ -412,21 +414,21 @@ describe("providers and scout_query MCP tools", () => {
     }
   });
 
-  test("scout_code is removed, scout_query is opt-in only, and neither is in defaults or hosted mcp:core", async () => {
+  test("scout_code is removed, query is opt-in only, and neither is in defaults or hosted mcp:core", async () => {
     expect(SCOUT_MCP_LOCAL_DEFAULT_TOOLS).not.toContain("scout_code");
-    expect(SCOUT_MCP_LOCAL_DEFAULT_TOOLS).not.toContain("scout_query");
+    expect(SCOUT_MCP_LOCAL_DEFAULT_TOOLS).not.toContain("query");
     expect(SCOUT_MCP_CORE_TOOL_NAMES).not.toContain("scout_code");
-    expect(SCOUT_MCP_CORE_TOOL_NAMES).not.toContain("scout_query");
+    expect(SCOUT_MCP_CORE_TOOL_NAMES).not.toContain("query");
 
     const defHarness = await connectTestServer({ profile: "default" });
     try {
       const names = (await defHarness.client.listTools()).tools.map((t) => t.name);
       expect(names).not.toContain("scout_code");
-      expect(names).not.toContain("scout_query");
+      expect(names).not.toContain("query");
 
       const callOld = await defHarness.client.callTool({ name: "scout_code", arguments: {} });
       expect(callOld.isError).toBe(true);
-      const callOptIn = await defHarness.client.callTool({ name: "scout_query", arguments: { describe: "all" } });
+      const callOptIn = await defHarness.client.callTool({ name: "query", arguments: { describe: "all" } });
       expect(callOptIn.isError).toBe(true);
     } finally {
       await defHarness.close();
@@ -434,7 +436,7 @@ describe("providers and scout_query MCP tools", () => {
 
     const queryHarness = await connectTestServer({ profile: "query" });
     try {
-      const tool = (await queryHarness.client.listTools()).tools.find((t) => t.name === "scout_query");
+      const tool = (await queryHarness.client.listTools()).tools.find((t) => t.name === "query");
       expect(tool).toBeDefined();
       expect(tool?.annotations).toEqual({
         readOnlyHint: true,
@@ -447,13 +449,13 @@ describe("providers and scout_query MCP tools", () => {
     }
   });
 
-  test("scout_query supports zero-arg bounded brief, enforces code/describe mutual exclusion, and maintains grant parity", async () => {
+  test("query supports zero-arg bounded brief, enforces code/describe mutual exclusion, and maintains grant parity", async () => {
     const harness = await connectTestServer({
-      toolFilter: (name) => name === "scout_query" || name === "whoami",
+      toolFilter: (name) => name === "query" || name === "whoami",
     });
     try {
       // Zero-arg `{}` returns bounded local brief strictly scoped to enabled grants (only whoami here).
-      const zeroArg = await harness.client.callTool({ name: "scout_query", arguments: {} });
+      const zeroArg = await harness.client.callTool({ name: "query", arguments: {} });
       expect(zeroArg.isError).not.toBe(true);
       const brief = zeroArg.structuredContent as Record<string, any>;
       expect(brief.ok).toBe(true);
@@ -473,28 +475,28 @@ describe("providers and scout_query MCP tools", () => {
       expect(briefText.trim().startsWith("{")).toBe(false);
 
       const both = await harness.client.callTool({
-        name: "scout_query",
+        name: "query",
         arguments: { describe: "all", code: "return 1;" },
       });
       expect(both.isError).toBe(true);
       expect((both.structuredContent as { field?: string }).field).toBe("describe");
 
       const whitespaceBoth = await harness.client.callTool({
-        name: "scout_query",
+        name: "query",
         arguments: { describe: "core", code: "   " },
       });
       expect(whitespaceBoth.isError).toBe(true);
       expect((whitespaceBoth.structuredContent as { field?: string }).field).toBe("describe");
 
       const blankCode = await harness.client.callTool({
-        name: "scout_query",
+        name: "query",
         arguments: { code: "   \n\t " },
       });
       expect(blankCode.isError).toBe(true);
       expect((blankCode.structuredContent as { field?: string }).field).toBe("code");
 
       const described = await harness.client.callTool({
-        name: "scout_query",
+        name: "query",
         arguments: { describe: "all" },
       });
       expect(described.isError).not.toBe(true);
@@ -514,7 +516,7 @@ describe("providers and scout_query MCP tools", () => {
       expect(apiText).not.toContain("ask(");
 
       const probe = await harness.client.callTool({
-        name: "scout_query",
+        name: "query",
         arguments: {
           code: `
             return {
@@ -540,7 +542,7 @@ describe("providers and scout_query MCP tools", () => {
     }
   });
 
-  test("scout_query agents and whoami return local candidates with exact projected fields and per-request brokerUrl without mesh or crew lookups", async () => {
+  test("query agents and whoami return local candidates with exact projected fields and per-request brokerUrl without mesh or crew lookups", async () => {
     let meshCalls = 0;
     let crewCalls = 0;
     let seenBrokerUrl: string | undefined;
@@ -552,7 +554,7 @@ describe("providers and scout_query MCP tools", () => {
     });
     try {
       const res = await harness.client.callTool({
-        name: "scout_query",
+        name: "query",
         arguments: {
           code: `
             const me = await scout.whoami();
@@ -594,7 +596,7 @@ describe("providers and scout_query MCP tools", () => {
     }
   });
 
-  test("scout_query providers.snapshot and advise are strictly pure and never fall back to OPENSCOUT_AGENT watches", async () => {
+  test("query providers.snapshot and advise are strictly pure and never fall back to OPENSCOUT_AGENT watches", async () => {
     let refreshCalls = 0;
     const watchStorePath = makeWatchStorePath();
     const harness = await connectTestServer({
@@ -614,7 +616,7 @@ describe("providers and scout_query MCP tools", () => {
 
       harness.setBalances(10, 90);
       const queried = await harness.client.callTool({
-        name: "scout_query",
+        name: "query",
         arguments: {
           code: `
             const snap = await scout.providers.snapshot();
@@ -710,7 +712,7 @@ describe("providers and scout_query MCP tools", () => {
     });
     try {
       const res = await agentOnly.client.callTool({
-        name: "scout_query",
+        name: "query",
         arguments: {
           code: `
             const snap = await scout.providers.snapshot();
@@ -728,7 +730,7 @@ describe("providers and scout_query MCP tools", () => {
     }
   });
 
-  test("scout_query enforces local metadata only for sessions, positive requester ownership for flights, and propagates broker errors", async () => {
+  test("query enforces local metadata only for sessions, positive requester ownership for flights, and propagates broker errors", async () => {
     const flights: ScoutFlightRecord[] = [
       {
         id: "flt-own-1",
@@ -777,7 +779,7 @@ describe("providers and scout_query MCP tools", () => {
     const harness = await connectTestServer({ profile: "query", senderId: "test-agent", flights });
     try {
       const res = await harness.client.callTool({
-        name: "scout_query",
+        name: "query",
         arguments: {
           code: `
             const sessions = await scout.sessions({ activeOnly: true });
@@ -824,7 +826,7 @@ describe("providers and scout_query MCP tools", () => {
     });
     try {
       const res = await unattributed.client.callTool({
-        name: "scout_query",
+        name: "query",
         arguments: { code: "return await scout.flights();" },
       });
       expect(res.isError).not.toBe(true);
@@ -886,7 +888,7 @@ describe("providers and scout_query MCP tools", () => {
     });
     try {
       const res = await managedFlagOnly.client.callTool({
-        name: "scout_query",
+        name: "query",
         arguments: {
           code: `
             const listed = await scout.flights();
@@ -915,7 +917,7 @@ describe("providers and scout_query MCP tools", () => {
     });
     try {
       const res = await agentScoped.client.callTool({
-        name: "scout_query",
+        name: "query",
         arguments: { code: `return await scout.flights({ state: "completed" });` },
       });
       expect(res.isError).not.toBe(true);
@@ -937,7 +939,7 @@ describe("providers and scout_query MCP tools", () => {
     });
     try {
       const res = await downBroker.client.callTool({
-        name: "scout_query",
+        name: "query",
         arguments: { code: "return await scout.flights();" },
       });
       expect(res.isError).toBe(true);
@@ -952,7 +954,7 @@ describe("providers and scout_query MCP tools", () => {
     }
   });
 
-  test("shared MCP connections preserve per-client identity, sessions broker, and scoped /v1/flights inside scout_query worker callbacks", async () => {
+  test("shared MCP connections preserve per-client identity, sessions broker, and scoped /v1/flights inside query worker callbacks", async () => {
     const seenPathsOne: string[] = [];
     const seenPathsTwo: string[] = [];
     const brokerOne = Bun.serve({
@@ -1113,8 +1115,8 @@ describe("providers and scout_query MCP tools", () => {
         return { me, sessions, flights };
       `;
       const [resOne, resTwo] = await Promise.all([
-        clientOne.callTool({ name: "scout_query", arguments: { code: snippet } }),
-        clientTwo.callTool({ name: "scout_query", arguments: { code: snippet } }),
+        clientOne.callTool({ name: "query", arguments: { code: snippet } }),
+        clientTwo.callTool({ name: "query", arguments: { code: snippet } }),
       ]);
       expect(resOne.isError).not.toBe(true);
       expect(resTwo.isError).not.toBe(true);
@@ -1151,7 +1153,7 @@ describe("providers and scout_query MCP tools", () => {
     }
   });
 
-  test("scout_query address helpers are local-only, return structured diffs without cliCommand, match describe types, and require explicit grant actions", async () => {
+  test("query address helpers are local-only, return structured diffs without cliCommand, match describe types, and require explicit grant actions", async () => {
     const storeDir = makeTempDir();
     const storeOptions = { supportDirectory: storeDir };
     upsertA2AExposurePolicy(
@@ -1174,7 +1176,7 @@ describe("providers and scout_query MCP tools", () => {
     });
     try {
       const result = await harness.client.callTool({
-        name: "scout_query",
+        name: "query",
         arguments: {
           code: `
             const listed = await scout.address.list();
@@ -1233,7 +1235,7 @@ describe("providers and scout_query MCP tools", () => {
       expect(Object.keys(readA2AExposureStore(storeOptions))).toEqual(["vox"]);
 
       const missingActions = await harness.client.callTool({
-        name: "scout_query",
+        name: "query",
         arguments: {
           code: `return await scout.address.previewGrant({ target: "vox", principal: "acct_teammate" });`,
         },
@@ -1248,7 +1250,7 @@ describe("providers and scout_query MCP tools", () => {
     }
   });
 
-  test("scout_query rejects unknown/hidden options and classifies timeouts, truncation, and ordinary errors explicitly", async () => {
+  test("query rejects unknown/hidden options and classifies timeouts, truncation, and ordinary errors explicitly", async () => {
     const harness = await connectTestServer({ profile: "query", searchAgentsDelayMs: 1_500 });
     try {
       const cases = [
@@ -1259,7 +1261,7 @@ describe("providers and scout_query MCP tools", () => {
         { code: `return await scout.providers.snapshot({ refresh: true });`, op: "providers.snapshot", field: "refresh" },
       ];
       for (const c of cases) {
-        const res = await harness.client.callTool({ name: "scout_query", arguments: { code: c.code } });
+        const res = await harness.client.callTool({ name: "query", arguments: { code: c.code } });
         expect(res.isError).toBe(true);
         const sc = res.structuredContent as { operation?: string; field?: string; retryable: boolean; truncated: boolean };
         expect(sc.operation).toBe(c.op);
@@ -1269,13 +1271,13 @@ describe("providers and scout_query MCP tools", () => {
       }
 
       // Empty result: ok=true, truncated=false.
-      const empty = await harness.client.callTool({ name: "scout_query", arguments: { code: "return [];" } });
+      const empty = await harness.client.callTool({ name: "query", arguments: { code: "return [];" } });
       expect(empty.isError).not.toBe(true);
       expect(empty.structuredContent).toMatchObject({ ok: true, value: [], truncated: false });
 
       // Ordinary error mentioning "65536" must NOT be misclassified as truncated.
       const ordinary = await harness.client.callTool({
-        name: "scout_query",
+        name: "query",
         arguments: { code: `throw new Error("port 65536 out of range");` },
       });
       expect(ordinary.isError).toBe(true);
@@ -1283,7 +1285,7 @@ describe("providers and scout_query MCP tools", () => {
 
       // Real 1s sandbox timeout sets retryable=true, truncated=false.
       const timedOut = await harness.client.callTool({
-        name: "scout_query",
+        name: "query",
         arguments: { code: `return await scout.agents({ query: "codex" });`, timeoutMs: 1_000 },
       });
       expect(timedOut.isError).toBe(true);
@@ -1291,7 +1293,7 @@ describe("providers and scout_query MCP tools", () => {
 
       // Oversized return (> 64 KiB): ok=false, truncated=true, retryable=false.
       const huge = await harness.client.callTool({
-        name: "scout_query",
+        name: "query",
         arguments: { code: `return "x".repeat(70000);` },
       });
       expect(huge.isError).toBe(true);
@@ -1308,7 +1310,7 @@ describe("providers and scout_query MCP tools", () => {
     });
     try {
       const caught = await harness.client.callTool({
-        name: "scout_query",
+        name: "query",
         arguments: {
           code: `
             try {
@@ -1340,7 +1342,7 @@ describe("providers and scout_query MCP tools", () => {
 
       // Uncaught operation errors still preserve structured metadata on the outer envelope.
       const uncaught = await harness.client.callTool({
-        name: "scout_query",
+        name: "query",
         arguments: { code: `return await scout.flights();` },
       });
       expect(uncaught.isError).toBe(true);
@@ -1353,7 +1355,7 @@ describe("providers and scout_query MCP tools", () => {
 
       // ES modules with `export default` in comments or named self-referencing default functions work without rewriting.
       const commentModule = await harness.client.callTool({
-        name: "scout_query",
+        name: "query",
         arguments: { code: `/*\nexport default async () => 0;\n*/\nexport default async function solve({ scout }) { return solve.name === "solve" ? 42 : 0; }` },
       });
       expect(commentModule.isError).not.toBe(true);
@@ -1361,7 +1363,7 @@ describe("providers and scout_query MCP tools", () => {
 
       // Guest prototype pollution (Object.prototype AND WeakMap.prototype) cannot spoof structured host error classification.
       const spoofed = await harness.client.callTool({
-        name: "scout_query",
+        name: "query",
         arguments: {
           code: `
             Object.prototype.__scoutQueryPayload = { operation: "flights", retryable: true, message: "spoofed" };
@@ -1384,22 +1386,22 @@ describe("providers and scout_query MCP tools", () => {
     expect(coord).not.toContain("scua_browser_");
     expect(coord).not.toContain("scua_drive_");
     expect(coord).not.toContain("scua_wm_");
-    expect(coord).not.toContain("`scout_query`");
+    expect(coord).not.toContain("`query`");
 
     const coordQuery = buildScoutMcpInstructions(resolveLocalMcpProfile("coordination,query").includes, { env: {} });
     expect(coordQuery).toContain("`ask`");
-    expect(coordQuery).toContain("`scout_query`");
+    expect(coordQuery).toContain("`query`");
     expect(coordQuery).not.toContain("scua_");
 
     const compQuery = buildScoutMcpInstructions(resolveLocalMcpProfile("computer,query").includes, { env: {} });
     expect(compQuery).toContain("scua_browser_open");
     expect(compQuery).toContain("scua_drive_begin");
-    expect(compQuery).toContain("`scout_query`");
+    expect(compQuery).toContain("`query`");
     expect(compQuery).not.toContain("`ask`");
 
     const compTasks = buildScoutMcpInstructions(resolveLocalMcpProfile("computer,tasks").includes, { env: {} });
     expect(compTasks).toContain("scua_drive_begin");
-    expect(compTasks).toContain("`scout_board_read`");
+    expect(compTasks).toContain("`board_read`");
     expect(compTasks).not.toContain("`ask`");
 
     const browserOnly = buildScoutMcpInstructions((name) => name === "scua_browser_open", { env: {} });
@@ -1408,22 +1410,22 @@ describe("providers and scout_query MCP tools", () => {
     expect(browserOnly).not.toContain("scua_drive_");
     expect(browserOnly).not.toContain("scua_wm_");
 
-    const getOnly = buildScoutMcpInstructions((name) => name === "invocations_get", { env: {} });
-    expect(getOnly).toContain("`invocations_get`");
-    expect(getOnly).not.toContain("`invocations_wait`");
+    const getOnly = buildScoutMcpInstructions((name) => name === "flight_get", { env: {} });
+    expect(getOnly).toContain("`flight_get`");
+    expect(getOnly).not.toContain("`wait`");
     expect(getOnly).not.toContain("`ask`");
 
-    const boardReadOnly = buildScoutMcpInstructions((name) => name === "scout_board_read", { env: {} });
-    expect(boardReadOnly).toContain("`scout_board_read`");
-    expect(boardReadOnly).not.toContain("`scout_task_claim`");
-    expect(boardReadOnly).not.toContain("`scout_task_release`");
+    const boardReadOnly = buildScoutMcpInstructions((name) => name === "board_read", { env: {} });
+    expect(boardReadOnly).toContain("`board_read`");
+    expect(boardReadOnly).not.toContain("`task_claim`");
+    expect(boardReadOnly).not.toContain("`task_release`");
 
     const replyOnly = buildScoutMcpInstructions((name) => name === "reply", { env: {} });
     expect(replyOnly).toContain("`reply`");
     expect(replyOnly).not.toContain("`ask`");
-    expect(replyOnly).not.toContain("`invocations_wait`");
+    expect(replyOnly).not.toContain("`wait`");
 
-    const queryOnly = buildScoutMcpInstructions((name) => name === "scout_query", { env: {} });
+    const queryOnly = buildScoutMcpInstructions((name) => name === "query", { env: {} });
     expect(queryOnly).toBe(SCOUT_QUERY_MCP_INSTRUCTIONS);
 
     const computer = buildScoutMcpInstructions(resolveLocalMcpProfile("computer").includes, { env: {} });
@@ -1441,42 +1443,16 @@ describe("providers and scout_query MCP tools", () => {
       fetch(req) {
         const url = new URL(req.url);
         seen.push(`${url.pathname}${url.search}`);
-        if (url.pathname === "/health") {
-          return Response.json({ ok: true, nodeId, counts: { nodes: 1, actors: 1, agents: 1, conversations: 0, messages: 0, flights: 0, collaborationRecords: 0 } });
-        }
-        if (url.pathname === "/v1/node") {
-          return Response.json({ id: nodeId, name: nodeId, hostName: nodeId });
-        }
-        if (url.pathname === "/v1/snapshot") {
-          return Response.json({
-            nodes: { [nodeId]: { id: nodeId, name: nodeId, hostName: nodeId } },
-            actors: {},
-            agents: {
-              [agentId]: {
-                id: agentId,
-                definitionId: agentId,
-                displayName: `Agent ${agentId}`,
-                handle: agentId,
-                selector: `@${agentId}`,
-                defaultSelector: `@${agentId}`,
-              },
-            },
-            endpoints: {
-              [`ep-${agentId}`]: {
-                id: `ep-${agentId}`,
-                agentId,
-                nodeId,
-                harness: "codex",
-                state: "idle",
-              },
-            },
-            conversations: {},
-            messages: {},
-            flights: {},
-            invocations: {},
-            collaborationRecords: {},
-          });
-        }
+        const head = { nodeId, storeId: "store", storeEpoch: 1, seq: 1, minSeq: 0, schemaVersion: 1 };
+        if (url.pathname === "/v1/head") return Response.json(head);
+        const page = (item: unknown) => Response.json({ items: [item], hasMore: false, nextCursor: null, head });
+        if (url.pathname === "/v1/nodes") return page({ id: nodeId, name: nodeId, hostName: nodeId });
+        if (url.pathname === "/v1/actor") return page({
+          id: agentId, kind: "agent", displayName: `Agent ${agentId}`, handle: agentId, authorityNodeId: nodeId,
+        });
+        if (url.pathname === "/v1/endpoint") return page({
+          id: `ep-${agentId}`, actorId: agentId, nodeId, harness: "codex", state: "idle",
+        });
         if (url.pathname === "/v1/roster") {
           return Response.json({ agents: [] });
         }
@@ -1510,8 +1486,8 @@ describe("providers and scout_query MCP tools", () => {
       expect(results.some((entry) => entry.agentId === "agent-a")).toBe(false);
       // Zero requests leaked to process-default broker A.
       expect(seenA).toEqual([]);
-      // Explicit broker B saw at most 1 snapshot and 1 roster read.
-      expect(seenB.filter((path) => path.startsWith("/v1/snapshot")).length).toBeLessThanOrEqual(1);
+      expect(seenB.filter(path => path.startsWith("/v1/actor"))).toHaveLength(1);
+      expect(seenB.some(path => /^\/v1\/(snapshot|message|flight|invocation)/.test(path))).toBe(false);
       expect(seenB.filter((path) => path.startsWith("/v1/roster")).length).toBeLessThanOrEqual(1);
     } finally {
       if (prevBrokerUrl === undefined) delete process.env.OPENSCOUT_BROKER_URL;
@@ -1527,7 +1503,7 @@ describe("providers and scout_query MCP tools", () => {
     }
   });
 
-  test("scout_query flights forwards state filter, reports truncated when older backend truncates, and never widens session flightId lookup to agent scope", async () => {
+  test("query flights forwards state filter, reports truncated when older backend truncates, and never widens session flightId lookup to agent scope", async () => {
     const seenFilters: Array<{ requesterSessionId?: string; requesterId?: string; flightId?: string; state?: string; limit?: number }> = [];
     const harness = await connectTestServer({
       profile: "query",
@@ -1572,7 +1548,7 @@ describe("providers and scout_query MCP tools", () => {
 
     try {
       const res = await harness.client.callTool({
-        name: "scout_query",
+        name: "query",
         arguments: {
           code: `
             const filtered = await scout.flights({ state: "failed", limit: 10 });
@@ -1619,7 +1595,7 @@ describe("providers and scout_query MCP tools", () => {
     });
     try {
       const res = await agentOnlyHarness.client.callTool({
-        name: "scout_query",
+        name: "query",
         arguments: { code: `return await scout.flights({ flightId: "flt-agent-only" });` },
       });
       expect(res.isError).not.toBe(true);
@@ -1632,7 +1608,7 @@ describe("providers and scout_query MCP tools", () => {
     }
   });
 
-  test("scout_query flights never inflates legacy unfiltered totalMatched and never routes an explicit HTTP broker over a stale UDS socket", async () => {
+  test("query flights never inflates legacy unfiltered totalMatched and never routes an explicit HTTP broker over a stale UDS socket", async () => {
     // 1. Legacy broker without stateFiltered: true returns 200 failed flights out of 250 unfiltered total.
     const legacyFlights: ScoutFlightRecord[] = Array.from({ length: 200 }, (_, i) => ({
       id: `flt-failed-${i}`,
@@ -1653,7 +1629,7 @@ describe("providers and scout_query MCP tools", () => {
     });
     try {
       const res = await legacyHarness.client.callTool({
-        name: "scout_query",
+        name: "query",
         arguments: { code: `return await scout.flights({ state: "failed", limit: 10 });` },
       });
       expect(res.isError).not.toBe(true);
@@ -1685,7 +1661,7 @@ describe("providers and scout_query MCP tools", () => {
     });
     try {
       const res = await exactLegacyHarness.client.callTool({
-        name: "scout_query",
+        name: "query",
         arguments: { code: `return await scout.flights({ state: "failed", limit: 10 });` },
       });
       expect(res.isError).not.toBe(true);
@@ -1743,7 +1719,7 @@ describe("providers and scout_query MCP tools", () => {
       });
       try {
         const res = await explicitBrokerHarness.client.callTool({
-          name: "scout_query",
+          name: "query",
           arguments: { code: `return await scout.flights();` },
         });
         expect(res.isError).not.toBe(true);
@@ -1767,7 +1743,7 @@ describe("providers and scout_query MCP tools", () => {
       });
       try {
         const res = await inverseBrokerHarness.client.callTool({
-          name: "scout_query",
+          name: "query",
           arguments: { code: `return await scout.flights();` },
         });
         expect(res.isError).not.toBe(true);
@@ -1788,7 +1764,7 @@ describe("providers and scout_query MCP tools", () => {
     }
   });
 
-  test("lean profile exposes 5 tools, authorizes full read-only scout_query grants, and enforces zero-arg brief budget", async () => {
+  test("lean profile exposes 5 tools, authorizes full read-only query grants, and enforces zero-arg brief budget", async () => {
     const harness = await connectTestServer({
       profile: "lean",
       searchAgentsDelayMs: 180,
@@ -1797,20 +1773,20 @@ describe("providers and scout_query MCP tools", () => {
       const listed = await harness.client.listTools();
       expect(listed.tools.map((t) => t.name).sort()).toEqual([
         "ask",
-        "invocations_wait",
+        "query",
         "reply",
-        "scout_query",
         "show",
+        "wait",
       ]);
 
-      const queryTool = listed.tools.find((t) => t.name === "scout_query")!;
+      const queryTool = listed.tools.find((t) => t.name === "query")!;
       expect(queryTool.description).toContain("Promise.all([scout.agents(");
       expect(queryTool.description).toContain("`{}`");
 
       // Zero-arg brief under tight budget returns partial coverage without hanging.
       const started = performance.now();
       const partialRes = await harness.client.callTool({
-        name: "scout_query",
+        name: "query",
         arguments: { timeoutMs: 60 },
       });
       expect(performance.now() - started).toBeLessThan(170);
@@ -1825,7 +1801,7 @@ describe("providers and scout_query MCP tools", () => {
 
       // Code mode inside `lean` can join agents + sessions in one Promise.all call.
       const joinedRes = await harness.client.callTool({
-        name: "scout_query",
+        name: "query",
         arguments: {
           code: `const [a, s] = await Promise.all([scout.agents({ limit: 5 }), scout.sessions({ limit: 5 })]); return { agents: a.candidates.map(c => c.agentId), sessions: s.sessions.length };`,
         },
@@ -1862,7 +1838,7 @@ describe("providers and scout_query MCP tools", () => {
               { selector: "id:rev-c", agentId: "rev-c", label: "@reviewer" },
             ],
             next: {
-              tool: "agents_resolve",
+              tool: "agent_resolve",
               arguments: { label: "ambiguous-name" },
               reason: "ambiguous-name matches multiple agents. Retry with one of: reviewer.alpha, id:rev-b, id:rev-c.",
             },
@@ -1967,7 +1943,7 @@ describe("providers and scout_query MCP tools", () => {
       createScoutMcpServer({
         defaultCurrentDirectory: repoDir,
         profile: resolveLocalMcpProfile("lean"),
-        toolFilter: (name) => name === "scout_query",
+        toolFilter: (name) => name === "query",
       }),
     ).toThrow(/Conflicting MCP policy/u);
 
@@ -2075,7 +2051,7 @@ describe("providers and scout_query MCP tools", () => {
       await parityServer.connect(st);
       await parityClient.connect(ct);
       try {
-        const res = await parityClient.callTool({ name: "scout_query", arguments: {} });
+        const res = await parityClient.callTool({ name: "query", arguments: {} });
         const brief = res.structuredContent as Record<string, any>;
         expect(brief.flights.flights.map((f: any) => f.id)).toEqual(["flt-mine"]);
         expect(brief.flights.totalMatched).toBe(1);
@@ -2128,7 +2104,7 @@ describe("providers and scout_query MCP tools", () => {
       });
       try {
         const listRes = await legacyHarness.client.callTool({
-          name: "scout_query",
+          name: "query",
           arguments: { code: "return await scout.flights();" },
         });
         expect(listRes.isError).toBe(true);
@@ -2139,7 +2115,7 @@ describe("providers and scout_query MCP tools", () => {
         });
 
         const byIdRes = await legacyHarness.client.callTool({
-          name: "scout_query",
+          name: "query",
           arguments: { code: `return await scout.flights({ flightId: "flt-causal-same-agent" });` },
         });
         expect(byIdRes.isError).toBe(true);
@@ -2150,7 +2126,7 @@ describe("providers and scout_query MCP tools", () => {
         });
 
         const briefRes = await legacyHarness.client.callTool({
-          name: "scout_query",
+          name: "query",
           arguments: {},
         });
         expect(briefRes.isError).not.toBe(true);
@@ -2163,7 +2139,7 @@ describe("providers and scout_query MCP tools", () => {
       }
     }
 
-    // 9. Production zero-arg scout_query({}) consumes GET /v1/brief in ONE round trip, runs whoami in parallel
+    // 9. Production zero-arg query({}) consumes GET /v1/brief in ONE round trip, runs whoami in parallel
     // (slow sender never starves broker sections), finds exact flightId beyond 200-item pagination without
     // widening scope, and projects waitingOnKind + metadata.labels identically to runtime /v1/brief.
     const manyFlights: Record<string, any> = {};
@@ -2269,7 +2245,7 @@ describe("providers and scout_query MCP tools", () => {
       await unifiedClient.connect(ct);
       try {
         // 9a. Tight 80ms budget: whoami times out at 150ms, yet /v1/brief agents/sessions/flights still succeed in ONE request!
-        const res = await unifiedClient.callTool({ name: "scout_query", arguments: { timeoutMs: 80 } });
+        const res = await unifiedClient.callTool({ name: "query", arguments: { timeoutMs: 80 } });
         const brief = res.structuredContent as Record<string, any>;
         expect(seenUnifiedPaths.filter((p) => p.startsWith("/v1/brief"))).toHaveLength(1);
         expect(seenUnifiedPaths.some((p) => p.startsWith("/v1/snapshot"))).toBe(false);
@@ -2283,7 +2259,7 @@ describe("providers and scout_query MCP tools", () => {
         // 9b. Exact flightId beyond 200-item pagination returns oldest flight (`flt-seq-0`) with waitingOnKind="approval" + metadata labels,
         // while another session's flight under the SAME agent (`flt-same-agent-other-sess`) returns empty!
         const lookupRes = await unifiedClient.callTool({
-          name: "scout_query",
+          name: "query",
           arguments: {
             code: `
               const oldest = await scout.flights({ flightId: "flt-seq-0" });
@@ -2332,14 +2308,14 @@ describe("providers and scout_query MCP tools", () => {
     });
     try {
       const within200 = await prevGenHarness.client.callTool({
-        name: "scout_query",
+        name: "query",
         arguments: { code: `return await scout.flights({ flightId: "flt-seq-208" });` },
       });
       expect(within200.isError).not.toBe(true);
       expect((within200.structuredContent as { value: any }).value.flights.map((f: any) => f.id)).toEqual(["flt-seq-208"]);
 
       const beyond200 = await prevGenHarness.client.callTool({
-        name: "scout_query",
+        name: "query",
         arguments: { code: `return await scout.flights({ flightId: "flt-seq-0" });` },
       });
       expect(beyond200.isError).toBe(true);
@@ -2435,7 +2411,7 @@ describe("providers and scout_query MCP tools", () => {
         // Exactly 200 flights with totalMatched=200: genuine miss returns empty, NOT an error.
         legacyMode = "exact-200";
         const exact200Miss = await legacyPagClient.callTool({
-          name: "scout_query",
+          name: "query",
           arguments: { code: `return await scout.flights({ flightId: "flt-nonexistent" });` },
         });
         expect(exact200Miss.isError).not.toBe(true);
@@ -2444,7 +2420,7 @@ describe("providers and scout_query MCP tools", () => {
         // Initial page empty with truncated=true triggers compat read and recovers flight.
         legacyMode = "initial-empty-truncated";
         const recoveredTrunc = await legacyPagClient.callTool({
-          name: "scout_query",
+          name: "query",
           arguments: { code: `return await scout.flights({ flightId: ${JSON.stringify(sortedMany[0].id)} });` },
         });
         expect(recoveredTrunc.isError).not.toBe(true);
@@ -2453,7 +2429,7 @@ describe("providers and scout_query MCP tools", () => {
         // Compat page capped at 50 with truncated=true and no totalMatched fails closed.
         legacyMode = "compat-50-truncated";
         const compatTruncFail = await legacyPagClient.callTool({
-          name: "scout_query",
+          name: "query",
           arguments: { code: `return await scout.flights({ flightId: "flt-seq-0" });` },
         });
         expect(compatTruncFail.isError).toBe(true);
@@ -2462,7 +2438,7 @@ describe("providers and scout_query MCP tools", () => {
         // Initial page reports totalMatched=210, compat page returns 50 without totalMatched -> fails closed.
         legacyMode = "total-210-compat-50-no-total";
         const inheritedTotalFail = await legacyPagClient.callTool({
-          name: "scout_query",
+          name: "query",
           arguments: { code: `return await scout.flights({ flightId: "flt-seq-0" });` },
         });
         expect(inheritedTotalFail.isError).toBe(true);
@@ -2471,7 +2447,7 @@ describe("providers and scout_query MCP tools", () => {
         // Initial page reports truncated=true ([flt-1]), compat page fails to expand ([flt-1], no metadata) -> fails closed.
         legacyMode = "initial-truncated-compat-no-expand";
         const noExpandFail = await legacyPagClient.callTool({
-          name: "scout_query",
+          name: "query",
           arguments: { code: `return await scout.flights({ flightId: "flt-seq-0" });` },
         });
         expect(noExpandFail.isError).toBe(true);
@@ -2480,7 +2456,7 @@ describe("providers and scout_query MCP tools", () => {
         // Initial page reports truncated=true ([flt-1]), compat returns full 200 with no metadata -> fails closed.
         legacyMode = "initial-truncated-compat-200-no-meta";
         const full200NoMetaFail = await legacyPagClient.callTool({
-          name: "scout_query",
+          name: "query",
           arguments: { code: `return await scout.flights({ flightId: "flt-seq-0" });` },
         });
         expect(full200NoMetaFail.isError).toBe(true);
@@ -2620,7 +2596,7 @@ describe("providers and scout_query MCP tools", () => {
         // /v1/aliases MUST NOT even start after /v1/roster aborts.
         slowStage = "all-slow";
         const t0 = performance.now();
-        const res = await slowClient.callTool({ name: "scout_query", arguments: { timeoutMs: 80 } });
+        const res = await slowClient.callTool({ name: "query", arguments: { timeoutMs: 80 } });
         expect(performance.now() - t0).toBeLessThan(350);
         const brief = res.structuredContent as Record<string, any>;
         expect(brief.coverage.status).toBe("partial");
@@ -2641,7 +2617,7 @@ describe("providers and scout_query MCP tools", () => {
         // both MUST abort cleanly with 0 completions.
         slowStage = "aliases-and-providers-slow";
         const prevSlowStarted = startedSlowRequests;
-        const res2 = await slowClient.callTool({ name: "scout_query", arguments: { timeoutMs: 120 } });
+        const res2 = await slowClient.callTool({ name: "query", arguments: { timeoutMs: 120 } });
         const brief2 = res2.structuredContent as Record<string, any>;
         expect(brief2.coverage.sections.agents).toBe("timed_out");
         expect(brief2.coverage.sections.providers).toBe("timed_out");
@@ -2661,7 +2637,7 @@ describe("providers and scout_query MCP tools", () => {
         // Stage 3: modern /v1/brief succeeds fast while production /v1/provider-quotas stalls:
         // /v1/provider-quotas MUST abort cleanly with 0 completions.
         slowStage = "modern-brief-providers-slow";
-        const res3 = await slowClient.callTool({ name: "scout_query", arguments: { timeoutMs: 80 } });
+        const res3 = await slowClient.callTool({ name: "query", arguments: { timeoutMs: 80 } });
         const brief3 = res3.structuredContent as Record<string, any>;
         expect(brief3.coverage.sections.agents).toBe("ok");
         expect(brief3.coverage.sections.sessions).toBe("ok");
@@ -2691,7 +2667,7 @@ describe("providers and scout_query MCP tools", () => {
       else process.env.OPENSCOUT_SUPPORT_DIRECTORY = prevSupportDirForAbort;
     }
 
-    // 12. Unbound zero-arg scout_query({}) MUST mark flights "unscoped" (coverage "partial")
+    // 12. Unbound zero-arg query({}) MUST mark flights "unscoped" (coverage "partial")
     // and emit compact human/LLM-readable text in content (never raw JSON blobs).
     const unscopedHarness = await connectTestServer({
       profile: "lean",
@@ -2700,7 +2676,7 @@ describe("providers and scout_query MCP tools", () => {
       senderId: "unbound-caller",
     });
     try {
-      const unscopedRes = await unscopedHarness.client.callTool({ name: "scout_query", arguments: {} });
+      const unscopedRes = await unscopedHarness.client.callTool({ name: "query", arguments: {} });
       expect(unscopedRes.isError).not.toBe(true);
       const unscopedBrief = unscopedRes.structuredContent as Record<string, any>;
       expect(unscopedBrief.flights.ownerScope).toBe("unavailable");
@@ -2715,7 +2691,7 @@ describe("providers and scout_query MCP tools", () => {
       await unscopedHarness.close();
     }
 
-    // 13. Zero-arg scout_query({}) disambiguates shared handles inline and renders calm "Providers: none cached".
+    // 13. Zero-arg query({}) disambiguates shared handles inline and renders calm "Providers: none cached".
     const disambigHarness = await connectTestServer({
       profile: "lean",
       injectProviderIdentity: false,
@@ -2756,7 +2732,7 @@ describe("providers and scout_query MCP tools", () => {
       ],
     });
     try {
-      const res = await disambigHarness.client.callTool({ name: "scout_query", arguments: {} });
+      const res = await disambigHarness.client.callTool({ name: "query", arguments: {} });
       expect(res.isError).not.toBe(true);
       const text = (res.content as Array<{ type: string; text: string }>)[0]?.text ?? "";
       expect(text).toContain("@auditor [auditor.alpha.ab] (idle · codex · gpt-6.3-astra · sandbox-app)");
@@ -2767,9 +2743,83 @@ describe("providers and scout_query MCP tools", () => {
       await disambigHarness.close();
     }
   });
+
+  test("query exposes tools.query and tools.summary under sessions grant with describe section parity", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "scout-mcp-tool-use-"));
+    const indexPath = join(dir, "tool-use-index.sqlite");
+    const claudeRoot = join(dir, "claude");
+    mkdirSync(join(claudeRoot, "repo"), { recursive: true });
+    const nowIso = new Date(Date.now() - 60_000).toISOString();
+    writeFileSync(
+      join(claudeRoot, "repo", "sess-mcp-tools.jsonl"),
+      `${JSON.stringify({
+        type: "assistant",
+        timestamp: nowIso,
+        sessionId: "sess-mcp-tools",
+        cwd: "/workspace/demo",
+        message: {
+          content: [
+            { type: "tool_use", id: "m1", name: "mcp__scout__ask", input: { to: "codex", message: "hi" } },
+          ],
+        },
+      })}\n`,
+      "utf8",
+    );
+
+    const env: NodeJS.ProcessEnv = {
+      ...process.env,
+      HOME: dir,
+      OPENSCOUT_SUPPORT_DIRECTORY: join(dir, "state"),
+      OPENSCOUT_TAIL_CLAUDE_PROJECTS_ROOT: claudeRoot,
+      OPENSCOUT_TAIL_CODEX_SESSIONS_ROOT: join(dir, "empty-codex"),
+      OPENSCOUT_TAIL_ANTIGRAVITY_ROOT: join(dir, "empty-agy"),
+      OPENSCOUT_TAIL_KIMI_SESSIONS_ROOT: join(dir, "empty-kimi"),
+      OPENSCOUT_TAIL_GROK_SESSIONS_ROOT: join(dir, "empty-grok"),
+      OPENSCOUT_TAIL_PI_SESSIONS_ROOT: join(dir, "empty-pi"),
+      OPENSCOUT_TAIL_OPENCODE_DATA_DIR: join(dir, "empty-opencode"),
+    };
+
+    const withSessions = await connectTestServer({
+      profile: "lean",
+      toolUseQueryDeps: { env, indexPath },
+    });
+    const withoutSessions = await connectTestServer({
+      toolFilter: (name) => name === "query" || name === "whoami",
+    });
+    try {
+      const described = await withSessions.client.callTool({
+        name: "query",
+        arguments: { describe: "tools" },
+      });
+      expect(described.isError).not.toBe(true);
+      const descData = described.structuredContent as { operations: string[] };
+      expect(descData.operations).toEqual(["tools.query", "tools.summary"]);
+
+      const run = await withSessions.client.callTool({
+        name: "query",
+        arguments: {
+          code: `return await scout.tools.summary({ since: "30d" });`,
+        },
+      });
+      expect(run.isError).not.toBe(true);
+      const val = (run.structuredContent as { value: { totals: { calls: number }; revealedPreference: { scoutMcpCalls: number } } }).value;
+      expect(val.totals.calls).toBe(1);
+      expect(val.revealedPreference.scoutMcpCalls).toBe(1);
+
+      const denied = await withoutSessions.client.callTool({
+        name: "query",
+        arguments: { describe: "tools" },
+      });
+      expect((denied.structuredContent as { operations: string[] }).operations).toEqual([]);
+    } finally {
+      await withSessions.close();
+      await withoutSessions.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
 
-describe("scout_query session operations", () => {
+describe("query session operations", () => {
   const rawRef: SessionRawRef = { kind: "jsonl_span", harness: "claude", nativeSessionId: "sess-a", byteStart: 120, byteEnd: 480 };
   const session: NormalizedSession = {
     schema: NORMALIZED_SESSION_SCHEMA,
@@ -2803,7 +2853,7 @@ describe("scout_query session operations", () => {
   test("describe lists the session section and its types", async () => {
     const harness = await connectTestServer({ profile: "lean" });
     try {
-      const described = await harness.client.callTool({ name: "scout_query", arguments: { describe: "session" } });
+      const described = await harness.client.callTool({ name: "query", arguments: { describe: "session" } });
       expect(described.isError).not.toBe(true);
       const data = described.structuredContent as { operations: string[] };
       expect(data.operations).toEqual(["session.normalized", "session.raw", "session.jsonSchema"]);
@@ -2859,7 +2909,7 @@ describe("scout_query session operations", () => {
     });
     try {
       const result = await harness.client.callTool({
-        name: "scout_query",
+        name: "query",
         arguments: {
           code: `
             const s = await scout.session.normalized({ ref: "sess-a", turns: 3 });
@@ -2904,7 +2954,7 @@ describe("scout_query session operations", () => {
         "return await scout.session.raw({ rawRef: { kind: 'jsonl_span', harness: 'claude', nativeSessionId: 's', byteStart: 0, byteEnd: 9, path: '/etc/passwd' } });",
       ];
       for (const code of cases) {
-        const result = await harness.client.callTool({ name: "scout_query", arguments: { code } });
+        const result = await harness.client.callTool({ name: "query", arguments: { code } });
         expect(result.isError).toBe(true);
         expect((result.structuredContent as { error: string }).error).toContain("invalid input");
       }
@@ -2918,7 +2968,7 @@ describe("scout_query session operations", () => {
     const harness = await connectTestServer({ profile: "lean" });
     try {
       const result = await harness.client.callTool({
-        name: "scout_query",
+        name: "query",
         arguments: { code: "const s = await scout.session.jsonSchema(); return Object.keys(s.normalizedSession.properties);" },
       });
       expect(result.isError).not.toBe(true);

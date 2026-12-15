@@ -20,6 +20,7 @@ import { spawn } from "node:child_process";
 import { readMeshTrustedPeers, type MeshTrustedPeerListing } from "../lib/core/mesh/trust-service.ts";
 import { postQuantumWarnings } from "../lib/core/mesh/service.ts";
 import { resolveScoutBrokerUrl } from "../lib/core/broker/service.ts";
+import type { HostInventory } from "../lib/host/inventory.ts";
 
 /** The executing Bun, not a different executable found later on PATH. */
 export function doctorBunReport(version = process.versions.bun) {
@@ -27,7 +28,7 @@ export function doctorBunReport(version = process.versions.bun) {
     supported: supportedBunVersion(version), upgrade: "bun upgrade" };
 }
 
-export const DOCTOR_CHECK_NAMES = ["broker", "store", "native", "runtimes", "mesh-bridge", "mesh-identity", "shared-mcp", "probes", "post-quantum"] as const;
+export const DOCTOR_CHECK_NAMES = ["broker", "store", "native", "runtimes", "mesh-bridge", "mesh-identity", "shared-mcp", "probes", "post-quantum", "host"] as const;
 export type DoctorCheckName = typeof DOCTOR_CHECK_NAMES[number];
 export type DoctorCheck = {
   name: DoctorCheckName;
@@ -276,6 +277,36 @@ export function doctorPostQuantumCheck(
   };
 }
 
+/**
+ * The host inventory as one check. Retired remnants, stale processes and
+ * broken installs are impaired; drift (a duplicate copy, a service definition
+ * naming another support directory) is reported but does not impair; an
+ * otherwise clean inventory with a probe that could not answer is inconclusive.
+ */
+export function doctorHostCheck(inventory: HostInventory): DoctorCheck {
+  const name = "host" as const;
+  const next = "scout doctor --host";
+  const counts = new Map<string, number>();
+  for (const finding of inventory.findings) counts.set(finding.verdict, (counts.get(finding.verdict) ?? 0) + 1);
+  const tally = [...counts].map(([verdict, count]) => `${count} ${verdict}`).join(", ");
+  const parts = (["runtime", "desktop", "computer"] as const)
+    .map((id) => inventory.facets[id])
+    .filter((facet) => facet.install !== "not-applicable")
+    .map((facet) => `${facet.id} ${facet.install}${facet.run === "running" || facet.run === "idle" ? `/${facet.run}` : ""}`)
+    .join(", ");
+  const first = inventory.findings.find((finding) => finding.verdict === inventory.verdict);
+  if (inventory.verdict === "attention" || inventory.verdict === "stale-process" || inventory.verdict === "retired-present") {
+    return { name, state: "impaired", detail: brief(`Host ${inventory.verdict} (${tally}): ${first?.message ?? ""}`), next };
+  }
+  if (!inventory.complete) {
+    return { name, state: "inconclusive", detail: brief(`Host inventory incomplete; could not inspect ${inventory.unknown.join(", ") || "the managed-installs ledger"}. ${parts}.`), next };
+  }
+  if (inventory.verdict === "drift") {
+    return { name, state: "working", detail: brief(`Host drift (${tally}): ${first?.message ?? ""}`), next };
+  }
+  return { name, state: "working", detail: brief(`Host parts consistent: ${parts}.`) };
+}
+
 /** Internal read-only worker. Never routes through startup maintenance. */
 export async function collectDoctorCheck(name: DoctorCheckName, context: ScoutCommandContext): Promise<DoctorCheck> {
   switch (name) {
@@ -318,6 +349,10 @@ export async function collectDoctorCheck(name: DoctorCheckName, context: ScoutCo
       } catch (error) {
         return doctorPostQuantumCheck(null, error instanceof Error ? error.message : String(error));
       }
+    }
+    case "host": {
+      const { loadHostInventory } = await import("../lib/host/inventory.ts");
+      return doctorHostCheck(await loadHostInventory({ env: context.env }));
     }
     case "probes": {
       const report = await loadSystemProbeDoctorReport({ repoRoot: context.cwd });

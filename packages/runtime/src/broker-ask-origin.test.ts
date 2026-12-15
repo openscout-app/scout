@@ -37,7 +37,7 @@ test("MCP origin claims and trace context survive creation and HTTP mesh forward
       expect(receipt.isError).toBeFalsy();
       const data = receipt.structuredContent as { ok: boolean; ids: { invocationId: string } };
       expect(data.ok).toBe(true);
-      const state = await broker.getJson<RuntimeSnapshot>(source.baseUrl, "/v1/snapshot");
+      const state = await broker.readSnapshot<RuntimeSnapshot>(source.baseUrl);
       return state.invocations[data.ids.invocationId]!;
     } finally { await client.close(); await server.close(); }
   }
@@ -55,7 +55,7 @@ test("MCP origin claims and trace context survive creation and HTTP mesh forward
   } finally { globalThis.fetch = originalFetch; }
   expect(captured).toBeDefined();
   const { traceparent: _correlation, ...command } = captured!;
-  const acceptedSnapshot = await broker.getJson<RuntimeSnapshot>(source.baseUrl, "/v1/snapshot");
+  const acceptedSnapshot = await broker.readSnapshot<RuntimeSnapshot>(source.baseUrl);
   const originalFlight = Object.values(acceptedSnapshot.flights).find(flight => flight.invocationId === claimed.id)!;
   for (const header of [`00-${"c".repeat(32)}-${"d".repeat(16)}-01`, undefined, `00-${"e".repeat(32)}-${"f".repeat(16)}-01`]) {
     const response = await originalFetch(`${source.baseUrl}/v1/deliver`, {
@@ -66,7 +66,7 @@ test("MCP origin claims and trace context survive creation and HTTP mesh forward
     const receipt = await response.json() as { flight?: { id: string; invocationId: string } };
     expect(receipt.flight?.invocationId).toBe(claimed.id);
     expect(receipt.flight?.id).toBe(originalFlight.id);
-    const snapshot = await broker.getJson<RuntimeSnapshot>(source.baseUrl, "/v1/snapshot");
+    const snapshot = await broker.readSnapshot<RuntimeSnapshot>(source.baseUrl);
     expect(snapshot.invocations[claimed.id]).toEqual(claimed);
   }
   expect(claimed.origin.source).toBe("claimed");
@@ -76,7 +76,7 @@ test("MCP origin claims and trace context survive creation and HTTP mesh forward
   await broker.postJson(source.baseUrl, "/v1/endpoints", { id: "observed-caller", agentId: "operator", nodeId: source.nodeId,
     harness: "codex", transport: "codex_app_server", sessionId: "origin-native-thread", state: "active",
     metadata: { nativeSessionId: "origin-native-thread" } });
-  const parentState = await broker.waitFor(() => broker.getJson<RuntimeSnapshot>(source.baseUrl, "/v1/snapshot"),
+  const parentState = await broker.waitFor(() => broker.readSnapshot<RuntimeSnapshot>(source.baseUrl),
     state => Object.values(state.flights).some(flight => flight.invocationId === claimed.id && flight.state === "waiting"));
   const parentFlight = Object.values(parentState.flights).find(flight => flight.invocationId === claimed.id)!;
   const runningParent = { ...parentFlight, state: "running", metadata: { ...parentFlight.metadata,
@@ -88,7 +88,7 @@ test("MCP origin claims and trace context survive creation and HTTP mesh forward
   expect(child.trace).toMatchObject({ traceId: claimed.trace!.traceId, parentSpanId: claimed.trace!.spanId });
   expect(child.metadata?.completionRelation).toBeUndefined();
   await broker.postJson(source.baseUrl, "/v1/flights", { ...runningParent, state: "completed", output: "Parent finished independently.", completedAt: Date.now() });
-  const finished = await broker.getJson<RuntimeSnapshot>(source.baseUrl, "/v1/snapshot");
+  const finished = await broker.readSnapshot<RuntimeSnapshot>(source.baseUrl);
   expect(finished.flights[parentFlight.id]?.state).toBe("completed");
   expect(Object.values(finished.flights).find(flight => flight.invocationId === child.id)?.completedAt).toBeUndefined();
   const claude = await ask({ CLAUDE_CODE_SESSION_ID: "origin-claude-session" }, "Claude caller");
@@ -97,7 +97,7 @@ test("MCP origin claims and trace context survive creation and HTTP mesh forward
   const unknown = await ask({ TRACEPARENT: "00-11111111111111111111111111111111-2222222222222222-01" }, "unknown caller");
   expect(unknown.origin).toEqual({ source: "unknown" });
   expect(unknown.trace).toMatchObject({ traceId: "1".repeat(32), parentSpanId: "2".repeat(16) });
-  const state = await broker.getJson<RuntimeSnapshot>(source.baseUrl, "/v1/snapshot");
+  const state = await broker.readSnapshot<RuntimeSnapshot>(source.baseUrl);
   const bundle = buildMeshInvocationBundle(state, state.nodes[source.nodeId]!, child);
   // The same ask is received by the node that owns this fixture's target.
   bundle.agents = bundle.agents.map(item => item.id === agent.id ? { ...item, homeNodeId: destination.nodeId, authorityNodeId: destination.nodeId } : item);
@@ -108,10 +108,10 @@ test("MCP origin claims and trace context survive creation and HTTP mesh forward
     peerFetch: (base, path, init) => fetch(base + path, init),
   });
   expect(forwarded.ok).toBe(true);
-  const received = await broker.getJson<RuntimeSnapshot>(destination.baseUrl, "/v1/snapshot");
+  const received = await broker.readSnapshot<RuntimeSnapshot>(destination.baseUrl);
   expect(received.invocations[child.id]?.trace).toEqual(child.trace);
   expect(received.invocations[child.id]?.origin).toEqual(child.origin);
   const duplicate = await forwardMeshInvocation(destination.baseUrl, bundle, { peerFetch: (base, path, init) => fetch(base + path, init) });
   expect(duplicate.flight.id).toBe(forwarded.flight.id);
-  expect((await broker.getJson<RuntimeSnapshot>(destination.baseUrl, "/v1/snapshot")).invocations[child.id]?.trace).toEqual(child.trace);
+  expect((await broker.readSnapshot<RuntimeSnapshot>(destination.baseUrl)).invocations[child.id]?.trace).toEqual(child.trace);
 }, 30_000);

@@ -311,7 +311,7 @@ delete user-authored skills without explicit confirmation.
 
 | Job | HTTP | CLI | MCP |
 | --- | --- | --- | --- |
-| Local or peer list (existing) | `GET /v1/skills`, `GET /v1/mesh/skills` | `scout skills [--all] [--on <host>] [--json]` | `skills_list` |
+| Local or peer list (existing) | `GET /v1/skills`, `GET /v1/mesh/skills` | `scout skills [--all] [--on <host>] [--json]` | `skill_list` |
 | Fleet matrix & drift | `GET /v1/skills/fleet` | `scout skills show [--all] [--json]` | `skills_fleet` |
 | Guardrail check | `POST /v1/skills/check` | `scout skills check [name] [--json]` | `skills_check` |
 | Inspect remote skill | `GET /v1/mesh/skills/inspect?name=` | `scout skills inspect <name> --from <host>` | `skills_inspect` |

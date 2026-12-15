@@ -22,7 +22,7 @@ import {
   type ManualReviewBoardRoutineSaveResponse,
 } from "@openscout/protocol";
 
-import type { BrokerJournalEntry } from "./broker-journal.js";
+import type { BrokerJournalEntry } from "./broker-mutations.js";
 
 export type ManualReviewBoardRoutineStoreDeps = {
   /** The node that holds the routine. Routine IDs are unique within it. */

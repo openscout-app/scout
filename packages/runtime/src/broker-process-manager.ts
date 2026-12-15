@@ -2,7 +2,7 @@ import "./bun-bootstrap.js";
 import type { RuntimeEnv, RuntimePlatform } from "./portable-types.js";
 import { spawn, spawnSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
-import { homedir, networkInterfaces, type NetworkInterfaceInfo } from "node:os";
+import { homedir, networkInterfaces, tmpdir, type NetworkInterfaceInfo } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -69,6 +69,7 @@ export {
   type PersistedAdvertiseScopeReader,
 };
 import { readTailscaleSelfWebHostsSync } from "./tailscale.js";
+import { managedInstallSourceForPath, managedLaunchAgentInstall, recordManagedInstall } from "./managed-installs.js";
 import { OPENSCOUT_PORTS, resolveBrokerControlUrl, resolveBrokerPort } from "./local-config.js";
 import {
   expandHomePath,
@@ -81,9 +82,13 @@ import {
   type RuntimeServiceAdapterKind,
 } from "./runtime-adapters.js";
 
-/** True for paths under /tmp or /private/tmp — transient remote-install dirs. */
+/** True for paths under /tmp, /private/tmp, or os.tmpdir() — transient dirs. */
 function isTmpPath(p: string): boolean {
-  return /^\/(?:private\/)?tmp\//.test(p);
+  if (/^\/(?:private\/)?tmp(?:\/|$)/.test(p)) return true;
+  const sysTmp = tmpdir().replace(/\/+$/, "");
+  if (!sysTmp) return false;
+  const privateSysTmp = sysTmp.startsWith("/private/") ? sysTmp.slice("/private".length) : `/private${sysTmp}`;
+  return p === sysTmp || p.startsWith(`${sysTmp}/`) || p === privateSysTmp || p.startsWith(`${privateSysTmp}/`);
 }
 
 export type BrokerServiceMode = "dev" | "prod" | "custom";
@@ -366,11 +371,46 @@ export function resolveScoutBrokerControlUrl(
   return resolveBrokerControlUrl();
 }
 
+function isLoopbackBrokerHostname(hostname: string): boolean {
+  const normalized = hostname.trim().toLowerCase();
+  return normalized === "127.0.0.1"
+    || normalized === "localhost"
+    || normalized === "::1"
+    || normalized === "[::1]";
+}
+
+function isLoopbackBrokerUrlForPort(rawUrl: string, localPort: number): boolean {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== "http:" || !isLoopbackBrokerHostname(parsed.hostname)) {
+    return false;
+  }
+  if (parsed.pathname && parsed.pathname !== "/") {
+    return false;
+  }
+  const targetPort = parsed.port || "80";
+  return targetPort === String(localPort);
+}
+
 export function resolveBrokerSocketPathForBaseUrl(
   baseUrl: string,
   config: BrokerServiceConfig = resolveBrokerServiceConfig(),
 ): string | null {
   const normalized = normalizeBrokerUrl(baseUrl);
+  const explicitUrl = process.env.OPENSCOUT_BROKER_URL?.trim();
+  if (isLoopbackBrokerUrlForPort(normalized, config.brokerPort)) {
+    return config.brokerSocketPath;
+  }
+  if (explicitUrl) {
+    // An explicit OPENSCOUT_BROKER_URL targeting a remote host, HTTPS endpoint,
+    // or non-daemon port must NEVER silently redirect onto the local UDS socket,
+    // even when OPENSCOUT_BROKER_SOCKET_PATH is also set.
+    return null;
+  }
   if (
     normalized === normalizeBrokerUrl(config.brokerUrl)
     || normalized === normalizeBrokerUrl(resolveScoutBrokerControlUrl(config))
@@ -1480,7 +1520,33 @@ export async function brokerServiceStatus(config: BrokerServiceConfig = resolveB
 }
 
 export async function installBrokerService(config: BrokerServiceConfig = resolveBrokerServiceConfig()): Promise<BrokerServiceStatus> {
-  return runBrokerServiceCommand("install", config);
+  const status = await runBrokerServiceCommand("install", config);
+  await recordBrokerServiceOwnership(status, config);
+  return status;
+}
+
+/** A runtime package directory inside a git checkout (`<root>/packages/runtime`). */
+function runtimePackageIsCheckout(packageDirectory: string): boolean {
+  return existsSync(join(packageDirectory, "..", "..", ".git"));
+}
+
+/**
+ * Ledger the service definition `install` wrote. Best effort: the ledger
+ * records ownership, it never decides whether the install worked.
+ */
+async function recordBrokerServiceOwnership(status: BrokerServiceStatus, config: BrokerServiceConfig): Promise<void> {
+  if (!status.installed) return;
+  const definitionPath = status.launchAgentPath || config.launchAgentPath;
+  if (!definitionPath) return;
+  await recordManagedInstall(managedLaunchAgentInstall({
+    name: "runtime-service",
+    title: `Runtime service ${status.label || config.label}`,
+    label: status.label || config.label,
+    path: definitionPath,
+    source: managedInstallSourceForPath(config.runtimePackageDir, runtimePackageIsCheckout) ?? "local",
+    uninstallCommand: "openscout-runtime service uninstall",
+    metadata: { runtimePackageDir: config.runtimePackageDir, supportDirectory: config.supportDirectory },
+  }));
 }
 
 export async function startBrokerService(config: BrokerServiceConfig = resolveBrokerServiceConfig()): Promise<BrokerServiceStatus> {
@@ -1594,6 +1660,8 @@ export function isBrokerServiceEntrypoint(moduleUrl: string, argvEntry: string |
     && ["broker-process-manager.ts", "broker-process-manager.js", "broker-process-manager.mjs"]
       .includes(basename(modulePath));
 }
+
+export { main as runBrokerServiceMain };
 
 if (isBrokerServiceEntrypoint(import.meta.url, process.argv[1])) {
   main().catch((error) => {

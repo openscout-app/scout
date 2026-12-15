@@ -1,5 +1,6 @@
 import { registerOperatorHubTools } from "./operator-hub.ts";
 import { boardInstructions, registerBoardApp } from "./apps/board-app.ts";
+import { installScoutMcpToolAliases } from "./tool-aliases.ts";
 import {
   buildScoutQueryDescription,
   deriveScoutQueryGrantsFromToolFilter,
@@ -16,19 +17,34 @@ import {
 import { isRemoteA2AUrl } from "../lib/core/a2a/outbound.ts";
 import { claimedSessionHarness, claimedSessionId, directoryAgentSenderId, isOperatorSenderId } from "../lib/core/broker/sender.js";
 import { createHash, randomUUID } from "node:crypto";
-import { parseRosterAddress, projectFlightBriefSummary, REPLY_POINTS_CAPABILITY, REPLY_POINT_LIMITS, REPLY_POINT_STANCES, resolveRuntimeProfileFromTo, validateTaskAsk, validateTaskReply, WORK_PLAN_MODES, type AgentRosterTag, type ScoutTaskReply, type WorkPlanSpec, type WorkRunSummary, type WorkStartResponse } from "@openscout/protocol";
-import { formatScoutBrokerUnreachableMessage, requestScoutBrokerJson, ScoutBrokerHttpError, type BrokerBriefPayload } from "@openscout/runtime/client";
+import { CHECKPOINT_SHOW_MEDIA_TYPE, parseRosterAddress, projectFlightBriefSummary, REPLY_POINTS_CAPABILITY, REPLY_POINT_LIMITS, REPLY_POINT_STANCES, resolveRuntimeProfileFromTo, validateTaskAsk, validateTaskReply, WORK_PLAN_MODES, type AgentRosterTag, type ScoutTaskReply, type WorkPlanSpec, type WorkRunSummary, type WorkStartResponse } from "@openscout/protocol";
+import { execSystemFile } from "@openscout/runtime/setup";
+import { isLoopbackProofOrigin, requestScoutBrokerJson, ScoutBrokerHttpError, type BrokerBriefPayload } from "@openscout/runtime/client";
 import { resolveBrokerSocketPathForBaseUrl } from "@openscout/runtime/daemon";
 import { readTaskImage } from "../cli/task-image.ts";
 import { prepareDecision, readDecisionFile } from "../cli/decision-file.ts";
 import { readBrokerDecisions, renderDecisionView } from "../cli/commands/decision.ts";
-import { readTaskCallbackFile } from "../cli/input-file.ts";
-import { replyToScoutTask } from "../lib/core/broker/service.ts";
+import { readTaskCallbackFile, resolveMcpPromptBody } from "../cli/input-file.ts";
+import {
+  assertBrokerNodeCapability,
+  BrokerTransientError,
+  classifyAskReceiptErrorOrigin,
+  formatTargetHarnessError,
+  isBrokerTransientFailure,
+  SCOUT_ERROR_ORIGINS,
+} from "../lib/core/broker/broker-capability.ts";
+import {
+  executeDirectHarnessFallback,
+  resolveDirectHarnessFallbackPlan,
+  type DirectHarnessRunner,
+} from "../lib/core/broker/direct-fallback.ts";
+import { requireScoutDirectory, replyToScoutTask } from "../lib/core/broker/service.ts";
 import { skillClient, skillAskReceipt } from "../lib/core/broker/skill-client.ts";
 import { registerFlightCancelTool } from "./flight-cancel.ts";
 import { registerVercelBoardDispatcherTool, registerVercelBoardPlanTool } from "./vercel-board-plan.ts";
 import { readBoardForTool, registerBoardTools, type BoardToolDeps } from "./board-tools.ts";
 import { cancelScoutFlight } from "../lib/core/broker/service.ts";
+import { createCliSpineClient } from "../lib/core/broker/spine-client.ts";
 import { registerIntegrationTools } from "./integrations.ts";
 import { registerDiffTools } from "./diff-tools.ts";
 import { registerBrowserTools } from "./browser-tools.ts";
@@ -136,6 +152,8 @@ import {
 } from "@openscout/runtime";
 import { resolveHost, resolveOperatorName, resolveWebPort } from "@openscout/runtime/config";
 import { hostname } from "node:os";
+import { announcementInput, announcementResult } from "@openscout/runtime/client";
+import { sendAnnouncement } from "../lib/announce.ts";
 import * as z from "zod/v4";
 
 import {
@@ -267,11 +285,13 @@ import {
   type AddressQueryServiceDeps,
 } from "./address-service.ts";
 import {
+  createToolUseQueryOperations,
   describeScoutQueryApi,
   runScoutQuery,
   SCOUT_QUERY_DESCRIBE_SECTIONS,
   ScoutQueryOperationError,
   type ScoutQueryOperation,
+  type ToolUseCodeModeDeps,
 } from "./code-mode.ts";
 import { renderObservedSessionFleetRadar, renderObservedSessionRadar } from "../cli/commands/radar.ts";
 import { renderObservedSessionBrief } from "../cli/commands/peek.ts";
@@ -348,8 +368,8 @@ type ScoutMcpAgentAvatarMeta = {
 export type ScoutMcpAgentPickerFieldMeta = {
   kind: "agent-picker";
   selection: "single" | "multiple";
-  sourceTool: "agents_search";
-  resolveTool?: "agents_resolve";
+  sourceTool: "agent_search";
+  resolveTool?: "agent_resolve";
   sourceArguments: {
     query: { from: "value" };
     currentDirectory: { fromToolArgument: "currentDirectory" };
@@ -437,12 +457,12 @@ const scoutAgentAvatarMeta: ScoutMcpAgentAvatarMeta = {
 function createAgentPickerFieldMeta(input: {
   selection: "single" | "multiple";
   valueField: "label" | "agentId" | "sessionId";
-  resolveTool?: "agents_resolve";
+  resolveTool?: "agent_resolve";
 }): ScoutMcpAgentPickerFieldMeta {
   return {
     kind: "agent-picker",
     selection: input.selection,
-    sourceTool: "agents_search",
+    sourceTool: "agent_search",
     resolveTool: input.resolveTool,
     sourceArguments: {
       query: { from: "value" },
@@ -594,6 +614,7 @@ type InternalAgentDirectoryEntry = {
 };
 
 type ScoutMcpDependencies = {
+  openWorkPage: (url: string) => Promise<boolean>;
   replyTask: (input: ScoutTaskReply) => Promise<unknown>;
   /** Files a note with the OpenScout team (local copy first, then upload). */
   submitFeedback: (options: DiagnosticOptions) => Promise<DiagnosticReceipt>;
@@ -638,6 +659,7 @@ type ScoutMcpDependencies = {
     signal?: AbortSignal;
   }) => Promise<ScoutMcpAgentCandidate[]>;
   resolveAgent: (input: {
+    brokerUrl?: string;
     label: string;
     currentDirectory: string;
   }) => Promise<ScoutMcpResolveResult>;
@@ -823,6 +845,8 @@ type ScoutMcpDependencies = {
     role: string,
     options: { currentDirectory: string; env: NodeJS.ProcessEnv },
   ) => Promise<CrewRoleAskResolution>;
+  directFallbackRunner?: DirectHarnessRunner;
+  progressHeartbeatMs?: number;
   loadCrewSummary?: (options: {
     currentDirectory: string;
     env: NodeJS.ProcessEnv;
@@ -843,6 +867,7 @@ type ScoutMcpDependencies = {
   readSessionRawSlice?: (
     input: { rawRef: SessionRawRef; nodeId?: string; signal?: AbortSignal },
   ) => Promise<SessionRawSlice>;
+  toolUseQueryDeps?: ToolUseCodeModeDeps;
   startWorkPlan?: (
     brokerUrl: string,
     spec: WorkPlanSpec,
@@ -1419,7 +1444,7 @@ const resolveResultSchema = z.object({
 });
 
 const startSuggestionSchema = z.object({
-  tool: z.literal("agents_start"),
+  tool: z.literal("agent_start"),
   targetLabel: z.string().nullable(),
   agentName: z.string().nullable(),
   harness: z.enum(LOCAL_AGENT_HARNESS_VALUES).nullable(),
@@ -1481,6 +1506,8 @@ const sendResultSchema = z.object({
   ids: followIdsSchema.optional(),
   links: followLinksSchema.optional(),
   followUrl: z.string().nullable().optional(),
+  waitCommand: z.string().optional(),
+  waitHint: z.string().optional(),
 });
 
 const operatorSignalResultSchema = z.object({
@@ -1694,18 +1721,34 @@ const askReceiptSchema = z.object({
       ),
     })
     .optional(),
+  waitCommand: z.string().optional(),
+  waitHint: z.string().optional(),
+  mode: z.literal("direct_fallback").optional(),
+  fallbackReason: z.string().optional(),
+  reply: z.string().optional(),
+  stdout: z.string().optional(),
+  stderr: z.string().optional(),
+  exitCode: z.number().int().optional(),
+  harness: z.string().optional(),
+  model: z.string().optional(),
+  projectPath: z.string().optional(),
+  receiptPath: z.string().optional(),
   next: z
     .object({
-      tool: z.enum(["agents_resolve", "agents_search", "agents_start"]),
+      tool: z.enum(["agent_resolve", "agent_search", "agent_start"]),
       arguments: z.record(z.string(), z.unknown()),
       reason: z.string(),
     })
     .optional(),
+  errorOrigin: z.enum(SCOUT_ERROR_ORIGINS).optional(),
+  retryable: z.boolean().optional(),
   error: z
     .object({
       code: z.enum(ASK_ERROR_CODES),
       message: z.string(),
       reason: z.string().optional(),
+      errorOrigin: z.enum(SCOUT_ERROR_ORIGINS).optional(),
+      retryable: z.boolean().optional(),
     })
     .optional(),
 });
@@ -1720,9 +1763,13 @@ const invocationLookupResultSchema = z.object({
   lifecycle: invocationLifecycleSchema.nullable().optional(),
   output: z.string().nullable(),
   error: z.string().nullable(),
+  errorOrigin: z.enum(SCOUT_ERROR_ORIGINS).optional(),
+  retryable: z.boolean().optional(),
   ids: followIdsSchema.optional(),
   links: followLinksSchema.optional(),
   followUrl: z.string().nullable().optional(),
+  waitCommand: z.string().optional(),
+  waitHint: z.string().optional(),
 });
 
 const workUpdateResultSchema = z.object({
@@ -1935,7 +1982,7 @@ function renderMcpSendSummary(result: {
     const route = result.conversationId ? ` in ${result.conversationId}` : "";
     const followText = renderFollowLinkText(result);
     const followHint = result.flightId
-      ? ` Follow with invocations_wait flightId=${result.flightId}.`
+      ? ` Follow with wait flightId=${result.flightId}.`
       : "";
     if (result.replyMode === "none") {
       return `Tracked send to ${target}${detailText}${route}. Completion notifications suppressed; the result stays tracked.${followHint}${followText}`;
@@ -1999,17 +2046,17 @@ function renderMcpAskSummary(result: {
   const followText = renderFollowLinkText(result);
   if (result.waitStatus === "pending" && result.flightId) {
     const state = result.flight?.state ? ` ${result.flight.state}` : "";
-    return `Ask dispatch is still${state}; use invocations_wait with flightId=${result.flightId}.${followText}`;
+    return `Ask dispatch is still${state}; use wait with flightId=${result.flightId}.${followText}`;
   }
   if (result.waitStatus === "acknowledged" && result.flightId) {
     const state = result.flight?.state ? ` ${result.flight.state}` : "";
-    return `Ask acknowledged${state}; use invocations_wait with flightId=${result.flightId}.${followText}`;
+    return `Ask acknowledged${state}; use wait with flightId=${result.flightId}.${followText}`;
   }
   if (result.output) {
     return result.output;
   }
   if (result.notification?.status === "not_scheduled" && result.flightId) {
-    return `Ask sent to ${target}${detailText}; MCP notification was not scheduled. Use invocations_wait with flightId=${result.flightId}.${followText}`;
+    return `Ask sent to ${target}${detailText}; MCP notification was not scheduled. Use wait with flightId=${result.flightId}.${followText}`;
   }
   if (result.delivery === "mcp_notification") {
     return `Ask sent to ${target}; reply will be delivered by MCP notification${detailText}.${followText}`;
@@ -2017,7 +2064,29 @@ function renderMcpAskSummary(result: {
   return `Ask sent to ${target}${detailText}.${followText}`;
 }
 
+const DEFAULT_REACTIVE_WAIT_TIMEOUT_SECONDS = 1800;
+
+function buildReactiveWaitGuidance(flightId: string): {
+  waitCommand: string;
+  waitHint: string;
+} {
+  const waitCommand = `scout wait ${flightId} --timeout ${DEFAULT_REACTIVE_WAIT_TIMEOUT_SECONDS}`;
+  return {
+    waitCommand,
+    waitHint: `For waits >90s without polling loops, run \`${waitCommand}\` in the background (run_command / bash background) so your harness wakes you reactively on completion, or call wait again.`,
+  };
+}
+
 function renderMcpAskPrimitiveSummary(receipt: ScoutAskReceipt): string {
+  if (receipt.mode === "direct_fallback") {
+    if (receipt.reply?.trim()) {
+      return receipt.reply.trim();
+    }
+    if (receipt.stderr?.trim()) {
+      return receipt.stderr.trim();
+    }
+    return `Direct local ${receipt.harness ?? "harness"} fallback ${receipt.ok ? "completed" : `exited with code ${receipt.exitCode ?? 1}`}.`;
+  }
   const target = receipt.ids.targetAgentId
     ? ` to ${receipt.ids.targetAgentId}`
     : "";
@@ -2028,7 +2097,7 @@ function renderMcpAskPrimitiveSummary(receipt: ScoutAskReceipt): string {
   const work = receipt.ids.workId ? `; work ${receipt.ids.workId}` : "";
   const workPage = receipt.workPageUnavailable ? " Work was recorded, but its page is unavailable on this broker." : "";
   const followHint = receipt.ids.flightId
-    ? ` use invocations_wait with flightId=${receipt.ids.flightId}.`
+    ? ` use wait with flightId=${receipt.ids.flightId}.`
     : "";
 
   if (receipt.wait) {
@@ -2041,9 +2110,9 @@ function renderMcpAskPrimitiveSummary(receipt: ScoutAskReceipt): string {
       case "timed_out":
         return `Ask accepted; inline wait timed out after ${receipt.wait.timeoutSeconds}s${stateDetail}${target}${flight}${handoff}${work}.${workPage} Task remains open;${followHint || " follow by task handle."}`;
       case "terminal_failure":
-        return `Ask failed after acceptance${stateDetail}${target}${flight}${handoff}${work}: ${receipt.wait.error ?? receipt.error?.message ?? "flight failed"}.${workPage}`;
+        return `Ask failed after acceptance${stateDetail}${target}${flight}${handoff}${work}: ${formatTargetHarnessError(receipt.wait.error ?? receipt.error?.message ?? "flight failed")}.${workPage}`;
       case "transport_error":
-        return `Ask accepted, but inline wait failed due to transport error${stateDetail}${target}${flight}${handoff}${work}: ${receipt.wait.error ?? receipt.error?.message ?? "wait failed"}.${workPage} Task may still be open;${followHint || " inspect before retrying."}`;
+        return `Ask accepted, but inline wait failed due to transport error${stateDetail}${target}${flight}${handoff}${work}: ${receipt.wait.error ?? receipt.error?.message ?? "wait failed"} [origin=scout_transport; retryable=true].${workPage} Task may still be open;${followHint || " inspect before retrying."}`;
     }
   }
 
@@ -2051,13 +2120,13 @@ function renderMcpAskPrimitiveSummary(receipt: ScoutAskReceipt): string {
     let delivery = "";
     if (receipt.notification?.status === "not_scheduled") {
       delivery = receipt.ids.flightId
-        ? ` MCP notification was not scheduled; use invocations_wait with flightId=${receipt.ids.flightId}.`
+        ? ` MCP notification was not scheduled; use wait with flightId=${receipt.ids.flightId}.`
         : " MCP notification was not scheduled.";
     } else if (receipt.delivery === "mcp_notification") {
       delivery = receipt.notification?.status === "scheduled"
         ? " Reply will be delivered by MCP notification."
         : receipt.ids.flightId
-          ? ` MCP notification was not scheduled; use invocations_wait with flightId=${receipt.ids.flightId}.`
+          ? ` MCP notification was not scheduled; use wait with flightId=${receipt.ids.flightId}.`
           : " MCP notification was not scheduled.";
     }
     return `Ask ${receipt.state}${target}${flight}${work}.${workPage}${delivery}`;
@@ -2070,7 +2139,18 @@ function renderMcpAskPrimitiveSummary(receipt: ScoutAskReceipt): string {
     return `Ask was not sent: ${receipt.next.reason}`;
   }
   if (receipt.error) {
-    return `Ask was not sent: ${receipt.error.message}`;
+    const origin = receipt.errorOrigin ?? receipt.error.errorOrigin ?? classifyAskReceiptErrorOrigin(receipt.error.code).errorOrigin;
+    const suffix = origin === "caller_input"
+      ? " [origin=caller_input; Scout broker is healthy]"
+      : origin === "scout_transport"
+        ? " [origin=scout_transport; retryable=true]"
+        : origin === "target_harness"
+          ? " [origin=target_harness; Scout routing succeeded]"
+          : "";
+    const msg = receipt.error.message.includes("[origin=")
+      ? receipt.error.message
+      : `${receipt.error.message}${suffix}`;
+    return `Ask was not sent: ${msg}`;
   }
   return "Ask was not sent.";
 }
@@ -2346,6 +2426,15 @@ function buildInvocationLookupContent(input: {
     const { output: _duplicate, ...rest } = flight;
     flight = rest;
   }
+  const reactiveWait = !terminal && input.flightId
+    ? buildReactiveWaitGuidance(input.flightId)
+    : undefined;
+  const isTargetFailure = input.flight?.state === "failed" || input.flight?.state === "cancelled";
+  const lookupErrorOrigin = isTargetFailure
+    ? { errorOrigin: "target_harness" as const, retryable: false }
+    : !input.flight
+      ? { errorOrigin: "caller_input" as const, retryable: false }
+      : undefined;
   return {
     currentDirectory: input.currentDirectory,
     flightId: input.flightId,
@@ -2357,9 +2446,11 @@ function buildInvocationLookupContent(input: {
     output,
     error: input.flight?.error
       ?? null,
+    ...(lookupErrorOrigin ? lookupErrorOrigin : {}),
     ids: followArtifacts.ids,
     links: followArtifacts.links,
     followUrl: followArtifacts.followUrl,
+    ...(reactiveWait ? reactiveWait : {}),
   };
 }
 
@@ -2372,19 +2463,21 @@ function renderInvocationLookupSummary(result: {
   error: string | null;
   followUrl?: string | null;
   links?: ScoutFollowLinks;
+  waitHint?: string;
 }): string {
   if (!result.found || !result.flight) {
-    return `Flight ${result.flightId} was not found.`;
+    return `Flight ${result.flightId} was not found. [origin=caller_input; Scout broker is healthy]`;
   }
   if (result.flight.state === "completed" && result.output) {
     return result.output;
   }
   if ((result.flight.state === "failed" || result.flight.state === "cancelled") && result.error) {
-    return result.error;
+    return formatTargetHarnessError(result.error);
   }
   const followText = renderFollowLinkText(result);
   if (result.waitStatus === "pending") {
-    return `Flight ${result.flightId} is still ${result.flight.state}.${followText}`;
+    const hintText = result.waitHint ? ` ${result.waitHint}` : "";
+    return `Flight ${result.flightId} is still ${result.flight.state}.${followText}${hintText}`;
   }
   return `Flight ${result.flightId} is ${result.flight.state}.${followText}`;
 }
@@ -2605,7 +2698,7 @@ async function buildStartSuggestionForTarget(
   const projectPath =
     await findNearestProjectRoot(currentDirectory) ?? currentDirectory;
   return {
-    tool: "agents_start",
+    tool: "agent_start",
     targetLabel: trimmedLabel,
     agentName: parsed.agentName,
     harness: parsed.harness,
@@ -2715,7 +2808,7 @@ function renderStartSuggestionText(
     startSuggestion.model ? `model="${startSuggestion.model}"` : null,
     `projectPath="${startSuggestion.projectPath}"`,
   ].filter(Boolean);
-  return ` If this should be a new session, call agents_start with ${args.join(", ")} and then retry using the returned exactTargetAgentId.`;
+  return ` If this should be a new session, call agent_start with ${args.join(", ")} and then retry using the returned exactTargetAgentId.`;
 }
 
 function renderExactTargetNoStartSuggestionText(
@@ -2730,7 +2823,7 @@ function renderExactTargetNoStartSuggestionText(
   ) {
     return "";
   }
-  return " Exact targetAgentId paths cannot infer agents_start arguments; use agents_search to pick an existing agent, or call agents_start with a targetLabel/agentName/harness/model and retry with the returned exactTargetAgentId.";
+  return " Exact targetAgentId paths cannot infer agent_start arguments; use agent_search to pick an existing agent, or call agent_start with a targetLabel/agentName/harness/model and retry with the returned exactTargetAgentId.";
 }
 
 function renderUnroutedTargetSummary(input: {
@@ -2767,7 +2860,7 @@ function buildExactTargetIdsDiagnostic(
     unresolvedTargetIds,
     startSuggestionAvailable: false,
     detail:
-      "Exact targetAgentId routing does not include enough label information to infer safe agents_start arguments.",
+      "Exact targetAgentId routing does not include enough label information to infer safe agent_start arguments.",
   };
 }
 
@@ -3168,7 +3261,7 @@ async function loadScoutAgentDirectoryWithRoster(
   const effectiveBrokerUrl = brokerUrl ?? resolveScoutBrokerUrl();
   const includeRoster = options.includeRoster !== false;
   const [broker, setup, rosterTags] = await Promise.all([
-    loadScoutBrokerContext(effectiveBrokerUrl, options.signal ? { signal: options.signal } : {}),
+    requireScoutDirectory(effectiveBrokerUrl, options.signal),
     loadResolvedRelayAgents({
       currentDirectory,
       ...(process.env.HOME?.trim() ? { userLevelHintsHome: process.env.HOME.trim() } : {}),
@@ -3179,9 +3272,6 @@ async function loadScoutAgentDirectoryWithRoster(
   ]);
   if (options.signal?.aborted) {
     throw options.signal.reason instanceof Error ? options.signal.reason : new Error("Aborted");
-  }
-  if (!broker) {
-    throw new Error(formatScoutBrokerUnreachableMessage(effectiveBrokerUrl));
   }
 
   const whoEntries = await listScoutAgents({
@@ -3523,6 +3613,13 @@ function defaultScoutMcpDependencies(
   env: NodeJS.ProcessEnv,
 ): ScoutMcpDependencies {
   return {
+    openWorkPage: async (url) => {
+      const opener = process.platform === "darwin" ? "/usr/bin/open"
+        : process.platform === "linux" && (env.DISPLAY || env.WAYLAND_DISPLAY) ? "xdg-open" : null;
+      if (!opener) return false;
+      const result = await execSystemFile(opener, [url], { timeoutMs: 5_000 });
+      return result.exitCode === 0;
+    },
     replyTask: replyToScoutTask,
     submitFeedback: (feedback) => submitDiagnosticReport(feedback),
     resolveSenderId: async (senderId, currentDirectory, scopedEnv) => {
@@ -3543,8 +3640,7 @@ function defaultScoutMcpDependencies(
     readTailEvents: (input) => readScoutTailEvents(input),
     searchAgents: ({ query, currentDirectory, limit, brokerUrl, signal }) =>
       searchScoutAgentsForMcp({ query, currentDirectory, limit, brokerUrl, signal }),
-    resolveAgent: ({ label, currentDirectory }) =>
-      resolveScoutAgentForMcp({ label, currentDirectory }),
+    resolveAgent: resolveScoutAgentForMcp,
     createAgentCard: ({
       projectPath,
       agentName,
@@ -3793,10 +3889,23 @@ function defaultScoutMcpDependencies(
       };
     },
     getLocalNode: async (baseUrl) => {
-      const response = await fetch(new URL("/v1/node", baseUrl), { headers: { accept: "application/json" } });
-      if (!response.ok) return null;
-      const node = await response.json() as { id?: string; name?: string; hostName?: string };
-      return { id: node.id ?? null, name: node.name ?? null, hostName: node.hostName ?? null };
+      try {
+        const client = createCliSpineClient(baseUrl);
+        const { head } = await client.head();
+        if (!head.nodeId) return null;
+        try {
+          const { record } = await client.get<{ id?: string; name?: string; hostName?: string }>("node", head.nodeId);
+          return {
+            id: record.id ?? head.nodeId,
+            name: record.name ?? null,
+            hostName: record.hostName ?? null,
+          };
+        } catch {
+          return { id: head.nodeId, name: null, hostName: null };
+        }
+      } catch {
+        return null;
+      }
     },
     readLabelBrief: (label, baseUrl) => readScoutLabelBrief(label, baseUrl),
     readLabelCancelTargets: (label, requesterId, baseUrl) => readScoutLabelCancelTargets(label, requesterId, baseUrl),
@@ -3824,20 +3933,22 @@ function resolveToolCurrentDirectory(
  */
 export const SCOUT_MCP_INSTRUCTIONS = [
   "Scout carries work between agents on this machine and on the operator's other mesh machines.",
-  "- Ask another agent: `ask` (owned work, returns a receipt). Target a launch profile directly (`to: \"fable\"`, `\"opus\"`, `\"kimi\"`, `\"grok\"`, or `profile`), a `projectPath` + `harness`, or an existing agent/session. Use fyi=true for news only.",
-  "- Only look up recipients (`agents_search`, `hosts_list`) when the target is ambiguous or you are continuing prior work; if you already know the target or launch profile, call `ask` directly.",
+  "- Ask another agent: `ask` (owned work, returns a receipt). Target a launch profile (`to: \"fable\"`, `\"opus\"`, `\"kimi\"`, `\"grok\"`, or `profile`), fresh repo work (`projectPath` + `harness`), or an existing agent/session. Pass `promptFile` for long briefs instead of escaping huge inline JSON; use fyi=true for news only.",
+  "- Only look up recipients (`agent_search`, `host_list`) when the target is ambiguous or you are continuing prior work; if you already know the target or launch profile, call `ask` directly.",
   "- Work on another machine: `ask` with `on` (e.g. build-host), `projectPath` (folder on that machine), and `runtime` or `harness`. Do not ssh in to launch agents.",
-  "- Follow up on an ask with `invocations_wait` / `invocations_get`. Reach the operator with `ask` (operator=true). Answer an assigned task with `reply` by task ref (the harness final turn is already an answer).",
+  "- Long waits (>90s): run `scout wait <flightId> --timeout 1800` in the background for zero-polling reactive wakeup (or use `wait` / `flight_get` for short waits and progress keepalives). Reach the operator with `ask` (operator=true). Answer an assigned task with `reply` by task ref (the harness final turn is already an answer).",
+  "- Past sessions & live work: use `session_radar`, `session_peek`, and `scout search` instead of grepping raw `~/.claude` or `~/.codex` logs.",
   "- Web pages (real browsers first, never headless Playwright/Puppeteer): `scua_browser_open` (`mode: \"managed\"` for screenshots/resize/clean profiles, or Companion/Safari) then `scua_browser_snapshot` / `scua_browser_click` / `scua_browser_fill` / `scua_browser_screenshot`. No `scua_drive_begin` needed.",
   "- Native macOS apps on the off-screen Agent Screen: `scua_drive_begin` (`targets: [\"agent-screen\", \"<bundleId>\"]`, `tiers: [\"read\", \"act\"]`) then `scua_layer_open` / `scua_layer_snapshot` / `scua_act` / `scua_drive_release`. Scout Computer starts automatically on demand; errors return `retryable` and `next`.",
   "- Window layout: `scua_wm_*` (`scua_wm_windows`, `scua_wm_place`, `scua_wm_stage`, `scua_wm_distribute`, `scua_wm_undo`) needs no lease.",
   "- Visual progress, before/after captures, or diagrams: publish with `show`.",
+  "- Deeper guides (when your host hides SKILL.md descriptions): read `scout/SKILL.md` (routing, profiles, replies, waits), `scout-computer/SKILL.md` (real browser & macOS apps), `scout-deck/SKILL.md` (slides), `scout-skills/SKILL.md` (skill catalog).",
   "- When Scout cannot do what you need, say which call failed and how, instead of working around it silently.",
 ].join("\n");
 
 /** The line for Scout's own board, when the `tasks` group serves it. */
 export const SCOUT_BOARD_MCP_INSTRUCTIONS =
-  "- Scout's board (what `/board` means): `scout_board_read` reads it and shows it inline on MCP Apps hosts; plan tasks and dependencies with `scout_board_plan`. Take, renew or give back a card with `scout_task_claim` / `scout_task_renew` / `scout_task_release`. Publish with `scout_task_checkpoint` using the claim’s leaseGeneration and optionally the board’s laneHeadCommit as expectedHeadCommit.";
+  "- Scout's board (what `/board` means): `board_read` reads it and shows it inline on MCP Apps hosts; plan tasks and dependencies with `board_plan`. Take, renew or give back a card with `task_claim` / `task_renew` / `task_release`. Publish with `task_checkpoint` using the claim’s leaseGeneration and optionally the board’s laneHeadCommit as expectedHeadCommit.";
 
 /** Instructions for the computer-only profile, which serves no coordination tools. */
 export const SCOUT_COMPUTER_MCP_INSTRUCTIONS = [
@@ -3847,10 +3958,10 @@ export const SCOUT_COMPUTER_MCP_INSTRUCTIONS = [
   "- When Scout cannot do what you need, say which call failed and how, instead of working around it silently.",
 ].join("\n");
 
-/** Instructions for query-only profiles that expose `scout_query` without `ask` or computer tools. */
+/** Instructions for query-only profiles that expose `query` without `ask` or computer tools. */
 export const SCOUT_QUERY_MCP_INSTRUCTIONS = [
-  "Scout Query: run strictly read-only async JavaScript in QuickJS WASM (`scout_query`) to join local Scout metadata.",
-  "- Call `scout_query` with `{ describe: \"all\" }` (or `core` | `session` | `providers` | `address`) for the TypeScript API, then `{ code: \"...\" }` to fetch and shape everything in one round trip.",
+  "Scout Query: run strictly read-only async JavaScript in QuickJS WASM (`query`) to join local Scout metadata.",
+  "- Call `query` with `{ describe: \"all\" }` (or `core` | `session` | `providers` | `address` | `tools`) for the TypeScript API, then `{ code: \"...\" }` to fetch and shape everything in one round trip.",
   "- When Scout cannot do what you need, say which call failed and how, instead of working around it silently.",
 ].join("\n");
 
@@ -3861,8 +3972,10 @@ export function buildScoutMcpInstructions(
 ): string {
   const hasAsk = toolFilter("ask");
   const hasReply = toolFilter("reply");
-  const waitTools = ["invocations_wait", "invocations_get"].filter(toolFilter);
-  const lookupTools = ["agents_search", "hosts_list"].filter(toolFilter);
+  const waitTools = ["wait", "flight_get"].filter(toolFilter);
+  const hasWait = toolFilter("wait");
+  const lookupTools = ["agent_search", "host_list"].filter(toolFilter);
+  const radarTools = ["session_radar", "session_peek"].filter(toolFilter);
   const hasShow = toolFilter("show");
   const hasBrowser = toolFilter("scua_browser_open");
   const browserFollow = [
@@ -3886,8 +3999,8 @@ export function buildScoutMcpInstructions(
     "scua_wm_undo",
   ].filter(toolFilter);
   const hasComputer = hasBrowser || hasDrive || wmTools.length > 0 || toolFilter("scua_act");
-  const hasQuery = toolFilter("scout_query");
-  const hasBoard = toolFilter("scout_board_read");
+  const hasQuery = toolFilter("query");
+  const hasBoard = toolFilter("board_read");
   const hasBoardInline = !options.shared && toolFilter("show_board_inline");
   const hasCoord = hasAsk || hasReply || waitTools.length > 0 || lookupTools.length > 0 || hasShow;
 
@@ -3904,14 +4017,14 @@ export function buildScoutMcpInstructions(
   } else if (hasComputer) {
     lines.push("Scout computer use: see and drive apps, browsers and windows on the operator's Mac.");
   } else if (hasQuery) {
-    lines.push("Scout Query: run strictly read-only async JavaScript in QuickJS WASM (`scout_query`) to join local Scout metadata.");
+    lines.push("Scout Query: run strictly read-only async JavaScript in QuickJS WASM (`query`) to join local Scout metadata.");
   } else {
     lines.push("Scout workspace tools.");
   }
 
   if (hasAsk) {
     lines.push(
-      "- Ask another agent: `ask` (owned work, returns a receipt). Target a launch profile directly (`to: \"fable\"`, `\"opus\"`, `\"kimi\"`, `\"grok\"`, or `profile`), a `projectPath` + `harness`, or an existing agent/session. Use fyi=true for news only.",
+      "- Ask another agent: `ask` (owned work, returns a receipt). Target a launch profile (`to: \"fable\"`, `\"opus\"`, `\"kimi\"`, `\"grok\"`, or `profile`), fresh repo work (`projectPath` + `harness`), or an existing agent/session. Pass `promptFile` for long briefs instead of escaping huge inline JSON; use fyi=true for news only.",
     );
     if (lookupTools.length > 0) {
       lines.push(
@@ -3924,12 +4037,21 @@ export function buildScoutMcpInstructions(
   }
   if (waitTools.length > 0 || hasAsk || hasReply) {
     const followParts: string[] = [];
-    if (waitTools.length > 0) {
+    if (hasWait) {
+      followParts.push(
+        `Long waits (>90s): run \`scout wait <flightId> --timeout 1800\` in the background for zero-polling reactive wakeup (or use ${waitTools.map((t) => `\`${t}\``).join(" / ")} for short waits and progress keepalives).`,
+      );
+    } else if (waitTools.length > 0) {
       followParts.push(`Follow up on an ask with ${waitTools.map((t) => `\`${t}\``).join(" / ")}.`);
     }
     if (hasAsk) followParts.push("Reach the operator with `ask` (operator=true).");
     if (hasReply) followParts.push("Answer an assigned task with `reply` by task ref (the harness final turn is already an answer).");
     if (followParts.length > 0) lines.push(`- ${followParts.join(" ")}`);
+  }
+  if (radarTools.length > 0) {
+    lines.push(
+      `- Past sessions & live work: use ${radarTools.map((t) => `\`${t}\``).join(", ")}, and \`scout search\` instead of grepping raw \`~/.claude\` or \`~/.codex\` logs.`,
+    );
   }
   if (hasBrowser) {
     const followSuffix = browserFollow.length > 0
@@ -3960,28 +4082,38 @@ export function buildScoutMcpInstructions(
   }
   if (hasQuery) {
     lines.push(
-      "- Local read brief & multi-source queries: `scout_query` (call with `{}` for a fast budgeted local brief without writing JS, `code` to join local metadata in one call, or `describe: \"all\"` for TypeScript declarations).",
+      "- Local read brief & multi-source queries: `query` (call with `{}` for a fast budgeted local brief without writing JS, `code` to join local metadata in one call, or `describe: \"all\"` for TypeScript declarations).",
     );
   }
   if (hasBoard) {
-    const taskTools = LOCAL_MCP_TOOL_GROUPS.tasks.filter(name => name !== "scout_board_read" && toolFilter(name));
+    const taskTools = LOCAL_MCP_TOOL_GROUPS.tasks.filter(name => name !== "board_read" && toolFilter(name));
     lines.push(
       taskTools.length === LOCAL_MCP_TOOL_GROUPS.tasks.length - 1
         ? SCOUT_BOARD_MCP_INSTRUCTIONS
         : taskTools.length > 0
-          ? `- Scout's board (what \`/board\` means): \`scout_board_read\` reads it and shows it inline on MCP Apps hosts; manage cards with ${taskTools.map((t) => `\`${t}\``).join(" / ")}.`
-          : "- Scout's board (what `/board` means): `scout_board_read` reads it and shows it inline on MCP Apps hosts.",
+          ? `- Scout's board (what \`/board\` means): \`board_read\` reads it and shows it inline on MCP Apps hosts; manage cards with ${taskTools.map((t) => `\`${t}\``).join(" / ")}.`
+          : "- Scout's board (what `/board` means): `board_read` reads it and shows it inline on MCP Apps hosts.",
     );
   }
   if (hasBoardInline) {
     const extra = boardInstructions(options.env);
     if (extra) lines.push(extra);
   }
+  if (hasCoord) {
+    const guides = [
+      "`scout/SKILL.md` (routing, profiles, replies, waits)",
+      ...(hasComputer ? ["`scout-computer/SKILL.md` (real browser & macOS apps)"] : []),
+      "`scout-deck/SKILL.md` (slides)",
+      "`scout-skills/SKILL.md` (skill catalog)",
+    ];
+    lines.push(`- Deeper guides (when your host hides SKILL.md descriptions): read ${guides.join(", ")}.`);
+  }
   lines.push("- When Scout cannot do what you need, say which call failed and how, instead of working around it silently.");
   return lines.join("\n");
 }
 
 export function createScoutMcpServer(options: {
+  remotePrincipal?: boolean;
   defaultCurrentDirectory: string;
   env?: NodeJS.ProcessEnv;
   dependencies?: Partial<ScoutMcpDependencies>;
@@ -3997,7 +4129,7 @@ export function createScoutMcpServer(options: {
     ...options.dependencies,
   };
 
-  // Tool exposure policy and scout_query read grants derive from one profile
+  // Tool exposure policy and query read grants derive from one profile
   // table. Never allow a profile's grants to silently widen a narrower custom
   // toolFilter: reject conflicting policy inputs up front.
   if (options.profile && options.toolFilter && options.toolFilter !== options.profile.includes) {
@@ -4056,13 +4188,13 @@ export function createScoutMcpServer(options: {
           `/v1/messages/${encodeURIComponent(id)}`,
           { socketPath, signal: AbortSignal.timeout(5_000) },
         ).catch(() => null),
-        requestScoutBrokerJson<{ id?: string }>(
+        requestScoutBrokerJson<{ nodeId?: string }>(
           baseUrl,
-          "/v1/node",
+          "/v1/head",
           { socketPath, signal: AbortSignal.timeout(5_000) },
         ).catch(() => null),
       ]);
-      return { message: msgPayload?.message ?? null, localNodeId: nodePayload?.id ?? null };
+      return { message: msgPayload?.message ?? null, localNodeId: nodePayload?.nodeId ?? null };
     },
     brokerUrl: deps.resolveBrokerUrl(),
     env,
@@ -4262,7 +4394,7 @@ export function createScoutMcpServer(options: {
     });
   };
 
-  // The board read behind both `scout_board_read` and the board page's snapshot.
+  // The board read behind both `board_read` and the board page's snapshot.
   const boardReadDeps: Pick<BoardToolDeps, "readBoard" | "resolveWorkUrl"> = {
     readBoard: (boardId, query) => (deps.readBoard ?? readScoutBoard)(boardId, query, deps.resolveBrokerUrl()),
     resolveWorkUrl: workId => buildScoutPath(resolveScoutWebOrigin(env), `/work/${encodeURIComponent(workId)}`),
@@ -4270,6 +4402,13 @@ export function createScoutMcpServer(options: {
 
   registerScoutMcpApps(server, {
     frameDomains: extraFrameDomains,
+    openWork: async (workId, origin) => {
+      // Never pass an iframe-supplied URL to the OS or silently switch instances.
+      const web = new URL(resolveScoutWebOrigin(env));
+      if (!isLoopbackProofOrigin(web) || web.origin !== origin || web.href !== web.origin + "/") return false;
+      const url = buildScoutPath(web.origin, `/work/${encodeURIComponent(workId)}`);
+      return deps.openWorkPage(url).catch(() => false);
+    },
     allowedPreviewRoots: resolveAllowedPreviewRoots,
     getFlight: async (flightId) => {
       const brokerUrl = deps.resolveBrokerUrl();
@@ -4896,6 +5035,42 @@ export function createScoutMcpServer(options: {
       return result as unknown as Record<string, unknown>;
     },
     readBoard: input => readBoardForTool(boardReadDeps, input),
+    readCheckpointReview: async ({ showId }) => {
+      const baseUrl = deps.resolveBrokerUrl();
+      const socketPath = resolveBrokerSocketPathForBaseUrl(baseUrl);
+      const detail = await requestScoutBrokerJson<{
+        show?: { id?: string; kind?: string; mediaType?: string; title?: string; caption?: string };
+      }>(
+        baseUrl,
+        `/v1/shows/${encodeURIComponent(showId)}`,
+        { socketPath, signal: AbortSignal.timeout(5_000) },
+      ).catch(() => null);
+      const show = detail?.show;
+      if (!show || show.mediaType !== CHECKPOINT_SHOW_MEDIA_TYPE) return null;
+      const bytesUrl = new URL(`/v1/shows/${encodeURIComponent(showId)}/bytes`, baseUrl);
+      const response = await fetch(bytesUrl, {
+        headers: { accept: "application/json" },
+        redirect: "error",
+        signal: AbortSignal.timeout(5_000),
+        ...(socketPath ? { unix: socketPath } : {}),
+      } as RequestInit).catch(() => null);
+      if (!response || !response.ok) return null;
+      const text = await response.text().catch(() => "");
+      if (!text || Buffer.byteLength(text, "utf8") > 64 * 1024) return null;
+      let checkpoint: unknown;
+      try {
+        checkpoint = JSON.parse(text);
+      } catch {
+        return null;
+      }
+      return {
+        checkpoint,
+        review: {
+          id: show.id || showId,
+          outcome: "completed",
+        },
+      };
+    },
   });
   registerSessionRenameTools(server, aliasBrokerRequest, env);
 
@@ -4907,14 +5082,14 @@ export function createScoutMcpServer(options: {
     // Room writes send this session's agent id, as every other MCP write does;
     // a named sender is kept, and an operator claim becomes the session's id.
     enrichInput: async (op, input) => {
-      const field = op.mcpName === "rooms_say" ? "actorId" : op.mcpName === "rooms_convene" ? "createdByActorId" : undefined;
+      const field = op.mcpName === "room_say" ? "actorId" : op.mcpName === "room_convene" ? "createdByActorId" : undefined;
       if (!field) return input;
       const currentDirectory = resolveToolCurrentDirectory(undefined, options.defaultCurrentDirectory);
       const claimed = typeof input[field] === "string" ? input[field] as string : undefined;
       return { ...input, [field]: await resolveMcpSenderId(deps, claimed, currentDirectory, env) };
     },
     toolMetaFor: (op) =>
-      op.mcpName === "rooms_read" || op.mcpName === "rooms_convene"
+      op.mcpName === "room_read" || op.mcpName === "room_convene"
         ? SCOUT_ROOMS_TOOL_META
         : undefined,
   });
@@ -4932,6 +5107,17 @@ export function createScoutMcpServer(options: {
       },
     };
   };
+
+  server.registerTool("announce", {
+    title: "Voice Announcement",
+    description: "Speak a short milestone to the local operator. Use sparingly when they are away from the keyboard: a release shipped, a long build finished, or approval is needed. Never speak secrets.",
+    inputSchema: announcementInput,
+    outputSchema: announcementResult,
+    annotations: { readOnlyHint: false, idempotentHint: false, destructiveHint: false, openWorldHint: false },
+  }, async input => {
+    const result = await sendAnnouncement(deps.resolveBrokerUrl(), input);
+    return { content: [{ type: "text", text: JSON.stringify(result) }], structuredContent: result };
+  });
 
   server.registerTool("show", {
     title: "Show Your Work",
@@ -5032,7 +5218,7 @@ export function createScoutMcpServer(options: {
   // The hosted bridge pins resolveSenderId to the authenticated OAuth identity.
   // Never accept ownerId, API credentials, provider URLs or agentId from this tool.
   for (const operation of ["attach", "get", "poll", "ack"] as const) {
-    server.registerTool(`sessions_${operation}`, {
+    server.registerTool(`session_${operation}`, {
       title: EXTERNAL_SESSION_TOOL_TITLES[operation],
       description: operation === "attach"
         ? "Attach your existing conversation to an isolated MCP mailbox (default, no extra credentials). Returns sessionId for exact asks and replyToSessionId. Optional connectionId selects an operator-configured provider API instead. Native identity is caller-asserted for polling; this never starts or wakes a host."
@@ -5061,7 +5247,7 @@ export function createScoutMcpServer(options: {
   };
 
   server.registerTool(
-    "aliases_set",
+    "alias_set",
     {
       title: "Set Scout Route Alias",
       description: "Create a scoped broker-owned pointer to one existing durable agent or exact session. This never creates or mutates an agent card.",
@@ -5098,7 +5284,7 @@ export function createScoutMcpServer(options: {
   );
 
   server.registerTool(
-    "aliases_list",
+    "alias_list",
     {
       title: "List Scout Route Aliases",
       description: "List scoped route pointers without adding them to the configured-agent roster.",
@@ -5124,7 +5310,7 @@ export function createScoutMcpServer(options: {
   );
 
   server.registerTool(
-    "aliases_resolve",
+    "alias_resolve",
     {
       title: "Resolve Scout Route Alias",
       description: "Resolve one alias without waking or delivering, returning the pinned target/revision proof and separate availability state.",
@@ -5147,13 +5333,13 @@ export function createScoutMcpServer(options: {
   );
 
   const registerAliasMutationTool = (
-    name: "aliases_repoint" | "aliases_unset",
+    name: "alias_repoint" | "alias_unset",
     description: string,
   ): void => {
     server.registerTool(
       name,
       {
-        title: name === "aliases_repoint" ? "Repoint Scout Route Alias" : "Unset Scout Route Alias",
+        title: name === "alias_repoint" ? "Repoint Scout Route Alias" : "Unset Scout Route Alias",
         description,
         inputSchema: z.object({
           alias: z.string().min(1),
@@ -5162,7 +5348,7 @@ export function createScoutMcpServer(options: {
           expectedRevision: z.number().int().positive().optional(),
           ...aliasScopeSchema,
         }),
-        annotations: { readOnlyHint: false, idempotentHint: false, destructiveHint: name === "aliases_unset", openWorldHint: false },
+        annotations: { readOnlyHint: false, idempotentHint: false, destructiveHint: name === "alias_unset", openWorldHint: false },
       },
       async (input) => {
         const currentDirectory = resolveToolCurrentDirectory(input.currentDirectory, options.defaultCurrentDirectory);
@@ -5180,9 +5366,9 @@ export function createScoutMcpServer(options: {
         }
         if (!bindingId) throw new Error(`unknown alias ${input.alias}`);
         const target = input.to ? parseScoutComposerRouteTarget(input.to) : undefined;
-        if (name === "aliases_repoint" && !target) throw new Error("aliases_repoint requires to");
+        if (name === "alias_repoint" && !target) throw new Error("alias_repoint requires to");
         const result = await aliasBrokerRequest<{ binding: RouteAliasBinding }>(`/v1/aliases/${encodeURIComponent(bindingId)}`, {
-          method: name === "aliases_repoint" ? "PATCH" : "DELETE",
+          method: name === "alias_repoint" ? "PATCH" : "DELETE",
           body: JSON.stringify({
             target,
             expectedRevision: input.expectedRevision,
@@ -5195,8 +5381,8 @@ export function createScoutMcpServer(options: {
     );
   };
 
-  registerAliasMutationTool("aliases_repoint", "Atomically move an existing alias binding to another canonical agent/session target and increment its revision.");
-  registerAliasMutationTool("aliases_unset", "Soft-revoke an alias for future dispatch while retaining authorized revision history.");
+  registerAliasMutationTool("alias_repoint", "Atomically move an existing alias binding to another canonical agent/session target and increment its revision.");
+  registerAliasMutationTool("alias_unset", "Soft-revoke an alias for future dispatch while retaining authorized revision history.");
 
   const whoamiInputSchema = z.object({
     currentDirectory: z.string().optional(),
@@ -5213,6 +5399,10 @@ export function createScoutMcpServer(options: {
       resolvedCurrentDirectory,
       env,
     );
+    if (options.remotePrincipal) {
+      const structuredContent = { defaultSenderId };
+      return { content: createTextContent(structuredContent), structuredContent };
+    }
     const crewSummary = await (deps.loadCrewSummary ?? ((input) => loadCliCrewWhoAmISummary({
       currentDirectory: input.currentDirectory,
       env: input.env,
@@ -5248,7 +5438,7 @@ export function createScoutMcpServer(options: {
       description:
         "Inspect the default Scout sender identity and broker URL for a working directory. Use this when host or workspace context is unclear; direct ask calls can route without a whoami preflight.",
       inputSchema: whoamiInputSchema,
-      outputSchema: whoAmISchema,
+      outputSchema: options.remotePrincipal ? whoAmISchema.pick({ defaultSenderId: true }) : whoAmISchema,
       annotations: {
         readOnlyHint: true,
         idempotentHint: true,
@@ -5260,7 +5450,7 @@ export function createScoutMcpServer(options: {
   );
 
   server.registerTool(
-    "hosts_list",
+    "host_list",
     {
       title: "Scout Mesh Hosts",
       description:
@@ -5380,7 +5570,7 @@ export function createScoutMcpServer(options: {
   );
 
   server.registerTool(
-    "messages_inbox",
+    "message_inbox",
     {
       title: "Read Scout Inbox",
       description:
@@ -5436,7 +5626,7 @@ export function createScoutMcpServer(options: {
   );
 
   server.registerTool(
-    "messages_channel",
+    "message_channel",
     {
       title: "Read Scout Channel",
       description:
@@ -5722,22 +5912,27 @@ export function createScoutMcpServer(options: {
         re: z.string().min(1).max(REPLY_POINT_LIMITS.re).optional().describe("Point id this answers."),
         about: z.string().min(1).max(REPLY_POINT_LIMITS.about).optional().describe("Short lowercase topic key."),
       }).strict()).max(REPLY_POINT_LIMITS.count).optional().describe("Typed stance points; returns point ids."),
-      body: z.string().trim().min(1),
+      body: z.string().trim().min(1).optional().describe("Inline reply text (omit when passing promptFile)."),
+      promptFile: z.string().min(1).max(1024).optional().describe("Absolute path to a local UTF-8 reply file (<= 512 KiB, regular non-symlink file; local clients only)."),
       senderId: z.string().optional(), currentDirectory: z.string().optional(),
       image: z.string().optional().describe("Local image path."), attachments: attachmentsInputSchema,
     }).strict(),
     annotations: { readOnlyHint: false, idempotentHint: true, destructiveHint: false, openWorldHint: false },
-  }, async ({ requestId, ref, to, progress, failed, waitingOn, points, body, senderId, currentDirectory, image, attachments, sessionId, deliveryId, replyToken }) => {
+  }, async ({ requestId, ref, to, progress, failed, waitingOn, points, body: rawBody, promptFile, senderId, currentDirectory, image, attachments, sessionId, deliveryId, replyToken }) => {
+    const body = (await resolveMcpPromptBody({ body: rawBody, promptFile }, "reply")).trim();
     validateTaskReply({ ref, to, progress, failed, waitingOn, points });
     if (sessionId || deliveryId || replyToken) {
       if (waitingOn) throw new Error("waitingOn is not available on external mailbox replies");
       if (!ref || !sessionId || !deliveryId)
         throw new Error("external reply requires the task ref and its exact sessionId/deliveryId return address");
       if (points?.length) {
-        const node = await aliasBrokerRequest<{ capabilities?: string[] }>("/v1/node");
-        if (!node.capabilities?.includes(REPLY_POINTS_CAPABILITY)) {
-          throw new Error(`Broker does not advertise ${REPLY_POINTS_CAPABILITY}; send the reply without points or upgrade the runtime`);
-        }
+        await assertBrokerNodeCapability({
+          baseUrl: deps.resolveBrokerUrl(),
+          readNode: () => aliasBrokerRequest<{ id?: string; nodeId?: string; capabilities?: string[] }>("/v1/node"),
+          capability: REPLY_POINTS_CAPABILITY,
+          actionLabel: "replying",
+          missingMessage: `Broker does not advertise ${REPLY_POINTS_CAPABILITY}; send the reply without points or upgrade the runtime`,
+        });
       }
       const ownerId = await resolveMcpSenderId(deps, undefined, options.defaultCurrentDirectory, env);
       const result = await aliasBrokerRequest("/v1/external-sessions/reply", {
@@ -5961,7 +6156,7 @@ export function createScoutMcpServer(options: {
   );
 
   server.registerTool(
-    "agents_start",
+    "agent_start",
     {
       title: "Start Scout Agent",
       description:
@@ -6078,6 +6273,7 @@ export function createScoutMcpServer(options: {
     const trimmedQuery = query?.trim() ?? "";
     const [candidates, machine] = await Promise.all([
       deps.searchAgents({
+        brokerUrl: deps.resolveBrokerUrl(),
         query,
         currentDirectory: resolvedCurrentDirectory,
         limit,
@@ -6097,7 +6293,7 @@ export function createScoutMcpServer(options: {
   }
 
   server.registerTool(
-    "agents_search",
+    "agent_search",
     {
       title: "Search Scout Agents",
       description:
@@ -6116,7 +6312,7 @@ export function createScoutMcpServer(options: {
   );
 
   server.registerTool(
-    "agents_resolve",
+    "agent_resolve",
     {
       title: "Resolve Scout Agent",
       description:
@@ -6143,6 +6339,7 @@ export function createScoutMcpServer(options: {
         options.defaultCurrentDirectory,
       );
       const resolution = await deps.resolveAgent({
+        brokerUrl: deps.resolveBrokerUrl(),
         label,
         currentDirectory: resolvedCurrentDirectory,
       });
@@ -6162,7 +6359,7 @@ export function createScoutMcpServer(options: {
 
   const askConfig = {
       title: "Ask",
-      description: "Create a task and return on acceptance. Pick one route: `to`, `operator`, `channel` (FYI only), `projectPath` (+ `on` for another mesh machine), `ref` (follow-up/cancel), or `continue` (successor). `fyi=true` sends a message without a task; `cancel=true` requires `ref`; `notify=true` pings the operator when ready. Wait with `invocations_wait`.",
+      description: "Create a task and return on acceptance. Pick one route: `to`, `operator`, `channel` (FYI only), `projectPath` (+ `on` for another mesh machine), `ref` (follow-up/cancel), or `continue` (successor). `fyi=true` sends a message without a task; `cancel=true` requires `ref`; `notify=true` pings the operator when ready. Wait with `wait`.",
       inputSchema: z.object({
         operator: z.boolean().optional(), ref: z.string().min(1).optional(), continue: z.string().min(1).optional(),
         cancel: z.boolean().optional(), fyi: z.boolean().optional(), notify: z.boolean().optional(),
@@ -6187,10 +6384,16 @@ export function createScoutMcpServer(options: {
           .string()
           .min(1)
           .optional()
-          .describe("Mesh machine name, e.g. build-host (requires `projectPath` on that host; list via `hosts_list`)."),
+          .describe("Mesh machine name, e.g. build-host (requires `projectPath` on that host; list via `host_list`)."),
         aliasProject: z.string().optional().describe("Project root for `to=alias:<name>`."),
         aliasHost: z.string().optional().describe("Authority node for `to=alias:<name>`."),
-        body: z.string().min(1),
+        body: z.string().min(1).optional().describe("Inline prompt text (omit when passing promptFile)."),
+        promptFile: z
+          .string()
+          .min(1)
+          .max(1024)
+          .optional()
+          .describe("Absolute path to a local UTF-8 brief/markdown file (<= 512 KiB, regular non-symlink file; allows scratch/tmp/repo paths; local clients only)."),
         attachDiff: z
           .union([z.boolean(), z.string().min(1).max(200)])
           .optional()
@@ -6284,7 +6487,7 @@ export function createScoutMcpServer(options: {
           to: createAgentPickerFieldMeta({
             selection: "single",
             valueField: "label",
-            resolveTool: "agents_resolve",
+            resolveTool: "agent_resolve",
           }),
         }),
         ...SCOUT_FLIGHT_TAIL_TOOL_META,
@@ -6302,6 +6505,7 @@ export function createScoutMcpServer(options: {
       aliasProject,
       aliasHost,
       body: rawBody,
+      promptFile,
       attachDiff,
       attachFiles,
       currentDirectory,
@@ -6478,8 +6682,11 @@ export function createScoutMcpServer(options: {
             : (error instanceof Error ? error.message : String(error));
         }
       }
-      const body = appendContextSpliceToBody(rawBody, contextSplice);
-      let structuredContent: ScoutAskReceipt = contextSpliceError
+      const resolvedPromptBody = await resolveMcpPromptBody({ body: rawBody, promptFile }, "prompt");
+      const body = appendContextSpliceToBody(resolvedPromptBody, contextSplice);
+      const effectiveRequestId = requestId ?? `ask-${randomUUID()}`;
+      let askDispatchError: unknown = null;
+      let structuredContent: ScoutAskReceipt | null = contextSpliceError
         ? {
             ok: false,
             state: "failed" as const,
@@ -6530,8 +6737,12 @@ export function createScoutMcpServer(options: {
               message: "provide either to or projectPath, not both",
             },
           }
-        : await deps.scoutAskHandler({
-            requestId: requestId ?? `ask-${randomUUID()}`,
+        : null;
+
+      if (!structuredContent) {
+        try {
+          structuredContent = await deps.scoutAskHandler({
+            requestId: effectiveRequestId,
             task,
             ...(taskImage ? { image: taskImage } : {}),
             ...(taskDecision?.images.length ? { decisionImages: taskDecision.images } : {}),
@@ -6587,6 +6798,83 @@ export function createScoutMcpServer(options: {
               ...(aliasHost ? { nodeId: aliasHost } : {}),
             } : undefined,
           });
+        } catch (error) {
+          askDispatchError = error;
+        }
+      }
+
+      const transientFallbackTrigger = askDispatchError
+        ?? (structuredContent && !structuredContent.ok && (structuredContent.error?.code === "broker_unreachable" || structuredContent.error?.code === "preflight_failed")
+          ? new BrokerTransientError(structuredContent.error.message, {
+              baseUrl: deps.resolveBrokerUrl(),
+              reason: "unreachable",
+            })
+          : null);
+      if (transientFallbackTrigger) {
+        const fallbackPlan = resolveDirectHarnessFallbackPlan({
+          error: transientFallbackTrigger,
+          host: effectiveOnHost,
+          task,
+          channel,
+          completion,
+          relation,
+          env,
+          harness: resolvedHarness,
+          model: resolvedModel,
+          runtimeProfile: effectiveProfile,
+          projectPath: targetProjectPath,
+          currentDirectory: resolvedCurrentDirectory,
+        });
+        if (fallbackPlan) {
+          const fallback = await executeDirectHarnessFallback({
+            plan: fallbackPlan,
+            prompt: body,
+            requestId: effectiveRequestId,
+            env,
+            runner: deps.directFallbackRunner,
+          });
+          structuredContent = {
+            ok: fallback.ok,
+            state: fallback.ok ? "completed" : "failed",
+            ids: {},
+            delivery: "inline",
+            mode: fallback.mode,
+            fallbackReason: fallback.fallbackReason,
+            reply: fallback.reply,
+            stdout: fallback.stdout,
+            stderr: fallback.stderr,
+            exitCode: fallback.exitCode,
+            harness: fallback.harness,
+            ...(fallback.model ? { model: fallback.model } : {}),
+            projectPath: fallback.projectPath,
+            ...(fallback.receiptPath ? { receiptPath: fallback.receiptPath } : {}),
+            ...(!fallback.ok
+              ? {
+                  errorOrigin: "target_harness" as const,
+                  retryable: false,
+                  error: {
+                    code: "flight_failed" as const,
+                    message: fallback.error ?? formatTargetHarnessError(fallback.stderr.trim() || `exited with code ${fallback.exitCode}`, fallback.harness),
+                    errorOrigin: "target_harness" as const,
+                    retryable: false,
+                  },
+                }
+              : {}),
+          };
+        } else if (askDispatchError) {
+          if (isBrokerTransientFailure(askDispatchError) && !(askDispatchError instanceof BrokerTransientError)) {
+            const detail = askDispatchError instanceof Error ? askDispatchError.message : String(askDispatchError);
+            throw new BrokerTransientError(
+              `Broker temporarily unavailable at ${deps.resolveBrokerUrl()} (retryable: runtime may be starting or restarting — retry in a few seconds): ${detail}`,
+              { baseUrl: deps.resolveBrokerUrl(), reason: "unreachable", cause: askDispatchError },
+            );
+          }
+          throw askDispatchError;
+        }
+      }
+      if (!structuredContent) {
+        throw new Error("Ask did not produce a receipt.");
+      }
       if (contextSplice) {
         structuredContent = {
           ...structuredContent,
@@ -6700,12 +6988,40 @@ export function createScoutMcpServer(options: {
       targetSessionId: targetSession ?? null,
       swarmId: context.swarmId ?? null,
     }, env, context.followUrl);
+    if (!structuredContent.ok || structuredContent.error || structuredContent.wait?.status === "terminal_failure" || structuredContent.wait?.status === "transport_error") {
+      const classified = classifyAskReceiptErrorOrigin(structuredContent.error?.code, structuredContent.wait?.status);
+      const errorOrigin = structuredContent.errorOrigin ?? structuredContent.error?.errorOrigin ?? classified.errorOrigin;
+      const retryable = structuredContent.retryable ?? structuredContent.error?.retryable ?? classified.retryable;
+      structuredContent = {
+        ...structuredContent,
+        errorOrigin,
+        retryable,
+        ...(structuredContent.error
+          ? {
+              error: {
+                ...structuredContent.error,
+                errorOrigin: structuredContent.error.errorOrigin ?? errorOrigin,
+                retryable: structuredContent.error.retryable ?? retryable,
+              },
+            }
+          : {}),
+      };
+    }
+
+    const reactiveWait = structuredContent.ok
+      && structuredContent.ids.flightId
+      && structuredContent.state !== "completed"
+      && structuredContent.wait?.status !== "completed"
+      && structuredContent.wait?.status !== "terminal_failure"
+      ? buildReactiveWaitGuidance(structuredContent.ids.flightId)
+      : undefined;
     return {
       content: createPlainTextContent(
         renderMcpAskPrimitiveSummary(structuredContent) + (context.followUrl ? ` Follow the task: ${context.followUrl}${renderSwarmLinkText(followArtifacts.links)}` : renderFollowLinkText(followArtifacts)),
       ),
       structuredContent: {
         ...structuredContent,
+        ...(reactiveWait ? reactiveWait : {}),
         links: followArtifacts.links,
         followUrl: followArtifacts.followUrl,
       },
@@ -6714,14 +7030,14 @@ export function createScoutMcpServer(options: {
 
   server.registerTool("ask", askConfig, handleAsk);
 
-  server.registerTool("skills_list", {
+  server.registerTool("skill_list", {
     title: "List Scout skills", description: "List registered Scout skills, descriptions and real paths on the selected host. Set all for a read-only inventory that includes unregistered harness skills.",
     inputSchema: z.object({ all: z.boolean().optional(), on: askConfig.inputSchema.shape.on }).strict(), annotations: { readOnlyHint: true, destructiveHint: false },
   }, async ({ all, on }) => {
     const { skills } = await skillClient(deps.resolveBrokerUrl()).list({ all, host: on });
     return { content: createPlainTextContent(JSON.stringify(skills)), structuredContent: { skills } };
   });
-  server.registerTool("skills_run", {
+  server.registerTool("skill_run", {
     title: "Run a Scout skill", description: "Ask an agent to use a skill on the target machine with this brief. Returns the receipt and follow link.",
     inputSchema: z.object({ name: z.string().min(1), brief: z.string().trim().min(1),
       projectPath: projectPathInputSchema, harness: askConfig.inputSchema.shape.harness,
@@ -6747,7 +7063,7 @@ export function createScoutMcpServer(options: {
     {
       title: "Deprecated Scout Invocation Ask",
       description:
-        "DEPRECATED compatibility surface. Do not use this as an agent front door; use ask to talk to the broker. Agent/card targets create fresh sessions; only targetSessionId continues exact prior context. Ask creates broker invocation and flight records as side effects, then use invocations_get or invocations_wait to observe those records. This tool is hidden unless OPENSCOUT_EXPOSE_DEPRECATED_INVOCATIONS_ASK=1 is set for an older client.",
+        "DEPRECATED compatibility surface. Do not use this as an agent front door; use ask to talk to the broker. Agent/card targets create fresh sessions; only targetSessionId continues exact prior context. Ask creates broker invocation and flight records as side effects, then use flight_get or wait to observe those records. This tool is hidden unless OPENSCOUT_EXPOSE_DEPRECATED_INVOCATIONS_ASK=1 is set for an older client.",
       inputSchema: z
         .object({
           body: z.string().min(1),
@@ -6811,7 +7127,7 @@ export function createScoutMcpServer(options: {
         targetLabel: createAgentPickerFieldMeta({
           selection: "single",
           valueField: "label",
-          resolveTool: "agents_resolve",
+          resolveTool: "agent_resolve",
         }),
       }),
     },
@@ -7331,7 +7647,7 @@ export function createScoutMcpServer(options: {
   );
 
   server.registerTool(
-    "invocations_get",
+    "flight_get",
     {
       title: "Get Scout Task",
       description:
@@ -7390,7 +7706,22 @@ export function createScoutMcpServer(options: {
       .default(30)
       .describe("Caller wait budget in seconds; elapsed time returns the latest state and does not cancel or fail the ask."),
   });
-  async function handleInvocationsWait({ currentDirectory, flightId, timeoutSeconds }: z.infer<typeof invocationsWaitInputSchema>) {
+  async function handleInvocationsWait(
+    { currentDirectory, flightId, timeoutSeconds }: z.infer<typeof invocationsWaitInputSchema>,
+    extra?: {
+      signal?: AbortSignal;
+      _meta?: { progressToken?: string | number };
+      sendNotification?: (notification: {
+        method: "notifications/progress";
+        params: {
+          progressToken: string | number;
+          progress: number;
+          total?: number;
+          message?: string;
+        };
+      }) => Promise<void>;
+    },
+  ) {
     const resolvedCurrentDirectory = resolveToolCurrentDirectory(
       currentDirectory,
       options.defaultCurrentDirectory,
@@ -7405,6 +7736,29 @@ export function createScoutMcpServer(options: {
     let flight: ScoutFlightRecord | null = null;
     let waitStatus: "completed" | "terminal" | "pending" = "pending";
 
+    // Emit periodic MCP progress notifications (~15s) when the client supplied
+    // `_meta.progressToken` so clients honoring progress keep single waits alive.
+    const progressToken = extra?._meta?.progressToken;
+    const sendNotification = extra?.sendNotification;
+    const waitStartedAt = Date.now();
+    const progressHeartbeatMs = deps.progressHeartbeatMs ?? 15_000;
+    let progressTimer: ReturnType<typeof setInterval> | null = null;
+    if (progressToken !== undefined && typeof sendNotification === "function" && progressHeartbeatMs > 0) {
+      progressTimer = setInterval(() => {
+        const elapsedSeconds = Math.max(1, Math.round((Date.now() - waitStartedAt) / 1000));
+        void sendNotification({
+          method: "notifications/progress",
+          params: {
+            progressToken,
+            progress: Math.min(elapsedSeconds, timeoutSeconds),
+            total: timeoutSeconds,
+            message: `Waiting for flight ${trimmedFlightId} (${elapsedSeconds}s / ${timeoutSeconds}s)`,
+          },
+        }).catch(() => {});
+      }, progressHeartbeatMs);
+      progressTimer.unref?.();
+    }
+
     try {
       flight = await deps.waitForFlight(
         brokerUrl,
@@ -7412,6 +7766,7 @@ export function createScoutMcpServer(options: {
         {
           timeoutSeconds,
           ...(requestedInvocationId ? { invocationId: requestedInvocationId } : {}),
+          ...(extra?.signal ? { signal: extra.signal } : {}),
         },
       );
       waitStatus = "completed";
@@ -7428,6 +7783,10 @@ export function createScoutMcpServer(options: {
         waitStatus = "terminal";
       } else if (!isScoutFlightWaitTimeoutError(error)) {
         throw error;
+      }
+    } finally {
+      if (progressTimer) {
+        clearInterval(progressTimer);
       }
     }
     const lifecycle = await loadInvocationLifecycleForFlight({
@@ -7453,7 +7812,7 @@ export function createScoutMcpServer(options: {
   }
 
   server.registerTool(
-    "invocations_wait",
+    "wait",
     {
       title: "Wait For Scout Task",
       description:
@@ -7472,7 +7831,7 @@ export function createScoutMcpServer(options: {
   );
 
   server.registerTool(
-    "labels_brief",
+    "label_brief",
     {
       title: "Brief Scout Label",
       description:
@@ -7535,7 +7894,7 @@ export function createScoutMcpServer(options: {
   );
 
   server.registerTool(
-    "labels_feed",
+    "label_feed",
     {
       title: "Read Scout Label Feed",
       description:
@@ -7602,7 +7961,7 @@ export function createScoutMcpServer(options: {
   );
 
   server.registerTool(
-    "labels_cancel",
+    "label_cancel",
     {
       title: "Cancel Scout Work by Label",
       description:
@@ -8131,7 +8490,7 @@ export function createScoutMcpServer(options: {
   });
 
   server.registerTool(
-    "sessions_radar",
+    "session_radar",
     {
       title: "Read Live Session Radar",
       description:
@@ -8375,7 +8734,7 @@ export function createScoutMcpServer(options: {
     );
     const addressService = createAddressQueryService(deps.addressServiceDeps);
 
-    if (queryGrantFilter("whoami")) {
+    if (!options.remotePrincipal && queryGrantFilter("whoami")) {
       ops.push({
         id: "whoami",
         section: "core",
@@ -8497,6 +8856,13 @@ export function createScoutMcpServer(options: {
           };
         },
       });
+
+      ops.push(
+        ...createToolUseQueryOperations({
+          env: requestEnv,
+          ...deps.toolUseQueryDeps,
+        }),
+      );
     }
 
     if (queryGrantFilter("sessions")) {
@@ -8982,7 +9348,7 @@ export function createScoutMcpServer(options: {
   }
 
   server.registerTool(
-    "scout_query",
+    "query",
     {
       title: "Query Scout · read-only brief & QuickJS sandbox",
       description: buildScoutQueryDescription(queryGrantFilter),
@@ -9027,7 +9393,7 @@ export function createScoutMcpServer(options: {
         };
         return {
           isError: true,
-          content: createPlainTextContent(`scout_query error: ${message}`),
+          content: createPlainTextContent(`query error: ${message}`),
           structuredContent,
         };
       }
@@ -9044,7 +9410,7 @@ export function createScoutMcpServer(options: {
         };
         return {
           isError: true,
-          content: createPlainTextContent(`scout_query error: ${message}`),
+          content: createPlainTextContent(`query error: ${message}`),
           structuredContent,
         };
       }
@@ -9101,7 +9467,7 @@ export function createScoutMcpServer(options: {
         };
       }
 
-      // Zero-arg `scout_query({})`: cooperatively budgeted, local-only brief strictly scoped
+      // Zero-arg `query({})`: cooperatively budgeted, local-only brief strictly scoped
       // to the active profile's read grants (zero JS output tokens, zero `next` field).
       // Consumes runtime GET /v1/brief in one round trip when available (falling back cleanly
       // to grant-scoped parallel ops on legacy brokers or injected per-section test mocks),
@@ -9503,7 +9869,7 @@ export function createScoutMcpServer(options: {
           logs: run.logs,
         };
         const text = [
-          `scout_query error: ${run.error}`,
+          `query error: ${run.error}`,
           ...(run.logs.length > 0 ? ["Logs:", ...run.logs.map((line) => `  ${line}`)] : []),
         ].join("\n");
         return {
@@ -9532,6 +9898,8 @@ export function createScoutMcpServer(options: {
       };
     },
   );
+
+  installScoutMcpToolAliases(server, { includes: toolFilter });
 
   return server;
 }

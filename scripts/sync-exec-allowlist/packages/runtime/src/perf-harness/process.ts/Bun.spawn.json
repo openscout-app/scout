@@ -1,0 +1,7 @@
+{
+  "path": "packages/runtime/src/perf-harness/process.ts",
+  "symbol": "Bun.spawn",
+  "category": "test",
+  "reason": "Launch an isolated soak target and count only its file descriptors with lsof outside Linux",
+  "owner": "runtime"
+}

@@ -387,6 +387,46 @@ holds a call alone. The Antigravity post-tool hook forwards tool output to
 }
 ```
 
+### Chain grants
+
+A chain grant approves, ahead of time, the requests of one orchestrator and of
+every agent it asks, directly or through other agents. The operator answers for
+each approval made under it.
+
+- **Scope.** The runtime walks up from the agent that asked. Each step goes to
+  the requester of one of the agent's active flights. The walk looks at most 8
+  steps up. A flight that ended no longer links an agent to the chain. A native
+  hook request finds its agent through the endpoint that carries its session.
+- **Level.** The grant sets the level the request is judged at: `workspace` (the
+  default), `unattended` or `silent`. The grant only raises a level. The project's
+  own grant, rule lists and path scope still apply. A project grant that is
+  explicitly `ask`, or a conflict between grants, keeps its say.
+- **Limits.** Deny rules, ask rules and escalation signals still apply. The
+  grant never chooses a session-wide or persistent project rule.
+- **Accountability.** An approval that the request would not get without the
+  grant records `grant: chain:<id>`, `grantedBy` and `chain` (the agent ids from
+  the orchestrator to the agent that asked) in the decision record. The
+  request's actuation attribution has the grant's operator as `rootActorId`.
+- **End.** The grant is stored as `chains` in the policy file and read at every
+  request. It ends when the orchestrator's session ends (unless it was made
+  with `--outlive-session`), at its `--for` time, or when it is revoked. After
+  that, the chain's next request goes to the operator.
+- **Stop.** A stop revokes the grant first. Then it cancels the active flights
+  that the chain's agents run for each other, and interrupts their sessions.
+
+The routes are machine-local and need operator proof:
+
+- `GET /v1/permissions/chains`: each grant, whether it still applies, and the
+  chain's current members.
+- `POST /v1/permissions/chains {agent, level?, forMs?, session?}`: `agent` is an
+  agent id, a unique handle or a session id. `session: false` lets the grant
+  outlive the orchestrator's session.
+- `POST /v1/permissions/chains/:id/revoke` and `POST /v1/permissions/chains/:id/stop`.
+
+`scout permissions chain [list | grant <agent> | revoke <id> | stop <id>]` calls
+them. Each grant, revoke and stop writes a `chain-granted`, `chain-revoked` or
+`chain-stopped` line to the decision record.
+
 ### The decision record
 
 `$OPENSCOUT_HOME/logs/continuation-audit.jsonl` gets one line for each decision:
@@ -482,7 +522,7 @@ Permission scope is not invented:
 | Claude, Herdr | Web `herdr-host-attention.ts` and `herdr-continuation.ts` already parse blocked panes. Not ingested by this runtime permission bridge. | Existing `herdr-permission-answer.ts`: `answerHerdrPermission`, audited/revalidated `herdr agent send-keys`; currently a separate path. |
 | Claude stream JSON / pairing adapter | Runtime `claude-stream-json.ts` observes result `permission_denials`; Claude adapter spec declares no normalized approval decision channel. Not an interactive permission bridge. | Needs a native bidirectional control channel; cannot turn a terminal denial/result into a live grant. |
 | Codex, Scout-owned app-server | Agent-sessions `local/transports/codex-app-server.ts`: `handleServerRequest`, runtime `codex-app-server.ts`: bound `onPermissionRequest`. Command/file approval requests are held instead of receiving an unsupported-request error. | Reply to the same JSON-RPC request id on the existing stdio transport; bind thread/turn/request identity. Attached foreign app-servers are excluded. |
-| ACP: Grok / OpenCode / Kimi / Devin / Cursor | Agent-sessions `adapters/acp/adapter.ts`: `handlePermissionRequest` supports interactive, safe-reject, and auto-approve policies. Kimi/Devin broker invocations currently auto-approve; Cursor safe-rejects. Grok/OpenCode use adapter defaults. No new bridge in this slice. | Adapter `decide` answers `session/request_permission` on the existing ACP process. Policy changes and attention ingestion remain separate work. |
+| ACP: Grok / OpenCode / Kimi / Devin / Cursor | Agent-sessions `adapters/acp/adapter.ts`: `handlePermissionRequest` supports interactive, safe-reject, and auto-approve policies. Kimi, Grok, OpenCode and Antigravity broker invocations are interactive: `invokeAcpAgent` sends each request to the permission supervisor, which continues what the operator's rules and grants allow and asks the operator about the rest. Outside a broker invocation the request is denied. `OPENSCOUT_KIMI_PERMISSION_MODE=auto_approve` (or `OPENSCOUT_ANTIGRAVITY_PERMISSION_MODE`) opts a host into approving everything. Devin broker invocations auto-approve; Cursor safe-rejects. | Adapter `decide` answers `session/request_permission` on the existing ACP process. Policy changes and attention ingestion remain separate work. |
 | Grok tmux and Claude Ghostty / unowned terminals | `local-agents.ts` checks Grok composer readiness and delivers to attached terminals, but has no permission parser for these surfaces. This bridge does not inject hooks or scrape arbitrary foreign sessions. | Native host input; a future explicit host integration must bind a live prompt before sending keys. |
 | Pi RPC and unowned terminal/client prompts | No permission request ingress in `pi-rpc.ts`; unowned MCP client prompts remain invisible to the server. | Native host UI or an explicit host-owned integration; no hooks injected into foreign sessions. |
 

@@ -293,6 +293,95 @@ function splitUnitWords(text: string): string[] | null {
 }
 
 /**
+ * Resolve the specifiers Scout's renderer writes: `%h` (home) and `%%` (a
+ * literal `%`). Null when the value uses any other specifier, whose value
+ * only systemd can give.
+ */
+export function resolveSystemdSpecifiers(value: string, home: string): string | null {
+  let result = "";
+  for (let index = 0; index < value.length; index += 1) {
+    const char = value[index]!;
+    if (char !== "%") {
+      result += char;
+      continue;
+    }
+    const next = value[index + 1];
+    if (next === "%") result += "%";
+    else if (next === "h") result += home;
+    else return null;
+    index += 1;
+  }
+  return result;
+}
+
+/**
+ * ExecStart= argument after specifiers: `$$` is a literal `$`, and `$VAR` or
+ * `${VAR}` come from the unit's own Environment=. Null when a variable is not
+ * set there, since only the service manager knows its value.
+ */
+function resolveExecVariables(value: string, environment: Record<string, string>): string | null {
+  let unresolved = false;
+  const resolved = value.replace(/\$\$|\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)/g, (match, braced: string | undefined, bare: string | undefined) => {
+    if (match === "$$") return "$";
+    const name = braced ?? bare!;
+    if (!(name in environment)) {
+      unresolved = true;
+      return match;
+    }
+    return environment[name]!;
+  });
+  return unresolved ? null : resolved;
+}
+
+export type SystemdUnitServiceDefinition = {
+  /** ExecStart= argv, quoting undone and `%h` resolved; the executable's `-@:+!` prefixes removed. */
+  execStart: string[];
+  environment: Record<string, string>;
+};
+
+/**
+ * The `[Service]` ExecStart= and Environment= of a unit as systemd reads them:
+ * words split per systemd.syntax (quotes and backslash escapes), `%h` and `%%`
+ * resolved against `home`. Null when the unit does not parse or uses a
+ * specifier or variable that cannot be resolved here.
+ */
+export function readSystemdUnitServiceDefinition(unitText: string, home: string): SystemdUnitServiceDefinition | null {
+  const environment: Record<string, string> = {};
+  let execLine: string | null = null;
+  for (const raw of unitText.split("\n")) {
+    const line = raw.trim();
+    if (line.startsWith("Environment=")) {
+      const words = splitUnitWords(line.slice("Environment=".length));
+      if (!words) return null;
+      for (const word of words) {
+        const separator = word.indexOf("=");
+        if (separator <= 0) continue;
+        const value = resolveSystemdSpecifiers(word.slice(separator + 1), home);
+        if (value === null) return null;
+        environment[word.slice(0, separator)] = value;
+      }
+    } else if (line.startsWith("ExecStart=")) {
+      // An empty ExecStart= resets the list; otherwise the last one is the service's.
+      const value = line.slice("ExecStart=".length).trim();
+      execLine = value || null;
+    }
+  }
+  const execStart: string[] = [];
+  if (execLine) {
+    const words = splitUnitWords(execLine);
+    if (!words) return null;
+    for (const [index, word] of words.entries()) {
+      const specified = resolveSystemdSpecifiers(index === 0 ? word.replace(/^[-@:+!]+/, "") : word, home);
+      if (specified === null) return null;
+      const resolved = resolveExecVariables(specified, environment);
+      if (resolved === null) return null;
+      execStart.push(resolved);
+    }
+  }
+  return { execStart, environment };
+}
+
+/**
  * Operator-added Environment= lines from an existing unit (for example
  * OPENSCOUT_ADVERTISE_SCOPE=mesh on prod, or `Environment="K=v w"`), kept
  * verbatim and in order so adopting or re-rendering a hand-tuned unit is a

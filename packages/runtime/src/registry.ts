@@ -289,7 +289,10 @@ function finishRegistryQuery(snapshot:RuntimeRegistrySnapshot,query:RuntimeRegis
       newestByConversation.set(conversationId, bucket);
     }
     scopedInvocations = [...newestByConversation.values()].flatMap((bucket) => {
-      const sorted = bucket.sort((left, right) => right.createdAt - left.createdAt);
+      const sorted = bucket.sort((left, right) => {
+        if (right.createdAt !== left.createdAt) return right.createdAt - left.createdAt;
+        return Buffer.compare(Buffer.from(right.id, "utf8"), Buffer.from(left.id, "utf8"));
+      });
       const selected = sorted.slice(0, 12);
       const selectedIds = new Set(selected.map((invocation) => invocation.id));
       for (const invocation of sorted) {

@@ -11,37 +11,7 @@ import {
 import type { ControlPlaneSqliteTransactionalDatabase } from "./sqlite-adapter.js";
 import { WorkRunStore, type RecordWorkEvidenceInput, type WorkEvidenceKind, type WorkEvidenceRecord } from "./work-evidence.js";
 
-export const WORK_STEPS_SQLITE_SCHEMA = `
-CREATE TABLE IF NOT EXISTS work_steps (
-  id TEXT PRIMARY KEY,
-  run_id TEXT NOT NULL REFERENCES work_runs(id) ON DELETE CASCADE,
-  connection_id TEXT,
-  work_id TEXT NOT NULL,
-  station TEXT NOT NULL,
-  step_id TEXT NOT NULL,
-  kind TEXT NOT NULL CHECK (kind IN ('agent_turn', 'capture', 'check', 'integrate', 'operator_gate')),
-  round INTEGER NOT NULL DEFAULT 1 CHECK (round >= 1),
-  input_digest TEXT NOT NULL,
-  replay_policy TEXT NOT NULL CHECK (replay_policy IN ('safe', 'reconcile_only')),
-  state TEXT NOT NULL CHECK (state IN ('intent', 'running', 'completed', 'failed', 'interrupted')),
-  attempts INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),
-  max_attempts INTEGER NOT NULL DEFAULT 3 CHECK (max_attempts >= 1),
-  action_id TEXT REFERENCES durable_actions(id) ON DELETE SET NULL,
-  flight_id TEXT,
-  branch_ref TEXT,
-  head_sha TEXT,
-  result_json TEXT,
-  error TEXT,
-  lease_generation INTEGER NOT NULL DEFAULT 0 CHECK (lease_generation >= 0),
-  created_at INTEGER NOT NULL,
-  updated_at INTEGER NOT NULL,
-  UNIQUE (run_id, work_id, station, step_id, round, input_digest)
-);
-CREATE INDEX IF NOT EXISTS idx_work_steps_run_state
-  ON work_steps (run_id, state);
-CREATE INDEX IF NOT EXISTS idx_work_steps_work_round_step
-  ON work_steps (work_id, round, step_id);
-`;
+export { WORK_STEPS_SQLITE_SCHEMA } from "./schema-sql.js";
 
 export const WORK_STEP_STATES = ["intent", "running", "completed", "failed", "interrupted"] as const;
 export type WorkStepState = (typeof WORK_STEP_STATES)[number];

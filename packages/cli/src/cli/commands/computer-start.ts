@@ -126,20 +126,14 @@ export async function resolveScoutComputerBundle(
   };
 }
 
-export async function runComputerStartCommand(
-  context: ScoutCommandContext,
-  args: string[],
-  client: Pick<ScoutComputerClient, "status" | "start">,
-  overrides: Partial<ComputerStartDependencies> = {},
-): Promise<void> {
+function parseStartArgs(args: string[]) {
   let wait = true;
   let timeoutMs = DEFAULT_TIMEOUT_MS;
 
   for (let i = 0; i < args.length; i += 1) {
     const arg = args[i] ?? "";
     if (arg === "--help" || arg === "-h") {
-      context.output.writeText(USAGE);
-      return;
+      return null;
     }
     if (arg === "--json") continue;
     if (arg === "--wait") { wait = true; continue; }
@@ -156,6 +150,21 @@ export async function runComputerStartCommand(
     throw new ScoutCliError(`unknown option for scout computer start: ${arg}\n${USAGE}`);
   }
 
+  return { wait, timeoutMs };
+}
+
+export async function runComputerStartCommand(
+  context: ScoutCommandContext,
+  args: string[],
+  client: Pick<ScoutComputerClient, "status" | "start">,
+  overrides: Partial<ComputerStartDependencies> = {},
+): Promise<void> {
+  const parsed = parseStartArgs(args);
+  if (!parsed) {
+    context.output.writeText(USAGE);
+    return;
+  }
+  const { wait, timeoutMs } = parsed;
   const deps: ComputerStartDependencies = {
     platform: process.platform,
     isDirectory: defaultIsDirectory,
@@ -327,6 +336,22 @@ export async function stopScoutComputer(
   return pids;
 }
 
+type Launchctl = (args: string[]) => Promise<string>;
+
+const launchctl: Launchctl = async (args) =>
+  (await execFileAsync("/bin/launchctl", args, { timeout: 10_000 })).stdout;
+
+async function launchdJob(run: Launchctl, target: string) {
+  try {
+    const output = await run(["print", target]);
+    return { pid: Number(/^\s*pid = (\d+)\s*$/m.exec(output)?.[1]) || null };
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code?.toString() === "113" ||
+        /could not find service/i.test(String(error))) return null;
+    throw error;
+  }
+}
+
 const RESTART_USAGE = "Usage: scout computer restart [--timeout <seconds>] [--json]";
 
 /**
@@ -338,7 +363,7 @@ export async function runComputerRestartCommand(
   context: ScoutCommandContext,
   args: string[],
   client: Pick<ScoutComputerClient, "status" | "start">,
-  overrides: Partial<ComputerStartDependencies & ComputerStopDependencies> = {},
+  overrides: Partial<ComputerStartDependencies & ComputerStopDependencies> & { launchctl?: Launchctl } = {},
 ): Promise<void> {
   if (args.includes("--help") || args.includes("-h")) {
     context.output.writeText(RESTART_USAGE);
@@ -347,7 +372,34 @@ export async function runComputerRestartCommand(
   if ((overrides.platform ?? process.platform) !== "darwin") {
     throw new ScoutCliError("Scout Computer requires macOS.");
   }
-  const { listPids, signal, ...startOverrides } = overrides;
+  const { listPids, signal, launchctl: run = launchctl, ...startOverrides } = overrides;
+  const { timeoutMs, wait } = parseStartArgs(args)!;
+  const target = `gui/${process.getuid!()}/${BUNDLE_ID}`;
+  const previous = await launchdJob(run, target);
+  if (previous) {
+    await run(["kickstart", "-k", target]);
+    if (!wait) {
+      context.output.writeValue({ requested: true, target }, () => "Requested Scout Computer restart through launchd.");
+      return;
+    }
+    const now = overrides.now ?? Date.now;
+    const sleep = overrides.sleep ?? ((ms: number) => new Promise(resolve => setTimeout(resolve, ms)));
+    const deadline = now() + timeoutMs;
+    do {
+      const pid = (await launchdJob(run, target))?.pid;
+      if (pid && pid !== previous.pid) {
+        const status = await client.status().catch(() => null);
+        const build = status?.build;
+        if (status?.available && status.agentConnected && build?.pid === pid && build.version && !build.mismatch) {
+          context.output.writeValue({ ok: true, previousPid: previous.pid, pid, version: build.version },
+            () => `Restarted Scout Computer via launchd (pid ${pid}, version ${build.version}).`);
+          return;
+        }
+      }
+      await sleep(POLL_INTERVAL_MS);
+    } while (now() < deadline);
+    throw new ScoutCliError(`Could not verify a new connected PID and version for ${target}. Check scout computer status and launchctl print ${target}.`);
+  }
   const stopped = await stopScoutComputer({
     ...(listPids ? { listPids } : {}),
     ...(signal ? { signal } : {}),

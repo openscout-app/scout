@@ -29,10 +29,8 @@ import { unknownScoutFlagMessage } from "./registry.ts";
 import { MAX_INLINE_ASK_TIMEOUT_SECONDS } from "../lib/core/broker/ask-types.ts";
 import { isRemoteA2AUrl, parseRemoteA2AUrl } from "../lib/core/a2a/outbound.ts";
 
-type ContextRootOptions = {
-  currentDirectory: string;
-  args: string[];
-};
+import { parseContextRootCommandOptions, parseContextRootPrefix, type ContextRootOptions } from "./context-root-option.ts";
+export { parseContextRootCommandOptions };
 
 type TargetableMessageOptions = ContextRootOptions & {
   agentName: string | null;
@@ -111,6 +109,8 @@ export type ScoutAskCommandOptions = ContextRootOptions & {
   a2aToken?: string;
   /** Explicit WAG issuer URL for outbound `https://...` A2A asks. */
   a2aIssuer?: string;
+  /** Disable transparent direct local harness CLI fallback when the local broker is unavailable. */
+  noDirectFallback?: boolean;
 };
 
 export type ScoutImplicitAskCommandOptions = ScoutAskCommandOptions;
@@ -169,7 +169,11 @@ export type ScoutDoctorCommandOptions = ContextRootOptions & {
   detail: boolean;
   json: boolean;
   fix: boolean;
+  force: boolean;
+  dryRun: boolean;
   yes: boolean;
+  /** Read-only host inventory (`scout doctor --host`). */
+  host: boolean;
 };
 
 function missingFlagValue(flag: string): never {
@@ -459,31 +463,6 @@ function rejectUnsupportedRuntimeProfileEffort(
   }
 }
 
-function parseContextRootPrefix(
-  args: string[],
-  defaultCurrentDirectory: string,
-): ContextRootOptions {
-  let currentDirectory = defaultCurrentDirectory;
-  const rest: string[] = [];
-
-  for (let index = 0; index < args.length; index += 1) {
-    const current = args[index] ?? "";
-    if (current === "--") {
-      rest.push(...args.slice(index));
-      break;
-    }
-    if (current === "--context-root" || current.startsWith("--context-root=")) {
-      const parsed = parseFlagValue(args, index, "--context-root");
-      currentDirectory = resolve(parsed.value);
-      index = parsed.nextIndex;
-      continue;
-    }
-    rest.push(current);
-  }
-
-  return { currentDirectory, args: rest };
-}
-
 const SCOUT_MENTION_PATTERN = /(^|[\s([{'"`])@([A-Za-z0-9][A-Za-z0-9._/:-]*(?:#[A-Za-z0-9][A-Za-z0-9._/:-]*)?(?:\?[A-Za-z0-9][A-Za-z0-9._/:-]*)?)(?=$|[\s)\]}",.!?:;'"`])/g;
 
 type MentionMatch = {
@@ -630,18 +609,6 @@ export function parseSetupCommandOptions(
   catch (error) { throw new ScoutCliError((error as Error).message); }
 }
 
-export function parseContextRootCommandOptions(
-  commandName: string,
-  args: string[],
-  defaultCurrentDirectory: string,
-): ContextRootOptions {
-  const parsed = parseContextRootPrefix(args, defaultCurrentDirectory);
-  if (parsed.args.length > 0) {
-    unexpectedArgs(commandName, args);
-  }
-  return parsed;
-}
-
 export function parseWhoCommandOptions(
   args: string[],
   defaultCurrentDirectory: string,
@@ -683,14 +650,20 @@ export function parseDoctorCommandOptions(
   let detail = false;
   let json = false;
   let fix = false;
+  let force = false;
+  let dryRun = false;
   let yes = false;
+  let host = false;
 
   for (const current of parsed.args) {
     if (current === "--detail") { detail = true; continue; }
+    if (current === "--host") { host = true; continue; }
     if (current === "--json") {
       json = true;
       continue;
     }
+    if (current === "--dry-run") { dryRun = true; continue; }
+    if (current === "--force") { force = true; continue; }
     if (current === "--fix") {
       fix = true;
       continue;
@@ -702,8 +675,13 @@ export function parseDoctorCommandOptions(
     unexpectedArgs("doctor", args);
   }
 
+  if (force && !fix) throw new ScoutCliError("--force requires --fix");
+  if (dryRun && !fix) throw new ScoutCliError("--dry-run requires --fix");
   if (yes && !fix) {
     throw new ScoutCliError("--yes requires --fix");
+  }
+  if (host && (fix || detail)) {
+    throw new ScoutCliError(`--host is a read-only inventory; it does not take ${fix ? "--fix" : "--detail"}`);
   }
 
   return {
@@ -712,7 +690,10 @@ export function parseDoctorCommandOptions(
     detail,
     json,
     fix,
+    force,
+    dryRun,
     yes,
+    host,
   };
 }
 
@@ -975,6 +956,7 @@ export function parseAskCommandOptions(
   let aliasHost: string | undefined;
   let a2aToken: string | undefined;
   let a2aIssuer: string | undefined;
+  let noDirectFallback = false;
   const labels: string[] = [];
   const messageParts: string[] = [];
   const remoteFlags = new Set(["--to", "--as", "--request-id", "--prompt-file", "--body-file",
@@ -1271,6 +1253,10 @@ export function parseAskCommandOptions(
       attachDiff = true;
       continue;
     }
+    if (current === "--no-direct-fallback") {
+      noDirectFallback = true;
+      continue;
+    }
     if (current.startsWith("--attach-diff=")) {
       if (attachDiff !== undefined) throw new ScoutCliError("--attach-diff may appear only once");
       const rev = current.slice("--attach-diff=".length).trim();
@@ -1480,6 +1466,7 @@ export function parseAskCommandOptions(
     ...(onHost ? { onHost } : {}),
     ...(a2aToken ? { a2aToken } : {}),
     ...(a2aIssuer ? { a2aIssuer } : {}),
+    ...(noDirectFallback ? { noDirectFallback: true } : {}),
   };
 }
 

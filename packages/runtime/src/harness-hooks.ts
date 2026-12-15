@@ -19,7 +19,8 @@ import { resolveOpenScoutSupportPaths } from "./support-paths.js";
  *
  * Claude Code: one PermissionRequest entry that runs a Scout-owned wrapper
  * script, so a permission dialog in any Claude session can be answered from
- * Scout.
+ * Scout. The entry carries a long `timeout`, so the hook can hold an
+ * unanswered dialog until the operator gets to it.
  *
  * Antigravity: one named `openscout` entry in `~/.gemini/config/hooks.json`
  * (`PreToolUse`, `PostToolUse`, `Stop`) running a non-blocking Scout wrapper
@@ -29,6 +30,14 @@ import { resolveOpenScoutSupportPaths } from "./support-paths.js";
 
 export const CLAUDE_PERMISSION_HOOK_EVENT = "PermissionRequest" as const;
 export const CLAUDE_PERMISSION_HOOK_WRAPPER = "openscout-claude-permission-request.sh";
+/**
+ * How long Claude Code lets Scout's PermissionRequest hook hold a dialog, in
+ * seconds: seven days. The operator can answer from Scout any time in that
+ * window; after it, the dialog is answered in the session. Claude Code's
+ * default (600 s) would drop an unanswered request after ten minutes. Kept far
+ * under the ~24.8-day ceiling of a JavaScript timer, which fires at once past it.
+ */
+export const CLAUDE_PERMISSION_HOOK_TIMEOUT_SECONDS = 7 * 24 * 60 * 60;
 
 export const ANTIGRAVITY_HOOK_EVENT = "PreToolUse/PostToolUse/Stop" as const;
 export const ANTIGRAVITY_HOOK_NAME = "openscout" as const;
@@ -297,7 +306,7 @@ export function withScoutClaudeHooks(settings: Settings, command: string): Setti
   const base = withoutScoutClaudeHooks(settings).settings;
   const hooks = isRecord(base.hooks) ? { ...base.hooks } : {};
   const groups = Array.isArray(hooks[CLAUDE_PERMISSION_HOOK_EVENT]) ? [...(hooks[CLAUDE_PERMISSION_HOOK_EVENT] as unknown[])] : [];
-  groups.push({ hooks: [{ type: "command", command }] });
+  groups.push({ hooks: [{ type: "command", command, timeout: CLAUDE_PERMISSION_HOOK_TIMEOUT_SECONDS }] });
   hooks[CLAUDE_PERMISSION_HOOK_EVENT] = groups;
   return { ...base, hooks };
 }
@@ -305,7 +314,8 @@ export function withScoutClaudeHooks(settings: Settings, command: string): Setti
 function hasPermissionEntry(settings: Settings, command: string): boolean {
   const groups = isRecord(settings.hooks) ? settings.hooks[CLAUDE_PERMISSION_HOOK_EVENT] : undefined;
   return Array.isArray(groups) && groups.some((group) =>
-    isRecord(group) && Array.isArray(group.hooks) && group.hooks.some((entry) => commandOf(entry) === command));
+    isRecord(group) && Array.isArray(group.hooks) && group.hooks.some((entry) =>
+      commandOf(entry) === command && isRecord(entry) && entry.timeout === CLAUDE_PERMISSION_HOOK_TIMEOUT_SECONDS));
 }
 
 export function claudePermissionHookWrapper(scoutInvocation: string): string {
@@ -448,7 +458,8 @@ export class HarnessHooks {
         const wrapper = await readFile(this.wrapperPath, "utf8").catch(() => null);
         let detail: string | undefined;
         if (entries.length > 1) detail = "Claude settings hold more than one Scout entry.";
-        else if (entries[0] !== this.command || !hasPermissionEntry(settings, this.command)) detail = "The Scout entry runs a different command.";
+        else if (entries[0] !== this.command) detail = "The Scout entry runs a different command.";
+        else if (!hasPermissionEntry(settings, this.command)) detail = "The Scout entry does not hold dialogs long enough; apply hooks again.";
         else if (wrapper === null) detail = "The hook script is missing.";
         else if (invocation && wrapper !== claudePermissionHookWrapper(invocation)) detail = "The hook script starts a different Scout CLI.";
         out.push({ ...base, state: detail ? "stale" : "applied", ...(detail ? { detail } : {}) });

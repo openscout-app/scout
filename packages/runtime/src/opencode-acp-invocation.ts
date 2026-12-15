@@ -2,6 +2,7 @@ import {
   invokeAcpAgent,
   type AcpAgentInvocationResult,
 } from "./acp-agent-invocation.js";
+import { OPENCODE_ACP_DESCRIPTOR } from "./harness-adapter/runtime-descriptors.js";
 
 export interface OpencodeAcpInvocationOptions {
   sessionId: string;
@@ -62,8 +63,8 @@ export async function invokeOpencodeAcpAgent(
 ): Promise<OpencodeAcpInvocationResult> {
   const result = await invokeAcpAgent({
     ...options,
-    adapterType: "opencode-acp",
-    label: "OpenCode ACP",
+    adapterType: OPENCODE_ACP_DESCRIPTOR.adapterType,
+    label: OPENCODE_ACP_DESCRIPTOR.label,
   });
 
   assertProviderProducedATurn(result, options);

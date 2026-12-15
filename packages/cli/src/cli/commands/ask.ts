@@ -15,6 +15,12 @@ import {
   type ScoutAskCommandOptions,
 } from "../options.ts";
 import { readTaskCallbackFile, resolvePromptBody } from "../input-file.ts";
+import { BrokerTransientError } from "../../lib/core/broker/broker-capability.ts";
+import {
+  executeDirectHarnessFallback,
+  resolveDirectHarnessFallbackPlan,
+  type DirectHarnessRunner,
+} from "../../lib/core/broker/direct-fallback.ts";
 import { scoutAskHandler, type ScoutAskHandler } from "../../lib/core/broker/ask.ts";
 import {
   appendContextSpliceToBody,
@@ -386,6 +392,7 @@ export async function runAskWithOptions(
     brokerUrl?: string;
     waitForFlight?: typeof waitForScoutFlight;
     loadFlight?: typeof loadScoutFlight;
+    directFallbackRunner?: DirectHarnessRunner;
   } = {},
 ): Promise<void> {
   const options = await resolveCrewRoleForAskOptions(
@@ -498,46 +505,99 @@ export async function runAskWithOptions(
       : { to: to ?? "" };
   context.stderr(`request ${requestId} (reuse with --request-id after an uncertain receipt)`);
   const callerSessionId = claimedSessionId(context.env);
-  const rawReceipt = await askHandler({
-    requestId,
-    task: { ...(options.task ?? { version: 1 }), ...(callback ? { callback } : {}), ...(decision ? { decision: decision.decision } : {}) },
-    ...(decision?.images.length ? { decisionImages: decision.images } : {}),
-    ...(options.image ? { image: await (await import("../task-image.ts")).readTaskImage(options.image) } : {}),
-    completion: options.completion,
-    relation: options.relation,
-    senderId,
-    senderResolution: options.agentName?.trim() && options.agentName.trim() !== "operator" ? "legacy" : "exact",
-    ...target,
-    body,
-    channel: options.channel,
-    harness: parseScoutHarness(options.harness),
-    model: options.model,
-    reasoningEffort: options.reasoningEffort,
-    placement: options.placement,
-    ...(options.executionMode ? { executionMode: options.executionMode } : {}),
-    ...(options.workload ? { workload: options.workload } : {}),
-    ...(options.sandbox ? { sandbox: options.sandbox } : {}),
-    runtimeLiteral: options.runtimeLiteral,
-    ...(options.role ? { crewRole: options.role } : {}),
-    executionSource: options.executionSource,
-    session: options.session,
-    labels: options.labels,
-    // The project agent's home endpoint can belong to a different harness.
-    // Preserve the calling session instead of letting that endpoint answer for it.
-    ...(resolveExplicitSessionId(context.env) ? { requesterSessionId: resolveExplicitSessionId(context.env)! } : {}),
-    replyToSessionId: callerSessionId,
-    ...(claimedSessionHarness(callerSessionId, context.env) ? { replyToSessionHarness: claimedSessionHarness(callerSessionId, context.env) } : {}),
-    ...(context.env.TRACEPARENT ? { traceparent: context.env.TRACEPARENT } : {}),
-    replyMode,
-    currentDirectory,
-    source: "scout-cli",
-    ...(options.onHost ? { host: options.onHost } : {}),
-    aliasScope: options.aliasProject || options.aliasHost ? {
-      ...(options.aliasProject ? { projectRoot: options.aliasProject } : {}),
-      ...(options.aliasHost ? { nodeId: options.aliasHost } : {}),
-    } : undefined,
-  });
-  const receipt = contextSplice ? { ...rawReceipt, contextSplice: contextSplice.summary } : rawReceipt;
+  let rawReceipt: ScoutAskReceipt | null = null;
+  let askFailure: unknown = null;
+  try {
+    rawReceipt = await askHandler({
+      requestId,
+      task: { ...(options.task ?? { version: 1 }), ...(callback ? { callback } : {}), ...(decision ? { decision: decision.decision } : {}) },
+      ...(decision?.images.length ? { decisionImages: decision.images } : {}),
+      ...(options.image ? { image: await (await import("../task-image.ts")).readTaskImage(options.image) } : {}),
+      completion: options.completion,
+      relation: options.relation,
+      senderId,
+      senderResolution: options.agentName?.trim() && options.agentName.trim() !== "operator" ? "legacy" : "exact",
+      ...target,
+      body,
+      channel: options.channel,
+      harness: parseScoutHarness(options.harness),
+      model: options.model,
+      reasoningEffort: options.reasoningEffort,
+      placement: options.placement,
+      ...(options.executionMode ? { executionMode: options.executionMode } : {}),
+      ...(options.workload ? { workload: options.workload } : {}),
+      ...(options.sandbox ? { sandbox: options.sandbox } : {}),
+      runtimeLiteral: options.runtimeLiteral,
+      ...(options.role ? { crewRole: options.role } : {}),
+      executionSource: options.executionSource,
+      session: options.session,
+      labels: options.labels,
+      // The project agent's home endpoint can belong to a different harness.
+      // Preserve the calling session instead of letting that endpoint answer for it.
+      ...(resolveExplicitSessionId(context.env) ? { requesterSessionId: resolveExplicitSessionId(context.env)! } : {}),
+      replyToSessionId: callerSessionId,
+      ...(claimedSessionHarness(callerSessionId, context.env) ? { replyToSessionHarness: claimedSessionHarness(callerSessionId, context.env) } : {}),
+      ...(context.env.TRACEPARENT ? { traceparent: context.env.TRACEPARENT } : {}),
+      replyMode,
+      currentDirectory,
+      source: "scout-cli",
+      ...(options.onHost ? { host: options.onHost } : {}),
+      aliasScope: options.aliasProject || options.aliasHost ? {
+        ...(options.aliasProject ? { projectRoot: options.aliasProject } : {}),
+        ...(options.aliasHost ? { nodeId: options.aliasHost } : {}),
+      } : undefined,
+    });
+  } catch (error) {
+    askFailure = error;
+  }
+
+  const brokerFallbackTrigger = askFailure
+    ?? (rawReceipt && !rawReceipt.ok && (rawReceipt.error?.code === "broker_unreachable" || rawReceipt.error?.code === "preflight_failed")
+      ? new BrokerTransientError(rawReceipt.error.message, {
+          baseUrl: deps.brokerUrl ?? resolveScoutBrokerUrl(),
+          reason: "unreachable",
+        })
+      : null);
+  if (brokerFallbackTrigger) {
+    const fallbackPlan = resolveDirectHarnessFallbackPlan({
+      error: brokerFallbackTrigger,
+      host: options.onHost,
+      task: options.task,
+      channel: options.channel,
+      completion: options.completion,
+      relation: options.relation,
+      noDirectFallback: options.noDirectFallback,
+      env: context.env,
+      harness: options.harness,
+      model: options.model,
+      runtimeProfile: options.runtimeProfile,
+      projectPath: options.projectPath,
+      currentDirectory,
+    });
+    if (fallbackPlan) {
+      const fallback = await executeDirectHarnessFallback({
+        plan: fallbackPlan,
+        prompt: body,
+        requestId,
+        env: context.env,
+        logStderr: context.stderr,
+        runner: deps.directFallbackRunner,
+      });
+      context.output.writeValue(
+        { requestId, senderId, ...fallback },
+        (value) => value.reply || value.stderr.trim() || `Direct ${value.harness} fallback exited with code ${value.exitCode}.`,
+      );
+      if (!fallback.ok) {
+        process.exitCode = 1;
+      }
+      return;
+    }
+    if (askFailure) {
+      throw askFailure;
+    }
+  }
+
+  const receipt = contextSplice ? { ...rawReceipt!, contextSplice: contextSplice.summary } : rawReceipt!;
 
   if (!receipt.ok) {
     throw new Error(formatScoutAskReceiptError(

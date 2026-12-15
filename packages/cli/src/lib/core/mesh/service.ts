@@ -27,6 +27,10 @@ import {
   type ScoutBrokerNodeRecord,
 } from "../broker/service.ts";
 import {
+  createCliSpineClient,
+  loadSpineScopedContext,
+} from "../broker/spine-client.ts";
+import {
   listMeshEnrollmentSessions,
   readMeshTrustedPeers,
   type MeshPostQuantumStatus,
@@ -557,35 +561,16 @@ async function loadBrokerNodeAndMeshNodes(brokerUrl: string): Promise<{
   node: NodeDefinition | null;
   nodes: Record<string, NodeDefinition>;
 }> {
-  const socketPath = resolveBrokerSocketPathForBaseUrl(brokerUrl);
-  const [node, rawNodes] = await Promise.all([
-    requestScoutBrokerJson<NodeDefinition>(brokerUrl, "/v1/node", {
-      socketPath,
-      headers: { accept: "application/json" },
+  try {
+    const client = createCliSpineClient(brokerUrl);
+    const spineContext = await loadSpineScopedContext(client, "identity", {
+      baseUrl: brokerUrl,
       signal: AbortSignal.timeout(5_000),
-    }).catch(() => null),
-    requestScoutBrokerJson<Record<string, NodeDefinition>>(brokerUrl, "/v1/mesh/nodes", {
-      socketPath,
-      headers: { accept: "application/json" },
-      signal: AbortSignal.timeout(5_000),
-    }).catch(async () => {
-      const identity = await requestScoutBrokerJson<{ nodes?: Record<string, NodeDefinition> }>(
-        brokerUrl,
-        "/v1/snapshot?scope=identity",
-        {
-          socketPath,
-          headers: { accept: "application/json" },
-          signal: AbortSignal.timeout(5_000),
-        },
-      ).catch(() => null);
-      return identity?.nodes ?? null;
-    }),
-  ]);
-  const nodes: Record<string, NodeDefinition> = rawNodes && typeof rawNodes === "object" ? { ...rawNodes } : {};
-  if (node && !(node.id in nodes)) {
-    nodes[node.id] = node;
+    });
+    return { node: spineContext.node, nodes: spineContext.snapshot.nodes };
+  } catch {
+    return { node: null, nodes: {} };
   }
-  return { node, nodes };
 }
 
 export async function loadMeshStatus(options: { all?: boolean } = {}): Promise<MeshStatusReport> {

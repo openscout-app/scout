@@ -754,6 +754,43 @@ describe("tmp support directory handling", () => {
       expect(serviceConfig.brokerSocketPath).toMatch(/\/scout\/dev\/broker\.sock$|\/scout-\d+\/dev\/broker\.sock$/);
     });
   });
+
+  test("an explicit OPENSCOUT_BROKER_URL on a custom port does not hijack the default instance socket", async () => {
+    const root = mkdtempSync(join(tmpdir(), "openscout-url-uds-"));
+    try {
+      await withEnv({
+        HOME: root,
+        OPENSCOUT_INSTANCE: "prod",
+        OPENSCOUT_SUPPORT_DIRECTORY: join(root, "support"),
+        OPENSCOUT_BROKER_URL: "http://127.0.0.1:59999",
+        OPENSCOUT_BROKER_SOCKET_PATH: undefined,
+      }, () => {
+        const serviceConfig = resolveBrokerServiceConfig();
+        expect(serviceConfig.brokerSocketPath).toBe(join(root, "support", "runtime", "broker.sock"));
+        expect(resolveBrokerSocketPathForBaseUrl("http://127.0.0.1:59999", serviceConfig)).toBeNull();
+        expect(resolveBrokerSocketPathForBaseUrl(`http://${serviceConfig.brokerHost}:${serviceConfig.brokerPort}`, serviceConfig))
+          .toBe(serviceConfig.brokerSocketPath);
+      });
+
+      // Even when OPENSCOUT_BROKER_SOCKET_PATH is simultaneously set, explicit remote/HTTPS
+      // or non-daemon-port OPENSCOUT_BROKER_URL must never redirect onto local UDS.
+      await withEnv({
+        HOME: root,
+        OPENSCOUT_INSTANCE: "prod",
+        OPENSCOUT_SUPPORT_DIRECTORY: join(root, "support"),
+        OPENSCOUT_BROKER_URL: "https://remote.example.test",
+        OPENSCOUT_BROKER_SOCKET_PATH: join(root, "custom.sock"),
+      }, () => {
+        const serviceConfig = resolveBrokerServiceConfig();
+        expect(resolveBrokerSocketPathForBaseUrl("https://remote.example.test", serviceConfig)).toBeNull();
+        expect(resolveBrokerSocketPathForBaseUrl("http://127.0.0.1:59999", serviceConfig)).toBeNull();
+        expect(resolveBrokerSocketPathForBaseUrl(`http://127.0.0.1:${serviceConfig.brokerPort}`, serviceConfig))
+          .toBe(join(root, "custom.sock"));
+      });
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
 });
 
 describe("scoutd resolution on linux", () => {

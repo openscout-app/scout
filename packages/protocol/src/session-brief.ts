@@ -230,7 +230,7 @@ export type ObservedSessionFleetMachineSummary = {
 
 /**
  * One-call live cross-machine session scan (`scout radar --all-hosts`, MCP
- * `sessions_radar` with `allHosts: true`). Computed live with a short limit per
+ * `session_radar` with `allHosts: true`). Computed live with a short limit per
  * machine; never stored and never summarized by a model.
  */
 export type ObservedSessionFleetRadar = {

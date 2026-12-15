@@ -192,7 +192,7 @@ describe("codexHomeScoutMcpEntry with the real Codex CLI", () => {
       };
       const launch = await resolveScoutMcpCodexLaunch({
         currentDirectory: home, env, codexExecutable: codex,
-        profiledScoutMcp: { profile: "sessions", enabledTools: ["sessions_search"] },
+        profiledScoutMcp: { profile: "sessions", enabledTools: ["session_search"] },
       });
       expect(launch.usesUrl).toBe(false);
       expect(launch.args).toContain("mcp_servers.scout_role.required=true");
@@ -211,7 +211,7 @@ describe("codexHomeScoutMcpEntry with the real Codex CLI", () => {
             "OPENSCOUT_HOME", "OPENSCOUT_BROKER_URL", "OPENSCOUT_AGENT",
           ]),
         },
-        enabled_tools: ["sessions_search"],
+        enabled_tools: ["session_search"],
       });
       if (config) expect(await get("scout")).toMatchObject({ enabled: false });
     }

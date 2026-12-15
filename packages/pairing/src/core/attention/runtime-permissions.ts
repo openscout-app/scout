@@ -82,15 +82,18 @@ async function readOpenPermissionRecords(
   }
 }
 
-function defaultLoadBroker(): Promise<RuntimeBroker | null> {
-  return loadScoutBrokerContext(undefined, {
+function defaultLoadBroker(baseUrl?: string): Promise<RuntimeBroker | null> {
+  return loadScoutBrokerContext(baseUrl, {
     scope: "conversations",
     signal: AbortSignal.timeout(READ_TIMEOUT_MS),
   });
 }
 
-async function readBroker(deps: RuntimePermissionDeps): Promise<RuntimeBroker | null> {
-  return (deps.loadBroker ?? defaultLoadBroker)().catch(() => null);
+async function readBroker(
+  deps: RuntimePermissionDeps,
+  baseUrl?: string,
+): Promise<RuntimeBroker | null> {
+  return (deps.loadBroker ?? (() => defaultLoadBroker(baseUrl)))().catch(() => null);
 }
 
 type OpenPermission = {
@@ -261,25 +264,69 @@ function permissionInboxItem(snapshot: ScoutBrokerSnapshot, permission: OpenPerm
   };
 }
 
+const EMPTY_SNAPSHOT = {
+  collaborationRecords: {},
+  agents: {},
+  actors: {},
+  endpoints: {},
+  invocations: {},
+} as unknown as ScoutBrokerSnapshot;
+
 /**
  * One item per open permission request. Best-effort: an unreachable runtime
  * adds nothing rather than failing the rest of the inbox.
  */
 export async function queryPermissionInboxItems(deps: RuntimePermissionDeps = {}): Promise<MobileInboxItem[]> {
-  if (!deps.loadBroker) {
-    const baseUrl = resolveScoutBrokerUrl();
-    const fast = await readOpenPermissionRecords(baseUrl, AbortSignal.timeout(READ_TIMEOUT_MS));
-    // Only conclude the inbox is empty when the bounded query was exhaustive.
-    if (fast && fast.exhaustive && !fast.records.some((record) => openPermission(record) !== null)) {
-      return [];
-    }
+  if (deps.loadBroker) {
+    const broker = await readBroker(deps);
+    if (!broker) return [];
+    const { snapshot } = broker;
+    return Object.values(snapshot.collaborationRecords ?? {})
+      .map(openPermission)
+      .filter((permission): permission is OpenPermission => permission !== null)
+      .map((permission) => permissionInboxItem(snapshot, permission))
+      .sort((left, right) => right.createdAt - left.createdAt || left.id.localeCompare(right.id));
   }
-  const broker = await readBroker(deps);
-  if (!broker) return [];
-  const { snapshot } = broker;
-  return Object.values(snapshot.collaborationRecords ?? {})
-    .map(openPermission)
-    .filter((permission): permission is OpenPermission => permission !== null)
+
+  const baseUrl = resolveScoutBrokerUrl();
+  const fast = await readOpenPermissionRecords(baseUrl, AbortSignal.timeout(READ_TIMEOUT_MS));
+  const fastPermissions = fast
+    ? fast.records
+        .map(openPermission)
+        .filter((permission): permission is OpenPermission => permission !== null)
+    : null;
+  // Only conclude the inbox is empty when the bounded query was exhaustive.
+  if (fast && fast.exhaustive && fastPermissions!.length === 0) {
+    return [];
+  }
+
+  // Signal-bearing loadScoutBrokerContext coalesces with any active in-flight
+  // inbox snapshot read and always starts fresh when none is in flight.
+  const broker = await readBroker(deps, baseUrl);
+  if (!fast) {
+    if (!broker) return [];
+    const { snapshot } = broker;
+    return Object.values(snapshot.collaborationRecords ?? {})
+      .map(openPermission)
+      .filter((permission): permission is OpenPermission => permission !== null)
+      .map((permission) => permissionInboxItem(snapshot, permission))
+      .sort((left, right) => right.createdAt - left.createdAt || left.id.localeCompare(right.id));
+  }
+
+  const snapshot = broker?.snapshot ?? EMPTY_SNAPSHOT;
+  // When the fast query was exhaustive (or when the fresh snapshot read failed
+  // on a non-exhaustive page), project only the verified fresh records so stale
+  // data can never be unioned into the inbox.
+  const authoritativePermissions = fast.exhaustive || !broker
+    ? fastPermissions!
+    : Object.values({
+        ...(broker.snapshot.collaborationRecords ?? {}),
+        ...Object.fromEntries(fast.records.map((record) => [record.id, record])),
+      })
+        .map(openPermission)
+        .filter((permission): permission is OpenPermission => permission !== null);
+
+  return authoritativePermissions
     .map((permission) => permissionInboxItem(snapshot, permission))
     .sort((left, right) => right.createdAt - left.createdAt || left.id.localeCompare(right.id));
 }

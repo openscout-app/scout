@@ -100,6 +100,21 @@ export function resolveCliPackageRoot(fromUrl: string = import.meta.url): string
   return null;
 }
 
+export function resolveCliVersionString(options: {
+  packageDirectory?: string | null;
+  fallbackVersion?: string;
+} = {}): string {
+  const packageDirectory = options.packageDirectory === undefined
+    ? resolveCliPackageRoot()
+    : options.packageDirectory;
+  const pkg = packageDirectory ? readJsonFile(join(packageDirectory, "package.json")) : null;
+  const pkgVersion = typeof pkg?.version === "string" && pkg.version.trim() ? pkg.version.trim() : null;
+  if (pkgVersion) return pkgVersion;
+  const manifest = packageDirectory ? readJsonFile(join(packageDirectory, "dist", "build-manifest.json")) : null;
+  const manifestVersion = typeof manifest?.version === "string" && manifest.version.trim() ? manifest.version.trim() : null;
+  return manifestVersion ?? options.fallbackVersion ?? SCOUT_APP_VERSION;
+}
+
 export function resolveCliVersionInfo(options: {
   packageDirectory?: string | null;
   executable?: string;

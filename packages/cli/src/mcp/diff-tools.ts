@@ -2,7 +2,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import * as z from "zod/v4";
 
 /**
- * `worktrees_changes` and `diff_read` — read-only views of work in progress.
+ * `worktree_changes` and `diff_read` — read-only views of work in progress.
  *
  * Both read what the runtime already computes: Repo Watch knows which
  * worktrees have changes, and the local diff read returns a bounded diff for
@@ -200,7 +200,7 @@ export function renderDiff(snapshot: DiffSnapshot, options: { detail: "summary" 
 }
 
 export function registerDiffTools(server: McpServer, request: DiffRequest): void {
-  server.registerTool("worktrees_changes", {
+  server.registerTool("worktree_changes", {
     title: "List Work in Progress",
     description: [
       "List the worktrees on this host with work in progress: uncommitted changes, or commits not yet on their upstream.",
@@ -228,7 +228,7 @@ export function registerDiffTools(server: McpServer, request: DiffRequest): void
     description: [
       "Read the diff of one local worktree: commits on its branch since it left the base branch, staged changes, and changes not yet staged.",
       "detail=summary lists the files and line counts; detail=patch adds the patch text, cut at maxChars with the cut stated.",
-      "To explain a change, start with summary, then read the patch of the files that carry it. Use worktrees_changes to find the worktree path.",
+      "To explain a change, start with summary, then read the patch of the files that carry it. Use worktree_changes to find the worktree path.",
       "Read-only and local to this host.",
     ].join(" "),
     inputSchema: z.object({

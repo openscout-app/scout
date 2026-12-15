@@ -14,6 +14,11 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { isCodexGuardianReview } from "@openscout/agent-sessions/adapters/codex/topology";
 import type { AgentHarness } from "@openscout/protocol";
 
+import {
+  SESSION_LOCATOR_HARNESSES,
+  defaultAntigravitySessionRoots,
+  normalizeSessionLocatorHarness,
+} from "./harness-adapter/transcript-descriptors.js";
 import { expandHomePath } from "./tool-resolution.js";
 
 export type LocatedHarnessSession = {
@@ -60,9 +65,9 @@ export type SessionLocateInput = {
   antigravityRoots?: string[];
 };
 
-const CODEX_HARNESS: AgentHarness = "codex";
-const CLAUDE_HARNESS: AgentHarness = "claude";
-const ANTIGRAVITY_HARNESS: AgentHarness = "antigravity";
+const CODEX_HARNESS: AgentHarness = SESSION_LOCATOR_HARNESSES.codex;
+const CLAUDE_HARNESS: AgentHarness = SESSION_LOCATOR_HARNESSES.claude;
+const ANTIGRAVITY_HARNESS: AgentHarness = SESSION_LOCATOR_HARNESSES.antigravity;
 const ANTIGRAVITY_SESSION_ID_RE = /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/iu;
 
 function normalizeSessionId(value: string): string {
@@ -301,26 +306,7 @@ function locateAntigravitySessions(roots: readonly string[], nativeSessionId: st
 }
 
 function normalizeHarness(value: string | null | undefined): AgentHarness | undefined {
-  const trimmed = value?.trim().toLowerCase().replace(/_/gu, "-");
-  if (!trimmed) return undefined;
-  if (trimmed === "agy" || trimmed === "antigravity-acp" || trimmed === "google-antigravity") {
-    return ANTIGRAVITY_HARNESS;
-  }
-  if (
-    trimmed === "codex"
-    || trimmed === "claude"
-    || trimmed === "pi"
-    || trimmed === "grok"
-    || trimmed === "grok-acp"
-    || trimmed === "kimi"
-    || trimmed === "cursor"
-    || trimmed === "opencode"
-    || trimmed === "antigravity"
-    || trimmed === "devin"
-  ) {
-    return trimmed as AgentHarness;
-  }
-  return undefined;
+  return normalizeSessionLocatorHarness(value);
 }
 
 function pathsEqual(left: string, right: string): boolean {
@@ -433,13 +419,7 @@ export function defaultClaudeProjectsRoot(homeDir = homedir()): string {
 }
 
 export function defaultAntigravityRoots(homeDir = homedir()): string[] {
-  const configured = process.env.OPENSCOUT_TAIL_ANTIGRAVITY_ROOT?.trim();
-  if (configured) return [configured];
-  return [
-    join(homeDir, ".gemini", "antigravity-cli"),
-    join(homeDir, ".gemini", "antigravity"),
-    join(homeDir, ".gemini", "antigravity-ide"),
-  ];
+  return defaultAntigravitySessionRoots(homeDir, process.env.OPENSCOUT_TAIL_ANTIGRAVITY_ROOT);
 }
 
 /** Slug decoding is lossy; never promote a nonexistent guess to a cwd. */

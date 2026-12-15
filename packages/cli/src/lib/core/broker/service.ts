@@ -1,4 +1,37 @@
 import { DEFAULT_BOARD_ID, scoutBrokerBoardPath, type BoardListResponse, type BoardRead, type BoardReadQuery, CHANNEL_ID_PREFIX, EMPTY_SESSION_TASK_LINK, REPLY_POINTS_CAPABILITY, SCOUT_TASKS_CAPABILITY,agentRosterTag, resolveSessionTaskLink, type SessionTaskLink, flightSessionTrace, workRevisionOf, type AgentRosterListResult, type AgentRosterTag, type ScoutTaskReply, type AttachmentUpload, type WorkClaimConflict, type WorkClaimRequest, type WorkClaimResponse, type WorkUpdateConflict, type WorkUpdateRequest, type WorkUpdateResponse } from "@openscout/protocol";
+import {
+  assertBrokerNodeCapability,
+  assertNodeRecordSupportsCapability,
+  BrokerTransientError,
+  BrokerVersionSkewError,
+  classifyAskReceiptErrorOrigin,
+  classifyErrorOrigin,
+  formatCallerInputError,
+  formatTargetHarnessError,
+  isBrokerTransientFailure,
+  isCallerInputError,
+  isSecurityOrPolicyError,
+  isTargetHarnessError,
+  SCOUT_ERROR_ORIGINS,
+  type ScoutErrorOrigin,
+} from "./broker-capability.ts";
+
+export {
+  assertBrokerNodeCapability,
+  assertNodeRecordSupportsCapability,
+  BrokerTransientError,
+  BrokerVersionSkewError,
+  classifyAskReceiptErrorOrigin,
+  classifyErrorOrigin,
+  formatCallerInputError,
+  formatTargetHarnessError,
+  isBrokerTransientFailure,
+  isCallerInputError,
+  isSecurityOrPolicyError,
+  isTargetHarnessError,
+  SCOUT_ERROR_ORIGINS,
+  type ScoutErrorOrigin,
+};
 import type {
   WorkSwarmPlanRequest,
   WorkSwarmPlanResponse,
@@ -106,13 +139,13 @@ import {
   formatScoutBrokerUnreachableMessage,
   isScoutFlightWaitTimeoutError,
   maybePostJsonToActiveScoutBrokerService,
+  getActiveScoutBrokerService,
   maybeReadJsonFromActiveScoutBrokerService,
   openScoutBrokerEventStream,
   requestScoutBrokerJson,
   ScoutBrokerHttpError,
   ScoutFlightWaitError,
   requestScoutBrokerJsonWithTrace,
-  waitForBrokerFlight,
   type ScoutBrokerBuildIdentity,
   type ScoutBrokerChildServiceSnapshots,
   type ScoutBrokerHealthPayload,
@@ -143,12 +176,20 @@ import {
   scoutBrokerMessagesListPath,
   scoutBrokerPaths,
 } from "./paths.ts";
+import { SpineTransportError } from "@openscout/client";
+import {
+  createCliSpineClient,
+  loadSpineLiveSessionContext,
+  loadSpineScopedContext,
+  waitForSpineFlight,
+} from "./spine-client.ts";
 import { buildScoutAskMetadata } from "./ask-metadata.ts";
 import type {
   ScoutAskReplyMode,
   ScoutAskSenderContext,
   ScoutAskWorkspace,
 } from "./ask-types.ts";
+import { isOperatorSenderId } from "./sender.ts";
 export {
   resolveHerdrAgentName,
   resolveHumanAskSenderName,
@@ -358,7 +399,7 @@ export type ScoutFlightRecord = {
 /**
  * Minimal compatibility shape returned by `GET /v1/invocations/:id/lifecycle`.
  * The rich `ScoutInvocationLifecycle` projection was removed in the ask-overbuild
- * simplification (Phase 2); the invocations_get/wait tools read the flight first
+ * simplification (Phase 2); the flight_get/wait tools read the flight first
  * and only used this as a fallback (targetAgentId). Mirror of the broker's
  * `InvocationLifecycleSummary`.
  */
@@ -1372,12 +1413,15 @@ export async function readScoutBrokerSnapshotResult(
   baseUrl = resolveScoutBrokerUrl(),
 ): Promise<ScoutBrokerSnapshotResult> {
   try {
+    const activeService = getActiveScoutBrokerService(baseUrl);
+    if (activeService?.readSnapshot) {
+      return { ok: true, snapshot: await activeService.readSnapshot() as ScoutBrokerSnapshot };
+    }
+    const client = createCliSpineClient(baseUrl);
+    const spineContext = await loadSpineScopedContext(client, undefined, { baseUrl });
     return {
       ok: true,
-      snapshot: await brokerReadJson<ScoutBrokerSnapshot>(
-        baseUrl,
-        scoutBrokerPaths.v1.snapshot,
-      ),
+      snapshot: spineContext.snapshot,
     };
   } catch (error) {
     return {
@@ -1923,50 +1967,56 @@ export type ScoutBrokerContextResult =
 
 export async function loadScoutBrokerContextResult(
   baseUrl = resolveScoutBrokerUrl(),
-  options: { scope?: "agents" | "conversations" | "identity"; signal?: AbortSignal } = {},
+  options: { scope?: "directory" | "agents" | "conversations" | "identity"; signal?: AbortSignal } = {},
 ): Promise<ScoutBrokerContextResult> {
-  const health = await readScoutBrokerHealth(baseUrl, options.signal ? { signal: options.signal } : {});
-  if (!health.reachable || !health.ok) {
+  try {
+    const activeService = getActiveScoutBrokerService(baseUrl);
+    if (activeService) {
+      const node = await activeService.readNode();
+      const snapshot = await activeService.readSnapshot({ scope: options.scope === "directory" ? undefined : options.scope });
+      if (node?.id) {
+        return {
+          ok: true,
+          context: {
+            baseUrl,
+            node: node as ScoutBrokerNodeRecord,
+            snapshot: snapshot as ScoutBrokerSnapshot,
+          },
+        };
+      }
+    }
+    const client = createCliSpineClient(baseUrl);
+    const spineContext = await loadSpineScopedContext(client, options.scope, {
+      baseUrl,
+      signal: options.signal,
+    });
     return {
-      ok: false,
-      reason: "health_failed",
-      detail: health.error ?? `broker health check failed at ${baseUrl}`,
+      ok: true,
+      context: {
+        baseUrl,
+        node: spineContext.node,
+        snapshot: spineContext.snapshot,
+      },
     };
-  }
-
-  const snapshotPath = options.scope
-    ? `${scoutBrokerPaths.v1.snapshot}?scope=${options.scope}`
-    : scoutBrokerPaths.v1.snapshot;
-  const [nodeResult, snapshotResult] = await Promise.all([
-    brokerReadJson<ScoutBrokerNodeRecord>(baseUrl, scoutBrokerPaths.v1.node, options.signal).then(
-      (node) => ({ ok: true as const, node }),
-      (error: unknown) => ({ ok: false as const, error }),
-    ),
-    brokerReadJson<ScoutBrokerSnapshot>(baseUrl, snapshotPath, options.signal).then(
-      (snapshot) => ({ ok: true as const, snapshot }),
-      (error: unknown) => ({ ok: false as const, error }),
-    ),
-  ]);
-  if (!nodeResult.ok || !nodeResult.node.id) {
-    return {
-      ok: false,
-      reason: "node_read_failed",
-      detail: nodeResult.ok
-        ? `${scoutBrokerPaths.v1.node} returned no node id`
-        : scoutBrokerReadErrorDetail(nodeResult.error),
-    };
-  }
-  if (!snapshotResult.ok) {
+  } catch (error) {
+    if (
+      error instanceof SpineTransportError
+      && error.status === undefined
+      && error.retryable
+      && !error.aborted
+    ) {
+      return {
+        ok: false,
+        reason: "health_failed",
+        detail: scoutBrokerReadErrorDetail(error),
+      };
+    }
     return {
       ok: false,
       reason: "snapshot_read_failed",
-      detail: scoutBrokerReadErrorDetail(snapshotResult.error),
+      detail: scoutBrokerReadErrorDetail(error),
     };
   }
-  return {
-    ok: true,
-    context: { baseUrl, node: nodeResult.node, snapshot: snapshotResult.snapshot },
-  };
 }
 
 export async function loadScoutBrokerContext(
@@ -1979,31 +2029,41 @@ export async function loadScoutBrokerContext(
 
 /**
  * Node, endpoints and unfinished flights only. Direct session input runs in
- * the shared MCP process, so it must not read the unscoped snapshot.
+ * the shared MCP process, so it reads only head, endpoints, and active flights
+ * from Spine.
  */
 export async function loadScoutLiveSessionContext(
   baseUrl = resolveScoutBrokerUrl(),
 ): Promise<{ nodeId: string; endpoints: Record<string, AgentEndpoint>; flights: Record<string, FlightRecord> } | null> {
   try {
-    const [node, endpointList, flightList] = await Promise.all([
-      brokerReadJson<ScoutBrokerNodeRecord>(baseUrl, scoutBrokerPaths.v1.node),
-      brokerReadJson<{ endpoints?: AgentEndpoint[] }>(baseUrl, scoutBrokerPaths.v1.endpoints),
-      // A runtime without the bounded list still matches endpoints by session ID.
-      brokerReadJson<{ flights?: FlightRecord[] }>(baseUrl, `${scoutBrokerPaths.v1.flights}?active=1`)
-        .catch((error: unknown) => {
-          if (error instanceof ScoutBrokerHttpError && (error.status === 404 || error.status === 405)) return { flights: [] };
-          throw error;
-        }),
-    ]);
-    if (!node?.id) return null;
-    return {
-      nodeId: node.id,
-      endpoints: Object.fromEntries((endpointList.endpoints ?? []).map(endpoint => [endpoint.id, endpoint])),
-      flights: Object.fromEntries((flightList.flights ?? []).map(flight => [flight.id, flight])),
-    };
+    const client = createCliSpineClient(baseUrl);
+    return await loadSpineLiveSessionContext(client);
   } catch {
     return null;
   }
+}
+
+export async function readScoutBrokerNode(
+  baseUrl = resolveScoutBrokerUrl(),
+  options: { signal?: AbortSignal } = {},
+): Promise<ScoutBrokerNodeRecord | null> {
+  try {
+    const node = await brokerReadJson<ScoutBrokerNodeRecord>(baseUrl, scoutBrokerPaths.v1.node, options.signal);
+    return typeof node?.id === "string" && node.id.trim().length > 0 ? node : null;
+  } catch {
+    return null;
+  }
+}
+
+async function requireScoutBrokerNode(
+  baseUrl = resolveScoutBrokerUrl(),
+  options: { signal?: AbortSignal } = {},
+): Promise<{ baseUrl: string; node: ScoutBrokerNodeRecord }> {
+  const node = await readScoutBrokerNode(baseUrl, options);
+  if (!node) {
+    throw new Error(formatScoutBrokerUnreachableMessage(baseUrl));
+  }
+  return { baseUrl, node };
 }
 
 export async function requireScoutBrokerContext(
@@ -2654,7 +2714,11 @@ async function resolveConversationActorId(
   currentDirectory: string,
   displayName?: string,
 ): Promise<string> {
-  const normalized = actorId.trim() || OPERATOR_ID;
+  const trimmed = actorId.trim();
+  // Outside a project with no agent context, a person's sender id is the
+  // operator's name (see resolveScoutSenderId). That person is the operator,
+  // not a relay agent to register under their name.
+  const normalized = !trimmed || isOperatorSenderId(trimmed) ? OPERATOR_ID : trimmed;
   if (snapshot.agents[normalized] || snapshot.actors[normalized]) {
     return normalized;
   }
@@ -3761,8 +3825,14 @@ export async function replyToScoutMessage(input: {
     return { usedBroker: false, notifiedActorIds: [] };
   }
 
-  if (input.completion && !broker.node.capabilities?.includes(SCOUT_COMPLETION_CAPABILITY)) {
-    throw new Error("Broker does not support explicit-completion/1; upgrade the broker before replying.");
+  if (input.completion) {
+    assertNodeRecordSupportsCapability({
+      baseUrl: resolveScoutBrokerUrl(),
+      node: broker.node,
+      capability: SCOUT_COMPLETION_CAPABILITY,
+      actionLabel: "replying",
+      missingMessage: "Broker does not support explicit-completion/1; upgrade the broker before replying.",
+    });
   }
 
   const conversationId = input.conversationId.trim();
@@ -4144,21 +4214,26 @@ export async function attachScoutManagedLocalSession(input: {
   displayName?: string;
   liveTerminal?: LiveTerminalSession;
 }): Promise<ScoutManagedLocalSessionAttachment> {
-  const broker = await requireScoutBrokerContext();
-  return brokerPostJson<ScoutManagedLocalSessionAttachment>(
-    broker.baseUrl,
-    scoutBrokerPaths.v1.localSessionsAttach,
-    {
-      ...(input.liveTerminal ? { liveTerminal: input.liveTerminal } : {}),
-      externalSessionId: input.externalSessionId,
-      transport: input.transport,
-      cwd: input.currentDirectory,
-      ...(input.projectRoot ? { projectRoot: input.projectRoot } : {}),
-      ...(input.agentId ? { agentId: input.agentId } : {}),
-      ...(input.alias ? { alias: input.alias } : {}),
-      ...(input.displayName ? { displayName: input.displayName } : {}),
-    },
-  );
+  const baseUrl = resolveScoutBrokerUrl();
+  try {
+    return await brokerPostJson<ScoutManagedLocalSessionAttachment>(
+      baseUrl,
+      scoutBrokerPaths.v1.localSessionsAttach,
+      {
+        ...(input.liveTerminal ? { liveTerminal: input.liveTerminal } : {}),
+        externalSessionId: input.externalSessionId,
+        transport: input.transport,
+        cwd: input.currentDirectory,
+        ...(input.projectRoot ? { projectRoot: input.projectRoot } : {}),
+        ...(input.agentId ? { agentId: input.agentId } : {}),
+        ...(input.alias ? { alias: input.alias } : {}),
+        ...(input.displayName ? { displayName: input.displayName } : {}),
+      },
+    );
+  } catch (error) {
+    if (error instanceof ScoutBrokerHttpError) throw error;
+    throw new Error(formatScoutBrokerUnreachableMessage(baseUrl));
+  }
 }
 
 export async function sendScoutDirectMessage(input: {
@@ -4173,7 +4248,7 @@ export async function sendScoutDirectMessage(input: {
   source?: string;
   deviceId?: string;
 }): Promise<ScoutDirectMessageResult> {
-  const broker = await requireScoutBrokerContext();
+  const { baseUrl, node } = await requireScoutBrokerNode();
   const createdAt = Date.now();
   const source = input.source?.trim() || "scout-mobile";
   const attachments = normalizeOutgoingAttachments(input.attachments);
@@ -4181,11 +4256,11 @@ export async function sendScoutDirectMessage(input: {
   // non-empty consult body. Preserve the attachment and supply the invocation
   // task instead of surfacing a raw invalid_request after upload.
   const body = input.body.trim() || (attachments?.length ? "Review the attached message." : "");
-  const delivery = await brokerPostDeliver(broker.baseUrl, {
+  const delivery = await brokerPostDeliver(baseUrl, {
     id: deliveryRequestId(input.clientMessageId, createdAt),
     caller: {
       actorId: OPERATOR_ID,
-      nodeId: broker.node.id,
+      nodeId: node.id,
       currentDirectory: input.currentDirectory,
       metadata: { source },
     },
@@ -4446,8 +4521,12 @@ export async function deliverScoutAsk(input: {
   const renderedTarget = input.targetLabel?.trim() || renderedScoutAskTarget(input.target);
   const brokerBaseUrl = resolveScoutBrokerUrl();
   if (input.task) {
-    const node = await brokerReadJson<ScoutBrokerNodeRecord>(brokerBaseUrl, scoutBrokerPaths.v1.node);
-    if (!node.capabilities?.includes(SCOUT_TASKS_CAPABILITY)) throw new Error(`Broker requires ${SCOUT_TASKS_CAPABILITY}; upgrade the runtime before asking`);
+    await assertBrokerNodeCapability<ScoutBrokerNodeRecord>({
+      baseUrl: brokerBaseUrl,
+      readNode: () => brokerReadJson<ScoutBrokerNodeRecord>(brokerBaseUrl, scoutBrokerPaths.v1.node),
+      capability: SCOUT_TASKS_CAPABILITY,
+      actionLabel: "asking",
+    });
   }
   if (input.completion || input.relation) {
     if ((!directAgentIdForAskTarget(input.target) && !directSessionIdForAskTarget(input.target) && !input.targetSessionId)
@@ -4456,10 +4535,13 @@ export async function deliverScoutAsk(input: {
       throw new Error("Explicit completion requires an exact local agent or session without launch options.");
     }
     if (!input.requestId?.trim()) throw new Error("Explicit completion asks require a stable requestId.");
-    const node = await brokerReadJson<ScoutBrokerNodeRecord>(brokerBaseUrl, scoutBrokerPaths.v1.node);
-    if (!node.capabilities?.includes(SCOUT_COMPLETION_CAPABILITY)) {
-      throw new Error("Broker does not support explicit-completion/1; upgrade the broker before asking.");
-    }
+    await assertBrokerNodeCapability<ScoutBrokerNodeRecord>({
+      baseUrl: brokerBaseUrl,
+      readNode: () => brokerReadJson<ScoutBrokerNodeRecord>(brokerBaseUrl, scoutBrokerPaths.v1.node),
+      capability: SCOUT_COMPLETION_CAPABILITY,
+      actionLabel: "asking",
+      missingMessage: "Broker does not support explicit-completion/1; upgrade the broker before asking.",
+    });
   }
   let brokerNodeId: string | undefined;
   let senderId = input.senderId.trim() || OPERATOR_ID;
@@ -4742,10 +4824,8 @@ export async function resolveScoutWaitReference(
     return { found: false, input: original, candidates: [] };
   }
 
-  const snapshot = await brokerReadJson<ScoutBrokerSnapshot>(
-    baseUrl,
-    scoutBrokerPaths.v1.snapshot,
-  );
+  const spineContext = await loadSpineScopedContext(createCliSpineClient(baseUrl), undefined, { baseUrl });
+  const snapshot = spineContext.snapshot;
   const invocations = Object.values(snapshot.invocations ?? {});
   const flights = Object.values(snapshot.flights ?? {}) as ScoutFlightRecord[];
   const messages = Object.values(snapshot.messages ?? {});
@@ -4968,7 +5048,8 @@ export async function waitForScoutFlight(
     onUpdate?: (flight: ScoutFlightRecord, detail: string) => void;
   } = {},
 ): Promise<ScoutFlightRecord> {
-  return waitForBrokerFlight<ScoutFlightRecord>(baseUrl, flightId, options);
+  const client = createCliSpineClient(baseUrl);
+  return waitForSpineFlight(client, flightId, options);
 }
 
 async function readScoutInvocationStream(
@@ -5242,20 +5323,26 @@ export async function markScoutConversationRead(
   cursor: ScoutBrokerReadCursorRecord;
   acknowledgedDeliveries: number;
 }> {
-  const broker = await requireScoutBrokerContext(options.baseUrl);
+  const baseUrl = options.baseUrl ?? resolveScoutBrokerUrl();
+  const readerNodeId = options.readerNodeId ?? (await requireScoutBrokerNode(baseUrl)).node.id;
   const conversationId = options.conversationId ?? scoutConversationIdForChannel(options.channel);
-  return brokerPostJson(
-    broker.baseUrl,
-    `/v1/conversations/${encodeURIComponent(conversationId)}/read-cursors`,
-    {
-      actorId: options.actorId,
-      readerNodeId: options.readerNodeId ?? broker.node.id,
-      lastReadMessageId: options.lastReadMessageId,
-      lastReadSeq: options.lastReadSeq,
-      lastReadAt: options.lastReadAt,
-      metadata: options.metadata,
-    },
-  );
+  try {
+    return await brokerPostJson(
+      baseUrl,
+      `/v1/conversations/${encodeURIComponent(conversationId)}/read-cursors`,
+      {
+        actorId: options.actorId,
+        readerNodeId,
+        lastReadMessageId: options.lastReadMessageId,
+        lastReadSeq: options.lastReadSeq,
+        lastReadAt: options.lastReadAt,
+        metadata: options.metadata,
+      },
+    );
+  } catch (error) {
+    if (error instanceof ScoutBrokerHttpError) throw error;
+    throw new Error(formatScoutBrokerUnreachableMessage(baseUrl));
+  }
 }
 
 export type ScoutActivityItem = {
@@ -5621,6 +5708,28 @@ export async function loadScoutRosterTags(
   return tags;
 }
 
+/** Directory reads must not depend on message hydration or flight backfills. */
+export async function requireScoutDirectory(baseUrl = resolveScoutBrokerUrl(), signal?: AbortSignal) {
+  const result = await loadScoutBrokerContextResult(baseUrl, { scope: "directory", signal });
+  if (!result.ok) {
+    signal?.throwIfAborted();
+    throw new Error(`Scout directory read failed (${result.reason}): ${result.detail}`);
+  }
+  return result.context;
+}
+
+// CLI who also shows historical senders, counts and task links. Give that
+// enrichment a short budget; MCP passes an already scoped directory instead.
+async function loadWhoContext(baseUrl?: string, signal?: AbortSignal) {
+  const budget = AbortSignal.timeout(1_000);
+  const history = await loadScoutBrokerContextResult(baseUrl, {
+    signal: signal ? AbortSignal.any([signal, budget]) : budget,
+  });
+  if (history.ok) return history.context;
+  signal?.throwIfAborted();
+  return requireScoutDirectory(baseUrl, signal);
+}
+
 export async function listScoutAgents(
   options: {
     currentDirectory?: string;
@@ -5635,10 +5744,7 @@ export async function listScoutAgents(
   if (options.signal?.aborted) {
     throw options.signal.reason instanceof Error ? options.signal.reason : new Error("Aborted");
   }
-  const broker = options.broker ?? await requireScoutBrokerContext(
-    options.brokerUrl,
-    options.signal ? { signal: options.signal } : {},
-  );
+  const broker = options.broker ?? await loadWhoContext(options.brokerUrl, options.signal);
   if (options.signal?.aborted) {
     throw options.signal.reason instanceof Error ? options.signal.reason : new Error("Aborted");
   }
@@ -5964,11 +6070,21 @@ export async function readScoutWorkLifecycles(workId?: string): Promise<{
 /** Resolve task handles on the runtime, then use its existing typed completion writer. */
 export async function replyToScoutTask(input: ScoutTaskReply): Promise<unknown> {
   const baseUrl = resolveScoutBrokerUrl();
-  const node = await brokerReadJson<ScoutBrokerNodeRecord>(baseUrl, scoutBrokerPaths.v1.node);
-  if (!node.capabilities?.includes(SCOUT_TASKS_CAPABILITY)) throw new Error(`Broker requires ${SCOUT_TASKS_CAPABILITY}; upgrade the runtime before replying`);
+  const node = await assertBrokerNodeCapability<ScoutBrokerNodeRecord>({
+    baseUrl,
+    readNode: () => brokerReadJson<ScoutBrokerNodeRecord>(baseUrl, scoutBrokerPaths.v1.node),
+    capability: SCOUT_TASKS_CAPABILITY,
+    actionLabel: "replying",
+  });
   // An older runtime accepts the reply but drops points it does not know.
-  if (input.points?.length && !node.capabilities.includes(REPLY_POINTS_CAPABILITY)) {
-    throw new Error(`Broker does not advertise ${REPLY_POINTS_CAPABILITY}; send the reply without points or upgrade the runtime`);
+  if (input.points?.length) {
+    assertNodeRecordSupportsCapability<ScoutBrokerNodeRecord>({
+      baseUrl,
+      node,
+      capability: REPLY_POINTS_CAPABILITY,
+      actionLabel: "replying",
+      missingMessage: `Broker does not advertise ${REPLY_POINTS_CAPABILITY}; send the reply without points or upgrade the runtime`,
+    });
   }
   return brokerPostJson(baseUrl, "/v1/messages/reply", input);
 }

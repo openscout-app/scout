@@ -1,4 +1,5 @@
 import { invokeAcpAgent, type AcpAgentInvocationResult } from "./acp-agent-invocation.js";
+import { CURSOR_ACP_DESCRIPTOR } from "./harness-adapter/runtime-descriptors.js";
 
 export interface CursorAcpInvocationOptions {
   sessionId: string;
@@ -21,8 +22,8 @@ export async function invokeCursorAcpAgent(
 ): Promise<CursorAcpInvocationResult> {
   return await invokeAcpAgent({
     ...options,
-    adapterType: "cursor-acp",
-    label: "Cursor ACP",
+    adapterType: CURSOR_ACP_DESCRIPTOR.adapterType,
+    label: CURSOR_ACP_DESCRIPTOR.label,
     adapterOptions: {
       cursorExtensions: true,
       cursorInteractionMode: "safe_reject",

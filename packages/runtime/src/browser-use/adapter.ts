@@ -9,26 +9,56 @@ import {
   isOriginAllowed,
   isSecretCutoffOrigin,
   pickBrowserAdapter,
+  validateBrowserTabId,
+  validateBrowserUrl,
   type BrowserActionRequest,
   type BrowserAdapterHealth,
   type BrowserAdapterId,
   type BrowserLease,
+  type BrowserProfileScope,
   type BrowserReceipt,
+  type BrowserSurfaceMode,
 } from "@openscout/protocol";
 import type { BrowserSupervisionController } from "./supervision.js";
+import { isDedicatedScoutDirectoryName, validateChromeProfileDirectory } from "./scout-native.js";
 
 export interface BrowserAdapter {
   readonly id: BrowserAdapterId;
+  readonly platform?: NodeJS.Platform;
   health(): Promise<BrowserAdapterHealth>;
+  resolveProfileDirectory?(profile: string): Promise<string | null>;
   execute(request: BrowserActionRequest, lease?: BrowserLease): Promise<BrowserReceipt>;
 }
 
 const DEFAULT_LEASE_TTL_MS = 5 * 60_000;
 
+const SUPPORTED_MODES_BY_ADAPTER: Record<BrowserAdapterId, readonly BrowserSurfaceMode[]> = {
+  "scout-companion": ["companion", "regular"],
+  "scout-desktop": ["managed"],
+  "scout-native": ["managed", "regular"],
+  "scout-safari": ["managed", "regular"],
+  "browser-use": ["managed"],
+  browserbase: ["remote"],
+};
+
+function isAdapterCompatibleWithMode(adapterId: BrowserAdapterId, mode: BrowserSurfaceMode): boolean {
+  return SUPPORTED_MODES_BY_ADAPTER[adapterId].includes(mode);
+}
+
+function normalizeProfileDirectoryKey(
+  value: string | undefined,
+  platform: NodeJS.Platform = process.platform,
+): string | null {
+  const trimmed = value?.trim();
+  if (!trimmed) return null;
+  return platform === "darwin" || platform === "win32" ? trimmed.toLowerCase() : trimmed;
+}
+
 export class BrowserRouter {
   private readonly adapters: Map<BrowserAdapterId, BrowserAdapter>;
   private readonly order: readonly BrowserAdapterId[];
   private readonly now: () => number;
+  private readonly platform: NodeJS.Platform;
   private readonly supervision?: BrowserSupervisionController;
   private lease: BrowserLease | null = null;
 
@@ -37,12 +67,14 @@ export class BrowserRouter {
     options: {
       order?: readonly BrowserAdapterId[];
       now?: () => number;
+      platform?: NodeJS.Platform;
       supervision?: BrowserSupervisionController;
     } = {},
   ) {
     this.adapters = new Map(adapters.map((adapter) => [adapter.id, adapter]));
     this.order = options.order ?? DEFAULT_BROWSER_ADAPTER_ORDER;
     this.now = options.now ?? (() => Date.now());
+    this.platform = options.platform ?? process.platform;
     this.supervision = options.supervision;
   }
 
@@ -69,7 +101,11 @@ export class BrowserRouter {
   async acquireLease(options: {
     driverId: string;
     prefer?: BrowserAdapterId | null;
+    mode?: BrowserSurfaceMode;
     profile?: string;
+    profileDirectory?: string;
+    profileScope?: BrowserProfileScope;
+    allowPersonalProfile?: boolean;
     ttlMs?: number;
   }): Promise<{ ok: true; lease: BrowserLease } | { ok: false; error: string }> {
     const active = this.currentLease();
@@ -79,22 +115,141 @@ export class BrowserRouter {
         error: `Browser lease is currently held by ${active.driverId} (${active.adapter}).`,
       };
     }
+
+    if (options.prefer && options.mode && !isAdapterCompatibleWithMode(options.prefer, options.mode)) {
+      return {
+        ok: false,
+        error: `Adapter '${options.prefer}' does not support mode '${options.mode}'.`,
+      };
+    }
+
     const readings = await this.health();
-    const picked = pickBrowserAdapter(readings, options.prefer ?? null, this.order);
+    let picked: BrowserAdapterHealth | null = null;
+    if (!options.prefer && options.mode === "regular" && this.adapters.has("scout-native")) {
+      picked = { id: "scout-native", available: true, mode: "regular" };
+    } else if (!options.prefer && options.mode === "companion" && this.adapters.has("scout-companion")) {
+      const comp = readings.find((r) => r.id === "scout-companion");
+      picked = comp?.available ? comp : null;
+    } else {
+      picked = pickBrowserAdapter(readings, options.prefer ?? null, this.order);
+      if (!picked && options.mode === "regular" && this.adapters.has("scout-native")) {
+        picked = { id: "scout-native", available: true, mode: "regular" };
+      }
+    }
     if (!picked) {
       return {
         ok: false,
-        error: "No browser adapter is currently available. Start the Scout Chrome Companion or install browser-use.",
+        error: "No browser adapter is currently available. Start the Scout Chrome Companion, Scout Desktop, or enable chrome://inspect/#remote-debugging.",
       };
     }
+
+    const nextAdapter = picked.id;
+    const nextMode = options.mode ?? picked.mode;
+    if (!isAdapterCompatibleWithMode(nextAdapter, nextMode)) {
+      return {
+        ok: false,
+        error: `Adapter '${nextAdapter}' does not support mode '${nextMode}'.`,
+      };
+    }
+
+    const isSameDriver = active?.driverId === options.driverId;
+    const nextProfile = options.profile !== undefined
+      ? options.profile.trim() || undefined
+      : isSameDriver
+        ? active.profile
+        : undefined;
+    let nextProfileDirectory = options.profileDirectory !== undefined
+      ? options.profileDirectory.trim() || undefined
+      : options.profile !== undefined
+        ? undefined
+        : isSameDriver
+          ? active.profileDirectory
+          : undefined;
+    const nextScope = options.profileScope ?? (isSameDriver ? active.profileScope : undefined);
+
+    if (nextProfileDirectory) {
+      try {
+        nextProfileDirectory = validateChromeProfileDirectory(nextProfileDirectory);
+      } catch (error) {
+        return {
+          ok: false,
+          error: error instanceof Error ? error.message : String(error),
+        };
+      }
+    }
+
+    const chosenAdapter = this.adapters.get(nextAdapter);
+    const requiresPersonalLease = nextScope === "personal" || options.allowPersonalProfile === true;
+    if (requiresPersonalLease && !nextProfileDirectory && nextProfile) {
+      if (chosenAdapter?.resolveProfileDirectory) {
+        const resolvedDir = await chosenAdapter.resolveProfileDirectory(nextProfile);
+        if (!resolvedDir) {
+          return {
+            ok: false,
+            error: `Could not resolve personal Chrome profile '${nextProfile}' to a unique canonical profile directory.`,
+          };
+        }
+        nextProfileDirectory = resolvedDir;
+      } else {
+        try {
+          nextProfileDirectory = validateChromeProfileDirectory(nextProfile);
+        } catch (error) {
+          return {
+            ok: false,
+            error: error instanceof Error ? error.message : String(error),
+          };
+        }
+      }
+    }
+
+    const effectivePlatform = chosenAdapter?.platform ?? this.platform;
+    const samePermissionTuple = Boolean(
+      isSameDriver
+      && active.personalProfilePermitted === true
+      && active.adapter === nextAdapter
+      && active.mode === nextMode
+      && active.profileScope === nextScope
+      && normalizeProfileDirectoryKey(active.profileDirectory, effectivePlatform) !== null
+      && normalizeProfileDirectoryKey(active.profileDirectory, effectivePlatform)
+        === normalizeProfileDirectoryKey(nextProfileDirectory, effectivePlatform),
+    );
+
+    let personalProfilePermitted: boolean | undefined;
+    if (requiresPersonalLease) {
+      if (!nextProfileDirectory) {
+        return {
+          ok: false,
+          error: "Personal Chrome profile leases must bind to a specific canonical profile directory (wildcard personal leases are not permitted).",
+        };
+      }
+      if (options.allowPersonalProfile === true) {
+        personalProfilePermitted = true;
+      } else if (options.allowPersonalProfile === false) {
+        return {
+          ok: false,
+          error: "Acquiring a personal Chrome profile lease requires explicit permission (allowPersonalProfile: true).",
+        };
+      } else if (samePermissionTuple) {
+        personalProfilePermitted = true;
+      } else {
+        return {
+          ok: false,
+          error: "Acquiring or changing a personal Chrome profile lease requires explicit permission (allowPersonalProfile: true) for that exact profile, mode, and adapter.",
+        };
+      }
+    }
+
     const at = this.now();
     const lease: BrowserLease = {
-      leaseId: active?.driverId === options.driverId ? active.leaseId : `blease_${randomUUID().slice(0, 12)}`,
+      leaseId: isSameDriver ? active.leaseId : `blease_${randomUUID().slice(0, 12)}`,
       driverId: options.driverId,
-      adapter: picked.id,
-      mode: picked.mode,
-      profile: options.profile ?? active?.profile,
-      acquiredAt: active?.driverId === options.driverId ? active.acquiredAt : at,
+      adapter: nextAdapter,
+      mode: nextMode,
+      ...(nextProfile ? { profile: nextProfile } : {}),
+      ...(nextProfileDirectory ? { profileDirectory: nextProfileDirectory } : {}),
+      ...(nextScope ? { profileScope: nextScope } : {}),
+      ...(personalProfilePermitted ? { personalProfilePermitted } : {}),
+      acquiredAt: isSameDriver ? active.acquiredAt : at,
       expiresAt: at + (options.ttlMs ?? DEFAULT_LEASE_TTL_MS),
     };
     this.lease = lease;
@@ -115,8 +270,39 @@ export class BrowserRouter {
   async execute(request: BrowserActionRequest): Promise<BrowserReceipt> {
     const at = this.now();
 
+    if (request.tabId !== undefined) {
+      const validatedTabId = validateBrowserTabId(request.tabId);
+      if (!validatedTabId.ok) {
+        return {
+          ok: false,
+          action: request.action,
+          adapter: request.adapter ?? this.order[0] ?? "scout-companion",
+          mode: request.mode ?? "companion",
+          url: request.url,
+          controlAvailable: false,
+          error: validatedTabId.error,
+          data: { code: "invalid_tab_id" },
+          at,
+        };
+      }
+    }
+
     if (request.url) {
-      if (!isOriginAllowed(request.url, request.policy)) {
+      const validatedUrl = validateBrowserUrl(request.url);
+      if (!validatedUrl.ok) {
+        return {
+          ok: false,
+          action: request.action,
+          adapter: request.adapter ?? this.order[0] ?? "scout-companion",
+          mode: request.mode ?? "companion",
+          url: request.url,
+          controlAvailable: false,
+          error: validatedUrl.error,
+          data: { code: "invalid_browser_url" },
+          at,
+        };
+      }
+      if (!isOriginAllowed(validatedUrl.url, request.policy)) {
         return {
           ok: false,
           action: request.action,
@@ -130,7 +316,7 @@ export class BrowserRouter {
       }
       if (
         (request.action === "snapshot" || request.action === "screenshot") &&
-        isSecretCutoffOrigin(request.url, request.policy)
+        isSecretCutoffOrigin(validatedUrl.url, request.policy)
       ) {
         return {
           ok: false,
@@ -159,12 +345,59 @@ export class BrowserRouter {
       };
     }
 
-    const modePreferredAdapter: BrowserAdapterId | null =
-      !request.adapter && (request.mode === "managed" || request.mode === "regular")
-        ? "scout-native"
-        : !request.adapter && request.mode === "companion"
-          ? "scout-companion"
-          : null;
+    if (active && active.driverId === request.driverId && active.mode === "regular" && request.mode === "managed") {
+      return {
+        ok: false,
+        action: request.action,
+        adapter: request.adapter ?? active.adapter,
+        mode: "regular",
+        leaseId: active.leaseId,
+        url: request.url,
+        controlAvailable: false,
+        error: "Cannot override an active 'regular' browser lease with mode 'managed'; release the regular lease first.",
+        data: { code: "lease_mode_downgrade_refused" },
+        at,
+      };
+    }
+
+    if (request.adapter && request.mode && !isAdapterCompatibleWithMode(request.adapter, request.mode)) {
+      return {
+        ok: false,
+        action: request.action,
+        adapter: request.adapter,
+        mode: request.mode,
+        leaseId: active?.leaseId,
+        url: request.url,
+        controlAvailable: false,
+        error: `Adapter '${request.adapter}' does not support mode '${request.mode}'.`,
+        data: { code: "incompatible_adapter_mode" },
+        at,
+      };
+    }
+
+    let modePreferredAdapter: BrowserAdapterId | null = null;
+    if (!request.adapter) {
+      if (request.mode === "regular") {
+        modePreferredAdapter = "scout-native";
+      } else if (request.mode === "companion") {
+        modePreferredAdapter = "scout-companion";
+      } else if (request.mode === "managed") {
+        if (request.profile) {
+          modePreferredAdapter = "scout-native";
+        } else {
+          const nativeAdapter = this.adapters.get("scout-native");
+          const desktopAdapter = this.adapters.get("scout-desktop");
+          const nativeAvailable = nativeAdapter ? (await nativeAdapter.health()).available : false;
+          if (nativeAvailable) {
+            modePreferredAdapter = "scout-native";
+          } else if (desktopAdapter && (await desktopAdapter.health()).available) {
+            modePreferredAdapter = "scout-desktop";
+          } else {
+            modePreferredAdapter = "scout-native";
+          }
+        }
+      }
+    }
     let chosenId: BrowserAdapterId | null = request.adapter ?? modePreferredAdapter ?? active?.adapter ?? null;
     if (!chosenId) {
       const readings = await this.health();
@@ -183,13 +416,125 @@ export class BrowserRouter {
       };
     }
 
-    if (!this.supervision) {
-      return adapter.execute(request, active ?? undefined);
+    const effectiveMode: BrowserSurfaceMode | undefined =
+      request.mode
+      ?? (active && active.adapter === adapter.id ? active.mode : undefined)
+      ?? (adapter.id === "scout-companion" ? "companion" : undefined);
+    const effectiveProfileScope: BrowserProfileScope | undefined =
+      request.profileScope
+      ?? (active && active.adapter === adapter.id ? active.profileScope : undefined);
+
+    if (effectiveMode && !isAdapterCompatibleWithMode(adapter.id, effectiveMode)) {
+      return {
+        ok: false,
+        action: request.action,
+        adapter: adapter.id,
+        mode: effectiveMode,
+        leaseId: active?.leaseId,
+        url: request.url,
+        controlAvailable: false,
+        error: `Adapter '${adapter.id}' does not support mode '${effectiveMode}'.`,
+        data: { code: "incompatible_adapter_mode" },
+        at,
+      };
     }
 
-    const prepared = await this.supervision.prepare(request, adapter.id);
-    const enrichedRequest: BrowserActionRequest = {
+    const effectivePlatform = adapter.platform ?? this.platform;
+    const reqProfileKey = normalizeProfileDirectoryKey(request.profile, effectivePlatform);
+    const resolvedReqProfileDir =
+      request.profile && adapter.resolveProfileDirectory
+        ? await adapter.resolveProfileDirectory(request.profile)
+        : request.profile;
+    const resolvedReqDirKey = normalizeProfileDirectoryKey(resolvedReqProfileDir ?? undefined, effectivePlatform);
+    const targetingPersonalProfile =
+      effectiveProfileScope === "personal"
+      || (effectiveMode === "regular"
+        && request.profile !== undefined
+        && reqProfileKey !== null
+        && !isDedicatedScoutDirectoryName(resolvedReqProfileDir ?? request.profile));
+
+    if (targetingPersonalProfile) {
+      const leaseCanonicalDirKey = normalizeProfileDirectoryKey(active?.profileDirectory, effectivePlatform);
+      const leaseMatchesTuple = Boolean(
+        active?.personalProfilePermitted === true
+        && active.driverId === request.driverId
+        && active.profileScope === "personal"
+        && active.adapter === adapter.id
+        && active.mode === (effectiveMode ?? "regular")
+        && leaseCanonicalDirKey !== null
+        && resolvedReqDirKey !== null
+        && leaseCanonicalDirKey === resolvedReqDirKey,
+      );
+
+      if (request.allowPersonalProfile !== true && !leaseMatchesTuple) {
+        return {
+          ok: false,
+          action: request.action,
+          adapter: adapter.id,
+          mode: effectiveMode ?? "regular",
+          leaseId: active?.leaseId,
+          url: request.url,
+          controlAvailable: false,
+          error: "Personal Chrome profile access requires explicit permission (pass allowPersonalProfile: true or acquire a personal-profile lease bound to this exact profile, mode, and adapter). Use the default Scout-scoped profile ('Scout') for normal agent browsing.",
+          data: { code: "personal_profile_permission_required" },
+          at,
+        };
+      }
+      if (!reqProfileKey) {
+        return {
+          ok: false,
+          action: request.action,
+          adapter: adapter.id,
+          mode: effectiveMode ?? "regular",
+          leaseId: active?.leaseId,
+          url: request.url,
+          controlAvailable: false,
+          error: "Personal Chrome profile access must name a specific profile (wildcard personal profile access is not permitted).",
+          data: { code: "personal_profile_permission_required" },
+          at,
+        };
+      }
+    }
+
+    if (
+      request.action === "close"
+      && request.scope === "browser"
+      && (effectiveMode === "regular"
+        || effectiveMode === "companion"
+        || active?.mode === "regular"
+        || active?.mode === "companion"
+        || effectiveProfileScope === "scout-scoped"
+        || effectiveProfileScope === "personal"
+        || active?.profileScope === "scout-scoped"
+        || active?.profileScope === "personal"
+        || adapter.id === "scout-companion")
+    ) {
+      return {
+        ok: false,
+        action: "close",
+        adapter: adapter.id,
+        mode: effectiveMode ?? (adapter.id === "scout-companion" ? "companion" : "regular"),
+        leaseId: active?.leaseId,
+        controlAvailable: false,
+        error: "Refusing to close the user's regular browser; close individual tabs or quit the browser directly.",
+        data: { code: "regular_browser_close_refused" },
+        at,
+      };
+    }
+
+    const normalizedRequest: BrowserActionRequest = {
       ...request,
+      ...(effectiveMode && request.mode === undefined ? { mode: effectiveMode } : {}),
+      ...(effectiveProfileScope && request.profileScope === undefined ? { profileScope: effectiveProfileScope } : {}),
+    };
+
+    if (!this.supervision) {
+      return adapter.execute(normalizedRequest, active ?? undefined);
+    }
+
+    const prepared = await this.supervision.prepare(normalizedRequest, adapter.id);
+    const enrichedRequest: BrowserActionRequest = {
+      ...normalizedRequest,
       screen: prepared.screen,
       ...(prepared.windowBounds ? { windowBounds: prepared.windowBounds } : {}),
     };

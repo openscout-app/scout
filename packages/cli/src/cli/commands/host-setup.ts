@@ -16,6 +16,7 @@ import {
 
 import type { ScoutCommandContext } from "../context.ts";
 import { ScoutCliError } from "../errors.ts";
+import { runCodexAgentGuide, type AgentGuideResult } from "../../lib/core/setup/agent-guide.ts";
 import {
   enableSharedScoutMcp,
   installScoutMcpForHosts,
@@ -435,6 +436,7 @@ export type HostSetupReport = {
   mcp: HostMcpSetupOutcome | null;
   statusline: ClaudeStatuslineInstallReport | { status: "skipped"; detail: string } | null;
   hooks: HostHooksSetupOutcome | null;
+  agentsMd?: AgentGuideResult | null;
   plugin: HostPluginSetupOutcome;
   nextSteps: string[];
   ready: boolean;
@@ -696,6 +698,16 @@ export async function runHostSetup(
     }
   }
 
+  // 4b. Codex global AGENTS.md block (~/.codex/AGENTS.md) so Codex sees Scout
+  // capabilities & skill names even when SKILL.md descriptions are stripped.
+  let agentsMdOutcome: AgentGuideResult | null = null;
+  if (options.host === "codex") {
+    agentsMdOutcome = runCodexAgentGuide({
+      homeDirectory: home,
+      dryRun: options.dryRun,
+    });
+  }
+
   // 5. Host-specific plugin discovery / optional installation
   let pluginOutcome: HostPluginSetupOutcome;
   if (!spec.plugin) {
@@ -829,6 +841,7 @@ export async function runHostSetup(
     mcp: mcpOutcome,
     statusline: statuslineOutcome,
     hooks: hooksOutcome,
+    ...(agentsMdOutcome ? { agentsMd: agentsMdOutcome } : {}),
     plugin: pluginOutcome,
     nextSteps,
     ready,
@@ -859,6 +872,10 @@ export function renderHostSetupReport(report: HostSetupReport): string {
   }
   if (report.hooks) {
     lines.push(`  Hooks:      ${report.hooks.status} — ${report.hooks.detail}`);
+  }
+  if (report.agentsMd) {
+    const verb = report.dryRun ? `would be ${report.agentsMd.change}` : report.agentsMd.change;
+    lines.push(`  AGENTS.md:  ${verb} — ${report.agentsMd.path}`);
   }
   lines.push(`  Plugin:     ${report.plugin.status} — ${report.plugin.detail}`);
   if (report.plugin.status === "available" && report.plugin.interactiveCommands.length > 0) {

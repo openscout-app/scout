@@ -1,4 +1,5 @@
 import type { AgentHarness, ExecutionMode, SandboxRequest, ScoutCompletionRequest, ScoutCompletionRelation, ScoutCompletionState, RouteAliasScope, ScoutExecutionResolution, SessionPlacement } from "@openscout/protocol";
+import type { ScoutErrorOrigin } from "./broker-capability.ts";
 import type { ContextSpliceSummary } from "./context-splice.ts";
 
 export type ScoutAskWorkspace = "same" | "new_worktree";
@@ -83,7 +84,7 @@ export type ScoutAskState =
   | "ambiguous";
 
 export type ScoutAskNextCall = {
-  tool: "agents_resolve" | "agents_search" | "agents_start";
+  tool: "agent_resolve" | "agent_search" | "agent_start";
   arguments: Record<string, unknown>;
   reason: string;
 };
@@ -123,6 +124,8 @@ export type ScoutAskError = {
   message: string;
   /** The runtime's own refusal code, such as session_live_unbound, when it gave one. */
   reason?: string;
+  errorOrigin?: ScoutErrorOrigin;
+  retryable?: boolean;
 };
 
 export type ScoutAskReceiptCandidate = {
@@ -163,6 +166,23 @@ export type ScoutAskReceipt = {
   candidates?: ScoutAskReceiptCandidate[];
   /** Caller-side SHA-256 sealed context splice summary (`+diff` / `+file`). */
   contextSplice?: ContextSpliceSummary;
+  /** Exact zero-stop reactive CLI wait command for long-running asks (>90s). */
+  waitCommand?: string;
+  /** Concise hint pointing host agents to reactive background `scout wait`. */
+  waitHint?: string;
+  /** Present when a local ask fell back directly to the local harness CLI after transient broker failure. */
+  mode?: "direct_fallback";
+  fallbackReason?: string;
+  reply?: string;
+  stdout?: string;
+  stderr?: string;
+  exitCode?: number;
+  harness?: string;
+  model?: string;
+  projectPath?: string;
+  receiptPath?: string;
   next?: ScoutAskNextCall;
+  errorOrigin?: ScoutErrorOrigin;
+  retryable?: boolean;
   error?: ScoutAskError;
 };

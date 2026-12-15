@@ -28,7 +28,7 @@ test("signed guest ask completes through the canonical target reply, without a f
   const task = { requestId: "daemon-ask-01", target: "fabric", task: "Review this specification." };
   const accepted = await guest("POST", "/v1/guest/asks", task);
   expect(accepted.status).toBe(202);
-  const snapshot = await broker.getJson<{ invocations: Record<string, InvocationRequest>; messages: Record<string, MessageRecord> }>(h.baseUrl, "/v1/snapshot");
+  const snapshot = await broker.readSnapshot<{ invocations: Record<string, InvocationRequest>; messages: Record<string, MessageRecord> }>(h.baseUrl);
   const invocation = snapshot.invocations[accepted.body.invocationId]!;
   expect(invocation.requesterId).toBe(installed.grant.actorId);
   expect(invocation.messageId).toBeTruthy();

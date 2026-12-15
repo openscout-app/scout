@@ -5,7 +5,7 @@ import { join } from "node:path";
 
 import type { MessageRecord } from "@openscout/protocol";
 
-import type { BrokerJournalEntry, BrokerJournalReplayBarrier, BrokerJournalReplayBoundary } from "../broker-journal.js";
+import type { BrokerJournalEntry, BrokerJournalReplayBarrier, BrokerJournalReplayBoundary } from "../broker-mutations.js";
 import { assertLoopbackJetStreamHost, resolveJetStreamConfig } from "./config.js";
 import { ScoutStreamDeduplicator } from "./consumer.js";
 import {

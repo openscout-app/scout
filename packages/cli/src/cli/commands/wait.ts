@@ -12,6 +12,10 @@ import {
   type ScoutInvocationSnapshot,
   type ScoutWaitResolution,
 } from "../../lib/core/broker/service.ts";
+import {
+  formatTargetHarnessError,
+  type ScoutErrorOrigin,
+} from "../../lib/core/broker/broker-capability.ts";
 import { waitForWorkRun } from "./work.ts";
 
 const HELP_FLAGS = new Set(["--help", "-h"]);
@@ -32,6 +36,8 @@ type ScoutWaitCommandResult = {
   output: string | null;
   summary: string | null;
   error: string | null;
+  errorOrigin?: ScoutErrorOrigin | null;
+  retryable?: boolean;
   nextAction: string | null;
 };
 
@@ -47,7 +53,8 @@ export function renderWaitCommandHelp(): string {
     "Remote A2A: use <taskId> or a2a:<taskId> with OPENSCOUT_A2A_TOKEN + OPENSCOUT_A2A_TOKEN_ORIGIN or OPENSCOUT_A2A_ISSUER.",
     "Examples:",
     "  scout wait inv-123",
-    "  scout wait flt-123 --timeout 600",
+    "  scout wait flt-123 --timeout 1800",
+    "  scout wait flt-123 --timeout 0   # wait until terminal over Spine SSE (no short timeout)",
     "  scout wait ref:7f3a9c21",
   ].join("\n");
 }
@@ -223,6 +230,11 @@ function buildWaitCommandResult(input: {
   timedOut: boolean;
 }): ScoutWaitCommandResult {
   const flight = input.snapshot?.flight ?? null;
+  const isTargetFailure = flight?.state === "failed" || flight?.state === "cancelled";
+  const rawError = flight?.error ?? null;
+  const attributedError = isTargetFailure && rawError
+    ? formatTargetHarnessError(rawError)
+    : rawError;
   return {
     input: input.input,
     found: true,
@@ -232,7 +244,8 @@ function buildWaitCommandResult(input: {
     flight,
     output: flight?.output ?? null,
     summary: flight?.summary ?? null,
-    error: flight?.error ?? null,
+    error: attributedError,
+    ...(isTargetFailure ? { errorOrigin: "target_harness" as const, retryable: false } : {}),
     nextAction: renderWaitNextAction(input.resolution.invocationId, flight, input.timedOut),
   };
 }
@@ -255,8 +268,8 @@ function renderWaitNextAction(
 
 function parseWaitTimeout(value: string): number {
   const timeoutSeconds = Number(value);
-  if (!Number.isFinite(timeoutSeconds) || timeoutSeconds <= 0) {
-    throw new ScoutCliError("--timeout must be a positive number of seconds");
+  if (!Number.isFinite(timeoutSeconds) || timeoutSeconds < 0) {
+    throw new ScoutCliError("--timeout must be a non-negative number of seconds (0 waits until terminal)");
   }
   if (timeoutSeconds > MAX_WAIT_TIMEOUT_SECONDS) {
     throw new ScoutCliError(`--timeout must be ${MAX_WAIT_TIMEOUT_SECONDS} seconds or less`);

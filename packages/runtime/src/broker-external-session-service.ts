@@ -94,7 +94,7 @@ export class BrokerExternalSessionService {
       provider: endpoint.harness, nativeSessionId: endpoint.metadata?.nativeSessionId, state: endpoint.state,
       providerState: endpoint.metadata?.providerState, returnTransport: endpoint.transport === "mcp_poll" ? "mcp_poll" : endpoint.transport === "devin_cloud_cli" ? "cloud_cli" : "provider_api",
       wake: endpoint.transport === "mcp_poll" ? "none" : "resume_on_message",
-      ...(endpoint.transport === "mcp_poll" ? { instructions: "Poll sessions_poll with this sessionId. Acknowledge receipt with sessions_ack; reply to work with reply and its task ref. Use this handle as replyToSessionId on every ask to receive the result here. Polling never wakes a stopped host." } : {}) };
+      ...(endpoint.transport === "mcp_poll" ? { instructions: "Poll session_poll with this sessionId. Acknowledge receipt with session_ack; reply to work with reply and its task ref. Use this handle as replyToSessionId on every ask to receive the result here. Polling never wakes a stopped host." } : {}) };
   }
   get(input: { ownerId: string; sessionId: string }) {
     const endpoint = this.ownedEndpoint(input.ownerId, input.sessionId);
@@ -112,8 +112,8 @@ export class BrokerExternalSessionService {
       if (managed) {
         throw new Error(
           `external_session_not_found: ${sessionId} is a Scout-managed ${managed.harness} session (${managed.state}), not an attached external session.`
-          + " sessions_get, sessions_poll and sessions_ack serve only sessions attached with sessions_attach."
-          + " Follow its work with invocations_get using the flight id from the ask receipt.",
+          + " session_get, session_poll and session_ack serve only sessions attached with session_attach."
+          + " Follow its work with flight_get using the flight id from the ask receipt.",
         );
       }
       throw new Error("external_session_not_found");

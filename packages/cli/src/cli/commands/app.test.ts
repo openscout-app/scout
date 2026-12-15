@@ -41,11 +41,13 @@ function treeWith(input: {
     menu: [],
     pairing: [],
     bridge: [],
+    computer: [],
   };
   for (const entry of input.owned ?? []) layers[entry.layer].push(entry);
   return {
     layers,
     foreign: input.foreign ?? [],
+    retired: [],
     expected: {
       appBundlePath: "/repo/Scout.app",
       menuBundlePath: "/repo/ScoutMenu.app",
@@ -122,28 +124,66 @@ describe("startTreeReady", () => {
     expect(startTreeReady(treeWith({ owned: appProcesses }), "apps")).toBe(true);
   });
 
-  test("does not wait for an embedded menu helper on Scout Desktop bundles", () => {
+  test("does not wait for the optional ScoutDesk helper on Scout Desktop bundles", () => {
     const desktopTree = treeWith({ owned: [process("app", 200)] });
-    desktopTree.expected.appBundlePath = "/Applications/Scout Desktop.app";
-    desktopTree.expected.hasEmbeddedMenu = false;
+    desktopTree.expected.kind = "desktop";
+    desktopTree.expected.appBundlePath = "/Applications/Scout.app";
+    desktopTree.expected.menuRequired = false;
     expect(startTreeReady(desktopTree, "apps")).toBe(true);
+  });
+
+  test("waits for the embedded ScoutMenu on the retired Swift app", () => {
+    const swiftTree = treeWith({ owned: [process("app", 200)] });
+    swiftTree.expected.kind = "retired-swift-app";
+    swiftTree.expected.menuRequired = true;
+    expect(startTreeReady(swiftTree, "apps")).toBe(false);
   });
 });
 
 describe("selectInstalledAppBundle", () => {
-  test("prefers Scout Desktop.app over legacy Scout.app in conventional locations and Spotlight", () => {
-    const desktop = "/Applications/Scout Desktop.app";
-    const legacy = "/Applications/Scout.app";
-    const existing = new Set([desktop, legacy]);
-    expect(selectInstalledAppBundle([], "/Users/you", (path) => existing.has(path))).toBe(desktop);
+  const ids = (map: Record<string, string>) => (path: string) => map[path] ?? null;
+
+  test("prefers Scout Desktop by bundle id over the retired Swift app, whatever the file names", () => {
+    const desktop = "/Applications/Scout.app";
+    const swift = "/Applications/OpenScout.app";
+    const existing = new Set([desktop, swift]);
+    expect(selectInstalledAppBundle([], "/Users/you", {
+      pathExists: (path) => existing.has(path),
+      bundleIdOf: ids({ [desktop]: "app.openscout.desktop", [swift]: "app.openscout.scout" }),
+    })).toBe(desktop);
+
+    // The Swift app at /Applications/Scout.app and Scout Desktop under its
+    // earlier filename: the bundle id decides, not the name.
+    const legacyNamedDesktop = "/Applications/Scout Desktop.app";
+    expect(selectInstalledAppBundle([], "/Users/you", {
+      pathExists: (path) => path === desktop || path === legacyNamedDesktop,
+      bundleIdOf: ids({ [desktop]: "app.openscout.scout", [legacyNamedDesktop]: "app.openscout.desktop" }),
+    })).toBe(legacyNamedDesktop);
 
     const relocatedDesktop = "/Volumes/Apps/Scout Desktop.app";
     const relocatedLegacy = "/Volumes/Apps/Scout.app";
     expect(selectInstalledAppBundle(
       [relocatedLegacy, relocatedDesktop],
       "/Users/you",
-      { pathExists: (path) => path === relocatedLegacy || path === relocatedDesktop, isWritable: () => true },
+      {
+        pathExists: (path) => path === relocatedLegacy || path === relocatedDesktop,
+        isWritable: () => true,
+        bundleIdOf: ids({ [relocatedDesktop]: "app.openscout.desktop", [relocatedLegacy]: "app.openscout.scout" }),
+      },
     )).toBe(relocatedDesktop);
+  });
+
+  test("never selects a foreign bundle named Scout.app", () => {
+    const foreign = "/Applications/Scout.app";
+    const swift = "/Applications/OpenScout.app";
+    expect(selectInstalledAppBundle([], "/Users/you", {
+      pathExists: (path) => path === foreign,
+      bundleIdOf: ids({ [foreign]: "com.example.scout" }),
+    })).toBeNull();
+    expect(selectInstalledAppBundle([], "/Users/you", {
+      pathExists: (path) => path === foreign || path === swift,
+      bundleIdOf: ids({ [foreign]: "com.example.scout", [swift]: "app.openscout.scout" }),
+    })).toBe(swift);
   });
 
   test("prefers the conventional installed app over Spotlight worktree matches", () => {
@@ -275,27 +315,29 @@ describe("runAppCommand help and open", () => {
     } as unknown as Parameters<typeof runAppCommand>[0];
     await runAppCommand(context, [], {
       resolveBundle: () => ({
-        appBundlePath: "/Applications/Scout Desktop.app",
-        menuBundlePath: "/Applications/Scout Desktop.app/Contents/Library/LoginItems/ScoutMenu.app",
-        appExecutable: "/Applications/Scout Desktop.app/Contents/MacOS/Scout Desktop",
-        menuExecutable: "/Applications/Scout Desktop.app/Contents/Library/LoginItems/ScoutMenu.app/Contents/MacOS/ScoutMenu",
+        kind: "desktop",
+        appBundlePath: "/Applications/Scout.app",
+        menuBundlePath: "/Applications/Scout.app/Contents/Library/LoginItems/ScoutDesk.app",
+        appExecutable: "/Applications/Scout.app/Contents/MacOS/Scout",
+        menuExecutable: "/Applications/Scout.app/Contents/Library/LoginItems/ScoutDesk.app/Contents/MacOS/scout-desk",
+        computerBundlePath: "/Applications/Scout.app/Contents/Library/LoginItems/ScoutComputer.app",
         serviceRoot: null,
-        hasEmbeddedMenu: false,
+        menuRequired: false,
       }),
       openBundle: (bundlePath) => {
         opened.push(bundlePath);
         return { status: 0, stderr: "" };
       },
     });
-    expect(opened).toEqual(["/Applications/Scout Desktop.app"]);
+    expect(opened).toEqual(["/Applications/Scout.app"]);
     expect(values).toEqual([{
       value: {
         action: "open",
-        bundlePath: "/Applications/Scout Desktop.app",
+        bundlePath: "/Applications/Scout.app",
         launched: true,
-        message: "Opened Scout Desktop (/Applications/Scout Desktop.app).",
+        message: "Opened Scout Desktop (/Applications/Scout.app).",
       },
-      rendered: "Opened Scout Desktop (/Applications/Scout Desktop.app).",
+      rendered: "Opened Scout Desktop (/Applications/Scout.app).",
     }]);
   });
 

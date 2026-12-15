@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, test } from "bun:test";
@@ -243,5 +243,35 @@ describe("scout setup <host>", () => {
     expect(openclawReport.mcp).toBeNull();
     expect(openclawReport.agentGuideUrl).toBe("https://openscout.app/openclaw/agents.md");
     expect(openclawReport.nextSteps.some((step) => step.includes("scout mesh guests list"))).toBe(true);
+  });
+
+  test("scout setup codex idempotently populates ~/.codex/AGENTS.md and respects --dry-run", async () => {
+    const home = mkdtempSync(join(tmpdir(), "scout-host-setup-codex-"));
+    try {
+      const stubDeps = {
+        homeDirectory: home,
+        installSkills: async () => ({ source: "/bundled/scout/SKILL.md", entries: [] }),
+        installMcp: async () => ({ host: "codex" as const, status: "installed" as const, detail: "Installed scout MCP for Codex." }),
+      };
+
+      const dryReport = await runHostSetup(parseHostSetupOptions("codex", ["--dry-run"]), undefined, stubDeps);
+      expect(dryReport.agentsMd?.change).toBe("added");
+      expect(existsSync(join(home, ".codex", "AGENTS.md"))).toBe(false);
+      expect(renderHostSetupReport(dryReport)).toContain("AGENTS.md:  would be added");
+
+      const report = await runHostSetup(parseHostSetupOptions("codex", []), undefined, stubDeps);
+      expect(report.ready).toBe(true);
+      expect(report.agentsMd?.change).toBe("added");
+      const agentsText = readFileSync(join(home, ".codex", "AGENTS.md"), "utf8");
+      expect(agentsText).toContain("<!-- scout:begin -->");
+      expect(agentsText).toContain("scout/SKILL.md");
+      expect(agentsText).toContain("scout wait <id> --timeout 1800");
+      expect(renderHostSetupReport(report)).toContain("AGENTS.md:  added");
+
+      const second = await runHostSetup(parseHostSetupOptions("codex", []), undefined, stubDeps);
+      expect(second.agentsMd?.change).toBe("unchanged");
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
   });
 });

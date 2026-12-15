@@ -1,3 +1,4 @@
+import { announcementResult, type AnnouncementInput, type AnnouncementResult } from "./announcement.js";
 import { OPERATOR_ATTRIBUTION_HANDOFF_ENV } from "./mesh-access-local-auth.js";
 import { WEB_START_HOST_HEADER, WEB_START_SCHEME_HEADER } from "./web-start-context.js";
 import { isAllowedHostWebRequest, type HostWebRequest, type HostWebResponse } from "./host-web-request.js";
@@ -5,6 +6,7 @@ import type { RuntimeChildProcessLike, RuntimeEnv, RuntimeHttpRequestLike, Runti
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { closeSync, mkdirSync, openSync } from "node:fs";
+import { AvailabilityTracker } from "./availability-log.js";
 import { rotateLogFileIfNeeded } from "./log-rotation.js";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -81,6 +83,7 @@ export type BrokerWebControlServiceOptions = {
   healthRestartWindowMs?: number;
   healthMaxRestarts?: number;
   now?: () => number;
+  availabilityTracker?: AvailabilityTracker;
   log?: (message: string, detail?: unknown) => void;
   warn?: (message: string) => void;
   error?: (message: string, detail?: unknown) => void;
@@ -192,6 +195,7 @@ export function isChildProcessRunning(
 
 export class BrokerWebControlService {
   private readonly env: RuntimeEnv;
+  private readonly availabilityTracker: AvailabilityTracker;
   private readonly fetchImpl: typeof fetch;
   private readonly spawnImpl: RuntimeSpawnFunction<RuntimeChildProcessLike>;
   private readonly trustedHosts: Set<string>;
@@ -292,6 +296,12 @@ export class BrokerWebControlService {
           incident.replacementPid = child.pid ?? null;
           this.options.log?.("[scout-web-health] recovered", this.recoveryStatus());
         }
+        this.availabilityTracker.transition("web", "available", "web_healthy", {
+          pid: child.pid ?? null,
+          detail: incident?.recoveredAt === now
+            ? `web recovered on port ${this.port()}`
+            : `web healthy on port ${this.port()}`,
+        });
         return;
       }
       if (!this.childWasHealthy && now - this.childStartedAt < (this.options.healthStartupGraceMs ?? 60_000)) return;
@@ -299,12 +309,20 @@ export class BrokerWebControlService {
       this.recovery.consecutiveFailures += 1;
       if (this.recovery.state === "paused") return;
       this.recovery.state = "suspect";
+      this.availabilityTracker.transition("web", "degraded", "web_unhealthy", {
+        pid: child.pid ?? null,
+        detail: `web health probe failed (${this.recovery.consecutiveFailures} consecutive)`,
+      });
       if (this.recovery.consecutiveFailures < 3
         || now - this.firstHealthFailureAt < (this.options.healthFailureDurationMs ?? 20_000)) return;
       const window = this.options.healthRestartWindowMs ?? 10 * 60_000;
       while (this.healthRestarts.length && now - this.healthRestarts[0]! > window) this.healthRestarts.shift();
       if (this.healthRestarts.length >= (this.options.healthMaxRestarts ?? 2)) {
         this.recovery.state = "paused";
+        this.availabilityTracker.transition("web", "unavailable", "web_unhealthy", {
+          pid: child.pid ?? null,
+          detail: "automatic web recovery paused after repeated interruptions",
+        });
         this.options.warn?.("[scout-web-health] Automatic recovery paused after repeated interruptions; inspect diagnostics and restart Web to retry.");
         return;
       }
@@ -312,6 +330,11 @@ export class BrokerWebControlService {
       this.recovery.automaticRestarts += 1;
       this.recovery.state = "recovering";
       this.recovery.lastRecovery = { startedAt: now, recoveredAt: null, previousPid: child.pid ?? null, replacementPid: null, method: "automatic" };
+      this.availabilityTracker.transition("web", "restarting", "web_restarted", {
+        pid: child.pid ?? null,
+        force: true,
+        detail: `automatic web restart #${this.recovery.automaticRestarts} after ${this.recovery.consecutiveFailures} health failures`,
+      });
       this.options.log?.("[scout-web-health] recovering", this.recoveryStatus());
       const result = await this.restartIfManaged(this.webStartContext, true);
       if (this.stopping) return;
@@ -322,7 +345,16 @@ export class BrokerWebControlService {
         this.recovery.lastHealthyAt = this.now();
         this.recovery.lastRecovery!.recoveredAt = this.now();
         this.recovery.lastRecovery!.replacementPid = result.pid;
+        this.availabilityTracker.transition("web", "available", "web_healthy", {
+          pid: result.pid,
+          detail: `web recovered after automatic restart on port ${this.port()}`,
+        });
         this.options.log?.("[scout-web-health] recovered", this.recoveryStatus());
+      } else {
+        this.availabilityTracker.transition("web", "unavailable", "web_unhealthy", {
+          pid: result.pid,
+          detail: result.error ?? `web unavailable after automatic restart on port ${this.port()}`,
+        });
       }
     } finally {
       this.monitorInFlight = false;
@@ -331,6 +363,11 @@ export class BrokerWebControlService {
 
   constructor(private readonly options: BrokerWebControlServiceOptions) {
     this.env = options.env ?? process.env;
+    this.availabilityTracker = options.availabilityTracker ?? new AvailabilityTracker({
+      source: "broker",
+      env: this.env,
+      now: () => this.now(),
+    });
     this.webAuthToken = this.env.OPENSCOUT_WEB_AUTH_TOKEN?.trim()
       || resolveWebAuthToken(this.env);
     this.fetchImpl = options.fetch ?? fetch;
@@ -364,6 +401,30 @@ export class BrokerWebControlService {
   /** Execute only on this broker's own web process using its local credential. */
   async requestForHost(input: HostWebRequest): Promise<HostWebResponse> {
     if (!isAllowedHostWebRequest(input)) return { status: 400, body: { error: "unsupported_host_operation" } };
+    return this.requestLocalWeb(input);
+  }
+
+  // Keep announcements out of the cross-host request allowlist.
+  async announce(input: AnnouncementInput): Promise<AnnouncementResult> {
+    const { status, body } = await this.requestLocalWeb({
+      method: "POST", path: "/api/voice/announce",
+      body: { cue: "chime", priority: "normal", ...input },
+    });
+    const result = announcementResult.safeParse(body);
+    const unavailable: AnnouncementResult = {
+      ok: false, status: "unavailable", detail: "Voice announcements are unavailable.",
+    };
+    if (!result.success || status === 404 || status === 503) return unavailable;
+    const data = result.data;
+    if (status >= 300 && data.status !== "busy" && data.status !== "muted") return unavailable;
+    // Never echo credentials, even if the service copied a header into its reply.
+    if (Object.values(data).some(value => typeof value === "string" && value.includes(this.webAuthToken))) {
+      return unavailable;
+    }
+    return data;
+  }
+
+  private async requestLocalWeb(input: HostWebRequest): Promise<HostWebResponse> {
     try {
       const response = await this.fetchImpl(new URL(input.path, this.url()), {
         method: input.method,
@@ -480,6 +541,10 @@ export class BrokerWebControlService {
     this.webStartInFlight = (async () => {
       try {
         if (await this.isHealthy()) {
+          this.availabilityTracker.transition("web", "available", "web_healthy", {
+            pid: this.webServerProcess?.pid ?? null,
+            detail: `web healthy on port ${this.port()}`,
+          });
           return this.status();
         }
         // stop() can run while the initial health probe is in flight. Recheck
@@ -494,13 +559,26 @@ export class BrokerWebControlService {
         const deadline = Date.now() + this.startPollTimeoutMs;
         while (Date.now() < deadline) {
           if (await this.isHealthy()) {
+            this.availabilityTracker.transition("web", "available", "web_healthy", {
+              pid: this.webServerProcess?.pid ?? null,
+              detail: `web healthy on port ${this.port()}`,
+            });
             return this.status();
           }
           await this.sleep(this.startPollIntervalMs);
         }
+        this.availabilityTracker.transition("web", "unavailable", "web_unhealthy", {
+          pid: this.webServerProcess?.pid ?? null,
+          detail: `timed out waiting ${this.startPollTimeoutMs}ms for web to become healthy on port ${this.port()}`,
+        });
         return this.status("Timed out waiting for Scout web to become healthy.");
       } catch (error) {
-        return this.status(error instanceof Error ? error.message : String(error));
+        const message = error instanceof Error ? error.message : String(error);
+        this.availabilityTracker.transition("web", "unavailable", "web_unhealthy", {
+          pid: this.webServerProcess?.pid ?? null,
+          detail: message,
+        });
+        return this.status(message);
       } finally {
         this.webStartInFlight = null;
       }
@@ -543,6 +621,13 @@ export class BrokerWebControlService {
         return this.startIfNeeded(context, true);
       }
 
+      if (!automatic) {
+        this.availabilityTracker.transition("web", "restarting", "web_restarted", {
+          pid: child.pid ?? null,
+          force: true,
+          detail: `manual web restart requested (pid ${child.pid ?? "unknown"})`,
+        });
+      }
       await this.terminateOwnedChild(child);
       if (isChildProcessRunning(child)) {
         return this.failureStatus("Timed out stopping the broker-managed Scout web process; no replacement was started.");
@@ -567,7 +652,13 @@ export class BrokerWebControlService {
     if (this.monitorTimer) clearTimeout(this.monitorTimer);
     this.monitorTimer = null;
     const child = this.webServerProcess;
-    if (isChildProcessRunning(child)) await this.terminateOwnedChild(child);
+    if (isChildProcessRunning(child)) {
+      this.availabilityTracker.transition("web", "stopped", "shutdown", {
+        pid: child.pid ?? null,
+        detail: "broker stopping managed web process",
+      });
+      await this.terminateOwnedChild(child);
+    }
     if (!isChildProcessRunning(child) && this.webServerProcess === child) this.webServerProcess = null;
   }
 
@@ -749,6 +840,11 @@ export class BrokerWebControlService {
     } finally {
       closeSync(logFd);
     }
+    this.availabilityTracker.transition("web", "starting", "web_spawned", {
+      pid: child.pid ?? null,
+      force: true,
+      detail: `spawned ${this.webProcessName} on port ${this.port()}`,
+    });
     child.once("exit", (code, signal) => {
       if (this.webServerProcess !== child) {
         // Either we already replaced this handle, or shutdown nulled it intentionally.
@@ -768,6 +864,11 @@ export class BrokerWebControlService {
       }
       this.respawnFailures.push(now);
       if (this.respawnFailures.length > this.respawnMaxFailures) {
+        this.availabilityTracker.transition("web", "unavailable", "web_exited", {
+          pid: child.pid ?? null,
+          force: true,
+          detail: `web exited (code=${code}, signal=${signal}); auto-respawn paused after ${this.respawnFailures.length} failures`,
+        });
         this.options.error?.(
           `[openscout-runtime] Scout web server has exited ${this.respawnFailures.length} times within ${this.respawnFailureWindowMs / 1000}s - pausing auto-respawn. Use 'scout server start' to retry.`,
         );
@@ -778,6 +879,11 @@ export class BrokerWebControlService {
         this.respawnBaseDelayMs * this.respawnFailures.length,
         this.respawnMaxDelayMs,
       );
+      this.availabilityTracker.transition("web", "unavailable", "web_exited", {
+        pid: child.pid ?? null,
+        force: true,
+        detail: `web exited unexpectedly (code=${code}, signal=${signal}); respawning in ${delay}ms (failure ${this.respawnFailures.length}/${this.respawnMaxFailures})`,
+      });
       this.options.warn?.(
         `[openscout-runtime] Scout web server exited unexpectedly (code=${code}, signal=${signal}) - respawning in ${delay}ms (failure ${this.respawnFailures.length}/${this.respawnMaxFailures})`,
       );

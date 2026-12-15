@@ -1,8 +1,24 @@
-import { WorkerSQLiteProjection } from "./sqlite-projection-worker.js";
-import { FileBackedBrokerJournal } from "./broker-journal.js";
+import { SQLiteControlPlaneStore } from "./sqlite-store.js";
+import { normalizeBrokerJournalEntries, type BrokerDurableStoreLike, type BrokerJournalEntry } from "./broker-mutations.js";
 import { OperatorHubStore } from "./operator-hub.js";
 
+function createTestDurableStore(onEntries?: (entries: BrokerJournalEntry[]) => void): BrokerDurableStoreLike {
+  return {
+    async runWrite<T>(work: () => Promise<T>): Promise<T> {
+      return await work();
+    },
+    async commitEntries(entriesInput, applyRuntime) {
+      const entries = normalizeBrokerJournalEntries(entriesInput);
+      onEntries?.(entries);
+      if (applyRuntime) await applyRuntime(entries);
+      return entries;
+    },
+    async applyProjectedEntries() {},
+  };
+}
+
 import { realpathSync } from "node:fs";
+import { BrokerWebControlService } from "./broker-web-control-service.js";
 import { BrokerAssistantClaims, protectAssistantService, ASSISTANT_CLAIM_HEADER } from "./broker-assistant-claims.js";
 import { meshApprovalsConfigPath, readMeshApprovalsConfig, writeMeshApprovalsConfig } from "./mesh-approvals.js";
 import { PermissionDeliveryUnconfirmedError, PermissionRequestEndedError } from "./broker-permission-service.js";
@@ -289,14 +305,53 @@ async function requestRouter(
 }
 
 describe("createBrokerHttpRouter", () => {
+  test("announcements validate before forwarding and keep web authorization local", async () => {
+    const token = crypto.randomUUID();
+    const calls: Request[] = [];
+    let reply = () => Response.json({ ok: true, status: "spoken", id: "announcement", extra: token });
+    const webControl = new BrokerWebControlService({
+      brokerControlUrl: "", env: { OPENSCOUT_WEB_AUTH_TOKEN: token }, resolveWebPort: () => 24410,
+      fetch: (async (url: URL, init: RequestInit) => {
+        calls.push(new Request(url, init));
+        return reply();
+      }) as typeof fetch,
+    });
+    const harness = createHarness({ webControl });
+    const post = (body: unknown) => requestRouter(harness, "POST", "/v1/announce", {
+      body, headers: { "content-type": "application/json" },
+    });
+    for (const invalid of [{ text: " " }, { text: "x".repeat(401) }, { cue: "bad" },
+      { priority: "high" }, { source: "x".repeat(81) }, { voiceId: 1 }]) {
+      expect((await post({ text: "Ready", ...invalid })).response.status).toBe(400);
+    }
+    expect(calls).toHaveLength(0);
+    expect((await post({ text: " Ready " })).body).toEqual({ ok: true, status: "spoken", id: "announcement" });
+    const request = calls[0]!;
+    expect(request.url).toBe(new URL("/api/voice/announce", webControl.url()).href);
+    expect(request.method).toBe("POST");
+    expect(request.headers.get("authorization")).toBe(`Bearer ${token}`);
+    expect(await request.json()).toEqual({ text: "Ready", cue: "chime", priority: "normal" });
+
+    const muted = { ok: false, status: "muted", detail: "Quiet hours" };
+    reply = () => Response.json(muted);
+    expect((await post({ text: "Ready" })).body).toEqual(muted);
+    for (const failure of [
+      () => { throw new Error(token); },
+      () => new Response(token, { status: 404 }),
+      () => Response.json({ ...muted, detail: token }, { status: 503 }),
+      () => Response.json({ ...muted, detail: token }),
+    ]) {
+      reply = failure;
+      const result = await post({ text: "Ready" });
+      expect(result.body).toMatchObject({ ok: false, status: "unavailable" });
+      expect(result.rawBody).not.toContain(token);
+    }
+  });
+
   test("meters API calls atomically and rolls up deduplicated usage independently of list limits", async () => {
     const dir = mkdtempSync(join(tmpdir(), "broker-budget-"));
-    const journalPath = join(dir, "journal.jsonl");
-    const journal = new FileBackedBrokerJournal(journalPath);
-    await journal.load();
-    const store = new WorkerSQLiteProjection(join(dir, "runtime.sqlite"), journalPath, journal);
+    const store = new SQLiteControlPlaneStore(join(dir, "runtime.sqlite"), { auxOnly: true });
     try {
-      await store.warm();
       const harness = createHarness();
       harness.deps.brokerService.budget = async query => store.budget(query);
       const post = (body: unknown) => requestRouter(harness, "POST", "/v1/budget/usage", { body });
@@ -674,29 +729,7 @@ describe("createBrokerHttpRouter", () => {
   });
 
 
-  test("passes snapshot cutoffs to the broker service", async () => {
-    const queries: unknown[] = [];
-    const harness = createHarness({
-      brokerService: {
-        ...createHarness().deps.brokerService,
-        readSnapshot: async (query) => {
-          queries.push(query);
-          return { nodes: {} } as never;
-        },
-      },
-    });
-
-    const result = await requestRouter(
-      harness,
-      "GET",
-      "/v1/snapshot?since=1234&scope=conversations",
-    );
-
-    expect(result.response.status).toBe(200);
-    expect(queries).toEqual([{ since: 1234, scope: "conversations" }]);
-  });
-
-  test("forces mesh snapshot reads to the agents-only scope", async () => {
+  test("retires GET /v1/snapshot with 404 and forces mesh snapshot reads to the agents-only scope", async () => {
     const queries: unknown[] = [];
     const harness = createHarness({
       brokerService: {
@@ -707,6 +740,11 @@ describe("createBrokerHttpRouter", () => {
         },
       },
     });
+
+    const retired = await requestRouter(harness, "GET", "/v1/snapshot");
+    expect(retired.response.status).toBe(404);
+    const retiredWithQuery = await requestRouter(harness, "GET", "/v1/snapshot?since=1234&scope=conversations");
+    expect(retiredWithQuery.response.status).toBe(404);
 
     const results = await Promise.all([
       requestRouter(harness, "GET", "/v1/mesh/snapshot?scope=agents"),
@@ -722,46 +760,17 @@ describe("createBrokerHttpRouter", () => {
     ]);
   });
 
-  test("local snapshot agents carry their roster tags; the mesh snapshot leaves them out", async () => {
+  test("mesh snapshot omits roster tags and drops stale roster fields", async () => {
     const tag = agentRosterTag({ number: 3, projectCode: "OS" });
     const brokerService = {
       ...createHarness().deps.brokerService,
-      readSnapshot: async () => ({ agents: { "agent-a": { id: "agent-a" }, "agent-b": { id: "agent-b" } } }) as never,
+      readSnapshot: async () => ({ agents: { "agent-a": { id: "agent-a", roster: tag }, "agent-b": { id: "agent-b" } } }) as never,
     };
     const harness = createHarness({ brokerService, agentRosterService: { tags: () => new Map([["agent-a", tag]]) } as never });
 
-    const local = await requestRouter(harness, "GET", "/v1/snapshot?scope=agents");
-    expect(local.body).toEqual({ agents: { "agent-a": { id: "agent-a", roster: tag }, "agent-b": { id: "agent-b" } } });
     const mesh = await requestRouter(harness, "GET", "/v1/mesh/snapshot");
+    expect(mesh.response.status).toBe(200);
     expect(mesh.body).toEqual({ agents: { "agent-a": { id: "agent-a" }, "agent-b": { id: "agent-b" } } });
-
-    // A roster that cannot be read leaves the snapshot untagged, never unserved.
-    const failing = createHarness({
-      brokerService,
-      agentRosterService: { tags: () => { throw new Error("database is locked"); } } as never,
-    });
-    const untagged = await requestRouter(failing, "GET", "/v1/snapshot");
-    expect(untagged.response.status).toBe(200);
-    expect(untagged.body).toEqual({ agents: { "agent-a": { id: "agent-a" }, "agent-b": { id: "agent-b" } } });
-  });
-
-  test("both snapshots drop a roster field that a record carries without a current tag", async () => {
-    const stale = agentRosterTag({ number: 3, projectCode: "OS" });
-    const brokerService = {
-      ...createHarness().deps.brokerService,
-      readSnapshot: async () => ({ agents: { "agent-a": { id: "agent-a", roster: stale } } }) as never,
-    };
-    const services = [
-      { tags: () => new Map() },
-      { tags: () => { throw new Error("database is locked"); } },
-      undefined,
-    ];
-    for (const agentRosterService of services) {
-      const harness = createHarness({ brokerService, agentRosterService: agentRosterService as never });
-      for (const path of ["/v1/snapshot", "/v1/mesh/snapshot"]) {
-        expect((await requestRouter(harness, "GET", path)).body).toEqual({ agents: { "agent-a": { id: "agent-a" } } });
-      }
-    }
   });
 
   test("roster routes refuse remote, guest and scoped callers even when ingress only warns", async () => {
@@ -940,38 +949,14 @@ describe("createBrokerHttpRouter", () => {
     expect(older.response.status).toBe(404);
   });
 
-  test("serves the bounded conversation projection without reading the registry snapshot", async () => {
-    const queries: unknown[] = [];
-    const harness = createHarness({
-      brokerService: {
-        ...createHarness().deps.brokerService,
-        readConversationProjection: async (query) => {
-          queries.push(query);
-          return {
-            projectionId: "projection-1",
-            projectionVersion: 1,
-            sequence: 7,
-            generatedAt: 10,
-            sourceFreshAt: null,
-            items: [],
-            total: 0,
-            hasMore: false,
-            engagedFeedId: null,
-            identityRedirects: [],
-          };
-        },
-      },
-    });
-
+  test("retires GET /v1/conversation-projection with 404", async () => {
     const result = await requestRouter(
-      harness,
+      createHarness(),
       "GET",
       "/v1/conversation-projection?limit=160",
     );
 
-    expect(result.response.status).toBe(200);
-    expect(queries).toEqual([{ limit: 160 }]);
-    expect(result.body).toMatchObject({ projectionId: "projection-1", sequence: 7 });
+    expect(result.response.status).toBe(404);
   });
 
   test("serves lightweight /v1/conversations and /v1/conversations/:id locally and refuses remote callers", async () => {
@@ -1849,7 +1834,7 @@ describe("createBrokerHttpRouter", () => {
       expect(meshed.body).toEqual({ agents: {} });
 
       const local = await requestRouter(harness, "GET", "/v1/snapshot");
-      expect(local.body).toEqual({ nodes: { "node-1": { id: "node-1" } } });
+      expect(local.response.status).toBe(404);
     });
 
     test("GET /v1/mesh/invocations/:id/stream reuses the invocation stream logic", async () => {
@@ -2366,6 +2351,57 @@ test("permission mode: anyone local reads it, only the operator sets it, and eac
   }
 });
 
+test("chain grants: only the operator makes, lists, revokes and stops one", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "scout-permission-chains-"));
+  try {
+    const permissionFiles = { policyPath: join(dir, "continuation-policy.json"), auditPath: join(dir, "continuation-audit.jsonl") };
+    writeFileSync(permissionFiles.policyPath, JSON.stringify({ version: 1, allowModel: false, grants: [] }));
+    const stopped: string[] = [];
+    const permissionChains = {
+      view: () => ({
+        flights: [{ requesterId: "lead", targetAgentId: "builder", state: "running" }],
+        endpoints: [{ agentId: "lead", sessionId: "sess-1", state: "active" }],
+      }),
+      resolveAgent: (reference: string) => reference === "lead" ? { agentId: "lead", sessionId: "sess-1" } : null,
+      stop: async (grant: { id: string }) => { stopped.push(grant.id); return { cancelled: ["flight-1"], failed: [] }; },
+    };
+    const harness = createHarness({ permissionFiles, permissionChains });
+    const operator = { transportContext: { transport: "loopback", operator: true } as never };
+
+    for (const transportContext of [{ transport: "loopback" }, { transport: "unix-socket" }]) {
+      const agent = await requestRouter(harness, "POST", "/v1/permissions/chains", { body: { agent: "lead" }, transportContext: transportContext as never });
+      expect(agent.response.status).toBe(403);
+      expect(agent.body).toEqual({ error: "operator_attribution_required" });
+    }
+    const remote = await requestRouter(harness, "GET", "/v1/permissions/chains", { transportContext: { transport: "remote", operator: true } as never });
+    expect(remote.response.status).toBe(403);
+    expect((await requestRouter(harness, "POST", "/v1/permissions/chains", { body: { agent: "nobody" }, ...operator })).response.status).toBe(404);
+    expect((await requestRouter(harness, "POST", "/v1/permissions/chains", { body: { agent: "lead", level: "ask" }, ...operator })).response.status).toBe(400);
+
+    const granted = await requestRouter(harness, "POST", "/v1/permissions/chains", { body: { agent: "lead", level: "unattended" }, ...operator });
+    expect(granted.response.status).toBe(200);
+    const grant = (granted.body as { grant: { id: string } }).grant;
+    expect(grant).toMatchObject({ agentId: "lead", level: "unattended", grantedBy: "operator", sessionId: "sess-1" });
+    const listed = await requestRouter(harness, "GET", "/v1/permissions/chains", operator);
+    expect(listed.body).toMatchObject({ grants: [{ id: grant.id, active: true, members: ["lead", "builder"] }] });
+
+    const revoked = await requestRouter(harness, "POST", `/v1/permissions/chains/${grant.id}/revoke`, { body: {}, ...operator });
+    expect(revoked.response.status).toBe(200);
+    expect((await requestRouter(harness, "GET", "/v1/permissions/chains", operator)).body).toEqual({ grants: [] });
+    expect((await requestRouter(harness, "POST", `/v1/permissions/chains/${grant.id}/stop`, { body: {}, ...operator })).response.status).toBe(400);
+    expect(stopped).toEqual([]);
+
+    const again = (await requestRouter(harness, "POST", "/v1/permissions/chains", { body: { agent: "lead" }, ...operator })).body as { grant: { id: string } };
+    const stop = await requestRouter(harness, "POST", `/v1/permissions/chains/${again.grant.id}/stop`, { body: {}, ...operator });
+    expect(stop.body).toMatchObject({ grant: { id: again.grant.id }, cancelled: ["flight-1"], failed: [] });
+    expect(stopped).toEqual([again.grant.id]);
+    const outcomes = readFileSync(permissionFiles.auditPath, "utf8").trim().split("\n").map((line) => JSON.parse(line).outcome);
+    expect(outcomes).toEqual(["chain-granted", "chain-revoked", "chain-granted", "chain-stopped"]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("permission mode persists autoApplyDelayMs and jevClassifier and /v1/permissions/hold gates operator access", async () => {
   const dir = mkdtempSync(join(tmpdir(), "scout-permission-delay-"));
   try {
@@ -2855,7 +2891,6 @@ test("work retry HTTP delegates to the runtime and retains actionable conflict d
 describe("derived record routes", () => {
   test("read, write against a version, refuse a stale write, and list pending", async () => {
     const { createInMemoryControlRuntime } = await import("./broker.js");
-    const { BrokerDurableStore } = await import("./broker-durable-store.js");
     const { BrokerDerivedRecordService } = await import("./broker-derived-records.js");
     const { DEFAULT_WORK_LIFECYCLE, compileWorkLifecycle } = await import("@openscout/protocol");
     const runtime = createInMemoryControlRuntime({}, { localNodeId: "node-1" });
@@ -2869,11 +2904,7 @@ describe("derived record routes", () => {
     });
     const derivedRecords = new BrokerDerivedRecordService({
       registry: { forRecord: () => machine },
-      durableStore: new BrokerDurableStore({
-        journal: { async appendEntries(entries) { return entries; } },
-        projection: { async applyEntries() { return []; } },
-        threadEvents: { publish() {} },
-      }),
+      durableStore: createTestDurableStore(),
       runtime,
       listWorkItems: () => Object.values(runtime.peek().collaborationRecords) as never,
       producerActorId: "scout.deriver",
@@ -2996,7 +3027,7 @@ test("a manual review dispatch is local only, starts one ask as the attributed c
   const stores = {
     authorityCellId: "node-local",
     runDurableWrite: <T>(work: () => Promise<T>) => work(),
-    commitEntries: async (entries: import("./broker-journal.js").BrokerJournalEntry | import("./broker-journal.js").BrokerJournalEntry[]) => {
+    commitEntries: async (entries: BrokerJournalEntry | BrokerJournalEntry[]) => {
       const committed = Array.isArray(entries) ? entries : [entries];
       for (const entry of committed) if (entry.kind === "durable.action.record") actions.set(entry.action.id, entry.action);
       return committed;
@@ -3104,7 +3135,7 @@ test("Board review routes serve only the verified operator on this machine, and 
   const stores = {
     authorityCellId: "node-local",
     runDurableWrite: <T>(work: () => Promise<T>) => work(),
-    commitEntries: async (entries: import("./broker-journal.js").BrokerJournalEntry | import("./broker-journal.js").BrokerJournalEntry[]) => {
+    commitEntries: async (entries: BrokerJournalEntry | BrokerJournalEntry[]) => {
       const committed = Array.isArray(entries) ? entries : [entries];
       for (const entry of committed) if (entry.kind === "durable.action.record") actions.set(entry.action.id, entry.action);
       return committed;
@@ -3315,7 +3346,6 @@ test("broker HTTP router extracts inbound W3C traceparent and records a SERVER s
 
 test("POST /v1/work/update applies atomic updates, enforces revision/task/claim conflicts, and honors requestId idempotency", async () => {
   const { BrokerWorkLifecycleService, WorkLifecycleRegistry } = await import("./broker-work-lifecycles.js");
-  const { BrokerDurableStore } = await import("./broker-durable-store.js");
   const { createInMemoryControlRuntime } = await import("./broker.js");
   const { BrokerRequestReceipts } = await import("./broker-request-receipts.js");
   const { mkdtempSync, rmSync } = await import("node:fs");
@@ -3354,17 +3384,10 @@ test("POST /v1/work/update applies atomic updates, enforces revision/task/claim 
     });
 
     const events: import("@openscout/protocol").CollaborationEvent[] = [];
-    const durableStore = new BrokerDurableStore({
-      journal: {
-        async appendEntries(entries) {
-          for (const entry of entries) {
-            if (entry.kind === "collaboration.event.record") events.push(entry.event);
-          }
-          return entries;
-        },
-      },
-      projection: { async applyEntries() { return []; } },
-      threadEvents: { publish() {} },
+    const durableStore = createTestDurableStore((entries) => {
+      for (const entry of entries) {
+        if (entry.kind === "collaboration.event.record") events.push(entry.event);
+      }
     });
     let seq = 0;
     const workLifecycles = new BrokerWorkLifecycleService({
@@ -3674,6 +3697,364 @@ test("A2A approval endpoints enforce machine-local operator fences and single-sh
     });
     expect(duplicate.response.status).toBe(409);
   } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("GET /v1/collaboration/events paginates 505 events across both cursors and returns 400 on invalid cursors", async () => {
+  const { createBrokerCoreService } = await import("./broker-core-service.js");
+  const { createRuntimeRegistrySnapshot } = await import("./registry.js");
+  const dir = mkdtempSync(join(tmpdir(), "scout-router-collab-events-"));
+  const sqliteStore = new SQLiteControlPlaneStore(join(dir, "runtime.sqlite"), { auxOnly: true });
+  try {
+    sqliteStore.runReplayTransaction(() => {
+      for (let i = 0; i < 505; i += 1) {
+        const at = i >= 497 && i <= 503
+          ? 5000
+          : i >= 1 && i <= 7
+            ? 100
+            : 1000 + i;
+        sqliteStore.recordCollaborationEvent({
+          id: `evt-${String(i).padStart(4, "0")}`,
+          recordId: "rec-505",
+          recordKind: "work_item",
+          kind: "progressed",
+          actorId: "agent-1",
+          at,
+        });
+      }
+      sqliteStore.recordCollaborationEvent({
+        id: "evt-other",
+        recordId: "rec-other",
+        recordKind: "work_item",
+        kind: "progressed",
+        actorId: "agent-1",
+        at: 5000,
+      });
+    });
+
+    const snapshot = createRuntimeRegistrySnapshot();
+    const coreService = createBrokerCoreService({
+      baseUrl: "http://127.0.0.1:43110",
+      nodeId: "node-test",
+      meshId: "mesh-test",
+      localNode: { id: "node-test", meshId: "mesh-test", name: "Test", advertiseScope: "local", registeredAt: 1 },
+      runtime: { peek: () => snapshot, snapshot: async () => snapshot },
+      projection: {
+        listMessages: async () => [],
+        listFlights: async () => [],
+        listActivityItems: async () => [],
+      },
+      journal: {
+        listCollaborationRecords: (options) => sqliteStore.listCollaborationRecords(options),
+        listCollaborationEvents: (options) => sqliteStore.listCollaborationEvents(options),
+        listDeliveries: () => [],
+        listDeliveryAttempts: () => [],
+        listScoutDispatches: () => [],
+      },
+      threadEvents: {
+        replay: async () => [],
+        snapshot: async (conversationId) => ({ conversationId, latestSeq: 0, messages: [], flights: [], collaborationRecords: [], collaborationEvents: [] }),
+        openWatch: async () => { throw new Error("unused"); },
+        renewWatch: async () => { throw new Error("unused"); },
+        closeWatch: async () => {},
+      },
+      isReconciledStaleFlightActivityItem: () => false,
+      executeCommand: async () => ({ ok: true }),
+    });
+
+    const harness = createHarness();
+    harness.deps.brokerService.readCollaborationEvents = coreService.readCollaborationEvents;
+
+    // 1. Descending keyset pagination via beforeCreatedAt + beforeId.
+    const descIds: string[] = [];
+    let beforeCreatedAt: number | undefined;
+    let beforeId: string | undefined;
+    while (true) {
+      const qs = new URLSearchParams({ recordId: "rec-505", limit: "500" });
+      if (beforeCreatedAt !== undefined && beforeId !== undefined) {
+        qs.set("beforeCreatedAt", String(beforeCreatedAt));
+        qs.set("beforeId", beforeId);
+      }
+      const res = await requestRouter(harness, "GET", `/v1/collaboration/events?${qs.toString()}`);
+      expect(res.response.status).toBe(200);
+      const page = res.body as Array<{ id: string; at: number }>;
+      for (const item of page) descIds.push(item.id);
+      if (page.length < 500) break;
+      const last = page[page.length - 1]!;
+      beforeCreatedAt = last.at;
+      beforeId = last.id;
+    }
+    expect(descIds).toHaveLength(505);
+    expect(new Set(descIds).size).toBe(505);
+    expect(descIds).not.toContain("evt-other");
+
+    // 2. Ascending keyset pagination via orderByCreatedAt=true + afterCreatedAt + afterId.
+    const ascIds: string[] = [];
+    let afterCreatedAt: number | undefined;
+    let afterId: string | undefined;
+    while (true) {
+      const qs = new URLSearchParams({ recordId: "rec-505", orderByCreatedAt: "true", limit: "500" });
+      if (afterCreatedAt !== undefined && afterId !== undefined) {
+        qs.set("afterCreatedAt", String(afterCreatedAt));
+        qs.set("afterId", afterId);
+      }
+      const res = await requestRouter(harness, "GET", `/v1/collaboration/events?${qs.toString()}`);
+      expect(res.response.status).toBe(200);
+      const page = res.body as Array<{ id: string; at: number }>;
+      for (const item of page) ascIds.push(item.id);
+      if (page.length < 500) break;
+      const last = page[page.length - 1]!;
+      afterCreatedAt = last.at;
+      afterId = last.id;
+    }
+    expect(ascIds).toHaveLength(505);
+    expect(new Set(ascIds).size).toBe(505);
+    expect([...ascIds].reverse()).toEqual(descIds);
+
+    // 3. Fractional stored timestamps (including ±0.0000001 and canonical ±1e-7) and orderByCreatedAt=1/0 paginate seamlessly over HTTP.
+    sqliteStore.runReplayTransaction(() => {
+      for (const event of [
+        { id: "frac-neg", recordId: "rec-frac", recordKind: "work_item" as const, kind: "progressed" as const, actorId: "agent-1", at: -0.0000001 },
+        { id: "frac-tiny", recordId: "rec-frac", recordKind: "work_item" as const, kind: "progressed" as const, actorId: "agent-1", at: 0.0000001 },
+        { id: "frac-1", recordId: "rec-frac", recordKind: "work_item" as const, kind: "progressed" as const, actorId: "agent-1", at: 3.5 },
+        { id: "frac-2", recordId: "rec-frac", recordKind: "work_item" as const, kind: "progressed" as const, actorId: "agent-1", at: 3.5 },
+        { id: "frac-3", recordId: "rec-frac", recordKind: "work_item" as const, kind: "progressed" as const, actorId: "agent-1", at: 4.25 },
+      ]) {
+        sqliteStore.recordCollaborationEvent(event);
+      }
+    });
+    const fracAsc = await requestRouter(harness, "GET", "/v1/collaboration/events?recordId=rec-frac&orderByCreatedAt=1&afterCreatedAt=3.5&afterId=frac-1");
+    expect(fracAsc.response.status).toBe(200);
+    expect((fracAsc.body as Array<{ id: string }>).map((e) => e.id)).toEqual(["frac-2", "frac-3"]);
+    const fracDesc = await requestRouter(harness, "GET", "/v1/collaboration/events?recordId=rec-frac&orderByCreatedAt=0&beforeCreatedAt=3.5&beforeId=frac-2");
+    expect(fracDesc.response.status).toBe(200);
+    expect((fracDesc.body as Array<{ id: string }>).map((e) => e.id)).toEqual(["frac-1", "frac-tiny", "frac-neg"]);
+
+    for (const [qs, expectedIds] of [
+      ["recordId=rec-frac&orderByCreatedAt=1&afterCreatedAt=-1e-7&afterId=frac-neg", ["frac-tiny", "frac-1", "frac-2", "frac-3"]],
+      ["recordId=rec-frac&orderByCreatedAt=1&afterCreatedAt=-0.0000001&afterId=frac-neg", ["frac-tiny", "frac-1", "frac-2", "frac-3"]],
+      ["recordId=rec-frac&orderByCreatedAt=1&afterCreatedAt=1e-7&afterId=frac-tiny", ["frac-1", "frac-2", "frac-3"]],
+      ["recordId=rec-frac&orderByCreatedAt=1&afterCreatedAt=0.0000001&afterId=frac-tiny", ["frac-1", "frac-2", "frac-3"]],
+      ["recordId=rec-frac&beforeCreatedAt=1e-7&beforeId=frac-tiny", ["frac-neg"]],
+      ["recordId=rec-frac&beforeCreatedAt=0.0000001&beforeId=frac-tiny", ["frac-neg"]],
+      ["recordId=rec-frac&beforeCreatedAt=-1e-7&beforeId=frac-neg", []],
+      ["recordId=rec-frac&beforeCreatedAt=-0.0000001&beforeId=frac-neg", []],
+    ] as const) {
+      const res = await requestRouter(harness, "GET", `/v1/collaboration/events?${qs}`);
+      expect({ qs, status: res.response.status, ids: (res.body as Array<{ id: string }>).map((e) => e.id) }).toEqual({
+        qs,
+        status: 200,
+        ids: [...expectedIds],
+      });
+    }
+
+    // 4. Invalid cursor combinations and malformed numeric/boolean literals fail closed with HTTP 400.
+    for (const badQuery of [
+      "beforeCreatedAt=100",
+      "beforeId=evt-0001",
+      "beforeCreatedAt=&beforeId=evt-0001",
+      "beforeCreatedAt=abc&beforeId=evt-0001",
+      "beforeCreatedAt=0x10&beforeId=evt-0001",
+      "beforeCreatedAt=1e2&beforeId=evt-0001",
+      "beforeCreatedAt=1e-2&beforeId=evt-0001",
+      "beforeCreatedAt=1e21&beforeId=evt-0001",
+      "beforeCreatedAt=1e%2B21&beforeId=evt-0001",
+      "beforeCreatedAt=%2B1&beforeId=evt-0001",
+      "beforeCreatedAt=01&beforeId=evt-0001",
+      "beforeCreatedAt=1.00000000000000001&beforeId=evt-0001",
+      "beforeCreatedAt=9007199254740993&beforeId=evt-0001",
+      "beforeCreatedAt=100&beforeId=",
+      "beforeCreatedAt=100&beforeId=%20",
+      "beforeCreatedAt=100&beforeId=evt-0001&orderByCreatedAt=true",
+      "beforeCreatedAt=100&beforeId=evt-0001&orderByCreatedAt=1",
+      "orderByCreatedAt=bad",
+      "orderByCreatedAt=",
+      "afterCreatedAt=100&afterId=evt-0001",
+      "orderByCreatedAt=0&afterCreatedAt=100&afterId=evt-0001",
+      "orderByCreatedAt=true&afterCreatedAt=100",
+      "orderByCreatedAt=true&afterId=evt-0001",
+      "orderByCreatedAt=true&afterCreatedAt=&afterId=evt-0001",
+      "orderByCreatedAt=true&afterCreatedAt=0x10&afterId=evt-0001",
+      "orderByCreatedAt=true&afterCreatedAt=1e2&afterId=evt-0001",
+      "orderByCreatedAt=true&afterCreatedAt=1e21&afterId=evt-0001",
+      "orderByCreatedAt=true&afterCreatedAt=1.00000000000000001&afterId=evt-0001",
+      "orderByCreatedAt=true&afterCreatedAt=9007199254740993&afterId=evt-0001",
+      "orderByCreatedAt=true&afterCreatedAt=100&afterId=%20",
+      "orderByCreatedAt=true&afterCreatedAt=100&afterId=evt-0001&beforeCreatedAt=200&beforeId=evt-0002",
+    ]) {
+      const bad = await requestRouter(harness, "GET", `/v1/collaboration/events?${badQuery}`);
+      expect({ badQuery, status: bad.response.status }).toEqual({ badQuery, status: 400 });
+    }
+  } finally {
+    sqliteStore.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("GET /v1/collaboration/records paginates incrementally by updatedAt + id, filters via updatedAfter/updatedSince, and rejects invalid cursors with 400", async () => {
+  const { createBrokerCoreService } = await import("./broker-core-service.js");
+  const { createRuntimeRegistrySnapshot } = await import("./registry.js");
+  const dir = mkdtempSync(join(tmpdir(), "openscout-collab-records-http-"));
+  const sqliteStore = new SQLiteControlPlaneStore(join(dir, "control-plane.sqlite"));
+  try {
+    sqliteStore.upsertNode({ id: "node-test", meshId: "mesh-test", name: "Test", advertiseScope: "local", registeredAt: 1 });
+    sqliteStore.upsertActor({ id: "agent-1", kind: "agent", displayName: "Agent 1" });
+
+    // Seed 12 records with ties on updatedAt so pagination crosses both tied and advancing timestamps.
+    sqliteStore.runReplayTransaction(() => {
+      for (let i = 1; i <= 12; i += 1) {
+        const id = `rec-${String(i).padStart(2, "0")}`;
+        const updatedAt = 1_000 + Math.floor((i - 1) / 3) * 100;
+        sqliteStore.recordCollaborationRecord({
+          id,
+          kind: "work_item",
+          title: `Record ${id}`,
+          createdById: "agent-1",
+          state: "open",
+          acceptanceState: "none",
+          createdAt: 100 + i,
+          updatedAt,
+        });
+      }
+    });
+
+    const snapshot = createRuntimeRegistrySnapshot();
+    const coreService = createBrokerCoreService({
+      baseUrl: "http://127.0.0.1:43110",
+      nodeId: "node-test",
+      meshId: "mesh-test",
+      localNode: { id: "node-test", meshId: "mesh-test", name: "Test", advertiseScope: "local", registeredAt: 1 },
+      runtime: { peek: () => snapshot, snapshot: async () => snapshot },
+      projection: {
+        listMessages: async () => [],
+        listFlights: async () => [],
+        listActivityItems: async () => [],
+      },
+      journal: {
+        listCollaborationRecords: (options) => sqliteStore.listCollaborationRecords(options),
+        listCollaborationEvents: (options) => sqliteStore.listCollaborationEvents(options),
+        listDeliveries: () => [],
+        listDeliveryAttempts: () => [],
+        listScoutDispatches: () => [],
+      },
+      threadEvents: {
+        replay: async () => [],
+        snapshot: async (conversationId) => ({ conversationId, latestSeq: 0, messages: [], flights: [], collaborationRecords: [], collaborationEvents: [] }),
+        openWatch: async () => { throw new Error("unused"); },
+        renewWatch: async () => { throw new Error("unused"); },
+        closeWatch: async () => {},
+      },
+      isReconciledStaleFlightActivityItem: () => false,
+      executeCommand: async () => ({ ok: true }),
+    });
+
+    const harness = createHarness();
+    harness.deps.brokerService.readCollaborationRecords = coreService.readCollaborationRecords;
+
+    // 1. Keyset pagination in orderByUpdatedAt=true across tied updatedAt boundaries (page size 4).
+    const pagedIds: string[] = [];
+    let afterUpdatedAt: number | undefined;
+    let afterId: string | undefined;
+    while (true) {
+      const qs = new URLSearchParams({ orderByUpdatedAt: "true", limit: "4" });
+      if (afterUpdatedAt !== undefined && afterId !== undefined) {
+        qs.set("afterUpdatedAt", String(afterUpdatedAt));
+        qs.set("afterId", afterId);
+      }
+      const res = await requestRouter(harness, "GET", `/v1/collaboration/records?${qs.toString()}`);
+      expect(res.response.status).toBe(200);
+      const page = res.body as Array<{ id: string; updatedAt: number }>;
+      for (const item of page) pagedIds.push(item.id);
+      if (page.length < 4) break;
+      const last = page[page.length - 1]!;
+      afterUpdatedAt = last.updatedAt;
+      afterId = last.id;
+    }
+    expect(pagedIds).toEqual([
+      "rec-01", "rec-02", "rec-03",
+      "rec-04", "rec-05", "rec-06",
+      "rec-07", "rec-08", "rec-09",
+      "rec-10", "rec-11", "rec-12",
+    ]);
+
+    // 2. Trailing incremental poll returns 0 rows until a record changes, then returns only the changed record.
+    const idlePoll = await requestRouter(
+      harness,
+      "GET",
+      `/v1/collaboration/records?orderByUpdatedAt=true&afterUpdatedAt=${afterUpdatedAt}&afterId=${afterId}&limit=500`,
+    );
+    expect(idlePoll.response.status).toBe(200);
+    expect(idlePoll.body).toEqual([]);
+
+    sqliteStore.recordCollaborationRecord({
+      id: "rec-02",
+      kind: "work_item",
+      title: "Record rec-02 mutated",
+      createdById: "agent-1",
+      state: "working",
+      acceptanceState: "none",
+      createdAt: 102,
+      updatedAt: 2_000,
+    });
+    const deltaPoll = await requestRouter(
+      harness,
+      "GET",
+      `/v1/collaboration/records?orderByUpdatedAt=true&afterUpdatedAt=${afterUpdatedAt}&afterId=${afterId}&limit=500`,
+    );
+    expect(deltaPoll.response.status).toBe(200);
+    expect((deltaPoll.body as Array<{ id: string; updatedAt: number }>).map((r) => [r.id, r.updatedAt])).toEqual([
+      ["rec-02", 2_000],
+    ]);
+
+    // 3. Inclusive updatedAfter and updatedSince filters.
+    const afterRes = await requestRouter(harness, "GET", "/v1/collaboration/records?updatedAfter=1300&orderByUpdatedAt=true");
+    expect(afterRes.response.status).toBe(200);
+    expect((afterRes.body as Array<{ id: string }>).map((r) => r.id)).toEqual(["rec-10", "rec-11", "rec-12", "rec-02"]);
+
+    const sinceRes = await requestRouter(harness, "GET", "/v1/collaboration/records?updatedSince=1300&orderByUpdatedAt=1");
+    expect(sinceRes.response.status).toBe(200);
+    expect((sinceRes.body as Array<{ id: string }>).map((r) => r.id)).toEqual(["rec-10", "rec-11", "rec-12", "rec-02"]);
+
+    const emptyAfter = await requestRouter(harness, "GET", "/v1/collaboration/records?updatedAfter=2001");
+    expect(emptyAfter.response.status).toBe(200);
+    expect(emptyAfter.body).toEqual([]);
+
+    // 4. Invalid cursors and conflicting ordering fail closed with HTTP 400.
+    for (const badQuery of [
+      "orderByCreatedAt=true&orderByUpdatedAt=true",
+      "orderByCreatedAt=1&orderByUpdatedAt=1",
+      "orderByUpdatedAt=bad",
+      "orderByUpdatedAt=",
+      "orderByCreatedAt=bad",
+      "afterUpdatedAt=1000&afterId=rec-01",
+      "orderByUpdatedAt=0&afterUpdatedAt=1000&afterId=rec-01",
+      "orderByUpdatedAt=true&afterUpdatedAt=1000",
+      "orderByUpdatedAt=true&afterId=rec-01",
+      "orderByUpdatedAt=true&afterUpdatedAt=&afterId=rec-01",
+      "orderByUpdatedAt=true&afterUpdatedAt=abc&afterId=rec-01",
+      "orderByUpdatedAt=true&afterUpdatedAt=1000.5&afterId=rec-01",
+      "orderByUpdatedAt=true&afterUpdatedAt=1e3&afterId=rec-01",
+      "orderByUpdatedAt=true&afterUpdatedAt=0x10&afterId=rec-01",
+      "orderByUpdatedAt=true&afterUpdatedAt=9007199254740992&afterId=rec-01",
+      "orderByUpdatedAt=true&afterUpdatedAt=1000&afterId=",
+      "orderByUpdatedAt=true&afterUpdatedAt=1000&afterId=%20",
+      "orderByUpdatedAt=true&afterCreatedAt=100&afterUpdatedAt=1000&afterId=rec-01",
+      "orderByCreatedAt=true&afterUpdatedAt=1000&afterId=rec-01",
+      "orderByCreatedAt=true&afterCreatedAt=100.5&afterId=rec-01",
+      "updatedAfter=",
+      "updatedAfter=abc",
+      "updatedAfter=1000.5",
+      "updatedAfter=1e3",
+      "updatedAfter=9007199254740992",
+      "updatedSince=1000.5",
+      "updatedAfter=1000&updatedSince=1000",
+    ]) {
+      const bad = await requestRouter(harness, "GET", `/v1/collaboration/records?${badQuery}`);
+      expect({ badQuery, status: bad.response.status }).toEqual({ badQuery, status: 400 });
+    }
+  } finally {
+    sqliteStore.close();
     rmSync(dir, { recursive: true, force: true });
   }
 });

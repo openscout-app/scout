@@ -9,9 +9,8 @@ import type {
 } from "@openscout/protocol";
 
 import { createInMemoryControlRuntime } from "./broker.js";
-import type { BrokerJournalEntry } from "./broker-journal.js";
-import { BrokerDurableStore } from "./broker-durable-store.js";
-import { BrokerWorkItemStore } from "./broker-work-item-store.js";
+import type { BrokerJournalEntry } from "./broker-mutations.js";
+import { BrokerWorkItemStore, type BrokerWorkItemStoreOptions } from "./broker-work-item-store.js";
 
 function testPayload(input: Partial<ScoutDeliverRequest> = {}): ScoutDeliverRequest {
   return {
@@ -71,23 +70,19 @@ function createStore(options: { operatorActorId?: string } = {}) {
   const appended: BrokerJournalEntry[][] = [];
   const projected: BrokerJournalEntry[][] = [];
   let id = 0;
-  const durableStore = new BrokerDurableStore({
-    journal: {
-      async appendEntries(entries) {
-        appended.push(entries);
-        return entries;
-      },
+  const durableStore: BrokerWorkItemStoreOptions["durableStore"] = {
+    runWrite: work => work(),
+    async commitEntries(input, apply, options) {
+      const entries = Array.isArray(input) ? input : [input];
+      appended.push(entries);
+      await apply(entries);
+      if (options?.enqueueProjection !== false) projected.push(entries);
+      return entries;
     },
-    projection: {
-      async applyEntries(entries) {
-        projected.push(entries);
-        return [];
-      },
+    async applyProjectedEntries(input) {
+      projected.push(Array.isArray(input) ? input : [input]);
     },
-    threadEvents: {
-      publish() {},
-    },
-  });
+  };
   const store = new BrokerWorkItemStore({
     runtime,
     durableStore,
@@ -129,7 +124,7 @@ describe("BrokerWorkItemStore", () => {
   });
 
   test("records delivery work items and created events in one durable commit", async () => {
-    const { runtime, appended, projected, store, durableStore, promote } = createStore();
+    const { runtime, appended, projected, store, promote } = createStore();
 
     const result = await store.recordDeliveryWorkItemIfNeeded({
       payload: testPayload(),
@@ -158,7 +153,6 @@ describe("BrokerWorkItemStore", () => {
       "collaboration.record",
       "collaboration.event.record",
     ]);
-    await durableStore.flushProjectedEntries();
     expect(projected[0]).toEqual(appended[0]);
     expect(runtime.collaborationRecord("work-1")).toEqual(expect.objectContaining({
       id: "work-1",
@@ -224,7 +218,7 @@ describe("BrokerWorkItemStore", () => {
   });
 
   test("moves work to review when the asker chose review", async () => {
-    const { runtime, appended, projected, store, durableStore, promote } = createStore();
+    const { runtime, appended, projected, store, promote } = createStore();
     await store.recordDeliveryWorkItemIfNeeded({
       payload: testPayload({
         workItem: { ...testPayload().workItem!, acceptanceState: "pending" },
@@ -273,7 +267,6 @@ describe("BrokerWorkItemStore", () => {
         summary: "All broker tests stayed green.",
       }),
     }));
-    await durableStore.flushProjectedEntries();
     expect(projected[1]).toEqual(appended[1]);
   });
 
@@ -374,7 +367,7 @@ describe("BrokerWorkItemStore", () => {
     }));
   });
 
-  test("moves failed work to an explicit requester-owned waiting state", async () => {
+  test("ends failed work without assigning a blocker to the requester", async () => {
     const { runtime, store, promote } = createStore();
     await store.recordDeliveryWorkItemIfNeeded({
       payload: testPayload(),
@@ -392,15 +385,23 @@ describe("BrokerWorkItemStore", () => {
     );
 
     expect(runtime.collaborationRecord("work-1")).toEqual(expect.objectContaining({
-      state: "waiting",
-      completedAt: undefined,
-      nextMoveOwnerId: "operator",
-      waitingOn: expect.objectContaining({
-        kind: "failed_run",
-        cause: "unknown",
-        retryable: false,
-      }),
+      state: "cancelled",
+      completedAt: 200,
+      nextMoveOwnerId: undefined,
+      waitingOn: undefined,
+      metadata: expect.objectContaining({ lastFlightState: "failed" }),
     }));
+  });
+
+  test("failure preserves an independent approval wait", async () => {
+    const { runtime, store, promote } = createStore();
+    const { record } = await store.recordDeliveryWorkItemIfNeeded({ payload: testPayload(), requestId: "deliver-1",
+      requesterId: "operator", targetAgentId: "agent-1", conversationId: "conversation-1", createdAt: 100 });
+    if (record?.kind !== "work_item") throw new Error("Missing work item");
+    await runtime.upsertCollaboration({ ...record, state: "waiting", nextMoveOwnerId: "operator",
+      waitingOn: { kind: "approval", label: "Approve scope" } });
+    await promote(testInvocation(), testFlight({ state: "failed", output: undefined }), undefined);
+    expect(runtime.collaborationRecord("work-1")).toMatchObject({ state: "waiting", waitingOn: { kind: "approval" } });
   });
 
   test("records cancellation as a terminal work-item transition", async () => {
@@ -434,7 +435,7 @@ test.each(FAILED_RUN_CAUSES)("failed work projects cause %s, the flight and the 
   await store.recordDeliveryWorkItemIfNeeded({ payload: testPayload(), requestId: "deliver-1", requesterId: "operator",
     targetAgentId: "agent-1", conversationId: "conversation-1", createdAt: 100 });
   await promote(testInvocation(), testFlight({ state: "failed", output: undefined, metadata: { failureCause: cause } }), undefined);
-  expect(runtime.collaborationRecord("work-1")).toMatchObject({ state: "waiting", waitingOn: {
+  expect(runtime.collaborationRecord("work-1")).toMatchObject({ state: "cancelled", metadata: { failedRun: {
     kind: "failed_run", cause, flightId: "flight-1", retryable: failedRunRetryable(cause), label: expect.stringContaining(cause),
-  } });
+  } } });
 });

@@ -42,7 +42,7 @@ import {
   type WorkStationDeriver,
 } from "@openscout/protocol";
 
-import type { BrokerJournalEntry } from "./broker-journal.js";
+import type { BrokerJournalEntry } from "./broker-mutations.js";
 
 export class DerivedRecordError extends Error {
   constructor(readonly status: number, message: string) {

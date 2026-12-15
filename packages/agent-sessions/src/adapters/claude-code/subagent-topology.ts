@@ -1,6 +1,6 @@
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, join, normalize, sep } from "node:path";
+import { join, normalize, sep } from "node:path";
 import type {
   ObservedHarnessAgent,
   ObservedHarnessGroup,
@@ -9,6 +9,15 @@ import type {
   ObservedHarnessTask,
   ObservedHarnessTopology,
 } from "../../protocol/primitives.js";
+import {
+  BoundedFileCache,
+  extractJsonStringProperty,
+  hasAnyBuffer,
+  hasUnescapedToken,
+  scanJsonHeaderFields,
+  statFileSignature,
+  streamJsonlLines,
+} from "../jsonl-stream.js";
 
 export type ClaudeSubagentTopologyOptions = {
   homeDir?: string;
@@ -27,34 +36,54 @@ type ParentSessionDir = {
   sessionDir: string;
   parentSessionPath: string;
   subagentsDir: string;
+  subagentFiles: string[];
   mtimeMs: number;
 };
 
 type ParentToolUse = {
   id: string;
-  name?: string;
-  input?: Record<string, unknown>;
-  timestamp?: string;
+  title?: string;
+  prompt?: string;
 };
 
 type ParentToolResult = {
   toolUseId: string;
-  content?: unknown;
   isError?: boolean;
-  timestamp?: string;
+  resultPreview?: string;
 };
 
 type ParentSummary = {
-  events: ClaudeJsonEvent[];
   toolUses: Map<string, ParentToolUse>;
   toolResults: Map<string, ParentToolResult>;
   cwd?: string;
+};
+
+type CachedParentSummary = ParentSummary & {
+  requestedToolUseIds: Set<string>;
+};
+
+type ChildTranscriptSummary = {
+  eventCount: number;
+  firstPrompt?: string;
+  latestAssistantText?: string;
+  latestEventIsCompletedAssistant: boolean;
+  model?: string;
+  cwd?: string;
+  firstTimestamp?: string;
+  latestTimestamp?: string;
 };
 
 type SubagentMeta = {
   agentType?: string;
   description?: string;
   toolUseId?: string;
+};
+
+type SubagentFileEntry = {
+  agentId: string;
+  transcriptPath: string;
+  metaPath?: string;
+  meta?: SubagentMeta;
 };
 
 type SubagentRecord = {
@@ -82,6 +111,35 @@ const TOPOLOGY_SCHEMA_VERSION = "openscout.observed-harness-topology.v1" as cons
 const CLAUDE_SUBAGENT_TOPOLOGY_SOURCE = "claude-code-subagents";
 const DEFAULT_MAX_PARENT_SESSIONS = 40;
 const PREVIEW_LIMIT = 320;
+const MAX_CACHE_ENTRIES = 256;
+const PARENT_MAX_LINE_BYTES = 512 * 1024;
+const CHILD_MAX_LINE_BYTES = 512 * 1024;
+
+const BUF_KEY_CWD = Buffer.from('"cwd"');
+const BUF_KEY_TIMESTAMP = Buffer.from('"timestamp"');
+const BUF_KEY_MODEL = Buffer.from('"model"');
+const BUF_KEY_TEXT = Buffer.from('"text"');
+const BUF_KEY_CONTENT = Buffer.from('"content"');
+const BUF_KEY_DESCRIPTION = Buffer.from('"description"');
+const BUF_KEY_TASK = Buffer.from('"task"');
+const BUF_KEY_TITLE = Buffer.from('"title"');
+const BUF_KEY_NAME = Buffer.from('"name"');
+const BUF_KEY_PROMPT = Buffer.from('"prompt"');
+const BUF_TOOL_USE = Buffer.from('"tool_use"');
+const BUF_TOOL_RESULT = Buffer.from('"tool_result"');
+const BUF_TYPE_ASSISTANT = Buffer.from('"type":"assistant"');
+const BUF_TYPE_ASSISTANT_SPACED = Buffer.from('"type": "assistant"');
+const BUF_TYPE_TEXT = Buffer.from('"type":"text"');
+const BUF_CONTENT_OBJ_ARRAY = Buffer.from('"content":[{');
+const BUF_IS_ERROR_TRUE = Buffer.from('"is_error":true');
+const BUF_IS_ERROR_TRUE_SPACED = Buffer.from('"is_error": true');
+
+const CHILD_CANDIDATE_BUFFER_BYTES = 64 * 1024;
+const sharedChildCandidateBuffer = Buffer.allocUnsafe(CHILD_CANDIDATE_BUFFER_BYTES);
+
+const parentSummaryCache = new BoundedFileCache<CachedParentSummary>(MAX_CACHE_ENTRIES);
+const childSummaryCache = new BoundedFileCache<ChildTranscriptSummary>(MAX_CACHE_ENTRIES);
+const subagentMetaCache = new BoundedFileCache<SubagentMeta | null>(MAX_CACHE_ENTRIES);
 
 function isObject(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
@@ -106,14 +164,6 @@ function sourceRefId(kind: string, value: string): string {
 function statIsDirectory(path: string): boolean {
   try {
     return statSync(path).isDirectory();
-  } catch {
-    return false;
-  }
-}
-
-function statIsFile(path: string): boolean {
-  try {
-    return statSync(path).isFile();
   } catch {
     return false;
   }
@@ -146,20 +196,14 @@ function readJsonObject(path: string): Record<string, unknown> | null {
   }
 }
 
-function parseJsonLines(path: string): ClaudeJsonEvent[] {
-  const raw = readText(path);
-  if (!raw) return [];
-  const events: ClaudeJsonEvent[] = [];
-  for (const line of raw.split(/\r?\n/)) {
-    if (!line.trim()) continue;
-    try {
-      const parsed = JSON.parse(line) as unknown;
-      if (isObject(parsed)) events.push(parsed);
-    } catch {
-      /* Claude JSONL can be tailed mid-write; ignore incomplete lines. */
-    }
+function tryParseJsonLine(buf: Buffer): ClaudeJsonEvent | null {
+  try {
+    const parsed = JSON.parse(buf.toString("utf8")) as unknown;
+    return isObject(parsed) ? parsed : null;
+  } catch {
+    /* Claude JSONL can be tailed mid-write; ignore incomplete lines. */
+    return null;
   }
-  return events;
 }
 
 function projectsRoot(homeDir: string): string {
@@ -185,8 +229,10 @@ function discoverParentSessionDirs(
       if (!statIsDirectory(sessionDir)) continue;
       const subagentsDir = join(sessionDir, "subagents");
       if (!statIsDirectory(subagentsDir)) continue;
-      const directSubagents = readdirSync(subagentsDir).some((entry) => /^agent-[a-zA-Z0-9]+\.jsonl$/u.test(entry));
-      if (!directSubagents) continue;
+      const subagentFiles = readdirSync(subagentsDir)
+        .filter((entry) => /^agent-[a-zA-Z0-9]+\.jsonl$/u.test(entry))
+        .sort();
+      if (subagentFiles.length === 0) continue;
       const parentSessionPath = join(projectDir, `${sessionEntry}.jsonl`);
       discovered.push({
         sessionId: sessionEntry,
@@ -194,6 +240,7 @@ function discoverParentSessionDirs(
         sessionDir,
         parentSessionPath,
         subagentsDir,
+        subagentFiles,
         mtimeMs: Math.max(statMtimeMs(subagentsDir), statMtimeMs(parentSessionPath)),
       });
     }
@@ -241,84 +288,202 @@ function messageContentBlocks(event: ClaudeJsonEvent): unknown[] {
   return Array.isArray(content) ? content : [];
 }
 
-function readParentSummary(parentSessionPath: string): ParentSummary {
-  const events = parseJsonLines(parentSessionPath);
+function isAsyncLaunchText(text: string | undefined): boolean {
+  const lower = text?.toLowerCase() ?? "";
+  return lower.includes("async agent launched")
+    || lower.includes("agent is working in the background")
+    || lower.includes("you will be notified automatically");
+}
+
+function parentToolUseTitleFromInput(input: Record<string, unknown> | undefined): string | undefined {
+  if (!input) return undefined;
+  return stringValue(input.description)
+    ?? stringValue(input.task)
+    ?? stringValue(input.title)
+    ?? stringValue(input.name);
+}
+
+function readParentSummary(
+  parentSessionPath: string,
+  neededToolUseIds: ReadonlySet<string>,
+): ParentSummary {
+  const sig = statFileSignature(parentSessionPath);
+  if (!sig) {
+    return { toolUses: new Map(), toolResults: new Map() };
+  }
+
+  const cached = parentSummaryCache.get(parentSessionPath, sig);
+  if (cached) {
+    let allCovered = true;
+    for (const id of neededToolUseIds) {
+      if (!cached.requestedToolUseIds.has(id)) {
+        allCovered = false;
+        break;
+      }
+    }
+    if (allCovered) {
+      return cached;
+    }
+  }
+
+  const targetIds = cached
+    ? new Set<string>([...cached.requestedToolUseIds, ...neededToolUseIds])
+    : new Set<string>(neededToolUseIds);
+  const idEntries = [...targetIds].map((id) => ({
+    id,
+    token: Buffer.from(JSON.stringify(id).slice(1, -1)),
+  }));
+  const idBuffers = idEntries.map((entry) => entry.token);
+
   const toolUses = new Map<string, ParentToolUse>();
   const toolResults = new Map<string, ParentToolResult>();
   let cwd: string | undefined;
 
-  for (const event of events) {
-    cwd ??= stringValue(event.cwd);
-    const timestamp = stringValue(event.timestamp);
-    for (const block of messageContentBlocks(event)) {
-      if (!isObject(block)) continue;
-      if (block.type === "tool_use") {
-        const id = stringValue(block.id);
-        if (!id) continue;
-        const input = isObject(block.input) ? block.input : undefined;
-        toolUses.set(id, {
-          id,
-          name: stringValue(block.name),
-          ...(input ? { input } : {}),
-          ...(timestamp ? { timestamp } : {}),
-        });
-      } else if (block.type === "tool_result") {
-        const toolUseId = stringValue(block.tool_use_id);
-        if (!toolUseId) continue;
-        toolResults.set(toolUseId, {
-          toolUseId,
-          content: block.content,
-          isError: booleanValue(block.is_error),
-          ...(timestamp ? { timestamp } : {}),
-        });
-      }
-    }
-  }
+  streamJsonlLines(
+    parentSessionPath,
+    {
+      onLine(lineBuf) {
+        if (lineBuf[0] !== 0x7b) return true;
 
-  return { events, toolUses, toolResults, cwd };
-}
+        if (cwd === undefined) {
+          const header = scanJsonHeaderFields(lineBuf, {
+            maxScanBytes: 512,
+            wantTimestamp: false,
+            wantCwd: true,
+            wantPayload: false,
+          });
+          cwd = stringValue(header.cwd);
+        }
 
-function firstModel(events: ClaudeJsonEvent[]): string | undefined {
-  for (const event of events) {
-    const message = event.message;
-    if (!isObject(message)) continue;
-    const model = stringValue(message.model);
-    if (model) return model;
-  }
-  return undefined;
-}
+        if (targetIds.size === 0) {
+          if (cwd === undefined && hasUnescapedToken(lineBuf, BUF_KEY_CWD)) {
+            const event = tryParseJsonLine(lineBuf);
+            if (event) {
+              cwd ??= stringValue(event.cwd);
+            }
+          }
+          return cwd === undefined;
+        }
 
-function firstCwd(events: ClaudeJsonEvent[]): string | undefined {
-  for (const event of events) {
-    const cwd = stringValue(event.cwd);
-    if (cwd) return cwd;
-  }
-  return undefined;
-}
+        const mayHaveTool = idBuffers.length <= 2
+          ? (
+            hasAnyBuffer(lineBuf, idBuffers)
+            && (hasUnescapedToken(lineBuf, BUF_TOOL_USE) || hasUnescapedToken(lineBuf, BUF_TOOL_RESULT))
+          )
+          : (
+            (hasUnescapedToken(lineBuf, BUF_TOOL_USE) || hasUnescapedToken(lineBuf, BUF_TOOL_RESULT))
+            && hasAnyBuffer(lineBuf, idBuffers)
+          );
+        const mayHaveCwd = cwd === undefined && hasUnescapedToken(lineBuf, BUF_KEY_CWD);
 
-function firstTimestamp(events: ClaudeJsonEvent[]): string | undefined {
-  for (const event of events) {
-    const timestamp = stringValue(event.timestamp);
-    if (timestamp) return timestamp;
-  }
-  return undefined;
-}
+        if (!mayHaveTool && !mayHaveCwd) {
+          return true;
+        }
 
-function latestTimestamp(events: ClaudeJsonEvent[]): string | undefined {
-  for (let index = events.length - 1; index >= 0; index -= 1) {
-    const timestamp = stringValue(events[index]?.timestamp);
-    if (timestamp) return timestamp;
-  }
-  return undefined;
-}
+        const event = tryParseJsonLine(lineBuf);
+        if (!event) return true;
 
-function firstPrompt(events: ClaudeJsonEvent[]): string | undefined {
-  for (const event of events) {
-    if (event.type !== "user") continue;
-    const text = eventMessageStrings(event).join("\n").trim();
-    if (text) return oneLine(text);
-  }
-  return undefined;
+        cwd ??= stringValue(event.cwd);
+
+        if (mayHaveTool) {
+          for (const block of messageContentBlocks(event)) {
+            if (!isObject(block)) continue;
+            if (block.type === "tool_use") {
+              const id = stringValue(block.id);
+              if (!id || !targetIds.has(id)) continue;
+              const input = isObject(block.input) ? block.input : undefined;
+              const title = parentToolUseTitleFromInput(input);
+              const prompt = stringValue(input?.prompt);
+              toolUses.set(id, {
+                id,
+                ...(title ? { title } : {}),
+                ...(prompt ? { prompt } : {}),
+              });
+            } else if (block.type === "tool_result") {
+              const toolUseId = stringValue(block.tool_use_id);
+              if (!toolUseId || !targetIds.has(toolUseId)) continue;
+              const text = resultText(block.content);
+              const preview = text && !isAsyncLaunchText(text) ? (oneLine(text) || undefined) : undefined;
+              toolResults.set(toolUseId, {
+                toolUseId,
+                isError: booleanValue(block.is_error),
+                ...(preview ? { resultPreview: preview } : {}),
+              });
+            }
+          }
+        }
+
+        if (cwd !== undefined && toolUses.size === targetIds.size && toolResults.size === targetIds.size) {
+          return false;
+        }
+        return true;
+      },
+      onOversizedLine(prefix, tail) {
+        if (cwd === undefined) {
+          const header = scanJsonHeaderFields(prefix, 2048);
+          cwd = stringValue(header.cwd)
+            ?? extractJsonStringProperty(prefix, BUF_KEY_CWD)
+            ?? extractJsonStringProperty(tail, BUF_KEY_CWD);
+        }
+
+        if (idEntries.length === 0) {
+          return cwd === undefined;
+        }
+
+        if (!hasAnyBuffer(prefix, idBuffers)) {
+          return true;
+        }
+
+        const isToolResult = hasUnescapedToken(prefix, BUF_TOOL_RESULT);
+        const isToolUse = hasUnescapedToken(prefix, BUF_TOOL_USE);
+        for (const entry of idEntries) {
+          if (prefix.indexOf(entry.token) === -1) continue;
+          if (isToolResult && !toolResults.has(entry.id)) {
+            const isError = hasUnescapedToken(prefix, BUF_IS_ERROR_TRUE)
+              || hasUnescapedToken(prefix, BUF_IS_ERROR_TRUE_SPACED)
+              || hasUnescapedToken(tail, BUF_IS_ERROR_TRUE)
+              || hasUnescapedToken(tail, BUF_IS_ERROR_TRUE_SPACED);
+            const rawContent = extractJsonStringProperty(prefix, BUF_KEY_CONTENT)
+              ?? extractJsonStringProperty(prefix, BUF_KEY_TEXT);
+            const preview = rawContent && !isAsyncLaunchText(rawContent)
+              ? (oneLine(rawContent) || undefined)
+              : undefined;
+            toolResults.set(entry.id, {
+              toolUseId: entry.id,
+              ...(isError ? { isError: true } : {}),
+              ...(preview ? { resultPreview: preview } : {}),
+            });
+          } else if (isToolUse && !toolUses.has(entry.id)) {
+            const title = extractJsonStringProperty(prefix, BUF_KEY_DESCRIPTION)
+              ?? extractJsonStringProperty(prefix, BUF_KEY_TASK)
+              ?? extractJsonStringProperty(prefix, BUF_KEY_TITLE)
+              ?? extractJsonStringProperty(prefix, BUF_KEY_NAME);
+            const prompt = extractJsonStringProperty(prefix, BUF_KEY_PROMPT);
+            toolUses.set(entry.id, {
+              id: entry.id,
+              ...(title ? { title } : {}),
+              ...(prompt ? { prompt } : {}),
+            });
+          }
+        }
+
+        if (cwd !== undefined && toolUses.size === targetIds.size && toolResults.size === targetIds.size) {
+          return false;
+        }
+        return true;
+      },
+    },
+    { maxLineBytes: PARENT_MAX_LINE_BYTES },
+  );
+
+  const summary: CachedParentSummary = {
+    toolUses,
+    toolResults,
+    cwd,
+    requestedToolUseIds: targetIds,
+  };
+  parentSummaryCache.set(parentSessionPath, sig, summary);
+  return summary;
 }
 
 function eventHasToolUse(event: ClaudeJsonEvent): boolean {
@@ -330,14 +495,204 @@ function eventPlainText(event: ClaudeJsonEvent): string | undefined {
   return text ? text : undefined;
 }
 
-function latestAssistantText(events: ClaudeJsonEvent[]): string | undefined {
-  for (let index = events.length - 1; index >= 0; index -= 1) {
-    const event = events[index];
-    if (event?.type !== "assistant") continue;
-    const text = eventPlainText(event);
-    if (text) return oneLine(text);
+function scanChildTranscriptSummary(transcriptPath: string, deferAssistantParse: boolean): ChildTranscriptSummary {
+  let eventCount = 0;
+  let firstPrompt: string | undefined;
+  let latestAssistantText: string | undefined;
+  let latestEventIsCompletedAssistant = false;
+  let model: string | undefined;
+  let cwd: string | undefined;
+  let firstTimestamp: string | undefined;
+  let latestTimestamp: string | undefined;
+
+  let candidateLen = 0;
+  let candidateEventIndex = -1;
+
+  const extractLineTimestamp = (lineBuf: Buffer): string | undefined => {
+    const tailView = lineBuf.length > 512 ? lineBuf.subarray(lineBuf.length - 512) : lineBuf;
+    let ts = extractJsonStringProperty(tailView, BUF_KEY_TIMESTAMP);
+    if (!ts && lineBuf.length > 512) {
+      const headView = lineBuf.subarray(0, 512);
+      ts = extractJsonStringProperty(headView, BUF_KEY_TIMESTAMP);
+    }
+    return ts;
+  };
+
+  streamJsonlLines(
+    transcriptPath,
+    {
+      onLine(lineBuf) {
+        if (lineBuf[0] !== 0x7b) return true;
+
+        const needHead = firstPrompt === undefined || model === undefined || cwd === undefined;
+        if (
+          !needHead
+          && lineBuf.length >= 2
+          && lineBuf[lineBuf.length - 1] === 0x7d
+          && (lineBuf[1] === 0x22 || lineBuf[1] === 0x7d)
+        ) {
+          const hasAssistant =
+            hasUnescapedToken(lineBuf, BUF_TYPE_ASSISTANT)
+            || hasUnescapedToken(lineBuf, BUF_TYPE_ASSISTANT_SPACED);
+          if (!hasAssistant) {
+            eventCount += 1;
+            latestEventIsCompletedAssistant = false;
+            const ts = extractLineTimestamp(lineBuf);
+            if (ts) {
+              firstTimestamp ??= ts;
+              latestTimestamp = ts;
+            }
+            return true;
+          }
+          // Skip assistant thinking/tool_use-only steps that contain no plain text.
+          const contentArrIdx = lineBuf.indexOf(BUF_CONTENT_OBJ_ARRAY);
+          if (
+            contentArrIdx !== -1
+            && !hasUnescapedToken(lineBuf, BUF_KEY_TEXT)
+            && lineBuf.indexOf(BUF_KEY_CONTENT, contentArrIdx + BUF_CONTENT_OBJ_ARRAY.length) === -1
+          ) {
+            eventCount += 1;
+            latestEventIsCompletedAssistant = false;
+            const ts = extractLineTimestamp(lineBuf);
+            if (ts) {
+              firstTimestamp ??= ts;
+              latestTimestamp = ts;
+            }
+            return true;
+          }
+          // Defer JSON.parse of intermediate assistant text messages: only the last
+          // assistant text step is needed for `latestAssistantText` and completion state.
+          if (
+            deferAssistantParse
+            && lineBuf.length <= sharedChildCandidateBuffer.length
+            && hasUnescapedToken(lineBuf, BUF_TYPE_TEXT)
+          ) {
+            eventCount += 1;
+            lineBuf.copy(sharedChildCandidateBuffer, 0, 0, lineBuf.length);
+            candidateLen = lineBuf.length;
+            candidateEventIndex = eventCount;
+            latestEventIsCompletedAssistant = false;
+            const ts = extractLineTimestamp(lineBuf);
+            if (ts) {
+              firstTimestamp ??= ts;
+              latestTimestamp = ts;
+            }
+            return true;
+          }
+        }
+
+        const event = tryParseJsonLine(lineBuf);
+        if (!event) return true;
+
+        eventCount += 1;
+        cwd ??= stringValue(event.cwd);
+        const ts = stringValue(event.timestamp);
+        if (ts) {
+          firstTimestamp ??= ts;
+          latestTimestamp = ts;
+        }
+        if (model === undefined && isObject(event.message)) {
+          model = stringValue(event.message.model);
+        }
+        if (firstPrompt === undefined && event.type === "user") {
+          const text = eventMessageStrings(event).join("\n").trim();
+          if (text) firstPrompt = oneLine(text);
+        }
+        if (event.type === "assistant") {
+          const text = eventPlainText(event);
+          if (text) {
+            latestAssistantText = oneLine(text);
+            candidateLen = 0;
+          }
+          latestEventIsCompletedAssistant = Boolean(text) && !eventHasToolUse(event);
+        } else {
+          latestEventIsCompletedAssistant = false;
+        }
+        return true;
+      },
+      onOversizedLine(prefix, tail) {
+        if (prefix.length === 0 || prefix[0] !== 0x7b || tail.length === 0 || tail[tail.length - 1] !== 0x7d) {
+          return true;
+        }
+        eventCount += 1;
+        const header = scanJsonHeaderFields(prefix, 2048);
+        cwd ??= stringValue(header.cwd)
+          ?? extractJsonStringProperty(prefix, BUF_KEY_CWD)
+          ?? extractJsonStringProperty(tail, BUF_KEY_CWD);
+        const ts = stringValue(header.timestamp)
+          ?? extractJsonStringProperty(prefix, BUF_KEY_TIMESTAMP)
+          ?? extractJsonStringProperty(tail, BUF_KEY_TIMESTAMP);
+        if (ts) {
+          firstTimestamp ??= ts;
+          latestTimestamp = ts;
+        }
+        if (model === undefined) {
+          model = extractJsonStringProperty(prefix, BUF_KEY_MODEL)
+            ?? extractJsonStringProperty(tail, BUF_KEY_MODEL);
+        }
+        if (header.type === "assistant") {
+          const hasToolUse = hasUnescapedToken(prefix, BUF_TOOL_USE);
+          const text = extractJsonStringProperty(prefix, BUF_KEY_TEXT);
+          if (text) {
+            latestAssistantText = oneLine(text);
+            candidateLen = 0;
+          }
+          latestEventIsCompletedAssistant = Boolean(text) && !hasToolUse;
+        } else {
+          latestEventIsCompletedAssistant = false;
+          if (firstPrompt === undefined && header.type === "user") {
+            const text = extractJsonStringProperty(prefix, BUF_KEY_CONTENT)
+              ?? extractJsonStringProperty(prefix, BUF_KEY_TEXT);
+            if (text) firstPrompt = oneLine(text);
+          }
+        }
+        return true;
+      },
+    },
+    { maxLineBytes: CHILD_MAX_LINE_BYTES },
+  );
+
+  if (candidateLen > 0) {
+    const candidateEvent = tryParseJsonLine(sharedChildCandidateBuffer.subarray(0, candidateLen));
+    const candidateText = candidateEvent?.type === "assistant" ? eventPlainText(candidateEvent) : undefined;
+    if (candidateEvent && candidateText) {
+      latestAssistantText = oneLine(candidateText);
+      if (candidateEventIndex === eventCount) {
+        latestEventIsCompletedAssistant = !eventHasToolUse(candidateEvent);
+      }
+    } else if (deferAssistantParse) {
+      // Rare fallback: deferred candidate had `"type":"text"` outside assistant text
+      // or was invalid JSON, so re-scan without deferral to preserve exact parity.
+      return scanChildTranscriptSummary(transcriptPath, false);
+    }
   }
-  return undefined;
+
+  return {
+    eventCount,
+    latestEventIsCompletedAssistant,
+    ...(firstPrompt ? { firstPrompt } : {}),
+    ...(latestAssistantText ? { latestAssistantText } : {}),
+    ...(model ? { model } : {}),
+    ...(cwd ? { cwd } : {}),
+    ...(firstTimestamp ? { firstTimestamp } : {}),
+    ...(latestTimestamp ? { latestTimestamp } : {}),
+  };
+}
+
+function readChildTranscriptSummary(transcriptPath: string): ChildTranscriptSummary {
+  const sig = statFileSignature(transcriptPath);
+  if (!sig) {
+    return { eventCount: 0, latestEventIsCompletedAssistant: false };
+  }
+
+  const cached = childSummaryCache.get(transcriptPath, sig);
+  if (cached) {
+    return cached;
+  }
+
+  const summary = scanChildTranscriptSummary(transcriptPath, true);
+  childSummaryCache.set(transcriptPath, sig, summary);
+  return summary;
 }
 
 function titleFromPrompt(prompt: string | undefined): string | undefined {
@@ -346,65 +701,51 @@ function titleFromPrompt(prompt: string | undefined): string | undefined {
   return firstSentence ? oneLine(firstSentence, 120) : undefined;
 }
 
-function parseSubagentMeta(path: string): SubagentMeta | undefined {
+function readSubagentMetaCached(path: string): { exists: boolean; meta?: SubagentMeta } {
+  const sig = statFileSignature(path);
+  if (!sig) return { exists: false };
+
+  const cached = subagentMetaCache.get(path, sig);
+  if (cached !== undefined) {
+    return { exists: true, ...(cached ? { meta: cached } : {}) };
+  }
+
   const raw = readJsonObject(path);
-  if (!raw) return undefined;
-  return {
-    agentType: stringValue(raw.agentType),
-    description: stringValue(raw.description),
-    toolUseId: stringValue(raw.toolUseId),
-  };
+  const meta: SubagentMeta | null = raw
+    ? {
+        agentType: stringValue(raw.agentType),
+        description: stringValue(raw.description),
+        toolUseId: stringValue(raw.toolUseId),
+      }
+    : null;
+  subagentMetaCache.set(path, sig, meta);
+  return { exists: true, ...(meta ? { meta } : {}) };
 }
 
-function statusFromChildTranscript(events: ClaudeJsonEvent[], result: ParentToolResult | undefined): string {
+function statusFromChildSummary(summary: ChildTranscriptSummary, result: ParentToolResult | undefined): string {
   if (result?.isError) return "failed";
-  if (events.length === 0) return "materialized";
-  const latest = events.at(-1);
-  if (latest?.type === "assistant" && !eventHasToolUse(latest) && eventPlainText(latest)) {
+  if (summary.eventCount === 0) return "materialized";
+  if (summary.latestEventIsCompletedAssistant) {
     return "completed";
   }
   return "running";
 }
 
-function isAsyncLaunchResult(result: ParentToolResult | undefined): boolean {
-  const text = resultText(result?.content)?.toLowerCase() ?? "";
-  return text.includes("async agent launched")
-    || text.includes("agent is working in the background")
-    || text.includes("you will be notified automatically");
-}
-
-function parentToolUseTitle(toolUse: ParentToolUse | undefined): string | undefined {
-  if (!toolUse?.input) return undefined;
-  return stringValue(toolUse.input.description)
-    ?? stringValue(toolUse.input.task)
-    ?? stringValue(toolUse.input.title)
-    ?? stringValue(toolUse.input.name);
-}
-
-function parentToolUsePrompt(toolUse: ParentToolUse | undefined): string | undefined {
-  return stringValue(toolUse?.input?.prompt);
-}
-
-function readSubagentRecord(parent: ParentSessionDir, parentSummary: ParentSummary, file: string): SubagentRecord | null {
-  const match = /^agent-([a-zA-Z0-9]+)\.jsonl$/u.exec(file);
-  if (!match?.[1]) return null;
-  const agentId = match[1];
-  const transcriptPath = join(parent.subagentsDir, file);
-  const metaPath = join(parent.subagentsDir, `agent-${agentId}.meta.json`);
-  const meta = statIsFile(metaPath) ? parseSubagentMeta(metaPath) : undefined;
+function readSubagentRecord(
+  parent: ParentSessionDir,
+  parentSummary: ParentSummary,
+  entry: SubagentFileEntry,
+): SubagentRecord {
+  const { agentId, transcriptPath, metaPath, meta } = entry;
   const toolUseId = meta?.toolUseId;
   const parentToolUse = toolUseId ? parentSummary.toolUses.get(toolUseId) : undefined;
   const parentResult = toolUseId ? parentSummary.toolResults.get(toolUseId) : undefined;
-  const events = parseJsonLines(transcriptPath);
-  const prompt = parentToolUsePrompt(parentToolUse) ?? firstPrompt(events);
-  const childResult = latestAssistantText(events);
-  const parentResultText = parentResult && !isAsyncLaunchResult(parentResult)
-    ? oneLine(resultText(parentResult.content) ?? "") || undefined
-    : undefined;
-  const resultPreview = childResult ?? parentResultText;
+  const summary = readChildTranscriptSummary(transcriptPath);
+  const prompt = parentToolUse?.prompt ?? summary.firstPrompt;
+  const resultPreview = summary.latestAssistantText ?? parentResult?.resultPreview;
   const title =
     meta?.description
-    ?? parentToolUseTitle(parentToolUse)
+    ?? parentToolUse?.title
     ?? titleFromPrompt(prompt)
     ?? `subagent ${agentId.slice(0, 8)}`;
   const sessionSegment = stableSegment(parent.sessionId);
@@ -417,18 +758,18 @@ function readSubagentRecord(parent: ParentSessionDir, parentSummary: ParentSumma
     topologyAgentId,
     taskId: `claude-subagent-task:${sessionSegment}:${taskSegment}`,
     transcriptPath,
-    ...(statIsFile(metaPath) ? { metaPath } : {}),
+    ...(metaPath ? { metaPath } : {}),
     sourceRef: sourceRefId("claude-subagent-transcript", transcriptPath),
     ...(meta ? { meta } : {}),
-    status: statusFromChildTranscript(events, parentResult),
+    status: statusFromChildSummary(summary, parentResult),
     title,
     ...(prompt ? { prompt } : {}),
     ...(resultPreview ? { resultPreview } : {}),
-    model: firstModel(events),
-    cwd: firstCwd(events),
-    firstTimestamp: firstTimestamp(events),
-    latestTimestamp: latestTimestamp(events),
-    eventCount: events.length,
+    model: summary.model,
+    cwd: summary.cwd,
+    firstTimestamp: summary.firstTimestamp,
+    latestTimestamp: summary.latestTimestamp,
+    eventCount: summary.eventCount,
     ...(parentToolUse ? { parentToolUse } : {}),
     ...(parentResult ? { parentResult } : {}),
   };
@@ -642,11 +983,27 @@ export function readClaudeSubagentTopology(
   const sessionId = options.claudeSessionId?.trim();
   const parents = discoverParentSessionDirs(homeDir, maxParentSessions, sessionId)
     .map((parent) => {
-      const parentSummary = readParentSummary(parent.parentSessionPath);
-      const records = readdirSync(parent.subagentsDir)
-        .sort()
-        .map((file) => readSubagentRecord(parent, parentSummary, file))
-        .filter((record): record is SubagentRecord => Boolean(record));
+      const entries: SubagentFileEntry[] = [];
+      const neededToolUseIds = new Set<string>();
+      for (const file of parent.subagentFiles) {
+        const match = /^agent-([a-zA-Z0-9]+)\.jsonl$/u.exec(file);
+        if (!match?.[1]) continue;
+        const agentId = match[1];
+        const transcriptPath = join(parent.subagentsDir, file);
+        const metaPathCandidate = join(parent.subagentsDir, `agent-${agentId}.meta.json`);
+        const metaResult = readSubagentMetaCached(metaPathCandidate);
+        if (metaResult.meta?.toolUseId) {
+          neededToolUseIds.add(metaResult.meta.toolUseId);
+        }
+        entries.push({
+          agentId,
+          transcriptPath,
+          ...(metaResult.exists ? { metaPath: metaPathCandidate } : {}),
+          ...(metaResult.meta ? { meta: metaResult.meta } : {}),
+        });
+      }
+      const parentSummary = readParentSummary(parent.parentSessionPath, neededToolUseIds);
+      const records = entries.map((entry) => readSubagentRecord(parent, parentSummary, entry));
       return { parent, parentSummary, records };
     })
     .filter(({ parent, parentSummary, records }) =>

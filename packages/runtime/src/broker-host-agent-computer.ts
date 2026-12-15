@@ -16,6 +16,7 @@ import {
   normalizeDriveNoteLine,
   type ComputerMissingPermission,
 } from "./computer-use/index.js";
+import { ARRANGE_WINDOWS_MAX, WINDOW_SLOTS } from "./computer-use/window-layout.js";
 import { createScoutComputerLauncher, openScoutComputerSetupUrl, type ScoutComputerLauncher } from "./computer-use/launcher.js";
 import type { OperatorHubStore } from "./operator-hub.js";
 import type { RuntimeHttpRequestLike, RuntimeHttpResponseLike } from "./portable-types.js";
@@ -569,6 +570,13 @@ const OPERATIONS: Readonly<Record<string, Operation>> = Object.freeze({
       const params: Record<string, string> = {};
       put(params, "x", point(input, "x"));
       put(params, "y", point(input, "y"));
+      const coordinateSpace = choice(input, "coordinateSpace", ["global", "windowLocal"]);
+      const windowId = number(input, "windowId", { min: 1, max: 4_294_967_295, integer: true });
+      if (coordinateSpace === "windowLocal" && windowId === undefined) {
+        throw new InvalidInput("windowId is required when coordinateSpace is windowLocal.");
+      }
+      put(params, "coordinateSpace", coordinateSpace);
+      put(params, "windowId", windowId);
       put(params, "deltaX", point(input, "deltaX", false));
       put(params, "deltaY", point(input, "deltaY", false));
       return params;
@@ -790,14 +798,7 @@ const ALLOWANCE_OPERATIONS: Readonly<Record<string, Operation>> = Object.freeze(
   "POST /allowances/show": { methods: ["allowances.show"], lease: "none", standalone: true, params: () => ({}), result: fields },
 });
 
-/** The places a window can go, and the parts of a display a group can share. */
-export const WINDOW_SLOTS = Object.freeze([
-  "left", "right", "top", "bottom", "maximize", "center",
-  "top-left", "top-right", "bottom-left", "bottom-right",
-  "left-third", "center-third", "right-third",
-] as const);
-/** Windows in one arrangement: the agent's own cap. */
-export const ARRANGE_WINDOWS_MAX = 16;
+export { ARRANGE_WINDOWS_MAX, WINDOW_SLOTS };
 
 // Arranging windows. The operator decided that this asks for nothing, so there
 // is no lease: which apps have windows and where, moving those windows, and

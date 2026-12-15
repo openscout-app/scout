@@ -148,6 +148,52 @@ describe("Permission v1 invariants (storm prevention, structured hooks, and clea
     expect(classifyTmuxDispatchGuard("❯ \n", "claude")).toBe("clear");
   });
 
+  test("long heredoc with scrolled-off header and Parser aborted notice still binds actionable once/deny keys with a stable version", () => {
+    const scrolledHeredocDialog = [
+      " │   for item in items:",
+      " │     print(item)",
+      " │ EOF",
+      "╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌",
+      "",
+      " Parser aborted (timeout, resource limit, or over-length)",
+      "",
+      " Do you want to proceed?",
+      " ❯ 1. Yes",
+      "   2. No",
+      "",
+      " Esc to cancel · Tab to amend",
+    ].join("\n");
+
+    const frameA = `⏺ Running python3\n${scrolledHeredocDialog}`;
+    const frameB = `  Running python3\n${scrolledHeredocDialog}`;
+
+    const parsedA = parseTmuxPermission(frameA, "/workspace/app");
+    const parsedB = parseTmuxPermission(frameB, "/workspace/app");
+    expect(parsedA).not.toBeNull();
+    expect(parsedB).not.toBeNull();
+    expect(parsedA!.version).toBe(parsedB!.version);
+    expect(parsedA!.identity).toBe(parsedB!.identity);
+    expect(parsedA!.text).not.toContain("Running python3");
+    expect(parsedA!.keys.once).toEqual(["Enter"]);
+    expect(parsedA!.keys.deny).toEqual(["2"]);
+
+    // Unfenced variant with only the Parser aborted notice above the question also binds cleanly.
+    const unfencedAborted = [
+      "  EOF",
+      " Parser aborted (timeout, resource limit, or over-length)",
+      "",
+      " Do you want to proceed?",
+      " ❯ 1. Yes",
+      "   2. No",
+      " esc to cancel",
+    ].join("\n");
+    const parsedUnfenced = parseTmuxPermission(`⏺ spinner\n${unfencedAborted}`, "/workspace/app");
+    expect(parsedUnfenced).not.toBeNull();
+    expect(parsedUnfenced!.keys.once).toEqual(["Enter"]);
+    expect(parsedUnfenced!.keys.deny).toEqual(["2"]);
+    expect(parsedUnfenced!.text).not.toContain("spinner");
+  });
+
   test("single transient capture miss does not close or reopen a live permission request", async () => {
     const h = makeHarness();
     let poll = 0;

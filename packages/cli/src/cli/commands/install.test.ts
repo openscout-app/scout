@@ -16,9 +16,13 @@ import { afterEach, describe, expect, test } from "bun:test";
 
 import { createScoutCommandContext } from "../context.ts";
 import { ScoutCliError } from "../errors.ts";
+import { SCOUT_DESKTOP_RELEASE_FEED_URL } from "../../lib/host/app-identity.ts";
+import type { ManagedInstallInput } from "@openscout/runtime/managed-installs";
 import {
   DEFAULT_OPENSCOUT_APP_PATH,
+  DEFAULT_SCOUT_DESKTOP_APP_PATH,
   findAppDmgAsset,
+  findInstalledApps,
   loadInstallCandidate,
   OPENSCOUT_APP_BUNDLE_ID,
   OPENSCOUT_APP_NAME,
@@ -110,6 +114,8 @@ function codesignDetails(overrides: { teamId?: string; identifier?: string; auth
 }
 
 type World = {
+  /** Every URL fetched, in order. */
+  fetched: string[];
   root: string;
   workDir: string;
   appPath: string;
@@ -118,6 +124,8 @@ type World = {
   calls: Array<{ command: string; args: string[] }>;
   body: Buffer;
   release: GithubRelease;
+  /** Ownership rows the install recorded. */
+  recorded: ManagedInstallInput[];
 };
 
 function createWorld(input: {
@@ -152,6 +160,8 @@ function createWorld(input: {
   ];
 
   return {
+    recorded: [],
+    fetched: [],
     root,
     workDir,
     appPath,
@@ -171,6 +181,7 @@ function createHarness(
   input: {
     running?: boolean;
     fetchRelease?: "ok" | "fail";
+    ghRelease?: "ok" | "fail";
     downloadBody?: Buffer;
     attachAppName?: string;
     legacyRunning?: boolean;
@@ -205,11 +216,13 @@ function createHarness(
   return {
     platform: "darwin",
     appPath: world.appPath,
+    recordInstall: async (row) => { world.recorded.push(row); },
     tmpdir: () => world.root,
     mkdtempSync: () => world.workDir,
     sleep: () => undefined,
     fetch: async (url) => {
       const href = String(url);
+      world.fetched.push(href);
       if (href.includes("/releases")) {
         if (input.fetchRelease === "fail") {
           return new Response("missing", { status: 404 });
@@ -226,6 +239,7 @@ function createHarness(
     run: (command, args) => {
       world.calls.push({ command, args: [...args] });
       if (command === "gh" && args[0] === "api") {
+        if (input.ghRelease === "fail") return failed("gh: not found");
         return ok(JSON.stringify(world.release));
       }
       if (command === "/usr/bin/shlock") {
@@ -715,6 +729,10 @@ describe("runInstallCommand", () => {
     const result = captureContext();
     await runInstallCommand(result.context, ["legacy", "--candidate", receipt, "--dmg", dmg], deps);
     expect(parseJsonOutput(result.stdout).installed).toBe("0.2.70");
+    // The bundle it wrote is ledgered as a local candidate, not a release.
+    expect(world.recorded).toEqual([expect.objectContaining({
+      kind: "app", owner: "openscout", targetPath: world.appPath, source: "local", version: "0.2.70",
+    })]);
     expect(world.calls.some(c => c.command === "codesign")).toBe(true);
     expect(world.calls.some(c => c.command === "spctl")).toBe(true);
     // The current repository name is accepted alongside the former one; any other is not.
@@ -806,6 +824,26 @@ describe("runInstallCommand", () => {
       target: "0.2.70",
     });
     expect(world.calls.some((call) => call.command === "hdiutil")).toBe(false);
+    // An already-current copy may have been installed by hand: no ownership claimed.
+    expect(world.recorded).toEqual([]);
+  });
+
+  test("an up-to-date --candidate run claims no ownership and records no provenance", async () => {
+    const world = createWorld({ installed: true });
+    writeFileSync(join(world.appPath, "Contents", "Info.plist"), "new");
+    const dmg = join(world.root, "candidate.dmg");
+    const receipt = join(world.root, "receipt.json");
+    writeFileSync(dmg, world.body);
+    writeFileSync(receipt, JSON.stringify({
+      schema: "openscout-native-candidate-v1", version: "0.2.70",
+      source: { repository: "arach/openscout", commit: "a".repeat(40) },
+      verification: { release: true, team: OPENSCOUT_SIGNING_TEAM_ID },
+      artifact: { size: world.body.length, sha256: sha256(world.body).slice(7) },
+    }));
+    const { context, stdout } = captureContext();
+    await runInstallCommand(context, ["legacy", "--candidate", receipt, "--dmg", dmg], createHarness(world));
+    expect(parseJsonOutput(stdout).status).toBe("up-to-date");
+    expect(world.recorded).toEqual([]);
   });
 
   test("repairs rather than skipping an invalid current-version bundle", async () => {
@@ -880,6 +918,7 @@ describe("runInstallCommand", () => {
     await runInstallCommand(context, ["legacy"], createHarness(world, { fetchRelease: "fail" }));
     expect(world.calls.some((call) => call.command === "gh")).toBe(true);
     expect(parseJsonOutput(stdout).status).toBe("installed");
+    expect(world.recorded).toEqual([expect.objectContaining({ kind: "app", targetPath: world.appPath, source: "release" })]);
   });
 
   test("rejects a Gatekeeper-failed DMG before mounting", async () => {
@@ -1310,46 +1349,123 @@ describe("runInstallCommand", () => {
 
 const DESKTOP_DMG = "Scout-Desktop-0.2.70-arm64.dmg";
 
-function desktopWorld(input: Parameters<typeof createWorld>[0] = {}): World & { desktopPath: string } {
+type DesktopWorld = World & {
+  /** `<Applications>/Scout.app`: where Scout Desktop installs. */
+  desktopPath: string;
+  /** `<Applications>/Scout Desktop.app`: Scout Desktop's earlier filename. */
+  legacyDesktopPath: string;
+};
+
+/**
+ * Scout Desktop at `<root>/Applications/Scout.app`. The retired Swift app,
+ * which used the same path, is placed at `<root>/Legacy/Scout.app` so both can
+ * be installed in one world; a bundle's id comes from an `id:<bundle id>`
+ * marker in its Info.plist, else from where it is (see desktopHarness).
+ */
+function desktopWorld(input: Parameters<typeof createWorld>[0] = {}): DesktopWorld {
   const body = Buffer.from("signed-openscout-dmg");
   const digest = sha256(body);
   const world = createWorld({
     ...input,
+    installed: false,
     assets: input.assets ?? [
       releaseAsset("OpenScout-0.2.70.dmg", { size: body.length, digest }),
       releaseAsset("OpenScout.dmg", { size: body.length, digest }),
       releaseAsset(DESKTOP_DMG, { size: body.length, digest }),
     ],
   });
-  return { ...world, desktopPath: join(world.root, "Applications", SCOUT_DESKTOP_APP_NAME) };
+  const legacyAppPath = join(world.root, "Legacy", OPENSCOUT_APP_NAME);
+  if (input.installed) {
+    mkdirSync(join(legacyAppPath, "Contents"), { recursive: true });
+    writeFileSync(join(legacyAppPath, "Contents", "Info.plist"), "old");
+  }
+  return {
+    ...world,
+    appPath: legacyAppPath,
+    desktopPath: join(world.root, "Applications", SCOUT_DESKTOP_APP_NAME),
+    legacyDesktopPath: join(world.root, "Applications", "Scout Desktop.app"),
+  };
 }
 
-function installDesktop(world: World & { desktopPath: string }, version = "old") {
-  mkdirSync(join(world.desktopPath, "Contents"), { recursive: true });
-  writeFileSync(join(world.desktopPath, "Contents", "Info.plist"), version);
+function writeBundle(path: string, body: string) {
+  mkdirSync(join(path, "Contents"), { recursive: true });
+  writeFileSync(join(path, "Contents", "Info.plist"), body);
 }
 
-/** The Scout.app harness, with Scout Desktop's bundle id and signature for its paths. */
+function installDesktop(world: DesktopWorld, version = "old", path = world.desktopPath) {
+  writeBundle(path, version);
+}
+
+const FEED_PREFIX = "https://github.com/openscout-app/scout/releases/download/";
+
+function feedFor(version = "0.2.70", asset = DESKTOP_DMG, extra: Record<string, unknown> = {}) {
+  return { version, url: `${FEED_PREFIX}v${version}/${asset}`, ...extra };
+}
+
+function isUnder(path: string, root: string): boolean {
+  return path === root || path.startsWith(`${root}/`);
+}
+
+/**
+ * The Scout.app harness, with Scout Desktop's bundle id and signature for the
+ * Desktop paths and the staging area, and the Desktop release feed.
+ */
 function desktopHarness(
-  world: World & { desktopPath: string },
-  input: Parameters<typeof createHarness>[1] & { desktopIdentifier?: string } = {},
+  world: DesktopWorld,
+  input: Parameters<typeof createHarness>[1] & {
+    desktopIdentifier?: string;
+    /** The feed body: an object (served as JSON), a raw string, or an HTTP failure. */
+    feed?: unknown;
+  } = {},
 ): ScoutInstallDependencies {
   const base = createHarness(world, { attachAppName: SCOUT_DESKTOP_APP_NAME, ...input });
   const identifier = input.desktopIdentifier ?? SCOUT_DESKTOP_BUNDLE_ID;
+  const feed = input.feed === undefined ? feedFor() : input.feed;
+  const idFor = (bundlePath: string): string | null => {
+    const plist = join(bundlePath, "Contents", "Info.plist");
+    const marker = existsSync(plist) ? /id:(\S+)/.exec(readFileSync(plist, "utf8"))?.[1] : undefined;
+    if (marker) return marker;
+    if ([world.desktopPath, world.legacyDesktopPath, world.workDir].some((root) => isUnder(bundlePath, root))) {
+      return identifier;
+    }
+    return null;
+  };
   return {
     ...base,
     appPath: undefined,
     appPaths: { desktop: world.desktopPath, legacy: world.appPath },
     arch: "arm64",
-    run: (command, args) => {
-      const isDesktop = (args.at(-1) ?? "").includes(SCOUT_DESKTOP_APP_NAME);
-      if (isDesktop && command === "plutil" && args[1] === "CFBundleIdentifier") {
-        world.calls.push({ command, args: [...args] });
-        return ok(`${identifier}\n`);
+    fetch: async (url, init) => {
+      const href = String(url);
+      if (href === SCOUT_DESKTOP_RELEASE_FEED_URL) {
+        world.fetched.push(href);
+        if (feed === "http-503") return new Response("unavailable", { status: 503 });
+        return new Response(typeof feed === "string" ? feed : JSON.stringify(feed), { status: 200 });
       }
-      if (isDesktop && command === "codesign" && args[0] === "-dvv") {
+      if (href.startsWith(FEED_PREFIX)) {
+        world.fetched.push(href);
+        return new Response(Uint8Array.from(input.downloadBody ?? world.body), { status: 200 });
+      }
+      return base.fetch!(url, init);
+    },
+    run: (command, args) => {
+      const target = args.at(-1) ?? "";
+      const bundle = target.endsWith("/Contents/Info.plist") ? target.slice(0, -"/Contents/Info.plist".length) : target;
+      if (command === "plutil" && args[1] === "CFBundleIdentifier" && existsSync(target)
+        && readFileSync(target, "utf8").includes("id:unreadable")) {
+        return failed("Could not extract value");
+      }
+      const id = (command === "plutil" && args[1] === "CFBundleIdentifier") || (command === "codesign" && args[0] === "-dvv")
+        ? idFor(bundle)
+        : null;
+      if (id && command === "plutil") {
+        if (!existsSync(target)) return base.run!(command, args);
         world.calls.push({ command, args: [...args] });
-        return { status: 0, stdout: "", stderr: codesignDetails({ identifier }) };
+        return ok(`${id}\n`);
+      }
+      if (id && command === "codesign") {
+        world.calls.push({ command, args: [...args] });
+        return { status: 0, stdout: "", stderr: codesignDetails({ identifier: id }) };
       }
       return base.run!(command, args);
     },
@@ -1363,6 +1479,15 @@ function downloaded(world: World): string[] {
 }
 
 describe("Scout Desktop install target", () => {
+  test("installs as /Applications/Scout.app under app.openscout.desktop", () => {
+    expect(SCOUT_DESKTOP_APP.bundleName).toBe("Scout.app");
+    expect(SCOUT_DESKTOP_BUNDLE_ID).toBe("app.openscout.desktop");
+    expect(DEFAULT_SCOUT_DESKTOP_APP_PATH).toBe("/Applications/Scout.app");
+    expect(SCOUT_DESKTOP_APP.mountedBundleNames).toEqual(["Scout.app", "Scout Desktop.app"]);
+    expect(SCOUT_DESKTOP_APP.previousBundleNames).toEqual(["Scout Desktop.app"]);
+    expect(SCOUT_DESKTOP_APP.replaceableBundleIds).toEqual([OPENSCOUT_APP_BUNDLE_ID]);
+  });
+
   test("picks only the exact versioned arm64 Desktop DMG", () => {
     const release: GithubRelease = {
       tag_name: "v0.2.70",
@@ -1394,7 +1519,7 @@ describe("Scout Desktop install target", () => {
     await runAppInstallCommand(
       context,
       [],
-      desktopHarness(world, { attachAppName: OPENSCOUT_APP_NAME }),
+      desktopHarness(world, { attachAppName: OPENSCOUT_APP_NAME, feed: feedFor("0.2.70", renamedDmg) }),
     );
     expect(parseJsonOutput(stdout)).toMatchObject({
       action: "install",
@@ -1405,6 +1530,15 @@ describe("Scout Desktop install target", () => {
     expect(downloaded(world)).toEqual([renamedDmg]);
     expect(existsSync(world.desktopPath)).toBe(true);
     expect(existsSync(world.appPath)).toBe(false);
+  });
+
+  test("accepts a DMG that carries the bundle as Scout Desktop.app and installs it as Scout.app", async () => {
+    const world = desktopWorld();
+    const { context, stdout } = captureContext();
+    await runAppInstallCommand(context, [], desktopHarness(world, { attachAppName: "Scout Desktop.app" }));
+    expect(parseJsonOutput(stdout)).toMatchObject({ status: "installed", bundlePath: world.desktopPath });
+    expect(existsSync(world.desktopPath)).toBe(true);
+    expect(existsSync(world.legacyDesktopPath)).toBe(false);
   });
 
   test("`scout app install` with no app name installs Scout Desktop, verified, and never Scout.app", async () => {
@@ -1442,6 +1576,224 @@ describe("Scout Desktop install target", () => {
       platform: "darwin",
     })).rejects.toThrow("--candidate installs a signed Scout.app build");
   });
+
+  test("replaces the retired Swift Scout.app at /Applications/Scout.app", async () => {
+    const world = desktopWorld();
+    installDesktop(world, `old id:${OPENSCOUT_APP_BUNDLE_ID}`);
+    const { context, stdout } = captureContext();
+    await runAppInstallCommand(context, [], desktopHarness(world));
+    expect(parseJsonOutput(stdout)).toMatchObject({ status: "updated", installed: "0.2.70", bundlePath: world.desktopPath });
+    expect(readFileSync(join(world.desktopPath, "Contents", "Info.plist"), "utf8")).toBe("new");
+    expect(existsSync(`${world.desktopPath}.openscout-previous`)).toBe(false);
+  });
+
+  test("refuses to replace a foreign bundle at /Applications/Scout.app", async () => {
+    const world = desktopWorld();
+    installDesktop(world, "old id:com.example.other");
+    const { context } = captureContext();
+    await expect(runAppInstallCommand(context, [], desktopHarness(world)))
+      .rejects.toThrow(`refusing to replace ${world.desktopPath}: it is bundle id com.example.other, not Scout Desktop`);
+    expect(readFileSync(join(world.desktopPath, "Contents", "Info.plist"), "utf8")).toBe("old id:com.example.other");
+    expect(downloaded(world)).toEqual([]);
+  });
+
+  test("refuses to overwrite a foreign Scout.app during incomplete-install recovery", async () => {
+    const world = desktopWorld();
+    installDesktop(world, "old id:com.example.other");
+    const backupPath = `${world.desktopPath}.openscout-previous`;
+    mkdirSync(join(backupPath, "Contents"), { recursive: true });
+    writeFileSync(join(backupPath, "Contents", "Info.plist"), "old");
+    const { context } = captureContext();
+    await expect(runAppInstallCommand(context, [], desktopHarness(world)))
+      .rejects.toThrow(`refusing to replace ${world.desktopPath}: it is bundle id com.example.other, not Scout Desktop`);
+    expect(readFileSync(join(world.desktopPath, "Contents", "Info.plist"), "utf8")).toBe("old id:com.example.other");
+    expect(existsSync(backupPath)).toBe(true);
+    expect(downloaded(world)).toEqual([]);
+  });
+
+  test("refuses to replace a Scout.app whose bundle id cannot be read", async () => {
+    for (const setup of [
+      (world: DesktopWorld) => mkdirSync(join(world.desktopPath, "Contents"), { recursive: true }),
+      (world: DesktopWorld) => installDesktop(world, "old id:unreadable"),
+    ]) {
+      const world = desktopWorld();
+      setup(world);
+      const { context } = captureContext();
+      await expect(runAppInstallCommand(context, [], desktopHarness(world))).rejects.toThrow(
+        `refusing to replace ${world.desktopPath}: its bundle id cannot be read, so it is not known to be Scout Desktop. `
+          + "Move it aside and retry, or rerun with --force to replace it.",
+      );
+      expect(existsSync(world.desktopPath)).toBe(true);
+      expect(downloaded(world)).toEqual([]);
+    }
+  });
+
+  test("--force replaces a bundle whose id cannot be read, but never a foreign one", async () => {
+    const world = desktopWorld();
+    installDesktop(world, "old id:unreadable");
+    const { context, stdout } = captureContext();
+    await runAppInstallCommand(context, ["--force"], desktopHarness(world));
+    expect(parseJsonOutput(stdout)).toMatchObject({ installed: "0.2.70", bundlePath: world.desktopPath });
+    expect(readFileSync(join(world.desktopPath, "Contents", "Info.plist"), "utf8")).toBe("new");
+
+    const foreign = desktopWorld();
+    installDesktop(foreign, "old id:com.example.other");
+    await expect(runAppInstallCommand(captureContext().context, ["--force"], desktopHarness(foreign)))
+      .rejects.toThrow(`refusing to replace ${foreign.desktopPath}: it is bundle id com.example.other, not Scout Desktop`);
+    expect(readFileSync(join(foreign.desktopPath, "Contents", "Info.plist"), "utf8")).toBe("old id:com.example.other");
+  });
+
+  test("the retired Swift app never replaces Scout Desktop", async () => {
+    const world = desktopWorld();
+    installDesktop(world, "old");
+    const { context } = captureContext();
+    const harness = desktopHarness(world);
+    await expect(runAppInstallCommand(context, ["legacy"], { ...harness, appPaths: { legacy: world.desktopPath } }))
+      .rejects.toThrow(`refusing to replace ${world.desktopPath}: it is Scout Desktop, not Scout.app`);
+    expect(readFileSync(join(world.desktopPath, "Contents", "Info.plist"), "utf8")).toBe("old");
+  });
+
+  test("retires Scout Desktop under its earlier filename once Scout.app is installed", async () => {
+    const world = desktopWorld();
+    installDesktop(world, "old", world.legacyDesktopPath);
+    const { context, stdout, stderr } = captureContext();
+    await runAppInstallCommand(context, [], desktopHarness(world));
+    expect(parseJsonOutput(stdout)).toMatchObject({ status: "installed", bundlePath: world.desktopPath });
+    expect(existsSync(world.desktopPath)).toBe(true);
+    expect(existsSync(world.legacyDesktopPath)).toBe(false);
+    expect(stderr).toContain(`Removed the pre-rename bundle at ${world.legacyDesktopPath}.`);
+  });
+
+  test("keeps a foreign bundle named Scout Desktop.app", async () => {
+    const world = desktopWorld();
+    installDesktop(world, "old id:com.example.other", world.legacyDesktopPath);
+    const { context, stderr } = captureContext();
+    await runAppInstallCommand(context, [], desktopHarness(world));
+    expect(existsSync(world.legacyDesktopPath)).toBe(true);
+    expect(stderr.some((line) => line.startsWith(`Kept ${world.legacyDesktopPath}: its bundle id is com.example.other`))).toBe(true);
+  });
+});
+
+describe("Scout Desktop release feed", () => {
+  test("reads desktop-release.json instead of GitHub's latest release", async () => {
+    const world = desktopWorld();
+    const { context, stdout, stderr } = captureContext();
+    await runAppInstallCommand(context, [], desktopHarness(world));
+    expect(parseJsonOutput(stdout)).toMatchObject({ installed: "0.2.70", bundlePath: world.desktopPath });
+    expect(world.fetched[0]).toBe(SCOUT_DESKTOP_RELEASE_FEED_URL);
+    expect(world.fetched).toContain(
+      `https://api.github.com/repos/${OPENSCOUT_RELEASE_OWNER}/${OPENSCOUT_RELEASE_REPOSITORY}/releases/tags/v0.2.70`,
+    );
+    expect(world.fetched.some((url) => url.endsWith("/releases/latest"))).toBe(false);
+    expect(stderr[0]).toContain(SCOUT_DESKTOP_RELEASE_FEED_URL);
+  });
+
+  test("the feed's version decides the target, not GitHub's latest release", async () => {
+    const world = desktopWorld();
+    installDesktop(world, "new");
+    const { context, stdout } = captureContext();
+    const harness = desktopHarness(world, { feed: feedFor("0.2.70") });
+    const newerLatest = { ...world.release, tag_name: "v0.2.71" };
+    await runAppInstallCommand(context, ["--check"], {
+      ...harness,
+      fetch: async (url, init) => String(url).endsWith("/releases/latest")
+        ? new Response(JSON.stringify(newerLatest), { status: 200 })
+        : harness.fetch!(url, init),
+    });
+    expect(parseJsonOutput(stdout)).toMatchObject({ status: "up-to-date", target: "0.2.70" });
+  });
+
+  test("installs from the feed alone when GitHub is unreachable and the feed carries a sha256", async () => {
+    const world = desktopWorld();
+    const hex = createHash("sha256").update(world.body).digest("hex");
+    const { context, stdout } = captureContext();
+    await runAppInstallCommand(context, [], desktopHarness(world, {
+      fetchRelease: "fail",
+      ghRelease: "fail",
+      feed: feedFor("0.2.70", DESKTOP_DMG, { sha256: hex }),
+    }));
+    expect(parseJsonOutput(stdout)).toMatchObject({ status: "installed", installed: "0.2.70", bundlePath: world.desktopPath });
+    expect(world.fetched).toContain(`${FEED_PREFIX}v0.2.70/${DESKTOP_DMG}`);
+  });
+
+  test("rejects a feed-only download whose bytes do not match the feed's sha256", async () => {
+    const world = desktopWorld();
+    const { context } = captureContext();
+    await expect(runAppInstallCommand(context, [], desktopHarness(world, {
+      fetchRelease: "fail",
+      ghRelease: "fail",
+      feed: feedFor("0.2.70", DESKTOP_DMG, { sha256: "0".repeat(64) }),
+    }))).rejects.toThrow(`download digest mismatch for ${DESKTOP_DMG}`);
+    expect(existsSync(world.desktopPath)).toBe(false);
+  });
+
+  test("needs a size or digest: no sha256 in the feed and no GitHub release fails clearly", async () => {
+    const world = desktopWorld();
+    const { context } = captureContext();
+    await expect(runAppInstallCommand(context, [], desktopHarness(world, {
+      fetchRelease: "fail",
+      ghRelease: "fail",
+    }))).rejects.toThrow("the release feed carries no sha256");
+    expect(downloaded(world)).toEqual([]);
+  });
+
+  test("keeps the feed's sha256 when GitHub lists the asset without a digest", async () => {
+    const body = Buffer.from("signed-openscout-dmg");
+    const hex = createHash("sha256").update(body).digest("hex");
+    const undigested = () => [releaseAsset(DESKTOP_DMG, { size: body.length, digest: null })];
+
+    const tampered = desktopWorld({ assets: undigested() });
+    await expect(runAppInstallCommand(captureContext().context, [], desktopHarness(tampered, {
+      feed: feedFor("0.2.70", DESKTOP_DMG, { sha256: "0".repeat(64) }),
+    }))).rejects.toThrow(`download digest mismatch for ${DESKTOP_DMG}`);
+    expect(existsSync(tampered.desktopPath)).toBe(false);
+
+    const world = desktopWorld({ assets: undigested() });
+    const { context, stdout } = captureContext();
+    await runAppInstallCommand(context, [], desktopHarness(world, {
+      feed: feedFor("0.2.70", DESKTOP_DMG, { sha256: hex }),
+    }));
+    expect(parseJsonOutput(stdout)).toMatchObject({ status: "installed", installed: "0.2.70" });
+  });
+
+  test("a feed sha256 that disagrees with GitHub's digest fails the install", async () => {
+    const world = desktopWorld();
+    const { context } = captureContext();
+    await expect(runAppInstallCommand(context, [], desktopHarness(world, {
+      feed: feedFor("0.2.70", DESKTOP_DMG, { sha256: "f".repeat(64) }),
+    }))).rejects.toThrow(`the release feed's sha256 for ${DESKTOP_DMG} does not match`);
+  });
+
+  test("an unreachable feed is a clear error that names it", async () => {
+    const world = desktopWorld();
+    const { context } = captureContext();
+    await expect(runAppInstallCommand(context, [], desktopHarness(world, { feed: "http-503" })))
+      .rejects.toThrow(`could not read the Scout Desktop release feed ${SCOUT_DESKTOP_RELEASE_FEED_URL} (HTTP 503)`);
+    expect(world.fetched.some((url) => url.includes("api.github.com"))).toBe(false);
+  });
+
+  test("a feed naming a download outside the trusted release prefix is refused", async () => {
+    const world = desktopWorld();
+    const { context } = captureContext();
+    await expect(runAppInstallCommand(context, [], desktopHarness(world, {
+      feed: { version: "0.2.70", url: `https://example.test/v0.2.70/${DESKTOP_DMG}` },
+    }))).rejects.toThrow("names no release Scout can install");
+    expect(downloaded(world)).toEqual([]);
+  });
+
+  test("--version bypasses the feed and reads that GitHub release", async () => {
+    const world = desktopWorld();
+    const { context } = captureContext();
+    await runAppInstallCommand(context, ["--version", "0.2.70"], desktopHarness(world));
+    expect(world.fetched).not.toContain(SCOUT_DESKTOP_RELEASE_FEED_URL);
+  });
+
+  test("a sha256 pins the bytes when the asset carries no size", () => {
+    const body = Buffer.from("dmg");
+    expect(() => verifyDownloadedAsset(body, { name: "a.dmg", size: Number.NaN, digest: sha256(body) })).not.toThrow();
+    expect(() => verifyDownloadedAsset(body, { name: "a.dmg", size: Number.NaN, digest: null }))
+      .toThrow("release asset a.dmg is missing an exact byte size");
+  });
 });
 
 describe("scout install alias", () => {
@@ -1474,22 +1826,82 @@ describe("scout app update", () => {
   test("updates only the apps already installed: Scout.app alone stays Scout.app", async () => {
     const world = desktopWorld({ installed: true });
     const { context, stdout } = captureContext();
-    const result = await runAppUpdateCommand(context, [], desktopHarness(world, { attachAppName: OPENSCOUT_APP_NAME }));
+    const result = await runAppUpdateCommand(context, [], desktopHarness(world, {
+      attachAppName: OPENSCOUT_APP_NAME,
+      mountedPlistBody: `new id:${OPENSCOUT_APP_BUNDLE_ID}`,
+    }));
     expect(result.apps.map((entry) => entry.bundlePath)).toEqual([world.appPath]);
     expect(result.apps[0]).toMatchObject({ status: "updated", installed: "0.2.70" });
     expect(downloaded(world)).toEqual(["OpenScout-0.2.70.dmg"]);
     expect(existsSync(world.desktopPath)).toBe(false);
+    // The Swift app's release comes from GitHub, not the Desktop feed.
+    expect(world.fetched).not.toContain(SCOUT_DESKTOP_RELEASE_FEED_URL);
     expect(JSON.parse(stdout[0]!).action).toBe("app-update");
   });
 
-  test("updates Scout Desktop when only it is installed", async () => {
+  test("updates Scout Desktop when only it is installed, from the Desktop feed", async () => {
     const world = desktopWorld();
     installDesktop(world);
     const { context } = captureContext();
     const result = await runAppUpdateCommand(context, [], desktopHarness(world));
     expect(result.apps.map((entry) => [entry.bundlePath, entry.status])).toEqual([[world.desktopPath, "updated"]]);
+    expect(result.target).toBe("0.2.70");
     expect(downloaded(world)).toEqual([DESKTOP_DMG]);
+    expect(world.fetched[0]).toBe(SCOUT_DESKTOP_RELEASE_FEED_URL);
+    expect(world.fetched.some((url) => url.endsWith("/releases/latest"))).toBe(false);
     expect(existsSync(world.appPath)).toBe(false);
+  });
+
+  test("finds Scout Desktop under its earlier filename and moves it to Scout.app", async () => {
+    const world = desktopWorld();
+    installDesktop(world, "old", world.legacyDesktopPath);
+    const { context } = captureContext();
+    const result = await runAppUpdateCommand(context, [], desktopHarness(world));
+    expect(result.apps.map((entry) => [entry.bundlePath, entry.status])).toEqual([[world.desktopPath, "installed"]]);
+    expect(existsSync(world.desktopPath)).toBe(true);
+    expect(existsSync(world.legacyDesktopPath)).toBe(false);
+  });
+
+  test("Scout Desktop under its earlier name and the Swift app at Scout.app: Desktop replaces it once", async () => {
+    const world = desktopWorld();
+    installDesktop(world, `old id:${OPENSCOUT_APP_BUNDLE_ID}`);
+    installDesktop(world, "old", world.legacyDesktopPath);
+    const harness = desktopHarness(world);
+    const shared = { ...harness, appPaths: { desktop: world.desktopPath, legacy: world.desktopPath } };
+    expect(findInstalledApps(shared).map((entry) => [entry.app, entry.bundlePath])).toEqual([
+      ["desktop", world.legacyDesktopPath],
+      ["legacy", world.desktopPath],
+    ]);
+
+    const checked = captureContext();
+    const check = await runAppUpdateCommand(checked.context, ["--check"], shared);
+    expect(check.apps.map((entry) => [entry.bundlePath, entry.status])).toEqual([
+      [world.legacyDesktopPath, "update-available"],
+    ]);
+
+    const { context, stderr } = captureContext();
+    const result = await runAppUpdateCommand(context, [], shared);
+    expect(result.apps.map((entry) => [entry.bundlePath, entry.status])).toEqual([[world.desktopPath, "updated"]]);
+    expect(stderr).toContain(
+      `Scout Desktop replaces the retired Scout.app at ${world.desktopPath}; it is not updated separately.`,
+    );
+    expect(readFileSync(join(world.desktopPath, "Contents", "Info.plist"), "utf8")).toBe("new");
+    expect(existsSync(world.legacyDesktopPath)).toBe(false);
+    expect(downloaded(world)).toEqual([DESKTOP_DMG]);
+  });
+
+  test("tells Scout Desktop and the retired Swift app apart by bundle id at the same path", async () => {
+    const world = desktopWorld();
+    installDesktop(world, `old id:${OPENSCOUT_APP_BUNDLE_ID}`);
+    const harness = desktopHarness(world);
+    const shared = { ...harness, appPaths: { desktop: world.desktopPath, legacy: world.desktopPath } };
+    expect(findInstalledApps(shared).map((entry) => [entry.app, entry.bundlePath])).toEqual([["legacy", world.desktopPath]]);
+
+    installDesktop(world, "old");
+    expect(findInstalledApps(shared).map((entry) => [entry.app, entry.bundlePath])).toEqual([["desktop", world.desktopPath]]);
+
+    installDesktop(world, "old id:com.example.other");
+    expect(findInstalledApps(shared)).toEqual([]);
   });
 
   test("with no app installed it fetches and installs nothing", async () => {
@@ -1499,6 +1911,7 @@ describe("scout app update", () => {
     expect(result.apps).toEqual([]);
     expect(result.message).toContain("Run `scout desktop install` to install Scout Desktop.");
     expect(world.calls).toEqual([]);
+    expect(world.fetched).toEqual([]);
     expect(JSON.parse(stdout[0]!)).toMatchObject({ action: "app-update", apps: [] });
   });
 

@@ -1,7 +1,5 @@
 /** Read-only projection of supplied observations. No I/O or service control. */
 import type { BrokerStartupTrafficGateSnapshot } from "./broker-startup-traffic-gate.js";
-import type { FileBackedBrokerJournal, BrokerJournalWriteStatus } from "./broker-journal.js";
-import type { SQLiteProjectionStatusSnapshot } from "./sqlite-projection.js";
 import type { BrokerStorageMaintenance } from "./broker-storage-maintenance.js";
 import type { BrokerStorageMonitor } from "./broker-storage-pressure.js";
 
@@ -16,10 +14,31 @@ export type CoreReportHealthPayload = {
   ok: boolean;
   nodeId?: string | null;
   startup?: BrokerStartupTrafficGateSnapshot & {
-    journal?: ReturnType<FileBackedBrokerJournal["startupStatus"]>;
+    journal?: {
+      state?: string;
+      phase?: string;
+      error?: string | null;
+      [key: string]: unknown;
+    };
   };
-  projection?: SQLiteProjectionStatusSnapshot;
-  storage?: { journal: BrokerJournalWriteStatus };
+  projection?: {
+    disabled?: boolean;
+    healthy?: boolean;
+    lagBytes?: number;
+    lastError?: string | null;
+    quarantine?: { openCount?: number; deferredCount?: number; [key: string]: unknown };
+    skips?: { total?: number; [key: string]: unknown };
+    [key: string]: unknown;
+  };
+  storage?: {
+    journal?: {
+      degraded?: boolean;
+      error?: string | null;
+      consecutiveFailures?: number;
+      [key: string]: unknown;
+    };
+    [key: string]: unknown;
+  };
   memory?: {
     storage?: ReturnType<BrokerStorageMonitor["status"]>;
     storageMaintenance?: ReturnType<BrokerStorageMaintenance["status"]>;

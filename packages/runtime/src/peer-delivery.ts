@@ -27,7 +27,13 @@ import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { MAX_SSE_FRAME_BYTES } from "./broker-control-stream-service.js";
 
-import type { FileBackedBrokerJournal } from "./broker-journal.js";
+export interface PeerDeliveryJournalStore {
+  getDelivery(deliveryId: string): DeliveryIntent | undefined;
+  findDelivery(predicate: (delivery: DeliveryIntent) => boolean): DeliveryIntent | undefined;
+  listDeliveryAttempts(deliveryId: string): DeliveryAttempt[];
+  listPendingPeerMirrorDeliveries(options?: { limit?: number }): DeliveryIntent[];
+  listPendingPeerForwardDeliveries(options?: { limit?: number }): DeliveryIntent[];
+}
 import {
   buildMeshInvocationBundle,
   buildMeshInvocationBundleAsync,
@@ -71,7 +77,7 @@ export const DEFAULT_PEER_DELIVERY_CONFIG: PeerDeliveryConfig = {
 /* ── Dependencies (injected so the worker is testable) ── */
 
 export interface PeerDeliveryDeps {
-  journal: Pick<FileBackedBrokerJournal, "getDelivery" | "findDelivery" | "listDeliveryAttempts" | "listPendingPeerMirrorDeliveries" | "listPendingPeerForwardDeliveries">;
+  journal: PeerDeliveryJournalStore;
   /** Returns the current registry snapshot (for bundle building). */
   snapshot: () => Readonly<RuntimeRegistrySnapshot>;
   /** Returns the local node definition (origin of the envelope). */

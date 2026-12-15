@@ -59,6 +59,7 @@ export const RADAR_MAX_AGE_SECONDS_CAP = 365 * 86_400;
 
 export type SessionBriefReadDeps = ObservedSessionReadDeps & {
   now?: () => number;
+  onActivity?: (harness: string, sessionId: string, state: string) => void;
   readWorkspaceFootprint?: (cwd: string | null) => Promise<ObservedSessionWorkspaceFootprint>;
 };
 
@@ -1584,6 +1585,7 @@ export function createSessionBriefRead(deps: SessionBriefReadDeps) {
         fallbackCwd: row.cwd,
         nowMs,
       });
+      deps.onActivity?.(row.identity.harness, row.identity.nativeSessionId, projected.activity.state);
       const workspace = await readWorkspace(projected.cwd);
 
       const body: ObservedSessionBrief = {
@@ -1876,6 +1878,7 @@ export function createSessionRadarRead(deps: SessionBriefReadDeps) {
               });
               cwd = projected.cwd;
               activity = projected.activity;
+              deps.onActivity?.(row.identity.harness, row.identity.nativeSessionId, activity.state);
               goal = projected.goal;
               latestIntent = projected.latestIntent;
               blockers = projected.blockers;

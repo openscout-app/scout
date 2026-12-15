@@ -21,6 +21,10 @@ import {
 } from "@openscout/runtime";
 import { httpMeshUrlsForNode, orderMeshDialUrls } from "@openscout/runtime/mesh";
 import type { PinnedHttpsClient } from "@openscout/runtime/mesh/pinned-https-client";
+import {
+  createCliSpineClient,
+  loadSpineScopedContext,
+} from "../broker/spine-client.ts";
 
 /**
  * Mesh trust cone CLI service (docs/proposals/mesh-trust-cone.md §7): thin
@@ -132,17 +136,18 @@ export async function resolveMeshEnrollPeerUrls(
   const wanted = normalizeNodeLookupName(trimmed);
   let nodes: NodeDefinition[] = [];
   try {
-    const rawNodes = await requestJson(fetchImpl, brokerUrlFor(brokerUrl, "/v1/mesh/nodes")) as Record<string, NodeDefinition> | null;
-    nodes = Object.values(rawNodes ?? {}).filter((node) => !localNodeId || node.id !== localNodeId);
+    const client = createCliSpineClient(brokerUrl, {
+      fetch: (input, init) => fetchImpl(input, init),
+      socketPath: fetchImpl === fetch ? undefined : null,
+    });
+    const spineContext = await loadSpineScopedContext(client, "identity", {
+      baseUrl: brokerUrl,
+    });
+    nodes = Object.values(spineContext.snapshot.nodes).filter(
+      (node) => !localNodeId || node.id !== localNodeId,
+    );
   } catch {
-    try {
-      const snapshot = await requestJson(fetchImpl, brokerUrlFor(brokerUrl, "/v1/snapshot?scope=identity")) as {
-        nodes?: Record<string, NodeDefinition>;
-      };
-      nodes = Object.values(snapshot?.nodes ?? {}).filter((node) => !localNodeId || node.id !== localNodeId);
-    } catch {
-      // Node lookup is best-effort; callers without a mesh nodes route still dial directly.
-    }
+    // Node lookup is best-effort; callers without a reachable Spine daemon still dial directly.
   }
 
   const exactMatches = nodes.filter((node) => {

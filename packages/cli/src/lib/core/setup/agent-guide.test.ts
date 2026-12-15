@@ -2,7 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { applyScoutBlock, claudeAllowList, removeScoutBlock, runAgentGuide, scoutBlock } from "./agent-guide.ts";
+import { applyScoutBlock, claudeAllowList, removeScoutBlock, runAgentGuide, runCodexAgentGuide, scoutBlock } from "./agent-guide.ts";
 
 const dirs: string[] = [];
 afterEach(() => { for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true }); });
@@ -72,18 +72,56 @@ describe("AGENTS.md block", () => {
     expect(runAgentGuide({ directory: dir }).change).toBe("added");
     const written = readFileSync(join(dir, "AGENTS.md"), "utf8");
     expect(written).toContain("scout ask --on <host>");
+    expect(written).toContain("scout wait <id> --timeout 1800");
+    expect(written).toContain("scout search");
     expect(written).toContain("scout radar --all-hosts");
-    expect(written).toContain("sessions_radar");
+    expect(written).toContain("session_radar");
     expect(written).toContain("scout show <path...>");
     expect(written).toContain("/show/agent.md");
+    expect(written).toContain("scout/SKILL.md");
+    expect(written).toContain("scout-computer/SKILL.md");
     expect(runAgentGuide({ directory: dir, remove: true }).change).toBe("removed");
     expect(readFileSync(join(dir, "AGENTS.md"), "utf8")).toBe("# Rules\n");
     expect(() => runAgentGuide({ directory: dir, homeDirectory: dir })).toThrow("home-level");
   });
 
+  test("runCodexAgentGuide idempotently manages ~/.codex/AGENTS.md with dry-run, remove, and symlink safety", () => {
+    const home = mkdtempSync(join(tmpdir(), "scout-codex-agents-md-"));
+    dirs.push(home);
+    const codexAgentsPath = join(home, ".codex", "AGENTS.md");
+
+    const preview = runCodexAgentGuide({ homeDirectory: home, dryRun: true });
+    expect(preview.change).toBe("added");
+    expect(preview.path).toBe(codexAgentsPath);
+    expect(existsSync(codexAgentsPath)).toBe(false);
+
+    const added = runCodexAgentGuide({ homeDirectory: home });
+    expect(added.change).toBe("added");
+    const content = readFileSync(codexAgentsPath, "utf8");
+    expect(content).toContain("scout/SKILL.md");
+    expect(content).toContain("scout-computer/SKILL.md");
+    expect(content).toContain("scout wait <id> --timeout 1800");
+
+    // Idempotent second run
+    expect(runCodexAgentGuide({ homeDirectory: home }).change).toBe("unchanged");
+
+    // Clean removal leaves existing user content untouched
+    writeFileSync(codexAgentsPath, `# Codex user notes\n\n${scoutBlock()}\n`);
+    expect(runCodexAgentGuide({ homeDirectory: home, remove: true }).change).toBe("removed");
+    expect(readFileSync(codexAgentsPath, "utf8")).toBe("# Codex user notes\n");
+
+    // Symlink safety
+    const outside = join(home, "outside.md");
+    writeFileSync(outside, "untouched\n");
+    rmSync(codexAgentsPath, { force: true });
+    symlinkSync(outside, codexAgentsPath);
+    expect(() => runCodexAgentGuide({ homeDirectory: home })).toThrow("symlink");
+    expect(readFileSync(outside, "utf8")).toBe("untouched\n");
+  });
+
   test("the allow list is read-only tools only", () => {
     const allow = claudeAllowList();
-    expect(allow).toContain("mcp__scout__hosts_list");
-    expect(allow.some((entry) => /__(ask|messages_send|agents_start)$/.test(entry))).toBe(false);
+    expect(allow).toContain("mcp__scout__host_list");
+    expect(allow.some((entry) => /__(ask|messages_send|agent_start)$/.test(entry))).toBe(false);
   });
 });

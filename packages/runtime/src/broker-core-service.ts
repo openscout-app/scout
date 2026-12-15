@@ -10,7 +10,7 @@ import type {
   AgentBrokerFeedSeverity,
   AgentDefinition,
   CollaborationRecord,
-  ConversationProjectionSnapshot,
+  ConversationDefinition,
   ControlCommand,
   DeliveryAttempt,
   DeliveryIntent,
@@ -33,8 +33,10 @@ import type {
   ThreadWatchRenewResponse,
 } from "@openscout/protocol";
 
-import type {
-  ActiveScoutBrokerService,
+import {
+  assertValidCollaborationEventCursor,
+  assertValidCollaborationRecordCursor,
+  type ActiveScoutBrokerService,
   ScoutBrokerActivityQuery,
   ScoutBrokerBuildIdentity,
   ScoutBrokerCapabilitiesQuery,
@@ -75,7 +77,13 @@ type BrokerCoreProjection = {
     actorId?: string;
     conversationId?: string;
   }) => Promise<ActivityItem[]>;
-  conversationSnapshot?: (limit?: number) => Promise<ConversationProjectionSnapshot | null>;
+};
+
+export type BrokerCoreDurableCounts = {
+  conversations: number;
+  messages: number;
+  flights: number;
+  collaborationRecords: number;
 };
 
 type BrokerCoreJournal = {
@@ -84,7 +92,10 @@ type BrokerCoreJournal = {
     includeThreads?: boolean;
     orderByCreatedAt?: boolean;
     afterCreatedAt?: number;
+    orderByUpdatedAt?: boolean;
+    afterUpdatedAt?: number;
     afterId?: string;
+    updatedAfter?: number;
     limit?: number;
     kind?: CollaborationRecord["kind"];
     state?: string;
@@ -94,6 +105,11 @@ type BrokerCoreJournal = {
   listCollaborationEvents: (options?: {
     limit?: number;
     recordId?: string;
+    orderByCreatedAt?: boolean;
+    afterCreatedAt?: number;
+    afterId?: string;
+    beforeCreatedAt?: number;
+    beforeId?: string;
   }) => unknown;
   listDeliveries: (options?: {
     transport?: DeliveryIntent["transport"];
@@ -105,6 +121,7 @@ type BrokerCoreJournal = {
     limit?: number;
     askedLabel?: string;
   }) => ScoutDispatchRecord[];
+  readDurableCounts?: () => BrokerCoreDurableCounts;
 };
 
 type BrokerCoreThreadEvents = {
@@ -139,9 +156,18 @@ export type BrokerCoreServiceDeps = {
   readStartupStatus?: () => ScoutBrokerStartupStatus;
   readStorageStatus?: () => ScoutBrokerStorageStatus;
   readMemoryStatus?: () => unknown;
+  readDurableCounts?: () => BrokerCoreDurableCounts;
   budget?: ActiveScoutBrokerService["budget"];
   readHome?: () => Promise<unknown>;
   readMeshNodeState?: (query?: import("./mesh-node-state.js").MeshNodeStateQuery) => Promise<unknown> | unknown;
+  /**
+   * One conversation by id from the runtime registry or the durable store.
+   * The registry is rebuilt from the journal and misses older conversations.
+   * Without it, lookups read the registry only.
+   */
+  readConversation?: (id: string) => Promise<ConversationDefinition | undefined>;
+  readMessage?: (id: string) => Promise<MessageRecord | undefined> | MessageRecord | undefined;
+  readMessages?: (query?: ScoutBrokerMessageQuery) => Promise<MessageRecord[]> | MessageRecord[];
   readCapabilities?: (
     query?: ScoutBrokerCapabilitiesQuery,
   ) => Promise<ScoutCapabilityMatrixSnapshot>;
@@ -200,16 +226,16 @@ function listBrokerCollaborationRecords(
   journal: BrokerCoreJournal,
   input: ScoutBrokerCollaborationRecordQuery,
 ) {
-  if ((input.afterCreatedAt != null || input.afterId != null)
-    && (!Number.isSafeInteger(input.afterCreatedAt) || !input.orderByCreatedAt || !input.afterId?.trim())) {
-    throw new Error("A creation-order cursor requires a valid timestamp and record ID.");
-  }
+  assertValidCollaborationRecordCursor(input);
   return journal.listCollaborationRecords({
     conversationId: input.conversationId,
     includeThreads: input.includeThreads,
     orderByCreatedAt: input.orderByCreatedAt,
     afterCreatedAt: input.afterCreatedAt,
+    orderByUpdatedAt: input.orderByUpdatedAt,
+    afterUpdatedAt: input.afterUpdatedAt,
     afterId: input.afterId,
+    updatedAfter: input.updatedAfter,
     limit: normalizeLimit(input.limit),
     kind: input.kind as CollaborationRecord["kind"] | undefined,
     state: input.state,
@@ -222,9 +248,15 @@ function listBrokerCollaborationEvents(
   journal: BrokerCoreJournal,
   input: ScoutBrokerCollaborationEventQuery,
 ) {
+  assertValidCollaborationEventCursor(input);
   return journal.listCollaborationEvents({
     limit: normalizeLimit(input.limit),
     recordId: input.recordId,
+    orderByCreatedAt: input.orderByCreatedAt,
+    afterCreatedAt: input.afterCreatedAt,
+    afterId: input.afterId,
+    beforeCreatedAt: input.beforeCreatedAt,
+    beforeId: input.beforeId,
   });
 }
 
@@ -567,11 +599,14 @@ async function deliveryMatchesAgent(
   delivery: DeliveryIntent,
   snapshot: RuntimeRegistrySnapshot,
   agentId: string,
+  readMessage?: BrokerCoreServiceDeps["readMessage"],
 ): Promise<boolean> {
   if (delivery.targetId === agentId) {
     return true;
   }
-  const message = delivery.messageId ? await readMessageRecord(snapshot.messages, delivery.messageId) : undefined;
+  const message = delivery.messageId
+    ? ((await readMessage?.(delivery.messageId)) ?? await readMessageRecord(snapshot.messages, delivery.messageId))
+    : undefined;
   if (message && messageMentionsAgent(message, agentId)) {
     return true;
   }
@@ -585,9 +620,12 @@ async function deliveryAt(
   delivery: DeliveryIntent,
   snapshot: RuntimeRegistrySnapshot,
   attempts: DeliveryAttempt[],
+  readMessage?: BrokerCoreServiceDeps["readMessage"],
 ): Promise<number> {
   const latestAttempt = attempts.at(-1)?.createdAt;
-  const messageAt = delivery.messageId ? (await readMessageRecord(snapshot.messages, delivery.messageId))?.createdAt : undefined;
+  const messageAt = delivery.messageId
+    ? ((await readMessage?.(delivery.messageId)) ?? await readMessageRecord(snapshot.messages, delivery.messageId))?.createdAt
+    : undefined;
   const invocationAt = delivery.invocationId ? snapshot.invocations[delivery.invocationId]?.createdAt : undefined;
   return latestAttempt ?? messageAt ?? invocationAt ?? metadataNumber(delivery.metadata, "createdAt") ?? 0;
 }
@@ -596,6 +634,7 @@ async function deliveryToFeedItem(
   delivery: DeliveryIntent,
   snapshot: RuntimeRegistrySnapshot,
   attempts: DeliveryAttempt[],
+  readMessage?: BrokerCoreServiceDeps["readMessage"],
 ): Promise<AgentBrokerFeedItem> {
   const invocation = delivery.invocationId
     ? snapshot.invocations[delivery.invocationId]
@@ -604,7 +643,7 @@ async function deliveryToFeedItem(
     id: `delivery:${delivery.id}`,
     kind: "delivery",
     severity: deliverySeverity(delivery.status),
-    at: await deliveryAt(delivery, snapshot, attempts),
+    at: await deliveryAt(delivery, snapshot, attempts, readMessage),
     title: `Delivery ${delivery.status}`,
     summary: compactText(
       metadataString(delivery.metadata, "failureReason")
@@ -758,7 +797,7 @@ async function readAgentBrokerFeed(
     .map(endpointStatus);
   const deliveries: DeliveryIntent[] = [];
   for (const delivery of deps.journal.listDeliveries({ limit: sourceLimit })) {
-    if (await deliveryMatchesAgent(delivery, snapshot, agentId)) deliveries.push(delivery);
+    if (await deliveryMatchesAgent(delivery, snapshot, agentId, deps.readMessage)) deliveries.push(delivery);
   }
   const visibleDeliveries = deliveries
     .filter((delivery) => visibleDeliveryStatus(delivery.status, includeAcknowledged));
@@ -775,12 +814,20 @@ async function readAgentBrokerFeed(
     items.push(invocationToFeedItem(invocation));
   }
 
-  for (const message of await listBrokerMessagesAsync(deps.runtime, {
-    participantId: agentId,
-    inboxOnly: false,
-    since,
-    limit: sourceLimit,
-  })) {
+  const feedMessages = deps.readMessages
+    ? await deps.readMessages({
+        participantId: agentId,
+        inboxOnly: false,
+        since,
+        limit: sourceLimit,
+      })
+    : await listBrokerMessagesAsync(deps.runtime, {
+        participantId: agentId,
+        inboxOnly: false,
+        since,
+        limit: sourceLimit,
+      });
+  for (const message of feedMessages) {
     items.push(messageToFeedItem(message, agentId));
   }
 
@@ -790,7 +837,7 @@ async function readAgentBrokerFeed(
 
   for (const delivery of visibleDeliveries) {
     const attempts = deps.journal.listDeliveryAttempts(delivery.id);
-    items.push(await deliveryToFeedItem(delivery, snapshot, attempts));
+    items.push(await deliveryToFeedItem(delivery, snapshot, attempts, deps.readMessage));
     for (const attempt of attempts) {
       if (attempt.status === "failed" || includeAcknowledged) {
         items.push(deliveryAttemptToFeedItem(delivery, attempt));
@@ -861,7 +908,6 @@ export function createBrokerCoreService(
   const postConversationMessage = deps.postConversationMessage;
   const readCapabilities = deps.readCapabilities;
   const readRuntimeCatalog = deps.readRuntimeCatalog;
-  const readConversationProjection = deps.projection.conversationSnapshot;
   const withSnapshot:NonNullable<ActiveScoutBrokerService['withSnapshot']>=async(query,consume,options)=>{
     if(query.scope==='agents')return consume(createRuntimeRegistrySnapshot({agents:currentLocalAgentRecords(deps.runtime.peek().agents,deps.nodeId)}));
     if(query.scope==='identity')return consume(queryRuntimeIdentitySnapshot(deps.runtime.peek()));
@@ -873,7 +919,31 @@ export function createBrokerCoreService(
       // Synchronous summary only: no detached copy of every historical map.
       const snapshot = deps.runtime.peek();
       const agentCounts = summarizeBrokerAgentCounts(snapshot, deps.nodeId);
+      const durableCounts = deps.readDurableCounts?.() ?? deps.journal.readDurableCounts?.();
       const startup = deps.readStartupStatus?.();
+      const storage = deps.readStorageStatus?.();
+      const spineMigration = (
+        storage?.spine as {
+          migration?: {
+            status?: "ok" | "skipped" | "failed";
+            error?: string | null;
+            attempted?: boolean;
+            migrated?: boolean;
+            renamedTo?: string | null;
+          };
+        } | undefined
+      )?.migration;
+      const legacyMigration = storage?.legacyMigration ?? (
+        spineMigration && typeof spineMigration.status === "string"
+          ? {
+              status: spineMigration.status,
+              error: spineMigration.error ?? null,
+              attempted: Boolean(spineMigration.attempted),
+              migrated: Boolean(spineMigration.migrated),
+              renamedTo: spineMigration.renamedTo ?? null,
+            }
+          : undefined
+      );
       return {
         ok: true,
         nodeId: deps.nodeId,
@@ -886,7 +956,8 @@ export function createBrokerCoreService(
         ...(startup
           ? { startup }
           : {}),
-        ...(deps.readStorageStatus ? { storage: deps.readStorageStatus() } : {}),
+        ...(storage ? { storage } : {}),
+        ...(legacyMigration?.status === "failed" ? { legacyMigration } : {}),
         ...(deps.readMemoryStatus ? { memory: deps.readMemoryStatus() } : {}),
         counts: {
           nodes: Object.keys(snapshot.nodes).length,
@@ -903,11 +974,24 @@ export function createBrokerCoreService(
           retiredAgentRegistrations: agentCounts.retiredAgentRegistrations,
           oneTimeAgentCards: agentCounts.oneTimeAgentCards,
           persistentAgentCards: agentCounts.persistentAgentCards,
-          conversations: Object.keys(snapshot.conversations).length,
-          messages: startup?.historyReady === false ? null : messageRecordCount(snapshot.messages),
-          flights: Object.keys(snapshot.flights).length,
-          collaborationRecords: Object.keys(snapshot.collaborationRecords)
-            .length,
+          conversations: Math.max(
+            Object.keys(snapshot.conversations).length,
+            durableCounts?.conversations ?? 0,
+          ),
+          messages: startup?.historyReady === false
+            ? null
+            : Math.max(
+                messageRecordCount(snapshot.messages),
+                durableCounts?.messages ?? 0,
+              ),
+          flights: Math.max(
+            Object.keys(snapshot.flights).length,
+            durableCounts?.flights ?? 0,
+          ),
+          collaborationRecords: Math.max(
+            Object.keys(snapshot.collaborationRecords).length,
+            durableCounts?.collaborationRecords ?? 0,
+          ),
         },
       };
     },
@@ -930,15 +1014,10 @@ export function createBrokerCoreService(
       };
     },
     readConversationById: async (id) => {
+      if (deps.readConversation) return (await deps.readConversation(id)) ?? null;
       const conversations = deps.runtime.peek().conversations;
       return Object.hasOwn(conversations, id) ? conversations[id]! : null;
     },
-    ...(readConversationProjection
-      ? {
-          readConversationProjection: async (query) =>
-            await readConversationProjection.call(deps.projection, query.limit),
-        }
-      : {}),
     ...(readRuntimeCatalog
       ? { readRuntimeCatalog: async (query) => await readRuntimeCatalog(query) }
       : {}),
@@ -958,7 +1037,10 @@ export function createBrokerCoreService(
                 ),
         }
       : {}),
-    readMessages: async (query) => listBrokerMessagesAsync(deps.runtime, query),
+    readMessages: async (query) =>
+      deps.readMessages
+        ? await deps.readMessages(query)
+        : listBrokerMessagesAsync(deps.runtime, query),
     readActivity: async (query) =>
       await listBrokerActivity(
         deps.projection,

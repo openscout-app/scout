@@ -109,6 +109,12 @@ function firstSighting(key: string): boolean {
   return true;
 }
 
+const observers = new Set<(event: LifecycleEvent) => void>();
+export function observeLifecycle(observer: (event: LifecycleEvent) => void) {
+  observers.add(observer);
+  return () => observers.delete(observer);
+}
+
 /** All normalized and raw events enter through this dispatcher. */
 export async function onLifecycle(input: LifecycleEvent | RawLifecycleInput): Promise<void> {
   try {
@@ -135,6 +141,9 @@ export async function onLifecycle(input: LifecycleEvent | RawLifecycleInput): Pr
     // A Scout-launched session's turn is reported once, by the broker's flight.
     try { if (isScoutOwnedTurn(event, event.at)) return; } catch (error) { try { console.error("[lifecycle] dedup failure", error); } catch { /* ignore */ } }
     const entry = retain(event);
+    for (const observer of observers) {
+      try { observer(entry); } catch (error) { report(entry, "observer", error); }
+    }
     try { await moments[event.point](entry); } catch (error) { report(entry, "moment", error); }
   } catch (error) {
     try { console.error("[lifecycle] dispatcher failure", error); } catch { /* never throw into broker */ }

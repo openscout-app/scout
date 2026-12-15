@@ -12,8 +12,6 @@ import {
   enrollViaSsh,
   formatSas,
   grantFromVerifiedCard,
-  httpMeshUrlsForNode,
-  orderMeshDialUrls,
   nodeCardPostQuantumRefusal,
   verifySignedNodeCard,
   type EnrollmentSessionSummary,
@@ -21,7 +19,11 @@ import {
   type SshExec,
   type SshEnrollResult,
   type TrustedPeerGrant,
-} from "@openscout/runtime/mesh";
+} from "@openscout/runtime/mesh/client-wire";
+import {
+  httpMeshUrlsForNode,
+  orderMeshDialUrls,
+} from "@openscout/runtime/mesh-dial-order";
 import type { PinnedHttpsClient } from "@openscout/runtime/mesh/pinned-https-client";
 
 /**
@@ -129,17 +131,30 @@ export async function resolveMeshEnrollPeerUrls(
   const wanted = normalizeNodeLookupName(trimmed);
   let nodes: NodeDefinition[] = [];
   try {
-    const rawNodes = await requestJson(fetchImpl, brokerUrlFor(brokerUrl, "/v1/mesh/nodes")) as Record<string, NodeDefinition> | null;
-    nodes = Object.values(rawNodes ?? {}).filter((node) => !localNodeId || node.id !== localNodeId);
-  } catch {
-    try {
-      const snapshot = await requestJson(fetchImpl, brokerUrlFor(brokerUrl, "/v1/snapshot?scope=identity")) as {
-        nodes?: Record<string, NodeDefinition>;
-      };
-      nodes = Object.values(snapshot?.nodes ?? {}).filter((node) => !localNodeId || node.id !== localNodeId);
-    } catch {
-      // Node lookup is best-effort; callers without a mesh nodes route still dial directly.
+    const listed: NodeDefinition[] = [];
+    let before: string | undefined;
+    const seenCursors = new Set<string>();
+    for (let pageIndex = 0; pageIndex < 200; pageIndex += 1) {
+      const path = before
+        ? `/v1/nodes?limit=250&before=${encodeURIComponent(before)}`
+        : "/v1/nodes?limit=250";
+      const page = await requestJson(fetchImpl, brokerUrlFor(brokerUrl, path)) as {
+        items?: NodeDefinition[];
+        hasMore?: boolean;
+        nextBefore?: string;
+      } | null;
+      if (Array.isArray(page?.items)) {
+        listed.push(...page.items);
+      }
+      if (!page?.hasMore) break;
+      const nextCursor = typeof page.nextBefore === "string" ? page.nextBefore.trim() : "";
+      if (!nextCursor || nextCursor === before || seenCursors.has(nextCursor)) break;
+      seenCursors.add(nextCursor);
+      before = nextCursor;
     }
+    nodes = listed.filter((node) => !localNodeId || node.id !== localNodeId);
+  } catch {
+    // Node lookup is best-effort; callers without a reachable Spine daemon still dial directly.
   }
 
   const exactMatches = nodes.filter((node) => {

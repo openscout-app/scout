@@ -20,6 +20,7 @@ import type {
   TailEvent,
   TailEventKind,
   TranscriptSource,
+  ParsedTailEvents,
 } from "./types.js";
 import { oneLine } from "./tool-format.js";
 
@@ -516,7 +517,13 @@ function grokKind(type: string): TailEventKind {
   if (type === "tool_started") return "tool";
   if (type === "tool_completed") return "tool-result";
   if (type === "permission_requested" || type === "permission_resolved") return "system";
-  if (type === "turn_started" || type === "loop_started" || type === "phase_changed" || type === "first_token") {
+  if (
+    type === "turn_started"
+    || type === "turn_ended"
+    || type === "loop_started"
+    || type === "phase_changed"
+    || type === "first_token"
+  ) {
     return "system";
   }
   return "other";
@@ -568,6 +575,12 @@ function summarizeGrok(type: string, payload: Record<string, unknown>): string {
     return clip(`phase · ${String(payload.phase ?? "unknown")}`);
   }
   if (type === "first_token") return "first token";
+  if (type === "turn_ended") {
+    // `outcome` is completed, cancelled, or error.
+    if (payload.outcome === "cancelled") return "turn cancelled";
+    if (payload.outcome === "error") return "turn failed";
+    return "turn complete";
+  }
   if (type === "tool_started") {
     return summarizeGrokToolLine(String(payload.tool_name ?? "tool"), payload, "started");
   }
@@ -638,7 +651,12 @@ function grokTurnMessage(
   return null;
 }
 
-function parseGrokLine(line: string, ctx: TailContext): TailEvent | null {
+/**
+ * `turn_ended` is the only end-of-turn marker in `events.jsonl`. It yields the
+ * turn-complete lifecycle event, after the turn's reply when `updates.jsonl`
+ * has one, so a reader never has to infer the end from transcript age.
+ */
+function parseGrokLine(line: string, ctx: TailContext): ParsedTailEvents {
   const record = parseJsonRecord(line.trim());
   if (!record) return null;
 
@@ -655,8 +673,22 @@ function parseGrokLine(line: string, ctx: TailContext): TailEvent | null {
     grokCurrentTurns.set(sessionDir, record.turn_number);
   }
   const message = grokTurnMessage(type, record, grokCurrentTurns.get(sessionDir), matcher);
+  const lifecycle: TailEvent = {
+    id: `${SOURCE_NAME}:${sessionId}:${ctx.lineOffset}${message && type === "turn_ended" ? ":turn-end" : ""}`,
+    ts: eventTs,
+    source: SOURCE_NAME,
+    sessionId,
+    pid: ctx.process.pid,
+    parentPid: ctx.process.ppid || null,
+    project: cwd ? basename(cwd) : ctx.transcript.project,
+    cwd,
+    harness: ctx.process.harness,
+    kind: grokKind(type),
+    summary: summarizeGrok(type, enriched),
+    raw: enriched,
+  };
   if (message) {
-    return {
+    const reply: TailEvent = {
       id: `${SOURCE_NAME}:${sessionId}:${ctx.lineOffset}`,
       ts: eventTs,
       source: SOURCE_NAME,
@@ -670,25 +702,13 @@ function parseGrokLine(line: string, ctx: TailContext): TailEvent | null {
       summary: clip(message.text),
       raw: { ...enriched, text: message.text },
     };
+    return type === "turn_ended" ? [reply, lifecycle] : reply;
   }
 
-  return {
-    id: `${SOURCE_NAME}:${sessionId}:${ctx.lineOffset}`,
-    ts: eventTs,
-    source: SOURCE_NAME,
-    sessionId,
-    pid: ctx.process.pid,
-    parentPid: ctx.process.ppid || null,
-    project: cwd ? basename(cwd) : ctx.transcript.project,
-    cwd,
-    harness: ctx.process.harness,
-    kind: grokKind(type),
-    summary: summarizeGrok(type, enriched),
-    raw: enriched,
-  };
+  return lifecycle;
 }
 
-export const GrokSource: TranscriptSource = {
+export const GrokSource: TranscriptSource<ParsedTailEvents> = {
   name: SOURCE_NAME,
   discoverProcesses(): Promise<DiscoveredProcess[]> {
     return discoverGrokProcesses();
@@ -696,7 +716,7 @@ export const GrokSource: TranscriptSource = {
   discoverTranscripts(_processes: DiscoveredProcess[], scope: TailDiscoveryScope = "shallow"): DiscoveredTranscript[] {
     return discoverGrokTranscripts(scope);
   },
-  parseLine(line: string, ctx: TailContext): TailEvent | null {
+  parseLine(line: string, ctx: TailContext): ParsedTailEvents {
     if (ctx.lineOffset === 0) {
       resetGrokToolCallMatcher(ctx.transcriptPath);
     }

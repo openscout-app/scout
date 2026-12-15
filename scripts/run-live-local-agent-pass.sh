@@ -219,15 +219,15 @@ extract_started_agent_id() {
 wait_for_agent_route() {
   local agent_id="$1"
   for _ in $(seq 1 60); do
-    if "$CURL_BIN" -fsS "$BROKER_URL/v1/snapshot" | "$BUN_BIN" -e '
+    if "$CURL_BIN" -fsS "$BROKER_URL/v1/endpoint?limit=500" | "$BUN_BIN" -e '
       const agentId = process.argv[1];
       const input = await Bun.stdin.text();
-      const snapshot = JSON.parse(input);
-      const endpoints = Object.values(snapshot.endpoints ?? {});
+      const page = JSON.parse(input);
+      const endpoints = Array.isArray(page.items) ? page.items : [];
       const isRoutable = endpoints.some((endpoint) => {
         return endpoint
           && typeof endpoint === "object"
-          && endpoint.agentId === agentId
+          && (endpoint.agentId === agentId || endpoint.actorId === agentId)
           && endpoint.state !== "offline";
       });
       process.exit(isRoutable ? 0 : 1);
@@ -341,7 +341,10 @@ echo "==> Claude -> Codex"
 cat "$TMP_ROOT/claude-to-codex.log"
 
 echo "==> Capturing broker artifacts"
-"$CURL_BIN" -fsS "$BROKER_URL/v1/snapshot" >"$TMP_ROOT/snapshot.json"
+"$CURL_BIN" -fsS "$BROKER_URL/v1/head" >"$TMP_ROOT/head.json"
+"$CURL_BIN" -fsS "$BROKER_URL/v1/actor?limit=500" >"$TMP_ROOT/actors.json"
+"$CURL_BIN" -fsS "$BROKER_URL/v1/endpoint?limit=500" >"$TMP_ROOT/endpoints.json"
+"$CURL_BIN" -fsS "$BROKER_URL/v1/flight?limit=500" >"$TMP_ROOT/flights.json"
 "$CURL_BIN" -fsS "$BROKER_URL/v1/events?limit=50" >"$TMP_ROOT/events.json"
 "${SCOUT_CMD[@]}" who --json >"$TMP_ROOT/who.json"
 

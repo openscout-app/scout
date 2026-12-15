@@ -26,6 +26,9 @@ function runtime(replies: Array<unknown | Error>) {
         return reply as T;
       },
       write: (text: string) => { out.push(text); },
+      // A runtime that stops answering is given up on at once here; the hold itself is tested below.
+      sleep: async () => undefined,
+      maxUnreachableMs: 0,
     },
   };
 }
@@ -41,6 +44,42 @@ describe("scout permission-hook claude", () => {
       { path: "/v1/permissions/native/wait", body: { requestId: "permission-1", waitMs: 8000 } },
     ]);
     expect(r.out.map((line) => JSON.parse(line))).toEqual([{ hookSpecificOutput: { hookEventName: "PermissionRequest", decision: { behavior: "allow" } } }]);
+  });
+
+  test("it holds through any number of open waits, and through a runtime that drops away and comes back", async () => {
+    const opens = Array.from({ length: 20 }, () => ({ state: "open" }));
+    const r = runtime([{ requestId: "permission-1" }, ...opens, new Error("ECONNREFUSED"), new Error("ECONNREFUSED"),
+      { state: "decided", decision: "allow" }]);
+    let clock = 0;
+    await handleClaudePermissionHook(hook, { ...r.deps, maxUnreachableMs: 60_000, now: () => clock, sleep: async (ms) => { clock += ms; } });
+    expect(r.posts.filter((post) => post.path.endsWith("/wait"))).toHaveLength(23);
+    expect(JSON.parse(r.out[0]!)).toEqual({ hookSpecificOutput: { hookEventName: "PermissionRequest", decision: { behavior: "allow" } } });
+  });
+
+  test("a restarted runtime that no longer knows the request gets it opened again, and the decision still arrives", async () => {
+    const r = runtime([{ requestId: "permission-1" }, { state: "ended", reason: "Nothing waits on this request.", unknown: true },
+      { requestId: "permission-9" }, { state: "decided", decision: "deny" }]);
+    await handleClaudePermissionHook(hook, r.deps);
+    expect(r.posts.map((post) => post.path)).toEqual(["/v1/permissions/native", "/v1/permissions/native/wait", "/v1/permissions/native", "/v1/permissions/native/wait"]);
+    expect(r.posts[2]!.body).toMatchObject({ reopen: true, toolName: "Bash" });
+    expect(r.posts[3]!.body).toEqual({ requestId: "permission-9", waitMs: 8000 });
+    expect(JSON.parse(r.out[0]!).hookSpecificOutput.decision.behavior).toBe("deny");
+  });
+
+  test("a dialog answered in the session ends the hold without an answer", async () => {
+    const r = runtime([{ requestId: "permission-1" }, { state: "ended", reason: "Answered in the session." }]);
+    await handleClaudePermissionHook(hook, r.deps);
+    expect(r.posts).toHaveLength(2);
+    expect(r.out).toEqual([]);
+  });
+
+  test("a runtime gone past the reconnect window is given up on, leaving the dialog to the session", async () => {
+    const r = runtime([{ requestId: "permission-1" }, ...Array.from({ length: 50 }, () => new Error("ECONNREFUSED"))]);
+    let clock = 0;
+    await handleClaudePermissionHook(hook, { ...r.deps, maxUnreachableMs: 30_000, now: () => clock, sleep: async (ms) => { clock += ms; } });
+    expect(r.out).toEqual([]);
+    expect(clock).toBeGreaterThanOrEqual(30_000);
+    expect(clock).toBeLessThan(40_000);
   });
 
   test("Allow always forwards Claude Code's suggestions and hands back the rules to keep", async () => {

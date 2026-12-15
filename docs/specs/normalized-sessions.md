@@ -2,7 +2,7 @@
 
 The [session brief](live-session-briefs-and-roles.md) answers "where is this
 session?" in a few lines. Some readers need more: an agent that joins sessions
-in `scout_query`, a client that renders turns, or a tool that compares
+in `query`, a client that renders turns, or a tool that compares
 harnesses. They need one typed shape for a session and its turns, replies and
 tool calls, and the same shape for every harness.
 
@@ -17,13 +17,13 @@ only definition; no type is declared twice.
 
 ## Surfaces
 
-| Read | HTTP | `scout_query` |
+| Read | HTTP | `query` |
 | --- | --- | --- |
 | One session | `GET /v1/observed-sessions/normalized` | `scout.session.normalized({ ref?, nodeId?, harness?, nativeSessionId?, turns? })` |
 | Raw records | `GET /v1/observed-sessions/raw` | `scout.session.raw({ rawRef, nodeId? })` |
 | JSON Schema | — | `scout.session.jsonSchema()` |
 
-`scout_query` adds no MCP tool. The operations sit in the `session` describe
+`query` adds no MCP tool. The operations sit in the `session` describe
 section (`{ describe: "session" }`) and need the `sessions` query grant. The
 Lean profile keeps its five tools.
 

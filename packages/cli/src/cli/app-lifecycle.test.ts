@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import {
-  type AppBundlePaths,
+  appBundleKind,
   appBundlePathsForRoot,
   argvZeroIs,
   chooseLaunchdStartMethod,
@@ -18,6 +18,7 @@ import {
   parseProcessTable,
   planStop,
   ownedSweepSurvivorPids,
+  resolveAppBundlePaths,
   resolveLaunchdLabel,
   SCOUT_LAUNCHD_LABEL,
   scoutdStartArguments,
@@ -576,15 +577,20 @@ describe("verifyTree", () => {
     expect(verifyTree(tree)).toEqual([]);
   });
 
-  test("classifies Scout Desktop cleanly without requiring ScoutMenu or flagging Electron helpers", () => {
-    const desktopPaths: AppBundlePaths = {
-      appBundlePath: "/Applications/Scout Desktop.app",
-      menuBundlePath: "/Applications/Scout Desktop.app/Contents/Library/LoginItems/ScoutMenu.app",
-      appExecutable: "/Applications/Scout Desktop.app/Contents/MacOS/Scout Desktop",
-      menuExecutable: "/Applications/Scout Desktop.app/Contents/Library/LoginItems/ScoutMenu.app/Contents/MacOS/ScoutMenu",
-      serviceRoot: null,
-      hasEmbeddedMenu: false,
-    };
+  test("classifies Scout Desktop, its ScoutDesk and ScoutComputer helpers, and a retired ScoutMenu", () => {
+    const app = "/Applications/Scout.app";
+    const desktopPaths = resolveAppBundlePaths(app, {
+      bundleId: "app.openscout.desktop",
+      pathExists: (path) => path.endsWith("/LoginItems/ScoutDesk.app") || path.endsWith("/LoginItems/ScoutComputer.app"),
+    });
+    expect(desktopPaths).toMatchObject({
+      kind: "desktop",
+      menuBundlePath: `${app}/Contents/Library/LoginItems/ScoutDesk.app`,
+      menuExecutable: `${app}/Contents/Library/LoginItems/ScoutDesk.app/Contents/MacOS/scout-desk`,
+      computerBundlePath: `${app}/Contents/Library/LoginItems/ScoutComputer.app`,
+      menuRequired: false,
+    });
+    const desk = `${app}/Contents/Library/LoginItems/ScoutDesk.app/Contents/MacOS/scout-desk`;
     const table = [
       line(100, 1, "/usr/local/bin/scoutd supervise"),
       line(200, 100, "scout-base"),
@@ -593,15 +599,86 @@ describe("verifyTree", () => {
       line(301, 200, "scout-edge"),
       line(400, 300, "scout-web"),
       line(650, 200, "pairing-runtime-controller"),
-      line(500, 1, "/Applications/Scout Desktop.app/Contents/MacOS/Scout Desktop"),
-      line(501, 500, "/Applications/Scout Desktop.app/Contents/Frameworks/Scout Desktop Helper (GPU).app/Contents/MacOS/Scout Desktop Helper (GPU)"),
-      line(502, 500, "/Applications/Scout Desktop.app/Contents/Frameworks/Scout Desktop Helper (Renderer).app/Contents/MacOS/Scout Desktop Helper (Renderer)"),
-      line(503, 1, "/Users/dev/apps/desk/dist/Scout Desk.app/Contents/MacOS/Scout Desk"),
+      line(500, 1, `${app}/Contents/MacOS/Scout`),
+      line(501, 500, `${app}/Contents/Frameworks/Scout Helper (GPU).app/Contents/MacOS/Scout Helper (GPU) --type=gpu-process`),
+      line(502, 500, `${app}/Contents/Frameworks/Scout Helper (Renderer).app/Contents/MacOS/Scout Helper (Renderer) --type=renderer`),
+      line(510, 1, desk),
+      line(511, 510, `${desk} --fab-hyper-guard`),
+      line(512, 510, `${desk} --fab-mic-worker --fab-mic-warm`),
+      line(520, 1, `${app}/Contents/Library/LoginItems/ScoutComputer.app/Contents/Helpers/ScoutComputerAgent.app/Contents/MacOS/ScoutComputerAgent agent --launchd --idle-exit-seconds 900`),
+      line(530, 1, "/Applications/ScoutMenu.app/Contents/MacOS/ScoutMenu"),
+      line(540, 1, "/Users/dev/apps/desk/dist/Scout Desk.app/Contents/MacOS/scout-desk"),
     ].join("\n");
     const tree = classifyProcesses(parseProcessTable(table), desktopPaths);
     expect(tree.layers.app.map((entry) => entry.pid)).toEqual([500]);
-    expect(tree.layers.menu).toEqual([]);
-    expect(tree.foreign).toEqual([]);
+    expect(tree.layers.menu.map((entry) => entry.pid)).toEqual([510, 511, 512]);
+    expect(tree.layers.computer.map((entry) => entry.pid)).toEqual([520]);
+    expect(tree.retired.map((entry) => entry.pid)).toEqual([530]);
+    expect(tree.foreign.map((entry) => [entry.layer, entry.pid])).toEqual([["menu", 540]]);
+    // ScoutDesk is optional and multi-process; Scout Computer is reported only.
     expect(verifyTree(tree)).toEqual([]);
+    expect(planStop(tree, "apps")).toEqual([
+      { kind: "signal", layer: "menu", pids: [510, 511, 512] },
+      { kind: "signal", layer: "app", pids: [500] },
+    ]);
+  });
+
+  test("a running Scout Desktop needs no ScoutDesk helper", () => {
+    const desktopPaths = resolveAppBundlePaths("/Applications/Scout.app", { bundleId: "app.openscout.desktop", pathExists: () => false });
+    const table = [
+      line(100, 1, "/usr/local/bin/scoutd supervise"),
+      line(200, 100, "scout-base"),
+      line(201, 100, "/usr/local/bin/scoutd probes serve"),
+      line(300, 200, "scout-broker"),
+      line(301, 200, "scout-edge"),
+      line(400, 300, "scout-web"),
+      line(650, 200, "pairing-runtime-controller"),
+      line(500, 1, "/Applications/Scout.app/Contents/MacOS/Scout"),
+    ].join("\n");
+    const tree = classifyProcesses(parseProcessTable(table), desktopPaths);
+    expect(tree.layers.menu).toEqual([]);
+    expect(verifyTree(tree)).toEqual([]);
+  });
+
+  test("Scout Desktop under its earlier Scout Desktop.app filename", () => {
+    const app = "/Applications/Scout Desktop.app";
+    const desktopPaths = resolveAppBundlePaths(app, { bundleId: null, pathExists: () => false });
+    expect(desktopPaths.kind).toBe("desktop");
+    const table = [
+      line(500, 1, `${app}/Contents/MacOS/Scout Desktop`),
+      line(501, 500, `${app}/Contents/Frameworks/Scout Desktop Helper (GPU).app/Contents/MacOS/Scout Desktop Helper (GPU)`),
+    ].join("\n");
+    const tree = classifyProcesses(parseProcessTable(table), { ...desktopPaths, appExecutable: `${app}/Contents/MacOS/Scout Desktop` });
+    expect(tree.layers.app.map((entry) => entry.pid)).toEqual([500]);
+    expect(tree.foreign).toEqual([]);
+  });
+
+  test("the retired Swift Scout.app still runs its embedded ScoutMenu as the menu layer", () => {
+    const app = "/Applications/Scout.app";
+    const swiftPaths = resolveAppBundlePaths(app, {
+      bundleId: "app.openscout.scout",
+      pathExists: (path) => path.endsWith("/LoginItems/ScoutMenu.app"),
+    });
+    expect(swiftPaths).toMatchObject({
+      kind: "retired-swift-app",
+      menuBundlePath: `${app}/Contents/Library/LoginItems/ScoutMenu.app`,
+      menuRequired: true,
+      computerBundlePath: null,
+    });
+    const tree = classifyProcesses(parseProcessTable([
+      line(500, 1, `${app}/Contents/MacOS/Scout`),
+      line(600, 500, `${app}/Contents/Library/LoginItems/ScoutMenu.app/Contents/MacOS/ScoutMenu`),
+    ].join("\n")), swiftPaths);
+    expect(tree.layers.app.map((entry) => entry.pid)).toEqual([500]);
+    expect(tree.layers.menu.map((entry) => entry.pid)).toEqual([600]);
+    expect(tree.retired).toEqual([]);
+    expect(verifyTree(tree).filter((problem) => problem.layer === "menu")).toEqual([]);
+  });
+
+  test("tells the two apps apart by bundle id, then by helper layout", () => {
+    expect(appBundleKind("/x/Scout.app", { bundleId: "app.openscout.desktop" })).toBe("desktop");
+    expect(appBundleKind("/x/Scout.app", { bundleId: "app.openscout.scout" })).toBe("retired-swift-app");
+    expect(appBundleKind("/x/Scout.app", { bundleId: null, pathExists: (path) => path.endsWith("ScoutDesk.app") })).toBe("desktop");
+    expect(appBundleKind("/x/Scout.app", { bundleId: null, pathExists: (path) => path.endsWith("ScoutMenu.app") })).toBe("retired-swift-app");
   });
 });

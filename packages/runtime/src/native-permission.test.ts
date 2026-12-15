@@ -218,7 +218,7 @@ describe("native session permission requests", () => {
     await h.registry(null);
     await new Promise((resolve) => setTimeout(resolve, 1_100));
     expect(h.unwatched()).toBe(1);
-    expect(await h.native.wait(id, 0)).toEqual({ state: "ended", reason: "Nothing waits on this request." });
+    expect(await h.native.wait(id, 0)).toEqual({ state: "ended", reason: "Nothing waits on this request.", unknown: true });
   });
 
   test("the board text reads like the dialog", () => {
@@ -569,7 +569,7 @@ describe("native permission reattach & pre-resolved replay buffer", () => {
 
       // Once TTL expires, the replay buffer evicts and wait() reports ended.
       clock += 31_000;
-      expect(await native.wait(opened.requestId, 0)).toEqual({ state: "ended", reason: "Nothing waits on this request." });
+      expect(await native.wait(opened.requestId, 0)).toEqual({ state: "ended", reason: "Nothing waits on this request.", unknown: true });
     } finally {
       await native.close();
     }

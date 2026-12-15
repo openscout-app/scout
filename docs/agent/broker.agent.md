@@ -103,7 +103,7 @@ Endpoint `idle` + flight `waiting` is valid. Endpoint `superseded` is diagnostic
 | Surface | Write path | Read path |
 |---|---|---|
 | CLI | `scout ask`, `scout reply`, … | `scout who`, `scout latest`, `scout inbox` |
-| MCP | `ask`, `reply`, `work_update` | `messages_inbox`, `invocations_get`, `broker_feed` |
+| MCP | `ask`, `reply`, `work_update` | `message_inbox`, `flight_get`, `broker_feed` |
 | HTTP | `/v1/*` broker API | `/v1/snapshot`, SSE watch |
 | Mesh | forward to authority broker | peer snapshot merge |
 

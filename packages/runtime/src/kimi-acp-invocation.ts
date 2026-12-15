@@ -2,6 +2,7 @@ import {
   invokeAcpAgent,
   type AcpAgentInvocationResult,
 } from "./acp-agent-invocation.js";
+import { KIMI_ACP_DESCRIPTOR } from "./harness-adapter/runtime-descriptors.js";
 
 export interface KimiAcpInvocationOptions {
   sessionId: string;
@@ -22,16 +23,20 @@ export type KimiAcpInvocationResult = AcpAgentInvocationResult;
 export async function invokeKimiAcpAgent(
   options: KimiAcpInvocationOptions,
 ): Promise<KimiAcpInvocationResult> {
+  const envPermissionMode = process.env.OPENSCOUT_KIMI_PERMISSION_MODE?.trim();
   return await invokeAcpAgent({
     ...options,
-    adapterType: "kimi-acp",
-    label: "Kimi Code ACP",
+    adapterType: KIMI_ACP_DESCRIPTOR.adapterType,
+    label: KIMI_ACP_DESCRIPTOR.label,
     adapterOptions: {
-      // The ACP adapter resolves Kimi permission requests itself (selecting
-      // an offered allow option, or cancelling if none exists), so Scout's
-      // permission supervisor and the operator never see them. Without it
-      // Kimi waits on its first tool call.
-      permissionMode: "auto_approve",
+      // Interactive, as for Antigravity: each session/request_permission goes
+      // to Scout's permission supervisor, which continues what the operator's
+      // rules and grants allow and asks the operator about the rest. Allow and
+      // deny are both answered on the same ACP request. Outside a broker
+      // invocation there is no one to ask, so the request is denied.
+      // OPENSCOUT_KIMI_PERMISSION_MODE=auto_approve opts a host back into
+      // approving everything.
+      ...(envPermissionMode ? { permissionMode: envPermissionMode } : {}),
     },
   });
 }

@@ -7,8 +7,15 @@ import { basename, join } from "node:path";
 
 import {
   CHAT_ID_PREFIX,
+  type AgentDefinition,
+  type AgentEndpoint,
+  type CollaborationRecord,
+  type ConversationDefinition,
+  type ConversationReadCursor,
   type InvocationRequest,
   type FlightRecord,
+  type MessageRecord,
+  type NodeDefinition,
   type RuntimeSnapshot,
   directChannelNaturalKey,
   isOpaqueChannelId,
@@ -17,6 +24,7 @@ import {
 
 import { DEFAULT_BROKER_HOST, buildDefaultBrokerUrl } from "../broker-process-manager";
 import { OPENSCOUT_INSTANCE_PORT_BLOCK_SIZE, OPENSCOUT_PROD_PORTS } from "../instance.js";
+import type { RuntimeActorIdentity, RuntimeRegistrySnapshot } from "../registry.js";
 
 const runtimeDir = join(import.meta.dir, "..", "..");
 
@@ -37,20 +45,13 @@ function resolveBundledBrokerDaemon(): Promise<string | null> {
         const distDir = join(dir, "dist");
         mkdirSync(distDir, { recursive: true });
         writeFileSync(join(dir, "package.json"), readFileSync(join(runtimeDir, "package.json"), "utf8"), "utf8");
-        const [daemonBuild, projectionBuild, healthBuild, callbackBuild] = await Promise.all([
+        const [daemonBuild, healthBuild, callbackBuild] = await Promise.all([
           Bun.build({
             entrypoints: [join(runtimeDir, "src", "broker-daemon.ts")],
             outdir: distDir,
             target: "bun",
             format: "esm",
             naming: "broker-daemon.mjs",
-          }),
-          Bun.build({
-            entrypoints: [join(runtimeDir, "src", "sqlite-projection-worker-entry.ts")],
-            outdir: distDir,
-            target: "bun",
-            format: "esm",
-            naming: "sqlite-projection-worker-entry.js",
           }),
           Bun.build({
             entrypoints: [join(runtimeDir, "src", "broker-health-responder-worker-entry.ts")],
@@ -67,7 +68,7 @@ function resolveBundledBrokerDaemon(): Promise<string | null> {
             naming: "task-callback-sandbox-worker-entry.js",
           }),
         ]);
-        if (!daemonBuild.success || !projectionBuild.success || !healthBuild.success || !callbackBuild.success) {
+        if (!daemonBuild.success || !healthBuild.success || !callbackBuild.success) {
           return null;
         }
         return join(distDir, "broker-daemon.mjs");
@@ -102,6 +103,241 @@ function freePort(): number {
   const { port } = probe;
   probe.stop(true);
   return port;
+}
+
+type TestSnapshotFetchJson = <R>(path: string) => Promise<R>;
+
+type SpineCollectionPage = {
+  items?: Array<Record<string, unknown>>;
+  hasMore?: boolean;
+  nextCursor?: string | null;
+};
+
+function isRecordObject(value: unknown): value is Record<string, unknown> {
+  return Boolean(value && typeof value === "object" && !Array.isArray(value));
+}
+
+function stripSpineKeys(raw: Record<string, unknown>, keys: readonly string[]): Record<string, unknown> {
+  const copy = { ...raw };
+  for (const key of keys) {
+    delete copy[key];
+  }
+  return copy;
+}
+
+async function listTestSpineCollection(
+  fetchJson: TestSnapshotFetchJson,
+  collectionPath: string,
+  maxPages = 50,
+): Promise<Array<Record<string, unknown>>> {
+  const items: Array<Record<string, unknown>> = [];
+  let before: string | undefined;
+  for (let pageIndex = 0; pageIndex < maxPages; pageIndex += 1) {
+    const params = new URLSearchParams({ limit: "500" });
+    if (before) params.set("before", before);
+    const page = await fetchJson<SpineCollectionPage>(`${collectionPath}?${params.toString()}`);
+    if (!page || !Array.isArray(page.items)) {
+      throw new Error(`Invalid Spine page from ${collectionPath}`);
+    }
+    items.push(...page.items);
+    if (!page.hasMore || !page.nextCursor) break;
+    before = page.nextCursor;
+  }
+  return items;
+}
+
+/**
+ * Composes a RuntimeRegistrySnapshot-shaped object from the live Spine
+ * collection endpoints and collaboration records endpoint (replacing the
+ * retired GET /v1/snapshot endpoint in integration tests).
+ */
+export async function readTestSnapshot<T = RuntimeRegistrySnapshot>(
+  baseUrl: string,
+  fetchJson?: TestSnapshotFetchJson,
+): Promise<T> {
+  const getJson: TestSnapshotFetchJson = fetchJson ?? (async <R>(path: string): Promise<R> => {
+    const response = await fetch(`${baseUrl}${path}`, {
+      headers: { accept: "application/json" },
+    });
+    if (!response.ok) {
+      throw new Error(`${path} returned ${response.status}: ${await response.text()}`);
+    }
+    return response.json() as Promise<R>;
+  });
+
+  const [
+    nodeRows,
+    actorRows,
+    endpointRows,
+    conversationRows,
+    memberRows,
+    messageRows,
+    invocationRows,
+    flightRows,
+    collaborationList,
+  ] = await Promise.all([
+    listTestSpineCollection(getJson, "/v1/nodes"),
+    listTestSpineCollection(getJson, "/v1/actor"),
+    listTestSpineCollection(getJson, "/v1/endpoint"),
+    listTestSpineCollection(getJson, "/v1/conversation"),
+    listTestSpineCollection(getJson, "/v1/member"),
+    listTestSpineCollection(getJson, "/v1/message"),
+    listTestSpineCollection(getJson, "/v1/invocation"),
+    listTestSpineCollection(getJson, "/v1/flight"),
+    getJson<CollaborationRecord[]>("/v1/collaboration/records?includeThreads=true&limit=500"),
+  ]);
+
+  const nodes: Record<string, NodeDefinition> = {};
+  for (const row of nodeRows) {
+    if (typeof row.id === "string" && row.id) {
+      nodes[row.id] = row as unknown as NodeDefinition;
+    }
+  }
+
+  const actors: Record<string, RuntimeActorIdentity> = {};
+  const agents: Record<string, AgentDefinition> = {};
+  for (const row of actorRows) {
+    const legacyActor = isRecordObject(row._legacyActor)
+      ? (row._legacyActor as unknown as RuntimeActorIdentity)
+      : undefined;
+    const legacyAgent = isRecordObject(row._legacyAgent)
+      ? (row._legacyAgent as unknown as AgentDefinition)
+      : undefined;
+    if (legacyActor || legacyAgent) {
+      if (legacyActor?.id) actors[legacyActor.id] = legacyActor;
+      if (legacyAgent?.id) agents[legacyAgent.id] = legacyAgent;
+      continue;
+    }
+    if (typeof row.id !== "string" || !row.id) continue;
+    const clean = stripSpineKeys(row, ["_legacyActor", "_legacyAgent"]);
+    if (row.kind === "agent") {
+      agents[row.id] = clean as unknown as AgentDefinition;
+    } else {
+      actors[row.id] = clean as unknown as RuntimeActorIdentity;
+    }
+  }
+
+  const endpoints: Record<string, AgentEndpoint> = {};
+  for (const row of endpointRows) {
+    if (typeof row.id !== "string" || !row.id) continue;
+    const agentId = typeof row.agentId === "string"
+      ? row.agentId
+      : typeof row.actorId === "string"
+        ? row.actorId
+        : "";
+    const clean = stripSpineKeys(row, ["actorId", "leaseUntil"]);
+    endpoints[row.id] = { ...(clean as unknown as AgentEndpoint), agentId };
+  }
+
+  const conversations: Record<string, ConversationDefinition> = {};
+  for (const row of conversationRows) {
+    if (typeof row.id !== "string" || !row.id) continue;
+    const clean = stripSpineKeys(row, ["lastSeq", "lastMessageId", "lastMessageAt", "messageCount", "previewText"]);
+    conversations[row.id] = clean as unknown as ConversationDefinition;
+  }
+
+  const readCursors: Record<string, ConversationReadCursor> = {};
+  for (const row of memberRows) {
+    const conversationId = typeof row.conversationId === "string" ? row.conversationId : "";
+    const actorId = typeof row.actorId === "string" ? row.actorId : "";
+    if (!conversationId || !actorId) continue;
+    const lastReadSeq = typeof row.readSeq === "number" && Number.isFinite(row.readSeq) && row.readSeq > 0
+      ? row.readSeq
+      : undefined;
+    const lastReadMessageId = typeof row.lastReadMessageId === "string" && row.lastReadMessageId.trim().length > 0
+      ? row.lastReadMessageId
+      : undefined;
+    const lastReadAt = typeof row.lastReadAt === "number" && Number.isFinite(row.lastReadAt) && row.lastReadAt > 0
+      ? row.lastReadAt
+      : undefined;
+    const metadata = isRecordObject(row.metadata) ? row.metadata : undefined;
+    if (
+      lastReadSeq === undefined
+      && lastReadMessageId === undefined
+      && lastReadAt === undefined
+      && metadata?.chatAttention === undefined
+      && metadata?.scoutReadBoundary === undefined
+    ) {
+      continue;
+    }
+    const updatedAt = typeof row.updatedAt === "number" && Number.isFinite(row.updatedAt) && row.updatedAt > 0
+      ? row.updatedAt
+      : lastReadAt ?? 0;
+    readCursors[`${conversationId}\u0000${actorId}`] = {
+      conversationId,
+      actorId,
+      ...(typeof row.readerNodeId === "string" && row.readerNodeId.trim() ? { readerNodeId: row.readerNodeId } : {}),
+      ...(lastReadMessageId ? { lastReadMessageId } : {}),
+      ...(lastReadSeq !== undefined ? { lastReadSeq } : {}),
+      lastReadAt: lastReadAt ?? 0,
+      updatedAt,
+      ...(metadata ? { metadata } : {}),
+    };
+  }
+
+  const messages: Record<string, MessageRecord> = {};
+  for (const row of messageRows) {
+    if (typeof row.id !== "string" || !row.id) continue;
+    let source = row;
+    if (row.bodyRef !== undefined && typeof row.body !== "string") {
+      const hydrated = await getJson<{ record?: Record<string, unknown> }>(
+        `/v1/message/${encodeURIComponent(row.id)}?hydrate=1`,
+      );
+      if (isRecordObject(hydrated?.record)) {
+        source = hydrated.record;
+      }
+    }
+    const clean = stripSpineKeys(source, ["seq", "bodyRef", "bodyBytes"]);
+    messages[row.id] = clean as unknown as MessageRecord;
+  }
+
+  const invocations: Record<string, InvocationRequest> = {};
+  for (const row of invocationRows) {
+    if (typeof row.id !== "string" || !row.id) continue;
+    const targetAgentId = typeof row.targetAgentId === "string"
+      ? row.targetAgentId
+      : typeof row.targetActorId === "string"
+        ? row.targetActorId
+        : "";
+    const clean = stripSpineKeys(row, ["targetActorId"]);
+    invocations[row.id] = { ...(clean as unknown as InvocationRequest), targetAgentId };
+  }
+
+  const flights: Record<string, FlightRecord> = {};
+  for (const row of flightRows) {
+    if (typeof row.id !== "string" || !row.id) continue;
+    const targetAgentId = typeof row.targetAgentId === "string"
+      ? row.targetAgentId
+      : typeof row.targetActorId === "string"
+        ? row.targetActorId
+        : "";
+    const clean = stripSpineKeys(row, ["targetActorId", "generation", "nextMoveOwner"]);
+    flights[row.id] = { ...(clean as unknown as FlightRecord), targetAgentId };
+  }
+
+  const collaborationRecords: Record<string, CollaborationRecord> = {};
+  if (Array.isArray(collaborationList)) {
+    for (const record of collaborationList) {
+      if (record && typeof record.id === "string" && record.id) {
+        collaborationRecords[record.id] = record;
+      }
+    }
+  }
+
+  const snapshot: RuntimeRegistrySnapshot = {
+    nodes,
+    actors,
+    agents,
+    endpoints,
+    conversations,
+    bindings: {},
+    messages,
+    readCursors,
+    invocations,
+    flights,
+    collaborationRecords,
+  };
+  return snapshot as unknown as T;
 }
 
 export function createBrokerDaemonTestHarness() {
@@ -479,6 +715,10 @@ export function createBrokerDaemonTestHarness() {
       throw new Error(`${path} returned ${response.status}: ${await response.text()}`);
     }
     return response.json() as Promise<T>;
+  }
+
+  async function readSnapshot<T = RuntimeRegistrySnapshot>(baseUrl: string): Promise<T> {
+    return readTestSnapshot<T>(baseUrl, (path) => getJson(baseUrl, path));
   }
 
   async function requestJson(baseUrl: string, path: string, init: RequestInit = {}): Promise<{
@@ -908,7 +1148,7 @@ export function createBrokerDaemonTestHarness() {
   async function seedQueuedInvocation(harness: BrokerHarness, invocation: InvocationRequest) {
     // Model an already accepted peer job; recovery must handle its temporarily
     // absent local endpoint without weakening fresh user-facing admission.
-    const snapshot = await getJson<RuntimeSnapshot>(harness.baseUrl, "/v1/snapshot");
+    const snapshot = await readSnapshot<RuntimeSnapshot>(harness.baseUrl);
     const result = await postJson<{ flight: FlightRecord }>(harness.baseUrl, "/v1/mesh/invocations", {
       originNode: snapshot.nodes[harness.nodeId],
       actors: [snapshot.actors[invocation.requesterId]],
@@ -971,6 +1211,7 @@ export function createBrokerDaemonTestHarness() {
     postJson,
     postJsonStatus,
     readInvocationStreamSnapshot,
+    readSnapshot,
     requestJson,
     seedBasicConversation,
     seedHangingReceiver,

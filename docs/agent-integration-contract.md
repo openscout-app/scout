@@ -231,7 +231,7 @@ when the runtime can produce useful guidance from its own state.
 Agents connected through Scout's MCP server should prefer:
 
 - `whoami` to identify the current sender and broker context
-- `agents_resolve` before sending to an ambiguous handle
+- `agent_resolve` before sending to an ambiguous handle
 - `ask` with `fyi: true` for deliberate news without a task
 - `reply` for task answers and progress
 - `ask` with `operator: true` for questions; add `defaultAction` to proceed
@@ -240,7 +240,7 @@ Agents connected through Scout's MCP server should prefer:
 - `tail_events` to inspect recent observed harness activity without treating
   harness transcripts as Scout-owned conversation messages
 - `ask` for agent-to-agent work or requested replies
-- `invocations_get` and `invocations_wait` to monitor a flight
+- `flight_get` and `wait` to monitor a flight
 - `work_update` for durable work-item progress, waiting, review, and completion
 - future `sessions_*` tools for explicit harness session start, attach, inspect,
   and stop operations
@@ -256,8 +256,8 @@ Use `ask` for requested work. It returns a compact receipt and lets Scout resolv
 and wake the target when possible. If the caller knows the project/capability
 but not the concrete agent/session, pass `projectPath` and optional `harness`
 instead of forcing a discovery loop or guessing a generic name. Invocation and
-flight records are created as side effects of the ask; use `invocations_get`
-and `invocations_wait` only to observe those records.
+flight records are created as side effects of the ask; use `flight_get`
+and `wait` only to observe those records.
 
 Integration receipts should preserve the runtime-chosen handle set: `ref`,
 `flightId`, `conversationId`, `messageId`, `workId`, session id, and any

@@ -54,6 +54,18 @@ export const SCOUT_COMMANDS: ScoutCommandRegistration[] = [
   { name: "locate", summary: "Find a roughly remembered recipient across machines with local topic evidence" },
   { name: "route", summary: "Deprecated alias for where", canonicalName: "where", status: "deprecated", hidden: true, deprecationMessage: "`scout route` is deprecated; use `scout where`." },
   { name: "search", summary: "Past harness sessions — explicit index → FTS (prefer over grepping ~/.codex|claude|kimi|gemini)" },
+  {
+    name: "query",
+    summary: "Query derived local indexes (tools: 30-day cross-session tool-use index)",
+    grammar: {
+      flags: "--calls --command-bin= --group-by= --harness= --index-path= --limit= --mcp-server= --no-index --project= --reindex --revealed-preference --samples= --session= --since= --tool= --until=",
+      subcommands: {
+        tools: {
+          flags: "--calls --command-bin= --group-by= --harness= --index-path= --limit= --mcp-server= --no-index --project= --reindex --revealed-preference --samples= --session= --since= --tool= --until=",
+        },
+      },
+    },
+  },
   { name: "inbox", summary: "Read recent direct or addressed messages for this identity" },
   { name: "match", summary: "Rendezvous with one participant by shared project topic" },
   { name: "send", hidden: true, summary: "Removed; use ask or reply" },
@@ -87,6 +99,7 @@ export const SCOUT_COMMANDS: ScoutCommandRegistration[] = [
   { name: "ask", summary: "Create or follow up on a task; return on acceptance" },
   { name: "reply", summary: "Answer a task or send task progress" },
 
+  { name: "announce", summary: "Speak a short milestone to the local operator" },
   { name: "show", summary: "Show a screenshot, recording, or finished file on the project canvas" },
   { name: "post", summary: "Post a short update, with an optional file or links, to the operator's Feed" },
   { name: "track", summary: "Track a long-running CI run, PR, npm publish, or URL and call back when it settles" },

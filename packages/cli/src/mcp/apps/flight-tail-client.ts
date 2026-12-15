@@ -1,5 +1,6 @@
 import { App, applyDocumentTheme, applyHostStyleVariables } from "@modelcontextprotocol/ext-apps/app-with-deps";
 import { z } from "zod";
+import { openWorkLink, workLink, type OpenWorkResult } from "./work-link.ts";
 
 type TailEvent = {
   ts?: number;
@@ -129,6 +130,8 @@ let refreshSpinning = false;
 let refreshSpinFallbackTimer: number | null = null;
 let cancelling = false;
 let actionNotice: string | null = null;
+let openingWork = false;
+let workLinkNotice: { href: string; result: OpenWorkResult } | null = null;
 let followUpText = "";
 let activePreview: PreviewPayload | null = null;
 let previewLoadingPath: string | null = null;
@@ -381,28 +384,25 @@ function wireCopyDelegation(cardEl: HTMLElement) {
   });
 }
 
-function showUrl(): string | null {
-  const work = isSafeHttpUrl(currentData.workUrl) ? currentData.workUrl! : null;
-  const follow = isSafeHttpUrl(currentData.followUrl) ? currentData.followUrl! : null;
-  return work ?? follow;
+function openButton(url: URL | null): string {
+  return `<button class="btn btn-follow" id="btn-follow" type="button" title="Open in Scout" aria-label="Open in Scout"${url ? "" : " hidden"}${openingWork ? " disabled" : ""}>${iconExternal()}<span class="label-wide">Open in Scout</span></button>`;
 }
 
-function openShowLink() {
-  const url = showUrl();
-  if (!url) return;
-  const caps = app.getHostCapabilities() as Record<string, unknown> | undefined;
-  const fallback = () => {
-    window.open(url, "_blank", "noopener,noreferrer");
-  };
-  if (caps?.openLinks) {
-    void app
-      .openLink({ url })
-      .then((res) => {
-        if ((res as { isError?: boolean } | undefined)?.isError) fallback();
-      })
-      .catch(fallback);
-  } else {
-    fallback();
+async function openCurrentWork() {
+  const url = workLink(currentData);
+  if (!url || openingWork) return;
+  openingWork = true;
+  workLinkNotice = null;
+  render({ force: true });
+  try {
+    const result = await openWorkLink(app, url);
+    if (result !== "opened") {
+      workLinkNotice = { href: url.href, result };
+      if (currentData.phase === "cancelled") cancelledExpanded = true;
+    }
+  } finally {
+    openingWork = false;
+    render({ force: true });
   }
 }
 
@@ -482,34 +482,6 @@ function iconChevron(open: boolean): string {
 
 function iconClose(): string {
   return `<svg class="btn-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M4.5 4.5l7 7M11.5 4.5l-7 7" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>`;
-}
-
-function isSafeHttpUrl(raw?: string | null): boolean {
-  if (!raw) return false;
-  try {
-    const parsed = new URL(raw);
-    return parsed.protocol === "http:" || parsed.protocol === "https:";
-  } catch {
-    return false;
-  }
-}
-
-function openFollowUrl(url: string) {
-  const caps = app.getHostCapabilities() as Record<string, unknown> | undefined;
-  if (caps?.openLinks) {
-    void app.openLink({ url }).catch(() => {});
-    return;
-  }
-  if (caps?.message) {
-    actionNotice = "Opening task details in browser…";
-    render({ force: true });
-    void app
-      .sendMessage({
-        role: "user",
-        content: [{ type: "text", text: `Open ${url} in the browser.` }],
-      })
-      .catch(() => {});
-  }
 }
 
 function getEffectiveArtifacts(): WorkArtifact[] {
@@ -1116,13 +1088,6 @@ function updateHeadInPlace(
     if (harnessEl.textContent !== h) harnessEl.textContent = h;
   }
 
-  const showBtn = headEl.querySelector<HTMLButtonElement>("#btn-show");
-  if (showBtn) {
-    const url = showUrl();
-    showBtn.hidden = !url;
-    if (url && showBtn.title !== `Open ${url}`) showBtn.title = `Open ${url}`;
-  }
-
   const stateCell = headEl.querySelector<HTMLElement>("[data-head-state]");
   if (stateCell) {
     const nextStateCls = `state-cell tone-${opts.tone}`;
@@ -1153,6 +1118,7 @@ function updateHeadInPlace(
   const followBtn = headEl.querySelector<HTMLButtonElement>("#btn-follow");
   if (followBtn) {
     followBtn.hidden = !opts.canFollow;
+    followBtn.disabled = openingWork;
   }
 
   updateRefreshButtonInPlace();
@@ -1168,17 +1134,13 @@ function patchCopyChip(chip: HTMLElement, text: string, full: string, title: str
 
 function wirePersistentHeadButtons(cardEl: HTMLElement) {
   wireCopyDelegation(cardEl);
-  cardEl.querySelector("#btn-show")?.addEventListener("click", () => openShowLink());
   cardEl.querySelector("#btn-refresh")?.addEventListener("click", () => void pollOnce({ manual: true }));
   cardEl.querySelector("#btn-collapse-cancelled")?.addEventListener("click", () => {
     cancelledExpanded = false;
     render({ force: true, allowShrink: true });
   });
   cardEl.querySelector("#btn-cancel")?.addEventListener("click", () => void cancelCurrentFlight());
-  cardEl.querySelector("#btn-follow")?.addEventListener("click", () => {
-    const url = isSafeHttpUrl(currentData.followUrl) ? currentData.followUrl! : null;
-    if (url) openFollowUrl(url);
-  });
+  cardEl.querySelector("#btn-follow")?.addEventListener("click", openCurrentWork);
 }
 
 function render(options: { force?: boolean; allowShrink?: boolean } = {}) {
@@ -1202,11 +1164,9 @@ function render(options: { force?: boolean; allowShrink?: boolean } = {}) {
   const files = (currentData.files ?? []).slice(0, 8);
   const errText = cleanError(currentData.error);
   const caps = app.getHostCapabilities() as Record<string, unknown> | undefined;
-  const followUrl = isSafeHttpUrl(currentData.followUrl) ? currentData.followUrl! : null;
-  const canOpenLinks = Boolean(caps?.openLinks && followUrl);
+  const url = workLink(currentData);
   const canContext = Boolean(caps?.updateModelContext);
   const canMessage = Boolean(caps?.message);
-  const canFollow = Boolean(followUrl);
 
   if (phase === "cancelled" && !cancelledExpanded) {
     const rawSummary = String(currentData.summary ?? currentData.output ?? currentData.error ?? "");
@@ -1223,14 +1183,12 @@ function render(options: { force?: boolean; allowShrink?: boolean } = {}) {
           <span class="muted-dim" id="flight-elapsed">${escapeHtml(elapsed)}</span>
         </div>
         <div class="head-right">
-          ${canFollow ? `<button class="btn btn-follow" id="btn-follow" type="button" title="Open in Scout">${iconExternal()}<span class="label-wide">Open in Scout</span></button>` : ""}
+          ${openButton(url)}
           <button class="btn btn-ghost" id="btn-expand-cancelled" type="button">Details</button>
         </div>
       </div>
     `;
-    document.getElementById("btn-follow")?.addEventListener("click", () => {
-      if (followUrl) openFollowUrl(followUrl);
-    });
+    document.getElementById("btn-follow")?.addEventListener("click", openCurrentWork);
     document.getElementById("btn-expand-cancelled")?.addEventListener("click", () => {
       cancelledExpanded = true;
       render({ force: true, allowShrink: true });
@@ -1265,8 +1223,7 @@ function render(options: { force?: boolean; allowShrink?: boolean } = {}) {
             <button class="btn btn-ghost" id="btn-collapse-cancelled" type="button"${phase === "cancelled" ? "" : " hidden"}>Minimize</button>
             <button class="btn btn-ghost btn-cancel" id="btn-cancel" type="button"${currentData.canCancel && !terminal ? "" : " hidden"}>${cancelling ? "Cancelling…" : "Cancel"}</button>
             <button class="btn btn-ghost btn-icon-only btn-refresh${manualRefreshing ? " btn-refresh-busy" : ""}" id="btn-refresh" type="button" title="Refresh" aria-label="Refresh"${manualRefreshing ? ' aria-busy="true"' : ""}>${iconRefresh(refreshSpinning)}</button>
-            <button class="btn btn-ghost btn-icon-only btn-show" id="btn-show" type="button" title="${escapeHtml(showUrl() ? `Open ${showUrl()}` : "")}" aria-label="Open in Scout"${showUrl() ? "" : " hidden"}>${iconExternal()}</button>
-            <button class="btn btn-follow" id="btn-follow" type="button" title="Open full Work page in Scout"${canFollow ? "" : " hidden"}>${iconExternal()}<span class="label-wide" data-follow-label>Open in Scout</span></button>
+            ${openButton(url)}
           </div>
         </div>
         <div data-slot="ids" hidden></div>
@@ -1316,7 +1273,7 @@ function render(options: { force?: boolean; allowShrink?: boolean } = {}) {
         elapsed,
         terminal,
         canCancel: Boolean(currentData.canCancel),
-        canFollow,
+        canFollow: Boolean(url),
       });
     }
 
@@ -1425,11 +1382,20 @@ function render(options: { force?: boolean; allowShrink?: boolean } = {}) {
 
   const noticeSlot = cardEl.querySelector<HTMLElement>('[data-slot="notice"]');
   if (noticeSlot) {
-    const noticeKey = actionNotice ?? pollError ?? "";
+    const link = workLinkNotice && workLinkNotice.href === url?.href ? workLinkNotice : null;
+    const noticeKey = link ? link.result + link.href : actionNotice ?? pollError ?? "";
     if (noticeSlot.dataset.slotKey !== noticeKey) {
       noticeSlot.dataset.slotKey = noticeKey;
       noticeSlot.hidden = !noticeKey;
-      noticeSlot.innerHTML = noticeKey ? `<div class="info-strip"><span>${escapeHtml(noticeKey)}</span></div>` : "";
+      if (link) {
+        const message = link.result === "failed" ? "Couldn’t open Scout." : "If Scout didn’t open, copy this link.";
+        noticeSlot.innerHTML = `<div class="info-strip" role="status">
+          <span style="overflow-wrap:anywhere">${message} <span style="user-select:all">${escapeHtml(link.href)}</span></span>
+          ${copyChipHtml({ value: "Copy link", full: link.href, cls: "id-chip-plain", attr: 'style="flex-shrink:0"' })}
+        </div>`;
+      } else {
+        noticeSlot.innerHTML = noticeKey ? `<div class="info-strip"><span>${escapeHtml(noticeKey)}</span></div>` : "";
+      }
     }
   }
 

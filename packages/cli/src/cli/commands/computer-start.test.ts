@@ -211,6 +211,24 @@ describe("scout computer start", () => {
 });
 
 describe("scout computer restart", () => {
+  test("kickstarts a managed job and waits for matching connected build metadata", async () => {
+    const { context, lines } = makeContext();
+    const commands: string[][] = [];
+    let polls = 0;
+    await runComputerRestartCommand(context, [], {
+      status: async () => ({ available: true, agentConnected: true,
+        build: ++polls === 1 ? { pid: 7, version: "0.1.0" } : { pid: 8, version: "0.2.0" } }),
+    }, {
+      ...makeDeps(),
+      launchctl: async args => {
+        commands.push(args);
+        return commands.length === 1 ? "pid = 7" : "pid = 8";
+      },
+    });
+    expect(commands[1]).toEqual(["kickstart", "-k", `gui/${process.getuid!()}/app.openscout.scout.computer`]);
+    expect(lines.join("")).toContain("pid 8, version 0.2.0");
+  });
+
   test("stops the running process, escalating to SIGKILL past the grace period", async () => {
     let clock = 0;
     const signals: string[] = [];
@@ -237,7 +255,7 @@ describe("scout computer restart", () => {
       listPids: async () => running,
       signal: (pid, signal) => { if (signal === "SIGTERM") running = running.filter((p) => p !== pid); },
     };
-    await runComputerRestartCommand(context, ["--no-wait"], client, { ...stop, ...makeDeps({
+    await runComputerRestartCommand(context, ["--no-wait"], client, { ...stop, launchctl: async () => { throw new Error("Could not find service"); }, ...makeDeps({
       isDirectory: async (path) => path === bundle,
       isExecutable: async (path) => path.startsWith(bundle),
       launchBundle: async (path) => { launched.push(path); },

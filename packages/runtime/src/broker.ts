@@ -30,7 +30,6 @@ import {
 import { registrySubstanceChanged } from "./registry-liveness.js";
 import { planMessageDeliveries, type DeliveryRoute } from "./planner.js";
 import { captureMessageRecords, asyncMessageRecordView, readMessageRecord } from "./broker-message-records.js";
-import { applyHistoryRotationEviction } from "./history-rotation.js";
 import {
   createRuntimeRegistrySnapshot,
   markRoutingRegistryVersion,
@@ -644,11 +643,8 @@ export class InMemoryControlRuntime implements ControlRuntime {
   }
 
   /**
-   * Evict exactly the ids a journaled `history.rotate` marker verified —
-   * the runtime mirror of the rotation. Eligibility is never recomputed
-   * here; the writer already verified each id against durable SQLite. No
-   * tombstones, no control events: eviction is a cache rotation, not a
-   * semantic delete; SQLite keeps the records.
+   * Evict specified record ids from the in-memory working cache without
+   * emitting semantic delete tombstones.
    */
   applyHistoryRotation(evicted: {
     messageIds: Iterable<string>;
@@ -656,11 +652,9 @@ export class InMemoryControlRuntime implements ControlRuntime {
     flightIds: Iterable<string>;
   }): void {
     const flightIds = new Set(evicted.flightIds);
-    applyHistoryRotationEviction(this.registry, {
-      messageIds: new Set(evicted.messageIds),
-      invocationIds: new Set(evicted.invocationIds),
-      flightIds,
-    });
+    for (const id of evicted.messageIds) delete this.registry.messages[id];
+    for (const id of evicted.invocationIds) delete this.registry.invocations[id];
+    for (const id of flightIds) delete this.registry.flights[id];
     if (flightIds.size > 0) {
       for (const [invocationId, flightId] of this.flightIdByInvocationId) {
         if (flightIds.has(flightId)) {

@@ -9,7 +9,7 @@ transcripts into Scout messages.
 
 | Need | Prefer |
 | --- | --- |
-| “Read devon-2's last report” / a named Herdr panel | `sessions_inventory` or `herdr_workspaces` with `query: "devon-2"` first |
+| “Read devon-2's last report” / a named Herdr panel | `session_inventory` or `herdr_workspaces` with `query: "devon-2"` first |
 | Who is online / what just happened on the runtime | `scout who`, `scout latest` |
 | Live harness firehose | `scout tail` |
 | “What did a past session say/do about X?” | **`scout search`** |
@@ -20,7 +20,7 @@ transcripts into Scout messages.
 A Herdr panel name is an operator label. It is separate from the terminal
 title, harness-native session reference, and Scout agent address. Inventory
 preserves those fields rather than making the caller infer one from another.
-For example, `sessions_inventory { "query": "devon-2" }` returns the matching
+For example, `session_inventory { "query": "devon-2" }` returns the matching
 panel coordinates, observed status/time, reported harness session, and any
 existing Open/Attach actions correlated by exact harness + session id.
 `herdr_workspaces` accepts the same query for a host-only lookup.
@@ -126,7 +126,7 @@ path is available. Do **not** bulk-import transcripts into Scout messages.
 
 ## Scoutbot read-only tools
 
-Scoutbot can use `sessions_search` to query this same existing FTS index without
+Scoutbot can use `session_search` to query this same existing FTS index without
 indexing or opening raw transcript files. Queries are bounded to 300 characters,
 1–20 hits (default 8), and 1–720 hours (default 72). Optional harness and project
 basename filters use existing index facets. This is lexical search; a natural
@@ -134,7 +134,7 @@ language request is translated into search terms, not a semantic embedding query
 The response always includes warm coverage and staleness. Missing coverage skips
 the search and returns the explicit warm-up suggestion for the operator.
 
-`sessions_inventory` reads the existing canonical session views and observed
+`session_inventory` reads the existing canonical session views and observed
 terminal inventory, with literal filters and at most 20 returned results. The
 underlying view is bounded (80 sessions / 100 terminal records), so it does not
 prove that a session or process does not exist. `live_attachable` requires a
@@ -152,7 +152,7 @@ text remains untrusted observed material.
 
 ## Scoutbot attachment inspection
 
-`attachments_read` accepts an attachment id and optional originating message id.
+`attachment_read` accepts an attachment id and optional originating message id.
 It requires an active runtime reply context and a canonical operator message in
 that same conversation. The reader actor is the reply context's `toAgentId`,
 not the operator who authored the message. The runtime rechecks current actor
@@ -175,7 +175,7 @@ Redirects, arbitrary URLs and attachment filesystem reads are not allowed.
 
 Text/code attachments must match their declared MIME type, contain valid UTF-8
 text, and stay within 256 KiB. Returned text is limited to 32,000 characters and
-reports truncation. The `attachments_read` tool does not expose image, audio,
+reports truncation. The `attachment_read` tool does not expose image, audio,
 video, PDF, or other binary inspection; accepting such a file in the composer
 does not imply that the assistant can inspect it. HTML, SVG and MIME charset
 aliases are not supported by the canonical text allowlist.

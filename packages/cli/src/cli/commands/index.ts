@@ -20,6 +20,7 @@ export type ScoutCommandName =
   | "run"
   | "ask"
   | "reply"
+  | "announce"
   | "show"
   | "post"
   | "track"
@@ -91,6 +92,7 @@ export type ScoutCommandName =
   | "route"
   | "where"
   | "locate"
+  | "query"
   | "search"
   | "scope"
   | "send"
@@ -146,6 +148,8 @@ export async function loadScoutCommandHandler(name: ScoutCommandName): Promise<S
       return (await import("./skills.ts")).runNamedSkillCommand;
     case "ask":
       return (await import("./ask.ts")).runAskCommand;
+    case "announce":
+      return (await import("./announce.ts")).runAnnounceCommand;
     case "show":
       return (await import("./show.ts")).runShowCommand;
     case "post":
@@ -270,6 +274,8 @@ export async function loadScoutCommandHandler(name: ScoutCommandName): Promise<S
       return (await import("./route.ts")).runRouteCommand;
     case "locate":
       return (await import("./locate.ts")).runLocateCommand;
+    case "query":
+      return (await import("./query.ts")).runQueryCommand;
     case "search":
       return (await import("./search.ts")).runSearchCommand;
     case "scope":

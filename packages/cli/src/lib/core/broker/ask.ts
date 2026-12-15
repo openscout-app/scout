@@ -156,7 +156,7 @@ function nextCallForAskFailure(input: {
       : "Choose one concrete target, then retry the ask.";
     if (input.target.target.kind === "project_path") {
       return {
-        tool: "agents_search",
+        tool: "agent_search",
         arguments: {
           query: input.target.display,
           currentDirectory: input.currentDirectory,
@@ -167,7 +167,7 @@ function nextCallForAskFailure(input: {
       };
     }
     return {
-      tool: "agents_resolve",
+      tool: "agent_resolve",
       arguments: {
         label: input.target.display,
         currentDirectory: input.currentDirectory,
@@ -192,7 +192,7 @@ function nextCallForAskFailure(input: {
     const diagnostic = input.result.targetDiagnostic;
     const detail = diagnostic?.state === "unknown" && "detail" in diagnostic ? diagnostic.detail?.trim() : undefined;
     return {
-      tool: "agents_search",
+      tool: "agent_search",
       arguments: {
         query: input.target.display,
         currentDirectory: input.currentDirectory,
@@ -233,9 +233,7 @@ export function buildScoutAskReceipt(input: {
   if (!input.result.usedBroker) {
     const failure = input.result.preflightFailure;
     if (failure && failure.reason !== "health_failed") {
-      const endpoint = failure.reason === "node_read_failed"
-        ? "/v1/node"
-        : "/v1/snapshot";
+      const endpoint = failure.reason === "node_read_failed" ? "/v1/node" : "/v1";
       return {
         ok: false,
         state: "failed",
@@ -595,7 +593,7 @@ const submitAsk: ScoutAskHandler = async (command) => {
       state: "failed",
       ids: {},
       next: {
-        tool: "agents_search",
+        tool: "agent_search",
         arguments: { currentDirectory },
         reason: "Pick a target, then retry the ask.",
       },

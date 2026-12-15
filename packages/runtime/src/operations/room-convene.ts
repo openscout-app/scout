@@ -110,7 +110,7 @@ export type RoomConveneRecord = z.infer<typeof RoomConveneRecordSchema>;
 
 export const ROOMS_CONVENE_OPERATION = defineOperation({
   name: "rooms.convene",
-  mcpName: "rooms_convene",
+  mcpName: "room_convene",
   method: "POST",
   path: "/v1/rooms/convene",
   title: "Convene Room",
@@ -163,7 +163,7 @@ export const ROOMS_CONVENE_OPERATION = defineOperation({
 
 export const ROOMS_CONVENE_STATUS_OPERATION = defineOperation({
   name: "rooms.convene.status",
-  mcpName: "rooms_convene_status",
+  mcpName: "room_convene_status",
   method: "GET",
   path: "/v1/rooms/convene",
   title: "Room Convene Status",
@@ -211,7 +211,7 @@ export type RoomMessageItem = z.infer<typeof RoomMessageItemSchema>;
 
 export const ROOMS_READ_OPERATION = defineOperation({
   name: "rooms.read",
-  mcpName: "rooms_read",
+  mcpName: "room_read",
   method: "GET",
   path: "/v1/rooms/messages",
   title: "Read Room Messages",
@@ -250,7 +250,7 @@ export const ROOMS_READ_OPERATION = defineOperation({
 
 export const ROOMS_SAY_OPERATION = defineOperation({
   name: "rooms.say",
-  mcpName: "rooms_say",
+  mcpName: "room_say",
   method: "POST",
   path: "/v1/rooms/messages",
   title: "Post to Room",

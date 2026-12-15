@@ -8,7 +8,7 @@ import type {
   DurableActionHeartbeatInput,
 } from "@openscout/protocol";
 
-import type { BrokerJournalEntry } from "./broker-journal.js";
+import type { BrokerJournalEntry } from "./broker-mutations.js";
 
 type DurableStore = {
   runWrite<T>(work: () => Promise<T>): Promise<T>;

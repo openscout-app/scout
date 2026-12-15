@@ -9,7 +9,7 @@ import {
   type MessageRecord,
 } from "@openscout/protocol";
 
-import type { BrokerJournalEntry } from "./broker-journal.js";
+import type { BrokerJournalEntry } from "./broker-mutations.js";
 import { BrokerCommandService, type BrokerCommandMesh } from "./broker-command-service.js";
 
 function actor(input: Partial<ActorIdentity> = {}): ActorIdentity {

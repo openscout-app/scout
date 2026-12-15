@@ -107,7 +107,7 @@ describe("broker daemon delivery routing", () => {
       expect(first.accepted).toBe(true);
       await broker.waitFor(async () => existsSync(gate), value => value, { intervalMs: 10, attempts: 500 });
       expect(existsSync(gate)).toBe(true);
-      const held = await broker.getJson<{ endpoints: Record<string, AgentEndpoint>; flights: Record<string, FlightRecord> }>(harness.baseUrl, "/v1/snapshot");
+      const held = await broker.readSnapshot<{ endpoints: Record<string, AgentEndpoint>; flights: Record<string, FlightRecord> }>(harness.baseUrl);
       expect(held.flights[first.flight!.id]?.state).toBe("completed");
       expect(held.endpoints["fixture-endpoint"]?.state).toBe("active");
 
@@ -476,9 +476,9 @@ describe("broker daemon delivery routing", () => {
     expect(operatorReply.receipt?.targetLabel).toBe("@operator");
     expect(operatorReply.message?.audience?.notify).toEqual(["operator"]);
 
-    const snapshot = await broker.getJson<{
+    const snapshot = await broker.readSnapshot<{
       messages: Record<string, { body: string; metadata?: Record<string, unknown> }>;
-    }>(harness.baseUrl, "/v1/snapshot");
+    }>(harness.baseUrl);
     expect(Object.values(snapshot.messages).some((message) => message.body.includes("Scout could not route"))).toBe(false);
   }, 15_000);
 
@@ -786,10 +786,7 @@ describe("broker daemon delivery routing", () => {
     expect(body.question?.target?.reason).toBe("superseded_registration");
     expect(body.question?.target?.detail).toContain("superseded local registration");
 
-    const snapshot = await broker.getJson<{ flights: Record<string, unknown> }>(
-      harness.baseUrl,
-      "/v1/snapshot",
-    );
+    const snapshot = await broker.readSnapshot<{ flights: Record<string, unknown> }>(harness.baseUrl);
     expect(Object.keys(snapshot.flights)).toHaveLength(0);
   }, 15_000);
 
@@ -852,7 +849,7 @@ describe("broker daemon delivery routing", () => {
     expect(response.status).toBe(409);
     expect(response.body).toMatchObject({ kind: "question", accepted: false,
       question: { kind: "unavailable", target: { agentId: "ranger.main.mini", reason: "superseded_registration" } } });
-    const snapshot = await broker.getJson<{ flights: Record<string, unknown> }>(harness.baseUrl, "/v1/snapshot");
+    const snapshot = await broker.readSnapshot<{ flights: Record<string, unknown> }>(harness.baseUrl);
     expect(Object.keys(snapshot.flights)).toHaveLength(0);
   }, 15_000);
 
@@ -935,10 +932,7 @@ describe("broker daemon delivery routing", () => {
     expect(body.question?.target?.detail).toContain("replacement agent is ranger.current.mini");
     expect(body.remediation?.kind).toBe("session_reference_not_attachable");
 
-    const snapshot = await broker.getJson<{ flights: Record<string, unknown> }>(
-      harness.baseUrl,
-      "/v1/snapshot",
-    );
+    const snapshot = await broker.readSnapshot<{ flights: Record<string, unknown> }>(harness.baseUrl);
     expect(Object.keys(snapshot.flights)).toHaveLength(0);
   }, 15_000);
 
@@ -1086,10 +1080,7 @@ describe("broker daemon delivery routing", () => {
     expect(body.rejection?.kind).toBe("unknown");
     expect(body.rejection?.askedLabel).toBe("@ranger");
 
-    const snapshot = await broker.getJson<{ flights: Record<string, unknown> }>(
-      harness.baseUrl,
-      "/v1/snapshot",
-    );
+    const snapshot = await broker.readSnapshot<{ flights: Record<string, unknown> }>(harness.baseUrl);
     expect(Object.keys(snapshot.flights)).toHaveLength(0);
   }, 15_000);
 
@@ -1163,10 +1154,7 @@ describe("broker daemon delivery routing", () => {
     expect(body.question?.target?.reason).toBe("unknown");
     expect(body.question?.target?.detail).toContain("peer has not been seen recently");
 
-    const snapshot = await broker.getJson<{ flights: Record<string, unknown> }>(
-      harness.baseUrl,
-      "/v1/snapshot",
-    );
+    const snapshot = await broker.readSnapshot<{ flights: Record<string, unknown> }>(harness.baseUrl);
     expect(Object.keys(snapshot.flights)).toHaveLength(0);
   }, 15_000);
 

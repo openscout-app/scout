@@ -991,6 +991,7 @@ test("/screen/focus, windowLocal /click, and structured frame/crop on screenResu
         },
       }),
       "pointer.click": () => ({ ok: true, result: { status: "clicked", delivery: "blink" } }),
+      "pointer.scroll": () => ({ ok: true, result: { status: "scrolled" } }),
     },
   });
   await h.begin();
@@ -1014,6 +1015,14 @@ test("/screen/focus, windowLocal /click, and structured frame/crop on screenResu
   const localClick = await h.send("POST", "/click", { leaseId: LEASE, x: 10, y: 20, coordinateSpace: "windowLocal", windowId: 7 });
   expect(localClick.status).toBe(200);
   expect(h.agentCalls().at(-1)).toMatchObject({ method: "pointer.click", params: { x: "10", y: "20", coordinateSpace: "windowLocal", windowId: "7" } });
+
+  const missingScrollWindow = await h.send("POST", "/scroll", { leaseId: LEASE, x: 10, y: 20, deltaY: 120, coordinateSpace: "windowLocal" });
+  expect(missingScrollWindow.status).toBe(400);
+  expect(missingScrollWindow.body.error).toBe("invalid_params");
+
+  const localScroll = await h.send("POST", "/scroll", { leaseId: LEASE, x: 10, y: 20, deltaY: 120, coordinateSpace: "windowLocal", windowId: 7 });
+  expect(localScroll.status).toBe(200);
+  expect(h.agentCalls().at(-1)).toMatchObject({ method: "pointer.scroll", params: { x: "10", y: "20", deltaY: "120", coordinateSpace: "windowLocal", windowId: "7" } });
 });
 
 test("runtime browser supervision leases reuse one lease per (driverId, profile), enforce 10m max + idle TTL + parallel cap, and roll back on screen.open failure", async () => {

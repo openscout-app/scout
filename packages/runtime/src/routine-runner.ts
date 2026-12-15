@@ -7,7 +7,7 @@ import {
   type ScoutPostLink,
   type ScoutRoutineRun,
 } from "@openscout/protocol";
-import type { BrokerJournalEntry } from "./broker-journal.js";
+import type { BrokerJournalEntry } from "./broker-mutations.js";
 import { runSandboxedFunction, type SandboxFunction, type SandboxRun } from "./task-callback-sandbox.js";
 
 /**

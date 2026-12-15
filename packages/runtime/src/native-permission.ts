@@ -27,7 +27,9 @@ import { isOperatorPromptTool, type PermissionSupervisorVerdict } from "./permis
  *
  * Claude Code runs a `PermissionRequest` hook while its permission dialog is
  * on screen. The hook (`scout permission-hook claude`) opens a request here
- * and waits on it in short polls. The operator answers it on the board, and
+ * and holds it: each held wait returns the moment a decision is made. The
+ * hook holds for as long as its installed timeout allows, and opens the
+ * request again if the runtime restarts under it. The operator answers it on the board, and
  * the hook hands the decision back to Claude Code. The dialog stays live in
  * the session the whole time: when it is answered there instead, Claude Code
  * records the session as no longer waiting, and the request closes.
@@ -59,6 +61,11 @@ export type NativePermissionAsk = {
    * opening a duplicate card.
    */
   requestKey?: string;
+  /**
+   * The hook is opening this request again because a restarted runtime no
+   * longer knew it. Opened only while the session still waits on its dialog.
+   */
+  reopen?: boolean;
 };
 
 export type NativePermissionOpened =
@@ -79,7 +86,8 @@ export type NativeAllowRuleUpdate = {
 export type NativePermissionOutcome =
   | { state: "open" }
   | { state: "decided"; decision: "allow" | "deny"; updatedPermissions?: NativeAllowRuleUpdate[] }
-  | { state: "ended"; reason: string };
+  /** `unknown`: this runtime holds no such request (it restarted); the hook may open it again. */
+  | { state: "ended"; reason: string; unknown?: true };
 
 export class NativePermissionAskError extends Error {}
 
@@ -331,6 +339,8 @@ export class NativePermissionRequests {
       const record = records.find((candidate) => candidate.status === "waiting")
         ?? records.sort((a, b) => (b.statusUpdatedAt ?? 0) - (a.statusUpdatedAt ?? 0))[0];
       if (!record) return { skipped: "no_live_session" };
+      // A reopen after a restart is for a dialog still on screen, never one answered meanwhile.
+      if (ask.reopen && record.status !== "waiting") return { skipped: "no_live_session" };
       if (await (this.deps.launchedByScout ?? (async () => false))(record)) return { skipped: "scout_managed" };
 
       const claudeVerdict = this.verdictFor(ask);
@@ -475,7 +485,7 @@ export class NativePermissionRequests {
       if (buffered && buffered.expiresAt > this.now()) {
         return buffered.outcome;
       }
-      return { state: "ended", reason: "Nothing waits on this request." };
+      return { state: "ended", reason: "Nothing waits on this request.", unknown: true };
     }
     this.renew(live);
     const ms = Math.max(0, Math.min(NATIVE_PERMISSION_MAX_WAIT_MS, Math.floor(waitMs)));

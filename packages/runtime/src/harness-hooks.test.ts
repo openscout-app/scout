@@ -6,6 +6,7 @@ import { dirname, join } from "node:path";
 
 import {
   ANTIGRAVITY_PERMISSION_HOOK_WRAPPER,
+  CLAUDE_PERMISSION_HOOK_TIMEOUT_SECONDS,
   CLAUDE_PERMISSION_HOOK_WRAPPER,
   HarnessHooks,
   HarnessHooksError,
@@ -61,7 +62,7 @@ describe("settings edits", () => {
   test("apply adds one entry beside Orca's, and remove gives back the same object", () => {
     const original = JSON.parse(ORIGINAL);
     const applied = withScoutClaudeHooks(original, CMD);
-    expect((applied.hooks as any).PermissionRequest).toEqual([ORCA, { hooks: [{ type: "command", command: CMD }] }]);
+    expect((applied.hooks as any).PermissionRequest).toEqual([ORCA, { hooks: [{ type: "command", command: CMD, timeout: CLAUDE_PERMISSION_HOOK_TIMEOUT_SECONDS }] }]);
     expect(withScoutClaudeHooks(applied, CMD)).toBe(applied);
     expect(withoutScoutClaudeHooks(applied).settings).toEqual(original);
   });
@@ -107,7 +108,7 @@ describe("HarnessHooks", () => {
     expect((await stat(wrapperPath)).mode & 0o777).toBe(0o755);
     expect((await stat(settingsPath)).mode & 0o777).toBe(0o600);
     const settings = JSON.parse(await readFile(settingsPath, "utf8"));
-    expect(settings.hooks.PermissionRequest).toEqual([ORCA, { hooks: [{ type: "command", command: shellQuote(wrapperPath) }] }]);
+    expect(settings.hooks.PermissionRequest).toEqual([ORCA, { hooks: [{ type: "command", command: shellQuote(wrapperPath), timeout: CLAUDE_PERMISSION_HOOK_TIMEOUT_SECONDS }] }]);
 
     const before = await readFile(settingsPath, "utf8");
     expect((await hooks().apply()).outcome).toBe("unchanged");

@@ -121,7 +121,7 @@ test.each([...FAILED_RUN_CAUSES, null])("an explicit retry is accepted for cause
   const f = await fixture(cause);
   try {
     const waiting = f.journal().getCollaborationRecord("work-1") as WorkItemRecord;
-    expect(waiting.waitingOn).toMatchObject({ kind: "failed_run", cause: cause ?? "unknown",
+    expect(waiting.metadata?.failedRun).toMatchObject({ kind: "failed_run", cause: cause ?? "unknown",
       retryable: cause === "endpoint_lost" || cause === "harness_start" });
     const receipt = await f.service().retry({ workId: "work-1" });
     expect(receipt).toMatchObject({ workId: "work-1", attempt: 1 });
@@ -189,7 +189,7 @@ test("the stored receipt replaces the reserved copy of the ask body and attachme
 test("Done, Drop, ordinary waiting and active work cannot start a retry", async () => {
   const f = await fixture();
   try {
-    for (const patch of [{ state: "done" }, { state: "cancelled" }, { state: "working" },
+    for (const patch of [{ state: "done" }, { state: "cancelled", metadata: {} }, { state: "working" },
       { state: "waiting", waitingOn: { kind: "condition", label: "CI" } }] as Partial<WorkItemRecord>[]) {
       await f.edit(patch);
       await expect(f.service().retry({ workId: "work-1", attempt: 1 })).rejects.toThrow("not waiting on its newest failed run");

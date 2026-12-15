@@ -1,8 +1,7 @@
 import { projectFlightRecord } from "@openscout/protocol";
 import { canonicalMessageRecord } from "./message-record-canonical.js";
-import { ControlPlaneHistoryReader, ControlPlaneHistoryStore, type HistoricalPublication, type HistoricalRecordLocation } from "./control-plane-history-store.js";
-import { ControlPlaneHistoryRelocation, ensureHistoryAnchorSchema, type HistoricalTypedReader } from "./control-plane-history-relocation.js";
-import type { HistoryRotationPlan } from "./history-rotation.js";
+import type { BrokerInvocationDispatchJob } from "./broker-dispatch-job.js";
+import type { BrokerJournalEntry } from "./broker-mutations.js";
 import { NATIVE_READ_THREAD_MAX_MESSAGE_BYTES } from "./conversation-thread-artifact.js";
 import { createHash } from "node:crypto";
 import { mkdirSync } from "node:fs";
@@ -13,7 +12,7 @@ import { and, asc, eq, inArray } from "drizzle-orm";
 import {
   canonicalMeshNodeId,
   stripBonjourCollisionSuffix,
-} from "./node-identity.js";
+} from "./bonjour-hostname.js";
 
 import {
   readChatMessageCorrection,
@@ -1571,15 +1570,24 @@ export class SQLiteControlPlaneStore {
   private conversationsApi: ConversationsApi | null = null;
   private closed = false;
   private lastQuotaHistoryPruneAt = 0;
-  private historyReader: ControlPlaneHistoryReader | null = null;
-  private historyRelocation: ControlPlaneHistoryRelocation | null = null;
 
-  constructor(dbPath: string) {
+  constructor(dbPath: string, options?: { auxOnly?: boolean }) {
     mkdirSync(dirname(dbPath), { recursive: true });
     this.db = openControlPlaneSqliteDatabase(dbPath, { create: true });
     configureControlPlaneDatabase(this.db);
     migrateControlPlaneDatabaseSchema(this.db);
-    ensureHistoryAnchorSchema(this.db);
+    if (options?.auxOnly) {
+      this.db.exec("PRAGMA foreign_keys = OFF;");
+    }
+    this.db.exec(
+      `CREATE TABLE IF NOT EXISTS invocation_dispatch_jobs (
+        id TEXT PRIMARY KEY,
+        invocation_id TEXT NOT NULL,
+        status TEXT NOT NULL,
+        updated_at INTEGER NOT NULL,
+        payload_json TEXT NOT NULL
+      );`,
+    );
     this.readDb = openControlPlaneSqliteDatabase(dbPath, { readonly: true });
     this.readDb.exec("PRAGMA busy_timeout = 5000;");
     this.readDb.exec("PRAGMA query_only = ON;");
@@ -1590,52 +1598,237 @@ export class SQLiteControlPlaneStore {
     });
   }
 
-  configureHistory(directory: string): void {
-    this.historyReader?.close();
-    this.historyReader = new ControlPlaneHistoryReader(directory);
-  }
-
-  publishHistoryRotation(plan: HistoryRotationPlan, history: ControlPlaneHistoryStore) {
-    return this.relocation().publish(plan, history);
-  }
-
-  removePublishedHistory(publication: HistoricalPublication | readonly HistoricalPublication[], allowed: HistoryRotationPlan, history: ControlPlaneHistoryStore) {
-    return this.relocation().remove(publication, allowed, history);
-  }
-
-  private relocation(): ControlPlaneHistoryRelocation {
-    if (this.historyRelocation) return this.historyRelocation;
-    const read: HistoricalTypedReader = (kind, ids) => {
-      switch (kind) {
-        case "message": return this.readMessages(ids);
-        case "invocation": return this.readInvocations(ids);
-        case "flight": return this.readFlights(ids);
-        case "delivery": return this.readDeliveries(ids);
-        case "delivery_attempt": return this.readDeliveryAttempts(ids);
-        case "collaboration_event": return this.readCollaborationEvents(ids);
-      }
-    };
-    return this.historyRelocation = new ControlPlaneHistoryRelocation(this.db, read);
-  }
-
-  readArchivedMessage(id: string): MessageRecord | undefined { return this.anchoredRecord<MessageRecord>("message", id); }
-
-  private anchoredRecord<T>(kind: string, id: string): T | undefined {
-    const anchor = this.readDb.query<{ location_json: string }>("SELECT location_json FROM broker_history_anchors WHERE kind=?1 AND id=?2").get(kind, id);
-    if (!anchor) return undefined;
-    if (!this.historyReader) throw new Error("historical reader not configured for archived anchor");
-    return this.historyReader.readLocationIfPresent<T>(JSON.parse(anchor.location_json) as HistoricalRecordLocation);
-  }
-
-  private historicalFallback<T>(kind: string, ids: readonly string[], found: Map<string, T>): Map<string, T> {
-    for (const id of ids) {
-      const anchored = this.anchoredRecord<T>(kind, id);
-      if (anchored !== undefined) { found.set(id, anchored); continue; }
-      if (found.has(id) || !this.historyReader) continue;
-      const historical = this.historyReader.read<T>(kind, id);
-      if (historical !== undefined) found.set(id, historical);
+  /**
+   * Disable cross-table foreign key checks when core entities (nodes, actors,
+   * conversations, messages, invocations, flights, deliveries) live in Spine
+   * (`spine.sqlite`) and this database serves auxiliary operational tables only.
+   */
+  enableAuxMode(): void {
+    if (!this.closed) {
+      this.db.exec("PRAGMA foreign_keys = OFF;");
     }
-    return found;
+  }
+
+  /**
+   * Ensure the internal generation-scoped ownership table exists so aux
+   * migration records ownership atomically inside the same SQLite transaction
+   * as every migrated aux write (zero crash window between aux and Spine).
+   */
+  ensureLegacyMigrationAuxOwnershipTable(): void {
+    if (this.closed) return;
+    this.db.exec(
+      `CREATE TABLE IF NOT EXISTS _legacy_migration_aux_ownership (
+        generation_id TEXT NOT NULL,
+        aux_key TEXT NOT NULL,
+        PRIMARY KEY (generation_id, aux_key)
+      );`,
+    );
+  }
+
+  clearLegacyMigrationAuxOwnership(generationId: string): void {
+    if (this.closed) return;
+    this.ensureLegacyMigrationAuxOwnershipTable();
+    this.db.query("DELETE FROM _legacy_migration_aux_ownership WHERE generation_id = ?1").run(generationId);
+  }
+
+  /**
+   * Apply a legacy journal aux entry during one-shot migration without ever
+   * downgrading newer or terminal live rows that preexisted before this migration
+   * generation, while allowing ordered subsequent journal updates to rows owned
+   * by this generation (persisted atomically in `_legacy_migration_aux_ownership`
+   * within the same SQLite transaction).
+   */
+  applyMigratedAuxEntry(entry: BrokerJournalEntry, generationId?: string): boolean {
+    const TERMINAL_DISPATCH_STATES = new Set(["completed", "failed", "cancelled", "abandoned"]);
+    const TERMINAL_ACTION_STATES = new Set(["completed", "failed", "cancelled"]);
+
+    const isOwned = (auxKey: string): boolean => {
+      if (!generationId) return false;
+      return Boolean(
+        queryGet<{ ok: number }, [string, string]>(
+          this.db,
+          "SELECT 1 AS ok FROM _legacy_migration_aux_ownership WHERE generation_id = ?1 AND aux_key = ?2",
+          generationId,
+          auxKey,
+        ),
+      );
+    };
+
+    const markOwned = (auxKey: string): void => {
+      if (!generationId) return;
+      this.db.query(
+        "INSERT OR IGNORE INTO _legacy_migration_aux_ownership (generation_id, aux_key) VALUES (?1, ?2)",
+      ).run(generationId, auxKey);
+    };
+
+    switch (entry.kind) {
+      case "binding.upsert": {
+        const key = `binding:${entry.binding.id}`;
+        const existing = queryGet<{ id: string }, [string]>(
+          this.db,
+          "SELECT id FROM bindings WHERE id = ?1",
+          entry.binding.id,
+        );
+        if (existing && !isOwned(key)) return false;
+        this.upsertBinding(entry.binding);
+        markOwned(key);
+        return true;
+      }
+      case "collaboration.record": {
+        const key = `collab_record:${entry.record.id}`;
+        const existing = queryGet<{ updated_at: number }, [string]>(
+          this.db,
+          "SELECT updated_at FROM collaboration_records WHERE id = ?1",
+          entry.record.id,
+        );
+        if (existing) {
+          const owned = isOwned(key);
+          if (!owned && existing.updated_at >= entry.record.updatedAt) return false;
+          if (owned && existing.updated_at > entry.record.updatedAt) return false;
+        }
+        this.recordCollaborationRecord(entry.record);
+        markOwned(key);
+        return true;
+      }
+      case "collaboration.event.record": {
+        const key = `collab_event:${entry.event.id}`;
+        const existing = queryGet<{ id: string }, [string]>(
+          this.db,
+          "SELECT id FROM collaboration_events WHERE id = ?1",
+          entry.event.id,
+        );
+        if (existing && !isOwned(key)) return false;
+        this.recordCollaborationEvent(entry.event);
+        markOwned(key);
+        return true;
+      }
+      case "delivery.attempt.record": {
+        const key = `delivery_attempt:${entry.attempt.id}`;
+        const existing = queryGet<{ id: string }, [string]>(
+          this.db,
+          "SELECT id FROM delivery_attempts WHERE id = ?1",
+          entry.attempt.id,
+        );
+        if (existing && !isOwned(key)) return false;
+        this.recordDeliveryAttempt(entry.attempt);
+        markOwned(key);
+        return true;
+      }
+      case "durable.action.record": {
+        const key = `durable_action:${entry.action.id}`;
+        const existing = queryGet<{ state: string; updated_at: number }, [string]>(
+          this.db,
+          "SELECT state, updated_at FROM durable_actions WHERE id = ?1",
+          entry.action.id,
+        );
+        if (existing) {
+          const owned = isOwned(key);
+          if (TERMINAL_ACTION_STATES.has(existing.state) && !TERMINAL_ACTION_STATES.has(entry.action.state)) {
+            return false;
+          }
+          if (!owned && existing.updated_at >= entry.action.updatedAt) return false;
+          if (owned && existing.updated_at > entry.action.updatedAt) return false;
+        }
+        this.recordDurableAction(entry.action);
+        markOwned(key);
+        return true;
+      }
+      case "durable.action.heartbeat": {
+        const key = `durable_action:${entry.input.actionId}`;
+        const existing = queryGet<
+          { state: string; lease_generation: number; updated_at: number; lease_expires_at: number | null },
+          [string]
+        >(
+          this.db,
+          "SELECT state, lease_generation, updated_at, lease_expires_at FROM durable_actions WHERE id = ?1",
+          entry.input.actionId,
+        );
+        if (!existing) return false;
+        const incomingExpiresAt = entry.input.heartbeatAt + entry.input.leaseMs;
+        if (TERMINAL_ACTION_STATES.has(existing.state)) return false;
+        if (existing.lease_generation > entry.input.generation) return false;
+        const owned = isOwned(key);
+        if (existing.updated_at > entry.input.heartbeatAt) return false;
+        if (!owned && existing.updated_at === entry.input.heartbeatAt) return false;
+        if (existing.lease_expires_at !== null && existing.lease_expires_at > incomingExpiresAt) return false;
+        if (!owned && existing.lease_expires_at !== null && existing.lease_expires_at >= incomingExpiresAt) return false;
+        const updated = this.heartbeatDurableAction(entry.input) !== null;
+        if (updated) markOwned(key);
+        return updated;
+      }
+      case "durable.attempt.record": {
+        const key = `durable_attempt:${entry.attempt.id}`;
+        const existing = queryGet<{ id: string }, [string]>(
+          this.db,
+          "SELECT id FROM durable_attempts WHERE id = ?1",
+          entry.attempt.id,
+        );
+        if (existing && !isOwned(key)) return false;
+        this.recordDurableAttempt(entry.attempt);
+        markOwned(key);
+        return true;
+      }
+      case "durable.checkpoint.record": {
+        const key = `durable_checkpoint:${entry.checkpoint.actionId}\u0000${entry.checkpoint.name}`;
+        const existing = queryGet<{ name: string }, [string, string]>(
+          this.db,
+          "SELECT name FROM durable_checkpoints WHERE action_id = ?1 AND name = ?2",
+          entry.checkpoint.actionId,
+          entry.checkpoint.name,
+        );
+        if (existing && !isOwned(key)) return false;
+        this.commitDurableCheckpoint(entry.checkpoint);
+        markOwned(key);
+        return true;
+      }
+      case "durable.signal.record": {
+        const key = `durable_signal:${entry.signal.actionId}\u0000${entry.signal.name}`;
+        const existing = queryGet<{ name: string }, [string, string]>(
+          this.db,
+          "SELECT name FROM durable_signals WHERE action_id = ?1 AND name = ?2",
+          entry.signal.actionId,
+          entry.signal.name,
+        );
+        if (existing && !isOwned(key)) return false;
+        this.emitDurableSignal(entry.signal);
+        markOwned(key);
+        return true;
+      }
+      case "invocation.dispatch_job.record": {
+        const key = `dispatch_job:${entry.job.id}`;
+        const existing = queryGet<{ status: string; updated_at: number }, [string]>(
+          this.db,
+          "SELECT status, updated_at FROM invocation_dispatch_jobs WHERE id = ?1",
+          entry.job.id,
+        );
+        const incomingUpdatedAt = entry.job.updatedAt ?? entry.job.createdAt ?? 0;
+        if (existing) {
+          const owned = isOwned(key);
+          if (TERMINAL_DISPATCH_STATES.has(existing.status) && !TERMINAL_DISPATCH_STATES.has(entry.job.state)) {
+            return false;
+          }
+          if (!owned && existing.updated_at >= incomingUpdatedAt) return false;
+          if (owned && existing.updated_at > incomingUpdatedAt) return false;
+        }
+        this.upsertInvocationDispatchJob(entry.job);
+        markOwned(key);
+        return true;
+      }
+      case "scout.dispatch.record": {
+        const key = `scout_dispatch:${entry.dispatch.id}`;
+        const existing = queryGet<{ id: string }, [string]>(
+          this.db,
+          "SELECT id FROM scout_dispatches WHERE id = ?1",
+          entry.dispatch.id,
+        );
+        if (existing && !isOwned(key)) return false;
+        this.recordScoutDispatch(entry.dispatch);
+        markOwned(key);
+        return true;
+      }
+      default:
+        return false;
+    }
   }
 
   get isClosed(): boolean {
@@ -2050,7 +2243,6 @@ export class SQLiteControlPlaneStore {
       clearTimeout(this.flushPendingEventsTimer);
       this.flushPendingEventsTimer = null;
     }
-    this.historyReader?.close();
     this.readDb.close?.();
     this.db.close?.();
   }
@@ -2233,7 +2425,7 @@ export class SQLiteControlPlaneStore {
       };
     }
 
-    const messages = queryAll<MessageRow>(this.readDb, "SELECT * FROM messages WHERE NOT EXISTS (SELECT 1 FROM broker_history_anchors h WHERE h.kind='message' AND h.id=messages.id)");
+    const messages = queryAll<MessageRow>(this.readDb, "SELECT * FROM messages");
     const mentionRows = queryAll<MentionRow>(
       this.readDb,
       "SELECT * FROM message_mentions ORDER BY message_id, actor_id",
@@ -2287,7 +2479,7 @@ export class SQLiteControlPlaneStore {
       snapshot.readCursors[`${cursor.conversationId}\u0000${cursor.actorId}`] = cursor;
     }
 
-    const invocations = queryAll<InvocationRow>(this.readDb, "SELECT * FROM invocations WHERE NOT EXISTS (SELECT 1 FROM broker_history_anchors h WHERE h.kind='invocation' AND h.id=invocations.id)");
+    const invocations = queryAll<InvocationRow>(this.readDb, "SELECT * FROM invocations");
     for (const row of invocations) {
       snapshot.invocations[row.id] = invocationRequestFromRow(row);
     }
@@ -2435,12 +2627,6 @@ export class SQLiteControlPlaneStore {
     );
     const hasEarlier = rows.length > limit;
     const page = rows.slice(0, limit).reverse();
-    for (const row of page) {
-      const historical = this.anchoredRecord<MessageRecord>("message", row.id);
-      if (historical) row.body = options.nativePreview
-        ? Buffer.from(historical.body).subarray(0, NATIVE_READ_THREAD_MAX_MESSAGE_BYTES + 4).toString("utf8")
-        : historical.body;
-    }
 
     return {
       projectionId: options.projectionId,
@@ -3002,8 +3188,7 @@ export class SQLiteControlPlaneStore {
          FROM invocations i
         WHERE i.target_agent_id = ?1
           AND COALESCE(i.state, '') NOT IN ${terminal}
-          AND NOT EXISTS (SELECT 1 FROM flights f WHERE f.invocation_id = i.id AND f.state IN ${terminal})
-          AND NOT EXISTS (SELECT 1 FROM broker_history_anchors a WHERE a.kind = 'invocation' AND a.id = i.id)`,
+          AND NOT EXISTS (SELECT 1 FROM flights f WHERE f.invocation_id = i.id AND f.state IN ${terminal})`,
     ];
     let total = 0;
     for (const sql of queries) {
@@ -3682,7 +3867,6 @@ export class SQLiteControlPlaneStore {
         stringify(nextMessage.metadata),
         nextMessage.createdAt,
       );
-      this.db.query("DELETE FROM broker_history_anchors WHERE kind='message' AND id=?1").run(nextMessage.id);
       this.db.query("DELETE FROM message_mentions WHERE message_id = ?1").run(nextMessage.id);
       for (const mention of nextMessage.mentions ?? []) {
         this.db.query(
@@ -3924,7 +4108,6 @@ export class SQLiteControlPlaneStore {
       stringify(invocation.origin ?? { source: "unknown" }),
       stringify(invocation.trace),
     );
-    this.db.query("DELETE FROM broker_history_anchors WHERE kind='invocation' AND id=?1").run(invocation.id);
     this.recordActivityItem(this.projectInvocationActivity({ ...invocation, messageId: messageId ?? undefined }));
   }
 
@@ -3934,8 +4117,6 @@ export class SQLiteControlPlaneStore {
   }
 
   recordFlight(flight: FlightRecord, options: { preserveCurrent?: boolean } = {}): ThreadEventEnvelope[] {
-    const archivedInvocation = this.anchoredRecord<InvocationRequest>("invocation", flight.invocationId);
-    if (archivedInvocation) this.recordInvocation(archivedInvocation);
     let recorded = flight;
     // One transaction so the flight row and the invocation shadow can never
     // durably diverge — a crash between the two writes would otherwise leave
@@ -4073,6 +4254,143 @@ export class SQLiteControlPlaneStore {
       dispatch.dispatchedAt,
       JSON.stringify(dispatch),
     );
+  }
+
+  listScoutDispatches(options: { limit?: number; askedLabel?: string; invocationId?: string } = {}): ScoutDispatchRecord[] {
+    const limit = Math.max(1, Math.min(500, Math.floor(options.limit ?? 100)));
+    const askedLabel = options.askedLabel?.trim();
+    const invocationId = options.invocationId?.trim();
+    const clauses: string[] = [];
+    const params: Array<string | number> = [];
+    if (askedLabel) {
+      clauses.push(`asked_label = ?${params.length + 1}`);
+      params.push(askedLabel);
+    }
+    if (invocationId) {
+      clauses.push(`invocation_id = ?${params.length + 1}`);
+      params.push(invocationId);
+    }
+    params.push(limit);
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+    const rows = queryAllDynamic<{ payload_json: string }>(
+      this.readDb,
+      `SELECT payload_json FROM scout_dispatches
+       ${where}
+       ORDER BY dispatched_at DESC, id DESC
+       LIMIT ?${params.length}`,
+      params,
+    );
+    const out: ScoutDispatchRecord[] = [];
+    for (const row of rows) {
+      const parsed = parseJson<ScoutDispatchRecord | undefined>(row.payload_json, undefined);
+      if (parsed) out.push(parsed);
+    }
+    return out;
+  }
+
+  listBindings(): ConversationBinding[] {
+    const rows = queryAll<BindingRow>(this.readDb, "SELECT * FROM bindings");
+    return rows.map((row) => ({
+      id: row.id,
+      conversationId: row.conversation_id,
+      platform: row.platform,
+      mode: row.mode,
+      externalChannelId: row.external_channel_id,
+      externalThreadId: row.external_thread_id ?? undefined,
+      metadata: parseJson<Record<string, unknown> | undefined>(row.metadata_json, undefined),
+    }));
+  }
+
+  getCollaborationRecord(recordId: string): CollaborationRecord | undefined {
+    const row = queryGet<CollaborationRecordRow, [string]>(
+      this.readDb,
+      "SELECT * FROM collaboration_records WHERE id = ?1",
+      recordId,
+    );
+    return row ? buildCollaborationRecord(row) : undefined;
+  }
+
+  latestCollaborationEvents(recordIds: readonly string[]): Map<string, CollaborationEvent> {
+    const result = new Map<string, CollaborationEvent>();
+    for (const id of recordIds) {
+      if (!id || result.has(id)) continue;
+      const row = queryGet<CollaborationEventRow, [string]>(
+        this.readDb,
+        `SELECT * FROM collaboration_events
+         WHERE record_id = ?1
+         ORDER BY created_at DESC, id DESC
+         LIMIT 1`,
+        id,
+      );
+      if (row) result.set(id, collaborationEventFromRow(row));
+    }
+    return result;
+  }
+
+  upsertInvocationDispatchJob(job: BrokerInvocationDispatchJob): void {
+    this.db.query(
+      `INSERT OR REPLACE INTO invocation_dispatch_jobs (id, invocation_id, status, updated_at, payload_json)
+       VALUES (?1, ?2, ?3, ?4, ?5)`,
+    ).run(
+      job.id,
+      job.invocationId,
+      job.state,
+      job.updatedAt ?? job.createdAt ?? currentTimestampMs(),
+      JSON.stringify(job),
+    );
+  }
+
+  getInvocationDispatchJob(jobId: string): BrokerInvocationDispatchJob | undefined {
+    const row = queryGet<{ payload_json: string }, [string]>(
+      this.readDb,
+      "SELECT payload_json FROM invocation_dispatch_jobs WHERE id = ?1",
+      jobId,
+    );
+    return row ? parseJson<BrokerInvocationDispatchJob | undefined>(row.payload_json, undefined) : undefined;
+  }
+
+  getInvocationDispatchJobForInvocation(invocationId: string): BrokerInvocationDispatchJob | undefined {
+    const row = queryGet<{ payload_json: string }, [string]>(
+      this.readDb,
+      "SELECT payload_json FROM invocation_dispatch_jobs WHERE invocation_id = ?1 ORDER BY updated_at DESC, id DESC LIMIT 1",
+      invocationId,
+    );
+    return row ? parseJson<BrokerInvocationDispatchJob | undefined>(row.payload_json, undefined) : undefined;
+  }
+
+  listRecoverableInvocationDispatchJobs(options: { limit?: number } = {}): BrokerInvocationDispatchJob[] {
+    const limit = Math.max(1, Math.min(5_000, Math.floor(options.limit ?? 500)));
+    const rows = queryAll<{ payload_json: string }, [number]>(
+      this.readDb,
+      `SELECT payload_json FROM invocation_dispatch_jobs
+       WHERE status NOT IN ('completed', 'failed', 'cancelled', 'abandoned')
+       ORDER BY updated_at ASC, id ASC
+       LIMIT ?1`,
+      limit,
+    );
+    const out: BrokerInvocationDispatchJob[] = [];
+    for (const row of rows) {
+      const parsed = parseJson<BrokerInvocationDispatchJob | undefined>(row.payload_json, undefined);
+      if (parsed) out.push(parsed);
+    }
+    return out;
+  }
+
+  listDurableActions(): DurableAction[] {
+    const rows = queryAll<DurableActionRow>(
+      this.readDb,
+      "SELECT * FROM durable_actions ORDER BY updated_at DESC, id DESC LIMIT 500",
+    );
+    return rows.map((row) => durableActionFromRow(row));
+  }
+
+  listDurableActionsByKind(kind: DurableAction["kind"]): DurableAction[] {
+    const rows = queryAll<DurableActionRow, [string]>(
+      this.readDb,
+      "SELECT * FROM durable_actions WHERE kind = ?1 ORDER BY updated_at DESC, id DESC",
+      kind,
+    );
+    return rows.map((row) => durableActionFromRow(row));
   }
 
   recordCollaborationRecord(record: CollaborationRecord): ThreadEventEnvelope[] {
@@ -4229,13 +4547,43 @@ export class SQLiteControlPlaneStore {
     includeThreads?: boolean;
     orderByCreatedAt?: boolean;
     afterCreatedAt?: number;
+    orderByUpdatedAt?: boolean;
+    afterUpdatedAt?: number;
     afterId?: string;
+    updatedAfter?: number;
     limit?: number;
     kind?: CollaborationRecord["kind"];
     state?: string;
     ownerId?: string;
     nextMoveOwnerId?: string;
   } = {}): CollaborationRecord[] {
+    const isValidTs = (value: unknown): value is number => (
+      typeof value === "number" && Number.isSafeInteger(value)
+    );
+    if (options.orderByCreatedAt && options.orderByUpdatedAt) {
+      throw new Error("Collaboration record pagination cannot combine orderByCreatedAt=true and orderByUpdatedAt=true.");
+    }
+    if (options.afterCreatedAt != null && options.afterUpdatedAt != null) {
+      throw new Error("Collaboration record pagination cannot combine afterCreatedAt and afterUpdatedAt cursors.");
+    }
+    if (options.updatedAfter != null && !isValidTs(options.updatedAfter)) {
+      throw new Error("updatedAfter must be a valid integer timestamp.");
+    }
+    if (options.afterCreatedAt != null) {
+      if (!isValidTs(options.afterCreatedAt) || !options.orderByCreatedAt || !options.afterId?.trim()) {
+        throw new Error("A creation-order cursor requires orderByCreatedAt=true, a valid integer timestamp, and a record ID.");
+      }
+    } else if (options.afterUpdatedAt != null) {
+      if (!isValidTs(options.afterUpdatedAt) || !options.orderByUpdatedAt || !options.afterId?.trim()) {
+        throw new Error("An update-order cursor requires orderByUpdatedAt=true, a valid integer timestamp, and a record ID.");
+      }
+    } else if (options.afterId != null) {
+      if (options.orderByUpdatedAt) {
+        throw new Error("An update-order cursor requires orderByUpdatedAt=true, a valid integer timestamp, and a record ID.");
+      }
+      throw new Error("A creation-order cursor requires orderByCreatedAt=true, a valid integer timestamp, and a record ID.");
+    }
+
     const filters: string[] = [];
     const values: Array<string | number> = [];
 
@@ -4247,8 +4595,15 @@ export class SQLiteControlPlaneStore {
         : `conversation_id = ${slot}`);
     }
     if (options.afterCreatedAt != null) {
-      values.push(options.afterCreatedAt, options.afterId ?? "");
+      values.push(options.afterCreatedAt, options.afterId!);
       filters.push(`(created_at > ?${values.length - 1} OR (created_at = ?${values.length - 1} AND id > ?${values.length}))`);
+    }
+    if (options.afterUpdatedAt != null && (options.updatedAfter == null || options.afterUpdatedAt >= options.updatedAfter)) {
+      values.push(options.afterUpdatedAt, options.afterId!);
+      filters.push(`(updated_at, id) > (?${values.length - 1}, ?${values.length})`);
+    } else if (options.updatedAfter != null) {
+      values.push(options.updatedAfter);
+      filters.push(`updated_at >= ?${values.length}`);
     }
 
     if (options.kind) {
@@ -4269,17 +4624,56 @@ export class SQLiteControlPlaneStore {
     }
 
     const limit = options.limit ?? 200;
+    const orderBy = options.orderByCreatedAt
+      ? "ORDER BY created_at ASC, id ASC"
+      : options.orderByUpdatedAt
+        ? "ORDER BY updated_at ASC, id ASC"
+        : "ORDER BY updated_at DESC";
     const sql = [
       "SELECT * FROM collaboration_records",
       filters.length ? `WHERE ${filters.join(" AND ")}` : "",
-      options.orderByCreatedAt ? "ORDER BY created_at ASC, id ASC" : "ORDER BY updated_at DESC",
+      orderBy,
       `LIMIT ?${values.length + 1}`,
     ].filter(Boolean).join(" ");
     const rows = queryAll<CollaborationRecordRow, Array<string | number>>(this.readDb, sql, ...values, limit);
     return rows.map(buildCollaborationRecord);
   }
 
-  listCollaborationEvents(options: { limit?: number; recordId?: string } = {}): CollaborationEvent[] {
+  countCollaborationRecords(): number {
+    const row = queryGet<{ count: number }>(
+      this.readDb,
+      "SELECT COUNT(*) AS count FROM collaboration_records",
+    );
+    return row?.count ?? 0;
+  }
+
+  listCollaborationEvents(options: {
+    limit?: number;
+    recordId?: string;
+    orderByCreatedAt?: boolean;
+    afterCreatedAt?: number;
+    afterId?: string;
+    beforeCreatedAt?: number;
+    beforeId?: string;
+  } = {}): CollaborationEvent[] {
+    const isValidTs = (value: unknown): value is number => (
+      typeof value === "number" && Number.isFinite(value) && (!Number.isInteger(value) || Number.isSafeInteger(value))
+    );
+    const hasAfter = options.afterCreatedAt != null || options.afterId != null;
+    const hasBefore = options.beforeCreatedAt != null || options.beforeId != null;
+    if (hasAfter && hasBefore) {
+      throw new Error("Collaboration event pagination cannot combine after and before cursors.");
+    }
+    if (hasBefore && options.orderByCreatedAt) {
+      throw new Error("A descending before cursor cannot be combined with orderByCreatedAt=true.");
+    }
+    if (hasAfter && (!isValidTs(options.afterCreatedAt) || !options.orderByCreatedAt || !options.afterId?.trim())) {
+      throw new Error("A creation-order cursor requires orderByCreatedAt=true, a valid timestamp, and an event ID.");
+    }
+    if (hasBefore && (!isValidTs(options.beforeCreatedAt) || !options.beforeId?.trim())) {
+      throw new Error("A descending before cursor requires a valid timestamp and an event ID.");
+    }
+
     const filters: string[] = [];
     const values: Array<string | number> = [];
 
@@ -4287,12 +4681,20 @@ export class SQLiteControlPlaneStore {
       filters.push(`record_id = ?${values.length + 1}`);
       values.push(options.recordId);
     }
+    if (options.afterCreatedAt != null) {
+      values.push(options.afterCreatedAt, options.afterId!);
+      filters.push(`(created_at > ?${values.length - 1} OR (created_at = ?${values.length - 1} AND id > ?${values.length}))`);
+    }
+    if (options.beforeCreatedAt != null) {
+      values.push(options.beforeCreatedAt, options.beforeId!);
+      filters.push(`(created_at < ?${values.length - 1} OR (created_at = ?${values.length - 1} AND id < ?${values.length}))`);
+    }
 
     const limit = options.limit ?? 200;
     const sql = [
       "SELECT * FROM collaboration_events",
       filters.length ? `WHERE ${filters.join(" AND ")}` : "",
-      "ORDER BY created_at DESC",
+      options.orderByCreatedAt ? "ORDER BY created_at ASC, id ASC" : "ORDER BY created_at DESC, id DESC",
       `LIMIT ?${values.length + 1}`,
     ].filter(Boolean).join(" ");
     const rows = queryAll<CollaborationEventRow, Array<string | number>>(this.readDb, sql, ...values, limit);
@@ -4440,20 +4842,9 @@ export class SQLiteControlPlaneStore {
     if (!invocation) return { invocation: null, flight: null, deliveries: [] };
     const shadow = this.readDb.query<{ flight_id: string | null }>("SELECT flight_id FROM invocations WHERE id=?1").get(invocationId)?.flight_id;
     const latest = shadow ?? this.readDb.query<{ id: string }>("SELECT id FROM flights WHERE invocation_id=?1 ORDER BY rowid DESC LIMIT 1").get(invocationId)?.id;
-    let flight = latest ? this.readFlights([latest]).get(latest) ?? null : null;
-    if (!flight && this.historyReader) {
-      const location = this.historyReader.page({ kind: "flight", invocationId, order: "desc", limit: 1 })[0];
-      if (location) flight = this.historyReader.readLocationIfPresent<FlightRecord>(location) ?? null;
-    }
-    const deliveries = new Map(this.listDeliveries({ invocationId, limit: 500 }).map(delivery => [delivery.id, delivery]));
-    for (const location of this.historyReader?.page({ kind: "delivery", invocationId, limit: 500 }) ?? []) {
-      if (deliveries.size >= 500) break;
-      if (!deliveries.has(location.id)) {
-        const archived = this.historyReader!.readLocationIfPresent<DeliveryIntent>(location);
-        if (archived) deliveries.set(location.id, archived);
-      }
-    }
-    return { invocation, flight, deliveries: [...deliveries.values()] };
+    const flight = latest ? this.readFlights([latest]).get(latest) ?? null : null;
+    const deliveries = this.listDeliveries({ invocationId, limit: 500 });
+    return { invocation, flight, deliveries };
   }
 
   referencedAttachmentHashes(candidates: ReadonlySet<string>): Set<string> {
@@ -4516,7 +4907,7 @@ export class SQLiteControlPlaneStore {
         ));
       }
     }
-    return this.historicalFallback("message", ids, found);
+    return found;
   }
 
   readInvocations(ids: readonly string[]): Map<string, InvocationRequest> {
@@ -4531,7 +4922,7 @@ export class SQLiteControlPlaneStore {
         found.set(row.id, invocationRequestFromRow(row));
       }
     }
-    return this.historicalFallback("invocation", ids, found);
+    return found;
   }
 
   readFlights(ids: readonly string[]): Map<string, FlightRecord> {
@@ -4546,7 +4937,7 @@ export class SQLiteControlPlaneStore {
         found.set(row.id, flightRecordFromRow(row));
       }
     }
-    return this.historicalFallback("flight", ids, found);
+    return found;
   }
 
   readDeliveries(ids: readonly string[]): Map<string, DeliveryIntent> {
@@ -4561,7 +4952,7 @@ export class SQLiteControlPlaneStore {
         found.set(row.id, deliveryIntentFromRow(row));
       }
     }
-    return this.historicalFallback("delivery", ids, found);
+    return found;
   }
 
   readDeliveryAttempts(ids: readonly string[]): Map<string, DeliveryAttempt> {
@@ -4576,7 +4967,7 @@ export class SQLiteControlPlaneStore {
         found.set(row.id, deliveryAttemptFromRow(row));
       }
     }
-    return this.historicalFallback("delivery_attempt", ids, found);
+    return found;
   }
 
   readCollaborationEvents(ids: readonly string[]): Map<string, CollaborationEvent> {
@@ -4591,7 +4982,7 @@ export class SQLiteControlPlaneStore {
         found.set(row.id, collaborationEventFromRow(row));
       }
     }
-    return this.historicalFallback("collaboration_event", ids, found);
+    return found;
   }
 
   updateDeliveryStatus(
@@ -4877,8 +5268,8 @@ export class SQLiteControlPlaneStore {
     const leaseExpiresAt = input.heartbeatAt + input.leaseMs;
     const result = this.db.query(
       `UPDATE durable_actions
-       SET lease_expires_at = ?4,
-           updated_at = ?5
+       SET lease_expires_at = MAX(COALESCE(lease_expires_at, 0), ?4),
+           updated_at = MAX(updated_at, ?5)
        WHERE id = ?1
          AND lease_owner = ?2
          AND lease_generation = ?3

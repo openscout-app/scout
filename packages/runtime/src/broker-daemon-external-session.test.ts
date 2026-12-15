@@ -122,7 +122,7 @@ test.each([false, true])("existing MCP identity attaches isolated mailboxes and 
   expect(results.items[0]!.body).toContain("Connection confirmed");
   await broker.postJson(h.baseUrl, "/v1/external-sessions/ack", { ownerId: "operator", sessionId: sender.sessionId, deliveryId: results.items[0]!.deliveryId });
   expect((await pollSender()).items).toHaveLength(0);
-  const snapshot = await broker.getJson<{ agents: Record<string, unknown> }>(h.baseUrl, "/v1/snapshot?scope=agents");
+  const snapshot = await broker.readSnapshot<{ agents: Record<string, unknown> }>(h.baseUrl);
   // Attachment preserves an existing integration card, and never creates one
   // per session or invents a card for an MCP-only identity.
   expect(Object.keys(snapshot.agents).filter(id => id.startsWith("devin_cloud"))).toEqual(hasCard ? ["devin_cloud"] : []);

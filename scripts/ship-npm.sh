@@ -88,9 +88,13 @@ export OPENSCOUT_SKIP_SCOUTD=1
 # npm can accept an upload and keep it in processing for more than a minute.
 # Keep this bounded, but long enough for the accepted artifact to become
 # observable before the fail-closed partial-set rule ends the authority session.
+NPM_DIST_TAG_VERIFY_DELAY_EXPLICIT=0
+if [[ -n "${NPM_DIST_TAG_VERIFY_DELAY_SECONDS:-}" ]]; then
+  NPM_DIST_TAG_VERIFY_DELAY_EXPLICIT=1
+fi
 NPM_DIST_TAG_VERIFY_ATTEMPTS="${NPM_DIST_TAG_VERIFY_ATTEMPTS:-120}"
 NPM_DIST_TAG_VERIFY_DELAY_SECONDS="${NPM_DIST_TAG_VERIFY_DELAY_SECONDS:-5}"
-NPM_REGISTRY_VERIFY_TIMEOUT_SECONDS="${NPM_REGISTRY_VERIFY_TIMEOUT_SECONDS:-600}"
+NPM_REGISTRY_VERIFY_TIMEOUT_SECONDS="${NPM_REGISTRY_VERIFY_TIMEOUT_SECONDS:-1800}"
 for setting in NPM_DIST_TAG_VERIFY_ATTEMPTS NPM_REGISTRY_VERIFY_TIMEOUT_SECONDS; do
   [[ "${!setting}" =~ ^[1-9][0-9]*$ ]] || { echo "ERROR: $setting must be a positive integer" >&2; exit 1; }
 done
@@ -123,6 +127,9 @@ trap cleanup EXIT
 # Scoped registry settings take precedence over npm's default --registry.
 # Pin both for every package read and mutation, including inherited logins.
 NPM_READ_ARGS=(--registry "$NPM_REGISTRY_URL" "--@openscout:registry=$NPM_REGISTRY_URL")
+# Revalidate cached metadata on registry reads so an inherited prefer-offline
+# setting cannot turn a previously missing version into a persistent local hit.
+NPM_ONLINE_READ_ARGS=("${NPM_READ_ARGS[@]}" --prefer-online --prefer-offline=false --offline=false)
 PACKAGE_NAMES=()
 PACKAGE_VERSIONS=()
 PACKAGE_EXISTS=()
@@ -226,7 +233,7 @@ npm_view_field() {
   local field="$2"
   local error_file="$STATE_DIR/npm-view-error"
   local value
-  if ! value=$(npm view "$identity" "$field" "${NPM_READ_ARGS[@]}" 2>"$error_file"); then
+  if ! value=$(npm view "$identity" "$field" "${NPM_ONLINE_READ_ARGS[@]}" 2>"$error_file"); then
     echo "ERROR: npm view ${identity} ${field} failed: $(<"$error_file")" >&2
     exit 1
   fi
@@ -241,7 +248,7 @@ inspect_exact_artifact() {
   local error_file="$STATE_DIR/npm-view-error"
   local observed diagnostic published_sha published_repository integrity expected_integrity
 
-  if observed=$(npm view "$identity" version "${NPM_READ_ARGS[@]}" 2>"$error_file"); then
+  if observed=$(npm view "$identity" version "${NPM_ONLINE_READ_ARGS[@]}" 2>"$error_file"); then
     if [[ "$observed" != "$version" ]]; then
       echo "ERROR: npm returned ${observed} for ${identity}" >&2
       exit 1
@@ -369,7 +376,7 @@ inspect_registry_state() {
     inspect_exact_artifact "$index"
     name="${PACKAGE_NAMES[$index]}"
     PACKAGE_UNPUBLISHED[$index]=0
-    if latest=$(npm view "$name" "dist-tags.${FINAL_NPM_TAG}" "${NPM_READ_ARGS[@]}" 2>"$error_file"); then
+    if latest=$(npm view "$name" "dist-tags.${FINAL_NPM_TAG}" "${NPM_ONLINE_READ_ARGS[@]}" 2>"$error_file"); then
       PACKAGE_CHANNEL[$index]="$latest"
     elif [[ "$(<"$error_file")" == *"code E404"* && "${PACKAGE_EXISTS[$index]}" == "0" ]]; then
       # Trusted publishing is configured on an existing package, so a hosted
@@ -705,7 +712,7 @@ assert_optional_platform_packages_published() {
   error_file="$STATE_DIR/npm-optional-dep-error"
   while IFS=$'\t' read -r dep_name dep_version; do
     [[ -n "$dep_name" ]] || continue
-    if ! observed=$(npm view "${dep_name}@${dep_version}" version "${NPM_READ_ARGS[@]}" 2>"$error_file"); then
+    if ! observed=$(npm view "${dep_name}@${dep_version}" version "${NPM_ONLINE_READ_ARGS[@]}" 2>"$error_file"); then
       echo "ERROR: pinned platform optionalDependency ${dep_name}@${dep_version} is not published on npm yet." >&2
       echo "ERROR: publish ${dep_name}@${dep_version} first (release-scoutd-npm.yml or scripts/ship-scoutd-npm.sh), then retry." >&2
       exit 1
@@ -795,54 +802,119 @@ prepare_release_tarballs() {
   done
 }
 
+# Gentle stepped backoff for registry propagation checks unless the caller
+# pinned NPM_DIST_TAG_VERIFY_DELAY_SECONDS explicitly.
+propagation_poll_delay() {
+  local attempt="$1"
+  if [[ "$NPM_DIST_TAG_VERIFY_DELAY_EXPLICIT" == "1" ]]; then
+    printf '%s' "$NPM_DIST_TAG_VERIFY_DELAY_SECONDS"
+    return
+  fi
+  if ((attempt <= 12)); then
+    printf '5'
+  elif ((attempt <= 24)); then
+    printf '10'
+  elif ((attempt <= 48)); then
+    printf '20'
+  else
+    printf '30'
+  fi
+}
+
 # Revalidate cached metadata on every poll; an inherited prefer-offline setting
 # must not turn a previously missing version into a persistent local result.
 # npm's own retry loop is disabled here so this loop owns the bounded wait.
-wait_for_registry_value() {
-  local identity="$1" field="$2" expected="$3"
+#
+# Usage: wait_for_registry_values <field> <identity1> <expected1> [<identity2> <expected2> ...]
+wait_for_registry_values() {
+  local field="$1"
+  shift
+  local identities=() expected_values=() pending=() next_pending=() diagnostics=()
   local error_file="$STATE_DIR/npm-propagation-error"
-  local observed="" diagnostic="" attempt status delay remaining fetch_timeout
+  local idx=0
+  while [[ "$#" -gt 0 ]]; do
+    identities[$idx]="$1"
+    expected_values[$idx]="$2"
+    pending+=("$idx")
+    diagnostics[$idx]=""
+    idx=$((idx + 1))
+    shift 2
+  done
+  ((${#pending[@]} > 0)) || return 0
+
+  local attempt=0 observed="" diagnostic="" status delay remaining fetch_timeout
+  local identity expected pending_idx
   local started=$SECONDS
   for ((attempt = 1; attempt <= NPM_DIST_TAG_VERIFY_ATTEMPTS; attempt += 1)); do
     remaining=$((NPM_REGISTRY_VERIFY_TIMEOUT_SECONDS - (SECONDS - started)))
     ((remaining > 0)) || break
-    fetch_timeout=10000
-    ((remaining >= 10)) || fetch_timeout=$((remaining * 1000))
-    if observed=$(npm view "$identity" "$field" "${NPM_READ_ARGS[@]}" \
-      --prefer-online --prefer-offline=false --offline=false \
-      --fetch-retries=0 "--fetch-timeout=$fetch_timeout" 2>"$error_file"); then
-      [[ "$observed" == "$expected" ]] && return 0
-      diagnostic="registry returned '${observed:-unset}', expected '$expected'"
-      # An exact-version query must never resolve to another identity.
-      if [[ "$field" == "version" && -n "$observed" ]]; then
-        echo "ERROR: npm view ${identity} ${field}: ${diagnostic}" >&2
-        exit 1
+
+    next_pending=()
+    for pending_idx in "${pending[@]}"; do
+      identity="${identities[$pending_idx]}"
+      expected="${expected_values[$pending_idx]}"
+      remaining=$((NPM_REGISTRY_VERIFY_TIMEOUT_SECONDS - (SECONDS - started)))
+      if ((remaining <= 0)); then
+        next_pending+=("$pending_idx")
+        continue
       fi
-    else
-      status=$?
-      diagnostic="$(<"$error_file")"
-      if [[ "$diagnostic" =~ E404|404.Not.Found|No.match.found.for.version|is.not.in.this.registry ]]; then
-        echo "  ${identity} ${field}: registry reports not found (propagation pending)"
-      elif [[ "$diagnostic" =~ E429|E5[0-9][0-9]|ETIMEDOUT|ESOCKETTIMEDOUT|ECONNRESET|ECONNREFUSED|EAI_AGAIN|ENETUNREACH ]]; then
-        echo "  ${identity} ${field}: transient registry read failure: ${diagnostic}" >&2
+      fetch_timeout=10000
+      ((remaining >= 10)) || fetch_timeout=$((remaining * 1000))
+      if observed=$(npm view "$identity" "$field" "${NPM_ONLINE_READ_ARGS[@]}" \
+        --fetch-retries=0 "--fetch-timeout=$fetch_timeout" 2>"$error_file"); then
+        if [[ "$observed" == "$expected" ]]; then
+          echo "  ✓ ${identity} ${field} observed on npm (${observed})"
+          continue
+        fi
+        diagnostic="registry returned '${observed:-unset}', expected '$expected'"
+        diagnostics[$pending_idx]="$diagnostic"
+        # An exact-version query must never resolve to another identity.
+        if [[ "$field" == "version" && -n "$observed" ]]; then
+          echo "ERROR: npm view ${identity} ${field}: ${diagnostic}" >&2
+          exit 1
+        fi
       else
-        echo "ERROR: npm view ${identity} ${field} failed after publication (exit ${status}): ${diagnostic:-no diagnostic returned}" >&2
-        exit 1
+        status=$?
+        diagnostic="$(<"$error_file")"
+        diagnostics[$pending_idx]="$diagnostic"
+        if [[ "$diagnostic" =~ E404|404.Not.Found|No.match.found.for.version|is.not.in.this.registry ]]; then
+          echo "  ${identity} ${field}: registry reports not found (propagation pending)"
+        elif [[ "$diagnostic" =~ E429|E5[0-9][0-9]|ETIMEDOUT|ESOCKETTIMEDOUT|ECONNRESET|ECONNREFUSED|EAI_AGAIN|ENETUNREACH ]]; then
+          echo "  ${identity} ${field}: transient registry read failure: ${diagnostic}" >&2
+        else
+          echo "ERROR: npm view ${identity} ${field} failed after publication (exit ${status}): ${diagnostic:-no diagnostic returned}" >&2
+          exit 1
+        fi
       fi
+      next_pending+=("$pending_idx")
+    done
+
+    if ((${#next_pending[@]} == 0)); then
+      return 0
     fi
+    pending=("${next_pending[@]}")
+
     if ((attempt >= NPM_DIST_TAG_VERIFY_ATTEMPTS || SECONDS - started >= NPM_REGISTRY_VERIFY_TIMEOUT_SECONDS)); then
       break
     fi
-    echo "  waiting for ${identity} ${field} registry propagation (${attempt}/${NPM_DIST_TAG_VERIFY_ATTEMPTS})…"
     remaining=$((NPM_REGISTRY_VERIFY_TIMEOUT_SECONDS - (SECONDS - started)))
-    delay=$NPM_DIST_TAG_VERIFY_DELAY_SECONDS
+    delay=$(propagation_poll_delay "$attempt")
     ((delay <= remaining)) || delay=$remaining
+    echo "  waiting ${delay}s for ${#pending[@]} package(s) ${field} registry propagation (${attempt}/${NPM_DIST_TAG_VERIFY_ATTEMPTS})…"
     sleep "$delay"
     ((SECONDS - started < NPM_REGISTRY_VERIFY_TIMEOUT_SECONDS)) || break
   done
-  echo "ERROR: ${identity} ${field} was not observable after publication (${attempt} attempts, $((SECONDS - started)) seconds): ${diagnostic}" >&2
+
+  for pending_idx in "${pending[@]}"; do
+    echo "ERROR: ${identities[$pending_idx]} ${field} was not observable after publication (${attempt} attempts, $((SECONDS - started)) seconds): ${diagnostics[$pending_idx]}" >&2
+  done
   echo "The upload may already be accepted. Preserve the release receipt and inspect registry state before recovery; do not re-upload automatically." >&2
   exit 1
+}
+
+wait_for_registry_value() {
+  local identity="$1" field="$2" expected="$3"
+  wait_for_registry_values "$field" "$identity" "$expected"
 }
 
 wait_for_exact_artifact() {
@@ -850,11 +922,23 @@ wait_for_exact_artifact() {
   wait_for_registry_value "${PACKAGE_NAMES[$index]}@${PACKAGE_VERSIONS[$index]}" version "${PACKAGE_VERSIONS[$index]}"
 }
 
+wait_for_exact_artifacts() {
+  local args=() index
+  for index in "$@"; do
+    args+=("${PACKAGE_NAMES[$index]}@${PACKAGE_VERSIONS[$index]}" "${PACKAGE_VERSIONS[$index]}")
+  done
+  ((${#args[@]} > 0)) || return 0
+  wait_for_registry_values version "${args[@]}"
+}
+
 publish_missing_artifacts() {
   local index name version tarball
+  local uploaded_indices=()
   # Promotion and verification of a pair already on npm never reach this point,
   # so resuming a local release needs no flag; a new local upload does.
   [[ "$PUBLICATION_AUTHORITY" == "local-signed" ]] && assert_local_upload_allowed
+  # Upload all missing pre-packed tarballs in dependency order first, then wait
+  # for registry propagation across the newly uploaded set in one unified loop.
   for index in "${!PUBLISH_PACKAGES[@]}"; do
     if [[ "${PACKAGE_EXISTS[$index]}" == "1" ]]; then
       echo "  ✓ ${PACKAGE_NAMES[$index]}@${PACKAGE_VERSIONS[$index]} already matches ${release_sha}"
@@ -871,15 +955,30 @@ publish_missing_artifacts() {
     fi
     run_npm_mutation publish "$tarball" --access public --tag "$PUBLISH_NPM_TAG" \
       "${NPM_READ_ARGS[@]}"
-    wait_for_exact_artifact "$index"
-    # Verify each immutable upload before attempting the next one. A bad first
-    # artifact must stop the train before it can poison the rest of the set.
-    inspect_exact_artifact "$index"
+    uploaded_indices+=("$index")
   done
+
+  if ((${#uploaded_indices[@]} > 0)); then
+    echo ""
+    echo "Verifying registry propagation for ${#uploaded_indices[@]} uploaded package(s)…"
+    wait_for_exact_artifacts "${uploaded_indices[@]}"
+    for index in "${uploaded_indices[@]}"; do
+      inspect_exact_artifact "$index"
+    done
+  fi
 }
 
 wait_for_final_tag() {
   wait_for_registry_value "$1" "dist-tags.${FINAL_NPM_TAG}" "$2"
+}
+
+wait_for_final_tags() {
+  local args=() index
+  for index in "${!PUBLISH_PACKAGES[@]}"; do
+    args+=("${PACKAGE_NAMES[$index]}" "${PACKAGE_VERSIONS[$index]}")
+  done
+  ((${#args[@]} > 0)) || return 0
+  wait_for_registry_values "dist-tags.${FINAL_NPM_TAG}" "${args[@]}"
 }
 
 promote_package_set() {
@@ -887,11 +986,9 @@ promote_package_set() {
   if [[ "$DIRECT_FINAL_PUBLISH" == "1" ]]; then
     echo ""
     echo "Verifying direct OIDC publication to ${FINAL_NPM_TAG}…"
+    wait_for_final_tags
     for index in "${!PUBLISH_PACKAGES[@]}"; do
-      name="${PACKAGE_NAMES[$index]}"
-      version="${PACKAGE_VERSIONS[$index]}"
-      wait_for_final_tag "$name" "$version"
-      echo "  ✓ ${name}@${version} (${FINAL_NPM_TAG})"
+      echo "  ✓ ${PACKAGE_NAMES[$index]}@${PACKAGE_VERSIONS[$index]} (${FINAL_NPM_TAG})"
     done
     return
   fi
@@ -905,8 +1002,10 @@ promote_package_set() {
       run_npm_mutation dist-tag add "${name}@${version}" "$FINAL_NPM_TAG" \
         "${NPM_READ_ARGS[@]}"
     fi
-    wait_for_final_tag "$name" "$version"
-    echo "  ✓ ${name}@${version} (${FINAL_NPM_TAG})"
+  done
+  wait_for_final_tags
+  for index in "${!PUBLISH_PACKAGES[@]}"; do
+    echo "  ✓ ${PACKAGE_NAMES[$index]}@${PACKAGE_VERSIONS[$index]} (${FINAL_NPM_TAG})"
   done
 
   # A leftover version-specific staging tag is harmless, but remove it once the
@@ -915,7 +1014,7 @@ promote_package_set() {
   for index in "${!PUBLISH_PACKAGES[@]}"; do
     name="${PACKAGE_NAMES[$index]}"
     version="${PACKAGE_VERSIONS[$index]}"
-    staged=$(npm view "$name" "dist-tags.${STAGING_NPM_TAG}" "${NPM_READ_ARGS[@]}" 2>/dev/null || true)
+    staged=$(npm view "$name" "dist-tags.${STAGING_NPM_TAG}" "${NPM_ONLINE_READ_ARGS[@]}" 2>/dev/null || true)
     if [[ "$staged" == "$version" ]]; then
       if ! run_npm_mutation dist-tag rm "$name" "$STAGING_NPM_TAG" \
         "${NPM_READ_ARGS[@]}"; then

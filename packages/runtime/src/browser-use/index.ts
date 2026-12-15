@@ -7,7 +7,31 @@ export {
   type ScoutDesktopRelayInfo,
   type ScoutDesktopTarget,
 } from "./scout-desktop.js";
-export { createScoutNativeBrowserAdapter, type ScoutNativeBrowserOptions } from "./scout-native.js";
+export {
+  DEFAULT_SCOUT_CHROME_PROFILE_DIRECTORY,
+  classifyMacOsAppBundle,
+  classifyRegularChromeProfileScope,
+  createScoutNativeBrowserAdapter,
+  ensureScoutChromeProfile,
+  isDedicatedScoutDirectoryName,
+  isForeignUserDataDir,
+  isPersonalChromeDirectoryName,
+  isPersonalGoogleChromeBundle,
+  parseBinaryPlistBundleId,
+  parseXmlPlistBundleId,
+  readDevToolsActivePortInfo,
+  readRegularChromeProfiles,
+  resolveChromeBinary,
+  resolveManagedChromeBinary,
+  validateChromeProfileDirectory,
+  validateManagedProfileName,
+  wsUrlMatchesEndpoint,
+  type EnsureScoutChromeProfileOptions,
+  type EnsuredScoutChromeProfile,
+  type MacOsAppBundleIdentity,
+  type ManagedChromeBinaryResolution,
+  type ScoutNativeBrowserOptions,
+} from "./scout-native.js";
 export { createScoutSafariAdapter, type ScoutSafariAdapterOptions } from "./scout-safari.js";
 export { createBrowserUseAdapter, type BrowserUseAdapterOptions } from "./browser-use.js";
 export {

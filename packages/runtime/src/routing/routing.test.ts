@@ -205,9 +205,23 @@ describe("chunk fallback and refresh", () => {
   test("broker source resets a future cursor and commits it only after successful refresh", async () => {
     const s = store(); s.setMeta("extractor", ROUTE_EXTRACTOR_VERSION); s.setCursor("broker", Date.now() + 100_000);
     const paths: string[] = [];
-    const read = (async (path: string) => { paths.push(path); return path === "/v1/node" ? { id: "mini", name: "mini" } : path.startsWith("/v1/aliases") ? { bindings: [] } : snapshot("/repo/a"); }) as RoutingRead;
+    const snap = snapshot("/repo/a");
+    const read = (async (path: string) => {
+      paths.push(path);
+      if (path === "/v1/node") return { id: "mini", name: "mini" };
+      if (path.startsWith("/v1/nodes")) return { items: Object.values(snap.nodes), hasMore: false, nextCursor: null };
+      if (path.startsWith("/v1/actor")) return { items: Object.values(snap.agents), hasMore: false, nextCursor: null };
+      if (path.startsWith("/v1/endpoint")) return { items: Object.values(snap.endpoints), hasMore: false, nextCursor: null };
+      if (path.startsWith("/v1/invocation")) return { items: Object.values(snap.invocations), hasMore: false, nextCursor: null };
+      if (path.startsWith("/v1/messages")) return Object.values(snap.messages);
+      if (path.startsWith("/v1/aliases")) return { bindings: [] };
+      throw new Error(`Unexpected path: ${path}`);
+    }) as RoutingRead;
     const result = await readRoutingBrokerSource(s, "unused", false, read);
-    expect(paths).toContain("/v1/snapshot"); expect(result.full).toBe(true);
+    expect(paths.some((p) => p.startsWith("/v1/snapshot"))).toBe(false);
+    expect(paths.some((p) => p.startsWith("/v1/nodes"))).toBe(true);
+    expect(paths.some((p) => p.startsWith("/v1/messages"))).toBe(true);
+    expect(result.full).toBe(true);
     expect(s.cursor("broker", 0)).toBeGreaterThan(Date.now());
     expect(result.warnings).toContain("Reset stale broker cursor");
   });

@@ -17,7 +17,7 @@ import {
   type ScoutDeliverRequest,
 } from "@openscout/protocol";
 
-import type { BrokerJournalEntry } from "./broker-journal.js";
+import type { BrokerJournalEntry } from "./broker-mutations.js";
 import { planReadyWorkItem, TASK_READY_PRIOR_ACCEPTANCE_KEY } from "./broker-task-ready.js";
 
 type DurableStore = {
@@ -364,6 +364,7 @@ export class BrokerWorkItemStore {
       const latest = this.options.newestFlightForWork?.(intent.workId) ?? flight;
       const current = this.options.durableCurrentFlight?.(latest.invocationId) ?? this.options.runtime.flightForInvocation(latest.invocationId);
       if (current?.id !== latest.id || record.kind !== "work_item" || workItemProtected(record)
+        || (latest.state === "failed" && record.state === "waiting" && record.waitingOn && !isFailedWork(record))
         || (latest.id !== flight.id && record.metadata?.lastFlightId === latest.id && record.metadata?.lastFlightState === latest.state)
         || record.updatedAt > intent.at || workRecordHash(record) !== intent.expectedRecordHash) {
         const acknowledged = { ...flight, metadata: { ...flight.metadata,
@@ -378,7 +379,7 @@ export class BrokerWorkItemStore {
       const now = intent.at;
       const promotedRecord = projectWorkFlight(record, latest, now, { operatorActorId: this.options.operatorActorId });
       const nextEventKind = latest.state === "completed" ? promotedRecord.state === "review" ? "review_requested" : "done"
-        : latest.state === "failed" ? "waiting" : latest.state === "cancelled" ? "cancelled" : "progressed";
+        : latest.state === "failed" || latest.state === "cancelled" ? "cancelled" : "progressed";
       const summary = promotedRecord.progress?.summary;
 
       const placed = this.options.placeWorkChange?.(record, promotedRecord, {

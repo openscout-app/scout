@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { brotliDecompressSync, gunzipSync } from "node:zlib";
 import { closeSync, constants, fstatSync, openSync, readSync, realpathSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
@@ -13,6 +14,12 @@ import {
 } from "@openscout/protocol";
 import * as z from "zod/v4";
 import SCOUT_MCP_APP_HTML_SHA256 from "./apps/html/manifest.json";
+import {
+  checkpointReviewToolResult,
+  checkpointReviewUnavailableToolResult,
+  readClientA2UIOffer,
+  type ScoutCheckpointReviewRecord,
+} from "./checkpoint-review.ts";
 
 export type ScoutMcpAppHtmlFile = keyof typeof SCOUT_MCP_APP_HTML_SHA256;
 
@@ -22,6 +29,26 @@ export const SCOUT_MCP_APP_HTML_FILES = Object.keys(
 
 const SCOUT_MCP_APP_HTML_ALLOWLIST = new Set<string>(SCOUT_MCP_APP_HTML_FILES);
 const SCOUT_MCP_APP_HTML_CACHE = new Map<string, Promise<string>>();
+const SCOUT_MCP_APP_BUNDLE_CACHE = new Map<string, Promise<Record<string, unknown>>>();
+
+function readScoutMcpAppBundle(bundleUrl: URL): Promise<Record<string, unknown>> {
+  const key = bundleUrl.href;
+  const cached = SCOUT_MCP_APP_BUNDLE_CACHE.get(key);
+  if (cached) return cached;
+  const pending = (async () => {
+    const compressed = await readFile(bundleUrl);
+    const parsed = JSON.parse(brotliDecompressSync(compressed).toString("utf8")) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new Error("Scout MCP App bundle is malformed.");
+    }
+    return parsed as Record<string, unknown>;
+  })().catch((error) => {
+    SCOUT_MCP_APP_BUNDLE_CACHE.delete(key);
+    throw error;
+  });
+  SCOUT_MCP_APP_BUNDLE_CACHE.set(key, pending);
+  return pending;
+}
 
 function resolveScoutMcpAppHtmlUrl(fileName: ScoutMcpAppHtmlFile, baseUrl: string): URL {
   const filePath = fileURLToPath(baseUrl);
@@ -62,11 +89,36 @@ export function readScoutMcpAppHtml(
       html = await readFile(assetUrl, "utf8");
     } catch (error) {
       if ((error as NodeJS.ErrnoException)?.code === "ENOENT") {
-        throw new Error(
-          `Scout MCP App HTML "${fileName}" is missing. In a source checkout, run: bun packages/cli/src/mcp/apps/build-apps.ts`,
-        );
+        try {
+          const compressed = await readFile(new URL(`${assetUrl.href}.gz`));
+          html = gunzipSync(compressed).toString("utf8");
+        } catch (gzError) {
+          if ((gzError as NodeJS.ErrnoException)?.code === "ENOENT") {
+            const bundleUrl = new URL("./bundle.json.br", assetUrl);
+            try {
+              const bundle = await readScoutMcpAppBundle(bundleUrl);
+              const entry = bundle[fileName];
+              if (typeof entry !== "string") {
+                throw new Error(
+                  `Scout MCP App HTML "${fileName}" is missing from bundle. In a source checkout, run: bun packages/cli/src/mcp/apps/build-apps.ts`,
+                );
+              }
+              html = entry;
+            } catch (bundleError) {
+              if ((bundleError as NodeJS.ErrnoException)?.code === "ENOENT") {
+                throw new Error(
+                  `Scout MCP App HTML "${fileName}" is missing. In a source checkout, run: bun packages/cli/src/mcp/apps/build-apps.ts`,
+                );
+              }
+              throw bundleError;
+            }
+          } else {
+            throw gzError;
+          }
+        }
+      } else {
+        throw error;
       }
-      throw error;
     }
     const actualSha256 = createHash("sha256").update(html, "utf8").digest("hex");
     if (actualSha256 !== expectedSha256) {
@@ -77,6 +129,7 @@ export function readScoutMcpAppHtml(
     return html;
   })().catch((error) => {
     SCOUT_MCP_APP_HTML_CACHE.delete(cacheKey);
+    SCOUT_MCP_APP_BUNDLE_CACHE.delete(new URL("./bundle.json.br", assetUrl).href);
     throw error;
   });
 
@@ -310,6 +363,7 @@ export interface ScoutBeforeAfterPair {
 export interface ScoutMcpAppsDependencies {
   getFlight: (flightId: string) => Promise<ScoutMcpAppFlightSummary | null>;
   readFlightTail: (input: { sessionId?: string | null; flightId: string; limit: number }) => Promise<ScoutMcpAppTailEvent[]>;
+  openWork?: (workId: string, origin: string) => Promise<boolean>;
   readWorkSnapshot?: (input: {
     workId?: string | null;
     flightId?: string | null;
@@ -326,8 +380,12 @@ export interface ScoutMcpAppsDependencies {
   readViewport?: (input: { path?: string; includeWindows?: boolean }) => Promise<Record<string, unknown>>;
   controlViewport?: (input: { action: "pip" | "release" | "undo_wm"; leaseId?: string; screenId?: string; summary?: string }) => Promise<Record<string, unknown>>;
   readDecisions?: (input: { all?: boolean }) => Promise<Record<string, unknown>>;
-  /** One Scout board, as `scout_board_read` returns it. */
+  /** One Scout board, as `board_read` returns it. */
   readBoard?: (input: { boardId?: string }) => Promise<Record<string, unknown>>;
+  /** Optional read-only loader for validated checkpoint reviews (`checkpoint_review`). */
+  readCheckpointReview?: (input: { showId: string }) => Promise<ScoutCheckpointReviewRecord | null>;
+  /** Optional host override for resolving this call's renderer offer. */
+  readA2UIClientOffer?: (capabilities: unknown, requestMeta?: unknown) => unknown;
   frameDomains?: readonly string[];
   /** Directories authorized for `scout_artifact_preview` reads after symlink resolution. */
   allowedPreviewRoots?: readonly string[] | (() => readonly string[]);
@@ -1218,6 +1276,29 @@ export function registerScoutMcpApps(
     },
   );
 
+  // Local Work pages may not be reachable through a host's external-link bridge.
+  server.registerTool(
+    "scout_work_open",
+    {
+      title: "Open Scout Work in the browser",
+      description: "Open one Work page on this Scout instance in the local default browser.",
+      inputSchema: z.object({
+        workId: z.string().max(200).regex(/^[a-zA-Z0-9_-][a-zA-Z0-9_.-]*$/),
+        origin: z.string().max(256),
+      }).strict(),
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+      _meta: SCOUT_APP_ONLY_TOOL_META,
+    },
+    async ({ workId, origin }) => {
+      const opened = await deps.openWork?.(workId, origin) ?? false;
+      return {
+        isError: !opened,
+        content: [{ type: "text" as const, text: opened ? "Opened Scout Work." : "Could not open this local Scout Work page." }],
+        structuredContent: { opened },
+      };
+    },
+  );
+
   // 3. App-only flight cancel tool (guarded by broker lifecycle check)
   server.registerTool(
     "scout_flight_cancel",
@@ -1510,7 +1591,7 @@ export function registerScoutMcpApps(
 
   // 9. Entrypoint tool for persistent Scout Control Plane panel (aux_pane + global)
   server.registerTool(
-    "scout_artifacts",
+    "artifact_view",
     {
       title: "Scout",
       description:
@@ -1583,4 +1664,46 @@ export function registerScoutMcpApps(
       };
     },
   );
+
+  // 10. Optional read-only checkpoint review tool (registered only when supplied)
+  if (deps.readCheckpointReview) {
+    const readCheckpointReview = deps.readCheckpointReview;
+    const readOffer = deps.readA2UIClientOffer ?? readClientA2UIOffer;
+    server.registerTool(
+      "checkpoint_review",
+      {
+        title: "Scout Checkpoint Review",
+        description:
+          "Read a validated checkpoint review in plain text, structured JSON, and optional A2UI messages when negotiated.",
+        inputSchema: z.object({
+          showId: z.string().trim().max(200).regex(/^[a-zA-Z0-9][\w.:-]*$/),
+        }),
+        annotations: {
+          readOnlyHint: true,
+          idempotentHint: true,
+          destructiveHint: false,
+          openWorldHint: false,
+        },
+      },
+      async ({ showId }, extra) => {
+        // The SDK otherwise sends a thrown error's message to the caller.
+        let record: ScoutCheckpointReviewRecord | null;
+        try {
+          record = await readCheckpointReview({ showId });
+        } catch {
+          return checkpointReviewUnavailableToolResult();
+        }
+        if (!record) return checkpointReviewUnavailableToolResult();
+
+        let rendererOffer: unknown;
+        try {
+          rendererOffer = await readOffer(server.server.getClientCapabilities(), extra._meta);
+        } catch {
+          // Rendering is optional; never lose the authorized text or expose host diagnostics.
+          rendererOffer = undefined;
+        }
+        return checkpointReviewToolResult(record.checkpoint, record.review, rendererOffer);
+      },
+    );
+  }
 }

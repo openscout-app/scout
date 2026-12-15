@@ -1,5 +1,4 @@
-import { ARRANGE_WINDOWS_MAX, WINDOW_SLOTS } from "../broker-host-agent-computer.js";
-import { Area, AreaGrid, fillParts, LayoutError, parseGrid, parseSlot, type Grid, type Part } from "./window-layout.js";
+import { ARRANGE_WINDOWS_MAX, Area, AreaGrid, fillParts, LayoutError, parseGrid, parseSlot, WINDOW_SLOTS, type Grid, type Part } from "./window-layout.js";
 import { requestComputerRuntime, type ComputerRuntimeRequest } from "./runtime-route.js";
 
 // `scout wm` and the scua_wm_* tools. Windows are known by their number, app

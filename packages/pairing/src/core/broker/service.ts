@@ -85,11 +85,14 @@ import {
   SUPPORTED_SCOUT_HARNESSES,
   type LocalAgentBinding,
 } from "@openscout/runtime/harnesses";
-import type { RuntimeRegistrySnapshot } from "@openscout/runtime/routing";
+import {
+  configuredOperatorActorIds,
+  createRuntimeRegistrySnapshot,
+  queryRuntimeRegistrySnapshot,
+  type RuntimeRegistrySnapshot,
+} from "@openscout/runtime/routing";
 import type { DiscoverySnapshot } from "@openscout/runtime/harnesses";
 import { resolveOpenScoutSupportPaths, resolveOperatorName } from "@openscout/runtime/config";
-
-import { configuredOperatorActorIds } from "@openscout/runtime/routing";
 
 import {
   openAiAudioSpeechUrl,
@@ -1200,28 +1203,12 @@ export async function readScoutBrokerHome(
 }
 
 export async function readScoutConversationProjection(
-  limit = 160,
-  baseUrl = resolveScoutBrokerUrl(),
-  options: { signal?: AbortSignal } = {},
+  _limit = 160,
+  _baseUrl = resolveScoutBrokerUrl(),
+  _options: { signal?: AbortSignal } = {},
 ): Promise<ConversationProjectionSnapshot | null> {
-  const query = new URLSearchParams({
-    limit: String(Math.min(160, Math.max(1, Math.floor(limit)))),
-  });
-  try {
-    return await brokerReadJson<ConversationProjectionSnapshot>(
-      baseUrl,
-      `${scoutBrokerPaths.v1.conversationProjection}?${query}`,
-      {
-        ...options,
-        // This endpoint is only a first-paint cache lookup. It must lose quickly
-        // to the local compatibility view rather than inherit the generic 30s
-        // broker timeout when a daemon is wedged or rebuilding its projection.
-        signal: options.signal ?? AbortSignal.timeout(450),
-      },
-    );
-  } catch {
-    return null;
-  }
+  // Retired with Wave 3C: conversation state is served directly from Spine.
+  return null;
 }
 
 export async function readScoutBrokerRuntimeCatalog(
@@ -1319,39 +1306,230 @@ export async function readScoutBrokerTailDiscovery(
   }
 }
 
+type PairingSpinePage<T> = {
+  items?: T[];
+  hasMore?: boolean;
+  nextBefore?: string;
+};
+
+async function listPairingSpineCollection<T extends Record<string, unknown>>(
+  baseUrl: string,
+  collection: string,
+  options: { signal?: AbortSignal; limit?: number; params?: Record<string, string> } = {},
+): Promise<T[]> {
+  const segment = collection === "node" ? "nodes" : collection;
+  const pageLimit = options.limit ?? 250;
+  const out: T[] = [];
+  let before: string | undefined;
+  const seenCursors = new Set<string>();
+
+  for (let pageIndex = 0; pageIndex < 200; pageIndex += 1) {
+    const query = new URLSearchParams({ limit: String(pageLimit), ...(options.params ?? {}) });
+    if (before) query.set("before", before);
+    const page = await brokerReadJson<PairingSpinePage<T>>(
+      baseUrl,
+      `/v1/${segment}?${query.toString()}`,
+      { signal: options.signal },
+    );
+    if (!page || !Array.isArray(page.items)) {
+      throw new Error(`Spine /v1/${segment} returned invalid page payload`);
+    }
+    for (const item of page.items) {
+      if (item && typeof item === "object") out.push(item);
+    }
+    if (!page.hasMore) break;
+    const nextCursor = typeof page.nextBefore === "string" ? page.nextBefore.trim() : "";
+    if (!nextCursor || nextCursor === before || seenCursors.has(nextCursor)) {
+      throw new Error(`Spine /v1/${segment} returned hasMore=true with invalid cursor`);
+    }
+    seenCursors.add(nextCursor);
+    before = nextCursor;
+  }
+
+  return out;
+}
+
+async function readPairingSpineContext(
+  baseUrl: string,
+  options: { signal?: AbortSignal; since?: number; scope?: "conversations" | "agents" } = {},
+): Promise<{ node: ScoutBrokerNodeRecord; snapshot: ScoutBrokerSnapshot }> {
+  const signal = options.signal;
+  const head = await brokerReadJson<{ nodeId?: string }>(baseUrl, "/v1/head", { signal });
+  const localNodeId = typeof head?.nodeId === "string" ? head.nodeId.trim() : "";
+  if (!localNodeId) {
+    throw new Error("broker /v1/head returned no nodeId");
+  }
+  const [rawNodes, rawActors, rawEndpoints] = await Promise.all([
+    listPairingSpineCollection<Record<string, unknown>>(baseUrl, "node", { signal }),
+    listPairingSpineCollection<Record<string, unknown>>(baseUrl, "actor", { signal }),
+    listPairingSpineCollection<Record<string, unknown>>(baseUrl, "endpoint", { signal }),
+  ]);
+
+  const nodes: Record<string, NodeDefinition> = {};
+  for (const raw of rawNodes) {
+    if (typeof raw.id === "string" && raw.id) {
+      nodes[raw.id] = raw as unknown as NodeDefinition;
+    }
+  }
+  const localNode: ScoutBrokerNodeRecord = nodes[localNodeId] ?? {
+    id: localNodeId,
+    meshId: "local",
+    name: localNodeId,
+    advertiseScope: "local",
+  };
+  nodes[localNode.id] = localNode;
+
+  const actors: Record<string, ActorIdentity> = {};
+  const agents: Record<string, AgentDefinition> = {};
+  for (const raw of rawActors) {
+    if (typeof raw.id !== "string" || !raw.id) continue;
+    actors[raw.id] = raw as unknown as ActorIdentity;
+    if (raw.kind === "agent") {
+      agents[raw.id] = raw as unknown as AgentDefinition;
+    }
+  }
+
+  const endpoints: Record<string, AgentEndpoint> = {};
+  for (const raw of rawEndpoints) {
+    if (typeof raw.id !== "string" || !raw.id) continue;
+    const ep = raw as unknown as AgentEndpoint & { actorId?: string };
+    const agentId = ep.agentId ?? ep.actorId;
+    if (!agentId) continue;
+    endpoints[ep.id] = {
+      ...ep,
+      agentId,
+      nodeId: ep.nodeId || localNodeId,
+    };
+  }
+
+  if (options.scope === "agents") {
+    const rawSnapshot = createRuntimeRegistrySnapshot({ nodes, actors, agents, endpoints });
+    return {
+      node: localNode,
+      snapshot: queryRuntimeRegistrySnapshot(rawSnapshot, { scope: "agents" }),
+    };
+  }
+
+  const [rawConversations, rawMembers, rawMessages, rawInvocations, rawFlights] = await Promise.all([
+    listPairingSpineCollection<Record<string, unknown>>(baseUrl, "conversation", { signal }),
+    listPairingSpineCollection<Record<string, unknown>>(baseUrl, "member", { signal }),
+    listPairingSpineCollection<Record<string, unknown>>(baseUrl, "message", { signal, limit: 500 }),
+    listPairingSpineCollection<Record<string, unknown>>(baseUrl, "invocation", { signal, limit: 500 }),
+    listPairingSpineCollection<Record<string, unknown>>(baseUrl, "flight", { signal, limit: 500 }),
+  ]);
+
+  const conversations: Record<string, ConversationDefinition> = {};
+  for (const raw of rawConversations) {
+    if (typeof raw.id === "string" && raw.id) {
+      conversations[raw.id] = raw as unknown as ConversationDefinition;
+    }
+  }
+
+  const readCursors: Record<string, ConversationReadCursor> = {};
+  for (const raw of rawMembers) {
+    const conversationId = typeof raw.conversationId === "string" ? raw.conversationId : "";
+    const actorId = typeof raw.actorId === "string" ? raw.actorId : "";
+    if (!conversationId || !actorId) continue;
+    const lastReadAt = typeof raw.lastReadAt === "number" ? raw.lastReadAt : 0;
+    const lastReadSeq = typeof raw.readSeq === "number"
+      ? raw.readSeq
+      : (typeof raw.lastReadSeq === "number" ? raw.lastReadSeq : undefined);
+    const lastReadMessageId = typeof raw.lastReadMessageId === "string" ? raw.lastReadMessageId : undefined;
+    if (lastReadAt === 0 && lastReadSeq === undefined && !lastReadMessageId) continue;
+    readCursors[`${conversationId}\u0000${actorId}`] = {
+      conversationId,
+      actorId,
+      lastReadAt,
+      ...(lastReadSeq !== undefined ? { lastReadSeq } : {}),
+      ...(lastReadMessageId ? { lastReadMessageId } : {}),
+      updatedAt: typeof raw.updatedAt === "number" ? raw.updatedAt : lastReadAt,
+    };
+  }
+
+  const sinceMs = typeof options.since === "number" && Number.isFinite(options.since) && options.since > 0
+    ? Math.trunc(options.since)
+    : undefined;
+  const messages: Record<string, MessageRecord> = {};
+  for (const raw of rawMessages) {
+    if (typeof raw.id !== "string" || !raw.id) continue;
+    const createdAt = typeof raw.createdAt === "number" ? raw.createdAt : 0;
+    if (sinceMs !== undefined && (epochMs(createdAt) ?? 0) < sinceMs) continue;
+    let record = raw as unknown as MessageRecord & { refOnly?: boolean };
+    if (record.refOnly) {
+      const hydrated = await brokerReadJson<{ record?: MessageRecord }>(
+        baseUrl,
+        `/v1/message/${encodeURIComponent(record.id)}?hydrate=1`,
+        { signal },
+      ).catch(() => null);
+      if (hydrated?.record?.id === record.id) {
+        record = hydrated.record;
+      }
+    }
+    messages[record.id] = record;
+  }
+
+  const invocations: Record<string, InvocationRequest> = {};
+  for (const raw of rawInvocations) {
+    if (typeof raw.id === "string" && raw.id) {
+      invocations[raw.id] = raw as unknown as InvocationRequest;
+    }
+  }
+
+  const flights: Record<string, FlightRecord> = {};
+  for (const raw of rawFlights) {
+    if (typeof raw.id === "string" && raw.id) {
+      flights[raw.id] = raw as unknown as FlightRecord;
+    }
+  }
+
+  const rawSnapshot = createRuntimeRegistrySnapshot({
+    nodes,
+    actors,
+    agents,
+    endpoints,
+    conversations,
+    readCursors,
+    messages,
+    invocations,
+    flights,
+  });
+  return {
+    node: localNode,
+    snapshot: options.scope === "conversations"
+      ? queryRuntimeRegistrySnapshot(rawSnapshot, { scope: "conversations" })
+      : rawSnapshot,
+  };
+}
+
 export async function readScoutBrokerSnapshot(
   baseUrl = resolveScoutBrokerUrl(),
   options: { signal?: AbortSignal; since?: number; scope?: "conversations" | "agents" } = {},
 ): Promise<ScoutBrokerSnapshot | null> {
   try {
-    const query = new URLSearchParams();
-    if (options.since !== undefined) query.set("since", String(options.since));
-    if (options.scope) query.set("scope", options.scope);
-    const path = scoutBrokerPaths.v1.snapshot + (query.size ? `?${query}` : "");
-    return await brokerReadJson<ScoutBrokerSnapshot>(baseUrl, path, { signal: options.signal });
+    const context = await readPairingSpineContext(baseUrl, options);
+    return context.snapshot;
   } catch {
     return null;
   }
 }
 
 /**
- * This node's broker identity from `/v1/node` alone — a read of a few hundred
+ * This node's broker identity from `/v1/head` alone — a read of a few dozen
  * bytes. Callers that only need to know which node THIS machine is (terminal
- * workspace reconciliation, for one) must not pay for `loadScoutBrokerContext`,
- * whose registry snapshot can run to tens of megabytes on a long-running
- * broker. A success is held for 30s — a broker's node id does not change while
- * it runs — and a failure is never cached, so a broker coming up is seen on
- * the next request while concurrent callers still share one in-flight read.
+ * workspace reconciliation, for one) must not pay for `loadScoutBrokerContext`.
+ * A success is held for 30s — a broker's node id does not change while it runs
+ * — and a failure is never cached, so a broker coming up is seen on the next
+ * request while concurrent callers still share one in-flight read.
  */
 const readScoutBrokerNodeIdCoalesced = coalesce(async (): Promise<string> => {
-  const node = await brokerReadJson<ScoutBrokerNodeRecord>(
+  const head = await brokerReadJson<{ nodeId?: string }>(
     resolveScoutBrokerUrl(),
-    scoutBrokerPaths.v1.node,
+    "/v1/head",
   );
-  if (!node?.id) {
-    throw new Error("broker /v1/node returned no node id");
+  if (!head?.nodeId) {
+    throw new Error("broker /v1/head returned no nodeId");
   }
-  return node.id;
+  return head.nodeId;
 }, 30_000);
 
 export async function readScoutBrokerNodeId(): Promise<string | null> {
@@ -1412,6 +1590,30 @@ export async function recordScoutBrokerReadCursor(
   });
 }
 
+function awaitWithAbortSignal<T>(
+  promise: Promise<T>,
+  signal: AbortSignal | undefined,
+): Promise<T | null> {
+  if (!signal) return promise;
+  if (signal.aborted) return Promise.resolve(null);
+  return new Promise<T | null>((resolve, reject) => {
+    const onAbort = () => {
+      resolve(null);
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      (error) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(error);
+      },
+    );
+  });
+}
+
 export async function loadScoutBrokerContext(
   baseUrl = resolveScoutBrokerUrl(),
   options: {
@@ -1429,6 +1631,9 @@ export async function loadScoutBrokerContext(
     initialRefreshDelayMs?: number;
   } = {},
 ): Promise<ScoutBrokerContext | null> {
+  if (options.signal?.aborted) {
+    return null;
+  }
   const usesRollingWindow = options.since === undefined;
   const since = usesRollingWindow
     ? Math.floor(
@@ -1443,14 +1648,12 @@ export async function loadScoutBrokerContext(
   if (options.force) {
     invalidateScoutBrokerContextCache(baseUrl);
   }
-  const cacheKey = options.signal
-    ? null
-    : [
-        baseUrl,
-        resolveBrokerSocketPathForBaseUrl(baseUrl) ?? "http",
-        usesRollingWindow ? "rolling-24h" : since ?? "full",
-        options.scope ?? "default",
-      ].join("\u0000");
+  const cacheKey = [
+    baseUrl,
+    resolveBrokerSocketPathForBaseUrl(baseUrl) ?? "http",
+    usesRollingWindow ? "rolling-24h" : since ?? "full",
+    options.scope ?? "default",
+  ].join("\u0000");
   const now = Date.now();
   for (const [key, entry] of scoutBrokerContextCache) {
     if (
@@ -1463,27 +1666,16 @@ export async function loadScoutBrokerContext(
   }
 
   const readContext = async (): Promise<ScoutBrokerContext | null> => {
-    // One deadline covers health + node + snapshot, including transport fallback.
-    const signal = boundedBrokerSignal(options.signal, BROKER_CONTEXT_TIMEOUT_MS);
-    const health = await readScoutBrokerHealth(baseUrl, { signal });
-    if (!health.reachable || !health.ok) {
-      return null;
-    }
-    const snapshotQuery = new URLSearchParams();
-    if (since && since > 0) snapshotQuery.set("since", String(Math.trunc(since)));
-    if (options.scope) snapshotQuery.set("scope", options.scope);
-    const queryString = snapshotQuery.toString();
-    const snapshotPath = queryString
-      ? `${scoutBrokerPaths.v1.snapshot}?${queryString}`
-      : scoutBrokerPaths.v1.snapshot;
+    // One deadline covers the scoped Spine reads. Never bind a single caller's
+    // AbortSignal to the shared coalesced read, or one short timeout cancels
+    // every other waiter.
+    const signal = boundedBrokerSignal(undefined, BROKER_CONTEXT_TIMEOUT_MS);
     try {
-      const [node, snapshot] = await Promise.all([
-        brokerReadJson<ScoutBrokerNodeRecord>(baseUrl, scoutBrokerPaths.v1.node, { signal }),
-        brokerReadJson<ScoutBrokerSnapshot>(baseUrl, snapshotPath, { signal }),
-      ]);
-      if (!node.id || !snapshot) {
-        return null;
-      }
+      const { node, snapshot } = await readPairingSpineContext(baseUrl, {
+        signal,
+        since: since && since > 0 ? Math.trunc(since) : undefined,
+        scope: options.scope,
+      });
       return { baseUrl, node, snapshot, freshness: {
         lastSuccessAt: Date.now(), ageMs: 0, stale: false, refreshing: false, lastFailureAt: null,
       } };
@@ -1492,13 +1684,9 @@ export async function loadScoutBrokerContext(
     }
   };
 
-  if (!cacheKey) {
-    return readContext();
-  }
-
-  const refresh = (entry: ScoutBrokerContextCacheEntry, delayMs = 0) => {
+  const refresh = (entry: ScoutBrokerContextCacheEntry, delayMs = 0, ignoreFailureBackoff = false) => {
     if (entry.inFlight) return entry.inFlight;
-    if (entry.lastFailureAt !== null && entry.expiresAt > Date.now()) return Promise.resolve(null);
+    if (!ignoreFailureBackoff && entry.lastFailureAt !== null && entry.expiresAt > Date.now()) return Promise.resolve(null);
     const attempt = (delayMs > 0
       ? new Promise<void>((resolve) => setTimeout(resolve, delayMs))
       : Promise.resolve())
@@ -1530,6 +1718,12 @@ export async function loadScoutBrokerContext(
 
   const cached = scoutBrokerContextCache.get(cacheKey);
   if (cached) {
+    if (options.signal && options.waitForInitial !== false) {
+      // Signal-bearing callers coalesce onto any active in-flight read with
+      // independent per-waiter cancellation, but never return an already-completed
+      // 30s/90s cached snapshot so fresh inbox/permission polls stay live.
+      return awaitWithAbortSignal(refresh(cached, 0, true), options.signal);
+    }
     if (cached.hasValue) {
       if (cached.expiresAt <= now && !cached.inFlight) {
         // Stale-while-revalidate: broker writes explicitly invalidate this
@@ -1552,7 +1746,7 @@ export async function loadScoutBrokerContext(
       void refresh(cached, options.initialRefreshDelayMs);
       return null;
     }
-    return refresh(cached);
+    return awaitWithAbortSignal(refresh(cached), options.signal);
   }
 
   const entry: ScoutBrokerContextCacheEntry = {
@@ -1568,7 +1762,7 @@ export async function loadScoutBrokerContext(
     void refresh(entry, options.initialRefreshDelayMs);
     return null;
   }
-  return refresh(entry);
+  return awaitWithAbortSignal(refresh(entry), options.signal);
 }
 
 export async function requireScoutBrokerContext(baseUrl = resolveScoutBrokerUrl()): Promise<ScoutBrokerContext> {
@@ -2825,32 +3019,35 @@ export async function sendScoutMessageReaction(input: {
   emoji: string;
   remove?: boolean;
 }): Promise<{ usedBroker: false } | { usedBroker: true; replayed: boolean }> {
-  const broker = await loadScoutBrokerContext();
-  if (!broker) return { usedBroker: false };
-  const result = await brokerPostJson<{ replayed?: boolean }>(
-    broker.baseUrl,
-    input.remove
-      ? scoutBrokerPaths.v1.messageReactionsRemove
-      : scoutBrokerPaths.v1.messageReactions,
-    {
-      channelId: input.channelId,
-      messageId: input.messageId,
-      actorId: input.actorId,
-      emoji: input.emoji,
-      createdAt: Date.now(),
-    },
-  );
-  return { usedBroker: true, replayed: result.replayed === true };
+  const baseUrl = resolveScoutBrokerUrl();
+  try {
+    const result = await brokerPostJson<{ replayed?: boolean }>(
+      baseUrl,
+      input.remove
+        ? scoutBrokerPaths.v1.messageReactionsRemove
+        : scoutBrokerPaths.v1.messageReactions,
+      {
+        channelId: input.channelId,
+        messageId: input.messageId,
+        actorId: input.actorId,
+        emoji: input.emoji,
+        createdAt: Date.now(),
+      },
+    );
+    return { usedBroker: true, replayed: result.replayed === true };
+  } catch (error) {
+    if (error instanceof ScoutBrokerHttpError) throw error;
+    return { usedBroker: false };
+  }
 }
 
 export async function listScoutMessageReactions(
   channelId: string,
 ): Promise<MessageReactionRecord[] | null> {
-  const broker = await loadScoutBrokerContext();
-  if (!broker) return null;
+  const baseUrl = resolveScoutBrokerUrl();
   const path = `${scoutBrokerPaths.v1.messageReactions}?conversationId=${encodeURIComponent(channelId)}`;
   try {
-    return await brokerReadJson<MessageReactionRecord[]>(broker.baseUrl, path);
+    return await brokerReadJson<MessageReactionRecord[]>(baseUrl, path);
   } catch {
     // Reactions are additive. A restoring broker or a missing route must not
     // take the whole Chat feed down with it.
@@ -3341,10 +3538,9 @@ export type ScoutRemoteApprovalNode = {
 };
 
 export async function loadScoutRemoteApprovals(): Promise<ScoutRemoteApprovalNode[]> {
-  const broker = await loadScoutBrokerContext().catch(() => null);
-  if (!broker) return [];
+  const baseUrl = resolveScoutBrokerUrl();
   try {
-    const payload = await brokerReadJson<{ nodes?: ScoutRemoteApprovalNode[] }>(broker.baseUrl, "/v1/approvals/remote", {
+    const payload = await brokerReadJson<{ nodes?: ScoutRemoteApprovalNode[] }>(baseUrl, "/v1/approvals/remote", {
       signal: AbortSignal.timeout(2_000),
     });
     return Array.isArray(payload.nodes) ? payload.nodes : [];
@@ -3363,22 +3559,30 @@ export async function decideScoutRemoteApproval(input: {
   decision: "approve" | "deny";
   reason?: string | null;
 }): Promise<{ ok: true } | { ok: false; error: string }> {
-  const broker = await loadScoutBrokerContext();
-  if (!broker) return { ok: false, error: "local broker is unavailable" };
+  const baseUrl = resolveScoutBrokerUrl();
   const { reason, ...rest } = input;
-  const result = await brokerPostJson<{ ok?: true; error?: string }>(
-    broker.baseUrl,
-    "/v1/approvals/remote/decide",
-    { ...rest, ...(reason?.trim() ? { reason: reason.trim() } : {}) },
-    { acceptErrorJson: (value): value is { error: string } => Boolean(value && typeof (value as { error?: unknown }).error === "string") },
-  );
-  return result.error ? { ok: false, error: result.error } : { ok: true };
+  try {
+    const result = await brokerPostJson<{ ok?: true; error?: string }>(
+      baseUrl,
+      "/v1/approvals/remote/decide",
+      { ...rest, ...(reason?.trim() ? { reason: reason.trim() } : {}) },
+      { acceptErrorJson: (value): value is { error: string } => Boolean(value && typeof (value as { error?: unknown }).error === "string") },
+    );
+    return result.error ? { ok: false, error: result.error } : { ok: true };
+  } catch (error) {
+    if (error instanceof ScoutBrokerHttpError) throw error;
+    return { ok: false, error: "local broker is unavailable" };
+  }
 }
 
 export async function requestScoutHostWeb(input: { nodeId: string; path: string; method: "GET" | "POST"; body?: unknown }): Promise<{ status: number; body: unknown; binary?: { data: string; contentType: string } }> {
-  const broker = await loadScoutBrokerContext();
-  if (!broker) return { status: 503, body: { error: "Local broker is unavailable" } };
-  return brokerPostJson(broker.baseUrl, "/v1/hosts/web-request", input);
+  const baseUrl = resolveScoutBrokerUrl();
+  try {
+    return await brokerPostJson(baseUrl, "/v1/hosts/web-request", input);
+  } catch (error) {
+    if (error instanceof ScoutBrokerHttpError) throw error;
+    return { status: 503, body: { error: "Local broker is unavailable" } };
+  }
 }
 
 export async function askScoutQuestion(input: {
@@ -4139,11 +4343,16 @@ export function savePermissionHistoryRule(input: { id: string; project: string; 
 
 export async function decideScoutPermission(input: { requestId: string; version: string; decision: "once" | "project" | "user" | "deny"; via?: "ios" | "mac-companion" | "web" | "cli"; baseUrl?: string }): Promise<void> {
   const { baseUrl: givenBaseUrl, ...body } = input;
-  const baseUrl = givenBaseUrl ?? (await loadScoutBrokerContext())?.baseUrl;
-  if (!baseUrl) throw new Error("Local broker is unavailable");
-  const result = await brokerPostJson<{ ok?: boolean; error?: string; outcome?: string; sessionOpen?: boolean }>(baseUrl, "/v1/permissions/decide", body, {
-    acceptErrorJson: (value): value is { error: string; outcome: string } => Boolean(value && typeof value === "object" && typeof (value as { error?: unknown }).error === "string" && ["refused", "unconfirmed", "ended"].includes(String((value as { outcome?: unknown }).outcome))),
-  });
+  const baseUrl = givenBaseUrl ?? resolveScoutBrokerUrl();
+  let result: { ok?: boolean; error?: string; outcome?: string; sessionOpen?: boolean };
+  try {
+    result = await brokerPostJson<{ ok?: boolean; error?: string; outcome?: string; sessionOpen?: boolean }>(baseUrl, "/v1/permissions/decide", body, {
+      acceptErrorJson: (value): value is { error: string; outcome: string } => Boolean(value && typeof value === "object" && typeof (value as { error?: unknown }).error === "string" && ["refused", "unconfirmed", "ended"].includes(String((value as { outcome?: unknown }).outcome))),
+    });
+  } catch (error) {
+    if (error instanceof ScoutBrokerHttpError || givenBaseUrl) throw error;
+    throw new Error("Local broker is unavailable");
+  }
   // "ended": nothing can answer the request any more, and the runtime has settled it.
   if (result.error) throw Object.assign(new Error(result.error), result.outcome === "ended"
     ? { status: 410, outcome: "ended", sessionOpen: result.sessionOpen === true }

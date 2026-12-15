@@ -23,18 +23,25 @@ import {
 
 import {
   askScoutQuestion,
+  decideScoutPermission,
+  decideScoutRemoteApproval,
+  invalidateScoutBrokerContextCache,
+  listScoutMessageReactions,
   loadScoutBrokerContext,
   loadScoutMessages,
+  loadScoutRemoteApprovals,
   markScoutConversationRead,
   openScoutPeerSession,
   readScoutBrokerHealth,
   readScoutChatQuestionHistory,
   readScoutBrokerTailDiscovery,
   readScoutBrokerTailRecent,
+  requestScoutHostWeb,
   resolveScoutBrokerUrl,
   ScoutDirectDeliveryUnavailableError,
   sendScoutConversationSteer,
   sendScoutConversationMessage,
+  sendScoutMessageReaction,
   cancelScoutChatFlight,
   sendScoutDirectMessage,
   sendScoutMessage,
@@ -131,6 +138,76 @@ function jsonResponse(body: unknown, status = 200): Response {
   });
 }
 
+function respondSpineSnapshot(
+  url: URL,
+  snapshot: Record<string, any>,
+  localNode: Record<string, any> = { id: "node-1", meshId: "mesh-1", name: "node-1", advertiseScope: "local" },
+): Response | null {
+  const path = url.pathname;
+  const nodeId = String(localNode.id ?? "node-1");
+  const nodesMap: Record<string, any> = { [nodeId]: localNode, ...(snapshot.nodes ?? {}) };
+  if (path === "/v1/head") return jsonResponse({ nodeId, seq: 1, storeEpoch: "test:1" });
+  if (path === "/v1/nodes") return jsonResponse({ items: Object.values(nodesMap), hasMore: false });
+  if (path === "/v1/actor") {
+    const byId = new Map<string, any>();
+    for (const actor of Object.values(snapshot.actors ?? {})) {
+      if (actor && typeof actor === "object" && "id" in actor) byId.set(String((actor as any).id), actor);
+    }
+    for (const agent of Object.values(snapshot.agents ?? {})) {
+      if (agent && typeof agent === "object" && "id" in agent) {
+        byId.set(String((agent as any).id), { kind: "agent", ...(agent as any) });
+      }
+    }
+    return jsonResponse({ items: [...byId.values()], hasMore: false });
+  }
+  if (path === "/v1/endpoint") return jsonResponse({ items: Object.values(snapshot.endpoints ?? {}), hasMore: false });
+  if (path === "/v1/conversation") return jsonResponse({ items: Object.values(snapshot.conversations ?? {}), hasMore: false });
+  if (path === "/v1/member") {
+    const items = Object.values(snapshot.readCursors ?? {}).map((cursor: any) => ({
+      ...cursor,
+      readSeq: cursor.lastReadSeq,
+    }));
+    return jsonResponse({ items, hasMore: false });
+  }
+  if (path === "/v1/message") return jsonResponse({ items: Object.values(snapshot.messages ?? {}), hasMore: false });
+  if (path === "/v1/invocation") return jsonResponse({ items: Object.values(snapshot.invocations ?? {}), hasMore: false });
+  if (path === "/v1/flight") return jsonResponse({ items: Object.values(snapshot.flights ?? {}), hasMore: false });
+  return null;
+}
+
+const SPINE_READ_PATHS = new Set([
+  "/v1/head",
+  "/v1/nodes",
+  "/v1/actor",
+  "/v1/endpoint",
+  "/v1/conversation",
+  "/v1/member",
+  "/v1/message",
+  "/v1/invocation",
+  "/v1/flight",
+]);
+
+function withSpineFixtureFetch(
+  legacyHandler: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>,
+): typeof fetch {
+  return (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const request = input instanceof Request ? input : new Request(input, init);
+    const url = new URL(request.url);
+    if (request.method === "GET" && SPINE_READ_PATHS.has(url.pathname)) {
+      const origin = url.origin;
+      const [nodeRes, snapRes] = await Promise.all([
+        legacyHandler(new Request(`${origin}/v1/node`), init),
+        legacyHandler(new Request(`${origin}/v1/snapshot`), init),
+      ]);
+      const localNode = nodeRes.ok ? (await nodeRes.json() as Record<string, any>) : { id: "node-1" };
+      const snapshot = snapRes.ok ? (await snapRes.json() as Record<string, any>) : {};
+      const spine = respondSpineSnapshot(url, snapshot, localNode);
+      if (spine) return spine;
+    }
+    return legacyHandler(input, init);
+  }) as unknown as typeof fetch;
+}
+
 describe("resolveScoutBrokerUrl", () => {
   test("uses local config host and broker port for same-machine broker API", () => {
     useIsolatedOpenScoutHome();
@@ -190,74 +267,54 @@ describe("markScoutConversationRead", () => {
 });
 
 describe("loadScoutBrokerContext", () => {
-  test("requests a 24-hour working-set snapshot by default", async () => {
+  test("filters messages to a 24-hour working-set window by default via Spine", async () => {
     useIsolatedOpenScoutHome();
-    let snapshotSince: number | null = null;
+    const now = Date.now();
+    const seenPaths: string[] = [];
+    const snapshot = {
+      nodes: {},
+      actors: {},
+      agents: {},
+      endpoints: {},
+      conversations: {},
+      bindings: {},
+      messages: {
+        "msg-stale": { id: "msg-stale", conversationId: "chn-1", actorId: "a", originNodeId: "node-1", class: "agent", body: "old", visibility: "private", policy: "durable", createdAt: now - 48 * 60 * 60 * 1_000 },
+        "msg-fresh": { id: "msg-fresh", conversationId: "chn-1", actorId: "a", originNodeId: "node-1", class: "agent", body: "new", visibility: "private", policy: "durable", createdAt: now - 60 * 1_000 },
+      },
+      readCursors: {},
+      invocations: {},
+      flights: {},
+      collaborationRecords: {},
+    };
     globalThis.fetch = (async (input, init) => {
       const request = input instanceof Request ? input : new Request(input, init);
       const url = new URL(request.url);
-      if (url.pathname === "/health") {
-        return jsonResponse({ ok: true, nodeId: "node-1", meshId: "mesh-1" });
-      }
-      if (url.pathname === "/v1/node") {
-        return jsonResponse({ id: "node-1" });
-      }
-      if (url.pathname === "/v1/snapshot") {
-        snapshotSince = Number(url.searchParams.get("since"));
-        return jsonResponse({
-          nodes: {},
-          actors: {},
-          agents: {},
-          endpoints: {},
-          conversations: {},
-          bindings: {},
-          messages: {},
-          readCursors: {},
-          invocations: {},
-          flights: {},
-          collaborationRecords: {},
-        });
-      }
+      seenPaths.push(url.pathname);
+      const spine = respondSpineSnapshot(url, snapshot, { id: "node-1" });
+      if (spine) return spine;
       return jsonResponse({ error: "unexpected request" }, 404);
     }) as unknown as typeof fetch;
 
-    const expectedSince = Date.now() - 24 * 60 * 60 * 1_000;
     const context = await loadScoutBrokerContext();
 
     expect(context?.node.id).toBe("node-1");
-    expect(snapshotSince).toBeGreaterThanOrEqual(expectedSince - 60 * 1_000);
-    expect(snapshotSince).toBeLessThanOrEqual(Date.now() - 24 * 60 * 60 * 1_000);
+    expect(Object.keys(context?.snapshot.messages ?? {})).toEqual(["msg-fresh"]);
+    expect(seenPaths).not.toContain("/v1/snapshot");
   });
 
   test("coalesces concurrent reads for the same bounded snapshot", async () => {
     useIsolatedOpenScoutHome();
-    let snapshotRequests = 0;
+    let headRequests = 0;
     globalThis.fetch = (async (input, init) => {
       const request = input instanceof Request ? input : new Request(input, init);
       const url = new URL(request.url);
-      if (url.pathname === "/health") {
-        return jsonResponse({ ok: true, nodeId: "node-1", meshId: "mesh-1" });
-      }
-      if (url.pathname === "/v1/node") {
-        return jsonResponse({ id: "node-1" });
-      }
-      if (url.pathname === "/v1/snapshot") {
-        snapshotRequests += 1;
+      if (url.pathname === "/v1/head") {
+        headRequests += 1;
         await Bun.sleep(10);
-        return jsonResponse({
-          nodes: {},
-          actors: {},
-          agents: {},
-          endpoints: {},
-          conversations: {},
-          bindings: {},
-          messages: {},
-          readCursors: {},
-          invocations: {},
-          flights: {},
-          collaborationRecords: {},
-        });
       }
+      const spine = respondSpineSnapshot(url, {}, { id: "node-1" });
+      if (spine) return spine;
       return jsonResponse({ error: "unexpected request" }, 404);
     }) as unknown as typeof fetch;
 
@@ -268,37 +325,18 @@ describe("loadScoutBrokerContext", () => {
     ]);
 
     expect(contexts.every((context) => context?.node.id === "node-1")).toBe(true);
-    expect(snapshotRequests).toBe(1);
+    expect(headRequests).toBe(1);
   });
 
   test("can warm a cold snapshot without blocking the first caller", async () => {
     useIsolatedOpenScoutHome();
-    let snapshotRequests = 0;
+    let headRequests = 0;
     globalThis.fetch = (async (input, init) => {
       const request = input instanceof Request ? input : new Request(input, init);
       const url = new URL(request.url);
-      if (url.pathname === "/health") {
-        return jsonResponse({ ok: true, nodeId: "node-1", meshId: "mesh-1" });
-      }
-      if (url.pathname === "/v1/node") {
-        return jsonResponse({ id: "node-1" });
-      }
-      if (url.pathname === "/v1/snapshot") {
-        snapshotRequests += 1;
-        return jsonResponse({
-          nodes: {},
-          actors: {},
-          agents: {},
-          endpoints: {},
-          conversations: {},
-          bindings: {},
-          messages: {},
-          readCursors: {},
-          invocations: {},
-          flights: {},
-          collaborationRecords: {},
-        });
-      }
+      if (url.pathname === "/v1/head") headRequests += 1;
+      const spine = respondSpineSnapshot(url, {}, { id: "node-1" });
+      if (spine) return spine;
       return jsonResponse({ error: "unexpected request" }, 404);
     }) as unknown as typeof fetch;
 
@@ -310,7 +348,7 @@ describe("loadScoutBrokerContext", () => {
     await expect(loadScoutBrokerContext(undefined, { since: 2468 })).resolves.toMatchObject({
       node: { id: "node-1" },
     });
-    expect(snapshotRequests).toBe(1);
+    expect(headRequests).toBe(1);
   });
 
   test("serves a stale snapshot while refreshing an expired cache entry", async () => {
@@ -318,7 +356,7 @@ describe("loadScoutBrokerContext", () => {
     let now = originalDateNow();
     Date.now = () => now;
     let advertiseScope: "local" | "mesh" = "local";
-    let snapshotRequests = 0;
+    let headRequests = 0;
     let signalBackgroundSnapshot: (() => void) | null = null;
     const backgroundSnapshotRequested = new Promise<void>((resolve) => {
       signalBackgroundSnapshot = resolve;
@@ -326,29 +364,12 @@ describe("loadScoutBrokerContext", () => {
     globalThis.fetch = (async (input, init) => {
       const request = input instanceof Request ? input : new Request(input, init);
       const url = new URL(request.url);
-      if (url.pathname === "/health") {
-        return jsonResponse({ ok: true, nodeId: "node-1", meshId: "mesh-1" });
+      if (url.pathname === "/v1/head") {
+        headRequests += 1;
+        if (headRequests === 2) signalBackgroundSnapshot?.();
       }
-      if (url.pathname === "/v1/node") {
-        return jsonResponse({ id: "node-1", advertiseScope });
-      }
-      if (url.pathname === "/v1/snapshot") {
-        snapshotRequests += 1;
-        if (snapshotRequests === 2) signalBackgroundSnapshot?.();
-        return jsonResponse({
-          nodes: {},
-          actors: {},
-          agents: {},
-          endpoints: {},
-          conversations: {},
-          bindings: {},
-          messages: {},
-          readCursors: {},
-          invocations: {},
-          flights: {},
-          collaborationRecords: {},
-        });
-      }
+      const spine = respondSpineSnapshot(url, {}, { id: "node-1", advertiseScope });
+      if (spine) return spine;
       return jsonResponse({ error: "unexpected request" }, 404);
     }) as unknown as typeof fetch;
 
@@ -356,11 +377,11 @@ describe("loadScoutBrokerContext", () => {
     advertiseScope = "mesh";
     now += 5_001;
 
-    // Ordinary polling inside the 30-second fallback window reuses the large
-    // snapshot. Broker writes and explicit force reads invalidate separately.
+    // Ordinary polling inside the 30-second fallback window reuses the cached
+    // context. Broker writes and explicit force reads invalidate separately.
     expect((await loadScoutBrokerContext(undefined, { since: 5678 }))?.node.advertiseScope).toBe("local");
     await Bun.sleep(0);
-    expect(snapshotRequests).toBe(1);
+    expect(headRequests).toBe(1);
 
     now += 25_000;
 
@@ -368,41 +389,22 @@ describe("loadScoutBrokerContext", () => {
     // receives the last known-good snapshot instead of awaiting broker JSON.
     expect((await loadScoutBrokerContext(undefined, { since: 5678 }))?.node.advertiseScope).toBe("local");
     await backgroundSnapshotRequested;
-    await Bun.sleep(0);
+    await Bun.sleep(10);
 
     expect((await loadScoutBrokerContext(undefined, { since: 5678 }))?.node.advertiseScope).toBe("mesh");
-    expect(snapshotRequests).toBe(2);
+    expect(headRequests).toBe(2);
   });
 
   test("can bypass a primed context cache after an out-of-band broker mutation", async () => {
     useIsolatedOpenScoutHome();
     let advertiseScope: "local" | "mesh" = "local";
-    let snapshotRequests = 0;
+    let headRequests = 0;
     globalThis.fetch = (async (input, init) => {
       const request = input instanceof Request ? input : new Request(input, init);
       const url = new URL(request.url);
-      if (url.pathname === "/health") {
-        return jsonResponse({ ok: true, nodeId: "node-1", meshId: "mesh-1" });
-      }
-      if (url.pathname === "/v1/node") {
-        return jsonResponse({ id: "node-1", advertiseScope });
-      }
-      if (url.pathname === "/v1/snapshot") {
-        snapshotRequests += 1;
-        return jsonResponse({
-          nodes: {},
-          actors: {},
-          agents: {},
-          endpoints: {},
-          conversations: {},
-          bindings: {},
-          messages: {},
-          readCursors: {},
-          invocations: {},
-          flights: {},
-          collaborationRecords: {},
-        });
-      }
+      if (url.pathname === "/v1/head") headRequests += 1;
+      const spine = respondSpineSnapshot(url, {}, { id: "node-1", advertiseScope });
+      if (spine) return spine;
       return jsonResponse({ error: "unexpected request" }, 404);
     }) as unknown as typeof fetch;
 
@@ -411,37 +413,20 @@ describe("loadScoutBrokerContext", () => {
     expect((await loadScoutBrokerContext(undefined, { since: 4321 }))?.node.advertiseScope).toBe("local");
     expect((await loadScoutBrokerContext(undefined, { since: 4321, force: true }))?.node.advertiseScope).toBe("mesh");
     expect((await loadScoutBrokerContext(undefined, { since: 4321 }))?.node.advertiseScope).toBe("mesh");
-    expect(snapshotRequests).toBe(2);
+    expect(headRequests).toBe(2);
   });
 
   test("keeps narrow snapshots separate from the default cache", async () => {
     useIsolatedOpenScoutHome();
-    const snapshotQueries: string[] = [];
+    let headRequests = 0;
+    let messageRequests = 0;
     globalThis.fetch = (async (input, init) => {
       const request = input instanceof Request ? input : new Request(input, init);
       const url = new URL(request.url);
-      if (url.pathname === "/health") {
-        return jsonResponse({ ok: true, nodeId: "node-1", meshId: "mesh-1" });
-      }
-      if (url.pathname === "/v1/node") {
-        return jsonResponse({ id: "node-1" });
-      }
-      if (url.pathname === "/v1/snapshot") {
-        snapshotQueries.push(url.search);
-        return jsonResponse({
-          nodes: {},
-          actors: {},
-          agents: {},
-          endpoints: {},
-          conversations: {},
-          bindings: {},
-          messages: {},
-          readCursors: {},
-          invocations: {},
-          flights: {},
-          collaborationRecords: {},
-        });
-      }
+      if (url.pathname === "/v1/head") headRequests += 1;
+      if (url.pathname === "/v1/message") messageRequests += 1;
+      const spine = respondSpineSnapshot(url, {}, { id: "node-1" });
+      if (spine) return spine;
       return jsonResponse({ error: "unexpected request" }, 404);
     }) as unknown as typeof fetch;
 
@@ -451,41 +436,28 @@ describe("loadScoutBrokerContext", () => {
       loadScoutBrokerContext(undefined, { since: 1234, scope: "agents" }),
     ]);
 
-    expect(snapshotQueries).toHaveLength(3);
-    expect(snapshotQueries).toContain("?since=1234");
-    expect(snapshotQueries).toContain("?since=1234&scope=conversations");
-    expect(snapshotQueries).toContain("?since=1234&scope=agents");
+    expect(headRequests).toBe(3);
+    // Agents scope skips messages/conversations completely.
+    expect(messageRequests).toBe(2);
   });
 
   test("invalidates cached snapshots after a successful broker write", async () => {
     const home = useIsolatedOpenScoutHome();
-    let snapshotRequests = 0;
+    let headRequests = 0;
+    const snap = {
+      actors: {
+        operator: { id: "operator", kind: "person", displayName: "Operator" },
+      },
+    };
     globalThis.fetch = (async (input, init) => {
       const request = input instanceof Request ? input : new Request(input, init);
       const url = new URL(request.url);
-      if (request.method === "GET" && url.pathname === "/health") {
-        return jsonResponse({ ok: true, nodeId: "node-1", meshId: "mesh-1" });
+      if (request.method === "GET" && url.pathname === "/v1/head") {
+        headRequests += 1;
       }
-      if (request.method === "GET" && url.pathname === "/v1/node") {
-        return jsonResponse({ id: "node-1" });
-      }
-      if (request.method === "GET" && url.pathname === "/v1/snapshot") {
-        snapshotRequests += 1;
-        return jsonResponse({
-          nodes: {},
-          actors: {
-            operator: { id: "operator", kind: "person", displayName: "Operator" },
-          },
-          agents: {},
-          endpoints: {},
-          conversations: {},
-          bindings: {},
-          messages: {},
-          readCursors: {},
-          invocations: {},
-          flights: {},
-          collaborationRecords: {},
-        });
+      if (request.method === "GET") {
+        const spine = respondSpineSnapshot(url, snap, { id: "node-1" });
+        if (spine) return spine;
       }
       if (
         request.method === "POST"
@@ -505,7 +477,7 @@ describe("loadScoutBrokerContext", () => {
     });
     await loadScoutBrokerContext();
 
-    expect(snapshotRequests).toBe(2);
+    expect(headRequests).toBe(2);
   });
 });
 
@@ -649,10 +621,10 @@ describe("broker status resilience", () => {
     let failing = false;
     globalThis.fetch = (async (input, init) => {
       const url = new URL(input instanceof Request ? input.url : String(input));
-      if (url.pathname === "/health") return jsonResponse({ ok: true });
-      if (url.pathname === "/v1/node") return jsonResponse({ id: "node-1" });
       if (failing) throw new Error("snapshot unavailable");
-      return jsonResponse({ nodes: {}, messages: {} });
+      const spine = respondSpineSnapshot(url, {}, { id: "node-1" });
+      if (spine) return spine;
+      return jsonResponse({ error: "not_found" }, 404);
     }) as typeof fetch;
     const first = await loadScoutBrokerContext(undefined, { since: 991 });
     expect(first?.freshness).toMatchObject({ lastSuccessAt: 10_000, stale: false });
@@ -660,20 +632,282 @@ describe("broker status resilience", () => {
     now += 30_001;
     const stale = await loadScoutBrokerContext(undefined, { since: 991 });
     expect(stale?.freshness).toMatchObject({ lastSuccessAt: 10_000, stale: true, refreshing: true });
-    await Bun.sleep(0);
+    await Bun.sleep(10);
     const failed = await loadScoutBrokerContext(undefined, { since: 991 });
     expect(failed?.freshness).toMatchObject({ lastSuccessAt: 10_000, lastFailureAt: now, stale: true });
     now += 30_001;
     await loadScoutBrokerContext(undefined, { since: 991 });
-    await Bun.sleep(0);
+    await Bun.sleep(10);
     now += 30_001;
     expect(await loadScoutBrokerContext(undefined, { since: 991 })).toBeNull();
-    await Bun.sleep(0);
+    await Bun.sleep(10);
     failing = false;
     now += 30_001;
     expect(await loadScoutBrokerContext(undefined, { since: 991 })).toBeNull();
-    await Bun.sleep(0);
+    await Bun.sleep(10);
     expect((await loadScoutBrokerContext(undefined, { since: 991 }))?.freshness).toMatchObject({ lastSuccessAt: now, stale: false, lastFailureAt: null });
+  });
+
+  test("coalesces concurrent AbortSignal reads with abort isolation, and starts fresh after completion", async () => {
+    useIsolatedOpenScoutHome();
+    let headRequests = 0;
+    let advertiseScope: "local" | "mesh" = "local";
+    let underlyingAborted = false;
+    let releaseSnapshot: (() => void) | null = null;
+    const snapshotStarted = new Promise<void>((resolve) => {
+      releaseSnapshot = resolve;
+    });
+    let resolveSnapshotFetch: ((response: Response) => void) | null = null;
+
+    globalThis.fetch = (async (input, init) => {
+      const request = input instanceof Request ? input : new Request(input, init);
+      const url = new URL(request.url);
+      if (url.pathname === "/v1/head") {
+        headRequests += 1;
+        if (headRequests === 1) {
+          init?.signal?.addEventListener("abort", () => {
+            underlyingAborted = true;
+          }, { once: true });
+          releaseSnapshot?.();
+          return new Promise<Response>((resolve) => {
+            resolveSnapshotFetch = resolve;
+          });
+        }
+      }
+      const spine = respondSpineSnapshot(url, {}, { id: "node-1", advertiseScope });
+      if (spine) return spine;
+      return jsonResponse({ error: "unexpected request" }, 404);
+    }) as unknown as typeof fetch;
+
+    const controllerA = new AbortController();
+    const controllerB = new AbortController();
+    const pendingA = loadScoutBrokerContext(undefined, { since: 7777, signal: controllerA.signal });
+    const pendingB = loadScoutBrokerContext(undefined, { since: 7777, signal: controllerB.signal });
+
+    await snapshotStarted;
+    expect(headRequests).toBe(1);
+
+    // Aborting caller A must release A immediately without cancelling the
+    // shared underlying fetch or caller B.
+    controllerA.abort(new Error("caller A timed out"));
+    expect(await pendingA).toBeNull();
+    expect(underlyingAborted).toBe(false);
+
+    resolveSnapshotFetch!(jsonResponse({ nodeId: "node-1", seq: 1, storeEpoch: "test:1" }));
+
+    const resultB = await pendingB;
+    expect(resultB?.node.id).toBe("node-1");
+    expect(resultB?.node.advertiseScope).toBe("local");
+    expect(headRequests).toBe(1);
+
+    // An unsignaled caller still hits the populated 30s cache.
+    const cachedUnsignaled = await loadScoutBrokerContext(undefined, { since: 7777 });
+    expect(cachedUnsignaled?.node.advertiseScope).toBe("local");
+    expect(headRequests).toBe(1);
+
+    // A subsequent signaled poll (e.g. next inbox or operator-need poll) starts
+    // a fresh fetch rather than returning the completed 30s cached snapshot.
+    advertiseScope = "mesh";
+    const controllerC = new AbortController();
+    const resultC = await loadScoutBrokerContext(undefined, { since: 7777, signal: controllerC.signal });
+    expect(resultC?.node.advertiseScope).toBe("mesh");
+    expect(headRequests).toBe(2);
+  });
+
+  test("serves fresh conversation messages on consecutive signaled inbox polls while coalescing concurrent callers", async () => {
+    useIsolatedOpenScoutHome();
+    let headRequests = 0;
+    let activeMessageId = "need-A";
+    let releaseFirstPoll: (() => void) | null = null;
+    const firstPollStarted = new Promise<void>((resolve) => {
+      releaseFirstPoll = resolve;
+    });
+    let resolveFirstHead: ((response: Response) => void) | null = null;
+
+    globalThis.fetch = (async (input, init) => {
+      const request = input instanceof Request ? input : new Request(input, init);
+      const url = new URL(request.url);
+      if (url.pathname === "/v1/head") {
+        headRequests += 1;
+        if (headRequests === 1) {
+          releaseFirstPoll?.();
+          return new Promise<Response>((resolve) => {
+            resolveFirstHead = resolve;
+          });
+        }
+      }
+      const spine = respondSpineSnapshot(url, {
+        messages: {
+          [activeMessageId]: {
+            id: activeMessageId,
+            conversationId: "chn-1",
+            actorId: "agent-1",
+            originNodeId: "node-1",
+            class: "agent",
+            body: `Need ${activeMessageId}`,
+            visibility: "private",
+            policy: "durable",
+            createdAt: Date.now(),
+          },
+        },
+      }, { id: "node-1" });
+      if (spine) return spine;
+      return jsonResponse({ error: "unexpected request" }, 404);
+    }) as unknown as typeof fetch;
+
+    // Poll 1: concurrent inbox readers (e.g. operator-needs + inbox conversation lookup) coalesce.
+    const poll1A = loadScoutBrokerContext(undefined, { scope: "conversations", signal: new AbortController().signal });
+    const poll1B = loadScoutBrokerContext(undefined, { scope: "conversations", signal: new AbortController().signal });
+    await firstPollStarted;
+    resolveFirstHead!(jsonResponse({ nodeId: "node-1", seq: 1, storeEpoch: "test:1" }));
+    const [ctx1A, ctx1B] = await Promise.all([poll1A, poll1B]);
+    expect(Object.keys(ctx1A?.snapshot.messages ?? {})).toEqual(["need-A"]);
+    expect(Object.keys(ctx1B?.snapshot.messages ?? {})).toEqual(["need-A"]);
+    expect(headRequests).toBe(1);
+
+    // Poll 2 (immediately within 30s): need-A is answered and need-B arrives; must read fresh.
+    activeMessageId = "need-B";
+    const ctx2 = await loadScoutBrokerContext(undefined, { scope: "conversations", signal: new AbortController().signal });
+    expect(Object.keys(ctx2?.snapshot.messages ?? {})).toEqual(["need-B"]);
+    expect(headRequests).toBe(2);
+  });
+
+  test("does not allow an invalidated in-flight context read to repopulate stale cache entries", async () => {
+    useIsolatedOpenScoutHome();
+    let headRequests = 0;
+    let resolveFirstHead: ((response: Response) => void) | null = null;
+    let signalFirstStarted: (() => void) | null = null;
+    const firstStarted = new Promise<void>((resolve) => {
+      signalFirstStarted = resolve;
+    });
+
+    globalThis.fetch = (async (input, init) => {
+      const request = input instanceof Request ? input : new Request(input, init);
+      const url = new URL(request.url);
+      if (url.pathname === "/v1/head") {
+        headRequests += 1;
+        if (headRequests === 1) {
+          signalFirstStarted?.();
+          return new Promise<Response>((resolve) => {
+            resolveFirstHead = resolve;
+          });
+        }
+      }
+      const spine = respondSpineSnapshot(url, {}, { id: "node-1", advertiseScope: headRequests <= 1 ? "local" : "mesh" });
+      if (spine) return spine;
+      return jsonResponse({ error: "unexpected request" }, 404);
+    }) as unknown as typeof fetch;
+
+    const controller = new AbortController();
+    const staleRead = loadScoutBrokerContext(undefined, { since: 8888, signal: controller.signal });
+    await firstStarted;
+
+    // Out-of-band invalidation while the first read is still in flight.
+    invalidateScoutBrokerContextCache(resolveScoutBrokerUrl());
+
+    // First read finishes later with stale state; it must not repopulate cache.
+    resolveFirstHead!(jsonResponse({ nodeId: "node-1", seq: 1, storeEpoch: "test:1" }));
+    await staleRead;
+
+    // Next read must fetch fresh data instead of serving the invalidated result.
+    const fresh = await loadScoutBrokerContext(undefined, { since: 8888 });
+    expect(fresh?.node.advertiseScope).toBe("mesh");
+    expect(headRequests).toBe(2);
+  });
+});
+
+describe("direct broker routes without snapshot preflight", () => {
+  test("reactions, remote approvals, host web, and permission decisions call broker routes directly without /v1/snapshot", async () => {
+    useIsolatedOpenScoutHome();
+    const requested: Array<{ method: string; path: string }> = [];
+    globalThis.fetch = (async (input, init) => {
+      const request = input instanceof Request ? input : new Request(input, init);
+      const url = new URL(request.url);
+      requested.push({ method: request.method, path: url.pathname + url.search });
+      if (url.pathname === "/v1/message-reactions" && request.method === "POST") {
+        return jsonResponse({ replayed: false });
+      }
+      if (url.pathname === "/v1/message-reactions" && request.method === "GET") {
+        return jsonResponse([{ messageId: "msg-1", emoji: "👍", actorId: "operator", createdAt: 1 }]);
+      }
+      if (url.pathname === "/v1/approvals/remote") {
+        return jsonResponse({ nodes: [{ nodeId: "node-2", label: "peer", state: "live", approvals: [], truncated: false, updatedAt: 1 }] });
+      }
+      if (url.pathname === "/v1/approvals/remote/decide") {
+        return jsonResponse({ ok: true });
+      }
+      if (url.pathname === "/v1/hosts/web-request") {
+        return jsonResponse({ status: 200, body: { ok: true } });
+      }
+      if (url.pathname === "/v1/permissions/decide") {
+        return jsonResponse({ ok: true });
+      }
+      return jsonResponse({ error: `unexpected ${url.pathname}` }, 500);
+    }) as unknown as typeof fetch;
+
+    expect(await sendScoutMessageReaction({ channelId: "chn-1", messageId: "msg-1", actorId: "operator", emoji: "👍" })).toEqual({
+      usedBroker: true,
+      replayed: false,
+    });
+    expect(await listScoutMessageReactions("chn-1")).toHaveLength(1);
+    expect(await loadScoutRemoteApprovals()).toHaveLength(1);
+    expect(await decideScoutRemoteApproval({
+      nodeId: "node-2",
+      sessionId: "sess-1",
+      turnId: "turn-1",
+      blockId: "blk-1",
+      version: 1,
+      decision: "approve",
+    })).toEqual({ ok: true });
+    expect(await requestScoutHostWeb({ nodeId: "node-2", path: "/health", method: "GET" })).toEqual({
+      status: 200,
+      body: { ok: true },
+    });
+    await expect(decideScoutPermission({
+      requestId: "perm-1",
+      version: "1",
+      decision: "once",
+    })).resolves.toBeUndefined();
+
+    expect(requested.some((entry) => entry.path.startsWith("/v1/snapshot") || entry.path === "/health" || entry.path === "/v1/node")).toBe(false);
+    expect(requested.map((entry) => `${entry.method} ${entry.path}`)).toEqual([
+      "POST /v1/message-reactions",
+      "GET /v1/message-reactions?conversationId=chn-1",
+      "GET /v1/approvals/remote",
+      "POST /v1/approvals/remote/decide",
+      "POST /v1/hosts/web-request",
+      "POST /v1/permissions/decide",
+    ]);
+  });
+
+  test("preserves broker-unreachable semantics when direct broker routes fail to connect", async () => {
+    useIsolatedOpenScoutHome();
+    globalThis.fetch = (async () => {
+      throw new Error("Connection refused");
+    }) as unknown as typeof fetch;
+
+    expect(await sendScoutMessageReaction({ channelId: "chn-1", messageId: "msg-1", actorId: "operator", emoji: "👍" })).toEqual({
+      usedBroker: false,
+    });
+    expect(await listScoutMessageReactions("chn-1")).toBeNull();
+    expect(await loadScoutRemoteApprovals()).toEqual([]);
+    expect(await decideScoutRemoteApproval({
+      nodeId: "node-2",
+      sessionId: "sess-1",
+      turnId: "turn-1",
+      blockId: "blk-1",
+      version: 1,
+      decision: "approve",
+    })).toEqual({ ok: false, error: "local broker is unavailable" });
+    expect(await requestScoutHostWeb({ nodeId: "node-2", path: "/health", method: "GET" })).toEqual({
+      status: 503,
+      body: { error: "Local broker is unavailable" },
+    });
+    await expect(decideScoutPermission({
+      requestId: "perm-1",
+      version: "1",
+      decision: "once",
+    })).rejects.toThrow("Local broker is unavailable");
   });
 });
 
@@ -756,7 +990,7 @@ describe("askScoutQuestion", () => {
     });
 
     const requests: Array<{ method: string; path: string; body?: any }> = [];
-    globalThis.fetch = (async (input, init) => {
+    globalThis.fetch = withSpineFixtureFetch(async (input, init) => {
       const request = input instanceof Request ? input : new Request(input, init);
       const url = new URL(request.url);
       requests.push({ method: request.method, path: url.pathname });
@@ -828,7 +1062,7 @@ describe("askScoutQuestion", () => {
       }
 
       return jsonResponse({ error: "not found" }, 404);
-    }) as typeof fetch;
+    });
 
     const result = await askScoutQuestion({
       senderId: "operator",
@@ -854,7 +1088,7 @@ describe("askScoutQuestion", () => {
   test("returns broker delivery rejections as structured unresolved targets", async () => {
     const home = useIsolatedOpenScoutHome();
 
-    globalThis.fetch = (async (input, init) => {
+    globalThis.fetch = withSpineFixtureFetch(async (input, init) => {
       const request = input instanceof Request ? input : new Request(input, init);
       const url = new URL(request.url);
 
@@ -899,7 +1133,7 @@ describe("askScoutQuestion", () => {
       }
 
       return jsonResponse({ error: "not found" }, 404);
-    }) as typeof fetch;
+    });
 
     const result = await askScoutQuestion({
       senderId: "operator",
@@ -922,7 +1156,7 @@ describe("askScoutQuestion", () => {
     const home = useIsolatedOpenScoutHome();
     const detail = "@composer-review matches multiple live targets: session:session-one, session:session-two; use one exact session:<id> target";
 
-    globalThis.fetch = (async (input, init) => {
+    globalThis.fetch = withSpineFixtureFetch(async (input, init) => {
       const request = input instanceof Request ? input : new Request(input, init);
       const url = new URL(request.url);
 
@@ -967,7 +1201,7 @@ describe("askScoutQuestion", () => {
       }
 
       return jsonResponse({ error: "not found" }, 404);
-    }) as typeof fetch;
+    });
 
     const result = await askScoutQuestion({
       senderId: "operator",
@@ -1010,7 +1244,7 @@ describe("askScoutQuestion", () => {
     const configuredAgentId = configured!.agentId;
 
     const requests: Array<{ method: string; path: string; body?: any }> = [];
-    globalThis.fetch = (async (input, init) => {
+    globalThis.fetch = withSpineFixtureFetch(async (input, init) => {
       const request = input instanceof Request ? input : new Request(input, init);
       const url = new URL(request.url);
       const body = request.method === "POST" ? await request.json() : undefined;
@@ -1091,7 +1325,7 @@ describe("askScoutQuestion", () => {
       }
 
       return jsonResponse({ error: "not found" }, 404);
-    }) as typeof fetch;
+    });
 
     const result = await askScoutQuestion({
       senderId: "operator",
@@ -1122,7 +1356,7 @@ describe("sendScoutMessage", () => {
   test("creates named channels with opaque conversation ids and alias metadata", async () => {
     const home = useIsolatedOpenScoutHome();
     const requests: Array<{ method: string; path: string; search: string; body?: any }> = [];
-    globalThis.fetch = (async (input, init) => {
+    globalThis.fetch = withSpineFixtureFetch(async (input, init) => {
       const request = input instanceof Request ? input : new Request(input, init);
       const url = new URL(request.url);
       const body = request.method === "POST" ? await request.json() : undefined;
@@ -1158,7 +1392,7 @@ describe("sendScoutMessage", () => {
       }
 
       return jsonResponse({ error: "not found" }, 404);
-    }) as typeof fetch;
+    });
 
     const result = await sendScoutMessage({
       senderId: "operator",
@@ -1203,7 +1437,7 @@ describe("sendScoutConversationMessage", () => {
   test("fans a group Chat post out to its agent participants without creating invocations", async () => {
     const home = useIsolatedOpenScoutHome();
     const requests: Array<{ method: string; path: string; body?: any }> = [];
-    globalThis.fetch = (async (input, init) => {
+    globalThis.fetch = withSpineFixtureFetch(async (input, init) => {
       const request = input instanceof Request ? input : new Request(input, init);
       const url = new URL(request.url);
       const body = request.method === "POST" ? await request.json() : undefined;
@@ -1251,7 +1485,7 @@ describe("sendScoutConversationMessage", () => {
         return jsonResponse({ ok: true });
       }
       return jsonResponse({ error: "not found" }, 404);
-    }) as typeof fetch;
+    });
 
     const result = await sendScoutConversationMessage({
       conversationId: "chn-iris",
@@ -1325,7 +1559,7 @@ describe("sendScoutConversationMessage", () => {
   test("appends operator contributions to the existing conversation", async () => {
     const home = useIsolatedOpenScoutHome();
     const requests: Array<{ method: string; path: string; body?: any }> = [];
-    globalThis.fetch = (async (input, init) => {
+    globalThis.fetch = withSpineFixtureFetch(async (input, init) => {
       const request = input instanceof Request ? input : new Request(input, init);
       const url = new URL(request.url);
       const body = request.method === "POST" ? await request.json() : undefined;
@@ -1384,7 +1618,7 @@ describe("sendScoutConversationMessage", () => {
       }
 
       return jsonResponse({ error: "not found" }, 404);
-    }) as typeof fetch;
+    });
 
     const result = await sendScoutConversationMessage({
       conversationId: "dm.hudson.main.mini.narrative-studio.main.mini",
@@ -1490,7 +1724,7 @@ describe("sendScoutConversationSteer", () => {
         seed.close();
         (await import("../../db-queries.ts")).closeDb();
       }
-      globalThis.fetch = (async (input, init) => {
+      globalThis.fetch = withSpineFixtureFetch(async (input, init) => {
         const request = input instanceof Request ? input : new Request(input, init);
         const url = new URL(request.url);
         if (request.method === "GET" && url.pathname === "/health") {
@@ -1517,15 +1751,15 @@ describe("sendScoutConversationSteer", () => {
             } },
             messages: {
               ...(scenario === "receipt" || scenario === "durable" || historicalStore ? {} : { reply: {
-                id: "reply", conversationId, actorId: agentId, class: "agent", createdAt: 1000,
+                id: "reply", conversationId, actorId: agentId, class: "agent", createdAt: Date.now() - 3_000,
                 body: "Done", metadata: { source: "broker", responderSessionId: "session-this-chat" },
               } }),
               other: {
-                id: "other", conversationId: "another-chat", actorId: agentId, class: "agent", createdAt: 2000,
+                id: "other", conversationId: "another-chat", actorId: agentId, class: "agent", createdAt: Date.now() - 2_000,
                 body: "Other work", metadata: { source: "broker", responderSessionId: "session-other-chat" },
               },
               correction: {
-                id: "correction", conversationId, actorId: "operator", class: "agent", createdAt: 3000,
+                id: "correction", conversationId, actorId: "operator", class: "agent", createdAt: Date.now() - 1_000,
                 body: "Wrong project", metadata: { returnAddress: { sessionId: "operator-session" } },
               },
             },
@@ -1546,7 +1780,7 @@ describe("sendScoutConversationSteer", () => {
           return jsonResponse({ accepted: true, invocationId: body.id });
         }
         return jsonResponse({ error: "unexpected request" }, 404);
-      }) as typeof fetch;
+      });
 
       const send = sendScoutConversationSteer({
         conversationId, senderId: "operator", body: "Continue this conversation", intent: "invoke",
@@ -1571,7 +1805,7 @@ describe("sendScoutConversationSteer", () => {
   test("routes a conversation-local session by its visible runtime name", async () => {
     const home = useIsolatedOpenScoutHome();
     const requests: Array<{ method: string; path: string; body?: any }> = [];
-    globalThis.fetch = (async (input, init) => {
+    globalThis.fetch = withSpineFixtureFetch(async (input, init) => {
       const request = input instanceof Request ? input : new Request(input, init);
       const url = new URL(request.url);
       const body = request.method === "POST" ? await request.json() : undefined;
@@ -1628,7 +1862,7 @@ describe("sendScoutConversationSteer", () => {
         });
       }
       return jsonResponse({ error: "not found" }, 404);
-    }) as typeof fetch;
+    });
 
     const result = await sendScoutConversationSteer({
       conversationId: "chn-engineering",
@@ -1656,7 +1890,7 @@ describe("sendScoutConversationSteer", () => {
   test("records one operator message and wakes every non-human participant in an agent-to-agent conversation", async () => {
     const home = useIsolatedOpenScoutHome();
     const requests: Array<{ method: string; path: string; body?: any }> = [];
-    globalThis.fetch = (async (input, init) => {
+    globalThis.fetch = withSpineFixtureFetch(async (input, init) => {
       const request = input instanceof Request ? input : new Request(input, init);
       const url = new URL(request.url);
       const body = request.method === "POST" ? await request.json() : undefined;
@@ -1750,7 +1984,7 @@ describe("sendScoutConversationSteer", () => {
       }
 
       return jsonResponse({ error: "not found" }, 404);
-    }) as typeof fetch;
+    });
 
     const result = await sendScoutConversationSteer({
       conversationId: "c.hudson-narrative",
@@ -1958,7 +2192,7 @@ describe("sendScoutConversationSteer", () => {
   test("does not steer an offline cardless session participant", async () => {
     const home = useIsolatedOpenScoutHome();
     const requests: Array<{ method: string; path: string; body?: any }> = [];
-    globalThis.fetch = (async (input, init) => {
+    globalThis.fetch = withSpineFixtureFetch(async (input, init) => {
       const request = input instanceof Request ? input : new Request(input, init);
       const url = new URL(request.url);
       const body = request.method === "POST" ? await request.json() : undefined;
@@ -2027,7 +2261,7 @@ describe("sendScoutConversationSteer", () => {
       }
 
       return jsonResponse({ error: "not found" }, 404);
-    }) as typeof fetch;
+    });
 
     const result = await sendScoutConversationSteer({
       conversationId: "c.session-lattices",
@@ -2060,7 +2294,7 @@ describe("loadScoutMessages", () => {
   test("resolves channel aliases to opaque conversation ids", async () => {
     const home = useIsolatedOpenScoutHome();
     const requests: Array<{ method: string; path: string; search: string }> = [];
-    globalThis.fetch = (async (input, init) => {
+    globalThis.fetch = withSpineFixtureFetch(async (input, init) => {
       const request = input instanceof Request ? input : new Request(input, init);
       const url = new URL(request.url);
       requests.push({ method: request.method, path: url.pathname, search: url.search });
@@ -2099,7 +2333,7 @@ describe("loadScoutMessages", () => {
       }
 
       return jsonResponse({ error: "not found" }, 404);
-    }) as typeof fetch;
+    });
 
     const messages = await loadScoutMessages({
       channel: "talkie-next",
@@ -2131,7 +2365,7 @@ describe("openScoutPeerSession", () => {
     });
 
     const requests: Array<{ method: string; path: string; body?: any }> = [];
-    globalThis.fetch = (async (input, init) => {
+    globalThis.fetch = withSpineFixtureFetch(async (input, init) => {
       const request = input instanceof Request ? input : new Request(input, init);
       const url = new URL(request.url);
       const body = request.method === "POST" ? await request.json() : undefined;
@@ -2167,7 +2401,7 @@ describe("openScoutPeerSession", () => {
       }
 
       return jsonResponse({ error: "not found" }, 404);
-    }) as typeof fetch;
+    });
 
     const result = await openScoutPeerSession({
       sourceId: "operator",
@@ -2205,7 +2439,7 @@ describe("sendScoutDirectMessage", () => {
     const agentId = "project-woolf-15.main.node-1";
     const deliveredBodies: Record<string, unknown>[] = [];
 
-    globalThis.fetch = (async (input, init) => {
+    globalThis.fetch = withSpineFixtureFetch(async (input, init) => {
       const request = input instanceof Request ? input : new Request(input, init);
       const url = new URL(request.url);
       const body = request.method === "POST" ? await request.json() as Record<string, unknown> : null;
@@ -2271,7 +2505,7 @@ describe("sendScoutDirectMessage", () => {
         });
       }
       return jsonResponse({ error: "unexpected request" }, 404);
-    }) as unknown as typeof fetch;
+    });
 
     await sendScoutDirectMessage({
       agentId,
@@ -2318,7 +2552,7 @@ describe("sendScoutDirectMessage", () => {
     const agentId = "stale-session.node-1";
     let deliveryRequests = 0;
 
-    globalThis.fetch = (async (input, init) => {
+    globalThis.fetch = withSpineFixtureFetch(async (input, init) => {
       const request = input instanceof Request ? input : new Request(input, init);
       const url = new URL(request.url);
       if (request.method === "GET" && url.pathname === "/health") {
@@ -2360,7 +2594,7 @@ describe("sendScoutDirectMessage", () => {
         }, 409);
       }
       return jsonResponse({ error: "unexpected request" }, 404);
-    }) as unknown as typeof fetch;
+    });
 
     await expect(sendScoutDirectMessage({
       agentId,
@@ -2567,7 +2801,7 @@ describe("watchScoutMessages", () => {
       },
     });
 
-    globalThis.fetch = (async (input: RequestInfo | URL) => {
+    globalThis.fetch = withSpineFixtureFetch(async (input: RequestInfo | URL) => {
       const url = new URL(input instanceof Request ? input.url : String(input));
       if (url.pathname === "/health") {
         return jsonResponse({ ok: true, nodeId: "node-1", meshId: "mesh-1" });
@@ -2594,7 +2828,7 @@ describe("watchScoutMessages", () => {
         });
       }
       return jsonResponse({ error: "not found" }, 404);
-    }) as unknown as typeof fetch;
+    });
 
     try {
       const lifecycles: Array<Record<string, unknown>> = [];
@@ -2654,7 +2888,7 @@ describe("broker-owned live session replies", () => {
     let capabilities = supported ? ["session-input-receipts/1"] : [];
     const posts: ScoutDeliverRequest[] = [];
     let executions = 0;
-    globalThis.fetch = (async (input, init) => {
+    globalThis.fetch = withSpineFixtureFetch(async (input, init) => {
       const request = input instanceof Request ? input : new Request(input, init);
       const path = new URL(request.url).pathname;
       if (path === "/health") return jsonResponse({ ok: true });
@@ -2671,7 +2905,7 @@ describe("broker-owned live session replies", () => {
       executions++;
       return jsonResponse({ kind: "delivery", accepted: true, routeKind: "dm", conversation: { id: "conversation" }, message: { id: "message" },
         targetSessionId: "native-session", receipt: { inputSubmitted: { kind: "in_place", state: "submitted", sessionId: "native-session", harness: "claude", via: "tmux", location: "%3" } } });
-    }) as typeof fetch;
+    });
     const input: Parameters<typeof askScoutQuestion>[0] = { senderId: "operator", target: { kind: "session_id", sessionId: "native-session", harness: "claude" },
       body: "preserve these words", currentDirectory: home, clientMessageId: "retained-reply", sessionDelivery: "in_place_or_resume" };
     return { posts, input, executions: () => executions, downgrade: () => { capabilities = []; } };
@@ -2726,7 +2960,7 @@ describe("web delivery request receipts", () => {
     let executions = 0;
     let loseNextResponse = false;
     const commands: ScoutDeliverRequest[] = [];
-    globalThis.fetch = (async (input, init) => {
+    globalThis.fetch = withSpineFixtureFetch(async (input, init) => {
       const request = input instanceof Request ? input : new Request(input, init);
       const path = new URL(request.url).pathname;
       if (path === "/health") return jsonResponse({ ok: true, nodeId: "node-1", meshId: "mesh-1" });
@@ -2761,7 +2995,7 @@ describe("web delivery request receipts", () => {
         throw new Error("response lost after durable acceptance");
       }
       return jsonResponse(result, 202);
-    }) as typeof fetch;
+    });
     return {
       home, directory, commands,
       executions: () => executions,

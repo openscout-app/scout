@@ -11,10 +11,6 @@ export const INTEGRATION_HELP = [
   "scout integration rex status [--session <rex-session-id>] [--block <rex-block-id>]",
   "Inside Rex, --session defaults to REX_SESSION. Start returns a Scout agent ID and exact Rex window and block IDs.",
   "Status lists the session windows. Add --block to read the foreground process, exit, and program-reported status.",
-  "scout integration t3 inspect --connection <id>",
-  "scout integration t3 board|refresh --connection <id> --project <t3-project-id>",
-  "scout integration t3 attach --connection <id> --thread <t3-thread-id>",
-  "scout integration t3 run --connection <id> --project <t3-project-id> --card <t3-card-id> --request-id <id>",
   "scout integration setup slack --project <path> [--agent <id>] [--name <name>] [--workspace <team-id>] [--idempotency-key <key>]",
   "scout integration status <operation>",
   "scout integration rebind <operation> --if-revision <n> --project <path> [--agent <id>]",
@@ -30,42 +26,7 @@ export const INTEGRATION_HELP = [
   "Local pilot setup. Uses an existing registered project agent; does not create or install a Slack app.",
   "Authority confirmation records the human operator's confirmation; agents must not infer it.",
   "Never pass credentials here. Status reports the next setup action, not a connected integration.",
-  "T3 connections are configured on the broker through OPENSCOUT_T3_CONNECTIONS=[{id,url,tokenEnv}].",
-  "T3 commands return JSON; attach returns a Scout session for normal scout ask --to session:<id> continuation.",
-  "T3 project/thread IDs are opaque source IDs. Refresh records board observations in Scout work items.",
 ].join("\n");
-
-function parseT3IntegrationCommand(args: string[]): { path: string; body: unknown } {
-  const [command, ...rest] = args;
-  if (!["inspect", "board", "attach", "refresh", "run"].includes(command ?? "")) {
-    throw new ScoutCliError("Use scout integration t3 inspect, board, attach, refresh, or run. See scout integration --help.");
-  }
-  const allowed = ["--connection", ...(command === "attach" ? ["--thread"] : command !== "inspect" ? ["--project"] : []), ...(command === "run" ? ["--card", "--request-id"] : [])];
-  const flags: Record<string, string> = {};
-  for (let i = 0; i < rest.length; i++) {
-    const flag = rest[i]!;
-    if (!allowed.includes(flag) || flags[flag] !== undefined) {
-      throw new ScoutCliError("Unknown or duplicate T3 option. Use scout integration --help.");
-    }
-    const value = rest[++i];
-    if (!value?.trim() || value.startsWith("--")) throw new ScoutCliError(`${flag} requires a value`);
-    flags[flag] = value;
-  }
-  if (!flags["--connection"]) throw new ScoutCliError("T3 commands require --connection with a broker-configured connection ID.");
-  if (command === "attach" && !flags["--thread"]) throw new ScoutCliError("T3 attach requires --thread with an exact T3 thread ID.");
-  if (["board", "refresh", "run"].includes(command!) && !flags["--project"]) throw new ScoutCliError(`T3 ${command} requires --project with an exact T3 project ID.`);
-  if (command === "run" && (!flags["--card"] || !flags["--request-id"])) throw new ScoutCliError("T3 run requires --card and --request-id. Reuse the request ID only to recover the same Scout receipt.");
-  return {
-    path: `/v1/integrations/t3/${command}`,
-    body: {
-      connectionId: flags["--connection"],
-      ...(flags["--project"] ? { projectId: flags["--project"] } : {}),
-      ...(flags["--thread"] ? { threadId: flags["--thread"] } : {}),
-      ...(flags["--card"] ? { cardId: flags["--card"] } : {}),
-      ...(flags["--request-id"] ? { requestId: flags["--request-id"] } : {}),
-    },
-  };
-}
 
 export function parseIntegrationCommand(args: string[], cwd: string, env = process.env): { path: string; body?: unknown } {
   const [command, target, ...rest] = args;
@@ -90,7 +51,6 @@ export function parseIntegrationCommand(args: string[], cwd: string, env = proce
       sessionId, harness: values.harness, name: values.name, projectPath: resolve(cwd, values.project ?? "."),
     } };
   }
-  if (command === "t3") return parseT3IntegrationCommand([target, ...rest].filter((value): value is string => value !== undefined));
   const allowed = command === "setup"
     ? ["--project", "--agent", "--name", "--workspace", "--idempotency-key"]
     : command === "rebind" ? ["--if-revision", "--project", "--agent"]

@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 
 import type { ScoutBrokerProjectionStatus, ScoutBrokerStorageStatus } from "./broker-api.js";
 import { createBrokerCoreService } from "./broker-core-service.js";
+import type { ConversationDefinition } from "@openscout/protocol";
 import { createRuntimeRegistrySnapshot, type RuntimeRegistrySnapshot } from "./registry.js";
 import type { ActivityItem } from "./sqlite-store.js";
 
@@ -20,6 +21,7 @@ function createReadOnlyBrokerCoreService(
   startupStatus?: { state: "restoring" | "ready"; mutationsAdmitted: boolean; historyReady?: boolean },
   runtimeCalls?: string[],
   storageStatus?: ScoutBrokerStorageStatus,
+  readConversation?: (id: string) => Promise<ConversationDefinition | undefined>,
 ) {
   return createBrokerCoreService({
     baseUrl: "http://broker.test",
@@ -95,9 +97,29 @@ function createReadOnlyBrokerCoreService(
     ...(storageStatus
       ? { readStorageStatus: () => storageStatus }
       : {}),
+    ...(readConversation ? { readConversation } : {}),
     executeCommand: async () => ({ ok: true }),
   });
 }
+
+test("conversation lookup by id finds conversations only the durable store holds", async () => {
+  const live: ConversationDefinition = {
+    id: "chn-live", kind: "channel", title: "live", visibility: "workspace",
+    shareMode: "local", authorityNodeId: "node-1", participantIds: ["operator"],
+  };
+  const stored: ConversationDefinition = { ...live, id: "chn-stored", title: "stored" };
+  const snapshot = createRuntimeRegistrySnapshot({ conversations: { [live.id]: live } });
+  const durable = new Map([[stored.id, stored]]);
+  const service = createReadOnlyBrokerCoreService(
+    snapshot, undefined, undefined, undefined, undefined,
+    async (id) => (Object.hasOwn(snapshot.conversations, id) ? snapshot.conversations[id] : undefined) ?? durable.get(id),
+  );
+
+  expect(await service.readConversationById!("chn-live")).toEqual(live);
+  expect(await service.readConversationById!("chn-stored")).toEqual(stored);
+  expect(await service.readConversationById!("chn-unknown")).toBeNull();
+  expect(await service.readConversationById!("constructor")).toBeNull();
+});
 
 describe("createBrokerCoreService", () => {
   test("serves only current locally authoritative agents without cloning the full registry", async () => {
@@ -235,6 +257,56 @@ describe("createBrokerCoreService", () => {
 
     expect(health.ok).toBe(true);
     expect(health.storage).toEqual(storage);
+    expect(health.legacyMigration).toBeUndefined();
+  });
+
+  test("surfaces failed legacy journal migration on /health while keeping ok true", async () => {
+    const failedMigration = {
+      status: "failed" as const,
+      error: 'Unsupported legacy journal entry kind "future.unknown".',
+      attempted: true,
+      migrated: false,
+      renamedTo: null,
+    };
+    const storage = {
+      spine: {
+        mode: "primary",
+        migration: failedMigration,
+        migrationReport: failedMigration,
+        migrationError: failedMigration.error,
+      },
+      legacyMigration: failedMigration,
+    } satisfies ScoutBrokerStorageStatus;
+
+    const health = await createReadOnlyBrokerCoreService(
+      createRuntimeRegistrySnapshot(),
+      undefined,
+      undefined,
+      undefined,
+      storage,
+    ).readHealth();
+
+    expect(health.ok).toBe(true);
+    expect(health.legacyMigration).toEqual(failedMigration);
+    expect(health.storage?.legacyMigration).toEqual(failedMigration);
+
+    const skippedHealth = await createReadOnlyBrokerCoreService(
+      createRuntimeRegistrySnapshot(),
+      undefined,
+      undefined,
+      undefined,
+      {
+        legacyMigration: {
+          status: "skipped",
+          error: null,
+          attempted: false,
+          migrated: false,
+          renamedTo: null,
+        },
+      },
+    ).readHealth();
+    expect(skippedHealth.ok).toBe(true);
+    expect(skippedHealth.legacyMigration).toBeUndefined();
   });
 
   test("builds broker reads around runtime state and delegates writes", async () => {
@@ -910,6 +982,90 @@ test("health does not report an empty history while coverage is pending", async 
   expect((await service.readHealth()).counts?.messages).toBeNull();
 });
 
+test("health reports durable store totals when RAM snapshot has zero historical messages", async () => {
+  const snapshot = createRuntimeRegistrySnapshot();
+  const baseDeps = {
+    baseUrl: "http://broker.test",
+    nodeId: "node-1",
+    meshId: "mesh-1",
+    localNode: {
+      id: "node-1",
+      meshId: "mesh-1",
+      name: "node-1",
+      advertiseScope: "local" as const,
+      registeredAt: 1,
+      lastSeenAt: 1,
+    },
+    runtime: {
+      snapshot: () => snapshot,
+      peek: () => snapshot,
+    },
+    projection: {
+      listActivityItems: async () => [],
+    },
+    journal: {
+      listCollaborationRecords: () => [],
+      listCollaborationEvents: () => [],
+      listDeliveries: () => [],
+      listDeliveryAttempts: () => [],
+      listScoutDispatches: () => [],
+      readDurableCounts: () => ({
+        conversations: 14,
+        messages: 420,
+        flights: 37,
+        collaborationRecords: 19,
+      }),
+    },
+    threadEvents: {
+      replay: async () => [],
+      snapshot: async (conversationId: string) => ({
+        conversation: snapshot.conversations[conversationId]!,
+        latestSeq: 0,
+        messages: [],
+        collaboration: [],
+        activeFlights: [],
+      }),
+      openWatch: async (request: { watcherId: string; conversationId: string; afterSeq?: number }) => ({
+        watchId: `${request.watcherId}-watch`,
+        conversationId: request.conversationId,
+        authorityNodeId: "node-1",
+        acceptedAfterSeq: request.afterSeq ?? 0,
+        latestSeq: 0,
+        leaseExpiresAt: 999,
+        mode: "snapshot_then_stream" as const,
+      }),
+      renewWatch: async (request: { watchId: string }) => ({
+        watchId: request.watchId,
+        leaseExpiresAt: 999,
+      }),
+      closeWatch: async () => {},
+    },
+    isReconciledStaleFlightActivityItem: () => false,
+    executeCommand: async () => ({ ok: true }),
+  };
+
+  const service = createBrokerCoreService(baseDeps);
+  const health = await service.readHealth();
+  expect(health.counts).toMatchObject({
+    conversations: 14,
+    messages: 420,
+    flights: 37,
+    collaborationRecords: 19,
+  });
+
+  // Still suppresses message count while startup history coverage is pending.
+  const restoringService = createBrokerCoreService({
+    ...baseDeps,
+    readStartupStatus: () => ({ state: "restoring", mutationsAdmitted: false, historyReady: false }),
+  });
+  expect((await restoringService.readHealth()).counts).toMatchObject({
+    conversations: 14,
+    messages: null,
+    flights: 37,
+    collaborationRecords: 19,
+  });
+});
+
 test("collaboration history rejects partial or unstable cursors", async () => {
   const service = createReadOnlyBrokerCoreService(createRuntimeRegistrySnapshot());
   for (const query of [
@@ -919,6 +1075,99 @@ test("collaboration history rejects partial or unstable cursors", async () => {
     { afterCreatedAt: 1, afterId: " ", orderByCreatedAt: true },
   ]) await expect(service.readCollaborationRecords!(query)).rejects.toThrow("creation-order cursor");
   expect(await service.readCollaborationRecords!({ afterCreatedAt: 1, afterId: "q", orderByCreatedAt: true })).toEqual([]);
+
+  for (const query of [
+    { orderByCreatedAt: true, orderByUpdatedAt: true },
+    { afterUpdatedAt: NaN, afterId: "q", orderByUpdatedAt: true },
+    { afterUpdatedAt: Infinity, afterId: "q", orderByUpdatedAt: true },
+    { afterUpdatedAt: 1.5, afterId: "q", orderByUpdatedAt: true },
+    { afterUpdatedAt: 9007199254740992, afterId: "q", orderByUpdatedAt: true },
+    { afterUpdatedAt: 1, afterId: "q" },
+    { afterId: "q", orderByUpdatedAt: true },
+    { afterUpdatedAt: 1, afterId: " ", orderByUpdatedAt: true },
+    { afterCreatedAt: 1, afterUpdatedAt: 2, afterId: "q", orderByUpdatedAt: true },
+    { updatedAfter: NaN },
+    { updatedAfter: 1.5 },
+    { updatedAfter: 9007199254740992 },
+  ]) {
+    await expect(service.readCollaborationRecords!(query)).rejects.toThrow();
+  }
+  expect(await service.readCollaborationRecords!({ afterUpdatedAt: 1, afterId: "q", orderByUpdatedAt: true })).toEqual([]);
+  expect(await service.readCollaborationRecords!({ updatedAfter: 100 })).toEqual([]);
+  expect(await service.readCollaborationRecords!({ updatedAfter: 100, orderByUpdatedAt: true })).toEqual([]);
+});
+
+test("collaboration event queries validate both before and after keyset cursors", async () => {
+  const {
+    maybeReadJsonFromActiveScoutBrokerService,
+    registerActiveScoutBrokerService,
+    unregisterActiveScoutBrokerService,
+  } = await import("./broker-api.js");
+  const service = createReadOnlyBrokerCoreService(createRuntimeRegistrySnapshot());
+  for (const query of [
+    { afterCreatedAt: NaN, afterId: "e1", orderByCreatedAt: true },
+    { afterCreatedAt: Infinity, afterId: "e1", orderByCreatedAt: true },
+    { afterCreatedAt: 9007199254740992, afterId: "e1", orderByCreatedAt: true },
+    { afterCreatedAt: 1, afterId: "e1" },
+    { afterId: "e1", orderByCreatedAt: true },
+    { afterCreatedAt: 1, afterId: " ", orderByCreatedAt: true },
+    { beforeCreatedAt: NaN, beforeId: "e1" },
+    { beforeCreatedAt: -Infinity, beforeId: "e1" },
+    { beforeCreatedAt: 9007199254740992, beforeId: "e1" },
+    { beforeCreatedAt: 1 },
+    { beforeId: "e1" },
+    { beforeCreatedAt: 1, beforeId: " " },
+    { beforeCreatedAt: 1, beforeId: "e1", orderByCreatedAt: true },
+    { beforeCreatedAt: 2, beforeId: "e2", afterCreatedAt: 1, afterId: "e1", orderByCreatedAt: true },
+  ]) {
+    await expect(service.readCollaborationEvents!(query)).rejects.toThrow();
+  }
+  expect(await service.readCollaborationEvents!({ beforeCreatedAt: 10, beforeId: "e1" })).toEqual([]);
+  expect(await service.readCollaborationEvents!({ beforeCreatedAt: 3.5, beforeId: "e1" })).toEqual([]);
+  expect(await service.readCollaborationEvents!({ beforeCreatedAt: 1e-7, beforeId: "e1" })).toEqual([]);
+  expect(await service.readCollaborationEvents!({ beforeCreatedAt: -1e-7, beforeId: "e1" })).toEqual([]);
+  expect(await service.readCollaborationEvents!({ afterCreatedAt: 3.5, afterId: "e1", orderByCreatedAt: true })).toEqual([]);
+  expect(await service.readCollaborationEvents!({ afterCreatedAt: -1e-7, afterId: "e1", orderByCreatedAt: true })).toEqual([]);
+
+  // Active broker service URL shortcut (broker-api.ts) enforces identical strict parsing.
+  const baseUrl = "http://127.0.0.1:43999";
+  registerActiveScoutBrokerService({ ...service, baseUrl });
+  try {
+    for (const badQs of [
+      "beforeCreatedAt=0x10&beforeId=e1",
+      "beforeCreatedAt=1e2&beforeId=e1",
+      "beforeCreatedAt=1e-2&beforeId=e1",
+      "beforeCreatedAt=1e21&beforeId=e1",
+      "beforeCreatedAt=1e%2B21&beforeId=e1",
+      "beforeCreatedAt=1.00000000000000001&beforeId=e1",
+      "beforeCreatedAt=9007199254740993&beforeId=e1",
+      "orderByCreatedAt=bad",
+      "orderByCreatedAt=1&beforeCreatedAt=10&beforeId=e1",
+      "orderByCreatedAt=0&afterCreatedAt=10&afterId=e1",
+    ]) {
+      await expect(
+        maybeReadJsonFromActiveScoutBrokerService(baseUrl, `/v1/collaboration/events?${badQs}`),
+      ).rejects.toThrow();
+    }
+    for (const goodQs of [
+      "orderByCreatedAt=1&afterCreatedAt=3.5&afterId=e1",
+      "orderByCreatedAt=1&afterCreatedAt=1e-7&afterId=e1",
+      "orderByCreatedAt=1&afterCreatedAt=-1e-7&afterId=e1",
+      "orderByCreatedAt=1&afterCreatedAt=0.0000001&afterId=e1",
+      "orderByCreatedAt=1&afterCreatedAt=-0.0000001&afterId=e1",
+      "orderByCreatedAt=0&beforeCreatedAt=3.5&beforeId=e1",
+      "orderByCreatedAt=0&beforeCreatedAt=1e-7&beforeId=e1",
+      "orderByCreatedAt=0&beforeCreatedAt=-1e-7&beforeId=e1",
+      "orderByCreatedAt=0&beforeCreatedAt=0.0000001&beforeId=e1",
+      "orderByCreatedAt=0&beforeCreatedAt=-0.0000001&beforeId=e1",
+    ]) {
+      expect(
+        await maybeReadJsonFromActiveScoutBrokerService(baseUrl, `/v1/collaboration/events?${goodQs}`),
+      ).toEqual({ handled: true, value: [] });
+    }
+  } finally {
+    unregisterActiveScoutBrokerService(baseUrl);
+  }
 });
 
 

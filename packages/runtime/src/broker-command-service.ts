@@ -13,7 +13,7 @@ import {
   type NodeDefinition,
 } from "@openscout/protocol";
 
-import type { BrokerJournalEntry } from "./broker-journal.js";
+import type { BrokerJournalEntry } from "./broker-mutations.js";
 import type { CollaborationWriteOptions } from "./broker-durable-record-store.js";
 import { reconcileWorkClaimOnWrite } from "./broker-work-claims.js";
 import { reconcileWorkRevisionOnWrite } from "./broker-work-update.js";

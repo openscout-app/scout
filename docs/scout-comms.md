@@ -273,7 +273,7 @@ Expected client behavior:
 - expect the target agent to promptly post a broker-visible acknowledgement in
   the same conversation when it starts working
 - expect target-authored completion as a later message and flight completion
-- use `invocations_wait` / `invocations_get` for longer follow-up polling
+- use `wait` / `flight_get` for longer follow-up polling
 - inspect the invocation's `executionResolution` when exactness matters:
   requested and resolved values describe the launch decision and its source;
   observed values and drift are the harness-owned verification
@@ -284,7 +284,7 @@ Client API shape:
 ```mermaid
 sequenceDiagram
   participant Caller
-  participant ScoutAPI as Scout client API<br/>ask / invocations_wait
+  participant ScoutAPI as Scout client API<br/>ask / wait
   participant Broker
   participant Target
 
@@ -300,7 +300,7 @@ sequenceDiagram
   Target->>Broker: completion<br/>final reply + flight completed
   Broker-->>Caller: target-authored completion in DM
 
-  Caller->>ScoutAPI: invocations_wait(flightId)
+  Caller->>ScoutAPI: wait(flightId)
   ScoutAPI->>Broker: read/wait flight
   Broker-->>ScoutAPI: completed + output
   ScoutAPI-->>Caller: final state/output

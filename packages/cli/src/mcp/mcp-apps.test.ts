@@ -4,8 +4,10 @@ import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { CallToolResultSchema } from "@modelcontextprotocol/sdk/types.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { createScoutMcpServer } from "./scout-mcp.ts";
+import { openWorkLink, workLink } from "./apps/work-link.ts";
 import {
   deriveFlightLifecycle,
   detectBeforeAfterPairs,
@@ -154,6 +156,65 @@ describe("Scout MCP Apps (previews, task lifecycle, persistent panel)", () => {
     }
   });
 
+  test("Codex opens the local Work page once, through the app-only tool even if openLink would acknowledge it", async () => {
+    const opened: string[] = [];
+    const origin = "http://127.0.0.1:24410";
+    const server = createScoutMcpServer({
+      defaultCurrentDirectory: tmpdir(),
+      env: { OPENSCOUT_WEB_PORT: "24410", OPENSCOUT_WEB_HOST: "127.0.0.1" },
+      dependencies: { openWorkPage: async url => { opened.push(url); return true; } },
+    });
+    const [a, b] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: "test", version: "1" });
+    await Promise.all([server.connect(b), client.connect(a)]);
+    try {
+      const url = workLink({ workUrl: origin + "/work/work-1", followUrl: origin + "/sessions/other" })!;
+      const host = {
+        getHostVersion: () => ({ name: "Codex", version: "1" }),
+        getHostCapabilities: () => ({ serverTools: {}, openLinks: {} }),
+        callServerTool: async (params: { name: string; arguments?: Record<string, unknown> }) => CallToolResultSchema.parse(await client.callTool(params)),
+        openLink: async () => { opened.push("host"); return {}; },
+      };
+      expect(await openWorkLink(host, url)).toBe("opened");
+      expect(opened).toEqual([origin + "/work/work-1"]);
+      for (const args of [
+        { origin: "http://127.0.0.1:9999", workId: "work-1" },
+        { origin: "https://example.org", workId: "work-1" },
+        { origin, workId: "../settings" },
+        { origin, workId: ".." },
+        { origin, workId: "work-1?redirect=elsewhere" },
+      ]) {
+        expect((await client.callTool({ name: "scout_work_open", arguments: args })).isError).toBe(true);
+      }
+      expect(opened).toHaveLength(1);
+    } finally {
+      await client.close();
+      await server.close();
+    }
+  });
+
+  test("Work links preserve host navigation and report unavailable or denied requests", async () => {
+    const url = workLink({ workUrl: "javascript:bad", followUrl: "http://localhost:43120/work/work-1" })!;
+    expect(workLink({ workUrl: "file:///tmp/example", followUrl: "invalid" })).toBeNull();
+    const calls: string[] = [];
+    const host = {
+      getHostVersion: () => ({ name: "Scout Desktop", version: "1" }),
+      getHostCapabilities: () => ({ serverTools: {}, openLinks: {} }),
+      callServerTool: async () => { calls.push("unavailable"); throw new Error("Unknown tool"); },
+      openLink: async ({ url }: { url: string }) => { calls.push(url); return {}; },
+    };
+    expect(await openWorkLink(host, url)).toBe("opened");
+    expect(calls).toEqual([url.href]);
+    const codex = { ...host, getHostVersion: () => ({ name: "Codex", version: "1" }) };
+    const remote = new URL("https://example.org/work/work-1");
+    expect(await openWorkLink(codex, remote)).toBe("opened");
+    expect(await openWorkLink(codex, url)).toBe("unconfirmed");
+    expect(calls).toEqual([url.href, remote.href, "unavailable", url.href]);
+    expect(await openWorkLink({ ...codex, openLink: async () => ({ isError: true }) }, url)).toBe("failed");
+    expect(await openWorkLink({ ...host, openLink: async () => { throw new Error("Denied"); } }, url)).toBe("failed");
+    expect(await openWorkLink({ ...host, getHostCapabilities: () => ({}) }, url)).toBe("failed");
+  });
+
   test("registers all eight ui:// apps, inline tool bindings, and app-only snapshot/control tools", async () => {
     const tempDir = mkdtempSync(join(tmpdir(), "scout-mcp-apps-"));
     const sampleFile = join(tempDir, "scene1.html");
@@ -232,7 +293,7 @@ describe("Scout MCP Apps (previews, task lifecycle, persistent panel)", () => {
       expect(tailHtml).toContain("[hidden]");
       expect(tailHtml).toContain('data-slot="prompt"');
       expect(tailHtml).toContain("prompt-toggle");
-      expect(tailHtml).toContain("btn-show");
+      expect(tailHtml).toContain("scout_work_open");
       expect(tailHtml).toContain("data-copy");
       expect(tailHtml).not.toContain("<iframe");
 
@@ -271,17 +332,17 @@ describe("Scout MCP Apps (previews, task lifecycle, persistent panel)", () => {
 
       expect((byName.get("ask")?._meta as any)?.ui?.resourceUri).toBe(SCOUT_FLIGHT_TAIL_APP_URI);
       expect((byName.get("work_start")?._meta as any)?.ui?.resourceUri).toBe(SCOUT_FLIGHT_TAIL_APP_URI);
-      expect((byName.get("invocations_get")?._meta as any)?.ui?.resourceUri).toBe(SCOUT_FLIGHT_TAIL_APP_URI);
-      expect((byName.get("invocations_wait")?._meta as any)?.ui?.resourceUri).toBe(SCOUT_FLIGHT_TAIL_APP_URI);
+      expect((byName.get("flight_get")?._meta as any)?.ui?.resourceUri).toBe(SCOUT_FLIGHT_TAIL_APP_URI);
+      expect((byName.get("wait")?._meta as any)?.ui?.resourceUri).toBe(SCOUT_FLIGHT_TAIL_APP_URI);
       expect((byName.get("show")?._meta as any)?.ui?.resourceUri).toBe(SCOUT_SHOW_PREVIEW_APP_URI);
-      expect((byName.get("sessions_radar")?._meta as any)?.ui?.resourceUri).toBe(SCOUT_RADAR_APP_URI);
+      expect((byName.get("session_radar")?._meta as any)?.ui?.resourceUri).toBe(SCOUT_RADAR_APP_URI);
       expect((byName.get("session_peek")?._meta as any)?.ui?.resourceUri).toBe(SCOUT_RADAR_APP_URI);
-      expect((byName.get("hosts_list")?._meta as any)?.ui?.resourceUri).toBe(SCOUT_RADAR_APP_URI);
-      expect((byName.get("messages_inbox")?._meta as any)?.ui?.resourceUri).toBe(SCOUT_ROOMS_APP_URI);
-      expect((byName.get("messages_channel")?._meta as any)?.ui?.resourceUri).toBe(SCOUT_ROOMS_APP_URI);
+      expect((byName.get("host_list")?._meta as any)?.ui?.resourceUri).toBe(SCOUT_RADAR_APP_URI);
+      expect((byName.get("message_inbox")?._meta as any)?.ui?.resourceUri).toBe(SCOUT_ROOMS_APP_URI);
+      expect((byName.get("message_channel")?._meta as any)?.ui?.resourceUri).toBe(SCOUT_ROOMS_APP_URI);
       expect((byName.get("broker_feed")?._meta as any)?.ui?.resourceUri).toBe(SCOUT_ROOMS_APP_URI);
-      expect((byName.get("rooms_read")?._meta as any)?.ui?.resourceUri).toBe(SCOUT_ROOMS_APP_URI);
-      expect((byName.get("rooms_convene")?._meta as any)?.ui?.resourceUri).toBe(SCOUT_ROOMS_APP_URI);
+      expect((byName.get("room_read")?._meta as any)?.ui?.resourceUri).toBe(SCOUT_ROOMS_APP_URI);
+      expect((byName.get("room_convene")?._meta as any)?.ui?.resourceUri).toBe(SCOUT_ROOMS_APP_URI);
       expect((byName.get("chat_status")?._meta as any)?.ui?.resourceUri).toBe(SCOUT_ROOMS_APP_URI);
       expect((byName.get("chat_catch_up")?._meta as any)?.ui?.resourceUri).toBe(SCOUT_ROOMS_APP_URI);
       expect((byName.get("scua_status")?._meta as any)?.ui?.resourceUri).toBe(SCOUT_VIEWPORT_APP_URI);
@@ -291,7 +352,7 @@ describe("Scout MCP Apps (previews, task lifecycle, persistent panel)", () => {
       expect((byName.get("scua_wm_windows")?._meta as any)?.ui?.resourceUri).toBe(SCOUT_VIEWPORT_APP_URI);
       expect((byName.get("decision_read")?._meta as any)?.ui?.resourceUri).toBe(SCOUT_DECISION_APP_URI);
 
-      const artifactsMeta = byName.get("scout_artifacts")?._meta as any;
+      const artifactsMeta = byName.get("artifact_view")?._meta as any;
       expect(artifactsMeta?.ui?.resourceUri).toBe(SCOUT_ARTIFACTS_APP_URI);
       expect(artifactsMeta?.["com.google.antigravity/ui"]?.entrypoints).toEqual([
         { type: "aux_pane", title: "Scout" },
@@ -301,6 +362,7 @@ describe("Scout MCP Apps (previews, task lifecycle, persistent panel)", () => {
       for (const appTool of [
         "scout_flight_tail",
         "scout_work_snapshot",
+        "scout_work_open",
         "scout_artifact_preview",
         "scout_flight_cancel",
         "scout_radar_snapshot",
@@ -356,9 +418,9 @@ describe("Scout MCP Apps (previews, task lifecycle, persistent panel)", () => {
       expect(previewSc.kind).toBe("text");
       expect(previewSc.content).toBe("<div>Scout preview</div>");
 
-      // Entrypoint launch calls scout_artifacts with empty {}
+      // Entrypoint launch calls artifact_view with empty {}
       const artRes = await client.callTool({
-        name: "scout_artifacts",
+        name: "artifact_view",
         arguments: {},
       });
       const artSc = (artRes as any).structuredContent;
@@ -665,6 +727,26 @@ describe("Scout MCP Apps (previews, task lifecycle, persistent panel)", () => {
       const nestedBaseUrl = pathToFileURL(join(nestedDist, "main.mjs")).href;
       const nestedHtml = await readScoutMcpAppHtml("radar.html", { baseUrl: nestedBaseUrl });
       expect(nestedHtml.startsWith("<!doctype html>")).toBe(true);
+
+      // Brotli-packed bundle.json.br loads, verifies SHA-256, and rejects tampered entries without cache poisoning.
+      const { brotliCompressSync, constants: zlibConstants } = await import("node:zlib");
+      const { readFileSync } = await import("node:fs");
+      const brDist = join(pkgRoot, "br-dist");
+      const brApps = join(brDist, "mcp-apps");
+      mkdirSync(brApps, { recursive: true });
+      const brBaseUrl = pathToFileURL(join(brDist, "main.mjs")).href;
+      const brPath = join(brApps, "bundle.json.br");
+      const radarSource = readFileSync(validRadarPath, "utf8");
+      writeFileSync(brPath, brotliCompressSync(Buffer.from(JSON.stringify({ "radar.html": "tampered" }), "utf8")));
+      await expect(readScoutMcpAppHtml("radar.html", { baseUrl: brBaseUrl })).rejects.toThrow(/integrity verification/u);
+      writeFileSync(
+        brPath,
+        brotliCompressSync(Buffer.from(JSON.stringify({ "radar.html": radarSource }), "utf8"), {
+          params: { [zlibConstants.BROTLI_PARAM_QUALITY]: 4 },
+        }),
+      );
+      const brHtml = await readScoutMcpAppHtml("radar.html", { baseUrl: brBaseUrl });
+      expect(brHtml).toBe(radarSource);
     } finally {
       rmSync(pkgRoot, { recursive: true, force: true });
     }

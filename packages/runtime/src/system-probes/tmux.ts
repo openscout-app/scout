@@ -5,7 +5,7 @@ import { join } from "node:path";
 import type { TerminalSessionClients } from "@openscout/protocol";
 
 import { defineProbeFamily, type ProbeCtx, type ProbeSnapshot } from "./registry.js";
-import { execProbeFile, ProbeCommandError } from "./exec.js";
+import { execSystemFile, execProbeFile, ProbeCommandError } from "./exec.js";
 import { runWithScoutdFallback } from "./scoutd-client.js";
 import { readClientProcessTable, readMacAppIndex, summarizeTerminalClients, type TerminalClientRef } from "./terminal-clients.js";
 import { resolveOpenScoutHomeForEnv } from "../support-paths.js";
@@ -366,6 +366,18 @@ async function readTmuxPaneLocal(key: string, ctx: ProbeCtx): Promise<TmuxPaneDe
   } catch (error) {
     if (isUnavailable(error)) return null;
     throw error;
+  }
+}
+
+/** Unlike the inventory cache, only affirmative absence is evidence of exit. */
+export async function tmuxSessionAbsent(name: string, run = execSystemFile): Promise<boolean> {
+  try {
+    await run(tmuxBin(), [...tmuxSocketArgs(tmuxSocketKey()), "has-session", "-t", "=" + name],
+      { timeoutMs: TMUX_TIMEOUT_MS });
+    return false;
+  } catch (error) {
+    return error instanceof ProbeCommandError && error.code === "exit" && error.exitCode === 1
+      && /^(?:can't find session:|no server running on |error connecting to .*No such file or directory)/u.test(error.stderr?.trim() ?? "");
   }
 }
 

@@ -49,10 +49,10 @@ import {
 } from "./local-edge.js";
 import { resolveScoutLanNetworks } from "./lan-network.js";
 import {
-  NatsJetStreamSidecar,
   resolveJetStreamConfig,
   type JetStreamRuntimeConfig,
-} from "./jetstream/index.js";
+} from "./jetstream/config.js";
+import { NatsJetStreamSidecar } from "./jetstream/sidecar.js";
 import {
   MESH_BRIDGE_EXIT_UNCONFIGURED,
   fenceRecordedMeshBridge,
@@ -791,6 +791,7 @@ function resolvePairingControllerCommand(): PairingControllerCommand | null {
     repoRoot ? join(repoRoot, "packages", "cli", "dist", "pairing-runtime-controller.mjs") : null,
     repoRoot ? join(repoRoot, "packages", "pairing", "src", "pairing-runtime-controller.ts") : null,
     resolve(moduleDirectory, "..", "pairing-runtime-controller.mjs"),
+    resolve(moduleDirectory, "pairing-runtime-controller.mjs"),
     join(homedir(), ".bun", "install", "global", "node_modules", "@openscout", "scout", "dist", "pairing-runtime-controller.mjs"),
     join(homedir(), ".bun", "node_modules", "@openscout", "scout", "dist", "pairing-runtime-controller.mjs"),
   ].filter((candidate): candidate is string => Boolean(candidate));

@@ -57,8 +57,6 @@
       {"path": "packages/runtime/src/broker-web-control-service.test.ts","symbol": "node:child_process","policySha256": "3e82e5c8c850e276b3d999c870d9dc8821367451e27d4f84b9dd7e79c605d2da"},
       {"path": "packages/runtime/src/broker-web-control-service.ts","symbol": "node:child_process","policySha256": "d661a6e986f20cbdd0e239b7db5cf4f7a4ca0b9e1dbf9a5ab9c96af26ea23b95"},
       {"path": "packages/runtime/src/claude-stream-json.ts","symbol": "node:child_process","policySha256": "3cf311cc4068febbdb1f1119bc8def4fc8a3f1ce20412dccd5ff022567564acb"},
-      {"path": "packages/runtime/src/cursor-transport-spike/cli-transport.ts","symbol": "node:child_process","policySha256": "a70ee9b863ef1d078424f4715978a262cfba0ffd61576fa0528da1c0126b8d16"},
-      {"path": "packages/runtime/src/cursor-transport-spike/sdk-transport.ts","symbol": "node:child_process","policySha256": "1d3376c39cef5553943eea04c6b6b55c50088f870f02a99a05e21afc79922eb6"},
       {"path": "packages/runtime/src/devin-cloud-cli-transport.ts","symbol": "node:child_process","policySha256": "7cbb70da2b10ab8427dbb263a93354153c8b2ab57e4f2f0c885c92d032e64a3b"},
       {"path": "packages/runtime/src/extension-channel-io.ts","symbol": "cc","policySha256": "fc61d1858568505f963a1e5265b701f34a1111c3fbd2de6e14c93f813816e0db"},
       {"path": "packages/runtime/src/harness-catalog.ts","symbol": "execFileSync","policySha256": "082be29c4c97e8618026f69891f55b0a8a6a91ab1ab815acdaf265d1054f1471"},

@@ -1,6 +1,6 @@
 {
   "name": "@openscout/runtime",
-  "version": "0.9.0",
+  "version": "0.10.2",
   "description": "Local runtime foundation for the OpenScout control plane",
   "type": "module",
   "bin": {
@@ -241,6 +241,12 @@
       "import": "./dist/harness-catalog.js",
       "default": "./dist/harness-catalog.js"
     },
+    "./harness-adapter": {
+      "bun": "./src/harness-adapter/index.ts",
+      "types": "./dist/harness-adapter/index.d.ts",
+      "import": "./dist/harness-adapter/index.js",
+      "default": "./dist/harness-adapter/index.js"
+    },
     "./dist-access": {
       "bun": "./src/dist-access.ts",
       "types": "./dist/dist-access.d.ts",
@@ -288,6 +294,12 @@
       "types": "./dist/support-paths.d.ts",
       "import": "./dist/support-paths.js",
       "default": "./dist/support-paths.js"
+    },
+    "./managed-installs": {
+      "bun": "./src/managed-installs.ts",
+      "types": "./dist/managed-installs.d.ts",
+      "import": "./dist/managed-installs.js",
+      "default": "./dist/managed-installs.js"
     },
     "./pairing-security": {
       "bun": "./src/pairing-security/index.ts",
@@ -608,6 +620,12 @@
       "import": "./dist/mcp-event-webhook.js",
       "default": "./dist/mcp-event-webhook.js"
     },
+    "./loopback-proof": {
+      "bun": "./src/loopback-proof.ts",
+      "types": "./dist/loopback-proof.d.ts",
+      "import": "./dist/loopback-proof.js",
+      "default": "./dist/loopback-proof.js"
+    },
     "./scout-extensions": {
       "bun": "./src/scout-extensions.ts",
       "types": "./dist/scout-extensions.d.ts",
@@ -667,6 +685,72 @@
       "types": "./dist/task-callback-sandbox.d.ts",
       "import": "./dist/task-callback-sandbox.js",
       "default": "./dist/task-callback-sandbox.js"
+    },
+    "./spine": {
+      "bun": "./src/spine/index.ts",
+      "types": "./dist/spine/index.d.ts",
+      "import": "./dist/spine/index.js",
+      "default": "./dist/spine/index.js"
+    },
+    "./schema-sql": {
+      "bun": "./src/schema-sql.ts",
+      "types": "./dist/schema-sql.d.ts",
+      "import": "./dist/schema-sql.js",
+      "default": "./dist/schema-sql.js"
+    },
+    "./provider-telemetry-bootstrap": {
+      "bun": "./src/provider-telemetry-bootstrap.ts",
+      "types": "./dist/provider-telemetry-bootstrap.d.ts",
+      "import": "./dist/provider-telemetry-bootstrap.js",
+      "default": "./dist/provider-telemetry-bootstrap.js"
+    },
+    "./repo-diff": {
+      "bun": "./src/repo-diff/index.ts",
+      "types": "./dist/repo-diff/index.d.ts",
+      "import": "./dist/repo-diff/index.js",
+      "default": "./dist/repo-diff/index.js"
+    },
+    "./claude-session-records": {
+      "bun": "./src/claude-session-records.ts",
+      "types": "./dist/claude-session-records.d.ts",
+      "import": "./dist/claude-session-records.js",
+      "default": "./dist/claude-session-records.js"
+    },
+    "./session-attention": {
+      "bun": "./src/session-attention.ts",
+      "types": "./dist/session-attention.d.ts",
+      "import": "./dist/session-attention.js",
+      "default": "./dist/session-attention.js"
+    },
+    "./continuation": {
+      "bun": "./src/continuation.ts",
+      "types": "./dist/continuation.d.ts",
+      "import": "./dist/continuation.js",
+      "default": "./dist/continuation.js"
+    },
+    "./computer-use/window-manager": {
+      "bun": "./src/computer-use/window-manager.ts",
+      "types": "./dist/computer-use/window-manager.d.ts",
+      "import": "./dist/computer-use/window-manager.js",
+      "default": "./dist/computer-use/window-manager.js"
+    },
+    "./computer-use/window-layout": {
+      "bun": "./src/computer-use/window-layout.ts",
+      "types": "./dist/computer-use/window-layout.d.ts",
+      "import": "./dist/computer-use/window-layout.js",
+      "default": "./dist/computer-use/window-layout.js"
+    },
+    "./mesh-rendezvous": {
+      "bun": "./src/mesh-rendezvous.ts",
+      "types": "./dist/mesh-rendezvous.d.ts",
+      "import": "./dist/mesh-rendezvous.js",
+      "default": "./dist/mesh-rendezvous.js"
+    },
+    "./openscout-discovery": {
+      "bun": "./src/openscout-discovery.ts",
+      "types": "./dist/openscout-discovery.d.ts",
+      "import": "./dist/openscout-discovery.js",
+      "default": "./dist/openscout-discovery.js"
     }
   },
   "types": "./dist/index.d.ts",
@@ -686,6 +770,7 @@
   ],
   "scripts": {
     "build": "bun run --cwd ../agent-sessions build && rm -rf dist && node_modules/.bin/tsc -p tsconfig.json && node scripts/stage-extension-channel.mjs",
+    "build:callback-sandbox-extension": "bun scripts/build-callback-sandbox-extension.mjs",
     "broker": "bun ./bin/openscout-runtime.mjs broker",
     "service": "node ./bin/openscout-runtime.mjs service",
     "discover": "node ./bin/openscout-runtime.mjs discover",
@@ -706,7 +791,6 @@
     "postpublish": "node ../../scripts/restore-publish-manifest.mjs ."
   },
   "dependencies": {
-    "@anthropic-ai/sdk": "1.6.0",
     "@jitl/quickjs-singlefile-mjs-release-sync": "0.32.0",
     "@nats-io/jetstream": "3.4.0",
     "@nats-io/transport-node": "3.4.0",

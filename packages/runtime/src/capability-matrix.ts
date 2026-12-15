@@ -16,11 +16,20 @@ import {
   type ScoutCapabilityScope,
 } from "@openscout/protocol";
 
+import { projectMcpServer, type RuntimeMcpServerDiscoveryInput } from "./capability-matrix-mcp.js";
 import type {
   HarnessCatalogEntry,
   HarnessCatalogSnapshot,
   ResolvedHarnessCatalogEntry,
 } from "./harness-catalog.js";
+
+export {
+  listVerifiedMcpEventDescriptors,
+  selectVerifiedMcpEventDescriptor,
+  type McpEventDeliveryMode,
+  type RuntimeMcpServerDiscoveryInput,
+  type VerifiedMcpEventDescriptor,
+} from "./capability-matrix-mcp.js";
 
 export type RuntimeMcpToolDiscoveryInput = {
   kind: "mcp_tools";
@@ -79,6 +88,7 @@ export type RuntimeAnnotationInput = {
 
 export type RuntimeCapabilityMatrixInput =
   | RuntimeMcpToolDiscoveryInput
+  | RuntimeMcpServerDiscoveryInput
   | RuntimeHarnessSupportInput
   | RuntimeProviderCatalogInput
   | RuntimeModelCatalogInput
@@ -103,6 +113,13 @@ export function buildRuntimeCapabilityMatrixSnapshot(
 
   for (const input of options.inputs) {
     switch (input.kind) {
+      case "mcp_server": {
+        const { source, capabilities } = projectMcpServer(input, options.scope);
+        sources.push(source);
+        for (const capability of capabilities) capabilitiesById.set(capability.id, capability);
+        break;
+      }
+
       case "mcp_tools": {
         const snapshot = buildMcpCapabilityMatrixSnapshot({
           serverId: input.serverId,

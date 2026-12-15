@@ -12,7 +12,9 @@ import { RuntimeHttpClient } from './http-client.ts';
 import { localAdminProof } from './local-admin-proof.ts';
 import { verifyLocalAdminRequest } from '../../runtime/src/mesh-access-local-auth.ts';
 import { createInMemoryControlRuntime } from '../../runtime/src/broker.ts';
-import { FileBackedBrokerJournal, type BrokerJournalEntry } from '../../runtime/src/broker-journal.ts';
+import type { BrokerJournalEntry } from '../../runtime/src/broker-mutations.ts';
+import { createSpineDaemonBridge } from '../../runtime/src/spine/daemon-bridge.ts';
+import { SpineBrokerStore } from '../../runtime/src/spine-broker-store.ts';
 import { BrokerDurableRecordStore } from '../../runtime/src/broker-durable-record-store.ts';
 import { BrokerFlightLifecycleService } from '../../runtime/src/broker-flight-lifecycle-service.ts';
 import { BrokerMessageService } from '../../runtime/src/broker-message-service.ts';
@@ -21,11 +23,18 @@ import { createBrokerHttpRouter } from '../../runtime/src/broker-http-router.ts'
 const principal: McpEventPrincipal = { kind:'oauth', id:'identity', ownerKey:'owner', node:'node', agentId:'sender' };
 function fixture() {
   const calls: { url: URL; body: any; headers: Headers }[] = [];
-  const snap: any = { agents: { target: { id:'target', definitionId:'target', displayName:'Target' } }, actors:{}, conversations:{ c:{id:'c',kind:'direct',visibility:'private',participantIds:['sender','target']} }, messages: { m: {id:'m',conversationId:'c',actorId:'target',body:'question'} }, flights:{f:{id:'f',invocationId:'i',state:'completed',requesterId:'sender',targetAgentId:'target',labels:['label']}}, collaborationRecords:{w:{id:'w',kind:'work_item',title:'Work',state:'open',labels:['label'],updatedAt:1}} };
+  const snap: any = { agents: { target: { id:'target', kind:'agent', definitionId:'target', displayName:'Target' } }, actors:{}, endpoints:{}, nodes:{}, conversations:{ c:{id:'c',kind:'direct',visibility:'private',participantIds:['sender','target']} }, messages: { m: {id:'m',conversationId:'c',actorId:'target',body:'question'} }, invocations:{}, flights:{f:{id:'f',invocationId:'i',state:'completed',requesterId:'sender',targetAgentId:'target',labels:['label']}}, collaborationRecords:{w:{id:'w',kind:'work_item',title:'Work',state:'open',labels:['label'],updatedAt:1}} };
   const client = new RuntimeHttpClient({brokerUrl:'http://127.0.0.1:1234', fetch: (async (input:any, init:any) => {
     const url = new URL(input);const body = init.body ? JSON.parse(init.body) : undefined;calls.push({url,body,headers:new Headers(init.headers)});
     const path = url.pathname;
-    const result = path === '/v1/snapshot' ? snap : path.startsWith('/v1/flights/') ? {flight:snap.flights[decodeURIComponent(path.slice('/v1/flights/'.length))]} : path === '/v1/node' ? {nodeId:'node',capabilities:['ask-reply/1'],keyId:'a'.repeat(64)} : path === '/v1/deliver' ? {kind:'delivery',message:{id:'message'},conversation:{id:'c'},flight:{id:'f',invocationId:'i',state:'queued'}} : path.endsWith('/collect') ? {id:'report',status:'saved',diagnosticsIncluded:!!body.diagnostics} : path.endsWith('/upload') ? {id:'report',status:'uploaded'} : path === '/v1/messages' && !body ? [] : path === '/v1/collaboration/events' && !body ? [] : path === '/v1/tail/recent' ? { events:[],limit:80,cursor:null } : path === '/v1/work/update' ? {ok:true,workId:body.workId,revision:1,record:{...snap.collaborationRecords[body.workId],...body,id:body.workId,metadata:{workRevision:1}},event:{id:'evt-1',recordId:body.workId,recordKind:'work_item',kind:'claimed',actorId:body.actorId,at:2}} : path === '/v1/work/move' ? {applied:true,decision:{verdict:'allow',from:'todo',to:'doing',toState:'working',review:'none',reasons:[]},move:{id:'mv',revision:1}} : path === '/v1/work/review' ? {status:'confirmed',station:'done'} : path === '/v1/work/lifecycles' ? {lifecycles:[{lifecycle:{id:'default',name:'Default',version:1,stations:[{id:'doing',name:'Doing',state:'working'}]}}],position:{workId:'w',lifecycleId:'default',station:'doing',stationName:'Doing',state:'working',reviewPending:false,revision:1,next:[]}} : path === '/v1/work/moves' ? {moves:[{id:'mv',from:'todo',to:'doing',moverId:'sender',verdict:'allow',review:'none',revision:1,createdAt:1}]} : {ok:true};
+    const result = path === '/v1/actor' ? { items: [...Object.values(snap.actors ?? {}), ...Object.values(snap.agents ?? {}).map((a: any) => ({ kind: 'agent', ...a }))], hasMore: false }
+      : path === '/v1/endpoint' ? { items: Object.values(snap.endpoints ?? {}), hasMore: false }
+      : path === '/v1/nodes' ? { items: Object.values(snap.nodes ?? {}), hasMore: false }
+      : path === '/v1/flight' ? { items: Object.values(snap.flights ?? {}), hasMore: false }
+      : path === '/v1/invocation' ? { items: Object.values(snap.invocations ?? {}), hasMore: false }
+      : path === '/v1/message' ? { items: Object.values(snap.messages ?? {}), hasMore: false }
+      : path === '/v1/collaboration/records' && !body ? Object.values(snap.collaborationRecords ?? {})
+      : path === '/v1/snapshot' ? snap : path.startsWith('/v1/flights/') ? {flight:snap.flights[decodeURIComponent(path.slice('/v1/flights/'.length))]} : path === '/v1/node' ? {nodeId:'node',capabilities:['ask-reply/1'],keyId:'a'.repeat(64)} : path === '/v1/deliver' ? {kind:'delivery',message:{id:'message'},conversation:{id:'c'},flight:{id:'f',invocationId:'i',state:'queued'}} : path.endsWith('/collect') ? {id:'report',status:'saved',diagnosticsIncluded:!!body.diagnostics} : path.endsWith('/upload') ? {id:'report',status:'uploaded'} : path === '/v1/messages' && !body ? [] : path === '/v1/collaboration/events' && !body ? [] : path === '/v1/tail/recent' ? { events:[],limit:80,cursor:null } : path === '/v1/work/update' ? {ok:true,workId:body.workId,revision:1,record:{...snap.collaborationRecords[body.workId],...body,id:body.workId,metadata:{workRevision:1}},event:{id:'evt-1',recordId:body.workId,recordKind:'work_item',kind:'claimed',actorId:body.actorId,at:2}} : path === '/v1/work/move' ? {applied:true,decision:{verdict:'allow',from:'todo',to:'doing',toState:'working',review:'none',reasons:[]},move:{id:'mv',revision:1}} : path === '/v1/work/review' ? {status:'confirmed',station:'done'} : path === '/v1/work/lifecycles' ? {lifecycles:[{lifecycle:{id:'default',name:'Default',version:1,stations:[{id:'doing',name:'Doing',state:'working'}]}}],position:{workId:'w',lifecycleId:'default',station:'doing',stationName:'Doing',state:'working',reviewPending:false,revision:1,next:[]}} : path === '/v1/work/moves' ? {moves:[{id:'mv',from:'todo',to:'doing',moverId:'sender',verdict:'allow',review:'none',revision:1,createdAt:1}]} : {ok:true};
     return Response.json(result);
   }) as typeof fetch});
   return {calls,snap,client,adapter:new CoreHttpAdapter({client,principal,currentDirectory:'/project'})};
@@ -34,7 +43,7 @@ test('all default tools have SDK discovery and real HTTP-backed handlers', async
   const f=fixture();const server=f.adapter.server(), client=new Client({name:'test',version:'1'});const[a,b]=InMemoryTransport.createLinkedPair();
   await Promise.all([server.connect(a),client.connect(b)]);
   try {expect((await client.listTools()).tools.map(t=>t.name).sort()).toEqual([...SCOUT_MCP_CORE_TOOL_NAMES].sort());} finally {await client.close();await server.close();}
-  const cases: Record<string,any> = {sessions_attach:{nativeSessionId:'native'},sessions_get:{sessionId:'s'},sessions_poll:{sessionId:'s'},sessions_ack:{sessionId:'s',deliveryId:'d'},whoami:{},feedback_send:{note:'feedback'},messages_inbox:{},messages_channel:{channel:'room'},broker_feed:{},tail_events:{},current_reply_context:{},reply:{body:'answer',to:'m'},agents_search:{query:'Target'},agents_resolve:{label:'target'},ask:{to:'id:target',body:'work',requestId:'request',workItem:{title:'task'}},invocations_get:{flightId:'f'},invocations_wait:{flightId:'f',timeoutSeconds:1},labels_brief:{label:'label'},labels_feed:{label:'label'},work_update:{work:{workId:'w',state:'working'}},work_move:{workId:'w',to:'doing'},work_review:{workId:'w',moveId:'mv',revision:1,verdict:'confirm'},work_retry:{workId:'w',attempt:1},work_lifecycle:{workId:'w'}};
+  const cases: Record<string,any> = {session_attach:{nativeSessionId:'native'},session_get:{sessionId:'s'},session_poll:{sessionId:'s'},session_ack:{sessionId:'s',deliveryId:'d'},whoami:{},feedback_send:{note:'feedback'},message_inbox:{},message_channel:{channel:'room'},broker_feed:{},tail_events:{},current_reply_context:{},reply:{body:'answer',to:'m'},agent_search:{query:'Target'},agent_resolve:{label:'target'},ask:{to:'id:target',body:'work',requestId:'request',workItem:{title:'task'}},flight_get:{flightId:'f'},wait:{flightId:'f',timeoutSeconds:1},label_brief:{label:'label'},label_feed:{label:'label'},work_update:{work:{workId:'w',state:'working'}},work_move:{workId:'w',to:'doing'},work_review:{workId:'w',moveId:'mv',revision:1,verdict:'confirm'},work_retry:{workId:'w',attempt:1},work_lifecycle:{workId:'w'}};
   for(const name of SCOUT_MCP_CORE_TOOL_NAMES) {const result=await f.adapter.call(name,cases[name]);expect(result).toBeDefined();}
   expect(f.calls.every(c=>c.url.origin==='http://127.0.0.1:1234')).toBe(true);
   expect(f.calls.find(c=>c.url.pathname==='/v1/external-sessions/attach')?.body.ownerId).toBe('sender');
@@ -49,8 +58,9 @@ test('unknown custom tools fail at startup by name, not silently skipped',()=>{
 });
 test('principal and owner IDs cannot be supplied or changed by a tool caller',async()=>{
   const f=fixture();
+  expect(await f.adapter.call('whoami')).toEqual({ senderId: 'sender', defaultSenderId: 'sender' });
   await expect(f.adapter.call('whoami',{senderId:'victim'})).rejects.toThrow('pinned');
-  await expect(f.adapter.call('sessions_attach',{nativeSessionId:'n',ownerId:'victim'})).rejects.toThrow('invalid arguments');
+  await expect(f.adapter.call('session_attach',{nativeSessionId:'n',ownerId:'victim'})).rejects.toThrow('invalid arguments');
   await expect(f.adapter.call('feedback_send',{note:'n',principal:{...principal,agentId:'victim'}})).rejects.toThrow('invalid arguments');
   expect(f.calls).toHaveLength(0);
 });
@@ -122,23 +132,23 @@ test('invalid or unsupported waiting replies fail before any HTTP call',async()=
 
 test('end-to-end portable MCP reply exercises waiting, resume, lost-reply recovery, conflicts, failure, denied callers, and permission holds', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'core-http-mcp-reply-e2e-'));
-  const journal = new FileBackedBrokerJournal(join(dir, 'journal.jsonl'));
-  await journal.load();
+  const bridge = await createSpineDaemonBridge({
+    controlHome: dir,
+    nodeId: 'node',
+    auxStore: null,
+    endpointGcIntervalMs: 0,
+  });
+  const journal = new SpineBrokerStore({ kernel: bridge.kernel, aux: null });
   const runtime = createInMemoryControlRuntime({}, { localNodeId: 'node' });
-  let serial = Promise.resolve();
-  const runWrite = <T>(work: () => Promise<T>): Promise<T> => {
-    const result = serial.then(work);
-    serial = result.then(() => {}, () => {});
-    return result;
-  };
   const frames: BrokerJournalEntry[][] = [];
   const durableStore = {
-    runWrite,
+    runWrite: <T>(work: () => Promise<T>): Promise<T> => journal.runWrite(work),
     commitEntries: async (entries: BrokerJournalEntry | BrokerJournalEntry[], apply: (entries: BrokerJournalEntry[]) => Promise<void>) => {
       const list = Array.isArray(entries) ? entries : [entries];
-      await journal.appendEntries(list);
-      frames.push(list);
-      await apply(list);
+      await journal.commitEntries(list, async (committed) => {
+        frames.push(committed);
+        await apply(committed);
+      });
       return list;
     },
     applyProjectedEntries: async () => {},
@@ -211,7 +221,7 @@ test('end-to-end portable MCP reply exercises waiting, resume, lost-reply recove
     participantIds: ['operator', 'worker'], authorityNodeId: 'node', visibility: 'private', shareMode: 'private',
   } as any;
   await runtime.upsertConversation(conversation);
-  await journal.appendEntries({ kind: 'conversation.upsert', conversation });
+  await journal.commitEntries({ kind: 'conversation.upsert', conversation }, async () => {});
 
   async function seedTask(id: string, flightPatch: Partial<FlightRecord> = {}) {
     const request: InvocationRequest = {
@@ -327,7 +337,7 @@ test('end-to-end portable MCP reply exercises waiting, resume, lost-reply recove
       body: { ref: 'task-1', body: 'Which branch?', requestId: 'wait-1', waitingOn, senderId: 'worker' },
     });
 
-    const waitState = (await workerClient.callTool({ name: 'invocations_get', arguments: { flightId: 'flight-task-1' } })).structuredContent as any;
+    const waitState = (await workerClient.callTool({ name: 'flight_get', arguments: { flightId: 'flight-task-1' } })).structuredContent as any;
     expect(waitState.terminal).toBe(false);
     expect(waitState.flight).toMatchObject({
       state: 'waiting',
@@ -339,7 +349,7 @@ test('end-to-end portable MCP reply exercises waiting, resume, lost-reply recove
     await lifecycle.recordFlight({
       ...runtime.flightForInvocation('task-1')!, state: 'completed', output: 'Which branch?', completedAt: 500,
     });
-    const stillWaiting = (await workerClient.callTool({ name: 'invocations_get', arguments: { flightId: 'flight-task-1' } })).structuredContent as any;
+    const stillWaiting = (await workerClient.callTool({ name: 'flight_get', arguments: { flightId: 'flight-task-1' } })).structuredContent as any;
     expect(stillWaiting.terminal).toBe(false);
     expect(stillWaiting.flight).toMatchObject({ state: 'waiting', waitingOn: { kind: 'question', summary: 'Which branch?', requestRef: 'q-1' } });
 
@@ -361,7 +371,7 @@ test('end-to-end portable MCP reply exercises waiting, resume, lost-reply recove
       expect(requests.at(-1)).toMatchObject({ path: '/v1/messages/reply', status: 400 });
     }
     expect(frames.length).toBe(framesWhileWaiting);
-    const waitingUnchanged = (await workerClient.callTool({ name: 'invocations_get', arguments: { flightId: 'flight-task-1' } })).structuredContent as any;
+    const waitingUnchanged = (await workerClient.callTool({ name: 'flight_get', arguments: { flightId: 'flight-task-1' } })).structuredContent as any;
     expect(waitingUnchanged.terminal).toBe(false);
     expect(waitingUnchanged.flight).toMatchObject({ state: 'waiting', waitingOn: { kind: 'question', summary: 'Which branch?', requestRef: 'q-1' } });
 
@@ -373,7 +383,7 @@ test('end-to-end portable MCP reply exercises waiting, resume, lost-reply recove
     expect(requests.at(-1)?.body).toEqual({
       ref: 'task-1', body: 'Targeting main', requestId: 'progress-1', progress: true, senderId: 'worker',
     });
-    const runningState = (await workerClient.callTool({ name: 'invocations_get', arguments: { flightId: 'flight-task-1' } })).structuredContent as any;
+    const runningState = (await workerClient.callTool({ name: 'flight_get', arguments: { flightId: 'flight-task-1' } })).structuredContent as any;
     expect(runningState.terminal).toBe(false);
     expect(runningState.flight.state).toBe('running');
     expect(runningState.flight.waitingOn).toBeUndefined();
@@ -414,7 +424,7 @@ test('end-to-end portable MCP reply exercises waiting, resume, lost-reply recove
     });
     expect(frames.length).toBe(framesAfterCommit);
     expect(Object.values(runtime.peek().messages).filter(m => m.replyToMessageId === 'ask-task-1')).toHaveLength(task1MessagesAfterCommit.length);
-    const doneState = (await workerClient.callTool({ name: 'invocations_get', arguments: { flightId: 'flight-task-1' } })).structuredContent as any;
+    const doneState = (await workerClient.callTool({ name: 'flight_get', arguments: { flightId: 'flight-task-1' } })).structuredContent as any;
     expect(doneState.terminal).toBe(true);
     expect(doneState.output).toBe('Merged');
     expect(doneState.flight.state).toBe('completed');
@@ -432,7 +442,7 @@ test('end-to-end portable MCP reply exercises waiting, resume, lost-reply recove
       expect(requests.at(-1)).toMatchObject({ path: '/v1/messages/reply', status: 400 });
     }
     expect(frames.length).toBe(framesAfterCommit);
-    const doneUnchanged = (await workerClient.callTool({ name: 'invocations_get', arguments: { flightId: 'flight-task-1' } })).structuredContent as any;
+    const doneUnchanged = (await workerClient.callTool({ name: 'flight_get', arguments: { flightId: 'flight-task-1' } })).structuredContent as any;
     expect(doneUnchanged.flight.state).toBe('completed');
     expect(doneUnchanged.output).toBe('Merged');
 
@@ -455,7 +465,7 @@ test('end-to-end portable MCP reply exercises waiting, resume, lost-reply recove
     expect(requests.at(-1)?.body).toEqual({
       ref: 'task-2', body: 'Cannot continue', requestId: 'failed-1', failed: true, senderId: 'worker',
     });
-    const failedState = (await workerClient.callTool({ name: 'invocations_get', arguments: { flightId: 'flight-task-2' } })).structuredContent as any;
+    const failedState = (await workerClient.callTool({ name: 'flight_get', arguments: { flightId: 'flight-task-2' } })).structuredContent as any;
     expect(failedState.terminal).toBe(true);
     expect(failedState.flight.state).toBe('failed');
     const framesAfterFail = frames.length;
@@ -504,7 +514,7 @@ test('end-to-end portable MCP reply exercises waiting, resume, lost-reply recove
     expect(deniedFailed.isError).toBe(true);
     expect(requests.at(-1)).toMatchObject({ path: '/v1/messages/reply', status: 400, body: { senderId: 'stranger', requestId: 'denied-fail', failed: true } });
 
-    const task3StillRunning = (await workerClient.callTool({ name: 'invocations_get', arguments: { flightId: 'flight-task-3' } })).structuredContent as any;
+    const task3StillRunning = (await workerClient.callTool({ name: 'flight_get', arguments: { flightId: 'flight-task-3' } })).structuredContent as any;
     expect(task3StillRunning.terminal).toBe(false);
     expect(task3StillRunning.flight.state).toBe('running');
     expect(task3StillRunning.flight.waitingOn).toBeUndefined();
@@ -523,7 +533,7 @@ test('end-to-end portable MCP reply exercises waiting, resume, lost-reply recove
       arguments: { ref: 'task-4', body: 'Waiting on operator', requestId: 'held-final-1' },
     });
     expect(heldFinal.isError).toBeFalsy();
-    const heldState = (await workerClient.callTool({ name: 'invocations_get', arguments: { flightId: 'flight-task-4' } })).structuredContent as any;
+    const heldState = (await workerClient.callTool({ name: 'flight_get', arguments: { flightId: 'flight-task-4' } })).structuredContent as any;
     expect(heldState.terminal).toBe(false);
     expect(heldState.flight).toMatchObject({
       state: 'waiting',
@@ -546,6 +556,7 @@ test('end-to-end portable MCP reply exercises waiting, resume, lost-reply recove
     expect(frames.length).toBe(framesAfterHold);
   } finally {
     await Promise.all([workerClient.close(), workerServer.close(), strangerClient.close(), strangerServer.close()]);
+    bridge.close();
     await rm(dir, { recursive: true, force: true });
   }
 });
@@ -573,7 +584,7 @@ test('HTTP response size and cancellation bounds fail closed', async()=>{
   const huge = new RuntimeHttpClient({brokerUrl:'http://localhost',fetch:(async()=>new Response(new Uint8Array(8*1024*1024+1))) as typeof fetch});
   await expect(huge.request('/v1/node')).rejects.toThrow('size bound');
   const controller=new AbortController();controller.abort();
-  const f=fixture();await expect(f.adapter.call('invocations_get',{flightId:'f'},controller.signal)).rejects.toBeDefined();
+  const f=fixture();await expect(f.adapter.call('flight_get',{flightId:'f'},controller.signal)).rejects.toBeDefined();
 });
 test('session targets remain exact continuations and work metadata is requester scoped',async()=>{
   const f=fixture();await f.adapter.call('ask',{to:'session:sess.exact',body:'continue',requestId:'same',workspace:'same',workItem:{title:'Task'}});
@@ -679,17 +690,33 @@ test('HTTP ask refuses a callback file path, which is host-local', async () => {
     .rejects.toThrow('attachDiff is host-local');
   await expect(f.adapter.call('ask', { to: 'id:target', body: 'review file', attachFiles: ['README.md'] }))
     .rejects.toThrow('attachFiles paths are host-local');
+  await expect(f.adapter.call('ask', { to: 'id:target', promptFile: '/tmp/brief.md' }))
+    .rejects.toThrow('promptFile paths are host-local');
+  await expect(f.adapter.call('reply', { ref: 'ref:abc', promptFile: '/tmp/reply.md' }))
+    .rejects.toThrow('promptFile paths are host-local');
   expect(f.calls).toHaveLength(before);
 });
 
-test('messages_channel treats #general and general as the same conversation', async () => {
+test('message_channel treats #general and general as the same conversation', async () => {
   const f = fixture();
-  await f.adapter.call('messages_channel', { channel: 'general' });
-  await f.adapter.call('messages_channel', { channel: '#general' });
+  await f.adapter.call('message_channel', { channel: 'general' });
+  await f.adapter.call('message_channel', { channel: '#general' });
   expect(f.calls[0]!.url.searchParams.get('conversationId')).toBe(f.calls[1]!.url.searchParams.get('conversationId'));
 });
 
-test('agents_search strips prompt fields and surfaces endpoint reachability', async () => {
+test('discovery follows the runtime nextCursor wire key for both tools', async () => {
+  const client = new RuntimeHttpClient({ brokerUrl: 'http://localhost:1234', fetch: (async (input: URL) => {
+    if (input.pathname !== '/v1/actor') return Response.json({ items: [] });
+    return Response.json(input.searchParams.get('before') === 'second'
+      ? { items: [{ kind: 'agent', id: 'target', displayName: 'Target' }] }
+      : { items: [], hasMore: true, nextCursor: 'second' });
+  }) as typeof fetch });
+  const adapter = new CoreHttpAdapter({ client, principal });
+  expect((await adapter.call('agent_search', { query: 'target' })).candidates[0].id).toBe('target');
+  expect((await adapter.call('agent_resolve', { label: 'target' })).kind).toBe('resolved');
+});
+
+test('agent_search strips prompt fields and surfaces endpoint reachability', async () => {
   const f = fixture();
   f.snap.agents.scoutbot = {
     id: 'scoutbot',
@@ -702,7 +729,7 @@ test('agents_search strips prompt fields and surfaces endpoint reachability', as
     ep1: { id: 'ep1', agentId: 'scoutbot', state: 'offline' },
     ep2: { id: 'ep2', agentId: 'target', state: 'active' },
   };
-  const res = await f.adapter.call('agents_search', { query: '' });
+  const res = await f.adapter.call('agent_search', { query: '' });
   const text = JSON.stringify(res);
   expect(text).not.toContain('SECRET SYSTEM PROMPT');
   expect(text).not.toContain('NESTED PROMPT');
@@ -739,10 +766,10 @@ test('MCP server surfaces safe caller-facing diagnostics while keeping untyped 5
     expect(JSON.stringify(unroutable.content)).toContain('target_unroutable: no agent matches @ghost');
     expect(JSON.stringify(unroutable.content)).not.toContain('private-internal-stack');
 
-    const opaque500 = await client.callTool({ name: 'messages_inbox', arguments: {} });
+    const opaque500 = await client.callTool({ name: 'message_inbox', arguments: {} });
     expect(opaque500.isError).toBe(true);
     expect(JSON.stringify(opaque500.content)).not.toContain('private-500-detail');
-    expect(JSON.stringify(opaque500.content)).toContain('check arguments, consent and runtime availability');
+    expect(JSON.stringify(opaque500.content)).toContain('runtime request refused (500)');
   } finally {
     await client.close();
     await server.close();
@@ -751,14 +778,14 @@ test('MCP server surfaces safe caller-facing diagnostics while keeping untyped 5
 
 test('invocation lookups carry a flight output once, at the top level',async()=>{
   const f=fixture();f.snap.flights.f.output='the answer';
-  for(const [tool,args] of [['invocations_get',{flightId:'f'}],['invocations_wait',{flightId:'f',timeoutSeconds:1}]] as const){
+  for(const [tool,args] of [['flight_get',{flightId:'f'}],['wait',{flightId:'f',timeoutSeconds:1}]] as const){
     const r:any=await f.adapter.call(tool,args);
     expect(r.output).toBe('the answer');expect(r.flight.output).toBeUndefined();
     expect(r.flight).toMatchObject({id:'f',state:'completed'});expect(r.terminal).toBe(true);
-    expect(r.waitStatus).toBe(tool==='invocations_get'?'not_requested':'completed');
+    expect(r.waitStatus).toBe(tool==='flight_get'?'not_requested':'completed');
   }
   expect(f.snap.flights.f.output).toBe('the answer');
   f.snap.flights.f.output='';
-  const empty:any=await f.adapter.call('invocations_get',{flightId:'f'});
+  const empty:any=await f.adapter.call('flight_get',{flightId:'f'});
   expect(empty.output).toBe('');expect(empty.flight.output).toBe('');
 });

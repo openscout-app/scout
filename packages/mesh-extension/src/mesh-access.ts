@@ -1,13 +1,19 @@
 import {
   signLocalAdminRequest,
   readLocalAdminKey,
+} from "@openscout/runtime/mesh/local-auth";
+import {
   nodeFingerprint,
   verifySignedNodeCard,
+  generateNodePqSigningKeyPair,
   type SignedNodeCard,
   type NodeIdentity,
+} from "@openscout/runtime/mesh/client-wire";
+import {
   PRE_BOOT_GRACE_MS,
   signScopedPeerRequest,
-  generateNodePqSigningKeyPair,
+} from "@openscout/runtime/mesh/peer-auth";
+import {
   ACCESS_PROTOCOL,
   ACCESS_POLICY_TTL_MS,
   ACCESS_ARTIFACT_MAX_BYTES,
@@ -23,7 +29,7 @@ import {
   type AccessGrant,
   type AccessDelegation,
   type AccessRevocation,
-} from "@openscout/runtime/mesh";
+} from "@openscout/runtime/mesh/access";
 import { createPrivateKey, createPublicKey, generateKeyPairSync, randomBytes } from "node:crypto";
 import { constants, closeSync, fstatSync, mkdirSync, openSync, readFileSync, writeFileSync } from "node:fs";
 import { resolve, join } from "node:path";

@@ -487,10 +487,15 @@ function createPublishFixture({
     `  case "$identity" in @openscout/@(${keyPattern})@${version}) key="\${identity#@openscout/}"; key="\${key%@*}" ;; esac`,
     '  if [[ -n "$key" ]]; then',
     '    if [[ ! -f "$state_dir/${key}-exists" ]]; then echo "npm error code E404" >&2; exit 1; fi',
+    '    if [[ "$field" == "version" && " $* " == *" --fetch-retries=0 "* ]]; then',
+    '      echo "poll-version $key" >> "$state_dir/events.log"',
+    '    fi',
     '    if [[ "$field" == "version" && -n "${FIXTURE_PROPAGATION_ERROR:-}" ]]; then',
     '      count=0; [[ ! -f "$state_dir/${key}-reads" ]] || count=$(cat "$state_dir/${key}-reads")',
     '      count=$((count + 1)); echo "$count" > "$state_dir/${key}-reads"',
-    '      if ((count <= ${FIXTURE_PROPAGATION_FAILURES:-1})); then',
+    '      limit="${FIXTURE_PROPAGATION_FAILURES:-1}"',
+    '      if [[ "$key" == "scout" && -n "${FIXTURE_SCOUT_PROPAGATION_FAILURES:-}" ]]; then limit="$FIXTURE_SCOUT_PROPAGATION_FAILURES"; fi',
+    '      if ((count <= limit)); then',
     '        [[ " $* " == *" --prefer-online "* && " $* " == *" --prefer-offline=false "* && " $* " == *" --offline=false "* && " $* " == *" --fetch-retries=0 "* && " $* " == *" --fetch-timeout="* ]] || { echo "stale cached response: polling was not forced online" >&2; exit 83; }',
     '        if [[ "$FIXTURE_PROPAGATION_ERROR" == "WRONG_VERSION" ]]; then echo 9.9.9; exit 0; fi',
     '        echo "npm error code $FIXTURE_PROPAGATION_ERROR: fixture registry diagnostic" >&2; exit 1',
@@ -532,6 +537,7 @@ function createPublishFixture({
     '  if [[ "$publish_tag" == "dev" ]]; then echo ' + version + ' > "$state_dir/${key}-dev"; fi',
     '  if [[ "$publish_tag" == "dev" && "${FIXTURE_CHANGE_LATEST:-}" == "1" ]]; then echo "0.3.3" > "$state_dir/${key}-latest"; fi',
     '  echo "publish $key tag=$publish_tag" >> "$state_dir/mutations.log"',
+    '  echo "publish $key" >> "$state_dir/events.log"',
     '  exit 0',
     'fi',
     'if [[ "$command" == "dist-tag" && "$2" == "add" ]]; then',
@@ -1200,7 +1206,7 @@ test("trusted publishing refuses dist-tag recovery for an existing unpromoted se
   }
 });
 
-test("first-upload SRI mismatch stops before the second immutable upload", () => {
+test("first-upload SRI mismatch fails closed before dist-tag promotion", () => {
   const { fixture, stateDir } = createPublishFixture({ firstUploadIntegrityMismatch: true });
   try {
     const result = spawnSync("bash", ["scripts/ship-npm.sh"], {
@@ -1212,8 +1218,10 @@ test("first-upload SRI mismatch stops before the second immutable upload", () =>
     assert.match(result.stderr, /registry integrity does not match the exact reviewed candidate/i);
     assert.equal(
       readFileSync(join(stateDir, "mutations.log"), "utf8"),
-      "publish protocol tag=scout-release-0-2-99\n",
+      "publish protocol tag=scout-release-0-2-99\npublish scout tag=scout-release-0-2-99\n",
     );
+    assert.equal(readFileSync(join(stateDir, "protocol-latest"), "utf8"), "0.2.87");
+    assert.equal(readFileSync(join(stateDir, "scout-latest"), "utf8"), "0.2.87");
   } finally {
     rmSync(fixture, { recursive: true, force: true });
   }
@@ -1311,7 +1319,10 @@ test("the isolated retained Scout candidate is normalized and passes the exact a
     writeFileSync(join(fixture, "candidate/bin/scout"), "#!/bin/sh\n");
     writeFileSync(join(fixture, "candidate/dist/main.mjs"), "export {};\n");
     writeFileSync(join(fixture, "candidate/dist/pairing-runtime-controller.mjs"), "export {};\n");
+    const sandboxWorkerPath = join(fixture, "candidate/dist/runtime/task-callback-sandbox-worker-entry.js");
+    mkdirSync(dirname(sandboxWorkerPath), { recursive: true });
     const knowledgeIndexChildPath = join(fixture, "candidate/dist/knowledge-index-child.mjs");
+    writeFileSync(sandboxWorkerPath, "export {};\n");
     writeFileSync(knowledgeIndexChildPath, "export {};\n");
     writeFileSync(join(fixture, "candidate/README.md"), "# Scout\n");
     const migrationSql = "CREATE TABLE retained (id INTEGER PRIMARY KEY);\n";
@@ -1367,7 +1378,8 @@ test("the isolated retained Scout candidate is normalized and passes the exact a
     assert.equal(packedManifest.status, 0, packedManifest.stderr);
     assert.doesNotMatch(packedManifest.stdout, /workspace:/);
 
-    // The core still requires its background indexing worker.
+    // Both the lean query sandbox and background indexing require standalone worker entries.
+    rmSync(sandboxWorkerPath);
     rmSync(knowledgeIndexChildPath);
     const missingChildPack = spawnSync("npm", ["pack", "--ignore-scripts", "--pack-destination", fixture], {
       cwd: join(fixture, "candidate"), encoding: "utf8",
@@ -1379,7 +1391,9 @@ test("the isolated retained Scout candidate is normalized and passes the exact a
     });
     assert.notEqual(missingChildAudit.status, 0);
     assert.match(missingChildAudit.stderr, /missing required packed files/);
+    assert.match(missingChildAudit.stderr, /package\/dist\/runtime\/task-callback-sandbox-worker-entry\.js/);
     assert.match(missingChildAudit.stderr, /package\/dist\/knowledge-index-child\.mjs/);
+    writeFileSync(sandboxWorkerPath, "export {};\n");
     writeFileSync(knowledgeIndexChildPath, "export {};\n");
 
     const leakedCharacter = join(fixture, "candidate/dist/client/characters/sage/sage.glb");
@@ -1467,7 +1481,8 @@ test("npm publication is pinned, OIDC-compatible, and exactly scoped", () => {
   assert.match(script, /exact candidate gitHead/);
   assert.match(script, /prepare-publish-manifest\.mjs "\$pack_root" "\$PWD"/);
   assert.match(script, /check-packed-manifests\.mjs --tarball "\$tarball"/);
-  assert.ok(publishMissing.indexOf('wait_for_exact_artifact "$index"') < publishMissing.indexOf('inspect_exact_artifact "$index"'));
+  assert.ok(publishMissing.indexOf('run_npm_mutation publish "$tarball"') < publishMissing.indexOf('wait_for_exact_artifacts "${uploaded_indices[@]}"'));
+  assert.ok(publishMissing.indexOf('wait_for_exact_artifacts "${uploaded_indices[@]}"') < publishMissing.indexOf('inspect_exact_artifact "$index"'));
   const execution = script.slice(
     script.indexOf("if all_artifacts_exist; then", script.indexOf("if [[ \"$MODE\" == \"publish-prepared\"")),
   );
@@ -2229,7 +2244,7 @@ for (const code of ["E403", "E401", "UNRECOGNIZED", "WRONG_VERSION", "E404"]) {
       assert.notEqual(result.status, 0);
       assert.match(result.stderr, code === "WRONG_VERSION" ? /registry returned '9.9.9'/ : new RegExp(code + ": fixture registry diagnostic"));
       assert.equal(readFileSync(join(stateDir, "protocol-reads"), "utf8").trim(), code === "E404" ? "3" : "1");
-      assert.equal(readFileSync(join(stateDir, "mutations.log"), "utf8"), "publish protocol tag=dev\n");
+      assert.equal(readFileSync(join(stateDir, "mutations.log"), "utf8"), "publish protocol tag=dev\npublish scout tag=dev\n");
       assert.ok(existsSync(join(fixture, "release-state/receipt.json")));
       if (code === "E404") {
         assert.match(result.stderr, /3 attempts/);
@@ -2254,6 +2269,124 @@ test("registry propagation wall-clock budget caps long configured poll delays", 
     assert.notEqual(result.status, 0);
     assert.match(result.stderr, /not observable after publication \(1 attempts/);
     assert.equal(readFileSync(join(stateDir, "protocol-reads"), "utf8").trim(), "1");
-    assert.equal(readFileSync(join(stateDir, "mutations.log"), "utf8"), "publish protocol tag=dev\n");
+    assert.equal(readFileSync(join(stateDir, "mutations.log"), "utf8"), "publish protocol tag=dev\npublish scout tag=dev\n");
   } finally { rmSync(fixture, { recursive: true, force: true }); }
+});
+
+test("batch upload publishes all tarballs before waiting for propagation in one unified loop", () => {
+  const { fixture, stateDir } = createPublishFixture({
+    packages: FULL_SET,
+    version: "0.3.6-dev.1",
+    authority: "github-oidc",
+    protocolLatest: "0.3.2",
+    scoutLatest: "0.3.2",
+  });
+  try {
+    const result = spawnSync("bash", ["scripts/ship-npm.sh", "--publish-prepared"], {
+      cwd: fixture,
+      encoding: "utf8",
+      env: {
+        ...devEnv(fixture),
+        NPM_DIST_TAG_VERIFY_ATTEMPTS: "4",
+        FIXTURE_PROPAGATION_ERROR: "E404",
+        FIXTURE_PROPAGATION_FAILURES: "1",
+        FIXTURE_SCOUT_PROPAGATION_FAILURES: "3",
+      },
+    });
+    assert.equal(result.status, 0, result.stderr);
+    const events = readFileSync(join(stateDir, "events.log"), "utf8").trim().split("\n");
+    const firstPollIndex = events.findIndex((line) => line.startsWith("poll-version "));
+    assert.equal(firstPollIndex, 5, `expected all 5 tarballs uploaded before first propagation poll, got:\n${events.join("\n")}`);
+    assert.deepEqual(events.slice(0, 5), [
+      "publish protocol",
+      "publish agent-sessions",
+      "publish runtime",
+      "publish pairing",
+      "publish scout",
+    ]);
+    // After attempt 2 resolves the first 4 packages, attempt 3 & 4 should poll only scout.
+    assert.deepEqual(
+      events.slice(firstPollIndex),
+      [
+        "poll-version protocol",
+        "poll-version agent-sessions",
+        "poll-version runtime",
+        "poll-version pairing",
+        "poll-version scout",
+        "poll-version protocol",
+        "poll-version agent-sessions",
+        "poll-version runtime",
+        "poll-version pairing",
+        "poll-version scout",
+        "poll-version scout",
+        "poll-version scout",
+      ],
+    );
+    assert.equal(
+      readFileSync(join(stateDir, "mutations.log"), "utf8"),
+      "publish protocol tag=dev\npublish agent-sessions tag=dev\npublish runtime tag=dev\npublish pairing tag=dev\npublish scout tag=dev\n",
+    );
+  } finally {
+    rmSync(fixture, { recursive: true, force: true });
+  }
+});
+
+test("propagation backoff uses stepped delays by default, defaults to 1800s timeout, and honors explicit delay override", () => {
+  const script = readFileSync(new URL("ship-npm.sh", import.meta.url), "utf8");
+  assert.match(script, /NPM_REGISTRY_VERIFY_TIMEOUT_SECONDS="\$\{NPM_REGISTRY_VERIFY_TIMEOUT_SECONDS:-1800\}"/);
+  const helper = script.slice(
+    script.indexOf("propagation_poll_delay()"),
+    script.indexOf("}", script.indexOf("propagation_poll_delay()")) + 1,
+  );
+  const probe = spawnSync(
+    "bash",
+    [
+      "-c",
+      `${helper}
+NPM_DIST_TAG_VERIFY_DELAY_EXPLICIT=0
+NPM_DIST_TAG_VERIFY_DELAY_SECONDS=5
+echo "$(propagation_poll_delay 1),$(propagation_poll_delay 12),$(propagation_poll_delay 13),$(propagation_poll_delay 24),$(propagation_poll_delay 25),$(propagation_poll_delay 48),$(propagation_poll_delay 49)"
+NPM_DIST_TAG_VERIFY_DELAY_EXPLICIT=1
+NPM_DIST_TAG_VERIFY_DELAY_SECONDS=2
+echo "$(propagation_poll_delay 1),$(propagation_poll_delay 20),$(propagation_poll_delay 50)"`,
+    ],
+    { encoding: "utf8" },
+  );
+  assert.equal(probe.status, 0, probe.stderr);
+  assert.deepEqual(probe.stdout.trim().split("\n"), ["5,5,10,10,20,20,30", "2,2,2"]);
+});
+
+test("propagation recovery with stepped delay override succeeds without double-publishing", () => {
+  const { fixture, stateDir } = createPublishFixture({
+    packages: FULL_SET,
+    version: "0.3.6-dev.2",
+    authority: "github-oidc",
+    protocolLatest: "0.3.2",
+    scoutLatest: "0.3.2",
+  });
+  try {
+    const env = { ...devEnv(fixture), NPM_DIST_TAG_VERIFY_ATTEMPTS: "2", NPM_DIST_TAG_VERIFY_DELAY_SECONDS: "0" };
+    const first = spawnSync("bash", ["scripts/ship-npm.sh", "--publish-prepared"], {
+      cwd: fixture,
+      encoding: "utf8",
+      env: { ...env, FIXTURE_PROPAGATION_ERROR: "E404", FIXTURE_PROPAGATION_FAILURES: "5" },
+    });
+    assert.notEqual(first.status, 0);
+    assert.match(first.stderr, /The upload may already be accepted/);
+    const mutationsAfterFirst = readFileSync(join(stateDir, "mutations.log"), "utf8");
+    assert.equal(
+      mutationsAfterFirst,
+      "publish protocol tag=dev\npublish agent-sessions tag=dev\npublish runtime tag=dev\npublish pairing tag=dev\npublish scout tag=dev\n",
+    );
+
+    const retry = spawnSync("bash", ["scripts/ship-npm.sh", "--publish-prepared"], {
+      cwd: fixture,
+      encoding: "utf8",
+      env,
+    });
+    assert.equal(retry.status, 0, retry.stderr);
+    assert.equal(readFileSync(join(stateDir, "mutations.log"), "utf8"), mutationsAfterFirst);
+  } finally {
+    rmSync(fixture, { recursive: true, force: true });
+  }
 });

@@ -4,27 +4,7 @@ import { z } from "zod";
 import { BrokerIntegrationSetupService, IntegrationSetupError } from "./broker-integration-setup.js";
 import type { ControlPlaneSqliteTransactionalDatabase } from "./sqlite-adapter.js";
 
-export const INTEGRATION_SLACK_EVENTS_SCHEMA = `
-CREATE TABLE IF NOT EXISTS integration_slack_events (
-  operation_id TEXT NOT NULL REFERENCES integration_setup_operations(id) ON DELETE RESTRICT,
-  event_id TEXT NOT NULL,
-  channel_id TEXT NOT NULL,
-  thread_ts TEXT NOT NULL,
-  binding_revision INTEGER NOT NULL,
-  envelope_json TEXT NOT NULL,
-  delivery_key TEXT NOT NULL,
-  progress_json TEXT,
-  result_completed_at INTEGER,
-  state TEXT NOT NULL CHECK (state IN ('pending', 'processed')),
-  attempts INTEGER NOT NULL DEFAULT 0,
-  next_attempt_at INTEGER NOT NULL,
-  received_at INTEGER NOT NULL,
-  updated_at INTEGER NOT NULL,
-  PRIMARY KEY (operation_id, event_id)
-);
-CREATE INDEX IF NOT EXISTS idx_integration_slack_pending_events
-  ON integration_slack_events (operation_id, state, received_at);
-`;
+export { INTEGRATION_SLACK_EVENTS_SCHEMA } from "./schema-sql.js";
 const stamp = z.string().regex(/^\d+\.\d+$/);
 // Strip Slack's deprecated verification-token field and other unused payload
 // metadata; keep only observed content required to recover this adapter event.

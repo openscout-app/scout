@@ -46,7 +46,7 @@ describe("channel invitations through the durable broker HTTP boundary", () => {
     await Promise.all(first.outputDrain);
     broker.harnesses.delete(first);
     const restarted = await broker.startBroker({ controlHome });
-    const snapshot = await broker.getJson<{ conversations: Record<string, ConversationDefinition> }>(restarted.baseUrl, "/v1/snapshot");
+    const snapshot = await broker.readSnapshot<{ conversations: Record<string, ConversationDefinition> }>(restarted.baseUrl);
     expect(snapshot.conversations[channelId].participantIds).toContain(actorId);
     const invites = readChannelInvites(snapshot.conversations[channelId].metadata);
     expect(invites).toHaveLength(1);
@@ -71,7 +71,7 @@ describe("channel invitations through the durable broker HTTP boundary", () => {
     await Promise.all(restarted.outputDrain);
     broker.harnesses.delete(restarted);
     const afterRemoval = await broker.startBroker({ controlHome });
-    const removedSnapshot = await broker.getJson<{ conversations: Record<string, ConversationDefinition> }>(afterRemoval.baseUrl, "/v1/snapshot");
+    const removedSnapshot = await broker.readSnapshot<{ conversations: Record<string, ConversationDefinition> }>(afterRemoval.baseUrl);
     expect(removedSnapshot.conversations[channelId].participantIds).not.toContain(actorId);
     const removedRetry = await command(afterRemoval.baseUrl, redeem);
     expect(removedRetry).toMatchObject({ ok: false, rejection: { reason: "membership_removed" } });

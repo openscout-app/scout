@@ -34,7 +34,13 @@ it. That behavior is the worked example at the end of this spec.
   Scout's entries in harness settings. The runtime is the only writer. Remove
   takes out exactly Scout's entries and leaves other hooks unchanged.
 - Claude Code: one `PermissionRequest` entry in `~/.claude/settings.json`,
-  running `openscout-claude-permission-request.sh`. No other Claude Code hook
+  running `openscout-claude-permission-request.sh`, with a timeout of seven
+  days (`timeout: 604800`). The hook holds the request open until the operator
+  decides, the dialog is answered in the session, or the timeout ends. The
+  decision reaches the hook as soon as the operator makes it. If the runtime
+  restarts, the hook reconnects and opens the request again, but only while
+  the session still waits on the dialog. An entry without this timeout reads
+  as stale until `scout hooks apply` runs again. No other Claude Code hook
   point is tapped.
 - Antigravity: one entry named `openscout` in `~/.gemini/config/hooks.json`,
   covering `PreToolUse` (300 s timeout), `PostToolUse` (10 s) and `Stop`

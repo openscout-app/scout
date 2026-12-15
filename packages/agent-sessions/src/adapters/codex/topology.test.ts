@@ -266,4 +266,101 @@ model = "gpt-5.4-mini"
     }
     expect(topology?.agents.some((agent) => agent.externalSessionId === guardianThread)).toBe(false);
   });
+
+  test("streams rollouts with oversized noise lines, preserves repeat-call parity, and invalidates cache on update", () => {
+    const home = makeTempDir("openscout-codex-rollout-stream-");
+    const dayDir = join(home, ".codex", "sessions", "2026", "12", "14");
+    mkdirSync(dayDir, { recursive: true });
+
+    const parentThreadId = "aaaaaaaa-1111-2222-3333-000000000001";
+    const childThreadId = "bbbbbbbb-1111-2222-3333-000000000002";
+    const hugeBlob = "Z".repeat(700 * 1024);
+
+    const parentPath = join(dayDir, `rollout-2026-12-14T10-00-00-${parentThreadId}.jsonl`);
+    writeFileSync(
+      parentPath,
+      [
+        JSON.stringify({
+          type: "session_meta",
+          payload: { id: parentThreadId, cwd: "/work/stream-repo", model: "gpt-5.4" },
+        }),
+        JSON.stringify({
+          type: "compacted",
+          payload: { message: hugeBlob },
+        }),
+        JSON.stringify({
+          type: "response_item",
+          payload: { type: "reasoning", encrypted_content: hugeBlob },
+        }),
+        JSON.stringify({
+          type: "response_item",
+          payload: { type: "function_call", name: "exec_command", call_id: "call-shell", arguments: "{\"cmd\":\"ls\"}" },
+        }),
+        JSON.stringify({
+          type: "response_item",
+          payload: { type: "function_call_output", call_id: "call-shell", output: hugeBlob },
+        }),
+        JSON.stringify({
+          type: "response_item",
+          payload: {
+            type: "function_call",
+            name: "spawn_agent",
+            call_id: "call-spawn-1",
+            arguments: JSON.stringify({
+              agent_type: "worker",
+              name: "Stream Worker",
+              message: "Verify chunked rollout scanner",
+            }),
+          },
+        }),
+        JSON.stringify({
+          type: "response_item",
+          payload: {
+            type: "function_call_output",
+            call_id: "call-spawn-1",
+            output: JSON.stringify({ agent_id: childThreadId }),
+          },
+        }),
+      ].join("\n"),
+      "utf8",
+    );
+
+    const childPath = join(dayDir, `rollout-2026-12-14T10-01-00-${childThreadId}.jsonl`);
+    const childBaseLines = [
+      JSON.stringify({
+        type: "session_meta",
+        payload: {
+          id: childThreadId,
+          cwd: "/work/stream-repo",
+          model: "gpt-5.4-mini",
+          source: { subagent: { thread_spawn: { parent_thread_id: parentThreadId, agent_nickname: "Stream Worker" } } },
+        },
+      }),
+      JSON.stringify({ type: "event_msg", payload: { type: "task_started" } }),
+    ];
+    writeFileSync(childPath, childBaseLines.join("\n"), "utf8");
+
+    const fixedNow = () => new Date("2026-12-14T10:05:00.000Z");
+    const first = readCodexSubagentTopology({ homeDir: home, now: fixedNow });
+    const second = readCodexSubagentTopology({ homeDir: home, now: fixedNow });
+
+    // Cached repeat call must be identical and never mutate or duplicate spawns.
+    expect(second).toEqual(first);
+    expect(first?.groups).toHaveLength(1);
+    expect(first?.agents.find((a) => a.externalSessionId === childThreadId)?.status).toBe("running");
+
+    // Update child rollout on disk -> cache invalidates and reflects completed status.
+    writeFileSync(
+      childPath,
+      [
+        ...childBaseLines,
+        JSON.stringify({ type: "event_msg", payload: { type: "task_complete" } }),
+      ].join("\n"),
+      "utf8",
+    );
+
+    const third = readCodexSubagentTopology({ homeDir: home, now: fixedNow });
+    expect(third?.agents.find((a) => a.externalSessionId === childThreadId)?.status).toBe("completed");
+    expect(third?.agents.find((a) => a.externalSessionId === parentThreadId)?.status).toBe("completed");
+  });
 });

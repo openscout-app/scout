@@ -1,6 +1,6 @@
 [
   {
-    "name": "sessions_attach",
+    "name": "session_attach",
     "title": "Attach External Session",
     "description": "Attach your existing conversation to an isolated MCP mailbox (default, no extra credentials). Returns sessionId for exact asks and replyToSessionId. Optional connectionId selects an operator-configured provider API instead. Native identity is caller-asserted for polling; this never starts or wakes a host.",
     "inputSchema": {
@@ -33,7 +33,7 @@
     }
   },
   {
-    "name": "sessions_get",
+    "name": "session_get",
     "title": "Get External Session",
     "description": "Inspect your attached external session and return transport.",
     "inputSchema": {
@@ -61,7 +61,7 @@
     }
   },
   {
-    "name": "sessions_poll",
+    "name": "session_poll",
     "title": "Poll External Session",
     "description": "Read this session mailbox with bounded pagination. Polling does not execute work or wake a host. Work remains listed until replied; never re-execute acknowledged work. Restart pagination without a cursor on each polling cycle.",
     "inputSchema": {
@@ -98,7 +98,7 @@
     }
   },
   {
-    "name": "sessions_ack",
+    "name": "session_ack",
     "title": "Acknowledge External Session Item",
     "description": "Acknowledge receipt of a mailbox item. This does not complete work; use reply with the task ref for the final answer. Acknowledged result notifications leave the mailbox.",
     "inputSchema": {
@@ -213,7 +213,7 @@
     }
   },
   {
-    "name": "messages_inbox",
+    "name": "message_inbox",
     "title": "Read Scout Inbox",
     "description": "Read recent direct or addressed Scout broker messages for the current sender identity. Use this instead of curling broker HTTP endpoints when an MCP host needs its latest messages.",
     "inputSchema": {
@@ -248,7 +248,7 @@
     }
   },
   {
-    "name": "messages_channel",
+    "name": "message_channel",
     "title": "Read Scout Channel",
     "description": "Read recent Scout broker messages from a named channel. Use this instead of curling broker HTTP endpoints when an MCP host needs channel history.",
     "inputSchema": {
@@ -521,8 +521,15 @@
           }
         },
         "body": {
+          "description": "Inline reply text (omit when passing promptFile).",
           "type": "string",
           "minLength": 1
+        },
+        "promptFile": {
+          "description": "Absolute path to a local UTF-8 reply file (<= 512 KiB, regular non-symlink file; local clients only).",
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024
         },
         "senderId": {
           "type": "string"
@@ -560,9 +567,6 @@
           "description": "Link-backed attachments (e.g. images). Each needs a mediaType and a fetchable url; agents should pass URLs they already have rather than uploading bytes."
         }
       },
-      "required": [
-        "body"
-      ],
       "$schema": "http://json-schema.org/draft-07/schema#",
       "additionalProperties": false
     },
@@ -577,7 +581,7 @@
     }
   },
   {
-    "name": "agents_search",
+    "name": "agent_search",
     "title": "Search Scout Agents",
     "description": "Search the live Scout broker and discovered agent inventory for routing candidates. Use this when the target is unknown or ambiguous, not as a required preflight for every send. When the query names a machine (e.g. build-host), the result also says whether that machine answers, its projects, and the `ask` with `on` that starts fresh work there; offline agent cards do not mean the machine is down.",
     "inputSchema": {
@@ -610,7 +614,7 @@
     }
   },
   {
-    "name": "agents_resolve",
+    "name": "agent_resolve",
     "title": "Resolve Scout Agent",
     "description": "Resolve one exact Scout agent handle or return ambiguity details. Use this when a short handle may be ambiguous; explicit target sends can let the broker resolve in one call.",
     "inputSchema": {
@@ -644,7 +648,7 @@
   {
     "name": "ask",
     "title": "Ask",
-    "description": "Create a task and return on acceptance. Pick one route: `to`, `operator`, `channel` (FYI only), `projectPath` (+ `on` for another mesh machine), `ref` (follow-up/cancel), or `continue` (successor). `fyi=true` sends a message without a task; `cancel=true` requires `ref`; `notify=true` pings the operator when ready. Wait with `invocations_wait`.",
+    "description": "Create a task and return on acceptance. Pick one route: `to`, `operator`, `channel` (FYI only), `projectPath` (+ `on` for another mesh machine), `ref` (follow-up/cancel), or `continue` (successor). `fyi=true` sends a message without a task; `cancel=true` requires `ref`; `notify=true` pings the operator when ready. Wait with `wait`.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -800,7 +804,7 @@
           "description": "Project root to ask when you do not have a specific agent in mind; pair with harness when the capability matters. Scout resolves or creates the concrete worker and returns durable follow-up handles."
         },
         "on": {
-          "description": "Mesh machine name, e.g. build-host (requires `projectPath` on that host; list via `hosts_list`).",
+          "description": "Mesh machine name, e.g. build-host (requires `projectPath` on that host; list via `host_list`).",
           "type": "string",
           "minLength": 1
         },
@@ -813,8 +817,15 @@
           "type": "string"
         },
         "body": {
+          "description": "Inline prompt text (omit when passing promptFile).",
           "type": "string",
           "minLength": 1
+        },
+        "promptFile": {
+          "description": "Absolute path to a local UTF-8 brief/markdown file (<= 512 KiB, regular non-symlink file; allows scratch/tmp/repo paths; local clients only).",
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024
         },
         "attachDiff": {
           "description": "Splice caller-side git diff (true for HEAD, or a git rev range) sealed with SHA-256 (local clients only).",
@@ -1126,9 +1137,6 @@
           "type": "boolean"
         }
       },
-      "required": [
-        "body"
-      ],
       "$schema": "http://json-schema.org/draft-07/schema#",
       "additionalProperties": false
     },
@@ -1143,7 +1151,7 @@
     }
   },
   {
-    "name": "invocations_get",
+    "name": "flight_get",
     "title": "Get Scout Task",
     "description": "Fetch the current broker flight state for a previously-created Scout task. Use this with a flightId returned by ask to observe long-running work without blocking the original ask call.",
     "inputSchema": {
@@ -1174,7 +1182,7 @@
     }
   },
   {
-    "name": "invocations_wait",
+    "name": "wait",
     "title": "Wait For Scout Task",
     "description": "Wait briefly for a previously-created Scout task to finish, then return the latest flight state. This is a bounded follow-up wait, not the long-running ask submission path.",
     "inputSchema": {
@@ -1212,7 +1220,7 @@
     }
   },
   {
-    "name": "labels_brief",
+    "name": "label_brief",
     "title": "Brief Scout Label",
     "description": "Fetch a compact, non-chatty brief for records sharing a Scout label. Labels are lightweight coordination metadata: they can mean a goal, release, milestone, incident, or any local convention without creating a lifecycle.",
     "inputSchema": {
@@ -1243,7 +1251,7 @@
     }
   },
   {
-    "name": "labels_feed",
+    "name": "label_feed",
     "title": "Read Scout Label Feed",
     "description": "Fetch a normalized firehose-style event backlog for records sharing a Scout label. Use this to see whether label-scoped work is moving without parsing harness-native session files.",
     "inputSchema": {

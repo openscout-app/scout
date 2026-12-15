@@ -71,7 +71,6 @@ export * from "./transports.js";
 export * from "./events.js";
 export * from "./thread-events.js";
 export * from "./permission-policy.js";
-export * from "./cursor-transport.js";
 export * from "./terminal-surface-id.js";
 export * from "./terminal-sessions.js";
 export * from "./terminal-session-resolve.js";
@@ -91,6 +90,7 @@ export * from "./session-task.js";
 
 export * from "./mcp-core-tools.js";
 export * from "./mcp-local-tools.js";
+export * from "./mcp-tool-naming.js";
 
 export * from "./integrations.js";
 export * from "./vercel-board.js";
@@ -136,6 +136,7 @@ export { isSkillFolderName } from "./skills.js";
 export type { ScoutSkillSummary, ScoutSkillTarget, ScoutSkillRunRequest, ScoutSkillRunResult } from "./skills.js";
 export * from "./session-hub.js";
 export * from "./checkpoint.js";
+export * from "./checkpoint-review.js";
 export * from "./scope-taxonomy.js";
 export * from "./scope.js";
 export * from "./role-stage.js";

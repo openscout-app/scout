@@ -21,12 +21,14 @@ import {
 const AGENTS_MD_HELP = `scout setup agents-md — add Scout's pointer block to this project's AGENTS.md
 
   scout setup agents-md            add (or refresh) the block, between <!-- scout:begin/end --> markers
+  scout setup agents-md --codex    add (or refresh) the block in Codex's ~/.codex/AGENTS.md
   scout setup agents-md --dry-run  print what the file would become
   scout setup agents-md --remove   take the block out; nothing else in the file changes
 
-The block is three lines that point at Scout's help, so every harness that reads
-AGENTS.md knows to use Scout for other agents and other machines. Project files
-only: it refuses a home-level AGENTS.md.`;
+The block is short and points at Scout's help and skill names, so every harness
+that reads AGENTS.md knows to use Scout for other agents and other machines
+(even when a host hides SKILL.md descriptions). Project files only unless
+--codex is passed: it refuses ~/AGENTS.md.`;
 
 const PERMISSIONS_HELP = `scout setup permissions — print a narrow allow list for Scout's read-only MCP tools
 
@@ -49,15 +51,21 @@ async function runSetupSubcommand(context: ScoutCommandContext, args: string[]):
     context.output.writeText(sub === "agents-md" ? AGENTS_MD_HELP : PERMISSIONS_HELP);
     return true;
   }
-  const { runAgentGuide, claudeAllowList, SCOUT_READ_ONLY_TOOLS } = await import("../../lib/core/setup/agent-guide.ts");
+  const { runAgentGuide, runCodexAgentGuide, claudeAllowList, SCOUT_READ_ONLY_TOOLS } = await import("../../lib/core/setup/agent-guide.ts");
   if (sub === "agents-md") {
-    const unknown = rest.filter((arg) => arg !== "--remove" && arg !== "--dry-run");
+    const unknown = rest.filter((arg) => arg !== "--remove" && arg !== "--dry-run" && arg !== "--codex");
     if (unknown.length > 0) throw new Error(`unexpected argument for setup agents-md: ${unknown[0]}`);
-    const result = runAgentGuide({
-      directory: defaultScoutContextDirectory(context),
-      remove: rest.includes("--remove"),
-      dryRun: rest.includes("--dry-run"),
-    });
+    const result = rest.includes("--codex")
+      ? runCodexAgentGuide({
+          homeDirectory: context.env.HOME?.trim() || undefined,
+          remove: rest.includes("--remove"),
+          dryRun: rest.includes("--dry-run"),
+        })
+      : runAgentGuide({
+          directory: defaultScoutContextDirectory(context),
+          remove: rest.includes("--remove"),
+          dryRun: rest.includes("--dry-run"),
+        });
     context.output.writeValue(result, (value) => {
       const verb = {
         added: "Added the Scout block to",

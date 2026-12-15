@@ -53,8 +53,6 @@ describe("active broker service helpers", () => {
       | undefined;
     let lifecycleQuery: { invocationId: string } | undefined;
     let capabilitiesQuery: { force?: boolean } | undefined;
-    let conversationProjectionQuery: { limit?: number } | undefined;
-    let snapshotQuery: unknown;
     let availabilityQuery:
       | { capabilityId: string; methodName?: string; requireReady?: boolean; force?: boolean }
       | undefined;
@@ -83,25 +81,7 @@ describe("active broker service helpers", () => {
         registeredAt: 1,
         lastSeenAt: 1,
       }),
-      readSnapshot: async (query) => {
-        snapshotQuery = query;
-        return snapshot;
-      },
-      readConversationProjection: async (query) => {
-        conversationProjectionQuery = query;
-        return {
-          projectionId: "projection-1",
-          projectionVersion: 1,
-          sequence: 4,
-          generatedAt: 100,
-          sourceFreshAt: null,
-          items: [],
-          total: 0,
-          hasMore: false,
-          engagedFeedId: null,
-          identityRedirects: [],
-        };
-      },
+      readSnapshot: async () => snapshot,
       readMessages: async () => Object.values(snapshot.messages),
       readAgentBrokerFeed: async (query) => {
         feedQuery = query;
@@ -157,14 +137,14 @@ describe("active broker service helpers", () => {
     const messages = await maybeReadJsonFromActiveScoutBrokerService<
       MessageRecord[]
     >("http://broker.test", "/v1/messages?limit=20");
-    const agentsSnapshot = await maybeReadJsonFromActiveScoutBrokerService(
+    const retiredSnapshot = await maybeReadJsonFromActiveScoutBrokerService(
       "http://broker.test",
       "/v1/snapshot?scope=agents",
     );
-    const conversationProjection = await maybeReadJsonFromActiveScoutBrokerService<{
-      projectionId: string;
-      sequence: number;
-    }>("http://broker.test", "/v1/conversation-projection?limit=160");
+    const retiredConversationProjection = await maybeReadJsonFromActiveScoutBrokerService(
+      "http://broker.test",
+      "/v1/conversation-projection?limit=160",
+    );
     const capabilitiesSnapshot: ScoutCapabilityMatrixSnapshot = {
       generatedAt: 123,
       sources: [],
@@ -220,13 +200,8 @@ describe("active broker service helpers", () => {
     });
     expect(messages.handled).toBe(true);
     expect(messages.handled && messages.value[0]?.id).toBe("msg-1");
-    expect(agentsSnapshot.handled).toBe(true);
-    expect(snapshotQuery).toEqual({ since: null, scope: "agents" });
-    expect(conversationProjection).toEqual({
-      handled: true,
-      value: expect.objectContaining({ projectionId: "projection-1", sequence: 4 }),
-    });
-    expect(conversationProjectionQuery).toEqual({ limit: 160 });
+    expect(retiredSnapshot).toEqual({ handled: false });
+    expect(retiredConversationProjection).toEqual({ handled: false });
     expect(capabilities).toEqual({
       handled: true,
       value: capabilitiesSnapshot,
@@ -668,6 +643,47 @@ test("collaboration history query forwards scope and a stable creation cursor", 
   const result = await maybeReadJsonFromActiveScoutBrokerService("http://history.test", "/v1/collaboration/records?kind=question&state=closed&conversationId=room&includeThreads=true&orderByCreatedAt=true&afterCreatedAt=123&afterId=question-2&limit=51");
   expect(result).toMatchObject({ handled: true });
   expect(observed).toMatchObject({ kind: "question", state: "closed", conversationId: "room", includeThreads: true, orderByCreatedAt: true, afterCreatedAt: 123, afterId: "question-2", limit: 51 });
+});
+
+test("collaboration history query forwards update-order cursor and updatedAfter/updatedSince filters", async () => {
+  let observed: unknown;
+  registerActiveScoutBrokerService({ baseUrl: "http://history-updated.test", readCollaborationRecords: async (query: unknown) => { observed = query; return []; } } as unknown as ActiveScoutBrokerService);
+
+  const keyset = await maybeReadJsonFromActiveScoutBrokerService(
+    "http://history-updated.test",
+    "/v1/collaboration/records?orderByUpdatedAt=true&afterUpdatedAt=456&afterId=work-2&limit=250",
+  );
+  expect(keyset).toMatchObject({ handled: true });
+  expect(observed).toMatchObject({
+    orderByCreatedAt: false,
+    orderByUpdatedAt: true,
+    afterUpdatedAt: 456,
+    afterId: "work-2",
+    limit: 250,
+  });
+
+  const afterRes = await maybeReadJsonFromActiveScoutBrokerService(
+    "http://history-updated.test",
+    "/v1/collaboration/records?updatedAfter=789&orderByUpdatedAt=1",
+  );
+  expect(afterRes).toMatchObject({ handled: true });
+  expect(observed).toMatchObject({ orderByUpdatedAt: true, updatedAfter: 789 });
+
+  const sinceRes = await maybeReadJsonFromActiveScoutBrokerService(
+    "http://history-updated.test",
+    "/v1/collaboration/records?updatedSince=900",
+  );
+  expect(sinceRes).toMatchObject({ handled: true });
+  expect(observed).toMatchObject({ orderByUpdatedAt: false, updatedAfter: 900 });
+
+  for (const badPath of [
+    "/v1/collaboration/records?orderByCreatedAt=true&orderByUpdatedAt=true",
+    "/v1/collaboration/records?orderByUpdatedAt=true&afterUpdatedAt=12.5&afterId=work-2",
+    "/v1/collaboration/records?updatedAfter=abc",
+    "/v1/collaboration/records?updatedAfter=100&updatedSince=100",
+  ]) {
+    await expect(maybeReadJsonFromActiveScoutBrokerService("http://history-updated.test", badPath)).rejects.toThrow();
+  }
 });
 
 

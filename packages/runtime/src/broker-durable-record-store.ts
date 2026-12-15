@@ -34,7 +34,7 @@ import {
 import { isDeepStrictEqual } from "node:util";
 import { stampAskContext } from "./ask-context.js";
 
-import type { BrokerJournalEntry } from "./broker-journal.js";
+import type { BrokerJournalEntry } from "./broker-mutations.js";
 import { registrySubstanceChanged } from "./registry-liveness.js";
 import type { BrokerInvocationDispatchJob } from "./broker-dispatch-job.js";
 import type {

@@ -9,18 +9,24 @@
     "subfolder": "packages/cli"
   },
   "websiteUrl": "https://openscout.app/docs/integrations",
-  "version": "0.9.0",
+  "version": "0.10.2",
   "packages": [
     {
       "registryType": "npm",
       "registryBaseUrl": "https://registry.npmjs.org",
       "identifier": "@openscout/scout",
-      "version": "0.9.0",
+      "version": "0.10.2",
       "runtimeHint": "bunx",
       "packageArguments": [
         { "type": "positional", "value": "mcp" }
       ],
       "transport": { "type": "stdio" }
+    }
+  ],
+  "remotes": [
+    {
+      "type": "streamable-http",
+      "url": "https://mcp.openscout.app"
     }
   ]
 }

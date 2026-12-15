@@ -2,8 +2,7 @@ import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { redactSecrets } from "@openscout/agent-sessions/secret-redaction";
 import { TaskClosedError, type TaskClosedRefusal, type FlightRecord, type MessageRecord } from "@openscout/protocol";
-import type { BrokerJournalEntry } from "./broker-journal.js";
-import type { QuarantineMetadata } from "./broker-quarantine.js";
+import type { BrokerJournalEntry } from "./broker-mutations.js";
 
 /** Saved atomically with terminal output; delivery never invokes an executor. */
 export type InvocationResultReplyIntent = {
@@ -73,7 +72,7 @@ export type BrokerInvocationResultDeliveryServiceOptions = {
   markDelivered: (invocationId: string, expected: InvocationResultReplyIntent) => Promise<boolean>;
   markSuperseded?: (invocationId: string, expected: InvocationResultReplyIntent, refusal: TaskClosedRefusal) => Promise<boolean>;
   /** Preserve complete malformed intent evidence; acknowledgement never retries an executor. */
-  quarantineRecord?: (entry: BrokerJournalEntry, reason: string) => QuarantineMetadata | Promise<QuarantineMetadata>;
+  quarantineRecord?: (entry: BrokerJournalEntry, reason: string) => unknown | Promise<unknown>;
   maxPending?: number;
   concurrency?: number;
   warn?: (message: string, error: unknown) => void;

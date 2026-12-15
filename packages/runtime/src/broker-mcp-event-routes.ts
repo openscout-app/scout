@@ -33,6 +33,10 @@ export async function handleBrokerMcpEvents(request: RuntimeHttpRequestLike, res
     else if (body.method === "events/list") result = events.list();
     else if (body.method === "events/subscribe") result = await events.subscribe(body.principal, body.params);
     else if (body.method === "events/unsubscribe") result = await events.unsubscribe(body.principal, body.params);
+    else if (body.params && typeof body.params === "object" && "subscriptionId" in body.params) {
+      const id = z.string().parse(body.params.subscriptionId);
+      result = body.method === "events/poll" ? events.poll(body.principal, id) : await events.stream(body.principal, id);
+    }
     else {
       const { name } = z.object({ name: z.string() }).parse(body.params);
       if (!events.list().events.some(event => event.name === name)) throw new McpEventError(-32023, "Unknown event", { kind: "event" });

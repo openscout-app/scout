@@ -451,18 +451,25 @@ describe("mesh enrollment over self-signed HTTPS and host resolution", () => {
         if (url.pathname === "/v1/node") {
           return jsonResponse(200, { card: localCard, gateMode: "verify-enforce" });
         }
-        if (url.pathname === "/v1/snapshot") {
+        if (url.pathname === "/v1/head") {
+          return jsonResponse(200, { nodeId: "local-box-openscout", seq: 1, storeEpoch: "s:1" });
+        }
+        if (url.pathname === "/v1/nodes") {
           return jsonResponse(200, {
-            nodes: {
-              "local-box-openscout": { id: "local-box-openscout", name: "local-box", hostName: "local-box.local" },
-              "peer-box-openscout": {
+            items: [
+              { id: "local-box-openscout", name: "local-box", hostName: "local-box.local" },
+              {
                 id: "peer-box-openscout",
                 name: "peer-box",
                 hostName: "peer-box.local",
                 brokerUrl: peer.peerUrl,
               },
-            },
+            ],
+            hasMore: false,
           });
+        }
+        if (url.pathname === "/v1/actor" || url.pathname === "/v1/endpoint") {
+          return jsonResponse(200, { items: [], hasMore: false });
         }
         if (url.pathname === "/v1/trust/grant") {
           const body = await request.json();
@@ -541,26 +548,21 @@ describe("mesh enrollment over self-signed HTTPS and host resolution", () => {
       "dup-1": { id: "dup-1", name: "worker.local", hostName: "worker.local", brokerUrl: "https://10.0.0.1:43110" },
       "dup-2": { id: "dup-2", name: "worker.local", hostName: "worker.local", brokerUrl: "https://10.0.0.2:43110" },
     };
-    const nodesFetch = (async (url: unknown) => {
-      if (String(url) === "http://broker.test/v1/mesh/nodes") {
-        return jsonResponse(200, discoveredNodes);
+    const nodesFetch = (async (input: unknown) => {
+      const url = new URL(String(input));
+      if (url.pathname === "/v1/head") {
+        return jsonResponse(200, { nodeId: "self-node", seq: 1, storeEpoch: "s:1" });
+      }
+      if (url.pathname === "/v1/nodes") {
+        return jsonResponse(200, { items: Object.values(discoveredNodes), hasMore: false });
+      }
+      if (url.pathname === "/v1/actor" || url.pathname === "/v1/endpoint") {
+        return jsonResponse(200, { items: [], hasMore: false });
       }
       return jsonResponse(404, { error: "not_found" });
     }) as MeshTrustFetch;
 
     expect(await resolveMeshEnrollPeerUrls("http://broker.test", "studio-box", nodesFetch, "self-node")).toEqual([
-      "https://studio-box.tail.ts.net.:43110",
-      "https://192.168.1.50:43110",
-    ]);
-
-    // Older brokers without /v1/mesh/nodes fall back cleanly to /v1/snapshot?scope=identity.
-    const fallbackFetch = (async (url: unknown) => {
-      if (String(url) === "http://broker.test/v1/snapshot?scope=identity") {
-        return jsonResponse(200, { nodes: discoveredNodes });
-      }
-      return jsonResponse(404, { error: "not_found" });
-    }) as MeshTrustFetch;
-    expect(await resolveMeshEnrollPeerUrls("http://broker.test", "studio-box", fallbackFetch, "self-node")).toEqual([
       "https://studio-box.tail.ts.net.:43110",
       "https://192.168.1.50:43110",
     ]);
