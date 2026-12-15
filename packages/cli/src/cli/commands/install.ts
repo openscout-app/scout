@@ -13,32 +13,46 @@ import {
 import { tmpdir as osTmpdir } from "node:os";
 import { dirname, join } from "node:path";
 
+import {
+  DEFAULT_SCOUT_DESKTOP_APP_PATH as IDENTITY_DEFAULT_SCOUT_DESKTOP_APP_PATH,
+  parseScoutDesktopRelease,
+  RETIRED_SCOUT_SWIFT_APP_BUNDLE_ID,
+  RETIRED_SCOUT_SWIFT_APP_NAME,
+  SCOUT_DESKTOP_APP_NAME as IDENTITY_SCOUT_DESKTOP_APP_NAME,
+  SCOUT_DESKTOP_BUNDLE_ID as IDENTITY_SCOUT_DESKTOP_BUNDLE_ID,
+  SCOUT_DESKTOP_LEGACY_APP_NAME,
+  SCOUT_DESKTOP_RELEASE_FEED_URL,
+} from "../../lib/host/app-identity.ts";
 import type { ScoutCommandContext } from "../context.ts";
 import { ScoutCliError } from "../errors.ts";
 import { runInstallAll, type InstallAllDependencies } from "./install-all.ts";
 
 export const OPENSCOUT_RELEASE_OWNER = "openscout-app";
 export const OPENSCOUT_RELEASE_REPOSITORY = "scout";
+/**
+ * The retired Swift Scout.app (`app.openscout.scout`). It is still installable
+ * by name (`scout desktop install legacy`, signed local candidates), and it
+ * used the same /Applications/Scout.app path that Scout Desktop now owns, so
+ * each install refuses to replace a bundle that carries the other's bundle id.
+ */
 export const OPENSCOUT_APP_NAME = "Scout.app";
 /**
- * Bundle names shipped before the rename. A CLI this new can still be pointed
- * at one of those releases (`--version v0.2.103`), and every machine that
- * installed one still has it in /Applications — so both are read, and the old
- * bundle is retired rather than left beside the new one. They share
- * `app.openscout.scout`, so two bundles means two LaunchServices candidates
- * and two login-item menu helpers for one product.
+ * The Swift app's bundle name before the rename. A CLI this new can still be
+ * pointed at one of those releases (`--version v0.2.103`), and a machine that
+ * installed one may still have it in /Applications, so it is read, and the old
+ * bundle is retired rather than left beside the new one.
  */
-export const LEGACY_APP_BUNDLE_NAMES = ["OpenScout.app"] as const;
-/** Verified OpenScout product bundle id. Not user-configurable. */
-export const OPENSCOUT_APP_BUNDLE_ID = "app.openscout.scout";
+export const LEGACY_APP_BUNDLE_NAMES = [RETIRED_SCOUT_SWIFT_APP_NAME] as const;
+/** Bundle id of the retired Swift Scout.app. Not user-configurable. */
+export const OPENSCOUT_APP_BUNDLE_ID = RETIRED_SCOUT_SWIFT_APP_BUNDLE_ID;
 /** Verified Developer ID TeamIdentifier. Not user-configurable. */
 export const OPENSCOUT_SIGNING_TEAM_ID = "2U83JFPW66";
 export const DEFAULT_OPENSCOUT_APP_PATH = `/Applications/${OPENSCOUT_APP_NAME}`;
-/** Scout Desktop, the default app. Shipped in the same release as Scout.app. */
-export const SCOUT_DESKTOP_APP_NAME = "Scout Desktop.app";
+/** Scout Desktop, the Scout Mac app. Installs as /Applications/Scout.app. */
+export const SCOUT_DESKTOP_APP_NAME = IDENTITY_SCOUT_DESKTOP_APP_NAME;
 /** Verified Scout Desktop bundle id. Not user-configurable. */
-export const SCOUT_DESKTOP_BUNDLE_ID = "app.openscout.desktop";
-export const DEFAULT_SCOUT_DESKTOP_APP_PATH = `/Applications/${SCOUT_DESKTOP_APP_NAME}`;
+export const SCOUT_DESKTOP_BUNDLE_ID = IDENTITY_SCOUT_DESKTOP_BUNDLE_ID;
+export const DEFAULT_SCOUT_DESKTOP_APP_PATH = IDENTITY_DEFAULT_SCOUT_DESKTOP_APP_PATH;
 const GITHUB_ASSET_DIGEST_ALGORITHM = "sha256";
 const GITHUB_ASSET_DIGEST_HEX_LENGTH = 64;
 const LATEST_DMG_ALIAS = "OpenScout.dmg";
@@ -68,7 +82,16 @@ export type ScoutAppTarget = {
   mountedBundleNames?: readonly string[];
   /** Release asset names, in preference order. */
   dmgAssetNames: (version: string, arch: string) => string[];
-  /** Whether stale ScoutMenu helpers from other copies block the install. */
+  /**
+   * Bundle ids, besides `bundleId`, that a bundle already at the install path
+   * may carry and still be replaced. Anything else there is not ours to touch.
+   */
+  replaceableBundleIds: readonly string[];
+  /**
+   * Whether stale ScoutMenu helpers outside the bundle block the install. Only
+   * the retired Swift app embeds ScoutMenu; Scout Desktop's helpers (ScoutDesk,
+   * ScoutComputer) live inside its bundle and stop with it, by path.
+   */
   reapsMenuHelpers: boolean;
 };
 
@@ -77,12 +100,16 @@ export const SCOUT_DESKTOP_APP: ScoutAppTarget = {
   label: "Scout Desktop",
   bundleName: SCOUT_DESKTOP_APP_NAME,
   bundleId: SCOUT_DESKTOP_BUNDLE_ID,
-  previousBundleNames: [],
-  mountedBundleNames: [OPENSCOUT_APP_NAME, SCOUT_DESKTOP_APP_NAME],
+  // Same bundle id under its earlier filename: two copies would be two
+  // LaunchServices candidates and two sets of login-item helpers.
+  previousBundleNames: [SCOUT_DESKTOP_LEGACY_APP_NAME],
+  mountedBundleNames: [SCOUT_DESKTOP_APP_NAME, SCOUT_DESKTOP_LEGACY_APP_NAME],
   dmgAssetNames: (version, arch) => [
     `Scout-${version}-${arch}.dmg`,
     `Scout-Desktop-${version}-${arch}.dmg`,
   ],
+  // Scout Desktop takes /Applications/Scout.app over from the retired Swift app.
+  replaceableBundleIds: [RETIRED_SCOUT_SWIFT_APP_BUNDLE_ID],
   reapsMenuHelpers: false,
 };
 
@@ -93,6 +120,8 @@ export const SCOUT_LEGACY_APP: ScoutAppTarget = {
   bundleId: OPENSCOUT_APP_BUNDLE_ID,
   previousBundleNames: LEGACY_APP_BUNDLE_NAMES,
   dmgAssetNames: (version) => [`OpenScout-${version}.dmg`, LATEST_DMG_ALIAS],
+  // Never over Scout Desktop.
+  replaceableBundleIds: [],
   reapsMenuHelpers: true,
 };
 
@@ -327,7 +356,7 @@ function normalizeReleaseVersion(tag: string): string {
 }
 
 function formatBytes(bytes: number): string {
-  if (bytes <= 0) return "unknown size";
+  if (!Number.isFinite(bytes) || bytes <= 0) return "unknown size";
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(0)} KB`;
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
@@ -426,10 +455,14 @@ export function verifyDownloadedAsset(
   buffer: Uint8Array,
   asset: Pick<GithubReleaseAsset, "name" | "size" | "digest">,
 ): void {
-  if (typeof asset.size !== "number" || !Number.isFinite(asset.size) || asset.size < 0) {
+  const digest = asset.digest?.trim();
+  const hasSize = typeof asset.size === "number" && Number.isFinite(asset.size) && asset.size >= 0;
+  // An exact size is required unless a sha256 pins the bytes outright (a
+  // release feed entry that carries no size).
+  if (!hasSize && !digest) {
     throw new ScoutCliError(`release asset ${asset.name} is missing an exact byte size`);
   }
-  if (buffer.byteLength !== asset.size) {
+  if (hasSize && buffer.byteLength !== asset.size) {
     throw new ScoutCliError(
       `download size mismatch for ${asset.name}: expected ${asset.size} bytes, got ${buffer.byteLength}`,
     );
@@ -438,7 +471,6 @@ export function verifyDownloadedAsset(
     throw new ScoutCliError("download failed: empty response body");
   }
 
-  const digest = asset.digest?.trim();
   if (!digest) return;
 
   const parsed = parseGithubAssetDigest(digest);
@@ -495,6 +527,31 @@ function readPlistString(
   return value || null;
 }
 
+function readBundleId(deps: ResolvedInstallDependencies, appPath: string): string | null {
+  return readPlistString(deps, infoPlistPath(appPath), "CFBundleIdentifier");
+}
+
+/** Whether a bundle with this id may be replaced or retired by `app`'s install. */
+function isReplaceableBy(app: ScoutAppTarget, bundleId: string | null): boolean {
+  // No readable id is a damaged bundle at our own install path: repair it.
+  return bundleId === null || bundleId === app.bundleId || app.replaceableBundleIds.includes(bundleId);
+}
+
+/**
+ * Refuse to replace a bundle at the install path that is not this app (or a
+ * retired app it supersedes). /Applications/Scout.app has belonged to more
+ * than one product, and it can hold something that is not Scout at all.
+ */
+function assertInstallPathReplaceable(deps: ResolvedInstallDependencies): void {
+  if (!deps.existsSync(deps.appPath)) return;
+  const bundleId = readBundleId(deps, deps.appPath);
+  if (isReplaceableBy(deps.app, bundleId)) return;
+  const owner = bundleId === SCOUT_DESKTOP_BUNDLE_ID ? "Scout Desktop" : `bundle id ${bundleId}`;
+  throw new ScoutCliError(
+    `refusing to replace ${deps.appPath}: it is ${owner}, not ${deps.app.label}. Move it aside and retry.`,
+  );
+}
+
 function getInstalledVersion(deps: ResolvedInstallDependencies): string | null {
   return readPlistString(deps, infoPlistPath(deps.appPath), "CFBundleShortVersionString");
 }
@@ -532,6 +589,71 @@ async function fetchRelease(
       ? `release "${version}" not found on GitHub (${OPENSCOUT_RELEASE_OWNER}/${OPENSCOUT_RELEASE_REPOSITORY})`
       : `could not fetch the latest Scout release from GitHub (${OPENSCOUT_RELEASE_OWNER}/${OPENSCOUT_RELEASE_REPOSITORY})`,
   );
+}
+
+/**
+ * The Scout Desktop release named by the canonical feed
+ * (https://openscout.app/desktop-release.json), not GitHub's `releases/latest`,
+ * which can be a release that carries no Desktop DMG.
+ *
+ * The feed decides the version. The GitHub release for that tag supplies the
+ * exact size and digest of each asset when it is reachable; when it is not,
+ * the feed's own entry is used and must carry a sha256. A feed sha256 that
+ * disagrees with GitHub's digest for the same asset fails the install.
+ */
+export async function fetchDesktopFeedRelease(deps: Pick<ResolvedInstallDependencies, "fetch" | "run">): Promise<GithubRelease> {
+  let body: string;
+  try {
+    const response = await deps.fetch(SCOUT_DESKTOP_RELEASE_FEED_URL, {
+      headers: { Accept: "application/json", "User-Agent": USER_AGENT },
+    });
+    if (!response.ok) {
+      throw new ScoutCliError(`HTTP ${response.status}`);
+    }
+    body = await response.text();
+  } catch (error) {
+    throw new ScoutCliError(
+      `could not read the Scout Desktop release feed ${SCOUT_DESKTOP_RELEASE_FEED_URL} (${
+        error instanceof Error ? error.message : String(error)
+      }). Retry, or pick a release with --version <tag>.`,
+    );
+  }
+  const feed = parseScoutDesktopRelease(body);
+  if (!feed) {
+    throw new ScoutCliError(
+      `the Scout Desktop release feed ${SCOUT_DESKTOP_RELEASE_FEED_URL} names no release Scout can install. Pick a release with --version <tag>.`,
+    );
+  }
+  const tag = `v${normalizeReleaseVersion(feed.version)}`;
+  const feedAsset: GithubReleaseAsset = {
+    name: feed.assetName,
+    browser_download_url: feed.url,
+    size: Number.NaN,
+    digest: feed.sha256 ? `sha256:${feed.sha256}` : null,
+  };
+
+  let published: GithubRelease | null = null;
+  try {
+    published = await fetchRelease(tag, deps as ResolvedInstallDependencies);
+  } catch {
+    published = null;
+  }
+  if (published && published.tag_name?.trim() === tag) {
+    const listed = (published.assets ?? []).find((asset) => asset.name === feed.assetName);
+    if (listed && feed.sha256 && listed.digest?.trim()
+      && parseGithubAssetDigest(listed.digest).hex !== feed.sha256) {
+      throw new ScoutCliError(
+        `the release feed's sha256 for ${feed.assetName} does not match GitHub's digest for release ${tag}`,
+      );
+    }
+    return { ...published, assets: listed ? published.assets : [feedAsset, ...(published.assets ?? [])] };
+  }
+  if (!feed.sha256) {
+    throw new ScoutCliError(
+      `could not read GitHub release ${tag} for the size and digest of ${feed.assetName}, and the release feed carries no sha256. Retry when GitHub is reachable.`,
+    );
+  }
+  return { tag_name: tag, name: `Scout ${feed.version}`, assets: [feedAsset] };
 }
 
 async function downloadDmg(
@@ -904,7 +1026,8 @@ function inspectInstallProcessIds(
   requireSuccess(result, "could not inspect running Scout processes");
   return {
     installed: processIdsForInstalledApp(result.stdout, deps.appPath),
-    // Scout Desktop has no menu helper; ScoutMenu belongs to Scout.app.
+    // Scout Desktop's own helpers run from inside its bundle and are in
+    // `installed`. ScoutMenu outside the bundle matters only to the Swift app.
     staleMenus: deps.app.reapsMenuHelpers ? processIdsForMenuOutsideApp(result.stdout, deps.appPath) : [],
   };
 }
@@ -989,6 +1112,11 @@ function retireLegacyAppBundles(
   for (const name of deps.app.previousBundleNames) {
     const legacyPath = join(dirname(deps.appPath), name);
     if (legacyPath === deps.appPath || !deps.existsSync(legacyPath)) continue;
+    const legacyBundleId = readBundleId(deps, legacyPath);
+    if (legacyBundleId !== deps.app.bundleId && !deps.app.replaceableBundleIds.includes(legacyBundleId ?? "")) {
+      context.stderr(`Kept ${legacyPath}: its bundle id is ${legacyBundleId ?? "(none)"}, not ${deps.app.bundleId}.`);
+      continue;
+    }
     try {
       if (stopAppAtPath(legacyPath, deps)) hadRunning = true;
     } catch (error) {
@@ -1070,14 +1198,26 @@ function checkInstalledApp(
   return { action: "check", status, installed, target, bundlePath: deps.appPath, message };
 }
 
-/** Fetch the release, or read the explicit local candidate. Returns it with its bare version. */
+/**
+ * The release to install: the explicit local candidate, the named release, or
+ * the latest one. Latest Scout Desktop comes from the Desktop release feed;
+ * latest Swift Scout.app from GitHub's latest release.
+ */
 async function loadRelease(
   options: ScoutInstallOptions,
   deps: ResolvedInstallDependencies,
 ): Promise<GithubRelease> {
-  return options.candidate && options.dmg
-    ? loadInstallCandidate(options.candidate, options.dmg)
-    : await fetchRelease(options.version, deps);
+  if (options.candidate && options.dmg) return loadInstallCandidate(options.candidate, options.dmg);
+  if (!options.version && deps.app.name === "desktop") return await fetchDesktopFeedRelease(deps);
+  return await fetchRelease(options.version, deps);
+}
+
+function fetchingMessage(options: ScoutInstallOptions, app: ScoutAppTarget): string {
+  if (options.candidate) return "Verifying explicit local candidate (unpublished)…";
+  if (options.version) return `Fetching release ${options.version}…`;
+  return app.name === "desktop"
+    ? `Reading the Scout Desktop release feed (${SCOUT_DESKTOP_RELEASE_FEED_URL})…`
+    : "Fetching the latest Scout release…";
 }
 
 /** Install one app from a release, verified, staged and rolled back on failure. */
@@ -1093,6 +1233,7 @@ async function installAppFromRelease(
 
   try {
     recoverIncompleteInstall(deps);
+    assertInstallPathReplaceable(deps);
     const hadInstalledApp = deps.existsSync(deps.appPath);
     const installedBefore = getInstalledVersion(deps);
     let repairingInstalledApp = false;
@@ -1254,8 +1395,7 @@ export async function runAppInstallCommand(
     return;
   }
 
-  context.stderr(options.candidate ? "Verifying explicit local candidate (unpublished)…"
-    : options.version ? `Fetching release ${options.version}…` : "Fetching the latest Scout release…");
+  context.stderr(fetchingMessage(options, deps.app));
   const release = await loadRelease(options, deps);
   context.output.writeValue(await installAppFromRelease(context, options, release, deps), renderInstallResult);
 }
@@ -1288,16 +1428,24 @@ export type ScoutInstalledApp = {
 };
 
 /**
- * Apps installed at their install paths. An interrupted install (only its
- * backup left) counts as installed so an update can repair it, and the
- * pre-rename OpenScout.app counts as Scout.app.
+ * Apps installed at their install paths, told apart by bundle id: Scout
+ * Desktop and the retired Swift app have both shipped as /Applications/Scout.app.
+ * An interrupted install (only its backup left) counts as installed so an
+ * update can repair it; the earlier filename of each app (Scout Desktop.app,
+ * OpenScout.app) counts as that app. A bundle with no readable id at the
+ * shared path is taken to be Scout Desktop, the current app.
  */
 export function findInstalledApps(dependencies: ScoutInstallDependencies = {}): ScoutInstalledApp[] {
   const found: ScoutInstalledApp[] = [];
   for (const app of [SCOUT_DESKTOP_APP, SCOUT_LEGACY_APP]) {
     const deps = resolveInstallDependencies({ ...dependencies, app });
     const previous = app.previousBundleNames.map((name) => join(dirname(deps.appPath), name));
-    const present = [deps.appPath, backupPathFor(deps.appPath), ...previous].find((path) => deps.existsSync(path));
+    const isThisApp = (path: string) => {
+      const bundleId = readBundleId(deps, path);
+      return bundleId === app.bundleId || (bundleId === null && app.name === "desktop");
+    };
+    const present = [deps.appPath, backupPathFor(deps.appPath), ...previous]
+      .find((path) => deps.existsSync(path) && isThisApp(path));
     if (!present) continue;
     const bundlePath = present === backupPathFor(deps.appPath) ? deps.appPath : present;
     found.push({
@@ -1360,15 +1508,15 @@ export async function runAppUpdateCommand(
     return result;
   }
 
-  if (!options.check) {
-    context.stderr(options.candidate ? "Verifying explicit local candidate (unpublished)…"
-      : options.version ? `Fetching release ${options.version}…` : "Fetching the latest Scout release…");
-  }
-  const release = await loadRelease(options, base);
-  const target = normalizeReleaseVersion(release.tag_name);
+  // Each app reads its own release source: Scout Desktop the Desktop feed,
+  // the Swift app GitHub's latest release.
   const apps: ScoutInstallResult[] = [];
+  let target: string | null = null;
   for (const entry of installed) {
     const deps = resolveInstallDependencies({ ...dependencies, app: SCOUT_APP_TARGETS[entry.app] });
+    if (!options.check) context.stderr(fetchingMessage(options, deps.app));
+    const release = await loadRelease(options, deps);
+    target ??= normalizeReleaseVersion(release.tag_name);
     apps.push(options.check
       ? checkInstalledApp(release, deps)
       : await installAppFromRelease(context, options, release, deps));

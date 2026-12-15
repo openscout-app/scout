@@ -8,6 +8,7 @@ import { createScoutCommandContext } from "../context.ts";
 import { planZedScoutContextServerRemoval } from "./zed-settings.ts";
 import {
   buildUninstallPlan,
+  defaultUninstallDependencies,
   detectGlobalPackageManager,
   executeUninstallPlan,
   looksLikeScoutMcpEntry,
@@ -315,6 +316,122 @@ describe("scout uninstall", () => {
     expect(byId(results, "integration:mcp:claude")?.status).toBe("skipped");
     expect(calls.filter((call) => call[2] === "remove")).toEqual([]);
     expect(readJson(join(home, ".claude", "settings.json")).statusLine).toEqual({ type: "command", command: "my-statusline" });
+  });
+
+  describe("Mac apps and launch agents", () => {
+    const applications = () => join(home, "Applications");
+    /** A bundle whose Info.plist names its bundle id; plutil in appDeps reads it back. */
+    function bundle(name: string, id: string): string {
+      const path = join(applications(), name);
+      write(join(path, "Contents", "Info.plist"), `id:${id}`);
+      return path;
+    }
+    function appDeps(overrides: Partial<UninstallDependencies> = {}): UninstallDependencies {
+      return deps({
+        uid: 501,
+        appCandidates: ["Scout.app", "Scout Desktop.app", "OpenScout.app", "ScoutMenu.app"].map((name) => join(applications(), name)),
+        run: (command, args) => {
+          calls.push([command, ...args]);
+          if (command === "plutil") {
+            const id = /id:(\S+)/.exec(readFileSync(args.at(-1)!, "utf8"))?.[1] ?? "";
+            return { status: 0, stdout: `${id}\n`, stderr: "" };
+          }
+          if (command === "launchctl" && args[1]?.endsWith("/dev.openscout")) {
+            return { status: 3, stdout: "", stderr: "Boot-out failed: 3: No such process" };
+          }
+          return { status: 0, stdout: "", stderr: "" };
+        },
+        ...overrides,
+      });
+    }
+
+    test("removes Scout Desktop at Scout.app and the retired Swift and ScoutMenu apps", async () => {
+      const desktop = bundle("Scout.app", "app.openscout.desktop");
+      const swift = bundle("OpenScout.app", "app.openscout.scout");
+      const menu = bundle("ScoutMenu.app", "app.openscout.scout.menu");
+      const d = appDeps();
+      const plan = buildUninstallPlan(d, { deleteData: false });
+      expect(plan.steps.find((step) => step.id === `app:${desktop}`)).toMatchObject({
+        state: "present", title: "Scout Mac app (Scout Desktop)",
+      });
+      expect(plan.steps.find((step) => step.id === `app:${swift}`)?.title).toBe("Retired Scout Mac app (Swift Scout.app)");
+      expect(plan.steps.find((step) => step.id === `app:${menu}`)?.title).toBe("Retired Scout menu bar app (ScoutMenu.app)");
+      const results = await executeUninstallPlan(plan, d);
+      for (const path of [desktop, swift, menu]) {
+        expect(byId(results, `app:${path}`)?.status).toBe("removed");
+        expect(existsSync(path)).toBe(false);
+      }
+    });
+
+    test("removes Scout Desktop under its earlier Scout Desktop.app filename", async () => {
+      const desktop = bundle("Scout Desktop.app", "app.openscout.desktop");
+      const d = appDeps();
+      const results = await executeUninstallPlan(buildUninstallPlan(d, { deleteData: false }), d);
+      expect(byId(results, `app:${desktop}`)?.status).toBe("removed");
+      expect(existsSync(desktop)).toBe(false);
+    });
+
+    test("skips a foreign bundle at /Applications/Scout.app", async () => {
+      const foreign = bundle("Scout.app", "com.example.scout");
+      const retired = bundle("OpenScout.app", "app.openscout.scout");
+      const d = appDeps();
+      const results = await executeUninstallPlan(buildUninstallPlan(d, { deleteData: false }), d);
+      expect(byId(results, `app:${foreign}`)).toMatchObject({
+        status: "skipped",
+        detail: "Bundle id is com.example.scout, not a Scout app; left alone.",
+      });
+      expect(byId(results, `app-quit:${foreign}`)).toBeUndefined();
+      expect(existsSync(foreign)).toBe(true);
+      expect(existsSync(retired)).toBe(false);
+    });
+
+    test("does not remove a ScoutDesk helper bundle on its own", async () => {
+      const helper = bundle("ScoutMenu.app", "app.openscout.desk");
+      const d = appDeps();
+      const results = await executeUninstallPlan(buildUninstallPlan(d, { deleteData: false }), d);
+      expect(byId(results, `app:${helper}`)?.status).toBe("skipped");
+      expect(existsSync(helper)).toBe(true);
+    });
+
+    test("unloads Scout Computer's launch agent and retired dev.openscout ones before quitting the app", async () => {
+      bundle("Scout.app", "app.openscout.desktop");
+      const agents = join(home, "Library", "LaunchAgents");
+      write(join(agents, "app.openscout.scout.computer.plist"));
+      write(join(agents, "dev.openscout.plist"));
+      write(join(agents, "dev.openscout.broker-fallback.plist.disabled-20260627"));
+      write(join(agents, "com.example.other.plist"));
+      const d = appDeps();
+      const plan = buildUninstallPlan(d, { deleteData: false });
+      const order = plan.steps.map((step) => step.id);
+      expect(order.indexOf("launch-agent:app.openscout.scout.computer"))
+        .toBeLessThan(order.indexOf(`app-quit:${join(applications(), "Scout.app")}`));
+      const results = await executeUninstallPlan(plan, d);
+      expect(byId(results, "launch-agent:app.openscout.scout.computer")).toMatchObject({ status: "removed", detail: "Unloaded and removed." });
+      expect(byId(results, "launch-agent:dev.openscout")).toMatchObject({ status: "removed", detail: "Was not loaded; removed." });
+      expect(calls).toContainEqual(["launchctl", "bootout", "gui/501/app.openscout.scout.computer"]);
+      expect(existsSync(join(agents, "app.openscout.scout.computer.plist"))).toBe(false);
+      expect(existsSync(join(agents, "dev.openscout.plist"))).toBe(false);
+      // Disabled copies and other software's agents are not Scout's to touch.
+      expect(existsSync(join(agents, "dev.openscout.broker-fallback.plist.disabled-20260627"))).toBe(true);
+      expect(existsSync(join(agents, "com.example.other.plist"))).toBe(true);
+      expect(results.some((row) => row.id === "launch-agent:com.example.other")).toBe(false);
+    });
+
+    test("a dev instance leaves the apps and launch agents alone", () => {
+      bundle("Scout.app", "app.openscout.desktop");
+      write(join(home, "Library", "LaunchAgents", "app.openscout.scout.computer.plist"));
+      const d = appDeps({ env: { HOME: home, OPENSCOUT_INSTANCE: "dev", OPENSCOUT_SUPPORT_DIRECTORY: support } });
+      const plan = buildUninstallPlan(d, { deleteData: false });
+      expect(plan.steps.some((step) => step.category === "app" || step.id.startsWith("launch-agent:"))).toBe(false);
+    });
+
+    test("default candidates cover Scout.app, Scout Desktop.app, OpenScout.app and ScoutMenu.app", () => {
+      const candidates = defaultUninstallDependencies({ HOME: "/Users/you" }).appCandidates;
+      for (const name of ["Scout.app", "Scout Desktop.app", "OpenScout.app", "ScoutMenu.app"]) {
+        expect(candidates).toContain(join("/Applications", name));
+        expect(candidates).toContain(join("/Users/you", "Applications", name));
+      }
+    });
   });
 
   test("an older capture-script statusline is restored from its ledger entry", async () => {
