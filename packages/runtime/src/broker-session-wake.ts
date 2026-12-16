@@ -161,6 +161,19 @@ export async function wakeLocalHarnessSession(
 
   const scoutSessionId = flatDispatchSessionId(session.harness, session.nativeSessionId);
   const endpoints = Object.values(deps.snapshotEndpoints()).filter((endpoint) => endpoint.nodeId === deps.nodeId);
+  // An agent thread always forks, live source or not, and keeps one fork per key.
+  const forkKey = input.forkKey?.trim();
+  if (forkKey) {
+    if (session.harness !== "claude") {
+      return {
+        ok: false,
+        reason: "session_fork_unsupported",
+        detail: `${session.harness} session ${session.nativeSessionId} cannot be forked from Scout yet; agent threads need Claude`,
+        remediation: "set threading to off for this agent or conversation",
+      };
+    }
+    return forkLiveClaudeSession(deps, { sourceSessionId: session.nativeSessionId, cwd, endpoints, forkKey });
+  }
   // A tmux endpoint's cached alias is not proof of which Claude process owns
   // its pane. Correlate first so an exact continuation cannot create a second
   // worker merely because the original endpoint lacks its provider id.
@@ -304,13 +317,16 @@ function isTerminalEndpointState(state: AgentEndpoint["state"] | undefined): boo
  */
 async function forkLiveClaudeSession(
   deps: LocalSessionWakeDeps,
-  input: { sourceSessionId: string; cwd: string; endpoints: AgentEndpoint[] },
+  input: { sourceSessionId: string; cwd: string; endpoints: AgentEndpoint[]; forkKey?: string },
 ): Promise<LocalSessionWakeResult> {
+  // Without a key there is one fork per live source; with a key, one per key.
+  // Keyed (thread) forks are never reused for an unkeyed ask, nor the reverse.
   const priorForks = input.endpoints
     .filter((endpoint) =>
       endpoint.harness === "claude"
       && endpoint.metadata?.flatDispatch === true
       && endpoint.metadata?.forkedFromSessionId === input.sourceSessionId
+      && (input.forkKey ? endpoint.metadata?.forkKey === input.forkKey : endpoint.metadata?.forkKey === undefined)
       && typeof endpoint.metadata?.nativeSessionId === "string")
     .sort((left, right) => Number(right.metadata?.startedAt ?? 0) - Number(left.metadata?.startedAt ?? 0));
   const prior = priorForks[0];
@@ -345,12 +361,16 @@ async function forkLiveClaudeSession(
     const built = buildCardlessSessionEndpoint(cardlessInput);
     const endpoint: AgentEndpoint = {
       ...built,
-      metadata: { ...built.metadata, forkedFromSessionId: input.sourceSessionId },
+      metadata: {
+        ...built.metadata,
+        forkedFromSessionId: input.sourceSessionId,
+        ...(input.forkKey ? { forkKey: input.forkKey } : {}),
+      },
     };
     await deps.registry.upsertActor(actor);
     await deps.registry.upsertEndpoint(endpoint);
     deps.log?.(
-      `[openscout-runtime] flat-dispatch fork claude:${input.sourceSessionId} -> ${forkSessionId} (source is live) cwd=${input.cwd}`,
+      `[openscout-runtime] flat-dispatch fork claude:${input.sourceSessionId} -> ${forkSessionId} (${input.forkKey ? `thread ${input.forkKey}` : "source is live"}) cwd=${input.cwd}`,
     );
     return { ok: true, endpoint, actor, forkedSession };
   } catch (error) {
