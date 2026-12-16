@@ -2240,4 +2240,42 @@ describe("agent threads", () => {
     // The receipt says where the message landed: the thread, under the DM.
     expect(result).toMatchObject({ receipt: { conversationId: "chn-thread1", parentConversationId: dm.id } });
   });
+
+  test("a new thread whose fork fails goes to the main session and says so in the DM", async () => {
+    const dm = testConversation({ metadata: { threading: "fork" } });
+    const conversations: Record<string, ConversationDefinition> = { [dm.id]: dm };
+    const resolved: ScoutDeliverRequest[] = [];
+    const harness = createHarness({
+      conversationForRequest: (request) => conversations[request.channel ?? ""] ?? dm,
+      resolveDeliveryTarget: async (request) => {
+        resolved.push(request as ScoutDeliverRequest);
+        return request.target?.kind === "session_id"
+          ? { kind: "unknown", label: "parent-native", detail: "fork failed", sessionWakeReason: "session_fork_unavailable" }
+          : { kind: "resolved", agent: testAgent() };
+      },
+      agentThreads: {
+        operatorActorId: "operator",
+        mayOpenThreads: (requesterId: string) => requesterId === "operator",
+        nodeId: "node-1",
+        conversations: () => conversations,
+        endpoints: () => ({ e: testEndpoint({ id: "e", harness: "claude", metadata: { nativeSessionId: "parent-native" } }) }),
+        agent: () => ({ metadata: {} }),
+        readAgentThreading: async () => undefined,
+        findDirectConversation: () => dm,
+        ensureDirectConversation: async () => dm,
+        upsertConversation: async (conversation) => { conversations[conversation.id] = conversation; },
+        mintConversationId: () => "chn-thread1",
+        now: () => 10_000,
+      },
+    });
+    const result = await harness.service.accept({
+      id: "deliver-fallback", requesterId: "operator", targetAgentId: "agent-1", intent: "consult", body: "Rebase the open PRs",
+    } as ScoutDeliverRequest);
+    expect(result).toMatchObject({ kind: "delivery", conversation: { id: dm.id } });
+    expect(resolved.map((request) => request.target?.kind ?? "agent")).toEqual(["session_id", "agent"]);
+    expect(conversations["chn-thread1"]).toBeUndefined();
+    const note = harness.postedMessages.find((message) => message.id.startsWith("msg-agent-thread-skipped-"));
+    expect(note).toMatchObject({ conversationId: dm.id, class: "status", audience: { delivery: "none" } });
+    expect(note?.body).toContain("sent to its main session");
+  });
 });

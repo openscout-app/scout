@@ -542,7 +542,8 @@ export class BrokerDeliveryRouter {
         return {
           kind: "unknown",
           label: exactSession.label,
-          detail: `session ${exactSession.nativeSessionId} could not be forked for thread ${exactSession.forkKey} on this node`,
+          detail: `session ${exactSession.nativeSessionId} could not be forked for thread ${exactSession.forkKey} on this node. `
+            + "Send the message to the DM to open a new thread, or target the agent's session to use its main session.",
           sessionWakeReason: "session_fork_unavailable",
         };
       }

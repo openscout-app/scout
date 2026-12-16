@@ -14,6 +14,7 @@ import {
   type CardlessSessionRegistry,
 } from "./broker-cardless-session.js";
 import { compareLocalEndpointPreference, endpointCandidateState } from "./broker-endpoint-selection.js";
+import { isCardlessSessionSpawnTransport } from "./harness-adapter/runtime-descriptors.js";
 import { findLiveClaudeSession } from "./claude-session-records.js";
 import { sessionObservationMetadata, type LocalEndpointSessionObservation } from "./session-observation.js";
 import { locateHarnessSession } from "./session-locator.js";
@@ -341,6 +342,31 @@ function isTerminalEndpointState(state: AgentEndpoint["state"] | undefined): boo
   return state === "offline" || state === "failed" || state === "stopped";
 }
 
+const SESSION_ALIAS_KEYS = ["nativeSessionId", "externalSessionId", "threadId"] as const;
+
+/**
+ * How an agent thread's fork launches: the way its parent session runs, when
+ * the parent's endpoint says, so a thread needs nothing the parent did not
+ * (a stream-json agent's thread forks never stop at a folder-trust prompt).
+ * With no parent endpoint, the default applies, with the fork's folder so an
+ * untrusted folder falls back to a transport that needs no trust prompt.
+ */
+function threadForkSpawnOptions(input: { sourceSessionId: string; cwd: string; endpoints: AgentEndpoint[] }): {
+  claudeTransport?: string;
+  cwd: string;
+} {
+  const parent = input.endpoints
+    .filter((endpoint) =>
+      endpoint.harness === "claude"
+      && endpoint.metadata?.forkedFromSessionId === undefined
+      && SESSION_ALIAS_KEYS.some((key) => endpoint.metadata?.[key] === input.sourceSessionId))
+    .sort((left, right) => Number(right.metadata?.lastActiveAt ?? 0) - Number(left.metadata?.lastActiveAt ?? 0))[0];
+  const transport = parent?.transport;
+  return transport && isCardlessSessionSpawnTransport(transport)
+    ? { claudeTransport: transport, cwd: input.cwd }
+    : { cwd: input.cwd };
+}
+
 /**
  * Continue a Claude session that is live in the operator's terminal as a
  * Scout-owned fork: `claude --resume <source> --fork-session --session-id <fork>`
@@ -377,7 +403,7 @@ async function forkLiveClaudeSession(
 
   let spawn: ReturnType<typeof resolveCardlessSessionSpawnTarget>;
   try {
-    spawn = resolveCardlessSessionSpawnTarget("claude");
+    spawn = resolveCardlessSessionSpawnTarget("claude", input.forkKey ? threadForkSpawnOptions(input) : {});
   } catch (error) {
     return { ok: false, reason: "session_not_resumable", detail: error instanceof Error ? error.message : String(error) };
   }

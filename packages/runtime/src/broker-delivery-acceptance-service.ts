@@ -5,6 +5,9 @@ import { existsSync, realpathSync, statSync } from "node:fs";
 import { basename } from "node:path";
 import { skillBrief } from "./skills.js";
 import { manualReviewDeliveryGuard } from "./manual-review-dispatch.js";
+
+/** Set on a delivery rerun after its agent thread's fork failed: plan no thread, and say why. */
+const skipAgentThreadPlanning = Symbol("skipAgentThreadPlanning");
 import { workRetryFreshCardlessCompletion } from "./broker-work-retry.js";
 import { sessionSenderMetadata } from "./broker-session-sender-profile.js";
 import { isOperatorDeliveryTarget } from "./broker-conversation-helpers.js";
@@ -527,10 +530,19 @@ export class BrokerDeliveryAcceptanceService {
     // An agent thread is planned here and written only once routing has
     // accepted its fork (see `commitAgentThread` below).
     let pendingAgentThread: PendingAgentThread | undefined;
-    if (this.options.agentThreads) {
+    let unthreadedPayload: ScoutDeliverRequest | undefined;
+    let agentThreadSkipped: string | undefined;
+    const skipThreading = (payload as ScoutDeliverRequest & { [skipAgentThreadPlanning]?: string })[skipAgentThreadPlanning];
+    if (skipThreading) {
+      agentThreadSkipped = skipThreading;
+    } else if (this.options.agentThreads) {
       const plan = await planAgentThreadDelivery(payload, requesterId, this.options.agentThreads);
+      if (plan.kind === "opening") unthreadedPayload = payload;
       if (plan.kind !== "unchanged") payload = plan.payload;
-      if (plan.kind === "not_forked") this.options.warn?.(`[openscout-runtime] agent thread not opened: ${plan.reason}`);
+      if (plan.kind === "not_forked") {
+        this.options.warn?.(`[openscout-runtime] agent thread not opened: ${plan.reason}`);
+        agentThreadSkipped = plan.reason;
+      }
       if (plan.kind === "opening") pendingAgentThread = plan.pending;
     }
     const initialSnapshot = this.options.runtimeSnapshot();
@@ -1272,6 +1284,21 @@ export class BrokerDeliveryAcceptanceService {
     }
     throwIfAborted(options.signal);
 
+    if (pendingAgentThread && unthreadedPayload && resolved.kind !== "resolved" && resolved.kind !== "resolved_session") {
+      // A new thread whose fork could not be made goes to the agent's main
+      // session, as if threading were off, and says so in the DM. Nothing of
+      // the thread has been written yet.
+      const detail = "detail" in resolved && typeof resolved.detail === "string" ? resolved.detail : resolved.kind;
+      const reason = `could not fork ${pendingAgentThread.agentId}'s session for a new thread (${detail}); sent to its main session instead`;
+      this.options.warn?.(`[openscout-runtime] agent thread not opened: ${reason}`);
+      const fallback: ScoutDeliverRequest = {
+        ...unthreadedPayload,
+        messageMetadata: { ...unthreadedPayload.messageMetadata, agentThreadSkipped: reason },
+      };
+      Object.defineProperty(fallback, skipAgentThreadPlanning, { value: reason });
+      return this.acceptCommand(fallback, options);
+    }
+
     if (resolved.kind !== "resolved" && resolved.kind !== "resolved_session") {
       const { record } = await this.options.recordScoutDispatch(
         buildDispatchEnvelope(
@@ -1498,7 +1525,9 @@ export class BrokerDeliveryAcceptanceService {
         replyToSessionId,
         collaborationRecordId,
       });
-    } };
+    }
+    if (agentThreadSkipped) await this.postAgentThreadSkippedNote(agentThreadSkipped, conversation, message, target.actorId);
+    };
 
     const shouldDispatchTargetTurn =
       payload.intent === "consult"
@@ -1672,6 +1701,37 @@ export class BrokerDeliveryAcceptanceService {
     });
     void postAttentionPointer();
     return acceptedDeliveryResponse(message, acceptance, flight);
+  }
+
+  /**
+   * The quiet line a DM gets when threading is on but a message went to the
+   * agent's main session, so the operator sees why no thread opened. It wakes
+   * no one; a failure to post it does not fail the delivery.
+   */
+  private async postAgentThreadSkippedNote(
+    reason: string,
+    conversation: ConversationDefinition,
+    message: MessageRecord,
+    agentId: string,
+  ): Promise<void> {
+    try {
+      await this.options.postConversationMessage({
+        id: `msg-agent-thread-skipped-${message.id}`,
+        conversationId: conversation.id,
+        actorId: agentId,
+        originNodeId: this.options.nodeId,
+        class: "status",
+        body: `No thread opened: ${reason}.`,
+        replyToMessageId: message.id,
+        audience: { notify: [], delivery: "none" },
+        visibility: "private",
+        policy: "durable",
+        createdAt: Date.now(),
+        metadata: { agentThreadSkipped: { reason, messageId: message.id } },
+      });
+    } catch (error) {
+      this.options.warn?.(`[openscout-runtime] could not post the agent thread note for ${message.id}:`, error);
+    }
   }
 
   private async postMessage(message: MessageRecord, payload: ScoutDeliverRequest): Promise<unknown> {

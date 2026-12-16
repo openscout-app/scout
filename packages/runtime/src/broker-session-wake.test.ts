@@ -824,6 +824,23 @@ describe("wakeLocalHarnessSession keyed (thread) forks", () => {
     expect(upsertedEndpoints[0]?.metadata).toMatchObject({ forkedFromSessionId: NATIVE_SESSION_ID, forkKey: "thread-a", nativeSessionId: forkId });
   });
 
+  test("a thread's fork launches the way its parent runs", async () => {
+    const parent = endpoint({
+      id: "endpoint-parent",
+      agentId: "agent-wren",
+      transport: "claude_stream_json",
+      sessionId: "agent-wren-session",
+      metadata: { nativeSessionId: NATIVE_SESSION_ID },
+    });
+    for (const transport of ["claude_stream_json", "tmux"] as const) {
+      const withTransport = { ...parent, transport };
+      const { deps, upsertedEndpoints } = createLocalDeps({ endpoints: { [parent.id]: withTransport } });
+      const result = await wakeLocalHarnessSession(deps, { nativeSessionId: NATIVE_SESSION_ID, harness: "claude", forkKey: "thread-a" });
+      expect(result.ok).toBe(true);
+      expect(upsertedEndpoints[0]?.transport).toBe(transport);
+    }
+  });
+
   test("a thread's fork id depends only on the parent and the key", () => {
     const id = threadForkSessionId(NATIVE_SESSION_ID, "thread-a");
     expect(id).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
