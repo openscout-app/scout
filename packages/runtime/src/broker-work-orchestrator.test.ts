@@ -2451,3 +2451,272 @@ describe("BrokerWorkOrchestrator & /v1/work/* routes", () => {
     expect(started.workers[2]?.flightId).toBeTruthy();
   });
 });
+
+describe("Swarm run commands: pause, resume, add, remove, hand off", () => {
+  function harness(extra: Partial<ConstructorParameters<typeof BrokerWorkOrchestrator>[0]> = {}) {
+    const db = createTestDb();
+    const runs = new WorkRunStore(db);
+    const deliveries: ScoutDeliverRequest[] = [];
+    const cancelledFlights: string[] = [];
+    const invocations = new Map<string, InvocationRequest>();
+    let seq = 0;
+    const orchestrator = new BrokerWorkOrchestrator({
+      nodeId: "node-local",
+      operatorActorId: "operator",
+      runs,
+      defaultProjectPath: () => "/tmp/project",
+      followUrlBase: () => "http://127.0.0.1:43120",
+      acceptDelivery: async (req) => {
+        seq += 1;
+        deliveries.push(req);
+        const invocation: InvocationRequest = {
+          id: `inv-${seq}`,
+          requesterId: "operator",
+          requesterNodeId: "node-local",
+          targetAgentId: `agent-${seq}`,
+          action: "consult",
+          task: req.body,
+          metadata: req.invocationMetadata,
+          createdAt: 1000 + seq,
+        };
+        invocations.set(invocation.id, invocation);
+        return {
+          accepted: true,
+          invocation,
+          flight: {
+            id: `flt-${seq}`,
+            invocationId: invocation.id,
+            requesterId: "operator",
+            targetAgentId: invocation.targetAgentId,
+            state: "running",
+            startedAt: 1000 + seq,
+          },
+        } as ScoutDeliverResponse;
+      },
+      cancelFlight: async (flightId) => {
+        cancelledFlights.push(flightId);
+        return true;
+      },
+      ...extra,
+    });
+    const router = createTestRouter(orchestrator);
+    const finish = (n: number, state: "completed" | "failed" = "completed") =>
+      orchestrator.onTerminalFlight(
+        {
+          id: `flt-${n}`,
+          invocationId: `inv-${n}`,
+          requesterId: "operator",
+          targetAgentId: `agent-${n}`,
+          state,
+          summary: `Result ${n}`,
+          completedAt: 5000 + n,
+        },
+        invocations.get(`inv-${n}`),
+      );
+    return { orchestrator, router, deliveries, cancelledFlights, finish };
+  }
+
+  type Pause = { run: WorkRunSummary; unchanged: boolean };
+  type Change = { run: WorkRunSummary; index: number; cancelledFlightIds: string[]; replayed: boolean };
+
+  test("command routes are local-only", () => {
+    expect(meshRouteTierFor("POST", "/v1/work/run-1/pause")).toBe("local");
+    expect(meshRouteTierFor("POST", "/v1/work/run-1/resume")).toBe("local");
+    expect(meshRouteTierFor("POST", "/v1/work/run-1/workers")).toBe("local");
+    expect(meshRouteTierFor("POST", "/v1/work/run-1/workers/0/cancel")).toBe("local");
+    expect(meshRouteTierFor("POST", "/v1/work/run-1/workers/0/reassign")).toBe("local");
+  });
+
+  test("pause holds synthesis; finished turns are recorded; resume starts it", async () => {
+    const { router, deliveries, finish } = harness();
+    const started = await callRouter<WorkStartResponse>(router, "POST", "/v1/work/start", {
+      brief: "Review the parser", mode: "panel", workers: ["codex", "claude"], synthesize: "opus",
+    });
+    const paused = await callRouter<Pause>(router, "POST", `/v1/work/${started.body.runId}/pause`, { reason: "Hold" });
+    expect(paused.status).toBe(200);
+    expect(paused.body.run.state).toBe("paused");
+    expect(paused.body.run.pausedReason).toBe("Hold");
+
+    const again = await callRouter<Pause>(router, "POST", `/v1/work/${started.body.runId}/pause`, {});
+    expect(again.body.unchanged).toBe(true);
+
+    await finish(1);
+    await finish(2);
+    expect(deliveries.length).toBe(2);
+    const held = await callRouter<WorkRunSummary>(router, "GET", `/v1/work/runs/${started.body.runId}`);
+    expect(held.body.state).toBe("paused");
+    expect(held.body.workers.map((w) => w.state)).toEqual(["completed", "completed"]);
+
+    const resumed = await callRouter<Pause>(router, "POST", `/v1/work/${started.body.runId}/resume`, {});
+    expect(resumed.status).toBe(200);
+    expect(resumed.body.unchanged).toBe(false);
+    expect(resumed.body.run.state).toBe("active");
+    expect(resumed.body.run.pausedReason).toBeUndefined();
+    expect(deliveries.length).toBe(3);
+    expect(deliveries[2]?.invocationMetadata?.workPlanStageRole).toBe("synthesizer");
+  });
+
+  test("a member added to a panel is dispatched and synthesis waits for it", async () => {
+    const { router, deliveries, finish } = harness();
+    const started = await callRouter<WorkStartResponse>(router, "POST", "/v1/work/start", {
+      brief: "Review the parser", mode: "panel", workers: ["codex", "claude"], synthesize: "opus",
+    });
+    const added = await callRouter<Change>(router, "POST", `/v1/work/${started.body.runId}/workers`, {
+      worker: "codex", requestId: "add-1",
+    });
+    expect(added.status).toBe(200);
+    expect(added.body.index).toBe(2);
+    expect(added.body.run.workers).toHaveLength(3);
+    expect(added.body.run.workers[2]?.addedAt).toBeGreaterThan(0);
+    expect(added.body.run.synthesizer?.index).toBe(3);
+    expect(deliveries.length).toBe(3);
+
+    const replay = await callRouter<Change>(router, "POST", `/v1/work/${started.body.runId}/workers`, {
+      worker: "codex", requestId: "add-1",
+    });
+    expect(replay.body.replayed).toBe(true);
+    expect(replay.body.run.workers).toHaveLength(3);
+
+    await finish(1);
+    await finish(2);
+    expect(deliveries.length).toBe(3);
+    await finish(3);
+    expect(deliveries.length).toBe(4);
+    expect(deliveries[3]?.invocationMetadata?.workPlanStageRole).toBe("synthesizer");
+  });
+
+  test("a relay refuses new members and removals", async () => {
+    const { router } = harness();
+    const started = await callRouter<WorkStartResponse>(router, "POST", "/v1/work/start", {
+      brief: "Draft then edit", mode: "relay", workers: ["codex", "claude"],
+    });
+    const added = await callRouter<{ code: string }>(router, "POST", `/v1/work/${started.body.runId}/workers`, { worker: "codex" });
+    expect(added.status).toBe(409);
+    expect(added.body.code).toBe("work_mode_fixed_members");
+    const removed = await callRouter<{ code: string }>(router, "POST", `/v1/work/${started.body.runId}/workers/0/cancel`, {});
+    expect(removed.status).toBe(409);
+  });
+
+  test("removing a member stops its turn and lets the panel finish without it", async () => {
+    const { router, deliveries, cancelledFlights, finish } = harness();
+    const started = await callRouter<WorkStartResponse>(router, "POST", "/v1/work/start", {
+      brief: "Review the parser", mode: "panel", workers: ["codex", "claude"], synthesize: "opus",
+    });
+    const removed = await callRouter<Change>(router, "POST", `/v1/work/${started.body.runId}/workers/1/cancel`, {
+      reason: "Not needed",
+    });
+    expect(removed.status).toBe(200);
+    expect(removed.body.cancelledFlightIds).toEqual(["flt-2"]);
+    expect(cancelledFlights).toEqual(["flt-2"]);
+    expect(removed.body.run.workers[1]?.state).toBe("cancelled");
+
+    // The removed member's late callback does not count as its answer.
+    await finish(2);
+    const after = await callRouter<WorkRunSummary>(router, "GET", `/v1/work/runs/${started.body.runId}`);
+    expect(after.body.workers[1]?.state).toBe("cancelled");
+
+    const twice = await callRouter<{ code: string }>(router, "POST", `/v1/work/${started.body.runId}/workers/1/cancel`, {});
+    expect(twice.status).toBe(409);
+    expect(twice.body.code).toBe("work_member_terminal");
+
+    await finish(1);
+    expect(deliveries.length).toBe(3);
+    expect(deliveries[2]?.invocationMetadata?.workPlanStageRole).toBe("synthesizer");
+  });
+
+  test("a hand-off stops the old turn and carries its summary and link to the new target", async () => {
+    const { router, deliveries, cancelledFlights, finish } = harness();
+    const started = await callRouter<WorkStartResponse>(router, "POST", "/v1/work/start", {
+      brief: "Draft then edit", mode: "relay", workers: ["codex", "claude"],
+    });
+    expect(deliveries.length).toBe(1);
+    const handed = await callRouter<Change>(router, "POST", `/v1/work/${started.body.runId}/workers/0/reassign`, {
+      worker: "claude", note: "Codex is stuck",
+    });
+    expect(handed.status).toBe(200);
+    expect(cancelledFlights).toEqual(["flt-1"]);
+    expect(deliveries.length).toBe(2);
+    expect(deliveries[1]?.requestId).not.toBe(deliveries[0]?.requestId);
+    expect(deliveries[1]?.body).toContain("Handed off from");
+    expect(deliveries[1]?.body).toContain("Operator note: Codex is stuck");
+    const member = handed.body.run.workers[0]!;
+    expect(member.attempt).toBe(1);
+    expect(member.reassignedFrom?.flightId).toBe("flt-1");
+    expect(member.flightId).toBe("flt-2");
+
+    // The old flight's late answer must not advance the relay.
+    await finish(1);
+    expect(deliveries.length).toBe(2);
+    // The new target's answer advances to the next stage.
+    await finish(2);
+    expect(deliveries.length).toBe(3);
+    expect(deliveries[2]?.invocationMetadata?.workPlanWorkerIndex).toBe(1);
+  });
+
+  test("a member added while paused waits for resume", async () => {
+    const { router, deliveries } = harness();
+    const started = await callRouter<WorkStartResponse>(router, "POST", "/v1/work/start", {
+      brief: "Review the parser", mode: "panel", workers: ["codex"],
+    });
+    await callRouter(router, "POST", `/v1/work/${started.body.runId}/pause`, {});
+    const added = await callRouter<Change>(router, "POST", `/v1/work/${started.body.runId}/workers`, { worker: "claude" });
+    expect(added.status).toBe(200);
+    expect(added.body.run.workers[1]?.state).toBe("planned");
+    expect(deliveries.length).toBe(1);
+    const resumed = await callRouter<Pause>(router, "POST", `/v1/work/${started.body.runId}/resume`, {});
+    expect(deliveries.length).toBe(2);
+    expect(resumed.body.run.workers[1]?.flightId).toBe("flt-2");
+  });
+
+  test("a pool takes a new item and runs it when a slot is free", async () => {
+    const { router, deliveries, finish } = harness();
+    const started = await callRouter<WorkStartResponse>(router, "POST", "/v1/work/start", {
+      brief: "Fix each file", mode: "pool", workers: ["codex"], items: ["a.ts", "b.ts"], concurrency: 1,
+    });
+    expect(started.status).toBe(200);
+    expect(deliveries.length).toBe(1);
+    const needsItem = await callRouter<{ code: string }>(router, "POST", `/v1/work/${started.body.runId}/workers`, {});
+    expect(needsItem.status).toBe(400);
+    const added = await callRouter<Change>(router, "POST", `/v1/work/${started.body.runId}/workers`, { item: "c.ts" });
+    expect(added.status).toBe(200);
+    expect(added.body.run.workers[2]?.item).toBe("c.ts");
+    expect(added.body.run.workers[2]?.stageRole).toBe("item");
+    expect(deliveries.length).toBe(1);
+    await finish(1);
+    await finish(2);
+    expect(deliveries.length).toBe(3);
+    expect(deliveries[2]?.body).toContain("c.ts");
+  });
+
+  test("a member added to a bake-off gets its own worktree", async () => {
+    const prepared: number[] = [];
+    const { router, deliveries } = harness({
+      prepareWorkerWorktree: async (input) => {
+        prepared.push(input.workerIndex);
+        return { worktreePath: `/tmp/wt-${input.workerIndex}`, branchName: `bakeoff/${input.workerIndex}` };
+      },
+    });
+    const started = await callRouter<WorkStartResponse>(router, "POST", "/v1/work/start", {
+      brief: "Try two fixes", mode: "bakeoff", workers: ["codex", "claude"], worktrees: true, baseSha: "abc123",
+    });
+    expect(started.status).toBe(200);
+    const added = await callRouter<Change>(router, "POST", `/v1/work/${started.body.runId}/workers`, { worker: "codex" });
+    expect(added.status).toBe(200);
+    expect(prepared).toContain(2);
+    expect(added.body.run.workers[2]?.worktreePath).toBe("/tmp/wt-2");
+    expect(deliveries.length).toBe(3);
+  });
+
+  test("commands on a finished run are refused", async () => {
+    const { router } = harness();
+    const started = await callRouter<WorkStartResponse>(router, "POST", "/v1/work/start", {
+      brief: "Review the parser", mode: "panel", workers: ["codex"],
+    });
+    await callRouter(router, "POST", `/v1/work/${started.body.runId}/cancel`, {});
+    const paused = await callRouter<{ code: string }>(router, "POST", `/v1/work/${started.body.runId}/pause`, {});
+    expect(paused.status).toBe(409);
+    expect(paused.body.code).toBe("work_run_terminal");
+    const missing = await callRouter<{ code: string }>(router, "POST", "/v1/work/nope/pause", {});
+    expect(missing.status).toBe(404);
+  });
+});
