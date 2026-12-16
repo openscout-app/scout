@@ -84,6 +84,14 @@ export type ComputerRuntimeCapabilitiesResult =
 
 const DEFAULT_NO_HOST_DETAIL = "The Scout runtime did not report a reachable Scout Computer on this host.";
 
+/**
+ * The runtime gave no HTTP answer at all. Whether Scout Computer is running is
+ * unknown, so this must never read as `host_agent_unavailable`.
+ */
+export const RUNTIME_UNAVAILABLE_CODE = "runtime_unavailable";
+export const RUNTIME_UNAVAILABLE_DETAIL = "The Scout runtime on this host did not answer, so whether Scout Computer is running is unknown.";
+export const RUNTIME_UNAVAILABLE_NEXT = "Check that the Scout runtime is running, then retry; do not relaunch Scout Computer.";
+
 function parseAgentBuild(raw: unknown): ComputerRuntimeAgentBuild | undefined {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
   const obj = raw as Record<string, unknown>;
@@ -100,7 +108,14 @@ export async function readComputerRuntimeCapabilitiesDetailed(
 ): Promise<ComputerRuntimeCapabilitiesResult> {
   const answer = await request("GET", "/capabilities").catch(() => null);
   if (!answer) {
-    return { ok: false, code: "host_agent_unavailable", detail: DEFAULT_NO_HOST_DETAIL, runtimeReached: false, retryable: true };
+    return {
+      ok: false,
+      code: RUNTIME_UNAVAILABLE_CODE,
+      detail: RUNTIME_UNAVAILABLE_DETAIL,
+      runtimeReached: false,
+      retryable: true,
+      next: RUNTIME_UNAVAILABLE_NEXT,
+    };
   }
   const body = answer.body && typeof answer.body === "object" && !Array.isArray(answer.body)
     ? answer.body as Record<string, unknown>
@@ -109,7 +124,9 @@ export async function readComputerRuntimeCapabilitiesDetailed(
   const next = typeof body.next === "string" && body.next ? body.next : undefined;
   if (answer.status !== 200) {
     const code = typeof body.error === "string" && body.error ? body.error : `http_${answer.status}`;
-    const detail = typeof body.detail === "string" && body.detail ? body.detail : DEFAULT_NO_HOST_DETAIL;
+    const detail = typeof body.detail === "string" && body.detail
+      ? body.detail
+      : (code === `http_${answer.status}` ? `The Scout runtime answered HTTP ${answer.status} without a Scout Computer report.` : DEFAULT_NO_HOST_DETAIL);
     return { ok: false, code, detail, runtimeReached: false, ...(retryable !== undefined ? { retryable } : {}), ...(next ? { next } : {}) };
   }
   if (body.reachable !== true || !Array.isArray(body.methods)) {
@@ -130,7 +147,8 @@ export async function readComputerRuntimeCapabilitiesDetailed(
 
 /**
  * What the runtime says the agent can do, or null when this path cannot be
- * used: no runtime, a runtime that predates these routes, or no agent.
+ * used: no runtime, a runtime that predates these routes, or no agent. Use
+ * readComputerRuntimeCapabilitiesDetailed when the reason matters.
  */
 export async function readComputerRuntimeCapabilities(request: ComputerRuntimeRequest): Promise<ComputerRuntimeCapabilities | null> {
   const detailed = await readComputerRuntimeCapabilitiesDetailed(request);

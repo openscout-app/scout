@@ -13,6 +13,9 @@ import { join, resolve as resolvePath } from "node:path";
 import {
   readComputerRuntimeCapabilitiesDetailed,
   requestComputerRuntime,
+  RUNTIME_UNAVAILABLE_CODE,
+  RUNTIME_UNAVAILABLE_DETAIL,
+  RUNTIME_UNAVAILABLE_NEXT,
   type ComputerRuntimeAnswer,
   type ComputerRuntimeCapabilities,
   type ComputerRuntimeCapabilitiesResult,
@@ -569,6 +572,7 @@ export function createScoutComputerClient(options: ScoutComputerOptions = {}): S
   }
 
   const RETRYABLE_CODES = new Set([
+    RUNTIME_UNAVAILABLE_CODE,
     "runtime_timeout",
     "host_agent_starting",
     "host_agent_timeout",
@@ -704,7 +708,12 @@ export function createScoutComputerClient(options: ScoutComputerOptions = {}): S
     const at = Date.now();
     const base = { source: "scout-computer" as const, action, ...(leaseId ? { leaseId } : {}), at };
     if (!answer) {
-      return { ...base, ok: false, error: "The Scout runtime did not answer. Whether the call took effect is unknown; check before retrying.", data: { via: "runtime" } };
+      return {
+        ...base,
+        ok: false,
+        error: `The Scout runtime did not answer. Whether the call took effect is unknown; check before retrying. (${RUNTIME_UNAVAILABLE_CODE})`,
+        data: { code: RUNTIME_UNAVAILABLE_CODE, via: "runtime", retryable: true },
+      };
     }
     const body = answer.body && typeof answer.body === "object" && !Array.isArray(answer.body) ? answer.body as Record<string, unknown> : {};
     if (answer.status === 200) {
@@ -1139,6 +1148,11 @@ export function createScoutComputerClient(options: ScoutComputerOptions = {}): S
       while (true) {
         const status = await runtimeDriveStatus();
         if (!status) {
+          // Say which side is missing: a slow or absent runtime is not a dead Scout Computer.
+          const detailed = await runtimeCapabilitiesDetailed({ forceRefresh: true });
+          if (!detailed.ok) {
+            return refused("drive_wait", leaseId, detailed.code, detailed.detail, { retryable: detailed.retryable ?? true, next: detailed.next });
+          }
           return refused("drive_wait", leaseId, "host_agent_unavailable", NO_HOST, { retryable: true });
         }
         const lease = status.leases.find((entry) => entry?.leaseId === leaseId);
@@ -1568,7 +1582,7 @@ export function createScoutComputerClient(options: ScoutComputerOptions = {}): S
         ...(opts.consentWaitMs !== undefined ? { consentWaitMs: opts.consentWaitMs } : {}),
       }).catch(() => null);
       if (!answer) {
-        return { ok: false, code: "host_agent_unavailable", error: "Scout runtime is not reachable." };
+        return { ok: false, code: RUNTIME_UNAVAILABLE_CODE, error: `${RUNTIME_UNAVAILABLE_DETAIL} ${RUNTIME_UNAVAILABLE_NEXT}` };
       }
       if (answer.status === 404) {
         return { ok: false, unsupported: true, code: "not_found" };

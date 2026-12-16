@@ -83,7 +83,15 @@ export function createUnixNdjsonSocket(socketPath: string): AgentSocketLike {
 // kept for them.
 
 /** Why a call got no answer from the agent. Absent when the agent answered. */
-export type HeldAgentFailure = "unreachable" | "timeout" | "closed" | "busy";
+export type HeldAgentFailure = "unreachable" | "starting" | "timeout" | "closed" | "busy";
+
+/**
+ * How long a connect to the Unix socket may take. Under launchd socket
+ * activation the first connect is what starts Scout Computer, so it gets far
+ * longer than the TCP connect, which only ever reaches a process already up.
+ */
+export const DEFAULT_SOCKET_CONNECT_TIMEOUT_MS = 10_000;
+export const DEFAULT_TCP_CONNECT_TIMEOUT_MS = 1_500;
 
 export type HeldAgentReply = ComputerAgentReply & { failure?: HeldAgentFailure };
 
@@ -109,11 +117,16 @@ export type HeldComputerAgentConnectionOptions = {
   connectUnix?: (socketPath: string) => AgentSocketLike;
   /** Read per request: the agent rewrites its token each time it starts. */
   readToken?: () => Promise<string | undefined>;
+  /** TCP connect timeout (default 1.5 s). */
   connectTimeoutMs?: number;
+  /** Unix socket connect timeout (default 10 s): the connect may be what starts Scout Computer. */
+  socketConnectTimeoutMs?: number;
   defaultTimeoutMs?: number;
   /** Calls waiting for a connection or an answer; one more is refused as busy. */
   maxPending?: number;
 };
+
+type OpenResult = { socket: AgentSocketLike } | { socket: null; timedOut: boolean };
 
 type Waiter = { resolve: (reply: HeldAgentReply) => void; timer: ReturnType<typeof setTimeout> };
 
@@ -130,9 +143,11 @@ export class HeldComputerAgentConnection {
   private readonly connectUnix: (socketPath: string) => AgentSocketLike;
   private readonly readToken: () => Promise<string | undefined>;
   private readonly connectTimeoutMs: number;
+  private readonly socketConnectTimeoutMs: number;
   private readonly defaultTimeoutMs: number;
   private readonly maxPending: number;
   private lastEndpointDescription: string;
+  private lastOpenFailure: "unreachable" | "starting" = "unreachable";
 
   constructor(options: HeldComputerAgentConnectionOptions = {}) {
     this.url = options.url ?? `ws://127.0.0.1:${Number(process.env.SCOUT_COMPUTER_PORT ?? 4319)}`;
@@ -142,7 +157,8 @@ export class HeldComputerAgentConnection {
     this.connect = options.connect ?? ((url) => new WebSocket(url) as unknown as AgentSocketLike);
     this.connectUnix = options.connectUnix ?? createUnixNdjsonSocket;
     this.readToken = options.readToken ?? (() => readAgentCapabilityToken(defaultAgentCapabilityTokenPath()));
-    this.connectTimeoutMs = options.connectTimeoutMs ?? 1_500;
+    this.connectTimeoutMs = options.connectTimeoutMs ?? DEFAULT_TCP_CONNECT_TIMEOUT_MS;
+    this.socketConnectTimeoutMs = options.socketConnectTimeoutMs ?? DEFAULT_SOCKET_CONNECT_TIMEOUT_MS;
     this.defaultTimeoutMs = options.defaultTimeoutMs ?? 10_000;
     this.maxPending = options.maxPending ?? 32;
     this.lastEndpointDescription = this.preferUnixOnly && this.socketPath ? this.socketPath : this.url;
@@ -167,7 +183,11 @@ export class HeldComputerAgentConnection {
     this.outstanding += 1;
     try {
       const socket = await this.ensureConnected();
-      if (!socket) return { ok: false, failure: "unreachable", error: `Scout Computer agent is not reachable at ${this.lastEndpointDescription}.` };
+      if (!socket) {
+        return this.lastOpenFailure === "starting"
+          ? { ok: false, failure: "starting", error: `Scout Computer is starting: the connect to ${this.lastEndpointDescription} did not finish in time.` }
+          : { ok: false, failure: "unreachable", error: `Scout Computer agent is not reachable at ${this.lastEndpointDescription}.` };
+      }
       const token = await this.readToken().catch(() => undefined);
       if (this.socket !== socket) return { ok: false, failure: "closed", error: "Scout Computer agent connection closed." };
       const id = `scout-runtime-${randomUUID()}`;
@@ -205,35 +225,45 @@ export class HeldComputerAgentConnection {
     return this.connecting;
   }
 
-  private async open(): Promise<AgentSocketLike | null> {
-    if (this.socketPath && (this.preferUnixOnly || existsSync(this.socketPath))) {
-      const unixTimeoutMs = this.preferUnixOnly ? this.connectTimeoutMs : Math.min(this.connectTimeoutMs, 400);
-      this.lastEndpointDescription = this.socketPath;
-      const unixSocket = await this.openWith(() => this.connectUnix(this.socketPath!), unixTimeoutMs);
-      if (unixSocket || this.preferUnixOnly) return unixSocket;
-      this.lastEndpointDescription = `${this.socketPath} or ${this.url}`;
-      return this.openWith(() => this.connect(this.url), this.connectTimeoutMs);
-    }
-    this.lastEndpointDescription = this.url;
-    return this.openWith(() => this.connect(this.url), this.connectTimeoutMs);
+  /** Which transport the next connect tries first. */
+  get transport(): "unix" | "tcp" {
+    return this.socketPath && (this.preferUnixOnly || existsSync(this.socketPath)) ? "unix" : "tcp";
   }
 
-  private openWith(factory: () => AgentSocketLike, timeoutMs = this.connectTimeoutMs): Promise<AgentSocketLike | null> {
+  // The socket when it exists on disk (launchd holds it and starts Scout
+  // Computer on connect), else TCP. A socket connect that runs out of time
+  // means Scout Computer is starting, not that it is missing.
+  private async open(): Promise<AgentSocketLike | null> {
+    this.lastOpenFailure = "unreachable";
+    if (this.transport === "unix") {
+      this.lastEndpointDescription = this.socketPath!;
+      const unix = await this.openWith(() => this.connectUnix(this.socketPath!), this.socketConnectTimeoutMs);
+      if (unix.socket) return unix.socket;
+      if (unix.timedOut) this.lastOpenFailure = "starting";
+      if (this.preferUnixOnly) return null;
+      this.lastEndpointDescription = `${this.socketPath} or ${this.url}`;
+      return (await this.openWith(() => this.connect(this.url), this.connectTimeoutMs)).socket;
+    }
+    this.lastEndpointDescription = this.url;
+    return (await this.openWith(() => this.connect(this.url), this.connectTimeoutMs)).socket;
+  }
+
+  private openWith(factory: () => AgentSocketLike, timeoutMs: number): Promise<OpenResult> {
     return new Promise((resolve) => {
       let settled = false;
       let socket: AgentSocketLike | undefined;
-      const fail = () => {
+      const fail = (timedOut: boolean) => {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
         try { socket?.close(); } catch { /* never opened */ }
-        resolve(null);
+        resolve({ socket: null, timedOut });
       };
-      const timer = setTimeout(fail, timeoutMs);
+      const timer = setTimeout(() => fail(true), timeoutMs);
       try {
         socket = factory();
       } catch {
-        fail();
+        fail(false);
         return;
       }
       const opened = socket;
@@ -242,11 +272,11 @@ export class HeldComputerAgentConnection {
         settled = true;
         clearTimeout(timer);
         this.socket = opened;
-        resolve(opened);
+        resolve({ socket: opened });
       });
       opened.addEventListener("message", (event) => this.onMessage(event.data));
-      opened.addEventListener("error", () => { if (settled) this.dropSocket(opened); else fail(); });
-      opened.addEventListener("close", () => { if (settled) this.dropSocket(opened); else fail(); });
+      opened.addEventListener("error", () => { if (settled) this.dropSocket(opened); else fail(false); });
+      opened.addEventListener("close", () => { if (settled) this.dropSocket(opened); else fail(false); });
     });
   }
 

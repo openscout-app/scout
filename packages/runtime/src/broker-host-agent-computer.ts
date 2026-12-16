@@ -1027,6 +1027,8 @@ export function createHostAgentComputer(deps: HostAgentComputerDeps = {}): HostA
     switch (reply.failure) {
       case "busy":
         return { status: 503, body: { error: "host_agent_busy", retryable: true, detail: "The runtime has too many Scout Computer calls waiting. Retry shortly.", next: "Retry the call shortly." } };
+      case "starting":
+        return { status: 503, body: { error: "host_agent_starting", retryable: true, detail: "Scout Computer is starting: its socket did not finish connecting in time.", next: "Retry the call in a moment; Scout Computer is warming up." } };
       case "timeout":
         return { status: 502, body: { error: "host_agent_timeout", retryable: true, detail: "Scout Computer did not answer in time. Whether the call took effect is unknown; check before retrying.", next: "Check state with scua_status before retrying." } };
       case "closed":
