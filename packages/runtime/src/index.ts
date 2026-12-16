@@ -20,6 +20,7 @@ export * from "./service.js";
 export * from "./broker.js";
 export * from "./mesh-bridge-supervisor.js";
 export * from "./sqlite-store.js";
+export * from "./terminal-session-intake.js";
 export * from "./mesh-discovery.js";
 export * from "./mesh-forwarding.js";
 export * from "./mesh-peer-client.js";

@@ -5,7 +5,7 @@ import { join } from "node:path";
 
 import { SQLiteControlPlaneStore } from "@openscout/runtime";
 import { createScoutCommandContext } from "../context.ts";
-import { mergeTerminalSurfaces, parseZellijSessionList, runSessionCommand } from "./session.ts";
+import { parseZellijSessionList, runSessionCommand } from "./session.ts";
 
 async function runSessionJson(args: string[], cwd = "/Users/test/dev/openscout"): Promise<Record<string, unknown>> {
   const lines: string[] = [];
@@ -134,36 +134,6 @@ describe("runSessionCommand intake", () => {
       },
       socketDir: "/Users/test/.openscout/zellij-sockets",
     });
-  });
-
-  test("merges rematerialized surfaces without duplicating backend sessions", () => {
-    const first = {
-      backend: "tmux" as const,
-      sessionName: "scout-tmux-demo",
-      paneId: null,
-      attachCommand: ["tmux", "attach", "-t", "scout-tmux-demo"],
-      observeCommand: null,
-      relay: { backend: "tmux" as const, sessionName: "scout-tmux-demo", tmuxSession: "scout-tmux-demo" },
-      state: "live" as const,
-    };
-    const updated = {
-      ...first,
-      attachCommand: ["tmux", "attach-session", "-t", "scout-tmux-demo"],
-      state: "detached" as const,
-    };
-    const zellij = {
-      backend: "zellij" as const,
-      sessionName: "scout-zj-demo",
-      paneId: "terminal_0",
-      attachCommand: ["env", "ZELLIJ_SOCKET_DIR=/tmp/z", "zellij", "attach", "scout-zj-demo"],
-      observeCommand: ["env", "ZELLIJ_SOCKET_DIR=/tmp/z", "zellij", "watch", "scout-zj-demo"],
-      relay: { backend: "zellij" as const, sessionName: "scout-zj-demo", zellijSession: "scout-zj-demo" },
-      state: "live" as const,
-      socketDir: "/tmp/z",
-    };
-
-    expect(mergeTerminalSurfaces([first], updated)).toEqual([updated]);
-    expect(mergeTerminalSurfaces([first], zellij).map((surface) => surface.backend)).toEqual(["tmux", "zellij"]);
   });
 
   test("parses colorized zellij session names", () => {

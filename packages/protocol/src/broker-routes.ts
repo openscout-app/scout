@@ -24,6 +24,8 @@ export const scoutBrokerPaths = {
     budgetSummary: "/v1/budget/summary",
     repoWatchSnapshot: "/v1/repo-watch/snapshot",
     machines: "/v1/machines",
+    terminalSessions: "/v1/terminal-sessions",
+    terminalSessionsIntake: "/v1/terminal-sessions/intake",
     machinesScan: "/v1/machines/scan",
     messages: "/v1/messages",
     messageReactions: "/v1/message-reactions",

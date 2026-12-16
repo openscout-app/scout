@@ -5449,6 +5449,7 @@ const routeRequest = createBrokerHttpRouter({
   forwardRouteAliasRequest: forwardOwnerRequest,
   openRolesDb: openRolesControlPlaneDb,
   publishEphemeralEvent: publishEphemeralRuntimeEvent,
+  terminalSessions: () => sharedControlPlaneStore?.get() ?? null,
   runningRolePass: (assignmentId) => rolePasses?.runningPass(assignmentId) ?? null,
   ...(rolePasses ? { ensureRolePass: (assignmentId: string) => rolePasses.ensure(assignmentId) } : {}),
 });

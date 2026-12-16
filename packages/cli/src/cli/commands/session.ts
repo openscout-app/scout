@@ -24,6 +24,8 @@ import {
 } from "@openscout/runtime/harnesses";
 import {
   SQLiteControlPlaneStore,
+  intakeTerminalSession,
+  type TerminalSessionIntakeInput,
   endpointMatchesTargetSessionAddress,
   resolveOpenScoutSupportPaths,
   runtimeSessionAddressEntries,
@@ -41,6 +43,7 @@ import { ScoutCliError } from "../errors.ts";
 import { readCliInputFile } from "../input-file.ts";
 import { parseObservedSessionSelector, readObservedSessionMaterials } from "../runtime-read.ts";
 import type { ObservedSessionMaterials } from "@openscout/protocol";
+import { scoutBrokerPaths } from "@openscout/protocol";
 import {
   attachScoutManagedLocalSession,
   ensureScoutCodexChatWork,
@@ -492,7 +495,7 @@ async function runSessionIntakeAction(context: ScoutCommandContext, args: string
   });
   const terminalSessionRecord = options.dryRun
     ? undefined
-    : registerTerminalSessionIntake(context, {
+    : await registerTerminalSessionIntake(context, {
         harness: harnessEntry.name,
         sourceSessionId: options.sessionId,
         cwd: options.cwd,
@@ -573,22 +576,17 @@ async function runSessionListAction(context: ScoutCommandContext, args: string[]
     throw new ScoutCliError(`unexpected argument for session list: ${arg}`);
   }
 
-  const store = openTerminalSessionStore(context);
-  try {
-    const sessions = store.listTerminalSessions({
-      ...(harness ? { harness } : {}),
-      ...(backend ? { backend } : {}),
-      limit,
-    });
-    context.output.writeValue({
-      ok: true,
-      action: "session_list",
-      count: sessions.length,
-      sessions,
-    } satisfies SessionListPayload, renderSessionList);
-  } finally {
-    store.close();
-  }
+  const sessions = await listTerminalSessionRecords(context, {
+    ...(harness ? { harness } : {}),
+    ...(backend ? { backend } : {}),
+    limit,
+  });
+  context.output.writeValue({
+    ok: true,
+    action: "session_list",
+    count: sessions.length,
+    sessions,
+  } satisfies SessionListPayload, renderSessionList);
 }
 
 type SessionIntakeOptions = {
@@ -746,73 +744,92 @@ function openTerminalSessionStore(context: ScoutCommandContext): SQLiteControlPl
   return new SQLiteControlPlaneStore(resolveControlPlaneDbPath(context));
 }
 
-function registerTerminalSessionIntake(
+/**
+ * Where registry writes and reads go. The runtime is the registry's writer and
+ * announces each change. A store file named outright (tests, tooling) is
+ * written directly, and so is the default store when the runtime does not
+ * answer. OPENSCOUT_CONTROL_HOME alone does not bypass the runtime: agents the
+ * runtime starts inherit it, and their hooks must still announce changes.
+ */
+function terminalRegistryViaRuntime(context: ScoutCommandContext): boolean {
+  return !context.env.OPENSCOUT_CONTROL_PLANE_DB?.trim();
+}
+
+const TERMINAL_REGISTRY_RUNTIME_TIMEOUT_MS = 3_000;
+
+class RuntimeUnreachableError extends Error {}
+
+async function terminalRegistryRequest<T>(path: string, init?: RequestInit): Promise<T> {
+  let response: Response;
+  try {
+    response = await fetch(new URL(path, resolveScoutBrokerUrl()), {
+      ...init,
+      headers: { "content-type": "application/json", ...(init?.headers ?? {}) },
+      signal: AbortSignal.timeout(TERMINAL_REGISTRY_RUNTIME_TIMEOUT_MS),
+    });
+  } catch (error) {
+    throw new RuntimeUnreachableError(error instanceof Error ? error.message : String(error));
+  }
+  const payload = await response.json().catch(() => ({})) as T & { error?: string; detail?: string };
+  if (!response.ok) {
+    throw new ScoutCliError(payload.detail ?? payload.error ?? `runtime returned HTTP ${response.status}`);
+  }
+  return payload;
+}
+
+async function registerTerminalSessionIntake(
   context: ScoutCommandContext,
-  input: {
-    harness: string;
-    sourceSessionId: string;
-    cwd: string;
-    resumeCommand: string;
-    surface: TerminalSurface;
-  },
-): TerminalSessionRecord {
+  input: TerminalSessionIntakeInput,
+): Promise<TerminalSessionRecord> {
+  if (terminalRegistryViaRuntime(context)) {
+    try {
+      const result = await terminalRegistryRequest<{ session: TerminalSessionRecord }>(
+        scoutBrokerPaths.v1.terminalSessionsIntake,
+        { method: "POST", body: JSON.stringify({ ...input, source: "scout-cli" }) },
+      );
+      return result.session;
+    } catch (error) {
+      if (!(error instanceof RuntimeUnreachableError)) throw error;
+      // The runtime is down. Keep the record; the next registry read finds it.
+    }
+  }
   const store = openTerminalSessionStore(context);
   try {
-    const existing = store.listTerminalSessions({
-      harness: input.harness,
-      sourceSessionId: input.sourceSessionId,
-      limit: 1,
-    })[0];
-    return store.upsertTerminalSession({
-      ...(existing ? { id: existing.id } : {}),
-      harness: input.harness,
-      sourceSessionId: input.sourceSessionId,
-      cwd: input.cwd,
-      resumeCommand: input.resumeCommand,
-      surfaces: mergeTerminalSurfaces(existing?.surfaces ?? [], input.surface),
-      metadata: {
-        ...(existing?.metadata ?? {}),
-        source: "scout-cli",
-        updatedBy: "session_intake",
-      },
+    return intakeTerminalSession(store, input, { source: "scout-cli" });
+  } finally {
+    store.close();
+  }
+}
+
+async function listTerminalSessionRecords(
+  context: ScoutCommandContext,
+  options: { harness?: string; backend?: TerminalBackend; limit: number },
+): Promise<TerminalSessionRecord[]> {
+  if (terminalRegistryViaRuntime(context)) {
+    const query = new URLSearchParams({ limit: String(options.limit) });
+    if (options.harness) query.set("harness", options.harness);
+    if (options.backend) query.set("backend", options.backend);
+    try {
+      const result = await terminalRegistryRequest<{ sessions: TerminalSessionRecord[] }>(
+        `${scoutBrokerPaths.v1.terminalSessions}?${query.toString()}`,
+      );
+      return result.sessions;
+    } catch (error) {
+      if (!(error instanceof RuntimeUnreachableError)) throw error;
+    }
+  }
+  const store = openTerminalSessionStore(context);
+  try {
+    return store.listTerminalSessions({
+      ...(options.harness ? { harness: options.harness } : {}),
+      ...(options.backend ? { backend: options.backend } : {}),
+      limit: options.limit,
     });
   } finally {
     store.close();
   }
 }
 
-export function mergeTerminalSurfaces(
-  existing: readonly TerminalSurface[],
-  next: TerminalSurface,
-): TerminalSurface[] {
-  const key = terminalSurfaceKey(next);
-  let replaced = false;
-  const merged = existing.map((surface) => {
-    if (terminalSurfaceKey(surface) !== key) {
-      return surface;
-    }
-    replaced = true;
-    return {
-      ...surface,
-      ...next,
-      paneId: next.paneId ?? surface.paneId,
-      state: next.state ?? surface.state,
-      socketDir: next.socketDir ?? surface.socketDir,
-      relay: {
-        ...surface.relay,
-        ...next.relay,
-      },
-    };
-  });
-  if (!replaced) {
-    merged.push(next);
-  }
-  return merged;
-}
-
-function terminalSurfaceKey(surface: Pick<TerminalSurface, "backend" | "sessionName">): string {
-  return `${surface.backend}:${surface.sessionName}`;
-}
 
 function defaultTerminalSessionName(input: { backend: TerminalBackend; harness: string; cwd: string; sessionId: string }): string {
   const projectName = sanitizeTerminalSessionNamePart(basename(input.cwd) || "workspace", 28);
