@@ -73,6 +73,27 @@ text — Kimi, via `part.think` — always render it, whatever this is set to.
 Setting it never hides reasoning Scout has; it only decides whether to mark
 reasoning Scout does not have.
 
+## Terminal Theme
+
+`terminal-theme` picks the colors the Scout apps draw terminals with. Hudson
+defines the themes; this setting stores which one to use.
+
+| Value | Colors |
+| --- | --- |
+| `auto` (default) | Hudson Graphite in dark mode, Hudson Paper in light mode. |
+| `hudson-graphite`, `midnight-bloom`, `ember-glow`, `jade-night` | Dark themes, used in either mode. |
+| `hudson-paper`, `paper-lantern`, `blueprint` | Light themes, used in either mode. |
+
+```bash
+scout settings set terminal-theme jade-night
+scout settings get terminal-theme
+scout settings unset terminal-theme   # back to auto
+```
+
+Agents can change it without approval. The value is stored in
+`~/.openscout/user.json` as `terminalTheme`. The paired phone receives it each
+time it opens a terminal. An unknown stored value reads as `auto`.
+
 ## Agent worktree base
 
 A session asked to run in a new worktree gets a git worktree at

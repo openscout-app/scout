@@ -28,6 +28,28 @@ export type CommsTone = "direct" | "warm" | "formal";
 export type ProvisionalAgentNamesMode = "replace" | "extend";
 export type WorktreeRetireMode = "on" | "off";
 
+/**
+ * Terminal themes the Scout apps draw terminals with. `auto` follows the
+ * window's light or dark mode. The others are the ids of Hudson's terminal
+ * theme sets, which hold the colors.
+ */
+export const TERMINAL_THEME_IDS = [
+  "auto",
+  "hudson-graphite",
+  "hudson-paper",
+  "midnight-bloom",
+  "ember-glow",
+  "jade-night",
+  "paper-lantern",
+  "blueprint",
+] as const;
+export type TerminalThemeId = (typeof TERMINAL_THEME_IDS)[number];
+
+/** The stored theme, or `auto` when it is unset or not a known id. */
+export function normalizeTerminalThemeId(value: unknown): TerminalThemeId {
+  return TERMINAL_THEME_IDS.find((id) => id === value) ?? "auto";
+}
+
 export type OpenScoutUserConfig = {
   name?: string;
   handle?: string;
@@ -68,6 +90,8 @@ export type OpenScoutUserConfig = {
   worktreeRetire?: WorktreeRetireMode;
   /** Hours a Scout worktree must sit idle before the sweep retires it. Default 24. */
   worktreeRetireIdleHours?: number;
+  /** The theme the apps draw terminals with. Default `auto`. */
+  terminalTheme?: TerminalThemeId;
   /** The harness, model and effort the `scout` guide answers with, as last picked there, and its own commands. */
   guide?: {
     harness?: string;

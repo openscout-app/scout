@@ -156,6 +156,10 @@ const USER_CONFIG_SETTING_POLICY: Record<string, SettingPolicy> = {
     risk: "apply",
     description: "Named runtime choices, as id[:Label]=<harness>[/<model>[/<effort>]] items. An id cannot reuse a harness, profile, or effort name.",
   },
+  "terminal-theme": {
+    risk: "apply",
+    description: "The colors the Scout apps draw terminals with: auto (the default) uses Hudson Graphite in dark mode and Hudson Paper in light mode; hudson-graphite, hudson-paper, midnight-bloom, ember-glow, jade-night, paper-lantern or blueprint picks one theme everywhere.",
+  },
   "worktree-retire": {
     risk: "apply",
     description: "Whether the runtime removes agent worktrees under .scout-worktrees once they are idle, clean, and merged: on (the default) or off. It never removes a worktree with uncommitted or unmerged work.",
