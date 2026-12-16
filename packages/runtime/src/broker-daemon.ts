@@ -7,7 +7,7 @@ import { eventsKeyFile, publishLoopbackKey } from "./loopback-key-file.js";
 import { OperatorHubStore } from "./operator-hub.js";
 import { closeOwnedStdioProcessGroups } from "@openscout/agent-sessions/local";
 import { darwinSleepClocks, LiveTurnWindow, createTurnCredentialIssuer, installTurnCredentialIssuer, verifyTurnCredential } from "./turn-credentials.js";
-import { brokerAttributionRequiresOperator, withMeshPeerKeyIds } from "./broker-attribution.js";
+import { brokerAttributionRequiresOperator, brokerPersonActorIds, withMeshPeerKeyIds } from "./broker-attribution.js";
 import { BrokerWorkRetryService } from "./broker-work-retry.js";
 import { BrokerVercelBoardService } from "./vercel-board/service.js";
 import { vercelBoardAgentRoute } from "./vercel-board/agent-route.js";
@@ -4451,6 +4451,10 @@ const forwardOwnerRequest: NonNullable<BrokerHttpRouterDeps["forwardRouteAliasRe
 const deliveryAcceptanceService: BrokerDeliveryAcceptanceService = new BrokerDeliveryAcceptanceService({
   agentThreads: {
     operatorActorId,
+    // The operator and the people they authorize (person actors, whose
+    // sends the runtime has verified); never an agent.
+    mayOpenThreads: (requesterId) =>
+      requesterId === operatorActorId || brokerPersonActorIds(runtime.snapshot()).has(requesterId),
     nodeId,
     conversations: () => runtime.snapshot().conversations,
     endpoints: () => runtime.snapshot().endpoints,

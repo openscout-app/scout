@@ -1521,6 +1521,9 @@ export class BrokerDeliveryAcceptanceService {
         targetLabel,
         aliasResolution,
         conversationId: conversation.id,
+        ...(conversation.kind === "thread" && conversation.parentConversationId
+          ? { parentConversationId: conversation.parentConversationId }
+          : {}),
         messageId,
         executionResolution,
       });
@@ -1652,6 +1655,9 @@ export class BrokerDeliveryAcceptanceService {
         targetSessionId: receiptSessionId,
         targetSessionAddress: runtimeSessionAddressForSessionId(this.options.runtimeSnapshot(), receiptSessionId) ?? undefined,
         targetLabel, sessionAlias, conversationId: conversation.id, messageId, aliasResolution, executionResolution,
+        ...(conversation.kind === "thread" && conversation.parentConversationId
+          ? { parentConversationId: conversation.parentConversationId }
+          : {}),
       },
     };
     if (payload.requestId) message.metadata = { ...message.metadata, scoutAcceptance: acceptance };

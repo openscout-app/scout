@@ -26,6 +26,11 @@ import { verifiedTmuxSessionObservation } from "./relay-endpoint-session-observa
 
 export type AgentThreadDeliveryDeps = {
   operatorActorId: string;
+  /**
+   * Whether this requester may open agent threads: the operator and the
+   * people they authorize. Agents never open threads.
+   */
+  mayOpenThreads: (requesterId: string) => boolean;
   nodeId: string;
   conversations: () => Record<string, ConversationDefinition>;
   endpoints: () => Record<string, AgentEndpoint>;
@@ -74,6 +79,13 @@ function metadataString(metadata: Record<string, unknown> | undefined, key: stri
 }
 
 /**
+ * Execution fields that say how to run work, not where: a fork honors them,
+ * so they leave the message plain. The Slack bridge sends placement on every
+ * message, for example.
+ */
+const RUN_STYLE_EXECUTION_KEYS = new Set(["placement", "executionMode", "workload", "turnBudgetMs"]);
+
+/**
  * Anything that already says which session, harness, execution or lifecycle
  * to use is left alone; agent threads apply only to a plain message.
  */
@@ -89,7 +101,8 @@ function hasExplicitRouting(payload: ScoutDeliverRequest): boolean {
     || payload.projectAgent
     || metadataString(payload.invocationMetadata, "targetSessionId")
     || metadataString(payload.messageMetadata, "targetSessionId")
-    || (execution && Object.values(execution).some((value) => value !== undefined && value !== null && value !== "")),
+    || (execution && Object.entries(execution).some(([key, value]) =>
+      !RUN_STYLE_EXECUTION_KEYS.has(key) && value !== undefined && value !== null && value !== "")),
   );
 }
 
@@ -159,19 +172,24 @@ export async function planAgentThreadDelivery(
   requesterId: string,
   deps: AgentThreadDeliveryDeps,
 ): Promise<AgentThreadDeliveryPlan> {
-  if (requesterId !== deps.operatorActorId) return { kind: "unchanged" };
   const agentId = addressedAgentId(payload);
   if (!agentId || hasExplicitRouting(payload)) return { kind: "unchanged" };
   const agent = deps.agent(agentId);
   if (!agent) return { kind: "unchanged" };
 
+  const dm = deps.findDirectConversation(requesterId, agentId);
   const channel = payload.channel?.trim();
-  if (channel) {
-    // A message in an existing thread continues that thread's fork.
+  // A channel that names the requester's DM with the agent is a top-level DM
+  // message, as if no channel were given: clients that send into the DM they
+  // show may open threads too.
+  if (channel && channel !== dm?.id) {
+    // A message in an existing thread continues that thread's fork, for the
+    // people in that thread.
     const thread = deps.conversations()[channel];
     const pin = thread?.kind === "thread" ? readAgentThreadPin(thread.metadata) : undefined;
     if (!thread || !pin || pin.agentId !== agentId) return { kind: "unchanged" };
     if (thread.authorityNodeId !== deps.nodeId) return { kind: "unchanged" };
+    if (!thread.participantIds.includes(requesterId)) return { kind: "unchanged" };
     return {
       kind: "continued",
       thread,
@@ -179,10 +197,10 @@ export async function planAgentThreadDelivery(
       payload: rewrite(payload, { threadId: thread.id, agentId, parentSessionId: pin.parentSessionId, parentConversationId: pin.parentConversationId }),
     };
   }
+  if (!deps.mayOpenThreads(requesterId)) return { kind: "unchanged" };
   // A reply to a message stays where that message is.
   if (payload.replyToMessageId?.trim()) return { kind: "unchanged" };
 
-  const dm = deps.findDirectConversation(requesterId, agentId);
   // A DM another node owns is threaded by that node, not here.
   if (dm && dm.authorityNodeId !== deps.nodeId) return { kind: "unchanged" };
   const agentThreading = await deps.readAgentThreading(agentId);
@@ -304,7 +322,7 @@ export function agentThreadReceipt(input: {
     policy: "durable",
     createdAt: input.now,
     metadata: {
-      [AGENT_THREAD_METADATA_KEY]: { threadId: thread.id, flightId: flight.id, state: flight.state },
+      [AGENT_THREAD_METADATA_KEY]: { threadId: thread.id, title: thread.title, flightId: flight.id, state: flight.state },
     },
   };
 }

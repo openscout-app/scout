@@ -27,6 +27,7 @@ function fixture(options: { dm?: ConversationDefinition | null; agentThreading?:
   let minted = 0;
   const deps: AgentThreadDeliveryDeps = {
     operatorActorId: "operator",
+    mayOpenThreads: (requesterId) => requesterId === "operator" || requesterId === "slack-person",
     nodeId: "node-1",
     conversations: () => conversations,
     endpoints: () => Object.fromEntries((options.endpoints ?? [claudeEndpoint()]).map((e) => [e.id, e])),
@@ -117,7 +118,6 @@ test("replies, explicit routing, unknown agents, other requesters and remote DMs
     message({ invocationMetadata: { targetSessionId: "sess-1" } }),
     message({ targetSessionId: "sess-1" }),
     message({ target: { kind: "agent_label", label: "@coder" } } as Partial<ScoutDeliverRequest>),
-    message({ channel: "dm-coder" }),
     message({ targetAgentId: "ghost" }),
   ]) {
     expect((await planAgentThreadDelivery(payload, "operator", f.deps)).kind).toBe("unchanged");
@@ -136,6 +136,32 @@ test("with no Claude session to fork the message goes to the agent and says why"
   if (plan.kind !== "not_forked") return;
   expect(plan.payload.targetAgentId).toBe("coder");
   expect(String(plan.payload.messageMetadata?.agentThreadSkipped)).toContain("no Claude session");
+});
+
+test("a send into the requester's DM opens a thread like a send with no channel", async () => {
+  const f = fixture({ agentThreading: "fork" });
+  const plan = await planAgentThreadDelivery(message({ channel: "dm-coder" }), "operator", f.deps);
+  expect(plan.kind).toBe("opening");
+  if (plan.kind === "opening") expect(plan.payload.channel).toBe("chn-thread1");
+});
+
+test("placement and other run-style execution fields still thread; a harness choice does not", async () => {
+  const f = fixture({ agentThreading: "fork" });
+  const background = message({ execution: { placement: "background", executionMode: "interactive" } } as Partial<ScoutDeliverRequest>);
+  expect((await planAgentThreadDelivery(background, "operator", f.deps)).kind).toBe("opening");
+  const harness = message({ execution: { placement: "background", harness: "codex" } } as Partial<ScoutDeliverRequest>);
+  expect((await planAgentThreadDelivery(harness, "operator", f.deps)).kind).toBe("unchanged");
+});
+
+test("authorized people open threads; agents do not; only participants continue one", async () => {
+  const f = fixture({ agentThreading: "fork" });
+  expect((await planAgentThreadDelivery(message(), "slack-person", f.deps)).kind).toBe("opening");
+  expect((await planAgentThreadDelivery(message(), "some-agent", f.deps)).kind).toBe("unchanged");
+
+  const opened = await open(f);
+  const inThread = message({ body: "more", channel: opened.thread.id });
+  expect((await planAgentThreadDelivery(inThread, "operator", f.deps)).kind).toBe("continued");
+  expect((await planAgentThreadDelivery(inThread, "slack-person", f.deps)).kind).toBe("unchanged");
 });
 
 test("parent session skips offline, pending and conflicting endpoints", () => {

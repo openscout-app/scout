@@ -305,6 +305,7 @@ export function buildDeliveryReceipt(input: {
   sessionAlias?: string;
   bindingRef?: string;
   conversationId: string;
+  parentConversationId?: string;
   messageId: string;
   flightId?: string;
   executionResolution?: ScoutDeliveryReceipt["executionResolution"];
@@ -322,6 +323,7 @@ export function buildDeliveryReceipt(input: {
     ...(input.sessionAlias ? { sessionAlias: input.sessionAlias } : {}),
     ...(input.bindingRef ? { bindingRef: input.bindingRef } : {}),
     conversationId: input.conversationId,
+    ...(input.parentConversationId ? { parentConversationId: input.parentConversationId } : {}),
     messageId: input.messageId,
     ...(input.flightId ? { flightId: input.flightId } : {}),
     ...(input.executionResolution ? { executionResolution: input.executionResolution } : {}),

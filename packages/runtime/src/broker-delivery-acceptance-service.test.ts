@@ -2183,6 +2183,7 @@ describe("agent threads", () => {
       resolveDeliveryTarget: async () => ({ kind: "unknown", label: "parent", detail: "fork unavailable", sessionWakeReason: "session_fork_unavailable" }),
       agentThreads: {
         operatorActorId: "operator",
+        mayOpenThreads: (requesterId: string) => requesterId === "operator",
         nodeId: "node-1",
         conversations: () => conversations,
         endpoints: () => ({ e: testEndpoint({ id: "e", harness: "claude", metadata: { nativeSessionId: "parent-native" } }) }),
@@ -2214,6 +2215,7 @@ describe("agent threads", () => {
       },
       agentThreads: {
         operatorActorId: "operator",
+        mayOpenThreads: (requesterId: string) => requesterId === "operator",
         nodeId: "node-1",
         conversations: () => conversations,
         endpoints: () => ({ e: testEndpoint({ id: "e", harness: "claude", metadata: { nativeSessionId: "parent-native" } }) }),
@@ -2235,5 +2237,7 @@ describe("agent threads", () => {
     expect(harness.postedMessages.map((message) => message.conversationId)).toEqual(["chn-thread1"]);
     expect(conversations["chn-thread1"]).toMatchObject({ kind: "thread", parentConversationId: dm.id });
     expect(harness.acceptedInvocations[0]).toMatchObject({ conversationId: "chn-thread1", metadata: { agentThreadId: "chn-thread1" } });
+    // The receipt says where the message landed: the thread, under the DM.
+    expect(result).toMatchObject({ receipt: { conversationId: "chn-thread1", parentConversationId: dm.id } });
   });
 });
