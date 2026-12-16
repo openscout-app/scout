@@ -187,3 +187,16 @@ test("a conflicting Herdr harness is not proof that Codex is stopped", async () 
     computerAgentCall: async () => ({ ok: true, result: { methods: "composer.focus,composer.submit,terminal.typeText" } }),
   }))).toMatchObject({ kind: "handoff_only", provenance: "unobserved", alternatives: [] });
 });
+
+test("a Claude desktop session is a guarded app route when Scout Computer can drive the app", async () => {
+  const desktop = record({ entrypoint: "claude-desktop", hostSessionId: "local_d81eb783-f192-4152-9e67-6ec1dcd3eb70" });
+  const methods = "ping,status,composer.focus,composer.submit,drive.begin,drive.status,drive.release,windows.list,input.text,input.key";
+  const route = await inspectSessionInputRoute(claude, deps({
+    findClaudeRecord: async () => desktop,
+    computerAgentCall: async () => ({ ok: true, result: { methods } }),
+  }));
+  expect(route).toMatchObject({ kind: "gui_app", via: "scout-computer", location: "the Claude desktop app", activity: "idle" });
+
+  const unreachable = await inspectSessionInputRoute(claude, deps({ findClaudeRecord: async () => desktop }));
+  expect(unreachable.kind).toBe("handoff_only");
+});

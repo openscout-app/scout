@@ -1,5 +1,6 @@
 import { COMPOSER_METHODS, TERMINAL_METHODS, computerAgentCan, submitComputerAgentComposer, typeIntoTtyWithComputerAgent } from "./computer-agent-composer.js";
 import { waitForBlindUserMessage } from "./session-input-port.js";
+import { CLAUDE_APP_LOCATION, ClaudeDesktopDeliveryError, claudeDesktopRouteAvailable, claudeDesktopSessionId, deliverToClaudeDesktop, type ClaudeDesktopDeps } from "./claude-desktop.js";
 import type { ComputerAgentCall } from "../computer-use/index.js";
 // A reply to a session that is open somewhere goes INTO that session, where it
 // runs — never to a background copy or a fork. The operator started it in a
@@ -25,7 +26,9 @@ import type { ComputerAgentCall } from "../computer-use/index.js";
 //              session in a plain terminal tab or a background job is reached,
 //              and nothing a person is typing can be overwritten.
 //   terminal — a Claude session in a plain terminal tab, typed into by its tty
-//              through the Scout Computer agent (Terminal and iTerm2).
+//              through the Scout Computer agent (Terminal and iTerm2). A Claude
+//              session the Claude desktop app runs has no tab: the agent types
+//              into the app's composer instead (claude-desktop.ts).
 // A Codex thread held by the ChatGPT app's Codex (its app-server is stdio-only,
 // so no process can join it) gets the words through the app's own thread link
 // (`codex://threads/<id>?prompt=`). Scout.app's combined focus + Return has no
@@ -46,7 +49,7 @@ import { join } from "node:path";
 
 import { readHerdrSessions, readHerdrTopology } from "../system-probes/herdr.js";
 import { execSystemFile } from "../system-probes/exec.js";
-import { findLiveClaudeSession, type ClaudeSessionRecord } from "../claude-session-records.js";
+import { claudeTranscriptPathForSession, findLiveClaudeSession, type ClaudeSessionRecord } from "../claude-session-records.js";
 import { flightSessionTrace } from "@openscout/protocol";
 import { localEndpointProviderSessionId } from "../broker-local-endpoint-resolver.js";
 import { endpointStronglyMatchesSession } from "../broker-endpoint-selection.js";
@@ -145,6 +148,10 @@ export type DeliverInPlaceDeps = {
   computerAgentCall?: ComputerAgentCall;
   /** Codex submission override for tests; only used once the agent can submit. */
   typeIntoCodexApp?: (sessionId: string, body: string) => Promise<void>;
+  /** Claude desktop submission override for tests. */
+  typeIntoClaudeApp?: (input: { desktopSessionId: string; transcriptPath: string | null; body: string }) => Promise<void>;
+  /** Seams for the Claude desktop route. */
+  claudeDesktop?: ClaudeDesktopDeps;
   /** Asks the session's Scout channel; injectable for tests. Never rejects. */
   askClaudeChannel?: (request: { op: "ping"; sessionId: string } | { op: "deliver"; sessionId: string; body: string }) => Promise<ClaudeChannelReply>;
   /** Preferred host order; defaults to OPENSCOUT_IN_PLACE_ORDER, then IN_PLACE_HOSTS. */
@@ -360,7 +367,7 @@ export type InPlaceProbe =
    * No place Scout can type into. `held` says a harness process still has the
    * session open, so it is running somewhere out of reach, not closed.
    */
-  | { live: false; code: "not_live"; held: boolean }
+  | { live: false; code: "not_live"; held: boolean; claudeDesktop?: true }
   /** The session's identity could not be established; nothing may be typed. */
   | { live: false; code: "session_runtime_unobserved" | "session_ambiguous" };
 
@@ -394,6 +401,8 @@ export async function probeInPlace(
     const terminal = await probeInPlaceHost("terminal", sessionId, candidates, deps, activity);
     if (terminal) return terminal;
   }
+  // Open in the Claude desktop app, which Scout Computer can't drive right now.
+  if (harness !== "codex" && claudeDesktopSessionId(candidates.claude)) return { live: false, code: "not_live", held: true, claudeDesktop: true };
   return { live: false, code: "not_live", held: candidates.held };
 }
 
@@ -446,6 +455,10 @@ async function probeInPlaceHost(
   }
   if (host === "channel" && candidates.channel) {
     return { live: true, via: "claude-channel", location: channelLocation(sessionId), activity: await harnessActivity() };
+  }
+  if (host === "terminal" && claudeDesktopSessionId(candidates.claude)) {
+    if (!await claudeDesktopRouteAvailable(deps.computerAgentCall)) return null;
+    return { live: true, via: "scout-computer", location: CLAUDE_APP_LOCATION, activity: await harnessActivity() };
   }
   if (host === "terminal" && candidates.terminalPid !== null) {
     const tty = await (deps.ttyForPid ?? ttyForPid)(candidates.terminalPid).catch(() => null);
@@ -795,6 +808,8 @@ export async function deliverInPlace(
 
   // A plain terminal tab: only Claude Code records the process to type into.
   const order = deps.order ?? resolveInPlaceOrder();
+  const desktopSessionId = order.includes("terminal") ? claudeDesktopSessionId(candidates.claude) : null;
+  if (desktopSessionId && candidates.claude) return deliverToClaudeApp(desktopSessionId, candidates.claude, body, deps, before);
   if (!order.includes("terminal") || candidates.terminalPid === null) return { ok: false, code: "not_live" };
   const tty = await (deps.ttyForPid ?? ttyForPid)(candidates.terminalPid).catch(() => null);
   if (!tty) return { ok: false, code: "not_live" };
@@ -805,6 +820,47 @@ export async function deliverInPlace(
   if (!deps.typeIntoTty && !await computerAgentCan(TERMINAL_METHODS, deps.computerAgentCall)) return { ok: false, code: "not_live" };
   return typeWithEmptyComposer({ via: "scout-computer", location: `terminal ${tty}` }, deps, before, () =>
     (deps.typeIntoTty ?? ((target, words) => typeIntoTtyWithComputerAgent(target, words, deps.computerAgentCall)))(tty, body));
+}
+
+/**
+ * A Claude session the desktop app runs. The app holds the process, so a copy
+ * is never resumed beside it; Scout Computer types into the app's composer.
+ */
+async function deliverToClaudeApp(
+  desktopSessionId: string,
+  record: ClaudeSessionRecord,
+  body: string,
+  deps: DeliverInPlaceDeps,
+  before?: BeforeKeystroke,
+): Promise<InPlaceDelivery> {
+  const place = { via: "scout-computer" as const, location: CLAUDE_APP_LOCATION };
+  if (record.status === "waiting") return { ok: false, code: "session_blocked", ...place };
+  if (record.status === "busy") return { ok: false, code: "busy", ...place, detail: "The session is in a turn. Nothing was typed; send again when it finishes." };
+  if (!deps.typeIntoClaudeApp && !await claudeDesktopRouteAvailable(deps.computerAgentCall)) {
+    return { ok: false, code: "in_place_failed", ...place, nothingSent: true,
+      detail: "Scout Computer isn't running, or this build can't drive the Claude app. Nothing was typed. Start Scout Computer, or send from the app." };
+  }
+  const transcriptPath = record.cwd ? claudeTranscriptPathForSession(record.cwd, record.sessionId) : null;
+  try {
+    await before?.(place);
+  } catch (error) {
+    return { ok: false, code: "in_place_failed", ...place, nothingSent: true, detail: errorText(error) };
+  }
+  try {
+    const input = { desktopSessionId, transcriptPath, body };
+    if (deps.typeIntoClaudeApp) await deps.typeIntoClaudeApp(input);
+    else await deliverToClaudeDesktop(input, {
+      computerAgentCall: deps.computerAgentCall,
+      claudeStatus: async () => (await (deps.findClaudeRecord ?? findLiveClaudeSession)(record.sessionId).catch(() => null))?.status,
+      ...deps.claudeDesktop,
+    });
+    return { ok: true, ...place };
+  } catch (error) {
+    return {
+      ok: false, code: "in_place_failed", ...place, detail: errorText(error),
+      ...(error instanceof ClaudeDesktopDeliveryError && error.nothingSent ? { nothingSent: true as const } : {}),
+    };
+  }
 }
 
 function t3Location(threadId: string): string {

@@ -60,7 +60,7 @@ export type LocalSessionWakeDeps = {
    * live Claude session there gets an endpoint and the ask is delivered in
    * place; without it, every live Claude session is refused as before.
    */
-  probeInPlace?: (input: { sessionId: string; harness: string; requireExactHarness: true }) => Promise<{ live: boolean }>;
+  probeInPlace?: (input: { sessionId: string; harness: string; requireExactHarness: true }) => Promise<{ live: boolean; claudeDesktop?: true }>;
   /**
    * Whether a Codex thread is held open by another writer (its CLI, desktop
    * app, or another app-server). Only consulted when the caller opts into
@@ -268,10 +268,18 @@ export async function wakeLocalHarnessSession(
         // Open where Scout can type: register the session and let delivery
         // put the ask there. Delivery checks again before it types, and never
         // resumes a copy beside a session that is still running.
-        const reachable = deps.probeInPlace
-          ? (await deps.probeInPlace({ sessionId: session.nativeSessionId, harness: "claude", requireExactHarness: true })).live
-          : false;
-        if (!reachable) {
+        const probe = deps.probeInPlace
+          ? await deps.probeInPlace({ sessionId: session.nativeSessionId, harness: "claude", requireExactHarness: true })
+          : null;
+        if (probe && !probe.live && probe.claudeDesktop) {
+          return {
+            ok: false,
+            reason: "session_live_unbound",
+            detail: `session ${session.nativeSessionId} is open in the Claude desktop app, but Scout Computer isn't running or can't drive the app`,
+            remediation: "start Scout Computer so Scout can type into the app, or send the message from the Claude app",
+          };
+        }
+        if (!probe?.live) {
           return {
             ok: false,
             reason: "session_live_unbound",

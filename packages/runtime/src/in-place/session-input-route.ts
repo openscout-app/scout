@@ -6,6 +6,7 @@ import {
   findCodexTranscript, probeSessionInputHosts, type InPlaceActivity, type InPlaceReadDeps,
 } from "./deliver.js";
 import { COMPOSER_METHODS, computerAgentCan } from "./computer-agent-composer.js";
+import { CLAUDE_APP_LOCATION } from "./claude-desktop.js";
 import type { ComputerAgentCall } from "../computer-use/index.js";
 
 export type SessionInputActivity = "idle" | "busy" | "waiting" | "unknown";
@@ -139,6 +140,12 @@ export async function inspectSessionInputRoute(
           location: transport.location, activity: transport.activity,
           canSteerWhileBusy: transport.canSteerWhileBusy === true, canQueue: transport.canQueue === true,
           alternatives,
+        });
+    }
+    if (host?.via === "scout-computer" && host.location === CLAUDE_APP_LOCATION) {
+      return route({ kind: "gui_app", via: "scout-computer" }, "Reply in Claude",
+        "The Claude desktop app runs this session. Scout Computer brings it forward, types into its composer, and checks the words before sending.", {
+          location: host.location, activity: routeActivity(host.activity), alternatives: [],
         });
     }
     if (host) {
