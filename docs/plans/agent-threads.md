@@ -41,10 +41,16 @@ A thread is a child session of the same base agent, not a new agent identity.
 Precedence: conversation, then agent, then `off`.
 
 - Conversation level: `metadata.threading` on the DM's `ConversationDefinition`.
-  Set it with `POST /v1/conversations/:id/threading` and the matching CLI.
+  Set it with `POST /v1/conversations/:id/threading`, or
+  `scout agent threading <agent> fork --dm`.
 - Agent level: `threading` on the agent's registry entry, published as
   `metadata.threading` on the agent record. A registry entry is the source
-  of truth because local agent sync rebuilds agent records from it.
+  of truth because local agent sync rebuilds agent records from it. Set it
+  with `scout agent threading <agent> fork`.
+
+`GET /v1/agents/:id/threading` returns both values and the one in effect.
+`POST` takes `{threading, scope: "agent" | "dm", dryRun}`; `null` clears a
+value. Both accept an agent id or handle.
 
 A change applies to new messages only. Turning `fork` on forks from the
 parent session as it is now. Turning it off sends new top-level messages to
@@ -52,15 +58,17 @@ the parent again; open threads keep their forks.
 
 ## Delivery
 
-1. A top-level message to an agent arrives (target is the agent, no channel,
-   no reply ref, no explicit session or execution choice).
+1. A top-level message from the operator to an agent arrives (target is the
+   agent, no channel, no reply ref, no explicit session or execution choice).
 2. The runtime resolves `threading` for that DM. With `off`, nothing changes.
 3. With `fork`, the runtime finds the parent session: the agent's endpoint
    with a native Claude session id. With no such session, or another
-   harness, the message goes to the agent as today and the receipt says why
-   it did not fork.
+   harness, the message goes to the agent as today, and
+   `metadata.agentThreadSkipped` on the message says why it did not fork.
 4. The runtime creates the thread conversation, posts the message there, and
    routes it to the parent session with a fork key equal to the thread id.
+   The thread id derives from the request id, so a retried request reopens
+   the same thread. The DM gets no attention pointer for the thread.
 5. Session wake with a fork key always forks, and reuses the fork that
    carries the same key. A fork that has stopped resumes its own session.
 6. A message posted to a thread conversation, to that agent, is routed with
@@ -68,17 +76,21 @@ the parent again; open threads keep their forks.
 
 ## Receipts to the parent
 
-When a thread's flight completes, fails or waits on the operator, the
-runtime posts one quiet line to the DM: the thread title, its state and the
-flight summary, with `metadata.agentThread` naming the thread. Quiet means
-the record exists and the parent can read it, but nothing wakes.
+When a thread's flight completes, fails, is cancelled or waits on the
+operator, the runtime posts one quiet status line to the DM: the thread
+title, its state and the first line of the flight summary or error. It sets
+`threadConversationId` and `metadata.agentThread` to name the thread, and
+`audience.delivery: "none"`, so the record exists and nothing wakes. The
+message id derives from the flight and state, so each transition posts once.
 Questions for the operator still go to the inbox.
 
 ## Topology
 
 `WorkTopologyKind` gains `threads`. Members carry `threadParentConversationId`.
 When every member names the same parent conversation, the kind is `threads`
-and `isSwarm` is false. This check runs before the swarm rule. A thread that
+and `isSwarm` is false. Thread invocations carry `threadParentConversationId`
+and `agentThreadId` in their metadata; the apps fill the member field from
+there. This check runs before the swarm rule. A thread that
 fans out into its own workers is still a swarm inside that thread.
 
 ## Slices
@@ -90,14 +102,16 @@ fans out into its own workers is still a swarm inside that thread.
 3. Runtime: keyed forks in session wake.
 4. Runtime: the delivery hook for top-level messages and thread replies.
 5. Runtime: receipts to the parent.
-6. CLI and MCP: read and set `threading`, with `--dry-run`.
+6. CLI: `scout agent threading`, to read and set `threading`, with
+   `--dry-run`. No MCP tool yet: an agent can run the CLI, and the tool
+   surface stays small until a harness needs one.
 7. Apps (separate change in the apps repository): the thread list and thread
    view in the agent DM, and the toggle.
 
 ## Not in scope
 
 - Codex forks. Scout's Codex transport cannot fork a thread yet. A Codex
-  agent with `fork` keeps one session and the receipt says so.
+  agent with `fork` keeps one session, and the message says so.
 - Forking from an older message. Forks start from the parent's current tip.
   Keeping the parent thin makes the tip the right point.
 - Moving a message between threads.
