@@ -142,6 +142,7 @@ function createHarness(input: {
   submitSessionInput?: SessionInputDeliveryOptions["submitSessionInput"];
   readAcceptedMessage?: (id: string) => Promise<MessageRecord | undefined>;
   onPostedMessage?: (message: MessageRecord) => Promise<void>;
+  agentThreads?: BrokerDeliveryAcceptanceServiceOptions["agentThreads"];
 } = {}) {
   const agent = testAgent();
   const endpoint = testEndpoint();
@@ -187,6 +188,7 @@ function createHarness(input: {
   let idCounter = 0;
 
   const service = new BrokerDeliveryAcceptanceService({
+    agentThreads: input.agentThreads,
     resolveTaskSkill: input.resolveTaskSkill,
     requestReceipts: input.requestReceipts,
     submitSessionInput: input.submitSessionInput,
@@ -2171,4 +2173,40 @@ test("fresh sandbox project ask persists a durable sandbox-only actor and dispat
   } finally {
     rmSync(projectDir, { recursive: true, force: true });
   }
+});
+
+describe("agent threads", () => {
+  test("a top-level DM message under fork lands in a new thread and routes to a keyed fork", async () => {
+    const dm = testConversation({ metadata: { threading: "fork" } });
+    const conversations: Record<string, ConversationDefinition> = { [dm.id]: dm };
+    const resolved: ScoutDeliverRequest[] = [];
+    const harness = createHarness({
+      conversationForRequest: (request) => conversations[request.channel ?? ""] ?? dm,
+      resolveDeliveryTarget: async (request) => {
+        resolved.push(request as ScoutDeliverRequest);
+        return { kind: "resolved", agent: testAgent() };
+      },
+      agentThreads: {
+        operatorActorId: "operator",
+        nodeId: "node-1",
+        conversations: () => conversations,
+        endpoints: () => ({ e: testEndpoint({ id: "e", harness: "claude", metadata: { nativeSessionId: "parent-native" } }) }),
+        agentMetadata: () => undefined,
+        readAgentThreading: async () => undefined,
+        ensureDirectConversation: async () => dm,
+        upsertConversation: async (conversation) => { conversations[conversation.id] = conversation; },
+        mintConversationId: () => "chn-thread1",
+        now: () => 10_000,
+      },
+    });
+    const result = await harness.service.accept({
+      id: "deliver-thread", requesterId: "operator", targetAgentId: "agent-1", intent: "consult", body: "Rebase the open PRs",
+    } as ScoutDeliverRequest);
+    expect(result).toMatchObject({ kind: "delivery" });
+    expect(resolved[0]?.target).toEqual({ kind: "session_id", sessionId: "parent-native", harness: "claude", forkKey: "chn-thread1" });
+    expect(harness.conversationsRequested).toContainEqual({ requesterId: "operator", targetAgentId: "agent-1", channel: "chn-thread1" });
+    expect(harness.postedMessages.map((message) => message.conversationId)).toEqual(["chn-thread1"]);
+    expect(conversations["chn-thread1"]).toMatchObject({ kind: "thread", parentConversationId: dm.id });
+    expect(harness.acceptedInvocations[0]).toMatchObject({ conversationId: "chn-thread1", metadata: { agentThreadId: "chn-thread1" } });
+  });
 });

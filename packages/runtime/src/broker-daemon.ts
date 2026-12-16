@@ -109,7 +109,7 @@ import { startBrokerOtlpReceiver } from "./otlp/broker-lifecycle.js";
 import { directNetworkingEnabled } from "./open-scout-network.js";
 import { configureOtlpTracingFromEnv } from "./trace-context.js";
 import { scoutbotIsolationMetadata } from "./scoutbot-isolation.js";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { BrokerCommandAdmission, BrokerStorageMonitor } from "./broker-storage-pressure.js";
 import { BrokerHealthResponder, brokerHealthSocketPath } from "./broker-health-responder.js";
 import { BrokerStorageMaintenance } from "./broker-storage-maintenance.js";
@@ -245,6 +245,7 @@ import {
   shouldDisableGeneratedCodexEndpoint,
   sleepLocalAgentSession,
   codexEndpointResumeThreadId,
+  readLocalAgentThreading,
 } from "./local-agents.js";
 import {
   DEFAULT_RELAY_AGENT_SESSION_IDLE_TTL_MS,
@@ -4436,6 +4437,20 @@ const forwardOwnerRequest: NonNullable<BrokerHttpRouterDeps["forwardRouteAliasRe
 };
 
 const deliveryAcceptanceService: BrokerDeliveryAcceptanceService = new BrokerDeliveryAcceptanceService({
+  agentThreads: {
+    operatorActorId,
+    nodeId,
+    conversations: () => runtime.snapshot().conversations,
+    endpoints: () => runtime.snapshot().endpoints,
+    agentMetadata: (agentId) => runtime.snapshot().agents[agentId]?.metadata,
+    readAgentThreading: readLocalAgentThreading,
+    ensureDirectConversation: (requesterId, agentId) => ensureBrokerDeliveryConversation({ requesterId, targetAgentId: agentId }),
+    upsertConversation: upsertConversationDurably,
+    mintConversationId: (seed) => mintChannelId(seed
+      ? () => createHash("sha256").update(seed).digest("hex").slice(0, 32)
+      : randomUUID),
+    now: () => Date.now(),
+  },
   workPageAvailable: () => projection.statusSnapshot().state === "ready",
   resolveTaskSkill: async (name, host) => (await targetSkills(homedir(), { name, host }, forwardOwnerRequest))[0]!,
   taskAsk: payload => taskService.ask(payload),

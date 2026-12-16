@@ -1,3 +1,5 @@
+import { readAgentThreadPin } from "@openscout/protocol";
+import { planAgentThreadDelivery, type AgentThreadDeliveryDeps } from "./broker-agent-threads.js";
 import { createHash } from "node:crypto";
 import { existsSync, realpathSync, statSync } from "node:fs";
 import { basename } from "node:path";
@@ -131,6 +133,8 @@ export type BrokerDeliveryAcceptanceServiceOptions = SessionInputDeliveryOptions
    * catalog — that is what the bundled copy is for.
    */
   readRuntimeCatalog?: () => Promise<{ catalog: ScoutOwnedRuntimeCatalog }>;
+  /** Agent threads (`threading: fork`); absent means threading is never applied. */
+  agentThreads?: AgentThreadDeliveryDeps;
   createId: (prefix: string) => string;
   syncRegisteredLocalAgentsIfChanged: (reason: string) => Promise<void>;
   metadataStringValue: (metadata: Record<string, unknown> | undefined, key: string) => string | null;
@@ -306,6 +310,8 @@ export class BrokerDeliveryAcceptanceService {
       !input.channel.trim()
       || input.conversation.kind === "direct"
       || input.targetAgentId === input.requesterId
+      // An agent thread reports back to its DM with its own receipts.
+      || readAgentThreadPin(input.conversation.metadata)
     ) {
       return null;
     }
@@ -517,6 +523,11 @@ export class BrokerDeliveryAcceptanceService {
           : task.defaultAction ? { kind: "consult", blocking: false, replyExpectation: "optional", defaultAction: task.defaultAction, notificationPolicy: policy }
           : { kind: "need", blocking: true, replyExpectation: "required", question: payload.body,
             options: task.options, blockedReason: task.because, requestKind: task.permission ? "permission" : undefined, notificationPolicy: policy } } : {}) };
+    }
+    if (this.options.agentThreads) {
+      const plan = await planAgentThreadDelivery(payload, requesterId, this.options.agentThreads);
+      if (plan.kind !== "unchanged") payload = plan.payload;
+      if (plan.kind === "not_forked") this.options.warn?.(`[openscout-runtime] agent thread not opened: ${plan.reason}`);
     }
     const initialSnapshot = this.options.runtimeSnapshot();
     let completionEndpointId: string | undefined;
