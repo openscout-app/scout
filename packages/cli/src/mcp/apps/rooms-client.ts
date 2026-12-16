@@ -1,375 +1,118 @@
-import { App, applyDocumentTheme, applyHostStyleVariables } from "./host-bridge.ts";
-import { avatar, dot, esc, refreshButton, segRail } from "./ui-kit";
+/**
+ * The Messages card (`ui://scout/rooms.html`), shown by `message_inbox`,
+ * `message_channel`, `broker_feed`, `room_read`, `room_convene`,
+ * `chat_status` and `chat_catch_up`.
+ *
+ * It answers "what's new": the five latest messages, or for chat status the
+ * rooms this agent listens to. Replies go through the chat, not the card.
+ */
+import type { CallToolResult } from "./host-bridge.ts";
+import { Card, ROW_CAP, age, empty, header, more, plural, resultText, rows, runtimeUnavailable, skeleton, type Row, type Tone } from "./card.ts";
 
-type RoomMessage = {
-  id?: string;
-  messageId?: string;
-  senderId?: string;
-  author?: string;
-  actorId?: string;
-  from?: string;
-  channel?: string;
-  roomId?: string;
-  kind?: string;
-  body?: string;
-  text?: string;
-  summary?: string;
-  createdAt?: number;
-  ts?: number;
-  replyToMessageId?: string;
-};
+type Kind = "inbox" | "channel" | "feed" | "room" | "chat";
+type Message = Record<string, unknown>;
 
-type ChatSubscription = {
-  subscriptionId?: string;
-  id?: string;
-  roomName?: string;
-  channel?: string;
-  connected?: boolean;
-  state?: string;
-  pendingCount?: number;
-  unread?: number;
-  policy?: string;
-};
+let kind: Kind = "inbox";
+let scope: string | null = null;
+let items: Row[] = [];
+let total = 0;
+let failure: { text: string; down: boolean } | null = null;
+let ready = false;
 
-const app = new App({ name: "Scout Rooms & Inbox", version: "0.4.0" }, {});
+const card = new Card("Messages", draw);
 
-let view: "inbox" | "channel" | "feed" | "room" | "chat" = "inbox";
-let channelName = "shared";
-let roomId = "";
-let rawData: Record<string, any> = {};
-let replyToId: string | null = null;
-let draft = "";
-let loading = false;
-let sending = false;
-let notice: string | null = null;
-let stickToBottom = true;
-
-function relAge(ts?: number): string {
-  if (!ts) return "—";
-  const ms = ts > 1e12 ? ts : ts * 1000;
-  const sec = Math.max(0, Math.round((Date.now() - ms) / 1000));
-  if (sec < 60) return `${sec}s`;
-  if (sec < 3600) return `${Math.floor(sec / 60)}m`;
-  if (sec < 86400 * 3) return `${Math.floor(sec / 3600)}h`;
-  return `${Math.floor(sec / 86400)}d`;
+function str(value: unknown): string | null {
+  return typeof value === "string" && value.trim() ? value.trim() : null;
 }
 
-function toMs(ts: number): number {
-  return ts > 1e12 ? ts : ts * 1000;
-}
-
-function msgActions(id: string, idx: number, selected: boolean, canContext: boolean): string {
-  return `<div class="room-msg-actions">
-    <button class="btn btn-ghost" data-reply-id="${esc(id)}" type="button" aria-pressed="${selected}">${selected ? "Replying" : "Reply"}</button>
-    ${canContext ? `<button class="btn btn-ghost" data-pull-idx="${idx}" type="button" title="Attach to chat context">Pull</button>` : ""}
-  </div>`;
-}
-
-function extractMessages(data: Record<string, any>): RoomMessage[] {
-  if (Array.isArray(data.messages)) return data.messages;
-  if (Array.isArray(data.items)) return data.items;
-  if (Array.isArray(data.entries)) return data.entries;
-  if (data.room && Array.isArray(data.room.messages)) return data.room.messages;
-  return [];
-}
-
-function extractSubscriptions(data: Record<string, any>): ChatSubscription[] {
-  if (Array.isArray(data.subscriptions)) return data.subscriptions;
-  if (Array.isArray(data.rooms)) return data.rooms;
-  if (data.chatStatus && Array.isArray(data.chatStatus.subscriptions)) return data.chatStatus.subscriptions;
-  return [];
-}
-
-async function refresh(nextView?: "inbox" | "channel" | "feed" | "room" | "chat") {
-  if (nextView) view = nextView;
-  loading = true;
-  render();
-  try {
-    const res = await app.callServerTool({
-      name: "scout_rooms_snapshot",
-      arguments: {
-        view,
-        ...(channelName ? { channel: channelName } : {}),
-        ...(roomId ? { roomId } : {}),
-        limit: 30,
-      },
-    });
-    const sc = (res as any)?.structuredContent;
-    if (sc && typeof sc === "object") {
-      rawData = sc;
-      if (typeof sc.channel === "string" && sc.channel) channelName = sc.channel;
-      if (typeof sc.roomId === "string" && sc.roomId) roomId = sc.roomId;
-    }
-  } catch {
-    notice = "Unable to refresh rooms.";
-  } finally {
-    loading = false;
-    render();
+function when(m: Message): number | null {
+  for (const key of ["createdAt", "ts", "at", "updatedAt"]) {
+    const value = m[key];
+    if (typeof value === "number" && Number.isFinite(value)) return value < 1e12 ? value * 1000 : value;
+    if (typeof value === "string" && Number.isFinite(Date.parse(value))) return Date.parse(value);
   }
+  return null;
 }
 
-async function submitReply() {
-  const body = draft.trim();
-  if (!body || sending) return;
-  sending = true;
-  notice = null;
-  render();
-  try {
-    const res = await app.callServerTool({
-      name: "scout_rooms_reply",
-      arguments: {
-        ...(view === "room" && roomId ? { roomId } : { channel: channelName || "shared" }),
-        body,
-        ...(replyToId ? { replyTo: replyToId } : {}),
-      },
-    });
-    const sc = (res as any)?.structuredContent;
-    if (sc?.ok === false) {
-      notice = String(sc.detail ?? "Reply failed.");
-    } else {
-      draft = "";
-      replyToId = null;
-      notice = "Posted reply.";
-      await refresh();
-    }
-  } catch {
-    notice = "Could not send reply.";
-  } finally {
-    sending = false;
-    render();
-  }
+function messageRow(m: Message, showChannel: boolean): Row {
+  const severity = str(m.severity);
+  const tone: Tone = severity === "error" ? "bad" : severity === "warning" || severity === "attention" ? "need" : "idle";
+  return {
+    tone,
+    title: str(m.body) ?? str(m.text) ?? str(m.title) ?? str(m.summary) ?? "(no text)",
+    meta: [
+      str(m.senderId) ?? str(m.author) ?? str(m.actorId) ?? str(m.from) ?? str(m.agentId),
+      showChannel ? str(m.channel) : null,
+      str(m.title) && str(m.summary) ? str(m.summary) : null,
+    ],
+    age: age(when(m)),
+  };
 }
 
-function render() {
-  const root = document.getElementById("app");
-  if (!root) return;
-
-  const caps = app.getHostCapabilities() as Record<string, unknown> | undefined;
-  const canContext = Boolean(caps?.updateModelContext);
-  const messages = extractMessages(rawData);
-  const visible = messages.slice(-24);
-  const replyTarget = replyToId ? visible.find((m) => (m.id || m.messageId) === replyToId) : undefined;
-  const replyAuthor = replyTarget ? replyTarget.senderId || replyTarget.author || replyTarget.actorId || replyTarget.from || "" : "";
-  const subs = extractSubscriptions(rawData);
-  const heading =
-    view === "room" && roomId
-      ? `Room · ${roomId}`
-      : view === "channel"
-        ? `#${channelName}`
-        : view === "feed"
-          ? "Broker Feed"
-          : view === "chat"
-            ? "Enrolled Chat"
-            : "Scout Inbox";
-
-  root.innerHTML = `
-    <div class="flight-card">
-      <div class="flight-head">
-        <div class="head-left">
-          <span class="title" title="Scout Rooms">${esc(heading)}</span>
-          <span class="head-sub">${view === "chat" ? `${subs.length} rooms` : `${messages.length} messages`}</span>
-        </div>
-        <div class="head-right">
-          ${segRail([
-            { key: "inbox", label: "Inbox", active: view === "inbox", attr: "data-view" },
-            { key: "channel", label: `#${channelName}`, active: view === "channel", attr: "data-view" },
-            { key: "feed", label: "Feed", active: view === "feed", attr: "data-view" },
-            { key: "chat", label: "Chat", active: view === "chat", count: subs.length || undefined, attr: "data-view" },
-          ])}
-          ${refreshButton(loading)}
-        </div>
-      </div>
-
-      ${notice ? `<div class="flight-ids"><span class="muted">${esc(notice)}</span></div>` : ""}
-
-      <div class="flight-body">
-        ${
-          view === "chat"
-            ? subs.length
-              ? `<div class="section">
-                  ${subs
-                    .map((s) => {
-                      const label = s.roomName || s.channel || s.subscriptionId || s.id || "room";
-                      const pending = s.pendingCount ?? s.unread ?? 0;
-                      const ok = s.connected !== false && s.state !== "disconnected";
-                      return `
-                        <div class="ledger-row ledger-row-radar">
-                          <div class="cell-primary">
-                            ${dot(ok ? "ok" : "warn", ok && pending > 0)}
-                            <span class="row-label">${esc(label)}</span>
-                            ${s.policy ? `<span class="row-id-tag">${esc(s.policy)}</span>` : ""}
-                          </div>
-                          <span class="row-sub">${esc(s.state || (ok ? "listening" : "offline"))}</span>
-                          <span class="muted-dim col-r">${pending > 0 ? `${pending} pending` : "caught up"}</span>
-                        </div>
-                      `;
-                    })
-                    .join("")}
-                </div>`
-              : `<div class="empty">No enrolled Scout Chat rooms found.</div>`
-            : messages.length
-              ? `<div class="room-list" id="room-list">
-                  ${visible
-                    .map((m, idx) => {
-                      const id = m.id || m.messageId || `msg-${idx}`;
-                      const author = m.senderId || m.author || m.actorId || m.from || "agent";
-                      const text = m.body || m.text || m.summary || JSON.stringify(m);
-                      const ts = m.createdAt ?? m.ts;
-                      const selected = replyToId === id;
-                      const prev = idx > 0 ? visible[idx - 1] : undefined;
-                      const prevAuthor = prev ? prev.senderId || prev.author || prev.actorId || prev.from || "agent" : "";
-                      const prevTs = prev ? prev.createdAt ?? prev.ts : undefined;
-                      const cont = Boolean(prev && prevAuthor === author && !m.replyToMessageId && ts && prevTs && Math.abs(toMs(ts) - toMs(prevTs)) < 5 * 60_000);
-                      const parent = m.replyToMessageId ? visible.find((x) => (x.id || x.messageId) === m.replyToMessageId) : undefined;
-                      const parentAuthor = parent ? parent.senderId || parent.author || parent.actorId || parent.from || "" : "";
-                      return `
-                        <div class="room-msg ${cont ? "room-msg-cont" : ""} ${selected ? "selected room-msg-sel" : ""}" data-msg-id="${esc(id)}">
-                          ${avatar(author)}
-                          ${
-                            cont
-                              ? ""
-                              : `<div class="room-msg-head">
-                                  <div class="head-left">
-                                    <span class="agent" title="${esc(author)}">${esc(author)}</span>
-                                    ${m.channel && view !== "channel" ? `<span class="meta-tag">#${esc(m.channel)}</span>` : ""}
-                                    ${m.kind && m.kind !== "message" ? `<span class="meta-tag">${esc(m.kind)}</span>` : ""}
-                                    <span class="muted-dim">${esc(relAge(ts))}</span>
-                                  </div>
-                                  ${msgActions(id, idx, selected, canContext)}
-                                </div>`
-                          }
-                          ${
-                            m.replyToMessageId
-                              ? `<span class="reply-ref">reply to ${parentAuthor ? `<strong>${esc(parentAuthor)}</strong>` : `<span class="mono">${esc(m.replyToMessageId.slice(0, 8))}</span>`}</span>`
-                              : ""
-                          }
-                          <div class="room-msg-body">${esc(text)}</div>
-                          ${cont ? `<div class="room-msg-head" style="position:absolute;right:6px;top:2px;">${msgActions(id, idx, selected, canContext)}</div>` : ""}
-                        </div>
-                      `;
-                    })
-                    .join("")}
-                </div>`
-              : `<div class="empty">No messages in this view yet.</div>`
-        }
-      </div>
-
-      ${
-        view !== "chat"
-          ? `<form class="flight-dock" id="reply-form">
-              ${replyToId ? `<span class="dock-reply" title="Replying to ${esc(replyToId)}">↳ ${esc(replyAuthor || replyToId.slice(0, 8))}<button type="button" id="btn-clear-reply" aria-label="Cancel reply">×</button></span>` : ""}
-              <input class="flight-dock-input" id="reply-input" type="text" value="${esc(draft)}" placeholder="${replyToId ? "Write a threaded reply…" : `Message ${esc(view === "room" && roomId ? roomId : `#${channelName}`)}…`}" />
-              <button class="flight-dock-btn ${draft.trim() ? "" : "flight-dock-btn-idle"}" type="submit" ${sending ? "disabled" : ""}>${sending ? "Sending…" : "Post"}</button>
-            </form>`
-          : ""
-      }
-    </div>
-  `;
-
-  root.querySelectorAll<HTMLElement>("[data-view]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const v = btn.dataset.view as "inbox" | "channel" | "feed" | "chat";
-      void refresh(v);
-    });
-  });
-  document.getElementById("btn-refresh")?.addEventListener("click", () => void refresh());
-
-  root.querySelectorAll<HTMLElement>("[data-reply-id]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const id = btn.dataset.replyId || null;
-      replyToId = replyToId === id ? null : id;
-      render();
-      document.getElementById("reply-input")?.focus();
-    });
-  });
-
-  document.getElementById("btn-clear-reply")?.addEventListener("click", () => {
-    replyToId = null;
-    render();
-    document.getElementById("reply-input")?.focus();
-  });
-
-  const list = document.getElementById("room-list");
-  if (list) {
-    if (stickToBottom && !replyToId) list.scrollTop = list.scrollHeight;
-    list.addEventListener("scroll", () => {
-      stickToBottom = list.scrollHeight - list.scrollTop - list.clientHeight < 24;
-    }, { passive: true });
-  }
-
-  root.querySelectorAll<HTMLElement>("[data-pull-idx]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const m = visible[Number(btn.dataset.pullIdx)];
-      if (!m) return;
-      const author = m.senderId || m.author || m.actorId || m.from || "agent";
-      const body = m.body || m.text || m.summary || "";
-      void app.updateModelContext({ content: [{ type: "text", text: `Scout message from ${author}:\n${body}` }] }).catch(() => {});
-      notice = `Pulled message from ${author} into chat context.`;
-      render();
-    });
-  });
-
-  const input = document.getElementById("reply-input") as HTMLInputElement | null;
-  input?.addEventListener("input", () => {
-    draft = input.value;
-    const btn = document.querySelector<HTMLButtonElement>("#reply-form .flight-dock-btn");
-    btn?.classList.toggle("flight-dock-btn-idle", !draft.trim());
-  });
-  input?.addEventListener("keydown", (e) => {
-    if (e.key === "Escape" && replyToId) {
-      replyToId = null;
-      render();
-      document.getElementById("reply-input")?.focus();
-    }
-  });
-  document.getElementById("reply-form")?.addEventListener("submit", (e) => {
-    e.preventDefault();
-    void submitReply();
-  });
+function pick(sc: Record<string, any>): Kind {
+  if (sc._operation === "room_read" || sc._operation === "room_convene" || sc.room || sc.roomId) return "room";
+  if (sc.view === "chat_status" || sc.view === "chat_catch_up" || Array.isArray(sc.subscriptions)) return Array.isArray(sc.messages) ? "inbox" : "chat";
+  if (Array.isArray(sc.items) && !Array.isArray(sc.messages)) return "feed";
+  if (typeof sc.channel === "string" && !sc.senderId) return "channel";
+  return "inbox";
 }
 
-function hydrate(result: any) {
-  let sc = result?.structuredContent;
-  if (!sc && Array.isArray(result?.content)) {
-    const first = result.content.find((c: any) => c?.type === "text")?.text;
-    if (typeof first === "string" && first.trim().startsWith("{")) {
-      try { sc = JSON.parse(first); } catch {}
-    }
+function hydrate(result: CallToolResult): void {
+  ready = true;
+  if (result.isError) {
+    failure = { text: resultText(result, 240) || "Scout did not answer.", down: runtimeUnavailable(result) };
+    card.render();
+    return;
   }
-  if (!sc || typeof sc !== "object") return;
-  rawData = sc;
-  if (typeof sc.channel === "string" && sc.channel) channelName = sc.channel;
-  if (typeof sc.roomId === "string" && sc.roomId) roomId = sc.roomId;
-  if (sc._operation === "room_read" || sc._operation === "room_convene" || sc.room || sc.roomId) {
-    view = "room";
-  } else if (sc.view === "chat_status" || sc.view === "chat_catch_up" || Array.isArray(sc.subscriptions)) {
-    view = Array.isArray(sc.messages) ? "inbox" : "chat";
-  } else if (Array.isArray(sc.items) && !Array.isArray(sc.messages)) {
-    view = "feed";
-  } else if (typeof sc.channel === "string" && !sc.senderId) {
-    view = "channel";
+  failure = null;
+  const sc = (result.structuredContent ?? {}) as Record<string, any>;
+  kind = pick(sc);
+  if (kind === "chat") {
+    const subs: Message[] = sc.subscriptions ?? sc.rooms ?? sc.chatStatus?.subscriptions ?? [];
+    total = subs.length;
+    scope = str(sc.agentId);
+    items = subs.slice(0, ROW_CAP).map((s) => {
+      const unread = typeof s.pendingCount === "number" ? s.pendingCount : typeof s.unread === "number" ? s.unread : 0;
+      return {
+        tone: unread > 0 ? "need" : s.connected === false ? "off" : "idle",
+        title: str(s.roomName) ?? str(s.channel) ?? str(s.subscriptionId) ?? str(s.id) ?? "Room",
+        meta: [unread ? `${unread} unread` : "caught up", str(s.state), str(s.policy)],
+      } satisfies Row;
+    });
   } else {
-    view = "inbox";
+    const list: Message[] = (kind === "feed" ? sc.items : sc.messages ?? sc.items ?? sc.entries ?? sc.room?.messages) ?? [];
+    const sorted = [...list].sort((a, b) => (when(b) ?? 0) - (when(a) ?? 0));
+    total = sorted.length;
+    scope = kind === "room" ? str(sc.room?.name) ?? str(sc.room?.title) ?? str(sc.roomId) : kind === "channel" ? str(sc.channel) : kind === "feed" ? "activity" : "inbox";
+    items = sorted.slice(0, ROW_CAP).map((m) => messageRow(m, kind === "inbox" || kind === "feed"));
   }
-  render();
+  card.render();
 }
 
-app.ontoolinput = () => {
-  loading = true;
-  render();
-};
-app.ontoolresult = (result) => {
-  loading = false;
-  hydrate(result);
-};
-app.onhostcontextchanged = (ctx) => {
-  if (ctx.theme) applyDocumentTheme(ctx.theme);
-  if (ctx.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
-};
+function openPath(): string {
+  if (kind === "inbox") return "/inbox";
+  if (kind === "feed") return "/activity";
+  return "/chats";
+}
 
-void app.connect().then(() => {
-  const ctx = app.getHostContext();
-  if (ctx?.theme) applyDocumentTheme(ctx.theme);
-  if (ctx?.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
-  render();
-});
+function draw(): string {
+  if (failure) {
+    if (failure.down) return card.noRuntime("Messages");
+    return header("Messages") + empty("Scout could not read messages.", failure.text) + card.footer(null, [openAction()]);
+  }
+  if (!ready) return header("Messages", null, "reading…") + skeleton(3);
+  const name = kind === "chat" ? "Chat" : kind === "feed" ? "Activity" : "Messages";
+  const body = items.length
+    ? rows(items) + (total > ROW_CAP ? more(`+ ${total - ROW_CAP} more`) : "")
+    : empty(kind === "chat" ? "Not listening to any room." : "Nothing new.", kind === "chat" ? null : "No messages here yet.");
+  const note = kind === "chat" ? null : total ? plural(total, kind === "feed" ? "item" : "message") : null;
+  return header(name, scope) + body + card.footer(note, [openAction()]);
+}
+
+function openAction() {
+  const url = card.page(openPath());
+  const label = kind === "inbox" ? "Open inbox" : kind === "feed" ? "Open activity" : "Open conversation";
+  return card.linkable(url) ? { id: "open", label, primary: true, run: () => card.open(url) } : null;
+}
+
+card.start({ result: hydrate });

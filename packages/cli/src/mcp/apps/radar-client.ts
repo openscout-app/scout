@@ -1,556 +1,453 @@
-import { App, applyDocumentTheme, applyHostStyleVariables } from "./host-bridge.ts";
+/**
+ * The Radar, Session and Hosts cards (`ui://scout/radar.html`), shown by
+ * `session_radar`, `session_peek` and `host_list`.
+ *
+ * Radar answers "who needs me, what's running" in at most five rows. Peek reads
+ * one selected session in place. Everything else opens in Scout.
+ */
+import type { CallToolResult, ToolInput } from "./host-bridge.ts";
 import {
-  briefActionRows,
-  extractRadarSessions,
-  formatRadarAge,
-  normalizeRadarSession,
-  pathBasename,
-  sessionHeadline,
-  sessionLabel,
-  sessionRef,
-  sessionState,
-  type MeshMachine,
-  type RadarSession,
-} from "./radar-normalize";
-import { avatar, branchTag, dot, esc, hostTag, refreshButton, segRail } from "./ui-kit";
+  Card,
+  ROW_CAP,
+  age,
+  clock,
+  empty,
+  esc,
+  group,
+  header,
+  more,
+  plural,
+  resultText,
+  rows,
+  runtimeUnavailable,
+  skeleton,
+  type Action,
+  type Row,
+  type Tone,
+} from "./card.ts";
+import { harnessKey, harnessName } from "./ui-kit.ts";
 
-type SessionBrief = {
-  title?: string;
-  ref?: string;
-  harness?: string;
-  nodeId?: string;
-  state?: string;
-  activity?: string;
-  repo?: string;
-  branch?: string;
-  goal?: string;
-  latestIntent?: string;
+type Activity = { state?: string; lastActivityAt?: number | null; ageSeconds?: number | null };
+type Identity = { nodeId?: string; harness?: string; nativeSessionId?: string };
+
+/** One session row, from a one-host radar, the fleet radar or the file sweep. */
+type Session = {
+  identity?: Identity;
+  host?: string;
+  local?: boolean;
+  title?: string | null;
+  cwd?: string | null;
+  repoName?: string | null;
+  branch?: string | null;
+  activity?: Activity;
+  headline?: string | null;
+  goal?: string | null;
+  approval?: string | null;
   blockers?: string[];
-  touchedFiles?: string[];
-  recentActions?: unknown[];
+  hasBlocker?: boolean;
+  parentSessionId?: string | null;
+  agentNickname?: string | null;
 };
 
-const BRIEF_SCHEMA = "scout.session-brief/v1";
+type Brief = {
+  identity?: Identity;
+  title?: string | null;
+  cwd?: string | null;
+  activity?: Activity;
+  workspace?: { repoName?: string | null; branch?: string | null; changedCount?: number; dirtyFiles?: string[] };
+  goal?: string | null;
+  latestIntent?: string | null;
+  recentActions?: Array<{ tool?: string; target?: string | null; status?: string; at?: number | null }>;
+  blockers?: string[];
+};
 
-function isBriefPayload(sc: Record<string, any>): boolean {
-  if (sc.schema === BRIEF_SCHEMA) return true;
-  // Older producers: a single session with a goal field (string or null) and no list.
-  return "goal" in sc && !Array.isArray(sc.sessions) && !Array.isArray(sc.machines) && !Array.isArray(sc.workingNow);
+type Machine = {
+  host?: string;
+  nodeName?: string | null;
+  local?: boolean;
+  reach?: "answering" | "no_answer";
+  activity?: { agents?: number; working?: number; liveSessions?: number; runningWork?: number };
+  projects?: { total?: number };
+  error?: string;
+  next?: string;
+};
+
+/** What a runtime-free Radar server says about its sweep, in the result's `_meta`. */
+type Sweep = { read?: string; open?: number };
+const SWEEP_META_KEY = "openscout/sweep";
+
+type View =
+  | { kind: "loading"; what: "radar" | "session" | "hosts" }
+  | { kind: "radar"; scope: string; at: number; fleet: boolean; sessions: Session[]; nodeId: string | null; total: number; sweep: Sweep | null; gaps: string[] }
+  | { kind: "session"; brief: Brief; host: string | null; fromRadar: boolean }
+  | { kind: "hosts"; machines: Machine[]; at: number }
+  | { kind: "error"; what: "radar" | "session" | "hosts"; text: string; down: boolean };
+
+let view: View = { kind: "loading", what: "radar" };
+/** The radar a Peek came from, so Back returns to it. */
+let radar: Extract<View, { kind: "radar" }> | null = null;
+let input: Record<string, unknown> = {};
+let busy = false;
+
+const card = new Card("Radar", draw);
+
+function str(value: unknown): string | null {
+  return typeof value === "string" && value.trim() ? value.trim() : null;
 }
 
-/** Flattens a `scout.session-brief/v1` payload into the fields the brief block renders. */
-function normalizeBrief(sc: Record<string, any>, requestedRef?: string): SessionBrief {
-  const session = normalizeRadarSession(sc);
+function harnessLabel(raw: string | null | undefined): string | null {
+  const key = harnessKey(raw);
+  return key ? harnessName(key) : str(raw);
+}
+
+function needsYou(s: Session): boolean {
+  return s.activity?.state === "waiting_for_approval" || Boolean(s.approval);
+}
+
+function working(s: Session): boolean {
+  return s.activity?.state === "working";
+}
+
+function toneOf(s: Session): Tone {
+  if (needsYou(s)) return "need";
+  if (working(s)) return "work";
+  if (s.activity?.state === "errored") return "bad";
+  return "idle";
+}
+
+function ageOf(activity: Activity | undefined): string {
+  if (typeof activity?.lastActivityAt === "number") return age(activity.lastActivityAt);
+  if (typeof activity?.ageSeconds === "number") return age(Date.now() - activity.ageSeconds * 1000);
+  return "";
+}
+
+function repoAt(repo: string | null | undefined, branch: string | null | undefined, cwd?: string | null): string | null {
+  const name = str(repo) ?? (str(cwd) ? String(cwd).replace(/\/+$/u, "").split("/").pop() ?? null : null);
+  if (!name) return str(branch);
+  return str(branch) ? `${name} @ ${branch}` : name;
+}
+
+/** The exact ref `session_peek` takes: `<nodeId>/<harness>/<nativeSessionId>`. */
+function exactRef(s: Session, nodeId: string | null): string | null {
+  const id = s.identity;
+  const node = str(id?.nodeId) ?? nodeId;
+  if (!node || !str(id?.harness) || !str(id?.nativeSessionId)) return null;
+  return `${node}/${id!.harness}/${id!.nativeSessionId}`;
+}
+
+/** The Scout page for one session; remote sessions keep their machine. */
+function sessionPath(identity: Identity | undefined, host: string | null): string | null {
+  const harness = harnessKey(identity?.harness) ?? str(identity?.harness);
+  const native = str(identity?.nativeSessionId);
+  if (!harness || !native) return null;
+  const ref = encodeURIComponent(`session:${harness}:${native}`);
+  return host ? `/sessions/hosts/${encodeURIComponent(host)}/${ref}` : `/sessions/${ref}`;
+}
+
+function rowOf(s: Session, fleet: boolean): Row {
+  const title = str(s.headline) ?? str(s.title) ?? str(s.goal) ?? str(s.agentNickname) ?? repoAt(s.repoName, s.branch, s.cwd) ?? "Session";
+  const waitingFor = str(s.approval) ?? (needsYou(s) ? str(s.blockers?.[0]) : null);
   return {
-    ref: session.ref || requestedRef,
-    title: session.title?.trim(),
-    harness: session.harness,
-    nodeId: session.nodeId,
-    state: session.state,
-    repo: session.repo,
-    branch: session.branch ?? undefined,
-    goal: session.goal ?? undefined,
-    latestIntent: session.latestIntent ?? undefined,
-    blockers: session.blockers ?? [],
-    touchedFiles: Array.isArray(sc.touchedFiles)
-      ? sc.touchedFiles.map((f: any) => (typeof f === "string" ? f : f?.path)).filter((f: unknown): f is string => typeof f === "string")
-      : [],
-    recentActions: Array.isArray(sc.recentActions) ? sc.recentActions : [],
+    key: s.identity?.nativeSessionId ? `${s.host ?? ""}|${s.identity.harness}|${s.identity.nativeSessionId}` : undefined,
+    tone: toneOf(s),
+    title,
+    meta: [
+      harnessLabel(s.identity?.harness),
+      repoAt(s.repoName, s.branch, s.cwd),
+      s.parentSessionId ? "subagent" : null,
+      fleet && s.host && !s.local ? s.host : null,
+    ],
+    detail: waitingFor,
+    age: ageOf(s.activity),
   };
 }
 
-function resultError(result: any): string | null {
-  if (!result?.isError) return null;
-  const text = Array.isArray(result.content) ? result.content.find((c: any) => c?.type === "text")?.text : null;
-  return typeof text === "string" && text.trim() ? text.trim().slice(0, 300) : "Scout could not read this session.";
+function sweepOf(result: CallToolResult): Sweep | null {
+  const raw = (result._meta as Record<string, unknown> | undefined)?.[SWEEP_META_KEY] as Record<string, unknown> | undefined;
+  if (!raw || typeof raw !== "object") return null;
+  return {
+    read: str(raw.read)?.slice(0, 400) ?? undefined,
+    open: typeof raw.open === "number" ? raw.open : undefined,
+  };
 }
 
-const app = new App({ name: "Scout Radar & Mesh", version: "0.4.0" }, {});
-
-let mode: "local" | "fleet" | "hosts" | "brief" = "local";
-let rawData: Record<string, any> = {};
-let expandedRef: string | null = null;
-let requestedRef: string | undefined;
-let requestedHost: string | undefined;
-let peekCache = new Map<string, SessionBrief>();
-let peekLoadingRef: string | null = null;
-let loading = false;
-let notice: string | null = null;
-let nudgeDraft = "";
-
-function toneForState(state: string): "ok" | "run" | "warn" | "err" | "muted" {
-  const s = state.toLowerCase();
-  if (s.includes("wait") || s.includes("block") || s.includes("approval") || s.includes("need")) return "warn";
-  if (s.includes("work") || s.includes("run") || s.includes("active") || s.includes("streaming")) return "run";
-  if (s.includes("fail") || s.includes("err") || s.includes("offline") || s.includes("unreach")) return "err";
-  if (s.includes("done") || s.includes("complete") || s.includes("online") || s.includes("ready")) return "ok";
-  return "muted";
-}
-
-function extractMachines(data: Record<string, any>): MeshMachine[] {
-  if (Array.isArray(data.machines)) return data.machines;
-  if (Array.isArray(data.hosts)) return data.hosts;
-  if (Array.isArray(data.nodes)) return data.nodes;
-  return [];
-}
-
-function openFileInTab(filePath: string) {
-  if (!filePath.startsWith("/")) return;
-  void app
-    .request(
-      {
-        method: "com.google.antigravity/toggle-aux-pane",
-        params: { tabType: "fileView", uri: `file://${filePath}` },
-      },
-    )
-    .catch(() => {});
-}
-
-function attachContext(text: string, label = "Attached to next chat message.") {
-  void app.updateModelContext({ content: [{ type: "text", text }] }).catch(() => {});
-  notice = label;
-  render();
-}
-
-async function refresh(nextMode?: "local" | "fleet" | "hosts") {
-  if (nextMode) mode = nextMode;
-  const brief = mode === "brief" ? normalizeBrief(rawData, requestedRef) : null;
-  notice = null;
-  loading = true;
-  render();
-  try {
-    if (brief) {
-      if (!brief.ref) {
-        notice = "No session reference available to refresh.";
-        return;
-      }
-      const updated = await readBrief(brief.ref, brief.nodeId ?? requestedHost);
-      if (updated) rawData = updated;
-    } else {
-      const res = await app.callServerTool({
-        name: "scout_radar_snapshot",
-        arguments: { mode, limit: 20 },
-      });
-      const sc = (res as any)?.structuredContent;
-      if (res.isError || !sc || typeof sc !== "object" || sc.ok === false) throw new Error("No radar data");
-      peekCache.clear();
-      expandedRef = null;
-      rawData = sc;
+function fromRadar(sc: Record<string, any>, result: CallToolResult): View {
+  if (Array.isArray(sc.workingNow) || Array.isArray(sc.waitingOnOperator)) {
+    const sessions: Session[] = [...(sc.waitingOnOperator ?? []), ...(sc.workingNow ?? [])];
+    for (const group of Array.isArray(sc.recentlyFinished) ? sc.recentlyFinished : []) {
+      if (group?.session) sessions.push(group.session);
     }
-  } catch {
-    notice = "Unable to refresh radar.";
-  } finally {
-    loading = false;
-    render();
-  }
-}
-
-async function readBrief(ref: string, host?: string): Promise<Record<string, any> | null> {
-  const res = await app.callServerTool({
-    name: "scout_session_peek",
-    arguments: { ref, ...(host ? { on: host } : {}) },
-  });
-  const err = resultError(res);
-  const sc = res.structuredContent;
-  if (err || !sc || typeof sc !== "object" || ("ok" in sc && sc.ok === false) || !isBriefPayload(sc)) {
-    notice = err ?? "Unable to read that session's brief.";
-    return null;
-  }
-  return sc;
-}
-
-async function togglePeek(ref: string, host?: string) {
-  if (expandedRef === ref) {
-    expandedRef = null;
-    render();
-    return;
-  }
-  expandedRef = ref;
-  if (peekCache.has(ref)) {
-    render();
-    return;
-  }
-  peekLoadingRef = ref;
-  render();
-  try {
-    const sc = await readBrief(ref, host);
-    if (sc) peekCache.set(ref, normalizeBrief(sc, ref));
-  } catch {
-    notice = "Unable to read that session's brief.";
-  } finally {
-    peekLoadingRef = null;
-    render();
-  }
-}
-
-function renderBriefActions(actions: unknown[]): string {
-  const rows = briefActionRows(actions);
-  if (!rows.length) return "";
-  const isFailure = (row: typeof rows[number]) => /^(failed|error|denied)$/i.test(row.status);
-  const rowHtml = (row: typeof rows[number]) => {
-    const failed = isFailure(row);
-    const running = row.status === "running";
-    const kind = row.kind === "file_change" ? "edit" : row.kind;
-    const label = failed || running ? row.status : row.detailed && row.kind === "tool_call" ? row.tool || kind : kind;
-    const tone = failed ? "tone-err" : running ? "tone-run" : "";
-    const count = row.count > 1 ? ` ×${row.count}` : "";
-    return `<div class="tail-row"><span class="tail-ts">${failed ? "!" : "·"}</span><span class="tail-kind"><span class="${tone}">${esc(label)}</span></span><span class="tail-msg" title="${esc(row.tool)}">${esc(row.text)}${count}</span></div>`;
-  };
-  const last = rows[rows.length - 1]!;
-  const previous = rows.slice(0, -1);
-  const detail = !last.detailed ? previous.filter(row => row.detailed).at(-1) : undefined;
-  const earlier = previous.filter(row => row !== detail);
-  const count = earlier.reduce((sum, row) => sum + row.count, 0);
-  const failures = earlier.filter(isFailure).reduce((sum, row) => sum + row.count, 0);
-  const warning = failures ? ` · <span class="tone-err">${failures} failed</span>` : "";
-  return `<div class="tail">${detail ? rowHtml(detail) : ""}${rowHtml(last)}
-    ${count ? `<details><summary>${count} earlier action${count === 1 ? "" : "s"}${warning}</summary>${earlier.map(rowHtml).join("")}</details>` : ""}
-  </div>`;
-}
-
-function renderBriefBlock(brief: SessionBrief, canContext: boolean, canMessage: boolean): string {
-  const files = brief.touchedFiles ?? [];
-  const blockers = brief.blockers ?? [];
-  const ref = brief.ref;
-  const repo = brief.repo ? pathBasename(brief.repo) : "";
-  return `
-    <div class="inspector brief">
-      <div class="kv-grid">
-        ${brief.title && brief.title !== brief.goal ? `<span class="kv-k">Task</span><strong class="kv-v kv-prose">${esc(brief.title)}</strong>` : ""}
-        ${brief.goal ? `<span class="kv-k">Goal</span><span class="kv-v kv-prose">${esc(brief.goal)}</span>` : ""}
-        ${brief.latestIntent ? `<span class="kv-k">Latest</span><span class="kv-v kv-prose">${esc(brief.latestIntent)}</span>` : ""}
-        ${repo || brief.branch ? `<span class="kv-k">Repo</span><span class="kv-v"><span class="tag-row">${repo ? `<span>${esc(repo)}</span>` : ""}${branchTag(brief.branch)}</span></span>` : ""}
-        ${brief.harness || brief.nodeId ? `<span class="kv-k">Runs</span><span class="kv-v"><span class="tag-row">${brief.harness ? `<span>${esc(brief.harness)}</span>` : ""}${hostTag(brief.nodeId ?? "")}</span></span>` : ""}
-        ${ref ? `<span class="kv-k">Ref</span><span class="kv-v" title="${esc(ref)}">${esc(ref.length > 24 ? "…" + ref.slice(-10) : ref)}</span>` : ""}
-      </div>
-      ${blockers.length ? `<div class="err-quote">${blockers.map((b) => `• ${esc(b)}`).join("\n")}</div>` : ""}
-      ${
-        files.length
-          ? `<div class="files">
-              ${files.slice(0, 8).map((f) => `<button class="pill" data-open-file="${esc(f)}" type="button" title="${esc(f)}">${esc(pathBasename(f))}</button>`).join("")}
-              ${files.length > 8 ? `<span class="muted-dim">+${files.length - 8}</span>` : ""}
-            </div>`
-          : ""
-      }
-      ${renderBriefActions(brief.recentActions ?? [])}
-      ${
-        ref && (canContext || canMessage)
-          ? `<div class="inline-actions">
-              ${canContext ? `<button class="btn" data-attach-ref="${esc(ref)}" type="button">Attach brief</button>` : ""}
-              ${canMessage ? `<button class="btn btn-ghost" data-nudge-ref="${esc(ref)}" type="button">Ask in chat</button>` : ""}
-            </div>`
-          : ""
-      }
-    </div>
-  `;
-}
-
-const GROUP_TONE: Record<string, { tone: string; cls: string }> = {
-  "Waiting on Operator": { tone: "warn", cls: "radar-group-waiting" },
-  "Working Now": { tone: "run", cls: "radar-group-working" },
-  "Recent Sessions": { tone: "muted", cls: "radar-group-recent" },
-};
-
-function renderSessionRows(title: string, list: RadarSession[], canContext: boolean, canMessage: boolean): string {
-  if (!list.length) return "";
-  return `
-    <div class="section radar-group ${GROUP_TONE[title]?.cls ?? ""}">
-      <div class="sec-bar"><span class="sec-head sec-head-dot">${dot(GROUP_TONE[title]?.tone ?? "muted", title === "Working Now")}${esc(title)}</span><span class="muted-dim">${list.length}</span></div>
-      <div class="ledger-rule"></div>
-      ${list
-        .map((s) => {
-          const ref = sessionRef(s);
-          const st = sessionState(s);
-          const tone = toneForState(st);
-          const label = sessionLabel(s);
-          const host = s.machine || s.host || s.nodeId || "";
-          const headline = sessionHeadline(s);
-          const isOpen = expandedRef === ref;
-          const brief = peekCache.get(ref);
-          const live = tone === "run";
-          return `
-            <div class="ledger-row ledger-row-radar ${isOpen ? "selected" : ""}" data-peek-ref="${esc(ref)}" data-peek-host="${esc(host)}" role="button" tabindex="0" aria-expanded="${isOpen}">
-              <div class="cell-primary">
-                <svg class="chev ${isOpen ? "chev-open" : ""}" viewBox="0 0 10 10" aria-hidden="true"><path d="M3.5 2l3 3-3 3" stroke="currentColor" stroke-width="1.3" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>
-                ${dot(tone, live)}
-                <span class="row-label" title="${esc(ref)}">${esc(label)}</span>
-              </div>
-              <div class="radar-row-main">
-                <span class="row-sub" title="${esc(headline)}">${esc(headline)}</span>
-                ${host || s.branch ? `<span class="tag-row">${hostTag(host)}${branchTag(s.branch ?? undefined)}</span>` : ""}
-              </div>
-              <span class="muted-dim col-r" title="${live ? "active" : "last activity"}">${esc(formatRadarAge(s.updatedAt ?? s.lastActivityAt, s.ageSeconds))}</span>
-            </div>
-            ${
-              isOpen
-                ? peekLoadingRef === ref
-                  ? `<div class="inspector brief"><div class="empty">Loading session brief…</div></div>`
-                  : renderBriefBlock(
-                      brief ?? {
-                        ref,
-                        harness: s.harness,
-                        nodeId: host || undefined,
-                        repo: s.repo || s.project,
-                        branch: s.branch ?? undefined,
-                        goal: (s.goal || s.headline || s.title) ?? undefined,
-                        latestIntent: s.latestIntent ?? undefined,
-                        blockers: s.blockers,
-                        touchedFiles: s.touchedFiles || s.changedFiles,
-                      },
-                      canContext,
-                      canMessage,
-                    )
-                : ""
-            }
-          `;
-        })
-        .join("")}
-    </div>
-  `;
-}
-
-function renderMachines(machines: MeshMachine[], canContext: boolean, canMessage: boolean): string {
-  if (!machines.length) {
-    return `<div class="empty">No mesh hosts reported.</div>`;
-  }
-  return `
-    <div class="section">
-      <div class="sec-bar"><span class="sec-head">Mesh Hosts</span><span class="muted-dim">${machines.length}</span></div>
-      <div class="ledger-rule"></div>
-      ${machines
-        .map((m) => {
-          const name = m.host || m.name || m.hostName || m.nodeId || m.id || "host";
-          const online = m.reachable !== false && m.online !== false && m.status !== "unavailable" && !m.reason;
-          const tone = online ? "ok" : "err";
-          const projects = (m.projects ?? []).slice(0, 6);
-          return `
-            <div class="host-card">
-              <div class="head">
-                <div class="head-left">
-                  ${avatar(name, "avatar-sm")}
-                  <span class="agent">${esc(name)}</span>
-                  ${m.local || m.isLocal ? `<span class="host-tag host-tag-local">local</span>` : ""}
-                  <span class="state-cell tone-${tone}">${dot(tone)}<span class="muted-dim">${esc(online ? (m.status || "online") : (m.reason || "unreachable"))}${typeof m.activeCount === "number" && m.activeCount > 0 ? ` · ${m.activeCount} active` : ""}</span></span>
-                </div>
-                <div class="head-right">
-                  ${canContext ? `<button class="btn btn-ghost" data-attach-host="${esc(name)}" type="button">Attach</button>` : ""}
-                  ${canMessage ? `<button class="btn btn-ghost" data-ask-host="${esc(name)}" type="button">Target</button>` : ""}
-                </div>
-              </div>
-              ${
-                projects.length
-                  ? `<div class="files">
-                      ${projects
-                        .map((p) => {
-                          const path = typeof p === "string" ? p : (p.path || p.name || "");
-                          const label = typeof p === "string" ? pathBasename(p) : (p.name || pathBasename(path));
-                          return `<button class="pill" data-attach-path="${esc(path)}" type="button" title="${esc(path)}">${esc(label)}</button>`;
-                        })
-                        .join("")}
-                    </div>`
-                  : ""
-              }
-            </div>
-          `;
-        })
-        .join("")}
-    </div>
-  `;
-}
-
-function render() {
-  const root = document.getElementById("app");
-  if (!root) return;
-
-  const caps = app.getHostCapabilities() as Record<string, unknown> | undefined;
-  const canContext = Boolean(caps?.updateModelContext);
-  const canMessage = Boolean(caps?.message);
-
-  const isSingleBrief = mode === "brief";
-  const { waiting, working, recent } = extractRadarSessions(rawData);
-  const machines = extractMachines(rawData);
-  const totalSessions = waiting.length + working.length + recent.length;
-
-  root.innerHTML = `
-    <div class="flight-card">
-      <div class="flight-head">
-        <div class="head-left">
-          ${working.length ? dot("run", true) : waiting.length ? dot("warn") : ""}
-          <span class="title">Scout Radar</span>
-          <span class="head-sub">${isSingleBrief ? "brief" : `${working.length ? `${working.length} live · ` : ""}${totalSessions} sessions${machines.length ? ` · ${machines.length} hosts` : ""}`}</span>
-        </div>
-        <div class="head-right">
-          ${segRail([
-            { key: "local", label: "Local", active: mode === "local", attr: "data-mode" },
-            { key: "fleet", label: "Fleet", active: mode === "fleet", attr: "data-mode" },
-            { key: "hosts", label: "Hosts", active: mode === "hosts", count: machines.length || undefined, attr: "data-mode" },
-          ])}
-          ${refreshButton(loading)}
-        </div>
-      </div>
-
-      ${notice ? `<div class="flight-ids"><span class="muted">${esc(notice)}</span></div>` : ""}
-
-      <div class="flight-body">
-        ${
-          isSingleBrief
-            ? renderBriefBlock(normalizeBrief(rawData, requestedRef), canContext, canMessage)
-            : mode === "hosts"
-              ? renderMachines(machines, canContext, canMessage)
-              : `
-                ${renderSessionRows("Waiting on Operator", waiting, canContext, canMessage)}
-                ${renderSessionRows("Working Now", working, canContext, canMessage)}
-                ${renderSessionRows("Recent Sessions", recent, canContext, canMessage)}
-                ${!totalSessions && !loading && !notice ? `<div class="empty">No sessions in this window. Run a Codex task locally, then refresh. You can also review a plan in Scout Canvas.</div>` : ""}
-                ${machines.length > 0 && mode === "fleet" ? renderMachines(machines, canContext, canMessage) : ""}
-              `
-        }
-      </div>
-
-      ${
-        canMessage
-          ? `<form class="flight-dock" id="dock-form">
-              <input class="flight-dock-input" id="dock-input" type="text" value="${esc(nudgeDraft)}" placeholder="Ask about these sessions…" />
-              <button class="flight-dock-btn ${nudgeDraft.trim() ? "" : "flight-dock-btn-idle"}" type="submit">Send</button>
-            </form>`
-          : ""
-      }
-    </div>
-  `;
-
-  root.querySelectorAll<HTMLElement>("[data-mode]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const m = btn.dataset.mode as "local" | "fleet" | "hosts";
-      void refresh(m);
-    });
-  });
-
-  document.getElementById("btn-refresh")?.addEventListener("click", () => void refresh());
-
-  root.querySelectorAll<HTMLElement>("[data-peek-ref]").forEach((row) => {
-    const toggle = () => {
-      const ref = row.dataset.peekRef;
-      if (ref) void togglePeek(ref, row.dataset.peekHost || undefined).then(() => {
-        root.querySelector<HTMLElement>(`[data-peek-ref="${CSS.escape(ref)}"]`)?.focus({ preventScroll: true });
-      });
+    const gaps = (Array.isArray(sc.cantSee) ? sc.cantSee : [])
+      .map((gap: any) => (str(gap?.host) && str(gap?.why) ? `${gap.host}: ${gap.why}` : null))
+      .filter((gap: string | null): gap is string => gap !== null);
+    const machines = Array.isArray(sc.machines) ? sc.machines.length : 0;
+    return {
+      kind: "radar",
+      scope: machines ? plural(machines, "machine") : "all machines",
+      at: typeof sc.scannedAt === "number" ? sc.scannedAt : Date.now(),
+      fleet: true,
+      sessions,
+      nodeId: null,
+      total: sessions.length,
+      sweep: null,
+      gaps,
     };
-    row.addEventListener("click", toggle);
-    row.addEventListener("keydown", (e) => {
-      if (e.key === "Enter" || e.key === " ") {
-        e.preventDefault();
-        toggle();
-      }
-    });
-  });
-
-  root.querySelectorAll<HTMLElement>("[data-open-file]").forEach((btn) => {
-    btn.addEventListener("click", (e) => {
-      e.stopPropagation();
-      const p = btn.dataset.openFile;
-      if (p) openFileInTab(p);
-    });
-  });
-
-  root.querySelectorAll<HTMLElement>("[data-attach-ref]").forEach((btn) => {
-    btn.addEventListener("click", (e) => {
-      e.stopPropagation();
-      const ref = btn.dataset.attachRef ?? "";
-      const brief = mode === "brief" ? rawData : peekCache.get(ref) ?? rawData;
-      attachContext(`Scout session ${ref}:\n${JSON.stringify(brief, null, 2)}`, `Attached brief for ${ref}.`);
-    });
-  });
-
-  root.querySelectorAll<HTMLElement>("[data-nudge-ref]").forEach((btn) => {
-    btn.addEventListener("click", (e) => {
-      e.stopPropagation();
-      const ref = btn.dataset.nudgeRef ?? "";
-      void app.sendMessage({ role: "user", content: [{ type: "text", text: `Inspect and follow up on Scout session ${ref}.` }] }).catch(() => {});
-    });
-  });
-
-  root.querySelectorAll<HTMLElement>("[data-attach-host]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const host = btn.dataset.attachHost ?? "";
-      attachContext(`Target Scout mesh host: ${host}`, `Attached host ${host}.`);
-    });
-  });
-
-  root.querySelectorAll<HTMLElement>("[data-ask-host]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const host = btn.dataset.askHost ?? "";
-      void app.sendMessage({ role: "user", content: [{ type: "text", text: `Route the next task to Scout host ${host}.` }] }).catch(() => {});
-    });
-  });
-
-  root.querySelectorAll<HTMLElement>("[data-attach-path]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const p = btn.dataset.attachPath ?? "";
-      attachContext(`Project path: ${p}`, `Attached ${pathBasename(p)}.`);
-    });
-  });
-
-  const input = document.getElementById("dock-input") as HTMLInputElement | null;
-  input?.addEventListener("input", () => {
-    nudgeDraft = input.value;
-  });
-  document.getElementById("dock-form")?.addEventListener("submit", (e) => {
-    e.preventDefault();
-    const text = nudgeDraft.trim();
-    if (!text) return;
-    nudgeDraft = "";
-    render();
-    void app.sendMessage({ role: "user", content: [{ type: "text", text }] }).catch(() => {});
-  });
+  }
+  const sessions: Session[] = Array.isArray(sc.sessions) ? sc.sessions : [];
+  const on = str(input.on);
+  const gaps = sc.availability === "partial" && Array.isArray(sc.sources) ? sourceGaps(sc.sources) : [];
+  return {
+    kind: "radar",
+    scope: on ?? "this machine",
+    at: typeof sc.scannedAt === "number" ? sc.scannedAt : Date.now(),
+    fleet: false,
+    sessions,
+    nodeId: str(sc.nodeId),
+    total: typeof sc.totalMatched === "number" ? sc.totalMatched : sessions.length,
+    sweep: sweepOf(result),
+    gaps,
+  };
 }
 
-function hydrate(result: any) {
-  const err = resultError(result);
-  if (err) {
-    // A failed tool call is not an empty radar: show why and keep prior data.
-    notice = err;
-    render();
+/** "Still scanning: Claude Code, Cursor +3" and "Could not read: Pi", for a partial radar. */
+function sourceGaps(sources: Array<{ harness?: string; availability?: string }>): string[] {
+  const names = (state: (a: string | undefined) => boolean) => sources
+    .filter((source) => state(source?.availability))
+    .map((source) => harnessLabel(source?.harness) ?? "a harness");
+  const list = (label: string, all: string[]) =>
+    all.length ? `${label}: ${all.slice(0, 3).join(", ")}${all.length > 3 ? ` +${all.length - 3}` : ""}` : null;
+  return [
+    list("Still scanning", names((a) => a === "not_scanned")),
+    list("Could not read", names((a) => a === "unavailable" || a === "unknown")),
+  ].filter((line): line is string => line !== null);
+}
+
+function hydrate(result: CallToolResult): void {
+  busy = false;
+  const what = view.kind === "loading" ? view.what : guessWhat(input);
+  if (result.isError) {
+    view = { kind: "error", what, text: firstSentence(resultText(result)) || "Scout could not read this.", down: runtimeUnavailable(result) };
+    card.render();
     return;
   }
-  notice = null;
-  let sc = result?.structuredContent;
-  if (!sc && Array.isArray(result?.content)) {
-    const first = result.content.find((c: any) => c?.type === "text")?.text;
-    if (typeof first === "string" && first.trim().startsWith("{")) {
-      try { sc = JSON.parse(first); } catch {}
-    }
-  }
-  if (!sc || typeof sc !== "object") return;
-  rawData = sc;
+  const sc = (result.structuredContent ?? {}) as Record<string, any>;
   if (Array.isArray(sc.machines) && !Array.isArray(sc.sessions) && !Array.isArray(sc.workingNow)) {
-    mode = "hosts";
-  } else if (Array.isArray(sc.waitingOnOperator) || Array.isArray(sc.workingNow)) {
-    mode = "fleet";
-  } else if (isBriefPayload(sc)) {
-    mode = "brief";
+    view = { kind: "hosts", machines: sc.machines, at: Date.now() };
+  } else if (sc.schema === "scout.session-brief/v1" || ("workspace" in sc && "recentActions" in sc)) {
+    view = { kind: "session", brief: sc as Brief, host: str(input.on), fromRadar: false };
   } else {
-    mode = "local";
+    view = fromRadar(sc, result);
+    radar = view.kind === "radar" ? view : radar;
+    card.selected = null;
   }
-  render();
+  card.render();
 }
 
-app.ontoolinput = (input) => {
-  requestedRef = normalizeRadarSession(input.arguments ?? {}).ref;
-  requestedHost = typeof input.arguments?.on === "string" ? input.arguments.on : undefined;
-  loading = true;
-  render();
-};
-app.ontoolresult = (result) => {
-  loading = false;
-  hydrate(result);
-};
-app.onhostcontextchanged = (ctx) => {
-  if (ctx.theme) applyDocumentTheme(ctx.theme);
-  if (ctx.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
-};
+function guessWhat(args: Record<string, unknown>): "radar" | "session" | "hosts" {
+  if (str(args.ref) || str(args.nativeSessionId)) return "session";
+  if ("host" in args) return "hosts";
+  return "radar";
+}
 
-void app.connect().then(() => {
-  const ctx = app.getHostContext();
-  if (ctx?.theme) applyDocumentTheme(ctx.theme);
-  if (ctx?.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
-  render();
+function firstSentence(text: string): string {
+  const line = text.split("\n").find((part) => part.trim()) ?? "";
+  return line.length > 240 ? `${line.slice(0, 237)}…` : line;
+}
+
+async function peek(): Promise<void> {
+  if (!radar || !card.selected) return;
+  const target = radar.sessions.find((s) => rowOf(s, radar!.fleet).key === card.selected);
+  if (!target) return;
+  const ref = exactRef(target, radar.nodeId);
+  const host = target.host && !target.local ? target.host : str(input.on);
+  if (!ref) return;
+  if (!card.can("tools")) {
+    await card.say(`Peek at Scout session ${ref}${host ? ` on ${host}` : ""}.`);
+    return;
+  }
+  busy = true;
+  view = { kind: "loading", what: "session" };
+  card.render();
+  try {
+    const result = await card.call({ name: "scout_session_peek", arguments: { ref, ...(host ? { on: host } : {}) } });
+    busy = false;
+    const sc = result.structuredContent as Record<string, unknown> | undefined;
+    if (result.isError || !sc || sc.ok === false) {
+      view = { kind: "error", what: "session", text: firstSentence(resultText(result) || String(sc?.detail ?? "")) || "Scout could not read this session.", down: runtimeUnavailable(result) };
+    } else {
+      view = { kind: "session", brief: sc as Brief, host, fromRadar: true };
+    }
+  } catch {
+    busy = false;
+    view = { kind: "error", what: "session", text: "Scout could not read this session.", down: false };
+  }
+  card.render();
+}
+
+async function retry(): Promise<void> {
+  const what = view.kind === "error" ? view.what : "radar";
+  const args = what === "hosts"
+    ? { mode: "hosts", ...(str(input.host) ? { on: str(input.host)! } : {}) }
+    : { mode: input.allHosts === true ? "fleet" : "local", ...(str(input.on) ? { on: str(input.on)! } : {}) };
+  if (what === "session") {
+    await card.say("Peek at that Scout session again.");
+    return;
+  }
+  view = { kind: "loading", what };
+  card.render();
+  try {
+    hydrate(await card.call({ name: "scout_radar_snapshot", arguments: args }));
+  } catch {
+    view = { kind: "error", what, text: "Scout did not answer.", down: false };
+    card.render();
+  }
+}
+
+function openAction(label: string, path: string | null, primary = true): Action | null {
+  const url = path ? card.page(path) : null;
+  return card.linkable(url) ? { id: `open:${path}`, label, primary, run: () => card.open(url) } : null;
+}
+
+function drawRadar(v: Extract<View, { kind: "radar" }>): string {
+  const need = v.sessions.filter(needsYou);
+  const run = v.sessions.filter((s) => !needsYou(s) && working(s));
+  const rest = v.sessions.filter((s) => !needsYou(s) && !working(s));
+  const sweep = v.sweep;
+  // Without the runtime, rows that are neither waiting nor working are "recently updated", not idle.
+  const recent = sweep ? rest : [];
+  let room = ROW_CAP;
+  const take = (list: Session[]) => {
+    const shown = list.slice(0, Math.max(0, room));
+    room -= shown.length;
+    return shown;
+  };
+  const shownNeed = take(need);
+  const shownRun = take(run);
+  const shownRecent = take(recent);
+  let body = "";
+  if (shownNeed.length) body += group("Needs you", need.length) + rows(shownNeed.map((s) => rowOf(s, v.fleet)), card.selected);
+  if (shownRun.length) body += group("Working", run.length) + rows(shownRun.map((s) => rowOf(s, v.fleet)), card.selected);
+  if (shownRecent.length) body += group("Recently updated", recent.length) + rows(shownRecent.map((s) => rowOf(s, v.fleet)), card.selected);
+
+  const hidden: string[] = [];
+  if (need.length > shownNeed.length) hidden.push(`${need.length - shownNeed.length} waiting`);
+  if (run.length > shownRun.length) hidden.push(`${run.length - shownRun.length} working`);
+  if (recent.length > shownRecent.length) hidden.push(`${recent.length - shownRecent.length} recently updated`);
+  const idle = sweep ? sweep.open ?? 0 : rest.length + Math.max(0, v.total - v.sessions.length);
+  if (idle > 0) hidden.push(`${idle} idle`);
+
+  if (!body) {
+    body = empty(
+      "Nothing needs you.",
+      idle ? `No session is working right now. ${plural(idle, "session")} idle.` : "No session is working right now.",
+    );
+  } else if (hidden.length) {
+    body += more(`+ ${hidden.join(", ")}`);
+  }
+  if (v.gaps.length) body += `<div class="c-read">${esc(v.gaps.join(" · "))}</div>`;
+  if (sweep) {
+    body += `<div class="c-read">${esc(sweep.read ?? "Read on this machine without the Scout runtime. No transcript was opened.")} The names and folders shown here go to Claude with this result.</div>`;
+    return header("Radar", v.scope, clock(v.at)) + body + card.footer("Without the Scout runtime", [
+      { id: "setup", label: "Set up Scout", primary: true, run: () => card.say("Help me set up Scout on this machine.") },
+    ]);
+  }
+  const canPeek = shownNeed.length + shownRun.length + shownRecent.length > 0 && (card.can("tools") || card.can("message"));
+  return header("Radar", v.scope, clock(v.at)) + body + card.footer(null, [
+    canPeek ? { id: "peek", label: "Peek", needsSelection: true, disabled: busy, run: peek } : null,
+    openAction("Open Sessions", "/sessions"),
+  ]);
+}
+
+function drawSession(v: Extract<View, { kind: "session" }>): string {
+  const b = v.brief;
+  const harness = harnessLabel(b.identity?.harness);
+  const where = repoAt(b.workspace?.repoName, b.workspace?.branch, b.cwd);
+  const waiting = b.activity?.state === "waiting_for_approval" ? str(b.blockers?.[0]) : null;
+  const facts: Array<[string, string | null]> = [
+    ["Goal", str(b.goal)],
+    ["Waiting for", waiting],
+    ["Doing", str(b.latestIntent)],
+    ["Files", typeof b.workspace?.changedCount === "number" && b.workspace.changedCount > 0 ? `${b.workspace.changedCount} changed` : null],
+  ];
+  const kv = facts.filter(([, value]) => value).map(([key, value]) => `<dt>${esc(key)}</dt><dd>${esc(value)}</dd>`).join("");
+  const steps = (b.recentActions ?? []).slice(-3).reverse().map((step): Row => ({
+    tone: step.status === "failed" ? "bad" : step.status === "running" ? "work" : "done",
+    title: [str(step.tool), str(step.target)].filter(Boolean).join(" ") || "Step",
+    age: typeof step.at === "number" ? age(step.at) : "",
+  }));
+  const state = b.activity?.state === "waiting_for_approval" ? "waiting" : str(b.activity?.state);
+  const body = `<div class="c-title">${esc(str(b.title) ?? str(b.goal)?.slice(0, 90) ?? "Session")}</div>`
+    + (kv ? `<dl class="c-kv">${kv}</dl>` : "")
+    + (steps.length ? group("Last steps") + rows(steps) : "");
+  return header("Session", [harness, where].filter(Boolean).join(" · "), [state, ageOf(b.activity)].filter(Boolean).join(" · "))
+    + body
+    + card.footer(null, [
+      v.fromRadar && radar ? { id: "back", label: "Back", run: () => { view = radar!; card.render(); } } : null,
+      openAction("Open session", sessionPath(b.identity, v.host)),
+    ]);
+}
+
+function drawHosts(v: Extract<View, { kind: "hosts" }>): string {
+  const list = v.machines.slice(0, ROW_CAP).map((m): Row => {
+    const answering = m.reach === "answering";
+    const a = m.activity ?? {};
+    const projects = m.projects?.total;
+    return {
+      tone: !answering ? "off" : (a.working ?? 0) > 0 ? "work" : "done",
+      title: str(m.host) ?? str(m.nodeName) ?? "Machine",
+      meta: answering
+        ? [
+          m.local ? "this machine" : null,
+          (a.working ?? 0) > 0 ? `${a.working} working` : "idle",
+          a.liveSessions ? plural(a.liveSessions, "live session") : null,
+          typeof projects === "number" ? plural(projects, "project") : null,
+        ]
+        : [m.local ? "this machine" : null, "not answering", str(m.error)],
+      detail: !answering ? str(m.next) : null,
+    };
+  });
+  const answering = v.machines.filter((m) => m.reach === "answering").length;
+  const body = list.length
+    ? rows(list) + (v.machines.length > ROW_CAP ? more(`+ ${v.machines.length - ROW_CAP} more`) : "")
+    : empty("No machines yet.", "This machine has not joined a mesh.");
+  return header("Hosts", `${answering} of ${plural(v.machines.length, "machine")} answering`, clock(v.at))
+    + body
+    + card.footer(null, [openAction("Open Hosts", "/hosts")]);
+}
+
+function draw(): string {
+  switch (view.kind) {
+    case "loading": {
+      const name = view.what === "hosts" ? "Hosts" : view.what === "session" ? "Session" : "Radar";
+      return header(name, null, "reading…") + skeleton(3);
+    }
+    case "radar":
+      return drawRadar(view);
+    case "session":
+      return drawSession(view);
+    case "hosts":
+      return drawHosts(view);
+    case "error": {
+      if (view.down) return card.noRuntime(view.what === "hosts" ? "Hosts" : view.what === "session" ? "Peek" : "Radar");
+      const name = view.what === "hosts" ? "Hosts" : view.what === "session" ? "Session" : "Radar";
+      const path = view.what === "hosts" ? "/hosts" : "/sessions";
+      return header(name)
+        + empty("Scout could not read this.", view.text)
+        + card.footer(null, [
+          view.what === "session" && radar
+            ? { id: "back", label: "Back", run: () => { view = radar!; card.render(); } }
+            : card.can("tools") ? { id: "retry", label: "Try again", run: retry } : null,
+          openAction(name === "Session" ? "Open Sessions" : `Open ${name}`, path),
+        ]);
+    }
+  }
+}
+
+card.start({
+  input: (params: ToolInput) => {
+    input = (params.arguments ?? {}) as Record<string, unknown>;
+    view = { kind: "loading", what: guessWhat(input) };
+    card.render();
+  },
+  result: hydrate,
 });

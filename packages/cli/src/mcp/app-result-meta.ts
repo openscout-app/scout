@@ -1,0 +1,74 @@
+/**
+ * Adds what every Scout MCP App card needs to the results of the tools that
+ * show one: which build answered (the card's footer label) and the Scout web
+ * address its links open. The card reads both from the result's `_meta`, so
+ * no tool's `structuredContent` changes.
+ */
+import { basename } from "node:path";
+import { fileURLToPath } from "node:url";
+import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { SCOUT_APP_VERSION } from "../lib/shared/product.ts";
+
+export const SCOUT_BUILD_META_KEY = "openscout/build";
+export const SCOUT_WEB_META_KEY = "openscout/web";
+/** Set to "unavailable" when a card's tool failed because the Scout runtime did not answer. */
+export const SCOUT_RUNTIME_META_KEY = "openscout/runtime";
+
+/** Errors that mean no runtime answered, as opposed to a runtime that answered with a refusal. */
+const RUNTIME_DOWN = /ECONNREFUSED|ENOENT|fetch failed|Unable to connect|socket connection was closed|connection refused|broker is not running|runtime is not running/iu;
+
+export function isRuntimeDownError(text: string): boolean {
+  return RUNTIME_DOWN.test(text);
+}
+
+export type ScoutBuildChannel = "live" | "dev";
+
+type RequestHandler = (request: unknown, extra: unknown) => unknown;
+type RegisteredTool = { _meta?: { ui?: { resourceUri?: unknown; visibility?: unknown } } };
+type McpServerInternals = { _registeredTools?: Record<string, RegisteredTool> };
+type ProtocolInternals = { _requestHandlers?: Map<string, RequestHandler> };
+
+/** `dev` when this server runs from a source checkout or a dev instance, else `live`. */
+export function resolveScoutBuildChannel(
+  env: NodeJS.ProcessEnv,
+  moduleUrl: string = import.meta.url,
+): ScoutBuildChannel {
+  const instance = env.OPENSCOUT_INSTANCE?.trim();
+  if (instance && instance !== "prod") return "dev";
+  return basename(fileURLToPath(moduleUrl)).endsWith(".ts") ? "dev" : "live";
+}
+
+export function installScoutMcpAppResultMeta(
+  server: McpServer,
+  options: { channel: ScoutBuildChannel; version?: string; webOrigin?: string | null },
+): void {
+  const registered = (server as unknown as McpServerInternals)._registeredTools;
+  const handlers = (server.server as unknown as ProtocolInternals)._requestHandlers;
+  if (!registered || typeof registered !== "object" || !(handlers instanceof Map)) {
+    throw new Error("MCP SDK internals changed: cannot add Scout card metadata");
+  }
+  const call = handlers.get("tools/call");
+  if (!call) return;
+  const meta: Record<string, unknown> = {
+    [SCOUT_BUILD_META_KEY]: { channel: options.channel, version: options.version ?? SCOUT_APP_VERSION },
+  };
+  if (options.webOrigin) meta[SCOUT_WEB_META_KEY] = options.webOrigin;
+
+  handlers.set("tools/call", async (request, extra) => {
+    const result = await call(request, extra);
+    const name = (request as { params?: { name?: unknown } } | undefined)?.params?.name;
+    if (typeof name !== "string" || !Object.hasOwn(registered, name)) return result;
+    // Tools that show a card, and the app-only tools cards call to refresh.
+    const ui = registered[name]?._meta?.ui;
+    const forCard = typeof ui?.resourceUri === "string" || (Array.isArray(ui?.visibility) && ui.visibility.includes("app"));
+    if (!forCard) return result;
+    if (!result || typeof result !== "object") return result;
+    const typed = result as { _meta?: Record<string, unknown>; isError?: boolean; content?: Array<{ type?: string; text?: string }> };
+    const added: Record<string, unknown> = { ...meta };
+    if (typed.isError) {
+      const text = typed.content?.find((block) => block?.type === "text")?.text ?? "";
+      if (isRuntimeDownError(text)) added[SCOUT_RUNTIME_META_KEY] = "unavailable";
+    }
+    return { ...typed, _meta: { ...(typed._meta ?? {}), ...added } };
+  });
+}
