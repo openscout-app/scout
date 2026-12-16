@@ -531,6 +531,8 @@ export type BrokerHttpRouterDeps = {
     archivedAt: number | null;
     changed: boolean;
     stoppedSessions: string[];
+    /** The thread's unfinished flights that archiving cancelled. */
+    cancelledFlights?: string[];
   } | null>;
   updateChatPreferences?: (conversationId: string, actorId: string, change: unknown) => Promise<unknown>;
   /** Canonical field mutation; reads current conversation inside the writer. */

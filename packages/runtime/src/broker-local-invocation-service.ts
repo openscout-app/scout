@@ -221,6 +221,12 @@ export type BrokerLocalInvocationServiceOptions = {
   nodeId: string;
   runtime: LocalInvocationRuntime;
   endpointResolver: LocalInvocationEndpointResolver;
+  /**
+   * Why this invocation must not start a worker now (an archived agent
+   * thread, for one), checked before its endpoint is resolved and again
+   * before it is prepared. Undefined lets it start.
+   */
+  refuseLaunch?: (invocation: InvocationRequest) => string | undefined;
   activeInvocationTasks: Map<string, Promise<void>>;
   launchAdmission?: Pick<HostLaunchAdmission, "wait" | "reserve">;
   /** Physical transport liveness, independent of the most recent turn result. */
@@ -659,6 +665,7 @@ export class BrokerLocalInvocationService {
         );
       }
       assertLocalPlacement(invocation.execution?.permissionProfile, actor?.metadata?.permissionProfile, previousEndpoint?.metadata?.permissionProfile);
+      this.assertLaunchAllowed(invocation);
       endpoint = await this.options.endpointResolver.resolveLocalEndpointForInvocation(invocation, admit);
       assertEnforcedA2APostureOnEndpoint(invocation, endpoint);
     } catch (error) {
@@ -882,6 +889,11 @@ export class BrokerLocalInvocationService {
     }
   }
 
+  private assertLaunchAllowed(invocation: InvocationRequest): void {
+    const refusal = this.options.refuseLaunch?.(invocation);
+    if (refusal) throw new Error(refusal);
+  }
+
   private async handlePreparationError(
     invocation: InvocationRequest,
     target: LocalInvocationTargetIdentity,
@@ -990,6 +1002,7 @@ export class BrokerLocalInvocationService {
           throw new Error(`Session ${targetSessionId} no longer belongs to endpoint ${endpoint.id}.`);
         }
         assertLocalPlacement(invocation.execution?.permissionProfile, actor.metadata?.permissionProfile, endpoint.metadata?.permissionProfile);
+        this.assertLaunchAllowed(invocation);
         endpoint = await this.options.endpointResolver.prepareLocalEndpointForInvocation(endpoint);
       }
     } catch (error) {

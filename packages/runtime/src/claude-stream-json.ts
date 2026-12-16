@@ -47,7 +47,7 @@ type SessionRequestOptions = {
 /**
  * Resume arguments for a stream-json launch. The worker's own catalog wins:
  * once it has a session, the worker resumes that. Before that, an exact
- * session endpoint resumes its native session, and a fork endpoint whose
+ * session endpoint resumes its native session (and fails if it is gone), and a fork endpoint whose
  * session does not exist yet launches as
  * `--resume <source> --fork-session --session-id <fork>`, the same as tmux.
  */
@@ -62,7 +62,9 @@ export function claudeStreamJsonResumeArgs(
   if (forkFrom && forkFrom !== id && !sessionExists(id)) {
     return ["--resume", forkFrom, "--fork-session", "--session-id", id];
   }
-  return sessionExists(id) ? ["--resume", id] : ["--session-id", id];
+  // An exact session continues its history or fails: `--resume` on a missing
+  // id errors, as tmux does, instead of starting fresh under the old id.
+  return ["--resume", id];
 }
 
 function stripResumeArgs(args: readonly string[]): string[] {

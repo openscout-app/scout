@@ -68,7 +68,7 @@ import { MeshBridgeManagement } from "./mesh-bridge-management.js";
 import { meshDiagnostics } from "./mesh-diagnostics.js";
 import { tailscaleStatusProbe } from "./system-probes/tailscale-status.js";
 import { createMeshPing } from "./mesh-ping.js";
-import { DEFAULT_SUPERVISOR_DEADLINES, flightCompletion, nativeActorName, SCOUT_COMPLETION_CAPABILITY } from "@openscout/protocol";
+import { DEFAULT_SUPERVISOR_DEADLINES, flightCompletion, nativeActorName, readAgentThreadPin, SCOUT_COMPLETION_CAPABILITY, threadArchivedAt } from "@openscout/protocol";
 import { SCOUT_SESSION_INPUT_RECEIPTS_CAPABILITY, SCOUT_SESSION_SEARCH_CAPABILITY } from "@openscout/protocol";
 import type { WorkItemRecord } from "@openscout/protocol";
 import { deliverInPlace, probeInPlaceConfirmed } from "./in-place/deliver.js";
@@ -2772,6 +2772,15 @@ const localInvocationService = new BrokerLocalInvocationService({
   isLocalAgentEndpointAlive,
   runtime,
   endpointResolver: localEndpointResolver,
+  // An archived agent thread starts no worker: a delayed, retried or
+  // recovered dispatch must not revive the fork that archiving stopped.
+  refuseLaunch: (invocation) => {
+    const conversationId = invocation.conversationId;
+    const conversation = conversationId ? runtime.peek().conversations[conversationId] : undefined;
+    return conversation?.kind === "thread" && readAgentThreadPin(conversation.metadata) && threadArchivedAt(conversation) !== undefined
+      ? `thread_archived: thread ${conversationId} is archived; send a new message in it to reopen it`
+      : undefined;
+  },
   activeInvocationTasks,
   transitionInvocation,
   persistEndpoint,
@@ -5381,6 +5390,19 @@ const routeRequest = createBrokerHttpRouter({
     setThreadArchived: (conversationId, archived, options) => agentThreadLock(conversationId, async () => {
       const result = await durableRecords.setThreadArchived(conversationId, archived, options);
       if (!result) return null;
+      // Archiving ends the thread's unfinished work first, so no queued or
+      // recovered dispatch brings its fork back once the fork is stopped.
+      const unfinished = archived
+        ? Object.values(runtime.peek().flights).filter((flight) => !isTerminalFlightState(flight.state)
+          && (knownInvocations.get(flight.invocationId) ?? journal.getInvocation(flight.invocationId))?.conversationId === conversationId)
+        : [];
+      const cancelledFlights: string[] = [];
+      if (!options?.dryRun) {
+        for (const flight of unfinished) {
+          const ok = await cancelWorkPlanFlight(flight.id, `Thread ${conversationId} was archived.`).catch(() => false);
+          if (ok) cancelledFlights.push(flight.id);
+        }
+      }
       // Archiving stops the thread's fork; a later message resumes it.
       const forks = archived
         ? agentThreadForkEndpoints(Object.values(runtime.snapshot().endpoints), result.conversation, nodeId)
@@ -5397,7 +5419,11 @@ const routeRequest = createBrokerHttpRouter({
           }
         }
       }
-      return { ...result, stoppedSessions: options?.dryRun ? forks.map((endpoint) => endpoint.id) : stoppedSessions };
+      return {
+        ...result,
+        stoppedSessions: options?.dryRun ? forks.map((endpoint) => endpoint.id) : stoppedSessions,
+        cancelledFlights: options?.dryRun ? unfinished.map((flight) => flight.id) : cancelledFlights,
+      };
     }),
     agentThreadingSettings: {
       resolveAgentId: (label) => {

@@ -689,7 +689,8 @@ describe("claudeStreamJsonResumeArgs", () => {
 
   test("an exact session resumes its native id, and an agent card keeps its catalog", () => {
     expect(claudeStreamJsonResumeArgs(null, { id: "native-1" }, exists(["native-1"]))).toEqual(["--resume", "native-1"]);
-    expect(claudeStreamJsonResumeArgs(null, { id: "native-1" }, exists([]))).toEqual(["--session-id", "native-1"]);
+    // A missing exact session is resumed anyway, so it fails instead of starting fresh.
+    expect(claudeStreamJsonResumeArgs(null, { id: "native-1" }, exists([]))).toEqual(["--resume", "native-1"]);
     expect(claudeStreamJsonResumeArgs(null, undefined, exists([]))).toEqual([]);
   });
 });
