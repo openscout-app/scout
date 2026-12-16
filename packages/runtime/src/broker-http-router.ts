@@ -370,7 +370,7 @@ export type BrokerHttpRouterDeps = {
   workLifecycles?: BrokerWorkLifecycleService;
   /** Design sweeps: pinned runs, calibration gates, evidence, and atomic outbox handoffs. */
   workSweeps?: BrokerWorkSweepService;
-  /** Unified multi-agent work orchestrator (`/v1/work/start`, `/v1/work/runs*`, `/v1/work/:id/cancel`). */
+  /** Unified multi-agent work orchestrator (`/v1/work/start`, `/v1/work/runs*`, `/v1/work/:id/{cancel,pause,resume,workers*}`). */
   workOrchestrator?: BrokerWorkOrchestrator;
   /** Boards: a lifecycle's columns and its cards with their content. */
   boards?: BrokerBoardService;
@@ -3825,6 +3825,72 @@ export function createBrokerHttpRouter(
         } else {
           badRequest(response, error);
         }
+      }
+      return;
+    }
+
+    // Operator commands on a running swarm: pause, resume, and member changes.
+    const runCommandMatch = /^\/v1\/work\/([^/]+)\/(pause|resume|workers)$/.exec(url.pathname)
+      ?? /^\/v1\/work\/([^/]+)\/workers\/(\d+)\/(cancel|reassign)$/.exec(url.pathname);
+    if (method === "POST" && runCommandMatch) {
+      const sendCommandError = (error: unknown) => {
+        if (senderUnverified(response, error)) return;
+        const status = (error as { status?: number } | null)?.status;
+        if (typeof status === "number" && status >= 400 && status < 600) {
+          const code = (error as { code?: string } | null)?.code;
+          json(response, status, {
+            error: error instanceof Error ? error.message : String(error),
+            ...(code ? { code } : {}),
+          });
+        } else {
+          badRequest(response, error);
+        }
+      };
+      try {
+        const id = decodeURIComponent(runCommandMatch[1]!);
+        const body = await readRequestBody<Record<string, unknown>>(request, { maxBytes: 64 * 1024 });
+        if (typeof body !== "object" || body === null || Array.isArray(body)) {
+          json(response, 400, { error: "Command body must be a JSON object." });
+          return;
+        }
+        for (const key of ["reason", "worker", "item", "note", "requestId", "requesterId"] as const) {
+          if (body[key] !== undefined && typeof body[key] !== "string") {
+            json(response, 400, { error: `${key} must be a string.` });
+            return;
+          }
+        }
+        const text = (key: string) => (typeof body[key] === "string" ? (body[key] as string) : undefined);
+        const attribution = brokerAttributionFor({ claimedActorId: text("requesterId"), context: request.transportContext,
+          personActorIds: brokerPersonActorIds(currentAttributionSnapshot()) });
+        const actorId = attribution.actorId;
+        const verb = runCommandMatch.length === 4 ? runCommandMatch[3]! : runCommandMatch[2]!;
+        const index = runCommandMatch.length === 4 ? Number(runCommandMatch[2]) : -1;
+        let result: unknown;
+        if (verb === "pause") {
+          result = await orchestrator.pause(id, { reason: text("reason"), actorId });
+        } else if (verb === "resume") {
+          result = await orchestrator.resume(id, { actorId });
+        } else if (verb === "workers") {
+          result = await orchestrator.addWorker(id, {
+            worker: text("worker"), item: text("item"), requestId: text("requestId"), actorId,
+          });
+        } else if (verb === "cancel") {
+          result = await orchestrator.removeWorker(id, index, {
+            reason: text("reason"), requestId: text("requestId"), actorId,
+          });
+        } else {
+          const worker = text("worker");
+          if (!worker?.trim()) {
+            json(response, 400, { error: "worker is required.", code: "missing_worker" });
+            return;
+          }
+          result = await orchestrator.reassignWorker(id, index, {
+            worker, note: text("note"), requestId: text("requestId"), actorId,
+          });
+        }
+        json(response, 200, result);
+      } catch (error) {
+        sendCommandError(error);
       }
       return;
     }
