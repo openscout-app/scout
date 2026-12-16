@@ -9846,9 +9846,9 @@ export function createScoutMcpServer(options: {
 
   // Before the alias wrapper, so it sees the canonical tool name.
   installScoutMcpAppResultMeta(server, {
-    channel: resolveScoutBuildChannel(env),
+    channel: () => resolveScoutBuildChannel(env),
     // Codex opens Scout pages only through scout_work_open, so its cards get no web links.
-    webOrigin: codex ? null : resolveScoutWebOrigin(env),
+    webOrigin: () => (codex ? null : resolveScoutWebOrigin(env)),
   });
   installScoutMcpToolAliases(server, { includes: toolFilter });
 

@@ -40,7 +40,8 @@ export function resolveScoutBuildChannel(
 
 export function installScoutMcpAppResultMeta(
   server: McpServer,
-  options: { channel: ScoutBuildChannel; version?: string; webOrigin?: string | null },
+  // Read on each call: shared tools see a different session's env on each connection.
+  options: { channel: () => ScoutBuildChannel; version?: string; webOrigin?: () => string | null },
 ): void {
   const registered = (server as unknown as McpServerInternals)._registeredTools;
   const handlers = (server.server as unknown as ProtocolInternals)._requestHandlers;
@@ -49,11 +50,6 @@ export function installScoutMcpAppResultMeta(
   }
   const call = handlers.get("tools/call");
   if (!call) return;
-  const meta: Record<string, unknown> = {
-    [SCOUT_BUILD_META_KEY]: { channel: options.channel, version: options.version ?? SCOUT_APP_VERSION },
-  };
-  if (options.webOrigin) meta[SCOUT_WEB_META_KEY] = options.webOrigin;
-
   handlers.set("tools/call", async (request, extra) => {
     const result = await call(request, extra);
     const name = (request as { params?: { name?: unknown } } | undefined)?.params?.name;
@@ -64,7 +60,11 @@ export function installScoutMcpAppResultMeta(
     if (!forCard) return result;
     if (!result || typeof result !== "object") return result;
     const typed = result as { _meta?: Record<string, unknown>; isError?: boolean; content?: Array<{ type?: string; text?: string }> };
-    const added: Record<string, unknown> = { ...meta };
+    const added: Record<string, unknown> = {
+      [SCOUT_BUILD_META_KEY]: { channel: options.channel(), version: options.version ?? SCOUT_APP_VERSION },
+    };
+    const web = options.webOrigin?.();
+    if (web) added[SCOUT_WEB_META_KEY] = web;
     if (typed.isError) {
       const text = typed.content?.find((block) => block?.type === "text")?.text ?? "";
       if (isRuntimeDownError(text)) added[SCOUT_RUNTIME_META_KEY] = "unavailable";

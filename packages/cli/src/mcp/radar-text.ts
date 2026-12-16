@@ -27,10 +27,27 @@ function repoAt(row: ObservedSessionRadarRow): string | null {
   return oneLine(repo ?? row.branch, 60);
 }
 
-function summary(row: ObservedSessionRadarRow, extra: Array<string | null> = []): string {
+/** Agent handles that name exactly one session here, so they can stand in for it. */
+function agentHandles(radar: ObservedSessionRadar): ReadonlySet<string> {
+  const counts = new Map<string, number>();
+  for (const row of radar.sessions) {
+    const agent = row.links.find((link) => link.kind === "agent");
+    if (agent) counts.set(agent.id, (counts.get(agent.id) ?? 0) + 1);
+  }
+  return new Set([...counts].filter(([, count]) => count === 1).map(([id]) => id));
+}
+
+/** `tlm (codex)` when the session has an agent handle of its own, else the harness. */
+function who(row: ObservedSessionRadarRow, uniqueAgents: ReadonlySet<string>): string | null {
+  const harness = oneLine(row.identity.harness, 40);
+  const agent = row.links.find((link) => link.kind === "agent" && uniqueAgents.has(link.id));
+  return agent ? `${oneLine(agent.id, 36)} (${harness})` : harness;
+}
+
+function summary(row: ObservedSessionRadarRow, agents: ReadonlySet<string>, extra: Array<string | null> = []): string {
   const title = oneLine(row.headline ?? row.title ?? row.goal, 100) ?? oneLine(row.identity.nativeSessionId, 36) ?? "session";
   const parts = [
-    oneLine(row.identity.harness, 40),
+    who(row, agents),
     repoAt(row),
     formatCompactAgeSeconds(row.activity.ageSeconds),
     ...extra,
@@ -49,11 +66,12 @@ export function renderSessionRadarText(radar: ObservedSessionRadar): string {
   const errored = radar.sessions.filter((row) => row.activity.state === "errored");
   const rest = radar.sessions.filter((row) => !needsYou(row) && row.activity.state !== "working" && row.activity.state !== "errored");
   const lines: string[] = [`Scout Radar · ${radar.nodeId}`];
+  const agents = agentHandles(radar);
 
   if (need.length) {
     lines.push("", `Needs you (${need.length})`);
     for (const row of need) {
-      lines.push(`  ${summary(row)}`);
+      lines.push(`  ${summary(row, agents)}`);
       const ask = oneLine(row.blockers?.[0], 200);
       if (ask) lines.push(`    waiting for: ${ask}`);
       lines.push(`    ref: ${sessionRadarRef(row)}`);
@@ -63,13 +81,13 @@ export function renderSessionRadarText(radar: ObservedSessionRadar): string {
     lines.push("", `Working (${working.length})`);
     for (const row of working) {
       const files = row.changedFileCount > 0 ? `${row.changedFileCount} changed file${row.changedFileCount === 1 ? "" : "s"}` : null;
-      lines.push(`  ${summary(row, [files])}`, `    ref: ${sessionRadarRef(row)}`);
+      lines.push(`  ${summary(row, agents, [files])}`, `    ref: ${sessionRadarRef(row)}`);
     }
   }
   if (errored.length) {
     lines.push("", `Errored (${errored.length})`);
     for (const row of errored) {
-      lines.push(`  ${summary(row)}`);
+      lines.push(`  ${summary(row, agents)}`);
       const why = oneLine(row.blockers?.[0], 200);
       if (why) lines.push(`    error: ${why}`);
       lines.push(`    ref: ${sessionRadarRef(row)}`);
@@ -77,7 +95,7 @@ export function renderSessionRadarText(radar: ObservedSessionRadar): string {
   }
   if (rest.length) {
     lines.push("", `Idle (${rest.length})`);
-    for (const row of rest) lines.push(`  ${summary(row)} · ref ${sessionRadarRef(row)}`);
+    for (const row of rest) lines.push(`  ${summary(row, agents)} · ref ${sessionRadarRef(row)}`);
   }
 
   if (!radar.sessions.length) {

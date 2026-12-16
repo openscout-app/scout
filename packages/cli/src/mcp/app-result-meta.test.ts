@@ -31,7 +31,7 @@ async function call(s: McpServer, name: string, args: Record<string, unknown> = 
 describe("installScoutMcpAppResultMeta", () => {
   test("labels card results with the build and the instance's web origin, keeping their own meta", async () => {
     const s = server();
-    installScoutMcpAppResultMeta(s, { channel: "dev", version: "9.9.9", webOrigin: "http://127.0.0.1:24410" });
+    installScoutMcpAppResultMeta(s, { channel: () => "dev", version: "9.9.9", webOrigin: () => "http://127.0.0.1:24410" });
     const result = await call(s, "card_tool");
     expect(result._meta).toEqual({
       own: 1,
@@ -42,20 +42,38 @@ describe("installScoutMcpAppResultMeta", () => {
 
   test("labels app-only tools, leaves other tools alone, and omits the web origin when links are off", async () => {
     const appOnly = server();
-    installScoutMcpAppResultMeta(appOnly, { channel: "live", version: "1.0.0", webOrigin: null });
+    installScoutMcpAppResultMeta(appOnly, { channel: () => "live", version: "1.0.0", webOrigin: () => null });
     expect((await call(appOnly, "app_only_tool"))._meta).toEqual({ [SCOUT_BUILD_META_KEY]: { channel: "live", version: "1.0.0" } });
     const plain = server();
-    installScoutMcpAppResultMeta(plain, { channel: "live", version: "1.0.0" });
+    installScoutMcpAppResultMeta(plain, { channel: () => "live", version: "1.0.0" });
     expect((await call(plain, "plain_tool"))._meta).toBeUndefined();
+  });
+
+  test("reads the build and web origin on each call, since shared tools change env per connection", async () => {
+    const s = server();
+    let calls = 0;
+    installScoutMcpAppResultMeta(s, { channel: () => (calls++ === 0 ? "dev" : "live"), version: "1.0.0", webOrigin: () => `http://127.0.0.1:${24410 + calls}` });
+    const client = new Client({ name: "c", version: "1" });
+    const [a, b] = InMemoryTransport.createLinkedPair();
+    await Promise.all([s.connect(a), client.connect(b)]);
+    try {
+      const first = (await client.callTool({ name: "card_tool", arguments: {} }))._meta as Record<string, any>;
+      const second = (await client.callTool({ name: "card_tool", arguments: {} }))._meta as Record<string, any>;
+      expect([first[SCOUT_BUILD_META_KEY].channel, first[SCOUT_WEB_META_KEY]]).toEqual(["dev", "http://127.0.0.1:24411"]);
+      expect([second[SCOUT_BUILD_META_KEY].channel, second[SCOUT_WEB_META_KEY]]).toEqual(["live", "http://127.0.0.1:24412"]);
+    } finally {
+      await client.close();
+      await s.close();
+    }
   });
 
   test("marks a runtime that did not answer, but not a runtime that refused", async () => {
     const down = server();
-    installScoutMcpAppResultMeta(down, { channel: "live", version: "1.0.0" });
+    installScoutMcpAppResultMeta(down, { channel: () => "live", version: "1.0.0" });
     const refused = await call(down, "card_tool", { fail: "Unable to connect. (ECONNREFUSED 127.0.0.1:43110)" });
     expect((refused._meta as Record<string, unknown>)[SCOUT_RUNTIME_META_KEY]).toBe("unavailable");
     const denied = server();
-    installScoutMcpAppResultMeta(denied, { channel: "live", version: "1.0.0" });
+    installScoutMcpAppResultMeta(denied, { channel: () => "live", version: "1.0.0" });
     const forbidden = await call(denied, "card_tool", { fail: "Scout runtime API request failed: HTTP 403 forbidden" });
     expect((forbidden._meta as Record<string, unknown>)[SCOUT_RUNTIME_META_KEY]).toBeUndefined();
     expect(isRuntimeDownError("fetch failed")).toBe(true);

@@ -90,4 +90,14 @@ describe("renderSessionRadarText", () => {
     expect(line.length).toBeLessThan(220);
     expect(sessionRadarRef(row("abc", "idle", "t"))).toBe("node-a/claude/abc");
   });
+  test("names a session by its agent handle when no other session shares it", () => {
+    const text = renderSessionRadarText(radar([
+      row("a1", "working", "Check branches", { links: [{ kind: "agent", id: "tlm" }] as ObservedSessionRadarRow["links"] }),
+      row("b1", "working", "Twin one", { links: [{ kind: "agent", id: "twin" }] as ObservedSessionRadarRow["links"] }),
+      row("b2", "working", "Twin two", { links: [{ kind: "agent", id: "twin" }] as ObservedSessionRadarRow["links"] }),
+    ]));
+    expect(text).toContain("Check branches — tlm (claude)");
+    expect(text).toContain("Twin one — claude");
+    expect(text).not.toContain("twin (claude)");
+  });
 });
