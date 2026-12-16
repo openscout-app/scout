@@ -30,8 +30,9 @@ function hook(f: ReturnType<typeof fixture>, body: string) {
   writeFileSync(join(f.source, "complete"), `#!/usr/bin/env bun\n${body}\n`, { mode: 0o700 });
 }
 
-test("every registered verb has declarative grammar and round-trips flags", () => {
-  for (const command of SCOUT_COMMANDS) {
+test("every built-in verb has declarative grammar and round-trips flags", () => {
+  // Verbs reserved for an extension take their grammar from its manifest.
+  for (const command of SCOUT_COMMANDS.filter(c => c.provider !== "extension")) {
     expect(command.grammar, command.name).toBeDefined();
     const flags = scoutGrammarFlags(command.grammar!.flags);
     expect(new Set(flags.map(f => f.name)).size).toBe(flags.length);

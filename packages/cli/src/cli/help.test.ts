@@ -84,7 +84,7 @@ test("grouped detail help includes work swarms and every primary command", () =>
     "Coordinate & Swarms:",
     "Observe & Inspect:",
     "Communication & Artifacts:",
-    "Crew, Sessions & Worktrees:",
+    "Crew & Sessions:",
     "Automation, Boards & Desktop:",
     "Setup, Mesh & Runtime:",
   ]) {

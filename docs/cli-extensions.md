@@ -37,6 +37,14 @@ belong in the artifact.
 Built-ins still win. Installing `mesh` does **not** flip `scout mesh`, and does
 not pre-install anything in the native app. That cutover is a later step.
 
+A verb can also be reserved for an extension with no built-in behind it.
+`scout worktree` works this way: the CLI only registers the name, and the
+`worktree` extension from `openscout-app/scout-worktree` supplies every
+subcommand. Until it is installed, `scout worktree` exits 69 with
+`command_unavailable` and the install hint. The old `scout worktrees` alias is
+reserved the same way and points at `scout worktree status|retire`. The
+runtime's hourly worktree retirement and its HTTP API stay in core.
+
 ## Runtime-owned mesh bridge
 
 The runtime's existing scout-base supervisor selects an installed `mesh`

@@ -33,8 +33,8 @@ const DETAIL_COMMAND_GROUPS: ReadonlyArray<{ title: string; commands: readonly s
     commands: ["announce", "show", "post", "chat", "room", "channel", "inbox", "match", "desk", "memory", "checkpoint", "voice"],
   },
   {
-    title: "Crew, Sessions & Worktrees",
-    commands: ["agent", "crew", "role", "session", "here", "where", "locate", "whoami", "alias", "roster", "worktree"],
+    title: "Crew & Sessions",
+    commands: ["agent", "crew", "role", "session", "here", "where", "locate", "whoami", "alias", "roster"],
   },
   {
     title: "Automation, Boards & Desktop",
@@ -101,7 +101,7 @@ export function renderScoutHelp(version = "0.2.19", detail = false, extensions?:
     "  desktop      Open, install, or manage Scout Desktop (alias: app)",
     "",
     "Domains (scout <domain> --help):",
-    "  agent · address · board · chat · computer · crew · memory · mesh · session · skills · worktree",
+    "  agent · address · board · chat · computer · crew · memory · mesh · session · skills",
     'Examples: scout ask --harness codex "review this" | scout work --swarm "<brief>"',
     "Help: scout <command> --help | scout help --detail (all) | scout feedback",
     QUICK_LINKS,

@@ -239,7 +239,15 @@ process.exitCode = await runScoutExtension(extension, [], process.env);`);
     // mesh to an extension before one is installed would stop that bridge on restart.
     expect(findScoutCommandRegistration("mesh")?.provider).toBeUndefined();
     expect(listScoutPrimaryCommands().some((c) => c.name === "mesh")).toBe(true);
-    expect(renderScoutExtensionLines([])).toBe("");
+    expect(renderScoutExtensionLines([])).not.toContain("mesh");
+  });
+
+  test("worktree is left to its extension, and the old worktrees alias stays reserved", () => {
+    expect(findScoutCommandRegistration("worktree")?.provider).toBe("extension");
+    expect(findScoutCommandRegistration("worktrees")).toMatchObject({ provider: "extension", hidden: true });
+    expect(listScoutPrimaryCommands().some((c) => c.name === "worktree" || c.name === "worktrees")).toBe(false);
+    expect(renderScoutExtensionLines([])).toBe("  worktree     Make, park, sweep and retire Git worktrees (not installed)");
+    expect(missingScoutExtensionMessage(findScoutCommandRegistration("worktrees")!)).toContain("scout worktree status");
   });
 
   test("scout extensions only lists: any other word is an error, not a listing", async () => {
