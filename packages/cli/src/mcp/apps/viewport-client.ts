@@ -1,4 +1,4 @@
-import { App, applyDocumentTheme, applyHostStyleVariables } from "@modelcontextprotocol/ext-apps/app-with-deps";
+import { App, applyDocumentTheme, applyHostStyleVariables } from "./host-bridge.ts";
 import { dot, esc, refreshButton } from "./ui-kit";
 
 type WindowItem = {

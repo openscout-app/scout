@@ -1,5 +1,4 @@
-import { App, applyDocumentTheme, applyHostStyleVariables } from "@modelcontextprotocol/ext-apps/app-with-deps";
-import { z } from "zod";
+import { App, applyDocumentTheme, applyHostStyleVariables } from "./host-bridge.ts";
 import {
   briefActionRows,
   extractRadarSessions,
@@ -66,7 +65,6 @@ function resultError(result: any): string | null {
   return typeof text === "string" && text.trim() ? text.trim().slice(0, 300) : "Scout could not read this session.";
 }
 
-const ToggleAuxPaneResult = z.object({ isError: z.boolean().optional() }).passthrough();
 const app = new App({ name: "Scout Radar & Mesh", version: "0.4.0" }, {});
 
 let mode: "local" | "fleet" | "hosts" | "brief" = "local";
@@ -104,7 +102,6 @@ function openFileInTab(filePath: string) {
         method: "com.google.antigravity/toggle-aux-pane",
         params: { tabType: "fileView", uri: `file://${filePath}` },
       },
-      ToggleAuxPaneResult,
     )
     .catch(() => {});
 }

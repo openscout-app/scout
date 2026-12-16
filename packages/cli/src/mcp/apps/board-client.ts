@@ -1,4 +1,4 @@
-import { App, applyDocumentTheme, applyHostStyleVariables } from "@modelcontextprotocol/ext-apps/app-with-deps";
+import { App, applyDocumentTheme, applyHostStyleVariables } from "./host-bridge.ts";
 import { esc, harnessCoin, harnessKey, harnessName } from "./ui-kit";
 
 import type { BoardRead, BoardFilter, BoardColumn, BoardSummary, BoardReadQuery, BoardCardClaim as BoardClaim } from "@openscout/protocol";

@@ -1,6 +1,5 @@
-import { App, applyDocumentTheme, applyHostStyleVariables } from "@modelcontextprotocol/ext-apps/app-with-deps";
+import { App, applyDocumentTheme, applyHostStyleVariables } from "./host-bridge.ts";
 import { avatar, branchTag, dot, harnessTag, hostTag, inlineCode, scoutMark } from "./ui-kit";
-import { z } from "zod";
 
 type ShowItem = {
   id: string;
@@ -60,7 +59,6 @@ type ArtifactsPayload = {
 };
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const ToggleAuxPaneResult = z.object({ isError: z.boolean().optional() }).passthrough();
 const app = new App({ name: "Scout Artifacts & Flights", version: "0.3.1" }, {});
 
 type ControlPlaneTab = "all" | "radar" | "flights" | "rooms" | "decisions" | "artifacts" | "desktop";
@@ -274,7 +272,6 @@ function openFileInTab(filePath: string) {
         method: "com.google.antigravity/toggle-aux-pane",
         params: { tabType: "fileView", uri: `file://${filePath}` },
       },
-      ToggleAuxPaneResult,
     )
     .then((res) => {
       if ((res as any)?.isError) {

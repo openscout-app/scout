@@ -1,4 +1,4 @@
-import { App, applyDocumentTheme, applyHostStyleVariables } from "@modelcontextprotocol/ext-apps/app-with-deps";
+import { App, applyDocumentTheme, applyHostStyleVariables } from "./host-bridge.ts";
 import { dot, esc, refreshButton, segRail } from "./ui-kit";
 
 type DecisionOption = string | { id?: string; label?: string; title?: string; description?: string };

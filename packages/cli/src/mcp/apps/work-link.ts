@@ -1,4 +1,4 @@
-import type { App } from "@modelcontextprotocol/ext-apps/app-with-deps";
+import type { App } from "./host-bridge.ts";
 
 type LinkHost = Pick<App, "getHostCapabilities" | "getHostVersion" | "openLink" | "callServerTool">;
 

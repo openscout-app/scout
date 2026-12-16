@@ -1,5 +1,4 @@
-import { App, applyDocumentTheme, applyHostStyleVariables } from "@modelcontextprotocol/ext-apps/app-with-deps";
-import { z } from "zod";
+import { App, applyDocumentTheme, applyHostStyleVariables } from "./host-bridge.ts";
 
 type PreviewPayload = {
   ok: boolean;
@@ -54,7 +53,6 @@ type ArcEdge = {
 };
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const ToggleAuxPaneResult = z.object({ isError: z.boolean().optional() }).passthrough();
 const app = new App({ name: "Scout Show Preview", version: "0.4.0" }, {});
 
 let showData: ShowPayload = {};
@@ -108,7 +106,6 @@ function openFileInTab(filePath: string) {
         method: "com.google.antigravity/toggle-aux-pane",
         params: { tabType: "fileView", uri: `file://${filePath}` },
       },
-      ToggleAuxPaneResult,
     )
     .catch(() => {});
 }

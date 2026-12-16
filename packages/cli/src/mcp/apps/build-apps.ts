@@ -9,6 +9,7 @@ import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { pruneCss } from "./prune-css.ts";
 import theme from "./scout-theme.json";
 
 const dir = dirname(fileURLToPath(import.meta.url));
@@ -18,7 +19,9 @@ async function bundleScript(entry: string): Promise<string> {
     entrypoints: [resolve(dir, entry)],
     target: "browser",
     format: "esm",
-    minify: true,
+    // Readable output: directory reviewers read these pages, and minified
+    // single-line bundles look obfuscated.
+    minify: false,
     splitting: false,
   });
   if (!result.success) {
@@ -4038,7 +4041,7 @@ function wrapHtml(title: string, scriptCode: string, appCss = ""): string {
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <title>${title}</title>
-<style>${SHARED_CSS}${appCss}</style>
+<style>${pruneCss(SHARED_CSS, scriptCode)}${appCss}</style>
 </head>
 <body>
 <div id="app"></div>

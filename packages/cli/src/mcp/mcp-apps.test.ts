@@ -682,7 +682,7 @@ describe("Scout MCP Apps (previews, task lifecycle, persistent panel)", () => {
       expect(secondPromise).toBe(firstPromise);
       const html = await firstPromise;
       expect(html.startsWith("<!doctype html>")).toBe(true);
-      expect(html.length).toBeGreaterThan(50_000);
+      expect(html.length).toBeGreaterThan(20_000);
     }
     await expect(readScoutMcpAppHtml("../package.json" as never)).rejects.toThrow(/Unknown Scout MCP App HTML asset/u);
     await expect(readScoutMcpAppHtml("missing.html" as never)).rejects.toThrow(/Unknown Scout MCP App HTML asset/u);
@@ -752,5 +752,22 @@ describe("Scout MCP Apps (previews, task lifecycle, persistent panel)", () => {
     } finally {
       rmSync(pkgRoot, { recursive: true, force: true });
     }
+  });
+
+  test("the pages stay small and readable for MCP Apps directory review", async () => {
+    // Claude's directory review allows 2,048 KB per page and 2 MB for all
+    // pages, and rejects scrambled code. Plugin review holds files over
+    // 256 KiB and minified code, and the directory plugin ships some of
+    // these pages, so each page stays under that.
+    let total = 0;
+    for (const fileName of SCOUT_MCP_APP_HTML_FILES) {
+      const html = await readScoutMcpAppHtml(fileName);
+      const bytes = Buffer.byteLength(html, "utf8");
+      total += bytes;
+      expect({ fileName, overBudget: bytes > 256 * 1024 }).toEqual({ fileName, overBudget: false });
+      const longestLine = Math.max(...html.split("\n").map((line) => line.length));
+      expect({ fileName, longLine: longestLine > 2_500 }).toEqual({ fileName, longLine: false });
+    }
+    expect(total).toBeLessThan(1024 * 1024);
   });
 });

@@ -1,5 +1,4 @@
-import { App, applyDocumentTheme, applyHostStyleVariables } from "@modelcontextprotocol/ext-apps/app-with-deps";
-import { z } from "zod";
+import { App, applyDocumentTheme, applyHostStyleVariables } from "./host-bridge.ts";
 import { openWorkLink, workLink, type OpenWorkResult } from "./work-link.ts";
 
 type TailEvent = {
@@ -106,9 +105,8 @@ type FlightTailPayload = {
 };
 
 const TERMINAL_STATES = new Set(["completed", "done", "failed", "cancelled", "canceled", "timed_out", "error"]);
-const ToggleAuxPaneResult = z.object({ isError: z.boolean().optional() }).passthrough();
 
-// Disable ext-apps' synchronous `html.style.height = "max-content"` ResizeObserver hack,
+// Disable the bridge's autoResize: its synchronous `html.style.height = "max-content"` ResizeObserver hack,
 // which can transiently report a smaller height mid-refresh and slice the host iframe.
 const app = new App({ name: "Scout Flight Tail", version: "0.3.2" }, {}, { autoResize: false });
 
@@ -747,7 +745,6 @@ function openFileInTab(filePath: string) {
         method: "com.google.antigravity/toggle-aux-pane",
         params: { tabType: "fileView", uri: `file://${filePath}` },
       },
-      ToggleAuxPaneResult,
     )
     .catch(() => {});
 }
