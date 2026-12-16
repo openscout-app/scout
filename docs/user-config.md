@@ -80,7 +80,7 @@ defines the themes; this setting stores which one to use.
 
 | Value | Colors |
 | --- | --- |
-| `auto` (default) | Hudson Graphite in dark mode, Hudson Paper in light mode. |
+| `auto` (default) | Follows light or dark mode with each app's own colors. On iOS that is Hudson Graphite and Hudson Paper. |
 | `hudson-graphite`, `midnight-bloom`, `ember-glow`, `jade-night` | Dark themes, used in either mode. |
 | `hudson-paper`, `paper-lantern`, `blueprint` | Light themes, used in either mode. |
 

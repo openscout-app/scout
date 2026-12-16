@@ -158,7 +158,7 @@ const USER_CONFIG_SETTING_POLICY: Record<string, SettingPolicy> = {
   },
   "terminal-theme": {
     risk: "apply",
-    description: "The colors the Scout apps draw terminals with: auto (the default) uses Hudson Graphite in dark mode and Hudson Paper in light mode; hudson-graphite, hudson-paper, midnight-bloom, ember-glow, jade-night, paper-lantern or blueprint picks one theme everywhere.",
+    description: "The colors the Scout apps draw terminals with: auto (the default) follows light or dark mode with each app's own colors; hudson-graphite, hudson-paper, midnight-bloom, ember-glow, jade-night, paper-lantern or blueprint picks one theme everywhere.",
   },
   "worktree-retire": {
     risk: "apply",

@@ -30,7 +30,7 @@ export type WorktreeRetireMode = "on" | "off";
 
 /**
  * Terminal themes the Scout apps draw terminals with. `auto` follows the
- * window's light or dark mode. The others are the ids of Hudson's terminal
+ * window's light or dark mode with each app's own colors. The others are the ids of Hudson's terminal
  * theme sets, which hold the colors.
  */
 export const TERMINAL_THEME_IDS = [
