@@ -148,9 +148,10 @@ export async function startScoutbotRunner(
       if (current.handle === handle) current.handle = null;
     },
     async getThreads() {
-      const ctx = await loadScoutBrokerContext(baseUrl);
+      const ctx = await (options.loadBrokerContext ?? loadScoutBrokerContext)(baseUrl);
       if (!ctx) throw new Error("broker unreachable");
-      await threadMap.ensureDefaultThread({ snapshot: ctx.snapshot, transport: "codex_app_server", transportSessionId: null });
+      // Listing must not forget the session the last reply recorded.
+      await threadMap.ensureDefaultThread({ snapshot: ctx.snapshot, transport: "codex_app_server" });
       return threadMap.list();
     },
     async createThread(input) {
@@ -287,7 +288,8 @@ async function ensureScoutbotBootstrapped(input: {
   const endpoint = findScoutbotEndpoint(snapshot, nodeId) ?? buildScoutbotEndpoint(nodeId, input.currentDirectory);
   // Booting starts no model process. The runtime launches Scoutbot when a turn
   // reaches it, and the first reply records the provider session on the thread.
-  const transportSessionId = scoutbotEndpointTransportSessionId(endpoint);
+  // An endpoint without a session leaves the thread's recorded one alone.
+  const transportSessionId = scoutbotEndpointTransportSessionId(endpoint) ?? undefined;
   const thread = await input.threadMap.ensureDefaultThread({
     snapshot,
     transportSessionId,

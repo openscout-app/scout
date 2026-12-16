@@ -63,4 +63,23 @@ describe("scoutbot runner side effects", () => {
       await handle.stop();
     }
   });
+
+  test("listing threads keeps the session the last reply recorded", async () => {
+    const runtime = fakeRuntime();
+    const handle = await startScoutbotRunner({
+      brokerBaseUrl: runtime.baseUrl,
+      currentDirectory: runtime.directory,
+      threadMap: runtime.threadMap,
+      loadBrokerContext,
+      log: quiet,
+    });
+    try {
+      const thread = await runtime.threadMap.ensureDefaultThread({ snapshot: emptySnapshot() as never });
+      await runtime.threadMap.setThreadTransportSessionId(thread.threadId, "codex-thread-1");
+      await handle.getThreads();
+      expect((await runtime.threadMap.getThread(thread.threadId))?.transportSessionId).toBe("codex-thread-1");
+    } finally {
+      await handle.stop();
+    }
+  });
 });

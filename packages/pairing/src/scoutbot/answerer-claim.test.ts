@@ -205,6 +205,17 @@ test("the same stop again parks the answerer and goes quiet instead of retrying 
   } finally { await answerer.stop(); }
 });
 
+test("a repeated stop after unrelated ones doubles from the cap, not straight to a long park", async () => {
+  const r = runtime(); const warnings: string[] = []; let answers = 0;
+  const answerer = startAssistantAnswerer({ mode: "web", request: r.request, retryMs: 10, maxRetryMs: 40, parkMs: 10_000, now: r.now, warn: warning => warnings.push(warning) }, async () => {
+    answers++; throw new Error(answers <= 9 ? `unrelated ${answers}` : "same again");
+  });
+  try {
+    await until(() => warnings.length >= 11);
+    expect(warnings.slice(8, 11).map(warning => Number(/retrying in (\d+)ms/.exec(warning)?.[1]))).toEqual([40, 40, 80]);
+  } finally { await answerer.stop(); }
+});
+
 test("an answerer that lasted starts over at the short wait", async () => {
   const r = runtime(); const warnings: string[] = []; let answers = 0;
   const answerer = startAssistantAnswerer({ mode: "web", request: r.request, retryMs: 10, maxRetryMs: 40, now: r.now, warn: warning => warnings.push(warning) }, async () => {
