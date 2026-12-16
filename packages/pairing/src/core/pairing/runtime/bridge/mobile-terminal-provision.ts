@@ -38,6 +38,7 @@ import {
   provisionedMobileTerminalSessionName,
 } from "./mobile-terminal-session.ts";
 import { wrapUserSpawnPaneCommand } from "@openscout/runtime/harnesses";
+import { loadUserConfig, normalizeTerminalThemeId, type TerminalThemeId } from "@openscout/runtime/user-config";
 import { buildMultiplexerServerEnvironment } from "@openscout/runtime/config";
 
 function shellQuoteArg(value: string): string {
@@ -52,6 +53,8 @@ export interface MobileTerminalProvisionResult {
   sessionName: string;
   /** SHA256:… of the Mac's host key, pinned by the phone before SSH auth. */
   hostKeyFingerprint: string;
+  /** The operator's `terminal-theme` setting; `auto` follows the phone's light or dark mode. */
+  terminalTheme: TerminalThemeId;
 }
 
 export interface MobileTerminalStatusResult {
@@ -233,6 +236,7 @@ export async function provisionMobileTerminalAccess(
     username: userInfo().username,
     sessionName,
     hostKeyFingerprint,
+    terminalTheme: normalizeTerminalThemeId(loadUserConfig().terminalTheme),
   };
 }
 

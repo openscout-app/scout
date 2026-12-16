@@ -21,7 +21,9 @@ import {
   type ProvisionalAgentNamesMode,
   type RuntimePresetConfig,
   type TailThinkingMode,
+  type TerminalThemeId,
   type WorktreeRetireMode,
+  TERMINAL_THEME_IDS,
 } from "./user-config.js";
 
 export type UserConfigFieldKind = "string" | "number" | "enum" | "string-list";
@@ -473,6 +475,22 @@ export const USER_CONFIG_FIELDS: readonly UserConfigFieldDefinition[] = [
       }
     },
     clear: (config) => clearConfigValue(config, "runtimePresets"),
+  },
+  {
+    id: "terminal-theme",
+    key: "terminalTheme",
+    label: "Terminal theme",
+    kind: "enum",
+    enumValues: TERMINAL_THEME_IDS,
+    summary: "Colors for terminals in the Scout apps (auto follows light or dark mode)",
+    showInSummary: true,
+    parse: (args) => parseEnumValue(args, TERMINAL_THEME_IDS),
+    resolveGet: (config) => formatStoredEnum(config.terminalTheme),
+    formatSummary: (config) => formatStoredEnum(config.terminalTheme) || "auto (default)",
+    apply: (config, value) => {
+      if (value === undefined) clearConfigValue(config, "terminalTheme");
+      else setConfigValue(config, "terminalTheme", value as TerminalThemeId);
+    },
   },
   {
     id: "worktree-retire",
