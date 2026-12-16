@@ -41,7 +41,7 @@ const facadeSources = {
   ],
   routing: [
     "registry", "./routing/index.js", "provisional-agent-names", "scout-bridge-command",
-    "dist-access", "conversations", "conversations/legacy-ids",
+    "dist-access", "./account-record.js", "conversations", "conversations/legacy-ids",
   ],
   storage: ["schema", "sqlite-adapter", "drizzle", "attachments", "./state-storage-budget.js"],
   extensions: ["scout-extensions", "extension-channel-host", "shared-mcp"],
