@@ -53,4 +53,8 @@ bun run build:plugins
 bun test scripts/build-plugins.test.ts packages/cli/src/cli/commands/mcp-install.test.ts
 ```
 
-For full details on the seven bundled `ui://scout/*` SEP-1865 apps, see [Scout MCP Apps](../docs/mcp-apps.md).
+For full details on the eight bundled `ui://scout/*` SEP-1865 apps, see [Scout MCP Apps](../docs/mcp-apps.md).
+
+## Scout Radar for Claude
+
+[`radar/`](./radar) is written by hand, not generated. It is a Claude Code plugin with one dependency-free Node server that shows which sessions on this machine need you, with or without the Scout runtime. Build it with `bun scripts/build-radar-plugin.ts <new folder>`. Its [README](./radar/README.md) lists every path it reads.

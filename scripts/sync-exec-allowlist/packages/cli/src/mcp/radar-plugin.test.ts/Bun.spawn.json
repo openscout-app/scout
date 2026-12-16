@@ -1,0 +1,7 @@
+{
+  "path": "packages/cli/src/mcp/radar-plugin.test.ts",
+  "symbol": "Bun.spawn",
+  "category": "test",
+  "reason": "runs the Radar plugin's stdio MCP server under Node, the way Claude Code starts it, to test its JSON-RPC replies",
+  "owner": "tests"
+}
