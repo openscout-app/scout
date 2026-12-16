@@ -38,6 +38,7 @@ import {
 } from "@openscout/protocol";
 
 import {
+  A2APeerError,
   invokeA2AHttpEndpoint,
   isA2AHttpEndpoint,
   type A2AHttpInvocationResult,
@@ -1702,11 +1703,16 @@ export class BrokerLocalInvocationService {
       return;
     }
 
+    // An A2A peer that answers with a JSON-RPC error is reachable: only the
+    // turn failed. Transport failures (refused, timed out) are plain errors.
+    const peerAnswered = error instanceof A2APeerError;
     const failedFlight = this.currentFlightIsTerminal(invocation.id)
       ? null
       : await this.options.transitionInvocation(invocation.id, {
         state: "failed",
-        summary: `${target.displayName} failed to respond.`,
+        summary: peerAnswered
+          ? `${target.displayName} answered with an error.`
+          : `${target.displayName} failed to respond.`,
         metadata: { failureCause: failureCauseForError(error, isCodexAppServerExitError(error) ? "harness_start" : "harness_error") },
         error: message,
         completedAt: this.now(),
@@ -1715,11 +1721,12 @@ export class BrokerLocalInvocationService {
     // Codex rejects individual turns (capacity, content, etc.) without closing
     // its app-server connection. Probe that connection, not the error wording:
     // a failed turn must not poison routing to the next turn on a live process.
+    // The same holds for an A2A peer that answered.
     const codexStillAlive = runningEndpoint.transport === "codex_app_server"
       && (this.options.isLocalAgentEndpointAlive ?? isLocalAgentEndpointAlive)(runningEndpoint);
     await this.options.persistEndpoint({
       ...runningEndpoint,
-      state: codexStillAlive ? "idle" : "offline",
+      state: codexStillAlive || peerAnswered ? "idle" : "offline",
       metadata: {
         ...(runningEndpoint.metadata ?? {}),
         lastError: message,
