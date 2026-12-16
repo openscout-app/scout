@@ -297,6 +297,19 @@ describe("wakeLocalHarnessSession", () => {
     expect(upsertedEndpoints).toHaveLength(0);
   });
 
+  test("refuses a Claude desktop session Scout Computer can't drive, and names the app", async () => {
+    const { deps, upsertedEndpoints } = createLocalDeps();
+    deps.findLiveClaudeSession = async () => ({ sessionId: NATIVE_SESSION_ID });
+    deps.probeInPlace = async () => ({ live: false, claudeDesktop: true });
+    const result = await wakeLocalHarnessSession(deps, { nativeSessionId: NATIVE_SESSION_ID });
+    expect(result).toMatchObject({ ok: false, reason: "session_live_unbound" });
+    if (!result.ok) {
+      expect(result.detail).toContain("open in the Claude desktop app, but Scout Computer isn't running or can't drive the app");
+      expect(result.remediation).toContain("start Scout Computer");
+    }
+    expect(upsertedEndpoints).toHaveLength(0);
+  });
+
   test("fails closed when the place a live session is open cannot be probed", async () => {
     const { deps, upsertedEndpoints } = createLocalDeps();
     deps.findLiveClaudeSession = async () => ({ sessionId: NATIVE_SESSION_ID });
