@@ -5,6 +5,10 @@
 // browser, and waits while you sign in (or make an account) and approve.
 // The approval comes back as a download key, saved where `scout web login`
 // has always saved it. `--key` keeps the paste path for keys made by hand.
+//
+// Login and logout also keep the local account record (`account.json`) in step
+// with the credential stores, so the apps can show who is signed in without a
+// network call. The record holds presence and metadata, never a credential.
 import { spawn } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { hostname as osHostname } from "node:os";
@@ -14,12 +18,22 @@ import { Writable } from "node:stream";
 
 import { DEFAULT_OPENSCOUT_MESH_RELAY_URL } from "@openscout/protocol";
 import {
+  CLEARED_LOCAL_ACCOUNT_DESKTOP,
+  CLEARED_LOCAL_ACCOUNT_HOST,
+  CLEARED_LOCAL_ACCOUNT_KEY,
   DIST_KEY_PREFIX,
   SCOUT_DIST_KEYS_URL,
+  clearLocalAccountRecord,
   defaultDistKeyStores,
   distBaseUrl,
+  isLocalAccountRecordDisconnected,
+  localAccountRecordPath,
+  patchLocalAccountRecord,
+  readLocalAccountRecord,
   resolveDistKey,
   type DistKeyStore,
+  type LocalAccountRecord,
+  type LocalAccountRecordPatch,
 } from "@openscout/runtime/routing";
 import { resolveOpenScoutSupportPaths } from "@openscout/runtime/config";
 import { meshBridgeConfigPath } from "@openscout/runtime";
@@ -37,10 +51,14 @@ import { ScoutCliError } from "../errors.ts";
 export const CLI_DEVICE_CODE_PATH = "/v1/cli/device/code";
 export const CLI_DEVICE_TOKEN_PATH = "/v1/cli/device/token";
 export const CLI_DEVICE_HOST_PATH = "/v1/cli/device/host";
+export const CLI_DEVICE_CANCEL_PATH = "/v1/cli/device/cancel";
 const DEFAULT_INTERVAL_SECONDS = 5;
 const DEFAULT_EXPIRES_SECONDS = 600;
 const SLOW_DOWN_STEP_SECONDS = 5;
 const REQUEST_TIMEOUT_MS = 15_000;
+/** Cancelling must not hold up the exit; an older host without the route is fine. */
+const CANCEL_TIMEOUT_MS = 2_000;
+const LABEL_MAX_LENGTH = 80;
 const HOST_NODE_PATTERN = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 const HOST_CREDENTIAL_PREFIX = "osbr_";
 
@@ -222,13 +240,18 @@ export function renderAuthCommandHelp(): string {
     "  scout auth login --node <name>       Also request enrollment for this computer under this name",
     "  scout auth login --no-host           Account only (the default)",
     "  scout auth login --no-browser        Print the sign-in page instead of opening it",
+    "  scout auth login --label <text>      Name the key this sign-in makes (default: Scout CLI on <host>)",
     "  scout auth login --key <key|->       Save a download key you already have (- reads stdin)",
+    "  scout auth login --json              Print one JSON value when signed in; prompts go to stderr",
     "  scout auth status                    Show account sign-in and host fleet identity",
     "  scout auth logout [--all|--host]     Forget saved download key (--all also revokes this host's fleet credential)",
     "",
     "Signing in opens openscout.app, where you sign in or make an account and",
-    "approve this terminal with the code it shows. Credentials are saved in the macOS",
-    "Keychain (the Secret Service on Linux, otherwise private mode-0600 files).",
+    "approve this terminal with the code it shows. Ctrl-C (or SIGTERM) cancels a",
+    "waiting sign-in and abandons it on the sign-in host. Credentials are saved in the",
+    "macOS Keychain (the Secret Service on Linux, otherwise private mode-0600 files).",
+    "The account record (account.json in the Scout support directory) notes who is",
+    "signed in and what this host holds, never a credential.",
     "SCOUT_DIST_KEY overrides the saved download key. OPENSCOUT_DIST_URL points at another host.",
   ].join("\n");
 }
@@ -341,8 +364,13 @@ export async function runAuthLogin(
   deps: ScoutAuthDeps,
   options: AuthLoginOptions = {},
 ): Promise<SignedIn> {
-  const next = options.next === undefined ? "scout web install" : options.next;
+  // `--no-browser` or a named key means an app started this sign-in and shows its own next step.
+  const appInitiated = args.includes("--no-browser") || readFlagValue(args, "--label") !== undefined;
+  const next = options.next !== undefined ? options.next : appInitiated ? null : "scout web install";
   const flag = readFlagValue(args, "--key");
+  if (flag !== undefined && readFlagValue(args, "--label") !== undefined) {
+    throw new ScoutCliError("--label names the key a browser sign-in makes; a pasted --key keeps the name it was made with.");
+  }
   let pasted: string | undefined;
   if (flag === "-") {
     pasted = isInteractive(context, deps)
@@ -359,6 +387,12 @@ export async function runAuthLogin(
   const signedIn = pasted !== undefined
     ? await saveCheckedKey(context, deps, pasted.trim())
     : await deviceSignIn(context, args, deps);
+  rememberSignIn(context, deps, signedIn);
+  // Only a plain-text reader needs the enrollment hint, so `--json` skips the store read.
+  const showEnrollHint = context.output.mode !== "json"
+    && !signedIn.host
+    && readFlagValue(args, "--node") === undefined
+    && !(await readLocalHostStatus(deps).catch(() => null))?.connected;
   const who = signedIn.login ? ` as ${signedIn.login}` : "";
   // A pasted key was named by hand, so its name helps; a key from the browser is named after this host.
   const named = pasted !== undefined && signedIn.label ? ` (key "${signedIn.label}")` : "";
@@ -375,10 +409,39 @@ export async function runAuthLogin(
       ...(signedIn.host
         ? [`Host registered as node "${signedIn.host.node}". Credential saved in ${signedIn.host.where}.`]
         : []),
+      ...(showEnrollHint
+        ? ["This host isn't enrolled for cross-host reach yet. Run: scout auth login --node <name> to enroll this host"]
+        : []),
       ...(next ? [`Next: ${next}`] : []),
     ].join("\n"),
   );
   return signedIn;
+}
+
+/**
+ * Notes the sign-in in the local account record. The credentials are already
+ * saved, so a record that can't be written costs a warning, not the sign-in.
+ */
+function rememberSignIn(context: ScoutCommandContext, deps: ScoutAuthDeps, signedIn: SignedIn): void {
+  const supportDirectory = supportDirectoryOf(deps);
+  try {
+    patchLocalAccountRecord(supportDirectory, {
+      login: signedIn.login,
+      accountKey: { present: true, where: signedIn.where, label: signedIn.label },
+      ...(signedIn.host
+        ? {
+            host: {
+              enrolled: true,
+              node: signedIn.host.node,
+              relayUrl: signedIn.host.relayUrl,
+              credentialId: signedIn.host.credentialId,
+            },
+          }
+        : {}),
+    });
+  } catch (error) {
+    context.stderr(`Couldn't update ${localAccountRecordPath(supportDirectory)}: ${error instanceof Error ? error.message : String(error)}`);
+  }
 }
 
 /** The paste path: the host must accept the key before it is saved. */
@@ -460,13 +523,55 @@ function abortableSleep(ms: number, signal: AbortSignal): Promise<void> {
   });
 }
 
-/** Ctrl-C ends the wait with a plain message instead of a stack. */
+/** Ctrl-C or SIGTERM ends the wait with a plain message instead of a stack. */
 function cancellation(deps: ScoutAuthDeps): { signal: AbortSignal; release: () => void } {
   if (deps.signal) return { signal: deps.signal, release: () => undefined };
   const controller = new AbortController();
   const onInterrupt = () => controller.abort();
+  // An app that started the sign-in stops it with SIGTERM (the default kill signal).
   process.once("SIGINT", onInterrupt);
-  return { signal: controller.signal, release: () => process.off("SIGINT", onInterrupt) };
+  process.once("SIGTERM", onInterrupt);
+  return {
+    signal: controller.signal,
+    release: () => {
+      process.off("SIGINT", onInterrupt);
+      process.off("SIGTERM", onInterrupt);
+    },
+  };
+}
+
+/**
+ * Tells the sign-in host to forget a sign-in nobody is waiting for, so the code
+ * can no longer be approved. Best effort with a short limit: a host without the
+ * route (404) or a dropped request changes nothing locally.
+ */
+async function abandonSignIn(fetchImpl: ScoutFetch, base: string, deviceCode: string): Promise<void> {
+  try {
+    const response = await fetchImpl(`${base}${CLI_DEVICE_CANCEL_PATH}`, {
+      method: "POST",
+      headers: { "content-type": "application/json", accept: "application/json" },
+      body: JSON.stringify({ device_code: deviceCode }),
+      signal: AbortSignal.timeout(CANCEL_TIMEOUT_MS),
+    });
+    await response.body?.cancel().catch(() => undefined);
+  } catch {
+    // Older hosts and dropped connections: the code still expires on its own.
+  }
+}
+
+/** "Expires in 10 minutes.", rounded down so the wait never sounds longer than it is. */
+export function describeSignInExpiry(expiresInSeconds: number): string {
+  if (expiresInSeconds < 60) {
+    const seconds = Math.max(1, Math.floor(expiresInSeconds));
+    return `Expires in ${seconds} second${seconds === 1 ? "" : "s"}.`;
+  }
+  const minutes = Math.floor(expiresInSeconds / 60);
+  return `Expires in ${minutes} minute${minutes === 1 ? "" : "s"}.`;
+}
+
+/** Printable ASCII, trimmed, at most 80 characters; empty when nothing printable is left. */
+export function sanitizeLoginLabel(raw: string): string {
+  return raw.replace(/[^\x20-\x7e]/g, "").trim().slice(0, LABEL_MAX_LENGTH).trim();
 }
 
 const CANCELLED = "Sign-in cancelled. Nothing was saved.";
@@ -482,7 +587,13 @@ async function deviceSignIn(context: ScoutCommandContext, args: string[], deps: 
   const now = deps.now ?? Date.now;
   const sleep = deps.sleep ?? abortableSleep;
   const rawHost = (deps.hostname ?? osHostname)();
-  const label = `Scout CLI on ${rawHost}`.replace(/[^\x20-\x7e]/g, "").slice(0, 80);
+  const explicitLabel = readFlagValue(args, "--label");
+  const label = sanitizeLoginLabel(explicitLabel ?? `Scout CLI on ${rawHost}`);
+  if (!label) {
+    throw new ScoutCliError(explicitLabel !== undefined
+      ? `--label needs printable text (up to ${LABEL_MAX_LENGTH} characters).`
+      : "This host has no printable name; name the key with --label <text>.");
+  }
   const noHost = args.includes("--no-host");
   const explicitNode = readFlagValue(args, "--node");
   if (noHost && explicitNode !== undefined) throw new ScoutCliError("Choose either --node or --no-host.");
@@ -523,6 +634,11 @@ async function deviceSignIn(context: ScoutCommandContext, args: string[], deps: 
       ? "Opened your browser. Sign in or make an account there, then approve this terminal."
       : "Open it on any device with a browser, sign in or make an account, then approve this terminal.");
     context.stderr("Waiting for approval…");
+    context.stderr(`${describeSignInExpiry(grant.expiresIn)} Press Ctrl-C to cancel.`);
+    const cancelled = async (): Promise<ScoutCliError> => {
+      await abandonSignIn(fetchImpl, base, grant.deviceCode);
+      return new ScoutCliError(CANCELLED);
+    };
 
     const deadline = now() + grant.expiresIn * 1000;
     let interval = grant.interval;
@@ -531,7 +647,7 @@ async function deviceSignIn(context: ScoutCommandContext, args: string[], deps: 
       try {
         await sleep(interval * 1000, signal);
       } catch {
-        throw new ScoutCliError(CANCELLED);
+        throw await cancelled();
       }
       if (now() >= deadline) {
         throw new ScoutCliError(`The sign-in code expired before it was approved${lastProblem ? ` (last answer: ${lastProblem})` : ""}. Run: scout auth login`);
@@ -540,7 +656,7 @@ async function deviceSignIn(context: ScoutCommandContext, args: string[], deps: 
       try {
         poll = await postJson(fetchImpl, `${base}${CLI_DEVICE_TOKEN_PATH}`, { device_code: grant.deviceCode }, signal);
       } catch (error) {
-        if (signal.aborted) throw new ScoutCliError(CANCELLED);
+        if (signal.aborted) throw await cancelled();
         // A dropped request is not an answer; keep waiting until the code expires.
         lastProblem = error instanceof Error ? error.message : String(error);
         continue;
@@ -575,7 +691,7 @@ async function deviceSignIn(context: ScoutCommandContext, args: string[], deps: 
         }
         return {
           login: typeof poll.body?.login === "string" ? poll.body.login : null,
-          label: typeof poll.body?.label === "string" ? poll.body.label : null,
+          label: typeof poll.body?.label === "string" ? poll.body.label : label,
           where: saved.where,
           ...(savedHost ? { host: savedHost } : {}),
         };
@@ -643,6 +759,8 @@ type AuthStatus = {
   keyWhere: string | null;
   detail: string | null;
   fleet: AuthHostStatus;
+  /** From the local account record; Scout core never connects the desktop itself. */
+  desktop: LocalAccountRecord["desktop"];
 };
 
 async function readLocalHostStatus(deps: ScoutAuthDeps): Promise<AuthHostStatus> {
@@ -680,6 +798,7 @@ async function runAuthStatus(context: ScoutCommandContext, deps: ScoutAuthDeps):
     keyWhere: null,
     detail: null,
     fleet,
+    desktop: { ...CLEARED_LOCAL_ACCOUNT_DESKTOP },
   };
   if (resolved) {
     status = { ...status, keyWhere: resolved.where };
@@ -699,13 +818,18 @@ async function runAuthStatus(context: ScoutCommandContext, deps: ScoutAuthDeps):
       status = { ...status, state: "unreachable", detail: error instanceof Error ? error.message : String(error) };
     }
   }
+  const record = syncAccountRecordWithStatus(context, deps, status);
+  if (record) status = { ...status, desktop: record.desktop };
   context.output.writeValue(status, (value) => {
     const who = value.login ? ` as ${value.login}` : "";
     const key = value.label ? ` (key "${value.label}")` : "";
     const hostLine = value.fleet.connected
       ? `Host fleet identity: registered as node "${value.fleet.node}".`
       : null;
-    const withHost = (baseText: string) => (hostLine ? `${baseText}\n${hostLine}` : baseText);
+    const desktopLine = value.desktop.connected
+      ? `Desktop app connected${value.desktop.label ? ` ("${value.desktop.label}")` : ""}.`
+      : null;
+    const withHost = (baseText: string) => [baseText, hostLine, desktopLine].filter(Boolean).join("\n");
     switch (value.state) {
       case "signed_out":
         return withHost("Not signed in. Run: scout auth login");
@@ -719,6 +843,79 @@ async function runAuthStatus(context: ScoutCommandContext, deps: ScoutAuthDeps):
         return withHost(`Couldn't check the key with ${value.host}: ${value.detail}.\nKey saved in ${value.keyWhere}.`);
     }
   });
+}
+
+/**
+ * Brings the local account record in line with what status just read from the
+ * credential stores. Without a record, status writes one only when there is
+ * something to record. A record left with nothing connected is removed.
+ * Best effort: status still answers when the record can't be written.
+ */
+function syncAccountRecordWithStatus(
+  context: ScoutCommandContext,
+  deps: ScoutAuthDeps,
+  status: AuthStatus,
+): LocalAccountRecord | null {
+  const supportDirectory = supportDirectoryOf(deps);
+  try {
+    const keyPresent = status.state !== "signed_out";
+    if (!existsSync(localAccountRecordPath(supportDirectory)) && !keyPresent && !status.fleet.connected) {
+      return readLocalAccountRecord(supportDirectory);
+    }
+    const patch: LocalAccountRecordPatch = {
+      accountKey: keyPresent
+        ? { present: true, where: status.keyWhere, ...(status.state === "signed_in" ? { label: status.label } : {}) }
+        : { ...CLEARED_LOCAL_ACCOUNT_KEY },
+      host: status.fleet.connected
+        ? { enrolled: true, node: status.fleet.node, relayUrl: status.fleet.relayUrl }
+        : { ...CLEARED_LOCAL_ACCOUNT_HOST },
+      ...(status.state === "signed_in" && status.login ? { login: status.login } : {}),
+    };
+    const record = patchLocalAccountRecord(supportDirectory, patch);
+    if (isLocalAccountRecordDisconnected(record)) {
+      clearLocalAccountRecord(supportDirectory);
+      return null;
+    }
+    return record;
+  } catch (error) {
+    context.stderr(`Couldn't update ${localAccountRecordPath(supportDirectory)}: ${error instanceof Error ? error.message : String(error)}`);
+    return null;
+  }
+}
+
+type LogoutScope = "key" | "host" | "all";
+
+/**
+ * Notes a logout in the local account record without touching the sections it
+ * leaves alone. `--host` clears only the host section (and wins over `--all`,
+ * as it does for the key). A key logout clears the
+ * key section; `--all` also clears the host section. When nothing is left
+ * connected, the record (and the legacy login cache) is removed.
+ */
+function forgetInAccountRecord(
+  context: ScoutCommandContext,
+  supportDirectory: string,
+  scope: LogoutScope,
+  enrolledHost: LocalAccountRecordPatch["host"] | null,
+): void {
+  try {
+    if (scope === "host") {
+      // Without a record there is no host section to clear, and the legacy cache has none.
+      if (existsSync(localAccountRecordPath(supportDirectory))) {
+        const record = patchLocalAccountRecord(supportDirectory, { host: { ...CLEARED_LOCAL_ACCOUNT_HOST } });
+        if (isLocalAccountRecordDisconnected(record)) clearLocalAccountRecord(supportDirectory);
+      }
+      return;
+    }
+    const record = patchLocalAccountRecord(supportDirectory, {
+      accountKey: { ...CLEARED_LOCAL_ACCOUNT_KEY },
+      // A key logout keeps an enrollment that is really still saved, and drops one that isn't.
+      host: scope === "key" && enrolledHost ? enrolledHost : { ...CLEARED_LOCAL_ACCOUNT_HOST },
+    });
+    if (isLocalAccountRecordDisconnected(record)) clearLocalAccountRecord(supportDirectory);
+  } catch (error) {
+    context.stderr(`Couldn't update ${localAccountRecordPath(supportDirectory)}: ${error instanceof Error ? error.message : String(error)}`);
+  }
 }
 
 async function revokeHostCredentialAtAuthHost(
@@ -802,6 +999,20 @@ export async function runAuthLogout(
       `Host fleet credential for node "${existingConfig?.node ?? "default"}" is still saved; pass --all to disconnect it too.`,
     );
   }
+
+  const stillEnrolled = Boolean(existingSecret && existingSecret.startsWith(HOST_CREDENTIAL_PREFIX));
+  forgetInAccountRecord(
+    context,
+    supportDir,
+    logoutHostOnly ? "host" : logoutAll ? "all" : "key",
+    stillEnrolled
+      ? {
+          enrolled: true,
+          node: existingConfig?.node ?? null,
+          relayUrl: existingConfig?.relayUrl ?? null,
+        }
+      : null,
+  );
 
   context.output.writeText(lines.join("\n"));
 }

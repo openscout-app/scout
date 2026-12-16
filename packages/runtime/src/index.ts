@@ -216,4 +216,5 @@ export * from "./broker-a2a-posture.js";
 export * from "./broker-a2a-delivery-worker.js";
 export { meshBridgeCredentialSource, readMeshBridgeCredential, type MeshBridgeCredential } from "./mesh-bridge-credential.js";
 export { isMeshBridgeCredentialAudience } from "./mesh-bridge-config.js";
+export * from "./account-record.js";
 export * from "./harness-adapter/index.js";
