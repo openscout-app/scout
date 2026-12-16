@@ -54,6 +54,11 @@ export type ExactSessionWakeInput = {
    * off so CLI/MCP exact continuation keeps its refusal.
    */
   forkIfLive?: boolean;
+  /**
+   * Always fork the session, one fork per key, and continue that fork on
+   * later wakes with the same key. Agent threads pass the thread id.
+   */
+  forkKey?: string;
 };
 
 export type ExactSessionWakeResult =
@@ -211,6 +216,7 @@ export function exactSessionRouteTarget(input: BrokerRouteTargetInput): {
   host?: string;
   label: string;
   forkIfLive?: boolean;
+  forkKey?: string;
 } | null {
   if (input.target?.kind === "session_id") {
     const nativeSessionId = input.target.sessionId.trim();
@@ -223,6 +229,7 @@ export function exactSessionRouteTarget(input: BrokerRouteTargetInput): {
       ...(harness ? { harness } : {}),
       ...(host ? { host } : {}),
       ...(input.target.forkIfLive === true ? { forkIfLive: true } : {}),
+      ...(input.target.forkKey?.trim() ? { forkKey: input.target.forkKey.trim() } : {}),
       label: host ? `${base}@${host}` : base,
     };
   }
@@ -298,6 +305,7 @@ export function buildDeliveryReceipt(input: {
   sessionAlias?: string;
   bindingRef?: string;
   conversationId: string;
+  parentConversationId?: string;
   messageId: string;
   flightId?: string;
   executionResolution?: ScoutDeliveryReceipt["executionResolution"];
@@ -315,6 +323,7 @@ export function buildDeliveryReceipt(input: {
     ...(input.sessionAlias ? { sessionAlias: input.sessionAlias } : {}),
     ...(input.bindingRef ? { bindingRef: input.bindingRef } : {}),
     conversationId: input.conversationId,
+    ...(input.parentConversationId ? { parentConversationId: input.parentConversationId } : {}),
     messageId: input.messageId,
     ...(input.flightId ? { flightId: input.flightId } : {}),
     ...(input.executionResolution ? { executionResolution: input.executionResolution } : {}),
@@ -434,7 +443,9 @@ export class BrokerDeliveryRouter {
         harness: exactSession.harness,
         localNodeId: this.options.nodeId,
       });
-    if (exactSession && (native.kind === "unknown" || channelOnly)) {
+    // A thread's fork key always goes through wake: even a resolvable parent
+    // session must be forked, never written to directly.
+    if (exactSession && (native.kind === "unknown" || channelOnly || exactSession.forkKey)) {
       // Enforce sandbox policy BEFORE waking or forking any host session.
       const requestsSandbox = Boolean(
         (input.execution?.sandbox && (input.execution.sandbox.profile !== "none" || input.execution.sandbox.require !== undefined))
@@ -486,11 +497,13 @@ export class BrokerDeliveryRouter {
         fallbackCwd: resolveOptions.currentDirectory,
         requesterId: resolveOptions.requesterId,
         ...(exactSession.forkIfLive ? { forkIfLive: true } : {}),
+        ...(exactSession.forkKey ? { forkKey: exactSession.forkKey } : {}),
       });
       if (!wake.ok) {
         // No transcript on this host carries the id, so the channel
-        // registration is the only thing known about the session.
-        if (channelOnly && wake.reason === "session_unknown") return native;
+        // registration is the only thing known about the session. A keyed
+        // fork never falls back to it: that would write into the parent.
+        if (channelOnly && wake.reason === "session_unknown" && !exactSession.forkKey) return native;
         return {
           kind: "unknown",
           label: exactSession.label,
@@ -521,6 +534,17 @@ export class BrokerDeliveryRouter {
           label: exactSession.label,
           detail: `session ${exactSession.nativeSessionId} fork ${fork.sessionId} did not produce a routable session`,
           sessionWakeReason: "session_fork_unroutable",
+        };
+      }
+      if (exactSession.forkKey) {
+        // An agent thread must run in its own fork; the parent session is
+        // never a substitute.
+        return {
+          kind: "unknown",
+          label: exactSession.label,
+          detail: `session ${exactSession.nativeSessionId} could not be forked for thread ${exactSession.forkKey} on this node. `
+            + "Send the message to the DM to open a new thread, or target the agent's session to use its main session.",
+          sessionWakeReason: "session_fork_unavailable",
         };
       }
       const afterWake = this.resolveTarget(input);

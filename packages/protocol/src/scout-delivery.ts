@@ -186,6 +186,12 @@ export interface ScoutDeliveryReceipt {
   sessionAlias?: string;
   bindingRef?: string;
   conversationId: ScoutId;
+  /**
+   * Set when the message landed in a thread, such as an agent thread the
+   * send opened or continued: `conversationId` is the thread, and this is the
+   * conversation it sits under (the DM the requester sent from).
+   */
+  parentConversationId?: ScoutId;
   messageId: ScoutId;
   flightId?: ScoutId;
   /** Per-dimension requested/resolved launch truth available at acceptance. */

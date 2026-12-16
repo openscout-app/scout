@@ -197,6 +197,7 @@ function createHarness(input: {
   hostWorkloadPolicy?: import("./sandbox/index.js").HostWorkloadPolicy;
   invokeSandboxedInvocation?: import("./broker-local-invocation-service.js").BrokerLocalInvocationServiceOptions["invokeSandboxedInvocation"];
   now?: number;
+  refuseLaunch?: (invocation: InvocationRequest) => string | undefined;
 } = {}) {
   const agents: Record<string, AgentDefinition> = {};
   const actors: Record<string, ActorIdentity> = {};
@@ -363,6 +364,7 @@ function createHarness(input: {
     sandboxManager: input.sandboxManager,
     hostWorkloadPolicy: input.hostWorkloadPolicy,
     invokeSandboxedInvocation: input.invokeSandboxedInvocation,
+    refuseLaunch: input.refuseLaunch,
     warn: (message) => warnings.push(message),
     now: () => input.now ?? 10_000,
   });
@@ -2502,4 +2504,21 @@ describe("failure causes are recorded at the local invocation boundary", () => {
     h.seedFlight(testFlight()); await h.service.execute(testInvocation());
     expect(h.persistedFlights.at(-1)).toMatchObject({ state: "failed", metadata: { failureCause: cause } });
   });
+});
+
+test("a refused launch fails its flight before any endpoint is resolved or started", async () => {
+  let resolved = 0;
+  let prepared = 0;
+  const h = createHarness({
+    endpoint: testEndpoint(),
+    resolveEndpoint: async () => { resolved += 1; return testEndpoint(); },
+    ensureEndpoint: async () => { prepared += 1; return {}; },
+    refuseLaunch: () => "thread_archived: thread chn-1 is archived; send a new message in it to reopen it",
+  });
+  h.seedFlight(testFlight());
+  await h.service.execute(testInvocation());
+  expect(resolved).toBe(0);
+  expect(prepared).toBe(0);
+  expect(h.persistedFlights.at(-1)).toMatchObject({ state: "failed" });
+  expect(h.persistedFlights.at(-1)?.error).toContain("thread_archived");
 });
