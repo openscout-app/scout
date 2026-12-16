@@ -43,6 +43,8 @@ export function startAssistantAnswerer(input: {
   request: ClaimRequest;
   retryMs?: number;
   maxRetryMs?: number;
+  /** The longest wait when answering keeps stopping for the same reason. */
+  parkMs?: number;
   legacyProbeMs?: number;
   now?: () => number;
   warn?: (message: string) => void;
@@ -52,8 +54,11 @@ export function startAssistantAnswerer(input: {
   const now = input.now ?? (() => performance.now());
   const retryMs = Math.max(10, input.retryMs ?? 1000);
   const maxRetryMs = Math.max(retryMs, input.maxRetryMs ?? 15_000);
+  const parkMs = Math.max(maxRetryMs, input.parkMs ?? 5 * 60_000);
   let failures = 0;
   let unreachable: string | undefined;
+  // The last stop after answering started, and the wait it got.
+  let stopped: { failure: string; delay: number } | undefined;
   let firstAttempt!: () => void;
   const ready = new Promise<void>(resolve => { firstAttempt = resolve; });
   const request = (path: string, init: RequestInit = {}, signal = stop.signal) => input.request(path, {
@@ -159,10 +164,14 @@ export function startAssistantAnswerer(input: {
           // Until answering starts nothing is written, and messages are missed
           // while waiting, so an unreachable runtime keeps the short wait.
           const reached = answering !== undefined;
+          // The same stop again will not clear on its own, so the wait keeps
+          // growing past the cap to parkMs; each retry can start work.
+          const same = reached && !busy && stopped?.failure === failure;
           const delay = busy ? retryMs : !reached ? Math.min(maxRetryMs, retryMs * 2)
-            : Math.min(maxRetryMs, retryMs * 2 ** Math.min(failures++, 16));
-          const repeated = !reached && unreachable === failure;
+            : Math.min(same ? parkMs : maxRetryMs, retryMs * 2 ** Math.min(failures++, 16));
+          const repeated = reached ? same && stopped?.delay === delay : unreachable === failure;
           unreachable = busy || reached ? undefined : failure;
+          stopped = reached && !busy ? { failure, delay } : undefined;
           if (!busy && !repeated) input.warn?.(`assistant answerer ${reached ? `stopped (attempt ${failures})` : "unavailable"}: ${failure.slice(0, 300)}; retrying in ${delay}ms`);
           await sleep(delay, stop.signal);
         }

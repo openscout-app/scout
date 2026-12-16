@@ -184,13 +184,24 @@ test("an old runtime upgrade exits legacy mode and acquires before answering aga
 test("a failing answerer keeps the reason and waits longer each time, up to the cap", async () => {
   const r = runtime(); const warnings: string[] = []; let answers = 0;
   const answerer = startAssistantAnswerer({ mode: "web", request: r.request, retryMs: 10, maxRetryMs: 40, now: r.now, warn: warning => warnings.push(warning) }, async () => {
-    answers++; throw new Error("unknown conversation");
+    answers++; throw new Error(`unknown conversation ${answers}`);
   });
   try {
     await until(() => warnings.length >= 5);
     expect(answers).toBeGreaterThanOrEqual(5);
     expect(warnings.slice(0, 5).map(warning => Number(/retrying in (\d+)ms/.exec(warning)?.[1]))).toEqual([10, 20, 40, 40, 40]);
     expect(warnings.every(warning => warning.includes("unknown conversation"))).toBe(true);
+  } finally { await answerer.stop(); }
+});
+
+test("the same stop again parks the answerer and goes quiet instead of retrying at the cap forever", async () => {
+  const r = runtime(); const warnings: string[] = []; let answers = 0;
+  const answerer = startAssistantAnswerer({ mode: "web", request: r.request, retryMs: 10, maxRetryMs: 40, parkMs: 160, now: r.now, warn: warning => warnings.push(warning) }, async () => {
+    answers++; throw new Error("runtime refused");
+  });
+  try {
+    await until(() => answers >= 8);
+    expect(warnings.map(warning => Number(/retrying in (\d+)ms/.exec(warning)?.[1]))).toEqual([10, 20, 40, 80, 160]);
   } finally { await answerer.stop(); }
 });
 
