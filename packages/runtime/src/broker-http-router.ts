@@ -1,3 +1,5 @@
+import { readAgentThreadingSettings, setAgentThreadingSettings, UnknownAgentThreadingTargetError, type AgentThreadingSettingsDeps } from "./broker-agent-threading-settings.js";
+import { findConversationBindings, listConversationThreads } from "./broker-conversation-threads.js";
 import { brokerPrincipalAccess, PrincipalAccessError } from "./broker-principal-access.js";
 import { projectConnectionsSnapshot } from "./connections-projection.js";
 import { guestGrantStatus } from "./guest-access.js";
@@ -88,6 +90,7 @@ import type {
   AgentEndpoint,
   CollaborationRecord,
   ControlCommand,
+  ConversationBinding,
   ConversationDefinition,
   ConversationReadCursor,
   DeliveryIntent,
@@ -519,6 +522,18 @@ export type BrokerHttpRouterDeps = {
   respondToChatQuestion?: (channelId: string, questionId: string, actorId: string, isOperator: boolean, change: unknown) => Promise<import("@openscout/protocol").CollaborationRecord>;
   correctChatMessage?: (channelId: string, messageId: string, actorId: string, canModerate: boolean, change: unknown) => Promise<MessageRecord>;
   updateConversationPins?: (conversationId: string, actorId: string, change: unknown) => Promise<ConversationDefinition | null>;
+  agentThreadingSettings?: AgentThreadingSettingsDeps;
+  setConversationThreading?: (conversationId: string, value: unknown, options?: { dryRun?: boolean; localNodeId?: string }) => Promise<{ conversation: ConversationDefinition; previous: string | null; next: string | null; changed: boolean } | null>;
+  /** Archive or reopen a thread; archiving an agent thread stops its fork session. */
+  setThreadArchived?: (conversationId: string, archived: boolean, options?: { dryRun?: boolean; localNodeId?: string }) => Promise<{
+    conversation: ConversationDefinition;
+    previousArchivedAt: number | null;
+    archivedAt: number | null;
+    changed: boolean;
+    stoppedSessions: string[];
+    /** The thread's unfinished flights that archiving cancelled. */
+    cancelledFlights?: string[];
+  } | null>;
   updateChatPreferences?: (conversationId: string, actorId: string, change: unknown) => Promise<unknown>;
   /** Canonical field mutation; reads current conversation inside the writer. */
   setConversationTitle: (conversationId: string, named: string) => Promise<ConversationDefinition | null>;
@@ -773,6 +788,9 @@ export function createBrokerHttpRouter(
     updateChatPreferences,
     setConversationTitle,
     updateConversationPins,
+    setConversationThreading,
+    setThreadArchived,
+    agentThreadingSettings,
     correctChatMessage,
     respondToChatQuestion,
     acknowledgeDeliveriesForReadCursor,
@@ -2574,6 +2592,9 @@ export function createBrokerHttpRouter(
   const conversationQuestionMatch = method === "POST" ? url.pathname.match(/^\/v1\/conversations\/([^/]+)\/questions\/([^/]+)\/respond$/) : null;
   const conversationCorrectionsMatch = method === "POST" ? url.pathname.match(/^\/v1\/conversations\/([^/]+)\/corrections$/) : null;
   const conversationPinsMatch = method === "POST" ? url.pathname.match(/^\/v1\/conversations\/([^/]+)\/pins$/) : null;
+  const agentThreadingMatch = method === "GET" || method === "POST" ? url.pathname.match(/^\/v1\/agents\/([^/]+)\/threading$/) : null;
+  const conversationThreadingMatch = method === "POST" ? url.pathname.match(/^\/v1\/conversations\/([^/]+)\/threading$/) : null;
+  const conversationArchiveMatch = method === "POST" ? url.pathname.match(/^\/v1\/conversations\/([^/]+)\/archive$/) : null;
   const conversationTitleMatch = method === "POST"
     ? url.pathname.match(/^\/v1\/conversations\/([^/]+)\/title$/)
     : null;
@@ -3147,6 +3168,59 @@ export function createBrokerHttpRouter(
     return;
   }
 
+  if (method === "GET" && url.pathname === "/v1/bindings") {
+    if (denyRemoteMutation()) return;
+    try {
+      const param = (name: string) => url.searchParams.get(name)?.trim() || undefined;
+      const bindings = (runtime.snapshot() as { bindings?: Record<string, ConversationBinding> }).bindings ?? {};
+      json(response, 200, {
+        bindings: findConversationBindings(bindings, {
+          conversationId: param("conversationId"),
+          platform: param("platform"),
+          externalChannelId: param("externalChannelId"),
+          externalThreadId: url.searchParams.has("externalThreadId") ? url.searchParams.get("externalThreadId")!.trim() : undefined,
+          installationId: param("installationId"),
+        }),
+      });
+    } catch (error) {
+      json(response, error instanceof TypeError ? 400 : 503,
+        { error: "bindings_unavailable", detail: error instanceof Error ? error.message : String(error) });
+    }
+    return;
+  }
+
+  const conversationThreadsMatch = method === "GET" ? url.pathname.match(/^\/v1\/conversations\/([^/]+)\/threads$/) : null;
+  if (conversationThreadsMatch) {
+    if (denyRemoteMutation()) return;
+    try {
+      const id = decodeURIComponent(conversationThreadsMatch[1]!);
+      if (!id || id.length > 1024) throw new TypeError("invalid conversation id");
+      const peek = runtime.peek?.();
+      const full = runtime.snapshot();
+      const snapshot = {
+        conversations: peek?.conversations ?? full.conversations,
+        invocations: full.invocations,
+        flights: peek?.flights ?? (full as { flights?: Record<string, FlightRecord> }).flights,
+      };
+      if (!Object.hasOwn(snapshot.conversations, id)) {
+        json(response, 404, { error: "conversation_not_found" });
+        return;
+      }
+      const limitParam = url.searchParams.get("limit")?.trim();
+      const limit = limitParam ? Number(limitParam) : undefined;
+      if (limit !== undefined && !Number.isFinite(limit)) throw new TypeError("invalid limit");
+      json(response, 200, listConversationThreads(snapshot, id, {
+        cursor: url.searchParams.get("cursor")?.trim() || undefined,
+        limit,
+        includeArchived: parseBooleanQueryParam(url.searchParams.get("includeArchived")),
+      }));
+    } catch (error) {
+      json(response, error instanceof TypeError || error instanceof URIError ? 400 : 503,
+        { error: "conversation_threads_unavailable", detail: error instanceof Error ? error.message : String(error) });
+    }
+    return;
+  }
+
   const conversationReadMatch = method === "GET" ? url.pathname.match(/^\/v1\/conversations\/([^/]+)$/) : null;
   if (conversationReadMatch) {
     if (denyRemoteMutation()) return;
@@ -3523,6 +3597,46 @@ export function createBrokerHttpRouter(
       if (typeof body.actorId !== "string" || !body.actorId.trim()) throw new Error("actorId is required");
       const conversation = await updateConversationPins(decodeURIComponent(conversationPinsMatch[1]!), attributedActorId(body.actorId), body.change);
       json(response, conversation ? 200 : 404, conversation ? { ok: true, conversation } : { error: "unknown conversation" });
+    } catch (error) { badRequest(response, error); }
+    return;
+  }
+
+  if (agentThreadingMatch) {
+    try {
+      if (!agentThreadingSettings) throw new Error("Agent threading is unavailable; update the runtime.");
+      const agentId = decodeURIComponent(agentThreadingMatch[1]!);
+      if (method === "GET") {
+        json(response, 200, await readAgentThreadingSettings(agentId, agentThreadingSettings));
+      } else {
+        const body = await readRequestBody<{ threading?: unknown; scope?: unknown; dryRun?: unknown }>(request);
+        if (!("threading" in body)) throw new Error("threading is required: \"fork\", \"off\" or null");
+        json(response, 200, { ok: true, ...await setAgentThreadingSettings(agentId, { threading: body.threading, scope: body.scope, dryRun: body.dryRun === true }, agentThreadingSettings) });
+      }
+    } catch (error) {
+      if (error instanceof UnknownAgentThreadingTargetError) json(response, 404, { error: error.message });
+      else badRequest(response, error);
+    }
+    return;
+  }
+
+  if (conversationArchiveMatch) {
+    try {
+      if (!setThreadArchived) throw new Error("Thread archiving is unavailable; update the runtime.");
+      const body = await readRequestBody<{ archived?: unknown; dryRun?: unknown }>(request);
+      if (body.archived !== undefined && typeof body.archived !== "boolean") throw new Error("archived must be true or false");
+      const result = await setThreadArchived(decodeURIComponent(conversationArchiveMatch[1]!), body.archived !== false, { dryRun: body.dryRun === true, localNodeId: nodeId });
+      json(response, result ? 200 : 404, result ? { ok: true, dryRun: body.dryRun === true, ...result } : { error: "unknown conversation" });
+    } catch (error) { badRequest(response, error); }
+    return;
+  }
+
+  if (conversationThreadingMatch) {
+    try {
+      if (!setConversationThreading) throw new Error("Conversation threading is unavailable; update the runtime.");
+      const body = await readRequestBody<{ threading?: unknown; dryRun?: unknown }>(request);
+      if (!("threading" in body)) throw new Error("threading is required: \"fork\", \"off\" or null");
+      const result = await setConversationThreading(decodeURIComponent(conversationThreadingMatch[1]!), body.threading, { dryRun: body.dryRun === true, localNodeId: nodeId });
+      json(response, result ? 200 : 404, result ? { ok: true, dryRun: body.dryRun === true, ...result } : { error: "unknown conversation" });
     } catch (error) { badRequest(response, error); }
     return;
   }

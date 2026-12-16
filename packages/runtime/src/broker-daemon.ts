@@ -1,12 +1,13 @@
 // Must stay the first import: materializes OPENSCOUT_INSTANCE before any module reads paths/ports.
 import { openScoutCheckoutInstanceDefault, openScoutInstanceBootstrap } from "./instance-checkout-bootstrap.js";
+import { agentThreadForkEndpoints, agentThreadReceipt, createThreadLocks } from "./broker-agent-threads.js";
 import { brokerPrincipalAccess } from "./broker-principal-access.js";
 import { createLoopbackAuthority } from "./loopback-proof.js";
 import { eventsKeyFile, publishLoopbackKey } from "./loopback-key-file.js";
 import { OperatorHubStore } from "./operator-hub.js";
 import { closeOwnedStdioProcessGroups } from "@openscout/agent-sessions/local";
 import { darwinSleepClocks, LiveTurnWindow, createTurnCredentialIssuer, installTurnCredentialIssuer, verifyTurnCredential } from "./turn-credentials.js";
-import { brokerAttributionRequiresOperator, withMeshPeerKeyIds } from "./broker-attribution.js";
+import { brokerAttributionRequiresOperator, brokerPersonActorIds, withMeshPeerKeyIds } from "./broker-attribution.js";
 import { BrokerWorkRetryService } from "./broker-work-retry.js";
 import { BrokerVercelBoardService } from "./vercel-board/service.js";
 import { vercelBoardAgentRoute } from "./vercel-board/agent-route.js";
@@ -67,7 +68,7 @@ import { MeshBridgeManagement } from "./mesh-bridge-management.js";
 import { meshDiagnostics } from "./mesh-diagnostics.js";
 import { tailscaleStatusProbe } from "./system-probes/tailscale-status.js";
 import { createMeshPing } from "./mesh-ping.js";
-import { DEFAULT_SUPERVISOR_DEADLINES, flightCompletion, nativeActorName, SCOUT_COMPLETION_CAPABILITY } from "@openscout/protocol";
+import { DEFAULT_SUPERVISOR_DEADLINES, flightCompletion, nativeActorName, readAgentThreadPin, SCOUT_COMPLETION_CAPABILITY, threadArchivedAt } from "@openscout/protocol";
 import { SCOUT_SESSION_INPUT_RECEIPTS_CAPABILITY, SCOUT_SESSION_SEARCH_CAPABILITY } from "@openscout/protocol";
 import type { WorkItemRecord } from "@openscout/protocol";
 import { deliverInPlace, probeInPlaceConfirmed } from "./in-place/deliver.js";
@@ -109,7 +110,7 @@ import { startBrokerOtlpReceiver } from "./otlp/broker-lifecycle.js";
 import { directNetworkingEnabled } from "./open-scout-network.js";
 import { configureOtlpTracingFromEnv } from "./trace-context.js";
 import { scoutbotIsolationMetadata } from "./scoutbot-isolation.js";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { BrokerCommandAdmission, BrokerStorageMonitor } from "./broker-storage-pressure.js";
 import { BrokerHealthResponder, brokerHealthSocketPath } from "./broker-health-responder.js";
 import { BrokerStorageMaintenance } from "./broker-storage-maintenance.js";
@@ -245,6 +246,8 @@ import {
   shouldDisableGeneratedCodexEndpoint,
   sleepLocalAgentSession,
   codexEndpointResumeThreadId,
+  readLocalAgentThreading,
+  setLocalAgentThreading,
 } from "./local-agents.js";
 import {
   DEFAULT_RELAY_AGENT_SESSION_IDLE_TTL_MS,
@@ -428,6 +431,7 @@ import {
   brokerTargetLabel,
   brokerTargetProjectRoot,
   buildBrokerReturnAddressForActor,
+  findDirectConversation,
   isLocalScoutProductTarget,
   isOperatorDeliveryTarget,
   isFinalReplyForInvocation,
@@ -1390,7 +1394,8 @@ const deliveryRouter = new BrokerDeliveryRouter({
     if (wake.ok) {
       return wake.forkedSession ? { ok: true, forkedSession: wake.forkedSession } : { ok: true };
     }
-    if (wake.reason !== "session_unknown") {
+    // Peers cannot make keyed forks yet; a thread's fork stays on this node.
+    if (wake.reason !== "session_unknown" || input.forkKey) {
       return wake;
     }
     // T4: this machine's harness store misses — ask trusted reachable peers to
@@ -1964,6 +1969,14 @@ const flightLifecycleService = new BrokerFlightLifecycleService({
       void recordScoutFlight({ previous, flight, invocation, nodeId }, onLifecycle)
         .catch(error => { try { console.error("[lifecycle] scout flight failure", error); } catch { /* ignore */ } });
     } catch { /* lifecycle must not touch the flight path */ }
+    const threadReceipt = agentThreadReceipt({
+      previous, flight, invocation, nodeId, now: Date.now(),
+      thread: invocation?.conversationId ? runtime.snapshot().conversations[invocation.conversationId] : undefined,
+    });
+    if (threadReceipt && !runtime.snapshot().messages[threadReceipt.id]) {
+      void postConversationMessage(threadReceipt)
+        .catch(error => console.error("[openscout-runtime] agent thread receipt failed", error));
+    }
     if (isTerminalFlightState(flight.state) && (!previous || !isTerminalFlightState(previous.state))) {
       // Leave the flight writer and the dispatch lease before checking liveness.
       scheduleOwnedWorktreeRetirement(flight.targetAgentId);
@@ -2759,6 +2772,15 @@ const localInvocationService = new BrokerLocalInvocationService({
   isLocalAgentEndpointAlive,
   runtime,
   endpointResolver: localEndpointResolver,
+  // An archived agent thread starts no worker: a delayed, retried or
+  // recovered dispatch must not revive the fork that archiving stopped.
+  refuseLaunch: (invocation) => {
+    const conversationId = invocation.conversationId;
+    const conversation = conversationId ? runtime.peek().conversations[conversationId] : undefined;
+    return conversation?.kind === "thread" && readAgentThreadPin(conversation.metadata) && threadArchivedAt(conversation) !== undefined
+      ? `thread_archived: thread ${conversationId} is archived; send a new message in it to reopen it`
+      : undefined;
+  },
   activeInvocationTasks,
   transitionInvocation,
   persistEndpoint,
@@ -4435,7 +4457,33 @@ const forwardOwnerRequest: NonNullable<BrokerHttpRouterDeps["forwardRouteAliasRe
   }
 };
 
+// Archiving an agent thread and accepting a message in it run one at a time.
+const agentThreadLock = createThreadLocks();
+
 const deliveryAcceptanceService: BrokerDeliveryAcceptanceService = new BrokerDeliveryAcceptanceService({
+  agentThreads: {
+    operatorActorId,
+    // The operator and the people they authorize (person actors, whose
+    // sends the runtime has verified); never an agent.
+    mayOpenThreads: (requesterId) =>
+      requesterId === operatorActorId || brokerPersonActorIds(runtime.snapshot()).has(requesterId),
+    nodeId,
+    conversations: () => runtime.snapshot().conversations,
+    endpoints: () => runtime.snapshot().endpoints,
+    agent: (agentId) => runtime.snapshot().agents[agentId],
+    findDirectConversation: (requesterId, agentId) => findDirectConversation(runtime.snapshot(), requesterId, agentId),
+    readAgentThreading: readLocalAgentThreading,
+    ensureDirectConversation: (requesterId, agentId) => ensureBrokerDeliveryConversation({ requesterId, targetAgentId: agentId }),
+    upsertConversation: upsertConversationDurably,
+    mintConversationId: (seed) => mintChannelId(seed
+      ? () => createHash("sha256").update(seed).digest("hex").slice(0, 32)
+      : randomUUID),
+    now: () => Date.now(),
+    withThreadLock: agentThreadLock,
+    reopenThread: async (threadId) => {
+      await durableRecords.setThreadArchived(threadId, false, { localNodeId: nodeId });
+    },
+  },
   workPageAvailable: () => projection.statusSnapshot().state === "ready",
   resolveTaskSkill: async (name, host) => (await targetSkills(homedir(), { name, host }, forwardOwnerRequest))[0]!,
   taskAsk: payload => taskService.ask(payload),
@@ -5338,6 +5386,61 @@ const routeRequest = createBrokerHttpRouter({
   updateChatPreferences: readCursorStore.updatePreferences,
   setConversationTitle: durableRecords.setConversationTitle,
     updateConversationPins: durableRecords.updateConversationPins,
+    setConversationThreading: durableRecords.setConversationThreading,
+    setThreadArchived: (conversationId, archived, options) => agentThreadLock(conversationId, async () => {
+      const result = await durableRecords.setThreadArchived(conversationId, archived, options);
+      if (!result) return null;
+      // Archiving ends the thread's unfinished work first, so no queued or
+      // recovered dispatch brings its fork back once the fork is stopped.
+      const unfinished = archived
+        ? Object.values(runtime.peek().flights).filter((flight) => !isTerminalFlightState(flight.state)
+          && (knownInvocations.get(flight.invocationId) ?? journal.getInvocation(flight.invocationId))?.conversationId === conversationId)
+        : [];
+      const cancelledFlights: string[] = [];
+      if (!options?.dryRun) {
+        for (const flight of unfinished) {
+          const ok = await cancelWorkPlanFlight(flight.id, `Thread ${conversationId} was archived.`).catch(() => false);
+          if (ok) cancelledFlights.push(flight.id);
+        }
+      }
+      // Archiving stops the thread's fork; a later message resumes it.
+      const forks = archived
+        ? agentThreadForkEndpoints(Object.values(runtime.snapshot().endpoints), result.conversation, nodeId)
+        : [];
+      const stoppedSessions: string[] = [];
+      if (!options?.dryRun) {
+        for (const endpoint of forks) {
+          try {
+            await shutdownLocalSessionEndpoint(endpoint);
+            await persistEndpoint({ ...endpoint, state: "stopped", metadata: { ...endpoint.metadata, threadArchivedAt: result.archivedAt } });
+            stoppedSessions.push(endpoint.id);
+          } catch (error) {
+            console.warn(`[openscout-runtime] could not stop thread fork ${endpoint.id}:`, error);
+          }
+        }
+      }
+      return {
+        ...result,
+        stoppedSessions: options?.dryRun ? forks.map((endpoint) => endpoint.id) : stoppedSessions,
+        cancelledFlights: options?.dryRun ? unfinished.map((flight) => flight.id) : cancelledFlights,
+      };
+    }),
+    agentThreadingSettings: {
+      resolveAgentId: (label) => {
+        const agents = runtime.snapshot().agents;
+        if (agents[label]) return label;
+        const wanted = label.replace(/^@/, "");
+        const matches = Object.values(agents).filter((agent) =>
+          agent.handle === wanted || agent.selector === label || agent.selector === `@${wanted}` || agent.defaultSelector === `@${wanted}`);
+        return matches.length === 1 ? matches[0]!.id : undefined;
+      },
+      nodeId,
+      findOperatorDirectConversation: (agentId) => findDirectConversation(runtime.snapshot(), operatorActorId, agentId),
+      ensureOperatorDirectConversation: (agentId) => ensureBrokerDeliveryConversation({ requesterId: operatorActorId, targetAgentId: agentId }),
+      readAgentThreading: readLocalAgentThreading,
+      setAgentThreading: setLocalAgentThreading,
+      setConversationThreading: durableRecords.setConversationThreading,
+    },
     correctChatMessage: durableRecords.correctMessage,
     respondToChatQuestion: durableRecords.respondToChatQuestion,
   acknowledgeDeliveriesForReadCursor,

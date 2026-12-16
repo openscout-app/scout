@@ -1,6 +1,7 @@
 import type { ScoutCommandContext } from "../context.ts";
 import { ScoutCliError } from "../errors.ts";
 import { hasFlagBeforeSeparator, hasHelpFlagBeforeSeparator } from "../help-flag.ts";
+import { AGENT_THREADING_HELP, runAgentThreadingCommand } from "./agent-threading.ts";
 import { runCardCommand } from "./card.ts";
 import { runDownCommand } from "./down.ts";
 import type { ScoutCommandHandler } from "./index.ts";
@@ -18,6 +19,7 @@ export function renderAgentCommandHelp(): string {
     "  scout agent list [--context-root <path>] [--json]",
     "  scout agent restart --all [--dry-run] [--context-root <path>] [--json]",
     "  scout agent card <create|update|cleanup|retire> [options]",
+    "  scout agent threading <agent> [fork|off|clear] [--dm] [--dry-run] [--json]",
     "",
     "Manage configured local Scout agents and reply-ready agent cards.",
     "",
@@ -27,6 +29,7 @@ export function renderAgentCommandHelp(): string {
     "  list (alias: ps)       List configured local agents and their live status",
     "  restart                Stop and relaunch configured local agents (requires --all)",
     "  card                   Create, update, clean up, or retire dedicated agent cards",
+    "  threading              Show or set agent threads: one session fork per top-level message",
     "",
     "Note: `scout agent restart --all` relaunches local agents, not the broker or desktop app.",
     "For the desktop app and launchd runtime services, use `scout desktop restart`.",
@@ -65,6 +68,7 @@ export type AgentCommandDeps = {
   ps?: ScoutCommandHandler;
   restart?: ScoutCommandHandler;
   card?: ScoutCommandHandler;
+  threading?: ScoutCommandHandler;
 };
 
 export async function runAgentCommand(
@@ -127,9 +131,17 @@ export async function runAgentCommand(
       await (deps.card ?? runCardCommand)(context, rest);
       return;
     }
+    case "threading": {
+      if (hasHelp) {
+        context.output.writeText(AGENT_THREADING_HELP);
+        return;
+      }
+      await (deps.threading ?? runAgentThreadingCommand)(context, rest);
+      return;
+    }
     default:
       throw new ScoutCliError(
-        `unknown agent subcommand: ${subcommand} (try: start|stop|list|restart|card)`,
+        `unknown agent subcommand: ${subcommand} (try: start|stop|list|restart|card|threading)`,
       );
   }
 }

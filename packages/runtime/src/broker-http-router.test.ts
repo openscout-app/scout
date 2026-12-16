@@ -4058,3 +4058,25 @@ test("GET /v1/collaboration/records paginates incrementally by updatedAt + id, f
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+describe("conversation threading route", () => {
+  test("passes the value and dry-run flag through and reports the result", async () => {
+    const calls: unknown[] = [];
+    const harness = createHarness({
+      setConversationThreading: async (conversationId: string, value: unknown, options?: { dryRun?: boolean }) => {
+        calls.push({ conversationId, value, options });
+        return { conversation: { id: conversationId } as ConversationDefinition, previous: null, next: "fork", changed: true };
+      },
+    });
+    const result = await requestRouter(harness, "POST", "/v1/conversations/dm-1/threading", { body: { threading: "fork", dryRun: true } });
+    expect(result.response.status).toBe(200);
+    expect(result.body).toMatchObject({ ok: true, dryRun: true, next: "fork", changed: true });
+    expect(calls).toEqual([{ conversationId: "dm-1", value: "fork", options: { dryRun: true, localNodeId: "node-1" } }]);
+  });
+
+  test("requires a threading field and returns 404 for an unknown conversation", async () => {
+    const harness = createHarness({ setConversationThreading: async () => null });
+    expect((await requestRouter(harness, "POST", "/v1/conversations/dm-1/threading", { body: {} })).response.status).toBe(400);
+    expect((await requestRouter(harness, "POST", "/v1/conversations/dm-1/threading", { body: { threading: null } })).response.status).toBe(404);
+  });
+});
