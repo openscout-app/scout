@@ -3291,9 +3291,11 @@ export function buildClaudeEndpointSessionOptions(endpoint: AgentEndpoint): {
   logsDirectory: string;
   launchArgs: string[];
   crewRole?: string;
+  nativeSession?: { id: string; forkFrom?: string };
 } {
   const agentName = endpointAgentName(endpoint);
   const crewRole = endpointMetadataString(endpoint, "crewRole");
+  const nativeSession = claudeEndpointNativeSession(endpoint);
   return {
     agentName,
     sessionId: endpointRuntimeInstanceId(endpoint),
@@ -3303,7 +3305,21 @@ export function buildClaudeEndpointSessionOptions(endpoint: AgentEndpoint): {
     logsDirectory: relayAgentLogsDirectory(agentName),
     launchArgs: attachedClaudeEndpointLaunchArgs(endpoint),
     ...(crewRole ? { crewRole } : {}),
+    ...(nativeSession ? { nativeSession } : {}),
   };
+}
+
+/**
+ * The exact Claude session a session-addressed (flat dispatch) endpoint
+ * continues, and the source a fork branches from. Agent-card endpoints have
+ * none: their worker keeps its own session catalog.
+ */
+function claudeEndpointNativeSession(endpoint: AgentEndpoint): { id: string; forkFrom?: string } | undefined {
+  if (endpoint.harness !== "claude" || endpoint.metadata?.flatDispatch !== true) return undefined;
+  const id = endpointMetadataString(endpoint, "nativeSessionId") ?? endpointMetadataString(endpoint, "externalSessionId");
+  if (!id) return undefined;
+  const forkFrom = endpointMetadataString(endpoint, "forkedFromSessionId");
+  return forkFrom ? { id, forkFrom } : { id };
 }
 
 function buildPiEndpointSessionOptions(endpoint: AgentEndpoint): {

@@ -468,6 +468,21 @@ export class BrokerDeliveryAcceptanceService {
     payload: ScoutDeliverRequest,
     options: { signal?: AbortSignal } = {},
   ): Promise<ScoutDeliverResponse> {
+    // A message into an agent thread holds that thread's lock from planning
+    // through routing, so an archive lands wholly before or after it.
+    const threads = this.options.agentThreads;
+    const channel = payload.channel?.trim();
+    const threadId = threads?.withThreadLock && channel && threads.conversations()[channel]?.kind === "thread"
+      ? channel
+      : undefined;
+    if (!threadId) return this.acceptCommandUnlocked(payload, options);
+    return threads!.withThreadLock!(threadId, () => this.acceptCommandUnlocked(payload, options));
+  }
+
+  private async acceptCommandUnlocked(
+    payload: ScoutDeliverRequest,
+    options: { signal?: AbortSignal } = {},
+  ): Promise<ScoutDeliverResponse> {
     const reviewGuard = (payload as ScoutDeliverRequest & { [manualReviewDeliveryGuard]?: () => void })[manualReviewDeliveryGuard];
     const allowFreshCardlessCompletion = (payload as ScoutDeliverRequest & { [workRetryFreshCardlessCompletion]?: boolean })[workRetryFreshCardlessCompletion] === true;
     try { reviewGuard?.(); }
@@ -1430,9 +1445,14 @@ export class BrokerDeliveryAcceptanceService {
       payload = (await commitAgentThread(pendingAgentThread, payload, requesterId, this.options.agentThreads)).payload;
     }
     if (archivedThreadToReopen && this.options.agentThreads) {
-      const metadata = { ...archivedThreadToReopen.metadata };
-      delete metadata[THREAD_ARCHIVED_AT_METADATA_KEY];
-      await this.options.agentThreads.upsertConversation({ ...archivedThreadToReopen, metadata });
+      if (this.options.agentThreads.reopenThread) {
+        // From the latest stored record, so nothing written since planning is lost.
+        await this.options.agentThreads.reopenThread(archivedThreadToReopen.id);
+      } else {
+        const metadata = { ...archivedThreadToReopen.metadata };
+        delete metadata[THREAD_ARCHIVED_AT_METADATA_KEY];
+        await this.options.agentThreads.upsertConversation({ ...archivedThreadToReopen, metadata });
+      }
     }
     await this.options.ensureBrokerActorForDelivery(requesterId);
     const conversation = await this.options.ensureBrokerDeliveryConversation({
@@ -1542,7 +1562,9 @@ export class BrokerDeliveryAcceptanceService {
     const shouldDispatchTargetTurn =
       payload.intent === "consult"
       || (payload.intent === "tell"
-        && conversation.kind === "direct"
+        // An agent thread stands in for its DM, so a tell there wakes the fork.
+        && (conversation.kind === "direct"
+          || (conversation.kind === "thread" && readAgentThreadPin(conversation.metadata) !== undefined))
         && payload.ensureAwake !== false);
 
     if (!shouldDispatchTargetTurn) {

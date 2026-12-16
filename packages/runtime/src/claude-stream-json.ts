@@ -22,6 +22,11 @@ import { redactSecrets } from "@openscout/agent-sessions/secret-redaction";
 import { buildManagedAgentEnvironment } from "./managed-agent-environment.js";
 import { RequesterWaitTimeoutError } from "./requester-timeout.js";
 import { resolveClaudeExecutable } from "./tool-resolution.js";
+import { locateHarnessSession } from "./session-locator.js";
+
+function claudeNativeSessionExists(nativeSessionId: string): boolean {
+  return locateHarnessSession({ nativeSessionId, harness: "claude" }).ok;
+}
 
 type SessionRequestOptions = {
   agentName: string;
@@ -32,7 +37,44 @@ type SessionRequestOptions = {
   logsDirectory: string;
   launchArgs?: string[];
   crewRole?: string;
+  /**
+   * The exact Claude session this worker continues, for a session-addressed
+   * endpoint. With `forkFrom`, the first launch branches that source into `id`.
+   */
+  nativeSession?: { id: string; forkFrom?: string };
 };
+
+/**
+ * Resume arguments for a stream-json launch. The worker's own catalog wins:
+ * once it has a session, the worker resumes that. Before that, an exact
+ * session endpoint resumes its native session, and a fork endpoint whose
+ * session does not exist yet launches as
+ * `--resume <source> --fork-session --session-id <fork>`, the same as tmux.
+ */
+export function claudeStreamJsonResumeArgs(
+  catalogSessionId: string | null,
+  nativeSession: SessionRequestOptions["nativeSession"],
+  sessionExists: (nativeSessionId: string) => boolean,
+): string[] {
+  if (catalogSessionId) return ["--resume", catalogSessionId];
+  if (!nativeSession) return [];
+  const { id, forkFrom } = nativeSession;
+  if (forkFrom && forkFrom !== id && !sessionExists(id)) {
+    return ["--resume", forkFrom, "--fork-session", "--session-id", id];
+  }
+  return sessionExists(id) ? ["--resume", id] : ["--session-id", id];
+}
+
+function stripResumeArgs(args: readonly string[]): string[] {
+  const clean: string[] = [];
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i]!;
+    if (["--resume", "-r", "--session-id"].includes(arg)) { i += 1; continue; }
+    if (["--continue", "-c", "--fork-session"].includes(arg) || /^(--resume|--session-id)=/.test(arg)) continue;
+    clean.push(arg);
+  }
+  return clean;
+}
 
 type InvocationOptions = SessionRequestOptions & {
   prompt: string;
@@ -1037,6 +1079,7 @@ class ClaudeStreamJsonSession {
       sessionId: options.sessionId,
       systemPrompt: options.systemPrompt,
       launchArgs: Array.isArray(options.launchArgs) ? options.launchArgs : [],
+      nativeSession: options.nativeSession ?? null,
     });
   }
 
@@ -1074,11 +1117,9 @@ class ClaudeStreamJsonSession {
       "--output-format", "stream-json",
       "--include-partial-messages",
       "--append-system-prompt", this.options.systemPrompt,
-      ...this.options.launchArgs ?? [],
+      ...(this.options.nativeSession ? stripResumeArgs(this.options.launchArgs ?? []) : this.options.launchArgs ?? []),
+      ...claudeStreamJsonResumeArgs(this.claudeSessionId, this.options.nativeSession, claudeNativeSessionExists),
     ];
-    if (this.claudeSessionId) {
-      args.push("--resume", this.claudeSessionId);
-    }
 
     const claudeExecutable = resolveClaudeExecutable(process.env)?.path ?? "claude";
     const env = await withClaudeCredential(buildManagedAgentEnvironment({

@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { createThreadLocks } from "./broker-agent-threads.js";
 import { BrokerRequestReceipts } from "./broker-request-receipts.js";
 import { BrokerCommandAdmission } from "./broker-storage-pressure.js";
 import { messageWithAcceptedFlight } from "./broker-delivery-receipt-recovery.js";
@@ -2316,5 +2317,91 @@ describe("agent threads", () => {
     const note = harness.postedMessages.find((message) => message.id.startsWith("msg-agent-thread-skipped-"));
     expect(note).toMatchObject({ conversationId: dm.id, class: "status", audience: { delivery: "none" } });
     expect(note?.body).toContain("sent to its main session");
+  });
+
+  function threadFixture(options: { archivedAt?: number } = {}) {
+    const dm = testConversation({ metadata: { threading: "fork" } });
+    const thread: ConversationDefinition = {
+      ...dm,
+      id: "chn-thread1",
+      kind: "thread",
+      parentConversationId: dm.id,
+      metadata: {
+        ...(options.archivedAt ? { archivedAt: options.archivedAt } : {}),
+        agentThread: { agentId: "agent-1", parentSessionId: "parent-native", harness: "claude", forkKey: "chn-thread1", parentConversationId: dm.id, openedAt: 1_000 },
+      },
+    };
+    const conversations: Record<string, ConversationDefinition> = { [dm.id]: dm, [thread.id]: thread };
+    const resolved: ScoutDeliverRequest[] = [];
+    const reopened: string[] = [];
+    const lock = createThreadLocks();
+    const harness = createHarness({
+      conversationForRequest: (request) => conversations[request.channel ?? ""] ?? dm,
+      resolveDeliveryTarget: async (request) => {
+        resolved.push(request as ScoutDeliverRequest);
+        return { kind: "resolved", agent: testAgent() };
+      },
+      agentThreads: {
+        operatorActorId: "operator",
+        mayOpenThreads: (requesterId: string) => requesterId === "operator",
+        nodeId: "node-1",
+        conversations: () => conversations,
+        endpoints: () => ({ e: testEndpoint({ id: "e", harness: "claude", metadata: { nativeSessionId: "parent-native" } }) }),
+        agent: () => ({ metadata: {} }),
+        readAgentThreading: async () => undefined,
+        findDirectConversation: () => dm,
+        ensureDirectConversation: async () => dm,
+        upsertConversation: async (conversation) => { conversations[conversation.id] = conversation; },
+        mintConversationId: () => "chn-thread2",
+        now: () => 10_000,
+        withThreadLock: lock,
+        reopenThread: async (threadId) => {
+          reopened.push(threadId);
+          const latest = conversations[threadId]!;
+          const metadata = { ...latest.metadata };
+          delete metadata.archivedAt;
+          conversations[threadId] = { ...latest, metadata };
+        },
+      },
+    });
+    return { dm, thread, conversations, resolved, reopened, lock, harness };
+  }
+
+  test("a tell opens or continues a thread and wakes its fork, unless asked not to", async () => {
+    const f = threadFixture();
+    await f.harness.service.accept({
+      id: "tell-open", requesterId: "operator", targetAgentId: "agent-1", intent: "tell", body: "Note the flaky test",
+    } as ScoutDeliverRequest);
+    await f.harness.service.accept({
+      id: "tell-continue", requesterId: "operator", targetAgentId: "agent-1", intent: "tell", body: "And the other one", channel: f.thread.id,
+    } as ScoutDeliverRequest);
+    await f.harness.service.accept({
+      id: "tell-quiet", requesterId: "operator", targetAgentId: "agent-1", intent: "tell", body: "Just so you know", channel: f.thread.id, ensureAwake: false,
+    } as ScoutDeliverRequest);
+    expect(f.harness.acceptedInvocations.map((invocation) => invocation.conversationId)).toEqual(["chn-thread2", f.thread.id]);
+    expect(f.harness.postedMessages.filter((message) => message.class !== "status").map((message) => message.conversationId))
+      .toEqual(["chn-thread2", f.thread.id, f.thread.id]);
+  });
+
+  test("a reply waits for an archive of its thread, then reopens it from the latest record", async () => {
+    const f = threadFixture();
+    let releaseArchive!: () => void;
+    const archiveHeld = new Promise<void>((resolve) => { releaseArchive = resolve; });
+    // An archive in progress: the mark is written, the fork not yet stopped.
+    const archive = f.lock(f.thread.id, async () => {
+      f.conversations[f.thread.id] = { ...f.thread, metadata: { ...f.thread.metadata, archivedAt: 5_000, note: "written during archive" } };
+      await archiveHeld;
+    });
+    const reply = f.harness.service.accept({
+      id: "reply-during-archive", requesterId: "operator", targetAgentId: "agent-1", intent: "consult", body: "Still there?", channel: f.thread.id,
+    } as ScoutDeliverRequest);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(f.resolved).toHaveLength(0);
+    releaseArchive();
+    await archive;
+    expect(await reply).toMatchObject({ kind: "delivery" });
+    expect(f.reopened).toEqual([f.thread.id]);
+    expect(f.conversations[f.thread.id]?.metadata?.archivedAt).toBeUndefined();
+    expect(f.conversations[f.thread.id]?.metadata?.note).toBe("written during archive");
   });
 });

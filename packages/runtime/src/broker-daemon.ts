@@ -1,6 +1,6 @@
 // Must stay the first import: materializes OPENSCOUT_INSTANCE before any module reads paths/ports.
 import { openScoutCheckoutInstanceDefault, openScoutInstanceBootstrap } from "./instance-checkout-bootstrap.js";
-import { agentThreadForkEndpoints, agentThreadReceipt } from "./broker-agent-threads.js";
+import { agentThreadForkEndpoints, agentThreadReceipt, createThreadLocks } from "./broker-agent-threads.js";
 import { brokerPrincipalAccess } from "./broker-principal-access.js";
 import { createLoopbackAuthority } from "./loopback-proof.js";
 import { eventsKeyFile, publishLoopbackKey } from "./loopback-key-file.js";
@@ -4448,6 +4448,9 @@ const forwardOwnerRequest: NonNullable<BrokerHttpRouterDeps["forwardRouteAliasRe
   }
 };
 
+// Archiving an agent thread and accepting a message in it run one at a time.
+const agentThreadLock = createThreadLocks();
+
 const deliveryAcceptanceService: BrokerDeliveryAcceptanceService = new BrokerDeliveryAcceptanceService({
   agentThreads: {
     operatorActorId,
@@ -4467,6 +4470,10 @@ const deliveryAcceptanceService: BrokerDeliveryAcceptanceService = new BrokerDel
       ? () => createHash("sha256").update(seed).digest("hex").slice(0, 32)
       : randomUUID),
     now: () => Date.now(),
+    withThreadLock: agentThreadLock,
+    reopenThread: async (threadId) => {
+      await durableRecords.setThreadArchived(threadId, false, { localNodeId: nodeId });
+    },
   },
   workPageAvailable: () => projection.statusSnapshot().state === "ready",
   resolveTaskSkill: async (name, host) => (await targetSkills(homedir(), { name, host }, forwardOwnerRequest))[0]!,
@@ -5371,7 +5378,7 @@ const routeRequest = createBrokerHttpRouter({
   setConversationTitle: durableRecords.setConversationTitle,
     updateConversationPins: durableRecords.updateConversationPins,
     setConversationThreading: durableRecords.setConversationThreading,
-    setThreadArchived: async (conversationId, archived, options) => {
+    setThreadArchived: (conversationId, archived, options) => agentThreadLock(conversationId, async () => {
       const result = await durableRecords.setThreadArchived(conversationId, archived, options);
       if (!result) return null;
       // Archiving stops the thread's fork; a later message resumes it.
@@ -5391,7 +5398,7 @@ const routeRequest = createBrokerHttpRouter({
         }
       }
       return { ...result, stoppedSessions: options?.dryRun ? forks.map((endpoint) => endpoint.id) : stoppedSessions };
-    },
+    }),
     agentThreadingSettings: {
       resolveAgentId: (label) => {
         const agents = runtime.snapshot().agents;

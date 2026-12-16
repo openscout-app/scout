@@ -45,7 +45,30 @@ export type AgentThreadDeliveryDeps = {
   /** Same seed, same id: a retried request reopens the same thread. */
   mintConversationId: (seed?: string) => string;
   now: () => number;
+  /**
+   * Run `work` alone for this thread: archiving a thread and accepting a
+   * message in it share this lock, so neither sees the other half done.
+   */
+  withThreadLock?: <T>(threadId: string, work: () => Promise<T>) => Promise<T>;
+  /** Clear the thread's archive mark on its latest stored record. */
+  reopenThread?: (threadId: string) => Promise<void>;
 };
+
+/** One queue per thread id; work for different threads runs in parallel. */
+export function createThreadLocks(): <T>(threadId: string, work: () => Promise<T>) => Promise<T> {
+  const tails = new Map<string, Promise<unknown>>();
+  return async <T>(threadId: string, work: () => Promise<T>): Promise<T> => {
+    const previous = tails.get(threadId) ?? Promise.resolve();
+    const run = previous.catch(() => undefined).then(work);
+    const tail = run.catch(() => undefined);
+    tails.set(threadId, tail);
+    try {
+      return await run;
+    } finally {
+      if (tails.get(threadId) === tail) tails.delete(threadId);
+    }
+  };
+}
 
 /** A thread to open once routing succeeds; nothing is written until `commitAgentThread`. */
 export type PendingAgentThread = {

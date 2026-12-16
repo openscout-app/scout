@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 
 import {
+  claudeStreamJsonResumeArgs,
   buildClaudeStreamJsonSessionSnapshot,
   connectClaudeDeck,
   ensureClaudeStreamJsonAgentOnline,
@@ -665,5 +666,30 @@ describe("buildClaudeStreamJsonSessionSnapshot", () => {
     expect(snapshot?.turns[0]?.blocks).toHaveLength(1);
     expect(snapshot?.turns[0]?.blocks[0]?.block.type).toBe("text");
     expect(snapshot?.turns[0]?.blocks[0]?.block.type === "text" && snapshot.turns[0].blocks[0].block.text).toBe("kept");
+  });
+});
+
+describe("claudeStreamJsonResumeArgs", () => {
+  const exists = (ids: string[]) => (id: string) => ids.includes(id);
+
+  test("a fork's first launch branches the source into the fork's id", () => {
+    expect(claudeStreamJsonResumeArgs(null, { id: "fork-1", forkFrom: "parent-1" }, exists(["parent-1"])))
+      .toEqual(["--resume", "parent-1", "--fork-session", "--session-id", "fork-1"]);
+  });
+
+  test("once the fork exists, a relaunch resumes the fork itself", () => {
+    expect(claudeStreamJsonResumeArgs(null, { id: "fork-1", forkFrom: "parent-1" }, exists(["parent-1", "fork-1"])))
+      .toEqual(["--resume", "fork-1"]);
+  });
+
+  test("the worker's own catalog wins over the endpoint's native session", () => {
+    expect(claudeStreamJsonResumeArgs("fork-1", { id: "fork-1", forkFrom: "parent-1" }, exists([])))
+      .toEqual(["--resume", "fork-1"]);
+  });
+
+  test("an exact session resumes its native id, and an agent card keeps its catalog", () => {
+    expect(claudeStreamJsonResumeArgs(null, { id: "native-1" }, exists(["native-1"]))).toEqual(["--resume", "native-1"]);
+    expect(claudeStreamJsonResumeArgs(null, { id: "native-1" }, exists([]))).toEqual(["--session-id", "native-1"]);
+    expect(claudeStreamJsonResumeArgs(null, undefined, exists([]))).toEqual([]);
   });
 });

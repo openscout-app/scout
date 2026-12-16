@@ -403,7 +403,14 @@ async function forkLiveClaudeSession(
 
   let spawn: ReturnType<typeof resolveCardlessSessionSpawnTarget>;
   try {
-    spawn = resolveCardlessSessionSpawnTarget("claude", input.forkKey ? threadForkSpawnOptions(input) : {});
+    // A stopped thread fork relaunches the way it ran before, so its worker
+    // finds its own continuation state; a new fork launches like its parent.
+    const priorTransport = input.forkKey && prior?.transport && isCardlessSessionSpawnTransport(prior.transport)
+      ? prior.transport
+      : undefined;
+    spawn = resolveCardlessSessionSpawnTarget("claude", !input.forkKey ? {}
+      : priorTransport ? { claudeTransport: priorTransport, cwd: input.cwd }
+      : threadForkSpawnOptions(input));
   } catch (error) {
     return { ok: false, reason: "session_not_resumable", detail: error instanceof Error ? error.message : String(error) };
   }

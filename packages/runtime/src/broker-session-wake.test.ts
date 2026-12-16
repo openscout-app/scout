@@ -841,6 +841,25 @@ describe("wakeLocalHarnessSession keyed (thread) forks", () => {
     }
   });
 
+  test("a stopped thread fork relaunches on its own transport, not the parent's", async () => {
+    const forkId = threadForkSessionId(NATIVE_SESSION_ID, "thread-a");
+    const stopped = { ...threadFork("thread-a", forkId), transport: "claude_stream_json" as const, state: "stopped" as const };
+    const parent = endpoint({
+      id: "endpoint-parent",
+      agentId: "agent-wren",
+      transport: "tmux",
+      sessionId: "agent-wren-session",
+      metadata: { nativeSessionId: NATIVE_SESSION_ID },
+    });
+    for (const endpoints of [{ [stopped.id]: stopped, [parent.id]: parent }, { [stopped.id]: stopped }]) {
+      const { deps, upsertedEndpoints } = createLocalDeps({ endpoints });
+      const result = await wakeLocalHarnessSession(deps, { nativeSessionId: NATIVE_SESSION_ID, harness: "claude", forkKey: "thread-a" });
+      expect(result).toMatchObject({ ok: true, forkedSession: { sessionId: forkId } });
+      expect(upsertedEndpoints[0]?.transport).toBe("claude_stream_json");
+      expect(upsertedEndpoints[0]?.metadata).toMatchObject({ nativeSessionId: forkId, forkedFromSessionId: NATIVE_SESSION_ID });
+    }
+  });
+
   test("a thread's fork id depends only on the parent and the key", () => {
     const id = threadForkSessionId(NATIVE_SESSION_ID, "thread-a");
     expect(id).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
