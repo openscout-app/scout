@@ -521,7 +521,7 @@ export type BrokerHttpRouterDeps = {
   correctChatMessage?: (channelId: string, messageId: string, actorId: string, canModerate: boolean, change: unknown) => Promise<MessageRecord>;
   updateConversationPins?: (conversationId: string, actorId: string, change: unknown) => Promise<ConversationDefinition | null>;
   agentThreadingSettings?: AgentThreadingSettingsDeps;
-  setConversationThreading?: (conversationId: string, value: unknown, options?: { dryRun?: boolean }) => Promise<{ conversation: ConversationDefinition; previous: string | null; next: string | null; changed: boolean } | null>;
+  setConversationThreading?: (conversationId: string, value: unknown, options?: { dryRun?: boolean; localNodeId?: string }) => Promise<{ conversation: ConversationDefinition; previous: string | null; next: string | null; changed: boolean } | null>;
   updateChatPreferences?: (conversationId: string, actorId: string, change: unknown) => Promise<unknown>;
   /** Canonical field mutation; reads current conversation inside the writer. */
   setConversationTitle: (conversationId: string, named: string) => Promise<ConversationDefinition | null>;
@@ -3557,7 +3557,7 @@ export function createBrokerHttpRouter(
       if (!setConversationThreading) throw new Error("Conversation threading is unavailable; update the runtime.");
       const body = await readRequestBody<{ threading?: unknown; dryRun?: unknown }>(request);
       if (!("threading" in body)) throw new Error("threading is required: \"fork\", \"off\" or null");
-      const result = await setConversationThreading(decodeURIComponent(conversationThreadingMatch[1]!), body.threading, { dryRun: body.dryRun === true });
+      const result = await setConversationThreading(decodeURIComponent(conversationThreadingMatch[1]!), body.threading, { dryRun: body.dryRun === true, localNodeId: nodeId });
       json(response, result ? 200 : 404, result ? { ok: true, dryRun: body.dryRun === true, ...result } : { error: "unknown conversation" });
     } catch (error) { badRequest(response, error); }
     return;

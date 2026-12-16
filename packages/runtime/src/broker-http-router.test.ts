@@ -4071,7 +4071,7 @@ describe("conversation threading route", () => {
     const result = await requestRouter(harness, "POST", "/v1/conversations/dm-1/threading", { body: { threading: "fork", dryRun: true } });
     expect(result.response.status).toBe(200);
     expect(result.body).toMatchObject({ ok: true, dryRun: true, next: "fork", changed: true });
-    expect(calls).toEqual([{ conversationId: "dm-1", value: "fork", options: { dryRun: true } }]);
+    expect(calls).toEqual([{ conversationId: "dm-1", value: "fork", options: { dryRun: true, localNodeId: "node-1" } }]);
   });
 
   test("requires a threading field and returns 404 for an unknown conversation", async () => {

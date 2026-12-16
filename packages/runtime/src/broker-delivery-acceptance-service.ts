@@ -1,5 +1,5 @@
 import { readAgentThreadPin } from "@openscout/protocol";
-import { planAgentThreadDelivery, type AgentThreadDeliveryDeps } from "./broker-agent-threads.js";
+import { commitAgentThread, planAgentThreadDelivery, type AgentThreadDeliveryDeps, type PendingAgentThread } from "./broker-agent-threads.js";
 import { createHash } from "node:crypto";
 import { existsSync, realpathSync, statSync } from "node:fs";
 import { basename } from "node:path";
@@ -524,10 +524,14 @@ export class BrokerDeliveryAcceptanceService {
           : { kind: "need", blocking: true, replyExpectation: "required", question: payload.body,
             options: task.options, blockedReason: task.because, requestKind: task.permission ? "permission" : undefined, notificationPolicy: policy } } : {}) };
     }
+    // An agent thread is planned here and written only once routing has
+    // accepted its fork (see `commitAgentThread` below).
+    let pendingAgentThread: PendingAgentThread | undefined;
     if (this.options.agentThreads) {
       const plan = await planAgentThreadDelivery(payload, requesterId, this.options.agentThreads);
       if (plan.kind !== "unchanged") payload = plan.payload;
       if (plan.kind === "not_forked") this.options.warn?.(`[openscout-runtime] agent thread not opened: ${plan.reason}`);
+      if (plan.kind === "opening") pendingAgentThread = plan.pending;
     }
     const initialSnapshot = this.options.runtimeSnapshot();
     let completionEndpointId: string | undefined;
@@ -1390,6 +1394,9 @@ export class BrokerDeliveryAcceptanceService {
       };
     }
 
+    if (pendingAgentThread && this.options.agentThreads) {
+      payload = (await commitAgentThread(pendingAgentThread, payload, requesterId, this.options.agentThreads)).payload;
+    }
     await this.options.ensureBrokerActorForDelivery(requesterId);
     const conversation = await this.options.ensureBrokerDeliveryConversation({
       requesterId,

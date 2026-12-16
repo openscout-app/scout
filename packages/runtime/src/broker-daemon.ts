@@ -431,6 +431,7 @@ import {
   brokerTargetLabel,
   brokerTargetProjectRoot,
   buildBrokerReturnAddressForActor,
+  findDirectConversation,
   isLocalScoutProductTarget,
   isOperatorDeliveryTarget,
   isFinalReplyForInvocation,
@@ -4453,7 +4454,8 @@ const deliveryAcceptanceService: BrokerDeliveryAcceptanceService = new BrokerDel
     nodeId,
     conversations: () => runtime.snapshot().conversations,
     endpoints: () => runtime.snapshot().endpoints,
-    agentMetadata: (agentId) => runtime.snapshot().agents[agentId]?.metadata,
+    agent: (agentId) => runtime.snapshot().agents[agentId],
+    findDirectConversation: (requesterId, agentId) => findDirectConversation(runtime.snapshot(), requesterId, agentId),
     readAgentThreading: readLocalAgentThreading,
     ensureDirectConversation: (requesterId, agentId) => ensureBrokerDeliveryConversation({ requesterId, targetAgentId: agentId }),
     upsertConversation: upsertConversationDurably,
@@ -5374,6 +5376,8 @@ const routeRequest = createBrokerHttpRouter({
           agent.handle === wanted || agent.selector === label || agent.selector === `@${wanted}` || agent.defaultSelector === `@${wanted}`);
         return matches.length === 1 ? matches[0]!.id : undefined;
       },
+      nodeId,
+      findOperatorDirectConversation: (agentId) => findDirectConversation(runtime.snapshot(), operatorActorId, agentId),
       ensureOperatorDirectConversation: (agentId) => ensureBrokerDeliveryConversation({ requesterId: operatorActorId, targetAgentId: agentId }),
       readAgentThreading: readLocalAgentThreading,
       setAgentThreading: setLocalAgentThreading,

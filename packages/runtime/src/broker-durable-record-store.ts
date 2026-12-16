@@ -619,12 +619,15 @@ export class BrokerDurableRecordStore {
   readonly setConversationThreading = async (
     conversationId: string,
     value: unknown,
-    options: { dryRun?: boolean } = {},
+    options: { dryRun?: boolean; localNodeId?: string } = {},
   ): Promise<{ conversation: ConversationDefinition; previous: AgentThreading | null; next: AgentThreading | null; changed: boolean } | null> => {
     const next = value === null ? null : parseAgentThreading(value);
     if (next === undefined) throw new Error("threading must be \"fork\", \"off\" or null");
     const plan = (current: ConversationDefinition) => {
       if (current.kind !== "direct") throw new Error(`threading applies to a direct conversation with an agent; ${conversationId} is a ${current.kind}`);
+      if (options.localNodeId && current.authorityNodeId !== options.localNodeId) {
+        throw new Error(`${conversationId} is owned by node ${current.authorityNodeId}; set threading there`);
+      }
       const previous = parseAgentThreading(current.metadata?.[AGENT_THREADING_METADATA_KEY]) ?? null;
       const metadata = { ...current.metadata };
       if (next === null) delete metadata[AGENT_THREADING_METADATA_KEY];

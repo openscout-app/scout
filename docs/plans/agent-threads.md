@@ -58,19 +58,30 @@ the parent again; open threads keep their forks.
 
 ## Delivery
 
-1. A top-level message from the operator to an agent arrives (target is the
-   agent, no channel, no reply ref, no explicit session or execution choice).
+1. A top-level message from the operator to an agent this runtime knows
+   arrives (target is the agent, no channel, no reply ref, no explicit
+   session, harness or other execution choice). A DM that another node owns
+   is threaded by that node, not here.
 2. The runtime resolves `threading` for that DM. With `off`, nothing changes.
-3. With `fork`, the runtime finds the parent session: the agent's endpoint
-   with a native Claude session id. With no such session, or another
+3. With `fork`, the runtime finds the parent session: the agent's Claude
+   endpoint on this node, preferring harness-verified tmux evidence, then one
+   consistent session alias. Pending, adopted or conflicting bindings are
+   skipped. With no such session, or another
    harness, the message goes to the agent as today, and
    `metadata.agentThreadSkipped` on the message says why it did not fork.
-4. The runtime creates the thread conversation, posts the message there, and
-   routes it to the parent session with a fork key equal to the thread id.
+4. The runtime routes the message to the parent session with a fork key
+   equal to the thread id. Planning reads only. Once routing has accepted
+   the fork, the runtime creates the DM if needed and the thread
+   conversation, and posts the message there. A refused route writes nothing.
    The thread id derives from the request id, so a retried request reopens
    the same thread. The DM gets no attention pointer for the thread.
-5. Session wake with a fork key always forks, and reuses the fork that
-   carries the same key. A fork that has stopped resumes its own session.
+5. Session wake with a fork key always forks. The fork's session id derives
+   from the parent session and the key, so two first messages in one thread
+   register one fork. A thread whose fork exists continues it without
+   reading the parent transcript. A keyed fork never falls back to the
+   parent session: if no fork can be made (no transcript here, another node
+   holds the session), the delivery is refused with
+   `session_fork_unavailable`.
 6. A message posted to a thread conversation, to that agent, is routed with
    the thread's pinned parent session and fork key, so it continues the fork.
 
@@ -81,7 +92,9 @@ operator, the runtime posts one quiet status line to the DM: the thread
 title, its state and the first line of the flight summary or error. It sets
 `threadConversationId` and `metadata.agentThread` to name the thread, and
 `audience.delivery: "none"`, so the record exists and nothing wakes. The
-message id derives from the flight and state, so each transition posts once.
+message id derives from the flight and state, so a finish posts once; each
+wait on the operator posts its own receipt. A receipt lost to a crash
+between the state change and the post is not replayed.
 Questions for the operator still go to the inbox.
 
 ## Topology

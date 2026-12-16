@@ -12,7 +12,8 @@ export type AgentThreadingScope = "agent" | "dm";
 export type AgentThreadingView = {
   agentId: string;
   agent: AgentThreading | null;
-  dm: { conversationId: string; threading: AgentThreading | null };
+  /** The operator's DM with the agent; `conversationId` is null until the DM exists. */
+  dm: { conversationId: string | null; threading: AgentThreading | null };
   effective: { threading: AgentThreading; source: "conversation" | "agent" | "default" };
 };
 
@@ -27,14 +28,18 @@ export type AgentThreadingChange = AgentThreadingView & {
 export type AgentThreadingSettingsDeps = {
   /** An agent id, handle or `@selector`, to the agent id; undefined when unknown or ambiguous. */
   resolveAgentId: (label: string) => string | undefined;
+  nodeId: string;
+  /** The operator's DM with the agent if it exists. Never writes. */
+  findOperatorDirectConversation: (agentId: string) => ConversationDefinition | undefined;
+  /** Create or return the DM; used only to write a DM value. */
   ensureOperatorDirectConversation: (agentId: string) => Promise<ConversationDefinition>;
   readAgentThreading: (agentId: string) => Promise<AgentThreading | undefined>;
   setAgentThreading: (agentId: string, value: AgentThreading | null, options: { dryRun?: boolean }) => Promise<{ previous: AgentThreading | null; next: AgentThreading | null; changed: boolean } | null>;
-  setConversationThreading: (conversationId: string, value: AgentThreading | null, options: { dryRun?: boolean }) => Promise<{ previous: string | null; next: string | null; changed: boolean } | null>;
+  setConversationThreading: (conversationId: string, value: AgentThreading | null, options: { dryRun?: boolean; localNodeId?: string }) => Promise<{ previous: string | null; next: string | null; changed: boolean } | null>;
 };
 
-function view(agentId: string, agentValue: AgentThreading | undefined | null, dm: ConversationDefinition, dmValue?: AgentThreading | null): AgentThreadingView {
-  const dmThreading = dmValue !== undefined ? dmValue : parseAgentThreading(dm.metadata?.[AGENT_THREADING_METADATA_KEY]) ?? null;
+function view(agentId: string, agentValue: AgentThreading | undefined | null, dm: ConversationDefinition | undefined, dmValue?: AgentThreading | null): AgentThreadingView {
+  const dmThreading = dmValue !== undefined ? dmValue : parseAgentThreading(dm?.metadata?.[AGENT_THREADING_METADATA_KEY]) ?? null;
   const resolved = resolveAgentThreading({
     conversation: { metadata: dmThreading ? { [AGENT_THREADING_METADATA_KEY]: dmThreading } : {} },
     agent: { metadata: agentValue ? { [AGENT_THREADING_METADATA_KEY]: agentValue } : {} },
@@ -42,7 +47,7 @@ function view(agentId: string, agentValue: AgentThreading | undefined | null, dm
   return {
     agentId,
     agent: agentValue ?? null,
-    dm: { conversationId: dm.id, threading: dmThreading },
+    dm: { conversationId: dm?.id ?? null, threading: dmThreading },
     effective: { threading: resolved.value, source: resolved.source },
   };
 }
@@ -58,8 +63,7 @@ function resolveAgent(label: string, deps: AgentThreadingSettingsDeps): string {
 
 export async function readAgentThreadingSettings(label: string, deps: AgentThreadingSettingsDeps): Promise<AgentThreadingView> {
   const agentId = resolveAgent(label, deps);
-  const dm = await deps.ensureOperatorDirectConversation(agentId);
-  return view(agentId, await deps.readAgentThreading(agentId), dm);
+  return view(agentId, await deps.readAgentThreading(agentId), deps.findOperatorDirectConversation(agentId));
 }
 
 /**
@@ -77,7 +81,10 @@ export async function setAgentThreadingSettings(
   if (value === undefined) throw new Error("threading must be \"fork\", \"off\" or null");
   const agentId = resolveAgent(label, deps);
   const dryRun = input.dryRun === true;
-  const dm = await deps.ensureOperatorDirectConversation(agentId);
+  let dm = deps.findOperatorDirectConversation(agentId);
+  if (dm && dm.authorityNodeId !== deps.nodeId) {
+    throw new Error(`the DM with ${agentId} is owned by node ${dm.authorityNodeId}; set threading there`);
+  }
   let agentValue = await deps.readAgentThreading(agentId) ?? null;
   let dmValue: AgentThreading | null | undefined;
   let change: { previous: AgentThreading | null; next: AgentThreading | null; changed: boolean };
@@ -86,8 +93,13 @@ export async function setAgentThreadingSettings(
     if (!result) throw new UnknownAgentThreadingTargetError(`${agentId} is not a configured local agent; set threading on its DM with scope "dm"`);
     change = result;
     agentValue = result.next;
+  } else if (!dm && dryRun) {
+    // Previewing a DM value creates no DM.
+    change = { previous: null, next: value, changed: value !== null };
+    dmValue = value;
   } else {
-    const result = await deps.setConversationThreading(dm.id, value, { dryRun });
+    dm ??= await deps.ensureOperatorDirectConversation(agentId);
+    const result = await deps.setConversationThreading(dm.id, value, { dryRun, localNodeId: deps.nodeId });
     if (!result) throw new UnknownAgentThreadingTargetError(`no DM with ${agentId}`);
     change = { previous: parseAgentThreading(result.previous) ?? null, next: parseAgentThreading(result.next) ?? null, changed: result.changed };
     dmValue = change.next;

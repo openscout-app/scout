@@ -21,7 +21,7 @@ export const AGENT_THREADING_HELP = [
 export type AgentThreadingResult = {
   agentId: string;
   agent: string | null;
-  dm: { conversationId: string; threading: string | null };
+  dm: { conversationId: string | null; threading: string | null };
   effective: { threading: string; source: "conversation" | "agent" | "default" };
   scope?: "agent" | "dm";
   previous?: string | null;
@@ -43,7 +43,7 @@ export function renderAgentThreading(result: AgentThreadingResult): string {
   }
   lines.push(
     `Agent ${result.agentId}: ${result.agent ?? "unset"}`,
-    `DM ${result.dm.conversationId}: ${result.dm.threading ?? "unset"}`,
+    `DM${result.dm.conversationId ? ` ${result.dm.conversationId}` : " (not opened yet)"}: ${result.dm.threading ?? "unset"}`,
     `In effect: ${result.effective.threading} (from ${result.effective.source === "conversation" ? "the DM" : result.effective.source === "agent" ? "the agent" : "the default"})`,
   );
   return lines.join("\n");

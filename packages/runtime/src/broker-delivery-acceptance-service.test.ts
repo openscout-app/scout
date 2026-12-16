@@ -2176,6 +2176,32 @@ test("fresh sandbox project ask persists a durable sandbox-only actor and dispat
 });
 
 describe("agent threads", () => {
+  test("a thread whose fork cannot be routed is never written", async () => {
+    const dm = testConversation({ metadata: { threading: "fork" } });
+    const conversations: Record<string, ConversationDefinition> = { [dm.id]: dm };
+    const harness = createHarness({
+      resolveDeliveryTarget: async () => ({ kind: "unknown", label: "parent", detail: "fork unavailable", sessionWakeReason: "session_fork_unavailable" }),
+      agentThreads: {
+        operatorActorId: "operator",
+        nodeId: "node-1",
+        conversations: () => conversations,
+        endpoints: () => ({ e: testEndpoint({ id: "e", harness: "claude", metadata: { nativeSessionId: "parent-native" } }) }),
+        agent: () => ({ metadata: {} }),
+        readAgentThreading: async () => undefined,
+        findDirectConversation: () => dm,
+        ensureDirectConversation: async () => { throw new Error("no DM write expected"); },
+        upsertConversation: async () => { throw new Error("no thread write expected"); },
+        mintConversationId: () => "chn-thread1",
+        now: () => 10_000,
+      },
+    });
+    const result = await harness.service.accept({
+      id: "deliver-thread", requesterId: "operator", targetAgentId: "agent-1", intent: "consult", body: "Rebase the open PRs",
+    } as ScoutDeliverRequest);
+    expect(result).toMatchObject({ kind: "rejected" });
+    expect(conversations["chn-thread1"]).toBeUndefined();
+  });
+
   test("a top-level DM message under fork lands in a new thread and routes to a keyed fork", async () => {
     const dm = testConversation({ metadata: { threading: "fork" } });
     const conversations: Record<string, ConversationDefinition> = { [dm.id]: dm };
@@ -2191,8 +2217,9 @@ describe("agent threads", () => {
         nodeId: "node-1",
         conversations: () => conversations,
         endpoints: () => ({ e: testEndpoint({ id: "e", harness: "claude", metadata: { nativeSessionId: "parent-native" } }) }),
-        agentMetadata: () => undefined,
+        agent: () => ({ metadata: {} }),
         readAgentThreading: async () => undefined,
+        findDirectConversation: () => dm,
         ensureDirectConversation: async () => dm,
         upsertConversation: async (conversation) => { conversations[conversation.id] = conversation; },
         mintConversationId: () => "chn-thread1",
