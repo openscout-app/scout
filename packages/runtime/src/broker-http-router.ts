@@ -1,4 +1,5 @@
 import { readAgentThreadingSettings, setAgentThreadingSettings, UnknownAgentThreadingTargetError, type AgentThreadingSettingsDeps } from "./broker-agent-threading-settings.js";
+import { findConversationBindings, listConversationThreads } from "./broker-conversation-threads.js";
 import { brokerPrincipalAccess, PrincipalAccessError } from "./broker-principal-access.js";
 import { projectConnectionsSnapshot } from "./connections-projection.js";
 import { guestGrantStatus } from "./guest-access.js";
@@ -89,6 +90,7 @@ import type {
   AgentEndpoint,
   CollaborationRecord,
   ControlCommand,
+  ConversationBinding,
   ConversationDefinition,
   ConversationReadCursor,
   DeliveryIntent,
@@ -3151,6 +3153,59 @@ export function createBrokerHttpRouter(
       conversations,
       ...(includeReadCursors ? { readCursors: { ...(peek?.readCursors ?? {}) } } : {}),
     });
+    return;
+  }
+
+  if (method === "GET" && url.pathname === "/v1/bindings") {
+    if (denyRemoteMutation()) return;
+    try {
+      const param = (name: string) => url.searchParams.get(name)?.trim() || undefined;
+      const bindings = (runtime.snapshot() as { bindings?: Record<string, ConversationBinding> }).bindings ?? {};
+      json(response, 200, {
+        bindings: findConversationBindings(bindings, {
+          conversationId: param("conversationId"),
+          platform: param("platform"),
+          externalChannelId: param("externalChannelId"),
+          externalThreadId: url.searchParams.has("externalThreadId") ? url.searchParams.get("externalThreadId")!.trim() : undefined,
+          installationId: param("installationId"),
+        }),
+      });
+    } catch (error) {
+      json(response, error instanceof TypeError ? 400 : 503,
+        { error: "bindings_unavailable", detail: error instanceof Error ? error.message : String(error) });
+    }
+    return;
+  }
+
+  const conversationThreadsMatch = method === "GET" ? url.pathname.match(/^\/v1\/conversations\/([^/]+)\/threads$/) : null;
+  if (conversationThreadsMatch) {
+    if (denyRemoteMutation()) return;
+    try {
+      const id = decodeURIComponent(conversationThreadsMatch[1]!);
+      if (!id || id.length > 1024) throw new TypeError("invalid conversation id");
+      const peek = runtime.peek?.();
+      const full = runtime.snapshot();
+      const snapshot = {
+        conversations: peek?.conversations ?? full.conversations,
+        invocations: full.invocations,
+        flights: peek?.flights ?? (full as { flights?: Record<string, FlightRecord> }).flights,
+      };
+      if (!Object.hasOwn(snapshot.conversations, id)) {
+        json(response, 404, { error: "conversation_not_found" });
+        return;
+      }
+      const limitParam = url.searchParams.get("limit")?.trim();
+      const limit = limitParam ? Number(limitParam) : undefined;
+      if (limit !== undefined && !Number.isFinite(limit)) throw new TypeError("invalid limit");
+      json(response, 200, listConversationThreads(snapshot, id, {
+        cursor: url.searchParams.get("cursor")?.trim() || undefined,
+        limit,
+        includeArchived: parseBooleanQueryParam(url.searchParams.get("includeArchived")),
+      }));
+    } catch (error) {
+      json(response, error instanceof TypeError || error instanceof URIError ? 400 : 503,
+        { error: "conversation_threads_unavailable", detail: error instanceof Error ? error.message : String(error) });
+    }
     return;
   }
 
