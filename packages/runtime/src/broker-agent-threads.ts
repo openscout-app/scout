@@ -6,6 +6,9 @@ import {
   type AgentThreadPin,
   type AgentThreading,
   type ConversationDefinition,
+  type FlightRecord,
+  type InvocationRequest,
+  type MessageRecord,
   type ScoutDeliverRequest,
 } from "@openscout/protocol";
 
@@ -178,4 +181,57 @@ export async function planAgentThreadDelivery(
   };
   await deps.upsertConversation(thread);
   return { kind: "opened", thread, pin, payload: rewrite(payload, pin) };
+}
+
+/** Flight states that get a receipt in the parent DM, and the words for each. */
+const RECEIPT_STATES: Partial<Record<FlightRecord["state"], string>> = {
+  completed: "finished",
+  failed: "failed",
+  cancelled: "was cancelled",
+  waiting: "is waiting on you",
+};
+
+const RECEIPT_SUMMARY_MAX = 200;
+
+function oneLine(value: string | undefined): string | undefined {
+  const line = value?.split(/\r?\n/u).map((part) => part.trim()).find(Boolean);
+  if (!line) return undefined;
+  return line.length <= RECEIPT_SUMMARY_MAX ? line : `${line.slice(0, RECEIPT_SUMMARY_MAX - 1).trimEnd()}…`;
+}
+
+/**
+ * The quiet line a thread posts to its DM when its flight finishes, fails, is
+ * cancelled, or starts waiting on the operator. It wakes no one: the DM shows
+ * the receipt, and the work stays in the thread. One receipt per transition.
+ */
+export function agentThreadReceipt(input: {
+  previous: FlightRecord | undefined;
+  flight: FlightRecord;
+  invocation: InvocationRequest | undefined;
+  thread: ConversationDefinition | undefined;
+  nodeId: string;
+  now: number;
+}): MessageRecord | null {
+  const { previous, flight, thread } = input;
+  const verb = RECEIPT_STATES[flight.state];
+  if (!verb || previous?.state === flight.state) return null;
+  const pin = thread?.kind === "thread" ? readAgentThreadPin(thread.metadata) : undefined;
+  if (!thread || !pin || input.invocation?.conversationId !== thread.id) return null;
+  const detail = oneLine(flight.state === "failed" ? flight.error ?? flight.summary : flight.summary ?? flight.output);
+  return {
+    id: `msg-agent-thread-${flight.id}-${flight.state}`,
+    conversationId: pin.parentConversationId,
+    actorId: pin.agentId,
+    originNodeId: input.nodeId,
+    class: "status",
+    body: `Thread “${thread.title}” ${verb}${detail ? `: ${detail}` : "."}`,
+    threadConversationId: thread.id,
+    audience: { notify: [], delivery: "none" },
+    visibility: "private",
+    policy: "durable",
+    createdAt: input.now,
+    metadata: {
+      [AGENT_THREAD_METADATA_KEY]: { threadId: thread.id, flightId: flight.id, state: flight.state },
+    },
+  };
 }

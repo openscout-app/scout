@@ -1,4 +1,5 @@
 // Must stay the first import: materializes OPENSCOUT_INSTANCE before any module reads paths/ports.
+import { agentThreadReceipt } from "./broker-agent-threads.js";
 import { openScoutCheckoutInstanceDefault, openScoutInstanceBootstrap } from "./instance-checkout-bootstrap.js";
 import { brokerPrincipalAccess } from "./broker-principal-access.js";
 import { createLoopbackAuthority } from "./loopback-proof.js";
@@ -1965,6 +1966,14 @@ const flightLifecycleService = new BrokerFlightLifecycleService({
       void recordScoutFlight({ previous, flight, invocation, nodeId }, onLifecycle)
         .catch(error => { try { console.error("[lifecycle] scout flight failure", error); } catch { /* ignore */ } });
     } catch { /* lifecycle must not touch the flight path */ }
+    const threadReceipt = agentThreadReceipt({
+      previous, flight, invocation, nodeId, now: Date.now(),
+      thread: invocation?.conversationId ? runtime.snapshot().conversations[invocation.conversationId] : undefined,
+    });
+    if (threadReceipt && !runtime.snapshot().messages[threadReceipt.id]) {
+      void postConversationMessage(threadReceipt)
+        .catch(error => console.error("[openscout-runtime] agent thread receipt failed", error));
+    }
     if (isTerminalFlightState(flight.state) && (!previous || !isTerminalFlightState(previous.state))) {
       // Leave the flight writer and the dispatch lease before checking liveness.
       scheduleOwnedWorktreeRetirement(flight.targetAgentId);

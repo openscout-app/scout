@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
-import type { AgentEndpoint, ConversationDefinition, ScoutDeliverRequest } from "@openscout/protocol";
-import { agentParentSessionId, planAgentThreadDelivery, threadTitleFromBody, type AgentThreadDeliveryDeps } from "./broker-agent-threads.js";
+import type { AgentEndpoint, ConversationDefinition, FlightRecord, InvocationRequest, ScoutDeliverRequest } from "@openscout/protocol";
+import { agentParentSessionId, agentThreadReceipt, planAgentThreadDelivery, threadTitleFromBody, type AgentThreadDeliveryDeps } from "./broker-agent-threads.js";
 
 const PARENT = "4fad8bb9-b4d3-4432-be75-8cfd636e78c0";
 
@@ -115,4 +115,38 @@ test("parent session prefers live endpoints with a native id", () => {
 test("thread titles use the first non-empty line, clipped", () => {
   expect(threadTitleFromBody("\n  hello there \nmore")).toBe("hello there");
   expect(threadTitleFromBody("x".repeat(200))).toHaveLength(80);
+});
+
+const pinnedThread: ConversationDefinition = {
+  id: "chn-thread1", kind: "thread", title: "Rebase all the open PRs", visibility: "private", shareMode: "local",
+  authorityNodeId: "node-1", participantIds: ["coder", "operator"], parentConversationId: "dm-coder",
+  metadata: { agentThread: { agentId: "coder", parentSessionId: PARENT, harness: "claude", forkKey: "chn-thread1", parentConversationId: "dm-coder", openedAt: 1 } },
+};
+const flight = (state: FlightRecord["state"], extra: Partial<FlightRecord> = {}): FlightRecord =>
+  ({ id: "flt-1", invocationId: "inv-1", requesterId: "operator", targetAgentId: "coder", state, ...extra }) as FlightRecord;
+const invocation = { id: "inv-1", conversationId: "chn-thread1" } as InvocationRequest;
+
+test("a thread's finished flight posts one quiet receipt to the DM", () => {
+  const receipt = agentThreadReceipt({
+    previous: flight("running"), flight: flight("completed", { summary: "Rebased 4 PRs\nmore" }),
+    invocation, thread: pinnedThread, nodeId: "node-1", now: 5,
+  });
+  expect(receipt).toMatchObject({
+    conversationId: "dm-coder", actorId: "coder", threadConversationId: "chn-thread1",
+    body: "Thread “Rebase all the open PRs” finished: Rebased 4 PRs",
+    audience: { notify: [], delivery: "none" },
+    metadata: { agentThread: { threadId: "chn-thread1", flightId: "flt-1", state: "completed" } },
+  });
+  expect(agentThreadReceipt({ previous: flight("completed"), flight: flight("completed"), invocation, thread: pinnedThread, nodeId: "node-1", now: 6 })).toBeNull();
+});
+
+test("receipts cover failures and waits, and skip running and non-thread flights", () => {
+  const base = { invocation, thread: pinnedThread, nodeId: "node-1", now: 5 };
+  expect(agentThreadReceipt({ ...base, previous: flight("running"), flight: flight("failed", { error: "conflict in a.ts" }) })?.body)
+    .toBe("Thread “Rebase all the open PRs” failed: conflict in a.ts");
+  expect(agentThreadReceipt({ ...base, previous: flight("running"), flight: flight("waiting") })?.body)
+    .toBe("Thread “Rebase all the open PRs” is waiting on you.");
+  expect(agentThreadReceipt({ ...base, previous: flight("waking"), flight: flight("running") })).toBeNull();
+  expect(agentThreadReceipt({ ...base, previous: undefined, flight: flight("completed"), thread: { ...pinnedThread, metadata: {} } })).toBeNull();
+  expect(agentThreadReceipt({ ...base, previous: undefined, flight: flight("completed"), invocation: { ...invocation, conversationId: "dm-coder" } })).toBeNull();
 });
