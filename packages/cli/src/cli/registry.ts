@@ -48,6 +48,7 @@ export const SCOUT_COMMANDS: ScoutCommandRegistration[] = [
   { name: "home", summary: "Inspect or migrate the unified ~/.openscout home layout" },
   { name: "storage", summary: "Inspect or pull back Scout's bounded operational state footprint" },
   { name: "instance", summary: "List or release non-prod OpenScout instances (OPENSCOUT_INSTANCE)" },
+  { name: "service", summary: "Show, start, stop or restart the Scout runtime service" },
   { name: "whoami", summary: "Resolve your current Scout sender identity" },
   { name: "here", summary: "Match the current terminal to its Scout session and sync tab title" },
   { name: "where", summary: "Find the top 3 local projects, agents or sessions by topic" },

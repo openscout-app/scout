@@ -51,7 +51,7 @@ launchd
 second bun child per hop), so scoutd → scout-base → scout-broker is three
 processes, not five.
 
-Operator path: `scout` CLI → shells out to `scoutd` for service commands when available.
+Operator path: `scout service status|start|stop|restart` → the runtime's service adapter → `scoutd` on macOS, systemd on Linux.
 
 ## Commands
 

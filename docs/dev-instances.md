@@ -34,6 +34,13 @@ installed ("prod") one. One knob, `OPENSCOUT_INSTANCE`, derives everything;
   its agents and sessions carry that name. It changes nothing else, and prod
   ignores it. Use it for demos, films and tests that must not show the real
   host name.
+- `scout service restart` restarts the runtime service on the code on disk and
+  waits until it is healthy; `scout --instance dev service restart` does the
+  same for `dev`. Use it after you pull or rebuild a checkout that a service
+  runs from. `scout service status` shows whether the runtime runs, its
+  health, and, where the service reports it, whether it is older than its
+  code. A Claude permission dialog open during the restart stays open: its
+  hook reaches the new runtime and asks again.
 - `scout instance list` shows claimed instances and port blocks;
   `scout instance release <name> [--purge]` frees one.
 - Target an instance from the CLI with `scout --instance dev …` or
