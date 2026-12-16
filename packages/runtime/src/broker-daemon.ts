@@ -5365,7 +5365,14 @@ const routeRequest = createBrokerHttpRouter({
     updateConversationPins: durableRecords.updateConversationPins,
     setConversationThreading: durableRecords.setConversationThreading,
     agentThreadingSettings: {
-      agentExists: (agentId) => Boolean(runtime.snapshot().agents[agentId]),
+      resolveAgentId: (label) => {
+        const agents = runtime.snapshot().agents;
+        if (agents[label]) return label;
+        const wanted = label.replace(/^@/, "");
+        const matches = Object.values(agents).filter((agent) =>
+          agent.handle === wanted || agent.selector === label || agent.selector === `@${wanted}` || agent.defaultSelector === `@${wanted}`);
+        return matches.length === 1 ? matches[0]!.id : undefined;
+      },
       ensureOperatorDirectConversation: (agentId) => ensureBrokerDeliveryConversation({ requesterId: operatorActorId, targetAgentId: agentId }),
       readAgentThreading: readLocalAgentThreading,
       setAgentThreading: setLocalAgentThreading,

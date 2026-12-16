@@ -9,7 +9,7 @@ function fixture(options: { configured?: boolean } = {}) {
     authorityNodeId: "node-1", participantIds: ["coder", "operator"], metadata: {},
   };
   const deps: AgentThreadingSettingsDeps = {
-    agentExists: (id) => id === "coder",
+    resolveAgentId: (label) => ["coder", "@coder"].includes(label) ? "coder" : undefined,
     ensureOperatorDirectConversation: async () => dm,
     readAgentThreading: async () => agentValue,
     setAgentThreading: async (_id, value, { dryRun }) => {
@@ -29,7 +29,7 @@ function fixture(options: { configured?: boolean } = {}) {
 
 test("the agent default applies until the DM overrides it", async () => {
   const { deps } = fixture();
-  expect((await readAgentThreadingSettings("coder", deps)).effective).toEqual({ threading: "off", source: "default" });
+  expect((await readAgentThreadingSettings("@coder", deps)).effective).toEqual({ threading: "off", source: "default" });
   const agent = await setAgentThreadingSettings("coder", { threading: "fork" }, deps);
   expect(agent).toMatchObject({ scope: "agent", previous: null, next: "fork", changed: true, effective: { threading: "fork", source: "agent" } });
   const dm = await setAgentThreadingSettings("coder", { threading: "off", scope: "dm" }, deps);

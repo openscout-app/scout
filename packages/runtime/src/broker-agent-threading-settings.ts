@@ -25,7 +25,8 @@ export type AgentThreadingChange = AgentThreadingView & {
 };
 
 export type AgentThreadingSettingsDeps = {
-  agentExists: (agentId: string) => boolean;
+  /** An agent id, handle or `@selector`, to the agent id; undefined when unknown or ambiguous. */
+  resolveAgentId: (label: string) => string | undefined;
   ensureOperatorDirectConversation: (agentId: string) => Promise<ConversationDefinition>;
   readAgentThreading: (agentId: string) => Promise<AgentThreading | undefined>;
   setAgentThreading: (agentId: string, value: AgentThreading | null, options: { dryRun?: boolean }) => Promise<{ previous: AgentThreading | null; next: AgentThreading | null; changed: boolean } | null>;
@@ -49,8 +50,14 @@ function view(agentId: string, agentValue: AgentThreading | undefined | null, dm
 export class UnknownAgentThreadingTargetError extends Error {}
 
 /** Read the threading values for an agent: its default, the operator DM's, and which one wins. */
-export async function readAgentThreadingSettings(agentId: string, deps: AgentThreadingSettingsDeps): Promise<AgentThreadingView> {
-  if (!deps.agentExists(agentId)) throw new UnknownAgentThreadingTargetError(`unknown agent ${agentId}`);
+function resolveAgent(label: string, deps: AgentThreadingSettingsDeps): string {
+  const agentId = deps.resolveAgentId(label.trim());
+  if (!agentId) throw new UnknownAgentThreadingTargetError(`unknown agent ${label}; \`scout who\` lists agents`);
+  return agentId;
+}
+
+export async function readAgentThreadingSettings(label: string, deps: AgentThreadingSettingsDeps): Promise<AgentThreadingView> {
+  const agentId = resolveAgent(label, deps);
   const dm = await deps.ensureOperatorDirectConversation(agentId);
   return view(agentId, await deps.readAgentThreading(agentId), dm);
 }
@@ -60,7 +67,7 @@ export async function readAgentThreadingSettings(agentId: string, deps: AgentThr
  * reports the change and the value that would win, and writes nothing.
  */
 export async function setAgentThreadingSettings(
-  agentId: string,
+  label: string,
   input: { threading: unknown; scope?: unknown; dryRun?: boolean },
   deps: AgentThreadingSettingsDeps,
 ): Promise<AgentThreadingChange> {
@@ -68,7 +75,7 @@ export async function setAgentThreadingSettings(
   if (scope !== "agent" && scope !== "dm") throw new Error("scope must be \"agent\" or \"dm\"");
   const value = input.threading === null ? null : parseAgentThreading(input.threading);
   if (value === undefined) throw new Error("threading must be \"fork\", \"off\" or null");
-  if (!deps.agentExists(agentId)) throw new UnknownAgentThreadingTargetError(`unknown agent ${agentId}`);
+  const agentId = resolveAgent(label, deps);
   const dryRun = input.dryRun === true;
   const dm = await deps.ensureOperatorDirectConversation(agentId);
   let agentValue = await deps.readAgentThreading(agentId) ?? null;

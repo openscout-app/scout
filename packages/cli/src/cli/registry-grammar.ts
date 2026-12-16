@@ -280,6 +280,7 @@ export const SCOUT_COMMAND_GRAMMAR: Record<string, ScoutCommandGrammar> = {
       "cleanup": node(),
       "retire": node(),
     }),
+    "threading": node("--dm --dry-run"),
   }),
   "worktree": node("", {
     "list": node("--project= --base="),
