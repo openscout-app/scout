@@ -98,6 +98,7 @@ import {
   provisionMobileTerminalAccess,
   readMobileTerminalStatus,
 } from "./mobile-terminal-provision.ts";
+import { readMobileTerminalHandoffs } from "./mobile-terminal-handoffs.ts";
 import {
   MAX_PASTE_IMAGE_BASE64_LENGTH,
   MAX_REMOTE_TEXT_LENGTH,
@@ -1945,6 +1946,20 @@ const mobileRouter = t.router({
         }
         throw error;
       }
+    }),
+
+  // Other terminal apps this host offers the device (Rex), each only after the
+  // operator turned it on. Read-only: Scout never starts or configures them.
+  terminalHandoffs: procedure
+    .input(z.object({}).optional())
+    .query(async ({ ctx }) => {
+      if (!ctx.secureTransport || !ctx.trustedPeer || !ctx.deviceId) {
+        throw new TRPCError({
+          code: "UNAUTHORIZED",
+          message: "Terminal handoffs require a trusted paired device over the encrypted bridge.",
+        });
+      }
+      return await readMobileTerminalHandoffs();
     }),
 
   // -- Remote (keyboard, trackpad, screen, apps, dictation over the bridge) -

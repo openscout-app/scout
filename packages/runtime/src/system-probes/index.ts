@@ -8,6 +8,7 @@ export * from "./git-build-info.js";
 export * from "./git.js";
 export * from "./tmux.js";
 export * from "./herdr.js";
+export * from "./rex.js";
 export * from "./ps.js";
 export * from "./terminal-clients.js";
 export * from "./net-listeners.js";

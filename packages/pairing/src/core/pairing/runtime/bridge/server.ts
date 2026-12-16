@@ -50,6 +50,7 @@ import {
   provisionMobileTerminalAccess,
   readMobileTerminalStatus,
 } from "./mobile-terminal-provision.ts";
+import { readMobileTerminalHandoffs } from "./mobile-terminal-handoffs.ts";
 import { InvalidMobileTerminalSessionError } from "./mobile-terminal-session.ts";
 import {
   pairingFileServerOrigin,
@@ -1006,6 +1007,19 @@ async function handleRPCInner(
           }
           throw error;
         }
+      }
+
+      case "mobile/terminal/handoffs": {
+        if (!rpcContext.secureTransport || !rpcContext.trustedPeer || !rpcContext.deviceId) {
+          return {
+            id: req.id,
+            error: {
+              code: -32001,
+              message: "Terminal handoffs require a trusted paired device over the encrypted bridge.",
+            },
+          };
+        }
+        return { id: req.id, result: await readMobileTerminalHandoffs() };
       }
 
       // -- Session History Discovery ------------------------------------------

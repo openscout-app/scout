@@ -391,6 +391,12 @@
       "import": "./dist/user-config.js",
       "default": "./dist/user-config.js"
     },
+    "./settings-service": {
+      "bun": "./src/settings-service.ts",
+      "types": "./dist/settings-service.d.ts",
+      "import": "./dist/settings-service.js",
+      "default": "./dist/settings-service.js"
+    },
     "./user-config-fields": {
       "bun": "./src/user-config-fields.ts",
       "types": "./dist/user-config-fields.d.ts",
