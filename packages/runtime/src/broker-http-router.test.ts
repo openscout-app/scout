@@ -1,3 +1,4 @@
+import type { ControlEvent } from "@openscout/protocol";
 import { SQLiteControlPlaneStore } from "./sqlite-store.js";
 import { normalizeBrokerJournalEntries, type BrokerDurableStoreLike, type BrokerJournalEntry } from "./broker-mutations.js";
 import { OperatorHubStore } from "./operator-hub.js";
@@ -771,6 +772,70 @@ describe("createBrokerHttpRouter", () => {
     const mesh = await requestRouter(harness, "GET", "/v1/mesh/snapshot");
     expect(mesh.response.status).toBe(200);
     expect(mesh.body).toEqual({ agents: { "agent-a": { id: "agent-a" }, "agent-b": { id: "agent-b" } } });
+  });
+
+  test("terminal session registry: intake announces the row, list filters it, and only this machine reaches either", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "broker-terminal-sessions-"));
+    const store = new SQLiteControlPlaneStore(join(dir, "control-plane.sqlite"));
+    const published: ControlEvent[] = [];
+    try {
+      const harness = createHarness({
+        terminalSessions: () => store,
+        publishEphemeralEvent: (event) => { published.push(event); },
+      });
+      const surface = {
+        backend: "tmux",
+        sessionName: "scout-claude-demo",
+        paneId: null,
+        attachCommand: ["tmux", "attach", "-t", "scout-claude-demo"],
+        observeCommand: null,
+        relay: { backend: "tmux", sessionName: "scout-claude-demo", tmuxSession: "scout-claude-demo" },
+        state: "live",
+      };
+      const intake = { harness: "claude", sourceSessionId: "s-1", cwd: "/work", resumeCommand: "claude --resume s-1", surface, source: "scout-cli" };
+
+      const written = await requestRouter(harness, "POST", "/v1/terminal-sessions/intake", { body: intake, transportContext: { transport: "loopback" } });
+      expect(written.response.status).toBe(200);
+      const session = (written.body as { session: { id: string; metadata: Record<string, unknown>; updatedAt: number } }).session;
+      expect(session.metadata).toMatchObject({ source: "scout-cli", updatedBy: "session_intake" });
+      expect(published).toHaveLength(1);
+      expect(published[0]).toMatchObject({
+        kind: "terminal_session.upserted",
+        actorId: "node-1",
+        payload: { id: session.id, harness: "claude", sourceSessionId: "s-1", updatedAt: session.updatedAt },
+      });
+
+      const listed = await requestRouter(harness, "GET", "/v1/terminal-sessions?harness=claude&limit=5", { transportContext: { transport: "loopback" } });
+      expect(listed.response.status).toBe(200);
+      expect(listed.body).toMatchObject({ ok: true, count: 1, sessions: [{ id: session.id }] });
+      const other = await requestRouter(harness, "GET", "/v1/terminal-sessions?harness=codex", { transportContext: { transport: "loopback" } });
+      expect(other.body).toMatchObject({ count: 0 });
+
+      const bad = await requestRouter(harness, "POST", "/v1/terminal-sessions/intake", { body: { ...intake, surface: undefined }, transportContext: { transport: "loopback" } });
+      expect(bad.response.status).toBe(400);
+
+      const refused: Array<[Record<string, unknown> | undefined, Record<string, string> | undefined]> = [
+        [{ transport: "remote", remoteAddress: "192.168.1.50" }, undefined],
+        [{ transport: "loopback", guest: {} }, undefined],
+        [{ transport: "loopback", scoped: {} }, undefined],
+        [{ transport: "loopback" }, { origin: "http://127.0.0.1:43120" }],
+        [{ transport: "loopback" }, { "x-openscout-forwarded-node-id": "node-2" }],
+      ];
+      for (const [transportContext, headers] of refused) {
+        for (const [method, path, body] of [["GET", "/v1/terminal-sessions", undefined], ["POST", "/v1/terminal-sessions/intake", intake]] as const) {
+          const result = await requestRouter(harness, method, path, { body, headers, transportContext: transportContext as never });
+          expect(result.response.status).toBe(403);
+        }
+      }
+      expect(published).toHaveLength(1);
+
+      const closed = createHarness();
+      const unavailable = await requestRouter(closed, "GET", "/v1/terminal-sessions", { transportContext: { transport: "loopback" } });
+      expect(unavailable.response.status).toBe(503);
+    } finally {
+      store.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   test("roster routes refuse remote, guest and scoped callers even when ingress only warns", async () => {

@@ -1,3 +1,9 @@
+import {
+  intakeTerminalSession,
+  parseTerminalSessionIntakeInput,
+  terminalSessionUpsertedEvent,
+  type TerminalSessionRegistryStore,
+} from "./terminal-session-intake.js";
 import { readAgentThreadingSettings, setAgentThreadingSettings, UnknownAgentThreadingTargetError, type AgentThreadingSettingsDeps } from "./broker-agent-threading-settings.js";
 import { findConversationBindings, listConversationThreads } from "./broker-conversation-threads.js";
 import { brokerPrincipalAccess, PrincipalAccessError } from "./broker-principal-access.js";
@@ -567,6 +573,11 @@ export type BrokerHttpRouterDeps = {
   openRolesDb?: () => ControlPlaneSqliteDatabase | null;
   /** Live fan-out for an event whose record is elsewhere (SSE clients and the in-memory bus); never persisted. */
   publishEphemeralEvent?: (event: ControlEvent) => void;
+  /**
+   * The terminal session registry in the control-plane store. When absent,
+   * the terminal-session routes return 503.
+   */
+  terminalSessions?: () => TerminalSessionRegistryStore | null;
   /** The unended flight holding a role pass lock, for the slot read. */
   runningRolePass?: (assignmentId: string) => { flightId: string } | null;
   /** Page open: return the running pass, or start one when the slot is behind. */
@@ -4239,6 +4250,59 @@ export function createBrokerHttpRouter(
     return;
   }
 
+  if (method === "GET" && url.pathname === "/v1/terminal-sessions") {
+    if (terminalSessionRouteRefused(request)) {
+      json(response, 403, { error: "local_only" });
+      return;
+    }
+    try {
+      const store = deps.terminalSessions?.() ?? null;
+      if (!store) {
+        json(response, 503, { error: "terminal_sessions_unavailable", detail: "control-plane store not open" });
+        return;
+      }
+      const limitParam = Number.parseInt(url.searchParams.get("limit") ?? "", 10);
+      const harness = url.searchParams.get("harness")?.trim();
+      const sourceSessionId = url.searchParams.get("sourceSessionId")?.trim();
+      const backend = url.searchParams.get("backend")?.trim();
+      const sessions = store.listTerminalSessions({
+        ...(harness ? { harness } : {}),
+        ...(sourceSessionId ? { sourceSessionId } : {}),
+        ...(backend ? { backend } : {}),
+        limit: Number.isFinite(limitParam) && limitParam > 0 ? Math.min(limitParam, 500) : 100,
+      });
+      json(response, 200, { ok: true, count: sessions.length, sessions });
+    } catch (error) {
+      badRequest(response, error);
+    }
+    return;
+  }
+
+  if (method === "POST" && url.pathname === "/v1/terminal-sessions/intake") {
+    if (terminalSessionRouteRefused(request)) {
+      json(response, 403, { error: "local_only" });
+      return;
+    }
+    try {
+      const store = deps.terminalSessions?.() ?? null;
+      if (!store) {
+        json(response, 503, { error: "terminal_sessions_unavailable", detail: "control-plane store not open" });
+        return;
+      }
+      const body = await readRequestBody<Record<string, unknown>>(request, { maxBytes: 64 * 1024 });
+      const input = parseTerminalSessionIntakeInput(body);
+      const source = typeof body.source === "string" && body.source.trim() ? body.source.trim() : "scout-runtime";
+      const record = intakeTerminalSession(store, input, { source });
+      // The runtime wrote the row, so the change is the node's. Session hooks
+      // call this unsigned; the event names a row, not a speaker.
+      deps.publishEphemeralEvent?.(terminalSessionUpsertedEvent(record, deps.nodeId));
+      json(response, 200, { ok: true, session: record });
+    } catch (error) {
+      badRequest(response, error);
+    }
+    return;
+  }
+
   if (method === "GET" && url.pathname === "/v1/roles/slots") {
     try {
       const db = deps.openRolesDb?.() ?? null;
@@ -5977,4 +6041,16 @@ export function createBrokerHttpRouter(
       }
     });
   };
+}
+
+// Registry rows carry attach and resume commands that clients run. Only this
+// machine's own processes read or write them: never a peer, a guest, a scoped
+// grant, or a browser page (which always sends Origin).
+function terminalSessionRouteRefused(request: RuntimeHttpRequestLike): boolean {
+  const context = request.transportContext;
+  return context?.transport === "remote"
+    || Boolean(context?.guest)
+    || Boolean(context?.scoped)
+    || Boolean(request.headers.origin)
+    || Boolean(request.headers["x-openscout-forwarded-node-id"]);
 }
