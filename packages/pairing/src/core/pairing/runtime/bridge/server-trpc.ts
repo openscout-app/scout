@@ -40,7 +40,7 @@ import { isObservable, observableToAsyncIterable } from "@trpc/server/observable
 import type { ServerWebSocket } from "bun";
 
 import { realpathSync } from "fs";
-import { homedir } from "os";
+import { homedir, hostname as osHostname } from "os";
 import type { SessionState } from "@openscout/agent-sessions";
 import { agentNotificationForSessionAttention, pushDeliveryForLevel } from "@openscout/runtime/agent-notification-builders";
 import { broadcastApnsAlertToActiveMobileDevices } from "@openscout/runtime/mobile-push";
@@ -49,7 +49,14 @@ import { log } from "./log.ts";
 import type { Bridge } from "./bridge.ts";
 import { resolveConfig } from "./config.ts";
 import { handleRPC, type BridgeServerOptions } from "./server.ts";
-import { bridgeRouter, lookupMobileInboxItemForEvent, type MobileInboxItem } from "./router.ts";
+import { bridgeRouter, lookupMobileInboxItemForEvent, queryLiveActivityInboxItems, type MobileInboxItem } from "./router.ts";
+import { getScoutFleet, getScoutMobileAgents } from "../../../mobile/service.ts";
+import {
+  computeLiveActivityState,
+  createLiveActivityWatcher,
+  projectNameFromWorkspaceRoot,
+  type LiveActivityWatcher,
+} from "./live-activity.ts";
 import {
   type ScoutBrokerConversationLifecycleRecord,
   type ScoutBrokerMessageRecord,
@@ -221,6 +228,58 @@ function genericMobileInboxAlertBody(kind: string, cause?: string | null): strin
 }
 
 // ---------------------------------------------------------------------------
+// Live Activity
+// ---------------------------------------------------------------------------
+
+function liveActivityHostName(): string {
+  return process.env.OPENSCOUT_NODE_NAME?.trim() || osHostname().replace(/\.local$/i, "");
+}
+
+/**
+ * Keeps the phone's Live Activity current while the app is suspended: reads
+ * this host's working runs and open asks and pushes the summary when it
+ * changes. One per bridge server, independent of any phone connection.
+ */
+function startLiveActivityWatcher(bridge: Bridge): LiveActivityWatcher {
+  const watcher = createLiveActivityWatcher({
+    read: async () => {
+      const [fleet, inbox, agents] = await Promise.all([
+        getScoutFleet({ limit: 100 }),
+        queryLiveActivityInboxItems(bridge),
+        getScoutMobileAgents({ limit: 500 }).catch(() => []),
+      ]);
+      const projects = new Map(agents.map((agent) => [agent.id, projectNameFromWorkspaceRoot(agent.workspaceRoot)]));
+      return computeLiveActivityState({
+        runs: fleet.activeAsks,
+        inbox,
+        hostName: liveActivityHostName(),
+        projectForAgent: (agentId) => projects.get(agentId),
+        readAt: Date.now(),
+      });
+    },
+    onResult: (result) => {
+      if (result.deliveredCount > 0) {
+        log.info("push", `Delivered ${result.deliveredCount}/${result.attemptedCount} Live Activity update(s)`);
+      }
+      for (const failure of result.failures) {
+        log.warn("push", `Live Activity push failed for ${failure.deviceId} (${failure.tokenSuffix})`, {
+          reason: failure.reason,
+          status: failure.status,
+        });
+      }
+    },
+    subscribe: (poke) => bridge.onEvent(() => poke()),
+    onError: (error) => {
+      log.warn("push", "Live Activity summary read failed", {
+        error: error instanceof Error ? error.message : String(error),
+      });
+    },
+  });
+  void watcher.flush();
+  return watcher;
+}
+
+// ---------------------------------------------------------------------------
 // Server
 // ---------------------------------------------------------------------------
 
@@ -279,6 +338,8 @@ export function startBridgeServerTRPC(options: {
     pairingIngress = ingress;
     return ingress;
   }
+
+  const liveActivity = startLiveActivityWatcher(bridge);
 
   let connectionCount = 0;
   const app = new Hono();
@@ -902,6 +963,7 @@ export function startBridgeServerTRPC(options: {
 
   return {
     stop() {
+      liveActivity.stop();
       pairRequests?.dispose();
       server.stop(true);
     },

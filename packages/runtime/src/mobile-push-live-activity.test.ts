@@ -1,0 +1,224 @@
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+import {
+  closeMobilePushDb,
+  liveActivityContentState,
+  listLiveActivityPushTokens,
+  resetLiveActivityStartsForTests,
+  sameLiveActivityContent,
+  sendLiveActivityPush,
+  syncLiveActivityPushToken,
+  type ScoutWorkActivityState,
+} from "./mobile-push.ts";
+
+const ENV_KEYS = [
+  "OPENSCOUT_CONTROL_HOME",
+  "OPENSCOUT_PUSH_RELAY_URL",
+  "OPENSCOUT_PUSH_RELAY_SESSION",
+  "OPENSCOUT_PUSH_RELAY_MESH_ID",
+  "OPENSCOUT_APNS_TEAM_ID",
+  "OPENSCOUT_APNS_KEY_ID",
+  "OPENSCOUT_APNS_PRIVATE_KEY",
+  "OPENSCOUT_APNS_PRIVATE_KEY_BASE64",
+  "OPENSCOUT_APNS_PRIVATE_KEY_PATH",
+] as const;
+const originalEnv = Object.fromEntries(ENV_KEYS.map((key) => [key, process.env[key]]));
+const originalFetch = globalThis.fetch;
+let root = "";
+
+const UPDATE_TOKEN = "a".repeat(64);
+const START_TOKEN = "b".repeat(64);
+
+beforeEach(() => {
+  root = mkdtempSync(join(tmpdir(), "openscout-live-activity-"));
+  for (const key of ENV_KEYS) delete process.env[key];
+  process.env.OPENSCOUT_CONTROL_HOME = root;
+  process.env.OPENSCOUT_PUSH_RELAY_URL = "https://push.example.test";
+  process.env.OPENSCOUT_PUSH_RELAY_SESSION = "osn_session_test";
+  resetLiveActivityStartsForTests();
+});
+
+afterEach(() => {
+  closeMobilePushDb();
+  globalThis.fetch = originalFetch;
+  for (const key of ENV_KEYS) {
+    const value = originalEnv[key];
+    if (value === undefined) delete process.env[key];
+    else process.env[key] = value;
+  }
+  rmSync(root, { recursive: true, force: true });
+});
+
+function state(overrides: Partial<ScoutWorkActivityState> = {}): ScoutWorkActivityState {
+  return {
+    working: 2,
+    asking: 1,
+    headline: "Approve the migration?",
+    detail: "api · build-host",
+    harness: "claude",
+    since: Date.UTC(2026, 0, 1, 12, 0, 0),
+    readAt: Date.UTC(2026, 0, 1, 12, 5, 0),
+    ...overrides,
+  };
+}
+
+function registerToken(kind: "update" | "start", pushToken: string, deviceId = "phone-1") {
+  return syncLiveActivityPushToken({
+    deviceId,
+    kind,
+    appBundleId: "app.openscout.scout",
+    apnsEnvironment: "development",
+    pushToken,
+    activityId: kind === "update" ? "activity-1" : null,
+  });
+}
+
+function captureRelay(response: () => Response = () => Response.json({ delivered: true, status: 200 })) {
+  const bodies: Array<Record<string, unknown>> = [];
+  const urls: string[] = [];
+  globalThis.fetch = (async (input, init) => {
+    urls.push(String(input));
+    bodies.push(JSON.parse(String(init?.body)));
+    return response();
+  }) as typeof fetch;
+  return { bodies, urls };
+}
+
+describe("Live Activity content state", () => {
+  test("encodes dates as seconds since 2001-01-01, as the phone's decoder expects", () => {
+    const encoded = liveActivityContentState(state());
+    expect(encoded).toEqual({
+      working: 2,
+      asking: 1,
+      headline: "Approve the migration?",
+      detail: "api · build-host",
+      harness: "claude",
+      since: Date.UTC(2026, 0, 1, 12, 0, 0) / 1000 - 978_307_200,
+      readAt: Date.UTC(2026, 0, 1, 12, 5, 0) / 1000 - 978_307_200,
+    });
+  });
+
+  test("omits optional keys rather than sending null", () => {
+    const encoded = liveActivityContentState(state({ harness: null, since: null }));
+    expect("harness" in encoded).toBe(false);
+    expect("since" in encoded).toBe(false);
+  });
+
+  test("a new read time alone is not a content change", () => {
+    expect(sameLiveActivityContent(state(), state({ readAt: Date.now() }))).toBe(true);
+    expect(sameLiveActivityContent(state(), state({ asking: 2 }))).toBe(false);
+    expect(sameLiveActivityContent(null, state())).toBe(false);
+  });
+});
+
+describe("Live Activity push tokens", () => {
+  test("keeps one token per device and kind, and removes it on an empty token", () => {
+    registerToken("update", UPDATE_TOKEN);
+    registerToken("update", "c".repeat(64));
+    registerToken("start", START_TOKEN);
+    expect(listLiveActivityPushTokens().map((token) => [token.kind, token.pushToken]).sort()).toEqual([
+      ["start", START_TOKEN],
+      ["update", "c".repeat(64)],
+    ]);
+
+    expect(registerToken("update", "").removed).toBe(true);
+    expect(listLiveActivityPushTokens().map((token) => token.kind)).toEqual(["start"]);
+  });
+});
+
+describe("Live Activity pushes through the relay", () => {
+  test("updates a running activity with its token and the encoded state", async () => {
+    registerToken("update", UPDATE_TOKEN);
+    registerToken("start", START_TOKEN);
+    const relay = captureRelay();
+
+    const result = await sendLiveActivityPush(state(), { priority: 10, now: Date.UTC(2026, 0, 1, 12, 5, 0) });
+
+    expect(result).toMatchObject({ attemptedCount: 1, deliveredCount: 1, failedCount: 0 });
+    expect(relay.urls).toEqual(["https://push.example.test/v1/push/live-activity"]);
+    expect(relay.bodies[0]).toMatchObject({
+      deviceId: "phone-1",
+      activityToken: UPDATE_TOKEN,
+      event: "update",
+      priority: 10,
+      contentState: liveActivityContentState(state()),
+      staleDate: Date.UTC(2026, 0, 1, 12, 20, 0) / 1000,
+    });
+    expect(relay.bodies[0]?.alert).toBeUndefined();
+  });
+
+  test("ends the activity when there is nothing to show, then forgets its token", async () => {
+    registerToken("update", UPDATE_TOKEN);
+    const relay = captureRelay();
+
+    await sendLiveActivityPush(null);
+
+    expect(relay.bodies[0]).toMatchObject({ event: "end", activityToken: UPDATE_TOKEN });
+    expect(relay.bodies[0]?.contentState).toBeUndefined();
+    expect(listLiveActivityPushTokens()).toEqual([]);
+  });
+
+  test("starts an activity once with an alert where the phone has only a start token", async () => {
+    registerToken("start", START_TOKEN);
+    const relay = captureRelay();
+
+    await sendLiveActivityPush(state());
+    await sendLiveActivityPush(state({ asking: 2 }));
+
+    expect(relay.bodies).toHaveLength(1);
+    expect(relay.bodies[0]).toMatchObject({
+      event: "start",
+      activityToken: START_TOKEN,
+      priority: 10,
+      alert: { title: "Scout", body: "An agent is asking for input." },
+    });
+  });
+
+  test("never starts an activity just to end it", async () => {
+    registerToken("start", START_TOKEN);
+    const relay = captureRelay();
+
+    const result = await sendLiveActivityPush(null);
+
+    expect(result.attemptedCount).toBe(0);
+    expect(relay.bodies).toEqual([]);
+  });
+
+  test("drops a token APNs no longer accepts", async () => {
+    registerToken("update", UPDATE_TOKEN);
+    captureRelay(() => Response.json({ delivered: false, status: 410, reason: "Unregistered" }));
+
+    const result = await sendLiveActivityPush(state());
+
+    expect(result.failures).toEqual([
+      { deviceId: "phone-1", tokenSuffix: UPDATE_TOKEN.slice(-8), status: 410, reason: "Unregistered" },
+    ]);
+    expect(listLiveActivityPushTokens()).toEqual([]);
+  });
+
+  test("reports a rate limit from the relay", async () => {
+    registerToken("update", UPDATE_TOKEN);
+    captureRelay(() => new Response("slow down", {
+      status: 429,
+      headers: { "retry-after": "30", "x-ratelimit-window": "user_minute" },
+    }));
+
+    const result = await sendLiveActivityPush(state());
+
+    expect(result).toMatchObject({ rateLimited: true, retryAfterSeconds: 30, rateLimitWindow: "user_minute" });
+    expect(listLiveActivityPushTokens()).toHaveLength(1);
+  });
+
+  test("without a relay or APNs key, skips and says the config is missing", async () => {
+    delete process.env.OPENSCOUT_PUSH_RELAY_URL;
+    delete process.env.OPENSCOUT_PUSH_RELAY_SESSION;
+    registerToken("update", UPDATE_TOKEN);
+
+    const result = await sendLiveActivityPush(state());
+
+    expect(result).toMatchObject({ attemptedCount: 1, skippedCount: 1, configMissing: true });
+  });
+});
