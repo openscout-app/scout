@@ -362,6 +362,7 @@ const expectedRouteInventory = [
   "POST /v1/observers/reconcile",
   "POST /v1/operator-requests/dismiss",
   "POST /v1/operator/notify-with-attachment",
+  "POST /v1/operator/presence",
   "POST /v1/pairing/attach",
   "POST /v1/pairing/detach",
   "POST /v1/permissions/classifier",

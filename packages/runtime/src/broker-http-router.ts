@@ -60,6 +60,7 @@ import { DecisionAnswerError, type BrokerDecisionCardService } from "./broker-de
 import { NativePermissionAskError, type NativePermissionAsk, type NativePermissionRequests } from "./native-permission.js";
 import { HarnessHooksError, type HarnessHooks } from "./harness-hooks.js";
 import { BrokerBusyError } from "./broker-storage-pressure.js";
+import { parseOperatorDesktopPresenceReport, type OperatorDesktopPresence } from "./operator-desktop-presence.js";
 import { brokerAttributionFor, brokerAttributionFromMetadata, brokerAttributionParentForRef, brokerAttributionRequiresOperator, brokerPersonActorIds, SenderUnverifiedError } from "./broker-attribution.js";
 import { createHash } from "node:crypto";
 import { BrokerRequestReceipts, ProvenRequestFailure } from "./broker-request-receipts.js";
@@ -403,6 +404,8 @@ export type BrokerHttpRouterDeps = {
   meshId: string;
   operatorActorId: string;
   operatorHub?: OperatorHubStore;
+  /** The operator at this desktop, as the desktop app reports it; phone alerts for permission requests read it. */
+  operatorDesktopPresence?: OperatorDesktopPresence;
   runtime: BrokerHttpRuntime;
   attributionSnapshot?: () => RuntimeSnapshot;
   requestReceipts?: BrokerRequestReceipts;
@@ -1850,6 +1853,19 @@ export function createBrokerHttpRouter(
         ...(typeof body.requestId === "string" && body.requestId.trim() ? { requestId: body.requestId.trim() } : {}) }));
     } catch (error) {
       json(response, error instanceof TaskReadyError ? error.status : 409, { error: error instanceof Error ? error.message : String(error) });
+    }
+    return;
+  }
+  if (method === "POST" && url.pathname === "/v1/operator/presence") {
+    if (request.transportContext?.transport === "remote") { json(response, 403, { error: "forbidden", detail: "route is machine-local" }); return; }
+    if (!brokerAttributionRequiresOperator(request.transportContext)) { json(response, 403, { error: "operator_attribution_required" }); return; }
+    if (!deps.operatorDesktopPresence) { json(response, 503, { error: "Desktop presence is unavailable" }); return; }
+    try {
+      const report = parseOperatorDesktopPresenceReport(await readRequestBody<unknown>(request, { maxBytes: 20 * 1024 }));
+      json(response, 200, { ok: true, state: deps.operatorDesktopPresence.report(report) });
+    } catch (error) {
+      if (senderUnverified(response, error)) return;
+      badRequest(response, error);
     }
     return;
   }

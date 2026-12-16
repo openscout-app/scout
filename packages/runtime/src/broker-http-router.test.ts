@@ -1,6 +1,7 @@
 import { SQLiteControlPlaneStore } from "./sqlite-store.js";
 import { normalizeBrokerJournalEntries, type BrokerDurableStoreLike, type BrokerJournalEntry } from "./broker-mutations.js";
 import { OperatorHubStore } from "./operator-hub.js";
+import { OperatorDesktopPresence } from "./operator-desktop-presence.js";
 
 function createTestDurableStore(onEntries?: (entries: BrokerJournalEntry[]) => void): BrokerDurableStoreLike {
   return {
@@ -2416,6 +2417,37 @@ test("permission mode persists autoApplyDelayMs and jevClassifier and /v1/permis
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("/v1/operator/presence takes desktop reports from the local operator only", async () => {
+  const presence = new OperatorDesktopPresence();
+  const harness = createHarness({ operatorDesktopPresence: presence });
+  const operator = { transportContext: { transport: "loopback", operator: true } as never };
+
+  const unattributed = await requestRouter(harness, "POST", "/v1/operator/presence", {
+    body: { state: "active", seen: ["perm-1"] },
+    transportContext: { transport: "loopback" } as never,
+  });
+  expect(unattributed.response.status).toBe(403);
+  const remote = await requestRouter(harness, "POST", "/v1/operator/presence", {
+    body: { state: "active" },
+    transportContext: { transport: "remote", operator: true } as never,
+  });
+  expect(remote.response.status).toBe(403);
+  expect(presence.state()).toBe("unknown");
+  expect(presence.seen("perm-1")).toBe(false);
+
+  const malformed = await requestRouter(harness, "POST", "/v1/operator/presence", { body: { state: "present" }, ...operator });
+  expect(malformed.response.status).toBe(400);
+  expect(presence.state()).toBe("unknown");
+
+  const reported = await requestRouter(harness, "POST", "/v1/operator/presence", { body: { state: "active", seen: ["perm-1"] }, ...operator });
+  expect(reported.response.status).toBe(200);
+  expect(reported.body).toEqual({ ok: true, state: "active" });
+  expect(presence.seen("perm-1")).toBe(true);
+
+  const unavailable = await requestRouter(createHarness(), "POST", "/v1/operator/presence", { body: { state: "away" }, ...operator });
+  expect(unavailable.response.status).toBe(503);
 });
 
 test("permission classifier routes manage BYOK keys locally without exposing secrets", async () => {

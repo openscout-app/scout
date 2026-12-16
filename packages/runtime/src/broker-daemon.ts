@@ -191,7 +191,8 @@ import { applyRoleLifecycleForTerminalFlight } from "./role-lifecycle.js";
 import { RolePassService } from "./role-pass-service.js";
 import { BrokerRepoTailService } from "./broker-repo-tail-service.js";
 import { BrokerRendezvousService } from "./broker-rendezvous-service.js";
-import { BrokerOperatorAttentionService } from "./broker-operator-attention-service.js";
+import { BrokerOperatorAttentionService, type PermissionAttentionState } from "./broker-operator-attention-service.js";
+import { OperatorDesktopPresence } from "./operator-desktop-presence.js";
 import { BrokerLocalAgentSyncService } from "./broker-local-agent-sync-service.js";
 import { createRelayAgentRegistrySignatureReader } from "./relay-agent-registry-signature.js";
 import { relayEndpointsTakingObservation } from "./relay-endpoint-session-observation.js";
@@ -3654,6 +3655,28 @@ function agentDisplayNameFor(actorId: string): string | undefined {
   return name !== actorId ? name : snapshot.agents[actorId]?.handle ?? snapshot.actors[actorId]?.handle;
 }
 
+/** The operator at this desktop, as the desktop app reports it; in memory only. */
+const operatorDesktopPresence = new OperatorDesktopPresence();
+
+/** A permission request as it stands now, so a held phone alert can be checked again before it rings. */
+function permissionAttentionState(requestId: string): PermissionAttentionState | undefined {
+  const record = runtime.collaborationRecord(requestId);
+  if (!record || record.kind !== "question") return undefined;
+  const request = record.metadata?.permissionRequest;
+  const fields = request && typeof request === "object" ? request as Record<string, unknown> : {};
+  const expiresAt = typeof fields.expiresAt === "number" && Number.isFinite(fields.expiresAt) ? fields.expiresAt : undefined;
+  return {
+    open: record.state === "open",
+    seen: fields.heldByOperator === true || operatorDesktopPresence.seen(requestId),
+    ...(expiresAt !== undefined ? { expiresAt } : {}),
+  };
+}
+
+/** A call held by an escalation signal, or one touching secrets or destroying data, rings at once. */
+function permissionAlertUrgent(verdict: Record<string, unknown> | undefined): boolean {
+  return typeof verdict?.signal === "string" || verdict?.risk === "secrets" || verdict?.risk === "destructive";
+}
+
 const operatorAttentionService = new BrokerOperatorAttentionService({
   nodeId,
   systemActorId: systemActor.id,
@@ -3676,6 +3699,9 @@ const operatorAttentionService = new BrokerOperatorAttentionService({
   },
   warn: (message) => console.warn(message),
   log: (message) => console.log(message),
+  operatorPresence: () => operatorDesktopPresence.state(),
+  permissionAttention: permissionAttentionState,
+  desktopBanners: () => operatorHub.read().prefs.desktopBanners !== false,
 });
 
 /**
@@ -3741,9 +3767,11 @@ const permissionService = new BrokerPermissionService({
       if (view.view === "turn.approve.command" && !view.why) view.why = context.text;
       if (view.view === "turn.approve.edit") view.summary = context.text;
     }
-    view = withSignalLine(view, record.metadata?.permissionVerdict as Record<string, unknown> | undefined);
+    const verdict = record.metadata?.permissionVerdict as Record<string, unknown> | undefined;
+    view = withSignalLine(view, verdict);
     operatorAttentionService.queuePermissionRequest({
       view,
+      ...(permissionAlertUrgent(verdict) ? { urgent: true } : {}),
       ...(prompt.harness ? { agentHarness: prompt.harness } : {}),
       ...(prompt.decisions.includes("project") ? { canAlwaysAllow: true } : {}),
       requestId: record.id, text: prompt.text, agentId: invocation.targetAgentId, requesterNodeId: nodeId,
@@ -3837,6 +3865,7 @@ const nativePermissions = new NativePermissionRequests({
     const verdict = runtime.collaborationRecord(requestId)?.metadata?.permissionVerdict as Record<string, unknown> | undefined;
     operatorAttentionService.queuePermissionRequest({
       requestId, text: prompt.text, view: withSignalLine(view, verdict), agentId: actorId, requesterNodeId: nodeId,
+      ...(permissionAlertUrgent(verdict) ? { urgent: true } : {}),
       // A call an escalation signal held gets no always-allow: the next one should reach the operator too.
       ...(prompt.decisions.includes("project") && typeof verdict?.signal !== "string" ? { canAlwaysAllow: true } : {}),
       projectRoot: prompt.projectRoot, sessionId: prompt.sessionId, createdAt: Date.now(),
@@ -3999,6 +4028,7 @@ function auditPermissionDecision(entry: PermissionDecisionLog): void {
     rule: ruleName,
   });
   if (entry.decision === "answered" || entry.decision === "denied" || entry.decision === "closed") {
+    operatorDesktopPresence.forget(entry.requestId);
     operatorAttentionService.queuePermissionResolvedNotice({
       requestId: entry.requestId,
       ...(request?.sessionId ? { sessionId: request.sessionId } : {}),
@@ -5148,6 +5178,7 @@ const routeRequest = createBrokerHttpRouter({
     suspicious: permissionSignals.observeOutput(`native:${harness}:${sessionId}`, cwd, output, toolName ? `${toolName} output` : "tool output"),
   }),
   operatorHub,
+  operatorDesktopPresence,
 
   harnessHooks: new HarnessHooks({
     scoutInvocation: resolveRuntimeScoutCliInvocation,

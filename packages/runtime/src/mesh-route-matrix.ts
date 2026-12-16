@@ -458,6 +458,8 @@ const MESH_ROUTE_MATRIX: Record<string, MeshRouteTier> = {
   "POST /v1/attachments/read": "local",
   "POST /v1/messages/with-attachments": "local",
   "POST /v1/operator/notify-with-attachment": "local",
+  // Operator authorization; the handler also refuses remote transport.
+  "POST /v1/operator/presence": "local",
 
   // ── guest: owner-approved guest keys only (never mesh peers)
   "GET /v1/guest/agents": "guest",

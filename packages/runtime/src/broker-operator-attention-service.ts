@@ -81,6 +81,39 @@ export type PermissionRequestInput = {
   flightId?: string;
   invocationId?: string;
   createdAt?: number;
+  /**
+   * The phone rings at once, even when the desktop is active: an escalation
+   * signal held the call, or its risk is one the operator must not miss.
+   */
+  urgent?: boolean;
+};
+
+/** What attention knows about the operator at the desktop (see operator-desktop-presence). */
+export type OperatorPresenceState = "active" | "away" | "unknown";
+
+/** A permission request as it stands now, read again before its phone alert goes out. */
+export type PermissionAttentionState = {
+  /** False once the request is answered, denied, closed or withdrawn. */
+  open: boolean;
+  /** The operator saw it on the desktop (held it, or the desktop reported it shown). */
+  seen?: boolean;
+  /** When the request stops being answerable, if it has a known end. */
+  expiresAt?: number;
+};
+
+/**
+ * How long a routine permission request stays on an active desktop before the
+ * phone is interrupted. Long enough to answer a card in front of you; short
+ * next to an agent left blocked.
+ */
+export const DEFAULT_DESKTOP_FIRST_MS = 20_000;
+const ALERTED_PERMISSIONS_MAX = 1024;
+
+type DeferredPermissionAlert = {
+  input: PermissionRequestInput;
+  /** Requests with the same key ask for the same decision and escalate as one alert. */
+  decisionKey: string;
+  cancel: () => void;
 };
 
 /** Operator-requested work that entered Ready: finished, waiting on Continue or Hold. */
@@ -141,10 +174,28 @@ export type BrokerOperatorAttentionServiceOptions = {
   /** Ordinary trace lines, such as the outcome of each permission push. */
   log?: (message: string) => void;
   now?: () => number;
+  /**
+   * The operator at the desktop. When it reads `active`, a routine permission
+   * request shows there first and the phone rings only if it is still open,
+   * unseen and unexpired after `desktopFirstMs`. Absent, `away` or `unknown`
+   * keeps the immediate phone alert.
+   */
+  operatorPresence?: () => OperatorPresenceState;
+  /** The request's current state; required for the desktop-first hold. Undefined reads as unknown and still alerts. */
+  permissionAttention?: (requestId: string) => PermissionAttentionState | undefined;
+  /** False when the operator turned desktop banners off: the desktop is then no place to show a request first. */
+  desktopBanners?: () => boolean;
+  desktopFirstMs?: number;
+  /** Runs `run` after `delayMs`; returns its cancel. Defaults to an unref'd timer. */
+  schedule?: (run: () => void, delayMs: number) => () => void;
 };
 
 export class BrokerOperatorAttentionService {
   private loggedMissingOperatorApnsCredentials = false;
+  /** Request ids whose phone alert went out or is going out: the same id never rings twice. */
+  private readonly alertedPermissions = new Set<string>();
+  /** Requests shown on the active desktop first, waiting to escalate to the phone. */
+  private readonly deferredPermissions = new Map<string, DeferredPermissionAlert>();
 
   constructor(private readonly options: BrokerOperatorAttentionServiceOptions) {}
 
@@ -172,8 +223,84 @@ export class BrokerOperatorAttentionService {
     });
   }
 
+  /**
+   * Rings the phone for a permission request, once per request id. A routine
+   * request on an active desktop waits `desktopFirstMs` there first; it then
+   * rings only if still open, unseen and unexpired. Urgent requests, an away
+   * or unknown desktop, and a missing state reader keep the immediate alert.
+   */
   queuePermissionRequest(input: PermissionRequestInput): void {
-    void this.sendPermissionRequestAlert(input).catch((error) => {
+    const requestId = input.requestId;
+    if (this.alertedPermissions.has(requestId) || this.deferredPermissions.has(requestId)) {
+      this.logPermissionPush(requestId, "skipped: already alerted for this request");
+      return;
+    }
+    const state = this.permissionState(requestId);
+    if (state && !state.open) {
+      this.logPermissionPush(requestId, "skipped: resolved before the alert");
+      return;
+    }
+    const holdMs = this.desktopFirstHoldMs(input, state);
+    if (holdMs <= 0) {
+      this.dispatchPermissionAlert(input, []);
+      return;
+    }
+    const schedule = this.options.schedule ?? defaultSchedule;
+    this.deferredPermissions.set(requestId, {
+      input,
+      decisionKey: permissionDecisionKey(input),
+      cancel: schedule(() => this.escalatePermissionRequest(requestId), holdMs),
+    });
+    this.logPermissionPush(requestId, `held on the active desktop for ${holdMs}ms`);
+  }
+
+  private desktopFirstHoldMs(input: PermissionRequestInput, state: PermissionAttentionState | undefined): number {
+    if (isUrgentPermission(input)) return 0;
+    const holdMs = this.options.desktopFirstMs ?? DEFAULT_DESKTOP_FIRST_MS;
+    if (!(holdMs > 0) || !this.options.operatorPresence || !this.options.permissionAttention || !state) return 0;
+    if (this.readSafely(() => this.options.operatorPresence?.(), "unknown") !== "active") return 0;
+    if (!this.readSafely(() => this.options.desktopBanners?.() ?? true, true)) return 0;
+    // Too close to its end for a second chance: the phone gets it now.
+    if (state.expiresAt !== undefined && state.expiresAt - this.now() <= holdMs) return 0;
+    return holdMs;
+  }
+
+  /**
+   * The desktop had its chance. Every held request asking for the same
+   * decision goes in one alert; each is checked again first, and one that
+   * was answered, seen or expired meanwhile stays quiet.
+   */
+  private escalatePermissionRequest(requestId: string): void {
+    const due = this.deferredPermissions.get(requestId);
+    if (!due) return;
+    const group = [...this.deferredPermissions.values()].filter((entry) => entry.decisionKey === due.decisionKey);
+    const survivors: PermissionRequestInput[] = [];
+    for (const entry of group) {
+      entry.cancel();
+      this.deferredPermissions.delete(entry.input.requestId);
+      const quiet = this.escalationSuppressedBy(this.permissionState(entry.input.requestId));
+      if (quiet) this.logPermissionPush(entry.input.requestId, `suppressed: ${quiet}`);
+      else survivors.push(entry.input);
+    }
+    const [lead, ...rest] = survivors;
+    if (!lead) return;
+    this.dispatchPermissionAlert(lead, rest.map((entry) => entry.requestId));
+  }
+
+  private escalationSuppressedBy(state: PermissionAttentionState | undefined): string | null {
+    if (!state) return null;
+    if (!state.open) return "resolved before escalation";
+    if (state.seen) return "seen on the desktop";
+    if (state.expiresAt !== undefined && state.expiresAt <= this.now()) return "expired before escalation";
+    return null;
+  }
+
+  private dispatchPermissionAlert(input: PermissionRequestInput, groupedRequestIds: string[]): void {
+    const ids = [input.requestId, ...groupedRequestIds];
+    for (const id of ids) this.rememberAlerted(id);
+    void this.sendPermissionRequestAlert(input, groupedRequestIds).catch((error) => {
+      // A failed send may be retried by a later notify for the same request.
+      for (const id of ids) this.alertedPermissions.delete(id);
       this.logPermissionPush(input.requestId, `failed: ${error instanceof Error ? error.message : String(error)}`);
       this.options.warn?.(
         `[openscout-runtime] failed to notify operator about permission request: ${
@@ -181,6 +308,27 @@ export class BrokerOperatorAttentionService {
         }`,
       );
     });
+  }
+
+  private rememberAlerted(requestId: string): void {
+    this.alertedPermissions.add(requestId);
+    while (this.alertedPermissions.size > ALERTED_PERMISSIONS_MAX) {
+      const oldest = this.alertedPermissions.values().next().value;
+      if (oldest === undefined) break;
+      this.alertedPermissions.delete(oldest);
+    }
+  }
+
+  private permissionState(requestId: string): PermissionAttentionState | undefined {
+    return this.readSafely(() => this.options.permissionAttention?.(requestId), undefined);
+  }
+
+  private readSafely<T>(read: () => T | undefined, fallback: T): T {
+    try {
+      return read() ?? fallback;
+    } catch {
+      return fallback;
+    }
   }
 
   queueNativeQuestion(input: NativeQuestionInput): void {
@@ -214,6 +362,14 @@ export class BrokerOperatorAttentionService {
   }
 
   async sendPermissionResolvedNotice(input: PermissionResolvedNoticeInput): Promise<void> {
+    // A held alert for a settled request never rings; the silent sync still clears every phone.
+    const deferred = this.deferredPermissions.get(input.requestId);
+    if (deferred) {
+      deferred.cancel();
+      this.deferredPermissions.delete(input.requestId);
+      this.logPermissionPush(input.requestId, "suppressed: resolved before escalation");
+    }
+    this.alertedPermissions.delete(input.requestId);
     const result = await this.options.broadcastApnsAlertToActiveMobileDevices({
       title: "",
       body: "",
@@ -323,7 +479,7 @@ export class BrokerOperatorAttentionService {
     this.warnForBroadcastResult(result);
   }
 
-  async sendPermissionRequestAlert(input: PermissionRequestInput): Promise<void> {
+  async sendPermissionRequestAlert(input: PermissionRequestInput, groupedRequestIds: readonly string[] = []): Promise<void> {
     const startedAt = this.now();
     const notification = agentNotificationForPermissionRequest({
       requestId: input.requestId,
@@ -358,11 +514,13 @@ export class BrokerOperatorAttentionService {
         ...(input.sessionId ? { sessionId: input.sessionId } : {}),
         ...(input.flightId ? { flightId: input.flightId } : {}),
         ...(input.invocationId ? { invocationId: input.invocationId } : {}),
+        ...(groupedRequestIds.length ? { groupedRequestIds: [...groupedRequestIds] } : {}),
       },
       notification,
     });
 
-    this.logPermissionPush(input.requestId, `${permissionPushOutcome(result)} in ${this.now() - startedAt}ms`);
+    const grouped = groupedRequestIds.length ? ` (with ${groupedRequestIds.join(", ")})` : "";
+    this.logPermissionPush(input.requestId, `${permissionPushOutcome(result)} in ${this.now() - startedAt}ms${grouped}`);
     this.warnForBroadcastResult(result);
   }
 
@@ -604,6 +762,36 @@ export class BrokerOperatorAttentionService {
   private now(): number {
     return (this.options.now ?? Date.now)();
   }
+}
+
+/** Urgent requests ring the phone at once: the caller said so, or the dialog itself reads high risk. */
+export function isUrgentPermission(input: PermissionRequestInput): boolean {
+  if (input.urgent) return true;
+  const view = input.view;
+  return Boolean(view && "risk" in view && view.risk === "high");
+}
+
+function defaultSchedule(run: () => void, delayMs: number): () => void {
+  const timer = setTimeout(run, delayMs);
+  timer.unref?.();
+  return () => clearTimeout(timer);
+}
+
+/**
+ * Two requests ask for the same decision when the same agent, in the same
+ * session and project, shows the same dialog with the same choices. Anything
+ * else stays a separate alert.
+ */
+export function permissionDecisionKey(input: PermissionRequestInput): string {
+  return JSON.stringify([
+    input.requesterNodeId,
+    input.agentId,
+    input.sessionId ?? null,
+    input.projectRoot ?? null,
+    input.view ?? null,
+    input.view ? null : input.text,
+    Boolean(input.canAlwaysAllow),
+  ]);
 }
 
 /** What happened to one push, in words: delivered, skipped with its reason, or failed with Apple's reason. */
