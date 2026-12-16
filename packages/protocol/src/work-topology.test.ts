@@ -121,3 +121,35 @@ describe("work-topology", () => {
     expect(normalizeWorkTopologyPhase("queued")).toBe("queued");
   });
 });
+
+describe("work-topology threads", () => {
+  const member = (id: string, extra: Record<string, unknown> = {}) => ({
+    flightId: `flt-${id}`, workId: `work-${id}`, label: id, agentId: "coder.mini", harness: "claude",
+    state: "running", phase: "running" as const, terminal: false, startedAt: 1000, ...extra,
+  });
+
+  test("parallel errands in threads of one DM are threads, not a swarm", () => {
+    const topology = deriveWorkTopology({
+      members: [member("a", { threadParentConversationId: "dm-1" }), member("b", { threadParentConversationId: "dm-1" })],
+    });
+    expect(topology.kind).toBe("threads");
+    expect(topology.isSwarm).toBe(false);
+  });
+
+  test("members from different DMs or without a thread keep the swarm rule", () => {
+    expect(deriveWorkTopology({
+      members: [member("a", { threadParentConversationId: "dm-1" }), member("b")],
+    }).kind).toBe("swarm");
+    expect(deriveWorkTopology({
+      members: [member("a", { threadParentConversationId: "dm-1" }), member("b", { threadParentConversationId: "dm-2" })],
+    }).kind).toBe("swarm");
+  });
+
+  test("a board or sweep still makes thread members a swarm", () => {
+    const topology = deriveWorkTopology({
+      boardChannel: "board-1",
+      members: [member("a", { threadParentConversationId: "dm-1" }), member("b", { threadParentConversationId: "dm-1" })],
+    });
+    expect(topology.kind).toBe("swarm");
+  });
+});
