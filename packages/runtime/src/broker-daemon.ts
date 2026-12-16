@@ -247,6 +247,7 @@ import {
   sleepLocalAgentSession,
   codexEndpointResumeThreadId,
   readLocalAgentThreading,
+  setLocalAgentThreading,
 } from "./local-agents.js";
 import {
   DEFAULT_RELAY_AGENT_SESSION_IDLE_TTL_MS,
@@ -5363,6 +5364,13 @@ const routeRequest = createBrokerHttpRouter({
   setConversationTitle: durableRecords.setConversationTitle,
     updateConversationPins: durableRecords.updateConversationPins,
     setConversationThreading: durableRecords.setConversationThreading,
+    agentThreadingSettings: {
+      agentExists: (agentId) => Boolean(runtime.snapshot().agents[agentId]),
+      ensureOperatorDirectConversation: (agentId) => ensureBrokerDeliveryConversation({ requesterId: operatorActorId, targetAgentId: agentId }),
+      readAgentThreading: readLocalAgentThreading,
+      setAgentThreading: setLocalAgentThreading,
+      setConversationThreading: durableRecords.setConversationThreading,
+    },
     correctChatMessage: durableRecords.correctMessage,
     respondToChatQuestion: durableRecords.respondToChatQuestion,
   acknowledgeDeliveriesForReadCursor,

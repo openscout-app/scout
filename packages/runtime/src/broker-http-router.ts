@@ -1,3 +1,4 @@
+import { readAgentThreadingSettings, setAgentThreadingSettings, UnknownAgentThreadingTargetError, type AgentThreadingSettingsDeps } from "./broker-agent-threading-settings.js";
 import { brokerPrincipalAccess, PrincipalAccessError } from "./broker-principal-access.js";
 import { projectConnectionsSnapshot } from "./connections-projection.js";
 import { guestGrantStatus } from "./guest-access.js";
@@ -519,6 +520,7 @@ export type BrokerHttpRouterDeps = {
   respondToChatQuestion?: (channelId: string, questionId: string, actorId: string, isOperator: boolean, change: unknown) => Promise<import("@openscout/protocol").CollaborationRecord>;
   correctChatMessage?: (channelId: string, messageId: string, actorId: string, canModerate: boolean, change: unknown) => Promise<MessageRecord>;
   updateConversationPins?: (conversationId: string, actorId: string, change: unknown) => Promise<ConversationDefinition | null>;
+  agentThreadingSettings?: AgentThreadingSettingsDeps;
   setConversationThreading?: (conversationId: string, value: unknown, options?: { dryRun?: boolean }) => Promise<{ conversation: ConversationDefinition; previous: string | null; next: string | null; changed: boolean } | null>;
   updateChatPreferences?: (conversationId: string, actorId: string, change: unknown) => Promise<unknown>;
   /** Canonical field mutation; reads current conversation inside the writer. */
@@ -775,6 +777,7 @@ export function createBrokerHttpRouter(
     setConversationTitle,
     updateConversationPins,
     setConversationThreading,
+    agentThreadingSettings,
     correctChatMessage,
     respondToChatQuestion,
     acknowledgeDeliveriesForReadCursor,
@@ -2576,6 +2579,7 @@ export function createBrokerHttpRouter(
   const conversationQuestionMatch = method === "POST" ? url.pathname.match(/^\/v1\/conversations\/([^/]+)\/questions\/([^/]+)\/respond$/) : null;
   const conversationCorrectionsMatch = method === "POST" ? url.pathname.match(/^\/v1\/conversations\/([^/]+)\/corrections$/) : null;
   const conversationPinsMatch = method === "POST" ? url.pathname.match(/^\/v1\/conversations\/([^/]+)\/pins$/) : null;
+  const agentThreadingMatch = method === "GET" || method === "POST" ? url.pathname.match(/^\/v1\/agents\/([^/]+)\/threading$/) : null;
   const conversationThreadingMatch = method === "POST" ? url.pathname.match(/^\/v1\/conversations\/([^/]+)\/threading$/) : null;
   const conversationTitleMatch = method === "POST"
     ? url.pathname.match(/^\/v1\/conversations\/([^/]+)\/title$/)
@@ -3527,6 +3531,24 @@ export function createBrokerHttpRouter(
       const conversation = await updateConversationPins(decodeURIComponent(conversationPinsMatch[1]!), attributedActorId(body.actorId), body.change);
       json(response, conversation ? 200 : 404, conversation ? { ok: true, conversation } : { error: "unknown conversation" });
     } catch (error) { badRequest(response, error); }
+    return;
+  }
+
+  if (agentThreadingMatch) {
+    try {
+      if (!agentThreadingSettings) throw new Error("Agent threading is unavailable; update the runtime.");
+      const agentId = decodeURIComponent(agentThreadingMatch[1]!);
+      if (method === "GET") {
+        json(response, 200, await readAgentThreadingSettings(agentId, agentThreadingSettings));
+      } else {
+        const body = await readRequestBody<{ threading?: unknown; scope?: unknown; dryRun?: unknown }>(request);
+        if (!("threading" in body)) throw new Error("threading is required: \"fork\", \"off\" or null");
+        json(response, 200, { ok: true, ...await setAgentThreadingSettings(agentId, { threading: body.threading, scope: body.scope, dryRun: body.dryRun === true }, agentThreadingSettings) });
+      }
+    } catch (error) {
+      if (error instanceof UnknownAgentThreadingTargetError) json(response, 404, { error: error.message });
+      else badRequest(response, error);
+    }
     return;
   }
 
