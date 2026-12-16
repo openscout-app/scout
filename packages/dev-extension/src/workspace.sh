@@ -512,13 +512,14 @@ cmd_winddown() {
     echo "   Run winddown again once they answer: held worktrees are skipped until their sessions end."
   fi
 
-  # 3. Sweep the topic worktrees, then core's agent worktrees.
+  # 3. Sweep the workspace worktrees, then the agent worktrees with the
+  #    built-in scout worktree gc.
   echo "3. Sweep:"
   run_sweep | sed 's/^/   /'
   for r in $(printf '%s' "$REPOS"); do
     [ -d "$r/.scout-worktrees" ] || continue
-    echo "   agent worktrees: scout dev worktree gc --project $r$([ "$APPLY" = 1 ] || echo ' --dry-run')"
-    if [ "$APPLY" = 1 ]; then "$SCOUT_DEV_SELF" worktree gc --project "$r" < /dev/null; else "$SCOUT_DEV_SELF" worktree gc --project "$r" --dry-run < /dev/null; fi 2>&1 | sed 's/^/     /'
+    echo "   agent worktrees: scout worktree gc --project $r$([ "$APPLY" = 1 ] || echo ' --dry-run')"
+    if [ "$APPLY" = 1 ]; then scout worktree gc --project "$r" < /dev/null; else scout worktree gc --project "$r" --dry-run < /dev/null; fi 2>&1 | sed 's/^/     /'
   done
 
   # 4. Record what was parked, pushed, saved, refused or held.

@@ -1,20 +1,23 @@
 # scout dev
 
 The agent development loop in a workspace, as a Scout CLI extension:
-`scout dev worktree`, `scout dev winddown` and `scout dev workspace`. Scout core
-has no `worktree` verb; `scout dev worktree` replaces it with the same flags and
-output for `list`, `gc`, `status` and `retire`.
+`scout dev worktree`, `scout dev winddown` and `scout dev workspace`. It adds
+to the built-in `scout worktree` and does not replace it.
 
-It covers two kinds of worktree:
+A workspace is a folder that holds one checkout of each repository, set up by
+`scout-dev.conf` at its root. `scout dev` manages branch worktrees for it:
 
-- **Agent worktrees**: the folders under `<project>/.scout-worktrees/` that
-  Scout makes for sessions asked to run in a new worktree. `list` and `gc`
-  inspect and clean them with Git. `status` and `retire` read and run the
-  Scout runtime's idle-retirement sweep.
-- **Workspace worktrees**: branch worktrees for a workspace, a folder that
-  holds one checkout of each repository. `new`, `ls`, `path` and `rm` manage
-  them, `park` saves unfinished work, and `sweep` and `winddown` clear old
-  ones. These compose existing Scout verbs: `scout radar` and `scout ask`.
+- `scout dev worktree new`, `ls`, `path` and `rm` make, list and remove them;
+  `park` saves unfinished work; `sweep` clears old ones.
+- `scout dev winddown` asks the sessions still running in them to park, then
+  sweeps.
+- `scout dev workspace` clones the repositories and links the native
+  checkouts the config lists.
+
+These compose existing Scout verbs: `scout radar`, `scout ask` and
+`scout worktree gc`. Agent worktrees, the folders under
+`<project>/.scout-worktrees/` that Scout makes for sessions, stay with the
+built-in `scout worktree list|gc|status|retire`.
 
 ## Install
 
@@ -24,29 +27,6 @@ From a Scout checkout (needs Bun, Git and bash):
 bun run --cwd packages/dev-extension build
 scout extensions install dev "$PWD/packages/dev-extension/dist/dev"   # use update for an existing install
 ```
-
-## Agent worktrees
-
-```bash
-scout dev worktree list [--project <path>] [--base <ref>] [--json]
-scout dev worktree gc [--project <path>] [--base <ref>] [--dry-run] [--json]
-scout dev worktree status [--json]                 # also: scout dev worktree with no command
-scout dev worktree retire [--dry-run] [--project <path>]... [--json]
-```
-
-`list` and `gc` default to the current folder and check against `origin/main`,
-then `main`, then `HEAD`, unless you pass `--base`. They consider only Git
-worktrees directly under `.scout-worktrees/`. `gc` keeps a worktree that is
-locked, has tracked or untracked changes, has paths marked
-`assume-unchanged` or `skip-worktree`, has commits not in the base, or holds a
-live Scout session on this machine. It removes the rest with
-`git worktree remove` and deletes merged `scout/*` branches with
-`git branch -d`. It never forces either. If the runtime cannot be reached,
-it warns, and only the current folder counts as in use.
-
-`status` and `retire` call the runtime's `/v1/worktrees/retirement` API at
-`OPENSCOUT_BROKER_URL`. The runtime runs the sweep every hour on its own;
-turn it off with `scout config set worktree-retire off`.
 
 ## Workspace settings
 
@@ -145,7 +125,7 @@ scout dev winddown [--older-than <days>] [--ask] [--apply] [--no-fetch] [--offli
 2. Prints a `scout ask` to each owner to park. The asks are sent only with
    `--ask`.
 3. Runs the sweep. While an owner's session is still running in its
-   worktree, the sweep skips that worktree. Then it runs `gc` for
+   worktree, the sweep skips that worktree. Then it runs `scout worktree gc` for
    repositories that have agent worktrees (`.scout-worktrees/`).
 4. With `--apply`, appends a dated table of everything parked, pushed, saved,
    refused or held to the `notes` file.

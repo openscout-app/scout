@@ -239,17 +239,7 @@ process.exitCode = await runScoutExtension(extension, [], process.env);`);
     // mesh to an extension before one is installed would stop that bridge on restart.
     expect(findScoutCommandRegistration("mesh")?.provider).toBeUndefined();
     expect(listScoutPrimaryCommands().some((c) => c.name === "mesh")).toBe(true);
-    expect(renderScoutExtensionLines([])).not.toContain("mesh");
-  });
-
-  test("dev is left to its extension, and the old worktree verbs point to it", () => {
-    expect(findScoutCommandRegistration("dev")?.provider).toBe("extension");
-    for (const name of ["worktree", "worktrees"]) {
-      expect(findScoutCommandRegistration(name)).toMatchObject({ provider: "extension", hidden: true });
-      expect(missingScoutExtensionMessage(findScoutCommandRegistration(name)!)).toContain("scout dev worktree");
-    }
-    expect(listScoutPrimaryCommands().some((c) => ["dev", "worktree", "worktrees"].includes(c.name))).toBe(false);
-    expect(renderScoutExtensionLines([])).toBe("  dev          Agent development loop: worktrees, wind-down and workspace setup (not installed)");
+    expect(renderScoutExtensionLines([])).toBe("");
   });
 
   test("scout extensions only lists: any other word is an error, not a listing", async () => {

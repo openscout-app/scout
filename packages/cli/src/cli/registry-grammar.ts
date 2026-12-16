@@ -283,6 +283,13 @@ export const SCOUT_COMMAND_GRAMMAR: Record<string, ScoutCommandGrammar> = {
     }),
     "threading": node("--dm --dry-run"),
   }),
+  "worktree": node("", {
+    "list": node("--project= --base="),
+    "gc": node("--project= --base= --dry-run"),
+    "status": node(),
+    "retire": node("--dry-run --project="),
+  }),
+  "worktrees": node("--dry-run --json --project=", { "status": node(), "retire": node() }),
   "label": node("--interval= --limit= --once --since=", { "watch": node(), "feed": node(), "brief": node() }),
   "card": node("--all --as= --clear-model --clear-permission-profile --clear-reasoning-effort --context-root= --display-name= --effort= --harness= --model= --name= --no-input --one-time --path= --permission-profile= --provider= --reasoning-effort= --restart", { "create": node(), "update": node(), "cleanup": node(), "retire": node() }),
   "watch": node("--as= --channel= --context-root= --conversation= --limit= --once --since="),

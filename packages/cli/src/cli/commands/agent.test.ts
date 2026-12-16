@@ -7,6 +7,7 @@ import { findScoutCommandRegistration } from "../registry.ts";
 import { loadScoutCommandHandler } from "./index.ts";
 import { runAgentCommand } from "./agent.ts";
 import { runComputerCommand } from "./computer.ts";
+import { runWorktreeCommand } from "./worktree.ts";
 
 const MAIN_ENTRY = fileURLToPath(new URL("../../main.ts", import.meta.url));
 
@@ -19,7 +20,7 @@ function captureContext(outputMode: "plain" | "json" = "plain") {
   return { ctx, output: () => chunks.join("\n") };
 }
 
-describe("Tier-2 noun consolidation (agent, computer)", () => {
+describe("Tier-2 noun consolidation (agent, worktree, computer)", () => {
   test("scout agent delegates start/stop/list/restart/card and guards restart --all", async () => {
     const seen: Array<[string, string[]]> = [];
     const deps = {
@@ -94,6 +95,22 @@ describe("Tier-2 noun consolidation (agent, computer)", () => {
     ]);
   });
 
+  test("scout worktree delegates status, retire, and bare invocation to runtime worktrees handler", async () => {
+    const seen: string[][] = [];
+    const { ctx } = captureContext();
+    const deps = {
+      worktrees: async (_c: unknown, args: string[]) => { seen.push(args); },
+    };
+    await runWorktreeCommand(ctx, ["status", "--json"], deps);
+    await runWorktreeCommand(ctx, ["retire", "--dry-run"], deps);
+    await runWorktreeCommand(ctx, [], deps);
+    expect(seen).toEqual([
+      ["status", "--json"],
+      ["retire", "--dry-run"],
+      [],
+    ]);
+  });
+
   test("superseded top-level verbs remain callable hidden aliases dispatched to their own handlers", async () => {
     const aliases = [
       { name: "up", helpMatch: /scout up/i },
@@ -101,6 +118,7 @@ describe("Tier-2 noun consolidation (agent, computer)", () => {
       { name: "ps", helpMatch: /scout ps/i },
       { name: "restart", helpMatch: /scout restart/i },
       { name: "card", helpMatch: /scout card/i },
+      { name: "worktrees", helpMatch: /scout worktrees/i },
       { name: "browser", helpMatch: /scout browser/i },
       { name: "wm", helpMatch: /scout wm/i },
     ];

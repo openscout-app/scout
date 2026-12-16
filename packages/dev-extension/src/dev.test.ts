@@ -1,5 +1,5 @@
 // End-to-end checks on throwaway repositories. Network and the Scout runtime
-// are not needed: sweeps run with --offline and the runtime URL points nowhere.
+// are not needed: sweeps run with --offline.
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -23,7 +23,7 @@ async function sh(cwd: string, ...args: string[]) {
 }
 
 function dev(cwd: string, ...args: string[]) {
-  return run(cwd, [process.execPath, entry, ...args], { OPENSCOUT_BROKER_URL: "http://127.0.0.1:9" });
+  return run(cwd, [process.execPath, entry, ...args]);
 }
 
 beforeAll(async () => {
@@ -75,18 +75,12 @@ test("sweep is a dry run by default", async () => {
   expect(existsSync(path)).toBe(false);
 });
 
-test("list and gc see .scout-worktrees and warn when the runtime is away", async () => {
-  const app = join(root, "ws", "app");
-  await sh(app, "git", "worktree", "add", "-q", "-b", "scout/done", join(app, ".scout-worktrees", "done"), "main");
-  const list = await dev(app, "worktree", "list", "--json");
-  expect(list.err).toContain("could not check active sessions");
-  expect(JSON.parse(list.out).worktrees[0]).toMatchObject({ name: "done", eligible: true });
-  const dry = await dev(app, "worktree", "gc", "--dry-run");
-  expect(dry.out).toContain("would remove: ");
-  expect(existsSync(join(app, ".scout-worktrees", "done"))).toBe(true);
-  expect((await dev(app, "worktree", "gc")).out).toContain("removed: ");
-  expect(existsSync(join(app, ".scout-worktrees", "done"))).toBe(false);
-  expect((await dev(app, "worktree", "list", "--dry-run")).code).toBe(2);
+test("agent worktree commands point to the built-in scout worktree", async () => {
+  for (const command of ["list", "gc", "status", "retire"]) {
+    const result = await dev(root, "worktree", command);
+    expect(result.code).toBe(2);
+    expect(result.err).toContain(`scout worktree ${command}`);
+  }
 });
 
 test("workspace is a dry run, then clones, links and writes AGENTS.md once", async () => {

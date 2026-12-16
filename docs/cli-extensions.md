@@ -37,22 +37,6 @@ belong in the artifact.
 Built-ins still win. Installing `mesh` does **not** flip `scout mesh`, and does
 not pre-install anything in the native app. That cutover is a later step.
 
-A verb can also be reserved for an extension with no built-in behind it.
-`scout dev` works this way: the CLI only registers the name, and the `dev`
-extension in `packages/dev-extension` supplies every subcommand
-(`scout dev worktree`, `scout dev winddown`, `scout dev workspace`). Until it is
-installed, `scout dev` exits 69 with `command_unavailable` and the install
-hint. Build and install it from a checkout:
-
-```bash
-bun run --cwd packages/dev-extension build
-scout extensions install dev "$PWD/packages/dev-extension/dist/dev"
-```
-
-The removed `scout worktree` and `scout worktrees` verbs are reserved the same
-way and point to `scout dev worktree`. The runtime's hourly worktree
-retirement and its HTTP API stay in core.
-
 ## Runtime-owned mesh bridge
 
 The runtime's existing scout-base supervisor selects an installed `mesh`
