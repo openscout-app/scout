@@ -1393,7 +1393,8 @@ const deliveryRouter = new BrokerDeliveryRouter({
     if (wake.ok) {
       return wake.forkedSession ? { ok: true, forkedSession: wake.forkedSession } : { ok: true };
     }
-    if (wake.reason !== "session_unknown") {
+    // Peers cannot make keyed forks yet; a thread's fork stays on this node.
+    if (wake.reason !== "session_unknown" || input.forkKey) {
       return wake;
     }
     // T4: this machine's harness store misses — ask trusted reachable peers to

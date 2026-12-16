@@ -499,8 +499,9 @@ export class BrokerDeliveryRouter {
       });
       if (!wake.ok) {
         // No transcript on this host carries the id, so the channel
-        // registration is the only thing known about the session.
-        if (channelOnly && wake.reason === "session_unknown") return native;
+        // registration is the only thing known about the session. A keyed
+        // fork never falls back to it: that would write into the parent.
+        if (channelOnly && wake.reason === "session_unknown" && !exactSession.forkKey) return native;
         return {
           kind: "unknown",
           label: exactSession.label,
@@ -531,6 +532,16 @@ export class BrokerDeliveryRouter {
           label: exactSession.label,
           detail: `session ${exactSession.nativeSessionId} fork ${fork.sessionId} did not produce a routable session`,
           sessionWakeReason: "session_fork_unroutable",
+        };
+      }
+      if (exactSession.forkKey) {
+        // An agent thread must run in its own fork; the parent session is
+        // never a substitute.
+        return {
+          kind: "unknown",
+          label: exactSession.label,
+          detail: `session ${exactSession.nativeSessionId} could not be forked for thread ${exactSession.forkKey} on this node`,
+          sessionWakeReason: "session_fork_unavailable",
         };
       }
       const afterWake = this.resolveTarget(input);

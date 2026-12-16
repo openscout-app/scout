@@ -517,6 +517,37 @@ describe("broker delivery routing", () => {
     }
   });
 
+  test("a thread fork key never falls back to the parent session", async () => {
+    const runtime = createInMemoryControlRuntime({}, { localNodeId: "node-1" });
+    const sourceId = "4fad8bb9-b4d3-4432-be75-8cfd636e78c0";
+    const parentSessionId = `flat-claude-${sourceId}`;
+    await runtime.upsertActor({
+      id: parentSessionId, kind: "session", displayName: "parent", handle: parentSessionId,
+      labels: ["cardless-session", "session"], metadata: { cardless: true, flatDispatch: true },
+    });
+    await runtime.upsertEndpoint({
+      id: `endpoint.${parentSessionId}.node-1.tmux`, agentId: parentSessionId, nodeId: "node-1", harness: "claude",
+      transport: "tmux", state: "idle", cwd: "/Users/you/dev/openscout", projectRoot: "/Users/you/dev/openscout",
+      sessionId: parentSessionId,
+      metadata: { cardless: true, flatDispatch: true, externalSessionId: sourceId, nativeSessionId: sourceId },
+    });
+    for (const wake of [
+      { ok: true as const },
+      { ok: false as const, reason: "session_unknown" as const, detail: "no transcript" },
+    ]) {
+      const router = new BrokerDeliveryRouter({
+        runtimeSnapshot: () => runtime.snapshot(),
+        nodeId: "node-1",
+        isInactiveLocalAgent: () => false,
+        wakeExactHarnessSession: async () => wake,
+      });
+      const result = await router.resolveWithImplicitProjectAgent({
+        target: { kind: "session_id", sessionId: sourceId, harness: "claude", forkKey: "thread-a" },
+      }, { requesterId: "operator", reason: "thread" });
+      expect(result.kind).toBe("unknown");
+    }
+  });
+
   describe("a Claude session known only through a shared agent's channel", () => {
     const sourceId = "4fad8bb9-b4d3-4432-be75-8cfd636e78c0";
     const forkId = "9b1c2d3e-0000-4000-8000-000000000002";

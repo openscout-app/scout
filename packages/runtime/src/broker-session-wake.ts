@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, join } from "node:path";
@@ -101,6 +101,28 @@ async function lockFileHolders(path: string): Promise<string[]> {
   }
 }
 
+/**
+ * The native session id of an agent thread's fork: a UUID derived from the
+ * parent session and the thread key. Two messages that open the same thread
+ * at once compute the same fork, so they register one session, not two.
+ */
+export function threadForkSessionId(sourceSessionId: string, forkKey: string): string {
+  const hex = createHash("sha256").update(`agent-thread-fork:${sourceSessionId}:${forkKey}`).digest("hex");
+  const variant = ((parseInt(hex[16]!, 16) & 0x3) | 0x8).toString(16);
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-5${hex.slice(13, 16)}-${variant}${hex.slice(17, 20)}-${hex.slice(20, 32)}`;
+}
+
+function keyedForkEndpoint(endpoints: AgentEndpoint[], sourceSessionId: string, forkKey: string): AgentEndpoint | undefined {
+  return endpoints
+    .filter((endpoint) =>
+      endpoint.harness === "claude"
+      && endpoint.metadata?.flatDispatch === true
+      && endpoint.metadata?.forkedFromSessionId === sourceSessionId
+      && endpoint.metadata?.forkKey === forkKey
+      && typeof endpoint.metadata?.nativeSessionId === "string")
+    .sort((left, right) => Number(right.metadata?.startedAt ?? 0) - Number(left.metadata?.startedAt ?? 0))[0];
+}
+
 /** Stable scout session marker for a native id so re-asks hit the same endpoint. */
 export function flatDispatchSessionId(harness: string, nativeSessionId: string): string {
   return `flat-${harness}-${nativeSessionId}`;
@@ -110,6 +132,17 @@ export async function wakeLocalHarnessSession(
   deps: LocalSessionWakeDeps,
   input: ExactSessionWakeInput,
 ): Promise<LocalSessionWakeResult> {
+  // A thread whose fork already exists continues it; the parent transcript
+  // is needed only to create the fork.
+  const threadKey = input.forkKey?.trim();
+  if (threadKey) {
+    const local = Object.values(deps.snapshotEndpoints()).filter((endpoint) => endpoint.nodeId === deps.nodeId);
+    const existing = keyedForkEndpoint(local, input.nativeSessionId, threadKey);
+    const cwd = existing?.cwd?.trim() || existing?.projectRoot?.trim();
+    if (existing && cwd) {
+      return forkLiveClaudeSession(deps, { sourceSessionId: input.nativeSessionId, cwd, endpoints: local, forkKey: threadKey });
+    }
+  }
   const locate = deps.locate ?? locateHarnessSession;
   const located = locate({
     nativeSessionId: input.nativeSessionId,
@@ -319,18 +352,24 @@ async function forkLiveClaudeSession(
   deps: LocalSessionWakeDeps,
   input: { sourceSessionId: string; cwd: string; endpoints: AgentEndpoint[]; forkKey?: string },
 ): Promise<LocalSessionWakeResult> {
-  // Without a key there is one fork per live source; with a key, one per key.
-  // Keyed (thread) forks are never reused for an unkeyed ask, nor the reverse.
-  const priorForks = input.endpoints
-    .filter((endpoint) =>
-      endpoint.harness === "claude"
-      && endpoint.metadata?.flatDispatch === true
-      && endpoint.metadata?.forkedFromSessionId === input.sourceSessionId
-      && (input.forkKey ? endpoint.metadata?.forkKey === input.forkKey : endpoint.metadata?.forkKey === undefined)
-      && typeof endpoint.metadata?.nativeSessionId === "string")
-    .sort((left, right) => Number(right.metadata?.startedAt ?? 0) - Number(left.metadata?.startedAt ?? 0));
-  const prior = priorForks[0];
-  const forkSessionId = prior ? String(prior.metadata!.nativeSessionId) : (deps.createForkSessionId ?? randomUUID)();
+  // Without a key there is one fork per live source; with a key, one per key,
+  // under an id derived from the key. Keyed (thread) forks are never reused
+  // for an unkeyed ask, nor the reverse.
+  const prior = input.forkKey
+    ? keyedForkEndpoint(input.endpoints, input.sourceSessionId, input.forkKey)
+    : input.endpoints
+      .filter((endpoint) =>
+        endpoint.harness === "claude"
+        && endpoint.metadata?.flatDispatch === true
+        && endpoint.metadata?.forkedFromSessionId === input.sourceSessionId
+        && endpoint.metadata?.forkKey === undefined
+        && typeof endpoint.metadata?.nativeSessionId === "string")
+      .sort((left, right) => Number(right.metadata?.startedAt ?? 0) - Number(left.metadata?.startedAt ?? 0))[0];
+  const forkSessionId = prior
+    ? String(prior.metadata!.nativeSessionId)
+    : input.forkKey
+      ? threadForkSessionId(input.sourceSessionId, input.forkKey)
+      : (deps.createForkSessionId ?? randomUUID)();
   const forkedSession = { sourceSessionId: input.sourceSessionId, sessionId: forkSessionId };
   if (prior && !isTerminalEndpointState(prior.state)) {
     return { ok: true, endpoint: prior, forkedSession, ...(deps.actorFor?.(prior.agentId) ? { actor: deps.actorFor(prior.agentId) } : {}) };

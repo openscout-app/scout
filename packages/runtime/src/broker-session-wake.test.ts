@@ -14,6 +14,7 @@ import {
   suggestHostForProjectPath,
   startSessionOnPeers,
   flatDispatchSessionId,
+  threadForkSessionId,
   isCodexThreadHeldByWriter,
   wakeLocalHarnessSession,
   wakeSessionOnPeers,
@@ -816,24 +817,49 @@ describe("wakeLocalHarnessSession keyed (thread) forks", () => {
   test("forks an idle source instead of resuming it, and records the key", async () => {
     const { deps, upsertedEndpoints } = createLocalDeps();
     deps.findLiveClaudeSession = async () => { throw new Error("a keyed fork must not depend on liveness"); };
-    deps.createForkSessionId = () => FORK_SESSION_ID;
+    const forkId = threadForkSessionId(NATIVE_SESSION_ID, "thread-a");
     const result = await wakeLocalHarnessSession(deps, { nativeSessionId: NATIVE_SESSION_ID, harness: "claude", forkKey: "thread-a" });
-    expect(result).toMatchObject({ ok: true, forkedSession: { sourceSessionId: NATIVE_SESSION_ID, sessionId: FORK_SESSION_ID } });
+    expect(result).toMatchObject({ ok: true, forkedSession: { sourceSessionId: NATIVE_SESSION_ID, sessionId: forkId } });
     expect(upsertedEndpoints).toHaveLength(1);
-    expect(upsertedEndpoints[0]?.metadata).toMatchObject({ forkedFromSessionId: NATIVE_SESSION_ID, forkKey: "thread-a", nativeSessionId: FORK_SESSION_ID });
+    expect(upsertedEndpoints[0]?.metadata).toMatchObject({ forkedFromSessionId: NATIVE_SESSION_ID, forkKey: "thread-a", nativeSessionId: forkId });
+  });
+
+  test("a thread's fork id depends only on the parent and the key", () => {
+    const id = threadForkSessionId(NATIVE_SESSION_ID, "thread-a");
+    expect(id).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+    expect(threadForkSessionId(NATIVE_SESSION_ID, "thread-a")).toBe(id);
+    expect(threadForkSessionId(NATIVE_SESSION_ID, "thread-b")).not.toBe(id);
+  });
+
+  test("two first messages in one thread register one fork", async () => {
+    const { deps, upsertedEndpoints } = createLocalDeps();
+    const [first, second] = await Promise.all([
+      wakeLocalHarnessSession(deps, { nativeSessionId: NATIVE_SESSION_ID, harness: "claude", forkKey: "thread-a" }),
+      wakeLocalHarnessSession(deps, { nativeSessionId: NATIVE_SESSION_ID, harness: "claude", forkKey: "thread-a" }),
+    ]);
+    expect(first.ok && second.ok).toBe(true);
+    expect(new Set(upsertedEndpoints.map((ep) => ep.id)).size).toBe(1);
   });
 
   test("the same key continues its fork; another key gets its own", async () => {
     const prior = threadFork("thread-a", FORK_SESSION_ID);
     const { deps, upsertedEndpoints } = createLocalDeps({ endpoints: { [prior.id]: prior } });
     deps.observeEndpointSession = async () => null;
-    deps.createForkSessionId = () => SECOND_FORK_ID;
     const same = await wakeLocalHarnessSession(deps, { nativeSessionId: NATIVE_SESSION_ID, harness: "claude", forkKey: "thread-a" });
     expect(same).toMatchObject({ ok: true, endpoint: { id: prior.id }, forkedSession: { sessionId: FORK_SESSION_ID } });
     expect(upsertedEndpoints).toHaveLength(0);
     const other = await wakeLocalHarnessSession(deps, { nativeSessionId: NATIVE_SESSION_ID, harness: "claude", forkKey: "thread-b" });
-    expect(other).toMatchObject({ ok: true, forkedSession: { sessionId: SECOND_FORK_ID } });
+    expect(other).toMatchObject({ ok: true, forkedSession: { sessionId: threadForkSessionId(NATIVE_SESSION_ID, "thread-b") } });
     expect(upsertedEndpoints[0]?.metadata?.forkKey).toBe("thread-b");
+  });
+
+  test("an existing thread continues even when the parent transcript is gone", async () => {
+    const prior = { ...threadFork("thread-a", FORK_SESSION_ID), cwd: "/work/project", state: "offline" as const };
+    const { deps, upsertedEndpoints } = createLocalDeps({ endpoints: { [prior.id]: prior } });
+    deps.locate = () => ({ ok: false, reason: "session_unknown", detail: "parent transcript removed" });
+    const result = await wakeLocalHarnessSession(deps, { nativeSessionId: NATIVE_SESSION_ID, harness: "claude", forkKey: "thread-a" });
+    expect(result).toMatchObject({ ok: true, forkedSession: { sessionId: FORK_SESSION_ID } });
+    expect(upsertedEndpoints[0]?.metadata).toMatchObject({ forkKey: "thread-a", nativeSessionId: FORK_SESSION_ID });
   });
 
   test("an unkeyed live fork never reuses a thread's fork", async () => {
