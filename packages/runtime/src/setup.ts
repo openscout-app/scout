@@ -798,7 +798,9 @@ function resolveTelegramConfigSeedValue(
     }
   }
 
-  const home = homedir();
+  // Bun's homedir() keeps the HOME the process started with, so read HOME
+  // first like the other home lookups here.
+  const home = currentHomeDirectory();
   if (!home) {
     return "";
   }
