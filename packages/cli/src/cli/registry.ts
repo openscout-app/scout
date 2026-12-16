@@ -12,6 +12,8 @@ export type ScoutCommandRegistration = {
   install?: string;
 };
 
+const DEV_EXTENSION_INSTALL = "Install the dev extension from a Scout checkout: bun run --cwd packages/dev-extension build && scout extensions install dev \"$PWD/packages/dev-extension/dist/dev\".";
+
 export const SCOUT_COMMANDS: ScoutCommandRegistration[] = [
   { name: "completion", summary: "Generate zsh, bash or fish tab completion" },
   { name: "help", summary: "Show help text" },
@@ -131,10 +133,13 @@ export const SCOUT_COMMANDS: ScoutCommandRegistration[] = [
   { name: "work", summary: "Run multi-agent swarms (panel, relay, bakeoff, pool, sweep) and lifecycles" },
   { name: "work-retry", summary: "Retry a failed run in a fresh session with an idempotent attempt" },
   { name: "agent", summary: "Start, stop, list, restart local agents and manage agent cards" },
-  { name: "worktree", summary: "Make, park, sweep and retire Git worktrees", provider: "extension",
-    install: "Install it from openscout-app/scout-worktree: scout extensions install worktree <artifact>." },
-  { name: "worktrees", summary: "Removed alias for worktree status|retire", hidden: true, provider: "extension",
-    install: "Use scout worktree status or scout worktree retire from the worktree extension instead." },
+  { name: "dev", summary: "Agent development loop: worktrees, wind-down and workspace setup", provider: "extension",
+    install: DEV_EXTENSION_INSTALL },
+  // The built-in worktree verbs moved to the dev extension as scout dev worktree.
+  { name: "worktree", summary: "Moved to scout dev worktree", hidden: true, provider: "extension",
+    install: `Use scout dev worktree instead. ${DEV_EXTENSION_INSTALL}` },
+  { name: "worktrees", summary: "Moved to scout dev worktree status|retire", hidden: true, provider: "extension",
+    install: `Use scout dev worktree status or scout dev worktree retire instead. ${DEV_EXTENSION_INSTALL}` },
   { name: "label", summary: "Watch, feed, or brief related work by label" },
   { name: "card", summary: "Alias for agent card", hidden: true, grammar: SCOUT_COMMAND_GRAMMAR.card },
   { name: "watch", summary: "Stream broker messages" },

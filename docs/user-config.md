@@ -132,13 +132,13 @@ runs `git worktree prune` only when that would prune nothing else.
 | `worktree-retire-idle-hours` | `24` | Hours of idleness before a worktree may go. The minimum is 1. |
 
 The runtime runs the sweep on its own. To read it or run it by hand, install
-the `worktree` CLI extension (see [CLI extensions](cli-extensions.md)); it
-calls the runtime's `/v1/worktrees/retirement` API:
+the `dev` CLI extension (see [CLI extensions](cli-extensions.md)); it calls
+the runtime's `/v1/worktrees/retirement` API:
 
 ```bash
-scout worktree status                    # the setting and the last sweep
-scout worktree retire --dry-run          # what a sweep would retire, and why the rest stay
-scout worktree retire --project ~/dev/app
+scout dev worktree status                # the setting and the last sweep
+scout dev worktree retire --dry-run      # what a sweep would retire, and why the rest stay
+scout dev worktree retire --project ~/dev/app
 scout config set worktree-retire off
 ```
 
@@ -147,13 +147,13 @@ clones and shared blocks make `du` read high.
 
 ### Inspect or clean up one project
 
-The `worktree` extension also gives a local Git inspection or immediate
+`scout dev worktree list` and `gc` give a local Git inspection or immediate
 cleanup. It does not use the runtime's idle threshold.
 
 ```bash
-scout worktree list --project ./app
-scout worktree gc --project ./app --dry-run
-scout worktree gc --project ./app
+scout dev worktree list --project ./app
+scout dev worktree gc --project ./app --dry-run
+scout dev worktree gc --project ./app
 ```
 
 The project defaults to the current directory. Both commands accept `--json`

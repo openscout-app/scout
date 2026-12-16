@@ -242,12 +242,14 @@ process.exitCode = await runScoutExtension(extension, [], process.env);`);
     expect(renderScoutExtensionLines([])).not.toContain("mesh");
   });
 
-  test("worktree is left to its extension, and the old worktrees alias stays reserved", () => {
-    expect(findScoutCommandRegistration("worktree")?.provider).toBe("extension");
-    expect(findScoutCommandRegistration("worktrees")).toMatchObject({ provider: "extension", hidden: true });
-    expect(listScoutPrimaryCommands().some((c) => c.name === "worktree" || c.name === "worktrees")).toBe(false);
-    expect(renderScoutExtensionLines([])).toBe("  worktree     Make, park, sweep and retire Git worktrees (not installed)");
-    expect(missingScoutExtensionMessage(findScoutCommandRegistration("worktrees")!)).toContain("scout worktree status");
+  test("dev is left to its extension, and the old worktree verbs point to it", () => {
+    expect(findScoutCommandRegistration("dev")?.provider).toBe("extension");
+    for (const name of ["worktree", "worktrees"]) {
+      expect(findScoutCommandRegistration(name)).toMatchObject({ provider: "extension", hidden: true });
+      expect(missingScoutExtensionMessage(findScoutCommandRegistration(name)!)).toContain("scout dev worktree");
+    }
+    expect(listScoutPrimaryCommands().some((c) => ["dev", "worktree", "worktrees"].includes(c.name))).toBe(false);
+    expect(renderScoutExtensionLines([])).toBe("  dev          Agent development loop: worktrees, wind-down and workspace setup (not installed)");
   });
 
   test("scout extensions only lists: any other word is an error, not a listing", async () => {

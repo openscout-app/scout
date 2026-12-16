@@ -63,6 +63,7 @@ export const GROUPS: TestGroup[] = [
   { name: "session-trace", summary: "@openscout/session-trace", steps: pkgTest("packages/session-trace"), package: "packages/session-trace" },
   { name: "release-scripts", summary: "Release, bump, workflow, bundle and boundary script tests (Node)", steps: [["node", "--test", ...RELEASE_SCRIPT_TESTS]], always: true, entries: () => RELEASE_SCRIPT_TESTS },
   { name: "mesh-extension", summary: "@openscout/mesh-extension", steps: pkgTest("packages/mesh-extension"), package: "packages/mesh-extension" },
+  { name: "dev-extension", summary: "@openscout/dev-extension: scout dev (worktrees, wind-down, workspace)", steps: pkgTest("packages/dev-extension"), package: "packages/dev-extension" },
   { name: "board-app", summary: "@openscout/board-app: the Board MCP App (Node)", steps: pkgTest("packages/board-app"), package: "packages/board-app" },
   { name: "vercel-board-worker", summary: "@openscout/vercel-board-worker: the Vercel Board worker (Node)", steps: pkgTest("packages/vercel-board-worker"), package: "packages/vercel-board-worker" },
   {
