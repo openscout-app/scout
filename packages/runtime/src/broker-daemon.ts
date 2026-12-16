@@ -1,6 +1,6 @@
 // Must stay the first import: materializes OPENSCOUT_INSTANCE before any module reads paths/ports.
-import { agentThreadForkEndpoints, agentThreadReceipt } from "./broker-agent-threads.js";
 import { openScoutCheckoutInstanceDefault, openScoutInstanceBootstrap } from "./instance-checkout-bootstrap.js";
+import { agentThreadForkEndpoints, agentThreadReceipt } from "./broker-agent-threads.js";
 import { brokerPrincipalAccess } from "./broker-principal-access.js";
 import { createLoopbackAuthority } from "./loopback-proof.js";
 import { eventsKeyFile, publishLoopbackKey } from "./loopback-key-file.js";

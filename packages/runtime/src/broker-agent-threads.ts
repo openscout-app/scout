@@ -152,8 +152,12 @@ function rewrite(
     agentThreadAgentId: thread.agentId,
     ...(thread.parentConversationId ? { threadParentConversationId: thread.parentConversationId } : {}),
   };
+  // A fork launches like its parent, so run-style execution fields (the only
+  // ones a threaded message can carry) have nothing left to choose; kept,
+  // they would ask an exact session to prove a runtime it has not reported.
+  const { execution: _runStyle, ...rest } = payload;
   return {
-    ...payload,
+    ...rest,
     target: { kind: "session_id", sessionId: thread.parentSessionId, harness: "claude", forkKey: thread.threadId },
     targetAgentId: undefined,
     channel: thread.threadId,

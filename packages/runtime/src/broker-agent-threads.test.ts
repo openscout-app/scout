@@ -148,7 +148,10 @@ test("a send into the requester's DM opens a thread like a send with no channel"
 test("placement and other run-style execution fields still thread; a harness choice does not", async () => {
   const f = fixture({ agentThreading: "fork" });
   const background = message({ execution: { placement: "background", executionMode: "interactive" } } as Partial<ScoutDeliverRequest>);
-  expect((await planAgentThreadDelivery(background, "operator", f.deps)).kind).toBe("opening");
+  const opened = await planAgentThreadDelivery(background, "operator", f.deps);
+  expect(opened.kind).toBe("opening");
+  // The fork launches like its parent; the run-style fields are not sent on.
+  if (opened.kind === "opening") expect(opened.payload.execution).toBeUndefined();
   const harness = message({ execution: { placement: "background", harness: "codex" } } as Partial<ScoutDeliverRequest>);
   expect((await planAgentThreadDelivery(harness, "operator", f.deps)).kind).toBe("unchanged");
 });
