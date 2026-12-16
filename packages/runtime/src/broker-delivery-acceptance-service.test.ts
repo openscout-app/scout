@@ -2241,6 +2241,45 @@ describe("agent threads", () => {
     expect(result).toMatchObject({ receipt: { conversationId: "chn-thread1", parentConversationId: dm.id } });
   });
 
+  test("a message in an archived thread reopens it", async () => {
+    const dm = testConversation({ metadata: { threading: "fork" } });
+    const thread: ConversationDefinition = {
+      ...dm,
+      id: "chn-thread1",
+      kind: "thread",
+      parentConversationId: dm.id,
+      metadata: {
+        archivedAt: 5_000,
+        agentThread: { agentId: "agent-1", parentSessionId: "parent-native", harness: "claude", forkKey: "chn-thread1", parentConversationId: dm.id, openedAt: 1_000 },
+      },
+    };
+    const conversations: Record<string, ConversationDefinition> = { [dm.id]: dm, [thread.id]: thread };
+    const harness = createHarness({
+      conversationForRequest: (request) => conversations[request.channel ?? ""] ?? dm,
+      resolveDeliveryTarget: async () => ({ kind: "resolved", agent: testAgent() }),
+      agentThreads: {
+        operatorActorId: "operator",
+        mayOpenThreads: (requesterId: string) => requesterId === "operator",
+        nodeId: "node-1",
+        conversations: () => conversations,
+        endpoints: () => ({}),
+        agent: () => ({ metadata: {} }),
+        readAgentThreading: async () => undefined,
+        findDirectConversation: () => dm,
+        ensureDirectConversation: async () => dm,
+        upsertConversation: async (conversation) => { conversations[conversation.id] = conversation; },
+        mintConversationId: () => "chn-unused",
+        now: () => 10_000,
+      },
+    });
+    const result = await harness.service.accept({
+      id: "deliver-reopen", requesterId: "operator", targetAgentId: "agent-1", intent: "consult", body: "One more thing", channel: thread.id,
+    } as ScoutDeliverRequest);
+    expect(result).toMatchObject({ kind: "delivery" });
+    expect(conversations[thread.id]?.metadata?.archivedAt).toBeUndefined();
+    expect(conversations[thread.id]?.metadata?.agentThread).toMatchObject({ forkKey: "chn-thread1" });
+  });
+
   test("a new thread whose fork fails goes to the main session and says so in the DM", async () => {
     const dm = testConversation({ metadata: { threading: "fork" } });
     const conversations: Record<string, ConversationDefinition> = { [dm.id]: dm };

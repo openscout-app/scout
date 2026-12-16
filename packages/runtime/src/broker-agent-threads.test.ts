@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import type { AgentEndpoint, ConversationDefinition, FlightRecord, InvocationRequest, ScoutDeliverRequest } from "@openscout/protocol";
-import { agentParentSessionId, agentThreadReceipt, commitAgentThread, planAgentThreadDelivery, threadTitleFromBody, type AgentThreadDeliveryDeps } from "./broker-agent-threads.js";
+import { agentParentSessionId, agentThreadForkEndpoints, agentThreadReceipt, commitAgentThread, planAgentThreadDelivery, threadTitleFromBody, type AgentThreadDeliveryDeps } from "./broker-agent-threads.js";
 
 const PARENT = "4fad8bb9-b4d3-4432-be75-8cfd636e78c0";
 
@@ -224,4 +224,20 @@ test("receipts cover failures and waits, and skip running and non-thread flights
   expect(agentThreadReceipt({ ...base, previous: flight("waking"), flight: flight("running") })).toBeNull();
   expect(agentThreadReceipt({ ...base, previous: undefined, flight: flight("completed"), thread: { ...pinnedThread, metadata: {} } })).toBeNull();
   expect(agentThreadReceipt({ ...base, previous: undefined, flight: flight("completed"), invocation: { ...invocation, conversationId: "dm-coder" } })).toBeNull();
+});
+
+test("archiving stops only the thread's own live forks on this node", async () => {
+  const f = fixture({ agentThreading: "fork" });
+  const { thread } = await open(f);
+  const fork = (id: string, overrides: Partial<AgentEndpoint> = {}) => claudeEndpoint({
+    id, metadata: { forkKey: thread.id, forkedFromSessionId: PARENT, nativeSessionId: `fork-${id}` }, ...overrides,
+  } as Partial<AgentEndpoint>);
+  const endpoints = [
+    fork("live"),
+    fork("stopped", { state: "stopped" } as Partial<AgentEndpoint>),
+    fork("remote", { nodeId: "node-2" } as Partial<AgentEndpoint>),
+    claudeEndpoint({ id: "other", metadata: { forkKey: "chn-other", forkedFromSessionId: PARENT } }),
+    claudeEndpoint({ id: "parent" }),
+  ];
+  expect(agentThreadForkEndpoints(endpoints, thread, "node-1").map((endpoint) => endpoint.id)).toEqual(["live"]);
 });

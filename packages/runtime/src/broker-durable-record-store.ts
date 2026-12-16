@@ -1,5 +1,5 @@
 import { manualReviewDeliveryGuard } from "./manual-review-dispatch.js";
-import { AGENT_THREADING_METADATA_KEY, agentOwnerId, completionReply, flightCompletion, flightSessionTrace, parseAgentThreading, type AgentThreading } from "@openscout/protocol";
+import { AGENT_THREADING_METADATA_KEY, agentOwnerId, completionReply, flightCompletion, flightSessionTrace, parseAgentThreading, threadArchivedAt, THREAD_ARCHIVED_AT_METADATA_KEY, type AgentThreading } from "@openscout/protocol";
 import { taskTerminal, finishedTaskError, followupAudience, taskCompletionMessage, isRequesterSession, type FollowupSession } from "./broker-tasks.js";
 import { assertExplicitReplyAdmission, prepareCompletionAdmission } from "./broker-explicit-completion.js";
 import { blockedFlight, holdFinalReplyWhilePermissionOpen, openPermissionRequestId, resumedFlight } from "./broker-blocked-reply.js";
@@ -633,6 +633,44 @@ export class BrokerDurableRecordStore {
       if (next === null) delete metadata[AGENT_THREADING_METADATA_KEY];
       else metadata[AGENT_THREADING_METADATA_KEY] = next;
       return { conversation: { ...current, metadata }, previous, next, changed: previous !== next };
+    };
+    if (options.dryRun) {
+      const current = this.options.runtime.peek().conversations[conversationId];
+      return current ? plan(current) : null;
+    }
+    return this.options.durableStore.runWrite(async () => {
+      const current = this.options.runtime.peek().conversations[conversationId];
+      if (!current) return null;
+      const result = plan(current);
+      if (!result.changed) return { ...result, conversation: current };
+      await this.options.durableStore.commitEntries({ kind: "conversation.upsert", conversation: result.conversation }, async () => {
+        await this.options.runtime.upsertConversation(result.conversation);
+      });
+      return result;
+    });
+  };
+
+  /**
+   * Archive a thread, or reopen it (`archived: false`). Archiving only marks
+   * the thread; the daemon stops an agent thread's fork session after it. A
+   * dry run reports the change without writing it.
+   */
+  readonly setThreadArchived = async (
+    conversationId: string,
+    archived: boolean,
+    options: { dryRun?: boolean; localNodeId?: string; now?: number } = {},
+  ): Promise<{ conversation: ConversationDefinition; previousArchivedAt: number | null; archivedAt: number | null; changed: boolean } | null> => {
+    const plan = (current: ConversationDefinition) => {
+      if (current.kind !== "thread") throw new Error(`only a thread can be archived; ${conversationId} is a ${current.kind}`);
+      if (options.localNodeId && current.authorityNodeId !== options.localNodeId) {
+        throw new Error(`${conversationId} is owned by node ${current.authorityNodeId}; archive it there`);
+      }
+      const previousArchivedAt = threadArchivedAt(current) ?? null;
+      const archivedAt = archived ? previousArchivedAt ?? options.now ?? Date.now() : null;
+      const metadata = { ...current.metadata };
+      if (archivedAt === null) delete metadata[THREAD_ARCHIVED_AT_METADATA_KEY];
+      else metadata[THREAD_ARCHIVED_AT_METADATA_KEY] = archivedAt;
+      return { conversation: { ...current, metadata }, previousArchivedAt, archivedAt, changed: previousArchivedAt !== archivedAt };
     };
     if (options.dryRun) {
       const current = this.options.runtime.peek().conversations[conversationId];

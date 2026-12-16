@@ -524,6 +524,14 @@ export type BrokerHttpRouterDeps = {
   updateConversationPins?: (conversationId: string, actorId: string, change: unknown) => Promise<ConversationDefinition | null>;
   agentThreadingSettings?: AgentThreadingSettingsDeps;
   setConversationThreading?: (conversationId: string, value: unknown, options?: { dryRun?: boolean; localNodeId?: string }) => Promise<{ conversation: ConversationDefinition; previous: string | null; next: string | null; changed: boolean } | null>;
+  /** Archive or reopen a thread; archiving an agent thread stops its fork session. */
+  setThreadArchived?: (conversationId: string, archived: boolean, options?: { dryRun?: boolean; localNodeId?: string }) => Promise<{
+    conversation: ConversationDefinition;
+    previousArchivedAt: number | null;
+    archivedAt: number | null;
+    changed: boolean;
+    stoppedSessions: string[];
+  } | null>;
   updateChatPreferences?: (conversationId: string, actorId: string, change: unknown) => Promise<unknown>;
   /** Canonical field mutation; reads current conversation inside the writer. */
   setConversationTitle: (conversationId: string, named: string) => Promise<ConversationDefinition | null>;
@@ -779,6 +787,7 @@ export function createBrokerHttpRouter(
     setConversationTitle,
     updateConversationPins,
     setConversationThreading,
+    setThreadArchived,
     agentThreadingSettings,
     correctChatMessage,
     respondToChatQuestion,
@@ -2583,6 +2592,7 @@ export function createBrokerHttpRouter(
   const conversationPinsMatch = method === "POST" ? url.pathname.match(/^\/v1\/conversations\/([^/]+)\/pins$/) : null;
   const agentThreadingMatch = method === "GET" || method === "POST" ? url.pathname.match(/^\/v1\/agents\/([^/]+)\/threading$/) : null;
   const conversationThreadingMatch = method === "POST" ? url.pathname.match(/^\/v1\/conversations\/([^/]+)\/threading$/) : null;
+  const conversationArchiveMatch = method === "POST" ? url.pathname.match(/^\/v1\/conversations\/([^/]+)\/archive$/) : null;
   const conversationTitleMatch = method === "POST"
     ? url.pathname.match(/^\/v1\/conversations\/([^/]+)\/title$/)
     : null;
@@ -3604,6 +3614,17 @@ export function createBrokerHttpRouter(
       if (error instanceof UnknownAgentThreadingTargetError) json(response, 404, { error: error.message });
       else badRequest(response, error);
     }
+    return;
+  }
+
+  if (conversationArchiveMatch) {
+    try {
+      if (!setThreadArchived) throw new Error("Thread archiving is unavailable; update the runtime.");
+      const body = await readRequestBody<{ archived?: unknown; dryRun?: unknown }>(request);
+      if (body.archived !== undefined && typeof body.archived !== "boolean") throw new Error("archived must be true or false");
+      const result = await setThreadArchived(decodeURIComponent(conversationArchiveMatch[1]!), body.archived !== false, { dryRun: body.dryRun === true, localNodeId: nodeId });
+      json(response, result ? 200 : 404, result ? { ok: true, dryRun: body.dryRun === true, ...result } : { error: "unknown conversation" });
+    } catch (error) { badRequest(response, error); }
     return;
   }
 

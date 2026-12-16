@@ -326,3 +326,21 @@ export function agentThreadReceipt(input: {
     },
   };
 }
+
+/**
+ * The live fork sessions of an agent thread on this node: what archiving the
+ * thread stops. A later message in the thread resumes the same fork.
+ */
+export function agentThreadForkEndpoints(
+  endpoints: Iterable<AgentEndpoint>,
+  thread: ConversationDefinition,
+  nodeId: string,
+): AgentEndpoint[] {
+  const pin = thread.kind === "thread" ? readAgentThreadPin(thread.metadata) : undefined;
+  if (!pin) return [];
+  return [...endpoints].filter((endpoint) =>
+    endpoint.nodeId === nodeId
+    && endpoint.metadata?.forkKey === pin.forkKey
+    && endpoint.metadata?.forkedFromSessionId === pin.parentSessionId
+    && endpoint.state !== "offline" && endpoint.state !== "failed" && endpoint.state !== "stopped");
+}

@@ -44,6 +44,8 @@ import {
   type ScoutOwnedRuntimeCatalog,
   type ScoutReturnAddress,
   TASK_READY_NOTIFY_KEY,
+  threadArchivedAt,
+  THREAD_ARCHIVED_AT_METADATA_KEY,
 } from "@openscout/protocol";
 
 import {
@@ -532,6 +534,8 @@ export class BrokerDeliveryAcceptanceService {
     let pendingAgentThread: PendingAgentThread | undefined;
     let unthreadedPayload: ScoutDeliverRequest | undefined;
     let agentThreadSkipped: string | undefined;
+    // A message in an archived thread reopens it, once routing has accepted it.
+    let archivedThreadToReopen: ConversationDefinition | undefined;
     const skipThreading = (payload as ScoutDeliverRequest & { [skipAgentThreadPlanning]?: string })[skipAgentThreadPlanning];
     if (skipThreading) {
       agentThreadSkipped = skipThreading;
@@ -544,6 +548,7 @@ export class BrokerDeliveryAcceptanceService {
         agentThreadSkipped = plan.reason;
       }
       if (plan.kind === "opening") pendingAgentThread = plan.pending;
+      if (plan.kind === "continued" && threadArchivedAt(plan.thread) !== undefined) archivedThreadToReopen = plan.thread;
     }
     const initialSnapshot = this.options.runtimeSnapshot();
     let completionEndpointId: string | undefined;
@@ -1423,6 +1428,11 @@ export class BrokerDeliveryAcceptanceService {
 
     if (pendingAgentThread && this.options.agentThreads) {
       payload = (await commitAgentThread(pendingAgentThread, payload, requesterId, this.options.agentThreads)).payload;
+    }
+    if (archivedThreadToReopen && this.options.agentThreads) {
+      const metadata = { ...archivedThreadToReopen.metadata };
+      delete metadata[THREAD_ARCHIVED_AT_METADATA_KEY];
+      await this.options.agentThreads.upsertConversation({ ...archivedThreadToReopen, metadata });
     }
     await this.options.ensureBrokerActorForDelivery(requesterId);
     const conversation = await this.options.ensureBrokerDeliveryConversation({

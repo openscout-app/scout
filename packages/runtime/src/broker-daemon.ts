@@ -1,5 +1,5 @@
 // Must stay the first import: materializes OPENSCOUT_INSTANCE before any module reads paths/ports.
-import { agentThreadReceipt } from "./broker-agent-threads.js";
+import { agentThreadForkEndpoints, agentThreadReceipt } from "./broker-agent-threads.js";
 import { openScoutCheckoutInstanceDefault, openScoutInstanceBootstrap } from "./instance-checkout-bootstrap.js";
 import { brokerPrincipalAccess } from "./broker-principal-access.js";
 import { createLoopbackAuthority } from "./loopback-proof.js";
@@ -5371,6 +5371,27 @@ const routeRequest = createBrokerHttpRouter({
   setConversationTitle: durableRecords.setConversationTitle,
     updateConversationPins: durableRecords.updateConversationPins,
     setConversationThreading: durableRecords.setConversationThreading,
+    setThreadArchived: async (conversationId, archived, options) => {
+      const result = await durableRecords.setThreadArchived(conversationId, archived, options);
+      if (!result) return null;
+      // Archiving stops the thread's fork; a later message resumes it.
+      const forks = archived
+        ? agentThreadForkEndpoints(Object.values(runtime.snapshot().endpoints), result.conversation, nodeId)
+        : [];
+      const stoppedSessions: string[] = [];
+      if (!options?.dryRun) {
+        for (const endpoint of forks) {
+          try {
+            await shutdownLocalSessionEndpoint(endpoint);
+            await persistEndpoint({ ...endpoint, state: "stopped", metadata: { ...endpoint.metadata, threadArchivedAt: result.archivedAt } });
+            stoppedSessions.push(endpoint.id);
+          } catch (error) {
+            console.warn(`[openscout-runtime] could not stop thread fork ${endpoint.id}:`, error);
+          }
+        }
+      }
+      return { ...result, stoppedSessions: options?.dryRun ? forks.map((endpoint) => endpoint.id) : stoppedSessions };
+    },
     agentThreadingSettings: {
       resolveAgentId: (label) => {
         const agents = runtime.snapshot().agents;
