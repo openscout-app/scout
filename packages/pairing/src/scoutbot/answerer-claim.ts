@@ -160,15 +160,19 @@ export function startAssistantAnswerer(input: {
         stop.signal.removeEventListener("abort", end);
         if (!stop.signal.aborted) {
           // Another holder is normal, not a failure. A run that lasted clears the count.
-          if (busy || (answering !== undefined && now() - answering >= maxRetryMs)) failures = 0;
+          if (busy || (answering !== undefined && now() - answering >= maxRetryMs)) { failures = 0; stopped = undefined; }
           // Until answering starts nothing is written, and messages are missed
           // while waiting, so an unreachable runtime keeps the short wait.
           const reached = answering !== undefined;
-          // The same stop again will not clear on its own, so the wait keeps
-          // growing past the cap to parkMs; each retry can start work.
+          // The same stop again will not clear on its own, so its wait doubles
+          // from the last one, past the cap to parkMs; each retry can start
+          // work. Doubling from its own wait, not the shared count, means a run
+          // of unrelated stops cannot jump straight to a long park.
           const same = reached && !busy && stopped?.failure === failure;
           const delay = busy ? retryMs : !reached ? Math.min(maxRetryMs, retryMs * 2)
-            : Math.min(same ? parkMs : maxRetryMs, retryMs * 2 ** Math.min(failures++, 16));
+            : same ? Math.min(parkMs, Math.max(retryMs, stopped!.delay * 2))
+            : Math.min(maxRetryMs, retryMs * 2 ** Math.min(failures, 16));
+          if (reached && !busy) failures++;
           const repeated = reached ? same && stopped?.delay === delay : unreachable === failure;
           unreachable = busy || reached ? undefined : failure;
           stopped = reached && !busy ? { failure, delay } : undefined;
