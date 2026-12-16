@@ -5338,6 +5338,7 @@ const routeRequest = createBrokerHttpRouter({
   updateChatPreferences: readCursorStore.updatePreferences,
   setConversationTitle: durableRecords.setConversationTitle,
     updateConversationPins: durableRecords.updateConversationPins,
+    setConversationThreading: durableRecords.setConversationThreading,
     correctChatMessage: durableRecords.correctMessage,
     respondToChatQuestion: durableRecords.respondToChatQuestion,
   acknowledgeDeliveriesForReadCursor,

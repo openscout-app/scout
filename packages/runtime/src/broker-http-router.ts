@@ -519,6 +519,7 @@ export type BrokerHttpRouterDeps = {
   respondToChatQuestion?: (channelId: string, questionId: string, actorId: string, isOperator: boolean, change: unknown) => Promise<import("@openscout/protocol").CollaborationRecord>;
   correctChatMessage?: (channelId: string, messageId: string, actorId: string, canModerate: boolean, change: unknown) => Promise<MessageRecord>;
   updateConversationPins?: (conversationId: string, actorId: string, change: unknown) => Promise<ConversationDefinition | null>;
+  setConversationThreading?: (conversationId: string, value: unknown, options?: { dryRun?: boolean }) => Promise<{ conversation: ConversationDefinition; previous: string | null; next: string | null; changed: boolean } | null>;
   updateChatPreferences?: (conversationId: string, actorId: string, change: unknown) => Promise<unknown>;
   /** Canonical field mutation; reads current conversation inside the writer. */
   setConversationTitle: (conversationId: string, named: string) => Promise<ConversationDefinition | null>;
@@ -773,6 +774,7 @@ export function createBrokerHttpRouter(
     updateChatPreferences,
     setConversationTitle,
     updateConversationPins,
+    setConversationThreading,
     correctChatMessage,
     respondToChatQuestion,
     acknowledgeDeliveriesForReadCursor,
@@ -2574,6 +2576,7 @@ export function createBrokerHttpRouter(
   const conversationQuestionMatch = method === "POST" ? url.pathname.match(/^\/v1\/conversations\/([^/]+)\/questions\/([^/]+)\/respond$/) : null;
   const conversationCorrectionsMatch = method === "POST" ? url.pathname.match(/^\/v1\/conversations\/([^/]+)\/corrections$/) : null;
   const conversationPinsMatch = method === "POST" ? url.pathname.match(/^\/v1\/conversations\/([^/]+)\/pins$/) : null;
+  const conversationThreadingMatch = method === "POST" ? url.pathname.match(/^\/v1\/conversations\/([^/]+)\/threading$/) : null;
   const conversationTitleMatch = method === "POST"
     ? url.pathname.match(/^\/v1\/conversations\/([^/]+)\/title$/)
     : null;
@@ -3523,6 +3526,17 @@ export function createBrokerHttpRouter(
       if (typeof body.actorId !== "string" || !body.actorId.trim()) throw new Error("actorId is required");
       const conversation = await updateConversationPins(decodeURIComponent(conversationPinsMatch[1]!), attributedActorId(body.actorId), body.change);
       json(response, conversation ? 200 : 404, conversation ? { ok: true, conversation } : { error: "unknown conversation" });
+    } catch (error) { badRequest(response, error); }
+    return;
+  }
+
+  if (conversationThreadingMatch) {
+    try {
+      if (!setConversationThreading) throw new Error("Conversation threading is unavailable; update the runtime.");
+      const body = await readRequestBody<{ threading?: unknown; dryRun?: unknown }>(request);
+      if (!("threading" in body)) throw new Error("threading is required: \"fork\", \"off\" or null");
+      const result = await setConversationThreading(decodeURIComponent(conversationThreadingMatch[1]!), body.threading, { dryRun: body.dryRun === true });
+      json(response, result ? 200 : 404, result ? { ok: true, dryRun: body.dryRun === true, ...result } : { error: "unknown conversation" });
     } catch (error) { badRequest(response, error); }
     return;
   }

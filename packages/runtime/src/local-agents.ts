@@ -4,7 +4,7 @@ import { isDirectLocalAgentTransport } from "./local-agent-transports.js";
 import { macHostLaunchAdmission, warmWorkerContinuation } from "./host-launch-admission.js";
 import { FailedRunError, failureCauseForError } from "./failed-run-error.js";
 import { receiveTransportLiveness } from "./local-endpoint-liveness.js";
-import { hasExplicitCompletion } from "@openscout/protocol";
+import { hasExplicitCompletion, parseAgentThreading, type AgentThreading } from "@openscout/protocol";
 import { turnCredentialForInvocation } from "./turn-credential-issuer-slot.js";
 import { isExternalSessionEndpoint } from "./external-session-transport.js";
 import { isA2AHttpEndpoint } from "./a2a-http-endpoint.js";
@@ -1023,7 +1023,11 @@ let archivedLocalAgentIdsCache: { key: string; ids: string[] } | null = null;
 
 function invalidateArchivedLocalAgentIdsCache(): void {
   archivedLocalAgentIdsCache = null;
+  agentThreadingCache = null;
 }
+
+/** Same file-identity memo as the archived list, for the per-agent threading setting. */
+let agentThreadingCache: { key: string; byAgent: Map<string, AgentThreading> } | null = null;
 
 /** Every registry write in this module flows through here so the archived-id memo stays honest. */
 async function writeRelayAgentOverrides(overrides: Record<string, RelayAgentOverride>): Promise<void> {
@@ -2614,6 +2618,57 @@ export async function setLocalAgentArchived(
     : { ...existing, archivedAt: undefined };
   await writeRelayAgentOverrides(overrides);
   return true;
+}
+
+/**
+ * Set or clear an agent's `threading` setting on its persisted override.
+ * Returns null for an agent with no override. A dry run writes nothing.
+ */
+export async function setLocalAgentThreading(
+  agentId: string,
+  value: unknown,
+  options: { dryRun?: boolean } = {},
+): Promise<{ agentId: string; previous: AgentThreading | null; next: AgentThreading | null; changed: boolean } | null> {
+  const next = value === null ? null : parseAgentThreading(value);
+  if (next === undefined) throw new Error("threading must be \"fork\", \"off\" or null");
+  const overrides = await readRelayAgentOverrides();
+  const existing = overrides[agentId];
+  if (!existing) return null;
+  const previous = parseAgentThreading(existing.threading) ?? null;
+  const result = { agentId, previous, next, changed: previous !== next };
+  if (options.dryRun || !result.changed) return result;
+  const updated: RelayAgentOverride = { ...existing };
+  if (next === null) delete updated.threading;
+  else updated.threading = next;
+  overrides[agentId] = updated;
+  await writeRelayAgentOverrides(overrides);
+  return result;
+}
+
+/** An agent's `threading` setting from its persisted override, or undefined. */
+export async function readLocalAgentThreading(agentId: string): Promise<AgentThreading | undefined> {
+  try {
+    const path = resolveOpenScoutSupportPaths().relayAgentsRegistryPath;
+    const stats = await stat(path);
+    const key = `${path}:${stats.ino}:${stats.mtimeMs}:${stats.size}`;
+    let cached = agentThreadingCache;
+    if (cached?.key !== key) {
+      const parsed = JSON.parse(await readFile(path, "utf8")) as {
+        agents?: Record<string, { threading?: unknown }>;
+      };
+      const byAgent = new Map<string, AgentThreading>();
+      for (const [id, override] of Object.entries(parsed.agents ?? {})) {
+        const value = parseAgentThreading(override?.threading);
+        if (value) byAgent.set(id, value);
+      }
+      cached = { key, byAgent };
+      agentThreadingCache = cached;
+    }
+    return cached.byAgent.get(agentId);
+  } catch {
+    agentThreadingCache = null;
+    return undefined;
+  }
 }
 
 /** Ids of agents currently archived — the directory uses this to hide them. */
