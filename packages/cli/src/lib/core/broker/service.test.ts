@@ -977,6 +977,31 @@ describe("scoutAskHandler", () => {
     });
   });
 
+  test("Radar UUIDs in FYIs reach delivery as exact sessions without a launch request", async () => {
+    useIsolatedOpenScoutHome();
+    const deliveries: unknown[] = [];
+    globalThis.fetch = (async (input, init) => {
+      const request = new Request(input, init);
+      if (new URL(request.url).pathname === "/v1/node") return jsonResponse({ id: "node-1", capabilities: ["ask-reply/1"] });
+      expect(new URL(request.url).pathname).toBe("/v1/deliver");
+      deliveries.push(await request.json());
+      return jsonResponse({ kind: "delivery", accepted: true, conversation: { id: "dm.test" }, message: { id: "msg-fyi" } });
+    }) as typeof fetch;
+    for (const id of ["019251b8-10cf-7abc-a123-000000000001", "12345678-1234-4abc-8123-000000000002"]) {
+      const receipt = await scoutAskHandler({
+        senderId: "operator", senderContext: { agentId: "operator" }, requestId: "notice-" + id,
+        to: id, body: "Maintenance complete.", task: { version: 1, fyi: true },
+      });
+      expect(receipt.ok).toBe(true);
+      expect(deliveries.at(-1)).toMatchObject({
+        target: { kind: "session_id", sessionId: id }, targetSessionId: id, targetLabel: `session:${id}`,
+        task: { fyi: true }, messageMetadata: { targetSessionId: id },
+      });
+      expect(deliveries.at(-1)).not.toHaveProperty("execution");
+    }
+    expect(deliveries).toHaveLength(2);
+  });
+
   test("a copied task ref gets one route prefix and a running-turn refusal stays actionable", async () => {
     useIsolatedOpenScoutHome();
     const detail = "Follow-up not sent. Send a separate ask with --to session:claude:test.";

@@ -15,6 +15,7 @@ import {
   type ScoutAskResult,
   type ScoutFlightRecord,
 } from "./service.ts";
+import { nativeSessionUuid } from "./ask-types.ts";
 import type {
   ScoutAskCommand,
   ScoutAskError,
@@ -345,7 +346,8 @@ function renderedAskTarget(target: ScoutRouteTarget): string {
 }
 
 function askTargetFor(to: string): ScoutRouteTarget | null {
-  const parsed = parseScoutComposerRouteTarget(to);
+  const sessionId = nativeSessionUuid(to);
+  const parsed = parseScoutComposerRouteTarget(sessionId ? `session:${sessionId}` : to);
   if (!parsed) {
     return { kind: "agent_label", label: to };
   }

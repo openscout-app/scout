@@ -26,7 +26,7 @@ import {
 
 import { ScoutCliError } from "./errors.ts";
 import { unknownScoutFlagMessage } from "./registry.ts";
-import { MAX_INLINE_ASK_TIMEOUT_SECONDS } from "../lib/core/broker/ask-types.ts";
+import { MAX_INLINE_ASK_TIMEOUT_SECONDS, nativeSessionUuid } from "../lib/core/broker/ask-types.ts";
 import { isRemoteA2AUrl, parseRemoteA2AUrl } from "../lib/core/a2a/outbound.ts";
 
 import { parseContextRootCommandOptions, parseContextRootPrefix, type ContextRootOptions } from "./context-root-option.ts";
@@ -1040,8 +1040,10 @@ export function parseAskCommandOptions(
     if (current === "--to" || current.startsWith("--to=")) {
       const value = parseAskFlagValue(parsed.args, index, "--to");
       if (!value.value.trim() || value.value.startsWith("--")) missingFlagValue("--to");
-      targetLabel ??= value.value;
-      targets.push(value.value);
+      const sessionId = nativeSessionUuid(value.value);
+      const target = sessionId ? `session:${sessionId}` : value.value;
+      targetLabel ??= target;
+      targets.push(target);
       index = value.nextIndex;
       continue;
     }
