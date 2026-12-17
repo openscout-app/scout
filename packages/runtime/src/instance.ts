@@ -1346,6 +1346,12 @@ export function applyOpenScoutInstanceEnvironment(
   if (configPorts.broker) values.set("OPENSCOUT_BROKER_PORT", String(configPorts.broker));
   if (configPorts.web) values.set("OPENSCOUT_WEB_PORT", String(configPorts.web));
   if (configPorts.pairing) values.set("OPENSCOUT_PAIRING_PORT", String(configPorts.pairing));
+  // A socket-only client reaches the runtime through the one socket its parent
+  // handed it, such as a proxy that adds the parent's claim. Repointing it at
+  // the broker would bypass that parent. The isolation check still refuses a
+  // socket inside prod's directories.
+  const handedSocket = env.OPENSCOUT_BROKER_SOCKET_PATH?.trim();
+  if (env.OPENSCOUT_BROKER_SOCKET_ONLY === "1" && handedSocket) values.set("OPENSCOUT_BROKER_SOCKET_PATH", handedSocket);
   for (const [key, value] of values) {
     if (env[key] === value) continue;
     env[key] = value;

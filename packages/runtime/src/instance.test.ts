@@ -245,6 +245,35 @@ describe("applyOpenScoutInstanceEnvironment", () => {
     expect(findOpenScoutInstanceIsolationViolations({ ...base, env })).toEqual([]);
   });
 
+  test("a socket-only client keeps the socket its parent handed it; prod's socket is still refused", () => {
+    const devSocket = `${resolveOpenScoutSocketDirectory({ platform: base.platform, name: "dev", env: {} })}/broker.sock`;
+    const proxied: Record<string, string | undefined> = {
+      OPENSCOUT_INSTANCE: "dev",
+      OPENSCOUT_BROKER_SOCKET_ONLY: "1",
+      OPENSCOUT_BROKER_SOCKET_PATH: "/private/tmp/scoutbot-mcp-x/runtime.sock",
+    };
+    applyOpenScoutInstanceEnvironment(proxied, base);
+    expect(proxied.OPENSCOUT_BROKER_SOCKET_PATH).toBe("/private/tmp/scoutbot-mcp-x/runtime.sock");
+    expect(findOpenScoutInstanceIsolationViolations({ ...base, env: proxied })).toEqual([]);
+
+    // Without socket-only, an inherited socket is still overwritten.
+    const inherited: Record<string, string | undefined> = {
+      OPENSCOUT_INSTANCE: "dev",
+      OPENSCOUT_BROKER_SOCKET_PATH: "/private/tmp/scoutbot-mcp-x/runtime.sock",
+    };
+    applyOpenScoutInstanceEnvironment(inherited, base);
+    expect(inherited.OPENSCOUT_BROKER_SOCKET_PATH).toBe(devSocket);
+
+    const prodSocket = `${resolveOpenScoutSocketDirectory({ platform: base.platform, name: "prod", env: {} })}/broker.sock`;
+    const toProd: Record<string, string | undefined> = {
+      OPENSCOUT_INSTANCE: "dev",
+      OPENSCOUT_BROKER_SOCKET_ONLY: "1",
+      OPENSCOUT_BROKER_SOCKET_PATH: prodSocket,
+    };
+    applyOpenScoutInstanceEnvironment(toProd, base);
+    expect(findOpenScoutInstanceIsolationViolations({ ...base, env: toProd }).join("\n")).toContain("OPENSCOUT_BROKER_SOCKET_PATH");
+  });
+
   test("a broker URL that targets the instance's own broker is kept (a broker → web child)", () => {
     const env: Record<string, string | undefined> = {
       OPENSCOUT_INSTANCE: "dev",
