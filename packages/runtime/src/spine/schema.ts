@@ -238,6 +238,11 @@ CREATE TABLE IF NOT EXISTS delivery (
 );
 CREATE INDEX IF NOT EXISTS idx_delivery_updated ON delivery(updated_at DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_delivery_target_status ON delivery(target_id, status, updated_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_flight_recover_terminalReport ON flight(state, updated_at DESC, id DESC) WHERE json_extract(data_json, '$.metadata.terminalReport.status') = 'pending';
+CREATE INDEX IF NOT EXISTS idx_flight_recover_resultReply ON flight(state, updated_at DESC, id DESC) WHERE json_extract(data_json, '$.metadata.resultReply.status') = 'pending';
+CREATE INDEX IF NOT EXISTS idx_flight_recover_promotion ON flight(state, updated_at DESC, id DESC) WHERE (json_extract(data_json, '$.metadata.workPromotion.status') = 'pending' OR json_extract(data_json, '$.metadata.workPromotionPending') = 1);
+CREATE INDEX IF NOT EXISTS idx_delivery_agent ON delivery(status, updated_at DESC, id DESC) WHERE json_extract(data_json, '$.targetKind') = 'agent';
+CREATE INDEX IF NOT EXISTS idx_delivery_peer ON delivery(status, updated_at DESC, id DESC) WHERE transport = 'peer_broker';
 CREATE INDEX IF NOT EXISTS idx_delivery_status_updated ON delivery(status, updated_at DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_delivery_status_lease ON delivery(status, lease_expires_at, id);
 CREATE INDEX IF NOT EXISTS idx_delivery_invocation ON delivery(invocation_id, id) WHERE invocation_id IS NOT NULL;

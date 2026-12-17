@@ -276,6 +276,8 @@ export interface ScoutMcpAppFlightSummary {
   prompt?: string | null;
   /** True when the target agent runs on this node. */
   hostIsLocal?: boolean | null;
+  /** Node id of the host executing this flight, when known. */
+  targetNodeId?: string | null;
   /** Full node name of the host that runs the target agent. */
   hostName?: string | null;
   /** Human-readable reason the flight is waiting or queued (e.g. target busy, approval). */
@@ -373,7 +375,7 @@ export interface ScoutBeforeAfterPair {
 
 export interface ScoutMcpAppsDependencies {
   getFlight: (flightId: string) => Promise<ScoutMcpAppFlightSummary | null>;
-  readFlightTail: (input: { sessionId?: string | null; flightId: string; limit: number }) => Promise<ScoutMcpAppTailEvent[]>;
+  readFlightTail: (input: { sessionId?: string | null; flightId: string; nodeId?: string; limit: number }) => Promise<ScoutMcpAppTailEvent[]>;
   openWork?: (workId: string, origin: string) => Promise<boolean>;
   readWorkSnapshot?: (input: {
     workId?: string | null;
@@ -1135,6 +1137,7 @@ export function registerScoutMcpApps(
       const nativeEvents = await deps.readFlightTail({
         flightId: trimmed,
         sessionId: flight?.sessionId ?? null,
+        ...(flight?.hostIsLocal === false && flight.targetNodeId ? { nodeId: flight.targetNodeId } : {}),
         limit: limit ?? 20,
       });
       const combinedText = [flight?.summary, flight?.output].filter(Boolean).join("\n");
@@ -1236,6 +1239,7 @@ export function registerScoutMcpApps(
         ? await deps.readFlightTail({
             flightId: targetFlightId,
             sessionId: flight?.sessionId ?? null,
+            ...(flight?.hostIsLocal === false && flight.targetNodeId ? { nodeId: flight.targetNodeId } : {}),
             limit: limit ?? 24,
           })
         : [];

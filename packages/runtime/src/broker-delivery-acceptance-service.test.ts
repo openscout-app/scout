@@ -1325,6 +1325,7 @@ describe("BrokerDeliveryAcceptanceService", () => {
     expect(result.kind).toBe("delivery");
     expect(harness.cardlessProjectSessionCalls).toEqual([{
       projectPath: "/tmp/openscout",
+      profile: "opus",
       execution: {
         harness: "claude",
         model: "claude-opus-5-5",

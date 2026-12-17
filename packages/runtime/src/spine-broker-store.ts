@@ -644,8 +644,14 @@ export class SpineBrokerStore {
 
   async visitDeliveries(
     visitor: (delivery: DeliveryIntent) => boolean | void | Promise<void>,
-    options?: { activeOnly?: boolean },
+    options?: { activeOnly?: boolean; messageId?: string; agentsOnly?: boolean },
   ): Promise<void> {
+    if (options?.messageId) {
+      for (const row of this.listCollectionPages("delivery", { messageId: options.messageId })) {
+        if (await visitor(spineRecordToDelivery(row)) === false) return;
+      }
+      return;
+    }
     if (options?.activeOnly === false) {
       for (const row of this.listCollectionPages("delivery", {})) {
         const result = await visitor(spineRecordToDelivery(row));
@@ -654,7 +660,10 @@ export class SpineBrokerStore {
       return;
     }
     for (const status of PENDING_DELIVERY_STATUSES) {
-      for (const row of this.listCollectionPages("delivery", { status })) {
+      const candidates = options?.agentsOnly
+        ? this.options.kernel.reader.recoveryRows("agent", status)
+        : this.listCollectionPages("delivery", { status });
+      for (const row of candidates) {
         const result = await visitor(spineRecordToDelivery(row));
         if (result === false) return;
       }
@@ -675,8 +684,8 @@ export class SpineBrokerStore {
   }
 
   listPendingPeerForwardDeliveries(options?: { limit?: number }): DeliveryIntent[] {
-    const rows = ["accepted", "deferred", "pending"].flatMap(status =>
-      this.listCollectionPages("delivery", { status }).reverse().map(spineRecordToDelivery)
+    const rows = ["accepted", "deferred"].flatMap(status =>
+      this.options.kernel.reader.recoveryRows("peer", status).reverse().map(spineRecordToDelivery)
         .filter(d => d.transport === "peer_broker"));
     return this.recoveryPage("forward", rows, options?.limit ?? 500, 5000);
   }
@@ -684,7 +693,7 @@ export class SpineBrokerStore {
   listPendingPeerMirrorDeliveries(options?: { limit?: number }): DeliveryIntent[] {
     const rows: DeliveryIntent[] = [];
     for (const status of ["peer_acked", "sent"]) {
-      for (const row of this.listCollectionPages("delivery", { status }).reverse()) {
+      for (const row of this.options.kernel.reader.recoveryRows("peer", status).reverse()) {
         const delivery = spineRecordToDelivery(row);
         if (delivery.transport !== "peer_broker" || !delivery.invocationId) continue;
         const submission = delivery.metadata?.peerSubmission;
@@ -717,7 +726,7 @@ export class SpineBrokerStore {
   listPendingWorkPromotionFlights(limit = 256): FlightRecord[] {
     const out: FlightRecord[] = [];
     for (const state of ["completed", "failed", "cancelled"] as const) {
-      for (const row of this.listCollectionPages("flight", { state })) {
+      for (const row of this.options.kernel.reader.recoveryRows("promotion", state)) {
         const flight = spineRecordToFlight(row);
         const promotion = isRecordObject(flight.metadata?.workPromotion)
           ? flight.metadata.workPromotion
@@ -733,7 +742,7 @@ export class SpineBrokerStore {
   pendingTerminalReports(): IterableIterator<FlightRecord> {
     const out: FlightRecord[] = [];
     for (const state of ["completed", "failed", "cancelled"] as const) {
-      for (const row of this.listCollectionPages("flight", { state })) {
+      for (const row of this.options.kernel.reader.recoveryRows("terminalReport", state)) {
         const flight = spineRecordToFlight(row);
         const intent = pendingTerminalReport(flight);
         if (intent && matchesPendingTerminalReport(flight, intent)) {
@@ -746,7 +755,7 @@ export class SpineBrokerStore {
 
   pendingInvocationResultFlights(): IterableIterator<FlightRecord> {
     const out: FlightRecord[] = [];
-    for (const row of this.listCollectionPages("flight", { state: "completed" })) {
+    for (const row of this.options.kernel.reader.recoveryRows("resultReply", "completed")) {
       const flight = spineRecordToFlight(row);
       const intent = pendingInvocationResultReply(flight);
       if (intent && matchesPendingInvocationResultReply(flight, intent)) {

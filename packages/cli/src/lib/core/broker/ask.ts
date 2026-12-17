@@ -406,11 +406,15 @@ export function buildScoutAskRoute(input: {
   host?: string;
 }): ScoutRouteTarget | null {
   if (input.runtimeProfile) {
+    const host = input.host?.trim();
     const target = {
       kind: "runtime_profile" as const,
       profile: input.runtimeProfile,
-      projectPath: resolve(input.currentDirectory, input.projectPath?.trim() || "."),
+      projectPath: host
+        ? (input.projectPath?.trim() || input.currentDirectory)
+        : resolve(input.currentDirectory, input.projectPath?.trim() || "."),
       ...(input.reasoningEffort ? { reasoningEffort: input.reasoningEffort } : {}),
+      ...(host ? { host } : {}),
     };
     return target;
   }
@@ -487,7 +491,18 @@ const submitAsk: ScoutAskHandler = async (command) => {
     }
   }
   const host = command.host?.trim() || undefined;
-  if (host && !command.projectPath?.trim() && !command.task?.continue) {
+  const rawTo = command.to?.trim() || "";
+  const rawRuntimeProfile = command.runtimeProfile?.trim() || "";
+  const promotedProfile =
+    !rawRuntimeProfile
+    && !command.completion
+    && !command.relation
+    && !command.aliasScope
+      ? resolveRuntimeProfileFromTo(rawTo)
+      : null;
+  const requestedTo = promotedProfile ? "" : rawTo;
+  const requestedRuntimeProfile = rawRuntimeProfile || promotedProfile || "";
+  if (host && !command.projectPath?.trim() && !requestedRuntimeProfile && !command.task?.continue) {
     return {
       ok: false,
       state: "failed",
@@ -498,37 +513,25 @@ const submitAsk: ScoutAskHandler = async (command) => {
       },
     };
   }
-  if (host && (command.to?.trim() || command.existingHandle?.trim() || command.runtimeProfile?.trim())) {
+  if (host && (requestedTo || command.existingHandle?.trim())) {
     return {
       ok: false,
       state: "failed",
       ids: {},
       error: {
         code: "invalid_request",
-        message: `--on ${host} starts a fresh session from --project; it does not combine with --to, a handle, or --profile.`,
+        message: `--on ${host} starts a fresh session from --project; it does not combine with --to or a handle.`,
       },
     };
   }
   // A path on another machine is that machine's to resolve: `~` and relative
   // segments mean nothing here, so it travels exactly as typed.
   const commandProjectPath = host
-    ? command.projectPath?.trim()
+    ? (command.projectPath?.trim() || (requestedRuntimeProfile ? currentDirectory : undefined))
     : resolveAskProjectPath(
       command.projectPath,
       currentDirectory,
     );
-  const rawTo = command.to?.trim() || "";
-  const rawRuntimeProfile = command.runtimeProfile?.trim() || "";
-  const promotedProfile =
-    !rawRuntimeProfile
-    && !host
-    && !command.completion
-    && !command.relation
-    && !command.aliasScope
-      ? resolveRuntimeProfileFromTo(rawTo)
-      : null;
-  const requestedTo = promotedProfile ? "" : rawTo;
-  const requestedRuntimeProfile = rawRuntimeProfile || promotedProfile || "";
   const requestedExistingHandle = command.existingHandle?.trim() || "";
   const inferredProjectPath =
     !command.task?.operator && !command.task?.ref && !command.task?.continue && !command.channel

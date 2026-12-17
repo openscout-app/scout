@@ -727,4 +727,72 @@ describe("cross-machine all-hosts session radar", () => {
       expect(JSON.stringify(fleet)).not.toContain("a1a1");
     }
   });
+
+  test("resolves derived laptop-local labels and ignores dormant duplicates on single-host radar and brief", async () => {
+    const now = Date.now();
+    const laptop: NodeDefinition = {
+      id: "laptop-local-openscout",
+      meshId: "openscout",
+      name: "laptop.local",
+      hostName: "laptop.local",
+      advertiseScope: "mesh",
+      brokerUrl: "http://laptop.test:43110",
+      capabilities: ["broker", "mesh"],
+      registeredAt: now - 10_000,
+      lastSeenAt: now - 1_000,
+    };
+    const liveDesktop: NodeDefinition = {
+      id: "desktop-openscout",
+      meshId: "openscout",
+      name: "desktop",
+      hostName: "desktop.local",
+      advertiseScope: "mesh",
+      brokerUrl: "http://desktop.test:43110",
+      capabilities: ["broker", "mesh"],
+      registeredAt: now - 10_000,
+      lastSeenAt: now - 1_000,
+    };
+    const dormantDesktop: NodeDefinition = {
+      id: "desktop-local-openscout",
+      meshId: "openscout",
+      name: "desktop",
+      hostName: "desktop.local",
+      advertiseScope: "mesh",
+      brokerUrl: "http://desktop-old.test:43110",
+      capabilities: ["broker", "mesh"],
+      registeredAt: now - 80 * 24 * 60 * 60 * 1000,
+      lastSeenAt: now - 75 * 24 * 60 * 60 * 1000,
+    };
+    const inventory = {
+      localNode: LOCAL_NODE,
+      knownNodes: {
+        [laptop.id]: laptop,
+        [liveDesktop.id]: liveDesktop,
+        [dormantDesktop.id]: dormantDesktop,
+      },
+    };
+    const peerFetch = async (url: string, path: string) => {
+      if (url === "http://laptop.test:43110") {
+        return Response.json(path.startsWith(MESH_SESSION_BRIEF_PATH) ? sampleBrief(laptop.id) : sampleRadar(laptop.id));
+      }
+      if (url === "http://desktop.test:43110") {
+        return Response.json(path.startsWith(MESH_SESSION_BRIEF_PATH) ? sampleBrief(liveDesktop.id) : sampleRadar(liveDesktop.id));
+      }
+      throw new Error(`unexpected peer fetch: ${url}`);
+    };
+
+    const laptopRadar = await readObservedSessionRadarOnMachine("laptop-local", new URLSearchParams(), {
+      inventory,
+      peerFetch,
+      readLocalRadar: async () => sampleRadar(LOCAL_NODE.id),
+    });
+    expect(laptopRadar.nodeId).toBe(laptop.id);
+
+    const desktopBrief = await readObservedSessionBriefOnMachine("desktop", new URLSearchParams({ ref: "sess-1" }), {
+      inventory,
+      peerFetch,
+      readLocalBrief: async () => sampleBrief(LOCAL_NODE.id),
+    });
+    expect(desktopBrief.identity.nodeId).toBe(liveDesktop.id);
+  });
 });
