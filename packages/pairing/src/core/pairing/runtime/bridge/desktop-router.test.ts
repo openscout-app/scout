@@ -311,9 +311,18 @@ describe("bridgeRouter terminal permission compatibility", () => {
 
 describe("bridgeRouter runtime permission decisions", () => {
   // Permission decisions also use the direct open-records endpoint.
+  // The runtime is offline: its socket is absent and any network fetch fails.
   const originalFetch = globalThis.fetch;
-  beforeEach(() => { globalThis.fetch = (async () => { throw new Error("runtime offline"); }) as unknown as typeof fetch; });
-  afterEach(() => { globalThis.fetch = originalFetch; });
+  const originalSocketPath = process.env.OPENSCOUT_BROKER_SOCKET_PATH;
+  beforeEach(() => {
+    process.env.OPENSCOUT_BROKER_SOCKET_PATH = "/tmp/scout-desktop-router-absent.sock";
+    globalThis.fetch = (async () => { throw new Error("runtime offline"); }) as unknown as typeof fetch;
+  });
+  afterEach(() => {
+    globalThis.fetch = originalFetch;
+    if (originalSocketPath === undefined) delete process.env.OPENSCOUT_BROKER_SOCKET_PATH;
+    else process.env.OPENSCOUT_BROKER_SOCKET_PATH = originalSocketPath;
+  });
 
   test("returns unreachable as a value when the runtime cannot be read", async () => {
     const caller = createCaller(createBridgeStub().bridge);

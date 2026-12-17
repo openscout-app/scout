@@ -5022,14 +5022,14 @@ describe("flight cancellation", () => {
       return Response.json({ error: "unexpected" }, { status: 500 });
     }) as typeof fetch;
 
-    expect(await cancelScoutFlight("http://broker.test", "remote-flight")).toEqual({
+    expect(await cancelScoutFlight("https://broker.test", "remote-flight")).toEqual({
       ok: true,
       flightId: "remote-flight",
       state: "cancelled",
       interrupted: true,
       remoteForwarded: true,
     });
-    expect(await cancelScoutFlight("http://broker.test", "unreachable-flight")).toEqual({
+    expect(await cancelScoutFlight("https://broker.test", "unreachable-flight")).toEqual({
       ok: false,
       flightId: "unreachable-flight",
       code: "remote_unreachable",

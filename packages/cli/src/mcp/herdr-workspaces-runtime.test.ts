@@ -30,7 +30,7 @@ function value(overrides: Partial<HerdrWorkspacesRead> = {}): HerdrWorkspacesRea
 }
 const fetcher = (fn: (...args: Parameters<typeof fetch>) => ReturnType<typeof fetch>): typeof fetch => Object.assign(fn, { preconnect() {} });
 const read = (response: Response, session?: string) => readRuntimeHerdrWorkspaces({ session,
-  env: { OPENSCOUT_BROKER_URL: "http://localhost:1" }, fetchImpl: fetcher(async () => response) });
+  env: { OPENSCOUT_BROKER_URL: "http://localhost:1", OPENSCOUT_BROKER_SOCKET_PATH: "/tmp/scout-test-broker.sock" }, fetchImpl: fetcher(async () => response) });
 
 test("one selected local broker GET carries no web cookie, bearer, origin or forwarding authority", async () => {
   let calls = 0;
@@ -68,7 +68,7 @@ test("actual runtime projection preserves live, saved, unavailable, partial and 
 
 test.each([401, 403, 404, 409, 503])("HTTP %i preserves safe status/code without retry or cookie bootstrap", async status => {
   let calls = 0;
-  await expect(readRuntimeHerdrWorkspaces({ env: { OPENSCOUT_BROKER_URL: "http://localhost:1" }, fetchImpl: fetcher(async () => {
+  await expect(readRuntimeHerdrWorkspaces({ env: { OPENSCOUT_BROKER_URL: "http://localhost:1", OPENSCOUT_BROKER_SOCKET_PATH: "/tmp/scout-test-broker.sock" }, fetchImpl: fetcher(async () => {
     calls++; return Response.json({ error: "herdr_session_not_listed", detail: "private body" }, { status });
   }) })).rejects.toMatchObject({ status, code: "herdr_session_not_listed" });
   expect(calls).toBe(1);
@@ -155,7 +155,7 @@ test("invalid local authority, selectors and socket-only configuration refuse be
   for (const url of ["https://remote.invalid", "http://user:secret@localhost", "file:///tmp/no", "not a url", "http://127.1", "http://2130706433"])
     await expect(readRuntimeHerdrWorkspaces({ env: { OPENSCOUT_BROKER_URL: url }, fetchImpl })).rejects.toThrow();
   for (const session of ["", " ", "..", "../outside", "a/b", "a\\b", "a\0b", "x".repeat(129)])
-    await expect(readRuntimeHerdrWorkspaces({ session, env: { OPENSCOUT_BROKER_URL: "http://localhost:1" }, fetchImpl })).rejects.toThrow();
+    await expect(readRuntimeHerdrWorkspaces({ session, env: { OPENSCOUT_BROKER_URL: "http://localhost:1", OPENSCOUT_BROKER_SOCKET_PATH: "/tmp/scout-test-broker.sock" }, fetchImpl })).rejects.toThrow();
   await expect(readRuntimeHerdrWorkspaces({ env: { OPENSCOUT_BROKER_URL: "http://localhost:1", OPENSCOUT_BROKER_SOCKET_ONLY: "1" }, fetchImpl })).rejects.toMatchObject({ code: "broker_socket_required" });
   expect(calls).toBe(0);
 });
@@ -195,7 +195,7 @@ test("MCP preserves runtime availability/coverage and never upgrades missing obs
     const reply = value({ availability, scannedAt: availability === "not_scanned" ? null : 100,
       reason: availability === "not_scanned" ? "not_scanned" : null, count: 0, digests: [] });
     const server = new McpServer({ name: "fixture", version: "1" });
-    registerHerdrWorkspaceTools(server, herdrWorkspacesDependencies({ env: { OPENSCOUT_BROKER_URL: "http://localhost:1" }, fetchImpl: fetcher(async () => Response.json(reply)) }));
+    registerHerdrWorkspaceTools(server, herdrWorkspacesDependencies({ env: { OPENSCOUT_BROKER_URL: "http://localhost:1", OPENSCOUT_BROKER_SOCKET_PATH: "/tmp/scout-test-broker.sock" }, fetchImpl: fetcher(async () => Response.json(reply)) }));
     const client = new Client({ name: "fixture", version: "1" }); const [a, b] = InMemoryTransport.createLinkedPair();
     try {
       await Promise.all([client.connect(a), server.connect(b)]);

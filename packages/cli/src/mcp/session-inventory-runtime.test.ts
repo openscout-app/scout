@@ -14,11 +14,11 @@ export function runtimeInventory(overrides: Partial<ObservedSessionInventory> = 
     coverage: { kind: "cached_window", scope: "recent", truncated: false, links: { agents: "available", conversations: "unsupported", terminals: "unsupported" } }, ...overrides };
 }
 function fetcher(fn: (...args: Parameters<typeof fetch>) => ReturnType<typeof fetch>): typeof fetch { return Object.assign(fn, { preconnect: () => undefined }); }
-const read = (response: Response) => readRuntimeSessionInventory({ env: { OPENSCOUT_BROKER_URL: "http://localhost:1" }, fetchImpl: fetcher(async () => response) });
+const read = (response: Response) => readRuntimeSessionInventory({ env: { OPENSCOUT_BROKER_URL: "http://localhost:1", OPENSCOUT_BROKER_SOCKET_PATH: "/tmp/scout-test-broker.sock" }, fetchImpl: fetcher(async () => response) });
 
 test("observed inventory uses one passive local broker GET, not web auth or resolver/materials", async () => {
   let calls = 0;
-  const value = await readRuntimeSessionInventory({ env: { OPENSCOUT_BROKER_URL: "http://localhost:43121", OPENSCOUT_WEB_URL: "https://must-not-use.invalid", OPENSCOUT_WEB_AUTH_TOKEN: "must-not-send" }, fetchImpl: fetcher(async (input, init) => {
+  const value = await readRuntimeSessionInventory({ env: { OPENSCOUT_BROKER_URL: "http://localhost:43121", OPENSCOUT_BROKER_SOCKET_PATH: "/tmp/scout-test-broker.sock", OPENSCOUT_WEB_URL: "https://must-not-use.invalid", OPENSCOUT_WEB_AUTH_TOKEN: "must-not-send" }, fetchImpl: fetcher(async (input, init) => {
     calls++;
     expect(String(input)).toBe("http://localhost:43121/v1/observed-sessions?limit=200");
     expect(init).toMatchObject({ method: "GET", redirect: "error", credentials: "omit" });
@@ -36,7 +36,7 @@ test("real runtime read projection fits the consumer without identity rewriting"
 });
 test.each([401, 403, 404, 409, 503])("runtime HTTP %i preserves safe code with details and performs no retry/bootstrap", async status => {
   let calls = 0;
-  await expect(readRuntimeSessionInventory({ env: { OPENSCOUT_BROKER_URL: "http://localhost:1" }, fetchImpl: fetcher(async () => { calls++; return Response.json({ error: "session_inventory_unavailable", detail: "never reflect this" }, { status }); }) })).rejects.toMatchObject({ status, code: "session_inventory_unavailable" });
+  await expect(readRuntimeSessionInventory({ env: { OPENSCOUT_BROKER_URL: "http://localhost:1", OPENSCOUT_BROKER_SOCKET_PATH: "/tmp/scout-test-broker.sock" }, fetchImpl: fetcher(async () => { calls++; return Response.json({ error: "session_inventory_unavailable", detail: "never reflect this" }, { status }); }) })).rejects.toMatchObject({ status, code: "session_inventory_unavailable" });
   expect(calls).toBe(1);
 });
 test("non-JSON denial preserves status but not body text", async () => {
