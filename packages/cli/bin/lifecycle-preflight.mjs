@@ -388,9 +388,14 @@ export function parseSetupCommandOptions(args, defaultCurrentDirectory) {
   const sourceRoots = [];
   let defaultHarness = null;
   let installMcp = true;
+  let dryRun = false;
   for (let index = 0; index < args.length; index++) {
     const arg = args[index];
     if (arg === "--json") continue;
+    if (arg === "--dry-run") {
+      dryRun = true;
+      continue;
+    }
     if (arg === "--no-mcp") {
       installMcp = false;
       continue;
@@ -410,7 +415,7 @@ export function parseSetupCommandOptions(args, defaultCurrentDirectory) {
       defaultHarness = parsed.value;
     }
   }
-  return { currentDirectory, sourceRoots, defaultHarness, installMcp };
+  return { currentDirectory, sourceRoots, defaultHarness, installMcp, dryRun };
 }
 
 export const INSTALL_HELP = [

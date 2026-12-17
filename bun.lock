@@ -84,7 +84,7 @@
     },
     "packages/mesh-extension": {
       "name": "@openscout/mesh-extension",
-      "version": "0.3.9",
+      "version": "0.10.2",
       "dependencies": {
         "@modelcontextprotocol/core": "2.3.0",
         "@modelcontextprotocol/sdk": "^1.29.0",

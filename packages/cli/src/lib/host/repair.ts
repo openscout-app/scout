@@ -1,15 +1,17 @@
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { lstatSync, mkdirSync, realpathSync, renameSync, unlinkSync } from "node:fs";
-import { basename, join } from "node:path";
+import { existsSync, lstatSync, mkdirSync, realpathSync, renameSync, unlinkSync } from "node:fs";
+import { basename, dirname, join, resolve } from "node:path";
 import { promisify } from "node:util";
 import { forgetMissingManagedInstall } from "@openscout/runtime/managed-installs";
+import { resolveScoutHome } from "@openscout/runtime/config";
 import { argvZeroIs, bootoutLaunchdJob, kickstartLaunchdJob } from "../../cli/app-lifecycle.ts";
 import {
   RETIRED_SCOUT_BUNDLE_IDS, RETIRED_SCOUT_MENU_BUNDLE_ID, RETIRED_SCOUT_MENU_HELPER_RELATIVE, SCOUT_COMPUTER_LAUNCHD_LABEL,
   isRetiredScoutLaunchdLabel, scoutAppUninstallCandidates, scoutDesktopHelperPaths, SCOUT_COMPUTER_BUNDLE_ID, SCOUT_DESKTOP_BUNDLE_ID,
 } from "./app-identity.ts";
 import { bundlePathOfExecutable, inspectHostInventory, type HostAction, type HostInventory, type HostInventoryDeps } from "./inventory.ts";
+import { reconcileBundledExtensions } from "./reconcile.ts";
 
 type Step = HostAction & { reason: string; bundleId?: string; previousSupport?: string; expectedSupport?: string };
 export type HostRepairPlan = { steps: Step[]; holds: Step[]; proposals: Step[] };
@@ -37,6 +39,13 @@ export function planHostRepair(host: HostInventory, options: { yes?: boolean; fo
       if (host.ledger.readable && row?.presence === "missing" && row.path?.startsWith("/")) {
         plan.steps.push({ ...step, path: row.path });
       } else hold("Cannot confirm missing ledger target");
+    } else if (kind === "reconcile-extension" && facet === "mesh") {
+      plan.steps.push({ ...step, reason: `Reconcile bundled extension ${action.target} to match Scout CLI` });
+    } else if (kind === "quarantine-identity-file" && facet === "identity" && path) {
+      const proposal = { ...step, command: "scout doctor --fix --yes --force" };
+      plan.proposals.push(proposal);
+      if (options.yes && options.force) plan.steps.push(proposal);
+      else hold("Identity quarantine requires explicit --yes --force");
     } else if (kind === "rewrite-service-definition") {
       // A generic --yes does not authorize replacing service provenance.
       const runtime = host.facets.runtime;
@@ -103,7 +112,30 @@ const actions: RepairActions = {
 
 async function apply(step: Step, deps: HostInventoryDeps, run: RepairActions) {
   const { path, label, kind, pid } = step;
+  if (kind === "reconcile-extension") {
+    const outcomes = reconcileBundledExtensions({ names: [step.target] });
+    const failed = outcomes.find((entry) => entry.status === "error");
+    if (failed) throw new Error(failed.error ?? `Failed to reconcile ${step.target}`);
+    return;
+  }
   if (!path) throw new Error("Missing target path");
+  if (kind === "quarantine-identity-file") {
+    const scoutHome = resolveScoutHome({ home: deps.home });
+    const canonicalDir = resolve(scoutHome, "identity");
+    const resolvedTarget = resolve(path);
+    if (dirname(resolvedTarget) === canonicalDir) {
+      throw new Error("Refusing to quarantine the canonical host identity");
+    }
+    if (!existsSync(resolvedTarget) || !lstatSync(resolvedTarget).isFile()) {
+      throw new Error("Legacy identity file is missing or not a regular file");
+    }
+    const stamp = new Date(deps.now()).toISOString().replace(/[:.]/g, "-");
+    const quarantineDir = join(scoutHome, "backup", "identity-quarantine", stamp);
+    mkdirSync(quarantineDir, { recursive: true, mode: 0o700 });
+    const destination = join(quarantineDir, `${basename(dirname(resolvedTarget))}-${basename(resolvedTarget)}`);
+    renameSync(resolvedTarget, destination);
+    return;
+  }
   if (kind === "forget-ledger-row") return forgetMissingManagedInstall(deps.ledgerPath, step.target, path);
   if (deps.platform !== "darwin") throw new Error("macOS only");
   if (kind === "quit-process" || kind === "remove-bundle") {

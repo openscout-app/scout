@@ -61,6 +61,7 @@ export type ScoutSetupCommandOptions = {
   sourceRoots: string[];
   defaultHarness: string | null;
   installMcp: boolean;
+  dryRun?: boolean;
 };
 
 export type ScoutAskCommandOptions = ContextRootOptions & {
