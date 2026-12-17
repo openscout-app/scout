@@ -158,6 +158,7 @@ export async function postMeshPeerJson<TResponse>(
     },
     body: JSON.stringify(payload),
     signal: AbortSignal.timeout(timeoutMs),
+    responseTimeoutMs: timeoutMs,
   });
 
   if (!response.ok) {
