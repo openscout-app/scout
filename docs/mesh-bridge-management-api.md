@@ -4,7 +4,7 @@ Custody decides origin. Machine/node-key signatures originate in the runtime.
 Clients may make user-key-signed, unsigned and public-tier calls directly. SSH
 uses the user's SSH policy. These routes are not a general proxy.
 
-All three routes are local tier, including protected-mode local authentication:
+All routes are local tier, including protected-mode local authentication:
 
 - `GET /v1/mesh/bridge`: redacted configuration, credential references and
   timestamped observations from scout-base's existing bridge state file.
@@ -51,6 +51,30 @@ migration are separate work.
 `{kind:"oauth"|"agent_token", id, ownerKey, node, agentId, userId?}`. The full authenticated principal must match. This is not an account-wide or
 blanket remote permission. The feedback collection API uses these identities to gate remote
 collection, and rechecks consent before uploading diagnostic reports.
+
+## Read-only inventory
+
+The relay can send a `bridge_inventory` frame with the authenticated caller's
+principal and agent ID. The response uses the same public catalog digest
+and tool count as `bridge_hello`, together with the bridge version. The digest
+identifies the installed core definitions. The count reflects enabled tools.
+The bridge accepts up to four inventory reads at once, ignores duplicate
+in-flight IDs and checks consent again on every subsequent read. Each probe
+has a 500 ms timeout and a 4 KiB limit on both the frame and runtime response.
+
+The bridge requests a projection of `scout.host.inventory/v2` with
+`POST /v1/mesh/bridge/inventory`. The body holds only `{ principal }`.
+The runtime applies the local transport gate and checks `remoteDiagnostics`
+before returning a summary. At runtime startup the local identity subsystem
+computes the same conflict finding used by `scout doctor --host`. The query
+can read only its status and the runtime catalog stamp. The only supported
+`nextAction` is `identity.legacy-conflict`. No identity file is read in
+response to a remote request. Recheck the full inventory locally before any
+repair as the identity state can change after startup.
+
+This query cannot collect or upload a report, change configuration or run a
+command. A missing permission, an older runtime or a failed local read leaves
+the inventory unavailable. Workload identities cannot request it.
 
 ## Host credential audience
 

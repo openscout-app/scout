@@ -155,6 +155,7 @@ const MESH_ROUTE_MATRIX: Record<string, MeshRouteTier> = {
   "POST /v1/diagnostics/reports/upload": "local",
   "POST /v1/mesh/bridge/feedback/collect": "local",
   "POST /v1/mesh/bridge/feedback/upload": "local",
+  "POST /v1/mesh/bridge/inventory": "local",
 
   // ── local: everything else (deny by default) ────────────────────────────
   "DELETE /v1/aliases/:id": "local",

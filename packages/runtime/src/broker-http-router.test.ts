@@ -2682,11 +2682,20 @@ describe("local bridge management routes", () => {
 describe("local diagnostic report routes", () => {
   test("neither peers, guests, scoped keys nor ungated callers can collect or upload", async () => {
     const h = createHarness();
-    for (const path of ["/v1/diagnostics/reports/collect", "/v1/diagnostics/reports/upload", "/v1/mesh/bridge/feedback/collect", "/v1/mesh/bridge/feedback/upload"]) {
+    for (const path of ["/v1/diagnostics/reports/collect", "/v1/diagnostics/reports/upload", "/v1/mesh/bridge/feedback/collect", "/v1/mesh/bridge/feedback/upload", "/v1/mesh/bridge/inventory"]) {
       for (const context of [undefined, { transport: "remote" }, { transport: "loopback", guest: {} }, { transport: "loopback", scoped: {} }]) {
         expect((await requestRouter(h, "POST", path, { transportContext: context as never })).response.status).toBe(403);
       }
       expect((await requestRouter(h, "POST", path, { transportContext: { transport: "loopback" } })).response.status).toBe(503);
+    }
+  });
+  test("inventory rejects browser origins and forwarded loopback requests before inspecting host state", async () => {
+    const h = createHarness();
+    for (const headers of [{ origin: "https://untrusted.invalid" }, { "x-openscout-forwarded-node-id": "peer" }]) {
+      const reply = await requestRouter(h, "POST", "/v1/mesh/bridge/inventory", {
+        transportContext: { transport: "loopback" }, headers,
+      });
+      expect(reply.response.status).toBe(403);
     }
   });
   test("the route, not a tool argument, selects bridge provenance; errors are sanitized", async () => {

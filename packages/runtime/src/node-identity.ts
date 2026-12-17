@@ -451,6 +451,17 @@ export function inspectNodeIdentity(
   };
 }
 
+/** Project the host inventory's identity finding without exporting the underlying report. */
+export function inspectNodeIdentityStatus(
+  options: NodeIdentityLocationOptions & { supportDirectory?: string } = {},
+): "unknown" | "legacy-conflict" | "consistent" {
+  try {
+    const report = inspectNodeIdentity(options);
+    if (!report.path || report.error) return "unknown";
+    return report.conflictingLegacyFiles.length ? "legacy-conflict" : "consistent";
+  } catch { return "unknown"; }
+}
+
 /**
  * Return the machine qualifier persisted with the long-term node key, creating
  * it from the current hostname only once. Display names may follow the live

@@ -2023,15 +2023,22 @@ export function createBrokerHttpRouter(
   }
   if (method === "POST" && (url.pathname === "/v1/diagnostics/reports/collect"
     || url.pathname === "/v1/diagnostics/reports/upload"
+    || url.pathname === "/v1/mesh/bridge/inventory"
     || url.pathname === "/v1/mesh/bridge/feedback/collect"
     || url.pathname === "/v1/mesh/bridge/feedback/upload")) {
     const context = request.transportContext;
-    if (!context || context.transport === "remote" || context.guest || context.scoped) {
+    if (!context || context.transport === "remote" || context.guest || context.scoped
+      || (url.pathname.endsWith("/inventory") && (!["loopback", "unix-socket"].includes(context.transport)
+        || context.peer || request.headers.origin !== undefined || request.headers["x-openscout-forwarded-node-id"] !== undefined))) {
       json(response, 403, { error: "local_bridge_required" }); return;
     }
     if (!deps.meshFeedback) { json(response, 503, { error: "feedback_unavailable" }); return; }
     try {
       const body = await readRequestBody<unknown>(request, { maxBytes: 16 * 1024 }).catch(() => null);
+      if (url.pathname.endsWith("/inventory")) {
+        json(response, 200, await deps.meshFeedback.inventory(body));
+        return;
+      }
       const bridge = url.pathname.startsWith("/v1/mesh/bridge/");
       const result = url.pathname.endsWith("/collect")
         ? await deps.meshFeedback.collect(body, bridge) : await deps.meshFeedback.upload(body, bridge);

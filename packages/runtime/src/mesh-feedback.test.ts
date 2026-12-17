@@ -6,7 +6,7 @@ import { MeshFeedback, MESH_REPORT_MAX_BYTES, MESH_REPORT_LOGS } from "./mesh-fe
 const dirs: string[] = [];
 afterEach(() => { for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true }); });
 const principal = { kind: "oauth" as const, id: "identity", ownerKey: "owner", node: "node", agentId: "agent" };
-function fixture() {
+function fixture(identityAtStart?: "consistent" | "legacy-conflict") {
   const dir = mkdtempSync(join(tmpdir(), "feedback-api-")); dirs.push(dir);
   let uploaded = 0;
   const endpoint = "https://feedback.example/api/feedback";
@@ -15,11 +15,32 @@ function fixture() {
     const report = JSON.parse(String(init?.body));
     return Response.json({ success: true, id: report.id });
   }) as typeof fetch;
-  const feedback = new MeshFeedback({ supportDirectory: dir, endpoint, health: () => ({ ready: true, advertiseScope: "mesh" }), fetch: fetcher });
+  const feedback = new MeshFeedback({ supportDirectory: dir, endpoint, identityAtStart, health: () => ({ ready: true, advertiseScope: "mesh" }), fetch: fetcher });
   const consent = (list = [principal]) => writeFileSync(join(dir, "mcp-bridge.json"), JSON.stringify({ remoteDiagnostics: list }));
   return { dir, feedback, consent, get uploaded() { return uploaded; }, report(id: string) { return JSON.parse(readFileSync(join(dir, "reports", "mesh", `${id}.json`), "utf8")); } };
 }
 describe("runtime feedback collection and explicit upload", () => {
+  test("inventory returns only the boot finding for the consenting principal and persists nothing", async () => {
+    const f = fixture();
+    await expect(f.feedback.inventory({ principal })).rejects.toMatchObject({ status: 403 });
+    f.consent();
+    await expect(f.feedback.inventory({ principal, path: "settings.json" })).rejects.toMatchObject({ status: 400 });
+    await expect(f.feedback.inventory({ principal: { ...principal, agentId: "other" } })).rejects.toMatchObject({ status: 403 });
+    expect((await f.feedback.inventory({ principal })).summary.identity).toBe("unknown");
+    const other = fixture("legacy-conflict");
+    other.consent();
+    const summary = await other.feedback.inventory({ principal });
+    expect(summary).toMatchObject({ schema: "scout.host.inventory/v2", summary: { identity: "legacy-conflict" }, nextAction: "identity.legacy-conflict" });
+    expect(JSON.stringify(summary)).not.toMatch(/private|owner|agentId|login|keyId|fingerprint|path/);
+    const healthy = fixture("consistent");
+    healthy.consent();
+    expect((await healthy.feedback.inventory({ principal })).nextAction).toBeNull();
+    expect(readdirSync(other.dir)).toEqual(["mcp-bridge.json"]);
+    expect(other.uploaded).toBe(0);
+    expect(f.uploaded).toBe(0);
+    f.consent([]);
+    await expect(f.feedback.inventory({ principal })).rejects.toMatchObject({ status: 403 });
+  });
   test("remote default and an unconsented diagnostic request persist only a note", async () => {
     const f = fixture();
     for (const diagnostics of [false, true]) {
