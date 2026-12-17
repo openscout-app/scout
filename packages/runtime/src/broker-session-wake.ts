@@ -3,10 +3,11 @@ import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, join } from "node:path";
 
-import type { ActorIdentity, AgentEndpoint, NodeDefinition } from "@openscout/protocol";
+import type { ActorIdentity, AgentEndpoint, InvocationExecutionPreference, NodeDefinition } from "@openscout/protocol";
 import { scoutNodeMatchesSessionHost, scoutSessionHostForNode } from "@openscout/protocol";
 
 import type { ExactSessionWakeInput } from "./broker-delivery-routing.js";
+import type { MeshProjectHint } from "./mesh-project-resolution.js";
 import {
   buildCardlessSessionActor,
   buildCardlessSessionEndpoint,
@@ -533,10 +534,16 @@ export const MESH_SESSION_START_PATH = "/v1/mesh/sessions/start";
 
 export type MeshProjectSessionStartInput = {
   projectPath: string;
+  projectHint?: MeshProjectHint;
   harness?: string;
+  profile?: string;
   model?: string;
   reasoningEffort?: string;
   placement?: string;
+  workspace?: "same" | "new_worktree";
+  sandbox?: InvocationExecutionPreference["sandbox"];
+  executionMode?: "work" | "workload";
+  workload?: string;
   requesterId?: string;
 };
 

@@ -162,9 +162,9 @@ describe("mesh route matrix", () => {
     }
     expect(counts.get("public")).toBe(4);
     expect(counts.get("observe")).toBe(4); // nodes, node-state, snapshot and invocation-stream
-    expect(counts.get("control")).toBe(21); // 13 mesh POST routes (incl. flights/:id/cancel) + /trpc + approvals stream/decide + knowledge search + skill catalog + session brief/radar + observers
+    expect(counts.get("control")).toBe(23); // 13 mesh POST routes (incl. flights/:id/cancel) + /trpc + approvals stream/decide + knowledge search + skill catalog + session brief/radar + observers + provider-quotas + tail/recent
     expect(counts.get("guest")).toBe(9); // discovery, asks, and five mailbox routes
     expect(counts.get("scoped")).toBe(1);
-    expect(counts.get("local")).toBe(Object.keys(meshRouteMatrixEntries()).length - 39);
+    expect(counts.get("local")).toBe(Object.keys(meshRouteMatrixEntries()).length - 41);
   });
 });

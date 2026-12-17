@@ -4168,4 +4168,93 @@ describe("MCP crew role resolution and whoami summary", () => {
       rmSync(tempDir, { recursive: true, force: true });
     }
   });
+
+  test("ask supports combining on + profile with logical repo name", async () => {
+    const captured: unknown[] = [];
+    const { client } = await connectTestServer({
+      resolveSenderId: async () => "operator.main",
+      scoutAskHandler: async (cmd) => {
+        captured.push(cmd);
+        return { ok: true, state: "queued", ids: { targetAgentId: "x.peer-box", flightId: "flt-remote-1", invocationId: "inv-remote-1" } };
+      },
+    });
+    const res = await client.callTool({
+      name: "ask",
+      arguments: {
+        on: "peer-box",
+        profile: "opus",
+        projectPath: "demo-repo",
+        body: "Review module boundaries",
+      },
+    });
+    expect(res.isError).not.toBe(true);
+    expect(captured).toHaveLength(1);
+    expect(captured[0]).toMatchObject({
+      host: "peer-box",
+      runtimeProfile: "opus",
+      projectPath: "demo-repo",
+      body: "Review module boundaries",
+    });
+  });
+
+  test("providers supports on and allHosts fleet queries and rejects combining remote flags with watch", async () => {
+    const { client } = await connectTestServer({
+      readProviderUsageAllHosts: async () => ({
+        schema: "scout.fleet-provider-usage/v1",
+        generatedAt: 1_770_000_000_000,
+        hosts: [
+          {
+            host: "peer-box",
+            nodeId: "peer-box-openscout",
+            local: false,
+            status: "error",
+            error: "unreachable",
+          },
+        ],
+      }),
+      readProviderUsageOnMachine: async (machine) => ({
+        host: machine,
+        nodeId: `${machine}-openscout`,
+        local: false,
+        harnesses: [{ harness: "codex", total: 1, online: 1, working: 0, lastSeenAt: 1_770_000_000_000 }],
+        usage: {
+          schema: "scout.provider-usage/v1",
+          origin: "runtime",
+          availability: "unknown",
+          refresh: "not_requested",
+          coverage: { endpointsScanned: 1, truncated: false },
+          generatedAt: 1_770_000_000_000,
+          generatedAtIso: new Date(1_770_000_000_000).toISOString(),
+          generatedAtLocal: "now",
+          providers: [],
+        },
+      }),
+    });
+
+    const fleetRes = await client.callTool({
+      name: "providers",
+      arguments: { allHosts: true },
+    });
+    expect(fleetRes.isError).not.toBe(true);
+    expect(fleetRes.structuredContent).toMatchObject({
+      schema: "scout.fleet-provider-usage/v1",
+    });
+
+    const remoteRes = await client.callTool({
+      name: "providers",
+      arguments: { on: "peer-box" },
+    });
+    expect(remoteRes.isError).not.toBe(true);
+    expect(remoteRes.structuredContent).toMatchObject({
+      host: "peer-box",
+      nodeId: "peer-box-openscout",
+      harnesses: [{ harness: "codex", total: 1, online: 1, working: 0 }],
+    });
+
+    const conflict = await client.callTool({
+      name: "providers",
+      arguments: { on: "peer-box", allHosts: true },
+    });
+    expect(conflict.isError).toBe(true);
+  });
 });

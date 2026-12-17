@@ -928,4 +928,62 @@ describe("wakeLocalHarnessSession keyed (thread) forks", () => {
     expect(result).toMatchObject({ ok: false, reason: "session_fork_unsupported" });
     expect(upsertedEndpoints).toHaveLength(0);
   });
+
+  test("startSessionOnPeers carries projectHint, profile, workspace, sandbox, executionMode, and workload", async () => {
+    const posted: Array<{ url: string; path: string; payload: unknown }> = [];
+    const adopted: AgentEndpoint[] = [];
+    const peer = node({ id: "node-remote", name: "remote", brokerUrl: "http://remote.example:43110" });
+    const result = await startSessionOnPeers(
+      {
+        localNodeId: "node-local",
+        peers: [peer],
+        peerProjectRoots: () => ["/srv/code/demo"],
+        postJson: async <TResponse>(brokerBaseUrl: string, path: string, payload: unknown): Promise<TResponse> => {
+          posted.push({ url: brokerBaseUrl, path, payload });
+          return {
+            ok: true,
+            endpoint: endpoint({
+              id: "ep-remote-1",
+              nodeId: "node-remote",
+              cwd: "/srv/code/demo-wt",
+              projectRoot: "/srv/code/demo",
+            }),
+          } as TResponse;
+        },
+        registry: {
+          upsertActor: async () => {},
+          upsertEndpoint: async (ep) => { adopted.push(ep); },
+        },
+      },
+      {
+        projectPath: "example-org/demo",
+        projectHint: { gitRemote: "github.com/example-org/demo", name: "demo" },
+        profile: "opus",
+        workspace: "new_worktree",
+        sandbox: { profile: "strict" },
+        executionMode: "workload",
+        workload: "audit:nightly",
+        requesterId: "agent-1",
+      },
+    );
+
+    expect(result.ok).toBe(true);
+    expect(posted).toEqual([
+      {
+        url: "http://remote.example:43110",
+        path: MESH_SESSION_START_PATH,
+        payload: {
+          projectPath: "example-org/demo",
+          projectHint: { gitRemote: "github.com/example-org/demo", name: "demo" },
+          profile: "opus",
+          workspace: "new_worktree",
+          sandbox: { profile: "strict" },
+          executionMode: "workload",
+          workload: "audit:nightly",
+          requesterId: "agent-1",
+        },
+      },
+    ]);
+    expect(adopted[0]?.cwd).toBe("/srv/code/demo-wt");
+  });
 });
