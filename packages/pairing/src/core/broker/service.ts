@@ -1361,22 +1361,18 @@ async function listPairingSpineCollection<T extends Record<string, unknown>>(
   return out;
 }
 
-async function readPairingSpineContext(
-  baseUrl: string,
-  options: { signal?: AbortSignal; since?: number; scope?: "conversations" | "agents" } = {},
-): Promise<{ node: ScoutBrokerNodeRecord; snapshot: ScoutBrokerSnapshot }> {
-  const signal = options.signal;
-  const head = await brokerReadJson<{ nodeId?: string }>(baseUrl, "/v1/head", { signal });
-  const localNodeId = typeof head?.nodeId === "string" ? head.nodeId.trim() : "";
-  if (!localNodeId) {
-    throw new Error("broker /v1/head returned no nodeId");
-  }
-  const [rawNodes, rawActors, rawEndpoints] = await Promise.all([
-    listPairingSpineCollection<Record<string, unknown>>(baseUrl, "node", { signal }),
-    listPairingSpineCollection<Record<string, unknown>>(baseUrl, "actor", { signal }),
-    listPairingSpineCollection<Record<string, unknown>>(baseUrl, "endpoint", { signal }),
-  ]);
-
+function buildPairingRegistryRecords(
+  localNodeId: string,
+  rawNodes: Record<string, unknown>[],
+  rawActors: Record<string, unknown>[],
+  rawEndpoints: Record<string, unknown>[],
+): {
+  localNode: ScoutBrokerNodeRecord;
+  nodes: Record<string, NodeDefinition>;
+  actors: Record<string, ActorIdentity>;
+  agents: Record<string, AgentDefinition>;
+  endpoints: Record<string, AgentEndpoint>;
+} {
   const nodes: Record<string, NodeDefinition> = {};
   for (const raw of rawNodes) {
     if (typeof raw.id === "string" && raw.id) {
@@ -1413,6 +1409,32 @@ async function readPairingSpineContext(
       nodeId: ep.nodeId || localNodeId,
     };
   }
+
+  return { localNode, nodes, actors, agents, endpoints };
+}
+
+async function readPairingSpineContext(
+  baseUrl: string,
+  options: { signal?: AbortSignal; since?: number; scope?: "conversations" | "agents" } = {},
+): Promise<{ node: ScoutBrokerNodeRecord; snapshot: ScoutBrokerSnapshot }> {
+  const signal = options.signal;
+  const head = await brokerReadJson<{ nodeId?: string }>(baseUrl, "/v1/head", { signal });
+  const localNodeId = typeof head?.nodeId === "string" ? head.nodeId.trim() : "";
+  if (!localNodeId) {
+    throw new Error("broker /v1/head returned no nodeId");
+  }
+  const [rawNodes, rawActors, rawEndpoints] = await Promise.all([
+    listPairingSpineCollection<Record<string, unknown>>(baseUrl, "node", { signal }),
+    listPairingSpineCollection<Record<string, unknown>>(baseUrl, "actor", { signal }),
+    listPairingSpineCollection<Record<string, unknown>>(baseUrl, "endpoint", { signal }),
+  ]);
+
+  const { localNode, nodes, actors, agents, endpoints } = buildPairingRegistryRecords(
+    localNodeId,
+    rawNodes,
+    rawActors,
+    rawEndpoints,
+  );
 
   if (options.scope === "agents") {
     const rawSnapshot = createRuntimeRegistrySnapshot({ nodes, actors, agents, endpoints });
@@ -1547,6 +1569,108 @@ const readScoutBrokerNodeIdCoalesced = coalesce(async (): Promise<string> => {
 export async function readScoutBrokerNodeId(): Promise<string | null> {
   try {
     return await readScoutBrokerNodeIdCoalesced();
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The runtime URL and this node's identity, with an empty snapshot. For
+ * callers that only post to the runtime (binding registration, message
+ * delivery) and never read registry records.
+ */
+export async function loadScoutBrokerNodeContext(
+  baseUrl = resolveScoutBrokerUrl(),
+): Promise<ScoutBrokerContext | null> {
+  const nodeId = baseUrl === resolveScoutBrokerUrl()
+    ? await readScoutBrokerNodeId()
+    : await brokerReadJson<{ nodeId?: string }>(baseUrl, "/v1/head")
+      .then((head) => head?.nodeId?.trim() || null)
+      .catch(() => null);
+  if (!nodeId) return null;
+  const { localNode } = buildPairingRegistryRecords(nodeId, [], [], []);
+  return {
+    baseUrl,
+    node: localNode,
+    snapshot: createRuntimeRegistrySnapshot({ nodes: {}, actors: {}, agents: {}, endpoints: {} }),
+  };
+}
+
+const FOCUSED_CONTEXT_MAX_CONVERSATIONS = 200;
+
+/**
+ * A broker context that holds only the named actors, their endpoints, and
+ * the conversations the non-operator ones belong to. Starting a session with
+ * one agent needs those records, not the whole registry: on a long-running
+ * host the full read is thousands of actors and conversations and does not
+ * fit its time budget when the runtime is busy.
+ */
+export async function loadScoutBrokerFocusedContext(
+  actorIds: string[],
+  baseUrl = resolveScoutBrokerUrl(),
+): Promise<ScoutBrokerContext | null> {
+  const signal = boundedBrokerSignal(undefined, BROKER_CONTEXT_TIMEOUT_MS);
+  try {
+    const head = await brokerReadJson<{ nodeId?: string }>(baseUrl, "/v1/head", { signal });
+    const localNodeId = typeof head?.nodeId === "string" ? head.nodeId.trim() : "";
+    if (!localNodeId) return null;
+    const ids = [...new Set(actorIds.map((id) => id.trim()).filter(Boolean))];
+
+    const readRecord = (collection: string, id: string) =>
+      brokerReadJson<{ record?: Record<string, unknown> }>(
+        baseUrl,
+        `/v1/${collection}/${encodeURIComponent(id)}`,
+        { signal },
+      ).then((response) => response?.record ?? null).catch(() => null);
+
+    const [rawNodes, perActor] = await Promise.all([
+      listPairingSpineCollection<Record<string, unknown>>(baseUrl, "node", { signal }),
+      Promise.all(ids.map(async (id) => {
+        const [actor, endpoints, memberships] = await Promise.all([
+          readRecord("actor", id),
+          listPairingSpineCollection<Record<string, unknown>>(baseUrl, "endpoint", {
+            signal,
+            params: { actorId: id },
+          }),
+          // The operator belongs to nearly every conversation; the other
+          // participant's memberships already cover the ones between them.
+          id === OPERATOR_ID
+            ? Promise.resolve([] as Record<string, unknown>[])
+            : listPairingSpineCollection<Record<string, unknown>>(baseUrl, "member", {
+              signal,
+              params: { actorId: id },
+              maxItems: FOCUSED_CONTEXT_MAX_CONVERSATIONS,
+            }),
+        ]);
+        return { actor, endpoints, memberships };
+      })),
+    ]);
+
+    const conversationIds = [...new Set(perActor.flatMap(({ memberships }) => memberships
+      .map((member) => typeof member.conversationId === "string" ? member.conversationId : "")
+      .filter(Boolean)))];
+    const rawConversations = (await Promise.all(
+      conversationIds.map((id) => readRecord("conversation", id)),
+    )).filter((record): record is Record<string, unknown> => record !== null);
+
+    const { localNode, nodes, actors, agents, endpoints } = buildPairingRegistryRecords(
+      localNodeId,
+      rawNodes,
+      perActor.flatMap(({ actor }) => actor ? [actor] : []),
+      perActor.flatMap(({ endpoints: actorEndpoints }) => actorEndpoints),
+    );
+    const conversations: Record<string, ConversationDefinition> = {};
+    for (const raw of rawConversations) {
+      if (typeof raw.id === "string" && raw.id) {
+        conversations[raw.id] = raw as unknown as ConversationDefinition;
+      }
+    }
+
+    return {
+      baseUrl,
+      node: localNode,
+      snapshot: createRuntimeRegistrySnapshot({ nodes, actors, agents, endpoints, conversations }),
+    };
   } catch {
     return null;
   }
@@ -2273,7 +2397,8 @@ export async function registerScoutLocalAgentBinding(input: {
   agentId: string;
   broker?: ScoutBrokerContext | null;
 }): Promise<ScoutLocalAgentBindingSyncResult | null> {
-  const broker = input.broker ?? await loadScoutBrokerContext();
+  // Registration only posts the binding; it needs the node id, not the registry.
+  const broker = input.broker ?? await loadScoutBrokerNodeContext();
   const nodeId = broker?.node.id ?? process.env.OPENSCOUT_NODE_ID ?? "local";
   const binding = await inferLocalAgentBinding(input.agentId, nodeId);
   if (!binding) {
@@ -3409,8 +3534,10 @@ export async function openScoutPeerSession(input: {
   currentDirectory?: string;
   sourceName?: string;
   targetName?: string;
+  /** A context already holding both participants, such as a focused one. */
+  broker?: ScoutBrokerContext;
 }): Promise<ScoutPeerSessionResult> {
-  const broker = await requireScoutBrokerContext();
+  const broker = input.broker ?? await requireScoutBrokerContext();
   const currentDirectory = input.currentDirectory ?? process.cwd();
   const sourceId = await resolveConversationActorId(
     broker.baseUrl,
@@ -3471,7 +3598,12 @@ export async function sendScoutDirectMessage(input: {
   source?: string;
   deviceId?: string;
 }): Promise<ScoutDirectMessageResult> {
-  const broker = await requireScoutBrokerContext();
+  // Delivery needs the runtime URL and node id only; the runtime resolves the target.
+  const baseUrl = resolveScoutBrokerUrl();
+  const broker = await loadScoutBrokerNodeContext(baseUrl);
+  if (!broker) {
+    throw new Error(`Broker is not reachable at ${baseUrl}. Run scout setup first.`);
+  }
   const createdAt = Date.now();
   const source = input.source?.trim() || "scout-mobile";
   const attachments = normalizeOutgoingAttachments(input.attachments, input.clientMessageId);

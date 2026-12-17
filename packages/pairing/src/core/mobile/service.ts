@@ -44,6 +44,7 @@ import {
 } from "../../service-budgets.ts";
 import {
   loadScoutBrokerContext,
+  loadScoutBrokerFocusedContext,
   readScoutBrokerHome,
   readScoutBrokerRuntimeCatalog,
   openScoutPeerSession,
@@ -1318,17 +1319,24 @@ export async function createScoutSession(
     branch: input.branch,
   });
 
-  const broker = await loadScoutBrokerContext();
+  // Read only the operator and the new agent, never the whole registry: the
+  // full read grows with every agent the host has run and times out on a busy
+  // runtime, which failed every New thread from the phone.
+  let broker = await loadScoutBrokerFocusedContext(["operator", localAgent.agentId]);
   const bindingSync = await registerScoutLocalAgentBinding({
     agentId: localAgent.agentId,
     broker,
   });
   const resolvedAgentId = bindingSync?.binding.agent.id ?? localAgent.agentId;
+  if (resolvedAgentId !== localAgent.agentId) {
+    broker = await loadScoutBrokerFocusedContext(["operator", resolvedAgentId]) ?? broker;
+  }
 
   const directSession = await openScoutPeerSession({
     sourceId: "operator",
     targetId: resolvedAgentId,
     currentDirectory: currentDirectory ?? workspace.root,
+    ...(broker ? { broker } : {}),
   });
 
   const snapshot = broker?.snapshot;
