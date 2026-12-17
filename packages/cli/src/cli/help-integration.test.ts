@@ -119,9 +119,9 @@ describe("streamed doctor fixture", () => {
     expect(stdout).toContain("FAIL probes: Probe observation failed.\n  → scout doctor --detail");
     expect(stdout).toContain("? native: No result within 2.5s");
     expect(stdout.indexOf("OK broker:")).toBeLessThan(stdout.indexOf("? native:"));
-    expect(stdout).toContain("8 working, 1 impaired, 1 inconclusive");
+    expect(stdout).toContain("9 working, 1 impaired, 1 inconclusive");
     expect(stdout).toContain("Next: scout doctor --detail");
-    expect(stdout.split("\n").length).toBeLessThan(24);
+    expect(stdout.split("\n").length).toBeLessThan(25);
     expect(stdout).not.toContain("Discovering projects");
   });
 });
