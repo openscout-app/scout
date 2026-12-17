@@ -14,7 +14,7 @@ Opting into a group does not add it to Claude's default tool allowlist.
 | --- | --- |
 | `whoami`, `feedback_send`, `host_list`, `agent_search`, `agent_resolve` | Identify the sender, file Scout feedback, and find a machine or recipient. |
 | `ask`, `work_start`, `reply`, `current_reply_context`, `flight_get`, `wait` | Start, answer or follow a task. `work_start` starts multi-agent work (panel, relay, bakeoff, pool or sweep). |
-| `exec` | Run one Scout action by name: `exec({ op, args })`. `exec({})` lists the operations and their argument schemas. See [One action verb](#one-action-verb-exec). |
+| `execute` | Run one Scout action by name: `execute({ op, args })`. `execute({})` lists the operations and their argument schemas. See [One action verb](#one-action-verb-execute). |
 | `message_inbox`, `message_channel`, `broker_feed`, `attachment_read`, `show`, `announce` | Read recent runtime context, inspect inbound attachments, publish visuals on the project canvas, and speak a short milestone to the operator. |
 | `room_convene`, `room_convene_status`, `room_read`, `room_say` | Convene and participate in multi-agent rooms. |
 | `session_attach_current`, `session_radar`, `session_peek` | Bind the current session to a Scout address and inspect live sessions read-only. |
@@ -54,7 +54,7 @@ scout mcp install --host codex --profile full --force
 and none of the coordination tools. It is for hosts that bring their own
 agents and threads, such as T3 Code (see `arach/t3-cua`). `coordination` is the
 default without `scua_*`; `lean` is only `ask`, `reply`, `wait`, `show`,
-`exec` and `query`. Either composes with `computer` or the groups above. `codex` (fresh
+`execute` and `query`. Either composes with `computer` or the groups above. `codex` (fresh
 Codex installs) and `full` stand alone.
 
 The flag overrides `OPENSCOUT_MCP_PROFILE`; `--profile default` explicitly
@@ -88,18 +88,18 @@ supervisor supplies the detached bridge with a key-file path, not a secret in
 its environment. The owner-only files protect against callers without access
 to the instance's files, not against other code running as the same OS user.
 
-## One action verb: exec
+## One action verb: execute
 
 Reads go through `query`, the read-only brief and JavaScript sandbox. Changes go
-through `exec`, one generic verb over a registry of named operations in the
+through `execute`, one generic verb over a registry of named operations in the
 runtime. A new action is one registry entry: it does not add an MCP tool or a
-CLI command, and `exec({})` documents it from the same entry that runs it.
+CLI command, and `execute({})` documents it from the same entry that runs it.
 
 | Surface | Call |
 | --- | --- |
-| MCP | `exec({})` for the catalog; `exec({ op, args, dryRun?, requestId? })` to run one |
-| CLI | `scout exec` lists; `scout exec <op> key=value ...`, a JSON object, or `-` for stdin |
-| HTTP | `GET /v1/exec`; `POST /v1/exec` with `{ op, args?, dryRun?, requestId?, requesterId? }` |
+| MCP | `execute({})` for the catalog; `execute({ op, args, dryRun?, requestId? })` to run one |
+| CLI | `scout execute` lists; `scout execute <op> key=value ...`, a JSON object, or `-` for stdin |
+| HTTP | `GET /v1/execute`; `POST /v1/execute` with `{ op, args?, dryRun?, requestId?, requesterId? }` |
 
 - Every operation has a dry run (`dryRun: true`, `--dry-run`) that returns the
   change without making it.
@@ -119,8 +119,8 @@ a harness, model and effort (`claude/opus/high`); it is stored in the user's
 Reserved profile, harness and effort words cannot be taken.
 
 ```sh
-scout exec profiles.add id=review-bot runtime=claude/opus/high --dry-run
-scout exec profiles.add id=review-bot runtime=claude/opus/high
+scout execute profiles.add id=review-bot runtime=claude/opus/high --dry-run
+scout execute profiles.add id=review-bot runtime=claude/opus/high
 scout ask --profile review-bot "review the open diff"
 ```
 
@@ -152,7 +152,7 @@ Tool names follow one canon, defined in `@openscout/protocol`
 
 - No model-facing tool starts with `scout_`.
 - A one-word tool is a blessed bare verb that matches a `scout` CLI verb:
-  `ask`, `reply`, `wait`, `show`, `exec`, `query`, `announce`, `whoami`,
+  `ask`, `reply`, `wait`, `show`, `execute`, `query`, `announce`, `whoami`,
   `providers`, `where`, `check`, and `post`. The `lean` profile is the first six.
 - Every other tool is `<domain>_<action>` with one singular domain noun:
   `agent_search`, `session_radar`, `flight_get`, `message_inbox`, `task_claim`.

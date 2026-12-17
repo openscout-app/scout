@@ -127,7 +127,7 @@ describe("parseAskCommandOptions", () => {
       [["--effort", "high", "--profile", "Opus", "review", "this"], "/tmp/workspace", { runtimeProfile: "opus", reasoningEffort: "high" }],
       [["--reasoning-effort=xhigh", "--profile", "Fable", "review", "this"], "/tmp/workspace", { runtimeProfile: "fable", reasoningEffort: "xhigh" }],
       [["--profile", "Grok", "--effort", "high", "review", "this"], "/tmp/workspace", { runtimeProfile: "grok", reasoningEffort: "high" }],
-      // A user profile (exec profiles.add) passes through; the runtime knows the list.
+      // A user profile (execute profiles.add) passes through; the runtime knows the list.
       [["--profile", "Review Bot", "check", "this"], "/tmp/workspace", { runtimeProfile: "review-bot", message: "check this" }],
       [["--profile", "Fable", "--prompt-file=review.md"], "/tmp/workspace", { runtimeProfile: "fable", message: "", promptFile: "/tmp/workspace/review.md" }],
       [["--to", "composer-review", "--prompt-file=fix.md"], "/tmp/workspace", { targetLabel: "composer-review", message: "", promptFile: "/tmp/workspace/fix.md" }],

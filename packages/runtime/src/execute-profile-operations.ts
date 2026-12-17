@@ -1,7 +1,7 @@
 import { normalizeAgentSelectorSegment } from "@openscout/protocol";
 import { z } from "zod";
 
-import { ExecOperationError, type ExecOperation } from "./exec-operations.js";
+import { ExecuteOperationError, type ExecuteOperation } from "./execute-operations.js";
 import {
   loadUserConfigFresh,
   saveUserConfig,
@@ -49,13 +49,13 @@ function planAdd(config: OpenScoutUserConfig, input: ProfileAddInput): { change:
     preset = normalizeRuntimePresetInput({ id: input.id, runtime: input.runtime, ...(input.label ? { label: input.label } : {}) });
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
-    throw new ExecOperationError("invalid_args", `profiles.add: ${message}`, { field: /runtime spec/u.test(message) ? "runtime" : "id" });
+    throw new ExecuteOperationError("invalid_args", `profiles.add: ${message}`, { field: /runtime spec/u.test(message) ? "runtime" : "id" });
   }
   const presets = [...(config.runtimePresets ?? [])];
   const index = presets.findIndex((entry) => entry.id === preset.id);
   const before = index >= 0 ? presets[index]! : null;
   if (before && !input.replace) {
-    throw new ExecOperationError("conflict", `profile "${preset.id}" already exists (${before.runtime}); pass replace: true to change it`, { field: "id" });
+    throw new ExecuteOperationError("conflict", `profile "${preset.id}" already exists (${before.runtime}); pass replace: true to change it`, { field: "id" });
   }
   if (index >= 0) presets[index] = preset;
   else presets.push(preset);
@@ -67,7 +67,7 @@ function planRemove(config: OpenScoutUserConfig, input: ProfileRemoveInput): { c
   const presets = [...(config.runtimePresets ?? [])];
   const index = presets.findIndex((entry) => entry.id === id);
   if (!id || index < 0) {
-    throw new ExecOperationError("not_found", `no user profile named "${input.id}"`, { field: "id" });
+    throw new ExecuteOperationError("not_found", `no user profile named "${input.id}"`, { field: "id" });
   }
   const [before] = presets.splice(index, 1);
   return { change: { action: "remove", id, before: before!, after: null }, presets };
@@ -80,12 +80,12 @@ function apply(deps: Required<ProfileOperationsDeps>, config: OpenScoutUserConfi
   deps.save(next);
 }
 
-export function createProfileExecOperations(deps: ProfileOperationsDeps = {}): ExecOperation<any, any, any>[] {
+export function createProfileExecuteOperations(deps: ProfileOperationsDeps = {}): ExecuteOperation<any, any, any>[] {
   const resolved: Required<ProfileOperationsDeps> = {
     load: deps.load ?? loadUserConfigFresh,
     save: deps.save ?? saveUserConfig,
   };
-  const add: ExecOperation<ProfileAddInput, ProfileChange, ProfileChange> = {
+  const add: ExecuteOperation<ProfileAddInput, ProfileChange, ProfileChange> = {
     id: "profiles.add",
     summary: "Add a launch profile (a named harness/model/effort) that ask can target by profile.",
     access: "agent",
@@ -98,7 +98,7 @@ export function createProfileExecOperations(deps: ProfileOperationsDeps = {}): E
       return change;
     },
   };
-  const remove: ExecOperation<ProfileRemoveInput, ProfileChange, ProfileChange> = {
+  const remove: ExecuteOperation<ProfileRemoveInput, ProfileChange, ProfileChange> = {
     id: "profiles.remove",
     summary: "Remove a user launch profile. Reserved profiles cannot be removed.",
     access: "agent",

@@ -404,7 +404,7 @@ function parseNaturalLanguageAskTarget(
 function parseRuntimeProfileFlag(value: string): string {
   const reserved = normalizeReservedRuntimeProfileId(value);
   if (reserved) return reserved;
-  // A user profile (added with `scout exec profiles.add`). The runtime owns the
+  // A user profile (added with `scout execute profiles.add`). The runtime owns the
   // list and answers `unknown runtime profile` for a name it does not know.
   const profile = normalizeAgentSelectorSegment(value);
   if (!profile) {

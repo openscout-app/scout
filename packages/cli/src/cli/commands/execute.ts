@@ -2,21 +2,21 @@ import {
   requestScoutBrokerJson,
   resolveLocalBrokerSocketPathForBaseUrl,
 } from "@openscout/runtime/broker-api";
-import type { ExecCatalog, ExecResult } from "@openscout/runtime";
+import type { ExecuteCatalog, ExecuteResult } from "@openscout/runtime";
 import type { ScoutCommandContext } from "../context.ts";
 import { defaultScoutContextDirectory } from "../context.ts";
 import { ScoutCliError } from "../errors.ts";
 import { resolveScoutBrokerUrl } from "../../lib/core/broker/url.ts";
 import { resolveScoutSenderId } from "../../lib/core/broker/sender.ts";
 
-export function renderExecCommandHelp(): string {
+export function renderExecuteCommandHelp(): string {
   return [
-    "Usage: scout exec                                  List the operations exec can run",
-    "       scout exec <op> [key=value ...] [options]  Run one",
-    "       scout exec <op> '<json>' | -               Args as a JSON object, or - to read it from stdin",
-    "       scout exec <op> --help                     Show one operation's arguments",
+    "Usage: scout execute                                  List the operations execute can run",
+    "       scout execute <op> [key=value ...] [options]  Run one",
+    "       scout execute <op> '<json>' | -               Args as a JSON object, or - to read it from stdin",
+    "       scout execute <op> --help                     Show one operation's arguments",
     "",
-    "exec is Scout's one action verb. Reads go through `query`; actions run here.",
+    "execute is Scout's one action verb. Reads go through `query`; actions run here.",
     "",
     "  --dry-run          Show the change without making it",
     "  --request-id <id>  Make a retry safe: the same id and args return the first outcome",
@@ -24,11 +24,11 @@ export function renderExecCommandHelp(): string {
     "  --json             Emit machine-readable JSON",
     "",
     "Example:",
-    "  scout exec profiles.add id=review-bot runtime=claude/opus/high --dry-run",
+    "  scout execute profiles.add id=review-bot runtime=claude/opus/high --dry-run",
   ].join("\n");
 }
 
-export interface ScoutExecCommandOptions {
+export interface ScoutExecuteCommandOptions {
   op?: string;
   args?: Record<string, unknown>;
   readArgsFromStdin: boolean;
@@ -55,8 +55,8 @@ function parseKeyValue(token: string): [string, unknown] {
   return [key, raw];
 }
 
-export function parseExecCommandOptions(args: string[]): ScoutExecCommandOptions {
-  const options: ScoutExecCommandOptions = { readArgsFromStdin: false, dryRun: false, help: false };
+export function parseExecuteCommandOptions(args: string[]): ScoutExecuteCommandOptions {
+  const options: ScoutExecuteCommandOptions = { readArgsFromStdin: false, dryRun: false, help: false };
   let pairs: Record<string, unknown> | undefined;
   let json: Record<string, unknown> | undefined;
   for (let i = 0; i < args.length; i += 1) {
@@ -74,7 +74,7 @@ export function parseExecCommandOptions(args: string[]): ScoutExecCommandOptions
       const { value, next } = flagValue(args, i, token, "--as");
       options.as = value; i = next; continue;
     }
-    if (token.startsWith("--")) throw new ScoutCliError(`unknown option ${token}; see scout exec --help`);
+    if (token.startsWith("--")) throw new ScoutCliError(`unknown option ${token}; see scout execute --help`);
     if (options.op === undefined) { options.op = token.trim(); continue; }
     if (token === "-") { options.readArgsFromStdin = true; continue; }
     if (token.trimStart().startsWith("{")) {
@@ -114,27 +114,27 @@ async function readStdinText(): Promise<string> {
   return Buffer.concat(chunks).toString("utf8");
 }
 
-type ExecErrorBody = { ok: false; error: string; message?: string; field?: string };
+type ExecuteErrorBody = { ok: false; error: string; message?: string; field?: string };
 
-function isExecErrorBody(value: unknown): value is ExecErrorBody {
+function isExecuteErrorBody(value: unknown): value is ExecuteErrorBody {
   return Boolean(value && typeof value === "object" && (value as { ok?: unknown }).ok === false
     && typeof (value as { error?: unknown }).error === "string");
 }
 
-export function renderExecCatalogText(catalog: ExecCatalog): string {
-  if (catalog.operations.length === 0) return "No exec operations are registered.";
+export function renderExecuteCatalogText(catalog: ExecuteCatalog): string {
+  if (catalog.operations.length === 0) return "No execute operations are registered.";
   const width = Math.max(...catalog.operations.map((entry) => entry.op.length));
   return [
-    "Operations (scout exec <op> --help for arguments):",
+    "Operations (scout execute <op> --help for arguments):",
     ...catalog.operations.map((entry) =>
       `  ${entry.op.padEnd(width)}  ${entry.summary}${entry.access === "operator" ? " [operator]" : ""}`),
   ].join("\n");
 }
 
-export function renderExecOperationHelp(entry: ExecCatalog["operations"][number]): string {
+export function renderExecuteOperationHelp(entry: ExecuteCatalog["operations"][number]): string {
   const schema = entry.args as { properties?: Record<string, { type?: unknown; description?: string }>; required?: string[] };
   const required = new Set(schema.required ?? []);
-  const lines = [`scout exec ${entry.op}`, "", entry.summary, "", "Arguments:"];
+  const lines = [`scout execute ${entry.op}`, "", entry.summary, "", "Arguments:"];
   for (const [name, property] of Object.entries(schema.properties ?? {})) {
     const type = typeof property.type === "string" ? property.type : "value";
     lines.push(`  ${name}=<${type}>${required.has(name) ? "" : " (optional)"}${property.description ? `  ${property.description}` : ""}`);
@@ -143,13 +143,13 @@ export function renderExecOperationHelp(entry: ExecCatalog["operations"][number]
   return lines.join("\n");
 }
 
-function renderExecResultText(result: ExecResult): string {
+function renderExecuteResultText(result: ExecuteResult): string {
   const body = result.dryRun ? result.preview : result.result;
   const head = result.dryRun ? `${result.op} (dry run, nothing changed)` : `${result.op} done`;
   return `${head}\n${JSON.stringify(body, null, 2)}`;
 }
 
-export async function runExecCommand(
+export async function runExecuteCommand(
   context: ScoutCommandContext,
   args: string[],
   deps: {
@@ -158,9 +158,9 @@ export async function runExecCommand(
     readStdin?: () => Promise<string>;
   } = {},
 ): Promise<void> {
-  const options = parseExecCommandOptions(args);
+  const options = parseExecuteCommandOptions(args);
   if (options.help && !options.op) {
-    context.output.writeText(renderExecCommandHelp());
+    context.output.writeText(renderExecuteCommandHelp());
     return;
   }
   const brokerUrl = (deps.resolveBrokerUrl ?? resolveScoutBrokerUrl)();
@@ -168,34 +168,34 @@ export async function runExecCommand(
     requestScoutBrokerJson<T>(url, path, { ...init, socketPath: resolveLocalBrokerSocketPathForBaseUrl(url, context.env) }));
 
   if (!options.op || options.help) {
-    const catalog = await request<ExecCatalog>(brokerUrl, "/v1/exec", { method: "GET" });
+    const catalog = await request<ExecuteCatalog>(brokerUrl, "/v1/execute", { method: "GET" });
     if (!options.op) {
-      context.output.writeValue(catalog, renderExecCatalogText);
+      context.output.writeValue(catalog, renderExecuteCatalogText);
       return;
     }
     const entry = catalog.operations.find((candidate) => candidate.op === options.op);
-    if (!entry) throw new ScoutCliError(`unknown exec operation "${options.op}"; run scout exec to list them`);
-    context.output.writeValue(entry, renderExecOperationHelp);
+    if (!entry) throw new ScoutCliError(`unknown execute operation "${options.op}"; run scout execute to list them`);
+    context.output.writeValue(entry, renderExecuteOperationHelp);
     return;
   }
 
-  const execArgs = options.readArgsFromStdin
+  const executeArgs = options.readArgsFromStdin
     ? parseJsonArgs(await (deps.readStdin ?? readStdinText)())
     : options.args ?? {};
   const requesterId = await resolveScoutSenderId(options.as ?? null, defaultScoutContextDirectory(context), context.env);
-  const result = await request<ExecResult | ExecErrorBody>(brokerUrl, "/v1/exec", {
+  const result = await request<ExecuteResult | ExecuteErrorBody>(brokerUrl, "/v1/execute", {
     method: "POST",
     body: {
       op: options.op,
-      args: execArgs,
+      args: executeArgs,
       ...(options.dryRun ? { dryRun: true } : {}),
       ...(options.requestId ? { requestId: options.requestId } : {}),
       requesterId,
     },
-    acceptErrorJson: isExecErrorBody,
+    acceptErrorJson: isExecuteErrorBody,
   });
-  if (isExecErrorBody(result)) {
-    throw new ScoutCliError(`exec ${options.op}: ${result.message ?? result.error}${result.field ? ` (${result.field})` : ""}`);
+  if (isExecuteErrorBody(result)) {
+    throw new ScoutCliError(`execute ${options.op}: ${result.message ?? result.error}${result.field ? ` (${result.field})` : ""}`);
   }
-  context.output.writeValue(result, renderExecResultText);
+  context.output.writeValue(result, renderExecuteResultText);
 }

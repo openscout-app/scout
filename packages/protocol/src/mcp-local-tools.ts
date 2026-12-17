@@ -22,7 +22,7 @@ export const SCOUT_MCP_APP_BACKING_TOOLS = [
 // coding sessions (excludes `scua_*` desktop/browser computer-use tools).
 export const SCOUT_MCP_LOCAL_COORDINATION_TOOLS = [
   "whoami", "feedback_send", "host_list", "agent_search", "agent_resolve",
-  "ask", "work_start", "reply", "current_reply_context", "flight_get", "wait", "exec",
+  "ask", "work_start", "reply", "current_reply_context", "flight_get", "wait", "execute",
   "message_inbox", "message_channel", "broker_feed", "attachment_read", "show", "announce",
   "room_convene", "room_convene_status", "room_read", "room_say",
   "session_attach_current", "session_radar", "session_peek",
@@ -48,14 +48,14 @@ export const SCOUT_MCP_LOCAL_COMPUTER_TOOLS = [
 ] as const;
 
 // Minimal 6-tool coordination profile: 4 action verbs, the generic action verb
-// (`exec`, whose operations grow without new tools) and the read-only
+// (`execute`, whose operations grow without new tools) and the read-only
 // query/brief surface (`query`). Composes with `computer` or optional groups.
 export const SCOUT_MCP_LOCAL_LEAN_TOOLS = [
   "ask",
   "reply",
   "wait",
   "show",
-  "exec",
+  "execute",
   "query",
 ] as const;
 

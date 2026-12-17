@@ -71,8 +71,8 @@ import { BrokerBusyError } from "./broker-storage-pressure.js";
 import { brokerAttributionFor, brokerAttributionFromMetadata, brokerAttributionParentForRef, brokerAttributionRequiresOperator, brokerPersonActorIds, SenderUnverifiedError } from "./broker-attribution.js";
 import { createHash } from "node:crypto";
 import { BrokerRequestReceipts, ProvenRequestFailure } from "./broker-request-receipts.js";
-import { ExecOperationError, ExecRegistry, parseExecRequest } from "./exec-operations.js";
-import { createProfileExecOperations } from "./exec-profile-operations.js";
+import { ExecuteOperationError, ExecuteRegistry, parseExecuteRequest } from "./execute-operations.js";
+import { createProfileExecuteOperations } from "./execute-profile-operations.js";
 import { hasRetiredEndpointRegistration } from "./broker-endpoint-selection.js";
 import { handleBrokerAccessRoute, type BrokerAccessHttpDeps } from "./broker-access-http-routes.js";
 import { handleBrokerMcpEvents } from "./broker-mcp-event-routes.js";
@@ -422,8 +422,8 @@ export type BrokerHttpRouterDeps = {
   runtime: BrokerHttpRuntime;
   attributionSnapshot?: () => RuntimeSnapshot;
   requestReceipts?: BrokerRequestReceipts;
-  /** Actions reachable through `exec`. Defaults to Scout's built-in operations. */
-  execRegistry?: ExecRegistry;
+  /** Actions reachable through `execute`. Defaults to Scout's built-in operations. */
+  executeRegistry?: ExecuteRegistry;
   readFlight?: (id: string) => Promise<FlightRecord | undefined>;
   readMessage?: (id: string) => Promise<MessageRecord | undefined>;
   readHistoricalInvocationSnapshot?: (id: string) => Promise<{ invocation: InvocationRequest | null; flight: FlightRecord | null; deliveries: DeliveryIntent[] }>;
@@ -827,7 +827,7 @@ export function createBrokerHttpRouter(
   } = deps;
 
   const requestReceipts = deps.requestReceipts ?? new BrokerRequestReceipts();
-  const execRegistry = deps.execRegistry ?? new ExecRegistry(createProfileExecOperations());
+  const executeRegistry = deps.executeRegistry ?? new ExecuteRegistry(createProfileExecuteOperations());
   const readRepoDiff = createRepoDiffReadHandler(deps.readRepoDiff);
   const readSessionMaterials = createSessionMaterialsRead({ nodeId, readCache: deps.readObservedSessionCache,
     readEndpoints: runtime.peek ? () => runtime.peek!().endpoints : undefined });
@@ -4792,10 +4792,10 @@ export function createBrokerHttpRouter(
     const result = await readSessionBrief(url); json(response, result.status, result.body); return;
   }
 
-  // `exec`: Scout's one generic action verb. `GET` lists the operations;
+  // `execute`: Scout's one generic action verb. `GET` lists the operations;
   // `POST { op, args?, dryRun?, requestId?, requesterId? }` runs one. Local
   // callers only, like the brief: no remote, guest, scoped, peer or browser.
-  const execCallerRefused = (): boolean => {
+  const executeCallerRefused = (): boolean => {
     const tc = request.transportContext;
     return !tc
       || tc.transport === "remote"
@@ -4807,31 +4807,31 @@ export function createBrokerHttpRouter(
       || request.headers["x-forwarded-for"] !== undefined
       || request.headers["origin"] !== undefined;
   };
-  if (method === "GET" && url.pathname === "/v1/exec") {
-    if (execCallerRefused()) { json(response, 403, { error: "forbidden" }); return; }
-    json(response, 200, execRegistry.catalog());
+  if (method === "GET" && url.pathname === "/v1/execute") {
+    if (executeCallerRefused()) { json(response, 403, { error: "forbidden" }); return; }
+    json(response, 200, executeRegistry.catalog());
     return;
   }
-  if (method === "POST" && url.pathname === "/v1/exec") {
-    if (execCallerRefused()) { json(response, 403, { error: "forbidden" }); return; }
+  if (method === "POST" && url.pathname === "/v1/execute") {
+    if (executeCallerRefused()) { json(response, 403, { error: "forbidden" }); return; }
     try {
       const body = await readRequestBody<Record<string, unknown>>(request, { maxBytes: 64 * 1024 });
       const { requesterId, ...rest } = (body && typeof body === "object" && !Array.isArray(body) ? body : {}) as Record<string, unknown>;
       if (requesterId !== undefined && typeof requesterId !== "string") {
-        throw new ExecOperationError("invalid_request", "requesterId must be a string", { field: "requesterId" });
+        throw new ExecuteOperationError("invalid_request", "requesterId must be a string", { field: "requesterId" });
       }
-      const execRequest = parseExecRequest(rest);
+      const executeRequest = parseExecuteRequest(rest);
       const actorId = attributedActorId(requesterId as string | undefined);
       const context = { actorId, operator: brokerAttributionRequiresOperator(request.transportContext) };
-      const run = () => execRegistry.run(execRequest, context);
+      const run = () => executeRegistry.run(executeRequest, context);
       // A requestId makes a write safe to retry: the same key and content return
       // the first outcome instead of running again. Dry runs never reserve a key.
-      const result = execRequest.requestId && !execRequest.dryRun
-        ? await requestReceipts.run(actorId, execRequest.requestId, `exec:${execRequest.op.trim()}`, { op: execRequest.op.trim(), args: execRequest.args ?? {} }, run)
+      const result = executeRequest.requestId && !executeRequest.dryRun
+        ? await requestReceipts.run(actorId, executeRequest.requestId, `execute:${executeRequest.op.trim()}`, { op: executeRequest.op.trim(), args: executeRequest.args ?? {} }, run)
         : await run();
       json(response, 200, result);
     } catch (error) {
-      if (error instanceof ExecOperationError) { json(response, error.status, error.toJSON()); return; }
+      if (error instanceof ExecuteOperationError) { json(response, error.status, error.toJSON()); return; }
       if (error instanceof SenderUnverifiedError) { json(response, 403, { ok: false, error: "sender_unverified", message: error.message }); return; }
       badRequest(response, error);
     }

@@ -22,7 +22,7 @@ export function setBrokerRuntimeProfilePresetSource(source?: () => readonly Runt
 }
 
 /**
- * A user launch profile (`runtimePresets`, added with `exec profiles.add`).
+ * A user launch profile (`runtimePresets`, added with `execute profiles.add`).
  * Reserved profiles always win: a preset id may not take a reserved name.
  */
 function resolveUserRuntimeProfile(profileId: string): BrokerRuntimeProfile | null {

@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 
-import { EXEC_TOOL_DESCRIPTION, registerExecTool } from "./exec-tool.ts";
+import { EXECUTE_TOOL_DESCRIPTION, registerExecuteTool } from "./execute-tool.ts";
 
 type Handler = (input: Record<string, unknown>) => Promise<{ isError?: boolean; content: Array<{ text: string }>; structuredContent?: unknown }>;
 
@@ -11,30 +11,30 @@ function register(response: unknown) {
   const server = {
     registerTool: (toolName: string, _config: unknown, fn: Handler) => { name = toolName; handler = fn; },
   };
-  registerExecTool(server as never, {
+  registerExecuteTool(server as never, {
     resolveBrokerUrl: () => "http://127.0.0.1:43110",
     resolveRequesterId: async (cwd) => `agent@${cwd ?? "default"}`,
     request: async <T>(_url: string, path: string, init: { method: "GET" | "POST"; body?: unknown }) => {
       calls.push({ path, method: init.method, ...(init.body !== undefined ? { body: init.body } : {}) });
       return (init.method === "GET"
-        ? { schema: "scout.exec-catalog/v1", operations: [{ op: "profiles.add", summary: "Add a launch profile.", access: "agent", args: { type: "object" } }] }
+        ? { schema: "scout.execute-catalog/v1", operations: [{ op: "profiles.add", summary: "Add a launch profile.", access: "agent", args: { type: "object" } }] }
         : response) as T;
     },
   });
   return { name, handler: handler!, calls };
 }
 
-describe("exec MCP tool", () => {
-  test("registers as exec and never points callers at another tool", () => {
-    expect(register({}).name).toBe("exec");
-    expect(EXEC_TOOL_DESCRIPTION).toContain("exec({})");
-    expect(EXEC_TOOL_DESCRIPTION).not.toMatch(/`query`|scout_query/u);
+describe("execute MCP tool", () => {
+  test("registers as execute and never points callers at another tool", () => {
+    expect(register({}).name).toBe("execute");
+    expect(EXECUTE_TOOL_DESCRIPTION).toContain("execute({})");
+    expect(EXECUTE_TOOL_DESCRIPTION).not.toMatch(/`query`|scout_query/u);
   });
 
-  test("exec({}) returns the catalog", async () => {
+  test("execute({}) returns the catalog", async () => {
     const { handler, calls } = register({});
     const result = await handler({});
-    expect(calls).toEqual([{ path: "/v1/exec", method: "GET" }]);
+    expect(calls).toEqual([{ path: "/v1/execute", method: "GET" }]);
     expect(result.isError).toBeUndefined();
     expect(result.content[0]!.text).toContain("- profiles.add: Add a launch profile.");
     expect(result.structuredContent).toMatchObject({ ok: true, operations: [{ op: "profiles.add" }] });
@@ -52,7 +52,7 @@ describe("exec MCP tool", () => {
     const { handler, calls } = register({ ok: true, op: "profiles.add", dryRun: false, result: { action: "add", id: "review-bot" } });
     const result = await handler({ op: "profiles.add", args: { id: "review-bot", runtime: "codex" }, requestId: "k1", currentDirectory: "/code" });
     expect(calls).toEqual([{
-      path: "/v1/exec",
+      path: "/v1/execute",
       method: "POST",
       body: { op: "profiles.add", args: { id: "review-bot", runtime: "codex" }, requestId: "k1", requesterId: "agent@/code" },
     }]);
@@ -61,10 +61,10 @@ describe("exec MCP tool", () => {
   });
 
   test("returns a refusal as a tool error with its structure", async () => {
-    const { handler } = register({ ok: false, error: "unknown_operation", message: 'unknown exec operation "profiles.ad"', field: "op" });
+    const { handler } = register({ ok: false, error: "unknown_operation", message: 'unknown execute operation "profiles.ad"', field: "op" });
     const result = await handler({ op: "profiles.ad", dryRun: true });
     expect(result.isError).toBe(true);
-    expect(result.content[0]!.text).toBe('exec profiles.ad error: unknown exec operation "profiles.ad" (op)');
+    expect(result.content[0]!.text).toBe('execute profiles.ad error: unknown execute operation "profiles.ad" (op)');
     expect(result.structuredContent).toMatchObject({ ok: false, error: "unknown_operation" });
   });
 });

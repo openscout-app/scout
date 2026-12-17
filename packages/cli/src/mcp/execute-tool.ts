@@ -1,11 +1,11 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { requestScoutBrokerJson } from "@openscout/runtime/client";
-import type { ExecCatalog, ExecResult } from "@openscout/runtime";
+import type { ExecuteCatalog, ExecuteResult } from "@openscout/runtime";
 
-type ExecErrorBody = { ok: false; error: string; message?: string; field?: string };
+type ExecuteErrorBody = { ok: false; error: string; message?: string; field?: string };
 
-export interface ExecToolDeps {
+export interface ExecuteToolDeps {
   resolveBrokerUrl: () => string;
   /** The caller's sender id, resolved per call. */
   resolveRequesterId: (currentDirectory?: string) => Promise<string>;
@@ -16,14 +16,14 @@ export interface ExecToolDeps {
   ) => Promise<T>;
 }
 
-function isExecErrorBody(value: unknown): value is ExecErrorBody {
+function isExecuteErrorBody(value: unknown): value is ExecuteErrorBody {
   return Boolean(value && typeof value === "object" && (value as { ok?: unknown }).ok === false
     && typeof (value as { error?: unknown }).error === "string");
 }
 
-export const EXEC_TOOL_DESCRIPTION = [
-  "Run one Scout action by name: exec({ op, args }). Call exec({}) first for the catalog of operations and their argument schemas.",
-  "exec is for changes, not reads. Pass dryRun: true to see a change without making it,",
+export const EXECUTE_TOOL_DESCRIPTION = [
+  "Run one Scout action by name: execute({ op, args }). Call execute({}) first for the catalog of operations and their argument schemas.",
+  "execute is for changes, not reads. Pass dryRun: true to see a change without making it,",
   "and a requestId to make a retry safe (the same id and args return the first outcome).",
 ].join(" ");
 
@@ -31,22 +31,22 @@ function text(value: string) {
   return [{ type: "text" as const, text: value }];
 }
 
-function catalogText(catalog: ExecCatalog): string {
+function catalogText(catalog: ExecuteCatalog): string {
   return [
-    "exec operations (call exec({ op, args })):",
+    "execute operations (call execute({ op, args })):",
     ...catalog.operations.map((entry) => `- ${entry.op}${entry.access === "operator" ? " [operator]" : ""}: ${entry.summary}\n  args: ${JSON.stringify(entry.args)}`),
   ].join("\n");
 }
 
-export function registerExecTool(server: McpServer, deps: ExecToolDeps): void {
+export function registerExecuteTool(server: McpServer, deps: ExecuteToolDeps): void {
   const request = deps.request ?? (<T>(brokerUrl: string, path: string, init: { method: "GET" | "POST"; body?: unknown; signal?: AbortSignal; acceptErrorJson?: (value: unknown) => value is T }) =>
     requestScoutBrokerJson<T>(brokerUrl, path, init));
 
   server.registerTool(
-    "exec",
+    "execute",
     {
-      title: "Exec · run one Scout action by name",
-      description: EXEC_TOOL_DESCRIPTION,
+      title: "Execute · run one Scout action by name",
+      description: EXECUTE_TOOL_DESCRIPTION,
       inputSchema: z.object({
         op: z.string().trim().min(1).max(128).optional().describe("Operation id, such as profiles.add. Omit for the catalog."),
         args: z.record(z.string(), z.unknown()).optional().describe("The operation's arguments, as listed in the catalog."),
@@ -65,14 +65,14 @@ export function registerExecTool(server: McpServer, deps: ExecToolDeps): void {
       const brokerUrl = deps.resolveBrokerUrl();
       if (!input.op) {
         if (input.args || input.dryRun || input.requestId) {
-          const message = "args, dryRun and requestId need an op; call exec({}) for the catalog";
-          return { isError: true, content: text(`exec error: ${message}`), structuredContent: { ok: false, error: "invalid_request", message, field: "op" } };
+          const message = "args, dryRun and requestId need an op; call execute({}) for the catalog";
+          return { isError: true, content: text(`execute error: ${message}`), structuredContent: { ok: false, error: "invalid_request", message, field: "op" } };
         }
-        const catalog = await request<ExecCatalog>(brokerUrl, "/v1/exec", { method: "GET", signal: AbortSignal.timeout(10_000) });
+        const catalog = await request<ExecuteCatalog>(brokerUrl, "/v1/execute", { method: "GET", signal: AbortSignal.timeout(10_000) });
         return { content: text(catalogText(catalog)), structuredContent: { ok: true, ...catalog } };
       }
       const requesterId = await deps.resolveRequesterId(input.currentDirectory);
-      const result = await request<ExecResult | ExecErrorBody>(brokerUrl, "/v1/exec", {
+      const result = await request<ExecuteResult | ExecuteErrorBody>(brokerUrl, "/v1/execute", {
         method: "POST",
         body: {
           op: input.op,
@@ -82,12 +82,12 @@ export function registerExecTool(server: McpServer, deps: ExecToolDeps): void {
           requesterId,
         },
         signal: AbortSignal.timeout(30_000),
-        acceptErrorJson: isExecErrorBody,
+        acceptErrorJson: isExecuteErrorBody,
       });
-      if (isExecErrorBody(result)) {
+      if (isExecuteErrorBody(result)) {
         return {
           isError: true,
-          content: text(`exec ${input.op} error: ${result.message ?? result.error}${result.field ? ` (${result.field})` : ""}`),
+          content: text(`execute ${input.op} error: ${result.message ?? result.error}${result.field ? ` (${result.field})` : ""}`),
           structuredContent: result,
         };
       }

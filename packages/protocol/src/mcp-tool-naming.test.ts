@@ -44,7 +44,7 @@ describe("MCP tool naming canon", () => {
   });
 
   test("the lean profile is the six one-word CLI verbs", () => {
-    expect([...SCOUT_MCP_LOCAL_LEAN_TOOLS]).toEqual(["ask", "reply", "wait", "show", "exec", "query"]);
+    expect([...SCOUT_MCP_LOCAL_LEAN_TOOLS]).toEqual(["ask", "reply", "wait", "show", "execute", "query"]);
     for (const tool of SCOUT_MCP_LOCAL_LEAN_TOOLS) {
       expect(SCOUT_MCP_BLESSED_BARE_VERBS as readonly string[]).toContain(tool);
     }

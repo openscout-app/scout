@@ -56,8 +56,8 @@ export const SCOUT_COMMANDS: ScoutCommandRegistration[] = [
   { name: "route", summary: "Deprecated alias for where", canonicalName: "where", status: "deprecated", hidden: true, deprecationMessage: "`scout route` is deprecated; use `scout where`." },
   { name: "search", summary: "Past harness sessions — explicit index → FTS (prefer over grepping ~/.codex|claude|kimi|gemini)" },
   {
-    name: "exec",
-    summary: "Run one Scout action by name (exec with no op lists them)",
+    name: "execute",
+    summary: "Run one Scout action by name (execute with no op lists them)",
     grammar: { flags: "--as= --dry-run --request-id=" },
   },
   {
