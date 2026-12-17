@@ -22,7 +22,7 @@ export function renderScoutExtensionLines(installed: ScoutExtension[]): string {
 const DETAIL_COMMAND_GROUPS: ReadonlyArray<{ title: string; commands: readonly string[] }> = [
   {
     title: "Coordinate & Swarms",
-    commands: ["ask", "work", "reply", "wait", "flight", "work-retry", "prompt", "run", "decision", "track"],
+    commands: ["ask", "work", "reply", "wait", "flight", "work-retry", "prompt", "run", "exec", "decision", "track"],
   },
   {
     title: "Observe & Inspect",

@@ -94,6 +94,7 @@ export type ScoutCommandName =
   | "where"
   | "locate"
   | "query"
+  | "exec"
   | "search"
   | "scope"
   | "send"
@@ -279,6 +280,8 @@ export async function loadScoutCommandHandler(name: ScoutCommandName): Promise<S
       return (await import("./locate.ts")).runLocateCommand;
     case "query":
       return (await import("./query.ts")).runQueryCommand;
+    case "exec":
+      return (await import("./exec.ts")).runExecCommand;
     case "search":
       return (await import("./search.ts")).runSearchCommand;
     case "scope":
