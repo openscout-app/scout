@@ -4069,6 +4069,7 @@ const artifactsHtml = wrapHtml("Scout MCP", artifactsJs);
 const showPreviewHtml = wrapHtml("Scout Show Preview", showPreviewJs);
 const radarHtml = wrapHtml("Scout Radar & Mesh", radarJs, `
 .brief .tail-kind { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.brief .tail-kind .tone-run { color: var(--s-ink-1); }
 .brief summary { cursor: pointer; color: var(--s-ink-2); }
 .brief summary:hover { color: var(--s-ink-1); }
 `);
