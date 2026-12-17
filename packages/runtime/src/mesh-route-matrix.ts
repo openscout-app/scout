@@ -97,6 +97,11 @@ const MESH_ROUTE_MATRIX: Record<string, MeshRouteTier> = {
   // loopback-only; this is the narrow twin a peer's Network view may read.
   "GET /v1/mesh/node-state": "observe",
   "GET /v1/mesh/snapshot": "observe",
+  // Fleet replication: this node's Spine change stream filtered to shared
+  // records (shared conversations, their members and this node's messages,
+  // its node and actor cards). Read-only; the handler also requires a
+  // verified peer signature on remote transport.
+  "GET /v1/mesh/changes/stream": "observe",
 
   // ── control: mesh peer write/forwarding surface ─────────────────────────
   // Alias resolution is an RPC-style POST read; the matrix reserves observe
@@ -159,6 +164,8 @@ const MESH_ROUTE_MATRIX: Record<string, MeshRouteTier> = {
   // ── local: machine-local bind flip (handler also refuse-remote, §11.5/§11.9)
   "POST /v1/mesh/bind": "local",
   "GET /v1/mesh/diagnostics": "local",
+  "GET /v1/mesh/peer-links": "local",
+  "GET /v1/mesh/peer-mirror": "local",
   "POST /v1/mesh/ping": "local",
   "GET /v1/mesh/bridge": "local",
   "POST /v1/mesh/bridge/config": "local",

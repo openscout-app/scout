@@ -84,6 +84,7 @@ import { handleBrokerAccessRoute, type BrokerAccessHttpDeps } from "./broker-acc
 import { handleBrokerMcpEvents } from "./broker-mcp-event-routes.js";
 import type { BrokerMcpEvents } from "./broker-mcp-events.js";
 import { handleBrokerMeshApprovalsRoute, type MeshApprovalsHttpDeps } from "./mesh-approvals.js";
+import { handleBrokerMeshPeerLinkRoute, type MeshPeerLinkHttpDeps } from "./mesh-peer-link.js";
 import type { IntegrationSlackEvents } from "./integration-slack-events.js";
 import type { IntegrationSlackDeliveryService } from "./integration-slack-delivery.js";
 import { BrokerIntegrationSetupService, IntegrationSetupError } from "./broker-integration-setup.js";
@@ -532,6 +533,8 @@ export type BrokerHttpRouterDeps = {
   mcpEvents?: BrokerMcpEvents;
   /** Cross-machine approvals: share this machine's with chosen peers, watch theirs. */
   meshApprovals?: MeshApprovalsHttpDeps;
+  /** Fleet replication: serve this node's shared Spine changes, report peer links and the mirror. */
+  meshPeerLinks?: MeshPeerLinkHttpDeps;
   permissionService?: BrokerPermissionService;
   /** Where the permission rules and their record live; defaults to the operator's own files. */
   permissionFiles?: { policyPath: string; auditPath: string; credentialsPath?: string };
@@ -2105,6 +2108,9 @@ export function createBrokerHttpRouter(
 
   if (url.pathname.startsWith("/v1/mesh/approvals/") || url.pathname.startsWith("/v1/approvals/remote")) {
     if (await handleBrokerMeshApprovalsRoute(request, response, url, method, deps.meshApprovals ?? {})) return;
+  }
+  if (url.pathname === "/v1/mesh/changes/stream" || url.pathname.startsWith("/v1/mesh/peer-")) {
+    if (await handleBrokerMeshPeerLinkRoute(request, response, url, method, deps.meshPeerLinks ?? {})) return;
   }
   if (method === "GET" && url.pathname === "/v1/mesh/diagnostics") {
     const context = request.transportContext;

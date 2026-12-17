@@ -410,6 +410,8 @@ import { targetSkills } from "./broker-skills.js";
 import { handleSpineNodeRequest } from "./spine/http.js";
 import { CHANNEL_INVITE_COMMAND_KINDS, createBrokerHttpRouter, type BrokerHttpRouterDeps } from "./broker-http-router.js";
 import { createSpineDaemonBridge } from "./spine/daemon-bridge.js";
+import { SpinePeerMirror } from "./spine/peer-mirror.js";
+import { createMeshPeerLinks } from "./mesh-peer-link.js";
 import { assertSafeJournalPath } from "./spine/path-safety.js";
 import { BrokerRequestReceipts, ProvenRequestFailure, RetryablePreEffectFailure } from "./broker-request-receipts.js";
 import { resolveSessionWorkspace } from "./agent-workspace.js";
@@ -4938,6 +4940,22 @@ const meshApprovalWatch = createMeshApprovalWatch({
   }),
 });
 
+// Fleet replication (step 1): one change stream per trusted peer, mirrored
+// read-only into this node's Spine. OPENSCOUT_MESH_PEER_LINKS=0 turns the
+// reading side off; the observe-tier stream is served either way.
+const spinePeerMirror = new SpinePeerMirror(spineBridge.kernel.writer);
+const meshPeerLinks = process.env.OPENSCOUT_MESH_PEER_LINKS === "0" ? null : createMeshPeerLinks({
+  peerFetch: daemonMeshPeerFetch,
+  mirror: spinePeerMirror,
+  listPeers: () => (trustedPeerStore?.listTrustedPeers() ?? []).flatMap((peer) => {
+    if (peer.revokedAt || !peer.nodeId || peer.nodeId === nodeId) return [];
+    if (peer.expiresAt && peer.expiresAt <= Date.now()) return [];
+    const node = runtime.node(peer.nodeId);
+    return [{ keyId: peer.keyId, nodeId: peer.nodeId, label: node?.name || peer.label, brokerUrl: node?.brokerUrl }];
+  }),
+  log: (message) => console.log(`[openscout-runtime] ${message}`),
+});
+
 async function forwardAttachmentHostRead(input: import("./host-web-request.js").HostWebRequest & { nodeId: string }): Promise<import("./host-web-request.js").HostWebResponse> {
   const authority = runtime.node(input.nodeId);
   if (!authority || authority.meshId !== meshId) {
@@ -6470,6 +6488,15 @@ const routeRequest = createBrokerHttpRouter({
       publishControlEvent(event);
     },
   }),
+  meshPeerLinks: {
+    changes: {
+      reader: spineBridge.kernel.reader,
+      subscribeHead: (listener) => spineBridge.kernel.writer.subscribeHead(listener),
+      localNodeId: nodeId,
+    },
+    links: meshPeerLinks ?? undefined,
+    mirror: spinePeerMirror,
+  },
   meshApprovals: {
     share: meshApprovalShare, watch: meshApprovalWatch,
     config: {
@@ -7396,6 +7423,7 @@ async function shutdownBroker(exitCode = 0, detail = "broker shutdown"): Promise
   storageMaintenance.stop();
   meshApprovalWatch.stop();
   meshApprovalShare.stop();
+  meshPeerLinks?.stop();
   await nativePermissions.close().catch(() => undefined);
   await slackWorkerSupervisor?.stop();
   await observerSupervisor.stop();
