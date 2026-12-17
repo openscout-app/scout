@@ -1,11 +1,12 @@
-import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { SCOUT_MCP_CORE_TOOL_CATALOG } from "@openscout/protocol";
+import { computeCoreToolCatalogDigest } from "@openscout/protocol";
 
 import { resolveCliVersionInfo } from "../../cli/version.ts";
+
+export { computeCoreToolCatalogDigest };
 
 export const HOST_MANIFEST_SCHEMA = "scout.host.manifest/v1" as const;
 
@@ -24,21 +25,6 @@ export type HostManifest = {
   bundledExtensions: Record<string, BundledExtensionManifestEntry>;
   source: "dist" | "live";
 };
-
-/**
- * Deterministic SHA-256 hex prefix (16 chars) over the canonical `mcp:core`
- * tool catalog. Shared between the local host manifest, the mesh bridge hello,
- * and the hosted gateway so drift between host and cloud is immediately visible.
- */
-export function computeCoreToolCatalogDigest(
-  catalog: ReadonlyArray<{ name: string; access: string }> = SCOUT_MCP_CORE_TOOL_CATALOG,
-): string {
-  const canonical = [...catalog]
-    .map((entry) => `${entry.name}:${entry.access}`)
-    .sort()
-    .join("\n");
-  return createHash("sha256").update(canonical).digest("hex").slice(0, 16);
-}
 
 function candidateManifestPaths(): string[] {
   const here = dirname(fileURLToPath(import.meta.url));

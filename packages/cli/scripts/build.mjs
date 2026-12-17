@@ -53,14 +53,17 @@ const hostManifestOutput = resolve(outputDirectory, "host-manifest.json");
 function computeCoreToolCatalogDigestFromSource() {
   const source = readFileSync(resolve(repoRoot, "packages", "protocol", "src", "mcp-core-tools.ts"), "utf8");
   const entries = [];
-  for (const match of source.matchAll(/\{\s*name:\s*"([^"]+)"[^}]*access:\s*"(read|write)"/g)) {
-    entries.push(`${match[1]}:${match[2]}`);
+  for (const match of source.matchAll(
+    /\{\s*name:\s*"([^"]+)"[^}]*access:\s*"(read|write)"[^}]*summary:\s*"((?:[^"\\]|\\.)*)"\s*\}/g,
+  )) {
+    const summary = JSON.parse(`"${match[3]}"`);
+    entries.push({ name: match[1], line: `${match[1]}|${match[2]}|${summary}` });
   }
   if (entries.length === 0) {
     throw new Error("Could not extract SCOUT_MCP_CORE_TOOL_CATALOG entries for host-manifest.json");
   }
-  entries.sort();
-  return createHash("sha256").update(entries.join("\n")).digest("hex").slice(0, 16);
+  entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+  return createHash("sha256").update(entries.map((entry) => entry.line).join("\n")).digest("hex").slice(0, 16);
 }
 
 function gitOutput(args) {
