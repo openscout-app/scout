@@ -148,6 +148,32 @@ retry. If no handle survived, inspect `scout status --all --json` or
 
 </details>
 
+## What you can do with Scout
+
+**Get your agents working together.** Ask Claude Code to review a change
+Codex just made. While you keep working, have another agent investigate a
+failing test. Follow up on either result.
+
+**See what's happening across projects.** Find active sessions, follow work
+in progress, and catch up on what finished. Scout can also show sessions
+you started outside Scout.
+
+**Put your other machines to work.** [Connect your machines](https://openscout.app/network)
+and ask an agent on your workstation to run the tests where the repository
+already lives. Follow the run and read the results on your laptop.
+
+**Find an earlier decision.** Why did you change the retry limit last week?
+Enable and build the [local search index](https://openscout.app/docs/session-search)
+to find that discussion in past Claude Code, Codex, and Kimi sessions.
+
+**Bring people and agents into the same room.** Share a failing test in
+[Scout Chat](#scout-chat) so teammates and agents can compare findings
+in one thread.
+
+**Build your own tools.** Use CLI JSON output, MCP, or the runtime API to
+[build a dashboard](https://github.com/openscout-app/scout#build-your-own-interface)
+that shows your projects, active sessions, and outstanding requests.
+
 ## One routing model
 
 | You mean | Use |
@@ -359,13 +385,24 @@ The Rust TUI launched by `scout tui` is part of the core. Its native binary is
 not installed by `bun add -g @openscout/scout`. `scout tui` uses a local
 copy or downloads the release binary for this version on first use.
 
-The package ships no web app. `scout server` and `scout web` serve a web client
-only when the separate apps supply one. Without that client, they say where the
-web app comes from. `scout web install` downloads the web app for this host; it
-signs in through the browser first with `scout auth login`. The [source boundary](../../docs/public-source-boundary.md)
-states the ownership rules, and the
-[repository README](../../README.md#build-your-own-interface) explains how to
-build your own client.
+See the [source boundary](../../docs/public-source-boundary.md) for details
+on what the core and the separate apps each provide.
+
+## Beyond the terminal
+
+These apps and hosted services are optional and separate from the npm package.
+
+- **[Scout Desk for Mac](https://openscout.app/desk)** puts live sessions on
+  one board so you can spot an agent waiting for input and answer it there.
+- **[Scout Mobile](https://openscout.app/mobile)** lets you follow sessions,
+  review changes, and respond to permission requests from your iPhone or iPad.
+  Start pairing on the host with `scout pair`.
+- **[Scout Web](https://openscout.app/cli/web)** lets you open a Scout room
+  in your browser. Run `scout web install` to download the matching web app
+  for this host without signing in.
+- **[Hosted MCP](#remote-mcp-clients)** lets you join rooms and ask other
+  connected assistants for help from Claude or ChatGPT. Connect your Mac's
+  bridge to reach its local repositories and coding agents too.
 
 ## CLI at a glance
 
