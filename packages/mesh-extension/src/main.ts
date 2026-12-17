@@ -8,6 +8,7 @@ import { runMeshGuestsCommand, MESH_GUESTS_HELP } from './mesh-guests.ts';
 import { runMeshAccessCommand, MESH_ACCESS_HELP } from './mesh-access.ts';
 import { runMeshApprovalsCommand, MESH_APPROVALS_HELP } from './mesh-approvals.ts';
 import { visibleMeshNodes } from '@openscout/runtime/mesh-peer-filter';
+import extensionManifest from '../package.json';
 
 export const HELP = `scout mesh — portable mesh extension (HTTP runtime client)
 
@@ -40,7 +41,7 @@ export async function run(args: string[], env: NodeJS.ProcessEnv = process.env) 
       let tools:'core'|string[]|undefined;
       if(rest.length){if(rest[0]!=='--tools'||!rest[1]||rest.length!==2)throw new Error('bridge accepts only --config and --tools');tools=rest[1]==='core'?'core':rest[1].split(',');}
       const launch=await bridgeLaunch(configFile,tools);
-      const handle=await startScoutMeshMcpBridge({client:launch.client,relayUrl:launch.relayUrl,token:launch.token,senderId:launch.config.sender??'bridge',currentDirectory:launch.currentDirectory,toolNames:launch.toolNames,eventsEnabled:launch.config.eventsEnabled,log:t=>console.error(t)});
+      const handle=await startScoutMeshMcpBridge({client:launch.client,relayUrl:launch.relayUrl,token:launch.token,senderId:launch.config.sender??'bridge',currentDirectory:launch.currentDirectory,toolNames:launch.toolNames,eventsEnabled:launch.config.eventsEnabled,cliVersion:extensionManifest.version,log:t=>console.error(t)});
       await new Promise<void>(resolve=>{
         let closing=false;
         const stop=()=>{if(closing)return;closing=true;clearInterval(parent);const deadline=setTimeout(()=>process.exit(1),5000);void handle.close().finally(()=>{clearTimeout(deadline);resolve();});};

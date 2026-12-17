@@ -6,7 +6,7 @@ import { principalSchema as mcpEventPrincipalSchema } from "./identity.ts";
 import { CoreHttpAdapter, selectCoreTools } from "./core-http-mcp.ts";
 import { RuntimeHttpClient } from "./http-client.ts";
 import type { McpEventPrincipal } from "@openscout/protocol";
-import { SCOUT_MCP_CORE_TOOL_NAMES } from "@openscout/protocol";
+import { computeCoreToolCatalogDigest, SCOUT_MCP_CORE_TOOL_NAMES } from "@openscout/protocol";
 
 import { watchMailboxNotifications } from "./mailbox-notifications.ts";
 
@@ -22,12 +22,15 @@ export interface McpBridgeBoundEnvelope {
 
 export interface McpWorkerBoundEnvelope {
   v: 1;
-  kind: "mcp_response" | "mcp_accepted" | "mcp_error" | "mcp_notify" | "bridge_ping";
+  kind: "mcp_response" | "mcp_accepted" | "mcp_error" | "mcp_notify" | "bridge_ping" | "bridge_hello";
   id: string;
   agent?: string;
   payload?: string;
   status?: number;
   message?: string;
+  cliVersion?: string;
+  catalogDigest?: string;
+  toolCount?: number;
 }
 
 export const SCOUT_MCP_CORE_TOOLS = SCOUT_MCP_CORE_TOOL_NAMES;
@@ -170,6 +173,10 @@ export interface ScoutMeshMcpBridgeOptions {
   toolNames: string[];
   client: RuntimeHttpClient;
   eventsEnabled?: boolean;
+  /** Version string advertised to the hosted relay via query params and `bridge_hello`. */
+  cliVersion?: string;
+  /** Override for the 16-hex `mcp:core` catalog digest; defaults to `computeCoreToolCatalogDigest()`. */
+  catalogDigest?: string;
   log?: (line: string) => void;
 }
 
@@ -185,8 +192,14 @@ const MAX_IDENTITY_INSTANCES = 16;
 const BRIDGE_PING_INTERVAL_MS = 20_000;
 const BRIDGE_STALE_MS = 60_000;
 
+export type BridgeHelloMetadata = {
+  cliVersion?: string;
+  catalogDigest?: string;
+  toolCount?: number;
+};
+
 /** The token rides in the Authorization header only: URLs end up in proxy and access logs. */
-export function resolveBridgeWebSocketUrl(relayUrl: string): string {
+export function resolveBridgeWebSocketUrl(relayUrl: string, meta?: BridgeHelloMetadata): string {
   const url = new URL(relayUrl);
   if (url.protocol === "https:") url.protocol = "wss:";
   if (url.protocol === "http:") url.protocol = "ws:";
@@ -194,6 +207,11 @@ export function resolveBridgeWebSocketUrl(relayUrl: string): string {
     url.pathname = `${url.pathname.replace(/\/$/, "")}/bridge`;
   }
   url.searchParams.delete("access_token");
+  if (meta?.cliVersion?.trim()) url.searchParams.set("cliVersion", meta.cliVersion.trim());
+  if (meta?.catalogDigest?.trim()) url.searchParams.set("catalogDigest", meta.catalogDigest.trim());
+  if (typeof meta?.toolCount === "number" && Number.isFinite(meta.toolCount)) {
+    url.searchParams.set("toolCount", String(meta.toolCount));
+  }
   return url.toString();
 }
 
@@ -287,7 +305,14 @@ export async function startScoutMeshMcpBridge(
     } finally { modernRequests.delete(envelope.id); }
   };
 
-  const wsUrl = resolveBridgeWebSocketUrl(options.relayUrl);
+  const catalogDigest = options.catalogDigest?.trim() || computeCoreToolCatalogDigest();
+  const cliVersion = options.cliVersion?.trim() || undefined;
+  const toolCount = options.toolNames.length;
+  const wsUrl = resolveBridgeWebSocketUrl(options.relayUrl, {
+    cliVersion,
+    catalogDigest,
+    toolCount,
+  });
 
   const scheduleReconnect = () => {
     const delay = Math.min(RECONNECT_MAX_DELAY_MS, 1_000 * 2 ** attempt)
@@ -361,7 +386,15 @@ export async function startScoutMeshMcpBridge(
       attempt = 0;
       lastFrameAt = Date.now();
       openedAt = Date.now();
-      log(`bridge: connected to relay (tools: ${options.toolNames.join(", ")}; authenticated relay principals only)`);
+      sendRaw({
+        v: 1,
+        kind: "bridge_hello",
+        id: "hello",
+        ...(cliVersion ? { cliVersion } : {}),
+        catalogDigest,
+        toolCount,
+      });
+      log(`bridge: connected to relay (tools: ${options.toolNames.join(", ")}; digest: ${catalogDigest}; authenticated relay principals only)`);
     });
     ws.addEventListener("message", (event) => {
       lastFrameAt = Date.now();
