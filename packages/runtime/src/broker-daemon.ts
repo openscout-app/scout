@@ -52,7 +52,30 @@ import { permissionDialogView } from "./agent-notification-builders.js";
 import { conversationIdForSession } from "./session-conversation.js";
 import { BrokerTaskReadyService, TaskReadyError, TaskReadyNotifier, prepareTaskReady, taskReadyEntered } from "./broker-task-ready.js";
 import { BrokerTaskService } from "./broker-tasks.js";
-import { REPLY_POINTS_CAPABILITY, SCOUT_TASKS_CAPABILITY, VERCEL_BOARD_ADAPTER_ID, flightSessionTrace, isValidCrewKey, normalizeCrewKey, type ControlEvent, type ScoutDeliverRequest } from "@openscout/protocol";
+import {
+  ActiveTurnTracker,
+  interruptEndpointTurn,
+  isInterruptibleLocalEndpoint,
+  steerEndpointTurn,
+  type TurnActuationResult,
+} from "./broker-turn-actuator.js";
+import { endpointMatchesTargetSession } from "./broker-endpoint-selection.js";
+import {
+  endpointMatchesTargetSessionAddress,
+  sessionHostNodeIds,
+} from "./runtime-session-address.js";
+import {
+  REPLY_POINTS_CAPABILITY,
+  SCOUT_TASKS_CAPABILITY,
+  VERCEL_BOARD_ADAPTER_ID,
+  flightSessionTrace,
+  isValidCrewKey,
+  normalizeCrewKey,
+  parseScoutSessionHostAddress,
+  scoutNodeMatchesSessionHost,
+  type ControlEvent,
+  type ScoutDeliverRequest,
+} from "@openscout/protocol";
 import { readAttachmentHostResponse } from "./attachment-host-response.js";
 import { AttachmentBlobStore } from "./attachment-blob-store.js";
 import { BrokerAttachmentService } from "./broker-attachment-service.js";
@@ -238,7 +261,6 @@ import {
   isLocalAgentSessionAliveAsync,
   invokeLocalAgentEndpoint,
   idleLocalStdioWorker,
-  interruptLocalAgent,
   listRelayAgentTmuxSessionOwners,
   listScoutLaunchedTmuxSessions,
   observeLocalAgentEndpointSession,
@@ -1083,6 +1105,32 @@ const meshBundleService = new BrokerMeshBundleService({
 });
 const applyMeshBundleDurably = meshBundleService.applyBundle;
 const activeInvocationTasks = new Map<string, Promise<void>>();
+const activeTurnTracker = new ActiveTurnTracker();
+const lastFlightInterruptReceipts = new Map<string, TurnActuationResult>();
+
+function recordFlightInterruptReceipt(flightId: string, receipt: TurnActuationResult): void {
+  lastFlightInterruptReceipts.set(flightId, receipt);
+  if (lastFlightInterruptReceipts.size > 512) {
+    const oldest = lastFlightInterruptReceipts.keys().next().value;
+    if (oldest) lastFlightInterruptReceipts.delete(oldest);
+  }
+}
+
+function brokerTurnActuatorDeps() {
+  return {
+    tracker: activeTurnTracker,
+    isUiFallbackAllowed: () => {
+      try {
+        return operatorHub.evaluateComputer(
+          { agent: "scout", local: true, identityVerified: true },
+          "live_desktop",
+        ).effect === "allow";
+      } catch {
+        return false;
+      }
+    },
+  };
+}
 const knownInvocations = new Map<string, InvocationRequest>(Object.entries(initialSnapshot.invocations));
 const meshHttpService = new BrokerMeshHttpService({
   recordAuthorityMessage: message => durableRecords.recordMessageUnderWriter(message, { dedupeExisting: true, localOnly: true, enqueueProjection: false }),
@@ -2596,14 +2644,100 @@ const externalSessionService = new BrokerExternalSessionService({
   postMessage: postConversationMessage,
 });
 
-async function interruptFlightSession(invocation: InvocationRequest, flight: FlightRecord): Promise<boolean> {
-  // Never signal a card's newer session when the referenced task used another.
+function resolveLocalEndpointForFlight(
+  invocation: InvocationRequest,
+  flight: FlightRecord,
+): AgentEndpoint | undefined {
+  const endpoints = Object.values(runtime.snapshot().endpoints).filter((item) => item.nodeId === nodeId);
   const sessionId = flightSessionTrace(flight).at(-1)?.sessionId ?? invocation.execution?.targetSessionId;
-  const endpoint = Object.values(runtime.snapshot().endpoints).find(item => item.agentId === invocation.targetAgentId
-    && item.nodeId === nodeId && item.sessionId === sessionId);
-  if (!endpoint || !sessionId || flight.state === "queued" || flight.state === "waking") return false;
-  if (endpoint.transport !== "tmux") return false;
-  return (await interruptLocalAgent(endpoint.agentId, sessionId)).ok;
+  if (sessionId) {
+    const exact = endpoints.find((item) => item.agentId === invocation.targetAgentId && item.sessionId === sessionId);
+    if (exact) return exact;
+    const bySession = endpoints.find((item) => item.sessionId === sessionId || endpointMatchesTargetSession(item, sessionId));
+    if (bySession) return bySession;
+  }
+  const dispatchAck = flight.metadata?.dispatchAck as { endpointId?: unknown } | undefined;
+  if (typeof dispatchAck?.endpointId === "string" && dispatchAck.endpointId.trim()) {
+    const byEndpointId = endpoints.find((item) => item.id === dispatchAck.endpointId);
+    if (byEndpointId) return byEndpointId;
+  }
+  return endpoints.find((item) => item.agentId === invocation.targetAgentId);
+}
+
+async function interruptFlightSessionDetailed(
+  invocation: InvocationRequest,
+  flight: FlightRecord,
+  options: { force?: boolean; reason?: string } = {},
+): Promise<TurnActuationResult> {
+  const endpoint = resolveLocalEndpointForFlight(invocation, flight);
+  const hasTrackedController = activeTurnTracker.hasActive({
+    flightId: flight.id,
+    invocationId: invocation.id,
+    endpointId: endpoint?.id,
+    sessionId: endpoint?.sessionId,
+  });
+  if (!endpoint) {
+    if (hasTrackedController) {
+      const { aborted } = activeTurnTracker.abortMatching(
+        { flightId: flight.id, invocationId: invocation.id },
+        options.reason,
+      );
+      if (aborted) {
+        const result: TurnActuationResult = {
+          ok: true,
+          acted: true,
+          method: "abort_controller",
+          transport: null,
+          detail: "Aborted in-flight turn controller.",
+        };
+        recordFlightInterruptReceipt(flight.id, result);
+        return result;
+      }
+    }
+    const result: TurnActuationResult = {
+      ok: false,
+      acted: false,
+      method: null,
+      transport: null,
+      reason: "endpoint_not_found",
+      detail: `No local endpoint found for flight ${flight.id}.`,
+    };
+    recordFlightInterruptReceipt(flight.id, result);
+    return result;
+  }
+  if ((flight.state === "queued" || flight.state === "waking") && !hasTrackedController) {
+    const result: TurnActuationResult = {
+      ok: false,
+      acted: false,
+      method: null,
+      transport: endpoint.transport ?? null,
+      reason: "not_started",
+      detail: `Flight ${flight.id} is ${flight.state} and has not started a local turn.`,
+    };
+    recordFlightInterruptReceipt(flight.id, result);
+    return result;
+  }
+  const result = await interruptEndpointTurn(
+    endpoint,
+    {
+      flightId: flight.id,
+      invocationId: invocation.id,
+      ...(options.force ? { force: true } : {}),
+      ...(options.reason ? { reason: options.reason } : {}),
+    },
+    brokerTurnActuatorDeps(),
+  );
+  recordFlightInterruptReceipt(flight.id, result);
+  return result;
+}
+
+async function interruptFlightSession(
+  invocation: InvocationRequest,
+  flight: FlightRecord,
+  options: { force?: boolean; reason?: string } = {},
+): Promise<boolean> {
+  const result = await interruptFlightSessionDetailed(invocation, flight, options);
+  return result.ok && result.acted;
 }
 
 async function cancelBoardFlight(flightId: string, reason: string): Promise<void> {
@@ -2798,6 +2932,7 @@ const localInvocationService = new BrokerLocalInvocationService({
       : undefined;
   },
   activeInvocationTasks,
+  activeTurnTracker,
   transitionInvocation,
   persistEndpoint,
   persistEndpointWithoutRecovery: upsertEndpointDurably,
@@ -4395,6 +4530,21 @@ const taskService = new BrokerTaskService({
   },
   accept: payload => deliveryAcceptanceService.accept(payload, { receiptReserved: true, admissionReserved: true }),
   interrupt: interruptFlightSession,
+  steer: async (invocation, flight, prompt) => {
+    const result = await steerBrokerFlight(flight.id, {
+      prompt,
+      requesterId: invocation.requesterId,
+      allowRemoteForward: true,
+    });
+    return {
+      ok: result.ok,
+      steered: result.steered,
+      method: result.method,
+      transport: result.transport,
+      ...(result.ok ? {} : { reason: result.reason ?? result.code }),
+      detail: result.detail,
+    };
+  },
   cancelSupersededFlight: (flight, summary) => cancelSupersededFlight(flight.id, summary),
   forward: async (home, kind, payload) => {
     const node = runtime.snapshot().nodes[home];
@@ -5297,18 +5447,21 @@ function classifyFlightSessionInterrupt(
     }
     return "remote";
   }
+  if (activeTurnTracker.hasActive({ flightId: flight.id, invocationId: invocation.id })) {
+    return "interrupt";
+  }
   const sessionId = flightSessionTrace(flight).at(-1)?.sessionId ?? invocation.execution?.targetSessionId;
   if (!sessionId || flight.state === "queued" || flight.state === "waking") return "not_needed";
-  const endpoint = Object.values(runtime.snapshot().endpoints).find(item => item.agentId === invocation.targetAgentId
-    && item.nodeId === nodeId && item.sessionId === sessionId);
+  const endpoint = resolveLocalEndpointForFlight(invocation, flight);
   if (!endpoint) return "unavailable";
-  return endpoint.transport === "tmux" ? "interrupt" : "not_needed";
+  return isInterruptibleLocalEndpoint(endpoint) ? "interrupt" : "not_needed";
 }
 
 async function forwardRemoteFlightCancel(
   invocation: InvocationRequest,
   flight: FlightRecord,
   reason: string,
+  options: { force?: boolean } = {},
 ): Promise<boolean> {
   const remoteHome = remoteFlightHomeNodeId(invocation, flight);
   if (!remoteHome) return false;
@@ -5321,16 +5474,34 @@ async function forwardRemoteFlightCancel(
       {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ reason, invocationId: invocation.id }),
+        body: JSON.stringify({
+          reason,
+          invocationId: invocation.id,
+          ...(options.force ? { force: true } : {}),
+        }),
         signal: AbortSignal.timeout(15_000),
       },
     );
     if (response.ok) {
-      const payload = await response.json().catch(() => null) as { ok?: unknown; state?: unknown } | null;
-      return Boolean(
-        payload?.ok === true
-        && (payload.state === "cancelled" || payload.state === "completed" || payload.state === "failed"),
-      );
+      const payload = await response.json().catch(() => null) as {
+        ok?: unknown;
+        state?: unknown;
+        interrupted?: unknown;
+        method?: unknown;
+        transport?: unknown;
+        detail?: unknown;
+      } | null;
+      if (payload?.ok === true && (payload.state === "cancelled" || payload.state === "completed" || payload.state === "failed")) {
+        recordFlightInterruptReceipt(flight.id, {
+          ok: true,
+          acted: payload.interrupted === true,
+          method: typeof payload.method === "string" ? (payload.method as TurnActuationResult["method"]) : null,
+          transport: typeof payload.transport === "string" ? payload.transport : null,
+          ...(typeof payload.detail === "string" ? { detail: payload.detail } : {}),
+        });
+        return true;
+      }
+      return false;
     }
     // Older peer runtimes without POST /v1/mesh/flights/:id/cancel answer 404 or 403 local-only:
     // fall back to control-tier POST /v1/mesh/tasks/ask with cancel=true.
@@ -5368,9 +5539,19 @@ const cancelWorkPlanFlight = createDaemonWorkFlightCanceller({
 
 async function cancelBrokerFlight(
   id: string,
-  options: { reason?: string; invocationId?: string; allowRemoteForward: boolean },
+  options: { reason?: string; force?: boolean; invocationId?: string; allowRemoteForward: boolean },
 ): Promise<
-  | { ok: true; flightId: string; state: "cancelled" | "completed" | "failed"; interrupted?: boolean; remoteForwarded?: boolean }
+  | {
+      ok: true;
+      cancelled?: boolean;
+      flightId: string;
+      state: "cancelled" | "completed" | "failed";
+      interrupted?: boolean;
+      method?: string | null;
+      transport?: string | null;
+      detail?: string;
+      remoteForwarded?: boolean;
+    }
   | { ok: false; flightId: string; code: "not_found" | "remote_unreachable" | "unconfirmed"; detail: string }
 > {
   const direct = journal.getFlight(id) ?? runtime.flight(id);
@@ -5390,10 +5571,20 @@ async function cancelBrokerFlight(
     };
   }
   if (flight.state === "completed" || flight.state === "failed") {
-    return { ok: true, flightId: flight.id, state: flight.state };
+    return { ok: true, cancelled: false, flightId: flight.id, state: flight.state, interrupted: false, method: null, transport: null };
   }
   if (flight.state === "cancelled" && flight.metadata?.workPlanSessionInterrupted === true) {
-    return { ok: true, flightId: flight.id, state: "cancelled", interrupted: true };
+    const cached = lastFlightInterruptReceipts.get(flight.id);
+    return {
+      ok: true,
+      cancelled: true,
+      flightId: flight.id,
+      state: "cancelled",
+      interrupted: true,
+      method: cached?.method ?? null,
+      transport: cached?.transport ?? null,
+      ...(cached?.detail ? { detail: cached.detail } : {}),
+    };
   }
 
   const invocation = knownInvocations.get(flight.invocationId) ?? journal.getInvocation(flight.invocationId);
@@ -5407,20 +5598,26 @@ async function cancelBrokerFlight(
     };
   }
 
+  lastFlightInterruptReceipts.delete(flight.id);
   const reason = options.reason ?? "Cancelled by operator.";
-  const confirmed = await cancelWorkPlanFlight(flight.id, reason).catch(() => false);
+  const confirmed = await cancelWorkPlanFlight(flight.id, reason, { ...(options.force ? { force: true } : {}) }).catch(() => false);
   const latest = journal.getCurrentFlightForInvocation(flight.invocationId)
     ?? journal.getFlight(flight.id)
     ?? flight;
+  const receipt = lastFlightInterruptReceipts.get(latest.id) ?? lastFlightInterruptReceipts.get(flight.id);
   if (latest.state === "completed" || latest.state === "failed") {
-    return { ok: true, flightId: latest.id, state: latest.state };
+    return { ok: true, cancelled: false, flightId: latest.id, state: latest.state, interrupted: false, method: null, transport: null };
   }
   if (confirmed) {
     return {
       ok: true,
+      cancelled: true,
       flightId: latest.id,
       state: "cancelled",
       interrupted: latest.metadata?.workPlanSessionInterrupted === true,
+      method: receipt?.method ?? null,
+      transport: receipt?.transport ?? null,
+      ...(receipt?.detail ? { detail: receipt.detail } : {}),
       ...(remoteHome ? { remoteForwarded: true } : {}),
     };
   }
@@ -5433,13 +5630,690 @@ async function cancelBrokerFlight(
     };
   }
   if (latest.state === "cancelled") {
-    return { ok: true, flightId: latest.id, state: "cancelled", interrupted: false };
+    return {
+      ok: true,
+      cancelled: true,
+      flightId: latest.id,
+      state: "cancelled",
+      interrupted: false,
+      method: receipt?.method ?? null,
+      transport: receipt?.transport ?? null,
+      ...(receipt?.detail ? { detail: receipt.detail } : {}),
+    };
   }
   return {
     ok: false,
     flightId: latest.id,
     code: "unconfirmed",
     detail: "Cancellation was not confirmed. Read flight get before retrying.",
+  };
+}
+
+async function steerBrokerFlight(
+  id: string,
+  options: { prompt: string; requesterId?: string; allowRemoteForward: boolean },
+): Promise<
+  | {
+      ok: true;
+      steered: true;
+      flightId: string;
+      method: string | null;
+      transport: string | null;
+      detail?: string;
+      remoteForwarded?: boolean;
+    }
+  | {
+      ok: false;
+      steered: false;
+      flightId: string;
+      code: "not_found" | "flight_terminal" | "remote_unreachable" | "steer_unsupported" | "no_active_turn" | "steer_failed" | "ui_policy_denied" | "no_live_surface" | "invalid_prompt";
+      method: string | null;
+      transport: string | null;
+      reason?: string;
+      detail: string;
+    }
+> {
+  const prompt = options.prompt.trim();
+  if (!prompt) {
+    return {
+      ok: false,
+      steered: false,
+      flightId: id,
+      code: "invalid_prompt",
+      method: null,
+      transport: null,
+      reason: "invalid_prompt",
+      detail: "A non-empty steer prompt is required.",
+    };
+  }
+  const direct = journal.getFlight(id) ?? runtime.flight(id);
+  const byInvocation = !direct
+    ? (journal.getCurrentFlightForInvocation(id) ?? runtime.flightForInvocation(id))
+    : undefined;
+  const resolved = direct ?? byInvocation;
+  const currentForInv = resolved ? journal.getCurrentFlightForInvocation(resolved.invocationId) : undefined;
+  const flight = currentForInv ?? resolved;
+  if (!flight) {
+    return {
+      ok: false,
+      steered: false,
+      flightId: id,
+      code: "not_found",
+      method: null,
+      transport: null,
+      detail: "Flight not found on this broker. Check the receipt's flight id and machine.",
+    };
+  }
+  if (isTerminalFlightState(flight.state)) {
+    return {
+      ok: false,
+      steered: false,
+      flightId: flight.id,
+      code: "flight_terminal",
+      method: null,
+      transport: null,
+      reason: "flight_terminal",
+      detail: `Flight ${flight.id} is already ${flight.state}; it cannot be steered mid-turn.`,
+    };
+  }
+
+  const invocation = knownInvocations.get(flight.invocationId) ?? journal.getInvocation(flight.invocationId);
+  const remoteHome = invocation ? remoteFlightHomeNodeId(invocation, flight) : null;
+  if (remoteHome) {
+    if (!options.allowRemoteForward) {
+      return {
+        ok: false,
+        steered: false,
+        flightId: flight.id,
+        code: "not_found",
+        method: null,
+        transport: null,
+        detail: `Flight ${flight.id} is owned by ${remoteHome}, not this broker.`,
+      };
+    }
+    const peerNode = runtime.snapshot().nodes[remoteHome];
+    if (!peerNode?.brokerUrl) {
+      return {
+        ok: false,
+        steered: false,
+        flightId: flight.id,
+        code: "remote_unreachable",
+        method: null,
+        transport: null,
+        detail: `Remote host ${remoteHome} has no reachable broker URL.`,
+      };
+    }
+    try {
+      const response = await daemonMeshPeerFetch(
+        peerNode.brokerUrl,
+        `/v1/mesh/flights/${encodeURIComponent(flight.id)}/steer`,
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            prompt,
+            ...(options.requesterId ? { requesterId: options.requesterId } : {}),
+          }),
+          signal: AbortSignal.timeout(15_000),
+          responseTimeoutMs: 15_000,
+        },
+      );
+      const payload = await response.json().catch(() => null) as Record<string, unknown> | null;
+      if (response.ok && payload?.ok === true && payload?.steered === true) {
+        return {
+          ok: true,
+          steered: true,
+          flightId: typeof payload.flightId === "string" ? payload.flightId : flight.id,
+          method: typeof payload.method === "string" ? payload.method : null,
+          transport: typeof payload.transport === "string" ? payload.transport : null,
+          ...(typeof payload.detail === "string" ? { detail: payload.detail } : {}),
+          remoteForwarded: true,
+        };
+      }
+      const code = typeof payload?.code === "string" ? payload.code : "steer_failed";
+      const mappedCode = (
+        code === "not_found"
+        || code === "flight_terminal"
+        || code === "remote_unreachable"
+        || code === "steer_unsupported"
+        || code === "no_active_turn"
+        || code === "ui_policy_denied"
+        || code === "no_live_surface"
+        || code === "invalid_prompt"
+      ) ? code : "steer_failed";
+      return {
+        ok: false,
+        steered: false,
+        flightId: flight.id,
+        code: mappedCode,
+        method: typeof payload?.method === "string" ? payload.method : null,
+        transport: typeof payload?.transport === "string" ? payload.transport : null,
+        ...(typeof payload?.reason === "string" ? { reason: payload.reason } : {}),
+        detail: typeof payload?.detail === "string"
+          ? payload.detail
+          : `Remote host ${remoteHome} refused flight steer (${response.status}).`,
+      };
+    } catch (error) {
+      return {
+        ok: false,
+        steered: false,
+        flightId: flight.id,
+        code: "remote_unreachable",
+        method: null,
+        transport: null,
+        detail: `Could not reach remote host ${remoteHome} to steer flight ${flight.id}: ${error instanceof Error ? error.message : String(error)}`,
+      };
+    }
+  }
+
+  const endpoint = invocation ? resolveLocalEndpointForFlight(invocation, flight) : undefined;
+  if (!endpoint) {
+    return {
+      ok: false,
+      steered: false,
+      flightId: flight.id,
+      code: "no_active_turn",
+      method: null,
+      transport: null,
+      reason: "no_active_turn",
+      detail: `No local endpoint found for active flight ${flight.id}.`,
+    };
+  }
+  const steered = await steerEndpointTurn(
+    endpoint,
+    prompt,
+    { flightId: flight.id, invocationId: flight.invocationId },
+    brokerTurnActuatorDeps(),
+  );
+  if (steered.ok && steered.acted) {
+    return {
+      ok: true,
+      steered: true,
+      flightId: flight.id,
+      method: steered.method,
+      transport: steered.transport,
+      ...(steered.detail ? { detail: steered.detail } : {}),
+    };
+  }
+  const code = (
+    steered.reason === "steer_unsupported"
+    || steered.reason === "no_active_turn"
+    || steered.reason === "ui_policy_denied"
+    || steered.reason === "no_live_surface"
+    || steered.reason === "invalid_prompt"
+  ) ? steered.reason : "steer_failed";
+  return {
+    ok: false,
+    steered: false,
+    flightId: flight.id,
+    code,
+    method: steered.method,
+    transport: steered.transport,
+    ...(steered.reason ? { reason: steered.reason } : {}),
+    detail: steered.detail ?? `Could not steer flight ${flight.id}.`,
+  };
+}
+
+function resolveSessionActuationTarget(
+  rawSelector: string,
+  options: { host?: string },
+):
+  | { kind: "local"; endpoint: AgentEndpoint }
+  | { kind: "remote"; targetNodeId: string; peerNode: NodeDefinition; selector: string }
+  | { kind: "not_found"; detail: string }
+  | { kind: "remote_unreachable"; detail: string } {
+  const snapshot = runtime.snapshot();
+  const selector = rawSelector.trim();
+  const parsedAddress = parseScoutSessionHostAddress(selector);
+  const requestedHost = options.host?.trim() || parsedAddress?.host;
+
+  if (requestedHost) {
+    const localNode = snapshot.nodes[nodeId];
+    const matchesLocal = localNode
+      ? scoutNodeMatchesSessionHost(localNode, requestedHost)
+      : requestedHost === nodeId;
+    if (!matchesLocal) {
+      const candidateNodeIds = sessionHostNodeIds(snapshot, requestedHost).filter((candidateId) => candidateId !== nodeId);
+      const exactIdNode = snapshot.nodes[requestedHost];
+      const remoteNodeId = candidateNodeIds[0] ?? (exactIdNode && exactIdNode.id !== nodeId ? exactIdNode.id : undefined);
+      const peerNode = remoteNodeId ? snapshot.nodes[remoteNodeId] : undefined;
+      if (!peerNode?.brokerUrl) {
+        return {
+          kind: "remote_unreachable",
+          detail: `Host ${requestedHost} is not reachable on the mesh.`,
+        };
+      }
+      return {
+        kind: "remote",
+        targetNodeId: peerNode.id,
+        peerNode,
+        selector: parsedAddress ? parsedAddress.handle : selector,
+      };
+    }
+  }
+
+  const allEndpoints = Object.values(snapshot.endpoints);
+  const matchesEndpoint = (endpoint: AgentEndpoint): boolean =>
+    endpointMatchesTargetSessionAddress(snapshot, endpoint, selector)
+    || endpoint.id === selector
+    || endpoint.sessionId === selector
+    || endpoint.agentId === selector;
+
+  const localMatches = allEndpoints.filter((endpoint) => endpoint.nodeId === nodeId && matchesEndpoint(endpoint));
+  const preferredLocal = localMatches.find((endpoint) => endpoint.state === "active")
+    ?? localMatches.find((endpoint) => endpoint.state === "idle")
+    ?? localMatches[0];
+  if (preferredLocal) {
+    return { kind: "local", endpoint: preferredLocal };
+  }
+
+  const remoteMatches = allEndpoints.filter((endpoint) => endpoint.nodeId !== nodeId && matchesEndpoint(endpoint));
+  const preferredRemote = remoteMatches.find((endpoint) => endpoint.state === "active")
+    ?? remoteMatches.find((endpoint) => endpoint.state === "idle")
+    ?? remoteMatches[0];
+  if (preferredRemote) {
+    const peerNode = snapshot.nodes[preferredRemote.nodeId];
+    if (!peerNode?.brokerUrl) {
+      return {
+        kind: "remote_unreachable",
+        detail: `Session ${selector} lives on ${preferredRemote.nodeId}, which has no reachable broker URL.`,
+      };
+    }
+    return {
+      kind: "remote",
+      targetNodeId: peerNode.id,
+      peerNode,
+      selector,
+    };
+  }
+
+  return {
+    kind: "not_found",
+    detail: `Session ${selector} was not found on this broker.`,
+  };
+}
+
+function findActiveFlightForLocalEndpoint(endpoint: AgentEndpoint): FlightRecord | undefined {
+  const snapshot = runtime.peek();
+  const candidates = Object.values(snapshot.flights)
+    .filter((flight) => !isTerminalFlightState(flight.state))
+    .filter((flight) => {
+      if (flight.targetAgentId === endpoint.agentId) return true;
+      const traceSessionId = flightSessionTrace(flight).at(-1)?.sessionId;
+      if (traceSessionId && (traceSessionId === endpoint.sessionId || endpointMatchesTargetSession(endpoint, traceSessionId))) {
+        return true;
+      }
+      const dispatchAck = flight.metadata?.dispatchAck as { endpointId?: unknown } | undefined;
+      return dispatchAck?.endpointId === endpoint.id;
+    })
+    .sort((left, right) => (right.startedAt ?? 0) - (left.startedAt ?? 0));
+  return candidates[0];
+}
+
+async function interruptBrokerSession(
+  id: string,
+  options: { force?: boolean; reason?: string; host?: string; allowRemoteForward: boolean },
+): Promise<
+  | {
+      ok: true;
+      interrupted: boolean;
+      sessionId: string;
+      nodeId: string;
+      method: string | null;
+      transport: string | null;
+      cancelledFlightId?: string;
+      reason?: string;
+      detail?: string;
+      remoteForwarded?: boolean;
+    }
+  | {
+      ok: false;
+      interrupted: false;
+      sessionId: string;
+      nodeId?: string;
+      code: "not_found" | "remote_unreachable" | "ui_policy_denied" | "no_live_surface" | "no_active_turn" | "unconfirmed";
+      method: string | null;
+      transport: string | null;
+      reason?: string;
+      detail: string;
+    }
+> {
+  const target = resolveSessionActuationTarget(id, { host: options.host });
+  if (target.kind === "not_found" || target.kind === "remote_unreachable") {
+    return {
+      ok: false,
+      interrupted: false,
+      sessionId: id,
+      code: target.kind,
+      method: null,
+      transport: null,
+      detail: target.detail,
+    };
+  }
+  if (target.kind === "remote") {
+    if (!options.allowRemoteForward) {
+      return {
+        ok: false,
+        interrupted: false,
+        sessionId: id,
+        code: "not_found",
+        method: null,
+        transport: null,
+        detail: `Session ${id} is owned by ${target.targetNodeId}, not this broker.`,
+      };
+    }
+    try {
+      const response = await daemonMeshPeerFetch(
+        target.peerNode.brokerUrl!,
+        `/v1/mesh/sessions/${encodeURIComponent(target.selector)}/interrupt`,
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            ...(options.force ? { force: true } : {}),
+            ...(options.reason ? { reason: options.reason } : {}),
+          }),
+          signal: AbortSignal.timeout(15_000),
+          responseTimeoutMs: 15_000,
+        },
+      );
+      const payload = await response.json().catch(() => null) as Record<string, unknown> | null;
+      if (response.ok && payload?.ok === true) {
+        return {
+          ok: true,
+          interrupted: payload.interrupted === true,
+          sessionId: typeof payload.sessionId === "string" ? payload.sessionId : id,
+          nodeId: typeof payload.nodeId === "string" ? payload.nodeId : target.targetNodeId,
+          method: typeof payload.method === "string" ? payload.method : null,
+          transport: typeof payload.transport === "string" ? payload.transport : null,
+          ...(typeof payload.cancelledFlightId === "string" ? { cancelledFlightId: payload.cancelledFlightId } : {}),
+          ...(typeof payload.reason === "string" ? { reason: payload.reason } : {}),
+          ...(typeof payload.detail === "string" ? { detail: payload.detail } : {}),
+          remoteForwarded: true,
+        };
+      }
+      const code = typeof payload?.code === "string" ? payload.code : "unconfirmed";
+      const mappedCode = (
+        code === "not_found"
+        || code === "remote_unreachable"
+        || code === "ui_policy_denied"
+        || code === "no_live_surface"
+        || code === "no_active_turn"
+      ) ? code : "unconfirmed";
+      return {
+        ok: false,
+        interrupted: false,
+        sessionId: id,
+        nodeId: target.targetNodeId,
+        code: mappedCode,
+        method: typeof payload?.method === "string" ? payload.method : null,
+        transport: typeof payload?.transport === "string" ? payload.transport : null,
+        ...(typeof payload?.reason === "string" ? { reason: payload.reason } : {}),
+        detail: typeof payload?.detail === "string"
+          ? payload.detail
+          : `Remote host ${target.targetNodeId} refused session interrupt (${response.status}).`,
+      };
+    } catch (error) {
+      return {
+        ok: false,
+        interrupted: false,
+        sessionId: id,
+        nodeId: target.targetNodeId,
+        code: "remote_unreachable",
+        method: null,
+        transport: null,
+        detail: `Could not reach remote host ${target.targetNodeId} to interrupt session ${id}: ${error instanceof Error ? error.message : String(error)}`,
+      };
+    }
+  }
+
+  const endpoint = target.endpoint;
+  const activeFlight = findActiveFlightForLocalEndpoint(endpoint);
+  let cancelledFlightId: string | undefined;
+  let flightReceipt: { interrupted: boolean; method: string | null; transport: string | null; detail?: string } | null = null;
+  if (activeFlight) {
+    const cancelRes = await cancelBrokerFlight(activeFlight.id, {
+      reason: options.reason ?? "Session interrupted by operator.",
+      ...(options.force ? { force: true } : {}),
+      allowRemoteForward: false,
+    });
+    if (cancelRes.ok && cancelRes.state === "cancelled") {
+      cancelledFlightId = cancelRes.flightId;
+      flightReceipt = {
+        interrupted: cancelRes.interrupted === true,
+        method: cancelRes.method ?? null,
+        transport: cancelRes.transport ?? null,
+        detail: cancelRes.detail,
+      };
+    }
+  }
+
+  if (flightReceipt?.interrupted && flightReceipt.method) {
+    return {
+      ok: true,
+      interrupted: true,
+      sessionId: endpoint.sessionId ?? endpoint.id,
+      nodeId,
+      method: flightReceipt.method,
+      transport: flightReceipt.transport ?? endpoint.transport ?? null,
+      ...(cancelledFlightId ? { cancelledFlightId } : {}),
+      ...(flightReceipt.detail ? { detail: flightReceipt.detail } : {}),
+    };
+  }
+
+  const direct = await interruptEndpointTurn(
+    endpoint,
+    {
+      ...(cancelledFlightId ? { flightId: cancelledFlightId } : {}),
+      ...(options.force ? { force: true } : {}),
+      ...(options.reason ? { reason: options.reason } : {}),
+    },
+    brokerTurnActuatorDeps(),
+  );
+  if (direct.ok && direct.acted) {
+    return {
+      ok: true,
+      interrupted: true,
+      sessionId: endpoint.sessionId ?? endpoint.id,
+      nodeId,
+      method: direct.method,
+      transport: direct.transport,
+      ...(cancelledFlightId ? { cancelledFlightId } : {}),
+      ...(direct.detail ? { detail: direct.detail } : {}),
+    };
+  }
+  if (cancelledFlightId) {
+    return {
+      ok: true,
+      interrupted: true,
+      sessionId: endpoint.sessionId ?? endpoint.id,
+      nodeId,
+      method: flightReceipt?.method ?? direct.method,
+      transport: flightReceipt?.transport ?? direct.transport ?? endpoint.transport ?? null,
+      cancelledFlightId,
+      ...(direct.reason ? { reason: direct.reason } : {}),
+      detail: direct.detail ?? `Cancelled flight ${cancelledFlightId}.`,
+    };
+  }
+  const code = (
+    direct.reason === "ui_policy_denied"
+    || direct.reason === "no_live_surface"
+    || direct.reason === "no_active_turn"
+  ) ? direct.reason : "unconfirmed";
+  return {
+    ok: false,
+    interrupted: false,
+    sessionId: endpoint.sessionId ?? endpoint.id,
+    nodeId,
+    code,
+    method: direct.method,
+    transport: direct.transport,
+    ...(direct.reason ? { reason: direct.reason } : {}),
+    detail: direct.detail ?? `No active turn could be interrupted for session ${endpoint.sessionId ?? endpoint.id}.`,
+  };
+}
+
+async function steerBrokerSession(
+  id: string,
+  options: { prompt: string; host?: string; allowRemoteForward: boolean },
+): Promise<
+  | {
+      ok: true;
+      steered: true;
+      sessionId: string;
+      nodeId: string;
+      method: string | null;
+      transport: string | null;
+      detail?: string;
+      remoteForwarded?: boolean;
+    }
+  | {
+      ok: false;
+      steered: false;
+      sessionId: string;
+      nodeId?: string;
+      code: "not_found" | "remote_unreachable" | "steer_unsupported" | "no_active_turn" | "steer_failed" | "ui_policy_denied" | "no_live_surface" | "invalid_prompt";
+      method: string | null;
+      transport: string | null;
+      reason?: string;
+      detail: string;
+    }
+> {
+  const prompt = options.prompt.trim();
+  if (!prompt) {
+    return {
+      ok: false,
+      steered: false,
+      sessionId: id,
+      code: "invalid_prompt",
+      method: null,
+      transport: null,
+      reason: "invalid_prompt",
+      detail: "A non-empty steer prompt is required.",
+    };
+  }
+  const target = resolveSessionActuationTarget(id, { host: options.host });
+  if (target.kind === "not_found" || target.kind === "remote_unreachable") {
+    return {
+      ok: false,
+      steered: false,
+      sessionId: id,
+      code: target.kind,
+      method: null,
+      transport: null,
+      detail: target.detail,
+    };
+  }
+  if (target.kind === "remote") {
+    if (!options.allowRemoteForward) {
+      return {
+        ok: false,
+        steered: false,
+        sessionId: id,
+        code: "not_found",
+        method: null,
+        transport: null,
+        detail: `Session ${id} is owned by ${target.targetNodeId}, not this broker.`,
+      };
+    }
+    try {
+      const response = await daemonMeshPeerFetch(
+        target.peerNode.brokerUrl!,
+        `/v1/mesh/sessions/${encodeURIComponent(target.selector)}/steer`,
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ prompt }),
+          signal: AbortSignal.timeout(15_000),
+          responseTimeoutMs: 15_000,
+        },
+      );
+      const payload = await response.json().catch(() => null) as Record<string, unknown> | null;
+      if (response.ok && payload?.ok === true && payload?.steered === true) {
+        return {
+          ok: true,
+          steered: true,
+          sessionId: typeof payload.sessionId === "string" ? payload.sessionId : id,
+          nodeId: typeof payload.nodeId === "string" ? payload.nodeId : target.targetNodeId,
+          method: typeof payload.method === "string" ? payload.method : null,
+          transport: typeof payload.transport === "string" ? payload.transport : null,
+          ...(typeof payload.detail === "string" ? { detail: payload.detail } : {}),
+          remoteForwarded: true,
+        };
+      }
+      const code = typeof payload?.code === "string" ? payload.code : "steer_failed";
+      const mappedCode = (
+        code === "not_found"
+        || code === "remote_unreachable"
+        || code === "steer_unsupported"
+        || code === "no_active_turn"
+        || code === "ui_policy_denied"
+        || code === "no_live_surface"
+        || code === "invalid_prompt"
+      ) ? code : "steer_failed";
+      return {
+        ok: false,
+        steered: false,
+        sessionId: id,
+        nodeId: target.targetNodeId,
+        code: mappedCode,
+        method: typeof payload?.method === "string" ? payload.method : null,
+        transport: typeof payload?.transport === "string" ? payload.transport : null,
+        ...(typeof payload?.reason === "string" ? { reason: payload.reason } : {}),
+        detail: typeof payload?.detail === "string"
+          ? payload.detail
+          : `Remote host ${target.targetNodeId} refused session steer (${response.status}).`,
+      };
+    } catch (error) {
+      return {
+        ok: false,
+        steered: false,
+        sessionId: id,
+        nodeId: target.targetNodeId,
+        code: "remote_unreachable",
+        method: null,
+        transport: null,
+        detail: `Could not reach remote host ${target.targetNodeId} to steer session ${id}: ${error instanceof Error ? error.message : String(error)}`,
+      };
+    }
+  }
+
+  const endpoint = target.endpoint;
+  const activeFlight = findActiveFlightForLocalEndpoint(endpoint);
+  const steered = await steerEndpointTurn(
+    endpoint,
+    prompt,
+    { ...(activeFlight ? { flightId: activeFlight.id, invocationId: activeFlight.invocationId } : {}) },
+    brokerTurnActuatorDeps(),
+  );
+  if (steered.ok && steered.acted) {
+    return {
+      ok: true,
+      steered: true,
+      sessionId: endpoint.sessionId ?? endpoint.id,
+      nodeId,
+      method: steered.method,
+      transport: steered.transport,
+      ...(steered.detail ? { detail: steered.detail } : {}),
+    };
+  }
+  const code = (
+    steered.reason === "steer_unsupported"
+    || steered.reason === "no_active_turn"
+    || steered.reason === "ui_policy_denied"
+    || steered.reason === "no_live_surface"
+    || steered.reason === "invalid_prompt"
+  ) ? steered.reason : "steer_failed";
+  return {
+    ok: false,
+    steered: false,
+    sessionId: endpoint.sessionId ?? endpoint.id,
+    nodeId,
+    code,
+    method: steered.method,
+    transport: steered.transport,
+    ...(steered.reason ? { reason: steered.reason } : {}),
+    detail: steered.detail ?? `Could not steer session ${endpoint.sessionId ?? endpoint.id}.`,
   };
 }
 
@@ -5511,6 +6385,9 @@ const routeRequest = createBrokerHttpRouter({
   workSweeps,
   workOrchestrator,
   cancelFlight: cancelBrokerFlight,
+  steerFlight: steerBrokerFlight,
+  interruptSession: interruptBrokerSession,
+  steerSession: steerBrokerSession,
   boards,
   workRetry,
   derivedRecords,
@@ -5853,6 +6730,31 @@ const routeRequest = createBrokerHttpRouter({
     },
   },
   forwardHostWebRequest: forwardAttachmentHostRead,
+  hostComputerProxy: {
+    resolveHost: (hostName) => {
+      const snapshot = runtime.snapshot();
+      const trustedNodeIds = new Set(
+        (trustedPeerStore?.listTrustedPeers() ?? [])
+          .filter((peer) => !peer.revokedAt && (!peer.expiresAt || peer.expiresAt > Date.now()))
+          .flatMap((peer) => peer.nodeId ? [peer.nodeId] : []),
+      );
+      return resolveMeshHost({
+        host: hostName,
+        localNode: snapshot.nodes[nodeId],
+        nodes: Object.values(snapshot.nodes).filter((node) => node.meshId === meshId),
+        trustedNodeIds,
+        isReachable: isReachableMeshNode,
+      });
+    },
+    forwardPeerRpc: (brokerBaseUrl, payload, { timeoutMs }) =>
+      postMeshPeerJson<{ status: number; body: unknown }>(
+        brokerBaseUrl,
+        "/v1/mesh/computer/rpc",
+        payload,
+        daemonMeshPeerFetch,
+        { timeoutMs },
+      ),
+  },
   forwardRouteAliasRequest: forwardOwnerRequest,
   openRolesDb: openRolesControlPlaneDb,
   publishEphemeralEvent: publishEphemeralRuntimeEvent,

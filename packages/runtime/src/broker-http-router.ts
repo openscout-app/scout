@@ -45,11 +45,17 @@ import { DEFINED_OPERATIONS, dispatchOperationHttp } from "./operations/index.js
 import type { RoomConveneService } from "./room-convene-service.js";
 import { readHerdrWorkspaces, type HerdrWorkspacesReadDeps } from "./broker-herdr-workspaces-read.js";
 import { focusHostAgentTerminal, readHostAgentTerminals, type HostAgentTerminalsDeps } from "./broker-host-agent-terminals.js";
-import { handleHostAgentComputerRoute, type HostAgentComputer } from "./broker-host-agent-computer.js";
+import {
+  handleHostAgentComputerRoute,
+  handleHostComputerRpc,
+  handleMeshComputerRpc,
+  type HostAgentComputer,
+  type HostComputerRpcProxyContext,
+} from "./broker-host-agent-computer.js";
 import { createRepoDiffReadHandler, type RepoDiffRead } from "./broker-repo-diff-read.js";
 import { readProviderQuotas, summarizeLocalHarnessReadiness } from "./broker-provider-quota-read.js";
 import { redactSecretsDeep } from "@openscout/agent-sessions/secret-redaction";
-import type { MeshProjectSessionStartInput } from "./broker-session-wake.js";
+import { resolveMeshHost, type MeshProjectSessionStartInput } from "./broker-session-wake.js";
 import { ASSISTANT_CLAIM_HEADER } from "./broker-assistant-claims.js";
 import { extractTraceContextFromHeaders, withTraceSpan } from "./trace-context.js";
 import { handleAttachmentRoute, executeHostAttachmentRead, ATTACHMENT_READ_PATH, type AttachmentHttpDeps } from "./broker-attachments-http.js";
@@ -415,6 +421,8 @@ export type BrokerHttpRouterDeps = {
   hostAgentTerminals?: HostAgentTerminalsDeps;
   /** Computer use through the Scout Computer agent (/v1/host-agent/computer/*). */
   hostAgentComputer?: HostAgentComputer;
+  /** Host resolution and peer forwarding for POST /v1/hosts/computer/rpc. */
+  hostComputerProxy?: Pick<HostComputerRpcProxyContext, "resolveHost" | "forwardPeerRpc">;
   host: string;
   port: number;
   nodeId: string;
@@ -429,10 +437,98 @@ export type BrokerHttpRouterDeps = {
   readFlight?: (id: string) => Promise<FlightRecord | undefined>;
   cancelFlight?: (
     id: string,
-    options: { reason?: string; invocationId?: string; allowRemoteForward: boolean },
+    options: { reason?: string; force?: boolean; invocationId?: string; allowRemoteForward: boolean },
   ) => Promise<
-    | { ok: true; flightId: string; state: "cancelled" | "completed" | "failed"; interrupted?: boolean; remoteForwarded?: boolean }
+    | {
+        ok: true;
+        cancelled?: boolean;
+        flightId: string;
+        state: "cancelled" | "completed" | "failed";
+        interrupted?: boolean;
+        method?: string | null;
+        transport?: string | null;
+        detail?: string;
+        remoteForwarded?: boolean;
+      }
     | { ok: false; flightId: string; code: "not_found" | "remote_unreachable" | "unconfirmed"; detail: string }
+  >;
+  steerFlight?: (
+    id: string,
+    options: { prompt: string; requesterId?: string; allowRemoteForward: boolean },
+  ) => Promise<
+    | {
+        ok: true;
+        steered: true;
+        flightId: string;
+        method: string | null;
+        transport: string | null;
+        detail?: string;
+        remoteForwarded?: boolean;
+      }
+    | {
+        ok: false;
+        steered: false;
+        flightId: string;
+        code: "not_found" | "flight_terminal" | "remote_unreachable" | "steer_unsupported" | "no_active_turn" | "steer_failed" | "ui_policy_denied" | "no_live_surface" | "invalid_prompt";
+        method: string | null;
+        transport: string | null;
+        reason?: string;
+        detail: string;
+      }
+  >;
+  interruptSession?: (
+    id: string,
+    options: { force?: boolean; reason?: string; host?: string; allowRemoteForward: boolean },
+  ) => Promise<
+    | {
+        ok: true;
+        interrupted: boolean;
+        sessionId: string;
+        nodeId: string;
+        method: string | null;
+        transport: string | null;
+        cancelledFlightId?: string;
+        reason?: string;
+        detail?: string;
+        remoteForwarded?: boolean;
+      }
+    | {
+        ok: false;
+        interrupted: false;
+        sessionId: string;
+        nodeId?: string;
+        code: "not_found" | "remote_unreachable" | "ui_policy_denied" | "no_live_surface" | "no_active_turn" | "unconfirmed";
+        method: string | null;
+        transport: string | null;
+        reason?: string;
+        detail: string;
+      }
+  >;
+  steerSession?: (
+    id: string,
+    options: { prompt: string; host?: string; allowRemoteForward: boolean },
+  ) => Promise<
+    | {
+        ok: true;
+        steered: true;
+        sessionId: string;
+        nodeId: string;
+        method: string | null;
+        transport: string | null;
+        detail?: string;
+        remoteForwarded?: boolean;
+      }
+    | {
+        ok: false;
+        steered: false;
+        sessionId: string;
+        nodeId?: string;
+        code: "not_found" | "remote_unreachable" | "steer_unsupported" | "no_active_turn" | "steer_failed" | "ui_policy_denied" | "no_live_surface" | "invalid_prompt";
+        method: string | null;
+        transport: string | null;
+        reason?: string;
+        detail: string;
+      }
   >;
   readMessage?: (id: string) => Promise<MessageRecord | undefined>;
   readHistoricalInvocationSnapshot?: (id: string) => Promise<{ invocation: InvocationRequest | null; flight: FlightRecord | null; deliveries: DeliveryIntent[] }>;
@@ -1547,9 +1643,42 @@ export function createBrokerHttpRouter(
     const result = await focusHostAgentTerminal(deps.hostAgentTerminals ?? {}, input);
     json(response, result.status, result.body); return;
   }
-  if (await handleHostAgentComputerRoute(request, response, url, deps.hostAgentComputer, {
+  if (url.pathname.startsWith("/v1/host-agent/computer/") && await handleHostAgentComputerRoute(request, response, url, deps.hostAgentComputer, {
     operatorHub: deps.operatorHub,
     verifiedAgentId: access.claims?.agentId,
+  })) return;
+  if (url.pathname === "/v1/mesh/computer/rpc" && await handleMeshComputerRpc(request, response, url, deps.hostAgentComputer, {
+    operatorHub: deps.operatorHub,
+    peerNode: (keyId) => {
+      const fromAttachments = deps.attachments?.peerNode?.(keyId);
+      if (fromAttachments) return fromAttachments;
+      const peer = meshTrust?.peers?.trustedPeer(keyId);
+      return peer && !peer.revokedAt && (!peer.expiresAt || peer.expiresAt > Date.now()) ? peer.nodeId : undefined;
+    },
+  })) return;
+  if (url.pathname === "/v1/hosts/computer/rpc" && await handleHostComputerRpc(request, response, url, deps.hostAgentComputer, {
+    operatorHub: deps.operatorHub,
+    verifiedAgentId: access.claims?.agentId,
+    resolveHost: deps.hostComputerProxy?.resolveHost ?? (
+      typeof runtime.snapshot === "function"
+        ? (hostName) => {
+            const snapshot = runtime.snapshot();
+            const trustedNodeIds = new Set(
+              (meshTrust?.peers?.listTrustedPeers() ?? [])
+                .filter((peer) => !peer.revokedAt && (!peer.expiresAt || peer.expiresAt > Date.now()))
+                .flatMap((peer) => peer.nodeId ? [peer.nodeId] : []),
+            );
+            return resolveMeshHost({
+              host: hostName,
+              localNode: snapshot.nodes[nodeId],
+              nodes: Object.values(snapshot.nodes).filter((node) => !meshId || node.meshId === meshId),
+              trustedNodeIds,
+              isReachable: (node) => Boolean(node.brokerUrl),
+            });
+          }
+        : undefined
+    ),
+    forwardPeerRpc: deps.hostComputerProxy?.forwardPeerRpc,
   })) return;
   if (url.pathname === "/v1/assistant-claims" || url.pathname.startsWith("/v1/assistant-claims/")) {
     if (request.transportContext?.transport === "remote" || request.transportContext?.guest || request.headers.origin || request.headers["x-openscout-forwarded-node-id"]) { json(response, 403, { error: "local_only" }); return; }
@@ -4995,11 +5124,13 @@ export function createBrokerHttpRouter(
         ? (rawBody as Record<string, unknown>)
         : {};
       const reason = typeof body.reason === "string" && body.reason.trim().length > 0 ? body.reason.trim() : undefined;
+      const force = body.force === true ? true : undefined;
       const invocationId = typeof body.invocationId === "string" && body.invocationId.trim().length > 0
         ? body.invocationId.trim()
         : undefined;
       const result = await deps.cancelFlight(id, {
         ...(reason ? { reason } : {}),
+        ...(force ? { force } : {}),
         ...(invocationId ? { invocationId } : {}),
         allowRemoteForward: Boolean(flightCancelMatch),
       });
@@ -5010,6 +5141,202 @@ export function createBrokerHttpRouter(
         ok: false,
         flightId: activeFlightCancelMatch[1] ?? "",
         code: "unconfirmed",
+        detail: error instanceof Error ? error.message : String(error),
+      });
+    }
+    return;
+  }
+
+  const flightSteerMatch = method === "POST" ? url.pathname.match(/^\/v1\/flights\/([^/]+)\/steer$/) : null;
+  const meshFlightSteerMatch = method === "POST" ? url.pathname.match(/^\/v1\/mesh\/flights\/([^/]+)\/steer$/) : null;
+  const activeFlightSteerMatch = flightSteerMatch ?? meshFlightSteerMatch;
+  if (activeFlightSteerMatch) {
+    try {
+      const id = decodeURIComponent(activeFlightSteerMatch[1]!);
+      if (!id || id.length > 1024) throw new TypeError("invalid flight id");
+      if (!deps.steerFlight) {
+        json(response, 503, {
+          ok: false,
+          steered: false,
+          flightId: id,
+          code: "steer_unsupported",
+          method: null,
+          transport: null,
+          detail: "Flight steering is unavailable on this runtime.",
+        });
+        return;
+      }
+      const rawBody = await readRequestBody<unknown>(request, { maxBytes: 64 * 1024 }).catch(() => ({}));
+      const body: Record<string, unknown> = rawBody && typeof rawBody === "object" && !Array.isArray(rawBody)
+        ? (rawBody as Record<string, unknown>)
+        : {};
+      const prompt = typeof body.prompt === "string" ? body.prompt.trim() : "";
+      if (!prompt) {
+        json(response, 400, {
+          ok: false,
+          steered: false,
+          flightId: id,
+          code: "invalid_prompt",
+          method: null,
+          transport: null,
+          reason: "invalid_prompt",
+          detail: "A non-empty prompt is required to steer a flight.",
+        });
+        return;
+      }
+      const requesterId = typeof body.requesterId === "string" && body.requesterId.trim().length > 0
+        ? body.requesterId.trim()
+        : undefined;
+      const result = await deps.steerFlight(id, {
+        prompt,
+        ...(requesterId ? { requesterId } : {}),
+        allowRemoteForward: Boolean(flightSteerMatch),
+      });
+      const status = result.ok
+        ? 200
+        : result.code === "not_found"
+          ? 404
+          : result.code === "remote_unreachable"
+            ? 502
+            : result.code === "invalid_prompt"
+              ? 400
+              : result.code === "ui_policy_denied"
+                ? 403
+                : 409;
+      json(response, status, result);
+    } catch (error) {
+      json(response, error instanceof TypeError || error instanceof URIError ? 400 : 500, {
+        ok: false,
+        steered: false,
+        flightId: activeFlightSteerMatch[1] ?? "",
+        code: "steer_failed",
+        method: null,
+        transport: null,
+        detail: error instanceof Error ? error.message : String(error),
+      });
+    }
+    return;
+  }
+
+  const sessionInterruptMatch = method === "POST" ? url.pathname.match(/^\/v1\/sessions\/([^/]+)\/interrupt$/) : null;
+  const meshSessionInterruptMatch = method === "POST" ? url.pathname.match(/^\/v1\/mesh\/sessions\/([^/]+)\/interrupt$/) : null;
+  const activeSessionInterruptMatch = sessionInterruptMatch ?? meshSessionInterruptMatch;
+  if (activeSessionInterruptMatch) {
+    try {
+      const id = decodeURIComponent(activeSessionInterruptMatch[1]!);
+      if (!id || id.length > 1024) throw new TypeError("invalid session id");
+      if (!deps.interruptSession) {
+        json(response, 503, {
+          ok: false,
+          interrupted: false,
+          sessionId: id,
+          code: "unconfirmed",
+          method: null,
+          transport: null,
+          detail: "Session interruption is unavailable on this runtime.",
+        });
+        return;
+      }
+      const rawBody = await readRequestBody<unknown>(request, { maxBytes: 16 * 1024 }).catch(() => ({}));
+      const body: Record<string, unknown> = rawBody && typeof rawBody === "object" && !Array.isArray(rawBody)
+        ? (rawBody as Record<string, unknown>)
+        : {};
+      const reason = typeof body.reason === "string" && body.reason.trim().length > 0 ? body.reason.trim() : undefined;
+      const force = body.force === true ? true : undefined;
+      const host = typeof body.host === "string" && body.host.trim().length > 0 ? body.host.trim() : undefined;
+      const result = await deps.interruptSession(id, {
+        ...(force ? { force } : {}),
+        ...(reason ? { reason } : {}),
+        ...(host ? { host } : {}),
+        allowRemoteForward: Boolean(sessionInterruptMatch),
+      });
+      const status = result.ok
+        ? 200
+        : result.code === "not_found"
+          ? 404
+          : result.code === "remote_unreachable"
+            ? 502
+            : result.code === "ui_policy_denied"
+              ? 403
+              : 409;
+      json(response, status, result);
+    } catch (error) {
+      json(response, error instanceof TypeError || error instanceof URIError ? 400 : 500, {
+        ok: false,
+        interrupted: false,
+        sessionId: activeSessionInterruptMatch[1] ?? "",
+        code: "unconfirmed",
+        method: null,
+        transport: null,
+        detail: error instanceof Error ? error.message : String(error),
+      });
+    }
+    return;
+  }
+
+  const sessionSteerMatch = method === "POST" ? url.pathname.match(/^\/v1\/sessions\/([^/]+)\/steer$/) : null;
+  const meshSessionSteerMatch = method === "POST" ? url.pathname.match(/^\/v1\/mesh\/sessions\/([^/]+)\/steer$/) : null;
+  const activeSessionSteerMatch = sessionSteerMatch ?? meshSessionSteerMatch;
+  if (activeSessionSteerMatch) {
+    try {
+      const id = decodeURIComponent(activeSessionSteerMatch[1]!);
+      if (!id || id.length > 1024) throw new TypeError("invalid session id");
+      if (!deps.steerSession) {
+        json(response, 503, {
+          ok: false,
+          steered: false,
+          sessionId: id,
+          code: "steer_unsupported",
+          method: null,
+          transport: null,
+          detail: "Session steering is unavailable on this runtime.",
+        });
+        return;
+      }
+      const rawBody = await readRequestBody<unknown>(request, { maxBytes: 64 * 1024 }).catch(() => ({}));
+      const body: Record<string, unknown> = rawBody && typeof rawBody === "object" && !Array.isArray(rawBody)
+        ? (rawBody as Record<string, unknown>)
+        : {};
+      const prompt = typeof body.prompt === "string" ? body.prompt.trim() : "";
+      if (!prompt) {
+        json(response, 400, {
+          ok: false,
+          steered: false,
+          sessionId: id,
+          code: "invalid_prompt",
+          method: null,
+          transport: null,
+          reason: "invalid_prompt",
+          detail: "A non-empty prompt is required to steer a session.",
+        });
+        return;
+      }
+      const host = typeof body.host === "string" && body.host.trim().length > 0 ? body.host.trim() : undefined;
+      const result = await deps.steerSession(id, {
+        prompt,
+        ...(host ? { host } : {}),
+        allowRemoteForward: Boolean(sessionSteerMatch),
+      });
+      const status = result.ok
+        ? 200
+        : result.code === "not_found"
+          ? 404
+          : result.code === "remote_unreachable"
+            ? 502
+            : result.code === "invalid_prompt"
+              ? 400
+              : result.code === "ui_policy_denied"
+                ? 403
+                : 409;
+      json(response, status, result);
+    } catch (error) {
+      json(response, error instanceof TypeError || error instanceof URIError ? 400 : 500, {
+        ok: false,
+        steered: false,
+        sessionId: activeSessionSteerMatch[1] ?? "",
+        code: "steer_failed",
+        method: null,
+        transport: null,
         detail: error instanceof Error ? error.message : String(error),
       });
     }

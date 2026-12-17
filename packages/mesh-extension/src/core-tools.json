@@ -648,7 +648,7 @@
   {
     "name": "ask",
     "title": "Ask",
-    "description": "Create a task and return on acceptance. Pick one route: `to`, `operator`, `channel` (FYI only), `projectPath` (+ `on` for another mesh machine), `ref` (follow-up/cancel), or `continue` (successor). `fyi=true` sends a message without a task; `cancel=true` requires `ref`; `notify=true` pings the operator when ready. Wait with `wait`.",
+    "description": "Create a task and return on acceptance. Pick one route: `to`, `operator`, `channel` (FYI only), `projectPath` (+ `on` for another mesh machine), `ref` (follow-up/cancel/steer), or `continue` (successor). `fyi=true` sends a message without a task; `cancel=true` or `steer=true` requires `ref`; `notify=true` pings the operator when ready. Wait with `wait`.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -664,6 +664,9 @@
           "minLength": 1
         },
         "cancel": {
+          "type": "boolean"
+        },
+        "steer": {
           "type": "boolean"
         },
         "fyi": {
@@ -842,8 +845,8 @@
         },
         "attachFiles": {
           "description": "Splice caller-side repo-contained text files sealed with SHA-256 (local clients only; secret files and escapes rejected).",
-          "type": "array",
           "maxItems": 16,
+          "type": "array",
           "items": {
             "type": "string",
             "minLength": 1,

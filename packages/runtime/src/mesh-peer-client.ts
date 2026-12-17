@@ -25,6 +25,7 @@ import {
   PeerTimeoutError,
   createPinnedHttpsClient,
   type PinnedHttpsClient,
+  type PinnedHttpsRequestInit,
 } from "./mesh-pinned-https-client.js";
 
 /**
@@ -124,10 +125,12 @@ export function trustedMeshPeerForBrokerUrl(
   return first;
 }
 
+export type MeshPeerRequestInit = PinnedHttpsRequestInit;
+
 export type MeshPeerFetch = (
   baseUrl: string,
   path: string,
-  init?: RequestInit,
+  init?: MeshPeerRequestInit,
 ) => Promise<Response>;
 
 export type MeshPeerClientDeps = {
@@ -523,15 +526,16 @@ export function createMeshPeerFetch(deps: MeshPeerClientDeps = {}): MeshPeerFetc
           "peer.base_url": normalized,
         },
       }, async (span) => {
-        const headers = new Headers(init.headers);
+        const { responseTimeoutMs, ...rawFetchInit } = init;
+        const headers = new Headers(rawFetchInit.headers);
         injectTraceHeaders(headers, span.context);
-        const requestInit: RequestInit = { ...init, headers, redirect: init.redirect ?? "error" };
+        const requestInit: RequestInit = { ...rawFetchInit, headers, redirect: rawFetchInit.redirect ?? "error" };
         let response: Response;
         if (!resolution.keyId) {
           response = await fetchImpl(url, requestInit);
         } else {
-          const body = typeof init.body === "string" || Buffer.isBuffer(init.body)
-            ? init.body
+          const body = typeof rawFetchInit.body === "string" || Buffer.isBuffer(rawFetchInit.body)
+            ? rawFetchInit.body
             : undefined;
           const authHeaders = signPeerRequestHybrid(localIdentity(), {
             method,
@@ -552,7 +556,7 @@ export function createMeshPeerFetch(deps: MeshPeerClientDeps = {}): MeshPeerFetc
             ? await pinned.fetch(
               url,
               { spkiFingerprint: resolution.pin, expectedKeyId: resolution.keyId },
-              signed,
+              responseTimeoutMs !== undefined ? { ...signed, responseTimeoutMs } : signed,
             )
             : await fetchImpl(url, signed);
         }

@@ -1,0 +1,878 @@
+import type { AgentEndpoint } from "@openscout/protocol";
+
+import {
+  interruptAcpAgentSession,
+  steerAcpAgentSession,
+} from "./acp-agent-invocation.js";
+import {
+  interruptClaudeStreamJsonAgent,
+  isClaudeStreamJsonAgentAlive,
+} from "./claude-stream-json.js";
+import {
+  interruptCodexAppServerAgent,
+  isCodexAppServerAgentAlive,
+  steerCodexAppServerAgent,
+} from "./codex-app-server.js";
+import { callComputerAgent, type ComputerAgentCall } from "./computer-use/index.js";
+import type { AcpAdapterType } from "./harness-adapter/runtime-descriptors.js";
+import { deliverInPlace, probeInPlace } from "./in-place/deliver.js";
+import { inPlaceSessionForEndpoint } from "./in-place/invoke.js";
+import {
+  buildClaudeAgentSessionOptions,
+  buildClaudeEndpointSessionOptions,
+  buildCodexAgentSessionOptions,
+  buildCodexEndpointSessionOptions,
+  buildPiAgentSessionOptions,
+  buildPiEndpointSessionOptions,
+  codexAgentLocation,
+  endpointRuntimeInstanceId,
+  localAgentAcpPoolKey,
+  normalizeLocalAgentRecord,
+  readLocalAgentRegistry,
+  sendTmuxPrompt,
+  type LocalAgentRecord,
+} from "./local-agents.js";
+import { interruptPiRpcAgent } from "./pi-rpc.js";
+import { execSystemFile } from "./system-probes/exec.js";
+
+export type TurnActuationMethod =
+  | "abort_controller"
+  | "protocol:codex_turn_interrupt"
+  | "protocol:codex_turn_steer"
+  | "protocol:claude_stream_interrupt"
+  | "protocol:acp_session_cancel"
+  | "protocol:acp_turn_steer"
+  | "protocol:pi_rpc_abort"
+  | "protocol:pi_rpc_steer"
+  | "tmux:ctrl_c"
+  | "tmux:send_keys"
+  | "process:sigint"
+  | "process:sigterm"
+  | "ui:escape"
+  | "ui:steer";
+
+export type TurnActuationResult = {
+  ok: boolean;
+  acted: boolean;
+  method: TurnActuationMethod | null;
+  transport: string | null;
+  reason?: string;
+  detail?: string;
+};
+
+export type ActiveTurnFilter = {
+  flightId?: string;
+  invocationId?: string;
+  endpointId?: string;
+  sessionId?: string;
+  agentId?: string;
+};
+
+export type ActiveTurnEntry = ActiveTurnFilter & {
+  controller: AbortController;
+  pid?: number;
+};
+
+export type ActiveTurnHandle = {
+  setPid: (pid: number | undefined) => void;
+  dispose: () => void;
+};
+
+export class ActiveTurnTracker {
+  private readonly entries = new Set<ActiveTurnEntry>();
+
+  register(entry: ActiveTurnEntry): ActiveTurnHandle {
+    this.entries.add(entry);
+    return {
+      setPid: (pid: number | undefined) => {
+        if (typeof pid === "number" && Number.isInteger(pid) && pid > 1) {
+          entry.pid = pid;
+        }
+      },
+      dispose: () => {
+        this.entries.delete(entry);
+      },
+    };
+  }
+
+  private matches(entry: ActiveTurnEntry, filter: ActiveTurnFilter): boolean {
+    if (filter.flightId && entry.flightId === filter.flightId) return true;
+    if (filter.invocationId && entry.invocationId === filter.invocationId) return true;
+    if (filter.endpointId && entry.endpointId === filter.endpointId) return true;
+    if (filter.sessionId && entry.sessionId === filter.sessionId) return true;
+    if (filter.agentId && entry.agentId === filter.agentId && !filter.flightId && !filter.invocationId && !filter.endpointId && !filter.sessionId) {
+      return true;
+    }
+    return false;
+  }
+
+  hasActive(filter: ActiveTurnFilter): boolean {
+    for (const entry of this.entries) {
+      if (this.matches(entry, filter)) return true;
+    }
+    return false;
+  }
+
+  pidsMatching(filter: ActiveTurnFilter): number[] {
+    const pids = new Set<number>();
+    for (const entry of this.entries) {
+      if (this.matches(entry, filter) && isSafeTargetPid(entry.pid)) {
+        pids.add(entry.pid);
+      }
+    }
+    return [...pids];
+  }
+
+  abortMatching(filter: ActiveTurnFilter, reason?: string): { aborted: boolean; pids: number[] } {
+    let aborted = false;
+    const pids = new Set<number>();
+    for (const entry of [...this.entries]) {
+      if (!this.matches(entry, filter)) continue;
+      if (isSafeTargetPid(entry.pid)) {
+        pids.add(entry.pid);
+      }
+      if (!entry.controller.signal.aborted) {
+        entry.controller.abort(new Error(reason ?? "Turn interrupted by broker."));
+        aborted = true;
+      }
+    }
+    return { aborted, pids: [...pids] };
+  }
+}
+
+export type InPlaceSurfaceTarget = {
+  sessionId: string;
+  harness: "claude" | "codex";
+};
+
+export type InPlaceActuationOutcome = {
+  ok: boolean;
+  reason?: string;
+  detail?: string;
+};
+
+export type BrokerTurnActuatorDeps = {
+  tracker?: ActiveTurnTracker;
+  readRegistry?: () => Promise<Record<string, LocalAgentRecord>>;
+  isCodexAlive?: typeof isCodexAppServerAgentAlive;
+  interruptCodex?: typeof interruptCodexAppServerAgent;
+  steerCodex?: typeof steerCodexAppServerAgent;
+  isClaudeAlive?: typeof isClaudeStreamJsonAgentAlive;
+  interruptClaude?: typeof interruptClaudeStreamJsonAgent;
+  interruptAcp?: typeof interruptAcpAgentSession;
+  steerAcp?: typeof steerAcpAgentSession;
+  interruptPiRpc?: typeof interruptPiRpcAgent;
+  sendTmuxCtrlC?: (sessionTarget: string) => Promise<boolean>;
+  sendTmuxSteer?: (sessionTarget: string, prompt: string) => Promise<void>;
+  signalProcess?: (pid: number, signal: NodeJS.Signals | 0) => void;
+  sleep?: (ms: number) => Promise<void>;
+  forceWaitMs?: number;
+  isUiFallbackAllowed?: () => boolean;
+  computerAgentCall?: ComputerAgentCall;
+  interruptInPlaceSession?: (
+    endpoint: AgentEndpoint,
+    target: InPlaceSurfaceTarget | null,
+  ) => Promise<InPlaceActuationOutcome>;
+  steerInPlaceSession?: (
+    endpoint: AgentEndpoint,
+    prompt: string,
+    target: InPlaceSurfaceTarget | null,
+  ) => Promise<InPlaceActuationOutcome>;
+};
+
+export type InterruptEndpointTurnOptions = {
+  flightId?: string;
+  invocationId?: string;
+  force?: boolean;
+  reason?: string;
+};
+
+export type SteerEndpointTurnOptions = {
+  flightId?: string;
+  invocationId?: string;
+};
+
+const ACP_ADAPTER_BY_TRANSPORT: Record<string, AcpAdapterType> = {
+  antigravity_acp: "antigravity-acp",
+  grok_acp: "grok-acp",
+  kimi_acp: "kimi-acp",
+  cursor_acp: "cursor-acp",
+  opencode_acp: "opencode-acp",
+  devin_acp: "devin-acp",
+};
+
+const INTERRUPTIBLE_TRANSPORTS = new Set([
+  "codex_app_server",
+  "claude_stream_json",
+  "pi_rpc",
+  "tmux",
+  "acp",
+  "antigravity_acp",
+  "grok_acp",
+  "kimi_acp",
+  "cursor_acp",
+  "opencode_acp",
+  "devin_acp",
+  "openclaw_acp",
+  "in_place",
+]);
+
+export function isSafeTargetPid(pid: unknown): pid is number {
+  return typeof pid === "number"
+    && Number.isInteger(pid)
+    && pid > 1
+    && pid !== process.pid;
+}
+
+export function isAcpTransport(transport: string | null | undefined): boolean {
+  if (!transport) return false;
+  return transport === "acp" || transport.endsWith("_acp");
+}
+
+function endpointMetadataString(endpoint: AgentEndpoint, key: string): string | undefined {
+  const value = endpoint.metadata?.[key];
+  return typeof value === "string" && value.trim().length > 0 ? value.trim() : undefined;
+}
+
+function endpointMetadataPid(endpoint: AgentEndpoint): number | undefined {
+  const candidates = [endpoint.metadata?.pid, endpoint.metadata?.processId];
+  for (const candidate of candidates) {
+    if (isSafeTargetPid(candidate)) {
+      return candidate;
+    }
+    if (typeof candidate === "string" && /^\d+$/.test(candidate.trim())) {
+      const parsed = Number.parseInt(candidate.trim(), 10);
+      if (isSafeTargetPid(parsed)) return parsed;
+    }
+  }
+  return undefined;
+}
+
+export function resolveTmuxSessionTarget(
+  endpoint: AgentEndpoint,
+  record?: LocalAgentRecord | null,
+): string | null {
+  if (record?.tmuxSession?.trim()) {
+    return record.tmuxSession.trim();
+  }
+  const fromMeta = endpointMetadataString(endpoint, "tmuxSession")
+    ?? endpointMetadataString(endpoint, "pane");
+  if (fromMeta) return fromMeta;
+  if (typeof endpoint.pane === "string" && endpoint.pane.trim()) {
+    return endpoint.pane.trim();
+  }
+  if (typeof endpoint.address === "string" && endpoint.address.startsWith("tmux:")) {
+    const rest = endpoint.address.slice("tmux:".length).trim();
+    if (rest) return rest;
+  }
+  if (endpoint.transport === "tmux" && typeof endpoint.sessionId === "string" && endpoint.sessionId.trim()) {
+    return endpoint.sessionId.trim();
+  }
+  return null;
+}
+
+export function isInPlaceEndpoint(endpoint: AgentEndpoint): boolean {
+  if ((endpoint.transport as string | undefined) === "in_place") return true;
+  if (endpoint.metadata?.inPlace === true) return true;
+  if (inPlaceSessionForEndpoint(endpoint) !== null) return true;
+  return false;
+}
+
+export function isInterruptibleLocalEndpoint(endpoint: AgentEndpoint): boolean {
+  if (endpoint.transport && INTERRUPTIBLE_TRANSPORTS.has(endpoint.transport)) {
+    return true;
+  }
+  if (isAcpTransport(endpoint.transport)) {
+    return true;
+  }
+  if (isInPlaceEndpoint(endpoint)) {
+    return true;
+  }
+  if (endpointMetadataPid(endpoint) !== undefined) {
+    return true;
+  }
+  return false;
+}
+
+async function resolveRegistryRecord(
+  endpoint: AgentEndpoint,
+  readRegistry: () => Promise<Record<string, LocalAgentRecord>>,
+): Promise<LocalAgentRecord | null> {
+  if (endpoint.metadata?.isolatedExecution === true) {
+    return null;
+  }
+  try {
+    const registry = await readRegistry();
+    const record = registry[endpoint.agentId];
+    return record ? normalizeLocalAgentRecord(endpoint.agentId, record) : null;
+  } catch {
+    return null;
+  }
+}
+
+async function defaultSendTmuxCtrlC(sessionTarget: string): Promise<boolean> {
+  try {
+    await execSystemFile("tmux", ["send-keys", "-t", sessionTarget, "C-c"], { timeoutMs: 2_000 });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function defaultSignalProcess(pid: number, signal: NodeJS.Signals | 0): void {
+  process.kill(pid, signal);
+}
+
+async function defaultSleep(ms: number): Promise<void> {
+  await new Promise<void>((resolve) => setTimeout(resolve, ms));
+}
+
+async function defaultInterruptInPlaceSession(
+  endpoint: AgentEndpoint,
+  target: InPlaceSurfaceTarget | null,
+  computerAgentCall?: ComputerAgentCall,
+): Promise<InPlaceActuationOutcome> {
+  if (!target) {
+    return {
+      ok: false,
+      reason: "no_live_surface",
+      detail: "Endpoint has no observed in-place session surface to interrupt.",
+    };
+  }
+  const probe = await probeInPlace(
+    { sessionId: target.sessionId, harness: target.harness, requireExactHarness: true },
+    { ...(computerAgentCall ? { computerAgentCall } : {}) },
+  ).catch(() => null);
+  if (!probe || !probe.live) {
+    return {
+      ok: false,
+      reason: "no_live_surface",
+      detail: `No live in-place surface was found for ${target.harness} session ${target.sessionId}.`,
+    };
+  }
+  if (probe.via === "tmux" && probe.location) {
+    const targetPane = probe.location.startsWith("tmux:")
+      ? probe.location.slice("tmux:".length).trim()
+      : probe.location.trim();
+    if (targetPane && await defaultSendTmuxCtrlC(targetPane)) {
+      return { ok: true, detail: `Sent Ctrl-C to live tmux surface ${targetPane}.` };
+    }
+  }
+  const call = computerAgentCall ?? callComputerAgent;
+  const response = await call("key.press", { key: "escape", surface: probe.location }).catch(() => null);
+  if (response?.ok) {
+    return { ok: true, detail: `Sent Escape via HostAgentComputer to ${probe.location}.` };
+  }
+  return {
+    ok: false,
+    reason: "no_live_surface",
+    detail: `Live surface ${probe.location} (${probe.via}) could not accept an Escape interrupt.`,
+  };
+}
+
+async function defaultSteerInPlaceSession(
+  _endpoint: AgentEndpoint,
+  prompt: string,
+  target: InPlaceSurfaceTarget | null,
+  computerAgentCall?: ComputerAgentCall,
+): Promise<InPlaceActuationOutcome> {
+  if (!target) {
+    return {
+      ok: false,
+      reason: "no_live_surface",
+      detail: "Endpoint has no observed in-place session surface to steer.",
+    };
+  }
+  const delivered = await deliverInPlace(
+    { sessionId: target.sessionId, harness: target.harness, body: prompt, requireExactHarness: true },
+    { ...(computerAgentCall ? { computerAgentCall } : {}) },
+  ).catch((error: unknown) => ({
+    ok: false as const,
+    code: "in_place_failed" as const,
+    via: "scout-computer" as const,
+    location: target.sessionId,
+    detail: error instanceof Error ? error.message : String(error),
+  }));
+  if (delivered.ok) {
+    return { ok: true, detail: `Delivered in-place steer to ${delivered.location} via ${delivered.via}.` };
+  }
+  return {
+    ok: false,
+    reason: delivered.code === "not_live" ? "no_live_surface" : delivered.code,
+    detail: "detail" in delivered && typeof delivered.detail === "string"
+      ? delivered.detail
+      : `In-place delivery could not reach ${target.harness} session ${target.sessionId} (${delivered.code}).`,
+  };
+}
+
+function acpPoolKeysForEndpoint(
+  endpoint: AgentEndpoint,
+  record: LocalAgentRecord | null,
+): { poolKeys: string[]; adapterType?: AcpAdapterType; sessionId: string } {
+  const adapterType = endpoint.transport ? ACP_ADAPTER_BY_TRANSPORT[endpoint.transport] : undefined;
+  const sessionId = record?.tmuxSession?.trim() || endpointRuntimeInstanceId(endpoint);
+  const poolKeys: string[] = [];
+  if (record) {
+    poolKeys.push(localAgentAcpPoolKey(endpoint.agentId, record));
+  }
+  if (endpoint.id && !poolKeys.includes(endpoint.id)) {
+    poolKeys.push(endpoint.id);
+  }
+  return { poolKeys, adapterType, sessionId };
+}
+
+function errorText(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+/**
+ * Stop an active turn on a local endpoint using the deterministic 3-rung
+ * escalation ladder:
+ * - Immediate in-flight AbortController signaling (if registered)
+ * - Rung 1: Structured protocol (codex_app_server, claude_stream_json, *_acp, pi_rpc)
+ * - Rung 2: Process / terminal level (tmux C-c, then safe child PID SIGINT/SIGTERM)
+ * - Rung 3: In-place UI fallback (Escape via HostAgentComputer when allowed by policy)
+ */
+export async function interruptEndpointTurn(
+  endpoint: AgentEndpoint,
+  options: InterruptEndpointTurnOptions = {},
+  deps: BrokerTurnActuatorDeps = {},
+): Promise<TurnActuationResult> {
+  const transport = endpoint.transport ?? null;
+  const tracker = deps.tracker;
+  const filter: ActiveTurnFilter = {
+    flightId: options.flightId,
+    invocationId: options.invocationId,
+    endpointId: endpoint.id,
+    sessionId: endpoint.sessionId,
+    agentId: endpoint.agentId,
+  };
+
+  const tracked = tracker ? tracker.abortMatching(filter, options.reason) : { aborted: false, pids: [] };
+  const record = await resolveRegistryRecord(endpoint, deps.readRegistry ?? readLocalAgentRegistry);
+
+  const isCodexAlive = deps.isCodexAlive ?? isCodexAppServerAgentAlive;
+  const interruptCodex = deps.interruptCodex ?? interruptCodexAppServerAgent;
+  const isClaudeAlive = deps.isClaudeAlive ?? isClaudeStreamJsonAgentAlive;
+  const interruptClaude = deps.interruptClaude ?? interruptClaudeStreamJsonAgent;
+  const interruptAcp = deps.interruptAcp ?? interruptAcpAgentSession;
+  const interruptPi = deps.interruptPiRpc ?? interruptPiRpcAgent;
+  const sendTmuxCtrlC = deps.sendTmuxCtrlC ?? defaultSendTmuxCtrlC;
+  const signalProcess = deps.signalProcess ?? defaultSignalProcess;
+  const sleep = deps.sleep ?? defaultSleep;
+  const forceWaitMs = deps.forceWaitMs ?? 250;
+
+  let lastError: string | undefined;
+
+  // ── Rung 1: Structured protocol ─────────────────────────────────────────
+  if (transport === "codex_app_server") {
+    const candidates = [
+      ...(record ? [codexAgentLocation(endpoint.agentId, record)] : []),
+      buildCodexEndpointSessionOptions(endpoint),
+    ];
+    for (const candidate of candidates) {
+      try {
+        if (!isCodexAlive(candidate)) continue;
+        await interruptCodex(candidate);
+        return {
+          ok: true,
+          acted: true,
+          method: "protocol:codex_turn_interrupt",
+          transport,
+          detail: `Interrupted Codex app-server turn for ${candidate.agentName}.`,
+        };
+      } catch (error) {
+        lastError = errorText(error);
+      }
+    }
+  } else if (transport === "claude_stream_json") {
+    const candidates = [
+      ...(record ? [buildClaudeAgentSessionOptions(endpoint.agentId, record)] : []),
+      buildClaudeEndpointSessionOptions(endpoint),
+    ];
+    for (const candidate of candidates) {
+      try {
+        if (!isClaudeAlive(candidate)) continue;
+        await interruptClaude(candidate);
+        return {
+          ok: true,
+          acted: true,
+          method: "protocol:claude_stream_interrupt",
+          transport,
+          detail: `Interrupted Claude stream-json session for ${candidate.agentName}.`,
+        };
+      } catch (error) {
+        lastError = errorText(error);
+      }
+    }
+  } else if (isAcpTransport(transport)) {
+    const { poolKeys, adapterType, sessionId } = acpPoolKeysForEndpoint(endpoint, record);
+    for (const poolKey of poolKeys) {
+      try {
+        const acted = await interruptAcp({ poolKey, adapterType, sessionId });
+        if (acted) {
+          return {
+            ok: true,
+            acted: true,
+            method: "protocol:acp_session_cancel",
+            transport,
+            detail: `Sent ACP session/cancel for ${poolKey}.`,
+          };
+        }
+      } catch (error) {
+        lastError = errorText(error);
+      }
+    }
+  } else if (transport === "pi_rpc") {
+    const sessionIds = new Set<string>();
+    if (record) sessionIds.add(buildPiAgentSessionOptions(endpoint.agentId, record).sessionId);
+    sessionIds.add(buildPiEndpointSessionOptions(endpoint).sessionId);
+    for (const sessionId of sessionIds) {
+      try {
+        if (interruptPi({ sessionId })) {
+          return {
+            ok: true,
+            acted: true,
+            method: "protocol:pi_rpc_abort",
+            transport,
+            detail: `Sent Pi RPC abort for session ${sessionId}.`,
+          };
+        }
+      } catch (error) {
+        lastError = errorText(error);
+      }
+    }
+  }
+
+  // ── Rung 2: Process / Terminal level ────────────────────────────────────
+  if (transport === "tmux") {
+    const tmuxTarget = resolveTmuxSessionTarget(endpoint, record);
+    if (tmuxTarget) {
+      const sent = await sendTmuxCtrlC(tmuxTarget);
+      if (sent) {
+        return {
+          ok: true,
+          acted: true,
+          method: "tmux:ctrl_c",
+          transport,
+          detail: `Sent Ctrl-C to tmux session ${tmuxTarget}.`,
+        };
+      }
+      lastError = `tmux send-keys failed for ${tmuxTarget}`;
+    }
+  }
+
+  const pidSet = new Set<number>(tracked.pids);
+  const metadataPid = endpointMetadataPid(endpoint);
+  if (metadataPid !== undefined) {
+    pidSet.add(metadataPid);
+  }
+  for (const pid of pidSet) {
+    if (!isSafeTargetPid(pid)) continue;
+    try {
+      signalProcess(pid, "SIGINT");
+      if (options.force) {
+        if (forceWaitMs > 0) await sleep(forceWaitMs);
+        let stillAlive = false;
+        try {
+          signalProcess(pid, 0);
+          stillAlive = true;
+        } catch {
+          stillAlive = false;
+        }
+        if (stillAlive) {
+          signalProcess(pid, "SIGTERM");
+          return {
+            ok: true,
+            acted: true,
+            method: "process:sigterm",
+            transport,
+            detail: `Escalated process ${pid} from SIGINT to SIGTERM.`,
+          };
+        }
+      }
+      return {
+        ok: true,
+        acted: true,
+        method: "process:sigint",
+        transport,
+        detail: `Sent SIGINT to process ${pid}.`,
+      };
+    } catch (error) {
+      lastError = errorText(error);
+    }
+  }
+
+  // ── Rung 3: In-place UI fallback ────────────────────────────────────────
+  const inPlaceTarget = inPlaceSessionForEndpoint(endpoint);
+  if (isInPlaceEndpoint(endpoint)) {
+    if (deps.isUiFallbackAllowed && !deps.isUiFallbackAllowed()) {
+      if (tracked.aborted) {
+        return {
+          ok: true,
+          acted: true,
+          method: "abort_controller",
+          transport,
+          detail: "Aborted in-flight controller; UI fallback denied by computer policy.",
+        };
+      }
+      return {
+        ok: false,
+        acted: false,
+        method: null,
+        transport,
+        reason: "ui_policy_denied",
+        detail: "In-place UI fallback is disabled by computer policy.",
+      };
+    }
+    const uiResult = deps.interruptInPlaceSession
+      ? await deps.interruptInPlaceSession(endpoint, inPlaceTarget)
+      : await defaultInterruptInPlaceSession(endpoint, inPlaceTarget, deps.computerAgentCall);
+    if (uiResult.ok) {
+      return {
+        ok: true,
+        acted: true,
+        method: "ui:escape",
+        transport,
+        ...(uiResult.detail ? { detail: uiResult.detail } : {}),
+      };
+    }
+    if (!tracked.aborted) {
+      return {
+        ok: false,
+        acted: false,
+        method: null,
+        transport,
+        reason: uiResult.reason ?? "no_live_surface",
+        ...(uiResult.detail ? { detail: uiResult.detail } : {}),
+      };
+    }
+  }
+
+  if (tracked.aborted) {
+    return {
+      ok: true,
+      acted: true,
+      method: "abort_controller",
+      transport,
+      detail: "Aborted in-flight turn controller.",
+    };
+  }
+
+  return {
+    ok: false,
+    acted: false,
+    method: null,
+    transport,
+    reason: "no_active_turn",
+    detail: lastError ?? `No active interruptible turn found for ${endpoint.id} (${transport ?? "unknown"}).`,
+  };
+}
+
+/**
+ * Steer an active turn on a local endpoint using the deterministic 3-rung
+ * ladder:
+ * - Rung 1: Structured protocol (codex_app_server turn/steer, native ACP steer, honest unsupported on claude_stream_json / pi_rpc)
+ * - Rung 2: Terminal input (tmux send-keys)
+ * - Rung 3: In-place UI fallback (when allowed by computer policy)
+ */
+export async function steerEndpointTurn(
+  endpoint: AgentEndpoint,
+  prompt: string,
+  _options: SteerEndpointTurnOptions = {},
+  deps: BrokerTurnActuatorDeps = {},
+): Promise<TurnActuationResult> {
+  const transport = endpoint.transport ?? null;
+  const text = prompt.trim();
+  if (!text) {
+    return {
+      ok: false,
+      acted: false,
+      method: null,
+      transport,
+      reason: "invalid_prompt",
+      detail: "A non-empty steer prompt is required.",
+    };
+  }
+
+  const record = await resolveRegistryRecord(endpoint, deps.readRegistry ?? readLocalAgentRegistry);
+  const isCodexAlive = deps.isCodexAlive ?? isCodexAppServerAgentAlive;
+  const steerCodex = deps.steerCodex ?? steerCodexAppServerAgent;
+  const isClaudeAlive = deps.isClaudeAlive ?? isClaudeStreamJsonAgentAlive;
+  const steerAcp = deps.steerAcp ?? steerAcpAgentSession;
+  const sendTmuxSteer = deps.sendTmuxSteer ?? sendTmuxPrompt;
+
+  // ── Rung 1: Structured protocol ─────────────────────────────────────────
+  if (transport === "codex_app_server") {
+    const candidates = [
+      ...(record ? [buildCodexAgentSessionOptions(endpoint.agentId, record)] : []),
+      buildCodexEndpointSessionOptions(endpoint),
+    ];
+    let lastError: string | undefined;
+    for (const candidate of candidates) {
+      if (!isCodexAlive(candidate)) continue;
+      try {
+        await steerCodex({ ...candidate, prompt: text });
+        return {
+          ok: true,
+          acted: true,
+          method: "protocol:codex_turn_steer",
+          transport,
+          detail: `Steered active Codex app-server turn for ${candidate.agentName}.`,
+        };
+      } catch (error) {
+        lastError = errorText(error);
+      }
+    }
+    if (lastError || !isInPlaceEndpoint(endpoint)) {
+      return {
+        ok: false,
+        acted: false,
+        method: null,
+        transport,
+        reason: lastError ? "steer_failed" : "no_active_turn",
+        detail: lastError ?? `No active Codex app-server turn found for ${endpoint.id}.`,
+      };
+    }
+  }
+
+  if (transport === "claude_stream_json") {
+    const candidates = [
+      ...(record ? [buildClaudeAgentSessionOptions(endpoint.agentId, record)] : []),
+      buildClaudeEndpointSessionOptions(endpoint),
+    ];
+    const brokerManagedLive = candidates.some((candidate) => {
+      try {
+        return isClaudeAlive(candidate);
+      } catch {
+        return false;
+      }
+    });
+    if (brokerManagedLive || !isInPlaceEndpoint(endpoint)) {
+      return {
+        ok: false,
+        acted: false,
+        method: null,
+        transport,
+        reason: "steer_unsupported",
+        detail: "Claude stream-json does not support mid-turn steering; interrupt the turn or queue a follow-up instead.",
+      };
+    }
+  }
+
+  if (isAcpTransport(transport)) {
+    const { poolKeys, adapterType, sessionId } = acpPoolKeysForEndpoint(endpoint, record);
+    let lastFailure: { reason?: string; detail?: string } | null = null;
+    for (const poolKey of poolKeys) {
+      const outcome = await steerAcp({ poolKey, adapterType, sessionId, prompt: text });
+      if (outcome.ok) {
+        return {
+          ok: true,
+          acted: true,
+          method: "protocol:acp_turn_steer",
+          transport,
+          ...(outcome.detail ? { detail: outcome.detail } : {}),
+        };
+      }
+      lastFailure = outcome;
+      if (outcome.reason === "steer_unsupported") break;
+    }
+    return {
+      ok: false,
+      acted: false,
+      method: null,
+      transport,
+      reason: lastFailure?.reason ?? "no_active_turn",
+      detail: lastFailure?.detail ?? `No active ACP turn could be steered for ${endpoint.id}.`,
+    };
+  }
+
+  if (transport === "pi_rpc") {
+    return {
+      ok: false,
+      acted: false,
+      method: null,
+      transport,
+      reason: "steer_unsupported",
+      detail: "Pi RPC does not support mid-turn steering; interrupt the turn or send a new prompt instead.",
+    };
+  }
+
+  // ── Rung 2: Terminal level (tmux) ───────────────────────────────────────
+  if (transport === "tmux") {
+    const tmuxTarget = resolveTmuxSessionTarget(endpoint, record);
+    if (!tmuxTarget) {
+      return {
+        ok: false,
+        acted: false,
+        method: null,
+        transport,
+        reason: "no_live_surface",
+        detail: `No tmux session target is recorded for ${endpoint.id}.`,
+      };
+    }
+    try {
+      await sendTmuxSteer(tmuxTarget, text);
+      return {
+        ok: true,
+        acted: true,
+        method: "tmux:send_keys",
+        transport,
+        detail: `Sent steer input to tmux session ${tmuxTarget}.`,
+      };
+    } catch (error) {
+      return {
+        ok: false,
+        acted: false,
+        method: null,
+        transport,
+        reason: "steer_failed",
+        detail: `Failed to send steer input to tmux session ${tmuxTarget}: ${errorText(error)}`,
+      };
+    }
+  }
+
+  // ── Rung 3: In-place UI fallback ────────────────────────────────────────
+  const inPlaceTarget = inPlaceSessionForEndpoint(endpoint);
+  if (isInPlaceEndpoint(endpoint)) {
+    if (deps.isUiFallbackAllowed && !deps.isUiFallbackAllowed()) {
+      return {
+        ok: false,
+        acted: false,
+        method: null,
+        transport,
+        reason: "ui_policy_denied",
+        detail: "In-place UI fallback is disabled by computer policy.",
+      };
+    }
+    const uiResult = deps.steerInPlaceSession
+      ? await deps.steerInPlaceSession(endpoint, text, inPlaceTarget)
+      : await defaultSteerInPlaceSession(endpoint, text, inPlaceTarget, deps.computerAgentCall);
+    if (uiResult.ok) {
+      return {
+        ok: true,
+        acted: true,
+        method: "ui:steer",
+        transport,
+        ...(uiResult.detail ? { detail: uiResult.detail } : {}),
+      };
+    }
+    return {
+      ok: false,
+      acted: false,
+      method: null,
+      transport,
+      reason: uiResult.reason ?? "no_live_surface",
+      ...(uiResult.detail ? { detail: uiResult.detail } : {}),
+    };
+  }
+
+  return {
+    ok: false,
+    acted: false,
+    method: null,
+    transport,
+    reason: "steer_unsupported",
+    detail: `Transport ${transport ?? "unknown"} does not support mid-turn steering.`,
+  };
+}

@@ -104,9 +104,13 @@ const MESH_ROUTE_MATRIX: Record<string, MeshRouteTier> = {
   "POST /v1/mesh/aliases/resolve": "control",
   "POST /v1/mesh/collaboration/events": "control",
   "POST /v1/mesh/collaboration/records": "control",
+  // Policy-gated remote Scout Computer RPC for trusted control-tier peers.
+  // The local-tier /v1/host-agent/computer/* routes and /allowances/* stay strictly local.
+  "POST /v1/mesh/computer/rpc": "control",
   "POST /v1/mesh/discover": "control",
   "POST /v1/mesh/flights": "control",
   "POST /v1/mesh/flights/:id/cancel": "control",
+  "POST /v1/mesh/flights/:id/steer": "control",
   "POST /v1/mesh/invocations": "control",
   "POST /v1/mesh/tasks/ask": "control",
   "POST /v1/mesh/tasks/reply": "control",
@@ -118,6 +122,8 @@ const MESH_ROUTE_MATRIX: Record<string, MeshRouteTier> = {
   // New-session twin: a peer asks this node to start a cardless session in a
   // project that exists here. Same trust as forwarding an invocation.
   "POST /v1/mesh/sessions/start": "control",
+  "POST /v1/mesh/sessions/:id/interrupt": "control",
+  "POST /v1/mesh/sessions/:id/steer": "control",
   "POST /v1/mesh/web-request": "control",
   // Cross-host session search: one bounded query over the answering host's
   // own index. Hits carry transcript snippets, so control, not observe.
@@ -146,6 +152,7 @@ const MESH_ROUTE_MATRIX: Record<string, MeshRouteTier> = {
   "GET /v1/assistant-claims": "local",
   "GET /v1/supervision-handoff": "local",
   "POST /v1/approvals/remote/decide": "local",
+  "POST /v1/hosts/computer/rpc": "local",
   "POST /v1/hosts/web-request": "local",
   [TRPC_UPGRADE_ROUTE]: "control",
 
@@ -418,6 +425,9 @@ const MESH_ROUTE_MATRIX: Record<string, MeshRouteTier> = {
   "POST /v1/external-sessions/reply": "local",
   "POST /v1/flights": "local",
   "POST /v1/flights/:id/cancel": "local",
+  "POST /v1/flights/:id/steer": "local",
+  "POST /v1/sessions/:id/interrupt": "local",
+  "POST /v1/sessions/:id/steer": "local",
   "POST /v1/inbox/ack": "local",
   "POST /v1/inbox/claim": "local",
   "POST /v1/inbox/nack": "local",

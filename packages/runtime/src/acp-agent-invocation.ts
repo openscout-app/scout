@@ -459,6 +459,71 @@ export async function idleAcpWorker(poolKey: string, nativeSessionId: string) {
   };
 }
 
+export async function interruptAcpAgentSession(input: {
+  adapterType?: AcpAgentInvocationOptions["adapterType"];
+  sessionId?: string;
+  poolKey?: string;
+}): Promise<boolean> {
+  const keys = new Set<string>();
+  if (input.poolKey?.trim()) keys.add(input.poolKey.trim());
+  if (input.adapterType && input.sessionId?.trim()) {
+    keys.add(`${input.adapterType}\u0000${input.sessionId.trim()}`);
+  }
+  for (const key of keys) {
+    const pending = activeAcpSessions.get(key);
+    if (!pending) continue;
+    const entry = await pending.catch(() => null);
+    if (!entry || activeAcpSessions.get(key) !== pending) continue;
+    if (entry.client.isAlive?.() === false) continue;
+    entry.client.interrupt?.();
+    return true;
+  }
+  return false;
+}
+
+export async function steerAcpAgentSession(input: {
+  adapterType?: AcpAgentInvocationOptions["adapterType"];
+  sessionId?: string;
+  poolKey?: string;
+  prompt: string;
+}): Promise<{ ok: boolean; reason?: string; detail?: string }> {
+  const keys = new Set<string>();
+  if (input.poolKey?.trim()) keys.add(input.poolKey.trim());
+  if (input.adapterType && input.sessionId?.trim()) {
+    keys.add(`${input.adapterType}\u0000${input.sessionId.trim()}`);
+  }
+  for (const key of keys) {
+    const pending = activeAcpSessions.get(key);
+    if (!pending) continue;
+    const entry = await pending.catch(() => null);
+    if (!entry || activeAcpSessions.get(key) !== pending) continue;
+    if (entry.client.isAlive?.() === false) continue;
+    if (!entry.client.steer) {
+      return {
+        ok: false,
+        reason: "steer_unsupported",
+        detail: "This ACP session client does not support mid-turn steering.",
+      };
+    }
+    const result = entry.client.steer(input.prompt);
+    if (result.accepted) {
+      return { ok: true, detail: result.evidence };
+    }
+    return {
+      ok: false,
+      reason: result.evidence === "steer_unsupported" ? "steer_unsupported" : result.evidence,
+      detail: result.evidence === "steer_unsupported"
+        ? "This ACP adapter does not support mid-turn steering."
+        : `ACP steer was not accepted (${result.evidence}).`,
+    };
+  }
+  return {
+    ok: false,
+    reason: "no_active_turn",
+    detail: "No active ACP session is running for this endpoint.",
+  };
+}
+
 export async function shutdownAcpAgentSession(input: {
   adapterType: AcpAgentInvocationOptions["adapterType"];
   sessionId: string;
