@@ -110,7 +110,7 @@ function createHarness(input: {
 }
 
 describe("BrokerOperatorAttentionService", () => {
-  test("records a system message and mobile alert for delivery issues", async () => {
+  test("records delivery diagnostics without an operator mention or push", async () => {
     const harness = createHarness();
 
     await harness.service.recordDeliveryIssue(issue());
@@ -127,15 +127,10 @@ describe("BrokerOperatorAttentionService", () => {
         originNodeId: "node-1",
         class: "system",
         body: "Could not route @missing",
-        audience: {
-          notify: ["operator"],
-          reason: "mention",
-        },
         visibility: "workspace",
         createdAt: 10_000,
         metadata: expect.objectContaining({
           source: "broker",
-          operatorAttention: "delivery_issue",
           deliveryIssueKind: "rejected",
           requestId: "deliver-1",
           requesterId: "remote-agent",
@@ -145,27 +140,9 @@ describe("BrokerOperatorAttentionService", () => {
         }),
       }),
     ]);
-    expect(harness.alerts).toEqual([
-      expect.objectContaining({
-      title: "Scout delivery needs attention",
-      body: "Open Scout for details.",
-      sound: "default",
-      urgency: "interrupt",
-        threadId: "scout.delivery",
-        payload: expect.objectContaining({
-          destination: "inbox",
-          itemId: "delivery:deliver-1",
-          kind: "delivery_issue",
-          messageId: "msg-1",
-          conversationId: "channel.system",
-          requestId: "deliver-1",
-          requesterId: "remote-agent",
-          requesterNodeId: "remote-node",
-          targetLabel: "@missing",
-          reason: "rejected",
-        }),
-      }),
-    ]);
+    expect(harness.messages[0]?.audience).toBeUndefined();
+    expect(harness.messages[0]?.metadata?.operatorAttention).toBeUndefined();
+    expect(harness.alerts).toEqual([]);
   });
 
   test("does not queue operator self-notifications", async () => {
@@ -203,6 +180,8 @@ describe("BrokerOperatorAttentionService", () => {
         deliveryIssueKind: "rejected",
       }),
     }));
+    expect(harness.messages[0]?.audience?.notify).toEqual(["remote-agent"]);
+    expect(harness.alerts).toEqual([]);
     expect(harness.messages[1]).toEqual(expect.objectContaining({
       conversationId: "channel.system",
       class: "system",
@@ -224,6 +203,7 @@ describe("BrokerOperatorAttentionService", () => {
     }));
 
     expect(harness.messages).toHaveLength(1);
+    expect(harness.messages[0]?.audience).toBeUndefined();
     expect(harness.messages[0]).toEqual(expect.objectContaining({
       conversationId: "chat-origin",
       replyToMessageId: "msg-origin",
@@ -383,15 +363,19 @@ describe("BrokerOperatorAttentionService", () => {
       }),
     });
 
-    await harness.service.recordDeliveryIssue(issue({ requestId: "deliver-1" }));
-    await harness.service.recordDeliveryIssue(issue({ requestId: "deliver-2" }));
+    for (const messageId of ["msg-1", "msg-2"]) {
+      await harness.service.sendOperatorSignalAlert({
+        signal: { kind: "need", blocking: true, replyExpectation: "required", question: "Proceed?" },
+        messageId, conversationId: "dm", requesterId: "agent", requesterNodeId: "node",
+      });
+    }
 
     expect(harness.warnings).toEqual([
       "[openscout-runtime] mobile push credentials are missing; operator attention was recorded without APNS.",
       "[openscout-runtime] push relay rate-limited (minute); retry in 12s.",
-      "[openscout-runtime] failed to send operator delivery issue push to device-1 (abcd): 500",
+      "[openscout-runtime] failed to send operator push to device-1 (abcd): 500",
       "[openscout-runtime] push relay rate-limited (minute); retry in 12s.",
-      "[openscout-runtime] failed to send operator delivery issue push to device-1 (abcd): 500",
+      "[openscout-runtime] failed to send operator push to device-1 (abcd): 500",
     ]);
   });
 });

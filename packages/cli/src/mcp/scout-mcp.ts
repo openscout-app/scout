@@ -4190,7 +4190,7 @@ export function createScoutMcpServer(options: {
   registerSessionDiscoveryTools(server, sessionDiscoveryDependencies(resolveScoutWebOrigin(env), { env }));
   registerHerdrWorkspaceTools(server, herdrWorkspacesDependencies({ env }));
   registerSessionSendTool(server, sessionSendDependencies(env, deps.resolveBrokerUrl()));
-  registerFlightCancelTool(server, id => cancelScoutFlight(deps.resolveBrokerUrl(), id));
+  registerFlightCancelTool(server, (id, options) => cancelScoutFlight(deps.resolveBrokerUrl(), id, options));
   registerAttachmentReaderTool(server, {
     currentContext: () => parseScoutReplyContextFromEnv(env),
     lookupMessage: async (id) => {
@@ -6393,10 +6393,10 @@ export function createScoutMcpServer(options: {
 
   const askConfig = {
       title: "Ask",
-      description: "Create a task and return on acceptance. Pick one route: `to`, `operator`, `channel` (FYI only), `projectPath` (+ `on` for another mesh machine), `ref` (follow-up/cancel), or `continue` (successor). `fyi=true` sends a message without a task; `cancel=true` requires `ref`; `notify=true` pings the operator when ready. Wait with `wait`.",
+      description: "Create a task and return on acceptance. Pick one route: `to`, `operator`, `channel` (FYI only), `projectPath` (+ `on` for another mesh machine), `ref` (follow-up/cancel/steer), or `continue` (successor). `fyi=true` sends a message without a task; `cancel=true` or `steer=true` requires `ref`; `notify=true` pings the operator when ready. Wait with `wait`.",
       inputSchema: z.object({
         operator: z.boolean().optional(), ref: z.string().min(1).optional(), continue: z.string().min(1).optional(),
-        cancel: z.boolean().optional(), fyi: z.boolean().optional(), notify: z.boolean().optional(),
+        cancel: z.boolean().optional(), steer: z.boolean().optional(), fyi: z.boolean().optional(), notify: z.boolean().optional(),
         defaultAction: z.string().min(1).optional(), options: z.array(z.string().min(1)).optional(),
         permission: z.boolean().optional(), because: z.string().min(1).optional(), window: z.number().positive().optional(),
         skill: z.string().min(1).optional().describe("Registered Scout skill on worker host (new agent asks only)."),
@@ -6529,7 +6529,7 @@ export function createScoutMcpServer(options: {
     };
   const handleAsk = async ({
       requestId,
-      operator, ref, continue: predecessor, cancel, fyi, notify, defaultAction, options: answerOptions, permission, because, skill, window, callback, image, decision, subject,
+      operator, ref, continue: predecessor, cancel, steer, fyi, notify, defaultAction, options: answerOptions, permission, because, skill, window, callback, image, decision, subject,
       completion,
       relation,
       to,
@@ -6688,7 +6688,7 @@ export function createScoutMcpServer(options: {
       const taskDecision = decision === undefined ? undefined : typeof decision === "string"
         ? await readDecisionFile(resolve(resolvedCurrentDirectory, decision))
         : await prepareDecision(decision, resolvedCurrentDirectory);
-      const task = { version: 1 as const, operator, ref, continue: predecessor, cancel, fyi, notify, defaultAction, options: answerOptions, permission, because, skill, window,
+      const task = { version: 1 as const, operator, ref, continue: predecessor, cancel, steer, fyi, notify, defaultAction, options: answerOptions, permission, because, skill, window,
         ...(taskCallback ? { callback: taskCallback } : {}), ...(taskDecision ? { decision: taskDecision.decision } : {}), ...(subject ? { subject } : {}) };
       const resolvedSandbox = typeof inputSandbox === "string"
         ? { profile: inputSandbox }
