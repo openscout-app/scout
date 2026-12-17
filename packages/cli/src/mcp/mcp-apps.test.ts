@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { copyFileSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -8,7 +8,10 @@ import { CallToolResultSchema } from "@modelcontextprotocol/sdk/types.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { createScoutMcpServer } from "./scout-mcp.ts";
 import { openWorkLink, workLink } from "./apps/work-link.ts";
+import { noisyPng } from "./test-helpers/noisy-png.ts";
 import {
+  ARTIFACT_PREVIEW_IMAGE_CAP,
+  capturePreviewPathFor,
   deriveFlightLifecycle,
   detectBeforeAfterPairs,
   extractSafeFilePaths,
@@ -16,6 +19,7 @@ import {
   SCOUT_MCP_APP_HTML_FILES,
   SCOUT_MCP_APP_PROMPT_MAX_CHARS,
   truncatePrompt,
+  readCapturePreview,
   readSafeArtifactPreview,
   SCOUT_ARTIFACTS_APP_URI,
   SCOUT_BOARD_APP_URI,
@@ -151,6 +155,92 @@ describe("Scout MCP Apps (previews, task lifecycle, persistent panel)", () => {
         { stem: "hero", before: "/tmp/hero-before.png", after: "/tmp/hero-after.png" },
         { stem: "card", before: "/tmp/card_before.webp", after: "/tmp/card_after.webp" },
       ]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("readCapturePreview makes a downscaled copy of an over-cap capture beside it and leaves the capture as written", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "scout-capture-preview-test-"));
+    try {
+      const capture = join(dir, "snap.png");
+      const png = noisyPng(800, 400);
+      expect(png.length).toBeGreaterThan(ARTIFACT_PREVIEW_IMAGE_CAP);
+      writeFileSync(capture, png);
+      const previewPath = capturePreviewPathFor(realpathSync(capture));
+
+      // The plain reader gives no data URI over the cap.
+      const plain = readSafeArtifactPreview(capture);
+      expect(plain).toMatchObject({ ok: true, kind: "binary", mime: "image/png", truncated: true });
+      expect(plain.dataUri).toBeUndefined();
+
+      // Read-only with nothing to reuse: the same answer, and nothing is written.
+      expect(await readCapturePreview(capture, { generate: false })).toEqual(plain);
+      expect(existsSync(previewPath)).toBe(false);
+
+      const preview = await readCapturePreview(capture);
+      expect(preview).toMatchObject({
+        ok: true,
+        kind: "image",
+        mime: "image/jpeg",
+        size: png.length,
+        downscaled: true,
+        previewPath,
+        width: 800,
+        height: 400,
+        sourceWidth: 800,
+        sourceHeight: 400,
+      });
+      expect(preview.truncated).toBeUndefined();
+      expect(preview.dataUri?.startsWith("data:image/jpeg;base64,")).toBe(true);
+      expect(preview.previewSize).toBe(statSync(previewPath).size);
+      expect(preview.previewSize!).toBeLessThanOrEqual(ARTIFACT_PREVIEW_IMAGE_CAP);
+      expect(readFileSync(capture).equals(png)).toBe(true);
+
+      // Read-only reuses the copy a capture tool wrote.
+      expect(await readCapturePreview(capture, { generate: false })).toMatchObject({
+        kind: "image",
+        dataUri: preview.dataUri,
+        sourceWidth: 800,
+        sourceHeight: 400,
+      });
+
+      // A copy older than the capture is stale: read-only skips it, a capture tool makes it again.
+      const hourAgo = new Date(Date.now() - 3_600_000);
+      utimesSync(previewPath, hourAgo, hourAgo);
+      expect((await readCapturePreview(capture, { generate: false })).dataUri).toBeUndefined();
+      expect((await readCapturePreview(capture)).dataUri?.startsWith("data:image/jpeg;base64,")).toBe(true);
+      expect(statSync(previewPath).mtimeMs).toBeGreaterThan(hourAgo.getTime());
+
+      // Under the cap: the plain reader's answer, and no copy.
+      const small = join(dir, "small.png");
+      writeFileSync(small, noisyPng(64, 64));
+      expect(await readCapturePreview(small)).toEqual(readSafeArtifactPreview(small));
+      expect(existsSync(capturePreviewPathFor(realpathSync(small)))).toBe(false);
+
+      // An over-cap file that does not decode reports why and writes nothing.
+      const broken = join(dir, "broken.png");
+      writeFileSync(broken, Buffer.alloc(ARTIFACT_PREVIEW_IMAGE_CAP + 1, 7));
+      const brokenPreview = await readCapturePreview(broken);
+      expect(brokenPreview).toMatchObject({ ok: true, kind: "binary", truncated: true });
+      expect(brokenPreview.dataUri).toBeUndefined();
+      expect(brokenPreview.previewError).toBeString();
+      expect(existsSync(capturePreviewPathFor(realpathSync(broken)))).toBe(false);
+
+      // The plain reader's path checks still decide: blocked and out-of-root paths are refused and nothing is written.
+      expect((await readCapturePreview(join(homedir(), ".ssh", "id_ed25519"))).ok).toBe(false);
+      const outsideDir = mkdtempSync(join(tmpdir(), "scout-capture-preview-outside-"));
+      try {
+        const outside = join(outsideDir, "outside.png");
+        writeFileSync(outside, png);
+        expect((await readCapturePreview(outside, { allowedRoots: [dir] })).ok).toBe(false);
+        const escape = join(dir, "escape.png");
+        symlinkSync(outside, escape);
+        expect((await readCapturePreview(escape, { allowedRoots: [dir] })).ok).toBe(false);
+        expect(existsSync(capturePreviewPathFor(realpathSync(outside)))).toBe(false);
+      } finally {
+        rmSync(outsideDir, { recursive: true, force: true });
+      }
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

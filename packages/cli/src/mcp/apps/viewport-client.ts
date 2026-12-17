@@ -26,6 +26,9 @@ type PreviewData = {
   kind?: string;
   size?: number;
   dataUri?: string;
+  /** Pixel size of the captured image when `dataUri` holds a downscaled copy. */
+  sourceWidth?: number;
+  sourceHeight?: number;
 };
 
 type PinTarget = {
@@ -66,7 +69,10 @@ async function refresh() {
     });
     const sc = (res as any)?.structuredContent;
     if (sc && typeof sc === "object") {
+      // Keep the capture already shown when the refresh brings no image for it.
+      const shown = data.preview as PreviewData | undefined;
       data = { ...data, ...sc };
+      if (shown?.dataUri && !(sc.preview as PreviewData | undefined)?.dataUri) data.preview = shown;
     }
   } catch {
     notice = "Unable to refresh desktop state.";
@@ -286,8 +292,8 @@ function render() {
     if (!rect.width || !rect.height) return;
     const relX = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
     const relY = Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height));
-    const natW = img.naturalWidth || rect.width;
-    const natH = img.naturalHeight || rect.height;
+    const natW = preview?.sourceWidth || img.naturalWidth || rect.width;
+    const natH = preview?.sourceHeight || img.naturalHeight || rect.height;
     if (!pin) {
       if (gx) gx.style.left = `${relX * 100}%`;
       if (gy) gy.style.top = `${relY * 100}%`;
@@ -309,8 +315,8 @@ function render() {
     if (!rect.width || !rect.height) return;
     const relX = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
     const relY = Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height));
-    const natW = img.naturalWidth || rect.width;
-    const natH = img.naturalHeight || rect.height;
+    const natW = preview?.sourceWidth || img.naturalWidth || rect.width;
+    const natH = preview?.sourceHeight || img.naturalHeight || rect.height;
     pin = {
       pctX: relX * 100,
       pctY: relY * 100,

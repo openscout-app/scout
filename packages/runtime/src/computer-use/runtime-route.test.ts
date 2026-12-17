@@ -297,7 +297,8 @@ test("a runtime that stops answering mid-run is an unknown outcome, never a seco
 });
 
 test("a screenshot through the runtime lands at the path the caller asked for by a local copy", async () => {
-  const made = join(dir, "runtime-made.png"), wanted = join(dir, "wanted.png");
+  // The caller's folder does not exist yet: the copy makes it.
+  const made = join(dir, "runtime-made.png"), wanted = join(dir, "shots-not-made-yet", "wanted.png");
   writeFileSync(made, "png-bytes");
   const h = harness({ routes: { "/screenshot": () => ({ status: 200, body: { status: "screenshot", outputPath: made } }) } });
   // No lease, no capture: the runtime is not asked for one.
@@ -351,7 +352,8 @@ test("under a lease each agent screen tool goes to its screen route with the lea
   expect(await h.client.layerOpen({ width: 1440, height: 900, pip: false, apps: ["com.apple.mail"], bundleId: "com.apple.Safari" })).toMatchObject({ ok: true, leaseId: LEASE, data: { screenId: "screen-1" } });
   expect(await h.client.layerPlace({ apps: [" com.apple.Notes "] })).toMatchObject({ ok: true, leaseId: LEASE });
   expect(await h.client.layerStatus()).toMatchObject({ active: true, handoff: { screenId: "screen-1", via: "runtime" } });
-  const wanted = join(dir, "wanted-snap.png");
+  // The caller's folder does not exist yet: the copy makes it.
+  const wanted = join(dir, "snaps-not-made-yet", "wanted-snap.png");
   const snap = await h.client.layerSnapshot({ windowId: 7, full: true, out: wanted });
   expect(snap).toMatchObject({ ok: true, outputPath: wanted });
   expect(readFileSync(wanted, "utf8")).toBe("png");

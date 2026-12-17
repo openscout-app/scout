@@ -1,9 +1,14 @@
 import { describe, expect, test } from "bun:test";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { ScoutComputerClient } from "@openscout/runtime";
 import { registerComputerTools } from "./computer-tools.ts";
+import { ARTIFACT_PREVIEW_IMAGE_CAP } from "./mcp-apps.ts";
+import { noisyPng } from "./test-helpers/noisy-png.ts";
 
 function fakeComputerClient(): ScoutComputerClient {
   return {
@@ -153,6 +158,50 @@ describe("MCP scua_* tools", () => {
       expect(JSON.parse((actRes.content as Array<{ text: string }>)[0]!.text).action).toBe("click");
     } finally {
       await Promise.all([client.close(), server.close()]);
+    }
+  });
+
+  test("scua_layer_snapshot and scua_screenshot carry the capture as an MCP image block, downscaled when over the cap", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "scout-capture-inline-test-"));
+    const server = new McpServer({ name: "scout-computer-test", version: "0.0.1" });
+    registerComputerTools(server, fakeComputerClient());
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: "test-client", version: "0.0.1" });
+    await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+    type Block = { type: string; text?: string; data?: string; mimeType?: string };
+    type Structured = { preview?: { kind?: string; dataUri?: string; downscaled?: boolean; sourceWidth?: number; sourceHeight?: number } };
+
+    try {
+      const big = join(dir, "layer.png");
+      const bigPng = noisyPng(800, 400);
+      expect(bigPng.length).toBeGreaterThan(ARTIFACT_PREVIEW_IMAGE_CAP);
+      writeFileSync(big, bigPng);
+      const snap = await client.callTool({ name: "scua_layer_snapshot", arguments: { out: big } });
+      expect(snap.isError).toBe(false);
+      const snapContent = snap.content as Block[];
+      expect(snapContent).toHaveLength(2);
+      expect(JSON.parse(snapContent[0]!.text!).outputPath).toBe(big);
+      expect(snapContent[1]).toMatchObject({ type: "image", mimeType: "image/jpeg" });
+      expect(Buffer.from(snapContent[1]!.data!, "base64").length).toBeLessThanOrEqual(ARTIFACT_PREVIEW_IMAGE_CAP);
+      const snapPreview = (snap.structuredContent as Structured).preview!;
+      expect(snapPreview).toMatchObject({ kind: "image", downscaled: true, sourceWidth: 800, sourceHeight: 400 });
+      expect(snapPreview.dataUri).toBe(`data:image/jpeg;base64,${snapContent[1]!.data}`);
+      expect(readFileSync(big).equals(bigPng)).toBe(true);
+
+      const small = join(dir, "shot.png");
+      writeFileSync(small, noisyPng(64, 64));
+      const shot = await client.callTool({ name: "scua_screenshot", arguments: { outputPath: small } });
+      expect(shot.isError).toBe(false);
+      const shotContent = shot.content as Block[];
+      expect(shotContent).toHaveLength(2);
+      expect(shotContent[1]).toMatchObject({ type: "image", mimeType: "image/png", data: readFileSync(small).toString("base64") });
+
+      // No file at the path: the receipt alone.
+      const missing = await client.callTool({ name: "scua_screenshot", arguments: { outputPath: join(dir, "missing.png") } });
+      expect(missing.content as Block[]).toHaveLength(1);
+    } finally {
+      await Promise.all([client.close(), server.close()]);
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 

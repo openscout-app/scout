@@ -7,9 +7,9 @@
  */
 import { randomUUID } from "node:crypto";
 import { resolveBrowserProfileProcess, type BrowserProfileProcess } from "../browser-use/scout-native.js";
-import { copyFile, readFile, stat } from "node:fs/promises";
+import { copyFile, mkdir, readFile, stat } from "node:fs/promises";
 import { homedir } from "node:os";
-import { join, resolve as resolvePath } from "node:path";
+import { dirname, join, resolve as resolvePath } from "node:path";
 import {
   readComputerRuntimeCapabilitiesDetailed,
   requestComputerRuntime,
@@ -180,6 +180,12 @@ export function defaultAgentCapabilityTokenPath(env: NodeJS.ProcessEnv = process
 
 function legacyAgentCapabilityTokenPath(): string {
   return resolvePath(homedir(), LEGACY_COMPUTER_DIR, "runtime/agent/capability-token");
+}
+
+/** Copy a capture to the path a caller asked for, making that path's folder first. */
+async function copyCapture(from: string, to: string): Promise<void> {
+  await mkdir(dirname(to), { recursive: true });
+  await copyFile(from, to);
 }
 
 async function readTrimmedToken(path: string): Promise<string | undefined> {
@@ -1411,7 +1417,7 @@ export function createScoutComputerClient(options: ScoutComputerOptions = {}): S
         const wanted = opts.out?.trim();
         if (wanted && written && resolvePath(wanted) !== written) {
           try {
-            await copyFile(written, resolvePath(wanted));
+            await copyCapture(written, resolvePath(wanted));
             receipt.outputPath = resolvePath(wanted);
           } catch (error) {
             receipt.data = { ...(receipt.data as Record<string, unknown>), copyError: (error as Error).message };
@@ -1457,7 +1463,7 @@ export function createScoutComputerClient(options: ScoutComputerOptions = {}): S
         const wanted = opts.out?.trim();
         if (wanted && written && resolvePath(wanted) !== written) {
           try {
-            await copyFile(written, resolvePath(wanted));
+            await copyCapture(written, resolvePath(wanted));
             receipt.outputPath = resolvePath(wanted);
             receipt.data = { ...(receipt.data as Record<string, unknown>), recordingPath: resolvePath(wanted), writtenAt: written };
           } catch (error) {
@@ -1534,7 +1540,7 @@ export function createScoutComputerClient(options: ScoutComputerOptions = {}): S
       const wanted = opts.outputPath?.trim();
       if (receipt.ok && wanted && receipt.outputPath && receipt.outputPath !== wanted) {
         try {
-          await copyFile(receipt.outputPath, wanted);
+          await copyCapture(receipt.outputPath, wanted);
           receipt.outputPath = wanted;
         } catch (error) {
           receipt.data = { ...(receipt.data as Record<string, unknown>), copyError: (error as Error).message };
