@@ -2068,8 +2068,8 @@ async function recordFlightDurably(flight: FlightRecord, eligible?: () => boolea
   await flightLifecycleService.recordFlight(flight, eligible);
 }
 
-async function reconcileStaleLocalDeliveries(): Promise<void> {
-  await flightLifecycleService.reconcileStaleLocalDeliveries();
+async function reconcileStaleLocalDeliveries(messageId?: string): Promise<void> {
+  await flightLifecycleService.reconcileStaleLocalDeliveries(messageId);
 }
 
 async function persistFlight(flight: FlightRecord, eligible?: () => boolean): Promise<void> {
