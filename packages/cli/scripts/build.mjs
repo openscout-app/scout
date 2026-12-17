@@ -553,12 +553,53 @@ for (const built of builtModules) {
 }
 
 writeFileSync(buildManifestOutput, `${JSON.stringify(buildManifest, null, 2)}\n`);
+
+// Bundle the mesh extension right inside @openscout/scout so every CLI release
+// carries its matching cloud MCP bridge and scout-base / setup / update can
+// reconcile ~/.openscout/extensions/mesh offline with zero manual steps.
+const bundledExtensions = {};
+const meshExtensionEntry = resolve(repoRoot, "packages", "mesh-extension", "src", "main.ts");
+if (existsSync(meshExtensionEntry)) {
+  const meshOutDir = resolve(outputDirectory, "extensions", "mesh");
+  const meshBinDir = resolve(meshOutDir, "bin");
+  mkdirSync(meshBinDir, { recursive: true });
+  const meshBuild = spawnSync(
+    "bun",
+    ["build", meshExtensionEntry, "--target=bun", "--format=esm", "--outdir", meshBinDir, "--entry-naming=scout-mesh"],
+    { cwd: repoRoot, stdio: "inherit" },
+  );
+  if ((meshBuild.status ?? 1) !== 0) {
+    process.exit(meshBuild.status ?? 1);
+  }
+  const meshBinPath = resolve(meshBinDir, "scout-mesh");
+  chmodSync(meshBinPath, 0o755);
+  const meshVersion = buildManifest.version ?? "0.0.0";
+  const meshManifestPath = resolve(meshOutDir, "extension.json");
+  writeFileSync(
+    meshManifestPath,
+    `${JSON.stringify({ api: 1, name: "mesh", version: meshVersion, summary: "Mesh coordination through the runtime HTTP API", command: "bin/scout-mesh" }, null, 2)}\n`,
+    { mode: 0o644 },
+  );
+  // Byte-for-byte identical to scoutExtensionDigest() for CLI-only extensions.
+  const meshDigest = createHash("sha256")
+    .update(readFileSync(meshManifestPath))
+    .update("\0")
+    .update(readFileSync(meshBinPath))
+    .digest("hex");
+  bundledExtensions.mesh = {
+    version: meshVersion,
+    treeDigest: meshDigest,
+    relativePath: "extensions/mesh",
+  };
+  console.log(`  bundled extension mesh -> ${meshOutDir} (${meshDigest.slice(0, 12)})`);
+}
+
 const hostManifest = {
   schema: "scout.host.manifest/v1",
   cliVersion: buildManifest.version ?? "0.0.0",
   commit: buildManifest.commit,
   coreToolCatalogDigest: computeCoreToolCatalogDigestFromSource(),
-  bundledExtensions: {},
+  bundledExtensions,
 };
 writeFileSync(hostManifestOutput, `${JSON.stringify(hostManifest, null, 2)}\n`);
 
