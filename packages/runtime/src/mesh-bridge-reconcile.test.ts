@@ -1,7 +1,7 @@
 import { test, expect } from 'bun:test';
 import { readFileSync } from 'node:fs';
+import { promisify } from "node:util";
 import { dirname, join, resolve } from 'node:path';
-import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { EventEmitter } from 'node:events';
 import { meshBridgeLaunchKey, meshBridgeExtensionCommand } from './mesh-bridge-extension.ts';
@@ -11,10 +11,9 @@ import { meshBridgeArgs, resolveMeshBridgeEntrypoint, meshBridgeSelectionRefusal
 const source=readFileSync(new URL('./base-daemon.ts',import.meta.url),'utf8');
 const functions=source.slice(source.indexOf('async function spawnMeshBridge('),source.indexOf('async function fencePreviousMeshBridge(')).replaceAll('import.meta.url',JSON.stringify('file:///fixture/base-daemon.ts'));
 const factory=new Function('h',new Bun.Transpiler({loader:'ts'}).transformSync(`
-const {dirname,fileURLToPath,meshBridgeLaunchKey,meshBridgeExtensionCommand,meshBridgeArgs,resolveMeshBridgeEntrypoint,meshBridgeSelectionRefusal,MESH_BRIDGE_INSTALL_FIX}=h;
-// The fixture is an unbundled checkout. An install must never escape the harness.
-const {join,resolve,promisify}=h,existsSync=()=>false;
-const execFile=()=>{throw new Error('unexpected bundled extension install');};
+const {dirname,join,resolve,promisify,fileURLToPath,meshBridgeLaunchKey,meshBridgeExtensionCommand,meshBridgeArgs,resolveMeshBridgeEntrypoint,meshBridgeSelectionRefusal,MESH_BRIDGE_INSTALL_FIX}=h;
+// This fixture has an installed extension but no bundled distribution.
+const existsSync=()=>false,execFile=()=>{throw new Error("unexpected extension installation")};
 const Date={now:()=>h.now};const process={env:h.env,pid:99,execPath:'/bin/bun',cwd:()=>'/fixture',get platform(){return h.platform}};
 const config={supportDirectory:'/fixture/support',mode:'dev'};const brokerControlUrl='http://127.0.0.1:4800';
 let shuttingDown=false,meshBridgeProcess=null,meshBridgeRunningKey=null,meshBridgeSelectionKey=null,meshBridgeObservedLaunch={};

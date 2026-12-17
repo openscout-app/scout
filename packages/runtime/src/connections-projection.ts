@@ -12,6 +12,7 @@ import {
 
 import { guestGrantStatus, type GuestGrantRecord } from "./guest-access.js";
 import type { MeshBindState } from "./mesh-bind-controller.js";
+import { visibleMeshNodes } from "./mesh-peer-filter.js";
 import { nodeFingerprint, type SignedNodeCard } from "./node-identity.js";
 import { classicalCryptoAllowed } from "./post-quantum-policy.js";
 
@@ -137,8 +138,12 @@ export function projectConnectionsSnapshot(input: ConnectionsProjectionInput): C
     lastSeenAt: input.localNode.lastSeenAt ?? now,
   });
 
+  const visibleNodes = Object.values(visibleMeshNodes(
+    Object.fromEntries(input.nodes.filter((node) => Boolean(node?.id)).map((node) => [node.id, node])),
+    { localNodeId: input.localNode.id, now },
+  ));
   const remoteMachines: ConnectionMachine[] = [];
-  for (const node of input.nodes) {
+  for (const node of visibleNodes) {
     if (!node?.id || seenNodeIds.has(node.id)) continue;
     seenNodeIds.add(node.id);
     const peer = peerByNodeId.get(node.id);

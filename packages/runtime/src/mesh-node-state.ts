@@ -24,6 +24,7 @@ import type { RuntimeRegistrySnapshot } from "./registry.js";
 import { projectHomeAgents } from "./broker-home-service.js";
 import { isWorkingFlightState } from "./broker-local-invocation-helpers.js";
 import { isEndpointOnlineState, isStaleLocalEndpoint } from "./broker-endpoint-selection.js";
+import { readGitOriginRemoteSlugCached } from "./mesh-project-resolution.js";
 import { runtimeSessionAddressForEndpoint } from "./runtime-session-address.js";
 
 /** Bounded roster: enough to show what a machine is doing, never its whole registry. */
@@ -88,6 +89,8 @@ export type MeshNodeStateProject = {
   root: string;
   /** Last path segment, for display. */
   name: string;
+  /** Normalized git origin remote slug when available (e.g. `github.com/org/repo`). */
+  gitRemote?: string | null;
   /** Agents homed here that belong to this repo. */
   agents: number;
   /** Live sessions in this repo right now. */
@@ -146,6 +149,8 @@ export type MeshNodeStateDeps = {
   actorDisplayName: (snapshot: RuntimeRegistrySnapshot, actorId: string) => string;
   /** Session names (operator, then current work); null keeps the endpoint's display name. */
   sessionNamer?: () => (endpoint: AgentEndpoint) => string | null;
+  /** Optional override for reading a project root's normalized git origin remote. */
+  readGitRemote?: (root: string) => string | null;
   now?: () => number;
   rosterLimit?: number;
   sessionLimit?: number;
@@ -235,7 +240,8 @@ export function readMeshNodeState(deps: MeshNodeStateDeps, query: MeshNodeStateQ
     else workload.offline += 1;
   }
 
-  const projects = projectList(snapshot, own.map((agent) => agent.id), sessions, nodeSessions, observedAt, runningFlightAgentIds);
+  const readGitRemote = deps.readGitRemote ?? ((root: string) => readGitOriginRemoteSlugCached(root, observedAt));
+  const projects = projectList(snapshot, own.map((agent) => agent.id), sessions, nodeSessions, observedAt, runningFlightAgentIds, readGitRemote);
   const projectLimit = deps.projectLimit ?? MESH_NODE_STATE_PROJECT_LIMIT;
 
   return {
@@ -336,12 +342,20 @@ function projectList(
   allNodeSessions: readonly AgentEndpoint[],
   nowMs: number,
   runningFlightAgentIds: ReadonlySet<string>,
+  readGitRemote?: (root: string) => string | null,
 ): MeshNodeStateProject[] {
   const rows = new Map<string, MeshNodeStateProject>();
   const row = (root: string) => {
     let existing = rows.get(root);
     if (!existing) {
-      existing = { root, name: root.split("/").filter(Boolean).pop() ?? root, agents: 0, liveSessions: 0 };
+      const gitRemote = readGitRemote?.(root) ?? null;
+      existing = {
+        root,
+        name: root.split("/").filter(Boolean).pop() ?? root,
+        ...(gitRemote ? { gitRemote } : {}),
+        agents: 0,
+        liveSessions: 0,
+      };
       rows.set(root, existing);
     }
     return existing;

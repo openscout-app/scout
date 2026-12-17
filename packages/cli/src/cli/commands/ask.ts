@@ -750,9 +750,10 @@ function renderScoutAskInlineResult(value: {
   }
 
   const timedOut = value.wait?.status === "timed_out" || value.timedOut === true;
+  const acknowledgedState = value.flight.state === "running" || value.flight.state === "waiting";
   const pieces = [
     timedOut
-      ? `not yet acknowledged ${value.flight.targetAgentId} (timed out after ${value.wait?.timeoutSeconds ?? DEFAULT_INLINE_ASK_TIMEOUT_SECONDS}s; task remains open)`
+      ? `${acknowledgedState ? `still ${value.flight.state}` : "not yet acknowledged"} ${value.flight.targetAgentId} (timed out after ${value.wait?.timeoutSeconds ?? DEFAULT_INLINE_ASK_TIMEOUT_SECONDS}s; task remains open)`
       : `acknowledged ${value.flight.targetAgentId}`,
     `state ${value.flight.state}`,
     `flight ${value.flight.id}`,

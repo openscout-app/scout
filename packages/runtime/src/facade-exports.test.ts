@@ -18,8 +18,8 @@ const facadeSources = {
     "pairing-local-socket", "inherited-descriptors", "broker-core-service", "repo-watch",
   ],
   config: [
-    "support-paths", "scout-home", "home-migrate", "local-config", "./layered-config.js", "user-config", "user-config-fields",
-    "crew", "instance", "path-trust",
+    "support-paths", "scout-home", "home-migrate", "local-config", "user-config", "user-config-fields",
+    "crew", "instance", "path-trust", "./layered-config.js",
   ],
   setup: ["./setup.js", "onboarding", "openscout-discovery", "diagnostic-report", "core-report", "system-probes"],
   harnesses: [

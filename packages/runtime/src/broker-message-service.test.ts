@@ -152,7 +152,7 @@ function createHarness(input: {
     deliveries: DeliveryIntent[];
   }> = [];
   const persistedFlights: FlightRecord[] = [];
-  let reconcileCount = 0;
+  const reconciled: string[] = [];
   let nextId = 0;
 
   const mesh: BrokerMessageMesh = {
@@ -192,8 +192,8 @@ function createHarness(input: {
     async applyProjectedEntries(entries) {
       projectedEntries.push(entries);
     },
-    async reconcileStaleLocalDeliveries() {
-      reconcileCount += 1;
+    async reconcileStaleLocalDeliveries(id) {
+      reconciled.push(id);
     },
     async persistFlight(nextFlight, eligible) {
       await input.beforePersistFlight?.(nextFlight);
@@ -224,7 +224,7 @@ function createHarness(input: {
     persistedFlights,
     projectedEntries,
     recordedMessages,
-    reconcileCount: () => reconcileCount,
+    reconciled,
     service,
   };
 }
@@ -518,7 +518,7 @@ describe("BrokerMessageService", () => {
     expect(harness.projectedEntries).toEqual([
       [expect.objectContaining({ kind: "message.record" })],
     ]);
-    expect(harness.reconcileCount()).toBe(1);
+    expect(harness.reconciled).toEqual(["msg-reply"]);
     expect(harness.persistedFlights).toEqual([
       expect.objectContaining({
         id: "flight-1",
@@ -570,7 +570,7 @@ describe("BrokerMessageService", () => {
     expect(harness.recordedMessages).toEqual([]);
     expect(harness.forwardedPeerDeliveries).toEqual([]);
     expect(harness.projectedEntries).toEqual([]);
-    expect(harness.reconcileCount()).toBe(0);
+    expect(harness.reconciled).toEqual([]);
     expect(harness.persistedFlights).toEqual([]);
   });
 

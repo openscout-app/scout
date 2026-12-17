@@ -613,6 +613,13 @@ WHERE latest.invocation_id = inv.id
       database.exec(WORK_STEPS_SQLITE_SCHEMA);
     },
   },
+  {
+    id: "thread-retention-order",
+    description: "Cover retention scans without reading the full thread payload table.",
+    apply(database) {
+      database.exec("CREATE INDEX IF NOT EXISTS idx_thread_retention ON thread_events(ts, conversation_id, seq, id)");
+    },
+  },
 ];
 
 export function configureControlPlaneDatabase(database: ControlPlaneSqliteDatabase): void {

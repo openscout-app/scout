@@ -97,6 +97,7 @@ function buildResolvedOutcome(
       taskOpen: false,
       ...handoff,
     };
+    const reply = flight.output?.trim() ? flight.output : undefined;
     return {
       flight,
       wait,
@@ -105,6 +106,7 @@ function buildResolvedOutcome(
         ok: true,
         state: "completed",
         delivery: "inline",
+        ...(reply ? { reply } : {}),
         ids,
         wait,
       },
@@ -255,6 +257,7 @@ export async function waitInlineForAskReceipt(input: {
   receipt: ScoutAskReceipt;
   brokerUrl: string;
   timeoutSeconds?: number;
+  waitUntil?: "acknowledged" | "completed";
   waitForFlight: InlineAskFlightWaiter;
   getFlight: InlineAskFlightReader;
   onUpdate?: (flight: ScoutFlightRecord, detail: string) => void;
@@ -266,6 +269,7 @@ export async function waitInlineForAskReceipt(input: {
 
   const invocationId = input.receipt.ids.invocationId;
   const timeoutSeconds = resolveInlineAskTimeoutSeconds(input.timeoutSeconds);
+  const waitUntil = input.waitUntil ?? "completed";
   let handedOffFromFlightId: string | undefined;
 
   try {
@@ -275,7 +279,7 @@ export async function waitInlineForAskReceipt(input: {
       {
         timeoutSeconds,
         ...(invocationId ? { invocationId } : {}),
-        waitUntil: "acknowledged",
+        waitUntil,
         onHandoff: (event) => {
           handedOffFromFlightId ??= event.fromFlightId;
         },

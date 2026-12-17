@@ -47,7 +47,9 @@ import { readHerdrWorkspaces, type HerdrWorkspacesReadDeps } from "./broker-herd
 import { focusHostAgentTerminal, readHostAgentTerminals, type HostAgentTerminalsDeps } from "./broker-host-agent-terminals.js";
 import { handleHostAgentComputerRoute, type HostAgentComputer } from "./broker-host-agent-computer.js";
 import { createRepoDiffReadHandler, type RepoDiffRead } from "./broker-repo-diff-read.js";
-import { readProviderQuotas } from "./broker-provider-quota-read.js";
+import { readProviderQuotas, summarizeLocalHarnessReadiness } from "./broker-provider-quota-read.js";
+import { redactSecretsDeep } from "@openscout/agent-sessions/secret-redaction";
+import type { MeshProjectSessionStartInput } from "./broker-session-wake.js";
 import { ASSISTANT_CLAIM_HEADER } from "./broker-assistant-claims.js";
 import { extractTraceContextFromHeaders, withTraceSpan } from "./trace-context.js";
 import { handleAttachmentRoute, executeHostAttachmentRead, ATTACHMENT_READ_PATH, type AttachmentHttpDeps } from "./broker-attachments-http.js";
@@ -421,6 +423,13 @@ export type BrokerHttpRouterDeps = {
   attributionSnapshot?: () => RuntimeSnapshot;
   requestReceipts?: BrokerRequestReceipts;
   readFlight?: (id: string) => Promise<FlightRecord | undefined>;
+  cancelFlight?: (
+    id: string,
+    options: { reason?: string; invocationId?: string; allowRemoteForward: boolean },
+  ) => Promise<
+    | { ok: true; flightId: string; state: "cancelled" | "completed" | "failed"; interrupted?: boolean; remoteForwarded?: boolean }
+    | { ok: false; flightId: string; code: "not_found" | "remote_unreachable" | "unconfirmed"; detail: string }
+  >;
   readMessage?: (id: string) => Promise<MessageRecord | undefined>;
   readHistoricalInvocationSnapshot?: (id: string) => Promise<{ invocation: InvocationRequest | null; flight: FlightRecord | null; deliveries: DeliveryIntent[] }>;
   deliveryReceiptsOwnedByService?: boolean;
@@ -461,6 +470,8 @@ export type BrokerHttpRouterDeps = {
   getTailDiscovery: (options?: boolean | TailDiscoveryOptions) => DiscoverySnapshot | Promise<DiscoverySnapshot>;
   /** Absent in hosts that do not tail transcripts; the route then answers 404. */
   readTailSessionUsage?: (sessionRefs: readonly string[]) => Promise<TailSessionUsageReply>;
+  /** Proxy `GET /v1/tail/recent?nodeId=<remoteNodeId>` to a trusted remote peer's `/v1/mesh/tail/recent`. */
+  proxyRemoteTailRecent?: (remoteNodeId: string, url: URL) => Promise<{ status: number; body: unknown }>;
   nudgeHarnessTopologyScan: () => unknown | Promise<unknown>;
   deliveryHttpService: BrokerDeliveryHttpService;
   durableActionHttpService: BrokerDurableActionHttpService;
@@ -494,13 +505,7 @@ export type BrokerHttpRouterDeps = {
    * in a project that exists on this machine, and returns the registered
    * endpoint so the peer can adopt it. Local start only — never fans out.
    */
-  startMeshProjectSession?: (input: {
-    projectPath: string;
-    harness?: string;
-    model?: string;
-    reasoningEffort?: string;
-    placement?: string;
-    requesterId?: string;
+  startMeshProjectSession?: (input: MeshProjectSessionStartInput & {
     /** Verified at ingress; never read from the request body. */
     peerKeyId?: string;
   }) => Promise<
@@ -775,6 +780,7 @@ export function createBrokerHttpRouter(
     getHarnessTopologySnapshot,
     getTailDiscovery,
     readTailSessionUsage,
+    proxyRemoteTailRecent,
     nudgeHarnessTopologyScan,
     deliveryHttpService,
     durableActionHttpService,
@@ -3434,8 +3440,36 @@ export function createBrokerHttpRouter(
 
   if (method === "GET" && url.pathname === "/v1/tail/recent") {
     try { parseTailRecentFilters(url); } catch { json(response, 400, { error: "invalid_tail_filters" }); return; }
+    const requestedNodeId = url.searchParams.get("nodeId")?.trim();
+    if (requestedNodeId && requestedNodeId !== nodeId) {
+      if (!proxyRemoteTailRecent) {
+        json(response, 503, { error: "remote_tail_unavailable" });
+        return;
+      }
+      const proxied = await proxyRemoteTailRecent(requestedNodeId, url);
+      json(response, proxied.status, proxied.body);
+      return;
+    }
     const result = await brokerRepoTailService.readTailRecentPayloadWithTiming(url);
     jsonWithHeaders(response, 200, result.payload, {
+      "Server-Timing": serverTimingHeader(result.timings),
+    });
+    return;
+  }
+
+  if (method === "GET" && url.pathname === "/v1/mesh/tail/recent") {
+    let filters: ReturnType<typeof parseTailRecentFilters>;
+    try { filters = parseTailRecentFilters(url); } catch { json(response, 400, { error: "invalid_tail_filters" }); return; }
+    if (!filters.sessionId?.trim() && !filters.query?.trim()) {
+      json(response, 400, { error: "session_or_query_required", detail: "GET /v1/mesh/tail/recent requires sessionId or query" });
+      return;
+    }
+    const sanitized = new URL(url.toString());
+    const parsedLimit = Number.parseInt(sanitized.searchParams.get("limit") ?? "40", 10);
+    const boundedLimit = Number.isFinite(parsedLimit) && parsedLimit > 0 ? Math.min(parsedLimit, 100) : 40;
+    sanitized.searchParams.set("limit", String(boundedLimit));
+    const result = await brokerRepoTailService.readTailRecentPayloadWithTiming(sanitized);
+    jsonWithHeaders(response, 200, redactSecretsDeep(result.payload), {
       "Server-Timing": serverTimingHeader(result.timings),
     });
     return;
@@ -4777,6 +4811,22 @@ export function createBrokerHttpRouter(
     return;
   }
 
+  if (method === "GET" && url.pathname === "/v1/mesh/provider-quotas") {
+    if (!runtime.peek) { json(response, 503, { error: "provider_quotas_unavailable" }); return; }
+    try {
+      const endpoints = runtime.peek().endpoints;
+      const quotas = readProviderQuotas(endpoints, nodeId, url);
+      json(response, 200, {
+        ...quotas,
+        nodeId,
+        harnesses: summarizeLocalHarnessReadiness(endpoints, nodeId),
+      });
+    } catch (error) {
+      json(response, error instanceof TypeError ? 400 : 503, { error: error instanceof TypeError ? "invalid_quota_query" : "provider_quotas_unavailable" });
+    }
+    return;
+  }
+
   if (method === "GET" && url.pathname === "/v1/observed-sessions/materials") {
     if (request.transportContext?.transport === "remote" || request.transportContext?.guest) { json(response, 403, { error: "forbidden" }); return; }
     const result = await readSessionMaterials(url); json(response, result.status, result.body); return;
@@ -4874,6 +4924,43 @@ export function createBrokerHttpRouter(
     } catch (error) {
       json(response, error instanceof TypeError || error instanceof URIError ? 400 : 503,
         { error: "flight_read_unavailable", detail: error instanceof Error ? error.message : String(error) });
+    }
+    return;
+  }
+
+  const flightCancelMatch = method === "POST" ? url.pathname.match(/^\/v1\/flights\/([^/]+)\/cancel$/) : null;
+  const meshFlightCancelMatch = method === "POST" ? url.pathname.match(/^\/v1\/mesh\/flights\/([^/]+)\/cancel$/) : null;
+  const activeFlightCancelMatch = flightCancelMatch ?? meshFlightCancelMatch;
+  if (activeFlightCancelMatch) {
+    try {
+      const id = decodeURIComponent(activeFlightCancelMatch[1]!);
+      if (!id || id.length > 1024) throw new TypeError("invalid flight id");
+      if (!deps.cancelFlight) {
+        json(response, 503, { ok: false, flightId: id, code: "unconfirmed", detail: "Flight cancellation is unavailable on this runtime." });
+        return;
+      }
+      const rawBody = await readRequestBody<unknown>(request, { maxBytes: 16 * 1024 }).catch(() => ({}));
+      const body: Record<string, unknown> = rawBody && typeof rawBody === "object" && !Array.isArray(rawBody)
+        ? (rawBody as Record<string, unknown>)
+        : {};
+      const reason = typeof body.reason === "string" && body.reason.trim().length > 0 ? body.reason.trim() : undefined;
+      const invocationId = typeof body.invocationId === "string" && body.invocationId.trim().length > 0
+        ? body.invocationId.trim()
+        : undefined;
+      const result = await deps.cancelFlight(id, {
+        ...(reason ? { reason } : {}),
+        ...(invocationId ? { invocationId } : {}),
+        allowRemoteForward: Boolean(flightCancelMatch),
+      });
+      const status = result.ok ? 200 : result.code === "not_found" ? 404 : result.code === "remote_unreachable" ? 502 : 409;
+      json(response, status, result);
+    } catch (error) {
+      json(response, error instanceof TypeError || error instanceof URIError ? 400 : 500, {
+        ok: false,
+        flightId: activeFlightCancelMatch[1] ?? "",
+        code: "unconfirmed",
+        detail: error instanceof Error ? error.message : String(error),
+      });
     }
     return;
   }
@@ -5087,15 +5174,8 @@ export function createBrokerHttpRouter(
 
   if (method === "POST" && url.pathname === "/v1/mesh/sessions/start") {
     try {
-      const input = await readRequestBody<{
-        projectPath?: string;
-        harness?: string;
-        model?: string;
-        reasoningEffort?: string;
-        placement?: string;
-        requesterId?: string;
-      }>(request);
-      const projectPath = input?.projectPath?.trim();
+      const input = await readRequestBody<Partial<MeshProjectSessionStartInput>>(request);
+      const projectPath = typeof input?.projectPath === "string" ? input.projectPath.trim() : "";
       if (!projectPath) {
         json(response, 400, { error: "projectPath is required" });
         return;
@@ -5108,14 +5188,40 @@ export function createBrokerHttpRouter(
         });
         return;
       }
-      const optional = (value: string | undefined) => value?.trim() || undefined;
+      const optional = (value: unknown) => typeof value === "string" && value.trim() ? value.trim() : undefined;
+      const rawHint = input?.projectHint && typeof input.projectHint === "object" && !Array.isArray(input.projectHint)
+        ? input.projectHint
+        : undefined;
+      const projectHint = rawHint
+        ? {
+            ...(optional(rawHint.gitRemote) ? { gitRemote: optional(rawHint.gitRemote) } : {}),
+            ...(optional(rawHint.name) ? { name: optional(rawHint.name) } : {}),
+            ...(optional(rawHint.relativePath) ? { relativePath: optional(rawHint.relativePath) } : {}),
+          }
+        : undefined;
+      const hasProjectHint = Boolean(projectHint && Object.keys(projectHint).length > 0);
+      const workspace = input?.workspace === "new_worktree" || input?.workspace === "same"
+        ? input.workspace
+        : undefined;
+      const executionMode = input?.executionMode === "work" || input?.executionMode === "workload"
+        ? input.executionMode
+        : undefined;
+      const sandbox = input?.sandbox && typeof input.sandbox === "object" && !Array.isArray(input.sandbox)
+        ? input.sandbox
+        : undefined;
       // Domain misses ride a 200 {ok:false} body, as with mesh session wake.
       json(response, 200, await startMeshProjectSession({
         projectPath,
+        ...(hasProjectHint ? { projectHint } : {}),
         ...(optional(input?.harness) ? { harness: optional(input?.harness) } : {}),
+        ...(optional(input?.profile) ? { profile: optional(input?.profile) } : {}),
         ...(optional(input?.model) ? { model: optional(input?.model) } : {}),
         ...(optional(input?.reasoningEffort) ? { reasoningEffort: optional(input?.reasoningEffort) } : {}),
         ...(optional(input?.placement) ? { placement: optional(input?.placement) } : {}),
+        ...(workspace ? { workspace } : {}),
+        ...(sandbox ? { sandbox } : {}),
+        ...(executionMode ? { executionMode } : {}),
+        ...(optional(input?.workload) ? { workload: optional(input?.workload) } : {}),
         ...(optional(input?.requesterId) ? { requesterId: optional(input?.requesterId) } : {}),
         ...(request.transportContext?.peer ? { peerKeyId: request.transportContext.peer.keyId } : {}),
       }));
