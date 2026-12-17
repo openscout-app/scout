@@ -1,7 +1,7 @@
 import type { ScoutCommandContext } from "../context.ts";
 import { ScoutCliError } from "../errors.ts";
 import { stripTerminalControls } from "../../lib/ui/terminal/plain.ts";
-import { loadScoutMeshOverview, renderMeshFix, renderScoutMeshOverviewLines, type ScoutMeshOverview } from "../../lib/core/mesh/overview.ts";
+import { loadScoutMeshOverview, renderHeldKey, renderMeshFix, renderScoutMeshOverviewLines, type ScoutMeshOverview } from "../../lib/core/mesh/overview.ts";
 
 export function renderHostsCommandHelp(): string {
   return [
@@ -26,6 +26,7 @@ function renderHosts(overview: ScoutMeshOverview, single: boolean): string {
   const lines: string[] = [];
   for (const machine of overview.machines) {
     lines.push(machine.local ? `${machine.host} (this machine)` : machine.host);
+    for (const key of machine.heldKeys ?? []) lines.push(`  key on hold: ${renderHeldKey(key)}`);
     if (machine.reach === "no_answer") {
       lines.push(`  no answer: ${machine.error}`, `  next: ${renderMeshFix(machine)}`);
       continue;

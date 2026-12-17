@@ -492,7 +492,7 @@ import {
   trustedPeerPqSigningKey,
 } from "./mesh-peer-auth.js";
 import { postQuantumStatus } from "./post-quantum-policy.js";
-import { createMeshPeerFetch, revokeStaleMeshPeers, trustedMeshPeersForBrokerUrl } from "./mesh-peer-client.js";
+import { createMeshPeerFetch, holdStaleMeshPeers, meshKeyHeldNotice, trustedMeshPeersForBrokerUrl } from "./mesh-peer-client.js";
 import {
   TrustEndpointRateLimiter,
   TrustEnrollmentService,
@@ -1016,27 +1016,51 @@ function trustedPeersForBrokerBaseUrl(baseUrl: string) {
 }
 
 /**
- * Several trusted keys claimed one broker URL and the peer there proved one.
- * The node's other keys are stale, so they are revoked here, with one log
- * line. Keys of other nodes stay trusted (`revokeStaleMeshPeers`).
+ * Keys of one machine went on hold. Tell the operator once per key, in one
+ * line in the system channel, and log one line. A key already on hold is not
+ * put on hold again, so this never repeats for it.
  */
-function retireStalePeerKeys(baseUrl: string, kept: TrustedPeerRecord, others: readonly TrustedPeerRecord[]): void {
-  if (!trustedPeerStore) return;
-  const revoked = revokeStaleMeshPeers(trustedPeerStore, kept, others);
-  if (revoked.length === 0) return;
-  console.log(`[openscout-runtime] mesh: ${kept.label} at ${baseUrl} presents key ${kept.keyId.slice(0, 12)}; revoked its old key${revoked.length === 1 ? "" : "s"} ${revoked.map((peer) => peer.keyId.slice(0, 12)).join(", ")}`);
+function tellOperatorKeysHeld(inUse: TrustedPeerRecord, held: readonly TrustedPeerRecord[]): void {
+  if (held.length === 0) return;
+  const machine = (inUse.nodeId ? runtime.node(inUse.nodeId)?.name : undefined) || inUse.label;
+  // A node name is the peer's own claim: one plain line in the log.
+  const logName = machine.replace(/[\u0000-\u001f\u007f]/g, "").slice(0, 80);
+  console.log(`[openscout-runtime] mesh: ${logName} uses key ${inUse.keyId.slice(0, 12)}; put its other key${held.length === 1 ? "" : "s"} ${held.map((peer) => peer.keyId.slice(0, 12)).join(", ")} on hold`);
+  for (const peer of held) {
+    try {
+      operatorAttentionService.queueMeshKeyHeld({
+        text: meshKeyHeldNotice(machine, peer),
+        ...(inUse.nodeId ? { nodeId: inUse.nodeId } : {}),
+        heldKeyId: peer.keyId,
+        inUseKeyId: inUse.keyId,
+      });
+    } catch (error) {
+      console.warn(`[openscout-runtime] mesh: could not tell the operator about a held key: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
 }
 
-/** An enrollment under a new key revoked the node's old ones (`upsertTrustedPeer`). */
-function logSupersededPeerKeys(peer: Pick<TrustedPeerRecord, "keyId" | "label">, superseded: readonly string[]): void {
-  if (superseded.length === 0) return;
-  console.log(`[openscout-runtime] mesh: trusted ${peer.label} under key ${peer.keyId.slice(0, 12)}; revoked its old key${superseded.length === 1 ? "" : "s"} ${superseded.map((keyId) => keyId.slice(0, 12)).join(", ")}`);
+/**
+ * Several trusted keys claimed one broker URL and the peer there proved one.
+ * The node's other keys are stale, so they go on hold, not revoked. Keys of
+ * other nodes stay trusted (`holdStaleMeshPeers`).
+ */
+function holdStalePeerKeys(_baseUrl: string, kept: TrustedPeerRecord, others: readonly TrustedPeerRecord[]): void {
+  if (!trustedPeerStore) return;
+  tellOperatorKeysHeld(kept, holdStaleMeshPeers(trustedPeerStore, kept, others));
+}
+
+/** An enrollment under a new key put the node's old ones on hold (`upsertTrustedPeer`). */
+function tellOperatorKeysSuperseded(peer: TrustedPeerRecord, superseded: readonly string[]): void {
+  if (!trustedPeerStore || superseded.length === 0) return;
+  const held = trustedPeerStore.listHeldTrustedPeers().filter((record) => superseded.includes(record.keyId));
+  tellOperatorKeysHeld(peer, held);
 }
 
 const daemonMeshPeerFetch = createMeshPeerFetch({
   loadIdentity: () => nodeIdentity,
   trustedPeers: (baseUrl) => trustedPeersForBrokerBaseUrl(baseUrl),
-  onConflictResolved: retireStalePeerKeys,
+  onConflictResolved: holdStalePeerKeys,
   onVerifiedPeerCard: (card) => learnPeerPqKeyFromCard(card),
   localNodeCard: () => currentSignedNodeCard(),
 });
@@ -5848,16 +5872,18 @@ const routeRequest = createBrokerHttpRouter({
         return false;
       }
       if (meshAccessStore?.knownDevice(grant.keyId) || meshAccessStore?.knownPrincipal(grant.keyId)) return false;
-      logSupersededPeerKeys(grant, trustedPeerStore.upsertTrustedPeer(grant, { supersede: true }));
+      tellOperatorKeysSuperseded(grant, trustedPeerStore.upsertTrustedPeer(grant, { supersede: true }));
       return true;
     },
     peers: trustedPeerStore && {
       listTrustedPeers: () => trustedPeerStore.listTrustedPeers(),
+      listHeldTrustedPeers: () => trustedPeerStore.listHeldTrustedPeers(),
       trustedPeer: (keyId) => trustedPeerStore.trustedPeer(keyId),
       revokeTrustedPeer: (keyId, at) => trustedPeerStore.revokeTrustedPeer(keyId, at),
+      restoreTrustedPeer: (keyId) => trustedPeerStore.restoreTrustedPeer(keyId),
       upsertTrustedPeer: (peer, options) => {
         const superseded = trustedPeerStore.upsertTrustedPeer(peer, options);
-        logSupersededPeerKeys(peer, superseded);
+        tellOperatorKeysSuperseded(peer, superseded);
         return superseded;
       },
     },

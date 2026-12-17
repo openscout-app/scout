@@ -1,4 +1,4 @@
-import type { NodeDefinition, TrustedPeerRecord } from "@openscout/protocol";
+import type { NodeDefinition, TrustedPeerHold, TrustedPeerRecord } from "@openscout/protocol";
 import { httpMeshUrlsForNode } from "./mesh-dial-order.js";
 import {
   PeerNotPostQuantumError,
@@ -60,8 +60,9 @@ import {
  * Several trusted records can claim one base URL, for example after a host
  * was trusted again under a new key. A stale key is not a reason to refuse:
  * the peer's verified card decides. The client sends under the record whose
- * key the peer presents and reports the others through `onConflictResolved`.
- * It refuses only when the peer presents none of the trusted keys.
+ * key the peer presents and reports the others through `onConflictResolved`,
+ * whose owner puts the node's old keys on hold. It refuses only when the peer
+ * presents none of the trusted keys.
  */
 
 export const MESH_PEER_CARD_PATH = "/v1/node";
@@ -150,20 +151,37 @@ function presentedMeshPeer<T extends { keyId?: string; tlsSpkiFingerprint?: stri
 }
 
 /**
- * Revoke the records that a proven peer makes stale, and return them. A node
- * signs with one key at a time, so its other keys are old. A record of another
- * node stays trusted: only that node's claim to this URL is old, and that
- * machine may be live at another address.
+ * Put on hold the records that a proven peer makes stale, and return the ones
+ * this call put on hold. A node signs with one key at a time, so its other keys
+ * are old. They are held, not revoked, so the operator can restore one. A
+ * record of another node stays trusted: only that node's claim to this URL is
+ * old, and that machine may be live at another address.
  */
-export function revokeStaleMeshPeers(
-  store: { revokeTrustedPeer: (keyId: string, at: number) => boolean },
+export function holdStaleMeshPeers(
+  store: { holdTrustedPeer: (keyId: string, hold: TrustedPeerHold) => boolean },
   kept: TrustedPeerRecord,
   others: readonly TrustedPeerRecord[],
   at = Date.now(),
 ): TrustedPeerRecord[] {
   if (!kept.nodeId) return [];
   return others.filter((peer) => peer.nodeId === kept.nodeId && peer.keyId !== kept.keyId
-    && store.revokeTrustedPeer(peer.keyId, at));
+    && store.holdTrustedPeer(peer.keyId, { at, inUseKeyId: kept.keyId, reason: "presented-other-key" }));
+}
+
+/** What `scout mesh revoke` and `restore` accept for a key: its fingerprint, or the key ID when the fingerprint is malformed. */
+export function meshKeyRef(key: Pick<TrustedPeerRecord, "keyId" | "fingerprint">): string {
+  return /^osc1:[0-9a-z]{4}-[0-9a-z]{4}$/.test(key.fingerprint) ? key.fingerprint : key.keyId;
+}
+
+/**
+ * The one line that tells the operator a key went on hold, with the commands
+ * that settle it. `held` is the record on hold; `machine` is its name.
+ */
+export function meshKeyHeldNotice(machine: string, held: Pick<TrustedPeerRecord, "keyId" | "fingerprint">): string {
+  const ref = meshKeyRef(held);
+  // A label is unverified; keep it to one plain line.
+  const name = machine.replace(/[\u0000-\u001f\u007f`]/g, "").trim().slice(0, 80) || "A machine";
+  return `${name} has two keys; one works and is in use, the other (${ref}) is on hold. Check it? \`scout mesh revoke ${ref}\` drops it; \`scout mesh restore ${ref}\` puts it back.`;
 }
 
 export type MeshPeerFetch = (
@@ -204,7 +222,7 @@ export type MeshPeerClientDeps = {
   /**
    * Called when several trusted records claimed this base URL and the peer
    * proved `kept`, before the request is sent. `others` are the records it
-   * did not prove. The owner of the trust store revokes the stale ones.
+   * did not prove. The owner of the trust store puts the stale ones on hold.
    */
   onConflictResolved?: (baseUrl: string, kept: TrustedPeerRecord, others: readonly TrustedPeerRecord[]) => void;
   /** injectable pinned connector, stubbed in tests exactly as `fetchImpl` is */
@@ -336,7 +354,7 @@ export function createMeshPeerFetch(deps: MeshPeerClientDeps = {}): MeshPeerFetc
    * The card is authenticated by its signature, so this read needs no pin.
    * The pinned card read in `resolvePeer` then proves the TLS key. It is
    * always a fresh read: a card cached before the peer changed keys would
-   * keep the old key and retire the current one.
+   * keep the old key and hold the current one.
    */
   async function readPresentedKey(
     baseUrl: string,
@@ -704,14 +722,14 @@ export function createMeshPeerFetch(deps: MeshPeerClientDeps = {}): MeshPeerFetc
     const resolution = await resolvePeer(expectation, init.signal ?? undefined);
     if (presented && deps.trustedPeers && deps.onConflictResolved) {
       // The peer has now proven the kept key, over its pinned TLS key when the
-      // record holds one. Retiring the others must never block the send.
+      // record holds one. Holding the others must never block the send.
       const records = deps.trustedPeers(normalized);
       const keptRecord = presentedMeshPeer(records, presented);
       if (keptRecord) {
         try {
           deps.onConflictResolved(normalized, keptRecord, records.filter((peer) => peer !== keptRecord));
         } catch (error) {
-          log(`peer ${normalized}: could not retire stale trusted keys: ${error instanceof Error ? error.message : String(error)}`);
+          log(`peer ${normalized}: could not put stale trusted keys on hold: ${error instanceof Error ? error.message : String(error)}`);
         }
       }
     }

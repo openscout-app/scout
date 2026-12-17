@@ -425,6 +425,7 @@ const expectedRouteInventory = [
   "POST /v1/trust/enroll/reject",
   "POST /v1/trust/enroll/reveal",
   "POST /v1/trust/grant",
+  "POST /v1/trust/restore",
   "POST /v1/trust/revoke",
   "POST /v1/web/restart",
   "POST /v1/web/start",
@@ -498,7 +499,7 @@ describe("broker HTTP route inventory", () => {
   test("binds enrolled mesh requests to the trusted records for each peer URL", () => {
     const daemon = routerSource("broker-daemon.ts");
     expect(daemon).toContain("trustedPeers: (baseUrl) => trustedPeersForBrokerBaseUrl(baseUrl)");
-    expect(daemon).toContain("onConflictResolved: retireStalePeerKeys");
+    expect(daemon).toContain("onConflictResolved: holdStalePeerKeys");
   });
 
   test("every scoutBrokerPaths entry points at a live route", () => {

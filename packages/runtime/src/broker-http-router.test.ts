@@ -1827,7 +1827,7 @@ describe("createBrokerHttpRouter", () => {
       expect(records.get(sshKeyId)?.tlsSpkiFingerprint).toBe(tlsPin);
     });
 
-    test("a direct grant under a new key supersedes the node's old key", async () => {
+    test("a direct grant under a new key puts the node's old key on hold, which restore puts back", async () => {
       const dir = mkdtempSync(join(tmpdir(), "openscout-router-grant-"));
       const store = new SQLiteControlPlaneStore(join(dir, "control-plane.sqlite"));
       try {
@@ -1846,7 +1846,27 @@ describe("createBrokerHttpRouter", () => {
 
         expect(granted.response.status).toBe(200);
         expect(granted.body).toMatchObject({ peer: { keyId: current.keyId }, superseded: [old.keyId] });
-        expect(store.listTrustedPeers().map((peer) => peer.keyId)).toEqual([current.keyId]);
+
+        // Listed apart, so a client reading `peers` never takes it for a key in use.
+        const listed = await requestRouter(harness, "GET", "/v1/trust/peers");
+        expect(listed.response.status).toBe(200);
+        const body = listed.body as { peers: TrustedPeerRecord[]; held: TrustedPeerRecord[] };
+        expect(body.peers.map((peer) => peer.keyId)).toEqual([current.keyId]);
+        expect(body.held.map((peer) => peer.keyId)).toEqual([old.keyId]);
+        expect(body.held[0]!.hold).toMatchObject({ inUseKeyId: current.keyId, reason: "re-enrolled" });
+
+        const remote = await requestRouter(harness, "POST", "/v1/trust/restore", {
+          body: { keyId: old.keyId },
+          transportContext: { transport: "remote", remoteAddress: "10.0.0.5" },
+        });
+        expect(remote.response.status).toBe(403);
+        const notHeld = await requestRouter(harness, "POST", "/v1/trust/restore", { body: { keyId: current.keyId } });
+        expect(notHeld.response.status).toBe(404);
+        const restored = await requestRouter(harness, "POST", "/v1/trust/restore", { body: { keyId: old.keyId } });
+        expect(restored.response.status).toBe(200);
+        expect(restored.body).toEqual({ keyId: old.keyId, state: "restored" });
+        expect(store.listTrustedPeers().map((peer) => peer.keyId).sort()).toEqual([current.keyId, old.keyId].sort());
+        expect(store.listHeldTrustedPeers()).toEqual([]);
       } finally {
         store.close();
         rmSync(dir, { recursive: true, force: true });
@@ -1870,6 +1890,7 @@ describe("createBrokerHttpRouter", () => {
 
       for (const [path, body] of [
         ["/v1/trust/revoke", { keyId: "a".repeat(64) }],
+        ["/v1/trust/restore", { keyId: "a".repeat(64) }],
         ["/v1/trust/grant", { keyId: "a".repeat(64), tier: "control" }],
         ["/v1/trust/enroll/approve", { enrollmentId: "enr-1", tier: "observe" }],
         ["/v1/trust/enroll/reject", { enrollmentId: "enr-1" }],

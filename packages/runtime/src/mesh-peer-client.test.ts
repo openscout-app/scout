@@ -23,7 +23,8 @@ import {
 import {
   PeerCardVerificationError,
   PeerCardUnavailableError,
-  revokeStaleMeshPeers,
+  holdStaleMeshPeers,
+  meshKeyHeldNotice,
   trustedMeshPeersForBrokerUrl,
   PeerTlsDowngradeError,
   PeerTlsPinError,
@@ -1060,34 +1061,41 @@ describe("several trusted keys for one peer URL", () => {
     return { card, cardReads, peer, node, current, old };
   }
 
-  test("the send goes under the key the peer presents, and the node's old key is revoked", async () => {
+  test("the send goes under the key the peer presents, the node's other key goes on hold, and the operator is told once", async () => {
     const local = freshIdentity();
     const { card, cardReads, peer, node, current, old } = await fixture();
     const store = storeOf([old, current]);
-    const revoked: string[] = [];
+    const notices: string[] = [];
     const pinned = createPinnedHttpsClient();
     const client = makeClient(local, {
       pinnedClient: pinned,
       trustedPeers: (url) => trustedMeshPeersForBrokerUrl(url, [node], store.listTrustedPeers()),
       onConflictResolved: (_url, kept, others) => {
-        revoked.push(...revokeStaleMeshPeers(store, kept, others).map((stale) => stale.keyId));
+        for (const held of holdStaleMeshPeers(store, kept, others)) notices.push(meshKeyHeldNotice(node.name, held));
       },
     });
     try {
       const result = await forwardMeshMessage(node, {} as MeshMessageBundle, { peerFetch: client, timeoutMs: 500 });
       expect(result).toEqual({ ok: true });
-      expect(revoked).toEqual([old.keyId]);
+      expect(notices).toEqual([
+        "Peer has two keys; one works and is in use, the other (osc1:0000-0000) is on hold. Check it? `scout mesh revoke osc1:0000-0000` drops it; `scout mesh restore osc1:0000-0000` puts it back.",
+      ]);
       expect(store.listTrustedPeers().map((record) => record.keyId)).toEqual([current.keyId]);
+      // On hold, not revoked: still listed with its state, and can be restored.
+      const held = store.listHeldTrustedPeers();
+      expect(held.map((record) => record.keyId)).toEqual([old.keyId]);
+      expect(held[0]!.hold).toMatchObject({ inUseKeyId: current.keyId, reason: "presented-other-key" });
+      expect(held[0]!.revokedAt).toBeUndefined();
       expect(peer.requests).toHaveLength(1);
       const request = peer.requests[0]!;
       const payload = peerRequestSigningPayload({ method: "POST", path: request.path, bodySha256Hex: sha256Hex(request.body), destinationKeyId: card.keyId, ts: Number(request.headers.get(PEER_AUTH_HEADERS.ts)), nonce: request.headers.get(PEER_AUTH_HEADERS.nonce)! });
       expect(verifyNodeSignature(local.publicKey, payload, request.headers.get(PEER_AUTH_HEADERS.signature)!)).toBe(true);
 
-      // The conflict is gone: the next send reuses the verified card.
+      // The conflict is gone: the next send reuses the verified card and tells no one again.
       const reads = cardReads.count;
       expect(await forwardMeshMessage(node, {} as MeshMessageBundle, { peerFetch: client, timeoutMs: 500 })).toEqual({ ok: true });
       expect(cardReads.count).toBe(reads);
-      expect(revoked).toEqual([old.keyId]);
+      expect(notices).toHaveLength(1);
       expect(peer.requests).toHaveLength(2);
     } finally { pinned.close(); store.close(); }
   });
@@ -1106,15 +1114,16 @@ describe("several trusted keys for one peer URL", () => {
     const client = makeClient(local, {
       pinnedClient: pinned,
       trustedPeers: (url) => trustedMeshPeersForBrokerUrl(url, [node], store.listTrustedPeers()),
-      onConflictResolved: (_url, kept, others) => { revokeStaleMeshPeers(store, kept, others); },
+      onConflictResolved: (_url, kept, others) => { holdStaleMeshPeers(store, kept, others); },
     });
     try {
       expect(await forwardMeshMessage(node, {} as MeshMessageBundle, { peerFetch: client, timeoutMs: 500 })).toEqual({ ok: true });
-      // The peer changes keys and is trusted again without its old record being revoked.
+      // The peer changes keys and is trusted again without its old record being put on hold.
       presenting = after;
       store.upsertTrustedPeer(record(after));
       expect(await forwardMeshMessage(node, {} as MeshMessageBundle, { peerFetch: client, timeoutMs: 500 })).toEqual({ ok: true });
       expect(store.listTrustedPeers().map((found) => found.keyId)).toEqual([after.keyId]);
+      expect(store.listHeldTrustedPeers().map((found) => found.keyId)).toEqual([before.keyId]);
       expect(peer.requests[1]!.headers.get(PEER_AUTH_HEADERS.peer)).toBe(nodeKeyId(local.publicKey));
     } finally { pinned.close(); store.close(); }
   });
@@ -1141,11 +1150,12 @@ describe("several trusted keys for one peer URL", () => {
         expect(peer.requests).toHaveLength(0);
         expect(resolved).toBe(0);
         expect(store.listTrustedPeers()).toHaveLength(2);
+        expect(store.listHeldTrustedPeers()).toHaveLength(0);
       } finally { pinned.close(); store.close(); }
     }
   });
 
-  test("another node's key for the same URL is passed over, not revoked", async () => {
+  test("another node's key for the same URL is passed over, not put on hold", async () => {
     const local = freshIdentity();
     const { peer, node, current } = await fixture();
     const elsewhere: NodeDefinition = { ...node, id: "elsewhere-node", name: "Elsewhere", brokerUrl: "https://elsewhere:43110", meshEntrypoints: [{ kind: "http", url: peer.baseUrl }] };
@@ -1155,12 +1165,13 @@ describe("several trusted keys for one peer URL", () => {
     const client = makeClient(local, {
       pinnedClient: pinned,
       trustedPeers: (url) => trustedMeshPeersForBrokerUrl(url, [node, elsewhere], store.listTrustedPeers()),
-      onConflictResolved: (_url, kept, others) => { revokeStaleMeshPeers(store, kept, others); },
+      onConflictResolved: (_url, kept, others) => { holdStaleMeshPeers(store, kept, others); },
     });
     try {
       expect(await forwardMeshMessage(node, {} as MeshMessageBundle, { peerFetch: client, timeoutMs: 500 })).toEqual({ ok: true });
       expect(peer.requests).toHaveLength(1);
       expect(store.listTrustedPeers().map((record) => record.keyId).sort()).toEqual([current.keyId, other.keyId].sort());
+      expect(store.listHeldTrustedPeers()).toHaveLength(0);
     } finally { pinned.close(); store.close(); }
   });
 });

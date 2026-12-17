@@ -14,7 +14,7 @@ export const HELP = `scout mesh — portable mesh extension (HTTP runtime client
 
 status | doctor | nodes [--all] | discover | ping <node|url>
 join | announce | leave | bind mesh|local
-approvals | guests | peers | grant | revoke | card | enroll | trust | access
+approvals | guests | peers | grant | revoke | restore | card | enroll | trust | access
 bridge --config <file> [--tools core|name,...]
 bridge status | configure <json-file> | enable | disable | request-restart
 
@@ -26,7 +26,7 @@ export async function run(args: string[], env: NodeJS.ProcessEnv = process.env) 
   // Help must work in a detached artifact with no state, credentials or runtime.
   if (args.some(a=>a==='--help'||a==='-h') || args[0]==='help') {
     const detail = args[0]==='access'?MESH_ACCESS_HELP:args[0]==='approvals'?MESH_APPROVALS_HELP:args[0]==='guests'?MESH_GUESTS_HELP:
-      ['trust','peers','grant','revoke','card','enroll'].includes(args[0]??'')?trust.MESH_TRUST_HELP:HELP;
+      ['trust','peers','grant','revoke','restore','card','enroll'].includes(args[0]??'')?trust.MESH_TRUST_HELP:HELP;
     console.log(detail); return;
   }
   const json = args.includes('--json');args=args.filter(a=>a!=='--json');
@@ -77,6 +77,7 @@ export async function run(args: string[], env: NodeJS.ProcessEnv = process.env) 
     case 'peers':await trust.runMeshPeersCommand(context,rest);break;
     case 'grant':await trust.runMeshGrantCommand(context,rest);break;
     case 'revoke':await trust.runMeshRevokeCommand(context,rest);break;
+    case 'restore':await trust.runMeshRestoreCommand(context,rest);break;
     case 'card':await trust.runMeshCardCommand(context,rest);break;
     case 'enroll':await trust.runMeshEnrollCommand(context,rest);break;
     case 'trust':await trust.runMeshTrustCommand(context,rest);break;

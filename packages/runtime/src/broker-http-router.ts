@@ -607,10 +607,14 @@ export type BrokerHttpRouterDeps = {
      */
     peers: {
       listTrustedPeers: () => TrustedPeerRecord[];
+      /** Keys on hold: kept for the operator to restore or revoke. Absent on older stores. */
+      listHeldTrustedPeers?: () => TrustedPeerRecord[];
       trustedPeer: (keyId: string) => TrustedPeerRecord | undefined;
-      /** With `supersede` (an enrollment), revokes the node's other keys and returns their key IDs. */
+      /** With `supersede` (an enrollment), puts the node's other keys on hold and returns their key IDs. */
       upsertTrustedPeer: (peer: TrustedPeerRecord, options?: { supersede?: boolean }) => string[] | void;
       revokeTrustedPeer: (keyId: string, at: number) => boolean;
+      /** Takes a key off hold; false when it is not on hold. */
+      restoreTrustedPeer?: (keyId: string) => boolean;
     } | null;
   };
   /**
@@ -2995,13 +2999,48 @@ export function createBrokerHttpRouter(
     // Scout 0.7.2: say per peer whether its ML-DSA-65 key is on file, and
     // which peers were refused for being classical-only, with the upgrade.
     const postQuantum = postQuantumStatusWithPairing();
+    const withPostQuantum = (peer: TrustedPeerRecord) => ({
+      ...peer,
+      postQuantum: Boolean(trustedPeerPqSigningKey(peer.metadata)),
+    });
     json(response, 200, {
-      peers: meshTrust.peers.listTrustedPeers().map((peer) => ({
-        ...peer,
-        postQuantum: Boolean(trustedPeerPqSigningKey(peer.metadata)),
-      })),
+      peers: meshTrust.peers.listTrustedPeers().map(withPostQuantum),
+      // Keys on hold are listed apart, so older clients reading `peers` never
+      // take one for a key in use.
+      held: (meshTrust.peers.listHeldTrustedPeers?.() ?? []).map(withPostQuantum),
       postQuantum,
     });
+    return;
+  }
+
+  if (method === "POST" && url.pathname === "/v1/trust/restore") {
+    if (!meshTrust) {
+      notFound(response);
+      return;
+    }
+    if (denyRemoteMutation()) return;
+    if (!meshTrust.peers?.restoreTrustedPeer) {
+      trustPersistenceUnavailable(response);
+      return;
+    }
+    try {
+      const body = await readRequestBody<{ keyId: string }>(request);
+      const keyId = normalizeTrustKeyId(body.keyId);
+      if (!keyId) {
+        badRequest(response, "keyId must be the full 64-char lowercase SHA-256 hex key ID");
+        return;
+      }
+      if (!meshTrust.peers.restoreTrustedPeer(keyId)) {
+        json(response, 404, {
+          error: "not_on_hold",
+          detail: "no trusted peer key on hold with that key ID",
+        });
+        return;
+      }
+      json(response, 200, { keyId, state: "restored" });
+    } catch (error) {
+      badRequest(response, error);
+    }
     return;
   }
 
@@ -3033,7 +3072,7 @@ export function createBrokerHttpRouter(
       if (!revoked) {
         json(response, 404, {
           error: "unknown_peer",
-          detail: "no active trusted peer with that key ID",
+          detail: "no active or held trusted peer with that key ID",
         });
         return;
       }
@@ -3123,7 +3162,7 @@ export function createBrokerHttpRouter(
           ...(tlsPin ? { tlsSpkiFingerprint: tlsPin } : {}),
           ...(pqKey ? { metadata: { [TRUSTED_PEER_PQ_KEY_METADATA]: pqKey } } : {}),
         };
-        // An enrollment: a node trusted again under a new key loses its old one.
+        // An enrollment: a node trusted again under a new key puts its old one on hold.
         const superseded = meshTrust.peers.upsertTrustedPeer(peer, { supersede: true }) ?? [];
         json(response, 200, { peer, ...(superseded.length > 0 ? { superseded } : {}) });
         return;

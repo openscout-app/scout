@@ -114,6 +114,15 @@ export type PermissionResolvedNoticeInput = {
   via?: string;
 };
 
+/** A trusted mesh key went on hold: its machine now proves another trusted key. */
+export type MeshKeyHeldInput = {
+  /** One line for the operator (`meshKeyHeldNotice`). */
+  text: string;
+  nodeId?: string;
+  heldKeyId: string;
+  inUseKeyId: string;
+};
+
 export type BrokerOperatorAttentionServiceOptions = {
   nodeId: string;
   systemActorId: string;
@@ -155,6 +164,48 @@ export class BrokerOperatorAttentionService {
           error instanceof Error ? error.message : String(error)
         }`,
       );
+    });
+  }
+
+  /** Tell the operator once, quietly: one line in the system channel, no push. */
+  queueMeshKeyHeld(input: MeshKeyHeldInput): void {
+    void this.recordMeshKeyHeld(input).catch((error) => {
+      this.options.warn?.(
+        `[openscout-runtime] failed to tell the operator about a held mesh key: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      );
+    });
+  }
+
+  async recordMeshKeyHeld(input: MeshKeyHeldInput): Promise<void> {
+    await this.options.ensureBrokerActorForDelivery(this.options.operatorActorId);
+    const conversation = await this.options.ensureBrokerDeliveryConversation({
+      requesterId: this.options.systemActorId,
+      channel: "system",
+    });
+    await this.options.postConversationMessage({
+      id: this.options.createId("msg"),
+      conversationId: conversation.id,
+      actorId: this.options.systemActorId,
+      originNodeId: this.options.nodeId,
+      class: "system",
+      body: input.text,
+      audience: {
+        notify: [this.options.operatorActorId],
+        reason: "mention",
+      },
+      visibility: this.options.messageVisibilityForConversation(conversation),
+      policy: "durable",
+      createdAt: this.now(),
+      metadata: {
+        source: "broker",
+        operatorAttention: "mesh_key_held",
+        ...(input.nodeId ? { nodeId: input.nodeId } : {}),
+        heldKeyId: input.heldKeyId,
+        inUseKeyId: input.inUseKeyId,
+        itemId: `mesh-key-held:${input.heldKeyId}`,
+      },
     });
   }
 
