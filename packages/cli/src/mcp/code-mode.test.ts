@@ -1371,6 +1371,8 @@ describe("providers and query MCP tools", () => {
   test("buildScoutMcpInstructions scopes server instructions strictly to enabled tool groups", () => {
     const coord = buildScoutMcpInstructions(resolveLocalMcpProfile("coordination").includes, { env: {} });
     expect(coord).toContain("`ask`");
+    expect(coord).toContain("feedback_send");
+    expect(coord).toContain("noteOnly=true");
     expect(coord).not.toContain("scua_browser_");
     expect(coord).not.toContain("scua_drive_");
     expect(coord).not.toContain("scua_wm_");
@@ -1415,6 +1417,9 @@ describe("providers and query MCP tools", () => {
 
     const queryOnly = buildScoutMcpInstructions((name) => name === "query", { env: {} });
     expect(queryOnly).toBe(SCOUT_QUERY_MCP_INSTRUCTIONS);
+    expect(queryOnly).not.toContain("feedback_send");
+    expect(buildScoutMcpInstructions((name) => name === "feedback_send", { env: {} })).toContain("noteOnly=true");
+    expect(buildScoutMcpInstructions((name) => name === "ask", { env: {} })).not.toContain("feedback_send");
 
     const computer = buildScoutMcpInstructions(resolveLocalMcpProfile("computer").includes, { env: {} });
     expect(computer).toBe(SCOUT_COMPUTER_MCP_INSTRUCTIONS);

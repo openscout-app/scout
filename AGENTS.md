@@ -112,5 +112,6 @@ person whose machine it is.
 
 - Work for another agent, or on another machine, goes through Scout: `scout ask` (MCP `ask`).
 - Another machine: `scout ask --on <host> --project <path on that host> --harness <claude|codex>`; `scout hosts` lists machines and their projects. Don't ssh in to launch agents.
+- If the operator permits feedback, automatically report a verified Scout issue once with `scout feedback --note-only "<sanitized summary>"`. Include the step and expected vs observed behavior. Omit credentials, identifiers, private content and logs. Skip task failures, pending waits and reporting failures.
 - Syntax: `scout ask --help`, `scout help --detail`. Added by `scout setup agents-md`; `scout setup agents-md --remove` takes it out.
 <!-- scout:end -->
