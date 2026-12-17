@@ -9,15 +9,17 @@ const principal = { kind: "oauth" as const, id: "identity", ownerKey: "owner", n
 function fixture(identityAtStart?: "consistent" | "legacy-conflict") {
   const dir = mkdtempSync(join(tmpdir(), "feedback-api-")); dirs.push(dir);
   let uploaded = 0;
+  let lastUpload: unknown;
   const endpoint = "https://feedback.example/api/feedback";
   const fetcher = (async (url, init) => {
     uploaded++; expect(String(url)).toBe(endpoint); expect(init?.redirect).toBe("error");
     const report = JSON.parse(String(init?.body));
+    lastUpload = report;
     return Response.json({ success: true, id: report.id });
   }) as typeof fetch;
   const feedback = new MeshFeedback({ supportDirectory: dir, endpoint, identityAtStart, health: () => ({ ready: true, advertiseScope: "mesh" }), fetch: fetcher });
   const consent = (list = [principal]) => writeFileSync(join(dir, "mcp-bridge.json"), JSON.stringify({ remoteDiagnostics: list }));
-  return { dir, feedback, consent, get uploaded() { return uploaded; }, report(id: string) { return JSON.parse(readFileSync(join(dir, "reports", "mesh", `${id}.json`), "utf8")); } };
+  return { dir, feedback, consent, get lastUpload() { return lastUpload; }, get uploaded() { return uploaded; }, report(id: string) { return JSON.parse(readFileSync(join(dir, "reports", "mesh", `${id}.json`), "utf8")); } };
 }
 describe("runtime feedback collection and explicit upload", () => {
   test("inventory returns only the boot finding for the consenting principal and persists nothing", async () => {
@@ -121,10 +123,18 @@ describe("runtime feedback collection and explicit upload", () => {
   });
   test("local and bridge note uploads are still separate explicit operations", async () => {
     const f = fixture();
-    const receipt = await f.feedback.collect({ message: "just a note", principal }, true);
+    f.consent();
+    const receipt = await f.feedback.collect({ message: "just a note", diagnostics: false, principal }, true);
+    expect(receipt.diagnosticsIncluded).toBe(false);
     expect(f.uploaded).toBe(0);
     expect(await f.feedback.upload({ id: receipt.id, principal }, true)).toEqual({ id: receipt.id, status: "uploaded" });
     expect(f.uploaded).toBe(1);
+    expect(f.lastUpload).toEqual({
+      id: receipt.id, timestamp: expect.any(String),
+      system: { os: "omitted", osVersion: "omitted", chip: "omitted", memory: "omitted" },
+      apps: {}, logs: [],
+      context: { source: "Scout bridge v1", userDescription: "just a note", reportSections: [] },
+    });
   });
 });
 

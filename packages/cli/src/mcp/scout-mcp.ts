@@ -5527,7 +5527,7 @@ export function createScoutMcpServer(options: {
     {
       title: "Send Scout Feedback",
       description:
-        "Report a Scout issue privately to the OpenScout team. For permitted automatic feedback, set noteOnly=true and send one sanitized summary per issue. The host signs uploads. By default the report also names the agent, harness, project and host. Only with separate permission, attach diagnostics (redacted service logs) or up to 4 PNG, JPEG or WebP screenshots (1.5 MB each). Only status uploaded confirms delivery. A saved report is local.",
+        "Report a Scout issue privately to the OpenScout team. For permitted automatic feedback, set noteOnly=true and send one sanitized summary per issue. Local uploads are host-signed. Standard local reports name the agent, harness, project and host. Only with separate permission, attach diagnostics (redacted service logs) or up to 4 PNG, JPEG or WebP screenshots (1.5 MB each). Only status uploaded confirms delivery. A saved report is local.",
       inputSchema: z.object({
         note: z.string().trim().min(1).max(8000),
         noteOnly: z.boolean().optional().describe("Omit sender, system and collector details from the report. Cannot include diagnostics or screenshots."),

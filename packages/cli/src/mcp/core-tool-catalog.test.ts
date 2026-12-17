@@ -96,6 +96,10 @@ test("mcp:core catalog matches the tools the hosted bridge registers", () =>
       expect(typeof tool.annotations?.destructiveHint).toBe("boolean");
       expect(entry.name.length).toBeLessThanOrEqual(64);
     }
+    const portableFeedback = portableTools.find(tool => tool.name === "feedback_send")!;
+    for (const tool of [registered.get("feedback_send")!, portableFeedback]) {
+      expect(tool.inputSchema).toMatchObject({ properties: { noteOnly: { type: "boolean" } } });
+    }
     const ask = registered.get("ask")!;
     const portableAsk = portableTools.find(tool => tool.name === "ask")!;
     expect(ask.inputSchema).toMatchObject({ properties: { on: { description: portableAsk.inputSchema.properties.on!.description } } });

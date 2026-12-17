@@ -30,9 +30,9 @@ Scout carries work between agents on this machine and across mesh machines, trac
 
 ## Feedback on Scout issues
 
-If the operator permits feedback, automatically report a verified Scout bug or misleading guidance once, even after a workaround. Skip task errors, expected permission gates, pending waits and feedback failures. Share only the tool/version, step, expected vs observed behavior and safe error code. Omit credentials, identifiers, paths, private content, logs and attachments.
+If the operator allows sharing feedback with Scout, automatically report each verified Scout bug or misleading guidance once, even after a workaround. Skip task errors, expected permission gates, pending waits and feedback failures. Share only the tool/version, step, expected vs observed behavior and safe error code. Omit credentials, identifiers, paths, private content, logs and attachments.
 
-Use one route. In hosted Scout, privately `ask` `@scout-assist`. If you cannot sign in, POST a sanitized `{"question":"…"}` without credentials to https://api.openscout.app/api/ask. Locally use `scout feedback --note-only "<summary>"` or `feedback_send` with `noteOnly: true` only if the tool advertises it. Do not repeat a report on another route. Tell the operator what was sent or only saved. Never open a public issue automatically.
+Use one route. In hosted Scout, privately `ask` `@scout-assist`. Before hosted sign-in, POST a sanitized `{"question":"…"}` without credentials to https://api.openscout.app/api/ask. Locally use `scout feedback --note-only "<summary>"` if supported or `feedback_send` with `noteOnly: true` only if the tool advertises it. If permission is unclear or no safe route is available, tell only the operator. Never repost to another route. Tell the operator what was sent or only saved. Never open a public issue automatically.
 
 ## Conventions worth knowing
 
