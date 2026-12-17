@@ -1408,7 +1408,13 @@ const deliveryRouter = new BrokerDeliveryRouter({
     const peerWake = await wakeSessionOnPeers({
       localNodeId: nodeId,
       peers: trustedReachableMeshPeers(),
-      postJson: (brokerBaseUrl, path, payload) => postMeshPeerJson(brokerBaseUrl, path, payload, daemonMeshPeerFetch),
+      postJson: (brokerBaseUrl, path, payload) => postMeshPeerJson(
+        brokerBaseUrl,
+        path,
+        payload,
+        daemonMeshPeerFetch,
+        { timeoutMs: 15_000 },
+      ),
       registry: { upsertActor: upsertActorDurably, upsertEndpoint: persistEndpoint },
       log: (message) => console.log(message),
     }, input);
@@ -3216,7 +3222,13 @@ async function createProjectSessionForDelivery(
       const root = agent.homeNodeId === peerNodeId ? agent.metadata?.projectRoot : undefined;
       return typeof root === "string" && root.trim() ? [root.trim()] : [];
     }),
-    postJson: (brokerBaseUrl, path, payload) => postMeshPeerJson(brokerBaseUrl, path, payload, daemonMeshPeerFetch),
+    postJson: (brokerBaseUrl, path, payload) => postMeshPeerJson(
+      brokerBaseUrl,
+      path,
+      payload,
+      daemonMeshPeerFetch,
+      { timeoutMs: request.workspace === "new_worktree" ? 30_000 : 15_000 },
+    ),
     registry: { upsertActor: upsertActorDurably, upsertEndpoint: persistEndpoint },
     log: (message) => console.log(message),
   }, request);
