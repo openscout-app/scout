@@ -451,13 +451,18 @@ export function createMeshPeerLinks(deps: MeshPeerLinksDeps): MeshPeerLinks {
 
   function reconcile(): void {
     if (stopped) return;
-    const peers = deps.listPeers().filter((peer) => peer.brokerUrl);
-    const wanted = new Map(peers.map((peer) => [peer.nodeId, peer]));
+    // One link per node. A node can have several active keys while an old
+    // key waits to be revoked; the first record listed for a node wins, so
+    // listPeers orders records by preference.
+    const wanted = new Map<string, MeshPeerLinkPeer>();
+    for (const peer of deps.listPeers()) {
+      if (peer.brokerUrl && !wanted.has(peer.nodeId)) wanted.set(peer.nodeId, peer);
+    }
     for (const [nodeId, link] of [...links]) {
       const peer = wanted.get(nodeId);
       if (!peer || peer.brokerUrl !== link.peer.brokerUrl || peer.keyId !== link.peer.keyId) drop(nodeId);
     }
-    for (const peer of peers) {
+    for (const peer of wanted.values()) {
       if (links.has(peer.nodeId)) continue;
       const link: Link = {
         peer,

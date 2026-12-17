@@ -245,6 +245,30 @@ describe("mesh peer links", () => {
     expect(mirror.readCursor(A)).toMatchObject({ synced: true, resyncs: 1, seq: a.reader.head().seq });
   });
 
+  test("a node with two active keys gets one stable link", async () => {
+    const a = makeKernel(A);
+    seed(a);
+    const peer = await servePeer(a);
+    const mirror = new SpinePeerMirror(makeKernel(B).writer);
+    let opened = 0;
+    const links = createMeshPeerLinks({
+      listPeers: () => [
+        { keyId: "key-new", nodeId: A, label: "a", brokerUrl: peer.url },
+        { keyId: "key-old", nodeId: A, label: "a", brokerUrl: peer.url },
+      ],
+      peerFetch: (baseUrl, path, init) => fetch(`${baseUrl}${path}`, init),
+      mirror,
+      config: { ...FAST, reconcileMs: 20 },
+      log: (message) => { if (message.includes("opening")) opened += 1; },
+    });
+    cleanups.push(() => links.stop());
+    await until(() => links.status()[0]?.state === "live");
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    expect(links.status()).toHaveLength(1);
+    expect(links.status()[0]).toMatchObject({ keyId: "key-new", state: "live", connects: 1 });
+    expect(opened).toBe(1);
+  });
+
   test("a peer without the route is marked unsupported; an unsigned remote caller is refused", async () => {
     const mirror = new SpinePeerMirror(makeKernel(B).writer);
     const links = createMeshPeerLinks({

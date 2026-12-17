@@ -4947,7 +4947,9 @@ const spinePeerMirror = new SpinePeerMirror(spineBridge.kernel.writer);
 const meshPeerLinks = process.env.OPENSCOUT_MESH_PEER_LINKS === "0" ? null : createMeshPeerLinks({
   peerFetch: daemonMeshPeerFetch,
   mirror: spinePeerMirror,
-  listPeers: () => (trustedPeerStore?.listTrustedPeers() ?? []).flatMap((peer) => {
+  // Newest grant first: when a node has more than one active key, its link
+  // uses the latest enrollment.
+  listPeers: () => [...(trustedPeerStore?.listTrustedPeers() ?? [])].sort((a, b) => b.grantedAt - a.grantedAt).flatMap((peer) => {
     if (peer.revokedAt || !peer.nodeId || peer.nodeId === nodeId) return [];
     if (peer.expiresAt && peer.expiresAt <= Date.now()) return [];
     const node = runtime.node(peer.nodeId);
