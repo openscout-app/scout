@@ -68,6 +68,24 @@ installed ("prod") one. One knob, `OPENSCOUT_INSTANCE`, derives everything;
 
 See [instance contracts](agent/instances.agent.md) for the environment, registry, and service invariants.
 
+## Broker connections
+
+The CLI and managed agents use the selected instance’s Unix socket. The
+loopback control URL identifies the instance and supplies the HTTP request
+path. A missing or inaccessible socket ends the request. Check the instance
+and socket path before retrying. Changing the machine’s certificate trust
+settings cannot repair a local socket.
+
+The advertised HTTPS URL is for peers. Remote requests require HTTPS,
+including the initial identity probe. Scout retains peer key verification
+and refuses redirects. An explicit loopback test server on a separate port
+is independent of the configured broker and is never a retry destination.
+
+A failed ask returns its error by default. To explicitly allow an eligible
+local ask to run a harness outside the broker, set
+`OPENSCOUT_ALLOW_DIRECT_FALLBACK=1`. The receipt identifies such a run as
+`direct_fallback`. The `--no-direct-fallback` flag takes precedence.
+
 ## scoutd projection recovery smoke test
 
 Build the checkout binary, then run the foreground recovery test:

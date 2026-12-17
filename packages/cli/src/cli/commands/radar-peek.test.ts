@@ -140,7 +140,7 @@ function createMemoryContext(mode: "plain" | "json" = "plain", cwd = "/workspace
   const context = createScoutCommandContext({
     cwd,
     env: {
-      OPENSCOUT_BROKER_URL: "http://broker.test",
+      OPENSCOUT_BROKER_URL: "https://broker.test",
       OPENSCOUT_BROKER_SOCKET_PATH: "",
     },
     outputMode: mode,

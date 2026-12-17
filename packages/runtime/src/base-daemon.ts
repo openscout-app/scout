@@ -1,6 +1,7 @@
 // Must stay the first import: materializes OPENSCOUT_INSTANCE before any module reads paths/ports.
 import { installMemorySnapshot } from "./memory-snapshot.js";
 import { openScoutInstanceBootstrap } from "./instance-bootstrap.js";
+import { localBrokerFetch } from "./broker-transport.js";
 import { createRoomListeningSupervisor } from "./room-listening-supervisor.js";
 import { webStartRequestHeaders } from "./web-start-context.js";
 import type { RuntimeErrnoError } from "./portable-types.js";
@@ -164,6 +165,7 @@ const parentPid = Number.parseInt(process.env.OPENSCOUT_PARENT_PID ?? "0", 10);
 
 const config = resolveBrokerServiceConfig();
 const brokerControlUrl = buildLocalBrokerControlUrl(config.brokerHost, config.brokerPort);
+const fetchLocalBroker = localBrokerFetch(config.brokerSocketPath);
 
 const pairingPaths = resolveScoutPairingSupervisorPaths();
 function log(message: string, details?: unknown): void {
@@ -327,7 +329,8 @@ const roomListeningSupervisor = createRoomListeningSupervisor({
       return spawn(config.bunExecutable, ["run", runtimeEntrypoint(config), "listening"], {
         argv0: "scout-listening", cwd: config.runtimePackageDir,
         env: { ...process.env, OPENSCOUT_PARENT_PID: String(process.pid),
-          OPENSCOUT_CONTROL_HOME: config.controlHome, OPENSCOUT_BROKER_URL: brokerControlUrl },
+          OPENSCOUT_CONTROL_HOME: config.controlHome, OPENSCOUT_BROKER_URL: brokerControlUrl,
+          OPENSCOUT_BROKER_SOCKET_PATH: config.brokerSocketPath },
         stdio: ["ignore", stdout, stderr],
       });
     } finally { closeSync(stdout); closeSync(stderr); }
@@ -403,7 +406,7 @@ async function waitForBrokerHealth(timeoutMs = BROKER_HEALTH_TIMEOUT_MS): Promis
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     try {
-      const response = await fetch(new URL("/health", brokerControlUrl), {
+      const response = await fetchLocalBroker(new URL("/health", brokerControlUrl), {
         headers: { accept: "application/json" },
         signal: AbortSignal.timeout(1_000),
       });
@@ -685,7 +688,7 @@ async function startWebWhenBrokerIsReady(): Promise<void> {
       if (shuttingDown) return;
       const edgeConfig = resolveEdgeConfig(hosts);
       const scheme = forwardedProtoForEdgeScheme(edgeConfig.scheme);
-      const response = await fetch(new URL("/v1/web/start", brokerControlUrl), {
+      const response = await fetchLocalBroker(new URL("/v1/web/start", brokerControlUrl), {
         method: "POST",
         headers: { accept: "application/json", ...webStartRequestHeaders(edgeConfig.portalHost, scheme) },
         signal: AbortSignal.timeout(15_000),
@@ -1029,7 +1032,7 @@ async function spawnMeshBridge(desired: Extract<MeshBridgeDesiredState, { run: t
       if (process.env.OPENSCOUT_LOCAL_ADMIN_KEY_FILE) {
         // Public identity only. Never copy the node key or user admin-key value.
         localAdmin = {keyFile:process.env.OPENSCOUT_LOCAL_ADMIN_KEY_FILE,
-          destinationKeyId:await readMeshBridgeDestinationKeyId(brokerControlUrl)};
+          destinationKeyId:await readMeshBridgeDestinationKeyId(brokerControlUrl, fetchLocalBroker)};
       }
       const launchPath = writeMeshBridgeLaunchConfig({supportDirectory:config.supportDirectory,configPath:desired.configPath,
         configDigest:desired.configDigest,brokerUrl:brokerControlUrl,parentPid:process.pid,

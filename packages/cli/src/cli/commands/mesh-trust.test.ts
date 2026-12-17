@@ -212,7 +212,7 @@ function stubbedWire(): StubbedWire {
     fetchImpl: (async (url: unknown, init?: { method?: string; body?: string }) => {
       const target = String(url);
       const body = init?.body ? JSON.parse(init.body) : undefined;
-      if (target === "http://broker.test/v1/node") {
+      if (target === "https://broker.test/v1/node") {
         return jsonResponse(200, { card: localCard, gateMode: "verify-warn" });
       }
       if (target === "http://peer.test/v1/trust/enroll/begin") {
@@ -227,7 +227,7 @@ function stubbedWire(): StubbedWire {
         const words = wire.tamperSas ? wire.tamperSas(revealed.sasWords) : revealed.sasWords;
         return jsonResponse(200, { sasWords: words });
       }
-      if (target === "http://broker.test/v1/trust/grant") {
+      if (target === "https://broker.test/v1/trust/grant") {
         grantBodies.push(body);
         return jsonResponse(200, { peer: { ...body, grantedVia: "sas", grantedAt: 1 } });
       }
@@ -246,7 +246,7 @@ describe("mesh enrollment handshake", () => {
     const wire = stubbedWire();
 
     const handshake = await beginMeshEnrollment({
-      brokerUrl: "http://broker.test",
+      brokerUrl: "https://broker.test",
       peerUrl: "http://peer.test",
       tier: "control",
       fetchImpl: wire.fetchImpl,
@@ -263,14 +263,14 @@ describe("mesh enrollment handshake", () => {
   test("confirm grants the responder's verified card material on the local broker", async () => {
     const wire = stubbedWire();
     const handshake = await beginMeshEnrollment({
-      brokerUrl: "http://broker.test",
+      brokerUrl: "https://broker.test",
       peerUrl: "http://peer.test",
       tier: "observe",
       fetchImpl: wire.fetchImpl,
     });
 
     const peer = await confirmMeshEnrollment(
-      "http://broker.test",
+      "https://broker.test",
       handshake,
       handshake.words.join(" "),
       wire.fetchImpl,
@@ -291,23 +291,23 @@ describe("mesh enrollment handshake", () => {
   test("confirm accepts a hyphenated EFF word without splitting the local SAS", async () => {
     const wire = stubbedWire();
     const handshake = await beginMeshEnrollment({
-      brokerUrl: "http://broker.test", peerUrl: "http://peer.test",
+      brokerUrl: "https://broker.test", peerUrl: "http://peer.test",
       tier: "observe", fetchImpl: wire.fetchImpl,
     });
     handshake.words = ["crop", "yo-yo", "rich", "manor", "guru", "baton"];
-    await expect(confirmMeshEnrollment("http://broker.test", handshake,
+    await expect(confirmMeshEnrollment("https://broker.test", handshake,
       "crop yo yo rich manor guru baton", wire.fetchImpl)).rejects.toThrow("do not match");
     expect(wire.grantBodies).toHaveLength(0);
     const parsed = parseMeshEnrollArgs(["--confirm-sas", "CROP-YO-YO-rich-manor-guru-baton"]);
     if (parsed.kind !== "confirm") throw new Error("expected confirmation");
-    await confirmMeshEnrollment("http://broker.test", handshake, parsed.words, wire.fetchImpl);
+    await confirmMeshEnrollment("https://broker.test", handshake, parsed.words, wire.fetchImpl);
     expect(wire.grantBodies).toHaveLength(1);
   });
 
   test("confirm refuses words that do not match the local SAS", async () => {
     const wire = stubbedWire();
     const handshake = await beginMeshEnrollment({
-      brokerUrl: "http://broker.test",
+      brokerUrl: "https://broker.test",
       peerUrl: "http://peer.test",
       tier: "observe",
       fetchImpl: wire.fetchImpl,
@@ -315,7 +315,7 @@ describe("mesh enrollment handshake", () => {
 
     await expect(
       confirmMeshEnrollment(
-        "http://broker.test",
+        "https://broker.test",
         handshake,
         "wrong words do not match the sas",
         wire.fetchImpl,
@@ -330,7 +330,7 @@ describe("mesh enrollment handshake", () => {
 
     await expect(
       beginMeshEnrollment({
-        brokerUrl: "http://broker.test",
+        brokerUrl: "https://broker.test",
         peerUrl: "http://peer.test",
         tier: "observe",
         fetchImpl: wire.fetchImpl,
@@ -344,7 +344,7 @@ describe("mesh enrollment handshake", () => {
 
     await expect(
       beginMeshEnrollment({
-        brokerUrl: "http://broker.test",
+        brokerUrl: "https://broker.test",
         peerUrl: "http://peer.test",
         tier: "observe",
         fetchImpl,
@@ -516,7 +516,7 @@ describe("mesh enrollment over self-signed HTTPS and host resolution", () => {
     clients.add(pinnedClient);
 
     const brokerFetch = (async (url: unknown) => {
-      if (String(url) === "http://broker.test/v1/node") {
+      if (String(url) === "https://broker.test/v1/node") {
         return jsonResponse(200, { card: localCard, gateMode: "verify-enforce" });
       }
       return jsonResponse(404, { error: "not_found" });
@@ -524,7 +524,7 @@ describe("mesh enrollment over self-signed HTTPS and host resolution", () => {
 
     await expect(
       beginMeshEnrollment({
-        brokerUrl: "http://broker.test",
+        brokerUrl: "https://broker.test",
         peerUrl: peer.peerUrl,
         tier: "control",
         fetchImpl: brokerFetch,
@@ -562,21 +562,21 @@ describe("mesh enrollment over self-signed HTTPS and host resolution", () => {
       return jsonResponse(404, { error: "not_found" });
     }) as MeshTrustFetch;
 
-    expect(await resolveMeshEnrollPeerUrls("http://broker.test", "studio-box", nodesFetch, "self-node")).toEqual([
+    expect(await resolveMeshEnrollPeerUrls("https://broker.test", "studio-box", nodesFetch, "self-node")).toEqual([
       "https://studio-box.tail.ts.net.:43110",
       "https://192.168.1.50:43110",
     ]);
 
     await expect(
-      resolveMeshEnrollPeerUrls("http://broker.test", "worker", nodesFetch, "self-node"),
+      resolveMeshEnrollPeerUrls("https://broker.test", "worker", nodesFetch, "self-node"),
     ).rejects.toThrow("matches multiple mesh nodes");
 
-    expect(await resolveMeshEnrollPeerUrls("http://broker.test", "192.168.1.99:43110", nodesFetch, "self-node")).toEqual([
+    expect(await resolveMeshEnrollPeerUrls("https://broker.test", "192.168.1.99:43110", nodesFetch, "self-node")).toEqual([
       "https://192.168.1.99:43110",
       "http://192.168.1.99:43110",
     ]);
 
-    expect(await resolveMeshEnrollPeerUrls("http://broker.test", "other-host", nodesFetch, "self-node")).toEqual([
+    expect(await resolveMeshEnrollPeerUrls("https://broker.test", "other-host", nodesFetch, "self-node")).toEqual([
       "https://other-host:43110",
       "http://other-host:43110",
     ]);

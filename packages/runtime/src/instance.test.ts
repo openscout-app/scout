@@ -23,6 +23,7 @@ import {
   openScoutInstancePortBase,
   selectStatuslineOpenScoutInstance,
   buildUserSpawnEnvironment,
+  userSpawnPaneAssignments,
   listOpenScoutInstances,
   OPENSCOUT_USER_SPAWN_STRIPPED_ENV_KEYS,
   releaseOpenScoutInstance,
@@ -610,6 +611,21 @@ describe("instance-aware entrypoints", () => {
 });
 
 describe("round 4: user spawns keep prod's overrides", () => {
+  test("local agent and terminal spawns get the socket and never the advertised peer URL", () => {
+    const daemon = {
+      OPENSCOUT_INSTANCE: "prod",
+      OPENSCOUT_BROKER_URL: "https://mesh.example:43110",
+      OPENSCOUT_BROKER_INTERNAL_URL: "http://127.0.0.1:43110",
+      OPENSCOUT_BROKER_SOCKET_PATH: "/tmp/test-broker.sock",
+    };
+    const agent = buildUserSpawnEnvironment(daemon);
+    expect(agent.OPENSCOUT_BROKER_URL).toBe(daemon.OPENSCOUT_BROKER_INTERNAL_URL);
+    expect(agent.OPENSCOUT_BROKER_SOCKET_PATH).toBe(daemon.OPENSCOUT_BROKER_SOCKET_PATH);
+    expect(scoutUserSpawnEnvironment(daemon)).toEqual(agent as NodeJS.ProcessEnv);
+    expect(Object.fromEntries(userSpawnPaneAssignments(daemon)).OPENSCOUT_BROKER_URL).toBe(daemon.OPENSCOUT_BROKER_INTERNAL_URL);
+    expect(daemon.OPENSCOUT_BROKER_URL).toBe("https://mesh.example:43110");
+  });
+
   test("H1: a prod service on override ports keeps them in its agents; non-prod still strips", () => {
     const prod: Record<string, string | undefined> = {
       OPENSCOUT_INSTANCE: "prod",

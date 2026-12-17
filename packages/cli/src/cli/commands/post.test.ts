@@ -1,4 +1,4 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, beforeEach, expect, test } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -6,8 +6,12 @@ import { adoptBrokerAttributionKey, forgetAdoptedBrokerAttributionKey } from "@o
 import { createScoutCommandContext } from "../context.ts";
 import { runPostCommand } from "./post.ts";
 const originalFetch = globalThis.fetch;
+const previousUrl = process.env.OPENSCOUT_BROKER_URL;
+beforeEach(() => { process.env.OPENSCOUT_BROKER_URL = "https://post.test"; });
 afterEach(() => {
   globalThis.fetch = originalFetch;
+  if (previousUrl === undefined) delete process.env.OPENSCOUT_BROKER_URL;
+  else process.env.OPENSCOUT_BROKER_URL = previousUrl;
   forgetAdoptedBrokerAttributionKey();
 });
 test("post sends text, file, links and milestone with the ordinary sender and current session", async () => {

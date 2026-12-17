@@ -13,7 +13,7 @@ const context: ScoutReplyContext = { mode: "broker_reply", fromAgentId: "operato
 const message = { id: "message-one", conversationId: "chat-one", actorId: "operator", originNodeId: "local", attachments: [{ id: "att-one", mediaType: "text/plain", fileName: "notes.txt", blob: { sha256: hash, mediaType: "text/plain", byteSize: 13 } }] } as MessageRecord;
 const result = { blobId: hash, messageId: message.id, mediaType: "text/plain", byteSize: 13, fileName: "notes.txt", mode: "text", text: "project notes", truncated: false, sourceTrust: "untrusted_attachment" };
 function deps(overrides: Partial<AttachmentReaderDependencies> = {}): AttachmentReaderDependencies {
-  return { currentContext: () => context, lookupMessage: async () => ({ message, localNodeId: "local" }), brokerUrl: "http://localhost:43121", env: {}, fetchImpl: mockFetch(async () => Response.json(result)), ...overrides };
+  return { currentContext: () => context, lookupMessage: async () => ({ message, localNodeId: "local" }), brokerUrl: "http://localhost:43121", env: { OPENSCOUT_BROKER_SOCKET_PATH: "/tmp/attachment-test.sock" }, fetchImpl: mockFetch(async () => Response.json(result)), ...overrides };
 }
 const lookup = (value: MessageRecord, localNodeId: string | null = "local") => async () => ({ message: value, localNodeId });
 const withBlob = (blob: Partial<NonNullable<NonNullable<MessageRecord["attachments"]>[number]["blob"]>>) => lookup({ ...message, attachments: [{ ...message.attachments![0]!, blob: { ...message.attachments![0]!.blob!, ...blob } }] });
@@ -22,7 +22,7 @@ const read = (overrides: Partial<AttachmentReaderDependencies> = {}) => readScop
 describe("authorized runtime attachment inspection", () => {
   test("posts exact canonical tuple and recipient actor without cookies; preserves MCP output", async () => {
     const seen: string[] = [];
-    const value = await read({ env: { OPENSCOUT_WEB_SESSION: "must-not-send" }, fetchImpl: mockFetch(async (input, init) => {
+    const value = await read({ env: { OPENSCOUT_BROKER_SOCKET_PATH: "/tmp/attachment-test.sock", OPENSCOUT_WEB_SESSION: "must-not-send" }, fetchImpl: mockFetch(async (input, init) => {
       seen.push(new URL(String(input)).pathname);
       expect(init).toMatchObject({ method: "POST", redirect: "error", credentials: "omit" });
       expect(new Headers(init?.headers).get("cookie")).toBeNull();

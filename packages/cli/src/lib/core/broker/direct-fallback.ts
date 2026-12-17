@@ -1,15 +1,6 @@
 /**
- * Direct local harness fallback ("Never a Scout Failure").
- *
- * When a local ask targets a directly runnable local harness or launch profile
- * (`claude`, `codex`, `grok`, `kimi`, `athena`, `opus`, `fable`) in a local
- * project directory and Scout's broker/runtime fails for any non-security,
- * non-caller-input reason (broker down, timeout, 500/502/503/504, malformed
- * `/v1/node`, version skew, unexpected broker error), Scout transparently falls
- * back to invoking the local harness CLI directly — preserving safe default
- * permissions (never injecting bypass/yolo flags), piping long briefs cleanly
- * via stdin or a cleaned-up temp file, and returning an honest structured
- * receipt with `mode: "direct_fallback"` and `fallbackReason`.
+ * Optional direct execution for callers that explicitly permit an unbrokered
+ * local run. By default a failed ask stays failed and has no alternate runner.
  */
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
@@ -99,7 +90,7 @@ export function isDirectFallbackDisabled(
   noDirectFallback?: boolean,
   env: NodeJS.ProcessEnv = process.env,
 ): boolean {
-  if (noDirectFallback === true) return true;
+  if (noDirectFallback === true || env.OPENSCOUT_ALLOW_DIRECT_FALLBACK !== "1") return true;
   const raw = env.OPENSCOUT_NO_DIRECT_FALLBACK?.trim().toLowerCase();
   return raw === "1" || raw === "true" || raw === "yes";
 }
@@ -207,7 +198,7 @@ export function resolveDirectFallbackHarness(input: {
  * - BLOCKS on `--no-direct-fallback` / `OPENSCOUT_NO_DIRECT_FALLBACK=1`,
  *   remote `--on <host>`, FYI, cancel, operator, channel, ref, continue, or
  *   explicit completion asks
- * - ALLOWS direct local CLI fallback on ANY other Scout/broker failure
+ * - REQUIRES OPENSCOUT_ALLOW_DIRECT_FALLBACK=1 for any other Scout/broker failure
  *   (ECONNREFUSED, timeout, 500/502/503/504, malformed `/v1/node`,
  *   `BrokerVersionSkewError`, unexpected broker/runtime error).
  */

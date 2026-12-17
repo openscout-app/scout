@@ -1,4 +1,4 @@
-import { homedir, hostname, networkInterfaces } from "node:os";
+import { homedir } from "node:os";
 import { resolve } from "node:path";
 
 import { scoutBrokerPaths } from "@openscout/protocol";
@@ -23,7 +23,9 @@ import {
   type AntigravityPermissionRules,
 } from "@openscout/runtime";
 
-import { resolveScoutBrokerControlUrl } from "@openscout/runtime/daemon";
+import { resolveLocalBrokerSocketPathForBaseUrl, requireBrokerNetworkTransport } from "@openscout/runtime/broker-api";
+import { resolveLocalAgentBrokerUrl as resolvePermissionHookBrokerUrl } from "../../lib/core/broker/url.ts";
+export { resolvePermissionHookBrokerUrl };
 import type { ScoutCommandContext } from "../context.ts";
 import { hasHelpFlagBeforeSeparator } from "../help-flag.ts";
 
@@ -366,15 +368,27 @@ function startLifecycleForward(raw: string, deps: PermissionHookDeps): Promise<v
   }
 }
 
+function hookTransport(origin: string) {
+  const socket = resolveLocalBrokerSocketPathForBaseUrl(origin);
+  if (socket) return { unix: socket, redirect: "error" as const };
+  if (process.env.OPENSCOUT_BROKER_SOCKET_ONLY === "1" || new URL(origin).protocol !== "https:") {
+    throw new Error("No local Scout broker socket configured");
+  }
+  requireBrokerNetworkTransport(new URL(origin));
+  return { redirect: "error" as const };
+}
+
 /** Posts the raw input as it came. The route answers 204, so the body is never parsed. */
 async function forwardLifecycleRaw(point: string, raw: string): Promise<void> {
   try {
-    const url = new URL("/v1/lifecycle/raw", resolvePermissionHookBrokerUrl());
+    const origin = resolvePermissionHookBrokerUrl();
+    const url = new URL("/v1/lifecycle/raw", origin);
     url.searchParams.set("harness", "antigravity");
     url.searchParams.set("point", point);
     const headers: Record<string, string> = { "content-type": "application/json" };
     injectTraceHeaders(headers, extractTraceContextFromEnv());
     const response = await fetch(url, {
+      ...hookTransport(origin),
       method: "POST",
       headers,
       body: raw,
@@ -565,52 +579,12 @@ async function answerAntigravityHook(raw: string, deps: PermissionHookDeps): Pro
   write(antigravityReplyFor(event));
 }
 
-const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "::1", "[::1]"]);
-
-function thisHostNames(): Set<string> {
-  const names = new Set<string>();
-  const name = hostname().toLowerCase();
-  names.add(name);
-  names.add(name.endsWith(".local") ? name.slice(0, -".local".length) : `${name}.local`);
-  for (const entries of Object.values(networkInterfaces())) {
-    for (const entry of entries ?? []) names.add(entry.address.toLowerCase());
-  }
-  return names;
-}
-
-/**
- * The broker a permission hook talks to. The hook always runs beside its
- * harness on this machine, so it uses the local control URL. A session can
- * inherit `OPENSCOUT_BROKER_URL` set to this machine's mesh address
- * (`https://<lan-ip>:43110`); that listener's certificate is self-signed, so a
- * plain fetch fails and the hook falls back to "ask". The mesh URL is kept
- * only when it names another host.
- */
-export function resolvePermissionHookBrokerUrl(
-  env: Record<string, string | undefined> = process.env,
-  local: { controlUrl?: () => string; hostNames?: () => Set<string> } = {},
-): string {
-  const controlUrl = (local.controlUrl ?? resolveScoutBrokerControlUrl)();
-  const explicit = env.OPENSCOUT_BROKER_URL?.trim();
-  if (!explicit) return controlUrl;
-  let url: URL;
-  try { url = new URL(explicit); } catch { return controlUrl; }
-  const host = url.hostname.toLowerCase();
-  if (LOOPBACK_HOSTS.has(host)) return explicit;
-  const sameHost = host === "0.0.0.0" || (local.hostNames ?? thisHostNames)().has(host.replace(/^\[|\]$/g, ""));
-  if (!sameHost) return explicit;
-  const port = url.port || (url.protocol === "https:" ? "443" : "80");
-  let control: URL | null = null;
-  try { control = new URL(controlUrl); } catch { control = null; }
-  // Same machine: the control URL when it is the same broker, else that broker's loopback address.
-  if (control && control.port === port) return controlUrl;
-  return `http://127.0.0.1:${port}`;
-}
-
 async function postJson<T>(path: string, body: unknown, timeoutMs: number): Promise<T> {
   const headers: Record<string, string> = { "content-type": "application/json" };
   injectTraceHeaders(headers, extractTraceContextFromEnv());
-  const response = await fetch(new URL(path, resolvePermissionHookBrokerUrl()), {
+  const origin = resolvePermissionHookBrokerUrl();
+  const response = await fetch(new URL(path, origin), {
+    ...hookTransport(origin),
     method: "POST",
     headers,
     body: JSON.stringify(body),

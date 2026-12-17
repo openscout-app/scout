@@ -5414,9 +5414,11 @@ export async function watchScoutMessages(
 
   try {
     controller.signal.throwIfAborted();
-    const response = await fetch(
-      new URL(scoutBrokerPaths.v1.eventsStream, baseUrl),
+    const response = await openScoutBrokerEventStream(
+      baseUrl,
+      scoutBrokerPaths.v1.eventsStream,
       {
+        socketPath: resolveBrokerSocketPathForBaseUrl(baseUrl),
         headers: { accept: "text/event-stream" },
         signal: controller.signal,
       },

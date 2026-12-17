@@ -1547,6 +1547,10 @@ export function buildUserSpawnEnvironment(base: Env = process.env): Env {
   const keepOverrides = instance !== null && isProdOpenScoutInstance(instance);
   const keys = keepOverrides ? OPENSCOUT_SPAWN_MARKER_ENV_KEYS : OPENSCOUT_USER_SPAWN_STRIPPED_ENV_KEYS;
   for (const key of keys) delete env[key];
+  // A broker-spawned client must not inherit the peer advertisement.
+  if (env.OPENSCOUT_BROKER_INTERNAL_URL && env.OPENSCOUT_BROKER_SOCKET_PATH) {
+    env.OPENSCOUT_BROKER_URL = env.OPENSCOUT_BROKER_INTERNAL_URL;
+  }
   if (keepOverrides && env.OPENSCOUT_BROKER_URL !== undefined && !isLoopbackHttpBrokerUrl(env.OPENSCOUT_BROKER_URL)) {
     delete env.OPENSCOUT_BROKER_URL;
   }

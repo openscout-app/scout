@@ -34,7 +34,7 @@ const read = (response: Response, session?: string) => readRuntimeHerdrWorkspace
 
 test("one selected local broker GET carries no web cookie, bearer, origin or forwarding authority", async () => {
   let calls = 0;
-  const result = await readRuntimeHerdrWorkspaces({ session: "Space & Case", env: { OPENSCOUT_BROKER_URL: "http://localhost:43121/base",
+  const result = await readRuntimeHerdrWorkspaces({ session: "Space & Case", env: { OPENSCOUT_BROKER_URL: "http://localhost:43121/base", OPENSCOUT_BROKER_SOCKET_PATH: "/tmp/herdr-test.sock",
     OPENSCOUT_WEB_URL: "https://must-not-use.invalid", OPENSCOUT_WEB_AUTH_TOKEN: "must-not-send" },
     fetchImpl: fetcher(async (input, init) => {
       calls++; const url = new URL(String(input)); expect(url.pathname).toBe(path);
@@ -175,9 +175,19 @@ test("the actual Unix socket wins and an absent socket cannot fall back to an HT
 test("real HTTP redirect does not reach its target", async () => {
   let targetCalls = 0;
   const target = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch() { targetCalls++; return Response.json(value()); } });
-  const redirect = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch() { return new Response(null, { status: 302, headers: { location: target.url.origin } }); } });
-  try { await expect(readRuntimeHerdrWorkspaces({ env: { OPENSCOUT_BROKER_URL: redirect.url.origin } })).rejects.toThrow(); expect(targetCalls).toBe(0); }
-  finally { await redirect.stop(true); await target.stop(true); }
+  const root = mkdtempSync(join(tmpdir(), "scout-redirect-"));
+  const socket = join(root, "redirect.sock");
+  let redirects = 0;
+  const redirect = Bun.serve({ unix: socket, fetch() { redirects++; return new Response(null, { status: 302, headers: { location: target.url.origin } }); } });
+  try {
+    await expect(readRuntimeHerdrWorkspaces({ env: { OPENSCOUT_BROKER_SOCKET_PATH: socket } })).rejects.toThrow();
+    expect(redirects).toBe(1);
+    expect(targetCalls).toBe(0);
+  } finally {
+    await redirect.stop(true);
+    await target.stop(true);
+    rmSync(root, { recursive: true, force: true });
+  }
 });
 
 test("MCP preserves runtime availability/coverage and never upgrades missing observations into absence", async () => {

@@ -12,7 +12,6 @@ use std::collections::HashSet;
 use std::env;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::net::{TcpStream, ToSocketAddrs};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::os::unix::net::UnixStream;
@@ -2240,11 +2239,7 @@ fn start_repo_watch_warmer(config: Config) -> Option<thread::JoinHandle<()>> {
 }
 
 fn warm_repo_watch_snapshot(config: &Config) -> Result<(), String> {
-    match warm_repo_watch_unix(&config.broker_socket_path) {
-        Ok(()) => Ok(()),
-        Err(socket_error) => warm_repo_watch_tcp(config)
-            .map_err(|http_error| format!("{socket_error}; http fallback: {http_error}")),
-    }
+    warm_repo_watch_unix(&config.broker_socket_path)
 }
 
 fn warm_repo_watch_unix(socket_path: &Path) -> Result<(), String> {
@@ -2256,18 +2251,6 @@ fn warm_repo_watch_unix(socket_path: &Path) -> Result<(), String> {
         .set_write_timeout(Some(Duration::from_secs(5)))
         .map_err(|error| error.to_string())?;
     warm_repo_watch_http(&mut stream, "localhost")
-}
-
-fn warm_repo_watch_tcp(config: &Config) -> Result<(), String> {
-    let mut stream = TcpStream::connect((&config.broker_host[..], config.broker_port))
-        .map_err(|error| error.to_string())?;
-    stream
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .map_err(|error| error.to_string())?;
-    stream
-        .set_write_timeout(Some(Duration::from_secs(5)))
-        .map_err(|error| error.to_string())?;
-    warm_repo_watch_http(&mut stream, &config.broker_host)
 }
 
 fn warm_repo_watch_http<T: Read + Write>(stream: &mut T, host: &str) -> Result<(), String> {
@@ -2619,32 +2602,20 @@ fn fetch_health_observation(config: &Config) -> HealthStatus {
             health.transport = Some("unix_socket".to_string());
             return health;
         }
-        Err(socket_error) => match fetch_tcp_health(config) {
-            Ok(mut health) => {
-                health.transport = Some("http".to_string());
-                health
-            }
-            Err(http_error) => HealthStatus {
-                state: if matches!(
-                    http_error.kind(),
-                    io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
-                ) || matches!(
-                    socket_error.kind(),
-                    io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
-                ) {
-                    "timed_out"
-                } else {
-                    "unreachable"
-                },
-                checked_at: epoch_ms(),
-                duration_ms: 0,
-                reachable: false,
-                ok: false,
-                transport: None,
-                status_code: None,
-                body: None,
-                error: Some(format!("{socket_error}; http fallback: {http_error}")),
+        Err(error) => HealthStatus {
+            state: if matches!(error.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock) {
+                "timed_out"
+            } else {
+                "unreachable"
             },
+            checked_at: epoch_ms(),
+            duration_ms: 0,
+            reachable: false,
+            ok: false,
+            transport: None,
+            status_code: None,
+            body: None,
+            error: Some(format!("{}: {error}", config.broker_socket_path.display())),
         },
     }
 }
@@ -2654,41 +2625,10 @@ fn fetch_unix_health(socket_path: &Path) -> io::Result<HealthStatus> {
     fetch_http_health(&mut stream, "localhost").map_err(io::Error::other)
 }
 
-fn fetch_tcp_health(config: &Config) -> io::Result<HealthStatus> {
-    let addresses = (&config.broker_host[..], config.broker_port).to_socket_addrs()?;
-    let started = Instant::now();
-    let mut last_error = io::Error::new(
-        io::ErrorKind::NotFound,
-        "broker host resolved to no addresses",
-    );
-    for address in addresses {
-        let remaining = Duration::from_secs(1)
-            .checked_sub(started.elapsed())
-            .filter(|remaining| !remaining.is_zero())
-            .ok_or_else(|| {
-                io::Error::new(io::ErrorKind::TimedOut, "health connect deadline exceeded")
-            })?;
-        match TcpStream::connect_timeout(&address, remaining) {
-            Ok(mut stream) => {
-                return fetch_http_health(&mut stream, &config.broker_host)
-                    .map_err(io::Error::other)
-            }
-            Err(error) => last_error = error,
-        }
-    }
-    Err(last_error)
-}
-
 trait HealthStream: Read + Write + AsRawFd {
     fn health_timeout(&self, timeout: Duration) -> io::Result<()>;
 }
 impl HealthStream for UnixStream {
-    fn health_timeout(&self, timeout: Duration) -> io::Result<()> {
-        self.set_read_timeout(Some(timeout))?;
-        self.set_write_timeout(Some(timeout))
-    }
-}
-impl HealthStream for TcpStream {
     fn health_timeout(&self, timeout: Duration) -> io::Result<()> {
         self.set_read_timeout(Some(timeout))?;
         self.set_write_timeout(Some(timeout))
@@ -2782,10 +2722,7 @@ fn read_http_health<T: HealthStream>(
 }
 
 fn fetch_node_broker_url(config: &Config) -> Result<Option<String>, String> {
-    match fetch_node_broker_url_unix(&config.broker_socket_path) {
-        Ok(url) => Ok(url),
-        Err(_) => fetch_node_broker_url_tcp(config),
-    }
+    fetch_node_broker_url_unix(&config.broker_socket_path)
 }
 
 fn fetch_node_broker_url_unix(socket_path: &Path) -> Result<Option<String>, String> {
@@ -2797,18 +2734,6 @@ fn fetch_node_broker_url_unix(socket_path: &Path) -> Result<Option<String>, Stri
         .set_write_timeout(Some(Duration::from_secs(1)))
         .map_err(|error| error.to_string())?;
     fetch_node_broker_url_http(&mut stream, "localhost")
-}
-
-fn fetch_node_broker_url_tcp(config: &Config) -> Result<Option<String>, String> {
-    let mut stream = TcpStream::connect((&config.broker_host[..], config.broker_port))
-        .map_err(|error| error.to_string())?;
-    stream
-        .set_read_timeout(Some(Duration::from_secs(1)))
-        .map_err(|error| error.to_string())?;
-    stream
-        .set_write_timeout(Some(Duration::from_secs(1)))
-        .map_err(|error| error.to_string())?;
-    fetch_node_broker_url_http(&mut stream, &config.broker_host)
 }
 
 fn fetch_node_broker_url_http<T: Read + Write>(
@@ -5336,6 +5261,23 @@ mod tests {
     use std::fs;
     use std::path::PathBuf;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn unavailable_local_broker_never_probes_tcp() {
+        use super::{fetch_health_observation, fetch_node_broker_url, warm_repo_watch_snapshot};
+        use std::io;
+        let trap = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        trap.set_nonblocking(true).unwrap();
+        let mut config = test_config("/runtime", "/bin/scoutd", "test");
+        config.broker_host = "127.0.0.1".into();
+        config.broker_port = trap.local_addr().unwrap().port();
+        config.broker_socket_path = std::env::temp_dir()
+            .join(format!("missing-scout-{}.sock", std::process::id()));
+        assert!(!fetch_health_observation(&config).reachable);
+        assert!(fetch_node_broker_url(&config).is_err());
+        assert!(warm_repo_watch_snapshot(&config).is_err());
+        assert_eq!(trap.accept().unwrap_err().kind(), io::ErrorKind::WouldBlock);
+    }
 
     fn test_config(runtime_package_dir: &str, daemon_executable: &str, label: &str) -> Config {
         Config {

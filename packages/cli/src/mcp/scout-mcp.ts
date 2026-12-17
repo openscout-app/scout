@@ -3631,8 +3631,7 @@ function defaultScoutMcpDependencies(
       }
       return mcpSessionAgentId(currentDirectory, scopedEnv);
     },
-    resolveBrokerUrl: () =>
-      env.OPENSCOUT_BROKER_URL?.trim() || resolveScoutBrokerUrl(),
+    resolveBrokerUrl: () => resolveScoutBrokerUrl(env),
     loadMessages: (input) => loadScoutMessages(input),
     readBrokerFeed: (input) => readScoutBrokerFeed(input),
     readTailEvents: (input) => readScoutTailEvents(input),

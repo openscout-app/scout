@@ -1,3 +1,4 @@
+import { resolveLocalBrokerSocketPathForBaseUrl } from "@openscout/runtime/broker-api";
 import * as z from "zod/v4";
 import type { HerdrWorkspacesRead } from "@openscout/protocol";
 import { resolveBrokerControlUrl } from "@openscout/runtime/config";
@@ -93,8 +94,8 @@ export async function readRuntimeHerdrWorkspaces(options: {
   if (!["http:", "https:"].includes(origin.protocol) || origin.username || origin.password
     || !["localhost", "127.0.0.1", "[::1]"].includes(origin.hostname))
     throw new HerdrWorkspacesReadError(null, "local_broker_required");
-  const socketPath = env.OPENSCOUT_BROKER_SOCKET_PATH?.trim();
-  if (env.OPENSCOUT_BROKER_SOCKET_ONLY === "1" && !socketPath)
+  const socketPath = env.OPENSCOUT_BROKER_SOCKET_PATH?.trim() || (env.OPENSCOUT_BROKER_SOCKET_ONLY === "1" ? null : resolveLocalBrokerSocketPathForBaseUrl(origin.origin, env));
+  if (!socketPath)
     throw new HerdrWorkspacesReadError(null, "broker_socket_required");
   const url = new URL("/v1/terminal-hosts/herdr/workspaces", origin);
   if (options.session !== undefined) url.searchParams.set("session", options.session);
@@ -104,7 +105,7 @@ export async function readRuntimeHerdrWorkspaces(options: {
   try {
     response = await (options.fetchImpl ?? fetch)(url, {
       method: "GET", headers: { accept: "application/json" }, credentials: "omit", redirect: "error", signal,
-      ...(socketPath ? { unix: socketPath } : {}),
+      unix: socketPath,
     });
   } catch { throw new HerdrWorkspacesReadError(null, "herdr_workspaces_unavailable"); }
   const reader = response.body?.getReader();

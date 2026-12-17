@@ -59,7 +59,7 @@ test("exact and reference handles resolve and ambiguous bindings fail closed", (
 });
 
 test("a Spine read failure reports the failure and unknown work status", async () => {
-  process.env.OPENSCOUT_BROKER_URL = "http://broker.test";
+  process.env.OPENSCOUT_BROKER_URL = "https://broker.test";
   process.env.OPENSCOUT_BROKER_SOCKET_PATH = "/nonexistent/openscout-status-test.sock";
   const requested: string[] = [];
   globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {

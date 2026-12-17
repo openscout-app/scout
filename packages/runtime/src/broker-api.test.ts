@@ -22,6 +22,7 @@ import {
   registerActiveScoutBrokerService,
   requestScoutBrokerJson,
   requestScoutBrokerJsonWithTrace,
+  openScoutBrokerEventStream,
   type ActiveScoutBrokerService,
 } from "./broker-api.js";
 import type { InvocationLifecycleSummary } from "./invocation-lifecycle-read-model.js";
@@ -584,17 +585,11 @@ describe("broker JSON transport", () => {
     }
   });
 
-  test("falls back to HTTP when the configured Unix socket is absent", async () => {
+  test("a missing socket never retries a read, mutation or stream over TCP", async () => {
     const dir = await mkdtemp(join(tmpdir(), "openscout-broker-api-"));
     const socketPath = join(dir, "missing.sock");
-    const server = createServer((request, response) => {
-      response.writeHead(200, { "content-type": "application/json" });
-      response.end(JSON.stringify({
-        ok: true,
-        path: request.url,
-        via: "http",
-      }));
-    });
+    let hits = 0;
+    const server = createServer((_request, response) => { hits++; response.end("{}"); });
 
     await new Promise<void>((resolve, reject) => {
       server.once("error", reject);
@@ -606,30 +601,11 @@ describe("broker JSON transport", () => {
       if (!address || typeof address === "string") {
         throw new Error("HTTP test server did not bind to a TCP port");
       }
-      const result = await requestScoutBrokerJson<{
-        ok: boolean;
-        path: string;
-        via: string;
-      }>(`http://127.0.0.1:${address.port}`, "/health?probe=1", {
-        socketPath,
-      });
-      const traced = await requestScoutBrokerJsonWithTrace<{
-        ok: boolean;
-        path: string;
-        via: string;
-      }>(`http://127.0.0.1:${address.port}`, "/health?probe=1", {
-        socketPath,
-      });
-
-      expect(result).toEqual({
-        ok: true,
-        path: "/health?probe=1",
-        via: "http",
-      });
-      expect(traced.value).toEqual(result);
-      expect(traced.trace.transport).toBe("http");
-      expect(traced.trace.socketPath).toBe(socketPath);
-      expect(traced.trace.socketFallbackError).toContain("missing.sock");
+      const url = `http://127.0.0.1:${address.port}`;
+      await expect(requestScoutBrokerJson(url, "/health", { socketPath })).rejects.toThrow("missing.sock");
+      await expect(requestScoutBrokerJsonWithTrace(url, "/v1/messages/reply", { socketPath, body: {} })).rejects.toThrow("missing.sock");
+      await expect(openScoutBrokerEventStream(url, "/events", { socketPath })).rejects.toThrow();
+      expect(hits).toBe(0);
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
       await rm(dir, { recursive: true, force: true });
@@ -735,4 +711,13 @@ test("formatScoutBrokerUnreachableMessage names active instance and sibling inst
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+test("remote broker reads and streams refuse HTTP before network I/O", async () => {
+  const remote = "http://peer.example.test:43110";
+  await expect(requestScoutBrokerJson("https://peer.example.test", "/health", {
+    socketPath: "/tmp/other.sock",
+  })).rejects.toThrow("remote broker cannot use a local Scout socket");
+  await expect(requestScoutBrokerJson(remote, "/health")).rejects.toThrow("HTTPS");
+  await expect(openScoutBrokerEventStream(remote, "/events")).rejects.toThrow("HTTPS");
 });

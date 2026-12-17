@@ -61,7 +61,7 @@ async function fixture(remote: boolean, text = "project notes") {
     if (!await handleAttachmentRoute(request(body, path), response, new URL(path, "http://localhost"), { service, nodeId: "local", peerNode: () => undefined })) throw Error("unexpected route");
     return new Response(payload, { status, headers: { "content-type": "application/json" } });
   }, { preconnect: () => undefined }) as typeof fetch;
-  const deps: AttachmentReaderDependencies = { currentContext: () => context, lookupMessage: async () => ({ message: projected, localNodeId: "local" }), brokerUrl: "http://localhost:1", env: {}, fetchImpl };
+  const deps: AttachmentReaderDependencies = { currentContext: () => context, lookupMessage: async () => ({ message: projected, localNodeId: "local" }), brokerUrl: "http://localhost:1", env: { OPENSCOUT_BROKER_SOCKET_PATH: "/tmp/attachment-reader-test.sock" }, fetchImpl };
   const read = () => readScopedAttachment({ attachmentId: message.attachments![0]!.id }, deps);
   return { read, post, message, conversation, calls, project: (value: MessageRecord) => { projected = value; } };
 }

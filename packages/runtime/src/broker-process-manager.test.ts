@@ -155,8 +155,7 @@ describe("broker service scoutd adapter", () => {
       expect(controlUrl).toBe("http://127.0.0.1:43110");
       expect(resolveBrokerSocketPathForBaseUrl(controlUrl, meshConfig))
         .toBe(meshConfig.brokerSocketPath);
-      expect(resolveBrokerSocketPathForBaseUrl(meshConfig.brokerUrl, meshConfig))
-        .toBe(meshConfig.brokerSocketPath);
+      expect(resolveBrokerSocketPathForBaseUrl(meshConfig.brokerUrl, meshConfig)).toBeNull();
       expect(resolveBrokerSocketPathForBaseUrl("http://peer.example.test:43110", meshConfig))
         .toBeNull();
     } finally {

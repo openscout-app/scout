@@ -15,8 +15,8 @@ beforeEach(() => {
   fixtureHome = mkdtempSync(join(tmpdir(), "scout-watch-test-"));
   process.env.HOME = fixtureHome;
   process.env.OPENSCOUT_HOME = join(fixtureHome, ".openscout");
-  process.env.OPENSCOUT_BROKER_INTERNAL_URL = "http://watch-retention.test";
-  process.env.OPENSCOUT_BROKER_URL = "http://watch-retention.test";
+  process.env.OPENSCOUT_BROKER_INTERNAL_URL = "https://watch-retention.test";
+  process.env.OPENSCOUT_BROKER_URL = "https://watch-retention.test";
   process.env.OPENSCOUT_BROKER_SOCKET_PATH = join(fixtureHome, "absent.sock");
   // The fake remote URL must use the owned fetch stub, never a local socket.
   expect(resolveBrokerSocketPathForBaseUrl(resolveScoutBrokerUrl())).toBeNull();

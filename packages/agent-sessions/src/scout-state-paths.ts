@@ -167,6 +167,10 @@ export function scoutUserSpawnEnvironment(base: NodeJS.ProcessEnv = process.env)
   // Fail safe: an invalid spawner name strips everything, like non-prod.
   const keys = normalized === "prod" ? SCOUT_SPAWN_MARKER_ENV_KEYS : SCOUT_USER_SPAWN_STRIPPED_ENV_KEYS;
   for (const key of keys) delete env[key];
+  // A broker-spawned client must not inherit the peer advertisement.
+  if (env.OPENSCOUT_BROKER_INTERNAL_URL && env.OPENSCOUT_BROKER_SOCKET_PATH) {
+    env.OPENSCOUT_BROKER_URL = env.OPENSCOUT_BROKER_INTERNAL_URL;
+  }
   if (normalized === "prod" && env.OPENSCOUT_BROKER_URL !== undefined && !isLoopbackHttpBrokerUrl(env.OPENSCOUT_BROKER_URL)) {
     delete env.OPENSCOUT_BROKER_URL;
   }

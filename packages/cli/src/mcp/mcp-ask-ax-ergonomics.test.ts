@@ -340,7 +340,14 @@ describe("Part 4 & Part 5: Direct local harness fallback and explicit error orig
     expect(codex.stdinText).toBe(prompt);
   });
 
-  test("MCP ask transparently falls back to direct local harness on ECONNREFUSED with 200-line promptFile and persists local receipt", async () => {
+  test("a broker failure never starts a local harness by default", () => {
+    const error = new Error("Scout broker socket does not exist: /tmp/absent.sock");
+    expect(resolveDirectHarnessFallbackPlan({
+      env: {}, error, runtimeProfile: "opus", projectPath: makeTempDir(),
+    })).toBeNull();
+  });
+
+  test("MCP ask explicitly opts in to fallback to direct local harness on ECONNREFUSED with 200-line promptFile and persists local receipt", async () => {
     const dir = makeTempDir();
     const controlHome = join(dir, "control-home");
     const briefPath = join(dir, "long-brief.md");
@@ -364,7 +371,7 @@ describe("Part 4 & Part 5: Direct local harness fallback and explicit error orig
       },
       {
         defaultCurrentDirectory: dir,
-        env: { OPENSCOUT_CONTROL_HOME: controlHome },
+        env: { OPENSCOUT_ALLOW_DIRECT_FALLBACK: "1", OPENSCOUT_CONTROL_HOME: controlHome },
       },
     );
 
@@ -403,7 +410,7 @@ describe("Part 4 & Part 5: Direct local harness fallback and explicit error orig
     }
   });
 
-  test("CLI scout ask falls back transparently on HTTP 503 and respects --no-direct-fallback", async () => {
+  test("CLI scout ask opts in to fallback on HTTP 503 and respects --no-direct-fallback", async () => {
     const dir = makeTempDir();
     const controlHome = join(dir, "control-home");
     const briefPath = join(dir, "cli-brief.md");
@@ -412,7 +419,7 @@ describe("Part 4 & Part 5: Direct local harness fallback and explicit error orig
     const stderrLines: string[] = [];
     let writtenValue: unknown;
     const context = {
-      env: { ...process.env, OPENSCOUT_CONTROL_HOME: controlHome },
+      env: { ...process.env, OPENSCOUT_ALLOW_DIRECT_FALLBACK: "1", OPENSCOUT_CONTROL_HOME: controlHome },
       cwd: dir,
       stderr: (line: string) => stderrLines.push(line),
       output: {
@@ -478,6 +485,7 @@ describe("Part 4 & Part 5: Direct local harness fallback and explicit error orig
 
     expect(
       resolveDirectHarnessFallbackPlan({
+        env: { OPENSCOUT_ALLOW_DIRECT_FALLBACK: "1" },
         error: http400,
         harness: "codex",
         projectPath: dir,
@@ -487,6 +495,7 @@ describe("Part 4 & Part 5: Direct local harness fallback and explicit error orig
     // Remote --on host NEVER triggers local fallback even on ECONNREFUSED
     expect(
       resolveDirectHarnessFallbackPlan({
+        env: { OPENSCOUT_ALLOW_DIRECT_FALLBACK: "1" },
         error: Object.assign(new Error("connect ECONNREFUSED"), { code: "ECONNREFUSED" }),
         host: "build-box",
         harness: "codex",
@@ -585,7 +594,7 @@ describe("Part 4 & Part 5: Direct local harness fallback and explicit error orig
           return { stdout: "Grok direct fallback answer.", stderr: "", exitCode: 0 };
         },
       },
-      { defaultCurrentDirectory: dir, env: { OPENSCOUT_CONTROL_HOME: controlHome } },
+      { defaultCurrentDirectory: dir, env: { OPENSCOUT_ALLOW_DIRECT_FALLBACK: "1", OPENSCOUT_CONTROL_HOME: controlHome } },
     );
     try {
       const res = await grokMcp.client.callTool({
@@ -619,7 +628,7 @@ describe("Part 4 & Part 5: Direct local harness fallback and explicit error orig
           return { stdout: "Kimi direct fallback answer.", stderr: "", exitCode: 0 };
         },
       },
-      { defaultCurrentDirectory: dir, env: { OPENSCOUT_CONTROL_HOME: controlHome } },
+      { defaultCurrentDirectory: dir, env: { OPENSCOUT_ALLOW_DIRECT_FALLBACK: "1", OPENSCOUT_CONTROL_HOME: controlHome } },
     );
     try {
       const res = await kimiMcp.client.callTool({
@@ -649,7 +658,7 @@ describe("Part 4 & Part 5: Direct local harness fallback and explicit error orig
           return { stdout: "Fable direct fallback answer.", stderr: "", exitCode: 0 };
         },
       },
-      { defaultCurrentDirectory: dir, env: { OPENSCOUT_CONTROL_HOME: controlHome } },
+      { defaultCurrentDirectory: dir, env: { OPENSCOUT_ALLOW_DIRECT_FALLBACK: "1", OPENSCOUT_CONTROL_HOME: controlHome } },
     );
     try {
       const res = await fableMcp.client.callTool({
@@ -687,6 +696,7 @@ describe("Part 4 & Part 5: Direct local harness fallback and explicit error orig
     for (const error of blockedErrors) {
       expect(
         resolveDirectHarnessFallbackPlan({
+          env: { OPENSCOUT_ALLOW_DIRECT_FALLBACK: "1" },
           error,
           runtimeProfile: "grok",
           projectPath: dir,
@@ -697,6 +707,7 @@ describe("Part 4 & Part 5: Direct local harness fallback and explicit error orig
     // Confirm HTTP 500 and BrokerVersionSkewError DO allow direct fallback
     expect(
       resolveDirectHarnessFallbackPlan({
+        env: { OPENSCOUT_ALLOW_DIRECT_FALLBACK: "1" },
         error: new ScoutBrokerHttpError(500, "/v1/deliver", "Internal Server Error"),
         runtimeProfile: "grok",
         projectPath: dir,
@@ -705,6 +716,7 @@ describe("Part 4 & Part 5: Direct local harness fallback and explicit error orig
 
     expect(
       resolveDirectHarnessFallbackPlan({
+        env: { OPENSCOUT_ALLOW_DIRECT_FALLBACK: "1" },
         error: new BrokerVersionSkewError("Broker requires ask-reply/1; upgrade the runtime before asking", "ask-reply/1"),
         runtimeProfile: "kimi",
         projectPath: dir,

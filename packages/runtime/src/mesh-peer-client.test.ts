@@ -473,7 +473,7 @@ describe("mesh peer client", () => {
       }) as typeof fetch,
     });
 
-    const response = await client("http://peer.test", "/v1/mesh/messages", {
+    const response = await client("http://127.0.0.1:54321", "/v1/mesh/messages", {
       method: "POST",
       body: JSON.stringify({ hello: "mesh" }),
     });
@@ -603,7 +603,7 @@ describe("mesh peer client", () => {
       }) as typeof fetch,
     });
 
-    const result = await client("http://peer.test", "/v1/mesh/messages", {
+    const result = await client("http://127.0.0.1:54321", "/v1/mesh/messages", {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ hello: "mesh" }),
@@ -984,8 +984,8 @@ describe("authenticated mesh route fallback", () => {
     const local = freshIdentity();
     const calls: string[] = [];
     const client = makeClient(local, { fetchImpl: (async (url) => { calls.push(String(url)); throw new Error("connection refused"); }) as typeof fetch });
-    await expect(postJson(client, "http://dead:43110", "/v1/mesh/messages", {})).rejects.toBeInstanceOf(PeerCardUnavailableError);
-    expect(calls).toEqual(["http://dead:43110/v1/node"]);
+    await expect(postJson(client, "http://127.0.0.1:54322", "/v1/mesh/messages", {})).rejects.toBeInstanceOf(PeerCardUnavailableError);
+    expect(calls).toEqual(["http://127.0.0.1:54322/v1/node"]);
   });
 
   test("fallback aliases cannot bypass an actual enrolled key or TLS pin mismatch", async () => {
@@ -1153,4 +1153,13 @@ test("typed recovery timeout cannot erase a pin mismatch or reuse its stale card
   await expect(f.client("https://peer", "/work")).rejects.toBeInstanceOf(PeerTlsPinError);
   expect(f.sent).toHaveLength(1);
   expect(f.invalidated).toContain("https://peer");
+});
+
+test("plaintext remote peers are rejected before discovery, even without a pin", async () => {
+  let requests = 0;
+  const client = makeClient(freshIdentity(), {
+    fetchImpl: (async () => { requests++; return Response.json({}); }) as typeof fetch,
+  });
+  await expect(client("http://peer.test:43110", "/v1/node")).rejects.toThrow("HTTPS");
+  expect(requests).toBe(0);
 });

@@ -437,7 +437,7 @@ describe("listScoutAgents", () => {
 
 describe("readScoutCapabilityMatrix", () => {
   test("reads the broker capability snapshot without importing runtime internals", async () => {
-    process.env.OPENSCOUT_BROKER_URL = "http://broker.test";
+    process.env.OPENSCOUT_BROKER_URL = "https://broker.test";
     const capabilitySnapshot: ScoutCapabilityMatrixSnapshot = {
       generatedAt: 123,
       scope: { machineId: "node-1" },
@@ -450,7 +450,7 @@ describe("readScoutCapabilityMatrix", () => {
       warnings: [],
     };
     const service: ActiveScoutBrokerService = {
-      baseUrl: "http://broker.test",
+      baseUrl: "https://broker.test",
       readHealth: async () => ({
         ok: true,
         nodeId: "node-1",
@@ -804,7 +804,7 @@ function useIsolatedOpenScoutHome(): string {
     "control-plane",
   );
   process.env.OPENSCOUT_RELAY_HUB = join(home, ".openscout", "relay");
-  process.env.OPENSCOUT_BROKER_URL = "http://broker.test";
+  process.env.OPENSCOUT_BROKER_URL = "https://broker.test";
   // Pin the socket to a path that never exists — otherwise a live broker's
   // unix socket answers in place of the fetch stub on dev machines.
   process.env.OPENSCOUT_BROKER_SOCKET_PATH = join(home, "broker.sock");
@@ -842,7 +842,7 @@ describe("loadScoutBrokerContext", () => {
       },
     });
     const service: ActiveScoutBrokerService = {
-      baseUrl: "http://broker.test",
+      baseUrl: "https://broker.test",
       readHealth: async () => ({
         ok: true,
         nodeId: "node-1",
@@ -887,7 +887,7 @@ describe("loadScoutBrokerContext", () => {
   test("preserves broker health diagnostics from an active service", async () => {
     useIsolatedOpenScoutHome();
     const service: ActiveScoutBrokerService = {
-      baseUrl: "http://broker.test",
+      baseUrl: "https://broker.test",
       readHealth: async () => ({
         ok: true,
         nodeId: "node-1",
@@ -2381,7 +2381,7 @@ describe("waitForScoutFlight", () => {
       }
       return jsonResponse({ error: "not_found" }, 404);
     }) as typeof fetch;
-    expect((await waitForScoutFlight("http://broker.test", "flight-1", { useStream: false, pollIntervalMs: 5 })).state).toBe("completed");
+    expect((await waitForScoutFlight("https://broker.test", "flight-1", { useStream: false, pollIntervalMs: 5 })).state).toBe("completed");
     expect(paths).toContain("/v1/flight/flight-1");
     expect(paths).toContain("/v1/flight");
     expect(paths.some((p) => p.includes("/v1/snapshot"))).toBe(false);
@@ -2398,11 +2398,11 @@ describe("waitForScoutFlight", () => {
         ? jsonResponse({ flight: { id: "flight/encoded", invocationId: "invocation", state: "completed" } })
         : jsonResponse({ error: status === 404 ? "flight_not_found" : "flight_read_unavailable" }, status);
     }) as typeof fetch;
-    expect((await loadScoutFlight("http://broker.test", "flight/encoded"))?.id).toBe("flight/encoded");
+    expect((await loadScoutFlight("https://broker.test", "flight/encoded"))?.id).toBe("flight/encoded");
     status = 404;
-    expect(await loadScoutFlight("http://broker.test", "flight/encoded")).toBeNull();
+    expect(await loadScoutFlight("https://broker.test", "flight/encoded")).toBeNull();
     status = 503;
-    await expect(loadScoutFlight("http://broker.test", "flight/encoded")).rejects.toThrow("returned 503");
+    await expect(loadScoutFlight("https://broker.test", "flight/encoded")).rejects.toThrow("returned 503");
     expect(paths).toEqual(Array(3).fill("/v1/flights/flight%2Fencoded"));
   });
 
@@ -2425,13 +2425,13 @@ describe("waitForScoutFlight", () => {
         : jsonResponse({ error: "invocation_not_found" }, 404);
     }) as typeof fetch;
 
-    const flight = await loadScoutFlight("http://broker.test", "inv-request-1");
+    const flight = await loadScoutFlight("https://broker.test", "inv-request-1");
     expect(flight?.id).toBe("flt-1");
     expect(flight?.state).toBe("running");
     expect(paths.some((path) => path.includes("/v1/invocations/inv-request-1"))).toBe(true);
 
     invocationKnown = false;
-    expect(await loadScoutFlight("http://broker.test", "inv-request-1")).toBeNull();
+    expect(await loadScoutFlight("https://broker.test", "inv-request-1")).toBeNull();
   });
 
   test("a known invocation skips the registry and cancellation stops polling", async () => {
@@ -2445,7 +2445,7 @@ describe("waitForScoutFlight", () => {
       controller.abort();
       return jsonResponse({ record: { id: "flight-1", invocationId: "inv-1", requesterId: "operator", targetAgentId: "worker", state: "running" } });
     }) as typeof fetch;
-    await expect(waitForScoutFlight("http://broker.test", "flight-1", { invocationId: "inv-1", signal: controller.signal, useStream: false })).rejects.toThrow();
+    await expect(waitForScoutFlight("https://broker.test", "flight-1", { invocationId: "inv-1", signal: controller.signal, useStream: false })).rejects.toThrow();
     expect(requests).toBe(1);
   });
 
@@ -2467,7 +2467,7 @@ describe("waitForScoutFlight", () => {
       return jsonResponse({ error: "not_found" }, 404);
     }) as unknown as typeof fetch;
 
-    const flight = await waitForScoutFlight("http://broker.test", "flight-1", {
+    const flight = await waitForScoutFlight("https://broker.test", "flight-1", {
       waitUntil: "acknowledged",
     });
 
@@ -2529,7 +2529,7 @@ describe("waitForScoutFlight", () => {
       return jsonResponse({ error: "not_found" }, 404);
     }) as typeof fetch;
 
-    const flight = await waitForScoutFlight("http://broker.test", "flight-local", {
+    const flight = await waitForScoutFlight("https://broker.test", "flight-local", {
       pollIntervalMs: 5,
       timeoutSeconds: 2,
       useStream: false,
@@ -2590,7 +2590,7 @@ describe("waitForScoutFlight", () => {
       return jsonResponse({ error: "not_found" }, 404);
     }) as typeof fetch;
 
-    const flight = await waitForScoutFlight("http://broker.test", "flight-placeholder", {
+    const flight = await waitForScoutFlight("https://broker.test", "flight-placeholder", {
       pollIntervalMs: 5,
       timeoutSeconds: 2,
     });
@@ -2621,7 +2621,7 @@ describe("waitForScoutFlight", () => {
       });
     }) as typeof fetch;
 
-    const flight = await waitForScoutFlight("http://broker.test", "flight-exact", {
+    const flight = await waitForScoutFlight("https://broker.test", "flight-exact", {
       exactFlight: true,
       invocationId: "inv-exact",
       useStream: false,
@@ -2665,7 +2665,7 @@ describe("waitForScoutFlight", () => {
 
     let caught: unknown;
     try {
-      await waitForScoutFlight("http://broker.test", "flight-local", {
+      await waitForScoutFlight("https://broker.test", "flight-local", {
         pollIntervalMs: 5,
         timeoutSeconds: 2,
         useStream: false,
@@ -2703,7 +2703,7 @@ describe("waitForScoutFlight", () => {
 
     let caught: unknown;
     try {
-      await waitForScoutFlight("http://broker.test", "flight-queued", {
+      await waitForScoutFlight("https://broker.test", "flight-queued", {
         pollIntervalMs: 5,
         timeoutSeconds: 0.02,
         useStream: false,
@@ -5057,7 +5057,7 @@ describe("flight cancellation", () => {
       expect(JSON.parse(String(init?.body))).toMatchObject({ method: "CancelTask", params: { id: "queued-flight" } });
       return Response.json(response);
     }) as typeof fetch;
-    expect(await cancelScoutFlight("http://broker.test", "queued-flight")).toMatchObject({ ...expected, flightId: "queued-flight" });
+    expect(await cancelScoutFlight("https://broker.test", "queued-flight")).toMatchObject({ ...expected, flightId: "queued-flight" });
   });
 });
 

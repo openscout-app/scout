@@ -198,7 +198,7 @@ describe("queryPermissionInboxItems", () => {
     const originalBrokerInternalUrl = process.env.OPENSCOUT_BROKER_INTERNAL_URL;
     const originalSocketPath = process.env.OPENSCOUT_BROKER_SOCKET_PATH;
 
-    const testBrokerUrl = `http://perm-cache-${Date.now()}.test:43110`;
+    const testBrokerUrl = `https://perm-cache-${Date.now()}.test:43110`;
     process.env.OPENSCOUT_BROKER_INTERNAL_URL = testBrokerUrl;
     process.env.OPENSCOUT_BROKER_URL = testBrokerUrl;
     process.env.OPENSCOUT_BROKER_SOCKET_PATH = join(tmpdir(), `missing-perm-cache-${Date.now()}.sock`);
@@ -288,7 +288,7 @@ describe("queryPermissionInboxItems", () => {
     const originalBrokerInternalUrl = process.env.OPENSCOUT_BROKER_INTERNAL_URL;
     const originalSocketPath = process.env.OPENSCOUT_BROKER_SOCKET_PATH;
 
-    const testBrokerUrl = `http://perm-nonexhaustive-${Date.now()}.test:43110`;
+    const testBrokerUrl = `https://perm-nonexhaustive-${Date.now()}.test:43110`;
     process.env.OPENSCOUT_BROKER_INTERNAL_URL = testBrokerUrl;
     process.env.OPENSCOUT_BROKER_URL = testBrokerUrl;
     process.env.OPENSCOUT_BROKER_SOCKET_PATH = join(tmpdir(), `missing-perm-nonex-${Date.now()}.sock`);

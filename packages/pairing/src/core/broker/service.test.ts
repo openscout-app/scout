@@ -121,7 +121,8 @@ function useIsolatedOpenScoutHome(): string {
   process.env.OPENSCOUT_SUPPORT_DIRECTORY = join(home, "Library", "Application Support", "OpenScout");
   process.env.OPENSCOUT_CONTROL_HOME = join(home, ".openscout", "control-plane");
   process.env.OPENSCOUT_RELAY_HUB = join(home, ".openscout", "relay");
-  process.env.OPENSCOUT_BROKER_URL = "http://broker.test";
+  process.env.OPENSCOUT_BROKER_URL = "https://broker.test";
+  process.env.OPENSCOUT_BROKER_INTERNAL_URL = "https://broker.test";
   process.env.OPENSCOUT_BROKER_SOCKET_PATH = join(home, "broker.sock");
   process.env.OPENSCOUT_SKIP_USER_PROJECT_HINTS = "1";
   return home;
@@ -212,7 +213,7 @@ describe("markScoutConversationRead", () => {
       conversationId: "chn-direct-read",
       lastReadMessageId: "msg-latest",
       lastReadAt: 1234,
-      baseUrl: "http://broker.test",
+      baseUrl: "https://broker.test",
     });
 
     expect(result.ok).toBe(true);
@@ -2274,7 +2275,7 @@ describe("loadScoutMessages", () => {
 
     const messages = await loadScoutMessages({
       channel: "talkie-next",
-      baseUrl: "http://broker.test",
+      baseUrl: "https://broker.test",
     });
 
     const messagesRequest = requests.find((request) => request.path === "/v1/messages");
@@ -2604,7 +2605,7 @@ describe("waitForScoutFlight", () => {
     }) as typeof fetch;
 
     try {
-      const flight = await waitForScoutFlight("http://broker.test", "flt-rotated", {
+      const flight = await waitForScoutFlight("https://broker.test", "flt-rotated", {
         timeoutSeconds: 5,
       });
       expect(flight.state).toBe("completed");
@@ -2651,7 +2652,7 @@ describe("waitForScoutFlight", () => {
       return jsonResponse({ error: "unexpected" }, 500);
     }) as typeof fetch;
 
-    const flight = await waitForScoutFlight("http://broker.test", "flt-live", {
+    const flight = await waitForScoutFlight("https://broker.test", "flt-live", {
       timeoutSeconds: 5,
       pollIntervalMs: 5,
     });
@@ -2796,11 +2797,11 @@ describe("Chat cancellation broker contract", () => {
       expect(JSON.parse(String(init?.body))).toMatchObject({ method: "CancelTask", params: { id: "flight-chat" } });
       return Response.json(response);
     }) as typeof fetch;
-    expect(await cancelScoutChatFlight("flight-chat", "http://broker.test")).toMatchObject({ ok: false, status: 409 });
+    expect(await cancelScoutChatFlight("flight-chat", "https://broker.test")).toMatchObject({ ok: false, status: 409 });
     response = { result: { status: { state: "TASK_STATE_WORKING" } } };
-    expect(await cancelScoutChatFlight("flight-chat", "http://broker.test")).toMatchObject({ ok: false, status: 502 });
+    expect(await cancelScoutChatFlight("flight-chat", "https://broker.test")).toMatchObject({ ok: false, status: 502 });
     response = { result: { status: { state: "TASK_STATE_CANCELED" } } };
-    expect(await cancelScoutChatFlight("flight-chat", "http://broker.test")).toEqual({ ok: true, state: "cancelled" });
+    expect(await cancelScoutChatFlight("flight-chat", "https://broker.test")).toEqual({ ok: true, state: "cancelled" });
   });
 });
 
@@ -2811,7 +2812,7 @@ test("retained question history queries both terminal states with broker scope a
     const url = new URL(request.url); urls.push(url);
     return jsonResponse([{ id: url.searchParams.get("state") }]);
   }) as typeof fetch;
-  const result = await readScoutChatQuestionHistory("http://history.test", "room/a", { createdAt: 123, id: "q+2" });
+  const result = await readScoutChatQuestionHistory("https://history.test", "room/a", { createdAt: 123, id: "q+2" });
   expect(result.map(row => row.id).sort()).toEqual(["closed", "declined"]);
   for (const url of urls) {
     expect(url.pathname).toBe("/v1/collaboration/records");

@@ -398,8 +398,7 @@ export async function runScoutChannelServer(options: {
 
   const identity = await resolveChannelIdentity(currentDirectory, env);
   const agentId = identity.agentId;
-  const brokerUrl =
-    env.OPENSCOUT_BROKER_URL?.trim() || resolveScoutBrokerUrl();
+  const brokerUrl = resolveScoutBrokerUrl(env);
   const broker = await loadScoutBrokerContext(brokerUrl);
   if (!broker) {
     throw new Error("Scout broker is not reachable. Run 'scout doctor' to check.");
