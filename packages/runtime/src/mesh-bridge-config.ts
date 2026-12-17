@@ -34,12 +34,18 @@ export function isMeshBridgeCredentialUrl(url: URL): boolean {
   ));
 }
 
+/** Public relay origins that share the default mesh-front-door issuer with rendezvous. */
+const PUBLIC_MESH_RELAY_ORIGINS = new Set([
+  new URL(DEFAULT_OPENSCOUT_MESH_RELAY_URL).origin,
+  "https://mcp.openscout.app",
+]);
+
 /** Closed issuer audience: self, plus the public default pair. Loopback stays exact-origin. */
 export function isMeshBridgeCredentialAudience(relay: URL, destination: URL): boolean {
   if (!isMeshBridgeCredentialUrl(relay) || !isMeshBridgeCredentialUrl(destination)) return false;
   return destination.origin === relay.origin || (
     relay.protocol === "https:" && destination.protocol === "https:"
-    && relay.origin === new URL(DEFAULT_OPENSCOUT_MESH_RELAY_URL).origin
+    && PUBLIC_MESH_RELAY_ORIGINS.has(relay.origin)
     && destination.origin === new URL(DEFAULT_OPENSCOUT_MESH_RENDEZVOUS_URL).origin
   );
 }

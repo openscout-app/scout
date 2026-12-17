@@ -75,6 +75,9 @@ export function renderHostInventory(inventory: HostInventory): string {
     }
   }
   lines.push(`Ownership ledger: ${inventory.ledger.readable ? `${inventory.ledger.rows.length} row(s)` : "unreadable"} at ${inventory.ledger.path}`);
+  if (inventory.nextAction) {
+    lines.push(`Next: ${inventory.nextAction.command ?? "scout doctor --fix"} (${inventory.nextAction.code})`);
+  }
   lines.push("Read-only: nothing was changed. Machine-readable: scout doctor --host --json.");
   return lines.join("\n");
 }
@@ -221,10 +224,16 @@ export async function runDoctorCommand(context: ScoutCommandContext, args: strin
     sharedMcp,
     host,
   ], bun.supported);
+  const checksForNext = [store, meshBridge, sharedMcp, host];
+  const firstImpaired = checksForNext.find((c) => c.state === "impaired") ?? checksForNext.find((c) => c.state === "inconclusive");
+  const nextAction = firstImpaired?.next
+    ? { check: firstImpaired.name, state: firstImpaired.state, detail: firstImpaired.detail, command: firstImpaired.next }
+    : null;
   writeDoctorJsonLine(context, {
     phase: "complete",
     ok: assessment === "ready",
     assessment,
+    nextAction,
     report,
     store,
     meshBridge,

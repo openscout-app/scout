@@ -21,6 +21,9 @@ import { readMeshTrustedPeers, type MeshTrustedPeerListing } from "../lib/core/m
 import { postQuantumWarnings } from "../lib/core/mesh/service.ts";
 import { resolveScoutBrokerUrl } from "../lib/core/broker/service.ts";
 import type { HostInventory } from "../lib/host/inventory.ts";
+import { loadHostManifest } from "../lib/host/host-manifest.ts";
+import { resolveMeshBridgeExtension, type MeshBridgeExtension } from "../../../runtime/src/mesh-bridge-extension.ts";
+import { resolveMeshBridgeDesiredState } from "../../../runtime/src/mesh-bridge-supervisor.ts";
 
 /** The executing Bun, not a different executable found later on PATH. */
 export function doctorBunReport(version = process.versions.bun) {
@@ -105,16 +108,53 @@ export function doctorMeshBridgeCheck(
   supportDirectory: string,
   rendezvousUrl?: string,
   mode: "host-credential" | "external" | "disabled" = "host-credential",
+  extensionProbe?: {
+    enabled: boolean;
+    extension: MeshBridgeExtension;
+    expectedDigest: string | null;
+    overrideBin?: string | null;
+  },
 ): DoctorCheck {
   // Launch config remains relevant to the bridge even when presence uses another auth path.
   const report = inspectMeshBridgeCredentialConfig(supportDirectory, mode === "host-credential" ? rendezvousUrl : undefined);
   const detail = mode === "disabled" ? `Rendezvous publishing disabled. ${report.detail}`
     : mode === "external" ? `Rendezvous uses environment authentication or anonymous mode; host credential audience not checked. ${report.detail}`
     : report.detail;
-  return { name: "mesh-bridge", state: report.ok ? "working" : "impaired", detail,
-    ...(!report.ok ? { next: mode === "host-credential"
-      ? "Remove unsupported dir from mcp-bridge.json; use the issuer origin or the default relay/rendezvous pair, then run scout mesh bridge connect."
-      : "Repair unsupported fields in mcp-bridge.json before starting the bridge; host credential audience is not selected." } : {}) };
+  if (!report.ok) {
+    return {
+      name: "mesh-bridge",
+      state: "impaired",
+      detail,
+      next: mode === "host-credential"
+        ? "Remove unsupported dir from mcp-bridge.json; use the issuer origin or the default relay/rendezvous pair, then run scout mesh bridge connect."
+        : "Repair unsupported fields in mcp-bridge.json before starting the bridge; host credential audience is not selected.",
+    };
+  }
+  if (extensionProbe && !extensionProbe.overrideBin) {
+    if (extensionProbe.enabled && extensionProbe.extension.state !== "ready") {
+      return {
+        name: "mesh-bridge",
+        state: "impaired",
+        detail: brief(`${detail} Cloud MCP bridge is enabled, but the mesh extension is ${extensionProbe.extension.state}.`),
+        next: "scout setup",
+      };
+    }
+    if (
+      extensionProbe.extension.state === "ready"
+      && extensionProbe.expectedDigest
+      && extensionProbe.extension.digest !== extensionProbe.expectedDigest
+    ) {
+      return {
+        name: "mesh-bridge",
+        state: "impaired",
+        detail: brief(
+          `${detail} Installed mesh extension (${extensionProbe.extension.digest.slice(0, 12)}) does not match this Scout CLI build (${extensionProbe.expectedDigest.slice(0, 12)}).`,
+        ),
+        next: "scout update",
+      };
+    }
+  }
+  return { name: "mesh-bridge", state: "working", detail };
 }
 
 /** A newly minted identity stays called out for this long. */
@@ -315,9 +355,21 @@ export async function collectDoctorCheck(name: DoctorCheckName, context: ScoutCo
     }
     case "mesh-bridge": {
       // Use the publisher's real selection rules; constructing its credential source does not read a secret.
+      const supportDirectory = resolveOpenScoutSupportPaths().supportDirectory;
       const config = resolveMeshRendezvousPublishConfig(context.env);
-      return doctorMeshBridgeCheck(resolveOpenScoutSupportPaths().supportDirectory, config?.url,
-        !config ? "disabled" : config.hostCredential ? "host-credential" : "external");
+      const desired = resolveMeshBridgeDesiredState({ supportDirectory, env: context.env });
+      const manifest = loadHostManifest();
+      return doctorMeshBridgeCheck(
+        supportDirectory,
+        config?.url,
+        !config ? "disabled" : config.hostCredential ? "host-credential" : "external",
+        {
+          enabled: desired.run || desired.reason === "legacy-launch-agent",
+          extension: resolveMeshBridgeExtension(context.env),
+          expectedDigest: manifest.bundledExtensions.mesh?.treeDigest ?? null,
+          overrideBin: context.env.OPENSCOUT_MESH_BRIDGE_BIN?.trim() || null,
+        },
+      );
     }
     case "mesh-identity": {
       return doctorMeshIdentityCheck(inspectNodeIdentity({ env: context.env }));
