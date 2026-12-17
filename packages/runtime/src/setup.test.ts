@@ -641,7 +641,11 @@ describe("setup inventory", () => {
     const relativePaths = setup.projectInventory.map((project) => project.relativePath).sort();
 
     expect(relativePaths).toEqual(["alpha", "group/beta", "mono"]);
-    expect(readFileSync(join(repoAlpha, ".gitignore"), "utf8")).toContain(".openscout/project.json");
+    const alphaGitignore = readFileSync(join(repoAlpha, ".gitignore"), "utf8");
+    expect(alphaGitignore).toContain(".openscout/*.local.*");
+    expect(alphaGitignore).toContain(".openscout/view.json");
+    expect(alphaGitignore).not.toContain(".openscout/project.json");
+    expect(alphaGitignore).not.toContain(".openscout/settings.json");
 
     const alpha = setup.projectInventory.find((project) => project.relativePath === "alpha");
     expect(alpha?.registrationKind).toBe("configured");
@@ -688,10 +692,9 @@ describe("setup inventory", () => {
     expect(setup.projectInventory.some((project) => project.relativePath === "mono/packages/ui")).toBe(false);
 
     await initializeOpenScoutSetup({ currentDirectory: repoAlpha });
-    const gitignoreLines = readFileSync(join(repoAlpha, ".gitignore"), "utf8")
-      .split(/\r?\n/g)
-      .filter((line) => line.trim() === ".openscout/project.json");
-    expect(gitignoreLines).toHaveLength(1);
+    const gitignoreLines = readFileSync(join(repoAlpha, ".gitignore"), "utf8").split(/\r?\n/g);
+    expect(gitignoreLines.filter((line) => line.trim() === ".openscout/*.local.*")).toHaveLength(1);
+    expect(gitignoreLines.filter((line) => line.trim() === ".openscout/view.json")).toHaveLength(1);
   });
 
   test("creates a project manifest directly in the explicit Relay context root", async () => {
@@ -735,6 +738,42 @@ describe("setup inventory", () => {
     };
     expect(manifest.agent?.runtime?.defaultHarness).toBe("claude");
     expect(manifest.agent?.runtime?.profiles?.claude?.transport).toBe("tmux");
-    expect(readFileSync(join(sourceRoot, ".gitignore"), "utf8")).toContain(".openscout/project.json");
+    const rootGitignore = readFileSync(join(sourceRoot, ".gitignore"), "utf8");
+    expect(rootGitignore).toContain(".openscout/*.local.*");
+    expect(rootGitignore).toContain(".openscout/view.json");
+    expect(rootGitignore).not.toContain(".openscout/project.json");
+  });
+
+  test("preserves existing .openscout/project.json ignore entries while adding local-state rules", async () => {
+    const home = join(tmpdir(), `openscout-gitignore-preserve-test-${Date.now()}-${Math.random().toString(16).slice(2)}`);
+    const sourceRoot = join(home, "dev");
+
+    testDirectories.add(home);
+    mkdirSync(sourceRoot, { recursive: true });
+    mkdirSync(join(sourceRoot, ".git"));
+    writeFileSync(join(sourceRoot, ".gitignore"), "node_modules/\n.openscout/project.json\n", "utf8");
+
+    process.env.HOME = home;
+    process.env.OPENSCOUT_SUPPORT_DIRECTORY = join(home, "Library", "Application Support", "OpenScout");
+    process.env.OPENSCOUT_CONTROL_HOME = join(home, ".openscout", "control-plane");
+    process.env.OPENSCOUT_RELAY_HUB = join(home, ".openscout", "relay");
+    process.env.OPENSCOUT_SKIP_USER_PROJECT_HINTS = "1";
+
+    await writeOpenScoutSettings({
+      discovery: {
+        workspaceRoots: [sourceRoot],
+        includeCurrentRepo: true,
+      },
+    }, {
+      currentDirectory: sourceRoot,
+    });
+
+    await initializeOpenScoutSetup({ currentDirectory: sourceRoot });
+
+    const gitignore = readFileSync(join(sourceRoot, ".gitignore"), "utf8");
+    expect(gitignore).toContain("node_modules/");
+    expect(gitignore).toContain(".openscout/project.json");
+    expect(gitignore).toContain(".openscout/*.local.*");
+    expect(gitignore).toContain(".openscout/view.json");
   });
 });

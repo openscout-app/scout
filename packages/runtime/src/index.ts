@@ -73,6 +73,7 @@ export * from "./settings-service.js";
 export * from "./harness-model-preferences.js";
 export * from "./runtime-list-preferences.js";
 export * from "./local-config.js";
+export * from "./layered-config.js";
 export * from "./open-scout-network.js";
 export * from "./thread-events.js";
 export * from "./mobile-push.js";

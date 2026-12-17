@@ -701,6 +701,7 @@ export function formatUserConfigUsageLines(): string[] {
   const ids = listUserConfigFieldIds();
   return [
     "usage: scout config [show]",
+    "       scout config show --effective [--json] [--project <dir>]",
     "       scout config list",
     "       scout config get <id>",
     "       scout config set <id> [value]",

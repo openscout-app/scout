@@ -404,7 +404,7 @@ export async function collectDoctorCheck(name: DoctorCheckName, context: ScoutCo
     }
     case "host": {
       const { loadHostInventory } = await import("../lib/host/inventory.ts");
-      return doctorHostCheck(await loadHostInventory({ env: context.env }));
+      return doctorHostCheck(await loadHostInventory({ env: context.env, cwd: context.cwd }));
     }
     case "probes": {
       const report = await loadSystemProbeDoctorReport({ repoRoot: context.cwd });
