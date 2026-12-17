@@ -2089,8 +2089,10 @@ function renderMcpAskPrimitiveSummary(receipt: ScoutAskReceipt): string {
   if (receipt.wait) {
     const stateDetail = receipt.wait.flightState ? ` (${receipt.wait.flightState})` : "";
     switch (receipt.wait.status) {
-      case "completed":
-        return `Ask completed${target}${flight}${handoff}${work}.${workPage}`;
+      case "completed": {
+        const header = `Ask completed${target}${flight}${handoff}${work}.${workPage}`;
+        return receipt.reply?.trim() ? `${receipt.reply.trim()}\n\n${header}` : header;
+      }
       case "acknowledged":
         return `Ask acknowledged${stateDetail}${target}${flight}${handoff}${work}.${workPage} Task remains open;${followHint || " follow by task handle."}`;
       case "timed_out":

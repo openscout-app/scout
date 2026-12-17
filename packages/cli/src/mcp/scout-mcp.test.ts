@@ -1517,7 +1517,7 @@ describe("createScoutMcpServer", () => {
 
     expect(receivedOptions?.timeoutSeconds).toBe(DEFAULT_INLINE_ASK_TIMEOUT_SECONDS);
     expect(receivedOptions?.invocationId).toBe("inv-default");
-    expect(receivedOptions?.waitUntil).toBe("acknowledged");
+    expect(receivedOptions?.waitUntil).toBe("completed");
     expect(result.isError).toBeFalsy();
     expect(result.structuredContent).toMatchObject({
       ok: true,
@@ -1867,6 +1867,77 @@ describe("createScoutMcpServer", () => {
       terminal: false,
       flight: { id: "flight-home", invocationId: "inv-handoff", state: "running" },
     });
+  });
+
+  test("inline ask waits for completion across a peer handoff and returns the remote reply inline", async () => {
+    let observedWaitUntil: string | undefined;
+    const { client } = await connectTestServer({
+      resolveSenderId: async () => "operator.main",
+      resolveBrokerUrl: () => "http://broker.test",
+      scoutAskHandler: async () => ({
+        ok: true,
+        state: "queued",
+        ids: {
+          targetAgentId: "worker.peer",
+          invocationId: "inv-remote-complete",
+          flightId: "flight-local",
+          messageId: "msg-remote-complete",
+        },
+      }),
+      getFlight: async () => null,
+      waitForFlight: async (_baseUrl, _flightId, options) => {
+        observedWaitUntil = options?.waitUntil;
+        const completed = {
+          id: "flight-remote",
+          invocationId: "inv-remote-complete",
+          requesterId: "operator.main",
+          targetAgentId: "worker.peer",
+          state: "completed",
+          output: "Peer finished the check.",
+        };
+        options?.onHandoff?.({
+          invocationId: "inv-remote-complete",
+          fromFlightId: "flight-local",
+          toFlightId: "flight-remote",
+          flight: completed,
+        });
+        return completed;
+      },
+    });
+
+    const result = await client.callTool({
+      name: "ask",
+      arguments: {
+        to: "worker.peer",
+        body: "Run remote check.",
+        replyMode: "inline",
+        timeoutSeconds: 60,
+      },
+    });
+
+    expect(observedWaitUntil).toBe("completed");
+    expect(result.structuredContent).toMatchObject({
+      ok: true,
+      state: "completed",
+      delivery: "inline",
+      reply: "Peer finished the check.",
+      ids: {
+        invocationId: "inv-remote-complete",
+        flightId: "flight-remote",
+        messageId: "msg-remote-complete",
+      },
+      wait: {
+        status: "completed",
+        timeoutSeconds: 60,
+        flightState: "completed",
+        taskOpen: false,
+        handedOffFromFlightId: "flight-local",
+      },
+    });
+    const text = (result.content as Array<{ type: string; text: string }> | undefined)?.[0]?.text ?? "";
+    expect(text).toContain("Peer finished the check.");
+    expect(text).toContain("Ask completed");
+    expect(text).toContain("handed off from flight-local");
   });
 
   test("creates a reply-ready card from the current sender and directory", async () => {

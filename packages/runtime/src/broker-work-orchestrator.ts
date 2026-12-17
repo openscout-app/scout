@@ -108,7 +108,7 @@ export interface BrokerWorkOrchestratorDeps {
   now?: () => number;
 }
 
-export type DaemonFlightSessionInterruptDisposition = "not_needed" | "interrupt" | "unavailable";
+export type DaemonFlightSessionInterruptDisposition = "not_needed" | "interrupt" | "unavailable" | "remote";
 
 export interface DaemonWorkFlightCancellerDeps {
   getFlight: (flightId: string) => FlightRecord | undefined;
@@ -117,9 +117,15 @@ export interface DaemonWorkFlightCancellerDeps {
   persistFlight: (flight: FlightRecord, guard: () => boolean) => Promise<unknown>;
   interruptFlightSession: (invocation: InvocationRequest, flight: FlightRecord) => Promise<boolean>;
   /**
+   * Forwards cancellation of a remote-owned flight to its home peer broker.
+   * Returns true only when the remote peer confirms the flight is cancelled/terminal.
+   */
+  cancelRemoteFlight?: (invocation: InvocationRequest, flight: FlightRecord, reason: string) => Promise<boolean>;
+  /**
    * Classifies whether a flight's underlying session needs interruption:
    * - `"not_needed"`: queued/waking, no session ID, or confirmed non-interruptible transport
-   * - `"interrupt"`: live interruptible session is reachable now
+   * - `"interrupt"`: live local interruptible session is reachable now
+   * - `"remote"`: flight is owned by a remote peer broker and must be cancelled there
    * - `"unavailable"`: running flight has a session ID whose endpoint is currently unreachable (keep pending)
    */
   classifySessionInterrupt?: (
@@ -146,14 +152,31 @@ export function createDaemonWorkFlightCanceller(
   const now = deps.now ?? (() => Date.now());
 
   return async (flightId: string, reason: string): Promise<boolean> => {
-    const flight = deps.getFlight(flightId);
-    if (!flight) return false;
+    const rawFlight = deps.getFlight(flightId);
+    if (!rawFlight) return false;
+    const currentForInvocation = deps.getCurrentFlightForInvocation(rawFlight.invocationId);
+    const flight = currentForInvocation ?? rawFlight;
     if (flight.state === "completed" || flight.state === "failed") return false;
 
     const invocation = deps.getInvocation(flight.invocationId);
     const classify = (inv: InvocationRequest | undefined, flt: FlightRecord): DaemonFlightSessionInterruptDisposition => {
       if (!inv) return "unavailable";
       return deps.classifySessionInterrupt ? deps.classifySessionInterrupt(inv, flt) : "interrupt";
+    };
+
+    const runInterrupt = async (
+      disposition: DaemonFlightSessionInterruptDisposition,
+      inv: InvocationRequest,
+      flt: FlightRecord,
+    ): Promise<boolean> => {
+      if (disposition === "remote") {
+        if (!deps.cancelRemoteFlight) return false;
+        return await deps.cancelRemoteFlight(inv, flt, reason);
+      }
+      if (disposition === "interrupt") {
+        return await deps.interruptFlightSession(inv, flt);
+      }
+      return disposition === "not_needed";
     };
 
     // Retry path: journal already marked cancelled, but session interruption never confirmed.
@@ -169,8 +192,8 @@ export function createDaemonWorkFlightCanceller(
       if (disposition === "unavailable") {
         return false;
       }
-      if (disposition === "interrupt") {
-        const interrupted = await deps.interruptFlightSession(invocation, flight);
+      if (disposition === "interrupt" || disposition === "remote") {
+        const interrupted = await runInterrupt(disposition, invocation, flight);
         if (!interrupted) {
           return false;
         }
@@ -220,7 +243,7 @@ export function createDaemonWorkFlightCanceller(
       return false;
     }
 
-    const interrupted = await deps.interruptFlightSession(invocation, flight);
+    const interrupted = await runInterrupt(disposition, invocation, flight);
     if (!interrupted) {
       return false;
     }

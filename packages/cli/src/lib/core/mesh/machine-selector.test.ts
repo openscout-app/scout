@@ -20,4 +20,53 @@ describe("machine selector", () => {
     expect(() => resolveScoutMachines([mini], "missing")).toThrow("Unknown machine");
     expect(resolveScoutMachines([mini, { ...other, name: "mini" }], "mini")[0]?.id).toBe(other.id);
   });
+
+  test("matches derived session host labels like laptop-local for laptop-local-openscout", () => {
+    const laptop = {
+      id: "laptop-local-openscout",
+      meshId: "openscout",
+      name: "laptop.local",
+      hostName: "laptop.local",
+    } as NodeDefinition;
+    expect(resolveScoutMachines([mini, laptop], "laptop-local")).toEqual([laptop]);
+    expect(resolveScoutMachines([mini, laptop], "LAPTOP-LOCAL.")).toEqual([laptop]);
+    expect(resolveScoutMachines([mini, laptop], "laptop.local")).toEqual([laptop]);
+  });
+
+  test("prefers live nodes over dormant duplicates sharing a name or brokerUrl", () => {
+    const now = Date.now();
+    const dormantAt = now - 75 * 24 * 60 * 60 * 1000;
+    const liveDesktop = {
+      id: "desktop-openscout",
+      meshId: "openscout",
+      name: "desktop",
+      hostName: "desktop.local",
+      brokerUrl: "https://192.0.2.20:43110",
+      lastSeenAt: now - 1_000,
+    } as NodeDefinition;
+    const dormantDesktop = {
+      id: "desktop-local-openscout",
+      meshId: "openscout",
+      name: "desktop",
+      hostName: "desktop.local",
+      brokerUrl: "https://192.0.2.20:43110",
+      lastSeenAt: dormantAt,
+    } as NodeDefinition;
+    // Exact derived session label wins directly.
+    expect(resolveScoutMachines([dormantDesktop, liveDesktop], "desktop", { now })).toEqual([liveDesktop]);
+    // Explicit probe by id or label still selects the dormant node.
+    expect(resolveScoutMachines([dormantDesktop, liveDesktop], "desktop-local", { now })).toEqual([dormantDesktop]);
+    expect(resolveScoutMachines([dormantDesktop, liveDesktop], "desktop-local-openscout", { now })).toEqual([dormantDesktop]);
+
+    // Same-rank tiebreaker drops dormant duplicates in favor of active nodes.
+    const liveAlias = {
+      id: "desktop-v2-openscout",
+      meshId: "openscout",
+      name: "desktop",
+      hostName: "desktop.local",
+      brokerUrl: "https://192.0.2.21:43110",
+      lastSeenAt: now - 1_000,
+    } as NodeDefinition;
+    expect(resolveScoutMachines([dormantDesktop, liveAlias], "desktop", { now })).toEqual([liveAlias]);
+  });
 });

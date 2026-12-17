@@ -5982,11 +5982,83 @@ export function defaultScoutAgentNameForPath(projectPath: string): string {
 
 
 export type CancelScoutFlightResult =
-  | { ok: true; flightId: string; state: "cancelled" | "completed" | "failed" }
-  | { ok: false; flightId: string; code: "already_started" | "not_found" | "unconfirmed"; detail: string };
+  | {
+      ok: true;
+      flightId: string;
+      state: "cancelled" | "completed" | "failed";
+      interrupted?: boolean;
+      remoteForwarded?: boolean;
+    }
+  | {
+      ok: false;
+      flightId: string;
+      code: "already_started" | "not_found" | "remote_unreachable" | "unconfirmed";
+      detail: string;
+    };
 
-/** Broker lifecycle guard owns cancellation; never patch the flight row locally. */
-export async function cancelScoutFlight(baseUrl: string, flightId: string): Promise<CancelScoutFlightResult> {
+function parseFlightCancelResult(raw: unknown, fallbackFlightId: string): CancelScoutFlightResult | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const record = raw as Record<string, unknown>;
+  const id = typeof record.flightId === "string" && record.flightId.trim() ? record.flightId : fallbackFlightId;
+  if (record.ok === true && (record.state === "cancelled" || record.state === "completed" || record.state === "failed")) {
+    return {
+      ok: true,
+      flightId: id,
+      state: record.state,
+      ...(typeof record.interrupted === "boolean" ? { interrupted: record.interrupted } : {}),
+      ...(typeof record.remoteForwarded === "boolean" ? { remoteForwarded: record.remoteForwarded } : {}),
+    };
+  }
+  if (
+    record.ok === false
+    && (record.code === "already_started"
+      || record.code === "not_found"
+      || record.code === "remote_unreachable"
+      || record.code === "unconfirmed")
+    && typeof record.detail === "string"
+  ) {
+    return { ok: false, flightId: id, code: record.code, detail: record.detail };
+  }
+  return null;
+}
+
+/**
+ * Broker lifecycle guard owns cancellation; never patch the flight row locally.
+ * Uses `POST /v1/flights/:id/cancel` (which cancels queued/running local flights
+ * and forwards remote-owned flights to their peer broker), falling back to A2A
+ * `CancelTask` on older brokers that do not implement the cancel route.
+ */
+export async function cancelScoutFlight(
+  baseUrl: string,
+  flightId: string,
+  options: { reason?: string } = {},
+): Promise<CancelScoutFlightResult> {
+  try {
+    const raw = await brokerPostJson<unknown>(
+      baseUrl,
+      `/v1/flights/${encodeURIComponent(flightId)}/cancel`,
+      options.reason ? { reason: options.reason } : {},
+    );
+    const parsed = parseFlightCancelResult(raw, flightId);
+    if (parsed) return parsed;
+  } catch (error) {
+    if (error instanceof ScoutBrokerHttpError) {
+      let body: unknown = null;
+      try {
+        body = JSON.parse(error.body);
+      } catch {
+        body = null;
+      }
+      const parsed = parseFlightCancelResult(body, flightId);
+      if (parsed) return parsed;
+      if (error.status !== 404 && error.status !== 405 && error.status !== 501) {
+        throw error;
+      }
+    } else {
+      throw error;
+    }
+  }
+
   const response = await brokerPostJson<{ result?: { status?: { state?: string } }; error?: { code?: number; message?: string } }>(baseUrl, "/a2a", {
     jsonrpc: "2.0", id: `scout-cancel:${flightId}`, method: "CancelTask", params: { id: flightId },
   });

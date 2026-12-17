@@ -5163,10 +5163,42 @@ const workSweeps = routeAliasDatabase
   )
   : undefined;
 
+function remoteFlightHomeNodeId(
+  invocation: InvocationRequest,
+  flight: FlightRecord,
+): string | null {
+  const snapshot = runtime.snapshot();
+  const taskHome = typeof invocation.metadata?.taskHomeNodeId === "string"
+    ? invocation.metadata.taskHomeNodeId.trim()
+    : "";
+  const home =
+    taskHome
+    || invocation.targetNodeId
+    || flightSessionTrace(flight).at(-1)?.nodeId
+    || snapshot.agents[invocation.targetAgentId]?.authorityNodeId
+    || null;
+  return home && home !== nodeId ? home : null;
+}
+
 function classifyFlightSessionInterrupt(
   invocation: InvocationRequest,
   flight: FlightRecord,
-): "not_needed" | "interrupt" | "unavailable" {
+): "not_needed" | "interrupt" | "unavailable" | "remote" {
+  const remoteHome = remoteFlightHomeNodeId(invocation, flight);
+  if (remoteHome) {
+    const forwardedDelivery = journal.findDelivery(
+      (delivery) => delivery.invocationId === invocation.id
+        && delivery.transport === "peer_broker"
+        && (delivery.status === "sent"
+          || delivery.status === "peer_acked"
+          || delivery.status === "acknowledged"
+          || delivery.status === "running"),
+    );
+    if (flight.state === "queued" && !forwardedDelivery) {
+      return "not_needed";
+    }
+    return "remote";
+  }
   const sessionId = flightSessionTrace(flight).at(-1)?.sessionId ?? invocation.execution?.targetSessionId;
   if (!sessionId || flight.state === "queued" || flight.state === "waking") return "not_needed";
   const endpoint = Object.values(runtime.snapshot().endpoints).find(item => item.agentId === invocation.targetAgentId
@@ -5175,14 +5207,143 @@ function classifyFlightSessionInterrupt(
   return endpoint.transport === "tmux" ? "interrupt" : "not_needed";
 }
 
+async function forwardRemoteFlightCancel(
+  invocation: InvocationRequest,
+  flight: FlightRecord,
+  reason: string,
+): Promise<boolean> {
+  const remoteHome = remoteFlightHomeNodeId(invocation, flight);
+  if (!remoteHome) return false;
+  const peerNode = runtime.snapshot().nodes[remoteHome];
+  if (!peerNode?.brokerUrl) return false;
+  try {
+    const response = await daemonMeshPeerFetch(
+      peerNode.brokerUrl,
+      `/v1/mesh/flights/${encodeURIComponent(flight.id)}/cancel`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ reason, invocationId: invocation.id }),
+        signal: AbortSignal.timeout(15_000),
+      },
+    );
+    if (response.ok) {
+      const payload = await response.json().catch(() => null) as { ok?: unknown; state?: unknown } | null;
+      return Boolean(
+        payload?.ok === true
+        && (payload.state === "cancelled" || payload.state === "completed" || payload.state === "failed"),
+      );
+    }
+    // Older peer runtimes without POST /v1/mesh/flights/:id/cancel answer 404 or 403 local-only:
+    // fall back to control-tier POST /v1/mesh/tasks/ask with cancel=true.
+    if (response.status === 404 || response.status === 403) {
+      const fallback = await daemonMeshPeerFetch(peerNode.brokerUrl, "/v1/mesh/tasks/ask", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          requestId: `cancel-${flight.id}-${Date.now()}`,
+          body: reason,
+          intent: "task_ask",
+          requesterId: invocation.requesterId,
+          caller: { actorId: invocation.requesterId },
+          task: { version: 1, ref: invocation.id, cancel: true },
+        }),
+        signal: AbortSignal.timeout(15_000),
+      });
+      return fallback.ok;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
 const cancelWorkPlanFlight = createDaemonWorkFlightCanceller({
   getFlight: (flightId) => journal.getFlight(flightId),
   getCurrentFlightForInvocation: (invocationId) => journal.getCurrentFlightForInvocation(invocationId),
   getInvocation: (invocationId) => knownInvocations.get(invocationId) ?? journal.getInvocation(invocationId),
   persistFlight,
   interruptFlightSession,
+  cancelRemoteFlight: forwardRemoteFlightCancel,
   classifySessionInterrupt: classifyFlightSessionInterrupt,
 });
+
+async function cancelBrokerFlight(
+  id: string,
+  options: { reason?: string; invocationId?: string; allowRemoteForward: boolean },
+): Promise<
+  | { ok: true; flightId: string; state: "cancelled" | "completed" | "failed"; interrupted?: boolean; remoteForwarded?: boolean }
+  | { ok: false; flightId: string; code: "not_found" | "remote_unreachable" | "unconfirmed"; detail: string }
+> {
+  const direct = journal.getFlight(id) ?? runtime.flight(id);
+  const byInvocation = !direct
+    ? (journal.getCurrentFlightForInvocation(options.invocationId ?? id)
+      ?? runtime.flightForInvocation(options.invocationId ?? id))
+    : undefined;
+  const resolved = direct ?? byInvocation;
+  const currentForInv = resolved ? journal.getCurrentFlightForInvocation(resolved.invocationId) : undefined;
+  const flight = currentForInv ?? resolved;
+  if (!flight) {
+    return {
+      ok: false,
+      flightId: id,
+      code: "not_found",
+      detail: "Flight not found on this broker. Check the receipt's flight id and machine.",
+    };
+  }
+  if (flight.state === "completed" || flight.state === "failed") {
+    return { ok: true, flightId: flight.id, state: flight.state };
+  }
+  if (flight.state === "cancelled" && flight.metadata?.workPlanSessionInterrupted === true) {
+    return { ok: true, flightId: flight.id, state: "cancelled", interrupted: true };
+  }
+
+  const invocation = knownInvocations.get(flight.invocationId) ?? journal.getInvocation(flight.invocationId);
+  const remoteHome = invocation ? remoteFlightHomeNodeId(invocation, flight) : null;
+  if (remoteHome && !options.allowRemoteForward) {
+    return {
+      ok: false,
+      flightId: flight.id,
+      code: "not_found",
+      detail: `Flight ${flight.id} is owned by ${remoteHome}, not this broker.`,
+    };
+  }
+
+  const reason = options.reason ?? "Cancelled by operator.";
+  const confirmed = await cancelWorkPlanFlight(flight.id, reason).catch(() => false);
+  const latest = journal.getCurrentFlightForInvocation(flight.invocationId)
+    ?? journal.getFlight(flight.id)
+    ?? flight;
+  if (latest.state === "completed" || latest.state === "failed") {
+    return { ok: true, flightId: latest.id, state: latest.state };
+  }
+  if (confirmed) {
+    return {
+      ok: true,
+      flightId: latest.id,
+      state: "cancelled",
+      interrupted: latest.metadata?.workPlanSessionInterrupted === true,
+      ...(remoteHome ? { remoteForwarded: true } : {}),
+    };
+  }
+  if (remoteHome) {
+    return {
+      ok: false,
+      flightId: latest.id,
+      code: "remote_unreachable",
+      detail: `Could not confirm cancellation with remote host ${remoteHome}. Retry once the host is reachable.`,
+    };
+  }
+  if (latest.state === "cancelled") {
+    return { ok: true, flightId: latest.id, state: "cancelled", interrupted: false };
+  }
+  return {
+    ok: false,
+    flightId: latest.id,
+    code: "unconfirmed",
+    detail: "Cancellation was not confirmed. Read flight get before retrying.",
+  };
+}
 
 workOrchestrator = routeAliasDatabase
   ? new BrokerWorkOrchestrator({
@@ -5195,7 +5356,11 @@ workOrchestrator = routeAliasDatabase
       prepareWorkerWorktree: createGitBakeoffWorktreePreparer(),
       upsertWorkItem: async (record) => { await recordCollaborationDurably(record); },
       getWorkItem: (workId) => runtime.collaborationRecord(workId),
-      getFlight: (flightId) => journal.getFlight(flightId) ?? runtime.flight(flightId),
+      getFlight: (flightId) => {
+        const found = journal.getFlight(flightId) ?? runtime.flight(flightId);
+        if (!found) return undefined;
+        return journal.getCurrentFlightForInvocation(found.invocationId) ?? found;
+      },
       readFlightReply: async (flight) => {
         const msgId = typeof flight.metadata?.taskFinalReplyMessageId === "string"
           ? flight.metadata.taskFinalReplyMessageId
@@ -5247,6 +5412,7 @@ const routeRequest = createBrokerHttpRouter({
   workLifecycles,
   workSweeps,
   workOrchestrator,
+  cancelFlight: cancelBrokerFlight,
   boards,
   workRetry,
   derivedRecords,

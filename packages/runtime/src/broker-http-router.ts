@@ -421,6 +421,13 @@ export type BrokerHttpRouterDeps = {
   attributionSnapshot?: () => RuntimeSnapshot;
   requestReceipts?: BrokerRequestReceipts;
   readFlight?: (id: string) => Promise<FlightRecord | undefined>;
+  cancelFlight?: (
+    id: string,
+    options: { reason?: string; invocationId?: string; allowRemoteForward: boolean },
+  ) => Promise<
+    | { ok: true; flightId: string; state: "cancelled" | "completed" | "failed"; interrupted?: boolean; remoteForwarded?: boolean }
+    | { ok: false; flightId: string; code: "not_found" | "remote_unreachable" | "unconfirmed"; detail: string }
+  >;
   readMessage?: (id: string) => Promise<MessageRecord | undefined>;
   readHistoricalInvocationSnapshot?: (id: string) => Promise<{ invocation: InvocationRequest | null; flight: FlightRecord | null; deliveries: DeliveryIntent[] }>;
   deliveryReceiptsOwnedByService?: boolean;
@@ -4874,6 +4881,43 @@ export function createBrokerHttpRouter(
     } catch (error) {
       json(response, error instanceof TypeError || error instanceof URIError ? 400 : 503,
         { error: "flight_read_unavailable", detail: error instanceof Error ? error.message : String(error) });
+    }
+    return;
+  }
+
+  const flightCancelMatch = method === "POST" ? url.pathname.match(/^\/v1\/flights\/([^/]+)\/cancel$/) : null;
+  const meshFlightCancelMatch = method === "POST" ? url.pathname.match(/^\/v1\/mesh\/flights\/([^/]+)\/cancel$/) : null;
+  const activeFlightCancelMatch = flightCancelMatch ?? meshFlightCancelMatch;
+  if (activeFlightCancelMatch) {
+    try {
+      const id = decodeURIComponent(activeFlightCancelMatch[1]!);
+      if (!id || id.length > 1024) throw new TypeError("invalid flight id");
+      if (!deps.cancelFlight) {
+        json(response, 503, { ok: false, flightId: id, code: "unconfirmed", detail: "Flight cancellation is unavailable on this runtime." });
+        return;
+      }
+      const rawBody = await readRequestBody<unknown>(request, { maxBytes: 16 * 1024 }).catch(() => ({}));
+      const body: Record<string, unknown> = rawBody && typeof rawBody === "object" && !Array.isArray(rawBody)
+        ? (rawBody as Record<string, unknown>)
+        : {};
+      const reason = typeof body.reason === "string" && body.reason.trim().length > 0 ? body.reason.trim() : undefined;
+      const invocationId = typeof body.invocationId === "string" && body.invocationId.trim().length > 0
+        ? body.invocationId.trim()
+        : undefined;
+      const result = await deps.cancelFlight(id, {
+        ...(reason ? { reason } : {}),
+        ...(invocationId ? { invocationId } : {}),
+        allowRemoteForward: Boolean(flightCancelMatch),
+      });
+      const status = result.ok ? 200 : result.code === "not_found" ? 404 : result.code === "remote_unreachable" ? 502 : 409;
+      json(response, status, result);
+    } catch (error) {
+      json(response, error instanceof TypeError || error instanceof URIError ? 400 : 500, {
+        ok: false,
+        flightId: activeFlightCancelMatch[1] ?? "",
+        code: "unconfirmed",
+        detail: error instanceof Error ? error.message : String(error),
+      });
     }
     return;
   }
