@@ -3,7 +3,10 @@ import type { AdvertiseScope, MetadataMap, ScoutId } from "./common.js";
 export const OPENSCOUT_MESH_PROTOCOL_VERSION = 1;
 // mesh/1 requires end-to-end Scout peer proofs; mesh/0 silently lost provenance.
 export const OPENSCOUT_IROH_MESH_ALPN = "openscout/mesh/1";
+/** The relay a host bridge holds its outbound connection to: the bridge's transport, not a connector URL. */
 export const DEFAULT_OPENSCOUT_MESH_RELAY_URL = "https://mcp.oscout.net";
+/** The hosted MCP endpoint people add as a connector. The relay origin above still accepts clients as a legacy origin. */
+export const OPENSCOUT_HOSTED_MCP_URL = "https://mcp.openscout.app";
 export const DEFAULT_OPENSCOUT_MESH_RENDEZVOUS_URL = "https://mesh.oscout.net";
 export const DEFAULT_OPENSCOUT_MOBILE_PAIRING_RELAY_URL = "wss://mesh.oscout.net/v1/relay";
 
