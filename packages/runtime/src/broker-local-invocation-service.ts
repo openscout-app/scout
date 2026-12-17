@@ -5,6 +5,7 @@ import { sandboxRequestSchema } from "./broker-command-boundary-schemas.js";
 import { SandboxManager, SandboxPolicyError, type HostWorkloadPolicy } from "./sandbox/manager.js";
 import { admitAgentWorkspaceDispatch } from "./agent-workspace.js";
 import { hasLiveAcpWorker } from "./acp-agent-invocation.js";
+import type { ActiveTurnTracker } from "./broker-turn-actuator.js";
 import { warmWorkerContinuation, HostLaunchDeferred, type HostLaunchAdmission } from "./host-launch-admission.js";
 import { deferredDispatchCheckedAt } from "./broker-dispatch-recovery-service.js";
 import { failureCauseForError } from "./failed-run-error.js";
@@ -229,6 +230,7 @@ export type BrokerLocalInvocationServiceOptions = {
    */
   refuseLaunch?: (invocation: InvocationRequest) => string | undefined;
   activeInvocationTasks: Map<string, Promise<void>>;
+  activeTurnTracker?: ActiveTurnTracker;
   launchAdmission?: Pick<HostLaunchAdmission, "wait" | "reserve">;
   /** Physical transport liveness, independent of the most recent turn result. */
   isLocalAgentEndpointAlive?: (endpoint: AgentEndpoint) => boolean;
@@ -775,6 +777,14 @@ export class BrokerLocalInvocationService {
 
     const controller = new AbortController();
     this.#activeSandboxAborts.set(invocation.id, controller);
+    const activeTurnHandle = this.options.activeTurnTracker?.register({
+      flightId,
+      invocationId: invocation.id,
+      endpointId: previousEndpoint?.id,
+      sessionId: previousEndpoint?.sessionId,
+      agentId: invocation.targetAgentId,
+      controller,
+    });
     // Keep execution budget strictly separate from caller wait timeoutMs.
     const timeoutMs = invocation.execution?.turnBudgetMs ?? 30 * 60_000;
     const cancelWatch = setInterval(() => {
@@ -884,6 +894,7 @@ export class BrokerLocalInvocationService {
       await this.handlePreparationError(invocation, target, error, flightId);
     } finally {
       clearInterval(cancelWatch);
+      activeTurnHandle?.dispose();
       if (this.#activeSandboxAborts.get(invocation.id) === controller) {
         this.#activeSandboxAborts.delete(invocation.id);
       }
@@ -1183,70 +1194,84 @@ export class BrokerLocalInvocationService {
         await restoreUnsubmittedEndpoint();
         return;
       }
-      const result = await this.invokeEndpoint(
-        runningEndpoint,
-        invocationWithAttachments,
-        {
-          onCodexSubmission: async ({ threadId, method, turnId }) => {
-            if (this.currentFlightIsTerminal(invocation.id)) {
-              if (!turnId) throw new Error("Flight closed before Codex submission.");
-              return;
-            }
-            codexDispatch = {
-              sessionId: threadId,
-              ...(dispatchAck.sessionId && dispatchAck.sessionId !== threadId
-                && !localEndpointProviderSessionId(runningEndpoint)
-                ? { refinesSessionId: dispatchAck.sessionId } : {}),
-              ...(turnId ? { nativeTurnId: turnId } : {}),
-            };
-            const flight = await this.options.transitionInvocation(invocation.id, {
-              metadata: {
-                dispatchAck: { ...dispatchAck, ...codexDispatch },
-                dispatchOutcome: {
-                  status: turnId ? "submitted" : "submission_unknown",
-                  reason: turnId ? "codex_rpc_acknowledged" : "codex_send_boundary",
-                  method,
-                  checkedAt: this.now(),
+      const turnController = new AbortController();
+      const activeTurnHandle = this.options.activeTurnTracker?.register({
+        flightId: runningFlight.id,
+        invocationId: invocation.id,
+        endpointId: runningEndpoint.id,
+        sessionId: runningEndpoint.sessionId,
+        agentId: runningEndpoint.agentId,
+        controller: turnController,
+      });
+      let result: InvocationExecutorResult;
+      try {
+        result = await this.invokeEndpoint(
+          runningEndpoint,
+          invocationWithAttachments,
+          {
+            onCodexSubmission: async ({ threadId, method, turnId }) => {
+              if (this.currentFlightIsTerminal(invocation.id)) {
+                if (!turnId) throw new Error("Flight closed before Codex submission.");
+                return;
+              }
+              codexDispatch = {
+                sessionId: threadId,
+                ...(dispatchAck.sessionId && dispatchAck.sessionId !== threadId
+                  && !localEndpointProviderSessionId(runningEndpoint)
+                  ? { refinesSessionId: dispatchAck.sessionId } : {}),
+                ...(turnId ? { nativeTurnId: turnId } : {}),
+              };
+              const flight = await this.options.transitionInvocation(invocation.id, {
+                metadata: {
+                  dispatchAck: { ...dispatchAck, ...codexDispatch },
+                  dispatchOutcome: {
+                    status: turnId ? "submitted" : "submission_unknown",
+                    reason: turnId ? "codex_rpc_acknowledged" : "codex_send_boundary",
+                    method,
+                    checkedAt: this.now(),
+                  },
                 },
-              },
-            });
-            if (!turnId && (isTerminalFlightState(flight.state) || this.currentFlightIsTerminal(invocation.id))) {
-              throw new Error("Flight closed before Codex submission.");
-            }
+              });
+              if (!turnId && (isTerminalFlightState(flight.state) || this.currentFlightIsTerminal(invocation.id))) {
+                throw new Error("Flight closed before Codex submission.");
+              }
+            },
+            onSessionObserved: async (metadata) => {
+              liveEndpoint = promoteLocalEndpointProviderSession(liveEndpoint, { metadata });
+              await this.options.persistEndpoint(liveEndpoint);
+              // The session's own report of model and effort belongs on the
+              // flight as soon as it exists, not only when the turn returns.
+              await this.recordObservedExecution(invocation.id, {
+                ...dispatchAck,
+                executionResolution: executionResolutionWithObservedEndpoint(
+                  invocation.executionResolution,
+                  liveEndpoint,
+                  this.now(),
+                ),
+              });
+            },
+            // A delivery that waits (for a busy session, then for its answer)
+            // says so on the task, so a follower sees why it has not finished.
+            onProgress: async (summary) => {
+              if (this.currentFlightIsTerminal(invocation.id)) return;
+              await this.options.transitionInvocation(invocation.id, { state: "running", summary });
+            },
+            shouldContinue: () => !this.currentFlightIsTerminal(invocation.id) && !turnController.signal.aborted,
+            // A delivery into an open session keeps its place on the flight, so
+            // a runtime that restarts can pick it up (see in-place/checkpoint.ts).
+            inPlaceCheckpoint: () => readInPlaceCheckpoint(this.options.runtime.flightForInvocation(invocation.id)?.metadata),
+            saveInPlaceCheckpoint: async (checkpoint) => {
+              if (this.currentFlightIsTerminal(invocation.id)) return;
+              await this.options.transitionInvocation(invocation.id, {
+                state: "running",
+                metadata: { [IN_PLACE_CHECKPOINT_KEY]: checkpoint ?? undefined },
+              });
+            },
           },
-          onSessionObserved: async (metadata) => {
-            liveEndpoint = promoteLocalEndpointProviderSession(liveEndpoint, { metadata });
-            await this.options.persistEndpoint(liveEndpoint);
-            // The session's own report of model and effort belongs on the
-            // flight as soon as it exists, not only when the turn returns.
-            await this.recordObservedExecution(invocation.id, {
-              ...dispatchAck,
-              executionResolution: executionResolutionWithObservedEndpoint(
-                invocation.executionResolution,
-                liveEndpoint,
-                this.now(),
-              ),
-            });
-          },
-          // A delivery that waits (for a busy session, then for its answer)
-          // says so on the task, so a follower sees why it has not finished.
-          onProgress: async (summary) => {
-            if (this.currentFlightIsTerminal(invocation.id)) return;
-            await this.options.transitionInvocation(invocation.id, { state: "running", summary });
-          },
-          shouldContinue: () => !this.currentFlightIsTerminal(invocation.id),
-          // A delivery into an open session keeps its place on the flight, so
-          // a runtime that restarts can pick it up (see in-place/checkpoint.ts).
-          inPlaceCheckpoint: () => readInPlaceCheckpoint(this.options.runtime.flightForInvocation(invocation.id)?.metadata),
-          saveInPlaceCheckpoint: async (checkpoint) => {
-            if (this.currentFlightIsTerminal(invocation.id)) return;
-            await this.options.transitionInvocation(invocation.id, {
-              state: "running",
-              metadata: { [IN_PLACE_CHECKPOINT_KEY]: checkpoint ?? undefined },
-            });
-          },
-        },
-      );
+        );
+      } finally {
+        activeTurnHandle?.dispose();
+      }
       const completedEndpoint = this.completedEndpoint(liveEndpoint, result);
       const completedSessionId = localEndpointTraceSessionId(completedEndpoint);
       // Persist attribution with fresh telemetry, not with every endpoint
