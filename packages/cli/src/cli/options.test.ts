@@ -93,7 +93,25 @@ describe("parseAskCommandOptions", () => {
     });
     expect(parseAskCommandOptions(["--host=archie", "--project", "/srv/x", "go"], "/tmp").onHost).toBe("archie");
     expect(() => parseAskCommandOptions(["--on", "archie", "go"], "/tmp")).toThrow("--on archie needs --project <path on archie>");
-    expect(() => parseAskCommandOptions(["--on", "archie", "--project", "/srv/x", "--to", "@talkie", "go"], "/tmp")).toThrow("drop --to/--ref/--profile");
+    expect(() => parseAskCommandOptions(["--on", "archie", "--project", "/srv/x", "--to", "@talkie", "go"], "/tmp")).toThrow("drop --to/--ref");
+    expect(
+      parseAskCommandOptions(["--on", "archie", "--project", "demo-repo", "--profile", "opus", "review"], "/tmp/work"),
+    ).toMatchObject({
+      onHost: "archie",
+      projectPath: "demo-repo",
+      runtimeProfile: "opus",
+      session: "new",
+      message: "review",
+    });
+    expect(
+      parseAskCommandOptions(["--on", "archie", "--to", "opus", "review"], "/tmp/work"),
+    ).toMatchObject({
+      onHost: "archie",
+      projectPath: "/tmp/work",
+      runtimeProfile: "opus",
+      session: "new",
+      message: "review",
+    });
   });
 
   test("round-trips orchestration advisor routes through supported ask flags", () => {

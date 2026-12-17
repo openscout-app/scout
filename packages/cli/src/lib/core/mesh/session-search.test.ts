@@ -50,4 +50,41 @@ describe("cross-host session search", () => {
     const gated = deps(async () => Response.json({ error: "forbidden", detail: "route is local-only" }, { status: 403 }));
     await expect(searchSessionsOnMachine("mini-openscout", { query: "needle" }, gated.deps)).rejects.toThrow("predates cross-host search");
   });
+
+  test("resolves derived laptop-local labels and prefers live nodes over dormant duplicates", async () => {
+    const now = Date.now();
+    const laptop = {
+      id: "laptop-local-openscout",
+      meshId: "openscout",
+      name: "laptop.local",
+      hostName: "laptop.local",
+      brokerUrl: "http://laptop.test:43110",
+      lastSeenAt: now - 1_000,
+    } as NodeDefinition;
+    const liveDesktop = {
+      id: "desktop-openscout",
+      meshId: "openscout",
+      name: "desktop",
+      hostName: "desktop.local",
+      brokerUrl: "http://desktop.test:43110",
+      lastSeenAt: now - 1_000,
+    } as NodeDefinition;
+    const dormantDesktop = {
+      id: "desktop-local-openscout",
+      meshId: "openscout",
+      name: "desktop",
+      hostName: "desktop.local",
+      brokerUrl: "http://desktop-old.test:43110",
+      lastSeenAt: now - 75 * 24 * 60 * 60 * 1000,
+    } as NodeDefinition;
+
+    const { deps: d } = deps(async (url) => {
+      if (url === "http://laptop.test:43110") return Response.json(answer(laptop.id));
+      if (url === "http://desktop.test:43110") return Response.json(answer(liveDesktop.id));
+      throw new Error(`unexpected peer fetch: ${url}`);
+    }, [here, laptop, liveDesktop, dormantDesktop]);
+
+    expect(await searchSessionsOnMachine("laptop-local", { query: "needle" }, d)).toMatchObject({ nodeId: laptop.id });
+    expect(await searchSessionsOnMachine("desktop", { query: "needle" }, d)).toMatchObject({ nodeId: liveDesktop.id });
+  });
 });

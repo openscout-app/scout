@@ -194,9 +194,9 @@ export function projectPathRouteTarget(input: BrokerRouteTargetInput): string | 
   return undefined;
 }
 
-/** The mesh machine a project-path ask names with `--on`, when it names one. */
+/** The mesh machine a project-path or runtime-profile ask names with `--on`, when it names one. */
 export function projectHostRouteTarget(input: BrokerRouteTargetInput): string | undefined {
-  if (input.target?.kind === "project_path") {
+  if (input.target?.kind === "project_path" || input.target?.kind === "runtime_profile") {
     return input.target.host?.trim() || undefined;
   }
   return undefined;

@@ -480,7 +480,7 @@ describe("BrokerWebControlService", () => {
   });
 });
 
-function monitoredService(options: { startupHealthy?: boolean; healthMaxRestarts?: number } = {}) {
+function monitoredService(options: { failReplacement?: boolean; startupHealthy?: boolean; healthMaxRestarts?: number } = {}) {
   let now = 100_000;
   const children: FakeChildProcess[] = [];
   const responsive = new Map<number, boolean>();
@@ -494,7 +494,9 @@ function monitoredService(options: { startupHealthy?: boolean; healthMaxRestarts
     now: () => now,
     healthMonitorIntervalMs: 0,
     healthMaxRestarts: options.healthMaxRestarts,
-    startPollTimeoutMs: 0,
+    respawnBaseDelayMs: 5,
+    startPollIntervalMs: 5,
+    startPollTimeoutMs: options.failReplacement ? 250 : 0,
     stopTimeoutMs: 0,
     healthCheck: async () => {
       probes += 1;
@@ -510,6 +512,10 @@ function monitoredService(options: { startupHealthy?: boolean; healthMaxRestarts
         return true;
       };
       children.push(child);
+      if (options.failReplacement && children.length === 2) {
+        responsive.set(child.pid!, false);
+        queueMicrotask(() => child.emitExit(1));
+      }
       return child;
     },
     resolveEntry: () => "/repo/packages/web/server/index.ts",
@@ -534,6 +540,19 @@ function monitoredService(options: { startupHealthy?: boolean; healthMaxRestarts
 }
 
 describe("managed web health recovery", () => {
+  test("an early exit during automatic replacement retries after the failed start unwinds", async () => {
+    const rig = monitoredService({ failReplacement: true });
+    try {
+      await rig.service.startIfNeeded();
+      await rig.service.checkManagedHealth();
+      await rig.failThree();
+      for (let i = 0; i < 100 && rig.children.length < 3; i++) await Bun.sleep(10);
+      expect(rig.children.length).toBe(3);
+      await rig.service.checkManagedHealth();
+      expect(rig.service.recoveryStatus().state).toBe("healthy");
+    } finally { await rig.service.stop(); }
+  });
+
   test("one delayed probe is quiet and a later success resets suspicion", async () => {
     const rig = monitoredService();
     try {

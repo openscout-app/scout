@@ -5023,15 +5023,62 @@ describe("explicit completion client fences", () => {
   });
 });
 
-describe("queued flight cancellation", () => {
+describe("flight cancellation", () => {
+  test("cancels running and remote flights via POST /v1/flights/:id/cancel without hitting A2A -32004", async () => {
+    const paths: string[] = [];
+    globalThis.fetch = (async (input, init) => {
+      const url = new URL(input instanceof Request ? input.url : String(input));
+      paths.push(`${init?.method ?? "GET"} ${url.pathname}`);
+      if (url.pathname === "/v1/flights/remote-flight/cancel") {
+        return Response.json({
+          ok: true,
+          flightId: "remote-flight",
+          state: "cancelled",
+          interrupted: true,
+          remoteForwarded: true,
+        });
+      }
+      if (url.pathname === "/v1/flights/unreachable-flight/cancel") {
+        return Response.json(
+          { ok: false, flightId: "unreachable-flight", code: "remote_unreachable", detail: "Peer host unreachable" },
+          { status: 502 },
+        );
+      }
+      return Response.json({ error: "unexpected" }, { status: 500 });
+    }) as typeof fetch;
+
+    expect(await cancelScoutFlight("http://broker.test", "remote-flight")).toEqual({
+      ok: true,
+      flightId: "remote-flight",
+      state: "cancelled",
+      interrupted: true,
+      remoteForwarded: true,
+    });
+    expect(await cancelScoutFlight("http://broker.test", "unreachable-flight")).toEqual({
+      ok: false,
+      flightId: "unreachable-flight",
+      code: "remote_unreachable",
+      detail: "Peer host unreachable",
+    });
+    expect(paths).toEqual([
+      "POST /v1/flights/remote-flight/cancel",
+      "POST /v1/flights/unreachable-flight/cancel",
+    ]);
+  });
+
   test.each([
     [{ result: { status: { state: "TASK_STATE_CANCELED" } } }, { ok: true, state: "cancelled" }],
     [{ result: { status: { state: "TASK_STATE_COMPLETED" } } }, { ok: true, state: "completed" }],
     [{ error: { code: -32004 } }, { ok: false, code: "already_started" }],
     [{ error: { code: -32001 } }, { ok: false, code: "not_found" }],
     [{ result: {} }, { ok: false, code: "unconfirmed" }],
-  ])("maps broker lifecycle evidence without local writes: %j", async (response, expected) => {
-    globalThis.fetch = (async (_input, init) => {
+  ])("falls back to A2A CancelTask on older brokers without /v1/flights/:id/cancel: %j", async (response, expected) => {
+    globalThis.fetch = (async (input, init) => {
+      const url = new URL(input instanceof Request ? input.url : String(input));
+      if (url.pathname === "/v1/flights/queued-flight/cancel") {
+        return Response.json({ error: "not_found" }, { status: 404 });
+      }
+      expect(url.pathname).toBe("/a2a");
       expect(JSON.parse(String(init?.body))).toMatchObject({ method: "CancelTask", params: { id: "queued-flight" } });
       return Response.json(response);
     }) as typeof fetch;

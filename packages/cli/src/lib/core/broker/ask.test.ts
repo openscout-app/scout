@@ -225,4 +225,33 @@ describe("buildScoutAskReceipt", () => {
     expect(receipt.ok).toBe(true);
     expect(receipt.error).toBeUndefined();
   });
+
+  test("buildScoutAskRoute preserves host and raw logical projectPath on runtime_profile routes", () => {
+    expect(buildScoutAskRoute({
+      to: "",
+      runtimeProfile: "opus",
+      projectPath: "example-org/demo-repo",
+      host: "peer-box",
+      currentDirectory: "/tmp/local-checkout",
+      reasoningEffort: "high",
+    })).toEqual({
+      kind: "runtime_profile",
+      profile: "opus",
+      projectPath: "example-org/demo-repo",
+      reasoningEffort: "high",
+      host: "peer-box",
+    });
+
+    expect(buildScoutAskRoute({
+      to: "",
+      runtimeProfile: "opus",
+      host: "peer-box",
+      currentDirectory: "/tmp/local-checkout",
+    })).toEqual({
+      kind: "runtime_profile",
+      profile: "opus",
+      projectPath: "/tmp/local-checkout",
+      host: "peer-box",
+    });
+  });
 });

@@ -261,6 +261,13 @@ import {
   type ProviderUsageReport,
 } from "../cli/commands/providers.ts";
 import {
+  readProviderUsageAllHosts,
+  readProviderUsageOnMachine,
+  renderFleetProviderUsageText,
+  type FleetProviderUsageReport,
+  type MachineProviderUsageResult,
+} from "../lib/core/mesh/provider-quotas.ts";
+import {
   executeProvidersAction,
   readProvidersAdvice,
   readProvidersSnapshot,
@@ -642,6 +649,7 @@ type ScoutMcpDependencies = {
     cwd?: string;
     query?: string;
     transcripts?: boolean;
+    nodeId?: string;
     baseUrl?: string;
   }) => Promise<ScoutTailRecentResult>;
   searchAgents: (input: {
@@ -878,6 +886,8 @@ type ScoutMcpDependencies = {
     ownership?: "exact" | "causal";
   }>;
   readProviderUsage?: (options: { refresh?: boolean }) => Promise<ProviderUsageReport>;
+  readProviderUsageOnMachine?: (machine: string, options: { refresh?: boolean }) => Promise<MachineProviderUsageResult>;
+  readProviderUsageAllHosts?: (options: { refresh?: boolean }) => Promise<FleetProviderUsageReport>;
   providerQuotaWatchStorePath?: string;
   providerExecutionIdentity?: ProviderExecutionIdentity;
   providerNow?: () => number;
@@ -2090,8 +2100,10 @@ function renderMcpAskPrimitiveSummary(receipt: ScoutAskReceipt): string {
   if (receipt.wait) {
     const stateDetail = receipt.wait.flightState ? ` (${receipt.wait.flightState})` : "";
     switch (receipt.wait.status) {
-      case "completed":
-        return `Ask completed${target}${flight}${handoff}${work}.${workPage}`;
+      case "completed": {
+        const header = `Ask completed${target}${flight}${handoff}${work}.${workPage}`;
+        return receipt.reply?.trim() ? `${receipt.reply.trim()}\n\n${header}` : header;
+      }
       case "acknowledged":
         return `Ask acknowledged${stateDetail}${target}${flight}${handoff}${work}.${workPage} Task remains open;${followHint || " follow by task handle."}`;
       case "timed_out":
@@ -4371,6 +4383,7 @@ export function createScoutMcpServer(options: {
       workUrl: follow.links.work ?? null,
       prompt: invocationContext.prompt,
       hostIsLocal,
+      targetNodeId: targetNodeId ?? null,
       hostName: hostIsLocal ? (localNode.name ?? localNode.hostName ?? agentHost) : agentHost,
     };
   };
@@ -4417,7 +4430,7 @@ export function createScoutMcpServer(options: {
       return toAppFlightSummary(brokerUrl, flight);
     },
     cancelFlight: (flightId) => cancelScoutFlight(deps.resolveBrokerUrl(), flightId),
-    readFlightTail: async ({ sessionId, flightId, limit }) => {
+    readFlightTail: async ({ sessionId, flightId, nodeId, limit }) => {
       const brokerUrl = deps.resolveBrokerUrl();
       try {
         const result = await deps.readTailEvents({
@@ -4425,6 +4438,7 @@ export function createScoutMcpServer(options: {
           limit,
           sessionId: sessionId || undefined,
           query: sessionId ? undefined : flightId,
+          ...(nodeId ? { nodeId } : {}),
           transcripts: true,
         });
         return result.events.map((ev) => ({
@@ -4708,6 +4722,9 @@ export function createScoutMcpServer(options: {
             limit: limit ?? 24,
             sessionId: tailFlightSummary?.sessionId || undefined,
             query: tailFlightSummary?.sessionId ? undefined : tailFlightId,
+            ...(tailFlightSummary?.hostIsLocal === false && tailFlightSummary.targetNodeId
+              ? { nodeId: tailFlightSummary.targetNodeId }
+              : {}),
             transcripts: true,
           }).then((res) => res.events.map((ev) => ({
             ts: typeof ev.ts === "number" ? ev.ts : undefined,
@@ -6563,7 +6580,6 @@ export function createScoutMcpServer(options: {
       const promotedProfile =
         !profile
         && !targetSession
-        && !onHost?.trim()
         && !completion
         && !relation
           ? resolveRuntimeProfileFromTo(rawTargetTo)
@@ -6618,7 +6634,7 @@ export function createScoutMcpServer(options: {
         ? projectPath.trim()
         : projectPath?.trim()
         ? resolve(resolvedCurrentDirectory, projectPath.trim())
-        : !operator && !ref && !predecessor && !channel && !targetTo && !effectiveProfile && (effectiveRuntime || resolvedHarness || resolvedModel || resolvedReasoningEffort || shouldResolveRole)
+        : !operator && !ref && !predecessor && !channel && !targetTo && (effectiveProfile && effectiveOnHost || (!effectiveProfile && (effectiveRuntime || resolvedHarness || resolvedModel || resolvedReasoningEffort || shouldResolveRole)))
           ? resolvedCurrentDirectory
         : undefined;
       const hasContextSplice = (attachDiff !== undefined && attachDiff !== false)
@@ -8612,6 +8628,17 @@ export function createScoutMcpServer(options: {
   });
 
   const providersInputSchema = z.object({
+    on: z
+      .string()
+      .trim()
+      .min(1)
+      .max(256)
+      .optional()
+      .describe("Read provider quotas and harness readiness from another mesh host (machine label or node id)."),
+    allHosts: z
+      .boolean()
+      .optional()
+      .describe("Fan out across every visible mesh host in parallel and return fleet-wide provider quotas and harness readiness."),
     role: z
       .enum(ORCHESTRATION_ROLE_IDS)
       .optional()
@@ -8673,7 +8700,7 @@ export function createScoutMcpServer(options: {
     {
       title: "Scout Provider Quotas & Guardrails",
       description:
-        "Inspect your own provider quota posture and peer headroom, ask for role-based routing advice (`stay | delegate | insufficient_evidence`), or register/cancel a one-shot self-scoped quota guardrail watch.",
+        "Inspect provider quota posture and peer headroom (locally, on a named mesh host via `on`, or across all mesh hosts via `allHosts: true`), ask for role-based routing advice (`stay | delegate | insufficient_evidence`), or register/cancel a one-shot self-scoped quota guardrail watch.",
       inputSchema: providersInputSchema,
       annotations: {
         readOnlyHint: false,
@@ -8683,7 +8710,66 @@ export function createScoutMcpServer(options: {
       },
     },
     async (args) => {
-      const result = await runProvidersMcpAction(args);
+      const { on: onHost, allHosts, ...localArgs } = args;
+      if (onHost && allHosts) {
+        throw new Error("providers accepts either `on` or `allHosts`, not both.");
+      }
+      if ((onHost || allHosts) && (localArgs.watch || localArgs.unwatch)) {
+        throw new Error("providers quota watches are local-only; omit `on` and `allHosts` when registering or cancelling watches.");
+      }
+      const readLocalUsage = deps.readProviderUsage ?? ((readOpts: { refresh?: boolean }) =>
+        readProviderUsage(
+          {
+            cwd: options.defaultCurrentDirectory,
+            env,
+          } as Parameters<typeof readProviderUsage>[0],
+          { refresh: readOpts.refresh ?? false },
+        )
+      );
+      if (allHosts) {
+        const fleet = deps.readProviderUsageAllHosts
+          ? await deps.readProviderUsageAllHosts({ refresh: Boolean(localArgs.refresh) })
+          : await readProviderUsageAllHosts({
+              brokerUrl: deps.resolveBrokerUrl(),
+              now: deps.providerNow?.(),
+              readLocalUsage: () => readLocalUsage({ refresh: Boolean(localArgs.refresh) }),
+            });
+        return {
+          content: createPlainTextContent(renderFleetProviderUsageText(fleet)),
+          structuredContent: fleet as unknown as Record<string, unknown>,
+        };
+      }
+      if (onHost) {
+        const remote = deps.readProviderUsageOnMachine
+          ? await deps.readProviderUsageOnMachine(onHost, { refresh: Boolean(localArgs.refresh) })
+          : await readProviderUsageOnMachine(onHost, {
+              brokerUrl: deps.resolveBrokerUrl(),
+              now: deps.providerNow?.(),
+              readLocalUsage: () => readLocalUsage({ refresh: Boolean(localArgs.refresh) }),
+            });
+        const actionResult = await executeProvidersAction(localArgs, {
+          env,
+          readUsage: async () => remote.usage,
+          watchStorePath: deps.providerQuotaWatchStorePath,
+          identity: deps.providerExecutionIdentity,
+          now: deps.providerNow?.(),
+        });
+        const structured = {
+          ...actionResult,
+          host: remote.host,
+          nodeId: remote.nodeId,
+          local: remote.local,
+          harnesses: remote.harnesses,
+        };
+        const harnessNote = remote.harnesses.length > 0
+          ? `\nHarnesses: ${remote.harnesses.map((h) => `${h.harness} (${h.online}/${h.total} online${h.working ? `, ${h.working} working` : ""})`).join(", ")}`
+          : "";
+        return {
+          content: createPlainTextContent(`Host: ${remote.host} (${remote.nodeId})${harnessNote}\n\n${renderProvidersActionText(actionResult)}`),
+          structuredContent: structured as unknown as Record<string, unknown>,
+        };
+      }
+      const result = await runProvidersMcpAction(localArgs);
       return {
         content: createPlainTextContent(renderProvidersActionText(result)),
         structuredContent: result as unknown as Record<string, unknown>,

@@ -1331,7 +1331,6 @@ export function parseAskCommandOptions(
     && targetLabel
     && !isRemoteA2AUrl(targetLabel)
     && targets.length === 1
-    && !onHost
     && !completion
     && !relation
     && !aliasProject
@@ -1345,14 +1344,14 @@ export function parseAskCommandOptions(
     }
   }
   if (onHost) {
-    if (!rawProjectPath?.trim()) {
+    if (!rawProjectPath?.trim() && !runtimeProfile) {
       throw new ScoutCliError(`--on ${onHost} needs --project <path on ${onHost}>: the folder the new session starts in, as it exists on ${onHost}`);
     }
-    if (targetLabel || existingTargetHandle || runtimeProfile) {
-      throw new ScoutCliError(`--on ${onHost} starts a fresh session from --project; drop --to/--ref/--profile`);
+    if (targetLabel || existingTargetHandle) {
+      throw new ScoutCliError(`--on ${onHost} starts a fresh session from --project; drop --to/--ref`);
     }
     // The path belongs to the other machine; resolving it here would bake in this machine's home and cwd.
-    projectPath = rawProjectPath?.trim();
+    projectPath = rawProjectPath?.trim() || parsed.currentDirectory;
     session ??= "new";
   }
   if (!task.operator && !task.ref && !task.continue && !channel && !runtimeProfile && shouldInferCurrentProjectAskTarget({ targetLabel, projectPath, harness, model, reasoningEffort, role, session })) {

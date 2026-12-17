@@ -235,6 +235,55 @@ describe("Connections projection (pure)", () => {
       pendingEnrollmentCount: 1,
     });
   });
+
+  test("filters dormant untrusted legacy nodes and duplicate broker URLs from machines", () => {
+    const now = 1_750_000_000_000;
+    const localNode: NodeDefinition = {
+      id: "laptop-local-openscout",
+      meshId: "openscout",
+      name: "laptop.local",
+      hostName: "laptop.local",
+      brokerUrl: "https://192.0.2.10:43110",
+      advertiseScope: "mesh",
+      registeredAt: now - 10_000,
+      lastSeenAt: now - 500,
+    };
+    const liveDesktop: NodeDefinition = {
+      id: "desktop-openscout",
+      meshId: "openscout",
+      name: "desktop",
+      hostName: "desktop.local",
+      brokerUrl: "https://192.0.2.20:43110",
+      advertiseScope: "mesh",
+      registeredAt: now - 10_000,
+      lastSeenAt: now - 1_000,
+    };
+    const dormantDesktop: NodeDefinition = {
+      id: "desktop-local-openscout",
+      meshId: "openscout",
+      name: "desktop",
+      hostName: "desktop.local",
+      brokerUrl: "http://192.0.2.50:43110",
+      advertiseScope: "mesh",
+      registeredAt: now - 80 * 24 * 60 * 60 * 1000,
+      lastSeenAt: now - 75 * 24 * 60 * 60 * 1000,
+    };
+    const snapshot = projectConnectionsSnapshot({
+      now,
+      localNode,
+      nodes: [localNode, liveDesktop, dormantDesktop],
+      trustedPeers: [
+        {
+          keyId: "d".repeat(64),
+          label: "desktop",
+          nodeId: liveDesktop.id,
+          tier: "control",
+          lastSeenAt: now - 1_000,
+        },
+      ],
+    });
+    expect(snapshot.machines.map((m) => m.id)).toEqual([localNode.id, liveDesktop.id]);
+  });
 });
 
 describe("GET /v1/connections and guest-revoke proposal lifecycle on live broker-daemon", () => {
