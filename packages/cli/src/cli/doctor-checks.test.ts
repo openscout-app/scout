@@ -160,7 +160,10 @@ test("bridge doctor follows publisher env auth, anonymous mode and disable selec
   const configPath = join(support, "mcp-bridge.json");
   const original = JSON.stringify({ relayUrl: "https://issuer.example.test", token: "STORED-SECRET",
     tokenKeychainService: "NeverResolveThisService", tokenFile: join(support, "mcp-bridge.token") });
-  const inspect = (env: NodeJS.ProcessEnv) => collectDoctorCheck("mesh-bridge", createScoutCommandContext({ env, cwd: support }));
+  // Exercise publisher selection independently of whether this host has the bridge extension.
+  const inspect = (env: NodeJS.ProcessEnv) => collectDoctorCheck("mesh-bridge", createScoutCommandContext({
+    cwd: support, env: { ...env, OPENSCOUT_BASE_MESH_BRIDGE_ENABLED: "0" },
+  }));
   try {
     writeFileSync(configPath, original);
     for (const auth of [

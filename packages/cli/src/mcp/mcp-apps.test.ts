@@ -753,4 +753,54 @@ describe("Scout MCP Apps (previews, task lifecycle, persistent panel)", () => {
       rmSync(pkgRoot, { recursive: true, force: true });
     }
   });
+
+  test("scout_flight_tail forwards remote targetNodeId to readTailEvents when hostIsLocal is false", async () => {
+    const tailCalls: Array<{ sessionId?: string; query?: string; nodeId?: string }> = [];
+    const server = createScoutMcpServer({
+      defaultCurrentDirectory: "/tmp",
+      dependencies: {
+        resolveBrokerUrl: () => "http://127.0.0.1:9",
+        getFlight: async (_brokerUrl, flightId) => ({
+          id: flightId,
+          invocationId: "inv-remote-tail",
+          targetAgentId: "worker.remote-box",
+          state: "running",
+          startedAt: 1_700_000_000_000,
+          metadata: {
+            targetNodeId: "remote-box-openscout",
+            sessionId: "sess-remote-42",
+            harness: "codex",
+          },
+        } as any),
+        readTailEvents: async (input) => {
+          tailCalls.push({ sessionId: input.sessionId, query: input.query, nodeId: input.nodeId });
+          return {
+            generatedAt: 1_700_000_005_000,
+            limit: 15,
+            cursor: null,
+            events: [
+              { ts: 1_700_000_004_000, kind: "tool", source: "codex", summary: "running tests on remote host" } as any,
+            ],
+          };
+        },
+      },
+    });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: "remote-tail-host", version: "1.0.0" });
+    await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+    try {
+      const res = await client.callTool({
+        name: "scout_flight_tail",
+        arguments: { flightId: "flt-remote-tail", limit: 15 },
+      });
+      const sc = (res as any).structuredContent;
+      expect(sc.hostIsLocal).toBe(false);
+      expect(tailCalls).toEqual([
+        { sessionId: "sess-remote-42", query: undefined, nodeId: "remote-box-openscout" },
+      ]);
+      expect(sc.events.some((ev: { summary?: string }) => ev.summary?.includes("running tests on remote host"))).toBe(true);
+    } finally {
+      await Promise.all([client.close(), server.close()]);
+    }
+  });
 });

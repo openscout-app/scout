@@ -522,7 +522,7 @@ describe("runAskWithOptions inline wait parity", () => {
 
       expect(receivedOptions?.timeoutSeconds).toBe(DEFAULT_INLINE_ASK_TIMEOUT_SECONDS);
       expect(receivedOptions?.invocationId).toBe("inv-inline");
-      expect(receivedOptions?.waitUntil).toBe("acknowledged");
+      expect(receivedOptions?.waitUntil).toBe("completed");
       expect(process.exitCode).toBe(0);
       expect(getValue()).toMatchObject({
         timedOut: false,

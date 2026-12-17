@@ -25,6 +25,8 @@ export * from "./mesh-discovery.js";
 export * from "./mesh-forwarding.js";
 export * from "./mesh-peer-client.js";
 export * from "./mesh-approvals.js";
+export * from "./mesh-project-resolution.js";
+export * from "./broker-provider-quota-read.js";
 export * from "./mesh-rendezvous.js";
 export * from "./node-identity.js";
 export * from "./post-quantum-policy.js";

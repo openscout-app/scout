@@ -190,6 +190,8 @@ export type BrokerDeliveryAcceptanceServiceOptions = SessionInputDeliveryOptions
     projectPath: string;
     /** Mesh machine named by `--on`; the session starts there or nowhere. */
     host?: string;
+    /** Runtime profile id (`opus`, `fable`, `kimi`, `grok`, ...) when routed by profile. */
+    profile?: string;
     execution?: InvocationRequest["execution"];
     projectAgent?: ScoutDeliverRequest["projectAgent"];
     /** `new_worktree` gives the new session a fresh git worktree as its cwd. */
@@ -1190,18 +1192,16 @@ export class BrokerDeliveryAcceptanceService {
     );
     const isFreshSandboxProjectAsk =
       isSandboxAsk
+      && !projectHost
       && Boolean(projectPath)
       && validRuntimeProfileRoute
       && payload.intent === "consult"
       && !payload.targetAgentId?.trim()
       && !requestedTargetSessionId;
-    if (isFreshSandboxProjectAsk && projectHost) {
-      throw new Error("--on <host> cannot be combined with fresh local sandbox project asks yet.");
-    }
     const shouldCreateCardlessProjectSession =
       Boolean(projectPath)
       && validRuntimeProfileRoute
-      && !isSandboxAsk
+      && (!isSandboxAsk || Boolean(projectHost))
       && payload.intent === "consult"
       && !payload.targetAgentId?.trim()
       && !requestedTargetSessionId
@@ -1285,6 +1285,7 @@ export class BrokerDeliveryAcceptanceService {
             // Explicitly name this node to prevent the project resolver from
             // falling back to a mesh peer if the local directory disappears.
             ...(reviewGuard || deferFreshCardlessCompletion || (skillSelector && !projectHost) ? { host: this.options.nodeId } : projectHost ? { host: projectHost } : {}),
+            ...(payload.target?.kind === "runtime_profile" ? { profile: payload.target.profile } : {}),
             execution,
             projectAgent: payload.projectAgent,
             ...(askWorkspaceFromPayload(payload) === "new_worktree" ? { workspace: "new_worktree" as const } : {}),

@@ -95,4 +95,63 @@ describe("mesh overview", () => {
     expect(row.activity.working).toBe(3);
     expect(renderScoutMeshOverviewLines(overview)[0]).toBe("archie: 3 working · 2 live sessions");
   });
+
+  test("resolves derived host labels like laptop-local and avoids dormant duplicate collisions", async () => {
+    const now = Date.now();
+    const laptop = {
+      id: "laptop-local-openscout",
+      meshId: "openscout",
+      name: "laptop.local",
+      hostName: "laptop.local",
+      brokerUrl: "http://laptop.test:43110",
+      lastSeenAt: now - 1_000,
+    } as NodeDefinition;
+    const liveDesktop = {
+      id: "desktop-openscout",
+      meshId: "openscout",
+      name: "desktop",
+      hostName: "desktop.local",
+      brokerUrl: "http://desktop.test:43110",
+      lastSeenAt: now - 1_000,
+    } as NodeDefinition;
+    const dormantDesktop = {
+      id: "desktop-local-openscout",
+      meshId: "openscout",
+      name: "desktop",
+      hostName: "desktop.local",
+      brokerUrl: "http://desktop-old.test:43110",
+      lastSeenAt: now - 75 * 24 * 60 * 60 * 1000,
+    } as NodeDefinition;
+
+    const customDeps: ScoutRecentDeps = {
+      timeoutMs: 50,
+      readLocal: async (path) => {
+        if (path === "/v1/node") return mini;
+        if (path === "/v1/mesh/nodes") {
+          return {
+            [laptop.id]: laptop,
+            [liveDesktop.id]: liveDesktop,
+            [dormantDesktop.id]: dormantDesktop,
+          };
+        }
+        if (path === "/v1/mesh/node-state") return report(mini);
+        throw new Error(path);
+      },
+      peerFetch: async (url) => {
+        if (url === "http://laptop.test:43110") return Response.json(report(laptop));
+        if (url === "http://desktop.test:43110") return Response.json(report(liveDesktop));
+        throw new Error(`unexpected peer probe: ${url}`);
+      },
+    };
+
+    const laptopOverview = await loadScoutMeshOverview({ machine: "laptop-local", askCheck: false }, customDeps);
+    expect(laptopOverview.machines.map((m) => [m.host, m.nodeId, m.reach])).toEqual([
+      ["laptop-local", laptop.id, "answering"],
+    ]);
+
+    const desktopOverview = await loadScoutMeshOverview({ machine: "desktop", askCheck: false }, customDeps);
+    expect(desktopOverview.machines.map((m) => [m.host, m.nodeId, m.reach])).toEqual([
+      ["desktop", liveDesktop.id, "answering"],
+    ]);
+  });
 });

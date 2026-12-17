@@ -1,9 +1,10 @@
 import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 
 import {
   extractPendingApprovalRequests,
   type NormalizedApprovalRequest,
+  type NormalizedApprovalRisk,
 } from "@openscout/agent-sessions/protocol/approval-normalization";
 import { redactSecretsDeep } from "@openscout/agent-sessions/secret-redaction";
 import type { SessionState } from "@openscout/agent-sessions";
@@ -11,6 +12,7 @@ import type { SessionState } from "@openscout/agent-sessions";
 import { json, readRequestBody } from "./broker-http-helpers.js";
 import { writeSseFrame } from "./broker-control-stream-service.js";
 import type { MeshPeerFetch } from "./mesh-peer-client.js";
+import type { PendingBrokerPermission } from "./broker-permission-service.js";
 import type { RuntimeHttpRequestLike, RuntimeHttpResponseLike } from "./portable-types.js";
 
 /**
@@ -28,6 +30,7 @@ import type { RuntimeHttpRequestLike, RuntimeHttpResponseLike } from "./portable
  */
 
 export const MESH_APPROVALS_MAX_ITEMS = 50;
+export const MESH_NATIVE_PERMISSION_BLOCK_PREFIX = "broker-permission:";
 const TEXT_LIMIT = 2_000;
 const POLL_MS = 1_000;
 const HEARTBEAT_MS = 15_000;
@@ -70,7 +73,9 @@ export function writeMeshApprovalsConfig(path: string, config: MeshApprovalsConf
 
 export type MeshSharedApproval = Pick<NormalizedApprovalRequest,
   "sessionId" | "sessionName" | "adapterType" | "turnId" | "turnStartedAt" | "blockId" | "version"
-  | "risk" | "title" | "description" | "detail" | "actionKind">;
+  | "risk" | "title" | "description" | "detail" | "actionKind"> & {
+  source?: "pairing" | "broker_permission";
+};
 
 export type MeshApprovalsSnapshot = {
   nodeId: string;
@@ -93,9 +98,61 @@ function clip(text: string | null): string | null {
   return text.length > TEXT_LIMIT ? `${text.slice(0, TEXT_LIMIT)}…` : text;
 }
 
-export function shareableApprovals(snapshots: SessionState[]): { approvals: MeshSharedApproval[]; truncated: boolean } {
-  const all = snapshots.flatMap((snapshot) => extractPendingApprovalRequests(snapshot));
-  const approvals = all.slice(0, MESH_APPROVALS_MAX_ITEMS).map((approval): MeshSharedApproval => redactSecretsDeep({
+function stablePermissionVersionNumber(version: string): number {
+  const numeric = Number(version);
+  if (Number.isInteger(numeric) && numeric >= 0 && numeric <= Number.MAX_SAFE_INTEGER) {
+    return numeric;
+  }
+  // Deterministic 31-bit positive FNV-1a hash so changing the string version
+  // reliably invalidates stale remote decisions with 409 stale_version.
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < version.length; i += 1) {
+    hash ^= version.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return (hash >>> 1) || 1;
+}
+
+function normalizePermissionRisk(risk: string | undefined): NormalizedApprovalRisk {
+  const normalized = risk?.trim().toLowerCase();
+  if (normalized === "destructive" || normalized === "secrets" || normalized === "network" || normalized === "high") {
+    return "high";
+  }
+  if (normalized === "read" || normalized === "low") {
+    return "low";
+  }
+  return "medium";
+}
+
+export function shareableNativePermissions(
+  permissions: readonly PendingBrokerPermission[],
+): MeshSharedApproval[] {
+  return permissions.map((item): MeshSharedApproval => {
+    const projectLabel = item.projectRoot ? basename(item.projectRoot) || item.projectRoot : item.sessionId;
+    const sessionName = item.harness ? `${projectLabel} (${item.harness})` : projectLabel;
+    return redactSecretsDeep({
+      sessionId: item.sessionId,
+      sessionName,
+      adapterType: item.harness || "broker-permission",
+      turnId: item.version,
+      ...(Number.isFinite(item.createdAt) && item.createdAt >= 0 ? { turnStartedAt: item.createdAt } : {}),
+      blockId: `${MESH_NATIVE_PERMISSION_BLOCK_PREFIX}${item.id}`,
+      version: stablePermissionVersionNumber(item.version),
+      risk: normalizePermissionRisk(item.risk),
+      title: clip(item.title) ?? "Permission request",
+      description: clip(item.text) ?? "",
+      detail: clip(item.detail),
+      actionKind: item.actionKind,
+      source: "broker_permission" as const,
+    });
+  });
+}
+
+export function shareableApprovals(
+  snapshots: SessionState[],
+  nativePermissions: readonly PendingBrokerPermission[] = [],
+): { approvals: MeshSharedApproval[]; truncated: boolean } {
+  const fromPairing = snapshots.flatMap((snapshot) => extractPendingApprovalRequests(snapshot)).map((approval): MeshSharedApproval => redactSecretsDeep({
     sessionId: approval.sessionId,
     sessionName: approval.sessionName,
     adapterType: approval.adapterType,
@@ -109,6 +166,9 @@ export function shareableApprovals(snapshots: SessionState[]): { approvals: Mesh
     detail: clip(approval.detail),
     actionKind: approval.actionKind,
   }));
+  const fromNative = shareableNativePermissions(nativePermissions);
+  const all = [...fromPairing, ...fromNative];
+  const approvals = all.slice(0, MESH_APPROVALS_MAX_ITEMS);
   return { approvals, truncated: all.length > approvals.length };
 }
 
@@ -134,10 +194,22 @@ export function parseMeshApprovalDecision(body: unknown): MeshApprovalDecision |
 
 /* ── Sharing side (B) ── */
 
+export type MeshNativePermissionDecisionInput = {
+  requestId: string;
+  version: string;
+  decision: "once" | "deny";
+  actor: string;
+  reason?: string;
+};
+
 export type MeshApprovalShareDeps = {
   nodeId: string;
   listSnapshots: () => Promise<SessionState[]>;
   decide: (input: MeshApprovalDecision) => Promise<void>;
+  /** Pending native broker permission requests (Claude/Codex/Antigravity hooks & managed sessions). */
+  listNativePermissions?: () => Promise<PendingBrokerPermission[]> | PendingBrokerPermission[];
+  /** Apply an approve/deny answer to a native broker permission request. */
+  decideNativePermission?: (input: MeshNativePermissionDecisionInput) => Promise<void>;
   /** Re-read on every request so `scout mesh approvals share` applies without a restart. */
   readConfig: () => MeshApprovalsConfig;
   auditPath?: string;
@@ -171,8 +243,16 @@ export function createMeshApprovalShare(deps: MeshApprovalShareDeps): MeshApprov
   let polling = false;
   let queue: Promise<unknown> = Promise.resolve();
 
+  async function collectApprovals(): Promise<{ approvals: MeshSharedApproval[]; truncated: boolean }> {
+    const [snapshots, nativePermissions] = await Promise.all([
+      deps.listSnapshots().catch(() => [] as SessionState[]),
+      Promise.resolve(deps.listNativePermissions ? deps.listNativePermissions() : []).catch(() => [] as PendingBrokerPermission[]),
+    ]);
+    return shareableApprovals(snapshots, nativePermissions);
+  }
+
   async function read(): Promise<MeshApprovalsSnapshot> {
-    const { approvals, truncated } = shareableApprovals(await deps.listSnapshots());
+    const { approvals, truncated } = await collectApprovals();
     return { nodeId: deps.nodeId, generatedAt: now(), approvals, truncated };
   }
 
@@ -214,13 +294,27 @@ export function createMeshApprovalShare(deps: MeshApprovalShareDeps): MeshApprov
         ? { status: 200, body: { ok: true, repeated: true } }
         : { status: 409, body: { error: "already_decided" } };
     }
-    const { approvals } = shareableApprovals(await deps.listSnapshots());
+    const { approvals } = await collectApprovals();
     const pending = approvals.find((approval) => approvalKey(approval) === key);
     if (!pending) return { status: 409, body: { error: "not_pending" } };
     if (pending.version !== input.version) return { status: 409, body: { error: "stale_version", currentVersion: pending.version } };
     if (!stillAllowed()) return { status: 403, body: { error: "approvals_not_shared" } };
     try {
-      await deps.decide(input);
+      if (input.blockId.startsWith(MESH_NATIVE_PERMISSION_BLOCK_PREFIX)) {
+        if (!deps.decideNativePermission) {
+          throw new Error("native permission decider unavailable");
+        }
+        const requestId = input.blockId.slice(MESH_NATIVE_PERMISSION_BLOCK_PREFIX.length);
+        await deps.decideNativePermission({
+          requestId,
+          version: input.turnId,
+          decision: input.decision === "approve" ? "once" : "deny",
+          actor,
+          ...(input.reason ? { reason: input.reason } : {}),
+        });
+      } else {
+        await deps.decide(input);
+      }
     } catch {
       audit({ actor, ...input, outcome: "failed" });
       return { status: 502, body: { error: "decide_failed" } };

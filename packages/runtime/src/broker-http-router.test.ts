@@ -4220,3 +4220,149 @@ describe("execute route", () => {
     }
   });
 });
+
+describe("mesh orchestration parity routes", () => {
+  test("POST /v1/mesh/sessions/start forwards projectHint, profile, workspace, sandbox, executionMode, and workload", async () => {
+    const received: unknown[] = [];
+    const harness = createHarness({
+      startMeshProjectSession: async (input) => {
+        received.push(input);
+        return {
+          ok: true as const,
+          endpoint: {
+            id: "ep-1",
+            agentId: "cardless-1",
+            nodeId: "node-1",
+            harness: "claude",
+            transport: "claude_stream_json",
+            state: "idle",
+            cwd: "/srv/code/demo-wt",
+            projectRoot: "/srv/code/demo",
+          } as unknown as import("@openscout/protocol").AgentEndpoint,
+        };
+      },
+    });
+    const result = await requestRouter(harness, "POST", "/v1/mesh/sessions/start", {
+      body: {
+        projectPath: "example-org/demo",
+        projectHint: { gitRemote: "github.com/example-org/demo", name: "demo" },
+        profile: "opus",
+        workspace: "new_worktree",
+        sandbox: { profile: "strict" },
+        executionMode: "workload",
+        workload: "nightly:audit",
+        requesterId: "agent-1",
+      },
+    });
+    expect(result.response.status).toBe(200);
+    expect(received).toEqual([
+      {
+        projectPath: "example-org/demo",
+        projectHint: { gitRemote: "github.com/example-org/demo", name: "demo" },
+        profile: "opus",
+        workspace: "new_worktree",
+        sandbox: { profile: "strict" },
+        executionMode: "workload",
+        workload: "nightly:audit",
+        requesterId: "agent-1",
+      },
+    ]);
+  });
+
+  test("GET /v1/mesh/tail/recent requires sessionId or query, caps limit at 100, and redacts secrets", async () => {
+    const { registerSecretValue } = await import("@openscout/agent-sessions/secret-redaction");
+    const testSecret = "synthetic-tail-mesh-secret-9876543210";
+    registerSecretValue(testSecret, "test");
+    const seenUrls: string[] = [];
+    const harness = createHarness({
+      brokerRepoTailService: {
+        readTailRecentPayloadWithTiming: async (url: URL) => {
+          seenUrls.push(url.toString());
+          return {
+            payload: {
+              generatedAt: 1,
+              limit: Number(url.searchParams.get("limit")),
+              cursor: null,
+              events: [
+                {
+                  id: "ev-1",
+                  ts: 1,
+                  source: "claude",
+                  kind: "output",
+                  summary: `token=${testSecret}`,
+                },
+              ],
+            },
+            timings: [],
+          };
+        },
+      } as unknown as import("./broker-repo-tail-service.js").BrokerRepoTailService,
+    });
+
+    const rejected = await requestRouter(harness, "GET", "/v1/mesh/tail/recent?limit=20");
+    expect(rejected.response.status).toBe(400);
+    expect(rejected.body).toMatchObject({ error: "session_or_query_required" });
+
+    const ok = await requestRouter(harness, "GET", "/v1/mesh/tail/recent?sessionId=sess-1&limit=500");
+    expect(ok.response.status).toBe(200);
+    expect(seenUrls[0]).toContain("limit=100");
+    expect(JSON.stringify(ok.body)).not.toContain(testSecret);
+    expect(JSON.stringify(ok.body)).toContain("[redacted]");
+  });
+
+  test("GET /v1/tail/recent proxies to proxyRemoteTailRecent when nodeId targets a remote node", async () => {
+    const proxied: Array<{ nodeId: string; search: string }> = [];
+    const harness = createHarness({
+      proxyRemoteTailRecent: async (remoteNodeId, url) => {
+        proxied.push({ nodeId: remoteNodeId, search: url.search });
+        return {
+          status: 200,
+          body: { generatedAt: 1, limit: 15, cursor: null, events: [{ id: "remote-1", ts: 1, source: "codex", kind: "output", summary: "ok" }] },
+        };
+      },
+    });
+    const res = await requestRouter(harness, "GET", "/v1/tail/recent?nodeId=remote-node&sessionId=sess-9&limit=15");
+    expect(res.response.status).toBe(200);
+    expect(proxied).toEqual([{ nodeId: "remote-node", search: "?nodeId=remote-node&sessionId=sess-9&limit=15" }]);
+    expect(res.body).toMatchObject({ events: [{ id: "remote-1" }] });
+  });
+
+  test("GET /v1/mesh/provider-quotas returns quotas plus nodeId and local harness readiness summary", async () => {
+    const now = Date.now();
+    const harness = createHarness({
+      runtime: {
+        snapshot: () => ({ endpoints: {}, nodes: {}, agents: {}, actors: {}, conversations: {}, messages: {}, flights: {}, bindings: {}, collaborationRecords: {}, collaborationEvents: {} }),
+        peek: () => ({
+          endpoints: {
+            "ep-local-1": {
+              id: "ep-local-1",
+              agentId: "a1",
+              nodeId: "node-1",
+              harness: "codex",
+              transport: "codex_app_server",
+              state: "working",
+              metadata: { lastSeenAt: now - 1000 },
+            },
+            "ep-remote-1": {
+              id: "ep-remote-1",
+              agentId: "a2",
+              nodeId: "other-node",
+              harness: "claude",
+              transport: "claude_stream_json",
+              state: "idle",
+            },
+          },
+        }),
+      } as unknown as Parameters<typeof createHarness>[0]["runtime"],
+    });
+    const res = await requestRouter(harness, "GET", "/v1/mesh/provider-quotas?limit=50");
+    expect(res.response.status).toBe(200);
+    expect(res.body).toMatchObject({
+      schema: "scout.provider-quotas/v1",
+      nodeId: "node-1",
+      harnesses: [
+        { harness: "codex", total: 1, online: 1, working: 1, lastSeenAt: now - 1000 },
+      ],
+    });
+  });
+});
