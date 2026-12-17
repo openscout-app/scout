@@ -1,4 +1,4 @@
-import { DEFAULT_OPENSCOUT_MESH_RELAY_URL } from "@openscout/protocol";
+import { DEFAULT_OPENSCOUT_MESH_RELAY_URL, OPENSCOUT_HOSTED_MCP_URL } from "@openscout/protocol";
 import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync, chmodSync } from "node:fs";
 import { homedir, hostname } from "node:os";
 import { join } from "node:path";
@@ -42,23 +42,22 @@ its own pinned server instance. Spec: docs/eng/sco-095-remote-mcp-gateway.md.
 
 Usage:
   scout mesh bridge connect [--node <id>] [--label <name>] [--no-open]
-                                                  Sign in and connect this Mac
-  scout mesh bridge disconnect                    Revoke this Mac's connection
+                                                  Sign in and connect this host
+  scout mesh bridge disconnect                    Revoke this host's connection
   scout mesh bridge token <agent> [--label <name>]
                                                   Mint a token for a remote agent
   scout mesh bridge token list                    List agent tokens
   scout mesh bridge token revoke <id>             Revoke an agent token
   scout mesh bridge [--config <path>] [options]   Run in the foreground
-  scout mesh bridge token <agent> [--label <name>]  Mint a token for a remote agent
-  scout mesh bridge token list                    List agent tokens
-  scout mesh bridge token revoke <id>             Revoke an agent token
   scout mesh bridge install [options]             Enable it under the Scout service
   scout mesh bridge uninstall                     Disable it (config kept)
   scout mesh bridge status                        Show service state
 
 \`connect\` opens the browser, you sign in with GitHub and approve, and the
-bridge gets its own credential for your account. MCP clients you approve at
-mcp.oscout.net (Claude, ChatGPT, Grok Bot) then reach Scout on this Mac.
+bridge gets its own credential for your account. Then add
+${OPENSCOUT_HOSTED_MCP_URL} as a connector in an MCP client (Claude, ChatGPT,
+Grok Bot); once you approve the client, it reaches Scout on this host. The
+bridge itself connects out to the relay (--relay).
 
 \`token\` gives an agent outside your machines (a cloud VM, a sandbox, a hosted
 assistant) its own Scout identity on this node. The token goes to the clipboard,
@@ -69,7 +68,8 @@ The installed bridge is a child of scout-base: it restarts, upgrades and stops
 with the rest of the Scout service.
 
 Options (run + install):
-  --relay <url>       MCP relay base URL (default: ${DEFAULT_OPENSCOUT_MESH_RELAY_URL})
+  --relay <url>       Relay the bridge connects to; its transport, not the
+                      connector URL (default: ${DEFAULT_OPENSCOUT_MESH_RELAY_URL})
   --token <bearer>    Relay infra token; prefer --token-keychain
   --token-keychain <service>
                       Read the token from the macOS keychain (default:
@@ -412,6 +412,27 @@ function isProcessAlive(pid: number): boolean {
   }
 }
 
+/** Public relay origins whose clients connect at the hosted MCP endpoint. */
+const HOSTED_RELAY_ORIGINS = new Set([
+  new URL(DEFAULT_OPENSCOUT_MESH_RELAY_URL).origin,
+  new URL(OPENSCOUT_HOSTED_MCP_URL).origin,
+]);
+
+/**
+ * The URL to add as a connector for a bridge on `relayUrl`. The public relay is
+ * only the bridge's transport, so its clients use the hosted MCP endpoint; a
+ * self-hosted relay is its own connector URL.
+ */
+export function meshBridgeConnectorUrl(relayUrl: string): string {
+  try {
+    const url = new URL(relayUrl);
+    if (url.protocol === "https:" && HOSTED_RELAY_ORIGINS.has(url.origin)) return OPENSCOUT_HOSTED_MCP_URL;
+  } catch {
+    // Not a URL; show it as given.
+  }
+  return relayUrl;
+}
+
 async function connectBridge(context: ScoutCommandContext, args: string[]): Promise<void> {
   const existing = loadConfigFile(defaultConfigPath());
   const relayUrl = readFlag(args, "--relay") ?? existing?.relayUrl ?? DEFAULT_OPENSCOUT_MESH_RELAY_URL;
@@ -426,7 +447,7 @@ async function connectBridge(context: ScoutCommandContext, args: string[]): Prom
       node,
       label,
       openUrl: (url) => {
-        context.stdout(openBrowser ? "Opening your browser to approve this Mac. If it doesn't open, visit:" : "Visit this URL to approve this Mac:");
+        context.stdout(openBrowser ? "Opening your browser to approve this host. If it doesn't open, visit:" : "Visit this URL to approve this host:");
         context.stdout(`  ${url}`);
         if (openBrowser) Bun.spawn(["open", url], { stdout: "ignore", stderr: "ignore" });
       },
@@ -465,7 +486,7 @@ async function connectBridge(context: ScoutCommandContext, args: string[]): Prom
 
   context.stdout(`Connected ${label} to ${result.account || "your account"} (node ${result.node}).`);
   context.stdout("The Scout service starts the bridge within a few seconds; check with `scout mesh bridge status`.");
-  context.stdout(`Next: add ${relayUrl} as a connector in Claude, ChatGPT, or any MCP client.`);
+  context.stdout(`Next: add ${meshBridgeConnectorUrl(relayUrl)} as a connector in Claude, ChatGPT, or any MCP client.`);
 }
 
 async function disconnectBridge(context: ScoutCommandContext): Promise<void> {
@@ -485,7 +506,7 @@ async function disconnectBridge(context: ScoutCommandContext): Promise<void> {
     writeFileSync(configPath, `${JSON.stringify({ ...config, enabled: false }, null, 2)}\n`);
     chmodSync(configPath, 0o600);
   }
-  context.stdout(credential ? "Disconnected this Mac: credential revoked and the bridge stopped." : "mesh bridge: this Mac has no self-serve connection");
+  context.stdout(credential ? "Disconnected this host: credential revoked and the bridge stopped." : "mesh bridge: this host has no self-serve connection");
 }
 
 /** The infra bearer that may administer agent tokens: the operator relay token. */
@@ -495,11 +516,11 @@ function tokenAdminBearer(): { relayUrl: string; node: string; bearer: string } 
   const node = config?.node ?? "default";
   const service = config?.tokenKeychainService?.trim();
   if (service === MESH_BRIDGE_CREDENTIAL_KEYCHAIN_SERVICE) {
-    return { error: "This Mac's self-serve bridge credential cannot mint agent tokens. Mint one at the gateway as the account owner." };
+    return { error: "This host's self-serve bridge credential cannot mint agent tokens. Mint one at the gateway as the account owner." };
   }
   const bearer = config ? resolveBridgeTokenFromConfig(config) : readKeychainSecret("OPENSCOUT_MCP_BRIDGE_TOKEN");
   if (!bearer) {
-    return { error: "No relay token on this Mac. Run `scout mesh bridge connect` first." };
+    return { error: "No relay token on this host. Run `scout mesh bridge connect` first." };
   }
   return { relayUrl, node, bearer };
 }

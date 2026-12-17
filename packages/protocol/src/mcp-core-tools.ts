@@ -1,6 +1,7 @@
 /**
- * The `mcp:core` tool tier: what the hosted MCP gateway (mcp.oscout.net)
- * exposes to a remote client through the bridge. The bridge filters on these
+ * The `mcp:core` tool tier: what the hosted MCP endpoint (mcp.openscout.app;
+ * mcp.oscout.net is its legacy origin and the bridge's transport) exposes to
+ * a remote client through the bridge. The bridge filters on these
  * names, the gateway's agent guide counts them, and the public docs list them.
  * Titles and access must match the registered tools; a desktop test enforces it.
  */
