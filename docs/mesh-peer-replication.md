@@ -18,9 +18,16 @@ sent.
 
 ## Change stream
 
-`GET /v1/mesh/changes/stream` is observe tier. A remote caller must send a
-verified peer signature. Guest and scoped callers are refused with 403
-`peer_signature_required`.
+`GET /v1/mesh/changes/stream` is control tier, because it carries message
+bodies. A remote caller must be a verified peer with a control grant. Guest
+and scoped callers, and remote callers with no verified signature, are refused
+with 403 `peer_signature_required`. An observe-tier peer is refused with 403
+`control_tier_required`.
+
+The gate checks the grant once per request. While a stream is open, the
+handler checks the caller's grant again every 15 s and ends the stream when
+the grant is revoked, expires or drops below control. The peer then
+reconnects, and the gate refuses it.
 
 Without `after`, the stream sends a snapshot of the shared records at head H:
 `snapshot-begin`, one `snapshot` frame per record, and `snapshot-end`, whose
@@ -43,8 +50,10 @@ In each case the caller takes a new snapshot.
 
 ## Peer links
 
-The broker keeps one stream open to each peer that has an active, unexpired
-trust grant and a broker URL. Each link:
+The broker keeps one stream open to each peer node that has an active,
+unexpired trust grant and a broker URL. When a node has more than one active
+key, the link uses its newest grant. The peer must grant this node control
+tier. Each link:
 
 - resumes from its cursor after a disconnect or restart;
 - retries after 1 s, doubling to 30 s;
@@ -87,3 +96,6 @@ Both routes are local tier.
 - When a conversation stops being shared, peers keep their mirror rows until
   the next snapshot.
 - Mirror rows stay after a peer's trust is revoked.
+- Deletes carry no record. Member deletes are sent when the conversation is
+  shared. Actor deletes are sent as ids. Spine does not delete conversations
+  or messages.

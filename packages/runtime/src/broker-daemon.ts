@@ -4941,8 +4941,9 @@ const meshApprovalWatch = createMeshApprovalWatch({
 });
 
 // Fleet replication (step 1): one change stream per trusted peer, mirrored
-// read-only into this node's Spine. OPENSCOUT_MESH_PEER_LINKS=0 turns the
-// reading side off; the observe-tier stream is served either way.
+// read-only into this node's Spine. Peers serve the stream at control tier.
+// OPENSCOUT_MESH_PEER_LINKS=0 turns the reading side off; this node's own
+// stream is served either way.
 const spinePeerMirror = new SpinePeerMirror(spineBridge.kernel.writer);
 const meshPeerLinks = process.env.OPENSCOUT_MESH_PEER_LINKS === "0" ? null : createMeshPeerLinks({
   peerFetch: daemonMeshPeerFetch,
@@ -6495,6 +6496,7 @@ const routeRequest = createBrokerHttpRouter({
       reader: spineBridge.kernel.reader,
       subscribeHead: (listener) => spineBridge.kernel.writer.subscribeHead(listener),
       localNodeId: nodeId,
+      peerGrantTier: (keyId) => trustedPeerStore?.trustedPeer(keyId)?.tier,
     },
     links: meshPeerLinks ?? undefined,
     mirror: spinePeerMirror,

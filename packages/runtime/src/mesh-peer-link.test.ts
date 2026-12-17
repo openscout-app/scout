@@ -8,6 +8,7 @@ import { join } from "node:path";
 import {
   createMeshPeerLinks,
   handleBrokerMeshPeerLinkRoute,
+  type MeshPeerChangesDeps,
   type MeshPeerLinks,
   type MeshPeerLinksConfig,
 } from "./mesh-peer-link.js";
@@ -60,7 +61,11 @@ function post(kernel: SpineKernel, id: string, conversationId = "c-fleet"): void
 type Peer = { url: string; kernel: { current: SpineKernel }; stop: () => Promise<void>; start: () => Promise<void> };
 
 /** Serves A's peer change stream over real HTTP, the way the broker mounts it. */
-async function servePeer(kernel: SpineKernel, transport: RuntimeRequestTransportContext = { transport: "local" }): Promise<Peer> {
+async function servePeer(
+  kernel: SpineKernel,
+  transport: RuntimeRequestTransportContext = { transport: "local" },
+  extra: Partial<MeshPeerChangesDeps> = {},
+): Promise<Peer> {
   const ref = { current: kernel };
   let server: Server | null = null;
   let port = 0;
@@ -80,6 +85,7 @@ async function servePeer(kernel: SpineKernel, transport: RuntimeRequestTransport
             subscribeHead: (listener) => ref.current.writer.subscribeHead(listener),
             localNodeId: A,
             heartbeatMs: 200,
+            ...extra,
           },
         },
       ).then((handled) => {
@@ -285,5 +291,42 @@ describe("mesh peer links", () => {
     const response = await fetch(`${remote.url}/v1/mesh/changes/stream`);
     expect(response.status).toBe(403);
     expect(await response.json()).toEqual({ error: "peer_signature_required" });
+
+    const observer = await servePeer(a, { transport: "remote", peer: { keyId: "key-b", tier: "observe" } });
+    const refused = await fetch(`${observer.url}/v1/mesh/changes/stream`);
+    expect(refused.status).toBe(403);
+    expect(await refused.json()).toEqual({ error: "control_tier_required" });
+  });
+
+  test("an open stream ends when the reader's grant is revoked", async () => {
+    const a = makeKernel(A);
+    seed(a);
+    let grant: "observe" | "control" | undefined = "control";
+    const peer = await servePeer(a, { transport: "remote", peer: { keyId: "key-b", tier: "control" } }, {
+      peerGrantTier: (keyId) => (keyId === "key-b" ? grant : undefined),
+      grantCheckMs: 20,
+    });
+    const response = await fetch(`${peer.url}/v1/mesh/changes/stream`);
+    expect(response.status).toBe(200);
+    const reader = response.body!.getReader();
+    const decoder = new TextDecoder();
+    let text = "";
+    while (!text.includes("event: snapshot-end")) {
+      const { value, done } = await reader.read();
+      if (done) throw new Error("stream ended before the snapshot finished");
+      text += decoder.decode(value, { stream: true });
+    }
+
+    grant = undefined;
+    const ended = await Promise.race([
+      (async () => {
+        for (;;) {
+          const { done } = await reader.read();
+          if (done) return true;
+        }
+      })(),
+      new Promise<false>((resolve) => setTimeout(() => resolve(false), 2_000)),
+    ]);
+    expect(ended).toBe(true);
   });
 });

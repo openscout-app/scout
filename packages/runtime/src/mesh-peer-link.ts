@@ -13,7 +13,7 @@ import type { SpineHeadListener } from "./spine/writer.js";
  * Peer links: each runtime keeps one change stream open to each trusted
  * peer and mirrors that peer's shared Spine records (fleet board, step 1).
  *
- * Serving side: `GET /v1/mesh/changes/stream` (observe tier) is this node's
+ * Serving side: `GET /v1/mesh/changes/stream` (control tier) is this node's
  * Spine change stream filtered to shared records (spine/peer-changes.ts).
  *
  * Reading side: one link per trusted peer. The link resumes from the cursor
@@ -36,7 +36,16 @@ export type MeshPeerChangesDeps = {
   localNodeId: string;
   heartbeatMs?: number;
   onShed?: (reason: string) => void;
+  /**
+   * The current tier of a peer key's active grant, or undefined when it has
+   * none (revoked, expired or never granted). The ingress gate checks a grant
+   * once per request; an open stream asks again every `grantCheckMs`.
+   */
+  peerGrantTier?: (keyId: string) => "observe" | "control" | undefined;
+  grantCheckMs?: number;
 };
+
+const DEFAULT_GRANT_CHECK_MS = 15_000;
 
 export type MeshPeerLinkHttpDeps = {
   changes?: MeshPeerChangesDeps;
@@ -58,11 +67,17 @@ export async function handleBrokerMeshPeerLinkRoute(
   deps: MeshPeerLinkHttpDeps,
 ): Promise<boolean> {
   if (method === "GET" && url.pathname === "/v1/mesh/changes/stream") {
-    // Observe tier at the gate. Message bodies ride this stream, so a remote
-    // caller must also be a verified peer, even when the gate only warns.
+    // Control tier at the gate. Message bodies ride this stream, so a remote
+    // caller must also be a verified control-tier peer, even when the gate
+    // only warns.
     const context = request.transportContext;
     if (!context || context.guest || context.scoped || (context.transport === "remote" && !context.peer)) {
       json(response, 403, { error: "peer_signature_required" });
+      return true;
+    }
+    const peerKeyId = context.transport === "remote" ? context.peer!.keyId : null;
+    if (context.transport === "remote" && context.peer!.tier !== "control") {
+      json(response, 403, { error: "control_tier_required" });
       return true;
     }
     const changes = deps.changes;
@@ -72,6 +87,16 @@ export async function handleBrokerMeshPeerLinkRoute(
     }
     const abort = new AbortController();
     response.on("close", () => abort.abort());
+    // A grant revoked or expired while the stream is open ends the stream.
+    // The peer reconnects, and the gate then refuses it.
+    if (peerKeyId && changes.peerGrantTier) {
+      const grantTier = changes.peerGrantTier;
+      const timer = setInterval(() => {
+        if (grantTier(peerKeyId) !== "control") abort.abort();
+      }, changes.grantCheckMs ?? DEFAULT_GRANT_CHECK_MS);
+      timer.unref?.();
+      abort.signal.addEventListener("abort", () => clearInterval(timer), { once: true });
+    }
     let handle: ReturnType<typeof openPeerChangeStream>;
     try {
       const rawAfter = url.searchParams.get("after")?.trim();

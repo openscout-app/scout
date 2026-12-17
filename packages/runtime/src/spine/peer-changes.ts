@@ -78,13 +78,17 @@ export function createPeerChangeFilter(options: PeerChangeFilterOptions): SpineC
         return record ? { ...entry, record } : null;
       }
       case "actor": {
-        // A deleted actor has no record left to check; its id alone is safe to send.
+        // A deleted actor has no record left to check. Every actor this node is
+        // the authority for was shared, and any other actor is another node's,
+        // so the id alone reveals nothing private.
         if (entry.op === "del") return entry;
         const record = fullRecord(reader, entry);
         return record && record.authorityNodeId === localNodeId ? { ...entry, record } : null;
       }
       case "conversation": {
-        if (entry.op === "del") return entry;
+        // A delete carries no record, so it cannot show the conversation was
+        // shared. Spine has no conversation delete today; drop one if it comes.
+        if (entry.op === "del") return null;
         const record = fullRecord(reader, entry);
         const isShared = record?.shareMode === "shared";
         shared.set(entry.id, isShared);
