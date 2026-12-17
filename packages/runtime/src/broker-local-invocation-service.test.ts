@@ -1,4 +1,5 @@
 import { FailedRunError } from "./failed-run-error.js";
+import { A2APeerError, type A2AHttpInvocationResult } from "./a2a-http-endpoint.js";
 import { describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -355,6 +356,15 @@ function createHarness(input: {
     async invokeLocalAgentEndpoint(nextEndpoint, nextInvocation, hooks) {
       if (input.invokeEndpoint) {
         return input.invokeEndpoint(nextEndpoint, nextInvocation, hooks);
+      }
+      if (input.invokeError) {
+        throw input.invokeError;
+      }
+      return input.invokeResult ?? { output: "agent reply" };
+    },
+    async invokeA2AHttpEndpoint(nextEndpoint, nextInvocation) {
+      if (input.invokeEndpoint) {
+        return input.invokeEndpoint(nextEndpoint, nextInvocation) as Promise<A2AHttpInvocationResult>;
       }
       if (input.invokeError) {
         throw input.invokeError;
@@ -1858,6 +1868,52 @@ describe("BrokerLocalInvocationService", () => {
       });
     }
   }
+
+  const a2aEndpoint = () => testEndpoint({
+    id: "endpoint-a2a",
+    harness: "http",
+    transport: "http",
+    sessionId: undefined,
+    address: "http://127.0.0.1:43191/rpc",
+    metadata: { agentName: "agent-one", a2aExecutionUrl: "http://127.0.0.1:43191/rpc" },
+  });
+
+  test("an A2A peer that answers with an error keeps its endpoint routable", async () => {
+    let submissions = 0;
+    const harness = createHarness({
+      endpoint: a2aEndpoint(),
+      async invokeEndpoint() {
+        if (++submissions === 1) throw new A2APeerError("src/nope.js is not a file in the project (-32603)", -32603);
+        return { output: "Next turn delivered" };
+      },
+    });
+    harness.seedFlight(testFlight());
+    await harness.service.execute(testInvocation());
+    expect(harness.persistedFlights.at(-1)).toMatchObject({
+      state: "failed",
+      summary: "Agent One answered with an error.",
+      error: "src/nope.js is not a file in the project (-32603)",
+    });
+    expect(harness.persistedEndpoints.at(-1)).toMatchObject({
+      state: "idle",
+      metadata: { lastError: "src/nope.js is not a file in the project (-32603)" },
+    });
+    harness.seedFlight(testFlight({ id: "flight-2", invocationId: "invocation-2" }));
+    await harness.service.execute(testInvocation({ id: "invocation-2" }));
+    expect(submissions).toBe(2);
+    expect(harness.flightForInvocation("invocation-2")).toMatchObject({ state: "completed", output: "Next turn delivered" });
+  });
+
+  test("an A2A peer that cannot be reached takes its endpoint offline", async () => {
+    const harness = createHarness({
+      endpoint: a2aEndpoint(),
+      invokeError: new Error("A2A endpoint http://127.0.0.1:43191/rpc could not be reached: Unable to connect"),
+    });
+    harness.seedFlight(testFlight());
+    await harness.service.execute(testInvocation());
+    expect(harness.persistedFlights.at(-1)).toMatchObject({ state: "failed", summary: "Agent One failed to respond." });
+    expect(harness.persistedEndpoints.at(-1)).toMatchObject({ state: "offline" });
+  });
 
   test("a failed turn on a dead Codex process still takes its endpoint offline", async () => {
     const harness = createHarness({ endpoint: testEndpoint({ transport: "codex_app_server" }),
