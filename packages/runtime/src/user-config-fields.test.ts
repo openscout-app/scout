@@ -108,6 +108,21 @@ describe("terminal-theme", () => {
   });
 });
 
+describe("rex-handoff", () => {
+  test("is off unless set, and stores on or off as rexHandoff", () => {
+    const field = findUserConfigField("rex-handoff")!;
+    expect(field.key).toBe("rexHandoff");
+    const config: { rexHandoff?: string } = {};
+    expect(field.formatSummary?.(config)).toBe("off (default)");
+    applyUserConfigField(config, field, parseUserConfigFieldValue(field, ["on"]));
+    expect(config.rexHandoff).toBe("on");
+    expect(formatUserConfigFieldGet(field, config)).toBe("on");
+    expect(() => parseUserConfigFieldValue(field, ["always"])).toThrow(/expected one of/i);
+    clearUserConfigField(config, field);
+    expect(config.rexHandoff).toBeUndefined();
+  });
+});
+
 describe("runtime list fields", () => {
   test("registers runtime-shortlist and runtime-presets", () => {
     expect(findUserConfigField("runtime-shortlist")?.key).toBe("runtimeShortlist");

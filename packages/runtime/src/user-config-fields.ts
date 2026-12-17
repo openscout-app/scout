@@ -23,6 +23,7 @@ import {
   type TailThinkingMode,
   type TerminalThemeId,
   type WorktreeRetireMode,
+  type RexHandoffMode,
   TERMINAL_THEME_IDS,
 } from "./user-config.js";
 
@@ -68,6 +69,7 @@ const COMMS_TONES = ["direct", "warm", "formal"] as const;
 const AGENT_NAME_MODES = ["replace", "extend"] as const;
 const TAIL_THINKING_MODES = ["hide", "tag"] as const;
 const WORKTREE_RETIRE_MODES = ["on", "off"] as const;
+const REX_HANDOFF_MODES = ["on", "off"] as const;
 
 function parseStringValue(args: string[]): string | undefined {
   const value = args.join(" ").trim();
@@ -490,6 +492,22 @@ export const USER_CONFIG_FIELDS: readonly UserConfigFieldDefinition[] = [
     apply: (config, value) => {
       if (value === undefined) clearConfigValue(config, "terminalTheme");
       else setConfigValue(config, "terminalTheme", value as TerminalThemeId);
+    },
+  },
+  {
+    id: "rex-handoff",
+    key: "rexHandoff",
+    label: "Offer Rex on paired devices",
+    kind: "enum",
+    enumValues: REX_HANDOFF_MODES,
+    summary: "Open in Rex on paired phones and iPads for this host's Rex server (on | off)",
+    showInSummary: true,
+    parse: (args) => parseEnumValue(args, REX_HANDOFF_MODES),
+    resolveGet: (config) => formatStoredEnum(config.rexHandoff),
+    formatSummary: (config) => formatStoredEnum(config.rexHandoff) || "off (default)",
+    apply: (config, value) => {
+      if (value === undefined) clearConfigValue(config, "rexHandoff");
+      else setConfigValue(config, "rexHandoff", value as RexHandoffMode);
     },
   },
   {
