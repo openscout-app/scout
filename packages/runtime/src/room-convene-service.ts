@@ -13,6 +13,8 @@ import type { VercelBoardRoomBridge } from "./vercel-board/room-bridge.js";
 import { OperationError } from "./operations/define-operation.js";
 import {
   normalizeRoomParticipant,
+  ROOM_LINK_GUIDANCE,
+  roomOperatorUrl,
   type RoomConveneParticipantRecord,
   type RoomConveneRecord,
   type RoomParticipantSpec,
@@ -199,7 +201,6 @@ function buildMissingSummary(convene: RoomConveneRecord, missing: readonly RoomC
   return [
     `Room "${convene.title}" (${convene.id}) is missing ${missing.length}/${convene.summary.total} participants:`,
     ...details,
-    ...(convene.roomUrl ? [`Room: ${convene.roomUrl}`] : []),
   ].join("\n");
 }
 
@@ -235,6 +236,7 @@ export class RoomConveneService {
       if (!Array.isArray(raw.convenes)) return;
       for (const record of raw.convenes) {
         if (record && typeof record.id === "string") {
+          record.operatorUrl = roomOperatorUrl(record);
           this.records.set(record.id, record);
         }
       }
@@ -479,6 +481,7 @@ export class RoomConveneService {
       title: input.title,
       topic: input.topic ?? null,
       channelId,
+      operatorUrl: roomOperatorUrl({ venue: input.venue, routeOrigin, channelId }),
       roomUrl,
       routeOrigin,
       routeSource,
@@ -500,6 +503,8 @@ export class RoomConveneService {
     this.persist();
 
     return {
+      // An already-connected client may still have the old tool description.
+      ...(record.operatorUrl ? { linkGuidance: ROOM_LINK_GUIDANCE } : {}),
       convene: record,
       joinUrl,
     };
@@ -512,7 +517,7 @@ export class RoomConveneService {
         throw new OperationError(404, "convene_not_found", `No convened room found for "${input.id}".`);
       }
       const record = input.reconcile ? await this.reconcileRecord(existing) : existing;
-      return { convene: record };
+      return { ...(record.operatorUrl ? { linkGuidance: ROOM_LINK_GUIDANCE } : {}), convene: record };
     }
 
     if (input.reconcile) {
@@ -521,7 +526,10 @@ export class RoomConveneService {
     const convenes = [...this.records.values()]
       .sort((a, b) => b.createdAt - a.createdAt)
       .slice(0, input.limit);
-    return { convenes };
+    return {
+      ...(convenes.some((room) => room.operatorUrl) ? { linkGuidance: ROOM_LINK_GUIDANCE } : {}),
+      convenes,
+    };
   }
 
   private resolveRoomTarget(roomRef: string): {
@@ -811,7 +819,7 @@ export class RoomConveneService {
         const result = await this.deps.escalateMissing({
           convene: record,
           target: record.onMissing,
-          summary: summaryText,
+          summary: record.operatorUrl ? `${summaryText}\nRoom: ${record.operatorUrl}` : summaryText,
           missing,
         });
         if (result?.invocationId) {
