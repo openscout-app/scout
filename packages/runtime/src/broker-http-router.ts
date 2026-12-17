@@ -45,11 +45,17 @@ import { DEFINED_OPERATIONS, dispatchOperationHttp } from "./operations/index.js
 import type { RoomConveneService } from "./room-convene-service.js";
 import { readHerdrWorkspaces, type HerdrWorkspacesReadDeps } from "./broker-herdr-workspaces-read.js";
 import { focusHostAgentTerminal, readHostAgentTerminals, type HostAgentTerminalsDeps } from "./broker-host-agent-terminals.js";
-import { handleHostAgentComputerRoute, type HostAgentComputer } from "./broker-host-agent-computer.js";
+import {
+  handleHostAgentComputerRoute,
+  handleHostComputerRpc,
+  handleMeshComputerRpc,
+  type HostAgentComputer,
+  type HostComputerRpcProxyContext,
+} from "./broker-host-agent-computer.js";
 import { createRepoDiffReadHandler, type RepoDiffRead } from "./broker-repo-diff-read.js";
 import { readProviderQuotas, summarizeLocalHarnessReadiness } from "./broker-provider-quota-read.js";
 import { redactSecretsDeep } from "@openscout/agent-sessions/secret-redaction";
-import type { MeshProjectSessionStartInput } from "./broker-session-wake.js";
+import { resolveMeshHost, type MeshProjectSessionStartInput } from "./broker-session-wake.js";
 import { ASSISTANT_CLAIM_HEADER } from "./broker-assistant-claims.js";
 import { extractTraceContextFromHeaders, withTraceSpan } from "./trace-context.js";
 import { handleAttachmentRoute, executeHostAttachmentRead, ATTACHMENT_READ_PATH, type AttachmentHttpDeps } from "./broker-attachments-http.js";
@@ -413,6 +419,8 @@ export type BrokerHttpRouterDeps = {
   hostAgentTerminals?: HostAgentTerminalsDeps;
   /** Computer use through the Scout Computer agent (/v1/host-agent/computer/*). */
   hostAgentComputer?: HostAgentComputer;
+  /** Host resolution and peer forwarding for POST /v1/hosts/computer/rpc. */
+  hostComputerProxy?: Pick<HostComputerRpcProxyContext, "resolveHost" | "forwardPeerRpc">;
   host: string;
   port: number;
   nodeId: string;
@@ -1630,9 +1638,42 @@ export function createBrokerHttpRouter(
     const result = await focusHostAgentTerminal(deps.hostAgentTerminals ?? {}, input);
     json(response, result.status, result.body); return;
   }
-  if (await handleHostAgentComputerRoute(request, response, url, deps.hostAgentComputer, {
+  if (url.pathname.startsWith("/v1/host-agent/computer/") && await handleHostAgentComputerRoute(request, response, url, deps.hostAgentComputer, {
     operatorHub: deps.operatorHub,
     verifiedAgentId: access.claims?.agentId,
+  })) return;
+  if (url.pathname === "/v1/mesh/computer/rpc" && await handleMeshComputerRpc(request, response, url, deps.hostAgentComputer, {
+    operatorHub: deps.operatorHub,
+    peerNode: (keyId) => {
+      const fromAttachments = deps.attachments?.peerNode?.(keyId);
+      if (fromAttachments) return fromAttachments;
+      const peer = meshTrust?.peers?.trustedPeer(keyId);
+      return peer && !peer.revokedAt && (!peer.expiresAt || peer.expiresAt > Date.now()) ? peer.nodeId : undefined;
+    },
+  })) return;
+  if (url.pathname === "/v1/hosts/computer/rpc" && await handleHostComputerRpc(request, response, url, deps.hostAgentComputer, {
+    operatorHub: deps.operatorHub,
+    verifiedAgentId: access.claims?.agentId,
+    resolveHost: deps.hostComputerProxy?.resolveHost ?? (
+      typeof runtime.snapshot === "function"
+        ? (hostName) => {
+            const snapshot = runtime.snapshot();
+            const trustedNodeIds = new Set(
+              (meshTrust?.peers?.listTrustedPeers() ?? [])
+                .filter((peer) => !peer.revokedAt && (!peer.expiresAt || peer.expiresAt > Date.now()))
+                .flatMap((peer) => peer.nodeId ? [peer.nodeId] : []),
+            );
+            return resolveMeshHost({
+              host: hostName,
+              localNode: snapshot.nodes[nodeId],
+              nodes: Object.values(snapshot.nodes).filter((node) => !meshId || node.meshId === meshId),
+              trustedNodeIds,
+              isReachable: (node) => Boolean(node.brokerUrl),
+            });
+          }
+        : undefined
+    ),
+    forwardPeerRpc: deps.hostComputerProxy?.forwardPeerRpc,
   })) return;
   if (url.pathname === "/v1/assistant-claims" || url.pathname.startsWith("/v1/assistant-claims/")) {
     if (request.transportContext?.transport === "remote" || request.transportContext?.guest || request.headers.origin || request.headers["x-openscout-forwarded-node-id"]) { json(response, 403, { error: "local_only" }); return; }

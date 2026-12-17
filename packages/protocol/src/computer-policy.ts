@@ -10,9 +10,12 @@
  *   Scout Computer's per-lease operator consent prompt); deny `live_desktop`
  *   unless explicitly allowed.
  * - Exact-agent `allow` rules match only when caller identity is broker-verified
- *   (`st1.*` claims); unverified local sessions evaluate against `*` and
- *   `localDefaults` only.
- * - Remote, guest, mesh peer, scoped device, or forwarded callers: always deny.
+ *   (`st1.*` claims or an enrolled control-tier mesh peer `peer:<nodeId>`);
+ *   unverified local sessions evaluate against `*` and `localDefaults` only.
+ * - Authenticated control-tier mesh peers (`trustedPeer: true` or verified
+ *   `peer:<id>` callers) evaluate against the same policy rules and defaults
+ *   (`agent_screen` allowed by default, `live_desktop` denied unless allowed).
+ * - Unverified remote, guest, scoped device, or forwarded callers: always deny.
  */
 
 export const COMPUTER_POLICY_CAPABILITIES = [
@@ -54,6 +57,8 @@ export type ComputerPolicySubject = {
   agent: string;
   local: boolean;
   identityVerified?: boolean;
+  /** True when the request arrived from an enrolled control-tier mesh peer over the dedicated mesh computer RPC route. */
+  trustedPeer?: boolean;
 };
 
 export type ComputerPolicyDenyOrAllowReason =
@@ -63,7 +68,9 @@ export type ComputerPolicyDenyOrAllowReason =
   | "wildcard_rule_deny"
   | "wildcard_rule_allow"
   | "local_default_allow"
-  | "local_default_deny";
+  | "local_default_deny"
+  | "peer_default_allow"
+  | "peer_default_deny";
 
 export type ComputerPolicyEvaluation = {
   effect: ComputerPolicyEffect;
@@ -268,8 +275,9 @@ export function evaluateComputerPolicy(
 ): ComputerPolicyEvaluation {
   const agent = subject.agent.trim().toLowerCase() || "scout";
   const identityVerified = subject.identityVerified === true;
+  const isVerifiedMeshPeer = identityVerified && (subject.trustedPeer === true || /^peer:[^\s]+$/.test(agent));
 
-  if (!subject.local) {
+  if (!subject.local && !isVerifiedMeshPeer) {
     return {
       effect: "deny",
       capability,
@@ -281,19 +289,21 @@ export function evaluateComputerPolicy(
     };
   }
 
+  const local = subject.local;
+
   // 1. Exact agent rules (deny wins over allow; exact-agent allow requires broker-verified identity).
   const exactDeny = policy.rules.find(
     (rule) => rule.agent === agent && rule.effect === "deny" && rule.capabilities.includes(capability),
   );
   if (exactDeny) {
-    return { effect: "deny", capability, agent, local: true, identityVerified, reason: "agent_rule_deny", matchedRule: exactDeny };
+    return { effect: "deny", capability, agent, local, identityVerified, reason: "agent_rule_deny", matchedRule: exactDeny };
   }
   if (identityVerified) {
     const exactAllow = policy.rules.find(
       (rule) => rule.agent === agent && rule.effect === "allow" && rule.capabilities.includes(capability),
     );
     if (exactAllow) {
-      return { effect: "allow", capability, agent, local: true, identityVerified, reason: "agent_rule_allow", matchedRule: exactAllow };
+      return { effect: "allow", capability, agent, local, identityVerified, reason: "agent_rule_allow", matchedRule: exactAllow };
     }
   }
 
@@ -302,18 +312,34 @@ export function evaluateComputerPolicy(
     (rule) => rule.agent === "*" && rule.effect === "deny" && rule.capabilities.includes(capability),
   );
   if (wildcardDeny) {
-    return { effect: "deny", capability, agent, local: true, identityVerified, reason: "wildcard_rule_deny", matchedRule: wildcardDeny };
+    return { effect: "deny", capability, agent, local, identityVerified, reason: "wildcard_rule_deny", matchedRule: wildcardDeny };
   }
   const wildcardAllow = policy.rules.find(
     (rule) => rule.agent === "*" && rule.effect === "allow" && rule.capabilities.includes(capability),
   );
   if (wildcardAllow) {
-    return { effect: "allow", capability, agent, local: true, identityVerified, reason: "wildcard_rule_allow", matchedRule: wildcardAllow };
+    return { effect: "allow", capability, agent, local, identityVerified, reason: "wildcard_rule_allow", matchedRule: wildcardAllow };
   }
 
-  // 3. Built-in / configured local defaults.
+  // 3. Built-in / configured defaults.
   if (policy.localDefaults.includes(capability)) {
-    return { effect: "allow", capability, agent, local: true, identityVerified, reason: "local_default_allow", matchedRule: null };
+    return {
+      effect: "allow",
+      capability,
+      agent,
+      local,
+      identityVerified,
+      reason: local ? "local_default_allow" : "peer_default_allow",
+      matchedRule: null,
+    };
   }
-  return { effect: "deny", capability, agent, local: true, identityVerified, reason: "local_default_deny", matchedRule: null };
+  return {
+    effect: "deny",
+    capability,
+    agent,
+    local,
+    identityVerified,
+    reason: local ? "local_default_deny" : "peer_default_deny",
+    matchedRule: null,
+  };
 }

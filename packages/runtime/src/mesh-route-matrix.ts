@@ -104,6 +104,9 @@ const MESH_ROUTE_MATRIX: Record<string, MeshRouteTier> = {
   "POST /v1/mesh/aliases/resolve": "control",
   "POST /v1/mesh/collaboration/events": "control",
   "POST /v1/mesh/collaboration/records": "control",
+  // Policy-gated remote Scout Computer RPC for trusted control-tier peers.
+  // The local-tier /v1/host-agent/computer/* routes and /allowances/* stay strictly local.
+  "POST /v1/mesh/computer/rpc": "control",
   "POST /v1/mesh/discover": "control",
   "POST /v1/mesh/flights": "control",
   "POST /v1/mesh/flights/:id/cancel": "control",
@@ -149,6 +152,7 @@ const MESH_ROUTE_MATRIX: Record<string, MeshRouteTier> = {
   "GET /v1/assistant-claims": "local",
   "GET /v1/supervision-handoff": "local",
   "POST /v1/approvals/remote/decide": "local",
+  "POST /v1/hosts/computer/rpc": "local",
   "POST /v1/hosts/web-request": "local",
   [TRPC_UPGRADE_ROUTE]: "control",
 

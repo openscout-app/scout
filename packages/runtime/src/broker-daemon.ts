@@ -6730,6 +6730,31 @@ const routeRequest = createBrokerHttpRouter({
     },
   },
   forwardHostWebRequest: forwardAttachmentHostRead,
+  hostComputerProxy: {
+    resolveHost: (hostName) => {
+      const snapshot = runtime.snapshot();
+      const trustedNodeIds = new Set(
+        (trustedPeerStore?.listTrustedPeers() ?? [])
+          .filter((peer) => !peer.revokedAt && (!peer.expiresAt || peer.expiresAt > Date.now()))
+          .flatMap((peer) => peer.nodeId ? [peer.nodeId] : []),
+      );
+      return resolveMeshHost({
+        host: hostName,
+        localNode: snapshot.nodes[nodeId],
+        nodes: Object.values(snapshot.nodes).filter((node) => node.meshId === meshId),
+        trustedNodeIds,
+        isReachable: isReachableMeshNode,
+      });
+    },
+    forwardPeerRpc: (brokerBaseUrl, payload, { timeoutMs }) =>
+      postMeshPeerJson<{ status: number; body: unknown }>(
+        brokerBaseUrl,
+        "/v1/mesh/computer/rpc",
+        payload,
+        daemonMeshPeerFetch,
+        { timeoutMs },
+      ),
+  },
   forwardRouteAliasRequest: forwardOwnerRequest,
   openRolesDb: openRolesControlPlaneDb,
   publishEphemeralEvent: publishEphemeralRuntimeEvent,

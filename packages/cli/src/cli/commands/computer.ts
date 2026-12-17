@@ -1,5 +1,5 @@
 import type { ComputerActKind } from "@openscout/protocol";
-import { createScoutComputerClient, type ScoutComputerClient } from "@openscout/runtime";
+import { createScoutComputerClient, type ScoutComputerClient, type ScoutComputerOptions } from "@openscout/runtime";
 import type { ScoutCommandContext } from "../context.ts";
 import { ScoutCliError } from "../errors.ts";
 import { runBrowserCommand } from "./browser.ts";
@@ -13,39 +13,42 @@ import { runWmCommand } from "./wm.ts";
 const COMPUTER_HELP = `scout computer — Scout Computer: computer use on this host, under a lease
 
 Usage:
-  scout computer status [--json]
-  scout computer start [--no-wait] [--timeout <seconds>] [--json]
+  scout computer status [--on <host>] [--json]
+  scout computer start [--on <host>] [--no-wait] [--timeout <seconds>] [--json]
   scout computer restart [--timeout <seconds>] [--json]   Quit and start again, e.g. after granting Accessibility
   scout computer policy [show|check|allow|deny|remove|reset] [--json]
   scout computer doctor [--strict] [--json]
-  scout computer drive status [--json]
+  scout computer drive status [--on <host>] [--json]
   scout computer drive begin --task <text> --targets <id,id,...> [--tiers read|act|read,act] [--screen agent|live]
                              [--agent <name>] [--mode background|attention]
-                             [--join-screen <id> --join-role watch|act] [--json]
-  scout computer drive note <line> --lease-id <id> [--drive-token <token>] [--json]
-  scout computer drive release --lease-id <id> [--drive-token <token>] [--outcome done|failed|cancelled] [--summary <text>] [--json]
-  scout computer layer open --lease-id <id> [--drive-token <token>] [--apps <id,id,...> | --bundle-id <id>] [--width <n> --height <n>] [--no-pip] [--sharing private|watch|act] [--json]
-  scout computer layer share --sharing private|watch|act --lease-id <id> [--drive-token <token>] [--screen-id <id>] [--json]
-  scout computer layer place --apps <id,id,...> --lease-id <id> [--drive-token <token>] [--screen-id <id>] [--json]
-  scout computer layer status --lease-id <id> --screen-id <id> [--drive-token <token>] [--json]
-  scout computer layer snapshot --lease-id <id> [--drive-token <token>] [--screen-id <id>] [--window-id <n>] [--full] [--output <path>] [--json]
-  scout computer layer pip --lease-id <id> --screen-id <id> [--drive-token <token>] [--json]
-  scout computer layer close --lease-id <id> --screen-id <id> [--drive-token <token>] [--json]
-  scout computer windows [--json]
-  scout computer windows --bundle-id <id> | --pid <n> --lease-id <id> [--drive-token <token>] [--json]
-  scout computer screenshot --bundle-id <id> | --pid <n> [--window-id <n>] [--output <path>] --lease-id <id> [--drive-token <token>] [--json]
-  scout computer focus --bundle-id <id> | --pid <n> [--launch] --lease-id <id> [--drive-token <token>] [--json]
-  scout computer inspect --bundle-id <id> | --pid <n> --lease-id <id> [--drive-token <token>] [--json]
-  scout computer click --x <n> --y <n> --lease-id <id> [--drive-token <token>] [--json]
-  scout computer type <text> --bundle-id <id> | --pid <n> --lease-id <id> [--drive-token <token>] [--json]
-  scout computer key <key> [--modifiers <cmd,shift,...>] --bundle-id <id> | --pid <n> --lease-id <id> [--drive-token <token>] [--json]
-  scout computer scroll --x <n> --y <n> [--delta-y <n>] [--delta-x <n>] --lease-id <id> [--drive-token <token>] [--json]
-  scout computer drag --from-x <n> --from-y <n> --to-x <n> --to-y <n> --lease-id <id> [--drive-token <token>] [--json]
-  scout computer ocr --bundle-id <id> | --pid <n> --lease-id <id> [--drive-token <token>] [--json]
+                             [--join-screen <id> --join-role watch|act] [--on <host>] [--json]
+  scout computer drive note <line> --lease-id <id> [--drive-token <token>] [--on <host>] [--json]
+  scout computer drive release --lease-id <id> [--drive-token <token>] [--outcome done|failed|cancelled] [--summary <text>] [--on <host>] [--json]
+  scout computer layer open --lease-id <id> [--drive-token <token>] [--apps <id,id,...> | --bundle-id <id>] [--width <n> --height <n>] [--no-pip] [--sharing private|watch|act] [--on <host>] [--json]
+  scout computer layer share --sharing private|watch|act --lease-id <id> [--drive-token <token>] [--screen-id <id>] [--on <host>] [--json]
+  scout computer layer place --apps <id,id,...> --lease-id <id> [--drive-token <token>] [--screen-id <id>] [--on <host>] [--json]
+  scout computer layer status --lease-id <id> --screen-id <id> [--drive-token <token>] [--on <host>] [--json]
+  scout computer layer snapshot --lease-id <id> [--drive-token <token>] [--screen-id <id>] [--window-id <n>] [--full] [--output <path>] [--on <host>] [--json]
+  scout computer layer pip --lease-id <id> --screen-id <id> [--drive-token <token>] [--on <host>] [--json]
+  scout computer layer close --lease-id <id> --screen-id <id> [--drive-token <token>] [--on <host>] [--json]
+  scout computer windows [--on <host>] [--json]
+  scout computer windows --bundle-id <id> | --pid <n> --lease-id <id> [--drive-token <token>] [--on <host>] [--json]
+  scout computer screenshot --bundle-id <id> | --pid <n> [--window-id <n>] [--output <path>] --lease-id <id> [--drive-token <token>] [--on <host>] [--json]
+  scout computer focus --bundle-id <id> | --pid <n> [--launch] --lease-id <id> [--drive-token <token>] [--on <host>] [--json]
+  scout computer inspect --bundle-id <id> | --pid <n> --lease-id <id> [--drive-token <token>] [--on <host>] [--json]
+  scout computer click --x <n> --y <n> --lease-id <id> [--drive-token <token>] [--on <host>] [--json]
+  scout computer type <text> --bundle-id <id> | --pid <n> --lease-id <id> [--drive-token <token>] [--on <host>] [--json]
+  scout computer key <key> [--modifiers <cmd,shift,...>] --bundle-id <id> | --pid <n> --lease-id <id> [--drive-token <token>] [--on <host>] [--json]
+  scout computer scroll --x <n> --y <n> [--delta-y <n>] [--delta-x <n>] --lease-id <id> [--drive-token <token>] [--on <host>] [--json]
+  scout computer drag --from-x <n> --from-y <n> --to-x <n> --to-y <n> --lease-id <id> [--drive-token <token>] [--on <host>] [--json]
+  scout computer ocr --bundle-id <id> | --pid <n> --lease-id <id> [--drive-token <token>] [--on <host>] [--json]
   scout computer verify --url <url> [--expect <text>]... [--forbid <text>]... [--scroll <n>] [--bundle-id <id>] [--pip] [--out <dir>] [--show] [--json]
   scout computer verify --plan <verify.json> [--out <dir>] [--pip] [--show] [--json]
   scout computer browser <status|profiles|open|tabs|snapshot|click|fill|resize|screenshot|run|close> [options]
   scout computer wm <list|search|map|place|tile|stage|distribute|undo|run> [options]
+
+Pass --on <host> to run Scout Computer commands on a trusted mesh machine
+subject to that machine's computer policy.
 
 Every command that reads or acts on an app goes through the Scout runtime under
 a lease. Without one it is refused (scoped_lease_required). On a host whose
@@ -160,6 +163,35 @@ export type ComputerCommandDeps = {
   wm?: ScoutCommandHandler;
 };
 
+function extractOnHostFlag(args: string[]): { host?: string; rest: string[] } {
+  let host: string | undefined;
+  const rest: string[] = [];
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i] ?? "";
+    if (arg === "--") {
+      rest.push(...args.slice(i));
+      break;
+    }
+    if (arg === "--on") {
+      const next = args[i + 1];
+      if (!next || next.startsWith("--") || !next.trim()) {
+        throw new ScoutCliError("--on needs a mesh host name or node id");
+      }
+      host = next.trim();
+      i += 1;
+      continue;
+    }
+    if (arg.startsWith("--on=")) {
+      const value = arg.slice("--on=".length).trim();
+      if (!value) throw new ScoutCliError("--on needs a mesh host name or node id");
+      host = value;
+      continue;
+    }
+    rest.push(arg);
+  }
+  return { host, rest };
+}
+
 // Each `scout computer` command is one process. A client made here is closed
 // when the command ends, whether it answered or failed; a client the caller
 // passed in stays the caller's.
@@ -167,7 +199,7 @@ export async function runComputerCommand(
   context: ScoutCommandContext,
   args: string[],
   client?: ScoutComputerClient,
-  createClient: () => ScoutComputerClient = createScoutComputerClient,
+  createClient: (options?: ScoutComputerOptions) => ScoutComputerClient = createScoutComputerClient,
   deps: ComputerCommandDeps = {},
 ): Promise<void> {
   if (args[0] === "browser") {
@@ -176,10 +208,11 @@ export async function runComputerCommand(
   if (args[0] === "wm") {
     return (deps.wm ?? runWmCommand)(context, args.slice(1));
   }
-  if (client) return runComputerCommandWith(context, args, client);
-  const owned = createClient();
+  const { host, rest } = extractOnHostFlag(args);
+  if (client) return runComputerCommandWith(context, rest, client, host);
+  const owned = createClient(host ? { host } : undefined);
   try {
-    await runComputerCommandWith(context, args, owned);
+    await runComputerCommandWith(context, rest, owned, host);
   } finally {
     owned.close?.();
   }
@@ -189,6 +222,7 @@ async function runComputerCommandWith(
   context: ScoutCommandContext,
   args: string[],
   client: ScoutComputerClient,
+  remoteHost?: string,
 ): Promise<void> {
   /** --drive-token, else SCOUT_DRIVE_TOKEN. Used only together with --lease-id. */
   const driveToken = (flags: Record<string, string | boolean>): string | undefined =>
@@ -199,7 +233,13 @@ async function runComputerCommandWith(
     return;
   }
 
-  if (subcommand === "start") return runComputerStartCommand(context, args.slice(1), client);
+  if (remoteHost && (subcommand === "restart" || subcommand === "policy" || subcommand === "doctor")) {
+    throw new ScoutCliError(`scout computer ${subcommand} runs locally on this host; --on is not supported for ${subcommand}.`);
+  }
+
+  if (subcommand === "start") {
+    return runComputerStartCommand(context, args.slice(1), client, remoteHost ? { remoteHost } : {});
+  }
   if (subcommand === "restart") return runComputerRestartCommand(context, args.slice(1), client);
   if (subcommand === "policy") return runComputerPolicyCommand(context, args.slice(1));
   if (subcommand === "doctor") return runComputerDoctorCommand(context, args.slice(1), client);

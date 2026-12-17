@@ -126,4 +126,72 @@ describe("computer-policy", () => {
     policy = applyComputerPolicyChange(policy, parseComputerPolicyChange({ reset: true }));
     expect(policy).toEqual(cloneDefaultComputerPolicy());
   });
+
+  test("evaluates verified mesh peers against computer policy rules and defaults while refusing unverified remote callers", () => {
+    const defaultPolicy = cloneDefaultComputerPolicy();
+
+    // Verified peer gets agent_screen by default and is denied live_desktop by default.
+    expect(evaluateComputerPolicy(defaultPolicy, {
+      agent: "peer:node-remote-1",
+      local: false,
+      identityVerified: true,
+      trustedPeer: true,
+    }, "agent_screen")).toMatchObject({
+      effect: "allow",
+      local: false,
+      identityVerified: true,
+      reason: "peer_default_allow",
+    });
+    expect(evaluateComputerPolicy(defaultPolicy, {
+      agent: "peer:node-remote-1",
+      local: false,
+      identityVerified: true,
+      trustedPeer: true,
+    }, "live_desktop")).toMatchObject({
+      effect: "deny",
+      local: false,
+      identityVerified: true,
+      reason: "peer_default_deny",
+    });
+
+    // Unverified peer subject is always denied even if claiming a peer: agent id.
+    expect(evaluateComputerPolicy(defaultPolicy, {
+      agent: "peer:node-remote-1",
+      local: false,
+      identityVerified: false,
+      trustedPeer: true,
+    }, "agent_screen")).toMatchObject({
+      effect: "deny",
+      reason: "remote_denied",
+    });
+
+    // Explicit peer allow and deny rules take effect.
+    const customPolicy = parseComputerPolicy({
+      localDefaults: ["agent_screen"],
+      rules: [
+        { agent: "peer:node-remote-1", effect: "allow", capabilities: ["live_desktop"] },
+        { agent: "peer:node-blocked", effect: "deny", capabilities: ["agent_screen", "live_desktop"] },
+      ],
+    });
+    expect(evaluateComputerPolicy(customPolicy, {
+      agent: "peer:node-remote-1",
+      local: false,
+      identityVerified: true,
+      trustedPeer: true,
+    }, "live_desktop")).toMatchObject({
+      effect: "allow",
+      local: false,
+      reason: "agent_rule_allow",
+    });
+    expect(evaluateComputerPolicy(customPolicy, {
+      agent: "peer:node-blocked",
+      local: false,
+      identityVerified: true,
+      trustedPeer: true,
+    }, "agent_screen")).toMatchObject({
+      effect: "deny",
+      local: false,
+      reason: "agent_rule_deny",
+    });
+  });
 });
