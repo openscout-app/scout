@@ -1309,16 +1309,25 @@ export async function readScoutBrokerTailDiscovery(
 type PairingSpinePage<T> = {
   items?: T[];
   hasMore?: boolean;
+  nextCursor?: string;
   nextBefore?: string;
 };
 
 async function listPairingSpineCollection<T extends Record<string, unknown>>(
   baseUrl: string,
   collection: string,
-  options: { signal?: AbortSignal; limit?: number; params?: Record<string, string> } = {},
+  options: {
+    signal?: AbortSignal;
+    /** Page size requested from Spine. */
+    limit?: number;
+    /** Stop once this many items are read (newest first for time-ordered collections). */
+    maxItems?: number;
+    params?: Record<string, string>;
+  } = {},
 ): Promise<T[]> {
   const segment = collection === "node" ? "nodes" : collection;
   const pageLimit = options.limit ?? 250;
+  const maxItems = options.maxItems ?? Number.POSITIVE_INFINITY;
   const out: T[] = [];
   let before: string | undefined;
   const seenCursors = new Set<string>();
@@ -1335,10 +1344,13 @@ async function listPairingSpineCollection<T extends Record<string, unknown>>(
       throw new Error(`Spine /v1/${segment} returned invalid page payload`);
     }
     for (const item of page.items) {
+      if (out.length >= maxItems) break;
       if (item && typeof item === "object") out.push(item);
     }
-    if (!page.hasMore) break;
-    const nextCursor = typeof page.nextBefore === "string" ? page.nextBefore.trim() : "";
+    if (!page.hasMore || out.length >= maxItems) break;
+    // Spine pages carry `nextCursor`; `nextBefore` is the pre-Spine name.
+    const rawCursor = page.nextCursor ?? page.nextBefore;
+    const nextCursor = typeof rawCursor === "string" ? rawCursor.trim() : "";
     if (!nextCursor || nextCursor === before || seenCursors.has(nextCursor)) {
       throw new Error(`Spine /v1/${segment} returned hasMore=true with invalid cursor`);
     }
@@ -1413,9 +1425,9 @@ async function readPairingSpineContext(
   const [rawConversations, rawMembers, rawMessages, rawInvocations, rawFlights] = await Promise.all([
     listPairingSpineCollection<Record<string, unknown>>(baseUrl, "conversation", { signal }),
     listPairingSpineCollection<Record<string, unknown>>(baseUrl, "member", { signal }),
-    listPairingSpineCollection<Record<string, unknown>>(baseUrl, "message", { signal, limit: 500 }),
-    listPairingSpineCollection<Record<string, unknown>>(baseUrl, "invocation", { signal, limit: 500 }),
-    listPairingSpineCollection<Record<string, unknown>>(baseUrl, "flight", { signal, limit: 500 }),
+    listPairingSpineCollection<Record<string, unknown>>(baseUrl, "message", { signal, maxItems: 500 }),
+    listPairingSpineCollection<Record<string, unknown>>(baseUrl, "invocation", { signal, maxItems: 500 }),
+    listPairingSpineCollection<Record<string, unknown>>(baseUrl, "flight", { signal, maxItems: 500 }),
   ]);
 
   const conversations: Record<string, ConversationDefinition> = {};

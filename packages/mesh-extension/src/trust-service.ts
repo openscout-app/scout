@@ -141,13 +141,16 @@ export async function resolveMeshEnrollPeerUrls(
       const page = await requestJson(fetchImpl, brokerUrlFor(brokerUrl, path)) as {
         items?: NodeDefinition[];
         hasMore?: boolean;
+        nextCursor?: string;
         nextBefore?: string;
       } | null;
       if (Array.isArray(page?.items)) {
         listed.push(...page.items);
       }
       if (!page?.hasMore) break;
-      const nextCursor = typeof page.nextBefore === "string" ? page.nextBefore.trim() : "";
+      // Spine pages carry `nextCursor`; `nextBefore` is the pre-Spine name.
+      const rawCursor = page.nextCursor ?? page.nextBefore;
+      const nextCursor = typeof rawCursor === "string" ? rawCursor.trim() : "";
       if (!nextCursor || nextCursor === before || seenCursors.has(nextCursor)) break;
       seenCursors.add(nextCursor);
       before = nextCursor;
