@@ -522,6 +522,19 @@ describe("cross-machine all-hosts session radar", () => {
             sessions: [makeRow(peerTrunc.id, "s1"), makeRow(peerTrunc.id, "s2"), makeRow(peerTrunc.id, "s3")],
           } satisfies ObservedSessionRadar);
         }
+        if (baseUrl.includes("box-conflict")) {
+          // The machine answers under one of its two trusted keys.
+          return Response.json({
+            schema: OBSERVED_SESSION_RADAR_SCHEMA,
+            nodeId: peerConflict.id,
+            scannedAt: 100,
+            availability: "available",
+            sources: [{ harness: "claude", availability: "available", processes: "available" }],
+            totalMatched: 0,
+            truncated: false,
+            sessions: [],
+          } satisfies ObservedSessionRadar);
+        }
         if (baseUrl.includes("box-not-scanned")) {
           return Response.json({
             schema: OBSERVED_SESSION_RADAR_SCHEMA,
@@ -540,14 +553,9 @@ describe("cross-machine all-hosts session radar", () => {
     const byHost = new Map(fleet.cantSee.map((entry) => [entry.host, entry]));
     expect(fleet.perMachineLimit).toBe(3);
 
-    // Conflicting local keys caught before dialing!
-    expect(dialed.some((u) => u.includes("box-conflict"))).toBe(false);
-    expect(byHost.get("box-conflict")).toMatchObject({
-      kind: "refused",
-      why: expect.stringContaining("this machine trusts 2 keys for"),
-      fix: "scout mesh peers",
-      fixOn: "this machine",
-    });
+    // Two trusted keys for one machine are the runtime's to settle: it is read, not refused.
+    expect(dialed.some((u) => u.includes("box-conflict"))).toBe(true);
+    expect(byHost.has("box-conflict")).toBe(false);
 
     // diagnoseRefusal cases
     expect(byHost.get("box-enroll")).toMatchObject({

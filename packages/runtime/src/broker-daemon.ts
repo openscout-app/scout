@@ -42,7 +42,7 @@ import {
   SandboxLeaseStore,
   SandboxManager,
 } from "./sandbox/index.js";
-import type { AgentNotificationView, DurableCheckbackMetadata, SandboxReceipt } from "@openscout/protocol";
+import type { AgentNotificationView, DurableCheckbackMetadata, SandboxReceipt, TrustedPeerRecord } from "@openscout/protocol";
 import type { PostAuthorNamer } from "./broker-posts-http.js";
 import { queryFeedWork } from "./feed-work.js";
 import { configuredOperatorActorIds } from "./conversations/legacy-ids.js";
@@ -492,7 +492,7 @@ import {
   trustedPeerPqSigningKey,
 } from "./mesh-peer-auth.js";
 import { postQuantumStatus } from "./post-quantum-policy.js";
-import { createMeshPeerFetch, trustedMeshPeerForBrokerUrl } from "./mesh-peer-client.js";
+import { createMeshPeerFetch, revokeStaleMeshPeers, trustedMeshPeersForBrokerUrl } from "./mesh-peer-client.js";
 import {
   TrustEndpointRateLimiter,
   TrustEnrollmentService,
@@ -1007,18 +1007,36 @@ function effectiveGateMode() {
  * `meshPeerFetch` singleton stays unwired (the store is keyed by key ID, not
  * base URL, so the join only exists here in the daemon).
  */
-function trustedPeerForBrokerBaseUrl(baseUrl: string) {
-  return trustedPeerStore ? trustedMeshPeerForBrokerUrl(
+function trustedPeersForBrokerBaseUrl(baseUrl: string) {
+  return trustedPeerStore ? trustedMeshPeersForBrokerUrl(
     baseUrl,
     Object.values(runtime.snapshot().nodes),
     trustedPeerStore.listTrustedPeers(),
-  ) : undefined;
+  ) : [];
+}
+
+/**
+ * Several trusted keys claimed one broker URL and the peer there proved one.
+ * The node's other keys are stale, so they are revoked here, with one log
+ * line. Keys of other nodes stay trusted (`revokeStaleMeshPeers`).
+ */
+function retireStalePeerKeys(baseUrl: string, kept: TrustedPeerRecord, others: readonly TrustedPeerRecord[]): void {
+  if (!trustedPeerStore) return;
+  const revoked = revokeStaleMeshPeers(trustedPeerStore, kept, others);
+  if (revoked.length === 0) return;
+  console.log(`[openscout-runtime] mesh: ${kept.label} at ${baseUrl} presents key ${kept.keyId.slice(0, 12)}; revoked its old key${revoked.length === 1 ? "" : "s"} ${revoked.map((peer) => peer.keyId.slice(0, 12)).join(", ")}`);
+}
+
+/** An enrollment under a new key revoked the node's old ones (`upsertTrustedPeer`). */
+function logSupersededPeerKeys(peer: Pick<TrustedPeerRecord, "keyId" | "label">, superseded: readonly string[]): void {
+  if (superseded.length === 0) return;
+  console.log(`[openscout-runtime] mesh: trusted ${peer.label} under key ${peer.keyId.slice(0, 12)}; revoked its old key${superseded.length === 1 ? "" : "s"} ${superseded.map((keyId) => keyId.slice(0, 12)).join(", ")}`);
 }
 
 const daemonMeshPeerFetch = createMeshPeerFetch({
   loadIdentity: () => nodeIdentity,
-  expectedPeerKeyId: (baseUrl) => trustedPeerForBrokerBaseUrl(baseUrl)?.keyId,
-  expectedPeerTlsPin: (baseUrl) => trustedPeerForBrokerBaseUrl(baseUrl)?.tlsSpkiFingerprint,
+  trustedPeers: (baseUrl) => trustedPeersForBrokerBaseUrl(baseUrl),
+  onConflictResolved: retireStalePeerKeys,
   onVerifiedPeerCard: (card) => learnPeerPqKeyFromCard(card),
   localNodeCard: () => currentSignedNodeCard(),
 });
@@ -4798,8 +4816,9 @@ async function forwardAttachmentHostRead(input: import("./host-web-request.js").
     : webControl.requestForHost(input);
   if (!authority.brokerUrl) return { status: 503, body: { error: "Destination broker is unavailable" } };
   if (input.path === "/v1/attachments/read") {
-    const peer = trustedPeerForBrokerBaseUrl(authority.brokerUrl);
-    if (!peer || peer.nodeId !== input.nodeId) return { status: 503, body: { error: "attachments_unavailable" } };
+    // Every key trusted at that URL must be the authority's, whichever one it presents.
+    const peers = trustedPeersForBrokerBaseUrl(authority.brokerUrl);
+    if (peers.length === 0 || peers.some((peer) => peer.nodeId !== input.nodeId)) return { status: 503, body: { error: "attachments_unavailable" } };
   }
   try {
     const forwarded = await daemonMeshPeerFetch(authority.brokerUrl, "/v1/mesh/web-request", {
@@ -5829,10 +5848,19 @@ const routeRequest = createBrokerHttpRouter({
         return false;
       }
       if (meshAccessStore?.knownDevice(grant.keyId) || meshAccessStore?.knownPrincipal(grant.keyId)) return false;
-      trustedPeerStore.upsertTrustedPeer(grant);
+      logSupersededPeerKeys(grant, trustedPeerStore.upsertTrustedPeer(grant, { supersede: true }));
       return true;
     },
-    peers: trustedPeerStore,
+    peers: trustedPeerStore && {
+      listTrustedPeers: () => trustedPeerStore.listTrustedPeers(),
+      trustedPeer: (keyId) => trustedPeerStore.trustedPeer(keyId),
+      revokeTrustedPeer: (keyId, at) => trustedPeerStore.revokeTrustedPeer(keyId, at),
+      upsertTrustedPeer: (peer, options) => {
+        const superseded = trustedPeerStore.upsertTrustedPeer(peer, options);
+        logSupersededPeerKeys(peer, superseded);
+        return superseded;
+      },
+    },
   },
   meshBind: {
     applyScope: async (scope) => {

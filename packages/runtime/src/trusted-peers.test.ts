@@ -108,6 +108,28 @@ describe("trusted peers store", () => {
     expect(regranted?.revokedAt).toBeUndefined();
   });
 
+  test("re-enrollment under a new key supersedes the node's old key", () => {
+    const store = createStore();
+    store.upsertTrustedPeer(peer({ keyId: KEY_A, nodeId: "node-remote-1" }));
+    store.upsertTrustedPeer(peer({ keyId: KEY_C, nodeId: "node-remote-2", label: "Other" }));
+
+    const superseded = store.upsertTrustedPeer(peer({ keyId: KEY_B, nodeId: "node-remote-1" }), { supersede: true });
+
+    expect(superseded).toEqual([KEY_A]);
+    expect(store.trustedPeer(KEY_A)).toBeUndefined();
+    // Another node's key is never superseded by this node's enrollment.
+    expect(store.listTrustedPeers().map((found) => found.keyId).sort()).toEqual([KEY_B, KEY_C]);
+  });
+
+  test("an upsert that is not an enrollment, such as a tier change, supersedes nothing", () => {
+    const store = createStore();
+    store.upsertTrustedPeer(peer({ keyId: KEY_A }));
+    store.upsertTrustedPeer(peer({ keyId: KEY_B }));
+
+    expect(store.upsertTrustedPeer(peer({ keyId: KEY_A, tier: "observe" }))).toEqual([]);
+    expect(store.listTrustedPeers()).toHaveLength(2);
+  });
+
   test("expired peers are excluded from lookups like revoked ones", () => {
     const store = createStore();
     const now = Date.now();

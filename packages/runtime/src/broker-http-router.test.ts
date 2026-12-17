@@ -1827,6 +1827,32 @@ describe("createBrokerHttpRouter", () => {
       expect(records.get(sshKeyId)?.tlsSpkiFingerprint).toBe(tlsPin);
     });
 
+    test("a direct grant under a new key supersedes the node's old key", async () => {
+      const dir = mkdtempSync(join(tmpdir(), "openscout-router-grant-"));
+      const store = new SQLiteControlPlaneStore(join(dir, "control-plane.sqlite"));
+      try {
+        const keyOf = () => {
+          const publicKey = generateKeyPairSync("ed25519").publicKey.export({ type: "spki", format: "der" }).toString("base64");
+          return { keyId: nodeKeyId(publicKey), publicKey, fingerprint: nodeFingerprint(publicKey) };
+        };
+        const old = keyOf();
+        const current = keyOf();
+        store.upsertTrustedPeer(peerFixture({ ...old, nodeId: "node-c", label: "peer-c" }));
+        const harness = trustHarness(store);
+
+        const granted = await requestRouter(harness, "POST", "/v1/trust/grant", {
+          body: { ...current, label: "peer-c", tier: "control", nodeId: "node-c" },
+        });
+
+        expect(granted.response.status).toBe(200);
+        expect(granted.body).toMatchObject({ peer: { keyId: current.keyId }, superseded: [old.keyId] });
+        expect(store.listTrustedPeers().map((peer) => peer.keyId)).toEqual([current.keyId]);
+      } finally {
+        store.close();
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
     test("lists in-flight enrollment sessions for the responder-side operator", async () => {
       const harness = trustHarness(memoryPeerStore().store);
       const result = await requestRouter(harness, "GET", "/v1/trust/enroll/sessions");

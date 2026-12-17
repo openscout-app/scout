@@ -2837,49 +2837,70 @@ export class SQLiteControlPlaneStore {
     return this.machine(id);
   }
 
-  upsertTrustedPeer(peer: TrustedPeerRecord): void {
+  /**
+   * Store a trusted peer. With `supersede` (an enrollment), the node's other
+   * active keys are revoked in the same transaction: a node trusted again
+   * under a new key no longer holds its old one. Returns the key IDs revoked.
+   */
+  upsertTrustedPeer(peer: TrustedPeerRecord, options: { supersede?: boolean } = {}): string[] {
     for (const [table, column] of [["guest_grants", "key_id"], ["mesh_access_devices", "key_id"], ["mesh_access_principals", "principal_id"]]) {
       if (this.db.query("SELECT name FROM sqlite_master WHERE type='table' AND name=?1").get(table)
         && this.db.query(`SELECT ${column} FROM ${table} WHERE ${column}=?1 LIMIT 1`).get(peer.keyId)) {
         throw new Error("key_in_use: guest/scoped device/principal keys cannot become legacy mesh peers");
       }
     }
-    this.db.query(
-      `INSERT INTO trusted_peers (
-        key_id, public_key, fingerprint, node_id, label, tier, granted_via,
-        granted_at, expires_at, revoked_at, last_seen_at, metadata_json,
-        tls_spki_fingerprint
-      ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
-      ON CONFLICT(key_id) DO UPDATE SET
-        public_key = excluded.public_key,
-        fingerprint = excluded.fingerprint,
-        node_id = excluded.node_id,
-        label = excluded.label,
-        tier = excluded.tier,
-        granted_via = excluded.granted_via,
-        granted_at = excluded.granted_at,
-        expires_at = excluded.expires_at,
-        revoked_at = excluded.revoked_at,
-        last_seen_at = excluded.last_seen_at,
-        metadata_json = excluded.metadata_json,
-        -- §11.2 pin lifecycle: a tls-absent card/record NEVER clears or
-        -- overwrites an existing pin — not on refresh, not on re-enrollment.
-        tls_spki_fingerprint = COALESCE(excluded.tls_spki_fingerprint, trusted_peers.tls_spki_fingerprint)`,
-    ).run(
-      peer.keyId,
-      peer.publicKey,
-      peer.fingerprint,
-      peer.nodeId ?? null,
-      peer.label,
-      peer.tier,
-      peer.grantedVia,
-      peer.grantedAt,
-      peer.expiresAt ?? null,
-      peer.revokedAt ?? null,
-      peer.lastSeenAt ?? null,
-      stringify(peer.metadata),
-      peer.tlsSpkiFingerprint ?? null,
-    );
+    const write = (this.db as SQLiteTransactionalDatabase).transaction((): string[] => {
+      this.db.query(
+        `INSERT INTO trusted_peers (
+          key_id, public_key, fingerprint, node_id, label, tier, granted_via,
+          granted_at, expires_at, revoked_at, last_seen_at, metadata_json,
+          tls_spki_fingerprint
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+        ON CONFLICT(key_id) DO UPDATE SET
+          public_key = excluded.public_key,
+          fingerprint = excluded.fingerprint,
+          node_id = excluded.node_id,
+          label = excluded.label,
+          tier = excluded.tier,
+          granted_via = excluded.granted_via,
+          granted_at = excluded.granted_at,
+          expires_at = excluded.expires_at,
+          revoked_at = excluded.revoked_at,
+          last_seen_at = excluded.last_seen_at,
+          metadata_json = excluded.metadata_json,
+          -- §11.2 pin lifecycle: a tls-absent card/record NEVER clears or
+          -- overwrites an existing pin — not on refresh, not on re-enrollment.
+          tls_spki_fingerprint = COALESCE(excluded.tls_spki_fingerprint, trusted_peers.tls_spki_fingerprint)`,
+      ).run(
+        peer.keyId,
+        peer.publicKey,
+        peer.fingerprint,
+        peer.nodeId ?? null,
+        peer.label,
+        peer.tier,
+        peer.grantedVia,
+        peer.grantedAt,
+        peer.expiresAt ?? null,
+        peer.revokedAt ?? null,
+        peer.lastSeenAt ?? null,
+        stringify(peer.metadata),
+        peer.tlsSpkiFingerprint ?? null,
+      );
+      if (!options.supersede || !peer.nodeId || peer.revokedAt !== undefined) return [];
+      const superseded = queryAll<{ key_id: string }, [string, string]>(
+        this.db,
+        `SELECT key_id FROM trusted_peers
+        WHERE node_id = ?1 AND key_id != ?2 AND revoked_at IS NULL`,
+        peer.nodeId,
+        peer.keyId,
+      ).map((row) => row.key_id);
+      this.db.query(
+        `UPDATE trusted_peers SET revoked_at = ?3
+        WHERE node_id = ?1 AND key_id != ?2 AND revoked_at IS NULL`,
+      ).run(peer.nodeId, peer.keyId, currentTimestampMs());
+      return superseded;
+    });
+    return write();
   }
 
   /**
