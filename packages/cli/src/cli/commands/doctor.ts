@@ -187,10 +187,12 @@ export async function runDoctorCommand(context: ScoutCommandContext, args: strin
     const meshBridgeCheck = await collectDoctorCheck("mesh-bridge", context);
     const sharedMcpCheck = await collectDoctorCheck("shared-mcp", context);
     const hostCheck = await collectDoctorCheck("host", context);
+    const versionsCheck = await collectDoctorCheck("versions", context);
     context.output.writeText(renderDoctorCheck(storeCheck));
     context.output.writeText(renderDoctorCheck(meshBridgeCheck));
     context.output.writeText(renderDoctorCheck(sharedMcpCheck));
     context.output.writeText(renderDoctorCheck(hostCheck));
+    context.output.writeText(renderDoctorCheck(versionsCheck));
     const nativeSection = renderNativeScoutdDoctorSection(native);
     if (nativeSection) {
       context.output.writeText(nativeSection);
@@ -201,6 +203,8 @@ export async function runDoctorCommand(context: ScoutCommandContext, args: strin
       meshBridgeCheck,
       sharedMcpCheck,
       hostCheck,
+      // An unreachable registry must not turn an offline doctor run inconclusive.
+      ...(versionsCheck.state === "inconclusive" ? [] : [versionsCheck]),
       doctorNativeCheck(native),
     ], bun.supported);
     process.exitCode = repairFailed || native.fix.entries.some((entry) => entry.status === "failed") ? 1 : doctorExitCode(assessment);
@@ -214,12 +218,14 @@ export async function runDoctorCommand(context: ScoutCommandContext, args: strin
   const meshBridge = await collectDoctorCheck("mesh-bridge", context);
   const sharedMcp = await collectDoctorCheck("shared-mcp", context);
   const host = await collectDoctorCheck("host", context);
+  const versions = await collectDoctorCheck("versions", context);
   const assessment = assessDoctorChecks([
     { state: coreServiceStateToDoctorState(report.service.state) },
     store,
     meshBridge,
     sharedMcp,
     host,
+    ...(versions.state === "inconclusive" ? [] : [versions]),
   ], bun.supported);
   writeDoctorJsonLine(context, {
     phase: "complete",
@@ -230,6 +236,7 @@ export async function runDoctorCommand(context: ScoutCommandContext, args: strin
     meshBridge,
     sharedMcp,
     host,
+    versions,
   });
   process.exitCode = doctorExitCode(assessment);
 }

@@ -33,7 +33,7 @@ function harness() {
  * service, and an npm registry whose latest is 0.2.101. Every command and
  * fetch is recorded.
  */
-function localHost(input: { failBun?: boolean; registry?: Record<string, unknown> } = {}) {
+function localHost(input: { failBun?: boolean; registry?: Record<string, unknown>; mesh?: { version: string; channel: "release" | "checkout" } } = {}) {
   const home = "/h";
   const pkg = "/h/.bun/install/global/node_modules/@openscout/scout";
   const files = new Map<string, string>([
@@ -43,8 +43,14 @@ function localHost(input: { failBun?: boolean; registry?: Record<string, unknown
   const commands: string[] = [];
   const fetched: string[] = [];
   const registry = input.registry ?? { "dist-tags": { latest: "0.2.101" }, versions: { "0.2.100": {}, "0.2.101": {} } };
+  const extensionInstalls: string[] = [];
   const local = {
     platform: "darwin" as const,
+    // Never read this machine's extensions or the network.
+    extensions: {
+      list: () => input.mesh ? [{ name: "mesh", version: input.mesh.version, build: { channel: input.mesh.channel } }] : [],
+      install: async (name: string, tag: string) => { extensionInstalls.push(`${name}@${tag}`); return tag.slice(1); },
+    },
     fetch: async (url: string) => {
       fetched.push(String(url));
       return new Response(JSON.stringify(registry), { status: 200 });
@@ -73,8 +79,34 @@ function localHost(input: { failBun?: boolean; registry?: Record<string, unknown
       },
     },
   };
-  return { local, commands, fetched };
+  return { local, commands, fetched, extensionInstalls };
 }
+
+describe("scout update — release-managed extensions", () => {
+  test("moves a release mesh build onto the core release after core updates", async () => {
+    const { context, text } = harness();
+    const host = localHost({ mesh: { version: "0.2.100", channel: "release" } });
+    await runUpdateCommand(context, [], host.local);
+    expect(host.extensionInstalls).toEqual(["mesh@v0.2.101"]);
+    expect(text()).toContain("ext mesh updated");
+  });
+
+  test("holds a checkout-built mesh and installs nothing", async () => {
+    const { context, text } = harness();
+    const host = localHost({ mesh: { version: "0.2.100", channel: "checkout" } });
+    await runUpdateCommand(context, [], host.local);
+    expect(host.extensionInstalls).toEqual([]);
+    expect(text()).toContain("ext mesh held");
+  });
+
+  test("--check reports a mesh update as available", async () => {
+    const { context } = harness();
+    const host = localHost({ mesh: { version: "0.2.100", channel: "release" } });
+    await runUpdateCommand(context, ["--check"], host.local);
+    expect(host.extensionInstalls).toEqual([]);
+    expect(process.exitCode).toBe(UPDATE_AVAILABLE_EXIT_CODE);
+  });
+});
 
 describe("scout update — npm only", () => {
   test("installs the latest npm version with bun and touches no app or web app", async () => {

@@ -11,6 +11,7 @@ export * from "./a2a-delivery.js";
 export * from "./scout-agent-card.js";
 export * from "./relay-agent-card.js";
 export * from "./mesh.js";
+export * from "./mesh-bridge-identity.js";
 export * from "./machines.js";
 export * from "./connections.js";
 export * from "./conversations.js";

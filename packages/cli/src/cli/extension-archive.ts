@@ -10,6 +10,7 @@ export const OFFICIAL_SCOUT_RELEASE_ORIGIN = "https://github.com" as const;
 export const OFFICIAL_SCOUT_CHECKSUMS_ASSET = "scout-ext-sha256sums.txt" as const;
 
 export const OFFICIAL_SCOUT_EXTENSIONS = Object.freeze([
+  "mesh",
   "vercel-board",
   "callback-sandbox",
 ] as const);

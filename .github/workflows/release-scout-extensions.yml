@@ -1,0 +1,111 @@
+# Builds the release-managed CLI extensions and attaches them to the public
+# GitHub release for the version, where `scout update` and
+# `scout extensions update <name> --from-release` install them. Keeping the
+# mesh bridge on the same release as core is what stops a bridge from silently
+# running an old build after core moves ahead.
+#
+#   scout-ext-mesh-<version>.tgz   the mesh extension (runs `scout mesh bridge`)
+#   scout-ext-sha256sums.txt       sha256sum of each archive; the CLI reads it first
+name: Release Scout extensions
+
+on:
+  workflow_run:
+    workflows: ["Release Package npm"]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing public release tag (vX.Y.Z)"
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-scout-extensions-${{ github.event.workflow_run.head_sha || inputs.tag }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.event.workflow_run.head_sha || format('refs/tags/{0}', inputs.tag) }}
+          fetch-depth: 0
+
+      - name: Resolve release tag
+        id: release
+        shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag || '' }}
+        run: |
+          set -euo pipefail
+          sha="$(git rev-parse HEAD^{commit})"
+          version="$(node -p 'require("./packages/cli/package.json").version')"
+          tag="${INPUT_TAG:-v$version}"
+          if [[ "$tag" != "v$version" ]]; then
+            echo "Tag $tag does not match packages/cli version $version" >&2
+            exit 1
+          fi
+          git fetch origin "refs/tags/${tag}:refs/tags/${tag}"
+          tag_sha="$(git rev-parse "refs/tags/$tag^{commit}" 2>/dev/null || true)"
+          if [[ "$tag_sha" != "$sha" ]]; then
+            echo "Tag $tag resolves to ${tag_sha:-nothing}, expected $sha" >&2
+            exit 1
+          fi
+          git fetch --no-tags origin refs/heads/main
+          git merge-base --is-ancestor HEAD FETCH_HEAD || {
+            echo "Release tag is not reachable from public main." >&2
+            exit 1
+          }
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: "1.4.4"
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Build and pack
+        shell: bash
+        env:
+          VERSION: ${{ steps.release.outputs.version }}
+        run: |
+          set -euo pipefail
+          export SCOUT_MESH_RELEASE_BUILD=1
+          export SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
+          bun run --cwd packages/mesh-extension build "$PWD/dist/mesh"
+          node -e '
+            const m = require("./dist/mesh/extension.json");
+            if (m.version !== process.env.VERSION || m.build?.channel !== "release") {
+              console.error("unexpected manifest", m); process.exit(1);
+            }'
+          mkdir -p out
+          tar -czf "out/scout-ext-mesh-$VERSION.tgz" -C dist mesh
+          (cd out && sha256sum scout-ext-*.tgz > scout-ext-sha256sums.txt && cat scout-ext-sha256sums.txt)
+
+      - name: Upload to the public release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.release.outputs.tag }}
+        run: |
+          set -euo pipefail
+          # The scout-tui workflow creates the release; wait for it rather than race it.
+          for _ in $(seq 1 60); do
+            gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1 && break
+            sleep 10
+          done
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null
+          cd out
+          # Archives first, manifest last: the CLI reads the manifest before
+          # any archive, so it never sees a checksum for a missing file.
+          gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber scout-ext-*.tgz
+          gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber scout-ext-sha256sums.txt

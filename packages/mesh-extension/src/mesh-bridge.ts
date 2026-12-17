@@ -9,6 +9,7 @@ import type { McpEventPrincipal } from "@openscout/protocol";
 import { SCOUT_MCP_CORE_TOOL_NAMES } from "@openscout/protocol";
 
 import { watchMailboxNotifications } from "./mailbox-notifications.ts";
+import { bridgeBuildIdentity, bridgeIdentityHeaders, type BridgeBuildIdentity } from "./build-identity.ts";
 
 export interface McpBridgeBoundEnvelope {
   v: 1;
@@ -170,6 +171,8 @@ export interface ScoutMeshMcpBridgeOptions {
   toolNames: string[];
   client: RuntimeHttpClient;
   eventsEnabled?: boolean;
+  /** Reported to the relay on connect; defaults to this build's identity. */
+  identity?: BridgeBuildIdentity;
   log?: (line: string) => void;
 }
 
@@ -297,10 +300,13 @@ export async function startScoutMeshMcpBridge(
     return delay;
   };
 
+  const identity = options.identity ?? bridgeBuildIdentity();
+  const identityHeaders = bridgeIdentityHeaders(identity);
+
   const connect = () => {
     if (closed) return;
     const ws = new WebSocket(wsUrl, {
-      headers: { authorization: `Bearer ${options.token}` },
+      headers: { authorization: `Bearer ${options.token}`, ...identityHeaders },
     } as unknown as string[]);
     socket = ws;
     let lastFrameAt = Date.now();
@@ -361,7 +367,7 @@ export async function startScoutMeshMcpBridge(
       attempt = 0;
       lastFrameAt = Date.now();
       openedAt = Date.now();
-      log(`bridge: connected to relay (tools: ${options.toolNames.join(", ")}; authenticated relay principals only)`);
+      log(`bridge: connected to relay as Scout ${identity.version}${identity.commit ? ` (${identity.commit})` : ""}, protocol ${identity.protocol} (tools: ${options.toolNames.join(", ")}; authenticated relay principals only)`);
     });
     ws.addEventListener("message", (event) => {
       lastFrameAt = Date.now();

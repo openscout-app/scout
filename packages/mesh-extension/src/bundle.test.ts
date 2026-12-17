@@ -19,6 +19,10 @@ test('artifact is relocatable, help-first and contains no runtime paths or store
   const r=await result(command(['--config',join(dir,'nonexistent'),'--help']));expect(r.code).toBe(0);expect(r.out).toContain('HTTP runtime client');
   const help=await result(command(['access','--help','--config',join(dir,'nonexistent')]));expect(help.code).toBe(0);expect(help.out).toContain('admin-key create');
   const manifest=JSON.parse(readFileSync(join(dir,'artifact/extension.json'),'utf8'));expect(manifest).toMatchObject({api:1,command:'bin/scout-mesh',name:'mesh'});
+  // The artifact carries the core release it was built from, so skew is visible.
+  const coreVersion=JSON.parse(readFileSync(resolve(import.meta.dir,'../../cli/package.json'),'utf8')).version;
+  expect(manifest.version).toBe(coreVersion);expect(manifest.build).toMatchObject({version:coreVersion,protocol:1,channel:'checkout'});
+  expect(readFileSync(executable,'utf8')).toContain(`'{"version":"${coreVersion}"`);
   const code=readFileSync(executable,'utf8');for(const forbidden of ['apps/desktop/src','packages/runtime/src/node-identity.ts','packages/runtime/src/support-paths.ts','packages/runtime/src/broker-runtime.ts'])expect(code).not.toContain(forbidden);
 });
 test('detached executable reads HTTP status and canonical ping only',async()=>{

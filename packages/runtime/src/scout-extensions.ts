@@ -70,6 +70,23 @@ export type ScoutExtensionApp = {
   surfaces: ScoutExtensionSurface[];
 };
 
+export type ScoutExtensionBuild = {
+  commit: string | null;
+  builtAt: string | null;
+  /** "release" for a published artifact, "checkout" for a local build. */
+  channel: "release" | "checkout" | "unknown";
+};
+
+/** Reads extension.json "build"; anything malformed is dropped, never trusted. */
+export function parseScoutExtensionBuild(value: unknown): ScoutExtensionBuild | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const record = value as Record<string, unknown>;
+  const commit = typeof record.commit === "string" && /^[0-9a-f]{7,40}$/.test(record.commit) ? record.commit : null;
+  const builtAt = typeof record.builtAt === "string" && !Number.isNaN(Date.parse(record.builtAt)) ? record.builtAt : null;
+  const channel = record.channel === "release" || record.channel === "checkout" ? record.channel : "unknown";
+  return { commit, builtAt, channel };
+}
+
 export type ScoutExtension = {
   name: string;
   /** Missing on historical API-1 objects; never changes their transport. */
@@ -80,6 +97,8 @@ export type ScoutExtension = {
   /** The extensions folder it was found in. */
   root: string;
   version?: string;
+  /** Build provenance from extension.json "build", when the artifact recorded it. */
+  build?: ScoutExtensionBuild;
   removed?: boolean;
   /** Static completion words, or a trusted executable in `complete` (exclusive). */
   completion?: string[];
@@ -379,7 +398,7 @@ function readInstalled(root: string, name: string, env: Env): ScoutExtension | u
       ? `cannot read its extension.json: permission denied (${code}).`
       : `cannot read its extension.json (${manifestPath}).`);
   }
-  let manifest: { summary?: unknown; command?: unknown; api?: unknown; version?: unknown; disabled?: unknown; completion?: unknown; complete?: unknown; docs?: unknown; instance?: unknown; invocation?: unknown; mcp?: unknown; app?: unknown };
+  let manifest: { summary?: unknown; command?: unknown; api?: unknown; version?: unknown; build?: unknown; disabled?: unknown; completion?: unknown; complete?: unknown; docs?: unknown; instance?: unknown; invocation?: unknown; mcp?: unknown; app?: unknown };
   try {
     manifest = JSON.parse(readExtensionFile(realpathSync(manifestPath), 16 * 1024));
   } catch (error) {
@@ -469,7 +488,7 @@ function readInstalled(root: string, name: string, env: Env): ScoutExtension | u
     if (instance !== resolveOpenScoutInstanceName(env)) return refuse(command,
       `is installed for instance ${instance}, not the selected instance ${resolveOpenScoutInstanceName(env)}. Install the matching artifact.`, summary, "wrong_instance");
   }
-  return { name, command, summary, root, docs, complete, completion, ...(mcp ? { mcp } : {}), ...(app ? { app } : {}), ...(invocation ? { api: 2 as const, invocation } : {}), ...(typeof manifest.version === "string" ? { version: manifest.version } : {}) };
+  return { name, command, summary, root, docs, complete, completion, ...(mcp ? { mcp } : {}), ...(app ? { app } : {}), ...(invocation ? { api: 2 as const, invocation } : {}), ...(typeof manifest.version === "string" ? { version: manifest.version } : {}), ...(parseScoutExtensionBuild(manifest.build) ? { build: parseScoutExtensionBuild(manifest.build) } : {}) };
 }
 
 /** The installed extension for one verb, if any. ~/.scout wins over ~/.openscout. */

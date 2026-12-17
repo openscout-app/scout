@@ -18,6 +18,7 @@ import { resolveOpenScoutSupportPaths } from "@openscout/runtime/config";
 import type { ScoutCommandContext } from "../context.ts";
 import { defaultScoutContextDirectory } from "../context.ts";
 import { hasHelpFlagBeforeSeparator } from "../help-flag.ts";
+import { loadVersionSkew, renderVersionSkewRow } from "../version-skew.ts";
 import {
   MESH_BRIDGE_CREDENTIAL_KEYCHAIN_SERVICE,
   connectMeshBridge,
@@ -374,6 +375,7 @@ type BaseMeshBridgeState = {
   pid?: number | null;
   reason?: string;
   entrypoint?: string;
+  extensionVersion?: string | null;
   updatedAt?: number;
 };
 
@@ -401,6 +403,13 @@ async function bridgeStatus(context: ScoutCommandContext): Promise<void> {
   context.stdout(`mesh bridge: ${label}${pidAlive ? ` (pid ${state.pid})` : ""}${state.reason ? ` — ${state.reason}` : ""}`);
   if (state.entrypoint) context.stdout(`  entrypoint: ${state.entrypoint}`);
   context.stdout(`  logs: ${join(supportDirectory(), "logs", "base", "mesh-bridge.stderr.log")}`);
+  // Compare the running bridge and its extension with the latest release.
+  const { rows, latestError } = await loadVersionSkew({ env: context.env, supportDirectory: supportDirectory() });
+  const bridgeRows = rows.filter((row) => row.part === "mesh bridge" || row.part === "extension mesh");
+  if (!bridgeRows.some((row) => row.latest)) {
+    context.stdout(`  version: ${state.extensionVersion ?? "unknown"} (latest release unavailable${latestError ? `: ${latestError}` : ""})`);
+  }
+  for (const row of bridgeRows) context.stdout(`  ${renderVersionSkewRow(row)}`);
 }
 
 function isProcessAlive(pid: number): boolean {

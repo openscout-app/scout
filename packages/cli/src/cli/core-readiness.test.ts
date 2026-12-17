@@ -33,7 +33,7 @@ function fixture() {
 }
 test("the default assessment contains only core checks, never CA or private Web-PTY prerequisites", () => {
   // `host` is Scout core's own read-only host inventory, not a private app prerequisite.
-  expect([...DOCTOR_CHECK_NAMES]).toEqual(["broker", "store", "native", "runtimes", "mesh-bridge", "mesh-identity", "shared-mcp", "probes", "post-quantum", "host"]);
+  expect([...DOCTOR_CHECK_NAMES]).toEqual(["broker", "store", "native", "runtimes", "mesh-bridge", "mesh-identity", "shared-mcp", "probes", "post-quantum", "host", "versions"]);
 });
 test("real source setup is headless/core-only even with hostile private dependency executables on PATH", () => {
   const f = fixture();
@@ -91,6 +91,9 @@ mock.module(${JSON.stringify(source("./scoutd.ts"))},()=>({...native,loadNativeS
 // The host inventory reads /Applications and the process table, which a temp HOME does not isolate.
 const inventory=await import(${JSON.stringify(source("../lib/host/inventory.ts"))});
 mock.module(${JSON.stringify(source("../lib/host/inventory.ts"))},()=>({...inventory,loadHostInventory:async(input)=>inventory.inspectHostInventory({...inventory.createHostInventoryDeps(input),platform:"linux",processes:()=>[]})}));
+// The release comparison reads the npm registry; keep the doctor run offline.
+const skew=await import(${JSON.stringify(source("./version-skew.ts"))});
+mock.module(${JSON.stringify(source("./version-skew.ts"))},()=>({...skew,loadVersionSkew:async()=>({rows:[],latestError:"offline fixture"})}));
 const {runDoctorCommand}=await import(${JSON.stringify(source("./commands/doctor.ts"))});
 const {createScoutCommandContext}=await import(${JSON.stringify(source("./context.ts"))});
 for(const args of [["--json"],["--detail"],["--fix","--yes"]]) {

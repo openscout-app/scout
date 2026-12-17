@@ -21,6 +21,7 @@ import { readMeshTrustedPeers, type MeshTrustedPeerListing } from "../lib/core/m
 import { postQuantumWarnings } from "../lib/core/mesh/service.ts";
 import { resolveScoutBrokerUrl } from "../lib/core/broker/service.ts";
 import type { HostInventory } from "../lib/host/inventory.ts";
+import { loadVersionSkew, staleVersionRows, type VersionSkewRow } from "./version-skew.ts";
 
 /** The executing Bun, not a different executable found later on PATH. */
 export function doctorBunReport(version = process.versions.bun) {
@@ -28,7 +29,7 @@ export function doctorBunReport(version = process.versions.bun) {
     supported: supportedBunVersion(version), upgrade: "bun upgrade" };
 }
 
-export const DOCTOR_CHECK_NAMES = ["broker", "store", "native", "runtimes", "mesh-bridge", "mesh-identity", "shared-mcp", "probes", "post-quantum", "host"] as const;
+export const DOCTOR_CHECK_NAMES = ["broker", "store", "native", "runtimes", "mesh-bridge", "mesh-identity", "shared-mcp", "probes", "post-quantum", "host", "versions"] as const;
 export type DoctorCheckName = typeof DOCTOR_CHECK_NAMES[number];
 export type DoctorCheck = {
   name: DoctorCheckName;
@@ -307,6 +308,29 @@ export function doctorHostCheck(inventory: HostInventory): DoctorCheck {
   return { name, state: "working", detail: brief(`Host parts consistent: ${parts}.`) };
 }
 
+/**
+ * Release skew: a stale mesh bridge or mesh extension is impaired, because
+ * hosted callers fail through it; a CLI or runtime one release behind still works.
+ */
+export function doctorVersionsCheck(rows: readonly VersionSkewRow[], latestError: string | null): DoctorCheck {
+  const name = "versions" as const;
+  const stale = staleVersionRows(rows);
+  const latest = rows.find((row) => row.latest)?.latest ?? null;
+  if (stale.length) {
+    const bridgeSide = stale.some((row) => row.part === "mesh bridge" || row.part.startsWith("extension "));
+    const fixes = [...new Set(stale.map((row) => row.fix).filter((fix): fix is string => Boolean(fix)))];
+    return { name, state: bridgeSide ? "impaired" : "working",
+      detail: brief(`Behind ${latest ? `Scout ${latest}` : "the latest release"}: ${stale.map((row) => `${row.part} ${row.running ?? "unknown"}${row.detail ? ` (${row.detail})` : ""}`).join("; ")}.`),
+      ...(fixes.length ? { next: fixes.join("; then ") } : {}) };
+  }
+  if (!latest) {
+    return { name, state: "inconclusive", detail: brief(`Latest Scout release unavailable${latestError ? ` (${latestError})` : ""}; versions not compared.`),
+      next: "scout update --check" };
+  }
+  const summary = rows.map((row) => `${row.part} ${row.running ?? "unknown"} ${row.status}`).join(", ");
+  return { name, state: "working", detail: brief(`Scout ${latest} is the latest release: ${summary}.`) };
+}
+
 /** Internal read-only worker. Never routes through startup maintenance. */
 export async function collectDoctorCheck(name: DoctorCheckName, context: ScoutCommandContext): Promise<DoctorCheck> {
   switch (name) {
@@ -349,6 +373,10 @@ export async function collectDoctorCheck(name: DoctorCheckName, context: ScoutCo
       } catch (error) {
         return doctorPostQuantumCheck(null, error instanceof Error ? error.message : String(error));
       }
+    }
+    case "versions": {
+      const { rows, latestError } = await loadVersionSkew({ env: context.env, supportDirectory: resolveOpenScoutSupportPaths().supportDirectory });
+      return doctorVersionsCheck(rows, latestError);
     }
     case "host": {
       const { loadHostInventory } = await import("../lib/host/inventory.ts");

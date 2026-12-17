@@ -7,7 +7,8 @@ import { join } from "node:path";
 import { createModernScoutHandler, eventBrokerClient, startMcpEventDeliveryWorker } from "./mcp-events.ts";
 import { mcpEventPrincipalSchema } from "@openscout/runtime/client";
 import type { McpEventPrincipal } from "@openscout/protocol";
-import { SCOUT_MCP_CORE_TOOL_NAMES, resolveCanonicalMcpToolName } from "@openscout/protocol";
+import { MESH_BRIDGE_PROTOCOL_VERSION, SCOUT_MCP_CORE_TOOL_NAMES, meshBridgeIdentityHeaders, resolveCanonicalMcpToolName } from "@openscout/protocol";
+import { SCOUT_APP_VERSION } from "../lib/shared/product.ts";
 import { resolveScoutBrokerUrl } from "../lib/core/broker/service.ts";
 
 import { createScoutMcpServer } from "./scout-mcp.ts";
@@ -378,10 +379,14 @@ export async function startScoutMeshMcpBridge(
     return delay;
   };
 
+  // The CLI-hosted bridge (OPENSCOUT_MESH_BRIDGE_BIN) reports the CLI's own version.
+  const identityHeaders = meshBridgeIdentityHeaders({ version: SCOUT_APP_VERSION, commit: null, builtAt: null,
+    protocol: MESH_BRIDGE_PROTOCOL_VERSION, channel: "cli" });
+
   const connect = () => {
     if (closed) return;
     const ws = new WebSocket(wsUrl, {
-      headers: { authorization: `Bearer ${options.token}` },
+      headers: { authorization: `Bearer ${options.token}`, ...identityHeaders },
     } as unknown as string[]);
     socket = ws;
     let lastFrameAt = Date.now();

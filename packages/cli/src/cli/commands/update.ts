@@ -12,6 +12,7 @@ import { loadHostInventory, type HostInventory } from "../../lib/host/inventory.
 import { updateInstalledDesktop } from "./install.ts";
 import type { ScoutCommandContext } from "../context.ts";
 import { ScoutCliError } from "../errors.ts";
+import { reportReleaseExtensionUpdates, updateReleaseManagedExtensions, type ReleaseExtensionUpdateDependencies } from "../extension-release-update.ts";
 import {
   SHARED_SERVICE_LABEL,
   collectInstallAll,
@@ -29,6 +30,8 @@ export type ScoutUpdateDependencies = {
   platform?: NodeJS.Platform;
   inspect?: () => Promise<HostInventory>;
   updateDesktop?: typeof updateInstalledDesktop;
+  /** Moves release-managed extensions onto the core release. */
+  extensions?: ReleaseExtensionUpdateDependencies;
   /** Reads the npm registry. */
   fetch?: (url: string, init?: RequestInit) => Promise<Response>;
   /** Package and runtime steps. */
@@ -176,8 +179,15 @@ export async function runUpdateCommand(
       }),
     },
   );
+  // The mesh bridge runs an extension; keep it on the same release as core.
+  const extensions = await reportReleaseExtensionUpdates(context,
+    { target: result.target, check: options.check, force: options.force }, dependencies.extensions);
   if (options.check) {
-    process.exitCode = updateCheckExitCode(result);
+    process.exitCode = updateCheckExitCode(result) === 0 && extensions.some((entry) => entry.status === "would-change")
+      ? UPDATE_AVAILABLE_EXIT_CODE : updateCheckExitCode(result);
+  }
+  if (extensions.some((entry) => entry.status === "failed")) {
+    throw new ScoutCliError(`extensions did not reach ${result.target}: ${extensions.filter((entry) => entry.status === "failed").map((entry) => `${entry.name} (${entry.message})`).join(", ")}`);
   }
 }
 
@@ -254,8 +264,16 @@ async function coordinateUpdate(context: ScoutCommandContext, options: ScoutUpda
       }
     }
   }
-  const result = { action: "install-all" as const, target, force: options.force, check: options.check, parts, backup, facets: host.facets };
-  context.output.writeText(json ? JSON.stringify(result) : parts.map((part) => `${part.part}: ${part.status} — ${part.message}`).join("\n"));
-  process.exitCode = parts.some((p) => p.status === "failed") ? 1
-    : options.check && parts.some((p) => p.status === "would-change") ? UPDATE_AVAILABLE_EXIT_CODE : 0;
+  // Extensions follow core only when core reached (or would reach) the target.
+  const coreFailed = parts.some((p) => (p.part === "cli" || p.part === "runtime") && (p.status === "failed" || p.status === "held"));
+  const extensions = target && !coreFailed
+    ? await updateReleaseManagedExtensions(env, { target, check: options.check, force: options.force }, deps.extensions)
+    : [];
+  const result = { action: "install-all" as const, target, force: options.force, check: options.check, parts, extensions, backup, facets: host.facets };
+  context.output.writeText(json ? JSON.stringify(result) : [
+    ...parts.map((part) => `${part.part}: ${part.status} — ${part.message}`),
+    ...extensions.map((entry) => `extension ${entry.name}: ${entry.status} — ${entry.message}`),
+  ].join("\n"));
+  process.exitCode = parts.some((p) => p.status === "failed") || extensions.some((e) => e.status === "failed") ? 1
+    : options.check && (parts.some((p) => p.status === "would-change") || extensions.some((e) => e.status === "would-change")) ? UPDATE_AVAILABLE_EXIT_CODE : 0;
 }

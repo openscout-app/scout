@@ -1060,7 +1060,8 @@ async function spawnMeshBridge(desired: Extract<MeshBridgeDesiredState, { run: t
   });
   meshBridgeRunningKey = meshBridgeLaunchKey(desired,selected);
   meshBridgeObservedLaunch = {extensionState:selected.state,
-    ...(selected.state === "ready" ? {artifactDigest:selected.digest,extensionVersion:selected.extension.version ?? null} : {})};
+    ...(selected.state === "ready" ? {artifactDigest:selected.digest,extensionVersion:selected.extension.version ?? null,
+      extensionBuild:selected.extension.build ?? null} : {})};
   meshBridgeProcess = child;
   meshBridgeStartedAt = Date.now();
   meshBridgeUnconfiguredMtimeMs = null;

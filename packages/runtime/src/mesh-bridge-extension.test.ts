@@ -87,3 +87,17 @@ test('unavailable process identity is never mistaken for an absent bridge',async
   await fenceRecordedMeshBridge(support,{readIdentity:()=>null,isAlive:()=>false,signal:(_pid,s)=>signals.push(s)});
   expect(signals).toEqual([]);
 });
+
+test('replacing an OPENSCOUT_MESH_BRIDGE_BIN override changes the launch key',async()=>{
+  const { meshBridgeOverrideKey } = await import('./mesh-bridge-extension.ts');
+  const dir=mkdtempSync(join(tmpdir(),'bridge-bin-'));
+  try{
+    const bin=join(dir,'scout.mjs');writeFileSync(bin,'// old build\n');
+    const env={OPENSCOUT_MESH_BRIDGE_BIN:bin};const before=meshBridgeOverrideKey(env);
+    expect(before).toStartWith('absent:');
+    writeFileSync(bin,'// new build, longer\n');
+    expect(meshBridgeOverrideKey(env)).not.toBe(before);
+    expect(meshBridgeOverrideKey({})).toBe('absent');
+    expect(meshBridgeOverrideKey({OPENSCOUT_MESH_BRIDGE_BIN:'relative/scout.mjs'})).toBe('absent');
+  }finally{rmSync(dir,{recursive:true,force:true});}
+});

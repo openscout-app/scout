@@ -1,0 +1,7 @@
+{
+  "path": "packages/mesh-extension/scripts/build.ts",
+  "symbol": "spawnSync",
+  "category": "build-script",
+  "reason": "reads the source commit with git rev-parse once to stamp the mesh artifact's build identity; runs only at build time",
+  "owner": "mesh-extension"
+}
