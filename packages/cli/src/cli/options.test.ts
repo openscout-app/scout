@@ -74,6 +74,8 @@ describe("parseAskCommandOptions", () => {
     expect(parsed.targetLabel).toBe(`session:${id}`);
     expect(new Set(parsed.targets).size).toBe(1);
     expect(parsed.session).toBeUndefined();
+    const mixed = parseAskCommandOptions(["--to", "agent:worker", "--to", id, "--harness", "codex", "hello"], "/tmp");
+    expect(mixed.session).toBeUndefined();
   });
 
   test("parses remote --on/--host routes and rejects missing --project or mixed targets", () => {

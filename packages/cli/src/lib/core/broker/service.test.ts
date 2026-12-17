@@ -977,7 +977,7 @@ describe("scoutAskHandler", () => {
     });
   });
 
-  test("Radar UUIDs in FYIs reach delivery as exact sessions without a launch request", async () => {
+  test("Radar UUIDs reach the existing session for both FYIs and ordinary asks", async () => {
     useIsolatedOpenScoutHome();
     const deliveries: unknown[] = [];
     globalThis.fetch = (async (input, init) => {
@@ -999,7 +999,17 @@ describe("scoutAskHandler", () => {
       });
       expect(deliveries.at(-1)).not.toHaveProperty("execution");
     }
-    expect(deliveries).toHaveLength(2);
+    const id = "019251b8-10cf-7abc-a123-000000000001";
+    const ask = await scoutAskHandler({
+      senderId: "operator", senderContext: { agentId: "operator" }, requestId: "ordinary-ask",
+      to: id, harness: "codex", body: "Continue.", task: { version: 1 },
+    });
+    expect(ask.ok).toBe(true);
+    expect(deliveries).toHaveLength(3);
+    expect(deliveries.at(-1)).toMatchObject({
+      target: { kind: "session_id", sessionId: id }, targetSessionId: id,
+      execution: { session: "existing", targetSessionId: id, harness: "codex" },
+    });
   });
 
   test("a copied task ref gets one route prefix and a running-turn refusal stays actionable", async () => {
@@ -4922,9 +4932,11 @@ describe("explicit completion client fences", () => {
       const result = await scoutAskHandler({ senderId: "operator", body: "Review", completion, ...target });
       expect(result.error?.code).toBe("invalid_request");
     }
-    const missingId = await scoutAskHandler({ senderId: "operator", to: "id:agent-1", body: "Review",
-      relation: { kind: "joined", parentFlightId: "parent" } });
-    expect(missingId.error?.message).toContain("stable requestId");
+    for (const to of ["id:agent-1", "019251b8-10cf-7abc-a123-000000000001"]) {
+      const missingId = await scoutAskHandler({ senderId: "operator", to, body: "Review",
+        relation: { kind: "joined", parentFlightId: "parent" } });
+      expect(missingId.error?.message).toContain("stable requestId");
+    }
     expect(requests).toBe(0);
   });
 

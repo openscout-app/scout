@@ -6830,6 +6830,7 @@ export function createScoutMcpServer(options: {
       if (transientFallbackTrigger) {
         const fallbackPlan = resolveDirectHarnessFallbackPlan({
           error: transientFallbackTrigger,
+          to: targetTo,
           host: effectiveOnHost,
           task,
           channel,

@@ -561,6 +561,7 @@ export async function runAskWithOptions(
   if (brokerFallbackTrigger) {
     const fallbackPlan = resolveDirectHarnessFallbackPlan({
       error: brokerFallbackTrigger,
+      to,
       host: options.onHost,
       task: options.task,
       channel: options.channel,

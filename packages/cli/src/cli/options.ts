@@ -1357,11 +1357,11 @@ export function parseAskCommandOptions(
   if (!task.operator && !task.ref && !task.continue && !channel && !runtimeProfile && shouldInferCurrentProjectAskTarget({ targetLabel, projectPath, harness, model, reasoningEffort, role, session })) {
     projectPath = parsed.currentDirectory;
   }
-  const parsedExplicitTarget = targetLabel ? parseScoutComposerRouteTarget(targetLabel) : null;
+  // Mixed recipients need their own session defaults regardless of --to order.
   if (
     (harness || model || reasoningEffort || (role && !targetLabel))
     && !session
-    && parsedExplicitTarget?.kind !== "session_id"
+    && !targets.some(target => parseScoutComposerRouteTarget(target)?.kind === "session_id")
   ) {
     session = "new";
   }

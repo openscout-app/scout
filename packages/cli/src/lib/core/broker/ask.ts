@@ -480,7 +480,7 @@ const submitAsk: ScoutAskHandler = async (command) => {
     relation: Boolean(command.relation), decisionImages: command.decisionImages?.length ?? 0 });
   if (command.completion || command.relation) {
     const target = command.to?.trim();
-    const exactTarget = target && /^(id|session):[^\s]+$/.test(target);
+    const exactTarget = target && (nativeSessionUuid(target) || /^(id|session):[^\s]+$/.test(target));
     if (!exactTarget || command.projectPath || command.runtimeProfile || command.existingHandle
       || command.host || command.aliasScope || command.harness || command.model || command.reasoningEffort
       || command.placement || command.executionMode || command.workload || command.sandbox || command.workspace === "new_worktree" || command.session === "new") {
