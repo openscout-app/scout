@@ -82,6 +82,7 @@ const scoutRouteTargetSchema: z.ZodType<ScoutRouteTarget> = z.discriminatedUnion
     profile: nonEmptyString,
     projectPath: nonEmptyString,
     reasoningEffort: z.enum(SCOUT_REASONING_EFFORTS).optional(),
+    host: nonEmptyString.optional(),
     ...routeTargetValueSchema,
   }).passthrough(),
   z.object({

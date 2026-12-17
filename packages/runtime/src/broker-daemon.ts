@@ -63,6 +63,8 @@ import { iterateMessageRecordsAsync, readMessageRecord } from "./broker-message-
 import { BrokerDecisionCardService } from "./broker-decision-cards.js";
 import { sessionActorAlias } from "./session-alias.js";
 import { createTailscaleListenerGuard, isRuntimeLoopbackTcpSocket, type LocalListenerKind } from "./mesh-tailscale-listener-guard.js";
+import { buildMeshProjectHint, resolveRemoteProjectRoot } from "./mesh-project-resolution.js";
+import { executionForBrokerRuntimeProfile } from "./broker-runtime-profiles.js";
 import { MeshFeedback } from "./mesh-feedback.js";
 import { MeshBridgeManagement } from "./mesh-bridge-management.js";
 import { meshDiagnostics } from "./mesh-diagnostics.js";
@@ -3090,6 +3092,26 @@ function isLocalDirectory(path: string): boolean {
   }
 }
 
+function localCandidateProjectRoots(snapshot: ReturnType<typeof runtime.snapshot>): string[] {
+  const roots: string[] = [];
+  for (const agent of Object.values(snapshot.agents)) {
+    if (agent.homeNodeId !== nodeId) continue;
+    const root = agent.metadata?.projectRoot;
+    if (typeof root === "string" && root.trim()) roots.push(root.trim());
+  }
+  for (const endpoint of Object.values(snapshot.endpoints)) {
+    if (endpoint.nodeId !== nodeId) continue;
+    if (typeof endpoint.projectRoot === "string" && endpoint.projectRoot.trim()) {
+      roots.push(endpoint.projectRoot.trim());
+    }
+    const metaRoot = endpoint.metadata?.projectRoot;
+    if (typeof metaRoot === "string" && metaRoot.trim()) {
+      roots.push(metaRoot.trim());
+    }
+  }
+  return roots;
+}
+
 /**
  * Project-path asks start a new session where the project lives. A path that
  * exists here starts locally; otherwise trusted peers are asked (most likely
@@ -3097,9 +3119,9 @@ function isLocalDirectory(path: string): boolean {
  * forwards the invocation to that machine.
  */
 async function createProjectSessionForDelivery(
-  input: Parameters<typeof createCardlessProjectSessionForDelivery>[0] & { host?: string },
+  input: Parameters<typeof createCardlessProjectSessionForDelivery>[0] & { host?: string; profile?: string },
 ) {
-  const { host, ...localInput } = input;
+  const { host, profile, ...localInput } = input;
   let onlyPeer: NodeDefinition | undefined;
   if (host?.trim()) {
     const snapshot = runtime.snapshot();
@@ -3115,10 +3137,20 @@ async function createProjectSessionForDelivery(
     // registry refresh has run, which is not caused by this request. So these
     // refusals are pre-effect, and the same request ID may be retried once fixed.
     if (resolution.kind === "local") {
-      if (!isLocalDirectory(resolve(expandHomePath(input.projectPath)))) {
-        throw new RetryablePreEffectFailure(`--on ${host} is this machine, and ${input.projectPath} is not a folder here.`);
+      const localRoot = resolveRemoteProjectRoot({
+        projectPath: input.projectPath,
+        projectHint: buildMeshProjectHint(input.projectPath),
+        candidateRoots: localCandidateProjectRoots(snapshot),
+        nodeId,
+      });
+      if (!localRoot.ok) {
+        throw new RetryablePreEffectFailure(
+          localRoot.reason === "project_ambiguous"
+            ? `--on ${host} is this machine: ${localRoot.detail}.`
+            : `--on ${host} is this machine, and ${input.projectPath} is not a folder here.`,
+        );
       }
-      return createCardlessProjectSessionForDelivery(localInput);
+      return createCardlessProjectSessionForDelivery({ ...localInput, projectPath: localRoot.projectRoot });
     }
     if (resolution.kind === "ambiguous") {
       throw new RetryablePreEffectFailure(
@@ -3155,21 +3187,20 @@ async function createProjectSessionForDelivery(
       return createCardlessProjectSessionForDelivery(localInput);
     }
   }
-  if (input.workspace === "new_worktree") {
-    // The mesh session-start request carries no workspace choice; refuse
-    // rather than start the peer session in its shared checkout.
-    throw new RetryablePreEffectFailure(
-      `workspace new_worktree is not supported for a session on another machine (${input.projectPath}).`
-      + " Ask without workspace new_worktree, or ask on the machine that holds the project.",
-    );
-  }
   const execution = input.execution;
+  const projectHint = buildMeshProjectHint(input.projectPath);
   const request: MeshProjectSessionStartInput = {
     projectPath: input.projectPath.trim(),
+    ...(projectHint ? { projectHint } : {}),
     ...(execution?.harness ? { harness: execution.harness } : {}),
+    ...(profile?.trim() ? { profile: profile.trim() } : {}),
     ...(execution?.model?.trim() ? { model: execution.model.trim() } : {}),
     ...(execution?.reasoningEffort?.trim() ? { reasoningEffort: execution.reasoningEffort.trim() } : {}),
     ...(execution?.placement ? { placement: execution.placement } : {}),
+    ...(input.workspace ? { workspace: input.workspace } : {}),
+    ...(execution?.sandbox ? { sandbox: execution.sandbox } : {}),
+    ...(execution?.executionMode ? { executionMode: execution.executionMode } : {}),
+    ...(execution?.workload?.trim() ? { workload: execution.workload.trim() } : {}),
     requesterId: input.requesterId,
   };
   const snapshot = runtime.snapshot();
@@ -3249,30 +3280,66 @@ async function recordMeshSessionPeer<T extends { ok: boolean; endpoint?: AgentEn
 
 /** Peer side of mesh session start: start locally only, never fan out. */
 async function startMeshProjectSessionForPeer(input: MeshProjectSessionStartInput & { peerKeyId?: string }) {
-  const projectRoot = resolve(expandHomePath(input.projectPath));
-  if (!isLocalDirectory(projectRoot)) {
+  const snapshot = runtime.snapshot();
+  const resolvedRoot = resolveRemoteProjectRoot({
+    projectPath: input.projectPath,
+    projectHint: input.projectHint,
+    candidateRoots: localCandidateProjectRoots(snapshot),
+    nodeId,
+  });
+  if (!resolvedRoot.ok) {
     return {
       ok: false as const,
-      reason: "project_unknown",
-      detail: `project path ${input.projectPath} does not exist on ${nodeId}`,
+      reason: resolvedRoot.reason,
+      detail: resolvedRoot.detail,
     };
   }
+  const projectRoot = resolvedRoot.projectRoot;
   // Peer-supplied harness rides in as a plain string; only a known kind narrows.
-  const harness = input.harness && (AGENT_HARNESSES as readonly string[]).includes(input.harness)
+  const explicitHarness = input.harness && (AGENT_HARNESSES as readonly string[]).includes(input.harness)
     ? input.harness as AgentHarness
     : undefined;
-  const placement = input.placement === "foreground" || input.placement === "background"
+  let profileExecution: InvocationRequest["execution"] | undefined;
+  if (input.profile?.trim()) {
+    const resolvedProfile = executionForBrokerRuntimeProfile({
+      profileId: input.profile.trim(),
+      reasoningEffort: input.reasoningEffort?.trim() || undefined,
+    });
+    if (!resolvedProfile) {
+      return {
+        ok: false as const,
+        reason: "invalid_profile",
+        detail: `unknown or incompatible runtime profile "${input.profile}" on ${nodeId}`,
+      };
+    }
+    if (explicitHarness && resolvedProfile.harness && explicitHarness !== resolvedProfile.harness) {
+      return {
+        ok: false as const,
+        reason: "runtime_conflict",
+        detail: `runtime profile "${input.profile}" requires harness "${resolvedProfile.harness}"; explicit harness "${explicitHarness}" conflicts`,
+      };
+    }
+    profileExecution = resolvedProfile;
+  }
+  const placement = input.placement === "foreground" || input.placement === "background" || input.placement === "sandboxed"
     ? input.placement
     : undefined;
+  const harness = explicitHarness ?? profileExecution?.harness;
+  const model = input.model?.trim() || profileExecution?.model;
+  const reasoningEffort = input.reasoningEffort?.trim() || profileExecution?.reasoningEffort;
   try {
     const resolved = await createCardlessProjectSessionForDelivery({
       projectPath: projectRoot,
       execution: {
         ...(harness ? { harness } : {}),
-        ...(input.model ? { model: input.model } : {}),
-        ...(input.reasoningEffort ? { reasoningEffort: input.reasoningEffort } : {}),
+        ...(model ? { model } : {}),
+        ...(reasoningEffort ? { reasoningEffort } : {}),
         ...(placement ? { placement } : {}),
+        ...(input.sandbox ? { sandbox: input.sandbox } : {}),
+        ...(input.executionMode ? { executionMode: input.executionMode } : {}),
+        ...(input.workload?.trim() ? { workload: input.workload.trim() } : {}),
       } as InvocationRequest["execution"],
+      ...(input.workspace === "new_worktree" ? { workspace: "new_worktree" as const } : {}),
       requesterId: input.requesterId?.trim() || "mesh-peer",
       createdAt: Date.now(),
     });
@@ -4676,6 +4743,20 @@ const meshApprovalShare = createMeshApprovalShare({
   nodeId,
   listSnapshots: () => listPairingSessionSnapshots(),
   decide: (input) => decidePairingApproval(input),
+  listNativePermissions: () => permissionService.listPending(),
+  decideNativePermission: async (input) => {
+    const peerKeyId = input.actor.startsWith("peer:") ? input.actor.slice("peer:".length) : undefined;
+    await permissionService.decide(
+      input.requestId,
+      input.version,
+      input.decision,
+      undefined,
+      peerKeyId
+        ? { actorId: peerKeyId, rootActorId: operatorActorId, source: "unverified", peerKeyId, rootPeerKeyId: peerKeyId }
+        : { actorId: operatorActorId, rootActorId: operatorActorId, source: "local-admin" },
+      "mac-companion",
+    );
+  },
   readConfig: readMeshApprovals,
   auditPath: join(supportDirectory, "logs", "mesh-approvals.log"),
 });
@@ -5522,6 +5603,43 @@ const routeRequest = createBrokerHttpRouter({
   getHarnessTopologySnapshot,
   getTailDiscovery,
   readTailSessionUsage,
+  proxyRemoteTailRecent: async (remoteNodeId, url) => {
+    const authority = runtime.node(remoteNodeId);
+    if (!authority || authority.meshId !== meshId) {
+      return { status: 404, body: { error: "remote_node_unknown" } };
+    }
+    if (!authority.brokerUrl) {
+      return { status: 503, body: { error: "remote_broker_unavailable" } };
+    }
+    const trusted = trustedPeerForBrokerBaseUrl(authority.brokerUrl);
+    if (!trusted || trusted.nodeId !== remoteNodeId) {
+      return { status: 403, body: { error: "remote_peer_not_trusted" } };
+    }
+    const forwardParams = new URLSearchParams();
+    for (const key of ["sessionId", "query", "project", "cwd", "transcripts", "plain"] as const) {
+      const value = url.searchParams.get(key);
+      if (value !== null) forwardParams.set(key, value);
+    }
+    for (const key of ["sources", "kinds"] as const) {
+      for (const value of url.searchParams.getAll(key)) {
+        forwardParams.append(key, value);
+      }
+    }
+    const parsedLimit = Number.parseInt(url.searchParams.get("limit") ?? "40", 10);
+    const boundedLimit = Number.isFinite(parsedLimit) && parsedLimit > 0 ? Math.min(parsedLimit, 100) : 40;
+    forwardParams.set("limit", String(boundedLimit));
+    const path = `/v1/mesh/tail/recent?${forwardParams.toString()}`;
+    try {
+      const forwarded = await daemonMeshPeerFetch(authority.brokerUrl, path, {
+        method: "GET",
+        signal: AbortSignal.timeout(10_000),
+      });
+      const body = await forwarded.json().catch(() => ({ error: "invalid_remote_tail_response" }));
+      return { status: forwarded.status, body };
+    } catch {
+      return { status: 502, body: { error: "remote_tail_unreachable" } };
+    }
+  },
   nudgeHarnessTopologyScan,
   deliveryHttpService,
   durableActionHttpService,

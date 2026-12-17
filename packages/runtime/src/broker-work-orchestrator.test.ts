@@ -2055,20 +2055,12 @@ describe("BrokerWorkOrchestrator & /v1/work/* routes", () => {
       expect(dry.workers[1]?.branchName).toMatch(/^scout\/bakeoff\/bo-dry-1-[0-9a-f]{8}\/2-claude$/);
       expect(deliveries.length).toBe(0);
 
-      // Named-agent and host-qualified remote targets cannot bind to local bakeoff worktrees (fail closed unless worktrees: false).
+      // Named-agent targets cannot bind to local bakeoff worktrees (fail closed unless worktrees: false).
       await expect(
         orchestrator.start({
           brief: "Named agent isolation check",
           mode: "bakeoff",
           workers: ["codex", "@reviewer"],
-          worktrees: true,
-        }),
-      ).rejects.toMatchObject({ status: 400, code: "bakeoff_worktrees_incompatible_target" });
-      await expect(
-        orchestrator.start({
-          brief: "Remote host isolation check",
-          mode: "bakeoff",
-          workers: ["codex", "codex@remote-test"],
           worktrees: true,
         }),
       ).rejects.toMatchObject({ status: 400, code: "bakeoff_worktrees_incompatible_target" });
@@ -2129,6 +2121,31 @@ describe("BrokerWorkOrchestrator & /v1/work/* routes", () => {
       expect(workItems.get(started.workId)?.state).toBe("done");
       expect(existsSync(wt1)).toBe(true);
       expect(existsSync(wt2)).toBe(true);
+
+      // Remote host targets ARE supported in bake-off with worktrees: true — local contender gets a sibling
+      // worktree while remote contender carries askWorkspace: "new_worktree" and preserves runtime profiles.
+      const mixedDeliveriesBefore = deliveries.length;
+      const mixed = await orchestrator.start({
+        brief: "Cross-host bakeoff check",
+        mode: "bakeoff",
+        workers: ["codex", "opus@remote-test"],
+        worktrees: true,
+        runId: "bo-mixed-1",
+      });
+      expect(mixed.mode).toBe("bakeoff");
+      expect(mixed.worktrees).toBe(true);
+      const mixedDeliveries = deliveries.slice(mixedDeliveriesBefore);
+      expect(mixedDeliveries).toHaveLength(2);
+      const remoteDelivery = mixedDeliveries.find((d) =>
+        (d.target?.kind === "runtime_profile" || d.target?.kind === "project_path") && d.target.host === "remote-test",
+      );
+      expect(remoteDelivery).toBeDefined();
+      expect(remoteDelivery?.target).toMatchObject({
+        kind: "runtime_profile",
+        profile: "opus",
+        host: "remote-test",
+      });
+      expect(remoteDelivery?.invocationMetadata?.askWorkspace).toBe("new_worktree");
 
       // Distinct run IDs differing only by case get distinct worktrees & branches, and plain directories are refused.
       const preparer = createGitBakeoffWorktreePreparer();

@@ -40,6 +40,11 @@ export type ScoutRouteTarget =
       profile: string;
       projectPath: string;
       reasoningEffort?: string;
+      /**
+       * Optional mesh machine to start the runtime profile session on
+       * (`scout ask --on <host> --profile opus --project <path>`).
+       */
+      host?: string;
       value?: string;
     }
   | { kind: "route_alias"; alias: string; scope?: RouteAliasScope; bindingId?: ScoutId; value?: string }

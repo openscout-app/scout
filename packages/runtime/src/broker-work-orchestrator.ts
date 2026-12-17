@@ -381,15 +381,18 @@ function buildDeliveryTargetAndExecution(
     };
   }
 
-  if (worker.profile && !worker.host) {
+  if (worker.profile) {
     return {
       target: {
         kind: "runtime_profile",
         profile: worker.profile,
         projectPath: worker.projectPath,
+        ...(worker.host ? { host: worker.host } : {}),
         ...(worker.reasoningEffort ? { reasoningEffort: worker.reasoningEffort } : {}),
       },
       execution: {
+        ...(worker.harness ? { harness: worker.harness as never } : {}),
+        ...(worker.model ? { model: worker.model } : {}),
         ...(worker.reasoningEffort ? { reasoningEffort: worker.reasoningEffort } : {}),
         session: "new",
       },
@@ -527,10 +530,17 @@ function shortItemLabel(item: string): string {
   return singleLine.length <= 42 ? singleLine : `${singleLine.slice(0, 39)}...`;
 }
 
-function buildBakeoffWorkerPrompt(brief: string, worker: WorkPlanResolvedWorker, totalWorkers: number): string {
+function buildBakeoffWorkerPrompt(
+  brief: string,
+  worker: WorkPlanResolvedWorker,
+  totalWorkers: number,
+  options: { remoteWorktree?: boolean } = {},
+): string {
   const isolationLine = worker.worktreePath && worker.branchName
     ? `You are running in an isolated git worktree at ${worker.worktreePath} on branch ${worker.branchName}. Commit or leave clean changes in your worktree and report verification results.`
-    : "Work independently without assuming what other contenders are doing. Return your implementation plan, edits, and verification results.";
+    : options.remoteWorktree
+      ? `You are running in an isolated git worktree on host ${worker.host}. Commit or leave clean changes in your worktree and report verification results.`
+      : "Work independently without assuming what other contenders are doing. Return your implementation plan, edits, and verification results.";
   return [
     brief.trim(),
     "",
@@ -1228,6 +1238,7 @@ export class BrokerWorkOrchestrator {
     worker: WorkPlanResolvedWorker,
     body: string,
     title: string,
+    options: { askWorkspace?: "new_worktree" } = {},
   ): Promise<WorkPlanResolvedWorker> {
     const { target, execution } = buildDeliveryTargetAndExecution(worker);
     const attempt = worker.attempt ?? 0;
@@ -1269,6 +1280,7 @@ export class BrokerWorkOrchestrator {
           workPlanStageRole: worker.stageRole,
           workPlanWorkerIndex: worker.index,
           workPlanStageIndex: worker.stageIndex,
+          ...(options.askWorkspace ? { askWorkspace: options.askWorkspace } : {}),
           // Clients name the swarm from this, not from a stage's prompt.
           ...(title.trim() ? { workPlanTitle: title.trim() } : {}),
         },
@@ -1387,7 +1399,8 @@ export class BrokerWorkOrchestrator {
             if (this.isCancelRequested(runId) || this.deps.runs.getRun(runId)?.state !== "active") return worker;
 
             let targetWorker = worker;
-            if (mode === "bakeoff" && afterUpsertParams.useWorktrees && this.deps.prepareWorkerWorktree) {
+            const remoteWorktree = mode === "bakeoff" && Boolean(afterUpsertParams.useWorktrees) && Boolean(targetWorker.host);
+            if (mode === "bakeoff" && afterUpsertParams.useWorktrees && !targetWorker.host && this.deps.prepareWorkerWorktree) {
               try {
                 const prepared = await this.deps.prepareWorkerWorktree({
                   runId,
@@ -1446,7 +1459,7 @@ export class BrokerWorkOrchestrator {
             if (this.isCancelRequested(runId) || this.deps.runs.getRun(runId)?.state !== "active") return targetWorker;
             dispatchedIndices.add(idx);
             const prompt = mode === "bakeoff"
-              ? buildBakeoffWorkerPrompt(brief, targetWorker, currentWorkers.length)
+              ? buildBakeoffWorkerPrompt(brief, targetWorker, currentWorkers.length, { remoteWorktree })
               : buildPanelWorkerPrompt(brief, targetWorker, currentWorkers.length);
             return this.dispatchWorker(
               runId,
@@ -1456,6 +1469,7 @@ export class BrokerWorkOrchestrator {
               targetWorker,
               prompt,
               title,
+              ...(remoteWorktree ? [{ askWorkspace: "new_worktree" as const }] : []),
             );
           }),
         );
@@ -1839,12 +1853,11 @@ export class BrokerWorkOrchestrator {
         throw makeHttpError(400, "Bake-off mode requires at least 2 contenders (e.g. --mode bakeoff --workers codex,claude).", "bakeoff_requires_multiple_workers");
       }
       if (mode === "bakeoff" && useWorktrees) {
-        const incompatible = workers.find((w) => Boolean(w.agentTarget || w.host));
+        const incompatible = workers.find((w) => Boolean(w.agentTarget));
         if (incompatible) {
-          const kindLabel = incompatible.agentTarget ? "named agent target" : "remote host target";
           throw makeHttpError(
             400,
-            `Bake-off worktree isolation cannot bind ${kindLabel} "${incompatible.raw}" to a local worktree checkout. Use a local runtime/profile/crew role (e.g. codex, claude, opus) or pass --no-worktrees.`,
+            `Bake-off worktree isolation cannot bind named agent target "${incompatible.raw}" to a local worktree checkout. Use a runtime/profile/crew role (e.g. codex, claude, opus, codex@host) or pass --no-worktrees.`,
             "bakeoff_worktrees_incompatible_target",
           );
         }
@@ -1855,10 +1868,12 @@ export class BrokerWorkOrchestrator {
 
       if (spec.dryRun) {
         const previewWorkers = mode === "bakeoff" && useWorktrees
-          ? workers.map((w, idx) => ({
-            ...w,
-            branchName: previewBakeoffBranchName(runId, idx, w.label),
-          }))
+          ? workers.map((w, idx) => (w.host
+            ? w
+            : {
+              ...w,
+              branchName: previewBakeoffBranchName(runId, idx, w.label),
+            }))
           : workers;
         const topology = deriveRunTopology(workId, mode, previewWorkers, synthesizer);
         return {
