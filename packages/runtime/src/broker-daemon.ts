@@ -2068,8 +2068,13 @@ async function recordFlightDurably(flight: FlightRecord, eligible?: () => boolea
   await flightLifecycleService.recordFlight(flight, eligible);
 }
 
-async function reconcileStaleLocalDeliveries(messageId?: string): Promise<void> {
-  await flightLifecycleService.reconcileStaleLocalDeliveries(messageId);
+let deliverySweep: Promise<void> | undefined;
+function reconcileStaleLocalDeliveries(messageId?: string): Promise<void> {
+  // A message must never wait for the historical sweep. Registry changes,
+  // startup and the age-based backstop share at most one background pass.
+  if (messageId) return flightLifecycleService.reconcileStaleLocalDeliveries(messageId);
+  return deliverySweep ??= flightLifecycleService.reconcileStaleLocalDeliveries()
+    .finally(() => { deliverySweep = undefined; });
 }
 
 async function persistFlight(flight: FlightRecord, eligible?: () => boolean): Promise<void> {
@@ -6000,9 +6005,15 @@ function recoverStartupWork(): void {
   replyCompletionRecovery.recover().then(() => reconcileStaleWorkingFlights()).catch((error) => {
     console.error("[openscout-runtime] stale flight reconciliation failed:", error);
   });
-  reconcileStaleLocalDeliveries().catch((error) => {
-    console.error("[openscout-runtime] stale delivery reconciliation failed:", error);
-  });
+  // A delivery can age past its grace period without any registry change.
+  const sweepDeliveries = () => {
+    if (shuttingDown) return;
+    void reconcileStaleLocalDeliveries().catch((error) => {
+      console.error("[openscout-runtime] stale delivery reconciliation failed:", error);
+    });
+  };
+  sweepDeliveries();
+  setInterval(sweepDeliveries, 60_000).unref();
   reconcilePermissionRequests("startup");
   void decisionCardService?.resume().catch((error) => {
     console.error("[openscout-runtime] decision card startup pass failed:", error);
