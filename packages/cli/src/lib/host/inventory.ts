@@ -29,7 +29,14 @@ import { readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 
-import { deriveOpenScoutInstanceLayout, resolveBrokerControlUrl, resolveOpenScoutSupportPaths } from "@openscout/runtime/config";
+import {
+  deriveOpenScoutInstanceLayout,
+  loadLayeredConfig,
+  resolveBrokerControlUrl,
+  resolveOpenScoutSupportPaths,
+  type LayeredConfigIssueCode,
+  type LayeredConfigResult,
+} from "@openscout/runtime/config";
 import {
   managedInstallPresence,
   managedInstallSourceForPath,
@@ -88,6 +95,7 @@ export const HOST_FACET_IDS = [
   "account",
   "mesh",
   "shared-mcp",
+  "config",
   "desktop",
   "desk",
   "computer",
@@ -138,7 +146,8 @@ export type HostActionKind =
   | "reinstall"
   | "forget-ledger-row"
   | "quarantine-identity-file"
-  | "reconcile-extension";
+  | "reconcile-extension"
+  | "review-config";
 
 export type HostAction = {
   kind: HostActionKind;
@@ -339,6 +348,8 @@ export type HostInventoryDeps = {
     optIn: SharedMcpOptIn | null;
     path: string;
   };
+  /** Read-only layered global/project config inspection. Optional in tests. */
+  layeredConfig?: () => LayeredConfigResult;
 };
 
 // --- Helpers ----------------------------------------------------------------
@@ -1274,6 +1285,65 @@ function inspectSharedMcp(deps: HostInventoryDeps): HostFacet {
   });
 }
 
+function configIssueCommand(code: LayeredConfigIssueCode): string {
+  switch (code) {
+    case "config.untrusted-definition":
+      return "scout config show --effective --json";
+    case "config.invalid":
+    case "config.project-disallowed-key":
+    case "config.secret-in-project":
+    case "config.symlink-rejected":
+      return "scout config show --effective";
+  }
+}
+
+function inspectConfig(deps: HostInventoryDeps): HostFacet {
+  const title = "Layered configuration";
+  if (!deps.layeredConfig) return notApplicable("config", title, "layered config probe not supplied");
+  const resolved = deps.layeredConfig();
+  const activeFiles = [
+    resolved.files.global,
+    resolved.files.project,
+    resolved.files.projectLocal,
+  ].filter((file): file is string => Boolean(file));
+
+  const result = facet("config", title, {
+    owner: "bundled",
+    install: activeFiles.length > 0 ? "installed" : "missing",
+    run: "not-applicable",
+    path: resolved.files.project ?? resolved.files.global ?? null,
+    details: {
+      projectRoot: resolved.projectRoot,
+      files: resolved.files,
+      effectiveKeys: Object.keys(resolved.effective).sort(),
+      issueCount: resolved.issues.length,
+    },
+  });
+
+  for (const issue of resolved.issues) {
+    const verdict: Exclude<HostVerdict, "ok"> = issue.code === "config.untrusted-definition" ? "drift" : "attention";
+    const target = issue.key ? `${issue.layer}:${issue.key}` : (issue.file ?? issue.layer);
+    addFinding(result, {
+      code: issue.code,
+      verdict,
+      message: issue.message,
+      actions: [{
+        kind: "review-config",
+        target,
+        ...(issue.file ? { path: issue.file } : {}),
+        command: configIssueCommand(issue.code),
+      }],
+    });
+  }
+
+  result.summary = resolved.issues.length > 0
+    ? `${resolved.issues.length} issue(s) across ${activeFiles.length} layer file(s)${resolved.projectRoot ? ` (project ${resolved.projectRoot})` : ""}`
+    : activeFiles.length > 0
+      ? `${activeFiles.length} layer file(s) active${resolved.projectRoot ? ` (project ${resolved.projectRoot})` : ""}`
+      : "defaults only (no settings.json files)";
+  return result;
+}
+
 function selectHostNextAction(findings: readonly HostFinding[]): HostNextAction | null {
   if (findings.length === 0) return null;
   const sorted = [...findings].sort((a, b) => VERDICT_RANK[b.verdict] - VERDICT_RANK[a.verdict]);
@@ -1281,7 +1351,8 @@ function selectHostNextAction(findings: readonly HostFinding[]): HostNextAction 
   const action = top.actions[0];
   const requiresOperator = action?.kind === "quarantine-identity-file"
     || action?.kind === "rewrite-service-definition"
-    || action?.kind === "remove-bundle";
+    || action?.kind === "remove-bundle"
+    || action?.kind === "review-config";
   return {
     code: top.code,
     facet: top.facet,
@@ -1349,6 +1420,7 @@ export async function inspectHostInventory(deps: HostInventoryDeps): Promise<Hos
   const account = safe(() => inspectAccount(deps), facet("account", "Cloud account"));
   const mesh = safe(() => inspectMesh(deps, manifest), facet("mesh", "Cloud MCP bridge (mesh extension)"));
   const sharedMcp = safe(() => inspectSharedMcp(deps), facet("shared-mcp", "Shared MCP server"));
+  const config = safe(() => inspectConfig(deps), facet("config", "Layered configuration"));
   let desktop: HostFacet;
   let desk: HostFacet;
   let computer: HostFacet;
@@ -1383,6 +1455,7 @@ export async function inspectHostInventory(deps: HostInventoryDeps): Promise<Hos
     account,
     mesh,
     "shared-mcp": sharedMcp,
+    config,
     desktop,
     desk,
     computer,
@@ -1505,7 +1578,7 @@ async function readRuntimeHealth(brokerUrl: string): Promise<HostRuntimeHealth> 
 }
 
 /** The real probes. Nothing here writes, starts or stops anything. */
-export function createHostInventoryDeps(input: { env?: NodeJS.ProcessEnv; home?: string } = {}): HostInventoryDeps {
+export function createHostInventoryDeps(input: { env?: NodeJS.ProcessEnv; home?: string; cwd?: string } = {}): HostInventoryDeps {
   const env = input.env ?? process.env;
   const home = input.home ?? homedir();
   const platform = process.platform;
@@ -1625,10 +1698,14 @@ export function createHostInventoryDeps(input: { env?: NodeJS.ProcessEnv; home?:
       optIn: readSharedMcpOptIn(support.supportDirectory),
       path: sharedMcpOptInPath(support.supportDirectory),
     }),
+    layeredConfig: () => loadLayeredConfig({
+      currentDirectory: input.cwd ?? process.cwd(),
+      env,
+    }),
   };
 }
 
 /** Inspect this host with the real probes. Read-only; never throws. */
-export async function loadHostInventory(input: { env?: NodeJS.ProcessEnv; home?: string } = {}): Promise<HostInventory> {
+export async function loadHostInventory(input: { env?: NodeJS.ProcessEnv; home?: string; cwd?: string } = {}): Promise<HostInventory> {
   return inspectHostInventory(createHostInventoryDeps(input));
 }

@@ -83,7 +83,7 @@ export function renderHostInventory(inventory: HostInventory): string {
 }
 
 async function runHostDoctor(context: ScoutCommandContext, outputJson: boolean): Promise<void> {
-  const inventory = await loadHostInventory({ env: context.env });
+  const inventory = await loadHostInventory({ env: context.env, cwd: defaultScoutContextDirectory(context) });
   const check = doctorHostCheck(inventory);
   if (outputJson) {
     context.output.writeText(`${JSON.stringify(inventory)}\n`);
@@ -106,9 +106,10 @@ export async function runDoctorCommand(context: ScoutCommandContext, args: strin
   }
   let repairFailed = false;
   if (options.fix) {
-    const inventory = await loadHostInventory({ env: context.env });
+    const cwd = defaultScoutContextDirectory(context);
+    const inventory = await loadHostInventory({ env: context.env, cwd });
     const plan = planHostRepair(inventory, options);
-    const outcomes = options.dryRun ? [] : await executeHostRepair(plan, createHostInventoryDeps({ env: context.env }));
+    const outcomes = options.dryRun ? [] : await executeHostRepair(plan, createHostInventoryDeps({ env: context.env, cwd }));
     const native = options.dryRun || !outputJson ? null : await loadNativeScoutdDoctorReport({ fix: true, yes: options.yes, env: context.env });
     const report = { schema: "scout.host.repair/v1", dryRun: options.dryRun, complete: inventory.complete,
       unknown: inventory.unknown, ledgerReadable: inventory.ledger.readable, ...plan, outcomes, native };

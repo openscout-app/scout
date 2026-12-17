@@ -565,4 +565,87 @@ describe("host inventory helpers", () => {
     expect(inventory.nextAction).not.toBeNull();
     expect(inventory.nextAction!.verdict).toBe("attention");
   });
+
+  test("config facet is not-applicable when probe is omitted and surfaces all 5 config issue codes when present", async () => {
+    const withoutProbe = await inventoryOf(healthyWorld());
+    expect(withoutProbe.facets.config.install).toBe("not-applicable");
+    expect(withoutProbe.facets.config.verdict).toBe("ok");
+
+    const withIssues = deps(healthyWorld());
+    withIssues.layeredConfig = () => ({
+      effective: { defaultHarness: "codex" },
+      provenance: {
+        defaultHarness: { value: "codex", layer: "project", file: "/repo/.openscout/settings.json" },
+      },
+      projectRoot: "/repo",
+      files: {
+        global: `${HOME}/.openscout/settings.json`,
+        globalLegacy: null,
+        project: "/repo/.openscout/settings.json",
+        projectLocal: "/repo/.openscout/settings.local.json",
+        trust: `${SUPPORT}/project-trust.json`,
+      },
+      issues: [
+        {
+          code: "config.invalid",
+          severity: "error",
+          layer: "global",
+          file: `${HOME}/.openscout/settings.json`,
+          message: "Malformed JSON in settings.json.",
+        },
+        {
+          code: "config.project-disallowed-key",
+          severity: "error",
+          layer: "project",
+          file: "/repo/.openscout/settings.json",
+          key: "relayUrl",
+          message: "Host-only setting relayUrl is not allowed in project config.",
+        },
+        {
+          code: "config.untrusted-definition",
+          severity: "warning",
+          layer: "project",
+          file: "/repo/.openscout/settings.json",
+          key: "hooks",
+          trusted: false,
+          message: "Code-executing setting hooks stays inert until approved.",
+        },
+        {
+          code: "config.secret-in-project",
+          severity: "error",
+          layer: "project-local",
+          file: "/repo/.openscout/settings.local.json",
+          key: "routing.token",
+          message: "Dropped secret-looking value at routing.token.",
+        },
+        {
+          code: "config.symlink-rejected",
+          severity: "error",
+          layer: "project",
+          file: "/repo/.openscout/settings.json",
+          message: "Refusing to read symlinked config file.",
+        },
+      ],
+    });
+
+    const inventory = await inspectHostInventory(withIssues);
+    expect(inventory.facets.config.install).toBe("installed");
+    expect(inventory.facets.config.verdict).toBe("attention");
+    expect(inventory.facets.config.findings.map((finding) => finding.code)).toEqual([
+      "config.invalid",
+      "config.project-disallowed-key",
+      "config.untrusted-definition",
+      "config.secret-in-project",
+      "config.symlink-rejected",
+    ]);
+    for (const finding of inventory.facets.config.findings) {
+      expect(finding.actions[0]?.kind).toBe("review-config");
+      expect(finding.actions[0]?.command).toContain("scout config show --effective");
+    }
+    expect(inventory.nextAction).toMatchObject({
+      facet: "config",
+      verdict: "attention",
+      requiresOperator: true,
+    });
+  });
 });
