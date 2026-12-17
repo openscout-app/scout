@@ -19,7 +19,7 @@ import {
   type PromptCommandPart,
   type PromptPart,
 } from "../../protocol/prompt-parts.js";
-import { markupChildren, markupLabel, nextMarkupElement, type MarkupElement } from "../prompt-markup-scan.js";
+import { markupChildren, markupLabel, nextMarkupElement, parseMarkupAttrs, type MarkupElement } from "../prompt-markup-scan.js";
 
 /** Labels for context wrappers Claude Code is known to inject. */
 const CONTEXT_LABELS: Record<string, string> = {
@@ -47,7 +47,12 @@ const OUTPUT_TAGS: Record<string, { stream: "stdout" | "stderr"; from: "command"
   "bash-stdout": { stream: "stdout", from: "shell" },
   "bash-stderr": { stream: "stderr", from: "shell" },
 };
-const SPECIAL_TAGS = new Set(["task-notification", "pasted_content", "bash-input", ...COMMAND_TAGS, ...Object.keys(OUTPUT_TAGS), ...Object.keys(SESSION_TAGS)]);
+/** Envelopes a project host wraps around a thread session's turns: a wake
+ *  carries the person's message, a relay carries a coordinator's note and the
+ *  person's words it cites. The person's words come out as words; the rest of
+ *  the envelope is context. */
+const ENVELOPE_TAGS = new Set(["wake", "coordinator-relay"]);
+const SPECIAL_TAGS = new Set(["task-notification", "pasted_content", "bash-input", ...ENVELOPE_TAGS, ...COMMAND_TAGS, ...Object.keys(OUTPUT_TAGS), ...Object.keys(SESSION_TAGS)]);
 
 const CONTINUATION = /^This session is being continued from a previous conversation\b/m;
 const SKILL = /^Base directory for this skill:\s*(\S+)/;
@@ -91,6 +96,56 @@ function sessionMessage(element: MarkupElement): PromptPart {
     ...(Object.keys(refs).length ? { refs } : {}),
     ...(text ? { text } : {}),
   };
+}
+
+const ENTITIES: Record<string, string> = { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'" };
+
+/** Envelope bodies arrive HTML-escaped (`&#39;`); the person typed the character. */
+function decodeEntities(text: string): string {
+  return text.replace(/&(#x[0-9a-f]+|#\d+|[a-z]+);/gi, (whole, code: string) => {
+    if (code[0] === "#") {
+      const point = code[1] === "x" || code[1] === "X" ? Number.parseInt(code.slice(2), 16) : Number.parseInt(code.slice(1), 10);
+      return Number.isFinite(point) && point > 0 && point <= 0x10ffff ? String.fromCodePoint(point) : whole;
+    }
+    return ENTITIES[code.toLowerCase()] ?? whole;
+  });
+}
+
+/** Bodies of `<tag …>…</tag>` children whose attributes pass `keep`. */
+function envelopeChildren(body: string, tag: string, keep: (attrs: Record<string, string>) => boolean): string[] {
+  const child = new RegExp(`<${tag}\\b([^<>]*)>([\\s\\S]*?)</${tag}\\s*>`, "g");
+  const out: string[] = [];
+  for (const match of body.matchAll(child)) {
+    if (!keep(parseMarkupAttrs(match[1] ?? ""))) continue;
+    // a file the person attached rides inside their message as an element; it is not their words
+    const text = decodeEntities(match[2]!.replace(/<attachment\b[^<>]*?(?:\/>|>[\s\S]*?<\/attachment\s*>)/g, "")).trim();
+    if (text) out.push(text);
+  }
+  return out;
+}
+
+function envelopeParts(element: MarkupElement): PromptPart[] {
+  const { name, body, attrs } = element;
+  const envelope: PromptPart = {
+    kind: "context",
+    name,
+    label: name === "wake" ? "Project thread" : "Coordinator relay",
+    ...(attrs.reason ? { detail: attrs.reason } : {}),
+    ...(body.trim() ? { text: body.trim() } : {}),
+  };
+  if (name === "wake") {
+    const said = envelopeChildren(body, "message", (a) => a.from === "human");
+    return [envelope, ...said.map((text): PromptPart => ({ kind: "words", text }))];
+  }
+  const cited = envelopeChildren(body, "cited", (a) => a.author === "user");
+  const notes = envelopeChildren(body, "note", () => true);
+  const note = notes.join("\n\n");
+  const first = note.split("\n").map((line) => line.trim()).find(Boolean) ?? "";
+  return [
+    envelope,
+    ...cited.map((text): PromptPart => ({ kind: "words", text })),
+    ...(note ? [{ kind: "notice", source: "session", title: "Coordinator", summary: first.length > 200 ? `${first.slice(0, 199)}…` : first, text: note } satisfies PromptPart] : []),
+  ];
 }
 
 function contextPart(element: MarkupElement): PromptPart {
@@ -187,6 +242,7 @@ function classifyMarkup(text: string): ClassifiedPrompt {
     flushCommand();
     if (name === "task-notification") parts.push(taskNotification(body));
     else if (name in SESSION_TAGS) parts.push(sessionMessage(element));
+    else if (ENVELOPE_TAGS.has(name)) parts.push(...envelopeParts(element));
     else if (name === "pasted_content") {
       const pasted = body.replace(/^\n+|\s+$/g, "");
       if (pasted) parts.push({ kind: "paste", text: pasted, ...(element.attrs.id ? { id: element.attrs.id } : {}) });
