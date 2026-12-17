@@ -347,6 +347,7 @@ const expectedRouteInventory = [
   "POST /v1/mesh/bridge/control",
   "POST /v1/mesh/bridge/feedback/collect",
   "POST /v1/mesh/bridge/feedback/upload",
+  "POST /v1/mesh/bridge/inventory",
   "POST /v1/mesh/collaboration/events",
   "POST /v1/mesh/collaboration/records",
   "POST /v1/mesh/discover",

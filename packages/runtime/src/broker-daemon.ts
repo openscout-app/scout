@@ -469,6 +469,7 @@ import {
   buildSignedNodeCard,
   type SignedNodeCard,
   ensureNodeIdentityPqSigning,
+  inspectNodeIdentityStatus,
   nodeFingerprint,
   nodeKeyId,
   resolveStableLocalNodeId,
@@ -873,6 +874,8 @@ const agentRosterService = routeAliasDatabase
 // key, and every post-quantum peer refuses its card; the broker owns the
 // identity, so it attaches one here (the Ed25519 key and keyId are unchanged).
 const nodeIdentity = ensureNodeIdentityPqSigning();
+// Freeze the doctor finding at boot. Remote requests cannot trigger identity file reads.
+const identityAtStart = inspectNodeIdentityStatus({ supportDirectory });
 const nodeIdentityKeyId = nodeKeyId(nodeIdentity.publicKey);
 const nodeIdentityFingerprint = nodeFingerprint(nodeIdentity.publicKey);
 const readWorkloadSigningJwks = createWorkloadSigningJwksReader();
@@ -5293,7 +5296,7 @@ const routeRequest = createBrokerHttpRouter({
   readHistoricalInvocationSnapshot: async id => durableStore.readInvocationSnapshot(id),
   mcpEvents,
   meshFeedback: new MeshFeedback({
-    supportDirectory,
+    supportDirectory, identityAtStart,
     endpoint: process.env.OPENSCOUT_FEEDBACK_REPORT_URL ?? "https://api.openscout.app/api/feedback",
     health: () => {
       const tailscale = tailscaleStatusProbe.snapshot();

@@ -1,4 +1,4 @@
-import { TaskClosedError, taskClosedRefusal } from '@openscout/protocol';
+import { BRIDGE_INVENTORY_PATH, MAX_BRIDGE_INVENTORY_BYTES, TaskClosedError, taskClosedRefusal } from '@openscout/protocol';
 
 const SAFE_RUNTIME_ERROR_CODES = new Set([
   'record_too_large',
@@ -44,11 +44,12 @@ export class RuntimeHttpClient {
     const abort = signal ? AbortSignal.any([signal, timeout]) : timeout;
     const response = await (this.options.fetch ?? fetch)(url, { method, headers, ...(body === undefined ? {} : { body: text }), signal: abort, redirect: 'error' });
     const reader = response.body?.getReader(); if (!reader) throw new Error('runtime returned no response');
+    const maxBytes = path === BRIDGE_INVENTORY_PATH ? MAX_BRIDGE_INVENTORY_BYTES : 8 * 1024 * 1024;
     const chunks: Uint8Array[] = []; let bytes = 0;
     const cancel = () => { void reader.cancel().catch(() => {}); };abort.addEventListener('abort', cancel, { once: true });
     try {
       while (true) { abort.throwIfAborted();const part = await reader.read();abort.throwIfAborted();if (part.done) break;
-        bytes += part.value.byteLength;if (bytes > 8 * 1024 * 1024) throw new Error('runtime response exceeds size bound');chunks.push(part.value); }
+        bytes += part.value.byteLength;if (bytes > maxBytes) throw new Error('runtime response exceeds size bound');chunks.push(part.value); }
     } finally { abort.removeEventListener('abort', cancel);void reader.cancel().catch(() => {}); }
     if (!response.ok) {
       const rawText = Buffer.concat(chunks).toString('utf8');

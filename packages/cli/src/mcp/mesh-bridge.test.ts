@@ -266,3 +266,115 @@ test("newer protocol requests use the legacy server when Events is disabled", as
     expect(JSON.parse(result.payload!).result.serverInfo).toBeDefined();
   } finally { await bridge.close(); relay.stop(true); }
 });
+
+test("inventory uses an authenticated, fixed read and never relays local account fields", async () => {
+  const { BRIDGE_INVENTORY_PATH, HOST_INVENTORY_SCHEMA, mcpCatalogStamp } = await import("@openscout/protocol");
+  const catalog = await mcpCatalogStamp();
+  const principal = { kind: "oauth", id: "test", node: "default", ownerKey: "owner", agentId: "helper" };
+  const sent: unknown[] = [];
+  const frames: McpWorkerBoundEnvelope[] = [];
+  const relay = Bun.serve({
+    hostname: "127.0.0.1", port: 0,
+    async fetch(request, server) {
+      const path = new URL(request.url).pathname;
+      if (path === "/v1/mcp/bridge" && server.upgrade(request)) return;
+      if (path !== BRIDGE_INVENTORY_PATH) return new Response(null, { status: 404 });
+      sent.push([request.method, await request.json()]);
+      return Response.json({
+        schema: HOST_INVENTORY_SCHEMA, summary: { identity: "consistent", catalog, login: "omit" },
+        nextAction: null, paths: ["omit"],
+      });
+    },
+    websocket: {
+      open(ws) {
+        const query = { v: 1, kind: "bridge_inventory", agent: "helper" };
+        ws.send(JSON.stringify({ ...query, id: "untrusted" }));
+        ws.send(JSON.stringify({ ...query, id: "allowed", principal }));
+      },
+      message(_ws, data) { frames.push(JSON.parse(String(data))); },
+    },
+  });
+  const bridge = await startScoutMeshMcpBridge({
+    relayUrl: relay.url.origin + "/v1/mcp", token: "fixture", senderId: "fallback",
+    currentDirectory: process.cwd(), toolNames: [], env: { OPENSCOUT_BROKER_URL: relay.url.origin },
+  });
+  try {
+    for (let i = 0; i < 100 && frames.length < 2; i++) await Bun.sleep(10);
+    expect(frames[0]).toMatchObject({ id: "untrusted", status: 403 });
+    expect(sent).toEqual([["POST", { principal }]]);
+    expect(JSON.parse(frames[1]!.payload!)).toMatchObject({ bridgeKind: "cli", inventory: { schema: HOST_INVENTORY_SCHEMA } });
+    expect(JSON.stringify(frames)).not.toContain("omit");
+  } finally { await bridge.close(); relay.stop(true); }
+});
+
+test("bridge framing is byte-bounded and rejects non-inventory fields", () => {
+  const inventory = { v: 1, kind: "bridge_inventory", id: "one", agent: "helper" };
+  for (const extra of [{ path: "/privileged" }, { id: "" }, { agent: "é".repeat(2049) }]) {
+    expect(parseBridgeBoundEnvelope(JSON.stringify({ ...inventory, ...extra }))).toBeNull();
+  }
+  expect(parseBridgeBoundEnvelope(JSON.stringify({
+    ...inventory, kind: "mcp_request", payload: "é".repeat(128 * 1024),
+  }))).toBeNull();
+});
+
+test("bridge limits in-flight reads, drops duplicates and rejects oversized streamed inventory", async () => {
+  const { BRIDGE_INVENTORY_PATH, HOST_INVENTORY_SCHEMA, mcpCatalogStamp } = await import("@openscout/protocol");
+  const principal = { kind: "oauth", id: "test", node: "default", ownerKey: "owner", agentId: "helper" };
+  const frames: McpWorkerBoundEnvelope[] = [];
+  let reads = 0;
+  let request: ((id: string) => void) | undefined;
+  let release!: () => void;
+  const pending = new Promise<void>(resolve => { release = resolve; });
+  const valid = { schema: HOST_INVENTORY_SCHEMA, summary: { identity: "consistent", catalog: mcpCatalogStamp() }, nextAction: null };
+  const relay = Bun.serve({
+    hostname: "127.0.0.1", port: 0,
+    async fetch(req, server) {
+      const path = new URL(req.url).pathname;
+      if (path === "/v1/mcp/bridge" && server.upgrade(req)) return;
+      if (path !== BRIDGE_INVENTORY_PATH) return new Response(null, { status: 404 });
+      const n = ++reads;
+      if (n <= 4) { await pending; return Response.json(valid); }
+      if (n === 5) return new Response(null, { status: 403 });
+      const body = JSON.stringify({ ...valid, extra: "ë".repeat(3000) });
+      if (n === 6) return new Response(body);
+      return new Response(new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode(body.slice(0, 200)));
+          controller.enqueue(new TextEncoder().encode(body.slice(200)));
+          controller.close();
+        },
+      }));
+    },
+    websocket: {
+      open(ws) {
+        request = id => { ws.send(JSON.stringify({ v: 1, kind: "bridge_inventory", id, agent: "helper", principal })); };
+        for (const id of ["one", "one", "one", "two", "three", "four", "busy"]) request(id);
+      },
+      message(_ws, data) { frames.push(JSON.parse(String(data))); },
+    },
+  });
+  const bridge = await startScoutMeshMcpBridge({
+    relayUrl: relay.url.origin + "/v1/mcp", token: "fixture", senderId: "fallback",
+    currentDirectory: process.cwd(), toolNames: ["ask"], env: { OPENSCOUT_BROKER_URL: relay.url.origin },
+  });
+  const until = async (ok: () => boolean) => {
+    for (let i = 0; i < 200 && !ok(); i++) await Bun.sleep(5);
+    expect(ok()).toBe(true);
+  };
+  try {
+    await until(() => reads >= 4 && frames.some(f => f.id === "busy"));
+    expect(reads).toBe(4);
+    expect(frames.find(f => f.id === "busy")?.status).toBe(429);
+    release();
+    await until(() => frames.length === 5);
+    expect(frames.filter(f => f.id === "one")).toHaveLength(1);
+    expect(JSON.parse(frames.find(f => f.id === "one")!.payload!)).toMatchObject({ inventory: valid, catalog: { toolCount: 1 } });
+    for (const id of ["one", "declared", "streamed"]) {
+      const count = frames.length;
+      request!(id);
+      await until(() => frames.length > count);
+      expect(JSON.parse(frames.at(-1)!.payload!).inventory).toBeNull();
+    }
+    expect(reads).toBe(7);
+  } finally { release(); await bridge.close(); relay.stop(true); }
+});

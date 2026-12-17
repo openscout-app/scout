@@ -10,6 +10,7 @@ import {
   canonicalMeshNodeId,
   ensureNodeIdentityPqSigning,
   inspectNodeIdentity,
+  inspectNodeIdentityStatus,
   loadOrCreateNodeIdentity,
   loadOrCreateStableNodeQualifier,
   nodeFingerprint,
@@ -323,6 +324,16 @@ describe("node identity home", () => {
   function seedLegacy(dir: string) {
     return loadOrCreateNodeIdentity(dir);
   }
+
+  test("identity status exposes only a bounded finding and never creates a key", () => {
+    const host = fakeHost();
+    expect(inspectNodeIdentityStatus(host.location)).toBe("unknown");
+    expect(existsSync(host.identityFile)).toBe(false);
+    loadOrCreateNodeIdentity(undefined, host.location);
+    expect(inspectNodeIdentityStatus(host.location)).toBe("consistent");
+    seedLegacy(host.appSupportDir);
+    expect(inspectNodeIdentityStatus(host.location)).toBe("legacy-conflict");
+  });
 
   test("resolves the identity home beside the stores, not inside them", () => {
     const host = fakeHost();
