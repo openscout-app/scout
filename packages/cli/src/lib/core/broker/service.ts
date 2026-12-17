@@ -5987,12 +5987,84 @@ export type CancelScoutFlightResult =
       flightId: string;
       state: "cancelled" | "completed" | "failed";
       interrupted?: boolean;
+      method?: string | null;
+      transport?: string | null;
+      detail?: string;
       remoteForwarded?: boolean;
     }
   | {
       ok: false;
       flightId: string;
       code: "already_started" | "not_found" | "remote_unreachable" | "unconfirmed";
+      detail: string;
+    };
+
+export type SteerScoutFlightResult =
+  | {
+      ok: true;
+      steered: true;
+      flightId: string;
+      method: string | null;
+      transport: string | null;
+      detail?: string;
+      remoteForwarded?: boolean;
+    }
+  | {
+      ok: false;
+      steered: false;
+      flightId: string;
+      code: string;
+      method: string | null;
+      transport: string | null;
+      reason?: string;
+      detail: string;
+    };
+
+export type InterruptScoutSessionResult =
+  | {
+      ok: true;
+      interrupted: boolean;
+      sessionId: string;
+      nodeId?: string;
+      method: string | null;
+      transport: string | null;
+      cancelledFlightId?: string;
+      reason?: string;
+      detail?: string;
+      remoteForwarded?: boolean;
+    }
+  | {
+      ok: false;
+      interrupted: false;
+      sessionId: string;
+      nodeId?: string;
+      code: string;
+      method: string | null;
+      transport: string | null;
+      reason?: string;
+      detail: string;
+    };
+
+export type SteerScoutSessionResult =
+  | {
+      ok: true;
+      steered: true;
+      sessionId: string;
+      nodeId?: string;
+      method: string | null;
+      transport: string | null;
+      detail?: string;
+      remoteForwarded?: boolean;
+    }
+  | {
+      ok: false;
+      steered: false;
+      sessionId: string;
+      nodeId?: string;
+      code: string;
+      method: string | null;
+      transport: string | null;
+      reason?: string;
       detail: string;
     };
 
@@ -6006,6 +6078,9 @@ function parseFlightCancelResult(raw: unknown, fallbackFlightId: string): Cancel
       flightId: id,
       state: record.state,
       ...(typeof record.interrupted === "boolean" ? { interrupted: record.interrupted } : {}),
+      ...(record.method !== undefined ? { method: typeof record.method === "string" ? record.method : null } : {}),
+      ...(record.transport !== undefined ? { transport: typeof record.transport === "string" ? record.transport : null } : {}),
+      ...(typeof record.detail === "string" ? { detail: record.detail } : {}),
       ...(typeof record.remoteForwarded === "boolean" ? { remoteForwarded: record.remoteForwarded } : {}),
     };
   }
@@ -6031,13 +6106,16 @@ function parseFlightCancelResult(raw: unknown, fallbackFlightId: string): Cancel
 export async function cancelScoutFlight(
   baseUrl: string,
   flightId: string,
-  options: { reason?: string } = {},
+  options: { reason?: string; force?: boolean } = {},
 ): Promise<CancelScoutFlightResult> {
   try {
     const raw = await brokerPostJson<unknown>(
       baseUrl,
       `/v1/flights/${encodeURIComponent(flightId)}/cancel`,
-      options.reason ? { reason: options.reason } : {},
+      {
+        ...(options.reason ? { reason: options.reason } : {}),
+        ...(options.force ? { force: true } : {}),
+      },
     );
     const parsed = parseFlightCancelResult(raw, flightId);
     if (parsed) return parsed;
@@ -6069,6 +6147,185 @@ export async function cancelScoutFlight(
   if (state === "TASK_STATE_COMPLETED") return { ok: true, flightId, state: "completed" };
   if (state === "TASK_STATE_FAILED") return { ok: true, flightId, state: "failed" };
   return { ok: false, flightId, code: "unconfirmed", detail: "Cancellation was not confirmed. Read flight get before retrying; do not dispatch a duplicate." };
+}
+
+function parseBrokerErrorBody(error: ScoutBrokerHttpError): Record<string, unknown> | null {
+  try {
+    const parsed = JSON.parse(error.body);
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function steerScoutFlight(
+  baseUrl: string,
+  flightId: string,
+  options: { prompt: string; requesterId?: string },
+): Promise<SteerScoutFlightResult> {
+  try {
+    const raw = await brokerPostJson<Record<string, unknown>>(
+      baseUrl,
+      `/v1/flights/${encodeURIComponent(flightId)}/steer`,
+      {
+        prompt: options.prompt,
+        ...(options.requesterId ? { requesterId: options.requesterId } : {}),
+      },
+    );
+    if (raw?.ok === true && raw?.steered === true) {
+      return {
+        ok: true,
+        steered: true,
+        flightId: typeof raw.flightId === "string" ? raw.flightId : flightId,
+        method: typeof raw.method === "string" ? raw.method : null,
+        transport: typeof raw.transport === "string" ? raw.transport : null,
+        ...(typeof raw.detail === "string" ? { detail: raw.detail } : {}),
+        ...(typeof raw.remoteForwarded === "boolean" ? { remoteForwarded: raw.remoteForwarded } : {}),
+      };
+    }
+    return {
+      ok: false,
+      steered: false,
+      flightId: typeof raw?.flightId === "string" ? raw.flightId : flightId,
+      code: typeof raw?.code === "string" ? raw.code : "steer_failed",
+      method: typeof raw?.method === "string" ? raw.method : null,
+      transport: typeof raw?.transport === "string" ? raw.transport : null,
+      ...(typeof raw?.reason === "string" ? { reason: raw.reason } : {}),
+      detail: typeof raw?.detail === "string" ? raw.detail : "Flight steer was not accepted.",
+    };
+  } catch (error) {
+    if (error instanceof ScoutBrokerHttpError) {
+      const body = parseBrokerErrorBody(error);
+      return {
+        ok: false,
+        steered: false,
+        flightId: typeof body?.flightId === "string" ? body.flightId : flightId,
+        code: typeof body?.code === "string" ? body.code : `http_${error.status}`,
+        method: typeof body?.method === "string" ? body.method : null,
+        transport: typeof body?.transport === "string" ? body.transport : null,
+        ...(typeof body?.reason === "string" ? { reason: body.reason } : {}),
+        detail: typeof body?.detail === "string" ? body.detail : error.message,
+      };
+    }
+    throw error;
+  }
+}
+
+export async function interruptScoutSession(
+  baseUrl: string,
+  sessionId: string,
+  options: { force?: boolean; reason?: string; host?: string } = {},
+): Promise<InterruptScoutSessionResult> {
+  try {
+    const raw = await brokerPostJson<Record<string, unknown>>(
+      baseUrl,
+      `/v1/sessions/${encodeURIComponent(sessionId)}/interrupt`,
+      {
+        ...(options.force ? { force: true } : {}),
+        ...(options.reason ? { reason: options.reason } : {}),
+        ...(options.host ? { host: options.host } : {}),
+      },
+    );
+    if (raw?.ok === true) {
+      return {
+        ok: true,
+        interrupted: raw.interrupted === true,
+        sessionId: typeof raw.sessionId === "string" ? raw.sessionId : sessionId,
+        ...(typeof raw.nodeId === "string" ? { nodeId: raw.nodeId } : {}),
+        method: typeof raw.method === "string" ? raw.method : null,
+        transport: typeof raw.transport === "string" ? raw.transport : null,
+        ...(typeof raw.cancelledFlightId === "string" ? { cancelledFlightId: raw.cancelledFlightId } : {}),
+        ...(typeof raw.reason === "string" ? { reason: raw.reason } : {}),
+        ...(typeof raw.detail === "string" ? { detail: raw.detail } : {}),
+        ...(typeof raw.remoteForwarded === "boolean" ? { remoteForwarded: raw.remoteForwarded } : {}),
+      };
+    }
+    return {
+      ok: false,
+      interrupted: false,
+      sessionId: typeof raw?.sessionId === "string" ? raw.sessionId : sessionId,
+      ...(typeof raw?.nodeId === "string" ? { nodeId: raw.nodeId } : {}),
+      code: typeof raw?.code === "string" ? raw.code : "unconfirmed",
+      method: typeof raw?.method === "string" ? raw.method : null,
+      transport: typeof raw?.transport === "string" ? raw.transport : null,
+      ...(typeof raw?.reason === "string" ? { reason: raw.reason } : {}),
+      detail: typeof raw?.detail === "string" ? raw.detail : "Session interrupt was not confirmed.",
+    };
+  } catch (error) {
+    if (error instanceof ScoutBrokerHttpError) {
+      const body = parseBrokerErrorBody(error);
+      return {
+        ok: false,
+        interrupted: false,
+        sessionId: typeof body?.sessionId === "string" ? body.sessionId : sessionId,
+        ...(typeof body?.nodeId === "string" ? { nodeId: body.nodeId } : {}),
+        code: typeof body?.code === "string" ? body.code : `http_${error.status}`,
+        method: typeof body?.method === "string" ? body.method : null,
+        transport: typeof body?.transport === "string" ? body.transport : null,
+        ...(typeof body?.reason === "string" ? { reason: body.reason } : {}),
+        detail: typeof body?.detail === "string" ? body.detail : error.message,
+      };
+    }
+    throw error;
+  }
+}
+
+export async function steerScoutSession(
+  baseUrl: string,
+  sessionId: string,
+  options: { prompt: string; host?: string },
+): Promise<SteerScoutSessionResult> {
+  try {
+    const raw = await brokerPostJson<Record<string, unknown>>(
+      baseUrl,
+      `/v1/sessions/${encodeURIComponent(sessionId)}/steer`,
+      {
+        prompt: options.prompt,
+        ...(options.host ? { host: options.host } : {}),
+      },
+    );
+    if (raw?.ok === true && raw?.steered === true) {
+      return {
+        ok: true,
+        steered: true,
+        sessionId: typeof raw.sessionId === "string" ? raw.sessionId : sessionId,
+        ...(typeof raw.nodeId === "string" ? { nodeId: raw.nodeId } : {}),
+        method: typeof raw.method === "string" ? raw.method : null,
+        transport: typeof raw.transport === "string" ? raw.transport : null,
+        ...(typeof raw.detail === "string" ? { detail: raw.detail } : {}),
+        ...(typeof raw.remoteForwarded === "boolean" ? { remoteForwarded: raw.remoteForwarded } : {}),
+      };
+    }
+    return {
+      ok: false,
+      steered: false,
+      sessionId: typeof raw?.sessionId === "string" ? raw.sessionId : sessionId,
+      ...(typeof raw?.nodeId === "string" ? { nodeId: raw.nodeId } : {}),
+      code: typeof raw?.code === "string" ? raw.code : "steer_failed",
+      method: typeof raw?.method === "string" ? raw.method : null,
+      transport: typeof raw?.transport === "string" ? raw.transport : null,
+      ...(typeof raw?.reason === "string" ? { reason: raw.reason } : {}),
+      detail: typeof raw?.detail === "string" ? raw.detail : "Session steer was not accepted.",
+    };
+  } catch (error) {
+    if (error instanceof ScoutBrokerHttpError) {
+      const body = parseBrokerErrorBody(error);
+      return {
+        ok: false,
+        steered: false,
+        sessionId: typeof body?.sessionId === "string" ? body.sessionId : sessionId,
+        ...(typeof body?.nodeId === "string" ? { nodeId: body.nodeId } : {}),
+        code: typeof body?.code === "string" ? body.code : `http_${error.status}`,
+        method: typeof body?.method === "string" ? body.method : null,
+        transport: typeof body?.transport === "string" ? body.transport : null,
+        ...(typeof body?.reason === "string" ? { reason: body.reason } : {}),
+        detail: typeof body?.detail === "string" ? body.detail : error.message,
+      };
+    }
+    throw error;
+  }
 }
 
 // ── Work lifecycles ──

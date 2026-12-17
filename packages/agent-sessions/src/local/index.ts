@@ -214,6 +214,7 @@ export type LocalAgentClient = {
   turn(input: string | LocalAgentClientTurnOptions): Promise<LocalAgentTurnResult>;
   close(): Promise<void>;
   interrupt?(): void;
+  steer?(prompt: string): { accepted: boolean; evidence: string };
   isAlive?(): boolean;
   nativeAttention?: { canResume?: () => boolean; observe: () => { state: "idle" | "active" | "unknown" | "gone"; sessionId?: string; turnId?: string; token: string; steer: boolean }; submit: AcpAdapter["submitExisting"] };
 };
@@ -1160,6 +1161,23 @@ export async function createLocalAgentClient(
       if (active) {
         registry.interrupt(active.session.id);
       }
+    },
+    steer(prompt: string): { accepted: boolean; evidence: string } {
+      if (!nativeAdapter || closed) {
+        return { accepted: false, evidence: "not_running" };
+      }
+      const observed = nativeAdapter.observeExisting();
+      if (!observed.steer) {
+        return { accepted: false, evidence: "steer_unsupported" };
+      }
+      if (observed.state !== "active" || !observed.sessionId) {
+        return { accepted: false, evidence: "no_active_turn" };
+      }
+      return nativeAdapter.submitExisting(
+        { sessionId: observed.sessionId, token: observed.token },
+        "steer",
+        prompt,
+      );
     },
     isAlive(): boolean {
       if (closed || !active) {

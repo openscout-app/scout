@@ -115,12 +115,21 @@ export interface DaemonWorkFlightCancellerDeps {
   getCurrentFlightForInvocation: (invocationId: string) => FlightRecord | undefined;
   getInvocation: (invocationId: string) => InvocationRequest | undefined;
   persistFlight: (flight: FlightRecord, guard: () => boolean) => Promise<unknown>;
-  interruptFlightSession: (invocation: InvocationRequest, flight: FlightRecord) => Promise<boolean>;
+  interruptFlightSession: (
+    invocation: InvocationRequest,
+    flight: FlightRecord,
+    options?: { force?: boolean },
+  ) => Promise<boolean>;
   /**
    * Forwards cancellation of a remote-owned flight to its home peer broker.
    * Returns true only when the remote peer confirms the flight is cancelled/terminal.
    */
-  cancelRemoteFlight?: (invocation: InvocationRequest, flight: FlightRecord, reason: string) => Promise<boolean>;
+  cancelRemoteFlight?: (
+    invocation: InvocationRequest,
+    flight: FlightRecord,
+    reason: string,
+    options?: { force?: boolean },
+  ) => Promise<boolean>;
   /**
    * Classifies whether a flight's underlying session needs interruption:
    * - `"not_needed"`: queued/waking, no session ID, or confirmed non-interruptible transport
@@ -148,10 +157,10 @@ function isTerminalFlightStateName(state: string): boolean {
  */
 export function createDaemonWorkFlightCanceller(
   deps: DaemonWorkFlightCancellerDeps,
-): (flightId: string, reason: string) => Promise<boolean> {
+): (flightId: string, reason: string, options?: { force?: boolean }) => Promise<boolean> {
   const now = deps.now ?? (() => Date.now());
 
-  return async (flightId: string, reason: string): Promise<boolean> => {
+  return async (flightId: string, reason: string, options?: { force?: boolean }): Promise<boolean> => {
     const rawFlight = deps.getFlight(flightId);
     if (!rawFlight) return false;
     const currentForInvocation = deps.getCurrentFlightForInvocation(rawFlight.invocationId);
@@ -171,10 +180,10 @@ export function createDaemonWorkFlightCanceller(
     ): Promise<boolean> => {
       if (disposition === "remote") {
         if (!deps.cancelRemoteFlight) return false;
-        return await deps.cancelRemoteFlight(inv, flt, reason);
+        return await deps.cancelRemoteFlight(inv, flt, reason, options);
       }
       if (disposition === "interrupt") {
-        return await deps.interruptFlightSession(inv, flt);
+        return await deps.interruptFlightSession(inv, flt, options);
       }
       return disposition === "not_needed";
     };

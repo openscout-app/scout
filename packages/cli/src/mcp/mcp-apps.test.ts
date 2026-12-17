@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { copyFileSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -29,6 +29,22 @@ import {
 } from "./mcp-apps.ts";
 
 describe("Scout MCP Apps (previews, task lifecycle, persistent panel)", () => {
+  // Optional Work, Show and viewport reads must stay off the installed runtime.
+  // The viewport client reads the process environment directly.
+  const brokerKeys = ["OPENSCOUT_BROKER_URL", "OPENSCOUT_BROKER_SOCKET_PATH"] as const;
+  const saved = new Map<string, string | undefined>();
+  beforeAll(() => {
+    for (const key of brokerKeys) saved.set(key, process.env[key]);
+    process.env.OPENSCOUT_BROKER_URL = "http://127.0.0.1:9";
+    delete process.env.OPENSCOUT_BROKER_SOCKET_PATH;
+  });
+  afterAll(() => {
+    for (const [key, value] of saved) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  });
+
   test("extractSafeFilePaths collects workspace paths and strips obvious secrets", () => {
     const text = [
       "Changed /Users/arach/dev/app/index.html and `/Users/arach/dev/app/video.mp4`.",
@@ -309,7 +325,9 @@ describe("Scout MCP Apps (previews, task lifecycle, persistent panel)", () => {
       expect(showHtml).toContain("arc-canvas");
 
       const radarDoc = await client.readResource({ uri: SCOUT_RADAR_APP_URI });
-      expect(String((radarDoc.contents[0] as any)?.text ?? "")).toContain("Scout Radar");
+      const radarHtml = String((radarDoc.contents[0] as any)?.text ?? "");
+      expect(radarHtml).toContain("Scout Radar");
+      expect(radarHtml).toContain(".brief .tail-kind .tone-run { color: var(--s-ink-1); }");
 
       const roomsDoc = await client.readResource({ uri: SCOUT_ROOMS_APP_URI });
       expect(String((roomsDoc.contents[0] as any)?.text ?? "")).toContain("Scout Rooms");
@@ -443,6 +461,7 @@ describe("Scout MCP Apps (previews, task lifecycle, persistent panel)", () => {
       defaultCurrentDirectory: tempDir,
       env: {},
       dependencies: {
+        resolveSenderId: async () => "operator",
         getFlight: async (_brokerUrl, flightId) => {
           if (flightId === "flt-traced") {
             return {
@@ -759,7 +778,6 @@ describe("Scout MCP Apps (previews, task lifecycle, persistent panel)", () => {
     const server = createScoutMcpServer({
       defaultCurrentDirectory: "/tmp",
       dependencies: {
-        resolveBrokerUrl: () => "http://127.0.0.1:9",
         getFlight: async (_brokerUrl, flightId) => ({
           id: flightId,
           invocationId: "inv-remote-tail",

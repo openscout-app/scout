@@ -374,3 +374,13 @@ test("remote URL asks reject conflicting routes and report ignored flags togethe
   expect(() => parseAskCommandOptions(["--to", url, "--to", "local", "hi"], process.cwd())).toThrow(/local target/);
   expect(() => parseAskCommandOptions([url, "--reply-mode", "inline", "--timeout", "91", "hi"], process.cwd())).toThrow(/90/);
 });
+
+test("ask --steer pairs with --ref and rejects invalid combinations", () => {
+  const parsed = parseAskCommandOptions(["--ref", "flt-123", "--steer", "Focus on parser tests"], "/tmp/workspace");
+  expect(parsed.task).toMatchObject({ version: 1, ref: "flt-123", steer: true });
+  expect(parsed.message).toBe("Focus on parser tests");
+  expect(() => parseAskCommandOptions(["--to", "worker", "--steer", "Focus"], "/tmp/workspace"))
+    .toThrow("--steer requires --ref");
+  expect(() => parseAskCommandOptions(["--ref", "flt-123", "--steer", "--cancel", "Stop"], "/tmp/workspace"))
+    .toThrow("--steer cannot be combined with --cancel");
+});

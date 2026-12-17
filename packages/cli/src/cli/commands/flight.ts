@@ -8,6 +8,7 @@ import {
   loadScoutFlight,
   resolveScoutBrokerUrl,
   ScoutFlightWaitError,
+  steerScoutFlight,
   waitForScoutFlight,
   type ScoutFlightRecord,
 } from "../../lib/core/broker/service.ts";
@@ -16,11 +17,18 @@ const HELP_FLAGS = new Set(["--help", "-h"]);
 const DEFAULT_FLIGHT_WAIT_TIMEOUT_SECONDS = 30;
 const MAX_FLIGHT_WAIT_TIMEOUT_SECONDS = 3600;
 
-type FlightSubcommand = "get" | "wait" | "cancel";
+type FlightSubcommand = "get" | "wait" | "cancel" | "steer";
 
 type ScoutFlightCommandOptions =
   | { command: "help" }
-  | { command: FlightSubcommand; flightId: string; timeoutSeconds?: number };
+  | {
+      command: FlightSubcommand;
+      flightId: string;
+      timeoutSeconds?: number;
+      reason?: string;
+      force?: boolean;
+      prompt?: string;
+    };
 
 type ScoutFlightLinks = {
   follow: string | null;
@@ -62,13 +70,17 @@ export function renderFlightCommandHelp(): string {
     "Follow an existing Scout ask flight.",
     "",
     "Commands:",
-    "  cancel <flightId>                  Cancel queued, not-yet-submitted work",
+    "  cancel <flightId> [--reason <text>] [--force]",
+    "                                     Cancel or interrupt a queued/running flight (alias: interrupt)",
+    "  steer <flightId> <prompt>          Send mid-turn steering input to an active flight",
     "  get <flightId>                     Show current state without waiting",
     `  wait <flightId> [--timeout <sec>]  Wait for completion, failed, or cancelled (default ${DEFAULT_FLIGHT_WAIT_TIMEOUT_SECONDS}s)`,
     "",
     "Examples:",
     "  scout flight get flt-123",
     "  scout flight wait flt-123 --timeout 60",
+    "  scout flight cancel flt-123 --reason \"Switching approach\"",
+    "  scout flight steer flt-123 \"Focus on the unit tests first\"",
   ].join("\n");
 }
 
@@ -92,20 +104,29 @@ export function renderFlightWaitCommandHelp(): string {
 
 export function parseFlightCommandOptions(args: string[]): ScoutFlightCommandOptions {
   if (args.length === 0 || args.some((arg) => HELP_FLAGS.has(arg))) {
-    const subcommand = args.find((arg) => arg === "get" || arg === "wait" || arg === "cancel");
-    if (subcommand === "get" || subcommand === "wait" || subcommand === "cancel") {
+    const rawSub = args.find((arg) => arg === "get" || arg === "wait" || arg === "cancel" || arg === "interrupt" || arg === "steer");
+    const subcommand: FlightSubcommand | undefined = rawSub === "interrupt" ? "cancel" : rawSub;
+    if (subcommand === "get" || subcommand === "wait" || subcommand === "cancel" || subcommand === "steer") {
       return { command: subcommand, flightId: "" };
     }
     return { command: "help" };
   }
 
-  const [command, ...rest] = args;
-  if (command !== "get" && command !== "wait" && command !== "cancel") {
-    throw new ScoutCliError(`unknown flight command: ${command ?? ""}`);
+  const [rawCommand, ...rest] = args;
+  const command: FlightSubcommand | undefined = rawCommand === "interrupt"
+    ? "cancel"
+    : (rawCommand === "get" || rawCommand === "wait" || rawCommand === "cancel" || rawCommand === "steer")
+      ? rawCommand
+      : undefined;
+  if (!command) {
+    throw new ScoutCliError(`unknown flight command: ${rawCommand ?? ""}`);
   }
 
   let flightId: string | undefined;
   let timeoutSeconds: number | undefined;
+  let reason: string | undefined;
+  let force: boolean | undefined;
+  const promptParts: string[] = [];
   for (let index = 0; index < rest.length; index += 1) {
     const arg = rest[index];
     if (arg === "--timeout") {
@@ -121,13 +142,37 @@ export function parseFlightCommandOptions(args: string[]): ScoutFlightCommandOpt
       timeoutSeconds = parseFlightTimeout(arg.slice("--timeout=".length));
       continue;
     }
+    if (command === "cancel" && arg === "--reason") {
+      const rawValue = rest[index + 1];
+      if (!rawValue?.trim()) {
+        throw new ScoutCliError("--reason requires text");
+      }
+      reason = rawValue.trim();
+      index += 1;
+      continue;
+    }
+    if (command === "cancel" && arg?.startsWith("--reason=")) {
+      const rawValue = arg.slice("--reason=".length).trim();
+      if (!rawValue) throw new ScoutCliError("--reason requires text");
+      reason = rawValue;
+      continue;
+    }
+    if (command === "cancel" && arg === "--force") {
+      force = true;
+      continue;
+    }
     if (arg?.startsWith("-")) {
       throw new ScoutCliError(`unknown flight ${command} option: ${arg}`);
     }
-    if (flightId) {
-      throw new ScoutCliError(`unexpected extra argument: ${arg}`);
+    if (!flightId) {
+      flightId = arg;
+      continue;
     }
-    flightId = arg;
+    if (command === "steer") {
+      promptParts.push(arg!);
+      continue;
+    }
+    throw new ScoutCliError(`unexpected extra argument: ${arg}`);
   }
 
   if (!flightId?.trim()) {
@@ -136,11 +181,18 @@ export function parseFlightCommandOptions(args: string[]): ScoutFlightCommandOpt
   if (command !== "wait" && timeoutSeconds !== undefined) {
     throw new ScoutCliError(`flight ${command} does not accept --timeout`);
   }
+  const prompt = command === "steer" ? promptParts.join(" ").trim() : undefined;
+  if (command === "steer" && !prompt) {
+    throw new ScoutCliError("flight steer requires <prompt>");
+  }
 
   return {
     command,
     flightId: flightId.trim(),
     ...(timeoutSeconds !== undefined ? { timeoutSeconds } : {}),
+    ...(reason !== undefined ? { reason } : {}),
+    ...(force ? { force: true } : {}),
+    ...(prompt !== undefined ? { prompt } : {}),
   };
 }
 
@@ -156,18 +208,39 @@ export async function runFlightCommand(
   if (!options.flightId) {
     context.output.writeText(
       options.command === "cancel"
-        ? "Usage: scout flight cancel <flightId> (only before submission)"
-        : options.command === "get"
-        ? renderFlightGetCommandHelp()
-        : renderFlightWaitCommandHelp(),
+        ? "Usage: scout flight cancel <flightId> [--reason <text>] [--force]"
+        : options.command === "steer"
+          ? "Usage: scout flight steer <flightId> <prompt>"
+          : options.command === "get"
+            ? renderFlightGetCommandHelp()
+            : renderFlightWaitCommandHelp(),
     );
     return;
   }
 
   const brokerUrl = resolveScoutBrokerUrl();
   if (options.command === "cancel") {
-    const result = await cancelScoutFlight(brokerUrl, options.flightId);
-    context.output.writeValue(result, value => value.ok ? `Flight ${value.flightId}: ${value.state}` : value.detail);
+    const result = await cancelScoutFlight(brokerUrl, options.flightId, {
+      ...(options.reason ? { reason: options.reason } : {}),
+      ...(options.force ? { force: true } : {}),
+    });
+    context.output.writeValue(result, (value) => {
+      if (!value.ok) return value.detail;
+      const via = value.method ? ` via ${value.method}` : "";
+      const remote = value.remoteForwarded ? " (remote)" : "";
+      return `Flight ${value.flightId}: ${value.state}${via}${remote}`;
+    });
+    if (!result.ok) process.exitCode = 1;
+    return;
+  }
+  if (options.command === "steer") {
+    const result = await steerScoutFlight(brokerUrl, options.flightId, { prompt: options.prompt! });
+    context.output.writeValue(result, (value) => {
+      if (!value.ok) return value.detail;
+      const via = value.method ? ` via ${value.method}` : "";
+      const remote = value.remoteForwarded ? " (remote)" : "";
+      return `Flight ${value.flightId}: steered${via}${remote}`;
+    });
     if (!result.ok) process.exitCode = 1;
     return;
   }
