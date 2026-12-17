@@ -184,7 +184,7 @@ scout ask --project ../payments-retry --harness codex \
 
 OpenCode takes the same commands with `--harness opencode`. A Grok model configured inside OpenCode is still an OpenCode session. Confirm the model on the invocation Scout returns before you describe which model ran.
 
-Grok Bot reaches your broker through Scout's hosted MCP gateway and your online bridge; Scout still launches the harness you name. The published page separates that hosted connector, a local installer that points Cursor at `scout mcp`, and launching Grok CLI. The bridge is operator-assisted, and adding the connector does not create it. On September 26, 2026, the page still listed custom MCP as the connect path, with marketplace approval pending.
+Grok Bot reaches your runtime through Scout's hosted MCP endpoint (`https://mcp.openscout.app`) and a connected host bridge; Scout still launches the harness you name. The published page separates that hosted connector, a local installer that points Cursor at `scout mcp`, and launching Grok CLI. Adding the connector does not connect a host; run `scout mesh bridge connect` on the host. On September 26, 2026, the page still listed custom MCP as the connect path, with marketplace approval pending.
 
 ## How do peers keep shared work moving?
 
@@ -265,7 +265,7 @@ Work through the layer that failed. A broker receipt, a running harness, and a f
 | The wrong product ran | The id was a model family, or a Grok model inside OpenCode. Read `scout runtimes --json`. `grok` and `grok-acp` are separate catalog entries. |
 | The review describes code you have since edited | The target moved. Put the new SHAs in a `--ref` follow-up. |
 | The worker cannot find the brief or the checkout | The path is on the wrong machine. Use the destination path, or paste the brief and say the file was unreachable. |
-| Grok Bot can chat and cannot reach your agents | The connector reaches your broker only through the online bridge. Check `scout doctor`, then `scout mesh bridge status`; the bridge is an early-stage, operator-assisted path. |
+| Grok Bot can chat and cannot reach your agents | The connector reaches your agents only through a connected host bridge. Check `scout doctor` and `scout mesh bridge status`, then run `scout mesh bridge connect` on the host. Sign in with the same provider in both places. |
 | The harness cannot authenticate | Sign in to that harness on the machine that runs it. `scout doctor` checks Scout, not the vendor login. |
 | Two writers conflict | They shared a checkout, a port, or an interface. Give each writer a worktree and name an integration owner. |
 

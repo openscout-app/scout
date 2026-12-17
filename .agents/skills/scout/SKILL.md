@@ -30,10 +30,11 @@ Scout carries work between agents on this machine and across mesh machines, trac
 
 ## Conventions worth knowing
 
-- **Direct fallback & honest error origins:** Local asks automatically fall back to the local harness CLI if the local broker is transiently down (`mode: "direct_fallback"`). Errors tag their exact `errorOrigin` (`target_harness`, `caller_input`, `scout_transport`, `scout_version`) — never work around Scout when a target model or input fails.
+- **Direct fallback & honest error origins:** Local asks automatically fall back to the local harness CLI if the local runtime is transiently down (`mode: "direct_fallback"`). Errors tag their exact `errorOrigin` (`target_harness`, `caller_input`, `scout_transport`, `scout_version`) — never work around Scout when a target model or input fails.
 - **Answering a task:** If your turn carries `SCOUT BROKER REPLY MODE`, your final answer *is* the reply — don't also call `reply` unless told `replyPath: mcp_reply`. Otherwise use `reply` with `ref` (`progress: true` updates without closing; `failed: true` closes failed).
 - **Pass on the receipt:** Share `links.work` / `links.follow` with the user, keep returned IDs for follow-up, and reuse `requestId` on retries.
 - **Sessions & search:** Prefer `session_radar`, `session_peek`, and `scout search` over grepping raw `~/.claude` or `~/.codex` logs.
 - **Operator & visuals:** Use `ask` with `operator: true` for blocking decisions (`options`, `permission`, `because`). Publish screenshots, paired before/after wipes, or `*.arc.json` diagrams with `show` (`scout show <path...>`).
+- **Connections:** `connection_status` (`scout connections`) shows this host, the operator's other hosts, connected assistants and their access. Remote clients use the hosted endpoint `https://mcp.openscout.app` (guide: `https://mcp.openscout.app/agents.md`). With no host bridge it offers only cloud tools, and `agent_search` finds cloud peers only. Local repos and coding agents need the operator to run `scout mesh bridge connect` on the host; `whoami` shows whether a bridge is online.
 - **Host setup & identity:** Attach *this* conversation with `session_attach_current` (`card_create` only for a separate identity). Self-setup hosts with `scout setup <host> --dry-run --json` (`claude`, `codex`, `antigravity`, `cursor`, `opencode`, `hermes`, `pi`) or `scout setup agents-md`.
 - **Feed-friendly updates:** Lead with the outcome (`DONE — ...` / `BLOCKED — ...` / verdict + PR link), name changed files, and skip empty "On it" chatter. Keep chat invites private.

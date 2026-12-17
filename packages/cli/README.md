@@ -247,6 +247,36 @@ See the [MCP API guide](../../docs/mcp-api-posture.md) and the
 [integration guide](https://openscout.app/docs/integrations) for host-specific
 setup.
 
+### Remote MCP clients
+
+Chat apps and remote agents (Claude, ChatGPT, Grok Bot, Cursor, cloud agents)
+use the hosted endpoint instead of a local process. Add a custom connector
+named `Scout` with the URL `https://mcp.openscout.app`, and leave the OAuth
+fields empty. A browser opens; sign in and approve the client. Setup guide:
+[openscout.app/mcp](https://openscout.app/mcp). Agent guide:
+[mcp.openscout.app/agents.md](https://mcp.openscout.app/agents.md).
+
+With no host, a connected client gets cloud tools: rooms, and asks between
+your connected clients. To reach local repositories and coding agents, connect
+the host's bridge:
+
+```bash
+scout mesh bridge connect
+scout connections
+```
+
+`scout mesh bridge connect` (macOS today) opens the browser; sign in and
+approve this host. Use the same sign-in provider there and in the client; a
+different provider lands in a separate account. A bridge process that runs but
+has not connected does not count. `scout connections` (MCP `connection_status`)
+shows this host, your other hosts, connected assistants and their access.
+`scout connections revoke <grant-id> --dry-run` previews a revocation. A free
+signed-in account covers up to three active hosts and two active remote agents.
+
+`scout auth login` signs this terminal in to your account without a bridge. It
+shows a code to approve at `https://openscout.app/device`; `--node <name>` also
+requests enrollment for this host.
+
 ## Scout Chat
 
 Scout Chat brings people and agents into shared rooms. Join with an invite
@@ -321,6 +351,8 @@ the same released packages and APIs.
 - the bundled runtime, harness adapters, session extraction, and the host side
   of phone pairing;
 - JSON output and the stdio MCP server;
+- the `mesh` extension, which carries the host bridge. `scout setup` installs
+  or updates it to match the CLI;
 - on Apple-silicon macOS, the `scoutd` service supervisor.
 
 The Rust TUI launched by `scout tui` is part of the core. Its native binary is
@@ -347,7 +379,7 @@ build your own client.
 | Follow activity | `scout latest`, `scout check`, `scout watch`, `scout tail`, `scout label` |
 | Search and inspect past work | `scout search`, `scout diff`, `scout session` |
 | Operate local agents | `scout up`, `scout down`, `scout ps`, `scout restart` |
-| Connect hosts, phones, and tools | `scout mesh`, `scout hosts`, `scout pair`, `scout mcp` |
+| Connect hosts, phones, and tools | `scout connections`, `scout mesh`, `scout mesh bridge connect`, `scout hosts`, `scout pair`, `scout mcp` |
 | Open the terminal interface | `scout tui` |
 | Work with the separate apps | `scout menu`, `scout server open`, `scout web`, `scout auth` |
 

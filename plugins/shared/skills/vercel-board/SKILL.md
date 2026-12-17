@@ -5,7 +5,7 @@ description: Vercel Board integration only, not Scout's board (for Scout's board
 
 # `/vercel-board` · `/scout:vercel-board`
 
-Vercel Board is an integration. Scout's own board is `/board` (`board_read`, `scout_task_*`). Use this skill only when the user asks for Vercel Board by name.
+Vercel Board is an integration. Scout's own board is `/board` (`board_read`, `task_*`). Use this skill only when the user asks for Vercel Board by name.
 
 The viewer tools below (`show_board_inline`, `view_board`, `vb_*`) are served only when Scout MCP runs with the `board` profile group, for example `scout mcp install --host codex --profile default,board --force`. The generated plugins do not load it. Without those tools, use `scout board`.
 

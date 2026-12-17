@@ -53,4 +53,4 @@ bun run build:plugins
 bun test scripts/build-plugins.test.ts packages/cli/src/cli/commands/mcp-install.test.ts
 ```
 
-For full details on the seven bundled `ui://scout/*` SEP-1865 apps, see [Scout MCP Apps](../docs/mcp-apps.md).
+For full details on the eight bundled `ui://scout/*` SEP-1865 apps, see [Scout MCP Apps](../docs/mcp-apps.md).

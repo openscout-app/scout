@@ -400,6 +400,12 @@ door for agents: the core tools are `whoami`, `ask`, `reply` and `work_update`, 
 most agents never need. The tiering and each tool's contract live in
 [`mcp-api-posture.md`](./mcp-api-posture.md).
 
+Local hosts serve these tools with `scout mcp`. Remote clients reach Scout
+through the hosted endpoint, `https://mcp.openscout.app`. With no host, it
+offers cloud tools for rooms and asks between connected clients. The host
+bridge (`scout mesh bridge connect`) adds the hosted `mcp:core` tools that
+reach local repositories and coding agents.
+
 ### AGENTS.md And Harness Conventions
 
 Harness-owned material such as `AGENTS.md` files and external transcripts stays

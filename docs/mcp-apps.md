@@ -14,7 +14,7 @@ profile: ui  profile: ui  profile: ui  profile:ui profile:ui codex     cli      
                                           ▼
                                      scout mcp
                         8 ui://scout/* SEP-1865 MCP Apps
-                    11 zero-token app-only snapshot/control tools
+                    13 zero-token app-only snapshot/control tools
 ```
 
 ## Available MCP Apps
@@ -34,9 +34,10 @@ All eight HTML apps live in [`packages/cli/src/mcp/apps/`](../packages/cli/src/m
 
 ## Zero-token app-only tools
 
-Interactive refresh, peek, preview, reply, and operator controls run through app-only tools (`_meta.ui.visibility = ["app"]`) grouped under `LOCAL_MCP_TOOL_GROUPS.apps`. Models never see these tools in their tool list, and UI updates consume zero LLM tokens:
+Interactive refresh, peek, preview, reply, and operator controls run through app-only tools (`_meta.ui.visibility = ["app"]`), listed in `SCOUT_MCP_APP_BACKING_TOOLS` (`@openscout/protocol`) and registered in the default profile. Models never see these tools in their tool list, and UI updates consume zero LLM tokens. They keep these wire names because built app bundles call them:
 
 - `scout_flight_tail`, `scout_flight_cancel`, `scout_artifact_preview`
+- `scout_work_snapshot`, `scout_work_open`
 - `scout_radar_snapshot`, `scout_session_peek`
 - `scout_rooms_snapshot`, `scout_rooms_reply`
 - `scout_viewport_snapshot`, `scout_viewport_control`
@@ -53,7 +54,7 @@ Configure `OPENSCOUT_MCP_PROFILE` based on whether the host renders SEP-1865 UI 
 | Codex | `default,chat,routing,operator,tasks` | The CLI profile's tools. Codex renders the inline cards, including the board page. |
 | CLI and TUI hosts (OpenCode, Hermes, headless agents) | `default,chat,routing,operator,tasks` | Keeps context lean; tools still return full plain-text and `structuredContent` receipts. |
 
-The `tasks` group is Scout's board: `board_read`, `task_claim`, `task_renew` and `task_release`. It is what `/board` uses in every generated plugin. The Vercel Board viewer (`show_board_inline`, `view_board`, `vb_*`) is the separate `board` group, which no generated plugin loads. The Antigravity plugin is listener-only and ships no Scout MCP profile.
+The `tasks` group is Scout's board: `board_read`, `board_plan`, `task_claim`, `task_checkpoint`, `task_renew` and `task_release`. It is what `/board` uses in every generated plugin. The Vercel Board viewer (`show_board_inline`, `view_board`, `vb_*`) is the separate `board` group, which no generated plugin loads. The Antigravity plugin is listener-only and ships no Scout MCP profile.
 
 ## Single-source ADE plugins and deployment wrapper
 
