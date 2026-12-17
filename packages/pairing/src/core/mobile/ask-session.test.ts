@@ -106,6 +106,49 @@ describe("mobile.askSession", () => {
       .toMatchObject({ ok: false, code: "delivery_unconfirmed" });
   });
 
+  test("an unreachable broker on a nearly full disk names the disk, not a stopped Scout", async () => {
+    const input = { sessionId: SOURCE, harness: "claude", body: "hi", clientMessageId: "c-disk" };
+    const offline = fakeAsk({ usedBroker: false, unresolvedTarget: "x" });
+    const MB = 1024 * 1024;
+
+    const full = await askMobileHarnessSession(input, { ask: offline.ask, senderId: "art", freeDiskBytes: async () => 600 * MB });
+    expect(full).toMatchObject({ ok: false, code: "host_disk_full" });
+    if (!full.ok) {
+      expect(full.message).toContain("out of disk space");
+      expect(full.message).toContain("nothing was sent");
+      expect(full.requestProvenUnaccepted).toBeUndefined();
+    }
+
+    const roomy = await askMobileHarnessSession(input, { ask: offline.ask, senderId: "art", freeDiskBytes: async () => 40_000 * MB });
+    expect(roomy).toMatchObject({ ok: false, code: "broker_unavailable" });
+    if (!roomy.ok) {
+      expect(roomy.message).toContain("didn't answer");
+      expect(roomy.message).not.toContain("isn't running");
+    }
+
+    const unreadable = await askMobileHarnessSession(input, { ask: offline.ask, senderId: "art", freeDiskBytes: async () => null });
+    expect(unreadable).toMatchObject({ ok: false, code: "broker_unavailable" });
+    const throwing = await askMobileHarnessSession(input, {
+      ask: offline.ask, senderId: "art", freeDiskBytes: async () => { throw new Error("EACCES"); },
+    });
+    expect(throwing).toMatchObject({ ok: false, code: "broker_unavailable" });
+  });
+
+  test("a broker that refuses admission for disk space names the disk", async () => {
+    const busy = (async () => {
+      throw new Error('/v1/deliver returned 503: {"error":"broker_busy","retryable":true,"detail":"Broker admission paused: available disk space is below the durable-write reserve. Retry with the same request ID."}');
+    }) as unknown as typeof import("../broker/service.ts").askScoutQuestion;
+    expect(await askMobileHarnessSession({ sessionId: SOURCE, harness: "codex", body: "hi", clientMessageId: "c-busy" }, { ask: busy, senderId: "art" }))
+      .toMatchObject({ ok: false, code: "host_disk_full" });
+
+    // A queue-capacity refusal is not a disk problem and keeps the cautious answer.
+    const queue = (async () => {
+      throw new Error('/v1/deliver returned 503: {"error":"broker_busy","retryable":true,"detail":"Broker admission paused: the durable acceptance queue is at capacity. Retry with the same request ID."}');
+    }) as unknown as typeof import("../broker/service.ts").askScoutQuestion;
+    expect(await askMobileHarnessSession({ sessionId: SOURCE, harness: "codex", body: "hi", clientMessageId: "c-queue" }, { ask: queue, senderId: "art" }))
+      .toMatchObject({ ok: false, code: "delivery_unconfirmed" });
+  });
+
   test("router input schema accepts the phone payload and rejects a missing session id", () => {
     expect(mobileAskSessionInputSchema.safeParse({ sessionId: SOURCE, harness: "claude", cwd: null, body: "hi", clientMessageId: "c-1" }).success).toBe(true);
     expect(mobileAskSessionInputSchema.safeParse({ sessionId: "", harness: "claude", body: "hi", clientMessageId: "c-1" }).success).toBe(false);

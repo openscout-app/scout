@@ -83,7 +83,7 @@ import {
   sendScoutMobileMessage,
 } from "../../../mobile/service.ts";
 import { askScoutQuestion, loadScoutBrokerContext, lookupScoutAskReceipt, readPermissionHistory, savePermissionHistoryRule, readScoutBrokerTailRecent } from "../../../broker/service.ts";
-import { askMobileHarnessSession, MOBILE_ATTACHMENT_SESSION_SENDER_ID } from "../../../mobile/ask-session.ts";
+import { askMobileHarnessSession, MOBILE_ATTACHMENT_SESSION_SENDER_ID, scoutStateFreeDiskBytes } from "../../../mobile/ask-session.ts";
 import { mobilePatchPaths, mobileTranscriptEvents, mobileTranscriptRefs } from "../../../mobile/session-transcript.ts";
 import { loadSessionRefObservePayload } from "../../../observe/service.ts";
 import { formatSessionRouteRef } from "../../../../shared/session-route-ref.ts";
@@ -1148,6 +1148,7 @@ const mobileAskSessionProcedure = procedure
         ask: askScoutQuestion,
         senderId: resolveOperatorName().trim() || "operator",
         fallbackCurrentDirectory: resolveMobileCurrentDirectory(),
+        freeDiskBytes: scoutStateFreeDiskBytes,
       });
     });
 
@@ -1804,6 +1805,7 @@ const mobileRouter = t.router({
       // so renaming the operator display name never shifts the receipt namespace.
       senderId: MOBILE_ATTACHMENT_SESSION_SENDER_ID,
       fallbackCurrentDirectory: resolveMobileCurrentDirectory(),
+      freeDiskBytes: scoutStateFreeDiskBytes,
     })),
 
   // Approve / Deny a Claude permission prompt in a Herdr pane: presses the
