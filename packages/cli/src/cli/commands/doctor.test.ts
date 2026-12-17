@@ -65,7 +65,10 @@ mock.module(${JSON.stringify(inventoryModule)}, () => ({
     }];
     for (const finding of findings) { facets[finding.facet].findings.push(finding); facets[finding.facet].verdict = finding.verdict; }
     return { schema: actualInventory.HOST_INVENTORY_SCHEMA, observedAt: 1, platform: "darwin", arch: "arm64",
-      verdict: hostVerdict, complete: true, unknown: [], facets, findings, actions: findings.flatMap((finding) => finding.actions),
+      verdict: hostVerdict, complete: true, unknown: [],
+      manifest: { cliVersion: "0.10.1", coreToolCatalogDigest: "0123456789abcdef", source: "live" },
+      nextAction: findings.length ? { code: findings[0].code, facet: findings[0].facet, verdict: findings[0].verdict, summary: findings[0].message, command: "scout doctor --fix", requiresOperator: false } : null,
+      facets, findings, actions: findings.flatMap((finding) => finding.actions),
       ledger: { path: "/support/managed-installs.json", readable: true, rows: [] } };
   },
 }));
@@ -150,15 +153,15 @@ describe("scout doctor exit codes and output contract", () => {
 });
 
 describe("scout doctor --host", () => {
-  test("--host --json prints one scout.host.inventory/v1 object without loading the core report", async () => {
+  test("--host --json prints one scout.host.inventory/v2 object without loading the core report", async () => {
     const result = await runDoctorFixture("ready", ["--host", "--json"]);
     expect(result.exitCode, result.stderr).toBe(0);
     const lines = result.stdout.trim().split("\n").filter(Boolean);
     expect(lines).toHaveLength(1);
     const inventory = JSON.parse(lines[0]!) as { schema: string; verdict: string; facets: Record<string, unknown> };
-    expect(inventory.schema).toBe("scout.host.inventory/v1");
+    expect(inventory.schema).toBe("scout.host.inventory/v2");
     expect(inventory.verdict).toBe("ok");
-    expect(Object.keys(inventory.facets)).toEqual(["cli", "runtime", "desktop", "desk", "computer", "web", "pairing", "retired"]);
+    expect(Object.keys(inventory.facets)).toEqual(["cli", "runtime", "identity", "account", "mesh", "shared-mcp", "desktop", "desk", "computer", "web", "pairing", "retired"]);
   });
 
   test("--host exits 1 on retired remnants and prints findings with action hints", async () => {

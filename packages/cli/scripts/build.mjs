@@ -48,6 +48,20 @@ const knowledgeIndexChildOutput = resolve(outputDirectory, "knowledge-index-chil
 const pairingRuntimeControllerOutput = resolve(outputDirectory, "pairing-runtime-controller.mjs");
 const runtimeOutputDirectory = resolve(outputDirectory, "runtime");
 const buildManifestOutput = resolve(outputDirectory, "build-manifest.json");
+const hostManifestOutput = resolve(outputDirectory, "host-manifest.json");
+
+function computeCoreToolCatalogDigestFromSource() {
+  const source = readFileSync(resolve(repoRoot, "packages", "protocol", "src", "mcp-core-tools.ts"), "utf8");
+  const entries = [];
+  for (const match of source.matchAll(/\{\s*name:\s*"([^"]+)"[^}]*access:\s*"(read|write)"/g)) {
+    entries.push(`${match[1]}:${match[2]}`);
+  }
+  if (entries.length === 0) {
+    throw new Error("Could not extract SCOUT_MCP_CORE_TOOL_CATALOG entries for host-manifest.json");
+  }
+  entries.sort();
+  return createHash("sha256").update(entries.join("\n")).digest("hex").slice(0, 16);
+}
 
 function gitOutput(args) {
   const result = spawnSync("git", ["-C", repoRoot, ...args], {
@@ -539,6 +553,14 @@ for (const built of builtModules) {
 }
 
 writeFileSync(buildManifestOutput, `${JSON.stringify(buildManifest, null, 2)}\n`);
+const hostManifest = {
+  schema: "scout.host.manifest/v1",
+  cliVersion: buildManifest.version ?? "0.0.0",
+  commit: buildManifest.commit,
+  coreToolCatalogDigest: computeCoreToolCatalogDigestFromSource(),
+  bundledExtensions: {},
+};
+writeFileSync(hostManifestOutput, `${JSON.stringify(hostManifest, null, 2)}\n`);
 
 rmSync(backupOutputDirectory, { recursive: true, force: true });
 if (existsSync(finalOutputDirectory)) {

@@ -500,4 +500,69 @@ describe("host inventory helpers", () => {
     expect(worstHostVerdict(["retired-present", "stale-process", "drift"])).toBe("stale-process");
     expect(worstHostVerdict(["stale-process", "attention"])).toBe("attention");
   });
+
+  test("v2 facets report mesh extension digest drift, conflicting legacy identity, and deterministic nextAction", async () => {
+    const testDeps = deps(healthyWorld());
+    testDeps.hostManifest = () => ({
+      schema: "scout.host.manifest/v1",
+      cliVersion: "0.10.1",
+      commit: "abcdef123456",
+      coreToolCatalogDigest: "1122334455667788",
+      bundledExtensions: {
+        mesh: { version: "0.10.1", treeDigest: "expected-digest-0001", relativePath: "dist/extensions/mesh" },
+      },
+      source: "dist",
+    });
+    testDeps.nodeIdentity = () => ({
+      home: { directory: `${HOME}/.openscout/identity`, canonical: true, legacyDirectories: [] },
+      path: `${HOME}/.openscout/identity/node-identity.json`,
+      pendingAdoption: false,
+      keyId: "key-1",
+      fingerprint: "osc1:aaaa-bbbb",
+      origin: null,
+      conflictingLegacyFiles: [`${HOME}/Library/Application Support/OpenScout/node-identity.json`],
+      duplicateLegacyFiles: [`${HOME}/.openscout/state/node-identity.json`],
+    });
+    testDeps.localAccount = () => ({
+      schema: "scout.local.account/v1",
+      updatedAt: "2026-12-16T00:00:00.000Z",
+      login: "arach",
+      plan: "Pro",
+      checkedAt: "2026-12-16T00:00:00.000Z",
+      accountKey: { present: true, where: "keychain", label: "Scout on arts-mini" },
+      host: { enrolled: true, node: "arts-mini", relayUrl: "https://mcp.openscout.app", credentialId: "cred-1" },
+      desktop: { connected: false, computerId: null, label: null },
+    });
+    testDeps.meshBridge = () => ({
+      desired: { run: true, configPath: `${HOME}/.openscout/state/mcp-bridge.json`, configMtimeMs: 1, configDigest: "cfg" },
+      extension: {
+        state: "ready",
+        key: "stale-digest-9999",
+        digest: "stale-digest-9999",
+        command: `${HOME}/.openscout/extensions/mesh/bin/scout-mesh`,
+        extension: { name: "mesh", version: "0.3.9", command: `${HOME}/.openscout/extensions/mesh/bin/scout-mesh`, root: `${HOME}/.openscout/extensions/mesh` },
+      },
+      credentialCheck: { ok: true, detail: "Stored bridge config is valid." },
+      overrideBin: null,
+    });
+    testDeps.sharedMcp = () => ({
+      optIn: null,
+      path: `${HOME}/.openscout/state/shared-mcp.json`,
+    });
+
+    const inventory = await inspectHostInventory(testDeps);
+    expect(inventory.schema).toBe("scout.host.inventory/v2");
+    expect(inventory.manifest.coreToolCatalogDigest).toBe("1122334455667788");
+    expect(inventory.facets.account.summary).toContain("@arach");
+    expect(inventory.facets.identity.findings.map((f) => f.code)).toEqual([
+      "identity.legacy-conflict",
+      "identity.legacy-copy",
+    ]);
+    expect(inventory.facets.identity.findings[0]!.message).toContain("Application Support");
+    expect(inventory.facets.identity.findings[0]!.actions[0]!.kind).toBe("quarantine-identity-file");
+    expect(inventory.facets.mesh.findings.map((f) => f.code)).toEqual(["extension.mesh.digest-drift"]);
+    expect(inventory.facets.mesh.verdict).toBe("attention");
+    expect(inventory.nextAction).not.toBeNull();
+    expect(inventory.nextAction!.verdict).toBe("attention");
+  });
 });

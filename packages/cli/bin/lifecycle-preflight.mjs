@@ -305,7 +305,7 @@ export const DOCTOR_HELP = [
     "--yes     Also confirm native daemon cleanup with --fix.",
     "--host    Read-only inventory of every Scout part on this host: CLI, runtime,",
     "          Scout Desktop and its helpers, web, pairing, retired remnants and the",
-    "          ownership ledger. With --json, one scout.host.inventory/v1 object.",
+    "          ownership ledger. With --json, one scout.host.inventory/v2 object.",
     "          Works with the broker down; never repairs or restarts anything.",
     "--help    Show this help without checking or maintaining services.",
   ].join("\n") + "\n\n" + NODE_DOCTOR_HELP;

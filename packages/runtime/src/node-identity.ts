@@ -394,6 +394,8 @@ export type NodeIdentityInspection = {
   origin: NodeIdentityOrigin | null;
   /** Legacy files whose key differs from the identity in use. */
   conflictingLegacyFiles: string[];
+  /** Legacy files outside the canonical identity home that duplicate the same key. */
+  duplicateLegacyFiles: string[];
   error?: string;
 };
 
@@ -415,6 +417,7 @@ export function inspectNodeIdentity(
     fingerprint: null,
     origin: null,
     conflictingLegacyFiles: [],
+    duplicateLegacyFiles: [],
   };
   if (!base.path) return base;
   let identity: NodeIdentity;
@@ -423,20 +426,28 @@ export function inspectNodeIdentity(
   } catch (error) {
     return { ...base, error: error instanceof Error ? error.message : String(error) };
   }
-  const conflictingLegacyFiles = legacyIdentityFiles(home, NODE_IDENTITY_FILE).filter((legacy) => {
-    if (legacy === base.path) return false;
+  const conflictingLegacyFiles: string[] = [];
+  const duplicateLegacyFiles: string[] = [];
+  for (const legacy of legacyIdentityFiles(home, NODE_IDENTITY_FILE)) {
+    if (legacy === base.path) continue;
     try {
-      return readAndValidateNodeIdentity(legacy).publicKey !== identity.publicKey;
+      const parsed = readAndValidateNodeIdentity(legacy);
+      if (parsed.publicKey !== identity.publicKey) {
+        conflictingLegacyFiles.push(legacy);
+      } else {
+        duplicateLegacyFiles.push(legacy);
+      }
     } catch {
-      return false;
+      // unreadable legacy files stay ignored here; adoptNodeIdentityFile refuses to overwrite them
     }
-  });
+  }
   return {
     ...base,
     keyId: nodeKeyId(identity.publicKey),
     fingerprint: nodeFingerprint(identity.publicKey),
     origin: identity.origin ?? null,
     conflictingLegacyFiles,
+    duplicateLegacyFiles,
   };
 }
 

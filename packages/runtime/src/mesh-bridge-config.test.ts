@@ -23,6 +23,7 @@ test("one bridge policy validates exact token, keychain, fixed-path and issuer b
 test("issuer audience is exact, closed and secure, with no loopback pair exception", () => {
   const allowed = (relay: string, destination: string) => isMeshBridgeCredentialAudience(new URL(relay), new URL(destination));
   expect(allowed(DEFAULT_OPENSCOUT_MESH_RELAY_URL, DEFAULT_OPENSCOUT_MESH_RENDEZVOUS_URL)).toBe(true);
+  expect(allowed("https://mcp.openscout.app", DEFAULT_OPENSCOUT_MESH_RENDEZVOUS_URL)).toBe(true);
   expect(allowed("https://self.example.test", "https://self.example.test/path")).toBe(true);
   expect(allowed("http://127.0.0.1:43199", "http://127.0.0.1:43199")).toBe(true);
   for (const [relay, destination] of [
