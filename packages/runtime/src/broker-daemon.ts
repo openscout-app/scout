@@ -1016,6 +1016,16 @@ function trustedPeersForBrokerBaseUrl(baseUrl: string) {
 }
 
 /**
+ * Whether every active key trusted at a broker URL belongs to one node, so a
+ * send there reaches that node whichever of its keys the peer presents. Keys
+ * on hold never count.
+ */
+function brokerUrlTrustedOnlyFor(nodeId: string, baseUrl: string): boolean {
+  const peers = trustedPeersForBrokerBaseUrl(baseUrl);
+  return peers.length > 0 && peers.every((peer) => peer.nodeId === nodeId);
+}
+
+/**
  * Keys of one machine went on hold. Tell the operator once per key, in one
  * line in the system channel, and log one line. A key already on hold is not
  * put on hold again, so this never repeats for it.
@@ -4840,9 +4850,7 @@ async function forwardAttachmentHostRead(input: import("./host-web-request.js").
     : webControl.requestForHost(input);
   if (!authority.brokerUrl) return { status: 503, body: { error: "Destination broker is unavailable" } };
   if (input.path === "/v1/attachments/read") {
-    // Every key trusted at that URL must be the authority's, whichever one it presents.
-    const peers = trustedPeersForBrokerBaseUrl(authority.brokerUrl);
-    if (peers.length === 0 || peers.some((peer) => peer.nodeId !== input.nodeId)) return { status: 503, body: { error: "attachments_unavailable" } };
+    if (!brokerUrlTrustedOnlyFor(input.nodeId, authority.brokerUrl)) return { status: 503, body: { error: "attachments_unavailable" } };
   }
   try {
     const forwarded = await daemonMeshPeerFetch(authority.brokerUrl, "/v1/mesh/web-request", {
@@ -5671,8 +5679,7 @@ const routeRequest = createBrokerHttpRouter({
     if (!authority.brokerUrl) {
       return { status: 503, body: { error: "remote_broker_unavailable" } };
     }
-    const trusted = trustedPeerForBrokerBaseUrl(authority.brokerUrl);
-    if (!trusted || trusted.nodeId !== remoteNodeId) {
+    if (!brokerUrlTrustedOnlyFor(remoteNodeId, authority.brokerUrl)) {
       return { status: 403, body: { error: "remote_peer_not_trusted" } };
     }
     const forwardParams = new URLSearchParams();
