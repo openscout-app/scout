@@ -1,5 +1,5 @@
 import { httpMeshUrlsForNode } from "@openscout/runtime/mesh";
-import { createMeshPeerFetch, isMeshPeerTrustError, trustedMeshPeerForBrokerUrl, type MeshPeerFetch } from "@openscout/runtime/mesh-peer-client";
+import { createMeshPeerFetch, isMeshPeerTrustError, meshPeerTrustFromRecords, trustedMeshPeersForBrokerUrl, type MeshPeerFetch } from "@openscout/runtime/mesh-peer-client";
 import type { NodeDefinition, TrustedPeerRecord } from "@openscout/protocol";
 import { MeshPeerHttpError, isTimeoutError, readMeshPeerJson, withinDeadline, type ScoutMeshRefusal } from "./recent.ts";
 
@@ -106,7 +106,11 @@ function controlGrantFix(): ScoutMeshFix {
   };
 }
 
-/** Says which trusted keys collide. Either may be live: two machines can share one stale address. */
+/**
+ * Says which machines collide on one address. Either may be live: two machines
+ * can share one stale address. Several keys of one machine are not a conflict
+ * here; the runtime sends with the key that machine presents and drops the rest.
+ */
 function conflictFix(url: string, nodes: NodeDefinition[], peers: readonly TrustedPeerRecord[]): ScoutMeshFix {
   const claims = new Set(nodes.filter((node) => httpMeshUrlsForNode(node).some((claimed) => bare(claimed) === bare(url))).map((node) => node.id));
   const claimants = new Set(peers.flatMap((peer) => peer.nodeId && claims.has(peer.nodeId) ? [peer.nodeId] : []));
@@ -114,9 +118,7 @@ function conflictFix(url: string, nodes: NodeDefinition[], peers: readonly Trust
     .filter((peer) => peer.nodeId && claims.has(peer.nodeId))
     .map((peer) => `${plainText(peer.label || peer.nodeId || "")} ${plainText(peer.keyId.slice(0, 8))}`))];
   return {
-    cause: claimants.size > 1
-      ? `${claimants.size} machines this one trusts claim ${plainText(url)}: ${named.join(", ")}; one address is stale, so compare keys before revoking any`
-      : `this machine trusts ${named.length} keys for ${plainText(url)}: ${named.join(", ")}; compare with its own card, and revoke a key only if that machine replaced it`,
+    cause: `${claimants.size} machines this one trusts claim ${plainText(url)}: ${named.join(", ")}; one address is stale, so compare keys before revoking any`,
     next: "scout mesh peers",
     then: "scout mesh card",
     fixOn: "this machine",
@@ -131,7 +133,7 @@ function plainText(text: string): string {
   return text.replace(/[^\x20-\x7e]|`/g, "?").slice(0, 80);
 }
 
-/** Two keys that claim one machine stop every send before it leaves this host. */
+/** Two machines that claim one address stop every send to it before it leaves this host. */
 export function diagnoseLocalTrust(
   node: NodeDefinition,
   nodes: Iterable<NodeDefinition>,
@@ -140,7 +142,7 @@ export function diagnoseLocalTrust(
   const known = Array.from(nodes);
   for (const url of httpMeshUrlsForNode(node)) {
     try {
-      trustedMeshPeerForBrokerUrl(url, known, peers);
+      trustedMeshPeersForBrokerUrl(url, known, peers);
     } catch {
       return conflictFix(url, known, peers);
     }
@@ -164,13 +166,14 @@ export async function checkAskAccess(
 ): Promise<ScoutMeshAskAccess> {
   const local = input.peers ? diagnoseLocalTrust(node, input.nodes, input.peers) : null;
   if (local) return { status: "blocked", ...local };
-  // The runtime pins each trusted key when it sends; check through the same pins.
+  // The runtime pins each trusted key when it sends; check through the same
+  // pins. Of several keys for one machine, the one it presents is checked; the
+  // runtime drops the others on its next send, so this check only reads.
   const nodes = Array.from(input.nodes);
-  const trusted = (url: string) => input.peers ? trustedMeshPeerForBrokerUrl(url, nodes, input.peers) : undefined;
+  const peers = input.peers ?? [];
   const peerFetch = input.peerFetch ?? createMeshPeerFetch({
     log: () => {},
-    expectedPeerKeyId: (url) => trusted(url)?.keyId,
-    expectedPeerTlsPin: (url) => trusted(url)?.tlsSpkiFingerprint,
+    ...meshPeerTrustFromRecords({ nodes: () => nodes, peers: () => peers }),
   });
   try {
     await withinDeadline(input.timeoutMs, (signal) => readMeshPeerJson(node, CONTROL_PROBE_PATH, {

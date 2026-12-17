@@ -46,11 +46,12 @@ describe("mesh access", () => {
     expect((await row({})).machine).toMatchObject({ reach: "answering", ask: { status: "ready" } });
   });
 
-  test("two trusted keys for one machine block asks though it answers reads", async () => {
+  test("two trusted keys for one machine do not block asks: the key it presents is used", async () => {
     const { machine, text, calls } = await row({ peers: [key("a"), key("b")] });
-    expect(machine).toMatchObject({ reach: "answering", ask: { status: "blocked", fixOn: "this machine" } });
-    expect(text).toContain("can't ask (this machine trusts 2 keys for");
-    expect(calls).not.toContain(CONTROL_PROBE_PATH);
+    expect(machine).toMatchObject({ reach: "answering", ask: { status: "ready" } });
+    expect(text).not.toContain("can't ask");
+    expect(calls).toContain(CONTROL_PROBE_PATH);
+    expect(diagnoseLocalTrust(peer, [peer], [key("a"), key("b")])).toBeNull();
   });
 
   test("one key granted twice with the same pin is not a conflict", async () => {

@@ -1644,6 +1644,14 @@ describe("createBrokerHttpRouter", () => {
           upsertTrustedPeer: (peer: TrustedPeerRecord) => {
             records.set(peer.keyId, peer);
           },
+          enrollTrustedPeer: (peer: TrustedPeerRecord) => {
+            const superseded = [...records.values()]
+              .filter((other) => peer.nodeId && other.nodeId === peer.nodeId && other.keyId !== peer.keyId)
+              .map((other) => other.keyId);
+            for (const keyId of superseded) records.delete(keyId);
+            records.set(peer.keyId, peer);
+            return superseded;
+          },
           revokeTrustedPeer: (keyId: string) => records.delete(keyId),
         },
       };
@@ -1825,6 +1833,18 @@ describe("createBrokerHttpRouter", () => {
         },
       });
       expect(records.get(sshKeyId)?.tlsSpkiFingerprint).toBe(tlsPin);
+    });
+
+    test("a direct grant of a machine's new key goes through enrollment, which supersedes its old key", async () => {
+      const { publicKey } = generateKeyPairSync("ed25519");
+      const publicKeyBase64 = publicKey.export({ type: "spki", format: "der" }).toString("base64");
+      const keyId = nodeKeyId(publicKeyBase64);
+      const { records, store } = memoryPeerStore([peerFixture({ keyId: "e".repeat(64), nodeId: "node-c" })]);
+      const granted = await requestRouter(trustHarness(store), "POST", "/v1/trust/grant", {
+        body: { keyId, publicKey: publicKeyBase64, fingerprint: nodeFingerprint(publicKeyBase64), label: "peer-c", tier: "control", nodeId: "node-c" },
+      });
+      expect(granted.response.status).toBe(200);
+      expect([...records.keys()]).toEqual([keyId]);
     });
 
     test("lists in-flight enrollment sessions for the responder-side operator", async () => {

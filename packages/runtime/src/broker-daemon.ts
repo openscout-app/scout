@@ -490,7 +490,7 @@ import {
   trustedPeerPqSigningKey,
 } from "./mesh-peer-auth.js";
 import { postQuantumStatus } from "./post-quantum-policy.js";
-import { createMeshPeerFetch, trustedMeshPeerForBrokerUrl } from "./mesh-peer-client.js";
+import { createMeshPeerFetch, meshPeerTrustFromRecords, trustedMeshPeersForBrokerUrl } from "./mesh-peer-client.js";
 import {
   TrustEndpointRateLimiter,
   TrustEnrollmentService,
@@ -1000,23 +1000,20 @@ function effectiveGateMode() {
  * This daemon's own signed peer client for broker→broker sends (mesh trust
  * cone §5). Peers enrolled in trusted_peers — joined to snapshot nodes by
  * broker URL or advertised HTTP alias — are pinned to their enrolled key ID.
- * Missing, unreachable, or mismatched cards never permit unsigned sends.
- * Peers with no enrolled key ID keep the legacy rollout fallback. The shared
- * `meshPeerFetch` singleton stays unwired (the store is keyed by key ID, not
- * base URL, so the join only exists here in the daemon).
+ * When one machine has several keys on file, the key it presents is used and
+ * the others are revoked. Missing, unreachable, or mismatched cards never
+ * permit unsigned sends. Peers with no enrolled key ID keep the legacy rollout
+ * fallback. The shared `meshPeerFetch` singleton stays unwired (the store is
+ * keyed by key ID, not base URL, so the join only exists here in the daemon).
  */
-function trustedPeerForBrokerBaseUrl(baseUrl: string) {
-  return trustedPeerStore ? trustedMeshPeerForBrokerUrl(
-    baseUrl,
-    Object.values(runtime.snapshot().nodes),
-    trustedPeerStore.listTrustedPeers(),
-  ) : undefined;
-}
-
 const daemonMeshPeerFetch = createMeshPeerFetch({
   loadIdentity: () => nodeIdentity,
-  expectedPeerKeyId: (baseUrl) => trustedPeerForBrokerBaseUrl(baseUrl)?.keyId,
-  expectedPeerTlsPin: (baseUrl) => trustedPeerForBrokerBaseUrl(baseUrl)?.tlsSpkiFingerprint,
+  ...meshPeerTrustFromRecords({
+    nodes: () => Object.values(runtime.snapshot().nodes),
+    peers: () => trustedPeerStore?.listTrustedPeers() ?? [],
+    revoke: (keyId) => trustedPeerStore?.revokeTrustedPeer(keyId, Date.now()) ?? false,
+    log: (message) => console.log(`[openscout-runtime] ${message}`),
+  }),
   onVerifiedPeerCard: (card) => learnPeerPqKeyFromCard(card),
   localNodeCard: () => currentSignedNodeCard(),
 });
@@ -4700,8 +4697,10 @@ async function forwardAttachmentHostRead(input: import("./host-web-request.js").
     : webControl.requestForHost(input);
   if (!authority.brokerUrl) return { status: 503, body: { error: "Destination broker is unavailable" } };
   if (input.path === "/v1/attachments/read") {
-    const peer = trustedPeerForBrokerBaseUrl(authority.brokerUrl);
-    if (!peer || peer.nodeId !== input.nodeId) return { status: 503, body: { error: "attachments_unavailable" } };
+    const peers = trustedPeerStore
+      ? trustedMeshPeersForBrokerUrl(authority.brokerUrl, Object.values(runtime.snapshot().nodes), trustedPeerStore.listTrustedPeers())
+      : [];
+    if (!peers.some((peer) => peer.nodeId === input.nodeId)) return { status: 503, body: { error: "attachments_unavailable" } };
   }
   try {
     const forwarded = await daemonMeshPeerFetch(authority.brokerUrl, "/v1/mesh/web-request", {
@@ -5528,7 +5527,10 @@ const routeRequest = createBrokerHttpRouter({
         return false;
       }
       if (meshAccessStore?.knownDevice(grant.keyId) || meshAccessStore?.knownPrincipal(grant.keyId)) return false;
-      trustedPeerStore.upsertTrustedPeer(grant);
+      const superseded = trustedPeerStore.enrollTrustedPeer(grant);
+      if (superseded.length > 0) {
+        console.log(`[openscout-runtime] mesh: ${grant.label} enrolled with key ${grant.keyId.slice(0, 12)}; superseded its old key ${superseded.map((keyId) => keyId.slice(0, 12)).join(", ")}`);
+      }
       return true;
     },
     peers: trustedPeerStore,

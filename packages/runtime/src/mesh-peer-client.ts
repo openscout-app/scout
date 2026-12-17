@@ -106,22 +106,84 @@ export function isMeshPeerTrustError(error: unknown): boolean {
     || error instanceof PeerTlsPinError;
 }
 
-/** Every advertised HTTP alias must prove the same enrolled identity and pin. */
+/** A trusted key for a base URL, and its TLS pin when it was enrolled over TLS. */
+export type MeshPeerTrust = Pick<TrustedPeerRecord, "keyId" | "tlsSpkiFingerprint">
+  & Partial<Pick<TrustedPeerRecord, "nodeId" | "label">>;
+
+function conflictingIdentitiesError(normalized: string): PeerCardVerificationError {
+  return new PeerCardVerificationError(`peer URL ${normalized} belongs to conflicting trusted identities; refusing to send`, normalized);
+}
+
+function distinctTrust<T extends MeshPeerTrust>(peers: Iterable<T>): T[] {
+  const seen = new Set<string>();
+  return Array.from(peers).filter((peer) => {
+    const key = `${peer.keyId}\n${peer.tlsSpkiFingerprint ?? ""}`;
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+}
+
+/**
+ * The trusted keys a send to this URL may prove: every record whose node
+ * claims the URL as its broker URL or an HTTP alias. Several keys of one
+ * machine are its current key beside old ones, and the peer's own card picks
+ * among them when it is dialed (`createMeshPeerFetch`). Keys of different
+ * machines that claim one URL are refused: the card says which machine
+ * answers, but not which one the caller meant to reach.
+ */
+export function trustedMeshPeersForBrokerUrl(
+  baseUrl: string,
+  nodes: Iterable<NodeDefinition>,
+  peers: Iterable<TrustedPeerRecord>,
+): TrustedPeerRecord[] {
+  const normalized = normalizeBaseUrl(baseUrl);
+  const nodeIds = new Set(Array.from(nodes)
+    .filter((node) => httpMeshUrlsForNode(node).some((url) => normalizeBaseUrl(url) === normalized))
+    .map((node) => node.id));
+  const matches = distinctTrust(Array.from(peers).filter((peer) => peer.nodeId && nodeIds.has(peer.nodeId)));
+  if (new Set(matches.map((peer) => peer.nodeId)).size > 1) {
+    throw conflictingIdentitiesError(normalized);
+  }
+  return matches;
+}
+
+/** The one trusted key for this URL. Refuses when several keys claim it. */
 export function trustedMeshPeerForBrokerUrl(
   baseUrl: string,
   nodes: Iterable<NodeDefinition>,
   peers: Iterable<TrustedPeerRecord>,
 ): TrustedPeerRecord | undefined {
-  const normalized = normalizeBaseUrl(baseUrl);
-  const nodeIds = new Set(Array.from(nodes)
-    .filter((node) => httpMeshUrlsForNode(node).some((url) => normalizeBaseUrl(url) === normalized))
-    .map((node) => node.id));
-  const matches = Array.from(peers).filter((peer) => peer.nodeId && nodeIds.has(peer.nodeId));
-  const first = matches[0];
-  if (matches.some((peer) => peer.keyId !== first?.keyId || peer.tlsSpkiFingerprint !== first?.tlsSpkiFingerprint)) {
-    throw new PeerCardVerificationError(`peer URL ${normalized} belongs to conflicting trusted identities; refusing to send`, normalized);
+  const matches = trustedMeshPeersForBrokerUrl(baseUrl, nodes, peers);
+  if (matches.length > 1) {
+    throw conflictingIdentitiesError(normalizeBaseUrl(baseUrl));
   }
-  return first;
+  return matches[0];
+}
+
+/**
+ * `createMeshPeerFetch` trust from the trusted-peer records. When a machine
+ * proves one of several keys on file for it, the others are stale: `revoke`
+ * drops them and one line is logged. A caller that only reads omits `revoke`;
+ * the runtime drops the stale key on its own next send.
+ */
+export function meshPeerTrustFromRecords(source: {
+  nodes: () => Iterable<NodeDefinition>;
+  peers: () => Iterable<TrustedPeerRecord>;
+  revoke?: (keyId: string) => boolean;
+  log?: (message: string) => void;
+}): Pick<MeshPeerClientDeps, "trustedPeers" | "onStaleTrustedPeers"> {
+  return {
+    trustedPeers: (baseUrl) => trustedMeshPeersForBrokerUrl(baseUrl, source.nodes(), source.peers()),
+    onStaleTrustedPeers: source.revoke
+      ? (baseUrl, presented, stale) => {
+        const revoked = stale.filter((peer) => source.revoke!(peer.keyId));
+        if (revoked.length === 0) return;
+        const short = (keyId: string) => keyId.slice(0, 12);
+        source.log?.(`mesh: ${presented.label || presented.nodeId || baseUrl} presents key ${short(presented.keyId)} at ${baseUrl}; revoked its old key ${revoked.map((peer) => short(peer.keyId)).join(", ")}`);
+      }
+      : undefined,
+  };
 }
 
 export type MeshPeerFetch = (
@@ -151,6 +213,19 @@ export type MeshPeerClientDeps = {
    * is the only writer of pins.
    */
   expectedPeerTlsPin?: (baseUrl: string) => string | undefined;
+  /**
+   * Every trusted key for this base URL. When given, it takes the place of
+   * `expectedPeerKeyId` and `expectedPeerTlsPin`. With more than one (a
+   * machine's current key beside an old one), the key the peer presents picks
+   * the record: its card's keyId, and its TLS key when that record is pinned.
+   * A peer that proves none of them is refused.
+   */
+  trustedPeers?: (baseUrl: string) => readonly MeshPeerTrust[];
+  /**
+   * Called after the peer proved `presented` out of several trusted keys for
+   * its URL. `stale` are the others; the owner of the records drops them.
+   */
+  onStaleTrustedPeers?: (baseUrl: string, presented: MeshPeerTrust, stale: readonly MeshPeerTrust[]) => void;
   /** injectable pinned connector, stubbed in tests exactly as `fetchImpl` is */
   pinnedClient?: PinnedHttpsClient;
   /**
@@ -272,6 +347,89 @@ export function createMeshPeerFetch(deps: MeshPeerClientDeps = {}): MeshPeerFetc
     return error;
   }
 
+  /** What the resolver trusts for a base URL now: one key (or none), or several to choose from. */
+  function trustFor(baseUrl: string): { keyId?: string; pin?: string } | { choices: readonly MeshPeerTrust[] } {
+    if (!deps.trustedPeers) {
+      return { keyId: deps.expectedPeerKeyId?.(baseUrl), pin: deps.expectedPeerTlsPin?.(baseUrl) };
+    }
+    const choices = distinctTrust(deps.trustedPeers(baseUrl));
+    if (choices.length > 1) return { choices };
+    return { keyId: choices[0]?.keyId, pin: choices[0]?.tlsSpkiFingerprint };
+  }
+
+  /** Whether the resolver still trusts this key and pin for the base URL. */
+  function stillTrusted(baseUrl: string, keyId: string | undefined, pin: string | undefined): boolean {
+    const trust = trustFor(baseUrl);
+    if ("choices" in trust) {
+      return trust.choices.some((choice) => choice.keyId === keyId && choice.tlsSpkiFingerprint === pin);
+    }
+    return trust.keyId === keyId && trust.pin === pin;
+  }
+
+  /** Reads and verifies the card a peer presents, before we know which trusted key it holds. */
+  async function readPresentedCard(baseUrl: string, isHttps: boolean, choices: number, signal?: AbortSignal): Promise<SignedNodeCard> {
+    let response: Response;
+    try {
+      response = await fetchCard({ baseUrl, isHttps }, undefined, signal);
+    } catch (error) {
+      signal?.throwIfAborted();
+      if (isMeshPeerTrustError(error) || error instanceof PeerTimeoutError || (error instanceof Error && error.name === "TimeoutError")) {
+        throw error;
+      }
+      throw new PeerCardUnavailableError(baseUrl, error);
+    }
+    const refuse = (why: string) => new PeerCardVerificationError(
+      `peer ${baseUrl} is expected to prove one of ${choices} trusted keys but ${why}; refusing the legacy unsigned path`,
+      baseUrl,
+    );
+    if (!response.ok) throw refuse(`its node card endpoint answered ${response.status}`);
+    let body: unknown;
+    try {
+      body = await response.json();
+    } catch {
+      throw refuse("its node card was not JSON");
+    }
+    const card = unwrapCardEnvelope(body);
+    if (!isCardShaped(card)) throw refuse("it returned a legacy (non-card) node payload");
+    if (!verifySignedNodeCard(card, now(), { requirePostQuantum: false })) {
+      throw new PeerCardVerificationError(
+        `peer ${baseUrl} presented a node card that failed verification; refusing to send`,
+        baseUrl,
+      );
+    }
+    return card;
+  }
+
+  /**
+   * Several trusted keys claim this base URL: one machine's current key beside
+   * old ones. The key the peer presents picks the record: its card's keyId,
+   * and its TLS key when the record is pinned. `resolvePeer` then probes again
+   * over that pin, so the TLS key on the wire is checked before anything is
+   * sent.
+   */
+  async function presentedChoice(
+    baseUrl: string,
+    isHttps: boolean,
+    choices: readonly MeshPeerTrust[],
+    signal?: AbortSignal,
+  ): Promise<MeshPeerTrust> {
+    const cached = cardCache.get(baseUrl);
+    const presented = cached?.kind === "card" && cached.expiresAt > now()
+      ? { keyId: cached.keyId, tls: cached.tlsSpkiFingerprint }
+      : await readPresentedCard(baseUrl, isHttps, choices.length, signal)
+        .then((card) => ({ keyId: card.keyId, tls: card.tls?.spkiFingerprint }));
+    const match = choices.find((choice) => choice.keyId === presented.keyId
+      && (!choice.tlsSpkiFingerprint || choice.tlsSpkiFingerprint === presented.tls));
+    if (!match) {
+      cardCache.delete(baseUrl);
+      throw new PeerCardVerificationError(
+        `peer ${baseUrl} presents key ${presented.keyId}, which matches none of the ${choices.length} keys trusted for it; refusing to send`,
+        baseUrl,
+      );
+    }
+    return match;
+  }
+
   /**
    * The legacy unsigned/plaintext path is only for never-seen, pre-trust-cone
    * peers (§11.4 rule 3). An expected peer that presents no card is refused.
@@ -375,8 +533,7 @@ export function createMeshPeerFetch(deps: MeshPeerClientDeps = {}): MeshPeerFetc
       if (timedOut && cached?.kind === "card" && expectedKeyId && durablePin
         && cached.keyId === expectedKeyId && cached.tlsSpkiFingerprint === durablePin
         && age >= 0 && age <= PEER_CARD_STALE_MAX_AGE_MS && cached.signedExpiresAt > now()
-        && deps.expectedPeerKeyId?.(baseUrl) === expectedKeyId
-        && deps.expectedPeerTlsPin?.(baseUrl) === durablePin) {
+        && stillTrusted(baseUrl, expectedKeyId, durablePin)) {
         return { keyId: cached.keyId, pin: durablePin };
       }
       // A pinned probe that fails the pin is a refusal, never a legacy peer.
@@ -491,12 +648,23 @@ export function createMeshPeerFetch(deps: MeshPeerClientDeps = {}): MeshPeerFetc
     const method = (init.method ?? "GET").toUpperCase();
     const parsed = new URL(url);
     const signingPath = parsed.pathname + parsed.search;
-    const expectation: PeerExpectation = {
-      baseUrl: normalized,
-      expectedKeyId: deps.expectedPeerKeyId?.(normalized),
-      durablePin: deps.expectedPeerTlsPin?.(normalized),
-      isHttps: parsed.protocol === "https:",
-    };
+    const isHttps = parsed.protocol === "https:";
+    const trust = trustFor(normalized);
+    let presented: { choice: MeshPeerTrust; stale: MeshPeerTrust[] } | undefined;
+    let expectation: PeerExpectation;
+    if ("choices" in trust) {
+      if (!isHttps && trust.choices.every((choice) => choice.tlsSpkiFingerprint)) {
+        throw new PeerTlsDowngradeError(
+          `peer ${normalized} holds a durable TLS pin; refusing to send over ${parsed.protocol}//`,
+          normalized,
+        );
+      }
+      const choice = await presentedChoice(normalized, isHttps, trust.choices, init.signal ?? undefined);
+      presented = { choice, stale: trust.choices.filter((other) => other !== choice) };
+      expectation = { baseUrl: normalized, expectedKeyId: choice.keyId, durablePin: choice.tlsSpkiFingerprint, isHttps };
+    } else {
+      expectation = { baseUrl: normalized, expectedKeyId: trust.keyId, durablePin: trust.pin, isHttps };
+    }
 
     // §11.4 rule 1: a pinned peer is never reachable over plaintext again.
     if (expectation.durablePin && !expectation.isHttps) {
@@ -508,8 +676,7 @@ export function createMeshPeerFetch(deps: MeshPeerClientDeps = {}): MeshPeerFetc
 
     const send = async (resolution: PeerResolution, extraHeaders?: Record<string, string>): Promise<Response> => {
       init.signal?.throwIfAborted();
-      if (expectation.expectedKeyId !== deps.expectedPeerKeyId?.(normalized)
-        || expectation.durablePin !== deps.expectedPeerTlsPin?.(normalized)) {
+      if (!stillTrusted(normalized, expectation.expectedKeyId, expectation.durablePin)) {
         cardCache.delete(normalized); pinned.invalidate(new URL(normalized).origin);
         throw new PeerCardVerificationError("peer trust changed during request; refusing to send", normalized);
       }
@@ -581,6 +748,16 @@ export function createMeshPeerFetch(deps: MeshPeerClientDeps = {}): MeshPeerFetc
     };
 
     const resolution = await resolvePeer(expectation, init.signal ?? undefined);
+    if (presented && presented.stale.length > 0) {
+      // The peer proved this key over its card and, when pinned, its TLS key.
+      // The other keys on file for its URL are stale; a failure to drop them
+      // must not stop this send.
+      try {
+        deps.onStaleTrustedPeers?.(normalized, presented.choice, presented.stale);
+      } catch (error) {
+        log(`could not drop stale trusted keys for ${normalized}: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
     try {
       return await sendWithPqCardRetry(resolution);
     } catch (error) {

@@ -13,6 +13,7 @@ type SharedStoreSurface = Pick<
   | "knownTrustedPeerKey"
   | "listTrustedPeers"
   | "upsertTrustedPeer"
+  | "enrollTrustedPeer"
   | "learnTrustedPeerPqSigningKey"
   | "revokeTrustedPeer"
   | "claimPeerNonce"
@@ -81,6 +82,10 @@ export class LazyControlPlaneStore<TStore extends SharedStoreSurface = SQLiteCon
 
   upsertTrustedPeer(...args: Parameters<SQLiteControlPlaneStore["upsertTrustedPeer"]>): ReturnType<SQLiteControlPlaneStore["upsertTrustedPeer"]> {
     return this.get().upsertTrustedPeer(...args);
+  }
+
+  enrollTrustedPeer(...args: Parameters<SQLiteControlPlaneStore["enrollTrustedPeer"]>): ReturnType<SQLiteControlPlaneStore["enrollTrustedPeer"]> {
+    return this.get().enrollTrustedPeer(...args);
   }
 
   revokeTrustedPeer(...args: Parameters<SQLiteControlPlaneStore["revokeTrustedPeer"]>): ReturnType<SQLiteControlPlaneStore["revokeTrustedPeer"]> {

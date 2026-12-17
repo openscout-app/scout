@@ -2883,6 +2883,27 @@ export class SQLiteControlPlaneStore {
   }
 
   /**
+   * Trust a key at enrollment. A machine holds one identity key, so another
+   * active key on file for the same node is its old one, and that record is
+   * superseded (revoked). Returns the key IDs it superseded.
+   */
+  enrollTrustedPeer(peer: TrustedPeerRecord, at: number = currentTimestampMs()): string[] {
+    const enroll = (this.db as SQLiteTransactionalDatabase).transaction((): string[] => {
+      this.upsertTrustedPeer(peer);
+      if (!peer.nodeId) return [];
+      const stale = this.db.query(
+        `SELECT key_id FROM trusted_peers
+        WHERE node_id = ?1 AND key_id <> ?2 AND revoked_at IS NULL`,
+      ).all(peer.nodeId, peer.keyId) as Array<{ key_id: string }>;
+      for (const row of stale) {
+        this.revokeTrustedPeer(row.key_id, at);
+      }
+      return stale.map((row) => row.key_id);
+    });
+    return enroll();
+  }
+
+  /**
    * The peer's durable §11.2 TLS pin, when one has been stored. Reads the row
    * directly (no revocation/expiry filter — trust state is a separate check).
    */

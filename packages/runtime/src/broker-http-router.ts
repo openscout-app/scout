@@ -604,6 +604,8 @@ export type BrokerHttpRouterDeps = {
       listTrustedPeers: () => TrustedPeerRecord[];
       trustedPeer: (keyId: string) => TrustedPeerRecord | undefined;
       upsertTrustedPeer: (peer: TrustedPeerRecord) => void;
+      /** Trust a newly enrolled key; another key on file for its node is superseded. */
+      enrollTrustedPeer: (peer: TrustedPeerRecord) => string[];
       revokeTrustedPeer: (keyId: string, at: number) => boolean;
     } | null;
   };
@@ -3116,7 +3118,7 @@ export function createBrokerHttpRouter(
           ...(tlsPin ? { tlsSpkiFingerprint: tlsPin } : {}),
           ...(pqKey ? { metadata: { [TRUSTED_PEER_PQ_KEY_METADATA]: pqKey } } : {}),
         };
-        meshTrust.peers.upsertTrustedPeer(peer);
+        meshTrust.peers.enrollTrustedPeer(peer);
         json(response, 200, { peer });
         return;
       }

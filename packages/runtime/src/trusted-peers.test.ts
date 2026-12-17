@@ -108,6 +108,22 @@ describe("trusted peers store", () => {
     expect(regranted?.revokedAt).toBeUndefined();
   });
 
+  test("enrolling a machine's new key supersedes its old key and nothing else", () => {
+    const store = createStore();
+    store.upsertTrustedPeer(peer({ keyId: KEY_A, label: "Alpha" }));
+    store.upsertTrustedPeer(peer({ keyId: KEY_C, fingerprint: "osc1:cccc-dddd", nodeId: "node-remote-2", label: "Gamma" }));
+
+    const at = Date.now();
+    expect(store.enrollTrustedPeer(peer({ keyId: KEY_B, fingerprint: "osc1:eeee-ffff", label: "Alpha" }), at)).toEqual([KEY_A]);
+    expect(store.trustedPeer(KEY_A)).toBeUndefined();
+    expect(store.listTrustedPeers().map((record) => record.keyId)).toEqual([KEY_B, KEY_C]);
+
+    // Enrolling the same key again, or a key with no node, supersedes nothing.
+    expect(store.enrollTrustedPeer(peer({ keyId: KEY_B, fingerprint: "osc1:eeee-ffff", label: "Alpha" }), at)).toEqual([]);
+    expect(store.enrollTrustedPeer(peer({ keyId: KEY_MISSING, fingerprint: "osc1:1111-2222", nodeId: undefined, label: "Beta" }), at)).toEqual([]);
+    expect(store.listTrustedPeers().map((record) => record.keyId)).toEqual([KEY_B, KEY_MISSING, KEY_C]);
+  });
+
   test("expired peers are excluded from lookups like revoked ones", () => {
     const store = createStore();
     const now = Date.now();

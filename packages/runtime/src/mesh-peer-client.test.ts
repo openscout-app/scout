@@ -23,7 +23,9 @@ import {
 import {
   PeerCardVerificationError,
   PeerCardUnavailableError,
+  meshPeerTrustFromRecords,
   trustedMeshPeerForBrokerUrl,
+  trustedMeshPeersForBrokerUrl,
   PeerTlsDowngradeError,
   PeerTlsPinError,
   createMeshPeerFetch,
@@ -1038,11 +1040,94 @@ describe("authenticated mesh route fallback", () => {
     expect(calls).toEqual([`${first}/v1/node`, `${first}/v1/mesh/messages`, `${first}/v1/node`]);
   });
 
-  test("an HTTP alias claimed by conflicting trusted identities fails closed", () => {
+  test("an HTTP alias claimed by two trusted machines fails closed", () => {
     const url = "https://100.119.71.19:43110";
     const nodes = ["one", "two"].map((id) => ({ id, meshId: "mesh", name: id, advertiseScope: "mesh" as const, registeredAt: 1, meshEntrypoints: [{ kind: "http" as const, url }] }));
     const peers = nodes.map((node, index) => ({ nodeId: node.id, keyId: String(index).repeat(64) }) as TrustedPeerRecord);
-    expect(() => trustedMeshPeerForBrokerUrl(url, nodes, peers)).toThrow(PeerCardVerificationError);
+    expect(() => trustedMeshPeersForBrokerUrl(url, nodes, peers)).toThrow(PeerCardVerificationError);
+    // Several keys of one machine are choices, not a conflict.
+    const sameMachine = peers.map((peer) => ({ ...peer, nodeId: "one" }));
+    expect(trustedMeshPeersForBrokerUrl(url, nodes, sameMachine).map((peer) => peer.keyId)).toEqual(peers.map((peer) => peer.keyId));
+  });
+});
+
+describe("stale trusted keys", () => {
+  async function staleKeyFixture(records: (current: TrustedPeerRecord) => TrustedPeerRecord[]) {
+    const local = freshIdentity();
+    const remote = freshIdentity();
+    const old = freshIdentity();
+    const tls = await freshTlsIdentity();
+    const card = peerCard(remote, undefined, { spkiFingerprint: tls.spkiFingerprint });
+    const server = startTlsPeerServer({ tlsIdentity: tls, card });
+    const node: NodeDefinition = { id: "peer-node", meshId: "mesh", name: "Peer", advertiseScope: "mesh", registeredAt: 1, brokerUrl: server.baseUrl };
+    const record = (identity: NodeIdentity, pin: string): TrustedPeerRecord => ({
+      keyId: nodeKeyId(identity.publicKey), publicKey: identity.publicKey, fingerprint: "osc1:test", nodeId: node.id,
+      label: "Peer", tier: "control", grantedVia: "sas", grantedAt: 1, tlsSpkiFingerprint: pin,
+    });
+    const current = record(remote, tls.spkiFingerprint);
+    let trusted = records(current).map((peer) => peer.publicKey === "old" ? record(old, "e".repeat(64)) : peer);
+    const revoked: string[] = [];
+    const logs: string[] = [];
+    const pinned = createPinnedHttpsClient();
+    const client = makeClient(local, {
+      pinnedClient: pinned,
+      ...meshPeerTrustFromRecords({
+        nodes: () => [node],
+        peers: () => trusted,
+        revoke: (keyId) => {
+          revoked.push(keyId);
+          const before = trusted.length;
+          trusted = trusted.filter((peer) => peer.keyId !== keyId);
+          return trusted.length < before;
+        },
+        log: (message) => logs.push(message),
+      }),
+    });
+    return { local, card, server, node, current, oldKeyId: nodeKeyId(old.publicKey), trusted: () => trusted, revoked, logs, client, pinned };
+  }
+  const oldRecord = { publicKey: "old" } as TrustedPeerRecord;
+
+  test("the peer presents one of two keys: the send uses it and the other is revoked", async () => {
+    const fixture = await staleKeyFixture((current) => [oldRecord, current]);
+    try {
+      const result = await forwardMeshMessage(fixture.node, {} as MeshMessageBundle, { peerFetch: fixture.client, timeoutMs: 2_000 });
+      expect(result).toEqual({ ok: true });
+      expect(fixture.server.requests).toHaveLength(1);
+      const request = fixture.server.requests[0]!;
+      const payload = peerRequestSigningPayload({ method: "POST", path: request.path, bodySha256Hex: sha256Hex(request.body), destinationKeyId: fixture.card.keyId, ts: Number(request.headers.get(PEER_AUTH_HEADERS.ts)), nonce: request.headers.get(PEER_AUTH_HEADERS.nonce)! });
+      expect(verifyNodeSignature(fixture.local.publicKey, payload, request.headers.get(PEER_AUTH_HEADERS.signature)!)).toBe(true);
+      expect(fixture.revoked).toEqual([fixture.oldKeyId]);
+      expect(fixture.trusted()).toEqual([fixture.current]);
+      expect(fixture.logs).toHaveLength(1);
+      expect(fixture.logs[0]).toContain(`revoked its old key ${fixture.oldKeyId.slice(0, 12)}`);
+
+      // The next send sees one key and needs no choice.
+      await forwardMeshMessage(fixture.node, {} as MeshMessageBundle, { peerFetch: fixture.client, timeoutMs: 2_000 });
+      expect(fixture.server.requests).toHaveLength(2);
+      expect(fixture.revoked).toHaveLength(1);
+      expect(fixture.logs).toHaveLength(1);
+    } finally { fixture.pinned.close(); }
+  });
+
+  test("the peer presents neither key: the send is refused and nothing is revoked", async () => {
+    const variants: Array<(current: TrustedPeerRecord) => TrustedPeerRecord[]> = [
+      // Neither keyId is the one the peer presents.
+      (current) => [oldRecord, { ...current, keyId: "f".repeat(64) }],
+      // The keyId matches, but its record pins a TLS key the peer does not present.
+      (current) => [oldRecord, { ...current, tlsSpkiFingerprint: "d".repeat(64) }],
+    ];
+    for (const records of variants) {
+      const fixture = await staleKeyFixture(records);
+      const before = fixture.trusted();
+      try {
+        await expect(postJson(fixture.client, fixture.server.baseUrl, "/v1/mesh/messages", {}))
+          .rejects.toThrow(/matches none of the 2 keys trusted for it/);
+        expect(fixture.server.requests).toHaveLength(0);
+        expect(fixture.revoked).toEqual([]);
+        expect(fixture.trusted()).toEqual(before);
+        expect(fixture.logs).toEqual([]);
+      } finally { fixture.pinned.close(); }
+    }
   });
 });
 

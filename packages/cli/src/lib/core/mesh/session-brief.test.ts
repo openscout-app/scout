@@ -436,6 +436,8 @@ describe("cross-machine all-hosts session radar", () => {
     const peerOld = makeNode("n-old", "box-old", "https://box-old:43110");
     const peerClock = makeNode("n-clock", "box-clock", "https://box-clock:43110");
     const peerConflict = makeNode("n-conflict", "box-conflict", "https://box-conflict:43110");
+    // A second machine whose record still claims the first one's address.
+    const peerConflictTwin = makeNode("n-conflict-twin", "box-conflict-twin", "https://box-conflict:43110");
     const peerPin = makeNode("n-pin", "box-pin", "https://box-pin:43110");
     const peerTimeout = makeNode("n-slow", "box-slow", "https://box-slow:43110");
     const peerTrunc = makeNode("n-trunc", "box-trunc", "https://box-trunc:43110");
@@ -443,7 +445,7 @@ describe("cross-machine all-hosts session radar", () => {
     const peerNotScanned = makeNode("n-not-scanned", "box-not-scanned", "https://box-not-scanned:43110");
 
     const allPeers = [
-      peerNotEnrolled, peerObserveOnly, peerOld, peerClock, peerConflict,
+      peerNotEnrolled, peerObserveOnly, peerOld, peerClock, peerConflict, peerConflictTwin,
       peerPin, peerTimeout, peerTrunc, peerOldPartial, peerNotScanned,
     ];
     const inventory = {
@@ -461,7 +463,7 @@ describe("cross-machine all-hosts session radar", () => {
         makeKey(peerOld.id, "3"),
         makeKey(peerClock.id, "4"),
         makeKey(peerConflict.id, "5"),
-        makeKey(peerConflict.id, "6"), // conflicting trusted keys!
+        makeKey(peerConflictTwin.id, "6"), // two trusted machines claim one address!
         makeKey(peerPin.id, "7"),
         makeKey(peerTimeout.id, "8"),
         makeKey(peerTrunc.id, "9"),
@@ -544,7 +546,7 @@ describe("cross-machine all-hosts session radar", () => {
     expect(dialed.some((u) => u.includes("box-conflict"))).toBe(false);
     expect(byHost.get("box-conflict")).toMatchObject({
       kind: "refused",
-      why: expect.stringContaining("this machine trusts 2 keys for"),
+      why: expect.stringContaining("2 machines this one trusts claim https://box-conflict:43110"),
       fix: "scout mesh peers",
       fixOn: "this machine",
     });

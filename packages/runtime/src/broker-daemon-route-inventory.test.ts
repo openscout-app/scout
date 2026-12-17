@@ -492,9 +492,10 @@ describe("broker HTTP route inventory", () => {
   });
 
   test("binds enrolled mesh requests to both the peer identity and durable TLS pin", () => {
+    // The trusted records carry each peer's key ID and TLS pin; the peer
+    // client checks both (mesh-peer-client.test.ts covers the choice).
     const daemon = routerSource("broker-daemon.ts");
-    expect(daemon).toContain("expectedPeerKeyId:");
-    expect(daemon).toContain("expectedPeerTlsPin:");
+    expect(daemon).toMatch(/createMeshPeerFetch\(\{[^]*?\.\.\.meshPeerTrustFromRecords\(\{[^]*?peers: \(\) => trustedPeerStore\?\.listTrustedPeers\(\)/);
   });
 
   test("every scoutBrokerPaths entry points at a live route", () => {

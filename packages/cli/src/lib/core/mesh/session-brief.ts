@@ -17,7 +17,7 @@ import {
 } from "@openscout/protocol";
 import { visibleMeshNodes } from "@openscout/runtime/mesh";
 import { redactDiagnosticText } from "@openscout/runtime/diagnostic-report";
-import { createMeshPeerFetch, isMeshPeerTrustError, trustedMeshPeerForBrokerUrl } from "@openscout/runtime/mesh-peer-client";
+import { createMeshPeerFetch, isMeshPeerTrustError, meshPeerTrustFromRecords } from "@openscout/runtime/mesh-peer-client";
 
 import { checkAskAccess, diagnoseLocalTrust, diagnoseRefusal } from "./access.ts";
 import { stripTerminalControls } from "../../ui/terminal/plain.ts";
@@ -750,11 +750,9 @@ export async function readObservedSessionRadarAllHosts(
       };
     }
 
-    const trusted = (url: string) => peers ? trustedMeshPeerForBrokerUrl(url, allNodes, peers) : undefined;
     const peerFetch = deps.peerFetch ?? createMeshPeerFetch({
       log: () => {},
-      expectedPeerKeyId: (url) => trusted(url)?.keyId,
-      expectedPeerTlsPin: (url) => trusted(url)?.tlsSpkiFingerprint,
+      ...meshPeerTrustFromRecords({ nodes: () => allNodes, peers: () => peers ?? [] }),
     });
 
     try {
