@@ -1574,8 +1574,20 @@ export async function resolveBrowserProfileProcess(
   return { profile: name, pid, bundleId: chromeBundleIdFor(chromeBin ?? "") };
 }
 
+/**
+ * Page script: a form field's value, or null for a password box. What the page scripts read goes
+ * to an agent, so a typed password must never be part of it. The autocomplete check keeps the box
+ * covered while the page's own "show password" button has switched it to plain text.
+ */
+const READABLE_VALUE_SCRIPT = `const readableValue = (el) => {
+    const isPassword = el.type === "password"
+      || /(^|\\s)(current|new)-password(\\s|$)/i.test(el.getAttribute("autocomplete") || "");
+    return typeof el.value === "string" && !isPassword ? el.value : null;
+  };`;
+
 /** Page script: the visible interactive elements and a text excerpt. Shared with scout-desktop. */
 export const SNAPSHOT_SCRIPT = `(() => {
+  ${READABLE_VALUE_SCRIPT}
   const visible = (el) => {
     const r = el.getBoundingClientRect();
     if (r.width <= 0 || r.height <= 0) return false;
@@ -1617,7 +1629,7 @@ export const SNAPSHOT_SCRIPT = `(() => {
       role: el.getAttribute("role") || null,
       label: el.getAttribute("aria-label") || el.getAttribute("title") || el.getAttribute("placeholder") || text || null,
       text,
-      value: typeof el.value === "string" ? el.value.slice(0, 120) : null,
+      value: readableValue(el)?.slice(0, 120) ?? null,
       href: el.getAttribute("href") || null,
       rect: { x: Math.round(r.x), y: Math.round(r.y), width: Math.round(r.width), height: Math.round(r.height) },
     });
@@ -1640,6 +1652,7 @@ export const SNAPSHOT_SCRIPT = `(() => {
 
 export function buildClickScript(selector?: string, label?: string): string {
   return `(() => {
+    ${READABLE_VALUE_SCRIPT}
     const query = ${JSON.stringify({ selector: selector ?? null, label: label ?? null })};
     const visible = (el) => {
       const r = el.getBoundingClientRect();
@@ -1675,7 +1688,7 @@ export function buildClickScript(selector?: string, label?: string): string {
       el.getAttribute("placeholder"),
       el.innerText,
       el.textContent,
-      el.value,
+      readableValue(el),
     ]
       .filter((v) => typeof v === "string")
       .map((v) => v.replace(/\\s+/g, " ").trim().toLowerCase())
@@ -1708,7 +1721,7 @@ export function buildClickScript(selector?: string, label?: string): string {
       const ranked = candidates
         .map((el) => {
           const labels = labelOf(el);
-          const display = (el.getAttribute("aria-label") || el.innerText || el.textContent || el.getAttribute("title") || el.value || "").replace(/\\s+/g, " ").trim().slice(0, 80);
+          const display = (el.getAttribute("aria-label") || el.innerText || el.textContent || el.getAttribute("title") || readableValue(el) || "").replace(/\\s+/g, " ").trim().slice(0, 80);
           let score = 0;
           for (const tok of tokens) {
             if (labels.some((v) => v.includes(tok))) score += 2;
