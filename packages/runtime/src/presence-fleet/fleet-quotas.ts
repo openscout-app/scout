@@ -22,10 +22,13 @@ export interface AggregateFleetProviderQuotasInput {
   url: URL;
   fetchPeerQuotas?: FleetPeerQuotaFetcher;
   timeoutMs?: number;
+  /** Skip network probing for remote peers whose `lastSeenAt` is older than this (default: 10 minutes), unless `?refresh=1` is set. */
+  stalePeerThresholdMs?: number;
   now?: number;
 }
 
-const DEFAULT_PEER_TIMEOUT_MS = 3_500;
+const DEFAULT_PEER_TIMEOUT_MS = 1_500;
+const DEFAULT_STALE_PEER_THRESHOLD_MS = 10 * 60_000;
 
 /**
  * Aggregates provider quotas and harness readiness across this host and every
@@ -37,6 +40,8 @@ export async function aggregateFleetProviderQuotas(
 ): Promise<FleetProviderQuotasResponse> {
   const now = input.now ?? Date.now();
   const timeoutMs = input.timeoutMs ?? DEFAULT_PEER_TIMEOUT_MS;
+  const stalePeerThresholdMs = input.stalePeerThresholdMs ?? DEFAULT_STALE_PEER_THRESHOLD_MS;
+  const forceProbe = input.url.searchParams.get("refresh") === "1" || input.url.searchParams.get("refresh") === "true";
   const localQuotas = readProviderQuotas(input.endpoints, input.localNodeId, input.url, now);
   const localHarnesses = summarizeLocalHarnessReadiness(input.endpoints, input.localNodeId);
 
@@ -64,6 +69,22 @@ export async function aggregateFleetProviderQuotas(
           reachability: "offline",
           staleAt: peer.lastSeenAt,
           error: peer.brokerUrl ? "peer_fetcher_unavailable" : "peer_missing_broker_url",
+          harnesses: [],
+        };
+      }
+      if (
+        !forceProbe &&
+        typeof peer.lastSeenAt === "number" &&
+        Number.isFinite(peer.lastSeenAt) &&
+        now - peer.lastSeenAt > stalePeerThresholdMs
+      ) {
+        return {
+          nodeId: peer.id,
+          name: peer.name,
+          local: false,
+          reachability: "offline",
+          staleAt: peer.lastSeenAt,
+          error: "peer_stale_offline",
           harnesses: [],
         };
       }
