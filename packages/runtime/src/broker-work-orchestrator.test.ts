@@ -92,7 +92,9 @@ async function callRouterRaw<T>(
   };
   // These calls stand for the operator's signed terminal: /v1/work/start
   // attributes its requester, and only a proven operator may default to it.
-  Object.assign(req, { transportContext: { transport: "loopback", operator: true } });
+  Object.assign(req, { transportContext: path.startsWith("/v1/mesh/")
+    ? { transport: "remote", peer: { keyId: "peer-key", tier: "control" } }
+    : { transport: "loopback", operator: true } });
 
   let status = 200;
   const chunks: Buffer[] = [];
@@ -3012,12 +3014,13 @@ describe("Swarm run commands: pause, resume, add, remove, hand off", () => {
     expect(sessSteerUnsupported.status).toBe(409);
     expect(sessSteerUnsupported.body).toMatchObject({ ok: false, code: "steer_unsupported", reason: "steer_unsupported" });
 
+    const peer = { actorId: "peer-key", rootActorId: "peer-key", peerKeyId: "peer-key", rootPeerKeyId: "peer-key", source: "unverified" };
     expect(calls).toEqual([
       { kind: "cancelFlight", id: "flt-9", reason: "Hard stop", force: true, allowRemoteForward: true },
-      { kind: "steerFlight", id: "flt-9", prompt: "Run unit tests", requesterId: "operator", allowRemoteForward: true },
-      { kind: "steerFlight", id: "flt-9", prompt: "Remote steer", allowRemoteForward: false },
+      { kind: "steerFlight", id: "flt-9", prompt: "Run unit tests", attribution: { actorId: "operator", rootActorId: "operator", source: "local-admin" }, allowRemoteForward: true },
+      { kind: "steerFlight", id: "flt-9", prompt: "Remote steer", attribution: peer, allowRemoteForward: false },
       { kind: "interruptSession", id: "sess.abc@peer-a", force: true, reason: "Stop runaway turn", host: "peer-a", allowRemoteForward: true },
-      { kind: "steerSession", id: "sess-claude", prompt: "Switch tack", allowRemoteForward: false },
+      { kind: "steerSession", id: "sess-claude", prompt: "Switch tack", attribution: peer, allowRemoteForward: false },
     ]);
   });
 });
