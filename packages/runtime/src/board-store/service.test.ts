@@ -171,3 +171,51 @@ describe("BoardStoreProviderService", () => {
     expect((caught as BoardStoreProviderError).code).toBe("board_provider_not_configured");
   });
 });
+
+test("a missing explicit connection cannot select a different board", async () => {
+  const other = new LocalBoardStoreTransport({ database: createDb(), principal: "cloud:other" });
+  const service = new BoardStoreProviderService({
+    nodeId: "node-test",
+    operatorPrincipal: "person:operator",
+    database: createDb(),
+    stateDirectory: createTempDir(),
+    remoteBoards: {
+      status: async () => [
+        fakeConnection({ id: "different", transport: "protocol", url: "https://board.example.test/api/board" }),
+      ],
+      transportFor: (id) => id === "different" ? other : undefined,
+    },
+  });
+  await expect(service.setProvider({ provider: "cloud", connectionId: "missing" }))
+    .rejects.toMatchObject({ status: 400, code: "board_provider_not_configured" });
+});
+
+test("a configured board that disappears blocks writes instead of moving them to another board", async () => {
+  const boards = new Map(["chosen", "different"].map((id) =>
+    [id, new LocalBoardStoreTransport({ database: createDb(), principal: `cloud:${id}` })] as const));
+  let connected = ["chosen", "different"];
+  const service = new BoardStoreProviderService({
+    nodeId: "node-test",
+    operatorPrincipal: "person:operator",
+    database: createDb(),
+    stateDirectory: createTempDir(),
+    remoteBoards: {
+      status: async () => connected.map((id) =>
+        fakeConnection({ id, transport: "protocol", url: `https://${id}.example.test/api/board` })),
+      transportFor: (id) => connected.includes(id) ? boards.get(id) : undefined,
+    },
+  });
+  await service.setProvider({ provider: "cloud", connectionId: "chosen" });
+
+  connected = ["different"];
+  await expect(service.postMessage({ text: "For the chosen board only" }))
+    .rejects.toMatchObject({ status: 503, code: "board_provider_not_configured" });
+  const status = await service.status();
+  expect(status).toMatchObject({ active: "cloud", connectionId: null, reachable: false });
+  expect(status.detail).toContain('"chosen"');
+  await boards.get("different")!.ensureChannel("general");
+  expect((await boards.get("different")!.channelMessages({ channel: "general" })).messages).toEqual([]);
+
+  connected = ["chosen", "different"];
+  expect((await service.postMessage({ text: "Back" })).message.by?.principal).toBe("cloud:chosen");
+});
