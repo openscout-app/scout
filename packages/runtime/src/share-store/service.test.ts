@@ -231,7 +231,7 @@ describe("ShareCustodyService & Share-bound grant confinement", () => {
     custody.onAuthChange((ev) => authEvents.push(ev));
 
     const grantRef = accessRevocationTarget(f.grant.issuerId, f.grant.id);
-    custody.createShare({
+    const boundShare = custody.createShare({
       networkId: f.policy.networkId,
       resource: { kind: "show", id: "show-only-1" },
       subjectPrincipalId: f.grant.subjectId,
@@ -245,10 +245,31 @@ describe("ShareCustodyService & Share-bound grant confinement", () => {
     expect(store.isGrantShareBound(f.policy.networkId, grantRef)).toBe(true);
 
     // Underlying MeshAccessStore revocation triggers event-driven authGeneration bump immediately!
+    const view = (shareId = boundShare.id, now = f.now) => custody.evaluate({
+      shareId, principalId: f.grant.subjectId, capability: "view", target: { kind: "show", id: "show-only-1" }, now,
+    });
+    expect(view().allowed).toBe(true);
+    expect(view(boundShare.id, f.grant.expiresAt)).toMatchObject({ allowed: false, reason: "grant_not_valid" });
+    const unbacked = custody.createShare({
+      networkId: f.policy.networkId,
+      resource: { kind: "show", id: "show-only-1" },
+      subjectPrincipalId: f.grant.subjectId,
+      accessGrantRef: accessRevocationTarget(f.grant.issuerId, "never-imported"),
+      can: ["view"],
+    });
+    expect(view(unbacked.id)).toMatchObject({ allowed: false, reason: "grant_unknown" });
+
+    // Denying the person withdraws the Share too.
+    store.revoke(f.policy.networkId, "principal", f.grant.subjectId, f.now);
+    expect(view()).toMatchObject({ allowed: false, reason: "grant_revoked" });
+    store.unrevoke(f.policy.networkId, "principal", f.grant.subjectId, f.now);
+    expect(view().allowed).toBe(true);
+
     const genBeforeRevoke = custody.currentAuthGeneration();
     store.revoke(f.policy.networkId, "grant", grantRef, f.now);
     expect(custody.currentAuthGeneration()).toBeGreaterThan(genBeforeRevoke);
     expect(authEvents.some((e) => e.reason === "mesh_access_changed")).toBe(true);
+    expect(view()).toMatchObject({ allowed: false, reason: "grant_revoked" });
     custody.dispose();
   });
 });
