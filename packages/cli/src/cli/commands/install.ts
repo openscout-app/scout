@@ -966,7 +966,7 @@ function replaceAppTransactionally(
   stagedPath: string,
   deps: ResolvedInstallDependencies,
   expectedVersion: string,
-): string {
+): { version: string; cleanupWarning?: string } {
   const backupPath = backupPathFor(deps.appPath);
   const hadPriorApp = deps.existsSync(deps.appPath);
   let backedUp = false;
@@ -1024,14 +1024,20 @@ function replaceAppTransactionally(
   // Verification commits the transaction. Backup cleanup is deliberately
   // outside the rollback region: a cleanup error must never delete a verified
   // new app or try to restore a partially removed backup.
-  if (backedUp && deps.existsSync(backupPath)) {
-    checkDesktopHelpers(deps);
-    deps.rmSync(backupPath, { recursive: true, force: true });
-  }
   if (!installedVersion) {
     throw new ScoutCliError(`installed ${deps.app.label} has no verified version`);
   }
-  return installedVersion;
+  if (backedUp && deps.existsSync(backupPath)) {
+    try {
+      checkDesktopHelpers(deps);
+    } catch (busy) {
+      // The new app is verified. Record its ownership and leave cleanup for recovery.
+      const detail = busy instanceof Error ? busy.message : String(busy);
+      return { version: installedVersion, cleanupWarning: `Kept ${backupPath}. ${detail}` };
+    }
+    deps.rmSync(backupPath, { recursive: true, force: true });
+  }
+  return { version: installedVersion };
 }
 
 function executableIsInsideApp(executable: string, appPath: string): boolean {
@@ -1375,7 +1381,7 @@ async function installAppFromRelease(
     const stagedPath = join(workDir, app.bundleName);
     let mounted = false;
     let wasRunning = false;
-    let installedAfter = "";
+    let replacement: ReturnType<typeof replaceAppTransactionally>;
 
     try {
       if (options.dmg) {
@@ -1395,7 +1401,7 @@ async function installAppFromRelease(
       confirmInstalled();
       wasRunning = stopRunningApp(deps);
       confirmInstalled();
-      installedAfter = replaceAppTransactionally(stagedPath, deps, target);
+      replacement = replaceAppTransactionally(stagedPath, deps, target);
     } finally {
       if (mounted) unmountDmg(mountPoint, deps);
       deps.rmSync(workDir, { recursive: true, force: true });
@@ -1404,7 +1410,11 @@ async function installAppFromRelease(
     // The pre-rename bundle shares this one's bundle id, so it is retired only
     // now — after the replacement is staged, moved and verified. If it was the
     // copy the operator had running, the relaunch below is what they expect.
-    const retirement = retireLegacyAppBundles(deps, context);
+    const { version: installedAfter, cleanupWarning } = replacement;
+    if (cleanupWarning) context.stderr(cleanupWarning);
+    const retirement = cleanupWarning
+      ? { blocked: true, hadRunning: false }
+      : retireLegacyAppBundles(deps, context);
     if (retirement.hadRunning) wasRunning = true;
 
     if (wasRunning && options.restart && !retirement.blocked) {
@@ -1413,7 +1423,9 @@ async function installAppFromRelease(
 
     await recordAppOwnership(deps, options, installedAfter);
     const status: ScoutInstallStatus = hadInstalledApp ? "updated" : "installed";
-    const relaunchNote = retirement.blocked
+    const relaunchNote = cleanupWarning
+      ? " (backup cleanup deferred, automatic relaunch skipped)"
+      : retirement.blocked
       ? " (legacy app cleanup incomplete; automatic relaunch skipped)"
       : wasRunning
       ? options.restart

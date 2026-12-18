@@ -1588,11 +1588,28 @@ describe("Desktop helper handoff during CLI installation", () => {
         }
         return run(command, args);
       };
-      await expect(runAppInstallCommand(captureContext().context, ["--force"], deps))
-        .rejects.toThrow(inspectFails ? "could not inspect" : "Scout helper");
+      const { context, stdout, stderr } = captureContext();
+      const detail = inspectFails ? "could not inspect" : "Scout helper";
+      const install = runAppInstallCommand(context, ["--force"], deps);
+      if (failVerification) {
+        await expect(install).rejects.toThrow(detail);
+        expect(world.recorded).toHaveLength(0);
+      } else {
+        await install;
+        expect(parseJsonOutput(stdout).message).toContain("backup cleanup deferred");
+        expect(stderr.join("\n")).toContain(detail);
+        expect(world.recorded).toEqual([expect.objectContaining({ targetPath: world.desktopPath })]);
+      }
       expect(readFileSync(join(world.desktopPath, "Contents", "Info.plist"), "utf8")).toBe("new");
       expect(readFileSync(join(backup, "Contents", "Info.plist"), "utf8")).toBe("old");
       expect(world.calls.some(call => call.command === "kill" || call.command === "open")).toBe(false);
+      if (!failVerification) {
+        const retry = captureContext();
+        await runAppInstallCommand(retry.context, [], desktopHarness(world));
+        expect(parseJsonOutput(retry.stdout).status).toBe("up-to-date");
+        expect(existsSync(backup)).toBe(false);
+        expect(world.recorded).toHaveLength(1);
+      }
     });
   }
 
