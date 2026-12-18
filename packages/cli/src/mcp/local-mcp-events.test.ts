@@ -85,14 +85,19 @@ for (const mode of ["stdio", "shared"]) test(`Claude Code event negotiation reac
     expect((await rpc("events/list")).result.events).toContainEqual(expect.objectContaining({ name: "flight.completed", delivery: ["poll"] }));
     const filter = { name: "flight.completed", arguments: {}, cursor: null };
     // Claude starts by polling. Explicit Scout subscriptions use the same queue.
-    const first = shared ? await rpc("events/subscribe", { ...filter, delivery: { mode: "poll" } })
-      : await rpc("events/poll", { ...filter, maxEvents: 100 });
+    const first = await rpc("events/poll", { ...filter, maxEvents: 100 });
     expect(first.result.cursor).toBeString();
+    const explicit = shared ? await rpc("events/subscribe", { ...filter, delivery: { mode: "poll" } }) : null;
     broker.complete();
     const next = await rpc("events/poll", { ...filter, cursor: first.result.cursor, maxEvents: 100 });
     expect(next).toMatchObject({ result: { truncated: false, hasMore: false, nextPollMs: expect.any(Number),
       events: [{ name: filter.name, eventId: expect.any(String), data: { flight_id: "f" } }] } });
-    if (shared) expect(await rpc("events/unsubscribe", { subscriptionId: first.result.id })).toMatchObject({ result: { resultType: "complete" } });
+    if (explicit) {
+      expect(explicit.result.cursor).not.toBe(first.result.cursor);
+      const page = await rpc("events/poll", { ...filter, cursor: explicit.result.cursor, maxEvents: 100 });
+      expect(page.result.events).toEqual(next.result.events);
+      expect(await rpc("events/unsubscribe", { subscriptionId: explicit.result.id })).toMatchObject({ result: { resultType: "complete" } });
+    }
   } finally {
     if (shared) await shared.stop();
     else await stdio.close();
