@@ -2875,7 +2875,7 @@ const vercelBoardService = routeAliasDatabase ? new BrokerVercelBoardService({
   localAgents: () => selectActiveVercelBoardLocalAgents(runtime.peek(), nodeId),
   // The same resolution and admission a `scout ask --to <agent>` gets, so a role names an agent the runtime can reach.
   agentRoute: agentId => {
-    const snapshot = runtime.routingSnapshot();
+    const snapshot = runtime.peek();
     return vercelBoardAgentRoute(agentId, {
       agent: id => snapshot.agents[id],
       resolveLabel: label => deliveryRouter.resolveTarget({ target: { kind: "agent_label", label } }),

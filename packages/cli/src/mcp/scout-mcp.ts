@@ -74,6 +74,8 @@ import {
   type ScoutMcpAppWorkSnapshot,
 } from "./mcp-apps.ts";
 import { loadScoutMeshOverview, renderScoutMeshOverviewLines, type ScoutMeshMachine, type ScoutMeshOverview } from "../lib/core/mesh/overview.ts";
+import { loadScoutMachineInventory } from "../lib/core/mesh/recent.ts";
+import { resolveScoutMachines } from "../lib/core/mesh/machine-selector.ts";
 import { loadCliCrewWhoAmISummary, resolveCliCrewRoleForAsk } from "../lib/core/crew/service.ts";
 import type { CrewRoleAskResolution } from "@openscout/runtime/crew";
 import {
@@ -3257,6 +3259,36 @@ function exactCandidateMatches(
   ].some((value) => normalizeSearchValue(value) === normalizedQuery);
 }
 
+type TtlCacheEntry<T> = { expiresAt: number; promise: Promise<T> };
+const relaySetupCache = new Map<string, TtlCacheEntry<Awaited<ReturnType<typeof loadResolvedRelayAgents>>>>();
+const brokerDirectoryCache = new Map<string, TtlCacheEntry<Awaited<ReturnType<typeof requireScoutDirectory>>>>();
+const rosterTagsCache = new Map<string, TtlCacheEntry<Map<string, AgentRosterTag>>>();
+
+function cachedWithTtl<T>(
+  cache: Map<string, TtlCacheEntry<T>>,
+  key: string,
+  ttlMs: number,
+  loader: () => Promise<T>,
+  bypass = false,
+): Promise<T> {
+  if (bypass) return loader();
+  const now = Date.now();
+  const existing = cache.get(key);
+  if (existing && existing.expiresAt > now) return existing.promise;
+  const promise = loader().catch((error) => {
+    if (cache.get(key)?.promise === promise) cache.delete(key);
+    throw error;
+  });
+  cache.set(key, { expiresAt: now + ttlMs, promise });
+  return promise;
+}
+
+export function clearMcpDirectoryReadCaches(): void {
+  relaySetupCache.clear();
+  brokerDirectoryCache.clear();
+  rosterTagsCache.clear();
+}
+
 async function loadScoutAgentDirectoryWithRoster(
   currentDirectory: string,
   brokerUrl?: string,
@@ -3267,14 +3299,34 @@ async function loadScoutAgentDirectoryWithRoster(
   }
   const effectiveBrokerUrl = brokerUrl ?? resolveScoutBrokerUrl();
   const includeRoster = options.includeRoster !== false;
+  const home = process.env.HOME?.trim() || "";
+  const isTestEnv = process.env.NODE_ENV === "test" || Boolean(process.env.BUN_TEST);
   const [broker, setup, rosterTags] = await Promise.all([
-    requireScoutDirectory(effectiveBrokerUrl, options.signal),
-    loadResolvedRelayAgents({
-      currentDirectory,
-      ...(process.env.HOME?.trim() ? { userLevelHintsHome: process.env.HOME.trim() } : {}),
-    }),
+    cachedWithTtl(
+      brokerDirectoryCache,
+      effectiveBrokerUrl,
+      3_000,
+      () => requireScoutDirectory(effectiveBrokerUrl, options.signal),
+      isTestEnv || Boolean(options.signal),
+    ),
+    cachedWithTtl(
+      relaySetupCache,
+      `${currentDirectory}::${home}`,
+      15_000,
+      () => loadResolvedRelayAgents({
+        currentDirectory,
+        ...(home ? { userLevelHintsHome: home } : {}),
+      }),
+      isTestEnv,
+    ),
     includeRoster
-      ? loadRosterTagsForMcp(effectiveBrokerUrl, options.signal)
+      ? cachedWithTtl(
+          rosterTagsCache,
+          effectiveBrokerUrl,
+          5_000,
+          () => loadRosterTagsForMcp(effectiveBrokerUrl, options.signal),
+          isTestEnv || Boolean(options.signal),
+        )
       : Promise.resolve(new Map<string, AgentRosterTag>()),
   ]);
   if (options.signal?.aborted) {
@@ -3918,7 +3970,40 @@ function defaultScoutMcpDependencies(
     readLabelCancelTargets: (label, requesterId, baseUrl) => readScoutLabelCancelTargets(label, requesterId, baseUrl),
     readLabelFeed: (label, baseUrl, options) =>
       readScoutLabelFeed(label, options, baseUrl),
-    loadMeshOverview: (machine) => loadScoutMeshOverview(machine ? { machine } : {}),
+    loadMeshOverview: (() => {
+      const overviewCache = new Map<string, TtlCacheEntry<ScoutMeshOverview>>();
+      const inventoryCache = new Map<string, TtlCacheEntry<Awaited<ReturnType<typeof loadScoutMachineInventory>>>>();
+      return async (machine?: string) => {
+        const key = machine?.trim().toLowerCase() || "__all__";
+        if (machine) {
+          const inv = await cachedWithTtl(inventoryCache, "inv", 10_000, () => loadScoutMachineInventory());
+          const nodes = Object.values({ ...inv.knownNodes, [inv.localNode.id]: inv.localNode });
+          const matches = resolveScoutMachines(nodes, machine);
+          if (matches.length === 0) {
+            return { machines: [], howTo: "" };
+          }
+        }
+        return cachedWithTtl(
+          overviewCache,
+          key,
+          5_000,
+          () => loadScoutMeshOverview(machine ? { machine } : {}),
+        );
+      };
+    })(),
+    loadCrewSummary: (() => {
+      const crewCache = new Map<string, TtlCacheEntry<Awaited<ReturnType<typeof loadCliCrewWhoAmISummary>>>>();
+      return (input) => cachedWithTtl(
+        crewCache,
+        `${input.currentDirectory}::${input.env.OPENSCOUT_CREW_ROLE?.trim() ?? ""}`,
+        15_000,
+        () => loadCliCrewWhoAmISummary({
+          currentDirectory: input.currentDirectory,
+          env: input.env,
+          hostTimeoutMs: 800,
+        }),
+      );
+    })(),
     readSessionRadar: (input, envOverride) => readObservedSessionRadar({ env: envOverride ?? env }, input),
     readSessionFleetRadar: (input) => readObservedSessionFleetRadar({ env }, input),
     readSessionBrief: (input) => readObservedSessionBrief({ env }, input),
