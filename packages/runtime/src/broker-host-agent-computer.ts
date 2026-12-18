@@ -114,6 +114,7 @@ export type HostAgentComputerDeps = {
 };
 
 export type HostAgentComputer = {
+  computerPolicy?: () => ComputerPolicy;
   /** `route` is "METHOD /v1/host-agent/computer/..."; `input` is the parsed body. */
   handle(route: string, input: unknown, caller?: HostAgentComputerCaller): Promise<HostAgentComputerAnswer>;
   /** Largest request body `route` reads, or undefined when it is not a route. */
@@ -1232,7 +1233,9 @@ export function createHostAgentComputer(deps: HostAgentComputerDeps = {}): HostA
     caller?: HostAgentComputerCaller,
   ): HostAgentComputerAnswer | null {
     const policy = activePolicy(caller);
-    if (!policy) return null;
+    if (!policy) return caller?.trustedPeer || caller?.local === false
+      ? { status: 403, body: { error: "policy_denied" } }
+      : null;
     const { agent, identityVerified } = callerAgent(input, caller);
     const local = caller?.local ?? true;
     const verdict = evaluateComputerPolicy(policy, {
@@ -2147,6 +2150,7 @@ export function createHostAgentComputer(deps: HostAgentComputerDeps = {}): HostA
   const local = (route: string) => route.replace(` ${HOST_AGENT_COMPUTER_PREFIX}/`, " /");
 
   return {
+    computerPolicy: deps.policy,
     heldLeaseIds: () => [...secrets.keys()],
     bodyLimit(route) {
       const key = local(route);
@@ -2340,6 +2344,19 @@ export async function handleMeshComputerRpc(
     return true;
   }
 
+  let policy: ComputerPolicy | undefined;
+  try {
+    policy = routeContext?.operatorHub
+      ? routeContext.operatorHub.computerPolicy()
+      : computer.computerPolicy?.();
+  } catch {
+    // An unavailable host policy cannot authorize a remote request.
+  }
+  if (!policy) {
+    json(response, 403, { error: "policy_denied", detail: "Remote computer access requires a host computer policy." });
+    return true;
+  }
+
   const peerKeyId = peer.keyId.trim();
   const peerNodeId = routeContext?.peerNode?.(peerKeyId)?.trim() || undefined;
   const caller: HostAgentComputerCaller = {
@@ -2347,7 +2364,7 @@ export async function handleMeshComputerRpc(
     trustedPeer: true,
     agent: `peer:${peerNodeId || peerKeyId}`,
     identityVerified: true,
-    ...(routeContext?.operatorHub ? { policy: routeContext.operatorHub.computerPolicy() } : {}),
+    policy,
   };
 
   const answer = await computer.handle(validated.fullRoute, bodyCheck.body, caller);

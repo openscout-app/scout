@@ -58,6 +58,7 @@ import {
   isInterruptibleLocalEndpoint,
   resolveRemoteFlightExecutionNodeId,
   steerEndpointTurn,
+  type BrokerTurnActuatorDeps,
   type TurnActuationResult,
 } from "./broker-turn-actuator.js";
 import { endpointMatchesTargetSession } from "./broker-endpoint-selection.js";
@@ -1171,7 +1172,7 @@ function recordFlightInterruptReceipt(flightId: string, receipt: TurnActuationRe
   }
 }
 
-function brokerTurnActuatorDeps() {
+function brokerTurnActuatorDeps(): Required<Pick<BrokerTurnActuatorDeps, "tracker" | "isUiFallbackAllowed">> {
   return {
     tracker: activeTurnTracker,
     isUiFallbackAllowed: () => {
