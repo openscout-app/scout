@@ -29,10 +29,10 @@ export function renderReportCommandHelp(): string {
     "       scout feedback --file <path>     (the note is the file's contents)",
     "       scout feedback -                  (the note is read from stdin)",
     "       --image <path>                    Attach a PNG/JPEG/WebP screenshot (repeatable, up to 4)",
-    "       --note-only                       Omit host, collector and sender details",
+    "       --note-only                       Feedback only. Omit host, collector and sender details. No images or diagnostics.",
     "",
     "Reports include redacted, bounded service traces and data health; feedback sends only your note unless --diagnostics is set.",
-    "When an agent files it, the report also names the sender (OPENSCOUT_AGENT, harness, project, host).",
+    "Unless --note-only is set, agent feedback also names the sender (OPENSCOUT_AGENT, harness, project, host).",
     "A private local copy is saved before upload. Collection works without the broker.",
   ].join("\n");
 }
@@ -64,6 +64,9 @@ async function run(context: ScoutCommandContext, args: string[], diagnostics: bo
     } else {
       words.push(arg);
     }
+  }
+  if (args.includes("--note-only") && (diagnostics || args.includes("--diagnostics") || images.length > 0)) {
+    throw new ScoutCliError("--note-only feedback cannot include diagnostics or screenshots.");
   }
   // Long notes arrive by file or pipe, so nobody has to paste them through a
   // shell quote — the SSH relay that feedback used to take.

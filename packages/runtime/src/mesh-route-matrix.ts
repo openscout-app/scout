@@ -104,6 +104,9 @@ const MESH_ROUTE_MATRIX: Record<string, MeshRouteTier> = {
   "POST /v1/mesh/aliases/resolve": "control",
   "POST /v1/mesh/collaboration/events": "control",
   "POST /v1/mesh/collaboration/records": "control",
+  // Policy-gated remote Scout Computer RPC for trusted control-tier peers.
+  // The local-tier /v1/host-agent/computer/* routes and /allowances/* stay strictly local.
+  "POST /v1/mesh/computer/rpc": "control",
   "POST /v1/mesh/discover": "control",
   "POST /v1/mesh/flights": "control",
   "POST /v1/mesh/flights/:id/cancel": "control",
@@ -125,6 +128,12 @@ const MESH_ROUTE_MATRIX: Record<string, MeshRouteTier> = {
   // Cross-host session search: one bounded query over the answering host's
   // own index. Hits carry transcript snippets, so control, not observe.
   "GET /v1/mesh/knowledge/search": "control",
+  // Fleet replication: this node's Spine change stream filtered to shared
+  // records (shared conversations, their members and this node's messages,
+  // its node and actor cards). It carries message bodies, so control, never
+  // observe. The handler also requires a verified control-tier peer on remote
+  // transport and closes the stream when that grant ends.
+  "GET /v1/mesh/changes/stream": "control",
   // Cross-host live session radar and brief: bounded, redacted summaries over
   // the answering host's observed sessions. Carries redacted intents and tool
   // targets, so control tier (same as session search), never observe or guest.
@@ -135,6 +144,14 @@ const MESH_ROUTE_MATRIX: Record<string, MeshRouteTier> = {
   // so control tier, never observe or guest.
   "GET /v1/mesh/observers": "control",
   // Cross-host provider quota observations + harness readiness summary.
+  "POST /v1/harnesses/login/start": "local",
+  "GET /v1/harnesses/login/:id": "local",
+  "POST /v1/harnesses/login/:id/callback": "local",
+  "POST /v1/harnesses/login/:id/cancel": "local",
+  "POST /v1/mesh/harnesses/login/start": "control",
+  "GET /v1/mesh/harnesses/login/:id": "control",
+  "POST /v1/mesh/harnesses/login/:id/callback": "control",
+  "POST /v1/mesh/harnesses/login/:id/cancel": "control",
   "GET /v1/mesh/provider-quotas": "control",
   "GET /v1/mesh/skills": "control",
   // Cross-host bounded live flight/session tail read (redacted, requires sessionId or query).
@@ -149,12 +166,15 @@ const MESH_ROUTE_MATRIX: Record<string, MeshRouteTier> = {
   "GET /v1/assistant-claims": "local",
   "GET /v1/supervision-handoff": "local",
   "POST /v1/approvals/remote/decide": "local",
+  "POST /v1/hosts/computer/rpc": "local",
   "POST /v1/hosts/web-request": "local",
   [TRPC_UPGRADE_ROUTE]: "control",
 
   // ── local: machine-local bind flip (handler also refuse-remote, §11.5/§11.9)
   "POST /v1/mesh/bind": "local",
   "GET /v1/mesh/diagnostics": "local",
+  "GET /v1/mesh/peer-links": "local",
+  "GET /v1/mesh/peer-mirror": "local",
   "POST /v1/mesh/ping": "local",
   "GET /v1/mesh/bridge": "local",
   "POST /v1/mesh/bridge/config": "local",
@@ -195,6 +215,8 @@ const MESH_ROUTE_MATRIX: Record<string, MeshRouteTier> = {
   "GET /v1/boards": "local",
   "GET /v1/boards/:id": "local",
   "GET /v1/brief": "local",
+  "GET /v1/execute": "local",
+  "POST /v1/execute": "local",
   "GET /v1/work/board": "local",
   "GET /v1/work/lifecycles": "local",
   "GET /v1/work/moves": "local",
@@ -471,8 +493,9 @@ const MESH_ROUTE_MATRIX: Record<string, MeshRouteTier> = {
   // operator approval is a local act (loopback only)
   "POST /v1/trust/enroll/approve": "local",
   "POST /v1/trust/enroll/reject": "local",
-  // trusted_peers operator surface (peers/grant/revoke) — local acts
+  // trusted_peers operator surface (peers/grant/revoke/restore) — local acts
   "POST /v1/trust/grant": "local",
+  "POST /v1/trust/restore": "local",
   "POST /v1/trust/revoke": "local",
   "POST /v1/web/restart": "local",
   "POST /v1/announce": "local",

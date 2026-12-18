@@ -25,15 +25,62 @@ import {
   parseMeshEnrollArgs,
   parseMeshGrantArgs,
   parseMeshPeerTier,
+  parseMeshRestoreArgs,
   parseMeshRevokeArgs,
 } from "./mesh-trust.ts";
+import { renderMeshPeers } from "../../lib/ui/terminal/mesh-trust.ts";
 import {
   beginMeshEnrollment,
   confirmMeshEnrollment,
   normalizeSasWords,
+  readMeshTrustedPeers,
   resolveMeshEnrollPeerUrls,
+  restoreMeshTrustedPeer,
   type MeshTrustFetch,
 } from "../../lib/core/mesh/trust-service.ts";
+
+/* ── Keys on hold ── */
+
+describe("mesh keys on hold", () => {
+  const inUse = {
+    keyId: "1".repeat(64), publicKey: "public-1", fingerprint: "osc1:1111-1111", nodeId: "box-node",
+    label: "box", tier: "control" as const, grantedVia: "sas" as const, grantedAt: Date.now(),
+  };
+  const held = {
+    ...inUse, keyId: "0".repeat(64), publicKey: "public-0", fingerprint: "osc1:0000-0000",
+    hold: { at: Date.now(), inUseKeyId: inUse.keyId, reason: "presented-other-key" as const },
+  };
+
+  test("scout mesh peers shows a held key with its state and both commands", () => {
+    const text = renderMeshPeers([inUse, held]);
+    expect(text).toContain("1 trusted peer, 1 key on hold (labels are unverified)");
+    expect(text).toContain("  box — control, on hold");
+    expect(text).toContain("the machine presents key 1111111111111111…, which is in use");
+    expect(text).toContain("`scout mesh revoke osc1:0000-0000` drops it; `scout mesh restore osc1:0000-0000` puts it back");
+  });
+
+  test("the peer listing reads keys on hold, and restore posts the key ID to the local runtime", async () => {
+    const calls: Array<{ url: string; body?: string }> = [];
+    const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input);
+      calls.push({ url, ...(typeof init?.body === "string" ? { body: init.body } : {}) });
+      if (url.endsWith("/v1/trust/peers")) return Response.json({ peers: [inUse], held: [held] });
+      return Response.json({ keyId: held.keyId, state: "restored" });
+    }) as MeshTrustFetch;
+
+    const listing = await readMeshTrustedPeers("http://127.0.0.1:43110", fetchImpl);
+    expect(listing.peers.map((peer) => peer.keyId)).toEqual([inUse.keyId]);
+    expect(listing.held.map((peer) => peer.keyId)).toEqual([held.keyId]);
+
+    await restoreMeshTrustedPeer("http://127.0.0.1:43110", held.keyId, fetchImpl);
+    expect(calls.at(-1)).toEqual({ url: "http://127.0.0.1:43110/v1/trust/restore", body: JSON.stringify({ keyId: held.keyId }) });
+  });
+
+  test("an older runtime without holds lists none", async () => {
+    const fetchImpl = (async () => Response.json({ peers: [inUse] })) as unknown as MeshTrustFetch;
+    expect((await readMeshTrustedPeers("http://127.0.0.1:43110", fetchImpl)).held).toEqual([]);
+  });
+});
 
 /* ── Parsing ── */
 
@@ -87,6 +134,13 @@ describe("mesh trust argument parsing", () => {
     expect(parseMeshRevokeArgs(["osc1:aaaa-bbbb"])).toEqual({ fingerprint: "osc1:aaaa-bbbb" });
     expect(() => parseMeshRevokeArgs([])).toThrow(ScoutCliError);
     expect(() => parseMeshRevokeArgs(["a".repeat(64), "extra"])).toThrow(ScoutCliError);
+  });
+
+  test("parseMeshRestoreArgs takes a key ID or a fingerprint", () => {
+    expect(parseMeshRestoreArgs(["A".repeat(64)])).toEqual({ keyId: "a".repeat(64) });
+    expect(parseMeshRestoreArgs(["osc1:AAAA-BBBB"])).toEqual({ fingerprint: "osc1:aaaa-bbbb" });
+    expect(() => parseMeshRestoreArgs([])).toThrow("usage: scout mesh restore <key-id|fingerprint>");
+    expect(() => parseMeshRestoreArgs(["--force"])).toThrow("unknown flag for mesh restore: --force");
   });
 
   test("parseMeshEnrollArgs with no args lists local enrollments", () => {

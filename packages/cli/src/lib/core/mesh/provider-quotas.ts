@@ -10,7 +10,7 @@ import {
 import type { MeshHarnessReadinessSummary } from "@openscout/runtime";
 import { visibleMeshNodes } from "@openscout/runtime/mesh";
 import { redactDiagnosticText } from "@openscout/runtime/diagnostic-report";
-import { createMeshPeerFetch, trustedMeshPeerForBrokerUrl } from "@openscout/runtime/mesh-peer-client";
+import { createMeshPeerFetch, trustedMeshPeersForBrokerUrl } from "@openscout/runtime/mesh-peer-client";
 
 import {
   buildProviderUsageReport,
@@ -19,7 +19,7 @@ import {
 } from "../../../cli/commands/providers.ts";
 import { providerPoolsFromUsageReport } from "../../../mcp/providers-service.ts";
 import { stripTerminalControls } from "../../ui/terminal/plain.ts";
-import { diagnoseLocalTrust, diagnoseRefusal } from "./access.ts";
+import { diagnoseRefusal } from "./access.ts";
 import { resolveScoutMachines } from "./machine-selector.ts";
 import { loadTrustedPeers, renderMeshFix } from "./overview.ts";
 import {
@@ -163,11 +163,10 @@ export async function readProviderUsageOnMachine(
     return { host, nodeId: node.id, local: true, usage, harnesses: [] };
   }
 
-  const trusted = (url: string) => peers ? trustedMeshPeerForBrokerUrl(url, allNodes, peers) : undefined;
+  // The runtime pins each trusted key when it sends; read through the same pins.
   const peerFetch = deps.peerFetch ?? createMeshPeerFetch({
     log: () => {},
-    expectedPeerKeyId: (url) => trusted(url)?.keyId,
-    expectedPeerTlsPin: (url) => trusted(url)?.tlsSpkiFingerprint,
+    trustedPeers: (url) => peers ? trustedMeshPeersForBrokerUrl(url, allNodes, peers) : [],
   });
 
   try {
@@ -240,24 +239,10 @@ export async function readProviderUsageAllHosts(
       }
     }
 
-    const localTrust = peers ? diagnoseLocalTrust(node, allNodes, peers) : null;
-    if (localTrust) {
-      return {
-        host,
-        nodeId: node.id,
-        local,
-        status: "error",
-        error: localTrust.cause,
-        fix: localTrust.next,
-        fixOn: localTrust.fixOn,
-      };
-    }
-
-    const trusted = (url: string) => peers ? trustedMeshPeerForBrokerUrl(url, allNodes, peers) : undefined;
+    // The runtime pins each trusted key when it sends; read through the same pins.
     const peerFetch = deps.peerFetch ?? createMeshPeerFetch({
       log: () => {},
-      expectedPeerKeyId: (url) => trusted(url)?.keyId,
-      expectedPeerTlsPin: (url) => trusted(url)?.tlsSpkiFingerprint,
+      trustedPeers: (url) => peers ? trustedMeshPeersForBrokerUrl(url, allNodes, peers) : [],
     });
 
     try {

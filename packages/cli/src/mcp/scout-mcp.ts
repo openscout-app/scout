@@ -228,6 +228,7 @@ import {
 import {
   ASK_ERROR_CODES,
   INLINE_ASK_WAIT_STATUSES,
+  nativeSessionUuid,
   type ScoutAskReplyMode,
   type ScoutAskReceipt,
 } from "../lib/core/broker/ask-types.ts";
@@ -238,6 +239,7 @@ import {
 } from "../lib/core/broker/ask-inline.ts";
 import { classifySendInteraction } from "../lib/core/broker/send-interaction.ts";
 import { SCOUT_APP_VERSION } from "../lib/shared/product.ts";
+import { MCP_FEEDBACK_GUIDE } from "../lib/shared/issue-feedback.ts";
 import { registerAttachmentReaderTool } from "./attachment-reader.ts";
 import { herdrWorkspacesDependencies, registerHerdrWorkspaceTools } from "./herdr-workspaces.ts";
 import { registerRoutingTools, routingToolDependencies } from "./routing-tools.ts";
@@ -292,6 +294,7 @@ import {
   type ScoutQueryOperation,
   type ToolUseCodeModeDeps,
 } from "./code-mode.ts";
+import { registerExecuteTool } from "./execute-tool.ts";
 import { renderObservedSessionFleetRadar, renderObservedSessionRadar } from "../cli/commands/radar.ts";
 import { renderObservedSessionBrief } from "../cli/commands/peek.ts";
 import { parseRadarSinceSeconds, resolveRadarProjectFilter } from "../cli/options.ts";
@@ -3935,10 +3938,11 @@ export const SCOUT_MCP_INSTRUCTIONS = [
   "- Work on another machine: `ask` with `on` (e.g. build-host), `projectPath` (folder on that machine), and `runtime` or `harness`. Do not ssh in to launch agents.",
   "- Long waits (>90s): run `scout wait <flightId> --timeout 1800` in the background for zero-polling reactive wakeup (or use `wait` / `flight_get` for short waits and progress keepalives). Reach the operator with `ask` (operator=true). Answer an assigned task with `reply` by task ref (the harness final turn is already an answer).",
   "- Past sessions & live work: use `session_radar`, `session_peek`, and `scout search` instead of grepping raw `~/.claude` or `~/.codex` logs.",
-  "- Web pages (real browsers first, never headless Playwright/Puppeteer): `scua_browser_open` (`mode: \"managed\"` for screenshots/resize/clean profiles, or Companion/Safari) then `scua_browser_snapshot` / `scua_browser_click` / `scua_browser_fill` / `scua_browser_screenshot`. No `scua_drive_begin` needed.",
+  "- Web pages (real browsers first, never headless Playwright/Puppeteer): `scua_browser_open` (`mode: \"regular\"` drives the Scout profile in normal Chrome; set up once with `scout browser setup`) then `scua_browser_snapshot` / `scua_browser_click` / `scua_browser_fill` / `scua_browser_screenshot`. No `scua_drive_begin` needed.",
   "- Native macOS apps on the off-screen Agent Screen: `scua_drive_begin` (`targets: [\"agent-screen\", \"<bundleId>\"]`, `tiers: [\"read\", \"act\"]`) then `scua_layer_open` / `scua_layer_snapshot` / `scua_act` / `scua_drive_release`. Scout Computer starts automatically on demand; errors return `retryable` and `next`.",
   "- Window layout: `scua_wm_*` (`scua_wm_windows`, `scua_wm_place`, `scua_wm_stage`, `scua_wm_distribute`, `scua_wm_undo`) needs no lease.",
   "- Visual progress, before/after captures, or diagrams: publish with `show`.",
+  MCP_FEEDBACK_GUIDE,
   "- Deeper guides (when your host hides SKILL.md descriptions): read `scout/SKILL.md` (routing, profiles, replies, waits), `scout-computer/SKILL.md` (real browser & macOS apps), `scout-deck/SKILL.md` (slides), `scout-skills/SKILL.md` (skill catalog).",
   "- When Scout cannot do what you need, say which call failed and how, instead of working around it silently.",
 ].join("\n");
@@ -3968,6 +3972,7 @@ export function buildScoutMcpInstructions(
   options: { env: NodeJS.ProcessEnv; shared?: boolean },
 ): string {
   const hasAsk = toolFilter("ask");
+  const hasFeedback = toolFilter("feedback_send");
   const hasReply = toolFilter("reply");
   const waitTools = ["wait", "flight_get"].filter(toolFilter);
   const hasWait = toolFilter("wait");
@@ -4001,10 +4006,10 @@ export function buildScoutMcpInstructions(
   const hasBoardInline = !options.shared && toolFilter("show_board_inline");
   const hasCoord = hasAsk || hasReply || waitTools.length > 0 || lookupTools.length > 0 || hasShow;
 
-  if (!hasCoord && !hasComputer && !hasQuery && !hasBoard && !hasBoardInline) {
+  if (!hasFeedback && !hasCoord && !hasComputer && !hasQuery && !hasBoard && !hasBoardInline) {
     return "";
   }
-  if (!hasCoord && !hasComputer && !hasBoard && !hasBoardInline && hasQuery) {
+  if (!hasFeedback && !hasCoord && !hasComputer && !hasBoard && !hasBoardInline && hasQuery) {
     return SCOUT_QUERY_MCP_INSTRUCTIONS;
   }
 
@@ -4055,7 +4060,7 @@ export function buildScoutMcpInstructions(
       ? ` then ${browserFollow.map((t) => `\`${t}\``).join(" / ")}`
       : "";
     lines.push(
-      `- Web pages (real browsers first, never headless Playwright/Puppeteer): \`scua_browser_open\` (\`mode: "managed"\` for screenshots/resize/clean profiles, or Companion/Safari)${followSuffix}.${hasDrive ? " No `scua_drive_begin` needed." : ""}`,
+      `- Web pages (real browsers first, never headless Playwright/Puppeteer): \`scua_browser_open\` (\`mode: "regular"\` drives the Scout profile in normal Chrome; set up once with \`scout browser setup\`)${followSuffix}.${hasDrive ? " No `scua_drive_begin` needed." : ""}`,
     );
   }
   if (hasDrive) {
@@ -4105,6 +4110,7 @@ export function buildScoutMcpInstructions(
     ];
     lines.push(`- Deeper guides (when your host hides SKILL.md descriptions): read ${guides.join(", ")}.`);
   }
+  if (hasFeedback) lines.push(MCP_FEEDBACK_GUIDE);
   lines.push("- When Scout cannot do what you need, say which call failed and how, instead of working around it silently.");
   return lines.join("\n");
 }
@@ -4152,6 +4158,7 @@ export function createScoutMcpServer(options: {
         "Use query with {} for a read-only local brief, or describe all before running bounded metadata queries.",
         "Only when asked to delegate, use ask with an explicit recipient or projectPath and harness codex. Follow the receipt with wait. Use reply only for an assigned task. Installing Scout authorizes no sends or launches.",
       ] : []),
+      ...(toolFilter("feedback_send") ? [MCP_FEEDBACK_GUIDE] : []),
       "An empty board is valid. Offer to draft a plan in chat first. Create or change tasks only on explicit request. A plan does not launch workers.",
       "For Canvas review, call show with a title, content and review questions. This works even without a running Scout broker and publishes nothing.",
       "Board and sessions require a compatible local Scout broker. If unavailable, explain how to run openscout-runtime broker with Bun and @openscout/scout. Never install or start services without permission.",
@@ -4184,6 +4191,15 @@ export function createScoutMcpServer(options: {
   registerSessionDiscoveryTools(server, sessionDiscoveryDependencies(resolveScoutWebOrigin(env), { env }));
   registerHerdrWorkspaceTools(server, herdrWorkspacesDependencies({ env }));
   registerSessionSendTool(server, sessionSendDependencies(env, deps.resolveBrokerUrl()));
+  registerExecuteTool(server, {
+    resolveBrokerUrl: () => deps.resolveBrokerUrl(),
+    resolveRequesterId: (currentDirectory) => resolveMcpSenderId(
+      deps,
+      undefined,
+      resolveToolCurrentDirectory(currentDirectory, options.defaultCurrentDirectory),
+      env,
+    ),
+  });
   registerFlightCancelTool(server, (id, options) => cancelScoutFlight(deps.resolveBrokerUrl(), id, options));
   registerAttachmentReaderTool(server, {
     currentContext: () => parseScoutReplyContextFromEnv(env),
@@ -5521,9 +5537,10 @@ export function createScoutMcpServer(options: {
     {
       title: "Send Scout Feedback",
       description:
-        "File feedback about Scout itself with the OpenScout team: a bug, a rough edge, a missing capability. The note is redacted, saved locally, signed with this host's identity key, then uploaded; the report names the sender (agent, harness, project, host). Optionally attach up to 4 PNG, JPEG, or WebP screenshots via `image` or `images` (max 1.5 MB each). Set diagnostics only when the note is about Scout misbehaving on this machine — it attaches bounded, redacted service logs. This is not a message to another agent; use ask for that.",
+        "Report a Scout issue privately to the OpenScout team. For permitted automatic feedback, set noteOnly=true and send one sanitized summary per issue. Local uploads are host-signed. Standard local reports name the agent, harness, project and host. Only with separate permission, attach diagnostics (redacted service logs) or up to 4 PNG, JPEG or WebP screenshots (1.5 MB each). Only status uploaded confirms delivery. A saved report is local.",
       inputSchema: z.object({
         note: z.string().trim().min(1).max(8000),
+        noteOnly: z.boolean().optional().describe("Omit sender, system and collector details from the report. Cannot include diagnostics or screenshots."),
         image: z.string().trim().min(1).optional().describe("Local PNG, JPEG, or WebP screenshot path to attach."),
         images: z.array(z.string().trim().min(1)).max(4).optional().describe("Up to 4 local PNG, JPEG, or WebP screenshot paths to attach."),
         diagnostics: z.boolean().optional(),
@@ -5545,7 +5562,22 @@ export function createScoutMcpServer(options: {
         openWorldHint: true,
       },
     },
-    async ({ note, image, images, diagnostics, localOnly, currentDirectory, senderId }) => {
+    async ({ note, noteOnly, image, images, diagnostics, localOnly, currentDirectory, senderId }) => {
+      const feedback: DiagnosticOptions = {
+        message: note,
+        diagnostics: diagnostics ?? false,
+        localOnly: localOnly ?? false,
+        version: SCOUT_APP_VERSION,
+        client: "mcp",
+      };
+      if (noteOnly) {
+        if (diagnostics || image || images?.length) {
+          throw new Error("noteOnly feedback cannot include diagnostics or screenshots.");
+        }
+        // Skip all sender, project and host lookups for a minimal note.
+        const structuredContent = { ...await deps.submitFeedback({ ...feedback, noteOnly: true }) };
+        return { content: createTextContent(structuredContent), structuredContent };
+      }
       const resolvedCurrentDirectory = resolveToolCurrentDirectory(
         currentDirectory,
         options.defaultCurrentDirectory,
@@ -5564,12 +5596,8 @@ export function createScoutMcpServer(options: {
         harness = (await detectRexBlockHarness(env))?.harness ?? harness;
       }
       const receipt = await deps.submitFeedback({
-        message: note,
+        ...feedback,
         ...(imagePaths.length > 0 ? { images: imagePaths } : {}),
-        diagnostics: diagnostics ?? false,
-        localOnly: localOnly ?? false,
-        version: SCOUT_APP_VERSION,
-        client: "mcp",
         reporter: {
           agentId,
           harness,
@@ -6393,7 +6421,7 @@ export function createScoutMcpServer(options: {
           .string()
           .min(1)
           .optional()
-          .describe("Agent id, label, profile (fable/opus/kimi/grok), target:<name>, or ⌖name."),
+          .describe("Agent id, label, profile (fable/opus/kimi/grok), target:<name>, or ⌖name. A bare v4 or v7 UUID from Radar addresses that exact session. Use @<label> or id:<agent> to select an agent explicitly."),
         targetSessionId: targetSessionIdInputSchema,
         projectPath: projectPathInputSchema,
         on: z
@@ -6439,7 +6467,7 @@ export function createScoutMcpServer(options: {
           .describe(`Inline wait budget in seconds (default ${DEFAULT_INLINE_ASK_TIMEOUT_SECONDS}, max ${MAX_INLINE_ASK_TIMEOUT_SECONDS}).`),
         runtime: z.string().optional().describe("RuntimeSpec: harness[/model[/effort]]."),
         role: z.string().min(1).optional().describe("Crew role from crew.json; overridden by explicit runtime or to."),
-        profile: z.enum(SCOUT_RESERVED_RUNTIME_PROFILE_IDS).optional().describe("Runtime preset base."),
+        profile: z.string().trim().min(1).max(64).optional().describe(`Launch profile: ${SCOUT_RESERVED_RUNTIME_PROFILE_IDS.join(", ")}, or a user profile added with execute profiles.add.`),
         harness: z.enum([...LOCAL_AGENT_HARNESS_VALUES, ...Object.keys(SCOUT_RUNTIME_HARNESS_ALIASES)]).optional(),
         model: z.string().min(1).optional(),
         reasoningEffort: z.enum(SCOUT_REASONING_EFFORTS).optional(),
@@ -6573,7 +6601,7 @@ export function createScoutMcpServer(options: {
         replyMode,
       });
       if (to && targetSessionId) throw new Error("use exactly one of to or targetSessionId");
-      const targetSession = targetSessionId?.trim();
+      const targetSession = targetSessionId?.trim() || nativeSessionUuid(to);
       const rawTargetTo = targetSession ? `session:${targetSession}` : to?.trim();
       const promotedProfile =
         !profile
@@ -6828,6 +6856,7 @@ export function createScoutMcpServer(options: {
       if (transientFallbackTrigger) {
         const fallbackPlan = resolveDirectHarnessFallbackPlan({
           error: transientFallbackTrigger,
+          to: targetTo,
           host: effectiveOnHost,
           task,
           channel,

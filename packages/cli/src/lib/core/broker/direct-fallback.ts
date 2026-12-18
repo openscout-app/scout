@@ -2,12 +2,14 @@
  * Optional direct execution for callers that explicitly permit an unbrokered
  * local run. By default a failed ask stays failed and has no alternate runner.
  */
+import { parseScoutComposerRouteTarget } from "@openscout/protocol";
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { mkdir, rm, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
+import { nativeSessionUuid } from "./ask-types.ts";
 import {
   formatBrokerErrorShortReason,
   formatTargetHarnessError,
@@ -40,6 +42,7 @@ export type DirectHarnessRunner = (
 export interface DirectHarnessFallbackEligibilityInput {
   readonly error: unknown;
   readonly host?: string;
+  readonly to?: string;
   readonly task?: {
     readonly fyi?: boolean;
     readonly cancel?: boolean;
@@ -196,7 +199,7 @@ export function resolveDirectFallbackHarness(input: {
  * - BLOCKS on caller-input errors (400/404/409/422, bad flags, invalid `promptFile`)
  * - BLOCKS on target-harness errors (`errorOrigin === "target_harness"`)
  * - BLOCKS on `--no-direct-fallback` / `OPENSCOUT_NO_DIRECT_FALLBACK=1`,
- *   remote `--on <host>`, FYI, cancel, operator, channel, ref, continue, or
+ *   remote `--on <host>`, exact sessions, FYI, cancel, operator, channel, ref, continue, or
  *   explicit completion asks
  * - REQUIRES OPENSCOUT_ALLOW_DIRECT_FALLBACK=1 for any other Scout/broker failure
  *   (ECONNREFUSED, timeout, 500/502/503/504, malformed `/v1/node`,
@@ -219,7 +222,9 @@ export function resolveDirectHarnessFallbackPlan(
   ) {
     return null;
   }
-  if (input.host?.trim()) {
+  // The direct runner starts a fresh session and cannot honor an exact address.
+  if (input.host?.trim() || nativeSessionUuid(input.to)
+    || (input.to && parseScoutComposerRouteTarget(input.to)?.kind === "session_id")) {
     return null;
   }
   if (

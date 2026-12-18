@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import type { NodeDefinition } from "@openscout/protocol";
+import type { NodeDefinition, TrustedPeerRecord } from "@openscout/protocol";
 import type { MeshNodeStateReport } from "@openscout/runtime/mesh";
 import { loadScoutMeshOverview, renderScoutMeshOverviewLines } from "./overview.ts";
 import type { ScoutRecentDeps } from "./recent.ts";
@@ -65,6 +65,41 @@ describe("mesh overview", () => {
     expect(lines[1]).toBe("archie: quiet · projects: arsenal-x, peal");
     expect(lines[2]).toContain("hutch: no answer");
     expect(lines.at(-1)).toContain("Never ssh in");
+  });
+
+  test("a machine with a key on hold says so once, with the commands, and asks are not blocked", async () => {
+    const box = { id: "box-node", meshId: "openscout", name: "box", brokerUrl: "http://box:43110" } as NodeDefinition;
+    const key = (keyId: string, fingerprint: string): TrustedPeerRecord => ({
+      keyId, publicKey: `public-${keyId}`, fingerprint, nodeId: box.id, label: "box", tier: "control", grantedVia: "sas", grantedAt: 1,
+    });
+    const inUse = key("1".repeat(64), "osc1:1111-1111");
+    const held = { ...key("0".repeat(64), "osc1:0000-0000"), hold: { at: 1, inUseKeyId: inUse.keyId, reason: "presented-other-key" as const } };
+    const overview = await loadScoutMeshOverview({}, {
+      timeoutMs: 50,
+      readLocal: async (path) => {
+        if (path === "/v1/node") return mini;
+        if (path === "/v1/mesh/nodes") return { [box.id]: box };
+        if (path === "/v1/mesh/node-state") return report(mini);
+        if (path === "/v1/trust/peers") return { peers: [inUse], held: [held] };
+        throw new Error(path);
+      },
+      peerFetch: async () => Response.json(report(box)),
+    });
+
+    const row = overview.machines.find((machine) => machine.host === "box")!;
+    if (row.reach !== "answering") throw new Error("box should answer");
+    expect(row.ask).toEqual({ status: "ready" });
+    expect(row.heldKeys).toEqual([{
+      keyId: held.keyId,
+      fingerprint: held.fingerprint,
+      inUseKeyId: inUse.keyId,
+      revoke: "scout mesh revoke osc1:0000-0000",
+      restore: "scout mesh restore osc1:0000-0000",
+    }]);
+    expect(overview.machines.find((machine) => machine.local)?.heldKeys).toBeUndefined();
+    expect(renderScoutMeshOverviewLines(overview)).toContain(
+      "box: quiet · one key works and is in use, the other (osc1:0000-0000) is on hold. Check it? `scout mesh revoke osc1:0000-0000` drops it; `scout mesh restore osc1:0000-0000` puts it back",
+    );
   });
 
   test("an older peer without a project list says unknown, not empty", async () => {

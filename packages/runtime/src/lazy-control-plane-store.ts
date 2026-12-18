@@ -12,6 +12,9 @@ type SharedStoreSurface = Pick<
   | "trustedPeer"
   | "knownTrustedPeerKey"
   | "listTrustedPeers"
+  | "listHeldTrustedPeers"
+  | "holdTrustedPeer"
+  | "restoreTrustedPeer"
   | "upsertTrustedPeer"
   | "learnTrustedPeerPqSigningKey"
   | "revokeTrustedPeer"
@@ -73,6 +76,18 @@ export class LazyControlPlaneStore<TStore extends SharedStoreSurface = SQLiteCon
 
   listTrustedPeers(...args: Parameters<SQLiteControlPlaneStore["listTrustedPeers"]>): ReturnType<SQLiteControlPlaneStore["listTrustedPeers"]> {
     return this.get().listTrustedPeers(...args);
+  }
+
+  listHeldTrustedPeers(...args: Parameters<SQLiteControlPlaneStore["listHeldTrustedPeers"]>): ReturnType<SQLiteControlPlaneStore["listHeldTrustedPeers"]> {
+    return this.get().listHeldTrustedPeers(...args);
+  }
+
+  holdTrustedPeer(...args: Parameters<SQLiteControlPlaneStore["holdTrustedPeer"]>): ReturnType<SQLiteControlPlaneStore["holdTrustedPeer"]> {
+    return this.get().holdTrustedPeer(...args);
+  }
+
+  restoreTrustedPeer(...args: Parameters<SQLiteControlPlaneStore["restoreTrustedPeer"]>): ReturnType<SQLiteControlPlaneStore["restoreTrustedPeer"]> {
+    return this.get().restoreTrustedPeer(...args);
   }
 
   learnTrustedPeerPqSigningKey(...args: Parameters<SQLiteControlPlaneStore["learnTrustedPeerPqSigningKey"]>): ReturnType<SQLiteControlPlaneStore["learnTrustedPeerPqSigningKey"]> {

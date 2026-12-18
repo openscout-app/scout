@@ -17,9 +17,9 @@ import {
 } from "@openscout/protocol";
 import { visibleMeshNodes } from "@openscout/runtime/mesh";
 import { redactDiagnosticText } from "@openscout/runtime/diagnostic-report";
-import { createMeshPeerFetch, isMeshPeerTrustError, trustedMeshPeerForBrokerUrl } from "@openscout/runtime/mesh-peer-client";
+import { createMeshPeerFetch, isMeshPeerTrustError, trustedMeshPeersForBrokerUrl } from "@openscout/runtime/mesh-peer-client";
 
-import { checkAskAccess, diagnoseLocalTrust, diagnoseRefusal } from "./access.ts";
+import { checkAskAccess, diagnoseRefusal } from "./access.ts";
 import { stripTerminalControls } from "../../ui/terminal/plain.ts";
 import { resolveScoutMachines } from "./machine-selector.ts";
 import { loadTrustedPeers, renderMeshFix } from "./overview.ts";
@@ -730,31 +730,11 @@ export async function readObservedSessionRadarAllHosts(
       }
     }
 
-    const localTrust = peers ? diagnoseLocalTrust(node, allNodes, peers) : null;
-    if (localTrust) {
-      return {
-        host,
-        nodeId: node.id,
-        local,
-        status: "error",
-        cantSee: {
-          host,
-          nodeId: node.id,
-          local,
-          kind: "refused",
-          why: localTrust.cause,
-          fix: localTrust.next,
-          ...(localTrust.then ? { then: localTrust.then } : {}),
-          fixOn: localTrust.fixOn,
-        },
-      };
-    }
-
-    const trusted = (url: string) => peers ? trustedMeshPeerForBrokerUrl(url, allNodes, peers) : undefined;
+    // Several trusted keys for one machine are the runtime's to settle: the
+    // key the machine presents decides, here as when the runtime sends.
     const peerFetch = deps.peerFetch ?? createMeshPeerFetch({
       log: () => {},
-      expectedPeerKeyId: (url) => trusted(url)?.keyId,
-      expectedPeerTlsPin: (url) => trusted(url)?.tlsSpkiFingerprint,
+      trustedPeers: (url) => peers ? trustedMeshPeersForBrokerUrl(url, allNodes, peers) : [],
     });
 
     try {

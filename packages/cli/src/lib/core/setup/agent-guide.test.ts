@@ -18,6 +18,8 @@ describe("AGENTS.md block", () => {
     const original = "# Repo rules\n\nUse bun.\n";
     const added = applyScoutBlock(original);
     expect(added.change).toBe("added");
+    expect(added.text).toContain("scout feedback --note-only");
+    expect(added.text).toContain("operator permits feedback");
     expect(added.text).toBe(`# Repo rules\n\nUse bun.\n\n${scoutBlock()}\n`);
     expect(applyScoutBlock(added.text)).toEqual({ text: added.text, change: "unchanged" });
 

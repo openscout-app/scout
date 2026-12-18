@@ -473,6 +473,42 @@ describe("Part 4 & Part 5: Direct local harness fallback and explicit error orig
     expect(fallbackCalled).toBe(false);
   });
 
+  test("CLI and MCP keep exact session asks on that session when the runtime fails", async () => {
+    const dir = makeTempDir();
+    const env = { OPENSCOUT_CONTROL_HOME: dir, OPENSCOUT_DIRECT_FALLBACK_HARNESS: "codex" };
+    const id = "019251b8-10cf-7abc-a123-000000000001";
+    const targets: string[] = [];
+    const askHandler = async ({ to }: { to?: string }) => {
+      targets.push(to ?? "");
+      throw new ScoutBrokerHttpError(503, "/v1/deliver", "Service Unavailable");
+    };
+    const launches: DirectHarnessCommandSpec[] = [];
+    const directFallbackRunner = async (spec: DirectHarnessCommandSpec) => {
+      launches.push(spec);
+      return { stdout: "unexpected fresh session", stderr: "", exitCode: 0 };
+    };
+    const context = { cwd: dir, env, stderr: () => {}, output: { writeValue: () => {} } } as never;
+    const options = parseAskCommandOptions(["--to", id, "--harness", "codex", "Continue"], dir);
+    const cli = await runAskWithOptions(context, options, { askHandler, directFallbackRunner }).catch(error => error);
+    const { client, close } = await connectMcp(
+      { scoutAskHandler: askHandler, directFallbackRunner },
+      { defaultCurrentDirectory: dir, env },
+    );
+    try {
+      const errors = [];
+      for (const target of [{ to: id }, { to: `session:${id}` }, { targetSessionId: id }]) {
+        const result = await client.callTool({ name: "ask", arguments: { ...target, body: "Continue" } });
+        errors.push(result.isError);
+      }
+      expect(targets).toEqual(Array(4).fill(`session:${id}`));
+      expect(launches).toHaveLength(0);
+      expect(cli).toBeInstanceOf(ScoutBrokerHttpError);
+      expect(errors).toEqual([true, true, true]);
+    } finally {
+      await close();
+    }
+  });
+
   test("semantic 400/403 errors and remote --on asks NEVER trigger direct fallback and carry explicit errorOrigin", async () => {
     const dir = makeTempDir();
     const http400 = new ScoutBrokerHttpError(400, "/v1/deliver", "Unknown target");

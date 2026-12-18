@@ -9,6 +9,7 @@ import {
 } from "@openscout/protocol";
 
 import { json, readRequestBody, badRequest } from "./broker-http-helpers.js";
+import type { MeshHostResolution } from "./broker-session-wake.js";
 import { HeldComputerAgentConnection, type HeldAgentCall, type HeldAgentReply } from "./computer-use/agent-connection.js";
 import {
   buildComputerSetupUrl,
@@ -18,6 +19,7 @@ import {
 } from "./computer-use/index.js";
 import { ARRANGE_WINDOWS_MAX, WINDOW_SLOTS } from "./computer-use/window-layout.js";
 import { createScoutComputerLauncher, openScoutComputerSetupUrl, type ScoutComputerLauncher } from "./computer-use/launcher.js";
+import { isMeshPeerTrustError, PeerTimeoutError } from "./mesh-peer-client.js";
 import type { OperatorHubStore } from "./operator-hub.js";
 import type { RuntimeHttpRequestLike, RuntimeHttpResponseLike } from "./portable-types.js";
 
@@ -72,6 +74,7 @@ export type HostAgentComputerCaller = {
   agent?: string;
   local?: boolean;
   identityVerified?: boolean;
+  trustedPeer?: boolean;
   policy?: ComputerPolicy;
 };
 
@@ -111,6 +114,7 @@ export type HostAgentComputerDeps = {
 };
 
 export type HostAgentComputer = {
+  computerPolicy?: () => ComputerPolicy;
   /** `route` is "METHOD /v1/host-agent/computer/..."; `input` is the parsed body. */
   handle(route: string, input: unknown, caller?: HostAgentComputerCaller): Promise<HostAgentComputerAnswer>;
   /** Largest request body `route` reads, or undefined when it is not a route. */
@@ -120,6 +124,67 @@ export type HostAgentComputer = {
 };
 
 export const HOST_AGENT_COMPUTER_PREFIX = "/v1/host-agent/computer";
+export const MESH_COMPUTER_RPC_PATH = "/v1/mesh/computer/rpc";
+export const HOSTS_COMPUTER_RPC_PATH = "/v1/hosts/computer/rpc";
+
+/**
+ * Explicit allowlist of Scout Computer sub-routes reachable across trusted
+ * control-tier mesh peers via POST /v1/mesh/computer/rpc (and symmetrically via
+ * local POST /v1/hosts/computer/rpc).
+ *
+ * Host allowance store routes (/allowances, /allowances/remove,
+ * /allowances/remove-all, /allowances/show) are deliberately excluded: peers
+ * must never inspect or mutate the host's local allowance store or policy.
+ */
+export const MESH_COMPUTER_RPC_ALLOWED_ROUTES: ReadonlySet<string> = new Set([
+  // Status / discovery / start
+  "GET /capabilities",
+  "POST /start",
+  "GET /drive/status",
+  "GET /browser-lease/status",
+  "GET /wm/windows",
+  // Leases
+  "POST /drive/begin",
+  "POST /drive/touch",
+  "POST /drive/release",
+  "POST /browser-lease/acquire",
+  "POST /browser-lease/note",
+  "POST /browser-lease/release",
+  // Observe
+  "POST /windows/list",
+  "POST /windows/order",
+  "POST /inspect",
+  "POST /ocr",
+  "POST /screenshot",
+  // Windows & WM
+  "POST /activate",
+  "POST /window/frame",
+  "POST /window/set-frame",
+  "POST /wm/arrange",
+  "POST /wm/stage",
+  "POST /wm/undo",
+  // Act
+  "POST /click",
+  "POST /scroll",
+  "POST /drag",
+  "POST /key",
+  "POST /text",
+  "POST /press",
+  "POST /set-value",
+  "POST /launch",
+  // Agent Screen layers
+  "POST /screen/open",
+  "POST /screen/close",
+  "POST /screen/status",
+  "POST /screen/snapshot",
+  "POST /screen/pip",
+  "POST /screen/place",
+  "POST /screen/focus",
+  "POST /screen/share",
+  "POST /screen/record/start",
+  "POST /screen/record/stop",
+  "POST /record/stop",
+]);
 
 /** Bounds on what crosses this route family in either direction. */
 export const HOST_AGENT_COMPUTER_LIMITS = Object.freeze({
@@ -1168,10 +1233,17 @@ export function createHostAgentComputer(deps: HostAgentComputerDeps = {}): HostA
     caller?: HostAgentComputerCaller,
   ): HostAgentComputerAnswer | null {
     const policy = activePolicy(caller);
-    if (!policy) return null;
+    if (!policy) return caller?.trustedPeer || caller?.local === false
+      ? { status: 403, body: { error: "policy_denied" } }
+      : null;
     const { agent, identityVerified } = callerAgent(input, caller);
     const local = caller?.local ?? true;
-    const verdict = evaluateComputerPolicy(policy, { agent, local, identityVerified }, capability);
+    const verdict = evaluateComputerPolicy(policy, {
+      agent,
+      local,
+      identityVerified,
+      ...(caller?.trustedPeer ? { trustedPeer: true } : {}),
+    }, capability);
     if (verdict.effect === "allow") return null;
     const detail = capability === "live_desktop"
       ? (verdict.identityVerified
@@ -2078,6 +2150,7 @@ export function createHostAgentComputer(deps: HostAgentComputerDeps = {}): HostA
   const local = (route: string) => route.replace(` ${HOST_AGENT_COMPUTER_PREFIX}/`, " /");
 
   return {
+    computerPolicy: deps.policy,
     heldLeaseIds: () => [...secrets.keys()],
     bodyLimit(route) {
       const key = local(route);
@@ -2137,6 +2210,372 @@ export function createHostAgentComputer(deps: HostAgentComputerDeps = {}): HostA
 
 let shared: HostAgentComputer | undefined;
 
+function resolveHostAgentComputer(service?: HostAgentComputer): HostAgentComputer {
+  return service ?? (shared ??= createHostAgentComputer());
+}
+
+function isLocalHostComputerTransport(request: RuntimeHttpRequestLike): boolean {
+  const context = request.transportContext;
+  if (!context || (!["unix-socket", "loopback"].includes(context.transport) || context.guest || context.scoped || context.peer)
+    || request.headers.origin || request.headers["x-openscout-forwarded-node-id"]) {
+    return false;
+  }
+  return true;
+}
+
+type ValidatedComputerRpcRoute =
+  | { ok: true; route: string; fullRoute: string; method: "GET" | "POST" }
+  | { ok: false; status: number; body: HostAgentComputerError };
+
+function validateMeshComputerRpcRoute(rawRoute: unknown): ValidatedComputerRpcRoute {
+  if (typeof rawRoute !== "string" || !rawRoute.trim()) {
+    return {
+      ok: false,
+      status: 400,
+      body: { error: "invalid_params", detail: 'route is required (for example "GET /capabilities" or "POST /click").' },
+    };
+  }
+  if (!MESH_COMPUTER_RPC_ALLOWED_ROUTES.has(rawRoute)) {
+    return {
+      ok: false,
+      status: 403,
+      body: {
+        error: "route_not_allowed",
+        detail: `Computer RPC route "${rawRoute.slice(0, 128)}" is not allowed.`,
+      },
+    };
+  }
+  const method = rawRoute.startsWith("GET ") ? "GET" : "POST";
+  const fullRoute = rawRoute.replace(" ", ` ${HOST_AGENT_COMPUTER_PREFIX}`);
+  return { ok: true, route: rawRoute, fullRoute, method };
+}
+
+function validateRpcSubBody(
+  computer: HostAgentComputer,
+  validated: Extract<ValidatedComputerRpcRoute, { ok: true }>,
+  rawBody: unknown,
+): { ok: true; body: unknown } | { ok: false; status: number; body: HostAgentComputerError } {
+  if (validated.method === "GET") {
+    if (rawBody !== undefined && rawBody !== null) {
+      if (typeof rawBody !== "object" || Array.isArray(rawBody) || Object.keys(rawBody as Record<string, unknown>).length > 0) {
+        return {
+          ok: false,
+          status: 400,
+          body: { error: "invalid_params", detail: `GET computer RPC route "${validated.route}" does not take a request body.` },
+        };
+      }
+    }
+    return { ok: true, body: undefined };
+  }
+  const subBody = rawBody === undefined ? {} : rawBody;
+  if (!subBody || typeof subBody !== "object" || Array.isArray(subBody)) {
+    return {
+      ok: false,
+      status: 400,
+      body: { error: "invalid_params", detail: "body must be a JSON object." },
+    };
+  }
+  const limit = computer.bodyLimit(validated.fullRoute) ?? HOST_AGENT_COMPUTER_LIMITS.bodyBytes;
+  const serializedBytes = Buffer.byteLength(JSON.stringify(subBody), "utf8");
+  if (serializedBytes > limit) {
+    return {
+      ok: false,
+      status: 400,
+      body: { error: "invalid_params", detail: `body exceeds the ${limit}-byte limit for ${validated.route}.` },
+    };
+  }
+  return { ok: true, body: subBody };
+}
+
+const RPC_ENVELOPE_MAX_BYTES = HOST_AGENT_COMPUTER_LIMITS.textBodyBytes + 4_096;
+
+export type MeshComputerRpcRouteContext = {
+  operatorHub?: OperatorHubStore;
+  peerNode?: (keyId: string) => string | undefined;
+};
+
+/**
+ * Serves POST /v1/mesh/computer/rpc (control tier).
+ *
+ * Executes an explicitly allowlisted Scout Computer sub-route on behalf of an
+ * authenticated control-tier mesh peer, enforcing the host's computerPolicy
+ * under the verified `peer:<nodeId|keyId>` identity while keeping local-only
+ * /v1/host-agent/computer/* routes and /allowances/* completely inaccessible.
+ */
+export async function handleMeshComputerRpc(
+  request: RuntimeHttpRequestLike,
+  response: RuntimeHttpResponseLike,
+  url: URL,
+  service?: HostAgentComputer,
+  routeContext?: MeshComputerRpcRouteContext,
+): Promise<boolean> {
+  if (!(request.method === "POST" && url.pathname === "/v1/mesh/computer/rpc")) return false;
+
+  const context = request.transportContext;
+  const peer = context?.peer;
+  if (!context || !peer || context.guest || context.scoped || peer.tier !== "control" || !peer.keyId?.trim() || request.headers.origin) {
+    json(response, 403, { error: "mesh_peer_required", detail: "This route requires an authenticated control-tier mesh peer." });
+    return true;
+  }
+
+  let envelope: unknown;
+  try {
+    envelope = await readRequestBody<unknown>(request, { maxBytes: RPC_ENVELOPE_MAX_BYTES });
+  } catch (error) {
+    badRequest(response, error);
+    return true;
+  }
+  if (!envelope || typeof envelope !== "object" || Array.isArray(envelope)) {
+    json(response, 400, { error: "invalid_params", detail: "The request body must be a JSON object." });
+    return true;
+  }
+
+  const fields = envelope as Record<string, unknown>;
+  const validated = validateMeshComputerRpcRoute(fields.route);
+  if (!validated.ok) {
+    json(response, validated.status, validated.body);
+    return true;
+  }
+
+  const computer = resolveHostAgentComputer(service);
+  const bodyCheck = validateRpcSubBody(computer, validated, fields.body);
+  if (!bodyCheck.ok) {
+    json(response, bodyCheck.status, bodyCheck.body);
+    return true;
+  }
+
+  let policy: ComputerPolicy | undefined;
+  try {
+    policy = routeContext?.operatorHub
+      ? routeContext.operatorHub.computerPolicy()
+      : computer.computerPolicy?.();
+  } catch {
+    // An unavailable host policy cannot authorize a remote request.
+  }
+  if (!policy) {
+    json(response, 403, { error: "policy_denied", detail: "Remote computer access requires a host computer policy." });
+    return true;
+  }
+
+  const peerKeyId = peer.keyId.trim();
+  const peerNodeId = routeContext?.peerNode?.(peerKeyId)?.trim() || undefined;
+  const caller: HostAgentComputerCaller = {
+    local: false,
+    trustedPeer: true,
+    agent: `peer:${peerNodeId || peerKeyId}`,
+    identityVerified: true,
+    policy,
+  };
+
+  const answer = await computer.handle(validated.fullRoute, bodyCheck.body, caller);
+  json(response, 200, { status: answer.status, body: answer.body });
+  return true;
+}
+
+export type HostComputerRpcProxyContext = {
+  operatorHub?: OperatorHubStore;
+  verifiedAgentId?: string;
+  resolveHost?: (host: string) => MeshHostResolution;
+  forwardPeerRpc?: (
+    brokerUrl: string,
+    payload: { route: string; body?: Record<string, unknown> },
+    options: { timeoutMs: number },
+  ) => Promise<{ status: number; body: unknown }>;
+};
+
+function isRpcTimeoutError(error: unknown): boolean {
+  if (error instanceof PeerTimeoutError) return true;
+  if (!error || typeof error !== "object") return false;
+  const name = (error as { name?: unknown }).name;
+  const code = (error as { code?: unknown }).code;
+  return name === "TimeoutError" || name === "AbortError" || code === "ETIMEDOUT" || code === "ABORT_ERR";
+}
+
+/**
+ * Serves POST /v1/hosts/computer/rpc (local tier, loopback/unix-socket only).
+ *
+ * Resolves `host` via `resolveMeshHost`: local host executes symmetrically
+ * against the local HostAgentComputer; trusted reachable peers forward to
+ * `POST /v1/mesh/computer/rpc` with bounded per-request timeouts.
+ */
+export async function handleHostComputerRpc(
+  request: RuntimeHttpRequestLike,
+  response: RuntimeHttpResponseLike,
+  url: URL,
+  service?: HostAgentComputer,
+  routeContext?: HostComputerRpcProxyContext,
+): Promise<boolean> {
+  if (!(request.method === "POST" && url.pathname === "/v1/hosts/computer/rpc")) return false;
+
+  if (!isLocalHostComputerTransport(request)) {
+    json(response, 403, { error: "local_only" });
+    return true;
+  }
+
+  let envelope: unknown;
+  try {
+    envelope = await readRequestBody<unknown>(request, { maxBytes: RPC_ENVELOPE_MAX_BYTES });
+  } catch (error) {
+    badRequest(response, error);
+    return true;
+  }
+  if (!envelope || typeof envelope !== "object" || Array.isArray(envelope)) {
+    json(response, 400, { error: "invalid_params", detail: "The request body must be a JSON object." });
+    return true;
+  }
+
+  const fields = envelope as Record<string, unknown>;
+  const rawHost = fields.host;
+  if (typeof rawHost !== "string" || !rawHost.trim() || rawHost.length > 256 || /[\u0000-\u001f\u007f]/.test(rawHost)) {
+    json(response, 400, { error: "invalid_params", detail: "host is required." });
+    return true;
+  }
+  const host = rawHost.trim();
+
+  const validated = validateMeshComputerRpcRoute(fields.route);
+  if (!validated.ok) {
+    json(response, validated.status, validated.body);
+    return true;
+  }
+
+  const rawTimeout = fields.timeoutMs;
+  if (rawTimeout !== undefined && (typeof rawTimeout !== "number" || !Number.isFinite(rawTimeout) || rawTimeout <= 0)) {
+    json(response, 400, { error: "invalid_params", detail: "timeoutMs must be a positive number." });
+    return true;
+  }
+  const timeoutMs = Math.min(Math.max(Math.round(rawTimeout ?? 15_000), 1_000), 60_000);
+
+  const computer = resolveHostAgentComputer(service);
+  const bodyCheck = validateRpcSubBody(computer, validated, fields.body);
+  if (!bodyCheck.ok) {
+    json(response, bodyCheck.status, bodyCheck.body);
+    return true;
+  }
+
+  if (!routeContext?.resolveHost) {
+    json(response, 503, { error: "mesh_host_resolution_unavailable", detail: "Mesh host resolution is unavailable on this runtime." });
+    return true;
+  }
+
+  const resolution = routeContext.resolveHost(host);
+  if (resolution.kind === "local") {
+    const headerAgent = typeof request.headers["x-openscout-agent"] === "string"
+      ? request.headers["x-openscout-agent"].trim()
+      : undefined;
+    const localCaller: HostAgentComputerCaller = {
+      local: true,
+      agent: routeContext.verifiedAgentId ?? headerAgent,
+      identityVerified: Boolean(routeContext.verifiedAgentId),
+      ...(routeContext.operatorHub ? { policy: routeContext.operatorHub.computerPolicy() } : {}),
+    };
+    const answer = await computer.handle(validated.fullRoute, bodyCheck.body, localCaller);
+    json(response, 200, { status: answer.status, body: answer.body });
+    return true;
+  }
+
+  if (resolution.kind === "unknown") {
+    json(response, 400, {
+      error: "host_unknown",
+      detail: `No mesh host matches "${host}".${resolution.knownHosts.length ? ` Known hosts: ${resolution.knownHosts.join(", ")}.` : ""}`,
+      knownHosts: resolution.knownHosts,
+    });
+    return true;
+  }
+
+  if (resolution.kind === "ambiguous") {
+    json(response, 400, {
+      error: "host_ambiguous",
+      detail: `Host "${host}" matches more than one mesh machine (${resolution.nodes.map((node) => node.id).join(", ")}). Use the exact node id.`,
+      candidates: resolution.nodes.map((node) => ({ id: node.id, name: node.name })),
+    });
+    return true;
+  }
+
+  if (resolution.kind === "not_trusted") {
+    json(response, 403, {
+      error: "host_not_trusted",
+      detail: `Host "${host}" (${resolution.node.id}) is in the mesh but not an enrolled trusted peer. Enroll it with \`scout mesh enroll\`.`,
+      nodeId: resolution.node.id,
+    });
+    return true;
+  }
+
+  if (resolution.kind === "unreachable" || !resolution.node.brokerUrl) {
+    json(response, 503, {
+      error: "host_unreachable",
+      retryable: true,
+      detail: `Host "${host}" (${resolution.node.id}) is currently unreachable.`,
+      nodeId: resolution.node.id,
+    });
+    return true;
+  }
+
+  if (!routeContext.forwardPeerRpc) {
+    json(response, 503, {
+      error: "mesh_computer_proxy_unavailable",
+      detail: "Remote computer RPC forwarding is unavailable on this runtime.",
+    });
+    return true;
+  }
+
+  try {
+    const forwarded = await routeContext.forwardPeerRpc(
+      resolution.node.brokerUrl,
+      {
+        route: validated.route,
+        ...(validated.method === "POST" ? { body: bodyCheck.body as Record<string, unknown> } : {}),
+      },
+      { timeoutMs },
+    );
+    if (!forwarded || typeof forwarded !== "object" || !Number.isInteger(forwarded.status) || forwarded.status < 200 || forwarded.status > 599) {
+      json(response, 502, {
+        error: "invalid_peer_response",
+        detail: `Host "${host}" returned an invalid computer RPC response.`,
+      });
+      return true;
+    }
+    json(response, 200, { status: forwarded.status, body: forwarded.body });
+    return true;
+  } catch (error) {
+    if (isRpcTimeoutError(error)) {
+      json(response, 504, {
+        error: "peer_timeout",
+        retryable: true,
+        detail: `Host "${host}" did not answer computer RPC within ${timeoutMs}ms.`,
+      });
+      return true;
+    }
+    if (isMeshPeerTrustError(error)) {
+      json(response, 403, {
+        error: "peer_trust_error",
+        detail: error instanceof Error ? error.message : String(error),
+      });
+      return true;
+    }
+    const message = error instanceof Error ? error.message : String(error);
+    if (/\breturned (?:401|403):/.test(message)) {
+      json(response, 403, {
+        error: "peer_rejected",
+        detail: `Host "${host}" rejected computer RPC: ${message}`,
+      });
+      return true;
+    }
+    if (/\breturned 404:/.test(message)) {
+      json(response, 503, {
+        error: "peer_computer_rpc_unsupported",
+        detail: `Host "${host}" does not support mesh computer RPC; update Scout on that machine.`,
+      });
+      return true;
+    }
+    json(response, 503, {
+      error: "peer_unreachable",
+      retryable: true,
+      detail: `Failed to forward computer RPC to host "${host}": ${message}`,
+    });
+    return true;
+  }
+}
+
 /**
  * Serves /v1/host-agent/computer/*. Local only, by the same rule as the
  * terminal routes: this acts on the machine's own desktop, so no remote,
@@ -2162,12 +2601,10 @@ export async function handleHostAgentComputerRoute(
   const arranges = request.method === "POST" && (url.pathname === "/v1/host-agent/computer/wm/arrange" || url.pathname === "/v1/host-agent/computer/wm/stage" || url.pathname === "/v1/host-agent/computer/wm/undo");
   if (!(starts || reads || allowances || drives || observes || windows || acts || screens || arranges)) return false;
 
-  const context = request.transportContext;
-  if (!context || (!["unix-socket", "loopback"].includes(context.transport) || context.guest || context.scoped || context.peer)
-    || request.headers.origin || request.headers["x-openscout-forwarded-node-id"]) {
+  if (!isLocalHostComputerTransport(request)) {
     json(response, 403, { error: "local_only" }); return true;
   }
-  const computer = service ?? (shared ??= createHostAgentComputer());
+  const computer = resolveHostAgentComputer(service);
   const route = `${request.method} ${url.pathname}`;
   let input: unknown;
   if (request.method === "POST") {

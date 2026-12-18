@@ -68,6 +68,16 @@ describe("parseSendCommandOptions", () => {
 });
 
 describe("parseAskCommandOptions", () => {
+  test("a Radar UUID and its explicit session route deduplicate before fan-out and avoid a new session", () => {
+    const id = "019251b8-10cf-7abc-a123-000000000001";
+    const parsed = parseAskCommandOptions(["--to", id, "--to", `session:${id}`, "--harness", "codex", "hello"], "/tmp");
+    expect(parsed.targetLabel).toBe(`session:${id}`);
+    expect(new Set(parsed.targets).size).toBe(1);
+    expect(parsed.session).toBeUndefined();
+    const mixed = parseAskCommandOptions(["--to", "agent:worker", "--to", id, "--harness", "codex", "hello"], "/tmp");
+    expect(mixed.session).toBeUndefined();
+  });
+
   test("parses remote --on/--host routes and rejects missing --project or mixed targets", () => {
     expect(
       parseAskCommandOptions(
@@ -145,6 +155,8 @@ describe("parseAskCommandOptions", () => {
       [["--effort", "high", "--profile", "Opus", "review", "this"], "/tmp/workspace", { runtimeProfile: "opus", reasoningEffort: "high" }],
       [["--reasoning-effort=xhigh", "--profile", "Fable", "review", "this"], "/tmp/workspace", { runtimeProfile: "fable", reasoningEffort: "xhigh" }],
       [["--profile", "Grok", "--effort", "high", "review", "this"], "/tmp/workspace", { runtimeProfile: "grok", reasoningEffort: "high" }],
+      // A user profile (execute profiles.add) passes through; the runtime knows the list.
+      [["--profile", "Review Bot", "check", "this"], "/tmp/workspace", { runtimeProfile: "review-bot", message: "check this" }],
       [["--profile", "Fable", "--prompt-file=review.md"], "/tmp/workspace", { runtimeProfile: "fable", message: "", promptFile: "/tmp/workspace/review.md" }],
       [["--to", "composer-review", "--prompt-file=fix.md"], "/tmp/workspace", { targetLabel: "composer-review", message: "", promptFile: "/tmp/workspace/fix.md" }],
       [["--to", "hudson", "--body-file", "/tmp/handoff.md"], "/tmp/workspace", { promptFile: "/tmp/handoff.md" }],

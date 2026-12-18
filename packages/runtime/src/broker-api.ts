@@ -679,6 +679,7 @@ function senderClaimField(path: string, body: Record<string, unknown>): string |
     case "/v1/flights":
     case "/v1/invocations":
     case "/v1/deliver":
+    case "/v1/execute":
     case "/v1/skills/run": return "requesterId";
   }
   if (/^\/v1\/roles\/assignments\/[^/]+\/revoke$/.test(path)) return "revokedById";

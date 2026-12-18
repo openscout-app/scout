@@ -88,11 +88,11 @@ describe("local MCP profiles", () => {
     expect(bareQuery.includes("scua_act")).toBe(true);
   });
 
-  test("lean profile exposes 5 tools, derives full read-only queryGrants, composes cleanly, and generates byte-stable grant-accurate descriptions", () => {
+  test("lean profile exposes 6 tools, derives full read-only queryGrants, composes cleanly, and generates byte-stable grant-accurate descriptions", () => {
     const lean = resolveLocalMcpProfile("lean");
     expect(lean.name).toBe("lean");
     expect(LEAN_PROFILE_TOOLS).toEqual([...SCOUT_MCP_LOCAL_LEAN_TOOLS]);
-    expect(LEAN_PROFILE_TOOLS).toEqual(["ask", "reply", "wait", "show", "query"]);
+    expect(LEAN_PROFILE_TOOLS).toEqual(["ask", "reply", "wait", "show", "execute", "query"]);
     for (const tool of LEAN_PROFILE_TOOLS) expect(lean.includes(tool)).toBe(true);
     for (const hidden of ["whoami", "agent_search", "session_radar", "flight_get", "providers", "scua_act"]) {
       expect(lean.includes(hidden)).toBe(false);
@@ -138,10 +138,10 @@ describe("local MCP profiles", () => {
     expect(whoamiOnlyDesc).not.toContain("scout.address.list()");
   });
 
-  test("tasks compositions include app-only scout_board_snapshot while standalone lean stays at 5 tools", () => {
+  test("tasks compositions include app-only scout_board_snapshot while standalone lean stays at 6 tools", () => {
     const lean = describeLocalMcpProfile("lean", {});
-    expect(lean.toolCount).toBe(5);
-    expect(lean.tools).toEqual(["ask", "query", "reply", "show", "wait"]);
+    expect(lean.toolCount).toBe(6);
+    expect(lean.tools).toEqual(["ask", "execute", "query", "reply", "show", "wait"]);
     expect(lean.tools).not.toContain("scout_board_snapshot");
 
     for (const profileName of ["lean,tasks", "lean,apps,tasks", "lean,board,tasks"]) {

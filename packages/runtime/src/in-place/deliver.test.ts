@@ -220,13 +220,13 @@ describe("innermostProcessHost", () => {
 });
 
 describe("resolveInPlaceOrder", () => {
-  test("defaults to herdr, orca, rex, tmux, t3, channel, terminal", () => {
-    expect(resolveInPlaceOrder({})).toEqual(["herdr", "orca", "rex", "tmux", "t3", "channel", "terminal"]);
+  test("defaults to protocol hosts before terminal and desktop input", () => {
+    expect(resolveInPlaceOrder({})).toEqual(["t3", "channel", "herdr", "orca", "rex", "tmux", "terminal"]);
   });
 
   test("a partial override moves named hosts first and keeps the rest", () => {
-    expect(resolveInPlaceOrder({ OPENSCOUT_IN_PLACE_ORDER: "orca, bogus" })).toEqual(["orca", "herdr", "rex", "tmux", "t3", "channel", "terminal"]);
-    expect(resolveInPlaceOrder({ OPENSCOUT_IN_PLACE_ORDER: "lattices,tmux" })).toEqual(["terminal", "tmux", "herdr", "orca", "rex", "t3", "channel"]);
+    expect(resolveInPlaceOrder({ OPENSCOUT_IN_PLACE_ORDER: "orca, bogus" })).toEqual(["orca", "t3", "channel", "herdr", "rex", "tmux", "terminal"]);
+    expect(resolveInPlaceOrder({ OPENSCOUT_IN_PLACE_ORDER: "lattices,tmux" })).toEqual(["terminal", "tmux", "t3", "channel", "herdr", "orca", "rex"]);
   });
 });
 

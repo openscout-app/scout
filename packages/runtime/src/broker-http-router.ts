@@ -1,3 +1,4 @@
+import type { SteerOptions, SteerReceipt } from "./broker-steer.js";
 import {
   intakeTerminalSession,
   parseTerminalSessionIntakeInput,
@@ -45,11 +46,17 @@ import { DEFINED_OPERATIONS, dispatchOperationHttp } from "./operations/index.js
 import type { RoomConveneService } from "./room-convene-service.js";
 import { readHerdrWorkspaces, type HerdrWorkspacesReadDeps } from "./broker-herdr-workspaces-read.js";
 import { focusHostAgentTerminal, readHostAgentTerminals, type HostAgentTerminalsDeps } from "./broker-host-agent-terminals.js";
-import { handleHostAgentComputerRoute, type HostAgentComputer } from "./broker-host-agent-computer.js";
+import {
+  handleHostAgentComputerRoute,
+  handleHostComputerRpc,
+  handleMeshComputerRpc,
+  type HostAgentComputer,
+  type HostComputerRpcProxyContext,
+} from "./broker-host-agent-computer.js";
 import { createRepoDiffReadHandler, type RepoDiffRead } from "./broker-repo-diff-read.js";
 import { readProviderQuotas, summarizeLocalHarnessReadiness } from "./broker-provider-quota-read.js";
 import { redactSecretsDeep } from "@openscout/agent-sessions/secret-redaction";
-import type { MeshProjectSessionStartInput } from "./broker-session-wake.js";
+import { resolveMeshHost, type MeshProjectSessionStartInput } from "./broker-session-wake.js";
 import { ASSISTANT_CLAIM_HEADER } from "./broker-assistant-claims.js";
 import { extractTraceContextFromHeaders, withTraceSpan } from "./trace-context.js";
 import { handleAttachmentRoute, executeHostAttachmentRead, ATTACHMENT_READ_PATH, type AttachmentHttpDeps } from "./broker-attachments-http.js";
@@ -73,11 +80,14 @@ import { BrokerBusyError } from "./broker-storage-pressure.js";
 import { brokerAttributionFor, brokerAttributionFromMetadata, brokerAttributionParentForRef, brokerAttributionRequiresOperator, brokerPersonActorIds, SenderUnverifiedError } from "./broker-attribution.js";
 import { createHash } from "node:crypto";
 import { BrokerRequestReceipts, ProvenRequestFailure } from "./broker-request-receipts.js";
+import { ExecuteOperationError, ExecuteRegistry, parseExecuteRequest } from "./execute-operations.js";
+import { createProfileExecuteOperations } from "./execute-profile-operations.js";
 import { hasRetiredEndpointRegistration } from "./broker-endpoint-selection.js";
 import { handleBrokerAccessRoute, type BrokerAccessHttpDeps } from "./broker-access-http-routes.js";
 import { handleBrokerMcpEvents } from "./broker-mcp-event-routes.js";
 import type { BrokerMcpEvents } from "./broker-mcp-events.js";
 import { handleBrokerMeshApprovalsRoute, type MeshApprovalsHttpDeps } from "./mesh-approvals.js";
+import { handleBrokerMeshPeerLinkRoute, type MeshPeerLinkHttpDeps } from "./mesh-peer-link.js";
 import type { IntegrationSlackEvents } from "./integration-slack-events.js";
 import type { IntegrationSlackDeliveryService } from "./integration-slack-delivery.js";
 import { BrokerIntegrationSetupService, IntegrationSetupError } from "./broker-integration-setup.js";
@@ -413,6 +423,8 @@ export type BrokerHttpRouterDeps = {
   hostAgentTerminals?: HostAgentTerminalsDeps;
   /** Computer use through the Scout Computer agent (/v1/host-agent/computer/*). */
   hostAgentComputer?: HostAgentComputer;
+  /** Host resolution and peer forwarding for POST /v1/hosts/computer/rpc. */
+  hostComputerProxy?: Pick<HostComputerRpcProxyContext, "resolveHost" | "forwardPeerRpc">;
   host: string;
   port: number;
   nodeId: string;
@@ -422,6 +434,8 @@ export type BrokerHttpRouterDeps = {
   runtime: BrokerHttpRuntime;
   attributionSnapshot?: () => RuntimeSnapshot;
   requestReceipts?: BrokerRequestReceipts;
+  /** Actions reachable through `execute`. Defaults to Scout's built-in operations. */
+  executeRegistry?: ExecuteRegistry;
   readFlight?: (id: string) => Promise<FlightRecord | undefined>;
   cancelFlight?: (
     id: string,
@@ -442,9 +456,9 @@ export type BrokerHttpRouterDeps = {
   >;
   steerFlight?: (
     id: string,
-    options: { prompt: string; requesterId?: string; allowRemoteForward: boolean },
+    options: SteerOptions,
   ) => Promise<
-    | {
+    | SteerReceipt & {
         ok: true;
         steered: true;
         flightId: string;
@@ -494,9 +508,9 @@ export type BrokerHttpRouterDeps = {
   >;
   steerSession?: (
     id: string,
-    options: { prompt: string; host?: string; allowRemoteForward: boolean },
+    options: SteerOptions & { host?: string },
   ) => Promise<
-    | {
+    | SteerReceipt & {
         ok: true;
         steered: true;
         sessionId: string;
@@ -524,6 +538,8 @@ export type BrokerHttpRouterDeps = {
   mcpEvents?: BrokerMcpEvents;
   /** Cross-machine approvals: share this machine's with chosen peers, watch theirs. */
   meshApprovals?: MeshApprovalsHttpDeps;
+  /** Fleet replication: serve this node's shared Spine changes, report peer links and the mirror. */
+  meshPeerLinks?: MeshPeerLinkHttpDeps;
   permissionService?: BrokerPermissionService;
   /** Where the permission rules and their record live; defaults to the operator's own files. */
   permissionFiles?: { policyPath: string; auditPath: string; credentialsPath?: string };
@@ -559,6 +575,8 @@ export type BrokerHttpRouterDeps = {
   /** Absent in hosts that do not tail transcripts; the route then answers 404. */
   readTailSessionUsage?: (sessionRefs: readonly string[]) => Promise<TailSessionUsageReply>;
   /** Proxy `GET /v1/tail/recent?nodeId=<remoteNodeId>` to a trusted remote peer's `/v1/mesh/tail/recent`. */
+  harnessLogin?: ReturnType<typeof import("./broker-harness-login.js").createHarnessLoginManager>;
+  proxyHarnessLogin?: (nodeId: string, path: string, body?: Record<string, unknown>) => Promise<{ status: number; body: unknown }>;
   proxyRemoteTailRecent?: (remoteNodeId: string, url: URL) => Promise<{ status: number; body: unknown }>;
   nudgeHarnessTopologyScan: () => unknown | Promise<unknown>;
   deliveryHttpService: BrokerDeliveryHttpService;
@@ -695,9 +713,14 @@ export type BrokerHttpRouterDeps = {
      */
     peers: {
       listTrustedPeers: () => TrustedPeerRecord[];
+      /** Keys on hold: kept for the operator to restore or revoke. Absent on older stores. */
+      listHeldTrustedPeers?: () => TrustedPeerRecord[];
       trustedPeer: (keyId: string) => TrustedPeerRecord | undefined;
-      upsertTrustedPeer: (peer: TrustedPeerRecord) => void;
+      /** With `supersede` (an enrollment), puts the node's other keys on hold and returns their key IDs. */
+      upsertTrustedPeer: (peer: TrustedPeerRecord, options?: { supersede?: boolean }) => string[] | void;
       revokeTrustedPeer: (keyId: string, at: number) => boolean;
+      /** Takes a key off hold; false when it is not on hold. */
+      restoreTrustedPeer?: (keyId: string) => boolean;
     } | null;
   };
   /**
@@ -917,6 +940,7 @@ export function createBrokerHttpRouter(
   } = deps;
 
   const requestReceipts = deps.requestReceipts ?? new BrokerRequestReceipts();
+  const executeRegistry = deps.executeRegistry ?? new ExecuteRegistry(createProfileExecuteOperations());
   const readRepoDiff = createRepoDiffReadHandler(deps.readRepoDiff);
   const readSessionMaterials = createSessionMaterialsRead({ nodeId, readCache: deps.readObservedSessionCache,
     readEndpoints: runtime.peek ? () => runtime.peek!().endpoints : undefined });
@@ -1630,9 +1654,42 @@ export function createBrokerHttpRouter(
     const result = await focusHostAgentTerminal(deps.hostAgentTerminals ?? {}, input);
     json(response, result.status, result.body); return;
   }
-  if (await handleHostAgentComputerRoute(request, response, url, deps.hostAgentComputer, {
+  if (url.pathname.startsWith("/v1/host-agent/computer/") && await handleHostAgentComputerRoute(request, response, url, deps.hostAgentComputer, {
     operatorHub: deps.operatorHub,
     verifiedAgentId: access.claims?.agentId,
+  })) return;
+  if (url.pathname === "/v1/mesh/computer/rpc" && await handleMeshComputerRpc(request, response, url, deps.hostAgentComputer, {
+    operatorHub: deps.operatorHub,
+    peerNode: (keyId) => {
+      const fromAttachments = deps.attachments?.peerNode?.(keyId);
+      if (fromAttachments) return fromAttachments;
+      const peer = meshTrust?.peers?.trustedPeer(keyId);
+      return peer && !peer.revokedAt && (!peer.expiresAt || peer.expiresAt > Date.now()) ? peer.nodeId : undefined;
+    },
+  })) return;
+  if (url.pathname === "/v1/hosts/computer/rpc" && await handleHostComputerRpc(request, response, url, deps.hostAgentComputer, {
+    operatorHub: deps.operatorHub,
+    verifiedAgentId: access.claims?.agentId,
+    resolveHost: deps.hostComputerProxy?.resolveHost ?? (
+      typeof runtime.snapshot === "function"
+        ? (hostName) => {
+            const snapshot = runtime.snapshot();
+            const trustedNodeIds = new Set(
+              (meshTrust?.peers?.listTrustedPeers() ?? [])
+                .filter((peer) => !peer.revokedAt && (!peer.expiresAt || peer.expiresAt > Date.now()))
+                .flatMap((peer) => peer.nodeId ? [peer.nodeId] : []),
+            );
+            return resolveMeshHost({
+              host: hostName,
+              localNode: snapshot.nodes[nodeId],
+              nodes: Object.values(snapshot.nodes).filter((node) => !meshId || node.meshId === meshId),
+              trustedNodeIds,
+              isReachable: (node) => Boolean(node.brokerUrl),
+            });
+          }
+        : undefined
+    ),
+    forwardPeerRpc: deps.hostComputerProxy?.forwardPeerRpc,
   })) return;
   if (url.pathname === "/v1/assistant-claims" || url.pathname.startsWith("/v1/assistant-claims/")) {
     if (request.transportContext?.transport === "remote" || request.transportContext?.guest || request.headers.origin || request.headers["x-openscout-forwarded-node-id"]) { json(response, 403, { error: "local_only" }); return; }
@@ -2064,6 +2121,9 @@ export function createBrokerHttpRouter(
 
   if (url.pathname.startsWith("/v1/mesh/approvals/") || url.pathname.startsWith("/v1/approvals/remote")) {
     if (await handleBrokerMeshApprovalsRoute(request, response, url, method, deps.meshApprovals ?? {})) return;
+  }
+  if (url.pathname === "/v1/mesh/changes/stream" || url.pathname.startsWith("/v1/mesh/peer-")) {
+    if (await handleBrokerMeshPeerLinkRoute(request, response, url, method, deps.meshPeerLinks ?? {})) return;
   }
   if (method === "GET" && url.pathname === "/v1/mesh/diagnostics") {
     const context = request.transportContext;
@@ -3082,13 +3142,48 @@ export function createBrokerHttpRouter(
     // Scout 0.7.2: say per peer whether its ML-DSA-65 key is on file, and
     // which peers were refused for being classical-only, with the upgrade.
     const postQuantum = postQuantumStatusWithPairing();
+    const withPostQuantum = (peer: TrustedPeerRecord) => ({
+      ...peer,
+      postQuantum: Boolean(trustedPeerPqSigningKey(peer.metadata)),
+    });
     json(response, 200, {
-      peers: meshTrust.peers.listTrustedPeers().map((peer) => ({
-        ...peer,
-        postQuantum: Boolean(trustedPeerPqSigningKey(peer.metadata)),
-      })),
+      peers: meshTrust.peers.listTrustedPeers().map(withPostQuantum),
+      // Keys on hold are listed apart, so older clients reading `peers` never
+      // take one for a key in use.
+      held: (meshTrust.peers.listHeldTrustedPeers?.() ?? []).map(withPostQuantum),
       postQuantum,
     });
+    return;
+  }
+
+  if (method === "POST" && url.pathname === "/v1/trust/restore") {
+    if (!meshTrust) {
+      notFound(response);
+      return;
+    }
+    if (denyRemoteMutation()) return;
+    if (!meshTrust.peers?.restoreTrustedPeer) {
+      trustPersistenceUnavailable(response);
+      return;
+    }
+    try {
+      const body = await readRequestBody<{ keyId: string }>(request);
+      const keyId = normalizeTrustKeyId(body.keyId);
+      if (!keyId) {
+        badRequest(response, "keyId must be the full 64-char lowercase SHA-256 hex key ID");
+        return;
+      }
+      if (!meshTrust.peers.restoreTrustedPeer(keyId)) {
+        json(response, 404, {
+          error: "not_on_hold",
+          detail: "no trusted peer key on hold with that key ID",
+        });
+        return;
+      }
+      json(response, 200, { keyId, state: "restored" });
+    } catch (error) {
+      badRequest(response, error);
+    }
     return;
   }
 
@@ -3120,7 +3215,7 @@ export function createBrokerHttpRouter(
       if (!revoked) {
         json(response, 404, {
           error: "unknown_peer",
-          detail: "no active trusted peer with that key ID",
+          detail: "no active or held trusted peer with that key ID",
         });
         return;
       }
@@ -3210,8 +3305,9 @@ export function createBrokerHttpRouter(
           ...(tlsPin ? { tlsSpkiFingerprint: tlsPin } : {}),
           ...(pqKey ? { metadata: { [TRUSTED_PEER_PQ_KEY_METADATA]: pqKey } } : {}),
         };
-        meshTrust.peers.upsertTrustedPeer(peer);
-        json(response, 200, { peer });
+        // An enrollment: a node trusted again under a new key puts its old one on hold.
+        const superseded = meshTrust.peers.upsertTrustedPeer(peer, { supersede: true }) ?? [];
+        json(response, 200, { peer, ...(superseded.length > 0 ? { superseded } : {}) });
         return;
       }
       const existing = meshTrust.peers.trustedPeer(keyId);
@@ -4888,6 +4984,69 @@ export function createBrokerHttpRouter(
     json(response, result.status, result.body); return;
   }
 
+  const mayUseControlRoute = (peer: boolean) => {
+    const ctx = request.transportContext;
+    if (!ctx || ctx.guest || ctx.scoped || request.headers.origin !== undefined) return false;
+    return peer ? ctx.peer?.tier === "control"
+      : ["unix-socket", "loopback"].includes(ctx.transport) && !ctx.peer && !forwardedNodeId;
+  };
+  async function handleLogin(action: "start" | "status" | "callback" | "cancel", id = "") {
+    const mesh = url.pathname.startsWith("/v1/mesh/");
+    if (!mayUseControlRoute(mesh) || access.restricted()) {
+      json(response, 403, { error: "forbidden" }); return;
+    }
+    response.setHeader?.("Cache-Control", "no-store");
+    try {
+      if (action !== "start" && !/^[a-f0-9-]{36}$/.test(id)) throw new TypeError();
+      const body = method === "POST" ? await readRequestBody<Record<string, unknown>>(request, { maxBytes: 8192 }) : {};
+      if (!body || typeof body !== "object" || Array.isArray(body)) throw new TypeError();
+      // Do not proxy arbitrary fields or credential payloads across the mesh.
+      const allowed = action === "start" ? ["host", "harness", "console", "claudeai", "sso", "email", "force"]
+        : action === "callback" ? ["host", "code", "state"] : ["host"];
+      if (Object.keys(body).some(key => !allowed.includes(key))) throw new TypeError();
+      if (body.force !== undefined && typeof body.force !== "boolean") throw new TypeError();
+      if (action === "start" && body.harness !== "claude" && body.harness !== "codex") throw new TypeError();
+      if (action === "callback" && (typeof body.code !== "string" || typeof body.state !== "string")) throw new TypeError();
+      const host = method === "GET" ? url.searchParams.get("host") ?? undefined : body.host;
+      if (host !== undefined) {
+        if (mesh || typeof host !== "string" || !host.trim()) throw new TypeError();
+        const target = deps.hostComputerProxy?.resolveHost?.(host);
+        if (target?.kind !== "local") {
+          if (target?.kind !== "peer" || !deps.proxyHarnessLogin) {
+            json(response, 403, { error: target?.kind ?? "unknown_host" }); return;
+          }
+          delete body.host;
+          const result = await deps.proxyHarnessLogin(target.node.id, "/v1/mesh" + url.pathname.slice(3), method === "POST" ? body : undefined);
+          json(response, result.status, result.body); return;
+        }
+      }
+      const login = deps.harnessLogin;
+      if (!login) { json(response, 503, { error: "login_unavailable" }); return; }
+      const result = action === "start" ? await login.start(body)
+        : action === "status" ? login.status(id)
+        : action === "cancel" ? login.cancel(id) : await login.deliverCallback(id, body);
+      json(response, 200, result);
+    } catch (error) {
+      if (error instanceof TypeError || error instanceof SyntaxError) json(response, 400, { error: "invalid_login_request" });
+      else if (error instanceof Error && "code" in error && error.code === "already_signed_in") json(response, 409, { error: "already_signed_in" });
+      else json(response, 409, { error: "login_conflict" });
+    }
+  }
+  if (method === "POST" && url.pathname === "/v1/harnesses/login/start") return handleLogin("start");
+  const localStatusLogin = method === "GET" ? url.pathname.match(/^\/v1\/harnesses\/login\/([^/]+)$/) : null;
+  if (localStatusLogin) return handleLogin("status", localStatusLogin[1]);
+  const localCallbackLogin = method === "POST" ? url.pathname.match(/^\/v1\/harnesses\/login\/([^/]+)\/callback$/) : null;
+  if (localCallbackLogin) return handleLogin("callback", localCallbackLogin[1]);
+  const localCancelLogin = method === "POST" ? url.pathname.match(/^\/v1\/harnesses\/login\/([^/]+)\/cancel$/) : null;
+  if (localCancelLogin) return handleLogin("cancel", localCancelLogin[1]);
+  if (method === "POST" && url.pathname === "/v1/mesh/harnesses/login/start") return handleLogin("start");
+  const controlStatusLogin = method === "GET" ? url.pathname.match(/^\/v1\/mesh\/harnesses\/login\/([^/]+)$/) : null;
+  if (controlStatusLogin) return handleLogin("status", controlStatusLogin[1]);
+  const controlCallbackLogin = method === "POST" ? url.pathname.match(/^\/v1\/mesh\/harnesses\/login\/([^/]+)\/callback$/) : null;
+  if (controlCallbackLogin) return handleLogin("callback", controlCallbackLogin[1]);
+  const controlCancelLogin = method === "POST" ? url.pathname.match(/^\/v1\/mesh\/harnesses\/login\/([^/]+)\/cancel$/) : null;
+  if (controlCancelLogin) return handleLogin("cancel", controlCancelLogin[1]);
+
   // Pure public adapter observation; never refreshes private provider dashboards.
   if (method === "GET" && url.pathname === "/v1/provider-quotas") {
     if (request.transportContext?.transport === "remote" || request.transportContext?.guest) {
@@ -4923,6 +5082,52 @@ export function createBrokerHttpRouter(
   if (method === "GET" && url.pathname === "/v1/observed-sessions/brief") {
     if (request.transportContext?.transport === "remote" || request.transportContext?.guest) { json(response, 403, { error: "forbidden" }); return; }
     const result = await readSessionBrief(url); json(response, result.status, result.body); return;
+  }
+
+  // `execute`: Scout's one generic action verb. `GET` lists the operations;
+  // `POST { op, args?, dryRun?, requestId?, requesterId? }` runs one. Local
+  // callers only, like the brief: no remote, guest, scoped, peer or browser.
+  const executeCallerRefused = (): boolean => {
+    const tc = request.transportContext;
+    return !tc
+      || tc.transport === "remote"
+      || Boolean(tc.guest)
+      || Boolean(tc.scoped)
+      || Boolean(tc.peer)
+      || request.headers["x-openscout-forwarded-node-id"] !== undefined
+      || request.headers["forwarded"] !== undefined
+      || request.headers["x-forwarded-for"] !== undefined
+      || request.headers["origin"] !== undefined;
+  };
+  if (method === "GET" && url.pathname === "/v1/execute") {
+    if (executeCallerRefused()) { json(response, 403, { error: "forbidden" }); return; }
+    json(response, 200, executeRegistry.catalog());
+    return;
+  }
+  if (method === "POST" && url.pathname === "/v1/execute") {
+    if (executeCallerRefused()) { json(response, 403, { error: "forbidden" }); return; }
+    try {
+      const body = await readRequestBody<Record<string, unknown>>(request, { maxBytes: 64 * 1024 });
+      const { requesterId, ...rest } = (body && typeof body === "object" && !Array.isArray(body) ? body : {}) as Record<string, unknown>;
+      if (requesterId !== undefined && typeof requesterId !== "string") {
+        throw new ExecuteOperationError("invalid_request", "requesterId must be a string", { field: "requesterId" });
+      }
+      const executeRequest = parseExecuteRequest(rest);
+      const actorId = attributedActorId(requesterId as string | undefined);
+      const context = { actorId, operator: brokerAttributionRequiresOperator(request.transportContext) };
+      const run = () => executeRegistry.run(executeRequest, context);
+      // A requestId makes a write safe to retry: the same key and content return
+      // the first outcome instead of running again. Dry runs never reserve a key.
+      const result = executeRequest.requestId && !executeRequest.dryRun
+        ? await requestReceipts.run(actorId, executeRequest.requestId, `execute:${executeRequest.op.trim()}`, { op: executeRequest.op.trim(), args: executeRequest.args ?? {} }, run)
+        : await run();
+      json(response, 200, result);
+    } catch (error) {
+      if (error instanceof ExecuteOperationError) { json(response, error.status, error.toJSON()); return; }
+      if (error instanceof SenderUnverifiedError) { json(response, 403, { ok: false, error: "sender_unverified", message: error.message }); return; }
+      badRequest(response, error);
+    }
+    return;
   }
 
   if (method === "GET" && url.pathname === "/v1/brief") {
@@ -5055,11 +5260,26 @@ export function createBrokerHttpRouter(
     return;
   }
 
+  const steerAttribution = (mesh: boolean): SteerOptions["attribution"] | undefined => {
+    if (!mayUseControlRoute(mesh) || access.restricted()) return;
+    const context = request.transportContext;
+    if (mesh) {
+      if (!context?.peer?.keyId) return;
+      return brokerAttributionFor({ context, unverifiedPeer: true });
+    }
+    if (!brokerAttributionRequiresOperator(context)) return;
+    return { actorId: operatorActorId, rootActorId: operatorActorId, source: "local-admin" };
+  };
   const flightSteerMatch = method === "POST" ? url.pathname.match(/^\/v1\/flights\/([^/]+)\/steer$/) : null;
   const meshFlightSteerMatch = method === "POST" ? url.pathname.match(/^\/v1\/mesh\/flights\/([^/]+)\/steer$/) : null;
   const activeFlightSteerMatch = flightSteerMatch ?? meshFlightSteerMatch;
   if (activeFlightSteerMatch) {
     try {
+      const attribution = steerAttribution(Boolean(meshFlightSteerMatch));
+      if (!attribution) {
+        json(response, 403, { ok: false, steered: false, code: "forbidden" });
+        return;
+      }
       const id = decodeURIComponent(activeFlightSteerMatch[1]!);
       if (!id || id.length > 1024) throw new TypeError("invalid flight id");
       if (!deps.steerFlight) {
@@ -5092,12 +5312,9 @@ export function createBrokerHttpRouter(
         });
         return;
       }
-      const requesterId = typeof body.requesterId === "string" && body.requesterId.trim().length > 0
-        ? body.requesterId.trim()
-        : undefined;
       const result = await deps.steerFlight(id, {
-        prompt,
-        ...(requesterId ? { requesterId } : {}),
+        prompt, attribution,
+        ...(typeof body.requestId === "string" && body.requestId.trim() ? { requestId: body.requestId.trim() } : {}),
         allowRemoteForward: Boolean(flightSteerMatch),
       });
       const status = result.ok
@@ -5187,6 +5404,11 @@ export function createBrokerHttpRouter(
   const activeSessionSteerMatch = sessionSteerMatch ?? meshSessionSteerMatch;
   if (activeSessionSteerMatch) {
     try {
+      const attribution = steerAttribution(Boolean(meshSessionSteerMatch));
+      if (!attribution) {
+        json(response, 403, { ok: false, steered: false, code: "forbidden" });
+        return;
+      }
       const id = decodeURIComponent(activeSessionSteerMatch[1]!);
       if (!id || id.length > 1024) throw new TypeError("invalid session id");
       if (!deps.steerSession) {
@@ -5221,7 +5443,8 @@ export function createBrokerHttpRouter(
       }
       const host = typeof body.host === "string" && body.host.trim().length > 0 ? body.host.trim() : undefined;
       const result = await deps.steerSession(id, {
-        prompt,
+        prompt, attribution,
+        ...(typeof body.requestId === "string" && body.requestId.trim() ? { requestId: body.requestId.trim() } : {}),
         ...(host ? { host } : {}),
         allowRemoteForward: Boolean(sessionSteerMatch),
       });
@@ -6080,14 +6303,8 @@ export function createBrokerHttpRouter(
   const listLocalSkills = method === "GET" && url.pathname === "/v1/skills";
   const listPeerSkills = method === "GET" && url.pathname === "/v1/mesh/skills";
   const runSkill = method === "POST" && url.pathname === "/v1/skills/run";
-  const mayReadSkills = (peer: boolean) => {
-    const ctx = request.transportContext;
-    if (!ctx || ctx.guest || ctx.scoped || request.headers.origin !== undefined) return false;
-    return peer ? ctx.peer?.tier === "control"
-      : ["unix-socket", "loopback"].includes(ctx.transport) && !ctx.peer && !forwardedNodeId;
-  };
   if (listLocalSkills || listPeerSkills || runSkill) {
-    if (!mayReadSkills(listPeerSkills)) {
+    if (!mayUseControlRoute(listPeerSkills)) {
       json(response, 403, { error: "forbidden" }); return;
     }
     if (!runSkill) {
@@ -6113,7 +6330,7 @@ export function createBrokerHttpRouter(
         ? brokerDeliverRequestSchema.parse(skillAsk(skillInput))
         : await readValidatedRequestBody(request, brokerDeliverRequestSchema);
       // Naming a skill on /v1/deliver must not widen access to the host's catalog.
-      if (payload.task?.skill && !mayReadSkills(false)) { json(response, 403, { error: "forbidden" }); return; }
+      if (payload.task?.skill && !mayUseControlRoute(false)) { json(response, 403, { error: "forbidden" }); return; }
       const snapshot = currentAttributionSnapshot();
       const parentFlight = payload.relation?.parentFlightId ? snapshot.flights?.[payload.relation.parentFlightId] : undefined;
       const parent = brokerAttributionFromMetadata(parentFlight ? snapshot.invocations?.[parentFlight.invocationId]?.metadata : undefined)

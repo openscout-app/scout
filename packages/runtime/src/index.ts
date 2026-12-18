@@ -69,6 +69,8 @@ export * from "./home-migrate.js";
 export * from "./scout-agent-cards.js";
 export * from "./user-config.js";
 export * from "./user-config-fields.js";
+export * from "./execute-operations.js";
+export * from "./execute-profile-operations.js";
 export * from "./crew.js";
 export * from "./settings-catalog.js";
 export * from "./settings-service.js";
@@ -173,6 +175,7 @@ export {
   EMPTY_ANTIGRAVITY_PERMISSION_RULES,
   defaultAntigravityPermissionSettingsPaths,
   isAllowedByAntigravityPermissionRules,
+  isRestrictedByAntigravityPermissionRules,
   parseAntigravityPermissionRule,
   readAntigravityPermissionRulesFromPaths,
   type AntigravityPermissionRules,

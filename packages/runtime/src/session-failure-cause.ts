@@ -58,12 +58,16 @@ function harnessAuth(adapterType: string): HarnessAuth {
 export function classifySessionFailure(
   message: string | null | undefined,
   adapterType: string,
+  host?: unknown,
 ): SessionFailureCause | null {
   const text = message?.trim();
   if (!text) return null;
   if (AUTH_FAILURE_PATTERNS.some((pattern) => pattern.test(text))) {
     const auth = harnessAuth(adapterType);
-    return { id: "auth_expired", title: `${auth.name} login expired`, fix: auth.fix };
+    const fix = typeof host === "string" && /^[a-z0-9][a-z0-9._-]*$/i.test(host) && (auth.name === "Claude" || auth.name === "Codex")
+      ? `Run \`scout providers login ${auth.name.toLowerCase()} --on ${host}\`.`
+      : auth.fix;
+    return { id: "auth_expired", title: `${auth.name} login expired`, fix };
   }
   return null;
 }

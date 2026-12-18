@@ -79,6 +79,7 @@ const expectedRouteInventory = [
   "GET /v1/endpoints",
   "GET /v1/events",
   "GET /v1/events/stream",
+  "GET /v1/execute",
   "GET /v1/feed/work",
   "GET /v1/flights",
   "GET /v1/flights/:id",
@@ -86,6 +87,7 @@ const expectedRouteInventory = [
   "GET /v1/guest/agents",
   "GET /v1/guest/asks/:id",
   "GET /v1/guest/whoami",
+  "GET /v1/harnesses/login/:id",
   "GET /v1/home",
   "GET /v1/hooks",
   "GET /v1/host-agent/computer/allowances",
@@ -118,7 +120,9 @@ const expectedRouteInventory = [
   "GET /v1/mesh/approvals/config",
   "GET /v1/mesh/approvals/stream",
   "GET /v1/mesh/bridge",
+  "GET /v1/mesh/changes/stream",
   "GET /v1/mesh/diagnostics",
+  "GET /v1/mesh/harnesses/login/:id",
   "GET /v1/mesh/invocations/:id/stream",
   "GET /v1/mesh/knowledge/search",
   "GET /v1/mesh/node-state",
@@ -126,6 +130,8 @@ const expectedRouteInventory = [
   "GET /v1/mesh/observed-sessions/brief",
   "GET /v1/mesh/observed-sessions/radar",
   "GET /v1/mesh/observers",
+  "GET /v1/mesh/peer-links",
+  "GET /v1/mesh/peer-mirror",
   "GET /v1/mesh/provider-quotas",
   "GET /v1/mesh/skills",
   "GET /v1/mesh/snapshot",
@@ -250,6 +256,7 @@ const expectedRouteInventory = [
   "POST /v1/durable-actions",
   "POST /v1/durable-actions/:id/heartbeat",
   "POST /v1/endpoints",
+  "POST /v1/execute",
   "POST /v1/external-sessions/ack",
   "POST /v1/external-sessions/attach",
   "POST /v1/external-sessions/get",
@@ -266,6 +273,9 @@ const expectedRouteInventory = [
   "POST /v1/guest/sessions/get",
   "POST /v1/guest/sessions/poll",
   "POST /v1/guest/sessions/reply",
+  "POST /v1/harnesses/login/:id/callback",
+  "POST /v1/harnesses/login/:id/cancel",
+  "POST /v1/harnesses/login/start",
   "POST /v1/hooks/apply",
   "POST /v1/hooks/remove",
   "POST /v1/host-agent/computer/activate",
@@ -309,6 +319,7 @@ const expectedRouteInventory = [
   "POST /v1/host-agent/computer/wm/stage",
   "POST /v1/host-agent/computer/wm/undo",
   "POST /v1/host-agent/terminals/focus",
+  "POST /v1/hosts/computer/rpc",
   "POST /v1/hosts/web-request",
   "POST /v1/hub/access/evaluate",
   "POST /v1/hub/computer-policy/evaluate",
@@ -354,10 +365,14 @@ const expectedRouteInventory = [
   "POST /v1/mesh/bridge/inventory",
   "POST /v1/mesh/collaboration/events",
   "POST /v1/mesh/collaboration/records",
+  "POST /v1/mesh/computer/rpc",
   "POST /v1/mesh/discover",
   "POST /v1/mesh/flights",
   "POST /v1/mesh/flights/:id/cancel",
   "POST /v1/mesh/flights/:id/steer",
+  "POST /v1/mesh/harnesses/login/:id/callback",
+  "POST /v1/mesh/harnesses/login/:id/cancel",
+  "POST /v1/mesh/harnesses/login/start",
   "POST /v1/mesh/invocations",
   "POST /v1/mesh/messages",
   "POST /v1/mesh/ping",
@@ -431,6 +446,7 @@ const expectedRouteInventory = [
   "POST /v1/trust/enroll/reject",
   "POST /v1/trust/enroll/reveal",
   "POST /v1/trust/grant",
+  "POST /v1/trust/restore",
   "POST /v1/trust/revoke",
   "POST /v1/web/restart",
   "POST /v1/web/start",
@@ -501,10 +517,10 @@ describe("broker HTTP route inventory", () => {
     }
   });
 
-  test("binds enrolled mesh requests to both the peer identity and durable TLS pin", () => {
+  test("binds enrolled mesh requests to the trusted records for each peer URL", () => {
     const daemon = routerSource("broker-daemon.ts");
-    expect(daemon).toContain("expectedPeerKeyId:");
-    expect(daemon).toContain("expectedPeerTlsPin:");
+    expect(daemon).toContain("trustedPeers: (baseUrl) => trustedPeersForBrokerBaseUrl(baseUrl)");
+    expect(daemon).toContain("onConflictResolved: holdStalePeerKeys");
   });
 
   test("every scoutBrokerPaths entry points at a live route", () => {

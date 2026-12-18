@@ -8,6 +8,7 @@ export function renderAskCommandHelp(): string {
     'Usage: scout ask (<https://a2a-url> | --to <agent|https://...> | --operator | --channel <name> --fyi | --project <path> | --ref <task> | --continue <task>) [flags] "message"',
     "", "Ask creates a task and returns on acceptance, not completion. Use scout wait <handle> to wait.",
     "  --to <agent>          recipient; repeat for one independent task/receipt per target",
+    "  --to <session>        session:<id> or a bare v4/v7 UUID from Radar selects that exact session",
     "  --project <path>      capability route; add --harness, --model, --effort, or --on <host>",
     "  --ref <task>          add context before agent dispatch; an active turn refuses --ref",
     "  --ref <task> --cancel explicitly cancel; receipt reports worker interruption",
