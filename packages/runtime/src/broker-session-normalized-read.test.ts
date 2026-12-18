@@ -16,6 +16,7 @@ import {
 } from "@openscout/protocol";
 import { createSessionBriefRead } from "./broker-session-brief-read.js";
 import { createNormalizedSessionRead, createSessionRawSliceRead } from "./broker-session-normalized-read.js";
+import { __testing as tail } from "./tail/service.js";
 import type { DiscoveredTranscript, DiscoverySnapshot } from "./tail/types.js";
 
 const root = realpathSync(mkdtempSync(join(tmpdir(), "scout-normalized-session-")));
@@ -40,7 +41,7 @@ function cacheFor(transcripts: DiscoveredTranscript[]): DiscoverySnapshot {
     readStatus: {
       initialized: true,
       scope: "shallow",
-      sources: ["claude", "codex", "kimi", "devin"].map((harness) => ({ harness, availability: "available" as const, processes: "available" as const })),
+      sources: ["claude", "codex", "kimi", "devin", "opencode", "grok"].map((harness) => ({ harness, availability: "available" as const, processes: "available" as const })),
     },
   };
 }
@@ -80,6 +81,48 @@ function claudeQuestionTranscript(sessionId: string, secret: string): string {
     },
   ]);
 }
+
+const escapedSecret = 'test\nwith\\slashes"and quotes';
+
+test("cold discovery finds a recent Codex rollout and resolves its raw link without a watcher", async () => {
+  tail.resetDiscovery();
+  const before = tail.tailLoopState();
+  const old = process.env.OPENSCOUT_TAIL_CODEX_SESSIONS_ROOT;
+  const sessions = join(root, "cold");
+  mkdirSync(sessions);
+  process.env.OPENSCOUT_TAIL_CODEX_SESSIONS_ROOT = sessions;
+  try {
+    writeJsonl([
+      { type: "session_meta", payload: { id: "cold", cwd: root } },
+      { timestamp: "2026-06-15T12:00:00Z", type: "response_item", payload: { type: "message", role: "assistant", phase: "final_answer", content: [{ type: "output_text", text: "Done" }] } },
+    ], "cold/rollout-cold.jsonl");
+    writeJsonl([{ id: "cold", thread_name: "Not part of the rollout" }], "session_index.jsonl");
+    const d = { nodeId: "node-1", now: () => NOW };
+    const result = await createNormalizedSessionRead(d)(new URL("http://local/v1/observed-sessions/normalized?ref=cold&harness=codex"));
+    expect(result.status).toBe(200);
+    const session = NormalizedSessionSchema.parse(result.body);
+    expect(session.title).toBeNull();
+    const reply = session.turns[0]!.replies[0]!;
+    const raw = await createSessionRawSliceRead(d)(rawUrl(reply.rawRef));
+    expect(SessionRawSliceSchema.parse(raw.body).records.map(record => JSON.parse(record).type)).toEqual(["response_item"]);
+    expect(tail.tailLoopState()).toEqual(before);
+  } finally {
+    if (old === undefined) delete process.env.OPENSCOUT_TAIL_CODEX_SESSIONS_ROOT;
+    else process.env.OPENSCOUT_TAIL_CODEX_SESSIONS_ROOT = old;
+  }
+});
+
+test("sidecar-backed adapters are rejected before opening any transcript or calling their parsers", async () => {
+  for (const harness of ["opencode", "grok"]) {
+    const d = deps([entry(harness, "sidecar", join(root, "does-not-exist"))]);
+    const result = await createNormalizedSessionRead(d)(new URL("http://local/v1/observed-sessions/normalized?ref=sidecar"));
+    const expected = { status: 422, body: { error: "session_harness_unsupported" } };
+    expect(result).toEqual(expected);
+    for (const ref of [{ kind: "record_id", recordId: "one" }, { kind: "jsonl_span", byteStart: 0, byteEnd: 1 }]) {
+      expect(await createSessionRawSliceRead(d)(rawUrl({ ...ref, harness, nativeSessionId: "sidecar" }))).toEqual(expected);
+    }
+  }
+});
 
 describe("normalized session read", () => {
   test("a Claude turn that ends offering a choice is waiting on the operator, with deep links", async () => {
@@ -210,11 +253,10 @@ describe("normalized session read", () => {
   });
 
   test("a store-backed reply links only to its own redacted record", async () => {
-    const secret = "fixture-store-secret";
-    registerSecretValue(secret);
+    registerSecretValue(escapedSecret);
     const path = writeJsonl([{ session_id: "store-1", steps: [
       { step_id: 1, source: "user", message: "First record" },
-      { step_id: 2, source: "agent", message: `Finished with ${secret}` },
+      { step_id: 2, source: "agent", message: `Finished with ${escapedSecret}` },
     ] }]);
     const d = deps([entry("devin", "store-1", path)]);
     const result = await createNormalizedSessionRead(d)(new URL("http://local/v1/observed-sessions/normalized?ref=store-1"));
@@ -225,6 +267,23 @@ describe("normalized session read", () => {
     const slice = await createSessionRawSliceRead(d)(rawUrl(reply.rawRef));
     const { records } = SessionRawSliceSchema.parse(slice.body);
     expect(records.map(record => JSON.parse(record).message)).toEqual(["Finished with [redacted]"]);
+  });
+
+  test("store reads refuse invalid documents and omit records beyond the byte budget", async () => {
+    const path = writeJsonl([{ session_id: "store-2", steps: [
+      { step_id: 1, source: "agent", message: "x".repeat(NORMALIZED_SESSION_LIMITS.rawSliceBytes) },
+    ] }]);
+    const d = deps([entry("devin", "store-2", path)]);
+    const normalized = createNormalizedSessionRead(d);
+    const raw = createSessionRawSliceRead(d);
+    const url = new URL("http://local/v1/observed-sessions/normalized?ref=store-2");
+    const session = NormalizedSessionSchema.parse((await normalized(url)).body);
+    const link = rawUrl(session.turns[0]!.replies[0]!.rawRef);
+    expect(await raw(link)).toMatchObject({ status: 200, body: { records: [], bytes: 0, truncated: true } });
+    writeFileSync(path, '{"steps":[');
+    const malformed = { status: 422, body: { error: "session_source_malformed" } };
+    expect(await normalized(url)).toEqual(malformed);
+    expect(await raw(link)).toEqual(malformed);
   });
 
   test("tail-window links preserve file byte offsets across multibyte text", async () => {
@@ -317,13 +376,26 @@ describe("raw slice read containment", () => {
     }
   });
 
-  test("redacts a full record before applying the character limit", async () => {
-    const secret = "fixture-secret-across-clip";
-    registerSecretValue(secret);
-    const text = '"'.padEnd(NORMALIZED_SESSION_LIMITS.rawLineChars - 11, "x") + secret + 'more text"';
-    const file = writeJsonl([JSON.parse(text)]);
+  test("scrubs decoded JSON keys and values, skipping malformed lines without echoing them", async () => {
+    registerSecretValue(escapedSecret);
+    const file = writeJsonl([]);
+    const valid = JSON.stringify({ nested: [{ [escapedSecret]: escapedSecret }] }).replaceAll("test", "\\u0074est") + "\n";
+    const text = valid + '{"bad":"unfinished\n';
+    writeFileSync(file, text);
     const slice = createSessionRawSliceRead(deps([entry("claude", "claude-r1", file)]));
-    const result = await slice(rawUrl(ref({ byteEnd: text.length + 1 })));
+    const result = await slice(rawUrl(ref({ byteEnd: Buffer.byteLength(text) })));
+    const body = SessionRawSliceSchema.parse(result.body);
+    expect(body.records.map(record => JSON.parse(record))).toEqual([{ nested: [{ "[redacted]": "[redacted]" }] }]);
+    expect(body.bytes).toBe(Buffer.byteLength(valid));
+    expect(body.truncated).toBe(true);
+  });
+
+  test("redacts a full record before applying the character limit", async () => {
+    registerSecretValue(escapedSecret);
+    const text = "x".repeat(NORMALIZED_SESSION_LIMITS.rawLineChars - 12) + escapedSecret + "more text";
+    const file = writeJsonl([text]);
+    const slice = createSessionRawSliceRead(deps([entry("claude", "claude-r1", file)]));
+    const result = await slice(rawUrl(ref({ byteEnd: Buffer.byteLength(JSON.stringify(text)) + 1 })));
     const body = SessionRawSliceSchema.parse(result.body);
     expect(body.truncated).toBe(true);
     expect(body.records[0]?.endsWith("[redacted]…")).toBe(true);

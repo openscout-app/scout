@@ -2855,17 +2855,22 @@ describe("query session operations", () => {
     rawRef: null,
   };
 
-  test("session reads require a local principal, a local runtime and the sessions grant", async () => {
+  test("transcript operations require both grants, a local principal and a direct local runtime", async () => {
     for (const options of [
-      { profile: "lean", remotePrincipal: true },
+      { profile: "lean" },
+      { profile: "codex" },
+      { profile: "lean,sessions", remotePrincipal: true },
+      { toolFilter: (name: string) => name === "query" || name === "tail_events" },
       { toolFilter: (name: string) => name === "query" || name === "session_radar" },
-      { profile: "lean", brokerUrl: "https://example.invalid" },
+      { profile: "full", brokerUrl: "https://example.invalid" },
       { toolFilter: (name: string) => name === "query" || name === "whoami" },
     ]) {
       const harness = await connectTestServer(options);
       try {
         const result = await harness.client.callTool({ name: "query", arguments: { describe: "session" } });
         expect(result.structuredContent).toMatchObject({ operations: [] });
+        const probe = await harness.client.callTool({ name: "query", arguments: { code: "return typeof scout.session;" } });
+        expect(probe.structuredContent).toMatchObject({ value: "undefined" });
       } finally {
         await harness.close();
       }
@@ -2873,7 +2878,7 @@ describe("query session operations", () => {
   });
 
   test("describe lists the session section and its types", async () => {
-    const harness = await connectTestServer({ profile: "lean" });
+    const harness = await connectTestServer({ profile: "full" });
     try {
       const described = await harness.client.callTool({ name: "query", arguments: { describe: "session" } });
       expect(described.isError).not.toBe(true);
@@ -2911,7 +2916,7 @@ describe("query session operations", () => {
     const normalizedCalls: Array<Record<string, unknown>> = [];
     const rawCalls: Array<{ rawRef: SessionRawRef }> = [];
     const harness = await connectTestServer({
-      profile: "lean",
+      profile: "lean,sessions",
       readNormalizedSessionImpl: async (input) => {
         normalizedCalls.push(input);
         return session;
@@ -2957,7 +2962,7 @@ describe("query session operations", () => {
   test("inputs are validated by Zod before any read", async () => {
     let reads = 0;
     const harness = await connectTestServer({
-      profile: "lean",
+      profile: "lean,sessions",
       readNormalizedSessionImpl: async () => {
         reads += 1;
         return session;
@@ -2986,8 +2991,10 @@ describe("query session operations", () => {
     }
   });
 
-  test("jsonSchema returns the derived JSON Schema", async () => {
-    const harness = await connectTestServer({ profile: "lean" });
+  test("custom filters with both grants can read the derived JSON Schema", async () => {
+    const harness = await connectTestServer({
+      toolFilter: (name) => ["query", "session_radar", "tail_events"].includes(name),
+    });
     try {
       const result = await harness.client.callTool({
         name: "query",

@@ -73,7 +73,7 @@ export const SessionRawRefJsonlSpanSchema = z.object({
 });
 
 /**
- * One record of a store-backed session (for example an OpenCode message),
+ * One record of a store-backed session (for example a Devin ATIF step event),
  * named by the harness's own record id within the session.
  */
 export const SessionRawRefRecordSchema = z.object({
@@ -227,7 +227,7 @@ export const SessionRawSliceSchema = z.object({
   records: z.array(z.string()),
   /** Bytes covered by `records` before redaction. */
   bytes: z.number().int().nonnegative(),
-  /** True when the span exceeded the slice bound or a record was clipped. */
+  /** True when the span exceeded the slice bound or a record was omitted or clipped. */
   truncated: z.boolean(),
   redacted: z.literal(true),
 }).strict();

@@ -9097,9 +9097,9 @@ export function createScoutMcpServer(options: {
       );
     }
 
-    // A custom radar-only filter authorizes metadata, not transcript content.
+    // Radar grants metadata, not transcript content, even on a built-in profile.
     if (!options.remotePrincipal && queryGrantFilter("sessions")
-      && (resolvedProfile || toolFilter("tail_events"))
+      && toolFilter("tail_events")
       && URL.canParse(brokerUrl) && isLoopbackProofOrigin(new URL(brokerUrl))) {
       const sessionEnv = {
         ...requestEnv,

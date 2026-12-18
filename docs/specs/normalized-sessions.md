@@ -4,9 +4,9 @@ The [session brief](live-session-briefs-and-roles.md) answers "where is this
 session?" in a few lines. Some readers need more: an agent that joins sessions
 in `query`, a client that renders turns, or a tool that compares
 harnesses. They need one typed shape for a session and its turns, replies and
-tool calls, and the same shape for every harness.
+tool calls, with the same shape for every supported harness.
 
-The normalized session is that shape. Each item in it carries a `rawRef`. A
+The normalized session is that shape. Where available, an item has a `rawRef`. A
 reader follows the ref to the original transcript records behind the item.
 
 The contract is a set of Zod schemas in
@@ -23,10 +23,15 @@ only definition; no type is declared twice.
 | Raw records | `GET /v1/observed-sessions/raw` | `scout.session.raw({ rawRef, nodeId? })` |
 | JSON Schema | — | `scout.session.jsonSchema()` |
 
-`query` adds no MCP tool. The operations sit in the `session` describe
-section (`{ describe: "session" }`) and need the `sessions` query grant. Remote
-principals cannot call these operations, even with the sessions grant. A
-custom tool filter must also allow `tail_events`, not just `session_radar`.
+`query` adds no MCP tool. The `session` section requires **both** the
+`sessions` query grant and access to `tail_events`, for built-in profiles
+and custom filters alike. The caller must be local and the runtime URL must
+be a direct loopback origin. Otherwise the section is absent from both
+`describe` and the JavaScript sandbox.
+
+Use `lean,sessions` or `full` to opt in. Plain `lean` and `codex` retain
+`scout.sessions()` metadata but not the transcript operations. A custom
+filter allowing only `query` and `session_radar` is also metadata-only.
 
 Both routes are `local` in the mesh route matrix: a host reads only its own
 sessions. Only direct local callers (loopback or Unix socket) are allowed. Remote,
@@ -38,6 +43,11 @@ guest, scoped, peer, forwarded and browser-origin requests get 403. To read anot
 the exact `nodeId` + `harness` + `nativeSessionId` tuple. `turns` sets how many
 of the newest turns to return: default 5, from 1 to 20. Any other parameter
 returns 400 `invalid_session_query`.
+
+Both readers resolve the same inventory and transcript as the brief. If no
+tail scan has initialized the cache, they look for recent Codex rollouts
+on demand, without reading the full title index, starting watchers, or
+enumerating processes. A cold read can therefore have a null title.
 
 The response is a `NormalizedSession` (`scout.normalized-session/v1`):
 
@@ -87,7 +97,7 @@ file:
 - `jsonl_span`: `{ harness, nativeSessionId, byteStart, byteEnd }` for
   line-oriented transcripts. The span covers whole lines.
 - `record_id`: `{ harness, nativeSessionId, recordId }` for harnesses whose
-  store is read as a whole (OpenCode, for example).
+  store is read as a whole (currently Devin ATIF).
 
 `GET /v1/observed-sessions/raw?rawRef=<json>` resolves a ref. It accepts only
 `rawRef` (JSON, at most 2048 characters) and `nodeId`.
@@ -106,11 +116,18 @@ Resolution is contained by construction:
    any record cut by the cap, even the first. An unfinished final write is
    likewise omitted. Both omissions set `truncated`. Ends beyond EOF are
    clamped and marked truncated. Boundary probes do not count toward `bytes`.
-5. Each record is redacted before clipping to 16,384 characters. For `record_id`, internal
-   keys are removed first.
+5. JSON is decoded first. Registered secrets in string values and keys are
+   redacted before reserialization, including escaped quotes, backslashes,
+   newlines and Unicode escapes. Store records also lose internal keys.
+   Malformed JSONL lines and invalid UTF-8 are omitted and set `truncated`.
+   Malformed whole documents fail without returning parser details.
 
-The response is a `SessionRawSlice` (`scout.session-raw-slice/v1`) with the
-records, the byte count, and `truncated`.
+The response is a `SessionRawSlice` (`scout.session-raw-slice/v1`). `bytes`
+counts the source bytes covered by returned records before redaction, not
+the length of reserialized output. The raw record budget is 64 KiB; a single
+store record over that limit is omitted rather than split. Records clipped
+at 16,384 characters after redaction end with an ellipsis and are previews,
+not necessarily parseable JSON. Clipping or omission sets `truncated`.
 
 | Error | Status | Meaning |
 | --- | --- | --- |
@@ -119,7 +136,9 @@ records, the byte count, and `truncated`.
 | `raw_ref_misaligned` | 400 | The span starts or ends inside a line |
 | `raw_ref_not_found` | 404 | The record is no longer in the session |
 | `raw_ref_out_of_range` | 416 | The span starts at or beyond EOF, or the file shrank during the read |
-| `session_source_too_large` | 413 | A whole-file store is over 512 KB |
+| `session_source_too_large` | 413 | A whole-file store is over 512 KiB |
+| `session_source_malformed` | 422 | A whole-file document is not valid ATIF JSON |
+| `session_harness_unsupported` | 422 | This adapter cannot provide a bounded read |
 | `session_raw_busy` | 503 | Too many concurrent reads; retry |
 
 A transcript can change between reads. When a ref fails with a 4xx, read the
@@ -128,12 +147,14 @@ normalized session again for fresh refs.
 ## Harness coverage
 
 Claude, Codex, Pi and Antigravity use the brief's projection for state and
-blockers. The other harnesses (OpenCode, Kimi, Grok and the rest) use their
-tail sources. For these, the final reply is checked for an ask in the same
-way. A recent tool call or reply without a final answer counts as `working`.
+blockers. Kimi, Cursor, Managed Agents and Devin use the available tail
+events. When a final reply is available it is checked for an ask.
 
-Turns, replies and tool calls come from each harness's tail source in every
-case, so the item shapes are the same across harnesses.
+Both endpoints reject OpenCode and Grok before opening their transcripts.
+The OpenCode parser can follow sidecars or query SQLite; the Grok parser
+loads an unbounded updates index and shares state with the live tail.
+Brief and tail support are unchanged. Devin is accepted only with a
+complete bounded document, so the parser never retries from disk.
 
 ## Example
 

@@ -88,6 +88,8 @@ const RUNTIME_ERROR_HINTS: Record<string, string> = {
   repo_diff_path_unreadable: "the target path could not be read by the runtime; check filesystem permissions",
   repo_diff_unavailable: "the native repo-diff service is unavailable on this host or the path is not a Git repository; try `git status` or `git diff` directly",
   repo_diff_busy: "the runtime repo-diff service is busy; retry in a moment or run `git diff` directly",
+  session_harness_unsupported: "this adapter cannot provide bounded transcript reads; use the session brief instead",
+  session_source_malformed: "the transcript is incomplete or malformed; retry after the harness finishes writing",
   invalid_raw_ref: "pass a rawRef exactly as a normalized session read returned it",
   raw_ref_misaligned: "the span no longer starts and ends at record boundaries; read the normalized session again for fresh rawRefs",
   raw_ref_out_of_range: "the transcript is shorter than the span; read the normalized session again for fresh rawRefs",

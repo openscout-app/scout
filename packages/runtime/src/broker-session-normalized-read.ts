@@ -16,22 +16,17 @@ import {
   type NormalizedToolCallKind,
   type NormalizedTurn,
   type ObservedSessionIdentity,
-  type ObservedSessionRead,
   type SessionRawRef,
   type SessionRawSlice,
 } from "@openscout/protocol";
-import {
-  buildObservedSessionInventory,
-  ObservedSessionReadError,
-} from "./broker-observed-sessions-read.js";
+import { ObservedSessionReadError } from "./broker-observed-sessions-read.js";
 import {
   classifyToolAction,
-  findUniqueTranscriptForRow,
   foldHomePrefix,
   projectTranscriptBrief,
   readBoundedTranscriptWindow,
   redactAndClip,
-  resolveBriefSession,
+  resolveBriefTranscript,
   SESSION_BRIEF_ACTIVE_WINDOW_MS,
   readExactRange,
   type BoundedTranscriptWindow,
@@ -40,7 +35,6 @@ import {
   type SessionBriefReadDeps,
 } from "./broker-session-brief-read.js";
 import { detectEndOfTurnAsk, formatEndOfTurnAsk, type EndOfTurnAsk } from "./session-turn-ask.js";
-import { getCachedTailDiscovery } from "./tail/index.js";
 import { tailSourceFor } from "./tail/service.js";
 import {
   parsedEventsToArray,
@@ -157,7 +151,16 @@ function isJsonLine(text: string): boolean {
 
 function wholeFileText(window: BoundedTranscriptWindow): string {
   if (window.headTailTruncated) throw new NormalizedReadError("session_source_too_large", 413);
-  return window.headText;
+  // Devin's tail parser retries invalid input from disk. Only pass a complete,
+  // already bounded document so that fallback can never run on these routes.
+  try {
+    const text = new TextDecoder("utf-8", { fatal: true }).decode(window.tailBytes);
+    const document: unknown = JSON.parse(text);
+    if (isRecord(document) && Array.isArray(document.steps)) return text;
+  } catch {
+    // Do not echo parser messages or any part of an invalid transcript.
+  }
+  throw new NormalizedReadError("session_source_malformed", 422);
 }
 
 function syntheticContext(transcript: DiscoveredTranscript, lineOffset: number, state: Record<string, unknown>): TailContext {
@@ -201,9 +204,8 @@ function resultFailed(record: Record<string, unknown>): boolean {
 
 /**
  * Turn one tail event into normalized drafts. Known record shapes (Claude
- * content blocks, Codex payloads, Pi messages, Kimi loop events, OpenCode
- * parts) give exact call ids and full text; anything else falls back to the
- * event kind and summary the harness's tail source produced.
+ * content blocks, Codex payloads, Pi messages, Kimi loop events) give exact
+ * call ids and full text; anything else uses the tail event kind and summary.
  */
 function draftsFromEvent(event: TailEvent, span: Span): Draft[] {
   const raw = isRecord(event.raw) ? event.raw : {};
@@ -247,26 +249,6 @@ function draftsFromEvent(event: TailEvent, span: Span): Draft[] {
       drafts.unshift({ type: "reply", id: event.id, at, text: text.join("\n"), span });
     }
     // Thinking-only or empty records carry nothing for the normalized view.
-    return drafts;
-  }
-
-  // OpenCode messages: one record with text and tool parts.
-  if (Array.isArray(raw.parts) && isRecord(raw.message)) {
-    const text: string[] = [];
-    for (const part of raw.parts) {
-      if (!isRecord(part)) continue;
-      if (part.type === "text" && typeof part.text === "string" && part.text.trim()) text.push(part.text.trim());
-      if (part.type === "tool") {
-        const state = isRecord(part.state) ? part.state : {};
-        const callId = firstStr(part, ["callID", "id"]) ?? `${event.id}:${drafts.length}`;
-        drafts.push({ type: "call", callId, at, name: firstStr(part, ["tool"]) ?? "tool", input: state.input ?? { title: state.title }, span });
-        const status = typeof state.status === "string" ? state.status : "";
-        if (status === "completed" || status === "error") {
-          drafts.push({ type: "result", callId, failed: status === "error", at, span });
-        }
-      }
-    }
-    if (text.length > 0) drafts.unshift({ type: "reply", id: event.id, at, text: text.join("\n"), span });
     return drafts;
   }
 
@@ -414,13 +396,21 @@ export type NormalizedSessionReadDeps = SessionBriefReadDeps & {
   sourceFor?: (name: string) => AnyTranscriptSource | null;
 };
 
-function resolveSession(deps: NormalizedSessionReadDeps, url: URL): { row: ObservedSessionRead; transcript: DiscoveredTranscript } {
-  const cached = (deps.readCache ?? getCachedTailDiscovery)();
-  const built = buildObservedSessionInventory({ ...deps, readCache: () => cached }, 2_000);
-  const inventory = deps.nameSessions ? deps.nameSessions(built) : built;
-  const row = resolveBriefSession(inventory, url);
-  const transcript = findUniqueTranscriptForRow(cached.transcripts, row);
-  return { row, transcript };
+// Only audited, in-memory parsers. OpenCode traverses sidecars or SQLite;
+// Grok reads an unbounded updates index and mutates the live tail matcher.
+const JSONL_SOURCES = new Set(["claude", "codex", "pi", "antigravity", "kimi", "cursor", "managed-agents"]);
+
+async function resolveSession(deps: NormalizedSessionReadDeps, url: URL) {
+  const harness = url.searchParams.get("harness");
+  if (harness === "opencode" || harness === "grok") throw new NormalizedReadError("session_harness_unsupported", 422);
+  const { row, transcript } = await resolveBriefTranscript(deps, url, { transcriptsOnly: true });
+  const name = transcript.source;
+  if (name !== "devin" && !JSONL_SOURCES.has(name)) throw new NormalizedReadError("session_harness_unsupported", 422);
+  const source = (deps.sourceFor ?? tailSourceFor)(name);
+  if (!source || source.name !== name || Boolean(source.parseFile) !== (name === "devin")) {
+    throw new NormalizedReadError("session_harness_unsupported", 422);
+  }
+  return { row, transcript, source };
 }
 
 function errorResponse(error: unknown): { status: number; body: unknown } {
@@ -537,7 +527,6 @@ function projectTurn(
 export function createNormalizedSessionRead(deps: NormalizedSessionReadDeps) {
   let active = 0;
   const clock = deps.now ?? Date.now;
-  const sourceFor = deps.sourceFor ?? tailSourceFor;
 
   return async (url: URL): Promise<{ status: number; body: unknown }> => {
     if (active >= MAX_CONCURRENT_READS) {
@@ -552,9 +541,7 @@ export function createNormalizedSessionRead(deps: NormalizedSessionReadDeps) {
         throw new ObservedSessionReadError(400, "invalid_turns");
       }
 
-      const { row, transcript } = resolveSession(deps, selector);
-      const source = sourceFor(transcript.source);
-      if (!source) throw new NormalizedReadError("session_harness_unsupported", 422);
+      const { row, transcript, source } = await resolveSession(deps, selector);
 
       const nowMs = clock();
       const briefWindow = await readBoundedTranscriptWindow(transcript.transcriptPath);
@@ -662,15 +649,22 @@ export function createNormalizedSessionRead(deps: NormalizedSessionReadDeps) {
   };
 }
 
-function redactRecord(text: string): { text: string; clipped: boolean } {
-  const scrubbed = foldHomePrefix(redactSecrets(text));
-  if (scrubbed.length <= NORMALIZED_SESSION_LIMITS.rawLineChars) return { text: scrubbed, clipped: false };
-  return { text: `${scrubbed.slice(0, NORMALIZED_SESSION_LIMITS.rawLineChars - 1)}…`, clipped: true };
+// Redact decoded strings (including object keys) before JSON escaping or
+// clipping can split a registered value. Store metadata is never public.
+function scrubRecord(value: unknown, store: boolean): unknown {
+  if (typeof value === "string") return foldHomePrefix(redactSecrets(value));
+  if (Array.isArray(value)) return value.map(item => scrubRecord(item, store));
+  if (!isRecord(value)) return value;
+  return Object.fromEntries(Object.entries(value)
+    .filter(([key]) => !store || !key.startsWith("__"))
+    .map(([key, item]) => [foldHomePrefix(redactSecrets(key)), scrubRecord(item, store)]));
 }
 
-/** Drop parser bookkeeping (keys such as `__filePath`) from a store record. */
-function withoutInternalKeys(value: unknown): unknown {
-  return JSON.parse(JSON.stringify(value ?? null, (key, inner) => (key.startsWith("__") ? undefined : inner)));
+function redactRecord(value: unknown, store = false): { text: string; clipped: boolean } {
+  const scrubbed = JSON.stringify(scrubRecord(value, store));
+  const limit = NORMALIZED_SESSION_LIMITS.rawLineChars;
+  if (scrubbed.length <= limit) return { text: scrubbed, clipped: false };
+  return { text: scrubbed.slice(0, limit - 1) + "…", clipped: true };
 }
 
 async function readJsonlSpan(path: string, ref: Extract<SessionRawRef, { kind: "jsonl_span" }>): Promise<{ records: string[]; bytes: number; truncated: boolean }> {
@@ -695,28 +689,39 @@ async function readJsonlSpan(path: string, ref: Extract<SessionRawRef, { kind: "
       const last = wanted === length ? buffer.at(-1) : (await readExactRange(fd, ref.byteEnd - 1, 1))[0];
       if (last !== 0x0a) throw new NormalizedReadError("raw_ref_misaligned", 400);
     }
-    const decoder = new TextDecoder("utf-8", { fatal: false });
+    const decoder = new TextDecoder("utf-8", { fatal: true });
     const records: string[] = [];
+    let bytes = 0;
+    let outputBytes = 0;
     let cursor = 0;
     while (cursor < buffer.length) {
       const newline = buffer.indexOf(0x0a, cursor);
-      const end = newline >= 0 ? newline : buffer.length;
-      // Never decode or redact a cap-cut fragment: the missing suffix may
-      // complete a secret. At EOF a writer may still be appending JSON.
       if (newline < 0 && length < wanted) break;
-      const line = decoder.decode(buffer.subarray(cursor, end));
-      if (newline < 0 && !isJsonLine(line)) {
+      const end = newline < 0 ? buffer.length : newline;
+      const start = cursor;
+      cursor = newline < 0 ? end : end + 1;
+      let value: unknown;
+      try {
+        const line = decoder.decode(buffer.subarray(start, end));
+        if (!line.trim()) continue;
+        value = JSON.parse(line);
+      } catch {
+        // A malformed line or unfinished EOF write cannot be safely scrubbed.
+        truncated = true;
+        continue;
+      }
+      const redacted = redactRecord(value);
+      // Placeholders can be longer than the values they replace.
+      outputBytes += Buffer.byteLength(redacted.text);
+      if (outputBytes > NORMALIZED_SESSION_LIMITS.rawSliceBytes) {
         truncated = true;
         break;
       }
-      if (line.trim()) {
-        const redacted = redactRecord(line);
-        if (redacted.clipped) truncated = true;
-        records.push(redacted.text);
-      }
-      cursor = newline < 0 ? end : end + 1;
+      if (redacted.clipped) truncated = true;
+      records.push(redacted.text);
+      bytes += cursor - start;
     }
-    return { records, bytes: cursor, truncated };
+    return { records, bytes, truncated };
   } finally {
     await fd.close();
   }
@@ -725,7 +730,6 @@ async function readJsonlSpan(path: string, ref: Extract<SessionRawRef, { kind: "
 /** The bounded, redacted original records behind one raw ref (`GET /v1/observed-sessions/raw`). */
 export function createSessionRawSliceRead(deps: NormalizedSessionReadDeps) {
   let active = 0;
-  const sourceFor = deps.sourceFor ?? tailSourceFor;
 
   return async (url: URL): Promise<{ status: number; body: unknown }> => {
     if (active >= MAX_CONCURRENT_READS) {
@@ -755,9 +759,7 @@ export function createSessionRawSliceRead(deps: NormalizedSessionReadDeps) {
       selector.searchParams.set("harness", ref.harness);
       const nodeId = url.searchParams.get("nodeId");
       selector.searchParams.set("nodeId", nodeId ?? deps.nodeId);
-      const { row, transcript } = resolveSession(deps, selector);
-      const source = sourceFor(transcript.source);
-      if (!source) throw new NormalizedReadError("session_harness_unsupported", 422);
+      const { row, transcript, source } = await resolveSession(deps, selector);
 
       let slice: { records: string[]; bytes: number; truncated: boolean };
       if (ref.kind === "jsonl_span") {
@@ -769,10 +771,13 @@ export function createSessionRawSliceRead(deps: NormalizedSessionReadDeps) {
         const events = parsedEventsToArray(source.parseFile(file, syntheticContext(transcript, 0, {})));
         const event = events.find((entry) => entry.sessionId === ref.nativeSessionId && entry.id === ref.recordId);
         if (!event) throw new NormalizedReadError("raw_ref_not_found", 404);
-        const serialized = JSON.stringify(withoutInternalKeys(event.raw));
-        const bytes = Buffer.byteLength(serialized);
-        const redacted = redactRecord(serialized);
-        slice = { records: [redacted.text], bytes, truncated: redacted.clipped };
+        const bytes = Buffer.byteLength(JSON.stringify(event.raw));
+        if (bytes > NORMALIZED_SESSION_LIMITS.rawSliceBytes) {
+          slice = { records: [], bytes: 0, truncated: true };
+        } else {
+          const redacted = redactRecord(event.raw, true);
+          slice = { records: [redacted.text], bytes, truncated: redacted.clipped };
+        }
       }
 
       const body: SessionRawSlice = {

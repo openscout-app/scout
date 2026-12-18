@@ -1475,7 +1475,7 @@ export function projectTranscriptBrief(input: {
   };
 }
 
-export function resolveBriefSession(inventory: ObservedSessionInventory, url: URL): ObservedSessionRead {
+function resolveBriefSession(inventory: ObservedSessionInventory, url: URL): ObservedSessionRead {
   const ref = url.searchParams.get("ref");
   const nodeId = url.searchParams.get("nodeId");
   const harness = url.searchParams.get("harness");
@@ -1529,7 +1529,7 @@ export function resolveBriefSession(inventory: ObservedSessionInventory, url: UR
   return selectObservedSession(inventory, exactUrl, { allowStaleSource: true });
 }
 
-export function findUniqueTranscriptForRow(
+function findUniqueTranscriptForRow(
   transcripts: readonly DiscoveredTranscript[],
   row: ObservedSessionRead,
 ): DiscoveredTranscript {
@@ -1550,11 +1550,11 @@ export function findUniqueTranscriptForRow(
 // A standalone broker has no tail subscriber to populate the discovery cache.
 // Read recent Codex rollouts on demand. Do not start watchers, attach to a
 // session, enumerate running processes or reconcile persisted agent state.
-async function sessionDiscovery(deps: SessionBriefReadDeps) {
+async function sessionDiscovery(deps: SessionBriefReadDeps, options?: { transcriptsOnly: boolean }) {
   if (deps.readCache) return deps.readCache();
   const cached = getCachedTailDiscovery();
   if (cached.readStatus?.initialized) return cached;
-  const recent = await CodexSource.discoverTranscripts([], "shallow");
+  const recent = await CodexSource.discoverTranscripts([], "shallow", options);
   const transcripts = [...recent, ...cached.transcripts.filter(row => row.source !== "codex")];
   const sources = cached.readStatus?.sources.map(row => row.harness === "codex"
     ? { ...row, availability: "available" as const } : row) ?? [];
@@ -1563,6 +1563,19 @@ async function sessionDiscovery(deps: SessionBriefReadDeps) {
     totals: { ...cached.totals, transcripts: transcripts.length },
     readStatus: { initialized: true, scope: "shallow" as const, sources },
   };
+}
+
+export async function resolveBriefTranscript(
+  deps: SessionBriefReadDeps,
+  url: URL,
+  options?: { transcriptsOnly: boolean },
+) {
+  const cached = await sessionDiscovery(deps, options);
+  const built = buildObservedSessionInventory({ ...deps, readCache: () => cached }, 2_000);
+  const inventory = deps.nameSessions ? deps.nameSessions(built) : built;
+  const row = resolveBriefSession(inventory, url);
+  const transcript = findUniqueTranscriptForRow(cached.transcripts, row);
+  return { row, transcript };
 }
 
 /** Deterministic, read-only Live Session Brief (`GET /v1/observed-sessions/brief`). */
@@ -1586,12 +1599,7 @@ export function createSessionBriefRead(deps: SessionBriefReadDeps) {
         }
       }
 
-      const cached = await sessionDiscovery(deps);
-      const built = buildObservedSessionInventory({ ...deps, readCache: () => cached }, 2_000);
-      const inventory = deps.nameSessions ? deps.nameSessions(built) : built;
-      const row = resolveBriefSession(inventory, url);
-      const transcript = findUniqueTranscriptForRow(cached.transcripts, row);
-
+      const { row, transcript } = await resolveBriefTranscript(deps, url);
       const nowMs = clock();
       const window = await readBoundedTranscriptWindow(transcript.transcriptPath);
       const projected = projectTranscriptBrief({
