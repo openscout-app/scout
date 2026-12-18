@@ -42,6 +42,12 @@ import { BrokerVercelBoardService, VercelBoardServiceError, VercelBoardConnectio
 import { BoardStoreProviderError, BoardStoreProviderService } from "./board-store/index.js";
 import { ShareCustodyError, ShareCustodyService } from "./share-store/index.js";
 import { LineageProjectionService } from "./lineage/index.js";
+import {
+  EphemeralPresenceBus,
+  FollowupQueueError,
+  PresenceBusError,
+  SessionFollowupQueueService,
+} from "./presence-fleet/index.js";
 import { buildActorIdentityCatalog } from "./actor-identity-catalog.js";
 import { resolveVercelBoardActors } from "./vercel-board/attribution.js";
 import type { ObserverSupervisor } from "./observers/supervisor.js";
@@ -669,6 +675,12 @@ export type BrokerHttpRouterDeps = {
   shareCustodyService?: ShareCustodyService;
   /** Evidence-backed join lineage projection service (`GET /v1/lineage/:kind/:id`). */
   lineageService?: LineageProjectionService;
+  /** Per-session FIFO follow-up queue for non-steerable harnesses. */
+  followupQueueService?: SessionFollowupQueueService;
+  /** Ephemeral in-memory Layer 2 pairing presence bus (zero Spine/Board/audit writes). */
+  presenceBus?: EphemeralPresenceBus;
+  /** Fleet-wide provider quota aggregator (`GET /v1/fleet/provider-quotas`). */
+  readFleetProviderQuotas?: (url: URL) => Promise<import("@openscout/protocol").FleetProviderQuotasResponse>;
   observerSupervisor?: ObserverSupervisor;
   /** Durable room convene orchestrator exposed through defineOperation. */
   roomConveneService?: RoomConveneService;
@@ -2454,8 +2466,11 @@ export function createBrokerHttpRouter(
           json(response, 400, { error: "share_id_required" });
           return;
         }
+        const revoked = shares.revokeShare(input.shareId, { denyGrantLocally: Boolean(input.denyGrantLocally) });
+        deps.followupQueueService?.cancelForShare(input.shareId, "share_revoked");
+        deps.presenceBus?.revokeShare(input.shareId);
         json(response, 200, {
-          share: shares.revokeShare(input.shareId, { denyGrantLocally: Boolean(input.denyGrantLocally) }),
+          share: revoked,
         });
         return;
       }
@@ -2483,6 +2498,104 @@ export function createBrokerHttpRouter(
       return;
     }
     json(response, 200, await deps.lineageService.resolve(kind, targetId));
+    return;
+  }
+
+  if (method === "GET" && url.pathname === "/v1/fleet/provider-quotas") {
+    if (request.transportContext?.transport === "remote" || request.transportContext?.guest) {
+      json(response, 403, { error: "forbidden" }); return;
+    }
+    if (!deps.readFleetProviderQuotas) { json(response, 503, { error: "fleet_provider_quotas_unavailable" }); return; }
+    try {
+      json(response, 200, await deps.readFleetProviderQuotas(url));
+    } catch (error) {
+      json(response, error instanceof TypeError ? 400 : 503, {
+        error: error instanceof TypeError ? "invalid_quota_query" : "fleet_provider_quotas_unavailable",
+      });
+    }
+    return;
+  }
+
+  const sessionQueueGetMatch = method === "GET" ? url.pathname.match(/^\/v1\/sessions\/([^/]+)\/queue-followup$/) : null;
+  const sessionQueuePostMatch = method === "POST" ? url.pathname.match(/^\/v1\/sessions\/([^/]+)\/queue-followup$/) : null;
+  if (sessionQueueGetMatch || sessionQueuePostMatch) {
+    if (!deps.followupQueueService) { json(response, 503, { error: "followup_queue_unavailable" }); return; }
+    const sessionId = decodeURIComponent((sessionQueueGetMatch ?? sessionQueuePostMatch)![1]!);
+    try {
+      if (sessionQueueGetMatch) {
+        json(response, 200, {
+          sessionId,
+          items: deps.followupQueueService.list(sessionId, {
+            includeSettled: url.searchParams.get("includeSettled") === "1",
+          }),
+        });
+        return;
+      }
+      if (sessionQueuePostMatch) {
+        if (denyRemoteMutation()) return;
+        if (forwardedNodeId) { json(response, 403, { error: "followup_queue_local_only" }); return; }
+        const input = await readRequestBody<Record<string, any>>(request, { maxBytes: 128 * 1024 });
+        const result = deps.followupQueueService.enqueue({
+          sessionId,
+          hostNodeId: typeof input.hostNodeId === "string" ? input.hostNodeId : nodeId,
+          requestId: typeof input.requestId === "string" ? input.requestId : "",
+          body: typeof input.body === "string" ? input.body : "",
+          actorId: typeof input.actorId === "string" ? input.actorId : operatorActorId,
+          shareId: typeof input.shareId === "string" ? input.shareId : undefined,
+        });
+        json(response, 200, result);
+        return;
+      }
+      notFound(response);
+    } catch (error) {
+      if (error instanceof FollowupQueueError) {
+        json(response, error.status, { error: error.code, message: error.message });
+        return;
+      }
+      json(response, 500, { error: "followup_queue_failed", message: error instanceof Error ? error.message.slice(0, 300) : "failed" });
+    }
+    return;
+  }
+
+  if (url.pathname === "/v1/presence/state" || url.pathname === "/v1/presence/submit-together") {
+    if (!deps.presenceBus) { json(response, 503, { error: "presence_bus_unavailable" }); return; }
+    try {
+      if (method === "GET" && url.pathname === "/v1/presence/state") {
+        const resourceKind = url.searchParams.get("resourceKind");
+        const resourceId = url.searchParams.get("resourceId")?.trim() ?? "";
+        const viewerPrincipalId = url.searchParams.get("viewerPrincipalId")?.trim() || operatorActorId;
+        if (!resourceId || (resourceKind !== "project" && resourceKind !== "session" && resourceKind !== "work" && resourceKind !== "show")) {
+          json(response, 400, { error: "invalid_presence_query", message: "Provide ?resourceKind=<project|session|work|show>&resourceId=<id>." });
+          return;
+        }
+        json(response, 200, deps.presenceBus.snapshot({ viewerPrincipalId, resourceKind, resourceId }));
+        return;
+      }
+      if (method !== "POST") { notFound(response); return; }
+      if (denyRemoteMutation()) return;
+      if (forwardedNodeId) { json(response, 403, { error: "presence_local_only" }); return; }
+      const input = await readRequestBody<Record<string, any>>(request, { maxBytes: 128 * 1024 });
+      if (method === "POST" && url.pathname === "/v1/presence/state") {
+        json(response, 200, deps.presenceBus.publish(input as any));
+        return;
+      }
+      if (method === "POST" && url.pathname === "/v1/presence/submit-together") {
+        if (!deps.followupQueueService) { json(response, 503, { error: "followup_queue_unavailable" }); return; }
+        json(response, 200, deps.presenceBus.submitTogether(input as any, deps.followupQueueService, operatorActorId));
+        return;
+      }
+      notFound(response);
+    } catch (error) {
+      if (error instanceof PresenceBusError) {
+        json(response, error.status, { error: error.code, message: error.message, ...(error.extra ?? {}) });
+        return;
+      }
+      if (error instanceof FollowupQueueError) {
+        json(response, error.status, { error: error.code, message: error.message });
+        return;
+      }
+      json(response, 500, { error: "presence_request_failed", message: error instanceof Error ? error.message.slice(0, 300) : "failed" });
+    }
     return;
   }
 

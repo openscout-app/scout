@@ -10,6 +10,7 @@ export * from "./vercel-board/design-sweep.js";
 export * from "./board-store/index.js";
 export * from "./share-store/index.js";
 export * from "./lineage/index.js";
+export * from "./presence-fleet/index.js";
 export * from "./broker-work-sweeps.js";
 export {
   WorkLifecycleError,
