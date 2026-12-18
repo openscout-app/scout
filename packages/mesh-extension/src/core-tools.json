@@ -797,7 +797,7 @@
           "maxLength": 256
         },
         "to": {
-          "description": "Agent id, label, profile (fable/opus/kimi/grok), target:<name>, or ⌖name.",
+          "description": "Agent id, label, profile (fable/opus/kimi/grok), target:<name>, or ⌖name. A bare v4 or v7 UUID from Radar addresses that exact session. Use @<label> or id:<agent> to select an agent explicitly.",
           "type": "string",
           "minLength": 1
         },
