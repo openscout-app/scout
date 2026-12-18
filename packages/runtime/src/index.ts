@@ -175,6 +175,7 @@ export {
   EMPTY_ANTIGRAVITY_PERMISSION_RULES,
   defaultAntigravityPermissionSettingsPaths,
   isAllowedByAntigravityPermissionRules,
+  isRestrictedByAntigravityPermissionRules,
   parseAntigravityPermissionRule,
   readAntigravityPermissionRulesFromPaths,
   type AntigravityPermissionRules,
