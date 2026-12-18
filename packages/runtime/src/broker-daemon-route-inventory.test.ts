@@ -82,6 +82,7 @@ const expectedRouteInventory = [
   "GET /v1/derived",
   "GET /v1/derived/pending",
   "GET /v1/desk",
+  "GET /v1/dispatches",
   "GET /v1/endpoints",
   "GET /v1/events",
   "GET /v1/events/stream",

@@ -4315,6 +4315,65 @@ test("GET /v1/collaboration/records paginates incrementally by updatedAt + id, f
   }
 });
 
+describe("GET /v1/dispatches", () => {
+  test("lists undelivered asks newest first and pages through equal timestamps", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "openscout-dispatches-http-"));
+    const store = new SQLiteControlPlaneStore(join(dir, "control-plane.sqlite"));
+    try {
+      const at: Record<string, number> = { a: 1000, b: 2000, c: 2000, d: 2000, e: 3000 };
+      for (const id of ["c", "a", "e", "b", "d"]) {
+        store.recordScoutDispatch({ id, kind: "unknown", askedLabel: `@${id}`, detail: `no agent ${id}`, candidates: [],
+          dispatcherNodeId: "node-test", dispatchedAt: at[id]!, requesterId: "operator" });
+      }
+      const harness = createHarness();
+      harness.deps.journal.listScoutDispatches = (options) => store.listScoutDispatches(options);
+      const read = async (query: string) => {
+        const result = await requestRouter(harness, "GET", `/v1/dispatches${query}`);
+        expect(result.response.status).toBe(200);
+        return (result.body as { dispatches: Array<{ id: string; dispatchedAt: number }> }).dispatches;
+      };
+      const all = await read("");
+      expect(all.map((row) => row.id)).toEqual(["e", "d", "c", "b", "a"]);
+      expect(all[0]).toMatchObject({ kind: "unknown", askedLabel: "@e", detail: "no agent e", requesterId: "operator" });
+
+      const paged: string[] = [];
+      let page = await read("?limit=2");
+      while (page.length > 0) {
+        paged.push(...page.map((row) => row.id));
+        const last = page.at(-1)!;
+        page = await read(`?limit=2&before=${last.dispatchedAt}&beforeId=${last.id}`);
+      }
+      expect(paged).toEqual(["e", "d", "c", "b", "a"]);
+      expect((await read("?before=2000")).map((row) => row.id)).toEqual(["a"]);
+    } finally {
+      store.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("defaults the limit to 100, accepts 1 to 500, and rejects malformed parameters", async () => {
+    const harness = createHarness();
+    const seen: unknown[] = [];
+    harness.deps.journal.listScoutDispatches = (options) => { seen.push(options); return []; };
+    for (const query of ["", "?limit=1", "?limit=500"]) {
+      expect((await requestRouter(harness, "GET", `/v1/dispatches${query}`)).body).toEqual({ dispatches: [] });
+    }
+    expect(seen).toEqual([{ limit: 100 }, { limit: 1 }, { limit: 500 }]);
+    for (const query of ["limit=0", "limit=501", "limit=-1", "limit=1.5", "limit=abc", "limit=", "before=", "before=abc",
+      "before=1e3", "before=10.5", "before=9007199254740992", "beforeId=a", "before=1000&beforeId=", "before=1000&beforeId=%20"]) {
+      const bad = await requestRouter(harness, "GET", `/v1/dispatches?${query}`);
+      expect({ query, status: bad.response.status }).toEqual({ query, status: 400 });
+    }
+    expect(seen).toHaveLength(3);
+  });
+
+  test("has the same trust tier as the collaboration records read", async () => {
+    const { meshRouteTierFor } = await import("./mesh-route-matrix.js");
+    expect(meshRouteTierFor("GET", "/v1/dispatches")).toBe(meshRouteTierFor("GET", "/v1/collaboration/records"));
+    expect(meshRouteTierFor("GET", "/v1/dispatches")).toBe("local");
+  });
+});
+
 describe("conversation threading route", () => {
   test("passes the value and dry-run flag through and reports the result", async () => {
     const calls: unknown[] = [];

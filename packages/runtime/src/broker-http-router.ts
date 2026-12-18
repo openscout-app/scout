@@ -149,6 +149,7 @@ import {
   assertValidCollaborationRecordCursor,
   parseCollaborationEventCursorParams,
   parseCollaborationRecordCursorParams,
+  parseScoutDispatchListParams,
   type ActiveScoutBrokerService,
 } from "./broker-api.js";
 import { a2aJsonRpcError, type BrokerA2AService } from "./broker-a2a-service.js";
@@ -368,7 +369,7 @@ export type BrokerHttpRuntime = {
 
 export type BrokerHttpJournal = {
   listDeliveries: (options: { limit: number; invocationId?: string }) => DeliveryIntent[];
-  listScoutDispatches: (options: { limit: number; invocationId?: string }) => ScoutDispatchRecord[];
+  listScoutDispatches: (options: { limit: number; invocationId?: string; before?: number; beforeId?: string }) => ScoutDispatchRecord[];
 };
 
 /**
@@ -4539,6 +4540,16 @@ export function createBrokerHttpRouter(
         ownerId: url.searchParams.get("ownerId") ?? undefined,
         nextMoveOwnerId: url.searchParams.get("nextMoveOwnerId") ?? undefined,
       }));
+    } catch (error) {
+      badRequest(response, error);
+    }
+    return;
+  }
+
+  // Asks with no invocation (unknown, ambiguous or unavailable targets) exist only here.
+  if (method === "GET" && url.pathname === "/v1/dispatches") {
+    try {
+      json(response, 200, { dispatches: journal.listScoutDispatches(parseScoutDispatchListParams(url.searchParams)) });
     } catch (error) {
       badRequest(response, error);
     }

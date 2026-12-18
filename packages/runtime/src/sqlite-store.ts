@@ -4361,7 +4361,7 @@ export class SQLiteControlPlaneStore {
     );
   }
 
-  listScoutDispatches(options: { limit?: number; askedLabel?: string; invocationId?: string } = {}): ScoutDispatchRecord[] {
+  listScoutDispatches(options: { limit?: number; askedLabel?: string; invocationId?: string; before?: number; beforeId?: string } = {}): ScoutDispatchRecord[] {
     const limit = Math.max(1, Math.min(500, Math.floor(options.limit ?? 100)));
     const askedLabel = options.askedLabel?.trim();
     const invocationId = options.invocationId?.trim();
@@ -4374,6 +4374,16 @@ export class SQLiteControlPlaneStore {
     if (invocationId) {
       clauses.push(`invocation_id = ?${params.length + 1}`);
       params.push(invocationId);
+    }
+    if (options.before !== undefined) {
+      const before = `?${params.length + 1}`;
+      params.push(options.before);
+      if (options.beforeId !== undefined) {
+        clauses.push(`(dispatched_at < ${before} OR (dispatched_at = ${before} AND id < ?${params.length + 1}))`);
+        params.push(options.beforeId);
+      } else {
+        clauses.push(`dispatched_at < ${before}`);
+      }
     }
     params.push(limit);
     const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";

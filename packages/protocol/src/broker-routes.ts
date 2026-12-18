@@ -58,6 +58,8 @@ export const scoutBrokerPaths = {
     activity: "/v1/activity",
     collaborationRecords: "/v1/collaboration/records",
     collaborationEvents: "/v1/collaboration/events",
+    // Asks the runtime could not route or accept; newest first.
+    dispatches: "/v1/dispatches",
     boards: "/v1/boards",
     boardProvider: "/v1/board/provider",
     boardPresence: "/v1/board/presence",
