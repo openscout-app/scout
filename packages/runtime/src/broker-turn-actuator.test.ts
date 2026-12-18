@@ -6,6 +6,7 @@ import {
   interruptEndpointTurn,
   isInterruptibleLocalEndpoint,
   isSafeTargetPid,
+  resolveRemoteFlightExecutionNodeId,
   resolveTmuxSessionTarget,
   steerEndpointTurn,
   type BrokerTurnActuatorDeps,
@@ -471,5 +472,66 @@ describe("broker turn actuator", () => {
       transport: "a2a_http",
       metadata: { inPlace: true },
     }))).toBe(true);
+  });
+
+  test("resolveRemoteFlightExecutionNodeId uses execution node instead of requester taskHomeNodeId on both requester and executor", () => {
+    const flight = {
+      targetAgentId: "session-remote-1",
+      metadata: {
+        taskHomeNodeId: "node-requester",
+        dispatchAck: { nodeId: "node-executor" },
+      },
+    };
+    const invocation = {
+      targetAgentId: "session-remote-1",
+      targetNodeId: "node-executor",
+    };
+
+    // On requester: must forward to executor even though taskHomeNodeId === localNodeId.
+    expect(resolveRemoteFlightExecutionNodeId({
+      localNodeId: "node-requester",
+      flight,
+      invocation,
+      traceNodeId: "node-executor",
+    })).toBe("node-executor");
+
+    // On executor: must execute locally even though taskHomeNodeId === node-requester.
+    expect(resolveRemoteFlightExecutionNodeId({
+      localNodeId: "node-executor",
+      flight,
+      invocation,
+      traceNodeId: "node-executor",
+    })).toBeNull();
+  });
+
+  test("resolveRemoteFlightExecutionNodeId falls back through dispatchAck, invocation targetNodeId, agent authority, and endpoint", () => {
+    expect(resolveRemoteFlightExecutionNodeId({
+      localNodeId: "node-a",
+      flight: { targetAgentId: "sess-1", metadata: { dispatchAck: { nodeId: "node-b" } } },
+    })).toBe("node-b");
+
+    expect(resolveRemoteFlightExecutionNodeId({
+      localNodeId: "node-a",
+      flight: { targetAgentId: "sess-1", metadata: {} },
+      invocation: { targetAgentId: "sess-1", targetNodeId: "node-c" },
+    })).toBe("node-c");
+
+    expect(resolveRemoteFlightExecutionNodeId({
+      localNodeId: "node-a",
+      flight: { targetAgentId: "agent-d", metadata: {} },
+      agents: { "agent-d": { authorityNodeId: "node-d" } },
+    })).toBe("node-d");
+
+    expect(resolveRemoteFlightExecutionNodeId({
+      localNodeId: "node-a",
+      flight: { targetAgentId: "sess-e", metadata: {} },
+      endpoints: { "ep-e": { nodeId: "node-e", agentId: "sess-e", sessionId: "sess-e" } },
+    })).toBe("node-e");
+
+    expect(resolveRemoteFlightExecutionNodeId({
+      localNodeId: "node-a",
+      flight: { targetAgentId: "sess-local", metadata: { taskHomeNodeId: "node-other" } },
+      traceNodeId: "node-a",
+    })).toBeNull();
   });
 });

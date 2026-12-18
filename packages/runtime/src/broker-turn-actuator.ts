@@ -1,4 +1,4 @@
-import type { AgentEndpoint } from "@openscout/protocol";
+import type { AgentEndpoint, FlightRecord, InvocationRequest } from "@openscout/protocol";
 
 import {
   interruptAcpAgentSession,
@@ -875,4 +875,46 @@ export async function steerEndpointTurn(
     reason: "steer_unsupported",
     detail: `Transport ${transport ?? "unknown"} does not support mid-turn steering.`,
   };
+}
+
+/**
+ * Determine which remote mesh node is executing a flight (for cancel/steer forwarding).
+ *
+ * Strictly resolves execution ownership (live session trace -> dispatchAck.nodeId ->
+ * invocation.targetNodeId -> agent authorityNodeId -> endpoint nodeId) and deliberately
+ * ignores `metadata.taskHomeNodeId`, which identifies the requester/origin node rather
+ * than where the turn executes.
+ */
+export function resolveRemoteFlightExecutionNodeId(input: {
+  localNodeId: string;
+  flight: Pick<FlightRecord, "targetAgentId" | "metadata">;
+  invocation?: Pick<InvocationRequest, "targetAgentId" | "targetNodeId">;
+  traceNodeId?: string | null;
+  agents?: Record<string, { authorityNodeId?: string | null } | undefined>;
+  endpoints?: Record<string, { nodeId?: string | null; agentId?: string | null; sessionId?: string | null } | undefined>;
+}): string | null {
+  const clean = (value: unknown): string => (typeof value === "string" ? value.trim() : "");
+  const traceNode = clean(input.traceNodeId);
+  const dispatchAck = input.flight.metadata?.dispatchAck as { nodeId?: unknown } | undefined;
+  const dispatchAckNode = clean(dispatchAck?.nodeId);
+  const targetNode = clean(input.invocation?.targetNodeId);
+  const targetAgentId = clean(input.flight.targetAgentId) || clean(input.invocation?.targetAgentId);
+  const agentAuthorityNode = targetAgentId
+    ? clean(input.agents?.[targetAgentId]?.authorityNodeId)
+    : "";
+  const endpointNode = targetAgentId && input.endpoints
+    ? clean(
+        Object.values(input.endpoints).find((endpoint) =>
+          endpoint && (endpoint.agentId === targetAgentId || endpoint.sessionId === targetAgentId),
+        )?.nodeId,
+      )
+    : "";
+  const executionNode =
+    traceNode
+    || dispatchAckNode
+    || targetNode
+    || agentAuthorityNode
+    || endpointNode
+    || "";
+  return executionNode && executionNode !== input.localNodeId ? executionNode : null;
 }
