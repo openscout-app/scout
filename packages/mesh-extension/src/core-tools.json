@@ -160,7 +160,7 @@
   {
     "name": "feedback_send",
     "title": "Send Scout Feedback",
-    "description": "File feedback about Scout itself with the OpenScout team: a bug, a rough edge, a missing capability. The note is redacted, saved locally, signed with this host's identity key, then uploaded; the report names the sender (agent, harness, project, host). Optionally attach up to 4 PNG, JPEG, or WebP screenshots via `image` or `images` (max 1.5 MB each). Set diagnostics only when the note is about Scout misbehaving on this machine — it attaches bounded, redacted service logs. This is not a message to another agent; use ask for that.",
+    "description": "Report a Scout issue privately to the OpenScout team. For permitted automatic feedback, set noteOnly=true and send one sanitized summary per issue. Local uploads are host-signed. Standard local reports name the agent, harness, project and host. Only with separate permission, attach diagnostics (redacted service logs) or up to 4 PNG, JPEG or WebP screenshots (1.5 MB each). Only status uploaded confirms delivery. A saved report is local.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -168,6 +168,10 @@
           "type": "string",
           "minLength": 1,
           "maxLength": 8000
+        },
+        "noteOnly": {
+          "description": "Omit sender, system and collector details from the report. Cannot include diagnostics or screenshots.",
+          "type": "boolean"
         },
         "image": {
           "description": "Local PNG, JPEG, or WebP screenshot path to attach.",
@@ -793,7 +797,7 @@
           "maxLength": 256
         },
         "to": {
-          "description": "Agent id, label, profile (fable/opus/kimi/grok), target:<name>, or ⌖name.",
+          "description": "Agent id, label, profile (fable/opus/kimi/grok), target:<name>, or ⌖name. A bare v4 or v7 UUID from Radar addresses that exact session. Use @<label> or id:<agent> to select an agent explicitly.",
           "type": "string",
           "minLength": 1
         },

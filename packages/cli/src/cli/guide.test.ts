@@ -1,4 +1,5 @@
 import { createScoutCommandContext } from "./context.ts";
+import { runFeedbackCommand, runReportCommand } from "./commands/report.ts";
 import type { WorkStatus } from "./commands/status.ts";
 import type { KnowledgeSearchHit } from "@openscout/runtime";
 import { describe, expect, test } from "bun:test";
@@ -295,6 +296,15 @@ describe("guide command answers", () => {
     expect(out).toContain("scout wait work-1");
     expect(await commandText("ask", { args: "Don't send", key: async () => "escape", deps: { ask: unavailable } })).toBe("Cancelled. No ask sent.");
     expect(await commandText("ask")).toContain("/ask <task>");
+  });
+
+  test("note-only feedback rejects rich flags before reading files or collecting a report", async () => {
+    const context = createScoutCommandContext({ cwd: "/work/project", env: {} });
+    const flags = ["--note-only", "--local-only", "--file", "missing-fixture"];
+    for (const extra of [["--diagnostics"], ["--image", "private.png"]]) {
+      await expect(runFeedbackCommand(context, [...flags, ...extra])).rejects.toThrow("--note-only feedback cannot include");
+    }
+    await expect(runReportCommand(context, flags)).rejects.toThrow("--note-only feedback cannot include");
   });
 
   test("/feedback previews just the note and last answer, toggles diagnostics, and cancels safely", async () => {
