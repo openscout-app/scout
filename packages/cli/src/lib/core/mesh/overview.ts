@@ -118,14 +118,32 @@ function postQuantumFix<T extends object>(identity: T, error: string) {
 }
 
 export async function loadScoutMeshOverview(
-  options: { machine?: string; all?: boolean; askCheck?: boolean } = {},
+  options: { machine?: string; requireUnique?: boolean; skipStale?: boolean; all?: boolean; askCheck?: boolean } = {},
   deps: ScoutRecentDeps = {},
 ): Promise<ScoutMeshOverview> {
   const timeoutMs = deps.timeoutMs ?? RECENT_TIMEOUT_MS;
-  const [{ machines: states, nodes }, trust] = await Promise.all([
-    loadMachineNodeStates(options, deps),
-    options.askCheck === false ? null : loadTrustListing(deps, timeoutMs),
-  ]);
+  let states: Awaited<ReturnType<typeof loadMachineNodeStates>>["machines"];
+  let nodes: Awaited<ReturnType<typeof loadMachineNodeStates>>["nodes"];
+  let trust: Awaited<ReturnType<typeof loadTrustListing>> = null;
+  if (options.requireUnique) {
+    const loaded = await loadMachineNodeStates(options, deps);
+    states = loaded.machines;
+    nodes = loaded.nodes;
+    if (states.length === 0) {
+      return { machines: [], howTo: MESH_HOW_TO };
+    }
+    if (options.askCheck !== false && states.some((state) => !state.local && state.status === "ok")) {
+      trust = await loadTrustListing(deps, timeoutMs);
+    }
+  } else {
+    const [loaded, loadedTrust] = await Promise.all([
+      loadMachineNodeStates(options, deps),
+      options.askCheck === false ? null : loadTrustListing(deps, timeoutMs),
+    ]);
+    states = loaded.machines;
+    nodes = loaded.nodes;
+    trust = loadedTrust;
+  }
   const peers = trust?.peers ?? null;
   const machines = await Promise.all(states.map(async (state): Promise<ScoutMeshMachine> => {
     const host = scoutSessionHostForNode(state.node);

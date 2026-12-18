@@ -938,11 +938,9 @@ export class SpineBrokerStore {
         collectStreamByCreatedAt({ conversationId: convId });
       }
     } else if (participantId) {
-      const memberConvIds = new Set<string>();
-      for (const memberRow of this.listCollectionPages("member", { actorId: participantId })) {
-        const cid = typeof memberRow.conversationId === "string" ? memberRow.conversationId : "";
-        if (cid) memberConvIds.add(cid);
-      }
+      const memberConvIds = new Set<string>(
+        this.options.kernel.reader.listMemberConversationIds(participantId),
+      );
       if (conversationsById) {
         for (const conv of Object.values(conversationsById)) {
           if (conv.participantIds.includes(participantId)) memberConvIds.add(conv.id);
