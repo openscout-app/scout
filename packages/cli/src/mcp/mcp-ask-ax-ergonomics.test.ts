@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import { normalizeScoutRuntimeModel } from "@openscout/protocol";
 import { ScoutBrokerHttpError } from "@openscout/runtime/client";
 
 import {
@@ -15,6 +16,8 @@ import {
   isCallerInputError,
   isSecurityOrPolicyError,
 } from "../lib/core/broker/broker-capability.ts";
+import { askRuntimeWithRetry } from "../lib/core/broker/ask-runtime-retry.ts";
+import type { ScoutAskCommand } from "../lib/core/broker/ask-types.ts";
 import {
   buildDirectHarnessCommand,
   resolveDirectFallbackTarget,
@@ -31,6 +34,7 @@ import { createScoutMcpServer } from "./scout-mcp.ts";
 type TestMcpDependencies = NonNullable<NonNullable<Parameters<typeof createScoutMcpServer>[0]>["dependencies"]>;
 
 const tempDirs: string[] = [];
+const noRetry = { windowMs: 0, absentWindowMs: 0 };
 
 function makeTempDir(prefix = "openscout-ax-ergo-"): string {
   const dir = mkdtempSync(join(tmpdir(), prefix));
@@ -58,6 +62,7 @@ async function connectMcp(
     dependencies: {
       resolveSenderId: async () => "operator.main",
       resolveBrokerUrl: () => "http://127.0.0.1:43110",
+      runtimeRetry: noRetry,
       getFlight: async () => null,
       getInvocationLifecycle: async () => null,
       waitForFlight: async () => {
@@ -429,6 +434,7 @@ describe("Part 4 & Part 5: Direct local harness fallback and explicit error orig
       askHandler: async () => {
         throw new ScoutBrokerHttpError(503, "/v1/deliver", "Service Unavailable");
       },
+      runtimeRetry: noRetry,
       directFallbackRunner: async (spec) => {
         expect(spec.harness).toBe("claude");
         expect(spec.stdinText).toBe("Audit the worker patch cleanly.");
@@ -464,6 +470,75 @@ describe("Part 4 & Part 5: Direct local harness fallback and explicit error orig
       }),
     ).rejects.toThrow("503");
     expect(fallbackCalled).toBe(false);
+  });
+
+  test("a dropped connection retries the same request and returns the runtime's receipt", async () => {
+    const dir = makeTempDir();
+    const commands: ScoutAskCommand[] = [];
+    let launched = 0;
+    const askHandler = async (command: ScoutAskCommand) => {
+      commands.push(command);
+      if (commands.length % 3 !== 0) throw Object.assign(new Error("socket hang up"), { code: "ECONNRESET" });
+      return { ok: true, state: "queued" as const, ids: { flightId: "flt-original", invocationId: "inv-original" } };
+    };
+    const directFallbackRunner = async () => { launched += 1; return { stdout: "", stderr: "", exitCode: 0 }; };
+    const runtimeRetry = { sleep: async () => {} };
+    let written: unknown;
+    const context = { cwd: dir, env: {}, stderr: () => {}, output: { writeValue: (value: unknown) => { written = value; } } } as never;
+    const { client, close } = await connectMcp(
+      { scoutAskHandler: askHandler, directFallbackRunner, runtimeRetry },
+      { defaultCurrentDirectory: dir },
+    );
+    try {
+      const viaMcp = await client.callTool({ name: "ask", arguments: { projectPath: dir, harness: "codex", body: "Review" } });
+      await runAskWithOptions(context, parseAskCommandOptions(["--project", dir, "--harness", "codex", "--as", "reviewer", "--reply-mode", "none", "Review"], dir),
+        { askHandler, directFallbackRunner, runtimeRetry });
+      expect(viaMcp.structuredContent).toMatchObject({ ok: true, ids: { flightId: "flt-original" } });
+      expect(written).toMatchObject({ receipt: { ids: { flightId: "flt-original" } } });
+      expect(commands).toHaveLength(6);
+      for (const three of [commands.slice(0, 3), commands.slice(3)]) {
+        expect(three[1]).toEqual(three[0]!);
+        expect(three[2]).toEqual(three[0]!);
+        expect(three[0]!.requestId).toBeTruthy();
+      }
+      expect(launched).toBe(0);
+    } finally {
+      await close();
+    }
+  });
+
+  test("retries end within a bounded time, sooner when nothing listens, and at once on a refusal", async () => {
+    const run = async (errors: Error[]) => {
+      let clock = 0;
+      let asks = 0;
+      const outcome = await askRuntimeWithRetry({
+        ask: async () => { throw errors[Math.min(asks++, errors.length - 1)]!; },
+        baseUrl: () => "http://127.0.0.1:43110",
+        canFallBack: (error) => !isCallerInputError(error),
+        retry: { now: () => clock, sleep: async (ms) => { clock += ms; } },
+      });
+      return { clock, asks, failure: outcome.failure };
+    };
+    const reset = Object.assign(new Error("socket hang up"), { code: "ECONNRESET" });
+    const refused = Object.assign(new Error("connect ECONNREFUSED"), { code: "ECONNREFUSED" });
+    const unknownOutcome = new ScoutBrokerHttpError(400, "/v1/deliver", "request_outcome_unknown");
+
+    const stalled = await run([reset]);
+    expect(stalled.clock).toBeGreaterThan(9_000);
+    expect(stalled.clock).toBeLessThanOrEqual(12_000);
+    expect((await run([refused])).clock).toBeLessThanOrEqual(3_000);
+    // A dropped connection, then nothing listening: the runtime is restarting.
+    expect((await run([reset, refused])).clock).toBeGreaterThan(9_000);
+    expect(await run([reset, unknownOutcome])).toMatchObject({ asks: 2, failure: unknownOutcome });
+    expect((await run([new ScoutBrokerHttpError(500, "/v1/deliver", "broken")])).asks).toBe(1);
+  });
+
+  test("the fallback passes the model id the runtime would resolve", () => {
+    const error = Object.assign(new Error("reset"), { code: "ECONNRESET" });
+    const plan = resolveDirectHarnessFallbackPlan({ error, model: "astra", projectPath: "/tmp/repo", env: {} });
+    expect(plan).toMatchObject({ harness: "codex", requestedModel: "astra", model: "gpt-6-astra" });
+    expect(buildDirectHarnessCommand({ ...plan!, prompt: "Review", env: {} }).args)
+      .toEqual(["exec", "--model", "gpt-6-astra", "-"]);
   });
 
   test("CLI and MCP keep exact session asks on that session when the runtime fails", async () => {
@@ -672,7 +747,10 @@ describe("Part 4 & Part 5: Direct local harness fallback and explicit error orig
       await kimiMcp.close();
     }
 
-    // 3. fable profile via broker 500 -> runs `claude -p --output-format text --model fable`
+    // 3. fable profile via broker 500 -> runs claude with the model id the runtime resolves
+    const fable = normalizeScoutRuntimeModel("claude", "fable");
+    const fableModel = fable.ok ? fable.resolved : "";
+    expect(fableModel).toStartWith("claude-fable-");
     const fableMcp = await connectMcp(
       {
         scoutAskHandler: async () => {
@@ -680,7 +758,7 @@ describe("Part 4 & Part 5: Direct local harness fallback and explicit error orig
         },
         directFallbackRunner: async (spec) => {
           expect(spec.harness).toBe("claude");
-          expect(spec.args).toEqual(["-p", "--output-format", "text", "--model", "fable"]);
+          expect(spec.args).toEqual(["-p", "--output-format", "text", "--model", fableModel]);
           expect(spec.stdinText).toBe("Draft the spec");
           return { stdout: "Fable direct fallback answer.", stderr: "", exitCode: 0 };
         },
@@ -696,7 +774,7 @@ describe("Part 4 & Part 5: Direct local harness fallback and explicit error orig
       expect(structured.ok).toBe(true);
       expect(structured.mode).toBe("direct_fallback");
       expect(structured.harness).toBe("claude");
-      expect(structured.model).toBe("fable");
+      expect(structured.model).toBe(fableModel);
       expect(structured.reply).toBe("Fable direct fallback answer.");
     } finally {
       await fableMcp.close();

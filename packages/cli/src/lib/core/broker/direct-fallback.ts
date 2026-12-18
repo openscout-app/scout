@@ -11,7 +11,7 @@
  * via stdin or a cleaned-up temp file, and returning an honest structured
  * receipt with `mode: "direct_fallback"` and `fallbackReason`.
  */
-import { parseScoutComposerRouteTarget } from "@openscout/protocol";
+import { normalizeScoutRuntimeModel, parseScoutComposerRouteTarget } from "@openscout/protocol";
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { mkdir, rm, writeFile } from "node:fs/promises";
@@ -73,7 +73,10 @@ export interface DirectHarnessFallbackEligibilityInput {
 
 export interface DirectHarnessFallbackPlan {
   readonly harness: DirectFallbackHarness;
+  /** The model name the harness receives, resolved the way the runtime resolves it. */
   readonly model?: string;
+  /** The model as the caller or the launch profile named it. */
+  readonly requestedModel?: string;
   readonly projectPath: string;
   readonly fallbackReason: string;
 }
@@ -177,7 +180,7 @@ export function resolveDirectFallbackTarget(input: {
     if (modelLower.startsWith("claude") || modelLower === "opus" || modelLower === "sonnet" || modelLower === "haiku" || modelLower === "fable") {
       return { harness: "claude", model: explicitModel };
     }
-    if (modelLower.startsWith("gpt-") || modelLower.startsWith("o1") || modelLower.startsWith("o3") || modelLower.startsWith("o4") || modelLower.includes("codex")) {
+    if (modelLower === "astra" || modelLower.startsWith("gpt-") || modelLower.startsWith("o1") || modelLower.startsWith("o3") || modelLower.startsWith("o4") || modelLower.includes("codex")) {
       return { harness: "codex", model: explicitModel };
     }
   }
@@ -264,9 +267,10 @@ export function resolveDirectHarnessFallbackPlan(
     return null;
   }
   const projectPath = resolve(rawDir);
+  const model = target.model ? normalizeScoutRuntimeModel(target.harness, target.model) : null;
   return {
     harness: target.harness,
-    ...(target.model ? { model: target.model } : {}),
+    ...(model ? { requestedModel: model.requested, model: model.ok ? model.resolved : model.requested } : {}),
     projectPath,
     fallbackReason: formatBrokerErrorShortReason(input.error),
   };

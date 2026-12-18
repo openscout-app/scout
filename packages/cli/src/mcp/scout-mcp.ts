@@ -38,6 +38,7 @@ import {
   resolveDirectHarnessFallbackPlan,
   type DirectHarnessRunner,
 } from "../lib/core/broker/direct-fallback.ts";
+import { askRuntimeWithRetry, type AskRuntimeRetryOptions } from "../lib/core/broker/ask-runtime-retry.ts";
 import { requireScoutDirectory, replyToScoutTask } from "../lib/core/broker/service.ts";
 import { skillClient, skillAskReceipt } from "../lib/core/broker/skill-client.ts";
 import { registerFlightCancelTool } from "./flight-cancel.ts";
@@ -229,6 +230,7 @@ import {
   ASK_ERROR_CODES,
   INLINE_ASK_WAIT_STATUSES,
   nativeSessionUuid,
+  type ScoutAskCommand,
   type ScoutAskReplyMode,
   type ScoutAskReceipt,
 } from "../lib/core/broker/ask-types.ts";
@@ -849,6 +851,7 @@ type ScoutMcpDependencies = {
     options: { currentDirectory: string; env: NodeJS.ProcessEnv },
   ) => Promise<CrewRoleAskResolution>;
   directFallbackRunner?: DirectHarnessRunner;
+  runtimeRetry?: AskRuntimeRetryOptions;
   progressHeartbeatMs?: number;
   loadCrewSummary?: (options: {
     currentDirectory: string;
@@ -6783,93 +6786,93 @@ export function createScoutMcpServer(options: {
           }
         : null;
 
+      const fallbackPlanFor = (error: unknown) => resolveDirectHarnessFallbackPlan({
+        error,
+        to: targetTo,
+        host: effectiveOnHost,
+        task,
+        channel,
+        completion,
+        relation,
+        env,
+        harness: resolvedHarness,
+        model: resolvedModel,
+        runtimeProfile: effectiveProfile,
+        projectPath: targetProjectPath,
+        currentDirectory: resolvedCurrentDirectory,
+      });
+      let transientFallbackTrigger: unknown = null;
       if (!structuredContent) {
-        try {
-          structuredContent = await deps.scoutAskHandler({
-            requestId: effectiveRequestId,
-            task,
-            ...(taskImage ? { image: taskImage } : {}),
-            ...(taskDecision?.images.length ? { decisionImages: taskDecision.images } : {}),
-            ...(completion ? { completion } : {}),
-            ...(relation ? { relation } : {}),
-            senderId: resolvedSenderId,
-            ...(effectiveProfile
-              ? {
-                  runtimeProfile: effectiveProfile,
-                  ...(targetProjectPath ? { projectPath: targetProjectPath } : {}),
-                }
-              : targetProjectPath
-              ? { projectPath: targetProjectPath }
-              : { to: targetTo ?? "" }),
-            body,
-            ...(resolvedHarness ? { harness: resolvedHarness } : {}),
-            ...(resolvedModel ? { model: resolvedModel } : {}),
-            ...(resolvedReasoningEffort ? { reasoningEffort: resolvedReasoningEffort } : {}),
-            ...(placement ? { placement } : {}),
-            ...(resolvedExecutionMode ? { executionMode: resolvedExecutionMode } : {}),
-            ...(inputWorkload ? { workload: inputWorkload } : {}),
-            ...(resolvedSandbox ? { sandbox: resolvedSandbox } : {}),
-            ...(effectiveRuntime ? { runtimeLiteral: effectiveRuntime } : {}),
-            ...(crewResolution?.ok ? { crewRole: crewResolution.role } : {}),
-            ...((effectiveRuntime || harness || model || reasoningEffort) ? {
-              executionSource: {
-                ...(resolvedHarness
-                  ? { harness: harness ? "flag" as const : "literal" as const }
-                  : {}),
-                ...(resolvedModel
-                  ? { model: model ? "flag" as const : "literal" as const }
-                  : {}),
-                ...(resolvedReasoningEffort
-                  ? { reasoningEffort: reasoningEffort ? "flag" as const : "literal" as const }
-                  : {}),
-              },
-            } : {}),
-            ...(workspace ? { workspace } : {}),
-            ...(session ? { session } : {}),
-            ...(workItem ? { workItem } : {}),
-            ...(labels ? { labels } : {}),
-            ...(channel ? { channel } : {}),
-            ...(resolveExplicitSessionId(env) ? { requesterSessionId: resolveExplicitSessionId(env)! } : {}),
-            ...(resolvedReplyToSessionId ? { replyToSessionId: resolvedReplyToSessionId } : {}),
-            ...(claimedSessionHarness(resolvedReplyToSessionId, env) ? { replyToSessionHarness: claimedSessionHarness(resolvedReplyToSessionId, env) } : {}),
-            ...((traceparent ?? env.TRACEPARENT) ? { traceparent: traceparent ?? env.TRACEPARENT } : {}),
-            replyMode: resolvedReplyMode,
-            currentDirectory: resolvedCurrentDirectory,
-            source: "scout-mcp",
-            ...(effectiveOnHost ? { host: effectiveOnHost } : {}),
-            aliasScope: aliasProject || aliasHost ? {
-              ...(aliasProject ? { projectRoot: resolve(resolvedCurrentDirectory, aliasProject) } : {}),
-              ...(aliasHost ? { nodeId: aliasHost } : {}),
-            } : undefined,
-          });
-        } catch (error) {
-          askDispatchError = error;
-        }
+        const askCommand: ScoutAskCommand = {
+          requestId: effectiveRequestId,
+          task,
+          ...(taskImage ? { image: taskImage } : {}),
+          ...(taskDecision?.images.length ? { decisionImages: taskDecision.images } : {}),
+          ...(completion ? { completion } : {}),
+          ...(relation ? { relation } : {}),
+          senderId: resolvedSenderId,
+          ...(effectiveProfile
+            ? {
+                runtimeProfile: effectiveProfile,
+                ...(targetProjectPath ? { projectPath: targetProjectPath } : {}),
+              }
+            : targetProjectPath
+            ? { projectPath: targetProjectPath }
+            : { to: targetTo ?? "" }),
+          body,
+          ...(resolvedHarness ? { harness: resolvedHarness } : {}),
+          ...(resolvedModel ? { model: resolvedModel } : {}),
+          ...(resolvedReasoningEffort ? { reasoningEffort: resolvedReasoningEffort } : {}),
+          ...(placement ? { placement } : {}),
+          ...(resolvedExecutionMode ? { executionMode: resolvedExecutionMode } : {}),
+          ...(inputWorkload ? { workload: inputWorkload } : {}),
+          ...(resolvedSandbox ? { sandbox: resolvedSandbox } : {}),
+          ...(effectiveRuntime ? { runtimeLiteral: effectiveRuntime } : {}),
+          ...(crewResolution?.ok ? { crewRole: crewResolution.role } : {}),
+          ...((effectiveRuntime || harness || model || reasoningEffort) ? {
+            executionSource: {
+              ...(resolvedHarness
+                ? { harness: harness ? "flag" as const : "literal" as const }
+                : {}),
+              ...(resolvedModel
+                ? { model: model ? "flag" as const : "literal" as const }
+                : {}),
+              ...(resolvedReasoningEffort
+                ? { reasoningEffort: reasoningEffort ? "flag" as const : "literal" as const }
+                : {}),
+            },
+          } : {}),
+          ...(workspace ? { workspace } : {}),
+          ...(session ? { session } : {}),
+          ...(workItem ? { workItem } : {}),
+          ...(labels ? { labels } : {}),
+          ...(channel ? { channel } : {}),
+          ...(resolveExplicitSessionId(env) ? { requesterSessionId: resolveExplicitSessionId(env)! } : {}),
+          ...(resolvedReplyToSessionId ? { replyToSessionId: resolvedReplyToSessionId } : {}),
+          ...(claimedSessionHarness(resolvedReplyToSessionId, env) ? { replyToSessionHarness: claimedSessionHarness(resolvedReplyToSessionId, env) } : {}),
+          ...((traceparent ?? env.TRACEPARENT) ? { traceparent: traceparent ?? env.TRACEPARENT } : {}),
+          replyMode: resolvedReplyMode,
+          currentDirectory: resolvedCurrentDirectory,
+          source: "scout-mcp",
+          ...(effectiveOnHost ? { host: effectiveOnHost } : {}),
+          aliasScope: aliasProject || aliasHost ? {
+            ...(aliasProject ? { projectRoot: resolve(resolvedCurrentDirectory, aliasProject) } : {}),
+            ...(aliasHost ? { nodeId: aliasHost } : {}),
+          } : undefined,
+        };
+        const outcome = await askRuntimeWithRetry({
+          ask: () => deps.scoutAskHandler(askCommand),
+          baseUrl: () => deps.resolveBrokerUrl(),
+          canFallBack: (error) => fallbackPlanFor(error) !== null,
+          retry: deps.runtimeRetry,
+        });
+        structuredContent = outcome.receipt;
+        askDispatchError = outcome.failure;
+        transientFallbackTrigger = outcome.trigger;
       }
 
-      const transientFallbackTrigger = askDispatchError
-        ?? (structuredContent && !structuredContent.ok && (structuredContent.error?.code === "broker_unreachable" || structuredContent.error?.code === "preflight_failed")
-          ? new BrokerTransientError(structuredContent.error.message, {
-              baseUrl: deps.resolveBrokerUrl(),
-              reason: "unreachable",
-            })
-          : null);
       if (transientFallbackTrigger) {
-        const fallbackPlan = resolveDirectHarnessFallbackPlan({
-          error: transientFallbackTrigger,
-          to: targetTo,
-          host: effectiveOnHost,
-          task,
-          channel,
-          completion,
-          relation,
-          env,
-          harness: resolvedHarness,
-          model: resolvedModel,
-          runtimeProfile: effectiveProfile,
-          projectPath: targetProjectPath,
-          currentDirectory: resolvedCurrentDirectory,
-        });
+        const fallbackPlan = fallbackPlanFor(transientFallbackTrigger);
         if (fallbackPlan) {
           const fallback = await executeDirectHarnessFallback({
             plan: fallbackPlan,
