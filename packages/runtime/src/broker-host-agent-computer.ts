@@ -450,6 +450,17 @@ function shaped(result: Record<string, string>, keys: readonly string[] = [], lo
 
 type Context = { newOutputPath: () => string };
 
+// Older helpers do not tag all denials. Only methods with a known prerequisite
+// can offer a passive hint; a lease tier alone never identifies a permission.
+function legacyPermission(method: string): ComputerMissingPermission | undefined {
+  switch (method) {
+    case "capture.screenshotAppWindow": return "screen_recording";
+    case "input.key": case "input.text":
+    case "pointer.click": case "pointer.drag": case "pointer.scroll":
+    case "ui.press": case "ui.setValue": return "accessibility";
+  }
+}
+
 type Operation = {
   /** The agent method; the first one the agent lists is used. */
   methods: readonly string[];
@@ -1123,7 +1134,7 @@ export function createHostAgentComputer(deps: HostAgentComputerDeps = {}): HostA
   const setupPromptedAt = new Map<ComputerMissingPermission, number>();
   const setupPromptsInFlight = new Set<ComputerMissingPermission>();
 
-  async function operationSetup(permission: ComputerMissingPermission, leaseId: string | undefined, operation: "link" | "leased") {
+  async function operationSetup(permission: ComputerMissingPermission, leaseId: string | undefined, operation: "link" | "leased" | "snapshot") {
     const setupUrl = buildComputerSetupUrl([permission]);
     const guidance = {
       missingPermissions: [permission],
@@ -1137,8 +1148,13 @@ export function createHostAgentComputer(deps: HostAgentComputerDeps = {}): HostA
     const entry = held.get(leaseId);
     if (!entry) return {};
 
-    // Begin may have been pending, or a previously active lease may have ended.
-    // Check only on an explicit operation denial, never on the normal read path.
+    if (operation === "snapshot") {
+      const permissions = await call!("permissions.snapshot", {}, { timeoutMs: 1_500 }).catch(() => null);
+      const field = permission === "accessibility" ? "accessibility" : "screenRecording";
+      if (!permissions?.ok || permissions.result?.[field] !== "denied" || held.get(leaseId) !== entry) return {};
+    }
+
+    // Check after the snapshot: consent or the held connection may have changed.
     const reply = await call!("drive.status", {}, { timeoutMs: 1_500 }).catch(() => null);
     if (!reply?.ok || held.get(leaseId) !== entry) return {};
     const snapshot = parsed(reply.result ?? {}, "snapshot").value as Fields | null;
@@ -1147,6 +1163,12 @@ export function createHostAgentComputer(deps: HostAgentComputerDeps = {}): HostA
       : null;
     if (!lease || lease.releasedAt || lease.status !== "driving"
       || ((entry.pendingAtBegin || lease.consent !== undefined) && lease.consent !== "active")) return {};
+
+    // A missing prerequisite does not prove why the operation failed or
+    // whether input took effect. Never launch setup or advise a blind retry.
+    if (operation === "snapshot") {
+      return { ...guidance, next: `Review ${permission} in Scout Computer setup (${setupUrl}). Check the operation result before retrying.` };
+    }
 
     const last = setupPromptedAt.get(permission);
     if (!defaultOpenSetupUrl || setupPromptsInFlight.has(permission)
@@ -1165,7 +1187,9 @@ export function createHostAgentComputer(deps: HostAgentComputerDeps = {}): HostA
   }
 
   /** Maps by the bracket code only. The agent's prose is carried as detail, never read. */
-  async function refused(reply: HeldAgentReply, leaseId?: string, operation?: "link" | "leased"): Promise<HostAgentComputerAnswer> {
+  async function refused(
+    reply: HeldAgentReply, leaseId?: string, operation?: "link" | "leased", fallback?: ComputerMissingPermission,
+  ): Promise<HostAgentComputerAnswer> {
     if (reply.failure) return noAnswer(reply);
     const message = typeof reply.error === "string" ? reply.error : "";
     const code = BRACKET_CODE.exec(message)?.[1];
@@ -1179,7 +1203,9 @@ export function createHostAgentComputer(deps: HostAgentComputerDeps = {}): HostA
     const setupFields = operation && permission ? await operationSetup(permission, leaseId, operation) : {};
     const status = code ? AGENT_CODE_STATUS[code] : undefined;
     if (!code) {
-      return { status: 502, body: scrubbed({ error: "host_agent_error", detail: detail || "Scout Computer refused the call without a reason." }) };
+      const hint = fallback && message.trim() && !message.trimStart().startsWith("[")
+        ? await operationSetup(fallback, leaseId, "snapshot") : {};
+      return { status: 502, body: scrubbed({ error: "host_agent_error", detail: detail || "Scout Computer refused the call without a reason.", ...hint }) };
     }
     if (status === undefined) {
       // A code newer than this list: still a 502, but the code is passed on so it can be read.
@@ -1634,6 +1660,7 @@ export function createHostAgentComputer(deps: HostAgentComputerDeps = {}): HostA
     // The token is checked before anything else is read and before the agent is asked anything.
     const unlocked = leaseId ? unlock(leaseId, input) : undefined;
     if (unlocked && !("secret" in unlocked)) return unlocked;
+    const entry = leaseId ? held.get(leaseId) : undefined;
     const params = operation.params(input, context);
     const have = await agentMethods({ autoStart: operation.lease !== "required", input, caller });
     if (!(have instanceof Set)) return have as HostAgentComputerAnswer;
@@ -1646,7 +1673,12 @@ export function createHostAgentComputer(deps: HostAgentComputerDeps = {}): HostA
       params.leaseSecret = unlocked.secret;
     }
     const reply = await call!(method, params, { timeoutMs: operation.timeoutMs ?? 10_000 });
-    if (!reply.ok) return refused(reply, leaseId, leaseId ? "leased" : "link");
+    if (!reply.ok) {
+      if (leaseId && held.get(leaseId) !== entry) return refused(reply);
+      if (method === "screen.status") return refused(reply, leaseId);
+      const fallback = leaseId && have.has("permissions.snapshot") ? legacyPermission(method) : undefined;
+      return refused(reply, leaseId, leaseId ? "leased" : "link", fallback);
+    }
     try {
       return { status: 200, body: scrubbed({ ...operation.result(reply.result ?? {}), ...(params.leaseId ? { leaseId: params.leaseId } : {}) }) };
     } catch (error) {

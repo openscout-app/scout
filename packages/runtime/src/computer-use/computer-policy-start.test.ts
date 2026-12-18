@@ -12,7 +12,7 @@ import {
 
 import { createHostAgentComputer } from "../broker-host-agent-computer.js";
 import { OperatorHubStore } from "../operator-hub.js";
-import { HeldComputerAgentConnection } from "./agent-connection.js";
+import { HeldComputerAgentConnection, type HeldAgentReply } from "./agent-connection.js";
 import { createScoutComputerClient } from "./index.js";
 import { createScoutComputerLauncher } from "./launcher.js";
 import { readComputerRuntimeCapabilitiesDetailed } from "./runtime-route.js";
@@ -265,8 +265,8 @@ describe("Scout Computer Unix NDJSON transport, on-demand launcher, and policy",
     let error = "[screen_recording_denied] Pixels unavailable";
     const service = createHostAgentComputer({
       openSetupUrl: (url) => { opened.push(url); },
-      call: async (method) => {
-        if (method === "ping") return { ok: true, result: { methods: "drive.begin,drive.status,permissions.snapshot,windows.list,capture.screenshotAppWindow,input.text" } };
+      call: async (method): Promise<HeldAgentReply> => {
+        if (method === "ping") return { ok: true, result: { methods: "drive.begin,drive.status,permissions.snapshot,screen.status,windows.list,capture.screenshotAppWindow,input.text" } };
         if (method === "permissions.snapshot") {
           snapshots++;
           return { ok: true, result: { accessibility: "denied", screenRecording: "denied" } };
@@ -306,6 +306,7 @@ describe("Scout Computer Unix NDJSON transport, on-demand launcher, and policy",
     }
     Object.assign(leases[0]!, { status: "driving", consent: "active" });
     expect((await post("windows/list", read)).status).toBe(200);
+    expect((await post("screen/status", { ...read, screenId: "screen-1" })).body).not.toHaveProperty("setupUrl");
     statusAvailable = false;
     expect((await post("screenshot", read)).body).not.toHaveProperty("setupUrl");
     statusAvailable = true;
@@ -329,7 +330,67 @@ describe("Scout Computer Unix NDJSON transport, on-demand launcher, and policy",
     Object.assign(leases[1]!, { status: "driving", consent: "active" });
     expect((await post("screenshot", upgrade)).body).toMatchObject({ setupPrompted: false, missingPermissions: ["screen_recording"] });
     expect((await post("text", { ...upgrade, text: "x" })).body).toMatchObject({ setupPrompted: true, missingPermissions: ["accessibility"] });
+    expect(snapshots).toBe(0);
     expect(opened).toEqual(["scout-computer://setup?need=screen_recording", "scout-computer://setup?need=accessibility"]);
+  });
+
+  test("untagged failures offer only a snapshot-backed hint for the same active drive", async () => {
+    const opened: string[] = [];
+    const calls: string[] = [];
+    const lease = { leaseId: "lease-old", status: "driving", consent: "active" };
+    const permissions = { accessibility: "denied", screenRecording: "denied" };
+    let disconnect!: () => void;
+    let closeOnStatus = false;
+    let snapshotAvailable = true;
+    let error = "Operation failed";
+    const service = createHostAgentComputer({
+      onAgentClose: listener => { disconnect = listener; },
+      openSetupUrl: url => { opened.push(url); },
+      call: async (method): Promise<HeldAgentReply> => {
+        calls.push(method);
+        if (method === "ping") return { ok: true, result: { methods: "drive.begin,drive.status,permissions.snapshot,windows.list,capture.screenshotAppWindow,input.text" } };
+        if (method === "drive.begin") return { ok: true, result: { consent: lease.consent, leaseSecret: SECRET, lease: JSON.stringify(lease) } };
+        if (method === "permissions.snapshot") return snapshotAvailable
+          ? { ok: true, result: permissions } : { ok: false, failure: "timeout" };
+        if (method === "drive.status") {
+          if (closeOnStatus) disconnect();
+          return { ok: true, result: { snapshot: JSON.stringify({ leases: [lease] }) } };
+        }
+        return { ok: false, error };
+      },
+    });
+    const post = (path: string, input: object) => service.handle("POST /v1/host-agent/computer/" + path, input);
+    const bundleId = "com.example.Editor";
+    const begun = await post("drive/begin", { task: "Edit", targets: [bundleId], tiers: ["read", "act"] });
+    const input = { leaseId: lease.leaseId, driveToken: (begun.body as { driveToken: string }).driveToken, bundleId };
+    expect((await post("windows/list", input)).body).not.toHaveProperty("setupUrl");
+    expect(calls).not.toContain("permissions.snapshot");
+    expect(await post("screenshot", input)).toMatchObject({
+      status: 502, body: { error: "host_agent_error", detail: error, missingPermissions: ["screen_recording"],
+        setupUrl: "scout-computer://setup?need=screen_recording", setupPrompted: false },
+    });
+    expect(calls.slice(-3)).toEqual(["capture.screenshotAppWindow", "permissions.snapshot", "drive.status"]);
+    expect((await post("text", { ...input, text: "x" })).body).toMatchObject({
+      missingPermissions: ["accessibility"], setupUrl: "scout-computer://setup?need=accessibility", setupPrompted: false,
+    });
+    error = "Screen recording denied";
+    for (const state of ["unknown", "pending", "granted"]) {
+      permissions.screenRecording = state;
+      expect((await post("screenshot", input)).body).not.toHaveProperty("setupUrl");
+    }
+    permissions.screenRecording = "denied";
+    snapshotAvailable = false;
+    expect((await post("screenshot", input)).body).not.toHaveProperty("setupUrl");
+    snapshotAvailable = true;
+    for (const consent of ["pending", "denied"]) {
+      lease.consent = consent;
+      expect((await post("screenshot", input)).body).not.toHaveProperty("setupUrl");
+    }
+    lease.consent = "active";
+    closeOnStatus = true;
+    expect((await post("screenshot", input)).body).not.toHaveProperty("setupUrl");
+    expect(service.heldLeaseIds()).toEqual([]);
+    expect(opened).toEqual([]);
   });
 
   test("a failed launch can retry and concurrent permission denials share one setup launch", async () => {
