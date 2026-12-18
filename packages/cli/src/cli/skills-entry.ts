@@ -1,4 +1,6 @@
-import { lstat, mkdir, readFile, realpath, symlink, writeFile } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { constants } from "node:fs";
+import { lstat, mkdir, open, readFile, realpath, symlink, writeFile } from "node:fs/promises";
 import { join, relative, sep } from "node:path";
 
 const id = "scout-skills";
@@ -26,7 +28,7 @@ export async function installSkillEntry(home: string) {
   if (await mkdir(dir, { recursive: true })) {
     await writeFile(path, source, { flag: "wx" });
   } else if (!(await lstat(dir)).isDirectory() || !(await lstat(path).catch(() => null))?.isFile()
-    || await readFile(path, "utf8") !== source) {
+    || !await matchesOrRefreshesEntry(path, source)) {
     throw new Error(`Another entry exists at ${dir}. Compare it before installing; it was not replaced.`);
   }
 
@@ -41,4 +43,25 @@ export async function installSkillEntry(home: string) {
     }
   }
   return { path, links };
+}
+
+// The 0.10.2 catalog entry shipped without the feedback paragraph. Only an
+// explicit skills setup may append it to that exact unmodified version.
+const priorEntryDigest = "e74c2d45ac26c5b8c60afdf0f03e7622918e224905a4d7ff54f4a6d9b348dac2";
+
+async function matchesOrRefreshesEntry(path: string, source: string): Promise<boolean> {
+  const installed = await readFile(path, "utf8");
+  if (installed === source) return true;
+  if (createHash("sha256").update(installed).digest("hex") !== priorEntryDigest || !source.startsWith(installed)) return false;
+  const file = await open(path, constants.O_RDWR | constants.O_NOFOLLOW);
+  try {
+    const stat = await file.stat();
+    if (!stat.isFile() || stat.nlink !== 1 || await file.readFile("utf8") !== installed) return false;
+    const suffix = Buffer.from(source.slice(installed.length));
+    // A positional write also keeps concurrent setup runs from appending twice.
+    const { bytesWritten } = await file.write(suffix, 0, suffix.length, stat.size);
+    return bytesWritten === suffix.length;
+  } finally {
+    await file.close();
+  }
 }
