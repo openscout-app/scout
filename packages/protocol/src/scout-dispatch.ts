@@ -3,7 +3,8 @@ import type { AdvertiseScope, DeliveryTransport, MetadataMap, ScoutId } from "./
 import type { AgentRosterDiagnosticCode } from "./agent-roster.js";
 import type { RouteAliasDiagnosticCode, RouteAliasResolutionProof, RouteAliasScope } from "./route-aliases.js";
 
-export type ScoutDispatchKind = "ambiguous" | "unknown" | "unparseable" | "unavailable";
+/** `failed`: the runtime refused the ask or could not start it, so there is no invocation. */
+export type ScoutDispatchKind = "ambiguous" | "unknown" | "unparseable" | "unavailable" | "failed";
 
 export type ScoutCandidateEndpointState = "online" | "offline" | "unknown";
 
@@ -154,4 +155,17 @@ export interface ScoutDispatchRecord extends ScoutDispatchEnvelope {
   invocationId?: ScoutId;
   conversationId?: ScoutId;
   requesterId?: ScoutId;
+  /** What was asked, for an ask that has no invocation. Absent on older records. */
+  request?: ScoutDispatchRequest;
+}
+
+export interface ScoutDispatchRequest {
+  requestId?: ScoutId;
+  /** `consult` is an ask; `tell` is an FYI, which is never a task. */
+  intent: "consult" | "tell";
+  /** The request text; a long one is cut and ends in "…". */
+  body: string;
+  projectPath?: string;
+  harness?: string;
+  model?: string;
 }

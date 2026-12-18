@@ -1,6 +1,7 @@
 import type { ActorIdentity, MessageRecord, ScoutDeliverRequest, ScoutDeliverResponse, ScoutSessionInputReceipt } from "@openscout/protocol";
 import type { BrokerDeliveryAcceptanceServiceOptions } from "./broker-delivery-acceptance-service.js";
 import { deliveryRequestMessageId } from "./broker-delivery-receipt-recovery.js";
+import { dispatchRequest } from "./broker-delivery-routing.js";
 import { flatDispatchSessionId } from "./broker-session-wake.js";
 import { buildDispatchEnvelope } from "./scout-dispatcher.js";
 import type { InPlaceDelivery } from "./in-place/deliver.js";
@@ -91,7 +92,7 @@ export async function acceptSessionInput(
     .map(endpoint => endpoint.agentId));
   const reject = async (code: string, detail: string): Promise<ScoutDeliverResponse> => {
     const envelope = buildDispatchEnvelope({ kind: "unknown", label: sessionId, detail }, `session:${sessionId}`, deps.nodeId, snapshot, { homeEndpointFor: deps.homeEndpointForAgent });
-    const { record } = await deps.recordScoutDispatch({ ...envelope, sessionWakeReason: code }, { requesterId });
+    const { record } = await deps.recordScoutDispatch({ ...envelope, sessionWakeReason: code }, { requesterId, request: dispatchRequest(payload) });
     return { kind: "rejected", accepted: false, reason: "invalid_target", rejection: record };
   };
   if (matchingActors.size > 1) return reject("session_ambiguous", "More than one local actor owns this native session.");

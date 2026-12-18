@@ -191,6 +191,7 @@ import {
   type QuestionRecord,
   type ScoutDispatchEnvelope,
   type ScoutDispatchRecord,
+  type ScoutDispatchRequest,
   type ScoutOperatorSignal,
   AGENT_HARNESSES,
   scoutSessionHostForNode,
@@ -2002,6 +2003,8 @@ async function recordScoutDispatchDurably(
     invocationId?: string;
     conversationId?: string;
     requesterId?: string;
+    id?: string;
+    request?: ScoutDispatchRequest;
   } = {},
 ): Promise<{
   record: ScoutDispatchRecord;
@@ -2009,7 +2012,7 @@ async function recordScoutDispatchDurably(
   entries: BrokerJournalEntry[];
 }> {
   const record: ScoutDispatchRecord = {
-    id: createRuntimeId("scout-dispatch"),
+    id: options.id ?? createRuntimeId("scout-dispatch"),
     invocationId: options.invocationId,
     conversationId: options.conversationId,
     requesterId: options.requesterId,
@@ -2017,7 +2020,8 @@ async function recordScoutDispatchDurably(
   };
 
   const dispatchEntries: BrokerJournalEntry[] = [
-    { kind: "scout.dispatch.record", dispatch: record },
+    // Only the stored copy repeats the request: the caller already has it.
+    { kind: "scout.dispatch.record", dispatch: options.request ? { ...record, request: options.request } : record },
   ];
 
   let syntheticMessage: MessageRecord | null = null;

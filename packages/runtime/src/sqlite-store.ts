@@ -4342,11 +4342,13 @@ export class SQLiteControlPlaneStore {
   }
 
   recordScoutDispatch(dispatch: ScoutDispatchRecord): void {
+    // The first reason stands: a retry of a failed request only says its outcome is unknown.
     this.db.query(
-      `INSERT OR REPLACE INTO scout_dispatches (
+      `INSERT INTO scout_dispatches (
         id, kind, asked_label, detail, invocation_id, conversation_id, requester_id,
         dispatcher_node_id, dispatched_at, payload_json
-      ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)`,
+      ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+      ON CONFLICT(id) DO NOTHING`,
     ).run(
       dispatch.id,
       dispatch.kind,
