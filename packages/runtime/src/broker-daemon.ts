@@ -873,7 +873,7 @@ const readDurableConversation = async (id: string): Promise<ConversationDefiniti
 const bootstrapProjectionOptions = () => undefined;
 const routeAliasDatabase = sharedControlPlaneStore?.routeAliasDatabase ?? null;
 const integrationSetupService = routeAliasDatabase
-  ? new BrokerIntegrationSetupService({ database: routeAliasDatabase, ownerRealmId: meshId, nodeId, snapshot: () => runtime.snapshot(), verifyCredentials: verifySlackWorkerCredentials })
+  ? new BrokerIntegrationSetupService({ database: routeAliasDatabase, ownerRealmId: meshId, nodeId, snapshot: () => runtime.peek(), verifyCredentials: verifySlackWorkerCredentials })
   : undefined;
 const integrationSlackEvents = integrationSetupService && routeAliasDatabase ? new IntegrationSlackEvents(routeAliasDatabase, integrationSetupService) : undefined;
 const integrationSlackDelivery = integrationSetupService && routeAliasDatabase ? new IntegrationSlackDeliveryService(routeAliasDatabase, integrationSetupService) : undefined;
@@ -885,7 +885,7 @@ const routeAliasService = routeAliasDatabase
       ownerRealmId: meshId,
       nodeId,
       operatorActorId: "operator",
-      runtimeSnapshot: () => runtime.routingSnapshot(),
+      runtimeSnapshot: () => runtime.peek(),
       createId: createRuntimeId,
     })
   : undefined;
@@ -903,7 +903,7 @@ const sessionNameService = routeAliasDatabase
 const agentRosterService = routeAliasDatabase
   ? new AgentRosterService({
       store: new AgentRosterStore(routeAliasDatabase),
-      registry: () => runtime.routingSnapshot(),
+      registry: () => runtime.peek(),
       log: (message) => console.log(message),
     })
   : undefined;
@@ -935,7 +935,7 @@ const verifyTurnCredentialHere = (credential: unknown) => verifyTurnCredential(c
   publicKey: nodeIdentity.publicKey,
   nodeId,
   flight: (flightId) => {
-    const flight = runtime.routingSnapshot().flights[flightId];
+    const flight = runtime.peek().flights[flightId];
     return flight && runtime.flightForInvocation(flight.invocationId)?.id === flightId ? flight : undefined;
   },
 });
@@ -1495,7 +1495,7 @@ const wakeLocalSessionForBroker = (input: ExactSessionWakeInput): Promise<LocalS
   wakeLocalHarnessSession({
     nodeId,
     registry: { upsertActor: upsertActorDurably, upsertEndpoint: persistEndpoint },
-    snapshotEndpoints: () => runtime.snapshot().endpoints,
+    snapshotEndpoints: () => runtime.peek().endpoints,
     actorFor: (actorId) => runtime.peek().actors[actorId],
     harnessSupportsResume: (harness) => Boolean(findHarnessEntry(harness)?.resume),
     observeEndpointSession: observeLocalAgentEndpointSession,
@@ -1504,7 +1504,7 @@ const wakeLocalSessionForBroker = (input: ExactSessionWakeInput): Promise<LocalS
   }, input);
 
 const deliveryRouter = new BrokerDeliveryRouter({
-  runtimeSnapshot: () => runtime.routingSnapshot(),
+  runtimeSnapshot: () => runtime.peek(),
   nodeId,
   isInactiveLocalAgent,
   log: (message) => console.log(message),
@@ -4830,12 +4830,12 @@ const deliveryAcceptanceService: BrokerDeliveryAcceptanceService = new BrokerDel
     // The operator and the people they authorize (person actors, whose
     // sends the runtime has verified); never an agent.
     mayOpenThreads: (requesterId) =>
-      requesterId === operatorActorId || brokerPersonActorIds(runtime.snapshot()).has(requesterId),
+      requesterId === operatorActorId || brokerPersonActorIds(runtime.peek()).has(requesterId),
     nodeId,
-    conversations: () => runtime.snapshot().conversations,
-    endpoints: () => runtime.snapshot().endpoints,
-    agent: (agentId) => runtime.snapshot().agents[agentId],
-    findDirectConversation: (requesterId, agentId) => findDirectConversation(runtime.snapshot(), requesterId, agentId),
+    conversations: () => runtime.peek().conversations,
+    endpoints: () => runtime.peek().endpoints,
+    agent: (agentId) => runtime.peek().agents[agentId],
+    findDirectConversation: (requesterId, agentId) => findDirectConversation(runtime.peek(), requesterId, agentId),
     readAgentThreading: readLocalAgentThreading,
     ensureDirectConversation: (requesterId, agentId) => ensureBrokerDeliveryConversation({ requesterId, targetAgentId: agentId }),
     upsertConversation: upsertConversationDurably,
@@ -4862,7 +4862,7 @@ const deliveryAcceptanceService: BrokerDeliveryAcceptanceService = new BrokerDel
   },
   checkTaskPeer: payload => {
     if (!payload.task) return;
-    const snapshot = runtime.snapshot();
+    const snapshot = runtime.peek();
     const target = payload.target;
     const host = target?.kind === "project_path" ? target.host : target?.kind === "session_id" ? target.host : undefined;
     const actorId = target?.kind === "agent_id" ? target.agentId : target?.kind === "agent_label"
@@ -4888,7 +4888,7 @@ const deliveryAcceptanceService: BrokerDeliveryAcceptanceService = new BrokerDel
   nodeId,
   operatorActorId,
   requestReceipts,
-  runtimeSnapshot: () => runtime.snapshot(),
+  runtimeSnapshot: () => runtime.peek(),
   readRuntimeCatalog: readBrokerRuntimeCatalogSnapshot,
   createId: createRuntimeId,
   syncRegisteredLocalAgentsIfChanged,
@@ -4929,7 +4929,7 @@ const deliveryAcceptanceService: BrokerDeliveryAcceptanceService = new BrokerDel
 const startupTrafficGate = new BrokerStartupTrafficGate(true);
 
 const homeService = new BrokerHomeService({
-  runtimeSnapshot: () => runtime.snapshot(),
+  runtimeSnapshot: () => runtime.peek(),
   listActivityItems: (options) => projection.listActivityItems(options),
   projectionStatus: () => projection.statusSnapshot(),
   actorDisplayName: brokerActorDisplayName,
@@ -4974,7 +4974,7 @@ const brokerService = createBrokerCoreService({
   // Observe-tier twin of the home feed: bounded, scoped to agents homed here,
   // and readable by a signed peer where /v1/home never is (mesh trust cone §4).
   readMeshNodeState: (query) => readMeshNodeState({
-    snapshot: () => runtime.snapshot(),
+    snapshot: () => runtime.peek(),
     nodeId,
     meshId,
     actorDisplayName: brokerActorDisplayName,
@@ -5005,7 +5005,7 @@ const brokerService = createBrokerCoreService({
 });
 
 const brokerRepoTailService = new BrokerRepoTailService({
-  readBrokerSnapshot: async () => runtime.snapshot(),
+  readBrokerSnapshot: async () => runtime.peek(),
   getRepoWatchSnapshot,
   repoWatchHintsFromBrokerSnapshot,
   repoWatchHintsFromTailDiscovery,
@@ -6819,7 +6819,7 @@ const routeRequest = createBrokerHttpRouter({
       }
       // Archiving stops the thread's fork; a later message resumes it.
       const forks = archived
-        ? agentThreadForkEndpoints(Object.values(runtime.snapshot().endpoints), result.conversation, nodeId)
+        ? agentThreadForkEndpoints(Object.values(runtime.peek().endpoints), result.conversation, nodeId)
         : [];
       const stoppedSessions: string[] = [];
       if (!options?.dryRun) {
@@ -6841,7 +6841,7 @@ const routeRequest = createBrokerHttpRouter({
     }),
     agentThreadingSettings: {
       resolveAgentId: (label) => {
-        const agents = runtime.snapshot().agents;
+        const agents = runtime.peek().agents;
         if (agents[label]) return label;
         const wanted = label.replace(/^@/, "");
         const matches = Object.values(agents).filter((agent) =>
@@ -6849,7 +6849,7 @@ const routeRequest = createBrokerHttpRouter({
         return matches.length === 1 ? matches[0]!.id : undefined;
       },
       nodeId,
-      findOperatorDirectConversation: (agentId) => findDirectConversation(runtime.snapshot(), operatorActorId, agentId),
+      findOperatorDirectConversation: (agentId) => findDirectConversation(runtime.peek(), operatorActorId, agentId),
       ensureOperatorDirectConversation: (agentId) => ensureBrokerDeliveryConversation({ requesterId: operatorActorId, targetAgentId: agentId }),
       readAgentThreading: readLocalAgentThreading,
       setAgentThreading: setLocalAgentThreading,
@@ -6888,7 +6888,7 @@ const routeRequest = createBrokerHttpRouter({
     ingressPosture: () => inspectMeshAccessIngressPosture({ protectedLocalIngress: Boolean(localAdminKey),
       supportDirectory: resolveOpenScoutSupportPaths().supportDirectory, entrypoints: currentLocalNode().meshEntrypoints ?? [],
       tailscaleRuntimeListenerGuard: () => tailscaleListenerGuard.report() }),
-    listAgents: () => Object.values(runtime.snapshot().agents).filter((agent) => agent.authorityNodeId === nodeId).map((agent) => {
+    listAgents: () => Object.values(runtime.peek().agents).filter((agent) => agent.authorityNodeId === nodeId).map((agent) => {
       const roots = new Set(runtime.endpointsForAgent(agent.id, { nodeId }).map((endpoint) => brokerTargetProjectRoot(agent, endpoint)).filter((root): root is string => Boolean(root)));
       const metadataRoot = brokerTargetProjectRoot(agent, null);
       if (metadataRoot) roots.add(metadataRoot);
@@ -6899,7 +6899,7 @@ const routeRequest = createBrokerHttpRouter({
     openThread: ({ requesterId, targetAgentId }) => ensureBrokerDeliveryConversation({ requesterId, targetAgentId }),
     postMessage: (message) => postConversationMessage(message),
     invoke: (invocation) => handleInvocationRequest(invocation),
-    existingInvocation: (id) => runtime.snapshot().invocations[id],
+    existingInvocation: (id) => runtime.peek().invocations[id],
     flightForInvocation: (id) => runtime.flightForInvocation(id),
   },
   guest: {
@@ -6920,18 +6920,18 @@ const routeRequest = createBrokerHttpRouter({
     },
     // Milestone one: only agents whose authority is this node. A guest ask is
     // never forwarded to, or recreated on, another node.
-    listAgents: () => Object.values(runtime.snapshot().agents)
+    listAgents: () => Object.values(runtime.peek().agents)
       .filter((agent) => agent.authorityNodeId === nodeId)
       .map((agent) => ({ id: agent.id, displayName: agent.displayName, ...(agent.handle ? { handle: agent.handle } : {}) })),
     ensureGuestActor: (actor) => upsertActorDurably(actor),
     openThread: ({ requesterId, targetAgentId }) => ensureBrokerDeliveryConversation({ requesterId, targetAgentId }),
     postMessage: (message) => postConversationMessage(message),
     invoke: (invocation) => handleInvocationRequest(invocation),
-    existingInvocation: (invocationId) => runtime.snapshot().invocations[invocationId],
+    existingInvocation: (invocationId) => runtime.peek().invocations[invocationId],
     flightForInvocation: (invocationId) => runtime.flightForInvocation(invocationId),
   },
   meshPing: createMeshPing({
-    nodes: () => Object.values(runtime.snapshot().nodes),
+    nodes: () => Object.values(runtime.peek().nodes),
     peers: () => trustedPeerStore?.listTrustedPeers() ?? [],
     localNodeId: nodeId, meshId, identity: () => nodeIdentity,
     onVerifiedPeerCard: (card) => learnPeerPqKeyFromCard(card),

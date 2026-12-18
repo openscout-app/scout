@@ -3315,6 +3315,7 @@ async function loadScoutAgentDirectoryWithRoster(
       15_000,
       () => loadResolvedRelayAgents({
         currentDirectory,
+        readOnly: true,
         ...(home ? { userLevelHintsHome: home } : {}),
       }),
       isTestEnv,
@@ -3502,9 +3503,33 @@ export async function searchScoutAgentsForMcp(input: {
     console.error(`searchScoutAgentsForMcp ${label} ${Math.round(performance.now() - mark)}ms`);
     mark = performance.now();
   };
+  const effectiveBrokerUrl = input.brokerUrl ?? resolveScoutBrokerUrl();
+  const limit = Math.max(1, Math.min(input.limit ?? 10, 50));
+  const params = new URLSearchParams();
+  if (input.query?.trim()) params.set("q", input.query.trim());
+  params.set("limit", String(limit));
+  if (input.currentDirectory?.trim()) params.set("currentDirectory", input.currentDirectory.trim());
+  try {
+    const fast = await requestScoutBrokerJson<{ candidates?: ScoutMcpAgentCandidate[] }>(
+      effectiveBrokerUrl,
+      `/v1/agents/search?${params.toString()}`,
+      input.signal ? { signal: input.signal } : {},
+    );
+    if (Array.isArray(fast?.candidates)) {
+      lap("broker-search");
+      return fast.candidates;
+    }
+  } catch (error) {
+    if (input.signal?.aborted) throw error;
+    const status = error instanceof ScoutBrokerHttpError ? error.status : null;
+    if (status !== 404 && status !== 405 && status !== 501) {
+      // Fall through to legacy directory path only when the broker does not expose /v1/agents/search
+      // or returned an incompatible error payload; rethrow fatal transport errors only if fallback also fails.
+    }
+  }
   const { entries, rosterTags } = await loadScoutAgentDirectoryWithRoster(
     input.currentDirectory,
-    input.brokerUrl,
+    effectiveBrokerUrl,
     { includeRoster: true, ...(input.signal ? { signal: input.signal } : {}) },
   );
   lap("load");
@@ -3520,7 +3545,6 @@ export async function searchScoutAgentsForMcp(input: {
   const currentProjectRoot =
     await findNearestProjectRoot(input.currentDirectory) ?? input.currentDirectory;
   lap("projectRoot");
-  const limit = Math.max(1, Math.min(input.limit ?? 10, 50));
 
   const result = candidates
     .map((candidate) => ({

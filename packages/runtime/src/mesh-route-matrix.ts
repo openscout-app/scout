@@ -440,6 +440,7 @@ const MESH_ROUTE_MATRIX: Record<string, MeshRouteTier> = {
   "GET /v1/conversations/:id/threads": "local",
   "GET /v1/bindings": "local",
   "GET /v1/agents/:id/threading": "local",
+  "GET /v1/agents/search": "local",
   "POST /v1/agents/:id/threading": "local",
   "POST /v1/conversations/:id/title": "local",
   "POST /v1/decisions/answer": "local",

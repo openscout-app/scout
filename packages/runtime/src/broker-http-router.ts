@@ -73,6 +73,7 @@ import { handleAttachmentRoute, executeHostAttachmentRead, ATTACHMENT_READ_PATH,
 import { createSessionMaterialsRead } from "./broker-session-materials-read.js";
 import { createSessionBriefRead, createSessionRadarRead, type SessionBriefReadDeps } from "./broker-session-brief-read.js";
 import { createBrokerBriefRead, queryExactOwnedFlights } from "./broker-brief-read.js";
+import { searchBrokerAgents } from "./broker-agent-search.js";
 import { createBrokerRoleStageRoutes } from "./broker-role-stage-routes.js";
 import { readObservedSessions, type ObservedSessionReadDeps } from "./broker-observed-sessions-read.js";
 import { productionHandoffReadiness } from "./supervision-handoff/contracts.js";
@@ -347,6 +348,7 @@ export type BrokerHttpRuntime = {
   /** Metadata-only peek: endpoint readers must not detach/message-scan the registry. */
   peek?: () => {
     nodes?: Record<string, NodeDefinition>;
+    agents?: Record<string, import("@openscout/protocol").AgentDefinition>;
     endpoints: Record<string, AgentEndpoint>;
     conversations?: Record<string, ConversationDefinition>;
     readCursors?: Record<string, unknown>;
@@ -984,10 +986,17 @@ export function createBrokerHttpRouter(
     nodeId,
     readNode: () => brokerService.readNode(),
     readAgentsSnapshot: async () => {
+      const peek = runtime.peek?.();
+      if (peek?.agents) {
+        return {
+          agents: peek.agents,
+          endpoints: peek.endpoints,
+        };
+      }
       const snap = await brokerService.readSnapshot({ scope: "agents" });
       return {
         agents: snap.agents,
-        endpoints: runtime.peek ? runtime.peek().endpoints : snap.endpoints,
+        endpoints: peek?.endpoints ?? snap.endpoints,
       };
     },
     readEndpoints: runtime.peek ? () => runtime.peek!().endpoints : undefined,
@@ -1023,7 +1032,7 @@ export function createBrokerHttpRouter(
       return res.status === 200 ? (res.body as import("@openscout/protocol").ObservedSessionRadar) : null;
     },
     readWorkItems: async () => {
-      const snap = runtime.snapshot() as RuntimeSnapshot;
+      const snap = (runtime.peek ? runtime.peek() : runtime.snapshot()) as RuntimeSnapshot;
       const records = Object.values(snap.collaborationRecords ?? {});
       const out: import("./scope-facets.js").RawWorkItemForFacets[] = [];
       for (const record of records) {
@@ -5384,6 +5393,39 @@ export function createBrokerHttpRouter(
       if (error instanceof SenderUnverifiedError) { json(response, 403, { ok: false, error: "sender_unverified", message: error.message }); return; }
       badRequest(response, error);
     }
+    return;
+  }
+
+  if (method === "GET" && url.pathname === "/v1/agents/search") {
+    const tc = request.transportContext;
+    if (
+      !tc
+      || tc.transport === "remote"
+      || tc.guest
+      || tc.scoped
+      || tc.peer
+      || request.headers["x-openscout-forwarded-node-id"] !== undefined
+      || request.headers["forwarded"] !== undefined
+      || request.headers["x-forwarded-for"] !== undefined
+      || request.headers["origin"] !== undefined
+    ) {
+      json(response, 403, { error: "forbidden" });
+      return;
+    }
+    const rawLimit = url.searchParams.get("limit");
+    const parsedLimit = rawLimit !== null && /^\d+$/.test(rawLimit) ? Number(rawLimit) : undefined;
+    const peek = runtime.peek?.();
+    const agents = peek?.agents ?? (await brokerService.readSnapshot({ scope: "agents" })).agents;
+    const endpoints = peek?.endpoints ?? (await brokerService.readSnapshot({ scope: "agents" })).endpoints;
+    const result = searchBrokerAgents({
+      agents,
+      endpoints,
+      rosterTags: agentRosterService?.tags(),
+      query: url.searchParams.get("q") ?? undefined,
+      currentDirectory: url.searchParams.get("currentDirectory") ?? undefined,
+      limit: parsedLimit,
+    });
+    json(response, 200, result);
     return;
   }
 

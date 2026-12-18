@@ -2498,6 +2498,9 @@ describe("providers and query MCP tools", () => {
       hostname: "127.0.0.1",
       fetch(req) {
         const u = new URL(req.url);
+        if (u.pathname === "/v1/agents/search") {
+          return Response.json({ error: "not_found" }, { status: 404 });
+        }
         if (u.pathname === "/v1/brief") {
           if (slowStage === "modern-brief-providers-slow") {
             return Response.json({

@@ -178,6 +178,8 @@ CREATE TABLE IF NOT EXISTS message (
 ) WITHOUT ROWID;
 CREATE UNIQUE INDEX IF NOT EXISTS idx_message_id ON message(id);
 CREATE INDEX IF NOT EXISTS idx_message_actor_seq ON message(actor_id, seq DESC);
+CREATE INDEX IF NOT EXISTS idx_message_conv_created ON message(conversation_id, created_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_message_actor_created ON message(actor_id, created_at DESC, id DESC);
 
 CREATE TABLE IF NOT EXISTS invocation (
   id TEXT PRIMARY KEY,
@@ -237,6 +239,7 @@ CREATE TABLE IF NOT EXISTS delivery (
   data_json TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_delivery_updated ON delivery(updated_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_delivery_target_updated ON delivery(target_id, updated_at DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_delivery_target_status ON delivery(target_id, status, updated_at DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_flight_recover_terminalReport ON flight(state, updated_at DESC, id DESC) WHERE json_extract(data_json, '$.metadata.terminalReport.status') = 'pending';
 CREATE INDEX IF NOT EXISTS idx_flight_recover_resultReply ON flight(state, updated_at DESC, id DESC) WHERE json_extract(data_json, '$.metadata.resultReply.status') = 'pending';
