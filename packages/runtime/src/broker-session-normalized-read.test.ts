@@ -266,6 +266,25 @@ describe("normalized session read", () => {
     expect(JSON.stringify(session)).not.toContain("SYNTHETIC-");
   });
 
+  test("Codex output headers preserve quoted JSON results without exposing registered values", async () => {
+    const secret = 'synthetic-first\nsecond"\\last';
+    registerSecretValue(secret);
+    const header = 'Process exited with code 0\nOutput:\n';
+    const path = writeJsonl([
+      { type: "session_meta", payload: { id: "scalar" } },
+      { type: "response_item", payload: { type: "function_call", name: "exec_command", call_id: "c", arguments: "{}" } },
+      { type: "response_item", payload: { type: "function_call_output", call_id: "c", output: header + JSON.stringify(secret) } },
+    ]);
+    const d = deps([entry("codex", "scalar", path)]);
+    const result = await createNormalizedSessionRead(d)(new URL("http://local/v1/observed-sessions/normalized?ref=scalar"));
+    const session = NormalizedSessionSchema.parse(result.body);
+    const ref = session.turns[0]!.toolCalls[0]!.resultRawRef;
+    const raw = await createSessionRawSliceRead(d)(rawUrl(ref));
+    const output = JSON.parse(SessionRawSliceSchema.parse(raw.body).records[0]!).payload.output;
+    expect(output.startsWith(header)).toBe(true);
+    expect(JSON.parse(output.slice(header.length))).toBe("[redacted]");
+  });
+
   test("redacts before an adapter shortens its prompt or a blocker adds a prose prefix", async () => {
     const secret = "fixture-canary-start\nfixture-canary-end";
     registerSecretValue(secret);
@@ -473,7 +492,8 @@ describe("raw slice read containment", () => {
     let deep = secret;
     for (let n = 0; n < 8; n++) deep = JSON.stringify({ args: deep });
     const prose = '[1] Try "the other one" with a literal \\n or [a,b].';
-    const record = { prose, args: deep, result: JSON.stringify({ [secret]: secret }), output: "Command output:\n" + JSON.stringify([true, secret]) };
+    const scalar = 'Result of "test": ' + JSON.stringify(secret) + " (done)";
+    const record = { prose, scalar, args: deep, result: JSON.stringify({ [secret]: secret }), output: "Command output:\n" + JSON.stringify([true, secret]) };
     const file = writeJsonl([]);
     const slice = createSessionRawSliceRead(deps([entry("claude", "claude-r1", file)]));
     const read = async (value: unknown) => {
@@ -484,6 +504,7 @@ describe("raw slice read containment", () => {
     const body = await read(record);
     const decoded = JSON.parse(body.records[0]!);
     expect(decoded.prose).toBe(prose);
+    expect(decoded.scalar).toBe('Result of "test": "[redacted]" (done)');
     expect(JSON.parse(decoded.result)).toEqual({ "[redacted]": "[redacted]" });
     expect(JSON.parse(decoded.output.split("\n")[1])).toEqual([true, "[redacted]"]);
     expect(decoded.args).not.toContain("canary-");

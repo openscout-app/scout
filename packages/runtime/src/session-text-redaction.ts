@@ -6,9 +6,6 @@ const MAX_LAYERS = 4;
 const MAX_ENCODED_CHARS = 64 * 1024;
 const MAX_ESCAPED_TOKENS = 2_048;
 const REDACTED = "[redacted]";
-// Start at an object or array, not a quoted phrase or [number] in a log
-// header. A leading primitive in an array must have another element.
-const JSON_START = /\{\s*"|\[\s*(?:["[{]|(?:[-+\d.eE]+|true|false|null)\s*,)/u;
 
 /**
  * Tool arguments and results can carry more JSON inside a string. Decode
@@ -22,20 +19,18 @@ export function redactSessionText(text: string): string {
 
   function scrub(value: string, depth: number): string {
     if (!value.includes("\\") || !value.includes('"')) return redactSecrets(value);
-    const trimmed = value.trim();
-    const offset = trimmed.startsWith('"') && trimmed.endsWith('"') ? 0 : value.search(JSON_START);
-    if (offset < 0) return redactSecrets(value);
     if (depth >= MAX_LAYERS || value.length > MAX_ENCODED_CHARS) return REDACTED;
 
-    // Sticky matching: never retry a malformed token from each escaped quote.
+    // A result can be a single quoted value after an arbitrary tool header.
+    // Scan each span between unescaped quotes once, without guessing the header.
     const literal = /"(?:[^"\\]|\\[\s\S])*"/y;
     let clean = "";
     let copied = 0;
-    let start = value.indexOf('"', offset);
+    let start = value.indexOf('"');
     while (start >= 0) {
       literal.lastIndex = start;
       const token = literal.exec(value)?.[0];
-      if (!token) return REDACTED;
+      if (!token) break; // No complete literal remains. Still redact plain text below.
       if (token.includes("\\")) {
         if (--remaining < 0) return REDACTED;
         let decoded: string;
@@ -48,9 +43,13 @@ export function redactSessionText(text: string): string {
         if (safe !== decoded) {
           clean += value.slice(copied, start) + JSON.stringify(safe);
           copied = literal.lastIndex;
+          start = value.indexOf('"', copied);
+          continue;
         }
       }
-      start = value.indexOf('"', literal.lastIndex);
+      // A quote in the prefix can be unmatched. Its apparent closing quote
+      // may be the actual start of the encoded result.
+      start = literal.lastIndex - 1;
     }
     return redactSecrets(clean + value.slice(copied));
   }
