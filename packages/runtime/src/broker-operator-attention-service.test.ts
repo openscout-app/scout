@@ -145,6 +145,33 @@ describe("BrokerOperatorAttentionService", () => {
     expect(harness.alerts).toEqual([]);
   });
 
+  test("a key on hold is one line in the system channel for the operator, with no push", async () => {
+    const harness = createHarness();
+    const text = "Peer has two keys; one works and is in use, the other (osc1:0000-0000) is on hold. Check it?";
+
+    await harness.service.recordMeshKeyHeld({ text, nodeId: "node-2", heldKeyId: "0".repeat(64), inUseKeyId: "1".repeat(64) });
+
+    expect(harness.messages).toEqual([
+      expect.objectContaining({
+        conversationId: "channel.system",
+        actorId: "scout.system",
+        class: "system",
+        body: text,
+        audience: { notify: ["operator"], reason: "mention" },
+        policy: "durable",
+        metadata: {
+          source: "broker",
+          operatorAttention: "mesh_key_held",
+          nodeId: "node-2",
+          heldKeyId: "0".repeat(64),
+          inUseKeyId: "1".repeat(64),
+          itemId: `mesh-key-held:${"0".repeat(64)}`,
+        },
+      }),
+    ]);
+    expect(harness.alerts).toEqual([]);
+  });
+
   test("does not queue operator self-notifications", async () => {
     const harness = createHarness();
 

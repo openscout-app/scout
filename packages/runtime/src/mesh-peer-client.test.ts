@@ -23,7 +23,9 @@ import {
 import {
   PeerCardVerificationError,
   PeerCardUnavailableError,
-  trustedMeshPeerForBrokerUrl,
+  holdStaleMeshPeers,
+  meshKeyHeldNotice,
+  trustedMeshPeersForBrokerUrl,
   PeerTlsDowngradeError,
   PeerTlsPinError,
   createMeshPeerFetch,
@@ -50,6 +52,7 @@ import {
   resetPostQuantumState,
 } from "./post-quantum-policy.js";
 import { testNodeIdentity } from "./test-helpers/pq-node-identity.js";
+import { SQLiteControlPlaneStore } from "./sqlite-store.js";
 
 const servers = new Set<ReturnType<typeof Bun.serve>>();
 
@@ -938,10 +941,10 @@ describe("authenticated mesh route fallback", () => {
     const live = startTlsPeerServer({ tlsIdentity: tls, card });
     const node: NodeDefinition = { id: "peer-node", meshId: "mesh", name: "Peer", advertiseScope: "mesh", registeredAt: 1, brokerUrl: dead.baseUrl, meshEntrypoints: [{ kind: "http", url: live.baseUrl }] };
     const grant: TrustedPeerRecord = { keyId: card.keyId, publicKey: card.publicKey, fingerprint: card.fingerprint, nodeId: node.id, label: "Peer", tier: "control", grantedVia: "sas", grantedAt: 1, tlsSpkiFingerprint: tls.spkiFingerprint };
-    const resolve = (url: string) => trustedMeshPeerForBrokerUrl(url, [node], [grant]);
-    expect(resolve(live.baseUrl + "/")).toBe(grant);
+    const trustedPeers = (url: string) => trustedMeshPeersForBrokerUrl(url, [node], [grant]);
+    expect(trustedPeers(live.baseUrl + "/")).toEqual([grant]);
     const pinned = createPinnedHttpsClient();
-    const client = makeClient(local, { pinnedClient: pinned, expectedPeerKeyId: (url) => resolve(url)?.keyId, expectedPeerTlsPin: (url) => resolve(url)?.tlsSpkiFingerprint });
+    const client = makeClient(local, { pinnedClient: pinned, trustedPeers });
     try {
       const result = await forwardMeshMessage(node, {} as MeshMessageBundle, { peerFetch: client, timeoutMs: 500 });
       expect(result).toEqual({ ok: true });
@@ -965,9 +968,9 @@ describe("authenticated mesh route fallback", () => {
     const fallback = startTlsPeerServer({ tlsIdentity: tls, card });
     const node: NodeDefinition = { id: "peer-node", meshId: "mesh", name: "Peer", advertiseScope: "mesh", registeredAt: 1, brokerUrl: first.baseUrl, meshEntrypoints: [{ kind: "http", url: fallback.baseUrl }] };
     const grant: TrustedPeerRecord = { keyId: card.keyId, publicKey: card.publicKey, fingerprint: card.fingerprint, nodeId: node.id, label: "Peer", tier: "control", grantedVia: "sas", grantedAt: 1, tlsSpkiFingerprint: tls.spkiFingerprint };
-    const resolve = (url: string) => trustedMeshPeerForBrokerUrl(url, [node], [grant]);
+    const trustedPeers = (url: string) => trustedMeshPeersForBrokerUrl(url, [node], [grant]);
     const pinned = createPinnedHttpsClient();
-    const client = makeClient(local, { pinnedClient: pinned, expectedPeerKeyId: (url) => resolve(url)?.keyId, expectedPeerTlsPin: (url) => resolve(url)?.tlsSpkiFingerprint });
+    const client = makeClient(local, { pinnedClient: pinned, trustedPeers });
     try {
       await forwardMeshMessage(node, {} as MeshMessageBundle, { peerFetch: client, timeoutMs: 500 });
       expect(first.requests).toHaveLength(1);
@@ -998,9 +1001,9 @@ describe("authenticated mesh route fallback", () => {
       const node: NodeDefinition = { id: "peer-node", meshId: "mesh", name: "Peer", advertiseScope: "mesh", registeredAt: 1, brokerUrl: peer.baseUrl, meshEntrypoints: [{ kind: "http", url: "https://must-not-try:43110" }] };
       const grant: TrustedPeerRecord = { keyId: wrongKey ? "f".repeat(64) : card.keyId, publicKey: card.publicKey, fingerprint: card.fingerprint, nodeId: node.id, label: "Peer", tier: "control", grantedVia: "sas", grantedAt: 1, tlsSpkiFingerprint: wrongKey ? tls.spkiFingerprint : "f".repeat(64) };
       const seen: string[] = [];
-      const resolve = (url: string) => { seen.push(url); return trustedMeshPeerForBrokerUrl(url, [node], [grant]); };
+      const trustedPeers = (url: string) => { seen.push(url); return trustedMeshPeersForBrokerUrl(url, [node], [grant]); };
       const pinned = createPinnedHttpsClient();
-      const client = makeClient(local, { pinnedClient: pinned, expectedPeerKeyId: (url) => resolve(url)?.keyId, expectedPeerTlsPin: (url) => resolve(url)?.tlsSpkiFingerprint });
+      const client = makeClient(local, { pinnedClient: pinned, trustedPeers });
       try {
         await expect(forwardMeshMessage(node, {} as MeshMessageBundle, { peerFetch: client, timeoutMs: 500 })).rejects.toBeInstanceOf(wrongKey ? PeerCardVerificationError : PeerTlsPinError);
         expect(seen.every((url) => url === peer.baseUrl)).toBe(true);
@@ -1038,11 +1041,138 @@ describe("authenticated mesh route fallback", () => {
     expect(calls).toEqual([`${first}/v1/node`, `${first}/v1/mesh/messages`, `${first}/v1/node`]);
   });
 
-  test("an HTTP alias claimed by conflicting trusted identities fails closed", () => {
-    const url = "https://100.119.71.19:43110";
-    const nodes = ["one", "two"].map((id) => ({ id, meshId: "mesh", name: id, advertiseScope: "mesh" as const, registeredAt: 1, meshEntrypoints: [{ kind: "http" as const, url }] }));
-    const peers = nodes.map((node, index) => ({ nodeId: node.id, keyId: String(index).repeat(64) }) as TrustedPeerRecord);
-    expect(() => trustedMeshPeerForBrokerUrl(url, nodes, peers)).toThrow(PeerCardVerificationError);
+});
+
+describe("several trusted keys for one peer URL", () => {
+  function storeOf(records: TrustedPeerRecord[]) {
+    const store = new SQLiteControlPlaneStore(join(mkdtempSync(join(tmpdir(), "openscout-stale-key-test-")), "control-plane.sqlite"));
+    for (const record of records) store.upsertTrustedPeer(record);
+    return store;
+  }
+
+  async function fixture() {
+    const tls = await freshTlsIdentity();
+    const card = peerCard(freshIdentity(), undefined, { spkiFingerprint: tls.spkiFingerprint });
+    const cardReads = { count: 0 };
+    const peer = startTlsPeerServer({ tlsIdentity: tls, card, onCardRequest: () => { cardReads.count += 1; } });
+    const node: NodeDefinition = { id: card.nodeId, meshId: "mesh", name: "Peer", advertiseScope: "mesh", registeredAt: 1, brokerUrl: peer.baseUrl };
+    const current: TrustedPeerRecord = { keyId: card.keyId, publicKey: card.publicKey, fingerprint: card.fingerprint, nodeId: node.id, label: "Peer", tier: "control", grantedVia: "sas", grantedAt: 2, tlsSpkiFingerprint: tls.spkiFingerprint };
+    const old: TrustedPeerRecord = { ...current, keyId: "0".repeat(64), publicKey: "old-public-key", fingerprint: "osc1:0000-0000", grantedAt: 1, tlsSpkiFingerprint: "0".repeat(64) };
+    return { card, cardReads, peer, node, current, old };
+  }
+
+  test("the send goes under the key the peer presents, the node's other key goes on hold, and the operator is told once", async () => {
+    const local = freshIdentity();
+    const { card, cardReads, peer, node, current, old } = await fixture();
+    const store = storeOf([old, current]);
+    const notices: string[] = [];
+    const pinned = createPinnedHttpsClient();
+    const client = makeClient(local, {
+      pinnedClient: pinned,
+      trustedPeers: (url) => trustedMeshPeersForBrokerUrl(url, [node], store.listTrustedPeers()),
+      onConflictResolved: (_url, kept, others) => {
+        for (const held of holdStaleMeshPeers(store, kept, others)) notices.push(meshKeyHeldNotice(node.name, held));
+      },
+    });
+    try {
+      const result = await forwardMeshMessage(node, {} as MeshMessageBundle, { peerFetch: client, timeoutMs: 500 });
+      expect(result).toEqual({ ok: true });
+      expect(notices).toEqual([
+        "Peer has two keys; one works and is in use, the other (osc1:0000-0000) is on hold. Check it? `scout mesh revoke osc1:0000-0000` drops it; `scout mesh restore osc1:0000-0000` puts it back.",
+      ]);
+      expect(store.listTrustedPeers().map((record) => record.keyId)).toEqual([current.keyId]);
+      // On hold, not revoked: still listed with its state, and can be restored.
+      const held = store.listHeldTrustedPeers();
+      expect(held.map((record) => record.keyId)).toEqual([old.keyId]);
+      expect(held[0]!.hold).toMatchObject({ inUseKeyId: current.keyId, reason: "presented-other-key" });
+      expect(held[0]!.revokedAt).toBeUndefined();
+      expect(peer.requests).toHaveLength(1);
+      const request = peer.requests[0]!;
+      const payload = peerRequestSigningPayload({ method: "POST", path: request.path, bodySha256Hex: sha256Hex(request.body), destinationKeyId: card.keyId, ts: Number(request.headers.get(PEER_AUTH_HEADERS.ts)), nonce: request.headers.get(PEER_AUTH_HEADERS.nonce)! });
+      expect(verifyNodeSignature(local.publicKey, payload, request.headers.get(PEER_AUTH_HEADERS.signature)!)).toBe(true);
+
+      // The conflict is gone: the next send reuses the verified card and tells no one again.
+      const reads = cardReads.count;
+      expect(await forwardMeshMessage(node, {} as MeshMessageBundle, { peerFetch: client, timeoutMs: 500 })).toEqual({ ok: true });
+      expect(cardReads.count).toBe(reads);
+      expect(notices).toHaveLength(1);
+      expect(peer.requests).toHaveLength(2);
+    } finally { pinned.close(); store.close(); }
+  });
+
+  test("a card cached before the peer changed keys never retires the current key", async () => {
+    const local = freshIdentity();
+    const tls = await freshTlsIdentity();
+    const before = peerCard(freshIdentity(), undefined, { spkiFingerprint: tls.spkiFingerprint });
+    const after = peerCard(freshIdentity(), undefined, { spkiFingerprint: tls.spkiFingerprint });
+    let presenting = before;
+    const peer = startTlsPeerServer({ tlsIdentity: tls, card: () => presenting });
+    const node: NodeDefinition = { id: before.nodeId, meshId: "mesh", name: "Peer", advertiseScope: "mesh", registeredAt: 1, brokerUrl: peer.baseUrl };
+    const record = (card: SignedNodeCard): TrustedPeerRecord => ({ keyId: card.keyId, publicKey: card.publicKey, fingerprint: card.fingerprint, nodeId: node.id, label: "Peer", tier: "control", grantedVia: "sas", grantedAt: 1, tlsSpkiFingerprint: tls.spkiFingerprint });
+    const store = storeOf([record(before)]);
+    const pinned = createPinnedHttpsClient();
+    const client = makeClient(local, {
+      pinnedClient: pinned,
+      trustedPeers: (url) => trustedMeshPeersForBrokerUrl(url, [node], store.listTrustedPeers()),
+      onConflictResolved: (_url, kept, others) => { holdStaleMeshPeers(store, kept, others); },
+    });
+    try {
+      expect(await forwardMeshMessage(node, {} as MeshMessageBundle, { peerFetch: client, timeoutMs: 500 })).toEqual({ ok: true });
+      // The peer changes keys and is trusted again without its old record being put on hold.
+      presenting = after;
+      store.upsertTrustedPeer(record(after));
+      expect(await forwardMeshMessage(node, {} as MeshMessageBundle, { peerFetch: client, timeoutMs: 500 })).toEqual({ ok: true });
+      expect(store.listTrustedPeers().map((found) => found.keyId)).toEqual([after.keyId]);
+      expect(store.listHeldTrustedPeers().map((found) => found.keyId)).toEqual([before.keyId]);
+      expect(peer.requests[1]!.headers.get(PEER_AUTH_HEADERS.peer)).toBe(nodeKeyId(local.publicKey));
+    } finally { pinned.close(); store.close(); }
+  });
+
+  test("the send is refused when the peer presents none of the trusted keys", async () => {
+    const local = freshIdentity();
+    const { peer, node, current, old } = await fixture();
+    // The right key with another TLS key is not the key the peer presents.
+    const otherPin = { ...current, tlsSpkiFingerprint: "1".repeat(64) };
+    const otherKey = { ...old, keyId: "2".repeat(64) };
+    for (const records of [[old, otherKey], [old, otherPin]]) {
+      const store = storeOf(records);
+      let resolved = 0;
+      const pinned = createPinnedHttpsClient();
+      const client = makeClient(local, {
+        pinnedClient: pinned,
+        trustedPeers: (url) => trustedMeshPeersForBrokerUrl(url, [node], store.listTrustedPeers()),
+        onConflictResolved: () => { resolved += 1; },
+      });
+      try {
+        const refusal = await postJson(client, peer.baseUrl, "/v1/mesh/messages", {}).catch((error: unknown) => error);
+        expect(refusal).toBeInstanceOf(PeerCardVerificationError);
+        expect((refusal as Error).message).toContain("which matches none of the 2 keys this machine trusts for it");
+        expect(peer.requests).toHaveLength(0);
+        expect(resolved).toBe(0);
+        expect(store.listTrustedPeers()).toHaveLength(2);
+        expect(store.listHeldTrustedPeers()).toHaveLength(0);
+      } finally { pinned.close(); store.close(); }
+    }
+  });
+
+  test("another node's key for the same URL is passed over, not put on hold", async () => {
+    const local = freshIdentity();
+    const { peer, node, current } = await fixture();
+    const elsewhere: NodeDefinition = { ...node, id: "elsewhere-node", name: "Elsewhere", brokerUrl: "https://elsewhere:43110", meshEntrypoints: [{ kind: "http", url: peer.baseUrl }] };
+    const other: TrustedPeerRecord = { ...current, keyId: "3".repeat(64), nodeId: elsewhere.id, label: "Elsewhere", tlsSpkiFingerprint: "3".repeat(64) };
+    const store = storeOf([current, other]);
+    const pinned = createPinnedHttpsClient();
+    const client = makeClient(local, {
+      pinnedClient: pinned,
+      trustedPeers: (url) => trustedMeshPeersForBrokerUrl(url, [node, elsewhere], store.listTrustedPeers()),
+      onConflictResolved: (_url, kept, others) => { holdStaleMeshPeers(store, kept, others); },
+    });
+    try {
+      expect(await forwardMeshMessage(node, {} as MeshMessageBundle, { peerFetch: client, timeoutMs: 500 })).toEqual({ ok: true });
+      expect(peer.requests).toHaveLength(1);
+      expect(store.listTrustedPeers().map((record) => record.keyId).sort()).toEqual([current.keyId, other.keyId].sort());
+      expect(store.listHeldTrustedPeers()).toHaveLength(0);
+    } finally { pinned.close(); store.close(); }
   });
 });
 

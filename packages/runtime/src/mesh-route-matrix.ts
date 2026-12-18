@@ -477,8 +477,9 @@ const MESH_ROUTE_MATRIX: Record<string, MeshRouteTier> = {
   // operator approval is a local act (loopback only)
   "POST /v1/trust/enroll/approve": "local",
   "POST /v1/trust/enroll/reject": "local",
-  // trusted_peers operator surface (peers/grant/revoke) — local acts
+  // trusted_peers operator surface (peers/grant/revoke/restore) — local acts
   "POST /v1/trust/grant": "local",
+  "POST /v1/trust/restore": "local",
   "POST /v1/trust/revoke": "local",
   "POST /v1/web/restart": "local",
   "POST /v1/announce": "local",

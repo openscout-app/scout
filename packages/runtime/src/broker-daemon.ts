@@ -42,7 +42,7 @@ import {
   SandboxLeaseStore,
   SandboxManager,
 } from "./sandbox/index.js";
-import type { AgentNotificationView, DurableCheckbackMetadata, SandboxReceipt } from "@openscout/protocol";
+import type { AgentNotificationView, DurableCheckbackMetadata, SandboxReceipt, TrustedPeerRecord } from "@openscout/protocol";
 import type { PostAuthorNamer } from "./broker-posts-http.js";
 import { queryFeedWork } from "./feed-work.js";
 import { configuredOperatorActorIds } from "./conversations/legacy-ids.js";
@@ -514,7 +514,7 @@ import {
   trustedPeerPqSigningKey,
 } from "./mesh-peer-auth.js";
 import { postQuantumStatus } from "./post-quantum-policy.js";
-import { createMeshPeerFetch, trustedMeshPeerForBrokerUrl } from "./mesh-peer-client.js";
+import { createMeshPeerFetch, holdStaleMeshPeers, meshKeyHeldNotice, trustedMeshPeersForBrokerUrl } from "./mesh-peer-client.js";
 import {
   TrustEndpointRateLimiter,
   TrustEnrollmentService,
@@ -1029,18 +1029,70 @@ function effectiveGateMode() {
  * `meshPeerFetch` singleton stays unwired (the store is keyed by key ID, not
  * base URL, so the join only exists here in the daemon).
  */
-function trustedPeerForBrokerBaseUrl(baseUrl: string) {
-  return trustedPeerStore ? trustedMeshPeerForBrokerUrl(
+function trustedPeersForBrokerBaseUrl(baseUrl: string) {
+  return trustedPeerStore ? trustedMeshPeersForBrokerUrl(
     baseUrl,
     Object.values(runtime.snapshot().nodes),
     trustedPeerStore.listTrustedPeers(),
-  ) : undefined;
+  ) : [];
+}
+
+/**
+ * Whether every active key trusted at a broker URL belongs to one node, so a
+ * send there reaches that node whichever of its keys the peer presents. Keys
+ * on hold never count.
+ */
+function brokerUrlTrustedOnlyFor(nodeId: string, baseUrl: string): boolean {
+  const peers = trustedPeersForBrokerBaseUrl(baseUrl);
+  return peers.length > 0 && peers.every((peer) => peer.nodeId === nodeId);
+}
+
+/**
+ * Keys of one machine went on hold. Tell the operator once per key, in one
+ * line in the system channel, and log one line. A key already on hold is not
+ * put on hold again, so this never repeats for it.
+ */
+function tellOperatorKeysHeld(inUse: TrustedPeerRecord, held: readonly TrustedPeerRecord[]): void {
+  if (held.length === 0) return;
+  const machine = (inUse.nodeId ? runtime.node(inUse.nodeId)?.name : undefined) || inUse.label;
+  // A node name is the peer's own claim: one plain line in the log.
+  const logName = machine.replace(/[\u0000-\u001f\u007f]/g, "").slice(0, 80);
+  console.log(`[openscout-runtime] mesh: ${logName} uses key ${inUse.keyId.slice(0, 12)}; put its other key${held.length === 1 ? "" : "s"} ${held.map((peer) => peer.keyId.slice(0, 12)).join(", ")} on hold`);
+  for (const peer of held) {
+    try {
+      operatorAttentionService.queueMeshKeyHeld({
+        text: meshKeyHeldNotice(machine, peer),
+        ...(inUse.nodeId ? { nodeId: inUse.nodeId } : {}),
+        heldKeyId: peer.keyId,
+        inUseKeyId: inUse.keyId,
+      });
+    } catch (error) {
+      console.warn(`[openscout-runtime] mesh: could not tell the operator about a held key: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+}
+
+/**
+ * Several trusted keys claimed one broker URL and the peer there proved one.
+ * The node's other keys are stale, so they go on hold, not revoked. Keys of
+ * other nodes stay trusted (`holdStaleMeshPeers`).
+ */
+function holdStalePeerKeys(_baseUrl: string, kept: TrustedPeerRecord, others: readonly TrustedPeerRecord[]): void {
+  if (!trustedPeerStore) return;
+  tellOperatorKeysHeld(kept, holdStaleMeshPeers(trustedPeerStore, kept, others));
+}
+
+/** An enrollment under a new key put the node's old ones on hold (`upsertTrustedPeer`). */
+function tellOperatorKeysSuperseded(peer: TrustedPeerRecord, superseded: readonly string[]): void {
+  if (!trustedPeerStore || superseded.length === 0) return;
+  const held = trustedPeerStore.listHeldTrustedPeers().filter((record) => superseded.includes(record.keyId));
+  tellOperatorKeysHeld(peer, held);
 }
 
 const daemonMeshPeerFetch = createMeshPeerFetch({
   loadIdentity: () => nodeIdentity,
-  expectedPeerKeyId: (baseUrl) => trustedPeerForBrokerBaseUrl(baseUrl)?.keyId,
-  expectedPeerTlsPin: (baseUrl) => trustedPeerForBrokerBaseUrl(baseUrl)?.tlsSpkiFingerprint,
+  trustedPeers: (baseUrl) => trustedPeersForBrokerBaseUrl(baseUrl),
+  onConflictResolved: holdStalePeerKeys,
   onVerifiedPeerCard: (card) => learnPeerPqKeyFromCard(card),
   localNodeCard: () => currentSignedNodeCard(),
 });
@@ -4948,8 +5000,7 @@ async function forwardAttachmentHostRead(input: import("./host-web-request.js").
     : webControl.requestForHost(input);
   if (!authority.brokerUrl) return { status: 503, body: { error: "Destination broker is unavailable" } };
   if (input.path === "/v1/attachments/read") {
-    const peer = trustedPeerForBrokerBaseUrl(authority.brokerUrl);
-    if (!peer || peer.nodeId !== input.nodeId) return { status: 503, body: { error: "attachments_unavailable" } };
+    if (!brokerUrlTrustedOnlyFor(input.nodeId, authority.brokerUrl)) return { status: 503, body: { error: "attachments_unavailable" } };
   }
   try {
     const forwarded = await daemonMeshPeerFetch(authority.brokerUrl, "/v1/mesh/web-request", {
@@ -6505,8 +6556,7 @@ const routeRequest = createBrokerHttpRouter({
     if (!authority.brokerUrl) {
       return { status: 503, body: { error: "remote_broker_unavailable" } };
     }
-    const trusted = trustedPeerForBrokerBaseUrl(authority.brokerUrl);
-    if (!trusted || trusted.nodeId !== remoteNodeId) {
+    if (!brokerUrlTrustedOnlyFor(remoteNodeId, authority.brokerUrl)) {
       return { status: 403, body: { error: "remote_peer_not_trusted" } };
     }
     const forwardParams = new URLSearchParams();
@@ -6706,10 +6756,21 @@ const routeRequest = createBrokerHttpRouter({
         return false;
       }
       if (meshAccessStore?.knownDevice(grant.keyId) || meshAccessStore?.knownPrincipal(grant.keyId)) return false;
-      trustedPeerStore.upsertTrustedPeer(grant);
+      tellOperatorKeysSuperseded(grant, trustedPeerStore.upsertTrustedPeer(grant, { supersede: true }));
       return true;
     },
-    peers: trustedPeerStore,
+    peers: trustedPeerStore && {
+      listTrustedPeers: () => trustedPeerStore.listTrustedPeers(),
+      listHeldTrustedPeers: () => trustedPeerStore.listHeldTrustedPeers(),
+      trustedPeer: (keyId) => trustedPeerStore.trustedPeer(keyId),
+      revokeTrustedPeer: (keyId, at) => trustedPeerStore.revokeTrustedPeer(keyId, at),
+      restoreTrustedPeer: (keyId) => trustedPeerStore.restoreTrustedPeer(keyId),
+      upsertTrustedPeer: (peer, options) => {
+        const superseded = trustedPeerStore.upsertTrustedPeer(peer, options);
+        tellOperatorKeysSuperseded(peer, superseded);
+        return superseded;
+      },
+    },
   },
   meshBind: {
     applyScope: async (scope) => {
