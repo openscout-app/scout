@@ -360,6 +360,31 @@ export class MeshAccessStore {
         .get(networkId, grantRef),
     );
   }
+  /**
+   * Why a grant no longer backs `subjectId`, or null while it stands. Applies
+   * the grant rules of `prepareAccess` without a device delegation, for callers
+   * that hold a grant reference rather than a proof. Anything unreadable refuses.
+   */
+  grantRefusal(networkId: string, grantRef: string, subjectId: string, now = Date.now()): "grant_unknown" | "grant_revoked" | "grant_subject_mismatch" | "grant_not_valid" | null {
+    try {
+      // Issuer keys contain no colon, but the grant ID itself may contain one.
+      const separator = grantRef.indexOf(":");
+      if (separator <= 0) return "grant_unknown";
+      const key = grantKey(networkId, grantRef.slice(0, separator), grantRef.slice(separator + 1));
+      const grant = this.load<AccessGrant>("mesh_access_grants", "id", key);
+      if (!grant || grant.networkId !== networkId || accessRevocationTarget(grant.issuerId, grant.id) !== grantRef)
+        return "grant_unknown";
+      const policy = this.policy(networkId);
+      if (!policy) return "grant_unknown";
+      if (grant.revoked || policy.revokedGrantIds.includes(grantRef) || this.denied(networkId, "grant", grantRef)
+        || [grant.issuerId, grant.subjectId].some((id) => policy.revokedPrincipalIds.includes(id) || this.denied(networkId, "principal", id)))
+        return "grant_revoked";
+      if (grant.subjectId !== subjectId) return "grant_subject_mismatch";
+      if (grant.audience !== this.audience) return "grant_not_valid";
+      validateAccessGrant(grant, policy, now);
+      return null;
+    } catch { return "grant_not_valid"; }
+  }
   /** Request-local evaluation; imports/revocations and expiry invalidate captured authority. */
   prepareAccess(proof: AccessProof, now?: number, options?: { excludeShareBoundGrants?: boolean }) {
     let generation = -1;

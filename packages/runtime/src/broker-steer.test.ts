@@ -183,3 +183,47 @@ describe("createSteerRecorder with durable pre-actuation reservations", () => {
     expect(actuations).toBe(1);
   });
 });
+
+test("enabling durable reservations preserves an existing steer receipt", async () => {
+  const db = createDb();
+  const messages = new Map<string, MessageRecord>();
+  let calls = 0;
+  const input = {
+    target: "session",
+    sessionId: "sess-1",
+    conversationId: "conv-1",
+    options: {
+      prompt: "Add a regression test",
+      attribution: { actorId: "person.bea", rootActorId: "person.bea", source: "local-admin" },
+      requestId: "req-steer-1",
+      allowRemoteForward: false,
+    },
+  } as const;
+  const act = async () => {
+    calls++;
+    return { ok: true, acted: true, method: "protocol:codex_turn_steer", transport: "codex_app_server" } as const;
+  };
+  const deps = {
+    nodeId: "host-a",
+    createId: () => "msg-test",
+    read: (id: string) => messages.get(id),
+    post: async (msg: MessageRecord) => { messages.set(msg.id, msg); },
+  };
+  const before = createSteerRecorder(deps);
+  expect((await before(input, act)).ok).toBe(true);
+  expect(messages.size).toBe(1);
+  const after = createSteerRecorder({ ...deps, reservations: new SqliteSteerIdempotencyStore(db) });
+  expect((await after(input, act)).ok).toBe(true);
+  expect(calls).toBe(1);
+
+  const retry = (options: object) => after({ ...input, options: { ...input.options, ...options } }, act);
+  expect(await retry({ turnGeneration: 3 })).toMatchObject({ ok: false, reason: "request_id_conflict" });
+
+  // Messages from older releases carry neither the target nor the turn generation.
+  const [id, message] = [...messages][0]!;
+  const { target: _target, targetId: _targetId, turnGeneration: _turnGeneration, ...metadata } = message.metadata!;
+  messages.set(id, { ...message, metadata });
+  expect(await retry({ turnGeneration: 3 })).toMatchObject({ ok: true, messageId: id, method: "protocol:codex_turn_steer" });
+  expect(await retry({ prompt: "Something else" })).toMatchObject({ ok: false, reason: "request_id_conflict" });
+  expect(calls).toBe(1);
+});

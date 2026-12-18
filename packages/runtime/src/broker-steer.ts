@@ -276,6 +276,30 @@ export function createSteerRecorder(deps: {
     };
     const digest = requestId ? createHash("sha256").update(prompt).digest("hex") : "";
 
+    const messageReceipt = (existing: MessageRecord | undefined): SteerResult | undefined => {
+      if (!existing) return undefined;
+      const { kind, target, targetId: recordedTargetId, turnGeneration: generation, method, transport } = existing.metadata ?? {};
+      // Older messages never recorded the target or generation, so absence is not a mismatch.
+      if (
+        existing.body !== prompt ||
+        existing.actorId !== attribution.actorId ||
+        kind !== "steer" ||
+        (target !== undefined && target !== input.target) ||
+        (recordedTargetId !== undefined && recordedTargetId !== targetId) ||
+        (generation !== undefined && generation !== normalizedGeneration)
+      ) {
+        return conflict;
+      }
+      return {
+        ok: true,
+        acted: true,
+        messageId: id,
+        attribution: brokerAttributionFromMetadata(existing.metadata) ?? attribution,
+        method: typeof method === "string" ? method : null,
+        transport: typeof transport === "string" ? transport : null,
+      };
+    };
+
     if (requestId) {
       const active = pending.get(id);
       if (active) {
@@ -288,7 +312,14 @@ export function createSteerRecorder(deps: {
           : conflict;
       }
 
-      // Check durable pre-actuation reservation store first (survives restarts & cardless sessions).
+      // The message receipt stands in where no reservation exists: without a durable
+      // store, or for a steer delivered before this host kept reservations.
+      if (!deps.reservations?.get(id)) {
+        const receipt = messageReceipt(deps.read(id));
+        if (receipt) return receipt;
+      }
+
+      // The durable pre-actuation reservation survives restarts and covers cardless sessions.
       if (deps.reservations) {
         const reserved = deps.reservations.reserve({
           id,
@@ -341,32 +372,6 @@ export function createSteerRecorder(deps: {
           };
         }
       } else {
-        const existing = deps.read(id);
-        if (existing) {
-          const existingTarget = existing.metadata?.target;
-          const existingTargetId = existing.metadata?.targetId;
-          const existingGeneration = existing.metadata?.turnGeneration ?? null;
-          if (
-            existing.body !== prompt ||
-            existing.actorId !== attribution.actorId ||
-            existing.metadata?.kind !== "steer" ||
-            (existingTarget !== undefined && existingTarget !== input.target) ||
-            (existingTargetId !== undefined && existingTargetId !== targetId) ||
-            existingGeneration !== normalizedGeneration
-          ) {
-            return conflict;
-          }
-          const originalAttribution = brokerAttributionFromMetadata(existing.metadata) ?? attribution;
-          const { method, transport } = existing.metadata;
-          return {
-            ok: true,
-            acted: true,
-            messageId: id,
-            attribution: originalAttribution,
-            method: typeof method === "string" ? method : null,
-            transport: typeof transport === "string" ? transport : null,
-          };
-        }
         const cached = recent.get(id);
         if (cached) {
           return cached.digest === digest &&

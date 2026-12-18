@@ -117,6 +117,7 @@ export class BoardStoreProviderService {
     return this.options.remoteBoards.status().catch(() => []);
   }
 
+  /** A named connection is the only acceptable one: another board holds other people's work. */
   private pickRemoteConnection(
     connections: readonly VercelBoardConnectionStatus[],
     kind: "cloud" | "vercel",
@@ -124,10 +125,7 @@ export class BoardStoreProviderService {
   ): VercelBoardConnectionStatus | undefined {
     const wantedTransport = kind === "vercel" ? "vercel_api" : "protocol";
     const matching = connections.filter((c) => c.transport === wantedTransport);
-    if (preferredConnectionId) {
-      const exact = matching.find((c) => c.id === preferredConnectionId);
-      if (exact) return exact;
-    }
+    if (preferredConnectionId !== undefined) return matching.find((c) => c.id === preferredConnectionId);
     return matching.find((c) => c.state === "following") ?? matching[0];
   }
 
@@ -154,8 +152,12 @@ export class BoardStoreProviderService {
       throw new BoardStoreProviderError(
         503,
         "board_provider_not_configured",
-        `Board data store provider "${config.provider}" has no configured connection.`,
-        config.provider === "vercel"
+        config.connectionId
+          ? `Board connection "${config.connectionId}" (${config.provider}) is not available.`
+          : `Board data store provider "${config.provider}" has no configured connection.`,
+        config.connectionId
+          ? "Reconnect that board, or choose the Board data store provider again."
+          : config.provider === "vercel"
           ? "Connect a Vercel team board or switch the Board data store provider to local or cloud."
           : "Connect a Scout Cloud board or switch the Board data store provider to local.",
       );
@@ -184,6 +186,10 @@ export class BoardStoreProviderService {
     const cloudConn = this.pickRemoteConnection(connections, "cloud", config.provider === "cloud" ? config.connectionId : undefined);
     const vercelConn = this.pickRemoteConnection(connections, "vercel", config.provider === "vercel" ? config.connectionId : undefined);
 
+    const missing = (kind: "cloud" | "vercel") => config.provider === kind && config.connectionId
+      ? `Board connection "${config.connectionId}" is not available. Reconnect it, or choose a board again`
+      : undefined;
+
     const localEndpoint = `sqlite://${join(this.options.stateDirectory, "local-board")}`;
     const providers: BoardStoreProviderOptionStatus[] = [
       {
@@ -201,7 +207,7 @@ export class BoardStoreProviderService {
         transport: "protocol",
         ...(cloudConn ? { connectionId: cloudConn.id } : {}),
         endpoint: cloudConn?.url ?? "unconfigured",
-        detail: cloudConn ? `State: ${cloudConn.state}` : "Connect a Scout Cloud board URL to enable",
+        detail: cloudConn ? `State: ${cloudConn.state}` : missing("cloud") ?? "Connect a Scout Cloud board URL to enable",
       },
       {
         provider: "vercel",
@@ -210,7 +216,7 @@ export class BoardStoreProviderService {
         transport: "vercel_api",
         ...(vercelConn ? { connectionId: vercelConn.id } : {}),
         endpoint: vercelConn?.url ?? "unconfigured",
-        detail: vercelConn ? `State: ${vercelConn.state}` : "Connect a Vercel team board to enable",
+        detail: vercelConn ? `State: ${vercelConn.state}` : missing("vercel") ?? "Connect a Vercel team board to enable",
       },
     ];
 
@@ -242,7 +248,9 @@ export class BoardStoreProviderService {
         throw new BoardStoreProviderError(
           400,
           "board_provider_not_configured",
-          `Cannot switch to "${input.provider}" because no matching board connection is configured.`,
+          input.connectionId
+            ? `Cannot switch to "${input.provider}" because board connection "${input.connectionId}" is not available.`
+            : `Cannot switch to "${input.provider}" because no matching board connection is configured.`,
         );
       }
       connectionId = selected.id;

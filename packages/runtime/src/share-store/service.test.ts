@@ -16,6 +16,15 @@ function createDb(): ControlPlaneSqliteTransactionalDatabase {
   return db;
 }
 
+function installAccess(db: ControlPlaneSqliteTransactionalDatabase) {
+  const f = accessTestFixture();
+  const store = new MeshAccessStore(db, f.audience);
+  store.importPolicy(f.policy, true, f.now);
+  store.enroll({ networkId: f.policy.networkId, agentIds: ["fabric"], projects: [] }, new Set(), new Set(["fabric"]));
+  store.importGrant(f.grant, f.now);
+  return { f, store };
+}
+
 describe("ShareCustodyService & Share-bound grant confinement", () => {
   test("blocks external Share creation when protected ingress is unenforced", () => {
     const db = createDb();
@@ -45,11 +54,14 @@ describe("ShareCustodyService & Share-bound grant confinement", () => {
 
   test("enforces downward scope, fork exclusion, private override, sandbox requirement, distinct cancel, and immediate revocation", () => {
     const db = createDb();
-    let now = 1_700_000_000_000;
+    const { f, store } = installAccess(db);
+    const now = f.now;
+    const grantRef = accessRevocationTarget(f.grant.issuerId, f.grant.id);
     const events: ShareAuthChangeEvent[] = [];
     const service = new ShareCustodyService({
       hostNodeId: "host-a",
       database: db,
+      meshAccessStore: store,
       isProtectedIngressEnforced: () => true,
       now: () => now,
     });
@@ -58,9 +70,9 @@ describe("ShareCustodyService & Share-bound grant confinement", () => {
     // Rejects raw filesystem paths as project IDs.
     expect(() =>
       service.createShare({
-        networkId: "net-1",
+        networkId: f.policy.networkId,
         resource: { kind: "project", id: "/tmp/some-repo" },
-        subjectPrincipalId: "person-bea",
+        subjectPrincipalId: f.grant.subjectId,
         accessGrantRef: "issuer:grant-path",
         can: ["view"],
       }),
@@ -69,9 +81,9 @@ describe("ShareCustodyService & Share-bound grant confinement", () => {
     // Rejects prompt without enforced sandboxRequire unless unsandboxed is explicit.
     expect(() =>
       service.createShare({
-        networkId: "net-1",
+        networkId: f.policy.networkId,
         resource: { kind: "project", id: "project.1234" },
-        subjectPrincipalId: "person-bea",
+        subjectPrincipalId: f.grant.subjectId,
         accessGrantRef: "issuer:grant-no-sandbox",
         can: ["view", "prompt"],
       }),
@@ -79,10 +91,10 @@ describe("ShareCustodyService & Share-bound grant confinement", () => {
 
     const share = service.createShare({
       requestId: "req-create-1",
-      networkId: "net-1",
+      networkId: f.policy.networkId,
       resource: { kind: "project", id: "project.1234" },
-      subjectPrincipalId: "person-bea",
-      accessGrantRef: "issuer:grant-1",
+      subjectPrincipalId: f.grant.subjectId,
+      accessGrantRef: grantRef,
       can: ["view", "comment", "prompt"],
       sandboxRequire: {
         boundary: ["container"],
@@ -95,10 +107,10 @@ describe("ShareCustodyService & Share-bound grant confinement", () => {
     expect(
       service.createShare({
         requestId: "req-create-1",
-        networkId: "net-1",
+        networkId: f.policy.networkId,
         resource: { kind: "project", id: "project.1234" },
-        subjectPrincipalId: "person-bea",
-        accessGrantRef: "issuer:grant-1",
+        subjectPrincipalId: f.grant.subjectId,
+        accessGrantRef: grantRef,
         can: ["view"],
       }).id,
     ).toBe(share.id);
@@ -107,7 +119,7 @@ describe("ShareCustodyService & Share-bound grant confinement", () => {
     expect(
       service.evaluate({
         shareId: share.id,
-        principalId: "person-bea",
+        principalId: f.grant.subjectId,
         capability: "prompt",
         target: { kind: "session", id: "sess-new", projectId: "project.1234", createdAt: now + 1000 },
         resolvedSandboxEnforced: true,
@@ -118,7 +130,7 @@ describe("ShareCustodyService & Share-bound grant confinement", () => {
     expect(
       service.evaluate({
         shareId: share.id,
-        principalId: "person-bea",
+        principalId: f.grant.subjectId,
         capability: "prompt",
         target: { kind: "session", id: "sess-new", projectId: "project.1234", createdAt: now + 1000 },
         resolvedSandboxEnforced: false,
@@ -129,7 +141,7 @@ describe("ShareCustodyService & Share-bound grant confinement", () => {
     expect(
       service.evaluate({
         shareId: share.id,
-        principalId: "person-bea",
+        principalId: f.grant.subjectId,
         capability: "cancel",
         target: { kind: "session", id: "sess-new", projectId: "project.1234", createdAt: now + 1000 },
       }),
@@ -139,7 +151,7 @@ describe("ShareCustodyService & Share-bound grant confinement", () => {
     expect(
       service.evaluate({
         shareId: share.id,
-        principalId: "person-bea",
+        principalId: f.grant.subjectId,
         capability: "view",
         target: { kind: "session", id: "sess-old", projectId: "project.1234", createdAt: now - 5000 },
       }),
@@ -149,7 +161,7 @@ describe("ShareCustodyService & Share-bound grant confinement", () => {
     expect(
       service.evaluate({
         shareId: share.id,
-        principalId: "person-bea",
+        principalId: f.grant.subjectId,
         capability: "view",
         target: {
           kind: "session",
@@ -165,7 +177,7 @@ describe("ShareCustodyService & Share-bound grant confinement", () => {
     expect(
       service.evaluate({
         shareId: share.id,
-        principalId: "person-bea",
+        principalId: f.grant.subjectId,
         capability: "view",
         target: {
           kind: "session",
@@ -186,7 +198,7 @@ describe("ShareCustodyService & Share-bound grant confinement", () => {
     expect(
       service.evaluate({
         shareId: share.id,
-        principalId: "person-bea",
+        principalId: f.grant.subjectId,
         capability: "view",
         target: { kind: "session", id: "sess-new", projectId: "project.1234", createdAt: now + 1000 },
       }),
@@ -195,11 +207,8 @@ describe("ShareCustodyService & Share-bound grant confinement", () => {
 
   test("closes coarse-grant bypass: Share-bound grant is refused by legacy unscoped RPC and emits event-driven auth changes", () => {
     const db = createDb();
-    const f = accessTestFixture();
-    const store = new MeshAccessStore(db, f.audience);
-    store.importPolicy(f.policy, true, f.now);
-    store.enroll({ networkId: f.policy.networkId, agentIds: ["fabric"], projects: [] }, new Set(), new Set(["fabric"]));
-    store.importGrant(f.grant, f.now);
+    const { f, store } = installAccess(db);
+    let now = f.now;
 
     const proof = store.verifyDelegation(f.delegation, f.now);
     const resource = { agentId: "fabric" };
@@ -225,13 +234,13 @@ describe("ShareCustodyService & Share-bound grant confinement", () => {
       database: db,
       meshAccessStore: store,
       isProtectedIngressEnforced: () => true,
-      now: () => f.now,
+      now: () => now,
     });
     const authEvents: ShareAuthChangeEvent[] = [];
     custody.onAuthChange((ev) => authEvents.push(ev));
 
     const grantRef = accessRevocationTarget(f.grant.issuerId, f.grant.id);
-    custody.createShare({
+    const boundShare = custody.createShare({
       networkId: f.policy.networkId,
       resource: { kind: "show", id: "show-only-1" },
       subjectPrincipalId: f.grant.subjectId,
@@ -244,11 +253,43 @@ describe("ShareCustodyService & Share-bound grant confinement", () => {
     expect(store.allowed(proof, "message", resource, f.now, false, { excludeShareBoundGrants: true })).toBe(false);
     expect(store.isGrantShareBound(f.policy.networkId, grantRef)).toBe(true);
 
-    // Underlying MeshAccessStore revocation triggers event-driven authGeneration bump immediately!
+    // Even if a wire payload replays a stale time, the host decides when the grant expires.
+    const request = {
+      shareId: boundShare.id,
+      principalId: f.grant.subjectId,
+      capability: "view",
+      target: { kind: "show", id: "show-only-1" },
+      now: f.now,
+    } as const;
+    const view = (shareId = boundShare.id) => custody.evaluate({ ...request, shareId });
+    expect(view().allowed).toBe(true);
+    now = f.grant.expiresAt;
+    expect(view()).toMatchObject({ allowed: false, reason: "grant_not_valid" });
+    now = f.now;
+
+    const offline = new ShareCustodyService({ hostNodeId: "host-a", database: db, now: () => now });
+    expect(offline.evaluate(request)).toMatchObject({ allowed: false, reason: "grant_unknown" });
+    offline.dispose();
+    const unbacked = custody.createShare({
+      networkId: f.policy.networkId,
+      resource: { kind: "show", id: "show-only-1" },
+      subjectPrincipalId: f.grant.subjectId,
+      accessGrantRef: accessRevocationTarget(f.grant.issuerId, "never-imported"),
+      can: ["view"],
+    });
+    expect(view(unbacked.id)).toMatchObject({ allowed: false, reason: "grant_unknown" });
+
+    // Denying the person withdraws the Share too.
+    store.revoke(f.policy.networkId, "principal", f.grant.subjectId, f.now);
+    expect(view()).toMatchObject({ allowed: false, reason: "grant_revoked" });
+    store.unrevoke(f.policy.networkId, "principal", f.grant.subjectId, f.now);
+    expect(view().allowed).toBe(true);
+
     const genBeforeRevoke = custody.currentAuthGeneration();
     store.revoke(f.policy.networkId, "grant", grantRef, f.now);
     expect(custody.currentAuthGeneration()).toBeGreaterThan(genBeforeRevoke);
     expect(authEvents.some((e) => e.reason === "mesh_access_changed")).toBe(true);
+    expect(view()).toMatchObject({ allowed: false, reason: "grant_revoked" });
     custody.dispose();
   });
 });
