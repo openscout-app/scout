@@ -4484,3 +4484,27 @@ describe("mesh orchestration parity routes", () => {
     expect(forbidden.body).toMatchObject({ error: "route_not_allowed" });
   });
 });
+
+test("harness login requires direct local or control access and forwards only one hop", async () => {
+  const calls: unknown[] = [];
+  const h = createHarness({
+    hostComputerProxy: { resolveHost: () => ({ kind: "peer", node: { id: "worker" } as never }) },
+    proxyHarnessLogin: async (...args) => { calls.push(args); return { status: 200, body: { status: "starting" } }; },
+  });
+  const path = "/v1/mesh/harnesses/login/start";
+  const body = { harness: "codex", host: "worker" };
+  const local = { transport: "loopback" as const };
+  for (const transportContext of [
+    { transport: "remote" as const, guest: true },
+    { transport: "loopback" as const, scoped: true },
+    { transport: "remote" as const, peer: { keyId: "k", tier: "observe" as const } },
+    local,
+  ]) {
+    expect((await requestRouter(h, "POST", path, { body, transportContext })).response.status).toBe(403);
+  }
+  expect((await requestRouter(h, "POST", path, { body, transportContext: {
+    transport: "remote", peer: { keyId: "k", tier: "control" },
+  } })).response.status).toBe(400);
+  expect((await requestRouter(h, "POST", "/v1/harnesses/login/start", { body, transportContext: local })).response.status).toBe(200);
+  expect(calls).toEqual([["worker", path, { harness: "codex" }]]);
+});

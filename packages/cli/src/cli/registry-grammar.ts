@@ -171,7 +171,7 @@ export const SCOUT_COMMAND_GRAMMAR: Record<string, ScoutCommandGrammar> = {
     "undo": node(),
   }),
   "runtimes": node("--context-root="),
-  "providers": node("--below= --bias= --cached --cancel= --list --note= --refresh --role= --ttl-minutes=", { "usage": node(), "map": node(), "advise": node(), "watch": node() }),
+  "providers": node("--below= --bias= --cached --cancel= --list --note= --refresh --role= --ttl-minutes=", { "login": node("--claudeai --console --email= --no-open --on= --sso", { "claude": node(), "codex": node() }), "usage": node(), "map": node(), "advise": node(), "watch": node() }),
   "crew": node("--context-root= --fallback= --host= --note= --pool= --project", { "list": node(), "set": node(), "unset": node(), "check": node(), "preset": node("", { "save": node(), "use": node(), "list": node() }) }),
   "role": node("--actor= --agent= --all --allow-multiple --by= --checkpoint= --intent= --kind= --limit= --mission= --note= --project= --role= --standing --status=", { "catalog": node(), "list": node(), "assign": node(), "revoke": node(), "log": node(), "log-append": node() }),
   "env": node("--context-root="),

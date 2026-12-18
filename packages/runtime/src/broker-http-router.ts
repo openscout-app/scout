@@ -574,6 +574,8 @@ export type BrokerHttpRouterDeps = {
   /** Absent in hosts that do not tail transcripts; the route then answers 404. */
   readTailSessionUsage?: (sessionRefs: readonly string[]) => Promise<TailSessionUsageReply>;
   /** Proxy `GET /v1/tail/recent?nodeId=<remoteNodeId>` to a trusted remote peer's `/v1/mesh/tail/recent`. */
+  harnessLogin?: ReturnType<typeof import("./broker-harness-login.js").createHarnessLoginManager>;
+  proxyHarnessLogin?: (nodeId: string, path: string, body?: Record<string, unknown>) => Promise<{ status: number; body: unknown }>;
   proxyRemoteTailRecent?: (remoteNodeId: string, url: URL) => Promise<{ status: number; body: unknown }>;
   nudgeHarnessTopologyScan: () => unknown | Promise<unknown>;
   deliveryHttpService: BrokerDeliveryHttpService;
@@ -4981,6 +4983,67 @@ export function createBrokerHttpRouter(
     json(response, result.status, result.body); return;
   }
 
+  const mayUseControlRoute = (peer: boolean) => {
+    const ctx = request.transportContext;
+    if (!ctx || ctx.guest || ctx.scoped || request.headers.origin !== undefined) return false;
+    return peer ? ctx.peer?.tier === "control"
+      : ["unix-socket", "loopback"].includes(ctx.transport) && !ctx.peer && !forwardedNodeId;
+  };
+  async function handleLogin(action: "start" | "status" | "callback" | "cancel", id = "") {
+    const mesh = url.pathname.startsWith("/v1/mesh/");
+    if (!mayUseControlRoute(mesh) || access.restricted()) {
+      json(response, 403, { error: "forbidden" }); return;
+    }
+    response.setHeader?.("Cache-Control", "no-store");
+    try {
+      if (action !== "start" && !/^[a-f0-9-]{36}$/.test(id)) throw new TypeError();
+      const body = method === "POST" ? await readRequestBody<Record<string, unknown>>(request, { maxBytes: 8192 }) : {};
+      if (!body || typeof body !== "object" || Array.isArray(body)) throw new TypeError();
+      // Do not proxy arbitrary fields or credential payloads across the mesh.
+      const allowed = action === "start" ? ["host", "harness", "console", "claudeai", "sso", "email"]
+        : action === "callback" ? ["host", "code", "state"] : ["host"];
+      if (Object.keys(body).some(key => !allowed.includes(key))) throw new TypeError();
+      if (action === "start" && body.harness !== "claude" && body.harness !== "codex") throw new TypeError();
+      if (action === "callback" && (typeof body.code !== "string" || typeof body.state !== "string")) throw new TypeError();
+      const host = method === "GET" ? url.searchParams.get("host") ?? undefined : body.host;
+      if (host !== undefined) {
+        if (mesh || typeof host !== "string" || !host.trim()) throw new TypeError();
+        const target = deps.hostComputerProxy?.resolveHost?.(host);
+        if (target?.kind !== "local") {
+          if (target?.kind !== "peer" || !deps.proxyHarnessLogin) {
+            json(response, 403, { error: target?.kind ?? "unknown_host" }); return;
+          }
+          delete body.host;
+          const result = await deps.proxyHarnessLogin(target.node.id, "/v1/mesh" + url.pathname.slice(3), method === "POST" ? body : undefined);
+          json(response, result.status, result.body); return;
+        }
+      }
+      const login = deps.harnessLogin;
+      if (!login) { json(response, 503, { error: "login_unavailable" }); return; }
+      const result = action === "start" ? login.start(body)
+        : action === "status" ? login.status(id)
+        : action === "cancel" ? login.cancel(id) : await login.deliverCallback(id, body);
+      json(response, 200, result);
+    } catch (error) {
+      if (error instanceof TypeError || error instanceof SyntaxError) json(response, 400, { error: "invalid_login_request" });
+      else json(response, 409, { error: "login_conflict" });
+    }
+  }
+  if (method === "POST" && url.pathname === "/v1/harnesses/login/start") return handleLogin("start");
+  const localStatusLogin = method === "GET" ? url.pathname.match(/^\/v1\/harnesses\/login\/([^/]+)$/) : null;
+  if (localStatusLogin) return handleLogin("status", localStatusLogin[1]);
+  const localCallbackLogin = method === "POST" ? url.pathname.match(/^\/v1\/harnesses\/login\/([^/]+)\/callback$/) : null;
+  if (localCallbackLogin) return handleLogin("callback", localCallbackLogin[1]);
+  const localCancelLogin = method === "POST" ? url.pathname.match(/^\/v1\/harnesses\/login\/([^/]+)\/cancel$/) : null;
+  if (localCancelLogin) return handleLogin("cancel", localCancelLogin[1]);
+  if (method === "POST" && url.pathname === "/v1/mesh/harnesses/login/start") return handleLogin("start");
+  const controlStatusLogin = method === "GET" ? url.pathname.match(/^\/v1\/mesh\/harnesses\/login\/([^/]+)$/) : null;
+  if (controlStatusLogin) return handleLogin("status", controlStatusLogin[1]);
+  const controlCallbackLogin = method === "POST" ? url.pathname.match(/^\/v1\/mesh\/harnesses\/login\/([^/]+)\/callback$/) : null;
+  if (controlCallbackLogin) return handleLogin("callback", controlCallbackLogin[1]);
+  const controlCancelLogin = method === "POST" ? url.pathname.match(/^\/v1\/mesh\/harnesses\/login\/([^/]+)\/cancel$/) : null;
+  if (controlCancelLogin) return handleLogin("cancel", controlCancelLogin[1]);
+
   // Pure public adapter observation; never refreshes private provider dashboards.
   if (method === "GET" && url.pathname === "/v1/provider-quotas") {
     if (request.transportContext?.transport === "remote" || request.transportContext?.guest) {
@@ -6219,14 +6282,8 @@ export function createBrokerHttpRouter(
   const listLocalSkills = method === "GET" && url.pathname === "/v1/skills";
   const listPeerSkills = method === "GET" && url.pathname === "/v1/mesh/skills";
   const runSkill = method === "POST" && url.pathname === "/v1/skills/run";
-  const mayReadSkills = (peer: boolean) => {
-    const ctx = request.transportContext;
-    if (!ctx || ctx.guest || ctx.scoped || request.headers.origin !== undefined) return false;
-    return peer ? ctx.peer?.tier === "control"
-      : ["unix-socket", "loopback"].includes(ctx.transport) && !ctx.peer && !forwardedNodeId;
-  };
   if (listLocalSkills || listPeerSkills || runSkill) {
-    if (!mayReadSkills(listPeerSkills)) {
+    if (!mayUseControlRoute(listPeerSkills)) {
       json(response, 403, { error: "forbidden" }); return;
     }
     if (!runSkill) {
@@ -6252,7 +6309,7 @@ export function createBrokerHttpRouter(
         ? brokerDeliverRequestSchema.parse(skillAsk(skillInput))
         : await readValidatedRequestBody(request, brokerDeliverRequestSchema);
       // Naming a skill on /v1/deliver must not widen access to the host's catalog.
-      if (payload.task?.skill && !mayReadSkills(false)) { json(response, 403, { error: "forbidden" }); return; }
+      if (payload.task?.skill && !mayUseControlRoute(false)) { json(response, 403, { error: "forbidden" }); return; }
       const snapshot = currentAttributionSnapshot();
       const parentFlight = payload.relation?.parentFlightId ? snapshot.flights?.[payload.relation.parentFlightId] : undefined;
       const parent = brokerAttributionFromMetadata(parentFlight ? snapshot.invocations?.[parentFlight.invocationId]?.metadata : undefined)

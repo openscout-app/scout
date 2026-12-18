@@ -1,3 +1,4 @@
+import { parseLogin, runLogin, type RequestLogin } from "./providers-login.ts";
 import type { ScoutCommandContext } from "../context.ts";
 import { ScoutCliError } from "../errors.ts";
 import { requestScoutBrokerJson, ScoutBrokerHttpError } from "@openscout/runtime/client";
@@ -104,6 +105,7 @@ export type ProviderUsageReport = {
 };
 
 export type ProvidersCommandOptions =
+  | ReturnType<typeof parseLogin>
   | { command: "help" }
   | { command: "usage"; forceRefresh: boolean; onHost?: string; allHosts?: boolean }
   | { command: "map"; forceRefresh: boolean; role: OrchestrationRoleId | null; onHost?: string }
@@ -128,6 +130,7 @@ export type ProviderStatusLine = { provider: string; label: string; status: stri
 
 export type ProvidersCommandDependencies = ProviderUsageFormatOptions & {
   /** Reads the Scout app's quota (`/api/service-budgets`). Null when the app is not answering. */
+  loginRequest?: RequestLogin;
   readApp?: (context: ScoutCommandContext, refresh: boolean, signal?: AbortSignal) => Promise<unknown | null>;
   readJson?: typeof readProviderQuotaJson;
   readRemoteUsage?: (machine: string, context: ScoutCommandContext) => Promise<MachineProviderUsageResult>;
@@ -140,6 +143,7 @@ export type ProvidersCommandDependencies = ProviderUsageFormatOptions & {
 export function renderProvidersCommandHelp(): string {
   return [
     "Usage:",
+    "  scout providers login <claude|codex> [--on <host>] [--console|--claudeai|--sso] [--email <email>] [--no-open] [--json]",
     "  scout providers usage [--on <machine> | --all-hosts] [--refresh | --cached] [--json]",
     "  scout providers map [--on <machine>] [--refresh | --cached] [--role <role>] [--json]",
     "  scout providers advise [--on <machine>] [--role <role>] [--bias <capability|balanced|quota>] [--refresh | --cached] [--json]",
@@ -193,8 +197,9 @@ const ROUTING_BIASES = new Set<OrchestrationRoutingBias>(["capability", "balance
 export function parseProvidersCommandOptions(args: string[]): ProvidersCommandOptions {
   const action = args[0];
   if (!action || HELP_FLAGS.has(action)) return { command: "help" };
+  if (action === "login") return args.some(arg => HELP_FLAGS.has(arg)) ? { command: "help" } : parseLogin(args.slice(1));
   if (action !== "usage" && action !== "map" && action !== "advise" && action !== "watch") {
-    throw new ScoutCliError(`unknown providers action: ${action} (try: scout providers usage, map, advise, or watch)`);
+    throw new ScoutCliError(`unknown providers action: ${action} (try: scout providers login, usage, map, advise, or watch)`);
   }
   if (args.slice(1).some((arg) => HELP_FLAGS.has(arg))) return { command: "help" };
 
@@ -361,6 +366,8 @@ export async function runProvidersCommand(
     context.output.writeText(renderProvidersCommandHelp());
     return;
   }
+
+  if (options.command === "login") return runLogin(context, options, dependencies.loginRequest, dependencies.signal);
 
   const readScopedUsage = async (refresh: boolean, targetHost?: string): Promise<ProviderUsageReport> => {
     if (!targetHost) {

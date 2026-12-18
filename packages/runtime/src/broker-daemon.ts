@@ -1,5 +1,6 @@
 // Must stay the first import: materializes OPENSCOUT_INSTANCE before any module reads paths/ports.
 import { openScoutCheckoutInstanceDefault, openScoutInstanceBootstrap } from "./instance-checkout-bootstrap.js";
+import { createHarnessLoginManager } from "./broker-harness-login.js";
 import { agentThreadForkEndpoints, agentThreadReceipt, createThreadLocks } from "./broker-agent-threads.js";
 import { brokerPrincipalAccess } from "./broker-principal-access.js";
 import { createLoopbackAuthority } from "./loopback-proof.js";
@@ -6464,7 +6465,22 @@ workOrchestrator = routeAliasDatabase
     })
   : undefined;
 
+const harnessLogin = createHarnessLoginManager();
 const routeRequest = createBrokerHttpRouter({
+  harnessLogin,
+  proxyHarnessLogin: async (id, path, body) => {
+    const peer = runtime.node(id);
+    if (!peer?.brokerUrl || peer.meshId !== meshId || !brokerUrlTrustedOnlyFor(id, peer.brokerUrl)) {
+      return { status: 403, body: { error: "remote_peer_not_trusted" } };
+    }
+    try {
+      const result = await daemonMeshPeerFetch(peer.brokerUrl, path, {
+        method: body ? "POST" : "GET", redirect: "error", signal: AbortSignal.timeout(10_000),
+        ...(body ? { headers: { "content-type": "application/json" }, body: JSON.stringify(body) } : {}),
+      });
+      return { status: result.status, body: await result.json() };
+    } catch { return { status: 502, body: { error: "remote_login_unavailable" } }; }
+  },
   workLifecycles,
   workSweeps,
   workOrchestrator,
@@ -7484,6 +7500,7 @@ async function shutdownBroker(exitCode = 0, detail = "broker shutdown"): Promise
     return;
   }
   shuttingDown = true;
+  harnessLogin.shutdown();
   availabilityLog.transition("broker", "stopped", "shutdown", {
     pid: process.pid,
     detail,

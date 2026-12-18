@@ -144,6 +144,14 @@ const MESH_ROUTE_MATRIX: Record<string, MeshRouteTier> = {
   // so control tier, never observe or guest.
   "GET /v1/mesh/observers": "control",
   // Cross-host provider quota observations + harness readiness summary.
+  "POST /v1/harnesses/login/start": "local",
+  "GET /v1/harnesses/login/:id": "local",
+  "POST /v1/harnesses/login/:id/callback": "local",
+  "POST /v1/harnesses/login/:id/cancel": "local",
+  "POST /v1/mesh/harnesses/login/start": "control",
+  "GET /v1/mesh/harnesses/login/:id": "control",
+  "POST /v1/mesh/harnesses/login/:id/callback": "control",
+  "POST /v1/mesh/harnesses/login/:id/cancel": "control",
   "GET /v1/mesh/provider-quotas": "control",
   "GET /v1/mesh/skills": "control",
   // Cross-host bounded live flight/session tail read (redacted, requires sessionId or query).

@@ -41,7 +41,7 @@ export const SCOUT_COMMANDS: ScoutCommandRegistration[] = [
   { name: "wm", summary: "Alias for computer wm", hidden: true, grammar: SCOUT_COMMAND_GRAMMAR.wm },
   { name: "runtimes", summary: "Show harness catalog and readiness" },
   { name: "prompt", summary: "Ask Claude or Codex one question and print the answer (also scout -p)" },
-  { name: "providers", summary: "Show provider usage quota windows" },
+  { name: "providers", summary: "Sign in to harnesses or show provider usage quota windows" },
   { name: "crew", summary: "Manage crew role bindings, presets, and live reachability" },
   { name: "role", summary: "Assign roles (orchestrator) and read/write mission logs" },
   { name: "env", summary: "Show executable and agent identity context" },
