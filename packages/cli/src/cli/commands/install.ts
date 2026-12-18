@@ -917,17 +917,18 @@ function acquireInstallLock(deps: ResolvedInstallDependencies): () => void {
   };
 }
 
+// Verification can take time. Check immediately before moving or removing a bundle.
+function checkDesktopHelpers(deps: ResolvedInstallDependencies): void {
+  if (deps.app.name === "desktop") inspectInstallProcessIds(deps);
+}
+
 function recoverIncompleteInstall(deps: ResolvedInstallDependencies): void {
   const backupPath = backupPathFor(deps.appPath);
   const destExists = deps.existsSync(deps.appPath);
   const backupExists = deps.existsSync(backupPath);
-  // Verification can take time. Check immediately before moving or removing a bundle.
-  const checkHelpers = () => {
-    if (deps.app.name === "desktop") inspectInstallProcessIds(deps);
-  };
   if (!destExists && backupExists) {
     verifyStagedOpenScoutApp(backupPath, deps);
-    checkHelpers();
+    checkDesktopHelpers(deps);
     deps.renameSync(backupPath, deps.appPath);
     return;
   }
@@ -942,7 +943,7 @@ function recoverIncompleteInstall(deps: ResolvedInstallDependencies): void {
       // The replacement committed before the previous process exited. Keep the
       // verified destination and finish the post-commit cleanup. This cleanup
       // is not a rollback boundary.
-      checkHelpers();
+      checkDesktopHelpers(deps);
       deps.rmSync(backupPath, { recursive: true, force: true });
       return;
     }
@@ -955,7 +956,7 @@ function recoverIncompleteInstall(deps: ResolvedInstallDependencies): void {
         + `${backupError instanceof Error ? backupError.message : String(backupError)}`,
       );
     }
-    checkHelpers();
+    checkDesktopHelpers(deps);
     deps.rmSync(deps.appPath, { recursive: true, force: true });
     deps.renameSync(backupPath, deps.appPath);
   }
@@ -989,6 +990,16 @@ function replaceAppTransactionally(
     moveReplacing(stagedPath, deps.appPath, deps);
     installedVersion = verifyStagedOpenScoutApp(deps.appPath, deps, expectedVersion);
   } catch (error) {
+    if (backedUp || (!hadPriorApp && deps.existsSync(deps.appPath))) {
+      try {
+        checkDesktopHelpers(deps);
+      } catch (busy) {
+        const detail = busy instanceof Error ? busy.message : String(busy);
+        throw new ScoutCliError(
+          `Install failed and rollback was deferred. Do not launch the unverified app. ${detail}`,
+        );
+      }
+    }
     if (backedUp) {
       if (deps.existsSync(deps.appPath)) {
         deps.rmSync(deps.appPath, { recursive: true, force: true });
@@ -1014,6 +1025,7 @@ function replaceAppTransactionally(
   // outside the rollback region: a cleanup error must never delete a verified
   // new app or try to restore a partially removed backup.
   if (backedUp && deps.existsSync(backupPath)) {
+    checkDesktopHelpers(deps);
     deps.rmSync(backupPath, { recursive: true, force: true });
   }
   if (!installedVersion) {
@@ -1355,7 +1367,7 @@ async function installAppFromRelease(
 
     // Avoid downloading a disk image when a helper is already using the app.
     // stopRunningApp checks again after staging and before sending any signal.
-    if (app.name === "desktop") inspectInstallProcessIds(deps);
+    checkDesktopHelpers(deps);
     const asset = findAppDmgAsset(release, app, deps.arch);
     const workDir = deps.mkdtempSync(join(deps.tmpdir(), "scout-install-"));
     const dmgPath = join(workDir, asset.name);

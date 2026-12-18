@@ -1563,6 +1563,39 @@ describe("Desktop helper handoff during CLI installation", () => {
     expect(world.calls.some(call => call.command === "kill")).toBe(false);
   });
 
+  for (const [phase, failVerification, inspectFails] of [
+    ["rollback", true, false],
+    ["backup cleanup", false, false],
+    ["rollback with unavailable process list", true, true],
+    ["backup cleanup with unavailable process list", false, true],
+  ] as const) {
+    test(`preserves both bundles during ${phase} when final verification races a helper`, async () => {
+      const world = desktopWorld();
+      const backup = world.desktopPath + ".openscout-previous";
+      installDesktop(world);
+      const deps = desktopHarness(world);
+      const run = deps.run!;
+      let verifying = false;
+      deps.run = (command, args) => {
+        if (command === "codesign" && args.includes("--deep") && args.at(-1) === world.desktopPath) {
+          verifying = true;
+          if (failVerification) return failed("signature invalid");
+        }
+        if (command === "ps" && verifying) {
+          const bundle = failVerification ? world.desktopPath : backup;
+          return inspectFails ? failed("ps unavailable")
+            : ok(`  703 ${bundle}/Contents/Library/LoginItems/${desk}\n`);
+        }
+        return run(command, args);
+      };
+      await expect(runAppInstallCommand(captureContext().context, ["--force"], deps))
+        .rejects.toThrow(inspectFails ? "could not inspect" : "Scout helper");
+      expect(readFileSync(join(world.desktopPath, "Contents", "Info.plist"), "utf8")).toBe("new");
+      expect(readFileSync(join(backup, "Contents", "Info.plist"), "utf8")).toBe("old");
+      expect(world.calls.some(call => call.command === "kill" || call.command === "open")).toBe(false);
+    });
+  }
+
   test("an unknown process list after staging leaves the installed app in place", async () => {
     const world = desktopWorld();
     installDesktop(world);
