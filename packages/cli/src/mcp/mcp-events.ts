@@ -73,11 +73,12 @@ function protocolServer(principal: Reader, client: Client, broker: EventBrokerCa
   return server;
 }
 
-export async function serveEventStdio(principal: LocalEventPrincipal, legacy: McpServer, broker: EventBrokerCall) {
+export async function serveEventStdio(principal: LocalEventPrincipal, createLegacy: () => McpServer, broker: EventBrokerCall) {
   // No key, disabled/older broker, or denied discovery: keep the original
   // stdio server, including its legacy notifications, fully intact.
   try { await eventCall(principal, broker, "events/list"); }
   catch { return false; }
+  const legacy = createLegacy();
   const client = await connectTools(legacy);
   const transport = new StdioServerTransport();
   const server = serveStdio(({ era }) => protocolServer(principal, client, broker, era === "modern"), { transport, maxSubscriptions: 0 });

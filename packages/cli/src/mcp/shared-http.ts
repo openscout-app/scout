@@ -377,7 +377,8 @@ export function startSharedScoutMcpServer(options: SharedMcpServerOptions = {}):
       return new Response(`Scout MCP: ${mismatch}. Use that runtime's own MCP server.`, { status: 409 });
     }
     const env = sessionEnvironment(baseEnv, identity.env);
-    if (options.notifications) env.OPENSCOUT_MCP_ENABLE_NOTIFICATIONS = "1";
+    if (modern) env.OPENSCOUT_MCP_ENABLE_NOTIFICATIONS = "0";
+    else if (options.notifications) env.OPENSCOUT_MCP_ENABLE_NOTIFICATIONS = "1";
     const lifetime = new AbortController();
     let server: Server | undefined;
     let connection: Connection | undefined;

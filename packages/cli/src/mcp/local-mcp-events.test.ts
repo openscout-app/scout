@@ -29,6 +29,9 @@ function eventBroker(directory: string) {
     hostname: "127.0.0.1", port: 0,
     async fetch(req) {
       const body = await req.text();
+      if (new URL(req.url).pathname === "/v1/skills/run") {
+        return Response.json({ receipt: { invocationId: "i", flightId: "f", workId: "w" }, followUrl: "http://runtime.test/work/w" });
+      }
       const path = "/v1/mcp-events";
       if (new URL(req.url).pathname !== path || !authority.verify(req.headers.get(LOOPBACK_PROOF_HEADER), { method: req.method, path, body })) {
         return new Response(null, { status: 403 });
@@ -114,10 +117,15 @@ test("an opted-in stdio launch still serves initialize-only clients without adve
     await client.connect(new StdioClientTransport({
       command: process.execPath, args: [join(import.meta.dir, "../main.ts"), "mcp"],
       env: { HOME: directory, OPENSCOUT_STATE_DIR: directory, OPENSCOUT_BROKER_URL: broker.url,
-        OPENSCOUT_AGENT: agentId, CLAUDE_CODE_EXPERIMENTAL_MCP_EVENTS: "1" },
+        OPENSCOUT_AGENT: agentId, CLAUDE_CODE_EXPERIMENTAL_MCP_EVENTS: "1",
+        OPENSCOUT_MCP_PROFILE: "work", OPENSCOUT_MCP_ENABLE_NOTIFICATIONS: "1" },
     }));
     expect(client.getServerCapabilities()).not.toHaveProperty("extensions");
-    expect((await client.listTools()).tools.length).toBeGreaterThan(0);
+    await client.listTools();
+    const receipt = await client.callTool({ name: "skill_run", arguments: { name: "review", brief: "Review" } });
+    expect(receipt.structuredContent).toMatchObject({
+      ok: true, ids: { flightId: "f" }, delivery: "none", notification: { status: "not_scheduled" },
+    });
   } finally {
     await client.close();
     broker.close();

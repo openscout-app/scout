@@ -164,12 +164,21 @@ On revision `2026-07-28`, `server/discover` advertises
 `io.modelcontextprotocol/events`. Local `events/list` offers poll delivery
 for `flight.completed`, `work.waiting` and `message.created`. Claude starts
 with `events/poll` and a null cursor, then sends the returned cursor with
-the same name and arguments. Scout also accepts an explicit local
+the same name and arguments. A null cursor resumes the active reader for that
+session, agent and filter at its last acknowledged position. For independent
+readers with the same filter, use explicit subscriptions. Scout accepts
 `events/subscribe` with `delivery: { mode: "poll" }`; use its cursor for
 polling or its ID as `subscriptionId` for `events/unsubscribe`. Readers
 expire after five minutes without a poll. The broker checks the session,
 agent and resource access. Polling does not require a public webhook or a
 mesh bridge and does not replay records from before the subscription.
+A full reader queue (1,000 events) drops new arrivals. Polls report
+`truncated: true` until the client echoes a cursor reporting that loss.
+
+The local events adapter does not forward asynchronous Scout reply
+notifications, including for initialize-only clients on adapted stdio.
+A notify-mode receipt reports `not_scheduled`; use `wait` with the returned
+flight ID. Direct stdio fallback and session-based HTTP are unchanged.
 
 ## Tool names
 

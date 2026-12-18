@@ -101,6 +101,7 @@ export class BrokerMcpEvents {
       CREATE INDEX IF NOT EXISTS mcp_event_outbox_due ON mcp_event_outbox(next_at, lease_until);
       CREATE TABLE IF NOT EXISTS mcp_event_source_states (id TEXT PRIMARY KEY, state TEXT NOT NULL);
       CREATE INDEX IF NOT EXISTS mcp_event_jobs ON mcp_event_outbox(subscription_id);
+      CREATE TABLE IF NOT EXISTS mcp_local_overflow (id TEXT PRIMARY KEY, token TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS mcp_subject_cursors (id TEXT PRIMARY KEY, last_seq INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS mcp_subject_clock (id INTEGER PRIMARY KEY, seq INTEGER NOT NULL);
       INSERT OR IGNORE INTO mcp_subject_clock VALUES (1, 0);
@@ -231,9 +232,25 @@ export class BrokerMcpEvents {
       Boolean(record.conversationId && this.resources.channel(record.conversationId)?.participantIds.includes(p.agentId));
   }
   async subscribe(principal: Reader, input: unknown) {
-    const { p, params, url, id } = this.identity(principal, input, true);
-    const task = (this.pending.get(id) ?? Promise.resolve()).catch(() => {}).then(async () => {
-      if (!this.permits(p, "write", url, params.arguments) || !this.permits(p, "read", url, params.arguments) || !this.authorized(p, params.name, params.arguments)) throw new McpEventError(-32024, "Event resource is not accessible");
+    return this.openSubscription(principal, input, false);
+  }
+  private async openSubscription(principal: Reader, input: unknown, implicit: boolean) {
+    const { p, params, url, id: freshId } = this.identity(principal, input, true);
+    // Serialize concurrent first polls by identity and filter, but never reuse
+    // an expired reader's cursor or coalesce explicit subscriptions.
+    const key = implicit ? "poll_" + hash([p, params.name, params.arguments]) : freshId;
+    const id = implicit ? key + "_" + freshId : freshId;
+    const task = (this.pending.get(key) ?? Promise.resolve()).catch(() => {}).then(async () => {
+      const active = implicit ? this.db.query<{ id: string; last_seq: number; expires_at: number }>(
+        `SELECT s.id, c.last_seq, s.expires_at FROM mcp_event_subscriptions s
+         JOIN mcp_subject_cursors c ON c.id = s.id WHERE s.id GLOB ? AND s.expires_at > ?`
+      ).get(key + "_*", this.now()) : null;
+      if (!this.permits(p, "write", url, params.arguments) || !this.permits(p, "read", url, params.arguments) || !this.authorized(p, params.name, params.arguments)) {
+        if (active) this.remove(active.id);
+        throw new McpEventError(-32024, "Event resource is not accessible");
+      }
+      if (active) return { id: active.id, refreshBefore: new Date(active.expires_at).toISOString(),
+        cursor: active.id + ":" + active.last_seq, truncated: false };
       const secret = params.delivery.secret!;
       const old = this.db.query<Sub>("SELECT * FROM mcp_event_subscriptions WHERE id = ?").get(id);
       const now = this.now();
@@ -264,8 +281,8 @@ export class BrokerMcpEvents {
       })();
       return { id, refreshBefore: new Date(expires).toISOString(), cursor: p.kind === "local_process" ? id + ":0" : null, truncated: false };
     });
-    this.pending.set(id, task);
-    try { return await task; } finally { if (this.pending.get(id) === task) this.pending.delete(id); }
+    this.pending.set(key, task);
+    try { return await task; } finally { if (this.pending.get(key) === task) this.pending.delete(key); }
   }
   async unsubscribe(principal: Reader, input: unknown) {
     if (input && typeof input === "object" && "subscriptionId" in input) {
@@ -287,6 +304,7 @@ export class BrokerMcpEvents {
     try { return await task; } finally { if (this.pending.get(id) === task) this.pending.delete(id); }
   }
   private remove(id: string) {
+    this.db.query("DELETE FROM mcp_local_overflow WHERE id = ?").run(id);
     this.db.query("DELETE FROM mcp_subject_cursors WHERE id = ?").run(id);
     this.signal(id);
     this.db.query("DELETE FROM mcp_event_subscriptions WHERE id = ?").run(id);
@@ -385,13 +403,11 @@ export class BrokerMcpEvents {
     }).strict().parse(input);
     const { name, arguments: args } = params;
     const page = { nextPollMs: 3000, hasMore: false, truncated: false };
-    if (params.cursor == null) {
-      const { cursor } = await this.subscribe(p, { name, arguments: args, delivery: { mode: "poll" } });
-      return { ...page, events: [], cursor };
-    }
-    const [id, position] = params.cursor.split(":");
+    const start = params.cursor ?? (await this.openSubscription(p, { name, arguments: args, delivery: { mode: "poll" } }, true)).cursor!;
+    const [id, position, ack, extra] = start.split(":");
     const after = Number(position);
-    if (!id || !Number.isSafeInteger(after) || after < 0 || params.cursor !== id + ":" + after)
+    if (!id || !Number.isSafeInteger(after) || after < 0 || position !== String(after) ||
+        extra !== undefined || (ack !== undefined && !z.string().uuid().safeParse(ack).success))
       throw new McpEventError(-32602, "Invalid poll cursor");
     const sub = this.owned(p, id);
     if (sub.name !== name || sub.args !== canonical(args)) throw new McpEventError(-32602, "Poll cursor does not match event filter");
@@ -400,13 +416,18 @@ export class BrokerMcpEvents {
       throw new McpEventError(-32024, "Event access revoked");
     }
     const last = this.db.query<{ last_seq: number }>("SELECT last_seq FROM mcp_subject_cursors WHERE id = ?").get(id)!.last_seq;
-    if (after < last || (after > last && !this.db.query("SELECT id FROM mcp_event_outbox WHERE id = ?").get(params.cursor)))
+    if (after < last || (after > last && !this.db.query("SELECT id FROM mcp_event_outbox WHERE id = ?").get(id + ":" + after)))
       throw new McpEventError(-32602, "Unknown poll position");
     const limit = Math.min(params.maxEvents, 100);
     const now = this.now();
     const rows = this.db.query<{ body: string }>(`SELECT body FROM mcp_event_outbox WHERE subscription_id = ?
       AND json_extract(body, '$.seq') > ? ORDER BY rowid LIMIT ?`).all(id, after, limit + 1);
-    let cursor = params.cursor;
+    // An in-flight page may predate the loss. Only an echoed token from a
+    // page that actually reported this overflow acknowledges it.
+    const loss = this.db.query<{ token: string }>("SELECT token FROM mcp_local_overflow WHERE id = ?").get(id)?.token;
+    const report = loss !== undefined && loss !== ack;
+    if (report) page.truncated = true;
+    let cursor = id + ":" + after;
     const events = [];
     for (const row of rows.slice(0, limit)) {
       const { seq, ...event } = JSON.parse(row.body);
@@ -423,12 +444,13 @@ export class BrokerMcpEvents {
     }
     this.db.transaction(() => {
       this.db.query("UPDATE mcp_event_subscriptions SET expires_at = ? WHERE id = ?").run(now + pollLeaseMs, id);
+      if (ack) this.db.query("DELETE FROM mcp_local_overflow WHERE id = ? AND token = ?").run(id, ack);
       if (after > last) {
         this.db.query("UPDATE mcp_subject_cursors SET last_seq = ? WHERE id = ?").run(after, id);
         this.db.query("DELETE FROM mcp_event_outbox WHERE subscription_id = ? AND json_extract(body, '$.seq') <= ?").run(id, after);
       }
     })();
-    return { ...page, events, cursor, hasMore: rows.length > limit };
+    return { ...page, events, cursor: report ? cursor + ":" + loss : cursor, hasMore: rows.length > limit };
   }
   poll(p: McpEventPrincipal, id: string) {
     const sub = this.owned(p, id);
@@ -546,7 +568,11 @@ export class BrokerMcpEvents {
         // Overflow drops only this subscription's delivery. Mark the source seen
         // even if every matching queue is full so a later capture cannot replay it.
         consumed = true;
-        if (count >= 1000) continue;
+        if (count >= 1000) {
+          if (p.kind === "local_process")
+            this.db.query("INSERT OR REPLACE INTO mcp_local_overflow VALUES (?, ?)").run(sub.id, randomUUID());
+          continue;
+        }
         const insert = this.db.query("INSERT OR IGNORE INTO mcp_event_outbox (id, subscription_id, body, next_at) VALUES (?, ?, ?, ?)");
         if (p.kind === "local_process") {
           const { seq } = this.db.query<{ seq: number }>("UPDATE mcp_subject_clock SET seq = seq + 1 RETURNING seq").get()!;
