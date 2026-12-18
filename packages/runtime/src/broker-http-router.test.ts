@@ -2414,6 +2414,29 @@ describe("invocation working and historical reads", () => {
   });
 });
 
+test("permission desktop reports require a local operator and cannot carry a decision", async () => {
+  const received: unknown[] = [];
+  const harness = createHarness({ reportPermissionDesktop: report => { received.push(report); } });
+  const path = "/v1/permissions/desktop";
+  const body = { active: true, seen: { requestId: "one", version: "v1" } };
+  for (const transportContext of [
+    { transport: "remote" }, { transport: "loopback" },
+    { ...verifiedOperator, guest: true }, { ...verifiedOperator, peer: true }, { ...verifiedOperator, scoped: true },
+  ] as const) {
+    const rejected = await requestRouter(harness, "POST", path, { body, transportContext });
+    expect(rejected.response.status).toBe(403);
+  }
+  for (const headers of [{ origin: "null" }, { "x-openscout-forwarded-node-id": "other" }] as const) {
+    const rejected = await requestRouter(harness, "POST", path, { body, transportContext: verifiedOperator, headers });
+    expect(rejected.response.status).toBe(403);
+  }
+  const invalid = await requestRouter(harness, "POST", path, { body: { ...body, decision: "once" }, transportContext: verifiedOperator });
+  expect(invalid.response.status).toBe(400);
+  const result = await requestRouter(harness, "POST", path, { body, transportContext: verifiedOperator });
+  expect(result.response.status).toBe(200);
+  expect(received).toEqual([body]);
+});
+
 test("permission decision route is machine-local and forwards the exact decision", async () => {
   const decisions: unknown[][] = [];
   const harness = createHarness({ permissionService: { decide: async (...args: unknown[]) => { decisions.push(args); } } as unknown as NonNullable<BrokerHttpRouterDeps["permissionService"]> });

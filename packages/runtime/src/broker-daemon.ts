@@ -4044,6 +4044,7 @@ function agentDisplayNameFor(actorId: string): string | undefined {
 }
 
 const operatorAttentionService = new BrokerOperatorAttentionService({
+  permissionAlertState: (id) => permissionService.alertState(id),
   nodeId,
   systemActorId: systemActor.id,
   operatorActorId,
@@ -6671,6 +6672,7 @@ const routeRequest = createBrokerHttpRouter({
     },
   }),
   permissionService,
+  reportPermissionDesktop: (report) => operatorAttentionService.reportPermissionDesktop(report),
   permissionClassifier,
   permissionChains: { view: chainView, resolveAgent: resolveChainAgent, stop: stopPermissionChain },
   decisionCards: decisionCardService,

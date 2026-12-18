@@ -420,6 +420,7 @@ const expectedRouteInventory = [
   "POST /v1/permissions/classifier",
   "POST /v1/permissions/classifier/test",
   "POST /v1/permissions/decide",
+  "POST /v1/permissions/desktop",
   "POST /v1/permissions/history/rule",
   "POST /v1/permissions/hold",
   "POST /v1/permissions/mode",

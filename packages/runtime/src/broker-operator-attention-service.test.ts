@@ -55,6 +55,7 @@ function issue(input: Partial<OperatorDeliveryIssueInput> = {}): OperatorDeliver
 }
 
 function createHarness(input: {
+  permissionAlertState?: (id: string) => import("./permission-alerts.js").PermissionAlertState;
   broadcastResult?: MobilePushBroadcastResult;
   conversation?: ConversationDefinition;
   originConversation?: ConversationDefinition;
@@ -68,6 +69,7 @@ function createHarness(input: {
   const alerts: MobilePushAlert[] = [];
   const warnings: string[] = [];
   const service = new BrokerOperatorAttentionService({
+    ...(input.permissionAlertState ? { permissionAlertState: input.permissionAlertState } : {}),
     nodeId: "node-1",
     systemActorId: "scout.system",
     operatorActorId: "operator",
@@ -110,6 +112,41 @@ function createHarness(input: {
 }
 
 describe("BrokerOperatorAttentionService", () => {
+  test("desktop review only defers its permission alert and leaves resolution sync intact", () => {
+    const { service, alerts, warnings } = createHarness({ permissionAlertState: () => ({ version: "v" }) });
+    const request = { requestId: "q1", agentId: "a", requesterNodeId: "n", text: "Open test fixture" };
+    service.reportPermissionDesktop({ active: true });
+    service.queuePermissionRequest(request);
+    service.queuePermissionRequest(request);
+    service.queuePermissionRequest({ ...request, requestId: "q2" });
+    service.queuePermissionRequest({ ...request, requestId: "q3" });
+    expect(alerts).toHaveLength(0);
+    service.reportPermissionDesktop({ active: true, seen: { requestId: "q1", version: "v" } });
+    service.queuePermissionResolvedNotice({ requestId: "q2" });
+    service.reportPermissionDesktop({ active: false });
+    expect(warnings.some(line => line.includes("q1: skipped: reviewed on desktop"))).toBe(true);
+    expect(warnings.some(line => line.includes("q2: skipped: resolved"))).toBe(true);
+    expect(warnings.join(" ")).not.toContain(request.text);
+    expect(alerts.map(alert => [alert.payload?.kind, alert.payload?.requestId])).toEqual([
+      ["permission_resolved", "q2"], ["permission_request", "q3"],
+    ]);
+  });
+
+  test("failure reported as a result permits explicit requeue but a partial delivery never doubles up", async () => {
+    const request = { requestId: "q1", agentId: "a", requesterNodeId: "n", text: "Open test fixture" };
+    for (const deliveredCount of [0, 1]) {
+      const { service, alerts } = createHarness({ broadcastResult: broadcastResult({
+        attemptedCount: 2, deliveredCount,
+        failures: [{ deviceId: "b", tokenSuffix: "x", status: 503, reason: "ServiceUnavailable" }],
+      }) });
+      service.queuePermissionRequest(request);
+      await new Promise(resolve => setTimeout(resolve, 0));
+      expect(alerts).toHaveLength(1);
+      service.queuePermissionRequest(request);
+      expect(alerts).toHaveLength(deliveredCount ? 1 : 2);
+    }
+  });
+
   test("records delivery diagnostics without an operator mention or push", async () => {
     const harness = createHarness();
 
