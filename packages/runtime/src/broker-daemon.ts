@@ -25,6 +25,7 @@ import { vercelBoardAgentRoute } from "./vercel-board/agent-route.js";
 import { createVercelBoardRoomBridge, selectActiveVercelBoardLocalAgents } from "./vercel-board/room-bridge.js";
 import { createBoardObserverAdapter, createObserverConfigReader, ObserverSupervisor } from "./observers/index.js";
 import { RoomConveneService } from "./room-convene-service.js";
+import { BrokerFallbackRunService } from "./broker-fallback-run-service.js";
 import { HubCollectorService } from "./hub/collector.js";
 import { ManagedAgentsPuller } from "./hub/managed-agents.js";
 import { BrokerShowStore } from "./broker-show-store.js";
@@ -190,6 +191,7 @@ import {
   type QuestionRecord,
   type ScoutDispatchEnvelope,
   type ScoutDispatchRecord,
+  type ScoutDispatchRequest,
   type ScoutOperatorSignal,
   AGENT_HARNESSES,
   scoutSessionHostForNode,
@@ -2001,6 +2003,8 @@ async function recordScoutDispatchDurably(
     invocationId?: string;
     conversationId?: string;
     requesterId?: string;
+    id?: string;
+    request?: ScoutDispatchRequest;
   } = {},
 ): Promise<{
   record: ScoutDispatchRecord;
@@ -2008,7 +2012,7 @@ async function recordScoutDispatchDurably(
   entries: BrokerJournalEntry[];
 }> {
   const record: ScoutDispatchRecord = {
-    id: createRuntimeId("scout-dispatch"),
+    id: options.id ?? createRuntimeId("scout-dispatch"),
     invocationId: options.invocationId,
     conversationId: options.conversationId,
     requesterId: options.requesterId,
@@ -2016,7 +2020,8 @@ async function recordScoutDispatchDurably(
   };
 
   const dispatchEntries: BrokerJournalEntry[] = [
-    { kind: "scout.dispatch.record", dispatch: record },
+    // Only the stored copy repeats the request: the caller already has it.
+    { kind: "scout.dispatch.record", dispatch: options.request ? { ...record, request: options.request } : record },
   ];
 
   let syntheticMessage: MessageRecord | null = null;
@@ -5368,6 +5373,23 @@ const worktreeRetirement = new WorktreeRetirementService({
   log: (line) => console.log(line),
 });
 
+const fallbackRunService = new BrokerFallbackRunService({
+  nodeId,
+  systemActorId: systemActor.id,
+  receiptDirectories: [
+    join(controlHome, "state", "fallback-receipts"),
+    // Callers without OPENSCOUT_CONTROL_HOME write here.
+    join(supportDirectory, "fallback-receipts"),
+  ],
+  personActorIds: () => brokerPersonActorIds(runtime.peek()),
+  invocation: (id) => knownInvocations.get(id) ?? journal.getInvocation(id),
+  flightForInvocation: (id) => journal.getCurrentFlightForInvocation(id),
+  upsertActor: upsertActorDurably,
+  ensureActor: ensureBrokerActorForDelivery,
+  ensureConversation: ensureBrokerDeliveryConversation,
+  recordInvocation: recordInvocationDurably,
+  log: (message) => console.warn(`[openscout-runtime] ${message}`),
+});
 const roomConveneService = new RoomConveneService({
   nodeId,
   operatorId: operatorActorId,
@@ -6848,6 +6870,7 @@ const routeRequest = createBrokerHttpRouter({
   readFleetProviderQuotas,
   observerSupervisor,
   roomConveneService,
+  fallbackRunService,
   routeAliasService,
   agentRosterService,
   sessionNameService,
@@ -7588,6 +7611,7 @@ function startBrokerCoordination(): void {
   void vercelBoardService?.start().catch(error => console.error("[openscout-runtime] Vercel Board adapter did not start:", error));
   void observerSupervisor.start().catch(error => console.error("[openscout-runtime] Declarative observer supervisor did not start:", error));
   roomConveneService.start();
+  fallbackRunService.start();
   hubCollector?.start();
   managedAgentsPuller?.start();
   if (routeAliasService) {
@@ -7631,6 +7655,7 @@ async function shutdownBroker(exitCode = 0, detail = "broker shutdown"): Promise
   await observerSupervisor.stop();
   await vercelBoardService?.stop();
   roomConveneService.stop();
+  fallbackRunService.stop();
   await hubCollector?.stop();
   await managedAgentsPuller?.stop();
   await otlpReceiver?.close().catch(() => {

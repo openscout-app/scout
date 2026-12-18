@@ -7,6 +7,7 @@ import {
   type NodeDefinition,
   type ScoutDispatchEnvelope,
   type ScoutDispatchRecord,
+  type ScoutDispatchRequest,
   type ScoutDispatchUnavailableTarget,
 } from "@openscout/protocol";
 
@@ -17,7 +18,7 @@ import {
   isTerminalInvocationDispatchJobState,
   type BrokerInvocationDispatchJob,
 } from "./broker-dispatch-job.js";
-import type { InvocationResolution } from "./broker-delivery-routing.js";
+import { dispatchRequest, type InvocationResolution } from "./broker-delivery-routing.js";
 import {
   askedLabelForRouteTarget,
   buildDispatchEnvelope,
@@ -58,6 +59,7 @@ export type BrokerInvocationDispatchServiceDeps = {
       invocationId?: string;
       conversationId?: string;
       requesterId?: string;
+      request?: ScoutDispatchRequest;
     },
   ) => Promise<{ record: ScoutDispatchRecord }>;
   recordInvocation: (
@@ -218,6 +220,7 @@ export class BrokerInvocationDispatchService {
         invocationId: payload.id,
         conversationId: payload.conversationId,
         requesterId: payload.requesterId,
+        request: dispatchRequest({ ...payload, body: payload.task, intent: "consult" }),
       });
       return {
         accepted: true,
@@ -262,6 +265,7 @@ export class BrokerInvocationDispatchService {
         invocationId: payload.id,
         conversationId: payload.conversationId,
         requesterId: payload.requesterId,
+        request: dispatchRequest({ ...payload, body: payload.task, intent: "consult" }),
       });
       return {
         accepted: true,

@@ -1147,7 +1147,7 @@ export class SpineBrokerStore {
     };
   }
 
-  listScoutDispatches(options?: { limit?: number; askedLabel?: string; invocationId?: string }): ScoutDispatchRecord[] {
+  listScoutDispatches(options?: { limit?: number; askedLabel?: string; invocationId?: string; before?: number; beforeId?: string }): ScoutDispatchRecord[] {
     return this.options.aux?.listScoutDispatches(options) ?? [];
   }
 

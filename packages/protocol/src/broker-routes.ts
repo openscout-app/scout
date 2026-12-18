@@ -40,6 +40,8 @@ export const scoutBrokerPaths = {
     invocations: "/v1/invocations",
     flights: "/v1/flights",
     deliver: "/v1/deliver",
+    // Records a run the caller made itself while the runtime did not answer.
+    fallbackRuns: "/v1/asks/fallback-runs",
     skills: "/v1/skills",
     skillsRun: "/v1/skills/run",
     rendezvousMatch: "/v1/rendezvous/match",
@@ -58,6 +60,8 @@ export const scoutBrokerPaths = {
     activity: "/v1/activity",
     collaborationRecords: "/v1/collaboration/records",
     collaborationEvents: "/v1/collaboration/events",
+    // Asks the runtime could not route or accept; newest first.
+    dispatches: "/v1/dispatches",
     boards: "/v1/boards",
     boardProvider: "/v1/board/provider",
     boardPresence: "/v1/board/presence",

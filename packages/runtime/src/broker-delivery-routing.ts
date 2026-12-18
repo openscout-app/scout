@@ -9,6 +9,7 @@ import {
   type ScoutDeliverRequest,
   type ScoutDeliverRouteKind,
   type ScoutDispatchRecord,
+  type ScoutDispatchRequest,
   type RouteAliasResolutionProof,
   type ScoutCallerContext,
   type ScoutRouteTarget,
@@ -113,6 +114,25 @@ export function callerContextForDelivery(
   return {
     requesterId: payload.caller?.actorId?.trim() || payload.requesterId?.trim() || defaults.operatorActorId,
     requesterNodeId: payload.caller?.nodeId?.trim() || payload.requesterNodeId?.trim() || defaults.nodeId,
+  };
+}
+
+const DISPATCH_REQUEST_BODY_MAX_CHARS = 8_000;
+
+/** What an ask with no invocation asked for, kept on its dispatch record. */
+export function dispatchRequest(
+  input: Pick<ScoutDeliverRequest, "requestId" | "execution" | "body" | "intent"> & { target?: ScoutRouteTarget | null },
+): ScoutDispatchRequest {
+  const { target, execution } = input;
+  const projectPath = target?.kind === "project_path" || target?.kind === "runtime_profile" ? target.projectPath?.trim() : undefined;
+  const requestId = input.requestId?.trim();
+  return {
+    ...(requestId ? { requestId } : {}),
+    intent: input.intent,
+    body: input.body.length > DISPATCH_REQUEST_BODY_MAX_CHARS ? `${input.body.slice(0, DISPATCH_REQUEST_BODY_MAX_CHARS)}…` : input.body,
+    ...(projectPath ? { projectPath } : {}),
+    ...(execution?.harness ? { harness: execution.harness } : {}),
+    ...(execution?.model ? { model: execution.model } : {}),
   };
 }
 

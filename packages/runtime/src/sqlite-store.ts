@@ -4342,11 +4342,13 @@ export class SQLiteControlPlaneStore {
   }
 
   recordScoutDispatch(dispatch: ScoutDispatchRecord): void {
+    // The first reason stands: a retry of a failed request only says its outcome is unknown.
     this.db.query(
-      `INSERT OR REPLACE INTO scout_dispatches (
+      `INSERT INTO scout_dispatches (
         id, kind, asked_label, detail, invocation_id, conversation_id, requester_id,
         dispatcher_node_id, dispatched_at, payload_json
-      ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)`,
+      ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+      ON CONFLICT(id) DO NOTHING`,
     ).run(
       dispatch.id,
       dispatch.kind,
@@ -4361,7 +4363,7 @@ export class SQLiteControlPlaneStore {
     );
   }
 
-  listScoutDispatches(options: { limit?: number; askedLabel?: string; invocationId?: string } = {}): ScoutDispatchRecord[] {
+  listScoutDispatches(options: { limit?: number; askedLabel?: string; invocationId?: string; before?: number; beforeId?: string } = {}): ScoutDispatchRecord[] {
     const limit = Math.max(1, Math.min(500, Math.floor(options.limit ?? 100)));
     const askedLabel = options.askedLabel?.trim();
     const invocationId = options.invocationId?.trim();
@@ -4374,6 +4376,16 @@ export class SQLiteControlPlaneStore {
     if (invocationId) {
       clauses.push(`invocation_id = ?${params.length + 1}`);
       params.push(invocationId);
+    }
+    if (options.before !== undefined) {
+      const before = `?${params.length + 1}`;
+      params.push(options.before);
+      if (options.beforeId !== undefined) {
+        clauses.push(`(dispatched_at < ${before} OR (dispatched_at = ${before} AND id < ?${params.length + 1}))`);
+        params.push(options.beforeId);
+      } else {
+        clauses.push(`dispatched_at < ${before}`);
+      }
     }
     params.push(limit);
     const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";

@@ -15,6 +15,7 @@ import {
   type DecisionCardSubmission,
   type InvocationRequest,
   type ScoutDeliverRequest,
+  type ScoutFallbackRunReport,
   type ScoutOperatorSignal,
   type ScoutOwnedRuntimeCatalog,
   type ScoutRouteTarget,
@@ -49,6 +50,26 @@ const optionalNonEmptyString = nonEmptyString.optional();
 const trimmedNonEmptyString = nonEmptyString.transform((value) => value.trim());
 
 const metadataMapSchema = z.record(z.string(), z.unknown());
+
+const epochMs = z.number().int().nonnegative().max(8_640_000_000_000_000);
+
+export const scoutFallbackRunReportSchema: z.ZodType<ScoutFallbackRunReport> = z.object({
+  requestId: trimmedNonEmptyString,
+  requesterId: trimmedNonEmptyString.optional(),
+  body: z.string().optional(),
+  projectPath: trimmedNonEmptyString,
+  harness: trimmedNonEmptyString,
+  requestedModel: trimmedNonEmptyString.optional(),
+  model: trimmedNonEmptyString.optional(),
+  nativeSessionId: trimmedNonEmptyString.optional(),
+  startedAt: epochMs,
+  completedAt: epochMs,
+  ok: z.boolean(),
+  exitCode: z.number().int().optional(),
+  output: z.string().optional(),
+  error: z.string().optional(),
+  fallbackReason: trimmedNonEmptyString,
+}).strict();
 
 const scoutRoutePolicySchema = z.object({
   preferLocalNodeId: optionalNonEmptyString,

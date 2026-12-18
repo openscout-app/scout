@@ -253,6 +253,7 @@ const MESH_ROUTE_MATRIX: Record<string, MeshRouteTier> = {
   "GET /v1/decisions/:id": "local",
   "GET /v1/deliveries": "local",
   "GET /v1/delivery-attempts": "local",
+  "GET /v1/dispatches": "local",
   "GET /v1/endpoints": "local",
   "GET /v1/events": "local",
   "GET /v1/events/stream": "local",
@@ -521,6 +522,7 @@ const MESH_ROUTE_MATRIX: Record<string, MeshRouteTier> = {
   "POST /v1/trust/revoke": "local",
   "POST /v1/web/restart": "local",
   "POST /v1/announce": "local",
+  "POST /v1/asks/fallback-runs": "local",
   "POST /v1/web/start": "local",
 
   // Delegated handlers were already default-local; make that policy explicit.

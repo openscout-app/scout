@@ -31,6 +31,8 @@ import {
 
 const DEFAULT_INVITE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const MAX_STORED_CONVENES = 200;
+/** How long the sweep still looks for late joins after the missing seats were reported. */
+const LATE_JOIN_SWEEP_MS = 60 * 60 * 1000;
 
 export interface RoomRouteResolution {
   readonly origin: string | null;
@@ -237,6 +239,12 @@ export class RoomConveneService {
       for (const record of raw.convenes) {
         if (record && typeof record.id === "string") {
           record.operatorUrl = roomOperatorUrl(record);
+          // Runtimes before missingReportedAt stored settled "error" rooms
+          // without saying that the report was already in the room.
+          if (record.onMissing === "error" && !record.missingReportedAt
+            && record.summary?.pending === 0 && record.summary.failed + record.summary.timedOut > 0) {
+            record.missingReportedAt = record.updatedAt;
+          }
           this.records.set(record.id, record);
         }
       }
@@ -521,7 +529,7 @@ export class RoomConveneService {
     }
 
     if (input.reconcile) {
-      await this.reconcileAll();
+      await this.reconcileAll({ includeReported: true });
     }
     const convenes = [...this.records.values()]
       .sort((a, b) => b.createdAt - a.createdAt)
@@ -679,11 +687,13 @@ export class RoomConveneService {
     };
   }
 
-  async reconcileAll(): Promise<void> {
+  async reconcileAll(options: { includeReported?: boolean } = {}): Promise<void> {
     let changed = false;
     for (const record of this.records.values()) {
       if (record.state === "ready") continue;
       if (record.escalatedAt && record.summary.pending === 0) continue;
+      if (!options.includeReported && record.missingReportedAt && record.summary.pending === 0
+        && this.now() - record.missingReportedAt >= LATE_JOIN_SWEEP_MS) continue;
       const before = JSON.stringify(record);
       await this.reconcileRecord(record, false);
       if (JSON.stringify(record) !== before) changed = true;
@@ -693,6 +703,7 @@ export class RoomConveneService {
 
   private async reconcileRecord(record: RoomConveneRecord, persistAfter = true): Promise<RoomConveneRecord> {
     const nowMs = this.now();
+    const before = JSON.stringify(record);
     const conversation = this.deps.getConversation(record.channelId);
     const roster = new Set(conversation?.participantIds ?? []);
     const redeemedActors = new Set<string>();
@@ -772,7 +783,6 @@ export class RoomConveneService {
     record.summary = summarizeParticipants(record.participants);
     record.state = deriveConveneState(record.summary);
     record.errors = errors;
-    record.updatedAt = nowMs;
     if (record.state === "ready" && !record.readyAt) {
       record.readyAt = nowMs;
       if (this.deps.postRoomMessage && record.venue === "local") {
@@ -786,12 +796,13 @@ export class RoomConveneService {
     }
 
     await this.maybeEscalate(record);
+    if (JSON.stringify(record) !== before) record.updatedAt = nowMs;
     if (persistAfter) this.persist();
     return record;
   }
 
   private async maybeEscalate(record: RoomConveneRecord): Promise<void> {
-    if (record.escalatedAt) return;
+    if (record.escalatedAt || record.missingReportedAt) return;
     if (record.summary.pending > 0) return;
     const missing = record.participants.filter(
       (seat) => seat.status === "failed" || seat.status === "timed_out",
@@ -799,6 +810,8 @@ export class RoomConveneService {
     if (missing.length === 0) return;
 
     const summaryText = buildMissingSummary(record, missing);
+    // Claimed before the post, so a concurrent status read cannot post it too.
+    if (record.onMissing === "error") record.missingReportedAt = this.now();
     if (this.deps.postRoomMessage && record.venue === "local") {
       await this.deps.postRoomMessage({
         conversationId: record.channelId,
