@@ -1,5 +1,6 @@
 // Must stay the first import: materializes OPENSCOUT_INSTANCE before any module reads paths/ports.
 import { openScoutCheckoutInstanceDefault, openScoutInstanceBootstrap } from "./instance-checkout-bootstrap.js";
+import { createSteerRecorder, forwardedSteerReceipt, type SteerOptions, type SteerReceipt, type SteerResult } from "./broker-steer.js";
 import { createHarnessLoginManager } from "./broker-harness-login.js";
 import { agentThreadForkEndpoints, agentThreadReceipt, createThreadLocks } from "./broker-agent-threads.js";
 import { brokerPrincipalAccess } from "./broker-principal-access.js";
@@ -4587,10 +4588,10 @@ const taskService = new BrokerTaskService({
   },
   accept: payload => deliveryAcceptanceService.accept(payload, { receiptReserved: true, admissionReserved: true }),
   interrupt: interruptFlightSession,
-  steer: async (invocation, flight, prompt) => {
+  steer: async (_invocation, flight, prompt) => {
     const result = await steerBrokerFlight(flight.id, {
       prompt,
-      requesterId: invocation.requesterId,
+      taskFollowup: true,
       allowRemoteForward: true,
     });
     return {
@@ -5741,11 +5742,17 @@ async function cancelBrokerFlight(
   };
 }
 
+const recordSteer = createSteerRecorder({
+  nodeId, createId: () => createRuntimeId("msg"),
+  read: id => journal.getMessage(id), post: postConversationMessage,
+});
+
 async function steerBrokerFlight(
   id: string,
-  options: { prompt: string; requesterId?: string; allowRemoteForward: boolean },
+  // Task follow-ups already post their own attributed conversation message.
+  options: SteerOptions | { prompt: string; taskFollowup: true; allowRemoteForward: boolean; requestId?: never },
 ): Promise<
-  | {
+  | SteerReceipt & {
       ok: true;
       steered: true;
       flightId: string;
@@ -5836,10 +5843,7 @@ async function steerBrokerFlight(
         {
           method: "POST",
           headers: { "content-type": "application/json" },
-          body: JSON.stringify({
-            prompt,
-            ...(options.requesterId ? { requesterId: options.requesterId } : {}),
-          }),
+          body: JSON.stringify({ prompt, requestId: options.requestId }),
           signal: AbortSignal.timeout(15_000),
           responseTimeoutMs: 15_000,
         },
@@ -5853,6 +5857,7 @@ async function steerBrokerFlight(
           method: typeof payload.method === "string" ? payload.method : null,
           transport: typeof payload.transport === "string" ? payload.transport : null,
           ...(typeof payload.detail === "string" ? { detail: payload.detail } : {}),
+          ...forwardedSteerReceipt(payload),
           remoteForwarded: true,
         };
       }
@@ -5905,17 +5910,23 @@ async function steerBrokerFlight(
       detail: `No local endpoint found for active flight ${flight.id}.`,
     };
   }
-  const steered = await steerEndpointTurn(
+  const actuate = () => steerEndpointTurn(
     endpoint,
     prompt,
     { flightId: flight.id, invocationId: flight.invocationId },
     brokerTurnActuatorDeps(),
   );
+  const steered: SteerResult = "taskFollowup" in options ? await actuate() : await recordSteer({
+    target: "flight", sessionId: endpoint.sessionId ?? endpoint.id, flight,
+    conversationId: invocation?.conversationId, options,
+  }, actuate);
   if (steered.ok && steered.acted) {
     return {
       ok: true,
       steered: true,
       flightId: flight.id,
+      ...(steered.messageId ? { messageId: steered.messageId } : {}),
+      ...(steered.attribution ? { attribution: steered.attribution } : {}),
       method: steered.method,
       transport: steered.transport,
       ...(steered.detail ? { detail: steered.detail } : {}),
@@ -6019,18 +6030,21 @@ function resolveSessionActuationTarget(
   };
 }
 
-function findActiveFlightForLocalEndpoint(endpoint: AgentEndpoint): FlightRecord | undefined {
+function findActiveFlightForLocalEndpoint(endpoint: AgentEndpoint, matchSession = false): FlightRecord | undefined {
   const snapshot = runtime.peek();
   const candidates = Object.values(snapshot.flights)
     .filter((flight) => !isTerminalFlightState(flight.state))
     .filter((flight) => {
-      if (flight.targetAgentId === endpoint.agentId) return true;
+      if (!matchSession && flight.targetAgentId === endpoint.agentId) return true;
       const traceSessionId = flightSessionTrace(flight).at(-1)?.sessionId;
       if (traceSessionId && (traceSessionId === endpoint.sessionId || endpointMatchesTargetSession(endpoint, traceSessionId))) {
         return true;
       }
       const dispatchAck = flight.metadata?.dispatchAck as { endpointId?: unknown } | undefined;
-      return dispatchAck?.endpointId === endpoint.id;
+      if (dispatchAck?.endpointId === endpoint.id) return true;
+      // An agent can have multiple live sessions. Never attach a steer to a
+      // sibling conversation just because its flight started more recently.
+      return !traceSessionId && !dispatchAck?.endpointId && flight.targetAgentId === endpoint.agentId;
     })
     .sort((left, right) => (right.startedAt ?? 0) - (left.startedAt ?? 0));
   return candidates[0];
@@ -6241,9 +6255,9 @@ async function interruptBrokerSession(
 
 async function steerBrokerSession(
   id: string,
-  options: { prompt: string; host?: string; allowRemoteForward: boolean },
+  options: SteerOptions & { host?: string },
 ): Promise<
-  | {
+  | SteerReceipt & {
       ok: true;
       steered: true;
       sessionId: string;
@@ -6309,7 +6323,7 @@ async function steerBrokerSession(
         {
           method: "POST",
           headers: { "content-type": "application/json" },
-          body: JSON.stringify({ prompt }),
+          body: JSON.stringify({ prompt, requestId: options.requestId }),
           signal: AbortSignal.timeout(15_000),
           responseTimeoutMs: 15_000,
         },
@@ -6324,6 +6338,7 @@ async function steerBrokerSession(
           method: typeof payload.method === "string" ? payload.method : null,
           transport: typeof payload.transport === "string" ? payload.transport : null,
           ...(typeof payload.detail === "string" ? { detail: payload.detail } : {}),
+          ...forwardedSteerReceipt(payload),
           remoteForwarded: true,
         };
       }
@@ -6365,19 +6380,28 @@ async function steerBrokerSession(
   }
 
   const endpoint = target.endpoint;
-  const activeFlight = findActiveFlightForLocalEndpoint(endpoint);
-  const steered = await steerEndpointTurn(
+  const activeFlight = findActiveFlightForLocalEndpoint(endpoint, true);
+  const actuate = () => steerEndpointTurn(
     endpoint,
     prompt,
     { ...(activeFlight ? { flightId: activeFlight.id, invocationId: activeFlight.invocationId } : {}) },
     brokerTurnActuatorDeps(),
   );
+  const invocation = activeFlight
+    ? knownInvocations.get(activeFlight.invocationId) ?? journal.getInvocation(activeFlight.invocationId)
+    : undefined;
+  const steered = await recordSteer({
+    target: "session", sessionId: endpoint.sessionId ?? endpoint.id, flight: activeFlight,
+    conversationId: invocation?.conversationId, options,
+  }, actuate);
   if (steered.ok && steered.acted) {
     return {
       ok: true,
       steered: true,
       sessionId: endpoint.sessionId ?? endpoint.id,
       nodeId,
+      ...(steered.messageId ? { messageId: steered.messageId } : {}),
+      ...(steered.attribution ? { attribution: steered.attribution } : {}),
       method: steered.method,
       transport: steered.transport,
       ...(steered.detail ? { detail: steered.detail } : {}),

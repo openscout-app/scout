@@ -1,4 +1,5 @@
-import { cloneDefaultComputerPolicy, type ControlEvent } from "@openscout/protocol";
+import { createSteerRecorder, type SteerOptions } from "./broker-steer.js";
+import { cloneDefaultComputerPolicy, type ControlEvent, type MessageRecord } from "@openscout/protocol";
 import { SQLiteControlPlaneStore } from "./sqlite-store.js";
 import { normalizeBrokerJournalEntries, type BrokerDurableStoreLike, type BrokerJournalEntry } from "./broker-mutations.js";
 import { OperatorHubStore } from "./operator-hub.js";
@@ -309,6 +310,72 @@ async function requestRouter(
 }
 
 describe("createBrokerHttpRouter", () => {
+  test("steers use authenticated callers, persist once and never redeliver the prompt", async () => {
+    const messages = new Map<string, MessageRecord>();
+    let actuations = 0;
+    const record = createSteerRecorder({
+      nodeId: "node-1", createId: () => "msg-1", read: id => messages.get(id),
+      post: async message => { messages.set(message.id, message); },
+    });
+    const steer = async (target: "flight" | "session", options: SteerOptions) => {
+      const result = await record({
+        target, options, sessionId: "sess", conversationId: "thread",
+        flight: { id: "flt", invocationId: "inv", targetAgentId: "agent", requesterId: "original", state: "running" },
+      }, async () => {
+        actuations++;
+        return { ok: true, acted: true, method: "protocol:codex_turn_steer", transport: "codex_app_server" };
+      });
+      expect(result.acted).toBe(true);
+      return { ...result, ok: true, steered: true } as const;
+    };
+    const harness = createHarness({
+      steerFlight: async (flightId, options) => ({ ...await steer("flight", options), flightId }),
+      steerSession: async (sessionId, options) => ({ ...await steer("session", options), sessionId, nodeId: "node-1" }),
+    });
+    const body = { prompt: "Focus on tests", requestId: "retry", requesterId: "spoof", attribution: { actorId: "spoof" } };
+    for (const route of ["flights/flt", "sessions/sess"]) {
+      for (const mesh of [false, true]) {
+        const path = "/v1/" + (mesh ? "mesh/" : "") + route + "/steer";
+        const transportContext = mesh
+          ? { transport: "remote", peer: { keyId: "key", tier: "control" } } as const : verifiedOperator;
+        const attribution = mesh
+          ? { actorId: "key", rootActorId: "key", source: "unverified", peerKeyId: "key", rootPeerKeyId: "key" }
+          : { actorId: "operator", rootActorId: "operator", source: "local-admin" };
+        const send = () => requestRouter(harness, "POST", path, { body, transportContext });
+        const [first, concurrent] = await Promise.all([send(), send()]);
+        expect(first.response.status).toBe(200);
+        expect(first.body).toMatchObject({ steered: true, attribution });
+        expect(typeof first.body.messageId).toBe("string");
+        expect(messages.get(first.body.messageId)).toMatchObject({
+          actorId: attribution.actorId, conversationId: "thread", policy: "durable", body: body.prompt,
+          requestId: "retry", audience: { delivery: "none" },
+          metadata: { kind: "steer", flightId: "flt", invocationId: "inv", sessionId: "sess",
+            method: "protocol:codex_turn_steer", transport: "codex_app_server", attribution },
+        });
+        expect(concurrent.body.messageId).toBe(first.body.messageId);
+        expect((await send()).body.messageId).toBe(first.body.messageId);
+        const refused = await requestRouter(harness, "POST", path, { body, transportContext: mesh
+          ? { transport: "remote", peer: { keyId: "key", tier: "observe" } } : { transport: "loopback" } });
+        expect(refused.response.status).toBe(403);
+      }
+    }
+    expect(messages.size).toBe(4);
+    expect(actuations).toBe(4);
+  });
+
+  test("a session without a conversation returns attribution without posting", async () => {
+    const attribution = { actorId: "operator", rootActorId: "operator", source: "local-admin" } as const;
+    let posts = 0;
+    const record = createSteerRecorder({ nodeId: "node", createId: () => "msg", read: () => undefined,
+      post: async () => { posts++; } });
+    const result = await record({ target: "session", sessionId: "sess",
+      options: { prompt: "Change focus", attribution, allowRemoteForward: true } },
+      async () => ({ ok: true, acted: true, method: null, transport: null }));
+    expect(result).toMatchObject({ acted: true, attribution });
+    expect(result.messageId).toBeUndefined();
+    expect(posts).toBe(0);
+  });
+
   test("announcements validate before forwarding and keep web authorization local", async () => {
     const token = crypto.randomUUID();
     const calls: Request[] = [];

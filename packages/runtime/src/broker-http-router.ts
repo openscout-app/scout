@@ -1,3 +1,4 @@
+import type { SteerOptions, SteerReceipt } from "./broker-steer.js";
 import {
   intakeTerminalSession,
   parseTerminalSessionIntakeInput,
@@ -455,9 +456,9 @@ export type BrokerHttpRouterDeps = {
   >;
   steerFlight?: (
     id: string,
-    options: { prompt: string; requesterId?: string; allowRemoteForward: boolean },
+    options: SteerOptions,
   ) => Promise<
-    | {
+    | SteerReceipt & {
         ok: true;
         steered: true;
         flightId: string;
@@ -507,9 +508,9 @@ export type BrokerHttpRouterDeps = {
   >;
   steerSession?: (
     id: string,
-    options: { prompt: string; host?: string; allowRemoteForward: boolean },
+    options: SteerOptions & { host?: string },
   ) => Promise<
-    | {
+    | SteerReceipt & {
         ok: true;
         steered: true;
         sessionId: string;
@@ -5257,11 +5258,26 @@ export function createBrokerHttpRouter(
     return;
   }
 
+  const steerAttribution = (mesh: boolean): SteerOptions["attribution"] | undefined => {
+    if (!mayUseControlRoute(mesh) || access.restricted()) return;
+    const context = request.transportContext;
+    if (mesh) {
+      if (!context?.peer?.keyId) return;
+      return brokerAttributionFor({ context, unverifiedPeer: true });
+    }
+    if (!brokerAttributionRequiresOperator(context)) return;
+    return { actorId: operatorActorId, rootActorId: operatorActorId, source: "local-admin" };
+  };
   const flightSteerMatch = method === "POST" ? url.pathname.match(/^\/v1\/flights\/([^/]+)\/steer$/) : null;
   const meshFlightSteerMatch = method === "POST" ? url.pathname.match(/^\/v1\/mesh\/flights\/([^/]+)\/steer$/) : null;
   const activeFlightSteerMatch = flightSteerMatch ?? meshFlightSteerMatch;
   if (activeFlightSteerMatch) {
     try {
+      const attribution = steerAttribution(Boolean(meshFlightSteerMatch));
+      if (!attribution) {
+        json(response, 403, { ok: false, steered: false, code: "forbidden" });
+        return;
+      }
       const id = decodeURIComponent(activeFlightSteerMatch[1]!);
       if (!id || id.length > 1024) throw new TypeError("invalid flight id");
       if (!deps.steerFlight) {
@@ -5294,12 +5310,9 @@ export function createBrokerHttpRouter(
         });
         return;
       }
-      const requesterId = typeof body.requesterId === "string" && body.requesterId.trim().length > 0
-        ? body.requesterId.trim()
-        : undefined;
       const result = await deps.steerFlight(id, {
-        prompt,
-        ...(requesterId ? { requesterId } : {}),
+        prompt, attribution,
+        ...(typeof body.requestId === "string" && body.requestId.trim() ? { requestId: body.requestId.trim() } : {}),
         allowRemoteForward: Boolean(flightSteerMatch),
       });
       const status = result.ok
@@ -5389,6 +5402,11 @@ export function createBrokerHttpRouter(
   const activeSessionSteerMatch = sessionSteerMatch ?? meshSessionSteerMatch;
   if (activeSessionSteerMatch) {
     try {
+      const attribution = steerAttribution(Boolean(meshSessionSteerMatch));
+      if (!attribution) {
+        json(response, 403, { ok: false, steered: false, code: "forbidden" });
+        return;
+      }
       const id = decodeURIComponent(activeSessionSteerMatch[1]!);
       if (!id || id.length > 1024) throw new TypeError("invalid session id");
       if (!deps.steerSession) {
@@ -5423,7 +5441,8 @@ export function createBrokerHttpRouter(
       }
       const host = typeof body.host === "string" && body.host.trim().length > 0 ? body.host.trim() : undefined;
       const result = await deps.steerSession(id, {
-        prompt,
+        prompt, attribution,
+        ...(typeof body.requestId === "string" && body.requestId.trim() ? { requestId: body.requestId.trim() } : {}),
         ...(host ? { host } : {}),
         allowRemoteForward: Boolean(sessionSteerMatch),
       });
