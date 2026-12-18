@@ -16,8 +16,9 @@ test("npm metadata points visitors to the OpenScout project", () => {
     directory: "packages/cli",
   });
   assert.deepEqual(packageJson.bugs, { url: "https://github.com/openscout-app/scout/issues" });
-  assert.match(packageJson.description, /^Coordinate Claude Code, Codex/);
-  assert.match(packageJson.description, /local-first/);
+  assert.match(packageJson.description, /^A local-first runtime for coding agents\./);
+  assert.match(packageJson.description, /Coordinate Claude Code, Codex/);
+  assert.match(packageJson.description, /across projects and machines/);
   assert.equal(packageJson.engines?.bun, ">=1.4.4");
   assert.ok(packageJson.files?.includes("NOTICE"), "NOTICE must ship with the Apache-2.0 package");
 

@@ -1,6 +1,6 @@
 import { expect, test, spyOn } from "bun:test";
 
-import { meshBridgeHelp, meshBridgeSecretDefaults, runMeshBridgeLaunchctl, runMeshBridgeCommand } from "./mesh-bridge.ts";
+import { meshBridgeConnectorUrl, meshBridgeHelp, meshBridgeSecretDefaults, runMeshBridgeLaunchctl, runMeshBridgeCommand } from "./mesh-bridge.ts";
 import type { ScoutCommandContext } from "../context.ts";
 
 test("Linux self-service commands stop before authentication or macOS utilities", async () => {
@@ -98,4 +98,22 @@ test("darwin mesh-bridge defaults stay on the keychain service", () => {
     expect(meshBridgeHelp()).toContain("--token-keychain <service>");
     expect(meshBridgeHelp()).toContain("OPENSCOUT_MCP_BRIDGE_TOKEN");
   });
+});
+
+test("connect sends people to the hosted MCP endpoint, not the bridge's relay transport", () => {
+  expect(meshBridgeConnectorUrl("https://mcp.oscout.net")).toBe("https://mcp.openscout.app");
+  expect(meshBridgeConnectorUrl("https://mcp.oscout.net/")).toBe("https://mcp.openscout.app");
+  expect(meshBridgeConnectorUrl("https://mcp.openscout.app")).toBe("https://mcp.openscout.app");
+  expect(meshBridgeConnectorUrl("https://relay.example.test")).toBe("https://relay.example.test");
+  expect(meshBridgeConnectorUrl("http://127.0.0.1:8787")).toBe("http://127.0.0.1:8787");
+  expect(meshBridgeConnectorUrl("not a url")).toBe("not a url");
+});
+
+test("mesh bridge help names the hosted MCP endpoint and says host", () => {
+  for (const platform of ["darwin", "linux"] as const) {
+    const help = withPlatform(platform, () => meshBridgeHelp());
+    expect(help).toContain("https://mcp.openscout.app as a connector");
+    expect(help).not.toContain("Mac");
+    expect(help.match(/scout mesh bridge token list/g)).toHaveLength(1);
+  }
 });

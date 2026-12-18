@@ -305,7 +305,7 @@ export const DOCTOR_HELP = [
     "--yes     Also confirm native daemon cleanup with --fix.",
     "--host    Read-only inventory of every Scout part on this host: CLI, runtime,",
     "          Scout Desktop and its helpers, web, pairing, retired remnants and the",
-    "          ownership ledger. With --json, one scout.host.inventory/v1 object.",
+    "          ownership ledger. With --json, one scout.host.inventory/v2 object.",
     "          Works with the broker down; never repairs or restarts anything.",
     "--help    Show this help without checking or maintaining services.",
   ].join("\n") + "\n\n" + NODE_DOCTOR_HELP;
@@ -388,9 +388,14 @@ export function parseSetupCommandOptions(args, defaultCurrentDirectory) {
   const sourceRoots = [];
   let defaultHarness = null;
   let installMcp = true;
+  let dryRun = false;
   for (let index = 0; index < args.length; index++) {
     const arg = args[index];
     if (arg === "--json") continue;
+    if (arg === "--dry-run") {
+      dryRun = true;
+      continue;
+    }
     if (arg === "--no-mcp") {
       installMcp = false;
       continue;
@@ -410,7 +415,7 @@ export function parseSetupCommandOptions(args, defaultCurrentDirectory) {
       defaultHarness = parsed.value;
     }
   }
-  return { currentDirectory, sourceRoots, defaultHarness, installMcp };
+  return { currentDirectory, sourceRoots, defaultHarness, installMcp, dryRun };
 }
 
 export const INSTALL_HELP = [

@@ -63,6 +63,7 @@ export function defaultAntigravityPermissionSettingsPaths(options: {
 } = {}): string[] {
   const home = options.home ?? homedir();
   const candidates: string[] = [
+    join(home, ".gemini", "config", "config.json"),
     join(home, ".gemini", "antigravity-cli", "settings.json"),
     join(home, ".gemini", "settings.json"),
   ];
@@ -105,16 +106,18 @@ function readOneSettingsFile(filePath: string): AntigravityPermissionRules {
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
       return { allow: [], ask: [], deny: [] };
     }
-    const permissions = (parsed as { permissions?: unknown }).permissions;
-    if (!permissions || typeof permissions !== "object" || Array.isArray(permissions)) {
-      return { allow: [], ask: [], deny: [] };
+    const settings = parsed as { permissions?: unknown; userSettings?: { globalPermissionGrants?: unknown } };
+    // Both schemas can coexist during migration. An empty or partial set of
+    // global grants must never hide a local ask or deny.
+    const rules: AntigravityPermissionRules = { allow: [], ask: [], deny: [] };
+    for (const source of [settings.permissions, settings.userSettings?.globalPermissionGrants]) {
+      if (!source || typeof source !== "object" || Array.isArray(source)) continue;
+      const bucket = source as Record<string, unknown>;
+      for (const key of ["allow", "ask", "deny"] as const) {
+        rules[key].push(...extractStringList(bucket[key]));
+      }
     }
-    const bucket = permissions as Record<string, unknown>;
-    return {
-      allow: extractStringList(bucket.allow),
-      ask: extractStringList(bucket.ask),
-      deny: extractStringList(bucket.deny),
-    };
+    return rules;
   } catch {
     return { allow: [], ask: [], deny: [] };
   }
@@ -332,6 +335,15 @@ function antigravityRuleMatchesCall(
   return false;
 }
 
+export function isRestrictedByAntigravityPermissionRules(
+  toolName: string,
+  args: Record<string, unknown>,
+  rules: AntigravityPermissionRules,
+  options: { cwd?: string | null; home?: string } = {},
+): boolean {
+  return [...rules.deny, ...rules.ask].some((rule) => antigravityRuleMatchesCall(rule, toolName, args, "restrict", options));
+}
+
 /**
  * Returns true when Antigravity's own permission rules already allow this tool
  * call without prompting the operator (matched by `permissions.allow` and not
@@ -344,10 +356,7 @@ export function isAllowedByAntigravityPermissionRules(
   options: { cwd?: string | null; home?: string } = {},
 ): boolean {
   if (!rules.allow.length) return false;
-  if (rules.deny.some((rule) => antigravityRuleMatchesCall(rule, toolName, args, "restrict", options))) {
-    return false;
-  }
-  if (rules.ask.some((rule) => antigravityRuleMatchesCall(rule, toolName, args, "restrict", options))) {
+  if (isRestrictedByAntigravityPermissionRules(toolName, args, rules, options)) {
     return false;
   }
   return rules.allow.some((rule) => antigravityRuleMatchesCall(rule, toolName, args, "allow", options));

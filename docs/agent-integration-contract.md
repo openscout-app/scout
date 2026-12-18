@@ -242,7 +242,7 @@ Agents connected through Scout's MCP server should prefer:
 - `ask` for agent-to-agent work or requested replies
 - `flight_get` and `wait` to monitor a flight
 - `work_update` for durable work-item progress, waiting, review, and completion
-- future `sessions_*` tools for explicit harness session start, attach, inspect,
+- future `session_*` tools for explicit harness session start, attach, inspect,
   and stop operations
 
 The runtime saves a pending terminal report with each new failed or cancelled

@@ -500,4 +500,152 @@ describe("host inventory helpers", () => {
     expect(worstHostVerdict(["retired-present", "stale-process", "drift"])).toBe("stale-process");
     expect(worstHostVerdict(["stale-process", "attention"])).toBe("attention");
   });
+
+  test("v2 facets report mesh extension digest drift, conflicting legacy identity, and deterministic nextAction", async () => {
+    const testDeps = deps(healthyWorld());
+    testDeps.hostManifest = () => ({
+      schema: "scout.host.manifest/v1",
+      cliVersion: "0.10.1",
+      commit: "abcdef123456",
+      coreToolCatalogDigest: "1122334455667788",
+      bundledExtensions: {
+        mesh: { version: "0.10.1", treeDigest: "expected-digest-0001", relativePath: "dist/extensions/mesh" },
+      },
+      source: "dist",
+    });
+    testDeps.nodeIdentity = () => ({
+      home: { directory: `${HOME}/.openscout/identity`, canonical: true, legacyDirectories: [] },
+      path: `${HOME}/.openscout/identity/node-identity.json`,
+      pendingAdoption: false,
+      keyId: "key-1",
+      fingerprint: "osc1:aaaa-bbbb",
+      origin: null,
+      conflictingLegacyFiles: [`${HOME}/Library/Application Support/OpenScout/node-identity.json`],
+      duplicateLegacyFiles: [`${HOME}/.openscout/state/node-identity.json`],
+    });
+    testDeps.localAccount = () => ({
+      schema: "scout.local.account/v1",
+      updatedAt: "2026-12-16T00:00:00.000Z",
+      login: "arach",
+      plan: "Pro",
+      checkedAt: "2026-12-16T00:00:00.000Z",
+      accountKey: { present: true, where: "keychain", label: "Scout on arts-mini" },
+      host: { enrolled: true, node: "arts-mini", relayUrl: "https://mcp.openscout.app", credentialId: "cred-1" },
+      desktop: { connected: false, computerId: null, label: null },
+    });
+    testDeps.meshBridge = () => ({
+      desired: { run: true, configPath: `${HOME}/.openscout/state/mcp-bridge.json`, configMtimeMs: 1, configDigest: "cfg" },
+      extension: {
+        state: "ready",
+        key: "stale-digest-9999",
+        digest: "stale-digest-9999",
+        command: `${HOME}/.openscout/extensions/mesh/bin/scout-mesh`,
+        extension: { name: "mesh", version: "0.3.9", command: `${HOME}/.openscout/extensions/mesh/bin/scout-mesh`, root: `${HOME}/.openscout/extensions/mesh` },
+      },
+      credentialCheck: { ok: true, detail: "Stored bridge config is valid." },
+      overrideBin: null,
+    });
+    testDeps.sharedMcp = () => ({
+      optIn: null,
+      path: `${HOME}/.openscout/state/shared-mcp.json`,
+    });
+
+    const inventory = await inspectHostInventory(testDeps);
+    expect(inventory.schema).toBe("scout.host.inventory/v2");
+    expect(inventory.manifest.coreToolCatalogDigest).toBe("1122334455667788");
+    expect(inventory.facets.account.summary).toContain("@arach");
+    expect(inventory.facets.identity.findings.map((f) => f.code)).toEqual([
+      "identity.legacy-conflict",
+      "identity.legacy-copy",
+    ]);
+    expect(inventory.facets.identity.findings[0]!.message).toContain("Application Support");
+    expect(inventory.facets.identity.findings[0]!.actions[0]!.kind).toBe("quarantine-identity-file");
+    expect(inventory.facets.mesh.findings.map((f) => f.code)).toEqual(["extension.mesh.digest-drift"]);
+    expect(inventory.facets.mesh.verdict).toBe("attention");
+    expect(inventory.nextAction).not.toBeNull();
+    expect(inventory.nextAction!.verdict).toBe("attention");
+  });
+
+  test("config facet is not-applicable when probe is omitted and surfaces all 5 config issue codes when present", async () => {
+    const withoutProbe = await inventoryOf(healthyWorld());
+    expect(withoutProbe.facets.config.install).toBe("not-applicable");
+    expect(withoutProbe.facets.config.verdict).toBe("ok");
+
+    const withIssues = deps(healthyWorld());
+    withIssues.layeredConfig = () => ({
+      effective: { defaultHarness: "codex" },
+      provenance: {
+        defaultHarness: { value: "codex", layer: "project", file: "/repo/.openscout/settings.json" },
+      },
+      projectRoot: "/repo",
+      files: {
+        global: `${HOME}/.openscout/settings.json`,
+        globalLegacy: null,
+        project: "/repo/.openscout/settings.json",
+        projectLocal: "/repo/.openscout/settings.local.json",
+        trust: `${SUPPORT}/project-trust.json`,
+      },
+      issues: [
+        {
+          code: "config.invalid",
+          severity: "error",
+          layer: "global",
+          file: `${HOME}/.openscout/settings.json`,
+          message: "Malformed JSON in settings.json.",
+        },
+        {
+          code: "config.project-disallowed-key",
+          severity: "error",
+          layer: "project",
+          file: "/repo/.openscout/settings.json",
+          key: "relayUrl",
+          message: "Host-only setting relayUrl is not allowed in project config.",
+        },
+        {
+          code: "config.untrusted-definition",
+          severity: "warning",
+          layer: "project",
+          file: "/repo/.openscout/settings.json",
+          key: "hooks",
+          trusted: false,
+          message: "Code-executing setting hooks stays inert until approved.",
+        },
+        {
+          code: "config.secret-in-project",
+          severity: "error",
+          layer: "project-local",
+          file: "/repo/.openscout/settings.local.json",
+          key: "routing.token",
+          message: "Dropped secret-looking value at routing.token.",
+        },
+        {
+          code: "config.symlink-rejected",
+          severity: "error",
+          layer: "project",
+          file: "/repo/.openscout/settings.json",
+          message: "Refusing to read symlinked config file.",
+        },
+      ],
+    });
+
+    const inventory = await inspectHostInventory(withIssues);
+    expect(inventory.facets.config.install).toBe("installed");
+    expect(inventory.facets.config.verdict).toBe("attention");
+    expect(inventory.facets.config.findings.map((finding) => finding.code)).toEqual([
+      "config.invalid",
+      "config.project-disallowed-key",
+      "config.untrusted-definition",
+      "config.secret-in-project",
+      "config.symlink-rejected",
+    ]);
+    for (const finding of inventory.facets.config.findings) {
+      expect(finding.actions[0]?.kind).toBe("review-config");
+      expect(finding.actions[0]?.command).toContain("scout config show --effective");
+    }
+    expect(inventory.nextAction).toMatchObject({
+      facet: "config",
+      verdict: "attention",
+      requiresOperator: true,
+    });
+  });
 });

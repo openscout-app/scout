@@ -786,6 +786,29 @@ describe("createScoutMcpServer", () => {
     expect(received?.reporter?.project).toBe("app");
   });
 
+  test("note-only feedback skips sender lookup and rejects diagnostics or images before submission", async () => {
+    let lookups = 0;
+    const received: unknown[] = [];
+    const { client } = await connectTestServer({
+      resolveSenderId: async () => { lookups++; return "private-agent"; },
+      submitFeedback: async (feedback) => {
+        received.push(feedback);
+        return { id: "note-1", status: "uploaded", localPath: "unused" };
+      },
+    });
+    const note = { note: "Tool list returned an empty response", noteOnly: true };
+    const response = await client.callTool({ name: "feedback_send", arguments: note });
+    expect(response.structuredContent).toMatchObject({ id: "note-1", status: "uploaded" });
+    for (const extra of [{ diagnostics: true }, { image: "private.png" }, { images: ["private.png"] }]) {
+      const result = await client.callTool({ name: "feedback_send", arguments: { ...note, ...extra } });
+      expect(result.isError).toBe(true);
+    }
+    expect(lookups).toBe(0);
+    expect(received).toEqual([{
+      message: note.note, noteOnly: true, diagnostics: false, localOnly: false, client: "mcp", version: expect.any(String),
+    }]);
+  });
+
   test("feedback_send still files when the sender cannot be resolved", async () => {
     let received: Record<string, any> | undefined;
     const { client } = await connectTestServer({
@@ -1517,7 +1540,7 @@ describe("createScoutMcpServer", () => {
 
     expect(receivedOptions?.timeoutSeconds).toBe(DEFAULT_INLINE_ASK_TIMEOUT_SECONDS);
     expect(receivedOptions?.invocationId).toBe("inv-default");
-    expect(receivedOptions?.waitUntil).toBe("acknowledged");
+    expect(receivedOptions?.waitUntil).toBe("completed");
     expect(result.isError).toBeFalsy();
     expect(result.structuredContent).toMatchObject({
       ok: true,
@@ -1867,6 +1890,77 @@ describe("createScoutMcpServer", () => {
       terminal: false,
       flight: { id: "flight-home", invocationId: "inv-handoff", state: "running" },
     });
+  });
+
+  test("inline ask waits for completion across a peer handoff and returns the remote reply inline", async () => {
+    let observedWaitUntil: string | undefined;
+    const { client } = await connectTestServer({
+      resolveSenderId: async () => "operator.main",
+      resolveBrokerUrl: () => "http://broker.test",
+      scoutAskHandler: async () => ({
+        ok: true,
+        state: "queued",
+        ids: {
+          targetAgentId: "worker.peer",
+          invocationId: "inv-remote-complete",
+          flightId: "flight-local",
+          messageId: "msg-remote-complete",
+        },
+      }),
+      getFlight: async () => null,
+      waitForFlight: async (_baseUrl, _flightId, options) => {
+        observedWaitUntil = options?.waitUntil;
+        const completed = {
+          id: "flight-remote",
+          invocationId: "inv-remote-complete",
+          requesterId: "operator.main",
+          targetAgentId: "worker.peer",
+          state: "completed",
+          output: "Peer finished the check.",
+        };
+        options?.onHandoff?.({
+          invocationId: "inv-remote-complete",
+          fromFlightId: "flight-local",
+          toFlightId: "flight-remote",
+          flight: completed,
+        });
+        return completed;
+      },
+    });
+
+    const result = await client.callTool({
+      name: "ask",
+      arguments: {
+        to: "worker.peer",
+        body: "Run remote check.",
+        replyMode: "inline",
+        timeoutSeconds: 60,
+      },
+    });
+
+    expect(observedWaitUntil).toBe("completed");
+    expect(result.structuredContent).toMatchObject({
+      ok: true,
+      state: "completed",
+      delivery: "inline",
+      reply: "Peer finished the check.",
+      ids: {
+        invocationId: "inv-remote-complete",
+        flightId: "flight-remote",
+        messageId: "msg-remote-complete",
+      },
+      wait: {
+        status: "completed",
+        timeoutSeconds: 60,
+        flightState: "completed",
+        taskOpen: false,
+        handedOffFromFlightId: "flight-local",
+      },
+    });
+    const text = (result.content as Array<{ type: string; text: string }> | undefined)?.[0]?.text ?? "";
+    expect(text).toContain("Peer finished the check.");
+    expect(text).toContain("Ask completed");
+    expect(text).toContain("handed off from flight-local");
   });
 
   test("creates a reply-ready card from the current sender and directory", async () => {
@@ -3263,6 +3357,23 @@ test("disconnect cancels an unfinished MCP notification wait", async () => {
   expect(cancelled).toBe(true);
 });
 
+test("a Radar UUID in to sends the same FYI as targetSessionId", async () => {
+  const id = "019251b8-10cf-7abc-a123-000000000001";
+  const asks: ScoutAskCommand[] = [];
+  const { client } = await connectTestServer({
+    resolveSenderId: async () => "worker",
+    scoutAskHandler: async (command) => {
+      asks.push(command);
+      return { ok: true, state: "queued", ids: { messageId: "msg-fyi" } };
+    },
+  });
+  for (const target of [{ to: id }, { targetSessionId: id }]) {
+    const result = await client.callTool({ name: "ask", arguments: { ...target, body: "Maintenance complete.", fyi: true } });
+    expect(result.isError).not.toBe(true);
+  }
+  expect(asks.map(ask => [ask.to, ask.task?.fyi])).toEqual([[`session:${id}`, true], [`session:${id}`, true]]);
+});
+
 describe("explicit completion MCP contract", () => {
   const identity = { invocationId: "inv-1", flightId: "flt-1", revision: 0 };
   const context = { mode: "broker_reply", fromAgentId: "parent", toAgentId: "worker",
@@ -4096,5 +4207,94 @@ describe("MCP crew role resolution and whoami summary", () => {
     } finally {
       rmSync(tempDir, { recursive: true, force: true });
     }
+  });
+
+  test("ask supports combining on + profile with logical repo name", async () => {
+    const captured: unknown[] = [];
+    const { client } = await connectTestServer({
+      resolveSenderId: async () => "operator.main",
+      scoutAskHandler: async (cmd) => {
+        captured.push(cmd);
+        return { ok: true, state: "queued", ids: { targetAgentId: "x.peer-box", flightId: "flt-remote-1", invocationId: "inv-remote-1" } };
+      },
+    });
+    const res = await client.callTool({
+      name: "ask",
+      arguments: {
+        on: "peer-box",
+        profile: "opus",
+        projectPath: "demo-repo",
+        body: "Review module boundaries",
+      },
+    });
+    expect(res.isError).not.toBe(true);
+    expect(captured).toHaveLength(1);
+    expect(captured[0]).toMatchObject({
+      host: "peer-box",
+      runtimeProfile: "opus",
+      projectPath: "demo-repo",
+      body: "Review module boundaries",
+    });
+  });
+
+  test("providers supports on and allHosts fleet queries and rejects combining remote flags with watch", async () => {
+    const { client } = await connectTestServer({
+      readProviderUsageAllHosts: async () => ({
+        schema: "scout.fleet-provider-usage/v1",
+        generatedAt: 1_770_000_000_000,
+        hosts: [
+          {
+            host: "peer-box",
+            nodeId: "peer-box-openscout",
+            local: false,
+            status: "error",
+            error: "unreachable",
+          },
+        ],
+      }),
+      readProviderUsageOnMachine: async (machine) => ({
+        host: machine,
+        nodeId: `${machine}-openscout`,
+        local: false,
+        harnesses: [{ harness: "codex", total: 1, online: 1, working: 0, lastSeenAt: 1_770_000_000_000 }],
+        usage: {
+          schema: "scout.provider-usage/v1",
+          origin: "runtime",
+          availability: "unknown",
+          refresh: "not_requested",
+          coverage: { endpointsScanned: 1, truncated: false },
+          generatedAt: 1_770_000_000_000,
+          generatedAtIso: new Date(1_770_000_000_000).toISOString(),
+          generatedAtLocal: "now",
+          providers: [],
+        },
+      }),
+    });
+
+    const fleetRes = await client.callTool({
+      name: "providers",
+      arguments: { allHosts: true },
+    });
+    expect(fleetRes.isError).not.toBe(true);
+    expect(fleetRes.structuredContent).toMatchObject({
+      schema: "scout.fleet-provider-usage/v1",
+    });
+
+    const remoteRes = await client.callTool({
+      name: "providers",
+      arguments: { on: "peer-box" },
+    });
+    expect(remoteRes.isError).not.toBe(true);
+    expect(remoteRes.structuredContent).toMatchObject({
+      host: "peer-box",
+      nodeId: "peer-box-openscout",
+      harnesses: [{ harness: "codex", total: 1, online: 1, working: 0 }],
+    });
+
+    const conflict = await client.callTool({
+      name: "providers",
+      arguments: { on: "peer-box", allHosts: true },
+    });
+    expect(conflict.isError).toBe(true);
   });
 });

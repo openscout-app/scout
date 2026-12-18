@@ -223,6 +223,29 @@ describe("BrokerConversationService", () => {
     expect(scout.metadata?.role).toBe("partner");
   });
 
+  test("rebuilding a DM keeps the operator's threading choice", async () => {
+    const remoteAgent = agent({ id: "agent-remote", displayName: "Remote Agent", authorityNodeId: "node-peer", homeNodeId: "node-peer" });
+    const direct = conversation({
+      id: "chn-dm",
+      kind: "direct",
+      title: "Remote Agent",
+      visibility: "private",
+      shareMode: "local",
+      participantIds: ["agent-remote", "operator"],
+      metadata: { naturalKey: directChannelNaturalKey(["agent-remote", "operator"]), threading: "off" },
+    });
+    const harness = createHarness({
+      snapshot: createRuntimeRegistrySnapshot({
+        actors: { operator: actor() },
+        agents: { [remoteAgent.id]: remoteAgent },
+        conversations: { [direct.id]: direct },
+      }),
+    });
+    const rebuilt = await harness.service.ensureDeliveryConversation({ requesterId: "operator", targetAgentId: remoteAgent.id });
+    expect(rebuilt.shareMode).toBe("shared");
+    expect(rebuilt.metadata?.threading).toBe("off");
+  });
+
   test("broadcast snapshots live endpoints, replaces old membership, and leaves the retired room untouched", async () => {
     const legacy = conversation({ id: stableChannelId(namedChannelNaturalKey("shared")) });
     const alias = conversation({ id: "channel.shared" });

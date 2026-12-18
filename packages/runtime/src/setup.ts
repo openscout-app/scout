@@ -271,6 +271,10 @@ export type RelayAgentOverride = {
   // persisted override so it survives config edits (the override converter
   // spreads existing fields) and the local→broker sync.
   archivedAt?: number;
+  // How top-level messages to this agent are handled: "fork" opens a thread
+  // with its own forked session. Absent means "off". Like archivedAt, it
+  // lives on the persisted override and survives config edits.
+  threading?: "off" | "fork";
   projectName?: string;
   projectRoot: string;
   projectConfigPath?: string | null;
@@ -794,7 +798,9 @@ function resolveTelegramConfigSeedValue(
     }
   }
 
-  const home = homedir();
+  // Bun's homedir() keeps the HOME the process started with, so read HOME
+  // first like the other home lookups here.
+  const home = currentHomeDirectory();
   if (!home) {
     return "";
   }
@@ -1675,9 +1681,13 @@ async function syncProjectConfigFromLocalSources(
   return { config: nextConfig, changed };
 }
 
+const PROJECT_LOCAL_IGNORE_RULES = [
+  ".openscout/*.local.*",
+  ".openscout/view.json",
+] as const;
+
 async function ensureProjectConfigIgnored(projectRoot: string): Promise<void> {
   const gitignorePath = projectGitignorePath(projectRoot);
-  const ignoreRule = ".openscout/project.json";
   const comment = "# OpenScout local state";
 
   let current = "";
@@ -1688,13 +1698,15 @@ async function ensureProjectConfigIgnored(projectRoot: string): Promise<void> {
   }
 
   const lines = current.split(/\r?\n/g);
-  if (lines.some((line) => line.trim() === ignoreRule)) {
+  const existing = new Set(lines.map((line) => line.trim()));
+  const missingRules = PROJECT_LOCAL_IGNORE_RULES.filter((rule) => !existing.has(rule));
+  if (missingRules.length === 0) {
     return;
   }
 
   const separator = current.length > 0 && !current.endsWith("\n") ? "\n" : "";
-  const header = lines.some((line) => line.trim() === comment) ? "" : `${comment}\n`;
-  await writeFile(gitignorePath, `${current}${separator}${header}${ignoreRule}\n`, "utf8");
+  const header = existing.has(comment) ? "" : `${comment}\n`;
+  await writeFile(gitignorePath, `${current}${separator}${header}${missingRules.join("\n")}\n`, "utf8");
 }
 
 async function readLegacyRelayConfig(): Promise<LegacyRelayConfig | null> {

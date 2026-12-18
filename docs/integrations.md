@@ -13,8 +13,9 @@ making the integration surface discoverable.
 | --- | --- | --- | --- |
 | T3 Orchestrator | Adapter in `packages/runtime/src/t3` | [T3 setup and contract](./t3-orchestrator.md) | Alpha adapter for T3 projects, boards, card workflows, and exact thread continuation through Scout. |
 | Vercel Board | Adapter in `packages/runtime/src/vercel-board`, worker in `packages/vercel-board-worker` | [Vercel Board guide](./vercel-board-guide.md) · [Engineering notes](./vercel-board.md) | Mirrors Vercel Board channels into Scout rooms, plans tasks with `vercel_board_plan`, runs lease-managed role claims (`scout`, `builder`, `reviewer`), and links Board channels into Hosted Scout Chat. |
-| Grok Bot (hosted) | [Grok Scout](https://github.com/arach/grok-scout) | [Grok Bot setup](https://openscout.app/grokbot) | Hosted MCP and OAuth through an online provisioned bridge. Marketplace submission pending review. |
-| Muse (hosted) | Remote client published with the hosted service | [Muse setup](https://openscout.app/muse) | Python CLI calls the hosted MCP gateway using an operator-approved OAuth grant. Requires an online Scout bridge; no Muse execution harness. |
+| Remote MCP clients (hosted) | Hosted endpoint `https://mcp.openscout.app` | [MCP setup](https://openscout.app/mcp) · [Agent guide](https://mcp.openscout.app/agents.md) | Claude, ChatGPT, Grok Bot, Cursor and other remote clients add it as a custom connector named Scout (OAuth). Cloud tools work with no host; local repositories and coding agents need `scout mesh bridge connect` on the host. |
+| Grok Bot (hosted) | [Grok Scout](https://github.com/arach/grok-scout) | [Grok Bot setup](https://openscout.app/grokbot) · [Full connection map](./scout-for-grok.md) | Custom connector at `https://mcp.openscout.app` with OAuth. Local agents need a connected host bridge. Marketplace submission pending review. |
+| Muse (hosted) | Remote client published with the hosted service | [Muse setup](https://openscout.app/muse) | Python CLI calls the hosted MCP endpoint using an operator-approved OAuth grant. Local work requires a connected host bridge (`scout mesh bridge connect`); no Muse execution harness. |
 | Grok | [Grok Scout](https://github.com/arach/grok-scout) | [Grok guide](https://openscout.app/grok) · [Full connection map](./scout-for-grok.md) | Scout launches the xAI Grok CLI over ACP (`grok-acp`; `grok` is an alias), and the Grok CLI can call `scout mcp` locally. Grok Bot, the hosted connector, is a separate row; see /grokbot. |
 | Slack | `packages/slack` (private source; not in the public `openscout-app/scout` mirror) | [Scout for Slack](https://openscout.app/slack) | Socket Mode bridge from mentions, DMs, threads, and files into durable Scout coding work. Not yet published. |
 | pi | [`arach/pi-scout`](https://github.com/arach/pi-scout) | [`arach.github.io/pi-scout`](https://arach.github.io/pi-scout/) | pi extension for Scout `send`, `ask`, `who`, and runtime-backed coordination from pi sessions. |
@@ -113,8 +114,8 @@ When an assistant runs inside a cloud VM without Tailscale and has a Python
 3.8+ shell, use the separate single-file remote client published with the
 hosted service. Install it inside the VM using the
 [remote installer](https://openscout.app/remote/install.sh). A host with native
-remote MCP OAuth support can use the gateway directly; a host with a secret
-broker can use the separate static-token path. Verify the host's actual
+remote MCP OAuth support can use the hosted endpoint, `https://mcp.openscout.app`,
+directly; a host with a secret broker can use the separate static-token path. Verify the host's actual
 transport before choosing a guide.
 
 That separate remote Python client (not the local `@openscout/scout` Node/Bun
@@ -149,8 +150,10 @@ Connection failures are not evidence that a machine is offline. The client
 retries only MCP initialization, at most three attempts, with fresh session
 headers. A dropped or truncated tool response is ambiguous: the tool may
 already have executed. Inspect any existing receipt before taking another
-action. A `node_unreachable` response specifically indicates that the gateway
-cannot reach the Scout bridge; inspect that bridge on the Scout machine.
+action. A `node_unreachable` response specifically indicates that the hosted endpoint
+cannot reach the Scout bridge. On the Scout host, run `scout mesh bridge status`,
+then `scout mesh bridge connect` if it is not connected. `scout connections`
+shows the host, your other hosts, connected assistants and their access.
 
 An accepted ask, completed reply, and automatic incoming delivery are separate
 acceptance gates. A CLI response proves no ability to wake an idle hosted

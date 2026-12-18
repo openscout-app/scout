@@ -1,9 +1,57 @@
 import type { AgentEndpoint, ProviderQuotaRead, ProviderQuotaReadWindow } from "@openscout/protocol";
+import { isEndpointOnlineState } from "./broker-endpoint-selection.js";
 import { budgetObservationsFromEndpoint } from "./budget-observations.js";
+
+export type MeshHarnessReadinessSummary = {
+  harness: string;
+  total: number;
+  online: number;
+  working: number;
+  lastSeenAt: number | null;
+};
+
+export type MeshProviderQuotasPayload = ProviderQuotaRead & {
+  nodeId: string;
+  harnesses: MeshHarnessReadinessSummary[];
+};
 
 const MAX_ENDPOINTS = 1_000;
 const MAX_WINDOWS_PER_ENDPOINT = 8;
 const record = (value: unknown): Record<string, unknown> | null => value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
+
+/** Compact zero-IO harness readiness summary derived solely from in-memory broker endpoints. */
+export function summarizeLocalHarnessReadiness(
+  endpoints: Record<string, AgentEndpoint>,
+  nodeId: string,
+): MeshHarnessReadinessSummary[] {
+  const byHarness = new Map<string, MeshHarnessReadinessSummary>();
+  let scanned = 0;
+  for (const id in endpoints) {
+    if (!Object.hasOwn(endpoints, id)) continue;
+    if (scanned >= MAX_ENDPOINTS) break;
+    scanned += 1;
+    const endpoint = endpoints[id];
+    if (!endpoint || endpoint.nodeId !== nodeId || !endpoint.harness) continue;
+    const harness = endpoint.harness;
+    let entry = byHarness.get(harness);
+    if (!entry) {
+      entry = { harness, total: 0, online: 0, working: 0, lastSeenAt: null };
+      byHarness.set(harness, entry);
+    }
+    entry.total += 1;
+    if (isEndpointOnlineState(endpoint.state)) entry.online += 1;
+    if (endpoint.state === "working") entry.working += 1;
+    const rawSeen = endpoint.metadata?.lastSeenAt ?? endpoint.metadata?.lastActiveAt ?? endpoint.metadata?.updatedAt;
+    const seen = typeof rawSeen === "number" && Number.isFinite(rawSeen)
+      ? rawSeen
+      : null;
+    if (seen !== null && (entry.lastSeenAt === null || seen > entry.lastSeenAt)) {
+      entry.lastSeenAt = seen;
+    }
+  }
+  return [...byHarness.values()].sort((a, b) => a.harness.localeCompare(b.harness));
+}
+
 /** Read already-observed public adapter metadata only, with no IO or DB writer. */
 export function readProviderQuotas(endpoints: Record<string, AgentEndpoint>, nodeId: string, url: URL, now = Date.now()): ProviderQuotaRead {
   for (const key of url.searchParams.keys()) {

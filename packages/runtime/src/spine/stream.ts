@@ -63,6 +63,18 @@ export function formatSseChangeFrame(storeEpoch: number, entry: SpineChangeEntry
   return `id: ${storeEpoch}:${entry.seq}\nevent: change\ndata: ${JSON.stringify(entry)}\n\n`;
 }
 
+/**
+ * Cursor-only frame for filtered streams: the stream has read the log up to
+ * `seq` and every entry after the last change frame was filtered out. A
+ * consumer stores it as its resume cursor so it never re-reads skipped entries.
+ */
+export function formatSseCursorFrame(storeEpoch: number, seq: number): string {
+  return `id: ${storeEpoch}:${seq}\nevent: cursor\ndata: ${JSON.stringify({ seq })}\n\n`;
+}
+
+/** Keeps, rewrites or drops one change entry. Return null to drop it. */
+export type SpineChangeFilter = (entry: SpineChangeEntry) => SpineChangeEntry | null;
+
 export type SpineChangeStreamOptions = {
   reader: SpineReaderPool;
   subscribeHead: (listener: SpineHeadListener) => () => void;
@@ -75,6 +87,12 @@ export type SpineChangeStreamOptions = {
   maxPendingFrames?: number;
   signal?: AbortSignal;
   onShed?: (reason: string) => void;
+  /**
+   * Optional entry filter. When set, dropped entries still advance the
+   * cursor, and the stream sends a `cursor` frame after a batch whose tail
+   * was dropped.
+   */
+  filter?: SpineChangeFilter;
 };
 
 export type SpineChangeStreamHandle = {
@@ -102,6 +120,7 @@ export function openSpineChangeStream(options: SpineChangeStreamOptions): SpineC
     maxPendingFrames = DEFAULT_MAX_PENDING_FRAMES,
     signal,
     onShed,
+    filter,
   } = options;
 
   // Validate cursor/epoch synchronously BEFORE opening the stream so 409 / 410 return HTTP errors.
@@ -119,6 +138,8 @@ export function openSpineChangeStream(options: SpineChangeStreamOptions): SpineC
   let pendingLastSeq = initial.lastSeq;
   let pendingHasMore = initial.hasMore;
   let pendingEpoch = initial.head.storeEpoch;
+  // Highest seq a frame has told the consumer about (filtered streams only).
+  let sentSeq = options.after;
 
   let closed = false;
   let headDirty = false;
@@ -246,12 +267,21 @@ export function openSpineChangeStream(options: SpineChangeStreamOptions): SpineC
               if (pendingIndex === pendingChanges.length) {
                 cursor = pendingLastSeq;
               }
-              controller.enqueue(encoder.encode(formatSseChangeFrame(pendingEpoch, entry)));
+              const out = filter ? filter(entry) : entry;
+              if (!out) continue;
+              sentSeq = Math.max(sentSeq, out.seq);
+              controller.enqueue(encoder.encode(formatSseChangeFrame(pendingEpoch, out)));
               return;
             }
 
             // Current batch is drained; finalize cursor advancement.
             cursor = pendingLastSeq;
+
+            if (filter && cursor > sentSeq) {
+              sentSeq = cursor;
+              controller.enqueue(encoder.encode(formatSseCursorFrame(pendingEpoch, cursor)));
+              return;
+            }
 
             if (pendingHasMore || headDirty) {
               headDirty = false;

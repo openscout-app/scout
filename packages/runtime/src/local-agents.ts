@@ -4,7 +4,7 @@ import { isDirectLocalAgentTransport } from "./local-agent-transports.js";
 import { macHostLaunchAdmission, warmWorkerContinuation } from "./host-launch-admission.js";
 import { FailedRunError, failureCauseForError } from "./failed-run-error.js";
 import { receiveTransportLiveness } from "./local-endpoint-liveness.js";
-import { hasExplicitCompletion } from "@openscout/protocol";
+import { hasExplicitCompletion, parseAgentThreading, type AgentThreading } from "@openscout/protocol";
 import { turnCredentialForInvocation } from "./turn-credential-issuer-slot.js";
 import { isExternalSessionEndpoint } from "./external-session-transport.js";
 import { isA2AHttpEndpoint } from "./a2a-http-endpoint.js";
@@ -205,7 +205,7 @@ import { buildMultiplexerServerEnvironment, buildUserSpawnEnvironment, isProdOpe
 const MODULE_DIRECTORY = dirname(fileURLToPath(import.meta.url));
 const OPENSCOUT_REPO_ROOT = resolve(MODULE_DIRECTORY, "..", "..", "..");
 
-type LocalAgentRecord = {
+export type LocalAgentRecord = {
   definitionId?: string;
   registrationSource?: RelayAgentOverride["source"];
   project: string;
@@ -1002,7 +1002,7 @@ export function normalizeLocalAgentSystemPrompt(agentId: string, projectName: st
   return trimmed;
 }
 
-async function readLocalAgentRegistry(): Promise<Record<string, LocalAgentRecord>> {
+export async function readLocalAgentRegistry(): Promise<Record<string, LocalAgentRecord>> {
   const overrides = await readRelayAgentOverrides();
   return Object.fromEntries(
     Object.entries(overrides).map(([agentId, override]) => [
@@ -1023,7 +1023,11 @@ let archivedLocalAgentIdsCache: { key: string; ids: string[] } | null = null;
 
 function invalidateArchivedLocalAgentIdsCache(): void {
   archivedLocalAgentIdsCache = null;
+  agentThreadingCache = null;
 }
+
+/** Same file-identity memo as the archived list, for the per-agent threading setting. */
+let agentThreadingCache: { key: string; byAgent: Map<string, AgentThreading> } | null = null;
 
 /** Every registry write in this module flows through here so the archived-id memo stays honest. */
 async function writeRelayAgentOverrides(overrides: Record<string, RelayAgentOverride>): Promise<void> {
@@ -1929,7 +1933,7 @@ function normalizeLocalAgentCardLifecycle(
   };
 }
 
-function normalizeLocalAgentRecord(agentId: string, record: LocalAgentRecord): LocalAgentRecord {
+export function normalizeLocalAgentRecord(agentId: string, record: LocalAgentRecord): LocalAgentRecord {
   const cwd = normalizeProjectPath(record.cwd || process.cwd());
   const projectRoot = normalizeProjectPath(record.projectRoot || cwd);
   const project = record.project?.trim() || projectNameForRoot(projectRoot);
@@ -2616,6 +2620,57 @@ export async function setLocalAgentArchived(
   return true;
 }
 
+/**
+ * Set or clear an agent's `threading` setting on its persisted override.
+ * Returns null for an agent with no override. A dry run writes nothing.
+ */
+export async function setLocalAgentThreading(
+  agentId: string,
+  value: unknown,
+  options: { dryRun?: boolean } = {},
+): Promise<{ agentId: string; previous: AgentThreading | null; next: AgentThreading | null; changed: boolean } | null> {
+  const next = value === null ? null : parseAgentThreading(value);
+  if (next === undefined) throw new Error("threading must be \"fork\", \"off\" or null");
+  const overrides = await readRelayAgentOverrides();
+  const existing = overrides[agentId];
+  if (!existing) return null;
+  const previous = parseAgentThreading(existing.threading) ?? null;
+  const result = { agentId, previous, next, changed: previous !== next };
+  if (options.dryRun || !result.changed) return result;
+  const updated: RelayAgentOverride = { ...existing };
+  if (next === null) delete updated.threading;
+  else updated.threading = next;
+  overrides[agentId] = updated;
+  await writeRelayAgentOverrides(overrides);
+  return result;
+}
+
+/** An agent's `threading` setting from its persisted override, or undefined. */
+export async function readLocalAgentThreading(agentId: string): Promise<AgentThreading | undefined> {
+  try {
+    const path = resolveOpenScoutSupportPaths().relayAgentsRegistryPath;
+    const stats = await stat(path);
+    const key = `${path}:${stats.ino}:${stats.mtimeMs}:${stats.size}`;
+    let cached = agentThreadingCache;
+    if (cached?.key !== key) {
+      const parsed = JSON.parse(await readFile(path, "utf8")) as {
+        agents?: Record<string, { threading?: unknown }>;
+      };
+      const byAgent = new Map<string, AgentThreading>();
+      for (const [id, override] of Object.entries(parsed.agents ?? {})) {
+        const value = parseAgentThreading(override?.threading);
+        if (value) byAgent.set(id, value);
+      }
+      cached = { key, byAgent };
+      agentThreadingCache = cached;
+    }
+    return cached.byAgent.get(agentId);
+  } catch {
+    agentThreadingCache = null;
+    return undefined;
+  }
+}
+
 /** Ids of agents currently archived — the directory uses this to hide them. */
 export async function listArchivedLocalAgentIds(): Promise<string[]> {
   // This list is read on the hot roster path and only needs one raw flag.
@@ -2839,7 +2894,7 @@ export async function retireLocalAgent(agentId: string): Promise<ScoutLocalAgent
 }
 
 // Observation, interrupt and shutdown do not compile or grant a launch posture.
-function codexAgentLocation(agentName: string, record: LocalAgentRecord, systemPrompt?: string) {
+export function codexAgentLocation(agentName: string, record: LocalAgentRecord, systemPrompt?: string) {
   return {
     agentName,
     sessionId: record.tmuxSession,
@@ -2852,7 +2907,7 @@ function codexAgentLocation(agentName: string, record: LocalAgentRecord, systemP
   };
 }
 
-function buildCodexAgentSessionOptions(
+export function buildCodexAgentSessionOptions(
   agentName: string,
   record: LocalAgentRecord,
   systemPrompt?: string,
@@ -2879,7 +2934,7 @@ function buildCodexAgentSessionOptions(
   });
 }
 
-function buildClaudeAgentSessionOptions(
+export function buildClaudeAgentSessionOptions(
   agentName: string,
   record: LocalAgentRecord,
   systemPrompt?: string,
@@ -2903,7 +2958,7 @@ function buildClaudeAgentSessionOptions(
   };
 }
 
-function buildPiAgentSessionOptions(
+export function buildPiAgentSessionOptions(
   agentName: string,
   record: LocalAgentRecord,
   systemPrompt?: string,
@@ -3236,9 +3291,11 @@ export function buildClaudeEndpointSessionOptions(endpoint: AgentEndpoint): {
   logsDirectory: string;
   launchArgs: string[];
   crewRole?: string;
+  nativeSession?: { id: string; forkFrom?: string };
 } {
   const agentName = endpointAgentName(endpoint);
   const crewRole = endpointMetadataString(endpoint, "crewRole");
+  const nativeSession = claudeEndpointNativeSession(endpoint);
   return {
     agentName,
     sessionId: endpointRuntimeInstanceId(endpoint),
@@ -3248,10 +3305,24 @@ export function buildClaudeEndpointSessionOptions(endpoint: AgentEndpoint): {
     logsDirectory: relayAgentLogsDirectory(agentName),
     launchArgs: attachedClaudeEndpointLaunchArgs(endpoint),
     ...(crewRole ? { crewRole } : {}),
+    ...(nativeSession ? { nativeSession } : {}),
   };
 }
 
-function buildPiEndpointSessionOptions(endpoint: AgentEndpoint): {
+/**
+ * The exact Claude session a session-addressed (flat dispatch) endpoint
+ * continues, and the source a fork branches from. Agent-card endpoints have
+ * none: their worker keeps its own session catalog.
+ */
+function claudeEndpointNativeSession(endpoint: AgentEndpoint): { id: string; forkFrom?: string } | undefined {
+  if (endpoint.harness !== "claude" || endpoint.metadata?.flatDispatch !== true) return undefined;
+  const id = endpointMetadataString(endpoint, "nativeSessionId") ?? endpointMetadataString(endpoint, "externalSessionId");
+  if (!id) return undefined;
+  const forkFrom = endpointMetadataString(endpoint, "forkedFromSessionId");
+  return forkFrom ? { id, forkFrom } : { id };
+}
+
+export function buildPiEndpointSessionOptions(endpoint: AgentEndpoint): {
   agentName: string;
   sessionId: string;
   cwd: string;
@@ -5630,7 +5701,7 @@ async function ensureLocalAgentOnlineOnce(agentName: string, record: LocalAgentR
   return registry[agentName];
 }
 
-function localAgentAcpPoolKey(agentId: string, record: LocalAgentRecord): string {
+export function localAgentAcpPoolKey(agentId: string, record: LocalAgentRecord): string {
   const definitionId = record.definitionId ?? agentId;
   const projectRoot = record.projectRoot ?? record.cwd;
   const instance = buildRelayAgentInstance(definitionId, projectRoot);
@@ -6786,10 +6857,8 @@ async function invokeFlatSessionInPlace(
     ? { ...endpoint, metadata: { ...endpoint.metadata, flatDispatch: true } } : endpoint);
   if (!session) return null;
   const agentRuntimeId = endpoint.agentId;
-  // An endpoint Scout already runs holds the session itself. A Claude session
-  // is still looked for: the operator can open it again beside Scout's copy,
-  // and their pane is then the place it is open.
-  if (session.harness !== "claude" && isLocalAgentEndpointAlive(endpoint)) {
+  // An attached managed endpoint already owns the session.
+  if (await isLocalAgentEndpointAliveAsync(endpoint)) {
     const left = hooks.inPlaceCheckpoint?.() ?? null;
     if (flatSessionWasTypedInPlace(left)) {
       // An earlier runtime typed this ask where the session was open. Sending

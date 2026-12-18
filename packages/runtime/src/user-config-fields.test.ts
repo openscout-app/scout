@@ -11,6 +11,7 @@ import {
   listUserConfigFieldIds,
   parseUserConfigFieldValue,
 } from "./user-config-fields.js";
+import { normalizeTerminalThemeId, TERMINAL_THEME_IDS } from "./user-config.js";
 
 const priorHome = process.env.OPENSCOUT_HOME;
 let tempHome = "";
@@ -83,6 +84,42 @@ describe("user config field registry", () => {
   test("rejects invalid enum values", () => {
     const field = findUserConfigField("tone")!;
     expect(() => parseUserConfigFieldValue(field, ["sarcastic"])).toThrow(/expected one of/i);
+  });
+});
+
+describe("terminal-theme", () => {
+  test("takes auto or a Hudson theme id and stores it as terminalTheme", () => {
+    const field = findUserConfigField("terminal-theme")!;
+    expect(field.key).toBe("terminalTheme");
+    expect(field.enumValues).toEqual(TERMINAL_THEME_IDS);
+    const config: { terminalTheme?: string } = {};
+    applyUserConfigField(config, field, parseUserConfigFieldValue(field, ["jade-night"]));
+    expect(config.terminalTheme).toBe("jade-night");
+    expect(formatUserConfigFieldGet(field, config)).toBe("jade-night");
+    expect(() => parseUserConfigFieldValue(field, ["solarized"])).toThrow(/expected one of/i);
+    clearUserConfigField(config, field);
+    expect(config.terminalTheme).toBeUndefined();
+  });
+
+  test("reads an unset or unknown stored theme as auto", () => {
+    expect(normalizeTerminalThemeId(undefined)).toBe("auto");
+    expect(normalizeTerminalThemeId("solarized")).toBe("auto");
+    expect(normalizeTerminalThemeId("blueprint")).toBe("blueprint");
+  });
+});
+
+describe("rex-handoff", () => {
+  test("is off unless set, and stores on or off as rexHandoff", () => {
+    const field = findUserConfigField("rex-handoff")!;
+    expect(field.key).toBe("rexHandoff");
+    const config: { rexHandoff?: string } = {};
+    expect(field.formatSummary?.(config)).toBe("off (default)");
+    applyUserConfigField(config, field, parseUserConfigFieldValue(field, ["on"]));
+    expect(config.rexHandoff).toBe("on");
+    expect(formatUserConfigFieldGet(field, config)).toBe("on");
+    expect(() => parseUserConfigFieldValue(field, ["always"])).toThrow(/expected one of/i);
+    clearUserConfigField(config, field);
+    expect(config.rexHandoff).toBeUndefined();
   });
 });
 

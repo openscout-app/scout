@@ -280,6 +280,20 @@ function resultFromPeer(endpointUrl: string, result: unknown): A2AHttpInvocation
   };
 }
 
+/**
+ * The peer answered with a JSON-RPC error. The turn failed, but the answer
+ * proves the endpoint is reachable, so routing must keep it.
+ */
+export class A2APeerError extends Error {
+  readonly code: number | string | undefined;
+
+  constructor(message: string, code?: number | string) {
+    super(message);
+    this.name = "A2APeerError";
+    this.code = code;
+  }
+}
+
 function jsonRpcErrorMessage(error: A2AJsonRpcError): string {
   const message = typeof error.message === "string" && error.message.trim()
     ? error.message.trim()
@@ -392,7 +406,8 @@ export async function invokeA2AHttpEndpoint(
     throw new Error(`A2A endpoint ${endpointUrl} did not return a JSON-RPC response.`);
   }
   if (payload.error) {
-    throw new Error(jsonRpcErrorMessage(payload.error));
+    const code = typeof payload.error.code === "number" || typeof payload.error.code === "string" ? payload.error.code : undefined;
+    throw new A2APeerError(jsonRpcErrorMessage(payload.error), code);
   }
 
   return resultFromPeer(endpointUrl, payload.result);

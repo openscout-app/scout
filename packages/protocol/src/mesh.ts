@@ -3,7 +3,10 @@ import type { AdvertiseScope, MetadataMap, ScoutId } from "./common.js";
 export const OPENSCOUT_MESH_PROTOCOL_VERSION = 1;
 // mesh/1 requires end-to-end Scout peer proofs; mesh/0 silently lost provenance.
 export const OPENSCOUT_IROH_MESH_ALPN = "openscout/mesh/1";
+/** The relay a host bridge holds its outbound connection to: the bridge's transport, not a connector URL. */
 export const DEFAULT_OPENSCOUT_MESH_RELAY_URL = "https://mcp.oscout.net";
+/** The hosted MCP endpoint people add as a connector. The relay origin above still accepts clients as a legacy origin. */
+export const OPENSCOUT_HOSTED_MCP_URL = "https://mcp.openscout.app";
 export const DEFAULT_OPENSCOUT_MESH_RENDEZVOUS_URL = "https://mesh.oscout.net";
 export const DEFAULT_OPENSCOUT_MOBILE_PAIRING_RELAY_URL = "wss://mesh.oscout.net/v1/relay";
 
@@ -55,6 +58,19 @@ export type TrustedPeerTier = "observe" | "control";
 
 export type TrustedPeerGrantChannel = "sas" | "github" | "ssh";
 
+/**
+ * A trusted key on hold: its node now proves another trusted key, so this one
+ * is not used to send or to authenticate. It is kept so the operator can
+ * restore it or revoke it.
+ */
+export interface TrustedPeerHold {
+  at: number;
+  /** The node's key in use when this one was put on hold. */
+  inUseKeyId: string;
+  /** The peer presented the other key, or the node was trusted again under it. */
+  reason: "presented-other-key" | "re-enrolled";
+}
+
 // A peer this node has enrolled into its trust cone (see
 // docs/proposals/mesh-trust-cone.md §6). All enrollment channels produce the
 // same artifact; revocation is soft via `revokedAt`.
@@ -80,6 +96,8 @@ export interface TrustedPeerRecord {
    * enrollment. Absent for Tailscale-path peers and pre-P1.5 enrollments.
    */
   tlsSpkiFingerprint?: string;
+  /** Set while the key is on hold. Revocation is separate (`revokedAt`). */
+  hold?: TrustedPeerHold;
   metadata?: MetadataMap;
 }
 

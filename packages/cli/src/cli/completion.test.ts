@@ -64,8 +64,8 @@ test("flags, arity, inline values, cursor and literal boundary are respected", a
   expect(await f.query(["install", "--version", ""])).toEqual([]);
   expect(await f.query(["send", "--wait", "--tr"])).toEqual(["--tracked"]);
   expect(await f.query(["--json", "search", "--harness", "codex", "q"])).toEqual(["query"]);
-  expect(await f.query(["--instance", "dev", "ex"])).toEqual(["extensions"]);
-  expect(await f.query(["--instance=dev", "ex"])).toEqual(["extensions"]);
+  expect(await f.query(["--instance", "dev", "ext"])).toEqual(["extensions"]);
+  expect(await f.query(["--instance=dev", "ext"])).toEqual(["extensions"]);
   expect(await f.query(["search", "--harness", ""])).toEqual([]);
   expect(await f.query(["search", "--harness=co"])).toEqual([]);
   expect(await f.query(["search", "--", ""])).toEqual([]);

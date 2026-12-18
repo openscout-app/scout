@@ -248,6 +248,13 @@ function parseSseFrame(frame: string): { event: string; data: string } | undefin
   return { event, data: dataLines.join("\n") };
 }
 
+interface StatusMirrorCloseInfo {
+  leaseExpired: boolean;
+  opened: boolean;
+  receivedFrames: boolean;
+  failed: boolean;
+}
+
 function startStatusMirror(args: {
   peerUrl: string;
   invocation: InvocationRequest;
@@ -258,14 +265,21 @@ function startStatusMirror(args: {
   currentFlight?: () => FlightRecord | undefined;
   peerFetch: MeshPeerFetch;
   durationMs: number;
-  onClose?: () => void;
+  onClose?: (info: StatusMirrorCloseInfo) => void;
 }): StatusMirrorHandle {
   const controller = new AbortController();
   let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+  let leaseExpired = false;
+  let opened = false;
+  let receivedFrames = false;
+  let failed = false;
   const onAbort = () => { void reader?.cancel().catch(() => undefined); };
   controller.signal.addEventListener("abort", onAbort, { once: true });
   // Observation leases rotate fairly. This never cancels the authority's work.
-  const timer = setTimeout(() => controller.abort(), args.durationMs);
+  const timer = setTimeout(() => {
+    leaseExpired = true;
+    controller.abort();
+  }, args.durationMs);
   timer.unref?.();
   const baseUrl = args.peerUrl.replace(/\/$/, "");
   const streamPath = (prefix: string) =>
@@ -301,9 +315,11 @@ function startStatusMirror(args: {
         });
       }
       if (!response.ok || !response.body || controller.signal.aborted) {
+        if (!controller.signal.aborted) failed = true;
         await response.body?.cancel();
         return;
       }
+      opened = true;
       reader = response.body.getReader();
       const decoder = new TextDecoder();
       let buffer = "";
@@ -322,6 +338,7 @@ function startStatusMirror(args: {
           bufferedBytes -= frameBytes;
           if (frameBytes > MAX_SSE_FRAME_BYTES) throw new Error("Peer status frame exceeds the observation buffer");
           const parsed = parseSseFrame(frame);
+          if (parsed) receivedFrames = true;
           let data: unknown;
           try { data = parsed ? JSON.parse(parsed.data) : undefined; } catch { data = undefined; }
           if (parsed?.event === "snapshot") {
@@ -348,13 +365,14 @@ function startStatusMirror(args: {
     } catch {
       // Network/storage failures leave the durable acknowledgement pending for
       // observation recovery. Never resubmit an acknowledged invocation.
+      if (!leaseExpired) failed = true;
     } finally {
       clearTimeout(timer);
       controller.signal.removeEventListener("abort", onAbort);
       controller.abort();
       await reader?.cancel().catch(() => undefined);
       reader?.releaseLock();
-      args.onClose?.();
+      args.onClose?.({ leaseExpired, opened, receivedFrames, failed });
     }
   })();
   return { stop: () => controller.abort() };
@@ -445,9 +463,25 @@ export function createPeerDeliveryWorker(
       currentFlight: () => deps.flightForInvocation?.(invocation.id),
       peerFetch,
       durationMs: cfg.statusMirrorLeaseMs,
-      onClose: () => {
+      onClose: (info) => {
         if (statusMirrors.get(deliveryId) !== handle) return;
         statusMirrors.delete(deliveryId);
+        if (info.leaseExpired && info.opened && !info.failed) {
+          // Healthy lease rotation: reset retry state so the next tick reconnects immediately.
+          mirrorRetries.delete(deliveryId);
+          return;
+        }
+        if (info.opened && info.receivedFrames && !info.failed) {
+          // Healthy stream ended cleanly after delivering frames: reset attempts so we don't
+          // escalate to 60s backoff, while keeping a short minimum delay against hot-spinning.
+          mirrorRetries.delete(deliveryId);
+          mirrorRetries.set(deliveryId, {
+            attempts: 0,
+            nextAt: now() + Math.min(cfg.initialBackoffMs, cfg.tickIntervalMs),
+          });
+          if (mirrorRetries.size > 1024) mirrorRetries.delete(mirrorRetries.keys().next().value!);
+          return;
+        }
         const attempts = (mirrorRetries.get(deliveryId)?.attempts ?? 0) + 1;
         mirrorRetries.delete(deliveryId);
         mirrorRetries.set(deliveryId, { attempts, nextAt: now() + nextBackoffMs(attempts, cfg) });

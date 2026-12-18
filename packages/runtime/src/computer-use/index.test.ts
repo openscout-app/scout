@@ -5,15 +5,18 @@ import {
   COMPUTER_PROGRAMMATIC_DIR,
   COMPUTER_USER_DIR,
   computerProgrammaticRoot,
+  createComputerRuntimeRequest,
   createScoutComputerClient,
   defaultAgentCapabilityTokenPath,
   DRIVE_NOTE_MAX_CHARACTERS,
+  HOSTS_COMPUTER_RPC_ROUTE,
   normalizeDriveNoteLine,
   withAgentCapabilityToken,
   type ComputerAgentCall,
   type ComputerRuntimeAnswer,
   type ScoutComputerClient,
 } from "./index.ts";
+import { ScoutBrokerHttpError } from "../broker-api.js";
 
 const LEASE = "drive_20261130_ab12cd34";
 const TOKEN = "tok-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
@@ -566,5 +569,61 @@ describe("scout computer status", () => {
       pid: 58903,
     });
     expect(status.build?.detail).toContain("predates the installed app bundle");
+  });
+
+  test("createComputerRuntimeRequest routes through /v1/hosts/computer/rpc when host is set", async () => {
+    const calls: Array<{ baseUrl: string; path: string; method?: string; body?: unknown }> = [];
+    const request = createComputerRuntimeRequest({
+      host: "remote-mac",
+      brokerUrl: "http://127.0.0.1:43110",
+      requestJson: (async (baseUrl: string, path: string, init?: { method?: string; body?: unknown }) => {
+        calls.push({ baseUrl, path, method: init?.method, body: init?.body });
+        const rpc = init?.body as { route?: string; body?: Record<string, unknown> };
+        if (rpc.route === "GET /capabilities") {
+          return { status: 200, body: { reachable: true, leased: true, methods: ["windows.order", "drive.begin", "pointer.click"] } };
+        }
+        if (rpc.route === "POST /click") {
+          return { status: 409, body: { error: "lease_pending", detail: "Waiting for operator approval." } };
+        }
+        if (rpc.route === "POST /windows/order") {
+          throw new ScoutBrokerHttpError(403, HOSTS_COMPUTER_RPC_ROUTE, JSON.stringify({ error: "host_not_trusted", detail: "Not enrolled." }), "host_not_trusted");
+        }
+        return { status: 200, body: { ok: true } };
+      }) as NonNullable<Parameters<typeof createComputerRuntimeRequest>[0]>["requestJson"],
+    });
+
+    const caps = await request("GET", "/capabilities");
+    expect(caps).toEqual({
+      status: 200,
+      body: { reachable: true, leased: true, methods: ["windows.order", "drive.begin", "pointer.click"] },
+    });
+    expect(calls[0]).toMatchObject({
+      baseUrl: "http://127.0.0.1:43110",
+      path: HOSTS_COMPUTER_RPC_ROUTE,
+      method: "POST",
+      body: { host: "remote-mac", route: "GET /capabilities" },
+    });
+
+    const pending = await request("POST", "/click", { leaseId: LEASE, driveToken: TOKEN, x: 10, y: 20 });
+    expect(pending).toEqual({ status: 409, body: { error: "lease_pending", detail: "Waiting for operator approval." } });
+    expect(calls[1]?.body).toMatchObject({
+      host: "remote-mac",
+      route: "POST /click",
+      body: { leaseId: LEASE, driveToken: TOKEN, x: 10, y: 20 },
+    });
+
+    const untrusted = await request("POST", "/windows/order", {});
+    expect(untrusted).toEqual({ status: 403, body: { error: "host_not_trusted", detail: "Not enrolled." } });
+
+    // Full client with { host: "remote-mac" } uses the proxied request and skips local WebSocket agent calls in status().
+    const client = createScoutComputerClient({
+      host: "remote-mac",
+      keepAliveIntervalMs: 0,
+      runtimeRequestImpl: request,
+    });
+    const status = await client.status();
+    expect(status.available).toBe(true);
+    expect(status.agentConnected).toBe(true);
+    expect(status.permissions).toBeUndefined();
   });
 });

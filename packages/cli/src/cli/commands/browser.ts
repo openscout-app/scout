@@ -9,15 +9,23 @@ import {
   type BrowserScreenSpace,
   type BrowserSurfaceMode,
 } from "@openscout/protocol";
-import { createDefaultBrowserRouter, type BrowserRouter } from "@openscout/runtime";
+import {
+  createDefaultBrowserRouter,
+  createScoutCompanionAdapter,
+  createScoutNativeBrowserAdapter,
+  setupScoutChromeProfile,
+  type BrowserRouter,
+  type ScoutProfileSetupReport,
+} from "@openscout/runtime";
 import type { ScoutCommandContext } from "../context.ts";
 import { ScoutCliError } from "../errors.ts";
 
-const BROWSER_HELP = `scout browser — Scout Computer's real non-headless browser surface (companion, managed Chrome, Safari, browser-use)
+const BROWSER_HELP = `scout browser — Scout Computer's real non-headless browser surface (normal Chrome, companion, Safari, browser-use)
 
 Usage:
   scout browser status [--json]
   scout browser profiles [--json]
+  scout browser setup [--dry-run] [--profile <dir>] [--json]
   scout browser open <url> [--direct | --screen <agent|live>] [--no-pip] [--profile <name>] [--profile-scope <scout-scoped|personal|managed>] [--allow-personal-profile] [--adapter <id>] [--mode <companion|managed|regular|remote>] [--new-tab] [--background] [--allow-origin <origin>] [--json]
   scout browser tabs [--profile <name>] [--adapter <id>] [--json]
   scout browser snapshot [--profile <name>] [--tab <id>] [--adapter <id>] [--url <url>] [--json]
@@ -30,13 +38,27 @@ Usage:
 
 Adapters (default order: scout-companion -> scout-desktop -> scout-native -> scout-safari -> browser-use):
   scout-desktop     Browser tabs in Scout Desktop, over the app's local relay (the person sees and can take over).
-  scout-native      Normal Chrome (--mode regular: default Scout-scoped --profile-directory=Scout, or permitted personal profile with --allow-personal-profile; supports opt-in chrome://inspect/#remote-debugging) and isolated managed CDP on distinct non-personal Chromium bundles (Canary/Chromium/Brave).
-  scout-companion   Scout Browser Companion MV3 extension on signed-in Chrome/Safari tabs (CSS selectors only; active tab).
+  scout-native      Opens pages in normal Google Chrome (--mode regular): the Scout profile by default, or a personal profile with --allow-personal-profile. Also isolated managed CDP when a separate Chromium-family browser happens to be installed (optional).
+  scout-companion   Scout Browser Companion extension: drives the Chrome profile it is installed and set up in (the Scout profile, or one of yours on purpose). Regular-mode actions go to it when it is connected there.
   scout-safari      Direct macOS Safari tab control and DOM inspection (CSS selectors only; requires Safari Developer > Allow JavaScript from Apple Events).
   browser-use       External browser-use CLI behind Scout's lease and origin policy.
 
+Normal Chrome (two modes):
+  Scout profile     Default. A dedicated 'Scout' profile inside Chrome's own User Data folder, next to your profiles.
+                    The Scout Browser Companion extension, installed in that profile only, drives its tabs.
+  Your profile      Only on purpose: --profile <Default|Profile N> with --allow-personal-profile (or a personal-profile lease),
+                    and only in a profile where you installed the extension and chose "This is my own profile". No cookies are copied.
+  Scout never launches Google Chrome with a separate --user-data-dir: that takes over Chrome's Dock icon.
+
+Setup (once):
+  \`scout browser setup --dry-run\` checks Chrome, the Scout profile, the companion bridge and the extension, and changes nothing.
+  \`scout browser setup\` creates the Scout profile if needed and, while the extension is missing, opens a Scout profile window.
+  In that window: chrome://extensions > Developer mode > Load unpacked > the extension's dist/ folder, then choose
+  "This is Scout's profile" on the page it opens. Setup is idempotent: run it again to check.
+  Until then, open still works in the Scout profile; snapshot, click and the rest say what is missing.
+
 Profiles:
-  \`scout browser profiles\` lists normal Chrome profiles (classified as scout-scoped vs personal) alongside any isolated managed Chrome profiles. Normal Chrome defaults to the Scout-scoped profile ('Scout') and requires \`--allow-personal-profile\` (or a personal-profile lease) for personal profiles.
+  \`scout browser profiles\` lists normal Chrome profiles (scout-scoped vs personal) alongside any isolated managed Chrome profiles.
 
 Screen / direct mode:
   Managed Chrome defaults to Scout Computer's off-screen Virtual Agent Space (\`--screen agent\`) when connected, and degrades to direct CDP when Scout Computer is offline.
@@ -75,6 +97,7 @@ function parseFlags(args: string[]): {
   newTab?: boolean;
   scope?: "tab" | "browser";
   allowOrigins: string[];
+  dryRun: boolean;
   help: boolean;
 } {
   const positional: string[] = [];
@@ -98,6 +121,7 @@ function parseFlags(args: string[]): {
   let background: boolean | undefined;
   let newTab: boolean | undefined;
   let scope: "tab" | "browser" | undefined;
+  let dryRun = false;
   let help = false;
 
   const takeValue = (index: number, flag: string): [string, number] => {
@@ -113,6 +137,7 @@ function parseFlags(args: string[]): {
     const arg = args[i] ?? "";
     if (arg === "--help" || arg === "-h") { help = true; continue; }
     if (arg === "--json") continue;
+    if (arg === "--dry-run") { dryRun = true; continue; }
     if (arg === "--mobile") { mobile = true; continue; }
     if (arg === "--reset") { reset = true; continue; }
     if (arg === "--background") { background = true; continue; }
@@ -215,13 +240,44 @@ function parseFlags(args: string[]): {
     }
     screen = "live";
   }
-  return { positional, adapter, mode, screen, pip, profile, profileScope, allowPersonalProfile, url, tabId, label, outputPath, width, height, mobile, reset, background, newTab, scope, allowOrigins, help };
+  return { positional, adapter, mode, screen, pip, profile, profileScope, allowPersonalProfile, url, tabId, label, outputPath, width, height, mobile, reset, background, newTab, scope, allowOrigins, dryRun, help };
 }
+
+export type ScoutProfileSetupRunner = (options: { dryRun: boolean; profile?: string }) => Promise<ScoutProfileSetupReport>;
+
+const STEP_LABELS: Record<string, string> = {
+  chrome: "Google Chrome",
+  profile: "Scout profile",
+  bridge: "Companion bridge",
+  extension: "Extension",
+};
+
+function renderSetupReport(report: ScoutProfileSetupReport): string {
+  const state = report.ok
+    ? (report.dryRun ? "has nothing blocking it" : "is ready to drive")
+    : "is not set up yet";
+  const lines = [
+    `${report.dryRun ? "Dry run: " : ""}Chrome profile '${report.profileDirectory}' ${state}`,
+    ...report.steps.map((step) => `  ${(STEP_LABELS[step.id] ?? step.id).padEnd(18)} ${step.status.padEnd(13)} ${step.detail}`),
+  ];
+  if (report.openedWindow) lines.push("", "Opened a Scout profile window to do the next step in.");
+  if (report.next) lines.push("", `Next: ${report.next}`);
+  return lines.join("\n");
+}
+
+const defaultScoutProfileSetup: ScoutProfileSetupRunner = (options) => setupScoutChromeProfile({
+  native: createScoutNativeBrowserAdapter(),
+  companion: createScoutCompanionAdapter(),
+  dryRun: options.dryRun,
+  profile: options.profile,
+  extensionDir: process.env.SCOUT_BROWSER_COMPANION_DIR,
+});
 
 export async function runBrowserCommand(
   context: ScoutCommandContext,
   args: string[],
   router: BrowserRouter = createDefaultBrowserRouter(),
+  setupScoutProfile: ScoutProfileSetupRunner = defaultScoutProfileSetup,
 ): Promise<void> {
   const subcommand = args[0];
   if (!subcommand || subcommand === "help" || subcommand === "--help" || subcommand === "-h") {
@@ -252,6 +308,13 @@ export async function runBrowserCommand(
         return `${a.id.padEnd(16)} ${state.padEnd(12)} ${extra}`.trimEnd();
       }).join("\n"),
     );
+    return;
+  }
+
+  if (subcommand === "setup") {
+    const report = await setupScoutProfile({ dryRun: parsed.dryRun, profile: parsed.profile });
+    context.output.writeValue(report, () => renderSetupReport(report));
+    if (!report.ok && !report.dryRun) process.exitCode = 1;
     return;
   }
 
@@ -295,7 +358,7 @@ export async function runBrowserCommand(
   };
   const action = actionMap[subcommand];
   if (!action) {
-    throw new ScoutCliError(`unknown browser subcommand: ${subcommand} (try: scout browser status|profiles|open|tabs|snapshot|click|fill|resize|screenshot|run|close)`);
+    throw new ScoutCliError(`unknown browser subcommand: ${subcommand} (try: scout browser status|profiles|setup|open|tabs|snapshot|click|fill|resize|screenshot|run|close)`);
   }
 
   const request: BrowserActionRequest = {

@@ -114,6 +114,15 @@ export type PermissionResolvedNoticeInput = {
   via?: string;
 };
 
+/** A trusted mesh key went on hold: its machine now proves another trusted key. */
+export type MeshKeyHeldInput = {
+  /** One line for the operator (`meshKeyHeldNotice`). */
+  text: string;
+  nodeId?: string;
+  heldKeyId: string;
+  inUseKeyId: string;
+};
+
 export type BrokerOperatorAttentionServiceOptions = {
   nodeId: string;
   systemActorId: string;
@@ -151,10 +160,52 @@ export class BrokerOperatorAttentionService {
   queueDeliveryIssue(input: OperatorDeliveryIssueInput): void {
     void this.recordDeliveryIssue(input).catch((error) => {
       this.options.warn?.(
-        `[openscout-runtime] failed to notify operator about delivery issue: ${
+        `[openscout-runtime] failed to record delivery issue: ${
           error instanceof Error ? error.message : String(error)
         }`,
       );
+    });
+  }
+
+  /** Tell the operator once, quietly: one line in the system channel, no push. */
+  queueMeshKeyHeld(input: MeshKeyHeldInput): void {
+    void this.recordMeshKeyHeld(input).catch((error) => {
+      this.options.warn?.(
+        `[openscout-runtime] failed to tell the operator about a held mesh key: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      );
+    });
+  }
+
+  async recordMeshKeyHeld(input: MeshKeyHeldInput): Promise<void> {
+    await this.options.ensureBrokerActorForDelivery(this.options.operatorActorId);
+    const conversation = await this.options.ensureBrokerDeliveryConversation({
+      requesterId: this.options.systemActorId,
+      channel: "system",
+    });
+    await this.options.postConversationMessage({
+      id: this.options.createId("msg"),
+      conversationId: conversation.id,
+      actorId: this.options.systemActorId,
+      originNodeId: this.options.nodeId,
+      class: "system",
+      body: input.text,
+      audience: {
+        notify: [this.options.operatorActorId],
+        reason: "mention",
+      },
+      visibility: this.options.messageVisibilityForConversation(conversation),
+      policy: "durable",
+      createdAt: this.now(),
+      metadata: {
+        source: "broker",
+        operatorAttention: "mesh_key_held",
+        ...(input.nodeId ? { nodeId: input.nodeId } : {}),
+        heldKeyId: input.heldKeyId,
+        inUseKeyId: input.inUseKeyId,
+        itemId: `mesh-key-held:${input.heldKeyId}`,
+      },
     });
   }
 
@@ -452,9 +503,6 @@ export class BrokerOperatorAttentionService {
   async recordDeliveryIssue(input: OperatorDeliveryIssueInput): Promise<void> {
     await this.recordOriginDeliveryIssue(input);
 
-    // The originating conversation already tells the operator the truth. The
-    // system lane exists to draw operator attention to failures reported by
-    // other actors; duplicating the operator's own failure there is noise.
     if (input.requesterId === this.options.operatorActorId) {
       return;
     }
@@ -476,16 +524,11 @@ export class BrokerOperatorAttentionService {
       originNodeId: this.options.nodeId,
       class: "system",
       body: detail,
-      audience: {
-        notify: [this.options.operatorActorId],
-        reason: "mention",
-      },
       visibility: this.options.messageVisibilityForConversation(conversation),
       policy: "durable",
       createdAt: this.now(),
       metadata: {
         source: "broker",
-        operatorAttention: "delivery_issue",
         deliveryIssueKind: input.kind,
         requestId: input.requestId,
         requesterId: input.requesterId,
@@ -494,47 +537,6 @@ export class BrokerOperatorAttentionService {
         itemId,
       },
     });
-
-    const notification = {
-      v: 1 as const,
-      view: "text" as const,
-      itemId,
-      sender: {
-        name: targetLabel,
-        agentId: input.requesterId,
-      },
-      level: "active" as const,
-      createdAt: this.now(),
-      title: `Delivery issue · ${targetLabel}`,
-      body: detail,
-      route: {
-        open: "inbox" as const,
-        conversationId: conversation.id,
-        messageId,
-      },
-    };
-    const result = await this.options.broadcastApnsAlertToActiveMobileDevices({
-      title: "Scout delivery needs attention",
-      body: "Open Scout for details.",
-      sound: "default",
-      urgency: "interrupt",
-      threadId: "scout.delivery",
-      payload: {
-        destination: "inbox",
-        itemId,
-        kind: "delivery_issue",
-        messageId,
-        conversationId: conversation.id,
-        requestId: input.requestId,
-        requesterId: input.requesterId,
-        requesterNodeId: input.requesterNodeId,
-        targetLabel,
-        reason: input.kind,
-      },
-      notification,
-    });
-
-    this.warnForBroadcastResult(result);
   }
 
   private async recordOriginDeliveryIssue(input: OperatorDeliveryIssueInput): Promise<void> {
@@ -553,10 +555,9 @@ export class BrokerOperatorAttentionService {
       class: "status",
       body: input.detail.trim(),
       replyToMessageId,
-      audience: {
-        notify: [input.requesterId],
-        reason: "mention",
-      },
+      ...(input.requesterId === this.options.operatorActorId ? {} : {
+        audience: { notify: [input.requesterId], reason: "mention" as const },
+      }),
       visibility: this.options.messageVisibilityForConversation(conversation),
       policy: "durable",
       createdAt: this.now(),
@@ -584,7 +585,7 @@ export class BrokerOperatorAttentionService {
     }
     for (const failure of result.failures) {
       this.options.warn?.(
-        `[openscout-runtime] failed to send operator delivery issue push to ${failure.deviceId} (${failure.tokenSuffix}): ${failure.reason ?? failure.status ?? "unknown"}`,
+        `[openscout-runtime] failed to send operator push to ${failure.deviceId} (${failure.tokenSuffix}): ${failure.reason ?? failure.status ?? "unknown"}`,
       );
     }
   }

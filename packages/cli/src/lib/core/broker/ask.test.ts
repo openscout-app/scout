@@ -109,6 +109,16 @@ describe("buildScoutAskRoute", () => {
     });
   });
 
+  test("a bare native UUID uses the exact session route while explicit agent selectors keep their meaning", () => {
+    const id = "019251b8-10cf-7abc-a123-000000000001";
+    const route = (to: string) => buildScoutAskRoute({ to, currentDirectory: "." });
+    expect(route(id)).toEqual(route(`session:${id}`));
+    expect(route(`@${id}`)).toEqual({ kind: "agent_label", label: id });
+    expect(route(`agent:${id}`)).toEqual({ kind: "agent_label", label: id });
+    expect(route(`id:${id}`)).toEqual({ kind: "agent_id", agentId: id });
+    expect(route(id.slice(0, 8))?.kind).toBe("agent_label");
+  });
+
   test("routes a copied session address to that exact host-scoped session", () => {
     expect(buildScoutAskRoute({
       to: "sess.6773faf3c863ce885044@arts-mini",
@@ -214,5 +224,34 @@ describe("buildScoutAskReceipt", () => {
     });
     expect(receipt.ok).toBe(true);
     expect(receipt.error).toBeUndefined();
+  });
+
+  test("buildScoutAskRoute preserves host and raw logical projectPath on runtime_profile routes", () => {
+    expect(buildScoutAskRoute({
+      to: "",
+      runtimeProfile: "opus",
+      projectPath: "example-org/demo-repo",
+      host: "peer-box",
+      currentDirectory: "/tmp/local-checkout",
+      reasoningEffort: "high",
+    })).toEqual({
+      kind: "runtime_profile",
+      profile: "opus",
+      projectPath: "example-org/demo-repo",
+      reasoningEffort: "high",
+      host: "peer-box",
+    });
+
+    expect(buildScoutAskRoute({
+      to: "",
+      runtimeProfile: "opus",
+      host: "peer-box",
+      currentDirectory: "/tmp/local-checkout",
+    })).toEqual({
+      kind: "runtime_profile",
+      profile: "opus",
+      projectPath: "/tmp/local-checkout",
+      host: "peer-box",
+    });
   });
 });

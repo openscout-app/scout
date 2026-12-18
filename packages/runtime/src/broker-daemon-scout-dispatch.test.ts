@@ -4,7 +4,7 @@ import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } f
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { namedChannelNaturalKey } from "@openscout/protocol";
+import { namedChannelNaturalKey, type ScoutDispatchRecord } from "@openscout/protocol";
 
 import { createBrokerDaemonTestHarness } from "./test-helpers/broker-daemon-harness.test";
 
@@ -97,6 +97,31 @@ describe("broker daemon Scout dispatch", () => {
     expect(scoutMessages).toHaveLength(1);
     expect(scoutMessages[0].message?.class).toBe("system");
     expect(scoutMessages[0].message?.metadata?.scoutDispatch?.id).toBe(dispatchEntries[0].dispatch?.id);
+  }, 15_000);
+
+  test("keeps an ask that was refused before it had an invocation, once per request", async () => {
+    const harness = await broker.startBroker();
+    const ask = (requestId: string, rest: object) => broker.postJsonStatus(harness.baseUrl, "/v1/deliver", {
+      requestId, requesterId: "grok.reviewer", body: `Review ${requestId}.`, intent: "consult", ...rest,
+    });
+    const badPath = { target: { kind: "project_path", projectPath: "/work/overview" }, execution: { harness: "claude", model: "gpt-6-astra" } };
+    const first = await ask("bad-path", badPath);
+    expect(first.status).toBe(400);
+    await ask("bad-path", badPath);
+    const unknown = await ask("no-agent", { target: { kind: "agent_label", label: "@ghost-target" } });
+    expect(unknown.status).toBe(422);
+    // An unroutable FYI is kept too, marked so it is not taken for an ask.
+    await ask("fyi", { ...badPath, intent: "tell" });
+
+    const { dispatches } = await broker.getJson<{ dispatches: ScoutDispatchRecord[] }>(harness.baseUrl, "/v1/dispatches");
+    expect(dispatches.map((dispatch) => [dispatch.kind, dispatch.requesterId, dispatch.request])).toEqual([
+      [expect.any(String), "grok.reviewer", expect.objectContaining({ requestId: "fyi", intent: "tell" })],
+      ["unknown", "grok.reviewer", { requestId: "no-agent", intent: "consult", body: "Review no-agent." }],
+      ["failed", "grok.reviewer", { requestId: "bad-path", intent: "consult", body: "Review bad-path.", projectPath: "/work/overview", harness: "claude", model: "gpt-6-astra" }],
+    ]);
+    expect(dispatches[2]!.detail).toContain("/work/overview does not exist");
+    // The caller already has the request text.
+    expect(JSON.stringify(unknown.body)).not.toContain("Review no-agent.");
   }, 15_000);
 
   test("emits scout dispatch without a message when the invocation carries no conversation", async () => {

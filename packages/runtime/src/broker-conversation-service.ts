@@ -1,9 +1,11 @@
 import {
+  AGENT_THREADING_METADATA_KEY,
   CHANNEL_ID_PREFIX,
   conversationNaturalKey,
   conversationsWithNaturalKey,
   directChannelNaturalKey,
   namedChannelNaturalKey,
+  parseAgentThreading,
   stableChannelId,
   systemChannelNaturalKey,
   type ActorIdentity,
@@ -196,6 +198,10 @@ export class BrokerConversationService {
              time. */
           ...(isOperatorTitled(current?.metadata)
             ? { titleSource: current!.metadata!.titleSource, titleSetAt: current!.metadata!.titleSetAt }
+            : {}),
+          /* The DM's agent-threading choice is the operator's too. */
+          ...(parseAgentThreading(current?.metadata?.[AGENT_THREADING_METADATA_KEY])
+            ? { [AGENT_THREADING_METADATA_KEY]: parseAgentThreading(current!.metadata![AGENT_THREADING_METADATA_KEY]) }
             : {}),
         },
       };

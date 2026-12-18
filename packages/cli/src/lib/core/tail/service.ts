@@ -1,5 +1,5 @@
 import { createTRPCClient, createWSClient, wsLink } from "@trpc/client";
-import type { BrokerRouter } from "@openscout/runtime/client";
+import { requestScoutBrokerJson, type BrokerRouter } from "@openscout/runtime/client";
 import type { TailEvent, TailEventKind } from "@openscout/runtime/harnesses";
 
 import { resolveScoutBrokerUrl } from "../broker/service.ts";
@@ -14,6 +14,8 @@ export type ScoutTailRecentOptions = {
   query?: string;
   transcripts?: boolean;
   plain?: boolean;
+  /** Optional remote node id: proxies through the local broker's `/v1/tail/recent?nodeId=...` to `/v1/mesh/tail/recent`. */
+  nodeId?: string;
   baseUrl?: string;
 };
 
@@ -51,7 +53,24 @@ function createTailClient(baseUrl: string) {
 export async function readScoutTailEvents(
   options: ScoutTailRecentOptions = {},
 ): Promise<ScoutTailRecentResult> {
-  const { trpc, wsClient } = createTailClient(options.baseUrl ?? resolveScoutBrokerUrl());
+  const baseUrl = options.baseUrl ?? resolveScoutBrokerUrl();
+  if (options.nodeId?.trim()) {
+    const params = new URLSearchParams();
+    params.set("nodeId", options.nodeId.trim());
+    if (options.limit !== undefined) params.set("limit", String(options.limit));
+    if (options.sessionId) params.set("sessionId", options.sessionId);
+    if (options.project) params.set("project", options.project);
+    if (options.cwd) params.set("cwd", options.cwd);
+    if (options.query) params.set("query", options.query);
+    if (options.transcripts) params.set("transcripts", "true");
+    if (options.plain) params.set("plain", "true");
+    for (const source of options.sources ?? []) params.append("sources", source);
+    for (const kind of options.kinds ?? []) params.append("kinds", kind);
+    return requestScoutBrokerJson<ScoutTailRecentResult>(baseUrl, `/v1/tail/recent?${params.toString()}`, {
+      signal: AbortSignal.timeout(10_000),
+    });
+  }
+  const { trpc, wsClient } = createTailClient(baseUrl);
   try {
     return await trpc.tail.recent.query({
       limit: options.limit,

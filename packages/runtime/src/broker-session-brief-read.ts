@@ -2,7 +2,7 @@ import { constants } from "node:fs";
 import { open, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, isAbsolute, relative, resolve, sep } from "node:path";
-import { redactSecrets } from "@openscout/agent-sessions";
+import { codexTaskCompleteError, redactSecrets } from "@openscout/agent-sessions";
 import { classifyClaudeCodePrompt } from "@openscout/agent-sessions/adapters/claude-code/prompt-markup";
 import { classifyCodexPrompt } from "@openscout/agent-sessions/adapters/codex/prompt-markup";
 import {
@@ -1170,8 +1170,8 @@ function projectTranscriptBrief(input: {
           turnOpen = false;
           openQuestions.clear();
           if (evType === "task_complete") {
-            lastStepFailed = false;
-            lastFatalErrorText = null;
+            lastFatalErrorText = codexTaskCompleteError(payload);
+            lastStepFailed = lastFatalErrorText !== null;
           }
         } else if (evType === "error") {
           turnOpen = false;

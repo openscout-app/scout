@@ -1,4 +1,4 @@
-import type { CrewWhoAmISummary } from "@openscout/protocol";
+import { scoutNodeMatchesSessionHost, type CrewWhoAmISummary } from "@openscout/protocol";
 import {
   buildCrewWhoAmISummary,
   checkCrewState,
@@ -43,7 +43,12 @@ export function createCliCrewReachabilityChecker(options: {
         const match = overview.machines.find(
           (machine) => machine.host.toLowerCase() === key
             || machine.nodeId.toLowerCase() === key
-            || machine.nodeName?.toLowerCase() === key,
+            || machine.nodeName?.toLowerCase() === key
+            || scoutNodeMatchesSessionHost({
+              id: machine.nodeId,
+              name: machine.nodeName ?? undefined,
+              hostName: machine.host,
+            }, host),
         );
         if (!match) {
           return {

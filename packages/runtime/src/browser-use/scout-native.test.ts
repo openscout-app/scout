@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  buildClickScript,
   buildScoutBrowserContext,
   buildScoutBrowserContextScript,
   chromeBundleIdFor,
@@ -24,6 +25,7 @@ import {
   resolveChromeBinary,
   resolveManagedChromeBinary,
   SCOUT_BROWSER_CONTEXT_COOKIE,
+  SNAPSHOT_SCRIPT,
   validateChromeProfileDirectory,
   validateManagedProfileName,
   wsUrlMatchesEndpoint,
@@ -39,6 +41,81 @@ function makeSupportDir(): { dir: string; cleanup: () => void } {
     cleanup: () => rmSync(dir, { recursive: true, force: true }),
   };
 }
+
+/** Runs a page script against form fields described by their attributes and typed value. */
+function runPageScript(script: string, fields: Array<{ tag?: string; attrs?: Record<string, string>; value: string }>) {
+  const clicked: string[] = [];
+  const elements = fields.map(({ tag = "input", attrs = {}, value }) => ({
+    tagName: tag.toUpperCase(),
+    id: attrs.id ?? "",
+    type: attrs.type ?? "text",
+    value,
+    innerText: "",
+    textContent: "",
+    getAttribute: (name: string) => attrs[name] ?? null,
+    getBoundingClientRect: () => ({ x: 0, y: 0, width: 100, height: 20 }),
+    scrollIntoView: () => {},
+    focus: () => {},
+    click: () => { clicked.push(attrs.id ?? ""); },
+  }));
+  const document = {
+    title: "Sign in",
+    readyState: "complete",
+    body: { innerText: "Sign in" },
+    activeElement: null,
+    querySelectorAll: () => elements,
+    getElementById: () => null,
+  };
+  const result = new Function("document", "getComputedStyle", "CSS", "location", "window", `return ${script}`)(
+    document,
+    () => ({ visibility: "visible", display: "block", opacity: "1" }),
+    { escape: (value: string) => value },
+    { href: "https://example.test/sign-in" },
+    { innerWidth: 800, innerHeight: 600, devicePixelRatio: 1 },
+  );
+  return { result, clicked };
+}
+
+describe("page scripts and password boxes", () => {
+  const typed = "typed-in-a-test";
+  const boxes = [
+    { name: "a password box", attrs: { id: "pw", type: "password" } },
+    { name: "a shown password", attrs: { id: "pw", type: "text", autocomplete: "section-login current-password" } },
+    { name: "a shown new password", attrs: { id: "pw", type: "text", autocomplete: "New-Password" } },
+  ];
+
+  for (const { name, attrs } of boxes) {
+    test(`the snapshot lists ${name} without its value`, () => {
+      const { result } = runPageScript(SNAPSHOT_SCRIPT, [{ attrs, value: typed }]);
+      expect(result.elements).toHaveLength(1);
+      expect(result.elements[0]).toMatchObject({ selector: "#pw", tagName: "input", value: null });
+      expect(JSON.stringify(result)).not.toContain(typed);
+    });
+
+    test(`a click neither matches nor reports what is typed in ${name}`, () => {
+      const exact = runPageScript(buildClickScript(undefined, typed), [{ attrs, value: typed }]);
+      expect(exact.result.ok).toBe(false);
+      expect(exact.clicked).toEqual([]);
+
+      const partial = runPageScript(buildClickScript(undefined, typed.slice(0, 5)), [{ attrs, value: typed }]);
+      expect(partial.result.ok).toBe(false);
+
+      const miss = runPageScript(buildClickScript(undefined, "Continue"), [{ attrs, value: typed }]);
+      expect(miss.result.ok).toBe(false);
+      expect(JSON.stringify(miss.result)).not.toContain(typed);
+    });
+  }
+
+  test("other fields keep their values, and value-labelled buttons still click", () => {
+    const fields = [
+      { attrs: { id: "email", type: "email", autocomplete: "username" }, value: "ada@example.test" },
+      { attrs: { id: "go", type: "submit" }, value: "Sign in" },
+    ];
+    const { result } = runPageScript(SNAPSHOT_SCRIPT, fields);
+    expect(result.elements.map((el: { value: string }) => el.value)).toEqual(["ada@example.test", "Sign in"]);
+    expect(runPageScript(buildClickScript(undefined, "Sign in"), fields)).toMatchObject({ result: { ok: true }, clicked: ["go"] });
+  });
+});
 
 describe("scout-native browser adapter", () => {
   test("discovers Scout and Action Chrome profiles with Scout taking precedence", async () => {

@@ -1486,4 +1486,28 @@ describe("history snapshot replay", () => {
       expect(bigAction.action.result).toBeUndefined();
     }
   });
+
+  test("ends a Codex turn as failed when task_complete carries an error", () => {
+    const line = (payload: Record<string, unknown>) => JSON.stringify({
+      timestamp: "2026-12-18T15:22:58.000Z", type: "event_msg", payload,
+    });
+    const message = "The model is not supported.";
+    const failed = { type: "task_complete", last_agent_message: null, error: { message, codex_error_info: "model_not_found" } };
+    const read = (payloads: Record<string, unknown>[]) => createHistorySessionSnapshot({
+      path: "/tmp/.codex/sessions/rollout-failed.jsonl",
+      content: payloads.map(line).join("\n"),
+    }).snapshot.turns[0]!;
+    const started = { type: "task_started", turn_id: "turn-1" };
+
+    const turn = read([started, failed]);
+    expect(turn.status).toBe("error");
+    expect(turn.blocks.map(({ block }) => block)).toEqual([expect.objectContaining({ type: "error", message })]);
+
+    // Codex may have reported the same failure in its own event already.
+    const twice = read([started, { type: "error", message }, failed]);
+    expect(twice.status).toBe("error");
+    expect(twice.blocks).toHaveLength(1);
+
+    expect(read([started, { type: "task_complete", error: null }]).status).toBe("completed");
+  });
 });
