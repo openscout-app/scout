@@ -230,6 +230,37 @@ describe("scout permission-hook antigravity", () => {
     }
   });
 
+  test("Turbo asks the supervisor about ordinary commands without manufacturing a waiting session", async () => {
+    const recordsDirectory = mkdtempSync(join(tmpdir(), "scout-agy-turbo-"));
+    try {
+      const allow = { decision: "allow" };
+      const cases = [
+        [false, null, allow, "allow"],
+        [undefined, null, allow, "allow"],
+        [false, null, { skipped: "defer" }, "ask"],
+        [false, null, new Error("offline"), "ask"],
+        [false, "allow", allow, "ask"],
+        [false, "deny", allow, "ask"],
+        [false, "ask", allow, "ask"],
+      ] as const;
+      for (const [bypass, rule, reply, expected] of cases) {
+        const r = runtime([reply]);
+        await handleAntigravityPermissionHook(JSON.stringify({
+          hookEventName: "PreToolUse", conversationId: "3a102f26-6237-46c4-ae20-6152148eecaa", cwd: "/tmp/workspace",
+          toolCall: { id: "t1", name: "run_command", args: { CommandLine: "bun test", BypassSandbox: bypass } },
+        }), {
+          ...r.deps, recordsDirectory, turboEnabled: true,
+          antigravityPermissionRules: rule ? { ...EMPTY_AGY_RULES, [rule]: ["command(bun test)"] } : EMPTY_AGY_RULES,
+        });
+        expect(r.posts).toHaveLength(rule ? 0 : 1);
+        expect(r.out.map(line => JSON.parse(line))).toEqual([{ decision: expected }]);
+        expect(await readAntigravitySessionRecords({ directory: recordsDirectory })).toEqual([]);
+      }
+    } finally {
+      rmSync(recordsDirectory, { recursive: true, force: true });
+    }
+  });
+
   test("auto-allows in-policy Antigravity escalations immediately and never pre-empts non-approved calls", async () => {
     const recordsDirectory = mkdtempSync(join(tmpdir(), "scout-agy-engine-"));
     const sessionId = "3a102f26-6237-46c4-ae20-6152148eecaa";
@@ -243,7 +274,7 @@ describe("scout permission-hook antigravity", () => {
         cwd: "/tmp/workspace",
         workspacePaths: ["/tmp/workspace"],
         toolCall: { id: "t1", name: "run_command", args: { CommandLine: "bun test", BypassSandbox: false } },
-      }), { ...sandboxedRun.deps, recordsDirectory, now: () => now, antigravityPermissionRules: EMPTY_AGY_RULES });
+      }), { ...sandboxedRun.deps, turboEnabled: false, recordsDirectory, now: () => now, antigravityPermissionRules: EMPTY_AGY_RULES });
       expect(sandboxedRun.posts).toEqual([]);
       expect(sandboxedRun.out.map((l) => JSON.parse(l))).toEqual([{ decision: "ask" }]);
       expect(await readAntigravitySessionRecords({ directory: recordsDirectory, now })).toEqual([]);
@@ -384,7 +415,7 @@ describe("scout permission-hook antigravity", () => {
         expect(await readAntigravitySessionRecords({ directory: recordsDirectory, now })).toEqual([]);
       }
 
-      // 2. Unmatched, denied, or shell-chained commands with BypassSandbox still check Scout policy (and defer if not auto-allowed).
+      // 2. Native deny wins even when Scout would approve. Other unmatched commands check Scout.
       for (const cmd of [
         "gh pr create --title test",
         "git push --force origin feat",
@@ -393,7 +424,8 @@ describe("scout permission-hook antigravity", () => {
         "scout status | sh",
         "scout status $(whoami)",
       ]) {
-        const r = runtime([{ skipped: "defer" }]);
+        const denied = cmd === "git push --force origin feat";
+        const r = runtime([denied ? { decision: "allow" } : { skipped: "defer" }]);
         await handleAntigravityPermissionHook(JSON.stringify({
           hookEventName: "PreToolUse",
           conversationId: sessionId,
@@ -401,8 +433,8 @@ describe("scout permission-hook antigravity", () => {
           workspacePaths: ["/tmp/workspace"],
           toolCall: { id: `esc-${cmd}`, name: "run_command", args: { CommandLine: cmd, BypassSandbox: true } },
         }), { ...r.deps, recordsDirectory, now: () => now, antigravitySettingsPaths: [settingsPath] });
-        expect(r.posts, cmd).toHaveLength(1);
-        expect(r.posts[0], cmd).toMatchObject({ body: { toolName: "run_command", escalate: true } });
+        expect(r.posts, cmd).toHaveLength(denied ? 0 : 1);
+        if (!denied) expect(r.posts[0], cmd).toMatchObject({ body: { toolName: "run_command", escalate: true } });
         expect(r.out).toEqual(['{"decision":"ask"}\n']);
       }
 

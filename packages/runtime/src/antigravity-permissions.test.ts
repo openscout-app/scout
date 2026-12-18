@@ -47,6 +47,10 @@ describe("readAntigravityPermissionRulesFromPaths", () => {
           ask: ["command(gh pr merge)"],
         },
       }));
+      const shared = join(dir, "config.json");
+      const grants = { allow: [], ask: ["command(git push)"], deny: ["command(sudo)"] };
+      writeFileSync(shared, JSON.stringify({ userSettings: { globalPermissionGrants: grants } }));
+      expect(readAntigravityPermissionRulesFromPaths([shared])).toEqual(grants);
       writeFileSync(malformedFile, "{ not valid json");
       writeFileSync(nonObjectFile, "[]");
       symlinkSync(userFile, symlinkFile);
@@ -74,6 +78,7 @@ describe("readAntigravityPermissionRulesFromPaths", () => {
       workspacePaths: ["/work/repo", "/work/extra"],
     });
     expect(paths).toEqual([
+      "/home/alice/.gemini/config/config.json",
       "/home/alice/.gemini/antigravity-cli/settings.json",
       "/home/alice/.gemini/settings.json",
       "/work/repo/.gemini/settings.json",
