@@ -84,6 +84,54 @@ describe("aggregateFleetProviderQuotas", () => {
       error: "ECONNREFUSED",
     });
   });
+
+  test("skips network probes for stale peers by default and probes them on ?refresh=1", async () => {
+    const now = 1_770_000_000_000;
+    const probed: string[] = [];
+    const peers: NodeDefinition[] = [
+      { id: "node.local", meshId: "mesh-1", name: "studio", advertiseScope: "mesh", registeredAt: now - 60_000 },
+      { id: "node.fresh", meshId: "mesh-1", name: "fresh", advertiseScope: "mesh", brokerUrl: "https://fresh.example:43110", registeredAt: now - 60_000, lastSeenAt: now - 30_000 },
+      { id: "node.stale", meshId: "mesh-1", name: "stale", advertiseScope: "mesh", brokerUrl: "https://stale.example:43110", registeredAt: now - 86_400_000, lastSeenAt: now - 3_600_000 },
+    ];
+    const fetchPeerQuotas = async (peer: NodeDefinition) => {
+      probed.push(peer.id);
+      return {
+        schema: "scout.provider-quotas/v1" as const,
+        generatedAt: now,
+        availability: "unknown" as const,
+        refresh: "not_requested" as const,
+        windows: [],
+        coverage: { endpointsScanned: 0, truncated: false },
+        nodeId: peer.id,
+        harnesses: [],
+      };
+    };
+
+    const fast = await aggregateFleetProviderQuotas({
+      localNodeId: "node.local",
+      endpoints: {},
+      peers,
+      url: new URL("http://local/v1/fleet/provider-quotas"),
+      now,
+      fetchPeerQuotas,
+    });
+    expect(probed).toEqual(["node.fresh"]);
+    expect(fast.hosts.find((h) => h.nodeId === "node.stale")).toMatchObject({
+      reachability: "offline",
+      error: "peer_stale_offline",
+    });
+
+    probed.length = 0;
+    await aggregateFleetProviderQuotas({
+      localNodeId: "node.local",
+      endpoints: {},
+      peers,
+      url: new URL("http://local/v1/fleet/provider-quotas?refresh=1"),
+      now,
+      fetchPeerQuotas,
+    });
+    expect(probed).toEqual(["node.fresh", "node.stale"]);
+  });
 });
 
 describe("SessionFollowupQueueService", () => {
