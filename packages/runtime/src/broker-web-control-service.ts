@@ -90,7 +90,7 @@ export type BrokerWebControlServiceOptions = {
 };
 
 const DEFAULT_WEB_PROCESS_NAME = "scout-web";
-const DEFAULT_START_POLL_TIMEOUT_MS = 15_000;
+const DEFAULT_START_POLL_TIMEOUT_MS = 65_000;
 const DEFAULT_START_POLL_INTERVAL_MS = 250;
 const DEFAULT_RESPAWN_BASE_DELAY_MS = 1_000;
 const DEFAULT_RESPAWN_MAX_DELAY_MS = 30_000;
@@ -558,6 +558,7 @@ export class BrokerWebControlService {
         }
         const deadline = Date.now() + this.startPollTimeoutMs;
         while (Date.now() < deadline) {
+          if (!isChildProcessRunning(this.webServerProcess)) break;
           if (await this.isHealthy()) {
             this.availabilityTracker.transition("web", "available", "web_healthy", {
               pid: this.webServerProcess?.pid ?? null,
@@ -851,7 +852,7 @@ export class BrokerWebControlService {
         return;
       }
       this.webServerProcess = null;
-      if (this.stopping || this.webRestartInFlight || this.intentionalStops.has(child)) {
+      if (this.stopping || this.intentionalStops.has(child)) {
         return;
       }
       // Track failures within a sliding window so a broken entrypoint doesn't
@@ -889,7 +890,12 @@ export class BrokerWebControlService {
       );
       setTimeout(() => {
         if (this.stopping) return;
-        this.startIfNeeded(context).catch((error) => {
+        // A replacement may exit during its own startup. Wait for the failed
+        // start to unwind so the retry cannot join that same promise.
+        const prior = this.webRestartInFlight ?? this.webStartInFlight;
+        void Promise.resolve(prior).catch(() => undefined).then(() => {
+          if (!this.stopping && !isChildProcessRunning(this.webServerProcess)) return this.startIfNeeded(context);
+        }).catch((error) => {
           this.options.error?.("[openscout-runtime] web server respawn failed:", error);
         });
       }, delay).unref?.();

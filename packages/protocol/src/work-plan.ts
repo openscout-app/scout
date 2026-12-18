@@ -127,6 +127,23 @@ export interface WorkPlanResolvedWorker {
   error?: string | null;
   startedAt?: number | null;
   completedAt?: number | null;
+  /** Set when the operator added this member after the run started. */
+  addedAt?: number | null;
+  /** How many times this member was handed to a new target. */
+  attempt?: number | null;
+  /** The target this member was handed off from, most recent first. */
+  reassignedFrom?: WorkPlanReassignment | null;
+  /** Context carried into the next dispatch of a handed-off member. */
+  handoffNote?: string | null;
+}
+
+export interface WorkPlanReassignment {
+  label: string;
+  agentTarget?: string | null;
+  flightId?: string | null;
+  workId?: string | null;
+  state: WorkPlanWorkerState;
+  at: number;
 }
 
 export type WorkPlanRunState =
@@ -170,8 +187,68 @@ export interface WorkRunSummary {
   synthesizer: WorkPlanResolvedWorker | null;
   concurrency?: number | null;
   worktrees?: boolean;
+  /** Why the run is held, when its state is `paused`. */
+  pausedReason?: string | null;
   createdAt: number;
   updatedAt: number;
+}
+
+/** Body of `POST /v1/work/:id/pause`. */
+export interface WorkPauseRequest {
+  reason?: string;
+  requestId?: string;
+  requesterId?: string;
+}
+
+/** Body of `POST /v1/work/:id/resume`. */
+export interface WorkResumeRequest {
+  requestId?: string;
+  requesterId?: string;
+}
+
+/** Body of `POST /v1/work/:id/workers`: add a member to a panel, bake-off or pool run. */
+export interface WorkAddWorkerRequest {
+  /** Worker selector, same grammar as `WorkPlanSpec.workers`. Optional for pool runs. */
+  worker?: string;
+  /** The item text a pool member works on. Required for pool runs. */
+  item?: string;
+  requestId?: string;
+  requesterId?: string;
+}
+
+/** Body of `POST /v1/work/:id/workers/:index/cancel`. */
+export interface WorkRemoveWorkerRequest {
+  reason?: string;
+  requestId?: string;
+  requesterId?: string;
+}
+
+/** Body of `POST /v1/work/:id/workers/:index/reassign`. */
+export interface WorkReassignWorkerRequest {
+  /** Worker selector for the new target. */
+  worker: string;
+  /** Operator note carried into the hand-off. */
+  note?: string;
+  requestId?: string;
+  requesterId?: string;
+}
+
+/** Response of the pause and resume commands. */
+export interface WorkPauseResponse {
+  run: WorkRunSummary;
+  /** True when the run was already in the requested state. */
+  unchanged: boolean;
+}
+
+/** Response of the add, remove and reassign member commands. */
+export interface WorkWorkerChangeResponse {
+  run: WorkRunSummary;
+  /** Index of the member the command changed. The synthesizer's index is `workers.length`. */
+  index: number;
+  /** Flights the command stopped. */
+  cancelledFlightIds: string[];
+  /** True when a replayed requestId matched an earlier command. */
+  replayed: boolean;
 }
 
 export interface WorkCancelResponse {

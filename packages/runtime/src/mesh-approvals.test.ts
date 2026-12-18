@@ -341,3 +341,88 @@ describe("local approvals configuration API", () => {
     }
   });
 });
+
+describe("native broker permission parity over mesh approvals", () => {
+  test("streams redacted native broker permissions and routes remote decisions back to native decider", async () => {
+    const { registerSecretValue } = await import("@openscout/agent-sessions/secret-redaction");
+    const testSecret = "synthetic-approval-mesh-secret-1234567890";
+    registerSecretValue(testSecret, "test");
+    const nativeDecisions: Array<{ requestId: string; version: string; decision: "once" | "deny"; actor: string }> = [];
+    const pairingDecisions: MeshApprovalDecision[] = [];
+    let pendingNative = [
+      {
+        id: "permission-42",
+        sessionId: "sess-claude-1",
+        projectRoot: "/workspace/demo-app",
+        version: "v-hash-1",
+        text: `Allow Bash: curl -H 'Authorization: Bearer ${testSecret}' https://example.com`,
+        title: "Approve Command",
+        harness: "claude",
+        risk: "high",
+        actionKind: "command" as const,
+        detail: "curl https://example.com",
+        createdAt: 1_700_000_000_000,
+      },
+    ];
+
+    const sharing = createMeshApprovalShare({
+      nodeId: "remote-box",
+      listSnapshots: async () => [],
+      decide: async (input) => { pairingDecisions.push(input); },
+      listNativePermissions: () => pendingNative,
+      decideNativePermission: async (input) => {
+        nativeDecisions.push({ requestId: input.requestId, version: input.version, decision: input.decision, actor: input.actor });
+        pendingNative = [];
+      },
+      readConfig: () => ({ share: [PEER], watch: false }),
+      pollMs: 5,
+    });
+
+    const streamRes = await call("GET", "/v1/mesh/approvals/stream", remote(PEER), { share: sharing });
+    expect(streamRes.response.status).toBe(200);
+    const firstFrame = streamRes.response.text();
+    expect(firstFrame).toContain("event: snapshot");
+    expect(firstFrame).not.toContain(testSecret);
+    expect(firstFrame).toContain("[redacted]");
+    streamRes.request.emit("close");
+
+    const snap = await sharing.current();
+    expect(snap.approvals).toHaveLength(1);
+    const nativeApproval = snap.approvals[0]!;
+    expect(nativeApproval.blockId).toBe("broker-permission:permission-42");
+    expect(nativeApproval.turnId).toBe("v-hash-1");
+    expect(nativeApproval.source).toBe("broker_permission");
+    expect(nativeApproval.risk).toBe("high");
+
+    // Stale version fails closed with 409 stale_version.
+    const staleRes = await call("POST", "/v1/mesh/approvals/decide", remote(PEER), { share: sharing }, {
+      sessionId: nativeApproval.sessionId,
+      turnId: nativeApproval.turnId,
+      blockId: nativeApproval.blockId,
+      version: nativeApproval.version + 1,
+      decision: "approve",
+    });
+    expect(staleRes.response.status).toBe(409);
+    expect(JSON.parse(staleRes.response.text())).toMatchObject({ error: "stale_version" });
+
+    // Valid remote decision routes to native decider with exact requestId, string version, and "once".
+    const okRes = await call("POST", "/v1/mesh/approvals/decide", remote(PEER), { share: sharing }, {
+      sessionId: nativeApproval.sessionId,
+      turnId: nativeApproval.turnId,
+      blockId: nativeApproval.blockId,
+      version: nativeApproval.version,
+      decision: "approve",
+    });
+    expect(okRes.response.status).toBe(200);
+    expect(pairingDecisions).toEqual([]);
+    expect(nativeDecisions).toEqual([
+      {
+        requestId: "permission-42",
+        version: "v-hash-1",
+        decision: "once",
+        actor: `peer:${PEER}`,
+      },
+    ]);
+    sharing.stop();
+  });
+});

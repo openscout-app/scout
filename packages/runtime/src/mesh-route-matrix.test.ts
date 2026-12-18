@@ -40,11 +40,23 @@ describe("mesh route matrix", () => {
   // previous policy with the same lookup algorithm, including parameter matching.
   const newlyRegistered = [
     "GET /v1/attachments/capability", "POST /v1/attachments/read",
-    "POST /v1/messages/with-attachments", "GET /v1/history/records",
+    "POST /v1/messages/with-attachments",
+  ];
+  const retired = [
+    "GET /v1/history/records",
     "GET /v1/history/records/:kind/:id", "GET /v1/quarantine",
     "GET /v1/quarantine/:id", "POST /v1/quarantine/:id/acknowledge",
     "POST /v1/quarantine/:id/defer", "POST /v1/quarantine/:id/retry",
   ];
+  for (const route of retired) {
+    test(`retired routes remain inaccessible to mesh peers: ${route}`, () => {
+      const [method, pattern] = route.split(" ");
+      const tier = meshRouteTierFor(method!, pattern!.replace(/:[^/]+/g, "sample"));
+      expect(meshRouteMatrixEntries()[route]).toBeUndefined();
+      expect(tier).toBe("local");
+      expect(grantSatisfiesRouteTier("control", tier)).toBe(false);
+    });
+  }
   for (const route of newlyRegistered) {
     test(`registration preserves the previous default-local tier: ${route}`, () => {
       const matrix = meshRouteMatrixEntries();
@@ -111,6 +123,10 @@ describe("mesh route matrix", () => {
     expect(meshRouteTierFor("GET", "/v1/mesh/nodes")).toBe("observe");
     expect(meshRouteTierFor("GET", "/v1/mesh/snapshot")).toBe("observe");
     expect(meshRouteTierFor("GET", "/v1/mesh/invocations/inv-123/stream")).toBe("observe");
+    expect(meshRouteTierFor("GET", "/v1/mesh/changes/stream")).toBe("control");
+    expect(meshRouteTierFor("GET", "/v1/changes/stream")).toBe("local");
+    expect(meshRouteTierFor("GET", "/v1/mesh/peer-links")).toBe("local");
+    expect(meshRouteTierFor("GET", "/v1/mesh/peer-mirror")).toBe("local");
     expect(meshRouteTierFor("POST", "/v1/mesh/aliases/resolve")).toBe("control");
     expect(meshRouteTierFor("POST", "/v1/mesh/messages")).toBe("control");
     expect(meshRouteTierFor("GET", "/trpc")).toBe("control");
@@ -143,6 +159,17 @@ describe("mesh route matrix", () => {
     expect(meshRouteTierFor("GET", "/v1/mesh/skills")).toBe("control");
   });
 
+  test("mesh computer RPC is control-tier while local host proxy and host-agent computer routes stay local", () => {
+    expect(meshRouteTierFor("POST", "/v1/mesh/computer/rpc")).toBe("control");
+    expect(meshRouteTierFor("POST", "/v1/hosts/computer/rpc")).toBe("local");
+    expect(meshRouteTierFor("GET", "/v1/host-agent/computer/capabilities")).toBe("local");
+    expect(meshRouteTierFor("GET", "/v1/host-agent/computer/allowances")).toBe("local");
+    expect(meshRouteTierFor("POST", "/v1/host-agent/computer/click")).toBe("local");
+    expect(grantSatisfiesRouteTier("observe", meshRouteTierFor("POST", "/v1/mesh/computer/rpc"))).toBe(false);
+    expect(grantSatisfiesRouteTier("control", meshRouteTierFor("POST", "/v1/mesh/computer/rpc"))).toBe(true);
+    expect(grantSatisfiesRouteTier("control", meshRouteTierFor("POST", "/v1/hosts/computer/rpc"))).toBe(false);
+  });
+
   test("tier counts reflect the P1 posture: almost everything local", () => {
     const counts = new Map<MeshRouteTier, number>();
     for (const tier of Object.values(meshRouteMatrixEntries())) {
@@ -150,9 +177,9 @@ describe("mesh route matrix", () => {
     }
     expect(counts.get("public")).toBe(4);
     expect(counts.get("observe")).toBe(4); // nodes, node-state, snapshot and invocation-stream
-    expect(counts.get("control")).toBe(20); // 12 mesh POST routes + /trpc + approvals stream/decide + knowledge search + skill catalog + session brief/radar + observers
+    expect(counts.get("control")).toBe(32);
     expect(counts.get("guest")).toBe(9); // discovery, asks, and five mailbox routes
     expect(counts.get("scoped")).toBe(1);
-    expect(counts.get("local")).toBe(Object.keys(meshRouteMatrixEntries()).length - 38);
+    expect(counts.get("local")).toBe(Object.keys(meshRouteMatrixEntries()).length - 50);
   });
 });

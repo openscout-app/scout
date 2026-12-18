@@ -113,6 +113,20 @@ export const PERMISSION_FLAP_WINDOW_MS = 15_000;
 export const PERMISSION_FLAP_COOLDOWN_MS = 60_000;
 export const DEFAULT_TRANSIENT_MISSES_BEFORE_CLOSE = 2;
 
+export type PendingBrokerPermission = {
+  id: string;
+  sessionId: string;
+  projectRoot: string;
+  version: string;
+  text: string;
+  title: string;
+  harness?: string;
+  risk?: string;
+  actionKind: "command" | "file_change" | "tool_call" | "subagent";
+  detail: string | null;
+  createdAt: number;
+};
+
 export type PermissionReattachment = { prompt?: ManagedPermissionPrompt; sessionOpen: boolean };
 type PermissionRequest = { sessionId: string; projectRoot: string; version: string; invocationId?: string; nodeId?: string; native?: Record<string, unknown> };
 type Pending = {
@@ -166,7 +180,8 @@ export class BrokerPermissionService {
     reattach: (request: { sessionId: string; projectRoot: string; text: string; native?: Record<string, unknown> }) => Promise<PermissionReattachment>;
     transition: (invocationId: string, state: "waiting" | "running", requestId: string | null) => Promise<unknown>;
     notify: (invocation: InvocationRequest, record: QuestionRecord, prompt: ManagedPermissionPrompt) => void;
-    supervisor?: (prompt: ManagedPermissionPrompt) => PermissionSupervisorVerdict;
+    /** The watcher's verdict. `invocation` is the flight's, when there is one: a chain grant is found from it. */
+    supervisor?: (prompt: ManagedPermissionPrompt, invocation?: InvocationRequest) => PermissionSupervisorVerdict;
     /** Optional Tier 1 swarm deputy handler consulted before interrupting the human operator on non-red-line asks. */
     consultDeputy?: (input: DeputyConsultationInput) => Promise<DeputyPermissionDecision | null | undefined>;
     deputyTimeoutMs?: number;
@@ -182,6 +197,80 @@ export class BrokerPermissionService {
     flapWindowMs?: number;
     flapCooldownMs?: number;
   }) {}
+
+  /** List currently pending, un-actuated permission requests owned by this broker. */
+  listPending(): PendingBrokerPermission[] {
+    const results: PendingBrokerPermission[] = [];
+    const seen = new Set<string>();
+    const toEntry = (id: string, record: QuestionRecord, prompt?: ManagedPermissionPrompt): PendingBrokerPermission | null => {
+      if (record.state !== "open" || actuationAttempted(record)) return null;
+      const req = permissionRequest(record);
+      if (!req) return null;
+      const verdict = record.metadata?.permissionVerdict as { risk?: unknown } | undefined;
+      const risk = typeof verdict?.risk === "string" ? verdict.risk : prompt?.supervisorVerdict?.risk;
+      const nativeMeta = req.native as { harness?: unknown; toolName?: unknown } | undefined;
+      const harness = prompt?.harness
+        ?? (typeof nativeMeta?.harness === "string" && nativeMeta.harness.trim() ? nativeMeta.harness.trim() : undefined);
+      const view = prompt?.view;
+      const actionKind: PendingBrokerPermission["actionKind"] =
+        view?.view === "turn.approve.command"
+          ? "command"
+          : view?.view === "turn.approve.edit"
+            ? "file_change"
+            : "tool_call";
+      const title =
+        view?.view === "turn.approve.command"
+          ? "Approve Command"
+          : view?.view === "turn.approve.edit"
+            ? "Approve File Change"
+            : view?.view === "turn.approve.tool"
+              ? `Approve ${view.tool || "Tool Call"}`
+              : (typeof nativeMeta?.toolName === "string" && nativeMeta.toolName.trim()
+                ? `Approve ${nativeMeta.toolName.trim()}`
+                : (record.title?.trim() || "Permission request"));
+      const detail =
+        view?.view === "turn.approve.command"
+          ? (view.command?.trim() || null)
+          : view?.view === "turn.approve.edit"
+            ? (view.files[0]?.path?.trim() || view.summary?.trim() || null)
+            : view?.view === "turn.approve.tool"
+              ? (view.summary?.trim() || view.tool?.trim() || null)
+              : (req.projectRoot || null);
+      return {
+        id,
+        sessionId: prompt?.sessionId ?? req.sessionId,
+        projectRoot: prompt?.projectRoot ?? req.projectRoot,
+        version: prompt?.version ?? req.version,
+        text: prompt?.text ?? record.summary ?? record.title ?? "Permission request",
+        title,
+        ...(harness ? { harness } : {}),
+        ...(risk ? { risk } : {}),
+        actionKind,
+        detail,
+        createdAt: record.createdAt,
+      };
+    };
+
+    for (const [id, pending] of this.pending) {
+      if (pending.done || pending.busy) continue;
+      const record = this.deps.read(id);
+      if (!record) continue;
+      const entry = toEntry(id, record, pending.prompt);
+      if (entry) {
+        seen.add(id);
+        results.push(entry);
+      }
+    }
+    for (const record of this.deps.requests()) {
+      if (seen.has(record.id) || !this.owns(record)) continue;
+      const entry = toEntry(record.id, record);
+      if (entry) {
+        seen.add(record.id);
+        results.push(entry);
+      }
+    }
+    return results.sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id));
+  }
 
   /** True while this session's flap circuit-breaker is tripped. */
   isSessionFlapTripped(sessionId: string): boolean {
@@ -254,7 +343,7 @@ export class BrokerPermissionService {
     // with the record and its card made as for any other ask.
     let automatic: PermissionSupervisorVerdict | null | undefined;
     try {
-      automatic = prompt.supervisorVerdict === undefined ? this.deps.supervisor?.(prompt) : prompt.supervisorVerdict;
+      automatic = prompt.supervisorVerdict === undefined ? this.deps.supervisor?.(prompt, invocation) : prompt.supervisorVerdict;
     } catch (error) {
       automatic = { act: "notify", reason: "watcher error", risk: "unknown", grant: "error" };
       this.deps.warn?.(`[openscout-runtime] permission watcher error: ${error instanceof Error ? error.message : String(error)}`);
@@ -701,8 +790,9 @@ export class BrokerPermissionService {
     try {
       if (!await pending.prompt.isCurrent()) throw new Error("Permission prompt is no longer present. Refresh.");
       const parent = brokerAttributionFromMetadata(record.metadata);
+      // Under a chain grant the operator who made the grant answers for the approval.
       const attribution: ScoutAttribution = automatic
-        ? { actorId: PERMISSION_SUPERVISOR_ACTOR_ID, rootActorId: parent?.rootActorId ?? PERMISSION_SUPERVISOR_ACTOR_ID, source: "system",
+        ? { actorId: PERMISSION_SUPERVISOR_ACTOR_ID, rootActorId: automatic.chain?.grantedBy ?? parent?.rootActorId ?? PERMISSION_SUPERVISOR_ACTOR_ID, source: "system",
           ...(parent?.rootPeerKeyId ? { rootPeerKeyId: parent.rootPeerKeyId } : {}) }
         : {
           actorId: operatorAttribution?.actorId ?? this.deps.operatorId,
@@ -719,6 +809,7 @@ export class BrokerPermissionService {
         // Which surface answered. `attribution.source` says how far the caller is trusted, not where it sat.
         ...(automatic ? { via: "watcher" } : via ? { via } : {}),
         ...(automatic ? { initiatedBy: PERMISSION_SUPERVISOR_ACTOR_ID, reason: automatic.reason, grant: automatic.grant, risk: automatic.risk } : {}),
+        ...(automatic?.chain ? { grantedBy: automatic.chain.grantedBy, chain: automatic.chain.path } : {}),
       } } });
       // An adopted prompt outlived its flight. The session itself is still waiting on it.
       const flight = pending.adopted ? undefined : this.deps.flight(pending.invocationId);
@@ -906,5 +997,6 @@ export function verdictSummary(verdict: PermissionSupervisorVerdict): Record<str
     ...(verdict.signalLine ? { signalLine: verdict.signalLine } : {}),
     ...(verdict.signalSource ? { signalSource: verdict.signalSource } : {}),
     ...(verdict.held ? { held: "true" } : {}),
+    ...(verdict.chain ? { grantedBy: verdict.chain.grantedBy, chain: verdict.chain.path.join(" > ") } : {}),
   };
 }

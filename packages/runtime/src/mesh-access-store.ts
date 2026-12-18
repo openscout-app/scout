@@ -1,4 +1,5 @@
-import { realpathSync, statSync } from "node:fs";
+import { readFileSync, realpathSync, statSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
 import { randomUUID } from "node:crypto";
 import { canonicalJson, nodeKeyId } from "./node-identity.js";
 import type { ControlPlaneSqliteTransactionalDatabase } from "./sqlite-adapter.js";
@@ -13,8 +14,20 @@ const grantKey = (networkId: string, issuerId: string, id: string) => accessRequ
 export class MeshAccessStore {
   private ready = false;
   private generation = 0;
+  private readonly generationListeners = new Set<(generation: number) => void>();
   constructor(private readonly database: ControlPlaneSqliteTransactionalDatabase, readonly audience: string,
     private readonly keyInUse: (id: string) => boolean = () => false) {}
+  currentGeneration(): number { return this.generation; }
+  onGenerationChange(listener: (generation: number) => void): () => void {
+    this.generationListeners.add(listener);
+    return () => { this.generationListeners.delete(listener); };
+  }
+  private bumpGeneration(): void {
+    this.generation++;
+    for (const listener of [...this.generationListeners]) {
+      try { listener(this.generation); } catch { /* Listener errors must never block authority updates. */ }
+    }
+  }
   private get db(): ControlPlaneSqliteTransactionalDatabase {
     if (!this.ready) {
     this.database.exec(`CREATE TABLE IF NOT EXISTS mesh_access_policies (network_id TEXT PRIMARY KEY, json TEXT NOT NULL);
@@ -27,7 +40,8 @@ export class MeshAccessStore {
       CREATE TABLE IF NOT EXISTS mesh_access_devices (key_id TEXT PRIMARY KEY, public_key TEXT NOT NULL, principal_id TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS mesh_access_denials (network_id TEXT NOT NULL, kind TEXT NOT NULL, id TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY(network_id,kind,id));
       CREATE TABLE IF NOT EXISTS mesh_access_audit (id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, network_id TEXT, principal_id TEXT, device_id TEXT, action TEXT NOT NULL, resource TEXT, decision TEXT NOT NULL, revision INTEGER, retention_class TEXT NOT NULL DEFAULT 'administration');
-      CREATE TABLE IF NOT EXISTS mesh_access_work (id TEXT PRIMARY KEY, network_id TEXT NOT NULL, principal_id TEXT NOT NULL, agent_id TEXT NOT NULL, project_id TEXT, request_hash TEXT NOT NULL);`);
+      CREATE TABLE IF NOT EXISTS mesh_access_work (id TEXT PRIMARY KEY, network_id TEXT NOT NULL, principal_id TEXT NOT NULL, agent_id TEXT NOT NULL, project_id TEXT, request_hash TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS mesh_access_share_bound_grants (network_id TEXT NOT NULL, grant_ref TEXT NOT NULL, share_id TEXT NOT NULL, PRIMARY KEY(network_id,grant_ref,share_id));`);
     const legacyDenials = this.database.query<{ id: string }>("SELECT id FROM mesh_access_denials WHERE kind IN ('grant','delegation')").all();
     if (legacyDenials.some((row) => !/^[a-f0-9]{64}:[a-zA-Z0-9][a-zA-Z0-9._:@-]{0,199}$/.test(row.id)))
       throw new MeshAccessError("access_store_migration_required", "legacy grant/delegation denials require explicit offline namespace migration; scoped access is disabled", 503);
@@ -127,7 +141,7 @@ export class MeshAccessStore {
       }
       this.db.query("INSERT INTO mesh_access_policies(network_id,json) VALUES(?1,?2) ON CONFLICT(network_id) DO UPDATE SET json=excluded.json").run(policy.networkId, JSON.stringify(policy));
       this.db.query("INSERT INTO mesh_access_sync(network_id,at) VALUES(?1,?2) ON CONFLICT(network_id) DO UPDATE SET at=excluded.at").run(policy.networkId, now);
-      this.generation++;
+      this.bumpGeneration();
       this.audit(undefined, "policy.import", policy.networkId, "allow", policy.revision, now);
     })();
   }
@@ -149,7 +163,7 @@ export class MeshAccessStore {
       }
       this.db.query("INSERT INTO mesh_access_grants(id,network_id,json) VALUES(?1,?2,?3) ON CONFLICT(id) DO UPDATE SET json=excluded.json")
         .run(grantKey(grant.networkId, grant.issuerId, grant.id), grant.networkId, JSON.stringify(grant));
-      this.generation++;
+      this.bumpGeneration();
       this.audit(undefined, "grant.import", grant.id, "allow", policy.revision, now);
     })();
   }
@@ -197,7 +211,7 @@ export class MeshAccessStore {
       // Expiry-backed grant/delegation tombstones are retained to prevent renewal of revoked IDs.
       this.db.query("INSERT INTO mesh_access_revocations(network_id,kind,id,expires_at,json,unknown_target) VALUES(?1,?2,?3,?4,?5,?6)")
         .run(revocation.networkId, revocation.targetKind, target, expiresAt, JSON.stringify(revocation), unknownTarget ? 1 : 0);
-      this.generation++;
+      this.bumpGeneration();
       // Unseen targets are member-controlled identifiers; their signed tombstones are the durable record.
       // They must not consume administration retention and evict owner policy/grant history.
       if (!unknownTarget) {
@@ -233,7 +247,7 @@ export class MeshAccessStore {
       .get(proof.networkId, proof.principalId, delegation.id)) return proof;
     this.db.query("INSERT OR IGNORE INTO mesh_access_delegations(network_id,principal_id,id,json) VALUES(?1,?2,?3,?4)")
       .run(proof.networkId, proof.principalId, delegation.id, JSON.stringify(delegation));
-    this.generation++;
+    this.bumpGeneration();
     this.audit(proof, "delegation.import", delegation.id, "allow", this.policy(proof.networkId)?.revision, now);
     return proof;
   }
@@ -270,9 +284,25 @@ export class MeshAccessStore {
       throw new MeshAccessError("resource_network_conflict", "a resource may be enrolled in only one network", 409);
     if (previous && canonicalJson(previous) === canonicalJson(enrollment)) return previous;
     this.db.query("INSERT INTO mesh_access_enrollments(network_id,json) VALUES(?1,?2) ON CONFLICT(network_id) DO UPDATE SET json=excluded.json").run(input.networkId, JSON.stringify(enrollment));
-    this.generation++;
+    this.bumpGeneration();
     this.audit(undefined, "resources.enroll", input.networkId, "allow");
     return enrollment;
+  }
+  private resolveLinkedWorktreeGitCommonDir(canonicalRoot: string): string | null {
+    try {
+      const dotGit = join(canonicalRoot, ".git");
+      const stat = statSync(dotGit);
+      if (!stat.isFile()) return null;
+      const content = readFileSync(dotGit, "utf8").trim();
+      const match = /^gitdir:\s*(.+)$/i.exec(content);
+      if (!match?.[1]) return null;
+      const gitDir = resolve(canonicalRoot, match[1].trim());
+      const commonDirFile = join(gitDir, "commondir");
+      const relCommon = readFileSync(commonDirFile, "utf8").trim();
+      return realpathSync(resolve(gitDir, relCommon));
+    } catch {
+      return null;
+    }
   }
   resource(networkId: string, agentId: string, currentProjectRoot?: string): AccessResource | undefined {
     const enrolled = this.enrollment(networkId);
@@ -287,6 +317,18 @@ export class MeshAccessStore {
         if (canonical === currentProjectRoot) {
           const info = statSync(canonical, { bigint: true });
           projectId = enrolled.projects.find((p) => p.root === canonical && p.dev === info.dev.toString() && p.ino === info.ino.toString())?.id;
+          if (!projectId) {
+            const commonGitDir = this.resolveLinkedWorktreeGitCommonDir(canonical);
+            if (commonGitDir) {
+              projectId = enrolled.projects.find((p) => {
+                try {
+                  return realpathSync(join(p.root, ".git")) === commonGitDir;
+                } catch {
+                  return false;
+                }
+              })?.id;
+            }
+          }
         }
       } catch { /* stale project supplies no project authority */ }
     }
@@ -299,11 +341,56 @@ export class MeshAccessStore {
     if (conflict) return undefined;
     return enrolled.agentIds.includes(agentId) || projectId ? { agentId, ...(projectId ? { projectId } : {}) } : undefined;
   }
+  bindGrantToShare(networkId: string, grantRef: string, shareId: string): void {
+    this.db
+      .query("INSERT OR IGNORE INTO mesh_access_share_bound_grants(network_id,grant_ref,share_id) VALUES(?1,?2,?3)")
+      .run(networkId, grantRef, shareId);
+    this.bumpGeneration();
+  }
+  unbindGrantFromShare(networkId: string, grantRef: string, shareId: string): void {
+    this.db
+      .query("DELETE FROM mesh_access_share_bound_grants WHERE network_id=?1 AND grant_ref=?2 AND share_id=?3")
+      .run(networkId, grantRef, shareId);
+    this.bumpGeneration();
+  }
+  isGrantShareBound(networkId: string, grantRef: string): boolean {
+    return Boolean(
+      this.db
+        .query("SELECT 1 FROM mesh_access_share_bound_grants WHERE network_id=?1 AND grant_ref=?2 LIMIT 1")
+        .get(networkId, grantRef),
+    );
+  }
+  /**
+   * Why a grant no longer backs `subjectId`, or null while it stands. Applies
+   * the grant rules of `prepareAccess` without a device delegation, for callers
+   * that hold a grant reference rather than a proof. Anything unreadable refuses.
+   */
+  grantRefusal(networkId: string, grantRef: string, subjectId: string, now = Date.now()): "grant_unknown" | "grant_revoked" | "grant_subject_mismatch" | "grant_not_valid" | null {
+    try {
+      // Issuer keys contain no colon, but the grant ID itself may contain one.
+      const separator = grantRef.indexOf(":");
+      if (separator <= 0) return "grant_unknown";
+      const key = grantKey(networkId, grantRef.slice(0, separator), grantRef.slice(separator + 1));
+      const grant = this.load<AccessGrant>("mesh_access_grants", "id", key);
+      if (!grant || grant.networkId !== networkId || accessRevocationTarget(grant.issuerId, grant.id) !== grantRef)
+        return "grant_unknown";
+      const policy = this.policy(networkId);
+      if (!policy) return "grant_unknown";
+      if (grant.revoked || policy.revokedGrantIds.includes(grantRef) || this.denied(networkId, "grant", grantRef)
+        || [grant.issuerId, grant.subjectId].some((id) => policy.revokedPrincipalIds.includes(id) || this.denied(networkId, "principal", id)))
+        return "grant_revoked";
+      if (grant.subjectId !== subjectId) return "grant_subject_mismatch";
+      if (grant.audience !== this.audience) return "grant_not_valid";
+      validateAccessGrant(grant, policy, now);
+      return null;
+    } catch { return "grant_not_valid"; }
+  }
   /** Request-local evaluation; imports/revocations and expiry invalidate captured authority. */
-  prepareAccess(proof: AccessProof, now?: number) {
+  prepareAccess(proof: AccessProof, now?: number, options?: { excludeShareBoundGrants?: boolean }) {
     let generation = -1;
     let refreshAt = 0;
     let prepared: ReturnType<typeof prepareAccessEvaluation> | undefined;
+    const excludeShareBound = Boolean(options?.excludeShareBoundGrants);
     const refresh = () => {
       const at = now ?? Date.now();
       if (generation === this.generation && refreshAt > at) return prepared;
@@ -315,18 +402,50 @@ export class MeshAccessStore {
         const policy = this.policy(proof.networkId)!;
         const denials = this.db.query<{ kind: string; id: string }>("SELECT kind,id FROM mesh_access_denials WHERE network_id=?1 UNION SELECT kind,id FROM mesh_access_revocations WHERE network_id=?1").all(proof.networkId);
         const blocked = new Set(denials.map((d) => `${d.kind}:${d.id}`));
+        const shareBoundRows = excludeShareBound
+          ? new Set(this.db.query<{ grant_ref: string }>("SELECT DISTINCT grant_ref FROM mesh_access_share_bound_grants WHERE network_id=?1").all(proof.networkId).map((r) => r.grant_ref))
+          : null;
         prepared = prepareAccessEvaluation({ policy, proof, audience: this.audience, now: at,
-          grants: this.grants(proof.networkId).filter((g) => !blocked.has(`grant:${accessRevocationTarget(g.issuerId, g.id)}`) && !blocked.has(`principal:${g.issuerId}`)) });
+          grants: this.grants(proof.networkId).filter((g) => {
+            const ref = accessRevocationTarget(g.issuerId, g.id);
+            if (blocked.has(`grant:${ref}`) || blocked.has(`principal:${g.issuerId}`)) return false;
+            if (shareBoundRows?.has(ref)) return false;
+            return true;
+          }) });
         refreshAt = prepared.expiresAt;
       } catch { /* Invalid or expired snapshots deny all actions. */ }
       return prepared;
     };
     refresh();
-    return { allowed: (action: AccessAction, resource: AccessResource) => refresh()?.allowed(action, resource) ?? false,
-      admin: () => refresh()?.admin() ?? false };
+    return {
+      allowed: (action: AccessAction, resource: AccessResource) => refresh()?.allowed(action, resource) ?? false,
+      matchingGrant: (action: AccessAction, resource: AccessResource) => refresh()?.matchingGrant(action, resource) ?? null,
+      admin: () => refresh()?.admin() ?? false,
+    };
   }
-  allowed(proof: AccessProof, action: AccessAction, resource: AccessResource, now = Date.now(), audit = true): boolean {
-    const allowed = this.prepareAccess(proof, now).allowed(action, resource);
+  resolveAllowedGrant(
+    proof: AccessProof,
+    action: AccessAction,
+    resource: AccessResource,
+    now = Date.now(),
+    options?: { audit?: boolean; excludeShareBoundGrants?: boolean },
+  ): { allowed: boolean; grantId: string | null; grantIssuerId: string | null; shareBound: boolean } {
+    const evaluator = this.prepareAccess(proof, now, { excludeShareBoundGrants: options?.excludeShareBoundGrants });
+    const allowed = evaluator.allowed(action, resource);
+    const grant = allowed ? evaluator.matchingGrant(action, resource) : null;
+    if (options?.audit !== false) {
+      this.audit(proof, action, resource.agentId, allowed ? "allow" : "deny", this.policy(proof.networkId)?.revision, now);
+    }
+    const grantRef = grant ? accessRevocationTarget(grant.issuerId, grant.id) : null;
+    return {
+      allowed,
+      grantId: grant?.id ?? null,
+      grantIssuerId: grant?.issuerId ?? null,
+      shareBound: grantRef ? this.isGrantShareBound(proof.networkId, grantRef) : false,
+    };
+  }
+  allowed(proof: AccessProof, action: AccessAction, resource: AccessResource, now = Date.now(), audit = true, options?: { excludeShareBoundGrants?: boolean }): boolean {
+    const allowed = this.prepareAccess(proof, now, options).allowed(action, resource);
     if (audit) this.audit(proof, action, resource.agentId, allowed ? "allow" : "deny", this.policy(proof.networkId)?.revision, now);
     return allowed;
   }
@@ -339,13 +458,13 @@ export class MeshAccessStore {
     if (this.policy(networkId)?.root.id === id && kind === "principal") throw new MeshAccessError("last_owner", "root owner removal requires an unsupported ownership transfer");
     if (this.db.query("SELECT id FROM mesh_access_denials WHERE network_id=?1 AND kind=?2 AND id=?3").get(networkId, kind, id)) return;
     this.db.query("INSERT OR IGNORE INTO mesh_access_denials(network_id,kind,id,at) VALUES(?1,?2,?3,?4)").run(networkId, kind, id, now);
-    this.generation++;
+    this.bumpGeneration();
     this.audit(undefined, "revoke", `${kind}:${id}`, "allow", undefined, now);
   }
   unrevoke(networkId: string, kind: string, id: string, now = Date.now()): void {
     if (!this.db.query("SELECT id FROM mesh_access_denials WHERE network_id=?1 AND kind=?2 AND id=?3").get(networkId, kind, id)) return;
     this.db.query("DELETE FROM mesh_access_denials WHERE network_id=?1 AND kind=?2 AND id=?3").run(networkId, kind, id);
-    this.generation++;
+    this.bumpGeneration();
     this.audit(undefined, "local-deny.remove", `${kind}:${id}`, "allow", undefined, now);
   }
   private denied(networkId: string, kind: string, id: string): boolean {

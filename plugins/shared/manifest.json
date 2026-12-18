@@ -25,8 +25,8 @@
   ],
   "codex": {
     "displayName": "Scout",
-    "shortDescription": "Your agents' mesh and Scout's board, in Codex",
-    "longDescription": "Ask agents on this machine and your other machines for work and follow it. /board shows Scout's board inline: each task in its column, who holds it and for how long, and its active flight. Take, renew and give back tasks under a lease.",
+    "shortDescription": "Review plans, inspect sessions and coordinate work",
+    "longDescription": "See waiting and running sessions in Radar, peek without interrupting work, review artifacts and find ready tasks on Scout’s board. Claim a task only when you choose to.",
     "category": "Productivity",
     "capabilities": [
       "Interactive",
@@ -35,9 +35,9 @@
     ],
     "brandColor": "#0a0a0a",
     "defaultPrompt": [
-      "Show my board",
-      "Which tasks are free to pick up?",
-      "Take the next free task"
+      "Review this plan in Scout Canvas and ask for feedback.",
+      "Show my local sessions in Scout Radar.",
+      "Show blocked and ready work on my Scout board."
     ]
   }
 }

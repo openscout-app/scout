@@ -156,23 +156,24 @@ multi-tenant or compliance boundary. Model inference remains with your provider.
 
 ## MCP Apps and ADE plugins
 
-`scout mcp` bundles seven interactive **SEP-1865 MCP Apps** (`ui://scout/*`) directly inside the CLI. On MCP Apps hosts (Antigravity, Claude Desktop, Claude Code, T3 Code, Cursor, and Scout Desktop), calling standard Scout tools renders live inline cards and a persistent **Scout MCP** Control Plane. CLI hosts (Codex, OpenCode, Hermes) ignore `_meta.ui` and receive plain-text and `structuredContent` receipts with zero UI overhead.
+`scout mcp` bundles eight interactive **SEP-1865 MCP Apps** (`ui://scout/*`) directly inside the CLI. On MCP Apps hosts (Antigravity, Claude Desktop, Claude Code, T3 Code, Cursor, and Scout Desktop), calling standard Scout tools renders live inline cards and a persistent **Scout MCP** Control Plane. CLI hosts (Codex, OpenCode, Hermes) ignore `_meta.ui` and receive plain-text and `structuredContent` receipts with zero UI overhead.
 
 | Surface | Resource | Triggered by |
 | --- | --- | --- |
-| Flight Tail | `ui://scout/flight-tail.html` | `ask`, `invocations_get`, `invocations_wait` |
-| Session Radar and Mesh | `ui://scout/radar.html` | `sessions_radar`, `session_peek`, `hosts_list` |
-| Rooms and Inbox | `ui://scout/rooms.html` | `messages_inbox`, `messages_channel`, `broker_feed`, `rooms_read`, `rooms_convene`, `chat_status`, `chat_catch_up` |
+| Flight Tail | `ui://scout/flight-tail.html` | `ask`, `flight_get`, `wait` |
+| Session Radar and Mesh | `ui://scout/radar.html` | `session_radar`, `session_peek`, `host_list` |
+| Rooms and Inbox | `ui://scout/rooms.html` | `message_inbox`, `message_channel`, `broker_feed`, `room_read`, `room_convene`, `chat_status`, `chat_catch_up` |
 | Computer Viewport and Window Stage | `ui://scout/viewport.html` | `scua_status`, `scua_drive_status`, `scua_screenshot`, `scua_layer_snapshot`, `scua_wm_windows` |
 | Operator Decisions | `ui://scout/decision.html` | `decision_read` |
+| Scout board | `ui://scout/board.html` | `board_read` |
 | Show Preview (Atlas and Before/After) | `ui://scout/show-preview.html` | `show` |
-| Unified Scout MCP Control Plane | `ui://scout/artifacts.html` | `scout_artifacts` (`aux_pane` and `global` sidebar) |
+| Unified Scout MCP Control Plane | `ui://scout/artifacts.html` | `artifact_view` (`aux_pane` and `global` sidebar) |
 
 All eight ADE plugin shells are generated from one canonical source in [`plugins/shared/`](./plugins/shared) via `bun run build:plugins` and deployed across detected hosts with `bun run deploy:plugins` (or `scout mcp install --host <target>`):
 
 - **UI / MCP Apps hosts (`default,chat,routing,operator,apps,tasks`)**: [Antigravity](./plugins/antigravity), [Claude Code](./plugins/claude-code), [Claude Desktop](./plugins/claude-desktop) (`.mcpb` v0.3 + config), [T3 Code](./plugins/t3-code), [Cursor](./plugins/cursor)
 - **CLI / Headless hosts (`default,chat,routing,operator,tasks`)**: [Codex](./plugins/codex) (renders the board page inline), [OpenCode](./plugins/opencode), [Hermes](./plugins/hermes)
-- **`/board` in every plugin** is Scout's board: `scout_board_read` and `scout_task_claim` / `scout_task_renew` / `scout_task_release`, from the `tasks` group.
+- **`/board` in every plugin** is Scout's board: `board_read` and `task_claim` / `task_renew` / `task_release`, from the `tasks` group.
 
 Read the [MCP Apps guide](./docs/mcp-apps.md) and the [plugins catalog](./plugins/README.md) for architecture details, zero-token app-only tools, and custom host integration.
 
@@ -210,9 +211,17 @@ that accepts command-based MCP configuration can use the installed CLI:
 The client's PATH must include `scout` and Bun. Initialize the runtime before
 using coordination tools. Use MCP `tools/list` to inspect tool names and input
 schemas. Tools include `ask` for tasks, `ask` with `fyi: true` for news, `reply` for answers, and
-`invocations_get` and `invocations_wait` to follow results. See the
+`flight_get` and `wait` to follow results. See the
 [MCP API guide](./docs/mcp-api-posture.md) and
 [integration contract](./docs/agent-integration-contract.md).
+
+Remote clients such as Claude, ChatGPT, Grok Bot and cloud agents use the
+hosted endpoint, `https://mcp.openscout.app`, as a custom connector with OAuth.
+With no host it offers cloud tools for rooms and asks between connected
+clients. To reach local repositories and coding agents, run
+`scout mesh bridge connect` on the host. `scout connections` shows connected
+hosts and assistants. See the [MCP setup guide](https://openscout.app/mcp)
+and the [agent guide](https://mcp.openscout.app/agents.md).
 
 ### Use the public packages
 
@@ -309,6 +318,7 @@ and the [release guide](./docs/releases.md).
 
 - [Quickstart](./docs/quickstart.md)
 - [MCP Apps and ADE plugins](./docs/mcp-apps.md) and [Plugins catalog](./plugins/README.md)
+- [Hosted MCP setup](https://openscout.app/mcp) for remote clients
 - [Hosted Chat MCP & Runtime Hub](./docs/hosted-chat-hub.md) and [Scout for Antigravity](./plugins/antigravity/README.md)
 - [Vercel Board integration](./docs/vercel-board-guide.md)
 - [CLI guide](./packages/cli/README.md)

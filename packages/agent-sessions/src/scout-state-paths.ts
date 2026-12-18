@@ -138,11 +138,24 @@ const SCOUT_SPAWN_MARKER_ENV_KEYS = [
   "OPENSCOUT_INSTANCE_HOST_LABEL",
 ] as const;
 
+function isLoopbackHttpBrokerUrl(raw: string): boolean {
+  try {
+    const parsed = new URL(raw.trim());
+    if (parsed.protocol !== "http:") return false;
+    const host = parsed.hostname.toLowerCase();
+    return host === "127.0.0.1" || host === "localhost" || host === "::1" || host === "[::1]";
+  } catch {
+    return false;
+  }
+}
+
 /**
  * `base` for a harness session (mirrors buildUserSpawnEnvironment): drops
  * OPENSCOUT_INSTANCE and the spawner's markers and sets
  * OPENSCOUT_CLIENT_INSTANCE. A prod spawner's other OPENSCOUT_* values are the
- * operator's overrides and are kept; a non-prod spawner's derived env is dropped.
+ * operator's overrides and are kept — except non-loopback or HTTPS
+ * OPENSCOUT_BROKER_URL values advertised by mesh daemons; a non-prod spawner's
+ * derived env is dropped.
  */
 export function scoutUserSpawnEnvironment(base: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
   const normalized = normalizeScoutInstanceName(base.OPENSCOUT_INSTANCE);
@@ -154,6 +167,9 @@ export function scoutUserSpawnEnvironment(base: NodeJS.ProcessEnv = process.env)
   // Fail safe: an invalid spawner name strips everything, like non-prod.
   const keys = normalized === "prod" ? SCOUT_SPAWN_MARKER_ENV_KEYS : SCOUT_USER_SPAWN_STRIPPED_ENV_KEYS;
   for (const key of keys) delete env[key];
+  if (normalized === "prod" && env.OPENSCOUT_BROKER_URL !== undefined && !isLoopbackHttpBrokerUrl(env.OPENSCOUT_BROKER_URL)) {
+    delete env.OPENSCOUT_BROKER_URL;
+  }
   delete env.OPENSCOUT_ATTRIBUTION_KEY_FILE;
   delete env.OPENSCOUT_OPERATOR_ATTRIBUTION_HANDOFF_FILE;
   env.OPENSCOUT_CLIENT_INSTANCE = instance;

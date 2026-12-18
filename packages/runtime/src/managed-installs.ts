@@ -1,3 +1,4 @@
+import { lstatSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
@@ -149,7 +150,12 @@ async function readManagedInstallsFileStrict(path = resolveOpenScoutSupportPaths
   if (!value || typeof value !== "object" || Array.isArray(value) || !Array.isArray((value as { installs?: unknown }).installs)) {
     throw new Error(`${path} is not a managed-installs ledger`);
   }
-  return normalizeManagedInstallsFile(value);
+  const file = normalizeManagedInstallsFile(value);
+  const raw = value as ManagedInstallsFile;
+  if (raw.version !== 1 || raw.installs.length !== file.installs.length) {
+    throw new Error(`${path} contains invalid or unsupported ledger data`);
+  }
+  return { ...raw, ...file };
 }
 
 async function writeManagedInstallsFile(file: ManagedInstallsFile, path = resolveOpenScoutSupportPaths().managedInstallsPath): Promise<void> {
@@ -166,17 +172,12 @@ export async function readManagedInstalls(): Promise<ManagedInstallRecord[]> {
  * The ledger at `path`, or null when it exists but cannot be read or parsed.
  * A ledger that does not exist yet is empty, not unknown.
  */
-export async function readManagedInstallsAt(path: string): Promise<ManagedInstallRecord[] | null> {
-  let text: string;
+export async function readManagedInstallsAt(path: string, strict = false): Promise<ManagedInstallRecord[] | null> {
   try {
-    text = await readFile(path, "utf8");
+    if (strict) return (await readManagedInstallsFileStrict(path)).installs;
+    return normalizeManagedInstallsFile(JSON.parse(await readFile(path, "utf8"))).installs;
   } catch (error) {
     return (error as NodeJS.ErrnoException | undefined)?.code === "ENOENT" ? [] : null;
-  }
-  try {
-    return normalizeManagedInstallsFile(JSON.parse(text)).installs;
-  } catch {
-    return null;
   }
 }
 
@@ -288,6 +289,17 @@ async function upsertInto(
     installs,
   }, path);
   return next;
+}
+
+/** Forget only the observed missing Scout target, never a replacement row. */
+export async function forgetMissingManagedInstall(path: string, id: string, target: string): Promise<void> {
+  const file = await readManagedInstallsFileStrict(path);
+  const matches = file.installs.filter((row) => row.id === id);
+  const row = matches[0];
+  if (matches.length !== 1 || !row || row.owner !== "openscout" || row.targetPath !== target
+    || (row.kind !== "app" && row.kind !== "launch-agent")) throw new Error("Ledger ownership changed");
+  if (lstatSync(target, { throwIfNoEntry: false })) throw new Error("Ledger target exists");
+  await writeManagedInstallsFile({ ...file, updatedAt: Date.now(), installs: file.installs.filter((entry) => entry !== row) }, path);
 }
 
 export async function removeManagedInstall(id: string, now = Date.now()): Promise<boolean> {

@@ -174,7 +174,7 @@ interconnection").
 | --- | --- | --- |
 | `scout cloud` CLI | people, scripts, agents with a shell | local broker `/v1/cloud/*`, which calls the control plane |
 | Cloud API | the local broker, the apps | `cloud.oscout.net/v1/cloud/*` |
-| MCP | agents | `hosts_list` and `ask` only; no lifecycle tools in the MVP |
+| MCP | agents | `host_list` and `ask` only; no lifecycle tools in the MVP |
 | Hub | remote callers, phone, subscriptions | Hub routes to the machine and wakes it (Hub routing requirement 3) |
 | Mesh | the operator node and its peers | direct Iroh `openscout/mesh/1` when both sides are online |
 
@@ -185,7 +185,7 @@ Rules:
    the same commit as each lifecycle call.
 2. Lifecycle (`up`, `stop`, `rm`, `secrets`) must not be exposed as MCP tools in
    the MVP. Reason: an agent must not create billable machines on its own.
-3. `ask` and `hosts_list` must show cloud machines with their power state.
+3. `ask` and `host_list` must show cloud machines with their power state.
 4. If the operator node is online, a local `scout ask --on <cloud machine>`
    wakes the machine through its own broker and the control plane. If the
    operator node is offline, Hub wakes the machine.

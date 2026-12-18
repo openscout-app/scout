@@ -230,10 +230,10 @@ export const REQUIRED_MCP_TOOLS = [
   "whoami",
   "announce",
   "show",
-  "hosts_list",
-  "agents_search",
-  "invocations_get",
-  "invocations_wait",
+  "host_list",
+  "agent_search",
+  "flight_get",
+  "wait",
 ] as const;
 
 export const EXPECTED_MCP_APP_RESOURCES = [

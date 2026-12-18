@@ -1024,7 +1024,7 @@ describe("local agent prompts", () => {
     ]) {
       expect(prompt).toContain("- example.ts (text/plain): http://127.0.0.1:3200/api/blobs/blob-source");
       expect(prompt).toContain("attachmentId=att-source");
-      expect(prompt).toContain("Use attachments_read with attachmentId");
+      expect(prompt).toContain("Use attachment_read with attachmentId");
       expect(prompt).toContain("Binary/image inspection is unavailable");
       expect(prompt).not.toContain("Fetch/open the attachment URL");
     }
@@ -1840,7 +1840,7 @@ test("canonical task images expose authorized attachment reads instead of invent
     context: { scoutMessageAttachments: [{ id: "image", mediaType: "image/png", blob: { sha256: "a".repeat(64), mediaType: "image/png", byteSize: 8 },
       conversationId: "conversation", messageId: "msg-image" }] },
   }, "flight-image");
-  expect(prompt).toContain("attachments_read");
+  expect(prompt).toContain("attachment_read");
   expect(prompt).toContain('"messageId":"msg-image"');
   expect(prompt).toContain('"conversationId":"conversation"');
   expect(prompt).not.toContain("/api/blobs/");

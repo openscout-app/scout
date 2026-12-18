@@ -2,8 +2,9 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import * as z from "zod/v4";
 import type { WorkCheckpointOutcome } from "../lib/core/broker/service.ts";
-import { SCOUT_BOARD_TOOL_META } from "./mcp-apps.ts";
+import { boardReadInputSchema, SCOUT_BOARD_TOOL_META } from "./mcp-apps.ts";
 import {
+  BOARD_FILTERS,
   CHECKPOINT_SCHEMA,
   DEFAULT_BOARD_ID,
   isSafeCheckpointAssetPath,
@@ -123,6 +124,8 @@ const cardSwarmSchema = z.object({
 });
 
 const cardSchema = z.object({
+  filters: z.array(z.enum(BOARD_FILTERS)).optional(),
+  waitingOn: z.string().optional(),
   workId: z.string(),
   column: z.string(),
   revision: z.number(),
@@ -162,6 +165,8 @@ const cardSchema = z.object({
 });
 
 export const boardReadOutputSchema = z.object({
+  filter: z.enum(BOARD_FILTERS).optional(),
+  filterCounts: z.record(z.enum(BOARD_FILTERS), z.number()).optional(),
   boards: z.array(z.object({ id: z.string(), name: z.string(), version: z.number(), isDefault: z.boolean() })),
   board: z.object({ id: z.string(), name: z.string(), version: z.number(), hash: z.string(), description: z.string().nullable() }),
   columns: z.array(z.object({ id: z.string(), name: z.string(), state: z.string(), purpose: z.string().nullable() })),
@@ -174,23 +179,20 @@ export const boardReadOutputSchema = z.object({
   }).optional(),
 });
 
-export const boardReadInputSchema = z.object({
-  boardId: z.string().optional().describe("A board id from `boards`. Defaults to the default board."),
-  perColumn: z.number().int().positive().optional().describe("Cards to return for each column. Turns on paging: `page.nextByColumn` then holds a cursor for each column with more."),
-  column: z.string().optional().describe("Read one column only. Pass it with `cursor` to read that column's next page."),
-  cursor: z.string().optional().describe("A cursor from `page.nextByColumn`."),
-  closedSince: z.number().optional().describe("Leave out closed items last updated before this time, in milliseconds. Defaults to seven days ago."),
-  limit: z.number().int().positive().optional().describe("Most cards to return when not paging. Defaults to 100."),
-});
-
-/** The read both `scout_board_read` and the board page's snapshot return. */
+/** The read both `board_read` and the board page's snapshot return. */
 export async function readBoardForTool(
   deps: Pick<BoardToolDeps, "readBoard" | "resolveWorkUrl">,
   input: z.infer<typeof boardReadInputSchema>,
 ): Promise<z.infer<typeof boardReadOutputSchema>> {
   const { boardId, ...query } = input;
+  if (query.filter && !query.limit) query.perColumn ??= 10;
   const read = await deps.readBoard(boardId?.trim() || DEFAULT_BOARD_ID, query);
+  if (query.filter && read.filter !== query.filter) {
+    throw new Error("The Scout runtime did not apply this board filter. Update the runtime before filtering.");
+  }
   return {
+    ...(read.filter && { filter: read.filter }),
+    ...(read.filterCounts && { filterCounts: read.filterCounts }),
     boards: read.boards,
     board: read.board,
     columns: read.columns,
@@ -225,16 +227,17 @@ const requestIdField = z.string().min(1).optional().describe("Stable idempotency
 
 export function registerBoardTools(server: McpServer, deps: BoardToolDeps): void {
   server.registerTool(
-    "scout_board_read",
+    "board_read",
     {
       title: "Read the Scout Board",
       description:
         "Read Scout's board: one work lifecycle as columns, with the work items in each column as cards. "
+        + "Filter by blocked, ready to pick up, or claimed. Omit filter for the overview. "
         + "Each card carries its title, owner, who moves next, the columns it can move to (`next`), its active flight, "
         + "and `claim`: who holds the item's lease, until when, and whether the lease has run out. "
         + "Swarm cards include readiness, unmet needs, upstream context, attempts and the lane head for checkpoints. "
         + "`boards` lists every board; pass one of its ids as boardId to read another. "
-        + "To take, renew or give back a card, use scout_task_claim, scout_task_renew and scout_task_release. "
+        + "To take, renew or give back a card, use task_claim, task_renew and task_release. "
         + "Moving a card is a separate work tool. Read-only.",
       inputSchema: boardReadInputSchema,
       outputSchema: boardReadOutputSchema,
@@ -256,7 +259,7 @@ export function registerBoardTools(server: McpServer, deps: BoardToolDeps): void
     renewed: z.boolean(),
   });
   const callerFields = { currentDirectory: z.string().optional(), senderId: z.string().optional() };
-  const workIdField = z.string().describe("A card's `workId` from scout_board_read.");
+  const workIdField = z.string().describe("A card's `workId` from board_read.");
   const leaseMsField = z.number().int().min(WORK_CLAIM_MIN_LEASE_MS).max(WORK_CLAIM_MAX_LEASE_MS).optional()
     .describe("Lease length in milliseconds. Defaults to 15 minutes.");
   const leaseGenerationField = z.number().int().optional()
@@ -271,7 +274,7 @@ export function registerBoardTools(server: McpServer, deps: BoardToolDeps): void
   };
 
   server.registerTool(
-    "scout_board_plan",
+    "board_plan",
     {
       title: "Plan a Scout Board Swarm",
       description:
@@ -327,7 +330,7 @@ export function registerBoardTools(server: McpServer, deps: BoardToolDeps): void
   );
 
   server.registerTool(
-    "scout_task_checkpoint",
+    "task_checkpoint",
     {
       title: "Publish a Scout Task Checkpoint",
       description:
@@ -418,12 +421,12 @@ export function registerBoardTools(server: McpServer, deps: BoardToolDeps): void
   };
 
   server.registerTool(
-    "scout_task_claim",
+    "task_claim",
     {
       title: "Claim a Scout Task",
       description:
         "Take a task (a card on Scout's board) under a lease. One actor holds a task at a time, and the holder becomes its owner. "
-        + "Returns `leaseGeneration`: pass it to scout_task_checkpoint, scout_task_renew and scout_task_release. "
+        + "Returns `leaseGeneration`: pass it to task_checkpoint, task_renew and task_release. "
         + "Renew before `leaseExpiresAt`; an expired lease frees the task for the next claim. "
         + conflictNote,
       inputSchema: z.object({
@@ -441,7 +444,7 @@ export function registerBoardTools(server: McpServer, deps: BoardToolDeps): void
   );
 
   server.registerTool(
-    "scout_task_renew",
+    "task_renew",
     {
       title: "Renew a Scout Task Claim",
       description:
@@ -455,7 +458,7 @@ export function registerBoardTools(server: McpServer, deps: BoardToolDeps): void
   );
 
   server.registerTool(
-    "scout_task_release",
+    "task_release",
     {
       title: "Release a Scout Task",
       description:

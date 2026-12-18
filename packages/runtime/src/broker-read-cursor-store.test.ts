@@ -8,8 +8,8 @@ import type {
 } from "@openscout/protocol";
 
 import { createInMemoryControlRuntime } from "./broker.js";
-import type { BrokerJournalEntry } from "./broker-journal.js";
-import { BrokerDurableStore } from "./broker-durable-store.js";
+import type { BrokerJournalEntry } from "./test-helpers/spine-fixture.js";
+import { TestWriter } from "./test-helpers/spine-fixture.js";
 import { BrokerReadCursorStore } from "./broker-read-cursor-store.js";
 
 function testConversation(): ConversationDefinition {
@@ -68,7 +68,7 @@ function createStore(input: {
   const appended: BrokerJournalEntry[][] = [];
   const ensuredActors: string[] = [];
   const deliveryUpdates: unknown[] = [];
-  const durableStore = new BrokerDurableStore({
+  const durableStore = new TestWriter({
     journal: {
       async appendEntries(entries) {
         appended.push(entries);

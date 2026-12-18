@@ -1,3 +1,4 @@
+import { respondSpineSnapshot } from "../broker/spine-fixture.ts";
 import { afterAll, afterEach, beforeEach, describe, expect, mock, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -147,7 +148,7 @@ describe("getScoutMobileSessionSnapshot", () => {
       body: "Scout is still working; Scout stopped waiting for a synchronous result after 300000ms.",
       visibility: "private",
       policy: "durable",
-      createdAt: 2_500,
+      createdAt: Date.now() - 1_500,
       metadata: {
         source: "broker",
         invocationId: "inv-flight-requester-timeout",
@@ -204,7 +205,7 @@ describe("getScoutMobileSessionSnapshot", () => {
       body: "Finished the requested change.",
       visibility: "private",
       policy: "durable",
-      createdAt: 2_000,
+      createdAt: Date.now() - 2_000,
     };
     installBrokerSnapshot(brokerSnapshot);
 
@@ -357,7 +358,7 @@ function brokerSnapshotWithFlight(flight: {
         body: "/recent",
         visibility: "private",
         policy: "durable",
-        createdAt: 1_000,
+        createdAt: Date.now() - 3_000,
       },
     },
     flights: {
@@ -368,7 +369,7 @@ function brokerSnapshotWithFlight(flight: {
         targetAgentId: "scoutbot",
         state: flight.state,
         summary: flight.summary,
-        startedAt: 2_000,
+        startedAt: Date.now() - 2_000,
         metadata: flight.metadata,
       },
     },
@@ -399,9 +400,10 @@ function installBrokerSnapshot(snapshot: unknown) {
       switch (new URL(request.url).pathname) {
         case "/health": return Response.json(await service.readHealth());
         case "/v1/node": return Response.json(await service.readNode());
-        case "/v1/snapshot": snapshotRequests++; return Response.json(await service.readSnapshot());
-        default: return new Response("unexpected broker route", { status: 404 });
-      }
+        case "/v1/head": snapshotRequests++; break;
+        }
+      return respondSpineSnapshot(new URL(request.url), await service.readSnapshot(), await service.readNode())
+        ?? new Response("unexpected broker route", { status: 404 });
     },
   });
   process.env.OPENSCOUT_BROKER_INTERNAL_URL = broker.url.origin;

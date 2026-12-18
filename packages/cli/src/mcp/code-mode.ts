@@ -300,7 +300,7 @@ export async function runScoutQuery(input: {
   });
 
   if (!run.ok) {
-    const decoded = decodeOperationError(run.error ?? "scout_query failed", run.failureReason);
+    const decoded = decodeOperationError(run.error ?? "query failed", run.failureReason);
     return {
       ok: false,
       error: decoded.error,
@@ -401,7 +401,7 @@ export interface ToolUseCodeModeDeps {
 
 /**
  * Build strictly read-only `scout.tools.query(...)` and `scout.tools.summary(...)`
- * operations for `scout_query` code mode.
+ * operations for `query` code mode.
  */
 export function createToolUseQueryOperations(
   deps: ToolUseCodeModeDeps = {},

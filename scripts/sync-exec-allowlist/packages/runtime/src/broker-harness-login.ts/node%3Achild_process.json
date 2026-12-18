@@ -1,0 +1,7 @@
+{
+  "path": "packages/runtime/src/broker-harness-login.ts",
+  "symbol": "node:child_process",
+  "category": "process-lifecycle",
+  "reason": "Owns asynchronous native Claude and Codex login and status processes with bounded lifetimes",
+  "owner": "runtime"
+}

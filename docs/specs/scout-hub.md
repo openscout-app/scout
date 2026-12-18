@@ -403,7 +403,7 @@ Add to `packages/protocol/src/mcp-core-tools.ts` and register in
 - `hub_unsubscribe` (`id`).
 - `hub_subscriptions`.
 
-Hub must answer `who`, `hosts`, `messages_inbox`, `broker_feed` and `hub_log`
+Hub must answer `who`, `hosts`, `message_inbox`, `broker_feed` and `hub_log`
 from its own data when the owning Mac is offline. Hub must forward host-specific
 tool calls over that host's Hub link.
 

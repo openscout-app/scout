@@ -24,6 +24,8 @@ import {
 } from "@openscout/runtime/harnesses";
 import {
   SQLiteControlPlaneStore,
+  intakeTerminalSession,
+  type TerminalSessionIntakeInput,
   endpointMatchesTargetSessionAddress,
   resolveOpenScoutSupportPaths,
   runtimeSessionAddressEntries,
@@ -41,13 +43,16 @@ import { ScoutCliError } from "../errors.ts";
 import { readCliInputFile } from "../input-file.ts";
 import { parseObservedSessionSelector, readObservedSessionMaterials } from "../runtime-read.ts";
 import type { ObservedSessionMaterials } from "@openscout/protocol";
+import { scoutBrokerPaths } from "@openscout/protocol";
 import {
   attachScoutManagedLocalSession,
   ensureScoutCodexChatWork,
+  interruptScoutSession,
   loadScoutLiveSessionContext,
   resolveScoutBrokerUrl,
   readScoutBrokerSnapshotResult,
   resolveScoutSenderId,
+  steerScoutSession,
 } from "../../lib/core/broker/service.ts";
 import { askScoutApp } from "../scout-app-socket.ts";
 import { runSessionNamesAction, runSessionRenameAction } from "./session-rename.ts";
@@ -72,6 +77,10 @@ Usage:
   scout session touched <native-session-id> --node <node-id> --harness <claude|codex|pi>
                                             Show observed files for an exact session tuple
   scout session send <session-id> <text>      Type into a live session (--draft fills; --request-reply stamps return address)
+  scout session interrupt <session-id|addr> [--on <host>] [--force] [--reason <text>]
+                                            Interrupt an active turn on a local or remote session
+  scout session steer <session-id|addr> <prompt> [--on <host>]
+                                            Send mid-turn steering input to an active session
   scout session transfer [<pid>] [--name <tmux>] [--alias @x] [--dry-run] [--no-reattach]
                                             Move a live Claude/Grok TUI into tmux, same session
   scout session pin [--session <codex-thread-id>] [--title <name>]
@@ -165,6 +174,13 @@ export async function runSessionCommand(context: ScoutCommandContext, args: stri
     case "send":
       await runSessionSendAction(context, args.slice(1));
       return;
+    case "interrupt":
+    case "stop":
+      await runSessionInterruptAction(context, args.slice(1));
+      return;
+    case "steer":
+      await runSessionSteerAction(context, args.slice(1));
+      return;
     case "pin":
       await runSessionPinAction(context, args.slice(1));
       return;
@@ -181,7 +197,7 @@ export async function runSessionCommand(context: ScoutCommandContext, args: stri
       return;
     default:
       throw new ScoutCliError(
-        `unknown session action: ${action} (try: scout session intake|list|address|fork|send|touched|pin|transfer|rename <session-id>)`,
+        `unknown session action: ${action} (try: scout session intake|list|address|fork|send|interrupt|steer|touched|pin|transfer|rename <session-id>)`,
       );
   }
 }
@@ -492,7 +508,7 @@ async function runSessionIntakeAction(context: ScoutCommandContext, args: string
   });
   const terminalSessionRecord = options.dryRun
     ? undefined
-    : registerTerminalSessionIntake(context, {
+    : await registerTerminalSessionIntake(context, {
         harness: harnessEntry.name,
         sourceSessionId: options.sessionId,
         cwd: options.cwd,
@@ -573,22 +589,17 @@ async function runSessionListAction(context: ScoutCommandContext, args: string[]
     throw new ScoutCliError(`unexpected argument for session list: ${arg}`);
   }
 
-  const store = openTerminalSessionStore(context);
-  try {
-    const sessions = store.listTerminalSessions({
-      ...(harness ? { harness } : {}),
-      ...(backend ? { backend } : {}),
-      limit,
-    });
-    context.output.writeValue({
-      ok: true,
-      action: "session_list",
-      count: sessions.length,
-      sessions,
-    } satisfies SessionListPayload, renderSessionList);
-  } finally {
-    store.close();
-  }
+  const sessions = await listTerminalSessionRecords(context, {
+    ...(harness ? { harness } : {}),
+    ...(backend ? { backend } : {}),
+    limit,
+  });
+  context.output.writeValue({
+    ok: true,
+    action: "session_list",
+    count: sessions.length,
+    sessions,
+  } satisfies SessionListPayload, renderSessionList);
 }
 
 type SessionIntakeOptions = {
@@ -746,73 +757,92 @@ function openTerminalSessionStore(context: ScoutCommandContext): SQLiteControlPl
   return new SQLiteControlPlaneStore(resolveControlPlaneDbPath(context));
 }
 
-function registerTerminalSessionIntake(
+/**
+ * Where registry writes and reads go. The runtime is the registry's writer and
+ * announces each change. A store file named outright (tests, tooling) is
+ * written directly, and so is the default store when the runtime does not
+ * answer. OPENSCOUT_CONTROL_HOME alone does not bypass the runtime: agents the
+ * runtime starts inherit it, and their hooks must still announce changes.
+ */
+function terminalRegistryViaRuntime(context: ScoutCommandContext): boolean {
+  return !context.env.OPENSCOUT_CONTROL_PLANE_DB?.trim();
+}
+
+const TERMINAL_REGISTRY_RUNTIME_TIMEOUT_MS = 3_000;
+
+class RuntimeUnreachableError extends Error {}
+
+async function terminalRegistryRequest<T>(path: string, init?: RequestInit): Promise<T> {
+  let response: Response;
+  try {
+    response = await fetch(new URL(path, resolveScoutBrokerUrl()), {
+      ...init,
+      headers: { "content-type": "application/json", ...(init?.headers ?? {}) },
+      signal: AbortSignal.timeout(TERMINAL_REGISTRY_RUNTIME_TIMEOUT_MS),
+    });
+  } catch (error) {
+    throw new RuntimeUnreachableError(error instanceof Error ? error.message : String(error));
+  }
+  const payload = await response.json().catch(() => ({})) as T & { error?: string; detail?: string };
+  if (!response.ok) {
+    throw new ScoutCliError(payload.detail ?? payload.error ?? `runtime returned HTTP ${response.status}`);
+  }
+  return payload;
+}
+
+async function registerTerminalSessionIntake(
   context: ScoutCommandContext,
-  input: {
-    harness: string;
-    sourceSessionId: string;
-    cwd: string;
-    resumeCommand: string;
-    surface: TerminalSurface;
-  },
-): TerminalSessionRecord {
+  input: TerminalSessionIntakeInput,
+): Promise<TerminalSessionRecord> {
+  if (terminalRegistryViaRuntime(context)) {
+    try {
+      const result = await terminalRegistryRequest<{ session: TerminalSessionRecord }>(
+        scoutBrokerPaths.v1.terminalSessionsIntake,
+        { method: "POST", body: JSON.stringify({ ...input, source: "scout-cli" }) },
+      );
+      return result.session;
+    } catch (error) {
+      if (!(error instanceof RuntimeUnreachableError)) throw error;
+      // The runtime is down. Keep the record; the next registry read finds it.
+    }
+  }
   const store = openTerminalSessionStore(context);
   try {
-    const existing = store.listTerminalSessions({
-      harness: input.harness,
-      sourceSessionId: input.sourceSessionId,
-      limit: 1,
-    })[0];
-    return store.upsertTerminalSession({
-      ...(existing ? { id: existing.id } : {}),
-      harness: input.harness,
-      sourceSessionId: input.sourceSessionId,
-      cwd: input.cwd,
-      resumeCommand: input.resumeCommand,
-      surfaces: mergeTerminalSurfaces(existing?.surfaces ?? [], input.surface),
-      metadata: {
-        ...(existing?.metadata ?? {}),
-        source: "scout-cli",
-        updatedBy: "session_intake",
-      },
+    return intakeTerminalSession(store, input, { source: "scout-cli" });
+  } finally {
+    store.close();
+  }
+}
+
+async function listTerminalSessionRecords(
+  context: ScoutCommandContext,
+  options: { harness?: string; backend?: TerminalBackend; limit: number },
+): Promise<TerminalSessionRecord[]> {
+  if (terminalRegistryViaRuntime(context)) {
+    const query = new URLSearchParams({ limit: String(options.limit) });
+    if (options.harness) query.set("harness", options.harness);
+    if (options.backend) query.set("backend", options.backend);
+    try {
+      const result = await terminalRegistryRequest<{ sessions: TerminalSessionRecord[] }>(
+        `${scoutBrokerPaths.v1.terminalSessions}?${query.toString()}`,
+      );
+      return result.sessions;
+    } catch (error) {
+      if (!(error instanceof RuntimeUnreachableError)) throw error;
+    }
+  }
+  const store = openTerminalSessionStore(context);
+  try {
+    return store.listTerminalSessions({
+      ...(options.harness ? { harness: options.harness } : {}),
+      ...(options.backend ? { backend: options.backend } : {}),
+      limit: options.limit,
     });
   } finally {
     store.close();
   }
 }
 
-export function mergeTerminalSurfaces(
-  existing: readonly TerminalSurface[],
-  next: TerminalSurface,
-): TerminalSurface[] {
-  const key = terminalSurfaceKey(next);
-  let replaced = false;
-  const merged = existing.map((surface) => {
-    if (terminalSurfaceKey(surface) !== key) {
-      return surface;
-    }
-    replaced = true;
-    return {
-      ...surface,
-      ...next,
-      paneId: next.paneId ?? surface.paneId,
-      state: next.state ?? surface.state,
-      socketDir: next.socketDir ?? surface.socketDir,
-      relay: {
-        ...surface.relay,
-        ...next.relay,
-      },
-    };
-  });
-  if (!replaced) {
-    merged.push(next);
-  }
-  return merged;
-}
-
-function terminalSurfaceKey(surface: Pick<TerminalSurface, "backend" | "sessionName">): string {
-  return `${surface.backend}:${surface.sessionName}`;
-}
 
 function defaultTerminalSessionName(input: { backend: TerminalBackend; harness: string; cwd: string; sessionId: string }): string {
   const projectName = sanitizeTerminalSessionNamePart(basename(input.cwd) || "workspace", 28);
@@ -1547,6 +1577,122 @@ async function runSessionSendAction(context: ScoutCommandContext, args: string[]
   }
   const result = await deliverDirectSessionInput(context.env, { sessionId, harness: harness ?? null, body, ...(draft ? { mode: "draft" as const } : {}) });
   context.output.writeValue({ sessionId, ...result }, () => renderInPlaceDelivery(sessionId, result));
+  if (!result.ok) process.exitCode = 1;
+}
+
+async function runSessionInterruptAction(context: ScoutCommandContext, args: string[]): Promise<void> {
+  if (args.includes("--help") || args.includes("-h")) {
+    context.output.writeText("Usage: scout session interrupt <sessionId|address> [--on <host>] [--force] [--reason <text>]");
+    return;
+  }
+  let host: string | undefined;
+  let force = false;
+  let reason: string | undefined;
+  const positionals: string[] = [];
+  for (let index = 0; index < args.length; index += 1) {
+    const arg = args[index]!;
+    if (arg === "--on" || arg === "--host") {
+      const value = args[index + 1]?.trim();
+      if (!value) throw new ScoutCliError(`${arg} requires a host name`);
+      host = value;
+      index += 1;
+    } else if (arg.startsWith("--on=") || arg.startsWith("--host=")) {
+      const value = arg.slice(arg.indexOf("=") + 1).trim();
+      if (!value) throw new ScoutCliError("--on requires a host name");
+      host = value;
+    } else if (arg === "--force") {
+      force = true;
+    } else if (arg === "--reason") {
+      const value = args[index + 1]?.trim();
+      if (!value) throw new ScoutCliError("--reason requires text");
+      reason = value;
+      index += 1;
+    } else if (arg.startsWith("--reason=")) {
+      const value = arg.slice("--reason=".length).trim();
+      if (!value) throw new ScoutCliError("--reason requires text");
+      reason = value;
+    } else if (arg.startsWith("-")) {
+      throw new ScoutCliError(`unknown option for session interrupt: ${arg}`);
+    } else {
+      positionals.push(arg);
+    }
+  }
+  const sessionId = positionals[0]?.trim();
+  if (!sessionId) {
+    throw new ScoutCliError("session interrupt requires <sessionId|address>");
+  }
+  if (positionals.length > 1) {
+    throw new ScoutCliError(`unexpected extra argument for session interrupt: ${positionals[1]}`);
+  }
+  const brokerUrl = resolveScoutBrokerUrl();
+  const result = await interruptScoutSession(brokerUrl, sessionId, {
+    ...(host ? { host } : {}),
+    ...(force ? { force: true } : {}),
+    ...(reason ? { reason } : {}),
+  });
+  context.output.writeValue(result, (value) => {
+    if (!value.ok) return value.detail;
+    const via = value.method ? ` via ${value.method}` : "";
+    const flight = value.cancelledFlightId ? ` (cancelled ${value.cancelledFlightId})` : "";
+    const remote = value.remoteForwarded ? " (remote)" : "";
+    return `Session ${value.sessionId}: interrupted${via}${flight}${remote}`;
+  });
+  if (!result.ok) process.exitCode = 1;
+}
+
+async function runSessionSteerAction(context: ScoutCommandContext, args: string[]): Promise<void> {
+  if (args.includes("--help") || args.includes("-h")) {
+    context.output.writeText("Usage: scout session steer <sessionId|address> <prompt> [--on <host>] [--prompt-file <path>]");
+    return;
+  }
+  let host: string | undefined;
+  let promptFile: string | undefined;
+  const positionals: string[] = [];
+  for (let index = 0; index < args.length; index += 1) {
+    const arg = args[index]!;
+    if (arg === "--on" || arg === "--host") {
+      const value = args[index + 1]?.trim();
+      if (!value) throw new ScoutCliError(`${arg} requires a host name`);
+      host = value;
+      index += 1;
+    } else if (arg.startsWith("--on=") || arg.startsWith("--host=")) {
+      const value = arg.slice(arg.indexOf("=") + 1).trim();
+      if (!value) throw new ScoutCliError("--on requires a host name");
+      host = value;
+    } else if (arg === "--prompt-file") {
+      const value = args[index + 1]?.trim();
+      if (!value) throw new ScoutCliError("--prompt-file requires a path");
+      promptFile = value;
+      index += 1;
+    } else if (arg.startsWith("--prompt-file=")) {
+      const value = arg.slice("--prompt-file=".length).trim();
+      if (!value) throw new ScoutCliError("--prompt-file requires a path");
+      promptFile = value;
+    } else if (arg.startsWith("-")) {
+      throw new ScoutCliError(`unknown option for session steer: ${arg}`);
+    } else {
+      positionals.push(arg);
+    }
+  }
+  const sessionId = positionals.shift()?.trim();
+  if (!sessionId) {
+    throw new ScoutCliError("session steer requires <sessionId|address>");
+  }
+  const prompt = (promptFile ? await readCliInputFile(promptFile, "prompt") : positionals.join(" ")).trim();
+  if (!prompt) {
+    throw new ScoutCliError("session steer requires <prompt> (inline or --prompt-file <path>)");
+  }
+  const brokerUrl = resolveScoutBrokerUrl();
+  const result = await steerScoutSession(brokerUrl, sessionId, {
+    prompt,
+    ...(host ? { host } : {}),
+  });
+  context.output.writeValue(result, (value) => {
+    if (!value.ok) return value.detail;
+    const via = value.method ? ` via ${value.method}` : "";
+    const remote = value.remoteForwarded ? " (remote)" : "";
+    return `Session ${value.sessionId}: steered${via}${remote}`;
+  });
   if (!result.ok) process.exitCode = 1;
 }
 

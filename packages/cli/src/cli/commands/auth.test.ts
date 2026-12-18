@@ -9,11 +9,18 @@ import { promisify } from "node:util";
 import { DEFAULT_OPENSCOUT_MESH_RELAY_URL, DEFAULT_OPENSCOUT_MESH_RENDEZVOUS_URL } from "@openscout/protocol";
 import { meshBridgeConfigPath } from "@openscout/runtime";
 import { isMeshBridgeCredentialAudience, validateMeshBridgeConfig } from "@openscout/runtime/mesh";
-import { distKeyPath, fileDistKeyStore } from "@openscout/runtime/routing";
+import {
+  distKeyPath,
+  fileDistKeyStore,
+  legacyLocalAccountRecordPath,
+  localAccountRecordPath,
+  patchLocalAccountRecord,
+  readLocalAccountRecord,
+} from "@openscout/runtime/routing";
 import { resolveInstalledWebFullClient } from "@openscout/runtime/client";
 
 import { createScoutCommandContext } from "../context.ts";
-import { fileHostCredentialStore, runAuthCommand } from "./auth.ts";
+import { describeSignInExpiry, fileHostCredentialStore, parseOwnerHandle, runAuthCommand, sanitizeLoginLabel } from "./auth.ts";
 import { runWebCommand, type ScoutWebCommandDeps } from "./web.ts";
 
 const HOST = "https://openscout.app";
@@ -138,7 +145,11 @@ describe("scout auth login", () => {
     expect(run.prompts.join("\n")).toContain(GRANT.verification_uri_complete);
     expect(run.prompts.join("\n")).toContain("Code: BCDF-GHJK");
     expect(savedKey()).toBe(KEY);
-    expect(run.lines.join("\n")).toBe(`Signed in as arach. Key saved in ${keyWhere()}.\nNext: scout web install`);
+    expect(run.lines.join("\n")).toBe([
+      `Signed in as arach. Key saved in ${keyWhere()}.`,
+      "This host isn't enrolled for cross-host reach yet. Run: scout auth login --node <name> to enroll this host",
+      "Next: scout web install",
+    ].join("\n"));
     // The key is saved, never shown.
     expect([...run.lines, ...run.prompts].join("\n")).not.toContain(KEY);
   });
@@ -392,5 +403,332 @@ describe("scout auth host fleet identity", () => {
 
     const bad = harness();
     await expect(runAuthCommand(bad.context, ["login", "--node", "bad/node name"], bad.deps)).rejects.toThrow("--node must match");
+  });
+});
+
+const HOST_TOKEN = `osbr_${"e".repeat(64)}`;
+const APPROVED_WITH_HOST = {
+  status: 200,
+  body: {
+    ...APPROVED.body,
+    host: { token: HOST_TOKEN, id: "cred-9", node: "mini", relay: DEFAULT_OPENSCOUT_MESH_RELAY_URL },
+  },
+};
+const accountRecord = () => readLocalAccountRecord(support);
+const recordOnDisk = () => existsSync(localAccountRecordPath(support));
+
+describe("scout auth login for apps", () => {
+  test("--label names the key, drops the web install hint, and is recorded", async () => {
+    const run = harness({ polls: [{ status: 200, body: { ...APPROVED.body, label: "Scout on mini" } }] });
+    await runAuthCommand(run.context, ["login", "--label", "Scout on mini"], run.deps);
+    expect(run.requests[0]!.body).toEqual({ label: "Scout on mini" });
+    expect(run.lines.join("\n")).not.toContain("Next:");
+    expect(accountRecord()!.accountKey).toEqual({ present: true, where: keyWhere(), label: "Scout on mini" });
+  });
+
+  test("--label is reduced to printable ASCII, at most 80 characters", async () => {
+    expect(sanitizeLoginLabel("  Scout\u00a0on\tmini\u2603  ")).toBe("Scoutonmini");
+    expect(sanitizeLoginLabel("x".repeat(200))).toHaveLength(80);
+    const run = harness();
+    await runAuthCommand(run.context, ["login", `--label=Scout on mini \u{1F680}${"y".repeat(100)}`], run.deps);
+    const sent = (run.requests[0]!.body as { label: string }).label;
+    expect(sent.startsWith("Scout on mini y")).toBe(true);
+    expect(sent).toHaveLength(80);
+    expect(/^[\x20-\x7e]+$/.test(sent)).toBe(true);
+  });
+
+  test("an empty --label, or --label with --key, stops before any request", async () => {
+    const empty = harness();
+    await expect(runAuthCommand(empty.context, ["login", "--label", "\u2603\u2603"], empty.deps)).rejects.toThrow("--label needs printable text");
+    expect(empty.requests).toHaveLength(0);
+    const pasted = harness();
+    await expect(runAuthCommand(pasted.context, ["login", "--key", "osdist_pasted", "--label", "x"], pasted.deps)).rejects.toThrow("--label names the key");
+    expect(pasted.requests).toHaveLength(0);
+    expect(savedKey()).toBeNull();
+  });
+
+  test("--owner sends the profile handle and says the app was asked when the host names it back", async () => {
+    const run = harness({ grant: { status: 200, body: { ...GRANT, owner: "arach" } } });
+    await runAuthCommand(run.context, ["login", "--owner", "https://oscout.net/Arach"], run.deps);
+    expect(run.requests[0]!.body).toEqual({ label: "Scout CLI on mini", owner: "arach" });
+    expect(run.prompts.join("\n")).toContain("Asked arach to approve in the Scout app.");
+    expect(savedKey()).not.toBeNull();
+  });
+
+  test("--owner says nothing about the app when the host did not take it", async () => {
+    const run = harness();
+    await runAuthCommand(run.context, ["login", "--owner", "@arach"], run.deps);
+    expect(run.requests[0]!.body).toEqual({ label: "Scout CLI on mini", owner: "arach" });
+    expect(run.prompts.join("\n")).not.toContain("Scout app");
+  });
+
+  test("--owner accepts a profile handle or link and refuses anything else before any request", async () => {
+    expect(parseOwnerHandle("arach")).toBe("arach");
+    expect(parseOwnerHandle(" @Arach ")).toBe("arach");
+    expect(parseOwnerHandle("oscout.net/arach/")).toBe("arach");
+    for (const bad of ["", "-arach", "a b", "http://oscout.net/arach", "https://evil.example/arach", "https://oscout.net/arach?x=1", "oscout.net/a/b"]) {
+      expect(() => parseOwnerHandle(bad)).toThrow("--owner must be a Scout profile");
+    }
+    const run = harness();
+    await expect(runAuthCommand(run.context, ["login", "--owner", "no such/thing"], run.deps)).rejects.toThrow("--owner must be");
+    expect(run.requests).toHaveLength(0);
+    const pasted = harness();
+    await expect(runAuthCommand(pasted.context, ["login", "--key", "osdist_pasted", "--owner", "arach"], pasted.deps)).rejects.toThrow("--owner asks for approval");
+    expect(pasted.requests).toHaveLength(0);
+  });
+
+  test("an owner the host does not know stops with a plain reason", async () => {
+    const run = harness({ grant: { status: 400, body: { error: "unknown_owner" } } });
+    await expect(runAuthCommand(run.context, ["login", "--owner", "nobody"], run.deps)).rejects.toThrow('No Scout profile takes sign-in requests as "nobody"');
+    expect(savedKey()).toBeNull();
+  });
+
+  test("--no-browser drops the web install hint", async () => {
+    const run = harness();
+    await runAuthCommand(run.context, ["login", "--no-browser"], run.deps);
+    expect(run.lines.join("\n")).not.toContain("Next:");
+  });
+
+  test("the page and code keep the shape apps parse, then the expiry and how to cancel", async () => {
+    const run = harness({ tty: false });
+    await runAuthCommand(run.context, ["login", "--no-browser"], run.deps);
+    const stderr = run.prompts.join("\n");
+    expect(stderr).toContain(`To sign in, open this page and confirm the code:\n  ${GRANT.verification_uri_complete}\nCode: BCDF-GHJK\n`);
+    // The same patterns the web server uses to read the prompt.
+    expect(stderr.match(/^\s+(https?:\/\/\S+)\s*$/m)?.[1]).toBe(GRANT.verification_uri_complete);
+    expect(stderr.match(/^Code:\s*(\S+)\s*$/m)?.[1]).toBe("BCDF-GHJK");
+    expect(run.prompts).toContain("Expires in 10 minutes. Press Ctrl-C to cancel.");
+  });
+
+  test("the expiry follows what the host granted", async () => {
+    expect(describeSignInExpiry(600)).toBe("Expires in 10 minutes.");
+    expect(describeSignInExpiry(119)).toBe("Expires in 1 minute.");
+    expect(describeSignInExpiry(45)).toBe("Expires in 45 seconds.");
+    expect(describeSignInExpiry(1)).toBe("Expires in 1 second.");
+    const run = harness({ grant: { status: 200, body: { ...GRANT, expires_in: 900 } } });
+    await runAuthCommand(run.context, ["login"], run.deps);
+    expect(run.prompts).toContain("Expires in 15 minutes. Press Ctrl-C to cancel.");
+  });
+
+  test("--json prints one value with the login and the enrolled host, never a credential", async () => {
+    const run = harness({ json: true, polls: [APPROVED_WITH_HOST] });
+    await runAuthCommand(run.context, ["login", "--node", "mini"], run.deps);
+    expect(run.lines).toHaveLength(1);
+    expect(JSON.parse(run.lines[0]!)).toEqual({
+      signedIn: true,
+      login: "arach",
+      label: "Scout CLI on mini",
+      keyWhere: keyWhere(),
+      host: { node: "mini", relayUrl: DEFAULT_OPENSCOUT_MESH_RELAY_URL, credentialId: "cred-9", where: fileHostCredentialStore(support).where },
+    });
+    expect(run.lines[0]).not.toContain(KEY);
+    expect(run.lines[0]).not.toContain(HOST_TOKEN);
+    expect(run.lines[0]).not.toContain("enrolled for cross-host reach");
+  });
+});
+
+describe("cancelling a waiting sign-in", () => {
+  const cancelRequests = (run: ReturnType<typeof harness>) =>
+    run.requests.filter((request) => request.url.endsWith("/v1/cli/device/cancel"));
+
+  test("an abort abandons the sign-in on the host and saves nothing", async () => {
+    const controller = new AbortController();
+    const run = harness();
+    await expect(runAuthCommand(run.context, ["login"], {
+      ...run.deps,
+      signal: controller.signal,
+      sleep: async (_ms, signal) => {
+        controller.abort();
+        throw signal.reason;
+      },
+    })).rejects.toThrow("Sign-in cancelled. Nothing was saved.");
+    // The harness answers 404, as an older host without the route would; that is ignored.
+    expect(cancelRequests(run)).toEqual([{ url: `${HOST}/v1/cli/device/cancel`, method: "POST", body: { device_code: DEVICE_CODE } }]);
+    expect(savedKey()).toBeNull();
+    expect(recordOnDisk()).toBe(false);
+  });
+
+  test("an abort during a poll also abandons it, and a dropped cancel request is ignored", async () => {
+    const controller = new AbortController();
+    const run = harness();
+    const seen: string[] = [];
+    await expect(runAuthCommand(run.context, ["login"], {
+      ...run.deps,
+      signal: controller.signal,
+      sleep: async () => undefined,
+      fetchImpl: async (input, init) => {
+        const url = String(input);
+        seen.push(url);
+        if (url.endsWith("/v1/cli/device/code")) return Response.json(GRANT);
+        if (url.endsWith("/v1/cli/device/token")) {
+          controller.abort();
+          throw new Error("aborted");
+        }
+        if (url.endsWith("/v1/cli/device/cancel")) {
+          expect(JSON.parse(String(init?.body))).toEqual({ device_code: DEVICE_CODE });
+          throw new Error("socket hang up");
+        }
+        return Response.json({ error: "not_found" }, { status: 404 });
+      },
+    })).rejects.toThrow("Sign-in cancelled. Nothing was saved.");
+    expect(seen.at(-1)).toBe(`${HOST}/v1/cli/device/cancel`);
+    expect(savedKey()).toBeNull();
+  });
+
+  test.each(["SIGTERM", "SIGINT"] as const)("%s cancels the wait and releases its handlers", async (name) => {
+    const before = { SIGTERM: process.listenerCount("SIGTERM"), SIGINT: process.listenerCount("SIGINT") };
+    const run = harness();
+    await expect(runAuthCommand(run.context, ["login"], {
+      ...run.deps,
+      sleep: async (_ms, signal) => {
+        expect(process.listenerCount("SIGTERM")).toBe(before.SIGTERM + 1);
+        expect(process.listenerCount("SIGINT")).toBe(before.SIGINT + 1);
+        process.emit(name);
+        expect(signal.aborted).toBe(true);
+        throw signal.reason;
+      },
+    })).rejects.toThrow("Sign-in cancelled. Nothing was saved.");
+    expect(cancelRequests(run)).toHaveLength(1);
+    expect(process.listenerCount("SIGTERM")).toBe(before.SIGTERM);
+    expect(process.listenerCount("SIGINT")).toBe(before.SIGINT);
+    expect(savedKey()).toBeNull();
+  });
+});
+
+describe("the local account record", () => {
+  test("a browser sign-in records the login and key, never the key itself", async () => {
+    const run = harness();
+    await runAuthCommand(run.context, ["login"], run.deps);
+    expect(accountRecord()).toMatchObject({
+      login: "arach",
+      accountKey: { present: true, where: keyWhere(), label: "Scout CLI on mini" },
+      host: { enrolled: false },
+      desktop: { connected: false },
+    });
+    expect(readFileSync(localAccountRecordPath(support), "utf8")).not.toContain(KEY);
+  });
+
+  test("a pasted key is recorded with the name the host gives it", async () => {
+    const run = harness();
+    await runAuthCommand(run.context, ["login", "--key", "osdist_pasted"], run.deps);
+    expect(accountRecord()).toMatchObject({ login: "arach", accountKey: { present: true, where: keyWhere(), label: "mini" } });
+    expect(readFileSync(localAccountRecordPath(support), "utf8")).not.toContain("osdist_pasted");
+  });
+
+  test("an enrolled host is recorded without its credential, and the enroll hint goes away", async () => {
+    const run = harness({ polls: [APPROVED_WITH_HOST] });
+    await runAuthCommand(run.context, ["login", "--node", "mini"], run.deps);
+    expect(accountRecord()!.host).toEqual({ enrolled: true, node: "mini", relayUrl: DEFAULT_OPENSCOUT_MESH_RELAY_URL, credentialId: "cred-9" });
+    expect(readFileSync(localAccountRecordPath(support), "utf8")).not.toContain(HOST_TOKEN);
+    expect(run.lines.join("\n")).not.toContain("enrolled for cross-host reach");
+
+    // Signing in again without --node keeps the enrollment and doesn't ask for it.
+    const again = harness();
+    await runAuthCommand(again.context, ["login"], again.deps);
+    expect(accountRecord()!.host.enrolled).toBe(true);
+    expect(again.lines.join("\n")).not.toContain("enrolled for cross-host reach");
+  });
+
+  test("a legacy web/account.json login and plan carry into the record", async () => {
+    mkdirSync(join(support, "web"), { recursive: true });
+    writeFileSync(legacyLocalAccountRecordPath(support), JSON.stringify({ login: "arach", plan: "Pro", checkedAt: "2026-11-30T12:00:00.000Z" }));
+    const run = harness();
+    await runAuthCommand(run.context, ["login"], run.deps);
+    expect(accountRecord()).toMatchObject({ login: "arach", plan: "Pro", checkedAt: "2026-11-30T12:00:00.000Z", accountKey: { present: true } });
+  });
+
+  test("logout with only a key removes the record and the legacy cache", async () => {
+    const run = harness();
+    await runAuthCommand(run.context, ["login"], run.deps);
+    writeFileSync(legacyLocalAccountRecordPath(support), JSON.stringify({ login: "arach", plan: "Pro", checkedAt: "2026-11-30T12:00:00.000Z" }));
+    const out = harness();
+    await runAuthCommand(out.context, ["logout"], out.deps);
+    expect(recordOnDisk()).toBe(false);
+    expect(existsSync(legacyLocalAccountRecordPath(support))).toBe(false);
+  });
+
+  test("logout keeps an enrolled host and a connected desktop, clearing only the key", async () => {
+    const login = harness({ polls: [APPROVED_WITH_HOST] });
+    await runAuthCommand(login.context, ["login", "--node", "mini"], login.deps);
+    patchLocalAccountRecord(support, { desktop: { connected: true, computerId: "computer-1", label: "Scout Desktop" } });
+    const out = harness();
+    await runAuthCommand(out.context, ["logout"], out.deps);
+    expect(accountRecord()).toMatchObject({
+      login: "arach",
+      accountKey: { present: false, where: null, label: null },
+      host: { enrolled: true, node: "mini", credentialId: "cred-9" },
+      desktop: { connected: true, computerId: "computer-1" },
+    });
+  });
+
+  test("logout --host clears only the host section", async () => {
+    const login = harness({ polls: [APPROVED_WITH_HOST] });
+    await runAuthCommand(login.context, ["login", "--node", "mini"], login.deps);
+    patchLocalAccountRecord(support, { desktop: { connected: true, computerId: "computer-1", label: null } });
+    const out = harness();
+    await runAuthCommand(out.context, ["logout", "--host"], out.deps);
+    expect(await fileHostCredentialStore(support).read()).toBeNull();
+    expect(savedKey()).toBe(KEY);
+    expect(accountRecord()).toMatchObject({
+      login: "arach",
+      accountKey: { present: true, where: keyWhere(), label: "Scout CLI on mini" },
+      host: { enrolled: false, node: null, relayUrl: null, credentialId: null },
+      desktop: { connected: true, computerId: "computer-1" },
+    });
+  });
+
+  test("logout --host without a record writes none", async () => {
+    const out = harness();
+    await runAuthCommand(out.context, ["logout", "--host"], out.deps);
+    expect(recordOnDisk()).toBe(false);
+  });
+
+  test("logout --all clears key and host; the record stays only while a desktop is connected", async () => {
+    const login = harness({ polls: [APPROVED_WITH_HOST] });
+    await runAuthCommand(login.context, ["login", "--node", "mini"], login.deps);
+    patchLocalAccountRecord(support, { desktop: { connected: true, computerId: "computer-1", label: null } });
+    const withDesktop = harness();
+    await runAuthCommand(withDesktop.context, ["logout", "--all"], withDesktop.deps);
+    expect(accountRecord()).toMatchObject({
+      accountKey: { present: false },
+      host: { enrolled: false, node: null, credentialId: null },
+      desktop: { connected: true },
+    });
+
+    patchLocalAccountRecord(support, { desktop: { connected: false } });
+    const relogin = harness({ polls: [APPROVED_WITH_HOST] });
+    await runAuthCommand(relogin.context, ["login", "--node", "mini"], relogin.deps);
+    const all = harness();
+    await runAuthCommand(all.context, ["logout", "--all"], all.deps);
+    expect(recordOnDisk()).toBe(false);
+  });
+
+  test("status reports a connected desktop from the record and repairs a stale key section", async () => {
+    await fileDistKeyStore(support).write(KEY);
+    patchLocalAccountRecord(support, {
+      accountKey: { present: false, where: null, label: null },
+      desktop: { connected: true, computerId: "computer-1", label: "Scout Desktop on mini" },
+    });
+    const run = harness({ json: true });
+    await runAuthCommand(run.context, ["status"], run.deps);
+    const status = JSON.parse(run.lines[0]!) as { desktop: unknown };
+    expect(status.desktop).toEqual({ connected: true, computerId: "computer-1", label: "Scout Desktop on mini" });
+    expect(accountRecord()).toMatchObject({ login: "arach", accountKey: { present: true, where: keyWhere(), label: "mini" } });
+
+    const plain = harness();
+    await runAuthCommand(plain.context, ["status"], plain.deps);
+    expect(plain.lines.join("\n")).toContain('Desktop app connected ("Scout Desktop on mini").');
+  });
+
+  test("status removes a record that no longer has anything connected, and never makes one when signed out", async () => {
+    const out = harness();
+    await runAuthCommand(out.context, ["status"], out.deps);
+    expect(recordOnDisk()).toBe(false);
+
+    patchLocalAccountRecord(support, { login: "arach", accountKey: { present: true, where: "gone", label: null } });
+    const stale = harness();
+    await runAuthCommand(stale.context, ["status"], stale.deps);
+    expect(stale.lines.join("\n")).toBe("Not signed in. Run: scout auth login");
+    expect(recordOnDisk()).toBe(false);
   });
 });

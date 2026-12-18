@@ -82,7 +82,8 @@ export const RoomConveneRecordSchema = z.object({
   title: z.string(),
   topic: z.string().nullable(),
   channelId: z.string(),
-  roomUrl: z.string().nullable(),
+  operatorUrl: z.string().nullable().optional().describe("Default link for the operator in the full Scout web app."),
+  roomUrl: z.string().nullable().describe("Standalone chat for guests who have already joined."),
   routeOrigin: z.string().nullable(),
   routeSource: z.enum(["explicit", "public_origin", "mesh_origin", "local_web", "vercel_board"]),
   board: RoomBoardTargetSchema.optional(),
@@ -94,6 +95,8 @@ export const RoomConveneRecordSchema = z.object({
   joinDeadlineAt: z.number(),
   readyAt: z.number().optional(),
   escalatedAt: z.number().optional(),
+  missingReportedAt: z.number().optional()
+    .describe("When the missing participants were reported in the room (onMissing: error)."),
   escalationTarget: z.enum(["scoutbot", "operator"]).optional(),
   escalationInvocationId: z.string().optional(),
   summary: z.object({
@@ -108,15 +111,28 @@ export const RoomConveneRecordSchema = z.object({
 });
 export type RoomConveneRecord = z.infer<typeof RoomConveneRecordSchema>;
 
+/** Older saved rooms and older runtimes only have the standalone roomUrl. */
+export function roomOperatorUrl(
+  room: Pick<RoomConveneRecord, "venue" | "routeOrigin" | "channelId" | "operatorUrl">,
+): string | null {
+  if (room.venue !== "local") return null;
+  if (room.operatorUrl !== undefined) return room.operatorUrl;
+  if (typeof room.routeOrigin !== "string" || !room.routeOrigin || !room.channelId) return null;
+  return `${room.routeOrigin.replace(/\/+$/, "")}/chats?channel=${encodeURIComponent(room.channelId)}`;
+}
+
+export const ROOM_LINK_GUIDANCE =
+  "Give the operator convene.operatorUrl by default. Reserve convene.roomUrl for guests who have already joined. Share private joinUrl invitations only with intended guests.";
+
 export const ROOMS_CONVENE_OPERATION = defineOperation({
   name: "rooms.convene",
-  mcpName: "rooms_convene",
+  mcpName: "room_convene",
   method: "POST",
   path: "/v1/rooms/convene",
   title: "Convene Room",
   summary: "Create or attach to a room and invite a tracked set of participants",
   description:
-    "Create or attach to a Scout room on a local host or Vercel Board, mint scoped invites using the best available route origin (explicit or public router first, then mesh/local), summon each named participant, and track attendance until everyone joins or escalate missing seats.",
+    `Create or attach to a local Scout room or Vercel Board, invite the named participants, track attendance and escalate missing seats. ${ROOM_LINK_GUIDANCE}`,
   localOnly: true,
   annotations: {
     readOnly: false,
@@ -129,7 +145,7 @@ export const ROOMS_CONVENE_OPERATION = defineOperation({
     venue: RoomVenueSchema.default("local").describe("Room venue: local (hosted on this Scout node) or vercel-board."),
     topic: z.string().max(400).optional().describe("Short topic or purpose for the room."),
     channelId: z.string().min(1).optional().describe("Existing local channel ID to attach to instead of creating a new room."),
-    routeOrigin: z.string().url().optional().describe("Explicit router origin for invite links (e.g. a hosted router or tailnet URL)."),
+    routeOrigin: z.string().url().optional().describe("Explicit origin for room and invite links (e.g. a hosted router or tailnet URL)."),
     board: RoomBoardTargetSchema.optional().describe("Vercel Board target coordinates when venue is vercel-board."),
     participants: z.array(RoomParticipantInputSchema).min(1).max(20).describe("Participants to summon and track (shorthand strings or structured targets)."),
     message: z.string().max(4000).optional().describe("Optional opening brief included in every summon."),
@@ -138,9 +154,10 @@ export const ROOMS_CONVENE_OPERATION = defineOperation({
     createdByActorId: z.string().min(1).optional().describe("Initiating actor ID. Scout clients fill in your own agent id; the broker records only a sender it can attribute and refuses an unproven operator claim."),
   }),
   output: z.object({
+    linkGuidance: z.string().optional(),
     convene: RoomConveneRecordSchema,
     /** One-time local join URL returned to the caller; never persisted to disk. */
-    joinUrl: z.string().nullable().optional(),
+    joinUrl: z.string().nullable().optional().describe("Private invitation for new guests."),
   }),
   cli: {
     command: ["room", "convene"],
@@ -163,13 +180,13 @@ export const ROOMS_CONVENE_OPERATION = defineOperation({
 
 export const ROOMS_CONVENE_STATUS_OPERATION = defineOperation({
   name: "rooms.convene.status",
-  mcpName: "rooms_convene_status",
+  mcpName: "room_convene_status",
   method: "GET",
   path: "/v1/rooms/convene",
   title: "Room Convene Status",
   summary: "Inspect tracked participant attendance for one or all convened rooms",
   description:
-    "Read live attendance state for a convened room (or list recent convenes), reconciling joined roster members, summon flight status, timeouts, and escalation outcomes.",
+    `Read attendance, invitations, timeouts and escalation outcomes for one room or recent rooms. ${ROOM_LINK_GUIDANCE}`,
   localOnly: false,
   annotations: {
     readOnly: true,
@@ -183,6 +200,7 @@ export const ROOMS_CONVENE_STATUS_OPERATION = defineOperation({
     limit: z.number().int().min(1).max(100).default(20).describe("Maximum recent convenes to return when id is omitted."),
   }),
   output: z.object({
+    linkGuidance: z.string().optional(),
     convene: RoomConveneRecordSchema.optional(),
     convenes: z.array(RoomConveneRecordSchema).optional(),
   }),
@@ -211,7 +229,7 @@ export type RoomMessageItem = z.infer<typeof RoomMessageItemSchema>;
 
 export const ROOMS_READ_OPERATION = defineOperation({
   name: "rooms.read",
-  mcpName: "rooms_read",
+  mcpName: "room_read",
   method: "GET",
   path: "/v1/rooms/messages",
   title: "Read Room Messages",
@@ -250,7 +268,7 @@ export const ROOMS_READ_OPERATION = defineOperation({
 
 export const ROOMS_SAY_OPERATION = defineOperation({
   name: "rooms.say",
-  mcpName: "rooms_say",
+  mcpName: "room_say",
   method: "POST",
   path: "/v1/rooms/messages",
   title: "Post to Room",

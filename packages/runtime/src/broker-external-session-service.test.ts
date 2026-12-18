@@ -50,7 +50,7 @@ describe("external session attachment", () => {
 
     for (const sessionId of ["session-grok", "grok-acp:session-grok", "01a1c133-native"]) {
       expect(() => f.service.get({ ownerId: "remote-owner", sessionId }))
-        .toThrow(/^external_session_not_found: .* is a Scout-managed grok-acp session \(active\).*invocations_get/);
+        .toThrow(/^external_session_not_found: .* is a Scout-managed grok-acp session \(active\).*flight_get/);
     }
     expect(() => f.service.get({ ownerId: "remote-owner", sessionId: "no-such-session" }))
       .toThrow(/^external_session_not_found$/);

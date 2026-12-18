@@ -1,0 +1,7 @@
+{
+  "path": "packages/runtime/src/spine/bench/spine-bench.test.ts",
+  "symbol": "Bun.spawn",
+  "category": "test",
+  "reason": "Measure benchmark peak RSS in a fresh process so previous tests cannot inflate the memory high-water mark.",
+  "owner": "tests"
+}

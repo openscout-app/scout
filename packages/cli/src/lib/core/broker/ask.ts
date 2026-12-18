@@ -15,6 +15,7 @@ import {
   type ScoutAskResult,
   type ScoutFlightRecord,
 } from "./service.ts";
+import { nativeSessionUuid } from "./ask-types.ts";
 import type {
   ScoutAskCommand,
   ScoutAskError,
@@ -156,7 +157,7 @@ function nextCallForAskFailure(input: {
       : "Choose one concrete target, then retry the ask.";
     if (input.target.target.kind === "project_path") {
       return {
-        tool: "agents_search",
+        tool: "agent_search",
         arguments: {
           query: input.target.display,
           currentDirectory: input.currentDirectory,
@@ -167,7 +168,7 @@ function nextCallForAskFailure(input: {
       };
     }
     return {
-      tool: "agents_resolve",
+      tool: "agent_resolve",
       arguments: {
         label: input.target.display,
         currentDirectory: input.currentDirectory,
@@ -192,7 +193,7 @@ function nextCallForAskFailure(input: {
     const diagnostic = input.result.targetDiagnostic;
     const detail = diagnostic?.state === "unknown" && "detail" in diagnostic ? diagnostic.detail?.trim() : undefined;
     return {
-      tool: "agents_search",
+      tool: "agent_search",
       arguments: {
         query: input.target.display,
         currentDirectory: input.currentDirectory,
@@ -251,6 +252,10 @@ export function buildScoutAskReceipt(input: {
       error: {
         code: "broker_unreachable",
         message: "broker is not reachable",
+        // Nothing listening is not worth a long wait; a dropped connection is.
+        ...(/ECONNREFUSED|ConnectionRefused|Unable to connect|socket does not exist/i.test(failure?.detail ?? "")
+          ? { reason: "connection_refused" }
+          : {}),
       },
     };
   }
@@ -345,7 +350,8 @@ function renderedAskTarget(target: ScoutRouteTarget): string {
 }
 
 function askTargetFor(to: string): ScoutRouteTarget | null {
-  const parsed = parseScoutComposerRouteTarget(to);
+  const sessionId = nativeSessionUuid(to);
+  const parsed = parseScoutComposerRouteTarget(sessionId ? `session:${sessionId}` : to);
   if (!parsed) {
     return { kind: "agent_label", label: to };
   }
@@ -406,11 +412,15 @@ export function buildScoutAskRoute(input: {
   host?: string;
 }): ScoutRouteTarget | null {
   if (input.runtimeProfile) {
+    const host = input.host?.trim();
     const target = {
       kind: "runtime_profile" as const,
       profile: input.runtimeProfile,
-      projectPath: resolve(input.currentDirectory, input.projectPath?.trim() || "."),
+      projectPath: host
+        ? (input.projectPath?.trim() || input.currentDirectory)
+        : resolve(input.currentDirectory, input.projectPath?.trim() || "."),
       ...(input.reasoningEffort ? { reasoningEffort: input.reasoningEffort } : {}),
+      ...(host ? { host } : {}),
     };
     return target;
   }
@@ -474,7 +484,7 @@ const submitAsk: ScoutAskHandler = async (command) => {
     relation: Boolean(command.relation), decisionImages: command.decisionImages?.length ?? 0 });
   if (command.completion || command.relation) {
     const target = command.to?.trim();
-    const exactTarget = target && /^(id|session):[^\s]+$/.test(target);
+    const exactTarget = target && (nativeSessionUuid(target) || /^(id|session):[^\s]+$/.test(target));
     if (!exactTarget || command.projectPath || command.runtimeProfile || command.existingHandle
       || command.host || command.aliasScope || command.harness || command.model || command.reasoningEffort
       || command.placement || command.executionMode || command.workload || command.sandbox || command.workspace === "new_worktree" || command.session === "new") {
@@ -487,7 +497,18 @@ const submitAsk: ScoutAskHandler = async (command) => {
     }
   }
   const host = command.host?.trim() || undefined;
-  if (host && !command.projectPath?.trim() && !command.task?.continue) {
+  const rawTo = command.to?.trim() || "";
+  const rawRuntimeProfile = command.runtimeProfile?.trim() || "";
+  const promotedProfile =
+    !rawRuntimeProfile
+    && !command.completion
+    && !command.relation
+    && !command.aliasScope
+      ? resolveRuntimeProfileFromTo(rawTo)
+      : null;
+  const requestedTo = promotedProfile ? "" : rawTo;
+  const requestedRuntimeProfile = rawRuntimeProfile || promotedProfile || "";
+  if (host && !command.projectPath?.trim() && !requestedRuntimeProfile && !command.task?.continue) {
     return {
       ok: false,
       state: "failed",
@@ -498,37 +519,25 @@ const submitAsk: ScoutAskHandler = async (command) => {
       },
     };
   }
-  if (host && (command.to?.trim() || command.existingHandle?.trim() || command.runtimeProfile?.trim())) {
+  if (host && (requestedTo || command.existingHandle?.trim())) {
     return {
       ok: false,
       state: "failed",
       ids: {},
       error: {
         code: "invalid_request",
-        message: `--on ${host} starts a fresh session from --project; it does not combine with --to, a handle, or --profile.`,
+        message: `--on ${host} starts a fresh session from --project; it does not combine with --to or a handle.`,
       },
     };
   }
   // A path on another machine is that machine's to resolve: `~` and relative
   // segments mean nothing here, so it travels exactly as typed.
   const commandProjectPath = host
-    ? command.projectPath?.trim()
+    ? (command.projectPath?.trim() || (requestedRuntimeProfile ? currentDirectory : undefined))
     : resolveAskProjectPath(
       command.projectPath,
       currentDirectory,
     );
-  const rawTo = command.to?.trim() || "";
-  const rawRuntimeProfile = command.runtimeProfile?.trim() || "";
-  const promotedProfile =
-    !rawRuntimeProfile
-    && !host
-    && !command.completion
-    && !command.relation
-    && !command.aliasScope
-      ? resolveRuntimeProfileFromTo(rawTo)
-      : null;
-  const requestedTo = promotedProfile ? "" : rawTo;
-  const requestedRuntimeProfile = rawRuntimeProfile || promotedProfile || "";
   const requestedExistingHandle = command.existingHandle?.trim() || "";
   const inferredProjectPath =
     !command.task?.operator && !command.task?.ref && !command.task?.continue && !command.channel
@@ -593,7 +602,7 @@ const submitAsk: ScoutAskHandler = async (command) => {
       state: "failed",
       ids: {},
       next: {
-        tool: "agents_search",
+        tool: "agent_search",
         arguments: { currentDirectory },
         reason: "Pick a target, then retry the ask.",
       },

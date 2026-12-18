@@ -1,3 +1,8 @@
+import { SCOUT_APP_VERSION } from "../lib/shared/product.ts";
+import {
+  BRIDGE_INVENTORY_PATH, BridgeInventoryWindow, MAX_BRIDGE_FRAME_BYTES, MAX_BRIDGE_INVENTORY_BYTES,
+  mcpCatalogStamp, readHostInventorySummary,
+} from "@openscout/protocol";
 import { resolveOpenScoutStateDirectory } from "@openscout/runtime/config";
 import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
 import type { JSONRPCMessage } from "@modelcontextprotocol/sdk/types.js";
@@ -5,9 +10,9 @@ import { closeSync, constants, fstatSync, openSync, readFileSync } from "node:fs
 import { join } from "node:path";
 
 import { createModernScoutHandler, eventBrokerClient, startMcpEventDeliveryWorker } from "./mcp-events.ts";
-import { mcpEventPrincipalSchema } from "@openscout/runtime/client";
+import { isLoopbackProofOrigin, mcpEventPrincipalSchema } from "@openscout/runtime/client";
 import type { McpEventPrincipal } from "@openscout/protocol";
-import { SCOUT_MCP_CORE_TOOL_NAMES } from "@openscout/protocol";
+import { SCOUT_MCP_CORE_TOOL_NAMES, resolveCanonicalMcpToolName } from "@openscout/protocol";
 import { resolveScoutBrokerUrl } from "../lib/core/broker/service.ts";
 
 import { createScoutMcpServer } from "./scout-mcp.ts";
@@ -15,7 +20,7 @@ import { watchMailboxNotifications } from "./mailbox-notifications.ts";
 
 export interface McpBridgeBoundEnvelope {
   v: 1;
-  kind: "mcp_request" | "mcp_cancel";
+  kind: "mcp_request" | "mcp_cancel" | "bridge_inventory";
   id: string;
   agent?: string;
   principal?: McpEventPrincipal;
@@ -36,11 +41,14 @@ export interface McpWorkerBoundEnvelope {
 export const SCOUT_MCP_CORE_TOOLS = SCOUT_MCP_CORE_TOOL_NAMES;
 
 export function parseBridgeBoundEnvelope(data: unknown): McpBridgeBoundEnvelope | null {
-  if (typeof data !== "string") return null;
+  if (typeof data !== "string" || Buffer.byteLength(data) > MAX_BRIDGE_FRAME_BYTES) return null;
   try {
     const parsed = JSON.parse(data) as Partial<McpBridgeBoundEnvelope>;
-    if (parsed.v !== 1 || typeof parsed.id !== "string") return null;
-    if (parsed.kind !== "mcp_request" && parsed.kind !== "mcp_cancel") return null;
+    if (parsed.v !== 1 || typeof parsed.id !== "string" || parsed.id.length > 256) return null;
+    if (parsed.kind !== "mcp_request" && parsed.kind !== "mcp_cancel" && parsed.kind !== "bridge_inventory") return null;
+    if (parsed.kind === "bridge_inventory"
+      && (!parsed.id || Buffer.byteLength(data) > MAX_BRIDGE_INVENTORY_BYTES || typeof parsed.agent !== "string"
+        || !parsed.agent.trim() || Object.keys(parsed).some(k => !["v", "kind", "id", "principal", "agent"].includes(k)))) return null;
     return {
       v: 1,
       kind: parsed.kind,
@@ -274,11 +282,40 @@ export function resolveBridgeWebSocketUrl(relayUrl: string): string {
   return url.toString();
 }
 
+// Check both the declared and decoded length. Compressed or chunked responses
+// can exceed a Content-Length bound without ever setting a large header.
+async function readInventoryResponse(response: Response, signal: AbortSignal) {
+  if (!response.ok || !response.body || Number(response.headers.get("content-length")) > MAX_BRIDGE_INVENTORY_BYTES) {
+    void response.body?.cancel().catch(() => {});
+    return null;
+  }
+  const reader = response.body.getReader();
+  const cancel = () => { void reader.cancel().catch(() => {}); };
+  signal.addEventListener("abort", cancel, { once: true });
+  const bytes = new Uint8Array(MAX_BRIDGE_INVENTORY_BYTES);
+  let offset = 0;
+  try {
+    for (;;) {
+      signal.throwIfAborted();
+      const chunk = await reader.read();
+      signal.throwIfAborted();
+      if (chunk.done) break;
+      if (offset + chunk.value.byteLength > bytes.length) return null;
+      bytes.set(chunk.value, offset);
+      offset += chunk.value.byteLength;
+    }
+    return readHostInventorySummary(JSON.parse(new TextDecoder().decode(bytes.subarray(0, offset))));
+  } finally {
+    signal.removeEventListener("abort", cancel);
+    cancel();
+  }
+}
+
 export async function startScoutMeshMcpBridge(
   options: ScoutMeshMcpBridgeOptions,
 ): Promise<ScoutMeshMcpBridgeHandle> {
   const log = options.log ?? (() => {});
-  const allowedTools = new Set(options.toolNames);
+  const allowedTools = new Set(options.toolNames.map(name => resolveCanonicalMcpToolName(name)));
 
   let socket: WebSocket | null = null;
   let closed = false;
@@ -380,6 +417,7 @@ export async function startScoutMeshMcpBridge(
 
   const connect = () => {
     if (closed) return;
+    const inventoryReads = new BridgeInventoryWindow();
     const ws = new WebSocket(wsUrl, {
       headers: { authorization: `Bearer ${options.token}` },
     } as unknown as string[]);
@@ -444,12 +482,43 @@ export async function startScoutMeshMcpBridge(
       log(`bridge: connected to relay (tools: ${options.toolNames.join(", ")}; fallback identity ${options.senderId})`);
     });
     ws.addEventListener("message", (event) => {
+      if (socket !== ws || closed || abandoned) return;
       lastFrameAt = Date.now();
       const envelope = parseBridgeBoundEnvelope(
         typeof event.data === "string" ? event.data : "",
       );
       if (!envelope) return;
       const agent = envelope.agent?.trim() || options.senderId;
+      if (envelope.kind === "bridge_inventory") {
+        const principal = envelope.principal;
+        if (!principal || !envelope.agent || principal.agentId !== agent || principal.kind === "workload_grant") {
+          sendRaw({ v: 1, kind: "mcp_error", id: envelope.id, status: 403, message: "authenticated principal required" });
+          return;
+        }
+        if (modernRequests.has(envelope.id)) return;
+        const admission = inventoryReads.reserve(envelope.id);
+        if (admission === "duplicate") return;
+        if (admission === "busy") {
+          sendRaw({ v: 1, kind: "mcp_error", id: envelope.id, status: 429, message: "inventory busy" });
+          return;
+        }
+        const read = async () => {
+          const url = new URL(BRIDGE_INVENTORY_PATH, options.env?.OPENSCOUT_BROKER_URL?.trim() || resolveScoutBrokerUrl());
+          if (!isLoopbackProofOrigin(url)) return null;
+          const signal = AbortSignal.timeout(500);
+          const response = await fetch(url, {
+            method: "POST", redirect: "error", signal,
+            headers: { "content-type": "application/json" }, body: JSON.stringify({ principal }),
+          });
+          return readInventoryResponse(response, signal);
+        };
+        void read().catch(() => null).finally(() => inventoryReads.release(envelope.id)).then(inventory => {
+          if (socket !== ws || closed || abandoned) return;
+          sendRaw({ v: 1, kind: "mcp_response", id: envelope.id,
+            payload: JSON.stringify({ bridgeKind: "cli", bridgeVersion: SCOUT_APP_VERSION, catalog: mcpCatalogStamp(allowedTools.size), inventory }) });
+        });
+        return;
+      }
       if (envelope.kind === "mcp_cancel" && modernRequests.has(envelope.id)) {
         modernRequests.get(envelope.id)!.abort(); return;
       }

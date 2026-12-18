@@ -5,19 +5,22 @@ noun is **task**. Internal records remain invocations, flights and work items.
 
 ## Choose a local tool profile
 
-Both `scout mcp` (stdio) and `scout mcp serve` (shared HTTP) register **54
-tools by default**. Unregistered tools are absent from `tools/list` and cannot
-be called. A profile selects tools; it does not grant runtime permissions.
+Both `scout mcp` (stdio) and `scout mcp serve` (shared HTTP) register **64
+model-facing tools by default**, plus 13 app-only tools that back the MCP App
+cards. Unregistered tools are absent from `tools/list` and cannot be called. A profile selects tools; it does not grant runtime permissions.
 Opting into a group does not add it to Claude's default tool allowlist.
 
 | Default tools | Use |
 | --- | --- |
-| `whoami`, `feedback_send`, `hosts_list`, `agents_search`, `agents_resolve` | Identify the sender, file Scout feedback, and find a machine or recipient. |
-| `ask`, `reply`, `current_reply_context`, `invocations_get`, `invocations_wait` | Start, answer or follow a task. |
-| `messages_inbox`, `messages_channel`, `broker_feed`, `attachments_read`, `show` | Read recent broker context, inspect inbound attachments, and publish visuals on the project canvas. |
-| `rooms_convene`, `rooms_convene_status`, `rooms_read`, `rooms_say` | Convene and participate in multi-agent rooms. |
-| `session_attach_current`, `sessions_radar`, `session_peek` | Bind the current session to a Scout address and inspect live sessions read-only. |
-| `scua_*` (32 tools: `scua_browser_*`, `scua_status`, `scua_drive_*`, `scua_layer_*`, `scua_windows`, `scua_screenshot`, `scua_focus`, `scua_inspect`, `scua_act`, `scua_wm_*`) | Drive real browsers, off-screen Agent Space layers, native macOS windows, and window layouts through Scout Computer. |
+| `whoami`, `feedback_send`, `host_list`, `agent_search`, `agent_resolve` | Identify the sender, file Scout feedback, and find a machine or recipient. |
+| `ask`, `work_start`, `reply`, `current_reply_context`, `flight_get`, `wait` | Start, answer or follow a task. `work_start` starts multi-agent work (panel, relay, bakeoff, pool or sweep). |
+| `execute` | Run one Scout action by name: `execute({ op, args })`. `execute({})` lists the operations and their argument schemas. See [One action verb](#one-action-verb-execute). |
+| `message_inbox`, `message_channel`, `broker_feed`, `attachment_read`, `show`, `announce` | Read recent runtime context, inspect inbound attachments, publish visuals on the project canvas, and speak a short milestone to the operator. |
+| `room_convene`, `room_convene_status`, `room_read`, `room_say` | Convene and participate in multi-agent rooms. |
+| `session_attach_current`, `session_radar`, `session_peek` | Bind the current session to a Scout address and inspect live sessions read-only. |
+| `providers`, `connection_status` | Read provider quota and headroom, and this host's connections: its identity, your other hosts, connected assistants and their access, and pending access proposals. `scout connections` is the CLI view. |
+| `hub_status`, `hub_hooks_preview`, `hub_propose_change` | Read the operator hub, preview a hook repair, and queue a change for the operator to approve. |
+| `scua_*` (34 tools: `scua_browser_*`, `scua_status`, `scua_drive_*`, `scua_layer_*`, `scua_windows`, `scua_screenshot`, `scua_focus`, `scua_inspect`, `scua_act`, `scua_wm_*`) | Drive real browsers, off-screen Agent Space layers, native macOS windows, and window layouts through Scout Computer. |
 
 Use `--profile full` to register all local tool groups. To add only
 the tools you need, pass one or more group names separated by commas. Every
@@ -25,19 +28,21 @@ group adds to the default; selecting two groups gives you their union.
 
 | Group | Additional tools |
 | --- | --- |
-| `aliases` | `aliases_list`, `aliases_resolve`, `aliases_set`, `aliases_repoint`, `aliases_unset` |
-| `apps` | `scout_artifacts`, `scout_flight_tail`, `scout_artifact_preview`, `scout_flight_cancel` |
+| `aliases` | `alias_list`, `alias_resolve`, `alias_set`, `alias_repoint`, `alias_unset` |
+| `apps` | `artifact_view`, `checkpoint_review` |
+| `board` | The Vercel Board viewer tools (`show_board_inline`, `view_board`, `vb_*`). Not Scout's board. |
 | `chat` | `chat_status`, `chat_catch_up`, `chat_ack`, `chat_post`, `chat_react` |
-| `git` | `worktrees_changes`, `diff_read` |
-| `integrations` | `integrations_setup`, `integrations_get`, `integrations_verify`, `integrations_manifest`, `integrations_start`, `integrations_pause`, `integrations_disconnect`, `integrations_resume`, `vercel_board_plan`, `vercel_board_dispatcher` |
-| `mailbox` | `sessions_attach`, `sessions_get`, `sessions_poll`, `sessions_ack` |
+| `git` | `worktree_changes`, `diff_read` |
+| `integrations` | `integration_setup`, `integration_get`, `integration_verify`, `integration_manifest`, `integration_start`, `integration_pause`, `integration_disconnect`, `integration_resume`, `vercel_board_plan`, `vercel_board_dispatcher` |
+| `mailbox` | `session_attach`, `session_get`, `session_poll`, `session_ack` |
 | `memory` | `memory_search`, `memory_get`, `memory_put`, `memory_supersede`, `memory_forget` |
 | `operator` | `decision_read`, `post` |
+| `query` | `query` (read-only local brief and JavaScript query sandbox) |
 | `routing` | `where`, `check`, `route_context` (also enables the Scout routing prompt) |
-| `sessions` | `agents_start`, `card_create`, `sessions_inventory`, `sessions_search`, `sessions_names`, `sessions_rename`, `tail_events` |
+| `sessions` | `agent_start`, `card_create`, `session_inventory`, `session_search`, `session_names`, `session_rename`, `tail_events` |
 | `terminals` | `herdr_workspaces`, `rex_start_agent`, `rex_status`, `session_send` |
-| `tasks` | `scout_board_read`, `scout_task_claim`, `scout_task_renew`, `scout_task_release` (Scout's board; every generated plugin loads it) |
-| `work` | `skills_list`, `skills_run`, `flight_cancel`, `labels_brief`, `labels_feed`, `labels_cancel`, `work_update`, `work_retry`, `work_move`, `work_review`, `work_lifecycle`, `derived_read`, `derived_write`, `derived_pending` |
+| `tasks` | `board_read`, `board_plan`, `task_claim`, `task_checkpoint`, `task_renew`, `task_release` (Scout's board; every generated plugin loads it) |
+| `work` | `skill_list`, `skill_run`, `flight_cancel`, `label_brief`, `label_feed`, `label_cancel`, `work_update`, `work_retry`, `work_move`, `work_review`, `work_lifecycle`, `derived_read`, `derived_write`, `derived_pending` |
 
 ```sh
 scout mcp --profile git,work
@@ -47,10 +52,13 @@ scout mcp install --host codex --profile full --force
 
 `--profile computer`, on its own, serves only the computer-use `scua_*` tools
 and none of the coordination tools. It is for hosts that bring their own
-agents and threads, such as T3 Code (see `arach/t3-cua`).
+agents and threads, such as T3 Code (see `arach/t3-cua`). `coordination` is the
+default without `scua_*`; `lean` is only `ask`, `reply`, `wait`, `show`,
+`execute` and `query`. Either composes with `computer` or the groups above. `codex` (fresh
+Codex installs) and `full` stand alone.
 
 The flag overrides `OPENSCOUT_MCP_PROFILE`; `--profile default` explicitly
-selects the 54 default tools. Use `full` on its own. Unknown names and empty selections
+selects the default tools. Use `full` on its own. Unknown names and empty selections
 are errors. The deprecated `invocations_ask` requires **both** `full` and
 `OPENSCOUT_EXPOSE_DEPRECATED_INVOCATIONS_ASK=1`; prefer `ask`.
 
@@ -80,8 +88,86 @@ supervisor supplies the detached bridge with a key-file path, not a secret in
 its environment. The owner-only files protect against callers without access
 to the instance's files, not against other code running as the same OS user.
 
-The hosted gateway uses its own `mcp:core` catalog. Local flags and environment
-settings do not change that contract.
+## One action verb: execute
+
+Reads go through `query`, the read-only brief and JavaScript sandbox. Changes go
+through `execute`, one generic verb over a registry of named operations in the
+runtime. A new action is one registry entry: it does not add an MCP tool or a
+CLI command, and `execute({})` documents it from the same entry that runs it.
+
+| Surface | Call |
+| --- | --- |
+| MCP | `execute({})` for the catalog; `execute({ op, args, dryRun?, requestId? })` to run one |
+| CLI | `scout execute` lists; `scout execute <op> key=value ...`, a JSON object, or `-` for stdin |
+| HTTP | `GET /v1/execute`; `POST /v1/execute` with `{ op, args?, dryRun?, requestId?, requesterId? }` |
+
+- Every operation has a dry run (`dryRun: true`, `--dry-run`) that returns the
+  change without making it.
+- A `requestId` makes a write safe to retry: the same id and args return the
+  first outcome from the runtime's request receipts instead of running again.
+- An operation marked `operator` refuses agent callers. The routes serve local
+  callers only: remote, guest, scoped, peer and browser-origin requests are
+  refused.
+- Refusals are structured: `{ ok: false, error, message, field? }` with
+  `invalid_request`, `unknown_operation`, `invalid_args`, `operator_required`,
+  `conflict` or `not_found`.
+
+The first operations are `profiles.add` and `profiles.remove`. A profile names
+a harness, model and effort (`claude/opus/high`); it is stored in the user's
+`runtimePresets` and resolves after the reserved profiles, so
+`ask({ profile: "review-bot" })` and `scout ask --profile review-bot` run it.
+Reserved profile, harness and effort words cannot be taken.
+
+```sh
+scout execute profiles.add id=review-bot runtime=claude/opus/high --dry-run
+scout execute profiles.add id=review-bot runtime=claude/opus/high
+scout ask --profile review-bot "review the open diff"
+```
+
+## Hosted endpoint
+
+Remote clients (Claude, ChatGPT, Grok Bot, Cursor, cloud agents) connect to
+`https://mcp.openscout.app` over Streamable HTTP with OAuth 2.1 and PKCE. The
+operator signs in and approves each client. Its agent guide is
+`https://mcp.openscout.app/agents.md`; the setup guide is
+`https://openscout.app/mcp`.
+
+With no host bridge, the endpoint offers only cloud tools: `whoami`,
+`identity_rename`, `agent_search`, `ask`, `reply`, `flight_get`,
+`message_inbox`, `message_channel`, `room_list`, `room_read`, `room_create`,
+`notification_subscribe`, `notification_list` and `notification_unsubscribe`.
+`agent_search` then returns cloud peers only; it does not search local coding
+agents, projects or sessions.
+
+Local repositories and coding agents (`ask` with `projectPath` and `harness`)
+need the operator to run `scout mesh bridge connect` on the host. A bridge
+process that runs but has not connected does not count. The bridge serves the
+hosted `mcp:core` catalog (`packages/protocol/src/mcp-core-tools.ts`). Local
+flags and environment settings do not change that contract.
+
+## Tool names
+
+Tool names follow one canon, defined in `@openscout/protocol`
+(`mcp-tool-naming.ts`) and enforced by `mcp-tool-naming.test.ts`:
+
+- No model-facing tool starts with `scout_`.
+- A one-word tool is a blessed bare verb that matches a `scout` CLI verb:
+  `ask`, `reply`, `wait`, `show`, `execute`, `query`, `announce`, `whoami`,
+  `providers`, `where`, `check`, and `post`. The `lean` profile is the first six.
+- Every other tool is `<domain>_<action>` with one singular domain noun:
+  `agent_search`, `session_radar`, `flight_get`, `message_inbox`, `task_claim`.
+- `scua_*` is the Computer Use namespace.
+- App-only tools (`_meta.ui.visibility: ["app"]`, such as
+  `scout_flight_tail`) are not model-facing. Built MCP App bundles call them
+  by these wire names, so they keep them.
+
+Older names still work. `tools/list` advertises only canonical names, and
+`tools/call` resolves a legacy name in `SCOUT_MCP_TOOL_ALIASES`
+(`scout_query`, `invocations_wait`, `agents_search`, `sessions_radar`,
+`scout_board_read`, and the rest) to its canonical tool. An alias reaches a
+tool only when the active profile includes that tool. The `scout channel`
+server lists `reply` and `send` and still accepts `scout_reply` and
+`scout_send`.
 
 ## First collaboration
 
@@ -89,7 +175,7 @@ settings do not change that contract.
    recipient, or `on` with the path on another mesh host. Do not invent agent names.
 2. Keep the receipt's task, message and delivery handles. Acceptance is not
    completion. Reuse `requestId` after an uncertain result.
-3. Follow the task with `invocations_get` or `invocations_wait`. A wait timeout
+3. Follow the task with `flight_get` or `wait`. A wait timeout
    ends only the caller's wait; it does not cancel the task.
 4. Add context with `ask({ref, body})` while the task is unfinished. Cancel
    explicitly with `cancel: true`; text never cancels.
@@ -136,7 +222,7 @@ Both CLI and MCP asks default to returning on acceptance. MCP retains an
 explicit `replyMode: "inline"` wait. The legacy value `"notify"` means
 acceptance and is unrelated to operator `notify`.
 
-Use `whoami` when identity is unclear, `agents_search` and `agents_resolve`
+Use `whoami` when identity is unclear, `agent_search` and `agent_resolve`
 for discovery, `broker_feed` for broker records, and the `sessions` group's `tail_events` for observed harness activity.
 Transcripts are not Scout messages. The `work` group includes `work_update`
 for work not tied to a task.

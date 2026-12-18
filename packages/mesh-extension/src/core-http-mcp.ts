@@ -6,7 +6,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { CallToolRequestSchema, ListToolsRequestSchema, type Tool } from '@modelcontextprotocol/sdk/types.js';
 import { AjvJsonSchemaValidator } from '@modelcontextprotocol/sdk/validation/ajv-provider.js';
-import { diagnoseAgentIdentity, parseAgentIdentity, namedChannelNaturalKey, systemChannelNaturalKey, stableChannelId, parseScoutComposerRouteTarget, normalizeScoutLaunchableHarness, parseScoutRuntimeSpec, SCOUT_MCP_CORE_TOOL_NAMES, type McpEventPrincipal } from '@openscout/protocol';
+import { diagnoseAgentIdentity, parseAgentIdentity, namedChannelNaturalKey, systemChannelNaturalKey, stableChannelId, parseScoutComposerRouteTarget, normalizeScoutLaunchableHarness, parseScoutRuntimeSpec, SCOUT_MCP_CORE_TOOL_NAMES, resolveCanonicalMcpToolName, type McpEventPrincipal } from '@openscout/protocol';
 import definitions from './core-tools.json';
 import { RuntimeHttpClient, RuntimeHttpError } from './http-client.ts';
 
@@ -59,8 +59,9 @@ const query = (path: string, input: Record<string, any>) => {
   }
   return `${path}?${q}`;
 };
+const EXTERNAL_SESSION_TOOLS = new Set(['session_attach', 'session_get', 'session_poll', 'session_ack']);
 export function selectCoreTools(selection: 'core' | readonly string[] = 'core'): Tool[] {
-  const names = selection === 'core' ? [...SCOUT_MCP_CORE_TOOL_NAMES] : [...selection];
+  const names = selection === 'core' ? [...SCOUT_MCP_CORE_TOOL_NAMES] : selection.map(name => resolveCanonicalMcpToolName(name));
   const unsupported = names.filter(name => !SCOUT_MCP_CORE_TOOL_NAMES.includes(name as never));
   if (!names.length || unsupported.length) throw new Error(`unsupported bridge tools: ${unsupported.join(', ') || '(empty list)'}`);
   return [...new Set(names)].map(name => tools.find(t => t.name === name)!);
@@ -71,7 +72,9 @@ export class CoreHttpAdapter {
     this.tools = selectCoreTools(options.tools);
     principalSchema.parse(options.principal);
   }
-  async call(name: string, input: unknown = {}, signal?: AbortSignal): Promise<any> {
+  async call(requestedName: string, input: unknown = {}, signal?: AbortSignal): Promise<any> {
+    // A legacy tool name (SCOUT_MCP_TOOL_ALIASES) runs its canonical tool, only when this adapter serves it.
+    const name = resolveCanonicalMcpToolName(requestedName);
     const tool = this.tools.find(t => t.name === name); if (!tool) throw new CoreToolUserError(`unsupported bridge tool: ${name}`);
     const checked = validators.getValidator<Record<string, any>>(tool.inputSchema as never)(input);
     if (!checked.valid) throw new CoreToolUserError(`invalid arguments for ${name}${checked.errorMessage ? `: ${checked.errorMessage}` : ''}`);
@@ -99,29 +102,34 @@ export class CoreHttpAdapter {
       return items;
     };
     const context = { currentDirectory, brokerUrl: this.options.client.origin, senderId };
-    if (name.startsWith('sessions_')) return request(`/v1/external-sessions/${name.slice(9)}`, { ...a, ownerId: senderId });
+    if (EXTERNAL_SESSION_TOOLS.has(name)) return request(`/v1/external-sessions/${name.slice('session_'.length)}`, { ...a, ownerId: senderId });
     if (name === 'whoami') return { senderId, defaultSenderId: senderId };
     if (name === 'current_reply_context') return { active: !!this.options.replyContext, context: this.options.replyContext ?? null };
     if (name === 'feedback_send') {
+      if (a.noteOnly && (a.diagnostics || a.image || a.images?.length)) {
+        throw new CoreToolUserError('noteOnly feedback cannot include diagnostics or screenshots.');
+      }
+      // Bridge reports with diagnostics off already omit sender and system details.
       // Provenance is constructor state from the authenticated envelope, never a tool argument.
       const saved = await request('/v1/mesh/bridge/feedback/collect', { message: a.note, diagnostics: a.diagnostics === true && this.options.diagnosticsIdentityVerified !== false, principal: p });
-      if (a.localOnly) return saved;
+      // Never upload a minimal note unless this runtime confirms it excluded diagnostics.
+      if (a.localOnly || (a.noteOnly && saved.diagnosticsIncluded !== false)) return saved;
       try { return { ...saved, ...await request('/v1/mesh/bridge/feedback/upload', { id: saved.id, principal: p }) }; }
       catch { return saved; } // A failed upload never switches to local-operator provenance.
     }
     if (name === 'tail_events') return { ...context, ...await request(query('/v1/tail/recent', { limit: a.limit ?? 80, ...pick(a, ['sources','kinds','sessionId','project','cwd','query']), transcripts: a.transcripts ? '1' : '0' })) };
     if (name === 'broker_feed') return { ...context, ...await request(query('/v1/broker/messages', { agentId: a.agentId ?? senderId, ...pick(a,['since','limit']), includeAcknowledged: a.includeAcknowledged ? '1' : undefined })) };
-    if (name === 'messages_inbox' || name === 'messages_channel') {
-      const filter = name === 'messages_inbox' ? { participantId: senderId, inboxOnly: '1' } : { conversationId: channelIdentity(a.channel ?? 'shared').id };
+    if (name === 'message_inbox' || name === 'message_channel') {
+      const filter = name === 'message_inbox' ? { participantId: senderId, inboxOnly: '1' } : { conversationId: channelIdentity(a.channel ?? 'shared').id };
       const messages = await request(query('/v1/messages', { ...filter, limit: a.limit ?? 20, since: a.since }));
       return { ...context, ...filter, limit: a.limit ?? 20, since: a.since ?? null, messages };
     }
-    if (name === 'agents_search' || name === 'agents_resolve') {
+    if (name === 'agent_search' || name === 'agent_resolve') {
       // Discovery reads only Spine actor, endpoint, and (for search) node collections.
       const [rawActors, rawEndpoints, nodes] = await Promise.all([
         listSpine('actor', { kind: 'agent' }),
         listSpine('endpoint'),
-        name === 'agents_search' ? listSpine('node') : Promise.resolve([]),
+        name === 'agent_search' ? listSpine('node') : Promise.resolve([]),
       ]);
       const endpointsByAgent = new Map<string, any[]>();
       for (const ep of rawEndpoints) {
@@ -135,9 +143,9 @@ export class CoreHttpAdapter {
         .filter(actor => actor && actor.kind === 'agent')
         .map(agent => sanitizeAgentRecord(agent, endpointsByAgent));
       const term = String(a.query ?? a.label ?? '').trim().replace(/^@/, '').toLowerCase();
-      let candidates = agents.filter(v => [v.id,v.name,v.label,v.displayName,v.handle,v.selector].some(s => typeof s === 'string' && (name === 'agents_resolve' ? s.replace(/^@/,'').toLowerCase() === term : s.toLowerCase().includes(term))));
+      let candidates = agents.filter(v => [v.id,v.name,v.label,v.displayName,v.handle,v.selector].some(s => typeof s === 'string' && (name === 'agent_resolve' ? s.replace(/^@/,'').toLowerCase() === term : s.toLowerCase().includes(term))));
       let kind = candidates.length === 1 ? 'resolved' : candidates.length ? 'ambiguous' : 'unresolved';
-      if (name === 'agents_resolve') {
+      if (name === 'agent_resolve') {
         const identity = parseAgentIdentity(a.label);
         if (identity) {
           const identities = agents.map(agent => ({ ...agent, agentId: agent.id, definitionId: agent.definitionId ?? agent.id,
@@ -154,13 +162,13 @@ export class CoreHttpAdapter {
         .filter(n => !term || [n.id,n.name,n.hostName].some(v => typeof v === 'string' && v.toLowerCase().includes(term)))
         .map(n => ({ nodeId: n.id, name: n.name ?? n.hostName ?? n.id, lastSeenAt: n.lastSeenAt ?? null,
           supportsTasks: Array.isArray(n.capabilities) && n.capabilities.includes(SCOUT_TASKS_CAPABILITY) }));
-      return name === 'agents_search' ? { ...context, query: term, candidates, machines: machines.slice(0,limit),
+      return name === 'agent_search' ? { ...context, query: term, candidates, machines: machines.slice(0,limit),
         coverage: { source: 'runtime_registry', liveReachabilityChecked: false, candidatesTotal: total, candidatesTruncated: total > limit, machinesTotal: machines.length, machinesTruncated: machines.length > limit } }
         : { ...context, label: a.label, kind, candidate: kind === 'resolved' ? candidates[0] : null, candidates };
     }
 
-    if (name === 'invocations_get' || name === 'invocations_wait') {
-      const deadline = Date.now() + (name === 'invocations_wait' ? (a.timeoutSeconds ?? 30) * 1000 : 0);
+    if (name === 'flight_get' || name === 'wait') {
+      const deadline = Date.now() + (name === 'wait' ? (a.timeoutSeconds ?? 30) * 1000 : 0);
       let flight: any, lifecycle: any;
       do {
         try { flight = (await request(`/v1/flights/${encodeURIComponent(a.flightId)}`)).flight; }
@@ -178,19 +186,19 @@ export class CoreHttpAdapter {
       }
       const waitCommand = !terminal ? `scout wait ${a.flightId} --timeout 1800` : undefined;
       const waitHint = waitCommand
-        ? `For waits >90s without polling loops, run \`${waitCommand}\` in the background (run_command / bash background) so your harness wakes you reactively on completion, or call invocations_wait again.`
+        ? `For waits >90s without polling loops, run \`${waitCommand}\` in the background (run_command / bash background) so your harness wakes you reactively on completion, or call wait again.`
         : undefined;
       return { ...context, flightId: a.flightId, found: !!flight, flight: returned, lifecycle: lifecycle ?? null,
         terminal, output, error: flight?.error ?? null,
-        waitStatus: name === 'invocations_get' ? 'not_requested' : terminal ? 'completed' : 'timed_out',
+        waitStatus: name === 'flight_get' ? 'not_requested' : terminal ? 'completed' : 'timed_out',
         ...(waitCommand ? { waitCommand, waitHint } : {}) };
     }
-    if (name === 'labels_brief' || name === 'labels_feed') {
+    if (name === 'label_brief' || name === 'label_feed') {
       const [collaborationRecords, flights, invocations, messages] = await Promise.all([
         request('/v1/collaboration/records'),
         listSpine('flight'),
         listSpine('invocation'),
-        name === 'labels_feed' ? listSpine('message') : Promise.resolve([]),
+        name === 'label_feed' ? listSpine('message') : Promise.resolve([]),
       ]);
       const s = {
         collaborationRecords,
@@ -198,7 +206,7 @@ export class CoreHttpAdapter {
         invocations: Object.fromEntries(invocations.filter(i => i?.id).map(i => [i.id, i])),
         messages: Object.fromEntries(messages.filter(m => m?.id).map(m => [m.id, m])),
       };
-      if (name === 'labels_brief') return { ...context, ...labelBrief(s,a.label) };
+      if (name === 'label_brief') return { ...context, ...labelBrief(s,a.label) };
       const ids = matchingLabelWorks(s,a.label).map(v => v.id).slice(0,128);
       const events = [];
       for (const recordId of ids) events.push(...values(await request(query('/v1/collaboration/events', { recordId, limit: a.limit ?? 100 }))));
@@ -277,7 +285,7 @@ export class CoreHttpAdapter {
         if (!project || project === '/') throw new Error('runtime launch requires an explicit projectPath');
         a.projectPath = project;
       }
-      const task = { version: 1, ...pick(a, ['operator','ref','continue','cancel','fyi','notify','defaultAction','options','permission','because','skill','window','subject']) } as import('@openscout/protocol').ScoutTaskAsk;
+      const task = { version: 1, ...pick(a, ['operator','ref','continue','cancel','steer','fyi','notify','defaultAction','options','permission','because','skill','window','subject']) } as import('@openscout/protocol').ScoutTaskAsk;
       validateTaskAsk(task, { to: a.to ?? a.targetSessionId, channel: a.channel, capability: !a.continue && Boolean(a.projectPath || a.profile),
         execution: Boolean(a.harness || a.model || a.reasoningEffort || a.on || a.runtime || a.placement || a.projectPath), relation: Boolean(a.relation) });
       const node = await request('/v1/node');
@@ -325,10 +333,10 @@ export class CoreHttpAdapter {
         throw error;
       }
       const flightId = result.flight?.id ?? result.flightId;
-      const inline = isAsk && (a.wait || a.replyMode === 'inline') && flightId ? await this.call('invocations_wait', { flightId, timeoutSeconds: a.timeoutSeconds ?? 30 }, signal) : undefined;
+      const inline = isAsk && (a.wait || a.replyMode === 'inline') && flightId ? await this.call('wait', { flightId, timeoutSeconds: a.timeoutSeconds ?? 30 }, signal) : undefined;
       const waitCommand = isAsk && flightId && (!inline || !inline.terminal) ? `scout wait ${flightId} --timeout 1800` : undefined;
       const waitHint = waitCommand
-        ? `For waits >90s without polling loops, run \`${waitCommand}\` in the background (run_command / bash background) so your harness wakes you reactively on completion, or call invocations_wait again.`
+        ? `For waits >90s without polling loops, run \`${waitCommand}\` in the background (run_command / bash background) so your harness wakes you reactively on completion, or call wait again.`
         : undefined;
       return { ...context, ...result, ...(inline ? { flight: inline.flight, waitStatus: inline.waitStatus } : {}), flightId,
         ...(waitCommand ? { waitCommand, waitHint } : {}),

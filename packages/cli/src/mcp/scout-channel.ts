@@ -20,7 +20,9 @@ import {
 } from "../lib/core/broker/service.ts";
 import { SCOUT_APP_VERSION } from "../lib/shared/product.ts";
 import {
+  SCOUT_CHANNEL_MCP_TOOL_ALIASES,
   isInboxClaimableDeliveryStatus,
+  resolveCanonicalMcpToolName,
   type AgentEndpoint,
   type InboxItem,
   type MessageRecord,
@@ -413,8 +415,8 @@ export async function runScoutChannelServer(options: {
       instructions: [
         "You are connected to the Scout agent mesh.",
         "Incoming messages from other agents arrive as <channel source=\"scout\" ...> tags.",
-        "Read them and respond. Use the scout_reply tool with conversation_id and message_id to send threaded acknowledgements, progress, and completions back through the mesh.",
-        "Use scout_send for unprompted messages to other agents.",
+        "Read them and respond. Use the reply tool with conversation_id and message_id to send threaded acknowledgements, progress, and completions back through the mesh.",
+        "Use send for unprompted messages to other agents.",
         `Your agent ID is ${agentId}.`,
         ...(identity.sharedAgentId
           ? [`Messages to the shared project agent ${identity.sharedAgentId} may also arrive here.`]
@@ -426,7 +428,7 @@ export async function runScoutChannelServer(options: {
   server.setRequestHandler(ListToolsRequestSchema, async () => ({
     tools: [
       {
-        name: "scout_reply",
+        name: "reply",
         description:
           "Reply to a Scout message through the mesh. Use this when responding to an incoming channel message.",
         inputSchema: {
@@ -456,7 +458,7 @@ export async function runScoutChannelServer(options: {
         },
       },
       {
-        name: "scout_send",
+        name: "send",
         description:
           "Send a new message to another Scout agent. Use this for initiating contact, not for replies.",
         inputSchema: {
@@ -479,8 +481,10 @@ export async function runScoutChannelServer(options: {
 
   server.setRequestHandler(CallToolRequestSchema, async (req) => {
     const args = (req.params.arguments ?? {}) as Record<string, string>;
+    // scout_reply and scout_send are silent legacy names (SCOUT_CHANNEL_MCP_TOOL_ALIASES).
+    const toolName = resolveCanonicalMcpToolName(req.params.name, SCOUT_CHANNEL_MCP_TOOL_ALIASES);
 
-    if (req.params.name === "scout_reply") {
+    if (toolName === "reply") {
       const to = args.to?.trim();
       const text = args.text?.trim();
       if (!to || !text) {
@@ -533,7 +537,7 @@ export async function runScoutChannelServer(options: {
       };
     }
 
-    if (req.params.name === "scout_send") {
+    if (toolName === "send") {
       const to = args.to?.trim();
       const text = args.text?.trim();
       if (!to || !text) {

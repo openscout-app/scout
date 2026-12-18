@@ -1,6 +1,8 @@
 import {
+  normalizeAgentSelectorSegment,
   normalizeReservedRuntimeProfileId,
   normalizeRuntimeProfileReasoningEffort,
+  parseScoutRuntimeSpec,
   type InvocationExecutionPreference,
 } from "@openscout/protocol";
 
@@ -8,14 +10,54 @@ import {
   BROKER_RUNTIME_PROFILES,
   type BrokerRuntimeProfile,
 } from "./harness-adapter/catalog-descriptors.js";
+import { loadUserConfig, type RuntimePresetConfig } from "./user-config.js";
 
 export type { BrokerRuntimeProfile };
+
+/** Test seam: replaces the user presets the resolver reads. */
+let userPresetSource: () => readonly RuntimePresetConfig[] = () => loadUserConfig().runtimePresets ?? [];
+
+export function setBrokerRuntimeProfilePresetSource(source?: () => readonly RuntimePresetConfig[]): void {
+  userPresetSource = source ?? (() => loadUserConfig().runtimePresets ?? []);
+}
+
+/**
+ * A user launch profile (`runtimePresets`, added with `execute profiles.add`).
+ * Reserved profiles always win: a preset id may not take a reserved name.
+ */
+function resolveUserRuntimeProfile(profileId: string): BrokerRuntimeProfile | null {
+  const id = normalizeAgentSelectorSegment(profileId);
+  if (!id) return null;
+  let presets: readonly RuntimePresetConfig[];
+  try {
+    presets = userPresetSource();
+  } catch {
+    return null;
+  }
+  const preset = presets.find((entry) => entry?.id === id);
+  if (!preset) return null;
+  const parsed = parseScoutRuntimeSpec(preset.runtime ?? "");
+  if (!parsed.ok) return null;
+  return {
+    id,
+    displayName: preset.label?.trim() || id,
+    supportsReasoningEffort: true,
+    source: "user",
+    execution: {
+      harness: parsed.value.harness,
+      ...(parsed.value.model ? { model: parsed.value.model } : {}),
+      ...(parsed.value.reasoningEffort ? { reasoningEffort: parsed.value.reasoningEffort } : {}),
+      session: "new",
+    },
+  };
+}
 
 export function resolveBrokerRuntimeProfile(
   profileId: string,
 ): BrokerRuntimeProfile | null {
   const normalized = normalizeReservedRuntimeProfileId(profileId);
-  return normalized ? BROKER_RUNTIME_PROFILES[normalized] : null;
+  if (normalized) return BROKER_RUNTIME_PROFILES[normalized];
+  return resolveUserRuntimeProfile(profileId);
 }
 
 export function executionForBrokerRuntimeProfile(input: {

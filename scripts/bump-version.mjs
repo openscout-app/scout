@@ -21,6 +21,7 @@ const RELEASE_MANIFESTS = [
   ".",
   "packages/agent-sessions",
   "packages/cli",
+  "packages/mesh-extension",
   "packages/protocol",
   "packages/runtime",
   "packages/session-trace",

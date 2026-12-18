@@ -26,7 +26,7 @@ function selfSession(env: NodeJS.ProcessEnv): { harness: string; nativeSessionId
 
 export function registerSessionRenameTools(server: McpServer, request: BrokerRequest, env: NodeJS.ProcessEnv = process.env): void {
   server.registerTool(
-    "sessions_rename",
+    "session_rename",
     {
       title: "Rename a Scout Session",
       description: "Set or clear the operator's name for one harness session on this machine. The name wins over the harness title in every Scout session read; the harness title stays available as harnessTitle. Select the session with selector (native session id, <harness>:<id>, agent or session actor id, or sess.<token>@<host> address), with harness plus nativeSessionId, or with self=true for the session this tool runs in. name null or empty clears it; the session then shows its current work item title, then the harness title. Local metadata only: harness session files are never written.",
@@ -62,10 +62,10 @@ export function registerSessionRenameTools(server: McpServer, request: BrokerReq
   );
 
   server.registerTool(
-    "sessions_names",
+    "session_names",
     {
       title: "List Scout Session Names",
-      description: "List the session names the operator set on this machine (harness, nativeSessionId, name). Derived work titles and harness titles are not listed; read sessions_inventory for every session's resolved title.",
+      description: "List the session names the operator set on this machine (harness, nativeSessionId, name). Derived work titles and harness titles are not listed; read session_inventory for every session's resolved title.",
       inputSchema: z.object({}),
       annotations: { readOnlyHint: true, idempotentHint: true, destructiveHint: false, openWorldHint: false },
     },

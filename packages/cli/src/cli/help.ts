@@ -22,7 +22,7 @@ export function renderScoutExtensionLines(installed: ScoutExtension[]): string {
 const DETAIL_COMMAND_GROUPS: ReadonlyArray<{ title: string; commands: readonly string[] }> = [
   {
     title: "Coordinate & Swarms",
-    commands: ["ask", "work", "reply", "wait", "flight", "work-retry", "prompt", "run", "decision", "track"],
+    commands: ["ask", "work", "reply", "wait", "flight", "work-retry", "prompt", "run", "execute", "decision", "track"],
   },
   {
     title: "Observe & Inspect",
@@ -42,7 +42,7 @@ const DETAIL_COMMAND_GROUPS: ReadonlyArray<{ title: string; commands: readonly s
   },
   {
     title: "Setup, Mesh & Runtime",
-    commands: ["setup", "init", "doctor", "runtimes", "providers", "permissions", "hooks", "hub", "connections", "mcp", "mesh", "pair", "wag", "address", "auth", "server", "web", "integration", "settings", "config", "env", "home", "storage", "instance", "statusline", "extensions", "install", "update", "uninstall", "report", "feedback", "completion", "help", "version"],
+    commands: ["setup", "init", "doctor", "runtimes", "providers", "permissions", "hooks", "hub", "connections", "mcp", "mesh", "pair", "wag", "address", "auth", "server", "web", "integration", "settings", "config", "env", "home", "storage", "instance", "service", "statusline", "extensions", "install", "update", "uninstall", "report", "feedback", "completion", "help", "version"],
   },
 ];
 
@@ -128,7 +128,7 @@ export function renderScoutHelp(version = "0.2.19", detail = false, extensions?:
     '  --json        Structured JSON (doctor: NDJSON stream; last object has phase "complete")',
     "",
     "Doctor flags:",
-    "  --fix         Ask native scoutd to run conservative repairs when supported",
+    "  --fix         Repair identified host remnants and stale helpers; --dry-run previews",
     "  --yes         Non-interactive confirmation for scout doctor --fix",
     "",
     "First run:",
@@ -136,7 +136,9 @@ export function renderScoutHelp(version = "0.2.19", detail = false, extensions?:
     "  scout config agent-names init",
     "  scout setup --source-root ~/dev --default-harness codex",
     "  scout doctor",
-    "  scout doctor --fix --yes                       # conservative native repairs when scoutd supports them",
+    "  scout doctor --fix --dry-run                   # preview host repairs and held proposals",
+    "  scout doctor --fix --yes                       # include confirmed native cleanup",
+    "  scout update --all                             # update core and installed Desktop",
     "  scout runtimes",
     "  scout crew list                               # configured crew roles and slot profiles",
     "  scout crew check                              # verify configured role bindings against live harnesses",
@@ -251,7 +253,7 @@ export function renderScoutHelp(version = "0.2.19", detail = false, extensions?:
     "  ask({ projectPath, harness }) handles capability-routed work",
     "  ask({ targetSessionId }) continues exact prior context; ask with fyi=true handles news",
     "  reply({ ref, body, progress }) answers or updates a task",
-    "  sessions_radar({ allHosts: true }) and session_peek({ ref }) inspect live sessions without interrupting them",
+    "  session_radar({ allHosts: true }) and session_peek({ ref }) inspect live sessions without interrupting them",
     "",
     "Compatibility:",
     "  relay         Namespace alias for ask/reply/watch/card",

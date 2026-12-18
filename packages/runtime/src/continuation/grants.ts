@@ -49,6 +49,7 @@ import { createHash } from "node:crypto";
 import { dirname, isAbsolute, join, resolve, sep } from "node:path";
 
 import { normalizeContinuationLevel, type ContinuationLevel } from "./policy.js";
+import { parseChainGrants, type ChainGrant } from "./chain-grants.js";
 import {
   normalizePermissionMode,
   parsePermissionRuleList,
@@ -89,6 +90,8 @@ export type ContinuationPolicyFile = {
   classifier?: ClassifierPolicyConfig;
   /** Escalation signals turned off, everywhere or for some projects. Every one is on by default. */
   signals?: PermissionSignalSettings;
+  /** Orchestrators whose delegation chains the operator approved ahead of time. See `chain-grants.ts`. */
+  chains?: ChainGrant[];
 };
 
 export const MIN_AUTO_APPLY_DELAY_MS = 1_000;
@@ -169,6 +172,7 @@ export function parseContinuationPolicy(raw: unknown): ContinuationPolicyFile {
   }
   const permissions = parsePermissionLists(record.permissions);
   const signals = parsePermissionSignalSettings(record.signals);
+  const chains = parseChainGrants(record.chains);
   const rawPermissions = record.permissions && typeof record.permissions === "object" && !Array.isArray(record.permissions)
     ? record.permissions as Record<string, unknown>
     : undefined;
@@ -197,6 +201,7 @@ export function parseContinuationPolicy(raw: unknown): ContinuationPolicyFile {
     ...(jevClassifier ? { jevClassifier } : {}),
     ...(classifier ? { classifier } : {}),
     ...(signals ? { signals } : {}),
+    ...(chains.length ? { chains } : {}),
   };
 }
 
@@ -324,7 +329,8 @@ export type ContinuationAuditEntry = {
    * that sent nothing, what happened: `asked`, `denied` or `closed`.
    * `mode-set` is the operator changing the global mode (Turbo), not a decision.
    */
-  outcome: "attempt" | "sent" | "failed" | "mismatch" | "claimed-elsewhere" | "asked" | "denied" | "closed" | "mode-set";
+  outcome: "attempt" | "sent" | "failed" | "mismatch" | "claimed-elsewhere" | "asked" | "denied" | "closed" | "mode-set"
+    | "chain-granted" | "chain-revoked" | "chain-stopped";
   /** One of the five decisions the permission record counts. Lines written before it existed lack it. */
   decision?: "approved" | "asked" | "denied" | "closed" | "answered";
   /** The decision sent: once, project or deny. */
@@ -347,6 +353,10 @@ export type ContinuationAuditEntry = {
   signalSource?: string;
   /** True when the signal turned an automatic approval into an ask. */
   held?: boolean;
+  /** For a decision made under a chain grant: the operator who made the grant and answers for it. */
+  grantedBy?: string;
+  /** For a decision made under a chain grant: agent ids from the orchestrator to the agent that asked. */
+  chain?: string[];
   /** True when this auto-approval was the first time this shape was allowed in the project. */
   firstSeen?: boolean;
   /** Compact telemetry when a BYOK decision classifier evaluated this call. */

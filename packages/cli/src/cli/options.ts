@@ -26,7 +26,7 @@ import {
 
 import { ScoutCliError } from "./errors.ts";
 import { unknownScoutFlagMessage } from "./registry.ts";
-import { MAX_INLINE_ASK_TIMEOUT_SECONDS } from "../lib/core/broker/ask-types.ts";
+import { MAX_INLINE_ASK_TIMEOUT_SECONDS, nativeSessionUuid } from "../lib/core/broker/ask-types.ts";
 import { isRemoteA2AUrl, parseRemoteA2AUrl } from "../lib/core/a2a/outbound.ts";
 
 import { parseContextRootCommandOptions, parseContextRootPrefix, type ContextRootOptions } from "./context-root-option.ts";
@@ -61,6 +61,7 @@ export type ScoutSetupCommandOptions = {
   sourceRoots: string[];
   defaultHarness: string | null;
   installMcp: boolean;
+  dryRun?: boolean;
 };
 
 export type ScoutAskCommandOptions = ContextRootOptions & {
@@ -169,6 +170,8 @@ export type ScoutDoctorCommandOptions = ContextRootOptions & {
   detail: boolean;
   json: boolean;
   fix: boolean;
+  force: boolean;
+  dryRun: boolean;
   yes: boolean;
   /** Read-only host inventory (`scout doctor --host`). */
   host: boolean;
@@ -399,10 +402,14 @@ function parseNaturalLanguageAskTarget(
 }
 
 function parseRuntimeProfileFlag(value: string): string {
-  const profile = normalizeReservedRuntimeProfileId(value);
+  const reserved = normalizeReservedRuntimeProfileId(value);
+  if (reserved) return reserved;
+  // A user profile (added with `scout execute profiles.add`). The runtime owns the
+  // list and answers `unknown runtime profile` for a name it does not know.
+  const profile = normalizeAgentSelectorSegment(value);
   if (!profile) {
     throw new ScoutCliError(
-      `unknown runtime profile: ${value}; expected ${SCOUT_RESERVED_RUNTIME_PROFILE_IDS.join(", ")}`,
+      `invalid runtime profile: ${value}; expected ${SCOUT_RESERVED_RUNTIME_PROFILE_IDS.join(", ")} or a user profile name`,
     );
   }
   return profile;
@@ -648,6 +655,8 @@ export function parseDoctorCommandOptions(
   let detail = false;
   let json = false;
   let fix = false;
+  let force = false;
+  let dryRun = false;
   let yes = false;
   let host = false;
 
@@ -658,6 +667,8 @@ export function parseDoctorCommandOptions(
       json = true;
       continue;
     }
+    if (current === "--dry-run") { dryRun = true; continue; }
+    if (current === "--force") { force = true; continue; }
     if (current === "--fix") {
       fix = true;
       continue;
@@ -669,6 +680,8 @@ export function parseDoctorCommandOptions(
     unexpectedArgs("doctor", args);
   }
 
+  if (force && !fix) throw new ScoutCliError("--force requires --fix");
+  if (dryRun && !fix) throw new ScoutCliError("--dry-run requires --fix");
   if (yes && !fix) {
     throw new ScoutCliError("--yes requires --fix");
   }
@@ -682,6 +695,8 @@ export function parseDoctorCommandOptions(
     detail,
     json,
     fix,
+    force,
+    dryRun,
     yes,
     host,
   };
@@ -963,7 +978,7 @@ export function parseAskCommandOptions(
       if (replyMode && (flag === "--reply-mode" || flag === "--no-wait")) incompatible.add("multiple reply modes");
       if (timeoutSeconds && flag === "--timeout") incompatible.add("multiple --timeout values");
     }
-    const taskBoolean = ({ "--operator": "operator", "--fyi": "fyi", "--notify": "notify", "--cancel": "cancel", "--permission": "permission" } as const)[current as "--operator"];
+    const taskBoolean = ({ "--operator": "operator", "--fyi": "fyi", "--notify": "notify", "--cancel": "cancel", "--steer": "steer", "--permission": "permission" } as const)[current as "--operator"];
     if (taskBoolean) { task[taskBoolean] = true; continue; }
     const taskValue = ["--continue", "--default-action", "--window", "--option", "--because", "--skill", "--callback", "--image", "--decision", "--subject"].find(flag => current === flag || current.startsWith(`${flag}=`));
     if (taskValue) {
@@ -1029,8 +1044,10 @@ export function parseAskCommandOptions(
     if (current === "--to" || current.startsWith("--to=")) {
       const value = parseAskFlagValue(parsed.args, index, "--to");
       if (!value.value.trim() || value.value.startsWith("--")) missingFlagValue("--to");
-      targetLabel ??= value.value;
-      targets.push(value.value);
+      const sessionId = nativeSessionUuid(value.value);
+      const target = sessionId ? `session:${sessionId}` : value.value;
+      targetLabel ??= target;
+      targets.push(target);
       index = value.nextIndex;
       continue;
     }
@@ -1318,7 +1335,6 @@ export function parseAskCommandOptions(
     && targetLabel
     && !isRemoteA2AUrl(targetLabel)
     && targets.length === 1
-    && !onHost
     && !completion
     && !relation
     && !aliasProject
@@ -1332,24 +1348,24 @@ export function parseAskCommandOptions(
     }
   }
   if (onHost) {
-    if (!rawProjectPath?.trim()) {
+    if (!rawProjectPath?.trim() && !runtimeProfile) {
       throw new ScoutCliError(`--on ${onHost} needs --project <path on ${onHost}>: the folder the new session starts in, as it exists on ${onHost}`);
     }
-    if (targetLabel || existingTargetHandle || runtimeProfile) {
-      throw new ScoutCliError(`--on ${onHost} starts a fresh session from --project; drop --to/--ref/--profile`);
+    if (targetLabel || existingTargetHandle) {
+      throw new ScoutCliError(`--on ${onHost} starts a fresh session from --project; drop --to/--ref`);
     }
     // The path belongs to the other machine; resolving it here would bake in this machine's home and cwd.
-    projectPath = rawProjectPath?.trim();
+    projectPath = rawProjectPath?.trim() || parsed.currentDirectory;
     session ??= "new";
   }
   if (!task.operator && !task.ref && !task.continue && !channel && !runtimeProfile && shouldInferCurrentProjectAskTarget({ targetLabel, projectPath, harness, model, reasoningEffort, role, session })) {
     projectPath = parsed.currentDirectory;
   }
-  const parsedExplicitTarget = targetLabel ? parseScoutComposerRouteTarget(targetLabel) : null;
+  // Mixed recipients need their own session defaults regardless of --to order.
   if (
     (harness || model || reasoningEffort || (role && !targetLabel))
     && !session
-    && parsedExplicitTarget?.kind !== "session_id"
+    && !targets.some(target => parseScoutComposerRouteTarget(target)?.kind === "session_id")
   ) {
     session = "new";
   }

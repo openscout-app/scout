@@ -688,6 +688,22 @@ export class SpineReaderPool {
     });
   }
 
+  // Internal recovery queues use partial indexes. Keep predicates identical to schema.ts.
+  recoveryRows(queue: "terminalReport" | "resultReply" | "promotion" | "peer" | "agent", state: string): SpineRecordObject[] {
+    const predicates = {
+      terminalReport: "json_extract(data_json, '$.metadata.terminalReport.status') = 'pending'",
+      resultReply: "json_extract(data_json, '$.metadata.resultReply.status') = 'pending'",
+      promotion: "(json_extract(data_json, '$.metadata.workPromotion.status') = 'pending' OR json_extract(data_json, '$.metadata.workPromotionPending') = 1)",
+      agent: "json_extract(data_json, '$.targetKind') = 'agent'",
+      peer: "transport = 'peer_broker'",
+    };
+    const table = queue === "peer" || queue === "agent" ? "delivery" : "flight";
+    const column = table === "delivery" ? "status" : "state";
+    return this.withReadTx(db => db.query<Record<string, unknown>>(
+      `SELECT data_json FROM ${table} WHERE ${column} = ? AND ${predicates[queue]} ORDER BY updated_at DESC, id DESC`,
+    ).all(state).map(parseDataJson));
+  }
+
   changes(options: SpineChangesOptions): SpineChangesResult {
     if (!Number.isInteger(options.after) || options.after < 0) {
       throw new SpineError(400, "invalid_cursor", "after must be a non-negative integer.");

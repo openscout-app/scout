@@ -53,6 +53,7 @@ export type BrokerMessageMesh = {
 };
 
 export type BrokerMessageServiceDeps = {
+  durableReplies?: (conversationId: string, requestId: string) => Iterable<MessageRecord>;
   nodeId: string;
   systemActorId: string;
   runtime: BrokerMessageRuntime;
@@ -63,7 +64,7 @@ export type BrokerMessageServiceDeps = {
     options?: { enqueueProjection?: boolean; dedupeExisting?: boolean },
   ) => Promise<{ deliveries: DeliveryIntent[]; entries: BrokerJournalEntry[]; duplicate?: MessageRecord }>;
   applyProjectedEntries: (entries: BrokerJournalEntry[]) => Promise<void>;
-  reconcileStaleLocalDeliveries: () => Promise<void>;
+  reconcileStaleLocalDeliveries: (messageId: string) => Promise<void>;
   persistFlight: (flight: FlightRecord, eligible?: () => boolean) => Promise<void>;
   /** Local checkpoint after remote authority acceptance; never a local message/fanout. */
   persistAcceptedReply: (invocation: InvocationRequest, receipt: AcceptedInvocationReply, eligible: () => boolean) => Promise<void>;
@@ -180,7 +181,7 @@ export class BrokerMessageService {
     if (recorded?.kind === "message.record" && recorded.message.id === message.id) message = recorded.message;
     await this.deps.mesh.forwardPeerBrokerDeliveries(message, deliveries);
     await this.deps.applyProjectedEntries(entries);
-    await this.deps.reconcileStaleLocalDeliveries();
+    await this.deps.reconcileStaleLocalDeliveries(message.id);
     await this.completeInvocationsForBrokerReply(message);
     return { ok: true, message, deliveries };
   };
@@ -249,7 +250,12 @@ export class BrokerMessageService {
         && message.class === "agent"
         && message.createdAt >= since, {selection:{conversationIds:[invocation.conversationId],actorId:agentId,replyToMessageId:invocation.messageId,since,newestFirst:true}});
 
-    return replies[0] ?? null;
+    if (replies[0]) return replies[0];
+    for (const message of this.deps.durableReplies?.(invocation.conversationId, invocation.messageId) ?? []) {
+      if (message.actorId === agentId && message.class === "agent" && message.createdAt >= since
+        && this.authorizedFinalReply(invocation, message)) return message;
+    }
+    return null;
   };
 
   readonly completeInvocationForBrokerReply = async (

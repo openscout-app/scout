@@ -84,10 +84,19 @@ export type ScoutAskState =
   | "ambiguous";
 
 export type ScoutAskNextCall = {
-  tool: "agents_resolve" | "agents_search" | "agents_start";
+  tool: "agent_resolve" | "agent_search" | "agent_start";
   arguments: Record<string, unknown>;
   reason: string;
 };
+
+// Radar exposes native UUIDs. Only bare v4/v7 IDs are shorthand here, so
+// @<label>, agent:<label> and id:<agent> remain explicit agent selectors.
+const NATIVE_SESSION_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[47][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+export function nativeSessionUuid(to: string | undefined): string | undefined {
+  const value = to?.trim();
+  return value && NATIVE_SESSION_UUID.test(value) ? value : undefined;
+}
 
 export const ASK_ERROR_CODES = [
   "broker_unreachable", "invalid_request", "preflight_failed", "target_unroutable",
@@ -122,7 +131,10 @@ export type ScoutAskWaitSummary = {
 export type ScoutAskError = {
   code: (typeof ASK_ERROR_CODES)[number];
   message: string;
-  /** The runtime's own refusal code, such as session_live_unbound, when it gave one. */
+  /**
+   * The runtime's own refusal code, such as session_live_unbound, when it gave
+   * one. `connection_refused` with `broker_unreachable` means nothing listens.
+   */
   reason?: string;
   errorOrigin?: ScoutErrorOrigin;
   retryable?: boolean;

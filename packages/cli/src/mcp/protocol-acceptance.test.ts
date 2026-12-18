@@ -449,7 +449,7 @@ test("cross-lane acceptance: Distribution, MCP Client, Events & Hub, strict A2A 
   const createdShow = await showRes.json() as { show: { id: string; kind: string; mediaType: string } };
   expect(createdShow.show.mediaType).toBe(CHECKPOINT_SHOW_MEDIA_TYPE);
 
-  // Verify `lean` profile stays at 5 tools (does NOT expose scout_checkpoint_review).
+  // Verify `lean` profile stays at 5 tools (does NOT expose checkpoint_review).
   const leanServer = createScoutMcpServer({
     defaultCurrentDirectory: REPO_ROOT,
     profile: resolveLocalMcpProfile("lean"),
@@ -461,10 +461,10 @@ test("cross-lane acceptance: Distribution, MCP Client, Events & Hub, strict A2A 
   await Promise.all([leanServer.connect(leanServerTx), leanClient.connect(leanClientTx)]);
   cleanup.push(async () => { await leanClient.close(); await leanServer.close(); });
   const leanTools = (await leanClient.listTools()).tools.map((t) => t.name);
-  expect(leanTools).toHaveLength(5);
-  expect(leanTools).not.toContain("scout_checkpoint_review");
+  expect(leanTools).toHaveLength(6);
+  expect(leanTools).not.toContain("checkpoint_review");
 
-  // Verify `apps` profile exposes live-wired `scout_checkpoint_review` backed by BrokerShowStore.
+  // Verify `apps` profile exposes live-wired `checkpoint_review` backed by BrokerShowStore.
   const appsServer = createScoutMcpServer({
     defaultCurrentDirectory: REPO_ROOT,
     profile: resolveLocalMcpProfile("lean,apps"),
@@ -480,7 +480,7 @@ test("cross-lane acceptance: Distribution, MCP Client, Events & Hub, strict A2A 
   const withUi = await appsClient.request({
     method: "tools/call",
     params: {
-      name: "scout_checkpoint_review",
+      name: "checkpoint_review",
       arguments: { showId: createdShow.show.id },
       _meta: {
         "io.modelcontextprotocol/clientCapabilities": {
@@ -504,7 +504,7 @@ test("cross-lane acceptance: Distribution, MCP Client, Events & Hub, strict A2A 
 
   // Call WITHOUT UI extension offer -> identical text + structuredContent, no A2UI metadata.
   const withoutUi = await appsClient.callTool({
-    name: "scout_checkpoint_review",
+    name: "checkpoint_review",
     arguments: { showId: createdShow.show.id },
   });
   expect(withoutUi.isError).not.toBe(true);

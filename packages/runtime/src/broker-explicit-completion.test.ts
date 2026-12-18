@@ -8,12 +8,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { flightCompletion, type FlightRecord, type InvocationRequest, type MessageRecord } from "@openscout/protocol";
 import { createInMemoryControlRuntime } from "./broker.js";
-import { FileBackedBrokerJournal, type BrokerJournalEntry } from "./broker-journal.js";
+import { SpineFixture, type BrokerJournalEntry } from "./test-helpers/spine-fixture.js";
 import { BrokerDurableRecordStore } from "./broker-durable-record-store.js";
 import { BrokerFlightLifecycleService } from "./broker-flight-lifecycle-service.js";
 import { BrokerMessageService } from "./broker-message-service.js";
 import { isFinalReplyForInvocation } from "./broker-conversation-helpers.js";
-import { planHistoryRotation } from "./history-rotation.js";
 
 const dirs: string[] = [];
 afterEach(async () => { await Promise.all(dirs.splice(0).map(path => rm(path, { recursive: true, force: true }))); });
@@ -33,7 +32,7 @@ function reply(revision = 0, kind: "progress" | "final" = "final", id = `reply-$
 async function fixture() {
   const directory = await mkdtemp(join(tmpdir(), "scout-explicit-completion-")); dirs.push(directory);
   const path = join(directory, "journal.jsonl");
-  let journal = new FileBackedBrokerJournal(path); await journal.load();
+  let journal = new SpineFixture(path);
   let runtime = createInMemoryControlRuntime({}, { localNodeId: "node" });
   let serial = Promise.resolve(), failApplyParent = false;
   const runWrite = <T>(work: () => Promise<T>): Promise<T> => { const result = serial.then(work); serial = result.then(() => {}, () => {}); return result; };
@@ -41,7 +40,7 @@ async function fixture() {
   const commitEntries = async (entries: BrokerJournalEntry | BrokerJournalEntry[], apply: (entries: BrokerJournalEntry[]) => Promise<void>) => {
     const list = Array.isArray(entries) ? entries : [entries]; await journal.appendEntries(list); frames.push(list); await apply(list); return list;
   };
-  const durableStore = { runWrite, commitEntries, applyProjectedEntries: async () => {} };
+  const durableStore = { runWrite, commitEntries, getMessage: (id: string) => journal.getMessage(id), applyProjectedEntries: async () => {} };
   let records: BrokerDurableRecordStore, lifecycle: BrokerFlightLifecycleService, messages: BrokerMessageService;
   function configure() {
     records = new BrokerDurableRecordStore({ localNodeId: "node", runtime: {
@@ -55,7 +54,7 @@ async function fixture() {
     lifecycle = new BrokerFlightLifecycleService({ runtime, journal, durableStore, invocationFor: id => journal.getInvocation(id),
       updateDeliveryStatus: async () => {}, updateDeliveryStatusIf: async () => false, promoteInvocationFlightToWork: async () => {},
       maybeForwardFlightToAuthority: async () => {}, isInvocationActive: () => false });
-    messages = new BrokerMessageService({ nodeId: "node", systemActorId: "system", runtime, createId: prefix => prefix,
+    messages = new BrokerMessageService({ durableReplies: (conversation, request) => journal.repliesTo(conversation, request), nodeId: "node", systemActorId: "system", runtime, createId: prefix => prefix,
       mesh: { authorityNodeForConversation: () => null, forwardConversationMessageToAuthority: async () => { throw new Error("unexpected mesh"); }, forwardPeerBrokerDeliveries: async () => ({}) as any },
       recordMessage: (message, options) => records.recordMessage(message, options), applyProjectedEntries: async () => {}, reconcileStaleLocalDeliveries: async () => {},
       completionFlight: id => journal.getFlight(id), completionCurrentFlight: id => journal.getCurrentFlightForInvocation(id), persistFlight: lifecycle.recordFlight, persistAcceptedReply: async () => {}, activeLocalEndpointForAgent: () => undefined });
@@ -74,7 +73,7 @@ async function fixture() {
   }
   return { accept, child, frames, get runtime() { return runtime; }, get records() { return records; }, get lifecycle() { return lifecycle; }, get messages() { return messages; }, get journal() { return journal; },
     failParentApply() { failApplyParent = true; },
-    async reopen() { journal = new FileBackedBrokerJournal(path); await journal.load(); runtime = createInMemoryControlRuntime(journal.snapshot(), { localNodeId: "node" }); configure(); },
+    async reopen() { journal = new SpineFixture(path); runtime = createInMemoryControlRuntime(journal.snapshot(), { localNodeId: "node" }); configure(); },
   };
 }
 
@@ -135,6 +134,7 @@ test("durably accepted explicit final recovers completion after restart without 
   const h = await fixture(); await h.accept(); await h.records.recordMessage(reply());
   expect(h.runtime.flightForInvocation("parent")?.state).toBe("running");
   await h.reopen(); const frameCount = h.frames.length;
+  expect(h.journal.getMessage(reply().id)).toMatchObject(reply());
   expect(await h.messages.recoverInvocationReply(invocation())).toBe(true);
   expect(h.runtime.flightForInvocation("parent")?.state).toBe("completed");
   expect(h.frames.slice(frameCount).flat().map(entry => entry.kind)).toEqual(["flight.record"]);
@@ -167,13 +167,12 @@ test("continuation requires same target and exact current session and advances r
   await h.accept(continuation); expect(flightCompletion(h.runtime.flightForInvocation("parent"))?.revision).toBe(1);
 });
 
-test("obligations are bounded before child acceptance and keep terminal children through rotation", async () => {
+test("obligations are bounded before child acceptance and keep terminal children in durable storage", async () => {
   const h = await fixture(); await h.accept();
   for (let n = 0; n < 64; n++) { const child = await h.child(`child-${n}`); await h.lifecycle.recordFlight({ ...child.flight, state: "failed", completedAt: 4 }); }
   await expect(h.child("overflow")).rejects.toThrow("completion_obligations_limit");
   expect(h.journal.getInvocation("overflow")).toBeUndefined();
-  const plan = planHistoryRotation(h.journal.snapshot(), 100);
-  expect(plan.flightIds.size).toBe(0); expect(plan.invocationIds.size).toBe(0);
+  for (let n = 0; n < 64; n++) expect(h.journal.getCurrentFlightForInvocation(`child-${n}`)?.state).toBe("failed");
 });
 
 test("canonical F2 prevents old replies and late completion when runtime still holds F1", async () => {

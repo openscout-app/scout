@@ -1,3 +1,9 @@
+import manifest from "../package.json";
+import { isLoopbackProofOrigin } from "@openscout/runtime/loopback-proof";
+import {
+  BRIDGE_INVENTORY_PATH, BridgeInventoryWindow, MAX_BRIDGE_FRAME_BYTES, MAX_BRIDGE_INVENTORY_BYTES,
+  mcpCatalogStamp, readHostInventorySummary,
+} from "@openscout/protocol";
 import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
 import type { JSONRPCMessage } from "@modelcontextprotocol/sdk/types.js";
 
@@ -12,7 +18,7 @@ import { watchMailboxNotifications } from "./mailbox-notifications.ts";
 
 export interface McpBridgeBoundEnvelope {
   v: 1;
-  kind: "mcp_request" | "mcp_cancel";
+  kind: "mcp_request" | "mcp_cancel" | "bridge_inventory";
   id: string;
   agent?: string;
   principal?: McpEventPrincipal;
@@ -22,22 +28,28 @@ export interface McpBridgeBoundEnvelope {
 
 export interface McpWorkerBoundEnvelope {
   v: 1;
-  kind: "mcp_response" | "mcp_accepted" | "mcp_error" | "mcp_notify" | "bridge_ping";
+  kind: "mcp_response" | "mcp_accepted" | "mcp_error" | "mcp_notify" | "bridge_ping" | "bridge_hello";
   id: string;
   agent?: string;
   payload?: string;
   status?: number;
   message?: string;
+  cliVersion?: string;
+  catalogDigest?: string;
+  toolCount?: number;
 }
 
 export const SCOUT_MCP_CORE_TOOLS = SCOUT_MCP_CORE_TOOL_NAMES;
 
 export function parseBridgeBoundEnvelope(data: unknown): McpBridgeBoundEnvelope | null {
-  if (typeof data !== "string" || Buffer.byteLength(data) > 256 * 1024) return null;
+  if (typeof data !== "string" || Buffer.byteLength(data) > MAX_BRIDGE_FRAME_BYTES) return null;
   try {
     const parsed = JSON.parse(data) as Partial<McpBridgeBoundEnvelope>;
     if (parsed.v !== 1 || typeof parsed.id !== "string" || parsed.id.length > 256) return null;
-    if (parsed.kind !== "mcp_request" && parsed.kind !== "mcp_cancel") return null;
+    if (parsed.kind !== "mcp_request" && parsed.kind !== "mcp_cancel" && parsed.kind !== "bridge_inventory") return null;
+    if (parsed.kind === "bridge_inventory"
+      && (!parsed.id || Buffer.byteLength(data) > MAX_BRIDGE_INVENTORY_BYTES || typeof parsed.agent !== "string"
+        || !parsed.agent.trim() || Object.keys(parsed).some(k => !["v", "kind", "id", "principal", "agent"].includes(k)))) return null;
     return {
       v: 1,
       kind: parsed.kind,
@@ -170,6 +182,10 @@ export interface ScoutMeshMcpBridgeOptions {
   toolNames: string[];
   client: RuntimeHttpClient;
   eventsEnabled?: boolean;
+  /** Version string advertised to the hosted relay via query params and `bridge_hello`. */
+  cliVersion?: string;
+  /** Override for the 16-hex `mcp:core` catalog digest; defaults to `computeCoreToolCatalogDigest()`. */
+  catalogDigest?: string;
   log?: (line: string) => void;
 }
 
@@ -185,8 +201,14 @@ const MAX_IDENTITY_INSTANCES = 16;
 const BRIDGE_PING_INTERVAL_MS = 20_000;
 const BRIDGE_STALE_MS = 60_000;
 
+export type BridgeHelloMetadata = {
+  cliVersion?: string;
+  catalogDigest?: string;
+  toolCount?: number;
+};
+
 /** The token rides in the Authorization header only: URLs end up in proxy and access logs. */
-export function resolveBridgeWebSocketUrl(relayUrl: string): string {
+export function resolveBridgeWebSocketUrl(relayUrl: string, meta?: BridgeHelloMetadata): string {
   const url = new URL(relayUrl);
   if (url.protocol === "https:") url.protocol = "wss:";
   if (url.protocol === "http:") url.protocol = "ws:";
@@ -194,6 +216,11 @@ export function resolveBridgeWebSocketUrl(relayUrl: string): string {
     url.pathname = `${url.pathname.replace(/\/$/, "")}/bridge`;
   }
   url.searchParams.delete("access_token");
+  if (meta?.cliVersion?.trim()) url.searchParams.set("cliVersion", meta.cliVersion.trim());
+  if (meta?.catalogDigest?.trim()) url.searchParams.set("catalogDigest", meta.catalogDigest.trim());
+  if (typeof meta?.toolCount === "number" && Number.isFinite(meta.toolCount)) {
+    url.searchParams.set("toolCount", String(meta.toolCount));
+  }
   return url.toString();
 }
 
@@ -201,7 +228,7 @@ export async function startScoutMeshMcpBridge(
   options: ScoutMeshMcpBridgeOptions,
 ): Promise<ScoutMeshMcpBridgeHandle> {
   const log = options.log ?? (() => {});
-  selectCoreTools(options.toolNames);
+  const tools = selectCoreTools(options.toolNames);
 
   let socket: WebSocket | null = null;
   let closed = false;
@@ -287,7 +314,15 @@ export async function startScoutMeshMcpBridge(
     } finally { modernRequests.delete(envelope.id); }
   };
 
-  const wsUrl = resolveBridgeWebSocketUrl(options.relayUrl);
+  const catalog = mcpCatalogStamp(tools.length);
+  const catalogDigest = options.catalogDigest?.trim() || catalog.digest;
+  const cliVersion = options.cliVersion?.trim() || undefined;
+  const toolCount = catalog.toolCount;
+  const wsUrl = resolveBridgeWebSocketUrl(options.relayUrl, {
+    cliVersion,
+    catalogDigest,
+    toolCount,
+  });
 
   const scheduleReconnect = () => {
     const delay = Math.min(RECONNECT_MAX_DELAY_MS, 1_000 * 2 ** attempt)
@@ -299,6 +334,7 @@ export async function startScoutMeshMcpBridge(
 
   const connect = () => {
     if (closed) return;
+    const inventoryReads = new BridgeInventoryWindow();
     const ws = new WebSocket(wsUrl, {
       headers: { authorization: `Bearer ${options.token}` },
     } as unknown as string[]);
@@ -361,9 +397,18 @@ export async function startScoutMeshMcpBridge(
       attempt = 0;
       lastFrameAt = Date.now();
       openedAt = Date.now();
-      log(`bridge: connected to relay (tools: ${options.toolNames.join(", ")}; authenticated relay principals only)`);
+      sendRaw({
+        v: 1,
+        kind: "bridge_hello",
+        id: "hello",
+        ...(cliVersion ? { cliVersion } : {}),
+        catalogDigest,
+        toolCount,
+      });
+      log(`bridge: connected to relay (tools: ${options.toolNames.join(", ")}; digest: ${catalogDigest}; authenticated relay principals only)`);
     });
     ws.addEventListener("message", (event) => {
+      if (socket !== ws || closed || abandoned) return;
       lastFrameAt = Date.now();
       const envelope = parseBridgeBoundEnvelope(
         typeof event.data === "string" ? event.data : "",
@@ -372,6 +417,27 @@ export async function startScoutMeshMcpBridge(
       const agent = envelope.agent?.trim() || envelope.principal?.agentId;
       if (!agent || !envelope.principal || envelope.principal.agentId !== agent) {
         sendRaw({ v: 1, kind: "mcp_error", id: envelope.id, status: 403, message: "authenticated principal required" }); return;
+      }
+      if (envelope.kind === "bridge_inventory") {
+        const principal = envelope.principal;
+        if (modernRequests.has(envelope.id)) return;
+        const admission = inventoryReads.reserve(envelope.id);
+        if (admission === "duplicate") return;
+        if (admission === "busy") {
+          sendRaw({ v: 1, kind: "mcp_error", id: envelope.id, status: 429, message: "inventory busy" });
+          return;
+        }
+        const read = async () => {
+          if (!isLoopbackProofOrigin(new URL(options.client.origin))) return null;
+          const raw = await options.client.request(BRIDGE_INVENTORY_PATH, { principal }, AbortSignal.timeout(500));
+          return readHostInventorySummary(raw);
+        };
+        void read().catch(() => null).finally(() => inventoryReads.release(envelope.id)).then(inventory => {
+          if (socket !== ws || closed || abandoned) return;
+          sendRaw({ v: 1, kind: "mcp_response", id: envelope.id,
+            payload: JSON.stringify({ bridgeKind: "mesh-extension", bridgeVersion: manifest.version, catalog: { digest: catalogDigest, toolCount }, inventory }) });
+        });
+        return;
       }
       if (envelope.kind === "mcp_cancel" && modernRequests.has(envelope.id)) {
         const pending = modernRequests.get(envelope.id)!;

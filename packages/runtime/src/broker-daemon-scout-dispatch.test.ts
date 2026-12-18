@@ -1,10 +1,10 @@
-import { decodeJournalLine } from "./broker-journal-framing.js";
+import { readBrokerRows } from "./test-helpers/read-broker-rows.js";
 import { describe, expect, test } from "bun:test";
 import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { namedChannelNaturalKey } from "@openscout/protocol";
+import { namedChannelNaturalKey, type ScoutDispatchRecord } from "@openscout/protocol";
 
 import { createBrokerDaemonTestHarness } from "./test-helpers/broker-daemon-harness.test";
 
@@ -83,17 +83,10 @@ describe("broker daemon Scout dispatch", () => {
       "scoutie.mini.main",
     ]);
 
-    const journal = readFileSync(join(harness.controlHome, "broker-journal.jsonl"), "utf8")
-      .trim()
-      .split("\n")
-      .filter(Boolean)
-      .flatMap(decodeJournalLine).map((entry) => entry as {
-        kind: string;
-        dispatch?: { id: string; kind: string; askedLabel: string };
-        message?: { actorId: string; class: string; metadata?: { scoutDispatch?: { id: string } } };
-      });
-
-    const dispatchEntries = journal.filter((entry) => entry.kind === "scout.dispatch.record");
+    const dispatchEntries = readBrokerRows(harness.controlHome, "control-plane", "SELECT payload_json FROM scout_dispatches")
+      .map(row => ({ dispatch: JSON.parse(row.payload_json) }));
+    const journal = readBrokerRows(harness.controlHome, "spine", "SELECT data_json FROM message")
+      .map(row => ({ kind: "message.record", message: JSON.parse(row.data_json) }));
     expect(dispatchEntries).toHaveLength(1);
     expect(dispatchEntries[0].dispatch?.kind).toBe("ambiguous");
     expect(dispatchEntries[0].dispatch?.askedLabel).toBe("@scoutie");
@@ -104,6 +97,31 @@ describe("broker daemon Scout dispatch", () => {
     expect(scoutMessages).toHaveLength(1);
     expect(scoutMessages[0].message?.class).toBe("system");
     expect(scoutMessages[0].message?.metadata?.scoutDispatch?.id).toBe(dispatchEntries[0].dispatch?.id);
+  }, 15_000);
+
+  test("keeps an ask that was refused before it had an invocation, once per request", async () => {
+    const harness = await broker.startBroker();
+    const ask = (requestId: string, rest: object) => broker.postJsonStatus(harness.baseUrl, "/v1/deliver", {
+      requestId, requesterId: "grok.reviewer", body: `Review ${requestId}.`, intent: "consult", ...rest,
+    });
+    const badPath = { target: { kind: "project_path", projectPath: "/work/overview" }, execution: { harness: "claude", model: "gpt-6-astra" } };
+    const first = await ask("bad-path", badPath);
+    expect(first.status).toBe(400);
+    await ask("bad-path", badPath);
+    const unknown = await ask("no-agent", { target: { kind: "agent_label", label: "@ghost-target" } });
+    expect(unknown.status).toBe(422);
+    // An unroutable FYI is kept too, marked so it is not taken for an ask.
+    await ask("fyi", { ...badPath, intent: "tell" });
+
+    const { dispatches } = await broker.getJson<{ dispatches: ScoutDispatchRecord[] }>(harness.baseUrl, "/v1/dispatches");
+    expect(dispatches.map((dispatch) => [dispatch.kind, dispatch.requesterId, dispatch.request])).toEqual([
+      [expect.any(String), "grok.reviewer", expect.objectContaining({ requestId: "fyi", intent: "tell" })],
+      ["unknown", "grok.reviewer", { requestId: "no-agent", intent: "consult", body: "Review no-agent." }],
+      ["failed", "grok.reviewer", { requestId: "bad-path", intent: "consult", body: "Review bad-path.", projectPath: "/work/overview", harness: "claude", model: "gpt-6-astra" }],
+    ]);
+    expect(dispatches[2]!.detail).toContain("/work/overview does not exist");
+    // The caller already has the request text.
+    expect(JSON.stringify(unknown.body)).not.toContain("Review no-agent.");
   }, 15_000);
 
   test("emits scout dispatch without a message when the invocation carries no conversation", async () => {
@@ -129,16 +147,10 @@ describe("broker daemon Scout dispatch", () => {
     expect(response.accepted).toBe(true);
     expect(response.dispatch?.kind).toBe("unknown");
 
-    const journal = readFileSync(join(harness.controlHome, "broker-journal.jsonl"), "utf8")
-      .trim()
-      .split("\n")
-      .filter(Boolean)
-      .flatMap(decodeJournalLine).map((entry) => entry as {
-        kind: string;
-        message?: { actorId: string };
-      });
-
-    const dispatchEntries = journal.filter((entry) => entry.kind === "scout.dispatch.record");
+    const dispatchEntries = readBrokerRows(harness.controlHome, "control-plane", "SELECT payload_json FROM scout_dispatches")
+      .map(row => ({ dispatch: JSON.parse(row.payload_json) }));
+    const journal = readBrokerRows(harness.controlHome, "spine", "SELECT data_json FROM message")
+      .map(row => ({ kind: "message.record", message: JSON.parse(row.data_json) }));
     expect(dispatchEntries).toHaveLength(1);
 
     const scoutMessages = journal.filter(

@@ -24,6 +24,8 @@ export const scoutBrokerPaths = {
     budgetSummary: "/v1/budget/summary",
     repoWatchSnapshot: "/v1/repo-watch/snapshot",
     machines: "/v1/machines",
+    terminalSessions: "/v1/terminal-sessions",
+    terminalSessionsIntake: "/v1/terminal-sessions/intake",
     machinesScan: "/v1/machines/scan",
     messages: "/v1/messages",
     messageReactions: "/v1/message-reactions",
@@ -38,6 +40,8 @@ export const scoutBrokerPaths = {
     invocations: "/v1/invocations",
     flights: "/v1/flights",
     deliver: "/v1/deliver",
+    // Records a run the caller made itself while the runtime did not answer.
+    fallbackRuns: "/v1/asks/fallback-runs",
     skills: "/v1/skills",
     skillsRun: "/v1/skills/run",
     rendezvousMatch: "/v1/rendezvous/match",
@@ -56,7 +60,16 @@ export const scoutBrokerPaths = {
     activity: "/v1/activity",
     collaborationRecords: "/v1/collaboration/records",
     collaborationEvents: "/v1/collaboration/events",
+    // Asks the runtime could not route or accept; newest first.
+    dispatches: "/v1/dispatches",
     boards: "/v1/boards",
+    boardProvider: "/v1/board/provider",
+    boardPresence: "/v1/board/presence",
+    boardChannels: "/v1/board/channels",
+    boardMessages: "/v1/board/messages",
+    boardTasks: "/v1/board/tasks",
+    boardClaim: "/v1/board/claim",
+    boardSettle: "/v1/board/settle",
     workBoard: "/v1/work/board",
     workLifecycles: "/v1/work/lifecycles",
     workMoves: "/v1/work/moves",
@@ -97,6 +110,13 @@ export const scoutBrokerPaths = {
     pairingDetach: "/v1/pairing/detach",
     localSessionsAttach: "/v1/local-sessions/attach",
     localSessionsDetach: "/v1/local-sessions/detach",
+    accessReadiness: "/v1/access/readiness",
+    shares: "/v1/shares",
+    sharesRevoke: "/v1/shares/revoke",
+    sharesEvaluate: "/v1/shares/evaluate",
+    fleetProviderQuotas: "/v1/fleet/provider-quotas",
+    presenceState: "/v1/presence/state",
+    presenceSubmitTogether: "/v1/presence/submit-together",
   },
 } as const;
 
@@ -120,9 +140,10 @@ export function scoutBrokerConversationTitlePath(conversationId: string): string
 /** One board's columns and cards. `default` names the runtime's default lifecycle. */
 export function scoutBrokerBoardPath(
   boardId: string,
-  query: { closedSince?: number; limit?: number; perColumn?: number; column?: string; cursor?: string } = {},
+  query: import("./boards.js").BoardReadQuery = {},
 ): string {
   const search = new URLSearchParams();
+  if (query.filter) search.set("filter", query.filter);
   if (query.closedSince !== undefined) search.set("closedSince", String(query.closedSince));
   if (query.limit !== undefined) search.set("limit", String(query.limit));
   if (query.perColumn !== undefined) search.set("perColumn", String(query.perColumn));

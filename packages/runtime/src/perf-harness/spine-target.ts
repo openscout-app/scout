@@ -5,6 +5,7 @@ import { openSpineKernel } from "../spine/index.js";
 import type { KernelTarget, Kind, Row } from "./target.js";
 
 const spineTarget: KernelTarget = {
+  collection(kind) { return kind === "deliveries" ? "delivery" : kind.slice(0, -1); },
   start({ root, port }) {
     const kernel = openSpineKernel({
       dbPath: join(root, "spine.sqlite"),

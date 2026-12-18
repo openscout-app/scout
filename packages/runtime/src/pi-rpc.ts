@@ -498,6 +498,14 @@ class PiRpcAgentSession {
     return run;
   }
 
+  interrupt(): boolean {
+    if (!this.adapter || !this.alive) {
+      return false;
+    }
+    this.adapter.interrupt();
+    return true;
+  }
+
   async shutdown(): Promise<void> {
     const adapter = this.adapter;
     this.adapter = null;
@@ -627,6 +635,10 @@ export function getPiRpcAgentSnapshot(options: Pick<PiRpcSessionRequestOptions, 
 
 export function isPiRpcAgentAlive(options: Pick<PiRpcSessionRequestOptions, "sessionId">): boolean {
   return sessions.get(sessionKey(options))?.alive ?? false;
+}
+
+export function interruptPiRpcAgent(options: Pick<PiRpcSessionRequestOptions, "sessionId">): boolean {
+  return sessions.get(sessionKey(options))?.interrupt() ?? false;
 }
 
 export function idlePiRpcWorker(sessionId: string) {

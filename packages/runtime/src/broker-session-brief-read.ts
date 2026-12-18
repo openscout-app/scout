@@ -2,7 +2,7 @@ import { constants } from "node:fs";
 import { open, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, isAbsolute, relative, resolve, sep } from "node:path";
-import { redactSecrets } from "@openscout/agent-sessions";
+import { codexTaskCompleteError, redactSecrets } from "@openscout/agent-sessions";
 import { classifyClaudeCodePrompt } from "@openscout/agent-sessions/adapters/claude-code/prompt-markup";
 import { classifyCodexPrompt } from "@openscout/agent-sessions/adapters/codex/prompt-markup";
 import {
@@ -32,6 +32,7 @@ import {
 } from "./broker-observed-sessions-read.js";
 import { execSystemFile } from "./system-probes/exec.js";
 import { getCachedTailDiscovery } from "./tail/index.js";
+import { CodexSource } from "./tail/codex-source.js";
 import type { DiscoveredTranscript } from "./tail/types.js";
 
 export const SESSION_BRIEF_FULL_READ_MAX_BYTES = 512 * 1024;
@@ -1169,8 +1170,8 @@ function projectTranscriptBrief(input: {
           turnOpen = false;
           openQuestions.clear();
           if (evType === "task_complete") {
-            lastStepFailed = false;
-            lastFatalErrorText = null;
+            lastFatalErrorText = codexTaskCompleteError(payload);
+            lastStepFailed = lastFatalErrorText !== null;
           }
         } else if (evType === "error") {
           turnOpen = false;
@@ -1491,6 +1492,24 @@ function findUniqueTranscriptForRow(
   return matches[0];
 }
 
+// A standalone broker has no tail subscriber to populate the discovery cache.
+// Read recent Codex rollouts on demand. Do not start watchers, attach to a
+// session, enumerate running processes or reconcile persisted agent state.
+async function sessionDiscovery(deps: SessionBriefReadDeps) {
+  if (deps.readCache) return deps.readCache();
+  const cached = getCachedTailDiscovery();
+  if (cached.readStatus?.initialized) return cached;
+  const recent = await CodexSource.discoverTranscripts([], "shallow");
+  const transcripts = [...recent, ...cached.transcripts.filter(row => row.source !== "codex")];
+  const sources = cached.readStatus?.sources.map(row => row.harness === "codex"
+    ? { ...row, availability: "available" as const } : row) ?? [];
+  return {
+    ...cached, generatedAt: Date.now(), transcripts,
+    totals: { ...cached.totals, transcripts: transcripts.length },
+    readStatus: { initialized: true, scope: "shallow" as const, sources },
+  };
+}
+
 /** Deterministic, read-only Live Session Brief (`GET /v1/observed-sessions/brief`). */
 export function createSessionBriefRead(deps: SessionBriefReadDeps) {
   let active = 0;
@@ -1512,7 +1531,7 @@ export function createSessionBriefRead(deps: SessionBriefReadDeps) {
         }
       }
 
-      const cached = (deps.readCache ?? getCachedTailDiscovery)();
+      const cached = await sessionDiscovery(deps);
       const built = buildObservedSessionInventory({ ...deps, readCache: () => cached }, 2_000);
       const inventory = deps.nameSessions ? deps.nameSessions(built) : built;
       const row = resolveBriefSession(inventory, url);
@@ -1729,7 +1748,7 @@ export function createSessionRadarRead(deps: SessionBriefReadDeps) {
     let work!: Promise<{ status: number; body: unknown }>;
     work = Promise.resolve().then(async (): Promise<{ status: number; body: unknown }> => {
       try {
-        const cached = (deps.readCache ?? getCachedTailDiscovery)();
+        const cached = await sessionDiscovery(deps);
         const built = buildObservedSessionInventory({ ...deps, readCache: () => cached }, 2_000);
         const inventory = deps.nameSessions ? deps.nameSessions(built) : built;
 

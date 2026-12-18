@@ -10,7 +10,7 @@ and it can name a session after the work it is doing.
 Every Scout session read resolves a session's name in one order:
 
 1. **Operator name.** A name the operator set with `scout session rename`,
-   the `sessions_rename` MCP tool, or the web app.
+   the `session_rename` MCP tool, or the web app.
 2. **Work title.** The title of the work item the session is doing now.
 3. **Harness title.** The harness's own title.
 
@@ -23,10 +23,10 @@ harness's own title, so a surface can show "renamed from …".
 | --- | --- | --- | --- |
 | `GET /v1/tail/discover` | `title` (and `sessionName` when it is not the harness's) | `sessionNameSource`: `operator`, `work` or null | `harnessTitle` |
 | `GET /v1/observed-sessions`, `/resolve` | `title` | `titleSource`: `operator`, `work`, `harness` or null | `harnessTitle` |
-| MCP `sessions_inventory`, `sessions_search` | `title` | `titleSource` | `harnessTitle` |
+| MCP `session_inventory`, `session_search` | `title` | `titleSource` | `harnessTitle` |
 | Mesh node state and MCP `route_context` | session `title` | — | — |
 
-`sessions_inventory` matches a query against the name and the harness
+`session_inventory` matches a query against the name and the harness
 title, so the old title still finds a renamed session.
 
 A tail transcript keeps the harness's `customTitle`, `agentName` and

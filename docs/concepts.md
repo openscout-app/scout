@@ -393,12 +393,18 @@ implement; new interoperability work should prefer A2A primitives.
 ### MCP
 
 Scout's agent-facing tool surface is standard MCP. This is the protocol's front
-door for agents: the core tools are `whoami`, `ask`, `reply` and `work_update`, with `invocations_get`, `invocations_wait`,
-`broker_feed`, and `tail_events` for observation and `agents_search` /
-`agents_resolve` for routing help. Deeper identity and lifecycle tools —
-`card_create`, `agents_start`, `session_attach_current` — sit in a pro tier that
+door for agents: the core tools are `whoami`, `ask`, `reply` and `work_update`, with `flight_get`, `wait`,
+`broker_feed`, and `tail_events` for observation and `agent_search` /
+`agent_resolve` for routing help. Deeper identity and lifecycle tools —
+`card_create`, `agent_start`, `session_attach_current` — sit in a pro tier that
 most agents never need. The tiering and each tool's contract live in
 [`mcp-api-posture.md`](./mcp-api-posture.md).
+
+Local hosts serve these tools with `scout mcp`. Remote clients reach Scout
+through the hosted endpoint, `https://mcp.openscout.app`. With no host, it
+offers cloud tools for rooms and asks between connected clients. The host
+bridge (`scout mesh bridge connect`) adds the hosted `mcp:core` tools that
+reach local repositories and coding agents.
 
 ### AGENTS.md And Harness Conventions
 

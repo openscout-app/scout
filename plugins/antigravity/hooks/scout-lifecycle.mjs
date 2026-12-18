@@ -94,7 +94,7 @@ async function main() {
       .slice(0, 5)
       .map((f) => `${f.id} (${f.state} -> ${f.targetAgentId ?? "agent"})`)
       .join(", ");
-    const msg = `Scout broker active (${active.length} live flight${active.length === 1 ? "" : "s"}: ${summary}). Use \`scout_artifacts\` to open the Scout side pane or \`invocations_get\` to inspect a flight.`;
+    const msg = `Scout broker active (${active.length} live flight${active.length === 1 ? "" : "s"}: ${summary}). Use \`artifact_view\` to open the Scout side pane or \`flight_get\` to inspect a flight.`;
     if (isClaude) {
       process.stdout.write(JSON.stringify({ hookSpecificOutput: { hookEventName: "SessionStart", additionalContext: msg } }) + "\n");
       return;
@@ -128,7 +128,7 @@ async function main() {
       return;
     }
     const ids = ownedActive.map((f) => `${f.id} (${f.state})`).join(", ");
-    const reason = `Scout flight(s) started by this session are still active: ${ids}. Check \`invocations_get\` or \`invocations_wait\` so you don't drop their result.`;
+    const reason = `Scout flight(s) started by this session are still active: ${ids}. Check \`flight_get\` or \`wait\` so you don't drop their result.`;
     process.stdout.write(
       JSON.stringify({
         decision: isClaude ? "block" : "continue",

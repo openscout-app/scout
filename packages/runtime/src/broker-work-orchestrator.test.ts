@@ -36,7 +36,11 @@ function createTestDb() {
   return db as never;
 }
 
-function createTestRouter(workOrchestrator: BrokerWorkOrchestrator, workSweeps?: BrokerWorkSweepService) {
+function createTestRouter(
+  workOrchestrator: BrokerWorkOrchestrator,
+  workSweeps?: BrokerWorkSweepService,
+  extra: Record<string, unknown> = {},
+) {
   return createBrokerHttpRouter({
     host: "127.0.0.1",
     port: 43110,
@@ -46,6 +50,7 @@ function createTestRouter(workOrchestrator: BrokerWorkOrchestrator, workSweeps?:
     workOrchestrator,
     workSweeps,
     brokerService: {},
+    ...extra,
     runtime: {
       snapshot: () => ({ nodes: {}, conversations: {}, endpoints: {} }),
       peek: () => ({ endpoints: {} }),
@@ -87,7 +92,9 @@ async function callRouterRaw<T>(
   };
   // These calls stand for the operator's signed terminal: /v1/work/start
   // attributes its requester, and only a proven operator may default to it.
-  Object.assign(req, { transportContext: { transport: "loopback", operator: true } });
+  Object.assign(req, { transportContext: path.startsWith("/v1/mesh/")
+    ? { transport: "remote", peer: { keyId: "peer-key", tier: "control" } }
+    : { transport: "loopback", operator: true } });
 
   let status = 200;
   const chunks: Buffer[] = [];
@@ -2050,20 +2057,12 @@ describe("BrokerWorkOrchestrator & /v1/work/* routes", () => {
       expect(dry.workers[1]?.branchName).toMatch(/^scout\/bakeoff\/bo-dry-1-[0-9a-f]{8}\/2-claude$/);
       expect(deliveries.length).toBe(0);
 
-      // Named-agent and host-qualified remote targets cannot bind to local bakeoff worktrees (fail closed unless worktrees: false).
+      // Named-agent targets cannot bind to local bakeoff worktrees (fail closed unless worktrees: false).
       await expect(
         orchestrator.start({
           brief: "Named agent isolation check",
           mode: "bakeoff",
           workers: ["codex", "@reviewer"],
-          worktrees: true,
-        }),
-      ).rejects.toMatchObject({ status: 400, code: "bakeoff_worktrees_incompatible_target" });
-      await expect(
-        orchestrator.start({
-          brief: "Remote host isolation check",
-          mode: "bakeoff",
-          workers: ["codex", "codex@remote-test"],
           worktrees: true,
         }),
       ).rejects.toMatchObject({ status: 400, code: "bakeoff_worktrees_incompatible_target" });
@@ -2124,6 +2123,31 @@ describe("BrokerWorkOrchestrator & /v1/work/* routes", () => {
       expect(workItems.get(started.workId)?.state).toBe("done");
       expect(existsSync(wt1)).toBe(true);
       expect(existsSync(wt2)).toBe(true);
+
+      // Remote host targets ARE supported in bake-off with worktrees: true — local contender gets a sibling
+      // worktree while remote contender carries askWorkspace: "new_worktree" and preserves runtime profiles.
+      const mixedDeliveriesBefore = deliveries.length;
+      const mixed = await orchestrator.start({
+        brief: "Cross-host bakeoff check",
+        mode: "bakeoff",
+        workers: ["codex", "opus@remote-test"],
+        worktrees: true,
+        runId: "bo-mixed-1",
+      });
+      expect(mixed.mode).toBe("bakeoff");
+      expect(mixed.worktrees).toBe(true);
+      const mixedDeliveries = deliveries.slice(mixedDeliveriesBefore);
+      expect(mixedDeliveries).toHaveLength(2);
+      const remoteDelivery = mixedDeliveries.find((d) =>
+        (d.target?.kind === "runtime_profile" || d.target?.kind === "project_path") && d.target.host === "remote-test",
+      );
+      expect(remoteDelivery).toBeDefined();
+      expect(remoteDelivery?.target).toMatchObject({
+        kind: "runtime_profile",
+        profile: "opus",
+        host: "remote-test",
+      });
+      expect(remoteDelivery?.invocationMetadata?.askWorkspace).toBe("new_worktree");
 
       // Distinct run IDs differing only by case get distinct worktrees & branches, and plain directories are refused.
       const preparer = createGitBakeoffWorktreePreparer();
@@ -2449,5 +2473,554 @@ describe("BrokerWorkOrchestrator & /v1/work/* routes", () => {
     expect(started.workers[0]?.flightId).toBeTruthy();
     expect(started.workers[1]?.state).toBe("completed");
     expect(started.workers[2]?.flightId).toBeTruthy();
+  });
+});
+
+describe("Swarm run commands: pause, resume, add, remove, hand off", () => {
+  function harness(extra: Partial<ConstructorParameters<typeof BrokerWorkOrchestrator>[0]> = {}) {
+    const db = createTestDb();
+    const runs = new WorkRunStore(db);
+    const deliveries: ScoutDeliverRequest[] = [];
+    const cancelledFlights: string[] = [];
+    const invocations = new Map<string, InvocationRequest>();
+    let seq = 0;
+    const orchestrator = new BrokerWorkOrchestrator({
+      nodeId: "node-local",
+      operatorActorId: "operator",
+      runs,
+      defaultProjectPath: () => "/tmp/project",
+      followUrlBase: () => "http://127.0.0.1:43120",
+      acceptDelivery: async (req) => {
+        seq += 1;
+        deliveries.push(req);
+        const invocation: InvocationRequest = {
+          id: `inv-${seq}`,
+          requesterId: "operator",
+          requesterNodeId: "node-local",
+          targetAgentId: `agent-${seq}`,
+          action: "consult",
+          task: req.body,
+          metadata: req.invocationMetadata,
+          createdAt: 1000 + seq,
+        };
+        invocations.set(invocation.id, invocation);
+        return {
+          accepted: true,
+          invocation,
+          flight: {
+            id: `flt-${seq}`,
+            invocationId: invocation.id,
+            requesterId: "operator",
+            targetAgentId: invocation.targetAgentId,
+            state: "running",
+            startedAt: 1000 + seq,
+          },
+        } as ScoutDeliverResponse;
+      },
+      cancelFlight: async (flightId) => {
+        cancelledFlights.push(flightId);
+        return true;
+      },
+      ...extra,
+    });
+    const router = createTestRouter(orchestrator);
+    const finish = (n: number, state: "completed" | "failed" = "completed") =>
+      orchestrator.onTerminalFlight(
+        {
+          id: `flt-${n}`,
+          invocationId: `inv-${n}`,
+          requesterId: "operator",
+          targetAgentId: `agent-${n}`,
+          state,
+          summary: `Result ${n}`,
+          completedAt: 5000 + n,
+        },
+        invocations.get(`inv-${n}`),
+      );
+    return { orchestrator, router, deliveries, cancelledFlights, finish };
+  }
+
+  type Pause = { run: WorkRunSummary; unchanged: boolean };
+  type Change = { run: WorkRunSummary; index: number; cancelledFlightIds: string[]; replayed: boolean };
+
+  test("command routes are local-only", () => {
+    expect(meshRouteTierFor("POST", "/v1/work/run-1/pause")).toBe("local");
+    expect(meshRouteTierFor("POST", "/v1/work/run-1/resume")).toBe("local");
+    expect(meshRouteTierFor("POST", "/v1/work/run-1/workers")).toBe("local");
+    expect(meshRouteTierFor("POST", "/v1/work/run-1/workers/0/cancel")).toBe("local");
+    expect(meshRouteTierFor("POST", "/v1/work/run-1/workers/0/reassign")).toBe("local");
+  });
+
+  test("pause holds synthesis; finished turns are recorded; resume starts it", async () => {
+    const { router, deliveries, finish } = harness();
+    const started = await callRouter<WorkStartResponse>(router, "POST", "/v1/work/start", {
+      brief: "Review the parser", mode: "panel", workers: ["codex", "claude"], synthesize: "opus",
+    });
+    const paused = await callRouter<Pause>(router, "POST", `/v1/work/${started.body.runId}/pause`, { reason: "Hold" });
+    expect(paused.status).toBe(200);
+    expect(paused.body.run.state).toBe("paused");
+    expect(paused.body.run.pausedReason).toBe("Hold");
+
+    const again = await callRouter<Pause>(router, "POST", `/v1/work/${started.body.runId}/pause`, {});
+    expect(again.body.unchanged).toBe(true);
+
+    await finish(1);
+    await finish(2);
+    expect(deliveries.length).toBe(2);
+    const held = await callRouter<WorkRunSummary>(router, "GET", `/v1/work/runs/${started.body.runId}`);
+    expect(held.body.state).toBe("paused");
+    expect(held.body.workers.map((w) => w.state)).toEqual(["completed", "completed"]);
+
+    const resumed = await callRouter<Pause>(router, "POST", `/v1/work/${started.body.runId}/resume`, {});
+    expect(resumed.status).toBe(200);
+    expect(resumed.body.unchanged).toBe(false);
+    expect(resumed.body.run.state).toBe("active");
+    expect(resumed.body.run.pausedReason).toBeUndefined();
+    expect(deliveries.length).toBe(3);
+    expect(deliveries[2]?.invocationMetadata?.workPlanStageRole).toBe("synthesizer");
+  });
+
+  test("a member added to a panel is dispatched and synthesis waits for it", async () => {
+    const { router, deliveries, finish } = harness();
+    const started = await callRouter<WorkStartResponse>(router, "POST", "/v1/work/start", {
+      brief: "Review the parser", mode: "panel", workers: ["codex", "claude"], synthesize: "opus",
+    });
+    const added = await callRouter<Change>(router, "POST", `/v1/work/${started.body.runId}/workers`, {
+      worker: "codex", requestId: "add-1",
+    });
+    expect(added.status).toBe(200);
+    expect(added.body.index).toBe(2);
+    expect(added.body.run.workers).toHaveLength(3);
+    expect(added.body.run.workers[2]?.addedAt).toBeGreaterThan(0);
+    expect(added.body.run.synthesizer?.index).toBe(3);
+    expect(deliveries.length).toBe(3);
+
+    const replay = await callRouter<Change>(router, "POST", `/v1/work/${started.body.runId}/workers`, {
+      worker: "codex", requestId: "add-1",
+    });
+    expect(replay.body.replayed).toBe(true);
+    expect(replay.body.run.workers).toHaveLength(3);
+
+    await finish(1);
+    await finish(2);
+    expect(deliveries.length).toBe(3);
+    await finish(3);
+    expect(deliveries.length).toBe(4);
+    expect(deliveries[3]?.invocationMetadata?.workPlanStageRole).toBe("synthesizer");
+  });
+
+  test("a relay refuses new members and removals", async () => {
+    const { router } = harness();
+    const started = await callRouter<WorkStartResponse>(router, "POST", "/v1/work/start", {
+      brief: "Draft then edit", mode: "relay", workers: ["codex", "claude"],
+    });
+    const added = await callRouter<{ code: string }>(router, "POST", `/v1/work/${started.body.runId}/workers`, { worker: "codex" });
+    expect(added.status).toBe(409);
+    expect(added.body.code).toBe("work_mode_fixed_members");
+    const removed = await callRouter<{ code: string }>(router, "POST", `/v1/work/${started.body.runId}/workers/0/cancel`, {});
+    expect(removed.status).toBe(409);
+  });
+
+  test("removing a member stops its turn and lets the panel finish without it", async () => {
+    const { router, deliveries, cancelledFlights, finish } = harness();
+    const started = await callRouter<WorkStartResponse>(router, "POST", "/v1/work/start", {
+      brief: "Review the parser", mode: "panel", workers: ["codex", "claude"], synthesize: "opus",
+    });
+    const removed = await callRouter<Change>(router, "POST", `/v1/work/${started.body.runId}/workers/1/cancel`, {
+      reason: "Not needed",
+    });
+    expect(removed.status).toBe(200);
+    expect(removed.body.cancelledFlightIds).toEqual(["flt-2"]);
+    expect(cancelledFlights).toEqual(["flt-2"]);
+    expect(removed.body.run.workers[1]?.state).toBe("cancelled");
+
+    // The removed member's late callback does not count as its answer.
+    await finish(2);
+    const after = await callRouter<WorkRunSummary>(router, "GET", `/v1/work/runs/${started.body.runId}`);
+    expect(after.body.workers[1]?.state).toBe("cancelled");
+
+    const twice = await callRouter<{ code: string }>(router, "POST", `/v1/work/${started.body.runId}/workers/1/cancel`, {});
+    expect(twice.status).toBe(409);
+    expect(twice.body.code).toBe("work_member_terminal");
+
+    await finish(1);
+    expect(deliveries.length).toBe(3);
+    expect(deliveries[2]?.invocationMetadata?.workPlanStageRole).toBe("synthesizer");
+  });
+
+  test("a hand-off stops the old turn and carries its summary and link to the new target", async () => {
+    const { router, deliveries, cancelledFlights, finish } = harness();
+    const started = await callRouter<WorkStartResponse>(router, "POST", "/v1/work/start", {
+      brief: "Draft then edit", mode: "relay", workers: ["codex", "claude"],
+    });
+    expect(deliveries.length).toBe(1);
+    const handed = await callRouter<Change>(router, "POST", `/v1/work/${started.body.runId}/workers/0/reassign`, {
+      worker: "claude", note: "Codex is stuck",
+    });
+    expect(handed.status).toBe(200);
+    expect(cancelledFlights).toEqual(["flt-1"]);
+    expect(deliveries.length).toBe(2);
+    expect(deliveries[1]?.requestId).not.toBe(deliveries[0]?.requestId);
+    expect(deliveries[1]?.body).toContain("Handed off from");
+    expect(deliveries[1]?.body).toContain("Operator note: Codex is stuck");
+    const member = handed.body.run.workers[0]!;
+    expect(member.attempt).toBe(1);
+    expect(member.reassignedFrom?.flightId).toBe("flt-1");
+    expect(member.flightId).toBe("flt-2");
+
+    // The old flight's late answer must not advance the relay.
+    await finish(1);
+    expect(deliveries.length).toBe(2);
+    // The new target's answer advances to the next stage.
+    await finish(2);
+    expect(deliveries.length).toBe(3);
+    expect(deliveries[2]?.invocationMetadata?.workPlanWorkerIndex).toBe(1);
+  });
+
+  test("a member added while paused waits for resume", async () => {
+    const { router, deliveries } = harness();
+    const started = await callRouter<WorkStartResponse>(router, "POST", "/v1/work/start", {
+      brief: "Review the parser", mode: "panel", workers: ["codex"],
+    });
+    await callRouter(router, "POST", `/v1/work/${started.body.runId}/pause`, {});
+    const added = await callRouter<Change>(router, "POST", `/v1/work/${started.body.runId}/workers`, { worker: "claude" });
+    expect(added.status).toBe(200);
+    expect(added.body.run.workers[1]?.state).toBe("planned");
+    expect(deliveries.length).toBe(1);
+    const resumed = await callRouter<Pause>(router, "POST", `/v1/work/${started.body.runId}/resume`, {});
+    expect(deliveries.length).toBe(2);
+    expect(resumed.body.run.workers[1]?.flightId).toBe("flt-2");
+  });
+
+  test("a pool takes a new item and runs it when a slot is free", async () => {
+    const { router, deliveries, finish } = harness();
+    const started = await callRouter<WorkStartResponse>(router, "POST", "/v1/work/start", {
+      brief: "Fix each file", mode: "pool", workers: ["codex"], items: ["a.ts", "b.ts"], concurrency: 1,
+    });
+    expect(started.status).toBe(200);
+    expect(deliveries.length).toBe(1);
+    const needsItem = await callRouter<{ code: string }>(router, "POST", `/v1/work/${started.body.runId}/workers`, {});
+    expect(needsItem.status).toBe(400);
+    const added = await callRouter<Change>(router, "POST", `/v1/work/${started.body.runId}/workers`, { item: "c.ts" });
+    expect(added.status).toBe(200);
+    expect(added.body.run.workers[2]?.item).toBe("c.ts");
+    expect(added.body.run.workers[2]?.stageRole).toBe("item");
+    expect(deliveries.length).toBe(1);
+    await finish(1);
+    await finish(2);
+    expect(deliveries.length).toBe(3);
+    expect(deliveries[2]?.body).toContain("c.ts");
+  });
+
+  test("a member added to a bake-off gets its own worktree", async () => {
+    const prepared: number[] = [];
+    const { router, deliveries } = harness({
+      prepareWorkerWorktree: async (input) => {
+        prepared.push(input.workerIndex);
+        return { worktreePath: `/tmp/wt-${input.workerIndex}`, branchName: `bakeoff/${input.workerIndex}` };
+      },
+    });
+    const started = await callRouter<WorkStartResponse>(router, "POST", "/v1/work/start", {
+      brief: "Try two fixes", mode: "bakeoff", workers: ["codex", "claude"], worktrees: true, baseSha: "abc123",
+    });
+    expect(started.status).toBe(200);
+    const added = await callRouter<Change>(router, "POST", `/v1/work/${started.body.runId}/workers`, { worker: "codex" });
+    expect(added.status).toBe(200);
+    expect(prepared).toContain(2);
+    expect(added.body.run.workers[2]?.worktreePath).toBe("/tmp/wt-2");
+    expect(deliveries.length).toBe(3);
+  });
+
+  test("commands on a finished run are refused", async () => {
+    const { router } = harness();
+    const started = await callRouter<WorkStartResponse>(router, "POST", "/v1/work/start", {
+      brief: "Review the parser", mode: "panel", workers: ["codex"],
+    });
+    await callRouter(router, "POST", `/v1/work/${started.body.runId}/cancel`, {});
+    const paused = await callRouter<{ code: string }>(router, "POST", `/v1/work/${started.body.runId}/pause`, {});
+    expect(paused.status).toBe(409);
+    expect(paused.body.code).toBe("work_run_terminal");
+    const missing = await callRouter<{ code: string }>(router, "POST", "/v1/work/nope/pause", {});
+    expect(missing.status).toBe(404);
+  });
+
+  test("createDaemonWorkFlightCanceller forwards remote flight cancellation, follows handoffs, and retries until peer confirms", async () => {
+    const db = createTestDb();
+    const runs = new WorkRunStore(db);
+    const flights = new Map<string, FlightRecord>();
+    const currentByInvocation = new Map<string, FlightRecord>();
+    const invocations = new Map<string, InvocationRequest>();
+    const remoteCalls: Array<{ invocationId: string; flightId: string; reason: string }> = [];
+    let remoteAvailable = false;
+
+    const canceller = createDaemonWorkFlightCanceller({
+      getFlight: (id) => flights.get(id),
+      getCurrentFlightForInvocation: (invId) => currentByInvocation.get(invId),
+      getInvocation: (invId) => invocations.get(invId),
+      persistFlight: async (next, guard) => {
+        if (guard()) {
+          flights.set(next.id, next);
+          currentByInvocation.set(next.invocationId, next);
+        }
+      },
+      classifySessionInterrupt: (inv) => (inv.targetNodeId && inv.targetNodeId !== "node-local" ? "remote" : "not_needed"),
+      interruptFlightSession: async () => {
+        throw new Error("local interrupt should not be called for remote flights");
+      },
+      cancelRemoteFlight: async (inv, flt, reason) => {
+        remoteCalls.push({ invocationId: inv.id, flightId: flt.id, reason });
+        return remoteAvailable;
+      },
+    });
+
+    const orchestrator = new BrokerWorkOrchestrator({
+      nodeId: "node-local",
+      operatorActorId: "operator",
+      runs,
+      defaultProjectPath: () => "/tmp/project",
+      getFlight: (id) => {
+        const found = flights.get(id);
+        return found ? (currentByInvocation.get(found.invocationId) ?? found) : undefined;
+      },
+      cancelFlight: canceller,
+      acceptDelivery: async (req) => {
+        const invocation: InvocationRequest = {
+          id: "inv-remote-1",
+          requesterId: "operator",
+          requesterNodeId: "node-local",
+          targetAgentId: "worker-remote",
+          targetNodeId: "node-remote",
+          action: "consult",
+          task: req.body,
+          metadata: req.invocationMetadata,
+          createdAt: 1000,
+        };
+        const proxyFlight: FlightRecord = {
+          id: "flt-local-proxy",
+          invocationId: invocation.id,
+          requesterId: "operator",
+          targetAgentId: "worker-remote",
+          state: "queued",
+          startedAt: 1000,
+        };
+        const handedOffRemoteFlight: FlightRecord = {
+          id: "flt-remote-running",
+          invocationId: invocation.id,
+          requesterId: "operator",
+          targetAgentId: "worker-remote",
+          state: "running",
+          startedAt: 1005,
+        };
+        invocations.set(invocation.id, invocation);
+        flights.set(proxyFlight.id, proxyFlight);
+        flights.set(handedOffRemoteFlight.id, handedOffRemoteFlight);
+        // Simulate peer handoff: current flight for invocation is now the remote flight.
+        currentByInvocation.set(invocation.id, handedOffRemoteFlight);
+        return { accepted: true, invocation, flight: proxyFlight } as ScoutDeliverResponse;
+      },
+    });
+
+    const started = await orchestrator.start({
+      brief: "Remote worker cancel forwarding",
+      mode: "panel",
+      workers: ["codex"],
+      synthesize: false,
+    });
+
+    // Attempt 1: remote peer is unreachable -> forwards to handed-off flight, keeps cleanup pending.
+    const first = await orchestrator.cancel(started.runId, "Stop remote worker");
+    expect(remoteCalls).toEqual([{
+      invocationId: "inv-remote-1",
+      flightId: "flt-remote-running",
+      reason: "Stop remote worker",
+    }]);
+    expect(first.cancelledFlightIds).toEqual([]);
+    expect(flights.get("flt-remote-running")?.state).toBe("cancelled");
+    expect(flights.get("flt-remote-running")?.metadata?.workPlanSessionInterrupted).toBe(false);
+
+    // Attempt 2: remote peer confirms -> workPlanSessionInterrupted flips true and worker finalizes.
+    remoteAvailable = true;
+    const second = await orchestrator.cancel(started.runId, "Retry stop remote worker");
+    expect(remoteCalls).toHaveLength(2);
+    expect(second.cancelledFlightIds).toEqual(["flt-local-proxy"]);
+    expect(flights.get("flt-remote-running")?.metadata?.workPlanSessionInterrupted).toBe(true);
+    expect(orchestrator.detail(started.runId)?.workers[0]?.state).toBe("cancelled");
+  });
+
+  test("flight cancel routes enforce local vs control mesh tiers and pass allowRemoteForward accurately", async () => {
+    expect(meshRouteTierFor("POST", "/v1/flights/flt-1/cancel")).toBe("local");
+    expect(meshRouteTierFor("POST", "/v1/mesh/flights/flt-1/cancel")).toBe("control");
+
+    const seen: Array<{ id: string; reason?: string; invocationId?: string; allowRemoteForward: boolean }> = [];
+    const { orchestrator } = harness();
+    const router = createTestRouter(orchestrator, undefined, {
+      cancelFlight: async (
+        id: string,
+        options: { reason?: string; invocationId?: string; allowRemoteForward: boolean },
+      ) => {
+        seen.push({ id, ...options });
+        if (id === "missing") return { ok: false, flightId: id, code: "not_found", detail: "not found" };
+        return { ok: true, flightId: id, state: "cancelled", interrupted: true, remoteForwarded: options.allowRemoteForward };
+      },
+    });
+
+    const localRes = await callRouter<{ ok: boolean; state: string; remoteForwarded?: boolean }>(
+      router,
+      "POST",
+      "/v1/flights/flt-remote/cancel",
+      { reason: "Operator stop" },
+    );
+    expect(localRes.status).toBe(200);
+    expect(localRes.body).toMatchObject({ ok: true, state: "cancelled", remoteForwarded: true });
+
+    const meshRes = await callRouter<{ ok: boolean; state: string; remoteForwarded?: boolean }>(
+      router,
+      "POST",
+      "/v1/mesh/flights/flt-remote/cancel",
+      { reason: "Peer forwarded", invocationId: "inv-remote" },
+    );
+    expect(meshRes.status).toBe(200);
+    expect(meshRes.body).toMatchObject({ ok: true, state: "cancelled", remoteForwarded: false });
+
+    const missingRes = await callRouter<{ ok: boolean; code: string }>(
+      router,
+      "POST",
+      "/v1/flights/missing/cancel",
+      {},
+    );
+    expect(missingRes.status).toBe(404);
+    expect(missingRes.body.code).toBe("not_found");
+
+    expect(seen).toEqual([
+      { id: "flt-remote", reason: "Operator stop", allowRemoteForward: true },
+      { id: "flt-remote", reason: "Peer forwarded", invocationId: "inv-remote", allowRemoteForward: false },
+      { id: "missing", allowRemoteForward: true },
+    ]);
+  });
+
+  test("flight steer and session interrupt/steer routes enforce local vs control tiers and pass flags accurately", async () => {
+    expect(meshRouteTierFor("POST", "/v1/flights/flt-1/steer")).toBe("local");
+    expect(meshRouteTierFor("POST", "/v1/mesh/flights/flt-1/steer")).toBe("control");
+    expect(meshRouteTierFor("POST", "/v1/sessions/sess-1/interrupt")).toBe("local");
+    expect(meshRouteTierFor("POST", "/v1/mesh/sessions/sess-1/interrupt")).toBe("control");
+    expect(meshRouteTierFor("POST", "/v1/sessions/sess-1/steer")).toBe("local");
+    expect(meshRouteTierFor("POST", "/v1/mesh/sessions/sess-1/steer")).toBe("control");
+
+    const calls: Array<Record<string, unknown>> = [];
+    const { orchestrator } = harness();
+    const router = createTestRouter(orchestrator, undefined, {
+      cancelFlight: async (id, options) => {
+        calls.push({ kind: "cancelFlight", id, ...options });
+        return {
+          ok: true,
+          cancelled: true,
+          flightId: id,
+          state: "cancelled",
+          interrupted: true,
+          method: options.force ? "process:sigterm" : "protocol:codex_turn_interrupt",
+          transport: "codex_app_server",
+        };
+      },
+      steerFlight: async (id, options) => {
+        calls.push({ kind: "steerFlight", id, ...options });
+        return {
+          ok: true,
+          steered: true,
+          flightId: id,
+          method: "protocol:codex_turn_steer",
+          transport: "codex_app_server",
+          remoteForwarded: options.allowRemoteForward,
+        };
+      },
+      interruptSession: async (id, options) => {
+        calls.push({ kind: "interruptSession", id, ...options });
+        return {
+          ok: true,
+          interrupted: true,
+          sessionId: id,
+          nodeId: "node-local",
+          method: "protocol:claude_stream_interrupt",
+          transport: "claude_stream_json",
+          cancelledFlightId: "flt-active",
+        };
+      },
+      steerSession: async (id, options) => {
+        calls.push({ kind: "steerSession", id, ...options });
+        return {
+          ok: false,
+          steered: false,
+          sessionId: id,
+          nodeId: "node-local",
+          code: "steer_unsupported",
+          method: null,
+          transport: "claude_stream_json",
+          reason: "steer_unsupported",
+          detail: "Claude stream-json does not support mid-turn steering.",
+        };
+      },
+    });
+
+    const cancelForce = await callRouter<{ ok: boolean; method: string }>(
+      router,
+      "POST",
+      "/v1/flights/flt-9/cancel",
+      { reason: "Hard stop", force: true },
+    );
+    expect(cancelForce.status).toBe(200);
+    expect(cancelForce.body.method).toBe("process:sigterm");
+
+    const steerLocal = await callRouter<{ ok: boolean; steered: boolean; method: string }>(
+      router,
+      "POST",
+      "/v1/flights/flt-9/steer",
+      { prompt: "Run unit tests", requesterId: "operator" },
+    );
+    expect(steerLocal.status).toBe(200);
+    expect(steerLocal.body).toMatchObject({ ok: true, steered: true, method: "protocol:codex_turn_steer" });
+
+    const steerEmpty = await callRouter<{ ok: boolean; code: string }>(
+      router,
+      "POST",
+      "/v1/flights/flt-9/steer",
+      { prompt: "   " },
+    );
+    expect(steerEmpty.status).toBe(400);
+    expect(steerEmpty.body.code).toBe("invalid_prompt");
+
+    const steerMesh = await callRouter<{ ok: boolean; remoteForwarded?: boolean }>(
+      router,
+      "POST",
+      "/v1/mesh/flights/flt-9/steer",
+      { prompt: "Remote steer" },
+    );
+    expect(steerMesh.status).toBe(200);
+    expect(steerMesh.body.remoteForwarded).toBe(false);
+
+    const sessInterrupt = await callRouter<{ ok: boolean; interrupted: boolean; cancelledFlightId: string }>(
+      router,
+      "POST",
+      "/v1/sessions/sess.abc%40peer-a/interrupt",
+      { force: true, host: "peer-a", reason: "Stop runaway turn" },
+    );
+    expect(sessInterrupt.status).toBe(200);
+    expect(sessInterrupt.body).toMatchObject({ ok: true, interrupted: true, cancelledFlightId: "flt-active" });
+
+    const sessSteerUnsupported = await callRouter<{ ok: boolean; code: string; reason: string }>(
+      router,
+      "POST",
+      "/v1/mesh/sessions/sess-claude/steer",
+      { prompt: "Switch tack" },
+    );
+    expect(sessSteerUnsupported.status).toBe(409);
+    expect(sessSteerUnsupported.body).toMatchObject({ ok: false, code: "steer_unsupported", reason: "steer_unsupported" });
+
+    const peer = { actorId: "peer-key", rootActorId: "peer-key", peerKeyId: "peer-key", rootPeerKeyId: "peer-key", source: "unverified" };
+    expect(calls).toEqual([
+      { kind: "cancelFlight", id: "flt-9", reason: "Hard stop", force: true, allowRemoteForward: true },
+      { kind: "steerFlight", id: "flt-9", prompt: "Run unit tests", attribution: { actorId: "operator", rootActorId: "operator", source: "local-admin" }, allowRemoteForward: true },
+      { kind: "steerFlight", id: "flt-9", prompt: "Remote steer", attribution: peer, allowRemoteForward: false },
+      { kind: "interruptSession", id: "sess.abc@peer-a", force: true, reason: "Stop runaway turn", host: "peer-a", allowRemoteForward: true },
+      { kind: "steerSession", id: "sess-claude", prompt: "Switch tack", attribution: peer, allowRemoteForward: false },
+    ]);
   });
 });

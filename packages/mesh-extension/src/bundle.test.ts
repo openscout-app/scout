@@ -88,6 +88,12 @@ test('relay pins full principals, rejects agent-only envelopes and serves all co
     handle=await startScoutMeshMcpBridge({relayUrl:'https://relay.invalid',token:'fixture-secret',senderId:'unused',currentDirectory:dir,client,toolNames:(await import('@openscout/protocol')).SCOUT_MCP_CORE_TOOL_NAMES.slice()});
     const principal={kind:'oauth',id:'user',userId:'user',ownerKey:'owner',node:'node',agentId:'remote-agent'};
     socket.frame({v:1,kind:'mcp_request',id:'no-principal',agent:'remote-agent',payload:'{}'});await until(()=>sent.length>0);expect(sent.shift()).toMatchObject({status:403});
+    socket.frame({v:1,kind:'bridge_inventory',id:'inventory',agent:'remote-agent',principal});
+    await until(()=>sent.some(x=>x.id==='inventory'));
+    const info=JSON.parse(sent.find(x=>x.id==='inventory').payload);
+    expect(info).toMatchObject({bridgeKind:'mesh-extension',inventory:null});
+    expect(info.catalog.digest).toHaveLength(16);
+    expect(parseBridgeBoundEnvelope(JSON.stringify({v:1,kind:'bridge_inventory',id:'body',agent:'remote-agent',principal,payload:'arbitrary'}))).toBeNull();
     const send=(id:string,payload:any,p:any=principal)=>socket.frame({v:1,kind:'mcp_request',id,agent:'remote-agent',principal:p,payload:JSON.stringify(payload)});
     send('init',{jsonrpc:'2.0',id:1,method:'initialize',params:{protocolVersion:'2025-03-26',capabilities:{},clientInfo:{name:'test',version:'1'}}});await until(()=>sent.some(x=>x.id==='init'));
     send('list',{jsonrpc:'2.0',id:2,method:'tools/list',params:{}});await until(()=>sent.some(x=>x.id==='list'));expect(JSON.parse(sent.find(x=>x.id==='list').payload).result.tools).toHaveLength(SCOUT_MCP_CORE_TOOL_NAMES.length);

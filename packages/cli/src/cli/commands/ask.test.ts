@@ -44,7 +44,7 @@ describe("formatScoutAskReceiptError", () => {
       ok: false,
       state: "failed",
       ids: {},
-      next: { tool: "agents_search", arguments: {}, reason: "No agent matches @nobody. Find a routable target, then retry the ask." },
+      next: { tool: "agent_search", arguments: {}, reason: "No agent matches @nobody. Find a routable target, then retry the ask." },
       error: { code: "target_unroutable", message: "no agent matches @nobody" },
     }, "@nobody");
     expect(rendered.match(/o agent matches @nobody/gu)).toHaveLength(1);
@@ -522,7 +522,7 @@ describe("runAskWithOptions inline wait parity", () => {
 
       expect(receivedOptions?.timeoutSeconds).toBe(DEFAULT_INLINE_ASK_TIMEOUT_SECONDS);
       expect(receivedOptions?.invocationId).toBe("inv-inline");
-      expect(receivedOptions?.waitUntil).toBe("acknowledged");
+      expect(receivedOptions?.waitUntil).toBe("completed");
       expect(process.exitCode).toBe(0);
       expect(getValue()).toMatchObject({
         timedOut: false,

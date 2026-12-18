@@ -32,7 +32,8 @@ import {
   renderScoutDoctorTailAfterStream,
 } from "../../lib/ui/terminal/setup.ts";
 import { deriveOpenScoutInstanceLayout, resolveBrokerControlUrl } from "@openscout/runtime/config";
-import { HOST_FACET_IDS, loadHostInventory, type HostInstallState, type HostInventory } from "../../lib/host/inventory.ts";
+import { executeHostRepair, planHostRepair } from "../../lib/host/repair.ts";
+import { createHostInventoryDeps, HOST_FACET_IDS, loadHostInventory, type HostInstallState, type HostInventory } from "../../lib/host/inventory.ts";
 
 const DOCTOR_JSON_SCHEMA = "scout.doctor.core/v1" as const;
 
@@ -74,12 +75,15 @@ export function renderHostInventory(inventory: HostInventory): string {
     }
   }
   lines.push(`Ownership ledger: ${inventory.ledger.readable ? `${inventory.ledger.rows.length} row(s)` : "unreadable"} at ${inventory.ledger.path}`);
+  if (inventory.nextAction) {
+    lines.push(`Next: ${inventory.nextAction.command ?? "scout doctor --fix"} (${inventory.nextAction.code})`);
+  }
   lines.push("Read-only: nothing was changed. Machine-readable: scout doctor --host --json.");
   return lines.join("\n");
 }
 
 async function runHostDoctor(context: ScoutCommandContext, outputJson: boolean): Promise<void> {
-  const inventory = await loadHostInventory({ env: context.env });
+  const inventory = await loadHostInventory({ env: context.env, cwd: defaultScoutContextDirectory(context) });
   const check = doctorHostCheck(inventory);
   if (outputJson) {
     context.output.writeText(`${JSON.stringify(inventory)}\n`);
@@ -99,6 +103,30 @@ export async function runDoctorCommand(context: ScoutCommandContext, args: strin
   if (options.host) {
     await runHostDoctor(context, outputJson);
     return;
+  }
+  let repairFailed = false;
+  if (options.fix) {
+    const cwd = defaultScoutContextDirectory(context);
+    const inventory = await loadHostInventory({ env: context.env, cwd });
+    const plan = planHostRepair(inventory, options);
+    const outcomes = options.dryRun ? [] : await executeHostRepair(plan, createHostInventoryDeps({ env: context.env, cwd }));
+    const native = options.dryRun || !outputJson ? null : await loadNativeScoutdDoctorReport({ fix: true, yes: options.yes, env: context.env });
+    const report = { schema: "scout.host.repair/v1", dryRun: options.dryRun, complete: inventory.complete,
+      unknown: inventory.unknown, ledgerReadable: inventory.ledger.readable, ...plan, outcomes, native };
+    if (outputJson) context.output.writeText(`${JSON.stringify(report)}\n`);
+    else context.output.writeText([
+      options.dryRun ? "Host repair preview (no changes)" : "Host repair",
+      ...(!inventory.complete ? ["Incomplete inventory; unknown targets left alone."] : []),
+      ...plan.steps.map((step, i) => `${outcomes[i]?.status ?? "planned"}: ${step.kind} ${step.target} — ${outcomes[i]?.error ?? step.reason}`),
+      ...plan.holds.map((step) => `held: ${step.kind} ${step.target} — ${step.reason}`),
+      ...plan.proposals.map((step) => `proposal: ${step.reason} Review before running: ${step.command}`),
+    ].join("\n"));
+    repairFailed = outcomes.some((result) => result.status === "failed") || native?.fix.entries.some((entry) => entry.status === "failed") === true;
+    if (options.dryRun || outputJson) {
+      process.exitCode = repairFailed ? 1 : inventory.complete ? 0 : 2;
+      return;
+    }
+    // Plain --fix retains the detailed core assessment and native cleanup below.
   }
   const bun = doctorBunReport();
   if (!outputJson) {
@@ -179,14 +207,13 @@ export async function runDoctorCommand(context: ScoutCommandContext, args: strin
       hostCheck,
       doctorNativeCheck(native),
     ], bun.supported);
-    process.exitCode = doctorExitCode(assessment);
+    process.exitCode = repairFailed || native.fix.entries.some((entry) => entry.status === "failed") ? 1 : doctorExitCode(assessment);
     return;
   }
 
   writeDoctorJsonLine(context, { phase: "start", target: resolveScoutCoreReportTarget(context.env) });
   const catalog = await loadHarnessCatalogSnapshot({ localOnly: true });
   const report = await loadScoutCoreReport({ env: context.env, catalog });
-  const native = options.fix ? await loadNativeScoutdDoctorReport({ fix: true, yes: options.yes, env: context.env }) : null;
   const store = await collectDoctorCheck("store", context);
   const meshBridge = await collectDoctorCheck("mesh-bridge", context);
   const sharedMcp = await collectDoctorCheck("shared-mcp", context);
@@ -197,18 +224,22 @@ export async function runDoctorCommand(context: ScoutCommandContext, args: strin
     meshBridge,
     sharedMcp,
     host,
-    ...(native ? [doctorNativeCheck(native)] : []),
   ], bun.supported);
+  const checksForNext = [store, meshBridge, sharedMcp, host];
+  const firstImpaired = checksForNext.find((c) => c.state === "impaired") ?? checksForNext.find((c) => c.state === "inconclusive");
+  const nextAction = firstImpaired?.next
+    ? { check: firstImpaired.name, state: firstImpaired.state, detail: firstImpaired.detail, command: firstImpaired.next }
+    : null;
   writeDoctorJsonLine(context, {
     phase: "complete",
     ok: assessment === "ready",
     assessment,
+    nextAction,
     report,
     store,
     meshBridge,
     sharedMcp,
     host,
-    ...(native ? { nativeDaemon: native } : {}),
   });
   process.exitCode = doctorExitCode(assessment);
 }

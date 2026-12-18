@@ -18,6 +18,8 @@ describe("AGENTS.md block", () => {
     const original = "# Repo rules\n\nUse bun.\n";
     const added = applyScoutBlock(original);
     expect(added.change).toBe("added");
+    expect(added.text).toContain("scout feedback --note-only");
+    expect(added.text).toContain("operator permits feedback");
     expect(added.text).toBe(`# Repo rules\n\nUse bun.\n\n${scoutBlock()}\n`);
     expect(applyScoutBlock(added.text)).toEqual({ text: added.text, change: "unchanged" });
 
@@ -75,7 +77,7 @@ describe("AGENTS.md block", () => {
     expect(written).toContain("scout wait <id> --timeout 1800");
     expect(written).toContain("scout search");
     expect(written).toContain("scout radar --all-hosts");
-    expect(written).toContain("sessions_radar");
+    expect(written).toContain("session_radar");
     expect(written).toContain("scout show <path...>");
     expect(written).toContain("/show/agent.md");
     expect(written).toContain("scout/SKILL.md");
@@ -121,7 +123,7 @@ describe("AGENTS.md block", () => {
 
   test("the allow list is read-only tools only", () => {
     const allow = claudeAllowList();
-    expect(allow).toContain("mcp__scout__hosts_list");
-    expect(allow.some((entry) => /__(ask|messages_send|agents_start)$/.test(entry))).toBe(false);
+    expect(allow).toContain("mcp__scout__host_list");
+    expect(allow.some((entry) => /__(ask|messages_send|agent_start)$/.test(entry))).toBe(false);
   });
 });

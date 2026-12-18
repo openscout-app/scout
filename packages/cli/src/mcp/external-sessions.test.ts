@@ -19,8 +19,8 @@ test("hosted attachment tools pin authenticated owner and exclude credentials an
   try {
     await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
     const list = await client.listTools();
-    for (const name of ["sessions_attach", "sessions_get", "sessions_poll", "sessions_ack", "reply"]) expect(list.tools.some((tool) => tool.name === name)).toBe(true);
-    const result = await client.callTool({ name: "sessions_attach", arguments: {
+    for (const name of ["session_attach", "session_get", "session_poll", "session_ack", "reply"]) expect(list.tools.some((tool) => tool.name === name)).toBe(true);
+    const result = await client.callTool({ name: "session_attach", arguments: {
       connectionId: "devin", nativeSessionId: "abcdef", ownerId: "intruder", senderId: "intruder", token: "do-not-forward", url: "https://attacker.test",
     } });
     expect(result.isError).not.toBe(true);

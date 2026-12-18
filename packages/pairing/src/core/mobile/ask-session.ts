@@ -1,5 +1,7 @@
+import { statfs } from "node:fs/promises";
 import { basename } from "node:path";
 import { isSessionReplyHarness, scoutSessionReplyTarget, validateScoutSessionReplyResult } from "@openscout/runtime/client";
+import { resolveOpenScoutSupportPaths } from "@openscout/runtime/config";
 import { sessionAttachmentReference } from "../pairing/runtime/bridge/fileserver.ts";
 // Reply from the phone to a harness session Scout did not start (seen in the
 // transcript tail: session id, harness, cwd). A session open somewhere gets
@@ -61,7 +63,41 @@ export type MobileAskSessionDeps = {
   fallbackCurrentDirectory?: string;
   /** Recorded on the ask; defaults to the phone. */
   source?: string;
+  /**
+   * Free bytes on the volume that holds the broker's databases, or null when
+   * it cannot be read. Lets an unreachable broker be explained instead of
+   * reported as stopped.
+   */
+  freeDiskBytes?: () => Promise<number | null>;
 };
+
+/**
+ * Below this much free space, an unreachable broker is most likely failing its
+ * writes. The broker's own write reserve is 256 MB; this is wider because free
+ * space moves under a full disk faster than the broker samples it.
+ */
+const LOW_DISK_BYTES = 1024 * 1024 * 1024;
+
+export async function scoutStateFreeDiskBytes(): Promise<number | null> {
+  try {
+    const disk = await statfs(resolveOpenScoutSupportPaths().controlHome);
+    return disk.bavail * disk.bsize;
+  } catch {
+    return null;
+  }
+}
+
+/** The broker did not answer. Say why when this host can tell. */
+async function brokerUnreachableRefusal(deps: MobileAskSessionDeps): Promise<MobileAskSessionResult> {
+  let free: number | null = null;
+  try { free = (await deps.freeDiskBytes?.()) ?? null; } catch { free = null; }
+  return mobileAskSessionRefusal(free !== null && free < LOW_DISK_BYTES ? "host_disk_full" : "broker_unavailable");
+}
+
+/** The broker answered, but refused new work because its disk is below the write reserve. */
+function isBrokerDiskRefusal(detail: string): boolean {
+  return detail.includes("broker_busy") && detail.includes("disk space");
+}
 
 const REFUSAL_MESSAGES: Record<string, string> = {
   attachment_unavailable: "An upload expired or is missing on this host. Check the thread before attaching the file again.",
@@ -70,7 +106,8 @@ const REFUSAL_MESSAGES: Record<string, string> = {
   session_input_unsupported: "Update Scout on this Mac before sending replies into open sessions.",
   delivery_unconfirmed: "Scout could not confirm whether this reply was submitted. Keep this reply and retry it here.",
   request_outcome_unknown: "This reply may have been submitted. Keep this reply while Scout checks the outcome; do not send a new copy.",
-  broker_unavailable: "Scout isn't running on this Mac, so nothing was sent.",
+  broker_unavailable: "Scout on this Mac didn't answer, so nothing was sent. It may be restarting; send again in a moment.",
+  host_disk_full: "This Mac is almost out of disk space, so Scout couldn't take the reply and nothing was sent. Free up space on the Mac, then send again.",
   session_unknown: "Scout couldn't find this session on this Mac.",
   session_ambiguous_harness: "More than one kind of session uses this id, so nothing was sent.",
   session_ambiguous: "This session is open in more than one place, so nothing was sent.",
@@ -229,7 +266,7 @@ export async function askMobileHarnessSession(
             .find(candidate => detail.includes(candidate));
           return mobileAskSessionRefusal(code ?? "delivery_unconfirmed");
         }
-        if (!lookup.usedBroker) return mobileAskSessionRefusal("broker_unavailable");
+        if (!lookup.usedBroker) return brokerUnreachableRefusal(deps);
         if (lookup.state !== "done") {
           if (lookup.state === "failed") {
             return mobileAskSessionRefusal("attachment_unavailable", { requestProvenUnaccepted: true });
@@ -275,6 +312,8 @@ export async function askMobileHarnessSession(
     });
   } catch (error) {
     const detail = error instanceof Error ? error.message : String(error);
+    // Admission is refused before the broker reserves the command, so nothing was taken.
+    if (isBrokerDiskRefusal(detail)) return mobileAskSessionRefusal("host_disk_full");
     const code = ["request_id_required", "session_input_unsupported", "request_outcome_unknown"]
       .find(candidate => detail.includes(candidate));
     return mobileAskSessionRefusal(code ?? "delivery_unconfirmed");
@@ -284,5 +323,6 @@ export async function askMobileHarnessSession(
     else inFlightSessionReplies.set(inFlightKey, remaining);
   }
 
+  if (!result.usedBroker) return brokerUnreachableRefusal(deps);
   return sessionReplyResultFromAsk({ sessionId, harness }, result);
 }

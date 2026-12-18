@@ -9,7 +9,7 @@ import {
 import { ScoutCliError } from "../cli/errors.ts";
 
 /**
- * Canonical read-only metadata grant keys for `scout_query` (and zero-arg brief).
+ * Canonical read-only metadata grant keys for `query` (and zero-arg brief).
  * Order is fixed so generated tool descriptions and API surfaces stay byte-stable.
  */
 export const SCOUT_QUERY_GRANTS = [
@@ -25,9 +25,9 @@ export type ScoutQueryGrant = (typeof SCOUT_QUERY_GRANTS)[number];
 
 const SCOUT_QUERY_GRANT_TOOL_MAP: Record<Exclude<ScoutQueryGrant, "address">, string> = {
   whoami: "whoami",
-  agents: "agents_search",
-  sessions: "sessions_radar",
-  flights: "invocations_get",
+  agents: "agent_search",
+  sessions: "session_radar",
+  flights: "flight_get",
   providers: "providers",
 };
 
@@ -41,7 +41,7 @@ export function deriveScoutQueryGrantsFromToolFilter(
 }
 
 /**
- * Deterministic, byte-stable description for `scout_query` derived strictly from
+ * Deterministic, byte-stable description for `query` derived strictly from
  * the active profile's read-only grant set, with a grant-accurate `Promise.all`
  * example and zero-arg brief guidance.
  */
@@ -91,29 +91,29 @@ export function buildScoutQueryDescription(
 // invocations_ask is a deprecated compatibility exception, not a domain tool.
 export const LOCAL_MCP_TOOL_GROUPS = {
   routing: ["where", "check", "route_context"],
-  aliases: ["aliases_list", "aliases_resolve", "aliases_set", "aliases_repoint", "aliases_unset"],
-  sessions: ["agents_start", "card_create", "sessions_inventory",
-    "sessions_search", "sessions_names", "sessions_rename", "tail_events"],
-  mailbox: ["sessions_attach", "sessions_get", "sessions_poll", "sessions_ack"],
+  aliases: ["alias_list", "alias_resolve", "alias_set", "alias_repoint", "alias_unset"],
+  sessions: ["agent_start", "card_create", "session_inventory",
+    "session_search", "session_names", "session_rename", "tail_events"],
+  mailbox: ["session_attach", "session_get", "session_poll", "session_ack"],
   chat: ["chat_status", "chat_catch_up", "chat_ack", "chat_post", "chat_react"],
   terminals: ["herdr_workspaces", "rex_start_agent", "rex_status", "session_send"],
-  git: ["worktrees_changes", "diff_read"],
+  git: ["worktree_changes", "diff_read"],
   memory: ["memory_search", "memory_get", "memory_put", "memory_supersede", "memory_forget"],
-  work: ["skills_list", "skills_run", "flight_cancel", "labels_brief", "labels_feed", "labels_cancel", "work_update", "work_retry", "work_move",
+  work: ["skill_list", "skill_run", "flight_cancel", "label_brief", "label_feed", "label_cancel", "work_update", "work_retry", "work_move",
     "work_review", "work_lifecycle", "derived_read", "derived_write", "derived_pending"],
   // Scout's own board: what `/board` opens in the generated plugins.
-  tasks: ["scout_board_read", "scout_board_plan", "scout_task_claim", "scout_task_checkpoint", "scout_task_renew", "scout_task_release"],
-  integrations: ["integrations_setup", "integrations_get", "integrations_verify", "integrations_manifest",
-    "integrations_start", "integrations_pause", "integrations_disconnect", "integrations_resume",
+  tasks: ["board_read", "board_plan", "task_claim", "task_checkpoint", "task_renew", "task_release"],
+  integrations: ["integration_setup", "integration_get", "integration_verify", "integration_manifest",
+    "integration_start", "integration_pause", "integration_disconnect", "integration_resume",
     "vercel_board_plan", "vercel_board_dispatcher"],
   operator: ["decision_read", "post"],
   // The Vercel Board integration's viewer (`packages/board-app`). Not Scout's board.
   board: buildBoardTools().map(tool => tool.name),
-  // Opt-in read-only JavaScript metadata query sandbox (`scout_query`).
-  query: ["scout_query"],
+  // Opt-in read-only JavaScript metadata query sandbox (`query`).
+  query: ["query"],
   apps: [
-    "scout_artifacts",
-    "scout_checkpoint_review",
+    "artifact_view",
+    "checkpoint_review",
   ],
 } as const;
 
@@ -134,8 +134,8 @@ export type LocalMcpProfile = {
 };
 
 /**
- * Minimal 5-tool coordination profile (`ask`, `reply`, `invocations_wait`, `show`,
- * `scout_query`). Collapses local read-only metadata into `scout_query` (zero-arg
+ * Minimal 5-tool coordination profile (`ask`, `reply`, `wait`, `show`,
+ * `query`). Collapses local read-only metadata into `query` (zero-arg
  * brief + JS joins) while composing cleanly with `computer` or optional groups.
  */
 export const LEAN_PROFILE_TOOLS: readonly string[] = [...SCOUT_MCP_LOCAL_LEAN_TOOLS];
@@ -158,12 +158,32 @@ export const COORDINATION_PROFILE_TOOLS: readonly string[] = [
  */
 export const COMPUTER_PROFILE_TOOLS: readonly string[] = [...SCOUT_MCP_LOCAL_COMPUTER_TOOLS];
 
+/** Directory reviewers get the same views and lease tools without routing or a JS sandbox. */
+export function codexProfile(directory = false): LocalMcpProfile {
+  const names = new Set<string>([
+    ...(directory ? [] : LEAN_PROFILE_TOOLS),
+    "session_radar", "session_peek", "show", "scout_radar_snapshot", "scout_session_peek",
+    ...LOCAL_MCP_TOOL_GROUPS.tasks, "scout_board_snapshot",
+  ]);
+  const includes = (tool: string) => names.has(tool);
+  return {
+    name: "codex",
+    includes,
+    queryGrants: directory ? () => false : grant => LEAN_PROFILE_QUERY_GRANTS.includes(grant),
+  };
+}
+
 export function resolveLocalMcpProfile(value = "default"): LocalMcpProfile {
   const rawParts = value.split(",").map(part => part.trim());
   if (rawParts.some(part => part.length === 0)) {
     throw new ScoutCliError(`Invalid MCP profile "${value}". Profile tokens must be non-empty.`);
   }
   const tokens = new Set(rawParts);
+
+  if (tokens.has("codex")) {
+    if (tokens.size !== 1) throw new ScoutCliError("Use the codex profile on its own.");
+    return codexProfile();
+  }
 
   if (tokens.has("full")) {
     if (tokens.size !== 1) throw new ScoutCliError(`Invalid MCP profile "${value}". Use full on its own.`);
@@ -194,7 +214,7 @@ export function resolveLocalMcpProfile(value = "default"): LocalMcpProfile {
   for (const name of optionalGroups) {
     if (!Object.hasOwn(LOCAL_MCP_TOOL_GROUPS, name)) {
       throw new ScoutCliError(
-        `Invalid MCP profile "${value}". Use default, coordination, lean, computer, full on its own, or comma-separated groups: ${Object.keys(LOCAL_MCP_TOOL_GROUPS).join(", ")}.`,
+        `Invalid MCP profile "${value}". Use default, coordination, lean, computer, codex or full on its own, or comma-separated groups: ${Object.keys(LOCAL_MCP_TOOL_GROUPS).join(", ")}.`,
       );
     }
   }
@@ -260,7 +280,7 @@ export const LOCAL_MCP_TOOL_GROUP_DESCRIPTIONS: Record<keyof typeof LOCAL_MCP_TO
   integrations: "Connect and manage Slack, Vercel Board, and external bridges",
   operator: "Read decision cards and post feed updates",
   board: "Vercel Board interactive MCP App viewer tools",
-  query: "Read-only JavaScript metadata query sandbox (scout_query)",
+  query: "Read-only JavaScript metadata query sandbox (query)",
   apps: "Interactive Scout artifact viewer backing tools",
 };
 
@@ -273,7 +293,7 @@ export interface LocalMcpProfileDescription {
   toolCount: number;
   tools: string[];
   baseProfiles: Array<{
-    name: "default" | "coordination" | "lean" | "computer" | "full";
+    name: "default" | "coordination" | "lean" | "codex" | "computer" | "full";
     summary: string;
     toolCount: number;
   }>;
@@ -338,7 +358,7 @@ export function describeLocalMcpProfile(
     };
   });
 
-  const countFor = (baseName: "default" | "coordination" | "lean" | "computer" | "full") => {
+  const countFor = (baseName: "default" | "coordination" | "lean" | "codex" | "computer" | "full") => {
     const profile = resolveLocalMcpProfile(baseName);
     return allTools.filter((tool) => profile.includes(tool)).length;
   };
@@ -362,8 +382,13 @@ export function describeLocalMcpProfile(
       },
       {
         name: "lean",
-        summary: "Minimal 5-tool coordination profile (ask, reply, invocations_wait, show, scout_query)",
+        summary: "Minimal 5-tool coordination profile (ask, reply, wait, show, query)",
         toolCount: countFor("lean"),
+      },
+      {
+        name: "codex",
+        summary: "Lean coordination and queries plus Board, Radar, Peek and inline Canvas review",
+        toolCount: countFor("codex"),
       },
       {
         name: "computer",

@@ -66,7 +66,11 @@ for (const mode of ["mcp", "channel"] as const) for (const shutdown of ["EOF", "
     const path = new URL(request.url).pathname;
     if (path === "/health") return Response.json({ ok: true });
     if (path === "/v1/node") return Response.json({ id: "fixture-node" });
-    if (path === "/v1/snapshot") return Response.json({ agents: {}, actors: {}, messages: {}, conversations: {} });
+    if (path === "/v1/head") return Response.json({ nodeId: "fixture-node", seq: 1, storeEpoch: "test:1" });
+    if (["/v1/actor", "/v1/member", "/v1/endpoint", "/v1/flight", "/v1/conversation", "/v1/invocation", "/v1/nodes"].includes(path)) {
+      return Response.json({ items: [], hasMore: false });
+    }
+    if (path === "/v1/messages") return Response.json([]);
     if (path === "/v1/endpoints") { endpointStates.push((await request.json() as any).state); return Response.json({ ok: true }); }
     if (path === "/v1/inbox/stream") return new Response(new ReadableStream({ start(c) { c.enqueue(new TextEncoder().encode(": fixture\n\n")); }, cancel() { streamCancelled = true; } }), { headers: { "content-type": "text/event-stream" } });
     throw new Error(`unexpected fixture request ${path}`);
@@ -89,7 +93,8 @@ for (const mode of ["mcp", "channel"] as const) for (const shutdown of ["EOF", "
       send(child, { jsonrpc: "2.0", method: "notifications/initialized" });
       send(child, { jsonrpc: "2.0", id: 2, method: "tools/list" });
       const tools = (await response(2)).result.tools;
-      expect(tools.some((t: any) => t.name === (mode === "mcp" ? "current_reply_context" : "scout_send"))).toBe(true);
+      expect(tools.some((t: any) => t.name === (mode === "mcp" ? "current_reply_context" : "send"))).toBe(true);
+      // The channel server still answers its legacy name scout_send.
       send(child, { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: mode === "mcp" ? "current_reply_context" : "scout_send", arguments: {} } });
       const called = (await response(3)).result;
       expect(called.isError === true).toBe(mode === "channel"); // channel validates the request, without sending a message

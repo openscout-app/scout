@@ -23,9 +23,9 @@ function startBroker(): { url: string; requests: string[] } {
     fetch(request) {
       const url = new URL(request.url);
       requests.push(`${url.pathname}${url.search}`);
-      if (url.pathname === "/v1/node") return Response.json({ id: nodeId, meshId: "mesh", name: "test" });
-      if (url.pathname === "/v1/endpoints") return Response.json({ endpoints: [endpoint] });
-      if (url.pathname === "/v1/flights" && url.searchParams.get("active") === "1") return Response.json({ flights: [] });
+      if (url.pathname === "/v1/head") return Response.json({ nodeId, seq: 1, storeEpoch: "test:1" });
+      if (url.pathname === "/v1/endpoint") return Response.json({ items: [endpoint], hasMore: false });
+      if (url.pathname === "/v1/flight" && url.searchParams.has("state")) return Response.json({ items: [], hasMore: false });
       return Response.json({ error: "unexpected read" }, { status: 500 });
     },
   });
@@ -52,7 +52,10 @@ test("direct input reads endpoints and active flights, never the full snapshot",
   const result = await deliverDirectSessionInput({}, { sessionId: native, harness: "claude", body: "Hi" }, broker.url, probes(prompts));
   expect(result).toMatchObject({ ok: true, via: "tmux" });
   expect(prompts).toEqual(["%17"]);
-  expect(broker.requests.sort()).toEqual(["/v1/endpoints", "/v1/flights?active=1", "/v1/node"]);
+  const reads = broker.requests.map(path => new URL(path, broker.url));
+  expect(reads.map(url => url.pathname).sort()).toEqual(["/v1/endpoint", ...Array(4).fill("/v1/flight"), "/v1/head"]);
+  expect(reads.filter(url => url.pathname === "/v1/flight").map(url => url.searchParams.get("state")).sort())
+    .toEqual(["queued", "running", "waiting", "waking"]);
 });
 
 test("direct input refuses the caller's own pane on the caller's tmux server", async () => {

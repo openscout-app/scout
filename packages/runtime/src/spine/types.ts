@@ -289,7 +289,7 @@ export type SpineCommand =
   | (SpineCommandBase & { op: "member.del"; conversationId: string; actorId: string })
   | (SpineCommandBase & { op: "message.post"; record: SpineMessageRecord; allowExistingId?: boolean })
   | (SpineCommandBase & { op: "invocation.create"; record: SpineInvocationRecord; allowExistingId?: boolean })
-  | (SpineCommandBase & { op: "flight.put"; record: SpineFlightRecord })
+  | (SpineCommandBase & { op: "flight.put"; record: SpineFlightRecord; preserveCurrent?: boolean })
   | (SpineCommandBase & { op: "delivery.put"; record: SpineDeliveryRecord })
   | (SpineCommandBase & {
       op: "delivery.claim";

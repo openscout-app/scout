@@ -87,6 +87,9 @@ export type InstallAllOptions = {
   force: boolean;
   check: boolean;
   restart: boolean;
+  /** Coordinated updates follow the observed npm prefix rather than creating a Bun install. */
+  npmPrefix?: string;
+  skipLaunchd?: boolean;
   /**
    * Whether the app is one of the parts. `scout update` leaves it out: the
    * apps are installed and updated with `scout app`.
@@ -311,12 +314,13 @@ function installPackage(
     };
   }
 
-  let bunFailure: string | null = null;
+  let installFailure: string | null = null;
   if (needsInstall) {
     context.stderr(`Installing ${SCOUT_PACKAGE_NAME} ${target}…`);
     const bun = deps.exists(layout.bun) ? layout.bun : "bun";
-    const result = deps.run(bun, ["add", "-g", `${SCOUT_PACKAGE_NAME}@${target}`], { env: deps.env, timeoutMs: 600_000 });
-    if ((result.status ?? 1) !== 0) bunFailure = failureText(result);
+    const args = options.npmPrefix ? ["install", "-g", "--prefix", options.npmPrefix] : ["add", "-g"];
+    const result = deps.run(options.npmPrefix ? "npm" : bun, [...args, `${SCOUT_PACKAGE_NAME}@${target}`], { env: deps.env, timeoutMs: 600_000 });
+    if ((result.status ?? 1) !== 0) installFailure = failureText(result);
   }
 
   const after = packageVersion(deps, layout.packageDirectory);
@@ -326,7 +330,7 @@ function installPackage(
       status: "failed",
       before,
       after,
-      message: `bun did not install ${SCOUT_PACKAGE_NAME} ${target}${bunFailure ? `: ${bunFailure}` : ""}`,
+      message: `${options.npmPrefix ? "npm" : "bun"} did not install ${SCOUT_PACKAGE_NAME} ${target}${installFailure ? `: ${installFailure}` : ""}`,
     };
   }
 
@@ -709,7 +713,7 @@ export function renderInstallAllResult(result: InstallAllResult): string {
   return lines.join("\n");
 }
 
-export async function runInstallAll(
+export async function collectInstallAll(
   context: ScoutCommandContext,
   options: InstallAllOptions,
   dependencies: InstallAllDependencies,
@@ -720,6 +724,10 @@ export async function runInstallAll(
   const later = (["runtime", "app", "web"] as const)
     .filter((part) => (includeApp || part !== "app") && (includeWeb || part !== "web"));
   const layout = bunGlobalLayout(deps.env, deps.home);
+  if (options.npmPrefix) {
+    layout.packageDirectory = join(options.npmPrefix, "lib/node_modules", SCOUT_PACKAGE_NAME);
+    layout.binDirectory = join(options.npmPrefix, "bin");
+  }
   context.stderr(options.version ? `Fetching release ${options.version}…` : "Fetching the latest Scout release…");
   const target = await deps.resolveTarget(options.version);
 
@@ -734,6 +742,8 @@ export async function runInstallAll(
     for (const part of later) {
       parts.push({ part, status: "skipped", before: null, after: null, message: why });
     }
+  } else if (options.skipLaunchd) {
+    parts.push({ part: "runtime", status: "skipped", before: null, after: null, message: "No launchd restart on this platform; restart your runtime separately." });
   } else if (options.check && !cli.after) {
     // No package is installed yet, so nothing can read the app or the web app.
     const why = `reported after the ${target} package is installed`;
@@ -763,6 +773,16 @@ export async function runInstallAll(
   const result: InstallAllResult = { action: "install-all", target, force: options.force, check: options.check, parts, backup };
   const notes = dependencies.notes?.(target) ?? [];
   if (notes.length > 0) result.notes = notes;
+  return result;
+}
+
+export async function runInstallAll(
+  context: ScoutCommandContext,
+  options: InstallAllOptions,
+  dependencies: InstallAllDependencies,
+): Promise<InstallAllResult> {
+  const result = await collectInstallAll(context, options, dependencies);
+  const { parts, target } = result;
   context.output.writeValue(result, renderInstallAllResult);
   const failed = parts.filter((part) => part.status === "failed");
   if (failed.length > 0) {

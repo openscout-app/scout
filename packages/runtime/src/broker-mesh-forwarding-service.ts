@@ -145,7 +145,11 @@ export async function postMeshPeerJson<TResponse>(
   path: string,
   payload: unknown,
   peerFetch: MeshPeerFetch = meshPeerFetch,
+  options?: { timeoutMs?: number },
 ): Promise<TResponse> {
+  const timeoutMs = typeof options?.timeoutMs === "number" && Number.isFinite(options.timeoutMs) && options.timeoutMs > 0
+    ? Math.floor(options.timeoutMs)
+    : DEFAULT_MESH_FORWARD_TIMEOUT_MS;
   const response = await peerFetch(brokerBaseUrl, path, {
     method: "POST",
     headers: {
@@ -153,7 +157,8 @@ export async function postMeshPeerJson<TResponse>(
       accept: "application/json",
     },
     body: JSON.stringify(payload),
-    signal: AbortSignal.timeout(DEFAULT_MESH_FORWARD_TIMEOUT_MS),
+    signal: AbortSignal.timeout(timeoutMs),
+    responseTimeoutMs: timeoutMs,
   });
 
   if (!response.ok) {

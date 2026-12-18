@@ -11,7 +11,7 @@ test.each([
   ["completed", "task is already completed"],
 ])("CLI and MCP replies retain the human task-closed detail: %s", async (reason, detail) => {
   const broker = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch(request) {
-    if (new URL(request.url).pathname === "/v1/node") return Response.json({ capabilities: [SCOUT_TASKS_CAPABILITY] });
+    if (new URL(request.url).pathname === "/v1/node") return Response.json({ id: "fixture-node", capabilities: [SCOUT_TASKS_CAPABILITY] });
     return Response.json({ error: "task_closed", taskId: "task", flightId: "flight", messageId: "answer", reason, detail }, { status: 409 });
   } });
   const previous = process.env.OPENSCOUT_BROKER_URL;

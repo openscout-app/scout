@@ -350,6 +350,7 @@ export function taskHomeAskPayload(payload: ScoutDeliverRequest, invocationId: s
 }
 
 export type BrokerTaskServiceOptions = {
+  durableMessage?: (id: string) => MessageRecord | undefined;
   nodeId: string;
   operatorActorId: string;
   snapshot: () => RuntimeRegistrySnapshot;
@@ -362,6 +363,14 @@ export type BrokerTaskServiceOptions = {
   recordFlight: (flight: FlightRecord, eligible?: () => boolean) => Promise<void>;
   accept: (request: ScoutDeliverRequest) => Promise<ScoutDeliverResponse>;
   interrupt?: (invocation: InvocationRequest, flight: FlightRecord) => Promise<boolean>;
+  steer?: (invocation: InvocationRequest, flight: FlightRecord, prompt: string) => Promise<{
+    ok: boolean;
+    steered: boolean;
+    method?: string | null;
+    transport?: string | null;
+    reason?: string;
+    detail?: string;
+  }>;
   forward?: (nodeId: string, kind: "ask" | "reply", payload: unknown) => Promise<unknown>;
   /** Cancel a superseded flight without moving the invocation's current flight. */
   cancelSupersededFlight?: (flight: FlightRecord, summary: string) => Promise<FlightRecord | null>;
@@ -539,10 +548,11 @@ export class BrokerTaskService {
     const messageId = taskMessageId(actor, payload.requestId!);
     // A follow-up's reason travels in the text the worker reads.
     const body = request.because ? `${payload.body}\n\nBecause: ${request.because}` : payload.body;
-    const existing = await readMessageRecord(this.options.snapshot().messages, messageId);
-    const retry = existing?.metadata?.taskFollowup as { invocationId?: string; cancel?: boolean; flightId?: string } | undefined;
+    const existing = await readMessageRecord(this.options.snapshot().messages, messageId) ?? this.options.durableMessage?.(messageId);
+    const retry = existing?.metadata?.taskFollowup as { invocationId?: string; cancel?: boolean; steer?: boolean; flightId?: string } | undefined;
     if (existing) {
       if (retry?.invocationId !== invocation.id || Boolean(retry.cancel) !== Boolean(request.cancel)
+        || Boolean(retry.steer) !== Boolean(request.steer)
         || existing.body !== body) throw new Error("request ID conflicts with an earlier task follow-up");
       const named = retry?.flightId ? this.options.flight(retry.flightId) : undefined;
       return this.followupReceipt(existing, named ? { ...task, flight: named } : task);
@@ -553,6 +563,9 @@ export class BrokerTaskService {
     if (taskTerminal(flight) && !cancelledByRequest) throw finishedTaskError(invocation.id);
     if (!conversation || !invocation.messageId) throw new Error("task has no replyable conversation");
     let interrupted = false;
+    let steered = false;
+    let steerMethod: string | null = null;
+    let steerTransport: string | null = null;
     if (request.cancel && !cancelledByRequest) {
       await this.options.recordFlight({ ...flight, state: "cancelled", completedAt: this.now(), error: body,
         summary: "Task cancelled by its asker.", metadata: { ...flight.metadata, taskCancellationRequestId: payload.requestId } },
@@ -560,18 +573,40 @@ export class BrokerTaskService {
       const current = this.options.currentFlight(invocation.id)!;
       if (current.state !== "cancelled" || current.metadata?.taskCancellationRequestId !== payload.requestId) throw finishedTaskError(invocation.id);
       interrupted = await this.options.interrupt?.(invocation, flight).catch(() => false) ?? false;
+    } else if (request.steer) {
+      if (!this.options.steer) {
+        throw new ProvenRequestFailure(
+          `Mid-turn steer is unavailable on this runtime for task ${invocation.id}.`,
+          "task_followup_not_sent",
+          flight.id,
+        );
+      }
+      const steerResult = await this.options.steer(invocation, flight, body);
+      if (!steerResult.ok || !steerResult.steered) {
+        throw new ProvenRequestFailure(
+          steerResult.detail ?? `Could not steer active turn for task ${invocation.id} (${steerResult.reason ?? "steer_unsupported"}).`,
+          "task_followup_not_sent",
+          flight.id,
+        );
+      }
+      steered = true;
+      steerMethod = steerResult.method ?? null;
+      steerTransport = steerResult.transport ?? null;
     }
     const message: MessageRecord = {
       id: messageId, requestId: payload.requestId,
       conversationId: conversation.id, replyToMessageId: invocation.messageId, actorId: actor, originNodeId: this.options.nodeId,
       class: "status", body, attachments: payload.attachments,
-      audience: request.cancel ? { delivery: "none" } : followupAudience(invocation, flight),
+      audience: request.cancel || request.steer ? { delivery: "none" } : followupAudience(invocation, flight),
       visibility: messageVisibilityForConversation(conversation), policy: "durable", createdAt: this.now(),
       metadata: { ...(payload.invocationMetadata?.attribution ? { attribution: payload.invocationMetadata.attribution } : {}),
         source: "scout-task-followup", taskFollowup: { invocationId: invocation.id, cancel: Boolean(request.cancel),
+          ...(request.steer ? { steer: true } : {}),
           ...(requesterSession ? { requesterSession } : {}) },
         targetSessionId: flightSessionTrace(flight).at(-1)?.sessionId ?? invocation.execution?.targetSessionId,
-        workerInterrupted: interrupted, clientMessageId: taskMessageId(actor, payload.requestId!) },
+        workerInterrupted: interrupted,
+        ...(steered ? { workerSteered: true, steerMethod, steerTransport } : {}),
+        clientMessageId: taskMessageId(actor, payload.requestId!) },
     };
     await this.postMessage(message, payload.image);
     return this.followupReceipt(message, task);
@@ -610,7 +645,7 @@ export class BrokerTaskService {
         messageId: message.id, flightId: flight.id, acceptedAt: message.createdAt } };
   }
   async recoverFollowup(actor: string, requestId: string): Promise<ScoutDeliverResponse | null> {
-    const message = await readMessageRecord(this.options.snapshot().messages, taskMessageId(actor, requestId));
+    const message = await readMessageRecord(this.options.snapshot().messages, taskMessageId(actor, requestId)) ?? this.options.durableMessage?.(taskMessageId(actor, requestId));
     const ref = (message?.metadata?.taskFollowup as { invocationId?: string } | undefined)?.invocationId;
     return message && ref ? this.followupReceipt(message, await this.resolve(ref)) : null;
   }

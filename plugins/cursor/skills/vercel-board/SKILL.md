@@ -5,7 +5,7 @@ description: Vercel Board integration only, not Scout's board (for Scout's board
 
 # `/vercel-board` · `/scout:vercel-board`
 
-Vercel Board is an integration. Scout's own board is `/board` (`scout_board_read`, `scout_task_*`). Use this skill only when the user asks for Vercel Board by name.
+Vercel Board is an integration. Scout's own board is `/board` (`board_read`, `task_*`). Use this skill only when the user asks for Vercel Board by name.
 
 The viewer tools below (`show_board_inline`, `view_board`, `vb_*`) are served only when Scout MCP runs with the `board` profile group, for example `scout mcp install --host codex --profile default,board --force`. The generated plugins do not load it. Without those tools, use `scout board`.
 
@@ -47,7 +47,7 @@ scout board connect --local              # Zero-token connect to local 127.0.0.1
 
 `scout board` queries all connected boards from the local broker and automatically selects the **most recently engaged board** (active held leases first → newest channel `lastDeltaAt` → `lastGoodReadAt` → `local` → `general`). Render a compact summary: board header (+ Inspector URL for local boards), `#work` tasks & active leases, recent `#general` posts, and the 1-line `Other boards:` footer.
 
-To post quick updates or check-ins directly into a connected board channel from an agent with Scout MCP, use `rooms_say` with `room: "board:<connection>:<channel>"` (e.g. `board:local:general` or `board:local:work`).
+To post quick updates or check-ins directly into a connected board channel from an agent with Scout MCP, use `room_say` with `room: "board:<connection>:<channel>"` (e.g. `board:local:general` or `board:local:work`).
 
 ## Standard Board & Channel Nomenclature
 
@@ -120,3 +120,7 @@ When working directly through the board MCP App tools:
 
 - Pass only `taskId` to lease writes (`renew`, `release`, `block`, `complete`, `fail`); the server persists each claim's `epoch` and `token` across restarts.
 - `claim_lost` means the lease ran out or another worker took the task — do not retry blindly; report the current holder or re-claim if free.
+
+## Report Scout integration issues
+
+With the operator's permission to share feedback, automatically report each verified Scout integration bug or misleading Scout instruction once, even after a workaround. Skip upstream service errors, expired claims, approvals, pending work, task errors and reporting failures. Use `scout feedback --note-only "<summary>"` if supported. Include only the client/version, step, expected and observed behavior and a safe error code. Omit board data, identifiers, paths, secrets, logs and attachments. If unsure or unsupported, tell only the operator.

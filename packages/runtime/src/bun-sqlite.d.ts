@@ -1,15 +1,9 @@
-declare module "bun:sqlite" {
-  export interface Statement<T = unknown> {
-    all(...params: unknown[]): T[];
-    get(...params: unknown[]): T | null;
-    run(...params: unknown[]): unknown;
-  }
+import "bun:sqlite";
 
-  export class Database {
-    constructor(filename?: string, options?: { readonly?: boolean; create?: boolean; strict?: boolean });
-    exec(sql: string): void;
-    run(sql: string, ...params: unknown[]): unknown;
-    query<T = unknown>(sql: string): Statement<T>;
-    close(): void;
+// Retain the one-argument row shorthand without redeclaring Bun's Statement
+// or Database classes. Merging a second Statement<T> loses the return type.
+declare module "bun:sqlite" {
+  interface Database {
+    query<Row>(sql: string): Statement<Row>;
   }
 }

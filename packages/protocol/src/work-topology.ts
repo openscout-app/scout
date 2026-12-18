@@ -1,4 +1,4 @@
-export type WorkTopologyKind = "solo" | "relay" | "swarm";
+export type WorkTopologyKind = "solo" | "relay" | "swarm" | "threads";
 
 export type WorkTopologyMemberPhase =
   | "queued"
@@ -25,6 +25,12 @@ export interface WorkTopologyMember {
   startedAt?: number | null;
   completedAt?: number | null;
   durationMs?: number | null;
+  /**
+   * Set when this member runs in an agent thread: the DM the thread belongs
+   * to. Members that all share one value are separate errands of one agent,
+   * not a swarm.
+   */
+  threadParentConversationId?: string | null;
 }
 
 export interface WorkTopology {
@@ -129,7 +135,17 @@ export function deriveWorkTopology(input: DeriveWorkTopologyInput): WorkTopology
     return false;
   })();
 
-  const isSwarm = Boolean(
+  // Threads of one agent run side by side but share no goal: a sweep, board
+  // or child plan still makes them a swarm, overlap and fan-out do not.
+  const threadParents = new Set(members.map((m) => m.threadParentConversationId?.trim() || ""));
+  const isThreads = members.length >= 1
+    && threadParents.size === 1
+    && !threadParents.has("")
+    && !input.sweepRunId
+    && !input.boardChannel
+    && !input.hasChildWorkItems;
+
+  const isSwarm = !isThreads && Boolean(
     input.sweepRunId
     || (input.boardChannel && members.length >= 2)
     || (input.hasChildWorkItems && members.length >= 2)
@@ -137,7 +153,9 @@ export function deriveWorkTopology(input: DeriveWorkTopologyInput): WorkTopology
     || (members.length >= 2 && (distinctAgents.size >= 2 || hasParallelOverlap)),
   );
 
-  const kind: WorkTopologyKind = isSwarm
+  const kind: WorkTopologyKind = isThreads
+    ? "threads"
+    : isSwarm
     ? "swarm"
     : members.length >= 2
       ? "relay"

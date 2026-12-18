@@ -21,6 +21,10 @@ export function renderPermissionsCommandHelp(): string {
     "  scout permissions rules [--json]",
     "  scout permissions dry-run <allow|ask|deny> '<rule>' [--project <path>] [--since 30d] [--json]",
     "  scout permissions mode [auto|default] [--json]",
+    "  scout permissions chain [list] [--json]",
+    "  scout permissions chain grant <agent or session> [--level workspace|unattended|silent] [--for 4h] [--outlive-session] [--json]",
+    "  scout permissions chain revoke <grant id> [--json]",
+    "  scout permissions chain stop <grant id> [--json]",
     "  scout permissions classifier [--provider auto|jev|xai|openai|anthropic|openrouter|custom]",
     "                               [--model <name>] [--endpoint <url>] [--enable|--disable]",
     "                               [--api-key-env <ENV_VAR>] [--clear-key] [--test] [--json]",
@@ -39,6 +43,14 @@ export function renderPermissionsCommandHelp(): string {
     "dry-run lists the past records a new rule would have matched, and the deny or ask rule",
     "that would still win over it. It writes nothing. Only the operator adds rules.",
     "",
+    "chain approves, ahead of time, what one orchestrator and every agent it asks need:",
+    "their requests are judged at the grant's level (default workspace). Deny rules, ask",
+    "rules and escalation signals still apply, and it never writes an always-allow rule.",
+    "You answer for every approval made under it: the record names you and the chain.",
+    "The grant ends with the orchestrator's session (unless --outlive-session), at --for,",
+    "or when revoked. revoke sends the chain's next request to you; stop also cancels the",
+    "chain's running work and interrupts its sessions.",
+    "",
     "Escalation signals (download-execute, agent-config, secret-egress, trifecta,",
     "encoded-egress, push-scope, denial-burst) turn an automatic approval into a question;",
     "they never deny. A held call shows \"signal <name> (held)\" in the log.",
@@ -55,8 +67,14 @@ type ClassifierOptions = {
   clearKey?: boolean;
 };
 
+export type ChainOptions =
+  | { action: "list" }
+  | { action: "grant"; agent: string; level?: string; forMs?: number; outliveSession: boolean }
+  | { action: "revoke" | "stop"; id: string };
+
 type Options = {
-  command: "log" | "stats" | "advise" | "rules" | "dry-run" | "mode" | "classifier";
+  command: "log" | "stats" | "advise" | "rules" | "dry-run" | "mode" | "classifier" | "chain";
+  chain?: ChainOptions;
   query: URLSearchParams;
   local: boolean;
   /** For `mode`: the mode to set; absent only reads it. */
@@ -81,9 +99,54 @@ export function parseSince(value: string, now = Date.now()): number {
   throw new ScoutCliError(`--since needs 7d, 12h, 30m, a date or an epoch, not ${value}`);
 }
 
+/** `30m`, `4h` or `2d`. */
+export function parseDuration(value: string): number {
+  const match = /^(\d+)([dhm])$/.exec(value.trim());
+  if (!match || Number(match[1]) <= 0) throw new ScoutCliError(`--for needs 30m, 4h or 2d, not ${value}`);
+  return Number(match[1]) * (match[2] === "d" ? 86_400_000 : match[2] === "h" ? 3_600_000 : 60_000);
+}
+
+export function parseChainArgs(args: string[]): ChainOptions {
+  const words = args.filter((arg) => arg !== "--json");
+  const [action = "list", ...rest] = words;
+  if (action === "list") {
+    if (rest.length) throw new ScoutCliError("scout permissions chain list takes no arguments");
+    return { action };
+  }
+  if (action === "revoke" || action === "stop") {
+    if (rest.length !== 1 || rest[0]!.startsWith("--")) throw new ScoutCliError(`scout permissions chain ${action} needs one grant id (see scout permissions chain list)`);
+    return { action, id: rest[0]! };
+  }
+  if (action !== "grant") throw new ScoutCliError(`unknown permissions chain command ${action}: use list, grant, revoke or stop`);
+  let agent: string | undefined;
+  let level: string | undefined;
+  let forMs: number | undefined;
+  let outliveSession = false;
+  for (let index = 0; index < rest.length; index += 1) {
+    const arg = rest[index]!;
+    const [flag, inline] = arg.startsWith("--") && arg.includes("=") ? [arg.slice(0, arg.indexOf("=")), arg.slice(arg.indexOf("=") + 1)] : [arg, undefined];
+    if (flag === "--outlive-session") { outliveSession = true; continue; }
+    if (flag === "--level" || flag === "--for") {
+      const value = inline ?? rest[++index];
+      if (value === undefined || (inline === undefined && value.startsWith("--"))) throw new ScoutCliError(`${flag} needs a value`);
+      if (flag === "--level") {
+        if (value !== "workspace" && value !== "unattended" && value !== "silent") throw new ScoutCliError("--level must be workspace, unattended or silent");
+        level = value;
+      } else forMs = parseDuration(value);
+      continue;
+    }
+    if (arg.startsWith("--")) throw new ScoutCliError(`unexpected flag for permissions chain grant: ${arg}`);
+    if (agent) throw new ScoutCliError("scout permissions chain grant takes one agent or session");
+    agent = arg;
+  }
+  if (!agent) throw new ScoutCliError("scout permissions chain grant needs the orchestrator: an agent id, handle or session id");
+  return { action, agent, ...(level ? { level } : {}), ...(forMs !== undefined ? { forMs } : {}), outliveSession };
+}
+
 function parse(args: string[]): Options | "help" {
   if (!args.length || args.includes("--help") || args.includes("-h")) return "help";
   const [command, ...rest] = args;
+  if (command === "chain") return { command, query: new URLSearchParams(), local: false, chain: parseChainArgs(rest) };
   if (command !== "log" && command !== "stats" && command !== "advise" && command !== "rules" && command !== "dry-run" && command !== "mode" && command !== "classifier") {
     throw new ScoutCliError(`unknown permissions command ${command} (see scout permissions --help)`);
   }
@@ -141,6 +204,23 @@ function parse(args: string[]): Options | "help" {
     throw new ScoutCliError(`scout permissions ${command} takes no arguments`);
   }
   return { command, query, local };
+}
+
+type ChainGrantView = {
+  id: string; agentId: string; level: string; grantedBy: string; grantedAt: number;
+  sessionId?: string; expiresAt?: number; active?: boolean; endedReason?: string; members?: string[];
+};
+
+export function renderChainGrant(grant: ChainGrantView): string {
+  const state = grant.active === false ? `ended: ${grant.endedReason ?? "no longer applies"}` : grant.active ? "active" : "";
+  const lines = [`${grant.id}  ${grant.level.padEnd(10)} ${grant.agentId}  granted by ${grant.grantedBy} ${when(grant.grantedAt)}${state ? `  (${state})` : ""}`];
+  const bounds = [
+    ...(grant.sessionId ? [`ends with session ${grant.sessionId}`] : []),
+    ...(grant.expiresAt !== undefined ? [`until ${when(grant.expiresAt)}`] : []),
+  ];
+  if (bounds.length) lines.push(`  ${bounds.join(" · ")}`);
+  if (grant.members && grant.members.length > 1) lines.push(`  chain now: ${grant.members.join(", ")}`);
+  return lines.join("\n");
 }
 
 type Row = { at: number; decision: string; via?: string; answer?: string; rule: string; list: string; label?: string; signal?: string; signalLine?: string; held?: boolean; agentName?: string; agentId?: string; tool?: string; command: string | null; reason: string };
@@ -313,6 +393,29 @@ export async function runPermissionsCommand(context: ScoutCommandContext, args: 
   if (options.command === "rules") {
     const result = await requestScoutBrokerJson<RulesView>(baseUrl, "/v1/permissions/rules", { method: "GET", socketPath, signal });
     context.output.writeValue(result, renderRules);
+    return;
+  }
+  if (options.command === "chain" && options.chain) {
+    const chain = options.chain;
+    if (chain.action === "list") {
+      const result = await requestScoutBrokerJson<{ grants: ChainGrantView[] }>(baseUrl, "/v1/permissions/chains", { method: "GET", socketPath, signal });
+      context.output.writeValue(result, (value) => value.grants.length ? value.grants.map(renderChainGrant).join("\n") : "No chain grants.");
+      return;
+    }
+    if (chain.action === "grant") {
+      const result = await requestScoutBrokerJson<{ grant: ChainGrantView }>(baseUrl, "/v1/permissions/chains", {
+        method: "POST", socketPath, signal,
+        body: { agent: chain.agent, ...(chain.level ? { level: chain.level } : {}), ...(chain.forMs !== undefined ? { forMs: chain.forMs } : {}),
+          ...(chain.outliveSession ? { session: false } : {}) },
+      });
+      context.output.writeValue(result, (value) => `Granted. You answer for every approval made under it.\n${renderChainGrant(value.grant)}\nRevoke: scout permissions chain revoke ${value.grant.id}`);
+      return;
+    }
+    const result = await requestScoutBrokerJson<{ grant: ChainGrantView; cancelled?: string[]; failed?: string[] }>(baseUrl,
+      `/v1/permissions/chains/${encodeURIComponent(chain.id)}/${chain.action}`, { method: "POST", socketPath, signal, body: {} });
+    context.output.writeValue(result, (value) => chain.action === "revoke"
+      ? `Revoked ${value.grant.id}. The chain's next request comes to you.`
+      : `Stopped ${value.grant.id}: revoked, ${value.cancelled?.length ?? 0} flight(s) cancelled${value.failed?.length ? `, ${value.failed.length} could not be cancelled: ${value.failed.join(", ")}` : ""}.`);
     return;
   }
   if (options.command === "mode") {

@@ -15,10 +15,10 @@ One canonical plugin source in [`shared/`](./shared) generates thin, host-native
 | **OpenCode** | [`plugins/opencode/`](./opencode) | `cli` | `opencode.json` (`mcp`), `AGENTS.md`, `.opencode/skills/` | `scout mcp install --host opencode` |
 | **Hermes** | [`plugins/hermes/`](./hermes) | `cli` | `config.yaml` (`mcp_servers`), `AGENTS.md`, `skills/` | `scout mcp install --host hermes` |
 
-UI profile: `default,chat,routing,operator,apps,tasks` (adds `scout_artifacts` for SEP-1865 MCP Apps hosts; the app-only tools are in the default profile).  
+UI profile: `default,chat,routing,operator,apps,tasks` (adds `artifact_view` for SEP-1865 MCP Apps hosts; the app-only tools are in the default profile).  
 CLI profile: `default,chat,routing,operator,tasks` (lean context with full plain-text and `structuredContent` receipts).  
 Codex profile: the same tools as the CLI profile. Codex renders the board page inline.  
-Every profile carries `tasks`, so `/board` reads Scout's board (`scout_board_read`) and claims its tasks (`scout_task_claim`, `scout_task_renew`, `scout_task_release`). The Vercel Board viewer group `board` is not in any profile: `/vercel-board` covers it. The repository's `.agents/plugins/marketplace.json` lists the Codex plugin.
+Every profile carries `tasks`, so `/board` reads Scout's board (`board_read`) and claims its tasks (`task_claim`, `task_renew`, `task_release`). The Vercel Board viewer group `board` is not in any profile: `/vercel-board` covers it. The repository's `.agents/plugins/marketplace.json` lists the Codex plugin.
 
 ## One-command deploy across every detected host
 
@@ -53,4 +53,4 @@ bun run build:plugins
 bun test scripts/build-plugins.test.ts packages/cli/src/cli/commands/mcp-install.test.ts
 ```
 
-For full details on the seven bundled `ui://scout/*` SEP-1865 apps, see [Scout MCP Apps](../docs/mcp-apps.md).
+For full details on the eight bundled `ui://scout/*` SEP-1865 apps, see [Scout MCP Apps](../docs/mcp-apps.md).

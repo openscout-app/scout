@@ -6,7 +6,7 @@
  * for `ui://scout/*` resources (loaded lazily on `resources/read`).
  */
 import { createHash } from "node:crypto";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import theme from "./scout-theme.json";
@@ -4031,14 +4031,14 @@ svg.chev { width: 10px; height: 10px; }
 }
 `;
 
-function wrapHtml(title: string, scriptCode: string): string {
+function wrapHtml(title: string, scriptCode: string, appCss = ""): string {
   return `<!doctype html>
 <html lang="en">
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <title>${title}</title>
-<style>${SHARED_CSS}</style>
+<style>${SHARED_CSS}${appCss}</style>
 </head>
 <body>
 <div id="app"></div>
@@ -4056,14 +4056,27 @@ const viewportJs = await bundleScript("viewport-client.ts");
 const decisionJs = await bundleScript("decision-client.ts");
 const boardJs = await bundleScript("board-client.ts");
 
-const flightTailHtml = wrapHtml("Scout Flight Tail", flightTailJs);
+const flightTailHtml = wrapHtml("Scout Flight Tail", flightTailJs, `
+/* Give the task title the remaining width instead of truncating every label. */
+.flight-head .agent-chip { min-width: 0; flex-shrink: 1; }
+.flight-head .host-chip, .flight-head [data-head-harness] { flex-shrink: 0; max-width: 18vw; }
+@media (min-width: 521px) and (max-width: 660px) {
+  .btn-follow .label-wide { display: none; }
+  .btn.btn-follow { width: 25px; padding: 0; }
+}
+`);
 const artifactsHtml = wrapHtml("Scout MCP", artifactsJs);
 const showPreviewHtml = wrapHtml("Scout Show Preview", showPreviewJs);
-const radarHtml = wrapHtml("Scout Radar & Mesh", radarJs);
+const radarHtml = wrapHtml("Scout Radar & Mesh", radarJs, `
+.brief .tail-kind { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.brief .tail-kind .tone-run { color: var(--s-ink-1); }
+.brief summary { cursor: pointer; color: var(--s-ink-2); }
+.brief summary:hover { color: var(--s-ink-1); }
+`);
 const roomsHtml = wrapHtml("Scout Rooms & Inbox", roomsJs);
 const viewportHtml = wrapHtml("Scout Computer Viewport", viewportJs);
 const decisionHtml = wrapHtml("Scout Operator Decisions", decisionJs);
-const boardHtml = wrapHtml("Scout Board", boardJs);
+const boardHtml = wrapHtml("Scout Board", boardJs, readFileSync(resolve(dir, "board.css"), "utf8"));
 
 const htmlDir = resolve(dir, "html");
 mkdirSync(htmlDir, { recursive: true });

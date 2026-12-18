@@ -13,6 +13,8 @@ export * from "./blobs.js";
 export * from "./writer.js";
 export * from "./reader.js";
 export * from "./stream.js";
+export * from "./peer-changes.js";
+export * from "./peer-mirror.js";
 export * from "./http.js";
 export * from "./shadow.js";
 export * from "./legacy-migrator.js";

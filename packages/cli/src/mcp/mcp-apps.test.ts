@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { copyFileSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -29,6 +29,22 @@ import {
 } from "./mcp-apps.ts";
 
 describe("Scout MCP Apps (previews, task lifecycle, persistent panel)", () => {
+  // Optional Work, Show and viewport reads must stay off the installed runtime.
+  // The viewport client reads the process environment directly.
+  const brokerKeys = ["OPENSCOUT_BROKER_URL", "OPENSCOUT_BROKER_SOCKET_PATH"] as const;
+  const saved = new Map<string, string | undefined>();
+  beforeAll(() => {
+    for (const key of brokerKeys) saved.set(key, process.env[key]);
+    process.env.OPENSCOUT_BROKER_URL = "http://127.0.0.1:9";
+    delete process.env.OPENSCOUT_BROKER_SOCKET_PATH;
+  });
+  afterAll(() => {
+    for (const [key, value] of saved) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  });
+
   test("extractSafeFilePaths collects workspace paths and strips obvious secrets", () => {
     const text = [
       "Changed /Users/arach/dev/app/index.html and `/Users/arach/dev/app/video.mp4`.",
@@ -232,7 +248,7 @@ describe("Scout MCP Apps (previews, task lifecycle, persistent panel)", () => {
           state: "running",
           summary: `Editing ${sampleFile}`,
           startedAt: 1700000000000,
-          metadata: { sessionId: "sess-1", harness: "claude", workId: "work-abc123" },
+          metadata: { sessionId: "sess-1", harness: "claude", workId: "work-abc123", title: "Tracker polish" },
         }) as any,
         getInvocationContext: async (_brokerUrl, invocationId) =>
           invocationId === "inv-test-1" ? { prompt: "  Polish the tracker card.\nKeep it quiet.  ", targetNodeId: "node-local" } : null,
@@ -309,7 +325,9 @@ describe("Scout MCP Apps (previews, task lifecycle, persistent panel)", () => {
       expect(showHtml).toContain("arc-canvas");
 
       const radarDoc = await client.readResource({ uri: SCOUT_RADAR_APP_URI });
-      expect(String((radarDoc.contents[0] as any)?.text ?? "")).toContain("Scout Radar");
+      const radarHtml = String((radarDoc.contents[0] as any)?.text ?? "");
+      expect(radarHtml).toContain("Scout Radar");
+      expect(radarHtml).toContain(".brief .tail-kind .tone-run { color: var(--s-ink-1); }");
 
       const roomsDoc = await client.readResource({ uri: SCOUT_ROOMS_APP_URI });
       expect(String((roomsDoc.contents[0] as any)?.text ?? "")).toContain("Scout Rooms");
@@ -332,17 +350,17 @@ describe("Scout MCP Apps (previews, task lifecycle, persistent panel)", () => {
 
       expect((byName.get("ask")?._meta as any)?.ui?.resourceUri).toBe(SCOUT_FLIGHT_TAIL_APP_URI);
       expect((byName.get("work_start")?._meta as any)?.ui?.resourceUri).toBe(SCOUT_FLIGHT_TAIL_APP_URI);
-      expect((byName.get("invocations_get")?._meta as any)?.ui?.resourceUri).toBe(SCOUT_FLIGHT_TAIL_APP_URI);
-      expect((byName.get("invocations_wait")?._meta as any)?.ui?.resourceUri).toBe(SCOUT_FLIGHT_TAIL_APP_URI);
+      expect((byName.get("flight_get")?._meta as any)?.ui?.resourceUri).toBe(SCOUT_FLIGHT_TAIL_APP_URI);
+      expect((byName.get("wait")?._meta as any)?.ui?.resourceUri).toBe(SCOUT_FLIGHT_TAIL_APP_URI);
       expect((byName.get("show")?._meta as any)?.ui?.resourceUri).toBe(SCOUT_SHOW_PREVIEW_APP_URI);
-      expect((byName.get("sessions_radar")?._meta as any)?.ui?.resourceUri).toBe(SCOUT_RADAR_APP_URI);
+      expect((byName.get("session_radar")?._meta as any)?.ui?.resourceUri).toBe(SCOUT_RADAR_APP_URI);
       expect((byName.get("session_peek")?._meta as any)?.ui?.resourceUri).toBe(SCOUT_RADAR_APP_URI);
-      expect((byName.get("hosts_list")?._meta as any)?.ui?.resourceUri).toBe(SCOUT_RADAR_APP_URI);
-      expect((byName.get("messages_inbox")?._meta as any)?.ui?.resourceUri).toBe(SCOUT_ROOMS_APP_URI);
-      expect((byName.get("messages_channel")?._meta as any)?.ui?.resourceUri).toBe(SCOUT_ROOMS_APP_URI);
+      expect((byName.get("host_list")?._meta as any)?.ui?.resourceUri).toBe(SCOUT_RADAR_APP_URI);
+      expect((byName.get("message_inbox")?._meta as any)?.ui?.resourceUri).toBe(SCOUT_ROOMS_APP_URI);
+      expect((byName.get("message_channel")?._meta as any)?.ui?.resourceUri).toBe(SCOUT_ROOMS_APP_URI);
       expect((byName.get("broker_feed")?._meta as any)?.ui?.resourceUri).toBe(SCOUT_ROOMS_APP_URI);
-      expect((byName.get("rooms_read")?._meta as any)?.ui?.resourceUri).toBe(SCOUT_ROOMS_APP_URI);
-      expect((byName.get("rooms_convene")?._meta as any)?.ui?.resourceUri).toBe(SCOUT_ROOMS_APP_URI);
+      expect((byName.get("room_read")?._meta as any)?.ui?.resourceUri).toBe(SCOUT_ROOMS_APP_URI);
+      expect((byName.get("room_convene")?._meta as any)?.ui?.resourceUri).toBe(SCOUT_ROOMS_APP_URI);
       expect((byName.get("chat_status")?._meta as any)?.ui?.resourceUri).toBe(SCOUT_ROOMS_APP_URI);
       expect((byName.get("chat_catch_up")?._meta as any)?.ui?.resourceUri).toBe(SCOUT_ROOMS_APP_URI);
       expect((byName.get("scua_status")?._meta as any)?.ui?.resourceUri).toBe(SCOUT_VIEWPORT_APP_URI);
@@ -352,7 +370,7 @@ describe("Scout MCP Apps (previews, task lifecycle, persistent panel)", () => {
       expect((byName.get("scua_wm_windows")?._meta as any)?.ui?.resourceUri).toBe(SCOUT_VIEWPORT_APP_URI);
       expect((byName.get("decision_read")?._meta as any)?.ui?.resourceUri).toBe(SCOUT_DECISION_APP_URI);
 
-      const artifactsMeta = byName.get("scout_artifacts")?._meta as any;
+      const artifactsMeta = byName.get("artifact_view")?._meta as any;
       expect(artifactsMeta?.ui?.resourceUri).toBe(SCOUT_ARTIFACTS_APP_URI);
       expect(artifactsMeta?.["com.google.antigravity/ui"]?.entrypoints).toEqual([
         { type: "aux_pane", title: "Scout" },
@@ -391,6 +409,7 @@ describe("Scout MCP Apps (previews, task lifecycle, persistent panel)", () => {
       expect(tailSc.topology?.kind).toBe("solo");
       expect(tailSc.topology?.isSwarm).toBe(false);
       expect(tailSc.files).toEqual([sampleFile]);
+      expect(tailSc.title).toBe("Tracker polish");
       expect(tailSc.prompt).toBe("Polish the tracker card.\nKeep it quiet.");
       expect(tailSc.hostIsLocal).toBe(true);
       expect(tailSc.hostName).toBe("air-local-openscout");
@@ -402,6 +421,7 @@ describe("Scout MCP Apps (previews, task lifecycle, persistent panel)", () => {
         arguments: { flightId: "flt-123", workId: "work-abc123", limit: 10 },
       });
       const workSc = (workRes as any).structuredContent;
+      expect(workSc.title).toBe("Tracker polish");
       expect(workSc.workId).toBe("work-abc123");
       expect(workSc.topology?.kind).toBe("solo");
       expect(workSc.topology?.isSwarm).toBe(false);
@@ -418,9 +438,9 @@ describe("Scout MCP Apps (previews, task lifecycle, persistent panel)", () => {
       expect(previewSc.kind).toBe("text");
       expect(previewSc.content).toBe("<div>Scout preview</div>");
 
-      // Entrypoint launch calls scout_artifacts with empty {}
+      // Entrypoint launch calls artifact_view with empty {}
       const artRes = await client.callTool({
-        name: "scout_artifacts",
+        name: "artifact_view",
         arguments: {},
       });
       const artSc = (artRes as any).structuredContent;
@@ -441,6 +461,7 @@ describe("Scout MCP Apps (previews, task lifecycle, persistent panel)", () => {
       defaultCurrentDirectory: tempDir,
       env: {},
       dependencies: {
+        resolveSenderId: async () => "operator",
         getFlight: async (_brokerUrl, flightId) => {
           if (flightId === "flt-traced") {
             return {
@@ -749,6 +770,55 @@ describe("Scout MCP Apps (previews, task lifecycle, persistent panel)", () => {
       expect(brHtml).toBe(radarSource);
     } finally {
       rmSync(pkgRoot, { recursive: true, force: true });
+    }
+  });
+
+  test("scout_flight_tail forwards remote targetNodeId to readTailEvents when hostIsLocal is false", async () => {
+    const tailCalls: Array<{ sessionId?: string; query?: string; nodeId?: string }> = [];
+    const server = createScoutMcpServer({
+      defaultCurrentDirectory: "/tmp",
+      dependencies: {
+        getFlight: async (_brokerUrl, flightId) => ({
+          id: flightId,
+          invocationId: "inv-remote-tail",
+          targetAgentId: "worker.remote-box",
+          state: "running",
+          startedAt: 1_700_000_000_000,
+          metadata: {
+            targetNodeId: "remote-box-openscout",
+            sessionId: "sess-remote-42",
+            harness: "codex",
+          },
+        } as any),
+        readTailEvents: async (input) => {
+          tailCalls.push({ sessionId: input.sessionId, query: input.query, nodeId: input.nodeId });
+          return {
+            generatedAt: 1_700_000_005_000,
+            limit: 15,
+            cursor: null,
+            events: [
+              { ts: 1_700_000_004_000, kind: "tool", source: "codex", summary: "running tests on remote host" } as any,
+            ],
+          };
+        },
+      },
+    });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: "remote-tail-host", version: "1.0.0" });
+    await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+    try {
+      const res = await client.callTool({
+        name: "scout_flight_tail",
+        arguments: { flightId: "flt-remote-tail", limit: 15 },
+      });
+      const sc = (res as any).structuredContent;
+      expect(sc.hostIsLocal).toBe(false);
+      expect(tailCalls).toEqual([
+        { sessionId: "sess-remote-42", query: undefined, nodeId: "remote-box-openscout" },
+      ]);
+      expect(sc.events.some((ev: { summary?: string }) => ev.summary?.includes("running tests on remote host"))).toBe(true);
+    } finally {
+      await Promise.all([client.close(), server.close()]);
     }
   });
 });

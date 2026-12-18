@@ -349,6 +349,11 @@ export function prepareAccessEvaluation(input: { policy: AccessPolicy; proof: Ac
   return {
     expiresAt: Math.min(input.policy.expiresAt, proof.delegation.expiresAt, ...grants.map((g) => g.expiresAt)),
     admin: () => (member.role === "owner" || member.role === "admin") && proof.delegation.actions.includes("admin") && proof.delegation.scope.all,
+    matchingGrant: (action: AccessAction, resource: AccessResource): AccessGrant | null => {
+      if (!proof.delegation.actions.includes(action) || !accessScopeMatches(proof.delegation.scope, resource)) return null;
+      if (action === "admin") return null;
+      return grants.find((grant) => grant.actions.includes(action) && accessScopeMatches(grant.scope, resource)) ?? null;
+    },
     allowed: (action: AccessAction, resource: AccessResource): boolean => {
       if (!proof.delegation.actions.includes(action) || !accessScopeMatches(proof.delegation.scope, resource)) return false;
       if (member.role === "owner" || member.role === "admin") return true;

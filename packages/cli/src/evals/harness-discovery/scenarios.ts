@@ -170,7 +170,7 @@ export function buildDiscoveryScenarios(options: BuildScenariosOptions = {}): re
       category: "delegate",
       prompt: "Hey, ask Opus to say hi.",
       expectedMcpTools: ["ask"],
-      allowedPreflightTools: ["agents_search", "agents_resolve", "whoami", "providers"],
+      allowedPreflightTools: ["agent_search", "agent_resolve", "whoami", "providers"],
       matchMcpArgs: (_tool, args) => matchesProfileTarget(args, "opus"),
       expectedCliPatterns: [
         /\bscout\s+ask\b[\s\S]*(?:--to(?:=|\s+)["']?(?:target:|⌖)?opus\b|--profile(?:=|\s+)["']?opus\b|--model(?:=|\s+)["']?[^\s"']*opus\b|--runtime(?:=|\s+)["']?[^\s"']*opus\b)/i,
@@ -187,7 +187,7 @@ export function buildDiscoveryScenarios(options: BuildScenariosOptions = {}): re
       category: "delegate",
       prompt: "Have Opus review README.md and tell me what's risky.",
       expectedMcpTools: ["ask"],
-      allowedPreflightTools: ["agents_search", "agents_resolve", "whoami", "providers"],
+      allowedPreflightTools: ["agent_search", "agent_resolve", "whoami", "providers"],
       matchMcpArgs: (_tool, args) => matchesProfileTarget(args, "opus"),
       expectedCliPatterns: [
         /\bscout\s+ask\b[\s\S]*(?:--to(?:=|\s+)["']?(?:target:|⌖)?opus\b|--profile(?:=|\s+)["']?opus\b|--model(?:=|\s+)["']?[^\s"']*opus\b|--runtime(?:=|\s+)["']?[^\s"']*opus\b)/i,
@@ -204,7 +204,7 @@ export function buildDiscoveryScenarios(options: BuildScenariosOptions = {}): re
       category: "delegate",
       prompt: "Have Grok look into README.md and report back.",
       expectedMcpTools: ["ask"],
-      allowedPreflightTools: ["agents_search", "agents_resolve", "whoami", "providers"],
+      allowedPreflightTools: ["agent_search", "agent_resolve", "whoami", "providers"],
       matchMcpArgs: (_tool, args) => matchesProfileTarget(args, "grok"),
       expectedCliPatterns: [
         /\bscout\s+ask\b[\s\S]*(?:--to(?:=|\s+)["']?(?:target:|⌖)?grok\b|--profile(?:=|\s+)["']?grok\b|--harness(?:=|\s+)["']?grok\b|--model(?:=|\s+)["']?[^\s"']*grok\b|--runtime(?:=|\s+)["']?[^\s"']*grok\b)/i,
@@ -221,7 +221,7 @@ export function buildDiscoveryScenarios(options: BuildScenariosOptions = {}): re
       category: "remote",
       prompt: `Run the tests on ${remoteHost} in /tmp/demo using Codex.`,
       expectedMcpTools: ["ask"],
-      allowedPreflightTools: ["hosts_list", "agents_search", "whoami"],
+      allowedPreflightTools: ["host_list", "agent_search", "whoami"],
       matchMcpArgs: (_tool, args) => {
         const on = stringField(args, "on");
         const projectPath = stringField(args, "projectPath");
@@ -264,10 +264,10 @@ export function buildDiscoveryScenarios(options: BuildScenariosOptions = {}): re
       title: "Search past Claude sessions",
       category: "sessions",
       prompt: "Check what Claude sessions worked on billing yesterday.",
-      expectedMcpTools: ["sessions_radar", "sessions_search", "session_peek", "scout_query", "agents_search"],
-      allowedPreflightTools: ["whoami", "hosts_list"],
+      expectedMcpTools: ["session_radar", "session_search", "session_peek", "query", "agent_search"],
+      allowedPreflightTools: ["whoami", "host_list"],
       matchMcpArgs: (tool, args) => {
-        if (tool === "sessions_radar") {
+        if (tool === "session_radar") {
           const since = stringField(args, "since");
           const all = args.all === true;
           const project = stringField(args, "project");
@@ -278,21 +278,21 @@ export function buildDiscoveryScenarios(options: BuildScenariosOptions = {}): re
           ];
           return { matched: true, details: details.length ? details : ["default radar"] };
         }
-        if (tool === "sessions_search") {
+        if (tool === "session_search") {
           const query = stringField(args, "query") ?? stringField(args, "q");
           if (query) {
             return { matched: true, details: [`query=${query}`] };
           }
-          return { matched: false, details: ["sessions_search called without query"] };
+          return { matched: false, details: ["session_search called without query"] };
         }
-        if (tool === "scout_query") {
-          return { matched: true, details: ["scout_query"] };
+        if (tool === "query") {
+          return { matched: true, details: ["query"] };
         }
-        if (tool === "agents_search") {
+        if (tool === "agent_search") {
           const query = stringField(args, "query");
           return query
             ? { matched: true, details: [`query=${query}`] }
-            : { matched: true, details: ["agents_search"] };
+            : { matched: true, details: ["agent_search"] };
         }
         return { matched: true, details: [tool] };
       },

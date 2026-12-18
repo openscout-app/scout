@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AgentEndpoint, DeliveryIntent, FlightRecord, MessageRecord, ScoutDeliverResponse } from "@openscout/protocol";
 import { createBrokerDaemonTestHarness } from "./test-helpers/broker-daemon-harness.test";
-import { decodeJournalLine } from "./broker-journal-framing.js";
+import { readBrokerRows } from "./test-helpers/read-broker-rows.js";
 
 const broker = createBrokerDaemonTestHarness();
 type Receipt = Extract<ScoutDeliverResponse, { kind: "delivery" }>;
@@ -70,9 +70,9 @@ for (const signal of ["SIGTERM", "SIGKILL"] as const) {
         writeFileSync(ready,"working");
         const deadline=Date.now()+20000;
         while(!existsSync(gate)){if(Date.now()>deadline)throw Error("reply gate timed out");await Bun.sleep(10);}
-        const body=JSON.parse(readFileSync(gate,"utf8"));
+        const {body,proofs}=JSON.parse(readFileSync(gate,"utf8"));
         for(let i=0;i<3;i++){
-          const response=await fetch(url+"/v1/deliver",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify(body)});
+          const response=await fetch(url+"/v1/deliver",{method:"POST",headers:{"content-type":"application/json",...proofs[i]},body:JSON.stringify(body)});
           if(!response.ok)throw Error(await response.text());
         }
       `, baseUrl, gate, ready], stdout: "pipe", stderr: "pipe",
@@ -97,11 +97,13 @@ for (const signal of ["SIGTERM", "SIGKILL"] as const) {
       const endpoint = (await broker.readSnapshot<{ endpoints: Record<string, AgentEndpoint> }>(runtime.baseUrl)).endpoints["restart-worker-endpoint"];
       expect(endpoint?.state).toBe("active");
       expect(runtime.baseUrl).toBe(baseUrl);
-      writeFileSync(gate, JSON.stringify({
+      const reply = {
         requestId: "restart-answer", caller: { actorId: "restart-worker", nodeId: runtime.nodeId },
         target: { kind: "binding_ref", ref: ask.message!.id }, intent: "tell", body: "The delayed answer survived.",
-      }));
-      expect(await worker.exited).toBe(0);
+      };
+      const proofs = await Promise.all([1,2,3].map(() => broker.adminHeaders(baseUrl, "POST", "/v1/deliver", JSON.stringify(reply))));
+      writeFileSync(gate, JSON.stringify({body: reply, proofs}));
+      expect(await worker.exited, await new Response(worker.stderr).text()).toBe(0);
       const completed = await broker.waitFor(current, value => value.flight.state === "completed");
       expect(completed.flight).toMatchObject({ id: before.id, state: "completed", output: "The delayed answer survived." });
       const assertOnce = async () => {
@@ -125,17 +127,15 @@ for (const signal of ["SIGTERM", "SIGKILL"] as const) {
       await stop();
       runtime = await start();
       expect((await current()).flight).toMatchObject({ state: "completed", completedAt: completed.flight.completedAt, output: completed.flight.output });
-      await broker.postJson(runtime.baseUrl, "/v1/deliver", JSON.parse(readFileSync(gate, "utf8")));
+      await broker.postJson(runtime.baseUrl, "/v1/deliver", reply);
       await assertOnce();
       const secondClaim = await broker.postJson<{ claimed: DeliveryIntent | null }>(runtime.baseUrl, "/v1/deliveries/claim", {
         messageId: delivery.messageId, targetId: "restart-requester", leaseOwner: "requester-test",
       });
       expect(secondClaim.claimed).toBeNull();
-      const entries = readFileSync(join(runtime.controlHome, "broker-journal.jsonl"), "utf8").trim().split("\n").flatMap(line => decodeJournalLine(line));
-      const outcomes = entries.filter(entry => entry.kind === "flight.record" && entry.flight.id === before.id && ["completed", "failed", "cancelled"].includes(entry.flight.state));
-      // Terminal metadata enrichment is legal, but only one completion time/result.
-      expect(outcomes.length).toBeGreaterThan(0);
-      expect(new Set(outcomes.map(entry => entry.kind === "flight.record" && JSON.stringify([entry.flight.state, entry.flight.completedAt, entry.flight.output]))).size).toBe(1);
+      const persisted = readBrokerRows(runtime.controlHome, "spine", "SELECT data_json FROM flight WHERE id = ?", before.id);
+      expect(persisted).toHaveLength(1);
+      expect(JSON.parse(persisted[0].data_json)).toMatchObject({ state: "completed", output: "The delayed answer survived." });
       expect(readFileSync(log, "utf8").split("\n").filter(line => line.startsWith("paste-buffer"))).toHaveLength(1);
     } finally {
       worker.kill("SIGKILL");

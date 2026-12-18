@@ -1,8 +1,10 @@
 import { App, applyDocumentTheme, applyHostStyleVariables } from "@modelcontextprotocol/ext-apps/app-with-deps";
 import { z } from "zod";
 import {
+  briefActionRows,
   extractRadarSessions,
   formatRadarAge,
+  normalizeRadarSession,
   pathBasename,
   sessionHeadline,
   sessionLabel,
@@ -14,6 +16,7 @@ import {
 import { avatar, branchTag, dot, esc, hostTag, refreshButton, segRail } from "./ui-kit";
 
 type SessionBrief = {
+  title?: string;
   ref?: string;
   harness?: string;
   nodeId?: string;
@@ -25,7 +28,7 @@ type SessionBrief = {
   latestIntent?: string;
   blockers?: string[];
   touchedFiles?: string[];
-  recentActions?: Array<string | { summary?: string; kind?: string; tool?: string; ts?: number }>;
+  recentActions?: unknown[];
 };
 
 const BRIEF_SCHEMA = "scout.session-brief/v1";
@@ -37,30 +40,23 @@ function isBriefPayload(sc: Record<string, any>): boolean {
 }
 
 /** Flattens a `scout.session-brief/v1` payload into the fields the brief block renders. */
-function normalizeBrief(sc: Record<string, any>): SessionBrief {
-  const identity = sc.identity && typeof sc.identity === "object" ? sc.identity : {};
-  const workspace = sc.workspace && typeof sc.workspace === "object" ? sc.workspace : {};
-  const activity = sc.activity && typeof sc.activity === "object" ? sc.activity : {};
-  const ref = sc.ref
-    ?? (identity.nodeId && identity.harness && identity.nativeSessionId
-      ? `${identity.nodeId}/${identity.harness}/${identity.nativeSessionId}`
-      : identity.nativeSessionId);
+function normalizeBrief(sc: Record<string, any>, requestedRef?: string): SessionBrief {
+  const session = normalizeRadarSession(sc);
   return {
-    ref,
-    harness: sc.harness ?? identity.harness,
-    nodeId: sc.nodeId ?? identity.nodeId,
-    state: typeof sc.state === "string" ? sc.state : activity.state,
-    repo: sc.repo ?? workspace.repoName ?? workspace.repoRoot ?? sc.cwd ?? undefined,
-    branch: sc.branch ?? workspace.branch ?? undefined,
-    goal: sc.goal ?? undefined,
-    latestIntent: sc.latestIntent ?? undefined,
-    blockers: Array.isArray(sc.blockers) ? sc.blockers : [],
+    ref: session.ref || requestedRef,
+    title: session.title?.trim(),
+    harness: session.harness,
+    nodeId: session.nodeId,
+    state: session.state,
+    repo: session.repo,
+    branch: session.branch ?? undefined,
+    goal: session.goal ?? undefined,
+    latestIntent: session.latestIntent ?? undefined,
+    blockers: session.blockers ?? [],
     touchedFiles: Array.isArray(sc.touchedFiles)
       ? sc.touchedFiles.map((f: any) => (typeof f === "string" ? f : f?.path)).filter((f: unknown): f is string => typeof f === "string")
       : [],
-    recentActions: Array.isArray(sc.recentActions)
-      ? sc.recentActions.map((a: any) => (typeof a === "string" ? a : { kind: a?.kind, tool: a?.tool, summary: a?.target ? `${a.tool ?? ""} ${a.target}`.trim() : a?.tool, ts: a?.at ?? undefined }))
-      : [],
+    recentActions: Array.isArray(sc.recentActions) ? sc.recentActions : [],
   };
 }
 
@@ -76,6 +72,8 @@ const app = new App({ name: "Scout Radar & Mesh", version: "0.4.0" }, {});
 let mode: "local" | "fleet" | "hosts" | "brief" = "local";
 let rawData: Record<string, any> = {};
 let expandedRef: string | null = null;
+let requestedRef: string | undefined;
+let requestedHost: string | undefined;
 let peekCache = new Map<string, SessionBrief>();
 let peekLoadingRef: string | null = null;
 let loading = false;
@@ -119,16 +117,27 @@ function attachContext(text: string, label = "Attached to next chat message.") {
 
 async function refresh(nextMode?: "local" | "fleet" | "hosts") {
   if (nextMode) mode = nextMode;
-  const queryMode = mode === "brief" ? "local" : mode;
+  const brief = mode === "brief" ? normalizeBrief(rawData, requestedRef) : null;
+  notice = null;
   loading = true;
   render();
   try {
-    const res = await app.callServerTool({
-      name: "scout_radar_snapshot",
-      arguments: { mode: queryMode, limit: 20 },
-    });
-    const sc = (res as any)?.structuredContent;
-    if (sc && typeof sc === "object") {
+    if (brief) {
+      if (!brief.ref) {
+        notice = "No session reference available to refresh.";
+        return;
+      }
+      const updated = await readBrief(brief.ref, brief.nodeId ?? requestedHost);
+      if (updated) rawData = updated;
+    } else {
+      const res = await app.callServerTool({
+        name: "scout_radar_snapshot",
+        arguments: { mode, limit: 20 },
+      });
+      const sc = (res as any)?.structuredContent;
+      if (res.isError || !sc || typeof sc !== "object" || sc.ok === false) throw new Error("No radar data");
+      peekCache.clear();
+      expandedRef = null;
       rawData = sc;
     }
   } catch {
@@ -137,6 +146,20 @@ async function refresh(nextMode?: "local" | "fleet" | "hosts") {
     loading = false;
     render();
   }
+}
+
+async function readBrief(ref: string, host?: string): Promise<Record<string, any> | null> {
+  const res = await app.callServerTool({
+    name: "scout_session_peek",
+    arguments: { ref, ...(host ? { on: host } : {}) },
+  });
+  const err = resultError(res);
+  const sc = res.structuredContent;
+  if (err || !sc || typeof sc !== "object" || ("ok" in sc && sc.ok === false) || !isBriefPayload(sc)) {
+    notice = err ?? "Unable to read that session's brief.";
+    return null;
+  }
+  return sc;
 }
 
 async function togglePeek(ref: string, host?: string) {
@@ -153,14 +176,8 @@ async function togglePeek(ref: string, host?: string) {
   peekLoadingRef = ref;
   render();
   try {
-    const res = await app.callServerTool({
-      name: "scout_session_peek",
-      arguments: { ref, ...(host ? { on: host } : {}) },
-    });
-    const err = resultError(res);
-    if (err) notice = err;
-    const sc = (res as any)?.structuredContent;
-    if (!err && sc && typeof sc === "object") peekCache.set(ref, normalizeBrief(sc));
+    const sc = await readBrief(ref, host);
+    if (sc) peekCache.set(ref, normalizeBrief(sc, ref));
   } catch {
     notice = "Unable to read that session's brief.";
   } finally {
@@ -169,20 +186,45 @@ async function togglePeek(ref: string, host?: string) {
   }
 }
 
+function renderBriefActions(actions: unknown[]): string {
+  const rows = briefActionRows(actions);
+  if (!rows.length) return "";
+  const isFailure = (row: typeof rows[number]) => /^(failed|error|denied)$/i.test(row.status);
+  const rowHtml = (row: typeof rows[number]) => {
+    const failed = isFailure(row);
+    const running = row.status === "running";
+    const kind = row.kind === "file_change" ? "edit" : row.kind;
+    const label = failed || running ? row.status : row.detailed && row.kind === "tool_call" ? row.tool || kind : kind;
+    const tone = failed ? "tone-err" : running ? "tone-run" : "";
+    const count = row.count > 1 ? ` ×${row.count}` : "";
+    return `<div class="tail-row"><span class="tail-ts">${failed ? "!" : "·"}</span><span class="tail-kind"><span class="${tone}">${esc(label)}</span></span><span class="tail-msg" title="${esc(row.tool)}">${esc(row.text)}${count}</span></div>`;
+  };
+  const last = rows[rows.length - 1]!;
+  const previous = rows.slice(0, -1);
+  const detail = !last.detailed ? previous.filter(row => row.detailed).at(-1) : undefined;
+  const earlier = previous.filter(row => row !== detail);
+  const count = earlier.reduce((sum, row) => sum + row.count, 0);
+  const failures = earlier.filter(isFailure).reduce((sum, row) => sum + row.count, 0);
+  const warning = failures ? ` · <span class="tone-err">${failures} failed</span>` : "";
+  return `<div class="tail">${detail ? rowHtml(detail) : ""}${rowHtml(last)}
+    ${count ? `<details><summary>${count} earlier action${count === 1 ? "" : "s"}${warning}</summary>${earlier.map(rowHtml).join("")}</details>` : ""}
+  </div>`;
+}
+
 function renderBriefBlock(brief: SessionBrief, canContext: boolean, canMessage: boolean): string {
   const files = brief.touchedFiles ?? [];
   const blockers = brief.blockers ?? [];
-  const actions = brief.recentActions ?? [];
-  const ref = brief.ref || "session";
+  const ref = brief.ref;
   const repo = brief.repo ? pathBasename(brief.repo) : "";
   return `
     <div class="inspector brief">
       <div class="kv-grid">
+        ${brief.title && brief.title !== brief.goal ? `<span class="kv-k">Task</span><strong class="kv-v kv-prose">${esc(brief.title)}</strong>` : ""}
         ${brief.goal ? `<span class="kv-k">Goal</span><span class="kv-v kv-prose">${esc(brief.goal)}</span>` : ""}
         ${brief.latestIntent ? `<span class="kv-k">Latest</span><span class="kv-v kv-prose">${esc(brief.latestIntent)}</span>` : ""}
         ${repo || brief.branch ? `<span class="kv-k">Repo</span><span class="kv-v"><span class="tag-row">${repo ? `<span>${esc(repo)}</span>` : ""}${branchTag(brief.branch)}</span></span>` : ""}
         ${brief.harness || brief.nodeId ? `<span class="kv-k">Runs</span><span class="kv-v"><span class="tag-row">${brief.harness ? `<span>${esc(brief.harness)}</span>` : ""}${hostTag(brief.nodeId ?? "")}</span></span>` : ""}
-        <span class="kv-k">Ref</span><span class="kv-v">${esc(ref)}</span>
+        ${ref ? `<span class="kv-k">Ref</span><span class="kv-v" title="${esc(ref)}">${esc(ref.length > 24 ? "…" + ref.slice(-10) : ref)}</span>` : ""}
       </div>
       ${blockers.length ? `<div class="err-quote">${blockers.map((b) => `• ${esc(b)}`).join("\n")}</div>` : ""}
       ${
@@ -193,19 +235,9 @@ function renderBriefBlock(brief: SessionBrief, canContext: boolean, canMessage: 
             </div>`
           : ""
       }
+      ${renderBriefActions(brief.recentActions ?? [])}
       ${
-        actions.length
-          ? `<div class="tail">
-              ${actions.slice(-6).map((a) => {
-                const text = typeof a === "string" ? a : (a.summary || a.tool || a.kind || "");
-                const kind = typeof a === "string" ? "act" : (a.kind || a.tool || "act");
-                return `<div class="tail-row"><span class="tail-ts">·</span><span class="tail-kind">${esc(kind)}</span><span class="tail-msg">${esc(text)}</span></div>`;
-              }).join("")}
-            </div>`
-          : ""
-      }
-      ${
-        canContext || canMessage
+        ref && (canContext || canMessage)
           ? `<div class="inline-actions">
               ${canContext ? `<button class="btn" data-attach-ref="${esc(ref)}" type="button">Attach brief</button>` : ""}
               ${canMessage ? `<button class="btn btn-ghost" data-nudge-ref="${esc(ref)}" type="button">Ask in chat</button>` : ""}
@@ -365,14 +397,14 @@ function render() {
       <div class="flight-body">
         ${
           isSingleBrief
-            ? renderBriefBlock(normalizeBrief(rawData), canContext, canMessage)
+            ? renderBriefBlock(normalizeBrief(rawData, requestedRef), canContext, canMessage)
             : mode === "hosts"
               ? renderMachines(machines, canContext, canMessage)
               : `
                 ${renderSessionRows("Waiting on Operator", waiting, canContext, canMessage)}
                 ${renderSessionRows("Working Now", working, canContext, canMessage)}
                 ${renderSessionRows("Recent Sessions", recent, canContext, canMessage)}
-                ${!totalSessions ? `<div class="empty">No active or recent sessions in this window.</div>` : ""}
+                ${!totalSessions && !loading && !notice ? `<div class="empty">No sessions in this window. Run a Codex task locally, then refresh. You can also review a plan in Scout Canvas.</div>` : ""}
                 ${machines.length > 0 && mode === "fleet" ? renderMachines(machines, canContext, canMessage) : ""}
               `
         }
@@ -381,7 +413,7 @@ function render() {
       ${
         canMessage
           ? `<form class="flight-dock" id="dock-form">
-              <input class="flight-dock-input" id="dock-input" type="text" value="${esc(nudgeDraft)}" placeholder="Ask or route work across Scout agents…" />
+              <input class="flight-dock-input" id="dock-input" type="text" value="${esc(nudgeDraft)}" placeholder="Ask about these sessions…" />
               <button class="flight-dock-btn ${nudgeDraft.trim() ? "" : "flight-dock-btn-idle"}" type="submit">Send</button>
             </form>`
           : ""
@@ -426,7 +458,7 @@ function render() {
     btn.addEventListener("click", (e) => {
       e.stopPropagation();
       const ref = btn.dataset.attachRef ?? "";
-      const brief = peekCache.get(ref) ?? rawData;
+      const brief = mode === "brief" ? rawData : peekCache.get(ref) ?? rawData;
       attachContext(`Scout session ${ref}:\n${JSON.stringify(brief, null, 2)}`, `Attached brief for ${ref}.`);
     });
   });
@@ -504,7 +536,9 @@ function hydrate(result: any) {
   render();
 }
 
-app.ontoolinput = () => {
+app.ontoolinput = (input) => {
+  requestedRef = normalizeRadarSession(input.arguments ?? {}).ref;
+  requestedHost = typeof input.arguments?.on === "string" ? input.arguments.on : undefined;
   loading = true;
   render();
 };

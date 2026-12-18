@@ -138,7 +138,7 @@ describe("createScoutMcpServer", () => {
     });
 
     const result = await client.callTool({
-      name: "labels_brief",
+      name: "label_brief",
       arguments: {
         label: "release:0.2.66",
       },
@@ -169,7 +169,7 @@ describe("createScoutMcpServer", () => {
       },
     });
 
-    const result = await client.callTool({ name: "labels_cancel", arguments: { label: "red", because: "Picked blue." } });
+    const result = await client.callTool({ name: "label_cancel", arguments: { label: "red", because: "Picked blue." } });
     const structured = result.structuredContent as { counts: Record<string, number>; results: Array<{ ok: boolean; error?: string }> };
 
     expect(sent.map(command => command.task)).toEqual([
@@ -227,7 +227,7 @@ describe("createScoutMcpServer", () => {
     });
 
     const result = await client.callTool({
-      name: "labels_feed",
+      name: "label_feed",
       arguments: {
         label: "release:0.2.66",
         since: 500,
@@ -276,7 +276,7 @@ describe("createScoutMcpServer", () => {
     });
 
     const result = await client.callTool({
-      name: "messages_inbox",
+      name: "message_inbox",
       arguments: {
         currentDirectory: "/tmp/project",
         senderId: "hudson.main.mini",
@@ -329,7 +329,7 @@ describe("createScoutMcpServer", () => {
     });
 
     const result = await client.callTool({
-      name: "messages_channel",
+      name: "message_channel",
       arguments: {
         channel: "homepage-polish",
         limit: 3,
@@ -745,7 +745,7 @@ describe("createScoutMcpServer", () => {
     ).toBe("sender:/worktree/app");
 
     const result = await client.callTool({
-      name: "agents_search",
+      name: "agent_search",
       arguments: { query: "hud" },
     });
     expect(
@@ -784,6 +784,29 @@ describe("createScoutMcpServer", () => {
     expect(received?.localOnly).toBe(true);
     expect(received?.reporter?.agentId).toBe("hudson.main");
     expect(received?.reporter?.project).toBe("app");
+  });
+
+  test("note-only feedback skips sender lookup and rejects diagnostics or images before submission", async () => {
+    let lookups = 0;
+    const received: unknown[] = [];
+    const { client } = await connectTestServer({
+      resolveSenderId: async () => { lookups++; return "private-agent"; },
+      submitFeedback: async (feedback) => {
+        received.push(feedback);
+        return { id: "note-1", status: "uploaded", localPath: "unused" };
+      },
+    });
+    const note = { note: "Tool list returned an empty response", noteOnly: true };
+    const response = await client.callTool({ name: "feedback_send", arguments: note });
+    expect(response.structuredContent).toMatchObject({ id: "note-1", status: "uploaded" });
+    for (const extra of [{ diagnostics: true }, { image: "private.png" }, { images: ["private.png"] }]) {
+      const result = await client.callTool({ name: "feedback_send", arguments: { ...note, ...extra } });
+      expect(result.isError).toBe(true);
+    }
+    expect(lookups).toBe(0);
+    expect(received).toEqual([{
+      message: note.note, noteOnly: true, diagnostics: false, localOnly: false, client: "mcp", version: expect.any(String),
+    }]);
   });
 
   test("feedback_send still files when the sender cannot be resolved", async () => {
@@ -879,9 +902,9 @@ describe("createScoutMcpServer", () => {
       const { client } = await connectTestServer({
         resolveBrokerUrl: () => broker.url.origin, resolveSenderId: async () => "operator.main",
       }, { OPENSCOUT_MCP_PROFILE: "work", OPENSCOUT_WEB_PUBLIC_ORIGIN: "http://different-client.test" });
-      expect((await client.callTool({ name: "skills_list", arguments: {} })).structuredContent)
+      expect((await client.callTool({ name: "skill_list", arguments: {} })).structuredContent)
         .toMatchObject({ skills: [{ name: "review", source: "personal", directory: "/worker/.scout/skills/review", path: "/worker/.scout/skills/review/SKILL.md" }] });
-      const result = await client.callTool({ name: "skills_run", arguments: {
+      const result = await client.callTool({ name: "skill_run", arguments: {
         name: "review", brief: "Review a.ts", projectPath: "~/code", on: "worker", requestId: "review-1",
       } });
       expect(result.isError).toBeFalsy();
@@ -961,7 +984,7 @@ describe("createScoutMcpServer", () => {
     });
     const content = result.content as Array<{ type: string; text: string }> | undefined;
     expect(content?.[0]?.text).toBe(
-      "Ask queued to talkie.main; flight flt-1; work work-1. MCP notification was not scheduled; use invocations_wait with flightId=flt-1. Follow the task: http://scout.test/work/work-1",
+      "Ask queued to talkie.main; flight flt-1; work work-1. MCP notification was not scheduled; use wait with flightId=flt-1. Follow the task: http://scout.test/work/work-1",
     );
   });
 
@@ -1030,7 +1053,7 @@ describe("createScoutMcpServer", () => {
     expect(instructions).toContain("ssh");
     expect(instructions).toContain("`promptFile`");
     expect(instructions).toContain("scout wait <flightId> --timeout 1800");
-    expect(instructions).toContain("`sessions_radar`");
+    expect(instructions).toContain("`session_radar`");
     expect(instructions).toContain("`scout/SKILL.md`");
     expect(instructions).toContain("`scout-computer/SKILL.md`");
     const { tools } = await client.listTools();
@@ -1039,7 +1062,7 @@ describe("createScoutMcpServer", () => {
     expect(Object.keys(ask?.inputSchema.properties ?? {})).toContain("on");
   });
 
-  test("hosts_list returns each machine with its projects and the ask that starts work there", async () => {
+  test("host_list returns each machine with its projects and the ask that starts work there", async () => {
     let receivedMachine: string | undefined = "unset";
     const { client } = await connectTestServer({
       loadMeshOverview: async (machine) => {
@@ -1067,7 +1090,7 @@ describe("createScoutMcpServer", () => {
       },
     });
 
-    const result = await client.callTool({ name: "hosts_list", arguments: {} });
+    const result = await client.callTool({ name: "host_list", arguments: {} });
     expect(receivedMachine).toBeUndefined();
     const text = (result.content as Array<{ text: string }>)[0]!.text;
     expect(text).toContain("arts-mini (this machine): 1 working · 2 live sessions · projects: /Users/you/dev/openscout");
@@ -1085,12 +1108,12 @@ describe("createScoutMcpServer", () => {
         return { kind: "unresolved", candidate: null, candidates: [] };
       },
     });
-    await client.callTool({ name: "agents_search", arguments: {} });
-    await client.callTool({ name: "agents_resolve", arguments: { label: "target" } });
+    await client.callTool({ name: "agent_search", arguments: {} });
+    await client.callTool({ name: "agent_resolve", arguments: { label: "target" } });
     expect(seen).toEqual(["http://broker.test", "http://broker.test"]);
   });
 
-  test("agents_search names the machine when the query is a machine, even with every card offline", async () => {
+  test("agent_search names the machine when the query is a machine, even with every card offline", async () => {
     const { client } = await connectTestServer({
       searchAgents: async () => [],
       loadMeshOverview: async (machine) => {
@@ -1108,10 +1131,10 @@ describe("createScoutMcpServer", () => {
       },
     });
 
-    const hit = await client.callTool({ name: "agents_search", arguments: { query: "archie" } });
+    const hit = await client.callTool({ name: "agent_search", arguments: { query: "archie" } });
     expect(hit.structuredContent).toMatchObject({ candidates: [], machine: { host: "archie", reach: "answering" } });
 
-    const miss = await client.callTool({ name: "agents_search", arguments: { query: "talkie" } });
+    const miss = await client.callTool({ name: "agent_search", arguments: { query: "talkie" } });
     expect((miss.structuredContent as Record<string, unknown>).machine).toBeUndefined();
   });
 
@@ -1517,7 +1540,7 @@ describe("createScoutMcpServer", () => {
 
     expect(receivedOptions?.timeoutSeconds).toBe(DEFAULT_INLINE_ASK_TIMEOUT_SECONDS);
     expect(receivedOptions?.invocationId).toBe("inv-default");
-    expect(receivedOptions?.waitUntil).toBe("acknowledged");
+    expect(receivedOptions?.waitUntil).toBe("completed");
     expect(result.isError).toBeFalsy();
     expect(result.structuredContent).toMatchObject({
       ok: true,
@@ -1539,7 +1562,7 @@ describe("createScoutMcpServer", () => {
     });
     const text = (result.content as Array<{ type: string; text: string }> | undefined)?.[0]?.text ?? "";
     expect(text).toContain("Task remains open");
-    expect(text).toContain("invocations_wait with flightId=flight-default");
+    expect(text).toContain("wait with flightId=flight-default");
   });
 
   test("inline ask rejects timeoutSeconds above the bounded MCP maximum", async () => {
@@ -1776,7 +1799,7 @@ describe("createScoutMcpServer", () => {
     expect(text).not.toContain("Ask was not sent");
   });
 
-  test("inline ask and invocations_wait follow a peer handoff and report the handed-off flight ID", async () => {
+  test("inline ask and wait follow a peer handoff and report the handed-off flight ID", async () => {
     const { client } = await connectTestServer({
       resolveSenderId: async () => "operator.main",
       resolveBrokerUrl: () => "http://broker.test",
@@ -1854,7 +1877,7 @@ describe("createScoutMcpServer", () => {
     });
 
     const waitResult = await client.callTool({
-      name: "invocations_wait",
+      name: "wait",
       arguments: {
         flightId: "flight-home",
         timeoutSeconds: 1,
@@ -1867,6 +1890,77 @@ describe("createScoutMcpServer", () => {
       terminal: false,
       flight: { id: "flight-home", invocationId: "inv-handoff", state: "running" },
     });
+  });
+
+  test("inline ask waits for completion across a peer handoff and returns the remote reply inline", async () => {
+    let observedWaitUntil: string | undefined;
+    const { client } = await connectTestServer({
+      resolveSenderId: async () => "operator.main",
+      resolveBrokerUrl: () => "http://broker.test",
+      scoutAskHandler: async () => ({
+        ok: true,
+        state: "queued",
+        ids: {
+          targetAgentId: "worker.peer",
+          invocationId: "inv-remote-complete",
+          flightId: "flight-local",
+          messageId: "msg-remote-complete",
+        },
+      }),
+      getFlight: async () => null,
+      waitForFlight: async (_baseUrl, _flightId, options) => {
+        observedWaitUntil = options?.waitUntil;
+        const completed = {
+          id: "flight-remote",
+          invocationId: "inv-remote-complete",
+          requesterId: "operator.main",
+          targetAgentId: "worker.peer",
+          state: "completed",
+          output: "Peer finished the check.",
+        };
+        options?.onHandoff?.({
+          invocationId: "inv-remote-complete",
+          fromFlightId: "flight-local",
+          toFlightId: "flight-remote",
+          flight: completed,
+        });
+        return completed;
+      },
+    });
+
+    const result = await client.callTool({
+      name: "ask",
+      arguments: {
+        to: "worker.peer",
+        body: "Run remote check.",
+        replyMode: "inline",
+        timeoutSeconds: 60,
+      },
+    });
+
+    expect(observedWaitUntil).toBe("completed");
+    expect(result.structuredContent).toMatchObject({
+      ok: true,
+      state: "completed",
+      delivery: "inline",
+      reply: "Peer finished the check.",
+      ids: {
+        invocationId: "inv-remote-complete",
+        flightId: "flight-remote",
+        messageId: "msg-remote-complete",
+      },
+      wait: {
+        status: "completed",
+        timeoutSeconds: 60,
+        flightState: "completed",
+        taskOpen: false,
+        handedOffFromFlightId: "flight-local",
+      },
+    });
+    const text = (result.content as Array<{ type: string; text: string }> | undefined)?.[0]?.text ?? "";
+    expect(text).toContain("Peer finished the check.");
+    expect(text).toContain("Ask completed");
+    expect(text).toContain("handed off from flight-local");
   });
 
   test("creates a reply-ready card from the current sender and directory", async () => {
@@ -1998,7 +2092,7 @@ describe("createScoutMcpServer", () => {
     });
 
     const result = await client.callTool({
-      name: "agents_start",
+      name: "agent_start",
       arguments: {
         targetLabel: "@openscout#claude?sonnet",
       },
@@ -2158,7 +2252,7 @@ describe("createScoutMcpServer", () => {
     expect(structured.links.tail).toContain("/follow?view=tail");
     expect(structured.links.observe).toContain("/agents/hudson.main?tab=observe");
     const content = result.content as Array<{ type: string; text: string }> | undefined;
-    expect(content?.[0]?.text).toContain("Ask acknowledged running; use invocations_wait with flightId=flight-1.");
+    expect(content?.[0]?.text).toContain("Ask acknowledged running; use wait with flightId=flight-1.");
     expect(content?.[0]?.text).toContain("Follow the task: http://scout.test/work/work-1");
     expect(content?.[0]?.text).not.toContain("Scout tail:");
   });
@@ -2469,7 +2563,7 @@ describe("createScoutMcpServer", () => {
     expect(structured.followUrl).toBe(observeUrl);
     const content = result.content as Array<{ type: string; text: string }> | undefined;
     expect(content?.[0]?.text).toBe(
-      `Ask acknowledged running; use invocations_wait with flightId=flight-1. Observe agent: ${observeUrl} Scout tail: ${tailUrl}`,
+      `Ask acknowledged running; use wait with flightId=flight-1. Observe agent: ${observeUrl} Scout tail: ${tailUrl}`,
     );
   });
 
@@ -2550,7 +2644,7 @@ describe("createScoutMcpServer", () => {
     expect(structured.followUrl).toBe(observeUrl);
     const content = result.content as Array<{ type: string; text: string }> | undefined;
     expect(content?.[0]?.text).toBe(
-      `Ask acknowledged running; use invocations_wait with flightId=flight-1. Observe agent: ${observeUrl} Scout tail: ${tailUrl}`,
+      `Ask acknowledged running; use wait with flightId=flight-1. Observe agent: ${observeUrl} Scout tail: ${tailUrl}`,
     );
   });
 
@@ -2593,7 +2687,7 @@ describe("createScoutMcpServer", () => {
         targetAgentId: "hudson.main",
       }),
       waitForFlight: async () => {
-        throw new Error("invocations_get should not wait");
+        throw new Error("flight_get should not wait");
       },
       updateWorkItem: async () => {
         throw new Error("not used");
@@ -2603,7 +2697,7 @@ describe("createScoutMcpServer", () => {
     });
 
     const result = await client.callTool({
-      name: "invocations_get",
+      name: "flight_get",
       arguments: {
         flightId: "flight-1",
       },
@@ -2681,7 +2775,7 @@ describe("createScoutMcpServer", () => {
         targetAgentId: "hudson.main",
       }),
       waitForFlight: async () => {
-        throw new Error("invocations_get should not wait");
+        throw new Error("flight_get should not wait");
       },
       updateWorkItem: async () => {
         throw new Error("not used");
@@ -2691,7 +2785,7 @@ describe("createScoutMcpServer", () => {
     });
 
     const result = await client.callTool({
-      name: "invocations_get",
+      name: "flight_get",
       arguments: {
         flightId: "flight-1",
       },
@@ -2756,7 +2850,7 @@ describe("createScoutMcpServer", () => {
 
     await client.listTools();
     const result = await client.callTool({
-      name: "invocations_wait",
+      name: "wait",
       arguments: {
         flightId: "flight-1",
         timeoutSeconds: 1,
@@ -2847,7 +2941,7 @@ describe("createScoutMcpServer", () => {
     expect(structured.workItem?.summary).toBe("Ready for review");
   });
 
-  test("routes a direct ask by label without whoami or agents_resolve preflight", async () => {
+  test("routes a direct ask by label without whoami or agent_resolve preflight", async () => {
     const resolveSenderCalls: Array<{
       senderId: string | null | undefined;
       currentDirectory: string;
@@ -2869,10 +2963,10 @@ describe("createScoutMcpServer", () => {
         },
         resolveBrokerUrl: () => "http://broker.test",
         searchAgents: async () => {
-          throw new Error("unexpected agents_search preflight");
+          throw new Error("unexpected agent_search preflight");
         },
         resolveAgent: async () => {
-          throw new Error("unexpected agents_resolve preflight");
+          throw new Error("unexpected agent_resolve preflight");
         },
         sendMessage: async () => ({
           usedBroker: true,
@@ -2923,7 +3017,7 @@ describe("createScoutMcpServer", () => {
     const result = await client.callTool({
       name: "invocations_ask",
       arguments: {
-        body: "Use the simplified Scout path. Do not call whoami or agents_resolve first.",
+        body: "Use the simplified Scout path. Do not call whoami or agent_resolve first.",
         targetLabel: "@hudson",
         replyMode: "none",
       },
@@ -2998,7 +3092,7 @@ describe("createScoutMcpServer", () => {
     });
   });
 
-  test("suggests agents_start when a precise ask target is unresolved", async () => {
+  test("suggests agent_start when a precise ask target is unresolved", async () => {
     const tempRoot = mkdtempSync(join(tmpdir(), "openscout-mcp-start-suggestion-"));
     tempPaths.add(tempRoot);
     mkdirSync(join(tempRoot, ".git"));
@@ -3060,7 +3154,7 @@ describe("createScoutMcpServer", () => {
 
     expect(structured.unresolvedTargetLabel).toBe("@openscout#claude?sonnet");
     expect(structured.startSuggestion).toMatchObject({
-      tool: "agents_start",
+      tool: "agent_start",
       targetLabel: "@openscout#claude?sonnet",
       agentName: "openscout",
       harness: "claude",
@@ -3071,7 +3165,7 @@ describe("createScoutMcpServer", () => {
       "Ask was not sent; unresolved target: @openscout#claude?sonnet.",
     );
     expect(content?.[0]?.text).toContain(
-      "call agents_start with agentName=\"openscout\", harness=\"claude\", model=\"sonnet\"",
+      "call agent_start with agentName=\"openscout\", harness=\"claude\", model=\"sonnet\"",
     );
   });
 
@@ -3230,7 +3324,7 @@ describe("createScoutMcpServer", () => {
       startSuggestionAvailable: false,
     });
     expect(content?.[0]?.text).toContain(
-      "Exact targetAgentId paths cannot infer agents_start arguments",
+      "Exact targetAgentId paths cannot infer agent_start arguments",
     );
   });
 });
@@ -3261,6 +3355,23 @@ test("disconnect cancels an unfinished MCP notification wait", async () => {
   await client.close();
   expect(waitSignal?.aborted).toBe(true);
   expect(cancelled).toBe(true);
+});
+
+test("a Radar UUID in to sends the same FYI as targetSessionId", async () => {
+  const id = "019251b8-10cf-7abc-a123-000000000001";
+  const asks: ScoutAskCommand[] = [];
+  const { client } = await connectTestServer({
+    resolveSenderId: async () => "worker",
+    scoutAskHandler: async (command) => {
+      asks.push(command);
+      return { ok: true, state: "queued", ids: { messageId: "msg-fyi" } };
+    },
+  });
+  for (const target of [{ to: id }, { targetSessionId: id }]) {
+    const result = await client.callTool({ name: "ask", arguments: { ...target, body: "Maintenance complete.", fyi: true } });
+    expect(result.isError).not.toBe(true);
+  }
+  expect(asks.map(ask => [ask.to, ask.task?.fyi])).toEqual([[`session:${id}`, true], [`session:${id}`, true]]);
 });
 
 describe("explicit completion MCP contract", () => {
@@ -3552,12 +3663,12 @@ test("room writes over MCP send this session's agent id and never the operator",
     }) as typeof fetch;
     // The real resolver turns an operator claim into the session's agent id.
     const { client } = await connectTestServer({ resolveSenderId: async (senderId) => senderId && senderId !== "operator" ? senderId : "agent-test" });
-    const say = (await client.listTools()).tools.find(t => t.name === "rooms_say");
+    const say = (await client.listTools()).tools.find(t => t.name === "room_say");
     expect(JSON.stringify(say?.inputSchema)).not.toContain("defaults to operator");
-    await client.callTool({ name: "rooms_say", arguments: { room: "release-sync", body: "green" } });
-    await client.callTool({ name: "rooms_say", arguments: { room: "release-sync", body: "green", actorId: "operator" } });
-    await client.callTool({ name: "rooms_say", arguments: { room: "release-sync", body: "green", actorId: "reviewer" } });
-    await client.callTool({ name: "rooms_convene", arguments: { title: "sync", participants: ["operator"] } });
+    await client.callTool({ name: "room_say", arguments: { room: "release-sync", body: "green" } });
+    await client.callTool({ name: "room_say", arguments: { room: "release-sync", body: "green", actorId: "operator" } });
+    await client.callTool({ name: "room_say", arguments: { room: "release-sync", body: "green", actorId: "reviewer" } });
+    await client.callTool({ name: "room_convene", arguments: { title: "sync", participants: ["operator"] } });
     expect(requests.map(request => [request.path, request.body.actorId ?? request.body.createdByActorId])).toEqual([
       ["/v1/rooms/messages", "agent-test"],
       ["/v1/rooms/messages", "agent-test"],
@@ -3780,7 +3891,7 @@ describe("MCP crew role resolution and whoami summary", () => {
     });
   });
 
-  test("exposes read-only sessions_radar and session_peek tools in the default local profile", async () => {
+  test("exposes read-only session_radar and session_peek tools in the default local profile", async () => {
     const radarCalls: Array<Record<string, unknown>> = [];
     const fleetRadarCalls: Array<Record<string, unknown>> = [];
     const briefCalls: Array<Record<string, unknown>> = [];
@@ -3938,7 +4049,7 @@ describe("MCP crew role resolution and whoami summary", () => {
     );
 
     const radarResult = await client.callTool({
-      name: "sessions_radar",
+      name: "session_radar",
       arguments: { project: ".", activeOnly: true, limit: 10 },
     });
     expect(radarResult.isError).not.toBe(true);
@@ -3966,14 +4077,14 @@ describe("MCP crew role resolution and whoami summary", () => {
     );
 
     const remoteRadarResult = await client.callTool({
-      name: "sessions_radar",
+      name: "session_radar",
       arguments: { on: "remote-box", project: "openscout", activeOnly: true, since: "24h" },
     });
     expect(remoteRadarResult.isError).not.toBe(true);
     expect(radarCalls[1]).toEqual({ on: "remote-box", project: "openscout", activeOnly: true, maxAgeSeconds: 86_400 });
 
     const allRadarResult = await client.callTool({
-      name: "sessions_radar",
+      name: "session_radar",
       arguments: { all: true },
     });
     expect(allRadarResult.isError).not.toBe(true);
@@ -3987,7 +4098,7 @@ describe("MCP crew role resolution and whoami summary", () => {
     expect(briefCalls[1]).toEqual({ on: "remote-box", ref: "sess-1" });
 
     const allHostsResult = await client.callTool({
-      name: "sessions_radar",
+      name: "session_radar",
       arguments: { allHosts: true, project: ".", activeOnly: true, since: "4h", limit: 6 },
     });
     expect(allHostsResult.isError).not.toBe(true);
@@ -4007,7 +4118,7 @@ describe("MCP crew role resolution and whoami summary", () => {
     expect(fleetText).toContain("peer-b: it has not enrolled this machine");
 
     const conflictingResult = await client.callTool({
-      name: "sessions_radar",
+      name: "session_radar",
       arguments: { allHosts: true, on: "remote-box" },
     });
     expect(conflictingResult.isError).toBe(true);
@@ -4096,5 +4207,94 @@ describe("MCP crew role resolution and whoami summary", () => {
     } finally {
       rmSync(tempDir, { recursive: true, force: true });
     }
+  });
+
+  test("ask supports combining on + profile with logical repo name", async () => {
+    const captured: unknown[] = [];
+    const { client } = await connectTestServer({
+      resolveSenderId: async () => "operator.main",
+      scoutAskHandler: async (cmd) => {
+        captured.push(cmd);
+        return { ok: true, state: "queued", ids: { targetAgentId: "x.peer-box", flightId: "flt-remote-1", invocationId: "inv-remote-1" } };
+      },
+    });
+    const res = await client.callTool({
+      name: "ask",
+      arguments: {
+        on: "peer-box",
+        profile: "opus",
+        projectPath: "demo-repo",
+        body: "Review module boundaries",
+      },
+    });
+    expect(res.isError).not.toBe(true);
+    expect(captured).toHaveLength(1);
+    expect(captured[0]).toMatchObject({
+      host: "peer-box",
+      runtimeProfile: "opus",
+      projectPath: "demo-repo",
+      body: "Review module boundaries",
+    });
+  });
+
+  test("providers supports on and allHosts fleet queries and rejects combining remote flags with watch", async () => {
+    const { client } = await connectTestServer({
+      readProviderUsageAllHosts: async () => ({
+        schema: "scout.fleet-provider-usage/v1",
+        generatedAt: 1_770_000_000_000,
+        hosts: [
+          {
+            host: "peer-box",
+            nodeId: "peer-box-openscout",
+            local: false,
+            status: "error",
+            error: "unreachable",
+          },
+        ],
+      }),
+      readProviderUsageOnMachine: async (machine) => ({
+        host: machine,
+        nodeId: `${machine}-openscout`,
+        local: false,
+        harnesses: [{ harness: "codex", total: 1, online: 1, working: 0, lastSeenAt: 1_770_000_000_000 }],
+        usage: {
+          schema: "scout.provider-usage/v1",
+          origin: "runtime",
+          availability: "unknown",
+          refresh: "not_requested",
+          coverage: { endpointsScanned: 1, truncated: false },
+          generatedAt: 1_770_000_000_000,
+          generatedAtIso: new Date(1_770_000_000_000).toISOString(),
+          generatedAtLocal: "now",
+          providers: [],
+        },
+      }),
+    });
+
+    const fleetRes = await client.callTool({
+      name: "providers",
+      arguments: { allHosts: true },
+    });
+    expect(fleetRes.isError).not.toBe(true);
+    expect(fleetRes.structuredContent).toMatchObject({
+      schema: "scout.fleet-provider-usage/v1",
+    });
+
+    const remoteRes = await client.callTool({
+      name: "providers",
+      arguments: { on: "peer-box" },
+    });
+    expect(remoteRes.isError).not.toBe(true);
+    expect(remoteRes.structuredContent).toMatchObject({
+      host: "peer-box",
+      nodeId: "peer-box-openscout",
+      harnesses: [{ harness: "codex", total: 1, online: 1, working: 0 }],
+    });
+
+    const conflict = await client.callTool({
+      name: "providers",
+      arguments: { on: "peer-box", allHosts: true },
+    });
+    expect(conflict.isError).toBe(true);
   });
 });

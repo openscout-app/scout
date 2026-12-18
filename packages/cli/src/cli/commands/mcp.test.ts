@@ -25,7 +25,7 @@ test("scout mcp describe resolves flag/env/default profiles without starting a s
   const defaultParsed = JSON.parse(defaultOut.join("\n"));
   expect(defaultParsed).toMatchObject({ profile: "default", source: "default" });
   expect(defaultParsed.toolCount).toBe(defaultParsed.tools.length);
-  expect(defaultParsed.baseProfiles.map((p: { name: string }) => p.name)).toEqual(["default", "coordination", "lean", "computer", "full"]);
+  expect(defaultParsed.baseProfiles.map((p: { name: string }) => p.name)).toEqual(["default", "coordination", "lean", "codex", "computer", "full"]);
 
   const composedOut: string[] = [];
   await runMcpCommand(
@@ -38,7 +38,7 @@ test("scout mcp describe resolves flag/env/default profiles without starting a s
   );
   const composed = JSON.parse(composedOut.join("\n"));
   expect(composed).toMatchObject({ profile: "coordination,query", source: "flag" });
-  expect(composed.tools).toContain("scout_query");
+  expect(composed.tools).toContain("query");
   expect(composed.tools).toContain("ask");
   expect(composed.tools).not.toContain("scua_screenshot");
   expect(composed.groups.find((g: { name: string }) => g.name === "query")?.included).toBe(true);
@@ -133,7 +133,7 @@ test.each([
   const profile = parse(["--profile", "work,git"], env).profile!;
   expect(profile.name).toBe("git,work");
   expect(["ask", "work_move", "diff_read"].every(profile.includes)).toBe(true);
-  expect(profile.includes("sessions_rename")).toBe(false);
+  expect(profile.includes("session_rename")).toBe(false);
   for (const args of [["--profile"], ["--profile=__proto__"], ["--profile=git,"], ["--profile=full,git"]]) {
     expect(() => parse(args, env)).toThrow();
   }

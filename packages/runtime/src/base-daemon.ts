@@ -4,8 +4,10 @@ import { openScoutInstanceBootstrap } from "./instance-bootstrap.js";
 import { createRoomListeningSupervisor } from "./room-listening-supervisor.js";
 import { webStartRequestHeaders } from "./web-start-context.js";
 import type { RuntimeErrnoError } from "./portable-types.js";
-import { spawn, type ChildProcess } from "node:child_process";
-import { closeSync, existsSync, mkdirSync, openSync, realpathSync, writeFileSync, statSync } from "node:fs";
+import { execFile, spawn, type ChildProcess } from "node:child_process";
+import { createHash } from "node:crypto";
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, realpathSync, writeFileSync, statSync } from "node:fs";
+import { promisify } from "node:util";
 import { homedir, networkInterfaces } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -1112,6 +1114,57 @@ async function reconcileMeshBridge(): Promise<void> {
   }
 }
 
+const execFileAsync = promisify(execFile);
+let meshBridgeReconciledBundledDigest: string | null = null;
+
+async function maybeReconcileBundledMeshExtension(): Promise<void> {
+  if (process.env.OPENSCOUT_MESH_BRIDGE_BIN?.trim()) return;
+  const moduleDirectory = dirname(fileURLToPath(import.meta.url));
+  const bundledDir = resolve(moduleDirectory, "..", "extensions", "mesh");
+  const cliEntry = resolve(moduleDirectory, "..", "main.mjs");
+  const manifestPath = join(bundledDir, "extension.json");
+  const binPath = join(bundledDir, "bin", "scout-mesh");
+  if (!existsSync(manifestPath) || !existsSync(binPath) || !existsSync(cliEntry)) return;
+
+  let bundledDigest: string;
+  try {
+    bundledDigest = createHash("sha256")
+      .update(readFileSync(manifestPath))
+      .update("\0")
+      .update(readFileSync(binPath))
+      .digest("hex");
+  } catch {
+    return;
+  }
+  if (meshBridgeReconciledBundledDigest === bundledDigest) return;
+
+  const current = resolveMeshBridgeExtension(process.env);
+  if (current.state === "refused" && current.reason === "removed") {
+    meshBridgeReconciledBundledDigest = bundledDigest;
+    return;
+  }
+  if (current.state === "ready" && current.digest === bundledDigest) {
+    meshBridgeReconciledBundledDigest = bundledDigest;
+    return;
+  }
+
+  const bun = resolveBunExecutable();
+  if (!bun) return;
+  const version = (loadOpenScoutRuntimeBuildIdentity().version ?? "dev").replace(/[^a-zA-Z0-9._:-]/g, "-");
+  const action = current.state === "absent" ? "install" : "update";
+  try {
+    await execFileAsync(
+      bun.path,
+      [cliEntry, "extensions", action, "mesh", bundledDir, "--operation-id", `bundled:${version}`],
+      { env: process.env, timeout: 15_000 },
+    );
+    meshBridgeReconciledBundledDigest = bundledDigest;
+    log("reconciled bundled mesh extension", { action, digest: bundledDigest.slice(0, 12) });
+  } catch (error) {
+    warn("bundled mesh extension reconciliation failed", error instanceof Error ? error.message : String(error));
+  }
+}
+
 async function reconcileMeshBridgeOnce(): Promise<void> {
   const desired = resolveMeshBridgeDesiredState({ supportDirectory: config.supportDirectory, env: process.env });
   const running = meshBridgeProcess && !isChildExited(meshBridgeProcess) ? meshBridgeProcess : null;
@@ -1136,6 +1189,7 @@ async function reconcileMeshBridgeOnce(): Promise<void> {
     return;
   }
 
+  await maybeReconcileBundledMeshExtension();
   const selected = resolveMeshBridgeExtension(process.env);
   const selectionKey = meshBridgeLaunchKey(desired,selected);
   if (selectionKey !== meshBridgeSelectionKey) {

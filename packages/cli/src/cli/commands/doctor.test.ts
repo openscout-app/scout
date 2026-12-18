@@ -65,7 +65,10 @@ mock.module(${JSON.stringify(inventoryModule)}, () => ({
     }];
     for (const finding of findings) { facets[finding.facet].findings.push(finding); facets[finding.facet].verdict = finding.verdict; }
     return { schema: actualInventory.HOST_INVENTORY_SCHEMA, observedAt: 1, platform: "darwin", arch: "arm64",
-      verdict: hostVerdict, complete: true, unknown: [], facets, findings, actions: findings.flatMap((finding) => finding.actions),
+      verdict: hostVerdict, complete: true, unknown: [],
+      manifest: { cliVersion: "0.10.1", coreToolCatalogDigest: "0123456789abcdef", source: "live" },
+      nextAction: findings.length ? { code: findings[0].code, facet: findings[0].facet, verdict: findings[0].verdict, summary: findings[0].message, command: "scout doctor --fix", requiresOperator: false } : null,
+      facets, findings, actions: findings.flatMap((finding) => finding.actions),
       ledger: { path: "/support/managed-installs.json", readable: true, rows: [] } };
   },
 }));
@@ -93,6 +96,12 @@ mock.module(${JSON.stringify(tuiModule)}, () => ({
   scoutTuiNeedsDownload: () => false,
   SCOUT_TUI_INSTALL_OFFER: "",
 }));
+if (${JSON.stringify(args.includes("--fix"))}) {
+  mock.module(${JSON.stringify(resolve(import.meta.dir, "../scoutd.ts"))}, () => ({
+    loadNativeScoutdDoctorReport: async ({ yes }) => ({ yes, fix: { entries: [] } }),
+    renderNativeScoutdDoctorSection: () => "",
+  }));
+}
 const { runDoctorCommand } = await import(${JSON.stringify(doctorModule)});
 const { createScoutCommandContext } = await import(${JSON.stringify(contextModule)});
 const args = ${JSON.stringify(args)};
@@ -144,15 +153,15 @@ describe("scout doctor exit codes and output contract", () => {
 });
 
 describe("scout doctor --host", () => {
-  test("--host --json prints one scout.host.inventory/v1 object without loading the core report", async () => {
+  test("--host --json prints one scout.host.inventory/v2 object without loading the core report", async () => {
     const result = await runDoctorFixture("ready", ["--host", "--json"]);
     expect(result.exitCode, result.stderr).toBe(0);
     const lines = result.stdout.trim().split("\n").filter(Boolean);
     expect(lines).toHaveLength(1);
     const inventory = JSON.parse(lines[0]!) as { schema: string; verdict: string; facets: Record<string, unknown> };
-    expect(inventory.schema).toBe("scout.host.inventory/v1");
+    expect(inventory.schema).toBe("scout.host.inventory/v2");
     expect(inventory.verdict).toBe("ok");
-    expect(Object.keys(inventory.facets)).toEqual(["cli", "runtime", "desktop", "desk", "computer", "web", "pairing", "retired"]);
+    expect(Object.keys(inventory.facets)).toEqual(["cli", "runtime", "identity", "account", "mesh", "shared-mcp", "config", "desktop", "desk", "computer", "web", "pairing", "retired"]);
   });
 
   test("--host exits 1 on retired remnants and prints findings with action hints", async () => {
@@ -182,4 +191,16 @@ describe("scout doctor --host", () => {
     const complete = JSON.parse(result.stdout.trim().split("\n").filter(Boolean).at(-1)!) as Record<string, unknown>;
     expect((complete.host as { name: string }).name).toBe("host");
   });
+});
+
+test("doctor --fix previews without native cleanup and refuses an unidentified PID on apply", async () => {
+  for (const dryRun of [true, false]) {
+    const result = await runDoctorFixture("ready", ["--fix", "--yes", "--json", ...(dryRun ? ["--dry-run"] : [])], "retired-present");
+    expect(result.exitCode, result.stderr).toBe(0);
+    const report = JSON.parse(result.stdout);
+    expect(report.dryRun).toBe(dryRun);
+    expect(report.holds[0].target).toBe("pid:7");
+    expect(report.outcomes).toEqual([]);
+    expect(report.native).toEqual(dryRun ? null : { yes: true, fix: { entries: [] } });
+  }
 });

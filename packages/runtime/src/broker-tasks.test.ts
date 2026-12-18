@@ -13,12 +13,11 @@ import { join } from "node:path";
 import { flightCompletion, recordFlightSessionDispatch, type FlightRecord, type InvocationRequest, type MessageRecord } from "@openscout/protocol";
 import { runtimeSessionHandleForEndpoint } from "./runtime-session-handle.js";
 import { createInMemoryControlRuntime } from "./broker.js";
-import { FileBackedBrokerJournal, type BrokerJournalEntry } from "./broker-journal.js";
+import { SpineFixture, type BrokerJournalEntry } from "./test-helpers/spine-fixture.js";
 import { BrokerDurableRecordStore } from "./broker-durable-record-store.js";
 import { BrokerFlightLifecycleService } from "./broker-flight-lifecycle-service.js";
 import { BrokerMessageService } from "./broker-message-service.js";
 import { isFinalReplyForInvocation } from "./broker-conversation-helpers.js";
-import { planHistoryRotation } from "./history-rotation.js";
 import { BrokerPermissionService } from "./broker-permission-service.js";
 import { applyInvocationStatusPatch } from "./broker-local-invocation-helpers.js";
 import { permissionWaitPatch } from "./broker-blocked-reply.js";
@@ -43,7 +42,7 @@ async function fixture(options: { nodeId?: string; authorize?: (invocation: Invo
   const nodeId = options.nodeId ?? "node";
   const directory = await mkdtemp(join(tmpdir(), "scout-explicit-completion-")); dirs.push(directory);
   const path = join(directory, "journal.jsonl");
-  let journal = new FileBackedBrokerJournal(path); await journal.load();
+  let journal = new SpineFixture(path);
   let runtime = createInMemoryControlRuntime({}, { localNodeId: nodeId });
   let serial = Promise.resolve(), failApplyParent = false;
   const runWrite = <T>(work: () => Promise<T>): Promise<T> => { const result = serial.then(work); serial = result.then(() => {}, () => {}); return result; };
@@ -84,7 +83,7 @@ async function fixture(options: { nodeId?: string; authorize?: (invocation: Invo
   }
   return { accept, child, frames, runWrite, get runtime() { return runtime; }, get records() { return records; }, get lifecycle() { return lifecycle; }, get messages() { return messages; }, get journal() { return journal; },
     failParentApply() { failApplyParent = true; },
-    async reopen() { journal = new FileBackedBrokerJournal(path); await journal.load(); runtime = createInMemoryControlRuntime(journal.snapshot(), { localNodeId: nodeId }); configure(); },
+    async reopen() { journal = new SpineFixture(path); runtime = createInMemoryControlRuntime(journal.snapshot(), { localNodeId: nodeId }); configure(); },
   };
 }
 
@@ -98,6 +97,7 @@ async function taskFixture(state: FlightRecord["state"] = "running", extra: Reco
   const successors: any[] = [];
   let now = 100, interrupts = 0;
   const tasks = new BrokerTaskService({ nodeId: "node", operatorActorId: "operator", snapshot: () => h.runtime.snapshot(),
+    durableMessage: id => h.journal.getMessage(id),
     openOperatorTasks: () => h.journal.openOperatorTasks(),
     invocation: id => h.journal.getInvocation(id), flight: id => h.journal.getFlight(id), currentFlight: id => h.journal.getCurrentFlightForInvocation(id),
     postMessage: async message => { await beforePost?.(); return h.messages.postConversationMessage(message); }, recordFlight: (flight, eligible) => h.lifecycle.recordFlight(flight, eligible),
@@ -425,6 +425,7 @@ test("task suffixes need eight characters and ambiguous matches fail closed", as
 function tasksFor(h: Awaited<ReturnType<typeof fixture>>) {
   return new BrokerTaskService({
     nodeId: "node", operatorActorId: "operator", snapshot: () => h.runtime.snapshot(),
+    durableMessage: id => h.journal.getMessage(id),
     openOperatorTasks: () => h.journal.openOperatorTasks(),
     invocation: id => h.journal.getInvocation(id), flight: id => h.journal.getFlight(id),
     currentFlight: id => h.journal.getCurrentFlightForInvocation(id),
@@ -503,6 +504,7 @@ test("exact-session task refs stay scoped to their own session and never broaden
   let interrupts = 0;
   const tasks = new BrokerTaskService({
     nodeId: "node", operatorActorId: "operator", snapshot: () => h.runtime.snapshot(),
+    durableMessage: id => h.journal.getMessage(id),
     openOperatorTasks: () => h.journal.openOperatorTasks(),
     invocation: id => h.journal.getInvocation(id), flight: id => h.journal.getFlight(id),
     currentFlight: id => h.journal.getCurrentFlightForInvocation(id),
@@ -988,4 +990,51 @@ test("continueReady sends a grounded prompt instead of bare Continue unless the 
   const custom = await taskFixture("completed");
   await custom.tasks.continueReady({ invocationId: "parent", requestId: "cont-3", actorId: "operator", notify: false, body: "Ship the migration next." });
   expect(custom.successors[0].body).toContain("Successor task:\nShip the migration next.");
+});
+
+test("ask with ref + steer routes to the mid-turn steer handler without loosening non-steer followupAudience", async () => {
+  const { h } = await taskFixture("running");
+  const steered: Array<{ flightId: string; prompt: string }> = [];
+  const tasks = new BrokerTaskService({
+    nodeId: "node",
+    operatorActorId: "operator",
+    snapshot: () => h.runtime.snapshot(),
+    invocation: (id) => h.journal.getInvocation(id),
+    flight: (id) => h.journal.getFlight(id),
+    currentFlight: (id) => h.journal.getCurrentFlightForInvocation(id),
+    openOperatorTasks: () => h.journal.openOperatorTasks(),
+    postMessage: (message) => h.messages.postConversationMessage(message),
+    recordFlight: (flight, eligible) => h.lifecycle.recordFlight(flight, eligible),
+    accept: async () => { throw new Error("unexpected accept"); },
+    steer: async (_invocation, flight, prompt) => {
+      steered.push({ flightId: flight.id, prompt });
+      return {
+        ok: true,
+        steered: true,
+        method: "protocol:codex_turn_steer",
+        transport: "codex_app_server",
+      };
+    },
+  });
+
+  // Normal non-steer ref on a running flight still fails closed via followupAudience.
+  await expect(tasks.ask({
+    requestId: "req-normal-ref",
+    senderId: "operator",
+    body: "Also check docs",
+    task: { version: 1, ref: "parent" },
+  })).rejects.toThrow("Follow-up not sent");
+
+  // Explicit steer=true on a running flight routes through steer and records durable status.
+  const receipt = await tasks.ask({
+    requestId: "req-steer-1",
+    senderId: "operator",
+    body: "Prioritize the regression test",
+    task: { version: 1, ref: "parent", steer: true },
+  });
+  expect(receipt.accepted).toBe(true);
+  expect(steered).toEqual([{ flightId: "flight-parent", prompt: "Prioritize the regression test" }]);
+  const msg = h.runtime.peek().messages[taskMessageId("operator", "req-steer-1")];
+  expect(msg?.metadata?.workerSteered).toBe(true);
+  expect(msg?.metadata?.steerMethod).toBe("protocol:codex_turn_steer");
 });

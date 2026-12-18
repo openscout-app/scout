@@ -44,7 +44,7 @@ test('core HTTP adapter reaches a protected isolated broker and records real ope
   expect(accepted.invocations[task.ids.invocationId].metadata.humanOwned).toBe(true);
   expect(task.flightId).toBeDefined();
   await client.request('/v1/messages/reply',{ref:task.ids.invocationId,senderId:'operator',requestId:'operator-answer',body:'staging'});
-  const finished = await adapter.call('invocations_wait',{flightId:task.flightId,timeoutSeconds:1});
+  const finished = await adapter.call('wait',{flightId:task.flightId,timeoutSeconds:1});
   expect(finished.flight.state).toBe('completed');
   await broker.seedBasicConversation(h);
   const seeded = await readSnapshot();

@@ -13,9 +13,7 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { gunzipSync } from "node:zlib";
 
-import { ControlPlaneHistoryReader, ControlPlaneHistoryStore } from "./control-plane-history-store.js";
 import { openControlPlaneSqliteDatabase } from "./sqlite-adapter.js";
 import {
   DEFAULT_STATE_STORAGE_BUDGET_MB,
@@ -52,63 +50,6 @@ afterEach(() => {
     const dir = tempDirs.pop()!;
     rmSync(dir, { recursive: true, force: true });
   }
-});
-
-describe("ControlPlaneHistoryStore.pruneToBudget", () => {
-  test("drops orphan partition files first and evicts oldest referenced partitions while keeping newer records readable", () => {
-    const root = makeTempDir("scout-history-budget-");
-    const historyDir = join(root, "history");
-    const store = new ControlPlaneHistoryStore(historyDir);
-    try {
-      const p1 = store.publishPage([
-        { kind: "message", id: "m-old", timestamp: 1_000, conversationId: "c-1", record: { body: "x".repeat(4096) } },
-      ]);
-      const p2 = store.publishPage([
-        { kind: "message", id: "m-mid", timestamp: 2_000, conversationId: "c-1", record: { body: "y".repeat(4096) } },
-      ]);
-      const p3 = store.publishPage([
-        { kind: "message", id: "m-new", timestamp: 3_000, conversationId: "c-1", record: { body: "z".repeat(4096) } },
-      ]);
-
-      // Plant an unreferenced orphan partition file.
-      const orphanId = "a".repeat(64);
-      const orphanPath = join(historyDir, "partitions", `${orphanId}.sqlite`);
-      writeSizedFile(orphanPath, 16_384);
-
-      const p3Size = statSync(join(historyDir, "partitions", `${p3.partition}.sqlite`)).size;
-
-      // Dry-run previews eviction without mutating files or catalog.
-      const dry = store.pruneToBudget({ maxBytes: p3Size + 1024, dryRun: true });
-      expect(dry.dryRun).toBe(true);
-      expect(dry.orphanPartitions).toEqual([orphanId]);
-      expect(dry.prunedPartitions).toEqual([p1.partition, p2.partition]);
-      expect(dry.prunedRecords).toBe(2);
-      expect(existsSync(orphanPath)).toBe(true);
-      expect(store.read("message", "m-old")).toBeDefined();
-
-      // Live prune removes orphan + oldest partitions and keeps newest readable.
-      const live = store.pruneToBudget({ maxBytes: p3Size + 1024, dryRun: false });
-      expect(live.dryRun).toBe(false);
-      expect(live.orphanPartitions).toEqual([orphanId]);
-      expect(live.prunedPartitions).toEqual([p1.partition, p2.partition]);
-      expect(live.afterBytes).toBeLessThanOrEqual(p3Size + 1024);
-      expect(existsSync(orphanPath)).toBe(false);
-      expect(existsSync(join(historyDir, "partitions", `${p1.partition}.sqlite`))).toBe(false);
-      expect(existsSync(join(historyDir, "partitions", `${p2.partition}.sqlite`))).toBe(false);
-      expect(existsSync(join(historyDir, "partitions", `${p3.partition}.sqlite`))).toBe(true);
-
-      const reader = new ControlPlaneHistoryReader(historyDir);
-      try {
-        expect(reader.read("message", "m-old")).toBeUndefined();
-        expect(reader.read("message", "m-mid")).toBeUndefined();
-        expect(reader.read<{ body: string }>("message", "m-new")?.body).toBe("z".repeat(4096));
-      } finally {
-        reader.close();
-      }
-    } finally {
-      store.close();
-    }
-  });
 });
 
 describe("StateStorageBudget measurement and pullback", () => {
@@ -204,12 +145,10 @@ describe("StateStorageBudget measurement and pullback", () => {
       },
     );
 
-    // Aged codex session JSONL was gzipped in place (saving >19 KiB and avoiding eviction).
-    expect(report.compressedItems.length).toBe(1);
-    expect(report.savedByCompressionBytes).toBeGreaterThan(19_000);
-    expect(existsSync(codexOldSession)).toBe(false);
-    expect(existsSync(`${codexOldSession}.gz`)).toBe(true);
-    expect(gunzipSync(readFileSync(`${codexOldSession}.gz`)).length).toBe(20_000);
+    // Resume depends on the original rollout, even past the grace period.
+    expect(readFileSync(codexOldSession).length).toBe(20_000);
+    expect(existsSync(codexOldSession)).toBe(true);
+    expect(existsSync(`${codexOldSession}.gz`)).toBe(false);
 
     // Non-compressible cold/ephemeral buckets were LRU-evicted.
     expect(report.reclaimedByEvictionBytes).toBe(25_000 + 25_008 + 20_000);
@@ -552,28 +491,13 @@ describe("compactControlPlaneSqlite", () => {
     }
   });
 
-  test("enables auto_vacuum=INCREMENTAL on new history/catalog.sqlite and compacts legacy auto_vacuum=0 catalog databases", async () => {
+  test("compacts legacy auto_vacuum=0 catalog databases", async () => {
     const dir = makeTempDir("scout-catalog-compact-");
     const dbPath = join(dir, "control-plane.sqlite");
     const historyDir = join(dir, "history");
     const catalogPath = join(historyDir, "catalog.sqlite");
 
-    // 1. Fresh ControlPlaneHistoryStore starts with auto_vacuum = 2 (INCREMENTAL).
-    const freshDir = join(dir, "fresh-history");
-    const freshStore = new ControlPlaneHistoryStore(freshDir);
-    try {
-      const freshDb = openControlPlaneSqliteDatabase(join(freshDir, "catalog.sqlite"), { readonly: true, create: false });
-      try {
-        const av = freshDb.query<Record<string, unknown>>("PRAGMA auto_vacuum").get();
-        expect(Number(av ? Object.values(av)[0] : 0)).toBe(2);
-      } finally {
-        freshDb.close?.();
-      }
-    } finally {
-      freshStore.close();
-    }
-
-    // 2. Create an already-compact control-plane.sqlite (auto_vacuum=2) alongside a legacy auto_vacuum=0 catalog.sqlite with dead freelist.
+    // Create an already-compact control-plane.sqlite (auto_vacuum=2) alongside a legacy auto_vacuum=0 catalog.sqlite with dead freelist.
     const cpDb = openControlPlaneSqliteDatabase(dbPath, { create: true });
     try {
       cpDb.exec("PRAGMA auto_vacuum = INCREMENTAL; CREATE TABLE meta (k TEXT PRIMARY KEY);");

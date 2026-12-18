@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 
-import { parseSince, renderPermissionsCommandHelp } from "./permissions.ts";
+import { parseChainArgs, parseDuration, parseSince, renderChainGrant, renderPermissionsCommandHelp } from "./permissions.ts";
 
 describe("permissions CLI", () => {
   test("help documents advise alongside log, stats, rules, and dry-run", () => {
@@ -16,5 +16,39 @@ describe("permissions CLI", () => {
     expect(parseSince("14d", now)).toBe(now - 14 * 86_400_000);
     expect(parseSince("12h", now)).toBe(now - 12 * 3_600_000);
     expect(parseSince("30m", now)).toBe(now - 30 * 60_000);
+  });
+});
+
+describe("permissions chain CLI", () => {
+  test("lists by default and reads grant, revoke and stop", () => {
+    expect(parseChainArgs([])).toEqual({ action: "list" });
+    expect(parseChainArgs(["list", "--json"])).toEqual({ action: "list" });
+    expect(parseChainArgs(["grant", "lead"])).toEqual({ action: "grant", agent: "lead", outliveSession: false });
+    expect(parseChainArgs(["grant", "@lead", "--level", "unattended", "--for=4h", "--outlive-session"]))
+      .toEqual({ action: "grant", agent: "@lead", level: "unattended", forMs: 4 * 3_600_000, outliveSession: true });
+    expect(parseChainArgs(["revoke", "chain-1"])).toEqual({ action: "revoke", id: "chain-1" });
+    expect(parseChainArgs(["stop", "chain-1"])).toEqual({ action: "stop", id: "chain-1" });
+  });
+
+  test("refuses what it cannot read", () => {
+    expect(() => parseChainArgs(["grant"])).toThrow("needs the orchestrator");
+    expect(() => parseChainArgs(["grant", "lead", "--level", "ask"])).toThrow("--level must be");
+    expect(() => parseChainArgs(["grant", "a", "b"])).toThrow("one agent or session");
+    expect(() => parseChainArgs(["stop"])).toThrow("needs one grant id");
+    expect(() => parseChainArgs(["pause", "chain-1"])).toThrow("unknown permissions chain command");
+    expect(() => parseDuration("4 hours")).toThrow("--for needs");
+    expect(() => parseDuration("0h")).toThrow("--for needs");
+  });
+
+  test("shows who answers for a grant and what bounds it", () => {
+    const text = renderChainGrant({
+      id: "chain-1", agentId: "lead", level: "workspace", grantedBy: "operator", grantedAt: Date.UTC(2026, 11, 15, 9, 30),
+      sessionId: "sess-1", active: true, members: ["lead", "builder"],
+    });
+    expect(text).toContain("granted by operator 2026-12-15 09:30  (active)");
+    expect(text).toContain("ends with session sess-1");
+    expect(text).toContain("chain now: lead, builder");
+    expect(renderChainGrant({ id: "c", agentId: "lead", level: "workspace", grantedBy: "operator", grantedAt: 0, active: false, endedReason: "expired" }))
+      .toContain("(ended: expired)");
   });
 });

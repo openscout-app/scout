@@ -29,10 +29,14 @@ const server = createServer((request, response) => {
       work: { total: 0, truncated: false, items: [] },
     }
     : url.pathname === "/v1/aliases" ? { bindings: [] }
-    : url.pathname === "/v1/snapshot" ? {
-      nodes: { mini: node }, agents: { a: { id: "a", homeNodeId: "mini", displayName: "Builder", metadata: { projectRoot: root } } },
-      endpoints: {}, messages: {}, invocations: {},
-    } : null;
+    : url.pathname === "/v1/head" ? { nodeId: node.id, seq: 1, storeEpoch: "test:1" }
+    : url.pathname === "/v1/nodes" ? { items: [node], hasMore: false }
+    : url.pathname === "/v1/actor" ? {
+      items: [{ kind: "agent", id: "a", homeNodeId: node.id, displayName: "Builder", metadata: { projectRoot: root } }],
+      hasMore: false,
+    }
+    : ["/v1/messages", "/v1/invocation"].includes(url.pathname) ? { items: [], hasMore: false }
+    : url.pathname === "/v1/endpoint" ? { items: [], hasMore: false } : null;
   response.writeHead(value ? 200 : 404, { "Content-Type": "application/json" });
   response.end(JSON.stringify(value ?? { error: "unsupported" }));
 });
@@ -75,5 +79,5 @@ test("packaged where stays offline until explicit index, captures feedback, neve
   const unmatched = await runCommand("check", "work on nonexistent");
   assert.equal(unmatched.routing.topic, "work on nonexistent");
   assert.deepEqual(unmatched.activity, []);
-  assert.ok(requests.every(([method, path]) => method === "GET" && ["/v1/node", "/v1/snapshot", "/v1/aliases", "/v1/mesh/nodes", "/v1/mesh/node-state"].includes(path)));
+  assert.ok(requests.every(([method, path]) => method === "GET" && ["/v1/node", "/v1/head", "/v1/nodes", "/v1/actor", "/v1/endpoint", "/v1/invocation", "/v1/messages", "/v1/aliases", "/v1/mesh/nodes", "/v1/mesh/node-state"].includes(path)));
 });

@@ -264,9 +264,19 @@ describe("broker daemon local agent routing", () => {
   test("keeps a fresh Claude ask and its work durable when the work page is unavailable", async () => {
     const projectRoot = mkdtempSync(join(tmpdir(), "scout-work-page-project-"));
     broker.temporaryDirectories.add(projectRoot);
+    // Disable the read model alone. Disabling the whole auxiliary database
+    // would also remove the durable work records this test exercises.
+    const preload = join(projectRoot, "work-page-unavailable.ts");
+    writeFileSync(preload, `
+      import { SpineBrokerStore } from ${JSON.stringify(join(import.meta.dir, "spine-broker-store.ts"))};
+      const status = SpineBrokerStore.prototype.statusSnapshot;
+      SpineBrokerStore.prototype.statusSnapshot = function () {
+        return { ...status.call(this), state: "unavailable", healthy: false };
+      };
+    `);
     const harness = await broker.startBroker({
-      devInstance: true,
-      env: { OPENSCOUT_DISABLE_SQLITE: "1", OPENSCOUT_CORE_AGENTS: "" },
+      devInstance: true, preload,
+      env: { OPENSCOUT_CORE_AGENTS: "" },
     });
     const ask = {
       requestId: "dev-work-page-unavailable",
@@ -283,7 +293,7 @@ describe("broker daemon local agent routing", () => {
       harness.baseUrl, "/v1/collaboration/records",
     );
     expect(records).toContainEqual(expect.objectContaining({ id: ask.workItem.id, kind: "work_item" }));
-    expect(existsSync(join(harness.controlHome, "control-plane.sqlite"))).toBe(false);
+    expect(existsSync(join(harness.controlHome, "control-plane.sqlite"))).toBe(true);
     expect(response).toMatchObject({
       accepted: true,
       flight: { id: expect.any(String) },

@@ -96,6 +96,10 @@ test("mcp:core catalog matches the tools the hosted bridge registers", () =>
       expect(typeof tool.annotations?.destructiveHint).toBe("boolean");
       expect(entry.name.length).toBeLessThanOrEqual(64);
     }
+    const portableFeedback = portableTools.find(tool => tool.name === "feedback_send")!;
+    for (const tool of [registered.get("feedback_send")!, portableFeedback]) {
+      expect(tool.inputSchema).toMatchObject({ properties: { noteOnly: { type: "boolean" } } });
+    }
     const ask = registered.get("ask")!;
     const portableAsk = portableTools.find(tool => tool.name === "ask")!;
     expect(ask.inputSchema).toMatchObject({ properties: { on: { description: portableAsk.inputSchema.properties.on!.description } } });
@@ -112,9 +116,14 @@ test("mcp:core catalog matches the tools the hosted bridge registers", () =>
 const catalog: string[] = [...SCOUT_MCP_LOCAL_DEFAULT_TOOLS, ...Object.values(LOCAL_MCP_TOOL_GROUPS).flat(), "invocations_ask"];
 const toolPrefixes = new Set([...catalog, "notify_", "consult_"].filter(n => n.includes("_")).map(n => n.split("_")[0]));
 
-function mentionedTools(text: string): string[] {
+// Snake-case codes and states that share a tool domain prefix but name no tool.
+const NOT_TOOLS = new Set(["host_agent_unsupported", "task_claimed"]);
+
+// A word that is one of the describing tool's own arguments (`query`, `wait`) names that argument.
+function mentionedTools(text: string, ownArguments: ReadonlySet<string> = new Set()): string[] {
   const names = [...text.matchAll(/\b([a-z]+_[a-z_]+)\b|`([a-z]+)`|\b([a-z]+)\(|\b(?:[Uu]se|[Cc]all) ([a-z]+)\b/g)]
-    .map(match => match[1] ?? match[2] ?? match[3] ?? match[4]!);
+    .map(match => match[1] ?? match[2] ?? match[3] ?? match[4]!)
+    .filter(name => !NOT_TOOLS.has(name) && !ownArguments.has(name));
   return [...new Set(names.filter(name => catalog.includes(name) || (name.includes("_") && toolPrefixes.has(name.split("_")[0]!))))];
 }
 
@@ -130,7 +139,8 @@ test.each([
     const { tools } = await client.listTools();
     const exposed = new Set(tools.map((tool) => tool.name));
     for (const tool of tools) {
-      for (const name of mentionedTools(tool.description ?? "")) {
+      const ownArguments = new Set(Object.keys((tool.inputSchema as { properties?: Record<string, unknown> }).properties ?? {}));
+      for (const name of mentionedTools(tool.description ?? "", ownArguments)) {
         expect({ tool: tool.name, mentions: name, exposed: exposed.has(name) }).toEqual({ tool: tool.name, mentions: name, exposed: true });
       }
     }
@@ -257,7 +267,7 @@ test("Scoutbot's configured stdio server reads a turn attachment from its own Sc
     // Scoutbot starts before there is a turn; the running server must read the
     // context file at call time, not at startup.
     writeFileSync(replyFile, JSON.stringify(replyContext));
-    expect(await client.callTool({ name: "attachments_read", arguments: { attachmentId: "text-test" } }))
+    expect(await client.callTool({ name: "attachment_read", arguments: { attachmentId: "text-test" } }))
       .toMatchObject({ structuredContent: { text, supported: true, sourceTrust: "untrusted_operator_attachment" } });
   } finally {
     await client.close();
@@ -271,10 +281,10 @@ test("default, additive groups and full partition the actual local registrations
   const names = (env: NodeJS.ProcessEnv) => withClient({ env }, async c => (await c.listTools()).tools.map(t => t.name).sort());
   const defaults = await names({});
   expect(defaults).toEqual([
-    "agents_resolve", "agents_search", "announce", "ask", "attachments_read", "broker_feed",
-    "connections_status", "current_reply_context", "feedback_send",
-    "hosts_list", "hub_hooks_preview", "hub_propose_change", "hub_status", "invocations_get", "invocations_wait", "messages_channel", "messages_inbox", "providers", "reply",
-    "rooms_convene", "rooms_convene_status", "rooms_read", "rooms_say",
+    "agent_resolve", "agent_search", "announce", "ask", "attachment_read", "broker_feed",
+    "connection_status", "current_reply_context", "execute", "feedback_send", "flight_get",
+    "host_list", "hub_hooks_preview", "hub_propose_change", "hub_status", "message_channel", "message_inbox", "providers", "reply",
+    "room_convene", "room_convene_status", "room_read", "room_say",
     "scout_artifact_preview", "scout_board_snapshot", "scout_decisions_snapshot", "scout_flight_cancel", "scout_flight_tail",
     "scout_radar_snapshot", "scout_rooms_reply", "scout_rooms_snapshot", "scout_session_peek",
     "scout_viewport_control", "scout_viewport_snapshot", "scout_work_open", "scout_work_snapshot",
@@ -286,7 +296,7 @@ test("default, additive groups and full partition the actual local registrations
     "scua_layer_pip", "scua_layer_place", "scua_layer_record", "scua_layer_share", "scua_layer_snapshot", "scua_layer_status",
     "scua_screenshot", "scua_status", "scua_windows",
     "scua_wm_distribute", "scua_wm_place", "scua_wm_stage", "scua_wm_undo", "scua_wm_windows",
-    "session_attach_current", "session_peek", "sessions_radar", "show", "whoami", "work_start",
+    "session_attach_current", "session_peek", "session_radar", "show", "wait", "whoami", "work_start",
   ]);
   const legacyFlag = { OPENSCOUT_EXPOSE_DEPRECATED_INVOCATIONS_ASK: "1" };
   expect(await names(legacyFlag)).toEqual(defaults);
@@ -294,10 +304,10 @@ test("default, additive groups and full partition the actual local registrations
     expect(await names({ OPENSCOUT_MCP_PROFILE: group })).toEqual([...defaults, ...tools].sort());
   }
   expect(await names({ OPENSCOUT_MCP_PROFILE: "coordination" })).toEqual([...COORDINATION_PROFILE_TOOLS].sort());
-  expect(await names({ OPENSCOUT_MCP_PROFILE: "coordination,query" })).toEqual([...COORDINATION_PROFILE_TOOLS, "scout_query"].sort());
+  expect(await names({ OPENSCOUT_MCP_PROFILE: "coordination,query" })).toEqual([...COORDINATION_PROFILE_TOOLS, "query"].sort());
   expect(await names({ OPENSCOUT_MCP_PROFILE: "coordination,computer" })).toEqual(defaults);
   expect(await names({ OPENSCOUT_MCP_PROFILE: "computer" })).toEqual([...COMPUTER_PROFILE_TOOLS].sort());
-  expect(await names({ OPENSCOUT_MCP_PROFILE: "computer,query" })).toEqual([...COMPUTER_PROFILE_TOOLS, "scout_query"].sort());
+  expect(await names({ OPENSCOUT_MCP_PROFILE: "computer,query" })).toEqual([...COMPUTER_PROFILE_TOOLS, "query"].sort());
   // An unrestricted full registration catches unclassified tools and duplicate group entries.
   expect(await names({ OPENSCOUT_MCP_PROFILE: "full" })).toEqual([...defaults, ...Object.values(LOCAL_MCP_TOOL_GROUPS).flat()].sort());
   expect(await names({ ...legacyFlag, OPENSCOUT_MCP_PROFILE: "full" })).toEqual([...catalog].sort());
@@ -305,9 +315,9 @@ test("default, additive groups and full partition the actual local registrations
 
 test("default local registration rejects calls to opt-in tools", () => withClient({ env: {} }, async client => {
   expect(client.getServerCapabilities()?.prompts).toBeUndefined(); // The routing prompt needs route_context.
-  const result = await client.callTool({ name: "aliases_list", arguments: {} });
+  const result = await client.callTool({ name: "alias_list", arguments: {} });
   expect(result.isError).toBe(true);
-  expect(JSON.stringify(result.content)).toContain("Tool aliases_list not found");
+  expect(JSON.stringify(result.content)).toContain("Tool alias_list not found");
 }));
 
 test("harness allowlists and attached-session prompts use the default local tools", () => withClient({ env: {} }, async client => {
@@ -325,7 +335,7 @@ test("harness allowlists and attached-session prompts use the default local tool
       context: { scoutMessageAttachments: [{ id: "a", mediaType: "text/plain", url: "http://example.test/a" }] },
     }, "scoutbot");
     const names = [...prompt.matchAll(/`([a-z_]+)`|\bUse ([a-z]+_[a-z_]+) with/g)].map(match => match[1] ?? match[2]!);
-    expect(names).toContain("attachments_read");
+    expect(names).toContain("attachment_read");
     expect(names).toContain("reply");
     for (const name of names) expect({ name, registered: registered.has(name) }).toEqual({ name, registered: true });
   }

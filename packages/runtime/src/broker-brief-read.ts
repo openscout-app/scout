@@ -535,7 +535,7 @@ export function createBrokerBriefRead(deps: BrokerBriefReadDeps) {
         throw new Error("flight_inventory_unavailable");
       }
       // Shared exact-ownership predicate used by both HTTP /v1/brief and MCP
-      // `scout_query` flights: checks originating session only (never replyToSessionId/
+      // `query` flights: checks originating session only (never replyToSessionId/
       // parents/forks) and intersects requesterId when both are provided.
       const owned = queryExactOwnedFlights(
         { flights: flightsMap, knownInvocations: deps.knownInvocations },

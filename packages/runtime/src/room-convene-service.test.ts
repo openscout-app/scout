@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ConversationDefinition, FlightRecord } from "@openscout/protocol";
@@ -154,11 +154,17 @@ describe("RoomConveneService", () => {
       expect(isOpaqueChannelId(created.convene.channelId)).toBe(true);
       expect(created.convene.routeOrigin).toBe("https://router.example.test");
       expect(created.convene.routeSource).toBe("public_origin");
+      expect(created.linkGuidance).toContain("convene.operatorUrl by default");
+      expect(created.convene.operatorUrl).toBe(`https://router.example.test/chats?channel=${created.convene.channelId}`);
+      expect(created.convene.roomUrl).toBe(`https://router.example.test/chat?channel=${created.convene.channelId}`);
       expect(created.joinUrl).toContain("https://router.example.test/invite/");
       expect(created.convene.state).toBe("convening");
       expect(created.convene.summary).toEqual({ total: 3, joined: 1, pending: 2, failed: 0, timedOut: 0 });
       expect(h.summons).toHaveLength(2);
-      expect(h.summons[0]?.prompt).toContain("scout chat join");
+      for (const { prompt } of h.summons) {
+        expect(prompt).toContain('scout chat join "https://router.example.test/invite/');
+        expect(prompt).not.toContain("/chats?");
+      }
 
       // Raw token must never appear in persisted state.
       const persisted = readFileSync(h.stateFilePath, "utf8");
@@ -180,6 +186,40 @@ describe("RoomConveneService", () => {
       expect(status.convene?.summary).toEqual({ total: 3, joined: 3, pending: 0, failed: 0, timedOut: 0 });
       expect(h.escalations).toHaveLength(0);
       expect(h.roomMessages.some((m) => m.body.includes("All 3 participants have joined"))).toBe(true);
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  test("attaching and reloading a legacy room preserve the exact channel in the operator link", async () => {
+    const h = createHarness();
+    try {
+      const service = h.makeService();
+      const { convene } = await service.convene({
+        title: "project sync",
+        venue: "local",
+        channelId: "channel.project & QA",
+        routeOrigin: "https://host.example.test/",
+        participants: ["operator"],
+        joinTimeoutSeconds: 30,
+        onMissing: "error",
+      });
+      const operatorUrl = "https://host.example.test/chats?channel=channel.project%20%26%20QA";
+      expect(convene.operatorUrl).toBe(operatorUrl);
+      expect(convene.roomUrl).toBe("https://host.example.test/chat?channel=channel.project%20%26%20QA");
+
+      const saved = JSON.parse(readFileSync(h.stateFilePath, "utf8"));
+      delete saved.convenes[0].operatorUrl;
+      writeFileSync(h.stateFilePath, JSON.stringify(saved));
+      const reloaded = h.makeService();
+      const status = await reloaded.status({ id: convene.id, reconcile: false, limit: 20 });
+      expect(status.convene?.operatorUrl).toBe(operatorUrl);
+      expect(status.convene?.roomUrl).toBe(convene.roomUrl);
+      expect(status.convene).not.toHaveProperty("joinUrl");
+      expect(status.linkGuidance).toContain("convene.operatorUrl");
+      const list = await reloaded.status({ reconcile: false, limit: 20 });
+      expect(list.linkGuidance).toBe(status.linkGuidance);
+      expect(list.convenes?.[0]?.operatorUrl).toBe(operatorUrl);
     } finally {
       h.cleanup();
     }
@@ -209,12 +249,77 @@ describe("RoomConveneService", () => {
       expect(afterTimeout.convene?.escalationInvocationId).toBe("inv-esc-1");
       expect(h.escalations).toHaveLength(1);
       expect(h.escalations[0]?.missingCount).toBe(2);
+      expect(h.escalations[0]?.summary).toContain(`/chats?channel=${created.convene.channelId}`);
+      expect(h.escalations[0]?.summary).not.toContain("/invite/");
+      expect(h.roomMessages.some((message) => message.body.includes("/chats?"))).toBe(false);
 
       // Re-reading status (even from a freshly reloaded instance) does not double-escalate.
       const reloaded = h.makeService();
       const second = await reloaded.status({ id: created.convene.id, reconcile: true, limit: 20 });
       expect(second.convene?.state).toBe("degraded");
       expect(h.escalations).toHaveLength(1);
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  test("reports missing participants once in an onMissing error room, across sweeps and restarts", async () => {
+    const h = createHarness();
+    try {
+      const created = await h.makeService({ summonFailFor: "offline-agent" }).convene({
+        title: "review-room",
+        venue: "local",
+        participants: ["operator", "agent:offline-agent"],
+        joinTimeoutSeconds: 30,
+        onMissing: "error",
+      });
+      const reports = () => h.roomMessages.filter((message) => message.body.includes("offline-agent"));
+      expect(reports()).toHaveLength(1);
+
+      const service = h.makeService();
+      await service.reconcileAll();
+      h.advance(60_000);
+      await service.reconcileAll();
+      await service.status({ id: created.convene.id, reconcile: true, limit: 20 });
+      expect(reports()).toHaveLength(1);
+
+      // A room stored by an older runtime never recorded that it was reported.
+      const stored = JSON.parse(readFileSync(h.stateFilePath, "utf8"));
+      delete stored.convenes[0].missingReportedAt;
+      writeFileSync(h.stateFilePath, JSON.stringify(stored));
+      const upgraded = h.makeService();
+      await upgraded.reconcileAll();
+      expect(reports()).toHaveLength(1);
+
+      // The seat can still join late; the sweep notices and the room is ready.
+      const conversation = h.conversations.get(created.convene.channelId)!;
+      h.conversations.set(conversation.id, { ...conversation, participantIds: [...conversation.participantIds, "offline-agent"] });
+      await upgraded.reconcileAll();
+      const joined = await upgraded.status({ id: created.convene.id, limit: 20 });
+      expect(joined.convene?.state).toBe("ready");
+      expect(h.roomMessages.at(-1)?.body).toContain("have joined");
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  test("stops sweeping a reported room, but an explicit read still finds a late join", async () => {
+    const h = createHarness();
+    try {
+      const service = h.makeService({ summonFailFor: "offline-agent" });
+      const { convene } = await service.convene({
+        title: "quiet-room",
+        venue: "local",
+        participants: ["operator", "agent:offline-agent"],
+        joinTimeoutSeconds: 30,
+        onMissing: "error",
+      });
+      h.advance(60 * 60 * 1000);
+      const conversation = h.conversations.get(convene.channelId)!;
+      h.conversations.set(conversation.id, { ...conversation, participantIds: [...conversation.participantIds, "offline-agent"] });
+      await service.reconcileAll();
+      expect((await service.status({ id: convene.id, limit: 20 })).convene?.state).toBe("degraded");
+      expect((await service.status({ reconcile: true, limit: 20 })).convenes?.[0]?.state).toBe("ready");
     } finally {
       h.cleanup();
     }
@@ -237,6 +342,10 @@ describe("RoomConveneService", () => {
 
       expect(created.convene.venue).toBe("vercel-board");
       expect(created.convene.routeSource).toBe("vercel_board");
+      expect(created.linkGuidance).toBeUndefined();
+      expect(created.convene.operatorUrl).toBeNull();
+      expect(created.convene.roomUrl).toBeNull();
+      expect(created.joinUrl).toBeNull();
       expect(created.convene.board).toEqual({
         connectionId: "vercel-board-1",
         team: "acme",

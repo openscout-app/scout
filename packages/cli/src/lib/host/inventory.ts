@@ -29,17 +29,39 @@ import { readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 
-import { deriveOpenScoutInstanceLayout, resolveBrokerControlUrl, resolveOpenScoutSupportPaths } from "@openscout/runtime/config";
+import {
+  deriveOpenScoutInstanceLayout,
+  loadLayeredConfig,
+  resolveBrokerControlUrl,
+  resolveOpenScoutSupportPaths,
+  type LayeredConfigIssueCode,
+  type LayeredConfigResult,
+} from "@openscout/runtime/config";
 import {
   managedInstallPresence,
   managedInstallSourceForPath,
   readManagedInstallsAt,
   type ManagedInstallRecord,
 } from "@openscout/runtime/managed-installs";
+import {
+  inspectMeshBridgeCredentialConfig,
+  inspectNodeIdentity,
+  type NodeIdentityInspection,
+} from "@openscout/runtime/mesh";
+import {
+  readSharedMcpOptIn,
+  sharedMcpOptInPath,
+  type SharedMcpOptIn,
+} from "@openscout/runtime/extensions";
+import { readLocalAccountRecord, type LocalAccountRecord } from "../../../../runtime/src/account-record.ts";
+import { resolveMeshBridgeExtension, type MeshBridgeExtension } from "../../../../runtime/src/mesh-bridge-extension.ts";
+import { resolveMeshBridgeDesiredState, type MeshBridgeDesiredState } from "../../../../runtime/src/mesh-bridge-supervisor.ts";
+import { resolveMeshRendezvousPublishConfig } from "../../../../runtime/src/mesh-rendezvous.ts";
 import { readSystemdUnitServiceDefinition, resolveSystemdUserUnitName, systemdUserUnitDirectory } from "../../../../runtime/src/systemd-user-service.ts";
 
 import { argvZeroIs, readProcessTable, type ProcessRecord } from "../../cli/app-lifecycle.ts";
 import { resolveCliVersionInfo } from "../../cli/version.ts";
+import { loadHostManifest, type HostManifest } from "./host-manifest.ts";
 import {
   classifyScoutBundleId,
   classifyScoutProcessCommand,
@@ -62,12 +84,42 @@ import {
   type ScoutBundleKind,
 } from "./app-identity.ts";
 
-export const HOST_INVENTORY_SCHEMA = "scout.host.inventory/v1" as const;
+export const HOST_INVENTORY_SCHEMA = "scout.host.inventory/v2" as const;
 
 // --- Model ------------------------------------------------------------------
 
-export const HOST_FACET_IDS = ["cli", "runtime", "desktop", "desk", "computer", "web", "pairing", "retired"] as const;
+export const HOST_FACET_IDS = [
+  "cli",
+  "runtime",
+  "identity",
+  "account",
+  "mesh",
+  "shared-mcp",
+  "config",
+  "desktop",
+  "desk",
+  "computer",
+  "web",
+  "pairing",
+  "retired",
+] as const;
 export type HostFacetId = typeof HOST_FACET_IDS[number];
+
+export type HostFacetOwner = "bundled" | "independent" | "checkout" | "cloud-paired";
+
+export type HostExpectedState = {
+  version: string | null;
+  digest: string | null;
+};
+
+export type HostNextAction = {
+  code: string;
+  facet: HostFacetId;
+  verdict: Exclude<HostVerdict, "ok">;
+  summary: string;
+  command: string | null;
+  requiresOperator: boolean;
+};
 
 /** Whether the part is on disk. */
 export type HostInstallState = "installed" | "missing" | "unknown" | "not-applicable";
@@ -92,7 +144,10 @@ export type HostActionKind =
   | "unload-launch-agent"
   | "rewrite-service-definition"
   | "reinstall"
-  | "forget-ledger-row";
+  | "forget-ledger-row"
+  | "quarantine-identity-file"
+  | "reconcile-extension"
+  | "review-config";
 
 export type HostAction = {
   kind: HostActionKind;
@@ -102,6 +157,7 @@ export type HostAction = {
   path?: string;
   label?: string;
   pid?: number;
+  loaded?: boolean | null;
   /** A command an operator could run today, when one exists. */
   command?: string;
 };
@@ -170,6 +226,8 @@ export type HostFacet = {
   install: HostInstallState;
   run: HostRunState;
   verdict: HostVerdict;
+  owner?: HostFacetOwner;
+  expected?: HostExpectedState;
   source: HostSource | null;
   version: string | null;
   build: string | null;
@@ -194,6 +252,12 @@ export type HostInventory = {
   /** False when a probe could not answer; see `unknown`. */
   complete: boolean;
   unknown: HostFacetId[];
+  manifest: {
+    cliVersion: string;
+    coreToolCatalogDigest: string;
+    source: HostManifest["source"];
+  };
+  nextAction: HostNextAction | null;
   facets: Record<HostFacetId, HostFacet>;
   findings: HostFinding[];
   actions: HostAction[];
@@ -266,6 +330,26 @@ export type HostInventoryDeps = {
   /** Where this platform keeps the runtime service definition, or null when it has none. */
   serviceDefinitionPath: string | null;
   brokerUrl: string;
+  /** Expected versions & digests shipped with the running CLI. Optional in tests. */
+  hostManifest?: () => HostManifest;
+  /** Read-only host mesh identity inspection. Optional in tests. */
+  nodeIdentity?: () => NodeIdentityInspection;
+  /** Read-only local account record (`account.json`). Optional in tests. */
+  localAccount?: () => LocalAccountRecord | null;
+  /** Read-only mesh bridge & extension probes. Optional in tests. */
+  meshBridge?: () => {
+    desired: MeshBridgeDesiredState;
+    extension: MeshBridgeExtension;
+    credentialCheck: { ok: boolean; detail: string };
+    overrideBin: string | null;
+  };
+  /** Read-only shared MCP opt-in probe. Optional in tests. */
+  sharedMcp?: () => {
+    optIn: SharedMcpOptIn | null;
+    path: string;
+  };
+  /** Read-only layered global/project config inspection. Optional in tests. */
+  layeredConfig?: () => LayeredConfigResult;
 };
 
 // --- Helpers ----------------------------------------------------------------
@@ -834,7 +918,7 @@ function inspectComputer(deps: HostInventoryDeps, desktop: DesktopObservation, p
         verdict: "attention",
         message: `The ${SCOUT_COMPUTER_LAUNCHD_LABEL} launch agent runs ${program}, but no Scout Desktop is installed.`,
         actions: [
-          { kind: "unload-launch-agent", target: SCOUT_COMPUTER_LAUNCHD_LABEL, label: SCOUT_COMPUTER_LAUNCHD_LABEL },
+          { kind: "unload-launch-agent", target: SCOUT_COMPUTER_LAUNCHD_LABEL, label: SCOUT_COMPUTER_LAUNCHD_LABEL, path: plistPath },
           { kind: "reinstall", target: DEFAULT_SCOUT_DESKTOP_APP_PATH, path: DEFAULT_SCOUT_DESKTOP_APP_PATH, command: "scout desktop install" },
         ],
       });
@@ -980,8 +1064,7 @@ function inspectRetired(deps: HostInventoryDeps, desktop: DesktopObservation, pr
       verdict: "retired-present",
       message: `${path} is a retired Scout launch agent (${label})${job?.loaded ? ", and it is loaded" : ""}.`,
       actions: [
-        ...(job?.loaded ? [{ kind: "unload-launch-agent" as const, target: label, label }] : []),
-        { kind: "remove-bundle" as const, target: path, path, command: "scout uninstall" },
+        { kind: "unload-launch-agent", target: label, label, path, loaded: job?.loaded ?? null },
       ],
     });
   }
@@ -994,6 +1077,290 @@ function inspectRetired(deps: HostInventoryDeps, desktop: DesktopObservation, pr
     ? `${desktop.retiredBundles.length} bundle(s), ${agents.length} launch agent(s), ${result.processes.length} process(es)`
     : unknown ? "could not check every location" : "none";
   return result;
+}
+
+function inspectIdentity(deps: HostInventoryDeps): HostFacet {
+  const title = "Host identity (~/.openscout/identity)";
+  if (!deps.nodeIdentity) return notApplicable("identity", title, "identity probe not supplied");
+  const report = deps.nodeIdentity();
+  const result = facet("identity", title, {
+    owner: "bundled",
+    install: report.error ? "unknown" : report.path ? "installed" : "missing",
+    run: "not-applicable",
+    path: report.path,
+    details: {
+      canonicalDirectory: report.home.directory,
+      canonical: report.home.canonical,
+      keyId: report.keyId,
+      fingerprint: report.fingerprint,
+      pendingAdoption: report.pendingAdoption,
+      conflictingLegacyFiles: report.conflictingLegacyFiles,
+      duplicateLegacyFiles: report.duplicateLegacyFiles,
+    },
+  });
+  if (report.error) {
+    addFinding(result, {
+      code: "identity.unreadable",
+      verdict: "attention",
+      message: `Host identity is unreadable: ${report.error}`,
+      actions: [{ kind: "reinstall", target: report.path ?? report.home.directory, command: "scout doctor --detail" }],
+    });
+    result.summary = `unreadable (${report.error})`;
+    return result;
+  }
+  if (!report.path) {
+    result.summary = "not created yet (created on first broker start)";
+    return result;
+  }
+  for (const conflict of report.conflictingLegacyFiles) {
+    addFinding(result, {
+      code: "identity.legacy-conflict",
+      verdict: "attention",
+      message: `Conflicting legacy identity at ${conflict} holds a different key than ${report.path}.`,
+      actions: [{
+        kind: "quarantine-identity-file",
+        target: conflict,
+        path: conflict,
+        command: "scout doctor --fix --yes --force",
+      }],
+    });
+  }
+  for (const duplicate of report.duplicateLegacyFiles) {
+    addFinding(result, {
+      code: "identity.legacy-copy",
+      verdict: "drift",
+      message: `Duplicate legacy identity at ${duplicate} matches ${report.path}; keep one copy in ${report.home.directory}.`,
+      actions: [{
+        kind: "quarantine-identity-file",
+        target: duplicate,
+        path: duplicate,
+        command: "scout doctor --fix --yes --force",
+      }],
+    });
+  }
+  result.summary = `${report.fingerprint ?? "present"} in ${report.home.directory}`;
+  return result;
+}
+
+function inspectAccount(deps: HostInventoryDeps): HostFacet {
+  const title = "Cloud account";
+  if (!deps.localAccount) return notApplicable("account", title, "account probe not supplied");
+  const record = deps.localAccount();
+  if (!record) {
+    return facet("account", title, {
+      owner: "cloud-paired",
+      install: "missing",
+      run: "not-applicable",
+      summary: "not signed in (run scout auth login)",
+      details: { signedIn: false },
+    });
+  }
+  return facet("account", title, {
+    owner: "cloud-paired",
+    install: "installed",
+    run: "not-applicable",
+    details: {
+      signedIn: true,
+      login: record.login,
+      plan: record.plan,
+      accountKeyPresent: record.accountKey.present,
+      hostEnrolled: record.host.enrolled,
+    },
+    summary: record.login
+      ? `signed in as @${record.login}${record.plan ? ` (${record.plan})` : ""}`
+      : "signed in",
+  });
+}
+
+function inspectMesh(deps: HostInventoryDeps, manifest: HostManifest): HostFacet {
+  const title = "Cloud MCP bridge (mesh extension)";
+  if (!deps.meshBridge) return notApplicable("mesh", title, "mesh bridge probe not supplied");
+  const probe = deps.meshBridge();
+  const bundledExpected = manifest.bundledExtensions.mesh;
+  const expected: HostExpectedState = {
+    version: bundledExpected?.version ?? manifest.cliVersion,
+    digest: bundledExpected?.treeDigest ?? null,
+  };
+  const owner: HostFacetOwner = probe.overrideBin ? "checkout" : "bundled";
+  const ext = probe.extension;
+  const enabled = probe.desired.run || probe.desired.reason === "legacy-launch-agent";
+
+  const result = facet("mesh", title, {
+    owner,
+    expected,
+    install: ext.state === "ready" ? "installed" : ext.state === "absent" ? "missing" : "unknown",
+    run: enabled ? (ext.state === "ready" ? "running" : "stopped") : "stopped",
+    version: ext.state === "ready" ? (ext.extension.version ?? null) : null,
+    path: ext.state === "ready" ? ext.command : probe.overrideBin,
+    details: {
+      enabled,
+      desiredReason: probe.desired.run ? "ready" : probe.desired.reason,
+      extensionState: ext.state,
+      extensionDigest: ext.state === "ready" ? ext.digest : null,
+      expectedDigest: expected.digest,
+      overrideBin: probe.overrideBin,
+      credentialOk: probe.credentialCheck.ok,
+      credentialDetail: probe.credentialCheck.detail,
+    },
+  });
+
+  if (!probe.credentialCheck.ok) {
+    addFinding(result, {
+      code: "mesh.bridge-config-invalid",
+      verdict: "attention",
+      message: probe.credentialCheck.detail,
+      actions: [{
+        kind: "reinstall",
+        target: "mcp-bridge.json",
+        command: "scout mesh bridge connect",
+      }],
+    });
+  }
+
+  if (enabled && ext.state === "absent" && !probe.overrideBin) {
+    addFinding(result, {
+      code: "extension.mesh.missing",
+      verdict: "attention",
+      message: "Cloud MCP bridge is configured, but the mesh extension is not installed.",
+      actions: [{
+        kind: "reconcile-extension",
+        target: "mesh",
+        command: "scout setup",
+      }],
+    });
+  } else if (enabled && ext.state === "refused") {
+    addFinding(result, {
+      code: "extension.mesh.refused",
+      verdict: "attention",
+      message: `Cloud MCP bridge extension was refused (${ext.reason}).`,
+      actions: [{
+        kind: "reconcile-extension",
+        target: "mesh",
+        command: "scout setup",
+      }],
+    });
+  } else if (ext.state === "ready" && expected.digest && ext.digest !== expected.digest && !probe.overrideBin) {
+    addFinding(result, {
+      code: "extension.mesh.digest-drift",
+      verdict: enabled ? "attention" : "drift",
+      message: `Installed mesh extension (${ext.digest.slice(0, 12)}) does not match this Scout CLI build (${expected.digest.slice(0, 12)}).`,
+      actions: [{
+        kind: "reconcile-extension",
+        target: "mesh",
+        command: "scout update",
+      }],
+    });
+  }
+
+  result.summary = ext.state === "ready"
+    ? `v${ext.extension.version ?? "?"} (${ext.digest.slice(0, 12)})${enabled ? ", bridge enabled" : ", bridge not configured"}`
+    : probe.overrideBin
+      ? `override ${probe.overrideBin}`
+      : enabled ? `missing (${ext.state})` : "not configured";
+  return result;
+}
+
+function inspectSharedMcp(deps: HostInventoryDeps): HostFacet {
+  const title = "Shared MCP server";
+  if (!deps.sharedMcp) return notApplicable("shared-mcp", title, "shared-mcp probe not supplied");
+  const probe = deps.sharedMcp();
+  if (!probe.optIn) {
+    return facet("shared-mcp", title, {
+      owner: "bundled",
+      install: "missing",
+      run: "stopped",
+      path: probe.path,
+      summary: "off (per-session stdio MCP)",
+      details: { status: "off" },
+    });
+  }
+  const profile = probe.optIn.profile ?? "default";
+  return facet("shared-mcp", title, {
+    owner: "bundled",
+    install: "installed",
+    run: probe.optIn.state === "draining" ? "stopped" : "idle",
+    path: probe.path,
+    summary: `${probe.optIn.state} (${probe.optIn.url}, profile: ${profile})`,
+    details: { status: probe.optIn.state, url: probe.optIn.url, port: probe.optIn.port, profile },
+  });
+}
+
+function configIssueCommand(code: LayeredConfigIssueCode): string {
+  switch (code) {
+    case "config.untrusted-definition":
+      return "scout config show --effective --json";
+    case "config.invalid":
+    case "config.project-disallowed-key":
+    case "config.secret-in-project":
+    case "config.symlink-rejected":
+      return "scout config show --effective";
+  }
+}
+
+function inspectConfig(deps: HostInventoryDeps): HostFacet {
+  const title = "Layered configuration";
+  if (!deps.layeredConfig) return notApplicable("config", title, "layered config probe not supplied");
+  const resolved = deps.layeredConfig();
+  const activeFiles = [
+    resolved.files.global,
+    resolved.files.project,
+    resolved.files.projectLocal,
+  ].filter((file): file is string => Boolean(file));
+
+  const result = facet("config", title, {
+    owner: "bundled",
+    install: activeFiles.length > 0 ? "installed" : "missing",
+    run: "not-applicable",
+    path: resolved.files.project ?? resolved.files.global ?? null,
+    details: {
+      projectRoot: resolved.projectRoot,
+      files: resolved.files,
+      effectiveKeys: Object.keys(resolved.effective).sort(),
+      issueCount: resolved.issues.length,
+    },
+  });
+
+  for (const issue of resolved.issues) {
+    const verdict: Exclude<HostVerdict, "ok"> = issue.code === "config.untrusted-definition" ? "drift" : "attention";
+    const target = issue.key ? `${issue.layer}:${issue.key}` : (issue.file ?? issue.layer);
+    addFinding(result, {
+      code: issue.code,
+      verdict,
+      message: issue.message,
+      actions: [{
+        kind: "review-config",
+        target,
+        ...(issue.file ? { path: issue.file } : {}),
+        command: configIssueCommand(issue.code),
+      }],
+    });
+  }
+
+  result.summary = resolved.issues.length > 0
+    ? `${resolved.issues.length} issue(s) across ${activeFiles.length} layer file(s)${resolved.projectRoot ? ` (project ${resolved.projectRoot})` : ""}`
+    : activeFiles.length > 0
+      ? `${activeFiles.length} layer file(s) active${resolved.projectRoot ? ` (project ${resolved.projectRoot})` : ""}`
+      : "defaults only (no settings.json files)";
+  return result;
+}
+
+function selectHostNextAction(findings: readonly HostFinding[]): HostNextAction | null {
+  if (findings.length === 0) return null;
+  const sorted = [...findings].sort((a, b) => VERDICT_RANK[b.verdict] - VERDICT_RANK[a.verdict]);
+  const top = sorted[0]!;
+  const action = top.actions[0];
+  const requiresOperator = action?.kind === "quarantine-identity-file"
+    || action?.kind === "rewrite-service-definition"
+    || action?.kind === "remove-bundle"
+    || action?.kind === "review-config";
+  return {
+    code: top.code,
+    facet: top.facet,
+    verdict: top.verdict,
+    summary: top.message,
+    command: action?.command ?? (requiresOperator ? "scout doctor --fix --dry-run" : "scout doctor --fix"),
+    requiresOperator,
+  };
 }
 
 function attachOwnership(facets: Record<HostFacetId, HostFacet>, rows: HostOwnershipRow[], deps: HostInventoryDeps): void {
@@ -1042,8 +1409,18 @@ export async function inspectHostInventory(deps: HostInventoryDeps): Promise<Hos
     deps.ledger().catch(() => null),
   ]);
 
+  const manifest = safe(() => (deps.hostManifest ? deps.hostManifest() : loadHostManifest()), loadHostManifest());
   const cli = safe(() => inspectCli(deps), facet("cli", "Scout CLI"));
+  cli.owner = cli.source === "checkout" ? "checkout" : "bundled";
+  cli.expected = { version: manifest.cliVersion, digest: null };
   const runtime = await inspectRuntime(deps, health, processes, cli, now).catch(() => facet("runtime", "Runtime service (scoutd and broker)"));
+  runtime.owner = runtime.source === "checkout" ? "checkout" : "bundled";
+  runtime.expected = { version: manifest.cliVersion, digest: null };
+  const identity = safe(() => inspectIdentity(deps), facet("identity", "Host identity (~/.openscout/identity)"));
+  const account = safe(() => inspectAccount(deps), facet("account", "Cloud account"));
+  const mesh = safe(() => inspectMesh(deps, manifest), facet("mesh", "Cloud MCP bridge (mesh extension)"));
+  const sharedMcp = safe(() => inspectSharedMcp(deps), facet("shared-mcp", "Shared MCP server"));
+  const config = safe(() => inspectConfig(deps), facet("config", "Layered configuration"));
   let desktop: HostFacet;
   let desk: HostFacet;
   let computer: HostFacet;
@@ -1071,7 +1448,21 @@ export async function inspectHostInventory(deps: HostInventoryDeps): Promise<Hos
   const web = safe(() => inspectWeb(health, runtime, processes), facet("web", "Scout web"));
   const pairing = safe(() => inspectPairing(processes, runtime), facet("pairing", "Phone pairing"));
 
-  const facets: Record<HostFacetId, HostFacet> = { cli, runtime, desktop, desk, computer, web, pairing, retired };
+  const facets: Record<HostFacetId, HostFacet> = {
+    cli,
+    runtime,
+    identity,
+    account,
+    mesh,
+    "shared-mcp": sharedMcp,
+    config,
+    desktop,
+    desk,
+    computer,
+    web,
+    pairing,
+    retired,
+  };
   const rows = (ledgerRows ?? []).map((record) => ownershipRow(record, deps));
   attachOwnership(facets, rows, deps);
 
@@ -1097,6 +1488,12 @@ export async function inspectHostInventory(deps: HostInventoryDeps): Promise<Hos
     verdict: worstHostVerdict(findings.map((finding) => finding.verdict)),
     complete: unknown.length === 0 && ledgerRows !== null,
     unknown,
+    manifest: {
+      cliVersion: manifest.cliVersion,
+      coreToolCatalogDigest: manifest.coreToolCatalogDigest,
+      source: manifest.source,
+    },
+    nextAction: selectHostNextAction(findings),
     facets,
     findings,
     actions,
@@ -1181,7 +1578,7 @@ async function readRuntimeHealth(brokerUrl: string): Promise<HostRuntimeHealth> 
 }
 
 /** The real probes. Nothing here writes, starts or stops anything. */
-export function createHostInventoryDeps(input: { env?: NodeJS.ProcessEnv; home?: string } = {}): HostInventoryDeps {
+export function createHostInventoryDeps(input: { env?: NodeJS.ProcessEnv; home?: string; cwd?: string } = {}): HostInventoryDeps {
   const env = input.env ?? process.env;
   const home = input.home ?? homedir();
   const platform = process.platform;
@@ -1276,16 +1673,39 @@ export function createHostInventoryDeps(input: { env?: NodeJS.ProcessEnv; home?:
       return { executable: info.executable, realPath, version: info.version, commit: info.commit, checkout: info.source === "checkout" };
     },
     runtimeHealth: () => readRuntimeHealth(brokerUrl),
-    ledger: () => readManagedInstallsAt(support.managedInstallsPath),
+    ledger: () => readManagedInstallsAt(support.managedInstallsPath, true),
     ledgerPath: support.managedInstallsPath,
     expectedSupportDirectory: support.supportDirectory,
     serviceLabel: layout.serviceLabel,
     serviceDefinitionPath,
     brokerUrl,
+    hostManifest: () => loadHostManifest(),
+    nodeIdentity: () => inspectNodeIdentity({ supportDirectory: support.supportDirectory, env, home, platform }),
+    localAccount: () => readLocalAccountRecord(support.supportDirectory),
+    meshBridge: () => {
+      const rendezvous = resolveMeshRendezvousPublishConfig(env);
+      return {
+        desired: resolveMeshBridgeDesiredState({ supportDirectory: support.supportDirectory, env, home }),
+        extension: resolveMeshBridgeExtension(env),
+        credentialCheck: inspectMeshBridgeCredentialConfig(
+          support.supportDirectory,
+          rendezvous?.hostCredential ? rendezvous.url : undefined,
+        ),
+        overrideBin: env.OPENSCOUT_MESH_BRIDGE_BIN?.trim() || null,
+      };
+    },
+    sharedMcp: () => ({
+      optIn: readSharedMcpOptIn(support.supportDirectory),
+      path: sharedMcpOptInPath(support.supportDirectory),
+    }),
+    layeredConfig: () => loadLayeredConfig({
+      currentDirectory: input.cwd ?? process.cwd(),
+      env,
+    }),
   };
 }
 
 /** Inspect this host with the real probes. Read-only; never throws. */
-export async function loadHostInventory(input: { env?: NodeJS.ProcessEnv; home?: string } = {}): Promise<HostInventory> {
+export async function loadHostInventory(input: { env?: NodeJS.ProcessEnv; home?: string; cwd?: string } = {}): Promise<HostInventory> {
   return inspectHostInventory(createHostInventoryDeps(input));
 }

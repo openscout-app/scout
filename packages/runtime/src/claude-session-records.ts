@@ -43,6 +43,11 @@ export type ClaudeSessionRecord = {
   /** A background session's job id (`kind: "bg"`): `claude attach <jobId>` opens it in a terminal. */
   jobId?: string | null;
   /**
+   * The id of the host app's session that runs this process: the Claude
+   * desktop app's `local_…` id when `entrypoint` is `claude-desktop`.
+   */
+  hostSessionId?: string | null;
+  /**
    * The process runs, but the tmux pane its record names could not be shown to
    * hold it: another tmux server, a pane that is gone, or a process no longer
    * in the pane's foreground. The session is open; that pane is not a place to type.
@@ -132,6 +137,7 @@ export function parseClaudeSessionRecord(raw: string, recordPath: string): Claud
     updatedAt: numberField(record.updatedAt),
     waitingFor: typeof record.waitingFor === "string" ? record.waitingFor : null,
     jobId: typeof record.jobId === "string" && /^[A-Za-z0-9_-]{1,64}$/u.test(record.jobId) ? record.jobId : null,
+    hostSessionId: stringField(record.hostSessionId),
     recordPath,
   };
 }

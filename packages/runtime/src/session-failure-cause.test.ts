@@ -11,6 +11,7 @@ describe("session failure causes", () => {
   });
 
   test("every Claude and Codex adapter gets its own harness's fix", () => {
+    expect(classifySessionFailure("Not logged in", "claude-code", "worker")?.fix).toContain("scout providers login claude --on worker");
     expect(classifySessionFailure("Not logged in · Please run /login", "claude_stream_json")?.title).toBe("Claude login expired");
     expect(classifySessionFailure("401 Unauthorized: invalid access token", "codex_app_server")).toMatchObject({
       title: "Codex login expired",

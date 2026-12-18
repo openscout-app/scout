@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { createHostInventoryDeps, inspectHostInventory } from "../../lib/host/inventory.ts";
 
 import { createScoutCommandContext, type ScoutCommandContext } from "../context.ts";
 import {
@@ -6,7 +7,10 @@ import {
   parseUpdateArgs,
   resolveNpmPackageVersion,
   runUpdateCommand,
+  SCOUT_UPDATE_RECEIPT_SCHEMA,
   UPDATE_AVAILABLE_EXIT_CODE,
+  verifyPostRestartContinuity,
+  type ScoutUpdateReceipt,
 } from "./update.ts";
 
 afterEach(() => {
@@ -187,8 +191,9 @@ describe("scout update — arguments", () => {
 
   test("parses every supported flag", () => {
     expect(parseUpdateArgs(["--check", "-f", "--version=0.7.1", "--json"])).toEqual({
-      check: true, force: true, version: "0.7.1", help: false,
+      all: false, cliOnly: false, check: true, force: true, version: "0.7.1", help: false,
     });
+    expect(parseUpdateArgs(["--cli-only"]).cliOnly).toBe(true);
     expect(parseUpdateArgs(["--tag", "v0.7.1"]).version).toBe("v0.7.1");
     expect(() => parseUpdateArgs(["--version"])).toThrow("--version needs a version");
     expect(() => parseUpdateArgs(["--version", "--check"])).toThrow("--version needs a version");
@@ -200,5 +205,177 @@ describe("scout update — arguments", () => {
     const host = localHost();
     await expect(runUpdateCommand(context, [], { ...host.local, platform: "linux" }))
       .rejects.toThrow("only supported on macOS");
+  });
+});
+
+describe("coordinated updates", () => {
+  async function coordinated(platform: "linux" | "darwin" = "darwin") {
+    const host = localHost();
+    const inventory = await inspectHostInventory({
+      ...createHostInventoryDeps({ home: "/h" }), platform, serviceLabel: "app.openscout",
+      cli: () => ({ executable: "/h/.bun/install/global/node_modules/@openscout/scout/bin/scout", realPath: null,
+        version: "0.2.100", commit: null, checkout: false }),
+      exists: (path) => path === "/Applications/Scout.app",
+      listDirectory: () => [], processes: () => [], ledger: async () => [],
+      readBundle: () => ({ bundleId: "app.openscout.desktop", version: "1.0.0", build: null, executable: "Scout" }),
+      runtimeHealth: async () => { throw new Error("offline"); },
+    });
+    const deps = {
+      ...host.local, platform, inspect: async () => inventory,
+      fetch: async (url: string) => {
+        if (!url.endsWith("/desktop-release.json")) return host.local.fetch(url);
+        host.fetched.push(url);
+        return Response.json({ version: "1.1.0", url: "https://github.com/openscout-app/scout/releases/download/v1.1.0/Scout-1.1.0-arm64.dmg" });
+      },
+      updateDesktop: async (_context: ScoutCommandContext, path: string, version: string) => {
+        host.commands.push("desktop " + path);
+        inventory.facets.desktop.version = version;
+        return { action: "install" as const, status: "updated" as const, installed: version, target: version, bundlePath: path, message: "" };
+      },
+    };
+    return { ...host, deps, inventory };
+  }
+
+  test("--check --json reports both release targets without installing; --all verifies both", async () => {
+    const host = await coordinated();
+    const check = harness();
+    await runUpdateCommand(check.context, ["--check", "--json"], host.deps);
+    const report = JSON.parse(check.text());
+    expect(report.facets.computer).toBeDefined();
+    expect(report.parts.map((p: { status: string }) => p.status)).toEqual(["would-change", "skipped", "would-change"]);
+    expect(report.parts[2].target).toBe("1.1.0");
+    expect(host.commands).toEqual([]);
+    expect(process.exitCode).toBe(10);
+    const apply = harness();
+    await runUpdateCommand(apply.context, ["--all", "--json"], host.deps);
+    expect(host.commands).toEqual(["/h/.bun/bin/bun add -g @openscout/scout@0.2.101", "desktop /Applications/Scout.app"]);
+    expect(JSON.parse(apply.text()).parts[2].status).toBe("updated");
+    expect(process.exitCode).toBe(0);
+  });
+
+  test("npm follows its own prefix and missing Desktop never triggers a feed lookup", async () => {
+    const host = await coordinated();
+    const { cli, desktop } = host.inventory.facets;
+    cli.source = "npm";
+    cli.path = "/prefix/lib/node_modules/@openscout/scout/bin/scout";
+    desktop.install = "missing";
+    let version = cli.version;
+    const path = "/prefix/lib/node_modules/@openscout/scout/package.json";
+    host.deps.all.readFile = (file) => file === path ? JSON.stringify({ version }) : null;
+    host.deps.all.run = (cmd, args) => {
+      host.commands.push([cmd, ...args].join(" "));
+      version = "0.2.101";
+      return { status: 0, stdout: "", stderr: "" };
+    };
+    await runUpdateCommand(harness().context, ["--all"], host.deps);
+    expect(host.commands).toEqual(["npm install -g --prefix /prefix @openscout/scout@0.2.101"]);
+    expect(host.fetched).toHaveLength(1);
+    expect(process.exitCode).toBe(0);
+  });
+
+  test("Linux updates core only; checkout and Homebrew never call a package installer", async () => {
+    const host = await coordinated("linux");
+    for (const source of ["checkout", "brew"] as const) {
+      host.inventory.facets.cli.source = source;
+      const { context, text } = harness();
+      await runUpdateCommand(context, ["--all"], host.deps);
+      expect(text()).toContain(source === "brew" ? "brew upgrade scout" : "--force");
+      expect(text()).toContain("not-applicable");
+    }
+    expect(host.commands).toEqual([]);
+    host.inventory.facets.cli.source = "bun";
+    await runUpdateCommand(harness().context, ["--all"], host.deps);
+    expect(host.commands).toEqual(["/h/.bun/bin/bun add -g @openscout/scout@0.2.101"]);
+    expect(host.fetched).toHaveLength(1);
+  });
+
+  test("bare `scout update` updates installed Desktop by default, reconciles bundled extensions, and writes a receipt", async () => {
+    const host = await coordinated();
+    const receipts: ScoutUpdateReceipt[] = [];
+    let reconcileCalls = 0;
+    const apply = harness();
+    await runUpdateCommand(apply.context, ["--json"], {
+      ...host.deps,
+      reconcileExtensions: ({ dryRun }) => {
+        reconcileCalls += 1;
+        expect(dryRun).toBe(false);
+        return [{
+          name: "mesh",
+          status: "updated",
+          sourceDir: "/bundled/mesh",
+          expectedDigest: "aaa",
+          installedDigest: "aaa",
+        }];
+      },
+      writeReceipt: (receipt) => {
+        receipts.push(receipt);
+        return "/h/.openscout/state/update-receipts/20261217-000000.json";
+      },
+      now: () => new Date("2026-12-17T00:00:00Z"),
+    });
+
+    expect(process.exitCode).toBe(0);
+    expect(reconcileCalls).toBe(1);
+    expect(host.commands).toEqual([
+      "/h/.bun/bin/bun add -g @openscout/scout@0.2.101",
+      "desktop /Applications/Scout.app",
+    ]);
+    const report = JSON.parse(apply.text());
+    expect(report.parts[2].status).toBe("updated");
+    expect(report.extensions).toHaveLength(1);
+    expect(report.extensions[0].status).toBe("updated");
+    expect(report.receiptPath).toBe("/h/.openscout/state/update-receipts/20261217-000000.json");
+    expect(receipts).toHaveLength(1);
+    expect(receipts[0]).toMatchObject({
+      schema: SCOUT_UPDATE_RECEIPT_SCHEMA,
+      target: "0.2.101",
+      ok: true,
+    });
+  });
+
+  test("post-restart continuity mismatch fails the update and records mismatches in the receipt", async () => {
+    const host = await coordinated();
+    const snapshots = [
+      { nodeId: "node-alpha", keyId: "key-1", storePath: "/h/.openscout/state", messageCount: 42 },
+      { nodeId: "node-beta", keyId: "key-1", storePath: "/h/.openscout/state", messageCount: 10 },
+    ];
+    let probeIndex = 0;
+    const receipts: ScoutUpdateReceipt[] = [];
+    const apply = harness();
+    await runUpdateCommand(apply.context, ["--json"], {
+      ...host.deps,
+      readContinuity: async () => snapshots[probeIndex++] ?? snapshots[1]!,
+      writeReceipt: (receipt) => {
+        receipts.push(receipt);
+        return "/h/.openscout/state/update-receipts/failed.json";
+      },
+    });
+
+    expect(process.exitCode).toBe(1);
+    const report = JSON.parse(apply.text());
+    expect(report.continuity.ok).toBe(false);
+    expect(report.continuity.mismatches).toEqual([
+      "nodeId changed (node-alpha -> node-beta)",
+      "messageCount regressed (42 -> 10)",
+    ]);
+    expect(report.parts[1].status).toBe("failed");
+    expect(report.parts[1].message).toContain("Post-restart continuity check failed");
+    expect(receipts[0]?.ok).toBe(false);
+  });
+
+  test("verifyPostRestartContinuity detects identity, store, and message regressions", () => {
+    const ok = verifyPostRestartContinuity(
+      { nodeId: "n1", keyId: "k1", storePath: "/s", messageCount: 100 },
+      { nodeId: "n1", keyId: "k1", storePath: "/s", messageCount: 105 },
+    );
+    expect(ok.ok).toBe(true);
+    expect(ok.mismatches).toEqual([]);
+
+    const bad = verifyPostRestartContinuity(
+      { nodeId: "n1", keyId: "k1", storePath: "/s1", messageCount: 100 },
+      { nodeId: "n2", keyId: "k2", storePath: "/s2", messageCount: 99 },
+    );
+    expect(bad.ok).toBe(false);
+    expect(bad.mismatches).toHaveLength(4);
   });
 });

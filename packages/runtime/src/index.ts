@@ -7,6 +7,10 @@ export * from "./work-evidence.js";
 export * from "./host-resource-leases.js";
 export * from "./work-step-runner.js";
 export * from "./vercel-board/design-sweep.js";
+export * from "./board-store/index.js";
+export * from "./share-store/index.js";
+export * from "./lineage/index.js";
+export * from "./presence-fleet/index.js";
 export * from "./broker-work-sweeps.js";
 export {
   WorkLifecycleError,
@@ -20,10 +24,13 @@ export * from "./service.js";
 export * from "./broker.js";
 export * from "./mesh-bridge-supervisor.js";
 export * from "./sqlite-store.js";
+export * from "./terminal-session-intake.js";
 export * from "./mesh-discovery.js";
 export * from "./mesh-forwarding.js";
 export * from "./mesh-peer-client.js";
 export * from "./mesh-approvals.js";
+export * from "./mesh-project-resolution.js";
+export * from "./broker-provider-quota-read.js";
 export * from "./mesh-rendezvous.js";
 export * from "./node-identity.js";
 export * from "./post-quantum-policy.js";
@@ -66,12 +73,15 @@ export * from "./home-migrate.js";
 export * from "./scout-agent-cards.js";
 export * from "./user-config.js";
 export * from "./user-config-fields.js";
+export * from "./execute-operations.js";
+export * from "./execute-profile-operations.js";
 export * from "./crew.js";
 export * from "./settings-catalog.js";
 export * from "./settings-service.js";
 export * from "./harness-model-preferences.js";
 export * from "./runtime-list-preferences.js";
 export * from "./local-config.js";
+export * from "./layered-config.js";
 export * from "./open-scout-network.js";
 export * from "./thread-events.js";
 export * from "./mobile-push.js";
@@ -169,6 +179,7 @@ export {
   EMPTY_ANTIGRAVITY_PERMISSION_RULES,
   defaultAntigravityPermissionSettingsPaths,
   isAllowedByAntigravityPermissionRules,
+  isRestrictedByAntigravityPermissionRules,
   parseAntigravityPermissionRule,
   readAntigravityPermissionRulesFromPaths,
   type AntigravityPermissionRules,
@@ -215,4 +226,5 @@ export * from "./broker-a2a-posture.js";
 export * from "./broker-a2a-delivery-worker.js";
 export { meshBridgeCredentialSource, readMeshBridgeCredential, type MeshBridgeCredential } from "./mesh-bridge-credential.js";
 export { isMeshBridgeCredentialAudience } from "./mesh-bridge-config.js";
+export * from "./account-record.js";
 export * from "./harness-adapter/index.js";

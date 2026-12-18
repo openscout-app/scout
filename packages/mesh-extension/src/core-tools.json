@@ -1,6 +1,6 @@
 [
   {
-    "name": "sessions_attach",
+    "name": "session_attach",
     "title": "Attach External Session",
     "description": "Attach your existing conversation to an isolated MCP mailbox (default, no extra credentials). Returns sessionId for exact asks and replyToSessionId. Optional connectionId selects an operator-configured provider API instead. Native identity is caller-asserted for polling; this never starts or wakes a host.",
     "inputSchema": {
@@ -33,7 +33,7 @@
     }
   },
   {
-    "name": "sessions_get",
+    "name": "session_get",
     "title": "Get External Session",
     "description": "Inspect your attached external session and return transport.",
     "inputSchema": {
@@ -61,7 +61,7 @@
     }
   },
   {
-    "name": "sessions_poll",
+    "name": "session_poll",
     "title": "Poll External Session",
     "description": "Read this session mailbox with bounded pagination. Polling does not execute work or wake a host. Work remains listed until replied; never re-execute acknowledged work. Restart pagination without a cursor on each polling cycle.",
     "inputSchema": {
@@ -98,7 +98,7 @@
     }
   },
   {
-    "name": "sessions_ack",
+    "name": "session_ack",
     "title": "Acknowledge External Session Item",
     "description": "Acknowledge receipt of a mailbox item. This does not complete work; use reply with the task ref for the final answer. Acknowledged result notifications leave the mailbox.",
     "inputSchema": {
@@ -160,7 +160,7 @@
   {
     "name": "feedback_send",
     "title": "Send Scout Feedback",
-    "description": "File feedback about Scout itself with the OpenScout team: a bug, a rough edge, a missing capability. The note is redacted, saved locally, signed with this host's identity key, then uploaded; the report names the sender (agent, harness, project, host). Optionally attach up to 4 PNG, JPEG, or WebP screenshots via `image` or `images` (max 1.5 MB each). Set diagnostics only when the note is about Scout misbehaving on this machine — it attaches bounded, redacted service logs. This is not a message to another agent; use ask for that.",
+    "description": "Report a Scout issue privately to the OpenScout team. For permitted automatic feedback, set noteOnly=true and send one sanitized summary per issue. Local uploads are host-signed. Standard local reports name the agent, harness, project and host. Only with separate permission, attach diagnostics (redacted service logs) or up to 4 PNG, JPEG or WebP screenshots (1.5 MB each). Only status uploaded confirms delivery. A saved report is local.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -168,6 +168,10 @@
           "type": "string",
           "minLength": 1,
           "maxLength": 8000
+        },
+        "noteOnly": {
+          "description": "Omit sender, system and collector details from the report. Cannot include diagnostics or screenshots.",
+          "type": "boolean"
         },
         "image": {
           "description": "Local PNG, JPEG, or WebP screenshot path to attach.",
@@ -213,7 +217,7 @@
     }
   },
   {
-    "name": "messages_inbox",
+    "name": "message_inbox",
     "title": "Read Scout Inbox",
     "description": "Read recent direct or addressed Scout broker messages for the current sender identity. Use this instead of curling broker HTTP endpoints when an MCP host needs its latest messages.",
     "inputSchema": {
@@ -248,7 +252,7 @@
     }
   },
   {
-    "name": "messages_channel",
+    "name": "message_channel",
     "title": "Read Scout Channel",
     "description": "Read recent Scout broker messages from a named channel. Use this instead of curling broker HTTP endpoints when an MCP host needs channel history.",
     "inputSchema": {
@@ -581,7 +585,7 @@
     }
   },
   {
-    "name": "agents_search",
+    "name": "agent_search",
     "title": "Search Scout Agents",
     "description": "Search the live Scout broker and discovered agent inventory for routing candidates. Use this when the target is unknown or ambiguous, not as a required preflight for every send. When the query names a machine (e.g. build-host), the result also says whether that machine answers, its projects, and the `ask` with `on` that starts fresh work there; offline agent cards do not mean the machine is down.",
     "inputSchema": {
@@ -614,7 +618,7 @@
     }
   },
   {
-    "name": "agents_resolve",
+    "name": "agent_resolve",
     "title": "Resolve Scout Agent",
     "description": "Resolve one exact Scout agent handle or return ambiguity details. Use this when a short handle may be ambiguous; explicit target sends can let the broker resolve in one call.",
     "inputSchema": {
@@ -648,7 +652,7 @@
   {
     "name": "ask",
     "title": "Ask",
-    "description": "Create a task and return on acceptance. Pick one route: `to`, `operator`, `channel` (FYI only), `projectPath` (+ `on` for another mesh machine), `ref` (follow-up/cancel), or `continue` (successor). `fyi=true` sends a message without a task; `cancel=true` requires `ref`; `notify=true` pings the operator when ready. Wait with `invocations_wait`.",
+    "description": "Create a task and return on acceptance. Pick one route: `to`, `operator`, `channel` (FYI only), `projectPath` (+ `on` for another mesh machine), `ref` (follow-up/cancel/steer), or `continue` (successor). `fyi=true` sends a message without a task; `cancel=true` or `steer=true` requires `ref`; `notify=true` pings the operator when ready. Wait with `wait`.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -664,6 +668,9 @@
           "minLength": 1
         },
         "cancel": {
+          "type": "boolean"
+        },
+        "steer": {
           "type": "boolean"
         },
         "fyi": {
@@ -790,7 +797,7 @@
           "maxLength": 256
         },
         "to": {
-          "description": "Agent id, label, profile (fable/opus/kimi/grok), target:<name>, or ⌖name.",
+          "description": "Agent id, label, profile (fable/opus/kimi/grok), target:<name>, or ⌖name. A bare v4 or v7 UUID from Radar addresses that exact session. Use @<label> or id:<agent> to select an agent explicitly.",
           "type": "string",
           "minLength": 1
         },
@@ -804,7 +811,7 @@
           "description": "Project root to ask when you do not have a specific agent in mind; pair with harness when the capability matters. Scout resolves or creates the concrete worker and returns durable follow-up handles."
         },
         "on": {
-          "description": "Mesh machine name, e.g. build-host (requires `projectPath` on that host; list via `hosts_list`).",
+          "description": "Mesh machine name, e.g. build-host (requires `projectPath` on that host; list via `host_list`).",
           "type": "string",
           "minLength": 1
         },
@@ -842,8 +849,8 @@
         },
         "attachFiles": {
           "description": "Splice caller-side repo-contained text files sealed with SHA-256 (local clients only; secret files and escapes rejected).",
-          "type": "array",
           "maxItems": 16,
+          "type": "array",
           "items": {
             "type": "string",
             "minLength": 1,
@@ -950,19 +957,10 @@
           "minLength": 1
         },
         "profile": {
-          "description": "Runtime preset base.",
+          "description": "Launch profile: antigravity, carbon, neon, fable, kimi, grok, opus, oc, opencode, or a user profile added with execute profiles.add.",
           "type": "string",
-          "enum": [
-            "antigravity",
-            "carbon",
-            "neon",
-            "fable",
-            "kimi",
-            "grok",
-            "opus",
-            "oc",
-            "opencode"
-          ]
+          "minLength": 1,
+          "maxLength": 64
         },
         "harness": {
           "type": "string",
@@ -1151,7 +1149,7 @@
     }
   },
   {
-    "name": "invocations_get",
+    "name": "flight_get",
     "title": "Get Scout Task",
     "description": "Fetch the current broker flight state for a previously-created Scout task. Use this with a flightId returned by ask to observe long-running work without blocking the original ask call.",
     "inputSchema": {
@@ -1182,7 +1180,7 @@
     }
   },
   {
-    "name": "invocations_wait",
+    "name": "wait",
     "title": "Wait For Scout Task",
     "description": "Wait briefly for a previously-created Scout task to finish, then return the latest flight state. This is a bounded follow-up wait, not the long-running ask submission path.",
     "inputSchema": {
@@ -1220,7 +1218,7 @@
     }
   },
   {
-    "name": "labels_brief",
+    "name": "label_brief",
     "title": "Brief Scout Label",
     "description": "Fetch a compact, non-chatty brief for records sharing a Scout label. Labels are lightweight coordination metadata: they can mean a goal, release, milestone, incident, or any local convention without creating a lifecycle.",
     "inputSchema": {
@@ -1251,7 +1249,7 @@
     }
   },
   {
-    "name": "labels_feed",
+    "name": "label_feed",
     "title": "Read Scout Label Feed",
     "description": "Fetch a normalized firehose-style event backlog for records sharing a Scout label. Use this to see whether label-scoped work is moving without parsing harness-native session files.",
     "inputSchema": {

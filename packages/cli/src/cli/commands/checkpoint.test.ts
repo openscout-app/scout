@@ -257,6 +257,8 @@ describe("scout checkpoint CLI", () => {
     const { repoDir, currentHead } = createTempGitRepo();
     const sockPath = join(repoDir, "..", "broker.sock");
     const savedBrokerUrl = process.env.OPENSCOUT_BROKER_URL;
+    const savedBrokerPort = process.env.OPENSCOUT_BROKER_PORT;
+    const savedFetch = globalThis.fetch;
     const savedSocketPath = process.env.OPENSCOUT_BROKER_SOCKET_PATH;
 
     let capturedPath: string | undefined;
@@ -278,8 +280,11 @@ describe("scout checkpoint CLI", () => {
     });
 
     try {
-      process.env.OPENSCOUT_BROKER_URL = "https://192.0.2.10:43110";
+      // Never fall back to an installed runtime if a local config selects a different port.
+      process.env.OPENSCOUT_BROKER_PORT = "1";
+      process.env.OPENSCOUT_BROKER_URL = "http://127.0.0.1:1";
       process.env.OPENSCOUT_BROKER_SOCKET_PATH = sockPath;
+      globalThis.fetch = (() => { throw new Error("checkpoint must use its fixture socket"); }) as unknown as typeof fetch;
 
       const out: string[] = [];
       const context = createScoutCommandContext({
@@ -331,6 +336,9 @@ describe("scout checkpoint CLI", () => {
       );
     } finally {
       server.stop(true);
+      globalThis.fetch = savedFetch;
+      if (savedBrokerPort === undefined) delete process.env.OPENSCOUT_BROKER_PORT;
+      else process.env.OPENSCOUT_BROKER_PORT = savedBrokerPort;
       if (savedBrokerUrl === undefined) delete process.env.OPENSCOUT_BROKER_URL;
       else process.env.OPENSCOUT_BROKER_URL = savedBrokerUrl;
       if (savedSocketPath === undefined) delete process.env.OPENSCOUT_BROKER_SOCKET_PATH;

@@ -64,6 +64,32 @@ describe("buildManagedAgentEnvironment", () => {
     expect(env.TRACEPARENT).toBe(header);
     expect(env.TRACESTATE).toBe("scout=1");
   });
+
+  test("strips mesh HTTPS OPENSCOUT_BROKER_URL from prod broker env while keeping explicit loopback overrides", () => {
+    const meshSpawn = buildManagedAgentEnvironment({
+      agentName: "dewey.node.workspace",
+      currentDirectory: "/tmp/worktrees/feature-x",
+      baseEnv: {
+        OPENSCOUT_INSTANCE: "prod",
+        OPENSCOUT_BROKER_PORT: "43110",
+        OPENSCOUT_BROKER_URL: "https://192.0.2.10:43110",
+      },
+    });
+    expect(meshSpawn.OPENSCOUT_BROKER_URL).toBeUndefined();
+    expect(meshSpawn.OPENSCOUT_BROKER_PORT).toBe("43110");
+    expect(meshSpawn.OPENSCOUT_CLIENT_INSTANCE).toBe("prod");
+
+    const localOverride = buildManagedAgentEnvironment({
+      agentName: "dewey.node.workspace",
+      currentDirectory: "/tmp/worktrees/feature-x",
+      baseEnv: {
+        OPENSCOUT_INSTANCE: "prod",
+        OPENSCOUT_BROKER_PORT: "45555",
+        OPENSCOUT_BROKER_URL: "http://127.0.0.1:45555",
+      },
+    });
+    expect(localOverride.OPENSCOUT_BROKER_URL).toBe("http://127.0.0.1:45555");
+  });
 });
 
 describe("buildManagedAgentShellExports", () => {

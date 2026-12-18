@@ -3,8 +3,8 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { DeliveryIntent, InboxItem } from "@openscout/protocol";
-import { FileBackedBrokerJournal } from "./broker-journal.js";
-import { BrokerDurableStore } from "./broker-durable-store.js";
+import { SpineFixture } from "./test-helpers/spine-fixture.js";
+import { TestWriter } from "./test-helpers/spine-fixture.js";
 import { BrokerDeliveryStore } from "./broker-delivery-store.js";
 import { BrokerDeliveryHttpService } from "./broker-delivery-http-service.js";
 
@@ -16,9 +16,9 @@ const delivery = (overrides: Partial<DeliveryIntent> = {}): DeliveryIntent => ({
 });
 
 async function openStore(path: string, clock: { now: number }) {
-  const journal = new FileBackedBrokerJournal(path);
-  await journal.load();
-  const durableStore = new BrokerDurableStore({ journal, projection: { async applyEntries() { return []; } }, threadEvents: { publish() {} } });
+  const journal = new SpineFixture(path);
+
+  const durableStore = new TestWriter({ journal, projection: { async applyEntries() { return []; } }, threadEvents: { publish() {} } });
   const warnings: string[] = [];
   const store = new BrokerDeliveryStore({ journal, durableStore, nodeId: "local", createEventId: () => "event", publishEvent() {}, now: () => clock.now, warn: message => warnings.push(message) });
   const service = new BrokerDeliveryHttpService({

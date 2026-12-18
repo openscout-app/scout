@@ -9,6 +9,13 @@
 
 import { redactSecrets } from "./redact.js";
 import { revokeHookAllowCache } from "../hook-allow-cache.js";
+import { randomUUID } from "node:crypto";
+import {
+  DEFAULT_CHAIN_GRANT_LEVEL,
+  isChainGrantLevel,
+  parseChainGrants,
+  type ChainGrant,
+} from "./chain-grants.js";
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { gunzipSync } from "node:zlib";
 import { dirname, isAbsolute, resolve, sep } from "node:path";
@@ -638,6 +645,89 @@ export function setPermissionMode(
     reason,
   }, auditPath);
   return readPermissionMode(path);
+}
+
+/* ── chain grants ──────────────────────────────────────────────────────── */
+
+/** The chain grants in the policy file, as written. Whether each still applies needs the runtime: see `chainGrantEndedReason`. */
+export function readChainGrants(path = continuationPolicyPath()): ChainGrant[] {
+  return loadContinuationPolicy(path).chains ?? [];
+}
+
+function auditChainChange(
+  outcome: "chain-granted" | "chain-revoked" | "chain-stopped",
+  grant: ChainGrant,
+  reason: string,
+  auditPath: string,
+  now: number,
+): void {
+  appendContinuationAudit({
+    at: now, outcome, via: "operator",
+    rule: `chain:${grant.id}`, list: "chain", ruleScope: "policy",
+    level: grant.level, grant: `chain:${grant.id}`, grantedBy: grant.grantedBy, chain: [grant.agentId], agentId: grant.agentId,
+    ...(grant.sessionId ? { sessionId: grant.sessionId } : {}),
+    command: null, risk: "none", keys: null, source: "rules", reason,
+  }, auditPath);
+}
+
+/**
+ * Approves, ahead of time, the requests of `agentId` and of every agent it
+ * asks. One grant per orchestrator: a new grant replaces the old one. Only
+ * the operator calls this; the grant names them, and they answer for it.
+ */
+export function grantChain(
+  input: { agentId: unknown; level?: unknown; grantedBy: string; sessionId?: string; expiresAt?: number },
+  path = continuationPolicyPath(),
+  auditPath = continuationAuditPath(),
+  now = Date.now(),
+  createId: () => string = () => `chain-${randomUUID().slice(0, 8)}`,
+): ChainGrant {
+  const agentId = typeof input.agentId === "string" ? input.agentId.trim() : "";
+  if (!agentId) throw new PermissionRuleError("agentId is required");
+  const level = input.level === undefined ? DEFAULT_CHAIN_GRANT_LEVEL : input.level;
+  if (!isChainGrantLevel(level)) throw new PermissionRuleError("level must be workspace, unattended or silent");
+  if (input.expiresAt !== undefined && (!Number.isFinite(input.expiresAt) || input.expiresAt <= now)) {
+    throw new PermissionRuleError("expiresAt must be in the future");
+  }
+  const grant: ChainGrant = {
+    id: createId(), agentId, level, grantedBy: input.grantedBy, grantedAt: now,
+    ...(input.sessionId ? { sessionId: input.sessionId } : {}),
+    ...(input.expiresAt !== undefined ? { expiresAt: input.expiresAt } : {}),
+  };
+  const raw = readPolicyForWrite(path);
+  const kept = parseChainGrants(raw.chains).filter((entry) => entry.agentId !== agentId);
+  writePolicyFile(path, { ...raw, chains: [...kept, grant] });
+  auditChainChange("chain-granted", grant,
+    `${grant.grantedBy} granted ${grant.level} to the chain of ${agentId}${grant.sessionId ? ` while session ${grant.sessionId} runs` : ""}`
+      + (grant.expiresAt !== undefined ? ` until ${new Date(grant.expiresAt).toISOString()}` : ""),
+    auditPath, now);
+  return grant;
+}
+
+/**
+ * Ends a chain grant. The chain's next request goes to the operator again;
+ * approvals already made stay in the record under the grant. `stopped` marks
+ * a revoke that came with a stop of the chain's sessions.
+ */
+export function revokeChain(
+  input: { id: unknown; revokedBy: string; stopped?: boolean },
+  path = continuationPolicyPath(),
+  auditPath = continuationAuditPath(),
+  now = Date.now(),
+): ChainGrant {
+  const id = typeof input.id === "string" ? input.id.trim() : "";
+  const raw = readPolicyForWrite(path);
+  const grants = parseChainGrants(raw.chains);
+  const grant = grants.find((entry) => entry.id === id);
+  if (!grant) throw new PermissionRuleError(`no chain grant ${id || "(empty id)"}`);
+  const kept = grants.filter((entry) => entry.id !== id);
+  const next = { ...raw };
+  if (kept.length) next.chains = kept;
+  else delete next.chains;
+  writePolicyFile(path, next);
+  auditChainChange(input.stopped ? "chain-stopped" : "chain-revoked", grant,
+    `${input.revokedBy} ${input.stopped ? "stopped" : "revoked"} the chain grant of ${grant.agentId}`, auditPath, now);
+  return grant;
 }
 
 export type PermissionClassifierUpdateInput = {

@@ -59,16 +59,16 @@ this digest does not add wire fields or assert Poppy compatibility.
 | Need | Tool |
 |---|---|
 | identify sender | `whoami` |
-| resolve ambiguous target | `agents_resolve` |
+| resolve ambiguous target | `agent_resolve` |
 | broker-native messages/status/errors | `broker_feed` |
 | observed harness activity | `tail_events` |
 | message/update | `ask` with `fyi: true` |
 | work/requested reply | `ask` |
 | project/capability known, agent unknown | `ask({ projectPath, harness })` |
-| inspect flight | `invocations_get` |
-| bounded follow-up wait | `invocations_wait` |
+| inspect flight | `flight_get` |
+| bounded follow-up wait | `wait` |
 | work progress/waiting/review/done | `work_update` |
-| session lifecycle | future `sessions_start`, `sessions_attach`, `sessions_inspect`, `sessions_stop` |
+| session lifecycle | future `sessions_start`, `session_attach`, `sessions_inspect`, `sessions_stop` |
 
 Card/session creation belongs to the pro integration layer for hosts and
 Scout-native agents that intentionally manage identity infrastructure. Core

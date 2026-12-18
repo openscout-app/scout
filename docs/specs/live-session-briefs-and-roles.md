@@ -24,7 +24,7 @@ Wire types are in
 
 | Read | HTTP | CLI | MCP |
 | --- | --- | --- | --- |
-| Fleet | `GET /v1/observed-sessions/radar` | `scout radar [--project <path>] [--active] [--limit <n>] [--json]` | `sessions_radar` `{ project?, activeOnly?, limit? }` |
+| Fleet | `GET /v1/observed-sessions/radar` | `scout radar [--project <path>] [--active] [--limit <n>] [--json]` | `session_radar` `{ project?, activeOnly?, limit? }` |
 | One session | `GET /v1/observed-sessions/brief` | `scout peek <ref> [--harness <h>] [--node <id>] [--json]` | `session_peek` `{ ref?, nodeId?, harness?, nativeSessionId? }` |
 | Wait | (client polls `brief`) | `scout peek <ref> --watch --until idle\|changed\|blocked [--timeout <sec>]` | — |
 
@@ -153,7 +153,7 @@ wait breaks off, it prints the task to wait on.
 ### The grounding rule
 
 **`memory.md` holds decisions and the arc. `scout radar` and `scout peek`
-(MCP `sessions_radar` and `session_peek`) supply the live facts, on every
+(MCP `session_radar` and `session_peek`) supply the live facts, on every
 wake.**
 
 On each wake, a role:
