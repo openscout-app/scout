@@ -16,7 +16,8 @@ import { createMeshPeerFetch, isMeshPeerTrustError, type MeshPeerFetch } from "@
 import { resolveScoutBrokerUrl } from "../broker/service.ts";
 import { resolveScoutMachines } from "./machine-selector.ts";
 
-export const RECENT_TIMEOUT_MS = 3_000;
+export const RECENT_TIMEOUT_MS = 1_500;
+const STALE_PEER_SKIP_MS = 60 * 60_000;
 export const RECENT_SCOPE = "Node-state only: sessions and work must belong to a home agent; sessions without an agent are out of scope. Sessions have no timestamp.";
 const NODE_STATE_PATH = "/v1/mesh/node-state";
 
@@ -315,6 +316,17 @@ export async function loadMachineNodeStates(
     if (!options.machine && !identity.local && isDormantMeshNode(node)) {
       const days = Math.floor((Date.now() - (node.lastSeenAt ?? node.registeredAt ?? 0)) / 86_400_000);
       return { ...identity, status: "unavailable", error: `dormant: last seen ${days} days ago; probe it with scout hosts ${node.name ?? node.id}` };
+    }
+    if (
+      !options.machine &&
+      !options.all &&
+      !identity.local &&
+      typeof node.lastSeenAt === "number" &&
+      Number.isFinite(node.lastSeenAt) &&
+      Date.now() - node.lastSeenAt > STALE_PEER_SKIP_MS
+    ) {
+      const hours = Math.max(1, Math.floor((Date.now() - node.lastSeenAt) / 3_600_000));
+      return { ...identity, status: "unavailable", error: `stale: last seen ${hours}h ago; probe it with scout hosts ${node.name ?? node.id}` };
     }
     try {
       const report = await withinDeadline(timeoutMs, async (signal) => {

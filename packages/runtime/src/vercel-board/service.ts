@@ -1980,6 +1980,33 @@ export class BrokerVercelBoardService {
     return this.live.get(connectionId)?.transport;
   }
 
+  /** Lightweight connection summaries without SQLite mirror/custody counts or agent-route resolution. */
+  async connectionSummaries(): Promise<Array<Pick<VercelBoardConnectionStatus, "id" | "url" | "transport" | "state">>> {
+    const configs = await this.file.list();
+    const seen = new Set<string>();
+    const out: Array<Pick<VercelBoardConnectionStatus, "id" | "url" | "transport" | "state">> = [];
+    for (const config of configs) {
+      seen.add(config.id);
+      const live = this.live.get(config.id);
+      out.push({
+        id: config.id,
+        url: config.url,
+        transport: config.transport,
+        state: live ? live.state : "stopped",
+      });
+    }
+    for (const live of this.live.values()) {
+      if (seen.has(live.config.id)) continue;
+      out.push({
+        id: live.config.id,
+        url: live.config.url,
+        transport: live.config.transport,
+        state: live.state,
+      });
+    }
+    return out;
+  }
+
   async status(connectionId?: string): Promise<VercelBoardConnectionStatus[]> {
     const configs = await this.file.list();
     const seen = new Set<string>();

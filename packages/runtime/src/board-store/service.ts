@@ -50,7 +50,9 @@ export interface BoardStoreProviderServiceOptions {
   operatorPrincipal: string;
   database: ControlPlaneSqliteTransactionalDatabase;
   stateDirectory: string;
-  remoteBoards?: Pick<BrokerVercelBoardService, "status" | "transportFor">;
+  remoteBoards?: Pick<BrokerVercelBoardService, "status" | "transportFor"> & {
+    connectionSummaries?: BrokerVercelBoardService["connectionSummaries"];
+  };
   localAgents?: () => readonly VercelBoardLocalAgent[];
   now?: () => number;
 }
@@ -112,17 +114,21 @@ export class BoardStoreProviderService {
     this.cachedConfig = config;
   }
 
-  private async remoteConnections(): Promise<VercelBoardConnectionStatus[]> {
-    if (!this.options.remoteBoards) return [];
-    return this.options.remoteBoards.status().catch(() => []);
+  private async remoteConnections(): Promise<Array<Pick<VercelBoardConnectionStatus, "id" | "url" | "transport" | "state">>> {
+    const remoteBoards = this.options.remoteBoards;
+    if (!remoteBoards) return [];
+    const reader = remoteBoards.connectionSummaries
+      ? () => remoteBoards.connectionSummaries!()
+      : () => remoteBoards.status();
+    return reader().catch(() => []);
   }
 
   /** A named connection is the only acceptable one: another board holds other people's work. */
   private pickRemoteConnection(
-    connections: readonly VercelBoardConnectionStatus[],
+    connections: readonly Pick<VercelBoardConnectionStatus, "id" | "url" | "transport" | "state">[],
     kind: "cloud" | "vercel",
     preferredConnectionId?: string,
-  ): VercelBoardConnectionStatus | undefined {
+  ): Pick<VercelBoardConnectionStatus, "id" | "url" | "transport" | "state"> | undefined {
     const wantedTransport = kind === "vercel" ? "vercel_api" : "protocol";
     const matching = connections.filter((c) => c.transport === wantedTransport);
     if (preferredConnectionId !== undefined) return matching.find((c) => c.id === preferredConnectionId);
