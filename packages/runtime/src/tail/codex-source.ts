@@ -5,7 +5,7 @@ import { basename, dirname, join, resolve } from "node:path";
 import { discoveryDirectoryEntries } from "./discovery-directory.js";
 import { isCodexGuardianReview } from "@openscout/agent-sessions/adapters/codex/topology";
 import { classifyCodexPrompt } from "@openscout/agent-sessions/adapters/codex/prompt-markup";
-import { compactClassifiedPrompt, type ClassifiedPrompt } from "@openscout/agent-sessions";
+import { codexTaskCompleteError, compactClassifiedPrompt, type ClassifiedPrompt } from "@openscout/agent-sessions";
 
 import { resolveOpenScoutSupportPaths } from "../support-paths.js";
 import {
@@ -566,7 +566,11 @@ function summarizeCodex(entryType: string, payloadType: string, payload: Record<
   }
   if (entryType === "event_msg") {
     if (payloadType === "task_started") return "task started";
-    if (payloadType === "task_complete") return "task complete";
+    if (payloadType === "task_complete") {
+      const error = codexTaskCompleteError(payload);
+      return error ? clip(`task failed · ${error}`) : "task complete";
+    }
+    if (payloadType === "error") return clip(`error · ${stringifyValue(payload.message)}`);
     if (payloadType === "turn_aborted") return `turn aborted · ${stringifyValue(payload.reason)}`;
     if (payloadType === "token_count") {
       const info = metadataRecord(payload.info);
