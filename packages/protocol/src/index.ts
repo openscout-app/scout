@@ -129,6 +129,7 @@ export * from "./posts.js";
 export * from "./desk.js";
 export * from "./feed-work.js";
 export * from "./access-evaluator.js";
+export * from "./shares.js";
 export * from "./access-evaluator-cases.js";
 export * from "./turn-credentials.js";
 export * from "./workload-grant.js";

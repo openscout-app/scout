@@ -36,16 +36,21 @@ export const TRPC_UPGRADE_ROUTE = "GET /trpc";
  * TRPC_UPGRADE_ROUTE allowlist entry, which the inventory test exempts).
  */
 const MESH_ROUTE_MATRIX: Record<string, MeshRouteTier> = {
+  "GET /v1/access/readiness": "local",
   "GET /v1/board/channels": "local",
   "GET /v1/board/messages": "local",
   "GET /v1/board/presence": "local",
   "GET /v1/board/provider": "local",
   "GET /v1/board/tasks": "local",
+  "GET /v1/shares": "local",
   "POST /v1/board/claim": "local",
   "POST /v1/board/messages": "local",
   "POST /v1/board/provider": "local",
   "POST /v1/board/settle": "local",
   "POST /v1/board/tasks": "local",
+  "POST /v1/shares": "local",
+  "POST /v1/shares/evaluate": "local",
+  "POST /v1/shares/revoke": "local",
   "GET /v1/integrations/vercel-board/dispatcher": "local",
   "GET /v1/integrations/vercel-board/boards": "local",
   "GET /v1/integrations/vercel-board/handoffs": "local",

@@ -13,6 +13,7 @@ import { brokerAttributionRequiresOperator, brokerPersonActorIds, withMeshPeerKe
 import { BrokerWorkRetryService } from "./broker-work-retry.js";
 import { BrokerVercelBoardService } from "./vercel-board/service.js";
 import { BoardStoreProviderService } from "./board-store/index.js";
+import { ShareCustodyService } from "./share-store/index.js";
 import { vercelBoardAgentRoute } from "./vercel-board/agent-route.js";
 import { createVercelBoardRoomBridge, selectActiveVercelBoardLocalAgents } from "./vercel-board/room-bridge.js";
 import { createBoardObserverAdapter, createObserverConfigReader, ObserverSupervisor } from "./observers/index.js";
@@ -2879,6 +2880,13 @@ const boardStoreProvider = routeAliasDatabase ? new BoardStoreProviderService({
   stateDirectory: join(controlHome, "board-store"),
   remoteBoards: vercelBoardService,
   localAgents: () => selectActiveVercelBoardLocalAgents(runtime.peek(), nodeId),
+}) : undefined;
+
+const shareCustodyService = routeAliasDatabase ? new ShareCustodyService({
+  hostNodeId: nodeId,
+  database: routeAliasDatabase,
+  meshAccessStore: meshAccessStore ?? undefined,
+  isProtectedIngressEnforced: scopedAccessAvailable,
 }) : undefined;
 
 const observerSupervisor = new ObserverSupervisor({
@@ -6774,6 +6782,7 @@ const routeRequest = createBrokerHttpRouter({
   externalSessionService,
   vercelBoardService,
   boardStoreProvider,
+  shareCustodyService,
   observerSupervisor,
   roomConveneService,
   routeAliasService,

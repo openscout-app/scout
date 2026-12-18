@@ -40,6 +40,7 @@ import { RolePassError } from "./role-pass-scheduler.js";
 import { roleSlotBoardCards } from "./broker-roles-http.js";
 import { BrokerVercelBoardService, VercelBoardServiceError, VercelBoardConnectionError } from "./vercel-board/service.js";
 import { BoardStoreProviderError, BoardStoreProviderService } from "./board-store/index.js";
+import { ShareCustodyError, ShareCustodyService } from "./share-store/index.js";
 import { buildActorIdentityCatalog } from "./actor-identity-catalog.js";
 import { resolveVercelBoardActors } from "./vercel-board/attribution.js";
 import type { ObserverSupervisor } from "./observers/supervisor.js";
@@ -663,6 +664,8 @@ export type BrokerHttpRouterDeps = {
   vercelBoardService?: BrokerVercelBoardService;
   /** Provider-neutral Board data store service (local SQLite, Scout Cloud, or Vercel Board). */
   boardStoreProvider?: BoardStoreProviderService;
+  /** Host-authoritative Share custody store evaluated through can(). */
+  shareCustodyService?: ShareCustodyService;
   observerSupervisor?: ObserverSupervisor;
   /** Durable room convene orchestrator exposed through defineOperation. */
   roomConveneService?: RoomConveneService;
@@ -2410,6 +2413,60 @@ export function createBrokerHttpRouter(
         return;
       }
       json(response, 500, { error: "board_store_request_failed", message: error instanceof Error ? error.message.slice(0, 300) : "failed" });
+    }
+    return;
+  }
+
+  if (method === "GET" && url.pathname === "/v1/access/readiness") {
+    if (!deps.shareCustodyService) { json(response, 503, { error: "share_custody_unavailable" }); return; }
+    json(response, 200, deps.shareCustodyService.readiness());
+    return;
+  }
+
+  if (url.pathname === "/v1/shares" || url.pathname === "/v1/shares/revoke" || url.pathname === "/v1/shares/evaluate") {
+    if (!deps.shareCustodyService) { json(response, 503, { error: "share_custody_unavailable" }); return; }
+    const shares = deps.shareCustodyService;
+    try {
+      if (method === "GET" && url.pathname === "/v1/shares") {
+        json(response, 200, {
+          authGeneration: shares.currentAuthGeneration(),
+          shares: shares.listShares({
+            networkId: url.searchParams.get("networkId") ?? undefined,
+            subjectPrincipalId: url.searchParams.get("subjectPrincipalId") ?? undefined,
+            includeRevoked: url.searchParams.get("includeRevoked") === "1",
+          }),
+        });
+        return;
+      }
+      if (method !== "POST") { notFound(response); return; }
+      if (denyRemoteMutation()) return;
+      if (forwardedNodeId) { json(response, 403, { error: "shares_local_only" }); return; }
+      const input = await readRequestBody<Record<string, any>>(request, { maxBytes: 128 * 1024 });
+      if (method === "POST" && url.pathname === "/v1/shares") {
+        json(response, 200, { share: shares.createShare(input as any) });
+        return;
+      }
+      if (method === "POST" && url.pathname === "/v1/shares/revoke") {
+        if (typeof input.shareId !== "string" || !input.shareId.trim()) {
+          json(response, 400, { error: "share_id_required" });
+          return;
+        }
+        json(response, 200, {
+          share: shares.revokeShare(input.shareId, { denyGrantLocally: Boolean(input.denyGrantLocally) }),
+        });
+        return;
+      }
+      if (method === "POST" && url.pathname === "/v1/shares/evaluate") {
+        json(response, 200, shares.evaluate(input as any));
+        return;
+      }
+      notFound(response);
+    } catch (error) {
+      if (error instanceof ShareCustodyError) {
+        json(response, error.status, { error: error.code, message: error.message });
+        return;
+      }
+      json(response, 500, { error: "share_custody_failed", message: error instanceof Error ? error.message.slice(0, 300) : "failed" });
     }
     return;
   }

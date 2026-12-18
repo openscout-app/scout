@@ -8,6 +8,7 @@ export * from "./host-resource-leases.js";
 export * from "./work-step-runner.js";
 export * from "./vercel-board/design-sweep.js";
 export * from "./board-store/index.js";
+export * from "./share-store/index.js";
 export * from "./broker-work-sweeps.js";
 export {
   WorkLifecycleError,
