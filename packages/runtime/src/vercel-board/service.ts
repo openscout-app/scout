@@ -1975,6 +1975,11 @@ export class BrokerVercelBoardService {
     };
   }
 
+  /** Live transport for a connected board, used by the provider-neutral BoardStoreProviderService. */
+  transportFor(connectionId: string): VercelBoardTransport | undefined {
+    return this.live.get(connectionId)?.transport;
+  }
+
   async status(connectionId?: string): Promise<VercelBoardConnectionStatus[]> {
     const configs = await this.file.list();
     const seen = new Set<string>();
