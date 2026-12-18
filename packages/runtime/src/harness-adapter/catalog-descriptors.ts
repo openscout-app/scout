@@ -56,9 +56,12 @@ export const SUPPORTED_LOCAL_AGENT_HARNESS_IDS: readonly AgentHarness[] = [
 ];
 
 export interface BrokerRuntimeProfile {
-  id: ScoutReservedRuntimeProfileId;
+  /** A reserved profile id, or a user profile's id when `source` is `user`. */
+  id: ScoutReservedRuntimeProfileId | (string & {});
   displayName: string;
   supportsReasoningEffort: boolean;
+  /** `user` for a profile from the user's runtime presets; absent for reserved profiles. */
+  source?: "user";
   execution: InvocationExecutionPreference & { session: "new" };
 }
 

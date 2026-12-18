@@ -293,6 +293,7 @@ import {
   type ScoutQueryOperation,
   type ToolUseCodeModeDeps,
 } from "./code-mode.ts";
+import { registerExecuteTool } from "./execute-tool.ts";
 import { renderObservedSessionFleetRadar, renderObservedSessionRadar } from "../cli/commands/radar.ts";
 import { renderObservedSessionBrief } from "../cli/commands/peek.ts";
 import { parseRadarSinceSeconds, resolveRadarProjectFilter } from "../cli/options.ts";
@@ -4186,6 +4187,15 @@ export function createScoutMcpServer(options: {
   registerSessionDiscoveryTools(server, sessionDiscoveryDependencies(resolveScoutWebOrigin(env), { env }));
   registerHerdrWorkspaceTools(server, herdrWorkspacesDependencies({ env }));
   registerSessionSendTool(server, sessionSendDependencies(env, deps.resolveBrokerUrl()));
+  registerExecuteTool(server, {
+    resolveBrokerUrl: () => deps.resolveBrokerUrl(),
+    resolveRequesterId: (currentDirectory) => resolveMcpSenderId(
+      deps,
+      undefined,
+      resolveToolCurrentDirectory(currentDirectory, options.defaultCurrentDirectory),
+      env,
+    ),
+  });
   registerFlightCancelTool(server, (id, options) => cancelScoutFlight(deps.resolveBrokerUrl(), id, options));
   registerAttachmentReaderTool(server, {
     currentContext: () => parseScoutReplyContextFromEnv(env),
@@ -6441,7 +6451,7 @@ export function createScoutMcpServer(options: {
           .describe(`Inline wait budget in seconds (default ${DEFAULT_INLINE_ASK_TIMEOUT_SECONDS}, max ${MAX_INLINE_ASK_TIMEOUT_SECONDS}).`),
         runtime: z.string().optional().describe("RuntimeSpec: harness[/model[/effort]]."),
         role: z.string().min(1).optional().describe("Crew role from crew.json; overridden by explicit runtime or to."),
-        profile: z.enum(SCOUT_RESERVED_RUNTIME_PROFILE_IDS).optional().describe("Runtime preset base."),
+        profile: z.string().trim().min(1).max(64).optional().describe(`Launch profile: ${SCOUT_RESERVED_RUNTIME_PROFILE_IDS.join(", ")}, or a user profile added with execute profiles.add.`),
         harness: z.enum([...LOCAL_AGENT_HARNESS_VALUES, ...Object.keys(SCOUT_RUNTIME_HARNESS_ALIASES)]).optional(),
         model: z.string().min(1).optional(),
         reasoningEffort: z.enum(SCOUT_REASONING_EFFORTS).optional(),

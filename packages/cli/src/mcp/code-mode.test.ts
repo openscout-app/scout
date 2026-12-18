@@ -1752,7 +1752,7 @@ describe("providers and query MCP tools", () => {
     }
   });
 
-  test("lean profile exposes 5 tools, authorizes full read-only query grants, and enforces zero-arg brief budget", async () => {
+  test("lean profile exposes 6 tools, authorizes full read-only query grants, and enforces zero-arg brief budget", async () => {
     const harness = await connectTestServer({
       profile: "lean",
       searchAgentsDelayMs: 180,
@@ -1761,6 +1761,7 @@ describe("providers and query MCP tools", () => {
       const listed = await harness.client.listTools();
       expect(listed.tools.map((t) => t.name).sort()).toEqual([
         "ask",
+        "execute",
         "query",
         "reply",
         "show",
