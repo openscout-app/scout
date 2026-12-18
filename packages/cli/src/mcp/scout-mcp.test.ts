@@ -352,6 +352,48 @@ describe("createScoutMcpServer", () => {
     });
   });
 
+  test("identifies rewritten channels on successful empty reads", async () => {
+    const { client } = await connectTestServer({ loadMessages: async () => [] });
+    const channel = "work/example-build";
+    const result = await client.callTool({ name: "messages_channel", arguments: { channel } });
+    const snapshot = await client.callTool({
+      name: "scout_rooms_snapshot",
+      arguments: { view: "channel", channel },
+    });
+    const expected = {
+      channel,
+      readAs: "work-example-build",
+      nameRewritten: true,
+      conversationId: expect.any(String),
+      messages: [],
+    };
+    expect(result.structuredContent).toMatchObject(expected);
+    expect(snapshot.structuredContent).toMatchObject({ ...expected, view: "channel", ok: true });
+  });
+
+  test("reports channel failures without echoing upstream diagnostics", async () => {
+    const { client } = await connectTestServer({
+      loadMessages: async () => {
+        throw new Error("upstream-internal-diagnostic");
+      },
+    });
+    const channel = "homepage-polish";
+    const snapshot = await client.callTool({
+      name: "scout_rooms_snapshot",
+      arguments: { view: "channel", channel },
+    });
+    expect(snapshot.structuredContent).toMatchObject({
+      view: "channel",
+      channel,
+      ok: false,
+      messages: [],
+      detail: "Channel history is unavailable. Try again.",
+    });
+    const result = await client.callTool({ name: "message_channel", arguments: { channel } });
+    expect(result.isError).toBe(true);
+    expect(JSON.stringify([snapshot, result])).not.toContain("upstream-internal-diagnostic");
+  });
+
   test("validates the protocol broker feed without an invented unblock count through MCP", async () => {
     let receivedInput:
       | {

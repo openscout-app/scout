@@ -34,6 +34,7 @@ import {
   selectScoutLabelCancelTargets,
   buildScoutLabelFeed,
   deliverScoutAsk,
+  describeScoutChannelRead,
   replyToScoutMessage,
   isReusableBrokerRegisteredTargetAgent,
   listScoutAgents,
@@ -782,6 +783,36 @@ describe("scoutConversationIdForChannel", () => {
     expect(scoutConversationIdForChannel("system")).toBe(
       stableChannelId(systemChannelNaturalKey("system")),
     );
+  });
+});
+
+describe("describeScoutChannelRead", () => {
+  test("reports when sanitizing turns the name into a different channel", () => {
+    expect(describeScoutChannelRead("work/example-build")).toEqual({
+      channel: "work/example-build",
+      readAs: "work-example-build",
+      nameRewritten: true,
+      conversationId: scoutConversationIdForChannel("work-example-build"),
+    });
+  });
+
+  test("does not flag trimming, case, or the default channel", () => {
+    expect(describeScoutChannelRead("  Homepage-Polish ")).toMatchObject({
+      channel: "Homepage-Polish",
+      readAs: "homepage-polish",
+      nameRewritten: false,
+    });
+    expect(describeScoutChannelRead("channel.Homepage-Polish")).toMatchObject({
+      readAs: "homepage-polish",
+      nameRewritten: false,
+      conversationId: scoutConversationIdForChannel("homepage-polish"),
+    });
+    expect(describeScoutChannelRead()).toMatchObject({
+      channel: "shared",
+      readAs: "shared",
+      nameRewritten: false,
+      conversationId: scoutConversationIdForChannel("shared"),
+    });
   });
 });
 

@@ -2089,11 +2089,26 @@ export function scoutConversationIdForChannel(channel?: string): string {
   return stableChannelId(scoutChannelNaturalKey(channelName));
 }
 
-function scoutChannelName(channel?: string): string {
-  const sanitized = sanitizeConversationSegment(channel?.trim() || "shared");
-  const name = sanitized.startsWith("channel.")
+/** Expose lossy substitutions separately from case, whitespace and the channel prefix. */
+export function describeScoutChannelRead(channel?: string) {
+  const requested = channel?.trim() || "shared";
+  const sanitized = sanitizeConversationSegment(requested);
+  return {
+    channel: requested,
+    readAs: scoutChannelLabel(sanitized),
+    nameRewritten: sanitized !== requested.toLowerCase(),
+    conversationId: scoutConversationIdForChannel(requested),
+  };
+}
+
+function scoutChannelLabel(sanitized: string): string {
+  return sanitized.startsWith("channel.")
     ? sanitized.slice("channel.".length) || "shared"
     : sanitized;
+}
+
+function scoutChannelName(channel?: string): string {
+  const name = scoutChannelLabel(sanitizeConversationSegment(channel?.trim() || "shared"));
   return name === "shared" ? "broadcast" : name;
 }
 
