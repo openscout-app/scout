@@ -3334,6 +3334,23 @@ test("disconnect cancels an unfinished MCP notification wait", async () => {
   expect(cancelled).toBe(true);
 });
 
+test("a Radar UUID in to sends the same FYI as targetSessionId", async () => {
+  const id = "019251b8-10cf-7abc-a123-000000000001";
+  const asks: ScoutAskCommand[] = [];
+  const { client } = await connectTestServer({
+    resolveSenderId: async () => "worker",
+    scoutAskHandler: async (command) => {
+      asks.push(command);
+      return { ok: true, state: "queued", ids: { messageId: "msg-fyi" } };
+    },
+  });
+  for (const target of [{ to: id }, { targetSessionId: id }]) {
+    const result = await client.callTool({ name: "ask", arguments: { ...target, body: "Maintenance complete.", fyi: true } });
+    expect(result.isError).not.toBe(true);
+  }
+  expect(asks.map(ask => [ask.to, ask.task?.fyi])).toEqual([[`session:${id}`, true], [`session:${id}`, true]]);
+});
+
 describe("explicit completion MCP contract", () => {
   const identity = { invocationId: "inv-1", flightId: "flt-1", revision: 0 };
   const context = { mode: "broker_reply", fromAgentId: "parent", toAgentId: "worker",

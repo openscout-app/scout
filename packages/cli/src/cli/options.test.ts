@@ -68,6 +68,16 @@ describe("parseSendCommandOptions", () => {
 });
 
 describe("parseAskCommandOptions", () => {
+  test("a Radar UUID and its explicit session route deduplicate before fan-out and avoid a new session", () => {
+    const id = "019251b8-10cf-7abc-a123-000000000001";
+    const parsed = parseAskCommandOptions(["--to", id, "--to", `session:${id}`, "--harness", "codex", "hello"], "/tmp");
+    expect(parsed.targetLabel).toBe(`session:${id}`);
+    expect(new Set(parsed.targets).size).toBe(1);
+    expect(parsed.session).toBeUndefined();
+    const mixed = parseAskCommandOptions(["--to", "agent:worker", "--to", id, "--harness", "codex", "hello"], "/tmp");
+    expect(mixed.session).toBeUndefined();
+  });
+
   test("parses remote --on/--host routes and rejects missing --project or mixed targets", () => {
     expect(
       parseAskCommandOptions(

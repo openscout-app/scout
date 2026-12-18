@@ -228,6 +228,7 @@ import {
 import {
   ASK_ERROR_CODES,
   INLINE_ASK_WAIT_STATUSES,
+  nativeSessionUuid,
   type ScoutAskReplyMode,
   type ScoutAskReceipt,
 } from "../lib/core/broker/ask-types.ts";
@@ -6404,7 +6405,7 @@ export function createScoutMcpServer(options: {
           .string()
           .min(1)
           .optional()
-          .describe("Agent id, label, profile (fable/opus/kimi/grok), target:<name>, or ⌖name."),
+          .describe("Agent id, label, profile (fable/opus/kimi/grok), target:<name>, or ⌖name. A bare v4 or v7 UUID from Radar addresses that exact session. Use @<label> or id:<agent> to select an agent explicitly."),
         targetSessionId: targetSessionIdInputSchema,
         projectPath: projectPathInputSchema,
         on: z
@@ -6584,7 +6585,7 @@ export function createScoutMcpServer(options: {
         replyMode,
       });
       if (to && targetSessionId) throw new Error("use exactly one of to or targetSessionId");
-      const targetSession = targetSessionId?.trim();
+      const targetSession = targetSessionId?.trim() || nativeSessionUuid(to);
       const rawTargetTo = targetSession ? `session:${targetSession}` : to?.trim();
       const promotedProfile =
         !profile
@@ -6839,6 +6840,7 @@ export function createScoutMcpServer(options: {
       if (transientFallbackTrigger) {
         const fallbackPlan = resolveDirectHarnessFallbackPlan({
           error: transientFallbackTrigger,
+          to: targetTo,
           host: effectiveOnHost,
           task,
           channel,
