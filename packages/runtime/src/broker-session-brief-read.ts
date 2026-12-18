@@ -2,7 +2,7 @@ import { constants } from "node:fs";
 import { open, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, isAbsolute, relative, resolve, sep } from "node:path";
-import { codexTaskCompleteError, redactSecrets } from "@openscout/agent-sessions";
+import { codexTaskCompleteError } from "@openscout/agent-sessions";
 import { classifyClaudeCodePrompt } from "@openscout/agent-sessions/adapters/claude-code/prompt-markup";
 import { classifyCodexPrompt } from "@openscout/agent-sessions/adapters/codex/prompt-markup";
 import {
@@ -31,6 +31,7 @@ import {
   type ObservedSessionReadDeps,
 } from "./broker-observed-sessions-read.js";
 import { execSystemFile } from "./system-probes/exec.js";
+import { redactSessionText } from "./session-text-redaction.js";
 import { detectEndOfTurnAsk, formatEndOfTurnAsk, type EndOfTurnAsk } from "./session-turn-ask.js";
 import { getCachedTailDiscovery } from "./tail/index.js";
 import { CodexSource } from "./tail/codex-source.js";
@@ -106,7 +107,7 @@ export function foldHomePrefix(text: string): string {
 /** Redact registered secrets BEFORE clipping so a token straddling the boundary never leaks. */
 export function redactAndClip(text: string | null | undefined, maxChars: number): string | null {
   if (typeof text !== "string") return null;
-  const scrubbed = foldHomePrefix(redactSecrets(text)).replace(/\s+/gu, " ").trim();
+  const scrubbed = foldHomePrefix(redactSessionText(text)).replace(/\s+/gu, " ").trim();
   if (!scrubbed) return null;
   if (scrubbed.length <= maxChars) return scrubbed;
   return maxChars <= 1 ? scrubbed.slice(0, maxChars) : `${scrubbed.slice(0, maxChars - 1)}…`;
@@ -653,7 +654,7 @@ function extractQuestionPrompt(rawInput: unknown): string {
   const first = questions.find(isRecord);
   const q = (first && firstStringField(first, ["question", "header", "prompt"]))
     ?? firstStringField(parsed, ["question", "prompt", "message", "description"]);
-  return q ?? "Question awaiting answer";
+  return q ? redactSessionText(q) : "Question awaiting answer";
 }
 
 function extractHeaderExitCode(rawResultContent: unknown): number | null {
@@ -1418,7 +1419,7 @@ export function projectTranscriptBrief(input: {
   // `--until idle` watchers rely on that); the ask is lifted into `blockers`.
   let endOfTurnAsk: EndOfTurnAsk | null = null;
   if (state === "idle" && !turnOpen) {
-    endOfTurnAsk = detectEndOfTurnAsk(finalReplyRaw && redactSecrets(finalReplyRaw));
+    endOfTurnAsk = detectEndOfTurnAsk(finalReplyRaw && redactSessionText(finalReplyRaw));
     if (endOfTurnAsk) {
       for (const line of formatEndOfTurnAsk(endOfTurnAsk)) {
         pushBlocker(line, endOfTurnAsk.kind, endOfTurnAsk.kind === "choice" ? endOfTurnAsk.options : undefined);

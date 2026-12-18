@@ -122,6 +122,18 @@ Resolution is contained by construction:
    Malformed JSONL lines and invalid UTF-8 are omitted and set `truncated`.
    Malformed whole documents fail without returning parser details.
 
+Some harnesses put serialized JSON inside a string, for example Codex
+`payload.arguments` and `payload.output`. Redaction checks escaped JSON
+string tokens inside those values before previewing or clipping them.
+The fields stay strings. Unchanged tokens retain their original spelling,
+including number precision and whitespace. This does not attempt to
+interpret arbitrary prose or shell syntax.
+
+Nested scanning is limited to four encoded layers, 65,536 characters per
+encoded value and 2,048 escaped tokens per field. If a limit is exceeded,
+the affected value is replaced with `[redacted]` rather than exposing an
+unchecked suffix. Raw links still use the original transcript byte offsets.
+
 The response is a `SessionRawSlice` (`scout.session-raw-slice/v1`). `bytes`
 counts the source bytes covered by returned records before redaction, not
 the length of reserialized output. The raw record budget is 64 KiB; a single

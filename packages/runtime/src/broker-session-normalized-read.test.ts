@@ -235,6 +235,83 @@ describe("normalized session read", () => {
     expect(turn.toolCalls[0]!.resultRawRef).not.toBeNull();
   });
 
+  test("Codex encoded arguments and results are scrubbed before previews and preserve unrelated JSON spelling", async () => {
+    const secret = 'SYNTHETIC-HEAD\nquoted"\\SYNTHETIC-TAIL';
+    registerSecretValue(secret);
+    const encoded = JSON.stringify(secret).replace("HEAD", "\\u0048EAD");
+    const untouched = ' { "n": 1.2300, "path": "a\\/b" } ';
+    const args = '{ "cmd": ' + JSON.stringify(JSON.stringify({ token: secret })) + ', "token": ' + encoded + ', "extra": ' + untouched + '}';
+    const output = '[{"text":' + JSON.stringify('{"value":' + encoded + '}') + '}]';
+    const path = writeJsonl([
+      { type: "session_meta", payload: { id: "encoded" } },
+      { type: "response_item", payload: { type: "function_call", name: "exec_command", call_id: "c", arguments: args } },
+      { type: "response_item", payload: { type: "function_call_output", call_id: "c", output } },
+    ]);
+    const d = deps([entry("codex", "encoded", path)]);
+    const normalized = await createNormalizedSessionRead(d)(new URL("http://local/v1/observed-sessions/normalized?ref=encoded"));
+    const session = NormalizedSessionSchema.parse(normalized.body);
+    const call = session.turns[0]!.toolCalls[0]!;
+    const read = createSessionRawSliceRead(d);
+    const payload = async (ref: SessionRawRef | null) => {
+      const slice = SessionRawSliceSchema.parse((await read(rawUrl(ref))).body);
+      return JSON.parse(slice.records[0]!).payload;
+    };
+    const argsText = (await payload(call.rawRef)).arguments;
+    expect(JSON.parse(JSON.parse(argsText).cmd)).toEqual({ token: "[redacted]" });
+    expect(JSON.parse(argsText).token).toBe("[redacted]");
+    expect(argsText).toContain(untouched);
+    const results = JSON.parse((await payload(call.resultRawRef)).output);
+    expect(JSON.parse(results[0].text)).toEqual({ value: "[redacted]" });
+    expect(JSON.parse(call.target!)).toEqual({ token: "[redacted]" });
+    expect(JSON.stringify(session)).not.toContain("SYNTHETIC-");
+  });
+
+  test("redacts before an adapter shortens its prompt or a blocker adds a prose prefix", async () => {
+    const secret = "fixture-canary-start\nfixture-canary-end";
+    registerSecretValue(secret);
+    const input = JSON.stringify({ value: "x".repeat(176) + secret });
+    const path = writeJsonl([
+      { type: "turn.prompt", time: 1781524800, input },
+      { type: "turn.prompt", time: 1781524801, input: JSON.stringify({ value: "x".repeat(65_536) + secret }) },
+    ]);
+    const d = deps([entry("kimi", "short", path)]);
+    const response = await createNormalizedSessionRead(d)(new URL("http://local/v1/observed-sessions/normalized?ref=short"));
+    const prompts = NormalizedSessionSchema.parse(response.body).turns.map(turn => turn.prompt?.text);
+    expect(prompts[0]).not.toContain("fixture-");
+    expect(prompts[0]).toContain("[redacted]");
+    expect(prompts[1]).toBe("[redacted]");
+
+    const question = JSON.stringify(secret);
+    const codex = writeJsonl([
+      { type: "session_meta", payload: { id: "question" } },
+      { type: "response_item", payload: { type: "function_call", name: "request_user_input", call_id: "q", arguments: JSON.stringify({ questions: [{ question }] }) } },
+    ]);
+    const read = createNormalizedSessionRead(deps([entry("codex", "question", codex)]));
+    const session = NormalizedSessionSchema.parse((await read(new URL("http://local/v1/observed-sessions/normalized?ref=question"))).body);
+    expect(session.blockers[0]?.text).toContain("[redacted]");
+    expect(JSON.stringify(session)).not.toContain("fixture-canary");
+  });
+
+  test("Devin tool arguments and observation content retain their string envelopes, not escaped secrets", async () => {
+    registerSecretValue(escapedSecret);
+    const path = writeJsonl([{ session_id: "atif", steps: [{
+      step_id: 1, source: "agent",
+      tool_calls: [{ tool_call_id: "t", function_name: "Bash", arguments: JSON.stringify({ command: escapedSecret }) }],
+      observation: { results: [{ source_call_id: "t", content: JSON.stringify([escapedSecret]) }] },
+    }] }]);
+    const d = deps([entry("devin", "atif", path)]);
+    const result = await createNormalizedSessionRead(d)(new URL("http://local/v1/observed-sessions/normalized?ref=atif"));
+    const call = NormalizedSessionSchema.parse(result.body).turns[0]!.toolCalls[0]!;
+    const read = createSessionRawSliceRead(d);
+    const record = async (ref: SessionRawRef | null) => {
+      const slice = SessionRawSliceSchema.parse((await read(rawUrl(ref))).body);
+      return JSON.parse(slice.records[0]!);
+    };
+    expect(JSON.parse((await record(call.rawRef)).arguments)).toEqual({ command: "[redacted]" });
+    expect(JSON.parse((await record(call.resultRawRef)).content)).toEqual(["[redacted]"]);
+    expect(call.target).toBe("[redacted]");
+  });
+
   test("harnesses the brief does not parse get the same end-of-turn read (Kimi)", async () => {
     const path = writeJsonl([
       { type: "turn.prompt", time: 1781524800, input: "Tidy the docs" },
@@ -388,6 +465,35 @@ describe("raw slice read containment", () => {
     expect(body.records.map(record => JSON.parse(record))).toEqual([{ nested: [{ "[redacted]": "[redacted]" }] }]);
     expect(body.bytes).toBe(Buffer.byteLength(valid));
     expect(body.truncated).toBe(true);
+  });
+
+  test("nested decoding fails closed at depth and before clipping, without rewriting ordinary text", async () => {
+    const secret = "canary-begin\ncanary-end";
+    registerSecretValue(secret);
+    let deep = secret;
+    for (let n = 0; n < 8; n++) deep = JSON.stringify({ args: deep });
+    const prose = '[1] Try "the other one" with a literal \\n or [a,b].';
+    const record = { prose, args: deep, result: JSON.stringify({ [secret]: secret }), output: "Command output:\n" + JSON.stringify([true, secret]) };
+    const file = writeJsonl([]);
+    const slice = createSessionRawSliceRead(deps([entry("claude", "claude-r1", file)]));
+    const read = async (value: unknown) => {
+      const line = JSON.stringify(value) + "\n";
+      writeFileSync(file, line);
+      return SessionRawSliceSchema.parse((await slice(rawUrl(ref({ byteEnd: Buffer.byteLength(line) })))).body);
+    };
+    const body = await read(record);
+    const decoded = JSON.parse(body.records[0]!);
+    expect(decoded.prose).toBe(prose);
+    expect(JSON.parse(decoded.result)).toEqual({ "[redacted]": "[redacted]" });
+    expect(JSON.parse(decoded.output.split("\n")[1])).toEqual([true, "[redacted]"]);
+    expect(decoded.args).not.toContain("canary-");
+    const many = JSON.stringify([...Array(2_100).fill("\n"), secret]);
+    const limited = await read({ output: many });
+    expect(JSON.parse(limited.records[0]!).output).toBe("[redacted]");
+    const clipped = await read({ output: JSON.stringify({ text: "x".repeat(NORMALIZED_SESSION_LIMITS.rawLineChars - 40) + secret + "y".repeat(40) }) });
+    expect(clipped.truncated).toBe(true);
+    expect(clipped.records[0]).toContain("[redacted]");
+    expect(clipped.records[0]).not.toContain("canary-");
   });
 
   test("redacts a full record before applying the character limit", async () => {

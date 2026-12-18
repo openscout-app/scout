@@ -1,6 +1,6 @@
 import { constants } from "node:fs";
 import { open } from "node:fs/promises";
-import { redactSecrets } from "@openscout/agent-sessions";
+import { redactPreviewRecord, redactSessionText } from "./session-text-redaction.js";
 import {
   NORMALIZED_SESSION_LIMITS,
   NORMALIZED_SESSION_SCHEMA,
@@ -268,14 +268,14 @@ function draftsFromEvent(event: TailEvent, span: Span): Draft[] {
     const callId = firstStr(source, ["call_id", "toolCallId", "tool_call_id", "tool_use_id", "id"])
       ?? firstStr(raw, ["tool_use_id", "tool_call_id"])
       ?? event.id;
-    const name = firstStr(source, ["name", "tool_name", "toolName"]) ?? firstStr(raw, ["tool_name", "name"]) ?? event.summary.split(/[\s(:]/u, 1)[0] ?? "tool";
+    const name = firstStr(source, ["name", "tool_name", "toolName", "function_name"]) ?? firstStr(raw, ["tool_name", "name"]) ?? event.summary.split(/[\s(:]/u, 1)[0] ?? "tool";
     drafts.push({ type: "call", callId, at, name, input: toolInput(source) ?? toolInput(raw), span });
     return drafts;
   }
 
   if (event.kind === "tool-result") {
     const source = payload ?? loopEvent ?? raw;
-    const callId = firstStr(source, ["call_id", "toolCallId", "tool_call_id", "tool_use_id"])
+    const callId = firstStr(source, ["call_id", "toolCallId", "tool_call_id", "tool_use_id", "source_call_id"])
       ?? firstStr(raw, ["tool_use_id", "tool_call_id"]);
     if (callId) {
       const nested = isRecord(source.result) ? source.result : null;
@@ -293,14 +293,14 @@ function toolKind(name: string, classified: ReturnType<typeof classifyToolAction
 }
 
 function clipId(id: string): string {
-  return redactSecrets(id).slice(0, 512);
+  return redactSessionText(id).slice(0, 512);
 }
 
 function makeRef(identity: ObservedSessionIdentity, span: Span | null): SessionRawRef | null {
   if (!span) return null;
   if ("recordId" in span) {
     // A clipped id could point to a different record.
-    if (span.recordId.length > 256 || redactSecrets(span.recordId) !== span.recordId) return null;
+    if (span.recordId.length > 256 || redactSessionText(span.recordId) !== span.recordId) return null;
     return { kind: "record_id", harness: identity.harness, nativeSessionId: identity.nativeSessionId, recordId: span.recordId };
   }
   return { kind: "jsonl_span", harness: identity.harness, nativeSessionId: identity.nativeSessionId, byteStart: span.byteStart, byteEnd: span.byteEnd };
@@ -442,7 +442,7 @@ function readEvents(
   const entries: Array<{ event: TailEvent; span: Span }> = [];
   const state: Record<string, unknown> = {};
   if (source.parseFile) {
-    const file = wholeFileText(snapshot);
+    const file = redactPreviewRecord(wholeFileText(snapshot));
     const events = parsedEventsToArray(source.parseFile(file, syntheticContext(transcript, 0, state)));
     for (const event of events) {
       if (event.sessionId !== transcript.sessionId) throw new NormalizedReadError("session_identity_mismatch", 409);
@@ -454,7 +454,7 @@ function readEvents(
   window.lines.forEach((line, index) => {
     let parsed: TailEvent[];
     try {
-      parsed = parsedEventsToArray(source.parseLine(line.text, syntheticContext(transcript, index, state)));
+      parsed = parsedEventsToArray(source.parseLine(redactPreviewRecord(line.text), syntheticContext(transcript, index, state)));
     } catch {
       return;
     }
@@ -561,7 +561,7 @@ export function createNormalizedSessionRead(deps: NormalizedSessionReadDeps) {
       let ask = projected.endOfTurnAsk;
       let fallbackAsk: EndOfTurnAsk | null = null;
       if (!ask && !briefNative && lastTurn?.lastItem === "reply" && projected.activity.state !== "working" && projected.activity.state !== "waiting_for_approval") {
-        fallbackAsk = detectEndOfTurnAsk(redactSecrets(lastTurn.replies.at(-1)!.text));
+        fallbackAsk = detectEndOfTurnAsk(redactSessionText(lastTurn.replies.at(-1)!.text));
         ask = fallbackAsk;
       }
       const state = normalizedState(projected, ask, lastTurn, lastActivityAt, nowMs, briefNative);
@@ -614,7 +614,7 @@ export function createNormalizedSessionRead(deps: NormalizedSessionReadDeps) {
         schema: NORMALIZED_SESSION_SCHEMA,
         identity: row.identity,
         title: redactAndClip(row.title, 420),
-        cwd: cwd ? foldHomePrefix(redactSecrets(cwd)) : null,
+        cwd: cwd ? foldHomePrefix(redactSessionText(cwd)) : null,
         state,
         lastActivityAt,
         activeTool: projected.activity.activeTool,
@@ -652,12 +652,12 @@ export function createNormalizedSessionRead(deps: NormalizedSessionReadDeps) {
 // Redact decoded strings (including object keys) before JSON escaping or
 // clipping can split a registered value. Store metadata is never public.
 function scrubRecord(value: unknown, store: boolean): unknown {
-  if (typeof value === "string") return foldHomePrefix(redactSecrets(value));
+  if (typeof value === "string") return foldHomePrefix(redactSessionText(value));
   if (Array.isArray(value)) return value.map(item => scrubRecord(item, store));
   if (!isRecord(value)) return value;
   return Object.fromEntries(Object.entries(value)
     .filter(([key]) => !store || !key.startsWith("__"))
-    .map(([key, item]) => [foldHomePrefix(redactSecrets(key)), scrubRecord(item, store)]));
+    .map(([key, item]) => [foldHomePrefix(redactSessionText(key)), scrubRecord(item, store)]));
 }
 
 function redactRecord(value: unknown, store = false): { text: string; clipped: boolean } {
