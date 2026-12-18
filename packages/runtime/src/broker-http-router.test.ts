@@ -45,6 +45,7 @@ import {
   createBrokerHttpRouter,
   type BrokerHttpRouterDeps,
 } from "./broker-http-router.js";
+import { createHostAgentComputer } from "./broker-host-agent-computer.js";
 import { RolePassError } from "./role-pass-scheduler.js";
 import { migrateControlPlaneDatabaseSchema } from "./control-plane-migrations.js";
 import { SessionNameService, SessionNameStore } from "./session-names.js";
@@ -4298,5 +4299,75 @@ describe("mesh orchestration parity routes", () => {
         { harness: "codex", total: 1, online: 1, working: 1, lastSeenAt: now - 1000 },
       ],
     });
+  });
+
+  test("POST /v1/hosts/computer/rpc proxies to a trusted peer's POST /v1/mesh/computer/rpc with policy and allowlist enforcement", async () => {
+    const remoteComputer = createHostAgentComputer({
+      call: async (method) => method === "ping"
+        ? { ok: true, result: { methods: "drive.begin,drive.status,drive.release,windows.order,pointer.click" } }
+        : { ok: true, result: { windows: JSON.stringify([{ windowId: 42, bundleId: "com.apple.Safari" }]) } },
+    });
+    const peerHarness = createHarness({
+      nodeId: "node-peer",
+      hostAgentComputer: remoteComputer,
+      attachments: {
+        nodeId: "node-peer",
+        peerNode: (keyId) => (keyId === "key-node-1" ? "node-1" : undefined),
+      },
+    });
+    const localHarness = createHarness({
+      runtime: {
+        snapshot: () => ({
+          nodes: {
+            "node-1": { id: "node-1", name: "local-host", meshId: "mesh-1", endpoints: [], lastSeenAt: 1 },
+            "node-peer": { id: "node-peer", name: "remote-mac", meshId: "mesh-1", brokerUrl: "https://remote-mac.example:43110", endpoints: [], lastSeenAt: 1 },
+          },
+          agents: {},
+          actors: {},
+          conversations: {},
+          messages: {},
+          flights: {},
+          bindings: {},
+          endpoints: {},
+          collaborationRecords: {},
+          collaborationEvents: {},
+        }),
+      } as unknown as Parameters<typeof createHarness>[0]["runtime"],
+      meshTrust: {
+        peers: {
+          listTrustedPeers: () => [{ keyId: "key-peer", nodeId: "node-peer", tier: "control", label: "remote-mac", createdAt: 1 } as unknown as TrustedPeerRecord],
+          trustedPeer: () => undefined,
+          upsertTrustedPeer: () => {},
+          revokeTrustedPeer: () => false,
+        },
+      } as unknown as Parameters<typeof createHarness>[0]["meshTrust"],
+      hostComputerProxy: {
+        forwardPeerRpc: async (_brokerUrl, payload) => {
+          const forwarded = await requestRouter(peerHarness, "POST", "/v1/mesh/computer/rpc", {
+            body: payload,
+            transportContext: { transport: "remote", peer: { keyId: "key-node-1", tier: "control" } },
+          });
+          expect(forwarded.response.status).toBe(200);
+          return forwarded.body as { status: number; body: unknown };
+        },
+      },
+    });
+
+    const ok = await requestRouter(localHarness, "POST", "/v1/hosts/computer/rpc", {
+      body: { host: "remote-mac", route: "POST /windows/order", body: {} },
+      transportContext: { transport: "loopback" },
+    });
+    expect(ok.response.status).toBe(200);
+    expect(ok.body).toEqual({
+      status: 200,
+      body: { windows: [{ windowId: 42, bundleId: "com.apple.Safari" }] },
+    });
+
+    const forbidden = await requestRouter(localHarness, "POST", "/v1/hosts/computer/rpc", {
+      body: { host: "remote-mac", route: "GET /allowances" },
+      transportContext: { transport: "loopback" },
+    });
+    expect(forbidden.response.status).toBe(403);
+    expect(forbidden.body).toMatchObject({ error: "route_not_allowed" });
   });
 });

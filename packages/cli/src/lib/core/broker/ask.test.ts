@@ -109,6 +109,16 @@ describe("buildScoutAskRoute", () => {
     });
   });
 
+  test("a bare native UUID uses the exact session route while explicit agent selectors keep their meaning", () => {
+    const id = "019251b8-10cf-7abc-a123-000000000001";
+    const route = (to: string) => buildScoutAskRoute({ to, currentDirectory: "." });
+    expect(route(id)).toEqual(route(`session:${id}`));
+    expect(route(`@${id}`)).toEqual({ kind: "agent_label", label: id });
+    expect(route(`agent:${id}`)).toEqual({ kind: "agent_label", label: id });
+    expect(route(`id:${id}`)).toEqual({ kind: "agent_id", agentId: id });
+    expect(route(id.slice(0, 8))?.kind).toBe("agent_label");
+  });
+
   test("routes a copied session address to that exact host-scoped session", () => {
     expect(buildScoutAskRoute({
       to: "sess.6773faf3c863ce885044@arts-mini",
