@@ -41,6 +41,7 @@ import { roleSlotBoardCards } from "./broker-roles-http.js";
 import { BrokerVercelBoardService, VercelBoardServiceError, VercelBoardConnectionError } from "./vercel-board/service.js";
 import { BoardStoreProviderError, BoardStoreProviderService } from "./board-store/index.js";
 import { ShareCustodyError, ShareCustodyService } from "./share-store/index.js";
+import { LineageProjectionService } from "./lineage/index.js";
 import { buildActorIdentityCatalog } from "./actor-identity-catalog.js";
 import { resolveVercelBoardActors } from "./vercel-board/attribution.js";
 import type { ObserverSupervisor } from "./observers/supervisor.js";
@@ -666,6 +667,8 @@ export type BrokerHttpRouterDeps = {
   boardStoreProvider?: BoardStoreProviderService;
   /** Host-authoritative Share custody store evaluated through can(). */
   shareCustodyService?: ShareCustodyService;
+  /** Evidence-backed join lineage projection service (`GET /v1/lineage/:kind/:id`). */
+  lineageService?: LineageProjectionService;
   observerSupervisor?: ObserverSupervisor;
   /** Durable room convene orchestrator exposed through defineOperation. */
   roomConveneService?: RoomConveneService;
@@ -2468,6 +2471,18 @@ export function createBrokerHttpRouter(
       }
       json(response, 500, { error: "share_custody_failed", message: error instanceof Error ? error.message.slice(0, 300) : "failed" });
     }
+    return;
+  }
+
+  if (method === "GET" && url.pathname === "/v1/lineage") {
+    if (!deps.lineageService) { json(response, 503, { error: "lineage_unavailable" }); return; }
+    const kind = url.searchParams.get("kind");
+    const targetId = url.searchParams.get("id")?.trim() ?? "";
+    if (!targetId || (kind !== "flight" && kind !== "show" && kind !== "work")) {
+      json(response, 400, { error: "invalid_lineage_target", message: "Provide ?kind=<flight|show|work>&id=<id>." });
+      return;
+    }
+    json(response, 200, await deps.lineageService.resolve(kind, targetId));
     return;
   }
 

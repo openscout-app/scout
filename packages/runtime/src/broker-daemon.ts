@@ -1,6 +1,7 @@
 // Must stay the first import: materializes OPENSCOUT_INSTANCE before any module reads paths/ports.
 import { openScoutCheckoutInstanceDefault, openScoutInstanceBootstrap } from "./instance-checkout-bootstrap.js";
-import { createSteerRecorder, forwardedSteerReceipt, type SteerOptions, type SteerReceipt, type SteerResult } from "./broker-steer.js";
+import { createSteerRecorder, forwardedSteerReceipt, SqliteSteerIdempotencyStore, type SteerOptions, type SteerReceipt, type SteerResult } from "./broker-steer.js";
+import { LineageProjectionService } from "./lineage/index.js";
 import { createHarnessLoginManager } from "./broker-harness-login.js";
 import { agentThreadForkEndpoints, agentThreadReceipt, createThreadLocks } from "./broker-agent-threads.js";
 import { brokerPrincipalAccess } from "./broker-principal-access.js";
@@ -5763,6 +5764,19 @@ async function cancelBrokerFlight(
 const recordSteer = createSteerRecorder({
   nodeId, createId: () => createRuntimeId("msg"),
   read: id => journal.getMessage(id), post: postConversationMessage,
+  reservations: routeAliasDatabase ? new SqliteSteerIdempotencyStore(routeAliasDatabase) : undefined,
+});
+
+const lineageService = new LineageProjectionService({
+  getFlight: (id) => journal.getFlight(id),
+  getInvocation: (id) => journal.getInvocation(id),
+  getWork: (id) => runtime.collaborationRecord(id),
+  listMessages: () => Object.values(runtime.peek().messages),
+  getShow: async (id) => {
+    try { return await showStore.get(id); } catch { return null; }
+  },
+  getShowTombstone: (id) => showStore.tombstone(id),
+  listShowsForFlight: async (flightId) => (await showStore.listAll()).filter((s) => s.flightId === flightId),
 });
 
 async function steerBrokerFlight(
@@ -6783,6 +6797,7 @@ const routeRequest = createBrokerHttpRouter({
   vercelBoardService,
   boardStoreProvider,
   shareCustodyService,
+  lineageService,
   observerSupervisor,
   roomConveneService,
   routeAliasService,

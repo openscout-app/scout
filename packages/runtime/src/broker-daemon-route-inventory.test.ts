@@ -118,6 +118,7 @@ const expectedRouteInventory = [
   "GET /v1/invocations/:id/lifecycle",
   "GET /v1/invocations/:id/stream",
   "GET /v1/lifecycle/tail",
+  "GET /v1/lineage",
   "GET /v1/machines",
   "GET /v1/machines/:id",
   "GET /v1/manual-review/board-routines",
