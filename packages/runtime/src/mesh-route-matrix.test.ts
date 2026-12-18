@@ -177,9 +177,9 @@ describe("mesh route matrix", () => {
     }
     expect(counts.get("public")).toBe(4);
     expect(counts.get("observe")).toBe(4); // nodes, node-state, snapshot and invocation-stream
-    expect(counts.get("control")).toBe(28); // 17 mesh POST routes (incl. computer/rpc, flights/:id/cancel|steer, sessions/:id/interrupt|steer) + /trpc + approvals stream/decide + knowledge search + skill catalog + session brief/radar + observers + provider-quotas + tail/recent + shared change stream
+    expect(counts.get("control")).toBe(32);
     expect(counts.get("guest")).toBe(9); // discovery, asks, and five mailbox routes
     expect(counts.get("scoped")).toBe(1);
-    expect(counts.get("local")).toBe(Object.keys(meshRouteMatrixEntries()).length - 46);
+    expect(counts.get("local")).toBe(Object.keys(meshRouteMatrixEntries()).length - 50);
   });
 });

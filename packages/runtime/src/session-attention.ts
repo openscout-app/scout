@@ -290,7 +290,8 @@ function failedTurnAttentionItem(
   updatedAt: number,
 ): SessionAttentionItem {
   const summary = failedTurnSummary(turn);
-  const cause = classifySessionFailure(summary, snapshot.session.adapterType);
+  const cause = classifySessionFailure(summary, snapshot.session.adapterType,
+    snapshot.session.providerMeta?.nodeId ?? snapshot.session.providerMeta?.host);
   return {
     id: `session-turn-error:${snapshot.session.id}:${turn.id}`,
     kind: "failed_turn",
@@ -316,7 +317,8 @@ function sessionErrorAttentionItem(
 ): SessionAttentionItem {
   const latestTurn = snapshot.turns.at(-1);
   const summary = sessionErrorSummary(snapshot);
-  const cause = classifySessionFailure(summary, snapshot.session.adapterType);
+  const cause = classifySessionFailure(summary, snapshot.session.adapterType,
+    snapshot.session.providerMeta?.nodeId ?? snapshot.session.providerMeta?.host);
   return {
     id: `session-error:${snapshot.session.id}`,
     kind: "session_error",

@@ -292,8 +292,9 @@ describe("session attention projection", () => {
   test("a session error with a rejected login names the cause", () => {
     const [item] = projectSessionAttention(makeSnapshot([], {
       status: "error",
-      providerMeta: { errorMessage: "Not logged in · Please run /login" },
+      providerMeta: { nodeId: "worker", errorMessage: "Not logged in · Please run /login" },
     }), { now: 10_000 });
+    expect(item.detail).toContain("scout providers login codex --on worker");
     expect(item).toMatchObject({ kind: "session_error", title: "Codex login expired", cause: { id: "auth_expired" } });
   });
 
