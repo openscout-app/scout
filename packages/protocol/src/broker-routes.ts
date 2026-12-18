@@ -106,6 +106,10 @@ export const scoutBrokerPaths = {
     pairingDetach: "/v1/pairing/detach",
     localSessionsAttach: "/v1/local-sessions/attach",
     localSessionsDetach: "/v1/local-sessions/detach",
+    accessReadiness: "/v1/access/readiness",
+    shares: "/v1/shares",
+    sharesRevoke: "/v1/shares/revoke",
+    sharesEvaluate: "/v1/shares/evaluate",
   },
 } as const;
 
