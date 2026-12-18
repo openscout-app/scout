@@ -76,6 +76,8 @@ describe("Spine Hard Kernel — schema, writer, reader & invariants", () => {
         "member",
         "message",
         "node",
+        "peer_cursor",
+        "peer_mirror",
         "quota_observation",
         "request_receipt",
         "show",

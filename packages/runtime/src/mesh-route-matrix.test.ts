@@ -123,6 +123,10 @@ describe("mesh route matrix", () => {
     expect(meshRouteTierFor("GET", "/v1/mesh/nodes")).toBe("observe");
     expect(meshRouteTierFor("GET", "/v1/mesh/snapshot")).toBe("observe");
     expect(meshRouteTierFor("GET", "/v1/mesh/invocations/inv-123/stream")).toBe("observe");
+    expect(meshRouteTierFor("GET", "/v1/mesh/changes/stream")).toBe("control");
+    expect(meshRouteTierFor("GET", "/v1/changes/stream")).toBe("local");
+    expect(meshRouteTierFor("GET", "/v1/mesh/peer-links")).toBe("local");
+    expect(meshRouteTierFor("GET", "/v1/mesh/peer-mirror")).toBe("local");
     expect(meshRouteTierFor("POST", "/v1/mesh/aliases/resolve")).toBe("control");
     expect(meshRouteTierFor("POST", "/v1/mesh/messages")).toBe("control");
     expect(meshRouteTierFor("GET", "/trpc")).toBe("control");
@@ -173,9 +177,9 @@ describe("mesh route matrix", () => {
     }
     expect(counts.get("public")).toBe(4);
     expect(counts.get("observe")).toBe(4); // nodes, node-state, snapshot and invocation-stream
-    expect(counts.get("control")).toBe(27); // 17 mesh POST routes (incl. computer/rpc, flights/:id/cancel|steer, sessions/:id/interrupt|steer) + /trpc + approvals stream/decide + knowledge search + skill catalog + session brief/radar + observers + provider-quotas + tail/recent
+    expect(counts.get("control")).toBe(28); // 17 mesh POST routes (incl. computer/rpc, flights/:id/cancel|steer, sessions/:id/interrupt|steer) + /trpc + approvals stream/decide + knowledge search + skill catalog + session brief/radar + observers + provider-quotas + tail/recent + shared change stream
     expect(counts.get("guest")).toBe(9); // discovery, asks, and five mailbox routes
     expect(counts.get("scoped")).toBe(1);
-    expect(counts.get("local")).toBe(Object.keys(meshRouteMatrixEntries()).length - 45);
+    expect(counts.get("local")).toBe(Object.keys(meshRouteMatrixEntries()).length - 46);
   });
 });

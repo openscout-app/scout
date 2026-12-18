@@ -128,6 +128,12 @@ const MESH_ROUTE_MATRIX: Record<string, MeshRouteTier> = {
   // Cross-host session search: one bounded query over the answering host's
   // own index. Hits carry transcript snippets, so control, not observe.
   "GET /v1/mesh/knowledge/search": "control",
+  // Fleet replication: this node's Spine change stream filtered to shared
+  // records (shared conversations, their members and this node's messages,
+  // its node and actor cards). It carries message bodies, so control, never
+  // observe. The handler also requires a verified control-tier peer on remote
+  // transport and closes the stream when that grant ends.
+  "GET /v1/mesh/changes/stream": "control",
   // Cross-host live session radar and brief: bounded, redacted summaries over
   // the answering host's observed sessions. Carries redacted intents and tool
   // targets, so control tier (same as session search), never observe or guest.
@@ -159,6 +165,8 @@ const MESH_ROUTE_MATRIX: Record<string, MeshRouteTier> = {
   // ── local: machine-local bind flip (handler also refuse-remote, §11.5/§11.9)
   "POST /v1/mesh/bind": "local",
   "GET /v1/mesh/diagnostics": "local",
+  "GET /v1/mesh/peer-links": "local",
+  "GET /v1/mesh/peer-mirror": "local",
   "POST /v1/mesh/ping": "local",
   "GET /v1/mesh/bridge": "local",
   "POST /v1/mesh/bridge/config": "local",

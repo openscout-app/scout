@@ -328,6 +328,39 @@ CREATE TABLE IF NOT EXISTS quota_observation (
 );
 CREATE INDEX IF NOT EXISTS idx_quota_time ON quota_observation(observed_at DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_quota_provider_time ON quota_observation(provider_id, observed_at DESC, id DESC);
+
+-- Peer replication (outside the sequenced log). One cursor per trusted peer,
+-- and a read-only mirror of that peer's shared records keyed by origin node.
+-- Rows here never reach this node's own change stream.
+CREATE TABLE IF NOT EXISTS peer_cursor (
+  peer_node_id TEXT PRIMARY KEY,
+  store_id TEXT NOT NULL,
+  store_epoch INTEGER NOT NULL,
+  seq INTEGER NOT NULL,
+  sync_gen INTEGER NOT NULL,
+  synced INTEGER NOT NULL CHECK (synced IN (0, 1)),
+  resyncs INTEGER NOT NULL DEFAULT 0,
+  updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS peer_mirror (
+  origin_node_id TEXT NOT NULL,
+  coll TEXT NOT NULL,
+  id TEXT NOT NULL,
+  store_id TEXT NOT NULL,
+  store_epoch INTEGER NOT NULL,
+  seq INTEGER NOT NULL,
+  rev INTEGER NOT NULL,
+  deleted INTEGER NOT NULL CHECK (deleted IN (0, 1)),
+  sync_gen INTEGER NOT NULL,
+  conversation_id TEXT,
+  created_at INTEGER NOT NULL,
+  received_at INTEGER NOT NULL,
+  data_json TEXT,
+  PRIMARY KEY (origin_node_id, coll, id)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_peer_mirror_origin_gen ON peer_mirror(origin_node_id, sync_gen);
+CREATE INDEX IF NOT EXISTS idx_peer_mirror_conversation ON peer_mirror(conversation_id, coll, created_at, origin_node_id, id) WHERE conversation_id IS NOT NULL;
 `;
 
 type StoreMetaRow = {
