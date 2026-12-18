@@ -51,6 +51,14 @@ describe("readAntigravityPermissionRulesFromPaths", () => {
       const grants = { allow: [], ask: ["command(git push)"], deny: ["command(sudo)"] };
       writeFileSync(shared, JSON.stringify({ userSettings: { globalPermissionGrants: grants } }));
       expect(readAntigravityPermissionRulesFromPaths([shared])).toEqual(grants);
+      const permissions = { allow: ["command(sudo)"], ask: ["command(bun)"], deny: ["command(git push)"] };
+      writeFileSync(shared, JSON.stringify({ permissions, userSettings: { globalPermissionGrants: {} } }));
+      expect(readAntigravityPermissionRulesFromPaths([shared])).toEqual(permissions);
+      writeFileSync(shared, JSON.stringify({ permissions, userSettings: { globalPermissionGrants: grants } }));
+      const mixed = readAntigravityPermissionRulesFromPaths([shared]);
+      expect(mixed.ask).toEqual(["command(bun)", "command(git push)"]);
+      expect(mixed.deny).toEqual(["command(git push)", "command(sudo)"]);
+      expect(isAllowedByAntigravityPermissionRules("run_command", { CommandLine: "sudo ls" }, mixed)).toBe(false);
       writeFileSync(malformedFile, "{ not valid json");
       writeFileSync(nonObjectFile, "[]");
       symlinkSync(userFile, symlinkFile);

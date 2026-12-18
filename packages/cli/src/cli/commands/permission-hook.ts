@@ -293,6 +293,18 @@ function isAntigravityArtifactFeedbackRequest(toolName: string, args: Record<str
   return metadata.RequestFeedback === true || metadata.RequestFeedback === "true";
 }
 
+// The runtime judges the session root. A command that selects another
+// directory needs its own grant. Never normalize through a possible symlink.
+function usesSessionDirectory(args: Record<string, unknown>, cwd: string | null): boolean {
+  if (!cwd?.startsWith("/")) return false;
+  const root = cwd.replace(/\/+$/, "");
+  return ["Cwd", "cwd", "workdir", "WorkingDirectory", "workingDirectory", "working_directory"].every(key => {
+    const value = args[key];
+    return value === undefined || value === "." ||
+      (typeof value === "string" && value.startsWith("/") && value.replace(/\/+$/, "") === root);
+  });
+}
+
 function shouldRecordAntigravityWaiting(
   toolName: string,
   args: Record<string, unknown>,
@@ -505,7 +517,8 @@ async function answerAntigravityHook(raw: string, deps: PermissionHookDeps): Pro
       // Antigravity can prompt for an ordinary command even without a sandbox
       // override. Turbo consults the runtime, but this alone is no evidence of a wait.
       const commandTool = /^(run_command|shell_exec)$/i.test(toolName);
-      const restricted = commandTool && isRestrictedByAntigravityPermissionRules(toolName, args, antigravityRules, { cwd: effectiveCwd });
+      const restricted = commandTool && (!usesSessionDirectory(args, effectiveCwd)
+        || isRestrictedByAntigravityPermissionRules(toolName, args, antigravityRules, { cwd: effectiveCwd }));
       const command = args.CommandLine ?? args.command;
       const checkTurbo = commandTool && !needsEscalation && !restricted
         && (args.BypassSandbox === undefined || args.BypassSandbox === false || args.BypassSandbox === "false")

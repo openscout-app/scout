@@ -107,16 +107,17 @@ function readOneSettingsFile(filePath: string): AntigravityPermissionRules {
       return { allow: [], ask: [], deny: [] };
     }
     const settings = parsed as { permissions?: unknown; userSettings?: { globalPermissionGrants?: unknown } };
-    const permissions = settings.userSettings?.globalPermissionGrants ?? settings.permissions;
-    if (!permissions || typeof permissions !== "object" || Array.isArray(permissions)) {
-      return { allow: [], ask: [], deny: [] };
+    // Both schemas can coexist during migration. An empty or partial set of
+    // global grants must never hide a local ask or deny.
+    const rules: AntigravityPermissionRules = { allow: [], ask: [], deny: [] };
+    for (const source of [settings.permissions, settings.userSettings?.globalPermissionGrants]) {
+      if (!source || typeof source !== "object" || Array.isArray(source)) continue;
+      const bucket = source as Record<string, unknown>;
+      for (const key of ["allow", "ask", "deny"] as const) {
+        rules[key].push(...extractStringList(bucket[key]));
+      }
     }
-    const bucket = permissions as Record<string, unknown>;
-    return {
-      allow: extractStringList(bucket.allow),
-      ask: extractStringList(bucket.ask),
-      deny: extractStringList(bucket.deny),
-    };
+    return rules;
   } catch {
     return { allow: [], ask: [], deny: [] };
   }

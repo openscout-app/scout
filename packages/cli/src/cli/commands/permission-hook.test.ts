@@ -261,6 +261,31 @@ describe("scout permission-hook antigravity", () => {
     }
   });
 
+  test("Antigravity cannot borrow the session grant for a command in another directory", async () => {
+    const recordsDirectory = mkdtempSync(join(tmpdir(), "scout-agy-cwd-"));
+    try {
+      for (const [directory, expected] of [
+        [{ Cwd: "/work/a/" }, "allow"],
+        [{ Cwd: "." }, "allow"],
+        [{ Cwd: "/work/b" }, "ask"],
+        [{ Cwd: "/work/b", BypassSandbox: true }, "ask"],
+        [{ Cwd: "/work/a", cwd: "/work/b" }, "ask"],
+        [{ working_directory: "link/.." }, "ask"],
+        [{ workdir: 42 }, "ask"],
+      ] as const) {
+        const r = runtime([{ decision: "allow" }]);
+        await handleAntigravityPermissionHook(JSON.stringify({
+          hookEventName: "PreToolUse", conversationId: "3a102f26-6237-46c4-ae20-6152148eecaa", cwd: "/work/a",
+          toolCall: { id: "t1", name: "run_command", args: { CommandLine: "bun test", ...directory } },
+        }), { ...r.deps, recordsDirectory, turboEnabled: true, antigravityPermissionRules: EMPTY_AGY_RULES });
+        expect(r.posts).toHaveLength(expected === "allow" ? 1 : 0);
+        expect(r.out.map(line => JSON.parse(line))).toEqual([{ decision: expected }]);
+      }
+    } finally {
+      rmSync(recordsDirectory, { recursive: true, force: true });
+    }
+  });
+
   test("auto-allows in-policy Antigravity escalations immediately and never pre-empts non-approved calls", async () => {
     const recordsDirectory = mkdtempSync(join(tmpdir(), "scout-agy-engine-"));
     const sessionId = "3a102f26-6237-46c4-ae20-6152148eecaa";
