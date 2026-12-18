@@ -6857,10 +6857,8 @@ async function invokeFlatSessionInPlace(
     ? { ...endpoint, metadata: { ...endpoint.metadata, flatDispatch: true } } : endpoint);
   if (!session) return null;
   const agentRuntimeId = endpoint.agentId;
-  // An endpoint Scout already runs holds the session itself. A Claude session
-  // is still looked for: the operator can open it again beside Scout's copy,
-  // and their pane is then the place it is open.
-  if (session.harness !== "claude" && isLocalAgentEndpointAlive(endpoint)) {
+  // An attached managed endpoint already owns the session.
+  if (await isLocalAgentEndpointAliveAsync(endpoint)) {
     const left = hooks.inPlaceCheckpoint?.() ?? null;
     if (flatSessionWasTypedInPlace(left)) {
       // An earlier runtime typed this ask where the session was open. Sending

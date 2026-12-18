@@ -3,7 +3,7 @@ import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
 import { createHarnessLoginManager } from "./broker-harness-login.js";
 
-function fixture(ttlMs?: number) {
+function fixture(ttlMs?: number, signedIn = false) {
   const children: ReturnType<typeof child>[] = [];
   const requests: string[] = [];
   function child(command: string, args: string[], browser: string) {
@@ -14,6 +14,7 @@ function fixture(ttlMs?: number) {
   }
   const manager = createHarnessLoginManager({
     ttlMs,
+    signedIn: async () => signedIn,
     spawn(...args) {
       const process = child(...args);
       children.push(process);
@@ -30,7 +31,7 @@ function fixture(ttlMs?: number) {
 
 test("Claude accepts one matching callback at the native loopback port and rechecks auth", async () => {
   const { manager, children, requests } = fixture();
-  const { id } = manager.start({ harness: "claude", sso: true, email: "test@example.org" });
+  const { id } = await manager.start({ harness: "claude", sso: true, email: "test@example.org" });
   expect(children[0].args).toEqual(["auth", "login", "--sso", "--email", "test@example.org"]);
   expect(children[0].browser).toBe("true");
   const url = "https://claude.ai/oauth/authorize?redirect_uri=http%3A%2F%2Flocalhost%3A43210%2Fcallback&state=abc";
@@ -49,12 +50,12 @@ test("Claude accepts one matching callback at the native loopback port and reche
   expect(manager.status(id)).toEqual({ id, harness: "claude", status: "completed" });
 });
 
-test("Codex exposes only the device challenge; failed verification is not success", () => {
+test("Codex exposes only the device challenge; failed verification is not success", async () => {
   const { manager, children } = fixture();
-  expect(() => manager.start({ harness: "unknown" })).toThrow();
-  expect(() => manager.start({ harness: "codex", console: true })).toThrow();
-  const { id } = manager.start({ harness: "codex" });
-  expect(() => manager.start({ harness: "codex" })).toThrow();
+  await expect(manager.start({ harness: "unknown" })).rejects.toThrow();
+  await expect(manager.start({ harness: "codex", console: true })).rejects.toThrow();
+  const { id } = await manager.start({ harness: "codex" });
+  await expect(manager.start({ harness: "codex" })).rejects.toThrow();
   expect(children[0].args).toEqual(["login", "--device-auth"]);
   expect(children[0].browser).toBe("false");
   const verificationUrl = "https://auth.openai.com/codex/device";
@@ -68,16 +69,27 @@ test("Codex exposes only the device challenge; failed verification is not succes
 
 test("unsafe redirects cannot relay; cancellation, expiry and shutdown stop children", async () => {
   const { manager, children, requests } = fixture(5);
-  const { id } = manager.start({ harness: "claude" });
+  const { id } = await manager.start({ harness: "claude" });
   children[0].stdout.write("https://claude.ai/oauth/authorize?redirect_uri=http://example.org:4000/callback&state=a\n");
   await expect(manager.deliverCallback(id, { state: "a", code: "b" })).rejects.toThrow();
   expect(requests).toHaveLength(0);
   expect(manager.cancel(id).status).toBe("cancelled");
   children[0].emit("exit", 0);
-  const next = manager.start({ harness: "claude" });
+  const next = await manager.start({ harness: "claude" });
   await Bun.sleep(15);
   expect(manager.status(next.id).status).toBe("expired");
-  manager.start({ harness: "codex" });
+  await manager.start({ harness: "codex" });
   manager.shutdown();
   expect(children.map(c => c.killed)).toEqual([true, true, true]);
+});
+
+test("an existing login is preserved unless explicitly forced", async () => {
+  const { manager, children } = fixture(undefined, true);
+  for (const harness of ["codex", "claude"]) {
+    await expect(manager.start({ harness })).rejects.toMatchObject({ code: "already_signed_in" });
+  }
+  expect(children).toHaveLength(0);
+  await manager.start({ harness: "codex", force: true });
+  expect(children[0].args).toEqual(["login", "--device-auth"]);
+  manager.shutdown();
 });

@@ -1,3 +1,4 @@
+import { resolveSessionDeliveryLadder } from "./in-place/ladder.js";
 import { describe, expect, test } from "bun:test";
 import type { AgentEndpoint } from "@openscout/protocol";
 
@@ -424,6 +425,33 @@ describe("broker turn actuator", () => {
       expect(signals).toEqual(expected);
       expect(result.method).toBe(expected.length ? "process:sigint" : null);
     }
+  });
+
+  test("a live owner outranks preferences; dormant sessions use available controls", () => {
+    expect(resolveSessionDeliveryLadder(null)).toEqual(["protocol", "terminal", "gui"]);
+    expect(resolveSessionDeliveryLadder(null, ["gui", "terminal"])).toEqual(["terminal", "gui"]);
+    expect(resolveSessionDeliveryLadder(null, undefined, ["gui"])).toEqual(["gui", "protocol", "terminal"]);
+    for (const owner of ["protocol", "terminal", "gui"] as const) {
+      expect(resolveSessionDeliveryLadder(owner, undefined, ["terminal"])).toEqual([owner]);
+    }
+  });
+
+  test("a dormant tmux launch target never steals actuation from a live desktop", async () => {
+    const endpoint = makeEndpoint({ harness: "claude", transport: "tmux",
+      metadata: { flatDispatch: true, nativeSessionId: "native" } });
+    const deps: BrokerTurnActuatorDeps = {
+      readRegistry: async () => ({}),
+      isManagedAlive: async () => false,
+      probeSession: async () => ({ live: true, via: "scout-computer", location: "the Claude desktop app", activity: "idle" }),
+      isUiFallbackAllowed: () => true,
+      steerInPlaceSession: async () => ({ ok: true }),
+      interruptInPlaceSession: async () => ({ ok: true }),
+      sendTmuxCtrlC: async () => { throw new Error("wrong surface"); },
+      sendTmuxSteer: async () => { throw new Error("wrong surface"); },
+    };
+    const receipt = { surface: "gui", transport: "scout-computer", ladderAttempted: ["gui"] };
+    expect(await interruptEndpointTurn(endpoint, {}, deps)).toMatchObject({ ...receipt, method: "ui:escape" });
+    expect(await steerEndpointTurn(endpoint, "continue", {}, deps)).toMatchObject({ ...receipt, method: "ui:steer" });
   });
 
   test("Rung 3: in-place UI fallback respects computerPolicy and reports ui:escape / ui:steer", async () => {

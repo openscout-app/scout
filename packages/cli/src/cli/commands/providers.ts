@@ -143,7 +143,7 @@ export type ProvidersCommandDependencies = ProviderUsageFormatOptions & {
 export function renderProvidersCommandHelp(): string {
   return [
     "Usage:",
-    "  scout providers login <claude|codex> [--on <host>] [--console|--claudeai|--sso] [--email <email>] [--no-open] [--json]",
+    "  scout providers login <claude|codex> [--on <host>] [--console|--claudeai|--sso] [--email <email>] [--no-open] [--force] [--json]",
     "  scout providers usage [--on <machine> | --all-hosts] [--refresh | --cached] [--json]",
     "  scout providers map [--on <machine>] [--refresh | --cached] [--role <role>] [--json]",
     "  scout providers advise [--on <machine>] [--role <role>] [--bias <capability|balanced|quota>] [--refresh | --cached] [--json]",

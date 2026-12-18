@@ -62,6 +62,7 @@ import {
   staleLocalEndpointReason,
   type InvocationStatusPatch,
 } from "./broker-local-invocation-helpers.js";
+import { surfaceReceipt } from "./in-place/ladder.js";
 import { isBrokerRunnableLocalAgentTransport, isDirectLocalAgentTransport } from "./local-agent-transports.js";
 import { isLocalAgentEndpointAlive, isLocalAgentEndpointAliveAsync, SCOUT_MESSAGE_ATTACHMENTS_CONTEXT_KEY } from "./local-agents.js";
 import type { PairingInvocationResult } from "./pairing-session-agents.js";
@@ -1296,9 +1297,17 @@ export class BrokerLocalInvocationService {
         && !localEndpointProviderSessionId(runningEndpoint)
         && localEndpointProviderSessionId(completedEndpoint) === completedSessionId
       ) ? dispatchAck.sessionId : null;
+      // The endpoint retains its launch transport for a future resume. Report
+      // this turn's actual delivery, never a previous turn's cached metadata.
+      const inPlace = meta?.lastInPlaceDelivery as { via: string; surface: "protocol" | "terminal" | "gui" } | undefined;
+      const transport = inPlace?.via ?? completedEndpoint.transport ?? "unknown";
+      const surface = inPlace?.surface ?? (["tmux", "ghostty", "rex"].includes(transport) ? "terminal" : "protocol");
+      const receipt = { ...surfaceReceipt(surface), method: transport };
       const completedDispatchAck = {
         ...dispatchAck,
         ...codexDispatch,
+        ...receipt,
+        transport,
         sessionId: completedSessionId,
         ...(refinesSessionId ? { refinesSessionId } : {}),
         executionResolution: executionResolutionWithObservedEndpoint(
@@ -1416,7 +1425,8 @@ export class BrokerLocalInvocationService {
             }),
             requestedReturnAddress: invocation.metadata?.["returnAddress"],
             responderHarness: completedEndpoint.harness,
-            responderTransport: completedEndpoint.transport,
+            responderTransport: transport,
+            ...receipt,
             responderSessionId: completedEndpoint.sessionId ?? "",
             responderCwd: completedEndpoint.cwd ?? "",
             responderProjectRoot: completedEndpoint.projectRoot ?? "",
@@ -1776,8 +1786,9 @@ export class BrokerLocalInvocationService {
   ): Promise<void> {
     const current = this.options.runtime.flightForInvocation(invocationId);
     const recorded = (current?.metadata?.dispatchAck as { executionResolution?: unknown } | undefined)?.executionResolution;
-    if (!current || !dispatchAck.executionResolution
-      || JSON.stringify(recorded ?? null) === JSON.stringify(dispatchAck.executionResolution)) return;
+    const completedDelivery = current?.state === "completed" && dispatchAck.surface;
+    if (!current || (!completedDelivery && (!dispatchAck.executionResolution
+      || JSON.stringify(recorded ?? null) === JSON.stringify(dispatchAck.executionResolution)))) return;
     try {
       await this.options.transitionInvocation(invocationId, { metadata: { dispatchAck } });
     } catch (error) {

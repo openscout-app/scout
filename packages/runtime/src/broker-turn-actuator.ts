@@ -16,7 +16,9 @@ import {
 import { callComputerAgent, type ComputerAgentCall } from "./computer-use/index.js";
 import { SUPPORTED_LOCAL_AGENT_HARNESS_IDS } from "./harness-adapter/catalog-descriptors.js";
 import type { AcpAdapterType } from "./harness-adapter/runtime-descriptors.js";
+import { inPlaceReceipt, sameOwner, surfaceReceipt, type SessionSurfaceKind } from "./in-place/ladder.js";
 import { deliverInPlace, probeInPlace } from "./in-place/deliver.js";
+import { canResumeOneOffTmuxWorker } from "./broker-cardless-session-reaper.js";
 import { inPlaceSessionForEndpoint } from "./in-place/invoke.js";
 import {
   buildClaudeAgentSessionOptions,
@@ -27,6 +29,7 @@ import {
   buildPiEndpointSessionOptions,
   codexAgentLocation,
   endpointRuntimeInstanceId,
+  isLocalAgentEndpointAliveAsync,
   localAgentAcpPoolKey,
   normalizeLocalAgentRecord,
   readLocalAgentRegistry,
@@ -50,9 +53,13 @@ export type TurnActuationMethod =
   | "process:sigint"
   | "process:sigterm"
   | "ui:escape"
-  | "ui:steer";
+  | "ui:steer"
+  | "terminal:steer"
+  | "protocol:in_place_steer";
 
 export type TurnActuationResult = {
+  surface?: SessionSurfaceKind;
+  ladderAttempted?: SessionSurfaceKind[];
   ok: boolean;
   acted: boolean;
   method: TurnActuationMethod | null;
@@ -188,6 +195,8 @@ export type BrokerTurnActuatorDeps = {
   signalProcess?: (pid: number, signal: NodeJS.Signals | 0) => void;
   sleep?: (ms: number) => Promise<void>;
   forceWaitMs?: number;
+  probeSession?: typeof probeInPlace;
+  isManagedAlive?: typeof isLocalAgentEndpointAliveAsync;
   isUiFallbackAllowed?: () => boolean;
   computerAgentCall?: ComputerAgentCall;
   interruptInPlaceSession?: (
@@ -371,82 +380,69 @@ async function defaultSleep(ms: number): Promise<void> {
   await new Promise<void>((resolve) => setTimeout(resolve, ms));
 }
 
-async function defaultInterruptInPlaceSession(
+// Protocol liveness was checked first. A flat endpoint's transport describes
+// how it would resume, not necessarily the surface currently holding it.
+async function actuateObserved(
   endpoint: AgentEndpoint,
-  target: InPlaceSurfaceTarget | null,
-  computerAgentCall?: ComputerAgentCall,
-): Promise<InPlaceActuationOutcome> {
-  if (!target) {
-    return {
-      ok: false,
-      reason: "no_live_surface",
-      detail: "Endpoint has no observed in-place session surface to interrupt.",
-    };
+  deps: BrokerTurnActuatorDeps,
+  options: SteerEndpointTurnOptions,
+  prompt?: string,
+): Promise<TurnActuationResult | null> {
+  const resumable = canResumeOneOffTmuxWorker(endpoint);
+  if (!resumable && !isInPlaceEndpoint(endpoint)) return null;
+  const target = inPlaceSessionForEndpoint(resumable
+    ? { ...endpoint, metadata: { ...endpoint.metadata, flatDispatch: true } } : endpoint);
+  if (endpoint.transport === "tmux" && await (deps.isManagedAlive ?? isLocalAgentEndpointAliveAsync)(endpoint)) return null;
+  const probe = target ? await (deps.probeSession ?? probeInPlace)(
+    { ...target, requireExactHarness: true }, { computerAgentCall: deps.computerAgentCall },
+  ).catch(() => null) : null;
+  const live = probe?.live ? probe : null;
+  const transport = live?.via === "scout-app" && prompt !== undefined ? "scout-computer" : live?.via ?? "in_place";
+  const surface = live ? inPlaceReceipt(live).surface : "gui";
+  const receipt = surfaceReceipt(surface);
+  const fail = (reason: string, detail?: string): TurnActuationResult =>
+    ({ ok: false, acted: false, method: null, transport, reason, detail });
+  const success = (method: TurnActuationMethod, detail?: string): TurnActuationResult =>
+    ({ ok: true, acted: true, ...receipt, method, transport, detail });
+  const conflict = () => deps.tracker?.hasConflict(endpoint, options);
+  if (conflict()) return turnConflict(transport);
+  if ((surface === "gui" || transport === "scout-computer") && deps.isUiFallbackAllowed?.() !== true) {
+    return fail("ui_policy_denied", "In-place UI fallback is disabled by computer policy.");
   }
-  const probe = await probeInPlace(
-    { sessionId: target.sessionId, harness: target.harness, requireExactHarness: true },
-    { ...(computerAgentCall ? { computerAgentCall } : {}) },
-  ).catch(() => null);
-  if (!probe || !probe.live) {
-    return {
-      ok: false,
-      reason: "no_live_surface",
-      detail: `No live in-place surface was found for ${target.harness} session ${target.sessionId}.`,
-    };
-  }
-  if (probe.via === "tmux" && probe.location) {
-    const targetPane = probe.location.startsWith("tmux:")
-      ? probe.location.slice("tmux:".length).trim()
-      : probe.location.trim();
-    if (targetPane && await defaultSendTmuxCtrlC(targetPane)) {
-      return { ok: true, detail: `Sent Ctrl-C to live tmux surface ${targetPane}.` };
+  const method = prompt === undefined ? "ui:escape" : surface === "gui" ? "ui:steer"
+    : surface === "protocol" ? "protocol:in_place_steer" : "terminal:steer";
+  try {
+    if (live?.via === "tmux" && live.tmuxTarget) {
+      if (prompt !== undefined) {
+        await (deps.sendTmuxSteer ?? sendTmuxPrompt)(live.tmuxTarget, prompt);
+        return success("tmux:send_keys");
+      }
+      return await (deps.sendTmuxCtrlC ?? defaultSendTmuxCtrlC)(live.tmuxTarget)
+        ? success("tmux:ctrl_c") : fail("interrupt_failed");
     }
+    const custom = prompt === undefined
+      ? await deps.interruptInPlaceSession?.(endpoint, target)
+      : await deps.steerInPlaceSession?.(endpoint, prompt, target);
+    if (custom) return custom.ok ? success(method, custom.detail) : fail(custom.reason ?? "no_live_surface", custom.detail);
+    if (!target || !live) return fail("no_live_surface", "No verified live surface for this session.");
+    if (prompt === undefined) {
+      if (surface !== "gui") return fail("interrupt_unsupported", "This session surface cannot accept Escape.");
+      const call = deps.computerAgentCall ?? callComputerAgent;
+      const reply = await call("key.press", { key: "escape", surface: live.location });
+      return reply.ok ? success(method) : fail("interrupt_failed", reply.error);
+    }
+    const delivered = await deliverInPlace({
+      ...target, body: prompt, requireExactHarness: true,
+      beforeKeystroke(at) {
+        if (conflict() || !sameOwner(live, at)) {
+          throw new Error("Session owner changed before steering.");
+        }
+      },
+    }, { computerAgentCall: deps.computerAgentCall });
+    return delivered.ok ? success(method) : fail(delivered.code, "detail" in delivered ? delivered.detail : undefined);
+  } catch (error) {
+    return fail(prompt === undefined ? "interrupt_failed" : "steer_failed", errorText(error));
   }
-  const call = computerAgentCall ?? callComputerAgent;
-  const response = await call("key.press", { key: "escape", surface: probe.location }).catch(() => null);
-  if (response?.ok) {
-    return { ok: true, detail: `Sent Escape via HostAgentComputer to ${probe.location}.` };
-  }
-  return {
-    ok: false,
-    reason: "no_live_surface",
-    detail: `Live surface ${probe.location} (${probe.via}) could not accept an Escape interrupt.`,
-  };
-}
-
-async function defaultSteerInPlaceSession(
-  _endpoint: AgentEndpoint,
-  prompt: string,
-  target: InPlaceSurfaceTarget | null,
-  computerAgentCall?: ComputerAgentCall,
-): Promise<InPlaceActuationOutcome> {
-  if (!target) {
-    return {
-      ok: false,
-      reason: "no_live_surface",
-      detail: "Endpoint has no observed in-place session surface to steer.",
-    };
-  }
-  const delivered = await deliverInPlace(
-    { sessionId: target.sessionId, harness: target.harness, body: prompt, requireExactHarness: true },
-    { ...(computerAgentCall ? { computerAgentCall } : {}) },
-  ).catch((error: unknown) => ({
-    ok: false as const,
-    code: "in_place_failed" as const,
-    via: "scout-computer" as const,
-    location: target.sessionId,
-    detail: error instanceof Error ? error.message : String(error),
-  }));
-  if (delivered.ok) {
-    return { ok: true, detail: `Delivered in-place steer to ${delivered.location} via ${delivered.via}.` };
-  }
-  return {
-    ok: false,
-    reason: delivered.code === "not_live" ? "no_live_surface" : delivered.code,
-    detail: "detail" in delivered && typeof delivered.detail === "string"
-      ? delivered.detail
-      : `In-place delivery could not reach ${target.harness} session ${target.sessionId} (${delivered.code}).`,
-  };
 }
 
 function acpPoolKeysForEndpoint(
@@ -530,6 +526,7 @@ export async function interruptEndpointTurn(
           ok: true,
           acted: true,
           method: "protocol:codex_turn_interrupt",
+          ...surfaceReceipt("protocol"),
           transport,
           detail: `Interrupted Codex app-server turn for ${candidate.agentName}.`,
         };
@@ -551,6 +548,7 @@ export async function interruptEndpointTurn(
           ok: true,
           acted: true,
           method: "protocol:claude_stream_interrupt",
+          ...surfaceReceipt("protocol"),
           transport,
           detail: `Interrupted Claude stream-json session for ${candidate.agentName}.`,
         };
@@ -569,6 +567,7 @@ export async function interruptEndpointTurn(
             ok: true,
             acted: true,
             method: "protocol:acp_session_cancel",
+            ...surfaceReceipt("protocol"),
             transport,
             detail: `Sent ACP session/cancel for ${poolKey}.`,
           };
@@ -588,6 +587,7 @@ export async function interruptEndpointTurn(
             ok: true,
             acted: true,
             method: "protocol:pi_rpc_abort",
+            ...surfaceReceipt("protocol"),
             transport,
             detail: `Sent Pi RPC abort for session ${sessionId}.`,
           };
@@ -597,6 +597,14 @@ export async function interruptEndpointTurn(
       }
     }
   }
+
+  if (lastError && (transport === "codex_app_server" || transport === "claude_stream_json")) {
+    return tracked.aborted ? conflictResult()
+      : { ok: false, acted: false, method: null, transport, reason: "interrupt_failed", detail: lastError };
+  }
+  const observed = await actuateObserved(endpoint, deps, options);
+  if (observed) return tracked.aborted && !observed.acted ? conflictResult() : observed;
+  if (tracker?.hasConflict(endpoint, options)) return conflictResult();
 
   // ── Rung 2: Process / Terminal level ────────────────────────────────────
   if (transport === "tmux") {
@@ -608,6 +616,7 @@ export async function interruptEndpointTurn(
           ok: true,
           acted: true,
           method: "tmux:ctrl_c",
+          ...surfaceReceipt("terminal"),
           transport,
           detail: `Sent Ctrl-C to tmux session ${tmuxTarget}.`,
         };
@@ -636,6 +645,7 @@ export async function interruptEndpointTurn(
             ok: true,
             acted: true,
             method: "process:sigterm",
+            ...surfaceReceipt("terminal"),
             transport,
             detail: `Escalated process ${pid} from SIGINT to SIGTERM.`,
           };
@@ -645,6 +655,7 @@ export async function interruptEndpointTurn(
         ok: true,
         acted: true,
         method: "process:sigint",
+        ...surfaceReceipt("terminal"),
         transport,
         detail: `Sent SIGINT to process ${pid}.`,
       };
@@ -653,52 +664,6 @@ export async function interruptEndpointTurn(
     }
   }
 
-  // ── Rung 3: In-place UI fallback ────────────────────────────────────────
-  const inPlaceTarget = inPlaceSessionForEndpoint(endpoint);
-  if (isInPlaceEndpoint(endpoint)) {
-    if (tracker?.hasConflict(endpoint, options)) return conflictResult();
-    if (deps.isUiFallbackAllowed?.() !== true) {
-      if (tracked.aborted) {
-        return {
-          ok: true,
-          acted: true,
-          method: "abort_controller",
-          transport,
-          detail: "Aborted in-flight controller; UI fallback denied by computer policy.",
-        };
-      }
-      return {
-        ok: false,
-        acted: false,
-        method: null,
-        transport,
-        reason: "ui_policy_denied",
-        detail: "In-place UI fallback is disabled by computer policy.",
-      };
-    }
-    const uiResult = deps.interruptInPlaceSession
-      ? await deps.interruptInPlaceSession(endpoint, inPlaceTarget)
-      : await defaultInterruptInPlaceSession(endpoint, inPlaceTarget, deps.computerAgentCall);
-    if (uiResult.ok) {
-      return {
-        ok: true,
-        acted: true,
-        method: "ui:escape",
-        transport,
-        ...(uiResult.detail ? { detail: uiResult.detail } : {}),
-      };
-    }
-    if (!tracked.aborted) {
-      return {
-        ok: false,
-        acted: false,
-        method: null,
-        transport,
-        reason: uiResult.reason ?? "no_live_surface",
-        ...(uiResult.detail ? { detail: uiResult.detail } : {}),
-      };
-    }
-  }
 
   if (tracked.aborted) {
     return {
@@ -771,6 +736,7 @@ export async function steerEndpointTurn(
           ok: true,
           acted: true,
           method: "protocol:codex_turn_steer",
+          ...surfaceReceipt("protocol"),
           transport,
           detail: `Steered active Codex app-server turn for ${candidate.agentName}.`,
         };
@@ -825,6 +791,7 @@ export async function steerEndpointTurn(
           ok: true,
           acted: true,
           method: "protocol:acp_turn_steer",
+          ...surfaceReceipt("protocol"),
           transport,
           ...(outcome.detail ? { detail: outcome.detail } : {}),
         };
@@ -853,6 +820,10 @@ export async function steerEndpointTurn(
     };
   }
 
+  const observed = await actuateObserved(endpoint, deps, options, text);
+  if (observed) return observed;
+  if (deps.tracker?.hasConflict(endpoint, options)) return turnConflict(transport);
+
   // ── Rung 2: Terminal level (tmux) ───────────────────────────────────────
   if (transport === "tmux") {
     const tmuxTarget = resolveTmuxSessionTarget(endpoint, record);
@@ -872,6 +843,7 @@ export async function steerEndpointTurn(
         ok: true,
         acted: true,
         method: "tmux:send_keys",
+        ...surfaceReceipt("terminal"),
         transport,
         detail: `Sent steer input to tmux session ${tmuxTarget}.`,
       };
@@ -885,42 +857,6 @@ export async function steerEndpointTurn(
         detail: `Failed to send steer input to tmux session ${tmuxTarget}: ${errorText(error)}`,
       };
     }
-  }
-
-  // ── Rung 3: In-place UI fallback ────────────────────────────────────────
-  const inPlaceTarget = inPlaceSessionForEndpoint(endpoint);
-  if (isInPlaceEndpoint(endpoint)) {
-    if (deps.tracker?.hasConflict(endpoint, options)) return turnConflict(transport);
-    if (deps.isUiFallbackAllowed?.() !== true) {
-      return {
-        ok: false,
-        acted: false,
-        method: null,
-        transport,
-        reason: "ui_policy_denied",
-        detail: "In-place UI fallback is disabled by computer policy.",
-      };
-    }
-    const uiResult = deps.steerInPlaceSession
-      ? await deps.steerInPlaceSession(endpoint, text, inPlaceTarget)
-      : await defaultSteerInPlaceSession(endpoint, text, inPlaceTarget, deps.computerAgentCall);
-    if (uiResult.ok) {
-      return {
-        ok: true,
-        acted: true,
-        method: "ui:steer",
-        transport,
-        ...(uiResult.detail ? { detail: uiResult.detail } : {}),
-      };
-    }
-    return {
-      ok: false,
-      acted: false,
-      method: null,
-      transport,
-      reason: uiResult.reason ?? "no_live_surface",
-      ...(uiResult.detail ? { detail: uiResult.detail } : {}),
-    };
   }
 
   return {

@@ -1,3 +1,4 @@
+import { createHarnessLoginManager } from "./broker-harness-login.js";
 import { createSteerRecorder, type SteerOptions } from "./broker-steer.js";
 import { cloneDefaultComputerPolicy, type ControlEvent, type MessageRecord } from "@openscout/protocol";
 import { SQLiteControlPlaneStore } from "./sqlite-store.js";
@@ -4553,6 +4554,17 @@ describe("mesh orchestration parity routes", () => {
   });
 });
 
+test("login start rejects an existing login and non-boolean overrides", async () => {
+  const h = createHarness({ harnessLogin: createHarnessLoginManager({ signedIn: async () => true }) });
+  const start = (force: unknown) => requestRouter(h, "POST", "/v1/harnesses/login/start", {
+    body: { harness: "codex", force }, transportContext: { transport: "loopback" },
+  });
+  expect((await start("true")).response.status).toBe(400);
+  const { response, body } = await start(false);
+  expect(response.status).toBe(409);
+  expect(body).toEqual({ error: "already_signed_in" });
+});
+
 test("harness login requires direct local or control access and forwards only one hop", async () => {
   const calls: unknown[] = [];
   const h = createHarness({
@@ -4560,7 +4572,7 @@ test("harness login requires direct local or control access and forwards only on
     proxyHarnessLogin: async (...args) => { calls.push(args); return { status: 200, body: { status: "starting" } }; },
   });
   const path = "/v1/mesh/harnesses/login/start";
-  const body = { harness: "codex", host: "worker" };
+  const body = { harness: "codex", host: "worker", force: true };
   const local = { transport: "loopback" as const };
   for (const transportContext of [
     { transport: "remote" as const, guest: true },
@@ -4574,5 +4586,5 @@ test("harness login requires direct local or control access and forwards only on
     transport: "remote", peer: { keyId: "k", tier: "control" },
   } })).response.status).toBe(400);
   expect((await requestRouter(h, "POST", "/v1/harnesses/login/start", { body, transportContext: local })).response.status).toBe(200);
-  expect(calls).toEqual([["worker", path, { harness: "codex" }]]);
+  expect(calls).toEqual([["worker", path, { harness: "codex", force: true }]]);
 });

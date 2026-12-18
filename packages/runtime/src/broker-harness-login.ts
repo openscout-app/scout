@@ -1,5 +1,5 @@
-import { spawn } from "node:child_process";
-import { stripVTControlCharacters } from "node:util";
+import { execFile, spawn } from "node:child_process";
+import { promisify, stripVTControlCharacters } from "node:util";
 
 type Harness = "claude" | "codex";
 type Phase = "starting" | "awaiting_user" | "verifying" | "completed" | "failed" | "cancelled" | "expired";
@@ -67,7 +67,22 @@ function readChallenge(job: Job, text: string) {
   view.status = "awaiting_user";
 }
 
+function statusArgs(harness: Harness) {
+  return harness === "claude" ? ["auth", "status"] : ["login", "status"];
+}
+
+async function signedIn(harness: Harness): Promise<boolean> {
+  try {
+    await promisify(execFile)(harness, statusArgs(harness), { timeout: 5000, killSignal: "SIGKILL" });
+    return true;
+  } catch (error) {
+    if ((error as { code?: unknown }).code === 1) return false;
+    throw new Error("Unable to verify login status");
+  }
+}
+
 export function createHarnessLoginManager(deps: {
+  signedIn?: (harness: Harness) => Promise<boolean>;
   spawn?: typeof launch;
   fetch?: typeof fetch;
   ttlMs?: number;
@@ -100,7 +115,7 @@ export function createHarnessLoginManager(deps: {
         if (code !== 0 || checking) return finish(job, code === 0 ? "completed" : "failed");
         job.view = { id: job.view.id, harness, status: "verifying" };
         job.callback = undefined;
-        run(job, harness === "claude" ? ["auth", "status"] : ["login", "status"], true);
+        run(job, statusArgs(harness), true);
       });
       for (const stream of [child.stdout, child.stderr]) {
         stream.on("error", () => { if (job.child === child) finish(job, "failed"); });
@@ -118,13 +133,17 @@ export function createHarnessLoginManager(deps: {
     } catch { finish(job, "failed"); }
   }
   return {
-    start(input: Record<string, unknown>) {
+    async start(input: Record<string, unknown>) {
       const harness = input.harness;
       if (closed || (harness !== "claude" && harness !== "codex")) throw new TypeError("Invalid harness");
+      const args = loginArgs(harness, input);
+      if (input.force !== true && await (deps.signedIn ?? signedIn)(harness)) {
+        throw Object.assign(new Error("already_signed_in"), { code: "already_signed_in" });
+      }
+      if (closed) throw new Error("Login unavailable");
       for (const job of jobs.values()) {
         if (!job.abort.signal.aborted && job.view.harness === harness) throw new Error("Login already active");
       }
-      const args = loginArgs(harness, input);
       const id = crypto.randomUUID();
       const job: Job = {
         view: { id, harness, status: "starting" }, abort: new AbortController(),
